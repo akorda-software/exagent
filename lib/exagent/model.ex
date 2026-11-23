@@ -58,6 +58,11 @@ defmodule ExAgent.Model do
   the dispatch functions in this module (`request/4`, `request_stream/4`, …),
   which resolve the implementer from the struct's `__struct__`.
 
+  When a run opens its execution scope, it calls `system/1` and `model_name/1`
+  synchronously. Keep both callbacks local and prompt. If either raises,
+  throws or exits, admission fails with `{:model_request_failed, :invalid_model_identity}`
+  before a request is counted.
+
   This uses Elixir behaviours plus struct dispatch so providers can stay small
   and explicit.
   """
@@ -74,6 +79,13 @@ defmodule ExAgent.Model do
   response. Real providers return the model unchanged; stateful models (e.g.
   the script-driven `Test`) thread their internal state through the run this
   way, avoiding globals.
+
+  In a response, supplied tool call IDs must be distinct UTF-8 strings of
+  1 to 512 bytes. ExAgent generates an ID when the adapter supplies `nil`.
+  The same rule applies to the terminal streaming response.
+
+  A persisted continuation requires a JSON-portable response, including
+  any changes made by after-model hooks.
   """
   @callback request(
               model :: model(),
@@ -120,7 +132,8 @@ defmodule ExAgent.Model do
   Optional no-IO preflight required by persisted continuation. Validate restored
   logical history, provider/endpoint binding and codec/settings using the trusted
   current model and tool inventory. Never dispatch a request from this callback.
-  Ordinary run/request consumers do not require it.
+  Ordinary runs may use models without this callback. `ExAgent.Models.Fallback`
+  honors the result when a candidate implements it.
   """
   @callback validate_resume(model(), messages, ModelSettings.t(), ModelRequestParameters.t()) ::
               :ok | {:error, term()}
@@ -163,10 +176,12 @@ defmodule ExAgent.Model do
   end
 
   @doc false
-  def validate_resume(%mod{} = model, messages, settings, params) do
-    _ = Code.ensure_loaded(mod)
+  def resume_preflight?(%mod{}),
+    do: Code.ensure_loaded?(mod) and function_exported?(mod, :validate_resume, 4)
 
-    if function_exported?(mod, :validate_resume, 4) do
+  @doc false
+  def validate_resume(%mod{} = model, messages, settings, params) do
+    if resume_preflight?(model) do
       case mod.validate_resume(model, messages, settings, params) do
         :ok -> :ok
         {:error, _} = error -> error
@@ -182,6 +197,20 @@ defmodule ExAgent.Model do
   end
 
   # --- dispatch ------------------------------------------------------------
+  @doc false
+  def attempt_settings(_model, settings, nil), do: settings
+
+  # Fallback selects a candidate first. ReqLLM resolves that candidate's HTTP
+  # default before bounding it by the shared deadline.
+  def attempt_settings(%mod{}, settings, _deadline)
+      when mod in [ExAgent.Models.Fallback, ExAgent.Models.ReqLLM],
+      do: settings
+
+  def attempt_settings(_model, settings, deadline) do
+    settings = settings || %ModelSettings{}
+    %{settings | timeout: ExAgent.ExecutionScope.remaining_timeout(deadline, settings.timeout)}
+  end
+
   @spec request(model(), messages, ModelSettings.t() | nil, ModelRequestParameters.t()) ::
           {:ok, Message.Response.t(), model()} | {:error, term()}
   def request(%mod{} = model, messages, settings, params) do
@@ -275,6 +304,12 @@ defmodule ExAgent.Model do
   end
 
   defp stream_close(_), do: :ok
+
+  @doc false
+  def validate_for_run(model) when is_struct(model, ExAgent.Models.Fallback),
+    do: ExAgent.Models.Fallback.validate_tree(model)
+
+  def validate_for_run(_model), do: :ok
 
   @spec model_name(model()) :: String.t()
   def model_name(%mod{} = model), do: mod.model_name(model)

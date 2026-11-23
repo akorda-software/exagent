@@ -3,7 +3,10 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
   alias ExAgent.{Message, Model, ModelSettings, ModelRequestParameters, Tool}
   alias ExAgent.Models.ReqLLM, as: Adapter
 
-  defp model(opts \\ []) do
+  defp model(
+         opts \\ [],
+         usage_for_request \\ fn _ -> %{"prompt_tokens" => 1, "completion_tokens" => 1} end
+       ) do
     owner = self()
     counter = start_supervised!({Agent, fn -> 0 end}, id: make_ref())
 
@@ -38,7 +41,7 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
             "finish_reason" => if(n == 0, do: "tool_calls", else: "stop")
           }
         ],
-        "usage" => %{"prompt_tokens" => 1, "completion_tokens" => 1}
+        "usage" => usage_for_request.(n)
       }
 
       {request,
@@ -70,6 +73,53 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
         opts
       )
     )
+  end
+
+  test "provider cost takes precedence over catalogue pricing at tool admission" do
+    pricing = %{
+      currency: "USD",
+      components: [
+        %{id: "token.input", kind: "token", unit: "token", per: 1_000_000, rate: 1.0},
+        %{id: "token.output", kind: "token", unit: "token", per: 1_000_000, rate: 2.0}
+      ]
+    }
+
+    limits = %ExAgent.UsageLimits{accounting: :estimated, request_limit: 2, max_budget_cents: 5}
+
+    for {charge, cents} <- [{0.125, 12.5}, {0.0, 0.0}, {nil, 0.2}] do
+      tokens = %{"prompt_tokens" => 1000, "completion_tokens" => 500}
+      first_usage = if is_nil(charge), do: tokens, else: Map.put(tokens, "cost", charge)
+
+      adapter =
+        model([], fn
+          0 -> first_usage
+          _ -> %{"prompt_tokens" => 0, "completion_tokens" => 0}
+        end)
+
+      priced = %{adapter | model: Map.put(adapter.model, :pricing, pricing)}
+      agent = ExAgent.new(model: priced, tools: [tool()], usage_limits: limits)
+      outcome = ExAgent.run(agent, "issue receipt")
+      assert_received {:http, 0, _}
+
+      result =
+        if cents > limits.max_budget_cents do
+          assert {:error,
+                  %{reason: {:usage_limit_exceeded, :budget_cents, ^cents}, partial: partial}} =
+                   outcome
+
+          partial
+        else
+          assert {:ok, %{status: :succeeded} = complete} = outcome
+          assert_received {:effect, %{"value" => 7}}
+          assert_received {:http, 1, _}
+          complete
+        end
+
+      assert result.usage.accounting["cost"]["quality"] == "estimated"
+      assert_in_delta result.cost_cents, cents, 0.000001
+      refute_received {:effect, _}
+      refute_received {:http, _, _}
+    end
   end
 
   defp tool do

@@ -4,7 +4,9 @@ defmodule ExAgent.Memory.ETS do
 
   A GenServer owns a protected named ETS table: reads go straight to the table
   and writes are serialized through the owner, which checks the expected
-  version. Contents are lost when the table's owner stops. The library starts a
+  version. Versions are opaque positive integers unique within this VM. A new
+  owner of the same table name issues fresh versions. Contents are lost when
+  the table's owner stops. The library starts a
   default table named `ExAgent.Memory.ETS` (`:ets` in `ExAgent.Memory.tool/2`);
   start more under your own supervisor:
 
@@ -15,6 +17,9 @@ defmodule ExAgent.Memory.ETS do
 
   @behaviour ExAgent.Memory
   use GenServer
+
+  # Keep VM-issued versions above the old per-owner counters on live upgrades.
+  @version_base 0x1_0000_0000_0000_0000
 
   @doc false
   def start_link(opts \\ []) do
@@ -34,9 +39,7 @@ defmodule ExAgent.Memory.ETS do
   @impl GenServer
   def init(name) do
     table = :ets.new(name, [:set, :protected, :named_table, read_concurrency: true])
-    # Versions come from one table-wide counter, so a scope deleted and created
-    # again never reuses a version a stale writer could still expect.
-    {:ok, {table, 0}}
+    {:ok, table}
   end
 
   @impl ExAgent.Memory
@@ -57,7 +60,9 @@ defmodule ExAgent.Memory.ETS do
   end
 
   @impl GenServer
-  def handle_call({:store, scope, expected, files}, _from, {table, counter} = state) do
+  def handle_call(request, from, {table, _legacy_counter}), do: handle_call(request, from, table)
+
+  def handle_call({:store, scope, expected, files}, _from, table) do
     current =
       case :ets.lookup(table, scope) do
         [{^scope, version, _}] -> version
@@ -66,15 +71,16 @@ defmodule ExAgent.Memory.ETS do
 
     cond do
       current != expected ->
-        {:reply, {:error, :conflict}, state}
+        {:reply, {:error, :conflict}, table}
 
       files == %{} ->
         :ets.delete(table, scope)
-        {:reply, {:ok, 0}, state}
+        {:reply, {:ok, 0}, table}
 
       true ->
-        :ets.insert(table, {scope, counter + 1, files})
-        {:reply, {:ok, counter + 1}, {table, counter + 1}}
+        version = @version_base + System.unique_integer([:positive])
+        :ets.insert(table, {scope, version, files})
+        {:reply, {:ok, version}, table}
     end
   end
 end

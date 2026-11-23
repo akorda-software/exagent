@@ -24,64 +24,194 @@ The application chooses a stable ID and obtains the namespace from authenticated
 application state. Do not derive authority from model text or convert arbitrary
 tenant names to atoms. `chat/3` is synchronous and returns `{:error, :busy}` while
 another run is active.
+Server and Session require known, unique startup option keys. Combine defaults
+with `Keyword.merge(defaults, overrides)` to give overrides precedence.
+
+When either runtime uses a Store, pass metadata that encodes as a JSON object,
+such as `metadata: %{team: "support"}`. The runtime encodes it once at
+startup, before reading the Store. A scalar, an array or a value that Jason
+cannot encode returns `{:error, {:restore_failed, :invalid_metadata}}`.
+Snapshots use the resulting object, including Server continuation snapshots.
+PubSub events carry the original host value. Storeless runtimes accept event
+metadata without encoding it.
+
+`chat/3` and `resume/2` return `{:error, :result_unconfirmed}` if the call exits
+without a reply. The turn may still be running or have completed. For `chat/3`, supply and
+keep a `:request_id` to correlate events, and check events or history before
+sending again. For `resume/2`, the request ID comes from the record. Read the record
+with `Continuation.get/2` and [recover an expired claim](durability-and-approvals.md#recover-uncertainty-explicitly)
+before deciding whether to resume the same execution.
+
+To reach the same conversation after a supervised restart, add
+`{Registry, keys: :unique, name: MyApp.Conversations}` to your application's
+supervision tree. Pass `name: {:via, Registry, {MyApp.Conversations, {namespace, id}}}`
+to `start_agent/1` and use that via tuple when calling `Server.chat/3`.
+A second start with the same registered name returns `{:error, {:already_started, pid}}`
+while the owner is running. The registry enforces one owner for that name on the local node.
+
+If you omit `:agent_id`, the child specification creates one. A replacement
+started from that specification keeps the ID and event topic, gets a fresh
+`emitter_id`, and can restore its last confirmed state from the Store.
+Each `AgentSupervisor.start_agent/1` call builds a new specification. Supply
+a stable `:agent_id` when starting the conversation again after a deployment
+or an explicit stop.
+
+The Server rejects a malformed prompt before starting or queuing the request.
+Handle `{:error, :invalid_prompt}` or `{:error, {:invalid_prompt_part, index}}`
+at submission. The index starts at zero.
+
+`Server.chat/3` accepts a caller wait of `:infinity` or an integer from zero
+through 4,294,967,295 milliseconds. Other values raise `ArgumentError` before
+admission. A valid wait can expire while the Server continues the turn.
+Use the supplied request ID to check its events before submitting it again.
 
 ## Subscribe before asynchronous admission
+
+The selective `receive` below suits a short-lived caller. In a long-lived GenServer
+or LiveView, subscribe once per topic and consume each event in `handle_info/2`,
+matching its namespace, conversation and request ID. [LiveView events and reconnect](../development/framework-integrations.md#liveview-events-and-reconnect)
 
 ```elixir
 alias ExAgent.{Event, PubSub, Server}
 
 pubsub = PubSub.normalize(:local)
-topic = Event.agent_topic("docs-conversation", "docs-workspace")
-:ok = PubSub.subscribe(pubsub, topic)
-{:ok, request_id} = Server.send_message(server, "Continue asynchronously.")
+namespace = "docs-workspace"
+conversation_id = "docs-conversation"
+topic = Event.agent_topic(conversation_id, namespace)
 
-receive do
-  {:exagent_event, %Event{namespace: "docs-workspace",
-    request_id: ^request_id, type: :run_finished, payload: payload}} ->
-    payload.output
-after
-  2000 -> {:error, :event_not_observed}
+with :ok <- PubSub.subscribe(pubsub, topic),
+     {:ok, request_id} <- Server.send_message(server, "Continue asynchronously.") do
+  receive do
+    {:exagent_event, %Event{namespace: ^namespace, agent_id: ^conversation_id,
+      request_id: ^request_id, type: type, payload: payload}}
+    when type in [:run_finished, :run_failed, :run_paused, :server_request_cancelled] ->
+      {type, payload}
+  after
+    2000 -> {:error, :event_not_observed}
+  end
 end
 ```
 
-Match the namespace and request ID for the authenticated screen or job. Handle
-`run_failed` and `server_request_cancelled` as well as `run_finished` in production.
-The snippet shows the success path with a local Test model; its two-second wait
-is an example receive timeout, not a provider deadline.
+Match the namespace, conversation and request ID for the authenticated screen or job. On
+`:run_paused`, this attempt has stopped and `payload.continuation` identifies
+the saved execution. Load its pending approvals from the authorized store.
+Resuming can emit further events with the same request ID. If the receive
+times out, check the Server or stored state before deciding whether to retry.
+
+On `:tool_call_finished`, `payload.status` is the tool return's status.
+With `:unknown`, the effect may have happened. Check the external receipt
+before retrying. [Reconcile a persisted effect](durability-and-approvals.md#reconcile-an-effect)
+
+To correlate a new request with your own system, pass a UTF-8 `:request_id`
+of 1 to 512 bytes. An invalid ID returns `{:error, :invalid_request_id}`
+at admission. Omit the option or pass `nil` or `false` to generate an ID.
+Different conversations may reuse a request ID. Within one conversation, use
+a distinct ID for each submission you need to track separately.
+
+With continuations enabled, a terminal event's `payload.persistence` reports the
+Server state and record revision at the end of that attempt. By the time you
+read `Server.health/1`, the next queued request may already be running.
 
 `send_message/3` acknowledges **volatile queue admission**, not completed work.
-It admits up to `max_pending` queued requests, then returns
-`{:error, :queue_full}`. PubSub events are not a durable queue: reconnect using
-`Server.history/1`, `Server.health/1` or confirmed Store data.
+The Server admits up to `max_pending` queued requests, then returns
+`{:error, :queue_full}`.
+Server requests reject unknown and duplicate option keys before admission.
+Use `Keyword.merge(defaults, overrides)` when combining request options.
+`send_message/3`, `steer/3` and `stream/3` return `{:error, :delivery_unconfirmed}`
+when the admission call exits without a reply. The turn may still run. Supply
+and keep your own `:request_id` before calling if you need to track it after a
+lost acknowledgement. Check correlated events or confirmed state before resending.
+When a request enters the queue, subscribers receive `:server_request_queued`
+with its `request_id`, a nil `run_id` and `payload.position` (`:back` for
+`send_message/3`, `:front` for `steer/3`). The same `request_id` identifies
+the run when it starts. After reconnecting, read `Server.history/1`,
+`Server.health/1` or confirmed Store data. Queue events have no replay.
 
 For Phoenix, use `{ExAgent.PubSub.Phoenix, MyApp.PubSub}` after your application
 starts that PubSub. [Framework recipes](../development/framework-integrations.md)
 show the authenticated host boundary for LiveView and Oban.
+
+On a Session topic, filter by `event.participant_id` to follow a particular
+member. For example, a turn taken by participant `7` that hands control to
+participant `"7"` emits `:shared_state_updated` with ID `7`, followed by
+`:session_turn_changed` with ID `"7"`. Both events refer to the same
+checkpoint revision. Join and leave events identify the affected member.
+Lifecycle events leave this field `nil`, including `:session_started`,
+whose payload names the first participant. When exporting events to JSON,
+use integer or UTF-8 string IDs to preserve their identity across runtimes.
+
+For a terminal result, `payload.output_text` contains displayable text when
+the original output was a UTF-8 string. If a host value cannot be encoded,
+the event carries `%{serialization_error: true}` in `payload.output` and
+`nil` in `payload.output_text`. A failed conversion of history, pending
+response or usage leaves that field `nil`. The caller of `Server.chat/3`
+receives the original result, and `payload.persistence` describes the checkpoint.
+
+If event broadcasting fails, the Server or Session logs a warning and
+continues. If the bus restarted, subscribe again and refresh the authorized
+conversation state to catch up on missed events.
+
+If a turn needs event delivery, wait for `PubSub.subscribe/2` to return
+`:ok` before submitting it. An error of the form
+`{:error, {:pubsub_subscription_unconfirmed, operation, module}}` means the registration
+may already have changed. With Local or Phoenix, once the bus is available,
+confirm `unsubscribe/2` for that topic from the subscribing process, subscribe
+once if still needed, and refresh the conversation from its authorized state.
+
+When a process switches conversations, call `PubSub.unsubscribe(pubsub, old_topic)`
+before subscribing to the new topic. Local and Phoenix remove all of the caller's
+registrations for the old topic. Continue checking the active namespace and
+conversation ID when handling messages already in the mailbox.
 
 ## Stream a one-shot run
 
 ```elixir
 agent = ExAgent.new(model: %ExAgent.Models.Test{label: "Hello from Elixir"})
 
-events = ExAgent.run_stream(agent, "Hello!") |> Enum.to_list()
-{:result, result} = List.last(events)
-result.output
-# => "Hello from Elixir"
+ExAgent.run_stream(agent, "Hello!")
+|> Enum.reduce(nil, fn
+  {:delta, text}, nil ->
+    IO.write(text)
+    nil
+
+  terminal, nil ->
+    terminal
+end)
+# Prints "Hello from Elixir" as the deltas arrive.
+# Returns {:result, result} or {:error, error}.
 ```
 
 The stream emits `{:delta, text}`, then `{:result, result}` or `{:error, error}`.
 Deltas can span tool and corrective-output requests; they are provisional until
-the final validated result. Enumerate once: a second enumeration starts a new
-run. Halting closes owned resources; a suspended stream continuation must be
-resumed or halted by its owner.
+the final validated result. A tool may already have performed its action
+before the first delta arrives. If you stop reading, check the outcome with
+the system that performed the action before retrying. Enumerating the same
+stream again starts a fresh run and can repeat the action. Halting closes
+owned resources. Resume or halt a suspended stream continuation from the
+process that started enumeration. Either instruction raises `ArgumentError`
+from another process. With a persisted continuation, halting during a model request
+can leave its outcome uncertain. See [Reconcile an effect](durability-and-approvals.md#reconcile-an-effect).
+
+The stream releases its worker and guardian before your reducer receives the
+terminal event. Suspending on a delta keeps the stream open for further demand.
+If the guardian is unresponsive, cleanup can delay delivery of the terminal
+while the owner waits up to one second before forcing shutdown.
+
+Per model request, the run retains up to 4,096 text and thinking fragments
+combined. Cumulative usage updates replace the previous snapshot, and tool
+argument previews go to the callback. Both are outside that fragment count.
+Custom streaming adapters should honor the request deadline and release their
+resources when enumeration halts.
 
 ## Run work in the background
 
 A long tool call blocks the run and is killed by its timeout. `ExAgent.Jobs`
-runs it as a supervised background job instead: the call returns a job id at
-once, and the model can keep working or answer the user.
+runs it as a supervised background job. Once the store acknowledges the
+start, the model receives a job ID and can keep working or answer the user.
 
 ```elixir
+require Logger
+
 children = [{ExAgent.Jobs, name: MyApp.Jobs}, ...]
 
 research =
@@ -90,7 +220,12 @@ research =
     name: "research",
     description: "Research a topic in depth. Takes minutes.",
     agent: research_agent,
-    notify: fn job, _ctx -> ExAgent.Jobs.notify_server(MyApp.Chat, job) end
+    notify: fn job, _ctx ->
+      with {:error, reason} <- ExAgent.Jobs.notify_server(MyApp.Chat, job) do
+        category = if is_atom(reason), do: reason, else: :admission_error
+        Logger.warning("Notification for job #{job.id} returned #{category}")
+      end
+    end
   )
 
 crawl = ExAgent.Jobs.background(crawl_tool, jobs: MyApp.Jobs)
@@ -98,22 +233,147 @@ crawl = ExAgent.Jobs.background(crawl_tool, jobs: MyApp.Jobs)
 agent = ExAgent.new(model: model, tools: [research, crawl | ExAgent.Jobs.tools(MyApp.Jobs)])
 ```
 
+`Jobs.background/2` checks the tool when building the wrapper. Set
+`takes_ctx: true` for a callback receiving the run context and arguments,
+or `takes_ctx: false` for a callback receiving only arguments. A missing
+callback, a mismatched arity or a non-boolean flag raises `ArgumentError`.
+
 `ExAgent.Jobs.tools/2` adds `job_status`, `wait_job` and `cancel_job`. With
 `notify_server/2`, a finished job sends its result to the Server conversation as
 a message marked as coming from the runtime, which starts a new turn through the
-ordinary queue. No message is sent when `wait_job` already returned the result.
+ordinary queue. A live waiter already registered when the job finishes can
+suppress the notification. A later `wait_job` reads the retained result and
+leaves any queued notification in place, so it can still start another turn.
+Omit `:notify` to get results only by querying the job, or correlate both
+deliveries by `job_id`.
+
+The completion callback in the example receives a terminal job. If you
+deliver results after polling, check the status in the returned snapshot.
+`Jobs.notify_server/2` returns `{:error, :job_running}` for a running
+snapshot, even if the job finished after you read it. Fetch the current
+job with `Jobs.status/2` or `Jobs.wait/3` to obtain the result. To start an
+intentional progress turn, call
+`ExAgent.Server.send_message(server, ExAgent.Jobs.notification(running))`.
+
+Jobs counts outstanding notifications separately from running work. Both limits
+use `:max_running`. A job with `:notify` reserves capacity for the callback at
+admission. An occupied notification slot can make a start with `:notify` return
+`{:error, :busy}` while jobs without a notification can still start. Keep the
+callback short. Waiting inside it for another job with `:notify` in the same
+store can hit this limit. `notify_server/2` can hold the slot while it waits for
+the Server's admission reply.
+
+Jobs discards the return value of `:notify`, so handle delivery errors inside
+the callback. On `{:error, :queue_full}` the Server refused the turn. The host
+can resend the notification when the queue has room.
+
+On the conversation topic, the notification turn carries the job ID as its
+`request_id`. If `Jobs.notify_server/2` returns `{:error, :delivery_unconfirmed}`,
+the turn may still run. Check observed events or conversation history before
+resending the notification. Reusing the same ID can start another turn.
+
+Job names appear in status responses and Server notification text. Use a
+valid UTF-8 label. For an opaque binary identifier, one option is
+`Base.url_encode64(id, padding: false)`. An invalid byte sequence raises
+`ArgumentError` when the host submits a job or builds a background tool.
+
+For structured results, Jobs encodes the value once and validates the complete
+JSON in the job process before applying `:max_result_bytes`. If a custom
+encoder raises, throws, exits, emits malformed JSON or duplicate keys, or
+exceeds Jason's numeric decoding limits, Jobs uses bounded Elixir inspect
+text for the returned value. The completed job keeps its success status.
+A callback can return UTF-8 text directly when
+the intended result is a text document.
+
+For host calls to `Jobs.start/4`, `{:error, :unavailable}` means the store
+was absent before sending. On `{:error, {:delivery_unconfirmed, job_id}}`,
+query the original job by ID when the store is reachable.
+
+For `Jobs.cancel/2`, `{:error, :unavailable}` also means the store was absent
+before sending. On `{:error, :result_unconfirmed}`, the request may have
+stopped the job. Check `Jobs.status/2` with the same ID when the store is
+reachable. `cancel_job` reports `"unknown"` with that ID and points the
+agent to `job_status`. A repeated cancellation returns the existing result
+if the job has already finished and the store still retains it. A caller
+linked to a failing store can still exit through the link.
+
+If the store takes over five seconds to acknowledge a submission, a tool still
+waiting for the reply returns `"unknown"` with its job ID. With a shorter agent
+`:tool_timeout`, the run can fail with an `:unknown` tool outcome and no job ID
+even if the queued job later starts. Before resubmitting, check the completion notification
+or look up the operation using the host's business key.
+
+A job's `:timeout` starts at admission and includes result encoding. A separate
+process stops the job task even when the Jobs store is busy. The worker also
+checks the deadline after preparing the result. If the deadline has been
+reached, the job reports `:timeout` and discards the value. Close to the
+deadline the timer can still stop the worker before it sends its reply.
+A reply sent on time is preserved. Uninterruptible native code can delay the task's
+exit, and completed effects remain. The store still has to process the exit
+or result before callers and notifications see the terminal status.
+
+If an overloaded store processes completion after a local
+`Jobs.wait/3` call has timed out, the job remains eligible for notification.
+Job interruptions expose a failure category and ask the reader to verify
+effects. A failed background agent also asks the reader to verify effects
+when its retained new history contains an `:unknown` tool result.
+Return `{:error, "message for the reader"}` to supply deliberate
+text for status tools and notifications.
+
+`Jobs.agent_tool/1` checks static `:run_opts` when building the tool and
+checks options returned by a callback before submitting a job. Use known,
+unique run option keys and decoded ExAgent messages for `:message_history`.
+Malformed options returned by the callback produce `"not_started"` without
+a job ID. The callback itself is host code. If it raises or exits before
+returning options, its own effects can remain uncertain. A valid deadline
+can still expire when the background job runs.
+
+If a background agent pauses for approval, `job_status` reports `"failed"`
+and explains why. Use the child's configured store and execution ID to
+[review and resume the pending run](durability-and-approvals.md#use-persisted-approval).
+The original job keeps its terminal status.
 The job output is marked as data, but it reaches the model as a user message:
 treat it as untrusted, like any tool result. Jobs are volatile and bounded (`:max_running`, `:max_finished`,
 `:max_result_bytes`, `:timeout`). A job runs outside the run that started it:
 that run's deadline, usage limits and cancellation do not apply, and permissions
 see only the start.
 
+For a host dashboard, `ExAgent.Jobs.list(MyApp.Jobs, status: :running, limit: 10)`
+returns up to ten active jobs, newest by start time first. For recent failures,
+use `status: :failed`. A local store filters its retained jobs before sending
+the reply, so the dashboard only receives the selected job structs and their
+results. Across nodes, the caller filters the full list for compatibility with
+stores running older releases.
+
 ## Cancel and checkpoint
 
-`Server.abort/1` cancels in-flight work and is idempotent. It does not reverse a
-tool effect. With a Store configured, a failed save retains the new state in
+`Server.abort_run(server, run_id)` targets the active run shown in a
+`:run_started` event. If that run has finished or paused, it returns
+`{:error, :run_not_active}`. A resumed continuation keeps its run ID.
+`Server.abort/1` acts on the Server's current work, so repeating it can cancel
+the next queued turn once it starts. Tool effects already performed remain in
+effect. The Server forcibly stops its direct run task and waits for it to
+exit. Owned descendants are cleaned up by their own monitors. A remote
+operation may still complete, and a native call that cannot be interrupted
+can delay local task termination.
+
+With a Store configured, a failed save retains the new state in
 memory and blocks further mutations. Retry `Server.checkpoint/1` to save that
 state, rather than submitting the prompt again.
+
+`abort/1`, `abort_run/2`, `reset/1`, `checkpoint/1` and `set_model/2` return
+`{:error, :result_unconfirmed}` when the call exits without a reply.
+
+- For cancellation, check terminal events for the original run ID or inspect its
+  continuation record. Use `abort_run/2` to target the intended run. A
+  `:run_not_active` reply only establishes that the run is no longer active.
+- Check the history and revision before repeating `reset/1`. A later turn may
+  already have added new history.
+- Use `checkpoint/1` to retry the pending save on a live Server. After a restart,
+  inspect the restored history or continuation record.
+- Configure the desired model when restarting. On a live Server, check for
+  intervening changes before repeating `set_model/2`. Replacing a stateful
+  model can reset its progress.
 
 [Durability and approvals](durability-and-approvals.md) explains the difference
 between conversation snapshots and resumable execution.

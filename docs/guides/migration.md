@@ -10,8 +10,8 @@ review each boundary it uses before resuming existing conversations or jobs.
 {:exagent, "~> 2.0"}
 ```
 
-Use Elixir 1.18/OTP 28 or Elixir 1.20/OTP 29. Update the application lock for ReqLLM 1.30
-and the declared decoder/HTTP dependency floors. When the application supplies
+Use Elixir 1.18/OTP 28 or Elixir 1.20/OTP 29. Update the application lock for
+the ReqLLM range and decoder/HTTP dependencies declared by your ExAgent version. When the application supplies
 credentials itself, set this before startup:
 
 ```elixir
@@ -23,26 +23,32 @@ trusted application configuration, outside prompts, snapshots and trace payloads
 
 ## 1. Run failures retain progress
 
-Operational failures carry the original cause and last known progress:
+Operational failures carry the original cause and last known progress.
+Pass your application's options in `run_opts`.
 
 ```elixir
-case ExAgent.run(agent, prompt) do
-  {:ok, result} ->
-    deliver_validated_output(result.output)
+case ExAgent.run(agent, prompt, run_opts) do
+  {:ok, %{status: :succeeded, output: output}} ->
+    deliver_validated_output(output)
+
+  {:ok, %{status: :paused, continuation: reference}} ->
+    {:paused, reference}
 
   {:error, %ExAgent.RunError{reason: reason, partial: partial}} ->
     record_failure(reason, partial)
 end
 ```
 
+Keep the reference from a paused run for the
+[approval workflow](durability-and-approvals.md#use-persisted-approval).
 The two functions are application callbacks. Update nested error patterns to
-inspect `RunError.reason`; inspecting only the outer error tuple loses the cause.
+match the original cause in `RunError.reason`.
 Invalid construction options can still raise before execution.
 
-Keep `partial` for reconciliation. A completed tool followed by a model failure
-is not permission to repeat the tool. Live results contain configured model
-state and can contain credentials; persist message codecs or deliberate safe
-projections rather than the complete result/error.
+Keep `reason` and `partial` in trusted application code for reconciliation.
+Check the outcome before repeating an effect after a model failure. Live results
+and errors can contain credentials and application data. Persist history with
+the message codec and send deliberate safe projections to logs and exporters.
 
 An incomplete response stays outside executable history in
 `partial.pending_response`. Its duplicate error copy may replace large parts with
@@ -87,6 +93,15 @@ or route rejects. OpenAI's supported continuation versions remain separate.
 Pre-envelope or unbound routed history cannot be silently upgraded: reconcile
 the old conversation and start a fresh one with the current configuration.
 
+Finish pending Chat tool runs that lack endpoint evidence using the original
+release and endpoint before upgrading. This includes OpenAI `:chat_tools_v1`
+records with `reasoning_mode: nil` and no binding, and OpenAI `:none` or
+OpenRouter bindings with `"endpoint" => nil`. It also applies to paused
+approvals and these profiles inside a Fallback. For uncertain effects, use
+independent evidence to resolve the original effect before starting a new run
+with a new ID. The provider's current URL cannot establish where an earlier
+request went.
+
 `zai:` resolves the stock ZAI provider. OpenCode Go/Zen require explicit gateway
 specifications and endpoints; do not treat those aliases as interchangeable.
 Custom implementations of `ExAgent.Model` remain supported.
@@ -94,8 +109,10 @@ Custom implementations of `ExAgent.Model` remain supported.
 ### Timeouts and retention
 
 Receive inactivity timeout precedence is request `ModelSettings.timeout`, model
-`http_options[:receive_timeout]`, then 60,000 ms. Stock pool checkout also uses that
-receive value; there is no separate exposed pool timeout.
+`http_options[:receive_timeout]`, then 60,000 ms. A run deadline can shorten the
+selected timeout. Set an explicit request timeout to override a shorter instance
+default. Stock ReqLLM also uses a finite receive timeout as its pool-checkout
+default.
 
 `total_timeout:` bounds one buffered operation and may inherit the ReqLLM default
 when nil. Streaming nil means 60,000 ms; explicit stream values are 1–300,000 ms.
@@ -130,7 +147,7 @@ response, rather than the original wire representation, is validated.
 
 Server async calls acknowledge volatile admission with a request ID. Completion
 arrives through versioned `ExAgent.Event` envelopes. Derive the namespace from
-authenticated application state and match both namespace and request ID.
+authenticated application state and match the namespace, conversation and request ID.
 Events are notifications; query Server history/health on reconnect.
 
 ### Minimal runtime integration recipe
@@ -155,12 +172,13 @@ pubsub = PubSub.normalize(:local)
 )
 {:ok, request_id} = Server.send_message(server, "Hello")
 %{server: server, namespace: namespace, request_id: request_id,
-  cancel: fn -> Server.abort(server) end}
+  cancel: fn run_id -> Server.abort_run(server, run_id) end}
 ```
 
 For Phoenix use `{ExAgent.PubSub.Phoenix, MyApp.PubSub}` after starting the host's
-PubSub. Keep the same topic/envelope checks. Repeated abort is harmless, but
-closing a UI caller does not itself prove an admitted external effect stopped.
+PubSub. For the matching conversation and request in that namespace, bind the cancel button to the
+`run_id` from `:run_started`. A late click returns `{:error, :run_not_active}`
+once a different run is active. Closing the UI can leave admitted work running.
 
 ## 6. Migrate snapshots and persisted approvals deliberately
 
@@ -174,6 +192,11 @@ With a Store, positive completion acknowledgement follows a confirmed save.
 `CheckpointError` retains the new state and blocks further mutations while dirty.
 Retry `Server.checkpoint/1` or `Session.checkpoint/1` to save that same transition;
 do not run the prompt, tool or state-change callback again.
+
+For `Store.Postgres` and `Memory.Postgres`, pass `Repo` or `{Repo, []}` for
+the default table. A custom table takes exactly one option, as in
+`{Repo, table: "archive"}`. If the table name comes from the environment,
+check that it is set before constructing this tuple.
 
 Applications provide their Repo/database lifecycle for `Store.Postgres` and run
 `Store.Postgres.migrate/1`. A typed Session supplies `shared_state_codec:` on
@@ -194,6 +217,8 @@ or reported quality, costs are estimated cents and missing values remain unknown
 Parent totals include descendants; do not add inclusive parent and child totals.
 Strict token/cost limits reject normalized accounting. Opt into estimated
 thresholds with a finite request limit if that contract fits your application.
+When upgrading to ReqLLM 1.31, check estimated budgets against provider charges.
+A reported USD charge, including zero, takes precedence over the catalogue estimate.
 
 Native OpenTelemetry is optional. The application owns its SDK, processors and
 exporter. Use `ExAgent.Observability.ReqLLM.attach/1` once when also tracing ReqLLM

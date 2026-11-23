@@ -99,6 +99,7 @@ def main():
     source = Path(__file__).resolve().parent
     (project / "lib").mkdir()
     shutil.copy2(source / "grpc_exporter.ex", project / "lib/grpc_exporter.ex")
+    shutil.copy2(root / "lib/exagent/call_timeout.ex", project / "lib/call_timeout.ex")
     shutil.copy2(root / "lib/exagent/observability/bounded_processor.ex",
                  project / "lib/bounded_processor.ex")
     shutil.copy2(source / "probe.exs", project / "probe.exs")
@@ -140,6 +141,7 @@ def main():
         "test/support/otlp_transport/grpc_exporter.ex": sha256(project / "lib/grpc_exporter.ex"),
         "test/support/otlp_transport/probe.exs": sha256(project / "probe.exs"),
         "test/support/otlp_transport/run.py": sha256(Path(__file__).resolve()),
+        "lib/exagent/call_timeout.ex": sha256(project / "lib/call_timeout.ex"),
         "lib/exagent/observability/bounded_processor.ex": sha256(project / "lib/bounded_processor.ex"),
     }
     (work / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

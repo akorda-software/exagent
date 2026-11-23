@@ -221,8 +221,6 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
 
     opts = [
       deps: %{owner: parent},
-      session_id: sid,
-      participant_id: "worker",
       estimate_cost: fn usage ->
         :atomics.add(prices, 1, 1)
         assert {usage.input_tokens, usage.output_tokens} == {3, 2}
@@ -429,8 +427,6 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
     opts = [
       deps: %{owner: owner, lane: "parent"},
       stream_text: true,
-      session_id: sid,
-      participant_id: "worker",
       estimate_cost: fn priced_model, usage ->
         assert {usage.input_tokens, usage.output_tokens} == {3, 2}
         assert priced_model in [parent_model, child_model]

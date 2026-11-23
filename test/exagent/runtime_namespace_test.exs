@@ -4,6 +4,22 @@ defmodule ExAgent.RuntimeNamespaceTest do
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Participant
 
+  test "v1 storage prefixes cover each kind and never match another canonical namespace" do
+    aliases = ["a", "aa", "aaa", "aaaX", "é", "é", "😀", "t_", "t%", "a\"", "a\\", "a\n"]
+    aliases = aliases ++ ["with-hyphen", String.duplicate("ñ", 256)]
+    assert ExAgent.RuntimeIdentity.namespace_prefix(nil) == nil
+
+    for namespace <- aliases, kind <- [:agent, :session], id <- ["", "x", "é%", "\""] do
+      prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace)
+      assert {:ok, key} = ExAgent.RuntimeIdentity.key(namespace, kind, id)
+      assert String.starts_with?(key, prefix)
+
+      for other <- aliases, other != namespace do
+        refute String.starts_with?(key, ExAgent.RuntimeIdentity.namespace_prefix(other))
+      end
+    end
+  end
+
   # One shared backend, keyed exactly as an external snapshot-only Store would
   # be. The journal deliberately survives every runtime owner in each test.
   defmodule Journal do
@@ -105,6 +121,94 @@ defmodule ExAgent.RuntimeNamespaceTest do
     owner = self()
     journal = start_supervised!({Agent, fn -> %{data: %{}, events: [], io: 0, owner: owner} end})
     %{journal: journal, store: {Journal, journal}}
+  end
+
+  test "invalid startup options are rejected before registration or Store IO", ctx do
+    secret = "private startup value"
+    agent = ExAgent.new(model: "test")
+
+    for {module, label, opts} <- [
+          {Server, "Server", [agent: agent, name: __MODULE__.InvalidServer]},
+          {Session, "Session", [name: __MODULE__.InvalidSession]}
+        ],
+        {invalid, message} <- [
+          {[store: ctx.store, stroe: secret], "unknown or duplicate #{label} options: [:stroe]"},
+          {[store: nil, store: ctx.store], "unknown or duplicate #{label} options: [:store]"},
+          {[{:store, ctx.store}, {"store", secret}], "#{label} options must be a keyword list"}
+        ] do
+      error = assert_raise ArgumentError, message, fn -> module.start_link(opts ++ invalid) end
+      refute Exception.message(error) =~ secret
+      assert Process.whereis(opts[:name]) == nil
+      assert Agent.get(ctx.journal, & &1.io) == 0
+    end
+  end
+
+  test "independent child specifications get fresh identities and preserve invalid ID options" do
+    for {module, key} <- [{Server, :agent_id}, {Session, :session_id}] do
+      for opts <- [[], [{key, nil}], [{key, false}]] do
+        %{start: {^module, :start_link, [first]}} = module.child_spec(opts)
+        %{start: {^module, :start_link, [second]}} = module.child_spec(opts)
+        assert is_binary(first[key])
+        refute first[key] == second[key]
+      end
+
+      %{start: {^module, :start_link, [invalid]}} = module.child_spec([{key, nil}, {key, nil}])
+      assert_raise ArgumentError, ~r/duplicate/, fn -> module.start_link(invalid) end
+    end
+  end
+
+  test "stored runtimes validate metadata before loading and keep the host value in events",
+       ctx do
+    Process.flag(:trap_exit, true)
+    owner = self()
+    agent = ExAgent.new(model: %Model{owner: owner, label: "metadata"})
+    id = "metadata"
+    common = [store: ctx.store, pubsub: {Journal, ctx.journal}]
+
+    for {runtime, opts, turn, load} <- [
+          {Server, [agent: agent, agent_id: id], &Server.chat(&1, "go"),
+           &Store.load_agent_snapshot/2},
+          {Session, [participants: [Participant.new(id: "p")], session_id: id], &Session.start/1,
+           &Store.load_session_snapshot/2}
+        ] do
+      io = Agent.get(ctx.journal, & &1.io)
+
+      for invalid <- [
+            "tag",
+            ~D[2026-11-22],
+            %{renderer: fn -> :ok end},
+            Jason.Fragment.new(fn _ -> throw(:bad_metadata) end)
+          ] do
+        assert {:error, {:restore_failed, :invalid_metadata}} =
+                 runtime.start_link([metadata: invalid] ++ opts ++ common)
+      end
+
+      assert Agent.get(ctx.journal, & &1.io) == io
+      refute_received {:request, _, _, _}
+
+      fragment =
+        Jason.Fragment.new(fn _ ->
+          send(owner, :encoded_metadata)
+          ~s({"day":"2026-11-22"})
+        end)
+
+      raw = %{fixture: fragment}
+      assert {:ok, pid} = runtime.start_link([metadata: raw] ++ opts ++ common)
+      assert_received :encoded_metadata
+      assert {:ok, _} = turn.(pid)
+      assert {:ok, %{metadata: %{"fixture" => %{"day" => "2026-11-22"}}}} = load.(ctx.store, id)
+      refute_received :encoded_metadata
+
+      assert Agent.get(ctx.journal, fn s ->
+               List.last(s.events) |> elem(1) |> Map.fetch!(:metadata)
+             end) == raw
+
+      if runtime == Server, do: assert_received({:request, "metadata", "go", _})
+      GenServer.stop(pid)
+      assert {:ok, restored} = runtime.start_link(opts ++ common)
+      assert runtime.health(restored).persistence.revision == 1
+      GenServer.stop(restored)
+    end
   end
 
   test "same conversation ID in A, B and legacy restores only its own history and events", ctx do

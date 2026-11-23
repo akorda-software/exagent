@@ -71,6 +71,87 @@ defmodule ExAgent.SessionPersistenceTest do
   end
 
   describe "rehydrate across a restart (ETS)" do
+    test "a supervisor roster must be restorable before the first turn" do
+      Process.flag(:trap_exit, true)
+      start_supervised!({Store.ETS, table: __MODULE__})
+      store = {Store.ETS, __MODULE__}
+      participants = Enum.map(["s", "w", "observer"], &Participant.new(id: &1))
+      opts = [session_id: "roster", store: store, participants: participants]
+
+      for {supervisor, workers} <- [
+            {"s", ["w", "w"]},
+            {"s", ["absent"]},
+            {"s", ["s"]},
+            {"s", "w"},
+            {"absent", ["w"]}
+          ] do
+        policy = [supervisor: supervisor, workers: workers]
+
+        assert_raise ArgumentError, fn ->
+          Session.TurnPolicy.SupervisorPolicy.init([participants: participants] ++ policy)
+        end
+
+        assert {:error, {:restore_failed, {:policy_exception, ArgumentError}}} =
+                 Session.start_link(Keyword.put(opts, :policy, {:supervisor, policy}))
+
+        assert {:error, :not_found} = Store.load_session_snapshot(store, "roster")
+      end
+
+      opts = Keyword.put(opts, :policy, {:supervisor, supervisor: "s", workers: ["w"]})
+      assert {:ok, first} = Session.start_link(opts)
+      assert {:ok, "s"} = Session.start(first)
+      assert :ok = Session.join(first, id: "new")
+      assert {:ok, "w"} = Session.end_turn(first, "s")
+      assert :ok = Session.leave(first, "w")
+      assert Session.current(first) == "s"
+      GenServer.stop(first)
+
+      # The saved roster and rotation own the next turn after restart.
+      assert {:ok, restored} = Session.start_link(Keyword.put(opts, :participants, []))
+      assert {:ok, "new"} = Session.end_turn(restored, "s")
+      GenServer.stop(restored)
+    end
+
+    test "restarting the same child specification restores its generated ID and latest roster" do
+      start_supervised!({Store.ETS, table: __MODULE__})
+      survivor = Participant.new(id: "y", kind: :agent, ref: self(), metadata: %{label: "host"})
+
+      opts = [
+        store: {Store.ETS, __MODULE__},
+        shared_state: %{"count" => 0},
+        participants: [Participant.new(id: "x"), survivor]
+      ]
+
+      {:ok, supervisor} = Supervisor.start_link([{Session, opts}], strategy: :one_for_one)
+
+      try do
+        [{Session, first, :worker, _}] = Supervisor.which_children(supervisor)
+        assert {:ok, "x"} = Session.start(first)
+        assert {:ok, _, "y"} = Session.take_turn(first, "x", fn _ -> {:ok, %{"count" => 1}} end)
+        %{session_id: id, emitter_id: first_emitter} = Session.health(first)
+        assert "session_" <> _ = id
+        assert :ok = Session.leave(first, "x")
+        assert :ok = Session.join(first, id: "z")
+        assert {:ok, saved} = Store.load_session_snapshot(opts[:store], id)
+
+        :ok = Supervisor.terminate_child(supervisor, Session)
+        {:ok, replacement} = Supervisor.restart_child(supervisor, Session)
+        assert Session.status(replacement) == :running
+        assert Session.current(replacement) == "y"
+        assert Session.read_state(replacement) == %{"count" => 1}
+        assert %{session_id: ^id, emitter_id: next_emitter} = Session.health(replacement)
+        refute next_emitter == first_emitter
+
+        assert [^survivor, %Participant{id: "z", kind: :human, ref: nil}] =
+                 Enum.sort_by(Session.participants(replacement), & &1.id)
+
+        assert {:ok, ^saved} = Store.load_session_snapshot(opts[:store], id)
+        assert {:ok, "z"} = Session.end_turn(replacement, "y")
+      after
+        Supervisor.stop(supervisor)
+      end
+    end
+
     test "a fresh session restores shared_state + current + status" do
       id = "reh-#{unique()}"
       on_exit(fn -> Store.delete_session_snapshot(@ets, id) end)
@@ -131,6 +212,51 @@ defmodule ExAgent.SessionPersistenceTest do
       assert {:ok, "a"} = Session.start(session)
 
       GenServer.stop(session)
+    end
+
+    test "rejects participant IDs that cannot be checkpointed without blocking the session" do
+      Process.flag(:trap_exit, true)
+      id = "roster-#{unique()}"
+      on_exit(fn -> Store.delete_session_snapshot(@ets, id) end)
+      opts = [session_id: id, store: :ets, participants: [Participant.new(id: 10)]]
+      invalid_ids = [{:external, 2}, <<255>>]
+
+      for invalid_id <- invalid_ids do
+        invalid_opts = Keyword.put(opts, :participants, [Participant.new(id: invalid_id)])
+
+        assert {:error, {:restore_failed, :invalid_participants}} =
+                 Session.start_link(invalid_opts)
+      end
+
+      assert {:error, :not_found} = Store.load_session_snapshot(@ets, id)
+      {:ok, session} = Session.start_link(opts)
+      assert {:ok, 10} = Session.start(session)
+      assert {:ok, snapshot} = Store.load_session_snapshot(@ets, id)
+
+      assert {:error, :invalid_current} =
+               Snapshot.deserialize(Snapshot.serialize(%{snapshot | current: 10.0}))
+
+      for invalid_id <- invalid_ids do
+        assert {:error, :invalid_participants} = Session.join(session, id: invalid_id)
+      end
+
+      assert [%Participant{id: 10}] = Session.participants(session)
+      assert %{persistence: %{status: :confirmed, revision: 1}} = Session.health(session)
+      assert :ok = Session.checkpoint(session)
+      assert {:ok, ^snapshot} = Store.load_session_snapshot(@ets, id)
+
+      assert :ok = Session.join(session, id: "edición")
+      assert {:ok, "edición"} = Session.end_turn(session, 10)
+      GenServer.stop(session)
+
+      {:ok, restored} = Session.start_link(opts)
+      assert Session.current(restored) == "edición"
+      assert {:ok, 10} = Session.end_turn(restored, "edición")
+      GenServer.stop(restored)
+
+      {:ok, ephemeral} = Session.start_link(participants: [Participant.new(id: {:external, 2})])
+      assert {:ok, {:external, 2}} = Session.start(ephemeral)
+      GenServer.stop(ephemeral)
     end
 
     test "participant refs come from the app on restart (not the snapshot)" do

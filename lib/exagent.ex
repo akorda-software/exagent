@@ -70,7 +70,7 @@ defmodule ExAgent do
           tool_calls: non_neg_integer(),
           cost_cents: number() | nil,
           cost_status: :known | :unknown,
-          status: :succeeded | :failed | :cancelled | :running,
+          status: :succeeded | :failed | :cancelled | :running | :paused,
           usage_status: :complete | :partial,
           pending_response: Response.t() | nil
         }
@@ -78,12 +78,23 @@ defmodule ExAgent do
   @output_tool_name "final_result"
   @final_step_instruction "The step limit has been reached and tools can no longer be called. " <>
                             "Give your final answer now with the information you already have."
+  @agent_options ~w(model instructions output output_type output_mode tools model_settings
+                    output_retries tool_timeout max_steps on_max_steps max_payload_bytes
+                    max_history_bytes usage_limits capabilities output_validators name
+                    observability skills)a
+  @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
+                  stream_text estimate_cost deadline max_concurrent_requests on_progress
+                  observability trace_context permissions approve on_event run_id
+                  prepend_instructions usage_limits continuation parent_context
+                  observability_operation)a
 
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
   @doc """
   Build an agent from options. Use `:output` for the output spec.
+  Options must be a keyword list with known, unique keys. Pass `:permissions`
+  in the options for each run.
 
   Ecto output defaults to `output_mode: :tool`. Explicit `:native` sends a
   separate JSON schema to a model declaring native support; the actual changeset
@@ -93,9 +104,16 @@ defmodule ExAgent do
   schemas still fail as operational `RunError`s when running the agent; each
   run also checks that a prepared validator matches the tool's current schema.
 
+  `:tool_timeout` sets the default execution timeout for tools in milliseconds.
+  It must be a positive integer and defaults to 30_000.
+  `:max_steps` must be a positive integer (default 50). `:output_retries`
+  must be a non-negative integer (default 1). Use zero to disable output retries.
+
   Retention defaults are `max_payload_bytes: 1_048_576` and
-  `max_history_bytes: 8_388_608`, configurable from1 through64MiB. They measure
-  uncompressed Erlang external term size after decode, not live RAM. A tool may
+  `max_history_bytes: 8_388_608`, configurable from 1 byte through 64 MiB. They measure
+  uncompressed Erlang external term size after decode. Before a tool starts,
+  its payload limit must accommodate the reserved return, including 4 KiB for
+  usage and space for the call identity and an omission marker. A tool may
   already have performed its effect when its returned payload exceeds a limit:
   its outcome/identity are preserved with an explicit `payload_omitted` marker
   and a terminal RunError. Such history cannot be executed again automatically.
@@ -129,7 +147,18 @@ defmodule ExAgent do
   that step are not executed and the run fails with `:max_steps_exceeded`.
   """
   @spec new(keyword()) :: t()
-  def new(opts) when is_list(opts) do
+  def new(opts) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "ExAgent.new options must be a keyword list")
+
+    case Keyword.validate(opts, @agent_options) do
+      {:ok, _} ->
+        :ok
+
+      {:error, invalid} ->
+        raise ArgumentError, "unknown or duplicate ExAgent.new options: #{inspect(invalid)}"
+    end
+
     opts = ExAgent.Skills.expand(opts)
 
     model =
@@ -145,9 +174,9 @@ defmodule ExAgent do
       output_mode: Keyword.get(opts, :output_mode, :tool),
       tools: prepare_definition_tools(Keyword.get(opts, :tools, [])),
       settings: ModelSettings.new(Keyword.get(opts, :model_settings, [])),
-      output_retries: Keyword.get(opts, :output_retries, 1),
-      tool_timeout: Keyword.get(opts, :tool_timeout, 30_000),
-      max_steps: Keyword.get(opts, :max_steps, 50),
+      output_retries: integer_option!(opts, :output_retries, 0),
+      tool_timeout: integer_option!(opts, :tool_timeout, 1),
+      max_steps: integer_option!(opts, :max_steps, 1),
       on_max_steps: on_max_steps!(Keyword.get(opts, :on_max_steps, :error)),
       max_payload_bytes: Keyword.get(opts, :max_payload_bytes, 1_048_576),
       max_history_bytes: Keyword.get(opts, :max_history_bytes, 8_388_608),
@@ -157,6 +186,16 @@ defmodule ExAgent do
       name: Keyword.get(opts, :name),
       observability: Keyword.get(opts, :observability)
     }
+  end
+
+  defp integer_option!(opts, key, minimum) do
+    value = Keyword.get(opts, key, Map.fetch!(%__MODULE__{}, key))
+
+    unless is_integer(value) and value >= minimum do
+      raise ArgumentError, "#{inspect(key)} must be an integer of at least #{minimum}"
+    end
+
+    value
   end
 
   defp on_max_steps!(value) when value in [:error, :final], do: value
@@ -242,17 +281,31 @@ defmodule ExAgent do
   and `partial` preserves history, usage and the last confirmed model. Retrying
   the prompt is a new execution and can repeat effects.
 
+  Set usage limits on the agent with `new/1`. A non-nil `:usage_limits` run
+  option returns a `RunError` with reason `{:unsupported, {:run_option, :usage_limits}}`.
+  Pass options as a keyword list with known, unique keys. Invalid option lists
+  raise `ArgumentError` before execution, including at stream construction.
+
   Options:
     * `:deps`              — dependency value threaded into `RunContext`.
     * `:message_history`   — prior `Message.t()` list to continue from.
+      Malformed history raises `ArgumentError`. Restore JSON saved with
+      `ExAgent.Message.to_json/1` using `ExAgent.Message.from_json/1`.
     * `:max_payload_bytes`, `:max_history_bytes` — finite overrides of the
       definition's postdecode retention bounds. Results expose `:retention`
       measurements of history and public data, excluding live model/configuration.
     * `:model_settings`    — per-run settings overrides.
     * `:stream_text`       — stream model text through the same agent loop.
-    * `:estimate_cost`     — `(usage -> cents)` for a homogeneous model tree, or
-      `(model, usage -> cents)` for model-aware pricing; nil/`:unknown` remains
-      unknown. Monetary limits require a valid estimator before model admission.
+    * `:permissions`       — an `ExAgent.Permissions` policy or `nil` to add no policy.
+      Other values fail with `:invalid_execution_scope_options` before the model request.
+    * `:estimate_cost`     — a one-argument function of usage for a homogeneous
+      model tree, or a two-argument function of model and usage for model-aware
+      pricing. Return nonnegative cents for the usage supplied, or
+      `{:partial, cents}` when only some of it can be priced. The callback can
+      receive partial usage with both token subtotals. In either case of partial
+      coverage, only the subtotal counts toward estimated limits. Returning nil
+      or `:unknown` leaves the cost unknown.
+      Strict monetary limits require an estimator before model admission.
     * `:deadline`          — optional absolute monotonic milliseconds; inherited
       descendants may only shorten it. Admission and native IO timeouts honor it,
       but arbitrary application callbacks are not preempted.
@@ -260,8 +313,12 @@ defmodule ExAgent do
       saturated admission fails explicitly without adding a waiting queue.
     * `:on_progress`       — optional runtime callback receiving full result-shaped
       snapshots; these contain a live model and must not be exported as JSON.
-      While a batch is in flight, unresolved calls have `status: :unknown` in
-      these snapshots; final history replaces them with the collected outcomes.
+      In-flight batches include `:unknown` for unresolved calls and the
+      confirmed result before any after-tool hooks. In runs without a continuation,
+      progress incorporates each observed task completion, including content
+      transformed by its hooks and calls denied before execution. Continuation
+      progress uses the writer's confirmed evidence until the batch is collected.
+      Final history records outcomes in the original call order.
     * `:observability`     — optional `ExAgent.Observability.OpenTelemetry` config;
       overrides the agent default. `false` disables instrumentation for this run.
     * `:trace_context`     — ephemeral context captured with the OTel adapter;
@@ -269,14 +326,14 @@ defmodule ExAgent do
   """
   @spec run(t(), prompt(), keyword()) :: {:ok, result()} | {:error, term()}
   def run(agent, prompt, opts \\ []) do
-    opts = ExAgent.Continuation.Writer.bind_deadline(opts)
+    opts = opts |> run_options!() |> ExAgent.Continuation.Writer.bind_deadline()
     {prompt, prompt_check} = prompt_content(prompt)
     state = init_state(agent, prompt, opts)
 
     admission =
       with :ok <- prompt_check,
            :ok <- retention_input(state),
-           {:ok, _} <- ExAgent.Continuation.Writer.config(opts[:continuation]),
+           {:ok, _} <- single_agent_run_config(opts),
            do: :ok
 
     case admission do
@@ -297,24 +354,50 @@ defmodule ExAgent do
     end
   end
 
-  # Content lists are checked before admission; other prompt values keep their
-  # previous pass-through behaviour.
-  defp prompt_content(prompt) when is_list(prompt) do
+  @doc false
+  def run_options!(opts) do
+    unless Keyword.keyword?(opts), do: raise(ArgumentError, "run options must be a keyword list")
+
+    case Keyword.validate(opts, @run_options) do
+      {:ok, _} ->
+        :ok
+
+      {:error, invalid} ->
+        raise ArgumentError, "unknown or duplicate run options: #{inspect(invalid)}"
+    end
+
+    ExAgent.Message.validate_history_option!(Keyword.get(opts, :message_history, []))
+    opts
+  end
+
+  defp prompt_content(prompt) do
     case Part.User.normalize_content(prompt) do
       {:ok, content} -> {content, :ok}
       error -> {prompt, error}
     end
   end
 
-  defp prompt_content(prompt), do: {prompt, :ok}
+  defp single_agent_run_config(opts) do
+    if Enum.any?(Keyword.get_values(opts, :usage_limits), &(not is_nil(&1))),
+      do: {:error, {:unsupported, {:run_option, :usage_limits}}},
+      else: ExAgent.Continuation.Writer.run_config(opts)
+  end
 
-  @doc "Resume a persisted approval from an explicitly supplied trusted agent and configuration."
+  @doc """
+  Resume a persisted approval from an explicitly supplied trusted agent and configuration.
+  Set usage limits on the supplied agent. As in `run/3`, a non-nil `:usage_limits`
+  run option is rejected before loading the record.
+  Malformed option lists raise `ArgumentError` before accessing the record,
+  including at stream construction for `resume_stream/3`.
+  With valid configuration, a reference missing `:id`, `:record_id` or `:revision`
+  returns a run error with reason `:continuation_conflict`.
+  """
   def resume(agent, reference, opts \\ []) do
-    opts = ExAgent.Continuation.Writer.bind_deadline(opts)
+    opts = opts |> run_options!() |> ExAgent.Continuation.Writer.bind_deadline()
     state = init_state(agent, nil, opts)
 
-    with {:ok, config} when not is_nil(config) <-
-           ExAgent.Continuation.Writer.config(opts[:continuation]),
+    with {:ok, config} when not is_nil(config) <- single_agent_run_config(opts),
+         true <- match?(%{id: _, record_id: _, revision: _}, reference),
          true <- reference.id == config.id,
          {:ok, record} <- ExAgent.Store.load_record(config.store, :agent, config.id),
          true <-
@@ -399,12 +482,14 @@ defmodule ExAgent do
     state = %{state | trace_context: Observability.context(operation)}
     Observability.attributes(operation, %{"gen_ai.agent.name" => Observability.label(agent.name)})
     Observability.content(operation, :input, prompt)
+    run_metadata = %{agent: agent.name, telemetry_span_context: new_id("span")}
     start = System.monotonic_time()
 
-    ExAgent.Telemetry.execute([:run, :start], %{system_time: start}, %{
-      agent: agent.name,
-      prompt: prompt
-    })
+    ExAgent.Telemetry.execute(
+      [:run, :start],
+      %{system_time: System.system_time()},
+      Map.put(run_metadata, :prompt, prompt)
+    )
 
     result = protect(state, fn -> execute_scoped(state, opts) end)
     duration = System.monotonic_time() - start
@@ -420,6 +505,8 @@ defmodule ExAgent do
           )
         )
 
+        emit_run_stop(run_metadata, res, duration)
+
       {:ok, %{usage: usage, run_step: steps} = res} ->
         emit(
           %{state | run_step: steps},
@@ -434,23 +521,32 @@ defmodule ExAgent do
           )
         )
 
-        ExAgent.Telemetry.execute([:run, :stop], %{duration: duration}, %{
-          agent: agent.name,
-          usage: usage,
-          steps: steps
-        })
+        emit_run_stop(run_metadata, res, duration)
 
       {:error, %ExAgent.RunError{} = error} ->
         emit(%{state | run_step: error.partial.run_step}, :run_failed, %{reason: error.reason})
 
-        ExAgent.Telemetry.execute([:run, :exception], %{duration: duration}, %{
-          agent: agent.name,
-          reason: ExAgent.ErrorProjection.reason(error.reason)
-        })
+        ExAgent.Telemetry.execute(
+          [:run, :exception],
+          %{duration: duration},
+          Map.put(run_metadata, :reason, ExAgent.ErrorProjection.reason(error.reason))
+        )
     end
 
     unless opts[:observability_operation], do: Observability.run_result(operation, result)
     result
+  end
+
+  defp emit_run_stop(run_metadata, result, duration) do
+    ExAgent.Telemetry.execute(
+      [:run, :stop],
+      %{duration: duration},
+      Map.merge(run_metadata, %{
+        status: result.status,
+        usage: result.usage,
+        steps: result.run_step
+      })
+    )
   end
 
   @doc """
@@ -1150,7 +1246,10 @@ defmodule ExAgent do
         {:ok, state}
 
       config ->
-        with :ok <- continuation_model_preflight(state),
+        with {:ok, outputs} <- continuation_model_preflight_with_outputs(state),
+             :ok <- check_restored_final_step(state),
+             {:ok, prepared} <- prepare_agent_tools(state.agent.tools, outputs),
+             tools = Enum.map(state.agent.tools, &Map.fetch!(prepared, &1.name)),
              {:ok, pid, data} <-
                ExAgent.Continuation.Writer.open(state, config, opts[:continuation_record]) do
           error =
@@ -1160,12 +1259,30 @@ defmodule ExAgent do
             end
 
           attempt = if is_map(data), do: data["execution"]["attempt_id"]
-          {:ok, %{state | continuation: pid, continuation_error: error, attempt_id: attempt}}
+
+          {:ok,
+           %{
+             state
+             | agent: %{state.agent | tools: tools},
+               continuation: pid,
+               continuation_error: error,
+               attempt_id: attempt
+           }}
         end
     end
   end
 
+  defp check_restored_final_step(state) do
+    if match?(%{"cursor" => "batch"}, state.continuation_frame) and final_step?(state),
+      do: {:error, {:max_steps_exceeded, state.max_steps}},
+      else: :ok
+  end
+
   defp continuation_model_preflight(state) do
+    with {:ok, _} <- continuation_model_preflight_with_outputs(state), do: :ok
+  end
+
+  defp continuation_model_preflight_with_outputs(state) do
     {mode, outputs, allow_text, object} = run_output_config(state)
 
     tools =
@@ -1201,12 +1318,15 @@ defmodule ExAgent do
           },
           else: state.params
 
-      Model.validate_resume(
-        state.model,
-        state.request_messages || state.messages,
-        state.settings,
-        params
-      )
+      case Model.validate_resume(
+             state.model,
+             state.request_messages || state.messages,
+             state.settings,
+             params
+           ) do
+        :ok -> {:ok, outputs}
+        {:error, _} = error -> error
+      end
     end
   rescue
     _ -> {:error, :invalid_continuation_configuration}
@@ -1230,22 +1350,31 @@ defmodule ExAgent do
     * `{:delta, binary}` — incremental output text (one per model text chunk),
     * `{:result, map}` — the final result once the stream completes.
 
-  On failure it yields one `{:error, %ExAgent.RunError{}}` terminal. Deltas
+  Malformed run options raise `ArgumentError` when constructing the stream.
+  A failure during execution yields one `{:error, %ExAgent.RunError{}}` terminal. Deltas
   are provisional text from all model requests; the final output is validated
   by the same tools/output/hooks/limits loop as `run/3`.
 
+  The stream closes its worker and guardian before delivering the terminal
+  event, including when the consumer suspends on that event.
+
   Each enumeration starts a new run. Halting enumeration or killing its owner
   cancels the owned worker; effects already performed are not rolled back.
-  A suspended Enumerable continuation must be resumed or explicitly halted.
+  Resume or halt a suspended Enumerable continuation in the process that
+  started enumeration. Calling it with either instruction from another process
+  raises `ArgumentError`.
   """
   @spec run_stream(t(), prompt(), keyword()) :: Enumerable.t()
   def run_stream(agent, prompt, opts \\ []) do
-    ExAgent.RunStream.new(agent, prompt, opts)
+    ExAgent.RunStream.new(agent, prompt, run_options!(opts))
   end
 
-  @doc "Open a new lazy stream for a persisted continuation; the earlier paused stream stays terminal."
+  @doc """
+  Open a new lazy stream for a persisted continuation. The earlier paused
+  stream stays terminal. Options are checked at construction as in `run_stream/3`.
+  """
   def resume_stream(agent, reference, opts \\ []),
-    do: ExAgent.RunStream.resume(agent, reference, opts)
+    do: ExAgent.RunStream.resume(agent, reference, run_options!(opts))
 
   # ----- per-run state -----------------------------------------------------
   defmodule Run do
@@ -1407,24 +1536,27 @@ defmodule ExAgent do
 
   defp prepare_restored_output_retry(state), do: {:ok, state}
 
+  defp prepare_agent_tools(declared, outputs) do
+    Enum.reduce_while(declared, {:ok, %{}}, fn tool, {:ok, tools} ->
+      cond do
+        Map.has_key?(tools, tool.name) or Enum.any?(outputs, &(&1.name == tool.name)) ->
+          {:halt, {:error, {:duplicate_tool_name, tool.name}}}
+
+        true ->
+          case Tool.prepare(tool) do
+            {:ok, tool} -> {:cont, {:ok, Map.put(tools, tool.name, tool)}}
+            {:error, reason} -> {:halt, {:error, reason}}
+          end
+      end
+    end)
+  rescue
+    error -> {:error, {:execution_failed, error}}
+  end
+
   defp prepare_run(state) do
     {mode, outputs, allow_text, object} = run_output_config(state)
 
-    prepared =
-      Enum.reduce_while(state.agent.tools, {:ok, %{}}, fn tool, {:ok, tools} ->
-        cond do
-          Map.has_key?(tools, tool.name) or Enum.any?(outputs, &(&1.name == tool.name)) ->
-            {:halt, {:error, {:duplicate_tool_name, tool.name}}}
-
-          true ->
-            case Tool.prepare(tool) do
-              {:ok, tool} -> {:cont, {:ok, Map.put(tools, tool.name, tool)}}
-              {:error, reason} -> {:halt, {:error, reason}}
-            end
-        end
-      end)
-
-    case prepared do
+    case prepare_agent_tools(state.agent.tools, outputs) do
       {:ok, tools} ->
         selected? = state.continuation_frame && state.run_step > 0
         tools = if selected?, do: state.prepared_tools, else: tools
@@ -1653,13 +1785,18 @@ defmodule ExAgent do
            false <-
              Map.has_key?(tools, tool.name) or
                Enum.any?(state.params.output_tools, &(&1.name == tool.name)),
-           :ok <- validate_callable(tool),
+           :ok <- Tool.validate_invocation(tool),
            {:ok, prepared} <- Tool.prepare(tool) do
         {:cont, {:ok, Map.put(tools, tool.name, prepared)}}
       else
-        true -> {:halt, {:error, {:duplicate_tool_name, tool.name}}}
-        {:error, reason} -> {:halt, {:error, reason}}
-        _ -> {:halt, {:error, :invalid_tool_definition}}
+        true ->
+          {:halt, {:error, {:duplicate_tool_name, tool.name}}}
+
+        {:error, reason} ->
+          {:halt, {:error, reason}}
+
+        _ ->
+          {:halt, {:error, :invalid_tool_definition}}
       end
     end)
     |> case do
@@ -1675,10 +1812,6 @@ defmodule ExAgent do
         error
     end
   end
-
-  defp validate_callable(%Tool{takes_ctx: true, call: call}) when is_function(call, 2), do: :ok
-  defp validate_callable(%Tool{takes_ctx: false, call: call}) when is_function(call, 1), do: :ok
-  defp validate_callable(tool), do: {:error, {:invalid_tool_callable, tool.name}}
 
   defp prepare_request_output(%Run{params: %{output_mode: :native}} = state) do
     case state.params do
@@ -1730,13 +1863,10 @@ defmodule ExAgent do
 
     case admission do
       :ok ->
-        timeout = ExecutionScope.remaining_timeout(state.execution_scope, state.settings.timeout)
-
         state = %{
           state
           | model_request_id: id,
-            admitted_requests: state.admitted_requests + 1,
-            settings: %{state.settings | timeout: timeout}
+            admitted_requests: state.admitted_requests + 1
         }
 
         try do
@@ -1789,19 +1919,20 @@ defmodule ExAgent do
           Observability.messages(operation, messages)
         end
 
-        # A durable intent ACK confirms the journal, not current execution authority.
-        # It (and observability callbacks) may have waited past the bound deadline.
-        # Check without charging another admission, then shrink the original timeout.
+        # The deadline or shared budget can be reached while waiting for the durable
+        # intent ACK or observability callbacks. Check the reservation before dispatch.
         response =
-          case ExecutionScope.check(state.execution_scope) do
+          case ExecutionScope.check_reserved_request(
+                 state.execution_scope,
+                 state.model_request_id
+               ) do
             :ok ->
-              timeout =
-                ExecutionScope.remaining_timeout(state.execution_scope, state.settings.timeout)
+              deadline = state.execution_scope.deadline
 
               state = %{
                 state
-                | settings: %{state.settings | timeout: timeout},
-                  params: %{state.params | deadline: state.execution_scope.deadline}
+                | settings: Model.attempt_settings(state.model, state.settings, deadline),
+                  params: %{state.params | deadline: deadline}
               }
 
               if state.stream_text,
@@ -1915,6 +2046,7 @@ defmodule ExAgent do
     }
 
     state = refresh_scope(state)
+    confirmed_messages = state.messages
 
     with {:ok, response} <- identify_calls(response),
          :ok <- Retention.check(response, state.max_payload_bytes, :response),
@@ -1945,8 +2077,28 @@ defmodule ExAgent do
                              transformed.continuation,
                              transformed
                            ) do
-                        :ok -> handle_response(effective, transformed)
-                        {:error, reason} -> fail(transformed, reason)
+                        :ok ->
+                          handle_response(effective, transformed)
+
+                        {:error, :invalid_checkpoint_response = reason} ->
+                          pending =
+                            Retention.omit_response(
+                              effective,
+                              transformed.max_payload_bytes,
+                              :checkpoint
+                            )
+
+                          fail(
+                            %{
+                              transformed
+                              | messages: confirmed_messages,
+                                pending_response: pending
+                            },
+                            reason
+                          )
+
+                        {:error, reason} ->
+                          fail(transformed, reason)
                       end
 
                     {:error, reason} ->
@@ -2137,7 +2289,12 @@ defmodule ExAgent do
   end
 
   defp stream_progress(state, acc) do
-    captured = progress(stream_partial(state, acc))
+    state =
+      if is_function(state.on_progress, 1),
+        do: stream_partial(state, acc),
+        else: %{state | scope_snapshot: acc.scope_snapshot}
+
+    captured = progress(state)
     %{acc | scope_snapshot: captured.scope_snapshot}
   end
 
@@ -2167,12 +2324,13 @@ defmodule ExAgent do
   end
 
   defp request_failed(state, %ExAgent.RequestError{} = reason) do
-    state = %{state | model: reason.model || state.model, usage_status: :partial}
+    model = if is_struct(reason.model), do: reason.model, else: state.model
+    state = %{state | model: model, usage_status: :partial}
+    reason = %{reason | model: nil}
 
-    # The adapter's partial response replaces the provisional request snapshot.
-    state =
-      if reason.partial_response do
-        raw = reason.partial_response
+    case reason.partial_response do
+      %Response{} = raw ->
+        # The adapter's partial response replaces the provisional request snapshot.
         {bounded_usage, _} = Retention.usage(raw.usage)
 
         response =
@@ -2182,30 +2340,24 @@ defmodule ExAgent do
 
         previous = if state.pending_response, do: state.pending_response.usage, else: nil
         usage = replace_request_usage(state.usage, previous, response.usage)
-        %{state | pending_response: response, usage: usage}
-      else
-        state
-      end
+        state = %{state | pending_response: response, usage: usage}
+        fail_model_request(state, %{reason | partial_response: response}, response.usage)
 
-    record_failed_request(state)
-
-    reason =
-      if reason.partial_response,
-        do: %{reason | partial_response: state.pending_response},
-        else: reason
-
-    fail(state, {:model_request_failed, reason})
+      _ ->
+        fail_model_request(state, %{reason | partial_response: nil})
+    end
   end
 
-  defp request_failed(state, reason) do
-    record_failed_request(state)
-    fail(%{state | usage_status: :partial}, {:model_request_failed, reason})
-  end
+  defp request_failed(state, reason),
+    do: fail_model_request(%{state | usage_status: :partial}, reason)
 
-  defp record_failed_request(state) do
-    usage = if state.pending_response, do: state.pending_response.usage
+  defp fail_model_request(state, reason, usage \\ nil) do
     ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, false)
     ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
+
+    if ExecutionScope.remaining_timeout(state.execution_scope, :infinity) == 0,
+      do: fail(state, :deadline_exceeded),
+      else: fail(state, {:model_request_failed, reason})
   end
 
   defp identify_calls(%Response{} = response) do
@@ -2215,14 +2367,8 @@ defmodule ExAgent do
         part -> part
       end)
 
-    calls = Response.tool_calls(%{response | parts: parts})
-    ids = Enum.map(calls, & &1.tool_call_id)
-
-    cond do
-      Enum.any?(ids, &(not is_binary(&1) or &1 == "")) -> {:error, :invalid_tool_call_id}
-      length(ids) != length(Enum.uniq(ids)) -> {:error, :duplicate_tool_call_id}
-      true -> {:ok, %{response | parts: parts}}
-    end
+    response = %{response | parts: parts}
+    with :ok <- Response.validate_tool_call_ids(response), do: {:ok, response}
   end
 
   defp deps_on_text_delta(%{on_text_delta: fun}) when is_function(fun, 1), do: fun
@@ -2277,10 +2423,13 @@ defmodule ExAgent do
 
   defp finalize_native(text, state) do
     validation =
-      with {:ok, data} when is_map(data) <- Jason.decode(text),
+      with {:ok, data} when is_map(data) <- Tool.JSON.decode_unique(text),
            {:ok, ^data} <- Tool.validate_args(state.prepared_output, data) do
         ExAgent.OutputSchema.validate(state.agent.output_type, data)
       else
+        {:error, [_ | _] = errors} ->
+          {:error, errors}
+
         _ ->
           {:error, "Return a JSON object matching the output schema, without fences or repair."}
       end
@@ -2307,9 +2456,7 @@ defmodule ExAgent do
       # after a crash is guarded too.
       {[], fn_calls} ->
         if final_step?(state) do
-          reason = {:max_steps_exceeded, state.max_steps}
-          parts = Enum.map(fn_calls, &tool_return(&1, :not_executed, reason_msg(reason)))
-          fail(append_returns(state, parts), reason)
+          fail_before_tools(state, fn_calls, {:max_steps_exceeded, state.max_steps})
         else
           execute_tool_calls(fn_calls, state)
         end
@@ -2382,8 +2529,7 @@ defmodule ExAgent do
         end
 
       {:error, reason} ->
-        parts = Enum.map(fn_calls, &tool_return(&1, :not_executed, reason_msg(reason)))
-        fail(append_returns(state, parts), reason)
+        fail_before_tools(state, fn_calls, reason)
     end
   end
 
@@ -2531,6 +2677,7 @@ defmodule ExAgent do
     owner = self()
     batch_ref = make_ref()
     state = batch_progress(state, calls, %{})
+    batch_started = System.monotonic_time()
 
     {producer, monitor} =
       Process.spawn(
@@ -2591,7 +2738,7 @@ defmodule ExAgent do
                         end
                       catch
                         kind, reason ->
-                          {tool_return(call, :unknown, reason_msg(reason)), false,
+                          {interrupted_return(call), false,
                            {:tool_execution_failed, call.tool_name, {kind, reason}}}
                       end
 
@@ -2605,7 +2752,9 @@ defmodule ExAgent do
                 # exclusive tool runs alone, as a barrier between groups.
                 calls
                 |> tool_batch_groups(state)
-                |> Enum.flat_map(&run_tool_group(&1, execute_call, state))
+                |> Enum.flat_map(fn group ->
+                  run_tool_group(group, execute_call, state, owner, batch_ref)
+                end)
               catch
                 kind, reason -> Enum.map(calls, &{{:exit, {kind, reason}}, &1})
               end
@@ -2641,24 +2790,28 @@ defmodule ExAgent do
         Process.unlink(producer)
         if Process.alive?(producer), do: Process.exit(producer, :kill)
         Process.demonitor(monitor, [:flush])
+        flush_tool_batch(batch_ref)
       end
+
+    batch_duration = System.monotonic_time() - batch_started
 
     {parts, controls} =
       Enum.reduce(results, {[], []}, fn {task_result, call}, {parts, controls} ->
-        {{part, retry?, error}, duration} =
+        {{part, retry?, error}, duration, duration_measured?} =
           case task_result do
             {:ok, {outcome, duration}} ->
-              {outcome, duration}
+              {outcome, duration, true}
 
             {:exit, reason} ->
               part =
                 Map.get(confirmed, call.tool_call_id) ||
-                  tool_return(call, :unknown, reason_msg(reason))
-
-              timeout = tool_timeout(find_tool(state, call.tool_name), state.tool_timeout)
+                  case reason do
+                    :timeout -> tool_return(call, :unknown, reason_msg(:timeout))
+                    _ -> interrupted_return(call)
+                  end
 
               {{part, false, {:tool_execution_failed, call.tool_name, {:exit, reason}}},
-               System.convert_time_unit(timeout, :millisecond, :native)}
+               batch_duration, false}
           end
 
         emit(state, :tool_call_finished, %{
@@ -2666,12 +2819,15 @@ defmodule ExAgent do
           tool_call_id: part.tool_call_id,
           success: part.status == :succeeded,
           status: part.status,
+          duration_measured: duration_measured?,
           duration_ms: System.convert_time_unit(duration, :native, :millisecond)
         })
 
         ExAgent.Telemetry.execute([:tool, :stop], %{duration: duration}, %{
           tool_name: part.tool_name,
           agent: state.agent.name,
+          status: part.status,
+          duration_measured: duration_measured?,
           success: part.status == :succeeded
         })
 
@@ -2704,44 +2860,63 @@ defmodule ExAgent do
 
   defp tool_group(group), do: group |> Enum.reverse() |> Enum.map(&elem(&1, 0))
 
-  # One concurrent stream per group, bounded by its longest timeout. A call
-  # with a shorter timeout ends itself with the same `{:exit, :timeout}`
-  # result, so different timeouts never serialize parallel calls.
-  defp run_tool_group(entries, execute_call, state) do
-    entries =
-      Enum.map(entries, fn {call, timeout} ->
-        {call, ExecutionScope.remaining_timeout(state.execution_scope, timeout)}
+  # Observe completed tasks as they arrive. Apply their results in model call
+  # order after the group finishes.
+  defp run_tool_group(entries, execute_call, state, owner, batch_ref) do
+    scope = state.execution_scope
+    max_timeout = entries |> Enum.map(&elem(&1, 1)) |> Enum.max()
+    longest = ExecutionScope.remaining_timeout(scope, max_timeout)
+    publish? = is_function(state.on_progress, 1) and is_nil(state.continuation)
+
+    outcomes =
+      entries
+      |> Task.async_stream(
+        fn {call, timeout} ->
+          # A later wave may have spent part of its deadline waiting for a slot.
+          limit = ExecutionScope.remaining_timeout(scope, timeout)
+          {call.tool_call_id, execute_timed_tool(call, execute_call, limit, longest)}
+        end,
+        ordered: false,
+        zip_input_on_exit: true,
+        timeout: longest,
+        on_timeout: :kill_task
+      )
+      |> Map.new(fn
+        {:ok, {id, {{part, _, _}, _} = result}} ->
+          if publish? and part.status != :pending,
+            do: send(owner, {:exagent_tool_settled, batch_ref, part})
+
+          {id, {:ok, result}}
+
+        {:exit, {{call, timeout}, :killed}} ->
+          reason =
+            if timeout < longest or ExecutionScope.remaining_timeout(scope, timeout) == 0,
+              do: :timeout,
+              else: :killed
+
+          {call.tool_call_id, {:exit, reason}}
+
+        {:exit, {{call, _timeout}, reason}} ->
+          {call.tool_call_id, {:exit, reason}}
       end)
 
-    longest = entries |> Enum.map(&elem(&1, 1)) |> Enum.max()
-
-    entries
-    |> Task.async_stream(
-      fn
-        {call, ^longest} ->
-          execute_call.(call)
-
-        {call, limit} ->
-          # A kill, like :kill_task, so a tool that traps exits cannot outlive
-          # its own timeout.
-          {:ok, timer} = :timer.kill_after(limit)
-
-          try do
-            execute_call.(call)
-          after
-            :timer.cancel(timer)
-          end
-      end,
-      ordered: true,
-      timeout: longest,
-      on_timeout: :kill_task
-    )
-    |> Enum.zip(entries)
-    |> Enum.map(fn
-      {{:exit, :killed}, {call, limit}} when limit != longest -> {{:exit, :timeout}, call}
-      {result, {call, _limit}} -> {result, call}
+    Enum.map(entries, fn {call, _timeout} ->
+      {Map.fetch!(outcomes, call.tool_call_id), call}
     end)
   end
+
+  # A shorter per-tool limit can stop a task even when it traps exits.
+  defp execute_timed_tool(call, execute_call, limit, longest) when limit < longest do
+    {:ok, timer} = :timer.kill_after(limit)
+
+    try do
+      execute_call.(call)
+    after
+      :timer.cancel(timer)
+    end
+  end
+
+  defp execute_timed_tool(call, execute_call, _limit, _longest), do: execute_call.(call)
 
   defp tool_timeout(%Tool{timeout: timeout}, _default) when is_integer(timeout) and timeout > 0,
     do: timeout
@@ -2773,11 +2948,32 @@ defmodule ExAgent do
         send(task, {ref, :confirmed, part.tool_call_id, part, persistence})
         await_tool_batch(ref, monitor, calls, state, confirmed)
 
+      {:exagent_tool_settled, ^ref, part} ->
+        case Map.get(confirmed, part.tool_call_id) do
+          ^part ->
+            await_tool_batch(ref, monitor, calls, state, confirmed)
+
+          _ ->
+            confirmed = Map.put(confirmed, part.tool_call_id, part)
+            state = batch_progress(state, calls, confirmed)
+            await_tool_batch(ref, monitor, calls, state, confirmed)
+        end
+
       {:exagent_batch, ^ref, results} ->
         {results, confirmed, state, false}
 
       {:DOWN, ^monitor, :process, _, reason} ->
         {Enum.map(calls, &{{:exit, reason}, &1}), confirmed, state, true}
+    end
+  end
+
+  defp flush_tool_batch(ref) do
+    receive do
+      {:exagent_tool_confirmed, ^ref, _, _, _, _} -> flush_tool_batch(ref)
+      {:exagent_tool_settled, ^ref, _} -> flush_tool_batch(ref)
+      {:exagent_batch, ^ref, _} -> flush_tool_batch(ref)
+    after
+      0 -> :ok
     end
   end
 
@@ -2893,16 +3089,16 @@ defmodule ExAgent do
         reject_tool10(original, state, "unknown_tool", {:unknown_tool, effective.tool_name})
 
       true ->
-        case decode_args(effective) do
+        case Retention.check(effective, state.max_payload_bytes, :hook) do
           {:error, reason} ->
-            reject_tool10(original, state, "malformed_args", reason)
+            reject_tool10(original, state, "preparation_retention", reason)
 
-          {:ok, args} ->
-            case Retention.check(effective, state.max_payload_bytes, :hook) do
+          :ok ->
+            case decode_args(effective) do
               {:error, reason} ->
-                reject_tool10(original, state, "preparation_retention", reason)
+                reject_tool10(original, state, "malformed_args", reason)
 
-              :ok ->
+              {:ok, args} ->
                 case Tool.validate_args(tool, args) do
                   {:error, reason} ->
                     reject_tool10(original, state, "args_validation_error", reason)
@@ -3106,7 +3302,11 @@ defmodule ExAgent do
 
     case before_tool_call(state.capabilities, ctx, original) do
       {:ok, call} ->
-        execute_effective_call(call, ctx, state, owner, batch_ref, operation)
+        transformed? = call.args !== original.args
+        execute_effective_call(call, ctx, state, owner, batch_ref, operation, transformed?)
+
+      {:error, {:tool_hook_failed, _, _} = reason} ->
+        {tool_return(original, :not_executed, "The tool preparation hook failed."), false, reason}
 
       {:error, reason} ->
         {tool_return(original, :not_executed, reason_msg(reason)), false, reason}
@@ -3127,7 +3327,7 @@ defmodule ExAgent do
     kind, reason -> {:error, {:tool_hook_failed, original.tool_name, {kind, reason}}}
   end
 
-  defp execute_effective_call(call, ctx, state, owner, batch_ref, operation) do
+  defp execute_effective_call(call, ctx, state, owner, batch_ref, operation, transformed?) do
     tool = find_tool(state, call.tool_name)
 
     Observability.attributes(operation, %{
@@ -3151,8 +3351,8 @@ defmodule ExAgent do
 
     args =
       with %Tool{} <- tool,
-           {:ok, args} <- decode_args(call),
            :ok <- Retention.check(call, state.max_payload_bytes, :hook),
+           {:ok, args} <- decode_args(call),
            {:ok, args} <- Tool.validate_args(tool, args) do
         {:ok, args}
       else
@@ -3165,7 +3365,12 @@ defmodule ExAgent do
         {tool_return(call, :not_executed, reason_msg(reason)), false, reason}
 
       {:error, reason} ->
-        {tool_return(call, :validation_error, reason_msg(reason)), true, reason}
+        message =
+          if transformed? and not is_nil(tool),
+            do: "Tool arguments were rejected after preparation.",
+            else: reason_msg(reason)
+
+        {tool_return(call, :validation_error, message), true, reason}
 
       {:ok, args} ->
         call = %{call | args: args}
@@ -3174,7 +3379,7 @@ defmodule ExAgent do
         permission =
           if state.continuation,
             do: ExAgent.Continuation.Writer.admit(state.continuation, state, call, tool),
-            else: permitted?(state, call.tool_name, call)
+            else: ExecutionScope.authorize(state.execution_scope, call, state.model_request_id)
 
         {permission, ctx, effect_attempt} =
           case permission do
@@ -3182,19 +3387,18 @@ defmodule ExAgent do
             other -> {other, ctx, nil}
           end
 
-        cond do
-          permission == :pending ->
+        case permission do
+          :pending ->
             {tool_return(call, :pending, nil), false, nil}
 
-          match?({:error, _}, permission) ->
-            {tool_return(call, :not_executed, reason_msg(elem(permission, 1))), false,
-             elem(permission, 1)}
+          {:error, {:tool_approval_failed, _, _} = reason} ->
+            {tool_return(call, :not_executed, "The tool approval callback failed."), false,
+             reason}
 
-          permission != :allow ->
-            {tool_return(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted."),
-             false, nil}
+          {:error, reason} ->
+            {tool_return(call, :not_executed, reason_msg(reason)), false, reason}
 
-          true ->
+          :allow ->
             emit(state, :tool_call_started, %{
               tool_name: call.tool_name,
               tool_call_id: call.tool_call_id,
@@ -3239,6 +3443,10 @@ defmodule ExAgent do
                   |> Retention.tool_outcome(state.tool_return_bytes)
               end
             end
+
+          _ ->
+            {tool_return(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted."),
+             false, nil}
         end
     end
   end
@@ -3343,13 +3551,18 @@ defmodule ExAgent do
       {:retry, reason} ->
         {tool_return(call, :validation_error, reason_msg(reason)), true, reason}
 
-      {:error, %ExAgent.RunError{partial: %{usage: %Usage{} = usage}} = reason} ->
+      {:error, %ExAgent.RunError{partial: %{usage: %Usage{} = usage}} = error} ->
+        status = if ExAgent.RunError.unconfirmed_effect?(error), do: :unknown, else: :failed
+
         accounted =
-          Map.has_key?(reason.partial, :run_id) and
-            ExecutionScope.accounted?(ctx.execution_scope, reason.partial.run_id)
+          Map.has_key?(error.partial, :run_id) and
+            ExecutionScope.accounted?(ctx.execution_scope, error.partial.run_id)
+
+        # Keep the child's history and model out of the parent's bounded error.
+        reason = if accounted, do: error.reason, else: error
 
         {%{
-           tool_return(call, :failed, reason_msg(reason))
+           tool_return(call, status, reason_msg(reason))
            | usage: if(accounted, do: nil, else: usage)
          }, false, {:tool_execution_failed, tool.name, reason}}
 
@@ -3360,6 +3573,9 @@ defmodule ExAgent do
       {:unknown, reason} ->
         {tool_return(call, :unknown, reason_msg(reason)), false,
          {:tool_execution_failed, tool.name, reason}}
+
+      {:interrupted, reason} ->
+        {interrupted_return(call), false, {:tool_execution_failed, tool.name, reason}}
     end
   end
 
@@ -3367,15 +3583,15 @@ defmodule ExAgent do
     hook_result = if error, do: {:error, error}, else: {:ok, part}
 
     case ExAgent.Capabilities.after_tool_execute(caps, ctx, call, hook_result) do
+      ^hook_result ->
+        outcome
+
       {:ok, %Part.ToolReturn{} = updated}
       when updated.tool_call_id == part.tool_call_id and updated.tool_name == part.tool_name ->
         case Tool.validate_result(tool, updated.content) do
-          {:ok, _} -> {%{updated | usage: part.usage, status: part.status}, retry?, error}
+          {:ok, _} -> {%{part | content: updated.content}, retry?, error}
           {:error, reason} -> {part, false, {:tool_hook_failed, tool.name, reason}}
         end
-
-      ^hook_result ->
-        outcome
 
       other ->
         {part, false, {:tool_hook_failed, tool.name, other}}
@@ -3394,11 +3610,10 @@ defmodule ExAgent do
       content: content
     }
 
-  defp find_tool(%Run{prepared_tools: tools}, name), do: Map.get(tools, name)
+  defp interrupted_return(call),
+    do: tool_return(call, :unknown, "The tool did not return a confirmed result.")
 
-  # Per-tool admission control. No permissions configured => everything allowed.
-  defp permitted?(state, name, call),
-    do: ExecutionScope.authorize(state.execution_scope, name, call)
+  defp find_tool(%Run{prepared_tools: tools}, name), do: Map.get(tools, name)
 
   defp max_retries(nil), do: 0
   defp max_retries(%Tool{max_retries: m}), do: m
@@ -3412,34 +3627,55 @@ defmodule ExAgent do
   end
 
   defp invoke(tool, ctx, args) do
-    res =
-      try do
-        if tool.takes_ctx, do: tool.call.(ctx, args), else: tool.call.(args)
-      rescue
-        e in ExAgent.ModelRetry -> {:retry, e.message}
-        e -> {:unknown, e}
-      catch
-        kind, reason -> {:unknown, {kind, reason}}
-      end
+    res = if tool.takes_ctx, do: tool.call.(ctx, args), else: tool.call.(args)
 
     case res do
-      {:ok, _value, %Usage{}} = ok -> ok
-      {:ok, value} -> {:ok, value, nil}
-      {:error, %ExAgent.ModelRetry{message: message}} -> {:retry, message}
-      {:error, _} = e -> e
-      {:retry, _} = retry -> retry
-      {:unknown, _} = unknown -> unknown
-      %ExAgent.ModelRetry{message: message} -> {:retry, message}
-      value -> {:ok, value, nil}
+      {:ok, _value, %Usage{}} = ok ->
+        ok
+
+      {:ok, value} ->
+        {:ok, value, nil}
+
+      {:error, %ExAgent.ModelRetry{message: message}} ->
+        {:retry, message}
+
+      {:error, reason} = error ->
+        if Tool.unconfirmed_error?(reason), do: {:unknown, reason}, else: error
+
+      {:retry, _} = retry ->
+        retry
+
+      {:unknown, _} = unknown ->
+        unknown
+
+      %ExAgent.ModelRetry{message: message} ->
+        {:retry, message}
+
+      value ->
+        {:ok, value, nil}
     end
+  rescue
+    e in ExAgent.ModelRetry -> {:retry, e.message}
+    error -> {:interrupted, error}
+  catch
+    kind, reason -> {:interrupted, {kind, reason}}
   end
 
+  defp reason_msg(%ExAgent.CheckpointError{}), do: "The state checkpoint was not confirmed."
   defp reason_msg(reason), do: bounded_reason_msg(Retention.reason(reason))
 
-  defp bounded_reason_msg(reason) when is_binary(reason), do: reason
+  defp bounded_reason_msg(reason) when is_binary(reason), do: String.replace_invalid(reason, "?")
 
-  defp bounded_reason_msg(reasons) when is_list(reasons),
-    do: Jason.encode!(%{"errors" => reasons})
+  defp bounded_reason_msg(reasons) when is_list(reasons) do
+    case Jason.encode(%{"errors" => reasons}) do
+      {:ok, json} -> json
+      # A diagnostic tuple can contain a RunError with a live model in its partial.
+      {:error, _} -> inspect(Enum.map(reasons, &ExAgent.ErrorProjection.reason/1))
+    end
+  rescue
+    # An improper list or a custom encoder can raise instead of returning an error.
+    _ -> "Tool diagnostic could not be encoded."
+  end
 
   defp bounded_reason_msg(reason), do: inspect(safe_reason(reason))
 
@@ -3600,9 +3836,16 @@ defmodule ExAgent do
 
   defp append(messages, message), do: messages ++ [message]
 
-  defp append_returns(state, []), do: state
-
   defp append_returns(state, parts) do
+    case retain_returns(state, parts) do
+      {:ok, updated} -> updated
+      {:error, reason} -> throw({:exagent_retention, state, reason})
+    end
+  end
+
+  defp retain_returns(state, []), do: {:ok, state}
+
+  defp retain_returns(state, parts) do
     request =
       if state.continuation_version in [10, 11],
         # Frame10 consumes the canonical attested request, including its absent
@@ -3617,8 +3860,11 @@ defmodule ExAgent do
     }
 
     case Retention.check(updated.messages, state.max_history_bytes, :history) do
-      :ok -> progress(%{updated | continuation_output_retry: nil, continuation_tool_batch: nil})
-      {:error, reason} -> throw({:exagent_retention, state, reason})
+      :ok ->
+        {:ok, progress(%{updated | continuation_output_retry: nil, continuation_tool_batch: nil})}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -3632,14 +3878,13 @@ defmodule ExAgent do
     kind, reason -> fail(state, {:execution_failed, {kind, reason}})
   end
 
+  defp fail_before_tools(state, calls, reason) do
+    message = reason_msg(reason)
+    parts = Enum.map(calls, &restored_or_stub(state, &1, message))
+    fail(state, reason, parts)
+  end
+
   defp fail(state, reason) do
-    reason = Retention.reason(reason)
-
-    if state.continuation_version in [10, 11],
-      do: ExAgent.Continuation.Writer.failed(state.continuation, state)
-
-    # Resolve complete calls whose execution never began (e.g. model hook,
-    # truncation, or admission failures). Incomplete responses stay separate.
     missing =
       if state.continuation_version in [10, 11] || state.continuation_output_success ||
            state.continuation_output_retry ||
@@ -3652,14 +3897,39 @@ defmodule ExAgent do
         state.messages
         |> Enum.drop(state.first_new_message_index)
         |> unresolved_calls()
-        |> Enum.map(&tool_return(&1, :not_executed, "Run stopped before tool execution"))
+        |> Enum.map(&restored_or_stub(state, &1, "Run stopped before tool execution"))
       end
 
-    state = state |> append_returns(missing) |> refresh_scope()
+    fail(state, reason, missing)
+  end
+
+  defp fail(state, reason, missing) do
+    reason = Retention.reason(reason)
+
+    if state.continuation_version in [10, 11],
+      do: ExAgent.Continuation.Writer.failed(state.continuation, state)
+
+    # Keep the failure and the bounded history if the diagnostic will not fit.
+    state =
+      case retain_returns(state, missing) do
+        {:ok, updated} -> updated
+        {:error, _} -> state
+      end
+
+    state = refresh_scope(state)
     status = if reason == :cancelled, do: :cancelled, else: :failed
     partial = result(nil, state, status)
     notify_progress(state, partial)
     {:error, %ExAgent.RunError{reason: reason, partial: partial}}
+  end
+
+  defp restored_or_stub(state, call, message) do
+    with %{"cursor" => "batch"} = frame <- state.continuation_frame,
+         %Part.ToolReturn{} = part <- ExAgent.Continuation.Frame.outcome(frame, call.tool_call_id) do
+      part
+    else
+      _ -> tool_return(call, :not_executed, message)
+    end
   end
 
   defp unresolved_calls(messages) do
@@ -3708,7 +3978,7 @@ defmodule ExAgent do
 
   defp progress(state) do
     state = refresh_scope(state)
-    notify_progress(state, result(nil, state, :running))
+    if is_function(state.on_progress, 1), do: notify_progress(state, result(nil, state, :running))
     state
   end
 

@@ -22,6 +22,23 @@ defmodule ExAgent.SchemaTest do
       assert Schema.from_type(quote(do: integer())) == %{type: "integer"}
       assert Schema.from_type(quote(do: pos_integer())) == %{type: "integer", minimum: 1}
       assert Schema.from_type(quote(do: non_neg_integer())) == %{type: "integer", minimum: 0}
+
+      byte_range = Schema.from_type(quote(do: 0..255))
+      assert Schema.from_type(quote(do: byte())) == byte_range
+      assert Schema.from_type(quote(do: list(byte()))) == %{type: "array", items: byte_range}
+    end
+
+    test "inclusive integer ranges only reflect literal bounds" do
+      for {range, expected} <- [
+            {quote(do: 1..5), %{type: "integer", minimum: 1, maximum: 5}},
+            {quote(do: -3..-1), %{type: "integer", minimum: -3, maximum: -1}},
+            {quote(do: 4..4), %{type: "integer", minimum: 4, maximum: 4}},
+            {quote(do: 5..1), %{}},
+            {quote(do: 1..5//1), %{}},
+            {quote(do: low..5), %{}}
+          ] do
+        assert Schema.from_type(range) == expected
+      end
     end
 
     test "float / number" do
@@ -42,6 +59,28 @@ defmodule ExAgent.SchemaTest do
       assert Schema.from_type(quote(do: atom())) == %{type: "string"}
     end
 
+    test "literal map fields are required in order, including inside lists" do
+      order = %{
+        type: "object",
+        properties: %{"quantity" => %{type: "integer", minimum: 1}, "sku" => %{type: "string"}},
+        required: ["quantity", "sku"]
+      }
+
+      assert Schema.from_type(quote(do: %{quantity: pos_integer(), sku: String.t()})) == order
+
+      assert Schema.from_type(quote(do: [%{quantity: pos_integer(), sku: String.t()}])) ==
+               %{type: "array", items: order}
+
+      for unsupported <- [
+            quote(do: %{}),
+            quote(do: %{required(:a) => integer()}),
+            quote(do: %{optional(:b) => integer(), a: String.t()}),
+            quote(do: %{a: integer(), a: String.t()})
+          ] do
+        assert Schema.from_type(unsupported) == %{}
+      end
+    end
+
     test "annotated form unwraps to the type" do
       # `city :: String.t()`
       annotated = quote(do: city :: String.t())
@@ -53,12 +92,45 @@ defmodule ExAgent.SchemaTest do
                %{type: "array", items: %{type: "string"}}
     end
 
+    test "list typespec calls use the same array schema as bracket notation" do
+      assert Schema.from_type(quote(do: list())) == %{type: "array"}
+      schema = Schema.from_type(quote(do: list(integer())))
+      assert schema == Schema.from_type(quote(do: [integer()]))
+
+      assert Schema.from_type(quote(do: list(list(integer())))) ==
+               %{type: "array", items: schema}
+
+      tool = ExAgent.Tool.new(parameters_json_schema: %{properties: %{values: schema}})
+      assert {:ok, _} = ExAgent.Tool.validate_args(tool, %{values: []})
+      assert {:error, _} = ExAgent.Tool.validate_args(tool, %{values: "oops"})
+      assert {:error, _} = ExAgent.Tool.validate_args(tool, %{values: ["oops"]})
+    end
+
+    test "nonempty list typespecs publish the minimum length and the declared item type" do
+      untyped = %{type: "array", minItems: 1}
+      typed = Map.put(untyped, :items, %{type: "integer", minimum: 1})
+
+      for {ast, expected} <- [
+            {quote(do: nonempty_list(pos_integer())), typed},
+            {quote(do: [pos_integer(), ...]), typed},
+            {quote(do: nonempty_list()), untyped},
+            {quote(do: [...]), untyped},
+            {quote(do: list(integer())), %{type: "array", items: %{type: "integer"}}},
+            {quote(do: nonempty_improper_list(integer(), atom())), %{}}
+          ] do
+        assert Schema.from_type(ast) == expected
+      end
+    end
+
     test "atom union -> string enum" do
       assert Schema.from_type(quote(do: :spam | :not_spam)) ==
                %{type: "string", enum: ["spam", "not_spam"]}
     end
 
     test "type unions and nullable branches are schemas, not enum AST values" do
+      assert Schema.from_type(quote(do: -1 | String.t())) ==
+               %{anyOf: [%{enum: [-1]}, %{type: "string"}]}
+
       assert Schema.from_type(quote(do: integer() | String.t())) ==
                %{anyOf: [%{type: "integer"}, %{type: "string"}]}
 
@@ -71,6 +143,7 @@ defmodule ExAgent.SchemaTest do
     end
 
     test "literal unions preserve numeric, boolean, null and string JSON types" do
+      assert Schema.from_type(quote(do: -1 | 0 | 1)) == %{enum: [-1, 0, 1]}
       assert Schema.from_type(quote(do: 1 | 2)) == %{enum: [1, 2]}
       assert Schema.from_type(quote(do: true | false | nil)) == %{enum: [true, false, nil]}
       assert Schema.from_type(quote(do: :ok | 1 | nil)) == %{enum: ["ok", 1, nil]}

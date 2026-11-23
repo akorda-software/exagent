@@ -1,5 +1,5 @@
 defmodule ExAgent.DelegationRuntimeTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias ExAgent.Coordination.Composition
   alias ExAgent.Continuation.Record
   alias ExAgent.{Store, Tool}
@@ -62,6 +62,61 @@ defmodule ExAgent.DelegationRuntimeTest do
     }
 
     %{store: store, config: config}
+  end
+
+  @tag :tmp_dir
+  test "a failed delegate capture releases its child run id", c do
+    alias ExAgent.Continuation.Writer
+    alias ExAgent.DelegationRuntimeFixture, as: F
+    {definition, [entry]} = F.host(Path.join(c.tmp_dir, "effects"))
+    owner = self()
+
+    loader = fn ctx, args ->
+      {:ok, child, _, _} = resolved = entry.load.(ctx, args)
+      run = %ExAgent.Run{agent: child, model: child.model, run_id: "retry-child"}
+      call = call(ctx.tool_name, ctx.tool_call_id, args)
+      config = %{model_codec: %{dump: fn _ -> throw(:codec_unavailable) end}}
+
+      replies = for _ <- 1..2, do: Writer.attach(ctx.continuation, ctx, run, call, config, [])
+      send(owner, {:captures, replies})
+      resolved
+    end
+
+    assert {:ok, _} =
+             Composition.run(definition, "root",
+               continuation: c.config,
+               delegate_definitions: [%{entry | load: loader}]
+             )
+
+    error = {:error, :model_state_not_persistable}
+    assert_received {:captures, [^error, ^error]}
+  end
+
+  @tag :tmp_dir
+  test "an invalid usage policy from a delegate loader returns an error before child admission",
+       c do
+    alias ExAgent.DelegationRuntimeFixture, as: F
+    effects = Path.join(c.tmp_dir, "receipts")
+    {definition, [entry]} = F.host(effects)
+
+    loader = fn ctx, args ->
+      {:ok, child, opts, codecs} = entry.load.(ctx, args)
+      {:ok, %{child | usage_limits: %ExAgent.UsageLimits{request_limit: -1}}, opts, codecs}
+    end
+
+    assert {:error,
+            %ExAgent.RunError{reason: {:invalid_usage_limit, :request_limit}, partial: partial}} =
+             Composition.run(definition, "root",
+               continuation: c.config,
+               delegate_definitions: [%{entry | load: loader}]
+             )
+
+    assert partial.request_count == 3
+    assert {:ok, record} = Store.load_record(c.store, :agent, "run")
+    assert :ok = Record.validate(record, {c.store.namespace, :agent, "run"})
+    nodes = Map.values(record["execution"]["progress"]["runtime"]["children"])
+    refute Enum.any?(nodes, &(&1["link"]["kind"] == "delegate"))
+    refute "D" in String.split(File.read!(effects), "\n")
   end
 
   test "real loop A effect → B sibling/delegate D → C, one journal and no builder", c do

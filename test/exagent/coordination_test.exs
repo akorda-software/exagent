@@ -47,6 +47,92 @@ defmodule ExAgent.CoordinationTest do
       assert %Part.ToolReturn{content: "delegated answer"} = find_return(messages, "ask_helper")
     end
 
+    test "the parent receives the child's cause after a confirmed effect" do
+      owner = self()
+
+      record =
+        ExAgent.Tool.new(
+          name: "record",
+          call: fn _, _ ->
+            send(owner, :receipt)
+            "saved"
+          end
+        )
+
+      call = %Part.ToolCall{tool_name: "record", tool_call_id: "r", args: %{}}
+
+      child =
+        ExAgent.new(
+          model: %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "draft"]},
+          tools: [record],
+          output_validators: [fn _, _ -> {:error, :review_unavailable} end]
+        )
+
+      cause = {:output_validation_failed, :review_unavailable}
+
+      assert {:error,
+              %ExAgent.RunError{reason: {:tool_execution_failed, "delegate", ^cause}, partial: p}} =
+               run_delegate(child, [])
+
+      assert %Part.ToolReturn{status: :failed, content: message} =
+               find_return(p.messages, "delegate")
+
+      assert message == inspect(cause)
+      assert {p.request_count, p.tool_calls} == {3, 2}
+      assert_received :receipt
+      refute_received :receipt
+    end
+
+    test "a child stopped before its first request uses the same parent error shape" do
+      child = ExAgent.new(model: %ExAgent.Models.Test{label: "unused"})
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:tool_execution_failed, "delegate", :deadline_exceeded},
+                partial: %{request_count: 1}
+              }} = run_delegate(child, deadline: System.monotonic_time(:millisecond) - 1)
+    end
+
+    test "a child with an unconfirmed effect keeps the parent tool outcome uncertain" do
+      owner = self()
+      cause = {:tool_execution_failed, "record", :busy}
+
+      for {kind, status} <- [error: :failed, unknown: :unknown] do
+        tool =
+          ExAgent.Tool.new(
+            name: "record",
+            call: fn _, _ ->
+              send(owner, {:receipt, kind})
+              {kind, :busy}
+            end
+          )
+
+        call = %Part.ToolCall{tool_name: "record", tool_call_id: "r", args: %{}}
+
+        child =
+          ExAgent.new(
+            model: %ExAgent.Models.Test{script: [{:tool_calls, [call]}]},
+            tools: [tool]
+          )
+
+        assert {:error,
+                %ExAgent.RunError{
+                  reason: {:tool_execution_failed, "delegate", ^cause},
+                  partial: p
+                }} =
+                 run_delegate(child, [])
+
+        assert %Part.ToolReturn{status: ^status, content: content, usage: nil} =
+                 find_return(p.messages, "delegate")
+
+        assert content == inspect(cause)
+        assert %Usage{input_tokens: 2, output_tokens: 2} = p.usage
+        assert {p.request_count, p.tool_calls} == {2, 2}
+        assert_received {:receipt, ^kind}
+        refute_received {:receipt, _}
+      end
+    end
+
     for prompt_arg <- ["prompt", "question"] do
       test "a builder consumes parent context and forwards #{prompt_arg} to the child model" do
         owner = self()
@@ -199,6 +285,13 @@ defmodule ExAgent.CoordinationTest do
   end
 
   # ---------------------------------------------------------------------------
+  defp run_delegate(child, opts) do
+    tool = Coordination.delegation_tool(child, opts)
+    call = %Part.ToolCall{tool_name: tool.name, tool_call_id: "d", args: %{"prompt" => "record"}}
+    model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}
+    ExAgent.run(ExAgent.new(model: model, tools: [tool]), "delegate")
+  end
+
   defp find_return(messages, tool_name) do
     Enum.find_value(messages, fn
       %Message.Request{parts: parts} ->

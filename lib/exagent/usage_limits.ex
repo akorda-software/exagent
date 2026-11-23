@@ -2,8 +2,10 @@ defmodule ExAgent.UsageLimits do
   @moduledoc """
   Execution-tree safety net: each run's limits also constrain its framework
   descendants. Admission is serialized by `ExAgent.ExecutionScope`; these
-  functions provide the pure checks. Token/cost thresholds are retrospective,
-  so already in-flight requests can exceed them.
+  functions provide the pure checks. Token and cost thresholds are checked
+  again just before dispatch. A request that stops at this check still counts
+  as admitted. The thresholds are retrospective, so already dispatched
+  requests can exceed them.
 
   Any `nil` threshold is unchecked. When a limit is exceeded the run terminates with
     a `RunError` with reason `{:usage_limit_exceeded, which, value}`.
@@ -21,10 +23,17 @@ defmodule ExAgent.UsageLimits do
   `accounting: :strict` (default) requires sufficient Model-reported metrics for
   enabled thresholds. A declared normalized-only contract rejects before IO;
   unknown contracts are checked against actual reports before later effects.
+  Ordinary runs check the reserved batch against accumulated usage again after
+  resolving permissions for each tool. Strict accounting can block a waiting
+  tool while another request's usage is unavailable. Work already dispatched
+  can still finish. A successful fallback after a dispatched failure without
+  usage may leave a strict token or cost limit without the coverage it requires.
   `accounting: :estimated` opts into available subtotals and may continue without
   metrics/pricing, but metric limits require a finite request_limit in this scope
-  or an ancestor. Host-only limits require no accounting. A child's policy cannot
-  weaken its ancestors. In-flight operations can exceed retrospective thresholds.
+  or an ancestor. The recorded subtotal also applies before preparing successor
+  steps in Composition and Flow. Host-only limits require no accounting. A child's
+  policy cannot weaken its ancestors. In-flight operations can exceed
+  retrospective thresholds.
 
   ## Example
 
@@ -68,10 +77,22 @@ defmodule ExAgent.UsageLimits do
           accounting: :strict | :estimated
         }
 
-  @doc "Validate nonnegative integral counters and a nonnegative monetary threshold."
+  @doc """
+  Validate a complete limits struct or `nil`. Counters must be nonnegative
+  integers, and a monetary threshold must be a nonnegative number. A struct
+  with missing or extra fields returns `{:error, :invalid_usage_limits}`.
+  """
   def validate(nil), do: :ok
 
-  def validate(%__MODULE__{} = limits) do
+  def validate(%__MODULE__{} = limits) when map_size(limits) == map_size(%__MODULE__{}) do
+    if Enum.all?(Map.keys(%__MODULE__{}), &Map.has_key?(limits, &1)),
+      do: validate_fields(limits),
+      else: {:error, :invalid_usage_limits}
+  end
+
+  def validate(_), do: {:error, :invalid_usage_limits}
+
+  defp validate_fields(limits) do
     counters = [
       :request_limit,
       :total_tokens_limit,
@@ -101,8 +122,6 @@ defmodule ExAgent.UsageLimits do
         :ok
     end
   end
-
-  def validate(_), do: {:error, :invalid_usage_limits}
 
   @doc false
   def metric_limits?(limits), do: dimensions(limits) != []
@@ -151,25 +170,37 @@ defmodule ExAgent.UsageLimits do
   end
 
   @doc """
-  Check the request/token/budget limits against accumulated `usage`, the
-  upcoming request count, and the estimated `cost_cents`. Returns `:ok` or
-  `{:error, {:usage_limit_exceeded, which, value}}`.
+  Check accumulated usage and cost before admitting another model request.
+  `request_count` counts requests already admitted (zero before the first).
 
-  `request_count` is the number of Model attempts already admitted (0 before the
-  first). `cost_cents` is the known estimate so far, or `nil` when unknown; an
-  strict monetary budget rejects unknown cost; estimated thresholds use available
-  subtotals, with host-bound enforcement in ExecutionScope.
+  Pass the estimated cost so far in nonnegative cents, `{:partial, cents}`
+  for a known subtotal, or `:unknown` or `nil` when no price is available.
+  A numeric quote represents the full accumulated price. If only some of
+  the usage was measured, pass the price of that portion as a partial quote.
+  A strict monetary limit requires a full price. An estimated limit compares
+  the subtotal to its threshold.
+  Omitting the quote is equivalent to passing `nil`.
+
+  Returns `:ok` or `{:error, reason}`. An exceeded monetary limit reports
+  `{:usage_limit_exceeded, :budget_cents, cents}` with the numeric amount.
+  An invalid quote returns `{:error, :invalid_cost_estimate}`.
   """
-  @spec check_before_request(t(), ExAgent.Message.Usage.t(), non_neg_integer(), number() | nil) ::
+  @spec check_before_request(
+          t(),
+          ExAgent.Message.Usage.t(),
+          non_neg_integer(),
+          number() | {:partial, number()} | :unknown | nil
+        ) ::
           :ok | {:error, term()}
-  def check_before_request(%__MODULE__{} = limits, usage, request_count, cost_cents \\ nil) do
+  def check_before_request(%__MODULE__{} = limits, usage, request_count, quote \\ nil) do
     usage = ExAgent.Message.Usage.qualify(usage)
 
     total =
       if usage.input_tokens != nil or usage.output_tokens != nil,
         do: (usage.input_tokens || 0) + (usage.output_tokens || 0)
 
-    with :ok <-
+    with {:ok, cost_cents} <- budget_cost(quote, limits.accounting),
+         :ok <-
            check_accounting(
              limits,
              ExAgent.Message.Usage.with_cost(usage, cost_cents, "estimator")
@@ -198,6 +229,26 @@ defmodule ExAgent.UsageLimits do
           :ok
       end
     end
+  end
+
+  defp budget_cost(quote, _) when quote in [nil, :unknown], do: {:ok, nil}
+  defp budget_cost(cents, _) when is_number(cents) and cents >= 0, do: {:ok, cents}
+
+  defp budget_cost({:partial, cents}, mode) when is_number(cents) and cents >= 0,
+    do: {:ok, if(mode == :estimated, do: cents)}
+
+  defp budget_cost(_, _), do: {:error, :invalid_cost_estimate}
+
+  @doc false
+  def check_ledger_request(%__MODULE__{} = limits, usage, request_count) do
+    usage = ExAgent.Message.Usage.qualify(usage)
+
+    cost =
+      if limits.accounting == :estimated,
+        do: get_in(usage.accounting, ["cost", "subtotal_cents"]),
+        else: ExAgent.Message.Usage.estimated_cost(usage)
+
+    check_before_request(limits, usage, request_count, cost)
   end
 
   @doc """
@@ -235,7 +286,7 @@ defmodule ExAgent.CostGuard do
 
   ExAgent does **not** ship a pricing table (model prices change constantly and
   vary by vendor). You bring the prices that matter to you as a map and
-  `CostGuard.estimator/1` builds the `(usage -> cents)` function you pass to
+  `CostGuard.estimator/1` builds the pricing function you pass to
   `ExAgent.run/3` via the `:estimate_cost` option.
 
   ## Example
@@ -251,22 +302,34 @@ defmodule ExAgent.CostGuard do
   alias ExAgent.Message.Usage
 
   @type pricing :: %{
-          optional(:input_per_1k_cents) => number(),
-          optional(:output_per_1k_cents) => number()
+          optional(:input_per_1k_cents) => number() | nil,
+          optional(:output_per_1k_cents) => number() | nil
         }
 
   @doc """
-  Build a cost estimator `(Usage.t() -> fractional cents)` from a pricing map.
+  Build a cost estimator from a pricing map.
+
+  The map accepts only `:input_per_1k_cents` and `:output_per_1k_cents`.
+  Omit a key or set it to `nil` for an unknown rate. An unrecognized key
+  raises `ArgumentError` when the estimator is built.
 
   Prices are per **1000 tokens**, in **cents** (`250` means $2.50 per 1K,
   or $2500 per 1M tokens). Fractions are preserved rather than truncating every
-  small request to zero. Missing rates remain unknown when their token direction
-  is used; they do not imply a free provider.
+  small request to zero. A number prices complete token counts in all used
+  directions. Partial token counts or a missing rate for one used direction
+  yield `{:partial, subtotal_cents}` when there is a priced portion.
+  An explicit zero rate counts as priced. If either token count is missing
+  or marked unavailable, or positive usage has no applicable rate, the
+  result is `:unknown`. Two fully reported zero counts cost zero.
   This is a flat input/output approximation, without cache discounts or adding
   reasoning subsets twice. Supply a model-aware callback for differentiated prices.
   """
-  @spec estimator(pricing()) :: (Usage.t() -> non_neg_integer() | float() | :unknown)
+  @spec estimator(pricing()) :: (Usage.t() -> float() | {:partial, float()} | :unknown)
   def estimator(pricing) when is_map(pricing) do
+    unless Map.take(pricing, [:input_per_1k_cents, :output_per_1k_cents]) === pricing do
+      raise ArgumentError, "pricing accepts only :input_per_1k_cents and :output_per_1k_cents"
+    end
+
     in_per_1k = Map.get(pricing, :input_per_1k_cents)
     out_per_1k = Map.get(pricing, :output_per_1k_cents)
 
@@ -278,17 +341,50 @@ defmodule ExAgent.CostGuard do
     fn %Usage{} = usage ->
       input = usage.input_tokens
       output = usage.output_tokens
+      coverage = token_coverage(usage)
 
       cond do
-        not is_integer(input) or not is_integer(output) -> :unknown
-        input > 0 and in_per_1k == nil -> :unknown
-        output > 0 and out_per_1k == nil -> :unknown
-        true -> (input * (in_per_1k || 0) + output * (out_per_1k || 0)) / 1000
+        coverage == :unavailable ->
+          :unknown
+
+        input > 0 and in_per_1k == nil ->
+          partial_price(output, out_per_1k)
+
+        output > 0 and out_per_1k == nil ->
+          partial_price(input, in_per_1k)
+
+        true ->
+          cents = (input * (in_per_1k || 0) + output * (out_per_1k || 0)) / 1000
+          if coverage == :partial, do: {:partial, cents}, else: cents
       end
     end
   end
 
-  @doc "Evaluate legacy homogeneous or model-aware pricing without losing unknown/error states."
+  # A fresh report needs no accounting map to check its two counts.
+  defp token_coverage(%Usage{accounting: nil, input_tokens: input, output_tokens: output}) do
+    if is_integer(input) and input >= 0 and is_integer(output) and output >= 0,
+      do: :complete,
+      else: :unavailable
+  end
+
+  defp token_coverage(usage) do
+    cond do
+      not Usage.priceable?(usage) -> :unavailable
+      Usage.complete?(usage) -> :complete
+      true -> :partial
+    end
+  end
+
+  defp partial_price(tokens, rate) when tokens > 0 and is_number(rate),
+    do: {:partial, tokens * rate / 1000}
+
+  defp partial_price(_, _), do: :unknown
+
+  @doc """
+  Evaluate homogeneous or model-aware pricing. A valid quote returns
+  `{:ok, cents}` or `{:ok, {:partial, cents}}`. An estimator can also return
+  `:unknown` or an error.
+  """
   def estimate(estimator, model, usage) do
     value =
       cond do
@@ -299,6 +395,7 @@ defmodule ExAgent.CostGuard do
 
     case value do
       value when is_number(value) and value >= 0 -> {:ok, value}
+      {:partial, cents} when is_number(cents) and cents >= 0 -> {:ok, {:partial, cents}}
       :unknown -> :unknown
       nil -> :unknown
       {:error, reason} -> {:error, {:cost_estimation_failed, reason}}

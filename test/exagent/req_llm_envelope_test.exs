@@ -3,6 +3,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
   alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, Tool}
   alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
+  alias ExAgent.Models.ReqLLMEnvelope
 
   @empty %{"type" => "object", "properties" => %{}, "additionalProperties" => false}
   @schema %{
@@ -177,6 +178,64 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
 
   defp prompt, do: Message.new_request([%Part.User{content: "go"}])
 
+  test "tool result text is stable across a history round trip" do
+    cases =
+      Enum.with_index(
+        [
+          {~D[2026-11-21], "2026-11-21"},
+          {Decimal.new("12.50"), "12.50"},
+          {:settled, "settled"},
+          {"plain text", "plain text"},
+          {nil, "null"},
+          {%{"date" => ~D[2026-11-21]}, ~s({"date":"2026-11-21"})}
+        ],
+        1
+      )
+
+    values = Map.new(cases, fn {{value, _}, index} -> {index, value} end)
+
+    calls =
+      Enum.map(cases, fn {_, index} ->
+        call(wire(%{"value" => index}), "effect", "result-#{index}")
+      end)
+
+    tool =
+      Tool.new(
+        name: "effect",
+        parameters_json_schema: @schema,
+        call: fn _, %{"value" => index} -> Map.fetch!(values, index) end
+      )
+
+    agent = ExAgent.new(model: model([response(calls), final(), final()]), tools: [tool])
+
+    assert {:ok, %{request_count: 2, tool_calls: 6, messages: history}} =
+             ExAgent.run(agent, "go")
+
+    assert_receive {:request, 0, _, _}
+    assert_receive {:request, 1, _, %{"messages" => live}}
+
+    assert {:ok, restored} = history |> Message.to_json() |> Message.from_json()
+
+    assert {:ok, %{request_count: 1, tool_calls: 0}} =
+             ExAgent.run(agent, "continue", message_history: restored)
+
+    assert_receive {:request, 2, _, %{"messages" => reloaded}}
+
+    for {{value, text}, index} <- cases do
+      id = "result-#{index}"
+
+      assert %Part.ToolReturn{content: actual} =
+               Enum.find(Message.parts(history), &match?(%Part.ToolReturn{tool_call_id: ^id}, &1))
+
+      assert actual === value
+
+      for messages <- [live, reloaded] do
+        assert %{"content" => ^text} =
+                 Enum.find(messages, &match?(%{"role" => "tool", "tool_call_id" => ^id}, &1))
+      end
+    end
+  end
+
   test "mandatory envelope guidance reaches the model once without replacing caller instructions" do
     caller =
       Message.new_request([
@@ -213,6 +272,18 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     end
 
     refute_receive {:effect, _, _, _}, 0
+  end
+
+  test "tool envelope rejects duplicate keys in raw arguments reaching the adapter" do
+    definitions = ReqLLMEnvelope.prepare!([tool()])
+    args = ~S({"arguments":{"value":1,"\u0076alue":2}})
+    duplicate = ReqLLM.ToolCall.new("duplicate", "effect", args)
+    valid = ReqLLM.ToolCall.new("valid", "effect", wire(%{"value" => 2}))
+
+    assert catch_throw(ReqLLMEnvelope.decode!(duplicate, definitions)) ==
+             {:req_llm_adapter, :invalid_tool_arguments}
+
+    assert ReqLLMEnvelope.decode!(valid, definitions) == %{"value" => 2}
   end
 
   test "public response metadata: historical diagnostics survive but every explicit error rejects before effects" do

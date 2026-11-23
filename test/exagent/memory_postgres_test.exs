@@ -38,6 +38,45 @@ defmodule ExAgent.MemoryPostgresTest do
     assert {:ok, ^v3, %{"/memories/a" => "3"}} = Postgres.load(@repo, scope)
   end
 
+  test "unexpected versions preserve an existing row and leave an absent scope absent", %{
+    scope: scope
+  } do
+    files = %{"/memories/a" => "original"}
+    assert {:ok, version} = Postgres.store(@repo, scope, 0, files)
+    {:ok, ets_version} = Memory.ETS.store(Memory.ETS, scope, 0, files)
+    on_exit(fn -> Memory.ETS.store(Memory.ETS, scope, ets_version, %{}) end)
+    max = 9_223_372_036_854_775_807
+    absent = scope <> "-absent"
+
+    for token <- [max, max + 1, ets_version],
+        target <- [scope, absent],
+        replacement <- [%{}, %{"/memories/a" => "new"}] do
+      assert {:error, :conflict} = Postgres.store(@repo, target, token, replacement)
+    end
+
+    assert {:ok, ^version, ^files} = Postgres.load(@repo, scope)
+    assert {:ok, 0, %{}} = Postgres.load(@repo, absent)
+  end
+
+  test "two exclusive creates preserve the winning writer's content", %{scope: scope} do
+    tool = Memory.tool(@memory, scope: scope, overwrite_on_create: false)
+
+    results =
+      Task.async_stream(["first", "second"], fn text ->
+        args = %{"command" => "create", "path" => "/memories/name", "file_text" => text}
+        {:ok, reply} = tool.call.(%ExAgent.RunContext{}, args)
+        {text, reply}
+      end)
+      |> Enum.to_list()
+
+    assert [winner] = for({:ok, {text, "File created successfully" <> _}} <- results, do: text)
+
+    assert [_] =
+             for({:ok, {text, "Error: /memories/name already exists." <> _}} <- results, do: text)
+
+    assert {:ok, %{"/memories/name" => ^winner}} = Memory.files(@memory, scope)
+  end
+
   test "the tool works end to end and keeps concurrent edits", %{scope: scope} do
     tool = Memory.tool(@memory, scope: scope)
     ctx = %ExAgent.RunContext{}

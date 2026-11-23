@@ -13,6 +13,17 @@ defmodule ExAgent.Compaction.Estimate do
     end)
   end
 
+  def request_parameters(params) do
+    advertised = Map.get(params, :function_tools, []) ++ Map.get(params, :output_tools, [])
+    tools(advertised) + native_output(params)
+  end
+
+  defp native_output(%{output_mode: :native, output_object: %{json_schema: schema}})
+       when is_map(schema),
+       do: value(schema)
+
+  defp native_output(_params), do: 0
+
   # Only the advertised definition is context; never count/inspect a callable or
   # a prepared validator, which may be large and is not transmitted to the model.
   def tools(tools) do
@@ -40,8 +51,8 @@ defmodule ExAgent.Compaction.Estimate do
   defp value(binary) when is_binary(binary), do: div(byte_size(binary) + 3, 4)
 
   defp value(term) do
-    case Jason.encode(term) do
-      {:ok, encoded} -> value(encoded)
+    case Jason.encode_to_iodata(term) do
+      {:ok, encoded} -> div(IO.iodata_length(encoded) + 3, 4)
       {:error, _} -> value(inspect(term, limit: :infinity, printable_limit: :infinity))
     end
   end

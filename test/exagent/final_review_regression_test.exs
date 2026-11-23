@@ -259,7 +259,15 @@ defmodule ExAgent.FinalReviewRegressionTest do
 
     on_exit(fn -> :telemetry.detach(id) end)
 
-    assert {:error, %RunError{reason: {:model_request_failed, ^error}}} = ExAgent.run(agent, "go")
+    retained_error = %{error | model: nil}
+    live_model = error.model
+
+    assert {:error,
+            %RunError{
+              reason: {:model_request_failed, ^retained_error},
+              partial: %{model: ^live_model}
+            }} = ExAgent.run(agent, "go")
+
     assert_receive {:telemetry_error, metadata}
     refute inspect(metadata) =~ sentinel
     assert inspect(metadata) =~ "openai"
@@ -267,7 +275,8 @@ defmodule ExAgent.FinalReviewRegressionTest do
     assert inspect(metadata) =~ "stream_limit"
     exception = assert_raise ExAgent.UnexpectedModelBehavior, fn -> ExAgent.run!(agent, "go") end
     refute Exception.message(exception) =~ sentinel
-    assert exception.error.reason == {:model_request_failed, error}
+    assert exception.error.reason == {:model_request_failed, retained_error}
+    assert exception.error.partial.model == live_model
   end
 
   test "stream failure retains its last published cost after the ledger disappears" do
@@ -355,25 +364,41 @@ defmodule ExAgent.FinalReviewRegressionTest do
     assert_receive {:stream_result, [{:delta, "first"}, {:error, %RunError{}}]}, 2_000
   end
 
-  test "a consumer dying after suspended worker error does not leave its guardian alive" do
-    consumer = stream_consumer(self(), :suspend_error)
-    assert_receive {:guardian, ^consumer, guardian}, 1_000
+  test "a terminal releases the guardian while its live consumer is suspended" do
+    for {terminal, instruction} <- [{:error, :exit}, {:result, :cont}, {:result, :halt}] do
+      consumer = stream_consumer(self(), {:suspend, terminal})
+      assert_receive {:guardian, ^consumer, guardian}, 1_000
 
-    on_exit(fn ->
-      if Process.alive?(consumer), do: Process.exit(consumer, :kill)
-      if Process.alive?(guardian), do: Process.exit(guardian, :kill)
-    end)
+      on_exit(fn ->
+        if Process.alive?(consumer), do: Process.exit(consumer, :kill)
+        if Process.alive?(guardian), do: Process.exit(guardian, :kill)
+      end)
 
-    monitor = Process.monitor(guardian)
-    send(consumer, :continue_stream)
-    assert_receive {:suspended_error, ^consumer}, 1_000
-    Process.exit(consumer, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^guardian, :normal}, 1_000
+      monitor = Process.monitor(guardian)
+      send(consumer, :continue_stream)
+      assert_receive {:suspended_terminal, ^consumer, [{^terminal, _} | _] = events}, 1_000
+      refute Process.alive?(guardian)
+      assert_receive {:DOWN, ^monitor, :process, ^guardian, :normal}, 1_000
+      assert {:monitors, []} = Process.info(consumer, :monitors)
+
+      if instruction == :exit do
+        Process.exit(consumer, :kill)
+      else
+        send(consumer, {:finish_stream, instruction})
+        assert_receive {:enumeration_ended, ^consumer, {status, ^events}}, 1_000
+        assert status in [:done, :halted]
+      end
+    end
   end
 
   defp stream_consumer(owner, mode) do
     spawn(fn ->
-      stream = ExAgent.run_stream(ExAgent.new(model: %Source{owner: owner, mode: :kill}), "go")
+      model =
+        if mode == {:suspend, :result},
+          do: %TestModel{script: ["first"]},
+          else: %Source{owner: owner, mode: :kill}
+
+      stream = ExAgent.run_stream(ExAgent.new(model: model), "go")
 
       reducer = fn
         {:delta, _} = event, acc ->
@@ -387,19 +412,22 @@ defmodule ExAgent.FinalReviewRegressionTest do
 
           {:cont, [event | acc]}
 
-        {:error, _} = event, acc ->
-          if mode == :suspend_error, do: {:suspend, [event | acc]}, else: {:cont, [event | acc]}
+        {terminal, _} = event, acc when terminal in [:result, :error] ->
+          if mode == {:suspend, terminal},
+            do: {:suspend, [event | acc]},
+            else: {:cont, [event | acc]}
       end
 
       case Enumerable.reduce(stream, {:cont, []}, reducer) do
         {status, events} when status in [:done, :halted] ->
           send(owner, {:stream_result, Enum.reverse(events)})
 
-        {:suspended, _, _continuation} ->
-          send(owner, {:suspended_error, self()})
+        {:suspended, events, continuation} ->
+          send(owner, {:suspended_terminal, self(), events})
 
           receive do
-            :never -> :ok
+            {:finish_stream, instruction} ->
+              send(owner, {:enumeration_ended, self(), continuation.({instruction, events})})
           end
       end
     end)

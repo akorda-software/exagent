@@ -1,5 +1,5 @@
 defmodule ExAgent.Frame10ExhaustionCapacityTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias ExAgent.{Message, Store}
   alias ExAgent.Continuation.{Frame, Record}
   alias ExAgent.Frame10FatalCapacityFixture, as: F
@@ -52,16 +52,16 @@ defmodule ExAgent.Frame10ExhaustionCapacityTest do
         assert F.root(r)["output_resolutions"] == %{}
       end
 
-      {cmd, _, bound} = Enum.max_by(Process.get(:rows), &elem(&1, 2))
+      {cmd, bound} = F.peak()
       before = r
       final = X.close(s, r, opts)
       assert F.root(final)["scope"] == F.root(before)["scope"]
       assert is_nil(F.root(before)["frontier"]["fatal"])
-      assert Enum.max(Enum.map(Process.get(:rows), &elem(&1, 2))) == bound
+      assert {_, ^bound} = F.peak()
       # Normalize decimal width using another REAL pre-fatal prefix, never its sink.
       s = %{s | namespace: "exhaustion-matrix-01"}
       _ = X.source(s, bound, opts)
-      {_, _, bound} = Enum.max_by(Process.get(:rows), &elem(&1, 2))
+      {_, bound} = F.peak()
       IO.puts("exhaustion matrix #{unquote(index)} source=#{bound} op=#{cmd["operation"]}")
 
       for {delta, suffix} <- [{-1, "02"}, {0, "03"}, {1, "04"}] do

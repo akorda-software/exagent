@@ -54,7 +54,7 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
 
     %{logical: logical, outer: outer} = lookup!(definitions, call.function.name)
 
-    with {:ok, decoded} <- Jason.decode(call.function.arguments),
+    with {:ok, decoded} <- Tool.JSON.decode_unique(call.function.arguments),
          {:ok, %{"arguments" => args}} <- Tool.validate_args(outer, decoded),
          {:ok, ^args} <- Tool.validate_args(logical, args) do
       args

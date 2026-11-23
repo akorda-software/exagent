@@ -195,6 +195,14 @@ defmodule ExAgent.Frame10FatalCapacityFixture do
     )
   end
 
+  @peak_key {__MODULE__, :peak}
+
+  def reset_peak, do: Process.delete(@peak_key)
+
+  def peak do
+    {_, _} = Process.get(@peak_key)
+  end
+
   def commit(store, previous, cmd) do
     expected = if previous, do: previous["revision"], else: :absent
     n = if previous, do: previous["revision"] + 1, else: 1
@@ -214,7 +222,8 @@ defmodule ExAgent.Frame10FatalCapacityFixture do
     end
 
     assert {:ok, %{record: record, replayed: false}} = result
-    assert Record.cleanup_reserve_bytes(record) >= 0
+    cleanup_reserve = Record.cleanup_reserve_bytes(record)
+    assert cleanup_reserve >= 0
     assert Record.receipt_reserve(record["execution"]) >= 0
 
     for {id, receipt} <- record["receipts"] do
@@ -222,12 +231,14 @@ defmodule ExAgent.Frame10FatalCapacityFixture do
       assert byte_size(receipt["actor_id"]) == 512
     end
 
-    cost = byte_size(Jason.encode!(record)) + Record.cleanup_reserve_bytes(record)
-    Process.put(:rows, Process.get(:rows, []) ++ [{cmd, record, cost}])
+    cost = byte_size(Jason.encode!(record)) + cleanup_reserve
 
-    key = {store.namespace, :agent, "conversation"}
-    assert {:ok, bytes} = Record.encode(record, key)
-    assert {:ok, ^record} = Record.decode(bytes, key)
+    case Process.get(@peak_key) do
+      {_, previous_cost} when previous_cost >= cost -> :ok
+      _ -> Process.put(@peak_key, {cmd, cost})
+    end
+
+    # The ETS transition encodes the record. Loading it decodes the persisted bytes.
     assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
     record
   end

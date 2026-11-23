@@ -11,6 +11,23 @@ defmodule ExAgent.Scenarios.OutputHistoryReplayTest do
   alias ExAgent.Message
   alias ExAgent.Message.Part
 
+  test "JSON history encodes scalar tool results and preserves historical strings" do
+    for {value, expected} <- [
+          {nil, nil},
+          {"nil", "nil"},
+          {true, true},
+          {false, false},
+          {:settled, "settled"},
+          {":settled", ":settled"}
+        ] do
+      part = %Part.ToolReturn{tool_name: "lookup", tool_call_id: "lookup", content: value}
+      json = Message.to_json([%Message.Request{parts: [part]}])
+      assert [%{"parts" => [%{"content" => ^expected}]}] = Jason.decode!(json)
+      restored = %Message.Request{parts: [%{part | content: expected}]}
+      assert {:ok, [^restored]} = Message.from_json(json)
+    end
+  end
+
   defmodule Out do
     @moduledoc false
     use Ecto.Schema
@@ -40,15 +57,10 @@ defmodule ExAgent.Scenarios.OutputHistoryReplayTest do
     # Every tool_call_id present in the assistant response must have a matching
     # ToolReturn in the following request — the 1:1 invariant that providers need.
     returns =
-      Enum.flat_map(messages, fn
-        %Message.Request{parts: parts} ->
-          Enum.filter(parts, &match?(%Part.ToolReturn{}, &1))
+      for %Message.Request{parts: parts} <- messages,
+          %Part.ToolReturn{tool_call_id: id, status: status} <- parts,
+          do: {id, status}
 
-        _ ->
-          []
-      end)
-
-    return_ids = Enum.map(returns, & &1.tool_call_id) |> Enum.sort()
-    assert return_ids == ["out1", "out2"]
+    assert returns == [{"out1", :succeeded}, {"out2", :not_executed}]
   end
 end

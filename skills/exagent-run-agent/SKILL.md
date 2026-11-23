@@ -19,18 +19,11 @@ for a long-lived stateful agent see `exagent-server`.
 
 ## Prerequisites
 
-The host app depends on exagent (it starts its own supervised `Finch`, `Registry`,
-`Task.Supervisor`, `Store.ETS` and `AgentSupervisor`):
+Follow [Install ExAgent](../../docs/guides/getting-started.md#install-exagent)
+for the Hex dependency or a local checkout. In a consuming application, the
+guide for the installed version is at `deps/exagent/docs/guides/getting-started.md`.
 
-```elixir
-# mix.exs
-def deps do
-  [{:exagent, path: "../exAgent"}]
-end
-```
-
-This skill describes the unreleased major checkout, not published1.x. ReqLLM stock
-is the sole general backend; pass credentials explicitly per instance. Disable
+ReqLLM is the general backend. Pass credentials explicitly per instance. Disable
 upstream dotenv with `config :req_llm, load_dotenv: false` if the app owns env loading.
 For offline/dev use `model: "test"` — no key.
 
@@ -41,14 +34,16 @@ For offline/dev use `model: "test"` — no key.
 ```elixir
 {:ok, model} = ExAgent.Model.resolve("openai:gpt-4o", api_key: System.fetch_env!("OPENAI_API_KEY"))
 agent = ExAgent.new(model: model, instructions: "Be concise.")
-{:ok, %{output: text}} = ExAgent.run(agent, "Hello!")
+{:ok, %{status: :succeeded} = result} = ExAgent.run(agent, "Hello!")
+result.output
 ```
 
 Operational failures return `{:error, %ExAgent.RunError{reason: cause, partial: result}}`.
 Construction errors can raise.
 `result` is a map: `:output`, `:messages`, `:new_messages`, `:usage`
 (`%{input_tokens:, output_tokens:}`), `:run_step`, `:model`.
-`run!/3` returns `output` directly and raises on error.
+`run!/3` returns the output on success and raises on failure or pause.
+Use `run/3` to handle a persisted approval.
 
 ### 2. Choose a model
 
@@ -100,8 +95,10 @@ end
 agent = ExAgent.new(model: chat_model, output: MyApp.Extract,
   instructions: "Extract structured data.", model_settings: [max_tokens: 512, temperature: 0.0])
 
-{:ok, %{output: %MyApp.Extract{name: "Mara", age: 30, mood: :happy}}} =
+{:ok, %{status: :succeeded, output: output}} =
   ExAgent.run(agent, "Hi! I'm Mara, I'm 30 and happy.")
+
+output  # => %MyApp.Extract{name: "Mara", age: 30, mood: :happy}
 ```
 
 With `output:`, the model is forced to call an internal `final_result` tool whose
@@ -119,7 +116,7 @@ ExAgent.run_stream(agent, "count to five")
 |> Stream.each(fn
   {:delta, t} -> IO.write(t)
   {:result, %{usage: u}} -> IO.puts("\n#{u.output_tokens} out tokens")
-  {:error, reason} -> IO.puts("\nERROR: #{inspect(reason)}")
+  {:error, _error} -> IO.puts("\nRun failed.")
 end)
 |> Stream.run()
 ```
@@ -131,11 +128,14 @@ The core owns no DB. Serialize history, store it anywhere, reload it:
 ```elixir
 json = ExAgent.Message.to_json(result.messages)       # persist this
 {:ok, history} = ExAgent.Message.from_json(json)      # load it back
-ExAgent.run(agent, "follow up", message_history: history)
+ExAgent.run(%{agent | model: result.model}, "follow up", message_history: history)
 ```
 
-History/checkpoints are not mid-run recovery; replaying an Oban job can repeat
-effects. Persisted approval/continuation C7 remains pending.
+When a run returns `{:ok, %{status: :paused, continuation: reference}}`, keep
+the reference and resume the approved execution with the trusted agent template.
+Starting a fresh run from history can repeat effects.
+See [Durability and approvals](../../docs/guides/durability-and-approvals.md)
+and the [offline queue example](../../examples/continuation_job.exs).
 
 ## `ExAgent.new/1` options
 

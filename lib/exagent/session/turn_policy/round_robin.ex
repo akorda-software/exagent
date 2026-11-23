@@ -33,7 +33,7 @@ defmodule ExAgent.Session.TurnPolicy.RoundRobin do
   end
 
   @impl true
-  def can_act?(%__MODULE__{current: current}, id, _ctx), do: current != nil and current == id
+  def can_act?(%__MODULE__{current: current}, id, _ctx), do: current != nil and current === id
 
   @impl true
   def participant_joined(%__MODULE__{ids: ids} = state, participant) do
@@ -52,7 +52,7 @@ defmodule ExAgent.Session.TurnPolicy.RoundRobin do
     # Realign `index` so removing a participant before it doesn't shift the
     # next pick forward (skipping someone). The Session re-advances when the
     # current participant leaves; this only keeps the index honest.
-    leaver_at = Enum.find_index(ids, &(&1 == id))
+    leaver_at = Enum.find_index(ids, &(&1 === id))
     new_ids = List.delete(ids, id)
 
     new_index =
@@ -62,7 +62,7 @@ defmodule ExAgent.Session.TurnPolicy.RoundRobin do
         true -> i
       end
 
-    current = if state.current == id, do: nil, else: state.current
+    current = if state.current === id, do: nil, else: state.current
     %{state | ids: new_ids, index: new_index, current: current}
   end
 

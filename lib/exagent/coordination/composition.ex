@@ -47,11 +47,21 @@ defmodule ExAgent.Coordination.Composition do
   Execute a sequence using a required `:continuation` Writer configuration.
 
   Optional `:root_options` restrict the shared scope; `:step_options` maps step IDs
-  to ordinary run options. `:observability` and `:trace_context` are ephemeral.
+  to ordinary run options. Scope restrictions in each supplied step's options
+  are validated before opening or claiming the continuation. For every direct
+  step, both retention limits must be integers from 1 byte through 64 MiB.
+  A supplied step option overrides the corresponding agent default.
+  Each direct step's agent must also have valid usage limits, including when
+  reading a completed run.
+  `:observability` and `:trace_context` are ephemeral.
   Returns a portable confirmed result, or a RunError with the confirmed partial.
   A failed checkpoint retains its retry token; retrying it never executes a step.
+  Pass a router or parallel flow to `ExAgent.Coordination.Flow.run/3`.
+  A non-sequence definition fails before opening a continuation.
   """
-  def run(definition, input, opts \\ []) do
+  def run(definition, input, opts \\ [])
+
+  def run(%__MODULE__{} = definition, input, opts) do
     with {:ok, identity} <- binding(definition),
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]) do
@@ -88,14 +98,19 @@ defmodule ExAgent.Coordination.Composition do
     end
   end
 
+  def run(_, _, _), do: invalid_sequence()
+
   @doc """
   Resume a ready durable sequence from its exact public continuation reference.
 
   Administrative recovery is explicit (`ExAgent.Continuation.recover/3`); this
-  function never recovers an expired claim or refreshes a reference. Confirmed
+  function never recovers an expired claim or refreshes a reference. Use
+  `ExAgent.Coordination.Flow.resume/3` for a router or parallel flow. Confirmed
   completed steps are data only. Options match `run/3`.
   """
-  def resume(definition, reference, opts \\ []) do
+  def resume(definition, reference, opts \\ [])
+
+  def resume(%__MODULE__{} = definition, reference, opts) do
     with {:ok, identity} <- binding(definition),
          :ok <- run_options(definition, opts),
          :ok <- ExecutionScope.validate_structural_options(Keyword.get(opts, :root_options, [])),
@@ -136,6 +151,11 @@ defmodule ExAgent.Coordination.Composition do
         failure(definition, nil, nil, nil, reason, nil, :open)
     end
   end
+
+  def resume(_, _, _), do: invalid_sequence()
+
+  defp invalid_sequence,
+    do: failure(nil, nil, nil, nil, :invalid_composition_definition, nil, :open)
 
   defp resume_claim(definition, baseline, config, opts, boundary, step, status) do
     case Writer.claim_composition(baseline, config) do
@@ -257,11 +277,39 @@ defmodule ExAgent.Coordination.Composition do
              is_struct(opts[:observability], Observability),
          true <-
            is_nil(opts[:trace_context]) or
-             is_struct(opts[:trace_context], Observability.Context) do
+             is_struct(opts[:trace_context], Observability.Context),
+         :ok <- validate_step_scopes(definition.steps, steps),
+         :ok <- validate_step_retention(definition.steps, steps) do
       :ok
     else
+      {:error, _} = error -> error
       _ -> {:error, :invalid_composition_options}
     end
+  end
+
+  defp validate_step_scopes(steps, step_options) do
+    Enum.reduce_while(steps, :ok, fn step, :ok ->
+      options =
+        Keyword.put(Map.get(step_options, step.id, []), :usage_limits, step.agent.usage_limits)
+
+      case ExecutionScope.validate_options(options) do
+        :ok -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp validate_step_retention(steps, step_options) do
+    valid? =
+      Enum.all?(steps, fn step ->
+        options = Map.get(step_options, step.id, [])
+
+        Enum.all?([:max_payload_bytes, :max_history_bytes], fn key ->
+          Retention.limit?(Keyword.get(options, key, Map.get(step.agent, key)))
+        end)
+      end)
+
+    if valid?, do: :ok, else: {:error, :invalid_retention_limits}
   end
 
   defp options?(opts, allowed) when is_list(opts) do
@@ -557,6 +605,11 @@ defmodule ExAgent.Coordination.Composition do
     complete =
       frame && frame["cursor"] == "completed" && Enum.all?(steps, &is_nil(&1.output_omitted))
 
+    # Scope v2 already qualifies each ancestor's token counts and price per operation.
+    completed_ledger? =
+      complete && record["execution"]["state"] == "completed" &&
+        frame["scope"]["scope_version"] == 2
+
     counts = if frame, do: frame["scope"]["nodes"][root], else: %{}
     attempt = confirmed_attempt(record)
 
@@ -604,7 +657,8 @@ defmodule ExAgent.Coordination.Composition do
 
     result =
       if frame &&
-           (Enum.any?(frame["scope"]["operations"], &(not &1["complete"])) or
+           ((not completed_ledger? and
+               Enum.any?(frame["scope"]["operations"], &(not &1["complete"]))) or
               Enum.any?(Map.keys(children), &ToolEvidence.rejected?(frame, &1))),
          do: partial_usage(result),
          else: result

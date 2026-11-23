@@ -18,9 +18,13 @@ defmodule ExAgent.Session.TurnPolicy.SupervisorPolicy do
 
   `:supervisor` defaults to the first participant; `:workers` defaults to every
   other participant.
+  Configured roles must belong to the initial roster. Workers must be distinct
+  from one another and from the supervisor. An explicit list can omit observers
+  and sets the worker order. Participants who join later enter the worker rotation.
   """
 
   @behaviour ExAgent.Session.TurnPolicy
+  alias ExAgent.Session.PolicyCodec
 
   defstruct supervisor: nil,
             workers: [],
@@ -42,15 +46,19 @@ defmodule ExAgent.Session.TurnPolicy.SupervisorPolicy do
     ids = Enum.map(participants, & &1.id)
 
     supervisor =
-      Keyword.get(opts, :supervisor) ||
-        case ids do
-          [first | _] -> first
-          [] -> nil
-        end
+      case Keyword.get(opts, :supervisor) do
+        nil -> List.first(ids)
+        id -> id
+      end
 
     workers =
       Keyword.get(opts, :workers) ||
-        Enum.reject(ids, &(&1 == supervisor))
+        Enum.reject(ids, &(&1 === supervisor))
+
+    unless PolicyCodec.valid_supervisor_roles?(supervisor, workers, MapSet.new(ids)) do
+      raise ArgumentError,
+            "supervisor policy roles must be distinct members of the initial roster"
+    end
 
     %__MODULE__{supervisor: supervisor, workers: workers}
   end
@@ -83,27 +91,27 @@ defmodule ExAgent.Session.TurnPolicy.SupervisorPolicy do
 
   @impl true
   def can_act?(%__MODULE__{current: current}, id, _ctx),
-    do: current != nil and current == id
+    do: current != nil and current === id
 
   @impl true
-  def participant_joined(%__MODULE__{workers: workers} = state, %{id: id} = participant) do
-    if participant.id == state.supervisor or id in workers do
+  def participant_joined(%__MODULE__{workers: workers} = state, %{id: id}) do
+    if id === state.supervisor or id in workers do
       state
     else
       %{
         state
         | workers: workers ++ [id],
-          worker_index: ExAgent.Session.PolicyCodec.cursor(state.worker_index, length(workers))
+          worker_index: PolicyCodec.cursor(state.worker_index, length(workers))
       }
     end
   end
 
   @impl true
   def participant_left(%__MODULE__{workers: workers, worker_index: wi} = state, id) do
-    wi = ExAgent.Session.PolicyCodec.cursor(wi, length(workers))
+    wi = PolicyCodec.cursor(wi, length(workers))
     # Realign `worker_index` so removing a worker before it doesn't skip the
     # next worker pick.
-    leaver_at = Enum.find_index(workers, &(&1 == id))
+    leaver_at = Enum.find_index(workers, &(&1 === id))
     new_workers = List.delete(workers, id)
 
     new_worker_index =
@@ -115,8 +123,8 @@ defmodule ExAgent.Session.TurnPolicy.SupervisorPolicy do
 
     # If the supervisor left, clear the slot so next_participant doesn't keep
     # emitting a departed id as a ghost.
-    new_supervisor = if state.supervisor == id, do: nil, else: state.supervisor
-    current = if state.current == id, do: nil, else: state.current
+    new_supervisor = if state.supervisor === id, do: nil, else: state.supervisor
+    current = if state.current === id, do: nil, else: state.current
 
     %__MODULE__{
       state

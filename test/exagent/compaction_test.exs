@@ -12,6 +12,15 @@ defmodule ExAgent.CompactionTest do
   end
 
   describe "estimate_tokens/1" do
+    test "counts encoded bytes of structured receipts across rounding boundaries" do
+      for padding <- 0..3 do
+        receipt = [%{"text" => "día\n" <> String.duplicate("x", padding)}]
+
+        assert Compaction.estimate_tokens(exchange("a", receipt)) ==
+                 Compaction.estimate_tokens(exchange("a", Jason.encode!(receipt)))
+      end
+    end
+
     test "includes approximate message and part overhead as well as content" do
       msgs = [%Request{parts: [%Part.User{content: String.duplicate("a", 40)}]}]
       assert Compaction.estimate_tokens(msgs) > 10
@@ -143,6 +152,41 @@ defmodule ExAgent.CompactionTest do
       assert Enum.take(compacted, -2) === [response, retry]
     end
 
+    test "a user-turn window retains the whole tool group containing its first user request" do
+      [call, result] = exchange("boundary", "receipt")
+      boundary = %{result | parts: result.parts ++ [%Part.User{content: "next turn"}]}
+      tail = [call, boundary, text("ok"), msg("active")] ++ exchange("latest", "updated")
+      history = [msg("earliest"), text("finished")] ++ tail
+      owner = self()
+
+      summarize = fn old ->
+        send(owner, {:summarized, old})
+        "earlier work"
+      end
+
+      assert {:ok, [summary | ^tail]} =
+               Summary.compact(
+                 history,
+                 force_opts(keep_recent: {:turns, 2}, summarize: summarize)
+               )
+
+      assert summary?(summary)
+      assert_received {:summarized, [_, _]}
+
+      assert {:no_change} =
+               Summary.compact(
+                 history,
+                 force_opts(keep_recent: {:turns, 4}, summarize: summarize)
+               )
+
+      for invalid <- [{:turns, 0}, {:turns, -1}, {:turns, 1.5}, {:messages, 2}] do
+        assert {:error, :invalid_compaction_options} =
+                 Summary.compact(history, force_opts(keep_recent: invalid, summarize: summarize))
+      end
+
+      refute_received {:summarized, _}
+    end
+
     test "mixed system/user requests are preserved verbatim and summaries are never System" do
       active = %Request{parts: [%Part.System{content: "Rules"}, %Part.User{content: "Do this"}]}
       history = [msg("old"), text("old answer"), active] ++ exchange("a", "result")
@@ -150,6 +194,39 @@ defmodule ExAgent.CompactionTest do
       assert active in compacted
       assert systems(compacted) === systems(history)
       assert last_user(compacted) === active
+    end
+
+    test "mixed instruction groups on either side of the active turn stay in chronological order" do
+      old = msg("first")
+      left = %{msg("previous route") | instructions: "record the route"}
+      update = text("new route")
+      active = msg("where?")
+      [call, result] = exchange("inside", "first receipt")
+      [right_call, right_result] = exchange("boundary", "second receipt")
+      right_result = %{right_result | instructions: "retain this receipt"}
+      recent = text("after the receipt")
+      history = [old, left, update, active, call, result, right_call, right_result, recent]
+      owner = self()
+
+      opts =
+        force_opts(
+          keep_recent: 0,
+          summarize: fn parts ->
+            send(owner, {:old, parts})
+            "summary"
+          end
+        )
+
+      assert {:ok, [^old, ^left, summary, ^active, ^right_call, ^right_result, ^recent]} =
+               Summary.compact(history, opts)
+
+      assert summary?(summary)
+      assert_received {:old, [^update, ^call, ^result]}
+
+      # On the first turn, the mixed prompt itself is still the active request.
+      assert {:ok, [summary, ^left]} = Summary.compact([left, call, result], opts)
+      assert summary?(summary)
+      assert_received {:old, [^call, ^result]}
     end
 
     test "zero recent messages still protects the active user and original instructions" do
@@ -240,8 +317,10 @@ defmodule ExAgent.CompactionTest do
       assert {:error, :unavailable} =
                Summary.compact(source, force_opts(summarize: fn _ -> {:error, :unavailable} end))
 
-      assert {:error, :invalid_summary} =
-               Summary.compact(source, force_opts(summarize: fn _ -> 123 end))
+      for invalid <- [123, <<255>>, "", " \r\n\t", "\u2003"] do
+        assert {:error, :invalid_summary} =
+                 Summary.compact(source, force_opts(summarize: fn _ -> invalid end))
+      end
 
       assert {:error, {:compaction_failed, %RuntimeError{}}} =
                Summary.compact(source, force_opts(summarize: fn _ -> raise "failed" end))
@@ -252,6 +331,160 @@ defmodule ExAgent.CompactionTest do
   end
 
   describe "as a Capability wired into a run" do
+    test "a complete active turn keeps tool updates after the prompt while earlier work is summarized" do
+      memo = start_supervised!(Compaction.Memo)
+      owner = self()
+
+      cap =
+        capability(
+          memo: memo,
+          keep_recent: {:turns, 1},
+          summarize: fn old ->
+            send(owner, {:summarized, old})
+            "prior journal"
+          end
+        )
+
+      tool =
+        ExAgent.Tool.new(
+          name: "track",
+          parameters_json_schema: %{type: "object"},
+          takes_ctx: false,
+          call: fn _ -> "route=Valencia" end
+        )
+
+      lookup =
+        {:tool_calls, [%Part.ToolCall{tool_name: "track", tool_call_id: "lookup", args: %{}}]}
+
+      read = fn messages, _ ->
+        send(owner, {:projection, messages})
+
+        routes =
+          for part <- ExAgent.Message.parts(messages),
+              is_binary(Map.get(part, :content)),
+              [city] <- Regex.scan(~r/route=(\w+)/, part.content, capture: :all_but_first),
+              do: city
+
+        List.last(routes)
+      end
+
+      agent =
+        ExAgent.new(
+          instructions: "Track updates.",
+          tools: [tool],
+          capabilities: [cap],
+          model: %Test{script: ["finished earlier work", lookup, read]}
+        )
+
+      server = start_supervised!({ExAgent.Server, agent: agent})
+      assert {:ok, _} = ExAgent.Server.chat(server, "open journal")
+
+      assert {:ok, %{output: "Valencia", request_count: 2}} =
+               ExAgent.Server.chat(server, "route=Madrid")
+
+      assert_received {:summarized,
+                       [%Response{parts: [%Part.Text{content: "finished earlier work"}]}]}
+
+      assert_received {:projection, [_, summary, active, call, result]}
+      assert summary?(summary)
+      assert [%Part.User{content: "route=Madrid"}] = active.parts
+      assert [%Part.ToolCall{tool_call_id: "lookup"}] = call.parts
+      assert [%Part.ToolReturn{tool_call_id: "lookup", content: "route=Valencia"}] = result.parts
+      refute_received {:summarized, _}
+    end
+
+    for mode <- [:plain, :memo] do
+      @mode mode
+      test "a Server with instructions keeps a summarized route change after the first prompt (#{mode})" do
+        memo = if @mode == :memo, do: start_supervised!(Compaction.Memo)
+        owner = self()
+
+        cap =
+          capability(
+            memo: memo,
+            threshold_tokens: 4,
+            token_counter: &length/1,
+            summarize: fn old ->
+              [route] = for %Request{parts: [%Part.User{content: route}]} <- old, do: route
+              send(owner, {:updated, route})
+              route
+            end
+          )
+
+        read_route = fn messages, _ ->
+          routes =
+            for %Part.User{content: content} <- ExAgent.Message.parts(messages),
+                [city] <- Regex.scan(~r/route=(\w+)/, content, capture: :all_but_first),
+                do: city
+
+          send(owner, {:routes, routes})
+          List.last(routes)
+        end
+
+        agent =
+          ExAgent.new(
+            instructions: "Track route changes.",
+            capabilities: [cap],
+            model: %Test{script: ["recorded", "updated", read_route]}
+          )
+
+        server = start_supervised!({ExAgent.Server, agent: agent})
+        assert {:ok, _} = ExAgent.Server.chat(server, "route=Madrid")
+        assert {:ok, _} = ExAgent.Server.chat(server, "route=Valencia")
+        assert {:ok, %{output: "Valencia"}} = ExAgent.Server.chat(server, "Which route?")
+        assert_received {:updated, "route=Valencia"}
+        assert_received {:routes, ["Madrid", "Valencia"]}
+      end
+    end
+
+    test "a fixed Server summarizer can pass each chat's deadline to a separate model run" do
+      owner = self()
+
+      reviewer =
+        ExAgent.new(
+          model: %Test{
+            script: [
+              fn _, params ->
+                send(owner, {:review, params.deadline})
+                "summary"
+              end
+            ]
+          }
+        )
+
+      cap =
+        capability(
+          summarize: fn _, deadline ->
+            {:ok, %{output: text}} = ExAgent.run(reviewer, "summarize", deadline: deadline)
+            text
+          end
+        )
+
+      reply = fn messages, _ ->
+        send(owner, {:compacted, Enum.any?(messages, &summary?/1)})
+        "done"
+      end
+
+      agent = ExAgent.new(model: %Test{script: [reply, reply, reply]}, capabilities: [cap])
+      server = start_supervised!({ExAgent.Server, agent: agent})
+      history = [msg("earlier"), text("fact")]
+      now = System.monotonic_time(:millisecond)
+
+      for deadline <- [now + 5_000, now + 10_000, nil] do
+        assert {:ok, %{output: "done", request_count: 1}} =
+                 ExAgent.Server.chat(server, "continue",
+                   message_history: history,
+                   deadline: deadline
+                 )
+
+        assert_received {:review, ^deadline}
+        assert_received {:compacted, true}
+      end
+
+      assert {:ok, _} = Summary.compact(history ++ [msg("continue")], cap.opts)
+      assert_received {:review, nil}
+    end
+
     test "compacts the history before the first model request" do
       history = for i <- 1..20, do: msg("turn #{i} lorem ipsum dolor sit amet consectetur")
 
@@ -333,6 +566,54 @@ defmodule ExAgent.CompactionTest do
   end
 
   describe "Capability projection invariants" do
+    test "Summary rejects an unencodable retained receipt on creation, memo reuse and merge" do
+      owner = self()
+      prefix = [msg("earlier"), text("receipt"), msg("active")]
+      valid = prefix ++ exchange("first", "found")
+      ambiguous = %{"line" => 7, line: 8}
+      invalid = prefix ++ exchange("first", ambiguous)
+
+      opts =
+        force_opts(
+          keep_recent: 2,
+          token_counter: &length/1,
+          summarize: fn _ ->
+            send(owner, :summarized)
+            "summary"
+          end
+        )
+
+      assert {:error, :invalid_compaction_projection} = Summary.compact(invalid, opts)
+      assert_received :summarized
+      memo = start_supervised!(Compaction.Memo)
+      opts = Keyword.put(opts, :memo, memo)
+      assert {:error, :invalid_compaction_projection} = Summary.compact(invalid, opts)
+      assert_received :summarized
+      assert Compaction.Memo.size(memo) == 0
+
+      assert {:ok, first} = Summary.compact(valid, opts)
+      assert :ok = Compaction.Projection.validate(valid, first)
+      assert_received :summarized
+
+      cap = capability(opts)
+      assert Compaction.Capability.before_model_request(cap, state(invalid)) === state(invalid)
+      refute_received :summarized
+
+      assert {:error, :invalid_compaction_projection} =
+               Summary.compact(valid ++ exchange("second", ambiguous), opts)
+
+      assert_received :summarized
+      # A rejected merge leaves the earlier summary usable.
+      assert {:ok, hit} = Summary.compact(valid, opts)
+      assert :ok = Compaction.Projection.validate(valid, hit)
+      refute_received :summarized
+
+      extended = valid ++ exchange("second", "updated")
+      assert {:ok, merged} = Summary.compact(extended, opts)
+      assert :ok = Compaction.Projection.validate(extended, merged)
+      assert_received :summarized
+    end
+
     test "repeated response occurrences compact only request_messages" do
       same = text("same answer")
       retry = %Request{parts: [%Part.Retry{content: "correct it"}]}

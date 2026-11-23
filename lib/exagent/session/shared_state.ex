@@ -20,12 +20,12 @@ defmodule ExAgent.Session.SharedState do
   Inside a tool:
 
       deftool set_scene(ctx, description :: String.t()) do
-        {:ok, _new_state} =
+        with {:ok, _new_state} <-
           ExAgent.Session.SharedState.propose_change(ctx.deps, fn s ->
             {:ok, %{s | scene: description}}
-          end)
-
-        {:ok, "scene updated"}
+          end) do
+          {:ok, "scene updated"}
+        end
       end
   """
 
@@ -52,6 +52,14 @@ defmodule ExAgent.Session.SharedState do
   atomically **only if it's this participant's turn**; otherwise it returns
   `{:error, :not_your_turn}`. Does not advance the turn (use `Session.end_turn/2`
   when the participant is done).
+
+  `{:error, :result_unconfirmed}` means the call exited without a reply.
+  The Session may already have applied the change. Inspect the current or
+  restored state before repeating it. Compare the original version inside
+  the callback as shown in the
+  [coordination guide](coordination.md#give-shared-state-one-writer).
+  A tool can return either this error or a `CheckpointError` as received
+  for ExAgent to record the effect as `:unknown`.
   """
   @spec propose_change(t(), (term() -> {:ok, term()} | {:error, term()} | term())) ::
           {:ok, term()} | {:error, term()}

@@ -58,6 +58,51 @@ defmodule ExAgent.SessionSequenceTest do
     end
   end
 
+  defmodule VersionedPolicy do
+    @behaviour TurnPolicy
+    defstruct [:version]
+    def init(opts), do: %__MODULE__{version: Keyword.fetch!(opts, :version)}
+    def next_participant(state, _), do: {:ok, "a", state}
+    def can_act?(_, id, _), do: id == "a"
+    def snapshot(%{version: nil}), do: {:ok, 1, "a"}
+    def snapshot(state), do: {:ok, :atomics.get(state.version, 1), "a"}
+    def restore_snapshot(1, "a", _), do: {:ok, %__MODULE__{}}
+  end
+
+  test "a policy version rejected before save can be corrected without repeating the change" do
+    store = store()
+    version = :atomics.new(1, [])
+    :atomics.put(version, 1, 1)
+
+    opts = [
+      session_id: "versioned",
+      policy: {VersionedPolicy, version: version},
+      participants: [Participant.new(id: "a", kind: :human)],
+      store: {ByteStore, store}
+    ]
+
+    {:ok, session} = Session.start_link(opts)
+    assert {:ok, "a"} = Session.start(session)
+    assert %{bytes: first, attempts: [first]} = Agent.get(store, & &1)
+    :atomics.put(version, 1, 0)
+
+    assert {:error, %CheckpointError{revision: 2, reason: {:exception, %ArgumentError{}}}} =
+             Session.update_state(session, "a", fn _ ->
+               Agent.update(store, &%{&1 | changes: &1.changes + 1})
+               %{"changed" => true}
+             end)
+
+    assert Session.health(session).persistence.status == :unconfirmed
+    assert %{bytes: ^first, attempts: [^first], changes: 1} = Agent.get(store, & &1)
+    :atomics.put(version, 1, 1)
+    assert :ok = Session.checkpoint(session)
+    assert %{status: :confirmed, revision: 2} = Session.health(session).persistence
+    assert %{attempts: [^first, _], changes: 1} = Agent.get(store, & &1)
+    GenServer.stop(session)
+    restored = start_supervised!({Session, opts})
+    assert Session.read_state(restored) == %{"changed" => true}
+  end
+
   for seed <- [8_013, 28_042, 61_009] do
     @tag sequence_seed: seed
     test "Session roster/round/checkpoint sequence seed #{seed}" do

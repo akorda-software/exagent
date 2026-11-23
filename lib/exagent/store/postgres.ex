@@ -20,8 +20,8 @@ defmodule ExAgent.Store.Postgres do
 
       # 1) add deps in your app:
       #   {:ecto_sql, "~> 3.0"}, {:postgrex, "~> 0.19"}
-      # 2) create the table once (migration or at boot):
-      ExAgent.Store.Postgres.migrate(MyApp.Repo)
+      # 2) in a locked Ecto migration or a single release task before replicas start:
+      :ok = ExAgent.Store.Postgres.migrate(MyApp.Repo)
       # 3) use it:
       ExAgent.AgentSupervisor.start_agent(
         agent: agent_template,
@@ -44,14 +44,19 @@ defmodule ExAgent.Store.Postgres do
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, Storage, Transition}
+  alias ExAgent.RuntimeIdentity
 
   @default_table "exagent_snapshots"
 
-  # config forms: repo | {repo, opts} | {repo, table: "..."}
   defp conf(repo) when is_atom(repo), do: {repo, identifier!(@default_table)}
 
-  defp conf({repo, opts}) when is_atom(repo) and is_list(opts),
-    do: {repo, identifier!(opts[:table] || @default_table)}
+  defp conf({repo, []}) when is_atom(repo), do: conf(repo)
+
+  defp conf({repo, [table: name]}) when is_atom(repo) and is_binary(name),
+    do: {repo, identifier!(name)}
+
+  defp conf(_),
+    do: raise(ArgumentError, "expected Repo or {Repo, table: name} for Store.Postgres")
 
   defp identifier!(name) when is_binary(name) do
     if Regex.match?(~r/\A[a-zA-Z_][a-zA-Z0-9_]{0,62}\z/, name),
@@ -64,7 +69,8 @@ defmodule ExAgent.Store.Postgres do
   def save_agent_snapshot(config, %Snapshot{} = snap) do
     {repo, table} = conf(config)
 
-    save_legacy(repo, table, agent_key(snap.agent_id), Snapshot.serialize(snap))
+    with {:ok, binary} <- Storage.encode_snapshot(snap),
+         do: save_legacy(repo, table, agent_key(snap.agent_id), binary)
   end
 
   @impl true
@@ -81,8 +87,24 @@ defmodule ExAgent.Store.Postgres do
   @impl true
   def list_agent_snapshots(config) do
     {repo, table} = conf(config)
+    query_agent_snapshots(repo, "SELECT key, data FROM #{table} WHERE key LIKE 'agent:%'", [])
+  end
 
-    case repo.query("SELECT key, data FROM #{table} WHERE key LIKE 'agent:%'", []) do
+  @doc false
+  def list_unscoped_agent_snapshots(config) do
+    {repo, table} = conf(config)
+    prefix = Storage.physical({:agent, RuntimeIdentity.reserved_prefix()})
+
+    sql = """
+    SELECT key, data FROM #{table}
+    WHERE key LIKE 'agent:%' AND left(key, length($1)) COLLATE "C" <> $1
+    """
+
+    query_agent_snapshots(repo, sql, [prefix])
+  end
+
+  defp query_agent_snapshots(repo, sql, params) do
+    case repo.query(sql, params) do
       {:ok, %{rows: rows}} ->
         Enum.flat_map(rows, fn ["agent:" <> id, binary] ->
           case Storage.snapshot(binary, :agent, id) do
@@ -90,6 +112,25 @@ defmodule ExAgent.Store.Postgres do
             {:error, _} -> []
           end
         end)
+
+      {:error, _} ->
+        []
+    end
+  end
+
+  @doc false
+  def list_scoped_agent_snapshots(config, namespace) do
+    {repo, table} = conf(config)
+    prefix = Storage.physical({:agent, RuntimeIdentity.namespace_prefix(namespace)})
+    sql = ~s|SELECT key, data FROM #{table} WHERE left(key, length($1)) COLLATE "C" = $1|
+
+    case repo.query(sql, [prefix]) do
+      {:ok, %{rows: rows}} ->
+        for ["agent:" <> key, bytes] <- rows,
+            {:ok, {^namespace, :agent, id}} <- [RuntimeIdentity.decode(key)],
+            {:ok, snapshot} <- [Storage.snapshot(bytes, :agent, key)] do
+          %{snapshot | agent_id: id}
+        end
 
       {:error, _} ->
         []
@@ -108,7 +149,8 @@ defmodule ExAgent.Store.Postgres do
   def save_session_snapshot(config, %SessionSnapshot{} = snap) do
     {repo, table} = conf(config)
 
-    save_legacy(repo, table, session_key(snap.session_id), SessionSnapshot.serialize(snap))
+    with {:ok, binary} <- Storage.encode_snapshot(snap),
+         do: save_legacy(repo, table, session_key(snap.session_id), binary)
   end
 
   @impl true
@@ -136,9 +178,13 @@ defmodule ExAgent.Store.Postgres do
 
   # ----- schema -------------------------------------------------------------
   @doc """
-  Create the snapshots table (idempotent). Run this once from a migration or at
-  boot, against your app's repo. Columns: `key` (PK), `data` (the JSON text),
-  `updated_at`.
+  Create the snapshots table with columns `key` (primary key), `data` (JSON
+  text) and `updated_at`.
+
+  Call this from a versioned Ecto migration with migration locking enabled, or
+  from a single release task before starting the replicas. If several nodes
+  first create the same table concurrently, PostgreSQL can return
+  `unique_violation`. Once creation has committed, repeating the call is safe.
   """
   @spec migrate(module(), String.t()) :: :ok | {:error, term()}
   def migrate(repo, table \\ @default_table) do
@@ -309,15 +355,31 @@ defmodule ExAgent.Store.Postgres do
   def scan_records(config, namespace, query) do
     {repo, table} = conf(config)
 
+    # Page all physical keys in the existing order. Only materialize bodies
+    # with a candidate scoped key. Storage.page still validates the full key.
+    sql = """
+    SELECT key, CASE WHEN left(key, length($3)) COLLATE "C" = $3
+                       OR left(key, length($4)) COLLATE "C" = $4 THEN data END
+    FROM #{table} WHERE key > $1 ORDER BY key LIMIT $2
+    """
+
     with {:ok, {limit, after_key}} <- Storage.scan_query(query),
          :ok <- ExAgent.RuntimeIdentity.validate(namespace, ""),
+         prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace),
          {:ok, %{rows: rows}} <-
-           repo.query("SELECT key, data FROM #{table} WHERE key > $1 ORDER BY key LIMIT $2", [
+           repo.query(sql, [
              after_key || "",
-             limit
+             limit,
+             prefix && Storage.physical({:agent, prefix}),
+             prefix && Storage.physical({:session, prefix})
            ]) do
       cursor = if length(rows) == limit, do: rows |> List.last() |> hd(), else: nil
-      Storage.page(Enum.map(rows, fn [key, bytes] -> {key, bytes} end), namespace, cursor)
+
+      Storage.page(
+        Enum.map(rows, fn [key, bytes] -> {key, bytes || :not_projected} end),
+        namespace,
+        cursor
+      )
     end
   end
 

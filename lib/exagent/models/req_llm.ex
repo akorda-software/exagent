@@ -62,8 +62,8 @@ defmodule ExAgent.Models.ReqLLM do
   options reject. Callers/hooks use logical objects; continuation2 and call metadata
    identify `exagent.arguments/1`. OpenAI none writes continuation3 with an explicit
    reasoning_mode binding and rejects legacy/different-mode response history.
-   Persisted none execution additionally exposes a static, nonsecret Model binding
-   checked before and after app-codec load, even before a first response exists.
+   Persisted Chat tool profiles bind the effective ReqLLM base URL before and
+   after app-codec load, even before a first response exists.
    OpenRouter writes continuation4 with bounded routing and disabled/none/enabled
    mode; every mode binds routing statically and rejects changed or legacy routed
    history.
@@ -90,16 +90,16 @@ defmodule ExAgent.Models.ReqLLM do
   accepting the `:thinking` option for validation does not enable that route.
 
   Receive timeout precedence is request `ModelSettings.timeout`, instance
-  `http_options[:receive_timeout]`, then 60 seconds. This is not a total deadline.
-  Stock ReqLLM also uses this value as its pool-checkout default; the adapter does
-  not expose a separate pool option.
+  `http_options[:receive_timeout]`, then 60 seconds. A run deadline caps the
+  selected value at the remaining time. The receive timeout applies to inactivity.
+  Stock ReqLLM also uses a finite receive value as its pool-checkout default.
   `:total_timeout` is an optional positive millisecond budget for this single
   buffered ReqLLM operation. Nil inherits the public ReqLLM application default
-  (normally infinity). A host guardian applies that deadline and owns one linked
-  worker; ReqLLM's internal total timeout is disabled to avoid orphaned nolink HTTP
-  work on caller death. Success, exception, timeout and caller death terminate the
-  owned worker. This is distinct from the run deadline, does not undo effects and
-  does not guarantee cleanup of arbitrary external callback descendants.
+  (normally infinity). A host guardian applies the earlier of the run and
+  operation deadlines and owns one linked worker. ReqLLM's internal total timeout
+  is disabled to avoid orphaned nolink HTTP work on caller death. Success,
+  exception, timeout and caller death terminate the owned worker. Completed
+  effects and arbitrary external callback descendants are outside this cleanup.
   Instructions come from the supplied canonical/projected message history;
   `ModelRequestParameters.instructions` is not independently prepended.
   Qualified function tools add one backend-only system message explaining their
@@ -123,8 +123,9 @@ defmodule ExAgent.Models.ReqLLM do
 
   Streaming requests default to `max_tokens: 4096` when unset and reject explicit
   values outside 1..4096 before IO. Streaming `total_timeout: nil` means 60,000ms,
-  unlike buffered's inherited default; explicit values must be in 1..300,000ms for
-  this qualified profile. Slow-consumer waiting counts toward that deadline.
+  unlike buffered's inherited default. Explicit values must be in 1..300,000ms
+  for this qualified profile. The earlier run or operation deadline bounds the
+  stream, including slow-consumer waiting.
   Completion is timestamped before delivery, preserving timely queued results and
   rejecting late completion even if the guardian timer was delayed. Cancellation
   cannot undo effects from previously completed interactions. Errors without a
@@ -254,7 +255,7 @@ defmodule ExAgent.Models.ReqLLM do
   defp model_binding(%{tool_profile: :openrouter_chat_tools_v1} = model, resolved) do
     with true <- tools_supported?(model),
          true <- is_nil(model.output_profile) do
-      endpoint = model.base_url || resolved.base_url
+      endpoint = effective_endpoint(model, resolved)
       validate_config!(model, endpoint)
 
       {:ok,
@@ -295,18 +296,39 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
+  defp model_binding(%{tool_profile: :chat_tools_v1, reasoning_mode: nil} = model, resolved) do
+    with true <- chat_tools_model?(resolved, nil, :chat_tools_v1),
+         endpoint = effective_endpoint(model, resolved),
+         true <- valid_endpoint?(endpoint) do
+      {:ok,
+       %{
+         "version" => 1,
+         "adapter" => "req_llm",
+         "provider" => to_string(resolved.provider),
+         "model" => resolved.id,
+         "endpoint" => endpoint,
+         "tool_profile" => "chat_tools_v1",
+         "output_profile" => model.output_profile && to_string(model.output_profile),
+         "reasoning_mode" => nil
+       }}
+    else
+      _ -> {:error, :invalid_model_binding}
+    end
+  end
+
   defp model_binding(%{reasoning_mode: nil}, _resolved), do: {:ok, nil}
 
   defp model_binding(%{reasoning_mode: :none} = model, resolved) do
     with true <- none_supported?(model, resolved),
-         true <- valid_endpoint?(model.base_url || resolved.base_url),
+         endpoint = effective_endpoint(model, resolved),
+         true <- valid_endpoint?(endpoint),
          true <- model.output_profile in [nil, :chat_json_schema_v1] do
       binding = %{
         "version" => 1,
         "adapter" => "req_llm",
         "provider" => to_string(resolved.provider),
         "model" => resolved.id,
-        "endpoint" => model.base_url || resolved.base_url,
+        "endpoint" => endpoint,
         "tool_profile" => to_string(model.tool_profile),
         "output_profile" => if(model.output_profile, do: to_string(model.output_profile)),
         "reasoning_mode" => "none",
@@ -331,11 +353,24 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp model_binding(_, _), do: {:error, :unsupported_reasoning_mode}
 
+  defp effective_endpoint(model, resolved) do
+    {:ok, provider} = Backend.provider(resolved.provider)
+    Backend.Provider.Options.effective_base_url(provider, resolved, base_url: model.base_url)
+  end
+
+  defp request_endpoint(%{tool_profile: profile} = model, resolved, _)
+       when profile in [:chat_tools_v1, :openrouter_chat_tools_v1],
+       do: effective_endpoint(model, resolved)
+
+  defp request_endpoint(_, _, endpoint), do: endpoint
+
   defp interaction(model, messages, settings, params, mode) do
     with {:ok, resolved} <- Backend.model(model.model) do
       validate_provider_defaults!(resolved)
+      # Preserve endpoint metadata for existing response history.
       endpoint = model.base_url || resolved.base_url
-      validate_config!(model, endpoint)
+      request_endpoint = request_endpoint(model, resolved, endpoint)
+      validate_config!(model, request_endpoint)
       validate_auth!(model, resolved)
       validate_reasoning_mode!(model, resolved)
       validate_tool_profile!(model, resolved)
@@ -352,7 +387,9 @@ defmodule ExAgent.Models.ReqLLM do
           else: %{}
 
       opts =
-        model |> options!(settings, params, endpoint, definitions) |> PromptCache.put_key(cache)
+        model
+        |> options!(settings, params, request_endpoint, definitions)
+        |> PromptCache.put_key(cache)
 
       context =
         messages
@@ -367,7 +404,7 @@ defmodule ExAgent.Models.ReqLLM do
           {:error, reason} -> fail!(reason)
         end
 
-        case invoke(model, resolved, context, opts, mode) do
+        case invoke(model, resolved, context, opts, params.deadline, mode) do
           {:ok, response} ->
             if response.finish_reason in [:stop, :tool_calls] do
               {:ok,
@@ -438,7 +475,8 @@ defmodule ExAgent.Models.ReqLLM do
             {:error, _} = error -> error
           end
         end,
-        timeout
+        timeout,
+        params.deadline
       )
     else
       {:error, %RequestError{provider: :req_llm, reason: {:invalid_option, :total_timeout}}}
@@ -453,7 +491,7 @@ defmodule ExAgent.Models.ReqLLM do
     if Keyword.has_key?(model.http_options, :adapter),
       do: fail!({:unsupported_options, :stream_http_adapter})
 
-    max_tokens = settings.max_tokens || 4096
+    max_tokens = if is_nil(settings.max_tokens), do: 4096, else: settings.max_tokens
 
     unless is_integer(max_tokens) and max_tokens > 0 and max_tokens <= 4096,
       do: fail!({:invalid_option, :stream_max_tokens})
@@ -461,16 +499,17 @@ defmodule ExAgent.Models.ReqLLM do
     %{settings | max_tokens: max_tokens}
   end
 
-  defp invoke(model, resolved, context, opts, :buffered) do
+  defp invoke(model, resolved, context, opts, deadline, :buffered) do
     ExAgent.Models.ReqLLMBuffered.run(
       fn ->
         Backend.generate_text(resolved, context, Keyword.put(opts, :total_timeout, :infinity))
       end,
-      model.total_timeout
+      model.total_timeout,
+      deadline
     )
   end
 
-  defp invoke(_, resolved, context, opts, {:stream, register, emit}) do
+  defp invoke(_, resolved, context, opts, _, {:stream, register, emit}) do
     case Backend.stream_text(resolved, context, Keyword.put(opts, :total_timeout, :infinity)) do
       {:ok, stream} ->
         register.(stream)
@@ -579,7 +618,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp reasoning_settings!(%{reasoning_mode: :none}, settings) do
     unless is_nil(settings.temperature), do: fail!({:invalid_option, :reasoning_none_temperature})
-    max_tokens = settings.max_tokens || 4096
+    max_tokens = if is_nil(settings.max_tokens), do: 4096, else: settings.max_tokens
 
     unless is_integer(max_tokens) and max_tokens in 1..4096,
       do: fail!({:invalid_option, :reasoning_none_max_tokens})
@@ -745,10 +784,23 @@ defmodule ExAgent.Models.ReqLLM do
          top_p: settings.top_p,
          presence_penalty: settings.presence_penalty,
          frequency_penalty: settings.frequency_penalty,
-         receive_timeout: settings.timeout || model.http_options[:receive_timeout] || 60_000
+         receive_timeout: receive_timeout!(settings.timeout, model.http_options, params.deadline)
        ])
     |> Enum.reject(fn {_, value} -> is_nil(value) end)
     |> reasoning_options!(model, settings)
+  end
+
+  defp receive_timeout!(requested, http_options, deadline) do
+    timeout = if is_nil(requested), do: http_options[:receive_timeout], else: requested
+    timeout = if is_nil(timeout), do: 60_000, else: timeout
+
+    unless timeout == :infinity or (is_integer(timeout) and timeout > 0),
+      do: fail!({:invalid_option, :receive_timeout})
+
+    case ExAgent.ExecutionScope.remaining_timeout(deadline, timeout) do
+      0 -> fail!({:timeout, :total})
+      remaining -> remaining
+    end
   end
 
   # Reasoning endpoints reject forced tool use (Claude 5.x returns 400 for
@@ -1092,7 +1144,15 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   defp stringify(text) when is_binary(text), do: text
-  defp stringify(data), do: Jason.encode!(data)
+
+  defp stringify(data) do
+    encoded = Jason.encode!(data)
+
+    case String.trim_leading(encoded) do
+      <<?", _::binary>> -> Jason.decode!(encoded)
+      _ -> encoded
+    end
+  end
 
   defp response!(response, resolved, endpoint, model, definitions, output_mode) do
     if output_mode == :native and Backend.Response.refusals(response) != [],
@@ -1272,14 +1332,26 @@ defmodule ExAgent.Models.ReqLLM do
     %RequestError{
       provider: provider,
       status: status,
+      retry_after_ms:
+        if(is_integer(status),
+          do: ExAgent.Models.RetryAfter.from_headers(Map.get(error, :headers))
+        ),
       reason: :model_request_failed,
       transport: transport(error)
     }
   end
 
-  # Connection failures without an HTTP response, bare or wrapped by ReqLLM.
-  defp transport(%Backend.Error.API.Request{cause: cause}), do: transport(cause)
-  defp transport(%Req.TransportError{reason: reason}) when is_atom(reason), do: reason
-  defp transport(%Req.TransportError{}), do: :error
-  defp transport(_), do: nil
+  defp transport(%Backend.Error.API.Stream{cause: :timeout}), do: :timeout
+
+  defp transport(%Backend.Error.API.Stream{cause: %Finch.TransportError{reason: reason}}),
+    do: transport_reason(reason)
+
+  defp transport(error), do: request_transport(error)
+
+  defp request_transport(%Backend.Error.API.Request{cause: cause}), do: request_transport(cause)
+  defp request_transport(%Req.TransportError{reason: reason}), do: transport_reason(reason)
+  defp request_transport(_), do: nil
+
+  defp transport_reason(reason) when is_atom(reason), do: reason
+  defp transport_reason(_), do: :error
 end

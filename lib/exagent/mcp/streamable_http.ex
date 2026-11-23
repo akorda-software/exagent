@@ -15,6 +15,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
   raw HTTP requests/headers. MCP session IDs are ephemeral, never C7 authority.
   """
   alias __MODULE__.{Message, SSE}
+  import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
   @limits [
     max_response_bytes: 1_048_576,
@@ -42,6 +43,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
          true <- scheme in ["http", "https"] and is_binary(host) and host != "",
          true <- is_atom(opts[:finch]) and not is_nil(opts[:finch]),
          true <- Enum.all?(config, fn {_, value} -> is_integer(value) and value > 0 end),
+         true <- is_finite_timeout(config.control_timeout),
          true <- is_list(headers) and Enum.all?(headers, &header?/1),
          true <- headers_size(headers) <= config.max_header_bytes do
       {:ok, Map.merge(config, %{url: url, finch: opts[:finch], headers: headers})}
@@ -173,6 +175,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
         session: session,
         deadline: deadline,
         phase: phase,
+        body_started?: false,
         status: nil,
         type: nil,
         bytes: 0,
@@ -185,7 +188,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
         sse: SSE.new(config.max_line_bytes, config.max_event_bytes)
       }
 
-      req = Finch.build(method, config.url, headers, body)
+      req = build_request(method, config.url, headers, body, phase)
       remaining = max(deadline - now(), 1)
 
       case Finch.stream_while(req, config.finch, acc, &receive_part/2,
@@ -193,8 +196,8 @@ defmodule ExAgent.MCP.StreamableHTTP do
              pool_timeout: remaining,
              request_timeout: remaining
            ) do
-        {:ok, acc} -> complete(acc)
-        {:error, _, _} -> {:error, :http_transport_error}
+        {:ok, acc} -> response_result(acc, complete(acc))
+        {:error, _, acc} -> response_result(acc, {:error, :http_transport_error})
       end
     else
       false -> if(now() >= deadline, do: {:error, :timeout}, else: {:error, :request_byte_limit})
@@ -206,10 +209,25 @@ defmodule ExAgent.MCP.StreamableHTTP do
     _, _ -> {:error, :http_transport_error}
   end
 
+  defp build_request(method, url, headers, body, :request) do
+    headers = [{"content-length", Integer.to_string(byte_size(body))} | headers]
+
+    # A failed body write can still have delivered bytes to the peer.
+    stream_body = fn
+      %{body_started?: false} = acc -> {:data, body, %{acc | body_started?: true}}
+      acc -> {:done, acc}
+    end
+
+    Finch.build(method, url, headers, {:stream, stream_body})
+  end
+
+  defp build_request(method, url, headers, body, _phase),
+    do: Finch.build(method, url, headers, body)
+
   defp encode(nil), do: {:ok, ""}
 
   defp encode(value) do
-    case Jason.encode(value) do
+    case Jason.encode(value, maps: :strict) do
       {:ok, bytes} -> {:ok, bytes}
       _ -> {:error, :invalid_request}
     end
@@ -219,6 +237,15 @@ defmodule ExAgent.MCP.StreamableHTTP do
     if now() >= acc.deadline,
       do: {:halt, %{acc | error: :timeout}},
       else: receive_current(part, acc)
+  end
+
+  defp receive_current({:status, status}, acc) when status in 100..199 and status != 101 do
+    # Charge the three-digit status code even for an empty header block.
+    acc = %{acc | status: status, header_bytes: acc.header_bytes + 3}
+
+    if acc.header_bytes <= acc.config.max_header_bytes,
+      do: {:cont, acc},
+      else: {:halt, %{acc | error: :header_byte_limit}}
   end
 
   defp receive_current({:status, status}, acc) do
@@ -233,21 +260,22 @@ defmodule ExAgent.MCP.StreamableHTTP do
         true -> {:http_status, status}
       end
 
-    if error, do: {:halt, %{acc | error: error}}, else: {:cont, %{acc | status: status}}
+    acc = %{acc | status: status}
+    if error, do: {:halt, %{acc | error: error}}, else: {:cont, acc}
   end
 
   defp receive_current({:headers, headers}, acc) do
-    bytes = acc.header_bytes + headers_size(headers)
-    types = for {k, v} <- headers, String.downcase(k) == "content-type", do: v
-    sessions = for {k, v} <- headers, String.downcase(k) == "mcp-session-id", do: v
+    acc = %{acc | header_bytes: acc.header_bytes + headers_size(headers)}
 
-    with true <- bytes <= acc.config.max_header_bytes,
-         {:ok, session} <- session(acc, sessions),
-         {:ok, type} <- content_type(acc.phase, types) do
-      {:cont, %{acc | header_bytes: bytes, session: session, type: type}}
-    else
-      false -> {:halt, %{acc | error: :header_byte_limit}}
-      {:error, error} -> {:halt, %{acc | error: error}}
+    cond do
+      acc.header_bytes > acc.config.max_header_bytes ->
+        {:halt, %{acc | error: :header_byte_limit}}
+
+      acc.status in 100..199 ->
+        {:cont, acc}
+
+      true ->
+        receive_final_headers(headers, acc)
     end
   end
 
@@ -281,6 +309,18 @@ defmodule ExAgent.MCP.StreamableHTTP do
 
       true ->
         {:halt, %{acc | error: :invalid_content_type}}
+    end
+  end
+
+  defp receive_final_headers(headers, acc) do
+    types = for {k, v} <- headers, String.downcase(k) == "content-type", do: v
+    sessions = for {k, v} <- headers, String.downcase(k) == "mcp-session-id", do: v
+
+    with {:ok, session} <- session(acc, sessions),
+         {:ok, type} <- content_type(acc.phase, types) do
+      {:cont, %{acc | session: session, type: type}}
+    else
+      {:error, error} -> {:halt, %{acc | error: error}}
     end
   end
 
@@ -376,10 +416,31 @@ defmodule ExAgent.MCP.StreamableHTTP do
 
         case exchange(acc.config, :post, response, nil, session, deadline, :control) do
           {:ok, _, _} -> events(rest, acc)
+          {:error, :session_expired} -> {:halt, %{acc | error: :session_invalidated}}
           {:error, error} -> {:halt, %{acc | error: error}}
         end
     end
   end
+
+  defp response_result(
+         %{phase: :request, status: status, body_started?: started?} = acc,
+         {:error, reason} = error
+       )
+       when status in 200..299 or status in [500, 502, 503, 504, 520, 524] or
+              (started? and (is_nil(status) or (status in 100..199 and status != 101))) do
+    cond do
+      now() >= acc.deadline ->
+        {:error, :timeout}
+
+      reason in [:timeout, :session_invalidated] or match?({:jsonrpc_error, _}, reason) ->
+        error
+
+      true ->
+        {:error, {:response_unconfirmed, reason}}
+    end
+  end
+
+  defp response_result(_acc, result), do: result
 
   defp complete(acc) do
     cond do

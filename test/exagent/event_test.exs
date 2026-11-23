@@ -56,6 +56,40 @@ defmodule ExAgent.EventTest do
   end
 
   describe "serialization" do
+    test "result fields fail independently when a JSON encoder exits" do
+      fragment = Jason.Fragment.new(fn _ -> exit(:encoder_unavailable) end)
+
+      response =
+        ExAgent.Message.new_response([
+          %ExAgent.Message.Part.ToolCall{
+            tool_name: "test",
+            tool_call_id: "call",
+            args: %{"item" => fragment}
+          }
+        ])
+
+      payload =
+        Event.result_payload(%{
+          output: ~D[2026-11-22],
+          messages: [response],
+          new_messages: [response],
+          pending_response: response,
+          usage: %{"item" => fragment},
+          request_count: 1
+        })
+
+      assert %{
+               output: "2026-11-22",
+               output_kind: :structured,
+               output_text: nil,
+               messages: nil,
+               new_messages: nil,
+               pending_response: nil,
+               usage: nil,
+               request_count: 1
+             } = payload
+    end
+
     test "round-trips through JSON with all envelope fields" do
       timestamp = ~U[2026-09-10 09:00:00Z]
 

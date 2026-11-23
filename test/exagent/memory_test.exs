@@ -24,15 +24,190 @@ defmodule ExAgent.MemoryTest do
   defp run(files, args), do: Files.run(files, args, @limits, false)
 
   describe "commands" do
+    defmodule ConcurrentCreator do
+      defdelegate load(table, scope), to: Memory.ETS
+
+      def store(table, scope, 0, files) do
+        [path] = Map.keys(files)
+        {:ok, _} = Memory.ETS.store(table, scope, 0, %{path => "first writer"})
+        {:error, :conflict}
+      end
+
+      defdelegate store(table, scope, expected, files), to: Memory.ETS
+    end
+
+    test "create checks the current tree after a concurrent writer wins", %{memory: {_, table}} do
+      backend = {ConcurrentCreator, table}
+
+      args = %{
+        "command" => "create",
+        "path" => "/memories/cafe\u0301",
+        "file_text" => "second writer"
+      }
+
+      assert {:ok, "Error: /memories/café already exists." <> _} =
+               call(backend, args, scope: "new", overwrite_on_create: false)
+
+      assert {:ok, %{"/memories/café" => "first writer"}} = Memory.files(backend, "new")
+
+      assert {:ok, "File overwritten successfully at: /memories/café"} =
+               call(backend, args, scope: "default")
+
+      assert {:ok, %{"/memories/café" => "second writer"}} = Memory.files(backend, "default")
+    end
+
+    test "exclusive create refuses existing empty files without advancing their version", %{
+      memory: memory
+    } do
+      opts = [overwrite_on_create: false, max_file_bytes: 8]
+      args = %{"command" => "create", "path" => "/memories/café", "file_text" => ""}
+      assert {:ok, "File created successfully at: /memories/café"} = call(memory, args, opts)
+      {backend, table} = memory
+      assert {:ok, version, tree} = backend.load(table, "user:1")
+      alias_path = %{args | "path" => "/memories/cafe\u0301/"}
+
+      assert {:ok, "Error: `file_text` is required."} =
+               call(memory, Map.delete(alias_path, "file_text"), opts)
+
+      for text <- ["", "new", "more than 8 bytes"] do
+        assert {:ok, "Error: /memories/café already exists." <> _} =
+                 call(memory, %{alias_path | "file_text" => text}, opts)
+
+        assert {:ok, ^version, ^tree} = backend.load(table, "user:1")
+      end
+
+      assert {:ok, "The memory file " <> _} =
+               call(
+                 memory,
+                 %{
+                   "command" => "insert",
+                   "path" => args["path"],
+                   "insert_line" => 0,
+                   "insert_text" => "valid"
+                 },
+                 opts
+               )
+    end
+
+    test "create policy is visible to writable tools and their continuation fingerprints", %{
+      memory: memory
+    } do
+      build = fn opts -> Memory.tool(memory, [scope: "demo"] ++ opts) end
+      fingerprint = &ExAgent.Continuation.Frame.fingerprint/1
+      assert fingerprint.(build.([])) == fingerprint.(build.(overwrite_on_create: true))
+
+      assert fingerprint.(build.(read_only: true)) ==
+               fingerprint.(build.(read_only: true, overwrite_on_create: false))
+
+      exclusive = build.(overwrite_on_create: false)
+      assert exclusive.description =~ "Requires a new path"
+      refute exclusive.description =~ "Overwrites the whole file"
+      custom = build.(description: "custom", overwrite_on_create: false)
+      assert custom.description == "custom"
+      assert fingerprint.(custom) != fingerprint.(build.(description: "custom"))
+      assert_raise ArgumentError, fn -> build.(overwrite_on_create: nil) end
+
+      assert_raise ArgumentError, fn ->
+        build.(overwrite_on_create: false, overwrite_on_create: true)
+      end
+    end
+
+    test "ranged views of a host-seeded file fit in a bounded reader heap", %{memory: memory} do
+      path = "/memories/events"
+      text = String.duplicate("x\n", 200_000) <> "last"
+      assert {:ok, _} = Memory.update(memory, "pages", fn _ -> {:ok, %{path => text}} end)
+      tool = Memory.tool(memory, scope: "pages")
+      owner = self()
+
+      # The file is a shared binary. Building lists of every line and index
+      # would exhaust the reader heap even though it requests only three lines.
+      {pid, monitor} =
+        :erlang.spawn_opt(
+          fn ->
+            pages =
+              for range <- [[1, 2], [200_001, -1]] do
+                args = %{"command" => "view", "path" => path, "view_range" => range}
+                {:ok, page} = tool.call.(%ExAgent.RunContext{}, args)
+                page
+              end
+
+            send(owner, {:pages, self(), pages})
+          end,
+          [:monitor, {:max_heap_size, %{size: 500_000, kill: true, error_logger: false}}]
+        )
+
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5000
+      assert_received {:pages, ^pid, [first, last]}
+      header = "Here's the content of /memories/events with line numbers:\n"
+      assert first == header <> "     1\tx\n     2\tx"
+      assert last == header <> "200001\tlast"
+    end
+
+    test "formatting the first page does not scan the remaining lines" do
+      path = "/memories/log"
+      args = %{"command" => "view", "path" => path, "view_range" => [1, 2]}
+
+      expected =
+        {:read, "Here's the content of #{path} with line numbers:\n     1\té\r\n     2\t雪"}
+
+      [short, long] =
+        for size <- [20, 200_000] do
+          files = %{path => "é\r\n雪\n" <> String.duplicate("x\n", size)}
+          assert run(files, args) == expected
+          :erlang.garbage_collect()
+          {:reductions, before} = Process.info(self(), :reductions)
+          result = run(files, args)
+          {:reductions, after_read} = Process.info(self(), :reductions)
+          assert result == expected
+          after_read - before
+        end
+
+      # Measure page rendering only. The public tool also validates the loaded scope.
+      assert long < 10 * short
+    end
+
+    test "view preserves empty and trailing lines and reports the exact line count" do
+      path = "/memories/log"
+      header = "Here's the content of /memories/log with line numbers:\n"
+      args = %{"command" => "view", "path" => path}
+
+      for {text, count, full, last} <- [
+            {"", 1, "(empty file)", "(empty file)"},
+            {"\n", 2, "     1\t\n     2\t", "     2\t"},
+            {"a", 1, "     1\ta", "     1\ta"},
+            {"a\n", 2, "     1\ta\n     2\t", "     2\t"},
+            {"a\n\nb", 3, "     1\ta\n     2\t\n     3\tb", "     3\tb"},
+            {"é\r\n雪", 2, "     1\té\r\n     2\t雪", "     2\t雪"}
+          ] do
+        files = %{path => text}
+        assert run(files, args) == {:read, header <> full}
+
+        for endpoint <- [-1, -1.0, Integer.pow(2, 128)] do
+          assert run(files, Map.put(args, "view_range", [count, endpoint])) ==
+                   {:read, header <> last}
+        end
+
+        assert run(files, Map.put(args, "view_range", [1, count + 1])) == {:read, header <> full}
+
+        assert run(files, Map.put(args, "view_range", [count + 1, count + 2])) ==
+                 {:error,
+                  "Invalid view_range: the file has #{count} lines; use a start from 1 to #{count} " <>
+                    "and an end at or after the start, or -1 for the last line."}
+      end
+
+      assert run(%{path => "a\nb\nc"}, Map.put(args, "view_range", [2, 9])) ==
+               {:read, header <> "     2\tb\n     3\tc"}
+    end
+
     test "create, view, str_replace, insert, rename and delete", %{memory: memory} do
       assert {:ok, "The directory /memories is empty."} =
                call(memory, %{"command" => "view", "path" => "/memories"})
 
       assert {:ok, "File created successfully at: /memories/prefs.md"} =
                call(memory, %{
-                 "command" => "create",
-                 "path" => "/memories/prefs.md",
-                 "file_text" => "# Prefs\n- tea\n"
+                 command: "create",
+                 path: "/memories/prefs.md",
+                 file_text: "# Prefs\n- tea\n"
                })
 
       assert {:ok, "The memory file /memories/prefs.md has been edited."} =
@@ -78,6 +253,215 @@ defmodule ExAgent.MemoryTest do
                call(memory, %{"command" => "delete", "path" => "/memories/user"})
 
       assert {:ok, %{}} = Memory.files(memory, "user:1")
+    end
+
+    test "insert preserves uniform CRLF and keeps the existing behavior for mixed files",
+         %{memory: memory} do
+      path = "/memories/log"
+
+      for {original, line, insertion, expected} <- [
+            {"a\r\nb", 1, "c", "a\r\nc\r\nb"},
+            {"a\r\nb", 2, "c\r\n", "a\r\nb\r\nc"},
+            {"a\r\nb", 0, "c\nd\r\ne\n", "c\r\nd\r\ne\r\na\r\nb"},
+            {"a\nb", 1, "c", "a\nc\nb"},
+            {"a\r\nb\nc", 1, "d", "a\r\nd\nb\nc"},
+            {"", 0, "é\n", "é\n"},
+            {"", 1, "é\n", "\né"},
+            {"a\r\n", 2, "b\r\n", "a\r\n\r\nb"},
+            {"a\r\r\nb", 1, "é\r\r\n雪\n", "a\r\r\né\r\r\n雪\r\nb"}
+          ] do
+        assert {:ok, _} = Memory.update(memory, "user:1", fn _ -> {:ok, %{path => original}} end)
+
+        assert {:ok, "The memory file " <> _} =
+                 call(memory, %{
+                   command: "insert",
+                   path: path,
+                   insert_line: line,
+                   insert_text: insertion
+                 })
+
+        assert {:ok, %{^path => ^expected}} = Memory.files(memory, "user:1")
+      end
+    end
+
+    test "inserting into a host-seeded log fits in a bounded worker heap",
+         %{memory: {backend, config} = memory} do
+      path = "/memories/log"
+      scope = "insert"
+      half = String.duplicate("x\r\n", 100_000)
+      files = %{path => half <> half <> "end"}
+      assert {:ok, ^files} = Memory.update(memory, scope, fn _ -> {:ok, files} end)
+      assert {:ok, version, ^files} = backend.load(config, scope)
+
+      tool =
+        Memory.tool(memory, scope: scope, max_file_bytes: 1_000_000, max_total_bytes: 1_000_000)
+
+      owner = self()
+      insertion = String.duplicate("ñ\n", 90_000)
+
+      edit = fn line ->
+        args = %{
+          "command" => "insert",
+          "path" => path,
+          "insert_line" => line,
+          "insert_text" => insertion
+        }
+
+        {pid, ref} =
+          :erlang.spawn_opt(
+            fn -> send(owner, {:edit, self(), tool.call.(%ExAgent.RunContext{}, args)}) end,
+            [:monitor, {:max_heap_size, %{size: 500_000, kill: true, error_logger: false}}]
+          )
+
+        assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+        assert_received {:edit, ^pid, {:ok, message}}
+        message
+      end
+
+      assert edit.(200_002) ==
+               "Error: Invalid insert_line 200002: use 0 (top of the file) to 200001 (after the last line)."
+
+      assert {:ok, ^version, ^files} = backend.load(config, scope)
+      assert edit.(100_000) == "The memory file #{path} has been edited."
+      expected = half <> String.duplicate("ñ\r\n", 90_000) <> half <> "end"
+      assert {:ok, %{^path => ^expected}} = Memory.files(memory, scope)
+    end
+
+    test "line numbers accept equivalent JSON integers", %{memory: memory} do
+      path = "/memories/lines"
+
+      assert {:ok, _} =
+               call(memory, %{"command" => "create", "path" => path, "file_text" => "a\nc"})
+
+      insert = %{
+        "command" => "insert",
+        "path" => path,
+        "insert_text" => "b",
+        "insert_line" => 1.0
+      }
+
+      assert {:ok, "The memory file " <> _} = call(memory, insert)
+
+      view = %{"command" => "view", "path" => path}
+      assert {:ok, numbered} = call(memory, Map.put(view, "view_range", [2, -1]))
+      assert numbered =~ "     2\tb\n     3\tc"
+      assert {:ok, ^numbered} = call(memory, Map.put(view, "view_range", [2.0, -1.0]))
+
+      tool = Memory.tool(memory, scope: "user:1")
+
+      for invalid <- [1.5, "1"] do
+        args = Map.put(insert, "insert_line", invalid)
+        assert {:error, _} = ExAgent.Tool.validate_args(tool, args)
+
+        assert {:ok, "Error: `insert_line` must be an integer."} =
+                 tool.call.(%ExAgent.RunContext{}, args)
+      end
+
+      assert {:ok, %{^path => "a\nb\nc"}} = Memory.files(memory, "user:1")
+    end
+
+    test "overlapping occurrences are ambiguous and leave the stored version intact",
+         %{memory: {backend, config} = memory} do
+      path = "/memories/separator.md"
+      tool = Memory.tool(memory, scope: "edits")
+      ctx = %ExAgent.RunContext{}
+
+      for {text, old, lines} <- [
+            {"----", "---", "1 and 1"},
+            {"ééé", "éé", "1 and 1"},
+            {"x\nx\nx", "x\nx", "1 and 2"}
+          ] do
+        files = %{path => text}
+        assert {:ok, ^files} = Memory.update(memory, "edits", fn _ -> {:ok, files} end)
+        assert {:ok, version, ^files} = backend.load(config, "edits")
+
+        args = %{"command" => "str_replace", "path" => path, "old_str" => old, "new_str" => "X"}
+        assert {:ok, "Error: " <> diagnostic} = tool.call.(ctx, args)
+        assert diagnostic =~ "overlapping"
+        assert diagnostic =~ "lines " <> lines
+        assert {:ok, ^version, ^files} = backend.load(config, "edits")
+      end
+    end
+
+    test "a unique occurrence of a repeated separator is replaced", %{memory: memory} do
+      path = "/memories/separator.md"
+      assert {:ok, _} = Memory.update(memory, "edits", fn _ -> {:ok, %{path => "a---b"}} end)
+      tool = Memory.tool(memory, scope: "edits")
+      args = %{"command" => "str_replace", "path" => path, "old_str" => "---", "new_str" => "X"}
+      assert {:ok, "The memory file " <> _} = tool.call.(%ExAgent.RunContext{}, args)
+      assert {:ok, %{^path => "aXb"}} = Memory.files(memory, "edits")
+    end
+
+    test "ambiguous edits report exact counts and lines in a bounded heap",
+         %{memory: {backend, config} = memory} do
+      path = "/memories/notes"
+      scope = "ambiguous"
+      tool = Memory.tool(memory, scope: scope)
+      owner = self()
+
+      for {text, old, detail} <- [
+            {String.duplicate("x\n", 200_000), "x",
+             "200000 times in #{path} (lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, and 199990 more)"},
+            {String.duplicate("a\n", 200_000) <> "TARGET\nTARGET", "TARGET",
+             "2 times in #{path} (lines 200001, 200002)"}
+          ] do
+        files = %{path => text}
+        assert {:ok, ^files} = Memory.update(memory, scope, fn _ -> {:ok, files} end)
+        assert {:ok, version, ^files} = backend.load(config, scope)
+        args = %{"command" => "str_replace", "path" => path, "old_str" => old, "new_str" => "X"}
+
+        {pid, ref} =
+          :erlang.spawn_opt(
+            fn -> send(owner, {:edit, self(), tool.call.(%ExAgent.RunContext{}, args)}) end,
+            [:monitor, {:max_heap_size, %{size: 500_000, kill: true, error_logger: false}}]
+          )
+
+        assert_receive {:DOWN, ^ref, :process, ^pid, reason}, 5_000
+        assert reason == :normal
+
+        expected =
+          "Error: No replacement was performed: old_str appears #{detail}. Include more context so it is unique."
+
+        assert_received {:edit, ^pid, {:ok, ^expected}}
+        assert {:ok, ^version, ^files} = backend.load(config, scope)
+      end
+    end
+
+    test "an ambiguous checklist edit returns a short diagnostic without changing memory",
+         %{memory: {backend, config} = memory} do
+      path = "/memories/tasks.md"
+      files = %{path => Enum.map_join(1..500, "\n", &("- [ ] item " <> Integer.to_string(&1)))}
+      assert {:ok, ^files} = Memory.update(memory, "plan", fn _ -> {:ok, files} end)
+      assert {:ok, version, ^files} = backend.load(config, "plan")
+
+      edit = %Part.ToolCall{
+        tool_name: "memory",
+        tool_call_id: "edit",
+        args: %{
+          "command" => "str_replace",
+          "path" => path,
+          "old_str" => "[ ]",
+          "new_str" => "[x]"
+        }
+      }
+
+      model = %TestModel{script: [{:tool_calls, [edit]}, "Which task is complete?"]}
+      agent = ExAgent.new(model: model, tools: [Memory.tool(memory, scope: "plan")])
+
+      assert {:ok, result} = ExAgent.run(agent, "Mark a task as complete")
+
+      assert result.output == "Which task is complete?"
+
+      assert [diagnostic] =
+               for(
+                 %ExAgent.Message.Request{parts: parts} <- result.messages,
+                 %Part.ToolReturn{content: text} <- parts,
+                 do: text
+               )
+
+      assert diagnostic =~ "appears 500 times"
+      assert diagnostic =~ "(lines 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, and 490 more)"
+      assert {:ok, ^version, ^files} = backend.load(config, "plan")
     end
 
     test "errors guide the model" do
@@ -146,7 +530,7 @@ defmodule ExAgent.MemoryTest do
                run(files, %{
                  "command" => "view",
                  "path" => "/memories/a.md",
-                 "view_range" => [3, 9]
+                 "view_range" => [3, 2]
                })
     end
 
@@ -209,6 +593,59 @@ defmodule ExAgent.MemoryTest do
                })
 
       assert {:write, _, _} = run(over, %{"command" => "delete", "path" => "/memories/a"})
+    end
+
+    test "file, count and scope quotas use the resulting byte and file counts" do
+      path = "/memories/other"
+      files = %{"/memories/log" => "雪"}
+      create = fn text -> %{"command" => "create", "path" => path, "file_text" => text} end
+      limits = %{max_file_bytes: 2, max_files: 2, max_total_bytes: 5}
+      assert {:write, %{^path => "é"}, _} = Files.run(files, create.("é"), limits, false)
+
+      all_exceeded = %{max_file_bytes: 1, max_files: 1, max_total_bytes: 1}
+
+      assert {:error, "A memory file may hold at most " <> _} =
+               Files.run(files, create.("é"), all_exceeded, false)
+
+      assert {:error, "Memory may hold at most " <> _} =
+               Files.run(files, create.(""), all_exceeded, false)
+
+      assert {:error, "Memory is full: 5 of 4 bytes." <> _} =
+               Files.run(files, create.("é"), %{limits | max_total_bytes: 4}, false)
+
+      for text <- ["雪", "abc", "é"] do
+        overwrite = Map.put(create.(text), "path", "/memories/log")
+
+        assert {:write, %{"/memories/log" => ^text}, _} =
+                 Files.run(files, overwrite, all_exceeded, false)
+      end
+    end
+
+    test "rejected insertions and replacements do not assemble a file-sized binary" do
+      path = "/memories/log"
+      text = IO.iodata_to_binary([:binary.copy("x", 1_000_000), "END"])
+      files = %{path => text}
+      limits = %{max_file_bytes: byte_size(text), max_total_bytes: byte_size(text), max_files: 1}
+
+      for {edit, caps, error_prefix} <- [
+            {%{"command" => "str_replace", "old_str" => "END", "new_str" => "longer"}, limits,
+             "A memory file may hold"},
+            {%{"command" => "insert", "insert_line" => 0, "insert_text" => "first"},
+             %{limits | max_file_bytes: byte_size(text) + 100}, "Memory is full:"}
+          ] do
+        task =
+          Task.async(fn ->
+            # Keep temporary binary references visible until the allocation check.
+            Process.flag(:min_heap_size, 100_000)
+            :erlang.garbage_collect()
+            {:error, reason} = Files.run(files, Map.put(edit, "path", path), caps, false)
+            {:binary, bins} = Process.info(self(), :binary)
+            {reason, for({_, size, _} <- bins, size > byte_size(text), do: size)}
+          end)
+
+        assert {reason, []} = Task.await(task)
+        assert String.starts_with?(reason, error_prefix)
+      end
     end
 
     test "read-only tool offers only view", %{memory: memory} do
@@ -333,20 +770,60 @@ defmodule ExAgent.MemoryTest do
                end)
     end
 
-    test "a failing scope function does not leak deps", %{memory: memory} do
-      tool = Memory.tool(memory, scope: fn ctx -> ctx.deps.missing end)
-      ctx = %ExAgent.RunContext{deps: %{api_key: "secret-value"}}
+    defmodule ScopeObserver do
+      @behaviour ExAgent.Memory
 
-      assert {:error, {:memory_scope_failed, KeyError} = reason} =
-               tool.call.(ctx, %{"command" => "view", "path" => "/memories"})
+      def load(owner, _scope) do
+        send(owner, :backend_load)
+        {:ok, 0, %{}}
+      end
 
-      refute inspect(reason) =~ "secret-value"
+      def store(owner, _scope, _version, _files) do
+        send(owner, :backend_store)
+        {:ok, 1}
+      end
+    end
+
+    test "scope failures stop before the memory edit and omit the resolver's details" do
+      deps = %{marker: "scope-fixture-value"}
+
+      call = %Part.ToolCall{
+        tool_name: "memory",
+        tool_call_id: "edit",
+        args: %{"command" => "create", "path" => "/memories/note", "file_text" => "new"}
+      }
+
+      for {kind, resolver} <- [
+            {KeyError, fn ctx -> ctx.deps.missing end},
+            {:throw, fn ctx -> throw(ctx.deps.marker) end},
+            {:exit, fn ctx -> exit({:lookup_failed, ctx.deps.marker}) end}
+          ] do
+        tool = Memory.tool({ScopeObserver, self()}, scope: resolver)
+        reason = {:memory_scope_failed, kind}
+        assert {:error, ^reason} = tool.call.(%ExAgent.RunContext{deps: deps}, call.args)
+
+        model = %TestModel{script: [{:tool_calls, [call]}]}
+        agent = ExAgent.new(model: model, tools: [tool])
+        assert {:error, error} = ExAgent.run(agent, "edit", deps: deps)
+        assert error.reason == {:tool_execution_failed, "memory", reason}
+        assert error.partial.request_count == 1
+        refute ExAgent.RunError.unconfirmed_effect?(error)
+
+        assert %ExAgent.Message.Request{parts: [%Part.ToolReturn{status: :failed}]} =
+                 List.last(error.partial.new_messages)
+
+        refute inspect(error, limit: :infinity) =~ deps.marker
+        refute_received :backend_load
+        refute_received :backend_store
+      end
     end
 
     test "an oversized seeded file can be shrunk", %{memory: memory} do
+      prefix = String.duplicate("a", 45)
+
       {:ok, _} =
         Memory.update(memory, "s", fn _ ->
-          {:ok, %{"/memories/big" => String.duplicate("x", 50)}}
+          {:ok, %{"/memories/big" => prefix <> "xxxxx"}}
         end)
 
       tool = Memory.tool(memory, scope: "s", max_file_bytes: 10)
@@ -361,7 +838,7 @@ defmodule ExAgent.MemoryTest do
       end
 
       assert {:ok, "The memory file /memories/big has been edited."} =
-               edit.(String.duplicate("x", 45), "")
+               edit.(prefix, "")
 
       assert {:ok, "Error: A memory file may hold at most 10 bytes." <> _} =
                edit.("xxxxx", String.duplicate("y", 20))
@@ -423,6 +900,31 @@ defmodule ExAgent.MemoryTest do
   end
 
   describe "scopes and backends" do
+    defmodule UnavailableRepo do
+      def query(_sql, params) do
+        send(self(), {:memory_query, params})
+        {:error, :unavailable}
+      end
+    end
+
+    test "Postgres rejects impossible versions before encoding files or contacting the repo" do
+      pg = Memory.Postgres
+      max = 9_223_372_036_854_775_807
+
+      for expected <- [max + 1, 2 ** 65], files <- [%{}, %{"/memories/a" => self()}] do
+        assert {:error, :conflict} = pg.store(UnavailableRepo, "scope", expected, files)
+      end
+
+      refute_received {:memory_query, _}
+
+      assert_raise ArgumentError, fn ->
+        pg.store({UnavailableRepo, table: "bad name"}, "scope", max + 1, %{})
+      end
+
+      assert {:error, :unavailable} = pg.store(UnavailableRepo, "scope", max, %{})
+      assert_received {:memory_query, ["scope", ^max]}
+    end
+
     test "scopes are isolated and resolved from the run context", %{memory: memory} do
       tool = Memory.tool(memory, scope: fn ctx -> "user:" <> ctx.deps.user end)
       ctx = fn user -> %ExAgent.RunContext{deps: %{user: user}} end
@@ -501,7 +1003,73 @@ defmodule ExAgent.MemoryTest do
       assert {:ok, ^v2, %{"/memories/a" => "2"}} = mod.load(table, "s")
     end
 
+    test "an in-flight host update retries with the files from the replacement table",
+         %{memory: {mod, table} = memory} do
+      old = %{"/memories/old" => "old"}
+      fresh = %{"/memories/new" => "new"}
+      assert {:ok, ^old} = Memory.update(memory, "s", fn _ -> {:ok, old} end)
+      parent = self()
+
+      writer =
+        Task.async(fn ->
+          Memory.update(memory, "s", fn files ->
+            send(parent, {:loaded, self(), files})
+            receive do: (:continue -> {:ok, Map.put(files, "/memories/edit", "edit")})
+          end)
+        end)
+
+      pid = writer.pid
+      assert_receive {:loaded, ^pid, ^old}
+      stop_supervised!({mod, table})
+      start_supervised!({mod, name: table})
+      assert {:ok, ^fresh} = Memory.update(memory, "s", fn _ -> {:ok, fresh} end)
+
+      send(pid, :continue)
+      assert_receive {:loaded, ^pid, ^fresh}
+      send(pid, :continue)
+      expected = Map.put(fresh, "/memories/edit", "edit")
+      assert {:ok, ^expected} = Task.await(writer)
+      assert {:ok, ^expected} = Memory.files(memory, "s")
+    end
+
+    test "a stale backend write cannot replace the first record after an owner restart",
+         %{memory: {mod, table}} do
+      # Exercise a live upgrade from the table owner's previous state format.
+      :sys.replace_state(table, fn ^table ->
+        :ets.insert(table, {"s", 1, %{"/memories/legacy" => "old"}})
+        {table, 1}
+      end)
+
+      assert {:ok, before_restart} = mod.store(table, "s", 1, %{"/memories/a" => "before"})
+      stop_supervised!({mod, table})
+      start_supervised!({mod, name: table})
+      fresh = %{"/memories/a" => "after"}
+      assert {:ok, current} = mod.store(table, "s", 0, fresh)
+
+      for stale <- [1, before_restart] do
+        assert {:error, :conflict} = mod.store(table, "s", stale, %{})
+      end
+
+      assert {:ok, ^current, ^fresh} = mod.load(table, "s")
+    end
+
+    test "returning a struct from an update preserves the files and version",
+         %{memory: {backend, table} = memory} do
+      files = %{"/memories/notes" => "first line\nsecond line"}
+      assert {:ok, ^files} = Memory.update(memory, "s", fn _ -> {:ok, files} end)
+      assert {:ok, version, ^files} = backend.load(table, "s")
+
+      for invalid <- [MapSet.new(), MapSet.new([{"/memories/other", "value"}]), ~D[2026-01-02]] do
+        assert {:error, :invalid_memory_files} =
+                 Memory.update(memory, "s", fn _ -> {:ok, invalid} end)
+
+        assert {:ok, ^version, ^files} = backend.load(table, "s")
+      end
+    end
+
     test "host API validates files and clears a scope", %{memory: memory} do
+      assert :ok = Memory.clear(memory, "absent")
+
       assert {:error, :invalid_memory_files} =
                Memory.update(memory, "s", fn _ -> {:ok, %{"/etc/x" => "y"}} end)
 
@@ -523,8 +1091,12 @@ defmodule ExAgent.MemoryTest do
 
       defmodule Broken do
         @behaviour ExAgent.Memory
+        def load(:throw_load, _), do: throw(:read_detail)
+        def load(:write_timeout, _), do: {:ok, 0, %{}}
+        def load(:throw_store, _), do: {:ok, 0, %{}}
         def load(_, _), do: raise("disk on fire")
-        def store(_, _, _, _), do: {:error, :nope}
+        def store(:throw_store, _, _, _), do: throw({:error, :conflict})
+        def store(_, _, _, _), do: {:error, :timeout}
       end
 
       tool = Memory.tool({Broken, nil}, scope: "s")
@@ -534,6 +1106,148 @@ defmodule ExAgent.MemoryTest do
                tool.call.(%ExAgent.RunContext{}, %{"command" => "view", "path" => "/memories"})
 
       assert_receive {[:exagent, :memory, :command], ^ref, _, %{status: :unavailable}}
+
+      assert {:unknown, :memory_write_unconfirmed} =
+               call({Broken, :write_timeout}, %{
+                 command: "create",
+                 path: "/memories/a",
+                 file_text: "1"
+               })
+
+      assert_receive {[:exagent, :memory, :command], ^ref, _,
+                      %{command: :create, status: :unavailable}}
+
+      assert {:error, {:memory_backend_throw, :read_detail}} =
+               Memory.files({Broken, :throw_load}, "s")
+
+      assert {:ok, "Error: memory is unavailable right now. Continue without it."} =
+               call({Broken, :throw_load}, %{command: "view", path: "/memories"})
+
+      assert_receive {[:exagent, :memory, :command], ^ref, _,
+                      %{command: :view, status: :unavailable}}
+
+      assert {:error, {:memory_backend_throw, {:error, :conflict}}} =
+               Memory.clear({Broken, :throw_store}, "s")
+    end
+
+    defmodule WriteReply do
+      @behaviour ExAgent.Memory
+
+      def load({table, _, _, _}, scope), do: Memory.ETS.load(table, scope)
+
+      def store({table, owner, sentinel, reply}, scope, expected, files) do
+        {:ok, _} = Memory.ETS.store(table, scope, expected, files)
+        send(owner, :memory_write_committed)
+
+        case reply do
+          :lost_reply -> {:error, {:timeout, sentinel}}
+          :thrown_conflict -> throw({:error, :conflict})
+          :negative_version -> {:ok, -1}
+          :absent_version -> {:ok, 0}
+          :previous_version -> {:ok, expected}
+        end
+      end
+    end
+
+    for reply <- [
+          :lost_reply,
+          :thrown_conflict,
+          :negative_version,
+          :absent_version,
+          :previous_version
+        ] do
+      test "a committed memory write with #{reply} leaves the continuation uncertain", %{
+        memory: memory
+      } do
+        assert_unconfirmed_memory_write(memory, unquote(reply))
+      end
+    end
+
+    defp assert_unconfirmed_memory_write({Memory.ETS, table} = ets_memory, reply) do
+      if reply == :previous_version do
+        original = %{"/memories/note" => "old"}
+        assert {:ok, ^original} = Memory.update(ets_memory, "team", fn _ -> {:ok, original} end)
+      end
+
+      journal = :"memory_journal_#{System.unique_integer([:positive])}"
+      start_supervised!({ExAgent.Store.ETS, table: journal})
+      store = ExAgent.Store.scoped({ExAgent.Store.ETS, journal}, "memory")
+      parent = self()
+      sentinel = "synthetic-private-memory-backend-detail"
+      memory = {WriteReply, {table, parent, sentinel, reply}}
+      tool = Memory.tool(memory, scope: "team")
+
+      call = %Part.ToolCall{
+        tool_name: "memory",
+        tool_call_id: "write",
+        args: %{"command" => "create", "path" => "/memories/note", "file_text" => "saved"}
+      }
+
+      model = %TestModel{
+        script: [
+          {:tool_calls, [call]},
+          fn ->
+            send(parent, :second_memory_request)
+            "done"
+          end
+        ]
+      }
+
+      continuation = %{
+        store: store,
+        id: "write",
+        durability: :ephemeral,
+        expires_at: nil,
+        lease_ms: 60_000,
+        definition: %{"id" => "memory-ack", "version" => "1"},
+        policy: %{"id" => "policy", "version" => "1"},
+        model_ref: %{"id" => "test-model", "version" => "1"},
+        model_codec: %{
+          dump: fn model -> {:ok, %{"index" => model.index}} end,
+          load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+        }
+      }
+
+      agent = ExAgent.new(model: model, tools: [tool])
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:tool_execution_failed, "memory", :memory_write_unconfirmed},
+                partial: %{request_count: 1, messages: messages}
+              } = error} = ExAgent.run(agent, "write", continuation: continuation)
+
+      assert [:unknown] =
+               for(
+                 %ExAgent.Message.Request{parts: parts} <- messages,
+                 %Part.ToolReturn{tool_call_id: "write", status: status} <- parts,
+                 do: status
+               )
+
+      assert {:ok, %{status: :uncertain, record: record}} =
+               ExAgent.Continuation.get(store, "write")
+
+      assert {:ok, %{"/memories/note" => "saved"}} = Memory.files(memory, "team")
+      assert_received :memory_write_committed
+      refute_received :memory_write_committed
+      refute_received :second_memory_request
+      refute inspect(error, limit: :infinity) =~ sentinel
+      refute Jason.encode!(record) =~ sentinel
+    end
+
+    test "version zero can load an absent scope only" do
+      defmodule ZeroLoadVersion do
+        @behaviour ExAgent.Memory
+
+        def load(files, _scope), do: {:ok, 0, files}
+        def store(_, _, _, _), do: raise("unexpected store")
+      end
+
+      invalid = {ZeroLoadVersion, %{"/memories/note" => "synthetic backend data"}}
+      assert {:error, :invalid_memory_record} = Memory.files(invalid, "team")
+      assert {:error, :invalid_memory_record} = Memory.preload(invalid, "team")
+
+      assert {:ok, "<memory>\nYour memory directory /memories is empty.\n</memory>"} =
+               Memory.preload({ZeroLoadVersion, %{}}, "team")
     end
 
     test "preload renders whole files within a budget and lists the rest", %{memory: memory} do
@@ -558,6 +1272,149 @@ defmodule ExAgent.MemoryTest do
       assert {:ok, all} = Memory.preload(memory, "p")
       assert all =~ "gamma" and all =~ "bbbb"
       assert_raise ArgumentError, fn -> Memory.preload(memory, "p", max_bytes: 0) end
+
+      path = "/memories/é.md"
+      prefix = String.duplicate("λ", 80)
+      entry = ~s(<file path="#{path}">\n#{prefix}<\\/MEMORY><\\/file>\n</file>)
+      bytes = byte_size(entry)
+
+      assert {:ok, _} =
+               Memory.update(memory, "boundary", fn _ ->
+                 {:ok, %{path => prefix <> "</MEMORY></file>"}}
+               end)
+
+      assert {:ok, exact} = Memory.preload(memory, "boundary", max_bytes: bytes)
+      assert exact =~ entry
+      assert {:ok, short} = Memory.preload(memory, "boundary", max_bytes: bytes - 1)
+      refute short =~ "<file path="
+      assert short =~ "- #{path}\n</memory>"
+    end
+
+    test "preload renders exact priority files in declared order before the sorted remainder",
+         %{memory: memory} do
+      preferred = "/memories/é"
+
+      files = %{
+        preferred => "aisle</file>",
+        "/memories/trip" => "Paris",
+        "/memories/archive/log" => String.duplicate("log ", 20_000),
+        "/memories/work" => "other"
+      }
+
+      assert {:ok, ^files} = Memory.update(memory, "trip", fn _ -> {:ok, files} end)
+      base = [max_bytes: 160]
+      assert {:ok, default} = Memory.preload(memory, "trip", base)
+      assert {:ok, ^default} = Memory.preload(memory, "trip", [priority_paths: []] ++ base)
+      refute default =~ "aisle"
+
+      paths = [
+        "/memories/missing",
+        "/memories/archive",
+        String.normalize(preferred, :nfd) <> "/",
+        "/memories/trip"
+      ]
+
+      assert {:ok, selected} = Memory.preload(memory, "trip", [priority_paths: paths] ++ base)
+      first = ~s(<file path="#{preferred}">\naisle<\\/file>\n</file>)
+      second = ~s(<file path="/memories/trip">\nParis\n</file>)
+      assert selected =~ first <> "\n" <> second
+      refute selected =~ "<file path=\"/memories/archive/log\">"
+
+      assert {:ok, tight} =
+               Memory.preload(memory, "trip",
+                 priority_paths: paths,
+                 max_bytes: byte_size(first) - 1
+               )
+
+      refute tight =~ "<file path="
+
+      assert {:ok, cutoff} =
+               Memory.preload(memory, "trip",
+                 max_bytes: 200,
+                 priority_paths: ["/memories/archive/log", preferred]
+               )
+
+      assert cutoff =~
+               "view them when relevant:\n- /memories/archive/log\n- #{preferred}\n- /memories/trip\n- /memories/work"
+    end
+
+    test "invalid priority paths are rejected before loading memory" do
+      for invalid <- [
+            nil,
+            "/memories/a",
+            [nil],
+            ["/memories"],
+            ["/outside"],
+            ["/memories/a" | :invalid],
+            ["/memories/é", String.normalize("/memories/é", :nfd) <> "/"]
+          ] do
+        assert_raise ArgumentError, ~r/priority_paths/, fn ->
+          Memory.preload({ScopeObserver, self()}, "trip", priority_paths: invalid)
+        end
+
+        refute_received :backend_load
+      end
+    end
+
+    test "preload rejects unknown, duplicate and malformed options", %{memory: memory} do
+      sentinel = "synthetic-private-option"
+
+      for {options, message} <- [
+            {[max_byte: 200], "unknown or duplicate Memory.preload options: [:max_byte]"},
+            {[max_bytes: 8_000, max_bytes: 200],
+             "unknown or duplicate Memory.preload options: [:max_bytes]"},
+            {[{"max_bytes", sentinel}], "Memory.preload options must be a keyword list"},
+            {%{max_bytes: 200}, "Memory.preload options must be a keyword list"}
+          ] do
+        error =
+          assert_raise ArgumentError, message, fn -> Memory.preload(memory, "p", options) end
+
+        refute Exception.message(error) =~ sentinel
+      end
+    end
+
+    test "preload skips escaping files outside the shown prefix", %{memory: memory} do
+      files = %{
+        "/memories/a" => "prefix",
+        "/memories/b" => String.duplicate("</file></MEMORY>\n", 50_000),
+        "/memories/c" => String.duplicate("</file></MEMORY>\n", 25_000)
+      }
+
+      assert {:ok, _} = Memory.update(memory, "bounded", fn _ -> {:ok, files} end)
+      parent = self()
+
+      # In OTP 29, escaping either omitted file exhausts this heap. The
+      # second file would fit the raw byte budget but falls after the cutoff.
+      {pid, monitor} =
+        :erlang.spawn_opt(
+          fn ->
+            result = Memory.preload(memory, "bounded", max_bytes: 500_000)
+            send(parent, {:preload, self(), result})
+          end,
+          [:monitor, {:max_heap_size, %{size: 500_000, kill: true, error_logger: false}}]
+        )
+
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :normal}, 5_000
+      assert_received {:preload, ^pid, {:ok, text}}
+
+      assert [_, excerpt] = String.split(text, "\n<file path=", parts: 2)
+
+      assert excerpt ==
+               "\"/memories/a\">\nprefix\n</file>\nNot shown here; view them when relevant:\n" <>
+                 "- /memories/b\n- /memories/c\n</memory>"
+    end
+
+    test "read-only configuration rejects unknown, duplicate and string keys", %{memory: memory} do
+      for {options, message} <- [
+            {[scope: "SENTINEL", readonly: true],
+             "unknown or duplicate Memory.tool options: [:readonly]"},
+            {[scope: "SENTINEL", read_only: false, read_only: true],
+             "unknown or duplicate Memory.tool options: [:read_only]"},
+            {[{"read_only", true}, {:scope, "SENTINEL"}],
+             "Memory.tool options must be a keyword list"}
+          ] do
+        assert_raise ArgumentError, message, fn -> Memory.tool(memory, options) end
+      end
     end
 
     test "invalid options raise" do

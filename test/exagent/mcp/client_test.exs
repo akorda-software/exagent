@@ -119,7 +119,280 @@ defmodule ExAgent.MCP.ClientTest do
     assert {:monitors, []} = Process.info(client, :monitors)
   end
 
+  defp discovered_agent(client) do
+    {listing, ref, id, _} = pending_request(client)
+    send_resp(ref, client, id, %{"tools" => [%{"name" => "receipt"}]})
+    {:ok, tools} = Task.await(listing)
+    call = %ExAgent.Message.Part.ToolCall{tool_name: "receipt", tool_call_id: "one", args: %{}}
+    model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "done"]}
+    ExAgent.new(model: model, tools: tools)
+  end
+
+  describe "generated tool outcomes" do
+    test "a lost stdio reply records uncertainty and a server tool error records failure" do
+      for {reason, status} <- [
+            {:timeout, :unknown},
+            {:eof, :unknown},
+            {:closed, :unknown},
+            {{:client_stopped, :normal}, :unknown},
+            {{:server_exited, 7}, :unknown},
+            {"declined", :failed}
+          ] do
+        {client, ref} = controlled_client()
+        agent = discovered_agent(client)
+        run = Task.async(fn -> ExAgent.run(agent, "issue a receipt") end)
+        assert_receive {:outbound, ^client, ^ref, %{"method" => "tools/call", "id" => id}}, 1_000
+
+        case reason do
+          :timeout ->
+            timer = :sys.get_state(client).pending[id].timer
+            send(client, {:timeout, timer, {:request_timeout, id}})
+
+          :eof ->
+            send(client, {ref, :eof})
+
+          :closed ->
+            assert :ok = Client.close(client)
+
+          {:client_stopped, :normal} ->
+            assert :ok = GenServer.stop(client)
+
+          {:server_exited, code} ->
+            send(client, {ref, {:exit_status, code}})
+
+          "declined" ->
+            send_resp(ref, client, id, %{
+              "isError" => true,
+              "content" => [%{"type" => "text", "text" => "declined"}]
+            })
+        end
+
+        assert {:error,
+                %ExAgent.RunError{
+                  reason: {:tool_execution_failed, "receipt", ^reason},
+                  partial: partial
+                }} =
+                 Task.await(run)
+
+        assert partial.request_count == 1
+
+        assert [%ExAgent.Message.Part.ToolReturn{status: ^status}] =
+                 for(
+                   msg <- partial.messages,
+                   %ExAgent.Message.Part.ToolReturn{} = part <- msg.parts,
+                   do: part
+                 )
+
+        refute_received {:outbound, ^client, _, _}
+      end
+    end
+
+    test "a saturated client rejects a generated tool before sending it" do
+      {client, ref} = controlled_client(max_pending: 1)
+      agent = discovered_agent(client)
+      {waiting, ^ref, id, _} = pending_request(client)
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:tool_execution_failed, "receipt", :busy},
+                partial: partial
+              }} =
+               ExAgent.run(agent, "issue a receipt")
+
+      assert [%ExAgent.Message.Part.ToolReturn{status: :failed}] =
+               for(
+                 msg <- partial.messages,
+                 %ExAgent.Message.Part.ToolReturn{} = part <- msg.parts,
+                 do: part
+               )
+
+      refute_received {:outbound, ^client, _, _}
+      send_resp(ref, client, id, %{"tools" => []})
+      assert Task.await(waiting) == {:ok, []}
+    end
+  end
+
+  describe "server ping over stdio" do
+    test "initialize answers fragmented and coalesced pings on both sides of its response" do
+      ref = make_ref()
+
+      send_fun = fn ^ref, data ->
+        case Jason.decode!(IO.iodata_to_binary(data)) do
+          %{"method" => "initialize", "id" => id} ->
+            send(self(), {ref, {:data, ~s({"jsonrpc":"2.0",)}})
+
+            suffix = [
+              ~s("method":"ping","id":"early"}),
+              Jason.encode!(%{jsonrpc: "2.0", method: "ping", id: id, params: %{}}),
+              Jason.encode!(%{jsonrpc: "2.0", id: id, result: %{capabilities: %{}}}),
+              ~s({"jsonrpc":"2.0","method":"ping","id":"late"})
+            ]
+
+            send(self(), {ref, {:data, Enum.join(suffix, "\n") <> "\n"}})
+            send(self(), {:init_id, id})
+
+          message ->
+            send(self(), {:written, message})
+        end
+      end
+
+      assert {:ok, %{ready: true}} = Client.init(transport: {send_fun, ref})
+      assert_received {:init_id, id}
+
+      for expected <- ["early", id, "late"] do
+        assert_received {:written, ack}
+        assert ack == %{"jsonrpc" => "2.0", "id" => expected, "result" => %{}}
+      end
+
+      assert_received {:written, %{"method" => "notifications/initialized"}}
+      refute_received {:written, _}
+    end
+
+    test "ping has its own ID space while idle and while a tool result is pending" do
+      {client, ref} = controlled_client()
+      ping = %{"jsonrpc" => "2.0", "method" => "ping"}
+      send(client, {ref, {:data, Jason.encode!(Map.put(ping, "id", "idle")) <> "\n"}})
+      assert_receive {:outbound, ^client, ^ref, ack}
+      assert ack == %{"jsonrpc" => "2.0", "id" => "idle", "result" => %{}}
+
+      {task, ^ref, id, entry} = pending_request(client, {:call, "receipt"})
+      request = Map.put(ping, "id", id)
+
+      for message <- [
+            request,
+            ping,
+            Map.put(request, "result", %{}),
+            Map.put(request, "params", nil)
+          ] do
+        send(client, {ref, {:data, Jason.encode!(message) <> "\n"}})
+      end
+
+      assert :sys.get_state(client).pending[id] == entry
+      assert_received {:outbound, ^client, ^ref, ack}
+      assert ack == %{"jsonrpc" => "2.0", "id" => id, "result" => %{}}
+      refute_received {:outbound, ^client, ^ref, _}
+      send_resp(ref, client, id, %{"content" => [%{"type" => "text", "text" => "receipt 42"}]})
+      assert Task.await(task) == {:ok, "receipt 42"}
+      assert_clean(client, [entry])
+    end
+
+    test "a failed ping write stops initialize or fails only unanswered session calls" do
+      parent = self()
+      ref = make_ref()
+      ping = ~s({"jsonrpc":"2.0","method":"ping","id":"alive"})
+
+      for phase <- [:initialize, :ready] do
+        send_fun = fn ^ref, data ->
+          case Jason.decode!(IO.iodata_to_binary(data)) do
+            %{"method" => "initialize", "id" => id} when phase == :initialize ->
+              response = %{"jsonrpc" => "2.0", "id" => id, "result" => %{"capabilities" => %{}}}
+              send(self(), {ref, {:data, ping <> "\n" <> Jason.encode!(response) <> "\n"}})
+
+            %{"method" => "initialize", "id" => id} ->
+              send_resp(ref, self(), id, %{"capabilities" => %{}})
+
+            %{"id" => id, "result" => result} when map_size(result) == 0 ->
+              send(parent, {:ping_write, id})
+              false
+
+            %{"id" => _} = request ->
+              send(parent, {:outbound, self(), ref, request})
+
+            _ ->
+              :ok
+          end
+        end
+
+        opts = [transport: {send_fun, ref}]
+
+        case phase do
+          :initialize ->
+            assert {:stop, {:send_failed, :rejected}} = Client.init(opts)
+
+          :ready ->
+            {:ok, client} = Client.start_link(opts)
+            {list, ^ref, list_id, list_entry} = pending_request(client)
+            {call, ^ref, call_id, call_entry} = pending_request(client, {:call, "receipt"})
+            {unanswered, ^ref, _, unanswered_entry} = pending_request(client, {:call, "other"})
+
+            list_reply = %{"jsonrpc" => "2.0", "id" => list_id, "result" => %{"tools" => []}}
+
+            call_reply = %{
+              "jsonrpc" => "2.0",
+              "id" => call_id,
+              "result" => %{"content" => [%{"type" => "text", "text" => "receipt 42"}]}
+            }
+
+            extra_ping = ~s({"jsonrpc":"2.0","method":"ping","id":"extra"})
+
+            chunk =
+              Enum.join(
+                [ping, Jason.encode!(list_reply), Jason.encode!(call_reply), extra_ping, ""],
+                "\n"
+              )
+
+            send(client, {ref, {:data, chunk}})
+
+            assert Task.await(list) == {:ok, []}
+            assert Task.await(call) == {:ok, "receipt 42"}
+            assert Task.await(unanswered) == {:error, {:send_failed, :rejected}}
+            assert_clean(client, [list_entry, call_entry, unanswered_entry])
+            assert Client.tools(client) == {:error, :not_ready}
+            assert :ok = Client.close(client)
+        end
+
+        assert_received {:ping_write, "alive"}
+        refute_received {:ping_write, _}
+      end
+    end
+  end
+
   describe "pending ownership" do
+    test "an ambiguous stdio response only fails the request with its ID" do
+      {client, ref} = controlled_client()
+      {call, ^ref, id, call_entry} = pending_request(client, {:call, "receipt"})
+      {other, ^ref, other_id, other_entry} = pending_request(client, {:call, "other"})
+      result = %{"content" => [%{"type" => "text", "text" => "receipt 42"}]}
+
+      reply = %{
+        "jsonrpc" => "2.0",
+        "id" => id,
+        "result" => result,
+        "error" => %{"code" => -32602, "message" => "rejected"}
+      }
+
+      send(client, {ref, {:data, Jason.encode!(reply) <> "\n"}})
+      assert Task.await(call) == {:error, :invalid_jsonrpc}
+
+      send_resp(ref, client, other_id, result)
+      assert Task.await(other) == {:ok, "receipt 42"}
+
+      {list, ^ref, list_id, list_entry} = pending_request(client)
+      send_resp(ref, client, list_id, %{"tools" => []})
+      assert Task.await(list) == {:ok, []}
+      assert_clean(client, [call_entry, other_entry, list_entry])
+    end
+
+    test "a duplicate JSON key only fails a stdio reply with one correlatable ID" do
+      {client, ref} = controlled_client()
+      {call, ^ref, id, call_entry} = pending_request(client, {:call, "receipt"})
+      {other, ^ref, other_id, other_entry} = pending_request(client, {:call, "other"})
+      result = %{"content" => [%{"type" => "text", "text" => "receipt 42"}]}
+      body = Jason.encode!(result)
+
+      ambiguous_id = ~s({"jsonrpc":"2.0","id":#{id},"id":#{other_id},"result":#{body}})
+      send(client, {ref, {:data, ambiguous_id <> "\n"}})
+      assert :sys.get_state(client).pending == %{id => call_entry, other_id => other_entry}
+
+      duplicate_result = ~s({"jsonrpc":"2.0","id":#{id},"result":#{body},"result":{}})
+      send(client, {ref, {:data, duplicate_result <> "\n"}})
+      assert Task.await(call) == {:error, :duplicate_json_key}
+
+      send_resp(ref, client, other_id, result)
+      assert Task.await(other) == {:ok, "receipt 42"}
+      assert_clean(client, [call_entry, other_entry])
+    end
+
     test "internal timeout returns an error and late replies cannot complete another request" do
       {client, ref} = controlled_client()
       {task, ^ref, id, entry} = pending_request(client)
@@ -344,7 +617,7 @@ defmodule ExAgent.MCP.ClientTest do
         {client, ref} = controlled_client(max_frame_bytes: 128)
         {first, ^ref, first_id, first_entry} = pending_request(client, {:call, "first"})
         {second, ^ref, second_id, second_entry} = pending_request(client, {:call, "second"})
-        {waiting, ^ref, _id, waiting_entry} = pending_request(client)
+        {waiting, ^ref, _id, waiting_entry} = pending_request(client, {:call, "waiting"})
 
         prefix =
           Enum.map_join([first_id, second_id], fn id ->
@@ -396,6 +669,29 @@ defmodule ExAgent.MCP.ClientTest do
       send_resp(ref, client, id, %{"tools" => [123]})
       assert {:error, {:invalid_response, _}} = Task.await(task)
       assert_clean(client, [entry])
+    end
+
+    test "a nested JSON key collision never reaches the stdio transport" do
+      {client, ref} = controlled_client()
+      ambiguous = %{rows: [%{"label" => "tea", :label => "coffee"}]}
+
+      assert {:error, {:encode_failed, %Jason.EncodeError{}}} =
+               Client.call_tool(client, "menu", ambiguous)
+
+      refute_received {:outbound, ^client, ^ref, _}
+      assert_clean(client, [])
+
+      valid = %{rows: [%{"label" => "tea", count: 2}]}
+      task = Task.async(fn -> Client.call_tool(client, "menu", valid) end)
+
+      assert_receive {:outbound, ^client, ^ref,
+                      %{"id" => id, "params" => %{"arguments" => args}}},
+                     1000
+
+      assert args == %{"rows" => [%{"label" => "tea", "count" => 2}]}
+      send_resp(ref, client, id, %{"content" => [%{"type" => "text", "text" => "received"}]})
+      assert Task.await(task) == {:ok, "received"}
+      refute_received {:outbound, ^client, ^ref, _}
     end
   end
 
@@ -555,6 +851,21 @@ defmodule ExAgent.MCP.ClientTest do
 
       refute_receive :unexpected_send, 0
     end
+
+    test "an oversized stdio timeout is rejected before initialize" do
+      Process.flag(:trap_exit, true)
+      owner = self()
+
+      transport = fn _, _ ->
+        send(owner, :initialize_sent)
+        {:error, :unexpected_send}
+      end
+
+      assert {:error, {:invalid_option, :timeout}} =
+               Client.start_link(timeout: 4_294_967_296, transport: {transport, make_ref()})
+
+      refute_received :initialize_sent
+    end
   end
 
   describe "stdio client (mock transport)" do
@@ -656,6 +967,37 @@ defmodule ExAgent.MCP.ClientTest do
       assert_receive {:cursor, "p3"}
     end
 
+    test "discovery distinguishes a malformed page from an empty page" do
+      first = %{"tools" => [%{"name" => "first"}], "nextCursor" => "p2"}
+      last = %{"tools" => [%{"name" => "last"}]}
+
+      for {second, expected} <- [
+            {%{}, {:error, :invalid_tools}},
+            {%{"nextCursor" => "p3"}, {:error, :invalid_tools}},
+            {%{"tools" => nil}, {:error, :invalid_tools}},
+            {%{"tools" => %{}, "nextCursor" => "p3"}, {:error, :invalid_tools}},
+            {%{"tools" => [], "nextCursor" => "p3"}, {:ok, ["first", "last"]}}
+          ] do
+        respond = fn
+          "initialize", _ -> {:ok, %{"capabilities" => %{}}}
+          "tools/list", %{"cursor" => "p2"} -> {:ok, second}
+          "tools/list", %{"cursor" => "p3"} -> {:ok, last}
+          "tools/list", %{} -> {:ok, first}
+        end
+
+        ref = make_ref()
+        {:ok, client} = client_with(ref, start_mock(ref, respond))
+
+        actual =
+          with {:ok, tools} <- Client.tools(client) do
+            {:ok, Enum.map(tools, & &1.name)}
+          end
+
+        assert actual == expected
+        assert :ok = Client.close(client)
+      end
+    end
+
     test "duplicate names across pages, cursor loops and endless pages are rejected" do
       tool = fn name -> %{"name" => name, "inputSchema" => %{"type" => "object"}} end
 
@@ -700,6 +1042,44 @@ defmodule ExAgent.MCP.ClientTest do
       {:ok, client} = client_with(ref, mock)
 
       assert {:error, %{"code" => -32601}} = Client.tools(client)
+    end
+
+    test "malformed tool results return a fixed error and the client can serve the next call" do
+      {client, ref} = controlled_client()
+      meta = %{"host_only" => "fixture-marker"}
+
+      for malformed <- [
+            %{"structuredContent" => %{"value" => 42}},
+            %{"content" => [], "structuredContent" => ["receipt 42"]},
+            %{"content" => [], "structuredContent" => nil},
+            %{"content" => [], "structuredContent" => 42},
+            %{"isError" => true, "content" => nil},
+            %{"isError" => "true", "content" => []},
+            %{"isError" => nil, "content" => []}
+          ] do
+        {task, ^ref, id, entry} = pending_request(client, {:call, "lookup"})
+        send_resp(ref, client, id, Map.put(malformed, "_meta", meta))
+        assert {:error, :invalid_tool_result} = Task.await(task)
+        assert_clean(client, [entry])
+      end
+
+      {task, ^ref, id, _} = pending_request(client, {:call, "lookup"})
+      send_resp(ref, client, id, %{"content" => [%{"type" => "text", "text" => "ready"}]})
+      assert {:ok, "ready"} = Task.await(task)
+    end
+
+    test "an empty content list returns structured output without envelope metadata" do
+      {client, ref} = controlled_client()
+      {task, ^ref, id, _} = pending_request(client, {:call, "lookup"})
+
+      send_resp(ref, client, id, %{
+        "content" => [],
+        "isError" => false,
+        "structuredContent" => %{"count" => 2},
+        "_meta" => %{"host_only" => "fixture-marker"}
+      })
+
+      assert {:ok, ~s({"count":2})} = Task.await(task)
     end
 
     test "a tools/call with isError becomes an error" do

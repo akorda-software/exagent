@@ -67,8 +67,8 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def save_agent_snapshot(table, %Snapshot{} = snap) do
-    binary = Snapshot.serialize(snap)
-    legacy_write(table, {:agent, snap.agent_id}, binary)
+    with {:ok, binary} <- Storage.encode_snapshot(snap),
+         do: legacy_write(table, {:agent, snap.agent_id}, binary)
   end
 
   @impl true
@@ -86,14 +86,43 @@ defmodule ExAgent.Store.ETS do
   end
 
   @impl true
-  def list_agent_snapshots(table) do
-    :ets.match(table, {{:agent, :"$1"}, :"$2"})
+  def list_agent_snapshots(table), do: select_agent_snapshots(table, [])
+
+  @doc false
+  def list_unscoped_agent_snapshots(table) do
+    prefix = ExAgent.RuntimeIdentity.reserved_prefix()
+    size = byte_size(prefix)
+    key = :"$1"
+
+    unreserved =
+      {:orelse, {:<, {:byte_size, key}, size}, {:"=/=", {:binary_part, key, 0, size}, prefix}}
+
+    select_agent_snapshots(table, [{:is_binary, key}, unreserved])
+  end
+
+  defp select_agent_snapshots(table, guards) do
+    :ets.select(table, [{{{:agent, :"$1"}, :"$2"}, guards, [[:"$1", :"$2"]]}])
     |> Enum.flat_map(fn [id, binary] ->
       case Storage.snapshot(binary, :agent, id) do
         {:ok, %Snapshot{} = snap} -> [snap]
         {:error, _} -> []
       end
     end)
+  end
+
+  @doc false
+  def scoped_agent_keys(table, namespace) do
+    prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace)
+    size = byte_size(prefix)
+    key = :"$1"
+
+    guards = [
+      {:is_binary, key},
+      {:>=, {:byte_size, key}, size},
+      {:"=:=", {:binary_part, key, 0, size}, prefix}
+    ]
+
+    :ets.select(table, [{{{:agent, key}, :_}, guards, [key]}])
   end
 
   @impl true
@@ -109,8 +138,8 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def save_session_snapshot(table, %SessionSnapshot{} = snap) do
-    binary = SessionSnapshot.serialize(snap)
-    legacy_write(table, {:session, snap.session_id}, binary)
+    with {:ok, binary} <- Storage.encode_snapshot(snap),
+         do: legacy_write(table, {:session, snap.session_id}, binary)
   end
 
   @impl true
@@ -206,7 +235,8 @@ defmodule ExAgent.Store.ETS do
 
         after_key ->
           first = if after_key, do: :ets.next(table, after_key), else: :ets.first(table)
-          {rows, next} = scan(table, first, limit, [], nil)
+          prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace)
+          {rows, next} = scan(table, first, limit, [], nil, prefix)
           Storage.page(rows, namespace, next)
       end
     end
@@ -266,16 +296,17 @@ defmodule ExAgent.Store.ETS do
   defp write(table, key, nil), do: :ets.delete(table, key)
   defp write(table, key, binary), do: :ets.insert(table, {key, binary})
 
-  defp scan(_table, :"$end_of_table", _left, acc, _last), do: {Enum.reverse(acc), nil}
-  defp scan(_table, _key, 0, acc, last), do: {Enum.reverse(acc), last}
+  defp scan(_table, :"$end_of_table", _left, acc, _last, _prefix), do: {Enum.reverse(acc), nil}
+  defp scan(_table, _key, 0, acc, last, _prefix), do: {Enum.reverse(acc), last}
 
-  defp scan(table, key, left, acc, _last) do
+  defp scan(table, {_, id} = key, left, acc, _last, prefix) do
     next = :ets.next(table, key)
     last = Storage.physical(key)
+    row = if prefix && String.starts_with?(id, prefix), do: :ets.lookup(table, key), else: []
 
-    case :ets.lookup(table, key) do
-      [{_, binary}] -> scan(table, next, left - 1, [{last, binary} | acc], last)
-      [] -> scan(table, next, left - 1, acc, last)
+    case row do
+      [{_, binary}] -> scan(table, next, left - 1, [{last, binary} | acc], last, prefix)
+      [] -> scan(table, next, left - 1, acc, last, prefix)
     end
   end
 end

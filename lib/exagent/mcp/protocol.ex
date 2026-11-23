@@ -11,9 +11,13 @@ defmodule ExAgent.MCP.Protocol do
 
   @type decoded ::
           {:response, id :: term(), result :: map()}
-          | {:error_response, id :: term(), error :: map()}
+          | {:error_response, id :: term(),
+             error :: map() | :invalid_jsonrpc | :duplicate_json_key}
+          | {:ping, integer() | String.t()}
           | {:notification, method :: String.t(), params :: map()}
           | :ignore
+
+  @typep tool_reply :: {:ok, String.t()} | {:error, term()} | {:unknown, term()}
 
   @version Mix.Project.config()[:version]
 
@@ -24,47 +28,137 @@ defmodule ExAgent.MCP.Protocol do
   @doc "Encode a JSON-RPC request (with an `id`) as a newline-terminated binary."
   @spec encode_request(term(), String.t(), map()) :: iodata()
   def encode_request(id, method, params) when is_binary(method) do
-    Jason.encode_to_iodata!(%{
-      "jsonrpc" => "2.0",
-      "id" => id,
-      "method" => method,
-      "params" => params
-    }) ++
+    Jason.encode_to_iodata!(
+      %{
+        "jsonrpc" => "2.0",
+        "id" => id,
+        "method" => method,
+        "params" => params
+      },
+      maps: :strict
+    ) ++
       "\n"
   end
 
   @doc "Encode a JSON-RPC notification (no `id`, no reply expected)."
   @spec encode_notification(String.t(), map()) :: iodata()
   def encode_notification(method, params) when is_binary(method) do
-    Jason.encode_to_iodata!(%{"jsonrpc" => "2.0", "method" => method, "params" => params}) ++ "\n"
+    Jason.encode_to_iodata!(%{"jsonrpc" => "2.0", "method" => method, "params" => params},
+      maps: :strict
+    ) ++ "\n"
+  end
+
+  @doc false
+  def encode_ping_response(id) do
+    [Jason.encode_to_iodata!(%{"jsonrpc" => "2.0", "id" => id, "result" => %{}}), "\n"]
   end
 
   @doc """
   Decode one complete JSON-RPC line.
 
     * a response with a `result` → `{:response, id, result}`
-    * a response with an `error` → `{:error_response, id, error}`
+    * a response with an error object with integer `code` and string `message` → `{:error_response, id, error}`
+    * a response with a malformed `error` or both members → `{:error_response, id, :invalid_jsonrpc}`
+    * duplicate JSON keys in a response with a single valid ID → `{:error_response, id, :duplicate_json_key}`
+    * a server ping request → `{:ping, id}`
     * a notification (no `id`) → `{:notification, method, params}`
+    * a message with `method` and either response member → `:ignore`
     * anything unparseable / unrelated → `:ignore`
   """
   @spec decode(binary()) :: decoded()
   def decode(line) when is_binary(line) do
     line = String.trim(line)
 
-    case Jason.decode(line) do
-      {:ok, %{"id" => id, "result" => result}} when id != nil ->
+    case Jason.decode(line, objects: :ordered_objects) do
+      {:ok, value} ->
+        case unique_objects(value) do
+          {:ok, message} -> decode_message(message)
+          {:error, :duplicate_json_key} -> duplicate_response(value)
+        end
+
+      {:error, _} ->
+        :ignore
+    end
+  end
+
+  defp decode_message(message) do
+    case message do
+      %{"method" => "ping", "id" => id} ->
+        if message["jsonrpc"] == "2.0" and
+             (is_integer(id) or (is_binary(id) and String.valid?(id))) and
+             is_map(Map.get(message, "params", %{})) and
+             not Map.has_key?(message, "result") and not Map.has_key?(message, "error"),
+           do: {:ping, id},
+           else: :ignore
+
+      %{"method" => _} = message
+      when is_map_key(message, "result") or is_map_key(message, "error") ->
+        :ignore
+
+      %{"id" => id, "result" => _, "error" => _} when id != nil ->
+        {:error_response, id, :invalid_jsonrpc}
+
+      %{"id" => id, "result" => result} when id != nil ->
         {:response, id, result}
 
-      {:ok, %{"id" => id, "error" => error}} when id != nil ->
+      %{"id" => id, "error" => %{"code" => code, "message" => text} = error}
+      when id != nil and is_integer(code) and is_binary(text) ->
         {:error_response, id, error}
 
-      {:ok, %{"method" => method, "params" => params}} ->
+      %{"id" => id, "error" => _} when id != nil ->
+        {:error_response, id, :invalid_jsonrpc}
+
+      %{"method" => method, "params" => params} ->
         {:notification, method, params || %{}}
 
       _ ->
         :ignore
     end
   end
+
+  defp duplicate_response(%Jason.OrderedObject{values: pairs}) do
+    # Server-initiated requests have their own ID space.
+    ids = for {"id", id} <- pairs, do: id
+
+    with [id] when is_integer(id) or is_binary(id) <- ids,
+         false <- List.keymember?(pairs, "method", 0),
+         true <- List.keymember?(pairs, "result", 0) or List.keymember?(pairs, "error", 0) do
+      {:error_response, id, :duplicate_json_key}
+    else
+      _ -> :ignore
+    end
+  end
+
+  defp duplicate_response(_), do: :ignore
+
+  @doc false
+  def unique_objects(%Jason.OrderedObject{values: pairs}) do
+    if Tool.JSON.unique_keys?(pairs) do
+      Enum.reduce_while(pairs, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
+        case unique_objects(value) do
+          {:ok, value} -> {:cont, {:ok, Map.put(acc, key, value)}}
+          error -> {:halt, error}
+        end
+      end)
+    else
+      {:error, :duplicate_json_key}
+    end
+  end
+
+  def unique_objects(values) when is_list(values) do
+    Enum.reduce_while(values, {:ok, []}, fn value, {:ok, acc} ->
+      case unique_objects(value) do
+        {:ok, value} -> {:cont, {:ok, [value | acc]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, values} -> {:ok, Enum.reverse(values)}
+      error -> error
+    end
+  end
+
+  def unique_objects(value), do: {:ok, value}
 
   @doc """
   Map an MCP `tools/list` entry to an `ExAgent.Tool` whose `call` forwards to the
@@ -80,10 +174,10 @@ defmodule ExAgent.MCP.Protocol do
   it the tool is marked `:unbound`: ordinary calls work, but durable fingerprints
   reject. Identity never changes the model-facing schema or description.
   """
-  @spec to_tool(map(), (String.t(), map() -> {:ok, String.t()} | {:error, term()})) :: Tool.t()
+  @spec to_tool(map(), (String.t(), map() -> tool_reply())) :: Tool.t()
   @spec to_tool(
           map(),
-          (String.t(), map() -> {:ok, String.t()} | {:error, term()}),
+          (String.t(), map() -> tool_reply()),
           map() | :unbound
         ) :: Tool.t()
   def to_tool(spec, call_fun, execution_binding \\ :unbound) when is_function(call_fun, 2) do
@@ -112,18 +206,25 @@ defmodule ExAgent.MCP.Protocol do
   Text blocks are concatenated. ExAgent tool results are text, so other blocks
   become explicit notices instead of raw payloads: images and audio name their
   MIME type and size, embedded text resources contribute their text, binary
-  resources and resource links are named by URI. A result with no content but
-  `structuredContent` returns that content as JSON. `isError: true` becomes
-  `{:error, text}`.
+  resources and resource links are named by URI. An empty content list with
+  `structuredContent` returns that object as JSON. If it is the only content
+  and is not an object, the result is `{:error, :invalid_tool_result}`.
+  The optional boolean `isError` selects an error or success reply. A missing or non-list `content`
+  or a non-boolean `isError` returns `{:error, :invalid_tool_result}`.
   """
   @spec result_to_text(map()) :: {:ok, String.t()} | {:error, term()}
-  def result_to_text(%{"isError" => true} = result),
-    do: {:error, extract_text(result)}
+  def result_to_text(%{"content" => [], "structuredContent" => value}) when not is_map(value),
+    do: {:error, :invalid_tool_result}
 
-  def result_to_text(%{"content" => content} = result) when is_list(content),
-    do: {:ok, extract_text(result)}
+  def result_to_text(%{"content" => content} = result) when is_list(content) do
+    case Map.get(result, "isError", false) do
+      true -> {:error, extract_text(result)}
+      false -> {:ok, extract_text(result)}
+      _ -> {:error, :invalid_tool_result}
+    end
+  end
 
-  def result_to_text(other), do: {:ok, inspect(other)}
+  def result_to_text(_), do: {:error, :invalid_tool_result}
 
   defp extract_text(%{"content" => [], "structuredContent" => structured})
        when is_map(structured),
@@ -131,8 +232,6 @@ defmodule ExAgent.MCP.Protocol do
 
   defp extract_text(%{"content" => content}) when is_list(content),
     do: Enum.map_join(content, &block_text/1)
-
-  defp extract_text(other), do: inspect(other)
 
   defp block_text(%{"type" => "text", "text" => text}) when is_binary(text), do: text
 

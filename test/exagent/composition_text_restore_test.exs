@@ -1,5 +1,5 @@
 defmodule ExAgent.CompositionTextRestoreTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias ExAgent.{Continuation, ExecutionScope, Store}
   alias ExAgent.Continuation.{Record, Writer}
   alias ExAgent.Coordination.Composition

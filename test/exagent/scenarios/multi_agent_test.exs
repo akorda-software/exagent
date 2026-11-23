@@ -223,7 +223,8 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
           ]
         )
 
-      :ok = PubSub.subscribe({PubSub.Local, []}, Event.session_topic(session_id(game)))
+      %{session_id: id, namespace: namespace, emitter_id: emitter} = Session.health(game)
+      :ok = PubSub.subscribe({PubSub.Local, []}, Event.session_topic(id, namespace))
       {:ok, "a"} = Session.start(game)
 
       assert_receive {:exagent_event, %Event{type: :session_started}}
@@ -235,12 +236,12 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
       assert {:ok, "human"} = Coordination.handoff(game, "human")
       assert Session.current(game) == "human"
 
-      id = session_id(game)
-
       assert_receive {:exagent_event,
                       %Event{
                         type: :session_turn_changed,
                         session_id: ^id,
+                        namespace: ^namespace,
+                        emitter_id: ^emitter,
                         payload: %{participant_id: "human", via: :handoff}
                       }}
     end
@@ -353,6 +354,4 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
     assert {:ok, _next} = Session.end_turn(game, id)
     :ok
   end
-
-  defp session_id(game), do: :sys.get_state(game).session_id
 end

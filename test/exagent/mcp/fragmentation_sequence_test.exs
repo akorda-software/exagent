@@ -84,7 +84,7 @@ defmodule ExAgent.MCP.FragmentationSequenceTest do
           send(client, {ref, :eof})
           :eof
         else
-          {:frame_too_large, 128}
+          {:response_unconfirmed, {:frame_too_large, 128}}
         end
 
       assert_receive {^second_tag, {:ok, "segundo 😊"}}, 1_000

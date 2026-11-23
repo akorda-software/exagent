@@ -3,6 +3,9 @@
 This is a compact entry point for agents implementing an **application using
 ExAgent**. It describes public APIs, result shapes and application responsibilities.
 
+Hosts that select `:exagent` in UsageRules can sync the package's `usage-rules.md`
+into their agent instructions. It points here in the installed dependency.
+
 ## Read only what the task needs
 
 1. Check [Supported features and limits](support.md) and the application's dependency version.
@@ -54,7 +57,10 @@ paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
 
 - **Result:** `{:ok, result}` or `{:error, %ExAgent.RunError{reason: reason,
   partial: result}}` for operational run failures. Invalid construction can raise.
-  `result.output` is final only on success. Do not serialize live results wholesale.
+  Deliver `result.output` only for `status: :succeeded`. For
+  `{:ok, %{status: :paused, continuation: reference}}`, keep the reference and
+  follow the [approval workflow](durability-and-approvals.md#use-persisted-approval).
+  Do not serialize live results wholesale.
 - **Stream:** provisional `{:delta, text}` events, then `{:result, result}` or
   `{:error, error}`. Enumerate once; own and close suspended continuations.
 - **Model:** official stock ReqLLM. Catalogue resolution alone does not qualify
@@ -84,7 +90,8 @@ paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
 ## Verify the relevant boundary
 
 Test ordinary app behavior with TestModel. For tools, assert real invocation and
-returned parts; for runtime, match namespace/request IDs; for persistence, assert
+returned parts. For conversation events, match `namespace`, `agent_id` and
+`request_id`. For persistence, assert
 the confirmed transition and duplicate-attempt behavior. Run the app's own tests.
 Changes to a real provider profile need separate opt-in acceptance and credentials
 supplied by the host. Passing offline cases must not be reported as live compatibility.

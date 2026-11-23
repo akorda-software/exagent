@@ -24,6 +24,9 @@ defmodule ExAgent.Coordination do
 
   alias ExAgent.Tool
 
+  @child_opts [:permissions, :approve, :estimate_cost, :deadline, :max_concurrent_requests]
+  @delegation_opts [:name, :description, :max_retries, :prompt_arg, :continuation | @child_opts]
+
   @doc """
   Build an `ExAgent.Tool` that delegates a sub-task to another agent.
 
@@ -42,7 +45,9 @@ defmodule ExAgent.Coordination do
       `:max_retries` (default `1`), `:prompt_arg` (string, default `"prompt"`). Optional
       `:permissions`, `:approve`, `:deadline`, `:max_concurrent_requests` and
       `:estimate_cost` configure child restrictions/pricing; none override an
-      ancestor's policy or limits. Builders only choose the child definition.
+      ancestor's policy or limits. Use `:continuation` for the child's durable
+      definition and bindings. Unknown or duplicate options raise `ArgumentError`
+      at construction. Builders only choose the child definition.
 
   ## Example
 
@@ -62,17 +67,20 @@ defmodule ExAgent.Coordination do
   """
   @spec delegation_tool(ExAgent.t() | (map(), map() -> ExAgent.t()), keyword()) :: Tool.t()
   def delegation_tool(delegate, opts \\ []) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "delegation_tool options must be a keyword list")
+
+    case Keyword.validate(opts, @delegation_opts) do
+      {:ok, _} ->
+        :ok
+
+      {:error, keys} ->
+        raise ArgumentError, "unknown or duplicate delegation_tool options: #{inspect(keys)}"
+    end
+
     name = opts[:name] || "delegate"
     prompt_arg = opts[:prompt_arg] || "prompt"
-
-    child_opts =
-      Keyword.take(opts, [
-        :permissions,
-        :approve,
-        :estimate_cost,
-        :deadline,
-        :max_concurrent_requests
-      ])
+    child_opts = Keyword.take(opts, @child_opts)
 
     descriptor =
       if opts[:continuation],

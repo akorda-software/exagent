@@ -161,16 +161,19 @@ defmodule ExAgent.ServerOwnershipTest do
     assert_receive {:DOWN, ^ref, :process, ^worker, _}, 1000
   end
 
-  test "abort replies to chat, enforces busy, cancels worker and permits another run" do
+  test "abort stops a worker trapping exits, replies to chat and permits another run" do
     parent = self()
 
     model = %Test{
       script: [
         fn ->
+          Process.flag(:trap_exit, true)
           send(parent, {:working, self()})
 
           receive do
-            :go -> "done"
+            {:EXIT, _from, :shutdown} ->
+              send(parent, :graceful_shutdown_received)
+              Process.sleep(:infinity)
           end
         end
       ]
@@ -190,12 +193,18 @@ defmodule ExAgent.ServerOwnershipTest do
     assert {:error, :busy} = Server.chat(server, "busy")
     assert {:error, :busy} = Server.stream(server, "busy")
     assert :ok = Server.abort(server)
-    assert_receive {:DOWN, ^ref, :process, ^worker, _}, 1000
-    assert_receive {:chat_result, {:error, %ExAgent.RunError{reason: :aborted}}}
-    assert_receive {:exagent_event, %Event{type: :server_request_cancelled}}
+    refute Process.alive?(worker)
+    assert_receive {:DOWN, ^ref, :process, ^worker, :killed}, 1000
+    refute_received :graceful_shutdown_received
+
+    assert_receive {:chat_result,
+                    {:error, %ExAgent.RunError{reason: :aborted, partial: %{run_id: run_id}}}}
+
+    assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run_id}}
     assert %{status: :idle} = Server.health(server)
     assert :ok = Server.abort(server)
     assert :ok = Server.set_model(server, %Test{label: "new"})
     assert {:ok, %{output: "new"}} = Server.chat(server, "again")
+    refute_received {:exagent_event, %Event{type: :server_request_cancelled}}
   end
 end

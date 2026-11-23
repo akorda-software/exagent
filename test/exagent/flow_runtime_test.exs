@@ -1,8 +1,8 @@
 defmodule ExAgent.FlowRuntimeTest do
   use ExUnit.Case, async: false
-  alias ExAgent.Coordination.Flow
+  alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Continuation.{Frame, Record}
-  alias ExAgent.{Store, Tool}
+  alias ExAgent.{Continuation, Store, Tool}
   alias ExAgent.Message.Part.ToolCall
 
   defmodule FatalWrapper do
@@ -93,6 +93,22 @@ defmodule ExAgent.FlowRuntimeTest do
         ]
       )
 
+    assert {:error, %ExAgent.RunError{reason: :invalid_composition_definition, partial: rejected}} =
+             Composition.run(d, "root", continuation: c.config)
+
+    assert %{
+             status: :failed,
+             error_phase: :open,
+             steps: [],
+             run_id: nil,
+             continuation: nil,
+             request_count: 0,
+             tool_calls: 0
+           } = rejected
+
+    assert {:error, :not_found} = Continuation.get(c.store, "flow")
+    refute_received {:selected, _}
+
     assert {:ok, result} = Flow.run(d, "root", continuation: c.config)
     assert result.status == :completed
 
@@ -117,14 +133,34 @@ defmodule ExAgent.FlowRuntimeTest do
     assert frame["frame_version"] == 11 and frame["flow"]["selected"] == ["B"]
     assert :ok = Frame.validate(frame)
 
-    assert {:ok, same} =
-             Flow.resume(
-               %{d | select: fn _ -> flunk("selection replay") end},
-               result.continuation,
-               continuation: c.config
-             )
+    assert {:error,
+            %ExAgent.RunError{reason: :invalid_composition_definition, partial: ^rejected}} =
+             Composition.resume(d, result.continuation, continuation: c.config)
 
-    assert same.output == result.output
+    assert {:ok, ^record} = Store.load_record(c.store, :agent, "flow")
+    refute_received {:selected, _}
+
+    resume = fn reference, opts ->
+      Flow.resume(%{d | select: fn _ -> flunk("selection replay") end}, reference, opts)
+    end
+
+    cases = [ExAgent.Eval.Case.new("completed router", result.continuation)]
+
+    checks = [
+      ExAgent.Eval.tool_called("b",
+        step: "B",
+        times: 1,
+        status: :succeeded,
+        name: "B executed b"
+      ),
+      ExAgent.Eval.tool_called("b", step: "A", times: 0, name: "A skipped b")
+    ]
+
+    [row] =
+      ExAgent.Eval.run(resume, cases, evaluators: checks, run_opts: [continuation: c.config]).results
+
+    assert row.run_status == :completed and row.passed
+    assert row.output == result.output and row.requests == result.request_count
     assert {:ok, ^record} = Store.load_record(c.store, :agent, "flow")
   end
 
@@ -148,7 +184,19 @@ defmodule ExAgent.FlowRuntimeTest do
         branches: branches
       )
 
+    ref = make_ref()
+
+    unrelated = [
+      {:flow_branch_result, self(), ref},
+      {:flow_branch_result, self(), self(), ref},
+      {:DOWN, ref, :process, self(), :normal}
+    ]
+
+    Enum.each(unrelated, &send(self(), &1))
+
     assert {:ok, result} = Flow.run(d, "root", continuation: c.config)
+    {:messages, queued} = Process.info(self(), :messages)
+    assert Enum.filter(queued, &(&1 in unrelated)) == unrelated
     assert result.status == :completed and Enum.map(result.output, & &1["id"]) == ~w(A B C)
     assert result.request_count == 6 and result.tool_calls == 3
     assert Enum.map(result.steps, & &1.input) == ["root", "root", "root"]
@@ -229,7 +277,10 @@ defmodule ExAgent.FlowRuntimeTest do
         assert {:ok, %{output: result, status: :completed}} = outcome
         assert byte_size(Jason.encode!(result)) == 4096
       else
-        assert {:error, %ExAgent.RunError{partial: partial}} = outcome
+        assert {:error, %ExAgent.RunError{partial: partial, reason: reason}} = outcome
+        assert partial.error_phase == :merge
+        assert reason["message"] == "Flow result is too large."
+        assert reason["code"] == "retention_limit_exceeded"
         assert record["execution"]["state"] == "failed"
         assert partial.output == nil
         assert partial.output_omitted == ExAgent.Retention.marker(:output, 4097, 4096)
@@ -283,11 +334,20 @@ defmodule ExAgent.FlowRuntimeTest do
     assert {:error, %ExAgent.RunError{reason: :invalid_flow_selection, partial: result}} =
              Flow.run(d, "root", continuation: c.config)
 
+    assert result.error_phase == :select
     assert result.request_count == 0 and result.tool_calls == 0
     refute_receive :model
     {:ok, record} = Store.load_record(c.store, :agent, "flow")
     assert record["execution"]["state"] == "failed"
     assert :ok = Record.validate(record, {c.store.namespace, :agent, "flow"})
+
+    assert {:error, %ExAgent.RunError{partial: replay, reason: portable}} =
+             Flow.resume(d, result.continuation, continuation: c.config)
+
+    assert replay.error_phase == :select
+    assert portable["message"] == "Invalid Flow branch ID."
+    assert portable["code"] == "runtime_error"
+    assert {:ok, ^record} = Store.load_record(c.store, :agent, "flow")
   end
 
   test "fail_fast preserves a completed sibling, closes certified failure and never admits the queued branch",
@@ -325,6 +385,7 @@ defmodule ExAgent.FlowRuntimeTest do
 
     assert result.request_count == 2 and result.tool_calls == 1
     assert Enum.map(result.branches, & &1["status"]) == ~w(completed failed not_started)
+    assert result.error_phase == nil
     assert_receive {:effect, "effect", _}
     refute_receive :forbidden
     {:ok, record} = Store.load_record(c.store, :agent, "flow")
@@ -724,11 +785,10 @@ defmodule ExAgent.FlowRuntimeTest do
 
         assert bcall["raw"] == nil and bcall["result"] == nil
 
-        effect =
-          Enum.find(
-            Map.values(record["execution"]["effects"]),
-            &(&1["intent"]["kind"] == "tool" and &1["intent"]["call_id"] == "b")
-          )
+        {effect_id, effect} =
+          Enum.find(record["execution"]["effects"], fn {_, effect} ->
+            effect["intent"]["kind"] == "tool" and effect["intent"]["call_id"] == "b"
+          end)
 
         assert effect["state"] == "running" and effect["outcome"] == nil
         assert record["execution"]["progress"]["active_budget"]["remaining_ms"] == 0
@@ -739,13 +799,18 @@ defmodule ExAgent.FlowRuntimeTest do
           max(record["execution"]["lease_until"] - System.system_time(:millisecond) + 1, 0) -> :ok
         end
 
+        admin = [
+          record_id: record["record_id"],
+          revision: record["revision"],
+          actor: "host",
+          authorize: fn actor, _, _ -> {:ok, actor} end
+        ]
+
         {:ok, %{record: uncertain}} =
-          ExAgent.Continuation.recover(c.store, "flow",
-            record_id: record["record_id"],
-            revision: record["revision"],
-            operation_id: "recover-fatal",
-            actor: "host",
-            authorize: fn actor, _, _ -> {:ok, actor} end
+          Continuation.recover(
+            c.store,
+            "flow",
+            Keyword.put(admin, :operation_id, "recover-fatal")
           )
 
         assert uncertain["execution"]["state"] == "uncertain"
@@ -755,6 +820,31 @@ defmodule ExAgent.FlowRuntimeTest do
                  record["execution"]["progress"]["runtime"]
 
         assert uncertain["execution"]["progress"]["active_budget"]["remaining_ms"] == 0
+
+        assert {:ok, %{status: :uncertain, retryable_effects: [], record: ^uncertain}} =
+                 Continuation.get(c.store, "flow")
+
+        {:ok, binding} = ExAgent.Continuation.Retry.binding(uncertain, effect_id)
+        admin = Keyword.put(admin, :revision, uncertain["revision"])
+
+        retry_options =
+          Keyword.merge(admin,
+            operation_id: "retry-fatal",
+            idempotency_key: "synthetic-visible-key",
+            accept_duplicate_risk: true
+          )
+
+        assert {:error, :invalid_frame10_transition} =
+                 Continuation.retry_effect(c.store, "flow", binding, retry_options)
+
+        assert {:error, :invalid_frame10_transition} =
+                 Continuation.reconcile(
+                   c.store,
+                   "flow",
+                   effect_id,
+                   %{"status" => "succeeded", "data" => "receipt"},
+                   Keyword.put(admin, :operation_id, "reconcile-fatal")
+                 )
 
         ref = %{
           version: 1,

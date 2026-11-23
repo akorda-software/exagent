@@ -86,7 +86,7 @@ defmodule ExAgent.CompositionStepPersistenceTest do
       start_supervised!(
         {Agent,
          fn ->
-           context[:codec_failure] == true or context[:codec_oversized] == true or
+           context[:codec_failure] != nil or context[:codec_oversized] == true or
              context[:codec_owner_death] == true
          end},
         id: :codec_fault
@@ -108,6 +108,9 @@ defmodule ExAgent.CompositionStepPersistenceTest do
                 :continue_capture -> {:error, :transient_codec}
               end
 
+            context[:codec_failure] == :throw ->
+              throw(:codec_unavailable)
+
             true ->
               {:error, :transient_codec}
           end
@@ -120,7 +123,7 @@ defmodule ExAgent.CompositionStepPersistenceTest do
 
     step = %{
       id: "A",
-      agent: ExAgent.new(model: model, tools: tools),
+      agent: ExAgent.new(model: Map.get(context, :step_model, model), tools: tools),
       model_codec: codec,
       definition: %{id: "leaf", version: "1"},
       policy: %{id: "policy", version: "1"},
@@ -185,6 +188,31 @@ defmodule ExAgent.CompositionStepPersistenceTest do
     }
   end
 
+  @tag step_model: %ExAgent.Models.Fallback{models: []}
+  test "an invalid fallback in a persisted step leaves the writer and scope usable", c do
+    assert {:ok, before} = ExecutionScope.export_tree(c.scope)
+
+    assert {:error, {:invalid_option, :models}} =
+             ExAgent.run_composition_step(c.writer, c.definition, "A")
+
+    assert {:ok, descriptor} = Writer.step_descriptor(c.writer, c.definition, "A")
+    agent = descriptor.step.agent
+
+    run = %ExAgent.Run{
+      agent: agent,
+      model: agent.model,
+      run_id: "child",
+      prompt: descriptor.input
+    }
+
+    assert {:error, {:model_request_failed, {:invalid_option, :models}}} =
+             Writer.attach_step(c.writer, descriptor.ticket, run, [])
+
+    assert :ok = Writer.release_step(c.writer, descriptor.ticket)
+    assert Writer.pending(c.writer).token == nil
+    assert {:ok, ^before} = ExecutionScope.export_tree(c.scope)
+  end
+
   test "pre-attach retention rejection leaves step runnable", c do
     assert {:error, :invalid_retention_limits} =
              ExAgent.run_composition_step(c.writer, c.definition, "A", max_history_bytes: -1)
@@ -199,17 +227,21 @@ defmodule ExAgent.CompositionStepPersistenceTest do
     refute_receive {:model_io, _}
   end
 
-  @tag codec_failure: true
-  test "failed capture removes only the uncommitted leaf and permits retry", c do
-    assert {:ok, before} = ExecutionScope.export_tree(c.scope)
-    assert {:error, :transient_codec} = ExAgent.run_composition_step(c.writer, c.definition, "A")
-    assert :sys.get_state(c.writer).step_ticket == nil
-    assert Writer.pending(c.writer).token == nil
-    assert {:ok, ^before} = ExecutionScope.export_tree(c.scope)
-    refute_receive {:model_io, _}
+  for {failure, reason} <- [{:return, :transient_codec}, {:throw, :model_state_not_persistable}] do
+    @tag codec_failure: failure
+    test "failed capture (#{failure}) removes only the uncommitted leaf and permits retry", c do
+      assert {:ok, before} = ExecutionScope.export_tree(c.scope)
+      assert {:ok, record} = Store.load_record(c.store, :agent, "sequence")
+      assert {:error, unquote(reason)} = ExAgent.run_composition_step(c.writer, c.definition, "A")
+      assert :sys.get_state(c.writer).step_ticket == nil
+      assert Writer.pending(c.writer).token == nil
+      assert {:ok, ^before} = ExecutionScope.export_tree(c.scope)
+      assert {:ok, ^record} = Store.load_record(c.store, :agent, "sequence")
+      refute_receive {:model_io, _}
 
-    assert {:ok, %{output: "leaf output"}} =
-             ExAgent.run_composition_step(c.writer, c.definition, "A")
+      assert {:ok, %{output: "leaf output"}} =
+               ExAgent.run_composition_step(c.writer, c.definition, "A")
+    end
   end
 
   @tag codec_oversized: true, checkpoint_limit: 256_000

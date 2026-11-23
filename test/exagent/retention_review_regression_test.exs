@@ -63,7 +63,11 @@ defmodule ExAgent.RetentionReviewRegressionTest do
   defmodule Events do
     @behaviour ExAgent.PubSub
     def subscribe(_, _), do: :ok
-    def broadcast(owner, _, event), do: send(owner, {:event, event}) && :ok
+
+    def broadcast(owner, _, event) do
+      send(owner, {:event, event})
+      :ok
+    end
   end
 
   defp agent(mode, capabilities \\ [Capture]) do
@@ -261,7 +265,7 @@ defmodule ExAgent.RetentionReviewRegressionTest do
     end
   end
 
-  test "omitted nil stays JSON null through snapshot4 while legacy content encoding remains" do
+  test "snapshot v4 preserves omitted nil, ordinary nil and the literal string nil" do
     marker = %{"version" => 1, "boundary" => "tool_return", "bytes" => 210_000, "limit" => 8192}
 
     omitted = %Part.ToolReturn{
@@ -272,13 +276,60 @@ defmodule ExAgent.RetentionReviewRegressionTest do
       payload_omitted: marker
     }
 
-    legacy = %{omitted | payload_omitted: nil}
-    history = [%Request{parts: [omitted, legacy]}]
-    assert {:ok, [%{parts: [restored, old]}]} = Message.from_json(Message.to_json(history))
-    assert restored == omitted
-    assert old.content == "nil"
+    ordinary = %{omitted | tool_call_id: "ordinary", payload_omitted: nil}
+    literal = %{ordinary | tool_call_id: "literal", content: "nil"}
+    history = [%Request{parts: [omitted, ordinary, literal]}]
+    assert {:ok, ^history} = Message.from_json(Message.to_json(history))
     snapshot = Snapshot.new(agent_id: "omission", history: history)
     assert {:ok, %{version: 4} = snapshot} = Snapshot.deserialize(Snapshot.serialize(snapshot))
-    assert {:ok, [%{parts: [^omitted, _]}]} = Snapshot.messages(snapshot)
+    assert {:ok, ^history} = Snapshot.messages(snapshot)
+
+    [request] = Jason.decode!(snapshot.message_history)
+
+    for part <- request["parts"] do
+      missing = Jason.encode!([%{request | "parts" => [Map.delete(part, "content")]}])
+
+      assert {:error, {:invalid_message, "missing tool return content"}} =
+               Message.from_json(missing)
+
+      incomplete = %{snapshot | message_history: missing}
+      assert {:error, :invalid_history} = Snapshot.deserialize(Snapshot.serialize(incomplete))
+    end
+  end
+
+  test "an omission marker requires an explicit tool return status on restore" do
+    part = %Part.ToolReturn{
+      tool_name: "lookup",
+      tool_call_id: "order",
+      status: :unknown,
+      content: nil,
+      payload_omitted: %{
+        "version" => 1,
+        "boundary" => "tool_return",
+        "bytes" => 9000,
+        "limit" => 8192
+      }
+    }
+
+    history = [%Request{parts: [part]}]
+    snapshot = Snapshot.new(agent_id: "lookup", history: history)
+    assert {:ok, ^history} = Snapshot.messages(snapshot)
+    [%{"parts" => [stored]} = request] = Jason.decode!(snapshot.message_history)
+    missing = Map.delete(stored, "status")
+
+    for tag <- ["tool_return_omitted_v1", "tool_return"] do
+      bytes = Jason.encode!([%{request | "parts" => [Map.put(missing, "__type__", tag)]}])
+
+      assert {:error, {:invalid_message, "missing tool return status for omitted payload"}} =
+               Message.from_json(bytes)
+
+      incomplete = %{snapshot | message_history: bytes}
+      assert {:error, :invalid_history} = Snapshot.deserialize(Snapshot.serialize(incomplete))
+    end
+
+    legacy = missing |> Map.delete("payload_omitted") |> Map.put("__type__", "tool_return")
+
+    assert {:ok, [%Request{parts: [%Part.ToolReturn{status: :succeeded}]}]} =
+             Message.from_json(Jason.encode!([%{request | "parts" => [legacy]}]))
   end
 end

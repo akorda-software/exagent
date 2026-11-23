@@ -11,8 +11,12 @@ defmodule ExAgent.Models.ReqLLMStream do
   # A demand acknowledges the previous delta, not receipt in an unbounded mailbox.
   # The producer owns creation and consumption so death before handle registration
   # still uses the backend's ordinary linked-owner lifecycle.
-  def new(operation, timeout) do
-    Stream.resource(fn -> open(operation, timeout) end, &next/1, &close/1)
+  def new(operation, timeout, run_deadline) do
+    Stream.resource(
+      fn -> open(operation, min(run_deadline || :infinity, now() + timeout)) end,
+      &next/1,
+      &close/1
+    )
   end
 
   def process(stream, emit) do
@@ -36,11 +40,24 @@ defmodule ExAgent.Models.ReqLLMStream do
         on_tool_call: fn chunk -> emit_tool_start(chunk, emit) end,
         on_meta: fn chunk -> emit_tool_fragment(chunk, emit) end
       )
+      |> unwrap_http_error()
     after
       Process.delete(key)
       close_backend(stream)
     end
   end
+
+  # Only the stock wrapper carrying a direct HTTP failure has a known status.
+  def unwrap_http_error(
+        {:error,
+         %ReqLLM.Error.API.Stream{
+           cause: %ReqLLM.Error.API.Request{status: status, cause: nil} = cause
+         }}
+      )
+      when is_integer(status) and status in 400..599,
+      do: {:error, cause}
+
+  def unwrap_http_error(result), do: result
 
   # A tool call opens with its name; providers that stream arguments then send
   # meta chunks with raw JSON fragments. A call delivered whole carries its
@@ -71,11 +88,10 @@ defmodule ExAgent.Models.ReqLLMStream do
   defp tool_index(%{index: index}) when is_integer(index), do: index
   defp tool_index(_), do: 0
 
-  defp open(operation, timeout) do
+  defp open(operation, deadline) do
     owner = self()
     ref = make_ref()
     context = OpenTelemetry.capture_context()
-    deadline = now() + timeout
 
     {guardian, monitor} =
       spawn_monitor(fn ->

@@ -52,11 +52,19 @@ defmodule ExAgent.Continuation.Retry do
     end
   end
 
+  # Expose structural bindings once the structural reducer accepts retry_effect.
+  def bindings(%{"record_version" => 2}), do: []
+
   def bindings(record) do
     for {id, effect} <- record["execution"]["effects"],
-        active_uncertain?(record["execution"], id, effect),
+        retryable?(record["execution"], id, effect),
         {:ok, binding} <- [binding(record, id)],
         do: binding
+  end
+
+  defp retryable?(execution, id, effect) do
+    execution["state"] == "uncertain" and active_uncertain?(execution, id, effect) and
+      (effect["intent"]["kind"] != "model" or request_available?(execution, effect))
   end
 
   def command_payload(record, binding, key, operation_id, accepted?) do
@@ -106,16 +114,11 @@ defmodule ExAgent.Continuation.Retry do
            binding["record_id"] == record["record_id"] and
              binding["revision"] == record["revision"] and
              binding["run_id"] == record["execution"]["run_id"],
-         true <-
-           record["execution"]["state"] == "uncertain" and
-             active_uncertain?(record["execution"], binding["effect_id"], effect),
+         true <- retryable?(record["execution"], binding["effect_id"], effect),
          true <- payload["accept_duplicate_risk"] === true and key?(payload["idempotency_key"]),
          {:ok, node, request} <- location(record["execution"], binding["effect_id"]),
          true <- node == binding["node_id"] and request == payload["request_id"],
          true <- Record.digest(effect["intent"]) == {:ok, binding["intent_hash"]},
-         true <-
-           effect["intent"]["kind"] != "model" or
-             request_available?(record["execution"], effect),
          true <- not Map.has_key?(record["execution"]["effects"], payload["new_effect_id"]) do
       plan = %{
         "retry_version" => 1,

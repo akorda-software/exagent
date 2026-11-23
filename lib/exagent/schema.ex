@@ -18,6 +18,10 @@ defmodule ExAgent.Schema do
   def from_type({:integer, _, _}), do: %{type: "integer"}
   def from_type({:non_neg_integer, _, _}), do: %{type: "integer", minimum: 0}
   def from_type({:pos_integer, _, _}), do: %{type: "integer", minimum: 1}
+
+  def from_type({:byte, _, args}) when args == [] or is_atom(args),
+    do: %{type: "integer", minimum: 0, maximum: 255}
+
   def from_type({:float, _, _}), do: %{type: "number"}
   def from_type({:number, _, _}), do: %{type: "number"}
   def from_type({:boolean, _, _}), do: %{type: "boolean"}
@@ -26,6 +30,22 @@ defmodule ExAgent.Schema do
   def from_type({:string, _, _}), do: %{type: "string"}
   def from_type({:map, _, []}), do: %{type: "object"}
   def from_type({:any, _, _}), do: %{}
+
+  def from_type({:%{}, _, [_ | _] = fields}) do
+    if Keyword.keyword?(fields) and Enum.uniq_by(fields, &elem(&1, 0)) == fields,
+      do: object_schema(fields),
+      else: %{}
+  end
+
+  def from_type({:.., _, [lower, upper]}) do
+    case {integer_literal(lower), integer_literal(upper)} do
+      {lo, hi} when is_integer(lo) and is_integer(hi) and lo <= hi ->
+        %{type: "integer", minimum: lo, maximum: hi}
+
+      _ ->
+        %{}
+    end
+  end
 
   # String.t() / Binary.t() → dot-call form on an alias
   def from_type({{:., _, [{:__aliases__, _, [:String]}, :t]}, _, _}), do: %{type: "string"}
@@ -37,7 +57,18 @@ defmodule ExAgent.Schema do
   def from_type({:__aliases__, _, [:integer]}), do: %{type: "integer"}
   def from_type({:__aliases__, _, [:float]}), do: %{type: "number"}
 
-  # list of one inner type → JSON array
+  # List typespecs and their bracket equivalents.
+  def from_type({:list, _, [inner]}), do: from_type([inner])
+  def from_type({:list, _, args}) when args in [[], nil], do: %{type: "array"}
+
+  def from_type({:nonempty_list, _, [inner]}),
+    do: %{type: "array", items: from_type(inner), minItems: 1}
+
+  def from_type({:nonempty_list, _, args}) when args in [[], nil],
+    do: %{type: "array", minItems: 1}
+
+  def from_type([inner, {:..., _, []}]), do: from_type({:nonempty_list, [], [inner]})
+  def from_type([{:..., _, []}]), do: from_type({:nonempty_list, [], []})
   def from_type([inner]), do: %{type: "array", items: from_type(inner)}
   def from_type([]), do: %{type: "array"}
 
@@ -80,7 +111,12 @@ defmodule ExAgent.Schema do
   end
 
   defp union_parts({:|, _, [left, right]}), do: union_parts(left) ++ union_parts(right)
+  defp union_parts({:-, _, [n]}) when is_number(n), do: [-n]
   defp union_parts(other), do: [other]
+
+  defp integer_literal(n) when is_integer(n), do: n
+  defp integer_literal({:-, _, [n]}) when is_integer(n), do: -n
+  defp integer_literal(_), do: nil
 
   defp literal?(value), do: is_atom(value) or is_binary(value) or is_number(value)
 

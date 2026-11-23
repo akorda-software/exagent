@@ -313,7 +313,15 @@ defmodule ExAgent.Observability.BoundedProcessorTest do
     assert_receive {:bounded_export, worker, table, _, _}, 1000
     worker_monitor = Process.monitor(worker)
     owner_monitor = Process.monitor(pid)
-    assert {:ok, stats} = Processor.shutdown(config)
+    message = "call timeout must be :infinity or an integer in 0..4294967295 milliseconds"
+
+    assert_raise ArgumentError, message, fn ->
+      Processor.shutdown(config, 4_294_967_296)
+    end
+
+    assert Process.alive?(pid)
+    assert Processor.stats(config).retained == 4
+    assert {:ok, stats} = Processor.shutdown(config, 4_294_967_295)
     assert stats.shutdown_dropped == 4
     assert stats.retained == 0
     assert stats.in_flight == 0

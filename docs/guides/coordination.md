@@ -5,9 +5,13 @@ For durable typed shared state, configure `shared_state_codec: MyCodec` on
 portable JSON and `decode/1` to return the application's state. Supply that module
 again on restart: snapshots never choose code. Session checks snapshot structure,
 identity, roster, policy identity and continuation bindings before decode, then
-restores its policy with the decoded state. Keep callbacks pure. Failed encoding
-keeps the existing unconfirmed checkpoint block; no callback failure silently
-starts an empty session. Omitting the codec keeps ordinary JSON shared state.
+restores its policy with the decoded state. Keep callbacks pure. If the codec
+fails or its output cannot be converted to JSON, the session keeps the new
+state in memory and blocks further turns. The checkpoint error reports a
+fixed encoding diagnostic. Its `result` can contain application state.
+After correcting the encoding failure, call `Session.checkpoint/1` to save
+the pending revision. Restarting before that save restores the last
+confirmed revision. Omitting the codec keeps ordinary JSON shared state.
 
 Choose coordination according to the state and ownership you need. Adding more
 agents does not require a fixed researcher, worker and reviewer pipeline.
@@ -50,13 +54,24 @@ The helper inherits ancestor permissions and limits. Its reported work is part
 of the parent's inclusive totals. For a custom auxiliary call, use
 `ExAgent.run_child/4` with the current `RunContext`; an unrelated `ExAgent.run/3`
 does not establish that parent scope.
+Pass a policy from `ExAgent.Permissions.new!/1` or `nil` for `:permissions`.
+An invalid policy fails scope admission before the child's model is called.
+
+When a tool returns an error from `ExAgent.run_child/4`, the parent reports
+`{:tool_execution_failed, name, child_reason}` when the cause fits its error
+budget. An `:unknown` tool result in the child's retained new history also
+makes the enclosing tool result `:unknown`. History limits can omit that
+evidence. Check the child's receipt before repeating the delegation. If a
+durable delegation returns
+`:execution_uncertain`, read the continuation record and follow the
+[recovery procedure](durability-and-approvals.md#recover-uncertainty-explicitly).
 
 ## Consult a stronger model
 
 `ExAgent.Tool.Advisor` lets a fast model ask a more capable one for guidance
 when it is stuck or before a risky step. The advisor sees a bounded text
 transcript of the conversation and the question, has no tools, and its usage
-counts toward the parent run:
+counts toward the parent's totals in ordinary runs:
 
 ```elixir
 advisor = ExAgent.Tool.Advisor.new(model: strong_model, max_uses: 3)
@@ -66,6 +81,16 @@ agent = ExAgent.new(model: fast_model, tools: [advisor | tools])
 `max_uses` limits consultations per user message. If the advisor fails or
 takes longer than its `:timeout` (default 120 s, independent of the run's
 `:tool_timeout`), the agent gets a note saying so and continues on its own.
+
+In a durable run, Advisor returns that notice before consulting if the run
+or an ancestor sets a request, token, cost or model concurrency limit.
+This applies even when some capacity remains or a resumed definition is
+more permissive than the stored authority. Use a delegation with a durable
+descriptor to consult another model under those limits. With only tool
+limits or a deadline, Advisor can still consult in a separate run under
+the inherited deadline. Its reported token usage is contributed via the
+tool result and the separate request stays outside the durable request
+count.
 
 ## Give shared state one writer
 
@@ -90,9 +115,101 @@ state.notes
 # => ["Draft ready"]
 ```
 
-Session owns mutations. Tools use a `Session.SharedState` handle through
-`RunContext.deps` to read or propose changes through its API. A human participant
-is an application-controlled turn, not an automated agent with a human label.
+Session owns mutations. Each participant's Server keeps its own conversation
+history. The host chooses which shared state to include in the next prompt,
+as in the [round-robin example](https://github.com/akorda-software/exagent/blob/main/examples/multi_agent_session.exs).
+Tools can also read or update the state through a `Session.SharedState` handle
+in `RunContext.deps`, as in the [D&D example](https://github.com/akorda-software/exagent/blob/main/examples/dnd_session.exs).
+A human participant takes an application-controlled turn.
+
+A supervised Session keeps its generated `:session_id` across restarts of
+the same child. A Store can then restore its roster, turn and shared state.
+Supply an explicit `:session_id` to restore it from a newly built supervision
+tree or across VM restarts.
+
+On restore, the saved roster determines who belongs to the session. The
+`:participants` supplied at startup reattach live refs and metadata to
+saved IDs of the same kind. A member who left stays out, even if the
+supervisor still has that ID in its child specification. Members added
+since startup keep their saved ID and kind. Use `Session.join/2` to add a
+member or supply a fresh ref for an existing one.
+
+A kind mismatch or a continuation binding configured for an absent member
+stops startup with `{:error, {:restore_failed, :snapshot_roster_mismatch}}`.
+When a bound member has successfully left, remove its binding from the
+startup options before restarting.
+
+With a Store, use integers or valid UTF-8 strings as participant IDs. An
+invalid ID in the initial roster makes `Session.start_link/1` return
+`{:error, {:restore_failed, :invalid_participants}}`. `Session.join/2` rejects
+it with `{:error, :invalid_participants}` before changing the roster. If an
+earlier version left a Session blocked on a checkpoint because of such an
+ID, restore the last confirmed snapshot and use a persistible ID.
+
+Without a Store, a participant ID can be any non-`nil` Elixir term.
+The built-in policies use exact map-key identity when assigning a turn or
+removing a member. Keep the original ID when handing off or ending a turn.
+For example, `1` and `1.0` identify different participants.
+
+With the `:supervisor` turn policy, name the supervisor and workers from
+the initial roster. Each worker gets one slot, in the order you specify.
+You can omit observers from the rotation, or use `workers: []` to start
+with the supervisor alone taking turns. Workers added by `Session.join/2`
+enter at the end of the rotation.
+
+When writing a custom `ExAgent.Session.TurnPolicy`, capture the order you
+need from `opts[:participants]` in `init/1`. Later callbacks receive the
+current roster with live refs and metadata in `context.participants`; that
+list has no guaranteed scheduling order. Use `can_act?/3` only to check
+eligibility. A single `take_turn/3` can check the outgoing actor and then
+check the incoming actor more than once before the checkpoint. Advance a
+scheduling cursor in the policy state returned by `next_participant/2`.
+
+To observe the first turn of a session configured with `pubsub: :local`,
+subscribe before calling `Session.start/1`. This works with a generated ID.
+
+```elixir
+%{session_id: id, namespace: namespace} = ExAgent.Session.health(session)
+topic = ExAgent.Event.session_topic(id, namespace)
+:ok = ExAgent.PubSub.subscribe(ExAgent.PubSub.normalize(:local), topic)
+```
+
+When the policy runs out of turns, Session clears the current
+participant, enters `:done` and publishes `:session_done`. Use
+`payload.persistence` to check whether the transition was saved. The process
+stays alive and hosts use `Session.close/1` to move it to `:closed`. Restoring a
+snapshot loads the saved status without publishing the transition again.
+Starting an empty round-robin session emits `:session_started` with
+`first: nil` followed by `:session_done` and returns `{:error, :no_participants}`.
+
+A delayed form submission can arrive when the same participant has the turn
+again. For a versioned draft, start with `%{"version" => 0, "notes" => []}`
+and carry the version shown on the form as `displayed_version`. Compare it
+inside the change callback and increment it on every edit to the draft:
+
+```elixir
+ExAgent.Session.take_turn(session, "writer", fn
+  %{"version" => ^displayed_version, "notes" => notes} = state ->
+    {:ok, %{state | "version" => displayed_version + 1, "notes" => [submitted_note | notes]}}
+
+  _ ->
+    {:error, :stale_state}
+end)
+```
+
+On `:stale_state`, reload the draft for review. The session keeps the current
+participant's turn.
+
+Session mutations return `{:error, :result_unconfirmed}` when the call exits
+without a reply. The Session may still apply the change. Inspect the current
+state and revision, or restore the Session from its Store before inspecting
+them. If the Session dies abnormally, a caller linked to it must trap exits
+to receive the tuple. A callback that calls a mutation on its own Session is
+a programming error that also returns this tuple. If you retry, keep the original
+`displayed_version`.
+Once the first change advances the version, a retry that reaches the callback
+returns `:stale_state`. For an unversioned change, check the current state
+to determine whether the edit is still needed before resending it.
 
 ## Add durable orchestration
 
@@ -102,11 +219,72 @@ definitions, input mappings, output bindings and continuation configuration.
 `Composition.run/3` requires a continuation Writer configuration; construction
 does not execute callbacks or recover configuration from serialized data.
 
+Use `Composition.run/3` and `Composition.resume/3` for sequences, and
+`Flow.run/3` and `Flow.resume/3` for routers and parallel branches. Passing
+a Flow to either sequence function returns a run error with reason
+`:invalid_composition_definition` before accessing the Store.
+
+If a Flow fails, inspect `error.partial.error_phase`. A confirmed selector
+failure gives `:select`, and a confirmed merge failure gives `:merge`.
+Other Flow outcomes leave the field `nil`. A lost checkpoint acknowledgement
+can leave the phase unknown to the caller. Resolve the checkpoint before
+attributing the failure to a callback. For a sequence, the reported failure
+phases are `:open`, `:prepare`, `:mapping`, `:execute` and `:checkpoint`.
+
+The first call can return the selector's live error. Resuming a failed Flow
+returns the portable error saved in its record, without calling the selector
+or merge again. Older records retain their original diagnostic text; the
+phase is also available when reading those records.
+
+If an earlier version already claimed the ID after this mistake, inspect
+the record with `ExAgent.Continuation.get/2`. For an idle Flow with an
+expired claim, use `ExAgent.Continuation.recover/3` with the current revision.
+Once it is ready, pass the recovered revision and original Flow definition
+to `Flow.resume/3`.
+
+Composition and Flow validate scope restrictions in every supplied `:step_options`
+entry, including completed and unselected steps, before opening or claiming a
+continuation. Both also check the effective `max_history_bytes` and
+`max_payload_bytes` of every direct step before calling a selector or running
+a step. Each limit must be an integer from 1 byte through 64 MiB. A supplied
+step option overrides its agent default, and an explicit `nil` is invalid.
+This also applies to `resume/3` on a completed workflow. Correct invalid
+options and retry with the same ID or current reference. The runtime checks
+the size of actual inputs, histories and responses as they become available.
+
+Set `usage_limits` on each step's agent. Composition and Flow check all
+declared agents before execution and on resume, including steps already
+completed or skipped by routing. Use `nil` to inherit the enclosing limits,
+or pass a valid `ExAgent.UsageLimits` struct. A `request_limit` of zero
+stops the step when it needs a model request. A negative request limit
+rejects the configuration before any step runs. For a dynamic durable
+delegate, the child policy becomes available when the loader returns.
+Previously confirmed parent work remains recorded if that policy is invalid.
+On resume, loading a delegate can happen after the claim. Check the current
+revision and state with `ExAgent.Continuation.get/2` before recovery.
+
+After administrative recovery, `Composition.resume/3` can start a ready
+sequence before the first step or continue between completed steps. It uses
+the retained outputs and usage of the completed prefix, including completed
+delegations. Every retained node must be completed with its result available.
+If a step's input was still unconfirmed, its mapper may run again. Keep input
+mappers free of side effects and perform effects in tools.
+
+For a completed workflow, read `cost_status` and `cost_cents` for the total
+price. All requests can have known prices even when a model reports only
+input tokens. If a price is missing, `cost_status` is `:unknown`; any known
+subtotal is in `result.usage.accounting["cost"]["subtotal_cents"]`. The
+confirmed ledger also tracks input and output token coverage separately.
+Calling `resume/3` on a completed workflow reads that evidence again.
+
 Flow uses a host selector for routing or a flat set of bounded parallel branches.
 Its `:collect` and `:fail_fast` policies have explicit outcomes; fail-fast cannot
 undo effects that a sibling already completed. Current limits include at most
 32 branches/concurrent workers, independent 64 KiB branch/merge JSON bounds and
-an 8 MiB journal. See the module reference for the exact definitions, options,
+an 8 MiB journal. The versioned definition must also fit in 64 KiB, including
+the references for every branch and the fingerprint. If long references push
+a definition over that limit, use shorter stable identifiers. See the module
+reference for the exact definitions, options,
 outcome shapes and unsupported nesting combinations.
 
 API: `ExAgent.Coordination`,

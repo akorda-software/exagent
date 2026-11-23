@@ -2,7 +2,7 @@ defmodule ExAgent.SequenceCapacityTest do
   # This suite checks the historical frame-9 journal/receipt contract. Its fresh
   # sources are authentic CAS/codec-checked 9 records, resumed by the public API.
   # Producer-10 mixed C7, ACK, counters and delegation are tested independently.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias ExAgent.{Continuation, Retention, RunError, Store}
   alias ExAgent.Continuation.{Frame, Record, Transition}
@@ -54,8 +54,15 @@ defmodule ExAgent.SequenceCapacityTest do
     @boundary boundary
     test "#{boundary}: public Writer checkpoint limit exact minus/at/plus gates the real command" do
       trial = fn limit -> capture(@boundary, limit) end
-      assert {true, _} = trial.(512_000)
-      exact = threshold(1, 512_000, trial)
+      assert {true, roomy} = trial.(512_000)
+      assert roomy.continuation_checkpoint != nil
+
+      # Input and output gate on the token itself. The intent gates a larger projection.
+      exact =
+        if @boundary == :intent_b,
+          do: threshold(1, 512_000, trial),
+          else: Retention.bytes(roomy.continuation_checkpoint)
+
       assert {false, rejected} = trial.(exact - 1)
       assert {true, accepted} = trial.(exact)
       assert {true, _} = trial.(exact + 1)

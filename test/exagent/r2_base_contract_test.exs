@@ -200,6 +200,29 @@ defmodule ExAgent.R2BaseContractTest do
     end
   end
 
+  test "invalid controls on a dynamically selected tool reject before a model attempt" do
+    owner = self()
+    tool = Tool.new(name: "selected", takes_ctx: false, call: fn _ -> send(owner, :effect) end)
+
+    agent =
+      ExAgent.new(model: %Undeclared{owner: owner}, capabilities: [%PerRequest{label: :select}])
+
+    for {field, value} <- [max_retries: "0", timeout: 0, concurrency: :serial] do
+      deps = %{owner: owner, tag: field, tool: Map.replace!(tool, field, value)}
+
+      assert {:error,
+              %RunError{
+                reason: {:invalid_tool_control, "selected", ^field},
+                partial: %{request_count: 0, tool_calls: 0}
+              }} =
+               ExAgent.run(agent, "go", deps: deps)
+
+      assert_received {:before, :select, ^field, 1}
+      refute_received {:request, _, _, _}
+      refute_received :effect
+    end
+  end
+
   test "custom tool hooks cannot replace identity even without envelope metadata" do
     owner = self()
 

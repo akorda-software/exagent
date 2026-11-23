@@ -79,6 +79,95 @@ defmodule ExAgent.ContinuationApprovalTest do
     assert {:error, :execution_uncertain} = Transition.apply(r, key(), 3, pause(r), 1_003)
   end
 
+  test "an operator discovers pending work across bounded pages without disclosing other runs or tool data",
+       %{store: store} do
+    pending = store_pending(store)
+    other = Store.scoped({Store.ETS, __MODULE__}, "tenant-b")
+
+    for {scope, id} <- [{store, "unstarted"}, {other, "foreign"}] do
+      assert {:ok, _} = Store.transition(scope, :agent, id, :absent, create(id))
+    end
+
+    pages =
+      Stream.unfold(:first, fn
+        nil ->
+          nil
+
+        cursor ->
+          query = %{
+            limit: 1,
+            status: :pending,
+            after: if(cursor == :first, do: nil, else: cursor)
+          }
+
+          {:ok, page} = Continuation.list_runs(store, query)
+          {page, page.cursor}
+      end)
+      |> Enum.take(5)
+
+    assert List.last(pages).cursor == nil
+    assert Enum.any?(pages, &(&1.runs == []))
+
+    assert Enum.flat_map(pages, & &1.runs) == [
+             %{
+               id: "conversation",
+               status: :pending,
+               revision: pending["revision"],
+               updated_at: pending["updated_at"],
+               pending_approvals: 1
+             }
+           ]
+
+    assert {:ok, %{runs: runs}} = Continuation.list_runs(store)
+    assert Enum.sort(Enum.map(runs, & &1.id)) == ["conversation", "unstarted"]
+    assert {:ok, [request]} = Continuation.pending_approvals(store, "conversation")
+    opts = Keyword.take(options(pending), [:actor, :authorize])
+    assert {:ok, _} = Continuation.decide(store, request, :deny, opts)
+    assert {:ok, %{runs: []}} = Continuation.list_runs(store, %{status: :pending})
+
+    assert {:ok, %{runs: [%{id: "conversation", status: :denied, pending_approvals: 0}]}} =
+             Continuation.list_runs(store, %{status: :denied})
+
+    for invalid <- [%{status: "pending"}, %{limit: 101}, %{order: :desc}, []] do
+      assert {:error, :invalid_scan} = Continuation.list_runs(store, invalid)
+    end
+  end
+
+  test "review requests bind the displayed revision, namespace and retry identity", %{
+    store: store
+  } do
+    r = store_pending(store)
+    id = "conversation"
+    opts = Keyword.take(options(r), [:actor, :authorize])
+    assert {:ok, [request]} = Continuation.pending_approvals(store, id)
+    assert request.args == r["execution"]["progress"]["approvals"][request.approval_id]["args"]
+    refute inspect(request) =~ "amount"
+
+    for edited <- [%{request | tool_name: "preview"}, %{request | args: %{"amount" => 0}}] do
+      assert {:error, :invalid_decision} = Continuation.decide(store, edited, :approve, opts)
+    end
+
+    assert {:ok, [second_view]} = Continuation.pending_approvals(store, id)
+    other = Store.scoped({Store.ETS, __MODULE__}, "tenant-b")
+    assert {:error, :invalid_decision} = Continuation.decide(other, request, :approve, opts)
+
+    assert {:error, :invalid_decision} =
+             Continuation.decide(store, request, :approve, opts ++ [revision: 1])
+
+    assert {:error, :unauthorized} = Continuation.decide(store, request, :approve, actor: :guest)
+
+    assert {:ok, %{status: :approved, replayed: false, continuation: ref}} =
+             Continuation.decide(store, request, :approve, opts)
+
+    assert ref.record_id == request.record_id and ref.revision == request.revision + 1
+
+    assert {:ok, %{replayed: true, continuation: ^ref}} =
+             Continuation.decide(store, request, :approve, opts)
+
+    assert {:error, :conflict} = Continuation.decide(store, second_view, :approve, opts)
+    assert {:ok, []} = Continuation.pending_approvals(store, id)
+  end
+
   test "host actor authorization is mandatory, fail closed and never persisted", %{store: store} do
     r = store_pending(store)
     opts = options(r)
@@ -102,6 +191,65 @@ defmodule ExAgent.ContinuationApprovalTest do
 
     refute Jason.encode!(approved) =~ "private_context"
     assert {:ok, %{status: :approved}} = Continuation.get(store, "conversation")
+  end
+
+  test "ambiguous approval options do not authorize or advance a record", %{store: store} do
+    pending = store_pending(store)
+    id = "conversation"
+    assert {:ok, [request]} = Continuation.pending_approvals(store, id)
+    owner = self()
+
+    allow = fn _, _, _ ->
+      send(owner, {:authorize, :allow})
+      {:ok, "reviewer"}
+    end
+
+    deny = fn _, _, _ ->
+      send(owner, {:authorize, :deny})
+      :deny
+    end
+
+    opts = Keyword.put(options(pending), :authorize, allow)
+
+    for {target, options} <- [{id, opts}, {request, Keyword.take(opts, [:actor, :authorize])}],
+        extra <- [[authorize: deny], [authorization: deny], [{"authorize", deny}]] do
+      assert {:error, :invalid_decision} =
+               Continuation.decide(store, target, :approve, options ++ extra)
+
+      assert {:ok, ^pending} = Store.load_record(store, :agent, id)
+      refute_received {:authorize, _}
+    end
+
+    assert {:error, :unauthorized} =
+             Continuation.decide(store, request, :approve, actor: :host, authorize: deny)
+
+    assert_received {:authorize, :deny}
+    assert {:ok, ^pending} = Store.load_record(store, :agent, id)
+  end
+
+  test "an expired claim cannot be recovered with competing authorization callbacks", %{
+    store: store
+  } do
+    claimed = store_claimed(store, 100)
+    lease_until = claimed["execution"]["lease_until"]
+    Process.sleep(max(0, lease_until - now() + 1))
+
+    opts = [
+      record_id: claimed["record_id"],
+      revision: claimed["revision"],
+      operation_id: "recover",
+      actor: :host,
+      authorize: fn _, _, _ -> {:ok, "reviewer"} end
+    ]
+
+    assert {:error, :invalid_decision} =
+             Continuation.recover(
+               store,
+               "conversation",
+               opts ++ [authorize: fn _, _, _ -> :deny end]
+             )
+
+    assert {:ok, ^claimed} = Store.load_record(store, :agent, "conversation")
   end
 
   test "exact receipt retry is idempotent, opposite/actor/payload/stale operation conflicts", %{
@@ -211,6 +359,43 @@ defmodule ExAgent.ContinuationApprovalTest do
                Map.put(pause(next), "operation_id", "pause-2"),
                1_006
              )
+  end
+
+  test "partial approval and denial offer no resume reference", %{store: store} do
+    id = "conversation"
+    r = store_claimed(store)
+    {:ok, %{record: pending}} = Store.transition(store, :agent, id, r["revision"], pause(r, 2))
+    host = Keyword.take(options(pending), [:actor, :authorize])
+    {:ok, [first, second]} = Continuation.pending_approvals(store, id)
+    assert first.approval_id == "approval-1"
+
+    assert {:ok, %{status: :pending, continuation: nil}} =
+             Continuation.decide(store, first, :approve, host)
+
+    assert {:error, :conflict} = Continuation.decide(store, second, :deny, host)
+    {:ok, [remaining]} = Continuation.pending_approvals(store, id)
+    assert remaining.approval_id == second.approval_id
+
+    assert {:ok, %{status: :denied, continuation: nil}} =
+             Continuation.decide(store, remaining, :deny, host)
+
+    assert {:ok, []} = Continuation.pending_approvals(store, id)
+  end
+
+  test "replaying the first of two approvals cannot issue the second decision's reference", %{
+    store: store
+  } do
+    id = "conversation"
+    r = store_claimed(store)
+    {:ok, %{record: pending}} = Store.transition(store, :agent, id, r["revision"], pause(r, 2))
+    host = Keyword.take(options(pending), [:actor, :authorize])
+    {:ok, [first, _]} = Continuation.pending_approvals(store, id)
+    assert {:ok, %{continuation: nil}} = Continuation.decide(store, first, :approve, host)
+    {:ok, [last]} = Continuation.pending_approvals(store, id)
+    assert {:ok, %{continuation: %{id: ^id}}} = Continuation.decide(store, last, :approve, host)
+
+    assert {:ok, %{status: :approved, replayed: true, continuation: nil}} =
+             Continuation.decide(store, first, :approve, host)
   end
 
   test "deny/cancel terminate; nil expiry stays pending, deadline expires in Store clock" do
@@ -401,11 +586,11 @@ defmodule ExAgent.ContinuationApprovalTest do
       end
     ]
 
-  defp store_claimed(store) do
+  defp store_claimed(store, lease_ms \\ 60_000) do
     {:ok, _} = Store.transition(store, :agent, "conversation", :absent, create())
 
     {:ok, %{record: r}} =
-      Store.transition(store, :agent, "conversation", 1, claim(now() + 60_000))
+      Store.transition(store, :agent, "conversation", 1, claim(now() + lease_ms))
 
     r
   end

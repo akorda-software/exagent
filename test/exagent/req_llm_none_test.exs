@@ -2,6 +2,7 @@ defmodule ExAgent.ReqLLMNoneTest do
   use ExUnit.Case, async: false
   alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, Tool}
   alias ExAgent.Models.ReqLLM, as: Adapter
+  alias ExAgent.Test.MCPHTTPServer
 
   defmodule EmptyOutput do
     use Ecto.Schema
@@ -128,6 +129,22 @@ defmodule ExAgent.ReqLLMNoneTest do
 
     refute_receive {:request, ^peer, _, _}, 0
     refute_receive {:effect, _, _}, 0
+  end
+
+  test "false token budgets reject before the buffered or streaming POST" do
+    {url, peer} = peer([:text, :text])
+    model = model(url)
+    messages = [Message.new_request([%Message.Part.User{content: "hi"}])]
+    settings = %ModelSettings{max_tokens: false}
+    params = %ModelRequestParameters{}
+
+    assert {:error, %ExAgent.RequestError{reason: {:invalid_option, :reasoning_none_max_tokens}}} =
+             Model.request(model, messages, settings, params)
+
+    assert [{:error, %ExAgent.RequestError{reason: {:invalid_option, :stream_max_tokens}}}] =
+             Model.request_stream(model, messages, settings, params) |> Enum.to_list()
+
+    refute_received {:request, ^peer, _, _}
   end
 
   test "none mode binding is normalized, nonsecret, order-independent and sensitive to target/config" do
@@ -266,12 +283,18 @@ defmodule ExAgent.ReqLLMNoneTest do
       refute_receive {:effect, _, _}, 0
       refute_receive {:request, ^peer, _, _}, 0
     end
+  end
 
+  for routing_mode <- [:openai_none, :openai_disabled, :openrouter_none, :openrouter_disabled] do
+    @routing_mode routing_mode
     test "#{routing_mode} first uncertain request binds configuration before any response" do
       {store, config} = continuation()
-      config = %{config | lease_ms: 200}
+      config = %{config | lease_ms: if(@routing_mode == :openai_disabled, do: 500, else: 200)}
       {url, peer} = peer([:block, :text])
-      base = routed_model(model(url), @routing_mode)
+
+      base = routed_model(model(nil), @routing_mode)
+      provider = base.model.provider
+      use_provider_endpoint(provider, url)
       agent = ExAgent.new(model: base)
       {:ok, runner} = Task.start(fn -> ExAgent.run(agent, "go", continuation: config) end)
       assert_receive {:request, ^peer, 0, _}, 5000
@@ -316,14 +339,35 @@ defmodule ExAgent.ReqLLMNoneTest do
         revision: authorized["revision"]
       }
 
-      assert_changed_before_claim(agent, base, reference, config, store, authorized)
+      other_peer = start_supervised!({MCPHTTPServer, owner: self()})
+      other_url = MCPHTTPServer.url(other_peer)
+      assert {:ok, %{"endpoint" => ^url} = binding} = Model.continuation_binding(base)
+      assert {:ok, ^binding} = Model.continuation_binding(%{base | api_key: "rotated"})
+
+      if @routing_mode == :openai_disabled do
+        assert {:ok, nil} = Model.continuation_binding(%{base | tool_profile: nil})
+      end
+
+      for {instance, default} <- [{other_url, url}, {nil, other_url}] do
+        Application.put_env(:req_llm, provider, base_url: default)
+        changed = %{base | base_url: instance}
+
+        assert {:error, %ExAgent.RunError{reason: :continuation_model_binding_changed}} =
+                 ExAgent.resume(%{agent | model: changed}, reference, continuation: config)
+
+        assert {:ok, %{record: ^authorized}} = ExAgent.Continuation.get(store, "conversation")
+        refute_receive :none_codec_load, 0
+        assert MCPHTTPServer.journal(other_peer) == []
+      end
+
+      Application.put_env(:req_llm, provider, base_url: url)
 
       assert {:ok, %{output: "done", request_count: 2, tool_calls: 0}} =
                ExAgent.resume(agent, reference, continuation: config)
 
       assert_receive {:request, ^peer, 1, payload}
 
-      if base.reasoning_mode == :none,
+      if @routing_mode in [:openai_none, :openrouter_none],
         do: assert(payload["reasoning_effort"] == "none"),
         else: refute(Map.has_key?(payload, "reasoning_effort"))
 
@@ -333,6 +377,9 @@ defmodule ExAgent.ReqLLMNoneTest do
   end
 
   defp routed_model(model, :openai_none), do: model
+
+  defp routed_model(model, :openai_disabled),
+    do: %{put_in(model.model.capabilities.reasoning, %{enabled: false}) | reasoning_mode: nil}
 
   defp routed_model(model, mode) do
     model = %{
@@ -404,6 +451,19 @@ defmodule ExAgent.ReqLLMNoneTest do
     }
 
     {store, config}
+  end
+
+  defp use_provider_endpoint(provider, url) do
+    previous = Application.fetch_env(:req_llm, provider)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, config} -> Application.put_env(:req_llm, provider, config)
+        :error -> Application.delete_env(:req_llm, provider)
+      end
+    end)
+
+    Application.put_env(:req_llm, provider, base_url: url)
   end
 
   defp admin(record, op),
@@ -589,7 +649,7 @@ defmodule ExAgent.ReqLLMNoneTest do
     {:ok, {_, port}} = :inet.sockname(listener)
 
     peer =
-      spawn(fn ->
+      spawn_link(fn ->
         Enum.with_index(replies, fn reply, index ->
           {:ok, socket} = :gen_tcp.accept(listener, 8000)
           request = read_request(socket, "")
@@ -614,10 +674,8 @@ defmodule ExAgent.ReqLLMNoneTest do
         :gen_tcp.close(listener)
       end)
 
-    on_exit(fn ->
-      Process.exit(peer, :kill)
-      :gen_tcp.close(listener)
-    end)
+    :ok = :gen_tcp.controlling_process(listener, peer)
+    on_exit(fn -> ExAgent.Test.TestingAuditCore.stop_and_assert_down(peer) end)
 
     {"http://127.0.0.1:#{port}/v1", peer}
   end

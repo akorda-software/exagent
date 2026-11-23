@@ -19,6 +19,10 @@ defmodule ExAgent.Permissions do
     may block on a PubSub round-trip in a LiveView). With no callback, `:ask`
     is treated as `:deny` (fail closed).
 
+  During a run, if the approval callback raises, throws or exits, the run
+  fails with `{:tool_approval_failed, tool_name, cause}` and records the tool
+  as `:not_executed`.
+
   ## Example
 
       perms =
@@ -44,7 +48,9 @@ defmodule ExAgent.Permissions do
 
   @doc """
   Build a permissions set from `rules` (`[{glob_string, action}]`) and a
-  `:default` action. Globs support `*` (any run of chars) and `?` (single char).
+  `:default` action. Globs support `*` (any run of characters) and `?` (one byte).
+  In both allow and deny rules, use the exact tool name when matching a specific
+  multibyte character, for example `read_é`.
 
   Raises `ArgumentError` for unknown options, malformed rules, or actions other
   than `:allow`, `:ask` and `:deny`.

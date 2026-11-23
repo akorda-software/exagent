@@ -6,8 +6,8 @@ defmodule ExAgent.Skills.Restore do
   set (see `ExAgent.Skills`), so it runs after compaction. When an earlier
   capability set a `request_messages` projection that no longer contains a
   loaded skill's `load_skill` result, it inserts those results again as one
-  user-level message, in the same position as a compaction summary: before the
-  first message that is not instructions-only. Without a projection it does
+  user-level message after any leading instructions-only messages.
+  Without a projection it does
   nothing. The canonical history is never changed, and the restored text is not
   counted by a compaction threshold that ran before it.
   """

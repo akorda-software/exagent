@@ -1,8 +1,8 @@
 defmodule ExAgent.OutputValidatorsTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.Judge
-  alias ExAgent.Message.{Part, Request, Response, Transcript}
+  alias ExAgent.{Judge, UsageLimits}
+  alias ExAgent.Message.{Part, Request, Response, Transcript, Usage}
   alias ExAgent.Models.Test
   alias ExAgent.Tool
 
@@ -33,6 +33,39 @@ defmodule ExAgent.OutputValidatorsTest do
       _ -> []
     end)
     |> List.last()
+  end
+
+  test "missing reviewer options identify the key without retaining the configuration" do
+    private_text = "private reviewer configuration"
+    model = %Test{label: private_text}
+
+    for {build, text_key} <- [
+          {&ExAgent.Eval.judge/1, :criteria},
+          {&Judge.output_validator/1, :criteria},
+          {&Judge.approver/1, :policy}
+        ],
+        {missing, opts} <- [
+          {:model, [{text_key, private_text}]},
+          {text_key, [model: model, model_settings: [user: private_text]]}
+        ] do
+      error = assert_raise KeyError, fn -> build.(opts) end
+      assert error.key == missing
+      assert is_nil(error.term)
+      refute Exception.message(error) =~ private_text
+    end
+  end
+
+  test "reviewers require non-blank UTF-8 criteria or policy at construction" do
+    for {build, key} <- [
+          {&Judge.output_validator/1, :criteria},
+          {&ExAgent.Eval.judge/1, :criteria},
+          {&Judge.approver/1, :policy}
+        ],
+        invalid <- [" \t\n", "\u3000", <<"private text", 255>>, "", nil] do
+      assert_raise ArgumentError, "#{key} must be a non-blank UTF-8 string", fn ->
+        build.([{:model, %Test{}}, {key, invalid}])
+      end
+    end
   end
 
   describe "output_validators" do
@@ -217,7 +250,8 @@ defmodule ExAgent.OutputValidatorsTest do
           ]
         }
 
-      check = Judge.output_validator(model: reviewer, criteria: "States the total.")
+      criteria = "  States the total.\n\t"
+      check = Judge.output_validator(model: reviewer, criteria: criteria)
 
       tool =
         Tool.new(
@@ -234,29 +268,44 @@ defmodule ExAgent.OutputValidatorsTest do
       assert feedback =~ "State the total."
 
       assert_receive {:review, first}
-      assert first =~ "Criteria:\nStates the total."
+      assert first =~ "Criteria:\n#{criteria}\n\nConversation"
       assert first =~ "User: add it up"
-      assert first =~ "Tool sum returned: 42"
+      assert first =~ "Tool sum #1 returned: 42"
       assert first =~ "<answer>\nDone.\n</answer>"
     end
 
-    test "a reviewer failure accepts by default or fails when asked to" do
-      broken = %Test{script: ["I am not sure."]}
+    test "the output validator rejects malformed options at construction" do
+      required = [model: %Test{label: "private model data"}, criteria: "private criteria"]
 
-      agent = fn opts ->
+      for {options, message} <- [
+            {[on_eror: :fail], "unknown or duplicate Judge.output_validator options: [:on_eror]"},
+            {[{"on_error", :fail}], "Judge.output_validator options must be a keyword list"},
+            {[on_error: :accept, on_error: :fail],
+             "unknown or duplicate Judge.output_validator options: [:on_error]"}
+          ] do
+        assert_raise ArgumentError, message, fn -> Judge.output_validator(required ++ options) end
+      end
+    end
+
+    test "a reviewer failure accepts by default or fails when asked to" do
+      broken = %Test{script: ["I am not sure.", "Still unsure."]}
+      unavailable = %Test{script: [fn -> raise "reviewer unavailable" end]}
+
+      agent = fn reviewer, opts ->
         ExAgent.new(
           model: %Test{script: ["x"]},
-          output_validators: [Judge.output_validator([model: broken, criteria: "c"] ++ opts)]
+          output_validators: [Judge.output_validator([model: reviewer, criteria: "c"] ++ opts)]
         )
       end
 
-      assert {:ok, %{output: "x"}} = ExAgent.run(agent.([]), "go")
+      assert {:ok, %{output: "x"}} = ExAgent.run(agent.(broken, []), "go")
+      assert {:ok, %{output: "x", request_count: 2}} = ExAgent.run(agent.(unavailable, []), "go")
 
       assert {:error,
               %ExAgent.RunError{
                 reason: {:output_validation_failed, {:judge_failed, :invalid_verdict}}
               }} =
-               ExAgent.run(agent.(on_error: :fail), "go")
+               ExAgent.run(agent.(broken, on_error: :fail), "go")
     end
 
     test "the output reviewer sees a bounded answer; approver options are checked" do
@@ -288,6 +337,38 @@ defmodule ExAgent.OutputValidatorsTest do
       end
     end
 
+    test "the approver rejects ambiguous options and uses a merged escalation override" do
+      defaults = [
+        model: %Test{script: ["ASK"]},
+        policy: "Ask about labels.",
+        escalate: fn _ -> flunk("replaced callback was invoked") end
+      ]
+
+      owner = self()
+
+      overrides = [
+        escalate: fn call ->
+          send(owner, {:asked, call})
+          :deny
+        end
+      ]
+
+      for {options, message} <- [
+            {[escalation: :fixture],
+             "unknown or duplicate Judge.approver options: [:escalation]"},
+            {[{"escalate", :fixture}], "Judge.approver options must be a keyword list"},
+            {overrides, "unknown or duplicate Judge.approver options: [:escalate]"}
+          ] do
+        assert_raise ArgumentError, message, fn -> Judge.approver(defaults ++ options) end
+      end
+
+      approve = Judge.approver(Keyword.merge(defaults, overrides))
+      request = call("read_label", "r", %{})
+      assert approve.(request) == :deny
+      assert_received {:asked, ^request}
+      refute_received {:asked, _}
+    end
+
     test "the approver allows, denies and escalates tool calls" do
       owner = self()
 
@@ -309,7 +390,10 @@ defmodule ExAgent.OutputValidatorsTest do
         Judge.approver(
           model: reviewer,
           policy: "Writes only inside /tmp.",
-          escalate: fn call -> send(owner, {:escalated, call.args}) && :deny end
+          escalate: fn call ->
+            send(owner, {:escalated, call.args})
+            :deny
+          end
         )
 
       assert approve.(call("write", "1", %{"path" => "/tmp/a"})) == :approve
@@ -345,6 +429,104 @@ defmodule ExAgent.OutputValidatorsTest do
                for(%Request{parts: p} <- messages, %Part.ToolReturn{} = r <- p, do: r)
     end
 
+    test "tool approval reviews the entire object at 8192 bytes and denies a larger one" do
+      owner = self()
+      args = %{"text" => String.duplicate("x", 8_192 - byte_size(~s({"text":""})))}
+      larger = Map.update!(args, "text", &(&1 <> "x"))
+      json = Jason.encode!(args)
+      assert byte_size(json) == 8_192
+      assert byte_size(Jason.encode!(larger)) == 8_193
+
+      reviewer = %Test{
+        script: [
+          fn messages, _ ->
+            send(owner, {:reviewed, last_user_text(messages)})
+            "ALLOW"
+          end
+        ]
+      }
+
+      count =
+        Tool.new(
+          name: "count",
+          parameters_json_schema: %{type: "object"},
+          call: fn _ctx, values ->
+            send(owner, {:counted, values})
+            "done"
+          end
+        )
+
+      calls = [call("count", "fits", json), call("count", "larger", larger)]
+      agent = ExAgent.new(model: %Test{script: [{:tool_calls, calls}, "done"]}, tools: [count])
+      approve = Judge.approver(model: reviewer, policy: "Allow counting.")
+      permissions = ExAgent.Permissions.new!(rules: [{"count", :ask}])
+
+      assert {:ok, %{messages: messages}} =
+               ExAgent.run(agent, "count", permissions: permissions, approve: approve)
+
+      assert_receive {:reviewed, prompt}
+      assert prompt =~ "<arguments>\n#{json}\n</arguments>"
+      assert_receive {:counted, ^args}
+      refute_received {:reviewed, _}
+      refute_received {:counted, _}
+
+      assert [{"fits", :succeeded}, {"larger", :denied}] ==
+               for(
+                 %Request{parts: parts} <- messages,
+                 %Part.ToolReturn{} = r <- parts,
+                 do: {r.tool_call_id, r.status}
+               )
+    end
+
+    test "an oversized call is passed intact to the configured decision maker" do
+      owner = self()
+
+      reviewer = %Test{
+        script: [
+          fn _, _ ->
+            send(owner, :reviewed)
+            "DENY"
+          end
+        ]
+      }
+
+      approve =
+        Judge.approver(
+          model: reviewer,
+          policy: "Review.",
+          escalate: fn original ->
+            send(owner, {:escalated, original})
+            :approve
+          end
+        )
+
+      original = call("count", "large", Jason.encode!(%{"text" => String.duplicate("é", 4_096)}))
+      assert approve.(original) == :approve
+      assert_receive {:escalated, ^original}
+      refute_received :reviewed
+    end
+
+    test "invalid arguments cannot receive a model verdict" do
+      owner = self()
+
+      reviewer = %Test{
+        script: [
+          fn _, _ ->
+            send(owner, :reviewed)
+            "ALLOW"
+          end
+        ]
+      }
+
+      approve = Judge.approver(model: reviewer, policy: "Allow counting.")
+
+      for args <- [%{"value" => self()}, "invalid JSON", "[]"] do
+        assert approve.(call("count", "invalid", args)) == :deny
+      end
+
+      refute_received :reviewed
+    end
+
     test "verdicts are parsed leniently but only known labels count" do
       labels = ~w(PASS FAIL)
       assert {:ok, "PASS", ""} = Judge.parse("**PASS**", labels)
@@ -353,6 +535,15 @@ defmodule ExAgent.OutputValidatorsTest do
       assert {:ok, "FAIL", "missing total"} = Judge.parse("Verdict: FAIL — missing total", labels)
       assert {:ok, "FAIL", ""} = Judge.parse("Result: **FAIL**", labels)
 
+      for {reply, word, reason} <- [
+            {"`FAIL`: add the total", "FAIL", "add the total"},
+            {"_FAIL_ — add the total", "FAIL", "add the total"},
+            {"__PASS__", "PASS", ""},
+            {"Verdict: `pass`.", "PASS", ""}
+          ] do
+        assert Judge.parse(reply, labels) == {:ok, word, reason}
+      end
+
       # Regressions: a leading word that merely starts like a label is not a verdict.
       for reply <- [
             "Maybe",
@@ -360,27 +551,66 @@ defmodule ExAgent.OutputValidatorsTest do
             "Pass-fail check: FAIL",
             "pass/fail: FAIL",
             "PASS?\nFAIL: no",
-            "FAILED"
+            "FAILED",
+            "`FAILED`",
+            "FAIL_SAFE",
+            "`PASS`?"
           ] do
         assert {:error, :invalid_verdict} = Judge.parse(reply, labels), reply
       end
 
-      for reply <- ["Allow? No: DENY", "Allow-list does not cover this. DENY", "Allowed"] do
+      for reply <- [
+            "Allow? No: DENY",
+            "Allow-list does not cover this. DENY",
+            "Allowed",
+            "`ALLOW`",
+            "_ASK_"
+          ] do
         assert {:error, :invalid_verdict} = Judge.parse(reply, ~w(ALLOW DENY ASK)), reply
       end
     end
 
-    test "a reply in another format is asked again once" do
+    test "a reviewer FAIL in inline code rejects the answer on the first review" do
+      owner = self()
+
+      reviewer = %Test{
+        script: [
+          fn _, _ ->
+            send(owner, :reviewed_answer)
+            "`FAIL`: include the total"
+          end
+        ]
+      }
+
+      check = Judge.output_validator(model: reviewer, criteria: "Include the total.")
+
+      agent =
+        ExAgent.new(model: %Test{label: "missing"}, output_validators: [check], output_retries: 0)
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:unexpected_model_behavior, {:output_retries_exhausted, _}},
+                partial: partial
+              }} = ExAgent.run(agent, "Give the total.")
+
+      assert [%Part.Retry{content: feedback}] = retries(partial.messages)
+      assert feedback =~ "include the total"
+      assert_received :reviewed_answer
+      refute_received :reviewed_answer
+    end
+
+    test "a format retry continues the reviewer's model and the next verdict starts fresh" do
       reviewer = %Test{
         script: [
           fn messages, _ ->
-            prompt = last_user_text(messages)
-
-            cond do
-              prompt =~ "<answer>\ntotal 3" -> "PASS"
-              prompt =~ "did not follow the format" -> "FAIL: add the total"
-              true -> "The answer looks incomplete."
-            end
+            if last_user_text(messages) =~ "<answer>\ntotal 3",
+              do: "PASS",
+              else: "The answer looks incomplete."
+          end,
+          fn messages, _ ->
+            if last_user_text(messages) =~ "did not follow the format",
+              do: "FAIL: add the total",
+              else: "Missing reminder."
           end
         ]
       }
@@ -388,7 +618,9 @@ defmodule ExAgent.OutputValidatorsTest do
       check = Judge.output_validator(model: reviewer, criteria: "c")
       agent = ExAgent.new(model: %Test{script: ["x", "total 3"]}, output_validators: [check])
 
-      assert {:ok, %{output: "total 3", messages: messages}} = ExAgent.run(agent, "go")
+      assert {:ok, %{output: "total 3", messages: messages, request_count: 5}} =
+               ExAgent.run(agent, "go")
+
       assert [%Part.Retry{content: feedback}] = retries(messages)
       assert feedback =~ "add the total"
     end
@@ -421,6 +653,59 @@ defmodule ExAgent.OutputValidatorsTest do
                {:output_validation_failed, {:judge_failed, :deadline_exceeded}}
              ]
     end
+
+    test "strict accounting can stop the reviewer even when reviewer errors are accepted" do
+      owner = self()
+
+      cost_cases =
+        for {price, reason} <- [
+              {:unknown, :cost_unknown},
+              {{:error, :price_missing}, {:cost_estimation_failed, :price_missing}},
+              {:invalid, :invalid_cost_estimate}
+            ] do
+          estimate = fn
+            %Test{label: "reviewer"}, _usage -> price
+            %Test{}, _usage -> 1
+          end
+
+          {%Usage{input_tokens: 2, output_tokens: 1}, %UsageLimits{max_budget_cents: 9},
+           [estimate_cost: estimate], reason}
+        end
+
+      missing_input =
+        {%Usage{input_tokens: nil, output_tokens: 1}, %UsageLimits{input_tokens_limit: 9}, [],
+         {:accounting_unavailable, "input", :missing}}
+
+      for {usage, limits, opts, reason} <- [missing_input | cost_cases] do
+        reviewer = %Test{
+          label: "reviewer",
+          script: [
+            fn ->
+              send(owner, :reviewed)
+              ExAgent.Message.new_response([%Part.Text{content: "PASS"}], usage: usage)
+            end
+          ]
+        }
+
+        check = Judge.output_validator(model: reviewer, criteria: "c")
+
+        agent =
+          ExAgent.new(
+            model: %Test{label: "draft"},
+            output_validators: [check],
+            usage_limits: limits
+          )
+
+        assert {:error,
+                %ExAgent.RunError{
+                  reason: {:output_validation_failed, {:judge_failed, ^reason}},
+                  partial: %{request_count: 2, status: :failed, output: nil}
+                }} = ExAgent.run(agent, "go", opts)
+
+        assert_received :reviewed
+        refute_received :reviewed
+      end
+    end
   end
 
   describe "Advisor" do
@@ -439,7 +724,7 @@ defmodule ExAgent.OutputValidatorsTest do
       advisor = ExAgent.Tool.Advisor.new(model: advisor_model, max_uses: 1)
 
       script = [
-        {:tool_calls, [call("consult_advisor", "a1", %{"question" => "What should I check?"})]},
+        {:tool_calls, [call("consult_advisor", "a1", %{question: "What should I check?"})]},
         {:tool_calls, [call("consult_advisor", "a2", %{"question" => "And then?"})]},
         "Checked the dates."
       ]
@@ -466,7 +751,16 @@ defmodule ExAgent.OutputValidatorsTest do
 
     test "parallel calls in one response respect max_uses" do
       owner = self()
-      advisor_model = %Test{script: [fn _, _ -> send(owner, :consulted) && "advice" end]}
+
+      advisor_model = %Test{
+        script: [
+          fn _, _ ->
+            send(owner, :consulted)
+            "advice"
+          end
+        ]
+      }
+
       advisor = ExAgent.Tool.Advisor.new(model: advisor_model, max_uses: 1)
       calls = for n <- 1..3, do: call("consult_advisor", "a#{n}", %{"question" => "q#{n}"})
       agent = ExAgent.new(model: %Test{script: [{:tool_calls, calls}, "done"]}, tools: [advisor])
@@ -514,9 +808,53 @@ defmodule ExAgent.OutputValidatorsTest do
     end
 
     test "invalid options are rejected" do
+      model = %Test{label: "private configuration"}
+
+      for {opts, message} <- [
+            {[model: model, max_use: 1], "unknown or duplicate Advisor options: [:max_use]"},
+            {[model: model, max_uses: 3, max_uses: 1],
+             "unknown or duplicate Advisor options: [:max_uses]"},
+            {[{"max_uses", 1}, {:model, model}], "Advisor options must be a keyword list"}
+          ] do
+        assert_raise ArgumentError, message, fn -> Tool.Advisor.new(opts) end
+      end
+
       assert_raise ArgumentError, fn -> ExAgent.Tool.Advisor.new(model: "test", max_uses: 0) end
       assert_raise KeyError, fn -> ExAgent.Tool.Advisor.new([]) end
     end
+  end
+
+  test "a transcript that fits keeps its original entries verbatim" do
+    receipt = String.duplicate("é", 220) <> " EXACT_87 " <> String.duplicate("é", 250)
+
+    messages = [
+      %Request{parts: [%Part.User{content: "Find the total"}]},
+      %Request{
+        parts: [%Part.ToolReturn{tool_name: "read", tool_call_id: "c", content: receipt}]
+      },
+      %Response{parts: [%Part.Text{content: "Done"}]}
+    ]
+
+    expected = "User: Find the total\n\nTool read returned: #{receipt}\n\nAssistant: Done"
+    assert byte_size(expected) == 1009
+
+    for budget <- [1024, byte_size(expected)] do
+      assert Transcript.render(messages, budget) == expected
+    end
+
+    budget = byte_size(expected) - 1
+    shortened = Transcript.render(messages, budget)
+    assert shortened =~ "bytes omitted"
+    assert String.valid?(shortened) and byte_size(shortened) <= budget
+  end
+
+  test "shortening a multibyte assistant entry preserves UTF-8 and uses a neutral notice" do
+    answer = "START " <> String.duplicate("🌍", 2_000) <> " END"
+    text = Transcript.render([%Response{parts: [%Part.Text{content: answer}]}], 1024)
+    assert String.valid?(text) and byte_size(text) <= 1024
+    assert String.starts_with?(text, "Assistant: START") and String.ends_with?(text, "END")
+    assert text =~ ~r/\[\.\.\. \d+ of \d+ bytes omitted \.\.\.\]/
+    refute text =~ "tool result"
   end
 
   test "transcripts keep the current task in a multi-turn conversation" do
@@ -535,6 +873,91 @@ defmodule ExAgent.OutputValidatorsTest do
     assert text =~ "User: CURRENT TASK"
     assert text =~ "Tool b returned"
     assert text =~ "entries omitted"
+  end
+
+  test "a long task leaves room for the receipt used to answer it" do
+    task = "Audit invoice " <> String.duplicate("é", 1_000) <> " END_TASK"
+
+    messages = [
+      %Request{parts: [%Part.User{content: task}]},
+      %Response{parts: [%Part.ToolCall{tool_name: "read", tool_call_id: "c", args: %{}}]},
+      %Request{
+        parts: [
+          %Part.ToolReturn{
+            tool_name: "read",
+            tool_call_id: "c",
+            content: "RECEIPT_REF_721 total 120"
+          }
+        ]
+      },
+      %Response{parts: [%Part.Text{content: "120"}]}
+    ]
+
+    text = Transcript.render(messages, 1_024)
+    assert byte_size(text) <= 1_024 and String.valid?(text)
+
+    assert text =~
+             ~r/^User: Audit invoice .*bytes omitted.*END_TASK.*Assistant called read.*Tool read #1 returned: RECEIPT_REF_721 total 120.*Assistant: 120$/s
+  end
+
+  test "transcript pairs reused opaque IDs within each response without printing them" do
+    id = String.duplicate("raw\n", 2_560)
+    call = %Response{parts: [%Part.ToolCall{tool_name: "read", tool_call_id: id, args: %{}}]}
+
+    result = %Request{
+      parts: [%Part.ToolReturn{tool_name: "read", tool_call_id: id, content: "ok"}]
+    }
+
+    text = Transcript.render([result, call, result, call, result], 256)
+    assert text =~ "Tool read returned: ok"
+    assert text =~ "Assistant called read #1 with {}\n\nTool read #1 returned: ok"
+    assert text =~ "Assistant called read #2 with {}\n\nTool read #2 returned: ok"
+    refute text =~ "raw"
+    assert byte_size(text) <= 256
+  end
+
+  test "a task that fits stays whole when only older activity competes for space" do
+    task = String.duplicate("x", 900)
+
+    messages = [
+      %Response{parts: [%Part.Text{content: String.duplicate("z", 2_000)}]},
+      %Request{parts: [%Part.User{content: task}]}
+    ]
+
+    assert Transcript.render(messages, 1_024) == "[1 entries omitted]\n\nUser: " <> task
+  end
+
+  test "a task before an oversized suffix keeps half the budget and the latest receipt" do
+    receipt = String.duplicate("r", 331)
+
+    messages = [
+      %Request{
+        parts: [
+          %Part.ToolReturn{tool_name: "read", tool_call_id: "c", content: %{"total" => 120}}
+        ]
+      },
+      %Request{parts: [%Part.User{content: String.duplicate("x", 1_000)}]},
+      %Response{parts: [%Part.Text{content: String.duplicate("a", 750)}]},
+      %Response{parts: [call("read", "c", %{})]},
+      %Request{parts: [%Part.ToolReturn{tool_name: "read", tool_call_id: "c", content: receipt}]},
+      %Response{parts: [%Part.Text{content: "120"}]}
+    ]
+
+    expected =
+      Enum.join(
+        [
+          "[1 entries omitted]",
+          "User: " <> String.duplicate("x", 230),
+          "[... 534 of 1006 bytes omitted ...]",
+          String.duplicate("x", 236),
+          "[2 entries omitted]",
+          "Tool read #1 returned: " <> receipt,
+          "Assistant: 120"
+        ],
+        "\n\n"
+      )
+
+    assert Transcript.render(messages, 1_024) == expected
   end
 
   test "transcripts are bounded, keep the task and skip provider replay data" do

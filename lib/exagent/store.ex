@@ -28,9 +28,12 @@ defmodule ExAgent.Store do
   the same data can land in Postgres later without redesign, and refuses to
    persist non-serializable state (pids, closures). JSON does not redact secrets.
 
-   Save replaces one complete snapshot atomically and returns `:ok` only after
-   the backend confirms the write. Error/timeout can mean an unknown write
-   outcome. There must be one logical writer per key; this contract does not
+   The bundled ETS and Postgres adapters validate the serialized candidate
+   with their snapshot reader before replacing the stored revision.
+   Save replaces one complete snapshot atomically. Save and delete return
+   `:ok` only after backend confirmation. After an error or timeout the change
+   may still take effect. Reconcile the stored state before repeating it and
+   keep one logical writer per key throughout recovery. This contract does not
    provide distributed locking or replay of external effects. Adapter IO must
    be bounded: a synchronous blocked adapter also blocks its runtime owner.
 
@@ -62,7 +65,8 @@ defmodule ExAgent.Store do
   @callback list_agent_snapshots(config :: term()) :: [agent_snapshot()]
 
   @doc "Delete an agent snapshot by `agent_id`."
-  @callback delete_agent_snapshot(config :: term(), agent_id :: String.t()) :: :ok
+  @callback delete_agent_snapshot(config :: term(), agent_id :: String.t()) ::
+              :ok | {:error, term()}
 
   @doc "Persist a session snapshot, keyed by `session_id`."
   @callback save_session_snapshot(config :: term(), snapshot :: session_snapshot()) ::
@@ -73,7 +77,8 @@ defmodule ExAgent.Store do
               {:ok, session_snapshot()} | {:error, :not_found | term()}
 
   @doc "Delete a session snapshot by `session_id`."
-  @callback delete_session_snapshot(config :: term(), session_id :: String.t()) :: :ok
+  @callback delete_session_snapshot(config :: term(), session_id :: String.t()) ::
+              :ok | {:error, term()}
 
   @optional_callbacks [
     save_session_snapshot: 2,
@@ -91,6 +96,17 @@ defmodule ExAgent.Store do
               durability: :ephemeral | :durable
             }
   @callback load_record(term(), record_key()) :: {:ok, map()} | {:error, term()}
+
+  @doc """
+  Apply an atomic continuation command. A fresh commit with a receipt returns
+  the record from the same transaction. Both revisions are one greater than
+  the expected revision, or 1 when creating a record from `:absent`.
+  On replay, return the original receipt and the current record, which can
+  have a later revision.
+
+  For `"delete"`, return `{:ok, %{record: nil, receipt: nil, replayed: false}}`
+  only when the transaction deletes the row at the expected revision.
+  """
   @callback transition(term(), record_key(), :absent | pos_integer(), map()) ::
               {:ok, map()} | {:error, term()}
   @callback scan_records(term(), String.t(), map()) :: {:ok, map()} | {:error, term()}
@@ -139,7 +155,12 @@ defmodule ExAgent.Store do
     end
   end
 
-  @doc "Apply a closed data command atomically. A replayed receipt is not a new effect permit."
+  @doc """
+  Apply a closed data command atomically. A replayed receipt is not a new effect permit.
+  A successful delete returns `%{record: nil, receipt: nil, replayed: false}`
+  inside the `:ok` tuple. An inconsistent delete acknowledgment returns
+  `{:error, :invalid_store_return}`.
+  """
   def transition(scope, kind, id, expected, command) do
     with {:ok, {mod, config, key}} <- record_target(scope, kind, id),
          true <- expected == :absent or Record.positive?(expected),
@@ -153,7 +174,10 @@ defmodule ExAgent.Store do
     end
   end
 
-  @doc "Bounded page. Limit bounds physical rows examined, so a page can be empty with a cursor."
+  @doc """
+  Scan a bounded number of physical rows. An empty page can have a next cursor.
+  Pass the complete binary cursor as `:after`. Its size is adapter-defined.
+  """
   def scan_records(%Scope{store: {mod, config}, namespace: namespace} = scope, query \\ %{}) do
     with %{continuation: :atomic} <- capabilities(scope),
          {:ok, {limit, _}} <- ExAgent.Continuation.Storage.scan_query(query),
@@ -188,10 +212,13 @@ defmodule ExAgent.Store do
 
   defp record_target(_, _, _), do: {:error, :unsupported_store_capability}
 
-  defp validate_reply(%{record: nil, receipt: nil, replayed: false}, _, _, %{
+  defp validate_reply(%{record: nil, receipt: nil, replayed: false}, _, expected, %{
          "operation" => "delete"
-       }),
+       })
+       when is_integer(expected),
        do: :ok
+
+  defp validate_reply(_, _, _, %{"operation" => "delete"}), do: {:error, :invalid_store_return}
 
   defp validate_reply(
          %{record: record, receipt: receipt, replayed: replayed},
@@ -200,11 +227,15 @@ defmodule ExAgent.Store do
          command
        )
        when is_boolean(replayed) do
+    committed_revision = if expected == :absent, do: 1, else: expected + 1
+
     with :ok <- Record.validate(record, key),
          {:ok, digest} <- Transition.digest(key, expected, command),
          true <-
            is_map(receipt) and record["receipts"][command["operation_id"]] == receipt and
-             receipt["digest"] == digest and record["record_id"] == command["record_id"] do
+             receipt["digest"] == digest and record["record_id"] == command["record_id"],
+         true <- receipt["revision"] === committed_revision,
+         true <- replayed or record["revision"] === committed_revision do
       :ok
     else
       _ -> {:error, :invalid_store_return}
@@ -276,8 +307,14 @@ defmodule ExAgent.Store do
   def list_agent_snapshots(%Scope{} = scope), do: Scope.list(scope)
 
   def list_agent_snapshots({mod, config}) do
-    mod.list_agent_snapshots(config)
-    |> Enum.reject(&RuntimeIdentity.reserved?(&1.agent_id))
+    snapshots =
+      case mod do
+        ExAgent.Store.ETS -> ExAgent.Store.ETS.list_unscoped_agent_snapshots(config)
+        ExAgent.Store.Postgres -> ExAgent.Store.Postgres.list_unscoped_agent_snapshots(config)
+        _ -> mod.list_agent_snapshots(config)
+      end
+
+    Enum.reject(snapshots, &RuntimeIdentity.reserved?(&1.agent_id))
   end
 
   @doc "Delete an agent snapshot via the resolved tuple."
@@ -286,7 +323,7 @@ defmodule ExAgent.Store do
 
   def delete_agent_snapshot({mod, config}, agent_id) do
     with :ok <- RuntimeIdentity.validate(nil, agent_id),
-         do: mod.delete_agent_snapshot(config, agent_id)
+         do: protect(fn -> mod.delete_agent_snapshot(config, agent_id) end, :save)
   end
 
   @doc "Persist a session snapshot via the resolved tuple."
@@ -317,7 +354,7 @@ defmodule ExAgent.Store do
 
   def delete_session_snapshot({mod, config}, session_id) do
     with :ok <- RuntimeIdentity.validate(nil, session_id),
-         do: mod.delete_session_snapshot(config, session_id)
+         do: protect(fn -> mod.delete_session_snapshot(config, session_id) end, :save)
   end
 
   @doc false

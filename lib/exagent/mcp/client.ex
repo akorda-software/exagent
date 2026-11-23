@@ -5,7 +5,7 @@ defmodule ExAgent.MCP.Client do
 
   For HTTP use `transport: :streamable_http, url: url, finch: MyFinch` and an
   application-owned HTTP1-only pool. See `ExAgent.MCP.StreamableHTTP` for limits
-  and configuration preconditions. HTTP uses MCP2025-06-18; stdio is unchanged.
+  and configuration preconditions. HTTP uses MCP 2025-06-18.
   After a session404, `reconnect/1` explicitly starts a new handshake. No tool
   request is replayed. Direct `call_tool/3` is transport IO, not runtime approval.
   Generated tools use the normal validation and permission boundary. Persisted
@@ -25,7 +25,7 @@ defmodule ExAgent.MCP.Client do
       # 1) start the server + handshake
       {:ok, client} =
         ExAgent.MCP.Client.start_link(
-          command: "npx",
+          command: System.find_executable("npx") || raise("npx not found on PATH"),
           args: ["-y", "@modelcontextprotocol/server-filesystem", "./data"]
         )
 
@@ -68,10 +68,17 @@ defmodule ExAgent.MCP.Client do
   alias ExAgent.MCP.Protocol
   alias ExAgent.MCP.StreamableHTTP, as: HTTP
   alias ExAgent.MCP.StreamableHTTP.Message, as: HTTPMessage
+  import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
   @default_timeout 5_000
   @default_max_pending 128
   @default_max_frame_bytes 8_388_608
+  @stdio_unix_env ~w(HOME LANG LC_ALL LC_CTYPE LOGNAME PATH SHELL TERM TMPDIR USER)c
+  @stdio_windows_env ~w(
+    APPDATA COMSPEC HOMEDRIVE HOMEPATH LOCALAPPDATA PATH PATHEXT PROCESSOR_ARCHITECTURE
+    PROGRAMDATA SYSTEMDRIVE SYSTEMROOT TEMP TMP USERNAME USERPROFILE WINDIR
+  )c
+  @stdio_spawn_errors [:badarg, :eacces, :emfile, :enoent, :enomem, :enotdir, :system_limit]
 
   defstruct transport_ref: nil,
             parent: nil,
@@ -105,11 +112,21 @@ defmodule ExAgent.MCP.Client do
 
   ## Options
 
-    * `:command` — executable to spawn (required for stdio).
+    * `:command` — path to the executable to spawn directly (required for stdio).
+      To look up a command on the host's `PATH`, use `System.find_executable/1`.
     * `:args` — list of args passed to the command (default `[]`).
-    * `:env` — list of `{bin, bin}` env vars (default `[]`).
+    * `:env` — explicit environment for the spawned server (default `[]`).
+      A list of `{name, value}` pairs accepts binaries or charlists.
+      Set the value to `false` to remove a variable. Later pairs win.
+    * `:environment_policy` — `:isolated` (default) retains a small set of
+      OS runtime variables, including `PATH`, plus explicit `:env`.
+      `:inherit` starts with the whole parent environment. This policy applies
+      when the client owns the stdio subprocess.
     * `:timeout` — handshake / per-request timeout in ms (default `5000`).
-      Must be a positive integer; requests return `{:error, :timeout}` on expiry.
+      Accepts integers in `1..4_294_967_295`. Requests return
+      `{:error, :timeout}` on expiry.
+    * `:control_timeout` — Streamable HTTP timeout in ms for control messages and
+      session deletion (default `1000`). Accepts the same range as `:timeout`.
     * `:max_pending` — maximum concurrent pending requests (default `128`).
     * `:max_frame_bytes` — maximum bytes in a newline-delimited incoming frame,
       excluding its newline (default `8388608`, 8 MiB). Also bounds partial frames.
@@ -165,13 +182,19 @@ defmodule ExAgent.MCP.Client do
 
   @doc """
   List the server's tools as `ExAgent.Tool`s. Each tool's `call` forwards a
-  `tools/call` to the server and returns its text result.
+  `tools/call` to the server and returns its text result. A JSON-RPC error
+  returns `{:error, {:jsonrpc_error, code}}` from the generated callback.
 
   Paginated catalogues are followed through `nextCursor`, up to
   32 pages; Streamable HTTP's `:max_tools` bounds the whole catalogue. A
   name repeated across pages, a repeated cursor or too many pages return
   `{:error, :invalid_tools}` or `{:error, :discovery_limit}`, never a truncated
-  catalogue.
+  catalogue. Every page must contain a `tools` list. An empty list can
+  carry a cursor to the next page. If a registered name now resolves to a
+  different ready client, or the HTTP client has reconnected between pages,
+  discovery returns `{:error, :session_invalidated}`. Call `tools/1` again on
+  the ready client to read the catalogue from the first page. Streamable HTTP
+  discovery can also return the session errors described in `call_tool/3`.
   """
   @spec tools(GenServer.server()) :: {:ok, [ExAgent.Tool.t()]} | {:error, term()}
   def tools(client), do: tool_pages(client, nil, [], MapSet.new(), MapSet.new())
@@ -213,11 +236,42 @@ defmodule ExAgent.MCP.Client do
   @doc """
   Call a tool on the server by name. Returns `{:ok, text}` (the concatenated
   content text) or `{:error, reason}`. Used by the generated `ExAgent.Tool`s.
+
+  On Streamable HTTP, `:session_expired` means this request's own HTTP 404
+  was observed. `:session_invalidated` means a separate POST reported expiry
+  and the client abandoned this request without its own reply. The tool may
+  already have executed. Use `reconnect/1` to establish a fresh session.
+  `:http_worker_down` means the local request process stopped before returning
+  its result. The server may already have processed the call.
+
+  A local client PID already dead before the request returns
+  `{:error, :client_not_running}`. If the GenServer call exits without a reply,
+  it returns `{:error, :result_unconfirmed}`. Check the remote effect before
+  repeating an unconfirmed call. A caller linked to the client can still
+  receive an exit signal when the client stops.
+
+  On stdio, `{:send_failed, reason}` can refer to writing the request or to
+  writing a reply to a server ping while the request was pending.
+  A valid stdio JSON-RPC error returns its full error map. Sanitize its
+  diagnostics before logging them. Generated tools keep only the error code.
+  An unreadable matching result returns the format error. A generated tool
+  treats that same result as unconfirmed because the tool may have executed.
   """
   @spec call_tool(GenServer.server(), String.t(), map()) ::
           {:ok, String.t()} | {:error, term()}
   def call_tool(client, name, arguments) do
-    GenServer.call(client, {:call_tool, name, arguments}, :infinity)
+    case call_tool_request(client, name, arguments) do
+      {:error, {:response_unconfirmed, reason}} -> {:error, reason}
+      reply -> reply
+    end
+  end
+
+  defp call_tool_request(client, name, arguments) do
+    if is_pid(client) and node(client) == node() and not Process.alive?(client),
+      do: {:error, :client_not_running},
+      else: GenServer.call(client, {:call_tool, name, arguments}, :infinity)
+  catch
+    :exit, _ -> {:error, :result_unconfirmed}
   end
 
   @doc "Shut down. HTTP makes a bounded DELETE when sessionful; errors still stop the client."
@@ -233,13 +287,20 @@ defmodule ExAgent.MCP.Client do
   @impl true
   def init(opts) do
     with {:ok, binding} <- ExAgent.MCP.Binding.from_options(opts),
-         {:ok, timeout} <- positive_option(opts, :timeout, @default_timeout),
+         {:ok, timeout} <- request_timeout(opts),
          {:ok, max_pending} <- positive_option(opts, :max_pending, @default_max_pending),
          {:ok, max_frame_bytes} <-
            positive_option(opts, :max_frame_bytes, @default_max_frame_bytes) do
       init_transport(opts, timeout, max_pending, max_frame_bytes, binding)
     else
       {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp request_timeout(opts) do
+    case Keyword.get(opts, :timeout, @default_timeout) do
+      ms when is_finite_timeout(ms) and ms > 0 -> {:ok, ms}
+      _ -> {:error, {:invalid_option, :timeout}}
     end
   end
 
@@ -273,30 +334,40 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp init_stdio(opts, timeout, max_pending, max_frame_bytes, binding) do
-    {ref, send_fun} =
-      case Keyword.get(opts, :transport) do
-        {fun, transport_ref} when is_function(fun, 2) ->
-          if is_port(transport_ref), do: Process.flag(:trap_exit, true)
-          {transport_ref, fun}
+    with {:ok, ref, send_fun} <- stdio_transport(opts) do
+      state = %__MODULE__{
+        transport_ref: ref,
+        execution_binding: binding,
+        parent: parent_pid(),
+        send_fun: send_fun,
+        timeout: timeout,
+        max_pending: max_pending,
+        max_frame_bytes: max_frame_bytes
+      }
 
-        nil ->
-          # The owned Port is linked. Trap before opening it so even an early
-          # abnormal Port death reaches the handshake instead of killing Client.
-          Process.flag(:trap_exit, true)
-          port = open_port(opts)
-          {port, fn p, data -> true = Port.command(p, data) end}
-      end
+      initialize_stdio(opts, state)
+    else
+      {:error, reason} -> {:stop, reason}
+    end
+  end
 
-    state = %__MODULE__{
-      transport_ref: ref,
-      execution_binding: binding,
-      parent: parent_pid(),
-      send_fun: send_fun,
-      timeout: timeout,
-      max_pending: max_pending,
-      max_frame_bytes: max_frame_bytes
-    }
+  defp stdio_transport(opts) do
+    case Keyword.get(opts, :transport) do
+      {fun, ref} when is_function(fun, 2) ->
+        if is_port(ref), do: Process.flag(:trap_exit, true)
+        {:ok, ref, fun}
 
+      nil ->
+        # A linked Port can exit as soon as it opens.
+        Process.flag(:trap_exit, true)
+
+        with {:ok, port} <- open_port(opts) do
+          {:ok, port, fn ref, data -> true = Port.command(ref, data) end}
+        end
+    end
+  end
+
+  defp initialize_stdio(opts, state) do
     # Consume initialize synchronously. A known response followed by a broken
     # frame still completes initialize, then leaves Client alive but not ready,
     # just as when those bytes arrive as separate chunks.
@@ -346,22 +417,99 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp open_port(opts) do
-    command = Keyword.fetch!(opts, :command)
-    args = Keyword.get(opts, :args, [])
-    env = Keyword.get(opts, :env, [])
-
-    port_args =
-      [
-        :binary,
-        :use_stdio,
-        :stream,
-        :exit_status,
-        {:args, args},
-        {:env, env}
-      ] ++ if opts[:cd], do: [{:cd, opts[:cd]}], else: []
-
-    Port.open({:spawn_executable, command}, port_args)
+    with {:ok, command} <- port_path(opts, :command),
+         {:ok, cd} <- port_path(opts, :cd),
+         {:ok, args} <- port_list(:args, Keyword.get(opts, :args, []), &port_string/1, []),
+         {:ok, env} <- port_environment(opts) do
+      options = [:binary, :use_stdio, :stream, :exit_status, args: args, env: env]
+      options = if cd, do: [{:cd, cd} | options], else: options
+      spawn_stdio(command, options)
+    end
   end
+
+  defp spawn_stdio(command, options) do
+    {:ok, Port.open({:spawn_executable, command}, options)}
+  catch
+    :error, reason ->
+      reason = if reason in @stdio_spawn_errors, do: reason, else: :spawn_failed
+      {:error, {:stdio_spawn_failed, reason}}
+  end
+
+  defp port_environment(opts) do
+    with {:ok, policy} <- environment_policy(Keyword.get_values(opts, :environment_policy)),
+         {:ok, env} <- explicit_environment(Keyword.get_values(opts, :env)) do
+      {:ok, inherited_environment(policy) ++ env}
+    end
+  end
+
+  defp environment_policy([]), do: {:ok, :isolated}
+  defp environment_policy([policy]) when policy in [:isolated, :inherit], do: {:ok, policy}
+  defp environment_policy(_), do: {:error, {:invalid_option, :environment_policy}}
+
+  defp explicit_environment([]), do: {:ok, []}
+  defp explicit_environment([env]), do: port_list(:env, env, &port_env_pair/1, [])
+  defp explicit_environment(_), do: {:error, {:invalid_option, :env}}
+
+  defp inherited_environment(:inherit), do: []
+
+  defp inherited_environment(:isolated) do
+    {family, _} = :os.type()
+
+    # OTP applies these removals to the environment at spawn, then applies
+    # the caller's explicit overrides in order.
+    for {name, _} <- :os.env(), not stdio_env_allowed?(name, family), do: {name, false}
+  end
+
+  defp stdio_env_allowed?(name, :win32), do: :string.uppercase(name) in @stdio_windows_env
+  defp stdio_env_allowed?(name, _), do: name in @stdio_unix_env
+
+  defp port_env_pair({name, value}) do
+    with [_ | _] = name <- port_string(name),
+         false <- ?= in name,
+         value when is_list(value) or value == false <-
+           if(value == false, do: false, else: port_string(value)) do
+      {name, value}
+    else
+      _ -> :invalid
+    end
+  end
+
+  defp port_env_pair(_), do: :invalid
+
+  defp port_path(opts, key) do
+    case opts[key] do
+      optional when key == :cd and optional in [nil, false] ->
+        {:ok, nil}
+
+      value ->
+        case port_string(value) do
+          [_ | _] = path -> {:ok, path}
+          _ -> {:error, {:invalid_option, key}}
+        end
+    end
+  end
+
+  defp port_list(_key, [], _convert, reversed), do: {:ok, Enum.reverse(reversed)}
+
+  defp port_list(key, [value | rest], convert, reversed) do
+    case convert.(value) do
+      :invalid -> {:error, {:invalid_option, key}}
+      converted -> port_list(key, rest, convert, [converted | reversed])
+    end
+  end
+
+  defp port_list(key, _invalid, _convert, _reversed), do: {:error, {:invalid_option, key}}
+
+  defp port_string(value) when is_binary(value) or is_list(value) do
+    case :unicode.characters_to_list(value) do
+      chars when is_list(chars) -> if 0 in chars, do: :invalid, else: chars
+      _ -> :invalid
+    end
+  rescue
+    ArgumentError -> :invalid
+  end
+
+  defp port_string(_), do: :invalid
 
   @impl true
   def handle_call(:http_initialize, from, %{http: http, ready: false, closing: false} = state)
@@ -391,9 +539,17 @@ defmodule ExAgent.MCP.Client do
     {:stop, :normal, :ok, fail_all(state, :closed)}
   end
 
-  def handle_call({:tools, cursor}, from, %__MODULE__{ready: true} = state) do
-    params = if cursor, do: %{"cursor" => cursor}, else: %{}
-    {:noreply, async_request(state, "tools/list", params, from)}
+  def handle_call({:tools, page}, from, %{ready: true, generation: generation} = state) do
+    case page do
+      nil ->
+        {:noreply, async_request(state, "tools/list", %{}, from)}
+
+      {client, ^generation, cursor} when client == self() and is_binary(cursor) ->
+        {:noreply, async_request(state, "tools/list", %{"cursor" => cursor}, from)}
+
+      _ ->
+        {:reply, {:error, :session_invalidated}, state}
+    end
   end
 
   def handle_call({:call_tool, name, arguments}, from, %{http: http, ready: true} = state)
@@ -444,14 +600,14 @@ defmodule ExAgent.MCP.Client do
         {ref, {:data, chunk}},
         %__MODULE__{http: nil, transport_ref: ref, ready: true} = state
       ) do
-    case receive_frames(state, chunk) do
-      {:ok, lines, state} ->
-        {:noreply, Enum.reduce(lines, state, &handle_line(&2, &1))}
+    {lines, state, frame_error} = receive_frames(state, chunk)
+    {state, send_error} = dispatch_lines(lines, state, state, &finish_pending/3)
 
-      {:error, reason, lines, state} ->
-        state = Enum.reduce(lines, state, &handle_line(&2, &1))
-        close_transport(state)
-        {:noreply, fail_all(state, reason)}
+    if reason = send_error || frame_error do
+      close_transport(state)
+      {:noreply, fail_all(state, {:response_unconfirmed, reason})}
+    else
+      {:noreply, state}
     end
   end
 
@@ -617,20 +773,19 @@ defmodule ExAgent.MCP.Client do
     else
       receive do
         {^ref, {:data, chunk}} ->
-          case receive_frames(state, chunk) do
-            {:ok, lines, state} ->
-              case find_response(lines, id) do
-                {:ok, result} -> {:ok, result, state, nil}
-                {:error, _} = error -> error
-                :none -> await_response(state, id, deadline)
-              end
+          {lines, state, frame_error} = receive_frames(state, chunk)
 
-            {:error, reason, lines, state} ->
-              case find_response(lines, id) do
-                {:ok, result} -> {:ok, result, state, reason}
-                {:error, _} = error -> error
-                :none -> {:error, reason}
-              end
+          # Keep reading the complete lines after initialize in case the peer
+          # sent a ping in the same chunk as its response.
+          case dispatch_lines(lines, state, :none, fn
+                 :none, ^id, reply -> reply
+                 found, _, _ -> found
+               end) do
+            {_, reason} when reason != nil -> {:error, reason}
+            {{:ok, result}, nil} -> {:ok, result, state, frame_error}
+            {{:error, _} = error, nil} -> error
+            {:none, nil} when frame_error != nil -> {:error, frame_error}
+            {:none, nil} -> await_response(state, id, deadline)
           end
 
         {:EXIT, ^ref, reason} when is_port(ref) ->
@@ -656,31 +811,26 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp find_response([], _id), do: :none
+  defp dispatch_lines(lines, state, acc, on_reply, send_error \\ nil)
 
-  defp find_response([line | rest], id) do
-    case Protocol.decode(line) do
-      {:response, ^id, result} -> {:ok, result}
-      {:error_response, ^id, error} -> {:error, error}
-      _ -> find_response(rest, id)
-    end
-  end
+  defp dispatch_lines([], _state, acc, _on_reply, send_error), do: {acc, send_error}
 
-  defp handle_line(state, line) do
+  defp dispatch_lines([line | rest], state, acc, on_reply, send_error) do
     case Protocol.decode(line) do
+      {:ping, id} when is_nil(send_error) ->
+        case send_data(state, Protocol.encode_ping_response(id)) do
+          :ok -> dispatch_lines(rest, state, acc, on_reply, nil)
+          {:error, reason} -> dispatch_lines(rest, state, acc, on_reply, reason)
+        end
+
       {:response, id, result} ->
-        finish_pending(state, id, {:ok, result})
+        dispatch_lines(rest, state, on_reply.(acc, id, {:ok, result}), on_reply, send_error)
 
       {:error_response, id, error} ->
-        finish_pending(state, id, {:error, error})
+        dispatch_lines(rest, state, on_reply.(acc, id, {:error, error}), on_reply, send_error)
 
-      {:notification, _method, _params} ->
-        # Server-initiated notifications are accepted but not acted on (e.g.
-        # tools/list_changed could trigger a refresh; out of scope for now).
-        state
-
-      :ignore ->
-        state
+      _ ->
+        dispatch_lines(rest, state, acc, on_reply, send_error)
     end
   end
 
@@ -716,45 +866,84 @@ defmodule ExAgent.MCP.Client do
   defp map_reply(method, reply, state) do
     case method do
       "tools/list" -> map_tools_reply(reply, state)
-      "tools/call" -> tools_call_reply(reply)
+      "tools/call" -> reply |> tools_call_reply() |> unconfirmed_result(state)
       _ -> reply
     end
   rescue
     error -> {:error, {:invalid_response, error}}
   end
 
-  defp map_tools_reply({:ok, %{"tools" => _} = result}, state) do
+  defp map_tools_reply({:ok, %{"tools" => tools} = result}, state) when is_list(tools) do
     case result["nextCursor"] do
       next when is_nil(next) or is_binary(next) ->
         # The caller bounds the whole catalogue across pages.
-        {:ok, map_tools(result, state), next, state.http && state.http.max_tools}
+        page = if is_binary(next), do: {self(), state.generation, next}
+        {:ok, map_tools(tools, state), page, state.http && state.http.max_tools}
 
       _ ->
         {:error, :invalid_tools}
     end
   end
 
-  defp map_tools_reply({:ok, _}, _state), do: {:ok, [], nil, nil}
+  defp map_tools_reply({:ok, _}, _state), do: {:error, :invalid_tools}
+
+  defp map_tools_reply({:error, {:response_unconfirmed, reason}}, _state),
+    do: {:error, reason}
+
   defp map_tools_reply({:error, _} = e, _state), do: e
 
   defp tools_call_reply({:ok, result}), do: Protocol.result_to_text(result)
   defp tools_call_reply({:error, _} = e), do: e
 
-  defp map_tools(%{"tools" => tools}, state) when is_list(tools) do
+  defp unconfirmed_result({:error, reason}, %{http: nil})
+       when reason in [:invalid_jsonrpc, :duplicate_json_key],
+       do: {:error, {:response_unconfirmed, reason}}
+
+  defp unconfirmed_result({:error, reason}, _state)
+       when reason in [:invalid_tool_result, :unsupported_tool_content],
+       do: {:error, {:response_unconfirmed, reason}}
+
+  defp unconfirmed_result(reply, _state), do: reply
+
+  defp map_tools(tools, state) do
     client = self()
 
     Enum.map(tools, fn spec ->
       Protocol.to_tool(
         spec,
-        fn name, args ->
-          __MODULE__.call_tool(client, name, args)
-        end,
+        &call_discovered_tool(client, &1, &2),
         state.execution_binding
       )
     end)
   end
 
-  defp map_tools(_, _state), do: []
+  defp call_discovered_tool(client, name, args) do
+    case call_tool_request(client, name, args) do
+      {:error, {:response_unconfirmed, reason}} ->
+        {:unknown, reason}
+
+      {:error, reason}
+      when reason in [
+             :timeout,
+             :eof,
+             :closed,
+             :session_invalidated,
+             :http_worker_down,
+             :result_unconfirmed
+           ] ->
+        {:unknown, reason}
+
+      {:error, {kind, _} = reason} when kind in [:server_exited, :port_exited, :client_stopped] ->
+        {:unknown, reason}
+
+      {:error, %{"code" => code, "message" => message}}
+      when is_integer(code) and is_binary(message) ->
+        {:error, {:jsonrpc_error, code}}
+
+      reply ->
+        reply
+    end
+  end
 
   defp fail_all(state, reason) do
     Enum.reduce(Map.keys(state.pending), %{state | ready: false, buffer: ""}, fn id, state ->
@@ -805,8 +994,9 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp http_result(state, id, {:error, :session_expired}),
-    do: state |> finish_pending(id, {:error, :session_expired}) |> invalidate_session()
+  defp http_result(state, id, {:error, reason} = error)
+       when reason in [:session_expired, :session_invalidated],
+       do: state |> finish_pending(id, error) |> invalidate_session()
 
   defp http_result(state, id, {:error, _} = error), do: finish_pending(state, id, error)
 
@@ -820,7 +1010,7 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp invalidate_session(state) do
-    state = state |> fail_all(:session_expired) |> stop_controls()
+    state = state |> fail_all(:session_invalidated) |> stop_controls()
     %{state | session: nil, generation: state.generation + 1}
   end
 
@@ -868,11 +1058,11 @@ defmodule ExAgent.MCP.Client do
     chunk = IO.iodata_to_binary(chunk)
 
     case split_lines(state.buffer, chunk, state.max_frame_bytes, []) do
-      {:ok, lines, buffer} -> {:ok, lines, %{state | buffer: buffer}}
-      {:error, reason, lines} -> {:error, reason, lines, %{state | buffer: ""}}
+      {:ok, lines, buffer} -> {lines, %{state | buffer: buffer}, nil}
+      {:error, reason, lines} -> {lines, %{state | buffer: ""}, reason}
     end
   rescue
-    ArgumentError -> {:error, :invalid_transport_data, [], %{state | buffer: ""}}
+    ArgumentError -> {[], %{state | buffer: ""}, :invalid_transport_data}
   end
 
   defp split_lines(buffer, chunk, limit, lines) do

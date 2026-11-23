@@ -10,16 +10,16 @@
 [Integrate with a coding agent](guides/agents.md)
 {: .exagent-actions}
 
-> #### Using ExAgent 2.2 {: .info}
+> #### Package version {: .info}
 >
-> These pages describe **ExAgent 2.3.0**; published 1.x packages have older
+> These pages describe **ExAgent 3.0.0**; published 1.x packages have older
 > contracts. Check [supported features and limits](guides/support.md), use the dependency in
 > [Getting started](guides/getting-started.md), or read
 > [Migration](guides/migration.md) when upgrading an existing application.
 
 ## A small, working beginning
 
-Run this inside an application that depends on ExAgent2.0. No credentials or
+Run this inside an application that depends on ExAgent. No credentials or
 network are needed:
 
 ```elixir

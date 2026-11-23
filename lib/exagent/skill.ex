@@ -14,8 +14,9 @@ defmodule ExAgent.Skill do
 
   Fields:
 
-    * `:name` — 1–64 characters: lowercase ASCII letters, digits and single
-      hyphens, not starting or ending with a hyphen. Unique per agent.
+    * `:name` — 1–64 Unicode code points after NFKC normalization. Names use
+      letters and numbers separated by optional single hyphens. Letters with
+      case must be lowercase. The normalized name is unique per agent.
     * `:description` — non-empty, at most 1024 characters. Say what the skill
       does **and when to use it**; the model decides from this text alone.
     * `:content` — the instructions. When `nil`, they are read from
@@ -48,7 +49,8 @@ defmodule ExAgent.Skill do
           frontmatter: %{String.t() => term()}
         }
 
-  @name ~r/^[a-z0-9]+(?:-[a-z0-9]+)*$/
+  @name ~r/\A[\p{L}\p{N}]+(?:-[\p{L}\p{N}]+)*\z/u
+  @max_name_length 64
   @file_name "SKILL.md"
 
   @doc """
@@ -66,8 +68,8 @@ defmodule ExAgent.Skill do
   def new(opts) when is_list(opts) do
     skill = struct!(__MODULE__, opts)
 
-    case validate(skill) do
-      :ok -> skill
+    case build(skill) do
+      {:ok, skill} -> skill
       {:error, reason} -> raise ArgumentError, "invalid skill: #{inspect(reason)}"
     end
   end
@@ -90,7 +92,7 @@ defmodule ExAgent.Skill do
         frontmatter: frontmatter
       }
 
-      with :ok <- validate(skill), do: {:ok, skill}
+      build(skill)
     end
   end
 
@@ -134,8 +136,7 @@ defmodule ExAgent.Skill do
   @spec validate(t()) :: :ok | {:error, term()}
   def validate(%__MODULE__{} = skill) do
     cond do
-      not is_binary(skill.name) or byte_size(skill.name) > 64 or
-          not Regex.match?(@name, skill.name) ->
+      not valid_name?(skill.name) ->
         {:error, {:invalid_name, skill.name}}
 
       not is_binary(skill.description) or not String.valid?(skill.description) or
@@ -145,8 +146,7 @@ defmodule ExAgent.Skill do
       String.length(skill.description) > 1024 ->
         {:error, :description_too_long}
 
-      not (is_binary(skill.content) and String.valid?(skill.content)) and
-          not is_binary(skill.path) ->
+      not valid_content?(skill.content, skill.path) ->
         {:error, :missing_content}
 
       not is_list(skill.tools) or
@@ -157,4 +157,26 @@ defmodule ExAgent.Skill do
         :ok
     end
   end
+
+  defp build(skill) do
+    name = skill.name
+
+    if is_binary(name) and String.valid?(name) do
+      skill = %{skill | name: String.normalize(name, :nfkc)}
+      with :ok <- validate(skill), do: {:ok, skill}
+    else
+      {:error, {:invalid_name, name}}
+    end
+  end
+
+  defp valid_name?(name) when is_binary(name) and byte_size(name) <= 4 * @max_name_length do
+    String.valid?(name) and Regex.match?(@name, name) and
+      length(String.to_charlist(name)) <= @max_name_length and String.downcase(name) == name and
+      String.normalize(name, :nfkc) == name
+  end
+
+  defp valid_name?(_), do: false
+
+  defp valid_content?(nil, path), do: is_binary(path)
+  defp valid_content?(content, _path), do: is_binary(content) and String.valid?(content)
 end

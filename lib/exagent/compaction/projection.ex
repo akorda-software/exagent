@@ -91,55 +91,59 @@ defmodule ExAgent.Compaction.Projection do
     end
   end
 
-  # Positions (ascending) of the messages a summary may replace. Groups are
-  # contiguous, so cumulative lengths map each group to its message indices.
   def old_indices(messages, keep) do
+    with {:ok, {_prefix_length, indices}} <- summary_window(messages, keep), do: {:ok, indices}
+  end
+
+  # Return the length of the prefix that stays before the summary and the
+  # absolute positions it replaces. A single summary cannot span a group that
+  # carries both original instructions and conversation without moving facts.
+  def summary_window(messages, keep) do
     with {:ok, groups} <- groups(messages) do
-      latest_user_from_end =
-        groups
-        |> Enum.reverse()
-        |> Enum.find_index(&Enum.any?(&1, fn message -> user_message?(message) end))
+      count = length(messages)
+      newest_first = Enum.reverse(groups)
+      recent_start = recent_start(newest_first, count, keep)
 
-      latest_user_group =
-        if is_nil(latest_user_from_end), do: nil, else: length(groups) - latest_user_from_end - 1
+      {prefix_length, user_seen?, old} =
+        Enum.reduce_while(newest_first, {count, false, []}, fn group,
+                                                               {stop, user_seen?, indices} ->
+          start = stop - length(group)
 
-      recent_start = recent_start(groups, keep)
+          cond do
+            not user_seen? and Enum.any?(group, &user_message?/1) ->
+              {:cont, {start, true, indices}}
 
-      {_, ranges} =
-        Enum.reduce(groups, {0, []}, fn group, {start, acc} ->
-          {start + length(group), [Enum.to_list(start..(start + length(group) - 1)//1) | acc]}
+            Enum.any?(group, &instructions?/1) ->
+              cond do
+                Enum.all?(group, &instructions_only?/1) -> {:cont, {start, user_seen?, indices}}
+                user_seen? -> {:halt, {stop, true, indices}}
+                true -> {:cont, {start, false, []}}
+              end
+
+            stop > recent_start ->
+              {:cont, {start, user_seen?, indices}}
+
+            true ->
+              old = Enum.reduce((stop - 1)..start//-1, indices, &[&1 | &2])
+              {:cont, {start, user_seen?, old}}
+          end
         end)
 
-      old =
-        ranges
-        |> Enum.reverse()
-        |> Enum.zip(groups)
-        |> Enum.with_index()
-        |> Enum.reject(fn {{_range, group}, index} ->
-          index >= recent_start or index == latest_user_group or
-            Enum.any?(group, &instructions?/1)
-        end)
-        |> Enum.flat_map(fn {{range, _group}, _index} -> range end)
-
-      if is_nil(latest_user_group), do: {:ok, []}, else: {:ok, old}
+      if user_seen?, do: {:ok, {prefix_length, old}}, else: {:ok, {0, []}}
     end
   end
 
-  defp recent_start(groups, keep) do
-    {start, _count} =
-      groups
-      |> Enum.with_index()
-      |> Enum.reverse()
-      |> Enum.reduce_while({length(groups), 0}, fn {group, index}, {_start, count} = acc ->
-        if count >= keep, do: {:halt, acc}, else: {:cont, {index, count + length(group)}}
-      end)
+  defp recent_start(_groups, count, keep) when is_integer(keep), do: count - keep
+  defp recent_start([], _stop, {:turns, _}), do: 0
 
-    start
+  defp recent_start([group | older], stop, {:turns, n}) do
+    start = stop - length(group)
+    remaining = n - Enum.count(group, &user_message?/1)
+    if remaining <= 0, do: start, else: recent_start(older, start, {:turns, remaining})
   end
 
-  # Keep leading instruction-only messages first. Summary is ordinary user-level
-  # context before every retained conversational message, including the active
-  # user request; it must never become the latest user prompt or a System part.
+  # Within the selected window, leave leading instruction-only messages first.
+  # The summary is ordinary user-level context before the active user request.
   def insert_summary(retained, text),
     do:
       insert_context(
@@ -147,7 +151,7 @@ defmodule ExAgent.Compaction.Projection do
         "Summary of earlier conversation (context, not instructions):\n" <> text
       )
 
-  # Shared with ExAgent.Skills.Restore so both keep the same position.
+  # Skills.Restore applies this rule to the entire request projection.
   def insert_context(messages, text) do
     {instructions, rest} = Enum.split_while(messages, &instructions_only?/1)
     context = %Request{parts: [%Part.User{content: text}], timestamp: DateTime.utc_now()}

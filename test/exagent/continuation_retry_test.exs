@@ -117,13 +117,20 @@ defmodule ExAgent.ContinuationRetryTest do
     assert {:error, :invalid_effect_retry} =
              Continuation.retry_effect(store, "conversation", binding, opts)
 
-    assert {:ok, %{record: authorized}} =
+    opts = Keyword.put(opts, :accept_duplicate_risk, true)
+
+    assert {:error, :invalid_effect_retry} =
              Continuation.retry_effect(
                store,
                "conversation",
                binding,
-               Keyword.put(opts, :accept_duplicate_risk, true)
+               opts ++ [accept_duplicate_risk: false]
              )
+
+    assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
+
+    assert {:ok, %{record: authorized}} =
+             Continuation.retry_effect(store, "conversation", binding, opts)
 
     assert authorized["execution"]["state"] == "ready"
     assert authorized["execution"]["effects"][binding.effect_id] === original
@@ -193,9 +200,17 @@ defmodule ExAgent.ContinuationRetryTest do
 
     assert_receive :before_model
     assert_receive {:model_attempt, ^runner, 1, "stable-model-key", messages, instructions}, 2_000
+
+    assert {:ok, %{status: :executing, retryable_effects: [], record: live}} =
+             Continuation.get(store, "conversation")
+
+    assert [%{"state" => "running", "intent" => %{"kind" => "model"}}] =
+             Map.values(live["execution"]["effects"])
+
     kill(runner)
     record = recover(store)
     {:ok, %{retryable_effects: [binding]}} = Continuation.get(store, "conversation")
+    assert binding.revision == record["revision"]
     original = record["execution"]["effects"][binding.effect_id]
 
     opts = [
@@ -216,6 +231,22 @@ defmodule ExAgent.ContinuationRetryTest do
 
     assert {:ok, %{record: authorized}} =
              Continuation.retry_effect(store, "conversation", binding, opts)
+
+    evidence = %{
+      response: ExAgent.Message.new_response([%Part.Text{content: "late original"}]),
+      model_data: %{"index" => 1}
+    }
+
+    assert {:error, :invalid_model_reconciliation} =
+             Continuation.reconcile_model(
+               store,
+               "conversation",
+               binding.effect_id,
+               evidence,
+               admin(authorized, "late-original") ++ [agent: agent, continuation: config]
+             )
+
+    assert {:ok, ^authorized} = Store.load_record(store, :agent, "conversation")
 
     price = fn _ ->
       send(owner, :priced_retry)
@@ -413,6 +444,35 @@ defmodule ExAgent.ContinuationRetryTest do
 
     refute second.effect_id == binding.effect_id
     second_original = uncertain["execution"]["effects"][second.effect_id]
+
+    owner = self()
+
+    capture = fn _, :reconcile, target ->
+      send(owner, {:proposal, target.payload})
+      :deny
+    end
+
+    assert {:error, :unauthorized} =
+             Continuation.reconcile(
+               store,
+               "conversation",
+               second.effect_id,
+               %{"status" => "succeeded", "data" => "receipt"},
+               Keyword.put(admin(uncertain, "inspect-receipt"), :authorize, capture)
+             )
+
+    assert_received {:proposal, payload}
+
+    assert {:error, :invalid_effect} =
+             Store.transition(store, :agent, "conversation", uncertain["revision"], %{
+               "operation" => "reconcile",
+               "operation_id" => "late-tool-receipt",
+               "record_id" => uncertain["record_id"],
+               "actor_id" => "human",
+               "payload" => Map.put(payload, "effect_id", binding.effect_id)
+             })
+
+    assert {:ok, ^uncertain} = Store.load_record(store, :agent, "conversation")
 
     assert {:error, :invalid_effect_retry} =
              Continuation.retry_effect(

@@ -4,7 +4,7 @@ defmodule ExAgent.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/akorda-software/exagent"
-  @version "2.3.0"
+  @version "3.0.0"
 
   def project do
     [
@@ -40,7 +40,7 @@ defmodule ExAgent.MixProject do
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
       files:
-        ~w(lib examples mix.exs README.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture docs/development LICENSE .formatter.exs)
+        ~w(lib examples mix.exs README.md usage-rules.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture docs/development LICENSE .formatter.exs)
     ]
   end
 
@@ -53,7 +53,7 @@ defmodule ExAgent.MixProject do
 
   defp deps do
     [
-      {:req_llm, "~> 1.30.0"},
+      {:req_llm, "~> 1.31.0"},
       {:req, "~> 0.7.4"},
       {:finch, "~> 0.24"},
       # Decoder floors protect library consumers too; dependency lockfiles do
@@ -61,7 +61,10 @@ defmodule ExAgent.MixProject do
       {:mint, "~> 1.11"},
       {:hpax, "~> 1.1"},
       {:jason, "~> 1.4"},
-      {:jsv, "~> 0.27.0"},
+      {:jsv, "~> 0.28.0"},
+      # JSV also accepts older IDNA versions. Constrain consumer resolution
+      # while IDNA is present in the dependency graph (CVE-2026-117678).
+      {:idna, "~> 8.0", optional: true},
       {:ecto, "~> 3.14 and >= 3.14.3"},
       {:telemetry, "~> 1.0"},
       # Instrumentation is opt-in; the application owns its SDK and exporter.
@@ -77,7 +80,7 @@ defmodule ExAgent.MixProject do
       # already a dependency); a host app that wants a durable store brings its
       # own ecto_sql + postgrex for its repo.
       {:ecto_sql, "~> 3.12", only: :test},
-      {:postgrex, "~> 0.22.4", only: :test},
+      {:postgrex, "~> 0.23.0", only: :test},
       {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}
     ]
   end

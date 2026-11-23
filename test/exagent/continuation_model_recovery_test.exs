@@ -5,13 +5,16 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
 
   defmodule JournalModel do
     @behaviour ExAgent.Model
-    defstruct [:owner, :label, :binding, mode: :block, index: 0]
+    defstruct [:owner, :label, :binding, :validation_observer, mode: :block, index: 0]
     def model_name(_), do: "recovery-fixture"
     def system(_), do: "synthetic"
     def profile(_), do: %ExAgent.ModelProfile{supports_tools: false}
     def continuation_binding(model), do: {:ok, model.binding}
 
-    def validate_resume(_, messages, _, _) do
+    def validate_resume(model, messages, _, _) do
+      if model.validation_observer,
+        do: send(model.validation_observer, {:recovery_validation, :validate_resume})
+
       if match?(%Response{}, List.last(messages)) and
            Response.text(List.last(messages)) == "invalid-profile",
          do: {:error, :fixture_profile_rejected},
@@ -103,6 +106,18 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
 
     opts = admin(record, "binding-reconcile") ++ [agent: agent, continuation: config]
 
+    assert {:error, :invalid_model_reconciliation} =
+             Continuation.reconcile_model(
+               store,
+               "conversation",
+               effect_id,
+               evidence,
+               opts ++ [continuation: :invalid_override]
+             )
+
+    refute_received :binding_codec_load
+    assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
+
     bad_codec =
       put_in(config, [:model_codec, :load], fn _, _ -> {:ok, %{original | binding: nil}} end)
 
@@ -114,6 +129,25 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
                evidence,
                Keyword.put(opts, :continuation, bad_codec)
              )
+
+    failed_dump = put_in(config, [:model_codec, :dump], fn _ -> throw(:codec_failed) end)
+    failed_load = put_in(config, [:model_codec, :load], fn _, _ -> exit(:codec_failed) end)
+
+    for {failed, reason} <- [
+          {failed_dump, :model_state_not_persistable},
+          {failed_load, :model_state_not_restorable}
+        ] do
+      assert {:error, ^reason} =
+               Continuation.reconcile_model(
+                 store,
+                 "conversation",
+                 effect_id,
+                 evidence,
+                 Keyword.put(opts, :continuation, failed)
+               )
+    end
+
+    assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
 
     assert {:ok, %{record: reconciled}} =
              Continuation.reconcile_model(store, "conversation", effect_id, evidence, opts)
@@ -162,6 +196,107 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
     assert record["execution"]["progress"]["runtime"]["frame_version"] == 3
   end
 
+  test "model evidence preserves tool call identity and argument portability", %{store: store} do
+    alias ExAgent.{Message, Models.Test, Tool}
+    alias ExAgent.Continuation.{Outcome, Record}
+
+    owner = self()
+    call = %Part.ToolCall{tool_name: "write", tool_call_id: "注文-7", args: %{value: 1}}
+    response = Message.new_response([call], usage: %Usage{input_tokens: 2, output_tokens: 3})
+
+    first = fn ->
+      send(owner, :model_request)
+      %{response | parts: [%{call | tool_call_id: ""}]}
+    end
+
+    model = %Test{script: [first, "done"]}
+
+    tool =
+      Tool.new(
+        name: "write",
+        call: fn _, _ ->
+          send(owner, :receipt)
+          "saved"
+        end
+      )
+
+    agent = ExAgent.new(model: model, tools: [tool])
+    config = config(store)
+
+    assert {:error, %ExAgent.RunError{reason: :invalid_tool_call_id}} =
+             ExAgent.run(agent, "input", continuation: config)
+
+    assert_received :model_request
+    record = recover(store)
+    [effect_id] = Map.keys(record["execution"]["effects"])
+    opts = admin(record, "reconcile-tool-response") ++ [agent: agent, continuation: config]
+    evidence = %{response: response, model_data: %{"index" => 1}}
+
+    for ids <- [[nil], ["duplicate", "duplicate"], [String.duplicate("a", 513)], [:atom]] do
+      parts = Enum.map(ids, &%{call | tool_call_id: &1})
+      invalid = %{evidence | response: %{response | parts: parts}}
+
+      assert {:error, :invalid_model_reconciliation} =
+               Continuation.reconcile_model(store, config.id, effect_id, invalid, opts)
+
+      assert {:ok, %{status: :uncertain, record: ^record}} = Continuation.get(store, config.id)
+    end
+
+    for args <- [
+          %{"value" => 1, :value => 2},
+          %{"value" => :private},
+          Jason.Fragment.new(~s({"value":1})),
+          :"{\"value\":1}"
+        ] do
+      invalid = %{evidence | response: %{response | parts: [%{call | args: args}]}}
+
+      assert {:error, :invalid_model_reconciliation} =
+               Continuation.reconcile_model(store, config.id, effect_id, invalid, opts)
+
+      assert {:ok, %{status: :uncertain, record: ^record}} = Continuation.get(store, config.id)
+      refute_received :receipt
+    end
+
+    assert {:ok, %{record: ready}} =
+             Continuation.reconcile_model(store, config.id, effect_id, evidence, opts)
+
+    reference = %{id: config.id, record_id: ready["record_id"], revision: ready["revision"]}
+
+    # Restore the shape an older reconciliation could commit, with an attested
+    # response containing two calls carrying the same ID.
+    {:ok, messages} = Message.from_json(ready["snapshot"]["message_history"])
+    assert [%Part.ToolCall{args: %{"value" => 1}}] = Response.tool_calls(List.last(messages))
+    duplicate = %{List.last(messages) | parts: [call, call]}
+    history = List.replace_at(messages, -1, duplicate)
+    {:ok, hash} = duplicate |> then(&Message.to_json([&1])) |> Outcome.hash()
+
+    legacy =
+      ready
+      |> put_in(["snapshot", "message_history"], Message.to_json(history))
+      |> put_in(
+        ["execution", "effects", effect_id, "outcome", "data", "response_hash"],
+        hash
+      )
+
+    {:ok, key} = Record.key({store.namespace, :agent, config.id})
+    :ets.insert(__MODULE__, {key, Jason.encode!(legacy)})
+
+    assert {:error, %ExAgent.RunError{reason: :duplicate_tool_call_id}} =
+             ExAgent.resume(agent, reference, continuation: config)
+
+    assert {:ok, %{status: :ready, record: ^legacy}} = Continuation.get(store, config.id)
+    refute_received :receipt
+
+    :ets.insert(__MODULE__, {key, Jason.encode!(ready)})
+
+    assert {:ok, %{output: "done", request_count: 2, tool_calls: 1}} =
+             ExAgent.resume(agent, reference, continuation: config)
+
+    assert_received :receipt
+    refute_received :model_request
+    refute_received :receipt
+  end
+
   test "uncertain Model response/state reconcile validates host binding without repeating Model or hook",
        %{store: store} do
     agent =
@@ -180,14 +315,59 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
     evidence = %{response: effective, model_data: %{"index" => 1}}
     opts = admin(record, "reconcile-model") ++ [agent: agent, continuation: config]
 
+    invalid_profile = %{
+      evidence
+      | response: %{effective | parts: [%Part.Text{content: "invalid-profile"}]}
+    }
+
+    owner = self()
+    codec = config.model_codec
+
+    observed_codec = %{
+      load: fn model, data ->
+        send(owner, {:recovery_validation, :load_codec})
+        codec.load.(model, data)
+      end,
+      dump: fn model ->
+        send(owner, {:recovery_validation, :dump_codec})
+        codec.dump.(model)
+      end
+    }
+
+    observed =
+      Keyword.merge(opts,
+        continuation: %{config | model_codec: observed_codec},
+        agent: put_in(agent.model.validation_observer, owner)
+      )
+
+    authorize = fn decision ->
+      fn :host, :reconcile_model, %{record: ^record, payload: payload} ->
+        send(owner, {:recovery_validation, {:authorize, payload}})
+        decision
+      end
+    end
+
+    denied = Keyword.put(observed, :authorize, authorize.(:deny))
+
+    for proposal <- [evidence, invalid_profile] do
+      assert {:error, :unauthorized} =
+               Continuation.reconcile_model(store, config.id, effect_id, proposal, denied)
+
+      assert_received {:recovery_validation, {:authorize, %{"effect_id" => ^effect_id}}}
+      refute_received {:recovery_validation, _}
+      assert {:ok, ^record} = Store.load_record(store, :agent, config.id)
+    end
+
+    assert {:error, :fixture_profile_rejected} =
+             Continuation.reconcile_model(store, config.id, effect_id, invalid_profile, opts)
+
+    assert {:ok, ^record} = Store.load_record(store, :agent, config.id)
+
     invalid = [
-      {evidence, Keyword.put(opts, :authorize, fn _, _, _ -> :deny end)},
       {evidence, Keyword.put(opts, :revision, record["revision"] - 1)},
       {evidence,
        Keyword.put(opts, :continuation, put_in(config, [:definition, "version"], "changed"))},
       {%{evidence | model_data: %{"index" => 1, "discarded" => true}}, opts},
-      {%{evidence | response: %{effective | parts: [%Part.Text{content: "invalid-profile"}]}},
-       opts},
       {Map.put(evidence, :accounting, %{
          "unknown-node" => Usage.to_map(%Usage{input_tokens: 2, output_tokens: 3})
        }), opts}
@@ -203,8 +383,22 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       refute_receive :after_model
     end
 
-    assert {:ok, %{record: reconciled}} =
-             Continuation.reconcile_model(store, "conversation", effect_id, evidence, opts)
+    allowed = Keyword.put(observed, :authorize, authorize.({:ok, "operator"}))
+
+    assert {:ok, %{record: reconciled, replayed: false}} =
+             Continuation.reconcile_model(store, config.id, effect_id, evidence, allowed)
+
+    assert_received {:recovery_validation, phase}
+    assert {:authorize, %{"effect_id" => ^effect_id} = payload} = phase
+    assert Enum.sort(Map.keys(payload)) == ~w(effect_id outcome progress snapshot)
+
+    for expected <- [:load_codec, :dump_codec, :validate_resume] do
+      assert_received {:recovery_validation, phase}
+      assert phase == expected
+    end
+
+    refute_received {:recovery_validation, _}
+    assert reconciled["revision"] == record["revision"] + 1
 
     assert reconciled["execution"]["state"] == "ready"
 

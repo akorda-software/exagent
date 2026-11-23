@@ -423,7 +423,7 @@ defmodule ExAgent.ReqLLMModelTest do
     refute Map.has_key?(next, "previous_response_id")
   end
 
-  test "stock Google signature loss is characterized and adapter tools fail closed before IO" do
+  test "stock Google preserves the signature and unqualified adapter tools reject before IO" do
     body = %{
       "candidates" => [
         %{
@@ -447,8 +447,7 @@ defmodule ExAgent.ReqLLMModelTest do
     }
 
     model = model([{200, body}], model: spec(:google))
-    # Removal criterion for the temporary guard: a public upstream path must
-    # retain the supplied signature. This characterizes stock, not desired API.
+
     assert {:ok, response} =
              ReqLLM.generate_text(model.model, "synthetic",
                api_key: model.api_key,
@@ -459,7 +458,7 @@ defmodule ExAgent.ReqLLMModelTest do
 
     assert [call] = ReqLLM.Response.tool_calls(response)
     assert call.function.name == "lookup"
-    assert ReqLLM.ToolCall.metadata(call) == %{}
+    assert ReqLLM.ToolCall.metadata(call) == %{thought_signature: "google-signature"}
     assert response.message.reasoning_details == nil
     assert_receive {:http, 0, _, _}
     refute Model.profile(model).supports_tools

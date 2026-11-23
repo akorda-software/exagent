@@ -75,6 +75,55 @@ defmodule ExAgent.ReqLLMOptionsTest do
     assert req.options.finch[:pool_timeout] == 227
   end
 
+  test "a run deadline caps the selected receive timeout after resolving defaults" do
+    base = fixture()
+
+    for {instance, requested, budget, expected} <- [
+          {113, nil, 30_000, 113},
+          {113, 227, 30_000, 227},
+          {nil, nil, 120_000, 60_000},
+          {120_000, nil, 30_000, :remaining},
+          {113, :infinity, 30_000, :remaining}
+        ] do
+      model = %{base | http_options: Keyword.put(base.http_options, :receive_timeout, instance)}
+      deadline = System.monotonic_time(:millisecond) + budget
+
+      assert {:ok, _} =
+               ExAgent.run(ExAgent.new(model: model), "hi",
+                 deadline: deadline,
+                 model_settings: [timeout: requested]
+               )
+
+      assert_receive {:wire, req, _}
+      actual = req.options.receive_timeout
+      assert req.options.finch[:pool_timeout] == actual
+
+      if expected == :remaining,
+        do: assert(actual in 1..budget),
+        else: assert(actual == expected)
+    end
+  end
+
+  test "invalid receive timeouts fail before IO with or without a deadline" do
+    base = fixture()
+    messages = [Message.new_request([%Message.Part.User{content: "hi"}])]
+
+    for {instance, requested} <- [{113, false}, {false, nil}, {113, "invalid"}],
+        deadline <- [nil, System.monotonic_time(:millisecond) + 30_000] do
+      model = %{base | http_options: Keyword.put(base.http_options, :receive_timeout, instance)}
+
+      assert {:error, %RequestError{reason: {:invalid_option, :receive_timeout}}} =
+               Model.request(
+                 model,
+                 messages,
+                 %ModelSettings{timeout: requested},
+                 %ModelRequestParameters{deadline: deadline}
+               )
+    end
+
+    refute_received {:wire, _, _}
+  end
+
   test "run settings override agent values without erasing nonnil defaults; auth/gateway are isolated" do
     model = fixture()
 

@@ -3,12 +3,48 @@ defmodule ExAgent.Tool.JSON do
 
   def normalize(value), do: normalize(value, [])
 
-  # Ordered objects retain duplicate keys (including escaped spellings) so the
-  # decoder, rather than a second JSON parser, establishes valid encoded data.
+  def decode_unique(data) do
+    with {:ok, decoded} <- decode_ordered(data), do: unique_value(decoded)
+  end
+
+  def unique_encoded?(data) do
+    case decode_ordered(data) do
+      {:ok, decoded} -> unique_objects?(decoded)
+      {:error, _} -> false
+    end
+  end
+
+  # Ordered objects retain duplicate keys, including equivalent JSON escapes.
+  @doc false
+  def decode_ordered(data), do: Jason.decode(data, objects: :ordered_objects)
+
+  @doc false
+  def unique_keys?(pairs), do: map_size(Map.new(pairs)) == length(pairs)
+
+  @doc false
+  def unique_value(decoded) do
+    if unique_objects?(decoded),
+      do: {:ok, plain(decoded)},
+      else: error("", "uniqueKeys", "JSON objects must have unique keys")
+  end
+
+  # Built-in tools read JSON object fields by their wire names. Host callbacks
+  # receive their original arguments, including when they run in a background job.
+  def with_string_keys(call) when is_function(call, 1) do
+    fn args -> with {:ok, args} <- normalize(args), do: call.(args) end
+  end
+
+  def with_string_keys(call) when is_function(call, 2) do
+    fn ctx, args -> with {:ok, args} <- normalize(args), do: call.(ctx, args) end
+  end
+
+  def encoded_result(value) when is_binary(value) do
+    if String.valid?(value, :fast_ascii), do: {:ok, value}, else: result_error()
+  end
+
   def encoded_result(value) do
     with {:ok, encoded} <- Jason.encode(value, maps: :strict),
-         {:ok, decoded} <- Jason.decode(encoded, objects: :ordered_objects),
-         true <- unique_objects?(decoded) do
+         true <- unique_encoded?(encoded) do
       {:ok, value}
     else
       _ -> result_error()
@@ -20,14 +56,17 @@ defmodule ExAgent.Tool.JSON do
   end
 
   defp unique_objects?(%Jason.OrderedObject{values: pairs}) do
-    keys = Enum.map(pairs, &elem(&1, 0))
-
-    MapSet.size(MapSet.new(keys)) == length(keys) and
-      Enum.all?(pairs, fn {_, value} -> unique_objects?(value) end)
+    unique_keys?(pairs) and Enum.all?(pairs, fn {_, value} -> unique_objects?(value) end)
   end
 
   defp unique_objects?(list) when is_list(list), do: Enum.all?(list, &unique_objects?/1)
   defp unique_objects?(_), do: true
+
+  defp plain(%Jason.OrderedObject{values: pairs}),
+    do: Map.new(pairs, fn {key, value} -> {key, plain(value)} end)
+
+  defp plain(list) when is_list(list), do: Enum.map(list, &plain/1)
+  defp plain(value), do: value
 
   defp result_error,
     do: error("", "json", "Tool result must encode valid JSON with unique object keys")

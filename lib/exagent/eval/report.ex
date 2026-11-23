@@ -3,10 +3,45 @@ defmodule ExAgent.Eval.Report do
   The results of `ExAgent.Eval.run/3` and their summary.
 
   `summary` holds `runs`, `passed`, `pass_rate`, `errors`, per-evaluator
-  `evaluators` (`%{name => %{mean, pass_rate}}`, skips excluded), per-case
+  `evaluators` (mean, pass rate and number of scores per name), per-case
   `cases` (`%{name => pass_rate}`), latency `duration_ms` (`p50`, `p95`, `max`),
-  token and request totals (failed runs included), and `cost_cents` (`nil`
-  unless every run reported a cost).
+  token, request and tool-call subtotals (failed runs included), and `cost_cents` (`nil`
+  unless every run reported a cost). `known_cost_cents` sums the available
+  costs and partial subtotals, including those of failed runs. It is `nil`
+  when no run supplied a monetary amount.
+
+  `summary.request_coverage` and `summary.tool_call_coverage` describe the
+  counts received for `summary.requests` and `summary.tool_calls` independently.
+  Each is `:complete` when every attempt supplied a count (zero included),
+  `:partial` when only some did and `:unknown` when none did or the suite
+  was empty. Counts from partial results of failed attempts contribute on
+  the same basis. ExAgent counts tool calls reserved in admitted batches.
+
+  Evaluators with the same name contribute to the same entry in
+  `summary.evaluators`. Each run's `scores` retains the individual results.
+  The `scored` count is the denominator for both the mean and pass rate.
+  Skips contribute nothing. A name with no scores has no summary entry.
+  On new reports each evaluator entry has an `errors` count. It counts
+  grading errors included as zeros in `scored`. When a scoring batch times
+  out or exits, each discarded score counts once for its evaluator.
+  `summary.grading_error_runs` counts each target attempt with one or more
+  grading errors once. `summary.errors` counts failed target runs.
+
+  `summary.all_skipped_runs` counts successful target runs in which at least
+  one evaluator was configured and every evaluator skipped. These runs count
+  toward `passed`.
+
+  `summary.paused_runs` counts attempts that returned successfully with status
+  `:paused`. Their evaluators can score whether the pause was expected.
+
+  `summary.token_coverage` qualifies the input and output subtotals separately.
+  `:complete` means every run supplied that dimension, `:partial` means only
+  a subtotal is known, and `:unknown` means no count was available.
+  A complete count can include normalized provider usage. A run can retain a
+  numeric count whose coverage is `:unknown`. Only counts with `:complete`
+  or `:partial` coverage contribute to that dimension's subtotal. A partial
+  count already summed within a run can include retained legacy counts whose
+  individual coverage was unknown.
   """
 
   alias ExAgent.Eval.Result
@@ -22,12 +57,17 @@ defmodule ExAgent.Eval.Report do
     runs = length(results)
     passed = Enum.count(results, & &1.passed)
     ok = Enum.reject(results, & &1.error)
+    {requests, request_coverage} = counter_summary(results, :requests, runs)
+    {tool_calls, tool_call_coverage} = counter_summary(results, :tool_calls, runs)
 
     %{
       runs: runs,
       passed: passed,
       pass_rate: ratio(passed, runs),
       errors: runs - length(ok),
+      grading_error_runs: grading_error_runs(results),
+      all_skipped_runs: all_skipped_runs(results),
+      paused_runs: Enum.count(results, &paused?/1),
       evaluators: evaluators(results),
       cases:
         results
@@ -35,9 +75,14 @@ defmodule ExAgent.Eval.Report do
         |> Map.new(fn {name, rs} -> {name, ratio(Enum.count(rs, & &1.passed), length(rs))} end),
       duration_ms: percentiles(results |> Enum.map(& &1.duration_ms) |> Enum.reject(&is_nil/1)),
       # Failed runs count what they spent.
-      input_tokens: sum(results, :input_tokens),
-      output_tokens: sum(results, :output_tokens),
-      requests: sum(results, :requests),
+      input_tokens: known_tokens(results, :input, :input_tokens),
+      output_tokens: known_tokens(results, :output, :output_tokens),
+      token_coverage: token_coverage(results),
+      requests: requests,
+      request_coverage: request_coverage,
+      tool_calls: tool_calls,
+      tool_call_coverage: tool_call_coverage,
+      known_cost_cents: known_cost(results),
       cost_cents:
         if(results != [] and Enum.all?(results, &is_number(&1.cost_cents)),
           do: sum(results, :cost_cents),
@@ -46,16 +91,59 @@ defmodule ExAgent.Eval.Report do
     }
   end
 
+  defp all_skipped_runs(results) do
+    Enum.count(results, fn r ->
+      is_nil(r.error) and r.scores != [] and Enum.all?(r.scores, &is_nil(&1.score))
+    end)
+  end
+
+  defp paused?(result), do: is_nil(result.error) and Map.get(result, :run_status) == :paused
+
+  defp known_tokens(results, dimension, field) do
+    for result <- results,
+        run_coverage(result, dimension, field) in [:complete, :partial],
+        reduce: 0 do
+      total -> total + (Map.get(result, field) || 0)
+    end
+  end
+
+  defp token_coverage(results) do
+    for {dimension, field} <- [input: :input_tokens, output: :output_tokens], into: %{} do
+      coverage =
+        Enum.reduce_while(results, nil, fn result, previous ->
+          current = run_coverage(result, dimension, field)
+
+          if is_nil(previous) or current == previous,
+            do: {:cont, current},
+            else: {:halt, :partial}
+        end)
+
+      {dimension, coverage || :unknown}
+    end
+  end
+
+  defp run_coverage(result, dimension, field) do
+    # Historical results retained the count but not its upstream completeness.
+    case Map.get(result, :token_coverage, %{}) do
+      %{^dimension => coverage} -> coverage
+      _ -> if(is_integer(Map.get(result, field)), do: :partial, else: :unknown)
+    end
+  end
+
   defp evaluators(results) do
     results
     |> Enum.flat_map(& &1.scores)
     |> Enum.reject(&is_nil(&1.score))
     |> Enum.group_by(& &1.name)
     |> Map.new(fn {name, scores} ->
+      scored = length(scores)
+
       {name,
        %{
-         mean: Enum.sum(Enum.map(scores, & &1.score)) / length(scores),
-         pass_rate: ratio(Enum.count(scores, & &1.passed), length(scores))
+         scored: scored,
+         errors: Enum.count(scores, &(Map.get(&1, :error) == true)),
+         mean: Enum.sum(Enum.map(scores, & &1.score)) / scored,
+         pass_rate: ratio(Enum.count(scores, & &1.passed), scored)
        }}
     end)
   end
@@ -63,7 +151,34 @@ defmodule ExAgent.Eval.Report do
   defp ratio(_, 0), do: 0.0
   defp ratio(n, d), do: n / d
 
+  defp grading_error_runs(results) do
+    Enum.count(results, fn result ->
+      is_nil(result.error) and Enum.any?(result.scores, &match?(%{error: true}, &1))
+    end)
+  end
+
   defp sum(results, key), do: results |> Enum.map(&(Map.get(&1, key) || 0)) |> Enum.sum()
+
+  defp counter_summary(results, key, runs) do
+    counts = for %{^key => n} <- results, is_integer(n) and n >= 0, do: n
+
+    coverage =
+      case length(counts) do
+        0 -> :unknown
+        ^runs -> :complete
+        _ -> :partial
+      end
+
+    {Enum.sum(counts), coverage}
+  end
+
+  defp known_cost(results) do
+    Enum.reduce(results, nil, fn result, sum ->
+      # Reports created before known_cost_cents retained only the full cost.
+      cost = Map.get(result, :known_cost_cents) || Map.get(result, :cost_cents)
+      if is_number(cost) and cost >= 0, do: (sum || 0) + cost, else: sum
+    end)
+  end
 
   defp percentiles([]), do: %{p50: nil, p95: nil, max: nil}
 
@@ -77,44 +192,118 @@ defmodule ExAgent.Eval.Report do
   Compare a candidate report with a baseline: cases whose pass rate dropped
   (`regressed`) or rose (`improved`), cases only in the candidate (`added`) or
   only in the baseline (`removed`), and the change in overall pass rate.
+
+  `pass_rate_delta` compares all runs in each suite. To control for changes
+  in the case mix, `common_case_pass_rate_delta` averages the change in pass
+  rate over names present in both suites, weighting each shared case equally.
+  For reports from `ExAgent.Eval.run/3`, it uses integer pass counts before
+  the final division, so equal averages give an exact zero.
+  It is nil when `common_case_count` is zero. Keep the input, expectations and
+  evaluators for each name comparable across experiments.
   """
   @spec compare(t(), t()) :: %{
           regressed: [{String.t(), float(), float()}],
           improved: [{String.t(), float(), float()}],
           added: [String.t()],
           removed: [String.t()],
-          pass_rate_delta: float()
+          pass_rate_delta: float(),
+          common_case_count: non_neg_integer(),
+          common_case_pass_rate_delta: float() | nil
         }
   def compare(%__MODULE__{summary: base}, %__MODULE__{summary: candidate}) do
-    changes =
-      for {name, after_rate} <- candidate.cases,
-          before_rate = Map.get(base.cases, name),
-          before_rate != nil and before_rate != after_rate,
-          do: {name, before_rate, after_rate}
+    shared =
+      for {name, before_rate} <- base.cases,
+          Map.has_key?(candidate.cases, name),
+          do: {name, before_rate, Map.fetch!(candidate.cases, name)}
+
+    count = length(shared)
 
     %{
-      regressed: changes |> Enum.filter(fn {_, b, a} -> a < b end) |> Enum.sort(),
-      improved: changes |> Enum.filter(fn {_, b, a} -> a > b end) |> Enum.sort(),
+      regressed: shared |> Enum.filter(fn {_, b, a} -> a < b end) |> Enum.sort(),
+      improved: shared |> Enum.filter(fn {_, b, a} -> a > b end) |> Enum.sort(),
       added: Enum.sort(Map.keys(candidate.cases) -- Map.keys(base.cases)),
       removed: Enum.sort(Map.keys(base.cases) -- Map.keys(candidate.cases)),
-      pass_rate_delta: candidate.pass_rate - base.pass_rate
+      pass_rate_delta: candidate.pass_rate - base.pass_rate,
+      common_case_count: count,
+      common_case_pass_rate_delta: common_delta(shared, count, base, candidate)
     }
   end
 
-  @doc "A plain-text summary and the failed runs, for a console or CI log."
+  defp common_delta([], 0, _base, _candidate), do: nil
+
+  defp common_delta(shared, count, base, candidate) do
+    with {base_passes, base_repeat} <- shared_passes(base, shared),
+         {candidate_passes, candidate_repeat} <- shared_passes(candidate, shared) do
+      (candidate_passes * base_repeat - base_passes * candidate_repeat) /
+        (count * base_repeat * candidate_repeat)
+    else
+      nil -> Enum.reduce(shared, 0.0, fn {_, b, a}, sum -> sum + (a - b) end) / count
+    end
+  end
+
+  # Eval.run executes the same number of attempts per case, including failures.
+  # Recover a count only when it gives back the stored rate at that repeat count.
+  # Above this scale a float can lose the precision needed to recover a count.
+  @max_recoverable_repeat 2 ** 52
+  defp shared_passes(%{cases: cases, runs: runs}, shared)
+       when is_integer(runs) and runs > 0 and rem(runs, map_size(cases)) == 0 and
+              div(runs, map_size(cases)) <= @max_recoverable_repeat do
+    repeats = div(runs, map_size(cases))
+
+    Enum.reduce_while(shared, {0, repeats}, fn {name, _, _}, {sum, _} ->
+      rate = Map.fetch!(cases, name)
+      passes = round(rate * repeats)
+
+      if passes / repeats == rate,
+        do: {:cont, {sum + passes, repeats}},
+        else: {:halt, nil}
+    end)
+  end
+
+  defp shared_passes(_summary, _shared), do: nil
+
+  @doc """
+  A plain-text summary and the failed runs, for a console or CI log.
+  When an evaluator skips, the summary lists its name and number of skips.
+  A total below 0.01 cents keeps its reported precision. Integer totals
+  are shown exactly, and larger floating-point totals are rounded to two decimals.
+  Invalid UTF-8 is replaced in the formatted text. Results retain the original values.
+  """
   @spec format(t()) :: String.t()
   def format(%__MODULE__{results: results, summary: s}) do
+    coverage = Map.get_lazy(s, :token_coverage, fn -> token_coverage(results) end)
+    skipped = Map.get_lazy(s, :all_skipped_runs, fn -> all_skipped_runs(results) end)
+    paused = Map.get_lazy(s, :paused_runs, fn -> Enum.count(results, &paused?/1) end)
+
+    pause_lines =
+      if paused > 0 do
+        attempts = for r <- results, paused?(r), do: "#{r.case} ##{r.attempt}"
+
+        [
+          "Paused runs (#{paused}) — #{Enum.join(attempts, ", ")}. For final outputs, require paused_runs == 0."
+        ]
+      else
+        []
+      end
+
     header =
-      "Eval: #{s.passed}/#{s.runs} passed (#{percent(s.pass_rate)}), #{s.errors} errors, " <>
+      "Eval: #{s.passed}/#{s.runs} passed (#{percent(s.pass_rate)}), target errors: #{s.errors}" <>
+        format_grading_errors(s, results) <>
+        ", " <>
         "p50 #{s.duration_ms.p50 || "-"} ms, p95 #{s.duration_ms.p95 || "-"} ms, " <>
-        "#{s.input_tokens} in / #{s.output_tokens} out tokens" <>
-        if(s.cost_cents, do: ", #{Float.round(s.cost_cents * 1.0, 2)} cents", else: "")
+        "#{format_tokens(s.input_tokens, coverage.input)} in / #{format_tokens(s.output_tokens, coverage.output)} out tokens" <>
+        format_cost(s, results)
 
     evaluators =
       s.evaluators
       |> Enum.sort()
       |> Enum.map(fn {name, e} ->
-        "  #{name}: pass #{percent(e.pass_rate)}, mean #{Float.round(e.mean, 2)}"
+        line = "  #{name}: pass #{percent(e.pass_rate)}, mean #{Float.round(e.mean, 2)}"
+
+        case e do
+          %{errors: count} when count > 0 -> line <> ", grading errors #{count}"
+          _ -> line
+        end
       end)
 
     failures =
@@ -136,10 +325,70 @@ defmodule ExAgent.Eval.Report do
       end)
 
     Enum.join(
-      [header | evaluators] ++ if(failures == [], do: [], else: ["Failures:" | failures]),
+      [header] ++
+        pause_lines ++
+        if(skipped > 0, do: ["Runs where every evaluator skipped: #{skipped}"], else: []) ++
+        skipped_evaluation_lines(results) ++
+        evaluators ++ if(failures == [], do: [], else: ["Failures:" | failures]),
       "\n"
     )
+    |> String.replace_invalid()
   end
 
-  defp percent(rate), do: "#{round(rate * 100)}%"
+  defp format_grading_errors(summary, results) do
+    count =
+      Map.get_lazy(summary, :grading_error_runs, fn ->
+        # Older reports only distinguished grader failures once per-score
+        # error markers and per-evaluator error counts were introduced.
+        if map_size(summary.evaluators) > 0 and
+             Enum.all?(summary.evaluators, fn {_, entry} -> Map.has_key?(entry, :errors) end),
+           do: grading_error_runs(results)
+      end)
+
+    if is_integer(count) and count > 0, do: ", runs with grading errors: #{count}", else: ""
+  end
+
+  defp skipped_evaluation_lines(results) do
+    counts =
+      for result <- results,
+          %{name: name, score: nil, passed: nil} <- result.scores,
+          reduce: %{} do
+        counts -> Map.update(counts, name, 1, &(&1 + 1))
+      end
+
+    case Enum.sort(counts) do
+      [] ->
+        []
+
+      skips ->
+        [
+          "Skipped evaluations: " <>
+            Enum.map_join(skips, ", ", fn {name, n} -> "#{name} (#{n})" end)
+        ]
+    end
+  end
+
+  defp percent(rate) do
+    case round(rate * 100) do
+      100 when rate < 1 -> ">99%"
+      0 when rate > 0 -> "<1%"
+      value -> "#{value}%"
+    end
+  end
+
+  defp format_cost(%{cost_cents: cents}, _) when is_number(cents) do
+    display = if is_float(cents) and cents >= 0.01, do: Float.round(cents, 2), else: cents
+    ", #{display} cents"
+  end
+
+  defp format_cost(summary, results) do
+    case Map.get_lazy(summary, :known_cost_cents, fn -> known_cost(results) end) do
+      nil -> ""
+      subtotal -> ", known subtotal #{subtotal} cents (partial)"
+    end
+  end
+
+  defp format_tokens(_, :unknown), do: "unknown"
+  defp format_tokens(n, :partial), do: "#{n} (partial)"
+  defp format_tokens(n, :complete), do: Integer.to_string(n)
 end

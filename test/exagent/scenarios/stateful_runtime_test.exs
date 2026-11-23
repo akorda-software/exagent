@@ -25,11 +25,13 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
       assert {:ok, %{output: "a"}} = Server.chat(server, "one")
       assert {:ok, %{output: "b"}} = Server.chat(server, "two")
       assert length(Server.history(server)) == 4
-      assert Server.usage(server).input_tokens >= 2
+      usage = Server.usage(server)
+      assert usage.input_tokens >= 2
+      assert usage.output_tokens >= 2
 
       assert :ok = Server.reset(server)
       assert Server.history(server) == []
-      assert Server.usage(server).input_tokens == 0
+      assert %{input_tokens: 0, output_tokens: 0} = Server.usage(server)
 
       # Still alive and useful after reset.
       assert {:ok, %{output: "c"}} = Server.chat(server, "fresh")
@@ -211,11 +213,15 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
       refute_received {:telemetry, _, _, _}
 
       {:ok, server} = start_server(model: %Test{label: "ok"}, name: agent_name)
+      before_chat = System.system_time()
       assert {:ok, _} = Server.chat(server, "go")
+      after_chat = System.system_time()
 
       assert_received {:telemetry, [:exagent, :run, :start], %{system_time: t},
                        %{agent: ^agent_name}}
                       when is_integer(t)
+
+      assert t >= before_chat and t <= after_chat
 
       assert_received {:telemetry, [:exagent, :run, :stop], %{duration: d}, %{agent: ^agent_name}}
                       when d > 0

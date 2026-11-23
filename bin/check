@@ -3,12 +3,14 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: ./bin/check [--package-consumers]
+Usage: ./bin/check [--partitions N] [--package-consumers]
 
 Validate the checkout locally before committing and pushing:
   format, strict compilation, finite probes, complete offline suite,
   documentation, package build/isolation and whitespace checks.
 
+--partitions N      Run the offline suite in N isolated project copies (N >= 2)
+                    and compare the final package with one built from that snapshot.
 --package-consumers  Also install the TAR in four clean consumer graphs.
                     Downloads tooling/dependencies; retains strict dependency
                     diagnostics, which may fail independently of the tests.
@@ -21,13 +23,23 @@ HELP
 }
 
 package_consumers=false
-case "${1:-}" in
-  '') ;;
-  --package-consumers) package_consumers=true ;;
-  --help|-h) usage; exit 0 ;;
-  *) usage >&2; exit 64 ;;
-esac
-if (( $# > 1 )); then usage >&2; exit 64; fi
+partitions=1
+while (( $# )); do
+  case "$1" in
+    --partitions)
+      if [[ "${2:-}" =~ ^([2-9]|[1-9][0-9]+)$ ]] && (( partitions == 1 && $2 >= 2 )); then
+        partitions=$2
+        shift 2
+      else
+        usage >&2
+        exit 64
+      fi
+      ;;
+    --package-consumers) package_consumers=true; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) usage >&2; exit 64 ;;
+  esac
+done
 
 EXAGENT_CHECK_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 export EXAGENT_CHECK_ROOT
@@ -44,7 +56,9 @@ export MIX_TARGET=host
 export MIX_BUILD_PATH="$EXAGENT_CHECK_ROOT/_build/test"
 export MIX_DEPS_PATH="$EXAGENT_CHECK_ROOT/deps"
 
-for executable in elixir git timeout sha256sum tee; do
+executables=(elixir git timeout sha256sum tee)
+if (( partitions > 1 )); then executables+=(tar nproc); fi
+for executable in "${executables[@]}"; do
   if ! command -v "$executable" >/dev/null; then
     printf 'Missing executable: %s\n' "$executable" >&2
     exit 64
@@ -57,7 +71,8 @@ if [[ "$runtime" != 1.20.0 ]]; then
 fi
 
 evidence="$EXAGENT_CHECK_ROOT/.exagent-local/checks/$(date -u +%Y%m%dT%H%M%SZ)-$$"
-mkdir -p -- "$evidence"
+mkdir -p -- "$(dirname -- "$evidence")"
+mkdir -- "$evidence"
 printf 'Local validation — logs: %s\n' "$evidence"
 elixir --version > "$evidence/runtime.txt"
 git rev-parse HEAD > "$evidence/commit.txt"
@@ -76,25 +91,146 @@ run() {
   fi
 }
 
+mix_entry='
+    [receipt | args] = System.argv()
+    Application.put_env(:req_llm, :load_dotenv, false)
+    Mix.CLI.main(args)
+    File.write!(receipt, "ok\n")
+'
+
 mix_cli() {
-  elixir -e 'Application.put_env(:req_llm, :load_dotenv, false); Mix.CLI.main(System.argv())' -- "$@"
+  local receipt=$1
+  shift
+  elixir -e "$mix_entry" -- "$receipt" "$@" || return $?
+
+  if [[ ! -f "$receipt" ]]; then
+    printf 'Mix %s exited 0 before completing (missing %s).\n' "$1" "$receipt" >&2
+    return 70
+  fi
+}
+
+prepare_partition_trees() {
+  local partition tree
+  git ls-files --cached --others --exclude-standard -z | sort -zu |
+    while IFS= read -r -d '' path; do
+      if [[ -f "$path" || -L "$path" ]]; then printf '%s\0' "$path"; fi
+    done > "$evidence/suite-paths.z"
+  xargs -0 sha256sum < "$evidence/suite-paths.z" > "$evidence/suite-sources.sha256"
+  tar --no-recursion --null -T "$evidence/suite-paths.z" -cf "$evidence/suite-sources.tar"
+
+  for (( partition=1; partition<=partitions; partition++ )); do
+    tree="$evidence/partition-$partition"
+    mkdir -p -- "$tree/_build" "$tree/tmp"
+    # Hex records file modes. Keep the captured modes even under a restrictive umask.
+    tar -xpf "$evidence/suite-sources.tar" -C "$tree"
+    (cd -- "$tree" && sha256sum --quiet --check "$evidence/suite-sources.sha256")
+    cp -a -- "$MIX_DEPS_PATH" "$tree/deps"
+    cp -a -- "$MIX_BUILD_PATH" "$tree/_build/test"
+  done
+  rm -- "$evidence/suite-sources.tar"
+}
+
+build_snapshot_package() (
+  cd -- "$evidence/partition-1"
+  export EXAGENT_CHECK_ROOT="$PWD" MIX_ENV=dev
+  export MIX_BUILD_PATH="$PWD/_build/dev" MIX_DEPS_PATH="$PWD/deps" TMPDIR="$PWD/tmp"
+  mix_cli "$evidence/package-reference.done" hex.build --output "$evidence/suite-package.tar"
+)
+
+run_partitioned_suite() {
+  local partition tree status result=0 schedulers per_vm started=$SECONDS
+  local -a pids=()
+  printf '\n[suite]\n'
+  prepare_partition_trees
+  run package-reference build_snapshot_package
+
+  if [[ ! -v ERL_FLAGS ]]; then
+    schedulers=$(nproc)
+    per_vm=$(( schedulers / partitions ))
+    if (( per_vm < 1 )); then per_vm=1; fi
+    local -x ERL_FLAGS="+S $per_vm:$per_vm"
+  fi
+
+  trap '
+    if [[ -n "${pids[*]:-}" ]]; then
+      kill -TERM "${pids[@]}" 2>/dev/null || true
+      wait || true
+    fi
+    exit 143
+  ' INT TERM
+
+  for (( partition=1; partition<=partitions; partition++ )); do
+    tree="$evidence/partition-$partition"
+    (
+      cd -- "$tree"
+      export EXAGENT_CHECK_ROOT="$tree" MIX_BUILD_PATH="$tree/_build/test" MIX_DEPS_PATH="$tree/deps"
+      export MIX_TEST_PARTITION="$partition" TMPDIR="$tree/tmp"
+      exec elixir -e "$mix_entry" -- "$evidence/partition-$partition.done" test \
+        --warnings-as-errors --seed 37556 --partitions "$partitions"
+    ) > "$evidence/partition-$partition.log" 2>&1 &
+    pids[$partition]=$!
+  done
+
+  printf 'Running %s offline partitions. Logs: %s\n' "$partitions" "$evidence" |
+    tee "$evidence/suite.log"
+  for (( partition=1; partition<=partitions; partition++ )); do
+    status=0
+    wait "${pids[$partition]}" || status=$?
+    unset 'pids[partition]'
+    if (( status == 0 )) && [[ ! -f "$evidence/partition-$partition.done" ]]; then
+      status=70
+      printf 'Mix exited 0 before completing (missing receipt).\n' >> "$evidence/partition-$partition.log"
+    fi
+    printf '%s %s\n' "$partition" "$status" >> "$evidence/partition-exits.txt"
+    printf 'Partition %s exit %s. Log: %s\n' "$partition" "$status" "$evidence/partition-$partition.log" |
+      tee -a "$evidence/suite.log"
+    if (( status == 0 )); then
+      rm -rf -- "$evidence/partition-$partition"
+    elif (( result == 0 )); then
+      result=$status
+    fi
+  done
+  trap - INT TERM
+
+  printf 'Finished %s offline partitions in %ss.\n' "$partitions" "$(( SECONDS - started ))" |
+    tee -a "$evidence/suite.log"
+  printf 'suite %s\n' "$result" >> "$evidence/exits.txt"
+  if (( result != 0 )); then
+    printf '\nFailed: suite (exit %s). Logs: %s\n' "$result" "$evidence" >&2
+    exit "$result"
+  fi
 }
 
 run whitespace git diff --check
 run staged-whitespace git diff --cached --check
-run format mix_cli format --check-formatted
+run format mix_cli "$evidence/format.done" format --check-formatted
 # The finite harness compiles strictly once, then runs C0, snippets, isolated
 # observability, deterministic evals and load smoke. Its child logs are retained.
 run harness elixir test/support/testing_audit_harness_ci.exs harness "$evidence/harness"
-run suite mix_cli test --warnings-as-errors --seed 37556
+if (( partitions == 1 )); then
+  run suite mix_cli "$evidence/suite.done" test --warnings-as-errors --seed 37556
+else
+  run_partitioned_suite
+fi
 
 # ExDoc is a dev-only dependency. Use a separate build from the test VM.
 export MIX_ENV=dev MIX_BUILD_PATH="$EXAGENT_CHECK_ROOT/_build/dev"
-run docs mix_cli docs --warnings-as-errors --output "$evidence/docs"
+run docs mix_cli "$evidence/docs.done" docs --warnings-as-errors --output "$evidence/docs"
 run docs-links python3 test/support/documentation_site.py "$evidence/docs"
-run package mix_cli hex.build --output "$evidence/exagent.tar"
+run package mix_cli "$evidence/package.done" hex.build --output "$evidence/exagent.tar"
 sha256sum "$evidence/exagent.tar" > "$evidence/exagent.tar.sha256"
-run package-isolation elixir test/support/package_acceptance_isolation.exs "$evidence/exagent.tar"
+if (( partitions > 1 )); then
+  run package-match python3 test/support/package_match.py "$evidence/suite-package.tar" "$evidence/exagent.tar"
+else
+  printf 'Serial suite ran in the checkout. No snapshot package to compare.\n' | tee "$evidence/package-match.log"
+fi
+# Keep the synthetic work trees with the receipt unless the host chose a temp directory.
+isolation_env=()
+if [[ -z ${TMPDIR:-} && -z ${TEMP:-} && -z ${TMP:-} ]]; then
+  mkdir -- "$evidence/package-isolation-tmp"
+  isolation_env=(TMPDIR="$evidence/package-isolation-tmp")
+fi
+run package-isolation env "${isolation_env[@]}" elixir test/support/package_acceptance_isolation.exs "$evidence/exagent.tar"
 
 if "$package_consumers"; then
   checksum=$(cut -d ' ' -f 1 "$evidence/exagent.tar.sha256")

@@ -20,7 +20,7 @@ module, then pass `Modulo.tools()` to `ExAgent.new/1`.
 
 ## Prerequisites
 
-Host app depends on `{:exagent, "~> 1.0"}` (see `exagent-run-agent`).
+Use the dependency in [Install ExAgent](../../docs/guides/getting-started.md#install-exagent).
 
 ## Workflow
 
@@ -44,7 +44,7 @@ end
 
 ### 2. Wire it into an agent
 
-For this unreleased major, build `chat_model` with explicit credentials and the
+Build `chat_model` with explicit credentials and the
 qualified profile from `exagent-run-agent`/README; a catalogue string alone does
 not configure auth or enable tools. Reuse that instance in the examples below.
 
@@ -68,8 +68,11 @@ Rules:
   params collapse to an unconstrained schema** — annotate for better model output.
 - A tool may return `value`, `{:ok, value}`, or `{:error, reason}`.
 - `@doc` **above** the tool becomes its description sent to the model — write it.
-- A tool that **raises** is contained: exAgent catches it → `{:error, _}`, it never
-  crashes the agent run.
+- An explicit `{:error, reason}` or an unexpected exception ends the run with
+  `%ExAgent.RunError{reason: {:tool_execution_failed, name, reason}}`. The
+  `ToolReturn` status is `:failed` for an explicit error and `:unknown` for an
+  unexpected exception. Inspect `RunError.partial` and reconcile any external
+  effect before repeating the operation.
 
 ### Reading injected deps via `ctx`
 
@@ -111,7 +114,7 @@ agent = ExAgent.new(model: "test", tools: [balance_tool])
 Any Model Context Protocol server's tools become plain `ExAgent.Tool`s:
 
 ```elixir
-{:ok, fs} = ExAgent.MCP.Client.start_link(command: "npx",
+{:ok, fs} = ExAgent.MCP.Client.start_link(command: System.find_executable("npx") || raise("npx not found on PATH"),
   args: ["-y", "@modelcontextprotocol/server-filesystem", "./data"])
 {:ok, tools} = ExAgent.MCP.Client.tools(fs)
 agent = ExAgent.new(model: chat_model, tools: tools)
@@ -172,7 +175,8 @@ agent = ExAgent.new(model: model, tools: MyApp.Tools.tools())
 
 - Tool never called → its `@doc`/name is unclear, or a param is untyped so the
   model is unsure what to send. Annotate types and write a precise `@doc`.
-- `{:error, {:tool_retries_exhausted, _}}` → the tool keeps raising/returning
-  `{:error, _}`. Each `ExAgent.Tool` has `max_retries` (default 1); raise it.
+- When the model can correct its arguments before any effect, return
+  `{:retry, message}` or raise `ExAgent.ModelRetry`. The tool's `:max_retries`
+  bounds these corrections. [Decide what a failure means](../../docs/guides/tools-and-output.md#decide-what-a-failure-means)
 - Wrong arg types from the model → tighten the `::` annotation (e.g.
   `integer()` not bare) so the JSON Schema constrains the model.

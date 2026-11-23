@@ -59,11 +59,15 @@ defmodule ExAgent.CriticalAccounting027Test do
 
   test "a non-nil sparse terminal must preserve the previously known estimated subtotal" do
     model = %ExAgent.Models.Test{}
+    owner = self()
 
     {:ok, scope} =
       ExecutionScope.start("sparse-terminal", model,
         usage_limits: limits(),
-        estimate_cost: &price/1
+        estimate_cost: fn usage ->
+          send(owner, :priced)
+          price(usage)
+        end
       )
 
     on_exit(fn -> ExecutionScope.stop(scope) end)
@@ -103,9 +107,35 @@ defmodule ExAgent.CriticalAccounting027Test do
     assert after_terminal.cost_cents == nil
     assert after_terminal.usage.accounting["cost"]["subtotal_cents"] == 11.0
     assert after_terminal.usage.accounting["cost"]["availability"] == "partial"
+    assert_receive :priced
+    refute_received :priced
 
     assert {:error, {:usage_limit_exceeded, :budget_cents, 11.0}} =
              ExecutionScope.admit_tools(scope, "request-1", 1)
+  end
+
+  test "a new cumulative count reprices the stream before a tool can run" do
+    for {terminal, input, output} <- [
+          {%Usage{input_tokens: nil, output_tokens: 4}, "partial", "available"},
+          {%Usage{input_tokens: 4, output_tokens: nil}, "available", "partial"}
+        ] do
+      journal =
+        start_supervised!({Agent, fn -> %{requests: 0, effects: 0, closed: 0} end},
+          id: {:journal, input}
+        )
+
+      agent = %{agent(journal, terminal) | usage_limits: %{limits() | max_budget_cents: 20}}
+
+      assert {:error,
+              %RunError{reason: {:usage_limit_exceeded, :budget_cents, 27.5}, partial: result}} =
+               ExAgent.run(agent, "go", stream_text: true, estimate_cost: &price/1)
+
+      assert result.request_count == 1
+      assert result.cost_status == :unknown
+      assert result.usage.accounting["cost"]["subtotal_cents"] == 27.5
+      assert %{"input" => ^input, "output" => ^output} = result.usage.accounting["availability"]
+      assert Agent.get(journal, & &1) == %{requests: 1, effects: 0, closed: 1}
+    end
   end
 
   test "public stream sparse terminal cannot erase known budget usage and authorize an effect" do

@@ -85,7 +85,8 @@ defmodule ExAgent.Continuation.Delegation do
              is_function(codec.load, 2),
          true <- leaf_options?(opts) and leaf_options?(descriptor.options),
          prompt when is_binary(prompt) <- argument(args, descriptor.prompt_arg),
-         {:ok, options} <- restrict_options(descriptor.options, opts) do
+         {:ok, options} <- restrict_options(descriptor.options, opts),
+         :ok <- ExAgent.UsageLimits.validate(agent.usage_limits) do
       {:ok, agent, prompt, options,
        Map.put(Map.take(entry, [:definition, :policy, :model_ref]), :model_codec, codec)}
     else

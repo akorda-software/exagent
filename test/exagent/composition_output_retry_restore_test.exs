@@ -1,5 +1,5 @@
 defmodule ExAgent.CompositionOutputRetryRestoreTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias ExAgent.{Continuation, ExecutionScope, Message, Store}
   alias ExAgent.Continuation.{Record, Writer}
   alias ExAgent.Coordination.Composition
@@ -284,7 +284,8 @@ defmodule ExAgent.CompositionOutputRetryRestoreTest do
       expires_at: nil,
       active_time_limit_ms: c[:budget],
       max_checkpoint_bytes: c[:checkpoint_limit] || 8_388_608,
-      lease_ms: 1_000
+      # A longer prefix writes more checkpoints before the armed interruption.
+      lease_ms: if(length(prefix) >= 2, do: 1_500, else: 1_000)
     }
 
     # Explicit legacy-9 source; current producer-10 has separate runtime coverage.

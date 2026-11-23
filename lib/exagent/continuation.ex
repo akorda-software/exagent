@@ -5,13 +5,119 @@ defmodule ExAgent.Continuation do
   Runtime pause/resume integration is separate. The host authorizes commands and
   owns templates, policies, credentials and effect dispatch. A Store receipt says
   a data transition committed, not that an external effect ran exactly once.
+
+  Options for decisions, recovery, reconciliation, effect retries and history
+  acknowledgements must be keyword lists with known, unique keys. Invalid lists
+  are rejected before reading a record or calling the authorizer.
   """
   alias ExAgent.Store
-  alias ExAgent.Continuation.Record
+  alias ExAgent.Continuation.{ApprovalRequest, ModelRecovery, Record}
+
+  @stored_statuses [:pending, :uncertain, :completed, :failed, :denied, :expired, :cancelled]
+  @run_statuses @stored_statuses ++ [:claimed, :executing, :ready, :approved]
+
+  @actor_options [:actor, :authorize]
+  @binding_options [:record_id, :revision, :operation_id | @actor_options]
+  @decision_options [:approval_id, :payload_hash | @binding_options]
+  @administrative_options %{
+    recover: @binding_options,
+    reconcile: @binding_options,
+    reconcile_model: [:agent, :continuation | @binding_options],
+    retry_effect: [:idempotency_key, :accept_duplicate_risk | @binding_options],
+    acknowledge_history: [:evidence_hash, :allow_evidence_deletion | @binding_options]
+  }
+
+  @doc """
+  Read one page of agent runs in a trusted scoped Store. Each entry contains
+  the logical `:id`, current `:status` (as in `get/2`), `:revision`,
+  `:updated_at` (UTC milliseconds) and the count of `:pending_approvals`.
+
+  The `:executing` filter finds claimed records with an admitted intent or
+  callback whose outcome is unconfirmed. That status can outlive the worker.
+
+  Pass a map with optional `:status`, `:limit` (1–100, default 50) and
+  `:after` (the previous page's cursor). The limit bounds physical rows
+  examined. Even an empty page can have a next cursor. Keep the complete Store
+  cursor on the server and pass it back unchanged. Its size is adapter-defined.
+  Pages reflect successive reads, not a consistent snapshot.
+
+  Authorize the operator for the namespace before listing. Use
+  `pending_approvals/2` for a fresh review request on the selected run.
+  """
+  def list_runs(store, query \\ %{})
+
+  def list_runs(%Store.Scope{} = store, query) when is_map(query) do
+    {wanted, scan} = Map.pop(query, :status)
+
+    with true <- is_nil(wanted) or wanted in @run_statuses,
+         {:ok, page} <- Store.scan_records(store, scan) do
+      runs =
+        for %{"key" => [_, "agent", id]} = record <- page.records,
+            state = status(record),
+            is_nil(wanted) or state == wanted do
+          %{
+            id: id,
+            status: state,
+            revision: record["revision"],
+            updated_at: record["updated_at"],
+            pending_approvals:
+              if(state == :pending,
+                do: ExAgent.Continuation.Approval.pending_count(record["execution"]["progress"]),
+                else: 0
+              )
+          }
+        end
+
+      {:ok, %{runs: runs, cursor: page.cursor}}
+    else
+      false -> {:error, :invalid_scan}
+      error -> error
+    end
+  end
+
+  def list_runs(_, _), do: {:error, :invalid_scan}
+
+  @doc """
+  List undecided tool requests in approval-ID order. Returns an empty list for
+  an existing execution outside the pending state. Refresh after each decision
+  when reviewing several tools because their shared record revision changes.
+  """
+  def pending_approvals(store, id) do
+    with {:ok, record} <- Store.load_record(store, :agent, id) do
+      requests =
+        for {key, approval} <-
+              Enum.sort(get_in(record, ["execution", "progress", "approvals"]) || %{}),
+            record["execution"]["state"] == "pending",
+            is_nil(approval["decision"]) do
+          %ApprovalRequest{
+            id: id,
+            namespace: store.namespace,
+            record_id: record["record_id"],
+            revision: record["revision"],
+            approval_id: key,
+            payload_hash: approval["payload_hash"],
+            operation_id: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false),
+            tool_name: approval["tool_name"],
+            args: approval["args"]
+          }
+        end
+
+      {:ok, requests}
+    end
+  end
 
   @doc """
   Read one agent continuation from the trusted scoped Store, independently of its
   former runtime process. Returns data only, including the current record/revision.
+  A claimed record is reported as `:executing` when an admitted intent or
+  callback has an unconfirmed outcome. It can retain that status after the
+  worker exits and until recovery.
+  Agent runs expose retry bindings only in `:uncertain`. A model retry also
+  needs the saved request data. While a run is `:executing`, inspect the
+  effect intents in the record. Read fresh bindings after recovering the
+  expired claim. Authorization, expiry and capacity are checked separately.
+  For Composition and Flow records, `:retryable_effects` is empty because those
+  executions have no administrative effect retry.
   This query never authorizes execution or resolves executable configuration.
   """
   def get(store, id) do
@@ -29,8 +135,15 @@ defmodule ExAgent.Continuation do
   @doc """
   Persist an `:approve`, `:deny`, `:cancel` or `:expire` decision without executing IO
   on behalf of the agent. Deny terminates the pending execution, retaining effects.
+  Malformed option lists and unknown or duplicate keys return `{:error, :invalid_decision}`.
 
-  Required options are `:record_id`, `:revision`, `:operation_id`, `:actor` and
+  With a request from `pending_approvals/2`, pass `:approve` or `:deny` and
+  just `:actor` and `:authorize`. Success includes the current `:status` and a
+  `:continuation` reference if this decision made the current revision ready
+  to resume (otherwise nil). Replaying an earlier decision after the record
+  advanced never produces a reference to the later revision.
+
+  With a logical ID, required options are `:record_id`, `:revision`, `:operation_id`, `:actor` and
   `:authorize`. Approve/deny also require `:approval_id` and `:payload_hash`.
   The trusted `authorize.(actor, decision, target)` must return `{:ok, actor_id}`;
   all other returns and exceptions deny. Only that bounded string actor ID is
@@ -42,11 +155,45 @@ defmodule ExAgent.Continuation do
   the earlier transition committed, not permission for new model/tool effects.
   Opposite decisions and changed bindings cannot reuse an operation ID.
   """
-  def decide(store, id, decision, opts) when is_list(opts) do
-    with {:ok, operation, payload} <- decision_payload(decision, opts),
+  def decide(
+        %Store.Scope{namespace: ns} = store,
+        %ApprovalRequest{namespace: ns} = request,
+        decision,
+        opts
+      )
+      when decision in [:approve, :deny] and is_list(opts) do
+    with true <- options?(opts, @actor_options),
+         binding =
+           Map.take(request, [:record_id, :revision, :operation_id, :approval_id, :payload_hash]),
+         {:ok, reply} <-
+           decide_record(store, request.id, decision, Map.to_list(binding) ++ opts, request) do
+      state = status(reply.record)
+
+      reference =
+        if state == :approved and reply.receipt["revision"] == reply.record["revision"],
+          do: Record.runtime_reference(reply.record, request.id)
+
+      {:ok, %{status: state, continuation: reference, replayed: reply.replayed}}
+    else
+      false -> {:error, :invalid_decision}
+      error -> error
+    end
+  end
+
+  def decide(_, %ApprovalRequest{}, _, _), do: {:error, :invalid_decision}
+
+  def decide(store, id, decision, opts) when is_list(opts),
+    do: decide_record(store, id, decision, opts, nil)
+
+  def decide(_, _, _, _), do: {:error, :invalid_decision}
+
+  defp decide_record(store, id, decision, opts, request) do
+    with true <- options?(opts, @decision_options),
+         {:ok, operation, payload} <- decision_payload(decision, opts),
          true <- Record.text?(opts[:record_id]) and Record.text?(opts[:operation_id]),
          true <- Record.positive?(opts[:revision]) and Keyword.has_key?(opts, :actor),
          {:ok, record} <- Store.load_record(store, :agent, id),
+         :ok <- verify_presentation(record, request),
          {:ok, actor_id} <-
            authorize(opts, decision, %{
              record: record,
@@ -70,7 +217,22 @@ defmodule ExAgent.Continuation do
     end
   end
 
-  def decide(_, _, _, _), do: {:error, :invalid_decision}
+  # Once the frame advances, the Store binds an exact replay to its receipt.
+  defp verify_presentation(
+         %{"revision" => revision} = record,
+         %ApprovalRequest{revision: revision} = request
+       ) do
+    case get_in(record, ["execution", "progress", "approvals", request.approval_id]) do
+      %{"tool_name" => name, "args" => args}
+      when name === request.tool_name and args === request.args ->
+        :ok
+
+      _ ->
+        {:error, :invalid_decision}
+    end
+  end
+
+  defp verify_presentation(_record, _request), do: :ok
 
   @doc """
   Retry only the exact data transition from a failed runtime checkpoint. Store
@@ -106,6 +268,12 @@ defmodule ExAgent.Continuation do
   external IO and does not roll back or retry the tool. Model recovery requires its
   explicit model-state/frame evidence and is not inferred from a tool outcome.
   Options use the same lifetime/revision/operation/actor/authorize binding as decide.
+
+  Pass exactly `%{"status" => status, "data" => value}` with a JSON-portable
+  value and a status of `"succeeded"`, `"validation_error"`, `"denied"`,
+  `"failed"` or `"not_executed"`. Success returns
+  `{:ok, %{record: record, receipt: receipt, replayed: boolean}}`. The record
+  contains the current state and revision. Errors return `{:error, reason}`.
   """
   def reconcile(store, id, effect_id, outcome, opts) do
     administrative(store, id, :reconcile, opts, fn record ->
@@ -156,9 +324,9 @@ defmodule ExAgent.Continuation do
     end)
   end
 
-  defp administrative(store, id, operation, opts, payload) do
-    with true <-
-           is_list(opts) and Record.text?(opts[:record_id]) and Record.text?(opts[:operation_id]),
+  defp administrative(store, id, operation, opts, payload, validate \\ fn _, _ -> :ok end) do
+    with true <- options?(opts, Map.fetch!(@administrative_options, operation)),
+         true <- Record.text?(opts[:record_id]) and Record.text?(opts[:operation_id]),
          true <- Record.positive?(opts[:revision]) and Keyword.has_key?(opts, :actor),
          {:ok, record} <- Store.load_record(store, :agent, id),
          {:ok, payload} <- payload.(record),
@@ -169,7 +337,8 @@ defmodule ExAgent.Continuation do
              revision: opts[:revision],
              operation_id: opts[:operation_id],
              payload: payload
-           }) do
+           }),
+         :ok <- validate.(record, payload) do
       Store.transition(store, :agent, id, opts[:revision], %{
         "record_id" => opts[:record_id],
         "operation_id" => opts[:operation_id],
@@ -191,24 +360,41 @@ defmodule ExAgent.Continuation do
   model_data: data}`; optional `:accounting` supplies already-qualified Usage maps
   for the exact ancestor IDs. Existing confirmed accounting is never repriced.
 
+  Every tool call in the response must already have a distinct UTF-8 ID of
+  1 to 512 bytes. Invalid IDs return `{:error, :invalid_model_reconciliation}`
+  before the record is updated.
+  The response must meet the same JSON portability checks as a new model checkpoint.
+  Once an effect retry is authorized, its original effect ID returns
+  `{:error, :invalid_model_reconciliation}`. Use the active attempt's effect ID
+  when reconciling its response.
+
   In addition to the administrative actor/revision/authorize options, pass the
   trusted target `:agent` and its `:continuation` references/model codec. For a
   child this is that child's host definition, not code selected from stored data.
-  Validation uses Model's no-IO resume preflight and the current output profile.
+  Malformed option lists and unknown or duplicate keys return
+  `{:error, :invalid_model_reconciliation}`.
+  The authorizer receives a portable proposal after its data checks and before
+  the codec, Model's no-IO resume preflight, and output profile checks. An
+  authorized proposal can still fail validation. The Store receipt confirms
+  the write.
   No Model request or after-model hook is executed by this operation.
   """
   def reconcile_model(store, id, effect_id, evidence, opts) when is_list(opts) do
-    config = opts[:continuation]
-
-    if is_map(config) do
+    with true <- options?(opts, @administrative_options.reconcile_model),
+         config when is_map(config) <- opts[:continuation] do
       config = config |> Map.put(:store, store) |> Map.put(:id, id)
       opts = Keyword.put(opts, :continuation, config)
 
-      administrative(store, id, :reconcile_model, opts, fn record ->
-        ExAgent.Continuation.ModelRecovery.payload(record, effect_id, evidence, opts)
-      end)
+      administrative(
+        store,
+        id,
+        :reconcile_model,
+        opts,
+        &ModelRecovery.payload(&1, effect_id, evidence),
+        &ModelRecovery.validate(&1, &2, opts)
+      )
     else
-      {:error, :invalid_model_reconciliation}
+      _ -> {:error, :invalid_model_reconciliation}
     end
   end
 
@@ -219,6 +405,9 @@ defmodule ExAgent.Continuation do
   new linked attempt. Pass a binding returned in `get/2`'s `:retryable_effects` and
   the usual operation/actor/authorize options, plus `accept_duplicate_risk: true`
   and a nonsecret visible-ASCII `:idempotency_key` (at most512 bytes).
+  The binding supplies the record ID and revision even if both keys are present
+  in a shared option list. Malformed or ambiguous options return
+  `{:error, :invalid_effect_retry}`.
 
   This only records the decision; resume still needs a new claim and intent ACK.
   The original intent/outcome stays literally uncertain in historical evidence.
@@ -227,7 +416,8 @@ defmodule ExAgent.Continuation do
   key. Context-free tools and unsupported Model transports reject retry before IO.
   """
   def retry_effect(store, id, binding, opts) when is_map(binding) and is_list(opts) do
-    with {:ok, data} <- ExAgent.Tool.JSON.normalize(binding) do
+    with true <- options?(opts, @administrative_options.retry_effect),
+         {:ok, data} <- ExAgent.Tool.JSON.normalize(binding) do
       opts =
         opts
         |> Keyword.put(:record_id, data["record_id"])
@@ -242,6 +432,9 @@ defmodule ExAgent.Continuation do
           opts[:accept_duplicate_risk]
         )
       end)
+    else
+      false -> {:error, :invalid_effect_retry}
+      {:error, _} = error -> error
     end
   end
 
@@ -263,6 +456,9 @@ defmodule ExAgent.Continuation do
        }}
     end)
   end
+
+  defp options?(opts, allowed),
+    do: Keyword.keyword?(opts) and match?({:ok, _}, Keyword.validate(opts, allowed))
 
   defp decision_payload(decision, opts) when decision in [:approve, :deny] do
     if Record.text?(opts[:approval_id]) and Record.text?(opts[:payload_hash]) do
@@ -302,12 +498,8 @@ defmodule ExAgent.Continuation do
     _, _ -> {:error, :unauthorized}
   end
 
-  defp status(%{"execution" => %{"state" => "claimed", "effects" => effects} = execution}) do
-    if Enum.any?(effects, fn {id, e} ->
-         ExAgent.Continuation.Retry.active_uncertain?(execution, id, e)
-       end),
-       do: :executing,
-       else: :claimed
+  defp status(%{"execution" => %{"state" => "claimed"} = execution}) do
+    if Record.unresolved?(execution), do: :executing, else: :claimed
   end
 
   defp status(%{"execution" => %{"state" => "ready", "progress" => progress}}),
@@ -316,7 +508,7 @@ defmodule ExAgent.Continuation do
   defp status(%{"execution" => %{"state" => state}}),
     do:
       Enum.find(
-        [:pending, :uncertain, :completed, :failed, :denied, :expired, :cancelled],
+        @stored_statuses,
         &(Atom.to_string(&1) == state)
       )
 
@@ -326,6 +518,11 @@ defmodule ExAgent.Continuation do
   Active/uncertain records are never deleted. Stop admissions and writers before
   using this for namespace removal; this is not a namespace-wide atomic operation.
   `before` is an exclusive UTC-millisecond retention cutoff. Actor is host supplied.
+  Each delete uses an operation ID that is free in the scanned revision.
+
+  If queue delivery starts a run when its ID is absent, keep its terminal record
+  through the last possible redelivery or manual retry. To prune earlier, first
+  retire the queue reference durably and drain deliveries already admitted.
   """
   def prune_page(store, before, actor_id, query \\ %{}) do
     with true <-
@@ -340,7 +537,7 @@ defmodule ExAgent.Continuation do
           command = %{
             "record_id" => record["record_id"],
             "operation" => "delete",
-            "operation_id" => "delete-#{record["revision"]}",
+            "operation_id" => prune_operation_id(record),
             "actor_id" => actor_id,
             "payload" => %{"before" => before}
           }
@@ -353,5 +550,12 @@ defmodule ExAgent.Continuation do
       false -> {:error, :invalid_retention}
       {:error, _} = error -> error
     end
+  end
+
+  defp prune_operation_id(%{"receipts" => receipts, "revision" => revision}) do
+    Enum.find_value(revision..(revision + map_size(receipts)), fn n ->
+      id = "delete-#{n}"
+      unless Map.has_key?(receipts, id), do: id
+    end)
   end
 end

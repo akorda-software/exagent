@@ -22,7 +22,8 @@ changes through a change function.
 
 ## Prerequisites
 
-Host app depends on `{:exagent, "~> 1.0"`. Typically each agent participant is a
+Use the dependency in [Install ExAgent](../../docs/guides/getting-started.md#install-exagent).
+Typically each agent participant is a
 long-lived `ExAgent.Server` (see `exagent-server`); humans are driven by your
 LiveView/channel.
 
@@ -123,7 +124,7 @@ advancing the turn (mid-turn changes). Finish the turn with `Session.end_turn/2`
 
 `start/1`, `current/1`, `participants/1`, `status/1` (`:created|:running|:paused|:closed|:done`),
 `read_state/1` (anyone, read-only), `take_turn/3`, `update_state/3` (no turn advance),
-`end_turn/2`, `handoff/2` (bypass policy — for rehydrate), `pause/1`, `resume/1`,
+`end_turn/2`, `handoff/2` (explicit turn transfer), `pause/1`, `resume/1`,
 `close/1`, `join/2`, `leave/2`.
 
 ## Turn policies
@@ -138,7 +139,7 @@ advancing the turn (mid-turn changes). Finish the turn with `Session.end_turn/2`
 
 Delegation (agent-as-tool; both runs' tokens counted together):
 
-For the unreleased major, use `chat_model` configured with explicit credentials
+Use `chat_model` configured with explicit credentials
 and the qualified tool profile from `exagent-run-agent`/README. Stock catalogue
 strings alone do not configure auth or enable tools.
 
@@ -159,7 +160,9 @@ Hand-off inside a session (bypasses the policy, emits `:session_turn_changed`):
 
 Topic `"exagent:session:<id>"` (`ExAgent.Event.session_topic/1`). Types:
 `:session_started · :participant_joined · :participant_left · :session_turn_changed ·
-:shared_state_updated · :session_paused · :session_resumed · :session_closed`.
+:shared_state_updated · :session_paused · :session_resumed · :session_done · :session_closed`.
+When the turn policy is exhausted, `:session_done` reports the transition and
+its checkpoint status in `payload.persistence`. The process stays alive.
 Events carry ids/status, **never the bulk `shared_state`** — read it with `read_state/1`.
 
 ## Gotchas
@@ -175,10 +178,9 @@ Events carry ids/status, **never the bulk `shared_state`** — read it with `rea
   checkpointed to a store must be JSON-portable (no pids/secrets/closures).
 - A participant leaving **mid-turn** auto-forfeits the turn and advances (or ends
   the session if the roster is empty) — no deadlock.
-- On rehydrate from a `store:`, only the **serializable coordination state**
-  (shared_state, turn position, roster ids/kinds) is restored — the **live `ref`s
-  come from `:participants`** you pass on restart. Use `handoff/2` to restore the
-  exact turn owner (the policy would otherwise compute its own "first").
+- On restart, Session restores the shared state, turn owner, policy cursor and
+  roster from the confirmed snapshot. Supply live refs in `:participants`.
+  Use `handoff/2` when you intend to transfer the turn.
 
 ## Validation
 
@@ -195,5 +197,5 @@ Events carry ids/status, **never the bulk `shared_state`** — read it with `rea
   `participant_id` isn't the current one; rebuild the handle for `current/1`.
 - Session stuck (no one acts) → the current participant left or its policy state
   is empty; `leave/2` auto-advances, but check `status/1` isn't `:paused`.
-- Lost turn owner after restart/rehydrate → call `handoff/2` with the persisted
-  owner id once the session is `:running`.
+- Unexpected turn owner after restart → check the Store, namespace and session ID,
+  then read `Session.status/1` and `Session.current/1` from the restored session.

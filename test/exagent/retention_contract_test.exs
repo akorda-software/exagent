@@ -1,6 +1,6 @@
 defmodule ExAgent.RetentionContractTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Message, RunError, Server, Tool}
+  alias ExAgent.{Message, RequestError, RunError, Server, Tool}
   alias ExAgent.Message.{Part, Request, Response, Usage}
 
   defmodule Model do
@@ -32,7 +32,7 @@ defmodule ExAgent.RetentionContractTest do
         fn ->
           case request(m, history, settings, params) do
             {:ok, r, next} -> m.deltas ++ [{:response, r, next}]
-            {:error, _} = error -> [error]
+            {:error, _} = error -> m.deltas ++ [error]
           end
         end,
         fn
@@ -90,7 +90,11 @@ defmodule ExAgent.RetentionContractTest do
   defmodule Events do
     @behaviour ExAgent.PubSub
     def subscribe(_, _), do: :ok
-    def broadcast(owner, _, event), do: send(owner, {:retention_event, event}) && :ok
+
+    def broadcast(owner, _, event) do
+      send(owner, {:retention_event, event})
+      :ok
+    end
   end
 
   setup do
@@ -169,6 +173,52 @@ defmodule ExAgent.RetentionContractTest do
     assert count(j, :effect) == 0
   end
 
+  test "Server history keeps only the returned slice of a tool's binary", %{journal: j} do
+    read = fn ->
+      buffer = :binary.copy("é", 1_048_576)
+      binary_part(buffer, 128, 200)
+    end
+
+    a = agent(j, [response([call("read")]), text("done")], read)
+    server = start_supervised!({Server, agent: a})
+    assert {:ok, %{status: :succeeded}} = Server.chat(server, "read")
+
+    assert [%Part.ToolReturn{content: slice}] =
+             Enum.filter(Message.parts(Server.history(server)), &is_struct(&1, Part.ToolReturn))
+
+    assert slice == String.duplicate("é", 100)
+    assert :binary.referenced_byte_size(slice) == byte_size(slice)
+  end
+
+  test "structured tool returns release the source buffers and share repeated slices", %{
+    journal: j
+  } do
+    read = fn ->
+      key = binary_part(:binary.copy("a", 1_048_576), 100, 160)
+      value = binary_part(:binary.copy("b", 2_097_152), 100, 200)
+      %{rows: [%{key => List.duplicate(value, 8)}]}
+    end
+
+    a = agent(j, [response([call("read")]), text("done")], read)
+    server = start_supervised!({Server, agent: a})
+    assert {:ok, %{status: :succeeded, request_count: 2}} = Server.chat(server, "read")
+
+    assert [%Part.ToolReturn{content: %{rows: [row]}}] =
+             Enum.filter(Message.parts(Server.history(server)), &is_struct(&1, Part.ToolReturn))
+
+    [{key, values}] = Map.to_list(row)
+    assert key == String.duplicate("a", 160)
+    assert values == List.duplicate(String.duplicate("b", 200), 8)
+    assert :binary.referenced_byte_size(key) == 160
+    assert Enum.all?(values, &(:binary.referenced_byte_size(&1) == 200))
+
+    :erlang.garbage_collect(server)
+    {:binary, refs} = Process.info(server, :binary)
+    distinct = Enum.uniq_by(refs, &elem(&1, 0))
+    refute Enum.any?(distinct, fn {_, size, _} -> size in [1_048_576, 2_097_152] end)
+    assert Enum.count(distinct, fn {_, size, _} -> size == 200 end) <= 1
+  end
+
   test "one confirmed oversized effect is omitted, bounded and never replayed across surfaces", %{
     journal: j
   } do
@@ -220,6 +270,36 @@ defmodule ExAgent.RetentionContractTest do
     assert p.tool_calls == 0
     assert count(j, :effect) == 0
     assert size(p.messages) <= 1024
+  end
+
+  test "a tool return reservation reports the payload limit before dispatch", %{journal: j} do
+    agent = agent(j, [response([call("a")])], "small")
+
+    assert {:error,
+            %RunError{
+              reason:
+                {:retention_limit_exceeded, %{boundary: :tool_return, bytes: needed, limit: 2048}},
+              partial: partial
+            }} = ExAgent.run(agent, "go", max_payload_bytes: 2048)
+
+    assert needed > 2048
+    assert partial.tool_calls == 0
+    assert count(j, :effect) == 0
+  end
+
+  test "insufficient batch history takes precedence over a small payload limit", %{journal: j} do
+    agent = agent(j, [response([call("a"), call("b")])], "small")
+
+    assert {:error,
+            %RunError{
+              reason:
+                {:retention_limit_exceeded, %{boundary: :history, bytes: needed, limit: 8192}},
+              partial: partial
+            }} = ExAgent.run(agent, "go", max_payload_bytes: 2048, max_history_bytes: 8192)
+
+    assert needed > 8192
+    assert partial.tool_calls == 0
+    assert count(j, :effect) == 0
   end
 
   test "parallel oversized outcomes retain every confirmed identity under aggregate H", %{
@@ -540,6 +620,61 @@ defmodule ExAgent.RetentionContractTest do
     refute inspect(%{error | partial: public(p)}) =~ "private"
     assert count(j, :effect) == 1
     assert count(j, :request) == 1
+  end
+
+  test "Server preserves the provider error and usable model with malformed optional diagnostics",
+       %{journal: j} do
+    error = %RequestError{provider: :test, reason: :overloaded, status: 503, retry_after_ms: 125}
+
+    for field <- [:model, :partial_response], stream? <- [false, true] do
+      updated = %Model{journal: j, script: [text("advanced")]}
+      invalid = %{"private" => "malformed optional field"}
+
+      raw_error =
+        case field do
+          :model -> %{error | model: invalid}
+          :partial_response -> %{error | model: updated, partial_response: invalid}
+        end
+
+      attempts = :atomics.new(1, [])
+
+      model = %Model{
+        journal: j,
+        script: [
+          fn ->
+            if :atomics.add_get(attempts, 1, 1) == 1,
+              do: {:error, raw_error},
+              else: text("previous")
+          end
+        ],
+        deltas: [{:text_delta, "preview"}]
+      }
+
+      server =
+        start_supervised!(
+          {Server, agent: ExAgent.new(model: model), agent_id: "error-#{field}-#{stream?}"}
+        )
+
+      assert {:error, %RunError{reason: {:model_request_failed, ^error}, partial: partial}} =
+               Server.chat(server, "first", stream_text: stream?)
+
+      {expected_model, expected_output} =
+        if field == :model, do: {model, "previous"}, else: {updated, "advanced"}
+
+      assert partial.model == expected_model
+      assert partial.request_count == 1
+      assert partial.usage_status == :partial
+
+      if stream?,
+        do: assert(Response.text(partial.pending_response) == "preview"),
+        else: assert(is_nil(partial.pending_response))
+
+      assert {:ok, %{output: ^expected_output, request_count: 1}} =
+               Server.chat(server, "second", stream_text: stream?)
+    end
+
+    assert count(j, :request) == 8
+    assert count(j, :closed) == 4
   end
 
   test "bounded incomplete responses preserve their cause when the duplicate error copy exceeds 4KiB",

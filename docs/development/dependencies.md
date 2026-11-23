@@ -1,6 +1,113 @@
 # Dependencias
 
-## Revisión vigente — 2026-11-17, release 2.3.0
+## LiveView en la demo de aprobaciones — 2026-11-20
+
+La demo distribuida en `examples/approval_demo` usa `~> 1.2.14` para instalar
+una revisión de la rama 1.2 que contiene la corrección de autorización de
+Phoenix. La aplicación de pruebas del repositorio fija exactamente 1.2.14 y
+el verificador comprueba la versión cargada. LiveView es una dependencia de
+esas aplicaciones opcionales. [Aviso del mantenedor](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-v4p7-3pm2-wq6c)
+
+## Actualización de IDNA — 2026-11-20
+
+El TAR anterior resolvía `idna 7.1.0` en una aplicación sin lock. La Erlang
+Ecosystem Foundation identifica 8.0.0 como la primera versión corregida para
+CVE-2026-117678. JSV 0.28 permite esa versión y también versiones anteriores.
+ExAgent exige JSV 0.28.x y declara `idna ~> 8.0` como requisito opcional.
+Hex aplica el requisito cuando JSV incorpora IDNA al grafo del consumidor.
+Un host que fija 7.x debe actualizar esa restricción y resolver el lock.
+[Aviso de la EEF](https://cna.erlef.org/cves/CVE-2026-117678.html)
+
+En `Tool.validate_args/2`, un objeto con una propiedad adicional prohibida
+sigue devolviendo errores con `path`, `keyword` y `message`. JSV 0.28 pone la
+explicación específica en la ruta de la propiedad. Los consumidores que
+comparaban el texto literal deben revisar esa aserción. La prueba de
+compatibilidad también cubrió la ausencia de una clave obligatoria, un objeto
+válido y el rechazo de un esquema con claves duplicadas en `required`.
+[Cambios de JSV 0.28](https://github.com/lud/jsv/blob/v0.28.0/CHANGELOG.md)
+
+## Compatibilidad con Jido Action — 2026-11-18
+
+En una aplicación aislada, Hex rechazó la combinación del TAR de ExAgent con
+`jido_action == 2.4.0`. Jido Action pide `zoi ~> 0.18.11` y ReqLLM 1.30.0
+pide `zoi ~> 0.19.0`. [Jido Action 2.4.0](https://hex.pm/packages/jido_action/2.4.0)
+y [ReqLLM 1.30.0](https://hex.pm/packages/req_llm/1.30.0).
+
+Con `jido_action ~> 2.0` y sin overrides, Hex eligió 2.3.2, ReqLLM 1.30.0 y
+Zoi 0.19.0. Una acción aritmética de esa versión, expuesta por `Tool.new/1`,
+devolvió 5,0 para 2,0 + 3,0. Un argumento de tipo incorrecto produjo
+`:validation_error` antes de invocar la acción. Esta comprobación cubre una
+acción pura en ese conjunto de versiones. Se revisará la receta cuando una
+versión estable de Jido Action vuelva a compartir el rango de Zoi del backend
+de ExAgent, o al cualificar un nuevo ReqLLM.
+
+El 19 de noviembre Hex también rechazó instalar `jido_signal == 2.3.2` junto
+con ExAgent por el mismo conflicto de Zoi. En dos VM locales, ExAgent proyectó
+`:run_started` y `:run_finished` a un archivo JSON y un suscriptor del bus de
+Jido recibió ambos mediante `Jido.Signal.new/1` y `Jido.Signal.Bus.publish/2`,
+con sus ID, tiempos y correlación originales. La prueba cubre esos dos avisos
+y deja el transporte y la recuperación tras desconexión a la aplicación.
+[Jido Signal 2.3.2](https://hex.pm/packages/jido_signal/2.3.2)
+
+## Instalación desde cero — 2026-11-18
+
+La instalación base del TAR con dependencias resueltas desde cero emitió
+15 avisos de TOML 0.7.0 en Elixir 1.18.4. En Elixir 1.20 emitió 19 de TOML
+y 19 de WebSockex 0.5.1. El perfil exportador añadió avisos de gproc 1.2.0.
+TOML entra por llm_db, WebSockex por ReqLLM y gproc por grpcbox. Las
+pruebas de ejecución de los cinco perfiles pasaron y el control de
+compilación estricta terminó con código 1.
+
+ReqLLM 1.31.0 conserva WebSockex y exige llm_db 2026.11.4, que conserva
+TOML. En el TAR oficial, `handle_generation_response/2` sigue construyendo
+el error HTTP buffered sin las cabeceras necesarias para `Retry-After`.
+El lock del 18 de noviembre pasó `mix hex.audit` y 229 pruebas offline de adaptador,
+streaming, contabilidad, fallback y observabilidad con ReqLLM 1.30.0.
+En esa revisión se conservó el requisito de 1.30. La revisión de 1.31 fue de código y
+metadatos. Al probar esa línea, los cambios relevantes para ExAgent son
+los argumentos finales de herramientas, la procedencia del coste y el
+plazo total de los reintentos. [Cambios oficiales de ReqLLM 1.31.0](https://github.com/agentjido/req_llm/compare/v1.30.0...v1.31.0).
+
+### Prueba local de ReqLLM 1.31.0 — 2026-11-20
+
+En una copia desechable con Elixir 1.20.0/OTP 29, Hex resolvió ReqLLM 1.31.0,
+llm_db 2026.11.4 y Finch 0.25.0. Pasaron 256 de las 261 pruebas seleccionadas.
+Las otras cinco fijaban metadatos de 1.30.0. La versión candidata conservó la
+firma de Google, marcó como inválida la raíz JSON `[]` y dejó de marcar como
+inválidos los argumentos que forman un objeto válido al reunir los fragmentos.
+Al ajustar únicamente esas expectativas en la copia pasaron los cinco casos,
+incluidas la aprobación, la reanudación y la comprobación de efecto único.
+Los controles existentes siguieron rechazando los fragmentos malformados.
+
+En el servidor HTTP local, ambas versiones estimaron 0,2 céntimos por catálogo.
+Con un cargo explícito de 0,125 USD en la respuesta, ExAgent obtuvo 0,2 céntimos
+con 1.30.0 y 12,5 con 1.31.0. Un cargo explícito de cero dio 0,2 y 0,
+respectivamente. ExAgent clasificó los importes como estimados en ambos casos.
+Con un presupuesto de cinco céntimos, la primera versión completó dos peticiones
+y una invocación de herramienta. La candidata detuvo el run tras la primera
+petición, antes del efecto. Ante un 503 y un plazo de 500 ms, con un backoff que
+excedía el plazo, ambas enviaron un solo POST. El control con margen completó
+el segundo POST. La prueba cubre respuestas locales y los perfiles ensayados.
+
+Ante la diferencia de admisión presupuestaria, el checkout adopta
+`req_llm ~> 1.31.0` y llm_db 2026.11.4. El lock conserva Finch 0.24.0.
+Se mantienen el sobre de argumentos y los controles de capacidades por perfil.
+Con este lock y la regresión presupuestaria pasaron 262 pruebas focalizadas.
+Una llamada con argumentos fragmentados se pausó en 1.30 y se reanudó en 1.31,
+y se comprobó también el sentido inverso. En ambas direcciones coincidió el
+binding y se completó la continuación en dos POST y un efecto. El catálogo
+local pasó de 10.276 a 10.282 identificadores de proveedor y modelo, con seis
+altas y ninguna baja.
+
+El TAR `1fa352932b5b40bd788b090fe761f9e9010a9ce466f66f529f2d3184ef079598`
+pasó los ocho contratos de ejecución en cada uno de los cuatro perfiles de
+consumidor con Elixir 1.18.4/OTP 28 y 1.20.0/OTP 29 (64 en total).
+La instalación sin lock resolvió Finch 0.25.0. Los dos diagnósticos estrictos
+terminaron con código 1 por avisos de dependencias. TOML emitió 15 por perfil
+en 1.18.4. En 1.20.0, TOML y WebSockex emitieron 19 cada uno por perfil,
+y gproc añadió nueve en el perfil exportador.
+
+## Revisión del lock — 2026-11-17, release 2.3.0
 
 `hex.outdated --all` sobre el lock de 2.2.4: sólo `telemetry` 1.4.2 → 1.4.3 y
 `nimble_pool` 1.1.0 → 1.2.0 (transitivas) tienen versión nueva permitida;

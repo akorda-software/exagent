@@ -1,14 +1,15 @@
 defmodule ExAgent.Continuation.ModelRecovery do
   @moduledoc false
   alias ExAgent.{Message, Retention}
-  alias ExAgent.Continuation.{Frame, Outcome, ScopeLedger}
+  alias ExAgent.Continuation.{Frame, Outcome, Retry, ScopeLedger}
   alias ExAgent.Message.Usage
 
-  def payload(record, effect_id, evidence, opts) do
+  def payload(record, effect_id, evidence) do
     effect = record["execution"]["effects"][effect_id]
     runtime = record["execution"]["progress"]["runtime"]
 
     with %{"intent" => %{"kind" => "model", "call_id" => request, "payload" => intent}} <- effect,
+         false <- Retry.retired?(record["execution"], effect_id),
          true <- intent["phase"] == "model_dispatch",
          :ok <- Frame.validate(runtime),
          %{} = frame <- Frame.node(runtime, intent["run_id"]),
@@ -20,8 +21,10 @@ defmodule ExAgent.Continuation.ModelRecovery do
                [:accounting, :model_data, :response]
              ],
          %Message.Response{} = response <- evidence[:response],
+         true <- Message.Response.validate_tool_call_ids(response) == :ok,
          true <- Retention.executable?([response]),
-         {:ok, [%Message.Response{} = response]} <- Message.from_json(Message.to_json([response])),
+         {:ok, json} <- Message.checkpoint_response_json(response),
+         {:ok, [%Message.Response{} = response]} <- Message.from_json(json),
          {:ok, model_data} <- ExAgent.Tool.JSON.normalize(evidence[:model_data]),
          {:ok, scope} <-
            ScopeLedger.reconcile_request(
@@ -42,34 +45,41 @@ defmodule ExAgent.Continuation.ModelRecovery do
       {snapshot, runtime} = put_snapshot(record, runtime, intent["run_id"], saved)
       {:ok, snapshot, runtime} = refresh_usage(snapshot, runtime, record["execution"]["progress"])
       progress = Map.put(record["execution"]["progress"], "runtime", runtime)
-      outcome = Outcome.model(response, model_data)
 
-      candidate =
-        record
-        |> Map.put("snapshot", snapshot)
-        |> put_in(["execution", "progress"], progress)
-        |> put_in(["execution", "effects", effect_id, "state"], "confirmed")
-        |> put_in(["execution", "effects", effect_id, "outcome"], outcome)
-        |> put_in(["execution", "state"], "ready")
-
-      target =
-        if intent["run_id"] == runtime["run_id"],
-          do: candidate,
-          else: Frame.child_record(candidate, intent["run_id"])
-
-      with :ok <- ExAgent.validate_model_reconciliation(opts[:agent], target, opts[:continuation]) do
-        {:ok,
-         %{
-           "effect_id" => effect_id,
-           "outcome" => outcome,
-           "snapshot" => snapshot,
-           "progress" => progress
-         }}
-      end
+      {:ok,
+       %{
+         "effect_id" => effect_id,
+         "outcome" => Outcome.model(response, model_data),
+         "snapshot" => snapshot,
+         "progress" => progress
+       }}
     else
+      {:error, :invalid_checkpoint_response} -> {:error, :invalid_model_reconciliation}
       {:error, _} = error -> error
       _ -> {:error, :invalid_model_reconciliation}
     end
+  rescue
+    _ -> {:error, :invalid_model_reconciliation}
+  end
+
+  def validate(record, payload, opts) do
+    effect_id = payload["effect_id"]
+    run_id = record["execution"]["effects"][effect_id]["intent"]["payload"]["run_id"]
+
+    candidate =
+      record
+      |> Map.put("snapshot", payload["snapshot"])
+      |> put_in(["execution", "progress"], payload["progress"])
+      |> put_in(["execution", "effects", effect_id, "state"], "confirmed")
+      |> put_in(["execution", "effects", effect_id, "outcome"], payload["outcome"])
+      |> put_in(["execution", "state"], "ready")
+
+    target =
+      if run_id == payload["progress"]["runtime"]["run_id"],
+        do: candidate,
+        else: Frame.child_record(candidate, run_id)
+
+    ExAgent.validate_model_reconciliation(opts[:agent], target, opts[:continuation])
   rescue
     _ -> {:error, :invalid_model_reconciliation}
   end

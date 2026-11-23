@@ -80,9 +80,13 @@ defmodule ExAgent.ExecutionScopeSequenceTest do
             ExAgent.run(agent, "go", run_opts ++ [estimate_cost: price(journal, [1])])
           end)
 
-        {started, rejected} = launch_leaves(width, tag, seed)
+        # Strict accounting blocks later tool workers while the first leaf's
+        # cost is unknown. Keep the first wave's model-admission oracle.
+        first_wave = min(width, System.schedulers_online())
+        launched = if @constraint == :budget, do: first_wave, else: width
+        {started, rejected} = launch_leaves(launched, tag, seed)
         assert length(started) == admitted
-        assert length(rejected) == width - admitted
+        assert length(rejected) == launched - admitted
 
         for {_, reason} <- rejected do
           case @constraint do
@@ -106,6 +110,19 @@ defmodule ExAgent.ExecutionScopeSequenceTest do
 
         assert Enum.sort(for {path, _, _} <- requests, length(path) == depth + 1, do: path) ==
                  Enum.sort(Enum.map(started, &elem(&1, 0)))
+
+        if @constraint == :budget do
+          refute_received {:ready, ^tag, _, _}
+
+          assert [outcome] =
+                   for({:result, path, outcome} <- events, length(path) == depth, do: outcome)
+
+          outcomes =
+            for %Part.ToolReturn{status: status} <- Message.parts(partial(outcome).messages),
+                do: status
+
+          assert Enum.count(outcomes, &(&1 == :not_executed)) == width - launched
+        end
 
         assert_subtotals(events, result)
       end

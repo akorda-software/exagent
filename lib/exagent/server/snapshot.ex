@@ -7,7 +7,6 @@ defmodule ExAgent.Server.Snapshot do
   not redact secrets contained in messages, metadata or provider data.
   """
   alias ExAgent.{Message, SnapshotData}
-  alias ExAgent.Message.{Part, Request, Response, Usage}
 
   @derive Jason.Encoder
   @enforce_keys [:agent_id]
@@ -57,41 +56,18 @@ defmodule ExAgent.Server.Snapshot do
 
   def messages(%__MODULE__{message_history: binary}) when is_binary(binary) do
     case Message.from_json(binary) do
-      {:ok, messages} when is_list(messages) ->
-        if Enum.all?(messages, &valid_message?/1),
-          do: {:ok, messages},
-          else: {:error, :invalid_history}
-
-      _ ->
-        {:error, :invalid_history}
+      {:ok, _} = ok -> ok
+      {:error, _} -> {:error, :invalid_history}
     end
-  rescue
-    _ -> {:error, :invalid_history}
   end
 
   def messages(_), do: {:error, :invalid_history}
 
-  # The Message decoder is polymorphic; validate the protocol tree at its boundary.
-  # Content/args are application JSON, not additional protocol nodes to traverse.
-  defp valid_message?(%Request{parts: parts}) when is_list(parts),
-    do: Enum.all?(parts, &request_part?/1)
-
-  defp valid_message?(%Response{parts: parts, usage: usage}) when is_list(parts),
-    do: (is_nil(usage) or is_struct(usage, Usage)) and Enum.all?(parts, &response_part?/1)
-
-  defp valid_message?(_), do: false
-
-  defp request_part?(%mod{}) when mod in [Part.System, Part.User, Part.ToolReturn, Part.Retry],
-    do: true
-
-  defp request_part?(_), do: false
-  defp response_part?(%mod{}) when mod in [Part.Text, Part.Thinking, Part.ToolCall], do: true
-  defp response_part?(_), do: false
-
   def usage_struct(%__MODULE__{usage: usage}),
     do: usage |> SnapshotData.usage_map() |> SnapshotData.usage_struct()
 
-  defp from_map(map) do
+  @doc false
+  def from_map(map) do
     version = Map.get(map, "version", 1)
     usage = Map.get(map, "usage", %{})
 

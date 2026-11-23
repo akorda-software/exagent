@@ -14,6 +14,15 @@ defmodule ExAgent.Session.TurnPolicy do
   Custom persistence requires the opt-in versioned data codec callbacks; stored
   bytes never select a module to load or execute.
 
+  `init/1` receives the initial participants in the order supplied by the host.
+  Later callbacks receive the current roster in `context.participants`. Its
+  enumeration order is unspecified. Keep any scheduling order and cursor in
+  the policy state.
+
+  Session can call `can_act?/3` to admit the current actor and again to validate
+  the next actor before saving the turn. Treat it as a repeatable query. Advance
+  the cursor in the state returned by `next_participant/2`.
+
   ## Callbacks
 
     * `init/1`              — build the policy state from options. `opts` carries

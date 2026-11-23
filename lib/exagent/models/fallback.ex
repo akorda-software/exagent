@@ -10,48 +10,87 @@ defmodule ExAgent.Models.Fallback do
 
   Each model request tries `models` in order. A candidate whose optional
   no-IO continuation preflight reports `:continuation_target_mismatch` is
-  skipped without a request or retry. Other preflight errors do not authorize
-  skipping a model; its normal request path retains its error handling. Models
-  without that callback keep their ordinary request behavior. A model is retried up to
+  skipped without a request or retry. Other preflight errors end the request
+  before dispatching that candidate, including a later candidate's preflight
+  inside a nested fallback. Ordinary runs can use candidates without a
+  preflight callback.
+  When a run opens its execution scope, an invalid fallback group fails with
+  `{:model_request_failed, {:invalid_option, field}}` before the first request
+  is counted. Explicit continuation preflight returns `{:invalid_option, field}`
+  as the error reason.
+  Persisted continuations require the callback on every candidate, including
+  models in nested fallbacks. Selection calls validators in order and stops at
+  the first acceptance or terminal error. A model is retried up to
   `:max_retries` times with exponential backoff (`:backoff_ms` doubling up to
   `:max_backoff_ms`, with jitter) and then the next model is tried at once. Only
   failures that returned no output are retried or fall back:
 
     * `ExAgent.RequestError` with an HTTP status in `:retry_statuses` (default
       408, 429, 500, 502, 503, 504 and 529) and no partial response;
-    * with `retry_transport: true`, also connection failures
-      (`RequestError.transport` set) and total timeouts. The provider may already
+    * with `retry_transport: true`, also connection failures, a timeout
+      waiting for the first stream event, and total timeouts. The provider may already
       have processed (and billed) such a request, so this is opt-in.
 
   A gateway may still bill an upstream attempt behind a 502 or 504. Other
   errors, including configuration errors detected before IO, return
   immediately. A streaming request is retried only when its first event is a
   retryable error; once output has been emitted the stream is committed.
+  A buffered result that violates `c:ExAgent.Model.request/4` ends the request
+  with `{:invalid_model_result, result}` before the response or candidate state
+  is used.
+
+  A retryable HTTP error can supply `RequestError.retry_after_ms`. The same
+  candidate waits for at least this delay. Time spent in synchronous retry
+  telemetry handlers counts toward the wait. If the hint exceeds
+  `:max_backoff_ms`, or the retry delay with or without a hint cannot fit
+  before the run deadline, Fallback skips the candidate's remaining retries
+  and can send a request to the next configured model immediately.
 
   The loop counts one admitted model request however many attempts it makes.
-  Each attempt keeps `settings.timeout` as its receive timeout; the run
+  When a candidate supplies updated state in `RequestError.model`, Fallback
+  retains it in the group and checks that state's optional continuation
+  preflight before retrying the candidate. The retry event and backoff
+  precede this check. Its own
+  `RequestError.model` is the updated group when any attempt reported state.
+  If an earlier dispatched attempt failed without a usage report, the
+  answering candidate's usage is partial, including usage supplied in
+  `RequestError.partial_response`. Strict metric limits can then stop the
+  run before tools execute.
+  Each ReqLLM candidate inherits its own receive timeout when `settings.timeout`
+  is nil. The remaining run time caps the selected timeout. The run
   deadline (`ModelRequestParameters.deadline`) bounds all attempts together, so
-  retries never outlive it. Every retry emits `[:exagent, :model, :retry]`
-  telemetry.
+  an expired deadline stops selection before the next candidate's preflight
+  or dispatch. A preflight already running can finish. If selection exhausts
+  the deadline, the caller receives the last dispatched error, or a total
+  timeout when no attempt supplied one. A retry decision emits
+  `[:exagent, :model, :retry]` telemetry before the wait and preflight.
 
   Different models only accept each other's responses in the history when
   configured for it, e.g. `ExAgent.Models.ReqLLM` with `foreign_history:
   :portable`; otherwise incompatible candidates are skipped and the request
   fails if none accepts the history. This lets a persisted history from a
-  backup continue with that compatible model. Malformed history and other
+  backup continue with that compatible model. If selection ends with only
+  skipped candidates after a dispatched request failed, Fallback returns that
+  provider error. If every candidate was skipped, it returns the first
+  mismatch. Malformed history and other
   configuration errors remain terminal. The profile is the intersection of the models' profiles.
-  `model_name/1` and `system/1` report the first model; each response keeps
-  the name of the model that produced it. An explicit `estimate_cost`
-  callback receives this fallback model, not the model that served the
-  request, so price per response (`model_name`) or rely on usage reported by
-  the models.
+  `model_name/1` and `system/1` report the first model. A two-argument
+  `estimate_cost` callback receives this fallback struct and the usage.
+  To budget across candidates with different prices, pass the highest input
+  rate and highest output rate across `models` to `ExAgent.CostGuard.estimator/1`.
+  After the run, each response's `model_name` is available for reconciliation
+  when the adapter supplies it.
 
-  `models` must be model structs (resolve spec strings with
-  `ExAgent.Model.resolve/2` first); build the struct with `new/1`.
+  Build the group with `new/1`. Each leaf model must export `request/4`,
+  `model_name/1` and `system/1`. Resolve catalogue entries and spec
+  strings with `ExAgent.Model.resolve/2` first. The group checks its
+  full candidate tree before dispatching. A provider error carrying an
+  unusable replacement model struct ends the group with its prior usable state.
   """
   @behaviour ExAgent.Model
 
-  alias ExAgent.{Model, ModelProfile, ModelSettings, RequestError}
+  alias ExAgent.{Model, ModelProfile, RequestError}
+  alias ExAgent.Message.{Response, Usage}
 
   @retry_statuses [408, 429, 500, 502, 503, 504, 529]
 
@@ -71,42 +110,75 @@ defmodule ExAgent.Models.Fallback do
           retry_transport: boolean()
         }
 
-  @doc "Builds a fallback model, raising `ArgumentError` on invalid options."
+  @doc """
+  Builds a fallback model. Duplicate options and invalid field values raise
+  `ArgumentError`. To override defaults, pass `Keyword.merge(defaults, overrides)`.
+  """
   @spec new(keyword()) :: t()
   def new(opts) do
-    model = struct!(__MODULE__, opts)
+    fields = ExAgent.Options.unique(opts, "Models.Fallback")
+    model = struct!(__MODULE__, fields)
 
-    case validate(model) do
-      :ok -> model
-      {:error, reason} -> raise ArgumentError, "invalid fallback model: #{inspect(reason)}"
+    case validate_tree(model) do
+      :ok ->
+        model
+
+      {:error, {:invalid_option, :models}} ->
+        raise ArgumentError,
+              "invalid fallback model: :models must contain executable model structs. " <>
+                "Resolve catalogue entries with ExAgent.Model.resolve/2"
+
+      {:error, reason} ->
+        raise ArgumentError, "invalid fallback model: #{inspect(reason)}"
     end
   end
 
   @impl true
   def request(model, messages, settings, params) do
-    with :ok <- validate(model) do
-      attempt(model, messages, settings, params, fn child, settings ->
-        case Model.request(child, messages, settings, params) do
-          {:ok, response, child} -> {:ok, child, response}
-          {:error, reason} -> {:error, reason}
-          other -> {:error, {:invalid_model_result, other}}
+    with :ok <- validate_tree(model),
+         do: public_result(run_group(model, messages, settings, params))
+  end
+
+  defp run_group(model, messages, settings, params) do
+    attempt(model, messages, settings, params, fn child, settings ->
+      result =
+        case child do
+          %__MODULE__{} -> run_group(child, messages, settings, params)
+          _ -> Model.request(child, messages, settings, params)
         end
-      end)
-      |> case do
-        {:ok, index, child, response} -> {:ok, response, put_model(model, index, child)}
-        {:error, _} = error -> error
+
+      case result do
+        {:ok, %Response{} = response, %_{} = updated} ->
+          if validate_candidate(updated) == :ok,
+            do: {:ok, updated, response},
+            else: {:error, {:invalid_model_result, result}}
+
+        {:error, _} = error ->
+          error
+
+        {:terminal_error, _} = error when is_struct(child, __MODULE__) ->
+          error
+
+        :expired when is_struct(child, __MODULE__) ->
+          :expired
+
+        other ->
+          {:error, {:invalid_model_result, other}}
       end
+    end)
+    |> case do
+      {:ok, index, child, response, {current, _}, partial?} ->
+        {:ok, response_coverage(response, partial?), put_model(current, index, child)}
+
+      error ->
+        error
     end
   end
 
   @impl true
   def request_stream(model, messages, settings, params) do
-    with :ok <- validate(model) do
-      Stream.resource(
-        fn -> open_stream(model, messages, settings, params) end,
-        &next_stream(&1, model),
-        &close_stream/1
-      )
+    with :ok <- validate_tree(model) do
+      group_stream(model, messages, settings, params, :public)
     end
   end
 
@@ -132,12 +204,21 @@ defmodule ExAgent.Models.Fallback do
     }
   end
 
-  # Resumable when any model accepts the history; otherwise the first error.
   @impl true
-  def validate_resume(%{models: models}, messages, settings, params) do
-    results = Enum.map(models, &Model.validate_resume(&1, messages, settings, params))
-    if :ok in results, do: :ok, else: hd(results)
+  def validate_resume(%__MODULE__{} = model, messages, settings, params) do
+    with :ok <- validate_tree(model) do
+      if preflight_tree?(model),
+        do: project_error(select(model, messages, settings, params, nil), {model, false}),
+        else: {:error, :model_continuation_preflight_required}
+    end
   end
+
+  defp preflight_tree?(%__MODULE__{models: [_ | _] = models}),
+    do: Enum.all?(models, &preflight_tree?/1)
+
+  defp preflight_tree?(%__MODULE__{}), do: false
+  defp preflight_tree?(%_{} = child), do: Model.resume_preflight?(child)
+  defp preflight_tree?(_), do: false
 
   @impl true
   def continuation_binding(%{models: models}) do
@@ -159,26 +240,27 @@ defmodule ExAgent.Models.Fallback do
 
   # --- attempts --------------------------------------------------------------
 
-  defp attempt(model, messages, settings, params, fun) do
-    plan =
-      for {_, index} <- Enum.with_index(model.models),
-          retry <- 0..model.max_retries,
-          do: {index, retry}
-
-    attempt(plan, model, messages, settings, params, fun, nil)
+  # Selection for a nested group is also used by ordinary requests, where leaf
+  # adapters may have no continuation callback.
+  defp select(model, messages, settings, params, deadline) do
+    Enum.reduce_while(model.models, nil, fn child, skipped ->
+      case candidate_preflight(child, messages, settings, params, deadline) do
+        {:skip, error} -> {:cont, skipped || error}
+        result -> {:halt, result}
+      end
+    end)
   end
 
-  defp attempt([], _model, _messages, _settings, _params, _fun, error), do: error
+  defp candidate_preflight(child, messages, settings, params, deadline) do
+    result =
+      cond do
+        not fits_deadline?(0, deadline) -> :expired
+        is_struct(child, __MODULE__) -> select(child, messages, settings, params, deadline)
+        Model.resume_preflight?(child) -> Model.validate_resume(child, messages, settings, params)
+        true -> :ok
+      end
 
-  defp attempt([{index, retry} | rest], model, messages, settings, params, fun, skipped) do
-    child = Enum.at(model.models, index)
-
-    preflight =
-      if retry == 0,
-        do: Model.validate_resume(child, messages, settings, params),
-        else: :ok
-
-    case preflight do
+    case result do
       {:error,
        %RequestError{
          reason: :continuation_target_mismatch,
@@ -186,43 +268,155 @@ defmodule ExAgent.Models.Fallback do
          transport: nil,
          partial_response: nil
        }} = error ->
-        # Selection is not an attempt: do not spend retries or emit retry
-        # telemetry for a candidate that cannot accept this history. Validate
-        # only the candidate reached, never an unused backup's configuration.
-        rest = Enum.drop_while(rest, fn {next, _} -> next == index end)
-        attempt(rest, model, messages, settings, params, fun, skipped || error)
+        {:skip, error}
 
-      _ ->
-        execute_attempt(index, retry, rest, model, messages, settings, params, fun)
+      result ->
+        result
     end
   end
 
-  defp execute_attempt(index, retry, rest, model, messages, settings, params, fun) do
+  defp attempt(model, messages, settings, params, fun) do
+    plan =
+      for {_, index} <- Enum.with_index(model.models),
+          retry <- 0..model.max_retries,
+          do: {index, retry}
+
+    attempt(plan, {model, false}, messages, settings, params, fun, nil, nil)
+  end
+
+  defp attempt([], current, _messages, _settings, params, _fun, skipped, last_error) do
+    if fits_deadline?(0, params.deadline),
+      do: project_error(last_error || skipped, current),
+      else: expired_attempt(last_error, current)
+  end
+
+  defp attempt(
+         [{index, retry} | rest],
+         {model, _} = current,
+         messages,
+         settings,
+         params,
+         fun,
+         skipped,
+         last_error
+       ) do
+    child = Enum.at(model.models, index)
+
+    preflight =
+      if retry == 0 or match?({:error, %RequestError{model: %_{}}}, last_error),
+        do: candidate_preflight(child, messages, settings, params, params.deadline),
+        else: :ok
+
+    case preflight do
+      :expired ->
+        expired_attempt(last_error, current)
+
+      {:skip, error} ->
+        # Discard the remaining attempts for this candidate. A retry may
+        # already have been scheduled before its updated state was checked.
+        rest = Enum.drop_while(rest, fn {next, _} -> next == index end)
+        attempt(rest, current, messages, settings, params, fun, skipped || error, last_error)
+
+      :ok ->
+        execute_attempt(index, retry, rest, current, messages, settings, params, fun, last_error)
+
+      {:error, _} = error ->
+        if fits_deadline?(0, params.deadline),
+          do: terminal_error(error, current),
+          else: expired_attempt(last_error, current)
+    end
+  end
+
+  defp execute_attempt(
+         index,
+         retry,
+         rest,
+         {model, _} = current,
+         messages,
+         settings,
+         params,
+         fun,
+         last_error
+       ) do
     child = Enum.at(model.models, index)
     deadline = params.deadline
 
-    case fun.(child, bounded(settings, deadline)) do
+    case dispatch(child, settings, deadline, fun) do
+      :expired ->
+        expired_attempt(last_error, current)
+
       {:ok, child, result} ->
-        {:ok, index, child, result}
+        {:ok, index, child, result, current, last_error != nil}
+
+      {:terminal_error, reason} ->
+        error = error_coverage({:error, reason}, last_error != nil)
+        {_, updated} = adopt_error(current, index, error)
+        terminal_error(error, updated)
 
       {:error, reason} = error ->
-        with [{next, _} | _] <- rest,
+        error = error_coverage(error, last_error != nil)
+        {update, current} = adopt_error(current, index, error)
+
+        with :ok <- update,
              true <- retryable?(reason, model),
-             delay = if(next == index, do: backoff(model, retry), else: 0),
-             true <- is_nil(deadline) or now() + delay < deadline do
+             {[{next, _} | _] = plan, delay} <-
+               next_attempt(rest, index, retry, model, reason, deadline),
+             true <- fits_deadline?(delay, deadline) do
+          wait_started = System.monotonic_time()
+
           ExAgent.Telemetry.execute(
             [:model, :retry],
             %{attempt: retry + 1, delay: delay},
             %{model: Model.model_name(child), status: reason.status, fallback: next != index}
           )
 
-          if delay > 0, do: Process.sleep(delay)
-          attempt(rest, model, messages, settings, params, fun, nil)
+          wait_for_retry(delay, wait_started)
+
+          if fits_deadline?(0, deadline),
+            do: attempt(plan, current, messages, settings, params, fun, nil, error),
+            else: project_error(error, current)
         else
-          _ -> error
+          :invalid_model -> terminal_error(error, current)
+          _ -> project_error(error, current)
         end
     end
   end
+
+  # A nested group with no dispatched error lets its parent retain an earlier one.
+  defp expired_attempt(nil, _current), do: :expired
+  defp expired_attempt(last_error, current), do: project_error(last_error, current)
+
+  defp next_attempt([{index, _} | _] = rest, index, retry, model, error, deadline) do
+    hint =
+      case error do
+        %RequestError{status: status, retry_after_ms: ms}
+        when is_integer(status) and is_integer(ms) and ms >= 0 ->
+          ms
+
+        _ ->
+          0
+      end
+
+    delay = max(backoff(model, retry), hint)
+
+    if hint < ExAgent.Models.RetryAfter.overflow_ms() and delay <= model.max_backoff_ms and
+         fits_deadline?(delay, deadline) do
+      {rest, delay}
+    else
+      {Enum.drop_while(rest, fn {next, _} -> next == index end), 0}
+    end
+  end
+
+  defp next_attempt(rest, _, _, _, _, _), do: {rest, 0}
+
+  defp wait_for_retry(delay, started) do
+    # Subtract whole elapsed milliseconds so the provider's minimum is preserved.
+    elapsed = System.convert_time_unit(System.monotonic_time() - started, :native, :millisecond)
+    remaining = delay - elapsed
+    if remaining > 0, do: Process.sleep(remaining)
+  end
+
+  defp fits_deadline?(delay, deadline), do: is_nil(deadline) or now() + delay < deadline
 
   defp retryable?(%RequestError{partial_response: nil, status: status}, model)
        when is_integer(status),
@@ -238,17 +432,63 @@ defmodule ExAgent.Models.Fallback do
     if delay > 0, do: div(delay, 2) + :rand.uniform(div(delay, 2) + 1) - 1, else: 0
   end
 
-  # Each attempt keeps its receive timeout, narrowed to the run deadline.
-  defp bounded(settings, nil), do: settings
+  # Preflight can consume the remaining budget. Check at the dispatch boundary.
+  defp dispatch(child, settings, nil, fun), do: fun.(child, settings)
 
-  defp bounded(settings, deadline) do
-    settings = settings || %ModelSettings{}
-    remaining = max(deadline - now(), 0)
-    %{settings | timeout: min(settings.timeout || remaining, remaining)}
+  defp dispatch(child, settings, deadline, fun) do
+    if deadline > now() do
+      fun.(child, Model.attempt_settings(child, settings, deadline))
+    else
+      :expired
+    end
   end
 
   defp put_model(model, index, child),
     do: %{model | models: List.replace_at(model.models, index, child)}
+
+  defp adopt_error({model, _} = current, index, {:error, %RequestError{model: %_{} = child}}) do
+    if validate_candidate(child) == :ok,
+      do: {:ok, {put_model(model, index, child), true}},
+      else: {:invalid_model, current}
+  end
+
+  defp adopt_error(current, _, _), do: {:ok, current}
+
+  # RequestError.model describes the model the caller invoked, even if one child
+  # supplied the updated state. A preflight result cannot supply that state.
+  defp project_error({:error, %RequestError{} = reason}, {model, changed?}),
+    do: {:error, %{reason | model: if(changed?, do: model)}}
+
+  defp project_error(result, _), do: result
+
+  defp terminal_error(error, current) do
+    {:error, reason} = project_error(error, current)
+    {:terminal_error, reason}
+  end
+
+  defp public_result({:terminal_error, reason}), do: {:error, reason}
+
+  defp public_result(:expired),
+    do: {:error, %RequestError{provider: :fallback, reason: {:timeout, :total}}}
+
+  defp public_result(result), do: result
+
+  defp response_coverage(%Response{} = response, partial?),
+    do: %{response | usage: usage_coverage(response.usage, partial?)}
+
+  defp error_coverage(
+         {:error, %RequestError{partial_response: %Response{} = response} = reason},
+         true
+       ),
+       do: {:error, %{reason | partial_response: response_coverage(response, true)}}
+
+  defp error_coverage(error, _), do: error
+
+  defp usage_coverage(%Usage{} = usage, true) do
+    if Usage.validate(usage) == :ok, do: Usage.partial(usage), else: usage
+  end
+
+  defp usage_coverage(usage, _), do: usage
 
   # Strict accounting rejects :normalized, so any normalized model taints the chain.
   defp accounting_quality(qualities) do
@@ -263,14 +503,37 @@ defmodule ExAgent.Models.Fallback do
 
   # --- streaming -------------------------------------------------------------
 
+  defp group_stream(model, messages, settings, params, visibility) do
+    Stream.resource(
+      fn ->
+        case open_stream(model, messages, settings, params) do
+          {:failed, error} when visibility == :public -> {:failed, public_result(error)}
+          state -> state
+        end
+      end,
+      &next_stream/1,
+      &close_stream/1
+    )
+  end
+
+  defp stream_child(%__MODULE__{} = child, messages, settings, params),
+    do: group_stream(child, messages, settings, params, :nested)
+
+  defp stream_child(child, messages, settings, params),
+    do: Model.request_stream(child, messages, settings, params)
+
   defp open_stream(model, messages, settings, params) do
     attempt(model, messages, settings, params, fn child, settings ->
-      stream = Model.request_stream(child, messages, settings, params)
+      stream = stream_child(child, messages, settings, params)
 
       case Enumerable.reduce(stream, {:cont, nil}, fn event, _ -> {:suspend, event} end) do
-        {:suspended, {:error, reason}, continuation} ->
+        {:suspended, :expired, continuation} when is_struct(child, __MODULE__) ->
           halt(continuation)
-          {:error, reason}
+          :expired
+
+        {:suspended, {tag, _} = error, continuation} when tag in [:error, :terminal_error] ->
+          halt(continuation)
+          error
 
         {:suspended, event, continuation} ->
           {:ok, child, {event, continuation}}
@@ -280,34 +543,48 @@ defmodule ExAgent.Models.Fallback do
       end
     end)
     |> case do
-      {:ok, index, _child, {event, continuation}} -> {:first, index, event, continuation}
-      {:error, reason} -> {:failed, reason}
+      {:ok, index, _child, {event, continuation}, current, partial?} ->
+        {:first, index, event, continuation, current, partial?}
+
+      error ->
+        {:failed, error}
     end
   end
 
-  defp next_stream({:first, index, event, continuation}, model),
-    do: {[wrap(event, model, index)], {:open, index, continuation}}
+  defp next_stream({:first, index, event, continuation, current, partial?}),
+    do: {[wrap(event, current, index, partial?)], {:open, index, continuation, current, partial?}}
 
-  defp next_stream({:open, index, continuation}, model) do
+  defp next_stream({:open, index, continuation, current, partial?}) do
     case continuation.({:cont, nil}) do
       {:suspended, event, continuation} ->
-        {[wrap(event, model, index)], {:open, index, continuation}}
+        {[wrap(event, current, index, partial?)], {:open, index, continuation, current, partial?}}
 
       _ ->
         {:halt, :done}
     end
   end
 
-  defp next_stream({:failed, reason}, _model), do: {[{:error, reason}], :done}
-  defp next_stream(:done, _model), do: {:halt, :done}
+  defp next_stream({:failed, error}), do: {[error], :done}
+  defp next_stream(:done), do: {:halt, :done}
 
-  defp wrap({:response, response, child}, model, index),
-    do: {:response, response, put_model(model, index, child)}
+  defp wrap({:response, response, child} = event, {model, _}, index, partial?) do
+    if validate_candidate(child) == :ok,
+      do: {:response, response_coverage(response, partial?), put_model(model, index, child)},
+      else: {:error, {:invalid_stream_event, event}}
+  end
 
-  defp wrap(event, _model, _index), do: event
+  defp wrap({:error, _} = error, current, index, partial?) do
+    {_, updated} = adopt_error(current, index, error)
+    project_error(error_coverage(error, partial?), updated)
+  end
 
-  defp close_stream({:first, _, _, continuation}), do: halt(continuation)
-  defp close_stream({:open, _, continuation}), do: halt(continuation)
+  defp wrap({:usage, usage}, _current, _index, partial?),
+    do: {:usage, usage_coverage(usage, partial?)}
+
+  defp wrap(event, _current, _index, _partial?), do: event
+
+  defp close_stream({:first, _, _, continuation, _, _}), do: halt(continuation)
+  defp close_stream({:open, _, continuation, _, _}), do: halt(continuation)
   defp close_stream(_), do: :ok
 
   defp halt(continuation) do
@@ -321,9 +598,10 @@ defmodule ExAgent.Models.Fallback do
 
   # --- validation ------------------------------------------------------------
 
-  defp validate(%__MODULE__{} = model) do
+  @doc false
+  def validate_tree(%__MODULE__{} = model) do
     cond do
-      not (is_list(model.models) and model.models != [] and Enum.all?(model.models, &is_struct/1)) ->
+      not (is_list(model.models) and model.models != [] and not List.improper?(model.models)) ->
         {:error, {:invalid_option, :models}}
 
       not (is_integer(model.max_retries) and model.max_retries in 0..10) ->
@@ -333,14 +611,31 @@ defmodule ExAgent.Models.Fallback do
              is_integer(model.max_backoff_ms) and model.max_backoff_ms >= 0) ->
         {:error, {:invalid_option, :backoff_ms}}
 
-      not (is_list(model.retry_statuses) and Enum.all?(model.retry_statuses, &(&1 in 100..599))) ->
+      not (is_list(model.retry_statuses) and not List.improper?(model.retry_statuses) and
+               Enum.all?(model.retry_statuses, &(&1 in 100..599))) ->
         {:error, {:invalid_option, :retry_statuses}}
 
       not is_boolean(model.retry_transport) ->
         {:error, {:invalid_option, :retry_transport}}
 
       true ->
-        :ok
+        Enum.reduce_while(model.models, :ok, fn child, :ok ->
+          case validate_candidate(child) do
+            :ok -> {:cont, :ok}
+            error -> {:halt, error}
+          end
+        end)
     end
   end
+
+  defp validate_candidate(%__MODULE__{} = nested), do: validate_tree(nested)
+
+  defp validate_candidate(%module{}) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :request, 4) and
+         function_exported?(module, :model_name, 1) and function_exported?(module, :system, 1),
+       do: :ok,
+       else: {:error, {:invalid_option, :models}}
+  end
+
+  defp validate_candidate(_), do: {:error, {:invalid_option, :models}}
 end

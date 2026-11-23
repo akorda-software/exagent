@@ -8,10 +8,24 @@ defmodule ExAgent.Telemetry do
 
   ## Events
 
+  `:system_time` is the VM's Unix time in native units. `:duration` is
+  monotonic elapsed time in native units.
+
+  The three run events also carry `:telemetry_span_context` in their metadata.
+  Match this opaque string by equality to pair a start with its stop or
+  exception. Resuming a paused run creates a fresh context.
+
     * `[:exagent, :run, :start]` — measurements: `%{system_time}`, metadata: `%{agent, prompt}`
-    * `[:exagent, :run, :stop]` — measurements: `%{duration}`, metadata: `%{agent, usage, steps}`
+    * `[:exagent, :run, :stop]` — measurements: `%{duration}`, metadata: `%{agent, status, usage, steps}`.
+      A confirmed approval pause reports `:paused` and success reports `:succeeded`.
+      Duration covers this attempt. Usage and steps include earlier attempts of the run.
     * `[:exagent, :run, :exception]` — measurements: `%{duration}`, metadata: `%{agent, reason}`
-    * `[:exagent, :tool, :stop]` — measurements: `%{duration}`, metadata: `%{tool_name, success}`
+    * `[:exagent, :tool, :stop]` — `:duration` is in native time units.
+      Metadata includes `:agent`, `:tool_name`, the tool return's `:status`,
+      `:success` (`status == :succeeded`) and `:duration_measured`.
+      When the worker returns its elapsed time, `:duration_measured` is true.
+      If it exits without reporting a duration, the value covers the whole tool
+      batch, including other calls, and `:duration_measured` is false.
     * `[:exagent, :model, :retry]` — emitted by `ExAgent.Models.Fallback` before a retry or
       fallback; measurements: `%{attempt, delay}`, metadata: `%{model, status, fallback}`
     * `[:exagent, :job, :start]` and `[:exagent, :job, :stop]` — `ExAgent.Jobs`;

@@ -176,7 +176,12 @@ defmodule ExAgent.Observability.BoundedProcessor do
     end
   end
 
-  @doc "Discard pending spans and stop this instance, returning its final snapshot."
+  @doc """
+  Discard pending spans and stop this instance, returning its final snapshot.
+  For a running instance, the caller's wait accepts `:infinity` or an integer
+  in `0..4_294_967_295` milliseconds. An invalid wait raises `ArgumentError`
+  before sending the shutdown request.
+  """
   def shutdown(config, timeout \\ 5000) do
     case handle(config) do
       nil ->
@@ -184,7 +189,7 @@ defmodule ExAgent.Observability.BoundedProcessor do
 
       %{pid: pid} ->
         try do
-          GenServer.call(pid, :shutdown, timeout)
+          GenServer.call(pid, :shutdown, ExAgent.CallTimeout.validate!(timeout))
         catch
           :exit, _ -> {:error, :unavailable}
         end

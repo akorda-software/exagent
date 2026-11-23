@@ -6,6 +6,10 @@ defmodule ExAgent.Server do
   its active worker; external effects and detached user processes cannot be undone.
   `chat/3` waits for completion; `send_message/3`, `steer/3` and `stream/3` return
   an admission id for volatile work, not a durable execution acknowledgement.
+  Options for these requests and for `resume/2` must form a keyword list with
+  known, unique keys. Invalid options raise `ArgumentError` before submission.
+  A malformed prompt fails admission with `{:error, :invalid_prompt}` or
+  `{:error, {:invalid_prompt_part, index}}` before it can occupy a queue slot.
 
   With an opt-in Store, terminal success follows a confirmed checkpoint. A failed
   save returns `ExAgent.CheckpointError`, preserving the execution outcome and
@@ -18,10 +22,18 @@ defmodule ExAgent.Server do
   """
   use GenServer
   require Logger
-  alias ExAgent.{Event, PubSub, RunEvent, RunError, RuntimeCheckpoint, Store}
+  import ExAgent.RuntimeIdentity, only: [generate_id: 1]
+  alias ExAgent.{Event, PubSub, Retention, RunEvent, RunError, RuntimeCheckpoint, Store}
   alias ExAgent.Message.Usage
   alias ExAgent.Server.Snapshot
   alias ExAgent.Observability.OpenTelemetry, as: Observability
+
+  @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
+                    max_input_bytes max_pending_bytes max_history_bytes continuation observability)a
+  @forwarded_request_options ~w(deps usage_limits model_settings stream_text estimate_cost
+                                deadline max_concurrent_requests permissions approve)a
+  @request_options @forwarded_request_options ++
+                     ~w(message_history timeout request_id observability trace_context)a
 
   defmodule State do
     @moduledoc false
@@ -44,6 +56,7 @@ defmodule ExAgent.Server do
               namespace: nil,
               seq: 0,
               metadata: %{},
+              snapshot_metadata: nil,
               emitter_id: nil,
               revision: 0,
               checkpoint_error: nil,
@@ -60,6 +73,10 @@ defmodule ExAgent.Server do
   `:namespace` (trusted application string, nil for legacy), `:metadata`,
   `:max_pending` (8). Only Store not_found starts a new conversation;
   invalid/incompatible snapshots or load failures return a controlled error.
+  With a Store, `:metadata` must encode as a JSON object. An invalid value
+  returns `{:error, {:restore_failed, :invalid_metadata}}` before loading.
+  Malformed option lists and unknown or duplicate keys raise `ArgumentError`
+  before starting the process.
 
   Payload admission options are `:max_input_bytes` (1MiB), `:max_pending_bytes`
   and `:max_history_bytes` (8MiB each), integers1..64MiB. Bytes mean uncompressed
@@ -73,14 +90,27 @@ defmodule ExAgent.Server do
   mailbox traffic already exist before these checks. Caller timeout is not cancel.
   """
   def start_link(opts) do
-    {name, opts} = Keyword.pop(opts, :name)
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "Server options must be a keyword list")
+
+    {name, opts} =
+      case Keyword.validate(opts, @start_options) do
+        {:ok, validated} ->
+          Keyword.pop(validated, :name)
+
+        {:error, keys} ->
+          raise ArgumentError, "unknown or duplicate Server options: #{inspect(keys)}"
+      end
+
     GenServer.start_link(__MODULE__, opts, name: name)
   end
 
   def child_spec(opts) do
+    start_opts = ExAgent.RuntimeIdentity.with_child_id(opts, :agent_id, "agent_")
+
     %{
       id: {:exagent_server, opts[:agent_id] || opts[:name] || make_ref()},
-      start: {__MODULE__, :start_link, [opts]},
+      start: {__MODULE__, :start_link, [start_opts]},
       restart: :transient
     }
   end
@@ -89,57 +119,152 @@ defmodule ExAgent.Server do
   Execute a run. Options include deps, model_settings, stream_text, estimate_cost,
   permissions and approve. Explicit message_history overrides accumulated context;
   run_id, on_event, on_progress and instruction management belong to the Server.
-  A call timeout does not cancel work already owned by the Server.
+
+  `:timeout` bounds the caller's wait. Pass `:infinity` (the default) or an
+  integer in `0..4_294_967_295` milliseconds. An invalid wait raises
+  `ArgumentError` before sending the chat request.
+  If the call exits without a reply, returns `{:error, :result_unconfirmed}`.
+  The Server may still complete the turn. A supplied `:request_id` lets the
+  caller correlate its events after a timeout.
   """
   def chat(server, prompt, opts \\ []),
     do:
-      GenServer.call(
+      call_unconfirmed(
         server,
-        {:chat, prompt, Observability.options(opts)},
-        Keyword.get(opts, :timeout, :infinity)
+        {:chat, prompt, request_options!(opts)},
+        ExAgent.CallTimeout.validate!(Keyword.get(opts, :timeout, :infinity)),
+        :result_unconfirmed
       )
 
+  @doc """
+  Submit a turn and return its request ID after admission.
+
+  If the call exits before the caller receives a reply, returns
+  `{:error, :delivery_unconfirmed}`. The Server may still process the request.
+  Supply a `:request_id` to track the turn if its acknowledgement is lost.
+  """
   def send_message(server, prompt, opts \\ []),
-    do: GenServer.call(server, {:send_message, prompt, Observability.options(opts)})
+    do: submit(server, {:send_message, prompt, request_options!(opts)})
 
+  @doc "Submit a turn at the front of the queue, with the same admission reply as `send_message/3`."
   def steer(server, prompt, opts \\ []),
-    do: GenServer.call(server, {:steer, prompt, Observability.options(opts)})
+    do: submit(server, {:steer, prompt, request_options!(opts)})
 
-  @doc "Run the same agentic loop with provisional text deltas and one complete terminal."
+  @doc """
+  Run the same agentic loop with provisional text deltas and one complete terminal.
+  The admission reply follows `send_message/3`.
+  """
   def stream(server, prompt, opts \\ []),
-    do: GenServer.call(server, {:stream, prompt, Observability.options(opts)})
+    do: submit(server, {:stream, prompt, request_options!(opts)})
 
-  @doc "Request cancellation; idempotent. Does not undo external effects."
-  def abort(server), do: GenServer.call(server, :abort)
-  def set_model(server, model), do: GenServer.call(server, {:set_model, model})
+  defp submit(server, request),
+    do: call_unconfirmed(server, request, 5_000, :delivery_unconfirmed)
+
+  @doc """
+  Cancel the Server's current work, including a pending durable continuation.
+  A call that exits without a reply returns `{:error, :result_unconfirmed}`.
+  Repeating this call can cancel the next queued run once it starts.
+  Use `abort_run/2` to target a specific active run.
+  """
+  def abort(server), do: call_unconfirmed(server, :abort, 5_000, :result_unconfirmed)
+
+  @doc """
+  Cancel the active run identified by the `run_id` from its `:run_started` event.
+  Returns `{:error, :run_not_active}` if that run is no longer active.
+  A call that exits without a reply returns `{:error, :result_unconfirmed}`.
+  A resumed continuation uses the same run ID. Cancellation cannot undo tool effects.
+  """
+  def abort_run(server, run_id),
+    do: call_unconfirmed(server, {:abort_run, run_id}, 5_000, :result_unconfirmed)
+
+  @doc """
+  Replace the model in the running Server. Supply the desired model again after restart.
+  A call that exits without a reply returns `{:error, :result_unconfirmed}`.
+  """
+  def set_model(server, model),
+    do: call_unconfirmed(server, {:set_model, model}, 5_000, :result_unconfirmed)
+
   def history(server), do: GenServer.call(server, :history)
   def usage(server), do: GenServer.call(server, :usage)
+
+  @doc "Report the server's agent ID, namespace, emitter, queue and persistence status."
   def health(server), do: GenServer.call(server, :health)
 
   @doc "Query the persisted continuation independently of PubSub delivery."
   def continuation(server), do: GenServer.call(server, :continuation)
 
-  @doc "Persist a host-authorized decision; this call does not resume the run."
+  @doc """
+  Persist a host-authorized decision without resuming the run.
+  Options follow the validation rules of `ExAgent.Continuation.decide/4`.
+  A call that exits without a reply returns `{:error, :result_unconfirmed}`.
+  Read the stored decision or repeat the same operation to resolve the outcome.
+  """
   def decide(server, decision, opts),
-    do: GenServer.call(server, {:decide, decision, opts}, :infinity)
+    do: call_unconfirmed(server, {:decide, decision, opts}, :infinity, :result_unconfirmed)
 
-  @doc "Resume the pending logical run with fresh host deps/options in a new owned worker."
+  @doc """
+  Resume the pending logical run with fresh host deps/options in a new owned worker.
+  If the call exits without a reply, returns `{:error, :result_unconfirmed}`.
+  Check the persisted continuation for the current outcome before resuming again.
+  """
   def resume(server, opts \\ []),
-    do: GenServer.call(server, {:resume, Observability.options(opts)}, :infinity)
+    do:
+      call_unconfirmed(server, {:resume, request_options!(opts)}, :infinity, :result_unconfirmed)
 
+  defp call_unconfirmed(server, request, timeout, error) do
+    GenServer.call(server, request, timeout)
+  catch
+    :exit, _ -> {:error, error}
+  end
+
+  defp request_options!(opts) do
+    unless Keyword.keyword?(opts), do: raise(ArgumentError, "run options must be a keyword list")
+
+    case Keyword.validate(opts, @request_options) do
+      {:ok, _} ->
+        :ok
+
+      {:error, invalid} ->
+        raise ArgumentError, "unknown or duplicate Server request options: #{inspect(invalid)}"
+    end
+
+    ExAgent.Message.validate_history_option!(opts[:message_history] || [])
+    Observability.options(opts)
+  end
+
+  @doc """
+  Clear the conversation history and usage.
+  A call that exits without a reply returns `{:error, :result_unconfirmed}`.
+  Check the history and revision before repeating the reset.
+  """
   def reset(server),
-    do: GenServer.call(server, {:observed, :reset, Observability.capture_context()})
+    do:
+      call_unconfirmed(
+        server,
+        {:observed, :reset, Observability.capture_context()},
+        5_000,
+        :result_unconfirmed
+      )
 
-  @doc "Retry an unconfirmed snapshot only, without repeating execution."
+  @doc """
+  Retry an unconfirmed snapshot only, without repeating execution.
+  A call that exits without a reply returns `{:error, :result_unconfirmed}`.
+  """
   def checkpoint(server),
     do:
-      GenServer.call(server, {:observed, :checkpoint, Observability.capture_context()}, :infinity)
+      call_unconfirmed(
+        server,
+        {:observed, :checkpoint, Observability.capture_context()},
+        :infinity,
+        :result_unconfirmed
+      )
 
   @impl true
   def init(opts) do
     agent = Keyword.fetch!(opts, :agent)
     id = Keyword.get(opts, :agent_id) || generate_id("agent_")
     namespace = Keyword.get(opts, :namespace)
+    metadata = Keyword.get(opts, :metadata, %{})
     max_pending = Keyword.get(opts, :max_pending, 8)
 
     limits =
@@ -151,6 +276,7 @@ defmodule ExAgent.Server do
          :ok <- ExAgent.RuntimeIdentity.validate(namespace, id),
          :ok <- validate_payload_limits(limits),
          store = Store.scoped(Keyword.get(opts, :store), namespace),
+         {:ok, snapshot_metadata} <- ExAgent.SnapshotData.prepare_metadata(store, metadata),
          {:ok, continuation_config} <- continuation_config(opts[:continuation], store, id),
          {:ok, restored} <- load_runtime_state(store, id, continuation_config, agent),
          :ok <- size_limit(restored.history, limits.max_history_bytes, :history_too_large),
@@ -175,7 +301,8 @@ defmodule ExAgent.Server do
          max_input_bytes: limits.max_input_bytes,
          max_pending_bytes: limits.max_pending_bytes,
          max_history_bytes: limits.max_history_bytes,
-         metadata: Keyword.get(opts, :metadata, %{}),
+         metadata: metadata,
+         snapshot_metadata: snapshot_metadata,
          emitter_id: generate_id("emitter_")
        }}
     else
@@ -212,6 +339,7 @@ defmodule ExAgent.Server do
        pending: :queue.len(state.pending),
        pending_bytes: state.pending_bytes,
        persistence: persistence(state),
+       agent_id: state.agent_id,
        emitter_id: state.emitter_id,
        namespace: state.namespace,
        continuation: state.continuation_reference,
@@ -287,13 +415,10 @@ defmodule ExAgent.Server do
             data -> Usage.from_map!(data)
           end
 
-        opts =
-          opts
-          |> Keyword.put(:resume_reference, ref)
-          |> Keyword.put(:request_id, record["execution"]["request_id"])
-          |> Keyword.put(:continuation_base_usage, base)
+        opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
 
-        {:noreply, start_run(state, nil, opts, {:call, from}, opts[:stream_text] == true)}
+        {:noreply,
+         start_run(state, nil, opts, {:call, from}, opts[:stream_text] == true, {ref, base})}
 
       {:ok, record} ->
         {:reply, {:error, {:continuation_not_ready, record["execution"]["state"]}}, state}
@@ -336,6 +461,12 @@ defmodule ExAgent.Server do
     {:reply, result, drain(state)}
   end
 
+  def handle_call({:abort_run, id}, from, %{current: %{run_id: id}} = state) when is_binary(id),
+    do: handle_call(:abort, from, state)
+
+  def handle_call({:abort_run, _}, _from, state),
+    do: {:reply, {:error, :run_not_active}, state}
+
   def handle_call(:abort, _from, %{continuation_checkpoint: token} = state)
       when not is_nil(token), do: {:reply, {:error, :checkpoint_pending}, state}
 
@@ -361,39 +492,20 @@ defmodule ExAgent.Server do
         if quiescence == :ok, do: cancel_continuation(state), else: {quiescence, state}
 
       state =
-        if current,
-          do:
-            finish(
-              state,
-              failure(current, :aborted, :cancelled),
-              :server_request_cancelled,
-              :last_progress
-            ),
-          else: state
+        if current do
+          finish(
+            state,
+            failure(current, :aborted, :cancelled),
+            :server_request_cancelled,
+            :last_progress,
+            &reconcile_abort(&1, cancelled)
+          )
+        else
+          drain(reconcile_abort(state, cancelled))
+        end
 
-      case cancelled do
-        {:ok, nil} ->
-          {:reply, :ok,
-           drain(%{
-             state
-             | status: :idle,
-               continuation_reference: nil,
-               continuation_abort_run_id: nil,
-               continuation_abort_request_id: nil
-           })}
-
-        {:ok, record} ->
-          {:reply, :ok,
-           drain(
-             state_from_record(
-               %{state | continuation_abort_run_id: nil, continuation_abort_request_id: nil},
-               record
-             )
-           )}
-
-        {:error, _} = error ->
-          {:reply, error, %{state | status: :blocked}}
-      end
+      reply = with {:ok, _} <- cancelled, do: :ok
+      {:reply, reply, state}
     end
   end
 
@@ -429,7 +541,7 @@ defmodule ExAgent.Server do
     do: {:reply, {:error, :continuation_pending}, state}
 
   def handle_call({:chat, prompt, opts}, from, state) do
-    case admission(state, prompt, opts) do
+    case request_admission(state, {prompt, opts}, opts[:request_id]) do
       :ok -> {:noreply, start_run(state, prompt, opts, {:call, from}, false)}
       {:error, _} = error -> {:reply, error, state}
     end
@@ -437,7 +549,7 @@ defmodule ExAgent.Server do
 
   def handle_call({kind, prompt, opts}, _from, %{status: :idle} = state)
       when kind in [:send_message, :steer, :stream] do
-    case admission(state, prompt, opts) do
+    case request_admission(state, {prompt, opts}, opts[:request_id]) do
       :ok ->
         state = start_run(state, prompt, opts, :event, kind == :stream)
         {:reply, {:ok, state.current.request_id}, state}
@@ -451,22 +563,26 @@ defmodule ExAgent.Server do
 
   def handle_call({kind, prompt, opts}, _from, state) when kind in [:send_message, :steer] do
     id = request_id(opts)
-    opts = Keyword.put(opts, :request_id, id)
-    entry = {prompt, opts}
+    queued_opts = Keyword.put(opts, :request_id, id)
+    entry = {prompt, queued_opts}
     bytes = :erlang.external_size(entry)
 
-    with :ok <- admission(state, prompt, opts) do
+    with :ok <- request_admission(state, entry, opts[:request_id]) do
       if :queue.len(state.pending) >= state.max_pending or
            state.pending_bytes + bytes > state.max_pending_bytes do
         {:reply, {:error, :queue_full}, state}
       else
-        pending =
-          if kind == :steer,
-            do: :queue.in_r({entry, bytes}, state.pending),
-            else: :queue.in({entry, bytes}, state.pending)
+        entry = {detach_prompt(prompt), queued_opts}
 
-        {:reply, {:ok, id},
-         %{state | pending: pending, pending_bytes: state.pending_bytes + bytes}}
+        {pending, position} =
+          if kind == :steer,
+            do: {:queue.in_r({entry, bytes}, state.pending), :front},
+            else: {:queue.in({entry, bytes}, state.pending), :back}
+
+        state = %{state | pending: pending, pending_bytes: state.pending_bytes + bytes}
+        request = %{run_id: nil, request_id: id}
+        state = broadcast(state, :server_request_queued, request, %{position: position})
+        {:reply, {:ok, id}, state}
       end
     else
       {:error, _} = error -> {:reply, error, state}
@@ -605,11 +721,15 @@ defmodule ExAgent.Server do
 
   def handle_info(_, state), do: {:noreply, state}
 
-  defp start_run(state, prompt, opts, reply_to, streaming?) do
+  defp start_run(state, prompt, opts, reply_to, streaming?, resume \\ nil) do
+    prompt = detach_prompt(prompt)
     id = request_id(opts)
 
-    run_id =
-      if opts[:resume_reference], do: opts[:resume_reference].run_id, else: generate_id("run_")
+    {reference, run_id, base_usage} =
+      case resume do
+        nil -> {nil, generate_id("run_"), state.usage}
+        {reference, base_usage} -> {reference, reference.run_id, base_usage}
+      end
 
     parent = self()
     owner_token = make_ref()
@@ -635,14 +755,12 @@ defmodule ExAgent.Server do
       |> Keyword.put(:observability_operation, operation)
       |> Keyword.put(:trace_context, Observability.context(operation))
 
-    base_usage = opts[:continuation_base_usage] || state.usage
-
     run_opts =
       if state.continuation_config do
         config =
           state.continuation_config
           |> Map.put(:snapshot_base_usage, base_usage)
-          |> Map.put(:snapshot_metadata, state.metadata)
+          |> Map.put(:snapshot_metadata, ExAgent.SnapshotData.snapshot_metadata(state))
           |> Map.put(:request_id, id)
           |> Map.put(:on_writer, fn writer ->
             GenServer.call(parent, {:continuation_writer, run_id, owner_token, writer}, :infinity)
@@ -676,8 +794,8 @@ defmodule ExAgent.Server do
           :ok ->
             if streaming? do
               stream =
-                if opts[:resume_reference],
-                  do: ExAgent.resume_stream(agent, opts[:resume_reference], run_opts),
+                if reference,
+                  do: ExAgent.resume_stream(agent, reference, run_opts),
                   else: ExAgent.run_stream(agent, prompt, run_opts)
 
               stream
@@ -693,8 +811,8 @@ defmodule ExAgent.Server do
                   {:error, reason}
               end)
             else
-              if opts[:resume_reference],
-                do: ExAgent.resume(agent, opts[:resume_reference], run_opts),
+              if reference,
+                do: ExAgent.resume(agent, reference, run_opts),
                 else: ExAgent.run(agent, prompt, run_opts)
             end
         end
@@ -707,6 +825,7 @@ defmodule ExAgent.Server do
           ref: task.ref,
           pid: task.pid,
           writer: nil,
+          resuming?: not is_nil(reference),
           owner_token: owner_token,
           reply_to: reply_to,
           request_id: id,
@@ -725,16 +844,7 @@ defmodule ExAgent.Server do
     history = Keyword.get(opts, :message_history) || state.history
 
     opts
-    |> Keyword.take([
-      :deps,
-      :model_settings,
-      :stream_text,
-      :estimate_cost,
-      :deadline,
-      :max_concurrent_requests,
-      :permissions,
-      :approve
-    ])
+    |> Keyword.take(@forwarded_request_options)
     |> Keyword.merge(
       message_history: history,
       prepend_instructions: history == [],
@@ -762,13 +872,19 @@ defmodule ExAgent.Server do
     {:error, %RunError{reason: ExAgent.Retention.reason(reason), partial: partial}}
   end
 
-  defp finish(state, outcome, terminal_type \\ nil, observation_source \\ :confirmed) do
+  defp finish(
+         state,
+         outcome,
+         terminal_type \\ nil,
+         observation_source \\ :confirmed,
+         reconcile \\ &Function.identity/1
+       ) do
     Observability.within(state.current.observation, fn ->
-      finish_observed(state, outcome, terminal_type, observation_source)
+      finish_observed(state, outcome, terminal_type, observation_source, reconcile)
     end)
   end
 
-  defp finish_observed(state, outcome, terminal_type, observation_source) do
+  defp finish_observed(state, outcome, terminal_type, observation_source, reconcile) do
     cur = state.current
     Process.demonitor(cur.ref, [:flush])
 
@@ -778,6 +894,47 @@ defmodule ExAgent.Server do
         {:error, _} = error -> {error, observation_source}
         _ -> {failure(cur, :missing_terminal_result, :failed), :last_progress}
       end
+
+    {outcome, state, status} = apply_run_outcome(state, outcome, observation_source)
+    state = reconcile.(%{state | current: nil, status: status})
+
+    Observability.run_result(cur.observation, outcome, observation_source)
+    Observability.finish(cur.observation, outcome)
+
+    {type, payload} =
+      case outcome do
+        {:ok, %{status: :paused} = result} -> {:run_paused, Event.result_payload(result)}
+        {:ok, result} -> {:run_finished, Event.result_payload(result)}
+        {:error, reason} -> {terminal_type || :run_failed, Event.error_payload(reason)}
+      end
+
+    state =
+      broadcast(state, type, cur, Map.put(payload, :persistence, persistence(state)))
+
+    if match?({:call, _}, cur.reply_to) do
+      {:call, from} = cur.reply_to
+      GenServer.reply(from, outcome)
+    end
+
+    drain(state)
+  end
+
+  # Writer.open registers synchronously before its first Store transition.
+  # Until then the attempt's partial result is provisional. A failed resume
+  # still requires recovery before queued turns can start.
+  defp apply_run_outcome(
+         %{
+           continuation_config: config,
+           continuation_checkpoint: nil,
+           current: %{writer: nil, resuming?: resuming?}
+         } = state,
+         {:error, %RunError{}} = outcome,
+         :confirmed
+       )
+       when not is_nil(config), do: {outcome, state, if(resuming?, do: :blocked, else: :idle)}
+
+  defp apply_run_outcome(state, outcome, _source) do
+    cur = state.current
 
     progress =
       case outcome do
@@ -811,24 +968,6 @@ defmodule ExAgent.Server do
         )
       end
 
-    Observability.run_result(cur.observation, outcome, observation_source)
-    Observability.finish(cur.observation, outcome)
-
-    {type, payload} =
-      case outcome do
-        {:ok, %{status: :paused} = result} -> {:run_paused, Event.result_payload(result)}
-        {:ok, result} -> {:run_finished, Event.result_payload(result)}
-        {:error, reason} -> {terminal_type || :run_failed, Event.error_payload(reason)}
-      end
-
-    state =
-      broadcast(state, type, cur, Map.put(payload, :persistence, persistence(state)))
-
-    if match?({:call, _}, cur.reply_to) do
-      {:call, from} = cur.reply_to
-      GenServer.reply(from, outcome)
-    end
-
     status =
       cond do
         state.continuation_checkpoint -> :blocked
@@ -837,7 +976,7 @@ defmodule ExAgent.Server do
         true -> :idle
       end
 
-    drain(%{state | current: nil, status: status})
+    {outcome, state, status}
   end
 
   defp integrate(state, progress) do
@@ -895,7 +1034,7 @@ defmodule ExAgent.Server do
       agent_id: state.agent_id,
       history: state.history,
       usage: state.usage,
-      metadata: state.metadata,
+      metadata: ExAgent.SnapshotData.snapshot_metadata(state),
       revision: state.revision
     )
   end
@@ -998,6 +1137,25 @@ defmodule ExAgent.Server do
       :ok
     end
   end
+
+  defp reconcile_abort(state, {:ok, nil}) do
+    %{
+      state
+      | status: :idle,
+        continuation_reference: nil,
+        continuation_abort_run_id: nil,
+        continuation_abort_request_id: nil
+    }
+  end
+
+  defp reconcile_abort(state, {:ok, record}) do
+    state_from_record(
+      %{state | continuation_abort_run_id: nil, continuation_abort_request_id: nil},
+      record
+    )
+  end
+
+  defp reconcile_abort(state, {:error, _}), do: %{state | status: :blocked}
 
   defp cancel_continuation(state, attempts \\ 3)
   defp cancel_continuation(state, 0), do: {{:error, :continuation_abort_conflict}, state}
@@ -1185,7 +1343,10 @@ defmodule ExAgent.Server do
         seq: seq,
         emitter_id: state.emitter_id,
         source:
-          if(type in [:server_request_cancelled, :approval_decided], do: :server, else: :run),
+          if(type in [:server_request_queued, :server_request_cancelled, :approval_decided],
+            do: :server,
+            else: :run
+          ),
         agent_id: state.agent_id,
         run_id: cur.run_id,
         namespace: state.namespace,
@@ -1219,7 +1380,15 @@ defmodule ExAgent.Server do
 
   defp build_payload(%RunEvent{type: type, step: step, data: data})
        when type in [:tool_call_started, :tool_call_finished] do
-    Map.take(data, [:tool_name, :tool_call_id, :args, :success, :duration_ms])
+    Map.take(data, [
+      :tool_name,
+      :tool_call_id,
+      :args,
+      :status,
+      :success,
+      :duration_ms,
+      :duration_measured
+    ])
     |> Map.put(:step, step)
   end
 
@@ -1229,15 +1398,19 @@ defmodule ExAgent.Server do
   defp start_owned_task(fun) do
     owner = self()
 
-    Task.Supervisor.async_nolink(ExAgent.TaskSupervisor, fn ->
-      worker = self()
-      ready = make_ref()
-      spawn_link(fn -> watch_run(owner, worker, ready) end)
+    Task.Supervisor.async_nolink(
+      ExAgent.TaskSupervisor,
+      fn ->
+        worker = self()
+        ready = make_ref()
+        spawn_link(fn -> watch_run(owner, worker, ready) end)
 
-      receive do
-        {^ready, :ready} -> fun.()
-      end
-    end)
+        receive do
+          {^ready, :ready} -> fun.()
+        end
+      end,
+      shutdown: :brutal_kill
+    )
   end
 
   defp watch_run(owner, worker, ready) do
@@ -1259,6 +1432,24 @@ defmodule ExAgent.Server do
       else: {:error, :invalid_payload_limits}
   end
 
+  # Validated multimodal parts are flat maps. Keep their original keys and types in the queue.
+  defp detach_prompt(parts) when is_list(parts) do
+    Enum.map(parts, fn part ->
+      Map.new(part, fn {key, value} -> {key, Retention.detach_binary(value)} end)
+    end)
+  end
+
+  defp detach_prompt(prompt), do: Retention.detach_binary(prompt)
+
+  defp request_admission(state, {prompt, opts}, supplied_id) do
+    with :ok <- admission(state, prompt, opts),
+         {:ok, _} <- ExAgent.Message.Part.User.normalize_content(prompt) do
+      if supplied_id in [nil, false] or ExAgent.Continuation.Record.text?(supplied_id),
+        do: :ok,
+        else: {:error, :invalid_request_id}
+    end
+  end
+
   defp admission(state, prompt, opts) do
     history = Keyword.get(opts, :message_history) || state.history
 
@@ -1274,7 +1465,4 @@ defmodule ExAgent.Server do
 
   defp resolve_model(%_{} = model), do: {:ok, model}
   defp resolve_model(spec), do: ExAgent.Model.resolve(spec)
-
-  defp generate_id(prefix),
-    do: prefix <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 end

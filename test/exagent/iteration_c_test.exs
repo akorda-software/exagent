@@ -35,6 +35,38 @@ defmodule ExAgent.IterationCTest do
       assert :ok = UsageLimits.check_before_request(limits, usage, 1)
     end
 
+    test "checks an accumulated cost quote with the configured accounting policy" do
+      usage = %ExAgent.Message.Usage{input_tokens: 8, output_tokens: 2}
+      price = ExAgent.CostGuard.estimator(%{input_per_1k_cents: 1_000})
+      partial = price.(usage)
+      estimated = %UsageLimits{accounting: :estimated, request_limit: 2, max_budget_cents: 9}
+      strict = %{estimated | accounting: :strict}
+
+      assert :ok = UsageLimits.check_before_request(estimated, usage, 1, partial)
+      assert :ok = UsageLimits.check_before_request(estimated, usage, 1, {:partial, 0})
+      assert :ok = UsageLimits.check_before_request(estimated, usage, 1, :unknown)
+
+      assert {:error, {:usage_limit_exceeded, :budget_cents, 8.0}} =
+               UsageLimits.check_before_request(
+                 %{estimated | max_budget_cents: 8},
+                 usage,
+                 1,
+                 partial
+               )
+
+      assert {:error, {:usage_limit_exceeded, :request_limit, 2}} =
+               UsageLimits.check_before_request(estimated, usage, 2, partial)
+
+      for quote <- [partial, :unknown, nil] do
+        assert {:error, :cost_unknown} = UsageLimits.check_before_request(strict, usage, 2, quote)
+      end
+
+      for quote <- [-1, {:partial, -1}, {:partial, "8"}, {:ok, 8}, {:error, :unpriced}] do
+        assert {:error, :invalid_cost_estimate} =
+                 UsageLimits.check_before_request(estimated, usage, 2, quote)
+      end
+    end
+
     test "detects each kind of exceeded limit" do
       usage = %ExAgent.Message.Usage{input_tokens: 50, output_tokens: 30}
 

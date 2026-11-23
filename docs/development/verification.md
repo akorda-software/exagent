@@ -77,6 +77,51 @@ Los logs, exits por fase, runtime, commit y estado del trabajo quedan bajo
 usa los recursos del runtime local, sin fijar cuatro schedulers ni prometer una
 aceleración concreta. Consultar [entorno](environment.md) para este host.
 
+La fase `package-isolation` conserva sus proyectos de prueba y diagnósticos
+en `package-isolation-tmp/` dentro de la carpeta de esa ejecución. Si el
+host ha definido `TMPDIR`, `TEMP` o `TMP`, la fase usa la selección
+habitual de Elixir. La línea `Evidence:` de `package-isolation.log` indica
+dónde quedaron sus datos.
+
+Las fases Mix de formato, suite, documentación y paquete escriben un archivo
+`.done` al volver de la tarea. Una VM interrumpida con SIGTERM puede terminar
+con código 0 durante la suite. Si falta el archivo, el control registra 70 en
+`exits.txt` y se detiene antes de la siguiente fase. Un código de error de Mix
+se conserva. El harness se ejecuta aparte y genera su propio informe por fase.
+
+Puedes ejecutar la suite offline en seis particiones con este comando.
+
+```bash
+./bin/check --partitions 6
+```
+
+Mix reparte los archivos de prueba entre procesos con directorios de proyecto,
+dependencias, builds y temporales independientes. Cada copia incluye las mismas
+fuentes del checkout, también los cambios sin commit. Antes de lanzar los tests,
+`package-reference` construye `suite-package.tar` desde la primera copia.
+Se conservan los permisos de los archivos porque Hex los incluye en el TAR.
+Después de generar ExDoc y construir `exagent.tar` desde el checkout,
+`package-match` compara los dos TAR byte a byte. Si difieren, el control se
+detiene antes de probar el aislamiento o los consumidores. Ambos TAR quedan
+en la carpeta de evidencia y `package-match.log` identifica los miembros
+añadidos, retirados o modificados. Un archivo generado que Git ignora dentro
+de un directorio empaquetado también puede explicar una diferencia.
+
+Cada partición deja su log,
+acuse y código de salida junto al resumen de la fase. Las copias de las
+particiones fallidas se conservan para depurar. Si no se suministra `ERL_FLAGS`,
+el runner reparte los schedulers disponibles entre las VMs. El tiempo depende
+de la carga del host y de la partición que termina última. En el host de 24
+CPUs, `./bin/check --partitions 9` usa el reparto nativo que redujo la espera
+de la fase offline un 32 % frente a seis particiones en el [ensayo del roadmap](roadmap.md).
+Se puede combinar esta opción con
+`--package-consumers`.
+
+En serie, `package-match.log` indica que la suite se ejecutó en el checkout.
+La ejecución en serie sigue siendo la referencia antes de una release.
+Comprueba también las interacciones por estado global y orden entre archivos
+que se ejecutan en VMs distintas al particionar.
+
 La secuencia manual puede encadenarse para que un fallo detenga commit/push:
 
 ```bash
@@ -314,7 +359,7 @@ El directorio debe ser nuevo y sus padres deben ser directorios reales, sin
 symlinks; puede estar bajo el temporal del host o del runner CI. `--checksum` permite
 fijar el SHA256 del TAR; `--lock` usa un snapshot de lock. El runner materializa
 bytes del paquete, no symlinks al checkout; valida los cuatro modos `none/api/sdk/exporter`,
-orden SDK, grafo, provenance y siete contratos runtime por modo, incluido C7 con
+orden SDK, grafo, provenance y los ocho casos de [`package_manifest/1`](../../examples/testing_audit_harness.exs) por modo, incluido C7 con
 Model/Tool/Store/PubSub de la aplicación. El manifiesto exige nombre, módulo y
 resultado de cada caso, además de totales y cero skips/exclusiones.
 El grafo exporter nuevo resuelve la release1.11 usada por la receta Collector;
@@ -372,6 +417,12 @@ EXAGENT_OFFLINE=1 MIX_ENV=test elixir test/support/testing_audit_harness_ci.exs 
 EXAGENT_OFFLINE=1 MIX_ENV=test elixir test/support/testing_audit_harness_ci.exs harness /tmp/opencode/exagent-harness-check
 ```
 
+Para ejecutar las dos suites locales en paralelo, usa directorios de proyecto
+independientes con las mismas fuentes, incluidos los cambios sin commit, o
+ejecútalas en serie en un solo checkout. Aunque cada VM tenga sus propios
+`MIX_BUILD_PATH`, `MIX_HOME` y `TMPDIR`, ExUnit borra y vuelve a crear el
+directorio de cada prueba con `@tag :tmp_dir` bajo el `tmp/` del proyecto.
+
 `suite` ejecuta compile forzado y tests con warnings-as-errors en ambos runtimes.
 El formato sin escritura tiene una única versión canónica, Elixir1.20.0: la CI
 fija `EXAGENT_CI_CHECK_FORMAT=false` sólo en1.18.4 y registra esa selección en el
@@ -398,7 +449,7 @@ la workflow en la rama por defecto para habilitar la
 | Suites en Elixir 1.18.4/OTP 28 y 1.20.0/OTP 29 | Compilación estricta y pruebas offline del runtime, herramientas, límites, streaming, persistencia y recuperación; formato canónico en 1.20 | Dos jobs; los casos de proveedores reales y Postgres quedan excluidos explícitamente |
 | Harness finito en 1.20 | C0, ejemplos documentados, observabilidad aislada, evaluaciones y carga de humo | Dobles deterministas y transporte local, sin aceptación de servicios cloud |
 | Construcción del paquete | Un TAR de Hex con checksum e identidad de los archivos distribuidos | Preview de la versión del checkout, sin publicar |
-| Consumidores del TAR en ambos runtimes | Instalación desde esos bytes y siete contratos por combinación sin OTel/API/SDK/exporter | Ocho grafos, 56 contratos; diagnósticos de dependencias registrados aparte |
+| Consumidores del TAR en ambos runtimes | Instalación desde esos bytes en los perfiles sin OTel, API, SDK y exporter | Ocho grafos con ocho casos cada uno (64 resultados). Los avisos de dependencias se registran aparte. |
 
 CI descarga herramientas y dependencias; `EXAGENT_OFFLINE=1` evita las pruebas
 de proveedores y DB externos, no convierte ese bootstrap en una ejecución sin
@@ -422,10 +473,10 @@ Estos validadores detectan vacíos, campos ausentes y resultados incompatibles c
 el manifest; no convierten datos fabricados en evidencia de una ejecución. Los
 controles negativos de datos se distinguen de mutaciones del comportamiento.
 
-La aceptación TAR exige resultado ExUnit estructurado con los **siete nombres
-esperados**, cero fallos, cero skips/exclusiones y las observaciones de sus escenarios.
+La aceptación TAR exige un resultado ExUnit estructurado con todos los nombres
+del manifiesto del perfil, cero fallos, cero skips/exclusiones y las observaciones de sus escenarios.
 Los archivos `runtime-results.etf` y `runtime-stats.etf` se conservan con el resumen.
-Un exit0 que omite C7 o cualquiera de los casos no certifica los siete contratos. CI prepara un
+El verificador rechaza un exit 0 si falta C7 o cualquier otro caso del manifiesto. CI prepara un
 único TAR y publica su SHA256 como artefacto; los consumidores Elixir1.18/OTP28 y
 Elixir1.20/OTP29 verifican esos mismos bytes en los cuatro grafos, con tooling,
 deps y builds aislados. La ejecución remota sobre una revisión exacta sigue

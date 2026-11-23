@@ -19,7 +19,8 @@ flakiness.
 
 ## Prerequisites
 
-Host app depends on `{:exagent, "~> 1.0"`. ExUnit is Elixir's built-in test
+Use the dependency in [Install ExAgent](../../docs/guides/getting-started.md#install-exagent).
+ExUnit is Elixir's built-in test
 framework (`use ExUnit.Case, async: true`).
 
 ## Workflow
@@ -40,26 +41,35 @@ agent = ExAgent.new(model: "test", instructions: "Be concise.")
   - a `{:tool_calls, [%ExAgent.Message.Part.ToolCall{...}]}` tuple,
   - a full `ExAgent.Message.Response`,
   - or a function `fn messages, params -> item` (0/1/2-arity) for dynamic scripts.
-- When the script is exhausted, it falls back to the default response.
+- A nonempty script needs one item per expected model request, including the turn
+  after a tool call. If it runs out, the error identifies the first missing request.
 
 ### 2. Script a tool call then a final answer (the common pattern)
 
 ```elixir
-alias ExAgent.Message.Part
+alias ExAgent.Message.{Part, Request}
 
 model = %ExAgent.Models.Test{
   script: [
-    {:tool_calls, [%Part.ToolCall{tool_name: "get_balance", args: %{}}]},
+    {:tool_calls, [%Part.ToolCall{tool_name: "get_balance", tool_call_id: "balance-1", args: %{}}]},
     "Your balance is ready."
   ]
 }
 
 agent = ExAgent.new(model: model, instructions: "You are a bank assistant.", tools: MyApp.Tools.tools())
 
-assert {:ok, %{output: "Your balance is ready."}} = ExAgent.run(agent, "balance?", deps: %{customer_id: 2})
+assert {:ok, %{status: :succeeded, output: "Your balance is ready.", new_messages: messages}} =
+         ExAgent.run(agent, "balance?", deps: %{customer_id: 2})
+
+successful_ids =
+  for %Request{parts: parts} <- messages,
+      %Part.ToolReturn{tool_name: "get_balance", status: :succeeded, tool_call_id: id} <- parts,
+      do: id
+
+assert successful_ids == ["balance-1"]
 ```
 
-This exercises the **full loop** (model → tool execution → model → final) offline.
+The test checks that the scripted balance lookup completed and the agent returned the expected answer.
 Pass the struct directly as `model:` (not a `"test"` string) when you need a script.
 
 ### 3. Assert on the result map
@@ -115,8 +125,10 @@ assert {:ok, %{output: "second"}} = ExAgent.Server.chat(pid, "2")   # script ind
 | `:postgres` | needs a Postgres DB for `Store.Postgres` — **auto-skipped** when the DB is unavailable. |
 | `:mcp_e2e` | spawns a real stdio MCP server — **auto-skipped** when `python3` is absent. |
 
-In your app, gate real-provider tests behind `@tag :integration` so the default
-suite stays offline/fast/free.
+In your app, tag real-provider tests with `@tag :integration` and include
+`:integration` in the exclusions in `test/test_helper.exs`, for example
+`ExUnit.start(exclude: [:integration])`.
+[Test the external boundary separately](../../docs/guides/testing.md#test-the-external-boundary-separately)
 
 ## Commands
 
@@ -124,8 +136,9 @@ suite stays offline/fast/free.
 mix run examples/demo.exs              # smoke a scripted loop, no key
 mix run examples/stateful_agent.exs    # stateful Server + events, no key
 
-MIX_ENV=test mix test                  # full suite
-MIX_ENV=test mix test --only integration   # run real-provider tests too
+EXAGENT_OFFLINE=1 MIX_ENV=test mix test    # offline suite in the ExAgent checkout
+MIX_ENV=test mix test --only integration   # only real-provider tests
+MIX_ENV=test mix test --include integration # suite plus real-provider tests
 mix test path/to/file_test.exs:42      # one test by file:line
 ```
 
@@ -136,9 +149,10 @@ mix test path/to/file_test.exs:42      # one test by file:line
 
 - Pass the model as a **struct** (`%ExAgent.Models.Test{script: ...}`), not the
   string `"test"`, when you need scripting. `"test"` only gives the default reply.
-- A scripted `{:tool_calls, [...]}` item makes the loop **execute** your tools —
-  so the tool must exist on the agent (`tools:`) or the run errors. To test the
-  model in isolation, script plain strings/responses instead.
+- A scripted `{:tool_calls, [...]}` requests a tool. Its callback can run once
+  the arguments pass validation and permissions allow it. If the test requires
+  a business effect, also check the application's test store.
+  [Check that a tool completed](../../docs/guides/testing.md#check-that-a-tool-completed)
 - The TestModel sets tiny `usage` (`input: 1, output: 1` per response, or one
   output token per tool call) — don't assert exact real-world token counts.
 - Functions in a script are resolved lazily per step (`fn messages, params -> item`),
@@ -151,14 +165,14 @@ mix test path/to/file_test.exs:42      # one test by file:line
 
 - A test using `%Test{script: [...]}` should finish in milliseconds with no network.
 - `ExUnit.Case` with `async: true` + the TestModel = hermetic, parallelizable suite.
-- If a scripted tool call isn't executed, confirm the tool is in `tools:` and its
-  `name` matches the `Part.ToolCall.tool_name` exactly (string).
+- To verify a scripted call, check the matching `ToolReturn` status in `result.new_messages`.
 
 ## Troubleshooting
 
 - `{:error, {:tool_retries_exhausted, _}}` in a scripted test → the scripted tool
   call name doesn't match a tool on the agent, or the tool returns `{:error, _}`.
-- Script seems to "repeat" → you reused one `%Test{}` struct across agents sharing
-  state; build a fresh struct per test (the `:index`/`:received` fields are mutable).
+- If the script repeats across one-shot runs, pass `%{agent | model: result.model}`
+  and `message_history: result.messages` to continue. The original model keeps
+  its starting index. A Server carries the updated model into its next turn.
 - Streaming test asserts no deltas → you used `%Test{}` with no `label`/`script`;
   streaming falls back to `"a test response"` split into words.

@@ -101,10 +101,8 @@ defmodule ExAgent.ReqLLMSafetyTest do
     )
   end
 
-  # Stock-version tripwire, not the desired contract: when upstream preserves
-  # identity, replace this characterization and reconsider the admission guard.
   @tag :req_llm_characterization
-  test "stock loses array versus object argument identity before public host boundary" do
+  test "stock normalizes both argument roots to objects and flags the invalid array" do
     m = model([reply("[]"), reply("{}")])
     assert {:ok, array} = stock(m)
     assert {:ok, object} = stock(m)
@@ -112,7 +110,7 @@ defmodule ExAgent.ReqLLMSafetyTest do
     assert [b] = ReqLLM.Response.tool_calls(object)
     assert a.function.arguments == "{}"
     assert b.function.arguments == "{}"
-    assert ReqLLM.ToolCall.metadata(a) == %{}
+    assert ReqLLM.ToolCall.metadata(a) == %{invalid_arguments: true}
     assert ReqLLM.ToolCall.metadata(b) == %{}
   end
 

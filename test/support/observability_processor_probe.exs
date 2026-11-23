@@ -4,8 +4,8 @@
 #
 # EXAGENT_OFFLINE=1 elixir -pa _build/test/lib/opentelemetry/ebin -pa _build/test/lib/opentelemetry_api/ebin -pa _build/test/lib/telemetry/ebin test/support/observability_processor_probe.exs
 #
-# This compiles ONLY the processor source in memory, with a one-shot scheduling
-# pause. It writes no BEAMs, modifies no production source, starts no application
+# This loads CallTimeout and compiles the processor in memory with a one-shot
+# scheduling pause. It writes no BEAMs, modifies no production source, starts no application
 # tracer/provider, and calls no external service. The exporter is a local fake.
 # Unlike the public callback tests, this forces the exact otherwise-unobservable
 # instruction interleaving; it is not a probabilistic concurrency stress test.
@@ -32,6 +32,7 @@ end
 #{reset}
 """
 
+Code.require_file("../../lib/exagent/call_timeout.ex", __DIR__)
 Code.compile_string(String.replace(source, reset, pause_before_reset), source_path)
 {:ok, _} = Application.ensure_all_started(:telemetry)
 ExUnit.start(seed: 0, max_cases: 1)

@@ -18,8 +18,12 @@ defmodule ExAgent.Tool.Advisor do
   The transcript is plain text, so the advisor may use any provider: it never
   receives the executor's provider replay data such as signed reasoning. Inside
   a run the advisor runs through `ExAgent.run_child/4`, so its usage counts
-  toward the run's usage, limits and deadline. With a persisted continuation it
-  runs as a separate run and its usage is added to the tool result instead.
+  toward the run's usage, limits and deadline. With a persisted continuation,
+  it returns an unavailable note if the run or an ancestor has a model request,
+  token, cost or model concurrency limit, even when capacity remains. To consult
+  another model under those limits, use a continuation-aware delegation.
+  Otherwise, the consultation runs separately under the scope's deadline and
+  adds its reported usage to the tool result.
 
   Options for `new/1`:
 
@@ -28,8 +32,11 @@ defmodule ExAgent.Tool.Advisor do
     * `:description` — tool description for the agent; the default says when to
       use it.
     * `:instructions` — the advisor's system prompt.
-    * `:max_uses` — consultations per user message, failed ones included
-      (default `3`).
+    * `:max_uses` — maximum consultations per user message (default `3`).
+      Failed consultations count. Calls in one model response reserve places
+      in order. If an earlier call has invalid arguments, a later call can
+      receive a limit notice even though a place went unused. That notice
+      counts toward the limit on subsequent steps of the same turn.
     * `:max_transcript_bytes` — transcript size (default `32_000`).
     * `:model_settings` — settings for the advisor model.
     * `:timeout` — how long one consultation may take, in milliseconds (default
@@ -40,6 +47,17 @@ defmodule ExAgent.Tool.Advisor do
 
   alias ExAgent.Message.{Part, Request, Transcript}
   alias ExAgent.Tool
+
+  @options [
+    :model,
+    :name,
+    :description,
+    :instructions,
+    :max_uses,
+    :max_transcript_bytes,
+    :model_settings,
+    :timeout
+  ]
 
   @default_description "Ask a more capable advisor model for guidance. Use it when you are " <>
                          "stuck, before a long plan or a risky step, or when unsure your " <>
@@ -55,6 +73,17 @@ defmodule ExAgent.Tool.Advisor do
   @doc "Build the advisor tool. Raises `ArgumentError` for invalid options."
   @spec new(keyword()) :: Tool.t()
   def new(opts) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "Advisor options must be a keyword list")
+
+    case Keyword.validate(opts, @options) do
+      {:ok, _} ->
+        :ok
+
+      {:error, keys} ->
+        raise ArgumentError, "unknown or duplicate Advisor options: #{inspect(keys)}"
+    end
+
     model = Keyword.fetch!(opts, :model)
     name = Keyword.get(opts, :name, "consult_advisor")
     max_uses = Keyword.get(opts, :max_uses, 3)
@@ -87,21 +116,22 @@ defmodule ExAgent.Tool.Advisor do
         "required" => ["question"],
         "additionalProperties" => false
       },
-      call: fn ctx, %{"question" => question} ->
-        messages = ctx.messages || []
+      call:
+        Tool.JSON.with_string_keys(fn ctx, %{"question" => question} ->
+          messages = ctx.messages || []
 
-        if uses(messages, name) + earlier_in_batch(messages, name, ctx.tool_call_id) >= max_uses do
-          "The advisor limit for this task (#{max_uses}) is reached. Continue on your own."
-        else
-          prompt =
-            "Conversation so far (may be shortened):\n<conversation>\n" <>
-              Transcript.render(messages, max_bytes) <>
-              "\n</conversation>\n\nThe agent asks:\n" <> question
+          if uses(messages, name) + earlier_in_batch(messages, name, ctx.tool_call_id) >= max_uses do
+            "The advisor limit for this task (#{max_uses}) is reached. Continue on your own."
+          else
+            prompt =
+              "Conversation so far (may be shortened):\n<conversation>\n" <>
+                Transcript.render(messages, max_bytes) <>
+                "\n</conversation>\n\nThe agent asks:\n" <> question
 
-          deadline = System.monotonic_time(:millisecond) + timeout
-          consult(ctx, agent, prompt, deadline: deadline)
-        end
-      end
+            deadline = System.monotonic_time(:millisecond) + timeout
+            consult(ctx, agent, prompt, deadline: deadline)
+          end
+        end)
     )
   end
 
@@ -118,7 +148,19 @@ defmodule ExAgent.Tool.Advisor do
     end
   end
 
-  defp consult(_ctx, agent, prompt, opts) do
+  defp consult(%{execution_scope: %ExAgent.ExecutionScope{} = scope}, agent, prompt, opts) do
+    case ExAgent.ExecutionScope.independent_model_options(scope, opts) do
+      {:ok, opts} ->
+        consult_independently(agent, prompt, opts)
+
+      {:error, reason} ->
+        unavailable(reason)
+    end
+  end
+
+  defp consult(_ctx, agent, prompt, opts), do: consult_independently(agent, prompt, opts)
+
+  defp consult_independently(agent, prompt, opts) do
     case ExAgent.run(agent, prompt, opts) do
       {:ok, %{output: output, usage: usage}} ->
         {:ok, output, usage}

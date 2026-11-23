@@ -45,6 +45,44 @@ defmodule ExAgent.ToolExecutionControlsTest do
     end
   end
 
+  test "agent step, retry and timeout limits require integers at construction" do
+    model = %ExAgent.Models.Test{}
+    assert %{max_steps: 50, output_retries: 1, tool_timeout: 30_000} = ExAgent.new(model: model)
+
+    assert %{max_steps: 1, output_retries: 0, tool_timeout: 1} =
+             ExAgent.new(model: model, max_steps: 1, output_retries: 0, tool_timeout: 1)
+
+    assert ExAgent.new(model: model, tool_timeout: 4_294_967_296).tool_timeout == 4_294_967_296
+
+    for key <- [:max_steps, :output_retries, :tool_timeout],
+        value <- [nil, 0, -1, 1.0, :infinity, "1"],
+        {key, value} !== {:output_retries, 0} do
+      error =
+        assert_raise ArgumentError, fn ->
+          ExAgent.new([{key, value}, model: model])
+        end
+
+      assert Exception.message(error) =~ inspect(key)
+    end
+  end
+
+  test "agent construction rejects unknown, duplicate and non-keyword options" do
+    model = %ExAgent.Models.Test{}
+    private = "SYNTHETIC_PRIVATE_AGENT_OPTION"
+
+    cases = [
+      {[permissions: ExAgent.Permissions.new!(default: :deny)],
+       "unknown or duplicate ExAgent.new options: [:permissions]"},
+      {[max_steps: 3, max_steps: 1], "unknown or duplicate ExAgent.new options: [:max_steps]"},
+      {[{"max_steps", private}], "ExAgent.new options must be a keyword list"}
+    ]
+
+    for {opts, message} <- cases do
+      error = assert_raise ArgumentError, message, fn -> ExAgent.new([model: model] ++ opts) end
+      refute Exception.message(error) =~ private
+    end
+  end
+
   test "an exclusive call runs alone while parallel calls around it overlap" do
     active = :atomics.new(1, [])
     read = tool("read", active: active)
@@ -65,15 +103,16 @@ defmodule ExAgent.ToolExecutionControlsTest do
     order = events()
     index = fn event -> Enum.find_index(order, &match?(^event, Tuple.delete_at(&1, 2))) end
 
-    # Both groups of reads overlap; the write starts after read1/read2 finished
-    # and finishes before read4/read5 start.
+    # The write starts after read1/read2 finish and ends before read4/read5 start.
     for id <- ~w(read1 read2), do: assert(index.({:finished, id}) < index.({:started, "write3"}))
     for id <- ~w(read4 read5), do: assert(index.({:finished, "write3"}) < index.({:started, id}))
     assert Enum.find(order, &match?({:started, "write3", _}, &1)) == {:started, "write3", 1}
     assert Enum.find(order, &match?({:finished, "write3", _}, &1)) == {:finished, "write3", 1}
 
+    read_concurrency = min(2, System.schedulers_online())
+
     assert Enum.any?(order, fn
-             {:finished, id, 2} when id in ["read1", "read2"] -> true
+             {:finished, id, ^read_concurrency} when id in ["read1", "read2"] -> true
              _ -> false
            end)
   end
@@ -98,6 +137,46 @@ defmodule ExAgent.ToolExecutionControlsTest do
     assert elapsed < 2_000
 
     assert [{"fast1", :succeeded, "fast-1"}, {"slow2", :unknown, _}] = returns(messages)
+  end
+
+  test "a parallel call waiting for a slot gets only the remaining run deadline" do
+    owner = self()
+    last = System.schedulers_online() + 1
+
+    wait =
+      Tool.new(
+        name: "wait",
+        takes_ctx: true,
+        call: fn ctx, %{"n" => n} ->
+          deadline = ctx.deps
+          if n == last, do: send(owner, {:last_started, System.monotonic_time(:millisecond)})
+          finish_at = if n == last, do: deadline + 200, else: deadline - 500
+          Process.sleep(max(0, finish_at - System.monotonic_time(:millisecond)))
+          send(owner, {:receipt, n})
+          "done"
+        end
+      )
+
+    calls = Enum.map(1..last, &call("wait", &1))
+    model = %ExAgent.Models.Test{script: [{:tool_calls, calls}]}
+    agent = ExAgent.new(model: model, tools: [wait])
+    deadline = System.monotonic_time(:millisecond) + 1_200
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:tool_execution_failed, "wait", {:exit, :timeout}},
+              partial: partial
+            }} =
+             ExAgent.run(agent, "go", deadline: deadline, deps: deadline)
+
+    assert_received {:last_started, started}
+    assert started < deadline
+    for n <- 1..(last - 1), do: assert_received({:receipt, ^n})
+    refute_received {:receipt, _}
+    assert partial.request_count == 1
+
+    statuses = Enum.map(returns(partial.messages), &elem(&1, 1))
+    assert statuses == List.duplicate(:succeeded, last - 1) ++ [:unknown]
   end
 
   test "a per-tool timeout may extend the agent default" do
@@ -127,11 +206,8 @@ defmodule ExAgent.ToolExecutionControlsTest do
 
     agent = ExAgent.new(model: %ExAgent.Models.Test{script: script}, tools: [docs, other])
 
-    {elapsed, {:ok, %{messages: messages}}} =
-      :timer.tc(fn -> ExAgent.run(agent, "go") end, :millisecond)
-
-    assert elapsed < 450
-    assert Enum.any?(events(), &match?({:finished, _, 4}, &1))
+    assert {:ok, %{messages: messages}} = ExAgent.run(agent, "go")
+    assert_parallel_batch(events(), 4)
     assert Enum.map(returns(messages), &elem(&1, 0)) == ~w(docs1 other2 docs3 other4)
   end
 
@@ -177,7 +253,9 @@ defmodule ExAgent.ToolExecutionControlsTest do
             }} = result
 
     assert elapsed < 1_000
-    assert [{"trap1", :unknown, _}, {"patient2", :succeeded, "patient-2"}] = returns(messages)
+
+    assert [{"trap1", :unknown, ":timeout"}, {"patient2", :succeeded, "patient-2"}] =
+             returns(messages)
   end
 
   test "default tools keep one concurrent batch" do
@@ -187,9 +265,15 @@ defmodule ExAgent.ToolExecutionControlsTest do
     script = [{:tool_calls, Enum.map(1..4, &call("read", &1))}, "done"]
     agent = ExAgent.new(model: %ExAgent.Models.Test{script: script}, tools: [read])
 
-    {elapsed, {:ok, _}} = :timer.tc(fn -> ExAgent.run(agent, "go") end, :millisecond)
-    assert elapsed < 350
-    assert Enum.any?(events(), &match?({:finished, _, 4}, &1))
+    assert {:ok, _} = ExAgent.run(agent, "go")
+    assert_parallel_batch(events(), 4)
+  end
+
+  defp assert_parallel_batch(events, calls) do
+    concurrency = min(calls, System.schedulers_online())
+    assert Enum.count(events, &match?({:finished, _, _}, &1)) == calls
+    assert Enum.any?(events, &match?({:finished, _, ^concurrency}, &1))
+    refute Enum.any?(events, fn {_, _, running} -> running > concurrency end)
   end
 
   test "invalid execution controls are rejected when the tool or agent is built" do
@@ -200,6 +284,18 @@ defmodule ExAgent.ToolExecutionControlsTest do
 
       assert_raise ArgumentError, fn ->
         ExAgent.new(model: "test", tools: [struct!(Tool, base ++ bad)])
+      end
+    end
+  end
+
+  test "the tool retry budget accepts zero and rejects non-counters" do
+    assert Tool.new(max_retries: 0).max_retries == 0
+
+    for value <- ["0", nil, -1, 1.0, :infinity] do
+      assert_raise ArgumentError, ~r/:max_retries/, fn -> Tool.new(max_retries: value) end
+
+      assert_raise ArgumentError, ~r/:max_retries/, fn ->
+        ExAgent.new(model: "test", tools: [%Tool{max_retries: value}])
       end
     end
   end

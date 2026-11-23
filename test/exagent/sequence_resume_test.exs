@@ -872,7 +872,9 @@ defmodule ExAgent.SequenceResumeTest do
 
   for {options, reason} <- [
         {[usage_limits: :invalid], :invalid_usage_limits},
+        {[permission_floor: false], :invalid_execution_scope_options},
         {[permission_floors: :invalid], :invalid_execution_scope_options},
+        {[permission_floors: [false]], :invalid_execution_scope_options},
         {[max_concurrent_requests: 0], :invalid_execution_scope_options},
         {[estimate_cost: :invalid], :invalid_execution_scope_options}
       ] do

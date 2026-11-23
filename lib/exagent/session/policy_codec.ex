@@ -8,9 +8,17 @@ defmodule ExAgent.Session.PolicyCodec do
 
   def dump(%mod{} = state) do
     with :ok <- load_trusted_policy(mod) do
-      if function_exported?(mod, :snapshot, 1),
-        do: mod.snapshot(state),
-        else: {:error, :unsupported_policy_snapshot}
+      if function_exported?(mod, :snapshot, 1) do
+        case mod.snapshot(state) do
+          {:ok, version, _} when not (is_integer(version) and version > 0) ->
+            {:error, :invalid_policy_version}
+
+          result ->
+            result
+        end
+      else
+        {:error, :unsupported_policy_snapshot}
+      end
     end
   end
 
@@ -18,8 +26,9 @@ defmodule ExAgent.Session.PolicyCodec do
     ids = data["ids"]
     index = data["index"]
     current = data["current"]
+    members = roster(context)
 
-    if valid_ids?(ids, context) and MapSet.new(ids) == roster(context) and
+    if valid_ids?(ids, members) and length(ids) == MapSet.size(members) and
          ExAgent.SnapshotData.counter?(index) and (is_nil(current) or current in ids) do
       {:ok, struct(mod, ids: ids, index: cursor(index, length(ids)), current: current)}
     else
@@ -32,11 +41,12 @@ defmodule ExAgent.Session.PolicyCodec do
     supervisor = data["supervisor"]
     index = data["worker_index"]
     current = data["current"]
+    members = roster(context)
 
-    if valid_ids?(workers, context) and ExAgent.SnapshotData.counter?(index) and
-         (is_nil(supervisor) or MapSet.member?(roster(context), supervisor)) and
-         supervisor not in workers and is_boolean(data["emit_supervisor_next"]) and
-         (is_nil(current) or MapSet.member?(roster(context), current)) do
+    if valid_supervisor_roles?(supervisor, workers, members) and
+         ExAgent.SnapshotData.counter?(index) and
+         is_boolean(data["emit_supervisor_next"]) and
+         (is_nil(current) or MapSet.member?(members, current)) do
       {:ok,
        %SupervisorPolicy{
          workers: workers,
@@ -79,10 +89,17 @@ defmodule ExAgent.Session.PolicyCodec do
   def cursor(0, _), do: 0
   def cursor(index, count), do: rem(index - 1, count) + 1
 
-  defp valid_ids?(ids, context) when is_list(ids),
-    do:
-      length(ids) == MapSet.size(MapSet.new(ids)) and
-        Enum.all?(ids, &MapSet.member?(roster(context), &1))
+  def valid_supervisor_roles?(supervisor, workers, members) do
+    (is_nil(supervisor) or MapSet.member?(members, supervisor)) and
+      valid_ids?(workers, MapSet.delete(members, supervisor))
+  end
+
+  # Each ID may occupy at most one slot in the rotation.
+  defp valid_ids?([], _remaining), do: true
+
+  defp valid_ids?([id | rest], remaining) do
+    MapSet.member?(remaining, id) and valid_ids?(rest, MapSet.delete(remaining, id))
+  end
 
   defp valid_ids?(_, _), do: false
   defp roster(context), do: MapSet.new(context.participants, & &1.id)

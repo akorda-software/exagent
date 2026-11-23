@@ -24,6 +24,16 @@ defmodule ExAgent.SessionStateCodecTest do
     def decode(_), do: raise("secret diagnostic")
   end
 
+  defmodule InvalidData do
+    def encode(%State{count: 1}), do: {:ok, %{"count" => {:bad, "codec-private-value"}}}
+
+    def encode(%State{count: 2}),
+      do: {:ok, Jason.Fragment.new(fn _ -> throw("codec-private-value") end)}
+
+    defdelegate encode(state), to: Codec
+    defdelegate decode(data), to: Codec
+  end
+
   defmodule Watching do
     def encode(value), do: {:ok, value}
 
@@ -102,6 +112,51 @@ defmodule ExAgent.SessionStateCodecTest do
     assert {:error, {:restore_failed, :snapshot_id_mismatch}} = Session.start_link(settings)
     refute_receive :decoded, 0
     Store.delete_session_snapshot(store, id)
+  end
+
+  @tag :capture_log
+  test "JSON projection errors preserve the last checkpoint and omit the codec's data" do
+    store = {Store.ETS, Store.ETS}
+    owner = self()
+
+    for count <- [1, 2] do
+      id = "codec-json-#{System.unique_integer([:positive])}"
+      on_exit(fn -> Store.delete_session_snapshot(store, id) end)
+      options = Keyword.put(opts(id, InvalidData), :pubsub, :local)
+      :ok = ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, ExAgent.Event.session_topic(id))
+      {:ok, session} = Session.start_link(options)
+      assert {:ok, "a"} = Session.start(session)
+
+      candidate = %State{count: count}
+
+      assert {:error, %ExAgent.CheckpointError{reason: reason, result: {:ok, ^candidate, "b"}}} =
+               Session.take_turn(session, "a", fn _ ->
+                 send(owner, :changed)
+                 candidate
+               end)
+
+      assert {:exception, %ArgumentError{message: "shared state codec failed to encode"}} = reason
+      assert_received :changed
+      assert Session.read_state(session) == candidate
+
+      assert %{persistence: %{status: :unconfirmed, revision: 2, error: diagnostic}} =
+               Session.health(session)
+
+      refute inspect(diagnostic) =~ "codec-private-value"
+
+      assert_receive {:exagent_event,
+                      %{session_id: ^id, payload: %{persistence: %{error: ^diagnostic}}}}
+
+      assert {:error, %ExAgent.CheckpointError{reason: ^reason}} = Session.checkpoint(session)
+      refute_received :changed
+      GenServer.stop(session)
+
+      {:ok, restored} = Session.start_link(options)
+      assert Session.read_state(restored) == %State{count: 0}
+      assert Session.current(restored) == "a"
+      assert %{persistence: %{status: :confirmed, revision: 1}} = Session.health(restored)
+      GenServer.stop(restored)
+    end
   end
 
   test "decoding failures disclose neither state nor callback exception details" do

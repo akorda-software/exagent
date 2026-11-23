@@ -35,7 +35,8 @@ defmodule ExAgent.ExecutionScope do
   @doc false
   def start(run_id, model, opts) do
     with :ok <- validate_options(opts),
-         {:ok, pid} <- GenServer.start(__MODULE__, {self(), run_id, identity(model), opts}) do
+         {:ok, model_id} <- admitted_identity(model),
+         {:ok, pid} <- GenServer.start(__MODULE__, {self(), run_id, model_id, opts}) do
       call(pid, :root)
     end
   end
@@ -63,15 +64,17 @@ defmodule ExAgent.ExecutionScope do
 
   @doc false
   def join(%__MODULE__{} = parent, run_id, model, opts) do
-    with :ok <- validate_options(opts) do
-      call(parent.pid, {:join, parent.token, run_id, identity(model), opts})
+    with :ok <- validate_options(opts),
+         {:ok, model_id} <- admitted_identity(model) do
+      call(parent.pid, {:join, parent.token, run_id, model_id, opts})
     end
   end
 
   @doc false
   def join_for(%__MODULE__{} = parent, run_id, model, opts, owner) when is_pid(owner) do
-    with :ok <- validate_options(opts) do
-      call(parent.pid, {:join_for, parent.token, run_id, identity(model), opts, owner})
+    with :ok <- validate_options(opts),
+         {:ok, model_id} <- admitted_identity(model) do
+      call(parent.pid, {:join_for, parent.token, run_id, model_id, opts, owner})
     end
   end
 
@@ -88,6 +91,13 @@ defmodule ExAgent.ExecutionScope do
   def check_request(scope), do: call(scope.pid, {:request_check, scope.token})
 
   @doc false
+  def independent_model_options(scope, opts) do
+    with :ok <- call(scope.pid, {:check_independent_model, scope.token}) do
+      {:ok, Keyword.put(opts, :deadline, minimum(opts[:deadline], scope.deadline))}
+    end
+  end
+
+  @doc false
   def watch_worker(scope) do
     with :ok <- check(scope), do: {:ok, watch(scope.pid, self(), nil)}
   end
@@ -100,6 +110,10 @@ defmodule ExAgent.ExecutionScope do
       :ok
     end
   end
+
+  @doc false
+  def check_reserved_request(scope, id),
+    do: call(scope.pid, {:check_reserved_request, scope.token, id})
 
   @doc false
   def admit_tools(scope, id, count), do: call(scope.pid, {:admit_tools, scope.token, id, count})
@@ -127,7 +141,7 @@ defmodule ExAgent.ExecutionScope do
       estimates =
         if terminal_usage == nil,
           do: {:ok, previous_costs},
-          else: estimate(descriptors, model, usage)
+          else: estimate(descriptors, model, usage, terminal_usage)
 
       {costs, error} =
         case estimates do
@@ -250,35 +264,47 @@ defmodule ExAgent.ExecutionScope do
   end
 
   @doc false
-  def authorize(scope, name, tool_call) do
+  def authorize(scope, tool_call, request_id) do
     with {:ok, policies} <- call(scope.pid, {:policies, scope.token}) do
       decisions =
         Enum.map(policies, fn {permissions, approve} ->
-          action = if permissions, do: Permissions.decide(permissions, name), else: :allow
+          action =
+            if permissions, do: Permissions.decide(permissions, tool_call.tool_name), else: :allow
+
           {action, approve}
         end)
 
-      cond do
-        Enum.any?(decisions, fn {action, _} -> action not in [:allow, :ask] end) ->
-          :deny
-
-        Enum.all?(decisions, fn {action, approve} ->
-          Permissions.resolve(action, tool_call, approve) == :allow
-        end) ->
-          if check(scope) == :ok, do: :allow, else: :deny
-
-        true ->
-          :deny
+      if Enum.any?(decisions, fn {action, _} -> action not in [:allow, :ask] end) do
+        :deny
+      else
+        with :ok <- resolve_approvals(decisions, tool_call),
+             :ok <- check_reserved_tools(scope, request_id),
+             do: :allow
       end
     else
       _ -> :deny
     end
   end
 
-  @doc false
-  def remaining_timeout(%__MODULE__{deadline: nil}, timeout), do: timeout
+  defp resolve_approvals(decisions, %{tool_name: name} = tool_call) do
+    if Enum.all?(decisions, fn {action, approve} ->
+         Permissions.resolve(action, tool_call, approve) == :allow
+       end),
+       do: :ok,
+       else: :deny
+  rescue
+    reason -> {:error, {:tool_approval_failed, name, reason}}
+  catch
+    kind, reason -> {:error, {:tool_approval_failed, name, {kind, reason}}}
+  end
 
-  def remaining_timeout(%__MODULE__{deadline: deadline}, timeout) do
+  @doc false
+  def remaining_timeout(%__MODULE__{deadline: deadline}, timeout),
+    do: remaining_timeout(deadline, timeout)
+
+  def remaining_timeout(nil, timeout), do: timeout
+
+  def remaining_timeout(deadline, timeout) when is_integer(deadline) do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
     if is_integer(timeout), do: min(timeout, remaining), else: remaining
   end
@@ -360,6 +386,19 @@ defmodule ExAgent.ExecutionScope do
   def handle_call({:request_check, token}, _, state),
     do: {:reply, admission_check(state, token), state}
 
+  def handle_call({:check_independent_model, token}, _, state) do
+    reply =
+      with {:ok, node} <- effect_node(state, token) do
+        check_ancestors(state, node, fn %{limits: limits, max_concurrent: max_concurrent} ->
+          if limits.request_limit || UsageLimits.metric_limits?(limits) || max_concurrent,
+            do: {:error, :continuation_child_descriptor_required},
+            else: :ok
+        end)
+      end
+
+    {:reply, reply, state}
+  end
+
   def handle_call({:pricing, token}, _, state) do
     reply =
       with {:ok, node} <- effect_node(state, token) do
@@ -414,6 +453,20 @@ defmodule ExAgent.ExecutionScope do
       true -> {:reply, {:error, :duplicate_operation_id}, state}
       {:error, _} = error -> {:reply, error, state}
     end
+  end
+
+  def handle_call({:check_reserved_request, token, id}, _, state) do
+    result =
+      with {:ok, node} <- active_node(state, token),
+           %{token: ^token, kind: :model, active: true} <- Map.get(state.operations, id) do
+        # This request has reserved a slot but cannot have reported usage yet.
+        resource_check(%{state | operations: Map.delete(state.operations, id)}, node)
+      else
+        {:error, _} = error -> error
+        _ -> {:error, :unknown_operation}
+      end
+
+    {:reply, result, state}
   end
 
   def handle_call({:admit_tools, token, id, count}, _, state) do
@@ -1089,12 +1142,7 @@ defmodule ExAgent.ExecutionScope do
                  do: :ok,
                  else: UsageLimits.check_accounting(ancestor.limits, total.usage)
                ) do
-          UsageLimits.check_before_request(
-            ancestor.limits,
-            total.usage,
-            ancestor.requests,
-            threshold_cost(ancestor.limits, total)
-          )
+          UsageLimits.check_ledger_request(ancestor.limits, total.usage, ancestor.requests)
         end
       end)
     end
@@ -1115,12 +1163,7 @@ defmodule ExAgent.ExecutionScope do
 
       with :ok <- Retention.usage_error(total.usage),
            :ok <- UsageLimits.check_accounting(ancestor.limits, total.usage) do
-        UsageLimits.check_before_request(
-          %{ancestor.limits | request_limit: nil},
-          total.usage,
-          0,
-          threshold_cost(ancestor.limits, total)
-        )
+        UsageLimits.check_ledger_request(%{ancestor.limits | request_limit: nil}, total.usage, 0)
       end
     end)
   end
@@ -1171,18 +1214,28 @@ defmodule ExAgent.ExecutionScope do
     }
   end
 
-  defp estimate(descriptors, model, usage) do
+  defp estimate(descriptors, model, usage, report) do
+    # A token-free update can carry a new upstream price. Carried counts alone
+    # do not justify calling a host estimator again.
+    price_tokens? =
+      (is_integer(report.input_tokens) or is_integer(report.output_tokens)) and
+        Usage.priceable?(usage)
+
     {costs, error} =
       Enum.reduce(descriptors, {%{}, nil}, fn descriptor, {costs, error} ->
         estimate =
           cond do
             descriptor.estimator == nil ->
-              case Usage.estimated_cost(usage) do
-                cost when is_number(cost) -> {:ok, cost}
-                _ -> :unknown
+              case usage.accounting["cost"] do
+                %{"availability" => coverage, "subtotal_cents" => cents}
+                when coverage in ["available", "partial"] and is_number(cents) ->
+                  {:ok, cents}
+
+                _ ->
+                  :unknown
               end
 
-            not Usage.complete?(usage) ->
+            not price_tokens? ->
               :unknown
 
             is_function(descriptor.estimator, 1) and descriptor.model_id != identity(model) ->
@@ -1192,25 +1245,22 @@ defmodule ExAgent.ExecutionScope do
               CostGuard.estimate(descriptor.estimator, model, usage)
           end
 
-        {cost, current_error} =
-          case estimate do
-            {:ok, cost} ->
-              {bounded, error} =
-                usage
-                |> Usage.with_cost(cost, cost_source(descriptor.estimator, usage))
-                |> Retention.usage()
+        source = cost_source(descriptor.estimator, usage)
 
-              {Usage.estimated_cost(bounded), error}
+        {qualified, current_error} =
+          case estimate do
+            {:ok, quote} ->
+              usage
+              |> with_quote(quote, source, cost_evidence?(descriptor, usage))
+              |> Retention.usage()
 
             :unknown ->
-              {nil, nil}
+              {Usage.with_cost(usage, nil, source), nil}
 
             {:error, reason} ->
-              {nil, if(descriptor.limits.accounting == :strict, do: reason)}
+              {Usage.with_cost(usage, nil, source),
+               if(descriptor.limits.accounting == :strict, do: reason)}
           end
-
-        qualified =
-          Usage.with_cost(usage, cost, cost_source(descriptor.estimator, usage))
 
         current_error =
           current_error ||
@@ -1219,7 +1269,10 @@ defmodule ExAgent.ExecutionScope do
               {:error, reason} -> reason
             end
 
-        {Map.put(costs, descriptor.token, cost), error || current_error}
+        cost = qualified.accounting["cost"]
+        subtotal = cost["subtotal_cents"]
+        quote = if cost["availability"] == "partial", do: {:partial, subtotal}, else: subtotal
+        {Map.put(costs, descriptor.token, quote), error || current_error}
       end)
 
     cond do
@@ -1258,11 +1311,6 @@ defmodule ExAgent.ExecutionScope do
     end)
   end
 
-  defp threshold_cost(%UsageLimits{accounting: :estimated}, total),
-    do: get_in(total.usage.accounting, ["cost", "subtotal_cents"])
-
-  defp threshold_cost(_, total), do: total.cost_cents
-
   defp priced_usage(%{restored_usage: usage}, _token), do: usage
 
   defp priced_usage(%{restored_usages: usages}, token), do: Map.fetch!(usages, token)
@@ -1282,7 +1330,7 @@ defmodule ExAgent.ExecutionScope do
         cost_evidence?(descriptor, operation.usage)
 
     usage
-    |> Usage.with_cost(Map.get(operation.costs, token), source, cost_complete?)
+    |> with_quote(Map.get(operation.costs, token), source, cost_complete?)
     |> Retention.usage()
     |> elem(0)
   end
@@ -1350,7 +1398,7 @@ defmodule ExAgent.ExecutionScope do
   defp accounting_check(descriptors, usage, costs, complete?) do
     Enum.reduce_while(descriptors, :ok, fn descriptor, :ok ->
       qualified =
-        Usage.with_cost(
+        with_quote(
           usage,
           Map.get(costs, descriptor.token),
           cost_source(descriptor.estimator, usage),
@@ -1378,6 +1426,12 @@ defmodule ExAgent.ExecutionScope do
     do: Usage.complete?(usage)
 
   defp cost_evidence?(_, usage), do: is_number(Usage.estimated_cost(usage))
+
+  defp with_quote(usage, {:partial, subtotal}, source, _complete?),
+    do: Usage.with_cost(usage, subtotal, source, false)
+
+  defp with_quote(usage, cents, source, complete?),
+    do: Usage.with_cost(usage, cents, source, complete?)
 
   defp cost_source(nil, usage), do: Usage.qualify(usage).accounting["cost"]["source"]
   defp cost_source(_, _), do: "estimator"
@@ -1424,10 +1478,13 @@ defmodule ExAgent.ExecutionScope do
     end)
   end
 
-  defp validate_options(opts) do
+  @doc false
+  def validate_options(opts) do
     with :ok <- UsageLimits.validate(Keyword.get(opts, :usage_limits)),
          true <- is_nil(opts[:deadline]) or is_integer(opts[:deadline]),
-         true <- is_list(Keyword.get(opts, :permission_floors, [])),
+         true <- valid_policy?(opts[:permissions]),
+         true <- valid_policy?(opts[:permission_floor]),
+         true <- valid_policy_list?(Keyword.get(opts, :permission_floors, [])),
          true <-
            is_nil(opts[:max_concurrent_requests]) or
              (is_integer(opts[:max_concurrent_requests]) and opts[:max_concurrent_requests] > 0),
@@ -1441,7 +1498,28 @@ defmodule ExAgent.ExecutionScope do
     end
   end
 
+  defp valid_policy?(value), do: is_nil(value) or is_struct(value, Permissions)
+
+  defp valid_policy_list?([]), do: true
+  defp valid_policy_list?([policy | rest]), do: valid_policy?(policy) and valid_policy_list?(rest)
+  defp valid_policy_list?(_), do: false
+
   defp identity(model), do: {Model.system(model), Model.model_name(model)}
+
+  defp admitted_identity(model) do
+    case Model.validate_for_run(model) do
+      :ok ->
+        # A continuation writer can open a child scope on behalf of its caller.
+        try do
+          {:ok, identity(model)}
+        catch
+          _, _ -> {:error, {:model_request_failed, :invalid_model_identity}}
+        end
+
+      {:error, reason} ->
+        {:error, {:model_request_failed, reason}}
+    end
+  end
 
   defp logical_deadline(opts, parent) do
     # Only a leaf distinguishes its host logical deadline from the Writer's
@@ -1474,13 +1552,30 @@ defmodule ExAgent.ExecutionScope do
   defp preserve_reported_usage(previous, nil), do: previous
   defp preserve_reported_usage(nil, usage), do: usage
 
-  defp preserve_reported_usage(previous, usage),
-    do: %Usage{
-      Usage.qualify(usage)
-      | input_tokens: usage.input_tokens || previous.input_tokens,
-        output_tokens: usage.output_tokens || previous.output_tokens,
-        details: snapshot_details(previous.details, usage.details)
-    }
+  defp preserve_reported_usage(previous, usage) do
+    usage
+    |> Usage.qualify()
+    |> carry_count(previous, :input_tokens, "input")
+    |> carry_count(previous, :output_tokens, "output")
+    |> Map.replace!(:details, snapshot_details(previous.details, usage.details))
+  end
+
+  defp carry_count(usage, previous, field, dimension) do
+    count = Map.fetch!(previous, field)
+
+    if is_nil(Map.fetch!(usage, field)) and is_integer(count) do
+      # The earlier cumulative count covers only the stream up to that report.
+      coverage =
+        if previous.accounting["availability"][dimension] in ~w(available partial),
+          do: "partial",
+          else: "unavailable"
+
+      usage = put_in(usage.accounting["availability"][dimension], coverage)
+      Map.replace!(usage, field, count)
+    else
+      usage
+    end
+  end
 
   defp snapshot_details(a, b),
     do:

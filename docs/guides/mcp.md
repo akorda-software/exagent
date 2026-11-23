@@ -19,7 +19,7 @@ do not obtain them from the model's prompt.
 
 ```elixir
 {:ok, client} = ExAgent.MCP.Client.start_link(
-  command: "npx",
+  command: System.find_executable("npx") || raise("npx not found on PATH"),
   args: ["-y", "@modelcontextprotocol/server-filesystem", "./data"],
   timeout: 5000,
   max_pending: 16
@@ -37,17 +37,52 @@ end
 `chat_model` is the application's qualified model from
 [Models](models-and-limits.md). The example command may download a package;
 production applications should manage and pin their chosen server separately.
-Stdio uses the 2024-11-05 protocol profile.
+Stdio uses the 2024-11-05 protocol profile. The client answers server `ping`
+requests during initialization and throughout the session. Other server-initiated
+request methods are unsupported over stdio.
+
+Set `:timeout` to an integer from 1 to 4,294,967,295 milliseconds for either
+transport. An out-of-range value returns `{:error, {:invalid_option, :timeout}}`
+before the client opens the transport.
+
+By default, a spawned server inherits a small set of OS runtime variables for
+command lookup, user directories, locale and temporary files. Pass each
+additional variable the server needs through `:env`, for example
+`env: [{"MCP_TOKEN", System.fetch_env!("MCP_TOKEN")}]`. Binary strings and
+charlists both work. A value of `false` removes a variable.
+`environment_policy: :inherit` preserves full parent inheritance for a
+trusted server that depends on it. The subprocess retains the application's
+filesystem permissions.
+
+Set the parent environment at application startup. The filter applies to
+variable names present when ExAgent prepares the launch. A variable newly
+added between that snapshot and the spawn can still be inherited.
+If this change alters the environment a persisted stdio endpoint depends on,
+advance the version of its endpoint reference. Use `:inherit` to retain the
+previous launch behavior when resuming existing records that rely on it.
 
 `tools/1` follows paginated catalogues (`nextCursor`) on both transports, up to
 32 pages. A name repeated across pages, a repeated cursor or a catalogue past
 the limits returns an error rather than a partial list. For catalogues too large
 to offer at once, combine the tools with [`Tool.Search`](tools-and-output.md).
 
+Each cursor belongs to the client and session that received it. If a registered
+name points to a replacement client or HTTP reconnects between pages,
+`tools/1` returns `{:error, :session_invalidated}` before requesting the next
+page from the peer. Start discovery again on the ready client. If an HTTP
+session expired and the client is still `:not_ready`, call `reconnect/1` first.
+
 Tool results reach the model as text. Images, audio, binary resources and
 resource links in a result become short notices with their type, size or URI,
 so a screenshot does not fill the context with base64 data; embedded text
 resources keep their text.
+ExAgent applies this conversion even to blocks marked `annotations.audience: ["user"]`,
+so keep UI-only data out of the tool result or filter it at the server or bridge.
+
+Nonempty `content` takes precedence over `structuredContent`. With empty
+`content`, the client renders a `structuredContent` object as JSON. A list,
+scalar or explicit null in its place yields `:invalid_tool_result`.
+The server may already have performed the action when it sends a malformed reply.
 
 ## Supply an HTTP pool
 
@@ -56,7 +91,14 @@ For Streamable HTTP, the application starts its own Finch instance with
 
 ```elixir
 {Finch, name: MyApp.MCPFinch,
-  pools: %{default: [protocols: [:http1], size: 8, count: 1]}}
+  pools: %{
+    default: [
+      protocols: [:http1],
+      size: 8,
+      count: 1,
+      conn_opts: [transport_opts: [nodelay: true]]
+    ]
+  }}
 ```
 
 Connect to your trusted endpoint. The URL below is a placeholder:
@@ -74,18 +116,77 @@ Connect to your trusted endpoint. The URL below is a placeholder:
 
 HTTP uses the 2025-06-18 profile. Size the pool for requests and control traffic;
 at least two free connections are needed for a server request during an SSE
-response. HTTP2 is outside the supported configuration. The library does not
-inspect Finch internals to certify that the application honored this precondition.
+response. Discovery and tool calls require separate header and body writes.
+Keep Finch's default `nodelay: true` to avoid waiting for a TCP acknowledgment
+between those writes. Pools that negotiate HTTP/2 return `:http_transport_error`
+for discovery and tool calls because Finch's request body callback requires
+HTTP/1.1.
+
+HTTP also accepts `:control_timeout` in the same range. It defaults to 1,000 ms
+and applies to control messages and session deletion. An out-of-range value
+returns `{:error, :invalid_http_configuration}` before the first POST.
+
+Informational responses such as 100 and 103 leave the client waiting for the
+final response. Only final headers can select the MCP session and content type.
+The response header budget includes the names and values from each
+informational block plus three bytes for its status code, even without headers.
+Protocol switches (101) are rejected.
 
 ## Own failures and cleanup
 
 - A request timeout or caller loss drops local pending state. It does not prove
   the remote tool stopped or rolled back.
+- If the MCP client process exits before replying, `Client.call_tool/3`
+  returns `{:error, :result_unconfirmed}` and a discovered tool records
+  `:unknown`. A local client PID already dead before sending returns
+  `{:error, :client_not_running}`. Use a supervised client and call it from
+  an unlinked process or trap exits to receive these results after client loss.
+- A generated tool records `:unknown` if the call times out or the client
+  closes or shuts down while waiting for the reply. A stdio server exit, port
+  exit, EOF, oversized frame or failed ping reply that closes the transport
+  while a sent call is still unanswered also leaves its outcome unknown.
+  The client delivers complete matching replies from the same stdio chunk
+  before closing.
+  Reconcile the remote effect before retrying. [Recover uncertainty explicitly](durability-and-approvals.md#recover-uncertainty-explicitly)
+- A generated Streamable HTTP tool also records `:unknown` if the local
+  request worker exits before returning its result, or if a 2xx HTTP status
+  arrives without a usable matching JSON-RPC response.
+- HTTP 500, 502, 503, 504, 520 and 524 leave generated tool outcomes `:unknown`.
+  These responses can follow tool execution, including when an intermediary
+  loses the origin's reply. A gateway outage can therefore require more
+  reconciliation. Base any retry on independent evidence or server-side
+  idempotency. Direct calls return `{:error, {:http_status, status}}`.
+- If writing the body has begun and fails or the final HTTP status is lost,
+  a generated tool records `:unknown`. A reused connection that closes at
+  checkout can produce the same outcome. Set the pool's `conn_max_idle_time`
+  below the server or load balancer's idle timeout to reduce stale checkouts.
+  An explicit connection refusal before body upload remains a failure.
+- On either transport, a matching reply with an unreadable tool result
+  returns `{:unknown, reason}` from the generated tool. A direct
+  `Client.call_tool/3` call returns `{:error, reason}` for the same format error.
+- Stdio replies containing both `result` and `error` or an error without an
+  integer `code` and string `message` yield `{:unknown, :invalid_jsonrpc}`
+  from a generated tool. Direct calls and initialization receive
+  `{:error, :invalid_jsonrpc}`. Stdio ignores messages that combine `method`
+  with a response member, including malformed notifications without an ID.
+- On both transports, generated tools record a valid, matching JSON-RPC error
+  as failed with `{:jsonrpc_error, code}`. To inspect the full error map on
+  stdio, call `Client.call_tool/3` directly and sanitize its diagnostics before
+  logging. A result with `isError: true` supplies tool execution output.
+- Stdio rejects duplicate JSON keys, including equivalent escaped names.
+  A response with one valid ID fails that request with
+  `{:error, :duplicate_json_key}`, or `{:unknown, :duplicate_json_key}` from a
+  generated tool. The client ignores malformed messages with duplicate
+  keys when they lack a single response ID. This includes server requests
+  and notifications.
 - `max_pending` limits admission; saturation returns `{:error, :busy}` before send.
 - Byte limits bound frames/response retention, not arbitrary upstream traffic or
   the BEAM mailbox under a push transport.
-- After a session 404, `Client.reconnect/1` explicitly starts a new handshake.
-  It does not replay the previous tool request.
+- In Streamable HTTP, a request's own session 404 returns `:session_expired`.
+  Pending requests that lose their reply when another POST reports expiry,
+  including a reply to a server ping, return `:session_invalidated`. Generated
+  tools record that outcome as `:unknown`. Reconcile the effect before
+  retrying. `Client.reconnect/1` starts a new handshake without replaying calls.
 - `Client.close/1` closes owned transport resources. The application owns the
   external server, credentials and any external effects.
 

@@ -205,19 +205,33 @@ defmodule ExAgent.ContinuationCleanupTest do
     ready = commit(store, id, nil, create(id))
     claimed = commit(store, id, ready, claim(now() + 60_000))
 
-    full =
-      Enum.reduce(3..1022, claimed, fn index, current ->
-        payload =
-          worker(current, %{
-            "snapshot" => current["snapshot"],
-            "progress" => current["execution"]["progress"]
-          })
+    payload = fn record ->
+      worker(record, %{
+        "snapshot" => record["snapshot"],
+        "progress" => record["execution"]["progress"]
+      })
+    end
 
-        commit(store, id, current, command("checkpoint", payload, "checkpoint-#{index}"))
+    prefix =
+      Enum.reduce(3..1018, claimed, fn index, current ->
+        commit(
+          store,
+          id,
+          current,
+          command("checkpoint", payload.(current), "checkpoint-#{index}")
+        )
       end)
 
-    payload =
-      worker(full, %{"snapshot" => full["snapshot"], "progress" => full["execution"]["progress"]})
+    # Keep the long lease while filling the journal. Start the short lease only
+    # for the final checkpoint, overflow and recovery on the same persisted record.
+    finished = commit(store, id, prefix, command("finish", payload.(prefix)))
+
+    next_execution =
+      Map.merge(execution(), %{"continuation_id" => "continuation-2", "run_id" => "run-2"})
+
+    ready = commit(store, id, finished, command("start", %{"execution" => next_execution}))
+    claimed = commit(store, id, ready, claim(now() + 3_000, "second-attempt"))
+    full = commit(store, id, claimed, command("checkpoint", payload.(claimed), "last-checkpoint"))
 
     assert {:error, :receipt_limit} =
              Store.transition(
@@ -225,7 +239,7 @@ defmodule ExAgent.ContinuationCleanupTest do
                :agent,
                id,
                full["revision"],
-               command("checkpoint", payload, "overflow")
+               command("checkpoint", payload.(full), "overflow")
              )
 
     assert {:ok, ^full} = Store.load_record(store, :agent, id)

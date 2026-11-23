@@ -5,6 +5,20 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
   alias ExAgent.Coordination.Composition
   alias ExAgent.Message.Part
 
+  defmodule IdentityModel do
+    @behaviour ExAgent.Model
+    defstruct [:owner, :identity, index: 0]
+
+    def model_name(m), do: m.identity.(:model_name)
+    def system(m), do: m.identity.(:system)
+    def validate_resume(_, _, _, _), do: :ok
+
+    def request(model, _, _, _) do
+      send(model.owner, :requested)
+      {:ok, ExAgent.Message.new_response([%Part.Text{content: "done"}]), model}
+    end
+  end
+
   defmodule Change do
     use ExAgent.Capability
     def before_model_request(_, s), do: change(:before, s)
@@ -81,6 +95,12 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
   end
 
   defp execute(:composition, agent, store, opts) do
+    with_step(agent, store, fn writer, definition ->
+      ExAgent.run_composition_step(writer, definition, "A", opts)
+    end)
+  end
+
+  defp with_step(agent, store, fun) do
     step = Map.merge(refs(), %{id: "A", agent: agent, model_codec: codec()})
     {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: [step])
     {:ok, scope} = ExecutionScope.start_structural("root", [])
@@ -101,11 +121,71 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
       Writer.open(%{run_id: "root", execution_scope: scope, input: "input"}, config)
 
     try do
-      ExAgent.run_composition_step(writer, definition, "A", opts)
+      fun.(writer, definition)
     after
       Writer.stop(writer)
       ExecutionScope.stop(scope)
     end
+  end
+
+  test "identity callback failures reject runs and streams before request admission" do
+    for callback <- [:system, :model_name],
+        fail <- [
+          fn -> raise "adapter detail" end,
+          fn -> throw(:detail) end,
+          fn -> exit(:detail) end
+        ] do
+      model = %IdentityModel{
+        owner: self(),
+        identity: fn
+          ^callback -> fail.()
+          _ -> "fixture"
+        end
+      }
+
+      for adapter <- [model, ExAgent.Models.Fallback.new(models: [model])] do
+        agent = ExAgent.new(model: adapter)
+        reason = {:model_request_failed, :invalid_model_identity}
+
+        assert {:error, %ExAgent.RunError{reason: ^reason, partial: %{request_count: 0}}} =
+                 ExAgent.run(agent, "go")
+
+        assert [{:error, %ExAgent.RunError{reason: ^reason, partial: %{request_count: 0}}}] =
+                 agent |> ExAgent.run_stream("go") |> Enum.to_list()
+      end
+    end
+
+    refute_received :requested
+  end
+
+  test "a persisted step can retry after its model identity callback fails", %{store: store} do
+    failing = start_supervised!({Agent, fn -> true end})
+
+    model = %IdentityModel{
+      owner: self(),
+      identity: fn callback ->
+        if callback == :model_name and Agent.get(failing, & &1), do: throw(:unavailable)
+        "fixture"
+      end
+    }
+
+    with_step(ExAgent.new(model: model), store, fn writer, definition ->
+      assert {:ok, before} = Store.load_record(store, :agent, "run")
+
+      assert {:error, {:model_request_failed, :invalid_model_identity}} =
+               ExAgent.run_composition_step(writer, definition, "A")
+
+      assert {:ok, ^before} = Store.load_record(store, :agent, "run")
+      assert Writer.pending(writer).token == nil
+      refute_received :requested
+
+      Agent.update(failing, fn _ -> false end)
+
+      assert {:ok, %{output: "done", request_count: 1}} =
+               ExAgent.run_composition_step(writer, definition, "A")
+
+      assert_received :requested
+    end)
   end
 
   defp leaf(record, :direct), do: {record["execution"]["progress"]["runtime"], record["snapshot"]}

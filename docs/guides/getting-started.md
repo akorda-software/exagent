@@ -3,14 +3,14 @@
 Run an agent without credentials first. This gives you a working application and
 the result contract before introducing a provider, streaming or persistence.
 
-## Install ExAgent 2.2
+## Install ExAgent
 
-This guide targets **ExAgent 2.3.0**. Published 1.x releases have older contracts.
+This guide targets **ExAgent 3.0.0**. Published 1.x releases have older contracts.
 Add the published package:
 
 ```elixir
 def deps do
-  [{:exagent, "~> 2.3.0"}]
+  [{:exagent, "~> 3.0.0"}]
 end
 ```
 
@@ -47,6 +47,8 @@ application's handling of results before making real requests.
 
 An agent definition is reusable configuration. A run produces history and a
 possibly updated model; the definition itself does not hold a conversation.
+Pass per-run options such as `:permissions` to `ExAgent.run/3`. Agent
+construction rejects unknown or repeated keys.
 
 ## Keep a conversation
 
@@ -62,24 +64,35 @@ second.output
 ```
 
 Retain `result.model` for stateful model adapters as well as `result.messages`.
+If you saved the history with `ExAgent.Message.to_json/1`, restore it with
+`{:ok, history} = ExAgent.Message.from_json(json)` before passing `message_history: history`.
+When importing tool returns, preserve the `content` field. An explicit JSON
+`null` restores as `nil`. If an export lost the field, recover the value
+from the original history before importing it.
+
 For a supervised conversation with multiple requests, use
 [Server](runtime-and-events.md).
 
 ## Handle success and failure
 
-An operational failure includes the progress known before it failed:
+Match the run status before delivering its output. An operational failure
+includes the progress known before it failed.
 
 ```elixir
 case ExAgent.run(agent, "Hello!") do
-  {:ok, result} ->
-    {:completed, result.output}
+  {:ok, %{status: :succeeded, output: output}} ->
+    {:completed, output}
+
+  {:ok, %{status: :paused, continuation: reference}} ->
+    {:paused, reference}
 
   {:error, %ExAgent.RunError{reason: reason, partial: partial}} ->
     {:failed, reason, partial.status}
 end
 ```
 
-The failure branch is application handling, not permission to retry a tool.
+When a run pauses for approval, keep its continuation reference and follow the
+[approval workflow](durability-and-approvals.md#use-persisted-approval).
 Keep the partial history and outcomes for reconciliation when an effect may
 already have happened. Invalid construction options can raise before execution.
 Live results may contain model credentials; log a deliberate projection rather
@@ -97,6 +110,11 @@ choosing a profile. Catalogue membership alone does not enable those features.
 See [Supported features and limits](support.md) for the available combinations.
 
 ## Next steps
+
+Try a real pause and restart in your browser with
+`bash examples/approval_demo/run.sh` from the source checkout.
+See [Durability and approvals](durability-and-approvals.md) for the walkthrough
+and [models by task](models-and-limits.md#choose-by-task) for provider configurations.
 
 - [Tools and output](tools-and-output.md): invoke application functions and return an Ecto struct.
 - [Runtime and events](runtime-and-events.md): keep history and update a UI.

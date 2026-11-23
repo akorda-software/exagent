@@ -52,25 +52,84 @@ defmodule ExAgent.CorrectnessFixesTest do
                ExAgent.run(agent, "x")
     end
 
-    test "a tool that raises ModelRetry is treated as a retryable failure" do
+    test "a tool can raise ModelRetry with a message keyword and receive corrected input" do
+      owner = self()
+
       retrier =
         Tool.new(
-          name: "flaky",
-          description: "raises ModelRetry",
-          parameters_json_schema: %{type: "object"},
+          name: "lookup",
+          parameters_json_schema: %{
+            type: "object",
+            properties: %{code: %{type: "string"}},
+            required: ["code"]
+          },
           takes_ctx: false,
-          call: fn _args -> raise(ExAgent.ModelRetry, "please try again") end
+          call: fn
+            %{"code" => "old"} ->
+              raise ExAgent.ModelRetry, message: "Use the current code"
+
+            %{"code" => "current"} ->
+              send(owner, :lookup_completed)
+              "found"
+          end
         )
 
-      model = %ExAgent.Models.Test{
-        script: [
-          {:tool_calls, [%Part.ToolCall{tool_name: "flaky", args: %{}}]},
-          "recovered"
-        ]
-      }
+      lookup = fn code ->
+        {:tool_calls,
+         [%Part.ToolCall{tool_name: "lookup", tool_call_id: code, args: %{"code" => code}}]}
+      end
 
-      agent = ExAgent.new(model: model, tools: [retrier], output_retries: 5)
-      assert {:ok, %{output: "recovered"}} = ExAgent.run(agent, "x")
+      corrected = fn messages, _ ->
+        %Part.ToolReturn{status: :validation_error, content: "Use the current code"} =
+          find_part(messages, Part.ToolReturn)
+
+        lookup.("current")
+      end
+
+      model = %ExAgent.Models.Test{script: [lookup.("old"), corrected, "recovered"]}
+      agent = ExAgent.new(model: model, tools: [retrier])
+      assert {:ok, %{output: "recovered", request_count: 3}} = ExAgent.run(agent, "x")
+      assert_received :lookup_completed
+      refute_received :lookup_completed
+    end
+  end
+
+  test "tool diagnostics keep failures and corrective retries serializable" do
+    call = %Part.ToolCall{tool_name: "lookup", tool_call_id: "first", args: %{}}
+    private = %ExAgent.RunError{reason: :offline, partial: %{model: "private-model-marker"}}
+
+    for {reason, expected} <- [
+          {<<"choose ", 255, " B">>, "choose ? B"},
+          {[field: "choose B"], "choose B"},
+          {[upstream: private], "offline"},
+          {[1 | 2], "Tool diagnostic could not be encoded."}
+        ],
+        tag <- [:error, :retry] do
+      tool = Tool.new(name: "lookup", call: fn _, _ -> {tag, reason} end)
+      model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "done"]}
+      agent = ExAgent.new(model: model, tools: [tool])
+
+      {run, status} =
+        case tag do
+          :error ->
+            assert {:error, %{reason: {:tool_execution_failed, "lookup", ^reason}, partial: run}} =
+                     ExAgent.run(agent, "go")
+
+            assert run.request_count == 1
+            {run, :failed}
+
+          :retry ->
+            assert {:ok, %{output: "done", request_count: 2} = run} = ExAgent.run(agent, "go")
+            {run, :validation_error}
+        end
+
+      assert {:ok, history} = Msg.from_json(Msg.to_json(run.messages))
+
+      assert %Part.ToolReturn{status: ^status, content: feedback} =
+               find_part(history, Part.ToolReturn)
+
+      assert feedback =~ expected
+      refute feedback =~ "private-model-marker"
     end
   end
 

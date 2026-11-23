@@ -21,7 +21,7 @@ every run in real time. It does **not** coordinate multiple participants (that's
 
 ## Prerequisites
 
-This skill describes the unreleased major checkout (`{:exagent, path: "../exAgent"}`).
+Use the dependency in [Install ExAgent](../../docs/guides/getting-started.md#install-exagent).
 Build `chat_model` with explicit credentials/profile as in `exagent-run-agent` or
 the README; stock strings alone resolve identity, not auth. The `ExAgent.AgentSupervisor`
 (DynamicSupervisor) and `ExAgent.PubSub.Local` registry are already started by
@@ -44,39 +44,25 @@ exAgent's application tree.
 enables the in-process Registry pubsub (needed to observe events). You can also
 start standalone with `ExAgent.Server.start_link/1` (same opts).
 
-### 2. Talk to it — sync and async
+### 2. Run a synchronous turn
 
 ```elixir
 # synchronous: blocks until the run finishes (timeout :infinity by default)
 {:ok, %{output: _}} = ExAgent.Server.chat(dm, "I enter the tavern.")
 {:ok, %{output: _}} = ExAgent.Server.chat(dm, "I pick the lock.")   # sees prior turn
 
-# asynchronous: returns immediately; result arrives as a :run_finished event
-{:ok, request_id} = ExAgent.Server.send_message(dm, "describe the room")
-
-# stream text deltas (arrive as :text_delta events)
-{:ok, _request_id} = ExAgent.Server.stream(dm, "count to five")
-
-ExAgent.Server.abort(dm)       # cancel the in-flight run (keeps the server responsive)
-ExAgent.Server.health(dm)      # %{status: :idle | :running, pending: n}
+ExAgent.Server.health(dm)
 ExAgent.Server.usage(dm)       # accumulated %Usage{}
 ExAgent.Server.history(dm)     # [ExAgent.Message.t()]
 ```
 
-### 3. Subscribe to events
+### 3. Observe an asynchronous turn
 
-```elixir
-:ok = ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, ExAgent.Event.agent_topic("dm"))
-
-receive do
-  {:exagent_event, %ExAgent.Event{type: :run_finished, payload: p, seq: n}} ->
-    IO.puts("done (seq=#{n}): #{inspect(p)}")
-end
-```
-
-Topic is `"exagent:agent:<agent_id>"` (`ExAgent.Event.agent_topic/1`). The `seq`
-field is monotonic per agent. Key event types: `:run_started`, `:run_finished`,
-`:run_failed`, `:server_request_cancelled`, `:text_delta`.
+Subscribe once per process to the conversation topic before calling `Server.send_message/3` or
+`Server.stream/3`. Match the namespace, agent ID and returned request ID when
+waiting for a terminal event. If the wait expires, check `Server.history/1` and
+`Server.health/1` before resubmitting because a tool may already have acted.
+[Subscribe before asynchronous admission](../../docs/guides/runtime-and-events.md#subscribe-before-asynchronous-admission)
 
 ## `start_agent/1` / `start_link/1` options
 
@@ -107,30 +93,9 @@ stays responsive during long runs.
 
 ## Wiring into LiveView
 
-`pubsub: :local` is in-process. For a Phoenix app use the `Phoenix` pubsub
-adapter (delegates to `Phoenix.PubSub`, no hard dep) so LiveView processes can
-subscribe:
-
-```elixir
-# start with a Phoenix pubsub instead of :local
-ExAgent.AgentSupervisor.start_agent(
-  agent: agent, agent_id: "dm",
-  pubsub: {ExAgent.PubSub.Phoenix, [pubsub: MyApp.PubSub]}
-)
-
-# in a LiveView:
-@impl true
-def mount(_p, _s, socket) do
-  ExAgent.PubSub.subscribe({ExAgent.PubSub.Phoenix, [pubsub: MyApp.PubSub]},
-    ExAgent.Event.agent_topic("dm"))
-  {:ok, socket}
-end
-
-@impl true
-def handle_info({:exagent_event, %ExAgent.Event{type: :text_delta, payload: %{text: t}}}, socket) do
-  {:noreply, update(socket, :buffer, &(&1 <> t))}
-end
-```
+Configure `pubsub: {ExAgent.PubSub.Phoenix, MyApp.PubSub}` with the registered
+name of your application's bus. Subscribe on connected mount and match the
+authorized conversation and request before displaying deltas. [LiveView events and reconnect](../../docs/development/framework-integrations.md#liveview-events-and-reconnect)
 
 ## Gotchas
 
@@ -142,19 +107,19 @@ end
   use `send_message/3` + events.
 - History/usage/stateful-model are kept **in memory** in the Server process. To
   survive crashes/restarts, add `store:` (see `exagent-store`).
-- A crashed agent is isolated: the `AgentSupervisor` (`max_restarts: 100/5s`) won't
-  take down siblings, and a `:transient` restart means it won't respawn unless your
-  host app restarts it. Restart manually via `start_agent/1` (rehydrates from store).
+- After a crash, the supervisor restarts the Server with a new PID. Address it
+  through its registered `:name`. Calling `start_agent/1` again with only the
+  same `:agent_id` can create a second writer. [Register the conversation](../../docs/guides/runtime-and-events.md#start-a-conversation)
 - The Server **threads the updated model struct** between runs — so a scripted
   `%ExAgent.Models.Test{script: [...]}` advances through the script across chats.
-- `stream/3` surfaces text deltas but does **not** run a full agentic tool loop;
-  for tool loops use `chat/3`/`send_message/3`.
+- `stream/3` runs the same agent loop as `chat/3`, including tools.
+  Its `:text_delta` events are provisional until the terminal event arrives.
 
 ## Validation
 
 - Offline smoke (no key): start with `ExAgent.new(model: "test", ...)` and call
   `chat/3` twice — second reply should reflect the scripted script index advancing.
-- Subscribe to the agent topic and assert a `:run_finished` arrives after a `chat`.
+- Subscribe before the request, then assert that its correlated terminal event arrives.
 - `ExAgent.Server.health(pid)` should report `status: :idle, pending: 0` between runs.
 
 ## Troubleshooting
@@ -163,7 +128,7 @@ end
   (queues) or `abort/1` first.
 - `{:error, :queue_full}` → too many pending async messages; raise `:max_pending`
   or drain the queue / apply your own backpressure.
-- No events arriving → `pubsub` is `nil`/`:none`; set `:local` (or the Phoenix
-  adapter) and re-subscribe to `ExAgent.Event.agent_topic(agent_id)`.
+- If events are missing, check the configured bus and the subscription to
+  `ExAgent.Event.agent_topic(agent_id, namespace)`. Read the current Server state after reconnecting.
 - Server not restarting with its history → `store:` is unset; add `store: :ets`
   (or Postgres) for checkpoint+rehydrate.

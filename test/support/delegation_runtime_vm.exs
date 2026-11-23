@@ -78,9 +78,14 @@ if mode == "uncertain" do
   :erlang.halt(0)
 end
 
+config = F.config(store)
+
+# Only these attempts halt with a lease that the next VM has to recover.
+config = if mode in ["crash", "wrapping"], do: %{config | lease_ms: 8_000}, else: config
+
 {:ok, result} =
   Composition.resume(definition, SequenceApprovalFixture.reference(record),
-    continuation: F.config(store),
+    continuation: config,
     delegate_definitions: catalog
   )
 

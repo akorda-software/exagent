@@ -1,10 +1,12 @@
 defmodule ExAgent.MCP.StreamableHTTP.Message do
   @moduledoc false
 
+  alias ExAgent.MCP.Protocol
+
   def decode(bytes, expected_id) do
     case Jason.decode(bytes, objects: :ordered_objects) do
       {:ok, value} ->
-        with {:ok, message} <- unique_objects(value), do: classify(message, expected_id)
+        with {:ok, message} <- Protocol.unique_objects(value), do: classify(message, expected_id)
 
       _ ->
         {:error, :invalid_jsonrpc}
@@ -12,34 +14,6 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
   rescue
     _ -> {:error, :invalid_jsonrpc}
   end
-
-  defp unique_objects(%Jason.OrderedObject{values: pairs}) do
-    if length(pairs) == length(Enum.uniq_by(pairs, &elem(&1, 0))) do
-      Enum.reduce_while(pairs, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
-        case unique_objects(value) do
-          {:ok, value} -> {:cont, {:ok, Map.put(acc, key, value)}}
-          error -> {:halt, error}
-        end
-      end)
-    else
-      {:error, :duplicate_json_key}
-    end
-  end
-
-  defp unique_objects(values) when is_list(values) do
-    Enum.reduce_while(values, {:ok, []}, fn value, {:ok, acc} ->
-      case unique_objects(value) do
-        {:ok, value} -> {:cont, {:ok, [value | acc]}}
-        error -> {:halt, error}
-      end
-    end)
-    |> case do
-      {:ok, values} -> {:ok, Enum.reverse(values)}
-      error -> error
-    end
-  end
-
-  defp unique_objects(value), do: {:ok, value}
 
   defp classify(%{"jsonrpc" => "2.0"} = message, expected) do
     cond do

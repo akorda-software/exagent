@@ -1,21 +1,11 @@
 defmodule ExAgent.ModelSettings do
   @moduledoc """
-  Per-request knobs sent to the model. Provider-specific options that are not
-  first-class fields can be carried in the immutable `:extra` map.
+  Per-request model settings. Non-nil fields override agent defaults.
+  Custom models can read `:extra`, which merges by top-level key with request
+  values taking precedence. `ExAgent.Models.ReqLLM` rejects nonempty `:extra`
+  and documents the provider options supported by each profile.
 
-  OpenAI Chat Completions (including OpenRouter) merges `extra` into the request
-  body. Top-level atom/string keys are normalized to strings; string keys win
-  duplicates. Non-nil first-class fields take precedence. `model`, `messages`,
-  `tools` and `stream` are reserved and cannot be replaced via `extra`.
-
-  For example, `extra: %{"reasoning" => %{"effort" => "low"},
-  "tool_choice" => "auto"}` allows OpenRouter reasoning controls and overrides
-  the default tool choice (`"required"` for structured output, `"auto"` for
-  function tools). Provider support and validation of extra values remain the
-  caller's responsibility. Other providers may interpret `extra` differently.
-
-  `ExAgent.Models.ReqLLM` currently rejects nonempty `extra` rather than merging
-  arbitrary wire fields. Its `timeout` is receive inactivity: non-nil request
+  For ReqLLM, `timeout` is receive inactivity: non-nil request
   settings override the instance HTTP default, then 60 seconds. This struct does
   not expose a total-call deadline or pool-checkout timeout; those are distinct
   transport budgets, not aliases for `timeout`. Stock ReqLLM nevertheless derives

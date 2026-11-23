@@ -1,13 +1,15 @@
 defmodule ExAgent.FallbackModelTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, RequestError, Tool}
+  alias ExAgent.{Continuation, CostGuard, Message, Model, ModelRequestParameters, ModelSettings}
+  alias ExAgent.{RequestError, RunError, Server, Store, Tool, UsageLimits}
+  alias ExAgent.Message.Usage
   alias ExAgent.Models.{Fallback, ReqLLM}
 
   defmodule Scripted do
     @moduledoc false
     @behaviour ExAgent.Model
-    defstruct [:name, :script]
+    defstruct [:name, :script, :preflight]
 
     def new(name, items) do
       {:ok, script} = Agent.start_link(fn -> items end)
@@ -24,6 +26,8 @@ defmodule ExAgent.FallbackModelTest do
     def request(model, _messages, settings, _params) do
       case next(model, settings) do
         :ok -> {:ok, Message.new_response([%Message.Part.Text{content: model.name}]), model}
+        %Message.Response{} = response -> {:ok, response, model}
+        {:raw, result} -> result
         error -> {:error, error}
       end
     end
@@ -31,9 +35,15 @@ defmodule ExAgent.FallbackModelTest do
     @impl true
     def request_stream(model, _messages, settings, _params) do
       case next(model, settings) do
+        {:raw, events} ->
+          events
+
         :ok ->
           response = Message.new_response([%Message.Part.Text{content: model.name}])
           [{:text_delta, model.name}, {:response, response, model}]
+
+        %Message.Response{} = response ->
+          [{:usage, response.usage}, {:response, response, model}]
 
         {:late, error} ->
           [{:text_delta, "partial"}, {:error, error}]
@@ -44,6 +54,10 @@ defmodule ExAgent.FallbackModelTest do
     end
 
     @impl true
+    def validate_resume(%{preflight: nil}, _, _, _), do: :ok
+    def validate_resume(model, _, _, params), do: model.preflight.(params)
+
+    @impl true
     def model_name(model), do: model.name
     @impl true
     def system(_), do: "scripted"
@@ -51,11 +65,74 @@ defmodule ExAgent.FallbackModelTest do
     def profile(model), do: %ExAgent.ModelProfile{supports_tools: model.name != "plain"}
   end
 
+  defmodule Unchecked do
+    @behaviour ExAgent.Model
+    defstruct [:owner]
+
+    @impl true
+    def request(model, _, _, _) do
+      send(model.owner, {:attempt, "unchecked", nil})
+      response = Message.new_response([%Message.Part.Text{content: "unchecked"}])
+      {:ok, response, model}
+    end
+
+    @impl true
+    def model_name(_), do: "unchecked"
+    @impl true
+    def system(_), do: "scripted"
+  end
+
+  defmodule PlainAdapter do
+    defstruct []
+    def request(model, _, _, _), do: {:ok, Message.new_response([]), model}
+    def model_name(_), do: "plain-adapter"
+    def system(_), do: "fixture"
+  end
+
+  defmodule Stateful do
+    @behaviour ExAgent.Model
+    defstruct [:name, :owner, :script, :buffer, step: 0]
+
+    @impl true
+    def request(%{script: [item | rest]} = model, _, _, _) do
+      send(model.owner, {:stateful_attempt, model.name, model.step})
+      next = %{model | script: rest, step: model.step + 1}
+
+      case item do
+        %RequestError{} = error -> {:error, %{error | model: next}}
+        :ok -> {:ok, Message.new_response([%Message.Part.Text{content: model.name}]), next}
+      end
+    end
+
+    @impl true
+    def request_stream(model, messages, settings, params) do
+      case request(model, messages, settings, params) do
+        {:ok, response, next} ->
+          [{:response, response, next}]
+
+        {:error, %RequestError{status: 401} = error} ->
+          [{:text_delta, "started"}, {:error, error}]
+
+        {:error, error} ->
+          [{:error, error}]
+      end
+    end
+
+    @impl true
+    def model_name(model), do: model.name
+
+    @impl true
+    def system(_), do: "stateful"
+  end
+
   defp status(code),
     do: %RequestError{provider: :fixture, status: code, reason: :model_request_failed}
 
   defp transport_error,
     do: %RequestError{provider: :fixture, reason: :model_request_failed, transport: :econnrefused}
+
+  defp mismatch,
+    do: %RequestError{provider: :fixture, reason: :continuation_target_mismatch}
 
   defp fallback(models, opts \\ []),
     do: Fallback.new(Keyword.merge([models: models, backoff_ms: 1, max_backoff_ms: 2], opts))
@@ -66,6 +143,133 @@ defmodule ExAgent.FallbackModelTest do
   setup do
     Process.put(:owner, self())
     :ok
+  end
+
+  test "resume preflight skips mismatches and stops at acceptance or a terminal error" do
+    candidate = fn name, result ->
+      %{
+        Scripted.new(name, [])
+        | preflight: fn _ ->
+            send(self(), {:checked, name})
+            result
+          end
+      }
+    end
+
+    wrong_target = candidate.("wrong-target", {:error, mismatch()})
+    accepts = candidate.("accepts", :ok)
+    rejects = candidate.("rejects", {:error, :invalid_history})
+    params = %ModelRequestParameters{}
+
+    assert :ok =
+             Model.validate_resume(fallback([wrong_target, accepts, rejects]), [], nil, params)
+
+    assert_received {:checked, "wrong-target"}
+    assert_received {:checked, "accepts"}
+    refute_received {:checked, "rejects"}
+
+    assert {:error, :invalid_history} =
+             Model.validate_resume(fallback([wrong_target, rejects, accepts]), [], nil, params)
+
+    assert_received {:checked, "wrong-target"}
+    assert_received {:checked, "rejects"}
+    refute_received {:checked, "accepts"}
+  end
+
+  test "a hard preflight error prevents both buffered and streaming dispatch" do
+    reason = :model_continuation_preflight_required
+
+    primary = %{
+      Scripted.new("primary", [:ok, :ok])
+      | preflight: fn _ -> {:error, reason} end
+    }
+
+    backup = Scripted.new("backup", [:ok, :ok])
+    model = fallback([primary, backup])
+
+    assert {:error, ^reason} = request(model)
+
+    assert [{:error, ^reason}] =
+             model |> Model.request_stream([], nil, %ModelRequestParameters{}) |> Enum.to_list()
+
+    refute_received {:attempt, _, _}
+  end
+
+  test "an ordinary nested fallback can dispatch a model without a resume preflight" do
+    primary = %{Scripted.new("primary", []) | preflight: fn _ -> {:error, mismatch()} end}
+    nested = fallback([%Unchecked{owner: self()}])
+
+    assert {:ok, response, _} = request(fallback([primary, nested]))
+    assert Message.Response.text(response) == "unchecked"
+    assert_received {:attempt, "unchecked", _}
+    refute_received {:attempt, "primary", _}
+  end
+
+  test "persisted fallback rejects unsafe candidates before opening a record" do
+    start_supervised!({Store.ETS, table: __MODULE__})
+    store = Store.scoped({Store.ETS, __MODULE__}, "fallback")
+
+    config = %{
+      id: "preflight",
+      store: store,
+      durability: :ephemeral,
+      expires_at: nil,
+      deadline_at: nil,
+      lease_ms: 60_000,
+      active_time_limit_ms: 30_000,
+      definition: %{"id" => "fallback", "version" => "1"},
+      policy: %{"id" => "fallback-policy", "version" => "1"},
+      model_ref: %{"id" => "fallback-model", "version" => "1"},
+      model_codec: %{
+        dump: fn _ -> {:ok, %{}} end,
+        load: fn model, %{} -> {:ok, model} end
+      }
+    }
+
+    primary = Scripted.new("primary", [status(503)])
+    backup = Scripted.new("backup", [:ok])
+    rejects = %{primary | preflight: fn _ -> {:error, :invalid_history} end}
+    nested = fallback([%Unchecked{owner: self()}])
+
+    for {models, reason} <- [
+          {[rejects, backup], :invalid_history},
+          {[primary, nested], :model_continuation_preflight_required}
+        ] do
+      agent = ExAgent.new(model: fallback(models, max_retries: 0))
+
+      assert {:error, %RunError{reason: ^reason, partial: %{request_count: 0}}} =
+               ExAgent.run(agent, "go", continuation: config)
+
+      assert {:error, :not_found} = Continuation.get(store, config.id)
+      refute_received {:attempt, _, _}
+    end
+
+    wrong_target = %{primary | preflight: fn _ -> {:error, mismatch()} end}
+    agent = ExAgent.new(model: fallback([wrong_target, backup], max_retries: 0))
+
+    assert {:ok, %{output: "backup", request_count: 1}} =
+             ExAgent.run(agent, "go", continuation: config)
+
+    assert {:ok, %{status: :completed}} = Continuation.get(store, config.id)
+    assert_received {:attempt, "backup", _}
+    refute_received {:attempt, _, _}
+  end
+
+  test "a nested fallback dispatches the primary without preflighting its unused backup" do
+    primary = Scripted.new("primary", [:ok])
+
+    backup = %{
+      Scripted.new("backup", [])
+      | preflight: fn _ ->
+          send(self(), :checked_backup)
+          :ok
+        end
+    }
+
+    assert {:ok, response, _} = request(fallback([fallback([primary, backup])]))
+    assert Message.Response.text(response) == "primary"
+    assert_received {:attempt, "primary", _}
+    refute_received :checked_backup
   end
 
   test "retries transient statuses, then falls back to the next model" do
@@ -88,9 +292,9 @@ defmodule ExAgent.FallbackModelTest do
 
   test "non-transient errors, partial responses and transport failures are not retried by default" do
     for error <- [
-          status(400),
+          %{status(400) | retry_after_ms: 10},
           status(401),
-          %{status(503) | partial_response: Message.new_response([])},
+          %{status(503) | partial_response: Message.new_response([]), retry_after_ms: 10},
           transport_error(),
           {:unsupported, :tools}
         ] do
@@ -128,11 +332,373 @@ defmodule ExAgent.FallbackModelTest do
     refute_receive {:attempt, _, _}, 0
   end
 
+  test "an elapsed deadline prevents the first dispatch even with a custom child" do
+    primary = Scripted.new("a", [:ok])
+    expired = %ModelRequestParameters{deadline: System.monotonic_time(:millisecond) - 1}
+
+    assert {:error, %RequestError{provider: :fallback, reason: {:timeout, :total}}} =
+             request(fallback([primary]), nil, expired)
+
+    refute_received {:attempt, _, _}
+  end
+
+  test "exhausting incompatible candidates preserves the dispatched provider error" do
+    error = %{status(503) | retry_after_ms: 75_000}
+    primary = Scripted.new("primary", [error])
+
+    incompatible = %{
+      Scripted.new("incompatible", [])
+      | preflight: fn _ -> {:error, mismatch()} end
+    }
+
+    assert {:error, ^error} = request(fallback([primary, incompatible], max_retries: 0))
+    assert_received {:attempt, "primary", _}
+    refute_received {:attempt, _, _}
+  end
+
+  test "expired requests skip all compatibility callbacks, while explicit restore still checks them" do
+    rejected = mismatch()
+
+    leaf = %{
+      Scripted.new("leaf", [])
+      | preflight: fn _ ->
+          send(self(), :checked)
+          {:error, rejected}
+        end
+    }
+
+    group = fallback([fallback([leaf, leaf, leaf]), leaf])
+    params = %ModelRequestParameters{deadline: System.monotonic_time(:millisecond) - 1}
+
+    for mode <- [:buffered, :stream] do
+      assert {:error, %RequestError{provider: :fallback, reason: {:timeout, :total}}} =
+               request_error(mode, group, params)
+
+      refute_received :checked
+      refute_received {:attempt, _, _}
+    end
+
+    assert {:error, ^rejected} = Model.validate_resume(group, [], nil, params)
+    for _ <- 1..4, do: assert_received(:checked)
+    assert {:error, ^rejected} = request(group)
+  end
+
+  defp request_error(:buffered, group, params), do: request(group, nil, params)
+
+  defp request_error(:stream, group, params) do
+    [error] = Model.request_stream(group, [], nil, params) |> Enum.to_list()
+    error
+  end
+
+  test "an expired final mismatch reports timeout and skips any remaining nested validators" do
+    slow = %{
+      Scripted.new("slow", [])
+      | preflight: fn params ->
+          send(self(), :slow_checked)
+          Process.sleep(max(0, params.deadline - System.monotonic_time(:millisecond)) + 1)
+          {:error, mismatch()}
+        end
+    }
+
+    other = %{
+      Scripted.new("other", [])
+      | preflight: fn _ ->
+          send(self(), :other_checked)
+          {:error, mismatch()}
+        end
+    }
+
+    for mode <- [:buffered, :stream],
+        group <- [fallback([slow]), fallback([fallback([slow, other]), other])] do
+      params = %ModelRequestParameters{deadline: System.monotonic_time(:millisecond) + 100}
+
+      assert {:error, %RequestError{provider: :fallback, reason: {:timeout, :total}}} =
+               request_error(mode, group, params)
+
+      assert_received :slow_checked
+      refute_received :other_checked
+      refute_received {:attempt, _, _}
+    end
+  end
+
+  test "expiry inside a selected nested group preserves a prior dispatched candidate's state and error" do
+    error = status(503)
+
+    for mode <- [:buffered, :stream] do
+      calls = :atomics.new(1, [])
+
+      leaf = %{
+        Scripted.new("leaf", [])
+        | preflight: fn params ->
+            if :atomics.add_get(calls, 1, 1) == 1 do
+              :ok
+            else
+              Process.sleep(max(0, params.deadline - System.monotonic_time(:millisecond)) + 1)
+              {:error, mismatch()}
+            end
+          end
+      }
+
+      primary = %Stateful{name: "primary", owner: self(), script: [error]}
+      inner = fallback([leaf])
+      group = fallback([primary, inner], max_retries: 0)
+      expected = %{error | model: %{group | models: [%{primary | script: [], step: 1}, inner]}}
+      params = %ModelRequestParameters{deadline: System.monotonic_time(:millisecond) + 100}
+      assert {:error, ^expected} = request_error(mode, group, params)
+      assert :atomics.get(calls, 1) == 2
+      assert_received {:stateful_attempt, "primary", 0}
+      refute_received {:attempt, _, _}
+    end
+  end
+
+  for stream? <- [false, true] do
+    test "a nested preflight error stops fallback while keeping dispatched state (stream=#{stream?})" do
+      primary = %Stateful{name: "primary", owner: self(), script: [status(503)]}
+      rejected = %{status(503) | reason: :invalid_history, model: primary, retry_after_ms: 75_000}
+
+      blocked = %{Scripted.new("blocked", [:ok]) | preflight: fn _ -> {:error, rejected} end}
+      inner = fallback([primary, blocked], max_retries: 0)
+      backup = Scripted.new("outer", [:ok])
+      outer = fallback([inner, backup], max_retries: 0)
+      updated_inner = %{inner | models: [%{primary | step: 1, script: []}, blocked]}
+      expected = %{rejected | model: %{outer | models: [updated_inner, backup]}}
+
+      if unquote(stream?) do
+        assert [{:error, ^expected}] =
+                 outer
+                 |> Model.request_stream([], nil, %ModelRequestParameters{})
+                 |> Enum.to_list()
+      else
+        assert {:error, ^expected} = request(outer)
+      end
+
+      assert_received {:stateful_attempt, "primary", 0}
+      refute_received {:stateful_attempt, _, _}
+      refute_received {:attempt, _, _}
+    end
+
+    test "a nested provider error reaches the outer fallback (stream=#{stream?})" do
+      primary = Scripted.new("primary", [%{status(503) | retry_after_ms: 75_000}])
+
+      incompatible = %{
+        Scripted.new("incompatible", [])
+        | preflight: fn _ -> {:error, mismatch()} end
+      }
+
+      inner = fallback([primary, incompatible], max_retries: 0)
+      outer = fallback([inner, Scripted.new("outer", [:ok])], max_retries: 0)
+
+      assert {:ok, %{output: "outer", request_count: 1}} =
+               ExAgent.run(ExAgent.new(model: outer), "go", stream_text: unquote(stream?))
+
+      assert_received {:attempt, "primary", _}
+      assert_received {:attempt, "outer", _}
+      refute_received {:attempt, _, _}
+    end
+  end
+
+  for mode <- [:buffered, :stream] do
+    test "retries check the history against updated candidate state (#{mode})" do
+      ref = :telemetry_test.attach_event_handlers(self(), [[:exagent, :model, :retry]])
+      veto = %{status(503) | reason: :invalid_history}
+
+      for rejection <- [mismatch(), veto] do
+        updated = %{
+          Scripted.new("updated", [:ok])
+          | preflight: fn _ ->
+              assert_received {[:exagent, :model, :retry], ^ref, %{delay: 1}, %{fallback: false}}
+              send(self(), :updated_preflight)
+              {:error, rejection}
+            end
+        }
+
+        primary = Scripted.new("primary", [%{status(503) | model: updated, retry_after_ms: 1}])
+        backup = Scripted.new("backup", [:ok])
+        group = fallback([primary, backup], max_retries: 1, backoff_ms: 0)
+        expected_group = %{group | models: [updated, backup]}
+
+        result =
+          case unquote(mode) do
+            :buffered ->
+              request(group)
+
+            :stream ->
+              group |> Model.request_stream([], nil, %ModelRequestParameters{}) |> Enum.to_list()
+          end
+
+        if rejection == veto do
+          error = {:error, %{veto | model: expected_group}}
+          assert result == if(unquote(mode) == :stream, do: [error], else: error)
+        else
+          case unquote(mode) do
+            :buffered -> assert {:ok, _response, ^expected_group} = result
+            :stream -> assert [{:text_delta, "backup"}, {:response, _, ^expected_group}] = result
+          end
+
+          assert_received {:attempt, "backup", _}
+        end
+
+        assert_received {:attempt, "primary", _}
+        assert_received :updated_preflight
+        refute_received {:attempt, _, _}
+      end
+    end
+
+    test "an unhinted backoff outside the deadline goes straight to the backup (#{mode})" do
+      ref = :telemetry_test.attach_event_handlers(self(), [[:exagent, :model, :retry]])
+      primary = Scripted.new("primary", [status(503)])
+      backup = Scripted.new("backup", [:ok])
+      model = fallback([primary, backup], backoff_ms: 10_000, max_backoff_ms: 10_000)
+      params = %ModelRequestParameters{deadline: System.monotonic_time(:millisecond) + 1_000}
+
+      case unquote(mode) do
+        :buffered ->
+          assert {:ok, response, _} = request(model, nil, params)
+          assert Message.Response.text(response) == "backup"
+
+        :stream ->
+          assert [{:text_delta, "backup"}, {:response, _, _}] =
+                   model |> Model.request_stream([], nil, params) |> Enum.to_list()
+      end
+
+      assert_received {:attempt, "primary", _}
+      assert_received {:attempt, "backup", timeout} when timeout > 0 and timeout <= 1_000
+      refute_received {:attempt, _, _}
+      assert_received {[:exagent, :model, :retry], ^ref, %{delay: 0}, %{fallback: true}}
+    end
+
+    test "a backup whose preflight exhausts the deadline is never called (#{mode})" do
+      error = status(503)
+      primary = Scripted.new("primary", [error])
+      preflight_result = if unquote(mode) == :buffered, do: {:error, :invalid_history}, else: :ok
+
+      backup = %{
+        Scripted.new("backup", [:ok])
+        | preflight: fn params ->
+            send(self(), :backup_preflight)
+            Process.sleep(max(0, params.deadline - System.monotonic_time(:millisecond)) + 1)
+            preflight_result
+          end
+      }
+
+      model = fallback([primary, backup], max_retries: 0)
+      params = %ModelRequestParameters{deadline: System.monotonic_time(:millisecond) + 250}
+
+      case unquote(mode) do
+        :buffered ->
+          assert {:error, ^error} = request(model, nil, params)
+
+        :stream ->
+          events = Model.request_stream(model, [], nil, params)
+          refute_received {:attempt, _, _}
+          assert [{:error, ^error}] = Enum.to_list(events)
+      end
+
+      assert_received {:attempt, "primary", _}
+      assert_received :backup_preflight
+      refute_received {:attempt, "backup", _}
+    end
+  end
+
   test "without a deadline every attempt keeps its receive timeout" do
     a = Scripted.new("a", [status(503), :ok])
     assert {:ok, _, _} = request(fallback([a]), %ModelSettings{timeout: 30_000})
     assert_receive {:attempt, "a", 30_000}
     assert_receive {:attempt, "a", 30_000}
+  end
+
+  test "the same candidate waits at least the hint and only uses it once" do
+    ref = :telemetry_test.attach_event_handlers(self(), [[:exagent, :model, :retry]])
+    a = Scripted.new("a", [%{status(429) | retry_after_ms: 30}, status(503), :ok])
+
+    a = %{
+      a
+      | preflight: fn _ ->
+          send(self(), :checked_unchanged)
+          :ok
+        end
+    }
+
+    start = System.monotonic_time(:millisecond)
+    assert {:ok, _, _} = request(fallback([a], backoff_ms: 0, max_backoff_ms: 30))
+    assert System.monotonic_time(:millisecond) - start >= 30
+    assert_received :checked_unchanged
+    refute_received :checked_unchanged
+    assert_receive {[:exagent, :model, :retry], ^ref, %{delay: 30}, %{fallback: false}}
+    assert_receive {[:exagent, :model, :retry], ^ref, %{delay: 0}, %{fallback: false}}
+  end
+
+  test "a retry still fits the deadline when its observer has already waited the provider delay" do
+    ref = make_ref()
+    event = [:exagent, :model, :retry]
+    name = "observed retry"
+    assert :ok = :telemetry.attach(ref, event, &__MODULE__.wait_on_retry/4, {self(), name})
+    on_exit(fn -> :telemetry.detach(ref) end)
+
+    error = %{status(429) | retry_after_ms: 800}
+    primary = Scripted.new(name, [error, :ok])
+    model = fallback([primary], backoff_ms: 0, max_backoff_ms: 800, max_retries: 1)
+    params = %ModelRequestParameters{deadline: System.monotonic_time(:millisecond) + 1_400}
+
+    assert {:ok, _, _} = request(model, nil, params)
+    assert_received {:observed_retry, 800}
+    assert_received {:attempt, ^name, _}
+    assert_received {:attempt, ^name, _}
+    refute_received {:attempt, _, _}
+  end
+
+  def wait_on_retry(_event, %{delay: delay}, %{model: name}, {owner, name})
+      when owner == self() do
+    send(owner, {:observed_retry, delay})
+    Process.sleep(delay)
+  end
+
+  def wait_on_retry(_, _, _, _), do: :ok
+
+  test "an excessive wait skips remaining retries and goes directly to the backup" do
+    ref = :telemetry_test.attach_event_handlers(self(), [[:exagent, :model, :retry]])
+
+    for {ceiling, deadline} <- [{100, nil}, {60_000, System.monotonic_time(:millisecond) + 5_000}] do
+      a = Scripted.new("a", [%{status(429) | retry_after_ms: 60_000}])
+      b = Scripted.new("b", [:ok])
+      model = fallback([a, b], max_backoff_ms: ceiling)
+      assert {:ok, _, _} = request(model, nil, %ModelRequestParameters{deadline: deadline})
+      assert_receive {:attempt, "a", _}
+      assert_receive {:attempt, "b", _}
+      assert_receive {[:exagent, :model, :retry], ^ref, %{delay: 0}, %{fallback: true}}
+      refute_receive {[:exagent, :model, :retry], ^ref, _, _}, 0
+    end
+  end
+
+  test "Retry-After accepts a single delta or future HTTP-date" do
+    alias ExAgent.Models.RetryAfter
+    assert RetryAfter.from_headers(%{"retry-after" => ["60"]}) == 60_000
+    assert RetryAfter.from_headers([{"ReTrY-AfTeR", "0"}]) == 0
+    assert RetryAfter.from_headers([{"retry-after", "00060"}]) == 60_000
+    future = DateTime.add(DateTime.utc_now(), 60, :second)
+
+    hint =
+      RetryAfter.from_headers([
+        {"Retry-After", Calendar.strftime(future, "%a, %d %b %Y %H:%M:%S GMT")}
+      ])
+
+    assert hint in 55_000..60_000
+
+    assert RetryAfter.from_headers([{"Retry-After", String.duplicate("9", 8192)}]) ==
+             RetryAfter.overflow_ms()
+
+    for headers <- [
+          nil,
+          %{},
+          %{"retry-after" => ["60", "120"]},
+          [{"Retry-After", "60"}, {"retry-after", "60"}]
+        ] do
+      assert is_nil(RetryAfter.from_headers(headers))
+    end
+
+    for invalid <- ["", "invalid", "-5", "+5", "60 ", "30, 60", "Mon, 01 Jan 2024 09:00:00 GMT"] do
+      assert is_nil(RetryAfter.from_headers([{"retry-after", invalid}]))
+    end
   end
 
   test "streams retry only before the first event" do
@@ -145,10 +711,233 @@ defmodule ExAgent.FallbackModelTest do
     assert [{:text_delta, "b"}, {:response, _, %Fallback{models: [^a, %Scripted{name: "b"}]}}] =
              Enum.to_list(events)
 
-    late = Scripted.new("a", [{:late, status(503)}])
+    late = Scripted.new("a", [{:late, %{status(503) | retry_after_ms: 1}}])
     events = Model.request_stream(fallback([late, b]), [], nil, %ModelRequestParameters{})
     assert [{:text_delta, "partial"}, {:error, %RequestError{status: 503}}] = Enum.to_list(events)
   end
+
+  test "a buffered result with invalid candidate state cannot authorize tools or replace the model" do
+    owner = self()
+
+    tool =
+      Tool.new(
+        name: "effect",
+        parameters_json_schema: %{"type" => "object"},
+        call: fn _, _ ->
+          send(owner, :effect)
+          "done"
+        end
+      )
+
+    call = %Message.Part.ToolCall{tool_name: "effect", tool_call_id: "call-1", args: %{}}
+    malformed = {:ok, Message.new_response([call]), %{}}
+    primary = Scripted.new("primary", [{:raw, malformed}, :ok])
+    backup = Scripted.new("backup", [:ok])
+    group = fallback([primary, backup])
+    server = start_supervised!({Server, agent: ExAgent.new(model: group, tools: [tool])})
+
+    assert {:error,
+            %RunError{
+              reason: {:model_request_failed, {:invalid_model_result, ^malformed}},
+              partial: %{model: ^group, request_count: 1}
+            }} = Server.chat(server, "first")
+
+    assert Agent.get(primary.script, & &1) == [:ok]
+    refute_received :effect
+
+    assert {:ok, %{output: "primary", model: ^group}} = Server.chat(server, "second")
+    assert Agent.get(backup.script, & &1) == [:ok]
+  end
+
+  for stream? <- [false, true] do
+    @stateful_stream stream?
+    test "Server retains the Fallback after a candidate error with state (stream: #{@stateful_stream})" do
+      first_error = %{status(401) | retry_after_ms: 123}
+      next_error = status(503)
+      primary = %Stateful{name: "primary", owner: self(), script: [first_error, next_error]}
+
+      backup = %Stateful{
+        name: "backup",
+        owner: self(),
+        script: [:ok],
+        buffer: :binary.copy("x", 20_480)
+      }
+
+      group = fallback([primary, backup], max_retries: 0)
+      agent = ExAgent.new(model: group)
+      server = start_supervised!({Server, agent: agent, agent_id: "fallback-error-state"})
+      updated_group = %{group | models: [%{primary | script: [next_error], step: 1}, backup]}
+
+      assert {:error,
+              %RunError{
+                reason: {:model_request_failed, ^first_error},
+                partial: %{model: ^updated_group}
+              }} = Server.chat(server, "first", stream_text: @stateful_stream)
+
+      assert {:ok, %{output: "backup", model: %Fallback{models: [updated, _]}}} =
+               Server.chat(server, "second", stream_text: @stateful_stream)
+
+      assert updated.step == 2
+      assert_received {:stateful_attempt, "primary", 0}
+      assert_received {:stateful_attempt, "primary", 1}
+      assert_received {:stateful_attempt, "backup", 0}
+      refute_received {:stateful_attempt, _, _}
+    end
+  end
+
+  test "retry uses the state of the failed attempt and keeps the direct Model error shape" do
+    error = %{status(503) | retry_after_ms: 0}
+    primary = %Stateful{name: "primary", owner: self(), script: [error, :ok]}
+    backup = %Stateful{name: "backup", owner: self(), script: [:ok]}
+    next = %{primary | step: 1, script: [:ok]}
+
+    assert {:error, %RequestError{model: ^next, status: 503, retry_after_ms: 0}} =
+             request(primary)
+
+    assert_received {:stateful_attempt, "primary", 0}
+
+    assert {:ok, response, %Fallback{models: [%Stateful{step: 2}, ^backup]}} =
+             request(fallback([primary, backup], max_retries: 1))
+
+    assert Message.Response.text(response) == "primary"
+    assert_received {:stateful_attempt, "primary", 0}
+    assert_received {:stateful_attempt, "primary", 1}
+    refute_received {:stateful_attempt, _, _}
+  end
+
+  test "preflight cannot supply state even after an attempt has updated a candidate" do
+    primary = %Stateful{name: "primary", owner: self(), script: [status(503)]}
+    rejected = %{status(400) | model: primary}
+    backup = %{Scripted.new("backup", []) | preflight: fn _ -> {:error, rejected} end}
+
+    assert {:error, %RequestError{status: 400, model: nil}} =
+             request(fallback([backup], max_retries: 0))
+
+    assert {:error, %RequestError{status: 400, model: %Fallback{models: [updated, ^backup]}}} =
+             request(fallback([primary, backup], max_retries: 0))
+
+    assert updated.step == 1
+    assert_received {:stateful_attempt, "primary", 0}
+    refute_received {:attempt, _, _}
+    refute_received {:stateful_attempt, _, _}
+  end
+
+  for stream? <- [false, true] do
+    @stream stream?
+    test "metric limits use partial coverage and retain the answering attempt's estimate (stream: #{@stream})" do
+      for {limits, reason} <- [
+            {%UsageLimits{input_tokens_limit: 12}, {:accounting_unavailable, "input", :missing}},
+            {%UsageLimits{accounting: :estimated, request_limit: 2, max_budget_cents: 4},
+             {:usage_limit_exceeded, :budget_cents, 5.0}}
+          ] do
+        agent = usage_agent(Scripted.new("primary", [status(504)]), limits)
+
+        assert {:error, %RunError{reason: ^reason, partial: partial}} =
+                 ExAgent.run(agent, "go", stream_text: @stream, estimate_cost: usage_price())
+
+        assert partial.request_count == 1
+        assert partial.usage_status == :partial
+        assert partial.cost_cents == nil
+        assert %Usage{input_tokens: 3, output_tokens: 2, accounting: accounting} = partial.usage
+        assert %{"availability" => "partial", "subtotal_cents" => 5.0} = accounting["cost"]
+        assert_received {:attempt, "primary", _}
+        assert_received {:attempt, "backup", _}
+        refute_received {:attempt, _, _}
+        refute_received :effect
+      end
+    end
+  end
+
+  test "usage on a terminal error covers only the attempts that reported it" do
+    usage = Usage.with_cost(%Usage{input_tokens: 3, output_tokens: 2}, 5, "estimator")
+    response = Message.new_response([%Message.Part.Text{content: "partial"}], usage: usage)
+    error = %{status(503) | partial_response: response, retry_after_ms: 70_000}
+
+    for mode <- [:buffered, :first_event, :after_delta], previous <- [:dispatched, :skipped] do
+      {primary, expected_usage} =
+        case previous do
+          :dispatched ->
+            {Scripted.new("primary", [status(503)]), Usage.partial(usage)}
+
+          :skipped ->
+            {%{Scripted.new("primary", []) | preflight: fn _ -> {:error, mismatch()} end}, usage}
+        end
+
+      item = if mode == :after_delta, do: {:late, error}, else: error
+      backup = Scripted.new("backup", [item])
+      model = fallback([primary, backup, Scripted.new("unused", [:ok])], max_retries: 0)
+      expected = %{error | partial_response: %{response | usage: expected_usage}}
+
+      case mode do
+        :buffered ->
+          assert {:error, ^expected} = request(model)
+
+        stream_mode ->
+          events = Model.request_stream(model, [], nil, %ModelRequestParameters{})
+          prefix = if stream_mode == :after_delta, do: [{:text_delta, "partial"}], else: []
+          assert Enum.to_list(events) == prefix ++ [{:error, expected}]
+      end
+
+      if previous == :dispatched, do: assert_received({:attempt, "primary", _})
+      assert_received {:attempt, "backup", _}
+      refute_received {:attempt, _, _}
+    end
+  end
+
+  test "only a dispatched failure leaves a coverage gap when the run can continue" do
+    failed = Scripted.new("primary", [status(503), status(503)])
+    skipped = %{Scripted.new("primary", []) | preflight: fn _ -> {:error, mismatch()} end}
+
+    for {primary, expected, cost} <- [{failed, :partial, nil}, {skipped, :complete, 5.0}] do
+      agent = usage_agent(primary, %UsageLimits{request_limit: 2})
+
+      assert {:ok,
+              %{output: "done", request_count: 2, usage_status: ^expected, cost_cents: ^cost}} =
+               ExAgent.run(agent, "go", estimate_cost: usage_price())
+
+      if expected == :partial do
+        assert_received {:attempt, "primary", _}
+        assert_received {:attempt, "primary", _}
+      end
+
+      assert_received {:attempt, "backup", _}
+      assert_received {:attempt, "backup", _}
+      refute_received {:attempt, _, _}
+      assert_received :effect
+      refute_received :effect
+    end
+  end
+
+  defp usage_agent(primary, limits) do
+    owner = self()
+
+    call = %Message.Part.ToolCall{tool_name: "effect", tool_call_id: "write-1", args: %{}}
+    first = Message.new_response([call], usage: %Usage{input_tokens: 3, output_tokens: 2})
+
+    last =
+      Message.new_response([%Message.Part.Text{content: "done"}],
+        usage: %Usage{input_tokens: 0, output_tokens: 0}
+      )
+
+    tool =
+      Tool.new(
+        name: "effect",
+        takes_ctx: false,
+        call: fn _ ->
+          send(owner, :effect)
+          "receipt"
+        end
+      )
+
+    ExAgent.new(
+      model: fallback([primary, Scripted.new("backup", [first, last])], max_retries: 0),
+      tools: [tool],
+      usage_limits: limits
+    )
+  end
+
+  defp usage_price,
+    do: CostGuard.estimator(%{input_per_1k_cents: 1_000, output_per_1k_cents: 1_000})
 
   test "profile, binding and options are conservative" do
     tools = Scripted.new("a", [])
@@ -171,6 +960,121 @@ defmodule ExAgent.FallbackModelTest do
         ] do
       assert_raise ArgumentError, fn -> Fallback.new(opts) end
     end
+  end
+
+  test "admission rejects non-executable candidates before trying any model" do
+    primary = %{
+      Scripted.new("primary", [status(503)])
+      | preflight: fn _ ->
+          send(self(), :checked)
+          :ok
+        end
+    }
+
+    raw = struct(LLMDB.Model, provider: :openai, id: "unresolved")
+
+    for {model, field} <- [
+          {%Fallback{models: [primary, raw]}, :models},
+          {%Fallback{models: [primary, %Fallback{models: [Date.utc_today()]}]}, :models},
+          {%Fallback{models: [primary | :invalid]}, :models},
+          {%Fallback{models: [primary], retry_statuses: [503 | :invalid]}, :retry_statuses}
+        ] do
+      assert_raise ArgumentError, ~r/invalid fallback model/, fn ->
+        Fallback.new(models: model.models, retry_statuses: model.retry_statuses)
+      end
+
+      expected = {:error, {:invalid_option, field}}
+      params = %ModelRequestParameters{}
+      assert request(model, nil, params) == expected
+      assert model |> Model.request_stream([], nil, params) |> Enum.to_list() == [expected]
+      assert Model.validate_resume(model, [], nil, params) == expected
+      refute_received :checked
+      refute_received {:attempt, _, _}
+    end
+
+    adapter = %PlainAdapter{}
+    assert {:ok, _, %Fallback{models: [^adapter]}} = request(Fallback.new(models: [adapter]))
+  end
+
+  test "agent entry points reject an invalid fallback before admitting a request" do
+    primary = Scripted.new("primary", [:ok])
+    invalid = ~D[2026-01-01]
+
+    for {model, field} <- [
+          {%Fallback{models: []}, :models},
+          {%Fallback{models: [invalid, primary]}, :models},
+          {%Fallback{models: [primary, invalid]}, :models},
+          {%Fallback{models: [primary | :invalid]}, :models},
+          {%Fallback{models: [%Fallback{models: [invalid]}]}, :models},
+          {%Fallback{models: [primary], retry_statuses: [500 | :invalid]}, :retry_statuses}
+        ] do
+      agent = ExAgent.new(model: model)
+      reason = {:model_request_failed, {:invalid_option, field}}
+
+      assert {:error, %RunError{reason: ^reason, partial: %{request_count: 0}}} =
+               ExAgent.run(agent, "go")
+
+      assert [{:error, %RunError{reason: ^reason, partial: %{request_count: 0}}}] =
+               agent |> ExAgent.run_stream("go") |> Enum.to_list()
+    end
+
+    assert Agent.get(primary.script, & &1) == [:ok]
+    agent = ExAgent.new(model: %Fallback{models: []})
+
+    assert {:error, %RunError{reason: :invalid_execution_scope_options}} =
+             ExAgent.run(agent, "go", max_concurrent_requests: 0)
+  end
+
+  test "an unusable model returned by a candidate cannot become executable group state" do
+    raw = struct(LLMDB.Model, provider: :openai, id: "unresolved")
+    params = %ModelRequestParameters{}
+    response = Message.new_response([%Message.Part.Text{content: "value"}])
+
+    for {mode, result, category} <- [
+          {:buffered, {:ok, response, raw}, :invalid_model_result},
+          {:stream, {:response, response, raw}, :invalid_stream_event}
+        ] do
+      script = {:raw, if(mode == :stream, do: [result], else: result)}
+
+      assert {:error, {^category, ^result}} =
+               request_error(mode, fallback([Scripted.new("bad-success", [script])]), params)
+
+      assert_received {:attempt, "bad-success", _}
+
+      error = %{status(503) | model: raw, retry_after_ms: 100}
+      primary = Scripted.new("bad-state", [error])
+      group = fallback([fallback([primary]), Scripted.new("backup", [:ok])])
+      assert request_error(mode, group, params) == {:error, %{error | model: nil}}
+      assert_received {:attempt, "bad-state", _}
+      refute_received {:attempt, _, _}
+    end
+  end
+
+  test "construction rejects duplicate candidate and retry options" do
+    primary = Scripted.new("primary", [])
+    backup = Scripted.new("backup", [])
+
+    for {key, left, right} <- [
+          {:models, [primary], [backup]},
+          {:max_retries, 0, 2},
+          {:backoff_ms, 20, 200},
+          {:max_backoff_ms, 100, 500},
+          {:retry_statuses, [], [503]},
+          {:retry_transport, false, true}
+        ] do
+      defaults = Keyword.delete([models: [primary]], key)
+
+      assert_raise ArgumentError, "duplicate Models.Fallback option: #{inspect(key)}", fn ->
+        Fallback.new(defaults ++ [{key, left}, {key, right}])
+      end
+    end
+
+    opts = [models: [primary, backup], max_retries: 0]
+    assert Fallback.new(Map.new(opts)) == Fallback.new(opts)
+    assert Fallback.new(Stream.map(opts, & &1)) == Fallback.new(opts)
+    error = assert_raise KeyError, fn -> Fallback.new([retry_limit: 0] ++ opts ++ opts) end
+    assert error.key == :retry_limit
+    refute_received {:attempt, _, _}
   end
 
   # --- end to end over ReqLLM ---------------------------------------------
@@ -201,6 +1105,7 @@ defmodule ExAgent.FallbackModelTest do
       body = Jason.decode!(IO.iodata_to_binary(request.body))
       id = body["model"]
       send(owner, {:http, id, body})
+      send(owner, {:receive_timeout, id, request.options.receive_timeout})
 
       item =
         Agent.get_and_update(queues, fn queues ->
@@ -249,6 +1154,29 @@ defmodule ExAgent.FallbackModelTest do
       },
       call: fn _ctx, %{"q" => q} -> "result for #{q}" end
     )
+  end
+
+  test "nested fallback inherits each selected candidate's own receive timeout" do
+    transport =
+      transport(%{
+        "primary" => [{503, %{"error" => "busy"}}],
+        "backup" => [{200, chat("backup", %{"role" => "assistant", "content" => "done"}, "stop")}]
+      })
+
+    primary =
+      adapter("primary", transport, http_options: [adapter: transport, receive_timeout: 113])
+
+    backup =
+      adapter("backup", transport, http_options: [adapter: transport, receive_timeout: 227])
+
+    inner = fallback([primary, backup], max_retries: 0)
+    agent = ExAgent.new(model: fallback([inner], max_retries: 0))
+
+    assert {:ok, %{output: "done"}} =
+             ExAgent.run(agent, "hi", deadline: System.monotonic_time(:millisecond) + 30_000)
+
+    assert_received {:receive_timeout, "primary", 113}
+    assert_received {:receive_timeout, "backup", 227}
   end
 
   defp call_reply(id) do
@@ -428,9 +1356,12 @@ defmodule ExAgent.FallbackModelTest do
     refute_receive {:http, _, _}, 0
   end
 
-  test "without a portable history the backup rejects the primary's response before IO" do
-    assert {:error, %ExAgent.RunError{reason: {:model_request_failed, error}}} = run_switch([])
-    assert error.reason == :continuation_target_mismatch
+  test "without portable history the primary's 503 is returned and the backup sends no request" do
+    assert {:error, %RunError{reason: {:model_request_failed, %RequestError{status: 503}}}} =
+             run_switch([])
+
+    assert_receive {:http, "model-a", _}
+    assert_receive {:http, "model-a", _}
     refute_receive {:http, "model-b", _}, 50
   end
 

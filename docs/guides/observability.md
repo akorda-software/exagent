@@ -8,6 +8,24 @@ ExAgent is the span producer for its executions. Its optional ReqLLM bridge
 adds request metadata to existing model spans and preserves tracing for
 standalone ReqLLM calls. Use one bridge to avoid duplicated generations.
 
+For `[:exagent, :run, :start]` and `[:exagent, :job, :start]`, convert
+`measurements.system_time` to UTC with `DateTime.from_unix!(value, :native)`.
+Stop durations use the monotonic clock in native units. A job's duration
+runs from admission until the store processes completion. It includes task
+startup, synchronous start handlers and time a terminal message spends in
+the store's mailbox.
+
+A Telemetry collector can key its active attempts by
+`metadata.telemetry_span_context`. Insert it on run start and remove it on
+run stop or exception. Concurrent calls get distinct strings, including calls
+with the same agent name and caller-supplied `run_id`. Resume also creates a
+new context. Keep this per-attempt value out of metric labels.
+
+For per-tool latency, include only `:tool_call_finished` events or
+`[:exagent, :tool, :stop]` measurements with `duration_measured: true` in the
+event payload or telemetry metadata. When a worker exits before reporting its
+duration, the elapsed time covers the whole batch and can include slower calls.
+
 ## 1. Application setup
 
 Add these dependencies when your application needs native OTLP tracing:
@@ -185,6 +203,14 @@ OTel error. Resume creates another attempt under the same `run_id` and `record_i
 Use `attempt_id` to distinguish them. Lifetime request/tool totals are cumulative
 snapshots: do not add snapshots across resume or add parent totals to children.
 
+The host Telemetry event `[:exagent, :run, :stop]` follows both a confirmed
+approval pause (`metadata.status == :paused`) and successful completion
+(`:succeeded`). Its duration covers that attempt. To count successful runs
+or aggregate their final usage and steps, filter stops on `:succeeded`.
+For example, if the pause reports three input tokens and the resumed run
+finishes with six, the run consumed six in total. A failure to persist the
+pause emits `[:exagent, :run, :exception]`.
+
 Validated continuation references expose only version, IDs, revision and optional
 attempt ID. Actors, decision tokens, stored records and payloads are not exported.
 
@@ -214,6 +240,42 @@ Only bounded plain data is admitted. Structs, including Ecto output, and opaque
 values are dropped before redaction. Enabling content does not automatically
 serialize custom types. Backend masking happens after transport and is not this
 privacy boundary. Exporters and their logs have independent privacy contracts.
+
+### ReqLLM logs and native telemetry
+
+Verified with ReqLLM 1.31.0, a streaming HTTP failure can write the response
+body and headers to the application's Logger. ExAgent's trace redactor applies
+only to its own spans. To exclude these messages at one destination, add a
+filter for the streaming failure module to that destination's existing OTP
+Logger handler during application startup. Other handlers retain their own
+settings.
+[OTP Logger handler filters](https://www.erlang.org/doc/apps/kernel/logger.html#add_handler_filter/3)
+
+```elixir
+drop_req_llm_failure = fn
+  %{meta: %{mfa: {ReqLLM.Streaming.Failure, _, _}}}, _ -> :stop
+  _, _ -> :ignore
+end
+
+# Replace :external_logs with your registered handler ID.
+:ok = :logger.add_handler_filter(:external_logs, :drop_req_llm_failure,
+  {drop_req_llm_failure, nil})
+```
+
+For all handlers in the VM, the host can call
+`Logger.put_module_level(ReqLLM.Streaming.Failure, :error)` to suppress the
+HTTP failure warnings. Use `:none` to suppress that module's error logs as
+well, including transport diagnostics. Enabling `config :req_llm, debug: true`
+or `REQ_LLM_DEBUG=1` can log accumulated stream content. Keep debug off in
+production. [Elixir Logger module levels](https://logger.hexdocs.pm/1.18/Logger.html#put_module_level/2)
+
+ExAgent requests `telemetry: [payloads: :none]` from ReqLLM. This omits
+`request_payload` and `response_payload`. The native
+`[:req_llm, :request, :exception]` event still contains the upstream error in
+`metadata.error`, including the body and headers in the verified HTTP failures.
+For custom handlers, select fields such as `http_status` and `finish_reason`
+before export. The integrated bridge uses bounded diagnostics on spans owned
+by ExAgent. Each native subscriber controls what it exports.
 
 ## 4. Usage and cost
 
@@ -254,6 +316,9 @@ Neither guarantees durable destination ingestion. Stock HTTP can ignore
 `partial_success`; query the destination and consume loss diagnostics separately.
 
 `force_flush/1` requests asynchronous export; it is not a delivery acknowledgement.
+`BoundedProcessor.shutdown/2` accepts `:infinity` or a caller wait in
+`0..4_294_967_295` milliseconds. An invalid wait leaves the running
+processor and its buffered spans available.
 `shutdown/1` returns final stats after discarding pending/in-flight work and bounded
 cleanup; it does not drain. Flush and wait for an application-defined barrier when
 needed, then remove the route through the application's SDK/supervision lifecycle.

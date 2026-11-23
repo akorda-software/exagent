@@ -123,6 +123,48 @@ defmodule ExAgent.AgentTest do
     end
   end
 
+  test "script failures identify the request and preserve completed effects" do
+    for run <- [
+          &ExAgent.run(&1, "go"),
+          fn agent -> agent |> ExAgent.run_stream("go") |> Enum.to_list() |> List.last() end
+        ] do
+      effects = :counters.new(1, [])
+
+      save =
+        Tool.new(
+          name: "save",
+          parameters_json_schema: %{type: "object"},
+          call: fn _, _ ->
+            :counters.add(effects, 1, 1)
+            "saved"
+          end
+        )
+
+      model = %ExAgent.Models.Test{
+        script: [{:tool_calls, [%Part.ToolCall{tool_name: "save", args: %{}}]}]
+      }
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:model_request_failed, %ArgumentError{} = error},
+                partial: partial
+              }} =
+               run.(ExAgent.new(model: model, tools: [save]))
+
+      assert error.message == "ExAgent.Models.Test script exhausted at request 2"
+      assert partial.request_count == 2
+      assert :counters.get(effects, 1) == 1
+
+      invalid = %ExAgent.Models.Test{script: [fn -> {:secret, "SENTINEL"} end]}
+
+      assert {:error,
+              %ExAgent.RunError{reason: {:model_request_failed, %ArgumentError{} = error}}} =
+               run.(ExAgent.new(model: invalid))
+
+      assert error.message == "invalid ExAgent.Models.Test response at request 1"
+    end
+  end
+
   describe "tools contributing usage" do
     test "a tool returning {:ok, value, %Usage{}} merges into the run usage" do
       costly =
@@ -159,7 +201,7 @@ defmodule ExAgent.AgentTest do
       # a model that always answers with nothing actionable
       empty = fn -> ExAgent.Message.new_response([], model_name: "test") end
 
-      # script is consumed then falls back; keep feeding empty by repeating it.
+      # Cover each request through output retry exhaustion.
       model = %ExAgent.Models.Test{script: [empty, empty, empty, empty]}
 
       agent =

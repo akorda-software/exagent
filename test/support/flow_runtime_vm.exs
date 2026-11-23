@@ -41,9 +41,12 @@ record =
 
 {definition, catalog} = F.host(effects, true)
 
+config = JournalFixture.config(store)
+config = if mode == "crash", do: %{config | lease_ms: 12_000}, else: config
+
 {:ok, result} =
   Flow.resume(definition, SequenceApprovalFixture.reference(record),
-    continuation: JournalFixture.config(store),
+    continuation: config,
     delegate_definitions: catalog
   )
 

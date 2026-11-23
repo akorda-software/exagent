@@ -2,7 +2,7 @@ defmodule ExAgent.SequenceApprovalTest do
   # This suite checks the historical frame-9 journal/receipt contract. Its fresh
   # sources are authentic CAS/codec-checked 9 records, resumed by the public API.
   # Producer-10 mixed C7, ACK, counters and delegation are tested independently.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   @moduletag :tmp_dir
   alias ExAgent.{Continuation, Store}
   alias ExAgent.Continuation.Record
@@ -1262,7 +1262,13 @@ defmodule ExAgent.SequenceApprovalTest do
           id: :obs_gate
         )
 
-      limit = if bound == :timely, do: 5000, else: 700
+      # The reservation starts at claim. The next-model callback follows both approved tools.
+      limit =
+        cond do
+          bound == :timely -> 5000
+          boundary == :next_model -> 2000
+          true -> 700
+        end
 
       config =
         if bound == :lease,

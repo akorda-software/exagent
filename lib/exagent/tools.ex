@@ -29,6 +29,13 @@ defmodule ExAgent.Tools do
     * `tool_plain` — no context; every typed arg is a parameter.
     * Each parameter is described by `name :: type`; supported types live in
       `ExAgent.Schema`. Untyped params collapse to an unconstrained schema.
+      Use named variables in the signature and match patterns in the body.
+      For an optional argument, use `ExAgent.Tool.new/1`, omit the property
+      from `required`, and supply its fallback in the callback.
+    * A `when` guard applies to the generated Elixir function. A call that
+      passes schema validation but misses the guard raises `FunctionClauseError`
+      if no clause matches. An annotation such as `value :: 1..5` advertises
+      the inclusive integer range to the model and validates it before the call.
     * The function may return `value`, `{:ok, value}`, or `{:error, reason}`.
   """
 
@@ -44,67 +51,98 @@ defmodule ExAgent.Tools do
 
   @doc "Define a tool that receives the `RunContext` as its first argument."
   defmacro deftool(head, do: body) do
-    {name, arg_asts} = normalize_head(head)
+    {name, arg_asts, guard} = normalize_head(head)
 
     case arg_asts do
       [] ->
         raise ArgumentError, "deftool #{name}/0 must take a `ctx` argument"
 
       [ctx_ast | param_asts] ->
-        ctx_name = arg_name(ctx_ast)
+        {ctx_var, _schema_param} = extract_arg(ctx_ast)
         params = Enum.map(param_asts, &extract_arg/1)
-        build_tool(name, ctx_name, params, body, __CALLER__)
+        build_tool(name, ctx_var, params, guard, body)
     end
   end
 
   @doc "Define a tool that takes only its parameters (no context)."
   defmacro tool_plain(head, do: body) do
-    {name, arg_asts} = normalize_head(head)
+    {name, arg_asts, guard} = normalize_head(head)
     params = Enum.map(arg_asts, &extract_arg/1)
-    build_tool(name, nil, params, body, __CALLER__)
+    build_tool(name, nil, params, guard, body)
   end
 
   @doc false
-  # Compile-time assembly shared by both macros. `params` are already-extracted
-  # `{name_atom, type_ast}` pairs; `ctx` is the context arg's atom name (or nil).
-  defp build_tool(name, ctx, params, body, _caller) do
-    schema = Schema.object_schema(params)
+  defp build_tool(name, ctx_var, params, guard, body) do
+    {param_vars, schema_params} = Enum.unzip(params)
+    schema = Schema.object_schema(schema_params)
+    param_names = Enum.map(schema_params, &elem(&1, 0))
 
-    param_names = Enum.map(params, &elem(&1, 0))
+    # Keep the caller's variables so generated heads bind references in guards and bodies.
+    fn_args = if ctx_var, do: [ctx_var | param_vars], else: param_vars
+    call = {name, [], fn_args}
 
-    # all argument names for the generated function (ctx first, if present)
-    fn_args = if ctx, do: [ctx | param_names], else: param_names
-    arg_vars = Enum.map(fn_args, &Macro.var(&1, nil))
+    head =
+      case guard do
+        {:when, meta, expression} -> {:when, meta, [call, expression]}
+        nil -> call
+      end
 
     meta = %{
       name: Atom.to_string(name),
       parameters_json_schema: schema,
-      takes_ctx: ctx != nil,
+      takes_ctx: ctx_var != nil,
       function: name,
       arity: length(fn_args),
       args: param_names
     }
 
     quote do
-      def unquote(name)(unquote_splicing(arg_vars)) do
+      @exagent_tools ExAgent.Tools.capture_description(__MODULE__, unquote(Macro.escape(meta)))
+
+      def unquote(head) do
         unquote(body)
       end
-
-      @exagent_tools unquote(Macro.escape(meta))
     end
   end
 
-  defp normalize_head({:when, _, [head, _guard]}), do: normalize_head(head)
-  defp normalize_head({name, _meta, args}) when is_atom(name) and is_list(args), do: {name, args}
-  defp normalize_head({name, _meta, nil}) when is_atom(name), do: {name, []}
+  @doc false
+  def capture_description(mod, meta) do
+    case Module.get_attribute(mod, :doc) do
+      {_line, text} when is_binary(text) ->
+        Map.put(meta, :description, String.trim(text))
 
-  # Pull the bare atom name out of an argument AST (with or without `::`).
-  defp arg_name({:"::", _, [{name, _, _}, _]}), do: name
-  defp arg_name({name, _, _}) when is_atom(name), do: name
+      nil ->
+        # A separate function head can already own the documentation on disk.
+        if Module.defines?(mod, {meta.function, meta.arity}),
+          do: meta,
+          else: Map.put(meta, :description, nil)
 
-  # `param :: Type` → {param, type_ast}; bare `param` → {param, nil}
-  defp extract_arg({:"::", _, [{name, _, _}, type]}) when is_atom(name), do: {name, type}
-  defp extract_arg({name, _, _}) when is_atom(name), do: {name, nil}
+      _ ->
+        Map.put(meta, :description, nil)
+    end
+  end
+
+  defp normalize_head({:when, meta, [head, expression]}) do
+    {name, args, nil} = normalize_head(head)
+    {name, args, {:when, meta, expression}}
+  end
+
+  defp normalize_head({name, _meta, args}) when is_atom(name) and is_list(args),
+    do: {name, args, nil}
+
+  defp normalize_head({name, _meta, nil}) when is_atom(name), do: {name, [], nil}
+
+  defp extract_arg({:"::", _, [var, type]}), do: {var, {arg_name(var), type}}
+  defp extract_arg(var), do: {var, {arg_name(var), nil}}
+
+  defp arg_name({name, _, context}) when is_atom(name) and is_atom(context), do: name
+
+  defp arg_name(_) do
+    raise ArgumentError,
+          "tool parameters must be named variables, optionally annotated with ::. " <>
+            "Defaults and patterns are unsupported in the signature. Match in the body " <>
+            "or use ExAgent.Tool.new/1 for optional properties."
+  end
 
   # ----- runtime construction of Tool structs (called from tools/0) --------
   @doc false
@@ -112,7 +150,8 @@ defmodule ExAgent.Tools do
   def build(mod, meta) do
     %Tool{
       name: meta.name,
-      description: fetch_doc(mod, meta.function, meta.arity),
+      description:
+        Map.get_lazy(meta, :description, fn -> fetch_doc(mod, meta.function, meta.arity) end),
       parameters_json_schema: meta.parameters_json_schema,
       takes_ctx: meta.takes_ctx,
       call: build_call(mod, meta.function, meta.args, meta.takes_ctx),

@@ -149,7 +149,7 @@ defmodule ExAgent.Session.Continuations do
     Enum.find_value(state.continuation_bindings, fn {id, _} ->
       item = entry(state, id)
 
-      if id != except and (item["pending"] || item["error"]),
+      if id !== except and (item["pending"] || item["error"]),
         do: {:session_continuation_pending, id, item["error"] || "completion_required"}
     end)
   end

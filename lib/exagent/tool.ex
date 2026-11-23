@@ -11,6 +11,9 @@ defmodule ExAgent.Tool do
   which derives the JSON-Schema from the function's `@spec`. They can also be
   built by hand with `new/1`.
 
+  `:max_retries` is a non-negative integer (default 1). Set it to zero to
+  exhaust the tool's retry budget on the first retryable failure.
+
   `execution_binding` is private, data-only adapter identity used by persisted
   continuation fingerprints, never by `definition/1`. Local tools retain `nil`.
   MCP creates a validated descriptor or marks missing host identity `:unbound`;
@@ -73,6 +76,11 @@ defmodule ExAgent.Tool do
         }
 
   @type validation_error :: %{path: String.t(), keyword: String.t(), message: String.t()}
+
+  @doc false
+  def unconfirmed_error?(%ExAgent.CheckpointError{}), do: true
+  def unconfirmed_error?({:delivery_unconfirmed, id}) when is_binary(id), do: true
+  def unconfirmed_error?(reason), do: reason in [:result_unconfirmed, :delivery_unconfirmed]
 
   @doc """
   Prepare a tool's local JSON Schema validator before requesting the model.
@@ -156,18 +164,57 @@ defmodule ExAgent.Tool do
   end
 
   @doc false
-  def validate_execution!(%__MODULE__{timeout: timeout})
-      when not is_nil(timeout) and not (is_integer(timeout) and timeout > 0),
-      do:
-        raise(ArgumentError, "tool timeout must be a positive integer, got: #{inspect(timeout)}")
+  def validate_invocation(%__MODULE__{} = tool) do
+    with :ok <- validate_callable(tool) do
+      case validate_execution(tool) do
+        :ok -> :ok
+        {:error, field} -> {:error, {:invalid_tool_control, tool.name, field}}
+      end
+    end
+  end
 
-  def validate_execution!(%__MODULE__{concurrency: concurrency})
+  @doc false
+  def validate_callable(%__MODULE__{takes_ctx: true, call: call}) when is_function(call, 2),
+    do: :ok
+
+  def validate_callable(%__MODULE__{takes_ctx: false, call: call}) when is_function(call, 1),
+    do: :ok
+
+  def validate_callable(tool), do: {:error, {:invalid_tool_callable, tool.name}}
+
+  @doc false
+  def validate_execution(%__MODULE__{timeout: timeout})
+      when not is_nil(timeout) and not (is_integer(timeout) and timeout > 0),
+      do: {:error, :timeout}
+
+  def validate_execution(%__MODULE__{concurrency: concurrency})
       when concurrency not in [:parallel, :exclusive],
-      do:
+      do: {:error, :concurrency}
+
+  def validate_execution(%__MODULE__{max_retries: retries})
+      when not is_integer(retries) or retries < 0,
+      do: {:error, :max_retries}
+
+  def validate_execution(%__MODULE__{}), do: :ok
+
+  @doc false
+  def validate_execution!(%__MODULE__{} = tool) do
+    case validate_execution(tool) do
+      :ok ->
+        tool
+
+      {:error, :timeout} ->
+        raise ArgumentError,
+              "tool timeout must be a positive integer, got: #{inspect(tool.timeout)}"
+
+      {:error, :concurrency} ->
         raise(
           ArgumentError,
-          "tool concurrency must be :parallel or :exclusive, got: #{inspect(concurrency)}"
+          "tool concurrency must be :parallel or :exclusive, got: #{inspect(tool.concurrency)}"
         )
 
-  def validate_execution!(%__MODULE__{} = tool), do: tool
+      {:error, :max_retries} ->
+        raise ArgumentError, ":max_retries must be a non-negative integer"
+    end
+  end
 end

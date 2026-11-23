@@ -92,33 +92,15 @@ defmodule ExAgent.Examples.CoordinationWorkflows do
       0 = :atomics.get(counts, 5)
       1 = :atomics.get(counts, 7)
 
-      {:ok, %{status: :pending, record: record}} = Continuation.get(store, "pipeline")
-      [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
-
-      decision = [
-        record_id: record["record_id"],
-        revision: record["revision"],
-        operation_id: "review",
-        approval_id: approval_id,
-        payload_hash: approval["payload_hash"],
-        authorize: &authorize/3
-      ]
+      {:ok, [request]} = Continuation.pending_approvals(store, "pipeline")
 
       {:error, :unauthorized} =
-        Continuation.decide(store, "pipeline", :approve, Keyword.put(decision, :actor, :guest))
+        Continuation.decide(store, request, :approve, actor: :guest, authorize: &authorize/3)
 
       0 = :atomics.get(counts, 5)
 
-      {:ok, %{record: approved}} =
-        Continuation.decide(store, "pipeline", :approve, Keyword.put(decision, :actor, :reviewer))
-
-      reference = %{
-        version: 1,
-        id: "pipeline",
-        record_id: approved["record_id"],
-        revision: approved["revision"],
-        run_id: approved["execution"]["run_id"]
-      }
+      {:ok, %{status: :approved, continuation: reference}} =
+        Continuation.decide(store, request, :approve, actor: :reviewer, authorize: &authorize/3)
 
       {:ok, completed} = Composition.resume(pipeline, reference, options)
       :completed = completed.status

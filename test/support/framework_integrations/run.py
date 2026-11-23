@@ -18,7 +18,7 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 PROFILES = ("liveview", "oban-postgres", "all")
-VERSIONS = {"phoenix": "1.8.15", "phoenix_live_view": "1.2.12", "phoenix_pubsub": "2.3.0", "oban": "2.24.1"}
+VERSIONS = {"phoenix": "1.8.17", "phoenix_live_view": "1.2.15", "phoenix_pubsub": "2.4.1", "oban": "2.24.2", "postgrex": "0.23.0"}
 
 
 def digest(path: Path) -> str:

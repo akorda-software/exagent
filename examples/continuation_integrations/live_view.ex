@@ -8,6 +8,11 @@ defmodule ExAgent.Examples.ContinuationLive do
   `present_history/1` and `present_approval/1`. Session authentication, namespace ownership, prompt,
   fresh run options and server resolution belong to that host. Neither client
   params nor PubSub payloads resolve configuration or grant authority.
+  Supply a PID or a name that resolves to the same Server throughout an event.
+  The recipe checks the Server's namespace and agent ID before using it.
+  Views following the same request refresh on a Server approval decision.
+  Refresh explicitly for decisions made directly through `Continuation.decide/4`
+  or when the view is not following the request.
   """
   use Phoenix.Component
   alias ExAgent.{Event, Server}
@@ -59,7 +64,7 @@ defmodule ExAgent.Examples.ContinuationLive do
 
     with {:ok, context} <- host.open(session),
          {:ok, target} <- host.live_target(context, :view),
-         :ok <- identity(target),
+         {:ok, _health} <- identity(target),
          :ok <- subscribe(socket, target) do
       socket =
         LiveView.put_private(socket, :exagent_integration, %{context: context, target: target})
@@ -73,16 +78,20 @@ defmodule ExAgent.Examples.ContinuationLive do
   def event(host, "refresh", _params, socket), do: {:noreply, refresh(socket, host)}
 
   def event(host, "run", _params, socket) do
-    with {:ok, target} <- resolve(socket, host, :stream),
+    with {:ok, target, _health} <- resolve(socket, host, :stream),
          {:ok, request_id} <- Server.stream(target.server, target.prompt, target.options) do
       {:noreply, assign(socket, request_id: request_id, text: "", notice: "admitted", deltas: 0)}
     else
-      _ -> {:noreply, assign(socket, :notice, "run rejected")}
+      {:error, :delivery_unconfirmed} ->
+        {:noreply, assign(socket, :notice, "delivery unconfirmed")}
+
+      _ ->
+        {:noreply, assign(socket, :notice, "run rejected")}
     end
   end
 
   def event(host, "approve", params, socket) do
-    with {:ok, target} <- resolve(socket, host, :decision),
+    with {:ok, target, _health} <- resolve(socket, host, :decision),
          {:ok, %{status: :pending, record: record}} <- Server.continuation(target.server),
          {:ok, binding} <- decision_binding(record, params, socket.assigns.approvals) do
       context = socket.private.exagent_integration.context
@@ -97,8 +106,14 @@ defmodule ExAgent.Examples.ContinuationLive do
           ]
 
       case Server.decide(target.server, :approve, opts) do
-        {:ok, _} -> {:noreply, socket |> assign(:notice, "approved") |> refresh(host)}
-        _ -> {:noreply, socket |> assign(:notice, "decision rejected") |> refresh(host)}
+        {:ok, _} ->
+          {:noreply, socket |> assign(:notice, "approved") |> refresh(host)}
+
+        {:error, :result_unconfirmed} ->
+          {:noreply, assign(socket, :notice, "decision unconfirmed")}
+
+        _ ->
+          {:noreply, socket |> assign(:notice, "decision rejected") |> refresh(host)}
       end
     else
       _ -> {:noreply, socket |> assign(:notice, "decision rejected") |> refresh(host)}
@@ -107,7 +122,7 @@ defmodule ExAgent.Examples.ContinuationLive do
 
   def event(host, "resume", _params, socket) do
     with false <- socket.assigns.resuming,
-         {:ok, target} <- resolve(socket, host, :resume),
+         {:ok, target, _health} <- resolve(socket, host, :resume),
          {:ok, %{status: status}} when status in [:approved, :ready] <-
            Server.continuation(target.server) do
       # Capture only the resolved server/options, never the socket or session.
@@ -139,7 +154,15 @@ defmodule ExAgent.Examples.ContinuationLive do
           %Event{type: :text_delta, payload: %{text: delta}} when is_binary(delta) ->
             assign(socket, text: socket.assigns.text <> delta, deltas: socket.assigns.deltas + 1)
 
-          %Event{type: type} when type in [:run_finished, :run_failed, :approval_requested] ->
+          %Event{type: type}
+          when type in [
+                 :run_finished,
+                 :run_failed,
+                 :run_paused,
+                 :server_request_cancelled,
+                 :approval_requested,
+                 :approval_decided
+               ] ->
             refresh(socket, host)
 
           _ ->
@@ -154,6 +177,9 @@ defmodule ExAgent.Examples.ContinuationLive do
 
   def info(_host, _message, socket), do: {:noreply, socket}
 
+  def async(host, {:ok, {:ok, %{status: :paused}}}, socket),
+    do: {:noreply, socket |> assign(resuming: false, notice: "resume paused") |> refresh(host)}
+
   def async(host, {:ok, {:ok, _result}}, socket),
     do: {:noreply, socket |> assign(resuming: false, notice: "resume completed") |> refresh(host)}
 
@@ -163,8 +189,7 @@ defmodule ExAgent.Examples.ContinuationLive do
        socket |> assign(resuming: false, notice: "host recovery required") |> refresh(host)}
 
   def refresh(socket, host) do
-    with {:ok, target} <- resolve(socket, host, :view),
-         health <- Server.health(target.server),
+    with {:ok, target, health} <- resolve(socket, host, :view),
          history <- Server.history(target.server) do
       {status, record} =
         case Server.continuation(target.server) do
@@ -206,19 +231,22 @@ defmodule ExAgent.Examples.ContinuationLive do
          true <-
            {target.namespace, target.agent_id, target.pubsub} ==
              {old.namespace, old.agent_id, old.pubsub},
-         :ok <- identity(target) do
-      {:ok, target}
+         {:ok, health} <- identity(target) do
+      {:ok, target, health}
     else
       _ -> {:error, :unauthorized}
     end
   end
 
-  defp identity(target) do
-    if is_binary(target.namespace) && is_binary(target.agent_id) &&
-         Server.health(target.server).namespace == target.namespace,
-       do: :ok,
-       else: {:error, :wrong_namespace}
+  defp identity(%{namespace: namespace, agent_id: id, server: server})
+       when is_binary(namespace) and is_binary(id) do
+    case Server.health(server) do
+      %{namespace: ^namespace, agent_id: ^id} = health -> {:ok, health}
+      _ -> {:error, :wrong_identity}
+    end
   end
+
+  defp identity(_), do: {:error, :wrong_identity}
 
   defp subscribe(socket, target) do
     if LiveView.connected?(socket),

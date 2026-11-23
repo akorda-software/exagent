@@ -1,11 +1,12 @@
 defmodule ExAgent.Frame10OutputExhaustionTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   alias ExAgent.{Continuation, Message, Store}
   alias ExAgent.Continuation.{OutputResolution, Record, ToolEvidence}
   alias ExAgent.Frame10OperationsFixture, as: F
   alias ExAgent.Frame10OutputCASFixture, as: O
   alias ExAgent.Frame10OutputExhaustionFixture, as: X
   alias ExAgent.Frame10OutputCapacityFixture, as: C
+  alias ExAgent.Frame10FatalCapacityFixture, as: Capacity
 
   @moduletag timeout: 600_000
   setup do
@@ -47,11 +48,10 @@ defmodule ExAgent.Frame10OutputExhaustionTest do
   test "source-prefix boundary with escaped maximum receipts, terminal diagnostic and 4096 call error",
        %{store: store} do
     roomy = %{store | namespace: String.pad_trailing("capacity-roomy", 32, "x")}
-    {final, source} = X.run(roomy, ["D", "E"], [:node, :call])
-    {source_command, _, threshold} = Enum.max_by(source, &elem(&1, 2))
+    {final, {source_command, threshold}} = X.run(roomy, ["D", "E"], [:node, :call])
     assert byte_size(Jason.encode!(ToolEvidence.reservation_error())) == 4096
     assert final["execution"]["state"] == "failed"
-    assert Enum.max(Enum.map(Process.get(:rows), &elem(&1, 2))) == threshold
+    assert {_, ^threshold} = Capacity.peak()
     IO.puts("exhaustion source MAX=#{threshold} op=#{source_command["operation"]}")
 
     for delta <- [-1, 0, 1] do
@@ -78,18 +78,17 @@ defmodule ExAgent.Frame10OutputExhaustionTest do
        %{store: store} do
     s = %{store | namespace: "step-capacity-00"}
     r = X.step_source(s, Record.max_bytes())
-    source = Process.get(:rows)
-    {cmd, _, threshold} = Enum.max_by(source, &elem(&1, 2))
+    {cmd, threshold} = Capacity.peak()
     r = X.step_exhaust(s, r)
     r = X.close(s, r)
     assert r["execution"]["state"] == "failed"
     assert F.root(r)["tool_batches"] == %{}
-    assert Enum.max(Enum.map(Process.get(:rows), &elem(&1, 2))) == threshold
+    assert {_, ^threshold} = Capacity.peak()
     # The limit's own decimal width changes when narrowing from8MiB. Measure an
     # actual source with that width before taking exact +/-1, not the later sink.
     s = %{store | namespace: "step-capacity-01"}
     _ = X.step_source(s, threshold)
-    {_, _, threshold} = Enum.max_by(Process.get(:rows), &elem(&1, 2))
+    {_, threshold} = Capacity.peak()
     IO.puts("step exhaustion source MAX=#{threshold} op=#{cmd["operation"]}")
 
     for {delta, suffix} <- [{-1, "02"}, {0, "03"}, {1, "04"}] do

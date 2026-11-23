@@ -438,6 +438,26 @@ defmodule ExAgent.ToolValidationTest do
     assert original === result
   end
 
+  test "binary results preserve UTF-8 text and reject invalid byte sequences" do
+    tool = tool(%{})
+
+    for text <- ["", <<0, 34, 10, 92>>, ~S({"x":1,"x":2}), <<0x10FFFF::utf8>>] do
+      assert {:ok, ^text} = Tool.validate_result(tool, text)
+    end
+
+    for invalid <- [<<255>>, <<0xE2, 0x82>>, <<0xED, 0xA0, 0x80>>] do
+      assert {:error,
+              [
+                %{
+                  path: "",
+                  keyword: "json",
+                  message: "Tool result must encode valid JSON with unique object keys"
+                }
+              ]} =
+               Tool.validate_result(tool, invalid)
+    end
+  end
+
   test "pointer targets inherit the dialect restriction of hidden resource ancestors" do
     schema = %{
       "default" => %{

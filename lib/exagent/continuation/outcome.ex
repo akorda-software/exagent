@@ -16,8 +16,10 @@ defmodule ExAgent.Continuation.Outcome do
     hash(bytes)
   end
 
-  def model(response, model_data, available? \\ true) do
-    {:ok, response_hash} = response |> then(&Message.to_json([&1])) |> hash()
+  def model(response, model_data, available? \\ true)
+
+  def model(response_json, model_data, available?) when is_binary(response_json) do
+    {:ok, response_hash} = hash(response_json)
     {:ok, state_hash} = Record.digest(model_data)
 
     %{
@@ -30,6 +32,9 @@ defmodule ExAgent.Continuation.Outcome do
       }
     }
   end
+
+  def model(response, model_data, available?),
+    do: model(Message.to_json([response]), model_data, available?)
 
   def model_valid?(data),
     do:

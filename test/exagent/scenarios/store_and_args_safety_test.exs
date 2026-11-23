@@ -2,8 +2,7 @@ defmodule ExAgent.Scenarios.StoreAndArgsSafetyTest do
   @moduledoc """
   Regression tests for:
     * checkpoint / rehydrate failures are now LOGGED (not silently swallowed),
-      so non-encodable metadata or a broken store doesn't invisibly disable
-      all persistence.
+      so a broken store doesn't invisibly disable all persistence.
     * `Part.ToolCall.args_as_map/1` has a catch-all so a non-conforming args
       value yields {:error, _} instead of FunctionClauseError.
   """
@@ -18,8 +17,9 @@ defmodule ExAgent.Scenarios.StoreAndArgsSafetyTest do
 
   describe "checkpoint failure is logged, not silent" do
     @tag :capture_log
-    test "non-encodable metadata logs a warning and keeps the server running" do
+    test "losing the Store logs a warning and keeps the server running" do
       id = "ckpt-log-#{:erlang.unique_integer([:positive])}"
+      start_supervised!({Store.ETS, table: __MODULE__})
 
       logs =
         capture_log(fn ->
@@ -27,16 +27,15 @@ defmodule ExAgent.Scenarios.StoreAndArgsSafetyTest do
             Server.start_link(
               agent: ExAgent.new(model: %Test{label: "ok"}, instructions: "be brief"),
               agent_id: id,
-              store: :ets,
-              metadata: %{renderer: fn _ -> :ok end}
+              store: {Store.ETS, __MODULE__}
             )
 
-          # A run completes; checkpoint raises on the closure in metadata.
+          stop_supervised!(Store.ETS)
           assert {:error, %ExAgent.CheckpointError{result: {:ok, _}}} = Server.chat(server, "go")
           # The server is still alive and usable.
           assert %{status: :idle} = Server.health(server)
 
-          Store.delete_agent_snapshot({ExAgent.Store.ETS, ExAgent.Store.ETS}, id)
+          GenServer.stop(server)
         end)
 
       assert logs =~ "checkpoint failed"
@@ -61,5 +60,30 @@ defmodule ExAgent.Scenarios.StoreAndArgsSafetyTest do
                  tool_call_id: "i"
                })
     end
+  end
+
+  test "raw tool arguments reject duplicate JSON object names" do
+    call = %Part.ToolCall{tool_name: "effect"}
+
+    for args <- [
+          ~s({"value":1,"value":2}),
+          ~s({"items":[{"value":1,"value":2}]}),
+          ~S({"value":1,"\u0076alue":2})
+        ] do
+      assert {:error,
+              [%{path: "", keyword: "uniqueKeys", message: "JSON objects must have unique keys"}]} =
+               Part.ToolCall.args_as_map(%{call | args: args})
+    end
+
+    assert {:ok, %{"items" => [%{"value" => 1}, %{"value" => 2}]}} =
+             Part.ToolCall.args_as_map(%{call | args: ~s({"items":[{"value":1},{"value":2}]})})
+
+    assert {:ok, %{"é" => 1, "e\u0301" => 2}} =
+             Part.ToolCall.args_as_map(%{call | args: ~S({"é":1,"e\u0301":2})})
+
+    assert {:error, {:not_an_object, [%{"value" => 1}]}} =
+             Part.ToolCall.args_as_map(%{call | args: ~s([{"value":1}])})
+
+    assert {:error, %Jason.DecodeError{}} = Part.ToolCall.args_as_map(%{call | args: "{"})
   end
 end

@@ -2,13 +2,158 @@ defmodule ExAgent.StoreTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.Message.Usage
+  alias ExAgent.RuntimeIdentity
   alias ExAgent.Server.Snapshot
   alias ExAgent.Store
+
+  defmodule LegacyListing do
+    defdelegate list_agent_snapshots(table), to: Store.ETS
+    defdelegate load_agent_snapshot(table, key), to: Store.ETS
+  end
+
+  test "public unscoped ETS listings retain short IDs and every visible bag object" do
+    ids = ["", "a", "exagent.scope.v1", "exagent.scope.v2:x"]
+    {:ok, scoped_id} = RuntimeIdentity.key("other", :agent, "a")
+    reserved = [scoped_id, "exagent.scope.v1:", "exagent.scope.v1:!"]
+
+    for type <- [:ordered_set, :set, :bag, :duplicate_bag] do
+      table = :ets.new(:mixed, [type, :private])
+
+      for id <- ids ++ reserved do
+        :ets.insert(table, {{:agent, id}, Snapshot.serialize(Snapshot.new(agent_id: id))})
+      end
+
+      second = {{:agent, "a"}, Snapshot.serialize(Snapshot.new(agent_id: "a", revision: 2))}
+      :ets.insert(table, [second, second, {{:agent, "broken"}, "{"}, {{:session, "skip"}, "{}"}])
+
+      visible = Store.list_agent_snapshots({Store.ETS, table})
+      assert visible == Store.list_agent_snapshots({LegacyListing, table})
+      assert MapSet.new(visible, & &1.agent_id) == MapSet.new(ids)
+      expected_count = Map.fetch!(%{ordered_set: 1, set: 1, bag: 2, duplicate_bag: 3}, type)
+      assert Enum.count(visible, &(&1.agent_id == "a")) == expected_count
+      assert Enum.any?(Store.ETS.list_agent_snapshots(table), &(&1.agent_id == scoped_id))
+    end
+  end
+
+  test "reserved values are never read by an unscoped ETS listing" do
+    table = :ets.new(:mixed, [:set, :private])
+    store = {Store.ETS, table}
+    assert :ok = Store.save_agent_snapshot(store, Snapshot.new(agent_id: "visible"))
+    {:ok, scoped_id} = RuntimeIdentity.key("other", :agent, "id")
+
+    :ets.insert(table, [
+      {{:agent, scoped_id}, :bad_bytes},
+      {{:agent, "exagent.scope.v1:!"}, :bad_bytes}
+    ])
+
+    assert [%Snapshot{agent_id: "visible"}] = Store.list_agent_snapshots(store)
+
+    :ets.insert(table, {{:agent, "visible"}, :bad_bytes})
+    assert_raise ArgumentError, fn -> Store.list_agent_snapshots(store) end
+    :ets.delete(table)
+    assert_raise ArgumentError, fn -> Store.list_agent_snapshots(store) end
+  end
+
+  test "scoped ETS listings select physical agent keys before reading row data" do
+    for type <- [:set, :ordered_set, :bag, :duplicate_bag] do
+      table = :ets.new(:scoped_snapshots, [type, :private])
+
+      for namespace <- ["a", "ab", "abc", "é\"\\"] do
+        {:ok, key} = RuntimeIdentity.key(namespace, :agent, "")
+        :ets.insert(table, {{:agent, key}, Snapshot.serialize(Snapshot.new(agent_id: key))})
+      end
+
+      for namespace <- ["a", "ab", "abc", "é\"\\"] do
+        scoped = Store.scoped({Store.ETS, table}, namespace)
+        oracle = Store.scoped({LegacyListing, table}, namespace)
+        {:ok, key} = RuntimeIdentity.key(namespace, :agent, "")
+        assert Store.ETS.scoped_agent_keys(table, namespace) == [key]
+        assert [%Snapshot{agent_id: ""}] = selected = Store.list_agent_snapshots(scoped)
+        assert Store.list_agent_snapshots(oracle) == selected
+      end
+
+      if type in [:bag, :duplicate_bag] do
+        {:ok, key} = RuntimeIdentity.key("a", :agent, "")
+        :ets.insert(table, {{:agent, key}, "invalid JSON"})
+
+        for mod <- [Store.ETS, LegacyListing] do
+          assert Store.list_agent_snapshots(Store.scoped({mod, table}, "a")) == []
+        end
+      end
+    end
+  end
+
+  test "a damaged neighboring ETS row does not interrupt a scoped listing" do
+    table = :ets.new(:mixed_snapshots, [:ordered_set, :private])
+    scoped = Store.scoped({Store.ETS, table}, "local")
+    assert :ok = Store.save_agent_snapshot(scoped, Snapshot.new(agent_id: "kept"))
+    {:ok, foreign} = RuntimeIdentity.key("other", :agent, "kept")
+    {:ok, mismatched} = RuntimeIdentity.key("local", :agent, "swapped")
+    {:ok, session} = RuntimeIdentity.key("local", :session, "session")
+    prefix = RuntimeIdentity.namespace_prefix("local")
+    bytes = Snapshot.serialize(Snapshot.new(agent_id: foreign))
+
+    :ets.insert(table, [
+      {{:agent, foreign}, :corrupt_value},
+      {{:agent, mismatched}, bytes},
+      {{:agent, prefix <> "!"}, bytes},
+      {{:agent, session}, bytes},
+      {{:session, session}, bytes},
+      {{:agent, "legacy"}, :corrupt_value}
+    ])
+
+    assert [%Snapshot{agent_id: "kept"}] = Store.list_agent_snapshots(scoped)
+  end
 
   # The app starts ExAgent.Store.ETS owning the public table named
   # ExAgent.Store.ETS. Tests share it but use unique agent_ids for isolation.
   @table ExAgent.Store.ETS
   @store {ExAgent.Store.ETS, @table}
+
+  defmodule DeleteProxy do
+    def delete_agent_snapshot(callback, id), do: callback.(:agent, id)
+    def delete_session_snapshot(callback, id), do: callback.(:session, id)
+  end
+
+  test "snapshot deletes report backend errors even when the delete already took effect" do
+    store = {Store.ETS, :ets.new(:snapshots, [:set, :private])}
+    id = "conversation"
+    agent = Snapshot.new(agent_id: id)
+
+    session = %ExAgent.Session.Snapshot{
+      session_id: id,
+      status: :created,
+      participants: [],
+      policy_mod: "ExamplePolicy",
+      policy_state: %{}
+    }
+
+    assert :ok = Store.save_agent_snapshot(store, agent)
+    assert :ok = Store.save_session_snapshot(store, session)
+
+    for {kind, load, delete} <- [
+          {:agent, &Store.load_agent_snapshot/2, &Store.delete_agent_snapshot/2},
+          {:session, &Store.load_session_snapshot/2, &Store.delete_session_snapshot/2}
+        ] do
+      assert {:ok, _} = load.(store, id)
+
+      for {reply, expected} <- [
+            {{:ok, "OK"}, {:error, {:invalid_store_return, {:ok, "OK"}}}},
+            {{:error, :unavailable}, {:error, :unavailable}}
+          ] do
+        assert delete.({DeleteProxy, fn ^kind, ^id -> reply end}, id) == expected
+      end
+
+      lose_reply = fn ^kind, ^id ->
+        assert {:ok, _} = load.(store, id)
+        :ok = delete.(store, id)
+        exit(:reply_lost)
+      end
+
+      assert {:error, {:exit, :reply_lost}} = delete.({DeleteProxy, lose_reply}, id)
+      assert {:error, :not_found} = load.(store, id)
+    end
+  end
 
   describe "normalize/1" do
     test "nil means no store" do
@@ -124,6 +269,77 @@ defmodule ExAgent.StoreTest do
   end
 
   describe "ETS — portability is enforced" do
+    test "only a top-level record_version identifies an atomic envelope" do
+      table = :ets.new(:snapshot_envelope, [:private])
+      store = {Store.ETS, table}
+      snapshot = Snapshot.new(agent_id: "envelope", metadata: %{"record_version" => nil})
+      assert :ok = Store.save_agent_snapshot(store, snapshot)
+      assert {:ok, ^snapshot} = Store.load_agent_snapshot(store, snapshot.agent_id)
+
+      # The extra key is valid in JSON and decodes to "record_version".
+      "{" <> fields = Snapshot.serialize(snapshot)
+      bytes = ~S({"record\u005fversion":null,) <> fields
+      assert {:ok, ^snapshot} = Snapshot.deserialize(bytes)
+      key = {:agent, snapshot.agent_id}
+      :ets.insert(table, {key, bytes})
+
+      assert {:error, :atomic_record_required} =
+               Store.load_agent_snapshot(store, snapshot.agent_id)
+
+      assert {:error, :atomic_record_required} = Store.save_agent_snapshot(store, snapshot)
+      assert [{^key, ^bytes}] = :ets.lookup(table, key)
+    end
+
+    test "an unreadable candidate preserves the last readable revision" do
+      table = :ets.new(:snapshot_validation, [:set, :private])
+
+      for namespace <- [nil, "tenant"] do
+        store = Store.scoped({Store.ETS, table}, namespace)
+        agent = Snapshot.new(agent_id: "saved", revision: 1)
+        assert :ok = Store.save_agent_snapshot(store, agent)
+
+        for {field, value, reason} <- [
+              {:message_history, "[3]", :invalid_history},
+              {:provider_state, 7, :invalid_provider_state},
+              {:saved_at, "9999-12-31T23:00:00-05:00", :invalid_timestamp}
+            ] do
+          candidate = Map.put(%{agent | revision: 2}, field, value)
+          assert {:error, ^reason} = Store.save_agent_snapshot(store, candidate)
+          assert {:ok, ^agent} = Store.load_agent_snapshot(store, agent.agent_id)
+        end
+
+        session = %ExAgent.Session.Snapshot{
+          session_id: "saved",
+          policy_mod: "ExamplePolicy",
+          policy_state: %{},
+          participants: [],
+          status: :created,
+          revision: 1
+        }
+
+        assert :ok = Store.save_session_snapshot(store, session)
+        legacy = %{session | version: 1, policy_state: %{"__struct__" => session.policy_mod}}
+
+        assert {:error, :invalid_policy_version} =
+                 Store.save_session_snapshot(store, %{legacy | revision: 2, policy_version: 0})
+
+        assert {:ok, ^session} = Store.load_session_snapshot(store, session.session_id)
+      end
+
+      key = {:agent, "atomic"}
+      bytes = ~s({"record_version":1})
+      :ets.insert(table, {key, bytes})
+      candidate = Snapshot.new(agent_id: "atomic")
+
+      assert {:error, :invalid_history} =
+               Store.save_agent_snapshot({Store.ETS, table}, %{candidate | message_history: "[3]"})
+
+      assert {:error, :atomic_record_required} =
+               Store.save_agent_snapshot({Store.ETS, table}, candidate)
+
+      assert [{^key, ^bytes}] = :ets.lookup(table, key)
+    end
+
     test "save refuses a snapshot carrying a closure (and stores nothing)" do
       id = unique_id("leak")
 

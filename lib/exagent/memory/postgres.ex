@@ -4,7 +4,7 @@ defmodule ExAgent.Memory.Postgres do
   `Ecto.Repo` (add `ecto_sql` and `postgrex` to your app, as for
   `ExAgent.Store.Postgres`).
 
-      # once, from a migration or at boot:
+      # In a locked Ecto migration or a single release task before replicas start:
       :ok = ExAgent.Memory.Postgres.migrate(MyApp.Repo)
 
       ExAgent.Memory.tool({ExAgent.Memory.Postgres, MyApp.Repo}, scope: "user:42")
@@ -21,9 +21,15 @@ defmodule ExAgent.Memory.Postgres do
   @behaviour ExAgent.Memory
 
   @default_table "exagent_memory"
+  @max_bigint 9_223_372_036_854_775_807
 
   @doc """
-  Create the memory table and its version sequence (idempotent).
+  Create the memory table and its version sequence.
+
+  Call this from a versioned Ecto migration with migration locking enabled, or
+  from a single release task before starting the replicas. If several nodes
+  first create the same objects concurrently, PostgreSQL can return
+  `unique_violation`. Once creation has committed, repeating the call is safe.
   """
   @spec migrate(module(), String.t()) :: :ok | {:error, term()}
   def migrate(repo, table \\ @default_table) do
@@ -68,8 +74,14 @@ defmodule ExAgent.Memory.Postgres do
   end
 
   @impl true
-  def store(config, scope, expected, files) do
-    {repo, table, sequence} = conf(config)
+  def store(config, scope, expected, files),
+    do: compare_and_swap(conf(config), scope, expected, files)
+
+  defp compare_and_swap(_config, _scope, expected, _files)
+       when is_integer(expected) and expected > @max_bigint,
+       do: {:error, :conflict}
+
+  defp compare_and_swap({repo, table, sequence}, scope, expected, files) do
     next = "nextval('#{sequence}')"
 
     {sql, params} =
@@ -100,8 +112,13 @@ defmodule ExAgent.Memory.Postgres do
 
   defp conf(repo) when is_atom(repo), do: Tuple.insert_at(names!(@default_table), 0, repo)
 
-  defp conf({repo, opts}) when is_atom(repo) and is_list(opts),
-    do: Tuple.insert_at(names!(opts[:table] || @default_table), 0, repo)
+  defp conf({repo, []}) when is_atom(repo), do: conf(repo)
+
+  defp conf({repo, [table: name]}) when is_atom(repo) and is_binary(name),
+    do: Tuple.insert_at(names!(name), 0, repo)
+
+  defp conf(_),
+    do: raise(ArgumentError, "expected Repo or {Repo, table: name} for Memory.Postgres")
 
   defp names!(name) when is_binary(name) do
     if Regex.match?(~r/\A[a-zA-Z_][a-zA-Z0-9_]{0,47}\z/, name),

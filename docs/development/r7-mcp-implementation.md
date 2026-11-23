@@ -130,7 +130,7 @@ encoded bytes, not codepoints. Bounds are inclusive.
 
 | Option | Default | Scope |
 |---|---:|---|
-| timeout | 5000ms | Total request/handshake deadline |
+| timeout | 5000ms | Total request/handshake deadline, 1..4_294_967_295 ms |
 | max_pending | 128 | Client pending requests, before encoding/IO |
 | max_request_bytes | 1048576 | Encoded outgoing body |
 | max_response_bytes | 1048576 | Cumulative response body, including SSE metadata through the first terminal |
@@ -142,7 +142,7 @@ encoded bytes, not codepoints. Bounds are inclusive.
 | max_controls | 16 | SSE control messages per response |
 | max_control_bytes | 65536 | Cumulative incoming control data and outgoing control body |
 | max_control_workers | 4 | Concurrent best-effort cancellation workers |
-| control_timeout | 1000ms | Initialized/control replies/cancellation/DELETE |
+| control_timeout | 1000ms | Initialized/control replies/cancellation/DELETE, 1..4_294_967_295 ms |
 
 Host body/carry retention is bounded and copies small retained sub-binaries.
 These are post-delivery limits: Finch/Mint may allocate a chunk/headers first,

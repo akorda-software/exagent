@@ -206,6 +206,35 @@ defmodule ExAgent.SkillsTest do
   end
 
   describe "Skill" do
+    test "names use canonical lowercase Unicode letters, numbers and single hyphens" do
+      for name <- ["技能", "мой-навык", "навык", "révision-2", String.duplicate("界", 64)] do
+        assert %Skill{name: ^name} = Skill.new(name: name, description: "d", content: "body")
+      end
+
+      for name <- [
+            "НАВЫК",
+            "notes\n",
+            " notes",
+            "café--notes",
+            String.duplicate("界", 65),
+            <<255>>
+          ] do
+        assert {:error, {:invalid_name, ^name}} =
+                 Skill.validate(%Skill{name: name, description: "d", content: "body"})
+      end
+
+      assert {:error, {:invalid_name, "notes\n"}} =
+               Skill.parse("---\nname: \"notes\\n\"\ndescription: d\n---\nbody")
+
+      decomposed = "cafe\u0301"
+      assert {:ok, first} = Skill.parse("---\nname: #{decomposed}\ndescription: d\n---\nbody")
+      assert first.frontmatter["name"] == decomposed
+      assert first.name == "café"
+      assert {:error, {:invalid_name, ^decomposed}} = Skill.validate(%{first | name: decomposed})
+      second = Skill.new(name: "ｃａｆé", description: "d", content: "body")
+      assert {:error, {:duplicate_skill_names, ["café"]}} = Skills.validate([first, second])
+    end
+
     test "parse/2 validates the Agent Skills name and description rules" do
       ok = "---\nname: my-skill-2\ndescription: Does things.\n---\nBody"
       assert {:ok, %Skill{name: "my-skill-2", content: "Body"}} = Skill.parse(ok)
@@ -238,6 +267,23 @@ defmodule ExAgent.SkillsTest do
       dir = write_skill(tmp, "other-name", "name: a-skill\ndescription: d", "Body")
       assert {:ok, %Skill{name: "a-skill", path: ^dir, content: nil}} = Skill.from_dir(dir)
       assert {:ok, "Body"} = Skill.instructions(elem(Skill.from_dir(dir), 1))
+    end
+
+    test "a directory cannot substitute for invalid instruction text", %{tmp_dir: tmp} do
+      fields = "name: notes\ndescription: Notes"
+      invalid = <<"caf", 0xE9>>
+      dir = write_skill(tmp, "notes", fields, invalid)
+      error = {:error, {:invalid_skill, dir, :missing_content}}
+      assert Skill.from_dir(dir) == error
+      assert Skills.from_dir(tmp) == error
+
+      write_skill(tmp, "notes", fields, "Café")
+      assert {:ok, skill} = Skill.from_dir(dir)
+      assert {:error, :missing_content} = Skill.validate(%{skill | content: invalid})
+      assert {:ok, "Café"} = Skill.instructions(skill)
+
+      write_skill(tmp, "notes", fields, "Edited instructions")
+      assert {:ok, "Edited instructions"} = Skill.instructions(skill)
     end
   end
 
@@ -288,6 +334,58 @@ defmodule ExAgent.SkillsTest do
       broken = write_skill(tmp, "broken", "name: broken", "Body")
       assert {:error, {:invalid_skill, ^broken, :missing_description}} = Skills.from_dir(tmp)
       assert_raise ArgumentError, fn -> Skills.from_dir!(tmp) end
+    end
+  end
+
+  describe "Skills.tools/2" do
+    test "rejects ambiguous or malformed limits when building the tools" do
+      sentinel = "private option value"
+
+      for options <- [
+            [max_files_bytes: 64],
+            [max_file_bytes: 65, max_file_bytes: 64],
+            [{"max_file_bytes", sentinel}],
+            %{max_file_bytes: 64},
+            [max_file_bytes: 64, other: sentinel]
+          ] do
+        assert_raise ArgumentError,
+                     "Skills.tools options must be [] or [max_file_bytes: n]",
+                     fn ->
+                       Skills.tools([], options)
+                     end
+      end
+
+      for invalid <- [0, -1, "64"] do
+        assert_raise ArgumentError, ":max_file_bytes must be a positive integer", fn ->
+          Skills.tools([], max_file_bytes: invalid)
+        end
+      end
+    end
+
+    test "the configured byte limit applies to both skill instructions and reference files", %{
+      tmp_dir: dir
+    } do
+      body = String.duplicate("é", 32) <> "!"
+      File.write!(Path.join(dir, "guide.txt"), body)
+      skill = Skill.new(name: "manual", description: "Manual", content: body, path: dir)
+
+      calls = [
+        call("load_skill", %{"name" => "manual"}, "load"),
+        call("read_skill_file", %{"skill" => "manual", "path" => "guide.txt"}, "read")
+      ]
+
+      for {limit, status} <- [{65, :succeeded}, {64, :validation_error}] do
+        model = %Test{script: [{:tool_calls, calls}, "done"]}
+        agent = ExAgent.new(model: model, tools: Skills.tools([skill], max_file_bytes: limit))
+        assert {:ok, result} = ExAgent.run(agent, "load and read")
+
+        for name <- ["load_skill", "read_skill_file"] do
+          assert [%Part.ToolReturn{status: ^status, content: content}] =
+                   returns(result.messages, name)
+
+          assert String.contains?(content, body) == (status == :succeeded)
+        end
+      end
     end
   end
 
@@ -475,6 +573,32 @@ defmodule ExAgent.SkillsTest do
   end
 
   describe "gated tools" do
+    test "a skill with a Unicode name unlocks its tool and survives JSON restore" do
+      owner = self()
+
+      skill =
+        Skill.new(name: "技能", description: "Notes", content: "Body", tools: [echo_tool("write")])
+
+      model = %Test{
+        script: [
+          observe(owner, {:tool_calls, [call("load_skill", %{"name" => "技能"}, "load")]}),
+          observe(owner, {:tool_calls, [call("write", %{}, "write")]}),
+          "done"
+        ]
+      }
+
+      agent = ExAgent.new(model: model, skills: [skill])
+      assert {:ok, result} = ExAgent.run(agent, "write")
+      assert_receive {:request, ["load_skill"], _}
+      assert_receive {:request, ["load_skill", "write"], _}
+      assert [%Part.ToolReturn{status: :succeeded}] = returns(result.messages, "write")
+      assert {:ok, restored} = ExAgent.Message.from_json(ExAgent.Message.to_json(result.messages))
+      assert Skills.loaded(restored) == ["技能"]
+      again = %{agent | model: %Test{script: [observe(owner, "done")]}}
+      assert {:ok, _} = ExAgent.run(again, "continue", message_history: restored)
+      assert_receive {:request, ["load_skill", "write"], _}
+    end
+
     test "are offered only after their skill is loaded" do
       gated = echo_tool("deploy_now")
 
@@ -745,14 +869,58 @@ defmodule ExAgent.SkillsTest do
       write_skill(tmp, "big", "name: big\ndescription: B.", "Body", files)
       [skill] = Skills.from_dir!(tmp)
 
-      model = %Test{
-        script: [{:tool_calls, [call("load_skill", %{"name" => "big"}, "c1")]}, "done"]
-      }
-
-      {:ok, result} = ExAgent.run(ExAgent.new(model: model, skills: [skill]), "go")
-      [%Part.ToolReturn{content: content}] = returns(result.messages, "load_skill")
+      content = load_file_index(skill)
       assert content =~ "- (list truncated)"
       assert length(Regex.scan(~r/^- data\//m, content)) == 200
+    end
+
+    test "load_skill marks an unvisited directory even when there are no listed files", %{
+      tmp_dir: tmp
+    } do
+      dir = write_skill(tmp, "manual", "name: manual\ndescription: Manual", "Body")
+      [skill] = Skills.from_dir!(tmp)
+      refute load_file_index(skill) =~ "Skill files"
+
+      path = Path.join(List.duplicate("refs", 8))
+      File.mkdir_p!(Path.join(dir, path))
+      guide = Path.join([dir, path, "guide.md"])
+      File.write!(guide, "Guide")
+      assert load_file_index(skill) =~ "- #{path}/guide.md\n</skill>"
+
+      deeper = Path.join([dir, path, "more"])
+      File.mkdir!(deeper)
+      File.rename!(guide, Path.join(deeper, "guide.md"))
+      assert load_file_index(skill) =~ "skill \"manual\"):\n- (list truncated)\n</skill>"
+    end
+
+    test "load_skill marks remaining entries in the final directory only when the budget cuts it short",
+         %{
+           tmp_dir: tmp
+         } do
+      dir = write_skill(tmp, "manual", "name: manual\ndescription: Manual", "Body")
+      [skill] = Skills.from_dir!(tmp)
+      # Symlinks count as visited entries but do not fill the 200-file display window.
+      links = Path.join(dir, "links")
+      File.mkdir!(links)
+      on_exit(fn -> File.rm_rf!(links) end)
+      for n <- 1..1998, do: File.ln_s!("../SKILL.md", Path.join(links, "link#{n}"))
+      refute load_file_index(skill) =~ "Skill files"
+
+      File.write!(Path.join(links, "z.txt"), "Reference")
+      assert load_file_index(skill) =~ "skill \"manual\"):\n- (list truncated)\n</skill>"
+    end
+
+    defp load_file_index(skill) do
+      model = %Test{
+        script: [{:tool_calls, [call("load_skill", %{"name" => skill.name}, "c1")]}, "done"]
+      }
+
+      {:ok, run} = ExAgent.run(ExAgent.new(model: model, skills: [skill]), "load")
+
+      [%Part.ToolReturn{status: :succeeded, content: content}] =
+        returns(run.messages, "load_skill")
+
+      content
     end
 
     test "is not added when no skill has a directory" do
@@ -799,8 +967,7 @@ defmodule ExAgent.SkillsTest do
       restored = Enum.find(texts, &(&1 =~ "Skills loaded earlier"))
       assert restored =~ ~s(<skill name="notes">\nUse bullet points.)
 
-      # Same position as the summary: before the first message that is not
-      # instructions-only (here the first request carries instructions + prompt).
+      # The first request carries instructions and the still-active prompt.
       position = fn text -> Enum.find_index(messages, &(inspect(&1) =~ text)) end
       assert position.("Skills loaded earlier") < position.("Summary of earlier conversation")
       assert position.("Summary of earlier conversation") < position.("Base.")
@@ -808,6 +975,90 @@ defmodule ExAgent.SkillsTest do
       # The canonical history keeps the original exchange and gains nothing.
       assert [%Part.ToolReturn{}] = returns(result.messages, "load_skill")
       refute Enum.any?(result.messages, &(inspect(&1) =~ "Skills loaded earlier"))
+    end
+
+    test "parallel skill loads survive separate tool messages and restore the original bodies", %{
+      tmp_dir: root
+    } do
+      names = ["alpha", "beta"]
+
+      skills =
+        for name <- names do
+          dir =
+            write_skill(root, name, "name: #{name}\ndescription: Example", "Original #{name}.")
+
+          {:ok, skill} = Skill.from_dir(dir, tools: [echo_tool("use_#{name}")])
+          skill
+        end
+
+      calls = for name <- names, do: call("load_skill", %{"name" => name}, name)
+      model = %Test{script: [{:tool_calls, calls}, "loaded"]}
+
+      assert {:ok, %{messages: grouped}} =
+               ExAgent.run(ExAgent.new(model: model, skills: skills), "load both")
+
+      split =
+        Enum.flat_map(grouped, fn
+          %Request{parts: [%Part.ToolReturn{} = a, %Part.ToolReturn{} = b]} = req ->
+            [%{req | parts: [a]}, %{req | parts: [b]}]
+
+          msg ->
+            [msg]
+        end)
+
+      assert length(split) == length(grouped) + 1
+
+      write_skill(root, "beta", "name: beta\ndescription: Example", "Edited beta.")
+
+      compaction = %ExAgent.Compaction.Capability{
+        compactor: ExAgent.Compaction.Summary,
+        opts: [threshold_tokens: 0, keep_recent: 0, summarize: fn _ -> "prior work" end]
+      }
+
+      next =
+        ExAgent.new(
+          model: %Test{script: [observe(self(), "done")]},
+          skills: skills,
+          capabilities: [compaction]
+        )
+
+      for history <- [grouped, split] do
+        assert {:ok, history} = ExAgent.Message.from_json(ExAgent.Message.to_json(history))
+        assert Skills.loaded(history) == names
+        assert {:ok, _} = ExAgent.run(next, "continue", message_history: history)
+        assert_receive {:request, tools, messages}
+        assert "use_alpha" in tools and "use_beta" in tools
+
+        assert [restored] =
+                 for(
+                   %Request{parts: parts} <- messages,
+                   %Part.User{content: "Skills loaded earlier" <> _ = text} <- parts,
+                   do: text
+                 )
+
+        assert restored =~ "Original alpha."
+        assert restored =~ "Original beta."
+        refute restored =~ "Edited beta."
+      end
+    end
+
+    test "a failed load, retry or new user prompt invalidates a later unmatched return" do
+      response = ExAgent.Message.new_response([call("load_skill", %{"name" => "beta"}, "id")])
+      success = %Part.ToolReturn{tool_name: "load_skill", tool_call_id: "id", content: "original"}
+
+      for boundary <- [
+            %{success | status: :failed},
+            %Part.Retry{tool_name: "load_skill", tool_call_id: "id", content: "try again"},
+            %Part.User{content: "next"}
+          ] do
+        history = [
+          response,
+          ExAgent.Message.new_request([boundary]),
+          ExAgent.Message.new_request([success])
+        ]
+
+        assert Skills.loaded(history) == []
+      end
     end
 
     test "several loaded skills are restored in one message" do

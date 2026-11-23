@@ -26,6 +26,10 @@ defmodule ExAgent.PubSub do
   """
   @callback subscribe(config :: term(), topic :: String.t()) :: :ok | {:error, term()}
 
+  @doc "Remove the calling process's subscriptions to a topic."
+  @callback unsubscribe(config :: term(), topic :: String.t()) :: :ok | {:error, term()}
+  @optional_callbacks unsubscribe: 2
+
   @doc """
   Resolve a PubSub option into a `{module, config}` tuple.
 
@@ -45,16 +49,66 @@ defmodule ExAgent.PubSub do
   def normalize({mod, config}) when is_atom(mod), do: {mod, config}
   def normalize(mod) when is_atom(mod), do: {mod, []}
 
-  @doc "Broadcast via the resolved `{module, config}` tuple."
+  @doc """
+  Broadcast via the resolved `{module, config}` tuple.
+
+  A backend's `{:error, reason}` is returned to the caller. An exception,
+  exit, throw or unexpected return from the callback yields
+  `{:error, {:pubsub_broadcast_failed, module}}`.
+  """
   @spec broadcast({module(), term()}, String.t(), Event.t()) :: :ok | {:error, term()}
   def broadcast({mod, config}, topic, %Event{} = event) do
-    mod.broadcast(config, topic, event)
+    confirm(fn -> mod.broadcast(config, topic, event) end, {:pubsub_broadcast_failed, mod})
   end
 
-  @doc "Subscribe via the resolved tuple."
+  @doc """
+  Subscribe the calling process to a topic via the resolved tuple. With the
+  Local and Phoenix backends, each call adds a registration and each
+  registration receives a copy of the event.
+
+  If the callback raises, exits, throws or returns an unexpected value,
+  returns `{:error, {:pubsub_subscription_unconfirmed, :subscribe, module}}`.
+  The registration may already exist. Explicit backend errors are returned as received.
+  """
   @spec subscribe({module(), term()}, String.t()) :: :ok | {:error, term()}
   def subscribe({mod, config}, topic) do
-    mod.subscribe(config, topic)
+    confirm(
+      fn -> mod.subscribe(config, topic) end,
+      {:pubsub_subscription_unconfirmed, :subscribe, mod}
+    )
+  end
+
+  @doc """
+  Unsubscribe the calling process from a topic. The Local and Phoenix backends
+  remove all of its registrations for that topic. Already delivered messages
+  remain in its mailbox.
+
+  Returns `{:error, {:unsubscribe_unsupported, module}}` when the backend
+  does not implement this optional callback. If the callback raises, exits,
+  throws or returns an unexpected value, returns
+  `{:error, {:pubsub_subscription_unconfirmed, :unsubscribe, module}}`.
+  The registration may already have been removed. Explicit backend errors are returned as received.
+  """
+  @spec unsubscribe({module(), term()}, String.t()) :: :ok | {:error, term()}
+  def unsubscribe({mod, config}, topic) do
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :unsubscribe, 2) do
+      confirm(
+        fn -> mod.unsubscribe(config, topic) end,
+        {:pubsub_subscription_unconfirmed, :unsubscribe, mod}
+      )
+    else
+      {:error, {:unsubscribe_unsupported, mod}}
+    end
+  end
+
+  defp confirm(callback, failure) do
+    case callback.() do
+      :ok -> :ok
+      {:error, _} = error -> error
+      _ -> {:error, failure}
+    end
+  catch
+    _, _ -> {:error, failure}
   end
 end
 
@@ -103,13 +157,16 @@ defmodule ExAgent.PubSub.Local do
       {:error, {:already_registered, _pid}} -> :ok
     end
   end
+
+  @impl true
+  def unsubscribe(_config, topic), do: Registry.unregister(@registry, topic)
 end
 
 defmodule ExAgent.PubSub.Phoenix do
   @moduledoc """
   Delegates to `Phoenix.PubSub` when available, with **no hard dependency**.
 
-  If `Phoenix.PubSub` is not loaded, both `broadcast/3` and `subscribe/2`
+  If `Phoenix.PubSub` is not available, `broadcast/3`, `subscribe/2` and `unsubscribe/2`
   return `{:error, {:phoenix_pubsub_not_available, Phoenix.PubSub}}` rather than
   raising.
 
@@ -127,7 +184,6 @@ defmodule ExAgent.PubSub.Phoenix do
   def broadcast(pubsub, topic, %ExAgent.Event{} = event) do
     with true <- Code.ensure_loaded?(Phoenix.PubSub) do
       Phoenix.PubSub.broadcast(pubsub, topic, {:exagent_event, event})
-      :ok
     else
       _ -> {:error, {:phoenix_pubsub_not_available, Phoenix.PubSub}}
     end
@@ -137,9 +193,15 @@ defmodule ExAgent.PubSub.Phoenix do
   def subscribe(pubsub, topic) do
     with true <- Code.ensure_loaded?(Phoenix.PubSub) do
       Phoenix.PubSub.subscribe(pubsub, topic)
-      :ok
     else
       _ -> {:error, {:phoenix_pubsub_not_available, Phoenix.PubSub}}
     end
+  end
+
+  @impl true
+  def unsubscribe(pubsub, topic) do
+    if Code.ensure_loaded?(Phoenix.PubSub),
+      do: Phoenix.PubSub.unsubscribe(pubsub, topic),
+      else: {:error, {:phoenix_pubsub_not_available, Phoenix.PubSub}}
   end
 end

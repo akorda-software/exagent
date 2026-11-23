@@ -35,8 +35,13 @@ description: Write release notes. Use when asked to summarise changes for a rele
 ```
 
 Write the description for the model: say what the skill does **and when to use
-it**. Names use lowercase letters, digits and single hyphens (at most 64
-characters). Descriptions are at most 1024 characters.
+it**. Names such as `revisión`, `мой-навык` and `技能` are valid. Use
+Unicode letters and numbers, with single hyphens between words. Letters
+with case must be lowercase. ExAgent normalizes the name to Unicode NFKC
+and allows up to 64 code points in that form. Use the resulting
+`skill.name` as the key when attaching tools by name. Names that normalize
+to the same value collide in one catalog. Descriptions are at most 1024
+characters.
 
 ## Attach skills to an agent
 
@@ -64,6 +69,9 @@ conversation:
 LiveView, call `ExAgent.Skills.loaded(ExAgent.Server.history(server))` after a
 turn, or watch tool events whose tool name is `load_skill`.
 
+`ExAgent.Skill.from_dir/1` checks that the instructions in `SKILL.md` are UTF-8
+when building the catalog. Save the file as UTF-8 if discovery returns
+`{:invalid_skill, path, :missing_content}` for a file with a body.
 `SKILL.md` is read again on each load, so edits apply without restarting. The
 catalog is built with the agent; rebuild the agent to add or remove skills. If a
 load fails (the file was removed, or its instructions exceed the size limit),
@@ -79,12 +87,53 @@ ExAgent.Skill.new(
 )
 ```
 
+### Import an external catalog
+
+`ExAgent.Skills.from_dir/1` looks for `SKILL.md` in the root's immediate,
+visible subdirectories. For a collection under `skills/.curated`, pass
+`skills/.curated` as the root. A single invalid skill makes the catalog load
+return an error.
+
+If your application can use a partial catalog, load each skill separately
+and report the rejected entries. Here `root` is the local catalog directory.
+
+```elixir
+require Logger
+
+skills =
+  for entry <- Enum.sort(File.ls!(root)),
+      !String.starts_with?(entry, "."),
+      dir = Path.join(root, entry),
+      File.regular?(Path.join(dir, "SKILL.md")),
+      reduce: [] do
+    accepted ->
+      case ExAgent.Skill.from_dir(dir) do
+        {:ok, skill} ->
+          [skill | accepted]
+
+        {:error, reason} ->
+          Logger.warning("Skipping skill #{inspect(reason)}")
+          accepted
+      end
+  end
+
+ExAgent.new(model: model, skills: Enum.reverse(skills))
+```
+
+If a rejected skill is needed, correct its local copy and reload the catalog.
+For `:description_too_long`, keep the task and its trigger in the description
+and move detailed instructions into the body.
+
 ## Read skill files
 
 When a skill comes from a directory, the agent also gets `read_skill_file`. It
 reads a UTF-8 text file by its path relative to that skill directory. The load
-result lists up to 200 files and marks the list when it is truncated. The
-following are rejected:
+result lists up to 200 files. It marks the list with `(list truncated)` when
+more files were found, or when its search leaves entries unvisited. The search
+inspects up to 2,000 non-hidden entries and descends up to eight directories
+below the skill root. The marker can appear on its own if the search stopped
+before finding a file to list. A path given in the skill body can still be
+read even if the search omitted it. The following are rejected:
 
 - absolute paths;
 - paths that leave the directory through `..` or a symlink;
@@ -132,11 +181,15 @@ When an `ExAgent.Compaction.Capability` summarises older messages, a loaded
 skill's instructions could otherwise be summarised away. `ExAgent.Skills.Restore`
 runs after the agent's own capabilities. If the request projection no longer
 contains a loaded skill, it puts that skill's instructions back as one
-user-level message. That message goes in the same position as a compaction
-summary: before the first message that is not instructions-only. When the first
+user-level message, after any leading instructions-only messages. When the first
 request carries both the instructions and the prompt, that position comes before
 it. The stored history is never modified. The restored text is added after the
 compaction threshold was evaluated.
+
+If a skill file changes after loading, compaction restores the instructions
+from the recorded tool result. Calling `load_skill` again reads the current
+file. When importing parallel loads, keep the call ID on each result, whether
+the results share a message or occupy separate tool messages.
 
 ## Compose it yourself
 
@@ -150,6 +203,23 @@ that `:skills` adds. Use them to:
 
 Keep `:gate` before capabilities that restrict tools, and `:restore` after
 compaction.
+
+For example, to limit each instruction body and reference file to 32 KiB:
+
+```elixir
+%{gate: gate, restore: restore} = ExAgent.Skills.capabilities(skills)
+
+ExAgent.new(
+  model: model,
+  tools: ExAgent.Skills.tools(skills, max_file_bytes: 32_768),
+  capabilities: List.wrap(gate) ++ [restore]
+)
+```
+
+`Skills.tools/2` accepts the default options or one `:max_file_bytes` entry.
+It raises `ArgumentError` for a misspelled or repeated option before creating
+the tools. The load result includes its wrapper, file list and tool names in
+addition to the bounded instruction body.
 
 ## Limits
 

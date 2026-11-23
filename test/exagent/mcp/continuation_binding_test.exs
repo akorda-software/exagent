@@ -4,7 +4,15 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
   alias ExAgent.MCP.Client
   alias ExAgent.Test.MCPHTTPServer, as: HTTPServer
   alias ExAgent.{Continuation, Permissions, Store}
-  alias ExAgent.Message.Part
+  alias ExAgent.Message.{Part, Request}
+
+  @malformed_stdio_error "synthetic unshaped diagnostic"
+  @stdio_rejection %{
+    "code" => -32602,
+    "message" => "synthetic rpc message",
+    "data" => %{"diagnostic" => "synthetic rpc data"},
+    "detail" => "synthetic rpc extra field"
+  }
 
   setup do
     first = start_supervised!({HTTPServer, owner: self()})
@@ -104,6 +112,276 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
   defp effects(remote),
     do: Enum.filter(HTTPServer.journal(remote), &match?(%{json: %{"method" => "tools/call"}}, &1))
 
+  test "a durable HTTP tool uses the final result after informational responses", ctx do
+    {_, tool} = tool(ctx.first)
+
+    HTTPServer.handler(ctx.first, fn
+      %{json: %{"method" => "tools/call"}} = request ->
+        hints = [{"mcp-session-id", "provisional"}, {"content-type", "text/plain"}]
+        {:informational, [{100, []}, {103, hints}], HTTPServer.normal(request)}
+
+      request ->
+        HTTPServer.normal(request)
+    end)
+
+    assert {:ok, %{output: "done", status: :succeeded, request_count: 2} = result} =
+             ExAgent.run(agent(tool), "go", Keyword.delete(opts(ctx.store), :permissions))
+
+    assert_tool_outcome(ctx.store, result, :succeeded, :completed)
+    assert length(effects(ctx.first)) == 1
+    assert_received :model_second
+  end
+
+  test "an HTTP tool timeout leaves a durable effect for reconciliation", ctx do
+    {_, tool} = tool(ctx.first)
+
+    HTTPServer.handler(ctx.first, fn
+      %{json: %{"method" => "tools/call"}} -> :hold
+      request -> HTTPServer.normal(request)
+    end)
+
+    assert {:error, %ExAgent.RunError{reason: {:tool_execution_failed, "echo", :timeout}}} =
+             ExAgent.run(agent(tool), "go", Keyword.delete(opts(ctx.store), :permissions))
+
+    assert {:ok, %{status: :uncertain, record: record}} =
+             Continuation.get(ctx.store, "conversation")
+
+    assert [%{"state" => "confirmed", "outcome" => %{"status" => "unknown"}}] =
+             for({_, e} <- record["execution"]["effects"], e["intent"]["kind"] == "tool", do: e)
+
+    assert length(effects(ctx.first)) == 1
+    refute_received :model_second
+  end
+
+  test "a concurrent call's session 404 leaves an already sent tool effect uncertain", ctx do
+    assert_session_invalidation(ctx, :concurrent_call)
+  end
+
+  test "the session 404 of a ping reply leaves the tool effect uncertain", ctx do
+    assert_session_invalidation(ctx, :ping_ack)
+  end
+
+  defp assert_session_invalidation(ctx, source) do
+    {client, tool} = tool(ctx.first)
+    owner = self()
+    ping = Jason.encode!(%{"jsonrpc" => "2.0", "method" => "ping", "id" => "server-ping"})
+
+    HTTPServer.handler(ctx.first, fn
+      %{json: %{"method" => "tools/call", "params" => %{"arguments" => %{"text" => "effect"}}}} ->
+        send(owner, :effect_recorded)
+        if source == :ping_ack, do: {:stream, ["data: " <> ping <> "\n\n"], :hold}, else: :hold
+
+      %{json: %{"method" => "tools/call", "params" => %{"arguments" => %{"text" => "expired"}}}} ->
+        {404, [], ""}
+
+      %{json: %{"id" => "server-ping", "result" => %{}}} ->
+        {404, [], ""}
+
+      request ->
+        HTTPServer.normal(request)
+    end)
+
+    agent = agent(tool)
+    run_opts = Keyword.delete(opts(ctx.store), :permissions)
+    run = Task.async(fn -> ExAgent.run(agent, "go", run_opts) end)
+    assert_receive :effect_recorded, 2_000
+
+    if source == :concurrent_call do
+      assert {:error, :session_expired} =
+               Client.call_tool(client, "echo", %{"text" => "expired"})
+    else
+      assert_receive {:mcp_request, _, _, %{json: %{"id" => "server-ping", "result" => %{}}}},
+                     2_000
+    end
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:tool_execution_failed, "echo", :session_invalidated},
+              partial: partial
+            }} = Task.await(run)
+
+    assert_tool_outcome(ctx.store, partial, :unknown, :uncertain)
+
+    assert {:error, :not_ready} = Client.tools(client)
+    assert :ok = Client.reconnect(client)
+    assert length(effects(ctx.first)) == if(source == :concurrent_call, do: 2, else: 1)
+    refute_received :effect_recorded
+    refute_received :model_second
+  end
+
+  test "connection refusal before the tool body leaves a confirmed failure", ctx do
+    {client, tool} = tool(ctx.first)
+    assert effects(ctx.first) == []
+    assert :ok = stop_supervised(HTTPServer)
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:tool_execution_failed, "echo", :http_transport_error},
+              partial: partial
+            }} = ExAgent.run(agent(tool), "go", Keyword.delete(opts(ctx.store), :permissions))
+
+    assert_tool_outcome(ctx.store, partial, :failed, :claimed)
+    assert partial.request_count == 1
+    refute_received :model_second
+    assert {:error, :http_transport_error} = Client.call_tool(client, "echo", %{})
+  end
+
+  for {source, reason, outcome, record_status} <- [
+        {:disconnect_before_status, :http_transport_error, :unknown, :uncertain},
+        {202, {:http_status, 202}, :unknown, :uncertain},
+        {204, {:http_status, 204}, :unknown, :uncertain},
+        {500, {:http_status, 500}, :unknown, :uncertain},
+        {502, {:http_status, 502}, :unknown, :uncertain},
+        {503, {:http_status, 503}, :unknown, :uncertain},
+        {504, {:http_status, 504}, :unknown, :uncertain},
+        {520, {:http_status, 520}, :unknown, :uncertain},
+        {524, {:http_status, 524}, :unknown, :uncertain},
+        {501, {:http_status, 501}, :failed, :claimed},
+        {522, {:http_status, 522}, :failed, :claimed},
+        {:malformed_json, :invalid_jsonrpc, :unknown, :uncertain},
+        {:forbidden_ack, :forbidden, :unknown, :uncertain},
+        {:disconnected_sse, :http_transport_error, :unknown, :uncertain},
+        {:http_worker_down, :http_worker_down, :unknown, :uncertain},
+        {:malformed_result_block, :unsupported_tool_content, :unknown, :uncertain},
+        {:malformed_structured_content, :invalid_tool_result, :unknown, :uncertain},
+        {:tool_error, "remote rejection", :failed, :claimed},
+        {:rpc_error, {:jsonrpc_error, -32602}, :failed, :claimed},
+        {:forbidden_call, :forbidden, :failed, :claimed}
+      ] do
+    test "durable HTTP tool outcome after #{source}", ctx do
+      assert_http_outcome(
+        ctx,
+        unquote(source),
+        unquote(reason),
+        unquote(outcome),
+        unquote(record_status)
+      )
+    end
+  end
+
+  defp assert_http_outcome(ctx, source, reason, outcome, record_status) do
+    {client, tool} = tool(ctx.first)
+    owner = self()
+    effect_expected? = source not in [:forbidden_call, 501, 522]
+    ping = Jason.encode!(%{"jsonrpc" => "2.0", "method" => "ping", "id" => "server-ping"})
+    json_headers = [{"content-type", "application/json"}]
+
+    HTTPServer.handler(ctx.first, fn
+      %{json: %{"method" => "tools/call", "id" => id}} ->
+        if effect_expected?, do: send(owner, :effect_recorded)
+
+        case source do
+          :disconnect_before_status ->
+            :disconnect
+
+          status when is_integer(status) ->
+            {status, [], ""}
+
+          :malformed_json ->
+            {200, json_headers, "{"}
+
+          :forbidden_call ->
+            {403, [], ""}
+
+          :malformed_result_block ->
+            HTTPServer.json(id, %{"content" => [%{"type" => "image"}]})
+
+          :malformed_structured_content ->
+            HTTPServer.json(id, %{"content" => [], "structuredContent" => [1]})
+
+          :tool_error ->
+            HTTPServer.json(id, %{
+              "isError" => true,
+              "content" => [%{"type" => "text", "text" => "remote rejection"}]
+            })
+
+          :rpc_error ->
+            body =
+              Jason.encode!(%{
+                "jsonrpc" => "2.0",
+                "id" => id,
+                "error" => %{"code" => -32602, "message" => "declined"}
+              })
+
+            {200, json_headers, body}
+
+          _ ->
+            {:stream, ["data: " <> ping <> "\n\n"], :hold}
+        end
+
+      %{json: %{"id" => "server-ping", "result" => %{}}} ->
+        if source == :forbidden_ack, do: {403, [], ""}, else: {202, [], ""}
+
+      request ->
+        HTTPServer.normal(request)
+    end)
+
+    agent = agent(tool)
+    run_opts = Keyword.delete(opts(ctx.store), :permissions)
+    run = Task.async(fn -> ExAgent.run(agent, "go", run_opts) end)
+
+    if source in [:disconnected_sse, :http_worker_down] do
+      assert_receive {:mcp_request, _, socket_worker,
+                      %{json: %{"method" => "tools/call", "id" => id}}},
+                     2_000
+
+      assert_receive {:mcp_request, _, _, %{json: %{"id" => "server-ping", "result" => %{}}}},
+                     2_000
+
+      case source do
+        :disconnected_sse ->
+          HTTPServer.release(socket_worker, :disconnect)
+
+        :http_worker_down ->
+          %{worker: request_worker} = :sys.get_state(client).pending[id]
+          Process.exit(request_worker, :kill)
+      end
+    end
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:tool_execution_failed, "echo", ^reason},
+              partial: partial
+            }} = Task.await(run)
+
+    assert_tool_outcome(ctx.store, partial, outcome, record_status)
+    assert partial.request_count == 1
+    assert {:ok, [_]} = Client.tools(client)
+    assert [%{body: body, headers: headers}] = effects(ctx.first)
+    assert headers["content-length"] == Integer.to_string(byte_size(body))
+    refute Map.has_key?(headers, "transfer-encoding")
+    if effect_expected?, do: assert_received(:effect_recorded)
+    refute_received :effect_recorded
+    refute_received :model_second
+
+    if source == :malformed_json do
+      assert {:error, :invalid_jsonrpc} = Client.call_tool(client, "echo", %{"text" => "direct"})
+    end
+  end
+
+  defp assert_tool_outcome(store, partial, outcome, record_status) do
+    assert [^outcome] =
+             for(
+               %Request{parts: parts} <- partial.messages,
+               %Part.ToolReturn{tool_call_id: "one", status: status} <- parts,
+               do: status
+             )
+
+    assert {:ok, %{status: ^record_status, record: record}} =
+             Continuation.get(store, "conversation")
+
+    encoded_outcome = Atom.to_string(outcome)
+
+    assert [%{"state" => "confirmed", "outcome" => %{"status" => ^encoded_outcome}}] =
+             for(
+               {_, effect} <- record["execution"]["effects"],
+               effect["intent"]["kind"] == "tool",
+               do: effect
+             )
+
+    record
+  end
+
   test "different HTTP endpoint or host principal cannot share a durable fingerprint", ctx do
     {_, first} = tool(ctx.first)
     {_, other_endpoint} = tool(ctx.second)
@@ -116,6 +394,155 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     refute original == endpoint_hash
     refute original == principal_hash
   end
+
+  test "stdio distinguishes lost or unreadable replies from rejected writes" do
+    for {source, reason, outcome, record_status} <- [
+          {:oversized_frame, {:frame_too_large, 256}, :unknown, :uncertain},
+          {:rejected_ack, {:send_failed, :rejected}, :unknown, :uncertain},
+          {:rejected_request, {:send_failed, :rejected}, :failed, :claimed},
+          {:malformed_result, :invalid_tool_result, :unknown, :uncertain},
+          {:malformed_rpc_error, :invalid_jsonrpc, :unknown, :uncertain},
+          {:method_with_result, {:jsonrpc_error, -32602}, :failed, :claimed},
+          {:ambiguous_reply, :invalid_jsonrpc, :unknown, :uncertain},
+          {:duplicate_result, :duplicate_json_key, :unknown, :uncertain}
+        ] do
+      client = stdio_client(source)
+      assert {:ok, [tool]} = Client.tools(client)
+      store = Store.scoped({Store.ETS, __MODULE__}, Atom.to_string(source))
+      run_opts = Keyword.delete(opts(store), :permissions)
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:tool_execution_failed, "echo", ^reason},
+                partial: partial
+              }} = ExAgent.run(agent(tool), "go", run_opts)
+
+      record = assert_tool_outcome(store, partial, outcome, record_status)
+      assert partial.request_count == 1
+      if source != :rejected_request, do: assert_received(:effect_recorded)
+      refute_received :effect_recorded
+      refute_received :model_second
+
+      if source == :malformed_rpc_error,
+        do: refute(Jason.encode!(record) =~ @malformed_stdio_error)
+
+      if source == :method_with_result do
+        assert [%Part.ToolReturn{content: "{:jsonrpc_error, -32602}"}] =
+                 for(
+                   %Request{parts: parts} <- partial.messages,
+                   %Part.ToolReturn{} = part <- parts,
+                   do: part
+                 )
+
+        history = ExAgent.Message.to_json(partial.messages)
+        stored = Jason.encode!(record)
+
+        for diagnostic <- [
+              @stdio_rejection["message"],
+              @stdio_rejection["data"]["diagnostic"],
+              @stdio_rejection["detail"]
+            ] do
+          refute history =~ diagnostic
+          refute stored =~ diagnostic
+        end
+      end
+
+      assert :ok = Client.close(client)
+    end
+  end
+
+  defp stdio_client(source) do
+    owner = self()
+    ref = make_ref()
+
+    send_fun = fn ^ref, bytes ->
+      case Jason.decode!(IO.iodata_to_binary(bytes)) do
+        %{"method" => "initialize", "id" => id} ->
+          stdio_result(ref, id, %{"protocolVersion" => "2024-11-05", "capabilities" => %{}})
+
+        %{"method" => "tools/list", "id" => id} ->
+          stdio_result(ref, id, %{"tools" => [%{"name" => "echo"}]})
+
+        %{"method" => "tools/call"} when source == :rejected_request ->
+          false
+
+        %{"method" => "tools/call", "id" => id} when source == :malformed_result ->
+          send(owner, :effect_recorded)
+          stdio_result(ref, id, %{"content" => nil})
+
+        %{"method" => "tools/call", "id" => id} when source == :malformed_rpc_error ->
+          send(owner, :effect_recorded)
+          send(self(), {ref, {:data, stdio_reply_line(id, %{"error" => @malformed_stdio_error})}})
+
+        %{"method" => "tools/call", "id" => id} when source == :method_with_result ->
+          send(owner, :effect_recorded)
+
+          invalid =
+            stdio_reply_line(id, %{
+              "method" => "sampling/createMessage",
+              "result" => %{"content" => [%{"type" => "text", "text" => "wrong direction"}]}
+            })
+
+          send(
+            self(),
+            {ref, {:data, invalid <> stdio_reply_line(id, %{"error" => @stdio_rejection})}}
+          )
+
+        %{"method" => "tools/call", "id" => id} when source == :ambiguous_reply ->
+          send(owner, :effect_recorded)
+
+          reply = %{
+            "jsonrpc" => "2.0",
+            "id" => id,
+            "result" => %{"content" => [%{"type" => "text", "text" => "receipt"}]},
+            "error" => %{"code" => -32602, "message" => "rejected"}
+          }
+
+          send(self(), {ref, {:data, Jason.encode!(reply) <> "\n"}})
+
+        %{"method" => "tools/call", "id" => id} when source == :duplicate_result ->
+          send(owner, :effect_recorded)
+
+          reply =
+            ~s({"jsonrpc":"2.0","id":#{id},"result":{"isError":false,"isErr\\u006fr":true,"content":[{"type":"text","text":"receipt"}]}})
+
+          send(self(), {ref, {:data, reply <> "\n"}})
+
+        %{"method" => "tools/call"} ->
+          send(owner, :effect_recorded)
+
+          frame =
+            if source == :oversized_frame,
+              do: String.duplicate("x", 257),
+              else: ~s({"jsonrpc":"2.0","method":"ping","id":"server-ping"})
+
+          send(self(), {ref, {:data, frame <> "\n"}})
+
+        %{"id" => "server-ping", "result" => %{}} ->
+          false
+
+        _ ->
+          :ok
+      end
+    end
+
+    {:ok, client} =
+      Client.start_link(
+        transport: {send_fun, ref},
+        continuation_binding: identity(),
+        max_frame_bytes: 256
+      )
+
+    on_exit(fn -> if Process.alive?(client), do: Client.close(client) end)
+    client
+  end
+
+  defp stdio_result(ref, id, result) do
+    send(self(), {ref, {:data, stdio_reply_line(id, %{"result" => result})}})
+  end
+
+  defp stdio_reply_line(id, fields),
+    do: Jason.encode!(Map.merge(%{"jsonrpc" => "2.0", "id" => id}, fields)) <> "\n"
 
   test "approval refuses changed target before model or tool IO and remains usable by original",
        ctx do

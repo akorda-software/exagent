@@ -12,7 +12,7 @@ without turning uncertainty into permission to repeat work.
 | `invalid_tool_arguments` before invocation | Final arguments envelope, strict JSON, schema and stock diagnostics. | Fix the producer/profile. Preserve the argument gate; do not strip evidence or repair JSON. |
 | Output validation fails | Ecto changeset, output mode and remaining request budget. | Fix the output contract or input. Deliver only the successful terminal output. |
 | Server returns `:busy` / `:queue_full` | Active run, pending count and byte bounds via `Server.health/1`. | Apply application backpressure; queue admission is volatile. |
-| An event appears on the wrong screen | Namespace and request ID in `ExAgent.Event`. | Subscribe to the authenticated topic and match both identifiers. |
+| An event appears on the wrong screen | `namespace`, `agent_id` and `request_id` in `ExAgent.Event`. | Subscribe to the authenticated conversation's topic and match all three fields. [Receive example](runtime-and-events.md#subscribe-before-asynchronous-admission) |
 | A checkpoint fails | `CheckpointError` and current dirty state. | Retry the exact storage transition, not the prompt or effect. |
 | Restore rejects stored data | Snapshot/record version, ID, policy and model/tool bindings. | Follow [migration](migration.md); do not silently replace it with an empty conversation. |
 | A resumed attempt reports uncertainty or an active claim | Current continuation record and external effect evidence. | Recover/reconcile explicitly; do not start a competing fresh run. |
@@ -48,6 +48,8 @@ Include the package/source version, Elixir/OTP, model/transport profile, a minim
 public-API example, the sanitized reason and the relevant partial counters/status.
 Use TestModel when the issue can be reproduced locally. Include real-backend
 evidence separately when the failure depends on that backend.
+
+Before sharing provider logs, check the [privacy guidance for streaming failures](observability.md#3-privacy-before-export).
 
 Do not attach a whole live result, error, `.env`, credential-bearing model or
 unredacted trace payload. Application data can contain secrets even when it is

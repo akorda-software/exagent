@@ -5,6 +5,50 @@ implement `ExAgent.Model`; the Test adapter runs locally. A model being present
 in a catalogue is distinct from its tools, output and streaming profile being
 qualified for ExAgent.
 
+## Choose by task
+
+| Application task | Starting configuration | Evidence and next check |
+|---|---|---|
+| Test a tool, a pause or a restart locally | `ExAgent.new(model: "test")` or a scripted `ExAgent.Models.Test` | Deterministic runtime execution. Use a real endpoint to evaluate prompt quality. |
+| Generate plain text | Resolve the model with credentials as shown below | Test one request against your endpoint. |
+| Stream progress, call tools and return an Ecto struct | Chat tools profile below, `output: YourSchema`, `output_mode: :tool` | Consumer tests exercised streaming, tools and Ecto extraction through OpenRouter. Validate the final result before consuming the struct. |
+| Extract native structured output | Add `output_profile: :chat_json_schema_v1` on the OpenAI Chat adapter and use `output_mode: :native` | The Ecto changeset checks the response locally. Follow the native-output guide for supported combinations. |
+
+### Copy the tested gateway configuration
+
+The October 2026 consumer runs exercised `openai/gpt-6-luna` and
+`deepseek/deepseek-v4.1-flash` via OpenRouter's OpenAI Chat endpoint with
+stock ReqLLM 1.26. The adapter's provider identifies the protocol here.
+The following constructor reproduces the gateway, reasoning setting and
+profiles. The consumer used a 512-token output budget.
+
+```elixir
+model = ExAgent.Models.ReqLLM.new(
+  model: %{
+    provider: :openai, id: "openai/gpt-6-luna",
+    capabilities: %{
+      tools: %{enabled: true},
+      reasoning: %{enabled: true, effort: %{supported: true, values: ["none"]},
+        thinking: %{supported: true, disable_supported: true}}
+    },
+    modalities: %{input: [:text, :image], output: [:text]},
+    extra: %{wire: %{protocol: "openai_chat"}}
+  },
+  base_url: "https://openrouter.ai/api/v1",
+  api_key: System.fetch_env!("OPENROUTER_API_KEY"),
+  tool_profile: :chat_tools_v1, output_profile: :chat_json_schema_v1,
+  reasoning_mode: :none, total_timeout: 45_000
+)
+```
+
+For your own Ecto schema and tools, build the agent with
+`ExAgent.new(model: model, tools: tools, output: YourSchema, output_mode: :tool, model_settings: [max_tokens: 512])`.
+Use `ExAgent.run_stream/3` for progress and read the typed output from the
+terminal result. When changing the model, gateway or backend version, open a
+fresh run and verify a tool call, a streamed completion and an extraction
+against that combination. The dated [consumer scenarios](https://github.com/akorda-software/exagent/blob/main/docs/development/real-consumer-e2e.md)
+describe the live observations for their stated versions. ExAgent 3.0 uses ReqLLM 1.31.
+
 ## Resolve a text model
 
 The application supplies credentials. This example resolves configuration;
@@ -71,6 +115,15 @@ These declarations configure admission; they do not prove the endpoint behaves
 correctly. Qualify the exact gateway/model combination you deploy. The
 [supported profiles](support.md) describe the available tool/output combinations.
 Unrepresented reasoning, modality and continuation combinations reject explicitly.
+
+Persisted runs using either Chat tools profile bind the effective base URL,
+including when ReqLLM supplies it from provider configuration or defaults.
+Finish pending runs before changing that URL or upgrading dependencies that
+change the default. See [the migration guide](migration.md#3-configure-the-reqllm-backend-explicitly).
+
+Custom adapters must supply tool call IDs as UTF-8 strings of 1 to 512 bytes,
+distinct within each response. Use `nil` if the adapter has no ID. ExAgent
+generates an ID in that case.
 
 Native output is separate: `output_profile: :chat_json_schema_v1` plus agent
 `output_mode: :native`. See [Tools and output](tools-and-output.md).
@@ -173,6 +226,10 @@ ExAgent.run(agent, [
 ])
 ```
 
+Prompt text and content-part fields, including filenames and URLs, must be
+valid UTF-8. Decode text in its source encoding or wrap binary files in a
+file part using `Base.encode64/1`.
+
 Parts are `text`, `image_url` (`http`, `https` or `data` URL), `image` and
 `file` (base64 data). The list is checked and stored with string keys before
 any request; an invalid part fails with `{:invalid_prompt_part, index}` and an
@@ -205,6 +262,11 @@ up in `result.usage.details` when the provider reports them.
 
 ## Compact long conversations
 
+The default estimate includes message content, advertised tool definitions
+and the JSON Schema supplied in native output mode. The schema stays in
+the request even after older messages have been summarized. If you set
+`:token_counter`, your function supplies the entire estimate.
+
 `ExAgent.Compaction.Capability` with `ExAgent.Compaction.Summary` replaces older
 messages in the request with a summary once the estimated size exceeds a
 threshold; the canonical history is unchanged. Each request is compacted again
@@ -214,27 +276,105 @@ reuse the previous summary instead:
 
 ```elixir
 # In your supervision tree:
-children = [{ExAgent.Compaction.Memo, name: MyApp.CompactionMemo, max_entries: 1024}]
+children =
+  for name <- [MyApp.SpanishSummaryV1, MyApp.EnglishSummaryV1] do
+    Supervisor.child_spec({ExAgent.Compaction.Memo, name: name, max_entries: 1024}, id: name)
+  end
 
 compaction = %ExAgent.Compaction.Capability{
   compactor: ExAgent.Compaction.Summary,
   opts: [
     threshold_tokens: 60_000,
     keep_recent: 8,
-    summarize: &MyApp.Summaries.summarize/1,
-    memo: MyApp.CompactionMemo
+    summarize: &MyApp.Summaries.spanish/1,
+    memo: MyApp.SpanishSummaryV1
   ]
 }
 ```
 
-While the stored summary plus newer messages fits the threshold, the request is
-rebuilt without calling the summarizer, keeping an identical prefix for provider
-caches. Above it, the summarizer receives the previous summary and only the
-newly replaceable messages. Entries are keyed by the conversation's first
-message and are used only when the summarized messages are unchanged; edited or
-different histories summarize again. The memo is a bounded in-memory cache: an
-unavailable memo falls back to an ordinary summary, and losing it only costs one
-extra summarizer call.
+An agent with `:instructions` keeps those instructions and the first user
+prompt in one message. On later turns, a summary of subsequent updates
+appears after that first message. If imported history contains other
+groups with both instructions and conversational content, the summarizer
+only receives eligible messages between the nearest such groups on either
+side of the active prompt. Material outside that interval stays verbatim
+and may keep the request above the token threshold.
+
+Use `keep_recent: {:turns, 1}` when the current prompt and the tool
+results that follow it must reach the model in their original order. The
+compactor can still summarize earlier work. For the two most recent user
+turns, use `{:turns, 2}`. Each request containing a user part starts one
+turn, even when that request has several user parts. A turn window can
+exceed the provider's context limit during a long tool loop. Bound large
+results with `ExAgent.Tool.OutputLimit` where appropriate.
+
+Turn counting uses the incoming request projection. Place compaction before
+`ExAgent.Tool.RepeatGuard` and other capabilities that insert user-level
+messages, or their notes will also count as turns. The built-in skill
+restorer runs after compaction when you use the agent's `:skills` option.
+ExAgent 2.3.0 accepts only an integer for `:keep_recent`; supplying a tuple
+on that release leaves the request projection untouched.
+
+The memo accepts `:name` and `:max_entries` once each. To override a default,
+combine the option lists with `Keyword.merge(defaults, overrides)`. Put
+supervision settings such as `:id` and `:restart` in the second argument to
+`Supervisor.child_spec/2`, as shown above for `:id`.
+
+The memo reuses a summary while the messages it covered are still the earliest
+eligible ones, with the same positions and content. If the summary plus newer
+messages fits the threshold, the next request uses the cached text. If more
+messages become eligible after those already summarized and the projection is
+too large, the summarizer receives the previous summary followed by those messages.
+
+A new user turn can release an earlier prompt whose subsequent tool results
+were already summarized. For an over-threshold history, the summarizer then
+receives all eligible originals in chronological order, even if the previous
+projection would fit. This can increase summarizer calls and input tokens.
+
+The memo key is derived from the first message. If the English agent uses the Spanish memo on the same
+history, it can receive a Spanish summary without calling its own summarizer.
+Pair each policy with its own memo, and use a fresh one when you change the
+instructions, language or model. Each memo has its own entry limit. If the
+store is unavailable, compaction calls the summarizer directly.
+
+With a run deadline, built-in compaction waits at most the remaining time for
+each memo read or write, up to five seconds. If that wait exhausts the
+deadline, the main model request expires. Compaction checks the deadline
+again before starting a summary. A token counter or summarizer already
+running can finish later. A memo write sent before expiry can still populate
+the cache when the memo process becomes available.
+
+A two-argument summarizer receives the old messages and the effective run
+deadline. The latter is an absolute monotonic timestamp in milliseconds on
+the current node. It is `nil` for a run without a deadline and for a direct
+call to `ExAgent.Compaction.Summary.compact/2`. The following callback gives
+the summary model at most two seconds and reserves 100 ms for the main run.
+
+```elixir
+summarize = fn old_messages, deadline ->
+  cutoff = System.monotonic_time(:millisecond) + 2_000
+  cutoff = if deadline, do: min(cutoff, deadline - 100), else: cutoff
+
+  case ExAgent.run(summarizer_agent, summarize_prompt.(old_messages), deadline: cutoff) do
+    {:ok, %{output: text}} -> text
+    {:error, reason} -> {:error, reason}
+  end
+end
+```
+
+Pass this function as `:summarize`. Giving the summary model the full
+deadline can leave no time for the main request. For a client that takes a
+relative timeout, compute `max(cutoff - System.monotonic_time(:millisecond), 0)`
+before dispatch and skip the call when it reaches zero. The nested run has
+its own execution scope, cancellation and usage accounting. ExAgent 2.3.0
+supports only the one-argument callback.
+
+If the summarizer produces empty or whitespace-only text, the model receives
+the incoming request projection for that turn. The memo keeps any earlier
+valid summary. A live memo containing a blank entry recomputes it from the
+original messages eligible for compaction. Return `{:no_change}` to skip
+compaction deliberately. Leading and trailing whitespace in a nonblank
+summary is preserved.
 
 ## Retry and fall back to another model
 
@@ -242,27 +382,124 @@ extra summarizer call.
 the next model:
 
 ```elixir
-primary = ExAgent.Models.ReqLLM.new(primary_options ++ [foreign_history: :portable])
-backup = ExAgent.Models.ReqLLM.new(backup_options ++ [foreign_history: :portable])
+primary = ExAgent.Models.ReqLLM.new(Keyword.put(primary_options, :foreign_history, :portable))
+backup = ExAgent.Models.ReqLLM.new(Keyword.put(backup_options, :foreign_history, :portable))
 
 model = ExAgent.Models.Fallback.new(models: [primary, backup], max_retries: 2)
 agent = ExAgent.new(model: model, tools: tools)
 ```
 
+For an `LLMDB.Model` catalogue entry, first call
+`{:ok, candidate} = ExAgent.Model.resolve(entry, options)` and put
+`candidate` in the list. Fallback checks all candidates, including nested
+groups, before trying the primary. Each custom model must implement
+`request/4`, `model_name/1` and `system/1`. An adapter that only
+serves streaming requests can implement `request/4` to return
+`{:error, {:unsupported, :buffered}}`.
+
+Supply each Fallback option once. To disable retries on the same candidate
+for one agent, pass `Keyword.merge(defaults, max_retries: 0)` to the
+constructor. Appending a second `:max_retries` entry raises `ArgumentError`.
+
 Only failures that returned no output are retried: HTTP 408, 429, 500, 502,
 503, 504 and 529 by default (`:retry_statuses`). A gateway may still bill an
 upstream attempt behind a 502 or 504. Connection failures and total timeouts
 may already have been processed and billed, so they need
-`retry_transport: true`. Backoff is exponential with jitter. Each attempt
-keeps `ModelSettings.timeout` as its receive timeout, and the run `deadline`
-bounds all attempts together. A stream is retried only if it fails before its
-first event.
+`retry_transport: true`. Backoff is exponential with jitter. Each ReqLLM
+attempt uses `ModelSettings.timeout` or inherits the candidate's receive
+timeout. The run `deadline` bounds all attempts together and caps each receive
+timeout at the remaining time. Once the deadline expires, Fallback stops
+checking candidates, including those inside a nested group. A compatibility
+check already in progress can finish. If a previous attempt returned a
+provider error, you receive that error and its reported state. With no
+dispatched error you receive a total timeout. A stream is retried only if it fails before its
+first event. With `retry_transport: true`, that includes a closed connection
+or a timeout waiting for the first event. Once text or another event has
+reached the caller, a later timeout ends that stream.
+
+In streaming mode, the ReqLLM adapter exposes a direct HTTP error's status
+and its `Retry-After` delay when available. A 429 asking for 60 seconds
+exceeds the default `max_backoff_ms` of 8,000. In that case Fallback tries
+the next candidate immediately or returns the error if none remains. If
+the wait fits both the ceiling and the run deadline, the same candidate
+waits for the larger of the provider delay and its local backoff. Custom
+models can supply the same minimum via `RequestError.retry_after_ms`.
+Provider logs and native telemetry use their own privacy settings.
+[ReqLLM logs and native telemetry](observability.md#reqllm-logs-and-native-telemetry)
+
+Even without a provider hint, a local backoff that would use up the deadline
+skips the remaining retries on that candidate. If time remains, Fallback can
+send a billable request to the next configured model. With no backup, the
+caller receives the original error immediately.
+
+With stock ReqLLM 1.31, the buffered OpenAI chat path can return HTTP 429
+without exposing the provider's `Retry-After` header to ExAgent. Fallback's
+local backoff can therefore expire before the provider's requested wait. To
+avoid another attempt on that candidate, set `max_retries: 0`. Fallback can
+still try the next candidate on an eligible error. Choose models with
+independent quotas if you use backups to handle rate limits. To return 429
+directly to your application, remove 429 from `retry_statuses`.
 
 A retried request is still one admitted request: `request_limit` and
 `result.request_count` count model requests, not HTTP attempts. Each retry
-emits `[:exagent, :model, :retry]` telemetry. An explicit `estimate_cost`
-callback receives the `Fallback` model rather than the one that answered;
-price by the response's `model_name` or rely on usage the models report.
+decision emits `[:exagent, :model, :retry]` telemetry. Fallback checks the
+remaining deadline after the retry wait and again after the candidate's
+history validation. The event's `delay` is the scheduled wait in milliseconds.
+Synchronous handlers consume part or all of that wait. If the deadline
+passes during a handler, Fallback returns the last provider error as soon
+as the handler finishes. A deadline that expires before the first dispatch
+produces a request error with reason `{:timeout, :total}`.
+
+If a dispatched candidate fails without reporting usage, a later success
+leaves `result.usage_status` as `:partial` and the full cost unknown. This
+includes successes that follow a 429 or 503. Strict token and cost limits
+can stop the run before tools execute. A candidate skipped by preflight
+adds no unknown usage.
+
+If a later attempt fails with a partial response, its token counts and any
+reported cost subtotal are still available in `RequestError.partial_response.usage`.
+An earlier attempt with unreported usage makes the group's total cost unknown.
+An estimator that prices the sample receives that partial coverage too.
+
+When one Fallback is a candidate of another, each outer retry restarts the
+inner Fallback at its first eligible candidate. Each candidate in that inner
+list can receive up to `(outer.max_retries + 1) × (inner.max_retries + 1)`
+attempts per admitted request. Set `max_retries: 0` on the outer Fallback
+to try each group once and let the inner policies handle retries.
+A terminal preflight error in an inner group stops the entire request. This
+holds even when the error carries a status such as 503.
+
+When a candidate reports updated state in `RequestError.model`, later attempts
+use that state. After any retry delay, Fallback checks the updated state's
+optional continuation preflight before sending the history again. A mismatch
+skips the remaining retries on this candidate. If no compatible backup is
+left, the caller receives the earlier provider error and its retry hint.
+A terminal preflight error stops the request. An error returned by Fallback
+may carry the updated group in that field, so a Server can keep its backups
+for the next turn.
+
+For a buffered success, a candidate must return a `Message.Response` and a
+model struct. A malformed return ends the request with
+`{:invalid_model_result, result}` before ExAgent uses the response or state.
+Retry policies apply to eligible provider errors.
+
+During a run, a two-argument `estimate_cost` callback receives the
+`Fallback` struct and token usage. Neither identifies the candidate that
+answered. For a conservative flat-rate estimate, take the highest input
+rate and the highest output rate separately across all candidates. For
+example, with illustrative rates in cents per 1,000 tokens:
+
+```elixir
+# Primary charges 1 for input and 5 for output. Backup charges 4 and 2.
+estimate = ExAgent.CostGuard.estimator(%{
+  input_per_1k_cents: max(1, 4),
+  output_per_1k_cents: max(5, 2)
+})
+ExAgent.run(agent, "Hello!", estimate_cost: estimate)
+```
+
+For reconciliation after the run, each response's `model_name` identifies
+the answering model when the adapter supplies it.
 
 Switching models mid-conversation sends one model's responses to another.
 `Models.ReqLLM` rejects that by default. With `foreign_history: :portable` it
@@ -273,9 +510,18 @@ rejecting it. Tool calls keep ExAgent's argument codec, so tool history stays
 exact. A conversation that only uses one model and route is sent exactly as
 before. Fallback skips a candidate whose optional preflight reports a history
 target mismatch, without IO or retry telemetry. A persisted backup conversation
-can therefore continue with that compatible model. If all candidates mismatch,
-the request fails; malformed history and other configuration errors remain
-terminal.
+can therefore continue with that compatible model. Any other preflight error
+ends the request before dispatch. If all remaining candidates are skipped after
+a dispatched request fails, Fallback returns the last provider error with its
+status and retry delay. If every candidate reports a mismatch before dispatch,
+Fallback returns the first mismatch.
+
+For persisted continuations, each candidate must implement
+`c:ExAgent.Model.validate_resume/4`, including candidates in nested fallbacks.
+Fallback checks that the callbacks exist before opening or claiming the record.
+It runs validation in candidate order and stops at the first acceptance or
+terminal error. Unused backups are checked for callback presence only. Ordinary
+fallbacks can still use adapters without this callback.
 
 ## Bound requests and tool calls
 
@@ -289,16 +535,110 @@ result.request_count
 # => 1
 ```
 
-Request and tool counters are host observations. Limits apply before admission
-of the next operation. Scoped child runs inherit ancestor authority and budgets;
+Set `:usage_limits` on the agent supplied to `run/3` or `resume/3`.
+A non-nil `:usage_limits` in the call options returns a `RunError` before
+the first model request. For a budget specific to one invocation, pass an
+agent configured with that budget and any limits the host still requires.
+
+Request and tool counters are host observations. ExAgent checks the whole
+tool-call batch before execution. If the model requests two tools and only
+one call remains, both returns in the partial history have status
+`:not_executed` and neither tool runs. Scoped child runs inherit ancestor authority and budgets;
 a child cannot enlarge the parent's allowance. Parent usage is inclusive of its
 children, so adding every span's totals would count delegated work twice.
+In ordinary runs, ExAgent checks the reserved batch against the latest accounted
+usage after resolving permissions for each tool. A call blocked by this check
+is `:not_executed` and still counts toward the reservation. Tools already
+dispatched can finish. With strict accounting, another request in flight can
+leave required usage or cost temporarily unavailable and block a waiting tool.
 
-For token/cost dimensions, read `ExAgent.UsageLimits`
-and `ExAgent.CostGuard`. Strict metric accounting
-requires a finite request limit. Provider-reported or normalized tokens and
-estimated cost have quality/status fields. Unknown usage or cost is not zero,
-and an estimated threshold is not a guaranteed invoice ceiling.
+ExAgent also rechecks shared token and cost limits after model request
+admission, just before dispatch. A request blocked at this check still counts
+toward `request_limit` and contributes partial coverage. The check uses the
+usage recorded at that instant. Another model request can report usage between
+the check and the send. A durable intent already acknowledged by the store
+can remain without an outcome and require recovery, as when a deadline expires
+after the acknowledgement.
+
+Advisor uses the shared scope in ordinary runs. A durable Advisor consultation
+would run separately, so it returns an unavailable note before model IO if
+any ancestor has a model request, token, cost or model concurrency limit.
+Use a continuation-aware delegation for a consultation that must share those
+budgets. An allowed separate consultation inherits the scope's deadline.
+
+With token or cost thresholds, `accounting: :estimated` requires a finite
+`request_limit` in the same scope or an ancestor. It can use a qualified
+upstream cost estimate when you omit `estimate_cost`. If a model reports a
+partial price, its known subtotal in cents counts toward the threshold.
+Read it from `result.usage.accounting["cost"]["subtotal_cents"]`; the full
+`result.cost_cents` stays `nil` while any price is missing. An explicit
+estimator can also price partial usage when both token subtotals are
+available. Its estimate goes into the same subtotal. When the token counts
+are complete but a rate is missing, return `{:partial, cents}` for the
+portion you can price. For example, at 1,000 cents per thousand input tokens,
+eight input tokens cost eight cents. With two output tokens at an unknown
+rate, `CostGuard.estimator/1` returns `{:partial, 8.0}`. An estimated cap
+of eight cents stops the run before tools. A strict cost cap rejects the
+incomplete price with `:cost_unknown`.
+
+When loading a flat tariff from configuration, pass the two supported atom
+keys, `:input_per_1k_cents` and `:output_per_1k_cents`, in cents per thousand
+tokens. Either key can be omitted. If you read a larger catalog row, select
+the rate fields and convert their units. For a JSON row, map the supported
+string keys explicitly. An unrecognized key in the tariff raises
+`ArgumentError` when you build the estimator.
+
+If your host makes its own pre-request check, pass the quote for all usage
+so far to `UsageLimits.check_before_request(limits, usage, admitted, quote)`.
+With those eight cents of known charges, `{:partial, 8.0}` is below an
+estimated cap of nine. An exhausted request limit still blocks the next
+request. A numeric quote represents the full accumulated price. The flat
+estimator tags its quote as partial when either token count is marked partial.
+Pass the whole `result.usage` value when recalculating so it can read those
+markers. A count marked unavailable yields `:unknown` even if the history
+retains a number. This includes histories saved before accounting metadata was
+recorded. A host with independently verified totals can supply a fresh
+`ExAgent.Message.Usage` with those counts. The helper only checks the supplied
+snapshot. A run reserves requests through its execution scope.
+
+When a model returns usage imported from a history that predates accounting
+metadata, the run retains those token counts in its aggregate. For example,
+8 reported input tokens followed by 400 with unknown coverage produce 408
+with partial coverage. An estimated input limit of 50 can therefore stop
+the next tool or request. A strict input limit requires reported coverage.
+For a measured subtotal, sum the original per-response counts for that
+dimension with `"available"` or `"partial"` coverage. A previously aggregated
+number alone cannot tell you how many tokens came from the old history.
+
+Composition and Flow check the recorded subtotal before preparing successors,
+including a Composition input mapper. Admission and dispatch can still stop a
+request if another operation reports usage after preparation.
+
+When a model stream fails without another usage report, the budget keeps
+the last metered subtotal with partial coverage. Usage supplied explicitly
+in `RequestError.partial_response` is still recorded.
+
+Within one model request, successive stream usage reports are cumulative.
+For example, suppose a report supplies eight input tokens and two output
+tokens. If the next report supplies only an output count of 40, the estimator
+receives eight input tokens with partial coverage and the updated 40 output
+tokens. At one cent per token the subtotal is 48 cents. An estimated cap of
+20 cents stops the tool before execution. A report that supplies zero for
+a direction replaces its previous count. A report without either count
+preserves the previous host estimate.
+
+An independent `ExAgent.run/3` inside a tool has its own request counter and
+budget. To count a helper's requests and cost toward the parent's limits, use
+`Coordination.delegation_tool/2` or pass the current context to `ExAgent.run_child/4`.
+See [Coordination](coordination.md).
+
+The default
+`accounting: :strict` can run without a request limit when the model reports
+sufficient usage. A strict monetary budget also requires an explicit cost
+estimator. Consult the quality and status fields before interpreting a
+subtotal. In-flight requests can exceed a threshold, and the provider's
+invoice can differ from the estimate. See `ExAgent.UsageLimits` and
+`ExAgent.CostGuard`.
 
 ## Finish at the step limit
 
@@ -314,20 +654,26 @@ model gets `tool_choice: none`, or the output tool for structured output), and
 that request alone ends with a user instruction saying the limit was reached.
 The instruction is not added to the conversation history. If the model still
 calls a function tool, the call is not executed (it gets a `not_executed`
-return) and the run fails with `:max_steps_exceeded`. The run never makes more
-than `max_steps` model requests.
+return) and the run fails with `:max_steps_exceeded`. Each agent's `max_steps`
+limits its own loop. The root [`request_limit`](#bound-requests-and-tool-calls)
+caps admitted model requests across the parent and its scoped children, and
+each admission can include several provider attempts with
+[fallback and retries](#retry-and-fall-back-to-another-model).
 
 ## Separate the timeout boundaries
 
 | Boundary | Meaning |
 |---|---|
 | `ModelSettings.timeout` | Receive inactivity timeout; takes precedence over the model's receive setting. |
-| ReqLLM `total_timeout` | Positive millisecond bound on one buffered model operation. |
+| ReqLLM `total_timeout` | Positive millisecond bound on one model operation, buffered or streaming. |
 | Run `deadline` | Absolute monotonic milliseconds, inherited and narrowed by child scope. |
 | Continuation lease and active-time budget | Bounds one owned continuation attempt; not permission to retry an uncertain effect. |
 
-Stopping an owned task closes framework resources. It cannot roll back external
-IO or guarantee cancellation of arbitrary application callbacks. Host retention
+ReqLLM stops in-flight IO at the earlier run or operation deadline, even while
+the provider is sending data. Receive timeout still measures inactivity. When
+the run deadline expires during the request, the run reports `:deadline_exceeded`.
+Cleanup can take additional time, and application hooks and callbacks can keep
+running. Stopping owned work cannot roll back external IO. Host retention
 limits apply after stock decoding; no upstream hard RAM bound before decoding is
 promised. [Migration](migration.md) documents option precedence and failure shapes.
 

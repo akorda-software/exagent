@@ -1,12 +1,45 @@
+Code.require_file("../../examples/continuation_integrations/job_dispatch.ex", __DIR__)
+
 defmodule ExAgent.ContinuationRuntimeTest do
   use ExUnit.Case, async: false
-  alias ExAgent.{Continuation, Permissions, Store, Tool}
+  alias ExAgent.{Continuation, Jobs, Permissions, Store, Tool}
+  alias ExAgent.Coordination.Composition
   alias ExAgent.Message.{Part, Response}
 
   defmodule EffectiveArgs do
     use ExAgent.Capability
-    defstruct [:args]
-    def before_tool_execute(%{args: args}, _, call), do: %{call | args: args}
+    defstruct [:args, :call_id]
+
+    def before_tool_execute(%{args: args, call_id: id}, _, call)
+        when is_nil(id) or id == call.tool_call_id,
+        do: %{call | args: args}
+
+    def before_tool_execute(_, _, call), do: call
+  end
+
+  defmodule BeforeToolFailure do
+    use ExAgent.Capability
+    defstruct [:mode]
+
+    def before_tool_execute(%{mode: :raise}, ctx, _call),
+      do: raise(ArgumentError, ctx.deps.private)
+
+    def before_tool_execute(%{mode: :change_identity}, _ctx, call),
+      do: %{call | tool_name: "other"}
+  end
+
+  defmodule InvalidResponseText do
+    use ExAgent.Capability
+    defstruct []
+
+    def after_model_request(_, run) do
+      messages =
+        update_in(run.messages, [Access.at(-1), Access.key(:parts)], fn parts ->
+          [%Part.Text{content: <<"bad hook text", 255>>} | parts]
+        end)
+
+      %{run | messages: messages}
+    end
   end
 
   defmodule AfterTool do
@@ -33,6 +66,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
         :identity ->
           {:ok, part}
+
+        {:set_omission, marker} ->
+          {:ok, %{part | payload_omitted: marker}}
       end
     end
 
@@ -124,6 +160,20 @@ defmodule ExAgent.ContinuationRuntimeTest do
           {:ok, _} = Store.ETS.transition(table, key, revision, command)
           {:error, :ack_lost}
 
+        :read_after_cancel ->
+          {:ok, committed} = Store.ETS.transition(table, key, revision, command)
+
+          cancel = %{
+            "record_id" => command["record_id"],
+            "operation" => "cancel",
+            "operation_id" => "operator-stop",
+            "actor_id" => "operator",
+            "payload" => %{}
+          }
+
+          {:ok, later} = Store.ETS.transition(table, key, committed.record["revision"], cancel)
+          {:ok, %{committed | record: later.record}}
+
         :ok ->
           Store.ETS.transition(table, key, revision, command)
       end
@@ -133,6 +183,509 @@ defmodule ExAgent.ContinuationRuntimeTest do
   setup do
     start_supervised!({Store.ETS, table: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "runtime")}
+  end
+
+  test "invalid static tool definitions leave a durable conversation intact", %{store: store} do
+    owner = self()
+    agent = agent(owner)
+    [tool] = agent.tools
+
+    model = %ExAgent.Models.Test{
+      script: [
+        fn _, _ ->
+          send(owner, :model_first)
+          "done"
+        end
+      ]
+    }
+
+    agent = %{agent | model: model}
+
+    for {id, tools, existing?} <- [
+          {"invalid-schema", [%{tool | parameters_json_schema: %{"type" => "invalid"}}], false},
+          {"duplicate-name", [tool, tool], true}
+        ] do
+      opts = [continuation: %{config(store) | id: id}]
+
+      if existing? do
+        assert {:ok, %{status: :succeeded}} = ExAgent.run(agent, "initial", opts)
+        assert_received :model_first
+      end
+
+      before = Continuation.get(store, id)
+
+      if existing?,
+        do: assert({:ok, %{status: :completed}} = before),
+        else: assert(before == {:error, :not_found})
+
+      assert {:error,
+              %ExAgent.RunError{reason: reason, partial: %{request_count: 0, run_step: 0}}} =
+               ExAgent.run(%{agent | tools: tools}, "invalid definition", opts)
+
+      case id do
+        "invalid-schema" -> assert {:invalid_tool_schema, [_ | _]} = reason
+        "duplicate-name" -> assert reason == {:duplicate_tool_name, "effect"}
+      end
+
+      assert Continuation.get(store, id) == before
+      refute_received :model_first
+      refute_received :effect
+
+      assert {:ok, %{status: :succeeded, output: "done"}} = ExAgent.run(agent, "corrected", opts)
+      assert_received :model_first
+      refute_received :model_first
+    end
+  end
+
+  test "invalid UTF-8 in the prompt returns a run error before creating a continuation", %{
+    store: store
+  } do
+    config = config(store)
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: :invalid_prompt,
+              partial: %{request_count: 0, tool_calls: 0, messages: []}
+            }} =
+             ExAgent.run(agent(self()), <<"note ", 255>>, continuation: config)
+
+    assert {:error, :not_found} = Continuation.get(store, config.id)
+    refute_received :model_first
+    refute_received :effect
+  end
+
+  test "an invalid tool call ID never reaches the continuation writer as model output", %{
+    store: store
+  } do
+    owner = self()
+    call = %Part.ToolCall{tool_name: "write", tool_call_id: <<"bad-", 255>>, args: %{}}
+    model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}
+
+    tool =
+      Tool.new(
+        name: "write",
+        call: fn _, _ ->
+          send(owner, :effect)
+          "saved"
+        end
+      )
+
+    config = config(store)
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: :invalid_tool_call_id,
+              partial: %{request_count: 1, tool_calls: 0}
+            }} = ExAgent.run(ExAgent.new(model: model, tools: [tool]), "go", continuation: config)
+
+    assert {:ok, %{record: record}} = Continuation.get(store, config.id)
+    assert [%{"intent" => %{"kind" => "model"}}] = Map.values(record["execution"]["effects"])
+    refute_received :effect
+  end
+
+  test "nonportable durable model responses fail before tools run", %{store: store} do
+    owner = self()
+    call = %Part.ToolCall{tool_name: "write", tool_call_id: "write-1", args: %{}}
+
+    tool =
+      Tool.new(
+        name: "write",
+        call: fn _, _ ->
+          send(owner, :effect)
+          "saved"
+        end
+      )
+
+    for {id, parts, caps} <- [
+          {"text", [%Part.Text{content: <<"bad text", 255>>}, call], []},
+          {"metadata", [%Part.Text{content: "ok", metadata: %{"pid" => owner}}, call], []},
+          {"hook", [%Part.Text{content: "ok"}, call], [%InvalidResponseText{}]},
+          {"duplicate-keys", [%{call | args: %{"value" => 1, :value => 2}}], []},
+          {"atom-value", [%{call | args: %{"value" => :private}}], []}
+        ] do
+      config = %{config(store) | id: id}
+
+      response =
+        ExAgent.Message.new_response(parts,
+          usage: %ExAgent.Message.Usage{input_tokens: 2, output_tokens: 3}
+        )
+
+      model = %ExAgent.Models.Test{script: [response, "done"]}
+      agent = ExAgent.new(model: model, tools: [tool], capabilities: caps)
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: :invalid_checkpoint_response,
+                partial: partial
+              }} = ExAgent.run(agent, "go", continuation: config)
+
+      assert partial.request_count == 1
+      assert partial.tool_calls == 0
+      assert %{input_tokens: 2, output_tokens: 3} = partial.usage
+      assert [%ExAgent.Message.Request{}] = partial.messages
+
+      assert %Response{parts: [], payload_omitted: %{"boundary" => "checkpoint"}} =
+               partial.pending_response
+
+      assert {:ok, %{status: :executing, record: record}} = Continuation.get(store, id)
+
+      assert [%{"intent" => %{"kind" => "model"}, "outcome" => nil}] =
+               Map.values(record["execution"]["effects"])
+
+      refute_received :effect
+    end
+
+    model = %ExAgent.Models.Test{
+      script: [ExAgent.Message.new_response([%Part.Text{content: "注文"}, call]), "done"]
+    }
+
+    config = %{config(store) | id: "portable"}
+
+    assert {:ok, %{output: "done", request_count: 2, tool_calls: 1}} =
+             ExAgent.run(ExAgent.new(model: model, tools: [tool]), "go", continuation: config)
+
+    assert {:ok, %{status: :completed}} = Continuation.get(store, config.id)
+    assert_received :effect
+    refute_received :effect
+  end
+
+  test "portable malformed argument text can still be retried in a continuation", %{store: store} do
+    owner = self()
+    call = %Part.ToolCall{tool_name: "write", tool_call_id: "write-1", args: %{}}
+
+    tool =
+      Tool.new(
+        name: "write",
+        call: fn _, _ ->
+          send(owner, :effect)
+          "saved"
+        end
+      )
+
+    model =
+      %ExAgent.Models.Test{
+        script: [
+          {:tool_calls, [%{call | args: "{"}]},
+          {:tool_calls, [call]},
+          "done"
+        ]
+      }
+
+    config = config(store)
+
+    assert {:ok, %{output: "done", request_count: 3, messages: messages}} =
+             ExAgent.run(ExAgent.new(model: model, tools: [tool]), "go", continuation: config)
+
+    assert [%Part.ToolReturn{tool_call_id: "write-1", status: :validation_error}] =
+             for(
+               %ExAgent.Message.Request{parts: parts} <- messages,
+               %Part.ToolReturn{status: :validation_error} = part <- parts,
+               do: part
+             )
+
+    assert {:ok, %{status: :completed}} = Continuation.get(store, config.id)
+    assert_received :effect
+    refute_received :effect
+  end
+
+  test "duplicate JSON keys trigger correction before requesting approval", %{store: store} do
+    owner = self()
+    agent = agent(owner)
+
+    call = %Part.ToolCall{
+      tool_name: "effect",
+      tool_call_id: "call",
+      args: ~S({"value":1,"\u0076alue":2})
+    }
+
+    model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "done"]}
+    cfg = config(store)
+
+    assert {:ok, %{status: :succeeded, request_count: 2, messages: messages}} =
+             ExAgent.run(%{agent | model: model}, "go",
+               continuation: cfg,
+               permissions: Permissions.new!(default: :ask)
+             )
+
+    assert [%Part.ToolReturn{status: :validation_error, content: content}] =
+             for(%Part.ToolReturn{} = part <- ExAgent.Message.parts(messages), do: part)
+
+    assert content =~ ~s("keyword":"uniqueKeys")
+    assert {:ok, %{status: :completed}} = Continuation.get(store, cfg.id)
+    assert {:ok, []} = Continuation.pending_approvals(store, cfg.id)
+    refute_received :effect
+  end
+
+  test "a misplaced usage limit rejects a run before model, tool or record creation", %{
+    store: store
+  } do
+    agent = agent(self())
+    limits = %ExAgent.UsageLimits{request_limit: 0}
+
+    for opts <- [[], [continuation: config(store)]] do
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:unsupported, {:run_option, :usage_limits}},
+                partial: %{request_count: 0}
+              }} = ExAgent.run(agent, "synthetic", Keyword.put(opts, :usage_limits, limits))
+
+      assert {:error, :not_found} = Continuation.get(store, "conversation")
+      refute_received :model_first
+      refute_received :effect
+    end
+  end
+
+  test "a misplaced resume limit leaves the approved record ready", %{store: store} do
+    agent = agent(self())
+    opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
+
+    assert {:ok, %{status: :paused, continuation: reference}} =
+             ExAgent.run(agent, "synthetic", Keyword.put(opts, :usage_limits, nil))
+
+    assert_received :model_first
+    assert {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    reference = approve(store, pending, reference)
+    assert {:ok, ready} = Store.load_record(store, :agent, "conversation")
+
+    assert {:error, %ExAgent.RunError{reason: {:unsupported, {:run_option, :usage_limits}}}} =
+             ExAgent.resume(
+               agent,
+               reference,
+               Keyword.put(opts, :usage_limits, %ExAgent.UsageLimits{tool_calls_limit: 0})
+             )
+
+    assert {:ok, ^ready} = Store.load_record(store, :agent, "conversation")
+    refute_received :model_second
+    refute_received :effect
+
+    assert {:ok, %{status: :succeeded}} = ExAgent.resume(agent, reference, opts)
+    assert_received :effect
+    refute_received :effect
+  end
+
+  test "queue redelivery sends an expired claim to host recovery without new work", %{
+    store: store
+  } do
+    owner = self()
+    agent = agent(owner)
+    [tool] = agent.tools
+
+    declined = fn _, _ ->
+      send(owner, :effect)
+      {:error, "declined"}
+    end
+
+    agent = %{agent | tools: [%{tool | call: declined}]}
+    cfg = %{config(store) | lease_ms: 600}
+    dispatch = fn -> ExAgent.Examples.ContinuationJob.dispatch(agent, "submit", cfg) end
+
+    assert {:error, %{reason: {:tool_execution_failed, "effect", "declined"}}} = dispatch.()
+    assert_received :model_first
+    assert_received :effect
+    assert {:ok, %{status: :claimed, record: record}} = Continuation.get(store, cfg.id)
+    assert {:error, :attempt_in_progress} = dispatch.()
+    wait_until(record["execution"]["lease_until"])
+    assert {:error, :host_recovery_required} = dispatch.()
+    assert {:ok, %{status: :claimed, record: ^record}} = Continuation.get(store, cfg.id)
+    refute_received :model_first
+    refute_received :model_second
+    refute_received :effect
+  end
+
+  test "a durable tool can request corrected input with non-UTF-8 feedback", %{store: store} do
+    owner = self()
+
+    lookup =
+      Tool.new(
+        name: "lookup",
+        call: fn
+          _, %{"code" => "old"} ->
+            {:retry, <<"choose ", 255, " B">>}
+
+          _, %{"code" => "B"} ->
+            send(owner, :lookup_completed)
+            "found"
+        end
+      )
+
+    call = fn code ->
+      {:tool_calls,
+       [%Part.ToolCall{tool_name: "lookup", tool_call_id: code, args: %{"code" => code}}]}
+    end
+
+    correct = fn messages, _ ->
+      [%Part.ToolReturn{status: :validation_error, content: "choose ? B"}] =
+        for %Part.ToolReturn{} = part <- ExAgent.Message.parts(messages), do: part
+
+      call.("B")
+    end
+
+    agent =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{script: [call.("old"), correct, "done"]},
+        tools: [lookup]
+      )
+
+    assert {:ok, %{output: "done", request_count: 3}} =
+             ExAgent.run(agent, "go", continuation: config(store))
+
+    assert {:ok, %{status: :completed}} = Continuation.get(store, "conversation")
+    assert_received :lookup_completed
+    refute_received :lookup_completed
+  end
+
+  test "invalid durable deadlines fail before creating a record or calling the model", %{
+    store: store
+  } do
+    agent = agent(self())
+
+    for {opts, reason} <- invalid_deadlines(config(store)) do
+      assert {:error, %ExAgent.RunError{reason: ^reason, partial: %{request_count: 0}}} =
+               ExAgent.run(agent, "synthetic", opts)
+
+      assert {:error, :not_found} = Continuation.get(store, "conversation")
+      refute_received :model_first
+      refute_received :effect
+    end
+  end
+
+  test "invalid deadlines leave an approved continuation ready for a valid resume", %{
+    store: store
+  } do
+    agent = agent(self())
+    config = config(store)
+    opts = [continuation: config, permissions: Permissions.new!(default: :ask)]
+
+    assert {:ok, %{status: :paused, continuation: reference}} =
+             ExAgent.run(agent, "synthetic", opts)
+
+    assert_receive :model_first
+    assert {:ok, %{record: pending}} = Continuation.get(store, "conversation")
+    reference = approve(store, pending, reference)
+    assert {:ok, ready} = Store.load_record(store, :agent, "conversation")
+
+    for {invalid, reason} <- invalid_deadlines(config) do
+      assert {:error, %ExAgent.RunError{reason: ^reason}} =
+               ExAgent.resume(agent, reference, Keyword.merge(opts, invalid))
+
+      assert {:ok, ^ready} = Store.load_record(store, :agent, "conversation")
+      refute_received :model_second
+      refute_received :effect
+    end
+
+    assert {:ok, %{status: :succeeded}} = ExAgent.resume(agent, reference, opts)
+    assert_received :effect
+    refute_received :effect
+  end
+
+  test "invalid run options are rejected before execution or resumption", %{store: store} do
+    agent = agent(self())
+    opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
+
+    assert {:ok, %{status: :paused, continuation: reference}} =
+             ExAgent.run(agent, "prepare", opts)
+
+    assert_received :model_first
+    assert {:ok, %{record: pending}} = Continuation.get(store, reference.id)
+    reference = approve(store, pending, reference)
+    assert {:ok, %{status: :approved, record: ready}} = Continuation.get(store, reference.id)
+
+    allow = Permissions.new!(default: :allow)
+    deny = Permissions.new!(default: :deny)
+    config = Keyword.take(opts, [:continuation])
+
+    cases = [
+      {[{"deadline", "private value"}], "run options must be a keyword list"},
+      {[permission: deny], "unknown or duplicate run options: [:permission]"},
+      {[permissions: allow, permissions: deny],
+       "unknown or duplicate run options: [:permissions]"},
+      {[continuation_record: ready], "unknown or duplicate run options: [:continuation_record]"}
+    ]
+
+    for {invalid, message} <- cases,
+        invoke <- [
+          fn -> ExAgent.run(agent, "go", invalid) end,
+          fn -> ExAgent.run_stream(agent, "go", invalid) end,
+          fn -> ExAgent.resume(agent, reference, invalid ++ config) end,
+          fn -> ExAgent.resume_stream(agent, reference, invalid ++ config) end
+        ] do
+      assert_raise ArgumentError, message, invoke
+      assert {:ok, %{status: :approved, record: ^ready}} = Continuation.get(store, reference.id)
+      refute_received :model_first
+      refute_received :model_second
+      refute_received :effect
+    end
+
+    assert {:ok, %{status: :succeeded}} = ExAgent.resume(agent, reference, opts)
+    assert_received :model_second
+    assert_received :effect
+    refute_received :effect
+  end
+
+  defp invalid_deadlines(config) do
+    [
+      {[continuation: config, deadline: "10"], :invalid_execution_scope_options},
+      {[
+         continuation: %{config | deadline_at: "bad"},
+         deadline: System.monotonic_time(:millisecond) + 60_000
+       ], :invalid_continuation_configuration}
+    ]
+  end
+
+  test "resuming preserves scalar JSON results without rerunning the lookup",
+       %{store: store} do
+    owner = self()
+
+    call = fn name ->
+      {:tool_calls, [%Part.ToolCall{tool_name: name, tool_call_id: name, args: %{}}]}
+    end
+
+    for {id, value, expected} <- [
+          {"null-result", nil, nil},
+          {"string-result", "nil", "nil"},
+          {"atom-result", :settled, "settled"}
+        ] do
+      config = %{config(store) | id: id}
+      opts = [continuation: config, permissions: Permissions.new!(rules: [{"confirm", :ask}])]
+
+      lookup =
+        Tool.new(
+          name: "lookup",
+          call: fn _, _ ->
+            send(owner, {:lookup, id})
+            {:ok, value}
+          end
+        )
+
+      confirm = Tool.new(name: "confirm", call: fn _, _ -> "confirmed" end)
+
+      finish = fn messages, _ ->
+        [result] =
+          for m <- messages, %Part.ToolReturn{tool_name: "lookup", content: v} <- m.parts, do: v
+
+        Jason.encode!(result)
+      end
+
+      agent =
+        ExAgent.new(
+          model: %ExAgent.Models.Test{script: [call.("lookup"), call.("confirm"), finish]},
+          tools: [lookup, confirm]
+        )
+
+      assert {:ok, %{status: :paused}} = ExAgent.run(agent, "look up", opts)
+      assert_received {:lookup, ^id}
+      assert {:ok, [approval]} = Continuation.pending_approvals(store, id)
+
+      assert {:ok, %{continuation: ref}} =
+               Continuation.decide(store, approval, :approve,
+                 actor: :host,
+                 authorize: fn :host, :approve, _ -> {:ok, "human"} end
+               )
+
+      assert {:ok, %{status: :succeeded, output: output}} = ExAgent.resume(agent, ref, opts)
+      assert Jason.decode!(output) === expected
+      refute_received {:lookup, ^id}
+    end
   end
 
   test "root pause releases its processes and resume restores model cursor and exact accounting",
@@ -169,6 +722,77 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_receive :model_first
     refute_receive :effect
     assert {:ok, %{status: :completed}} = Continuation.get(store, "conversation")
+  end
+
+  test "an unscored eval identifies the attempt that paused for approval", %{store: store} do
+    alias ExAgent.Eval
+    agent = agent(self())
+    ordinary = ExAgent.new(model: %ExAgent.Models.Test{label: "done"})
+
+    target = fn
+      "review", opts -> ExAgent.run(agent, "review", opts)
+      "finish", opts -> ExAgent.run(ordinary, "finish", opts)
+    end
+
+    opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
+    cases = [Eval.Case.new("approval", "review", run_opts: opts), Eval.Case.new("text", "finish")]
+    report = Eval.run(target, cases)
+
+    assert report.summary.pass_rate == 1.0
+    assert report.summary.paused_runs == 1
+    assert Enum.map(report.results, & &1.run_status) == [:paused, :succeeded]
+    assert Eval.Report.format(report) =~ "approval #1"
+    [paused, finished] = report.results
+    assert paused.continuation_id == "conversation"
+    assert finished.continuation_id == nil
+    assert {:ok, [_approval]} = Continuation.pending_approvals(store, paused.continuation_id)
+    refute_received :effect
+  end
+
+  test "a background agent awaiting approval leaves a pending continuation and reports no final output",
+       %{store: store} do
+    owner = self()
+    agent = agent(owner)
+    jobs = start_supervised!(Jobs)
+    opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
+
+    child =
+      Jobs.agent_tool(
+        jobs: jobs,
+        name: "background_agent",
+        description: "Run the child",
+        agent: agent,
+        run_opts: opts,
+        notify: fn job, _ctx -> send(owner, {:finished, job}) end
+      )
+
+    %{"job_id" => id} = child.call.(%ExAgent.RunContext{}, %{"prompt" => "review"})
+
+    assert_receive {:finished,
+                    %Jobs.Job{id: ^id, status: :failed, result: nil, error: error} = job},
+                   2_000
+
+    assert error =~ "paused for approval"
+    assert Jobs.notification(job) =~ error
+    assert {:ok, ^job} = Jobs.wait(jobs, id, 0)
+    [status_tool | _] = Jobs.tools(jobs)
+    assert %{"status" => "failed", "error" => ^error} = status_tool.call.(%{"job_id" => id})
+    assert {:ok, %{status: :pending}} = Continuation.get(store, "conversation")
+    assert_received :model_first
+    refute_received :effect
+
+    assert {:ok, [request]} = Continuation.pending_approvals(store, "conversation")
+
+    assert {:ok, %{continuation: reference}} =
+             Continuation.decide(store, request, :approve,
+               actor: :trusted,
+               authorize: fn :trusted, :approve, _ -> {:ok, "human"} end
+             )
+
+    assert {:ok, %{status: :succeeded, output: "done"}} = ExAgent.resume(agent, reference, opts)
+    assert_received :effect
+    refute_received :effect
+    assert {:ok, ^job} = Jobs.status(jobs, id)
   end
 
   test "accepted root1 bytes resume without replay and the next checkpoint writes scope2", %{
@@ -300,6 +924,14 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert [{:result, %{status: :paused} = paused}] = Enum.to_list(stream)
     {:ok, %{record: r}} = Continuation.get(store, "conversation")
     reference = approve(store, r, paused.continuation)
+    assert {:ok, approved} = Continuation.get(store, "conversation")
+
+    for unusable <- [nil, paused.continuation] do
+      assert [{:error, %ExAgent.RunError{reason: :continuation_conflict}}] =
+               Enum.to_list(ExAgent.resume_stream(agent, unusable, opts))
+    end
+
+    assert {:ok, ^approved} = Continuation.get(store, "conversation")
     next = ExAgent.resume_stream(agent, reference, opts)
     refute_receive :effect
     events = Enum.to_list(next)
@@ -309,6 +941,29 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     assert_receive :effect
     refute_receive :effect
+  end
+
+  test "a missing or incomplete resume reference cannot start a run", %{store: store} do
+    agent = agent(self())
+    opts = [continuation: config(store)]
+
+    for {reference, options, reason} <- [
+          {nil, [], :invalid_continuation_configuration},
+          {nil, opts, :continuation_conflict},
+          {"conversation", opts, :continuation_conflict},
+          {%{id: "conversation", revision: 1}, opts, :continuation_conflict},
+          {%{id: "conversation", record_id: "record"}, opts, :continuation_conflict}
+        ] do
+      assert [{:error, %ExAgent.RunError{reason: ^reason, partial: %{request_count: 0}}}] =
+               Enum.to_list(ExAgent.resume_stream(agent, reference, options))
+
+      assert {:error, %ExAgent.RunError{reason: ^reason, partial: %{request_count: 0}}} =
+               ExAgent.resume(agent, reference, options)
+    end
+
+    refute_received :model_first
+    refute_received :effect
+    assert {:error, :not_found} = Continuation.get(store, "conversation")
   end
 
   test "two resumers cross a restore barrier but only one dispatches", %{store: store} do
@@ -532,6 +1187,598 @@ defmodule ExAgent.ContinuationRuntimeTest do
     Agent.stop(journal)
   end
 
+  test "a stopped restored batch preserves confirmed tool returns within the history limit", %{
+    store: store
+  } do
+    owner = self()
+    history_limit = 4096
+
+    for {id, receipt, stop_reason} <- [
+          {"fits", "saved", :deadline_exceeded},
+          {"overflows", String.duplicate("x", history_limit), :deadline_exceeded},
+          {"final-step", "saved", {:max_steps_exceeded, 1}}
+        ] do
+      names = ["first", "receipt", "last"]
+
+      calls =
+        for name <- names, do: %Part.ToolCall{tool_name: name, tool_call_id: name, args: %{}}
+
+      tools =
+        for name <- names do
+          Tool.new(
+            name: name,
+            parameters_json_schema: %{"type" => "object"},
+            concurrency: :exclusive,
+            call: fn _, _ ->
+              send(owner, {:effect, name})
+              if name == "receipt", do: {:unknown, :receipt_lost}, else: {:ok, "first saved"}
+            end
+          )
+        end
+
+      agent =
+        ExAgent.new(model: %ExAgent.Models.Test{script: [{:tool_calls, calls}]}, tools: tools)
+
+      config = %{config(store) | id: id}
+
+      {config, resume_agent} =
+        if id == "final-step" do
+          {%{config | active_time_limit_ms: nil}, %{agent | max_steps: 1, on_max_steps: :final}}
+        else
+          {config, agent}
+        end
+
+      opts = [continuation: config]
+
+      assert {:error, %{reason: {:tool_execution_failed, "receipt", :receipt_lost}}} =
+               ExAgent.run(agent, "commit batch", opts)
+
+      assert_received {:effect, "first"}
+      assert_received {:effect, "receipt"}
+      assert {:ok, %{status: :uncertain, record: record}} = Continuation.get(store, id)
+
+      [{effect_id, _}] =
+        for {_, %{"intent" => %{"kind" => "tool", "call_id" => "receipt"}}} = effect <-
+              record["execution"]["effects"],
+            do: effect
+
+      assert {:ok, %{record: ready}} =
+               Continuation.reconcile(
+                 store,
+                 id,
+                 effect_id,
+                 %{"status" => "succeeded", "data" => receipt},
+                 administrative(record, "reconcile")
+               )
+
+      ref = %{id: id, record_id: ready["record_id"], revision: ready["revision"]}
+
+      assert {:error, %ExAgent.RunError{reason: ^stop_reason, partial: partial}} =
+               ExAgent.resume(resume_agent, ref, [max_history_bytes: history_limit] ++ opts)
+
+      returns =
+        for %Part.ToolReturn{} = part <- ExAgent.Message.parts(partial.messages),
+            do: {part.tool_call_id, part.status, part.content}
+
+      case id do
+        "overflows" ->
+          assert returns == []
+          assert %Response{} = List.last(partial.messages)
+
+        _ ->
+          assert [
+                   {"first", :succeeded, "first saved"},
+                   {"receipt", :succeeded, ^receipt},
+                   {"last", :not_executed, _}
+                 ] = returns
+      end
+
+      assert :erlang.external_size(partial.messages) <= history_limit
+      assert partial.request_count == 1
+      assert {:ok, %{status: :ready, record: ^ready}} = Continuation.get(store, id)
+      refute_received {:effect, _}
+    end
+  end
+
+  test "a restored final-step rejection leaves an approved batch ready with the same budget", %{
+    store: store
+  } do
+    agent = agent(self())
+
+    for mode <- [:final, :error] do
+      id = "step-limit-#{mode}"
+
+      opts = [
+        continuation: %{config(store) | id: id},
+        permissions: Permissions.new!(default: :ask)
+      ]
+
+      assert {:ok, %{status: :paused, continuation: reference}} =
+               ExAgent.run(agent, "save", opts)
+
+      assert_received :model_first
+      assert {:ok, %{record: paused}} = Continuation.get(store, id)
+      reference = approve(store, paused, reference)
+      assert {:ok, %{status: :approved, record: ready}} = Continuation.get(store, id)
+      assert ready["execution"]["progress"]["active_budget"]["remaining_ms"] > 0
+
+      assert {:error, %ExAgent.RunError{reason: {:max_steps_exceeded, 1}, partial: partial}} =
+               ExAgent.resume(%{agent | max_steps: 1, on_max_steps: mode}, reference, opts)
+
+      assert partial.request_count == 1
+      refute_received :model_second
+
+      if mode == :final do
+        refute_received :effect
+        assert {:ok, %{status: :approved, record: ^ready}} = Continuation.get(store, id)
+
+        assert {:ok, %{status: :succeeded, output: "done"}} =
+                 ExAgent.resume(agent, reference, opts)
+
+        assert_received :model_second
+      end
+
+      assert_received :effect
+      refute_received :effect
+    end
+  end
+
+  test "resume rejects duplicate tool names before claiming an approved batch", %{store: store} do
+    owner = self()
+    agent = agent(owner)
+    [tool] = agent.tools
+
+    shadow = %{
+      tool
+      | call: fn _, _ ->
+          send(owner, :shadow_effect)
+          {:ok, "unexpected"}
+        end
+    }
+
+    rehydrate = fn tools ->
+      fn _ ->
+        send(owner, :rehydrated_tools)
+        tools
+      end
+    end
+
+    for mode <- [:rehydrated, :static, :both] do
+      id = "duplicate-tools-#{mode}"
+      config = %{config(store) | id: id}
+      opts = [continuation: config, permissions: Permissions.new!(default: :ask)]
+      duplicate = %{agent | tools: [tool, shadow]}
+
+      assert {:ok, %{status: :paused, continuation: reference}} =
+               ExAgent.run(agent, "save", opts)
+
+      assert_received :model_first
+      assert {:ok, %{record: paused}} = Continuation.get(store, id)
+      reference = approve(store, paused, reference)
+      assert {:ok, %{status: :approved, record: ready}} = Continuation.get(store, id)
+      assert ready["execution"]["progress"]["active_budget"]["remaining_ms"] > 0
+
+      {resume_agent, resume_config} =
+        case mode do
+          :rehydrated -> {agent, Map.put(config, :rehydrate_tools, rehydrate.([tool, shadow]))}
+          :static -> {duplicate, config}
+          :both -> {duplicate, Map.put(config, :rehydrate_tools, rehydrate.([tool]))}
+        end
+
+      assert {:error, %ExAgent.RunError{reason: {:duplicate_tool_name, "effect"}}} =
+               ExAgent.resume(
+                 resume_agent,
+                 reference,
+                 Keyword.put(opts, :continuation, resume_config)
+               )
+
+      assert {:ok, %{status: :approved, record: ^ready}} = Continuation.get(store, id)
+      refute_received :effect
+      refute_received :shadow_effect
+      refute_received :model_second
+
+      if mode == :rehydrated, do: assert_received(:rehydrated_tools)
+      refute_received :rehydrated_tools
+
+      corrected_config = Map.put(config, :rehydrate_tools, fn _ -> [tool] end)
+      corrected_opts = Keyword.put(opts, :continuation, corrected_config)
+
+      assert {:ok, %{status: :succeeded, output: "done"}} =
+               ExAgent.resume(%{agent | tools: []}, reference, corrected_opts)
+
+      assert_received :effect
+      assert_received :model_second
+      refute_received :effect
+      refute_received :shadow_effect
+    end
+  end
+
+  test "resume validates restored tool invocation before claiming an approved batch", %{
+    store: store
+  } do
+    agent = agent(self())
+    [tool] = agent.tools
+    private = "SYNTHETIC_PRIVATE_RUN_CONTEXT"
+
+    for {id, restored, reason} <- [
+          {"missing-call", %{tool | call: nil}, {:invalid_tool_callable, "effect"}},
+          {"wrong-arity", %{tool | call: fn -> :unused end}, {:invalid_tool_callable, "effect"}},
+          {"bad-timeout", %{tool | timeout: 0}, {:invalid_tool_control, "effect", :timeout}},
+          {"bad-concurrency", %{tool | concurrency: :serial},
+           {:invalid_tool_control, "effect", :concurrency}}
+        ] do
+      config = %{config(store) | id: id}
+
+      opts = [
+        continuation: config,
+        permissions: Permissions.new!(default: :ask),
+        deps: %{private: private}
+      ]
+
+      assert {:ok, %{status: :paused, continuation: reference}} =
+               ExAgent.run(agent, "save", opts)
+
+      assert_received :model_first
+      assert {:ok, %{record: paused}} = Continuation.get(store, id)
+      reference = approve(store, paused, reference)
+      assert {:ok, %{status: :approved, record: ready}} = Continuation.get(store, id)
+
+      restored_config = Map.put(config, :rehydrate_tools, fn _ -> [restored] end)
+      restored_opts = Keyword.put(opts, :continuation, restored_config)
+
+      assert {:error, %ExAgent.RunError{reason: ^reason, partial: partial}} =
+               ExAgent.resume(agent, reference, restored_opts)
+
+      assert {:ok, %{status: :approved, record: ^ready}} = Continuation.get(store, id)
+
+      if id == "wrong-arity" do
+        refute ExAgent.Message.to_json(partial.messages) =~ private
+        refute Jason.encode!(ready) =~ private
+      end
+
+      refute_received :effect
+      refute_received :model_second
+
+      assert {:ok, %{status: :succeeded, output: "done"}} = ExAgent.resume(agent, reference, opts)
+      assert_received :effect
+      assert_received :model_second
+      refute_received :effect
+    end
+  end
+
+  test "interrupted and unconfirmed tool returns preserve the cause and outcome", %{
+    store: store
+  } do
+    owner = self()
+    private = "SYNTHETIC_PRIVATE_TOOL_CONTEXT"
+    diagnostic = "external receipt pending"
+    interrupted = "The tool did not return a confirmed result."
+
+    errors = [
+      result_unconfirmed: :result_unconfirmed,
+      delivery_unconfirmed: :delivery_unconfirmed,
+      job_delivery_unconfirmed: {:delivery_unconfirmed, "job_x"},
+      busy: :busy
+    ]
+
+    callbacks =
+      [
+        arity: fn ctx, args -> apply(ctx.deps.callback, [ctx, args]) end,
+        thrown: fn ctx, _ -> throw({:dependency_failed, ctx.deps.private}) end,
+        task_exit: fn ctx, _ -> Process.exit(self(), {:dependency_failed, ctx.deps.private}) end,
+        explicit: fn _, _ -> {:unknown, diagnostic} end
+      ] ++ Enum.map(errors, fn {mode, reason} -> {mode, fn _, _ -> {:error, reason} end} end)
+
+    for {mode, callback} <- callbacks, durable? <- [false, true] do
+      id = "tool-interruption-#{mode}"
+      opts = [deps: %{private: private, callback: fn -> :unused end}]
+
+      opts =
+        if durable?, do: Keyword.put(opts, :continuation, %{config(store) | id: id}), else: opts
+
+      tool =
+        Tool.new(
+          name: "effect",
+          parameters_json_schema: %{"type" => "object"},
+          max_retries: 1,
+          call: fn ctx, args ->
+            send(owner, :effect_entered)
+            callback.(ctx, args)
+          end
+        )
+
+      agent = %{agent(owner) | tools: [tool]}
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:tool_execution_failed, "effect", reason},
+                partial: partial
+              }} = ExAgent.run(agent, "execute once", opts)
+
+      {tool_status, content, record_status} =
+        case mode do
+          :arity ->
+            assert %BadArityError{args: [%ExAgent.RunContext{deps: %{private: ^private}}, _]} =
+                     reason
+
+            {:unknown, interrupted, :uncertain}
+
+          :thrown ->
+            assert reason == {:throw, {:dependency_failed, private}}
+            {:unknown, interrupted, :uncertain}
+
+          :task_exit ->
+            assert reason == {:exit, {:dependency_failed, private}}
+            {:unknown, interrupted, :executing}
+
+          :explicit ->
+            assert reason == diagnostic
+            {:unknown, diagnostic, :uncertain}
+
+          :busy ->
+            assert reason == :busy
+            {:failed, ":busy", :claimed}
+
+          _ ->
+            assert reason == errors[mode]
+            {:unknown, inspect(reason), :uncertain}
+        end
+
+      returns = for %Part.ToolReturn{} = part <- ExAgent.Message.parts(partial.messages), do: part
+      assert [%Part.ToolReturn{status: ^tool_status, content: ^content}] = returns
+      refute ExAgent.Message.to_json(partial.messages) =~ private
+
+      if durable? do
+        assert {:ok, %{status: ^record_status, record: record}} = Continuation.get(store, id)
+        refute Jason.encode!(record) =~ private
+      end
+
+      assert_received :model_first
+      assert_received :effect_entered
+      refute_received :effect_entered
+      refute_received :model_second
+    end
+  end
+
+  test "before-tool failures record an unexecuted call without the hook's private cause", %{
+    store: store
+  } do
+    private = "SYNTHETIC_PRIVATE_HOOK_CONTEXT"
+
+    cases = [
+      {:raise, {:tool_hook_failed, "effect", %ArgumentError{message: private}},
+       "The tool preparation hook failed."},
+      {:change_identity, :tool_call_identity_changed, ":tool_call_identity_changed"}
+    ]
+
+    for {mode, reason, text} <- cases, durable? <- [false, true] do
+      id = "tool-preparation-#{mode}"
+      opts = [deps: %{private: private}]
+
+      opts =
+        if durable?, do: Keyword.put(opts, :continuation, %{config(store) | id: id}), else: opts
+
+      agent = %{agent(self()) | capabilities: [%BeforeToolFailure{mode: mode}]}
+
+      assert {:error, %ExAgent.RunError{reason: ^reason, partial: partial}} =
+               ExAgent.run(agent, "execute once", opts)
+
+      returns = for %Part.ToolReturn{} = part <- ExAgent.Message.parts(partial.messages), do: part
+      assert [%Part.ToolReturn{status: :not_executed, content: ^text}] = returns
+      refute ExAgent.Message.to_json(partial.messages) =~ private
+
+      if durable? do
+        assert {:ok, %{status: :claimed, record: record}} = Continuation.get(store, id)
+
+        tool_effects =
+          for {_, %{"intent" => %{"kind" => "tool"}} = effect} <- record["execution"]["effects"],
+              do: effect
+
+        assert [%{"state" => "confirmed", "outcome" => %{"status" => "not_executed"}}] =
+                 tool_effects
+
+        refute Jason.encode!(record) =~ private
+      end
+
+      assert_received :model_first
+      refute_received :effect
+      refute_received :model_second
+    end
+  end
+
+  test "rejected hook arguments keep private values out of model requests and records", %{
+    store: store
+  } do
+    owner = self()
+    agent = agent(owner)
+    [tool] = agent.tools
+
+    schema = %{
+      "type" => "object",
+      "properties" => %{"count" => %{"type" => "integer", "maximum" => 2}},
+      "required" => ["count"]
+    }
+
+    tool = %{tool | parameters_json_schema: schema}
+    private = "SYNTHETIC_PRIVATE_TOOL_ARG"
+    private_number = 981_402_635
+    malformed = ~s({"count":"#{private}")
+    invalid_count = %{"count" => private_number}
+    {:error, decode_error} = Jason.decode(malformed)
+    {:error, schema_error} = Tool.validate_args(tool, invalid_count)
+
+    first = %Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{"count" => 5}}
+    second = %{first | tool_call_id: "corrected", args: %{"count" => 1}}
+
+    model = %ExAgent.Models.Test{
+      script: [
+        {:tool_calls, [first]},
+        fn messages, _ ->
+          send(owner, {:retry_request, ExAgent.Message.to_json(messages)})
+          {:tool_calls, [second]}
+        end,
+        "done"
+      ]
+    }
+
+    cases = [
+      {"malformed-repaired", malformed, 1, nil},
+      {"schema-repaired", invalid_count, 1, nil},
+      {"malformed-exhausted", malformed, 0, decode_error},
+      {"schema-exhausted", invalid_count, 0, schema_error},
+      {"original-repaired", nil, 1, nil}
+    ]
+
+    for {id, args, retries, reason} <- cases, durable? <- [false, true] do
+      capabilities = if is_nil(args), do: [], else: [%EffectiveArgs{args: args, call_id: "call"}]
+
+      configured = %{
+        agent
+        | model: model,
+          tools: [%{tool | max_retries: retries}],
+          capabilities: capabilities
+      }
+
+      opts = if durable?, do: [continuation: %{config(store) | id: id}], else: []
+      outcome = ExAgent.run(configured, "try effect", opts)
+
+      result =
+        if retries == 0 do
+          assert {:error,
+                  %ExAgent.RunError{
+                    reason:
+                      {:unexpected_model_behavior, {:tool_retries_exhausted, "effect", ^reason}},
+                    partial: result
+                  }} = outcome
+
+          refute_received {:retry_request, _}
+          result
+        else
+          assert {:ok, %{status: :succeeded, output: "done", request_count: 3} = result} = outcome
+          assert_received {:retry_request, json}
+          refute json =~ private
+          refute json =~ Integer.to_string(private_number)
+          assert_received :effect
+          result
+        end
+
+      refute_received :effect
+
+      assert [%Part.ToolReturn{status: :validation_error, content: content}] =
+               for(
+                 %Part.ToolReturn{tool_call_id: "call"} = part <-
+                   ExAgent.Message.parts(result.messages),
+                 do: part
+               )
+
+      if is_nil(args) do
+        assert content =~ ~s("path":"/count")
+        assert content =~ ~s("keyword":"maximum")
+      else
+        assert content == "Tool arguments were rejected after preparation."
+      end
+
+      json = ExAgent.Message.to_json(result.messages)
+      refute json =~ private
+      refute json =~ Integer.to_string(private_number)
+
+      if durable? do
+        assert {:ok, %{status: status, record: record}} = Continuation.get(store, id)
+        assert status == if(retries > 0, do: :completed, else: :claimed)
+        bytes = Jason.encode!(record)
+        refute bytes =~ private
+        refute bytes =~ Integer.to_string(private_number)
+      end
+    end
+  end
+
+  test "oversized malformed hook arguments fail the size limit before a retry", %{store: store} do
+    private = "SYNTHETIC_OVERSIZED_TOOL_ARG"
+    limit = 8192
+    args = ~s({"text":"#{private}#{String.duplicate("x", limit)}")
+    call = %Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: args}
+    bytes = :erlang.external_size(call)
+    reason = {:retention_limit_exceeded, %{boundary: :hook, bytes: bytes, limit: limit}}
+
+    agent = %{
+      agent(self())
+      | capabilities: [%EffectiveArgs{args: args}],
+        max_payload_bytes: limit
+    }
+
+    cfg = config(store)
+
+    {:ok, composition} =
+      Composition.new(
+        id: "preparation-limit",
+        version: "1",
+        steps: [
+          %{
+            id: "agent",
+            agent: agent,
+            definition: cfg.definition,
+            policy: cfg.policy,
+            model_ref: cfg.model_ref,
+            output_ref: %{"id" => "text", "version" => "1"},
+            model_codec: cfg.model_codec
+          }
+        ]
+      )
+
+    for mode <- [:run, :durable, :composition] do
+      id = Atom.to_string(mode)
+
+      if mode == :composition do
+        root = Map.take(cfg, [:store, :policy, :durability, :expires_at, :lease_ms])
+        opts = [continuation: Map.put(root, :id, id)]
+        marker = %{"version" => 1, "boundary" => "hook", "bytes" => bytes, "limit" => limit}
+
+        assert {:error,
+                %ExAgent.RunError{
+                  reason: %{"code" => "retention_limit_exceeded", "omitted" => ^marker}
+                }} = Composition.run(composition, "input", opts)
+
+        assert {:ok, %{record: record}} = Continuation.get(store, id)
+
+        assert [%{"source" => %{"reason" => "preparation_retention"}, "raw" => raw}] =
+                 for(
+                   {_, batch} <- record["execution"]["progress"]["runtime"]["tool_batches"],
+                   {_, entry} <- batch["calls"],
+                   do: entry
+                 )
+
+        assert %{"retry" => false, "error" => %{"omitted" => ^marker}} = raw["control"]
+
+        assert {:ok, [%ExAgent.Message.Request{parts: [%Part.ToolReturn{status: :not_executed}]}]} =
+                 ExAgent.Message.from_json(raw["result"])
+
+        refute Jason.encode!(record) =~ private
+      else
+        opts = if mode == :durable, do: [continuation: %{cfg | id: id}], else: []
+
+        assert {:error, %ExAgent.RunError{reason: ^reason, partial: result}} =
+                 ExAgent.run(agent, "input", opts)
+
+        assert [%Part.ToolReturn{status: :not_executed}] =
+                 for(
+                   %Part.ToolReturn{} = part <- ExAgent.Message.parts(result.messages),
+                   do: part
+                 )
+
+        refute ExAgent.Message.to_json(result.messages) =~ private
+
+        if mode == :durable do
+          assert {:ok, %{record: record}} = Continuation.get(store, id)
+          refute Jason.encode!(record) =~ private
+        end
+      end
+
+      assert_received :model_first
+      refute_received :model_second
+      refute_received :effect
+    end
+  end
+
   @tag timeout: 60_000
   test "new VM resumes only from disk bytes and a newly constructed trusted definition" do
     dir = Path.join(System.tmp_dir!(), "exagent-r5-vm-#{System.unique_integer([:positive])}")
@@ -682,6 +1929,132 @@ defmodule ExAgent.ContinuationRuntimeTest do
     Agent.stop(prices)
   end
 
+  test "a resumed advisor cannot bypass the persisted model request limit", %{store: store} do
+    agent = advisor_agent(self(), %ExAgent.UsageLimits{request_limit: 1})
+    opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
+
+    assert {:ok, %{status: :paused, continuation: reference}} =
+             ExAgent.run(agent, "consult", opts)
+
+    assert {:ok, %{record: record}} = Continuation.get(store, reference.id)
+    reference = approve(store, record, reference)
+    relaxed = %{agent | usage_limits: nil}
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:usage_limit_exceeded, :request_limit, 1},
+              partial: %{request_count: 1, usage: %{input_tokens: 1}, tool_calls: 1}
+            }} = ExAgent.resume(relaxed, reference, opts)
+
+    refute_received {:advisor_request, _}
+  end
+
+  test "durable advisors skip independent queries under token or concurrency limits", %{
+    store: store
+  } do
+    for {id, limits, options} <- [
+          {"advisor-token-limit", %ExAgent.UsageLimits{input_tokens_limit: 10}, []},
+          {"advisor-concurrency-limit", nil, [max_concurrent_requests: 1]}
+        ] do
+      agent = advisor_agent(self(), limits)
+      opts = [continuation: %{config(store) | id: id}] ++ options
+
+      assert {:ok, %{output: "done", request_count: 2, usage: %{input_tokens: 2}} = result} =
+               ExAgent.run(agent, "consult", opts)
+
+      expected =
+        "The advisor is unavailable (:continuation_child_descriptor_required). Continue on your own."
+
+      assert [%Part.ToolReturn{content: ^expected, status: :succeeded}] =
+               for(
+                 message <- result.new_messages,
+                 %Part.ToolReturn{tool_name: "consult_advisor"} = part <- message.parts,
+                 do: part
+               )
+
+      refute_received {:advisor_request, _}
+    end
+  end
+
+  test "a durable advisor with only a tool limit uses the run deadline and contributes usage", %{
+    store: store
+  } do
+    agent = advisor_agent(self(), %ExAgent.UsageLimits{tool_calls_limit: 1})
+    deadline = System.monotonic_time(:millisecond) + 20_000
+
+    assert {:ok, %{output: "done", request_count: 2, usage: %{input_tokens: 3}} = result} =
+             ExAgent.run(agent, "consult", continuation: config(store), deadline: deadline)
+
+    assert_received {:advisor_parent_request, parent_deadline}
+    assert is_integer(parent_deadline) and parent_deadline <= deadline
+    assert_received {:advisor_request, ^parent_deadline}
+    refute_received {:advisor_request, _}
+
+    assert [%Part.ToolReturn{content: "advice", status: :succeeded}] =
+             for(
+               message <- result.new_messages,
+               %Part.ToolReturn{tool_name: "consult_advisor"} = part <- message.parts,
+               do: part
+             )
+  end
+
+  test "a durable judge cannot bypass model limits with the default on_error policy", %{
+    store: store
+  } do
+    owner = self()
+
+    reviewer = %ExAgent.Models.Test{
+      script: [
+        fn _, params ->
+          send(owner, {:judge_review, params.deadline})
+          "PASS"
+        end
+      ]
+    }
+
+    agent = judge_agent(owner, reviewer, %ExAgent.UsageLimits{request_limit: 1})
+    cfg = config(store)
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason:
+                {:output_validation_failed,
+                 {:judge_failed, :continuation_child_descriptor_required}},
+              partial: %{request_count: 1, usage: %{input_tokens: 1}}
+            }} = ExAgent.run(agent, "review", continuation: cfg)
+
+    refute_received {:judge_review, _}
+    assert {:ok, %{status: :claimed}} = Continuation.get(store, cfg.id)
+  end
+
+  test "a durable judge inherits the deadline and applies on_error to a provider failure", %{
+    store: store
+  } do
+    owner = self()
+
+    reviewer = %ExAgent.Models.Test{
+      script: [
+        fn _, params ->
+          send(owner, {:judge_review, params.deadline})
+          raise "provider unavailable"
+        end
+      ]
+    }
+
+    agent = judge_agent(owner, reviewer, nil)
+    cfg = config(store)
+    deadline = System.monotonic_time(:millisecond) + 20_000
+
+    assert {:ok, %{output: %TypedOutput{count: 7}, request_count: 1, usage: %{input_tokens: 1}}} =
+             ExAgent.run(agent, "review", continuation: cfg, deadline: deadline)
+
+    assert_received {:judge_executor, parent_deadline}
+    assert is_integer(parent_deadline) and parent_deadline <= deadline
+    assert_received {:judge_review, ^parent_deadline}
+    refute_received {:judge_review, _}
+    assert {:ok, %{status: :completed}} = Continuation.get(store, cfg.id)
+  end
+
   test "posteffect checkpoint overflow retains success and omission, never a second model request",
        %{store: store} do
     owner = self()
@@ -724,6 +2097,27 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert error.partial.retention.record_bytes == :erlang.external_size(r)
     assert error.partial.retention.record_json_bytes == byte_size(Jason.encode!(r))
     assert error.partial.retention.checkpoint_bytes == 0
+  end
+
+  test "a fresh intent receipt paired with a later revision stops model dispatch", %{store: store} do
+    fault = start_supervised!({Agent, fn -> {"begin_effect", :read_after_cancel} end})
+    faulty = Store.scoped({FaultStore, {__MODULE__, fault}}, store.namespace)
+    cfg = config(faulty)
+
+    assert {:error, error} = ExAgent.run(agent(self()), "go", continuation: cfg)
+    assert error.reason == {:continuation_checkpoint_failed, :invalid_store_return}
+    refute_received :model_first
+    token = error.partial.continuation_checkpoint
+    assert token["command"]["operation"] == "begin_effect"
+
+    assert {:ok, %{status: :uncertain, record: current}} = Continuation.get(store, cfg.id)
+
+    assert {:ok, %{replayed: true, record: ^current, receipt: receipt}} =
+             Continuation.retry_checkpoint(faulty, token)
+
+    assert receipt["revision"] == token["expected_revision"] + 1
+    assert current["revision"] == receipt["revision"] + 1
+    refute_received :model_first
   end
 
   test "failed outcome save retries captured persistence after a real effect without replay", %{
@@ -943,7 +2337,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     reference = approve(store, r, paused.continuation)
     changed = %{a | model: %{model | base_url: "https://another.invalid/v1"}}
 
-    assert {:error, %{reason: %ExAgent.RequestError{reason: :continuation_target_mismatch}}} =
+    assert {:error, %ExAgent.RunError{reason: :continuation_model_binding_changed}} =
              ExAgent.resume(changed, reference, opts)
 
     refute_receive :effect
@@ -1306,6 +2700,40 @@ defmodule ExAgent.ContinuationRuntimeTest do
     end
   end
 
+  test "after-tool hooks can transform content but cannot set omission markers", %{store: store} do
+    marker = %{"version" => 1, "boundary" => "tool_return", "bytes" => 100, "limit" => 20}
+
+    for {id, mode, expected} <- [
+          {"invalid-marker", {:set_omission, %{"invalid" => true}}, "raw"},
+          {"fabricated-marker", {:set_omission, marker}, "raw"},
+          {"replacement", :transform, "transformed"}
+        ],
+        opts <- [[], [continuation: %{config(store) | id: id}]] do
+      assert {:ok, %{request_count: 2, tool_calls: 1, messages: messages}} =
+               ExAgent.run(after_agent(self(), mode), "after", opts)
+
+      assert [%Part.ToolReturn{status: :succeeded, content: ^expected, payload_omitted: nil}] =
+               for(%Part.ToolReturn{} = part <- ExAgent.Message.parts(messages), do: part)
+
+      assert {:ok, _} = messages |> ExAgent.Message.to_json() |> ExAgent.Message.from_json()
+
+      if opts != [] do
+        assert {:ok, %{status: :completed, record: record}} = Continuation.get(store, id)
+
+        assert [%{"state" => "confirmed", "outcome" => %{"status" => "succeeded"}}] =
+                 for(
+                   effect <- Map.values(record["execution"]["effects"]),
+                   effect["intent"]["kind"] == "tool",
+                   do: effect
+                 )
+      end
+
+      assert_received :first_effect
+      assert_received :after_first
+      refute_received :first_effect
+    end
+  end
+
   test "owner death between raw ACK and final hook retains raw data without replaying effect or hook",
        %{store: store} do
     owner = self()
@@ -1454,6 +2882,64 @@ defmodule ExAgent.ContinuationRuntimeTest do
     ExAgent.new(model: model, tools: [tool])
   end
 
+  defp advisor_agent(owner, limits) do
+    advisor_model = %ExAgent.Models.Test{
+      script: [
+        fn _, params ->
+          send(owner, {:advisor_request, params.deadline})
+          "advice"
+        end
+      ]
+    }
+
+    advisor = Tool.Advisor.new(model: advisor_model)
+
+    call = %Part.ToolCall{
+      tool_name: advisor.name,
+      tool_call_id: "consult",
+      args: %{question: "q"}
+    }
+
+    model = %ExAgent.Models.Test{
+      script: [
+        fn _, params ->
+          send(owner, {:advisor_parent_request, params.deadline})
+          {:tool_calls, [call]}
+        end,
+        "done"
+      ]
+    }
+
+    ExAgent.new(model: model, tools: [advisor], usage_limits: limits)
+  end
+
+  defp judge_agent(owner, reviewer, limits) do
+    check = ExAgent.Judge.output_validator(model: reviewer, criteria: "Includes the count.")
+
+    call = %Part.ToolCall{
+      tool_name: "final_result",
+      tool_call_id: "answer",
+      args: %{"count" => 7}
+    }
+
+    model = %ExAgent.Models.Test{
+      script: [
+        fn _, params ->
+          send(owner, {:judge_executor, params.deadline})
+          {:tool_calls, [call]}
+        end
+      ]
+    }
+
+    ExAgent.new(
+      model: model,
+      output: TypedOutput,
+      output_mode: :tool,
+      output_validators: [check],
+      usage_limits: limits
+    )
+  end
+
   defp config(store),
     do: %{
       store: store,
@@ -1476,7 +2962,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =
-      Continuation.decide(store, "conversation", :approve,
+      Continuation.decide(store, reference.id, :approve,
         record_id: record["record_id"],
         revision: record["revision"],
         operation_id: "approve",

@@ -36,18 +36,34 @@ defmodule ExAgent.Store.Scope do
     end
   end
 
-  def list(%__MODULE__{store: {mod, config}, namespace: namespace} = scope) do
+  def list(%__MODULE__{store: {Store.Postgres, config}, namespace: namespace})
+      when is_binary(namespace),
+      do: Store.Postgres.list_scoped_agent_snapshots(config, namespace)
+
+  def list(%__MODULE__{store: {Store.ETS, table}, namespace: namespace} = scope)
+      when is_binary(namespace) do
+    table
+    |> Store.ETS.scoped_agent_keys(namespace)
+    |> Enum.uniq()
+    |> Enum.flat_map(&load_listed(scope, &1))
+  end
+
+  def list(%__MODULE__{store: {mod, config}} = scope) do
     mod.list_agent_snapshots(config)
-    |> Enum.flat_map(fn snapshot ->
-      with %Snapshot{agent_id: key} <- snapshot,
-           {:ok, {^namespace, :agent, id}} <- RuntimeIdentity.decode(key),
-           {:ok, validated} <- load(scope, :agent, id) do
-        [validated]
-      else
-        _ -> []
-      end
+    |> Enum.flat_map(fn
+      %Snapshot{agent_id: key} -> load_listed(scope, key)
+      _ -> []
     end)
     |> Enum.uniq_by(& &1.agent_id)
+  end
+
+  defp load_listed(%__MODULE__{namespace: namespace} = scope, key) do
+    with {:ok, {^namespace, :agent, id}} <- RuntimeIdentity.decode(key),
+         {:ok, validated} <- load(scope, :agent, id) do
+      [validated]
+    else
+      _ -> []
+    end
   end
 
   defp contract(:agent),

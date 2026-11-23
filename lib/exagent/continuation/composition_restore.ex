@@ -226,6 +226,24 @@ defmodule ExAgent.Continuation.CompositionRestore do
        do: {:ok, :completed}
 
   defp structural_boundary(%{
+         "execution" =>
+           %{
+             "state" => "ready",
+             "progress" => %{"runtime" => %{"frame_version" => 10, "cursor" => cursor} = root}
+           } = execution
+       })
+       when cursor in ~w(empty between_steps) do
+    if root["frontier"]["state"] == "open" and is_nil(root["frontier"]["fatal"]) and
+         Map.get(execution["progress"], "approvals", %{}) == %{} and
+         not Record.unresolved?(execution) and
+         Enum.all?(root["children"], fn {_, node} ->
+           node["status"] == "completed" and is_nil(node["result_omitted"])
+         end),
+       do: {:ok, :between_steps},
+       else: {:error, :unsupported_composition_boundary}
+  end
+
+  defp structural_boundary(%{
          "execution" => %{"progress" => %{"runtime" => %{"frame_version" => 10} = root}} = e
        }) do
     approvals = Map.get(e["progress"], "approvals", %{})
@@ -446,6 +464,8 @@ defmodule ExAgent.Continuation.CompositionRestore do
          :ok <- Record.validate(record, {config.store.namespace, :agent, config.id}),
          {:ok, boundary} <- boundary(record),
          step when not is_nil(step) <- restore_step(definition, boundary),
+         :ok <- ExAgent.UsageLimits.validate(get_in(opts, [:root_options, :usage_limits])),
+         :ok <- ExAgent.UsageLimits.validate(step.agent.usage_limits),
          {:ok, status} <- Writer.step_status(record, config, step.id),
          :ok <- host_boundary(boundary, step),
          :ok <- logical_time(record, boundary, opts) do

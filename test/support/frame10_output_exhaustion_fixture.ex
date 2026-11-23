@@ -9,7 +9,7 @@ defmodule ExAgent.Frame10OutputExhaustionFixture do
 
   def setup(store, order \\ ["D", "E"], limit \\ 8_388_608, pending_state \\ :running) do
     Process.put(:limit, limit)
-    Process.put(:rows, [])
+    F.reset_peak()
     r = F.started(store)
     args = %{"task" => "child input"}
 
@@ -131,7 +131,7 @@ defmodule ExAgent.Frame10OutputExhaustionFixture do
 
   def step_source(store, limit) do
     Process.put(:limit, limit)
-    Process.put(:rows, [])
+    F.reset_peak()
     r = F.commit(store, nil, F.create())
     r = F.commit(store, r, F.claim())
 
@@ -218,7 +218,7 @@ defmodule ExAgent.Frame10OutputExhaustionFixture do
 
   def run(store, structural_order, arrivals, limit \\ 8_388_608) do
     r = setup(store, structural_order, limit)
-    source = Process.get(:rows)
+    source_peak = F.peak()
 
     r =
       Enum.reduce(arrivals, r, fn
@@ -227,7 +227,7 @@ defmodule ExAgent.Frame10OutputExhaustionFixture do
       end)
 
     r = drain(store, r)
-    {close(store, r), source}
+    {close(store, r), source_peak}
   end
 
   def reject(store, r, command) do

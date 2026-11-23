@@ -1,16 +1,14 @@
 # Run with: mix run examples/multi_agent_session.exs
 #
-# Demonstrates ExAgent.Session (Roadmap Phase 3): two TestModel agents
-# coordinated by a round-robin policy over a shared "world" state. The Session is
-# the single writer; each agent's turn proposes a change that the next agent
-# sees. Offline — no API key needed.
+# Two TestModel agents take turns in a round-robin Session. The driver records
+# each action with Session.take_turn/3 and passes the latest confirmed action
+# to the next agent in its prompt. Runs offline.
 
 alias ExAgent.{Event, Models.Test, PubSub, Server, Session}
 alias ExAgent.Session.Participant
 
-# Each "bot" is a stateful ExAgent.Server. On its turn, the driver asks it to
-# describe an action; the model reply becomes a state change proposed through
-# the SharedState handle. (Here the scripted reply is the action text itself.)
+# Each agent has its own Server and a script of action texts. See
+# examples/dnd_session.exs for a tool that updates the session via SharedState.
 {:ok, bot_a} =
   Server.start_link(
     agent:
@@ -52,7 +50,13 @@ Enum.each(1..4, fn _ ->
   current = Session.current(session)
   %{ref: server} = Enum.find(Session.participants(session), &(&1.id == current))
 
-  {:ok, %{output: action}} = Server.chat(server, "what do you do this turn?")
+  prompt =
+    case Session.read_state(session).actions do
+      [] -> "You take the first turn. What do you do?"
+      [{who, action} | _] -> "#{who} did #{action}. What do you do this turn?"
+    end
+
+  {:ok, %{output: action}} = Server.chat(server, prompt)
 
   {:ok, _world, next} =
     Session.take_turn(session, current, fn s ->

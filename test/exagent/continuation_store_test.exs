@@ -1,7 +1,7 @@
 defmodule ExAgent.ContinuationStoreTest do
   use ExUnit.Case, async: false
   alias ExAgent.{Store, RuntimeIdentity, Continuation}
-  alias ExAgent.Continuation.{Checkpoint, Record}
+  alias ExAgent.Continuation.{Checkpoint, Record, Transition}
   alias ExAgent.Server.Snapshot
   import ExAgent.Test.ContinuationFixtures
 
@@ -12,6 +12,7 @@ defmodule ExAgent.ContinuationStoreTest do
   defmodule MalformedStore do
     def capabilities(_), do: %{continuation: :atomic, durability: :ephemeral}
     def load_record(record, _), do: {:ok, record}
+    def transition({:reply, reply}, _, _, _), do: {:ok, reply}
     def transition(_, _, _, _), do: :ok
     def scan_records(record, _, _), do: {:ok, %{records: [record], cursor: nil}}
   end
@@ -97,6 +98,48 @@ defmodule ExAgent.ContinuationStoreTest do
     assert {:error, :invalid_store_return} = Store.scan_records(scope)
   end
 
+  test "a transition receipt must identify the revision committed by its command" do
+    current = claimed()
+    original = current["receipts"]["create"]
+    wrong = %{original | "revision" => current["revision"]}
+
+    for {stored, returned, replayed} <- [
+          {wrong, wrong, false},
+          {wrong, wrong, true},
+          {original, %{original | "revision" => 1.0}, true}
+        ] do
+      record = put_in(current, ["receipts", "create"], stored)
+      reply = %{record: record, receipt: returned, replayed: replayed}
+      scope = Store.scoped({MalformedStore, {:reply, reply}}, "tenant-a")
+
+      assert {:error, :invalid_store_return} =
+               Store.transition(scope, :agent, "conversation", :absent, create())
+    end
+  end
+
+  test "delete rejects a retained record and requires an existing revision for success" do
+    delete = command("delete", %{"before" => 2_000})
+    {:ok, digest} = Transition.digest(key(), 1, delete)
+
+    {:ok, %{record: record, receipt: receipt}} =
+      Transition.apply(ready(), key(), 1, command("cancel", %{}, "delete"), 1_001)
+
+    receipt = %{receipt | "operation" => "delete", "digest" => digest}
+    record = put_in(record, ["receipts", "delete"], receipt)
+    assert :ok = Record.validate(record, key())
+
+    for {expected, reply} <- [
+          {1, %{record: record, receipt: receipt, replayed: false}},
+          {1, %{record: record, receipt: receipt, replayed: true}},
+          {:absent, %{record: nil, receipt: nil, replayed: false}}
+        ] do
+      scope = Store.scoped({MalformedStore, {:reply, reply}}, "tenant-a")
+
+      assert {:error, :invalid_store_return} =
+               Store.transition(scope, :agent, "conversation", expected, delete)
+    end
+  end
+
   test "session and agent with identical namespace/id use separate native keys and codecs", %{
     store: store
   } do
@@ -117,6 +160,10 @@ defmodule ExAgent.ContinuationStoreTest do
              Store.transition(store, :session, "conversation", :absent, create)
 
     assert record["key"] == ["tenant-a", "session", "conversation"]
+
+    assert {:ok, %{runs: [%{id: "conversation", status: :ready}]}} =
+             Continuation.list_runs(store)
+
     assert {:error, :atomic_record_required} = Store.load_session_snapshot(store, "conversation")
     assert {:error, :atomic_record_required} = Store.save_session_snapshot(store, snapshot)
 
@@ -147,6 +194,31 @@ defmodule ExAgent.ContinuationStoreTest do
     assert Enum.count(claims, &(&1 == {:error, :conflict})) == 1
     assert {:ok, record} = Store.load_record(store, :agent, "conversation")
     assert record["revision"] == 2
+  end
+
+  test "reading and scanning distinguish a legacy row from a corrupt continuation", %{
+    store: store
+  } do
+    record = ready()
+    {:ok, json} = Record.encode(record, key())
+    {:ok, physical} = Record.key(key())
+    escaped = String.replace(json, ~s("record_version"), ~S("rec\u006frd_version"))
+    duplicate = String.replace(escaped, ~s("metadata":{}), ~S("metadata":{"a":1,"\u0061":2}))
+
+    empty_page = {:ok, %{records: [], cursor: nil}}
+    invalid = {:error, :invalid_record}
+
+    for {bytes, read, scan} <- [
+          {escaped, {:ok, record}, {:ok, %{records: [record], cursor: nil}}},
+          {duplicate, invalid, invalid},
+          {~s({"x":1,"x":{"record_version":1}}), {:error, :legacy_snapshot}, empty_page},
+          {"null", {:error, :legacy_snapshot}, empty_page},
+          {"{broken", invalid, invalid}
+        ] do
+      :ets.insert(__MODULE__, {physical, bytes})
+      assert Store.load_record(store, :agent, "conversation") == read
+      assert Store.scan_records(store) == scan
+    end
   end
 
   test "legacy saves/delete cannot bypass atomic record, including concurrent creation", %{
@@ -305,20 +377,17 @@ defmodule ExAgent.ContinuationStoreTest do
   test "bounded namespace prune preserves active/uncertain rows and surfaces corruption", %{
     store: store
   } do
-    other = Store.scoped({Store.ETS, __MODULE__}, "tenant-b")
+    other = Store.scoped({Store.ETS, __MODULE__}, "tenant-0")
 
     for scope <- [store, other], id <- ["active", "terminal"] do
       {:ok, _} = Store.transition(scope, :agent, id, :absent, create(id))
     end
 
+    # Both of the first prune IDs for revision 3 are valid host operation IDs.
+    claim = Map.put(claim(System.system_time(:millisecond) + 10_000), "operation_id", "delete-4")
+
     {:ok, %{record: claimed}} =
-      Store.transition(
-        store,
-        :agent,
-        "terminal",
-        1,
-        claim(System.system_time(:millisecond) + 10_000)
-      )
+      Store.transition(store, :agent, "terminal", 1, claim)
 
     finish =
       command(
@@ -326,13 +395,19 @@ defmodule ExAgent.ContinuationStoreTest do
         worker(claimed, %{
           "snapshot" => claimed["snapshot"],
           "progress" => claimed["execution"]["progress"]
-        })
+        }),
+        "delete-3"
       )
 
     {:ok, _} = Store.transition(store, :agent, "terminal", 2, finish)
-    assert {:ok, page} = Store.scan_records(store, %{limit: 1})
-    assert length(page.records) <= 1
-    assert is_binary(page.cursor)
+    assert {:ok, %{records: [], cursor: cursor}} = Store.scan_records(store, %{limit: 2})
+    assert is_binary(cursor)
+
+    assert {:ok, %{records: records, cursor: nil}} =
+             Store.scan_records(store, %{limit: 2, after: cursor})
+
+    assert Enum.sort(Enum.map(records, & &1["key"])) ==
+             [["tenant-a", "agent", "active"], ["tenant-a", "agent", "terminal"]]
 
     assert {:ok, pruned} =
              Continuation.prune_page(store, System.system_time(:millisecond) + 1, "admin")
@@ -341,10 +416,31 @@ defmodule ExAgent.ContinuationStoreTest do
     assert {:ok, _} = Store.load_record(store, :agent, "active")
     assert {:error, :not_found} = Store.load_record(store, :agent, "terminal")
     assert {:ok, _} = Store.load_record(other, :agent, "terminal")
+
+    assert {:ok, %{results: [{["tenant-a", "agent", "active"], {:error, :active_or_retained}}]}} =
+             Continuation.prune_page(store, System.system_time(:millisecond) + 1, "admin")
+
     {:ok, encoded} = RuntimeIdentity.key("tenant-a", :agent, "active")
     :ets.insert(__MODULE__, {{:agent, encoded}, "{broken"})
     assert {:error, :invalid_record} = Store.scan_records(store)
     assert {:error, :invalid_record} = Store.transition(store, :agent, "active", 1, claim())
+  end
+
+  test "a page can resume after a long legacy key even when that snapshot has been deleted", %{
+    store: store
+  } do
+    legacy = {Store.ETS, __MODULE__}
+    id = String.duplicate("a", 4091)
+    snapshot = Snapshot.new(agent_id: id, history: [], revision: 1)
+    assert :ok = Store.save_agent_snapshot(legacy, snapshot)
+    assert {:ok, _} = Store.transition(store, :agent, "later", :absent, create("later"))
+
+    assert {:ok, %{runs: [], cursor: cursor}} = Continuation.list_runs(store, %{limit: 1})
+    assert byte_size(cursor) == 4097
+    assert :ok = Store.delete_agent_snapshot(legacy, id)
+
+    assert {:ok, %{runs: [%{id: "later"}], cursor: nil}} =
+             Continuation.list_runs(store, %{limit: 1, after: cursor})
   end
 
   test "table-owner loss actually loses ETS continuation data", %{store: store, owner: owner} do

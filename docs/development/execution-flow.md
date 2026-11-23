@@ -1,5 +1,16 @@
 # Flujo de ejecución vigente
 
+**Decisión del usuario del 2026-11-18 para el goal de mejora continua.**
+Antes de implementar cada propuesta, el coordinador presenta el problema,
+la evidencia, el valor esperado y la alternativa más sencilla a una segunda
+sesión de Orca con Claude Opus 5.5 y esfuerzo `high`. Se reutiliza esa sesión
+para mantener el contexto. El revisor puede recomendar seguir, ajustar o
+descartar. El coordinador espera la respuesta, resuelve las objeciones y
+registra el motivo de la decisión. Si cambia sustancialmente la propuesta,
+consulta el nuevo alcance antes de implementarlo. La revisión previa cuenta
+como revisión independiente de la propuesta; la verificación posterior se
+hace con las pruebas que demuestran el comportamiento acordado.
+
 **Acordado con el usuario el 2026-10-01:** avanzar por capacidades funcionales,
 con **como máximo una revisión independiente por objetivo**, sin re-review ni
 repetición rutinaria del padre. Esta política sustituye esas cadenas en los

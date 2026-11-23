@@ -104,6 +104,98 @@ defmodule ExAgent.BeamHardeningTest do
   end
 
   describe "telemetry" do
+    test "tool stop distinguishes worker duration from batch elapsed time after a timeout" do
+      owner = self()
+      agent_id = "tool-duration-#{System.unique_integer([:positive])}"
+      handler = make_ref()
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:exagent, :tool, :stop],
+          fn _, measurements, meta, _ ->
+            if meta.agent == agent_id, do: send(owner, {:metric, measurements, meta})
+          end,
+          nil
+        )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      tool =
+        Tool.new(
+          name: "work",
+          takes_ctx: false,
+          call: fn args ->
+            if args["wait"], do: Process.sleep(:infinity)
+            "done"
+          end
+        )
+
+      calls =
+        for {id, name, wait} <- [
+              {"fast", "work", false},
+              {"blocked", "blocked", false},
+              {"slow", "work", true}
+            ] do
+          %Part.ToolCall{tool_name: name, tool_call_id: id, args: %{"wait" => wait}}
+        end
+
+      model = %ExAgent.Models.Test{script: [{:tool_calls, calls}]}
+
+      agent =
+        ExAgent.new(
+          name: agent_id,
+          model: model,
+          tools: [tool, %{tool | name: "blocked"}],
+          tool_timeout: 30_000
+        )
+
+      permissions = ExAgent.Permissions.new!(rules: [{"blocked", :deny}])
+
+      server =
+        start_supervised!({ExAgent.Server, agent: agent, agent_id: agent_id, pubsub: :local})
+
+      :ok =
+        ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, ExAgent.Event.agent_topic(agent_id))
+
+      started = System.monotonic_time(:millisecond)
+
+      assert {:error, %{reason: {:tool_execution_failed, "work", {:exit, :timeout}}}} =
+               ExAgent.Server.chat(server, "go",
+                 deadline: started + 300,
+                 permissions: permissions
+               )
+
+      elapsed = System.monotonic_time(:millisecond) - started
+
+      for {id, status, measured?} <- [
+            {"fast", :succeeded, true},
+            {"blocked", :denied, true},
+            {"slow", :unknown, false}
+          ] do
+        success? = status == :succeeded
+
+        assert_received {:metric, %{duration: duration},
+                         %{status: ^status, success: ^success?, duration_measured: ^measured?}}
+
+        assert_received {:exagent_event,
+                         %{
+                           type: :tool_call_finished,
+                           payload: %{
+                             tool_call_id: ^id,
+                             status: ^status,
+                             success: ^success?,
+                             duration_ms: ms,
+                             duration_measured: ^measured?
+                           }
+                         }}
+
+        assert ms == System.convert_time_unit(duration, :native, :millisecond)
+        assert ms in 0..elapsed
+        if id == "slow", do: assert(ms > 0)
+      end
+    end
+
     test "emits run start/stop and tool stop events" do
       parent = self()
       ref = make_ref()

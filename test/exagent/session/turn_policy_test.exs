@@ -66,15 +66,14 @@ defmodule ExAgent.Session.TurnPolicyTest do
       assert ids(take(state, 4)) == ["c", "a", "b", "c"]
     end
 
-    test "appends participants missing from :order and ignores unknown ids" do
+    test "uses each known ID once and appends omitted participants in roster order" do
       state =
         Initiative.init(
-          participants: [p("a"), p("b"), p("d")],
-          order: ["b", "zzz_unknown"]
+          participants: [p(1), p("a"), p(1.0), p("c"), p("d")],
+          order: [1.0, "unknown", "c", 1.0, "c"]
         )
 
-      # "b" first (from order), then a and d appended in insertion order.
-      assert ids(take(state, 3)) == ["b", "a", "d"]
+      assert ids(take(state, 6)) === [1.0, "c", 1, "a", "d", 1.0]
     end
 
     test "without :order it falls back to insertion order" do
@@ -101,6 +100,18 @@ defmodule ExAgent.Session.TurnPolicyTest do
     test "defaults: first participant is supervisor, the rest are workers" do
       state = SupervisorPolicy.init(participants: [p("dm"), p("a"), p("b")])
       assert ids(take(state, 4)) == ["dm", "a", "dm", "b"]
+    end
+
+    test "initial and newly joined workers use exact IDs, including an explicit false supervisor" do
+      numeric = SupervisorPolicy.init(participants: [p(1), p(1.0)])
+      assert ids(take(numeric, 3)) === [1, 1.0, 1]
+
+      numeric = SupervisorPolicy.init(participants: [p(1)])
+      joined = SupervisorPolicy.participant_joined(numeric, p(1.0))
+      assert ids(take(joined, 3)) === [1, 1.0, 1]
+
+      state = SupervisorPolicy.init(participants: [p("worker"), p(false)], supervisor: false)
+      assert ids(take(state, 3)) === [false, "worker", false]
     end
 
     test "can_act? reflects only the current participant" do

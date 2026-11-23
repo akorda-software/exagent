@@ -2,16 +2,19 @@ defmodule ExAgent.Models.ReqLLMBuffered do
   @moduledoc false
   alias ExAgent.Observability.OpenTelemetry
 
+  @max_receive_timeout 4_294_967_295
+
   # Own the operation, not ReqLLM internals. A linked worker waits until both
   # monitors exist and the caller acknowledges readiness; the guardian survives
   # caller death long enough to kill and reap that worker.
-  def run(fun, timeout) do
+  def run(fun, timeout, run_deadline \\ nil) do
     timeout = timeout || Application.get_env(:req_llm, :total_timeout, :infinity)
 
     unless timeout == :infinity or (is_integer(timeout) and timeout > 0),
       do: fail!({:invalid_option, :total_timeout})
 
-    deadline = if timeout == :infinity, do: :infinity, else: now() + timeout
+    operation_deadline = if timeout == :infinity, do: :infinity, else: now() + timeout
+    deadline = min(run_deadline || :infinity, operation_deadline)
     context = OpenTelemetry.capture_context()
     owner = self()
     ref = make_ref()
@@ -90,8 +93,13 @@ defmodule ExAgent.Models.ReqLLMBuffered do
         send(owner, {ref, :result, value})
     after
       remaining(deadline) ->
-        stop(worker)
-        send(owner, {ref, :result, :timeout})
+        # For deadlines beyond OTP's receive range, wait in bounded intervals.
+        if remaining(deadline) == 0 do
+          stop(worker)
+          send(owner, {ref, :result, :timeout})
+        else
+          guard(owner, owner_monitor, worker, ref, deadline, state, result)
+        end
     end
   end
 
@@ -104,7 +112,7 @@ defmodule ExAgent.Models.ReqLLMBuffered do
   end
 
   defp remaining(:infinity), do: :infinity
-  defp remaining(deadline), do: max(deadline - now(), 0)
+  defp remaining(deadline), do: min(max(deadline - now(), 0), @max_receive_timeout)
   defp now, do: System.monotonic_time(:millisecond)
   defp fail!(reason), do: throw({:req_llm_adapter, reason})
 end

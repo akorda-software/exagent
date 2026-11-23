@@ -12,6 +12,219 @@ defmodule ExAgent.Store.PostgresTest do
   @repo ExAgent.TestRepo
   @store {ExAgent.Store.Postgres, @repo}
 
+  defmodule ScanRepo do
+    def query(sql, params) do
+      send(self(), :scan_query)
+
+      with {:ok, result} <- ExAgent.TestRepo.query(sql, params) do
+        for [key, data] <- result.rows do
+          send(self(), {:scan_row, key, if(is_binary(data), do: byte_size(data), else: 0)})
+        end
+
+        {:ok, result}
+      end
+    end
+  end
+
+  test "an unscoped snapshot list fetches only unreserved agent rows" do
+    table = "legacy_snapshot_list_test"
+    reader = {Store.Postgres, {ScanRepo, table: table}}
+    visible = ["", "a", "exagent.scope.v1", "exagent.scope.v2:x", "EXAGENT.SCOPE.V1:x", "é"]
+    {:ok, scoped} = ExAgent.RuntimeIdentity.key("other", :agent, "a")
+    reserved = [scoped, "exagent.scope.v1:", "exagent.scope.v1:!"]
+
+    assert {:ok, :done} =
+             @repo.transaction(fn ->
+               @repo.query!(
+                 "CREATE TEMP TABLE #{table} (LIKE exagent_snapshots INCLUDING ALL) ON COMMIT DROP"
+               )
+
+               for id <- visible ++ reserved do
+                 snap = Snapshot.new(agent_id: id)
+                 :ok = Store.Postgres.save_agent_snapshot({@repo, table: table}, snap)
+               end
+
+               @repo.query!(
+                 "INSERT INTO #{table} (key, data) VALUES ('session:a', '{}'), ('agent:broken', '{'), ('agent:swapped', $1)",
+                 [Snapshot.serialize(Snapshot.new(agent_id: "different"))]
+               )
+
+               result = Store.list_agent_snapshots(reader)
+               assert Enum.sort(Enum.map(result, & &1.agent_id)) == Enum.sort(visible)
+               assert_received :scan_query
+               refute_received :scan_query
+
+               for id <- visible ++ ["broken", "swapped"] do
+                 key = "agent:" <> id
+                 assert_received {:scan_row, ^key, _}
+               end
+
+               refute_received {:scan_row, _, _}
+               raw = Store.Postgres.list_agent_snapshots({@repo, table: table})
+               assert Enum.sort(Enum.map(raw, & &1.agent_id)) == Enum.sort(visible ++ reserved)
+               :done
+             end)
+
+    assert Store.list_agent_snapshots(reader) == []
+  end
+
+  test "a scoped snapshot list reads its rows once and checks their stored IDs" do
+    table = "exagent_snapshot_list_test"
+    # These encoded prefixes differ only at a base64url underscore (a SQL LIKE wildcard).
+    namespace = "%_Ŀ"
+    other = "%_ľ"
+    store = {Store.Postgres, {@repo, table: table}}
+    reader = Store.scoped({Store.Postgres, {ScanRepo, table: table}}, namespace)
+
+    assert {:ok, :done} =
+             @repo.transaction(fn ->
+               @repo.query!(
+                 "CREATE TEMP TABLE #{table} (LIKE exagent_snapshots INCLUDING ALL) ON COMMIT DROP"
+               )
+
+               for ns <- [namespace, other, nil] do
+                 :ok =
+                   Store.save_agent_snapshot(
+                     Store.scoped(store, ns),
+                     Snapshot.new(agent_id: "one", metadata: %{"owner" => ns})
+                   )
+               end
+
+               {:ok, own} = ExAgent.RuntimeIdentity.key(namespace, :agent, "one")
+               {:ok, bad} = ExAgent.RuntimeIdentity.key(namespace, :agent, "wrong")
+
+               @repo.query!(
+                 "INSERT INTO #{table} (key, data) SELECT $1, data FROM #{table} WHERE key = $2",
+                 ["agent:" <> bad, "agent:" <> own]
+               )
+
+               assert [%Snapshot{agent_id: "one", metadata: %{"owner" => ^namespace}}] =
+                        Store.list_agent_snapshots(reader)
+
+               assert_received :scan_query
+               refute_received :scan_query
+               assert_received {:scan_row, "agent:" <> ^own, _}
+               assert_received {:scan_row, "agent:" <> ^bad, _}
+               refute_received {:scan_row, _, _}
+               :done
+             end)
+  end
+
+  test "a physical scan advances over foreign rows without transferring their payloads" do
+    table = "exagent_scan_projection_test"
+    namespace = "review_\"á"
+    other = namespace <> "x"
+    writer = Store.scoped({Store.Postgres, {@repo, table: table}}, namespace)
+    foreign = Store.scoped({Store.Postgres, {@repo, table: table}}, other)
+    reader = Store.scoped({Store.Postgres, {ScanRepo, table: table}}, namespace)
+
+    assert {:ok, :done} =
+             @repo.transaction(fn ->
+               @repo.query!(
+                 "CREATE TEMP TABLE #{table} (LIKE exagent_snapshots INCLUDING ALL) ON COMMIT DROP"
+               )
+
+               payload = String.duplicate("x", 131_072)
+
+               foreign_keys =
+                 for n <- 1..8 do
+                   id = "foreign-#{n}"
+
+                   :ok =
+                     Store.save_agent_snapshot(
+                       foreign,
+                       Snapshot.new(agent_id: id, metadata: %{body: payload})
+                     )
+
+                   {:ok, encoded} = ExAgent.RuntimeIdentity.key(other, :agent, id)
+                   "agent:" <> encoded
+                 end
+
+               {:ok, _} =
+                 Store.transition(
+                   writer,
+                   :agent,
+                   "own",
+                   :absent,
+                   ExAgent.Test.ContinuationFixtures.create("own")
+                 )
+
+               snapshot = %ExAgent.Session.Snapshot{
+                 session_id: "session",
+                 participants: [%{id: "h", kind: :human}],
+                 status: :running,
+                 current: "h",
+                 policy_mod: "Example",
+                 policy_state: %{}
+               }
+
+               create =
+                 put_in(
+                   ExAgent.Test.ContinuationFixtures.create("session"),
+                   ["payload", "snapshot"],
+                   ExAgent.Continuation.Record.snapshot_data(snapshot)
+                 )
+
+               {:ok, _} = Store.transition(writer, :session, "session", :absent, create)
+
+               pages =
+                 Stream.unfold(:first, fn
+                   nil ->
+                     nil
+
+                   cursor ->
+                     after_key = if cursor == :first, do: nil, else: cursor
+
+                     {:ok, page} =
+                       Store.scan_records(reader, %{
+                         limit: 2,
+                         after: after_key
+                       })
+
+                     %{rows: rows} =
+                       @repo.query!(
+                         "SELECT key, data FROM #{table} WHERE key > $1 ORDER BY key LIMIT $2",
+                         [after_key || "", 2]
+                       )
+
+                     expected_cursor = if length(rows) == 2, do: hd(List.last(rows))
+                     original = Enum.map(rows, fn [key, bytes] -> {key, bytes} end)
+
+                     assert {:ok, ^page} =
+                              ExAgent.Continuation.Storage.page(
+                                original,
+                                namespace,
+                                expected_cursor
+                              )
+
+                     {page, page.cursor}
+                 end)
+                 |> Enum.take(6)
+
+               assert List.last(pages).cursor == nil
+               assert Enum.any?(pages, &(&1.records == [] and is_binary(&1.cursor)))
+               keys = for page <- pages, record <- page.records, do: record["key"]
+               assert keys == [[namespace, "agent", "own"], [namespace, "session", "session"]]
+
+               foreign_bytes =
+                 for key <- foreign_keys do
+                   assert_receive {:scan_row, ^key, bytes}
+                   bytes
+                 end
+
+               assert Enum.sum(foreign_bytes) == 0
+               {:ok, own} = ExAgent.RuntimeIdentity.key(namespace, :agent, "own")
+
+               @repo.query!("UPDATE #{table} SET data = $1 WHERE key = $2", [
+                 "{broken",
+                 "agent:" <> own
+               ])
+
+               assert {:error, :invalid_record} = Store.scan_records(reader)
+               :done
+             end)
+  end
+
   describe "Postgres — save / load / delete" do
     test "round-trips a snapshot keyed by agent_id" do
       id = unique_id("pg_rt")

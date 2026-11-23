@@ -73,15 +73,26 @@ defmodule ExAgent.Continuation.Writer do
 
   def config(_), do: {:error, :invalid_continuation_configuration}
 
+  def run_config(opts) do
+    config = opts[:continuation]
+    deadline = opts[:deadline]
+
+    if not is_nil(config) and not is_nil(deadline) and not is_integer(deadline),
+      do: {:error, :invalid_execution_scope_options},
+      else: config(config)
+  end
+
   def bind_deadline(opts) do
-    if is_map(opts[:continuation]) and is_integer(opts[:deadline]) do
+    config = opts[:continuation]
+
+    if is_map(config) and is_integer(opts[:deadline]) and
+         Record.nullable_timestamp?(Map.get(config, :deadline_at)) do
       utc =
         max(
           System.system_time(:millisecond) + opts[:deadline] - System.monotonic_time(:millisecond),
           0
         )
 
-      config = opts[:continuation]
       deadline = if is_integer(config[:deadline_at]), do: min(utc, config.deadline_at), else: utc
       Keyword.put(opts, :continuation, Map.put(config, :deadline_at, deadline))
     else
@@ -314,7 +325,12 @@ defmodule ExAgent.Continuation.Writer do
   def model_begin(nil, _), do: :ok
   def model_begin(pid, state), do: call(pid, {:model_begin, state})
   def model_done(nil, _), do: :ok
-  def model_done(pid, state), do: call(pid, {:model_done, state})
+
+  def model_done(pid, run) do
+    with {:ok, response_json} <- Message.checkpoint_response_json(List.last(run.messages)),
+         do: call(pid, {:model_done, run, response_json})
+  end
+
   def output_resolution(nil, _, _, _, _), do: :ok
 
   def output_resolution(pid, run, decision, parts, output),
@@ -1009,7 +1025,6 @@ defmodule ExAgent.Continuation.Writer do
         {owner, _},
         %{config: %{kind: :composition}} = s
       ) do
-    {run, options} = restrict_node10(s, s.scope.run_id, run, options)
     flow? = root10(s)["frame_version"] == 11
     s = if flow?, do: %{s | step_ticket: s.flow_tickets[ticket]}, else: s
 
@@ -1031,6 +1046,7 @@ defmodule ExAgent.Continuation.Writer do
              do: root10(s)["frontier"]["state"] == "open" and root10(s)["cursor"] == "running",
              else: root10(s)["cursor"] in ["empty", "between_steps"]
            ),
+         {:ok, run, options} <- restrict_node10(s, s.scope.run_id, run, options),
          {:ok, scope} <- ExecutionScope.join_for(s.scope, run.run_id, run.model, options, owner) do
       case attach_step(
              %{s | flow_tickets: Map.delete(s.flow_tickets, ticket)},
@@ -1175,7 +1191,7 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  def handle_call({:model_done, run}, _, s) do
+  def handle_call({:model_done, run, response_json}, _, s) do
     case frame_progress(s, run, "response") do
       {:ok, progress} ->
         payload =
@@ -1183,7 +1199,7 @@ defmodule ExAgent.Continuation.Writer do
             "effect_id" => effect_id(run, "model", run.model_request_id),
             "outcome" =>
               Outcome.model(
-                List.last(run.messages),
+                response_json,
                 Frame.node(progress["runtime"], run.run_id)["model_data"]
               ),
             "snapshot" => snapshot(run, s),
@@ -1673,7 +1689,7 @@ defmodule ExAgent.Continuation.Writer do
              continuation: self(),
              attempt_id: s.record["execution"]["attempt_id"]
          },
-         {:ok, frame} <- Frame.capture(run, config, "request"),
+         {:ok, frame} <- capture_new_delegate(run, config, parent.execution_scope),
          {:ok, tree} <- ExecutionScope.export_tree(s.scope),
          {:ok, schema_hash} <-
            Frame.fingerprint(Map.fetch!(parent.prepared_tools, call.tool_name)),
@@ -1786,12 +1802,7 @@ defmodule ExAgent.Continuation.Writer do
          {:ok, total} <- ExecutionScope.snapshot(s.scope) do
       limits = ExAgent.Continuation.Authority.limits_load(authority["usage"])
 
-      ExAgent.UsageLimits.check_before_request(
-        limits,
-        total.usage,
-        total.request_count,
-        total.cost_cents
-      )
+      ExAgent.UsageLimits.check_ledger_request(limits, total.usage, total.request_count)
     end
   end
 
@@ -2283,14 +2294,14 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp handle10({:model_done, run}, _, s) do
+  defp handle10({:model_done, run, response_json}, _, s) do
     with {:ok, frame} <- Frame.capture(run, node_config(s, run.run_id), "response") do
       {reply, next} =
         write10(
           s,
           "outcome",
           Map.merge(target10(run), %{
-            "response" => Message.to_json([List.last(run.messages)]),
+            "response" => response_json,
             "model_data" => frame["model_data"]
           })
         )
@@ -2472,9 +2483,8 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp handle10({:attach, parent, run, call, config, options}, {owner, _}, s) do
-    {run, options} = restrict_node10(s, parent.run_id, run, options)
-
-    with {:ok, scope} <-
+    with {:ok, run, options} <- restrict_node10(s, parent.run_id, run, options),
+         {:ok, scope} <-
            ExecutionScope.join_for(parent.execution_scope, run.run_id, run.model, options, owner),
          run = %{
            run
@@ -2485,7 +2495,7 @@ defmodule ExAgent.Continuation.Writer do
              continuation_version: root10(s)["frame_version"],
              attempt_id: s.record["execution"]["attempt_id"]
          },
-         {:ok, frame} <- Frame.capture(run, config, "request"),
+         {:ok, frame} <- capture_new_delegate(run, config, parent.execution_scope),
          {:ok, authority} <- ExecutionScope.authority(scope) do
       batch =
         root10(s)["tool_batches"][
@@ -2545,6 +2555,17 @@ defmodule ExAgent.Continuation.Writer do
 
   defp handle10(_, _, s), do: {:reply, {:error, :unsupported_structural_operation}, s}
 
+  defp capture_new_delegate(run, config, parent_scope) do
+    case Frame.capture(run, config, "request") do
+      {:error, _} = error ->
+        with :ok <- ExecutionScope.discard_empty_child(parent_scope, run.execution_scope),
+             do: error
+
+      {:ok, _} = captured ->
+        captured
+    end
+  end
+
   defp restrict_node10(s, parent_id, run, options) do
     root = s.record["execution"]["progress"]["runtime"]
 
@@ -2556,12 +2577,18 @@ defmodule ExAgent.Continuation.Writer do
           do: parent["usage"],
           else: root["children"][parent_id]["frame"]["limits"]["usage"]
 
-      options =
-        Authority.intersect(parent, usage, Keyword.put(options, :usage_limits, run.usage_limits))
+      with :ok <- ExAgent.UsageLimits.validate(run.usage_limits) do
+        options =
+          Authority.intersect(
+            parent,
+            usage,
+            Keyword.put(options, :usage_limits, run.usage_limits)
+          )
 
-      {%{run | usage_limits: options[:usage_limits]}, options}
+        {:ok, %{run | usage_limits: options[:usage_limits]}, options}
+      end
     else
-      {run, options}
+      {:ok, run, options}
     end
   end
 
@@ -3675,13 +3702,5 @@ defmodule ExAgent.Continuation.Writer do
   defp id(prefix),
     do: prefix <> "-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
 
-  defp ref(record, config),
-    do: %{
-      version: 1,
-      id: config.id,
-      record_id: record["record_id"],
-      revision: record["revision"],
-      run_id: record["execution"]["run_id"],
-      attempt_id: record["execution"]["attempt_id"]
-    }
+  defp ref(record, config), do: Record.runtime_reference(record, config.id)
 end

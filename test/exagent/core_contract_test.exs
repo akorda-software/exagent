@@ -1,7 +1,7 @@
 defmodule ExAgent.CoreContractTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Message, Model, RunError, Tool, UsageLimits}
+  alias ExAgent.{Message, Model, RequestError, RunError, Tool, UsageLimits}
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.Models.Test, as: TestModel
 
@@ -239,8 +239,9 @@ defmodule ExAgent.CoreContractTest do
     assert partial.model.index == 1
   end
 
-  test "progress captures a completed effect while a sibling is still running" do
+  test "progress updates a tool result after its hook while a sibling is still running" do
     owner = self()
+    raw = String.duplicate("x", 8_192) <> "host-only-tail"
 
     slow =
       tool("slow", fn _ ->
@@ -251,26 +252,62 @@ defmodule ExAgent.CoreContractTest do
         end
       end)
 
-    fast = tool("fast", fn _ -> "fast done" end)
+    fast = tool("fast", fn _ -> raw end)
+
+    limit =
+      Tool.OutputLimit.new(
+        max_bytes: 256,
+        keep: :head,
+        tools: ["fast"],
+        on_truncate: fn _ ->
+          send(owner, {:shortening, self()})
+
+          receive do
+            :finish -> "see host data"
+          end
+        end
+      )
 
     agent =
       ExAgent.new(
         model: %TestModel{script: [{:tool_calls, [call("slow"), call("fast")]}, "done"]},
-        tools: [slow, fast]
+        tools: [slow, fast],
+        capabilities: [limit]
       )
 
-    task =
-      Task.async(fn -> ExAgent.run(agent, "go", on_progress: &send(owner, {:progress, &1})) end)
+    progress = fn snapshot -> send(owner, {:progress, returns(snapshot)}) end
+    task = Task.async(fn -> ExAgent.run(agent, "go", on_progress: progress) end)
 
-    assert_receive {:slow, slow_pid}
-    assert_receive {:progress, _}
-    partial = await_completed_progress("fast")
+    assert_receive {:slow, slow_pid}, 1_000
+    assert_receive {:shortening, fast_pid}, 1_000
 
-    assert [%Part.ToolReturn{status: :unknown}, %Part.ToolReturn{status: :succeeded}] =
-             returns(partial)
+    assert_receive {:progress,
+                    [
+                      %Part.ToolReturn{tool_name: "slow", status: :unknown},
+                      %Part.ToolReturn{tool_name: "fast", status: :succeeded, content: ^raw}
+                    ]},
+                   1_000
+
+    send(fast_pid, :finish)
+
+    assert_receive {:progress,
+                    [
+                      %Part.ToolReturn{tool_name: "slow", status: :unknown},
+                      %Part.ToolReturn{tool_name: "fast", status: :succeeded, content: shortened}
+                    ]}
+                   when byte_size(shortened) <= 256,
+                   1_000
+
+    assert shortened =~ "see host data"
+    refute shortened =~ "host-only-tail"
 
     send(slow_pid, :finish)
-    assert {:ok, _} = Task.await(task)
+    assert {:ok, %{output: "done"} = result} = Task.await(task)
+
+    assert [
+             %Part.ToolReturn{tool_name: "slow", status: :succeeded},
+             %Part.ToolReturn{tool_name: "fast", status: :succeeded, content: ^shortened}
+           ] = returns(result)
   end
 
   test "after-hook exception and timeout retain the successful effect and usage without replay" do
@@ -457,6 +494,47 @@ defmodule ExAgent.CoreContractTest do
     assert returns(partial) == []
   end
 
+  test "model call IDs must fit in portable history in both run modes" do
+    owner = self()
+
+    write =
+      tool("write", fn _ ->
+        send(owner, :receipt)
+        "saved"
+      end)
+
+    for {id, valid?} <- [
+          {<<"receipt-", 255>>, false},
+          {"注文-7", true},
+          {String.duplicate("é", 256), true},
+          {String.duplicate("é", 256) <> "a", false}
+        ],
+        execute <- [&ExAgent.run/2, &ExAgent.run_stream/2] do
+      model = %TestModel{script: [{:tool_calls, [call("write", %{}, id)]}, "done"]}
+      agent = ExAgent.new(model: model, tools: [write])
+
+      outcome =
+        case execute.(agent, "go") do
+          {_, _} = outcome -> outcome
+          stream -> stream |> Enum.to_list() |> List.last()
+        end
+
+      if valid? do
+        assert {tag, result} = outcome
+        assert tag in [:ok, :result]
+        assert [%Part.ToolReturn{tool_call_id: ^id, status: :succeeded}] = returns(result)
+        assert {:ok, _} = Message.from_json(Message.to_json(result.messages))
+        assert_received :receipt
+      else
+        assert {:error, %RunError{reason: :invalid_tool_call_id, partial: partial}} = outcome
+        assert partial.request_count == 1
+        assert partial.pending_response.parts == []
+        assert returns(partial) == []
+        refute_received :receipt
+      end
+    end
+  end
+
   test "batch limits and exhausted structured validation leave paired history" do
     safe = tool("safe", fn _ -> flunk("limit must prevent effect") end)
     model = %TestModel{script: [{:tool_calls, [call("safe"), call("safe")]}]}
@@ -617,15 +695,42 @@ defmodule ExAgent.CoreContractTest do
   end
 
   test "suspended public enumeration makes no further progress until demand" do
-    source = %Source{owner: self(), events: [{:text_delta, "one"}, {:text_delta, "two"}]}
-    stream = ExAgent.run_stream(ExAgent.new(model: source), "go")
+    source = %Source{owner: self()}
+    final = response([%Part.Text{content: "onetwo"}])
+    events = [{:text_delta, "one"}, {:text_delta, "two"}, {:response, final, source}]
+    stream = ExAgent.run_stream(ExAgent.new(model: %{source | events: events}), "go")
 
-    assert {:suspended, {:delta, "one"}, continuation} =
-             Enumerable.reduce(stream, {:cont, nil}, fn event, _ -> {:suspend, event} end)
+    assert {:suspended, [{:delta, "one"}] = first, continuation} =
+             Enumerable.reduce(stream, {:cont, []}, fn
+               {:delta, "one"} = event, acc -> {:suspend, [event | acc]}
+               event, acc -> {:cont, [event | acc]}
+             end)
 
     assert_receive {:source_event, 0}
+    sup = start_supervised!(Task.Supervisor)
+
+    for instruction <- [:cont, :halt] do
+      task =
+        Task.Supervisor.async_nolink(sup, fn ->
+          try do
+            continuation.({instruction, first})
+          rescue
+            error in ArgumentError -> error
+          end
+        end)
+
+      assert %ArgumentError{
+               message: "a suspended run stream can only be resumed or halted by its owner"
+             } = Task.await(task, 1_000)
+    end
+
     refute_receive {:source_event, 1}
-    assert {:halted, nil} = continuation.({:halt, nil})
+    refute_received {:closed, _}
+
+    assert {:halted,
+            [{:result, %{output: "onetwo", status: :succeeded}}, delta: "two", delta: "one"]} =
+             continuation.({:cont, first})
+
     assert_receive {:closed, _}
   end
 
@@ -655,23 +760,125 @@ defmodule ExAgent.CoreContractTest do
   end
 
   test "stream error is one terminal and retains provisional text and cumulative usage" do
+    owner = self()
+    request_error = %RequestError{provider: :test, reason: :lost, status: 503}
+
+    estimate_cost = fn usage ->
+      send(owner, {:price, usage.input_tokens, usage.output_tokens})
+      usage.input_tokens + usage.output_tokens
+    end
+
+    events = [
+      {:usage, %Usage{input_tokens: 2, output_tokens: 1}},
+      {:usage, %Usage{input_tokens: 2, output_tokens: 3}},
+      {:text_delta, "partial"}
+    ]
+
+    for {terminal, reason} <- [
+          {[{:error, :lost}], :lost},
+          {[{:error, request_error}], request_error},
+          {[], :incomplete_stream}
+        ] do
+      source = %Source{owner: owner, events: events ++ terminal}
+
+      assert [
+               {:delta, "partial"},
+               {:error, %RunError{reason: {:model_request_failed, ^reason}, partial: partial}}
+             ] =
+               ExAgent.new(model: source)
+               |> ExAgent.run_stream("go", estimate_cost: estimate_cost)
+               |> Enum.to_list()
+
+      assert %Usage{input_tokens: 2, output_tokens: 3, accounting: accounting} = partial.usage
+      assert %{"input" => "partial", "output" => "partial"} = accounting["availability"]
+      assert %{"availability" => "partial", "subtotal_cents" => 5} = accounting["cost"]
+      assert partial.cost_cents == nil
+      assert partial.usage_status == :partial
+      assert Response.text(partial.pending_response) == "partial"
+      refute Enum.any?(partial.messages, &match?(%Response{}, &1))
+      assert_received {:price, 2, 1}
+      assert_received {:price, 2, 3}
+      refute_received {:price, _, _}
+    end
+  end
+
+  test "a failed stream prices usage explicitly supplied in its partial response" do
+    owner = self()
+    usage = %Usage{input_tokens: 3, output_tokens: 2}
+    response = Message.new_response([%Part.Text{content: "later"}], usage: usage)
+    error = %RequestError{provider: :test, reason: :lost, partial_response: response}
+
+    source = %Source{
+      owner: owner,
+      events: [{:usage, %Usage{input_tokens: 2, output_tokens: 1}}, {:error, error}]
+    }
+
+    estimate_cost = fn usage ->
+      send(owner, {:price, usage.input_tokens, usage.output_tokens})
+      usage.input_tokens + usage.output_tokens
+    end
+
+    assert [{:error, %RunError{partial: partial}}] =
+             ExAgent.new(model: source)
+             |> ExAgent.run_stream("go", estimate_cost: estimate_cost)
+             |> Enum.to_list()
+
+    assert %Usage{input_tokens: 3, output_tokens: 2} = partial.usage
+    assert partial.usage.accounting["cost"]["subtotal_cents"] == 5
+    assert partial.cost_cents == nil
+    assert Response.text(partial.pending_response) == "later"
+    assert_received {:price, 2, 1}
+    assert_received {:price, 3, 2}
+    refute_received {:price, _, _}
+  end
+
+  test "direct streaming preserves failure evidence with or without a progress callback" do
     source = %Source{
       owner: self(),
       events: [
-        {:usage, %Usage{input_tokens: 2, output_tokens: 1}},
+        {:thinking_delta, "first "},
+        {:text_delta, "partial "},
         {:usage, %Usage{input_tokens: 2, output_tokens: 3}},
-        {:text_delta, "partial"},
+        {:thinking_delta, "thought"},
+        {:text_delta, "answer"},
         {:error, :lost}
       ]
     }
 
-    events = ExAgent.new(model: source) |> ExAgent.run_stream("go") |> Enum.to_list()
-    assert [{:delta, "partial"}, {:error, %RunError{partial: partial}}] = events
-    assert partial.usage.input_tokens == 2
-    assert partial.usage.output_tokens == 3
-    assert Response.text(partial.pending_response) == "partial"
-    refute Enum.any?(partial.messages, &match?(%Response{}, &1))
-    assert partial.usage_status == :partial
+    agent = ExAgent.new(model: source)
+
+    opts = [
+      stream_text: true,
+      estimate_cost: fn usage -> usage.input_tokens + usage.output_tokens end
+    ]
+
+    projections =
+      for progress_opts <- [[], [on_progress: fn _ -> :ok end]] do
+        assert {:error, %RunError{reason: {:model_request_failed, :lost}, partial: partial}} =
+                 ExAgent.run(agent, "go", opts ++ progress_opts)
+
+        Map.take(partial, [:pending_response, :usage, :usage_status, :cost_cents, :cost_status])
+      end
+
+    assert [without_callback, with_callback] = projections
+    assert without_callback == with_callback
+
+    assert %{
+             pending_response: %Response{
+               parts: [
+                 %Part.Text{content: "partial answer"},
+                 %Part.Thinking{content: "first thought"}
+               ]
+             },
+             usage: %Usage{
+               input_tokens: 2,
+               output_tokens: 3,
+               accounting: %{"cost" => %{"availability" => "partial", "subtotal_cents" => 5}}
+             },
+             usage_status: :partial,
+             cost_cents: nil,
+             cost_status: :unknown
+           } = without_callback
   end
 
   test "terminal response reconciles cumulative usage once and supplies final model" do
@@ -734,6 +941,22 @@ defmodule ExAgent.CoreContractTest do
     refute_receive {:text, "thought"}
   end
 
+  test "a raising text observer preserves the delta and successful terminal" do
+    owner = self()
+
+    observer = fn chunk ->
+      send(owner, {:observed, chunk})
+      raise "display failure"
+    end
+
+    agent = ExAgent.new(model: %TestModel{label: "answer"})
+
+    assert [{:delta, "answer"}, {:result, %{status: :succeeded, output: "answer"}}] =
+             ExAgent.run_stream(agent, "go", deps: %{on_text_delta: observer}) |> Enum.to_list()
+
+    assert_received {:observed, "answer"}
+  end
+
   defmodule ToolPreviewSource do
     @behaviour ExAgent.Model
     defstruct [:owner, :final]
@@ -789,9 +1012,9 @@ defmodule ExAgent.CoreContractTest do
                [Message.new_request([part])] |> Message.to_json() |> Message.from_json()
     end
 
-    assert {:error, {:invalid_message, _}} =
+    assert {:error, {:invalid_message, ~s(invalid tool return status: "bogus")}} =
              Message.from_json(
-               ~s([{"__type__":"request","parts":[{"__type__":"tool_return","status":"bogus"}]}])
+               ~s([{"__type__":"request","parts":[{"__type__":"tool_return","content":null,"status":"bogus"}]}])
              )
   end
 
@@ -900,16 +1123,5 @@ defmodule ExAgent.CoreContractTest do
           do: p.tool_call_id
 
     assert Enum.sort(calls) == Enum.sort(resolved)
-  end
-
-  defp await_completed_progress(name) do
-    receive do
-      {:progress, partial} ->
-        if Enum.any?(returns(partial), &(&1.tool_name == name and &1.status == :succeeded)),
-          do: partial,
-          else: await_completed_progress(name)
-    after
-      1_000 -> flunk("completed tool progress not observed")
-    end
   end
 end

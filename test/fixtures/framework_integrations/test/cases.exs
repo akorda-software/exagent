@@ -73,6 +73,17 @@ defmodule FrameworkIntegrations.Cases do
     assert pending =~ "Approve: effect {}"
     assert Host.counts(target.reference) == %{"request" => 1, "effect" => 0}
 
+    session = %{"session_ref" => target.reference, "access" => "owner"}
+    {:ok, socket} = FrameworkIntegrations.Live.mount(%{}, session, %Phoenix.LiveView.Socket{})
+    resuming = Phoenix.Component.assign(socket, :resuming, true)
+
+    assert {:noreply, %{assigns: %{resuming: false, notice: "resume paused", approvals: [_]}}} =
+             FrameworkIntegrations.Live.handle_async(
+               :resume,
+               {:ok, {:ok, %{status: :paused}}},
+               resuming
+             )
+
     assert_received {:exagent_event,
                      %Event{
                        namespace: "alpha",
@@ -105,6 +116,55 @@ defmodule FrameworkIntegrations.Cases do
       live_view_connection: "routed LiveViewTest channel",
       resume: "start_async + public Server.resume"
     })
+  end
+
+  @tag :liveview
+  test "an external cancellation refreshes the active view from the stored run" do
+    target = Host.put("live-cancel", "alpha")
+    observer = self()
+
+    wait_for_cancel = fn _, _ ->
+      send(observer, :model_request_started)
+
+      receive do
+        :release -> "completed"
+      after
+        5_000 -> raise "model request was not cancelled"
+      end
+    end
+
+    agent = %{target.agent | model: %ExAgent.Models.Test{script: [wait_for_cancel]}}
+    server = start_server(%{target | agent: agent})
+    Host.server(target.reference, server)
+    topic = Event.agent_topic(target.agent_id, target.namespace)
+    :ok = Phoenix.PubSub.subscribe(target.pubsub, topic)
+    {:ok, view, _} = connect_view(target.reference)
+    assert element(view, "#run") |> render_click() =~ "admitted"
+
+    assert_receive :model_request_started, 2_000
+    assert_receive {:exagent_event, %Event{type: :run_started, run_id: run_id}}
+    assert :ok = Server.abort_run(server, run_id)
+    assert {:ok, %{status: :uncertain}} = Server.continuation(server)
+    html = wait_status(view, "uncertain")
+    assert html =~ ~s(id="status">blocked)
+    assert text_count(html, "history-count") == length(Server.history(server))
+  end
+
+  @tag :liveview
+  test "a second reviewer sees a committed decision without clicking refresh" do
+    target = live_target("shared-review", "alpha")
+    {:ok, first, _} = connect_view(target.reference)
+    element(first, "#run") |> render_click()
+    wait_status(first, "pending")
+
+    {:ok, second, _} = connect_view(target.reference)
+    assert wait_status(second, "pending") =~ "Approve: effect {}"
+    assert Host.counts(target.reference) == %{"request" => 1, "effect" => 0}
+
+    element(first, "button[phx-click=approve]") |> render_click()
+    wait_status(second, "approved")
+    refute has_element?(second, "button[phx-click=approve]")
+    assert Host.counts(target.reference) == %{"request" => 1, "effect" => 0}
   end
 
   @tag :liveview
@@ -147,6 +207,30 @@ defmodule FrameworkIntegrations.Cases do
         "extra-namespace"
       ]
     })
+  end
+
+  @tag :liveview
+  test "the resolved Server must be the requested conversation within its namespace" do
+    a = live_target("conversation-a", "alpha")
+    b = live_target("conversation-b", "alpha")
+    assert %{agent_id: "conversation-a", namespace: "alpha"} = Server.health(a.server)
+    assert %{agent_id: "conversation-b", namespace: "alpha"} = Server.health(b.server)
+    {:ok, open_a, _} = connect_view(a.reference)
+    {:ok, open_b, _} = connect_view(b.reference)
+    assert element(open_b, "#run") |> render_click() =~ "admitted"
+    assert wait_status(open_b, "pending") =~ "Approve: effect"
+
+    Host.server(a.reference, b.server)
+    refreshed = element(open_a, "#refresh") |> render_click()
+    assert refreshed =~ "unauthorized"
+    refute refreshed =~ "Approve: effect"
+    refute has_element?(open_a, "#resume")
+    {:ok, new_view, html} = connect_view(a.reference)
+    assert html =~ "unauthorized"
+    assert text_count(html, "history-count") == 0
+    refute has_element?(new_view, "#run")
+    assert Host.counts(a.reference) == %{"request" => 0, "effect" => 0}
+    assert Host.counts(b.reference) == %{"request" => 1, "effect" => 0}
   end
 
   @tag :liveview
@@ -261,24 +345,39 @@ defmodule FrameworkIntegrations.Cases do
     assert %{success: 1, failure: 0} = Oban.drain_queue(@oban, queue: :continuations)
     assert Repo.get!(Oban.Job, first.id).attempt == 2
     assert Host.counts(target.reference) == %{"request" => 1, "effect" => 0}
-    {:ok, %{record: record}} = Continuation.get(target.continuation.store, target.agent_id)
-    [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+    store = target.continuation.store
+    {:ok, pending} = Continuation.get(store, target.agent_id)
+    {:ok, [request]} = Continuation.pending_approvals(store, target.agent_id)
     {:ok, context} = Host.open(%{"session_ref" => target.reference, "access" => "owner"})
 
-    assert {:ok, _} =
-             Continuation.decide(target.continuation.store, target.agent_id, :approve,
-               record_id: record["record_id"],
-               revision: record["revision"],
-               operation_id: "job-approval",
-               approval_id: approval_id,
-               payload_hash: approval["payload_hash"],
-               actor: context.actor,
-               authorize: fn actor, action, requested ->
-                 Host.authorize(context, actor, action, requested)
-               end
-             )
+    approve_and_enqueue = fn ->
+      assert {:ok, %{status: :approved, continuation: reference, replayed: false}} =
+               Continuation.decide(store, request, :approve,
+                 actor: context.actor,
+                 authorize: fn actor, action, requested ->
+                   Host.authorize(context, actor, action, requested)
+                 end
+               )
 
-    :ok = Oban.retry_job(@oban, first.id)
+      assert reference
+      Oban.insert!(@oban, Worker.new(%{"reference" => target.reference}))
+    end
+
+    assert {:error, {:injected_failure, rolled_back_id}} =
+             Repo.transaction(fn ->
+               job = approve_and_enqueue.()
+               assert {:ok, %{status: :approved}} = Continuation.get(store, target.agent_id)
+               assert Repo.get!(Oban.Job, job.id).state == "available"
+               Repo.rollback({:injected_failure, job.id})
+             end)
+
+    assert {:ok, ^pending} = Continuation.get(store, target.agent_id)
+    assert is_nil(Repo.get(Oban.Job, rolled_back_id))
+    assert Host.counts(target.reference) == %{"request" => 1, "effect" => 0}
+
+    assert {:ok, wake} = Repo.transaction(approve_and_enqueue)
+    assert {:ok, %{status: :approved}} = Continuation.get(store, target.agent_id)
+    assert Repo.get!(Oban.Job, wake.id).state == "available"
     assert %{success: 1, failure: 0} = Oban.drain_queue(@oban, queue: :continuations)
 
     assert {:ok, %{status: :completed, record: completed}} =
@@ -289,7 +388,8 @@ defmodule FrameworkIntegrations.Cases do
     assert %{success: 1, failure: 0} = Oban.drain_queue(@oban, queue: :continuations)
     {:ok, duplicate} = Oban.insert(@oban, Worker.new(%{"reference" => target.reference}))
     assert %{success: 1, failure: 0} = Oban.drain_queue(@oban, queue: :continuations)
-    assert Repo.get!(Oban.Job, first.id).attempt == 4
+    assert Repo.get!(Oban.Job, first.id).attempt == 3
+    assert Repo.get!(Oban.Job, wake.id).attempt == 1
     assert Repo.get!(Oban.Job, duplicate.id).attempt == 1
     assert Host.counts(target.reference) == %{"request" => 2, "effect" => 1}
     {:ok, %{record: unchanged}} = Continuation.get(target.continuation.store, target.agent_id)
@@ -305,6 +405,7 @@ defmodule FrameworkIntegrations.Cases do
       counts: Host.counts(target.reference),
       jobs: rows,
       deliveries: 5,
+      decision_and_job_rolled_back_together: true,
       engine: "Oban.Engines.Basic; controlled public drain_queue",
       supervisor_restart: true,
       durable_record_unchanged_on_completed_redelivery: true

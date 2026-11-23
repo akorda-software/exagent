@@ -29,8 +29,8 @@ defmodule ExAgent.Compaction do
   returns and retries. It can under- or over-estimate model tokens, especially
   for different tokenizers, languages and multimodal content; it is not a usage
   or billing counter. The built-in capability also includes advertised tool
-  definitions when using this default estimate. Supply `:token_counter` for a
-  model-specific estimate.
+  definitions and the native output schema when using this default estimate.
+  Supply `:token_counter` for a model-specific estimate.
   """
   @spec estimate_tokens(messages()) :: non_neg_integer()
   def estimate_tokens(messages), do: ExAgent.Compaction.Estimate.messages(messages)
@@ -41,11 +41,15 @@ defmodule ExAgent.Compaction.Summary do
   A compactor that summarizes older messages and keeps a recent window verbatim.
 
   When the history exceeds `:threshold_tokens` (estimated via
-  `ExAgent.Compaction.estimate_tokens/1` by default), everything older than the
-  last `:keep_recent` messages is eligible for the caller's `:summarize` function.
-  Complete tool exchanges, original instructions, and the latest user request are
-  preserved. The recent window expands to avoid splitting calls from results or
-  retries. Older completed exchanges within the current run are also eligible.
+  `ExAgent.Compaction.estimate_tokens/1` by default), the caller's `:summarize`
+  function can replace messages older than the last `:keep_recent`. The recent
+  window expands to keep calls with their results and retries. With an integer
+  window, older completed exchanges within the current run are also eligible.
+
+  A group carrying both instructions and conversation stays intact. A mixed
+  group before the active user request bounds how far back the summary can
+  reach. A mixed group after it bounds how far forward it can reach. This
+  keeps an earlier prompt with system instructions ahead of later updates.
 
   The summary is ordinary user-level context inserted before the active user
   request, never a new System instruction. Pinned messages may exceed the target
@@ -56,11 +60,22 @@ defmodule ExAgent.Compaction.Summary do
 
     * `:threshold_tokens` — non-negative threshold (default `4000`); compact once
       the estimate exceeds it.
-    * `:keep_recent` — non-negative minimum trailing messages kept verbatim
-      (default `6`); zero still retains instructions and the active user request.
-    * `:summarize` — `(old_messages -> summary_text)`. Required to compact; if
-      absent, the projection is left untouched. May also return `{:no_change}`
-      or `{:error, reason}`; other non-string results are rejected.
+    * `:keep_recent` — a non-negative number of trailing messages (default `6`),
+      or `{:turns, n}` to keep the last `n` user turns verbatim (`n >= 1`).
+      A turn begins at a request containing a user part and includes all
+      subsequent messages up to the next such request. For example,
+      `{:turns, 1}` keeps every tool exchange in the active turn. If there
+      are fewer than `n` turns, the whole input is kept. Turn counting sees
+      the incoming projection. Place compaction before capabilities that
+      add synthetic user messages. An integer of zero still retains
+      instructions and the active user request.
+    * `:summarize` — a function of the old messages, optionally taking the
+      effective run deadline as its second argument. The deadline is an absolute
+      monotonic millisecond timestamp on this node, or `nil` when the run has
+      no deadline or the caller uses `compact/2` directly. Required to compact; if
+      absent, the projection is left untouched. Return valid UTF-8 text with
+      at least one non-whitespace character, `{:no_change}` or `{:error, reason}`.
+      Blank or invalid text returns `{:error, :invalid_summary}`.
     * `:token_counter` — `(messages -> non_neg_integer())`, default
       `ExAgent.Compaction.estimate_tokens/1`.
     * `:memo` — an `ExAgent.Compaction.Memo` process (pid or registered name).
@@ -78,13 +93,22 @@ defmodule ExAgent.Compaction.Summary do
   prefix that defeats provider prompt caching.
 
   With `:memo`, the last summary of each conversation is kept with the positions
-  and a digest of the exact messages it replaced. While those messages are still
-  replaceable and unchanged, later requests reuse the same summary text and send
-  the other messages verbatim. `:summarize` runs again only when that projection exceeds the
-  threshold, and then receives the previous summary (as a user context message)
-  followed by the newly replaceable messages, producing one merged summary. A
-  changed or different history never matches a stored digest and is summarized
-  from scratch. Memo failures fall back to an ordinary summary.
+  and a digest of the exact messages it replaced. When they are still the first
+  replaceable messages, unchanged and at the same positions, later requests
+  reuse the summary and send the other messages verbatim. If that projection
+  exceeds the threshold and more messages are eligible, `:summarize` receives
+  the previous summary followed by the newly replaceable messages.
+  If an earlier message becomes replaceable (for example, the previous user
+  prompt in a tool-heavy turn), the summarizer receives all eligible original
+  messages in chronological order. Editing a covered message also rebuilds
+  the summary. Changing the summarizer
+  alone can reuse it, so switch to a fresh memo when the summarization
+  instructions, language or model change. Memo failures fall back to an ordinary summary.
+
+  Used as a run capability, Summary caps each memo wait at the remaining
+  run deadline and checks the deadline before calling `:summarize`. A callback
+  already running can finish after the deadline. Give any model or service it
+  calls its own timeout.
 
   ## Wiring
 
@@ -96,9 +120,11 @@ defmodule ExAgent.Compaction.Summary do
         opts: [
           threshold_tokens: 6000,
           keep_recent: 8,
-          summarize: fn old ->
-            {:ok, %{output: text}} = ExAgent.run(summarizer_agent, summarize_prompt(old))
-            text
+          summarize: fn old, deadline ->
+            case ExAgent.run(summarizer_agent, summarize_prompt(old), deadline: deadline) do
+              {:ok, %{output: text}} -> text
+              {:error, reason} -> {:error, reason}
+            end
           end
         ]
       }
@@ -111,8 +137,12 @@ defmodule ExAgent.Compaction.Summary do
   alias ExAgent.Compaction
   alias ExAgent.Compaction.Projection
 
+  @doc "Compact a history with the configured summarizer. A two-argument summarizer receives `nil` for the deadline."
   @impl true
-  def compact(messages, opts) do
+  def compact(messages, opts), do: compact(messages, opts, nil)
+
+  @doc false
+  def compact(messages, opts, deadline) do
     threshold = opts[:threshold_tokens] || 4000
     keep = opts[:keep_recent] || 6
     summarize = opts[:summarize]
@@ -122,15 +152,15 @@ defmodule ExAgent.Compaction.Summary do
       is_nil(summarize) ->
         {:no_change}
 
-      not is_function(summarize, 1) or not is_function(counter, 1) or
-        not is_integer(threshold) or threshold < 0 or not is_integer(keep) or keep < 0 ->
+      not (is_function(summarize, 1) or is_function(summarize, 2)) or not is_function(counter, 1) or
+        not is_integer(threshold) or threshold < 0 or not valid_keep_recent?(keep) ->
         {:error, :invalid_compaction_options}
 
       not valid_memo?(opts[:memo]) ->
         {:error, :invalid_compaction_options}
 
       true ->
-        with {:ok, old_indices} <- Projection.old_indices(messages, keep) do
+        with {:ok, {_, old_indices} = window} <- Projection.summary_window(messages, keep) do
           estimate = counter.(messages)
 
           cond do
@@ -141,13 +171,22 @@ defmodule ExAgent.Compaction.Summary do
               {:no_change}
 
             is_nil(opts[:memo]) ->
-              {old, retained} = split(messages, old_indices)
+              {old, retained} = split(messages, window)
 
-              with {:ok, _text, candidate} <- summarize(old, retained, messages, summarize),
+              with {:ok, _text, candidate} <-
+                     summarize(old, retained, messages, summarize, deadline),
                    do: {:ok, candidate}
 
             true ->
-              memoized(messages, old_indices, opts[:memo], threshold, counter, summarize)
+              memoized(
+                messages,
+                window,
+                opts[:memo],
+                threshold,
+                counter,
+                summarize,
+                deadline
+              )
           end
         end
     end
@@ -158,44 +197,60 @@ defmodule ExAgent.Compaction.Summary do
     kind, reason -> {:error, {:compaction_failed, {kind, reason}}}
   end
 
+  defp valid_keep_recent?({:turns, n}), do: is_integer(n) and n > 0
+  defp valid_keep_recent?(n), do: is_integer(n) and n >= 0
+
   defp valid_memo?(memo),
     do:
       is_nil(memo) or is_pid(memo) or is_atom(memo) or match?({:global, _}, memo) or
         match?({:via, _, _}, memo)
 
-  defp memoized(messages, old_indices, memo, threshold, counter, summarize) do
+  defp memoized(
+         messages,
+         {prefix_length, old_indices} = window,
+         memo,
+         threshold,
+         counter,
+         summarize,
+         deadline
+       ) do
     key = digest(hd(messages))
 
-    case Compaction.Memo.fetch(memo, key) do
+    case Compaction.Memo.fetch(memo, key, deadline) do
       %{indices: [_ | _] = covered_indices, digest: covered, summary: text}
       when is_binary(text) ->
-        covered_set = MapSet.new(covered_indices)
-        newer_indices = Enum.reject(old_indices, &MapSet.member?(covered_set, &1))
-
-        # A new user turn makes earlier positions replaceable, so the covered
-        # positions need not be a prefix; they must all still be replaceable
-        # and hold exactly the messages that were summarized.
-        with true <- length(old_indices) - length(newer_indices) == MapSet.size(covered_set),
-             {replaced, rest} = split(messages, covered_indices),
+        # A newly replaceable user prompt may precede a result already in the
+        # summary. Appending that prompt would reverse their chronology.
+        with true <- nonblank?(text),
+             {:ok, newer_indices} <- drop_covered_prefix(old_indices, covered_indices),
+             {replaced, rest} = split(messages, {prefix_length, covered_indices}),
              true <- digest(replaced) == covered do
           reuse(messages, rest, text, newer_indices, threshold, counter, fn ->
-            newer = Enum.map(newer_indices, &Enum.at(messages, &1))
+            indexed = List.to_tuple(messages)
+            newer = Enum.map(newer_indices, &elem(indexed, &1))
             previous = Projection.insert_summary([], text)
-            remember(messages, old_indices, memo, key, summarize, previous ++ newer)
+            remember(messages, window, memo, key, summarize, previous ++ newer, deadline)
           end)
         else
-          _ -> remember(messages, old_indices, memo, key, summarize, nil)
+          _ -> remember(messages, window, memo, key, summarize, nil, deadline)
         end
 
       _ ->
-        remember(messages, old_indices, memo, key, summarize, nil)
+        remember(messages, window, memo, key, summarize, nil, deadline)
     end
   end
+
+  defp drop_covered_prefix(indices, []), do: {:ok, indices}
+
+  defp drop_covered_prefix([index | indices], [index | covered]),
+    do: drop_covered_prefix(indices, covered)
+
+  defp drop_covered_prefix(_, _), do: :error
 
   # The stored summary covers earlier replaceable messages; the rest is sent
   # verbatim until that projection exceeds the threshold again.
   defp reuse(messages, rest, text, newer_indices, threshold, counter, merge) do
-    candidate = Projection.insert_summary(rest, text)
+    candidate = insert_summary(rest, text)
     estimate = counter.(candidate)
 
     cond do
@@ -210,39 +265,60 @@ defmodule ExAgent.Compaction.Summary do
     end
   end
 
-  defp remember(messages, old_indices, memo, key, summarize, input) do
-    {old, retained} = split(messages, old_indices)
+  defp remember(messages, {_, old_indices} = window, memo, key, summarize, input, deadline) do
+    {old, retained} = split(messages, window)
 
-    with {:ok, text, candidate} <- summarize(input || old, retained, messages, summarize) do
-      Compaction.Memo.store(memo, key, %{
-        indices: old_indices,
-        digest: digest(old),
-        summary: text
-      })
+    with {:ok, text, candidate} <-
+           summarize(input || old, retained, messages, summarize, deadline) do
+      Compaction.Memo.store(
+        memo,
+        key,
+        %{
+          indices: old_indices,
+          digest: digest(old),
+          summary: ExAgent.Retention.detach_binary(text)
+        },
+        deadline
+      )
 
       {:ok, candidate}
     end
   end
 
-  defp split(messages, indices) do
+  defp split(messages, {prefix_length, indices}) do
+    {prefix, window} = Enum.split(messages, prefix_length)
     set = MapSet.new(indices)
 
     {old, retained} =
-      messages
-      |> Enum.with_index()
+      window
+      |> Enum.with_index(prefix_length)
       |> Enum.split_with(fn {_message, index} -> MapSet.member?(set, index) end)
 
-    {Enum.map(old, &elem(&1, 0)), Enum.map(retained, &elem(&1, 0))}
+    {Enum.map(old, &elem(&1, 0)), {prefix, Enum.map(retained, &elem(&1, 0))}}
   end
+
+  defp insert_summary({prefix, rest}, text), do: prefix ++ Projection.insert_summary(rest, text)
 
   defp digest(term),
     do: :crypto.hash(:sha256, :erlang.term_to_binary(term, [:deterministic]))
 
-  defp summarize(old, retained, original, summarize) do
-    case summarize.(old) do
+  defp summarize(old, retained, original, summarize, deadline) do
+    result =
+      cond do
+        ExAgent.ExecutionScope.remaining_timeout(deadline, :infinity) == 0 ->
+          {:error, :deadline_exceeded}
+
+        is_function(summarize, 2) ->
+          summarize.(old, deadline)
+
+        true ->
+          summarize.(old)
+      end
+
+    case result do
       text when is_binary(text) ->
-        if String.valid?(text) do
-          candidate = Projection.insert_summary(retained, text)
+        if String.valid?(text) and nonblank?(text) do
+          candidate = insert_summary(retained, text)
           with :ok <- Projection.validate(original, candidate), do: {:ok, text, candidate}
         else
           {:error, :invalid_summary}
@@ -258,6 +334,8 @@ defmodule ExAgent.Compaction.Summary do
         {:error, :invalid_summary}
     end
   end
+
+  defp nonblank?(text), do: String.trim_leading(text) != ""
 end
 
 defmodule ExAgent.Compaction.Capability do
@@ -273,9 +351,10 @@ defmodule ExAgent.Compaction.Capability do
   Custom compactors retain `compact/2`, but must preserve original instructions,
   the latest user request and complete, unmodified tool exchanges. They must not
   insert new System instructions. With the built-in Summary/default counter,
-  advertised function/output tool schemas also contribute to the rough estimate.
+  advertised tool definitions and the native output schema also contribute
+  to the rough estimate.
   A supplied `:token_counter` retains its one-argument interface and owns its
-  entire estimate; capture tool definitions in its closure when needed.
+  entire estimate; capture tool definitions and the output schema when needed.
 
   Add it to an agent's `:capabilities`:
 
@@ -302,8 +381,7 @@ defmodule ExAgent.Compaction.Capability do
         Map.get(state, :trace_context),
         fn operation ->
           with {:ok, _groups} <- ExAgent.Compaction.Projection.groups(source),
-               {:ok, compacted} <- mod.compact(source, opts),
-               :ok <- ExAgent.Compaction.Projection.validate(source, compacted) do
+               {:ok, compacted} <- compact(mod, source, opts, state) do
             ExAgent.Observability.OpenTelemetry.attributes(operation, %{
               "exagent.compaction.changed" => compacted != source,
               "exagent.compaction.input_messages" => length(source),
@@ -337,13 +415,25 @@ defmodule ExAgent.Compaction.Capability do
     _, _ -> state
   end
 
+  # Summary validates new and merged projections before storing them, and
+  # validates the entire current projection on every memo hit.
+  defp compact(ExAgent.Compaction.Summary, source, opts, %{execution_scope: %{deadline: deadline}}),
+       do: ExAgent.Compaction.Summary.compact(source, opts, deadline)
+
+  defp compact(ExAgent.Compaction.Summary, source, opts, _state),
+    do: ExAgent.Compaction.Summary.compact(source, opts)
+
+  defp compact(mod, source, opts, _state) do
+    with {:ok, compacted} <- mod.compact(source, opts),
+         :ok <- ExAgent.Compaction.Projection.validate(source, compacted),
+         do: {:ok, compacted}
+  end
+
   defp counter_options(ExAgent.Compaction.Summary, opts, state) do
     if opts[:token_counter] do
       opts
     else
-      params = Map.get(state, :params) || %{}
-      tools = Map.get(params, :function_tools, []) ++ Map.get(params, :output_tools, [])
-      overhead = ExAgent.Compaction.Estimate.tools(tools)
+      overhead = ExAgent.Compaction.Estimate.request_parameters(Map.get(state, :params) || %{})
       Keyword.put(opts, :token_counter, &(ExAgent.Compaction.estimate_tokens(&1) + overhead))
     end
   end

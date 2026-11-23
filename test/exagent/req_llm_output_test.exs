@@ -82,6 +82,78 @@ defmodule ExAgent.ReqLLMOutputTest do
   defp native?(:native), do: true
   defp native?(_), do: false
 
+  test "the native output schema contributes to the default compaction threshold" do
+    alias ExAgent.Compaction
+    archive = String.duplicate("archive ", 150)
+
+    history = [
+      Message.new_request([%Part.User{content: archive}]),
+      Message.new_response([%Part.Text{content: "R-73"}])
+    ]
+
+    source = history ++ [Message.new_request([%Part.User{content: "synthetic"}])]
+    schema = Output |> ExAgent.OutputSchema.json_schema() |> Jason.encode!()
+    exact = Compaction.estimate_tokens(source) + div(byte_size(schema) + 3, 4)
+
+    tool =
+      ExAgent.Tool.new(
+        name: "lookup",
+        parameters_json_schema: %{type: "object", properties: %{}},
+        call: fn _, _ -> flunk("unexpected tool call") end
+      )
+
+    owner = self()
+
+    for {limit, tools, opts, compact?} <- [
+          {exact, [], [], false},
+          {exact - 1, [], [], true},
+          {exact, [tool], [], true},
+          {exact - 1, [], [token_counter: &Compaction.estimate_tokens/1], false}
+        ] do
+      summarize = fn old ->
+        send(owner, {:summarized, old})
+        "Receipt R-73"
+      end
+
+      cap = %Compaction.Capability{
+        compactor: Compaction.Summary,
+        opts: [threshold_tokens: limit, keep_recent: 0, summarize: summarize] ++ opts
+      }
+
+      {url, journal} = peer([reply(:native, %{"value" => "accepted"})])
+
+      agent =
+        ExAgent.new(
+          model: model(url),
+          output: Output,
+          output_mode: :native,
+          tools: tools,
+          capabilities: [cap]
+        )
+
+      assert {:ok, %{output: %Output{value: "accepted"}, request_count: 1, messages: canonical}} =
+               execute(agent, :sync, message_history: history)
+
+      assert Enum.take(canonical, length(history)) === history
+      [post] = Agent.get(journal, & &1)
+      assert post["response_format"]["json_schema"]["schema"] == Jason.decode!(schema)
+
+      texts =
+        for %{"role" => role, "content" => text} <- post["messages"],
+            role in ["user", "assistant"],
+            do: text
+
+      if compact? do
+        assert_received {:summarized, ^history}
+        assert [summary, "synthetic"] = texts
+        assert String.ends_with?(summary, "Receipt R-73")
+      else
+        refute_received {:summarized, _}
+        assert texts == [archive, "R-73", "synthetic"]
+      end
+    end
+  end
+
   test "tool/native: empty and embedded/null outputs have parity with exact effective schema" do
     for mode <- [:tool, :native],
         surface <- [:sync, :stream_text, :stream],
@@ -170,27 +242,73 @@ defmodule ExAgent.ReqLLMOutputTest do
     end
   end
 
+  defmodule StateBatch do
+    use Ecto.Schema
+    @primary_key false
+    embedded_schema do
+      field(:states, {:array, Ecto.Enum}, values: [waiting: 0, done: 1])
+    end
+  end
+
+  test "native schema retry identifies the rejected array item in the next request" do
+    invalid = %{"states" => [0, 7]}
+    corrected = %{invalid | "states" => [0, 1]}
+    {url, journal} = peer([reply(:native, invalid), reply(:native, corrected)])
+    agent = ExAgent.new(model: model(url), output: StateBatch, output_mode: :native)
+
+    assert {:ok, %{output: %StateBatch{states: [:waiting, :done]}, request_count: 2}} =
+             execute(agent, :sync, [])
+
+    [_, second] = Agent.get(journal, & &1)
+    assert %{"role" => "user", "content" => feedback} = List.last(second["messages"])
+    assert {:ok, %{"errors" => errors}} = Jason.decode(feedback)
+    assert Enum.any?(errors, &match?(%{"path" => "/states/1", "keyword" => "enum"}, &1))
+  end
+
   test "native never repairs invalid object, null, embeds or incomplete/refused output" do
-    for surface <- [:sync, :stream_text, :stream],
-        content <- [
-          "[]",
-          "[{}]",
-          "null",
-          "1",
-          "true",
-          "\"text\"",
-          "{",
-          ~s({"child":[]}),
-          ~s({"children":null})
-        ] do
+    duplicates = [
+      ~s({"value":"accepted","value":"accepted"}),
+      ~S({"value":"accepted","children":[{"note":"early","\u006eote":"late"}]})
+    ]
+
+    invalid =
+      [
+        "[]",
+        "[{}]",
+        "null",
+        "1",
+        "true",
+        "\"text\"",
+        "{",
+        ~s({"child":[]}),
+        ~s({"children":null})
+      ] ++
+        duplicates
+
+    for surface <- [:sync, :stream_text, :stream], content <- invalid do
       {url, journal} = peer([%{text: content}])
 
       agent =
         ExAgent.new(model: model(url), output: Output, output_mode: :native, output_retries: 0)
 
-      assert {:error, %RunError{partial: partial}} = execute(agent, surface, [])
+      assert {:error, %RunError{partial: partial, reason: reason}} = execute(agent, surface, [])
       assert partial.request_count == 1
       assert length(Agent.get(journal, & &1)) == 1
+
+      cond do
+        content in duplicates ->
+          assert {:unexpected_model_behavior,
+                  {:output_retries_exhausted, [%{path: "", keyword: "uniqueKeys"}]}} = reason
+
+        content in ["{", "[]"] ->
+          assert {:unexpected_model_behavior,
+                  {:output_retries_exhausted,
+                   "Return a JSON object matching the output schema, without fences or repair."}} =
+                   reason
+
+        true ->
+          :ok
+      end
     end
 
     for surface <- [:sync, :stream], finish <- ["length", "content_filter", "unknown"] do

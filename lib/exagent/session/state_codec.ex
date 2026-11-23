@@ -8,7 +8,8 @@ defmodule ExAgent.Session.StateCodec do
   snapshot and roster have been validated and returns `{:ok, application_state}`.
   Callbacks must be pure and must not include credentials in the persisted data.
   The codec module and application structs are never inferred from a snapshot.
-  Callback failures return generic errors without exposing the supplied state.
+  Callback failures and errors converting encoded data to JSON produce generic
+  diagnostics. A checkpoint error still carries the original operation result.
   Successful decode still precedes the policy's separate restore validation.
   Without a codec, the existing JSON representation remains unchanged.
   """
@@ -33,7 +34,7 @@ defmodule ExAgent.Session.StateCodec do
 
   def dump!(module, state) do
     case invoke(module, :encode, state) do
-      {:ok, data} -> ExAgent.SnapshotData.json(data)
+      {:ok, data} -> data
       {:error, _} -> raise ArgumentError, "shared state codec failed to encode"
     end
   end
@@ -44,6 +45,7 @@ defmodule ExAgent.Session.StateCodec do
 
   defp invoke(module, callback, value) do
     case apply(module, callback, [value]) do
+      {:ok, data} when callback == :encode -> {:ok, ExAgent.SnapshotData.json(data)}
       {:ok, _} = result -> result
       {:error, _} -> {:error, :shared_state_codec_failed}
       _ -> {:error, :invalid_shared_state_codec_return}

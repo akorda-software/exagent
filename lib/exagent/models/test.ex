@@ -76,7 +76,7 @@ defmodule ExAgent.Models.Test do
   defp word_chunks(""), do: []
 
   defp word_chunks(text) do
-    String.split(text, ~r/(?<=\s)/, include_captures: true)
+    String.split(text, ~r/(?<=\s)/, trim: true)
   end
 
   @impl true
@@ -101,8 +101,15 @@ defmodule ExAgent.Models.Test do
   end
 
   defp pick(%__MODULE__{script: script, index: idx} = m, messages, params) do
-    item = Enum.at(script, idx)
-    item = resolve_item(item, messages, params)
+    item =
+      case Enum.fetch(script, idx) do
+        {:ok, value} ->
+          resolve_item(value, messages, params)
+
+        :error ->
+          raise ArgumentError, "ExAgent.Models.Test script exhausted at request #{idx + 1}"
+      end
+
     next = %__MODULE__{m | received: [item | m.received], index: idx + 1}
 
     response =
@@ -110,6 +117,7 @@ defmodule ExAgent.Models.Test do
         %Response{} = r -> r
         text when is_binary(text) -> text_response(text)
         {:tool_calls, calls} -> tool_call_response(calls)
+        _ -> raise ArgumentError, "invalid ExAgent.Models.Test response at request #{idx + 1}"
       end
 
     {response, next}

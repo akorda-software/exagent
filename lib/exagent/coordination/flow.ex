@@ -17,6 +17,10 @@ defmodule ExAgent.Coordination.Flow do
   checkpointed host phases: a crash after admission requires explicit recovery
   and never replays an uncertain callback.
 
+  For a confirmed failure of selection or merge, `RunError.partial.error_phase`
+  is `:select` or `:merge`. This field is `nil` for other Flow outcomes.
+  A terminal resume reads the phase and portable error from the record.
+
   Selection and merge are pure trusted host callbacks. Put external effects in
   agent tools, where intent/outcome and approval are journaled. Their explicit
   versions identify the host code; change a version when its behavior changes.
@@ -25,7 +29,9 @@ defmodule ExAgent.Coordination.Flow do
   result and each branch result have separate portable JSON limits of 65,536
   bytes (`:max_result_bytes` and `:max_branch_result_bytes`, which may be lowered). These
   limits do not guarantee admission of every branch/delegation depth into the
-  existing 8 MiB journal. Ordinary scope authority and checkpoint admission apply.
+  existing 8 MiB journal. The complete portable definition, including its fingerprint,
+  must also fit in 65,536 JSON bytes at construction. Ordinary scope authority
+  and checkpoint admission apply.
   """
 
   alias ExAgent.Continuation.{Authority, CompositionRestore, Record, ToolEvidence, Worker, Writer}
@@ -45,7 +51,8 @@ defmodule ExAgent.Coordination.Flow do
     :max_branch_result_bytes,
     :fingerprint
   ]
-  defstruct @enforce_keys ++ [:select, :select_version, :merge, :merge_version]
+  @fields @enforce_keys ++ [:select, :select_version, :merge, :merge_version]
+  defstruct @fields
 
   @keys ~w(flow_definition_version kind id version steps max_concurrency failure_policy max_result_bytes max_branch_result_bytes select_version merge_version fingerprint)
 
@@ -88,7 +95,8 @@ defmodule ExAgent.Coordination.Flow do
            fingerprint: nil
          },
          {:ok, data} <- definition_data(definition),
-         {:ok, fingerprint} <- Record.digest(data) do
+         {:ok, fingerprint} <- Record.digest(data),
+         :ok <- validate_stored(Map.put(data, "fingerprint", fingerprint)) do
       {:ok, %{definition | fingerprint: fingerprint}}
     else
       _ -> {:error, :invalid_flow_definition}
@@ -107,7 +115,8 @@ defmodule ExAgent.Coordination.Flow do
   end
 
   def binding(%__MODULE__{} = definition) do
-    with {:ok, data} <- definition_data(definition),
+    with true <- Enum.all?(@fields, &Map.has_key?(definition, &1)),
+         {:ok, data} <- definition_data(definition),
          {:ok, hash} <- Record.digest(data),
          true <- hash === definition.fingerprint,
          data = Map.put(data, "fingerprint", hash),
@@ -334,7 +343,7 @@ defmodule ExAgent.Coordination.Flow do
           {:error, reason} ->
             with :ok <-
                    Writer.flow_checkpoint(writer, "flow_host_failed", %{
-                     "error" => ToolEvidence.error(reason),
+                     "error" => host_error(reason),
                      "marker" => nil
                    }),
                  do: {:error, reason}
@@ -418,7 +427,7 @@ defmodule ExAgent.Coordination.Flow do
                 kind, reason -> {:error, Retention.reason({kind, reason})}
               end
 
-            send(owner, {:flow_branch_result, self(), result})
+            send(owner, {:flow_branch_result, writer, self(), branch_reply(result)})
           end)
 
         {queue, Map.put(workers, monitor, %{pid: pid, step: step.id, result: nil})}
@@ -435,7 +444,7 @@ defmodule ExAgent.Coordination.Flow do
 
       true ->
         receive do
-          {:flow_branch_result, pid, result} ->
+          {:flow_branch_result, ^writer, pid, result} ->
             workers =
               Map.new(workers, fn {ref, w} ->
                 {ref, if(w.pid == pid, do: %{w | result: result}, else: w)}
@@ -480,6 +489,10 @@ defmodule ExAgent.Coordination.Flow do
     end
   end
 
+  # The Writer already holds the successful output. An uncertain branch can still need its error.
+  defp branch_reply({:ok, _result}), do: {:ok, nil}
+  defp branch_reply(other), do: other
+
   defp merge(d, writer, config) do
     record = Writer.confirmed_record(writer)
 
@@ -495,15 +508,14 @@ defmodule ExAgent.Coordination.Flow do
                  do: terminal(d, Writer.confirmed_record(writer), config)
 
           {:error, reason, marker} ->
-            error =
+            reason =
               if marker,
-                do:
-                  ToolEvidence.error(Retention.error(:output, marker["bytes"], marker["limit"])),
-                else: ToolEvidence.error(reason)
+                do: Retention.error(:output, marker["bytes"], marker["limit"]),
+                else: reason
 
             with :ok <-
                    Writer.flow_checkpoint(writer, "flow_host_failed", %{
-                     "error" => error,
+                     "error" => host_error(reason),
                      "marker" => marker
                    }),
                  do: terminal(d, Writer.confirmed_record(writer), config)
@@ -534,6 +546,19 @@ defmodule ExAgent.Coordination.Flow do
     e -> {:error, {:flow_merge_failed, Retention.reason(e)}, nil}
   catch
     kind, reason -> {:error, {:flow_merge_failed, Retention.reason({kind, reason})}, nil}
+  end
+
+  defp host_error(reason) do
+    message =
+      case reason do
+        :invalid_flow_selection -> "Invalid Flow branch ID."
+        {:flow_selection_failed, _} -> "Flow selector failed."
+        {:flow_merge_failed, _} -> "Flow merge failed."
+        :unrepresentable_flow_result -> "Invalid Flow JSON result."
+        {:retention_limit_exceeded, _} -> "Flow result is too large."
+      end
+
+    %{ToolEvidence.error(reason) | "message" => message}
   end
 
   @doc false
@@ -579,7 +604,15 @@ defmodule ExAgent.Coordination.Flow do
         end
       end)
 
+    error_phase =
+      case frame["flow"]["host_error"]["phase"] do
+        "selecting" -> :select
+        "merging" -> :merge
+        _ -> nil
+      end
+
     base
+    |> Map.put(:error_phase, error_phase)
     |> Map.put(:steps, steps)
     |> Map.put(:branches, outcomes)
     |> Map.put(:output, if(frame && frame["cursor"] == "completed", do: frame["flow"]["result"]))

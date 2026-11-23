@@ -19,8 +19,8 @@ defmodule ExAgent.Event do
     * `id`          — unique event id (`"evt_..."`).
     * `seq`         — monotonic within one emitter incarnation, not durable.
     * `emitter_id`  — identifies that incarnation; changes after a runtime restart.
-    * `type`        — one of the event types listed below.
-    * `source`      — `:run`, `:server`, `:session`, `:coordination`, …
+    * `type`        — identifies the event. Built-in types are listed below.
+    * `source`      — identifies the emitter of each event type.
     * `occurred_at` — `DateTime.utc_now/0` at emission.
     * correlation   — `run_id`, `request_id`, `agent_id`, `session_id`,
                        `participant_id` (any may be `nil`).
@@ -29,29 +29,39 @@ defmodule ExAgent.Event do
     * `payload`     — JSON-encodable map with event-specific data.
     * `metadata`    — free-form, JSON-encodable map.
 
-  ## Event types
+  ## Built-in event types by source
 
-  Loop / run:
+  `:run`
 
-      :run_started · :run_finished · :run_failed
+      :run_started · :run_finished · :run_failed · :run_paused
       :run_step_started · :run_step_finished
       :text_delta · :thinking_delta
       :tool_call_started · :tool_call_finished
-      :usage_updated
-
-  Server runtime:
-
-      :server_request_queued · :server_request_cancelled
       :approval_requested
 
-  Session / coordination:
+  `:server`
 
-      :session_started · :participant_joined · :participant_left
-      :session_turn_changed · :shared_state_updated · :session_closed
+      :server_request_queued · :server_request_cancelled
+      :approval_decided
 
-  Compaction:
+  `:session`
 
-      :compaction_started · :compaction_finished
+      :session_started · :session_paused · :session_resumed · :session_done · :session_closed
+      :participant_joined · :participant_left
+      :session_turn_changed · :shared_state_updated
+
+  `:session_done` reports that the turn policy is exhausted. The Session process
+  stays alive. Read `payload.persistence` for the checkpoint status at that revision.
+
+  On Session events, `participant_id` identifies the member who joined, left
+  or updated shared state. On `:session_turn_changed` it identifies the member
+  receiving the turn. These events also carry the same ID in the payload.
+  Session lifecycle events leave the envelope field `nil`.
+
+  Read the run's usage from `payload.usage` on `:run_finished` and the
+  conversation total from `ExAgent.Server.usage/1`. With OpenTelemetry enabled,
+  inspect the `exagent.compaction` span's `exagent.compaction.changed` attribute
+  to see whether compaction changed the messages sent to the model.
   """
 
   @derive {Jason.Encoder,
@@ -104,7 +114,7 @@ defmodule ExAgent.Event do
           request_id: String.t() | nil,
           agent_id: String.t() | nil,
           session_id: String.t() | nil,
-          participant_id: String.t() | nil,
+          participant_id: ExAgent.Session.TurnPolicy.id() | nil,
           payload: map(),
           metadata: map()
         }
@@ -151,12 +161,20 @@ defmodule ExAgent.Event do
     end
   end
 
-  @doc "JSON projection of a result; deliberately excludes the live model."
+  @doc """
+  JSON projection of a result with the live model omitted. If encoding the output fails, `:output` is
+  `%{serialization_error: true}` and `:output_text` is `nil`. Each history,
+  pending response or usage field that fails conversion is `nil`.
+  The original result remains available to the caller.
+  """
   def result_payload(result) when is_map(result) do
+    output = Map.get(result, :output)
+    projected = json_value(output)
+
     %{
-      output: json_value(Map.get(result, :output)),
-      output_kind: if(is_binary(Map.get(result, :output)), do: :text, else: :structured),
-      output_text: if(is_binary(Map.get(result, :output)), do: result.output, else: nil),
+      output: projected,
+      output_kind: if(is_binary(output), do: :text, else: :structured),
+      output_text: if(is_binary(output) and is_binary(projected), do: projected),
       messages: messages_value(Map.get(result, :messages, [])),
       new_messages: messages_value(Map.get(result, :new_messages, [])),
       pending_response: response_value(Map.get(result, :pending_response)),
@@ -277,8 +295,8 @@ defmodule ExAgent.Event do
 
   defp messages_value(messages) do
     messages |> ExAgent.Message.to_json() |> Jason.decode!()
-  rescue
-    _ -> nil
+  catch
+    _, _ -> nil
   end
 
   defp response_value(nil), do: nil
@@ -294,14 +312,14 @@ defmodule ExAgent.Event do
 
   defp usage_value(usage) do
     ExAgent.SnapshotData.usage_map(usage)
-  rescue
-    _ -> nil
+  catch
+    _, _ -> nil
   end
 
   defp json_value(value) do
     ExAgent.SnapshotData.json(value)
-  rescue
-    _ -> %{serialization_error: true}
+  catch
+    _, _ -> %{serialization_error: true}
   end
 
   @doc false

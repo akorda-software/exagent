@@ -1,5 +1,5 @@
 defmodule ExAgent.Frame10FatalCapacityTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
   @moduletag timeout: 600_000
   alias ExAgent.Frame10FatalCapacityFixture, as: F
   alias ExAgent.{Store, Message}
@@ -92,7 +92,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
 
   defp flow(ns, limit, source \\ :effect) do
     Process.put(:limit, limit)
-    Process.put(:rows, [])
+    F.reset_peak()
     s = Store.scoped({Store.ETS, __MODULE__}, ns)
     r = F.started(s)
     d = "z" <> String.duplicate(<<3>>, 24)
@@ -154,7 +154,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
         F.op(s, r, "call_wrap", F.target(e, "req-" <> e, "fatal"))
       end
 
-    source_rows = Process.get(:rows)
+    source_peak = F.peak()
 
     before_fatal = r
     final = payload(e, "fatal", error()) |> Map.put("result", bounded_return("fatal", tool))
@@ -196,14 +196,13 @@ defmodule ExAgent.Frame10FatalCapacityTest do
     assert r["execution"]["effects"] === before["execution"]["effects"]
     assert F.root(r)["input"] == "root input"
     assert r["execution"]["progress"]["active_budget"]["remaining_ms"] == 59_971
-    {:ok, r, source_rows, Process.get(:rows), s}
+    {:ok, r, source_peak, s}
   catch
     {:rejected, _, _, _} = e -> e
   end
 
   defp boundary(kind) do
-    {:ok, _, sources, _rows, _} = flow("independent-R", Record.max_bytes(), kind)
-    {source_cmd, _, source} = Enum.max_by(sources, &elem(&1, 2))
+    {:ok, _, {source_cmd, source}, _} = flow("independent-R", Record.max_bytes(), kind)
     bound = source - byte_size(to_string(Record.max_bytes())) + byte_size(to_string(source))
     IO.inspect({kind, source_cmd["operation"], bound}, label: "source peak before fatal")
 
@@ -219,7 +218,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
               {limit, cmd["operation"], cmd["payload"]["call_id"], previous["revision"],
                F.root(previous)["frontier"]["fatal"]}
 
-            {:ok, r, _, _, _} ->
+            {:ok, r, _, _} ->
               {limit, r["execution"]["state"]}
           end
 
@@ -246,7 +245,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
     rows =
       for {ns, error} <- [{"nil", nil}, {"error", error()}] do
         Process.put(:limit, Record.max_bytes())
-        Process.put(:rows, [])
+        F.reset_peak()
         s = Store.scoped({Store.ETS, __MODULE__}, ns)
         r = F.started(s)
         r = F.model(s, r, "B", "req-B", [F.call("plain", "one"), F.call("plain", "two")])
@@ -289,7 +288,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
 
   defp success_flow(ns, limit) do
     Process.put(:limit, limit)
-    Process.put(:rows, [])
+    F.reset_peak()
     s = Store.scoped({Store.ETS, __MODULE__}, ns)
     r = F.started(s)
     r = F.model(s, r, "B", "req-B", [F.call("delegate", "child"), F.call("plain", "effect")])
@@ -298,7 +297,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
     r = F.op(s, r, "node_complete", %{"node_id" => "child"})
     r = F.op(s, r, "call_wrap", F.target("B", "req-B", "child"))
     r = wrap(s, r, "B", "effect")
-    sources = Process.get(:rows)
+    source_peak = F.peak()
     before = r
     final = payload("B", "child") |> Map.put("result", bounded_return("child", "delegate"))
     r = F.op(s, r, "call_settle", final)
@@ -324,7 +323,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
     assert is_nil(F.root(r)["frontier"]["fatal"])
     assert Record.cleanup_reserve_bytes(r) >= 0
     assert Record.receipt_reserve(r["execution"]) >= 0
-    {:ok, r, sources}
+    {:ok, r, source_peak}
   catch
     {:rejected, command, reason, previous} = rejected ->
       IO.inspect({command["operation"], reason, previous["revision"]},
@@ -336,8 +335,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
 
   test "successful child/effect wrappers retain capacity through consumption at source exact" do
     Process.put(:text, "漢é🌍")
-    {:ok, _, sources} = success_flow("success-R", Record.max_bytes())
-    {cmd, _, source} = Enum.max_by(sources, &elem(&1, 2))
+    {:ok, _, {cmd, source}} = success_flow("success-R", Record.max_bytes())
     limit = source - byte_size(to_string(Record.max_bytes())) + byte_size(to_string(source))
 
     assert {:rejected, rejected, {:error, :record_limit}, _} =
@@ -349,7 +347,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
   end
 
   test "failed original-record certificate rejects hidden histories, sources and state forgery" do
-    {:ok, r, _, _, s} = flow("independent-M", Record.max_bytes())
+    {:ok, r, _, s} = flow("independent-M", Record.max_bytes())
     root = F.root(r)
 
     {model_id, _} =

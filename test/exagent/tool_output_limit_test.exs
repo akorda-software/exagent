@@ -28,6 +28,7 @@ defmodule ExAgent.ToolOutputLimitTest do
       )
 
     assert {:ok, %{output: "done", messages: messages}} = ExAgent.run(agent, "go")
+    assert is_binary(ExAgent.Message.to_json(messages))
 
     for %Request{parts: parts} <- messages,
         %Part.ToolReturn{} = p <- parts,
@@ -66,6 +67,38 @@ defmodule ExAgent.ToolOutputLimitTest do
     end
   end
 
+  test "only oversized valid text invokes on_truncate at the byte boundary" do
+    owner = self()
+
+    limit =
+      OutputLimit.new(
+        max_bytes: 256,
+        on_truncate: fn info ->
+          send(owner, {:truncated, info.bytes})
+          nil
+        end
+      )
+
+    exact = String.duplicate("😀", 64)
+    returns = run([tool("fits", exact), tool("over", exact <> "a")], ["fits", "over"], limit)
+    assert returns["fits"].content == exact
+    preview = returns["over"].content
+    assert String.valid?(preview) and byte_size(preview) <= 256
+    assert preview =~ "of 257 bytes omitted"
+    assert_received {:truncated, 257}
+
+    invalid = %Part.ToolReturn{
+      tool_name: "over",
+      tool_call_id: "over",
+      status: :succeeded,
+      content: exact <> <<255>>
+    }
+
+    call = %Part.ToolCall{tool_name: "over", tool_call_id: "over"}
+    assert {:ok, ^invalid} = OutputLimit.after_tool_execute(limit, nil, call, {:ok, invalid})
+    refute_received {:truncated, _}
+  end
+
   test "structured results are limited as their JSON encoding" do
     rows = for i <- 1..500, do: %{"id" => i, "name" => "row #{i}"}
     returns = run([tool("query", rows)], ["query"], OutputLimit.new(max_bytes: 600, keep: :head))
@@ -73,6 +106,49 @@ defmodule ExAgent.ToolOutputLimitTest do
     content = returns["query"].content
     assert is_binary(content) and byte_size(content) <= 600
     assert String.starts_with?(content, ~s([{"id":1,))
+  end
+
+  test "structured results at the byte limit stay intact and one extra byte triggers the hook" do
+    owner = self()
+    text = String.duplicate("€\"\n", 64)
+    fits = %{"text" => text}
+    over = %{"text" => text <> "x"}
+    max = byte_size(Jason.encode!(fits))
+    bytes = max + 1
+
+    limit =
+      OutputLimit.new(
+        max_bytes: max,
+        on_truncate: fn info ->
+          send(owner, {:truncated, info.content, info.bytes})
+          nil
+        end
+      )
+
+    returns = run([tool("fits", fits), tool("over", over)], ["fits", "over"], limit)
+    assert returns["fits"].content === fits
+    assert returns["over"].content == OutputLimit.shorten(Jason.encode!(over), limit, nil)
+    assert_received {:truncated, ^over, ^bytes}
+    refute_received {:truncated, _, _}
+  end
+
+  test "the size check and preview use one invocation of a JSON encoder" do
+    fragment =
+      Jason.Fragment.new(fn _ ->
+        send(self(), :encoded)
+        [?", String.duplicate("x", 255), ?"]
+      end)
+
+    call = %Part.ToolCall{tool_name: "query", tool_call_id: "r"}
+    part = %Part.ToolReturn{tool_name: "query", tool_call_id: "r", content: fragment}
+
+    for max <- [256, 257] do
+      limit = OutputLimit.new(max_bytes: max)
+      assert {:ok, updated} = OutputLimit.after_tool_execute(limit, nil, call, {:ok, part})
+      if max == 257, do: assert(updated === part), else: assert(is_binary(updated.content))
+      assert_received :encoded
+      refute_received :encoded
+    end
   end
 
   test "on_truncate receives the full result and its hint reaches the model" do
@@ -94,12 +170,43 @@ defmodule ExAgent.ToolOutputLimitTest do
     assert byte_size(returns["cmd"].content) <= 512
   end
 
-  test "a long on_truncate hint is cut so the result still fits" do
-    limit = OutputLimit.new(max_bytes: 256, on_truncate: fn _ -> String.duplicate("é", 400) end)
-    returns = run([tool("big", String.duplicate("a", 10_000))], ["big"], limit)
-    content = returns["big"].content
-    assert byte_size(content) <= 256 and String.valid?(content)
-    assert content =~ "bytes omitted"
+  test "a recovery hint is included whole or the preview keeps its original byte budget" do
+    source = tool("read", "BEGIN " <> String.duplicate("ñ€😀", 200) <> " END")
+
+    preview = fn hint ->
+      limit = OutputLimit.new(max_bytes: 256, on_truncate: fn _ -> hint end)
+      run([source], ["read"], limit)["read"].content
+    end
+
+    plain = preview.(nil)
+    assert String.starts_with?(plain, "BEGIN ") and String.ends_with?(plain, " END")
+    long_id = "Fetch the exact ID " <> String.duplicate("abc123", 100)
+    assert preview.(long_id) == plain
+
+    # At exact fit, the notice occupies every byte and the full value is omitted.
+    full_notice = "\n\n[... 1810 of 1810 bytes omitted from this tool result. "
+    suffix = " ...]\n\n"
+    room = 256 - byte_size(full_notice <> suffix)
+    exact = String.duplicate("a", room - byte_size("é")) <> "é"
+    assert preview.(exact) == full_notice <> exact <> suffix
+    assert preview.(exact <> "x") == plain
+    assert preview.(String.duplicate("a", room - 1) <> "é") == plain
+  end
+
+  test "invalid UTF-8 in a recovery hint leaves the same preview as nil" do
+    source = tool("read", "BEGIN " <> String.duplicate("x", 1_000) <> " END")
+
+    [without_hint, invalid_hint] =
+      for hint <- [nil, <<"Read receipt A", 255, "B">>] do
+        limit = OutputLimit.new(max_bytes: 256, on_truncate: fn _ -> hint end)
+        run([source], ["read"], limit)["read"].content
+      end
+
+    assert invalid_hint == without_hint
+    assert String.starts_with?(invalid_hint, "BEGIN ")
+    assert String.ends_with?(invalid_hint, " END")
+    assert invalid_hint =~ "bytes omitted"
+    refute invalid_hint =~ "Read receipt A"
   end
 
   test "only selected tools and successful results are limited" do
@@ -128,5 +235,72 @@ defmodule ExAgent.ToolOutputLimitTest do
     for opts <- [[max_bytes: 10], [keep: :middle], [tools: [:atom]], [on_truncate: fn -> nil end]] do
       assert_raise ArgumentError, fn -> OutputLimit.new(opts) end
     end
+  end
+
+  test "empty and malformed name filters have consistent semantics at construction and use" do
+    alias ExAgent.Tool.RepeatGuard
+
+    part = %Part.ToolReturn{
+      tool_name: "later",
+      tool_call_id: "r",
+      content: String.duplicate("x", 512)
+    }
+
+    for {filter, bytes} <- [
+          {[], 512},
+          {{:except, []}, 256},
+          {:all, 256},
+          {["later", "later", <<255>>], 256}
+        ] do
+      assert %RepeatGuard{tools: ^filter} = RepeatGuard.new(tools: filter)
+      limit = OutputLimit.new(tools: filter, max_bytes: 256)
+      assert {:ok, limited} = OutputLimit.after_tool_execute(limit, nil, part, {:ok, part})
+      assert byte_size(limited.content) == bytes
+    end
+
+    for filter <- [
+          ["a" | :tail],
+          {:except, :all},
+          {:except, ["a" | :tail]},
+          {:except, [:atom]},
+          {:other, []}
+        ] do
+      assert_raise ArgumentError, fn -> OutputLimit.new(tools: filter) end
+      assert_raise ArgumentError, fn -> RepeatGuard.new(tools: filter) end
+
+      assert_raise ArgumentError, fn ->
+        OutputLimit.after_tool_execute(%OutputLimit{tools: filter}, nil, part, {:ok, part})
+      end
+
+      assert_raise ArgumentError, fn ->
+        RepeatGuard.before_model_request(%RepeatGuard{tools: filter}, %{
+          messages: [],
+          request_messages: nil
+        })
+      end
+    end
+  end
+
+  test "duplicate options are rejected before a later value can override the limit" do
+    defaults = [max_bytes: 2048, tools: [], keep: :tail, on_truncate: nil]
+    overrides = [max_bytes: 256, tools: ["log"], keep: :head, on_truncate: fn _ -> "saved" end]
+
+    for {key, _} = option <- overrides do
+      assert_raise ArgumentError, "duplicate Tool.OutputLimit option: #{inspect(key)}", fn ->
+        OutputLimit.new([option | defaults])
+      end
+    end
+
+    opts = Keyword.merge(defaults, overrides)
+    limit = OutputLimit.new(opts)
+    assert limit.max_bytes == 256 and limit.tools == ["log"]
+    assert OutputLimit.new(Map.new(opts)) == limit
+    assert OutputLimit.new(Stream.map(opts, & &1)) == limit
+  end
+
+  test "an unknown field stops option enumeration immediately" do
+    rest = Stream.map([:unused], fn _ -> flunk("read past the invalid field") end)
+    error = assert_raise KeyError, fn -> OutputLimit.new(Stream.concat([max_byte: 256], rest)) end
+    assert error.key == :max_byte
   end
 end

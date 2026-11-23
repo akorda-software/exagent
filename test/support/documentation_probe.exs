@@ -93,6 +93,23 @@ defmodule DocumentationProbe do
     assert output =~ "~~~~text\n[Status](../status.md)\n~~~~"
   end
 
+  test "installation examples use the dependency constraint for this release" do
+    expected = "~> #{Application.spec(:exagent, :vsn)}"
+
+    for {file, heading} <- [
+          {"README.md", "## Installation"},
+          {"README.md", "## Quick start"},
+          {"docs/guides/getting-started.md", "## Install ExAgent"}
+        ] do
+      code = block(file, heading).code
+
+      assert Regex.scan(~r/\{\s*:exagent,\s*"([^"]+)"\s*\}/, code, capture: :all_but_first) == [
+               [expected]
+             ],
+             "#{file} #{heading} must install exagent with #{expected}"
+    end
+  end
+
   test "welcome and getting-started preserve results and stateful model progress" do
     {"a test response", _, diagnostics} =
       evaluate(block("docs/home.md", "## A small, working beginning"))
@@ -159,6 +176,16 @@ defmodule DocumentationProbe do
       clean!(diagnostics)
     end
 
+    snippet =
+      block("docs/guides/models-and-limits.md", "### Copy the tested gateway configuration")
+      |> replace!(~s|System.fetch_env!("OPENROUTER_API_KEY")|, ~s("synthetic-doc-key"))
+
+    {model, _, diagnostics} = evaluate(snippet)
+    profile = ExAgent.Model.profile(model)
+    assert profile.supports_tools and profile.supports_json_schema_output
+    assert model.reasoning_mode == :none
+    clean!(diagnostics)
+
     {1, bindings, diagnostics} =
       evaluate(block("docs/guides/models-and-limits.md", "## Bound requests and tool calls"))
 
@@ -174,7 +201,7 @@ defmodule DocumentationProbe do
     server = Keyword.fetch!(bindings, :server)
 
     try do
-      {"a test response", _, diagnostics} =
+      {{:run_finished, %{output: "a test response"}}, _, diagnostics} =
         evaluate(
           block(
             "docs/guides/runtime-and-events.md",
@@ -188,11 +215,17 @@ defmodule DocumentationProbe do
       ExAgent.AgentSupervisor.stop_agent(server)
     end
 
-    {"Hello from Elixir", bindings, diagnostics} =
-      evaluate(block("docs/guides/runtime-and-events.md", "## Stream a one-shot run"))
+    snippet = block("docs/guides/runtime-and-events.md", "## Stream a one-shot run")
 
-    assert Enum.count(Keyword.fetch!(bindings, :events), &match?({:result, _}, &1)) == 1
-    clean!(diagnostics)
+    printed =
+      capture_io(fn ->
+        {{:result, %{output: "Hello from Elixir", request_count: 1}}, _, diagnostics} =
+          evaluate(snippet)
+
+        clean!(diagnostics)
+      end)
+
+    assert printed == "Hello from Elixir"
   end
 
   test "checkpoint guide confirms data under the documented namespace" do
@@ -254,6 +287,92 @@ defmodule DocumentationProbe do
     clean!(diagnostics)
   end
 
+  test "testing guide requires a successful return for the selected order" do
+    {completed, _, diagnostics} =
+      evaluate(block("docs/guides/testing.md", "### Check that a tool completed"))
+
+    clean!(diagnostics)
+    owner = self()
+
+    calls =
+      for {call_id, id} <- [{"a", 7}, {"b", 9}] do
+        %Part.ToolCall{tool_name: "lookup_order", tool_call_id: call_id, args: %{"id" => id}}
+      end
+
+    for allowed <- [7, 9] do
+      lookup =
+        ExAgent.Tool.new(
+          name: "lookup_order",
+          parameters_json_schema: %{
+            type: "object",
+            properties: %{id: %{type: "integer", enum: [allowed]}},
+            required: ["id"]
+          },
+          call: fn _, %{"id" => id} ->
+            send(owner, {:looked_up, id})
+            "found"
+          end
+        )
+
+      agent =
+        ExAgent.new(model: %TestModel{script: [{:tool_calls, calls}, "done"]}, tools: [lookup])
+
+      rejected =
+        ExAgent.Eval.tool_called("lookup_order",
+          args: &(&1["id"] == 9),
+          status: :validation_error,
+          times: 1
+        )
+
+      report =
+        ExAgent.Eval.run(agent, [ExAgent.Eval.Case.new("two orders", "Look up orders 7 and 9.")],
+          evaluators: [completed, rejected]
+        )
+
+      assert [%{tool_calls: 2, scores: [%{passed: success}, %{passed: invalid}]}] = report.results
+      assert success == (allowed == 9)
+      assert invalid == (allowed == 7)
+      assert_received {:looked_up, ^allowed}
+      refute_received {:looked_up, _}
+    end
+  end
+
+  test "a reviewed memory edit detects changed files when the form is saved" do
+    guide = "docs/guides/memory.md"
+    heading = "## Save a reviewed edit"
+    open_form = block(guide, heading)
+    save = block(guide, heading, 2)
+    memory = :ets
+    scope = "documentation-review"
+    on_exit(fn -> ExAgent.Memory.clear(memory, scope) end)
+
+    {_, bindings, diagnostics} = evaluate(open_form, memory: memory, scope: scope)
+    clean!(diagnostics)
+    first = %{"/memories/note" => "first"}
+    draft = %{"/memories/note" => "reviewed edit"}
+
+    save_form = fn bindings, files ->
+      {result, _, diagnostics} = evaluate(save, Keyword.put(bindings, :edited_files, files))
+      clean!(diagnostics)
+      result
+    end
+
+    assert {:ok, ^first} = save_form.(bindings, first)
+    {_, reviewed, diagnostics} = evaluate(open_form, memory: memory, scope: scope)
+    clean!(diagnostics)
+    concurrent = Map.put(first, "/memories/other", "new")
+
+    assert {:ok, ^concurrent} =
+             ExAgent.Memory.update(memory, scope, fn _ -> {:ok, concurrent} end)
+
+    assert {:error, :stale} = save_form.(reviewed, draft)
+    assert {:ok, ^concurrent} = ExAgent.Memory.files(memory, scope)
+
+    :ok = ExAgent.Memory.clear(memory, scope)
+    assert {:ok, ^first} = save_form.(bindings, first)
+    assert {:ok, ^draft} = save_form.(reviewed, draft)
+  end
+
   test "README one-shot and streaming consume the actual selected codeblocks" do
     block = block("README.md", "## Layer 0 — the one-shot loop")
     {{:ok, %{output: "a test response"} = result}, bindings, warnings} = evaluate(block)
@@ -313,7 +432,7 @@ defmodule DocumentationProbe do
     clean!(warnings)
   end
 
-  test "runtime recipe scopes public events and supports idempotent cancellation" do
+  test "runtime recipe scopes public events and rejects cancellation after completion" do
     recipe = block("docs/guides/migration.md", "### Minimal runtime integration recipe")
     agent = ExAgent.new(model: %TestModel{label: "hello"})
     {handles, _, warnings} = evaluate(recipe, agent: agent)
@@ -324,12 +443,21 @@ defmodule DocumentationProbe do
                     %ExAgent.Event{
                       namespace: ^namespace,
                       request_id: ^request_id,
+                      type: :run_started,
+                      run_id: run_id
+                    }},
+                   1000
+
+    assert_receive {:exagent_event,
+                    %ExAgent.Event{
+                      namespace: ^namespace,
+                      request_id: ^request_id,
                       type: :run_finished,
                       payload: %{output: "hello"}
                     }},
                    1000
 
-    assert :ok = cancel.()
+    assert {:error, :run_not_active} = cancel.(run_id)
     assert %{pending: 0, pending_bytes: 0, namespace: ^namespace} = ExAgent.Server.health(server)
     GenServer.stop(server)
 
@@ -447,7 +575,7 @@ defmodule DocumentationProbe do
     end
   end
 
-  test "MIGRATION failure handling executes both branches with trusted callback placeholders" do
+  test "MIGRATION handles success, approval pause and failure with trusted callback placeholders" do
     snippet = block("docs/guides/migration.md", "## 1. Run failures retain progress")
 
     snippet = %{
@@ -457,7 +585,10 @@ defmodule DocumentationProbe do
     }
 
     agent = ExAgent.new(model: %TestModel{label: "validated"})
-    {{:delivered, "validated"}, _, warnings} = evaluate(snippet, agent: agent, prompt: "go")
+
+    {{:delivered, "validated"}, _, warnings} =
+      evaluate(snippet, agent: agent, prompt: "go", run_opts: [])
+
     clean!(warnings)
     effects = :atomics.new(1, [])
 
@@ -477,9 +608,38 @@ defmodule DocumentationProbe do
 
     agent = ExAgent.new(model: model, tools: [tool])
 
+    start_supervised!({ExAgent.Store.ETS, table: __MODULE__.MigrationStore})
+
+    store = ExAgent.Store.scoped({ExAgent.Store.ETS, __MODULE__.MigrationStore}, "docs")
+
+    continuation = %{
+      store: store,
+      id: "migration",
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 30_000,
+      active_time_limit_ms: 20_000,
+      definition: %{"id" => "docs-template", "version" => "1"},
+      policy: %{"id" => "docs-policy", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      }
+    }
+
+    run_opts = [continuation: continuation, permissions: ExAgent.Permissions.new!(default: :ask)]
+
+    {{:paused, %{id: "migration"}}, _, diagnostics} =
+      evaluate(snippet, agent: agent, prompt: "go", run_opts: run_opts)
+
+    assert {:ok, [_request]} = ExAgent.Continuation.pending_approvals(store, "migration")
+    assert :atomics.get(effects, 1) == 0
+    clean!(diagnostics)
+
     {{:recorded, {:model_request_failed, %RuntimeError{message: "fixture model failure"}},
       partial}, _, diagnostics} =
-      evaluate(snippet, agent: agent, prompt: "go")
+      evaluate(snippet, agent: agent, prompt: "go", run_opts: [])
 
     assert partial.status == :failed
     assert partial.output == nil
@@ -628,10 +788,8 @@ defmodule DocumentationProbe do
       {"docs/guides/mcp.md", "## Connect a stdio server", 1, "external stdio: MCP SDK gate"},
       {"docs/guides/mcp.md", "## Supply an HTTP pool", 1, "Finch child: host supervision gate"},
       {"docs/guides/mcp.md", "## Supply an HTTP pool", 2, "external HTTP: MCP SDK gate"},
-      {"docs/guides/getting-started.md", "## Install ExAgent 2.2", 1,
-       "deps: package consumer gate"},
-      {"docs/guides/getting-started.md", "## Install ExAgent 2.2", 2,
-       "Config: host startup gate"},
+      {"docs/guides/getting-started.md", "## Install ExAgent", 1, "deps: package consumer gate"},
+      {"docs/guides/getting-started.md", "## Install ExAgent", 2, "Config: host startup gate"},
       {"README.md", "## Quick start", 1, "Mix.install: package consumer gate"},
       {"README.md", "## Quick start", 2, "stock tuple with explicit auth: resolution TCP gate"},
       {"README.md", "## Layer 2 — snapshots & resume", 2, "Postgres: authorized Repo/DB gate"},

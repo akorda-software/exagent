@@ -177,12 +177,19 @@ defmodule ExAgent.Skills do
   Build the tools added for `skills`: `load_skill`, `read_skill_file` when any
   skill has a `:path`, then each skill's gated tools (deduplicated).
 
-  Options: `:max_file_bytes` (default 256 KiB) bounds both the skill
-  instructions returned by `load_skill` and files read by `read_skill_file`.
+  The only option is `:max_file_bytes` (a positive integer, default 256 KiB).
+  It bounds the instruction body and the contents of each reference file.
+  The file list and tool names are added after the body check. Unknown,
+  duplicate or malformed options raise `ArgumentError` at construction.
   """
   @spec tools([Skill.t()], keyword()) :: [Tool.t()]
   def tools(skills, opts \\ []) when is_list(skills) do
-    max_bytes = Keyword.get(opts, :max_file_bytes, @max_file_bytes)
+    max_bytes =
+      case opts do
+        [] -> @max_file_bytes
+        [max_file_bytes: n] -> n
+        _ -> raise ArgumentError, "Skills.tools options must be [] or [max_file_bytes: n]"
+      end
 
     unless is_integer(max_bytes) and max_bytes > 0,
       do: raise(ArgumentError, ":max_file_bytes must be a positive integer")
@@ -272,7 +279,7 @@ defmodule ExAgent.Skills do
   @doc false
   # [{skill_name, tool_return_content}] for successful loads, in load order; a
   # later load of the same skill replaces the earlier entry. A return is paired
-  # with a call of the immediately preceding Response: some backends reuse
+  # with a pending call from the latest Response: some backends reuse
   # tool-call ids across turns, so ids are not unique in a whole history.
   def loaded_returns(messages) do
     load_tool = @load_tool
@@ -291,16 +298,8 @@ defmodule ExAgent.Skills do
 
           {found, pending}
 
-        %Request{parts: parts}, {found, pending} ->
-          loads =
-            for %Part.ToolReturn{tool_name: ^load_tool, status: :succeeded} = ret <- parts,
-                is_nil(ret.payload_omitted),
-                is_binary(ret.content),
-                name = pending[ret.tool_call_id],
-                is_binary(name),
-                do: {name, ret.content}
-
-          {Enum.reverse(loads, found), %{}}
+        %Request{parts: parts}, acc ->
+          Enum.reduce(parts, acc, &collect_load_result/2)
 
         _other, acc ->
           acc
@@ -310,6 +309,25 @@ defmodule ExAgent.Skills do
     |> Enum.uniq_by(&elem(&1, 0))
     |> Enum.reverse()
   end
+
+  # Parallel results may arrive in separate requests. Each call ID can
+  # contribute once, even if its first outcome was a retry or a failed load.
+  defp collect_load_result(%Part.ToolReturn{tool_call_id: id} = part, {found, pending}) do
+    {name, pending} = Map.pop(pending, id)
+
+    if is_binary(name) and part.tool_name == @load_tool and part.status == :succeeded and
+         is_nil(part.payload_omitted) and is_binary(part.content) do
+      {[{name, part.content} | found], pending}
+    else
+      {found, pending}
+    end
+  end
+
+  defp collect_load_result(%Part.Retry{tool_call_id: id}, {found, pending}),
+    do: {found, Map.delete(pending, id)}
+
+  defp collect_load_result(%Part.User{}, {found, _pending}), do: {found, %{}}
+  defp collect_load_result(_part, acc), do: acc
 
   defp load_tool(skills, max_bytes) do
     by_name = Map.new(skills, &{&1.name, &1})
@@ -375,12 +393,12 @@ defmodule ExAgent.Skills do
   defp render(skill, body) do
     files =
       case list_files(skill.path) do
-        {[], _} ->
+        {[], false} ->
           ""
 
         {files, truncated?} ->
-          "\n\nSkill files (read with #{@read_tool}, skill \"#{skill.name}\"):\n" <>
-            Enum.map_join(files, "\n", &"- #{&1}") <>
+          "\n\nSkill files (read with #{@read_tool}, skill \"#{skill.name}\"):" <>
+            Enum.map_join(files, &"\n- #{&1}") <>
             if(truncated?, do: "\n- (list truncated)", else: "")
       end
 
@@ -396,45 +414,47 @@ defmodule ExAgent.Skills do
   defp list_files(nil), do: {[], false}
 
   defp list_files(root) do
-    {files, exhausted?} = walk([{"", 0}], root, @max_visited, [])
+    {files, truncated?} = walk([{"", 0}], root, @max_visited, [], false)
     files = files |> Enum.reject(&(&1 == @skill_file)) |> Enum.sort()
-    {Enum.take(files, @max_listed_files), exhausted? or length(files) > @max_listed_files}
+    {Enum.take(files, @max_listed_files), truncated? or length(files) > @max_listed_files}
   end
 
-  # Breadth-first over at most @max_visited entries, so a large tree (vendored
-  # dependencies, data) costs bounded IO per load. Regular files only; symlinks
-  # and hidden entries are not listed.
-  defp walk([], _root, _budget, files), do: {files, false}
-  defp walk(_queue, _root, budget, files) when budget <= 0, do: {files, true}
+  # List each visited directory and inspect at most @max_visited non-hidden
+  # entries across the tree. Only regular files are advertised.
+  defp walk([], _root, _budget, files, truncated?), do: {files, truncated?}
+  defp walk(_queue, _root, 0, files, _truncated?), do: {files, true}
 
-  defp walk([{rel, depth} | queue], root, budget, files) do
+  defp walk([{rel, depth} | queue], root, budget, files, truncated?) do
     entries =
       case File.ls(Path.join(root, rel)) do
         {:ok, entries} -> entries |> Enum.reject(&String.starts_with?(&1, ".")) |> Enum.sort()
         {:error, _} -> []
       end
 
-    {queue, files, budget} =
-      Enum.reduce_while(entries, {queue, files, budget}, fn
-        _entry, {_queue, _files, budget} = acc when budget <= 0 ->
-          {:halt, acc}
+    {queue, files, budget, truncated?} =
+      Enum.reduce_while(entries, {queue, files, budget, truncated?}, fn
+        _entry, {queue, files, 0, _} ->
+          {:halt, {queue, files, 0, true}}
 
-        entry, {queue, files, budget} ->
+        entry, {queue, files, budget, truncated?} ->
           child = if rel == "", do: entry, else: Path.join(rel, entry)
 
           case File.lstat(Path.join(root, child)) do
             {:ok, %File.Stat{type: :regular}} ->
-              {:cont, {queue, [child | files], budget - 1}}
+              {:cont, {queue, [child | files], budget - 1, truncated?}}
 
             {:ok, %File.Stat{type: :directory}} when depth < @max_depth ->
-              {:cont, {queue ++ [{child, depth + 1}], files, budget - 1}}
+              {:cont, {queue ++ [{child, depth + 1}], files, budget - 1, truncated?}}
+
+            {:ok, %File.Stat{type: :directory}} ->
+              {:cont, {queue, files, budget - 1, true}}
 
             _ ->
-              {:cont, {queue, files, budget - 1}}
+              {:cont, {queue, files, budget - 1, truncated?}}
           end
       end)
 
-    walk(queue, root, budget, files)
+    walk(queue, root, budget, files, truncated?)
   end
 
   defp read_tool(skills, max_bytes) do

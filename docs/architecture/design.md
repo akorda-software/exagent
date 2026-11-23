@@ -1,5 +1,15 @@
 # ExAgent — Principios y decisiones de diseño
 
+La revisión de una continuación compara el nombre y los argumentos que el
+host muestra con los valores del registro en la revisión vigente. En una
+aplicación Phoenix, cambiar el paquete mostrado en una solicitud y conservar
+su hash permitía aprobar el envío original. La comparación reutiliza la
+lectura previa al autorizador y el CAS existente protege el intervalo hasta
+la escritura. La aplicación puede presentar los argumentos con formato,
+conservando la solicitud original en el servidor. Las decisiones con ID
+lógico mantienen su contrato y los acuses antiguos se reintentan por su
+identidad original.
+
 > Referencia de principios y decisiones. Para el mapa vigente, empieza por
 > [Arquitectura actual](overview.md); para prioridades, consulta la
 > [hoja de ruta](../development/roadmap.md).
@@ -12,6 +22,3710 @@
 > presencia de uso y cota predecode como objetivos de ReqLLM en8.15–8.18.
 > Conserva sus reproducciones y guards como estado runtime, no como aceptación
 > del nuevo contrato. C7 y los contratos de autoridad/recuperación permanecen.
+
+## Versiones de memoria que PostgreSQL no puede representar (2026-11-22)
+
+El contrato de memoria admite enteros no negativos. Una llamada directa a
+`Memory.Postgres.store/4` con una versión emitida por ETS llegó al encoder
+de Postgrex, que lanzó `DBConnection.EncodeError` antes de comparar la fila.
+Tras la revisión, el adaptador valida su configuración y devuelve
+`{:error, :conflict}` si el entero supera el máximo de `bigint`. Para ese
+token no se serializa el contenido ni se consulta el Repo. Hacer la
+comparación en SQL también requeriría enviar el dato que se puede descartar.
+Los consumidores directos pueden usar su manejo habitual de conflictos
+y volver a leer el destino. Las pruebas comprueban reemplazo y borrado,
+con la fila presente y ausente, y el paso del máximo representable al Repo.
+
+## Creación exclusiva de archivos de memoria (2026-11-22)
+
+Dos agentes podían ver ausente el mismo archivo y crearlo sucesivamente.
+La segunda escritura reemplazaba la primera, incluso al usar dos grafías
+Unicode equivalentes. La revisión situó la decisión en la configuración
+de la herramienta. Un parámetro por llamada permitiría al modelo omitir
+la condición y cambiaría el esquema de las herramientas ya configuradas.
+Con `overwrite_on_create: false`, cada intento de escritura comprueba el
+nombre normalizado en el árbol recién leído. Si el archivo existe, devuelve
+un error corregible antes de escribir. El host sigue pudiendo editarlo
+con los comandos habituales.
+
+La configuración predeterminada conserva su definición. En modo exclusivo
+el esquema describe la restricción incluso si la aplicación personaliza la
+descripción general. Cambiar la opción altera la huella de una herramienta
+de escritura para las continuaciones persistidas. La regresión fuerza un
+conflicto entre lectura y escritura y comprueba el contenido del ganador.
+
+## Listar snapshots sin namespace en PostgreSQL (2026-11-22)
+
+En una tabla con un snapshot visible y 32 de otro espacio, el listado
+público recibía 33 filas del Repo. Filtrar las claves en Elixir antes de
+decodificar seguiría transfiriendo el contenido ajeno. Tras la revisión,
+la consulta excluye el prefijo físico reservado con una comparación
+literal bajo la colación `C`. Se aceptan el ID vacío, los IDs cortos y los
+que sólo se parecen al prefijo. Se sigue validando el ID dentro de cada
+snapshot. El callback físico del adaptador continúa disponible para los
+consumidores que lo delegan.
+
+En PostgreSQL 17.4, el Repo devolvió una fila y 623 bytes del campo
+`data` frente a 1.046.109 bytes en la consulta anterior. Esta medición
+cuenta el contenido devuelto por la consulta. Las lecturas de disco y el
+plan dependen de la instalación. La tabla existente sirve sin migración.
+
+## Listar snapshots de agente por namespace en ETS (2026-11-22)
+
+Al pedir un solo snapshot, la ruta genérica leía y decodificaba también
+los de otros espacios. Una fila ajena con un valor que no era iodata
+llegaba a interrumpir el listado con `ArgumentError`. Tras la revisión,
+ETS selecciona las claves físicas de agente con el prefijo del namespace.
+La comprobación canónica de la clave y la lectura validada conservan la
+identidad lógica del snapshot. Un borrado entre selección y lectura
+permite que la fila desaparezca del resultado.
+
+Un recorrido por rango aprovecharía una tabla ordenada, pero exigiría
+otra implementación para tablas sin orden. La selección funciona con los
+cuatro tipos de tabla ETS y puede recorrer claves ajenas. Con una fila
+visible y 256 ajenas, la traza de `Storage.snapshot/3` pasó de 258 llamadas
+a una. La interfaz y el formato almacenado conservan sus contratos.
+
+La consulta pública sin namespace también decodificaba datos que
+descartaba. El wrapper de Store pide ahora a ETS sólo los pares de clave
+y contenido cuyo ID carece del prefijo reservado. Seleccionar el par
+completo conserva cada objeto visible de tablas `bag` y `duplicate_bag`.
+El filtro incluye el ID vacío y los IDs más cortos que el prefijo.
+El callback físico de ETS sigue devolviendo también snapshots con clave
+reservada para los adaptadores que delegan en él. Una fila visible con
+contenido que no sea iodata conserva el `ArgumentError` anterior.
+
+## Consultar trabajos por estado y límite (2026-11-22)
+
+Con 256 trabajos terminados y uno activo, `Jobs.list/1` devolvía 257 filas
+que referenciaban 15.360.660 bytes de resultados para mostrar un solo
+trabajo activo. La VM local comparte los binarios grandes por referencia.
+Tras la revisión, `Jobs.list/2` filtra por estado en el almacén local,
+ordena los trabajos coincidentes por fecha de inicio y aplica el límite.
+La consulta de la sonda devolvió una fila con cero bytes de resultado.
+Se mantiene el conjunto visible de trabajos activos y terminados retenidos.
+El mismo recorrido sirve para cada estado sin mantener otro índice.
+
+Los almacenes remotos anteriores sólo reconocen el mensaje `:list`.
+Mientras se admitan esos nodos, el cliente usa ese mensaje y filtra
+la respuesta localmente. La optimización remota podrá usar el mensaje
+nuevo cuando la versión mínima del protocolo distribuido lo garantice.
+La sonda con el servidor de Jobs de v2.3.0 comprobó la consulta por PID
+y por nombre registrado y verificó que el trabajo siguió activo.
+
+## Cobertura de peticiones en Eval (2026-11-22)
+
+Un intento con cero peticiones y otro fallido sin contador daban el mismo
+`summary.requests` de cero. Tras revisión se añade `request_coverage`
+al resumen. Recorrer los resultados en cada consumidor de CI duplicaría la
+regla para incluir los fallos con contador y tratar la suite vacía.
+El subtotal conserva su significado. Los consumidores que lean resúmenes
+anteriores pueden comprobar la presencia de la clave. La cobertura describe
+los contadores entregados al host, incluidos los ceros que Composition
+suministra por defecto cuando falta el contador del nodo. El tráfico HTTP
+real requiere instrumentación del transporte.
+
+Los resultados de Eval ya guardaban las llamadas a herramientas por
+intento. Un agente que reservó una llamada, un fallo con dos en su
+resultado parcial y un fallo sin contador dejaron `[1, 2, nil]`. El
+resumen omitía el dato y cada consumidor de CI debía agregarlo.
+Tras la revisión se añaden `tool_calls` y `tool_call_coverage` al resumen.
+El ejemplo da tres con cobertura parcial. Se filtran los enteros no
+negativos antes de sumar y medir la cobertura del contador para que los
+valores malformados de resultados antiguos tampoco contribuyan. La
+regresión con permiso denegado cuenta la reserva y comprueba que la
+función de la herramienta nunca se ejecutó. Los resúmenes guardados
+anteriormente pueden leerse con `Map.get/2`.
+
+## Coste de leer el objeto JSON de un snapshot (2026-11-22)
+
+En una conversación con un historial de 656 kB, identificar el tipo de
+registro costaba por sí solo unos 0,95 ms en ETS. El lector volvía a
+decodificar los mismos bytes para cargar el snapshot. Ahora comprueba la
+presencia de la clave raíz `record_version` y entrega ese mismo mapa al
+códec de agente o sesión. Después valida el ID y los campos normalizados.
+El mismo lector comprueba el candidato antes de guardarlo. El control de la
+fila existente sigue bajo el bloqueo ETS o la condición de escritura SQL.
+
+En Jido, el checkpoint puede referenciar el hilo por ID y revisión. Adoptar
+un historial separado requeriría coordinar dos escrituras y migrar registros.
+Para este coste medido basta reutilizar el objeto decodificado dentro de la
+llamada. [Persistencia de Jido](https://jido.hexdocs.pm/Jido.Persist.html)
+
+## Validación antes de sustituir un checkpoint (2026-11-22)
+
+ETS confirmó una pausa con una versión de política cero. La sesión creyó
+guardada la revisión 2, aunque el reinicio falló y la revisión 1 ya se había
+sustituido. El adaptador Postgres también enviaba al Repo historiales que su
+propio lector rechazaba. Para snapshots ordinarios, ambos adaptadores validan
+los bytes candidatos con el lector y escriben esos mismos bytes. El control
+ocurre antes de tomar el bloqueo ETS o de ejecutar el SQL condicional. Un
+candidato inválido falla primero incluso si la clave contiene un registro
+atómico. Continúa siendo el backend quien decide si admite la sustitución.
+
+Validar únicamente en la sesión dejaría sin protección las llamadas directas
+al Store y las fechas que, tras normalizarse a UTC, exceden el intervalo
+serializable. Verificar después de escribir ya habría perdido la revisión
+anterior. Al crear el checkpoint también se exige la versión positiva que
+declara el callback de la política, incluso con un Store propio. Su estado
+puede ser cualquier valor JSON que su códec sepa restaurar. La validación
+de bytes no ejecuta la restauración de la política del host. Cada Store
+personalizado sigue siendo responsable de su codificación y de su acuse.
+
+## Lectura del historial en un registro de continuación (2026-11-22)
+
+Al leer un registro de agente, el códec ya había comprobado el JSON del
+historial. La validación posterior de la forma normalizada volvía a codificar
+y recorrer los mismos mensajes. Una lectura de `Continuation.get/2` con ETS
+y 300 mensajes de prueba decodificaba el historial cuatro veces entre la
+validación del backend y la del Store.
+
+Tras revisión independiente, `Record.snapshot/2` conserva los bytes del
+historial que acaba de validar. En la segunda pasada del códec comprueba la
+forma normalizada de los demás campos y el ID, y devuelve el historial
+original junto con esos campos. Así se conservan el orden de los errores y
+la lectura de versiones anteriores. Un snapshot entregado directamente por
+un Store personalizado todavía necesita validar su historial completo.
+
+Eliminar por completo la segunda pasada aceptaría fechas que el desplazamiento
+horario lleva fuera del intervalo serializable en UTC. En sesiones antiguas
+también podría aceptar una versión de política inválida al migrar de v1 a v2.
+La ruta de sesión mantiene su comprobación completa. La optimización aprovecha
+el binario presente en cada registro, sin caché entre revisiones. En Jido,
+la rehidratación del agente carga el hilo asociado a su checkpoint y comprueba
+la revisión indicada por el puntero.
+[Persistencia en Jido](https://jido.hexdocs.pm/Jido.Persist.html)
+
+## Límites de uso de pasos y delegados (2026-11-22)
+
+Con `request_limit: -1` en B, A ejecutó una herramienta antes de que la
+intersección con los límites persistidos terminara el Writer y al proceso
+llamante. La secuencia quedó reclamada en la revisión 17. Un router que
+eligió A aceptó la misma definición. Un delegado con `usage_limits: false`
+llegó a ejecutar su herramienta porque el valor se interpretó como ausente.
+
+Tras revisión independiente, la admisión común valida cada política declarada
+con las opciones de ámbito del paso. El cargador de un delegado valida la
+política en cuanto conoce el agente, también durante la restauración. El
+Writer comprueba el límite de la hoja antes de combinarlo con el del padre,
+incluso cuando se solicita la incorporación de un paso directamente. Así se
+conserva la intersección que usan las ejecuciones válidas. Esperar al primer
+despacho dejaría los efectos de pasos previos y la caída del Writer seguiría
+siendo posible durante la preparación.
+
+La política puede ser `nil` o un struct completo de `UsageLimits`. El host
+recibe el error del campo inválido, o `:invalid_usage_limits` si la forma es
+incorrecta, y puede corregir la configuración. Un límite válido de cero se
+aplica durante la admisión de la petición. Para un delegado dinámico, los
+efectos confirmados antes de que el cargador devuelva su agente siguen en el
+registro. Los registros anteriores mantienen sus revisiones y sus reglas de
+recuperación.
+
+Jido Action comprueba los contratos de los componentes antes de ejecutar un
+Flow. Pydantic AI muestra cómo compartir el uso entre un agente y su delegado
+para aplicar límites al conjunto. En ExAgent la comprobación del dato estático
+precede a la reserva de capacidad en el ámbito compartido.
+[Validación en Jido Action](https://jido-action.hexdocs.pm/3.0.0-beta.12/debugging-flows.html#validate-before-execution)
+· [Delegación en Pydantic AI](https://pydantic.dev/docs/ai/guides/multi-agent-applications/)
+
+## Evidencia de un paso para revisar la respuesta final (2026-11-22)
+
+En una secuencia y en un router, la consulta dejó un recibo en el historial
+del paso. El juez determinista rechazó la respuesta final cuando recibió
+el historial vacío de la raíz y la aceptó al recibir el recibo. Se observó
+el mismo resultado al releer ambas ejecuciones completadas.
+
+Tras revisión independiente, `Eval.judge/1` acepta el selector `:step` que
+ya usa `Eval.tool_called/2`. La selección pertenece a cada criterio. Cambiar
+los mensajes en el target alteraría la evidencia de los demás criterios.
+Combinar todos los historiales añadiría contenido de otras ramas y competiría
+por el espacio reservado al recibo. El juez conserva la tarea, la referencia
+del caso y la respuesta global. La etiqueta de la transcripción indica
+cuándo procede de un único paso. El renderizador conserva las marcas de
+omisión y el límite en bytes. La búsqueda se limita a los pasos directos.
+
+Jido.Runic documenta cómo rastrear el origen de un hecho. El ejemplo de
+LangSmith para evaluar una respuesta recupera los documentos de un paso
+intermedio y los compara con la salida de la raíz. Aquí se usa el historial
+ya retenido en el resultado público, también tras reanudar el workflow.
+[Procedencia en Jido.Runic](https://jido-runic.hexdocs.pm/Jido.Runic.Introspection.html#provenance_chain/2)
+· [Evaluación de pasos intermedios en LangSmith](https://docs.langchain.com/langsmith/evaluate-on-intermediate-steps)
+
+## Validación de la retención por paso (2026-11-22)
+
+Con un límite de cero bytes en el paso B, la secuencia hizo dos peticiones
+y ejecutó una herramienta en A antes de devolver `:invalid_retention_limits`.
+Un router con la misma configuración llegó a completar la rama A. Ambos
+límites eran conocidos al recibir la definición y las opciones del run.
+
+Composition y Flow validan los límites efectivos de cada paso directo en la
+admisión compartida de `run/3` y `resume/3`. Validar solo las opciones
+explícitas dejaría pasar un valor inválido del agente. Comprobar el agente
+al construir la definición impediría corregir ese valor al ejecutar el paso.
+Se conserva la precedencia por clave y el rango de `Retention.limit?/1`.
+Esto incluye ramas sin seleccionar y lecturas de registros completados.
+Al corregir el valor, el host puede reutilizar la referencia vigente.
+Los tamaños de los datos y las delegaciones dinámicas se comprueban durante
+la ejecución. Al restaurar un paso activo sigue aplicándose el mínimo entre
+el límite actual válido y el persistido.
+
+Jido Action comprueba los contratos de las acciones antes de ejecutar un Flow.
+Step Functions permite validar la sintaxis de una definición antes de crear el
+recurso. En ExAgent la admisión ya recibe tanto la definición como los límites
+que el host puede sustituir en esa llamada.
+[Validación de Flows en Jido Action](https://jido-action.hexdocs.pm/3.0.0-beta.12/debugging-flows.html#validate-before-execution)
+· [Validación de definiciones en Step Functions](https://docs.aws.amazon.com/step-functions/latest/apireference/API_ValidateStateMachineDefinition.html)
+
+## Diagnóstico de selección y mezcla en Flow (2026-11-22)
+
+Un router devolvió un ID de rama desconocido antes de la primera petición.
+Su registro atribuyó el fallo a un lote de herramientas. Lo mismo ocurrió
+al lanzar una excepción en la mezcla o producir una salida que excedía el
+límite. El frame ya conservaba la fase del fallo de host, pero el resultado
+público dejaba vacío `error_phase`.
+
+Tras revisión independiente, Flow proyecta la fase desde el `host_error`
+confirmado. Un cursor de selección o mezcla en curso solo prueba la
+admisión del callback. Las nuevas escrituras usan textos fijos para el
+ID inválido, el fallo del selector, el fallo de la mezcla, el resultado no
+representable y el exceso de tamaño. Los códigos y el marcador de omisión
+conservan su forma anterior. Así se aprovecha el lector existente y se
+evita incorporar argumentos, salidas o excepciones al registro. El primer
+fallo de selección sigue ofreciendo su causa local al llamante. Al releer
+un registro antiguo se conserva su mensaje y se recupera su fase.
+
+Jido Action incluye la fase entre los datos de diagnóstico de un Flow.
+Step Functions documenta el error y la causa en su evento de fallo terminal.
+[Diagnóstico de Flows en Jido Action](https://jido-action.hexdocs.pm/3.0.0-beta.12/debugging-flows.html)
+· [Evento de fallo en Step Functions](https://docs.aws.amazon.com/step-functions/latest/apireference/API_ExecutionFailedEventDetails.html)
+
+## Criterios de uso de herramientas por paso (2026-11-22)
+
+En una secuencia y un Flow paralelo, A y B ejecutaron la misma herramienta
+con el mismo identificador de llamada y argumentos distintos. El criterio
+de ausencia aplicado a la raíz aprobó porque su historial estaba vacío.
+Cada paso conservaba la petición y su recibo. Un adaptador en el target
+podía exponer uno de esos historiales. Para puntuar ambos en la misma
+ejecución hacía falta repetir la selección dentro de cada evaluador.
+
+Tras revisión independiente, `Eval.tool_called/2` permite seleccionar el
+ID declarado en cada criterio. Busca una única coincidencia y aplica al
+historial elegido las reglas de argumentos, correlación de respuestas y
+omisiones que ya usa para la raíz. Concatenar historiales perdería la
+atribución de las llamadas a su paso. La lectura terminal evalúa las
+llamadas conservadas desde el inicio de ese paso. El registro de efectos
+de la aplicación sigue siendo la evidencia de una escritura externa.
+
+Jido.Runic ofrece informes del historial de pasos y LangSmith documenta
+la evaluación de pasos intermedios a partir de las ejecuciones hijas.
+[Jido.Runic.Introspection](https://jido-runic.hexdocs.pm/Jido.Runic.Introspection.html#step_report/1)
+· [Evaluación de pasos intermedios](https://docs.langchain.com/langsmith/evaluate-on-intermediate-steps)
+
+## Precio y tokens al completar un workflow (2026-11-22)
+
+Dos peticiones con un precio comunicado de dos céntimos cada una
+produjeron tres tokens de entrada y al menos dos de salida. La primera
+petición omitió los tokens de salida. El registro de la secuencia guardó
+el precio total de cuatro céntimos, pero la proyección aplicó otra vez
+`Usage.partial/1` a toda la ejecución. El precio pasó a desconocido y se
+perdió la cobertura completa de entrada. Un Flow produjo el mismo resultado.
+
+Tras revisión independiente, una ejecución confirmada como completada
+con todos sus resultados disponibles usa la suma de las vistas de cada
+operación para el ancestro raíz en el scope de versión 2. Al persistir
+esas vistas, el scope ya califica el precio y cada dimensión de tokens,
+también para los intentos interrumpidos. Volver a interpretar el informe
+terminal de cada modelo duplicaría ese cálculo y dejaría fuera las
+tarifas específicas del ancestro. La marca de contabilidad de herramienta
+rechazada sigue degradando la ejecución completa. Para estados abiertos,
+fallidos y registros sin las vistas por ancestro se mantiene la proyección
+conservadora.
+
+Eval conserva esas dimensiones cuando recibe un workflow completado.
+La lectura terminal de un registro anterior aplica el mismo cálculo, sin
+retasar las operaciones. LangSmith también permite registrar un precio
+directamente en una ejecución con independencia de las tarifas por token.
+[Contabilidad de costes de LangSmith](https://docs.langchain.com/langsmith/cost-tracking)
+
+## Estado de un workflow en Eval (2026-11-22)
+
+Una función puede entregar a Eval el resultado de una secuencia o de un
+Flow. Ambos devolvían `:completed` al terminar, pero Eval guardaba `nil`
+junto a la salida y las peticiones. Como consecuencia, una comprobación
+de CI que exigía el estado terminal rechazaba las dos ejecuciones.
+
+Tras revisión independiente, Eval reconoce `:completed` como estado de
+ExAgent. Conservar el valor comunicado permite cotejar el informe con el
+resultado original. Traducirlo a `:succeeded` perdería esa distinción.
+La calificación corresponde a los evaluadores. Un informe anterior que
+solo conservó `nil` carece de evidencia para reconstruir ese estado.
+Jido.Runic también documenta la pausa y el final de su estrategia de
+workflow como resultados observables. [Ciclo de vida de Jido.Runic](https://jido-runic.hexdocs.pm/Jido.Runic.Strategy.html#module-status-lifecycle)
+
+## Memoria de la confirmación de una rama de Flow (2026-11-22)
+
+El coordinador de Flow obtiene del registro confirmado las salidas que
+entrega a la función de mezcla. Al terminar una rama también recibía el
+resultado completo del agente, incluidos el modelo y el historial. En
+una prueba con cuatro ramas, cada una con 100.000 pares de enteros en su
+modelo y una salida de un carácter, poner en cola las cuatro respuestas
+y sus avisos de terminación añadió 16.016.672 bytes al proceso llamante.
+La sonda detuvo el llamante durante el envío y midió su memoria con
+`Process.info/2` y el buzón configurado como `:off_heap`.
+
+Tras revisión independiente, la rama envía una confirmación de tamaño
+fijo al recibir el acuse del Writer. Los errores llevan su causa para que
+el coordinador pueda comunicar una continuación incierta. Usar solo la
+notificación del monitor perdería esa causa. Con el cambio, las mismas
+cuatro respuestas y avisos añadieron 864 bytes. La medición cubre la
+espera de esos mensajes, no el consumo total de una ejecución.
+
+En Jido, `Exec.await/2` entrega el resultado de la acción directamente a
+su consumidor. En Flow, el consumidor de la salida es la función de mezcla
+y ya dispone de la copia persistida. La guía de eficiencia de Erlang explica
+el coste de copiar términos entre procesos y las excepciones para literales
+y binarios compartidos. [Jido.Exec.await/2](https://jido-action.hexdocs.pm/Jido.Exec.html#await/2)
+· [Envío de mensajes en Erlang](https://www.erlang.org/doc/system/eff_guide_processes.html#sending-messages)
+
+## Respuestas de ramas en el buzón del llamante (2026-11-22)
+
+Una aplicación esperaba el resultado de un trabajo independiente mientras
+ejecutaba un Flow. El coordinador consumió ese mensaje porque coincidía
+con el formato de una respuesta de rama. Después de completar las ramas,
+el llamante aún tenía el `:DOWN` del otro trabajo, pero había perdido su
+resultado. El mismo caso se reprodujo al reanudar un router.
+
+Tras revisión independiente, cada rama incluye el PID del Writer en su
+respuesta. El Writer se crea para cada intento y el coordinador ya dispone
+de ese PID al entrar en el `receive`. Una referencia adicional habría
+requerido pasarla por toda la recursión. El monitor de cada rama sigue
+confirmando su terminación. Los mensajes pendientes de un intento abandonado
+quedan en el buzón de su dueño. Jido.Exec también espera una acción
+asíncrona por referencia, y Task documenta la correlación entre el
+resultado y su monitor. [Jido.Exec.await/2](https://jido-action.hexdocs.pm/Jido.Exec.html#await/2)
+· [Mensajes de Task](https://elixir.hexdocs.pm/Task.html#await/2-compatibility-with-otp-behaviours)
+
+## Validación del tipo de coordinación antes de usar el Store (2026-11-22)
+
+Al entregar un router válido al ejecutor de secuencias, la comprobación de
+identidad aceptaba el Flow. El Writer creaba el registro y reclamaba el ID.
+Solo después se rechazaba el primer paso con `:flow_branch_unavailable`.
+La llamada correcta a `Flow.run/3` con el mismo ID ya devolvía
+`:continuation_pending`, aunque el selector y el modelo seguían sin ejecutar.
+
+Tras revisión independiente, las dos entradas de ejecución de Composition
+exigen una definición de secuencia. Las cláusulas de entrada permiten
+devolver también un parcial de apertura sin pasos para el tipo equivocado.
+El Writer y el validador de frames siguen usando la identidad portable
+compartida. Redirigir un router automáticamente habría dado al host dos
+formas de iniciar el mismo flujo. AWS Step Functions también distingue
+entre una referencia válida y una referencia que admite su operación de
+inicio. [StartExecution](https://docs.aws.amazon.com/step-functions/latest/apireference/API_StartExecution.html)
+
+## Intentos con errores de evaluación en CI (2026-11-22)
+
+Un informe con cinco intentos contenía un fallo del target, una respuesta
+incorrecta, una excepción del evaluador y un plazo de evaluación vencido.
+La cabecera mostraba un solo error. Sumar los contadores de los evaluadores
+daba tres, porque el plazo invalidó las dos puntuaciones del mismo intento.
+Dos intentos quedaron afectados por fallos de evaluación.
+
+Tras revisión independiente, el resumen cuenta las filas con al menos una
+puntuación marcada como error. La cabecera informa de los fallos del target
+y de los intentos afectados por errores de evaluación. El motivo y la
+puntuación por sí solos son ambiguos en informes antiguos. El cálculo
+usa las marcas del informe y conserva el plazo conjunto de los evaluadores.
+Pydantic Evals también distingue los fallos de ejecución de las excepciones
+de sus evaluadores de informe. [Informes de Pydantic Evals](https://pydantic.dev/docs/ai/api/pydantic_evals/reporting/)
+
+## Cobertura por dirección en un caso de Eval (2026-11-22)
+
+Dos respuestas de un agente que terminó con éxito comunicaron 3 y 0 tokens
+de entrada. Solo la segunda comunicó salida. El scope registró la entrada
+completa y la salida parcial, pero Eval publicó ambas como parciales.
+En el caso con un delegado ReqLLM, la diferencia se reprodujo también
+al acumular el uso del hijo en el informe del padre.
+
+La revisión independiente planteó el caso de una respuesta entera sin uso.
+En pruebas públicas con dos y tres peticiones, tanto en streaming como en
+modo normal, la lectura del scope al terminar ya recogía ese hueco. Por eso
+el cambio se limita a la creación de la fila de Eval. Solo una ejecución
+finalizada con éxito y con cobertura explícita distinta por dirección puede
+conservar la etiqueta completa frente al estado global parcial. Ante una
+interrupción o una indicación global sin ese detalle se conserva la lectura
+anterior. Corregir la fila también corrige el resumen de la suite y los
+consumidores de la API. Pydantic Evals también expone los resultados de los
+casos y sus agregados por separado. [Informes de Pydantic Evals](https://pydantic.dev/docs/ai/api/pydantic_evals/reporting/)
+
+## Claves de configuración de la tarifa plana (2026-11-22)
+
+Un host configuró un céntimo por token en ambas direcciones y un tope de
+nueve céntimos. Al escribir `output_per_1k_cent` en singular, solo se
+tasaron los ocho tokens de entrada. La herramienta se ejecutó y hubo un
+segundo POST. Con el nombre correcto, los dos tokens de salida elevaron el
+precio a diez y el run se detuvo antes de la herramienta.
+
+Tras la revisión independiente, el constructor valida las dos claves
+admitidas. Exigir ambas habría impedido usar una tarifa parcial legítima.
+Un host que recibe una fila de catálogo selecciona y convierte las tarifas
+que necesita. GenAI Prices admite un contexto para seleccionar variantes
+de un catálogo por modelo. En el estimador plano de ExAgent las cifras
+proceden del mapa que entrega el host, de modo que una errata puede dejar
+una dirección sin precio. [Contexto de precios de GenAI Prices](https://github.com/pydantic/genai-prices/blob/main/packages/python/README.md#request-pricing-context)
+
+## Informes acumulados de una petición en streaming (2026-11-22)
+
+Un adaptador comunicó 8/2 tokens y al cierre actualizó la salida a 40.
+El scope conservó los ocho de entrada, pero les asignó la cobertura del
+campo ausente. El estimador se quedó en diez céntimos y el run ejecutó una
+herramienta con un presupuesto de veinte. Tras la revisión independiente,
+el estimador recibe los ocho anteriores como parciales y los cuarenta
+actualizados. El subtotal de 48 detiene la herramienta. Sumar ambos
+informes habría contado dos veces los dos primeros tokens de salida.
+
+Esta regla afecta a las actualizaciones de una misma petición. Un cero
+explícito sustituye el contador anterior. Un precio del proveedor se sigue
+leyendo aunque el informe solo traiga el precio, y restaurar el scope
+conserva el subtotal que guardó. Jido AI usa las señales de uso para
+actualizar sus cuotas y Pydantic AI expone el uso acumulado durante el stream.
+[Cuotas de Jido AI](https://jido-ai.hexdocs.pm/retrieval_and_quota.html)
+· [Uso durante el streaming en Pydantic AI](https://pydantic.dev/docs/ai/api/models/base/#pydantic_ai.models.StreamedResponse.usage)
+
+## Contadores antiguos en una ejecución (2026-11-22)
+
+Un modelo devolvió ocho tokens de entrada y dos de salida con cobertura
+conocida, seguidos de 400 y 90 importados de un historial sin metadatos
+de contabilidad. El resultado comunicó 408/92 con cobertura parcial. Con
+un límite estimado de 50 tokens de entrada, el segundo resultado detuvo
+la herramienta. El modo estricto la detuvo por falta de cobertura.
+
+Tras la revisión independiente se aplazó cambiar esta suma. Excluir los
+contadores antiguos permitiría ejecutar esa herramienta y alteraría el uso
+acumulado al restaurar una conversación. En una composición guardada en ETS,
+la validación compara el uso del hijo con la suma de sus operaciones.
+Al cambiar solo la suma, un registro válido de revisión 16 pasó a devolver
+`:invalid_record` en `Continuation.get/2`. Conservar una fórmula distinta
+para el registro mantendría su lectura, pero dejaría dos totales para el
+mismo hijo. La reconciliación de modelos también incluye el uso en el
+contenido que identifica el recibo. Una revisión del formato tendrá que
+preservar la repetición del recibo y comprobar la misma decisión de
+presupuesto en ejecuciones continuas y reanudadas.
+
+## Tokens conocidos en el resumen de una evaluación (2026-11-22)
+
+Un caso medido comunicó ocho tokens de entrada y dos de salida. Un historial
+anterior a los metadatos de contabilidad conservaba 400 y 90. Eval mostraba
+ambas dimensiones del segundo caso como desconocidas, pero incluía sus
+cifras en el subtotal conocido de la suite. El error afectaba también al
+resumen que un host puede usar en CI.
+
+Tras revisión independiente, cada dimensión suma las filas con cobertura
+completa o parcial, incluidas las ejecuciones fallidas que sí comunicaron
+uso. El valor original sigue disponible en cada fila. Corregir solo el
+formato de consola habría dejado afectados los consumidores del resumen.
+El informe trabaja con el uso recibido de cada ejecución. Si el productor
+ya ha agregado varias mediciones en un subtotal, Eval carece del detalle
+para descomponerlo. Pydantic Evals también conserva los resultados por caso
+y genera un resumen aparte. [Informes de Pydantic Evals](https://pydantic.dev/docs/ai/api/pydantic_evals/reporting/)
+
+## Cobertura de tokens al recalcular el coste (2026-11-22)
+
+Después de un 503 sin informe y de una respuesta con ocho tokens de entrada
+y dos de salida, el coste total del run quedó desconocido. La cobertura
+parcial sobrevivió a la exportación e importación JSON. Sin embargo, al
+aplicar ambas tarifas a ese uso, el host obtuvo nueve céntimos como total
+y envió otro POST bajo un presupuesto estricto de diez.
+
+Tras la revisión independiente, la tarifa plana usa los criterios de
+cobertura de ExecutionScope. Una cifra parcial en cualquiera de las dos
+direcciones hace parcial el precio. Si una cifra falta o está marcada como
+no disponible, el precio queda desconocido. Para un informe recién creado
+sin metadatos basta comprobar sus dos contadores. En una prueba de 100.000
+cotizaciones, construir el mapa contable en cada llamada consumía más tiempo
+que la propia aritmética. Los informes importados conservan sus marcas.
+
+El chequeo de límites sigue aceptando precios completos que el host conoce
+por otra vía. Cambiar ese chequeo habría confundido una tarifa por tokens
+con un importe independiente. La distinción entre cuotas de tokens y coste
+monetario también importa al comparar con Jido AI, cuyo plugin de cuota
+actualiza sus contadores al recibir la señal `ai.usage`.
+[Cuotas en Jido AI](https://jido-ai.hexdocs.pm/retrieval_and_quota.html)
+
+## Comprobación de un presupuesto desde el host (2026-11-22)
+
+Con ocho céntimos parciales y un límite estimado de nueve, el run admitía
+la petición siguiente pero el chequeo directo del host devolvía un exceso
+con `{:partial, 8.0}` como importe. La comparación aplicaba el orden de
+términos de Erlang a una tupla y un número. Con `:unknown` ocurría lo
+mismo. [Comparación de términos en Erlang](https://www.erlang.org/doc/system/expressions.html#term-comparisons)
+
+Tras revisión independiente, la comprobación convierte una cotización válida
+al importe que admite la política antes de comparar los límites. Así el host
+puede usar el subtotal indicado por su estimador. En modo estricto un subtotal
+deja el coste total desconocido. Una cifra negativa o una forma inválida
+falla con `:invalid_cost_estimate`. Desempaquetar el coste según el modo en
+cada consumidor habría duplicado la regla. La función comprueba una lectura
+puntual de uso acumulado. La reserva concurrente sigue a cargo de ExecutionScope.
+
+## Coste de tokens con tarifa parcial (2026-11-22)
+
+Un agente recibió ocho tokens de entrada a un céntimo por token y dos de
+salida sin tarifa. Con un presupuesto estimado de siete céntimos ejecutó la
+herramienta y envió una segunda petición. El estimador había devuelto
+`:unknown` para la primera. El precio total era desconocido, pero la entrada
+ya bastaba para detener el run. GenAI Prices también desglosa el coste de
+entrada y salida. Las tarifas de ExAgent las aporta el host.
+[Cálculo de precios de GenAI Prices](https://github.com/pydantic/genai-prices/blob/main/packages/python/README.md)
+
+Tras la revisión independiente, el estimador puede devolver
+`{:partial, subtotal}`. Un número solo habría presentado la parte tasada
+como un precio completo y habría satisfecho indebidamente el modo estricto.
+La marca acompaña a cada estimación en memoria porque el padre y el hijo
+pueden usar precios distintos. Al exportar se usa el formato existente de
+coste parcial, con `cents` nulo y `subtotal_cents` numérico. Una tarifa
+ausente es relevante si hubo tokens en esa dirección. Una tarifa explícita
+de cero sí los cubre. La cobertura de los tokens se calcula por separado.
+
+## Opciones al construir la política de respaldo (2026-11-22)
+
+Con ReqLLM y un servidor HTTP local, concatenar `max_retries: 0` y
+`max_retries: 2` produjo cuatro POST. Invertir el orden produjo dos.
+El agente devolvió la misma respuesta y contó una petición en ambos casos.
+Con dos entradas `models`, el orden también decidía a qué modelo se enviaba
+el historial. El constructor usaba el último valor, mientras que un host
+que consultara la lista con `Keyword.get/2` leería el primero.
+[Claves duplicadas en Elixir](https://hexdocs.pm/elixir/Keyword.html#module-duplicate-keys-and-ordering)
+
+Tras revisión independiente, el constructor comprueba las claves al enumerar
+las opciones para `struct!/2`. Así conserva los mapas y streams de pares
+válidos y detecta un campo desconocido en el punto en que lo recibe.
+El mismo código interno comprueba las opciones de OutputLimit y RepeatGuard.
+Para sobrescribir una política base el host puede usar `Keyword.merge/2`.
+Dar precedencia implícita al primer o último valor dejaría ambiguo cuántos
+intentos autorizó. El recuento y el backoff también son opciones de ejecución
+en Jido Action. [Configuración de Jido Action](https://jido-action.hexdocs.pm/configuration.html)
+
+## Espera del reintento con observadores síncronos (2026-11-22)
+
+Un proveedor local devolvió 429 con `Retry-After: 1`. Con 1.850 ms de plazo
+y un manejador de telemetría que tardó 1.100 ms, el segundo intento cabía al
+regresar del manejador. Fallback sumaba otro segundo de espera y terminaba
+con el 429 original. La semántica HTTP cuenta el intervalo desde la respuesta.
+Jido Action también configura la espera entre intentos mediante un backoff.
+[RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
+y [configuración de Jido Action](https://jido-action.hexdocs.pm/configuration.html).
+
+Tras la revisión independiente, Fallback toma el tiempo monotónico al
+programar el reintento, antes de construir los metadatos del evento. Cuando
+vuelve el manejador, descuenta los milisegundos enteros transcurridos. Así
+conserva el mínimo del proveedor y el campo `delay` del evento. Comprobar
+solo si venció el plazo al volver del manejador todavía perdería el intento
+que cabe en el tiempo restante. El manejador sigue ejecutándose en el proceso
+que emite el evento y por sí solo puede consumir todo el plazo.
+
+## Uso comunicado en un error de Fallback (2026-11-22)
+
+Tras un 503 sin informe, el respaldo devolvió una respuesta incompleta con
+tres tokens de entrada y dos de salida. El error de la API de modelos y la
+respuesta pendiente del run presentaban esos tokens como toda la petición.
+El agregado del run ya marcaba la petición fallida como parcial. Calificar
+solo el agregado dejaba a los consumidores de la respuesta y al estimador
+con información distinta sobre los intentos que cubría la muestra.
+
+Fallback aplica la misma regla a las respuestas de éxito y a las que llegan
+dentro de un error. Conserva los tokens y el subtotal medidos. La comprobación
+de historial que descarta un candidato antes de enviarlo conserva la cobertura
+del intento que sí se ejecutó. En grupos anidados basta aplicar la misma
+operación en cada nivel porque marcar un uso parcial dos veces conserva su valor.
+La distinción importa al acumular costes a partir de informes individuales.
+Por ejemplo, la cuota de Jido AI acumula los tokens comunicados por `ai.usage`.
+[Cuotas de Jido AI](https://jido-ai.hexdocs.pm/retrieval_and_quota.html)
+
+## Compatibilidad del estado devuelto al reintentar (2026-11-22)
+
+Un adaptador aceptó el historial con su cursor inicial y, tras un 503,
+entregó un cursor actualizado. Fallback adoptaba ese cursor, pero seguía
+usando la aceptación del primero. Con ReqLLM y HTTP local se observó el
+segundo POST incluso cuando el nuevo cursor habría rechazado el historial.
+Ahora la selección se repite para el estado comunicado por el adaptador.
+Si la respuesta de error carece de estado, se conserva la aceptación previa.
+Comprobarlo en cada reintento también habría repetido callbacks sin cambio
+de candidato. Comparar structs completos añadiría trabajo para deducir una
+decisión que el propio adaptador expresa mediante `RequestError.model`.
+
+La notificación de reintento y la espera siguen precediendo a la comprobación.
+Después se aplican las reglas existentes para incompatibilidad, error terminal
+y plazo agotado. La selección depende del candidato y del historial. Pydantic
+AI también deja que cada candidato determine el historial que puede enviar.
+[Modelos de respaldo en Pydantic AI](https://pydantic.dev/docs/ai/api/models/fallback/)
+
+## Excluir herramientas de los avisos o del límite de salida (2026-11-22)
+
+Al exceptuar un sondeo mediante una lista de herramientas vigiladas,
+una herramienta añadida después quedaba también fuera de RepeatGuard.
+La receta para conservar el resultado estructurado de la búsqueda tenía
+el mismo problema con OutputLimit. Ambas capacidades aceptan ahora
+`tools: {:except, nombres}`. El nombre se comprueba en cada llamada.
+Un segundo campo habría requerido resolver la precedencia entre filtros,
+y recalcular la lista en el host dependía de detectar cada cambio de
+inventario. Los filtros existentes conservan su significado. Antes de
+volver a una versión anterior, el host puede reconstruir las capacidades
+con una lista explícita. Las pruebas verifican avisos tras recargar el
+historial, contenido estructurado y qué resultado llega a `:on_truncate`.
+
+## Opciones de detección de llamadas repetidas (2026-11-22)
+
+Un agente que atendía el aviso de repetición ejecutó dos consultas cuando
+el último `warn_at` valía 2. Con los mismos pares en orden inverso ejecutó
+cuatro y terminó sin aviso. Repetir `tools` también cambiaba qué consultas
+se vigilaban. El constructor exige una sola aparición de cada campo. El
+host puede expresar su precedencia con `Keyword.merge(defaults, overrides)`.
+El guard configurado y el historial conservan su forma.
+
+RepeatGuard y OutputLimit usan la misma comprobación al enumerar los pares
+que recibe `struct!/2`. Validar primero una copia completa de las opciones
+habría consumido también la cola de un stream después de una clave
+desconocida. [Claves repetidas en Elixir](https://hexdocs.pm/elixir/Keyword.html#module-duplicate-keys-and-ordering)
+
+## Tamaño de resultados estructurados en OutputLimit (2026-11-22)
+
+Para decidir si había que abreviar un mapa, el hook construía el binario
+JSON completo aunque después devolviera el término original. Jason permite
+pedir la misma codificación como iodata. El hook mide sus bytes y sólo
+construye el binario si necesita preparar una vista abreviada. El encoder
+se invoca una vez en ambos casos. Recortar directamente los fragmentos
+también evitaría esa copia en resultados grandes, pero exigiría mantener
+los cortes UTF-8 y las tres políticas de vista previa en otra representación.
+[Codificación a iodata en Jason](https://hexdocs.pm/jason/Jason.html#encode_to_iodata/2)
+
+Cuando hay recorte se recorre la iodata para medirla antes de copiarla.
+En el ensayo local de 1.000 filas ese camino tardó entre 290 y 298 µs,
+frente a 271–275 µs antes. El ahorro de memoria medido corresponde al
+hook. La validación del resultado y la serialización del historial tienen
+sus propias asignaciones.
+
+## Validación de casos antes de ejecutar una suite (2026-11-22)
+
+Una suite de dos casos con dos intentos por caso completaba las cuatro
+peticiones aunque el segundo nombre fuera una tupla. Al mostrar un fallo
+de ese caso, `Report.format/1` lanzaba una excepción. Con un target de
+función, las opciones con claves de texto podían llegar al callback y unas
+opciones de tipo mapa dejaban dos errores de tarea después de ejecutar el
+primer caso. Corregir el formateador habría dejado esas peticiones y errores
+en el informe.
+
+La suite comprueba los campos de cada caso con las reglas del constructor
+antes de iniciar tareas. Si falla el nombre, el diagnóstico indica la
+posición del caso. Un target de función sigue decidiendo qué entradas acepta
+y qué significan sus opciones. Pydantic Evals también usa el nombre del caso
+para identificarlo en el informe y deja que el target defina el tipo de su
+entrada. [Case en Pydantic Evals](https://pydantic.dev/docs/ai/api/pydantic_evals/dataset/#case)
+
+## Comparación de texto sin distinguir mayúsculas en Eval (2026-11-22)
+
+Con la referencia «Straße», cambiar la respuesta a «STRASSE» hacía que
+`Report.compare/2` anunciara una caída de 1 a 0 en los dos evaluadores
+configurados para ignorar mayúsculas. La conversión a minúsculas tampoco
+equiparaba las sigmas griegas σ y ς. Ambos criterios usan ahora el plegado
+Unicode de OTP. La búsqueda de términos conserva las referencias originales
+para explicar qué falta. Para un criterio que recibe bytes ajenos a UTF-8 se
+conserva la conversión anterior en todos sus operandos. Así un término
+válido sigue siendo localizable en una respuesta con un byte inválido.
+[Comparación de cadenas en OTP](https://www.erlang.org/doc/apps/stdlib/string.html#casefold/1)
+
+El plegado usa las reglas independientes de idioma. La normalización de
+acentos y la comparación específica de un idioma siguen siendo políticas
+del evaluador del host. Pydantic Evals también permite elegir la sensibilidad
+a mayúsculas en búsquedas textuales. [Contains en Pydantic Evals](https://pydantic.dev/docs/ai/api/pydantic_evals/evaluators/#contains)
+
+## Omisiones de respuesta en la transcripción (2026-11-22)
+
+Al importar un diagnóstico real, el revisor recibió el mismo texto vacío
+para una respuesta omitida por tamaño y para un historial vacío. La
+transcripción de Eval, Judge y Advisor ahora dedica una entrada al aviso
+en el turno correspondiente. Rechazar la revisión entera habría descartado
+también el contexto que el revisor todavía puede usar. El aviso comparte el
+presupuesto de texto y puede quedar en un tramo abreviado. Una omisión
+limitada al uso conserva el texto y las llamadas del modelo.
+
+Jido también construye los mensajes que verá el modelo a partir del
+historial. Aquí la información necesaria ya está en el marcador guardado
+por ExAgent, por lo que basta con interpretarlo al preparar la transcripción.
+[Jido.AI.Context](https://jido-ai.hexdocs.pm/Jido.AI.Context.html)
+
+## Recuento de herramientas con respuestas omitidas (2026-11-22)
+
+Un modelo pidió una herramienta con argumentos que excedían el límite de
+retención. Al importar la respuesta de diagnóstico, `Eval.tool_called/2`
+aprobaba `times: 0` porque la lista de partes estaba vacía. El marcador
+se conserva durante la exportación e importación JSON. Cuando indica una
+omisión de partes de respuesta, el número de coincidencias observables es
+una cota inferior. Descartar todo el historial también habría descartado
+una llamada visible que sí demuestra presencia o exceso. Si la cota deja
+abierta la respuesta, Eval registra un error de calificación.
+
+La omisión de detalles de uso puede marcar la propia respuesta y dejar sus
+partes intactas. También puede faltar el contenido de un retorno que conserva
+su identificador y estado. Ambos siguen aportando evidencia al criterio.
+LangSmith describe un uso similar de evaluadores deterministas al comprobar
+llamadas esperadas en una traza. [Tipos de evaluación en LangSmith](https://docs.langchain.com/langsmith/evaluation-types)
+
+## Identidad de los intentos de Eval con aprobación (2026-11-22)
+
+La receta original guardaba el ID en la explicación de un evaluador. Una
+sonda con un segundo evaluador que termina con `:kill` perdió ambas notas
+mientras la fila conservaba la pausa. Tras revisión se guarda en la fila
+el ID lógico de una pausa devuelta con éxito. Así el host puede consultar
+el registro aunque falle la puntuación o evalúe sin criterios. Un receptor
+externo por intento habría requerido coordinar otro proceso. Los informes
+nuevos pueden contener ese identificador incluso sin notas. Los consumidores
+de informes anteriores pueden usar `Map.get(row, :continuation_id)`.
+
+Tres repeticiones con una clave de continuación compartida produjeron una
+pausa y dos conflictos. En cambio, tres ejecuciones de texto que terminaron
+en serie usaron la misma clave y cada una recibió un único prompt de usuario.
+Prohibir `repeat` con continuaciones también impediría ese uso. Asignar
+claves implícitamente en Eval cambiaría dónde busca los registros el host.
+La guía usa un target de función para elegir una clave exclusiva por intento.
+La fila la vincula al caso y a su número de repetición. El host
+lee del Store la petición de aprobación que puede autorizar.
+
+Pydantic Evals también relaciona cada repetición con el nombre del caso de
+origen. En ExAgent, ese nombre y el número de intento identifican la muestra
+del informe. El host elige la clave de la continuación.
+[Repeticiones en Pydantic Evals](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_evals/pydantic_evals/dataset.py)
+
+## Configuración del evaluador antes de ejecutar la suite (2026-11-22)
+
+Con el mismo modelo y el mismo criterio que siempre devolvía `false`, un
+umbral de `-1` en un struct actualizado elevaba la tasa de aprobados de
+0 a 1 y aparecía como mejora en `Report.compare/2`. Un nombre en forma de
+tupla impedía formatear el informe tras ejecutar el modelo. Eval comprueba
+ahora los campos con el mismo predicado que el constructor. Esperar a
+puntuar para detectar la configuración seguiría consumiendo peticiones.
+Los errores de un callback válido continúan visibles en el informe.
+
+Pydantic Evals también define el evaluador como una función que recibe un
+contexto y conserva el fallo al puntuar como un resultado del evaluador.
+ExAgent aplica el umbral al valor numérico de la calificación.
+[Interfaz del evaluador en Pydantic Evals](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_evals/pydantic_evals/evaluators/evaluator.py)
+
+## Validación previa de opciones por caso en Eval (2026-11-22)
+
+Una suite con dos casos y dos repeticiones dio un 50 % de aprobados y dos
+errores por una clave mal escrita en el segundo caso. El modelo recibió dos
+peticiones por el primer caso. Para un objetivo `%ExAgent{}`, Eval puede
+detectar ese defecto antes de abrir el supervisor. Aplica la validación del
+run a las opciones efectivas de cada caso y conserva las opciones originales
+en los datos que recibe el evaluador. Validar los defaults por separado
+rechazaría un historial que el caso reemplaza por uno válido.
+
+El coste adicional es una comprobación estructural por caso, incluida una
+lectura de su historial, independientemente de las repeticiones. Las
+funciones de dos argumentos pueden definir sus propias opciones. Los fallos
+del modelo y los plazos siguen contando por intento. Pydantic Evals también
+valida la configuración del conjunto antes de ejecutar las tareas, por
+ejemplo al comprobar los nombres de caso. [Construcción de Dataset](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_evals/pydantic_evals/dataset.py)
+
+## Opciones del agente en segundo plano antes del alta (2026-11-22)
+
+Con una clave desconocida, una clave duplicada o un historial mal formado,
+el padre persistía `"running"` y completaba su turno. La primera operación
+del hijo rechazaba esas opciones y dejaba un trabajo fallido con cero
+peticiones al modelo. Jobs comparte la validación estructural de
+`ExAgent.run/3` para conservar un solo catálogo de opciones. La lista
+estática se comprueba al construir la herramienta y el valor devuelto por
+la función del host se comprueba antes del alta. El hijo sigue aplicando
+sus límites al ejecutarse. Validar de nuevo un historial en el hijo cuesta
+una pasada adicional sobre los mensajes y sus partes.
+
+El rescate de `ArgumentError` se limita a la validación del valor devuelto.
+En la sonda, el callback registró un efecto propio antes de fallar. El
+estado incierto de esa ejecución permite al host reconciliarlo aunque Jobs
+esté vacío. Oban también distingue el alta aceptada del rechazo de los
+datos de un trabajo. [Contrato de Oban.insert/3](https://oban.hexdocs.pm/Oban.html#insert/3)
+
+## Firma de la herramienta que se envía a Jobs (2026-11-22)
+
+`Jobs.background/2` instala un callback propio de dos argumentos. El
+preflight del modelo solo ve ese callback. Una herramienta con
+`takes_ctx: :inherit` y una función de un argumento llegó a ejecutarse en
+segundo plano aunque la ejecución directa la rechazaba antes de la primera
+petición al modelo. La construcción del wrapper comprueba ahora la firma
+original con el mismo predicado que el core. Comprobar todos los controles
+de ejecución en ese punto también reevaluaría el plazo original cuando el
+host ya ha elegido un plazo específico para el trabajo.
+
+En Jido, la ejecución directa y la asíncrona reciben un módulo con el
+callback `run/2`. ExAgent admite dos firmas para herramientas locales
+según necesiten contexto. [Jido.Action](https://jido-action.hexdocs.pm/Jido.Action.html#c:run/2)
+y [Jido.Exec](https://jido-action.hexdocs.pm/Jido.Exec.html#run_async/4).
+
+## Resultado de Jobs cuando falla el codificador (2026-11-22)
+
+Un trabajo devolvió un recibo con éxito. Al convertirlo a texto, un
+`throw` o `exit` del codificador hacía que tanto `job_status` como el aviso
+al Server presentaran el trabajo como fallido. Jobs usa la representación
+`inspect` acotada que ya empleaba ante una excepción de codificación.
+Crear un estado de error de formato habría dado estados distintos al
+mismo recibo según cómo interrumpiese la conversión el codificador.
+Los fallos en la función de trabajo siguen determinando su resultado.
+El plazo cubre también la conversión y la preparación del texto alternativo.
+
+Jido devuelve al llamador el mapa del resultado de una acción asíncrona.
+En ExAgent, Jobs tiene además que preparar texto para una conversación.
+[Resultado de Jido.Exec.await/2](https://jido-action.hexdocs.pm/Jido.Exec.html#await/2)
+
+## Correlación por participante en eventos de Session (2026-11-22)
+
+Un suscriptor JSON que filtraba por el campo público `participant_id`
+perdía los siete eventos de miembros al iniciar la sesión, incorporar un
+miembro, completar un turno, ceder otro y retirar un miembro. Session toma
+el identificador de la transición que genera cada evento. El estado
+compartido lo actualiza quien termina su
+turno, mientras que el siguiente evento nombra a quien lo recibe. Leer
+`state.current` para ambos habría atribuido el cambio a la persona equivocada.
+Jido Signal también admite un atributo de correlación (`subject`) separado
+de los datos de la señal. [Atributos de Jido Signal](https://jido-signal.hexdocs.pm/Jido.Signal.html)
+
+Se conserva el campo del payload para los consumidores existentes. El sobre
+BEAM admite el ID original, incluidos los términos propios de una sesión en
+memoria. Para exportar identidades por JSON, la representación portable de
+Session utiliza enteros y cadenas UTF-8. La correlación identifica al miembro
+tanto si el checkpoint está confirmado como si sigue pendiente de acuse.
+
+## Conversión del resultado para el evento terminal (2026-11-22)
+
+El Server guarda el turno, prepara el evento terminal y después contesta
+al llamador. En ETS, un encoder del host que lanzaba un término o salía al
+convertir el resultado dejaba la revisión 1 confirmada, el Server caído y
+el chat sin acuse. En otro caso los bytes que fallaban al convertir
+`output` volvían a aparecer en `output_text`. El consumidor LiveView local
+usa ese campo para mostrar la respuesta cuando no recibió deltas.
+
+La conversión de cada campo trata los fallos síncronos del encoder como
+las excepciones que ya admitía: marcador en la salida y `nil` en los
+campos opcionales. El texto para la UI se obtiene de la misma conversión
+que la salida. El host conserva el resultado original, incluso si su tipo
+personalizado se codifica a una cadena. Capturar el fallo alrededor de
+todo el envío habría descartado también las correlaciones, los contadores y
+el estado del checkpoint. Jido Signal también ofrece una capa explícita de
+serialización con Jason. [Serialización de señales en Jido](https://jido-signal.hexdocs.pm/Jido.Signal.Serialization.JsonSerializer.html)
+
+## Coste de preparar una rotación explícita (2026-11-22)
+
+Al crear una Session con política `:initiative`, identificar los miembros
+omitidos requería buscar cada ID del roster en la lista de elegidos.
+Duplicar de 4.096 a 8.192 participantes con el orden invertido cuadruplicó
+el tiempo de un ciclo de arranque y parada en la sonda. Un `MapSet` temporal responde a esas
+consultas con la misma igualdad exacta. La lista sigue determinando el orden
+de los turnos y el snapshot conserva la lista y el cursor. AutoGen también
+usa una secuencia de participantes y guarda el índice del siguiente turno.
+[RoundRobinGroupChat de AutoGen](https://microsoft.github.io/autogen/stable/_modules/autogen_agentchat/teams/_group_chat/_round_robin_group_chat.html)
+
+Una resta de listas habría cambiado el resultado de usar la política
+directamente con IDs repetidos en el roster. Mantener el recorrido original
+conserva su comportamiento y evita una segunda implementación para el caso
+sin preferencias, que ya era lineal.
+
+## Identidad de los participantes en la rotación (2026-11-22)
+
+En una Session sin Store el roster admite términos de Elixir y los usa
+como claves de mapa. Las tres políticas buscaban con `==` la posición
+de un participante que salía, pero lo borraban con igualdad exacta. Con
+`1` y `1.0` presentes se podía desplazar el cursor y repetir un turno.
+La política supervisada también podía omitir un trabajador al compararlo
+con el supervisor. Ahora las políticas integradas comparan los IDs igual
+que el roster. La selección del primer supervisor por defecto se reserva
+para la ausencia de la opción o un valor `nil`.
+[Igualdad de claves en Map](https://hexdocs.pm/elixir/Map.html)
+
+Restringir los IDs de las sesiones en memoria a cadenas y enteros habría
+roto identificadores válidos, como las tuplas. Imponer un único actor en
+el núcleo habría cambiado las reglas que puede implementar un `TurnPolicy`
+del host. La instantánea JSON exige también que el actor guardado coincida
+exactamente con un ID del roster; los IDs persistibles siguen siendo enteros
+o cadenas UTF-8.
+
+## Restauración del roster tras una baja confirmada (2026-11-22)
+
+En las tres políticas integradas, el hijo de OTP volvía a ofrecer los
+participantes iniciales tras un reinicio. Bastaba una baja confirmada en
+ETS para obtener `:snapshot_roster_mismatch`; tras una caída real, el
+supervisor agotaba su límite de reinicios. El snapshot ya contiene los
+miembros, sus tipos y el cursor. Al restaurar, la plantilla del host sirve
+para reanexar las referencias y los metadatos locales de los miembros que
+siguen presentes. Un ID sobrante sin binding se ignora. Quien quiera usar
+la plantilla como aserción de pertenencia puede cotejar el roster recuperado.
+
+Vaciar la plantilla en cada recuperación perdería referencias y requeriría
+cambiar la especificación del hijo tras cada baja. La misma regla sirve para
+el reinicio automático y el arranque manual. Un binding ofrecido para un
+miembro ausente sigue impidiendo la carga: aceptarlo podría introducir en
+un snapshot v2 una continuación sin participante. Se conserva también el
+rechazo de cambios de tipo. En Jido.Pod la topología persistida determina
+qué miembros volver a enlazar con procesos. ExAgent recibe las referencias
+vivas del host. [Topología y recuperación de Jido.Pod](https://jido.hexdocs.pm/pods.html)
+
+## Fallos al convertir la salida de un códec de Session a JSON (2026-11-22)
+
+Con un códec configurado, un error dentro de `encode/1` ya daba un diagnóstico
+fijo. Si el códec devolvía una tupla sin encoder, Jason podía incluir el valor
+en `CheckpointError.reason`. Un encoder que lanzaba un término lo exponía
+también en `Session.health/1` y en el evento del turno. La conversión a JSON
+ahora se ejecuta dentro del mismo manejador que el callback. Una captura en
+el Store habría cambiado también el diagnóstico de errores del backend.
+El host sigue recibiendo el resultado original de su operación y puede
+reintentar el guardado de esa revisión. Jido también ejecuta la preparación
+del checkpoint de la aplicación antes de entregarlo al adaptador de almacenamiento.
+[Flujo de persistencia en Jido](https://jido.hexdocs.pm/Jido.Persist.html)
+
+## Metadatos de los checkpoints de Server y Session (2026-11-22)
+
+Los dos runtimes podían confirmar en ETS un snapshot con texto como
+metadatos y rechazarlo al reiniciar. Con una función dentro de un mapa,
+el turno se ejecutaba antes de descubrir el fallo al guardar. Al arrancar
+con Store se usa el mismo JSON que lee el snapshot y se exige un objeto.
+Comprobar solo `is_map/1` admitiría fechas, que Jason codifica como texto.
+Volver a invocar el encoder en cada guardado permitiría que un encoder del
+host produjera un valor distinto al validado.
+
+El proceso conserva la proyección para los checkpoints ordinarios y los de
+continuación, y el valor original para quienes consumen eventos. Si ambas
+representaciones coinciden se reutiliza el término original. La validación
+se aplica al arrancar el runtime. Las APIs directas de snapshot y Store
+mantienen su contrato.
+
+## Roles de la política de turnos supervisada (2026-11-22)
+
+Una Session con trabajadores duplicados, ausentes o con el supervisor en la
+rotación confirmaba el primer turno en ETS. Al reiniciar, el códec rechazaba
+el snapshot. La política ahora comprueba los roles al inicializarse con la
+misma regla que usa al restaurar. El host conserva el orden de los
+trabajadores, puede dejar observadores fuera y puede añadir trabajadores
+mediante `join/2`. Filtrar los IDs desconocidos habría ocultado errores
+de configuración y cambiado la secuencia solicitada.
+
+La validación también alcanza al uso directo de la política. Predeclarar
+roles antes de incorporar participantes funcionaba en memoria, pero con
+Store una incorporación intermedia podía dejar un checkpoint irrecuperable.
+La alternativa portable es crear la sesión con el supervisor en el roster
+e incorporar los trabajadores en el orden deseado. AutoGen también valida
+que los participantes de un equipo tengan identidades distintas al crearlo.
+[Construcción de equipos en AutoGen](https://microsoft.github.io/autogen/stable/_modules/autogen_agentchat/teams/_group_chat/_base_group_chat.html)
+
+## Consultar la identidad de una sesión en ejecución (2026-11-22)
+
+El escenario de cambio de turno usaba `:sys.get_state/1` para obtener el ID
+necesario para suscribirse. `Session.health/1` ya devolvía el namespace y el
+emisor. Añadir el ID permite construir el tema público a partir del PID en
+una sola consulta. Un getter independiente duplicaría parte de esa lectura.
+La consulta sigue comprobando las continuaciones vinculadas. Jido también
+incluye el ID lógico en su consulta de estado.
+[Jido.AgentServer.Status](https://jido.hexdocs.pm/Jido.AgentServer.Status.html)
+
+## Identidad generada al supervisar Server y Session (2026-11-22)
+
+Al reiniciar un hijo, OTP vuelve a ejecutar el arranque guardado en su
+especificación. Generar el identificador en `init/1` hacía que un Server
+registrado con el mismo nombre cargase otra clave del Store. En ETS se
+perdían de vista los dos mensajes confirmados o una aprobación pendiente.
+En una Session, el turno y el estado compartido volvían al valor inicial.
+
+La especificación fija la identidad lógica y cada proceso genera su propio
+`emitter_id`. Un suscriptor puede seguir el mismo tema después del reinicio
+también cuando el host elige ejecución en memoria. Derivar la identidad del
+nombre OTP habría acoplado las claves de almacenamiento a la elección de
+registro. Jido ofrece búsqueda por ID en el registro de la instancia. ExAgent
+puede reutilizar los argumentos de arranque que ya conserva el supervisor.
+[Especificaciones de hijos en OTP](https://hexdocs.pm/elixir/Supervisor.html#module-child-specification)
+[Registro de agentes en Jido](https://jido.hexdocs.pm/Jido.html#whereis/2)
+
+Una especificación ya construida contiene la identidad de un solo hijo.
+Para iniciar conversaciones independientes, el host crea una especificación
+por conversación. Las especificaciones construidas por una versión anterior
+siguen teniendo sus argumentos originales. Para recuperar una conversación
+anterior, el host puede proporcionar el ID con el que se guardó. Un snapshot
+incompatible puede agotar la intensidad de reinicios del supervisor, igual
+que con una identidad explícita.
+
+## Cuotas antes de ensamblar un archivo de memoria (2026-11-22)
+
+`create`, `insert` y `str_replace` modifican un solo archivo. Una edición
+rechazada en un archivo de 8 MB cargado de ETS reservaba un segundo binario
+de unos 16 MB en OTP 29. Los tres comandos ahora comprueban el tamaño por
+bytes de las partes, el número de archivos si se añade una ruta y el total
+del ámbito si crece el contenido. Una vez admitida la edición, las partes
+se unen y se entrega el nuevo mapa a la escritura condicional. Un control
+exclusivo para sustituciones habría dejado el mismo coste en las inserciones.
+
+La comprobación se hace después de localizar el texto o la línea y de
+normalizar los saltos del fragmento insertado. El backend sigue cargando y
+validando los archivos. La ventana de medición de asignaciones termina al
+devolver el comando y cubre el proceso de la herramienta. [Medición de bytes de iodata en Elixir](https://hexdocs.pm/elixir/IO.html#iodata_length/1)
+
+## Selección del ámbito antes de abrir la memoria (2026-11-22)
+
+Cuando el selector consultaba un proceso ausente mediante `GenServer.call/3`,
+el motivo del exit incluía los argumentos de la consulta. El manejador de
+herramientas los conservaba en `RunError` y registraba el efecto como incierto
+aunque el backend todavía no había recibido ninguna operación. Memory conoce
+ese orden y puede informar del fallo conservando únicamente su clase. Capturar
+el exit en todas las herramientas perdería esa distinción en herramientas que
+ya hubieran escrito.
+
+El alcance de esta garantía es la operación de memoria. Una consulta externa
+iniciada por un selector con efectos tiene su propio resultado. El plugin de
+memoria de Jido determina el espacio al montarse. En ExAgent, resolverlo por
+llamada permite que una herramienta compartida use la identidad de cada
+ejecución. [Selección del espacio en Jido Memory](https://jido-memory.hexdocs.pm/#namespace-behavior)
+
+## Acuse de escritura y lectura de un backend de memoria (2026-11-22)
+
+Un backend de prueba renombró un directorio en ETS y lanzó
+`throw({:error, :conflict})` después de guardar los archivos. Repetir esa
+operación perdería el resultado original. La captura en los callbacks
+`load/2` y `store/4` conserva el término para el host y permite a la
+herramienta distinguir una lectura fallida de una escritura sin acuse.
+Antes, el manejador genérico de herramientas exponía el término en
+`RunError` y la telemetría de memoria perdía el comando.
+
+Una captura alrededor de `Memory.update/3` interceptaría también el
+`throw` de la función de edición del host. La comprobación se queda en el
+backend, que conoce el resultado del compare-and-swap. Jido Action ofrece
+un predicado configurable para reintentar acciones. En Memory basta la
+respuesta explícita de conflicto del almacén para decidir el reintento.
+[Jido.Exec.run/4](https://hexdocs.pm/jido_action/Jido.Exec.html#run/4)
+
+## Lectura por páginas de archivos de memoria (2026-11-22)
+
+Leer las tres primeras líneas de un archivo de 200.001 líneas contaba
+primero todos los saltos. El comando comparte ahora con la inserción el
+cursor que encuentra el inicio de una línea. Desde ese byte enumera el
+intervalo pedido con la numeración original. Llegar a EOF al buscar el
+inicio también proporciona la cuenta exacta para el diagnóstico. El backend
+sigue cargando el ámbito y validando sus archivos antes de la lectura.
+
+Contar solo hasta el extremo solicitado con `Enum.count_until/2` también
+abarató la primera página, pero recorrió dos veces el prefijo de las
+páginas posteriores. En diez consultas por ETS a la página intermedia, esa
+variante tardó 162 ms, frente a 77–81 ms con el cursor. La medición incluye
+la validación del ámbito en OTP 29. El extremo `-1` conserva la lectura
+hasta el final del archivo. [Rangos de la herramienta de memoria de Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool)
+
+## Inserción por línea en archivos de memoria (2026-11-22)
+
+Con un archivo de 200.001 líneas sembrado en ETS y un heap de 500.000
+palabras, el proceso de la herramienta moría al insertar una línea. Con un
+índice fuera de rango también moría antes de devolver el diagnóstico.
+Contar los LF hasta el corte permite consultar la posición sin guardar
+todas las líneas ni todas las coincidencias. El prefijo y el sufijo se
+copian al nuevo binario. En un archivo CRLF, el comando convierte los
+saltos del texto añadido a medida que lo recorre. El resultado completo
+debe caber en memoria y sigue pasando por los límites y el CAS del backend.
+
+Una lista de offsets también crecería con el número de líneas. El cursor
+tardó 38–39 ms en seis inserciones cerca del final de un archivo LF de
+100.000 saltos, frente a 63–67 ms con la división previa (OTP 29).
+En 6.000 ediciones de un archivo CRLF de dos líneas el tiempo pasó de 21
+a 26–27 ms. Son mediciones del comando sobre binarios locales. La posición
+cero y la inserción tras una línea numerada corresponden a la interfaz de
+memoria de Anthropic. [Comandos de memoria](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool)
+
+## Coste de comprobar los nombres de un objeto JSON (2026-11-22)
+
+Jason entrega una lista de pares y ya ha interpretado los escapes de cada
+nombre. Si al construir un mapa hay menos claves que pares, había un
+duplicado. Tools y MCP usan ahora esa misma comprobación antes de recorrer
+los valores. El mapa temporal solo sirve para contar. El receptor de stdio
+todavía dispone de los pares de la raíz para atribuir el error a la petición
+correcta. Dos nombres con secuencias Unicode distintas se conservan como
+claves distintas. [Nombres de objetos en I-JSON](https://www.rfc-editor.org/rfc/rfc7493#section-2.3)
+
+La alternativa de insertar cada clave por separado permite salir ante la
+primera repetición, pero encareció los objetos válidos de 300 campos en
+la sonda. La construcción del mapa de una vez benefició a los tres tamaños
+válidos medidos. Tiene un coste en MCP cuando casi todas las claves de un
+objeto se repiten: 15 rechazos con 8.192 entradas iguales pasaron de
+8,4–8,5 a 10,9–11,2 ms en OTP 29. Ambas mediciones incluyen el parseo.
+
+## Avisos de Jobs a partir de una lectura del estado (2026-11-22)
+
+Una espera de cero milisegundos sobre un trabajo activo devolvió
+`{:ok, job}` con estado `:running`. Enviar esa lectura con
+`Jobs.notify_server/2` abrió un turno con el ID del trabajo y presentó
+`unknown` como error. Al terminar el trabajo, entregar el recibo abrió
+otro turno con el mismo ID. El helper de finalización comprueba ahora el
+estado recibido antes de contactar al Server. La lectura anterior sigue
+siendo una instantánea y el host puede volver a consultar el trabajo.
+
+Cambiar solo el texto habría mantenido el turno prematuro. El Server
+también admite mensajes de progreso intencionales, por lo que la comprobación
+pertenece a Jobs. `Jobs.notification/1` puede formatear el progreso para
+un envío explícito. Un recibo terminal puede entregarse varias veces si el
+host lo envía varias veces. Jido AI también distingue el resultado de una
+espera que agota su plazo de la operación que marca una petición como
+completada. [Jido.AI.Request](https://hexdocs.pm/jido_ai/Jido.AI.Request.html#await/2)
+
+## Una explicación por puntuación de Eval (2026-11-22)
+
+Un evaluador que envolvía el resultado de `Eval.contains/1` en otro par
+podía aprobar con 0,5 y perder la explicación que identificaba el término
+ausente. La normalización recursiva también aceptaba omisiones anidadas.
+Ahora una segunda envoltura produce un error de calificación, que queda
+visible en el informe incluso con umbral cero. El contador de errores del
+objetivo sigue midiendo los fallos al ejecutar los casos.
+
+Elegir o concatenar las razones en la librería supondría atribuir un
+significado nuevo a la envoltura. El evaluador que conoce ambos contextos
+puede combinar los textos en un único par y propagar los errores que
+reciba. Pydantic Evals también representa la explicación opcional junto
+a un valor escalar en `EvaluationReason`.
+[Evaluadores de Pydantic Evals](https://ai.pydantic.dev/api/pydantic_evals/evaluators/#pydantic_evals.evaluators.EvaluationReason)
+
+## Estado del revisor al corregir un veredicto (2026-11-22)
+
+Un adaptador tenía preparadas dos respuestas, la primera sin formato y la
+segunda con FAIL. Judge volvía al estado inicial y la política por defecto
+aceptaba el borrador tras leer dos veces la primera respuesta. El recordatorio
+usa ahora el modelo devuelto por la primera revisión, tal como establece
+el contrato de `Model.request/4`. La admisión de cada petición sigue pasando
+por la ruta del revisor que corresponde a ese run.
+
+Añadir el historial completo al recordatorio reenviaría la respuesta mal
+formada. Guardar el modelo entre veredictos compartiría además el estado de
+un caso de Eval con el siguiente. Basta con conservarlo entre las dos
+peticiones del mismo veredicto. La corrección de formato es un patrón
+comparable al feedback de validación de Pydantic AI.
+[Validación de salidas en Pydantic AI](https://ai.pydantic.dev/output/)
+
+## Opciones de escalado de Judge (2026-11-22)
+
+En un run con permiso `:ask`, el revisor respondió ASK, pero el host había
+escrito `:escalation` y nadie recibió la consulta. Al concatenar dos opciones
+`:escalate`, se llamaba al primero de los dos callbacks. La lista de opciones
+del aprobador se valida al construirlo, con la misma comprobación que el
+validador de respuestas. El diagnóstico identifica las claves problemáticas
+y omite sus valores. Una lista válida que carece de una opción obligatoria
+conserva su `KeyError`.
+
+Adivinar qué callback quería el host según el orden dejaría sin detectar
+ambas configuraciones accidentales. El host puede expresar el reemplazo con
+`Keyword.merge/2`. Elixir permite claves repetidas en una lista keyword y
+`Keyword.get/3` devuelve la primera coincidencia.
+[Listas keyword de Elixir](https://hexdocs.pm/elixir/Keyword.html#module-duplicate-keys-and-ordering)
+
+## Texto de configuración de los revisores (2026-11-22)
+
+Un criterio con un byte UTF-8 inválido producía un validador que aceptaba
+el borrador con una sola petición al modelo principal. La preparación del
+prompt del revisor fallaba y entraba en la política `on_error: :accept`.
+Un criterio formado por espacios sí llegaba al revisor y podía obtener un
+PASS sin expresar una regla de evaluación.
+
+Los tres constructores comprueban el texto donde ya exigen la presencia
+de `:criteria` o `:policy`. Aplican las reglas de espacio de `String.trim_leading/1`
+y pasan al prompt los bytes originales del valor válido. Así se conservan
+los saltos de línea y la indentación de una rúbrica. Cambiar `:on_error`
+afectaría también a fallos de un revisor bien configurado y seguiría
+permitiendo consultas con un criterio en blanco. El host sigue siendo
+responsable de que la rúbrica evalúe el comportamiento que le interesa.
+G-Eval también usa criterios escritos por el usuario para orientar la revisión.
+[DeepEval G-Eval](https://deepeval.com/docs/metrics-llm-evals)
+
+## Costes fraccionarios en el informe de consola (2026-11-22)
+
+Con dos tokens de entrada a un céntimo por mil, Eval guardaba un coste de
+0,002 céntimos y mostraba cero en consola. El subtotal parcial sí mostraba
+el importe original. El formateador conserva la precisión de los totales
+inferiores a 0,01 céntimos e imprime directamente los enteros. Convertirlos
+a coma flotante también alteraba importes por encima de 2⁵³. Para los demás
+totales decimales mantiene el redondeo a dos posiciones, que evita mostrar
+artefactos de suma como `0.30000000000000004`. Un aviso genérico «menos de
+0,01» impediría distinguir una ejecución de dos repeticiones del mismo caso.
+La estimación y agregación siguen a cargo del runtime. LangSmith también
+ofrece vistas del coste individual y agregado.
+[Costes en LangSmith](https://docs.langchain.com/langsmith/cost-tracking)
+
+## Empates al comparar evaluaciones repetidas (2026-11-22)
+
+En tres casos comunes, el baseline aprobó uno de tres intentos y el
+candidato tres de nueve. Ambos promedios eran un tercio, pero la suma de
+las diferencias ya redondeadas producía −3,7 × 10⁻¹⁷. El criterio de CI
+de la guía rechazaba el empate en una dirección y lo aceptaba en la otra.
+
+`Eval.run/3` registra el mismo número de intentos por caso, incluidos los
+fallidos. El total de intentos y el de casos permiten recuperar las
+repeticiones de cada informe. Para los nombres compartidos se recuperan los
+aciertos enteros, verificando que reproducen la tasa guardada. El promedio
+usa ambos denominadores y redondea una vez. Los resúmenes parciales que
+solo aportan tasas conservan su cálculo anterior. Una tolerancia fija
+también ocultaría caídas reales pequeñas. La comparación por caso permite
+ver qué casos empeoraron aunque la media empate. LangSmith también
+compara experimentos por ejemplos compartidos.
+[LangSmith](https://docs.langchain.com/langsmith/compare-experiment-results)
+
+## Estado de los retornos con marcador de omisión (2026-11-22)
+
+Una herramienta comunicó un resultado incierto y su diagnóstico excedió el
+límite de retención. El historial conservó `:unknown`. Al perderse únicamente
+la clave `status` durante la exportación, el snapshot se cargaba y Eval
+puntuaba la ejecución como exitosa. El lector común exige el estado siempre
+que haya un marcador de omisión válido, también si el contenido sigue presente
+y el marcador se refiere al uso.
+
+Los siete tags anteriores a v2.0.0 escribían retornos sin estado ni marcador.
+Desde v2.0.0 los nueve tags revisados escriben el estado de todo retorno
+marcado. Asignar `:unknown` por defecto también inventaría evidencia. Una
+comprobación exclusiva de Eval dejaría a los consumidores de snapshots
+expuestos al mismo error. Para recuperar un registro incompleto hace falta el
+estado del productor original. LangChain también representa por separado el
+contenido de la herramienta y su estado.
+[LangChain ToolMessage](https://reference.langchain.com/python/langchain-core/messages/tool/ToolMessage)
+
+## Atribución de resultados entre turnos en Eval (2026-11-22)
+
+Dos chats reutilizaron el mismo ID para consultar pedidos distintos. Solo
+se ejecutó la consulta del pedido 7. Al importar un historial recortado,
+`Eval.tool_called/2` atribuyó ese éxito al pedido 9 del turno anterior.
+Al evaluar por estado, cada parte de usuario cierra las llamadas pendientes.
+Los resultados anteriores a esa parte conservan su puntuación, incluso
+cuando comparten un mensaje con ella. La siguiente respuesta del modelo
+abre su propio lote.
+
+Validar el historial entero impediría puntuar llamadas completas dentro de
+un fragmento. Si el recorte elimina también la frontera entre los turnos,
+el evaluador solo dispone de los mensajes que entrega el host. En Jido AI
+los resultados pertenecen al turno. DeepEval también permite evaluar una
+llamada por sus parámetros de entrada y su salida.
+[Jido AI](https://jido-ai.hexdocs.pm/2.0.0/turn_and_tool_results.html) ·
+[DeepEval](https://deepeval.com/docs/metrics-tool-correctness)
+
+## Tamaño del contexto estructurado (2026-11-22)
+
+El contador de compactación medía cada resultado estructurado y esquema de
+herramienta después de copiar su JSON a un binario contiguo. Solo necesitaba
+su longitud. Medir directamente los bytes de la iodata que devuelve Jason
+conserva los escapes, los encoders del host y el redondeo por valor. Una
+aproximación basada en el tamaño de los términos de BEAM perdería esa
+equivalencia en los umbrales. El coste de codificar el contenido permanece.
+
+Jido AI distingue el historial canónico de la proyección que recibe el
+modelo. LangChain documenta el uso de un contador aproximado al recortar el
+contexto de cada petición. Aquí la comparación relevante es si el mismo
+historial sigue produciendo la misma petición a ambos lados del umbral.
+[Jido AI](https://jido-ai.hexdocs.pm/thread_context_and_message_projection.html) ·
+[LangChain](https://reference.langchain.com/python/langchain-core/messages/utils/trim_messages)
+
+## Consultas pendientes de Tool.Search (2026-11-22)
+
+Dos turnos de un Server reutilizaron el mismo ID para buscar primero
+`read_file` y después `archive_file`. El primer resultado contenía una lista
+vacía. Al recortar la segunda llamada y conservar su resultado abreviado, el
+modelo recibía `read_file`. La proyección ahora consume cada consulta cuando
+llega el primer resultado o reintento de ese ID. Un mensaje de usuario borra
+las pendientes en la posición de su parte. Cada llamada paralela conserva su ID.
+
+La asociación local permite importar historiales parciales y aprovechar los
+resultados que contienen nombres explícitos. Validar el historial entero
+descartaría esos resultados. Si solo quedan texto abreviado y una llamada
+ausente, hace falta repetir la búsqueda. Como referencia, Jido AI también
+asocia los resultados de herramientas con el ID de llamada y el nombre.
+[Jido.AI.Context](https://jido-ai.hexdocs.pm/Jido.AI.Context.html)
+
+## Ventana de compactación por turnos de usuario (2026-11-22)
+
+Una petición indicaba Madrid y una herramienta corrigió la ruta a Valencia
+durante ese mismo turno. Al conservar los dos últimos mensajes, el resumen
+de los primeros recibos iba delante del usuario activo. El lector del POST
+de ReqLLM acababa leyendo Madrid como dato más reciente. El número de
+mensajes de un turno depende de las llamadas, sus resultados y los reintentos.
+
+Con `keep_recent: {:turns, n}`, el selector recorre desde el final los grupos
+ya validados y cuenta las peticiones con una parte de usuario. El comienzo
+del grupo que contiene el turno más antiguo protegido delimita la ventana.
+Los enteros conservan la semántica de mensajes que permite resumir trabajo
+dentro del turno activo. Cambiar el valor predeterminado aumentaría el
+tamaño de petición de quienes dependen de esa compactación. Un compactador
+externo también tendría que integrar el estimador de parámetros y el plazo
+del resumidor. El ejemplo de memoria de sesión del SDK de agentes de OpenAI
+también define los turnos a partir de los mensajes de usuario y conserva las
+interacciones de herramientas que les siguen.
+[Memoria de sesión y turnos en OpenAI Cookbook](https://cookbook.openai.com/examples/agents_sdk/session_memory)
+
+## Validación de la petición compactada (2026-11-22)
+
+La validación comprueba las instrucciones, la última petición de usuario,
+las llamadas con sus recibos y la codificación JSON de la proyección.
+Con el resumidor integrado, la capacidad repetía esa comprobación sobre
+los mismos originales y el mismo resultado. En una petición con 150 recibos
+estructurados retenidos, la segunda pasada recorría 302 mensajes.
+
+El resumidor valida antes de guardar el texto y vuelve a validar la
+proyección actual al reutilizarlo. Esto importa porque un recibo reciente
+puede haber cambiado aunque el contenido resumido siga siendo idéntico.
+La capacidad conserva la comprobación previa del historial y valida la
+salida de cualquier otro módulo, incluso si éste llama al resumidor
+integrado y luego altera la proyección. Reutilizar un veredicto entre
+peticiones perdería esa garantía. La codificación JSON de un mismo valor
+se presupone determinista. El número de invocaciones al encoder del host
+puede disminuir. La distinción entre historial y petición proyectada
+también aparece en la guía de contexto de Jido AI.
+[Contexto y proyección en Jido AI](https://hex.pm/packages/jido_ai/2.3.0/files/guides/user/thread_context_and_message_projection.md)
+
+## Orden del primer turno y las actualizaciones resumidas (2026-11-22)
+
+Un Server con instrucciones guardó «Madrid» en su primera petición y
+«Valencia» en la segunda. En el tercer chat, el cuerpo HTTP enviado por
+ReqLLM situaba el resumen con Valencia delante del primer turno, todavía
+fijado por sus instrucciones. Un lector que tomaba el último valor de la
+conversación respondía Madrid. También ocurría al importar el historial JSON.
+
+La selección usa los grupos completos de mensajes. Desde el turno activo
+hacia cada extremo, el primer grupo que combina instrucciones con contenido
+conversacional delimita los originales que pueden compartir un resumen.
+El prefijo anterior conserva su posición tanto al crear el resumen como
+al reutilizarlo o ampliarlo. Si el propio turno activo contiene las
+instrucciones, el resumen de sus efectos posteriores sigue precediendo
+a ese turno para conservar la última petición de usuario.
+
+Mover el resumen sin acotar sus originales invertiría datos cuando hay
+actualizaciones a ambos lados de un grupo fijado. Resumir cada intervalo
+por separado exigiría más llamadas y varias entradas de memo por historial.
+La selección mantiene una sola llamada y conserva más historial en esos
+casos. La restauración de skills sigue anteponiendo el material cargado
+a la conversación. Jido AI también proyecta su contexto en orden
+cronológico y Pydantic AI documenta la sustitución de mensajes antiguos
+por un resumen al preparar la petición.
+[Proyección del contexto en Jido AI](https://hex.pm/packages/jido_ai/2.3.0/files/guides/user/thread_context_and_message_projection.md)
+· [Procesamiento de historial en Pydantic AI](https://ai.pydantic.dev/message-history/)
+
+## Texto guardado por el memo de compactación (2026-11-22)
+
+Un resumidor devolvió un campo de 192 bytes de una respuesta HTTP de
+2.097.495 bytes. Tanto Req como el adaptador de ReqLLM entregaron un
+fragmento que mantenía vivo el cuerpo entero en el proceso del memo.
+El texto se independiza del búfer de origen justo antes de enviar la
+escritura al memo. Así también se evita retener el cuerpo en una escritura
+en espera. Se reutiliza `Retention.detach_binary/1`, que conserva el
+binario existente cuando ya ocupa sólo su tamaño visible.
+
+El cambio afecta a las entradas nuevas o reemplazadas. Una lectura reutiliza
+el resumen guardado y las entradas anteriores viven hasta su sustitución,
+expulsión o reinicio del memo. La capacidad sigue contando conversaciones.
+Jido AI representa la compactación como una sustitución del contexto.
+En ExAgent el historial se conserva y el proceso que reutiliza resúmenes
+puede sobrevivir al run que leyó la respuesta HTTP.
+[Contexto y proyección en Jido AI](https://hex.pm/packages/jido_ai/2.3.0/files/guides/user/thread_context_and_message_projection.md)
+· [Binarios compartidos en OTP](https://www.erlang.org/doc/apps/stdlib/binary.html#referenced_byte_size/1)
+
+## Porciones de binarios en resultados estructurados (2026-11-22)
+
+Cuatro llamadas devolvieron mapas con fragmentos de texto como claves y
+valores. El historial ocupaba 5.898 bytes en formato externo de Erlang,
+pero el Server conservaba cuatro búferes de 2 MiB después de la recolección
+de basura. El mismo problema ya estaba resuelto para el texto directo. El
+punto de retención comprueba el límite del resultado antes de recorrer sus
+listas y mapas ordinarios, tanto en la confirmación como tras un cambio del
+hook. Recoge una copia por porción distinta y reconstruye el resultado sólo
+si encontró alguna. Así, una lista que reutiliza 1.200 veces la misma
+porción de 400 bytes conserva una sola copia. Reconstruir siempre penalizaba
+también los resultados que ya tenían binarios independientes. Los structs
+del host conservan su representación y sus referencias internas.
+Jido AI también distingue el resultado original de su proyección al modelo.
+El tamaño del búfer es una propiedad de la representación binaria de OTP.
+[Resultados de herramienta en Jido AI 2.0](https://jido-ai.hexdocs.pm/2.0.0/turn_and_tool_results.html)
+· [Binarios en OTP](https://www.erlang.org/doc/apps/stdlib/binary.html#referenced_byte_size/1)
+
+## Contenido de un retorno de herramienta al restaurar JSON (2026-11-22)
+
+Al quitar `content` de un retorno guardado, el siguiente turno del modelo
+recibía un resultado exitoso con valor nulo. Volver a guardar el historial
+perdía también la evidencia de que faltaba la clave. El lector exige su
+presencia en los dos formatos de retorno. El marcador de omisión puede
+referirse sólo al uso, por lo que tampoco basta para deducir el contenido.
+Los escritores de los 16 tags locales desde v0.1.0 hasta v2.3.0 incluyen
+esta clave. Se mantiene el valor predeterminado de `status` para los
+escritores antiguos que omitían ese otro campo. Un productor externo que
+perdió el valor debe recuperarlo de su fuente. JSON distingue la propiedad
+ausente de la que vale `null`, y Jido AI pide el contenido junto al nombre
+y al ID para añadir un resultado al contexto.
+[Valores nulos en JSON Schema](https://json-schema.org/understanding-json-schema/reference/null)
+· [Resultados en Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.Context.html#append_tool_result/5)
+
+## Nombre del trabajo en el estado y el aviso (2026-11-21)
+
+Un trabajo llamado `<<"bad", 255>>` ejecutó su efecto y terminó con éxito.
+El Server rechazó su aviso con `:invalid_prompt` y leer `job_status` falló
+con `:invalid_tool_result` al codificar el nombre. La API comprueba el texto
+antes de enviar el trabajo y los dos constructores de herramientas lo
+comprueban al capturar el nombre. Sustituir bytes al presentar los resultados
+podría dar la misma etiqueta a dos nombres distintos. El host puede elegir
+una codificación reversible cuando su identificador contiene bytes opacos.
+Los nombres Unicode conservan sus bytes y el nombre vacío sigue siendo válido.
+[Texto en JSON Schema](https://json-schema.org/understanding-json-schema/reference/string)
+
+## Plazo del modelo que genera un resumen (2026-11-22)
+
+En un Server con plazo de 250 ms por chat, el callback abrió otro run para
+resumir. Su petición HTTP a ReqLLM terminó a los 861 ms. El callback de dos
+argumentos puede entregar al modelo de resumen el plazo efectivo del chat o
+uno más corto. El callback de un argumento sigue siendo válido. El dato
+entregado es un instante monotónico local a la VM. Exponer el scope completo
+habría añadido contratos de cancelación y contabilidad compartida. Pydantic AI
+también permite consultar información del run en el hook que prepara una
+petición al modelo.
+[Contexto de petición en Pydantic AI](https://ai.pydantic.dev/message-history/)
+
+## Plazo de la compactación con un memo ocupado (2026-11-22)
+
+Con un plazo de 200 ms, suspender el memo hasta los 900 ms hizo que el run
+iniciara el resumidor unos 700 ms después del vencimiento. La compactación
+integrada recibe el plazo monotónico del scope activo, incluido el heredado
+del padre. Limita cada espera de OTP al menor de cinco segundos y el tiempo
+restante, y comprueba el plazo al entrar en el resumidor. La escritura
+síncrona conserva la confirmación entre procesos que comparten el memo. Una
+escritura asíncrona permitiría acumular actualizaciones sin esperar al
+almacén. Un timeout puede dejar una actualización ya enviada pendiente.
+Los callbacks del host siguen ejecutándose en el proceso del run.
+[Tiempos de espera de Agent](https://hexdocs.pm/elixir/Agent.html#get/3)
+
+## Capacidad del almacén de resúmenes (2026-11-22)
+
+Una aplicación que pidió `max_entry: 1` conservó resúmenes de tres
+conversaciones. Al volver a la primera, el almacén todavía tenía su
+resumen. Repetir `:max_entries` también podía seleccionar el límite mayor.
+El arranque valida las dos opciones documentadas antes de crear el Agent.
+Elegir el último duplicado seguiría haciendo depender la capacidad del orden
+de dos configuraciones. El host puede fijar la prioridad con `Keyword.merge/2`.
+El registro por nombre sigue a cargo de OTP y el supervisor recibe su propia
+especificación de hijo.
+[Especificaciones de hijos en Elixir](https://hexdocs.pm/elixir/Supervisor.html#child_spec/2)
+
+## Localizar una llamada repetida dentro de un lote (2026-11-22)
+
+En un lote que buscó París, Lima, Lima y París, el modelo recibió un
+aviso con dos recuentos para la misma herramienta y carecía de una referencia
+para distinguir sus resultados. Tras revisión, la nota indica las
+posiciones 4 y 3 de la respuesta anterior. Se cuenta desde uno sobre
+todas las llamadas a herramientas, incluidas las que tienen argumentos
+inválidos o quedan fuera del filtro. Reproducir argumentos o identificadores
+en la nota habría añadido datos del host al texto proyectado. Solo cambia
+el aviso cuando el nombre es ambiguo en ese lote. Si una conversación
+atraviesa la actualización, al reconstruir un aviso antiguo de este tipo
+puede cambiar el prefijo enviado al proveedor. El historial conserva el
+orden de llamadas necesario para calcularlo.
+
+## Igualdad de argumentos en el aviso de repetición (2026-11-22)
+
+Al alternar claves átomo y string dentro de una lista de objetos, dos llamadas
+de búsqueda dieron recuentos distintos en vivo y uno común tras restaurar el
+mismo prefijo JSON. El aviso compara los términos decodificados. El callback
+también puede distinguir esos mapas. Para adaptadores que trabajan con JSON,
+la guía construye la llamada con una representación uniforme desde el origen.
+Normalizar cada mapa de todo el turno volvería a recorrer cargas ya validadas
+en cada petición. Comprobar sólo las claves de la raíz dejaría sin resolver
+el caso anidado. OpenClaw cuenta llamadas consecutivas con argumentos
+canónicos. En ExAgent el recuento abarca la tarea desde el último mensaje de
+usuario y el aviso deja la decisión al modelo.
+[Detección de llamadas repetidas en OpenClaw](https://docs.openclaw.ai/tools/loop-detection)
+
+## Integridad de las pistas de recuperación de OutputLimit (2026-11-22)
+
+Con un resultado de 1.810 bytes y un límite de 256, una pista con un ID
+de 600 caracteres consumía toda la vista previa. El modelo recibía una
+clave incompleta para la siguiente llamada. Tras revisión se conserva la
+pista entera si cabe y se recupera la vista previa habitual si excede el
+espacio disponible. Marcar el prefijo como truncado seguiría consumiendo
+el presupuesto sin proporcionar una clave utilizable.
+
+El cambio afecta al comportamiento documentado en 2.3.0 para las pistas
+demasiado largas. Los hosts que esperaban un prefijo pueden devolver una
+instrucción breve con una clave completa. Debe tratarse como cambio
+incompatible al versionar una publicación. Las pistas que caben y los
+resultados sin pista conservan sus bytes. Las pruebas ejercitan el ajuste
+exacto, un byte de exceso y el corte dentro de un carácter multibyte.
+
+## Opciones repetidas en el límite de salida (2026-11-22)
+
+Al añadir los valores generales después de `max_bytes: 256`, una herramienta
+envió al modelo 1.024 bytes y los dejó en el historial. Repetir `:tools` podía
+excluirla del límite. El constructor comprueba cada par al entregarlo a
+`struct!/2`, que sigue validando los campos y puede detener la lectura de
+opciones en la primera clave desconocida. La comprobación sólo guarda los
+nombres vistos. Una aplicación que combina dos configuraciones elige la
+prioridad con `Keyword.merge(defaults, overrides)`, igual que en `Tool.Search`.
+
+## Coste de comprobar el tamaño de un resultado de herramienta (2026-11-21)
+
+El hook de `Tool.OutputLimit` devolvía el resultado original cuando cabía en
+`:max_bytes`, pero primero recorría su contenido para validar UTF-8. En un
+binario, `byte_size/1` permite decidir directamente ese caso, incluido el
+límite exacto. Cuando hay que recortar, se valida el texto completo, también
+la pista que pueda devolver el host. Para resultados estructurados se mide
+una codificación JSON. Las comprobaciones del núcleo sobre el resultado
+siguen ejecutándose al entregar la respuesta de la herramienta.
+
+## Nombres de herramienta devueltos por un hook (2026-11-22)
+
+Un hook conservó `list_logs` de dos resultados. En vivo, una clave `:tools`
+hacía repetir la consulta original y una clave `:name` hacía omitir la entrada.
+Tras guardar y cargar el mismo historial JSON, se ofrecía sólo `list_logs`.
+El buscador lee ambos campos en mapas planos con claves átomo o string. Un
+nombre átomo se interpreta según su valor JSON, incluidos los casos de nulo
+y booleano. Así se evita volver a codificar las descripciones o invocar los
+encoders de structs en cada petición. Los hooks conservan el término que
+devolvieron. Jido AI también distingue el resultado original de la proyección
+que se envía al modelo.
+[Resultados de herramientas en Jido AI](https://jido-ai.hexdocs.pm/2.0.0/turn_and_tool_results.html)
+
+## Consulta efectiva al restaurar una búsqueda (2026-11-22)
+
+Un hook cambió `read_file` por `archive_file`. La búsqueda encontró este
+último, pero dos resultados distintos dieron la misma vista previa de texto.
+El historial permite recuperar los nombres del mapa devuelto o repetir la
+consulta registrada por el modelo. Volver a ejecutar el hook podría invocar
+código del host con otro contexto. Conservar el mapa mediante el filtro por
+nombre de `OutputLimit` resuelve el caso con el formato de historial actual.
+Jido AI distingue el resultado de ejecución del contenido proyectado al modelo.
+La búsqueda de Claude conserva referencias de herramientas en la conversación.
+[Resultados de herramientas en Jido AI](https://jido-ai.hexdocs.pm/2.0.0/turn_and_tool_results.html)
+· [Referencias en la búsqueda de Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool)
+
+## Coste de búsqueda en catálogos de herramientas (2026-11-22)
+
+En un catálogo de 201 herramientas, una búsqueda sin aciertos mostraba
+200 nombres sin indicar que faltaba uno. Ahora el mensaje distingue el
+prefijo de una lista completa al separar las primeras 200 entradas del
+resto. No necesita contar el catálogo. Tras comprobar los nombres exactos,
+una consulta sin palabras puntuables puede producir ese aviso directamente,
+ya que los tres niveles de puntuación darían cero. La lista sirve para
+formular otra búsqueda. Introducir cursores como los de `tools/list` en MCP
+añadiría una operación de paginación a una herramienta que busca en un
+catálogo local ya cargado.
+[Paginación de MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/pagination)
+
+Los nombres son únicos en el catálogo. Al reunir las coincidencias exactas,
+alcanzar el límite o encontrar todos los nombres solicitados hace innecesario
+leer el resto. La búsqueda conserva el orden del catálogo con un mapa
+temporal de los nombres de la consulta. La alternativa con `Stream.filter`
+y `Enum.take` también se detenía antes, pero tardaba más en encontrar una
+herramienta al final del catálogo. Jido Discovery ofrece búsqueda por
+identificador sobre un catálogo persistente. Para esta consulta de ExAgent
+basta el índice que ya reside en la capacidad. [Jido Discovery](https://jido.hexdocs.pm/Jido.Discovery.html)
+
+`Tool.Search` normaliza las palabras sólo si ningún nombre coincide
+exactamente. Para puntuar un campo, recorre las palabras únicas de la consulta
+si son tantas o menos que las del campo. Así evita construir un conjunto
+temporal por puntuación. Cuando el campo es menor, calcula la intersección.
+Recorrer siempre la consulta encarecía las búsquedas largas sin coincidencias.
+La lista de palabras vive durante una búsqueda y sirve también al reconstruir
+una oferta desde un resultado truncado. El índice conserva su formato.
+
+## Fallos del codec de modelo en una continuación (2026-11-22)
+
+Un `throw` de `dump` al capturar un paso detuvo el writer aunque el
+registro seguía intacto. En restauración, un `raise` de `load` podía
+etiquetar un registro válido como un frame inválido. La revisión situó
+la captura de estos fallos en `Frame`, donde también pasan la cancelación
+y la reconciliación. Capturarlos sólo en el writer dejaría esas rutas
+expuestas. Se conservan los errores explícitos de guardado y los de
+normalización JSON. El host puede identificar un fallo de carga con
+`:model_state_not_restorable` y reintentar con el codec corregido.
+La estructura del frame y la identidad de su modelo se comprueban antes
+de cargarlo. El esquema persistido conserva su versión.
+
+Si la captura inicial de un delegado falla, el writer descarta el hijo
+vacío que acababa de admitir en el ámbito. Aún no ha enviado la escritura
+al Store. Las pruebas comprueban el reintento con el mismo identificador,
+la revisión del registro del paso y la lectura posterior con un codec válido.
+
+## Fallos de identidad del modelo al abrir un ámbito (2026-11-22)
+
+Al abrir un ámbito, el runtime consulta `system/1` y `model_name/1`
+del adaptador. Un `throw` en esta consulta durante un paso persistido
+derribaba el writer y el llamador recibía `:continuation_owner_lost`.
+Tras la revisión, el ámbito captura las excepciones, throws y exits de
+estos callbacks en el punto común de admisión de raíces e hijos. Un
+rescate limitado al paso dejaría expuesta la delegación. El host puede
+clasificar el fallo con `{:model_request_failed, :invalid_model_identity}`.
+El motivo omite el término del adaptador que antes aparecía en algunos
+fallos de ejecución. La consulta sigue siendo síncrona. Las pruebas
+cubren ambos callbacks, el contador de peticiones y el reintento del
+paso tras recuperar el adaptador.
+
+## Admisión de candidatos ejecutables en Fallback (2026-11-22)
+
+Un grupo aceptaba una ficha `LLMDB.Model` como respaldo. Tras el 503
+del primario, el intento de llamar a la ficha levantaba
+`UndefinedFunctionError`. Comprobar los tres callbacks obligatorios al
+admitir el árbol permite corregir la configuración antes de la primera
+petición. Resolver fichas implícitamente en el grupo ocultaría la elección
+de opciones del adaptador. El host puede usar `Model.resolve/2` o pasar
+un adaptador construido directamente. La comprobación acepta módulos
+que implementan los callbacks sin declarar el behaviour.
+
+Al abrir el ámbito de ejecución, el agente consultaba la identidad del
+primer modelo antes de validar el grupo. Un grupo vacío fallaba en
+`system/1` y un segundo candidato inválido llegaba a contar una petición.
+Tras la revisión, el ámbito valida sus opciones y después pide a `Model`
+que compruebe el árbol antes de consultar la identidad. Aplicarlo sólo en
+el constructor dejaría sin cubrir los structs modificados y los pasos que
+un writer adjunta a un ámbito existente. `run/3` y `run_stream/3`
+devuelven `{:model_request_failed, {:invalid_option, campo}}` con cero
+peticiones. Los hosts que clasificaban esos fallos como `:execution_failed`
+pueden usar el campo para identificar la opción. Si la validación explícita
+de una continuación detecta el error primero, devuelve `{:invalid_option, campo}`.
+Las pruebas comprueban también que un fallo de admisión al adjuntar un
+paso permite liberar su reserva y conserva el árbol del ámbito.
+
+Los resultados de un candidato también pueden aportar otro modelo. Una
+respuesta con un struct no ejecutable se rechaza antes de usarla. Si el
+struct llega en un error del proveedor, se conserva el error y se termina
+con el último estado válido. Las regresiones cubren ambos modos de
+petición, grupos anidados y validación explícita del historial.
+
+## Vencimiento durante la selección de Fallback (2026-11-22)
+
+Una petición con el plazo agotado ejecutaba cuatro validadores de
+compatibilidad y devolvía un error de historial en los modos buffered
+y streaming. Comprobar el reloj al despachar dejaba este recorrido
+abierto cuando todos los candidatos se descartaban. Ahora la selección
+consulta el plazo antes de cada validador, también en grupos anidados.
+Si el último descarte consume el tiempo restante, se devuelve el error
+del último intento despachado o un timeout total si no lo hubo.
+Un grupo que agota el plazo antes de despachar permite así conservar
+el error y el estado de su padre. La comprobación explícita de
+compatibilidad al restaurar sigue evaluando el historial. El plazo
+de una petición permite terminar un callback que ya empezó.
+
+## Palabras Unicode en la búsqueda de herramientas (2026-11-22)
+
+La consulta `última` perdía la herramienta cuyo argumento era
+`fechaÚltimaCompra`. La consulta `खोज` tampoco encontraba una
+descripción con esa misma palabra. La separación de camelCase usaba
+límites ASCII y la marca vocálica dividía la palabra en dos fragmentos.
+Tras revisión, el buscador reconoce la transición de minúscula o dígito
+decimal a mayúscula Unicode y mantiene las marcas dentro de las palabras.
+Añadir sinónimos manualmente habría exigido cambiar los catálogos de
+cada host. En caliente se puede reconstruir la capacidad para reindexar
+sus términos. Los resultados estructurados guardados siguen seleccionando
+sus nombres originales. Al reconstruir una consulta desde un resultado
+acortado se aplican las reglas de búsqueda del catálogo en uso.
+
+## Herramientas ya descubiertas en una conversación (2026-11-21)
+
+Al preparar cada petición, buscar cada nombre del historial desde el principio
+de la oferta repetía el mismo recorrido. El buscador reúne los nombres
+pendientes, toma la primera definición ofrecida de cada uno y consulta el
+inventario para los que falten. Emite las herramientas en el orden en que
+se descubrieron. Indexar todo el catálogo en cada turno también aceleraba
+el caso de muchos nombres, pero encarecía la recuperación de uno solo.
+Jido Discovery mantiene un catálogo de componentes en `:persistent_term`.
+En ExAgent la definición ofrecida puede cambiar en cada petición por una
+capacidad anterior. La resolución vive sólo durante esa petición.
+[Catálogo de Jido Discovery](https://jido.hexdocs.pm/Jido.Discovery.html)
+
+## Configuración del buscador de herramientas (2026-11-21)
+
+Con seis herramientas que coincidían, una errata en `:max_results` o un
+segundo límite añadido con `++` ofrecían cinco esquemas en el siguiente
+turno aunque el host hubiera indicado uno. `Tool.Search.new/1` valida las
+claves antes de indexar el catálogo y nombra las opciones incorrectas en el
+error. Elegir siempre el último duplicado habría cambiado qué límite se
+aplica sin detectar las erratas. El host puede resolver las prioridades
+con `Keyword.merge/2`.
+
+Jido Discovery llama `:limit` al máximo de resultados de una consulta.
+En ExAgent, `:max_results` determina cuántas herramientas diferidas puede
+incorporar cada búsqueda al contexto del modelo. La carga bajo demanda
+también se usa en la herramienta de búsqueda de Claude.
+[Jido Discovery](https://jido.hexdocs.pm/Jido.Discovery.html#module-filtering-options)
+· [Búsqueda de herramientas de Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool)
+
+## Continuidad del catálogo MCP entre páginas (2026-11-21)
+
+Un nombre registrado permitió obtener la primera página del servidor A y
+la segunda de B en una sola llamada a `Client.tools/1`. También se mezclaron
+dos catálogos del mismo proceso tras un 404 y una reconexión que reutilizó
+el identificador de sesión HTTP. El cliente asocia cada cursor recibido con
+su PID y su generación. Comprueba ambos datos al admitir la siguiente página,
+antes de enviar el cursor original al servidor. El PID distingue sustituciones
+y la generación distingue reconexiones. Una comprobación posterior a la
+respuesta ya habría enviado el cursor al nuevo destino.
+
+El llamador sigue acumulando las páginas. El servidor puede modificar su
+catálogo durante una misma sesión. MCP especifica cursores opacos y su uso
+dentro de la sesión. ExMCP admite pasar el cursor a la operación de listado;
+ExAgent sigue las páginas dentro de una sola llamada pública.
+[Paginación de MCP](https://modelcontextprotocol.io/specification/2025-06-18/server/utilities/pagination)
+· [Opciones de paginación de ExMCP](https://ex-mcp.hexdocs.pm/0.9.1/changelog.html)
+
+## Plazos de MCP desde el inicio hasta el cierre (2026-11-21)
+
+En stdio, el mismo plazo excesivo permitió iniciar con una respuesta ya en el
+buzón y produjo `:timeout_value` cuando la respuesta llegó 10 ms después.
+En HTTP, el cliente pudo completar el handshake y fallar en el cierre antes
+de enviar `DELETE` al servidor. La validación inicial de los dos plazos cubre
+el ciclo de vida completo, incluidos los guardianes locales y las esperas
+que se pasan a Finch. Truncar el valor adelantaría el plazo elegido por el
+host. Dividir la espera en tramos requeriría coordinar también los del
+transporte. El máximo se aplica a las opciones que acaban en `receive`.
+
+La especificación MCP recomienda fijar un plazo por petición. Jido MCP 2.0
+también sitúa los plazos del cliente en la configuración del endpoint. El
+máximo concreto de ExAgent procede de la espera finita de Erlang.
+[Ciclo de vida MCP](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle#timeouts)
+· [Configuración de Jido MCP 2.0](https://hex.pm/packages/jido_mcp/2.0.0/files/README.md)
+· [Espera de Erlang](https://www.erlang.org/doc/system/expressions.html#receive)
+
+## Espera del llamador antes de enviar una mutación (2026-11-21)
+
+En OTP 28 y 29, un chat con una espera de 4.294.967.296 ms llegó al buzón
+del Server antes de que `receive … after` rechazara el plazo. El modelo
+se ejecutó y la respuesta llegó después de la excepción. En OTP 29, el
+mismo plazo dejó encolado el cierre de un procesador con un span pendiente.
+Capturar la excepción al salir de `GenServer.call` sería demasiado tarde
+para retirar esas órdenes. Las dos APIs comprueban el intervalo en el
+llamador. Cero sigue siendo una espera válida que puede vencer después del
+envío. Jido Exec también distingue la espera del resultado de la cancelación
+del trabajo.
+[Semántica de receive en Erlang](https://www.erlang.org/doc/system/expressions.html#receive)
+· [Jido.Exec.Async](https://jido-action.hexdocs.pm/Jido.Exec.Async.html)
+
+## Cierre del stream al entregar el terminal (2026-11-21)
+
+El consumidor puede suspender su enumeración al recibir el resultado y
+conservar la continuación para más tarde. Con 64 resultados ya entregados,
+el propietario aún tenía 64 monitores y cada guardián esperaba otro mensaje.
+`RunStream.next/1` cierra ahora el recurso cuando recibe el terminal, antes
+de devolverlo al reductor. El guardián ya ha enviado el resultado y el
+worker ha terminado el trabajo que lo produjo. El propietario usa el mismo
+protocolo de cierre que al detenerse antes de tiempo y retira su monitor.
+Una vez entregado el terminal, el cierre de `Stream.resource/3` es
+idempotente. Esto evita un mensaje `DOWN` pendiente que podría quedar si el
+guardián saliese por su cuenta. La espera de emergencia ante un guardián
+ocupado pasa a preceder a la entrega del terminal. Una suspensión anterior
+al terminal sigue permitiendo pedir el siguiente elemento.
+[Continuaciones de Enumerable](https://hexdocs.pm/elixir/Enumerable.html#t:continuation/0)
+· [Ciclo de tareas en Jido Exec Async](https://jido-action.hexdocs.pm/Jido.Exec.Async.html)
+
+## Correlación de un intento en Telemetry (2026-11-21)
+
+Dos llamadas con el mismo agente, prompt e ID lógico pueden solaparse y
+terminar en orden inverso. El colector necesita asociar cada terminal al
+inicio que registró. Los tres eventos de run comparten ahora el campo
+estándar `telemetry_span_context`. Al reanudar, el ID lógico permanece y el
+contexto de telemetría se renueva. El valor usa el generador de IDs de
+ExAgent. Una referencia BEAM producía un error al codificar en JSON unos
+metadatos que Jason aceptaba antes del cambio. El texto opaco conserva
+esa posibilidad. Jido Exec usa `:telemetry.span/3` para delimitar la
+acción. ExAgent conserva su emisión explícita para que un `RunError`
+devuelto siga produciendo el evento `:exception` con la razón proyectada.
+[Telemetry](https://telemetry.hexdocs.pm/telemetry.html#span/3)
+· [Jido Exec](https://jido-action.hexdocs.pm/execution-engine.html)
+
+## Telemetría de un intento pausado por aprobación (2026-11-21)
+
+En un ciclo con aprobación y reanudación, los handlers de Telemetry recibían
+dos inicios y un cierre. Un contador de intentos activos seguía marcando uno
+después de completarse el registro. La pausa confirmada cierra el intento
+con el evento `:stop` y el estado del resultado, igual que el span de
+OpenTelemetry. Un evento exclusivo para la pausa habría exigido otra
+suscripción para cerrar el contador. Cada duración mide el intento que acaba
+de devolver el control. El uso y los pasos se toman del resultado del run,
+que recupera los totales anteriores al reanudar. Esto permite filtrar por
+`:succeeded` para contabilizar el total de la ejecución una vez. Jido Exec
+también distingue el resultado mediante metadatos de su evento de cierre.
+[Eventos de spans en Telemetry](https://telemetry.hexdocs.pm/telemetry.html#span/3)
+· [Jido Exec](https://jido-action.hexdocs.pm/execution-engine.html)
+
+## Relojes de los eventos de ejecución (2026-11-21)
+
+Los handlers del host pueden fechar un inicio con el reloj de sistema de
+la VM y medir duración con el monotónico. `run` usaba el origen arbitrario
+del monotónico como fecha Unix. En Jobs, una tarea podía vencer mientras
+el gestor emitía el inicio y producir una duración de microsegundos. Ahora
+la admisión toma ambas muestras antes de pedir la tarea al supervisor. El
+evento de inicio y `Job.started_at` proceden de la misma muestra. La fecha
+de fin usa también el reloj de sistema de la VM. El tiempo hasta que el
+gestor procesa el terminal incluye las esperas del supervisor y del buzón.
+Trasladar la emisión del inicio antes de crear la tarea también cambiaría
+cuándo puede empezar el trabajo. Se conserva el orden de emisión.
+Jido Exec usa los spans de Telemetry para medir acciones. Aquí el intervalo
+del trabajo atraviesa dos callbacks del gestor, con un único timestamp
+monotónico guardado en el registro de trabajos activos.
+[Telemetry](https://telemetry.hexdocs.pm/telemetry.html#span/3)
+· [Jido Action](https://jido-action.hexdocs.pm/configuration.html#telemetry-integration)
+
+## Memoria retenida por el nombre de un trabajo (2026-11-21)
+
+`Jobs.start/4` recibe el nombre en cada envío. Un nombre dinámico puede
+ser una vista de un binario que el host acaba de procesar. Jobs reutiliza
+la misma copia condicional que aplica al resultado y al error una vez que
+admite el trabajo. El registro y los eventos de telemetría comparten ese
+nombre desde el inicio. Esperar hasta el final prolongaría la referencia
+durante la ejecución. Truncarlo alteraría los datos del host. La función
+del trabajo y sus consumidores gestionan sus propias referencias. En Jido
+Action el nombre forma parte de la definición compilada de la acción.
+[Binarios en OTP](https://www.erlang.org/doc/apps/stdlib/binary.html#referenced_byte_size/1)
+· [Jido.Action](https://jido-action.hexdocs.pm/Jido.Action.html)
+
+## Revisión confirmada en un acuse del Store (2026-11-21)
+
+Una eliminación confirmada consume la fila en la revisión esperada. El
+adaptador devuelve `record: nil, receipt: nil, replayed: false`. En la
+prueba de un adaptador que conservaba la fila, un recibo con digest y
+revisión correctos bastaba para que la poda informara de éxito. El Store
+valida el acuse de borrado por separado. Una lectura posterior podría
+observar otra escritura sobre la misma clave. El adaptador es quien
+confirma el cambio dentro de su transacción. Jido Storage también dispone
+de una operación específica para borrar un checkpoint. En PostgreSQL,
+el adaptador de ExAgent comprueba la clave devuelta por `DELETE … RETURNING`.
+[Jido.Storage.ETS](https://jido.hexdocs.pm/Jido.Storage.ETS.html#delete_checkpoint/2)
+· [PostgreSQL DELETE](https://www.postgresql.org/docs/current/sql-delete.html)
+
+Un adaptador que releía el registro después de confirmar una intención
+de modelo podía devolver juntos el recibo de la revisión 3 y una cancelación
+de la revisión 4. El Writer aceptaba el acuse como nuevo e invocaba el modelo.
+El Store comprueba ahora que el recibo corresponde al sucesor de la revisión
+esperada y que un acuse nuevo devuelve esa misma revisión del registro.
+Un replay admite un registro posterior para recuperar el recibo original.
+
+La comprobación usa los datos del acuse. Otra lectura abriría una ventana
+para que el registro volviera a cambiar. El adaptador sigue siendo responsable
+de efectuar la transacción atómicamente. Los cambios posteriores a un acuse
+coherente pueden coincidir con el despacho. PostgreSQL ofrece
+`RETURNING` para obtener los datos escritos dentro de la propia operación.
+[Filas modificadas en PostgreSQL](https://www.postgresql.org/docs/current/dml-returning.html)
+
+## Paginación tras claves físicas largas (2026-11-21)
+
+Con un cursor de 4.097 bytes, el Store entregaba una primera página válida
+y rechazaba la segunda. Puede ocurrir con snapshots clásicos y con
+continuaciones: los escapes JSON y Base64 de un namespace de 512 bytes
+pueden producir una clave física de más de 4 KiB.
+
+El host conserva el cursor y devuelve el binario completo al adaptador.
+Esto permite retomar el recorrido incluso después de eliminar la fila
+que marcaba el límite de página. Truncar la clave perdería su posición
+exacta en el orden del backend. Un límite fijo mayor dejaría fuera otros
+IDs clásicos válidos. El límite por página sigue siendo de 100 filas físicas.
+DynamoDB también usa la última clave evaluada como punto de partida
+exclusivo de la siguiente consulta.
+[Paginación de DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.Pagination.html)
+
+## Identidad de la operación de poda (2026-11-21)
+
+Un recibo del host podía ocupar `delete-2` en la revisión 2 de un
+registro cancelado. Cada pasada de poda devolvía `:operation_conflict`.
+La poda busca el primer ID libre empezando por la revisión leída. Con
+N recibos bastan N+1 candidatos. El Store sigue comprobando los recibos,
+la identidad del registro y la revisión al aplicar la operación. Reservar
+un prefijo exigiría cambiar los IDs que el host puede usar hoy.
+
+Jido separa la persistencia mediante un adaptador de almacenamiento.
+Oban permite acotar la poda de trabajos terminales por edad y cantidad.
+En ExAgent cada borrado de la página también queda condicionado a la
+revisión que se leyó.
+[Persistencia de Jido](https://jido.run/docs/concepts/persistence) ·
+[Poda en Oban](https://oban.hexdocs.pm/Oban.Pruner.html)
+
+## Reintentos que ofrece la consulta de una ejecución (2026-11-21)
+
+`get/2` ofrecía reintentar una petición en curso, aunque el Store exigía
+que la ejecución estuviera en estado incierto. También ofrecía peticiones
+antiguas sin los datos necesarios para repetirlas. La consulta y la
+autorización comparten las condiciones que se pueden decidir con el
+registro. El vencimiento se comprueba con el reloj del Store al aplicar la
+operación. Duplicar ese cálculo en la consulta introduciría otro reloj.
+
+Jido Exec decide si repetir una acción a partir de su fallo. Step Functions
+expone la elegibilidad de redrive en los detalles de una ejecución. En ExAgent
+la vista de administración ofrece los intentos elegibles en la revisión leída.
+[Jido Exec](https://jido.run/docs/concepts/execution) ·
+[Detalles de redrive](https://docs.aws.amazon.com/step-functions/latest/dg/redrive-executions.html)
+
+## Evidencia de un intento retirado (2026-11-21)
+
+Al autorizar un reintento se crea una relación entre dos intentos. Confirmar
+después el original permitía perder su incertidumbre histórica y reanudar
+con la respuesta tardía. La proyección del modelo y la transición atómica
+comprueban el ID retirado. La reconciliación de herramientas también exige
+un intento incierto activo en el Store. El recibo existente se consulta
+antes de aplicar una transición nueva. Revocar un reintento ya autorizado
+requeriría una decisión explícita con su propio recibo.
+
+Jido Exec clasifica los fallos que admiten reintento. Step Functions añade
+los eventos de una reejecución al historial existente. En ExAgent el ID
+permite atribuir la evidencia a un intento concreto.
+[Jido Exec](https://jido.run/docs/concepts/execution) ·
+[Redrive de Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/redrive-executions.html)
+
+## Autorización de la reconciliación de modelos (2026-11-21)
+
+La reconciliación construía la propuesta y validaba el modelo en un solo
+paso. Una solicitud denegada podía ejecutar el codec y el preflight del
+adaptador. Cuando el perfil la rechazaba, ese error se devolvía antes de
+consultar la política.
+
+La proyección portable se prepara primero porque la política recibe ese
+payload. Tras autorizarlo se comprueba la plantilla y se ejecutan el codec
+y el preflight. Esto conserva el formato del comando y de su recibo.
+Pasar los datos crudos al autorizador cambiaría las decisiones de las
+políticas que inspeccionan el payload. Los errores de forma y proyección
+preceden a la autorización. Una propuesta autorizada todavía puede fallar
+la validación. El recibo del Store confirma el cambio.
+
+Jido Exec usa etapas de validación de datos antes de ejecutar una acción.
+En Temporal autogestionado, el frontend consulta el autorizador
+configurado antes de invocar la operación. La reconciliación de ExAgent
+aplica esa separación al payload que necesita la política del host.
+[Ejecución de acciones de Jido](https://jido.run/docs/concepts/execution)
+[Autorización en Temporal](https://docs.temporal.io/self-hosted-guide/security)
+
+## Estado visible de callbacks durables sin confirmar (2026-11-21)
+
+La consulta de estado para un registro reclamado solo consideraba
+intenciones del modelo o de una herramienta. Tras perder el acuse de
+admisión de un callback, el filtro `:executing` omitía el registro aunque
+la recuperación del lease lo clasificara después como incierto.
+
+La consulta y el listado usan el mismo predicado que la recuperación.
+`:executing` indica evidencia persistida de una intención o callback
+sin confirmar. El callback puede seguir esperando el acuse o su proceso
+haber terminado. `:claimed` identifica un registro reclamado sin esa
+evidencia. Las vistas de operador pueden agrupar los dos estados si
+quieren mostrar todos los registros reclamados. Un estado adicional
+obligaría a los consumidores a agrupar tres valores para esa misma vista.
+
+Jido consulta el estado del proceso con `AgentServer.status/1`. Temporal
+distingue la descripción de una ejecución de su índice de visibilidad.
+ExAgent calcula ambos resultados de consulta con la misma regla sobre
+el registro que lee.
+[Estado del agente en Jido](https://jido.hexdocs.pm/Jido.AgentServer.html#status/1)
+[Visibilidad de Temporal](https://docs.temporal.io/visibility)
+
+## Subtotal estimado al preparar el paso siguiente (2026-11-21)
+
+Con coste parcial, el Writer usaba el coste total conocido y omitía el
+subtotal. Composition ejecutaba el mapper y adjuntaba el siguiente nodo
+antes de detectar un límite alcanzado. Flow llegaba a ejecutar su codec.
+En ambos, la admisión ya detenía el despacho.
+
+El Writer, el Scope y la validación de transiciones ahora eligen el coste
+desde el mismo ledger. En modo estimado usan el subtotal y en estricto
+el coste completo. Compartir esa decisión evita que una selección local
+vuelva a divergir. Cada comprobación conserva su contador y su momento
+de lectura. En Composition, el rechazo temprano aparece en `:prepare`
+y el registro queda en el prefijo anterior. Un registro con el nodo ya
+adjunto conserva la comprobación de admisión y despacho.
+
+Jido AI rechaza señales según las peticiones y tokens de una ventana.
+Pydantic AI aconseja acompañar el tope de coste de un tope de peticiones
+cuando faltan precios. ExAgent aplica el subtotal registrado a cada
+sucesor del mismo ámbito.
+[Cuotas en Jido AI](https://jido-ai.hexdocs.pm/retrieval_and_quota.html#5-quota-rewrite-behavior)
+[Límites de coste en Pydantic AI](https://pydantic.dev/docs/ai/production/#how-do-i-bound-cost-and-runaway-loops)
+
+## Recuperación entre pasos de una Composition (2026-11-21)
+
+Una composición podía confirmar el resultado de A, perder el acuse y
+quedar lista tras recuperar un lease vencido. El formato 10 rechazaba la
+reanudación entre pasos aunque el anterior admitía ese punto.
+
+El preflight admite los cursores inicial y entre pasos del formato 10
+si el registro está listo, la frontera está abierta y el árbol contiene
+solo nodos completados con resultados disponibles. También exige
+ausencia de aprobaciones y efectos sin resolver. El Scope importa el
+ledger confirmado con esos nodos cerrados. El Writer prepara el siguiente
+paso bajo el mismo ID y un nuevo intento, reutilizando los resultados
+guardados. Esta ruta usa las transiciones y el formato existentes.
+El presupuesto activo agotado sigue impidiendo un claim. Un mapper cuyo
+input no se confirmó puede ejecutarse de nuevo.
+
+Jido Action define un contrato de datos para cada paso. Temporal reutiliza
+el resultado registrado de una actividad al reconstruir un workflow. En
+ExAgent, el prefijo confirmado y su contabilidad se recuperan por el
+cursor y el árbol persistidos.
+[Acciones de Jido](https://jido.run/docs/concepts/actions)
+[Historia de workflows de Temporal](https://docs.temporal.io/workflows)
+
+## Límites de la revisión de salida durable (2026-11-21)
+
+Judge ejecutaba la revisión de una salida durable en otro run, fuera del
+cupo de peticiones y del plazo del ejecutor. Una salida por herramienta
+completaba con una sola petición contabilizada aunque ambos modelos
+hubieran respondido. También ocurría con un límite solo en la composición.
+
+Judge y Advisor comparten la comprobación de autoridad para modelos que
+corren por separado. Si la revisión queda fuera del cupo por falta de
+descriptor durable, la validación falla también con `on_error: :accept`.
+Solo se conoce la incompatibilidad al ejecutar el callback opaco de
+validación, una vez que el modelo principal produce la salida. El
+registro queda reclamado con la respuesta del ejecutor y sin resolución
+de salida. Los límites guardados se vuelven a aplicar al restaurar.
+
+Con una revisión separada permitida, cada petición usa el plazo del
+ámbito y conserva el tratamiento de los errores ordinarios del revisor.
+Su uso queda fuera de la contabilidad del run. Un paso de revisión con
+identidad durable y veredicto explícito puede compartir el cupo. Incluir
+esa petición desde el callback exigiría asociarla a una intención
+persistida, como en una delegación.
+
+Jido AI convierte el exceso de cuota en un rechazo de petición. Pydantic
+AI documenta cómo sumar el uso de un verificador al run que revisa.
+[Cuotas en Jido AI](https://jido-ai.hexdocs.pm/retrieval_and_quota.html)
+[Verificación de objetivos en Pydantic AI](https://pydantic.dev/docs/ai/harness/goal/)
+
+## Autoridad de modelo en consultas durables de Advisor (2026-11-21)
+
+Con `request_limit: 1`, el modelo principal agotaba la plaza y el asesor
+aún recibía una petición. Después de restaurar una aprobación ocurría lo
+mismo aunque el contador respetara el límite almacenado. El modo durable
+lanza la consulta aparte y aporta el uso reportado cuando vuelve la tool,
+así que el ámbito que aplica los límites no puede reservar esa petición.
+
+El ámbito comprueba si el run o sus ancestros imponen un límite de
+peticiones, tokens, coste o concurrencia de modelo. En ese caso Advisor
+devuelve un aviso y omite la consulta incluso si queda margen. Un límite
+exclusivo de herramientas ya cuenta la invocación a Advisor. Las consultas
+separadas permitidas heredan el plazo y aportan uso por la vía existente.
+
+Una lectura de saldo antes de abrir un run separado dejaría que dos
+consultas compartieran la última plaza y perdería su correlación al
+restaurar. Reservar una petición solo en memoria dejaría una operación
+sin intención en el registro. Para admitir un Advisor dentro de un
+presupuesto durable hace falta una delegación con identidad y evidencia
+persistidas. El guard cubre este componente del framework. El IO que el
+host implemente dentro de sus propios callbacks depende de su política.
+
+Jido AI intercepta peticiones según la cuota del ámbito. Pydantic AI
+aplica el uso y los límites compartidos a las consultas de su asesor local.
+[Cuotas en Jido AI](https://jido-ai.hexdocs.pm/retrieval_and_quota.html)
+[Uso del asesor en Pydantic AI](https://pydantic.dev/docs/ai/harness/advisor/#usage-failures-and-observability)
+
+## Cancelación de Jobs sin acuse (2026-11-21)
+
+El trabajo podía quedar detenido aunque `Jobs.cancel/2` propagara un exit
+con los términos de la llamada y `cancel_job` informara de un almacén
+indisponible. La sonda reprodujo la pérdida de acuse con el almacén vivo
+y devolviendo después el trabajo en estado `:cancelled`.
+
+Las dos mutaciones de Jobs comprueban la disponibilidad local antes del
+envío y acotan las salidas de la llamada. Si falta la respuesta a una
+cancelación, el host recibe `:result_unconfirmed` y la herramienta devuelve
+un aviso con el ID para consultar el estado. El aviso deja que el agente
+consulte antes de tomar otra decisión. Un trabajo terminal retenido se
+devuelve al repetir la cancelación dirigida a su ID. Una caída entre la
+consulta de disponibilidad y el envío puede producir un resultado no
+confirmado aunque el almacén ya haya caído.
+
+Jido separa la petición de cancelación de la espera del terminal. Temporal
+documenta que un workflow aún puede completar tras recibir una cancelación.
+[Cancelación y espera en Jido](https://jido.hexdocs.pm/await.html#cancellation)
+[Cancelación de workflows en Temporal](https://docs.temporal.io/develop/go/workflows/cancellation)
+
+## Renderizado de la transcripción acotada (2026-11-21)
+
+Judge, Advisor y Eval preparaban el texto de todo el historial antes de
+aplicar el límite de la transcripción. Eso incluía decodificar argumentos
+y codificar resultados estructurados que el segundo modelo nunca recibía.
+
+Un recorrido cronológico numera y empareja las llamadas y sus resultados.
+Después se construye el texto desde las entradas recientes hasta determinar
+qué cabe. El último mensaje del usuario sigue fijado y los huecos se cuentan
+por su posición original. El índice requiere trabajo lineal y una entrada
+que se examine aún puede necesitar una codificación completa. El orden y la
+invocación de encoders personalizados dependen de las entradas examinadas.
+Un límite por número de mensajes cambiaría el texto de la transcripción.
+Guardar JSON entre proyecciones ampliaría el estado retenido.
+
+Jido AI ofrece una ventana por mensaje al proyectar su contexto. Pydantic AI
+documenta cómo seleccionar mensajes recientes antes de solicitar al modelo.
+[Proyección de mensajes en Jido AI](https://jido-ai.hexdocs.pm/thread_context_and_message_projection.html)
+[Procesamiento del historial en Pydantic AI](https://pydantic.dev/docs/ai/core-concepts/message-history/#keep-only-recent-messages)
+
+## Fallo del callback de aprobación antes de invocar la herramienta (2026-11-21)
+
+Un `raise`, `throw` o `exit` en `:approve` llegaba al mismo manejador que
+una interrupción de la herramienta. El historial decía `:unknown` y
+`RunError.unconfirmed_effect?/1` indicaba que podía haber ocurrido un efecto.
+La sonda observó cero invocaciones y cero eventos de inicio.
+
+El ámbito de ejecución captura el fallo al resolver los callbacks. El run
+conserva el nombre y la causa acotada en `{:tool_approval_failed, name, cause}`.
+La herramienta queda `:not_executed` con un aviso fijo en el historial. Una
+denegación explícita permite al modelo adaptar su plan. Capturar también las
+consultas al ámbito mezclaría fallos del callback con los de la reserva.
+La fase puede seguir siendo incierta si la tarea muere asíncronamente.
+
+Jido AI distingue el fallo de sus callbacks previos del resultado de la
+acción. Pydantic AI resuelve la aprobación antes de ejecutar la herramienta.
+[Callbacks de herramientas en Jido AI](https://jido-ai.hexdocs.pm/tool_calling_with_actions.html)
+[Aprobaciones en Pydantic AI](https://pydantic.dev/docs/ai/tools-toolsets/deferred-tools/)
+
+## Límites compartidos del revisor de salida (2026-11-21)
+
+Con `on_error: :accept`, Judge aceptaba un borrador si el revisor no podía
+entrar por falta de una plaza o de un estimador para su modelo. También lo
+aceptaba cuando la respuesta del revisor carecía de las métricas o del coste
+que exigía la contabilidad estricta.
+
+Judge reconoce los rechazos de concurrencia y contabilidad del ámbito
+compartido. El `RunError` conserva el motivo concreto como `:judge_failed`,
+junto al uso y las peticiones ya contabilizados. El fallo del proveedor
+sigue la política `:on_error`. Volver a validar toda la contabilidad al
+salir de cualquier validador aplicaría otra política a esos fallos del
+proveedor y a validadores ajenos a Judge.
+
+Jido AI expone el rechazo de cuota como un motivo propio. Pydantic AI
+documenta cómo cargar las peticiones de un verificador al uso compartido.
+[Rechazos de cuota en Jido AI](https://jido-ai.hexdocs.pm/retrieval_and_quota.html)
+[Verificación de objetivos en Pydantic AI](https://pydantic.dev/docs/ai/harness/goal/)
+
+## Claves únicas en la salida JSON nativa (2026-11-21)
+
+ReqLLM entregaba intacto el texto con claves repetidas. Al convertirlo
+directamente en un mapa, Jason ya había escogido un valor cuando JSON Schema
+y Ecto comprobaban la salida. En la sonda, ordenar de otra forma los valores
+de una misma clave cambió el resultado del run.
+
+La salida nativa usa la misma lectura con claves únicas que los argumentos
+de herramientas. La comprobación incluye objetos anidados y nombres que
+coinciden tras interpretar escapes. El error `uniqueKeys` usa el presupuesto
+de corrección existente. Revisar el mapa después de decodificarlo perdería la
+evidencia, igual que ocurre cuando el adaptador solo entrega un objeto ya
+normalizado. Al reanudar desde una respuesta reconciliada se aplica el mismo
+control al validar su texto.
+
+I-JSON define la igualdad de nombres tras interpretar escapes. Jido AI
+también ofrece generación con esquema sobre ReqLLM, y Pydantic AI aplica un
+presupuesto de corrección al validar la salida nativa.
+[I-JSON §2.3](https://www.rfc-editor.org/rfc/rfc7493.html#section-2.3)
+[Generación de objetos en Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.html#generate_object/3)
+[Corrección de salidas en Pydantic AI](https://pydantic.dev/docs/ai/core-concepts/retries/#output-retries)
+
+## Resultado de un candidato de Fallback (2026-11-21)
+
+Un adaptador devolvía un `Message.Response` con una llamada de herramienta y
+un mapa como estado. El grupo envolvía ese mapa en su propio struct. Server
+ejecutaba la herramienta, conservaba el grupo inválido y fallaba el siguiente
+turno antes de consultar al modelo.
+
+Fallback comprueba la forma del éxito buffered antes de guardar el estado o
+entregar la respuesta. El error `{:invalid_model_result, result}` termina el
+intento y el Server conserva el grupo válido. Los adaptadores deben devolver
+un `Message.Response` y el struct del modelo. Comprobar el grupo en el core
+llegaría después de envolver al hijo y dejaría expuesto el uso directo de
+`Model.request/4`. La marca interna de preflight solo se acepta de otro
+Fallback. La validación de aquí cubre la forma del retorno del callback.
+
+Jido Exec valida la forma del retorno en su frontera de ejecución. Pydantic
+AI permite definir cuándo una respuesta válida pero inadecuada abre otro
+intento. En ExAgent el retorno malformado es un error terminal del adaptador.
+[Ejecución en Jido](https://jido.run/docs/concepts/execution)
+[Fallback en Pydantic AI](https://pydantic.dev/docs/ai/capabilities/model-fallback/)
+
+## Propietario de una enumeración suspendida (2026-11-21)
+
+Reanudar desde otro proceso dejaba la llamada esperando un fragmento que
+llegaba al buzón del dueño. Intentar el cierre desde ese proceso detenía
+el stream incluso cuando el dueño quería continuar. La guía ya exigía
+reanudar y cerrar en el proceso que empezó a enumerar.
+
+El puente comprueba ese proceso antes de pedir el siguiente evento o
+cerrar. Ambos intentos devuelven un `ArgumentError` inmediato y el dueño
+conserva su continuación. Construir el enumerable y empezar a recorrerlo
+en otro proceso sigue siendo válido. Transferir una continuación activa
+requeriría reasignar los monitores y entregar los mensajes ya encolados.
+Jido Action y Elixir también comprueban quién espera un resultado
+asíncrono que pertenece a un buzón concreto.
+[Espera en Jido Action](https://jido-action.hexdocs.pm/Jido.Exec.html#await/2)
+[Propiedad de Task en Elixir](https://elixir.hexdocs.pm/Task.html#await/2)
+
+## Capacidad para notificaciones de Jobs (2026-11-21)
+
+Con `max_running: 1` y `max_finished: 1`, seis trabajos consecutivos
+dejaron seis avisos bloqueados. Los callbacks conservaban 300.000 bytes
+de los resultados, aunque el almacén solo retenía un trabajo. Un aviso
+a un Server ocupado también ocupa su proceso mientras espera el acuse.
+
+Cada trabajo que pide aviso ocupa una plaza desde la admisión. El
+gestor cuenta los trabajos en curso con callback y los avisos cuyo
+proceso monitoriza. Usa `max_running` como tope para ambos presupuestos
+por separado. Cuando termina el proceso del aviso, la plaza se libera.
+Si una espera o la cancelación suprime el aviso, basta con retirar el
+trabajo en curso. La expulsión del historial conserva la cuenta de los
+avisos que siguen activos. Un trabajo sin aviso usa solo la capacidad
+de ejecución. Los hosts pueden recibir `:busy` antes de arrancar otro
+trabajo con aviso y seguir consultando los resultados retenidos.
+
+Limitar el lanzamiento del callback descartaría un aviso ya acordado.
+Una cola de avisos requeriría otra política de retención. La admisión
+acotada permite conservar el envío actual y el almacén volátil. Una
+actualización en caliente empieza a contar los avisos lanzados por el
+código nuevo. Para aplicar el límite también durante el despliegue,
+deja terminar los callbacks previos antes de actualizar.
+
+Jido Signal acota por separado señales pendientes y entregas aún sin
+acuse. Oban aplica límites locales de ejecución a sus colas.
+[Suscripciones de Jido Signal](https://jido-signal.hexdocs.pm/Jido.Signal.Bus.PersistentSubscription.html#start_link/1)
+[Concurrencia de colas en Oban](https://oban.hexdocs.pm/defining_queues.html)
+
+## Plazo de Jobs con el gestor ocupado (2026-11-21)
+
+Una sonda posterior demoró únicamente el vigilante. Un callback con plazo
+de 250 ms terminó después de 310 ms y el gestor publicó su respuesta como
+`:succeeded`. El trabajador comprueba ahora el mismo reloj monotónico al
+terminar la preparación del resultado. Descarta las respuestas tardías,
+incluidos los errores normalizados. Hacer esta comprobación al recibir el
+mensaje descartaría también resultados puntuales en un gestor ocupado.
+El vigilante puede interrumpir el envío en el límite. El host sigue
+reconciliando los efectos que el trabajo pudiera haber realizado.
+
+Con el gestor suspendido, un trabajo de 300 ms siguió vivo hasta que
+la sonda lo liberó a los 600 ms. Ejecutó el efecto y terminó como
+`:succeeded`. El mensaje del temporizador quedó en el buzón del gestor.
+Cuando este lo procesó, `Task.shutdown/2` encontró el resultado encolado.
+
+Un proceso monitoriza el gestor y el task antes de ejecutar el callback.
+Al vencer el plazo, marca su causa y envía `:kill` al task. El gestor
+conserva el resultado si el task ya lo había enviado. Clasifica como
+`:timeout` la salida `:killed` marcada, incluso si la llamada a cancelar
+se encoló primero. Si el task termina primero, el vigilante también sale.
+Si muere el gestor, el vigilante envía el corte y termina. La publicación de estados y
+avisos sigue a cargo del gestor. Un `:kill` externo prácticamente simultáneo
+al vencimiento puede atribuirse al plazo si el vigilante marca antes de recibir
+el `DOWN`. Los efectos ya ejecutados permanecen y el código nativo no
+interrumpible puede retrasar la salida.
+
+Un timer directo con `:kill` dejaría la misma señal que una muerte externa.
+Se conserva la supervisión actual con un vigilante local a cada trabajo.
+Oban también programa una señal de corte al ejecutor. Jido Action ofrece
+plazos en la ejecución y en la espera del resultado.
+[Ejecutor de Oban](https://github.com/oban-bg/oban/blob/v2.24.1/lib/oban/queues/executor.ex#L128)
+[Plazos de Jido Action](https://jido-action.hexdocs.pm/Jido.Exec.html)
+
+## Identificadores de participantes persistidos en Session (2026-11-21)
+
+Con ETS, incorporar un ID que el snapshot JSON no podía representar dejaba
+el nuevo participante en memoria y la revisión sin confirmar. Reintentar
+el checkpoint repetía el error y la sesión tampoco podía retirar el ID.
+Un roster inicial con el mismo problema hacía fallar el primer guardado.
+
+Con un Store, la validación del roster exige enteros o cadenas UTF-8 al
+arrancar y al incorporar participantes. Se usa el error de roster existente
+antes de llamar a la política o cambiar el roster. La aplicación conserva
+la identidad original del participante. Convertir IDs dentro de Session
+podría hacer coincidir un entero y una cadena que antes eran distintos.
+Las sesiones en memoria siguen aceptando términos no nulos. El formato del
+snapshot y el tratamiento de errores de capacidad o de IO se conservan.
+
+Jido.Pod admite nombres de nodo atom o string en su topología persistida.
+Temporal permite validar una actualización antes de incorporarla al historial.
+[Topologías de Jido.Pod](https://jido.hexdocs.pm/pods.html#live-mutation)
+[Actualizaciones de Temporal](https://docs.temporal.io/encyclopedia/workflow-message-passing#for-write-requests)
+
+## Resultados posprocesados durante un lote de herramientas (2026-11-21)
+
+Una herramienta ya había terminado `Tool.OutputLimit` mientras una
+hermana seguía bloqueada. Al cancelar Server, el historial, el snapshot
+ETS y la siguiente petición al modelo recibían los 8.197 bytes del
+resultado previo al hook. El productor del lote ahora observa las tareas
+al terminar y publica sus resultados acotados en el callback de progreso
+del run ordinario. También puede informar antes de un rechazo que evitó
+ejecutar la herramienta. El historial final se arma en el orden original.
+
+El productor envía esas actualizaciones antes del terminal del lote
+desde el mismo proceso. Publicarlas desde cada tarea complicaría
+correlacionarlas con ese terminal. Un ACK adicional dentro de la tarea
+consumiría parte de su plazo. El callback sigue siendo síncrono en el
+dueño y puede retrasar los ACK de herramientas todavía en curso, por lo
+que se omiten actualizaciones idénticas. La evidencia previa al hook
+protege el efecto si se interrumpe ese hook. En los runs con continuación
+se conserva la evidencia del escritor hasta resolver el lote.
+
+Jido AI ofrece una señal terminal por herramienta. LangGraph ofrece
+actualizaciones de estado por nodo. ExAgent usa el callback de snapshots
+existente para que Server pueda retener la última observación.
+[Señales de Jido AI](https://jido-ai.hexdocs.pm/signals_namespaces_contracts.html)
+[Streaming de LangGraph](https://docs.langchain.com/oss/python/langgraph/streaming)
+
+## Cancelación de tareas de Server que atrapan salidas (2026-11-21)
+
+Una tarea de modelo que atrapaba `:shutdown` agotó los cinco segundos
+de `abort_run/2` y bloqueó el inicio de un turno en un segundo Server durante la
+espera en el supervisor compartido. Las tareas de Server usan
+`shutdown: :brutal_kill` con la terminación síncrona de OTP. La muerte
+del dueño ya usaba `:kill` para esas tareas. El nuevo modo se aplica
+también si se apaga su supervisor. Así la cancelación sigue esperando al
+proceso directo antes del cierre del escritor durable y de publicar el
+evento terminal.
+
+Enviar `:kill` directamente desde Server también eliminó la espera en
+la sonda. Esa opción introduciría otro manejo del monitor que ya usa
+OTP para terminar la tarea. Jido ofrece una petición de cancelación cooperativa
+y `await/2` para observar el terminal. Temporal permite decidir cuándo
+esperar la confirmación de una actividad. En Server se conserva la espera
+del proceso local. Los monitores siguen limpiando sus descendientes.
+El supervisor todavía puede esperar a un NIF no interrumpible y un
+servicio remoto puede completar trabajo ya enviado.
+[Cancelación en Jido](https://jido.hexdocs.pm/await.html#cancellation)
+[Cancelación de actividades en Temporal](https://nodejs.temporal.io/api/interfaces/common.ActivityOptions#cancellationtype)
+
+## Respuesta provisional de streaming sin observador de progreso (2026-11-21)
+
+Cada fragmento de un run directo volvía a concatenar todo el texto y el
+razonamiento acumulados. Solo `:on_progress` lee esa vista en caliente.
+Sin callback, el run conserva los fragmentos y actualiza la última
+lectura del ámbito. Un error todavía materializa la respuesta provisional
+con su uso y su subtotal. Conservar la lectura del ámbito permite
+informar el último subtotal observado si el proceso del ámbito desaparece.
+
+Jido AI publica deltas y respuesta final en señales distintas, y
+`streamText` del AI SDK ofrece un callback por fragmento. ExAgent ya
+distingue esos deltas de los snapshots completos. Server y `run_stream/3`
+usan estos snapshots para poder informar progreso cuando cae el worker.
+Reducir su frecuencia cambiaría esa evidencia. Mientras se pida un
+snapshot completo por fragmento, copiar los prefijos sigue siendo trabajo
+acumulativo dentro del límite existente.
+[Streaming en Jido AI](https://jido-ai.hexdocs.pm/2.1.0/Jido.AI.Directive.LLMStream.html)
+[Streaming en Vercel AI SDK](https://ai-sdk.dev/docs/reference/ai-sdk-core/stream-text)
+
+## Prioridad de las notas de memoria al iniciar un agente (2026-11-22)
+
+Con un archivo de 80 kB en `archive.md` y un presupuesto de 160 bytes,
+el agente recibía las dos rutas pero quedaba fuera el contenido de
+`preferences.md`, aunque cabía entero. La opción aditiva
+`:priority_paths` del host coloca los archivos elegidos delante del resto.
+Renombrar la nota habría cambiado la ruta que usa el agente. Implementarlo
+en cada host habría duplicado el escape y el cómputo de bytes.
+La opción omitida o vacía mantiene el orden y los bytes de la precarga
+existente. La selección comparte el límite y el corte en el primer archivo
+que no cabe. Un mismo perfil puede incluir notas que aún no existen en
+todos los ámbitos. Las rutas duplicadas tras normalizar se rechazan antes
+de leer la memoria.
+
+## Opciones de precarga de memoria (2026-11-21)
+
+Una errata en `:max_bytes`, una clave de texto o dos valores para el
+presupuesto hicieron llegar al modelo una nota que el presupuesto
+explícito excluía. `Memory.preload/3` aplica la validación de opciones de
+`Memory.tool/2` antes de leer el backend. Un aviso habría permitido enviar
+el texto. El host puede resolver precedencias con `Keyword.merge/2`.
+
+## Coste de renderizado de la memoria precargada (2026-11-21)
+
+Un archivo sembrado por el host de 425.000 bytes y con cierres repetidos
+agotaba el heap del lector, aun con un presupuesto de 200 bytes que
+dejaba ese archivo fuera. La precarga comprueba primero una cota inferior
+con los bytes del texto y su marco. Si cabe, comprueba el tamaño final
+tras escapar. A partir del primer descarte solo prepara el listado.
+Así conserva el mismo prefijo, con sus marcos y orden, y evita construir
+entradas que no llegarán al modelo.
+
+La selección por presupuesto también deja archivos disponibles bajo
+demanda en Pydantic AI Harness. Imponer un tope nuevo sobre toda la
+respuesta cambiaría el texto que ya esperan los hosts. La mejora acota
+el trabajo de escape por el presupuesto de entradas. Cargar, validar y
+ordenar todavía requiere todo el scope. [Memoria en Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/memory/)
+
+## Confirmación de escrituras de memoria (2026-11-21)
+
+Un backend ETS aplicó una edición y perdió la confirmación. El aviso anterior
+se guardaba como un resultado exitoso y el modelo recibía otro turno. El
+resultado de la herramienta pasa a `:unknown` con un motivo fijo y la
+continuación queda `:uncertain`. Así el host decide si puede reconciliar
+el efecto con evidencia de la escritura. Una lectura inmediata puede
+adelantarse a una edición todavía pendiente.
+
+El CAS puede reintentar `:conflict`, que acredita que ese intento fue
+rechazado antes de escribir. El resto de fallos de store no acredita el
+resultado y termina el run. Un aviso que permitiera continuar conservaría
+la confirmación engañosa. Los rechazos de comandos, los fallos de lectura y
+el estado de telemetría `:unavailable` conservan su contrato. Temporal
+también trata la idempotencia como requisito para reintentar efectos cuya
+confirmación se ha perdido. [Actividades de Temporal](https://docs.temporal.io/activity-definition)
+
+Un ACK con versión negativa, cero con archivos o la versión positiva
+anterior también hacía avanzar el modelo tras una edición en ETS. La
+frontera de `Memory` comprueba el recibo con la versión esperada y reserva
+cero para la ausencia, también en `load/2`. Un scope presente requiere un
+token positivo nuevo incluso en una escritura de contenido idéntico. Una
+relectura adicional podría observar el resultado de otro escritor. El
+backend conserva la responsabilidad de emitir tokens que no haya usado
+antes. Jido Memory documenta la escritura mediante registros canónicos y
+LangGraph mantiene la memoria compartida en el Store. El recibo de ExAgent
+vincula el CAS de ese Store de memoria con el resultado de la herramienta
+en la continuación. [Escrituras en Jido Memory](https://jido-memory.hexdocs.pm/using_jido_memory.html#canonical-write-path) [Persistencia en LangGraph](https://docs.langchain.com/oss/python/langgraph/persistence)
+
+## Entorno del subproceso MCP por stdio (2026-11-21)
+
+Una sonda con un Port real mostró que el hijo recibía variables destinadas
+al anfitrión. También mostró que el formato binario documentado de `:env`
+fallaba en OTP y que el error de arranque incluía sus argumentos. Ahora el
+cliente valida la configuración y convierte el entorno explícito a
+charlists antes de abrir el Port. El error del BIF se reduce a un motivo
+conocido. Un servidor conserva solo los nombres de ejecución permitidos
+para su OS y los añadidos por el host. La comparación de nombres en
+Windows ignora mayúsculas y minúsculas. La sonda de proceso se verifica en
+POSIX.
+
+La allowlist por defecto y las variables explícitas siguen el mismo criterio
+que el SDK Python y ExMCP, usado por Jido.MCP. Dejar la reducción como opt-in
+mantendría el envío implícito a los servidores existentes. `:inherit`
+permite conservar el comportamiento anterior para un servidor de confianza.
+[SDK Python](https://github.com/modelcontextprotocol/python-sdk/blob/main/docs/client/transports.md)
+[ExMCP stdio](https://ex-mcp.hexdocs.pm/ExMCP.Transport.Stdio.html)
+
+OTP aplica las bajas y sobrescrituras sobre el entorno al abrir el Port.
+Una variable nueva añadida por el host entre la lectura de nombres y el
+arranque puede escapar al filtro. Un lanzador externo para reemplazar el
+entorno de forma atómica requeriría calificar otro ejecutable y su canal
+para las credenciales. El subproceso conserva los permisos del anfitrión.
+Si cambia la semántica de un endpoint persistido, el host actualiza su
+versión. La referencia del endpoint sigue identificando esa semántica.
+[Opciones de open_port/2](https://www.erlang.org/doc/apps/erts/erlang.html#open_port/2)
+
+## Claves JSON duplicadas en MCP por stdio (2026-11-21)
+
+Tras ejecutar una herramienta, una respuesta con dos miembros `isError`
+decidía el outcome durable según el orden en el JSON. Stdio y HTTP comparten
+la conversión de objetos ordenados que detecta duplicados también dentro
+de objetos y arrays, con los escapes ya resueltos. [RFC 7493 §2.3](https://datatracker.ietf.org/doc/html/rfc7493#section-2.3)
+
+En stdio un duplicado solo se atribuye a una petición con un único ID raíz
+válido en un mensaje de respuesta. La llamada directa recibe
+`:duplicate_json_key` y una herramienta descubierta queda incierta. Las
+tramas sin correlación inequívoca, los pings y las notificaciones mal
+formados se ignoran. Cerrar el transporte afectaría a peticiones que
+todavía pueden recibir una respuesta válida. La cota se sigue aplicando
+antes de decodificar.
+
+## Respuesta JSON-RPC contradictoria por stdio (2026-11-21)
+
+Una respuesta con `result` y `error` para el mismo ID cerraba la continuación
+como exitosa y abría un segundo turno del modelo. El decodificador de stdio
+rechaza ahora esa combinación por presencia de las claves. Esto coincide con
+la regla de exclusión que ya aplica HTTP. [JSON-RPC 2.0, respuestas](https://www.jsonrpc.org/specification#response_object)
+
+El cliente devuelve `:invalid_jsonrpc` a la llamada directa y registra un
+outcome incierto en la herramienta descubierta. El ID permite resolver solo
+esa petición y conservar las demás. Ignorar la respuesta obligaría a esperar
+al timeout. El host debe verificar el efecto remoto antes de repetir. El
+alcance se limita a estos dos miembros, con la tolerancia de versión y claves
+duplicadas de stdio fuera del cambio. Una migración a ExMCP, que proporciona
+el protocolo en la última versión de Jido.MCP, requeriría cualificar sus
+transportes y su integración con las continuaciones. [Jido.MCP 2.0](https://hex.pm/packages/jido_mcp/2.0.0/files/README.md)
+
+Un `error` sin código entero y mensaje de texto se confirmaba como fallo
+y podía guardar el texto inválido en el historial. Stdio valida la forma
+del objeto y usa el motivo fijo `:invalid_jsonrpc` cuando falla la
+validación. El SDK oficial también representa `error` como un objeto con
+código y mensaje. La llamada directa de stdio conserva el mapa de un error
+válido. HTTP devuelve su código. [Objeto de error JSON-RPC](https://www.jsonrpc.org/specification#error_object) [Tipos del SDK Python](https://github.com/modelcontextprotocol/python-sdk/blob/v1.27.0/src/mcp/types.py#L175-L203)
+
+Un mensaje con `method` y `result` consumía la petición pendiente y el
+rechazo auténtico del mismo bloque se perdía. Cada parte inicia peticiones
+en su propio espacio de IDs. Atribuir el mensaje mixto por ID tendría el
+mismo problema aunque se lo marcara inválido. Stdio lo ignora por presencia
+de `method` y conserva disponible la petición para su respuesta. La regla
+también cubre las notificaciones con campos de respuesta. [Mensajes MCP](https://modelcontextprotocol.io/specification/2025-06-18/basic#messages)
+
+## Resultado MCP correlacionado que no se puede leer (2026-11-21)
+
+Un servidor registró el efecto y devolvió un resultado con el ID de la
+petición. El rechazo de su contenido producía un recibo durable `failed`.
+El cliente ahora marca los errores de formato de resultado en el punto común
+posterior a la validación HTTP y a la extracción de texto de ambos transportes.
+La herramienta descubierta entrega un efecto incierto. La llamada directa
+conserva el error de formato. Las pruebas distinguen JSON-RPC error y el
+`isError: true` válido, que declara un error de ejecución. [Errores de herramientas MCP](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling)
+
+El marcador se origina al validar un resultado correlacionado. Clasificar
+por nombre de error al invocar la herramienta perdería ese contexto si un
+transporte volviera a usar el mismo motivo. Las excepciones inesperadas en
+la proyección de resultados aún siguen la ruta genérica `:invalid_response`.
+
+## Diagnósticos de ReqLLM fuera del resultado de ExAgent (2026-11-21)
+
+Con ReqLLM 1.31.0, seis casos HTTP sobre TCP local confirmaron que el
+resultado de ExAgent conserva el estado HTTP y `Retry-After` sin el cuerpo
+ni las cabeceras. `Streaming.Failure.log/1` escribe esos datos en su aviso
+y `Telemetry.exception_request/3` los incluye en el campo `error` incluso
+con `payloads: :none`. El ajuste de nivel por módulo suprime el aviso para
+toda la VM. Un filtro OTP puede excluir el módulo solo del handler que
+exporta, manteniendo los avisos de otros handlers y de la aplicación.
+[Log de ReqLLM 1.31.0](https://github.com/agentjido/req_llm/blob/v1.31.0/lib/req_llm/streaming/failure.ex#L46) ·
+[Evento de excepción de ReqLLM 1.31.0](https://github.com/agentjido/req_llm/blob/v1.31.0/lib/req_llm/telemetry.ex#L471)
+
+La aplicación es dueña de los handlers de Logger y de los suscriptores de
+telemetría. Interceptarlos desde la librería también afectaría a peticiones
+ReqLLM ajenas al agente. El bridge integrado limita lo que exporta al span
+propio de ExAgent. Jido AI también sanea sus datos en la frontera de
+exportación y OpenTelemetry recomienda categorías de error acotadas.
+[Proyección de Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.Observe.Sanitize.html) ·
+[Convenciones de error de OpenTelemetry](https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/)
+
+## Estado del modelo y diagnóstico al fallar un adaptador (2026-11-21)
+
+Un `RequestError` con un mapa en `model` reemplazaba el modelo vivo del
+Server. El siguiente turno fallaba antes de llegar al adaptador. Un mapa
+en `partial_response` ocultaba el error de proveedor, descartaba un cursor
+válido y, en streaming, también perdía el texto provisional.
+
+El núcleo conserva la causa y solo toma un struct como estado nuevo y
+un `Response` como muestra parcial. La muestra malformada deja disponible
+el texto recibido y el uso ya contabilizado. La comprobación se limita a
+la forma externa, igual que en una respuesta satisfactoria. Hacerla en
+`Model.request` convertiría una respuesta parcial malformada en ausencia de
+respuesta antes de que Fallback decida si puede reintentar. Se aplica al
+construir el resultado del run, después de esa decisión.
+
+Jido AI separa el modelo del registro de peticiones del agente. LangGraph
+aplica al estado las actualizaciones devueltas por cada nodo. Aquí basta
+con preservar esa distinción entre el error de una petición y el estado
+que ExAgent instalará para el siguiente turno. [Estado del agente en Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.Agent.html#module-state-fields) ·
+[Actualizaciones de estado en LangGraph](https://docs.langchain.com/oss/javascript/langgraph/thinking-in-langgraph)
+
+## Presupuesto de una petición reservada antes del despacho (2026-11-21)
+
+Dos ejecuciones hijas compartían un límite de ocho tokens. La primera ya
+tenía una admisión cuando se detuvo en un callback de observabilidad. La
+segunda elevó el uso compartido a nueve. La comprobación previa al envío
+solo verificaba autoridad temporal y retención, así que la primera todavía
+llegaba al modelo. Ahora el scope verifica también el presupuesto contra el
+ledger vigente y devuelve el mismo error que al admitir una petición nueva.
+
+La comprobación excluye el uso todavía vacío de la propia petición y conserva
+su reserva. Volver a admitirla sumaría una petición y trataría la última
+reserva válida como agotada. Reservar por anticipado tokens o coste requeriría
+una estimación adicional y otra política. El control conserva la cobertura
+parcial de la operación admitida si se detiene el despacho. El envío sigue
+separado de la lectura del ledger. En un run durable, un intent confirmado
+puede quedar sin outcome, igual que al vencer el plazo después del ACK.
+
+Jido AI aplica cuotas rodantes al recibir señales de petición. Pydantic AI
+comprueba el uso acumulado por paso y ofrece contar tokens antes de enviar en
+algunos proveedores. Aquí basta con consultar los contadores ya compartidos
+por los hijos del mismo run. [Cuotas de Jido AI](https://jido-ai.hexdocs.pm/plugins_and_actions_composition.html#quota-runtime-contract) ·
+[Límites de Pydantic AI](https://pydantic.dev/docs/ai/api/pydantic-ai/usage/)
+
+## Coste ya registrado al fallar un stream (2026-11-21)
+
+Un hijo reportaba uso valorado en 11 céntimos bajo un presupuesto compartido
+de 10. Al llegar el error sin otro informe, el core pasaba el uso de
+`pending_response` otra vez al estimador. Si la tarifa del host había
+cambiado a cero, el ancestro admitía otro despacho. El cierre sin muestra
+nueva reutiliza el subtotal en el scope y deja su cobertura parcial. Si
+el adaptador adjunta uso a `RequestError.partial_response`, el core lo
+registra como una nueva muestra, también fuera de streaming.
+
+Cachear por igualdad de cifras mezclaría informes distintos con la copia
+diagnóstica de un informe anterior. Se usa el origen de la muestra y se
+mantiene la precedencia del estimador sobre las muestras nuevas. El subtotal
+sigue siendo una estimación y el coste completo queda desconocido.
+
+Pydantic AI expone el uso acumulado de una respuesta mientras el stream
+sigue activo. Jido AI separa el cierre de la entrega de eventos del checkpoint
+que retiene el texto parcial. ExAgent separa el uso que ya entró en el
+presupuesto del diagnóstico que devuelve al llamante al cerrar.
+[Uso acumulado en Pydantic AI](https://pydantic.dev/docs/ai/api/models/base/#pydantic_ai.models.StreamedResponse.usage) ·
+[Ciclo de streaming en Jido AI](https://jido-ai.hexdocs.pm/request_lifecycle_and_concurrency.html#request-event-streaming)
+
+## Rechazo de preflight dentro de un Fallback anidado (2026-11-21)
+
+Tras un HTTP 503, el siguiente candidato de un grupo rechazaba el historial
+en preflight con un error que también llevaba 503. El grupo exterior aplicaba
+su política de reintentos a ese rechazo y consultaba a su respaldo. Repetir la
+clasificación por estado HTTP en cada grupo pierde el origen del error.
+El resultado interno conserva si el error viene de preflight. La API pública
+devuelve el mismo motivo y el estado de los candidatos que sí se despacharon.
+Un error de proveedor sigue sujeto a la política configurada del grupo exterior.
+Las pruebas cubren buffered y streaming con un despacho y el estado actualizado.
+
+Jido.Exec distingue los errores de validación de los fallos transitorios.
+Pydantic AI configura qué errores activan el respaldo y deja de buscar tras
+entregar el primer evento de streaming. ExAgent mantiene su contrato de
+preflight y sus políticas por grupo. [Ejecución en Jido](https://jido.run/docs/concepts/execution#retries) ·
+[Fallback en Pydantic AI](https://pydantic.dev/docs/ai/api/models/fallback/)
+
+## Estado de los candidatos tras un fallo en Fallback (2026-11-21)
+
+Un adaptador con estado devolvía su cursor en `RequestError.model`. El Server
+instalaba la hoja y el siguiente chat perdía los respaldos. Dentro de la misma
+petición, el reintento volvía a usar el cursor anterior. El grupo conserva
+el estado reportado de cada candidato y lo usa en reintentos y turnos
+posteriores. Esto también compone los estados de grupos anidados.
+
+Envolver solo el error terminal habría dejado los reintentos con estado
+obsoleto. Un `RequestError` del grupo lleva un Fallback actualizado o nil.
+El preflight valida sin adoptar estado. Un error de otro tipo mantiene su
+forma y el core conserva el modelo con que inició la petición. El registro
+de estado reportado sigue usando el contrato de modelos y codecs existente.
+
+Jido AI distingue la vida del stream de la del checkpoint del agente.
+Pydantic AI vuelve a ejecutar los hooks de petición en su siguiente intento.
+En ExAgent, la decisión se limita a conservar el estado explícito que ya
+entrega el contrato de errores. [Ciclo de peticiones de Jido AI](https://jido-ai.hexdocs.pm/request_lifecycle_and_concurrency.html#stream-sinks-and-durable-checkpoints) ·
+[Hooks de Pydantic AI](https://pydantic.dev/docs/ai/core-concepts/hooks/)
+
+Al integrarlo con Server, un respaldo con 20 KiB de estado hacía perder el
+401 y `Retry-After` del primario en el diagnóstico acotado a 4 KiB. El core
+adopta el modelo y deja su estado en `RunError.partial.model`. El error del
+proveedor en `reason` lleva `model: nil` con cualquier tamaño. Una omisión
+condicionada al tamaño habría dejado dos formas del mismo error. Las llamadas
+directas a `Model` siguen entregando el estado en `RequestError.model`.
+Se conservan el límite del diagnóstico y las reglas de retención del cuerpo
+y del resultado parcial. Jido AI también define una frontera acotada para
+proyectar los diagnósticos de transporte. [Sanitización en Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.Observe.Sanitize.html)
+
+## Cobertura de uso tras un fallo en Fallback (2026-11-21)
+
+Un 504 seguido de una respuesta válida dejaba el uso como completo. En
+buffered y streaming, un límite estricto de tokens permitía ejecutar la
+herramienta con métricas de un solo despacho. Fallback conserva las cifras
+conocidas y marca su cobertura como parcial cuando un intento anterior
+despachado falla sin reporte. Los descartes de preflight no afectan a la
+cobertura. Una admisión puede abarcar varios intentos del proveedor.
+
+El estimador explícito puede valorar el subtotal cuando dispone de cifras
+de entrada y salida. Los límites estimados tienen en cuenta esa cifra y un
+límite estricto exige cobertura completa. Marcar el uso como parcial sin
+permitir estimarlo habría quitado una comprobación existente del presupuesto.
+El mapa de uso ya distingue subtotales y totales, así que la cobertura sigue
+siendo portable a través de la persistencia y la telemetría.
+
+Pydantic AI registra los intentos por separado e incluye el uso de respuestas
+rechazadas cuando el proveedor lo comunica. Jido AI alimenta cuotas a partir
+de señales de uso. Aquí la frontera es el despacho conocido con uso ausente,
+que conserva abierta la estimación del coste total.
+[Contabilidad de intentos en Pydantic AI](https://pydantic.dev/docs/ai/models/overview/#failed-attempts-and-usage) ·
+[Cuotas de Jido AI](https://jido-ai.hexdocs.pm/plugins_and_actions_composition.html#quota-runtime-contract)
+
+## Error de proveedor al agotar candidatos en Fallback (2026-11-21)
+
+Un 503 se perdía si todos los candidatos restantes tenían un historial
+incompatible. Un Fallback exterior recibía el mismatch y detenía su propia
+selección aunque tuviera un respaldo compatible. Agotar los candidatos por
+mismatch tiene el mismo resultado que agotar la lista tras el último intento.
+Se devuelve el error del proveedor con su estado y `Retry-After`. Si ningún
+candidato llegó a despacharse, se conserva el primer mismatch.
+
+Pydantic AI agrupa errores de candidatos. En ExAgent, conservar un solo
+`RequestError` mantiene el patrón de error existente y permite aplicar la
+política de reintento del grupo exterior. [Fallback de Pydantic AI](https://pydantic.dev/docs/ai/api/models/fallback/)
+
+## Validación previa de candidatos en Fallback (2026-11-21)
+
+Un adaptador que rechazaba el historial todavía podía recibir la petición.
+También se observó una continuación completada por un respaldo sin validador
+tras un 503. Fallback comparte ahora la selección ordenada entre la admisión
+durable y el despacho. Un mismatch de destino permite avanzar. Cualquier otro
+error llega al llamante antes de pedirle una respuesta a ese candidato.
+
+Antes de abrir o reclamar una continuación, Fallback comprueba que todas las
+hojas declaran el callback. Un fallo transitorio puede activar después cualquier
+respaldo. La comprobación previa de presencia evita descubrir esa carencia
+después de crear el intento persistido y conserva la evaluación perezosa de
+los callbacks de respaldo. Las peticiones ordinarias admiten hojas sin callback.
+Los adaptadores que sí lo declaran deben devolver `:ok` para autorizar el despacho.
+
+Jido valida los datos antes de ejecutar una acción. Pydantic AI define qué
+fallos habilitan el cambio de proveedor con `fallback_on`. ExAgent aplica la
+distinción a sus propios errores de historial y al registro durable.
+[Contrato de Jido Action](https://jido-action.hexdocs.pm/3.0.0-beta.12/execution.html#run-to-completion) ·
+[Fallback de Pydantic AI](https://pydantic.dev/docs/ai/api/models/fallback/)
+
+## Plazo del run en el IO de ReqLLM (2026-11-21)
+
+Acotar el timeout de inactividad al plazo restante permite que una respuesta
+activa lo rebase. Los procesos que ya controlan el IO buffered y streaming
+aplican el mínimo entre el plazo absoluto del run y el de la operación.
+Reutilizan la propiedad del worker, la limpieza y la marca de tiempo de
+finalización. El timeout de Finch para una petición completa se limita a HTTP/1.
+[Código de Finch 0.24](https://github.com/sneako/finch/blob/v0.24.0/lib/finch.ex)
+
+La separación entre plazos absolutos y esperas individuales aparece también en
+los flujos anidados de Jido Action. [Contrato de ejecución](https://jido-action.hexdocs.pm/3.0.0-beta.12/execution.html)
+
+El modelo conserva el error de timeout total. En el run, un fallo de petición
+observado con su plazo vencido conserva `:deadline_exceeded`, también para
+consumidores como Judge. Se conserva el uso y el texto parcial disponible.
+La medida cubre el IO propiedad de ReqLLM. La limpieza y el código de la
+aplicación tienen sus propios límites.
+
+## Presupuesto al despachar herramientas de un lote (2026-11-21)
+
+Un hijo puede agotar el presupuesto del árbol mientras otra herramienta del
+mismo lote espera aprobación. La ruta ordinaria comprueba tras la autorización
+la misma reserva que usa el escritor de continuaciones antes de admitir un
+efecto. El lote conserva el contador reservado. Si falla la comprobación,
+la llamada queda `:not_executed` y el error del run conserva la causa original.
+Un rechazo de permisos sigue produciendo `:denied`.
+
+Comprobar solo al reservar el lote deja que se despachen efectos con un exceso
+ya conocido. La comprobación usa el estado contable al admitir el despacho.
+En modo estricto, la falta de datos de una petición en vuelo también puede
+bloquear una llamada pendiente. Otros trabajos ya despachados todavía pueden
+incrementar el consumo y completar sus efectos. El contrato de ejecución de
+Jido Action usa la misma distinción entre admisión y finalización.
+[Contrato de ejecución](https://jido-action.hexdocs.pm/3.0.0-beta.12/execution.html)
+
+## Presupuesto de un agente individual (2026-11-19)
+
+La definición del agente fija sus límites de uso. Pasarlos como opción a
+`run/3` o `resume/3` permitía ejecutar herramientas pese a un tope explícito
+de cero. Ambas entradas rechazan ahora un valor distinto de `nil` antes de
+consultar el Store. El host puede elegir una definición con el presupuesto de
+esa invocación. Admitir un segundo presupuesto exigiría definir cómo combinar
+los umbrales y la política de contabilidad con la autoridad persistida.
+Las composiciones siguen admitiendo límites de árbol en `:root_options`.
+
+Las opciones de ejecución y reanudación deben formar una lista de pares
+con claves átomo. Una clave de texto como `"deadline"` permitía ejecutar una
+herramienta tras el plazo indicado, incluso al reanudar un registro aprobado.
+El host recibe `ArgumentError` antes de consultar el almacén o construir
+el stream. Debe pasar las claves de configuración en su forma documentada.
+En el Server, el llamante comprueba la forma de las opciones antes de enviar
+la petición. Así se rechaza también un plazo con clave de texto antes de
+reservar espacio en la cola.
+
+El Server comprueba también el prompt de cada petición nueva después de aplicar
+los límites de tamaño. Aceptar un prompt inválido podía ocupar la última plaza
+de la cola o dejar bloqueada una conversación durable antes de crear su registro.
+El rechazo en admisión devuelve al llamante el motivo del validador de prompts.
+La reanudación usa el registro persistido y sigue su propio camino.
+
+Al abrir una continuación individual o compuesta, el escritor se registra
+síncronamente con el Server antes de la primera transición del Store. Si el
+worker devuelve un `RunError` confirmado antes de ese registro y no hay
+checkpoint pendiente, el Server conserva la conversación y su última referencia
+confirmada. Un turno nuevo fallido deja el Server en `:idle` y se atiende la
+cola. Una reanudación fallida lo deja en `:blocked` a la espera de recuperación
+explícita. Consultar el Store después
+del fallo podría confundir una confirmación tardía con una escritura ausente.
+La caída del worker sigue la ruta de recuperación.
+
+El evento terminal incluye el estado del Server y la revisión conocida al
+terminar ese intento. Al cancelar, el Server aplica el resultado de la
+cancelación antes de emitir el evento. La cola se atiende después, por lo que
+una consulta posterior de salud puede corresponder al turno siguiente.
+
+## Descripción de herramientas en scripts y releases (2026-11-19)
+
+La descripción que el modelo usa para descubrir herramientas forma parte
+de su definición en ejecución. Leerla desde el bloque de documentación
+del BEAM en cada llamada a `tools/0` la perdía en scripts y releases que
+eliminan ese bloque. Las macros capturan el `@doc` de la herramienta junto
+al esquema. Los módulos compilados anteriormente siguen leyendo el BEAM
+hasta su recompilación. Esta solución evita un caché global y su invalidación
+al recargar un módulo.
+
+## Guardas en funciones de herramienta (2026-11-19)
+
+En una unión de tipos, un literal numérico negativo llega a la macro como
+una expresión de signo menos. Tratar esa rama como desconocida permitía
+cualquier argumento para `-1 | 0 | 1`. Al separar las ramas, la macro
+reconoce el signo aplicado a un número literal. Así conserva el conjunto
+de valores permitido sin evaluar expresiones del usuario.
+
+Una herramienta con `when value in 1..5` ejecutaba el cuerpo para el valor
+`6`, tanto en Elixir como desde el agente. La macro conserva ahora la guarda
+en la cláusula que genera. Una guarda puede consultar el contexto del run,
+por lo que inferir de ella un esquema estático perdería información. Quien
+necesite que el modelo pueda corregir el valor antes de invocar la herramienta
+puede declarar un rango entero literal como `value :: 1..5` o definir el
+esquema con `Tool.new/1`. La macro traduce los extremos inclusivos escritos
+en la anotación. Los rangos invertidos, con paso o con extremos calculados
+conservan el esquema abierto. Si el esquema admite
+el argumento y ninguna cláusula lo acepta, el run devuelve el error habitual
+de ejecución de herramienta.
+
+El tipo integrado `byte()` publica los mismos límites que `0..255`. Con el
+esquema abierto anterior, un callback que construía `<<valor>>` podía recibir
+`256` y devolver el byte cero como resultado correcto.
+
+## Historial en evaluaciones concurrentes sin evaluadores (2026-11-18)
+
+La entrega ordenada de resultados permite que otros casos terminen mientras
+el primero sigue en curso. Reducir los resultados en el llamante retenía los
+historiales de esos casos en la cola de entrega. Cada tarea sin evaluadores
+envía ahora la salida y los campos del resultado que necesita el informe.
+El llamante sigue construyendo el informe en orden de caso e intento. Los
+evaluadores configurados reciben el resultado completo para puntuarlo.
+
+## Identidad de habilidades con nombres Unicode (2026-11-19)
+
+ExAgent rechazaba nombres como `技能` que acepta el validador de referencia
+de Agent Skills, pero admitía un salto de línea final que podía confundirse
+con el formato del catálogo. Al construir o importar una habilidad, su
+identificador pasa a NFKC antes de validar los caracteres y medir el límite
+de 64 puntos de código. El catálogo, el esquema de `load_skill` y el
+historial usan ese mismo identificador. Los metadatos originales siguen
+disponibles en `frontmatter`. Un struct construido a mano debe contener el
+nombre ya normalizado. Si dos nombres se normalizan al mismo identificador,
+el host debe darles nombres distintos. [Casos del validador de referencia](https://github.com/agentskills/agentskills/blob/main/skills-ref/tests/test_validator.py).
+
+## Validación del cuerpo de una habilidad al importar (2026-11-19)
+
+Una habilidad con metadatos válidos y un cuerpo en Latin-1 se anunciaba al
+modelo y fallaba cuando este intentaba cargarla. Durante la importación, la
+ruta bastaba para aceptar el contenido que acababa de leerse. Ahora el cuerpo
+presente debe ser texto UTF-8, tanto en un archivo como en una definición
+Elixir con ruta. El catálogo sigue guardando la ruta y cada carga lee las
+instrucciones vigentes. Convertir el archivo a UTF-8 permite importarlo de
+nuevo y se conserva el motivo de error existente, `:missing_content`.
+
+## Cargas paralelas de habilidades en historiales importados (2026-11-18)
+
+Una respuesta del modelo puede pedir dos habilidades y recibir un mensaje por
+cada resultado. Vaciar todas las llamadas pendientes tras el primer mensaje
+hacía desaparecer la segunda herramienta y sus instrucciones al compactar.
+Ahora cada resultado consume su ID una vez, también cuando falla. Una
+respuesta nueva o un mensaje de usuario descarta las cargas pendientes.
+Así el importador conserva la agrupación original y la restauración usa el
+texto que recibió el agente, incluso si el archivo ya cambió en disco.
+
+## Evidencia de evaluadores para targets de función (2026-11-18)
+
+Una función devolvía la respuesta correcta a una pregunta pero `judge` fallaba
+al acceder a `:messages` y el motivo copiaba metadatos del resultado al
+informe. El juez puede valorar tarea, respuesta y contenido esperado, con
+una indicación explícita cuando falta el historial. Esto habilita la petición
+al revisor configurado también en ese caso. Un historial presente de tipo
+incorrecto da un fallo local. Para contar llamadas se exige la lista
+`:new_messages` del intento, incluso si se esperan cero. Usar el historial
+completo mezclaría llamadas de turnos anteriores.
+
+El juez lee la tarea de la entrada original del caso. Al evaluar una función
+que solo devuelve la salida, las partes con `type: :text` y `type: :file`
+aparecían como dos imágenes. El juez ahora muestra el texto y el nombre
+del archivo con ambas representaciones del tipo admitidas por el agente.
+Basta reconocer el tipo al renderizar la tarea para evitar volver a
+decodificar los adjuntos. Las imágenes siguen apareciendo como marcadores.
+
+## Reintento cuando Ecto tampoco puede obtener el diagnóstico (2026-11-18)
+
+Un tipo propio que lanzaba al convertir un valor JSON impedía al modelo
+corregirlo. Al generar el diagnóstico, Ecto intentaba la misma conversión
+y la segunda excepción terminaba el run. Si ese casteo falla, ExAgent
+devuelve un error de validación genérico y aplica el presupuesto habitual
+de reintentos. El mensaje omite los atributos porque una excepción de Ecto
+puede incluir toda la entrada. Los errores de campo se conservan cuando
+Ecto logra obtenerlos. El tipo propio puede dar un diagnóstico más preciso
+devolviendo un error desde `cast/1`. [Contrato de Ecto.Type](https://hexdocs.pm/ecto/Ecto.Type.html#c:cast/1)
+
+## Fechas y horas en salidas Ecto (2026-11-19)
+
+El formato `:date` escrito literalmente en el esquema permitía a un
+validador externo aceptar el 30 de febrero. Los campos de fecha y los
+elementos de listas de fechas ahora anuncian `date`. Los instantes UTC
+anuncian `date-time`, por lo que un consumidor que exija ese formato
+espera una zona como `Z` o un desplazamiento. Las horas y fechas locales
+se anuncian como cadenas para admitir el formato sin zona que usa Ecto.
+El changeset sigue a cargo de la conversión y precisión. Las aplicaciones
+que interpretaban los antiguos nombres literales deben actualizar ese
+mapeo. [Formatos de fecha y hora de JSON Schema](https://json-schema.org/understanding-json-schema/reference/type#dates-and-times)
+
+## Matrices y listas de objetos en salidas Ecto (2026-11-19)
+
+En matrices, el esquema de `{:array, {:array, :integer}}` aceptaba una
+fila plana que Ecto rechazaba. La reflexión aplica `items` por cada nivel
+de lista y representa un elemento `:map` como objeto con claves libres.
+Así una aplicación puede seguir usando su definición Ecto y recibir el
+mismo struct. Los mapas con valores tipados requieren comprobar la
+compatibilidad de `additionalProperties` con los proveedores estrictos.
+
+## Listas de valores enumerados en salidas Ecto (2026-11-18)
+
+Una lista con estados `[waiting: 0, done: 1]` anunciaba `items: %{}`. El
+modelo podía devolver `[9]` cumpliendo el esquema y Ecto lo rechazaba.
+Cada elemento anuncia ahora los mismos valores de almacenamiento que un enum
+escalar. Las salidas que deban cumplir el esquema usan esos valores, por
+ejemplo `[1]` para obtener `[:done]`. Los changesets conservan el casteo de
+Ecto. [Tipos compuestos en Ecto.Enum](https://hexdocs.pm/ecto/Ecto.Enum.html)
+
+## Casteo por defecto de salidas anidadas (2026-11-18)
+
+El casteo por defecto y el rescate de un changeset que lanzaba pasaban
+campos embebidos a `cast/4`, que Ecto rechaza. El run podía fallar incluso
+al preparar la primera petición. El casteo por defecto usa `cast_embed/3`
+para los hijos, con sus validaciones propias si las definen. Por defecto se
+requiere cada objeto singular. Una colección admite omisión o lista vacía.
+En el rescate conservamos el error del changeset y los errores de casteo de
+campos escalares. Quien necesite exigir al menos un elemento puede definir
+su changeset con `cast_embed(..., required: true)`.
+La referencia comparable es la validación recursiva de modelos de Pydantic.
+En Elixir el changeset de cada hijo decide qué valores acepta.
+[Modelos anidados de Pydantic](https://docs.pydantic.dev/latest/concepts/models/#nested-models)
+
+## Listas en parámetros de herramientas (2026-11-18)
+
+Una herramienta que sumaba `list(integer())` recibía la cadena `"oops"` y
+fallaba dentro de `Enum.sum/1`. Con `[integer()]` el modelo ya recibía un
+error de argumentos y podía corregir la llamada. Ambas formas de typespec
+derivan ahora el mismo esquema de array, también al anidarse. `list()`
+acepta cualquier tipo de elemento. Una comprobación dentro de cada herramienta
+dejaría al modelo sin la declaración del tipo. Quien acepte también escalares
+puede declarar la unión correspondiente o usar `any()`. El esquema participa
+en la huella de la herramienta. Para reanudar una continuación que guardó la
+huella anterior, el host debe suministrar la definición original.
+[Typespecs de Elixir](https://hexdocs.pm/elixir/1.18.4/typespecs.html#built-in-types)
+
+Con `nonempty_list(pos_integer()) | nil`, la rama de lista abierta permitía
+ejecutar la herramienta con `[]`, una cadena o `[0]`. Tanto `nonempty_list(T)`
+como `[T, ...]` publican `minItems: 1` y derivan el esquema de cada elemento.
+Sus formas sin tipo solo exigen un array con al menos un elemento.
+
+Una herramienta con `order :: %{quantity: pos_integer(), sku: String.t()}`
+llegaba a ejecutarse con cantidad cero y sin SKU. Los mapas literales no vacíos
+con campos átomo distintos reutilizan la derivación de propiedades obligatorias.
+Así el modelo ve los tipos y ExAgent comprueba los datos antes de la llamada.
+Igual que en el objeto exterior, se admiten propiedades adicionales. Se conserva
+la forma original de las claves en el callback. Las anotaciones de mapa con
+claves dinámicas, repetidas o envueltas en `optional/1` o `required/1` mantienen
+la proyección abierta. Para exigir otro contrato se puede usar `Tool.new/1`.
+Pydantic AI también usa la firma de la función para derivar el esquema anunciado.
+[Esquema de herramientas en Pydantic AI](https://pydantic.dev/docs/ai/tools-toolsets/tools/#tool-schema)
+
+## Límites numéricos de los changesets (2026-11-18)
+
+Un mínimo de 0 seguido de uno de 80 anunciaba 0 al modelo. La reflexión
+combina las restricciones de enteros y floats para cada palabra clave de
+JSON Schema. Una igualdad contribuye a ambos límites y una contradicción
+sigue siendo insatisfacible. Un umbral `Decimal` se serializaba como cadena
+y bloqueaba la preparación del esquema. Ahora lo comprueba Ecto y el mensaje
+de reintento conserva el valor exacto del umbral como texto. Evitamos
+convertirlo a float porque el redondeo podría cambiar qué valores se aceptan.
+
+Al componer changesets también se acumulan las reglas sobre valores
+enumerados. Dos listas de inclusión que solo coincidían en `ready`
+anunciaban además `draft`, que agotaba los reintentos de un modelo que
+elegía el primer valor ofrecido. El esquema ahora intersecta las listas
+con el vocabulario del campo y reúne las exclusiones en `not.enum`.
+Una intersección vacía se representa con `enum: []`. Un campo opcional
+sigue admitiendo `null`. El changeset conserva sus reglas de validación.
+
+## Metadatos de validadores propios de Ecto (2026-11-18)
+
+`validate_change/4` admite un término como metadato. Un átomo propio hacía
+fallar la generación del esquema antes de la primera petición. La reflexión
+ahora reconoce las formas de las restricciones que sabe representar y deja
+las demás al changeset. Así se conserva, por ejemplo, la longitud anunciada
+en un campo que también tiene una regla local. Capturar toda excepción al
+construir el esquema habría ocultado otros fallos de configuración. Las reglas
+locales siguen ejecutándose al validar cada salida del modelo.
+
+En un array, `validate_subset/3` con una lista de escalares compatibles
+publica las alternativas en `items.enum`. Antes, un valor ajeno a la lista
+pasaba la validación de la herramienta y Ecto solo indicaba que había una
+entrada inválida. La proyección reutiliza la intersección de las inclusiones y
+el vocabulario de los enums mapeados. Copiar un `Decimal` al esquema impedía
+preparar la herramienta, por lo que los valores sin una proyección escalar
+compatible y los enumerables como rangos quedan a cargo del changeset.
+
+En `validate_inclusion/3` y `validate_exclusion/3` también se comprueba la
+representación JSON de todas las opciones proyectadas. Antes, Jason convertía
+un `Decimal` en una cadena dentro del enum de un campo numérico. Si alguna
+opción no se puede representar, se omite la declaración entera: conservar
+solo parte de una lista de inclusión podría impedir una respuesta válida.
+Los objetos y arrays JSON válidos conservan su representación anterior.
+
+Antes, un campo `{:map, type}` publicaba un esquema vacío que admitía incluso
+escalares. Ahora anuncia un objeto a cualquier profundidad. Cuando el valor
+tiene un esquema conocido, `additionalProperties` lo exige o permite `null`,
+que Ecto acepta como valor de una clave. Los tipos sin proyección dejan los
+valores abiertos.
+
+## Errores de validación dentro de embeds Ecto (2026-11-18)
+
+Un recibo con el nombre en blanco en su segunda línea producía un reintento
+con `{"errors":[]}`. Ecto guardaba el error en el changeset del artículo.
+`OutputSchema.validate/2` conserva el formato y el orden de los errores raíz
+y añade los errores de los embeds inválidos con una ruta de campos e índices
+desde el objeto raíz. Se recorren los embeds declarados para la salida. Un
+changeset inválido sin diagnóstico visible produce un error genérico.
+Convertir todas las relaciones en un árbol de errores habría cambiado la
+forma de los errores existentes e incluido asociaciones ajenas a la salida.
+
+## Sustituciones inequívocas en memoria (2026-11-18)
+
+El comando `str_replace` exige un único fragmento coincidente. Al buscar
+`---` en `----`, la búsqueda de coincidencias disjuntas encontraba solo la
+primera y permitía la escritura. Si hay una sola coincidencia disjunta, ahora
+se comprueba la ventana en la que puede acabar una segunda que solape la primera.
+Dos posiciones bastan para rechazar la edición y pedir contexto al modelo.
+El archivo y su versión se conservan. El diagnóstico de coincidencias
+disjuntas mantiene su recuento y su límite de diez ubicaciones.
+
+## Pausas visibles en evaluaciones (2026-11-18)
+
+Una evaluación sin criterios daba un 100 % de aprobados aunque el agente se
+hubiera detenido antes de ejecutar una herramienta. La pausa es un resultado
+válido para quien evalúa permisos. Clasificarla siempre como error habría
+impedido puntuarla. El informe conserva el estado conocido de cada intento y
+cuenta las pausas de los targets que devolvieron éxito. La política de
+aprobados sigue en manos de los evaluadores. Las suites que esperan salidas
+finales pueden exigir además `paused_runs == 0`. Un informe histórico o un
+target que omite el estado no permite deducir una pausa a partir de una salida
+nula.
+
+## Agente en segundo plano pendiente de aprobación (2026-11-18)
+
+`Jobs.agent_tool/1` promete entregar la salida de un agente. Antes devolvía
+éxito si el hijo se detenía por aprobación, aunque todavía no había salida.
+Ahora el job termina como `:failed` con un mensaje que dirige al host a la
+continuación pendiente. El host conserva el almacén y el identificador que
+proporcionó en `:run_opts`. El mensaje usa texto fijo y omite el historial,
+los argumentos y la referencia. Un estado adicional de job `:paused` daría
+a entender que Jobs puede reanudarlo. La operación que el host puede
+aprobar y reanudar es el run persistido.
+
+La admisión y los constructores de herramientas de Jobs aplican la misma
+validación de claves que `Jobs.start_link/1`. Una opción de plazo o notificación
+mal escrita o duplicada se rechaza antes de admitir trabajo.
+
+## Referencia ausente al reanudar un stream (2026-11-18)
+
+Una aprobación parcial puede devolver `continuation: nil`. Al recibir ese
+valor, `resume_stream/3` interpretaba la ausencia como una petición de empezar
+un run y llegaba a ejecutar herramientas. Ahora cada punto de entrada elige
+la operación al construir el stream. La enumeración sigue siendo perezosa.
+Ambas formas de reanudar comprueban las claves de la referencia después de
+validar la configuración y antes de leer el registro. Con configuración válida
+una forma incompleta devuelve `:continuation_conflict`. Las referencias que
+ya funcionaban conservan su formato. Una comprobación exclusiva para `nil`
+en el stream habría dejado las referencias incompletas expuestas a excepciones.
+
+## Identidad de conversación en LiveView (2026-11-18)
+
+Un mismo namespace puede contener varias conversaciones. El host autentica
+al usuario y selecciona la conversación. La receta compara su identificador
+y namespace con los del Server resuelto antes de sus operaciones. Antes solo
+contrastaba el namespace. `Server.health/1` añade `:agent_id` para comprobar
+el par en la misma lectura. El host debe mantener estable la referencia al
+proceso durante cada operación. La prueba usa dos conversaciones del mismo
+namespace y comprueba el rechazo tanto al refrescar como al montar una vista.
+
+## Checkpoint sin confirmar como resultado de una herramienta (2026-11-21)
+
+Una herramienta de estado compartido devolvía `CheckpointError` después de
+que la sesión aplicara la edición y el Store guardara el snapshot sin confirmar.
+El retorno figuraba como `:failed` y su representación incluía el estado
+privado. La invocación clasifica este resultado como `:unknown` y presenta
+un texto fijo, incluso cuando la herramienta ya devuelve `{:unknown, error}`.
+La causa acotada queda en `RunError` para el host. Una instrucción a cada autor
+de herramienta habría dejado intacto el volcado del error. Los consumidores
+que usaban `:failed` deben reconciliar el estado antes de decidir si repiten.
+Las sondas del run ordinario y de la continuación comprueban que reintentar
+el guardado conserva una sola mutación.
+
+La pérdida de la respuesta de Session podía propagar el comando y la función de
+cambio después de confirmar la escritura. La llamada de mutación devuelve
+`{:error, :result_unconfirmed}` y el host puede consultar la revisión y el
+estado restaurado. Un timeout mayor seguiría exponiendo el comando al morir
+el proceso. El host pasa a manejar la tupla y conserva su guarda de versión.
+Un `CheckpointError` sigue representando el guardado incierto que el dueño
+vivo puede repetir con `checkpoint/1`. Los enlaces mantienen sus señales de
+salida. La pérdida de respuesta también cubre un destinatario ausente o una
+llamada al proceso propio. La sonda confirmó la modificación y la regresión
+verifica que una referencia completada sigue consumida tras restaurar.
+
+Jido.Pod permite reconciliar el runtime tras una mutación de topología parcial.
+Temporal permite consultar el resultado por ID de Update. Session usa su
+revisión y estado guardados como evidencia para el host.
+[Mutaciones de Jido.Pod](https://jido.hexdocs.pm/pods.html#live-mutation) ·
+[Updates de Temporal](https://docs.temporal.io/develop/python/workflows/message-passing#send-an-update)
+
+Los resultados y entregas sin confirmar de Server y las admisiones sin
+confirmar de Jobs comparten esa clasificación al salir de un callback.
+Un chat interior terminó y ejecutó su efecto después de que una herramienta
+exterior recibiera `:result_unconfirmed`. El registro exterior presentaba un
+fallo confirmado. Exigir a cada host que tradujera el retorno a
+`{:unknown, reason}` dejaba esa incoherencia en la composición directa.
+El core conserva la causa y registra `:unknown`. Jobs añade la advertencia de
+incertidumbre a su estado terminal `:failed` y conserva el ID de la admisión.
+Se mantienen los rechazos explícitos. Ante la ausencia de un Server, la causa
+pública sigue siendo conservadora. La migración consiste en tratar esos
+retornos de herramienta como efectos que se deben reconciliar.
+
+Jido distingue el timeout de espera del fallo del agente y Temporal permite
+consultar el resultado de un Update aceptado. En ExAgent la distinción se
+mantiene al propagar el resultado a través de un callback.
+[Espera en Jido](https://jido.hexdocs.pm/await.html#timeout-handling) ·
+[Espera de Updates en Temporal](https://github.com/temporalio/temporal/blob/main/docs/architecture/workflow-update.md#timeouts)
+
+Las excepciones, los throws y las salidas inesperadas de herramientas
+producen un retorno `:unknown` con texto fijo. Antes, inspeccionar la causa
+copiaba datos de las dependencias al historial y al journal. El host
+conserva la causa acotada y la herramienta puede aportar un diagnóstico
+deliberado mediante un retorno explícito. Filtrar structs uno a uno
+dejaría fuera los términos arbitrarios de throw y exit. La regresión
+verifica la confidencialidad del historial y del registro, conserva el
+estado de incertidumbre y comprueba una sola ejecución.
+
+Una herramienta que envuelve un run hijo propaga `:unknown` si la historia
+nueva retenida en su `RunError` contiene un retorno con ese estado. Un
+rechazo explícito puede tener la misma causa que un efecto incierto. La
+clasificación usa el estado del retorno y excluye el historial importado.
+Conserva la causa y la contabilidad. Jobs añade un aviso a su diagnóstico
+acotado cuando encuentra la misma evidencia. Si la retención impidió incluir
+el retorno, el diagnóstico conserva la causa disponible. El host debe
+comprobar el recibo antes de repetir. Composition con delegación durable
+consulta su journal de efectos para la recuperación estructural.
+
+Jido Action permite definir qué errores admiten reintento. Temporal recomienda
+idempotencia para actividades que pueden reintentarse. ExAgent
+conserva la evidencia que permite al operador decidir si repite el efecto.
+[Reintentos en Jido Action](https://jido-action.hexdocs.pm/Jido.Exec.html#run/4) ·
+[Idempotencia en Temporal](https://docs.temporal.io/activity-definition#idempotency)
+
+Un fallo capturado en `before_tool_execute` produce un retorno `:not_executed`
+con un mensaje fijo. Antes, inspeccionar la causa copiaba dependencias al
+historial y al journal aunque la herramienta no se hubiera llamado. La
+proyección se hace al construir ese retorno para conservar los diagnósticos
+explícitos de las herramientas y el rechazo de cambios de identidad.
+El host recibe la causa acotada en `RunError`. La regresión ordinaria y
+durable comprueba el estado confirmado sin ejecución y el JSON del registro.
+
+Los argumentos que modifica `before_tool_execute` conservan el reintento
+correctivo si la decodificación o el esquema los rechazan. El retorno usa
+un aviso fijo, pues el error del decodificador puede contener la entrada y
+el del esquema puede contener valores y claves aportados por el hook.
+Filtrar diagnósticos de ambos validadores dependería de sus mensajes internos.
+El modelo conserva el detalle habitual cuando el hook devuelve los mismos
+argumentos. Si agota los reintentos, el host recibe la causa acotada en
+`RunError`. La regresión comprueba el siguiente request y el Store, y ejecuta
+una sola vez la llamada con argumentos corregidos.
+
+La retención mide la llamada efectiva antes de decodificar sus argumentos.
+Antes se medía la misma llamada después de decodificar, de modo que un JSON
+sobredimensionado y malformado consumía un reintento y podía acabar en éxito.
+Aplicar el límite existente primero evita el parseo y registra `:not_executed`
+sin reintento. Las composiciones nuevas conservan la razón `preparation_retention`
+y el marcador de tamaño. La lectura de registros anteriores sigue admitiendo
+`malformed_args`. La regresión contrasta ejecución directa, continuación y
+composición sin actividad de herramienta ni una petición de corrección.
+
+Los argumentos JSON crudos se decodifican como objetos ordenados para detectar
+claves repetidas, incluidos escapes equivalentes, antes de construir mapas.
+Antes, elegir un valor al construir el mapa podía diferir del valor elegido por
+otro parser para la misma llamada. `ToolCall.args_as_map/1` devuelve el diagnóstico
+`uniqueKeys` y la envoltura ReqLLM mantiene `:invalid_tool_arguments`. La
+validación del mapa por sí sola llega después de perder las claves duplicadas.
+Los adaptadores deben emitir una sola entrada por clave. OpenAI Chat en
+ReqLLM 1.31 decodifica y vuelve a codificar los argumentos antes de entregarlos,
+tanto en buffered como en streaming. ExAgent recibe solo el valor elegido
+por ReqLLM. Las pruebas cubren una envoltura con los argumentos originales y una
+continuación sin aprobación.
+
+Una respuesta durable nueva o reconciliada comprueba los argumentos antes de
+serializar y verifica que el JSON emitido tenga claves únicas. En la sonda,
+el roundtrip descartaba claves en conflicto, convertía átomos en strings y
+convertía fragmentos en mapas. La reanudación ejecutaba llamadas que la
+validación original rechazaba. Comprobar solo las claves del JSON final habría
+dejado pasar esas conversiones. El Writer devuelve `:invalid_checkpoint_response`
+y conserva el intento sin confirmar. La reconciliación devuelve
+`:invalid_model_reconciliation` sin actualizar el registro. Las claves átomo
+únicas siguen siendo portables y el texto crudo de argumentos conserva su
+ruta de corrección. Los productores de mapas deben usar valores JSON, por
+ejemplo strings en lugar de átomos de aplicación.
+
+Si un límite detiene un lote reanudado antes de ejecutar llamadas, el parcial
+de `RunError` toma del frame los retornos confirmados. Solo marca
+`:not_executed` las llamadas sin
+resultado almacenado. Si el lote supera el límite del historial, el parcial
+conserva el prefijo y la causa original. El Store conserva los recibos para
+el operador. Omitir siempre los retornos habría descartado evidencia que cabe
+en el parcial. La prueba cubre un lote mixto detenido por plazo o por pasos
+y un retorno que no cabe en el historial, con los mismos recibos en el Store.
+
+Un lote de agente en el último paso con `on_max_steps: :final` se rechaza
+antes del claim, tras comprobar el scope y validar la configuración del modelo.
+La revisión y el saldo activo quedan disponibles para reanudar con el agente
+corregido. Reclamar y devolver el saldo habría añadido una segunda escritura
+expuesta a perder el acuse. La prueba aprueba un lote con presupuesto activo,
+comprueba el mismo registro tras el rechazo y ejecuta el efecto una sola vez
+al corregir el límite. Con `:error` el lote ya admitido se ejecuta y el límite
+se aplica al intentar el siguiente paso.
+
+Al restaurar un catálogo, ExAgent comprueba los nombres de la lista del
+agente antes de llamar a `:rehydrate_tools` y comprueba también la lista
+devuelta. Indexar sin esa regla permitía que el último callback con el
+mismo nombre y esquema determinara qué se ejecutaba en un lote aprobado.
+Las huellas siguen validando definiciones y bindings. Comparar funciones cerradas
+habría impedido reconstruir callbacks de forma legítima entre procesos.
+La prueba con ETS cubre duplicados en ambas entradas, conserva la revisión
+y el saldo y ejecuta una vez el callback esperado al corregir el catálogo.
+
+La restauración comprueba también la aridad y los controles de cada
+herramienta seleccionada, con la misma validación que usa una petición
+nueva. Un callback inválido registraba un efecto incierto y un error de
+aridad podía copiar las dependencias al journal. Un timeout inválido o
+una concurrencia desconocida podían ejecutar con valores por defecto.
+Validar al restaurar evita abrir ese intento. Sanear el error posterior
+habría dejado el efecto incierto. La regresión cubre los cuatro fallos,
+conserva el registro aprobado y comprueba que la referencia corregida
+ejecuta una sola vez.
+
+La preparación de herramientas declaradas comprueba sus nombres y esquemas
+antes de abrir el Writer. Antes, un esquema inválido creaba un registro
+reclamado y un nombre duplicado podía reemplazar una ejecución completada sin
+llamar al modelo. Los validadores preparados pasan al loop en las herramientas
+del agente. El Writer recibe el estado original para capturar el mismo frame
+inicial. Reclamar y revertir habría exigido otra escritura con acuse incierto.
+Las herramientas dinámicas se siguen validando después del hook que las
+selecciona. En ETS, las pruebas conservan la ausencia del ID o el registro
+completado y permiten volver a usar el ID tras corregir la definición.
+
+## Diagnóstico de reserva de retornos de herramienta (2026-11-18)
+
+Una herramienta rechazada con 2.048 bytes por payload y 8 MiB de historial
+informaba que 6.694 bytes excedían esos 8 MiB. La admisión distingue ahora
+el espacio de historial necesario para todo el lote de la reserva por retorno.
+Si el lote no cabe se conserva la prioridad de `:history`. Si solo falla
+la reserva individual se informa `:tool_return` con los bytes necesarios y
+el límite efectivo. Antes de ejecutar, la reserva incluye el uso, la identidad
+de la llamada y el marcador de omisión. La aplicación puede identificar qué
+límite revisar incluso cuando se han ejecutado cero herramientas.
+
+## Fragmentos de texto en el modelo de pruebas (2026-11-18)
+
+La separación de palabras de `Models.Test` emitía capturas vacías después
+de cada espacio. Una respuesta de 2.048 palabras superaba así el límite de
+4.096 eventos del runtime. El modelo de pruebas ahora emite solo los
+fragmentos con contenido y conserva los separadores originales. Los tests
+que inspeccionan el número de callbacks deben contar esos fragmentos.
+Elevar el límite habría cambiado el comportamiento de todos los adaptadores.
+
+## Admisión de la identidad portable de Flow (2026-11-18)
+
+Un flujo paralelo con 16 ramas podía construirse correctamente y fallar al
+obtener su identidad, aunque las referencias de cada rama fueran válidas.
+El límite de 65.536 bytes de JSON incluye la huella y se aplica al conjunto
+de las ramas. `Flow.new/1` usa la validación existente de la identidad
+persistida antes de devolver el flujo. Esto permite detectar el error al
+cargar la configuración. Las aplicaciones afectadas pueden acortar sus
+identificadores y versiones. Elevar el límite habría alterado el contrato
+de almacenamiento. Se verifican el último byte admitido, el primero que
+excede el límite y el rechazo de estructuras incompletas al calcular la identidad.
+
+## Texto de diagnóstico de trabajos en segundo plano (2026-11-18)
+
+Un trabajo que devolvía un error binario con un byte ajeno a UTF-8 quedaba
+registrado como fallido, pero consultar `job_status` abortaba otro run al
+codificar el resultado. `Jobs` sustituye las secuencias inválidas por `?`
+antes de aplicar el límite de 2.048 bytes. Así conserva el texto legible que
+sigue al primer byte inválido en los extremos del diagnóstico, incluso
+cuando debe omitir la parte central. El mismo texto sirve a los consumidores de `wait/3`,
+las herramientas y las notificaciones. El límite se aplica al texto retenido.
+Las aplicaciones que necesitan los bytes originales pueden guardarlos en el
+trabajo antes de devolver el error.
+
+## Cobertura de puntuación en Eval (2026-11-18)
+
+Dos ejecuciones del mismo caso devolvieron «B». Con «A» como respuesta
+esperada, `equals` falló. Al quitar la expectativa se abstuvo y la tasa
+de aprobados subió al 100 %. El contrato admite evaluadores condicionales.
+El nuevo recuento `summary.all_skipped_runs` permite detectar en CI cada
+intento exitoso en que todos los evaluadores configurados se abstuvieron.
+La consola muestra el recuento positivo y lo reconstruye a partir de las
+puntuaciones en informes anteriores. El recuento distingue un timeout de
+evaluación, que puntúa cero, de una abstención, cuya puntuación es nula.
+Un equipo puede exigir cobertura junto al umbral de aprobados sin tener
+que cambiar la política de puntuación para todos los consumidores.
+
+Si solo se abstiene el criterio obligatorio, otro evaluador puede puntuar el
+intento y dejar ese recuento en cero. Cada entrada de `summary.evaluators`
+expone en `:scored` el denominador real de su media y tasa de aprobados.
+Así CI puede comprobar cobertura por nombre sin recorrer los resultados ni
+cambiar el significado de una abstención. El campo es aditivo. Los informes
+anteriores conservan las puntuaciones individuales en `results`.
+La consola cuenta las abstenciones por nombre a partir de esas puntuaciones.
+Así también muestra un criterio que se abstuvo en todos los intentos.
+
+En `contains`, una celda en blanco aportaba un acierto a cualquier respuesta
+porque toda cadena contiene la cadena vacía. El denominador incluye solo
+los términos que conservan texto tras aplicar las opciones del evaluador.
+Si todos quedan vacíos, se registra la misma abstención que con una lista
+vacía. Así se pueden importar referencias opcionales y se conserva la búsqueda
+de espacios literales con `trim: false`.
+
+## Argumentos íntegros para aprobar una herramienta (2026-11-18)
+
+La revisión humana de una continuación accede a los argumentos completos
+mediante `ApprovalRequest.args`. La inspección ordinaria de esta solicitud
+omite los argumentos para evitar copiarlos a un log al diagnosticar una
+decisión. Conserva el nombre de herramienta y los identificadores que
+permiten localizar la operación. El historial y el registro persistido
+siguen conteniendo los argumentos originales.
+
+`Judge.approver/1` podía recibir la decisión ALLOW sobre una vista recortada
+de los argumentos y ejecutar la llamada completa. Ahora el juez recibe el
+mismo objeto JSON que representa los argumentos de la herramienta, dentro
+del límite existente de 8.192 bytes de JSON compacto. Un objeto mayor o un
+valor que no puede representarse se deriva al callback `:escalate` con la
+llamada original. Por defecto se deniega. El evento de veredicto con
+`kind: :approval` registra `:error` cuando no se puede realizar la revisión.
+
+Elevar el presupuesto solo desplazaría el punto en que el juez pierde
+información. Las aplicaciones que necesitan autorizar cargas mayores pueden
+revisarlas en `:escalate`. Se prueba el límite inclusivo a través de
+`ExAgent.run/3`, contando por separado consultas al juez y ejecuciones.
+
+## Admisión del intento tras validar el historial (2026-11-18)
+
+La validación de un candidato puede agotar el plazo del run. Un respaldo
+recibió su callback 16 ms después del vencimiento aunque el timeout de
+recepción ya era cero. Ese timeout sólo regula la espera de una respuesta.
+Fallback comprueba ahora el tiempo disponible en el punto de despacho
+compartido por las dos modalidades de petición. Si ya hubo un intento,
+devuelve su error causal. En un run que recibe un 503 del primario y agota
+el presupuesto validando el respaldo, el resultado es
+`{:model_request_failed, %RequestError{status: 503}}`. Sin intento previo
+devuelve `RequestError` con razón `{:timeout, :total}`. La señal de
+telemetría de reintento indica la decisión de probar otro intento. La
+corrección evita iniciar esa operación y no requiere cambiar opciones.
+
+## Texto de resultados y errores de Jobs (2026-11-18)
+
+Un trabajo devolvió una rodaja de 200 bytes de un binario de 1 MiB. Su
+resultado público cabía en el límite de 512 bytes, pero la rodaja seguía
+referenciando el MiB completo en el almacén. Copiar sólo una cadena cuyo
+respaldo sea mayor conserva el contenido y evita ese coste hasta que se
+expulse el trabajo. La decisión se toma al finalizar, tanto para resultados
+como para errores.
+
+Los mensajes de `ModelRetry` directos o envueltos pasaban por otro camino
+y podían superar la cota de los errores ordinarios. Ahora también se acortan
+a 2.048 bytes y conservan ambos extremos. El texto de un fallo largo puede
+llevar la marca de omisión. La API y el formato de los trabajos no requieren
+migración.
+
+## Estructura del historial persistido (2026-11-19)
+
+El lector público de historiales comprueba la misma estructura que la
+restauración de snapshots. Antes podía devolver `{:ok, [nil]}` y el
+siguiente run fallaba al buscar los campos del mensaje. Cada entrada debe
+ser una petición o una respuesta, con una lista de partes del rol
+correspondiente; el uso de una respuesta puede estar ausente. La
+comprobación reutiliza las reglas de snapshot después de decodificar.
+Los escritores externos deben representar una lista vacía con `[]`.
+Los argumentos y contenidos de herramienta pueden contener sus propios
+objetos JSON, incluso con una clave `__type__`.
+
+Las entradas públicas de run, reanudación y Server comprueban también la
+estructura de `:message_history`. Una respuesta con una parte de usuario
+permitía ejecutar herramientas, y una lista de mapas podía reemplazar la
+conversación confirmada al caer el worker del Server. El llamante recibe un
+`ArgumentError` de texto fijo antes de encolar trabajo. El host convierte el
+JSON con `Message.from_json/1` y decide cómo gestionar un error de lectura.
+
+## Resultados nulos de herramientas en historial persistido (2026-11-19)
+
+Un lookup devolvía `nil`, pero tras guardar y cargar la conversación el siguiente
+turno recibía el texto `"nil"`. El escritor de `ToolReturn` conserva el nulo como
+JSON `null`; el marcador `payload_omitted` sigue indicando un recorte. Los
+registros anteriores que contenían la cadena conservan sus bytes y sus huellas.
+En un despliegue mixto, un lector antiguo puede leer el nulo y convertirlo en
+texto al guardar otro checkpoint. Las huellas calculadas sobre ambos valores
+también difieren. Para conservar el tipo, las ejecuciones que hayan escrito
+el nuevo valor deben seguir con trabajadores actualizados. No hay información
+para distinguir los dos valores en un historial escrito por la versión anterior.
+
+El mismo escritor delega en Jason la representación de los átomos escalares.
+Así, `:settled` se guarda como `"settled"`, igual que dentro de un mapa.
+La cadena literal `":settled"` conserva el prefijo, también en los registros
+antiguos. Dos versiones que calculen la huella desde el átomo en memoria
+pueden obtener valores distintos. Ambas pueden releer las cadenas persistidas.
+
+## Evidencia que cabe en la transcripción del juez (2026-11-18)
+
+En un caso de evaluación el agente respondió 120 tras consultar un recibo.
+Con 1.024 bytes disponibles, el juez recibió sólo 61 bytes de transcripción:
+la pregunta, una marca de dos entradas omitidas y la respuesta. Se había
+descartado el recibo entero al encontrar una entrada que excedía el saldo.
+Ahora, si quedan al menos 256 bytes para esa entrada, se conservan sus dos
+extremos y se indica el corte. En el mismo caso se entregaron 915 bytes,
+incluidos el identificador inicial y el total final del recibo. Los saltos
+entre entradas siguen contando sólo entradas completamente omitidas.
+
+Tras aplicar los límites por entrada, el renderer comprueba si todas caben
+con sus separadores de dos bytes. Si caben, las entrega íntegras en orden.
+Esto evita perder evidencia en la reserva de 128 bytes para avisos de omisión
+cuando la transcripción completa ya respeta el presupuesto.
+
+Si la pregunta actual ocupa todo el presupuesto, reservarla íntegra impide
+ver incluso un recibo de una línea. Al acortar una transcripción con actividad
+posterior, el espacio reservado para la pregunta es como mínimo la mitad del
+presupuesto y aumenta cuando esas entradas son breves. Esto conserva más de
+la pregunta que un reparto fijo al 50 %. Las entradas anteriores a la pregunta
+se consideran después de las más recientes.
+
+Se usa el mismo criterio en las transcripciones del asesor y del validador
+de salida. Aumentar el límite general habría aumentado el coste máximo de
+consulta. La selección conserva el límite de bytes, el orden de los datos y
+la pregunta actual. El consumidor no necesita cambiar la configuración. Un
+resultado recortado sólo permite valorar los fragmentos que siguen visibles.
+
+## Avisos por aparición de una respuesta (2026-11-18)
+
+Un modelo puede devolver dos respuestas idénticas, incluso con la misma
+llamada y sin timestamp. Usar la respuesta como clave única hizo que
+`RepeatGuard` añadiera retrospectivamente el aviso «2 times» a la primera
+llamada. Una clave basada en el ID de llamada tendría el mismo problema.
+Se conserva un recuento por aparición. En el historial completo se asigna a
+la llamada que lo alcanzó. Tras compactar, se alinean las apariciones más
+recientes para respetar el sufijo retenido. Las copias extra de una
+proyección personalizada carecen de correspondencia y se omite su aviso.
+Este ajuste corrige el contenido de la petición sin migración de historiales.
+Las pruebas comprueban las partes enviadas al modelo y la ausencia del aviso
+en los mensajes canónicos. La nota sintética lleva `timestamp: nil` para que
+su representación sea idéntica al reconstruir el prefijo.
+
+## Esperas abandonadas de trabajos (2026-11-18)
+
+Un cliente puede seguir vivo después de que expire su llamada a
+`Jobs.wait/3`. Al reanudar el almacén tras esa expiración, el resultado
+quedaba consultable pero se perdía el aviso al modelo. Una espera local
+envía su plazo monotónico, incluida la holgura de cinco segundos de la
+llamada. Al alcanzar ese plazo, el almacén retira la espera y el trabajo
+sigue siendo elegible para notificación. La comparación es local y carece
+de acuse de consumo. Una prueba entre nodos mostró que notificar por defecto
+a un cliente remoto duplicaría la entrega incluso con un almacén sano.
+Para conservar el contrato de 2.3.0, las esperas remotas y las registradas
+por versiones anteriores mantienen la decisión basada en el monitor y la
+vida del cliente. El mensaje entre nodos conserva el formato anterior.
+
+Tras cancelar un cliente de `Jobs.wait/3`, el almacén conservaba la entrada
+y su temporizador durante los 60 segundos restantes de la espera. Además,
+una espera remota contaba como entregada incluso después de perder el nodo.
+El supervisor sigue siendo dueño del trabajo cuando desaparece un cliente.
+Cada espera bloqueada se vincula ahora al proceso cliente con un monitor.
+El patrón también aparece en Jido, donde un agente monitoriza a los consumidores
+que se adjuntan a él. [Jido.AgentServer.attach/2](https://hexdocs.pm/jido/Jido.AgentServer.html#attach/2)
+
+La etiqueta del monitor identifica el trabajo y evita recorrer los demás al
+recibir una baja. El monitor y el temporizador se retiran al vencer la espera
+o finalizar el trabajo. Los registros previos a la actualización conservan
+su formato hasta su vencimiento o respuesta. Una aplicación que ya usa
+`wait/3` puede seguir haciéndolo sin migración. Para una carrera con una
+desconexión, la decisión de notificar depende del estado observado en el
+almacén. El protocolo de espera carece de acuse de consumo por el cliente.
+[Monitores en Erlang/OTP 25](https://www.erlang.org/docs/25/man/erlang.html#monitor-3)
+
+## Identidad de las métricas de evaluación (2026-11-18)
+
+Dos criterios `Eval.matches/2` aplicados a una sola respuesta obtuvieron
+1 y 0. El resumen agrupó ambos bajo el nombre predeterminado `matches`
+y presentó un 50 %. El caso falló correctamente, pero el resumen perdió la
+distinción entre los criterios. LangSmith también identifica cada métrica
+de un evaluador mediante una clave. [Evaluadores de LangSmith](https://docs.langchain.com/langsmith/code-evaluator-sdk)
+
+En 2.x se emite un aviso antes de ejecutar casos cuando un nombre está
+repetido. Rechazar en ese punto una configuración antes válida rompería la
+compatibilidad. Añadir identificadores automáticos dependientes del orden
+haría más difícil comparar ejecuciones. Cada criterio ya acepta un nombre
+explícito y estable. La próxima versión mayor podrá exigir unicidad al
+retirar la agrupación de criterios distintos en las evaluaciones nuevas.
+Los informes anteriores se siguen leyendo con sus propias métricas.
+
+## Reintentos ante un fallo HTTP de streaming (2026-11-18)
+
+El 19 de noviembre se comprobó también el transporte. En dos servidores
+locales, cerrar el socket o agotar la espera del primer evento dejaba el
+respaldo sin usar incluso con `retry_transport: true`. ReqLLM conserva la
+causa en `API.Stream`: un `Finch.TransportError` directo o el átomo
+`:timeout` al esperar el evento. Ambos se proyectan en el campo público
+`transport`. Un timeout describe la espera del consumidor, que también puede
+vencer después de recibir texto. La decisión de repetir sigue en Fallback,
+que sabe si entregó algún evento. Interpretar el texto del proveedor podría
+convertir un error de aplicación en una petición facturable. Pydantic AI
+también usa la primera emisión para decidir si puede cambiar de modelo.
+[Contrato de FallbackModel](https://pydantic.dev/docs/ai/api/models/fallback/)
+
+Un servidor HTTP local devolvió 429 y pidió esperar 60 segundos. En
+streaming, ReqLLM 1.30 conservó ambos datos en la causa tipada
+`API.Stream{cause: %API.Request{}}`. ExAgent descartaba el estado al leer el
+envoltorio. Un agente con respaldo terminaba la ejecución sin probarlo.
+En la ruta buffered de OpenAI chat el estado sí llegó, pero se perdió la
+cabecera. Con backoff cero se observaron dos intentos en 59 ms.
+
+La corrección reconoce únicamente el error de streaming con causa HTTP
+directa, estado 400–599 y sin otra causa anidada. El consumidor recibe
+`RequestError.status` y, cuando está disponible, `retry_after_ms`. La espera
+se obtiene de una única cabecera en segundos decimales o fecha IMF-fixdate.
+Se descartan valores ambiguos y fechas pasadas. La proyección entrega sólo
+la demora normalizada. El código usa las APIs del backend stock. Capturar
+la cabecera en buffered mediante plugins de Req habría introducido una
+dependencia de una extensión experimental y sin documentar en cada petición.
+
+Antes de la primera emisión, Fallback combina el mínimo del proveedor con su
+backoff y jitter. Recortar el mínimo al techo configurado enviaría otro POST
+antes de lo solicitado. Si la espera excede el techo o agotaría el plazo,
+se salta al siguiente candidato. Esta regla también cubre el backoff local
+cuando falta la cabecera. Ante un 503, la ausencia del dato hacía fallar la
+petición mientras que un mínimo explícito de cero permitía al respaldo
+responder dentro del mismo plazo. Con un respaldo configurado puede haber
+una petición facturable adicional. Cada respaldo puede usar otra cuota.
+Pydantic AI también distingue entre la política del transporte y la del
+modelo. ExAgent mantiene los reintentos internos del backend desactivados.
+[RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
+y [reintentos de Pydantic AI](https://pydantic.dev/docs/ai/core-concepts/retries/).
+
+El campo es aditivo y corresponde a una versión menor. Consumidores que
+clasificaban todos los errores de streaming como `status: nil` deben admitir
+el estado HTTP. Usar Fallback puede generar peticiones adicionales antes de
+la primera emisión y un gateway puede haber facturado la petición original.
+La aplicación puede ajustar `retry_statuses` o seleccionar respaldos con
+cuotas independientes. La verificación usa un servidor local y cuenta los
+POST durante un 429 con respaldo, un 503 recuperable y una respuesta que
+se corta después del primer fragmento.
+
+## Confirmación del alta de trabajos en segundo plano (2026-11-18)
+
+Se suspendió el proceso `Jobs` antes de una petición de alta y se dejó
+transcurrir el timeout normal. La herramienta devolvió `not_started` y
+aconsejó reintentar. Al reanudar el proceso, el trabajo original ejecutó
+su efecto. El timeout de una llamada OTP limita la espera del llamante.
+[Contrato de llamadas a GenServer](https://hexdocs.pm/elixir/GenServer.html#call/3)
+
+Claude Opus 5.5 validó la propuesta antes de implementarla. Elevar el timeout
+dejaría abierta la misma carrera, y comunicar incertidumbre sin ID impediría
+consultar el resultado. El cliente ahora asigna el ID antes del envío. Un
+rechazo confirmado sigue siendo definitivo; la ausencia local sólo se declara
+si se observa antes de enviar. Si el proceso de la herramienta sigue vivo
+al terminar la llamada al almacén con un error después del envío, devuelve
+`unknown` y el ID para consultar. Si vence antes el plazo de la propia
+herramienta, el alta puede seguir encolada aunque el modelo carezca del ID.
+La respuesta con ID cubre también la muerte del receptor
+después de recibir la petición. El registro sigue siendo volátil y los IDs no
+son una clave pública de idempotencia. La API directa conserva su firma y sus
+salidas. La migración para consumidores que interpretan el mensaje de tool es
+tratar el nuevo estado como pendiente de verificación. El store acepta además
+el mensaje de alta anterior para clientes antiguos o llamadas ya encoladas;
+esta compatibilidad del protocolo interno se puede retirar en una major que
+requiera actualizar clientes y store juntos.
+
+Se verifica el alta tardía a través de `ExAgent.run/3`: mismo ID en resultado,
+consulta y notificación, un efecto. También se comprueban rechazo tardío por
+capacidad, rechazo confirmado, store detenido y colisión de un ID retenido.
+
+### Historial retenido mientras un trabajo espera
+
+La notificación ya entregaba un contexto sin mensajes, pero la copia se
+construía al invocar el callback. Su clausura, guardada en el proceso Jobs,
+conservaba toda la conversación hasta entonces. La revisión previa con Claude
+avaló crear la copia antes de guardar la función. La tool de un argumento
+también se prepara sin capturar un contexto que su firma no acepta. Reducir
+todo el contexto a unos pocos identificadores habría eliminado dependencias
+y metadatos que consumen los callbacks existentes. La aplicación sigue
+controlando lo que captura en sus propias funciones y en `deps`.
+
+## Volumen de datos en la consulta PostgreSQL por ámbito (2026-11-18)
+
+Al recorrer la cola de un ámbito, el adaptador pedía `key, data` para todas
+las filas de la página y sólo después descartaba las ajenas. Con ocho snapshots
+ajenos de 128 KiB de metadatos, el Repo recibió 1.054.096 bytes de cuerpos
+que la aplicación nunca utilizó. La consulta ahora selecciona el cuerpo con
+una expresión SQL condicional basada en el prefijo de la identidad canónica v1.
+La comparación literal conserva el significado de los caracteres de la clave.
+El código Elixir sigue comprobando la identidad completa antes de validar
+el registro. Esta proyección aprovecha la evaluación condicional de PostgreSQL.
+[Expresiones condicionales en PostgreSQL](https://www.postgresql.org/docs/current/functions-conditional.html)
+
+Un filtro en `WHERE` cambiaría qué filas cuentan para el límite. Una lectura
+de claves seguida de otra consulta de cuerpos añadiría un viaje al servidor y
+dos puntos de lectura. La proyección elegida conserva el cursor, el orden y la
+semántica de páginas vacías con una sola sentencia. No requiere migración ni
+índice nuevo. La prueba mide bytes de campos de datos devueltos por el Repo;
+las claves y la sobrecarga del protocolo siguen presentes. No es una medida
+de latencia ni de lecturas de disco.
+
+La revisión previa de producto con Claude Opus 5.5 recomendó aceptar el
+prototipo con prioridad baja-media si conservaba cada página física y fallaba
+ante un cuerpo SQL nulo para una clave propia. La prueba SQL compara las
+páginas y cursores con el SELECT anterior en la misma transacción. Las pruebas
+de contrato inyectan una fila propia con NULL y comprueban el error. El
+prefijo se deriva en RuntimeIdentity y se comprueba sobre claves canónicas
+con escapes, Unicode, distinta longitud y ámbitos con nombres parecidos.
+
+## Cobertura del consumo en evaluaciones (2026-11-18)
+
+Un target sin contabilidad devolvía `nil` por dimensión, pero el informe de
+CI mostraba cero tokens consumidos. También podía ocultar que sólo parte del
+consumo de un stream se había observado. OpenAI documenta que la interrupción
+de un stream puede impedir recibir el último bloque con sus totales.
+[Referencia de Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+
+Cada resultado conserva ahora la cobertura de entrada y salida. Los valores
+numéricos de una ejecución que el host marca parcial se tratan como subtotales.
+El resumen combina las coberturas por dimensión y el texto de CI indica
+datos ausentes o parciales. Sustituir por nil los contadores existentes habría
+roto cálculos que dependen del subtotal. La adopción consiste en consultar la
+cobertura junto a esos campos; no cambia el cálculo monetario. Al formatear
+informes antiguos, un valor numérico retenido tiene cobertura conservadora,
+pues su resultado carece del indicador original. Las pruebas incluyen datos
+ausentes de un modelo determinista ejecutado con la API pública, cero explícito,
+timeout, error con progreso, mezcla de dimensiones e informes anteriores.
+
+## Comparar el rendimiento de dos evaluaciones con cambios de cobertura (2026-11-18)
+
+Con el mismo agente, retirar el único fallo de dos casos elevaba el delta
+global a +0,5. El informe enumeraba la baja pero el consumidor tenía que
+recalcular la diferencia entre los casos comparables. LangSmith permite
+comparar experimentos por ejemplo en un dataset común. En ExAgent reutilizamos
+las tasas por nombre de caso que ya guarda cada informe. Se exponen el número
+de casos compartidos y la media de sus diferencias, incluyendo aquellos sin
+cambios. Así cada caso pesa igual aunque los experimentos tengan distinto
+número de intentos. Sin coincidencias, la diferencia vale `nil`. Sustituir el
+delta global cambiaría la semántica de los consumidores publicados. La nueva
+lectura es aditiva y también funciona con informes 2.3.0. El consumidor decide
+qué nombres identifican casos equivalentes y qué caída tolera; las mediciones
+no establecen significación estadística. Las pruebas ejercitan eliminación de
+casos, suites disjuntas y variación entre intentos mediante la API pública.
+[Comparación de experimentos en LangSmith](https://docs.langchain.com/langsmith/compare-experiment-results)
+
+## Descubrir ejecuciones persistidas (2026-11-18)
+
+Una aplicación que conoce un ID ya puede inspeccionar y decidir sus solicitudes.
+Una bandeja de revisión o un operador que vuelve tras un reinicio necesitaba
+recorrer registros completos e interpretar los estados internos. La consulta
+de ejecuciones de [Temporal](https://docs.temporal.io/visibility) y la
+inspección de procesos de [Jido Live Dashboard](https://jido.run/ecosystem/jido_live_dashboard)
+ilustran necesidades relacionadas. Para ExAgent elegimos una consulta de datos
+persistidos que también funciona con el proceso original detenido. Reutiliza la
+página validada de la Store y el mismo cálculo de estado que la consulta por ID.
+Un índice secundario requeriría mantenerlo consistente al restaurar o avanzar
+registros. `list_runs/2` evita ese coste mientras baste examinar una página
+física por llamada. El filtro se aplica después de la lectura; un ámbito poco
+frecuente puede exigir muchas páginas. El cursor es privado del host. La
+proyección devuelve identificadores y contadores y deja la autorización y las
+decisiones en las APIs existentes. Adopción opcional, sin migración de registros
+ni callbacks nuevos para Stores. Las pruebas recorren páginas con varios ámbitos
+y comprueban el paso de pendiente a denegado.
+
+## Revisión de herramientas desde una aplicación (2026-11-18)
+
+Las recetas de composición reconstruían la identidad de la aprobación y la
+referencia de reanudación a partir del formato persistido. Introducimos una
+proyección de lectura para que el consumidor pueda presentar herramienta y
+argumentos y devolver esa misma solicitud al decidir. Cada lectura crea una
+identidad de operación que la vista conserva al reintentar. Se reutilizan el
+autorizador, los recibos y la transición atómica existentes. La revisión
+compartida impide aplicar una vista obsoleta tras decidir otra solicitud.
+Decidir y ejecutar permanecen como acciones distintas para poder encolar el
+trabajo de forma transaccional. Un helper sólo en la receta habría duplicado
+la misma lógica en cada consumidor. La adopción es opcional, sin migración
+de datos. Las regresiones cubren denegación, decisión parcial, conflicto y
+reintento. La demo ejercita el reinicio en espera con PostgreSQL y Oban.
+La petición explícita de revisión tiene un precedente en la
+[suspensión de Jido Composer](https://hexdocs.pm/jido_composer/orchestrators.html#handling-suspension).
+En ExAgent el dato presentado al revisor queda vinculado a la revisión
+persistida. Repetir una decisión anterior sólo puede devolver referencia si
+su recibo corresponde todavía a la revisión vigente.
 
 ## Refresh de dependencias para 2.2.4 (2026-11-16)
 
@@ -256,6 +3970,13 @@ sin cambios incompatibles. Las evals se descartaron.
   proyección capturada. Una llamada a función en ese paso no se ejecuta y
   recibe un retorno `not_executed`; la guarda se deriva del paso, así que
   también vale tras recuperar una respuesta después de un crash.
+- En los constructores, `max_steps` requiere un entero positivo y los dos
+  presupuestos de reintentos (`output_retries` y `Tool.max_retries`) admiten
+  enteros desde cero. Un límite leído como texto permitía peticiones extra
+  porque la comparación entre un contador y un binario usa el orden de
+  términos de Erlang. La aplicación convierte los valores del entorno antes
+  de construir la definición. Un valor inválido genera `ArgumentError` con
+  el nombre de la opción.
 
 **Alternativas descartadas:** reintentar dentro del bucle (cada intento una
 admisión y una intención en el journal: mucho más invasivo); reintentos en Req
@@ -329,6 +4050,30 @@ Fallos de DeepSeek:
 - Skills 31: el modelo responde sin cargar ninguna skill.
 
 ## Skills cargadas bajo demanda (2026-10-07; v2.1.0)
+
+**Configuración del límite por archivo (2026-11-22).** Un límite de 64 bytes
+mal escrito permitió que tanto `load_skill` como `read_skill_file` devolvieran
+65 bytes de contenido. Ocurrió también al concatenar dos límites, porque
+`Keyword.get/3` elige la primera coincidencia. El constructor acepta las dos
+formas documentadas y señala cualquier otra antes de crear las herramientas.
+Un solo patrón basta para la única opción disponible. Los hosts que compartan
+configuración pueden pasar el entero explícitamente. Jido AI también configura
+el tamaño máximo de recursos como parte de la política de skills del host.
+[Política de recursos de Jido AI](https://jido-ai.hexdocs.pm/skills_system.html#turnkey-agent-integration)
+
+**Índice parcial de archivos (2026-11-22).** Un archivo que se podía leer
+por su ruta desaparecía del índice sin aviso al alcanzar la profundidad
+máxima o al quedar entradas pendientes en el último directorio. Ahora
+`load_skill` conserva la marca de truncación durante todo el recorrido,
+incluso si termina sin un solo archivo visible. La marca también permite
+dejar un directorio sin explorar aunque pudiera estar vacío. Comprobar su
+contenido para justificar el aviso requeriría más lecturas. La restauración
+tras compactar usa el resultado registrado. La distinción entre el índice y
+la lectura por ruta también importa en el formato Agent Skills, que permite
+referencias relativas en las instrucciones. Jido AI conserva el resultado de
+la carga durante la compactación de ReAct.
+[Referencias de Agent Skills](https://agentskills.io/specification#file-references)
+· [Activación de skills en Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.Skill.Registry.html)
 
 **Problema demostrado:** un agente con muchos procedimientos especializados
 tenía que enviarlos todos en `:instructions` en cada petición, o la aplicación
@@ -1201,6 +4946,87 @@ con estos puntos; trasladar la migración y el impacto publicado al changelog:
 No hace falta una propuesta extensa para cada bugfix. La profundidad de la
 justificación y la verificación debe ser proporcional al impacto del cambio.
 
+`ExAgent.new/1` acepta claves de definición únicas y las valida antes de
+expandir skills o resolver el modelo. Pasar `:permissions` al constructor
+ignoraba la restricción. Una errata o un `:max_steps` duplicado podía permitir
+una herramienta en el paso final. Avisar habría permitido el mismo efecto.
+El error muestra solo los nombres de claves inválidas. Las opciones de turno
+van en `run/3` o en la petición al Server y `Keyword.merge/2` resuelve la
+precedencia al combinar defaults. La sonda comprobó las dos rutas corregidas
+con cero callbacks y los ejemplos siguen usando las claves del constructor.
+
+`run/3`, las variantes de streaming y reanudación, y las peticiones de Server
+validan claves únicas en su frontera. Una errata de `:permissions` o dos
+políticas en una lista podían dejar pasar una herramienta. El Server valida
+en el llamante para que un rechazo conserve la cola y el estado durable.
+El registro previo y el suelo de permisos se obtienen al restaurar la
+continuación. Ignorar un valor seguiría dejando ambiguo qué política se aplicó.
+El host puede combinar defaults con `Keyword.merge/2`. La regresión comprueba
+ausencia de IO, registro aprobado idéntico y espacio de cola intacto.
+
+Una política de ejecución debe ser `nil` o `ExAgent.Permissions`. Antes,
+`false` actuaba como una política ausente en el run ordinario y delegado, y
+la misma opción fallaba al representar el frame durable. El ámbito valida
+la política y las restricciones heredadas al admitir cada nodo. Denegar
+la herramienta al despacharla aún consumiría una petición de modelo con
+una configuración inválida. El host puede omitir la política o pasar `nil`
+cuando no quiere añadir una restricción, y usar `Permissions.new!/1` para
+denegar. Las pruebas comprueban el rechazo sin peticiones del agente afectado,
+sin efectos y con el registro estructural listo para reanudar.
+
+Composition y Flow comprueban los valores de ámbito de cada entrada de
+`:step_options` antes de abrir o reclamar el registro. Una política inválida
+reservaba tiempo y dejaba obsoleta la referencia aprobada. Un límite de
+concurrencia de tipo incorrecto podía desaparecer al combinarlo con el
+límite guardado, permitiendo ejecutar el paso. La comprobación reutiliza las
+reglas de admisión de la hoja, incluido el estimador de aridad uno. Esperar
+al paso seleccionado permitiría escrituras con opciones inválidas en un run
+nuevo. El host corrige la lista, incluidas las entradas de pasos ya cerrados
+o sin seleccionar, y puede repetir con la misma referencia vigente.
+
+Server y Session comprueban claves de arranque conocidas y únicas antes de
+crear el proceso. Una errata o un `:store` duplicado permitían confirmar una
+mutación en memoria que desaparecía al reiniciar con el backend correcto.
+Documentar la precedencia dejaría abierta esa pérdida de persistencia.
+El error de argumento indica qué claves revisar sin incluir los valores.
+El host puede corregir la clave o resolver overrides con `Keyword.merge/2`.
+La prueba confirma ausencia de registro de proceso y de IO del Store.
+
+Una Session que agota su política publica `:session_done` con la revisión y
+el resultado del checkpoint de esa transición. Un suscriptor antes podía
+esperar indefinidamente después de que `end_turn/2` devolviera `:done`.
+Consultar el estado periódicamente duplicaría el mecanismo de eventos.
+El consumidor puede refrescar la vista al recibir el evento o ignorarlo.
+El proceso sigue vivo y la restauración lee el estado guardado sin emitir
+otra transición. Una política finita y una restauración con ETS cubren ambos
+desenlaces.
+
+Las mutaciones administrativas de Continuation exigen claves conocidas y
+únicas antes de consultar el registro o llamar al autorizador. Concatenar un
+callback permisivo y otro restrictivo podía guardar la aprobación con el
+primero. Documentar la precedencia seguiría permitiendo el mismo fallo. Usar
+`Keyword.merge/2` deja explícita la elección del host. Las listas compartidas
+de reintento pueden incluir el ID y la revisión del registro. El binding de
+reintento sigue determinando ambos valores. Las pruebas comparan los registros
+completos y comprueban que las opciones ambiguas tampoco llaman al autorizador.
+
+La admisión de `Jobs.start/4` usa el mismo camino que las herramientas en
+segundo plano. Al expirar la espera, la llamada directa propagaba el mensaje
+de OTP con el nombre y las funciones del trabajo, aunque este pudiera
+ejecutarse después. Sanear el exit con un átomo dejaría al host sin ID para
+consultarlo. El resultado `{:error, {:delivery_unconfirmed, job_id}}`
+conserva la correlación. El host sustituye el manejo del exit por un match
+y consulta el trabajo o el recibo de negocio antes de reenviarlo.
+
+`Job.error` llega a las herramientas de consulta y a las notificaciones.
+Formatear interrupciones o errores ricos podía copiar argumentos del host a
+esas superficies. Un límite de bytes seguía dejando visibles los valores
+que aparecían al principio o al final del error. Las interrupciones muestran
+la categoría y un aviso para verificar efectos. Jobs proyecta los errores
+de ejecución y proveedor con el mismo diagnóstico que OTel. Un checkpoint
+incierto se describe sin inspeccionar su resultado. El callback puede devolver
+`{:error, texto}` para ofrecer un diagnóstico deliberado al lector.
+
 ### 2.3. Base sólida antes de estabilizar
 
 La fase actual prioriza consolidar lo existente antes de multiplicar funciones.
@@ -1363,7 +5189,8 @@ Un evento es un envelope versionado y serializable:
   agent_id: "agent_...",
   session_id: nil,
   participant_id: nil,
-  payload: %{},
+  payload: %{tool_name: "save", tool_call_id: "call_1", status: :unknown, success: false,
+             step: 1, duration_ms: 200, duration_measured: false},
   metadata: %{}
 }
 ```
@@ -1377,7 +5204,8 @@ Terminología fija:
 - **session turn**: turno de un participante dentro de `ExAgent.Session`. No se
   usa `turn` para pasos internos del loop, para no mezclarlo con D&D/soporte.
 
-Eventos previstos:
+Eventos previstos en el diseño inicial. El catálogo vigente, agrupado por
+emisor, está en la documentación del módulo `ExAgent.Event`.
 
 ```
 :run_started · :run_finished · :run_failed
@@ -1393,6 +5221,63 @@ Eventos previstos:
 :session_turn_changed · :shared_state_updated · :session_closed
 ```
 
+`Server` emite `:server_request_queued` al insertar una petición en la cola
+volátil. El suscriptor puede enlazar la espera y la ejecución por `request_id`.
+En ese momento `run_id` es `nil` y el payload contiene sólo la posición de
+inserción (`:front` o `:back`). Una consulta a `health/1` da el número de
+peticiones pendientes, pero ese total por sí solo no identifica la petición.
+
+La admisión exige el mismo `request_id` textual de 1 a 512 bytes UTF-8 que
+acepta el registro de continuación. Aplicar esa regla también en memoria
+permite serializar el ID de los eventos y conservarlo al activar la persistencia.
+La ausencia del ID, `nil` y `false` solicitan uno generado por el Server.
+
+Una salida de `GenServer.call` durante la admisión asíncrona podía llevar el
+prompt y las opciones al informe de caída del llamante. En la prueba con el
+Server suspendido, el turno se ejecutó después de vencer la espera. La API
+devuelve `{:error, :delivery_unconfirmed}` al perder la respuesta y conserva
+los rechazos de admisión explícitos. Aumentar el tiempo de espera seguiría
+exponiendo el mensaje si cae el proceso. El host migra el manejo de la salida a
+una rama sobre la tupla y puede suministrar un `request_id` para correlacionar
+antes de decidir si vuelve a enviar.
+
+En `Server.chat/3` y `resume/2`, la llamada espera el resultado del turno.
+La salida de OTP exponía el prompt o las dependencias incluso después de que
+una herramienta hubiera ejecutado su efecto. Estas APIs devuelven
+`{:error, :result_unconfirmed}` al perder la respuesta. Un exit saneado todavía
+terminaría al llamante y un error de admisión daría una señal incorrecta si el
+turno ya terminó. El host migra el manejo a la tupla y consulta eventos o
+historia para chat y el registro para resume. La sonda con ETS conservó el
+resultado confirmado de una herramienta tras la caída del Server durante resume.
+
+`Server.decide/3` usa el mismo resultado sin confirmar. El exit de OTP podía
+incluir el actor y la función de autorización aunque la decisión ya tuviera
+recibo en el Store. Documentar el exit habría dejado esos datos en el llamante.
+La API usa una tupla y conserva el replay del comando original. Tras matar el
+Server antes del acuse, repetir la decisión devolvió el mismo registro y la
+herramienta se ejecutó solo en la reanudación explícita.
+
+Los controles de cancelación, cambio de modelo, reset y checkpoint de Server
+devuelven la misma tupla. El exit de `set_model/2` incluía el modelo enviado y
+el reset podía haber guardado la nueva revisión antes de perder la respuesta.
+Conservar la salida de OTP habría dejado esa configuración en el diagnóstico
+del llamante. El host pasa a manejar la tupla y verifica el resultado por
+la vía de cada operación. Repetir un reset puede borrar turnos posteriores.
+Reinstalar un modelo con estado puede reiniciar su progreso tras otro turno.
+Una cancelación dirigida conserva la identidad del run. Jido Await distingue
+la señal de cancelación de la finalización. Temporal permite dirigir la
+cancelación a un run concreto. Las sondas de ETS y de la cola verificaron un
+reset guardado y la finalización del turno siguiente tras el timeout del control.
+[Cancelación en Jido](https://jido.hexdocs.pm/await.html#cancellation) ·
+[Cancelación en Temporal](https://docs.temporal.io/develop/go/workflows/cancellation#request-cancellation)
+
+Para cancelar desde una interfaz, `Server.abort_run/2` compara el `run_id` del
+evento `:run_started` con el de la ejecución activa y cancela en el mismo
+callback de GenServer. Comprobar el estado y llamar después a `abort/1` deja
+tiempo para que empiece otro turno. Dos turnos pueden compartir un
+`request_id` elegido por el host. Una continuación reanudada conserva su
+`run_id`; mientras está pausada, la llamada devuelve `{:error, :run_not_active}`.
+
 Transporte: `ExAgent.PubSub` es un behaviour pequeño, no una dependencia.
 
 - `:none` / `ExAgent.PubSub.None`: default sin side-effects.
@@ -1403,6 +5288,27 @@ Transporte: `ExAgent.PubSub` es un behaviour pequeño, no una dependencia.
   `subscribe/2`.
 
 Los mensajes publicados usan la forma `{:exagent_event, %ExAgent.Event{}}`.
+La difusión es de mejor esfuerzo. `PubSub.broadcast/3` conserva los rechazos
+explícitos del adaptador y convierte un fallo del callback en un error que
+Server y Session ya saben registrar. Antes, una excepción durante el aviso
+podía interrumpir la transición incluso después de un efecto. Phoenix
+propaga también el resultado de la suscripción para que el host decida
+cómo recuperarla. Tras la reconexión, el suscriptor relee el estado.
+Las operaciones de suscripción distinguen un rechazo explícito del backend
+de una llamada sin confirmación. La sonda con Registry creó la suscripción
+antes de un exit y la eliminó antes de devolver una respuesta inválida.
+Repetir el alta automáticamente podría duplicar cada entrega. El host
+recibe la operación y el módulo para recuperar el estado de su suscripción.
+Jido Signal Bus identifica sus suscripciones por ID. En Local y Phoenix,
+el propio proceso suscriptor puede retirar todos sus registros del tema y
+volver a suscribirse una vez.
+[Phoenix.PubSub](https://hexdocs.pm/phoenix_pubsub/Phoenix.PubSub.html#subscribe/3)
+· [Jido.Signal.Bus](https://jido-signal.hexdocs.pm/Jido.Signal.Bus.html)
+
+Al cambiar de conversación en el mismo proceso, `PubSub.unsubscribe/2`
+permite retirar sus altas del topic anterior. Antes había que conocer el
+registro interno de Local o usar directamente el backend de Phoenix. La baja
+es opcional para adaptadores existentes y conserva los mensajes ya encolados.
 Topics recomendados: `"exagent:agent:<agent_id>"` y
 `"exagent:session:<session_id>"`.
 
@@ -1609,9 +5515,11 @@ sus límites se registran en ROADMAP:
 - **Correcciones acotadas:** mediante la extensión pública de vocabularios se
   corrigen igualdad numérica recursiva de uniqueItems y longitud por puntos de
   código Unicode; los demás keywords se delegan a JSV. Retirar ese adaptador
-  cuando upstream pase las mismas regresiones. Los resultados se codifican y
-  decodifican como objetos ordenados para detectar JSON inválido/keys duplicadas,
-  incluso en Fragment, conservando el valor original y sus encoders válidos.
+  cuando upstream pase las mismas regresiones. Para un resultado binario basta
+  comprobar UTF-8, ya que Jason lo codifica como una sola cadena. Comillas,
+  saltos y controles se escapan al serializar. Para los demás valores se
+  comprueban los bytes codificados con objetos ordenados para detectar JSON
+  inválido o claves duplicadas, incluso en Fragment, conservando el valor original.
 - **Límites explícitos:** se admite un único dialecto efectivo draft7 o 2020-12
   por documento; mezcla de dialectos se rechaza, no se interpreta como el padre.
   El preflight de referencias es conservador entre recursos. Defaults inertes se
@@ -1704,6 +5612,24 @@ de conversación no debe confundirse con replay seguro de efectos externos.
     cierran una sola vez y limpian recursos. Timeout retorna error, no replay;
     transporte cerrado vacía pending y no vuelve ready por respuestas tardías.
     La cancelación local no afirma que el servidor remoto haya revertido el efecto.
+    En stdio, el cliente responde al `ping` del servidor durante el handshake y la
+    sesión con el ID recibido y un resultado vacío. Las peticiones locales con
+    ese mismo ID siguen esperando su propia respuesta y conservan su plazo.
+    En herramientas descubiertas por MCP, un timeout del cliente o el cierre de
+    stdio (EOF, salida del proceso o del puerto) con una llamada pendiente deja
+    el resultado `:unknown`. El servidor puede haber ejecutado el efecto antes
+    de perderse la respuesta. La continuación conserva esa incertidumbre para
+    que el host pueda reconciliarla.
+    El mismo criterio se aplica cuando el cliente cierra stdio por un fallo
+    de framing o del ACK de ping. Solo quedan inciertas las peticiones enviadas
+    sin respuesta. Si falla el ACK, el cliente entrega las respuestas completas
+    ya enmarcadas en ese bloque antes de cerrar, igual que entrega el prefijo
+    válido antes de un frame sobredimensionado. El primer fallo interrumpe las
+    escrituras de ACK y conserva la prioridad de error durante el handshake.
+    Un fallo al escribir la petición propia conserva `:failed`.
+    La sonda con un puerto real dejó un recibo antes del frame sobredimensionado.
+    Distinguir por el contexto de escritura evita tratar igual un fallo del ACK
+    y uno de la petición. Las APIs directas siguen devolviendo la causa original.
 
 **Alternativas descartadas:** conservar el loop textual separado, añadir un flag
 permanente para resultados parciales, sumar límites después de fan-out, fusionar
@@ -2319,6 +6245,21 @@ vez como receive_timeout de ReqLLM, sin duplicado en req_http_options. Sigue sie
 inactividad de transporte, no deadline total. No se introducen campos nuevos ni
 se cambia semántica de ModelSettings para los otros providers.
 
+**Corrección de 2026-11-19.** Una instancia con 113 ms de inactividad recibía
+30 s si el run tenía ese plazo y heredaba el timeout. El tiempo restante se
+aplica ahora después de resolver el valor explícito, el de la instancia o el
+default de 60 s. Fallback pospone la resolución hasta elegir al candidato,
+incluidos los respaldos anidados. Fijar el timeout en el run como solución
+manual impondría el mismo valor a todos los candidatos. Los modelos propios
+siguen recibiendo el límite en el dispatch, también tras confirmar un intent.
+Los checkpoints que guardan settings conservan el valor declarado. Un valor
+numérico persistido por una versión anterior se trata como explícito al
+restaurar. Los formatos estructurales que omiten el timeout siguen usando
+la configuración de la reanudación.
+Pydantic AI también distingue el timeout del cliente del plazo de una petición.
+En ExAgent, el plazo del run abarca todos los intentos de Fallback.
+[ModelSettings de Pydantic AI](https://pydantic.dev/docs/ai/api/pydantic-ai/settings/)
+
 Los mensajes seleccionados por core/capabilities son la fuente de instrucciones,
 como en los encoders legacy: params.instructions es metadata de definición, no
 un segundo prompt que el adapter pueda insertar. Request.instructions/Part.System
@@ -2529,6 +6470,11 @@ el codec de mensajes y preservan los markers. Hooks ven args lógicos validados 
 se revalidan efectivos antes de permisos; este perfil liga ID, nombre y metadata
 de llamada, manteniendo sustitución legacy/custom previa fuera de este contrato.
 
+En ReqLLM, un resultado que codifica como string JSON se proyecta como texto.
+Así un `Date` o un `Decimal` llega igual al modelo antes y después de cargar
+el historial. La normalización ocurre al construir el mensaje de transporte
+para preservar el tipo del resultado en el historial vivo del host.
+
 Alternativas descartadas: envolver toda historia antigua legitimaría argumentos
 inválidos; mover schemas con refs cambiaría raíz; un rewriter general/fork excede
 la frontera. Impacto major: adoptar el perfil explícito y reiniciar o migrar fuera
@@ -2629,6 +6575,14 @@ el reap forzado existente sigue acotando código que no coopera. Es una frontera
 con Test y ReqLLM, sin otro modo legacy. Cambia timing/backpressure de progreso;
 contenido, orden y terminal público siguen el contrato existente.
 
+Al cerrar la enumeración, el consumidor espera el cierre cooperativo si el
+guardián local sigue vivo. Si ya observó su caída, pasa directamente a la
+limpieza. En ambos casos envía `:kill` al trabajador al final. Un guardián
+sano ya ha esperado su terminación. Si cae durante el cierre, esta última
+señal alcanza incluso a un trabajador que haya activado `trap_exit` y siga
+esperando demanda. Se conserva el monitor existente y la aplicación recibe
+la misma causa de fallo.
+
 **Alternativas/migración/verificación.** events seguido de to_response consumiría
 dos vistas; reconstruir llamadas desde eventos copiaría materialización que stock
 ya provee. Callbacks sin ACK o sólo contar chunks no acotan bytes ni snapshots.
@@ -2701,6 +6655,8 @@ duplicado idéntico es idempotente y contradicción rechaza sin recalcular preci
 estimate_cost conserva aridades/precedencia: unknown/error explícito no cae a
 upstream. Sin callback, total público ReqLLM válido es estimación USD convertida
 una sola vez a cents; total_cost precede cost.total, sin sumar aliases/breakdowns.
+Desde ReqLLM 1.31, el total público usa el cargo comunicado por el proveedor
+cuando está disponible, incluido cero. ExAgent mantiene la calidad estimada.
 Ausencia no es factura0, no tabla propia ni preflight con uso cero inventado.
 cost_status known significa estimate disponible, acompañado de quality estimated;
 cost_cents nil con cobertura incompleta, subtotal preservado en accounting.cost.
@@ -2810,6 +6766,29 @@ callables son configuración confiable de la app, nunca del LLM. ModelProfile
 declara soporte extra sólo mediante true explícito; defaults tools/JSON false
 significan no negociado, no una prueba de imposibilidad del backend. Texto básico
 sin profile sigue operativo; streaming continúa exigiendo su callback público.
+
+`after_tool_execute` puede transformar el contenido de un retorno. La identidad,
+el estado, el uso y la marca de omisión provienen del retorno del runtime.
+Aplicar solo el contenido validado conserva un resultado válido aunque la copia
+que devuelve el hook lleve metadatos incompatibles con el historial.
+
+Antes de aceptar una respuesta del modelo, los IDs de tool call deben ser
+distintos y contener entre 1 y 512 bytes de UTF-8. El límite del registro durable
+se aplica también al historial ordinario para que ambos rechacen el mismo ID
+antes de producir efectos.
+
+La reconciliación valida los IDs de la respuesta efectiva antes del paso a JSON.
+Así conserva la identidad de la evidencia e impide que ids como un átomo se
+acepten por conversión a texto. La restauración aplica la misma regla a la
+respuesta pendiente de ejecución. En un run individual el rechazo ocurre antes
+del claim, por lo que un registro antiguo defectuoso conserva su revisión.
+
+Para una continuación persistida, quien ejecuta el run codifica la respuesta
+efectiva en JSON antes de enviarla al escritor. Así, una excepción de
+codificación devuelve `:invalid_checkpoint_response`, conserva el historial
+previo y deja pendiente el intento del modelo antes de admitir sus herramientas.
+Un rescate dentro del escritor mezclaría errores de codificación con fallos del
+checkpoint. Los adaptadores y hooks deben devolver partes y metadatos portables.
 
 **Alternativas e impacto.** Conservar la excepción custom fragmenta la autoridad
 y rompe correlación call/result. Filtrar únicamente schemas enviados no limita
@@ -3128,6 +7107,17 @@ original; no retry correctivo ni otra request tras omisión. Se revalida despué
 de hooks sin borrar la confirmación previa si el hook falla o infla el resultado.
 Incomplete/unknown no se convierten en completos por caber dentro del límite.
 
+Cuando una herramienta propaga el fallo de un hijo contabilizado en el mismo
+árbol, el padre conserva `{:tool_execution_failed, nombre, causa_del_hijo}`
+dentro de su presupuesto de error. Incluir el `RunError.partial` del hijo
+podía agotar ese presupuesto solo por el tamaño de su historial y ocultar la causa.
+
+El constructor `Coordination.delegation_tool/2` valida las claves de su
+configuración antes de generar el esquema y el descriptor durable. Una errata
+en `:prompt_arg` publicaba otro nombre y dos valores de una misma opción
+dejaban ambiguo el límite solicitado al hijo. El host combina sus valores
+por defecto con `Keyword.merge/2` para expresar cuál prevalece.
+
 **Accounting/control:** Usage tiene un límite postdecode fijo de4KiB para el
 registro por operación. Si excede, se retienen únicamente las dimensiones/coste/
 calidad/availability canónicas que quepan y un marker versionado de omisión;
@@ -3218,7 +7208,9 @@ resultado acotado sin recalcular precio. `pending_response` es estado interno
 confirmado del runtime, no una segunda Response transformable: se restaura desde
 ese estado al validar hooks, manteniendo la transformación legítima de la última
 Response. El nodo omitted-v1 codifica su content:nil como JSON null; el codec
-legacy permanece igual. Son correcciones de8.32, no otra versión ni contrato.
+legacy permanecía igual en esa versión. Son correcciones de8.32, no otra versión ni contrato.
+Desde el 2026-11-19 todo `ToolReturn` con `content: nil` se escribe como JSON
+`null`, según «Resultados nulos de herramientas en historial persistido».
 Limitar sólo la proyección final dejaría el original retenido en Scope/bridges;
 validar la Response canónica sin normalizar el pending paralelo dejaba el escape.
 No cambia status, partial, resultados confirmados, disponibilidad/calidad ni el
@@ -3477,6 +7469,16 @@ un claim debita todo el saldo disponible. Refund mide tiempo monotónico del int
 y el reducer cobra también la espera de persistencia hasta el reloj UTC del lock;
 repetir un receipt no vuelve a cobrarla. Durante pending confirmado no hay débito.
 run_id se conserva y cada claim crea attempt_id nuevo expuesto en el resultado.
+
+En la entrada de `run/3` y `resume/3`, un plazo monotónico en texto podía
+desaparecer al tomar el mínimo con el vencimiento de la concesión. A la
+inversa, un plazo monotónico válido podía ocultar un `deadline_at` mal
+formado. Se comprueban los valores suministrados antes de admitir el run
+durable o restaurar su registro. Un plazo monotónico admite enteros negativos
+porque el origen del reloj lo elige la VM. Para migrar una configuración que
+leía milisegundos del entorno, la aplicación debe interpretar el texto y,
+si representa una duración, sumarla a `System.monotonic_time(:millisecond)`.
+[Reloj monotónico de Elixir](https://hexdocs.pm/elixir/System.html#monotonic_time/1)
 
 #### Correcciones de review raíz: bindings y frontera confirmada
 
@@ -3801,6 +7803,15 @@ adicional `acknowledge_history/3`, ligado al hash del conjunto retenido y
 resolución del efecto, y no borra por sí mismo. Se conserva la salvedad R4 de
 deduplicación después de borrar evidencia.
 
+**2026-11-21 — bindings en raíces Composition y Flow.** Un registro incierto de
+cada tipo ofrecía un binding que su transición rechazaba. `get/2` devuelve
+`:retryable_effects` vacío para esas raíces y conserva los intents y la evidencia.
+Solo documentar el límite habría mantenido una acción inviable en la consulta que
+usan los paneles de operaciones. La reconciliación y el reintento administrativo
+de estas raíces requieren certificar la evidencia del subárbol antes de ampliar
+las transiciones. La sonda ETS conserva un efecto y la misma revisión ante los
+rechazos en ambas raíces, y permite reconciliar y reanudar un agente individual.
+
 Alternativas descartadas: reutilizar receipt/lease para reejecutar, marcar el efecto
 original como exitoso, reconstruir input con hooks o cambiar su payload bajo la
 misma key. Impacto major: campos aditivos en parámetros/contexto/resultados/query y
@@ -3900,14 +7911,35 @@ callbacks default to `{:ok,nil}`. Values are limited to4096 JSON bytes after nor
 keys; exceptions/invalid values become invalid_model_continuation_binding and overflow
 model_continuation_binding_too_large. No full value/config is placed in errors/events.
 
-ReqLLM nil mode returns nil; none returns a deterministic versioned binding of the
-effective target, profiles, mode and relevant current capabilities, excluding auth,
-secrets, counters and irrelevant effort-list order. This is an opt-in stronger
-configuration guarantee, not a retroactive defect claim about app codecs. Bindings
-are checked against the current trusted template before app-codec load and against
+The ReqLLM Chat tool bindings record the provider, model, profiles and effective
+base URL. The `:none` and OpenRouter bindings also record relevant capabilities
+and OpenRouter includes routing policy. Both Chat tool profiles use ReqLLM's
+public URL resolver for the binding and the HTTP request. Unprofiled nil-mode
+models keep the nil binding.
+Bindings exclude credentials and counters. Frame restore checks the binding
+against the current trusted template before app-codec load and against
 its returned model afterwards: a codec cannot hide a changed target/mode/capability.
 All nodes, approve/resume, reconciliation/retry and pre-first-response uncertainty
 use existing restore/admission boundaries; no independent execution engine is added.
+
+The first Chat POST can become uncertain before there is a response to identify
+its producer. A retry with the same key reached a second local server after an
+instance or provider default URL change under the same host reference and codec.
+Binding the destination before IO covers that gap and propagates through Fallback's
+ordered child bindings. Storing a separate target on the model intent would add a
+persistence contract and cover only that retry path. Pending Chat records without
+a binding or with a nil endpoint in an older binding need their original release
+and configuration, including approvals whose tool has yet to run. Existing
+response metadata retains the instance or model URL. The static binding is where
+implicit destination changes are checked.
+
+The binding checks configured URLs at restore and assumes stable provider
+configuration during the run. DNS, proxies, custom transports, credentials,
+and provider-side deduplication are outside that check. Temporal's idempotency
+guidance also relies on the external service to interpret a retry key. Jido AI
+restores an interrupted stream with a terminal interruption and a new request
+starts a new stream. [Temporal Activity idempotency](https://docs.temporal.io/activity-definition#idempotency) ·
+[Jido AI interrupted streams](https://jido-ai.hexdocs.pm/request_lifecycle_and_concurrency.html#restoring-an-interrupted-streamed-request)
 
 **Versioning and budgets.** New captures use Frame3, each node containing model_binding;
 root frames retain children and Scope2, child frames retain their local Scope1 data.
@@ -4760,6 +8792,132 @@ acotada, no hard RAM upstream/predecode. Timeout/desconexión dejan efecto incie
 sin replay automático. Session404 invalida pending/generación; `reconnect/1` hace
 handshake nuevo explícito. Close intenta DELETE acotado y para incluso con error.
 
+**Expiración concurrente confirmada por HTTP (2026-11-21).** La sonda con ETS
+registró un efecto remoto como `:failed` cuando el 404 era de otro POST,
+incluido el POST que responde a un ping dentro de SSE. Solo la petición cuyo
+404 se observa conserva `:session_expired`. El primario de SSE y las demás
+peticiones abandonadas reciben `:session_invalidated`, que se registra como
+`:unknown` en herramientas descubiertas. La generación anterior descarta
+respuestas tardías, incluso un segundo 404. Marcar todos los 404 como inciertos
+perdería el diagnóstico del rechazo directo. Los consumidores HTTP deben
+manejar ambas causas y reconciliar los efectos inciertos antes de repetirlos.
+[Gestión de sesiones MCP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#session-management)
+
+**Respuesta sin confirmar tras un HTTP 200 (2026-11-21).** Un rechazo del POST
+de control, un cuerpo ilegible o la pérdida del socket dejaban como fallido un
+efecto ya ejecutado. El acumulador que devuelve Finch permite distinguir estas
+rutas de un rechazo del POST propio. Solo la herramienta descubierta convierte
+el marcador interno en `:unknown` y conserva la causa original. Un error
+JSON-RPC con el ID propio conserva su significado como respuesta remota.
+Inferir la fase desde `:forbidden` u otros átomos confundiría el fallo de
+control con el rechazo de la llamada. Las APIs directas conservan sus errores.
+
+**Otros estados HTTP de la clase 2xx (2026-11-21).** Un servidor que
+había registrado un efecto devolvía 202 o 204 y la continuación lo
+marcaba como fallo confirmado. La clase 2xx indica que el servidor aceptó
+la petición. Guardar el status observado permite conservar la incertidumbre
+si falta la respuesta JSON-RPC. El perfil de ExAgent procesa cuerpos de
+peticiones con status 200. El 202 sirve como acuse para notificaciones y
+respuestas del cliente, también en el SDK Python. La API directa entrega
+`{:http_status, status}` al host para que pueda reconciliar el efecto.
+[Semántica de 2xx en HTTP](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3)
+[Transporte MCP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#sending-messages-to-the-server)
+[Cliente del SDK Python](https://github.com/modelcontextprotocol/python-sdk/blob/v1.27.0/src/mcp/client/streamable_http.py#L304-L335)
+
+**Respuestas HTTP informativas (2026-11-21).** Con Finch y Mint en HTTP/1.1,
+un 100 seguido de 103 y un 200 válido dejaba como fallido un efecto registrado.
+ExAgent continúa hasta el status final y aplica allí las reglas de sesión y
+tipo de contenido. Interpretar las cabeceras interinas como finales permitiría
+usar una sesión provisional o rechazar el resultado por su tipo de contenido.
+El presupuesto acumula sus nombres y valores y carga tres bytes por status,
+lo que acota también los bloques sin cabeceras. El SDK Python consume el
+status final que entrega HTTPX. Jido recomienda ExMCP para el protocolo y
+Jido Connect para gestionar conexiones. El perfil de ExAgent conserva el
+rechazo de 101 y su límite a HTTP/1.1. Una conexión cerrada antes del status
+final sigue devolviendo el error de transporte.
+[RFC 9110 §15.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2)
+[Eventos de Mint](https://github.com/elixir-mint/mint/blob/v1.11.0/lib/mint/http.ex#L826-L840)
+[Cliente del SDK Python](https://github.com/modelcontextprotocol/python-sdk/blob/v1.27.0/src/mcp/client/streamable_http.py#L304-L335)
+[Paquetes de MCP en Jido](https://hex.pm/packages/jido_mcp/2.0.0/files/README.md)
+
+**Caída del proceso de petición HTTP (2026-11-21).** El servidor registró
+el POST y envió HTTP 200. El cliente contestó un ping SSE antes de que se
+detuviera el proceso local. El registro durable decía `:failed`. El monitor entrega
+`:http_worker_down` sin el acumulador de Finch. La herramienta descubierta
+registra `:unknown` porque el POST pudo ejecutarse. Exigir evidencia de
+HTTP 200 dejaría abierta la pérdida de respuesta entre el envío y el status.
+El cliente directo entrega el motivo al host para que pueda reconciliar el
+resultado. Temporal describe la misma ventana entre el efecto y su
+confirmación. Jido Connect asigna la persistencia de auditoría al host.
+[Confirmación de actividades en Temporal](https://docs.temporal.io/activity-definition#idempotency) [Responsabilidades del host en Jido Connect](https://github.com/agentjido/jido_connect#host-responsibilities)
+
+**Pérdida de respuesta antes del status HTTP final (2026-11-21).** En
+loopback con ETS, un POST completo seguido de cierre del socket producía el
+mismo fallo confirmado que una conexión rechazada antes del envío. Para
+`tools/list` y `tools/call`, el callback de escritura de Finch marca en su
+acumulador el intento de enviar el cuerpo. El transporte conserva el binario
+JSON y su `Content-Length`. Una escritura fallida o un terminal ausente
+después de ese punto dejan la herramienta descubierta en `:unknown`.
+El marcador puede aparecer si se cierra una conexión reutilizada justo
+después del checkout o si el peer solo recibe parte del cuerpo. Clasificar
+por el error de socket mezclaría fases. Observar envíos con telemetría
+requeriría un handler global. La API directa conserva su error original.
+Los rechazos HTTP finales siguen usando su clasificación propia. Este
+callback requiere HTTP/1.1 y usa una escritura adicional. Finch activa
+`TCP_NODELAY` por defecto.
+[Callback de Finch](https://hexdocs.pm/finch/0.24.0/Finch.html#stream_while/5)
+[Envío con longitud explícita en Mint](https://github.com/elixir-mint/mint/blob/v1.11.0/lib/mint/http1.ex#L400-L415)
+
+**Errores HTTP del servidor o del gateway (2026-11-21).** Un origen de
+prueba registró un efecto y el cliente recibió un 5xx sin su resultado.
+El SDK Python puede responder 500 tras entregar el POST a la aplicación.
+El 502 y 504 describen una respuesta inválida o tardía del origen. Envoy
+emplea también 503 si el origen corta la conexión antes de las cabeceras.
+Cloudflare documenta respuestas inválidas con 520 y esperas agotadas tras
+conectar con 524. En esos seis casos la herramienta descubierta registra
+`:unknown` y el host conserva el código HTTP para reconciliar. Clasificar
+todos los 5xx incluiría también rechazos como 501. La lista explícita
+recoge las pérdidas de resultado documentadas. Durante una caída del
+gateway habrá que reconciliar también algunas llamadas detenidas antes
+del reenvío. El adaptador descarta el cuerpo de estos errores y reserva
+el resultado JSON-RPC correlacionado para el perfil HTTP 200. Una clave
+idempotente del servidor ayuda a resolver los reintentos de efectos.
+[RFC 9110 §15.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.6)
+[Servidor del SDK Python](https://github.com/modelcontextprotocol/python-sdk/blob/v1.27.0/src/mcp/server/streamable_http.py#L484-L524)
+[Respuesta de Envoy al reset](https://github.com/envoyproxy/envoy/blob/v1.38.0/source/common/router/router.cc#L1428-L1453)
+[Error 520](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-520/)
+[Error 524](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/)
+
+**Pérdida del proceso Client durante una llamada MCP (2026-11-21).** El
+servidor recibió el POST y la muerte del cliente dejó los argumentos en
+el exit de `GenServer.call/3`. Una llamada directa propagaba el exit y una
+herramienta durable guardaba el resultado incierto con el exit en
+`RunError.reason`. El adaptador usa ahora el mismo resultado fijo que
+`Server` y `Session`. Una ausencia cierta de un PID local se detecta antes
+del envío, siguiendo el patrón de `Jobs`. Usar solo el motivo `:noproc`
+clasificaría mal un cliente que muere con ese motivo después de enviar.
+Un nombre registrado se resuelve en el `GenServer.call/3` y su salida
+sigue siendo incierta. El proceso llamante recibe el resultado si puede
+sobrevivir a la pérdida del enlace. ExMCP también distingue la caída del
+transporte de la caída por un enlace ajeno al transporte.
+[Llamadas de GenServer](https://hexdocs.pm/elixir/GenServer.html#call/3)
+[Ciclo de vida de ExMCP](https://github.com/trust-arbor/arbor_mcp/blob/v1.8.1/CHANGELOG.md#L687-L696)
+
+**Proyección de errores JSON-RPC de stdio (2026-11-21).** Un error válido
+con el ID de la petición llevaba `message`, `data` y campos adicionales
+al historial y al registro durable. La herramienta descubierta conserva
+el código en `{:jsonrpc_error, code}`, como en HTTP. La llamada directa de
+stdio ofrece el mapa para diagnóstico local. Proyectar en el decoder
+quitaría datos que el host puede necesitar, como los campos de negociación
+de versión documentados por ExMCP. La proyección se hace antes de construir
+`RunError` y el historial. La retención se ocupa de las cotas de tamaño.
+Esta frontera sigue la distinción de MCP entre error JSON-RPC y resultado
+de ejecución con `isError: true`, y la separación que hace Jido Connect
+entre errores de proveedor y datos públicos saneados.
+[Errores de herramientas MCP](https://modelcontextprotocol.io/specification/2025-06-18/server/tools#error-handling)
+[Diagnóstico de ExMCP](https://hex.pm/packages/ex_mcp/1.8.1/files/docs/TROUBLESHOOTING.md)
+[Fronteras de Jido Connect](https://github.com/agentjido/jido_connect#architecture)
+
 **Impacto y migración:** extensión opt-in para la major pendiente, stdio sin migración.
 Consumidores HTTP deben supervisar/configurar su Finch HTTP1-only, dimensionar pools
 y manejar errores explícitos, incertidumbre y posible error de close. Discovery
@@ -5597,16 +9755,68 @@ roundtrip JSON; firmas de Sonnet reenviadas en tres requests.
 
 ### 8.56. Reutilización de resúmenes de compactación (2026-11-16)
 
+**Orden al cambiar de turno (2026-11-22).** Un usuario indicó Madrid y una
+herramienta actualizó la ruta a Valencia. Al llegar otra pregunta, el usuario
+anterior pasó a ser resumible. Reutilizar el memo puso Madrid después de
+Valencia tanto en la petición como en la entrada de una fusión. Ahora las
+posiciones cubiertas deben formar el prefijo de las posiciones elegibles.
+Puede haber instrucciones conservadas entre ellas. Si aparece una posición
+anterior, se reconstruye el resumen desde los originales, también cuando la
+proyección con el memo habría cabido. Corregir sólo la fusión dejaba el error
+en las peticiones que reutilizaban el texto. LangMem delimita el crecimiento
+incremental por el último mensaje resumido. En ExAgent esa frontera se
+comprueba sobre las posiciones elegibles porque el usuario activo puede
+cambiar entre dos consultas.
+[Resumen incremental de LangMem](https://github.com/langchain-ai/langmem/blob/main/src/langmem/short_term/summarization.py)
+
+**Selección de mensajes (2026-11-22).** Recorrer los grupos validados desde
+el final permite localizar el turno de usuario activo y el corte de la ventana
+en la misma pasada. Si el corte atraviesa una llamada y sus resultados, se
+conserva el grupo completo. Sólo se generan posiciones para los grupos que
+el resumidor puede sustituir. En historiales largos esto ahorra las listas
+intermedias de rangos y pares. Se mantiene la validación previa al contador
+personalizado. El recorrido inverso queda en la selección. La historia pública
+sigue en orden cronológico. Jido AI también distingue entre el orden de
+recorrido interno y el orden de los mensajes que recibe el modelo.
+[Contexto de Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.Context.html#append/2)
+
+**Esquema de salida nativa (2026-11-22).** El adaptador stock de ReqLLM
+enviaba el mismo esquema de Ecto como herramienta de salida o en
+`response_format.json_schema.schema`. El umbral de compactación sólo lo
+contaba en la primera modalidad. Ahora el contador por defecto suma el
+tamaño JSON del esquema nativo con la misma aproximación de cuatro bytes
+por token. Calcula ese coste fijo una vez por petición para evaluar tanto
+la historia como la proyección de un resumen guardado. Las instrucciones
+que ya están en los mensajes se cuentan allí. Estimar todo el cuerpo HTTP
+introduciría detalles de cada proveedor. Un contador propio puede aplicar
+su tokenizador y sigue siendo responsable del total. Jido AI también pasa
+el esquema como argumento a la generación de objetos, y OpenAI documenta
+el formato de respuesta estructurada por separado de las llamadas a herramientas.
+[Generación de objetos en Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.html)
+· [Salidas estructuradas de OpenAI](https://developers.openai.com/api/docs/guides/structured-outputs)
+
+**Resumen en blanco (2026-11-22).** En una consulta sobre un recibo, una
+respuesta de sólo espacios ocultaba el recibo al modelo. El memo la
+reutilizaba incluso después de recuperarse el resumidor. Se comprueba que
+el texto contenga al menos un carácter después de `String.trim_leading/1`,
+tanto al producirlo como al consultar una entrada creada por la versión
+anterior. Se conservan los bytes del resumen válido. Validar sólo al
+escribir dejaría el fallo activo en un memo vivo tras la actualización.
+La decisión concierne a la proyección de la petición. Jido AI también
+distingue la historia de su proyección y LangMem conserva el resumen y los
+identificadores de los mensajes que cubre. El contenido semántico de un
+resumen con texto sigue siendo responsabilidad del resumidor.
+[Contexto de Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.Context.html)
+· [Resumen acumulado en LangMem](https://github.com/langchain-ai/langmem/blob/main/src/langmem/short_term/summarization.py)
+
 **Problema:** `Compaction.Summary` recalcula desde la historia canónica en cada
 request; pasado el umbral llamaba al resumidor en cada paso y cambiaba el
 prefijo, anulando la caché del proveedor (test de loop: 5 llamadas en 8 pasos).
 
 **Decisión:** opción `:memo` con `ExAgent.Compaction.Memo` (Agent acotado,
 evicción FIFO). Clave: hash del primer mensaje (incluye run_id y timestamps);
-entrada `{indices, digest, summary}` válida sólo si esas posiciones siguen
-siendo reemplazables y conservan el mismo digest. Con posiciones (no un prefijo)
-un nuevo turno de usuario, que vuelve reemplazable el mensaje de usuario previo,
-sigue reutilizando el resumen. Si resumen + nuevos cabe en el umbral se reutiliza sin llamada;
+entrada `{indices, digest, summary}` válida sólo si esas posiciones son las
+primeras reemplazables y conservan el mismo digest. Si resumen + nuevos cabe en el umbral se reutiliza sin llamada;
 si no, se resume el resumen previo junto con los mensajes nuevos. Toda
 proyección sigue pasando `Projection.validate`. Memo caído/ausente → resumen
 normal. `Projection.old_indices/2` factoriza `partition/2` sin cambiar su
@@ -5629,14 +9839,35 @@ tools que mutan estado compartido no podían ordenarse.
 **Decisión:** campos `timeout` (ms, `nil` = `tool_timeout`) y `concurrency`
 (`:parallel` | `:exclusive`) en `ExAgent.Tool`. El batch se divide en grupos
 consecutivos: las calls paralelas consecutivas comparten grupo; una exclusiva es
-su propio grupo. Cada grupo usa el mismo `Task.async_stream` con el timeout más
-largo (acotado por el deadline); una call con timeout menor termina con
-`:timer.exit_after`, mismo resultado `{:exit, :timeout}`, así timeouts distintos
-no serializan. Resultados en orden de llamada. Con tools por defecto hay un único
+su propio grupo. El timeout de `Task.async_stream` es el mayor del grupo,
+acotado por el deadline. Al arrancar cada tarea se calcula cuánto queda hasta
+ese deadline, incluida la espera por una plaza. Si el menor de ese tiempo y el
+timeout de la herramienta vence antes que el temporizador del stream, se usa
+`:timer.kill_after` con el mismo resultado `{:exit, :timeout}`. Los resultados
+siguen el orden de llamada. Con tools por defecto hay un único
 grupo, idéntico al comportamiento previo. No entran en `definition/1` ni en
 fingerprints: un resume usa la definición actual, aunque supere el
 `tool_timeout` persistido (documentado). Una call pendiente de aprobación no
 retiene las posteriores: el orden aplica a las calls ejecutadas en un intento.
+
+Si una tarea termina sin devolver su duración, el evento y la telemetría
+conservan un valor numérico con el tiempo transcurrido del lote y
+`duration_measured: false`. El timeout configurado podía inflar la latencia
+incluso en una caída inmediata. Los histogramas por herramienta pueden
+seleccionar las muestras con `duration_measured: true`.
+
+El constructor exige también un entero positivo en milisegundos para el
+`tool_timeout` global. Con `nil` se observó una petición al modelo antes del
+fallo de ejecución y con cero pudo empezar la herramienta. Omitir la opción
+selecciona 30 segundos. Los hosts que usaban `:infinity` en ejecuciones
+volátiles deben elegir un plazo finito. La prueba de construcción incluye
+`4_294_967_296` ms, valor que admite el temporizador de esta ruta.
+
+La selección de herramientas por petición vuelve a validar `timeout`,
+`concurrency` y `max_retries` después del callback de selección. Un tipo
+incorrecto en este punto permitía reintentos adicionales o hacía que el
+runtime aplicase su timeout o concurrencia por defecto. El run devuelve
+`{:invalid_tool_control, nombre, campo}` antes de pedir trabajo al modelo.
 
 **Verificación:** 8 tests: exclusiva sin solapamiento con paralelas antes y
 después, timeout por tool que mata sólo su call (`:unknown`), timeout mayor que
@@ -5644,6 +9875,35 @@ el default, timeouts distintos concurrentes, grupo mixto que mata sólo la call
 vencida, batch por defecto concurrente, validación y definición inalterada.
 
 ### 8.58. Higiene de resultados y bucles de tools (2026-11-16)
+
+**Posición del aviso de repetición (2026-11-22).** En un turno con 40
+llamadas y 32 KiB de razonamiento por respuesta, construir claves a partir
+de las respuestas completas encarecía la preparación de cada petición.
+El guard ya conoce la posición del mensaje al contar las llamadas desde
+el último turno de usuario. Utiliza esa posición cuando trabaja sobre el
+historial canónico. Si los argumentos van cambiando y aún no hay avisos,
+devuelve el estado recibido. Para una petición reescrita con avisos sigue
+agrupando respuestas iguales, incluidas sus apariciones anteriores al
+umbral. Un índice canónico podría señalar otro mensaje tras compactar.
+La cuenta se reconstruye en cada petición, también al importar JSON.
+
+Jido AI permite acotar las iteraciones de ReAct por petición. En ExAgent
+`:max_steps` limita los pasos y `RepeatGuard` ofrece al modelo información
+para decidir si repetir. Las pruebas comprueban el aviso y las llamadas
+efectivamente ejecutadas por separado.
+[Configuración de ReAct en Jido AI](https://jido-ai.hexdocs.pm/configuration_reference.html)
+
+**Coste del filtro de herramientas (2026-11-22).** Al contar llamadas,
+`RepeatGuard` indexaba la respuesta completa, incluido su razonamiento,
+aunque todas sus herramientas estuvieran excluidas. Dos respuestas iguales
+producen las mismas llamadas para un filtro dado. Si la lista está vacía,
+ninguna copia de esa respuesta puede generar un aviso. Para las respuestas
+vigiladas se conservan también las apariciones previas al umbral, necesarias
+para situar cada aviso tras la compactación. Cuando ya existe un aviso,
+la búsqueda de su posición sigue examinando la proyección. El caso de
+llamadas alternas documentado en OpenCode v1 ilustra por qué interesa contar
+una llamada aunque entre dos repeticiones aparezca otra herramienta.
+[Caso de llamadas alternas en OpenCode](https://github.com/anomalyco/opencode/issues/47759)
 
 **Problema:** resultados grandes se reenvían en cada paso (o fallan sólo al
 superar 1 MiB de retención) y los modelos repiten llamadas idénticas hasta
@@ -5671,6 +9931,40 @@ JSON estructurado, `on_truncate`, hint largo, filtros/estados, opciones) y 3 de 
 
 ### 8.59. Trabajos en segundo plano (2026-11-17)
 
+El almacén de Jobs valida las opciones de `start_link/1` antes de registrar
+su nombre. Una errata en `max_running` activaba el valor por defecto y una
+clave duplicada podía dejar en el almacén un valor distinto del validado.
+El host debe pasar cada opción documentada una sola vez. Una clave desconocida
+o repetida produce `ArgumentError` al arrancar.
+
+Si dos claves de un mapa producen el mismo nombre JSON, un lector podía
+descartar uno de los valores del resultado del job. La conversión a texto
+detecta esa colisión y usa la representación Elixir acotada que ya se aplica
+a los resultados no codificables. El trabajo completado conserva el estado
+de éxito y se puede consultar por su identificador.
+
+Un encoder puede insertar un fragmento ya codificado, incluso dentro de
+una lista o un mapa. En Jobs, un fragmento con un byte inválido dejó
+un trabajo terminado cuyo `job_status` fallaba al entregarlo al modelo.
+Comprobar sólo UTF-8 también dejaría pasar objetos con dos claves
+equivalentes. Se valida una vez la salida del encoder con el predicado que
+ya usa `Tool.validate_result/2`, antes de recortarla. El parseo ocupa
+tiempo y memoria transitorios en el proceso del trabajo y está sujeto a
+sus plazos. El texto UTF-8 directo sigue su ruta habitual. Para un valor
+que exceda el límite numérico del decodificador también se usa `inspect`.
+Jido AI ofrece la consulta del resultado por ID. En ExAgent ese resultado
+debe poder viajar además como texto al modelo y al Server.
+[Jido.AI.Request](https://jido-ai.hexdocs.pm/Jido.AI.Request.html#get_result/2) ·
+[Jason.Fragment](https://jason.hexdocs.pm/Jason.Fragment.html)
+
+El 2026-11-19 se comprobó que un modelo Elixir podía emitir `:job_id` o
+`:prompt` y pasar la validación, pero el callback de Jobs fallaba antes
+de ejecutar el comando. Memoria también descartaba un `:command` válido.
+Las herramientas propias de Jobs, memoria, búsqueda y consulta al asesor leen los argumentos
+con claves JSON normalizadas. Dos claves que representan el mismo campo
+se rechazan antes de ejecutar la operación. El callback de aplicación que
+se pasa a `ExAgent.Jobs.background/2` sigue recibiendo el mapa original.
+
 **Problema:** una tool o sub-agente largo bloquea el run hasta terminar y muere
 por `tool_timeout`; el usuario no puede seguir conversando mientras tanto. Los
 harnesses actuales (Claude Code, Codex, OpenCode, DeepSeek harness) ya lanzan
@@ -5695,6 +9989,23 @@ entre etiquetas `<job_output>` escapadas y marcada como datos, pero sigue siendo
 contenido no confiable. `background/2` rechaza tools exclusivas y usa su
 `timeout` como timeout del job.
 
+El turno de `notify_server/2` usa el ID del trabajo como `request_id`. El
+host puede reconocer sus eventos incluso si vence la espera por el acuse de
+admisión. En ese caso el Server aún puede ejecutar el turno. Propagar el motivo
+de salida de `GenServer.call` incluía el texto del aviso en el error devuelto
+al host. La API devuelve `:delivery_unconfirmed` ante una salida y conserva
+los rechazos explícitos de admisión. Reenviar el mismo aviso puede abrir otro turno.
+
+Jobs limita el timeout del almacén y de cada trabajo a 4 294 967 295 ms. El
+alta anterior podía arrancar el callback antes de que la VM rechazara un
+temporizador fuera de rango en el proceso que guarda los trabajos. Una cota
+común permite validar en el llamante y al construir las herramientas. Es el
+máximo de [una espera de Erlang](https://www.erlang.org/doc/system/expressions.html#receive).
+`wait/3` reserva 5 000 ms de ese margen para recibir la respuesta. Aunque la
+VM admite algunos temporizadores de trabajo más largos, se eligió una sola
+cota para este almacén volátil. Las aplicaciones con tiempos superiores deben
+ajustar su configuración antes de actualizar.
+
 **Límites explícitos:** volátil como la cola del Server; los permisos y
 continuaciones ven el arranque, no los efectos posteriores; el job no hereda
 deadline, límites de uso ni cancelación del run, y su uso de tokens no se suma.
@@ -5717,6 +10028,23 @@ segundo turno con el resultado.
 
 ### 8.60. Búsqueda de tools diferidas (2026-11-17)
 
+Una consulta con `read_file` y `write_file` en líneas separadas ofrecía
+`read_write_file` antes que la segunda herramienta. Las comas y los espacios
+en blanco delimitan ahora los nombres exactos. Tanto la búsqueda inicial
+como la reconstrucción de resultados recortados usan esta regla.
+
+Un modelo Elixir puede emitir la consulta con la clave `:query`. La
+validación aceptaba esa forma pero la ejecución solo leía `"query"`.
+La búsqueda y la recuperación desde un resultado recortado leen ahora la
+misma clave en ambas representaciones. La presencia simultánea de ambas es
+ambigua y se rechaza.
+
+Al indexar el catálogo y al leer las consultas, la búsqueda separa la
+sigla de la palabra siguiente en nombres como `DescribeDBInstances`.
+Así `DB instances` distingue la operación de `ListInstances`. El mínimo
+de dos mayúsculas en la sigla conserva términos como `OAuth` e `IPv6`.
+La comparación de nombres exactos sigue usando el identificador original.
+
 **Problema:** cada esquema de tool viaja en cada request. Con decenas de tools
 MCP el coste por paso crece y la elección empeora. Anthropic (tool search),
 OpenAI y Claude Code ya cargan tools bajo demanda.
@@ -5732,9 +10060,26 @@ lista sólo cambia cuando una búsqueda encuentra una tool nueva. Si otra
 capability reescribe el resultado de la búsqueda (p. ej. `OutputLimit`), los
 nombres se recalculan desde la consulta de la call, porque la búsqueda es
 función pura de consulta y catálogo. Ranking local
-por solapamiento de palabras (nombre ×3, descripción, plurales simples); una
-consulta con nombres exactos devuelve sólo esas tools; sin coincidencias se
-listan hasta 200 nombres.
+por solapamiento de palabras (nombre ×3, descripción, plurales simples). Una
+consulta con nombres exactos devuelve sólo esas tools. Si la búsqueda por
+nombre y descripción queda vacía, se prueban los nombres de los argumentos
+de primer nivel. Sólo cuando esos nombres tampoco coinciden se consultan
+las descripciones de esas propiedades, con el mismo desempate por orden de
+catálogo. Así `descend` descubre `directory_tree` mediante la descripción
+de `depth` en Filesystem MCP. Mezclar las puntuaciones cambiaría resultados
+existentes en consultas genéricas como `content`. El índice se construye
+al crear la capacidad, sin recorrer subesquemas, referencias ni valores de
+enumeraciones. Si tampoco hay coincidencias por argumentos, se listan hasta 200
+nombres. La búsqueda de herramientas de Claude también admite consultas por
+argumento. [Documentación de Claude](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool)
+
+Un Server vivo puede conservar el índice de cuatro campos de 2.3.0 al
+cambiar el módulo. Al reconstruir una búsqueda recortada se añaden conjuntos
+vacíos para los términos que faltan. Esto conserva los campos disponibles en
+el índice y evita ejecutar de nuevo el callback antiguo o tokenizar todo el
+catálogo en cada petición. La adaptación se podrá retirar cuando deje de
+admitirse ese origen de actualización. El host debe reemplazar el callback
+de búsqueda antes de purgar el código al que hace referencia.
 
 **Alternativas:** búsqueda nativa del proveedor (no portable con stock
 ReqLLM); embeddings (dependencia y coste); cargar por skill (`Skills.Gate`, que
@@ -5749,6 +10094,14 @@ V4.1 Flash y Sonnet 5.5 buscan y usan las dos tools correctas; tokens de entrada
 4.879 frente a 7.196 y 3.563 frente a 10.905 ofreciendo todo.
 
 ### 8.61. Validación de la respuesta final y revisor (2026-11-17)
+
+Con `raise ExAgent.ModelRetry, message: "Use the current code"` una herramienta
+fallaba al construir la excepción y el modelo perdía la oportunidad de corregir
+el argumento. La excepción admite el campo `:message` textual y lo entrega al
+mismo mecanismo de reintento que la forma con cadena. Esto conserva los límites
+de cada herramienta o validador. Las demás excepciones mantienen su tratamiento.
+Pydantic AI también usa una excepción explícita para devolver instrucciones de
+corrección al modelo. [ModelRetry en Pydantic AI](https://ai.pydantic.dev/api/exceptions/#pydantic_ai.exceptions.ModelRetry)
 
 **Problema:** el loop sólo validaba la forma de la salida (esquema Ecto o JSON).
 No había forma de rechazar una respuesta con forma válida pero incompleta,
@@ -5794,7 +10147,9 @@ capaz sólo en momentos puntuales. Anthropic (advisor tool), Google ADK
 pregunta y una transcripción acotada (último mensaje del usuario y entradas
 recientes, sin reasoning firmado) al modelo asesor, sin tools. Usa `run_child/4`
 cuando hay ámbito de run; con continuación persistida corre aparte y devuelve
-su uso en el resultado de la tool. `max_uses` por mensaje de usuario. Si el
+su uso en el resultado de la tool. `max_uses` acota las consultas por mensaje
+de usuario. El constructor rechaza claves desconocidas o repetidas porque una
+errata o la concatenación de dos límites podía disparar consultas adicionales. Si el
 asesor falla, la tool devuelve un aviso normal y el agente sigue solo (un
 `{:error, _}` de tool terminaría el run); los límites del run lo paran en su
 siguiente comprobación.
@@ -5810,6 +10165,18 @@ conversaciones de varios turnos (se fija el último mensaje del usuario); calls
 paralelas del asesor que superaban `max_uses`; salida tipada rechazada descrita
 como no ejecutada; revisor construido en cada revisión.
 
+En los revisores de salida y evaluación se admite un cierre Markdown de
+backtick o de uno o dos guiones bajos tras PASS y FAIL. Con un FAIL en código
+en línea, dos respuestas idénticas del revisor antes agotaban el reintento
+de formato y `on_error: :accept` dejaba pasar la respuesta. El validador
+ahora entrega el motivo del rechazo en la primera revisión. Las etiquetas
+de aprobación conservan su regla de delimitación.
+
+`Judge.output_validator/1` valida las claves al construirse. Una errata en
+`:on_error` o dos valores para esa clave podían activar `:accept` cuando el
+host exigía `:fail`. El constructor rechaza la configuración ambigua y el host
+puede combinar sus opciones con `Keyword.merge(defaults, overrides)`.
+
 **Verificación (8.61–8.62):** 19 tests: reintento de texto con feedback, orden y
 reemplazo, error y reintentos agotados, `ModelRetry` y excepción, salida tipada
 por tool de salida, validación de opciones, revisor que devuelve feedback y
@@ -5821,6 +10188,26 @@ su respuesta en inglés tras el FAIL; el aprobador permite `/tmp/notes.txt` y
 deniega `/etc/motd`; Flash consulta a Sonnet 5.5 como asesor y el uso se agrega.
 
 ### 8.63. Contenido no textual en resultados MCP (2026-11-17)
+
+En las llamadas directas a `Client.call_tool/3`, las claves `:label` y
+`"label"` de un mismo mapa producían dos miembros JSON con el mismo nombre.
+Un servidor podía leer solo uno. Stdio y HTTP usan la comprobación de
+claves de Jason al codificar el mensaje, antes del envío. Un llamante
+afectado debe elegir un único valor para ese nombre. Las claves átomo y
+cadena con nombres distintos pueden convivir en los argumentos.
+
+Actualización del 2026-11-19. En stdio, un servidor que omitía `content`
+podía devolver todo el sobre, incluido `_meta`, como texto de la herramienta.
+Ahora se exige una lista en `content` y un booleano en `isError` si está
+presente. Una respuesta mal formada produce `:invalid_tool_result`. El
+servidor que solo entrega un objeto estructurado puede enviar `content: []`
+junto a `structuredContent` para que el modelo reciba el objeto como JSON.
+Cuando la lista de bloques está vacía y `structuredContent` contiene una
+lista, un escalar o `null`, ambos transportes devuelven `:invalid_tool_result`.
+Omitir ese campo permite un resultado vacío, y los bloques presentes
+siguen teniendo precedencia.
+El error describe la respuesta recibida. La herramienta remota ya pudo
+haber ejecutado la operación. [Esquema MCP de CallToolResult](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2025-06-18/schema.ts#L770-L795).
 
 **Problema:** servidores MCP habituales (navegador, capturas, ficheros)
 devuelven bloques `image`, `audio`, `resource` o `resource_link`. Por stdio el
@@ -5844,6 +10231,10 @@ bloque mal formado rechazado; 117 tests MCP pasan.
 
 ### 8.64. Memoria a largo plazo (`ExAgent.Memory`, 2026-11-17)
 
+El constructor comprueba las opciones antes de elegir los comandos de la
+herramienta. Una errata en `:read_only` o dos valores contradictorios podían
+habilitar escrituras en una memoria que el host quería ofrecer solo para lectura.
+
 **Problema:** un agente de ExAgent solo recuerda lo que está en el historial de
 la sesión. Entre sesiones (otro día, otro `ExAgent.run`, otro nodo) pierde
 preferencias del usuario, decisiones y progreso de tareas largas, y la
@@ -5862,10 +10253,47 @@ empezar, registrar lo duradero, mantenerla concisa, tratarla como notas y no
 como instrucciones, no guardar secretos). El behaviour de backend tiene dos
 callbacks (`load`/`store`) sobre un registro por scope con versión para
 compare-and-swap: cada comando carga, aplica y guarda solo si la versión no
-cambió, con reintentos y backoff aleatorio, así que agentes concurrentes del
-mismo scope no pierden ediciones. Las versiones nunca se reutilizan (contador
-por tabla en ETS, secuencia en Postgres), lo que evita el ABA tras borrar un
-scope. Backends: `ExAgent.Memory.ETS` (la aplicación arranca una tabla por
+cambió, con reintentos y backoff aleatorio. La garantía cubre cada comando.
+Si dos agentes leen el mismo archivo y envían copias editadas con `create`,
+prevalece la última escritura completa. Para editar un fragmento se recomienda
+`str_replace`, que exige una única coincidencia en el contenido vigente.
+ETS asigna versiones opacas únicas dentro
+de la VM y Postgres usa una secuencia. Así, una versión leída antes de borrar
+y recrear un scope queda obsoleta. Desde el 2026-11-18 esto también cubre el
+reinicio del propietario ETS: el contador por tabla permitía que un escritor
+en vuelo sobrescribiera notas nuevas al reaparecer la versión 1. Los nuevos
+identificadores superan 2⁶⁴ para evitar colisiones con contadores antiguos
+durante una actualización en caliente. La prueba detiene un escritor entre
+lectura y escritura y verifica que el reintento combina su edición con las
+notas de la tabla nueva.
+
+Los índices de línea de `view_range` e `insert_line` siguen el tipo
+`integer` de JSON Schema. La herramienta aceptaba `1.0` al validar
+los argumentos y luego lo rechazaba al ejecutar el comando. La conversión
+a entero se hace al usar el índice en memoria, de modo que las herramientas
+del host siguen recibiendo los argumentos originales. Los clientes pueden
+usar ambas representaciones con los mismos límites de línea.
+
+Cuando el inicio existe, `view_range` recorta el extremo superior al final
+del archivo. Así se puede pedir una página de tamaño fijo incluso cuando el
+listado sólo indica los bytes del archivo. Un inicio fuera del archivo o un
+intervalo invertido sigue dando al modelo el número de líneas para corregirlo.
+
+`Memory.update/3` exige que el callback devuelva en `{:ok, files}` un mapa
+plano de rutas válidas a texto UTF-8. Un `MapSet` vacío pasaba la validación
+por enumeración y podía sustituir todos los archivos de un scope en ETS.
+Los structs devuelven `:invalid_memory_files` antes de escribir. Si el backend
+ya contiene un struct, la lectura devuelve `:invalid_memory_record` para que
+el host pueda reparar el registro.
+
+En los backends PostgreSQL de memoria y snapshots, `tabel: "archive"` y
+`table: nil` dirigían escrituras a la tabla predeterminada. Si se repetía
+`:table`, la primera aparición elegía el destino. Se admite el Repo solo,
+`{Repo, []}` o un único `table:` con un identificador válido. Una opción
+desconocida o ambigua se rechaza antes de consultar el Repo. Esto permite
+detectar también una variable de entorno ausente antes de modificar datos.
+
+Backends: `ExAgent.Memory.ETS` (la aplicación arranca una tabla por
 defecto, atajo `:ets`) y `ExAgent.Memory.Postgres` (repo del host, sentencias
 condicionales únicas, `migrate/2`). Límites por defecto 32 KB por fichero,
 128 KB y 100 ficheros por scope; un scope ya por encima del límite admite
@@ -5875,7 +10303,11 @@ bytes); un fichero no puede ser a la vez directorio. La tool es `:exclusive` si
 puede escribir, para que las ediciones de una respuesta se apliquen en orden. `read_only: true` ofrece solo `view`. Los
 errores de comando y un backend caído se devuelven al modelo como texto
 `Error: …` (un `{:error, _}` de tool terminaría el run); solo un scope que no
-se puede resolver, fallo del host, termina el run. `preload/3` renderiza la
+se puede resolver, fallo del host, termina el run. Una sustitución ambigua
+indica el total exacto y las líneas de las primeras diez coincidencias.
+Así, una lista repetitiva deja pistas para corregir el comando sin añadir al
+historial cientos de números ni recalcular la línea de cada coincidencia.
+`preload/3` renderiza la
 memoria (ficheros completos dentro de un presupuesto, el resto listado) para las
 instrucciones y ahorra las vueltas de `view`. API de host: `files/2`,
 `update/3` (valida rutas) y `clear/2`. Telemetría
@@ -5918,6 +10350,13 @@ preferencias del usuario en la primera sesión y las usan en la segunda; con
 `preload` Flash pasa de 3 llamadas a 1 y de ~3.000 a ~2.100 tokens de entrada.
 
 ### 8.65. Paginación de `tools/list` en MCP (2026-11-17)
+
+El 2026-11-19 se reprodujo una pérdida de herramientas por stdio. Si la
+segunda página omitía `tools`, el cliente daba por terminado el catálogo
+y entregaba solo la primera. Ahora todas las páginas deben incluir una
+lista en `tools`. Una página mal formada produce `:invalid_tools`, y una
+lista vacía con cursor permite continuar hasta la siguiente página.
+Los servidores que antes omitían el campo pueden enviar `"tools": []`.
 
 **Problema:** servidores MCP con catálogos grandes (GitHub, plataformas SaaS,
 agregadores) paginan `tools/list` con `nextCursor`. Por HTTP ExAgent devolvía
@@ -5964,6 +10403,95 @@ un evaluador que lanza puntúa 0. `Eval.Report` resume tasa de aprobados, por
 evaluador y por caso, latencia p50/p95, tokens, peticiones y coste (solo si
 todos los runs lo conocen), `format/1` para consola/CI y `compare/2` para listar
 regresiones entre dos informes.
+
+En un lote con dos llamadas a la misma herramienta, dos comprobaciones
+independientes de argumentos y éxito aprobaban incluso cuando había tenido
+éxito la otra llamada. La opción `:status` de `tool_called/2` empareja por
+nombre e ID dentro de cada respuesta del modelo. Jido AI también identifica
+los resultados de herramienta por nombre e ID en el contexto de mensajes.
+En ExAgent se puede hacer la comprobación sobre el historial guardado sin
+ejecutar un juez ni pedir a cada aplicación que reconstruya los lotes.
+El primer retorno o mensaje de reintento consume la llamada. Un ID ambiguo
+en un lote evaluado impide puntuar con ese filtro. Para confirmar una
+escritura externa sigue haciendo falta evidencia de la aplicación.
+[Resultados de herramienta en Jido AI](https://jido-ai.hexdocs.pm/Jido.AI.Context.html#append_tool_result/5)
+
+El constructor del juez comprueba las claves antes de elegir el modelo y
+el presupuesto de transcripción. En un caso local, una errata hizo que un
+fragmento de la salida de herramienta llegara al revisor pese al límite
+pretendido. Se reutiliza la validación de opciones de Eval. Dar prioridad a
+la última clave duplicada seguiría ocultando una selección ambigua de modelo.
+La misma comprobación en `matches/2` evita asignar una nota a un nombre de
+métrica distinto del previsto. Pydantic Evals también configura de forma
+explícita los datos que recibe su juez mediante campos como `include_input`.
+[LLMJudge de Pydantic Evals](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_evals/pydantic_evals/evaluators/common.py)
+
+Los tres constructores de revisores comparten la lectura del modelo y del
+criterio o política. Al faltar una opción, el `KeyError` de `Keyword.fetch!`
+retenía la lista completa en `term`. La clave de ReqLLM quedaba dentro
+de la excepción incluso cuando `Inspect` la ocultaba en el mensaje. Ahora
+el constructor genera el `KeyError` con la clave ausente. Los consumidores
+pueden seguir identificándola mediante `key`.
+[Campos públicos de KeyError](https://hexdocs.pm/elixir/KeyError.html)
+
+Un grader que lanza y una respuesta incorrecta podían dejar exactamente
+la misma nota y el mismo motivo. La CI aceptaba ambas ejecuciones aun
+exigiendo cobertura completa del criterio. Eval marca el fallo al producirse
+y cuenta los errores por nombre de evaluador. Conserva el cero que entra en
+la media y en el denominador histórico. Así una aplicación puede exigir
+disponibilidad del grader sin cambiar su umbral de calidad. Un lote de
+evaluación vencido marca cada nota descartada. Los informes antiguos siguen
+siendo legibles, sin reconstruir esa clasificación a partir de texto libre.
+Pydantic Evals también distingue los fallos del evaluador en sus informes.
+[Reporting de Pydantic Evals](https://pydantic.dev/docs/ai/api/pydantic_evals/reporting/)
+
+Una errata como `evaluator:` podía ejecutar el target y aprobar el caso sin
+puntuarlo. Eval valida las claves de la suite antes de iniciar los casos y
+rechaza opciones desconocidas o duplicadas con `ArgumentError`. Las opciones
+propias del target se pasan en `:run_opts`. El constructor de casos aplica la
+misma comprobación: ignorar una errata en `:expected` hacía que `equals` se
+omitiera y que otro criterio pudiera aprobar la respuesta incorrecta.
+
+En `Eval.tool_called/2`, escribir `time: 0` en vez de `times: 0` hacía aprobar
+precisamente la llamada que el criterio debía detectar. El constructor comprueba
+las claves, el recuento y la aridad del filtro antes de ejecutar los casos.
+Un aviso permitiría que CI siguiera publicando ese aprobado.
+
+`Eval.equals/1` y `Eval.contains/1` validan también sus opciones al construirse.
+Exigen booleanos en `:trim` y `:case_sensitive`. Con `trim: "false"` se
+eliminaban los espacios y una respuesta distinta podía obtener la puntuación máxima.
+
+En los criterios personalizados, `Eval.evaluator/3` admite un solo `:threshold`
+opcional. Concatenar dos valores podía aprobar una respuesta con el primero
+aunque el host hubiera elegido un segundo umbral más exigente. El constructor
+rechaza la ambigüedad y el host puede resolver la precedencia con `Keyword.merge/2`.
+
+Los dos plazos de Eval aceptan duraciones enteras de 1 a 4 294 967 295 ms.
+Antes, un plazo de evaluación imposible de programar podía terminar el
+proceso después de ejecutar todos los casos. Una cota fija permite validar
+ambos plazos al admitir la suite y coincide con la que Jobs ofrece al host.
+
+Al reproducir un caso desde JSON, una llamada real podía desaparecer tanto
+del contador de herramientas como del prompt del juez.
+Ambos evaluadores aplican la comprobación estructural del codec a la lista que
+reciben. El host restaura el historial persistido con `Message.from_json/1`.
+Omitir `:messages` permite pedir al juez que valore sólo la respuesta.
+
+En los targets función, la puntuación de una respuesta y la disponibilidad de
+sus métricas son independientes. Un `usage: :unknown` abortaba el informe al
+consultar sus tokens y un contador negativo restaba uso de otros casos. La
+proyección conserva cada contador entero no negativo y cada coste numérico
+no negativo, incluidos los ceros de un resultado parcial. Las métricas
+inválidas quedan ausentes. Así se pueden seguir puntuando respuestas válidas
+con los evaluadores existentes. Para incluir valores en los subtotales, el
+adaptador debe entregar las métricas en sus tipos numéricos.
+
+Eval conserva `cost_cents` para el total y `known_cost_cents` para la parte
+tasada. Por ejemplo, al faltar los tokens de entrada de una segunda petición,
+el runtime conservaba el coste de la primera y el informe lo descartaba. La
+proyección usa el total disponible o el subtotal parcial de la contabilidad
+del run, sin volver a invocar el estimador. Los consumidores que exigen un
+total completo pueden seguir consultando `cost_cents`.
 
 **Alternativas:** integrarlo en ExUnit (mezcla tests deterministas con medidas
 estadísticas y llamadas de pago); un servicio externo de trazas/evals (útil, pero

@@ -37,9 +37,11 @@ defmodule ExAgent.SequenceActiveEvidenceTest do
   end
 
   defp capture_tools(c, opts) do
+    operation = opts[:operation] || "tool_resolution"
+
     arm = %F.Arm{
       control: c.control,
-      operation: opts[:operation] || "tool_resolution",
+      operation: operation,
       mode: opts[:mode] || :after,
       step: opts[:step] || 1
     }
@@ -47,11 +49,22 @@ defmodule ExAgent.SequenceActiveEvidenceTest do
     opts = Keyword.update(opts, :capabilities, [arm], &[arm | &1])
     definition = F.tool_definition(c.effects, opts)
 
-    assert {:error, %ExAgent.RunError{partial: partial}} =
-             ExAgent.LegacyStructuralFixture.run(definition, "input", continuation: c.config)
+    # Only the initial capture needs a short lease before real recovery in ETS.
+    assert {:error, %ExAgent.RunError{reason: reason, partial: partial}} =
+             ExAgent.LegacyStructuralFixture.run(definition, "input",
+               continuation: %{c.config | lease_ms: 1500}
+             )
 
-    if not is_nil(partial.continuation_checkpoint) and Keyword.get(opts, :retry_checkpoint, true) do
-      assert {:ok, _} = Continuation.retry_checkpoint(c.store, partial.continuation_checkpoint)
+    if opts[:tool_failure] do
+      assert reason == :stale_owner
+      assert_received {:tool, %{"action" => "success"}}
+    else
+      token = partial.continuation_checkpoint
+      assert %{"command" => %{"operation" => ^operation}} = token
+
+      if Keyword.get(opts, :retry_checkpoint, true) do
+        assert {:ok, _} = Continuation.retry_checkpoint(c.store, token)
+      end
     end
 
     ready = F.recover(c.store)
@@ -1235,7 +1248,16 @@ defmodule ExAgent.SequenceActiveEvidenceTest do
     refute_received {:model, _}
     refute_received {:tool, _}
     assert File.read!(c.effects) == "A\n"
-    assert {:ok, %{retryable_effects: [binding]}} = Continuation.get(c.store, "run")
+
+    assert {:ok, %{status: :uncertain, retryable_effects: [], record: ^recovered}} =
+             Continuation.get(c.store, "run")
+
+    {effect_id, _} =
+      Enum.find(recovered["execution"]["effects"], fn {_, effect} ->
+        effect["state"] == "running" and effect["intent"]["kind"] == "model"
+      end)
+
+    {:ok, binding} = ExAgent.Continuation.Retry.binding(recovered, effect_id)
 
     assert {:error, :unsupported_structural_operation} =
              Continuation.retry_effect(c.store, "run", binding,
@@ -1406,13 +1428,15 @@ defmodule ExAgent.SequenceActiveEvidenceTest do
     }
   end
 
-  defp cas(c, record, command),
-    do: Store.transition(c.store, :agent, "run", record["revision"], command)
+  defp cas(record, command) do
+    store = Store.scoped({Store.ETS, __MODULE__}, "sequence-approval")
+    Store.transition(store, :agent, "run", record["revision"], command)
+  end
 
   defp measured(record),
     do: byte_size(Jason.encode!(record)) + Record.cleanup_reserve_bytes(record)
 
-  defp cleanup(c, record) do
+  defp cleanup(record) do
     command = %{
       "record_id" => record["record_id"],
       "operation_id" => String.duplicate(<<1>>, 512),
@@ -1421,7 +1445,7 @@ defmodule ExAgent.SequenceActiveEvidenceTest do
       "payload" => %{}
     }
 
-    assert {:ok, %{record: cancelled, replayed: false}} = cas(c, record, command)
+    assert {:ok, %{record: cancelled, replayed: false}} = cas(record, command)
     assert cancelled["execution"]["state"] == "cancelled"
     assert cancelled["execution"]["effects"] === record["execution"]["effects"]
 
@@ -1429,7 +1453,7 @@ defmodule ExAgent.SequenceActiveEvidenceTest do
              record["execution"]["progress"]["active_budget"]
 
     assert {:ok, _} = Record.encode(cancelled, {"sequence-approval", :agent, "run"})
-    assert {:ok, %{record: ^cancelled, replayed: true}} = cas(c, record, command)
+    assert {:ok, %{record: ^cancelled, replayed: true}} = cas(record, command)
   end
 
   @tag :active_json
@@ -1455,10 +1479,10 @@ defmodule ExAgent.SequenceActiveEvidenceTest do
       command = put_in(base, path, String.duplicate("x", room + delta))
 
       if delta <= 0 do
-        assert {:ok, %{record: committed, replayed: false}} = cas(c, original, command)
+        assert {:ok, %{record: committed, replayed: false}} = cas(original, command)
         assert measured(committed) == Record.max_bytes() + delta
         assert Record.cleanup_reserve_bytes(committed) > 0
-        assert {:ok, %{record: ^committed, replayed: true}} = cas(c, original, command)
+        assert {:ok, %{record: ^committed, replayed: true}} = cas(original, command)
 
         IO.inspect(
           %{
@@ -1470,9 +1494,9 @@ defmodule ExAgent.SequenceActiveEvidenceTest do
           label: "ACTIVE_JSON_CAPACITY"
         )
 
-        cleanup(c, committed)
+        cleanup(committed)
       else
-        assert {:error, :record_limit} = cas(c, original, command)
+        assert {:error, :record_limit} = cas(original, command)
         assert {:ok, ^original} = Store.load_record(c.store, :agent, "run")
       end
     end
@@ -1491,19 +1515,19 @@ defmodule ExAgent.SequenceActiveEvidenceTest do
 
     before =
       Enum.reduce(1..(target - map_size(original["receipts"])), original, fn n, record ->
-        assert {:ok, %{record: next}} = cas(c, record, checkpoint(record, "receipt-#{n}"))
+        assert {:ok, %{record: next}} = cas(record, checkpoint(record, "receipt-#{n}"))
         next
       end)
 
     assert map_size(before["receipts"]) + Record.receipt_reserve(before["execution"]) == 1023
-    assert {:ok, %{record: exact}} = cas(c, before, checkpoint(before, "receipt-exact"))
+    assert {:ok, %{record: exact}} = cas(before, checkpoint(before, "receipt-exact"))
     assert map_size(exact["receipts"]) + Record.receipt_reserve(exact["execution"]) == 1024
-    assert {:error, :receipt_limit} = cas(c, exact, checkpoint(exact, "receipt-plus-one"))
+    assert {:error, :receipt_limit} = cas(exact, checkpoint(exact, "receipt-plus-one"))
     assert {:ok, ^exact} = Store.load_record(c.store, :agent, "run")
 
     for record <- [before, exact] do
       install(record)
-      cleanup(c, record)
+      cleanup(record)
     end
 
     IO.inspect(%{exact: map_size(exact["receipts"]), reserved: reserve},

@@ -4,9 +4,11 @@ defmodule ExAgent.Tool.OutputLimit do
 
   A tool result stays in the conversation and is sent again on every later step,
   so one large file read or command log can dominate the context window and the
-  bill. By default every result below the run's `:max_payload_bytes` retention
-  ceiling (1 MiB by default) is kept whole. That ceiling is checked before any hook runs,
-  so a larger result still fails the run with this capability installed.
+  bill. Before result hooks run, ExAgent checks the whole tool return against
+  its reservation. Each return gets at most `:max_payload_bytes` (1 MiB by
+  default). Calls in the same step share the remaining history space, so each
+  reservation can be smaller. If a return exceeds it, the run fails after
+  the tool executes and `:on_truncate` never receives that result.
 
   Results larger than `:max_bytes` are replaced by their beginning and end with a
   notice saying how much was omitted, so the model can ask for a narrower read
@@ -21,45 +23,60 @@ defmodule ExAgent.Tool.OutputLimit do
     * `:max_bytes` — largest result kept whole, in bytes (default `32_768`,
       minimum `256`). The shortened result, notice included, fits within it.
     * `:keep` — `:head_tail` (default), `:head` or `:tail`.
-    * `:tools` — `:all` (default) or a list of tool names to limit.
+    * `:tools` — `:all` (default), a list of names to limit, or
+      `{:except, names}` to limit every tool whose name is outside that list.
     * `:on_truncate` — optional `fn info -> String.t() | nil end`, called with
       `%{tool_name, tool_call_id, content, bytes}` holding the full result, before
       it is shortened. Use it to keep the full output elsewhere; a returned string
-      is added to the notice (for example, how to page through the stored copy),
-      cut if needed so the result still fits `:max_bytes`.
+      is added to the notice when it fits in full (for example, how to page
+      through the stored copy). An oversized hint leaves the usual preview
+      intact. A hint that fits exactly can occupy all the preview space.
+      A tool call ID correlates the result with a call in one model response.
+      When storing full results, return a fresh storage reference after each
+      successful write, or `nil` to show just the omission notice.
+      Return the hint as valid UTF-8 text. Encode opaque binary references in
+      the host, for example with `Base.url_encode64(ref, padding: false)`.
+      A malformed hint leaves the preview and its omission notice intact.
 
-  The shortened result is what later model requests, the conversation history
-  and events see. It runs as an `after_tool_execute` hook, so list it after
-  capabilities that should see the full result. The tool's raw outcome is
-  confirmed before hooks run: a persisted continuation's effect record, and a run
-  that fails while the hook runs (for example, a slow `:on_truncate` reaching the
-  tool timeout), can still hold the full result. Keep `:on_truncate` fast.
+  List this capability after hooks that should see the full result. In an ordinary
+  run, progress uses the shortened result once the runtime observes completion
+  of the tool task. A Server interrupted after that update retains the shortened
+  result in its history. Snapshots taken earlier, including runs interrupted
+  during `:on_truncate`, and a persisted continuation's effect record can hold
+  the full result. Filter sensitive data before returning it from the tool and
+  keep `:on_truncate` fast.
   """
 
   use ExAgent.Capability
 
   alias ExAgent.Message.Part
+  alias ExAgent.Tool.Selection
 
   defstruct max_bytes: 32_768, keep: :head_tail, tools: :all, on_truncate: nil
 
   @type t :: %__MODULE__{
           max_bytes: pos_integer(),
           keep: :head_tail | :head | :tail,
-          tools: :all | [String.t()],
+          tools: :all | [String.t()] | {:except, [String.t()]},
           on_truncate: (map() -> String.t() | nil) | nil
         }
 
-  @doc "Build a validated limit. Raises `ArgumentError` for invalid options."
+  @doc """
+  Build a validated limit. Supply each option once. Duplicate options and
+  invalid field values raise `ArgumentError`.
+  """
   @spec new(keyword()) :: t()
-  def new(opts \\ []), do: __MODULE__ |> struct!(opts) |> validate!()
+  def new(opts \\ []) do
+    fields = ExAgent.Options.unique(opts, "Tool.OutputLimit")
+    __MODULE__ |> struct!(fields) |> validate!()
+  end
 
   @impl true
   def after_tool_execute(%__MODULE__{} = limit, _ctx, call, {:ok, %Part.ToolReturn{} = part}) do
     validate!(limit)
 
-    with true <- part.status == :succeeded and applies?(limit, call.tool_name),
-         {:ok, text} <- text(part.content),
-         true <- byte_size(text) > limit.max_bytes do
+    with true <- part.status == :succeeded and Selection.member?(limit.tools, call.tool_name),
+         {:ok, text} <- oversized_text(part.content, limit.max_bytes) do
       hint = hint(limit, part, byte_size(text))
       {:ok, %{part | content: shorten(text, limit, hint)}}
     else
@@ -70,30 +87,35 @@ defmodule ExAgent.Tool.OutputLimit do
   def after_tool_execute(_limit, _ctx, _call, result), do: result
 
   @doc false
-  def shorten(text, %__MODULE__{max_bytes: max, keep: keep}, hint \\ nil) do
+  def shorten(
+        text,
+        %__MODULE__{max_bytes: max, keep: keep},
+        hint \\ nil,
+        source \\ " from this tool result."
+      ) do
     total = byte_size(text)
-    hint = fit_hint(hint, max - byte_size(notice(total, total, nil)) - 1)
+    hint = fit_hint(hint, max - byte_size(notice(total, total, nil, source)) - 1)
     # Reserve room for the notice with the largest omitted count it can show.
-    budget = max - byte_size(notice(total, total, hint))
+    budget = max - byte_size(notice(total, total, hint, source))
     {head, tail} = split(keep, max(budget, 0))
     head = valid_prefix(binary_part(text, 0, head))
     tail = valid_suffix(binary_part(text, total - tail, tail))
     omitted = total - byte_size(head) - byte_size(tail)
-    head <> notice(omitted, total, hint) <> tail
+    head <> notice(omitted, total, hint, source) <> tail
   end
 
   defp split(:head_tail, budget), do: {div(budget, 2), budget - div(budget, 2)}
   defp split(:head, budget), do: {budget, 0}
   defp split(:tail, budget), do: {0, budget}
 
-  defp notice(omitted, total, hint) do
-    "\n\n[... #{omitted} of #{total} bytes omitted from this tool result." <>
+  defp notice(omitted, total, hint, source) do
+    "\n\n[... #{omitted} of #{total} bytes omitted#{source}" <>
       if(hint, do: " " <> hint, else: "") <> " ...]\n\n"
   end
 
-  # A hint longer than the limit is cut so the whole result still fits.
-  defp fit_hint(hint, room) when is_binary(hint) and room > 0,
-    do: valid_prefix(binary_part(hint, 0, min(byte_size(hint), room)))
+  # A recovery hint can contain a lookup key that requires every byte.
+  defp fit_hint(hint, room) when is_binary(hint) and hint != "" and byte_size(hint) <= room,
+    do: if(String.valid?(hint), do: hint)
 
   defp fit_hint(_hint, _room), do: nil
 
@@ -107,25 +129,21 @@ defmodule ExAgent.Tool.OutputLimit do
       bytes: bytes
     }
 
-    case fun.(info) do
-      hint when is_binary(hint) and hint != "" -> hint
-      _ -> nil
+    fun.(info)
+  end
+
+  defp oversized_text(content, max) when is_binary(content) do
+    if byte_size(content) > max and String.valid?(content), do: {:ok, content}, else: :skip
+  end
+
+  defp oversized_text(content, max) do
+    with {:ok, data} <- Jason.encode_to_iodata(content),
+         true <- IO.iodata_length(data) > max do
+      {:ok, IO.iodata_to_binary(data)}
+    else
+      _ -> :skip
     end
   end
-
-  defp text(content) when is_binary(content) do
-    if String.valid?(content), do: {:ok, content}, else: :error
-  end
-
-  defp text(content) do
-    case Jason.encode(content) do
-      {:ok, json} -> {:ok, json}
-      _ -> :error
-    end
-  end
-
-  defp applies?(%__MODULE__{tools: :all}, _name), do: true
-  defp applies?(%__MODULE__{tools: names}, name), do: name in names
 
   # Drop an incomplete trailing character from a byte-cut prefix.
   defp valid_prefix(binary) do
@@ -141,7 +159,7 @@ defmodule ExAgent.Tool.OutputLimit do
 
   defp validate!(%__MODULE__{max_bytes: max, keep: keep, tools: tools, on_truncate: fun} = limit) do
     unless is_integer(max) and max >= 256 and keep in [:head_tail, :head, :tail] and
-             (tools == :all or (is_list(tools) and Enum.all?(tools, &is_binary/1))) and
+             Selection.valid?(tools) and
              (is_nil(fun) or is_function(fun, 1)),
            do: raise(ArgumentError, "invalid ExAgent.Tool.OutputLimit options")
 

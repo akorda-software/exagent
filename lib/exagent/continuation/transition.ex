@@ -653,6 +653,7 @@ defmodule ExAgent.Continuation.Transition do
   defp reduce(r, "reconcile_model", p, _now) do
     with true <- Record.exact?(p, ~w(effect_id outcome snapshot progress)),
          true <- r["execution"]["state"] in ~w(uncertain ready),
+         false <- Retry.retired?(r["execution"], p["effect_id"]),
          %{"intent" => %{"kind" => "model", "payload" => intent}} = effect <-
            r["execution"]["effects"][p["effect_id"]],
          true <-
@@ -2073,20 +2074,15 @@ defmodule ExAgent.Continuation.Transition do
   # Retrospective thresholds use the existing pure checks. Already admitted
   # requests/tools are never readmitted when confirming outcomes or wrappers.
   defp resources10(root, run, admission) do
-    alias ExAgent.{UsageLimits, Message.Usage}
+    alias ExAgent.UsageLimits
 
     Enum.each(ancestors10(root["scope"], run), fn id ->
       limits = ExAgent.Continuation.Authority.limits_load(limits10(root, id))
       node = root["scope"]["nodes"][id]
       {:ok, usage} = ExAgent.Continuation.ScopeLedger.usage(root["scope"], id)
 
-      cost =
-        if limits.accounting == :estimated,
-          do: usage.accounting["cost"]["subtotal_cents"],
-          else: Usage.estimated_cost(usage)
-
       check = if admission == :request, do: limits, else: %{limits | request_limit: nil}
-      :ok = UsageLimits.check_before_request(check, usage, node["requests"], cost)
+      :ok = UsageLimits.check_ledger_request(check, usage, node["requests"])
 
       case admission do
         {:batch, count} -> :ok = UsageLimits.check_tool_calls(limits, node["tools"], count)
@@ -2300,11 +2296,11 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp effect_unresolved(r, id) do
-    case r["execution"]["effects"][id] do
-      %{"state" => "running"} -> :ok
-      %{"outcome" => %{"status" => "unknown"}} -> :ok
-      _ -> {:error, :invalid_effect}
-    end
+    execution = r["execution"]
+
+    if Retry.active_uncertain?(execution, id, execution["effects"][id]),
+      do: :ok,
+      else: {:error, :invalid_effect}
   end
 
   defp save_outcome(r, p) do

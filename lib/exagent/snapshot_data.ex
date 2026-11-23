@@ -3,6 +3,23 @@ defmodule ExAgent.SnapshotData do
   alias ExAgent.Message.Usage
 
   def json(value), do: Jason.decode!(Jason.encode!(value))
+
+  def prepare_metadata(nil, _metadata), do: {:ok, nil}
+
+  def prepare_metadata(_store, metadata) do
+    case json(metadata) do
+      object when object === metadata and is_map(object) -> {:ok, metadata}
+      object when is_map(object) -> {:ok, object}
+      _ -> {:error, :invalid_metadata}
+    end
+  rescue
+    _ -> {:error, :invalid_metadata}
+  catch
+    _, _ -> {:error, :invalid_metadata}
+  end
+
+  def snapshot_metadata(state), do: Map.get(state, :snapshot_metadata) || state.metadata
+
   def counter?(n), do: is_integer(n) and n >= 0
   def id?(id), do: is_binary(id) or is_integer(id)
 

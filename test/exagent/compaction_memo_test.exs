@@ -76,36 +76,91 @@ defmodule ExAgent.CompactionMemoTest do
     assert Memo.size(memo) == 1
   end
 
-  test "a new user turn reuses the summary although earlier messages became replaceable" do
+  test "a cached summary retains only the returned portion of a larger binary" do
     memo = start_supervised!(Memo)
-    call = &%Response{parts: [%Part.ToolCall{tool_name: "t", tool_call_id: &1, args: %{}}]}
-    result = &%Request{parts: [%Part.ToolReturn{tool_name: "t", tool_call_id: &1, content: "x"}]}
+    owner = self()
+    history = turns(3) ++ [msg("u4")]
+    expected = String.duplicate("s", 192)
 
-    h1 = [
-      msg("u1"),
-      text("r1"),
-      msg("u2"),
-      call.("1"),
-      result.("1"),
-      call.("2"),
-      result.("2"),
-      call.("3"),
-      result.("3")
-    ]
+    summarize = fn _ ->
+      body = :binary.copy("s", 2 * 1024 * 1024)
+      slice = binary_part(body, 128, 192)
+      assert :binary.referenced_byte_size(slice) == byte_size(body)
+      send(owner, :summarized)
+      slice
+    end
 
-    opts = opts(memo, threshold_tokens: 50)
-    assert {:ok, _} = Summary.compact(h1, opts)
-    assert_receive {:summarized, first}
-    refute msg("u2") in first
+    options = opts(memo, summarize: summarize)
+    assert {:ok, first} = Summary.compact(history, options)
+    assert_received :summarized
+    assert summary_text(first) == expected
 
-    # u2 is replaceable now; it is merged with the earlier summary, not resent raw.
-    h2 = h1 ++ [text("final"), msg("u3")]
-    assert {:ok, c2} = Summary.compact(h2, opts)
-    assert_receive {:summarized, [previous | newer]}
+    assert {:ok, hit} = Summary.compact(history, options)
+    refute_received :summarized
+    assert summary_text(hit) == expected
+
+    :erlang.garbage_collect(memo)
+    {:binary, refs} = Process.info(memo, :binary)
+    refute Enum.any?(refs, fn {_ref, bytes, _count} -> bytes >= 2 * 1024 * 1024 end)
+  end
+
+  for threshold <- [1, 6] do
+    @threshold threshold
+    test "a newly replaceable user before a summarized tool result rebuilds at threshold #{threshold}" do
+      memo = start_supervised!(Memo)
+      owner = self()
+      update = msg("route=Madrid")
+      call = &%Response{parts: [%Part.ToolCall{tool_name: "track", tool_call_id: &1, args: %{}}]}
+
+      result =
+        &%Request{parts: [%Part.ToolReturn{tool_name: "track", tool_call_id: &1, content: &2}]}
+
+      first_batch = [call.("1"), result.("1", "route=Valencia")]
+
+      history =
+        [msg("Open journal"), text("ack"), update] ++
+          first_batch ++ [call.("2"), result.("2", "logged")]
+
+      summarize = fn messages ->
+        send(owner, {:summarized, messages})
+
+        cities =
+          for m <- messages, p <- m.parts, "route=" <> city <- [Map.get(p, :content)], do: city
+
+        List.last(cities)
+      end
+
+      options =
+        opts(memo, threshold_tokens: @threshold, token_counter: &length/1, summarize: summarize)
+
+      assert {:ok, _} = Summary.compact(history, options)
+      assert_received {:summarized, [_, _ | ^first_batch]}
+
+      latest = msg("Which route?")
+      final = text("done")
+      next = history ++ [final, latest]
+      assert {:ok, [summary, ^final, ^latest]} = Summary.compact(next, options)
+      assert_received {:summarized, ^history}
+      assert summary_text([summary]) == "Valencia"
+
+      assert {:ok, [reused, ^final, ^latest]} = Summary.compact(next, options)
+      assert summary_text([reused]) == "Valencia"
+      refute_received {:summarized, _}
+    end
+  end
+
+  test "a pinned instruction between covered messages still allows incremental merging" do
+    memo = start_supervised!(Memo)
+    pinned = %Request{instructions: "Keep the journal.", parts: []}
+    history = [msg("old"), pinned, text("receipt"), msg("active")]
+    options = opts(memo, keep_recent: 0, threshold_tokens: 0)
+    assert {:ok, _} = Summary.compact(history, options)
+    assert_receive {:summarized, [_, %Response{}]}
+    assert {:ok, compacted} = Summary.compact(history ++ [msg("next")], options)
+    assert_receive {:summarized, [previous, former_user]}
     assert summary_text([previous]) =~ "S"
-    assert msg("u2") in newer
-    refute Enum.any?(first, &(&1 in newer))
-    assert List.last(c2) == msg("u3")
+    assert former_user == msg("active")
+    assert pinned in compacted
   end
 
   test "without a memo every request over the threshold summarizes again" do
@@ -150,9 +205,126 @@ defmodule ExAgent.CompactionMemoTest do
     assert_receive {:summarized, _}
   end
 
+  test "a blank summary preserves the next request and a live memo recovers from an old blank entry" do
+    memo = start_supervised!(Memo)
+    owner = self()
+    history = [msg("Keep this receipt."), text("R-73")]
+
+    query = fn answer ->
+      options =
+        opts(memo,
+          threshold_tokens: 0,
+          keep_recent: 0,
+          summarize: fn old ->
+            send(owner, {:summarized, old})
+            answer
+          end
+        )
+
+      cap = %Compaction.Capability{compactor: Summary, opts: options}
+
+      model = %Test{
+        script: [
+          fn messages, _ ->
+            send(owner, {:projected, messages})
+            "done"
+          end
+        ]
+      }
+
+      assert {:ok, result} =
+               ExAgent.run(
+                 ExAgent.new(model: model, capabilities: [cap]),
+                 "Which receipt?",
+                 message_history: history
+               )
+
+      assert Enum.take(result.messages, 2) === history
+      assert_receive {:projected, projection}
+      {projection, Enum.drop(result.messages, -1)}
+    end
+
+    {projected, canonical} = query.("\u2003")
+    assert projected === canonical
+    assert_receive {:summarized, ^history}
+    assert Memo.size(memo) == 0
+
+    valid = "  Saved R-73.\n"
+    {projected, _} = query.(valid)
+    assert summary_text(projected) === valid
+    assert_receive {:summarized, ^history}
+
+    # A memo started by an earlier release may still contain a blank summary after upgrade.
+    key = :crypto.hash(:sha256, :erlang.term_to_binary(hd(history), [:deterministic]))
+    entry = Memo.fetch(memo, key)
+    Memo.store(memo, key, %{entry | summary: "\t "})
+    {projected, _} = query.(valid)
+    assert summary_text(projected) === valid
+    assert_receive {:summarized, ^history}
+    {projected, _} = query.("unexpected")
+    assert summary_text(projected) === valid
+    refute_received {:summarized, _}
+  end
+
   test "invalid memo values are rejected as options" do
     assert {:error, :invalid_compaction_options} =
              Summary.compact(turns(4), opts("not a server"))
+  end
+
+  for operation <- [:read, :write] do
+    @operation operation
+    test "a run can reach its deadline while a memo #{operation} is suspended" do
+      memo = start_supervised!(Memo)
+      owner = self()
+
+      summarize = fn _ ->
+        if @operation == :write, do: :ok = :sys.suspend(memo)
+        send(owner, :summarizing)
+        "summary"
+      end
+
+      capability = %Compaction.Capability{
+        compactor: Summary,
+        opts:
+          opts(memo,
+            summarize: summarize,
+            token_counter: fn _ ->
+              send(owner, :counting)
+              100
+            end
+          )
+      }
+
+      model = %Test{
+        script: [
+          fn _, _ ->
+            send(owner, :model_requested)
+            "done"
+          end
+        ]
+      }
+
+      agent = ExAgent.new(model: model, capabilities: [capability])
+      if @operation == :read, do: :ok = :sys.suspend(memo)
+
+      try do
+        run =
+          Task.async(fn ->
+            ExAgent.run(agent, "continue",
+              message_history: turns(4),
+              deadline: System.monotonic_time(:millisecond) + 500
+            )
+          end)
+
+        assert_receive :counting, 2_000
+        if @operation == :write, do: assert_receive(:summarizing, 2_000)
+        assert {:error, %ExAgent.RunError{reason: :deadline_exceeded}} = Task.await(run, 2_000)
+        refute_received :summarizing
+        refute_received :model_requested
+      after
+        :sys.resume(memo)
+      end
+    end
   end
 
   test "the store is bounded by evicting the oldest conversation" do
@@ -162,6 +334,24 @@ defmodule ExAgent.CompactionMemoTest do
     assert Memo.fetch(memo, :a) == nil
     assert Memo.fetch(memo, :c) == %{}
     assert_raise ArgumentError, fn -> Memo.start_link(max_entries: 0) end
+  end
+
+  test "invalid start options are rejected before a memo is registered" do
+    name = __MODULE__.InvalidMemo
+    other = __MODULE__.OtherMemo
+
+    for {opts, message} <- [
+          {[name: name, max_entry: 1],
+           "unknown or duplicate Compaction.Memo options: [:max_entry]"},
+          {[name: name, max_entries: 3, max_entries: 1],
+           "unknown or duplicate Compaction.Memo options: [:max_entries]"},
+          {[name: name, name: other], "unknown or duplicate Compaction.Memo options: [:name]"},
+          {%{name: name}, "Compaction.Memo options must be a keyword list"}
+        ] do
+      assert_raise ArgumentError, message, fn -> Memo.start_link(opts) end
+      assert Process.whereis(name) == nil
+      assert Process.whereis(other) == nil
+    end
   end
 
   test "in an agent loop the summarizer runs once per compaction, not once per step" do

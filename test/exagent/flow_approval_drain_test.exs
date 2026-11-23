@@ -1,5 +1,5 @@
 defmodule ExAgent.FlowApprovalDrainTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
   alias ExAgent.Coordination.Flow
   alias ExAgent.Continuation.{Record, Transition}
@@ -429,17 +429,22 @@ defmodule ExAgent.FlowApprovalDrainTest do
       Agent.update(c.control, &Map.merge(&1, %{operation: c.operation, mode: c.fault_mode}))
 
       resume_opts =
-        Keyword.put(opts, :continuation, Map.put(opts[:continuation], :lease_ms, 10_000))
+        Keyword.put(opts, :continuation, Map.put(opts[:continuation], :lease_ms, 6_000))
 
       {task, b, _} = gated_resume(c, flow, ready, resume_opts)
       send(b, :release)
       assert {:error, %ExAgent.RunError{partial: partial}} = Task.await(task, 15_000)
       refute Process.alive?(b)
-      assert partial.continuation_checkpoint != nil
+      operation = c.operation
+      token = partial.continuation_checkpoint
+
+      assert %{"command" => %{"operation" => ^operation, "payload" => %{"call_id" => "b1"}}} =
+               token
+
       stopped = stored(c)
       assert stopped["execution"]["state"] == "claimed"
       refute_receive {:effect, _, _}
-      assert {:ok, _} = Continuation.retry_checkpoint(c.store, partial.continuation_checkpoint)
+      assert {:ok, _} = Continuation.retry_checkpoint(c.store, token)
       replayed = stored(c)
       refute_receive {:effect, _, _}
 

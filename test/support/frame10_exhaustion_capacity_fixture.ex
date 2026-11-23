@@ -41,7 +41,7 @@ defmodule ExAgent.Frame10ExhaustionCapacityFixture do
 
   def source(s, limit, opts) do
     Process.put(:limit, limit)
-    Process.put(:rows, [])
+    F.reset_peak()
     r = F.commit(s, nil, F.create())
     r = F.commit(s, r, F.claim())
 

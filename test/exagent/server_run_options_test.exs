@@ -4,6 +4,54 @@ defmodule ExAgent.ServerRunOptionsTest do
   alias ExAgent.{Event, Message, Models.Test, Permissions, PubSub, Server, Tool}
   alias ExAgent.Message.Part
 
+  test "an invalid chat wait cannot enqueue a turn" do
+    owner = self()
+
+    respond = fn ->
+      send(owner, :called)
+      "ok"
+    end
+
+    model = %Test{script: [respond]}
+    server = start_supervised!({Server, agent: ExAgent.new(model: model)})
+    message = "call timeout must be :infinity or an integer in 0..4294967295 milliseconds"
+    :ok = :sys.suspend(server)
+
+    try do
+      for timeout <- [4_294_967_296, -1, nil, 1.0] do
+        assert_raise ArgumentError, message, fn ->
+          Server.chat(server, "invalid", timeout: timeout)
+        end
+      end
+
+      {:messages, messages} = Process.info(server, :messages)
+      refute Enum.any?(messages, &match?({:"$gen_call", _, {:chat, _, _}}, &1))
+    after
+      :sys.resume(server)
+    end
+
+    assert [] = Server.history(server)
+    refute_received :called
+    assert {:ok, %{output: "ok"}} = Server.chat(server, "valid", timeout: 4_294_967_295)
+    assert_received :called
+  end
+
+  test "a malformed history override leaves the confirmed conversation available to the next chat" do
+    agent = ExAgent.new(model: %Test{script: ["first", "second"]})
+    server = start_supervised!({Server, agent: agent})
+    assert {:ok, first} = Server.chat(server, "start")
+    raw = first.messages |> Message.to_json() |> Jason.decode!()
+
+    assert_raise ArgumentError, ~r/:message_history/, fn ->
+      Server.chat(server, "invalid", message_history: raw)
+    end
+
+    assert Server.history(server) == first.messages
+    assert {:ok, next} = Server.chat(server, "continue", message_history: nil)
+    assert next.output == "second"
+    assert next.messages == first.messages ++ next.new_messages
+  end
+
   for {action, approval, executed?} <- [
         {:deny, nil, false},
         {:ask, nil, false},
@@ -59,6 +107,36 @@ defmodule ExAgent.ServerRunOptionsTest do
     refute_received :executed
   end
 
+  test "request functions reject malformed options before contacting the Server" do
+    server = __MODULE__.Unregistered
+    assert Process.whereis(server) == nil
+    opts = [{"deadline", System.monotonic_time(:millisecond) - 1}, {:deps, "private value"}]
+
+    for request <- [
+          fn -> Server.chat(server, "go", opts) end,
+          fn -> Server.send_message(server, "go", opts) end,
+          fn -> Server.steer(server, "go", opts) end,
+          fn -> Server.stream(server, "go", opts) end,
+          fn -> Server.resume(server, opts) end
+        ] do
+      assert_raise ArgumentError, "run options must be a keyword list", request
+    end
+  end
+
+  test "chat reports a misplaced usage limit before model or tool execution" do
+    server = start_supervised!({Server, agent: tool_agent(self())})
+    limits = %ExAgent.UsageLimits{request_limit: 0}
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:unsupported, {:run_option, :usage_limits}},
+              partial: %{request_count: 0}
+            }} = Server.chat(server, "go", usage_limits: limits)
+
+    refute_received :executed
+    assert Process.alive?(server)
+  end
+
   test "queued send_message and steer retain per-run options" do
     parent = self()
 
@@ -84,7 +162,30 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     assert {:ok, first} = Server.send_message(server, "block")
     assert_receive {:blocked, worker}, 1000
+    before = Map.take(Server.health(server), [:pending, :pending_bytes])
+
+    assert_raise ArgumentError, "run options must be a keyword list", fn ->
+      Server.send_message(server, "invalid", [{"deadline", 0}])
+    end
+
+    allow = Permissions.new!(default: :allow)
     deny = Permissions.new!(default: :deny)
+
+    assert_raise ArgumentError,
+                 "unknown or duplicate Server request options: [:permission]",
+                 fn ->
+                   Server.send_message(server, "invalid", permission: deny)
+                 end
+
+    assert_raise ArgumentError,
+                 "unknown or duplicate Server request options: [:permissions]",
+                 fn ->
+                   Server.steer(server, "invalid", permissions: allow, permissions: deny)
+                 end
+
+    assert {:error, {:invalid_prompt_part, 0}} = Server.steer(server, [%{type: :video}])
+    assert before == %{pending: 0, pending_bytes: 0}
+    assert Map.take(Server.health(server), [:pending, :pending_bytes]) == before
     assert {:ok, queued} = Server.send_message(server, "queued", permissions: deny)
     assert {:ok, steered} = Server.steer(server, "steered", permissions: deny)
     send(worker, :go)
@@ -199,7 +300,16 @@ defmodule ExAgent.ServerRunOptionsTest do
       prepend_instructions: false
     ]
 
-    assert {:ok, first} = Server.chat(server, "first", opts)
+    for {key, _} = option <- opts do
+      assert_raise ArgumentError,
+                   "unknown or duplicate Server request options: #{inspect([key])}",
+                   fn ->
+                     Server.chat(server, "invalid", [option])
+                   end
+    end
+
+    assert Server.history(server) == []
+    assert {:ok, first} = Server.chat(server, "first")
     assert %Message.Request{parts: [%Part.System{}, %Part.User{}]} = hd(first.messages)
     assert_receive {:exagent_event, %Event{type: :run_started, run_id: id}}
     refute id == "injected"

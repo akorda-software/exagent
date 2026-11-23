@@ -1,0 +1,20 @@
+# Launch via run.sh, which prepares a private PostgreSQL instance.
+root = Path.expand("../..", __DIR__)
+
+Mix.install(
+  [
+    {:exagent, path: root},
+    {:ecto_sql, "~> 3.14"},
+    {:postgrex, "~> 0.22"},
+    {:phoenix, "~> 1.8.0"},
+    {:phoenix_live_view, "~> 1.2.14"},
+    {:bandit, "~> 1.12"},
+    {:oban, "~> 2.24.0"}
+  ],
+  lockfile: if(File.exists?(Path.join(root, "mix.lock")), do: Path.join(root, "mix.lock")),
+  config: [req_llm: [load_dotenv: false]]
+)
+
+Code.require_file("demo.exs", __DIR__)
+ApprovalDemo.start()
+Process.sleep(:infinity)

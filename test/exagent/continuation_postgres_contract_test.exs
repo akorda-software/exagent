@@ -52,6 +52,16 @@ defmodule ExAgent.ContinuationPostgresContractTest do
       step("clock_timestamp()) * 1000", [[now]])
     ]
 
+  test "unscoped listing sends the physical reserved prefix as a query parameter" do
+    prefix = "agent:" <> RuntimeIdentity.reserved_prefix()
+    Repo.script([step(~s(FROM "legacy_read"), [])])
+    assert [] = Store.list_agent_snapshots({Store.Postgres, {Repo, table: "legacy_read"}})
+    assert_received {:sql, sql, [^prefix]}
+    assert sql =~ ~s|left(key, length($1)) COLLATE "C" <> $1|
+    refute sql =~ prefix
+    assert Repo.remaining() == []
+  end
+
   test "existing row transition locks before clock, updates once and commits receipt" do
     record = ready()
     {:ok, bytes} = Record.encode(record, key())
@@ -255,8 +265,10 @@ defmodule ExAgent.ContinuationPostgresContractTest do
 
   test "scan bounds physical rows and never turns DB error into empty success" do
     Repo.script([
-      {fn sql, params -> sql =~ "ORDER BY key LIMIT $2" and params == ["", 2] end,
-       {:error, :synthetic_db_failure}}
+      {fn sql, ["", 2, "agent:" <> prefix, "session:" <> session_prefix] ->
+         sql =~ "ORDER BY key LIMIT $2" and prefix == session_prefix and
+           String.starts_with?(physical(), "agent:" <> prefix)
+       end, {:error, :synthetic_db_failure}}
     ])
 
     assert {:error, :synthetic_db_failure} = Store.scan_records(store(), %{limit: 2})
@@ -264,7 +276,27 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     Repo.script([step("ORDER BY key LIMIT $2", [[physical(), bytes]])])
     assert {:ok, %{records: [record], cursor: nil}} = Store.scan_records(store(), %{limit: 2})
     assert record["key"] == ["tenant-a", "agent", "conversation"]
+    Repo.script([step("ORDER BY key LIMIT $2", [[physical(), nil]])])
+    assert {:error, :invalid_record} = Store.scan_records(store(), %{limit: 2})
     assert {:error, :invalid_scan} = Store.scan_records(store(), %{limit: 101})
+    assert {:error, :invalid_scan} = Store.scan_records(store(), %{after: 42})
+  end
+
+  test "the next SQL page uses the complete key returned by the previous page" do
+    long_key = "agent:" <> String.duplicate("a", 4091)
+
+    Repo.script([
+      step("ORDER BY key LIMIT $2", [[long_key, nil]]),
+      {fn sql, [after_key, 1, _, _] -> sql =~ "key > $1" and after_key == long_key end,
+       {:ok, %{rows: []}}}
+    ])
+
+    assert {:ok, %{records: [], cursor: ^long_key}} = Store.scan_records(store(), %{limit: 1})
+
+    assert {:ok, %{records: [], cursor: nil}} =
+             Store.scan_records(store(), %{limit: 1, after: long_key})
+
+    assert Repo.remaining() == []
   end
 
   test "configured table identifier is validated before Repo IO" do

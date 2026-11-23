@@ -67,8 +67,10 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
     @tag mode: mode
     test "#{mode}: durable pause and resume close one run span per attempt without replay", ctx do
       mode = ctx.mode
+      events = observe_run_events()
       agent = agent(self(), ctx.tracing)
-      opts = [continuation: config(ctx.store), permissions: Permissions.new!(default: :ask)]
+      config = config(ctx.store)
+      opts = [permissions: Permissions.new!(default: :ask)]
 
       {paused, resume} =
         if mode == :server do
@@ -79,12 +81,14 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
                agent_id: "conversation",
                namespace: "otel-c7",
                store: {Store.ETS, __MODULE__},
-               continuation: Map.drop(config(ctx.store), [:store, :id])}
+               continuation: Map.drop(config, [:store, :id])}
             )
 
           {:ok, paused} = Server.chat(server, "private-prompt", opts)
           {paused, fn _reference -> Server.resume(server, opts) end}
         else
+          opts = Keyword.put(opts, :continuation, config)
+
           paused =
             if mode == :sync do
               {:ok, paused} = ExAgent.run(agent, "private-prompt", opts)
@@ -111,6 +115,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
         end
 
       assert paused.status == :paused
+      paused_context = assert_attempt_stop(events, agent, paused)
       assert paused.request_count == 1
       assert paused.tool_calls == 1
       assert_receive :model_first
@@ -137,6 +142,8 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
       reference = %{paused.continuation | revision: approved["revision"]}
       assert {:ok, result} = resume.(reference)
       assert result.status == :succeeded
+      resumed_context = assert_attempt_stop(events, agent, result)
+      refute resumed_context == paused_context
       assert result.run_id == paused.run_id
       assert result.attempt_id != paused.attempt_id
       assert result.continuation.record_id == paused.continuation.record_id
@@ -167,6 +174,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
   end
 
   test "pause persistence failure closes failed, without a false durable pause", ctx do
+    events = observe_run_events()
     store = Store.scoped({PauseFaultStore, __MODULE__}, "otel-c7")
 
     assert {:error, _} =
@@ -177,6 +185,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
 
     assert_receive :model_first
     refute_receive :effect, 0
+    assert %{reason: _} = assert_run_terminal(events, :exception)
     [run] = runs(closed_spans())
     assert run.attrs["exagent.status"] == "failed"
     assert run.attrs["error.type"]
@@ -365,6 +374,38 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
   end
 
   defp runs(spans), do: Enum.filter(spans, &(&1.attrs["exagent.operation"] == "run"))
+
+  defp observe_run_events do
+    events = for phase <- [:start, :stop, :exception], do: [:exagent, :run, phase]
+    ref = :telemetry_test.attach_event_handlers(self(), events)
+    on_exit(fn -> :telemetry.detach(ref) end)
+    ref
+  end
+
+  defp assert_run_terminal(ref, phase) do
+    assert_received {first, ^ref, _, %{telemetry_span_context: context}}
+    assert first == [:exagent, :run, :start]
+    assert is_binary(context) and byte_size(context) > 0
+    assert_received {last, ^ref, %{duration: duration}, metadata}
+    assert last == [:exagent, :run, phase]
+    assert metadata.telemetry_span_context == context
+    assert is_integer(duration) and duration >= 0
+    refute_received {_, ^ref, _, _}
+    metadata
+  end
+
+  defp assert_attempt_stop(ref, agent, result) do
+    metadata = assert_run_terminal(ref, :stop)
+
+    assert Map.delete(metadata, :telemetry_span_context) == %{
+             agent: agent.name,
+             status: result.status,
+             usage: result.usage,
+             steps: result.run_step
+           }
+
+    metadata.telemetry_span_context
+  end
 
   defp agent(owner, tracing) do
     tool =

@@ -1,4 +1,4 @@
-# Offline bootstrap-boundary and diagnostic regressions, with synthetic /tmp data:
+# Offline bootstrap-boundary and diagnostic regressions, using the system temp directory:
 #   elixir test/support/package_acceptance_isolation.exs /absolute/package.tar
 # No install/download/build command is executed by these controls.
 

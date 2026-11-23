@@ -109,8 +109,10 @@ defmodule ExAgent.Continuation.Authority do
 
   def intersect(data, original_usage, opts) do
     old = limits_load(original_usage)
-    current = Keyword.get(opts, :usage_limits) || %UsageLimits{}
+    # The host limits have already passed admission before this intersection.
+    current = Keyword.get(opts, :usage_limits)
     :ok = UsageLimits.validate(current)
+    current = current || %UsageLimits{}
 
     limits =
       struct!(

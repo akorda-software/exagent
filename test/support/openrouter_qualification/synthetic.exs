@@ -293,8 +293,9 @@ defmodule G2.TCP do
         end
 
       if expected and layout in [:empty, :prefix] do
-        true = Enum.any?(calls, &(&1.metadata["invalid_arguments"] == true))
-        true = Enum.any?(calls, &(&1.metadata["unparseable_arguments"] == true))
+        true = calls != []
+        true = Enum.all?(calls, &(not Map.has_key?(&1.metadata, "invalid_arguments")))
+        true = Enum.all?(calls, &(not Map.has_key?(&1.metadata, "unparseable_arguments")))
       end
 
       record = %{

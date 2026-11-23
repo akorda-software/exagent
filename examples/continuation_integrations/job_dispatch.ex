@@ -28,8 +28,12 @@ defmodule ExAgent.Examples.ContinuationJob do
            revision: record["revision"]
          }}
 
-      {:ok, %{status: status}} when status in [:claimed, :executing] ->
-        {:error, :attempt_in_progress}
+      {:ok, %{status: status, record: record}} when status in [:claimed, :executing] ->
+        lease_until = get_in(record, ["execution", "lease_until"])
+
+        if is_integer(lease_until) and lease_until <= System.system_time(:millisecond),
+          do: {:error, :host_recovery_required},
+          else: {:error, :attempt_in_progress}
 
       {:ok, %{status: :uncertain}} ->
         {:error, :host_recovery_required}

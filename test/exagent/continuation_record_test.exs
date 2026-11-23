@@ -1,5 +1,6 @@
 defmodule ExAgent.ContinuationRecordTest do
   use ExUnit.Case, async: true
+  alias ExAgent.Store
   alias ExAgent.Continuation.{Record, Transition}
   import ExAgent.Test.ContinuationFixtures
 
@@ -62,6 +63,7 @@ defmodule ExAgent.ContinuationRecordTest do
   test "codec reuses snapshot identity, legacy readers and qualified usage without reinterpretation" do
     record = ready()
     assert {:ok, bytes} = Record.encode(record, key())
+    assert bytes == Jason.encode!(record)
     assert {:ok, ^record} = Record.decode(bytes, key())
     assert {:error, :invalid_record} = Record.decode(bytes, {"tenant-b", :agent, "conversation"})
 
@@ -73,6 +75,36 @@ defmodule ExAgent.ContinuationRecordTest do
     end
 
     assert record["snapshot"]["usage"]["accounting"] == snapshot()["usage"]["accounting"]
+  end
+
+  test "record snapshot preserves history bytes and validates the normalized fields before the ID" do
+    history = " [ ]\n"
+
+    data = %{
+      snapshot()
+      | "message_history" => history,
+        "saved_at" => "2020-10-10T10:11:12.123000+02:00",
+        "provider_state" => %{"cursor" => [1, nil]}
+    }
+
+    for version <- 1..4 do
+      data = %{data | "version" => version}
+      assert {:ok, restored} = Record.snapshot(data, key())
+      assert restored.message_history === history
+      assert restored.saved_at === ~U[2020-10-10 08:11:12.123000Z]
+      assert restored.provider_state === data["provider_state"]
+    end
+
+    wrong_key = {"tenant-a", :agent, "other"}
+    assert {:error, :snapshot_id_mismatch} = Record.snapshot(data, wrong_key)
+
+    for date <- ["9999-12-31T23:00:00-05:00", "-9999-01-01T01:00:00+05:00"] do
+      outside_range = %{data | "saved_at" => date}
+      assert {:error, :invalid_timestamp} = Record.snapshot(outside_range, wrong_key)
+
+      assert {:error, :invalid_history} =
+               Record.snapshot(%{outside_range | "message_history" => "[3]"}, wrong_key)
+    end
   end
 
   test "future, corrupt, mismatched and nonportable records fail without selecting modules" do
@@ -334,6 +366,25 @@ defmodule ExAgent.ContinuationRecordTest do
       String.replace(json, "\"record_version\":1", "\"record_version\":99,\"record_version\":1")
 
     assert {:error, :invalid_record} = Record.decode(duplicate, key())
+
+    with_metadata =
+      put_in(claimed, ["snapshot", "metadata", "samples"], [
+        %{"probe_key" => 1, "numbers" => [1, 1.0, -0.0]}
+      ])
+
+    {:ok, json} = Record.encode(with_metadata, key())
+    escaped = String.replace(json, ~s("probe_key":1), ~S("probe_\u006bey":1))
+    assert {:ok, ^with_metadata} = Record.decode(escaped, key())
+
+    duplicate =
+      String.replace(escaped, ~S("probe_\u006bey":1), ~S("probe_key":1,"probe_\u006bey":1))
+
+    start_supervised!({Store.ETS, table: __MODULE__})
+    store = Store.scoped({Store.ETS, __MODULE__}, "tenant-a")
+    {:ok, physical} = Record.key(key())
+    true = :ets.insert(__MODULE__, {physical, duplicate})
+    assert {:error, :invalid_record} = Store.load_record(store, :agent, "conversation")
+    assert :ets.lookup(__MODULE__, physical) == [{physical, duplicate}]
 
     rollback =
       command(

@@ -6,7 +6,11 @@ defmodule ExAgent.ServerPayloadLimitsTest do
   defmodule Events do
     @behaviour ExAgent.PubSub
     def subscribe(_, _), do: :ok
-    def broadcast(owner, _, event), do: send(owner, {:event, event}) && :ok
+
+    def broadcast(owner, _, event) do
+      send(owner, {:event, event})
+      :ok
+    end
   end
 
   test "input admission accepts the exact external byte limit and rejects one more preIO" do

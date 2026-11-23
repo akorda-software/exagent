@@ -1,14 +1,37 @@
 defmodule ExAgent.Eval.Result do
   @moduledoc """
   One run of one case. `scores` holds `%{name, score, passed, reason}` per
-  evaluator (`score` and `passed` are `nil` when it skipped). A failed run keeps
+  evaluator (`score` and `passed` are `nil` when it skipped). A grading
+  error adds the optional key `error: true` and records zero and a failed
+  check. Use `Map.get(score, :error) == true` to identify these scores in
+  new reports. A failed run keeps
   the usage its partial result reports; usage fields are `nil` when there is
   none (a timeout, a raise or a target without a result).
+  `token_coverage` qualifies input and output separately as `:complete`,
+  `:partial` or `:unknown`. When a successful run reports one direction as
+  available and the other as partial or unavailable, the available count
+  keeps its complete coverage. An overall partial status still qualifies
+  both counts when the target provides no directional accounting.
+  `cost_cents` is the run's reported total. `known_cost_cents` retains that
+  total or the known subtotal when only part of the run could be priced.
+  `run_status` retains the target's reported `:succeeded`, `:completed`,
+  `:paused`, `:failed`, `:cancelled` or `:running` status. A completed
+  Composition or Flow reports `:completed`. Absent or unrecognized statuses
+  give `nil`. An evaluator can pass a run whose status is `:paused`.
+
+  `continuation_id` is the logical ID returned by a successful paused target,
+  when present as a valid UTF-8 string of 1 to 512 bytes. Other attempts
+  record `nil`. Use the ID with the trusted scoped Store and the host's
+  approval policy. Resume through the API appropriate for the target.
+  IDs supplied by the host are visible to readers of the result. For older
+  saved reports, use `Map.get(row, :continuation_id)`.
   """
 
   defstruct [
     :case,
     :attempt,
+    :run_status,
+    :continuation_id,
     :output,
     :error,
     :duration_ms,
@@ -17,6 +40,8 @@ defmodule ExAgent.Eval.Result do
     :requests,
     :tool_calls,
     :cost_cents,
+    :known_cost_cents,
+    token_coverage: %{},
     scores: [],
     passed: false
   ]

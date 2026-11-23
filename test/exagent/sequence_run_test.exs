@@ -2,7 +2,8 @@ defmodule ExAgent.SequenceRunTest do
   use ExUnit.Case, async: false
   alias ExAgent.Coordination.Composition
   alias ExAgent.Continuation.Record, as: ContinuationRecord
-  alias ExAgent.{RunError, Store}
+  alias ExAgent.{Continuation, Message, RunError, Store, UsageLimits}
+  alias ExAgent.Message.{Part, Usage}
   require Record
   Record.defrecordp(:span, Record.extract(:span, from_lib: "opentelemetry/include/otel_span.hrl"))
 
@@ -260,6 +261,58 @@ defmodule ExAgent.SequenceRunTest do
     refute_receive {:io, _, _}
   end
 
+  test "invalid retention in a later step rejects the sequence before the first request", c do
+    for options <- [[max_payload_bytes: 0], [max_history_bytes: nil]] do
+      assert {:error,
+              %RunError{
+                reason: :invalid_retention_limits,
+                partial: %{error_phase: :open, request_count: 0, tool_calls: 0}
+              }} =
+               Composition.run(c.definition, "initial",
+                 continuation: c.config,
+                 step_options: %{"B" => options}
+               )
+
+      assert {:error, :not_found} = Store.load_record(c.store, :agent, "run")
+      refute_received {:io, _, _}
+    end
+  end
+
+  test "a later step's malformed usage limits reject before dispatch, while zero stops that step",
+       c do
+    [a, b, last] = c.definition.steps
+
+    definition = fn limits ->
+      %{c.definition | steps: [a, %{b | agent: %{b.agent | usage_limits: limits}}, last]}
+    end
+
+    for {limits, reason} <- [
+          {%UsageLimits{request_limit: -1}, {:invalid_usage_limit, :request_limit}},
+          {%UsageLimits{accounting: :unknown}, {:invalid_usage_limit, :accounting}},
+          {false, :invalid_usage_limits},
+          {Map.delete(%UsageLimits{}, :request_limit), :invalid_usage_limits},
+          {Map.put(%UsageLimits{}, :extra, 1), :invalid_usage_limits}
+        ] do
+      assert {:error, %RunError{reason: ^reason, partial: %{request_count: 0, tool_calls: 0}}} =
+               Composition.run(definition.(limits), "initial", continuation: c.config)
+
+      assert {:error, :not_found} = Store.load_record(c.store, :agent, "run")
+      refute_received {:io, _, _}
+    end
+
+    assert {:error,
+            %RunError{
+              reason: {:usage_limit_exceeded, :request_limit, 0},
+              partial: %{request_count: 1}
+            }} =
+             Composition.run(definition.(%UsageLimits{request_limit: 0}), "initial",
+               continuation: c.config
+             )
+
+    assert_received {:io, "A", _}
+    refute_received {:io, "B", _}
+  end
+
   test "root quota stops successor and keeps confirmed totals without a fictitious terminal", c do
     owner = self()
 
@@ -396,6 +449,211 @@ defmodule ExAgent.SequenceRunTest do
 
       refute_receive {:io, "B", _}
       if operation != "step_output", do: refute_receive({:io, "A", _})
+    end
+  end
+
+  for {cursor, fault, confirmed_requests} <- [
+        {"empty", {"step_input", :before}, 0},
+        {"between_steps", {"step_output", :after}, 1}
+      ] do
+    test "frame 10 resumes at #{cursor} after recovery without replaying completed steps", c do
+      owner = self()
+      fault = start_supervised!({Agent, fn -> unquote(Macro.escape(fault)) end})
+      store = Store.scoped({FaultStore, %{table: __MODULE__, fault: fault}}, "sequence-api")
+      config = %{c.config | store: store, lease_ms: 1_500, active_time_limit_ms: nil}
+
+      [a, b, c_step] =
+        for step <- c.definition.steps do
+          put_in(step.agent.model.label, step.id)
+        end
+
+      b =
+        Map.merge(b, %{
+          input_version: "1",
+          input: fn initial, outputs ->
+            send(owner, {:mapped, initial, outputs})
+            Map.fetch(outputs, "A")
+          end
+        })
+
+      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: [a, b, c_step])
+
+      assert {:error, %RunError{partial: %{continuation_checkpoint: %{}}}} =
+               Composition.run(definition, "initial",
+                 continuation: config,
+                 root_options: [
+                   usage_limits: %UsageLimits{request_limit: 3},
+                   estimate_cost: fn _, _ -> 1 end
+                 ]
+               )
+
+      assert {:ok, %{status: :claimed, record: saved}} = Continuation.get(store, config.id)
+      assert %{"frame_version" => 10, "cursor" => unquote(cursor)} = frame(saved)
+
+      {confirmed, remaining} = Enum.split(~w(A B C), unquote(confirmed_requests))
+      for id <- confirmed, do: assert_received({:io, ^id, _})
+      refute_received {:io, _, _}
+      refute_received {:mapped, _, _}
+
+      lease = saved["execution"]["lease_until"]
+      Process.sleep(max(0, lease - System.system_time(:millisecond) + 1))
+
+      assert {:ok, %{record: ready}} =
+               Continuation.recover(store, config.id,
+                 record_id: saved["record_id"],
+                 revision: saved["revision"],
+                 operation_id: "recover-prefix",
+                 actor: :host,
+                 authorize: fn :host, :recover, _ -> {:ok, "host"} end
+               )
+
+      assert ready["execution"]["state"] == "ready"
+      assert frame(ready) == frame(saved)
+      reference = ContinuationRecord.runtime_reference(ready, config.id)
+
+      assert {:ok, result} =
+               Composition.resume(definition, reference,
+                 continuation: config,
+                 root_options: [
+                   estimate_cost: fn model, _ ->
+                     send(owner, {:priced, model.label})
+                     2
+                   end
+                 ]
+               )
+
+      assert result.status == :completed and result.output == "C output"
+      assert result.run_id == saved["execution"]["run_id"]
+      assert result.attempt_id != saved["execution"]["attempt_id"]
+      assert result.request_count == 3
+      assert result.usage.input_tokens == 3 and result.usage.output_tokens == 3
+      assert result.cost_cents == 6 - unquote(confirmed_requests)
+
+      assert_received {:mapped, "initial", %{"A" => "A output"}}
+      refute_received {:mapped, _, _}
+      for id <- remaining, do: assert_received({:io, ^id, _})
+      refute_received {:io, _, _}
+      for id <- confirmed, do: refute_received({:priced, ^id})
+
+      assert {:ok, %{status: :completed, record: completed}} = Continuation.get(store, config.id)
+      prefix = frame(saved)["children"]
+      assert Map.take(frame(completed)["children"], Map.keys(prefix)) == prefix
+    end
+  end
+
+  for {second_price, total, known} <- [{0.02, 4.0, 4.0}, {nil, nil, 2.0}] do
+    test "completed sequence with partial tokens and second price #{inspect(second_price)}", c do
+      usages = [
+        Usage.normalized(%{input_tokens: 3, total_cost: 0.02}),
+        Usage.normalized(%{input_tokens: 0, output_tokens: 2, total_cost: unquote(second_price)})
+      ]
+
+      steps =
+        Enum.zip_with(c.definition.steps, usages, fn step, usage ->
+          response = Message.new_response([%Part.Text{content: step.id}], usage: usage)
+          %{step | agent: ExAgent.new(model: %ExAgent.Models.Test{script: [response]})}
+        end)
+
+      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+      assert {:ok, result} = Composition.run(definition, "root", continuation: c.config)
+      assert result.output == "B" and result.request_count == 2
+      assert result.usage_status == :partial
+
+      assert %{"input" => "available", "output" => "partial"} =
+               result.usage.accounting["availability"]
+
+      assert result.cost_cents == unquote(total)
+      assert result.cost_status == unquote(if total, do: :known, else: :unknown)
+      assert result.usage.accounting["cost"]["subtotal_cents"] == unquote(known)
+
+      {:ok, saved} = Store.load_record(c.store, :agent, c.config.id)
+      resume = fn reference, opts -> Composition.resume(definition, reference, opts) end
+      cases = [ExAgent.Eval.Case.new("completed sequence", result.continuation)]
+      report = ExAgent.Eval.run(resume, cases, run_opts: [continuation: c.config])
+      assert [%{passed: true, output: "B", requests: 2, run_status: :completed}] = report.results
+      assert report.summary.token_coverage == %{input: :complete, output: :partial}
+      assert report.summary.cost_cents == unquote(total)
+      assert report.summary.known_cost_cents == unquote(known)
+      assert {:ok, ^saved} = Store.load_record(c.store, :agent, c.config.id)
+    end
+  end
+
+  for budget <- [5, 6] do
+    test "preparation uses the partial cost subtotal with a budget of #{budget} cents", c do
+      owner = self()
+      [a, b, _] = c.definition.steps
+      leaf_limits = %UsageLimits{accounting: :estimated}
+
+      model = %ExAgent.Models.Test{
+        label: "priced",
+        script: [
+          fn ->
+            send(owner, {:io, "A", :partial})
+
+            Message.new_response([%Part.Text{content: "A output"}],
+              usage: Usage.partial(%Usage{input_tokens: 1, output_tokens: 1})
+            )
+          end
+        ]
+      }
+
+      a = %{a | agent: %{a.agent | model: model, usage_limits: leaf_limits}}
+
+      b =
+        Map.merge(%{b | agent: %{b.agent | usage_limits: leaf_limits}}, %{
+          input_version: "1",
+          input: fn _, %{"A" => output} ->
+            send(owner, {:mapped, output})
+            {:ok, output}
+          end
+        })
+
+      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: [a, b])
+      budget = unquote(budget)
+      limits = %{leaf_limits | request_limit: 2, max_budget_cents: budget}
+
+      outcome =
+        Composition.run(definition, "initial",
+          continuation: c.config,
+          root_options: [
+            usage_limits: limits,
+            estimate_cost: fn model, _ -> if model.label == "priced", do: 5, else: 0 end
+          ]
+        )
+
+      assert_received {:io, "A", :partial}
+
+      result =
+        if budget == 5 do
+          assert {:error,
+                  %RunError{
+                    reason: {:usage_limit_exceeded, :budget_cents, 5},
+                    partial:
+                      %{error_phase: :prepare, error_step_id: "B", request_count: 1} = result
+                  }} = outcome
+
+          refute_received {:mapped, _}
+          refute_received {:io, "B", _}
+          assert {:ok, record} = Store.load_record(c.store, :agent, c.config.id)
+          assert frame(record)["cursor"] == "between_steps"
+          assert [%{"link" => %{"step_id" => "A"}}] = Map.values(frame(record)["children"])
+          result
+        else
+          assert {:ok, %{status: :completed, output: "B output", request_count: 2} = result} =
+                   outcome
+
+          assert_received {:mapped, "A output"}
+          assert_received {:io, "B", _}
+          result
+        end
+
+      assert result.cost_cents == nil
+
+      assert %{"availability" => "partial", "subtotal_cents" => 5} =
+               result.usage.accounting["cost"]
+
+      refute_received {:mapped, _}
+      refute_received {:io, _, _}
     end
   end
 
@@ -1094,6 +1352,8 @@ defmodule ExAgent.SequenceRunTest do
       refute_receive {:io, "C", _}
     end
   end
+
+  defp frame(record), do: record["execution"]["progress"]["runtime"]
 
   defp scope_owned_by(owner) do
     {:monitored_by, monitors} = Process.info(owner, :monitored_by)

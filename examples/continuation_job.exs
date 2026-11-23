@@ -28,15 +28,9 @@ defmodule ExAgent.Examples.ContinuationJob.Demo do
                ContinuationJob.dispatch(template.(), "queue retry", config, options)
 
       assert Agent.get(counter, & &1) == %{requests: 1, effects: 0}
-      assert {:ok, %{record: record}} = Continuation.get(store, config.id)
-      [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+      assert {:ok, [request]} = Continuation.pending_approvals(store, config.id)
 
       decision = [
-        record_id: record["record_id"],
-        revision: record["revision"],
-        operation_id: "synthetic-approval",
-        approval_id: approval_id,
-        payload_hash: approval["payload_hash"],
         actor: :unauthorized,
         authorize: fn
           :authenticated_owner, :approve, _ -> {:ok, "synthetic-owner"}
@@ -44,13 +38,13 @@ defmodule ExAgent.Examples.ContinuationJob.Demo do
         end
       ]
 
-      assert {:error, :unauthorized} = Continuation.decide(store, config.id, :approve, decision)
+      assert {:error, :unauthorized} = Continuation.decide(store, request, :approve, decision)
       assert Agent.get(counter, & &1) == %{requests: 1, effects: 0}
 
       assert {:ok, _} =
                Continuation.decide(
                  store,
-                 config.id,
+                 request,
                  :approve,
                  Keyword.put(decision, :actor, :authenticated_owner)
                )

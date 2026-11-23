@@ -1,6 +1,6 @@
 defmodule ExAgent.StoreRepoContractTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Store, Server.Snapshot}
+  alias ExAgent.{Memory, Store, Server.Snapshot}
   alias ExAgent.Message.Usage
 
   # Script only the Repo result; the real Postgres adapter constructs SQL, keys
@@ -24,6 +24,74 @@ defmodule ExAgent.StoreRepoContractTest do
   end
 
   @store {Store.Postgres, {Repo, table: "synthetic_snapshots"}}
+
+  test "Postgres rejects unreadable snapshot bytes before issuing SQL" do
+    agent = Snapshot.new(agent_id: "candidate")
+
+    assert {:error, :invalid_history} =
+             Store.save_agent_snapshot(@store, %{agent | message_history: "[3]"})
+
+    session = %ExAgent.Session.Snapshot{
+      session_id: "candidate",
+      version: 1,
+      participants: [],
+      status: :created,
+      policy_mod: "ExamplePolicy",
+      policy_version: 0,
+      policy_state: %{"__struct__" => "ExamplePolicy"}
+    }
+
+    assert {:error, :invalid_policy_version} = Store.save_session_snapshot(@store, session)
+    refute_received {:repo_query, _, _}
+  end
+
+  test "both Postgres adapters reject ambiguous table selection before Repo IO" do
+    snapshot = Snapshot.new(agent_id: "routing", history: [])
+
+    for opts <- [
+          [tabel: "archive"],
+          [table: nil],
+          [table: false],
+          [table: "archive", table: "other"],
+          [table: "archive", prefix: "extra"],
+          %{"table" => "archive"}
+        ] do
+      config = {Repo, opts}
+
+      assert {:error, {:exception, %ArgumentError{} = store_error}} =
+               Store.save_agent_snapshot({Store.Postgres, config}, snapshot)
+
+      memory_error =
+        assert_raise ArgumentError, fn ->
+          Memory.tool({Memory.Postgres, config}, scope: "routing")
+        end
+
+      for error <- [store_error, memory_error], do: refute(Exception.message(error) =~ "archive")
+      refute_received {:repo_query, _, _}
+    end
+  end
+
+  test "omitting the table inherits each adapter default and naming it selects that table" do
+    snapshot = Snapshot.new(agent_id: "routing", history: [])
+
+    for {config, snapshots, memory} <- [
+          {Repo, "exagent_snapshots", "exagent_memory"},
+          {{Repo, []}, "exagent_snapshots", "exagent_memory"},
+          {{Repo, table: "archive"}, "archive", "archive"}
+        ] do
+      assert :ok = Store.save_agent_snapshot({Store.Postgres, config}, snapshot)
+      assert_received {:repo_query, insert, ["agent:routing", _]}
+      assert String.starts_with?(insert, ~s(INSERT INTO "#{snapshots}" ))
+
+      tool = Memory.tool({Memory.Postgres, config}, scope: "routing")
+
+      assert {:ok, "The directory /memories is empty."} =
+               tool.call.(%ExAgent.RunContext{}, %{"command" => "view", "path" => "/memories"})
+
+      assert_received {:repo_query, select, ["routing"]}
+      assert select == ~s(SELECT version, data FROM "#{memory}" WHERE scope = $1)
+    end
+  end
 
   test "Postgres uses parameterized identity and actual portable bytes through the Repo boundary" do
     history = ExAgent.Test.TestingAuditRuntime.history()

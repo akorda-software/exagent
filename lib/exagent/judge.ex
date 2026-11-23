@@ -15,13 +15,16 @@ defmodule ExAgent.Judge do
 
   The reviewer sees a bounded text transcript of the conversation (the latest
   user message and the most recent entries) and the final answer, and replies
-  PASS or FAIL with feedback; a reply in another format is asked again once. On FAIL the feedback goes back to the agent, which
-  continues and answers again; that uses the `:output_retries` budget, so the
+  PASS or FAIL with feedback. For a reply in another format, Judge sends one
+  reminder using the model state returned by that review. On FAIL the feedback
+  goes back to the agent, which answers again using the `:output_retries` budget. The
   run fails with `{:unexpected_model_behavior, {:output_retries_exhausted, _}}`
-  if the answer never passes. Inside a
-  run the reviewer runs through `ExAgent.run_child/4`, so its usage counts
-  toward the run's usage and limits; with a persisted continuation it runs as a
-  separate run whose usage is not added.
+  if the answer never passes. In an ordinary run, `ExAgent.run_child/4` charges
+  the review to the run's usage and limits. With a persisted continuation the
+  review runs separately, under the scope's deadline, and its usage is not
+  added. If the run or an ancestor sets a model request, token, cost or
+  concurrency limit, validation fails before sending the review, even when
+  capacity remains.
 
   ## Review tool calls
 
@@ -46,7 +49,11 @@ defmodule ExAgent.Judge do
   (`kind` is `:output` or `:approval`).
   """
 
+  alias ExAgent.ExecutionScope
   alias ExAgent.Message.Transcript
+  alias ExAgent.Tool.OutputLimit
+
+  @max_approval_args_bytes 8_192
 
   @output_instructions """
   You review an AI agent's final answer before it reaches the user. Judge it
@@ -64,16 +71,24 @@ defmodule ExAgent.Judge do
   An output validator (see `ExAgent.new/1` `:output_validators`) that asks
   `:model` whether the final answer meets `:criteria`.
 
+  Criteria must be valid UTF-8 and contain a non-whitespace character.
+
   Options: `:model` and `:criteria` (required); `:model_settings`;
   `:max_transcript_bytes` (default `24_000`); `:on_error`, `:accept` (default)
   or `:fail`, when the reviewer fails or twice replies in another format. The
-  answer is never accepted unreviewed because the run's own deadline, usage
-  limits or cancellation stopped the reviewer.
+  run fails if its deadline, usage or concurrency limits, strict accounting,
+  or cancellation stop the reviewer. For a durable run with model limits,
+  validation detects the conflict after the executor's request and returns
+  `{:error, {:judge_failed, :continuation_child_descriptor_required}}` even
+  with `on_error: :accept`.
+  Unknown or duplicate options raise `ArgumentError` when the validator is built.
   """
   @spec output_validator(keyword()) :: ExAgent.output_validator()
   def output_validator(opts) do
-    {model, settings} = model!(opts)
-    criteria = text!(opts, :criteria)
+    keys = [:model, :criteria, :model_settings, :max_transcript_bytes, :on_error]
+    validate_options!(opts, "Judge.output_validator", keys)
+
+    {model, settings, criteria} = reviewer_options!(opts, :criteria)
     max_bytes = Keyword.get(opts, :max_transcript_bytes, 24_000)
     on_error = Keyword.get(opts, :on_error, :accept)
 
@@ -120,10 +135,18 @@ defmodule ExAgent.Judge do
   An `:approve` callback for `ExAgent.run/3` that asks `:model` whether a tool
   call follows `:policy`.
 
+  The policy must be valid UTF-8 and contain a non-whitespace character.
+
   Options: `:model` and `:policy` (required); `:model_settings`; `:escalate`, a
   `fn tool_call -> :approve | :deny end` used for ASK verdicts and reviewer
   failures (default: deny); `:timeout`, the reviewer's deadline in milliseconds
   (default `20_000`), after which the call is escalated.
+  Unknown or duplicate options raise `ArgumentError` when the callback is built.
+
+  The reviewer receives the complete JSON object, up to 8,192 encoded bytes.
+  If the arguments exceed that limit or cannot be represented as a JSON
+  object, the original call goes directly to `:escalate` (default: deny).
+  The `:approval` verdict event reports `:error` when review is unavailable.
 
   The `:approve` callback receives only the tool call, not the run, so each
   review is a separate run: its usage is not added to the run's usage, limits
@@ -133,8 +156,15 @@ defmodule ExAgent.Judge do
   """
   @spec approver(keyword()) :: (ExAgent.Message.Part.ToolCall.t() -> :approve | :deny)
   def approver(opts) do
-    {model, settings} = model!(opts)
-    policy = text!(opts, :policy)
+    validate_options!(opts, "Judge.approver", [
+      :model,
+      :policy,
+      :model_settings,
+      :escalate,
+      :timeout
+    ])
+
+    {model, settings, policy} = reviewer_options!(opts, :policy)
     escalate = Keyword.get(opts, :escalate)
     timeout = Keyword.get(opts, :timeout, 20_000)
 
@@ -147,20 +177,7 @@ defmodule ExAgent.Judge do
     reviewer = reviewer(model, settings, @approval_instructions)
 
     fn call ->
-      args =
-        case ExAgent.Message.Part.ToolCall.args_as_map(call) do
-          {:ok, map} -> Transcript.text(map)
-          :empty -> "{}"
-          _ -> Transcript.text(call.args)
-        end
-
-      prompt =
-        "Policy:\n#{policy}\n\nTool call:\nname: #{call.tool_name}\narguments:\n" <>
-          "<arguments>\n#{shorten(args, 8_192)}\n</arguments>"
-
-      deadline = System.monotonic_time(:millisecond) + timeout
-
-      case verdict(nil, reviewer, prompt, ~w(ALLOW DENY ASK), deadline: deadline) do
+      case approval_verdict(call, reviewer, policy, timeout) do
         {:ok, "ALLOW", _} ->
           telemetry(:approval, :allow)
           :approve
@@ -180,68 +197,112 @@ defmodule ExAgent.Judge do
     end
   end
 
+  defp approval_verdict(call, reviewer, policy, timeout) do
+    with {:ok, args} <- approval_args(call),
+         {:ok, json} <- Jason.encode(args),
+         true <- byte_size(json) <= @max_approval_args_bytes do
+      prompt =
+        "Policy:\n#{policy}\n\nTool call:\nname: #{call.tool_name}\narguments:\n" <>
+          "<arguments>\n#{json}\n</arguments>"
+
+      deadline = System.monotonic_time(:millisecond) + timeout
+      verdict(nil, reviewer, prompt, ~w(ALLOW DENY ASK), deadline: deadline)
+    else
+      _ -> {:error, :unreviewable_arguments}
+    end
+  end
+
+  defp approval_args(call) do
+    case ExAgent.Message.Part.ToolCall.args_as_map(call) do
+      :empty -> {:ok, %{}}
+      {:ok, map} -> ExAgent.Tool.JSON.normalize(map)
+      error -> error
+    end
+  end
+
   @doc false
   # Ask for a one-line verdict; returns the label and the rest of the reply as
   # the reason. A reply in another format is asked again once.
   def verdict(ctx, reviewer, prompt, labels, run_opts \\ []) do
-    with {:error, :invalid_verdict} <- ask(ctx, reviewer, prompt, labels, run_opts) do
-      reminder =
-        "\n\nYour previous reply did not follow the format. Reply with one line " <>
-          "that starts with exactly one of: #{Enum.join(labels, ", ")}."
-
-      ask(ctx, reviewer, prompt <> reminder, labels, run_opts)
-    end
-  end
-
-  defp ask(ctx, reviewer, prompt, labels, run_opts) do
-    result =
-      if child?(ctx),
-        do: ExAgent.run_child(ctx, reviewer, prompt, run_opts),
-        else: ExAgent.run(reviewer, prompt, run_opts)
-
-    case result do
-      {:ok, %{output: output}} when is_binary(output) -> parse(output, labels)
-      {:ok, _} -> {:error, :invalid_verdict}
+    with {:ok, first} <- run_review(ctx, reviewer, prompt, run_opts),
+         {:error, :invalid_verdict} <- parse_review(first, labels),
+         reviewer = %{reviewer | model: first.model},
+         {:ok, second} <- run_review(ctx, reviewer, prompt <> format_reminder(labels), run_opts) do
+      parse_review(second, labels)
+    else
       {:error, %ExAgent.RunError{reason: reason}} -> {:error, reason}
-      {:error, reason} -> {:error, reason}
+      result -> result
     end
   end
+
+  defp parse_review(%{output: output}, labels) when is_binary(output), do: parse(output, labels)
+  defp parse_review(_result, _labels), do: {:error, :invalid_verdict}
+
+  defp format_reminder(labels) do
+    "\n\nYour previous reply did not follow the format. Reply with one line " <>
+      "that starts with exactly one of: #{Enum.join(labels, ", ")}."
+  end
+
+  defp run_review(
+         %{execution_scope: %ExecutionScope{} = scope, continuation: writer},
+         reviewer,
+         prompt,
+         opts
+       )
+       when not is_nil(writer) do
+    with {:ok, opts} <- ExecutionScope.independent_model_options(scope, opts) do
+      ExAgent.run(reviewer, prompt, opts)
+    end
+  end
+
+  defp run_review(%{execution_scope: %ExecutionScope{}} = ctx, reviewer, prompt, opts),
+    do: ExAgent.run_child(ctx, reviewer, prompt, opts)
+
+  defp run_review(_ctx, reviewer, prompt, opts), do: ExAgent.run(reviewer, prompt, opts)
 
   @doc false
   # The reply must start with a label (optionally after markdown or a
   # "Verdict:"-style prefix) that ends at a space, end of text or `: . , — *`.
   # "Pass-fail", "pass/fail", "Allow?" and "FAILED" are not verdicts.
+  # Output verdicts also allow a closing Markdown backtick or underscores.
   def parse(output, labels) do
     pattern =
-      ~r/\A[\s*_`#>]*(?:(?:verdict|result|decision|answer)\s*[:\-]\s*[*_`]*)?([A-Za-z]+)(?=\z|[\s:.,—*])[\s*_`:.,—\-]*(.*)\z/is
+      ~r/\A[\s*_`#>]*(?:(?:verdict|result|decision|answer)\s*[:\-]\s*[*_`]*)?([A-Za-z]+)(`|__?)?(?=\z|[\s:.,—*])[\s*_`:.,—\-]*(.*)\z/is
 
-    with [_, word, reason] <- Regex.run(pattern, String.trim(output)),
+    with [_, word, closing, reason] <- Regex.run(pattern, String.trim(output)),
          word = String.upcase(word),
-         true <- word in labels do
+         true <- word in labels,
+         true <- closing == "" or word in ~w(PASS FAIL) do
       {:ok, word, reason |> String.trim() |> shorten(2_048)}
     else
       _ -> {:error, :invalid_verdict}
     end
   end
 
+  # Include the admission and accounting errors from ExecutionScope and UsageLimits.
   defp run_limit?(reason)
-       when reason in [:deadline_exceeded, :execution_scope_closed, :cancelled],
+       when reason in [
+              :deadline_exceeded,
+              :execution_scope_closed,
+              :cancelled,
+              :continuation_child_descriptor_required,
+              :cost_estimator_required,
+              :cost_unknown,
+              :invalid_cost_estimate
+            ],
        do: true
 
-  defp run_limit?(reason) when is_tuple(reason) and elem(reason, 0) == :usage_limit_exceeded,
+  defp run_limit?({reason, _, _}) when reason in [:usage_limit_exceeded, :accounting_unavailable],
     do: true
+
+  defp run_limit?({reason, _})
+       when reason in [:concurrency_limit_exceeded, :cost_estimation_failed],
+       do: true
 
   defp run_limit?(_reason), do: false
 
   defp reviewer(model, settings, instructions),
     do: ExAgent.new(model: model, instructions: instructions, model_settings: settings)
-
-  # A run child shares the parent's usage ledger, limits and cancellation; a
-  # persisted continuation needs a descriptor that a validator cannot provide.
-  defp child?(%{execution_scope: %ExAgent.ExecutionScope{}} = ctx),
-    do: is_nil(Map.get(ctx, :continuation))
-
-  defp child?(_ctx), do: false
 
   defp escalate(nil, _call), do: :deny
 
@@ -249,23 +310,38 @@ defmodule ExAgent.Judge do
     if fun.(call) == :approve, do: :approve, else: :deny
   end
 
-  defp model!(opts) do
-    model = Keyword.fetch!(opts, :model)
-    settings = Keyword.get(opts, :model_settings, [])
-    {model, settings}
-  end
+  defp validate_options!(opts, caller, keys) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "#{caller} options must be a keyword list")
 
-  defp text!(opts, key) do
-    case Keyword.fetch!(opts, key) do
-      text when is_binary(text) and text != "" -> text
-      _ -> raise ArgumentError, "#{key} must be a non-empty string"
+    case Keyword.validate(opts, keys) do
+      {:ok, _} ->
+        :ok
+
+      {:error, invalid} ->
+        raise ArgumentError, "unknown or duplicate #{caller} options: #{inspect(invalid)}"
     end
   end
+
+  @doc false
+  def reviewer_options!(opts, text_key) do
+    model = required!(opts, :model)
+    text = required!(opts, text_key)
+
+    unless is_binary(text) and String.valid?(text) and String.trim_leading(text) != "",
+      do: raise(ArgumentError, "#{text_key} must be a non-blank UTF-8 string")
+
+    {model, Keyword.get(opts, :model_settings, []), text}
+  end
+
+  # The option list can contain a model credential or a private review policy.
+  defp required!(opts, key),
+    do: Keyword.get_lazy(opts, key, fn -> raise KeyError, key: key end)
 
   defp shorten(text, max) when byte_size(text) <= max, do: text
 
   defp shorten(text, max),
-    do: ExAgent.Tool.OutputLimit.shorten(text, ExAgent.Tool.OutputLimit.new(max_bytes: max))
+    do: OutputLimit.shorten(text, OutputLimit.new(max_bytes: max), nil, "")
 
   defp telemetry(kind, verdict),
     do:

@@ -4,7 +4,102 @@ defmodule ExAgent.OutputSchemaTest do
   alias ExAgent.OutputSchema
   alias ExAgent.Test.{Receipt, Ticket, WeatherReport}
 
+  defmodule Invoice do
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    embedded_schema do
+      field(:supplier, :string)
+      field(:amount, :integer)
+    end
+
+    def changeset(source, attrs) do
+      source
+      |> cast(attrs, [:supplier, :amount])
+      |> validate_required(:supplier)
+      |> validate_required([:supplier, :amount])
+    end
+  end
+
+  defmodule DefaultEnvelope do
+    use Ecto.Schema
+
+    @primary_key false
+    embedded_schema do
+      embeds_one(:note, ExAgent.Test.DefaultOutput)
+      embeds_many(:items, ExAgent.Test.DefaultOutput)
+      embeds_many(:receipts, ExAgent.Test.ReceiptItem)
+    end
+  end
+
+  defmodule CustomEnvelope do
+    use Ecto.Schema
+
+    @primary_key false
+    embedded_schema do
+      field(:count, :integer)
+      embeds_one(:note, ExAgent.Test.ReceiptItem)
+    end
+
+    def changeset(source, attrs) do
+      _ = Map.fetch!(attrs, "note")
+
+      source
+      |> Ecto.Changeset.cast(attrs, [:count])
+      |> Ecto.Changeset.cast_embed(:note)
+    end
+  end
+
   describe "json_schema/1" do
+    test "overlapping required validations publish each field once in changeset order" do
+      schema = OutputSchema.json_schema(Invoice)
+      assert schema.required == ["supplier", "amount"]
+      assert {:ok, tool} = ExAgent.Tool.prepare(ExAgent.Tool.new(parameters_json_schema: schema))
+
+      attrs = %{"supplier" => "ACME", "amount" => 12}
+      assert {:ok, ^attrs} = ExAgent.Tool.validate_args(tool, attrs)
+
+      for field <- schema.required do
+        assert {:error, _} = ExAgent.Tool.validate_args(tool, Map.delete(attrs, field))
+      end
+    end
+
+    test "a changeset exception with embeds retains the original error and scalar cast errors" do
+      assert %{properties: %{"note" => _}} = OutputSchema.json_schema(CustomEnvelope)
+      assert {:error, errors} = OutputSchema.validate(CustomEnvelope, %{"count" => "invalid"})
+      assert Enum.any?(errors, &(&1.field == :__changeset__ and &1.message =~ "note"))
+      assert Enum.any?(errors, &(&1.field == :count))
+    end
+
+    test "the default changeset recursively casts embeds and honors the child's changeset" do
+      schema = OutputSchema.json_schema(DefaultEnvelope)
+      assert schema.required == ["note"]
+      child = OutputSchema.json_schema(ExAgent.Test.DefaultOutput)
+      assert schema.properties["note"] == child
+      assert schema.properties["items"] == %{type: "array", items: child}
+      assert {:error, [%{field: :note}]} = OutputSchema.validate(DefaultEnvelope, %{})
+
+      note = %{"name" => "First", "count" => 1}
+
+      for attrs <- [%{"note" => note}, %{"note" => note, "items" => []}] do
+        assert {:ok, %DefaultEnvelope{note: %ExAgent.Test.DefaultOutput{count: 1}, items: []}} =
+                 OutputSchema.validate(DefaultEnvelope, attrs)
+      end
+
+      assert {:error, [%{path: ["items", 0, "name"]}]} =
+               OutputSchema.validate(DefaultEnvelope, %{
+                 "note" => note,
+                 "items" => [%{"count" => 2}]
+               })
+
+      assert {:ok, %DefaultEnvelope{receipts: [%ExAgent.Test.ReceiptItem{name: "Milk"}]}} =
+               OutputSchema.validate(DefaultEnvelope, %{
+                 "note" => note,
+                 "receipts" => [%{"name" => "Milk"}]
+               })
+    end
+
     test "schemas without changeset keep the existing all-required fallback" do
       schema = OutputSchema.json_schema(ExAgent.Test.DefaultOutput)
       assert schema.required == ["name", "count"]
@@ -207,6 +302,45 @@ defmodule ExAgent.OutputSchemaTest do
   end
 
   describe "validate/2" do
+    test "mixed parameter keys yield a validation error without echoing input" do
+      attrs = %{"name" => "private-input", count: 2}
+
+      assert {:error, [%{field: :__changeset__, message: message}]} =
+               OutputSchema.validate(ExAgent.Test.DefaultOutput, attrs)
+
+      assert message =~ "field names and types"
+      refute message =~ "private-input"
+    end
+
+    test "embedded errors identify the original array index and nested object field" do
+      assert {:error, [item_error]} =
+               OutputSchema.validate(Receipt, %{"items" => [%{"name" => "Pen"}, %{"name" => " "}]})
+
+      assert item_error == %{
+               field: :name,
+               type: :required,
+               message: "can't be blank",
+               path: ["items", 1, "name"]
+             }
+
+      assert {:error, [root, child]} =
+               OutputSchema.validate(ExAgent.Test.OptionalOutput, %{
+                 "note" => "other",
+                 "detail" => %{"name" => " "}
+               })
+
+      assert root == %{field: :note, type: :inclusion, message: "is invalid"}
+      assert child == %{item_error | path: ["detail", "name"]}
+
+      assert {:error, [nested]} =
+               OutputSchema.validate(ExAgent.Test.NestedOptionalOutput, %{
+                 "detail" => %{"detail" => %{"name" => " "}},
+                 "items" => [%{}]
+               })
+
+      assert nested == %{item_error | path: ["detail", "detail", "name"]}
+    end
+
     test "valid data → struct with cast atoms for enum" do
       assert {:ok, %WeatherReport{} = wr} =
                OutputSchema.validate(WeatherReport, %{

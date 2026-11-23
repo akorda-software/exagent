@@ -3,7 +3,11 @@ defmodule ExAgent.Session.Participant do
   A member of an `ExAgent.Session`: either an `:agent` (typically backed by an
   `ExAgent.Server`) or a `:human` (a real person driving via LiveView/a channel).
 
-  Participants are identified by their `id` (any term, usually a stable string).
+  Participants are identified by their `id`. A session with a Store accepts
+  integers and valid UTF-8 strings. A session without a Store accepts any
+  non-`nil` term. The built-in turn policies compare IDs exactly, like map
+  keys. For example, `1` and `1.0` can identify two different participants
+  in a session without a Store.
   For agents, `ref` may hold a pid / registered name / app-defined handle so the
   host app can drive the agent when its turn comes. ExAgent itself never assumes
   a particular `ref` shape — the Session is agnostic.

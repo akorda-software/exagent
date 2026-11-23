@@ -25,9 +25,11 @@ defmodule ExAgent.Memory do
 
   A backend implements this behaviour over one record per scope: the whole tree
   as a map of path to text, with an integer version for compare-and-swap. Every
-  command loads the tree, applies the change and stores it only if the version is
-  unchanged, retrying a few times on conflict, so concurrent agents sharing a
-  scope never lose each other's edits. Limits keep each tree small (by default
+  edit loads the tree and stores the change only if the version is unchanged.
+  On conflict the command retries against the latest tree. A `create` based on
+  an earlier `view` can still overwrite another agent's edit to the same file.
+  Use `str_replace` for a targeted edit. It requires the old text to match
+  exactly once in the current file. Limits keep each tree small (by default
   128 KB in at most 100 files), so loading it whole is cheap.
 
     * `ExAgent.Memory.ETS` — in memory, per node; the library starts a default
@@ -42,10 +44,11 @@ defmodule ExAgent.Memory do
   narrowly, use `read_only: true` where an agent must not write, and inspect or
   clear a scope with `files/2`, `update/3` and `clear/2`.
 
-  Command errors (a missing file, an ambiguous `str_replace`, a full memory) and
-  an unavailable backend are returned to the model as text starting with
-  `Error:`, so it can correct the call or continue without memory; only a scope
-  that cannot be resolved fails the run. Telemetry event
+  Command rejections (a missing file, an ambiguous `str_replace`, a full memory)
+  and backend load failures return text starting with `Error:`. The model can
+  correct the request or continue without memory. An unconfirmed write ends the
+  run with an `:unknown` tool return and reason `:memory_write_unconfirmed`.
+  Telemetry event
   `[:exagent, :memory, :command]` reports each command with `%{count: 1}` and
   metadata `%{command, status}`, where status is `:ok`, `:rejected`, `:busy` or
   `:unavailable`; the metadata never carries the scope or file content.
@@ -64,15 +67,23 @@ defmodule ExAgent.Memory do
   @type version :: non_neg_integer()
 
   @doc """
-  Load a scope's files and version. An absent scope is `{:ok, 0, %{}}`.
+  Load a scope's files and version. Version `0` is reserved for an absent
+  scope and must be returned as `{:ok, 0, %{}}`.
+  If this callback throws a term, the host API returns
+  `{:error, {:memory_backend_throw, term}}`.
   """
   @callback load(config :: term(), scope()) :: {:ok, version(), files()} | {:error, term()}
 
   @doc """
   Store `files` only if the stored version is still `expected` (`0` means
-  absent). Returns the new version or `{:error, :conflict}`. Storing `%{}` may
-  delete the record. A backend must never give a scope a version it had before,
-  even after deleting it, or a stale writer could overwrite newer content.
+  absent). On success, return a fresh positive version even if the files
+  are identical. Positive versions are opaque and must never be reused for
+  a scope, even after deleting it. Reuse could let a stale writer overwrite
+  newer content. Storing `%{}` may leave the scope absent and return `{:ok, 0}`.
+  Use `{:error, :conflict}` when the compare-and-swap rejects the write.
+  An expected version outside the backend's representable range also conflicts.
+  A thrown term returns the same host error as in `c:load/2`. The tool
+  reports the write as unconfirmed, including when the term is `:conflict`.
   """
   @callback store(config :: term(), scope(), expected :: version(), files()) ::
               {:ok, version()} | {:error, :conflict | term()}
@@ -87,6 +98,7 @@ defmodule ExAgent.Memory do
 
   @attempts 8
 
+  @overwrite_notice "Overwrites the whole file if it exists."
   @default_description """
   Your persistent memory: a directory of text files at /memories that survives \
   across conversations. Before you start a task, view /memories to recall earlier \
@@ -98,12 +110,18 @@ defmodule ExAgent.Memory do
 
   Commands:
   - view: path; optional view_range [start, end] for a file. Lists a directory or shows a file with line numbers.
-  - create: path, file_text. Creates or overwrites a file.
+  - create: path, file_text. #{@overwrite_notice} Prefer str_replace for small edits.
   - str_replace: path, old_str, new_str. Replaces one exact, unique occurrence.
   - insert: path, insert_line, insert_text. Inserts after line insert_line (0 = top).
   - delete: path. Deletes a file or a directory.
   - rename: old_path, new_path. Renames or moves a file or a directory.\
   """
+
+  @exclusive_description String.replace(
+                           @default_description,
+                           @overwrite_notice,
+                           "Requires a new path. View an existing file before editing it."
+                         )
 
   @read_only_description """
   Your persistent memory: a directory of text files at /memories, kept from \
@@ -122,28 +140,62 @@ defmodule ExAgent.Memory do
 
     * `:scope` (required) — the scope string, or a function of the
       `ExAgent.RunContext` returning it (for example from `ctx.deps`). At most
-      200 bytes.
+      200 bytes. Keep the selector free of side effects. If it raises, throws
+      or exits, the tool fails before reading or writing memory. Its reason
+      is `{:memory_scope_failed, kind}`, where `kind` is the exception
+      module, `:throw` or `:exit`.
     * `:name` — tool name (default `"memory"`).
     * `:description` — replaces the default description and memory protocol.
     * `:read_only` — offer only `view` (default `false`).
+    * `:overwrite_on_create` — allow `create` to replace an existing file
+      (default `true`). Set to `false` to require a new path even when a
+      concurrent edit forces a retry. Ignored for a read-only tool.
     * `:max_file_bytes` — per file (default `32_000`).
     * `:max_total_bytes` — per scope (default `128_000`).
     * `:max_files` — per scope (default `100`).
 
+  Unknown or duplicate options raise `ArgumentError` when building the tool.
+
   Writes that would exceed a limit fail with a message that asks the agent to
   condense or delete content; a scope already above a limit (for example seeded
   by the host) still accepts edits that do not grow it.
+
+  For a file `view`, the first line of `view_range` must exist. A range
+  ending past the last line returns the remaining lines with their original numbers.
+  A bounded page stops rendering at the requested end line after the scope is loaded.
+  Line insertion scans to the requested position and builds the updated file
+  as a binary. New lines use CRLF when the existing file uses CRLF throughout.
   """
   @spec tool(t(), keyword()) :: Tool.t()
   def tool(memory, opts) do
     memory = normalize!(memory)
+
+    keys = [
+      :scope,
+      :name,
+      :description,
+      :read_only,
+      :overwrite_on_create,
+      :max_file_bytes,
+      :max_total_bytes,
+      :max_files
+    ]
+
+    validate_options!(opts, "Memory.tool", keys)
+
     scope = Keyword.fetch!(opts, :scope)
     read_only = Keyword.get(opts, :read_only, false)
+    overwrite_on_create = Keyword.get(opts, :overwrite_on_create, true)
 
     unless is_binary(scope) or is_function(scope, 1),
       do: raise(ArgumentError, "scope must be a string or a function of the run context")
 
     unless is_boolean(read_only), do: raise(ArgumentError, "read_only must be a boolean")
+
+    unless is_boolean(overwrite_on_create),
+      do: raise(ArgumentError, "overwrite_on_create must be a boolean")
+
+    policy = %{read_only: read_only, overwrite_on_create: overwrite_on_create}
 
     limits =
       Map.new([max_file_bytes: 32_000, max_total_bytes: 128_000, max_files: 100], fn {key,
@@ -156,23 +208,47 @@ defmodule ExAgent.Memory do
         {key, value}
       end)
 
-    default = if read_only, do: @read_only_description, else: @default_description
+    default =
+      cond do
+        read_only -> @read_only_description
+        overwrite_on_create -> @default_description
+        true -> @exclusive_description
+      end
 
     Tool.new(
       name: Keyword.get(opts, :name, "memory"),
       description: Keyword.get(opts, :description, default),
-      parameters_json_schema: schema(read_only),
+      parameters_json_schema: schema(policy),
       # Edits in one response apply in the model's order (create, then insert).
       concurrency: if(read_only, do: :parallel, else: :exclusive),
-      call: fn ctx, args ->
-        with {:ok, scope} <- resolve_scope(scope, ctx) do
-          command(memory, scope, args, limits, read_only)
-        end
-      end
+      call:
+        Tool.JSON.with_string_keys(fn ctx, args ->
+          with {:ok, scope} <- resolve_scope(scope, ctx) do
+            command(memory, scope, args, limits, policy)
+          end
+        end)
     )
   end
 
-  defp schema(read_only) do
+  defp validate_options!(opts, caller, keys) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "#{caller} options must be a keyword list")
+
+    case Keyword.validate(opts, keys) do
+      {:ok, _} ->
+        :ok
+
+      {:error, invalid} ->
+        raise ArgumentError, "unknown or duplicate #{caller} options: #{inspect(invalid)}"
+    end
+  end
+
+  defp schema(%{read_only: read_only, overwrite_on_create: overwrite_on_create}) do
+    file_text =
+      if overwrite_on_create,
+        do: "create: the full file content.",
+        else: "create: the full file content. The path must not already exist."
+
     commands =
       if read_only,
         do: ["view"],
@@ -197,7 +273,7 @@ defmodule ExAgent.Memory do
         do: properties,
         else:
           Map.merge(properties, %{
-            "file_text" => string.("create: the full file content."),
+            "file_text" => string.(file_text),
             "old_str" => string.("str_replace: the exact text to replace."),
             "new_str" => string.("str_replace: the replacement text."),
             "insert_line" => %{
@@ -224,8 +300,10 @@ defmodule ExAgent.Memory do
   defp resolve_scope(fun, ctx) do
     checked_scope(fun.(ctx))
   rescue
-    # The message could quote ctx.deps; report only the exception type.
+    # Resolver diagnostics may contain ctx.deps. Keep only the failure type.
     error -> {:error, {:memory_scope_failed, error.__struct__}}
+  catch
+    kind, _ when kind in [:throw, :exit] -> {:error, {:memory_scope_failed, kind}}
   end
 
   defp checked_scope(scope) when is_binary(scope) and scope != "" and byte_size(scope) <= 200,
@@ -239,18 +317,16 @@ defmodule ExAgent.Memory do
 
   defp checked_scope(_other), do: {:error, {:invalid_memory_scope, :not_a_string}}
 
-  # Command errors and an unavailable backend are ordinary results for the
-  # model, which can correct the call or continue without memory; telemetry
-  # tells them apart.
-  defp command(memory, scope, args, limits, read_only) do
-    {status, text} = transact(memory, scope, &Files.run(&1, args, limits, read_only))
+  # The tool outcome and the command's telemetry status serve different callers.
+  defp command(memory, scope, args, limits, policy) do
+    {status, result} = transact(memory, scope, &Files.run(&1, args, limits, policy))
 
     ExAgent.Telemetry.execute([:memory, :command], %{count: 1}, %{
       command: command_name(args),
       status: status
     })
 
-    {:ok, text}
+    result
   end
 
   @commands %{
@@ -270,25 +346,26 @@ defmodule ExAgent.Memory do
     with {:ok, version, files} <- load(memory, scope) do
       case fun.(files) do
         {:read, text} ->
-          {:ok, text}
+          {:ok, {:ok, text}}
 
         {:error, text} ->
-          {:rejected, "Error: " <> text}
+          {:rejected, {:ok, "Error: " <> text}}
 
         {:write, new_files, text} ->
           case store(memory, scope, version, new_files) do
             {:ok, _} ->
-              {:ok, text}
+              {:ok, {:ok, text}}
 
             {:error, :conflict} when attempt < @attempts ->
               backoff(attempt)
               transact(memory, scope, fun, attempt + 1)
 
             {:error, :conflict} ->
-              {:busy, "Error: memory is busy because another session is editing it. Try again."}
+              {:busy,
+               {:ok, "Error: memory is busy because another session is editing it. Try again."}}
 
             {:error, _reason} ->
-              unavailable()
+              {:unavailable, {:unknown, :memory_write_unconfirmed}}
           end
       end
     else
@@ -300,7 +377,7 @@ defmodule ExAgent.Memory do
   defp backoff(attempt), do: Process.sleep(:rand.uniform(min(2 ** attempt, 64)))
 
   defp unavailable,
-    do: {:unavailable, "Error: memory is unavailable right now. Continue without it."}
+    do: {:unavailable, {:ok, "Error: memory is unavailable right now. Continue without it."}}
 
   # ----- host API ---------------------------------------------------------------
 
@@ -314,8 +391,15 @@ defmodule ExAgent.Memory do
   Change a scope's files atomically, for seeding, migration or moderation.
 
   `fun` receives the current files and returns `{:ok, files}` or
-  `{:error, reason}`. Paths must be valid memory paths (`/memories/...`) and
-  values UTF-8 text; limits are not enforced here. Retries on conflict.
+  `{:error, reason}`. Return a plain map from valid memory paths
+  (`/memories/...`) to UTF-8 text. On a version conflict the
+  callback may run again with the latest files. Keep external effects outside it.
+  For edits prepared from a prior read, compare the current files (or their
+  digest) with what the user reviewed inside the callback. Returning
+  `{:error, :stale}` there preserves a concurrent edit.
+  Tool limits apply only to model edits. A store error other than `:conflict`
+  can follow a committed write. Confirm the outcome, for example with
+  `files/2` after the pending write settles, before repeating the edit.
   """
   @spec update(t(), scope(), (files() -> {:ok, files()} | {:error, term()})) ::
           {:ok, files()} | {:error, term()}
@@ -354,38 +438,89 @@ defmodule ExAgent.Memory do
       {:ok, memory_text} = ExAgent.Memory.preload(memory, "user:42")
       agent = ExAgent.new(model: model, instructions: base <> "\n\n" <> memory_text, tools: [tool])
 
-  Whole files are included in path order while they fit in `:max_bytes`
-  (default `8_000`); the remaining files are listed by path so the agent can view
-  them. The text marks the content as notes written in earlier sessions, not
-  instructions, but it does reach the system prompt: preload only scopes whose
-  writers you trust as much as the agent itself.
+  Whole files are included in path order by default. Pass `:priority_paths`
+  to put exact files first in the given order. Missing paths and directories
+  are skipped. Paths use the memory tool's normalization and must be unique
+  after normalization. Remaining files follow in path order.
+
+  At the first file that does not fit in `:max_bytes` (default `8_000`),
+  preloading switches to listing the remaining paths in the same order.
+  The budget counts escaped file text and its markup. The
+  path listing uses the remaining space. The surrounding instructions and
+  separators add bytes to the returned string. Preload only scopes whose
+  writers you trust as much as the agent itself, because their notes reach
+  the system prompt.
+
+  Unknown or duplicate options raise `ArgumentError` before loading memory.
   """
   @spec preload(t(), scope(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def preload(memory, scope, opts \\ []) do
+    validate_options!(opts, "Memory.preload", [:max_bytes, :priority_paths])
     max_bytes = Keyword.get(opts, :max_bytes, 8_000)
 
     unless is_integer(max_bytes) and max_bytes > 0,
       do: raise(ArgumentError, "max_bytes must be a positive integer")
 
+    ranks = priority_ranks!(Keyword.get(opts, :priority_paths, []))
+
     with {:ok, files} <- files(memory, scope) do
-      {:ok, render(files, max_bytes)}
+      {:ok, render(files, max_bytes, ranks)}
     end
   end
 
-  defp render(files, _max_bytes) when files == %{} do
+  defp priority_ranks!(paths) do
+    unless is_list(paths) and not List.improper?(paths),
+      do: raise(ArgumentError, "priority_paths must be a list of memory file paths")
+
+    root = Files.root()
+
+    Enum.reduce(paths, %{}, fn path, ranks ->
+      case Files.path(path) do
+        {:ok, file} when file != root and not is_map_key(ranks, file) ->
+          Map.put(ranks, file, map_size(ranks))
+
+        _ ->
+          raise ArgumentError, "priority_paths must contain distinct, valid memory file paths"
+      end
+    end)
+  end
+
+  defp ordered_files(files, ranks) when map_size(ranks) == 0,
+    do: Enum.sort_by(files, &elem(&1, 0))
+
+  defp ordered_files(files, ranks) do
+    Enum.sort_by(files, fn {path, _text} ->
+      case Map.fetch(ranks, path) do
+        {:ok, rank} -> {0, rank}
+        :error -> {1, path}
+      end
+    end)
+  end
+
+  @file_prefix "<file path=\""
+  @file_path_end "\">\n"
+  @file_suffix "\n</file>"
+  @file_frame_bytes byte_size(@file_prefix <> @file_path_end <> @file_suffix)
+
+  defp render(files, _max_bytes, _ranks) when files == %{} do
     "<memory>\nYour memory directory /memories is empty.\n</memory>"
   end
 
-  defp render(files, max_bytes) do
+  defp render(files, max_bytes, ranks) do
     {shown, rest, budget} =
       files
-      |> Enum.sort_by(&elem(&1, 0))
+      |> ordered_files(ranks)
       |> Enum.reduce({[], [], max_bytes}, fn {path, text}, {shown, rest, budget} ->
-        entry = "<file path=\"#{path}\">\n#{escape(text)}\n</file>"
+        if rest == [] and byte_size(text) + byte_size(path) + @file_frame_bytes <= budget do
+          entry = @file_prefix <> path <> @file_path_end <> escape(text) <> @file_suffix
+          size = byte_size(entry)
 
-        if rest == [] and byte_size(entry) <= budget,
-          do: {[entry | shown], rest, budget - byte_size(entry)},
-          else: {shown, [path | rest], budget}
+          if size <= budget,
+            do: {[entry | shown], rest, budget - size},
+            else: {shown, [path | rest], budget}
+        else
+          {shown, [path | rest], budget}
+        end
       end)
 
     "<memory>\nYour memory directory /memories, as of the start of this conversation. " <>
@@ -425,7 +560,7 @@ defmodule ExAgent.Memory do
     with :ok <- valid_scope(scope) do
       case mod.load(config, scope) do
         {:ok, version, files} when is_integer(version) and version >= 0 and is_map(files) ->
-          if Files.valid_files?(files),
+          if (version > 0 or files == %{}) and Files.valid_files?(files),
             do: {:ok, version, files},
             else: {:error, :invalid_memory_record}
 
@@ -440,11 +575,13 @@ defmodule ExAgent.Memory do
     error -> {:error, {:memory_backend_raised, Exception.message(error)}}
   catch
     :exit, reason -> {:error, {:memory_backend_exit, reason}}
+    :throw, reason -> {:error, {:memory_backend_throw, reason}}
   end
 
-  defp store({mod, config}, scope, version, files) do
-    case mod.store(config, scope, version, files) do
-      {:ok, version} when is_integer(version) -> {:ok, version}
+  defp store({mod, config}, scope, expected, files) do
+    case mod.store(config, scope, expected, files) do
+      {:ok, 0} when files == %{} -> {:ok, 0}
+      {:ok, next} when is_integer(next) and next > 0 and next != expected -> {:ok, next}
       {:error, _} = error -> error
       other -> {:error, {:invalid_memory_backend_result, other}}
     end
@@ -452,6 +589,7 @@ defmodule ExAgent.Memory do
     error -> {:error, {:memory_backend_raised, Exception.message(error)}}
   catch
     :exit, reason -> {:error, {:memory_backend_exit, reason}}
+    :throw, reason -> {:error, {:memory_backend_throw, reason}}
   end
 
   defp valid_scope(scope) do

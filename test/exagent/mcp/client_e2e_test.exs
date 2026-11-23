@@ -1,6 +1,8 @@
 defmodule ExAgent.MCP.ClientE2ETest do
   use ExUnit.Case, async: false
 
+  import ExUnit.CaptureLog
+
   alias ExAgent.MCP.Client
   alias ExAgent.Tool
 
@@ -64,6 +66,91 @@ defmodule ExAgent.MCP.ClientE2ETest do
     assert {:error, :not_ready} = Client.tools(client)
     assert :ok = Client.close(client)
     assert Port.info(port) == nil
+  end
+
+  test "the stdio child receives only its selected environment by default" do
+    parent_env = %{
+      "EXAGENT_MCP_ENV_PARENT" => "app-only",
+      "EXAGENT_MCP_ENV_EXPLICIT" => "old"
+    }
+
+    previous = Map.new(parent_env, fn {name, _} -> {name, System.get_env(name)} end)
+    System.put_env(parent_env)
+
+    on_exit(fn ->
+      Enum.each(previous, fn
+        {name, nil} -> System.delete_env(name)
+        {name, value} -> System.put_env(name, value)
+      end)
+    end)
+
+    command = System.find_executable("python3")
+    args = ["-u", "-c", python_mock_server()]
+    legacy = {~c"EXAGENT_MCP_ENV_CHARLIST", ~c"legacy"}
+
+    for {opts, parent?, explicit} <- [
+          {[env: [{"EXAGENT_MCP_ENV_EXPLICIT", "direct-é"}, legacy]], false, "direct-é"},
+          {[environment_policy: :inherit, env: [{"EXAGENT_MCP_ENV_EXPLICIT", false}, legacy]],
+           true, nil}
+        ] do
+      {:ok, client} = Client.start_link([command: command, args: args] ++ opts)
+
+      try do
+        assert {:ok, text} = Client.call_tool(client, "env_probe", %{})
+
+        assert Jason.decode!(text) == %{
+                 "parent" => parent?,
+                 "explicit" => explicit,
+                 "legacy" => true,
+                 "path" => true
+               }
+      after
+        Client.close(client)
+      end
+    end
+
+    assert System.get_env("EXAGENT_MCP_ENV_EXPLICIT") == "old"
+  end
+
+  @tag :tmp_dir
+  test "invalid stdio options and spawn failure omit environment values", %{tmp_dir: tmp_dir} do
+    Process.flag(:trap_exit, true)
+    sentinel = "synthetic-stdio-config-private"
+    missing = Path.join(tmp_dir, "nonexistent")
+    env = [{"EXAGENT_MCP_ENV_EXPLICIT", sentinel}]
+
+    cases = [
+      {[env: env], {:invalid_option, :command}},
+      {[command: missing, args: [:invalid], env: env], {:invalid_option, :args}},
+      {[command: missing, cd: :invalid, env: env], {:invalid_option, :cd}},
+      {[command: missing, environment_policy: :invalid, env: env],
+       {:invalid_option, :environment_policy}},
+      {[command: missing, environment_policy: :inherit, environment_policy: :isolated, env: env],
+       {:invalid_option, :environment_policy}},
+      {[command: missing, env: env, env: []], {:invalid_option, :env}},
+      {[command: missing, env: env], {:stdio_spawn_failed, :enoent}}
+    ]
+
+    log =
+      capture_log(fn ->
+        for {opts, reason} <- cases do
+          assert {:error, ^reason} = Client.start_link(opts)
+          refute inspect(reason) =~ sentinel
+        end
+
+        for invalid <- [
+              :malformed,
+              {"MISSING", nil},
+              {"A=B", sentinel},
+              {"NUL", [0]},
+              {<<255>>, sentinel}
+            ] do
+          assert {:error, {:invalid_option, :env}} =
+                   Client.start_link(command: missing, env: env ++ [invalid])
+        end
+      end)
+
+    refute log =~ sentinel
   end
 
   test "abnormal death of the owned Port returns errors without killing Client" do
@@ -190,7 +277,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
   # stdout. Handles initialize / tools/list / tools/call.
   defp python_mock_server do
     """
-    import sys, json
+    import sys, json, os
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -209,6 +296,14 @@ defmodule ExAgent.MCP.ClientE2ETest do
             r = {"tools": [{"name": "greet", "description": "Greet someone",
                             "inputSchema": {"type": "object",
                                             "properties": {"name": {"type": "string"}}}}]}
+        elif m == "tools/call" and req["params"].get("name") == "env_probe":
+            env = {
+                "parent": os.environ.get("EXAGENT_MCP_ENV_PARENT") == "app-only",
+                "explicit": os.environ.get("EXAGENT_MCP_ENV_EXPLICIT"),
+                "legacy": os.environ.get("EXAGENT_MCP_ENV_CHARLIST") == "legacy",
+                "path": bool(os.environ.get("PATH")),
+            }
+            r = {"content": [{"type": "text", "text": json.dumps(env)}]}
         elif m == "tools/call":
             name = (req.get("params", {}).get("arguments") or {}).get("name", "")
             r = {"content": [{"type": "text", "text": "hi " + name}]}

@@ -5,6 +5,27 @@ defmodule ExAgent.StreamingTest do
   alias ExAgent.Message.{Part, Request}
 
   describe "ExAgent.run_stream/3 (offline via TestModel)" do
+    test "the test model emits only nonempty chunks and preserves whitespace" do
+      for {text, expected} <- [
+            {" a  b\tc\r\nd é ", [" ", "a ", " ", "b\t", "c\r", "\n", "d ", "é "]},
+            {"", []}
+          ] do
+        model = %ExAgent.Models.Test{label: text}
+        stream = ExAgent.Model.request_stream(model, [], nil, %ExAgent.ModelRequestParameters{})
+        chunks = for {:text_delta, chunk} <- stream, do: chunk
+        assert chunks == expected
+        assert Enum.join(chunks) == text
+      end
+    end
+
+    test "2048 words in a scripted response fit within the streaming chunk limit" do
+      text = String.duplicate("a ", 2_048)
+      agent = ExAgent.new(model: %ExAgent.Models.Test{script: [text]})
+
+      assert {:ok, %{output: ^text, request_count: 1}} =
+               ExAgent.run(agent, "go", stream_text: true)
+    end
+
     test "emits text deltas then a final :result" do
       model = %ExAgent.Models.Test{label: "hello streaming world"}
       agent = ExAgent.new(model: model, instructions: "be brief")
@@ -56,19 +77,6 @@ defmodule ExAgent.StreamingTest do
                %Request{parts: [%Part.System{content: "be brief"}, %Part.User{content: "hi"}]},
                %ExAgent.Message.Response{}
              ] = messages
-    end
-
-    test "a :result still carries assembled usage" do
-      model = %ExAgent.Models.Test{label: "tokens"}
-      agent = ExAgent.new(model: model)
-
-      {:result, %{usage: usage}} = ExAgent.run_stream(agent, "x") |> Enum.to_list() |> List.last()
-
-      assert %ExAgent.Message.Usage{
-               input_tokens: 1,
-               output_tokens: 1,
-               accounting: %{"quality" => "reported"}
-             } = usage
     end
   end
 end

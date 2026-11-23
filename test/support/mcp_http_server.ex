@@ -217,12 +217,26 @@ defmodule ExAgent.Test.MCPHTTPServer do
     if tail == :hold, do: respond(socket, :hold), else: :gen_tcp.send(socket, "0\r\n\r\n")
   end
 
+  defp respond(socket, {:informational, blocks, final}) do
+    :ok =
+      :gen_tcp.send(
+        socket,
+        Enum.map(blocks, fn {status, headers} -> response_head(status, headers) end)
+      )
+
+    respond(socket, final)
+  end
+
   defp respond(socket, {status, headers, body}) do
-    :gen_tcp.send(socket, [
+    headers = headers ++ [{"content-length", to_string(byte_size(body))}, {"connection", "close"}]
+    :gen_tcp.send(socket, [response_head(status, headers), body])
+  end
+
+  defp response_head(status, headers) do
+    [
       "HTTP/1.1 #{status} Fixture\r\n",
       Enum.map(headers, fn {k, v} -> [k, ": ", v, "\r\n"] end),
-      "content-length: #{byte_size(body)}\r\nconnection: close\r\n\r\n",
-      body
-    ])
+      "\r\n"
+    ]
   end
 end

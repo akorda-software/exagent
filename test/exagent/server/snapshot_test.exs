@@ -150,14 +150,22 @@ defmodule ExAgent.Server.SnapshotTest do
       invalid = [
         [nil],
         [text],
+        [%{request | "parts" => %{}}],
+        [%{response | "parts" => %{}}],
         [%{request | "parts" => [nil]}],
         [%{response | "parts" => [nil]}],
         [%{request | "parts" => [response]}],
         [%{response | "parts" => [request]}],
         [%{request | "parts" => [text]}],
         [%{response | "parts" => [user]}],
-        [Map.put(response, "usage", request)]
+        [Map.put(response, "usage", request)],
+        [Map.put(response, "usage", false)]
       ]
+
+      for history <- invalid do
+        assert {:error, {:invalid_message, _}} =
+                 ExAgent.Message.from_json(Jason.encode!(history))
+      end
 
       for version <- [1, 2], history <- invalid do
         snapshot = %Snapshot{
@@ -172,21 +180,29 @@ defmodule ExAgent.Server.SnapshotTest do
       end
     end
 
-    test "protocol-looking JSON inside User/ToolReturn remains opaque application data" do
+    test "protocol-looking JSON inside user content, tool results and arguments stays opaque" do
       data = %{"__type__" => "request", "parts" => [nil]}
 
       history = [
         ExAgent.Message.new_request([
           %Part.User{content: [data]},
           %Part.ToolReturn{tool_name: "fetch", tool_call_id: "call", content: data}
+        ]),
+        ExAgent.Message.new_response([
+          %Part.ToolCall{tool_name: "process", tool_call_id: "next", args: data}
         ])
       ]
 
       snapshot = Snapshot.new(agent_id: "opaque", history: history)
       assert {:ok, restored} = Snapshot.deserialize(Snapshot.serialize(snapshot))
-      assert {:ok, [%Request{parts: [user, tool_return]}]} = Snapshot.messages(restored)
+
+      assert {:ok, [%Request{parts: [user, tool_return]}, %{parts: [call]}] = messages} =
+               Snapshot.messages(restored)
+
+      assert {:ok, ^messages} = ExAgent.Message.from_json(snapshot.message_history)
       assert user.content == [data]
       assert tool_return.content == data
+      assert call.args == data
     end
 
     test "valid v1 usage/history migrates to v4 with unknown quality and preserved subtotals" do

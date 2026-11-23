@@ -2,7 +2,7 @@ defmodule ExAgent.ServerPersistenceTest do
   # Persistence shares the app-wide ExAgent.Store.ETS table; use unique ids.
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Models.Test, Server, Store}
+  alias ExAgent.{Event, Models.Test, PubSub, Server, Store}
 
   describe "rehydration on start" do
     test "a server started against an existing snapshot restores history + usage" do
@@ -59,6 +59,37 @@ defmodule ExAgent.ServerPersistenceTest do
   end
 
   describe "crash recovery under the DynamicSupervisor" do
+    test "a replacement keeps a generated conversation ID and its subscribers" do
+      start_supervised!({Store.ETS, table: __MODULE__})
+      name = __MODULE__.Generated
+
+      opts = [
+        agent: ExAgent.new(model: %Test{label: "ok"}),
+        name: name,
+        store: {Store.ETS, __MODULE__},
+        pubsub: :local
+      ]
+
+      {:ok, pid} = ExAgent.AgentSupervisor.start_agent(opts)
+      on_exit(fn -> ExAgent.Test.TestingAuditRuntime.stop_restarted_agent(pid, name) end)
+      %{agent_id: id, emitter_id: first_emitter} = Server.health(pid)
+      assert {:ok, _} = Server.chat(pid, "first")
+      history = Server.history(pid)
+      usage = Server.usage(pid)
+      :ok = PubSub.subscribe(PubSub.normalize(:local), Event.agent_topic(id))
+
+      Process.exit(pid, :kill)
+      assert wait_for_restart(name, pid)
+      assert %{agent_id: ^id, emitter_id: replacement} = Server.health(name)
+      refute replacement == first_emitter
+      assert Server.history(name) == history
+      assert Server.usage(name) == usage
+      assert {:ok, _} = Server.chat(name, "second")
+
+      assert_receive {:exagent_event,
+                      %Event{type: :run_finished, agent_id: ^id, emitter_id: ^replacement}}
+    end
+
     test "a killed supervised server restarts with its history intact" do
       id = unique_id("crash")
       name = :"agent_#{id}"

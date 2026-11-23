@@ -6,6 +6,1894 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Target: **3.0.0**. This release changes published 2.x contracts: option
+validation, error and outcome shapes, telemetry, MCP stdio defaults and some
+persisted bindings and tool fingerprints. Grouped notes and a migration guide
+will replace this list before publication.
+
+- **Fixed** — A fresh typed approval request with an edited tool name or
+  arguments returns `{:error, :invalid_decision}` before authorization. An
+  application could previously display an edited request and still approve
+  the original stored arguments.
+
+- **Fixed** — `Memory.Postgres.store/4` returns `{:error, :conflict}` when
+  the expected version exceeds PostgreSQL's `bigint` range. Previously
+  a direct replacement or deletion with such a token raised an encoding error.
+
+- **Added** — `Memory.tool/2` accepts `overwrite_on_create: false` to reserve
+  new file names without overwriting an existing file, including when two
+  agents create the same path concurrently. The default still allows replacement.
+
+- **Changed** — PostgreSQL now filters out reserved agent keys in the
+  database when listing snapshots through an unscoped `ExAgent.Store`.
+  The Repo receives only candidate legacy agent rows.
+
+- **Fixed** — Listing agent snapshots in an ETS namespace now selects
+  candidate keys before loading snapshots. An unrelated namespace's large
+  histories no longer incur JSON decoding, and a damaged value in that
+  namespace can no longer interrupt the listing.
+  Listing through `ExAgent.Store` without a namespace also skips reserved
+  physical keys before reading their values.
+
+- **Added** — `ExAgent.Jobs.list/2` accepts a single `:status` and a
+  non-negative `:limit` for host queries. Local stores return only matching
+  jobs, newest first. Remote stores use the existing list protocol.
+
+- **Fixed** — A failing model checkpoint codec now returns a capture or
+  restore error even if it throws or exits. A failed initial capture leaves
+  the writer available and releases the uncommitted delegate's run ID.
+  Malformed dump returns report `:model_state_not_persistable`. A load
+  exception reports `:model_state_not_restorable`, including on paths that
+  previously classified a valid frame as invalid.
+
+- **Fixed** — If a custom model's `system/1` or `model_name/1` raises, throws
+  or exits during run admission, the caller receives
+  `{:model_request_failed, :invalid_model_identity}`. A persisted step can
+  retry with the same writer. Root runs and streams previously included
+  the adapter's exception or thrown term in an `:execution_failed` reason.
+
+- **Fixed** — Agent runs reject a malformed Fallback group before counting a
+  model request. Buffered runs and streams now report
+  `{:model_request_failed, {:invalid_option, field}}` even when the primary
+  candidate is invalid or the list is empty or improper. Attaching a step
+  with such a group returns an error to the continuation writer's caller.
+
+- **Fixed** — Fallback validates the mandatory model callbacks of every
+  candidate before sending a request. An unresolved catalogue entry could
+  previously raise `UndefinedFunctionError` after the primary had already
+  been called. Resolve `LLMDB.Model` entries with `ExAgent.Model.resolve/2`.
+  A candidate returning an unusable model struct with a provider error
+  now ends the request with that error and the last usable group state.
+
+- **Fixed** — Fallback stops candidate selection when the shared request
+  deadline expires, including inside nested groups. An expired request
+  previously could run every compatibility check and report a history
+  mismatch. It now returns a total timeout or the last dispatched error.
+
+- **Breaking change** — `Tool.OutputLimit` omits an oversized `:on_truncate` hint
+  and gives its space back to the preview. Earlier versions displayed the
+  prefix of the hint, which could turn a recovery ID into an unusable key.
+  Hosts relying on a visible prefix should return a concise, complete hint.
+
+- **Added** — `Tool.RepeatGuard` and `Tool.OutputLimit` accept
+  `tools: {:except, names}` to apply to every other tool, including tools
+  added to the inventory later. Applications that inspect the `tools`
+  field can now encounter this tuple. Use the earlier list form before
+  rolling back to a version that predates exclusions.
+
+- **Changed** — RepeatGuard's projected warning identifies the latest
+  matching tool call by position when a batch uses the same tool with
+  different arguments. In-flight conversations that reconstruct an
+  ambiguous warning on upgrade can see the new wording in their request prefix.
+
+- **Fixed** — Tool search recognizes keywords across Unicode camelCase
+  boundaries and keeps combining marks in words such as `खोज`. Rebuild
+  long-lived search capabilities on upgrade to index their catalogues
+  with these rules. A shortened search result can yield different matches
+  when its original query is replayed.
+
+- **Performance** — Background jobs enforce `:max_finished` using the counts
+  of all tracked jobs and of jobs still running. This avoids traversing the
+  full completion queue for each job when retaining large histories.
+
+- **Fixed** — Background jobs now report `:timeout` when the worker finishes
+  preparing its result at or after the deadline, even when the process
+  responsible for stopping the job runs late.
+
+- **Added** — `Memory.preload/3` accepts `:priority_paths` to place selected
+  notes first in the agent's initial context. These files share the same
+  byte budget as the rest of the scope.
+
+- **Added** — A paused Eval result exposes its logical `continuation_id`
+  even when grading times out or exits. A host can locate the pending
+  approval in its scoped Store using the ID from the attempt.
+
+- **Added** — Eval reports expose `summary.request_coverage` for the model
+  request subtotal, and `summary.tool_calls` with `summary.tool_call_coverage`
+  for tool-call reservations. CI can distinguish explicit zeros from
+  missing counts for each metric, including in partial results from failed runs.
+
+- **Performance** — The ETS and Postgres stores decode a snapshot's outer JSON
+  object once when loading it or checking it before a save. Long conversations
+  and sessions with large shared state benefit on both paths.
+
+- **Fixed** — The ETS and Postgres snapshot stores now check that their reader
+  can load a candidate before replacing the previous checkpoint. This protects
+  agent histories, timestamps that overflow when converted to UTC, and legacy
+  session snapshots that fail validation after normalization. Invalid candidate
+  data is reported before checking for an existing atomic record. A custom
+  session policy returning an invalid snapshot version now fails checkpoint
+  construction for every store. Callers that inspect `CheckpointError.reason`
+  receive the checkpoint constructor's `{:exception, %ArgumentError{}}`.
+  Correct the policy and retry the pending save
+  with `Session.checkpoint/1`.
+
+- **Performance** — Reading an agent snapshot in a continuation record reuses
+  the serialized message history after the snapshot codec has validated it.
+  This reduces the cost of reading long conversations, including while an
+  execution is waiting for approval.
+
+- **Fixed** — Composition and Flow validate each direct step agent's
+  `usage_limits` before opening or claiming a run, including unselected
+  branches and reads of completed workflows. Invalid limits previously could
+  terminate the Writer and its caller after an earlier step had executed.
+  A durable delegate loader that supplies invalid limits now returns a run
+  error before the child is attached. Use `nil` for no extra restriction or a
+  valid `ExAgent.UsageLimits` struct. A zero request limit is a valid quota.
+
+- **Added** — `Eval.judge/1` accepts `step: "id"` to grade the workflow's
+  final answer against a direct step's retained messages. Each evaluator can
+  select its own evidence on the same target run.
+
+- **Fixed** — Composition and Flow now reject invalid `max_history_bytes` or
+  `max_payload_bytes` on any direct step before opening or claiming the run.
+  Previously, an earlier step could execute tools, or a router could complete
+  by selecting a different branch. This also applies when rereading a completed
+  run through `resume/3`. Correct the agent default or supply a valid override
+  for that step, then reuse the same ID or current reference.
+
+- **Changed** — For a confirmed Flow selector or merge failure,
+  `RunError.partial.error_phase` now reports `:select` or `:merge`, including on
+  terminal resume. Hosts matching this field exhaustively should handle both.
+- **Fixed** — New Flow records describe the selector or merge failure in their
+  portable diagnostic. They previously attributed these failures to a tool
+  batch, even when the workflow had called no tools.
+
+- **Added** — `Eval.tool_called/2` accepts `step: "id"` to score calls in the
+  retained history of a single Composition step or Flow branch. The option
+  works with the existing argument, status and count filters.
+
+- **Fixed** — A completed Composition or Flow now preserves the token coverage
+  and price recorded for each operation in its version 2 scope ledger. A known
+  total can coexist with partial token usage. Eval reports retain the same
+  price and directional coverage. Reading an existing completed record through
+  `resume/3` applies the correction without running its steps again.
+
+- **Fixed** — Eval retains `:completed` in `run_status` when a function target
+  returns the result of a finished Composition or Flow. Earlier reports stored
+  `nil`, which is indistinguishable from a target that omitted its status.
+
+- **Performance** — A successful Flow branch now sends a small completion
+  message to its coordinator. The coordinator reads the branch output from
+  the journal, avoiding a copy of the branch's model state and message history.
+
+- **Fixed** — While waiting for branches, `Flow.run/3` and `Flow.resume/3`
+  could consume a completion message from another job in the caller's
+  mailbox. Branch replies now identify their execution attempt.
+
+- **Fixed** — Passing a Flow definition to `Composition.run/3` or
+  `Composition.resume/3` returns a run error with reason
+  `:invalid_composition_definition` before accessing the Store. Previously
+  the sequence runner could claim the continuation ID and then reject the
+  first branch. A fresh call to `Flow.run/3` can now use that ID immediately.
+
+- **Added** — Eval reports expose `summary.grading_error_runs`, the number
+  of target attempts affected by a grading error. Several grader failures
+  on the same attempt count once. `summary.errors` counts target failures.
+- **Changed** — The first line of `Eval.Report.format/1` labels target errors
+  explicitly and shows the number of attempts with grading errors when
+  positive. CI scripts that parse the old `N errors` text can read the
+  summary fields directly. Older reports without score error markers cannot
+  distinguish a grading error from a negative grade.
+
+- **Fixed** — Eval preserves a complete input or output token count when a
+  successful run reports incomplete coverage only for the other direction.
+  Previously both directions appeared partial in the result and suite
+  summary. Saved reports retain their original labels.
+
+- **Changed** — `CostGuard.estimator/1` raises `ArgumentError` when its
+  pricing map contains an unrecognized key. A misspelled rate previously
+  lowered the amount counted toward an estimated budget. For catalog rows,
+  pass just `:input_per_1k_cents` and `:output_per_1k_cents` after converting
+  the catalog's units. For JSON, map the supported field names explicitly to
+  those atoms. Omit a rate or pass `nil` to indicate that its price is unknown.
+
+- **Fixed** — An estimated budget now includes updated token counts when a
+  model stream omits a previously reported direction from a later cumulative
+  usage report. Previously the old price could allow a tool to run after the
+  updated subtotal reached the budget. A host estimator receives the earlier
+  count with partial coverage and the newly reported count with its own
+  coverage. Existing checkpoints keep their recorded prices.
+
+- **Fixed** — New Eval reports exclude a run's input or output count from
+  the suite subtotal when that dimension has `:unknown` coverage. Individual
+  results retain the original count. Older saved summaries can overstate
+  known tokens. To correct one, recompute each dimension from its rows with
+  complete or partial coverage. Formatting a saved summary uses its stored
+  subtotals.
+
+- **Changed** — Hosts can pass `{:partial, cents}` and `:unknown` to
+  `UsageLimits.check_before_request/4`. An estimated monetary limit now
+  compares the numeric subtotal and allows an unknown price subject to the
+  remaining limits. Previously both forms could produce a spurious budget
+  error. Negative prices and malformed quotes return `:invalid_cost_estimate`
+  as the error reason.
+
+- **Changed** — `CostGuard.estimator/1` returns `{:partial, cents}` when
+  only part of the usage can be priced. This includes a missing rate for one
+  used direction and token counts explicitly marked partial, even when the
+  subtotal is zero. Previously the former returned `:unknown` and the latter
+  could return a number that a host accepted as the full price. A count marked
+  unavailable yields `:unknown`, including when recalculating from legacy
+  history that lacks accounting metadata. Previously saved prices retain their
+  recorded coverage. Custom `estimate_cost` callbacks can return the same tuple.
+  Direct callers and wrappers should handle it alongside numbers and `:unknown`,
+  preserving the tag when adjusting the amount.
+
+- **Changed** — `Models.Fallback.new/1` raises `ArgumentError` if an option
+  appears twice. Previously the last value selected the candidate list or
+  retry policy. If you concatenate defaults and overrides, use
+  `Keyword.merge(defaults, overrides)` with one entry per key in each list.
+
+- **Fixed** — `Models.Fallback` counts time spent in synchronous retry
+  telemetry toward the scheduled backoff. Previously a slow handler could
+  make a retry miss its deadline even after the provider's minimum wait
+  had elapsed.
+
+- **Fixed** — When an earlier Fallback attempt failed without reporting usage,
+  `RequestError.partial_response.usage` now preserves the last attempt's tokens
+  and cost subtotal with partial coverage. Previously callers could read that
+  subtotal as the full cost in both buffered and streaming errors.
+
+- **Fixed** — When a failed adapter returns updated model state,
+  `Models.Fallback` runs that state's optional continuation preflight before
+  sending a retry. Previously it could send the history to a candidate that
+  would reject it. A target mismatch moves on to the next candidate and a
+  terminal preflight error ends the request. This also applies to streaming.
+
+- **Performance** — `Tool.OutputLimit` measures structured tool results as
+  JSON iodata. Results that fit their byte limit keep their original value
+  without allocating a contiguous copy of the encoded JSON in the hook.
+
+- **Fixed** — On a miss, `Tool.Search` labels its list of suggested names
+  as partial when the catalogue exceeds 200 tools. Queries with no searchable
+  keywords now skip scoring after checking for exact names.
+
+- **Performance** — Exact-name queries in `ExAgent.Tool.Search` stop scanning
+  once the result limit is reached or every requested name has been found.
+  Matches retain catalogue order.
+
+- **Changed** — `Eval.run/3` rejects malformed case structs before executing
+  any attempt. Previously an invalid name could prevent formatting a finished
+  report, and malformed options could reach a function target or produce
+  per-attempt errors. When building cases by hand, use a binary name, map
+  metadata and a keyword list for `:run_opts`. Function targets can still
+  use custom or repeated atom keys.
+
+- **Fixed** — Case-insensitive `Eval.equals/1` and `Eval.contains/1` now
+  match Unicode case variants such as `Straße` and `STRASSE`, and the two
+  lowercase forms of Greek sigma. Regrade affected baselines with the same
+  package version before comparing pass rates.
+
+- **Fixed** — Reviewer and advisor transcripts now mark model response parts
+  omitted during retention. Previously an imported response with all its parts
+  omitted disappeared from the transcript. Visible text and tool calls still
+  appear when only usage details were omitted.
+
+- **Fixed** — `Eval.tool_called/2` could certify zero calls from an imported
+  history whose model response parts had been omitted. It now treats the
+  visible count as a lower bound and records a grading error when that bound
+  cannot decide the criterion. A visible match still establishes presence.
+  Usage-only omissions and omitted tool result content preserve call counts.
+
+- **Changed** — `Eval.run/3` raises `ArgumentError` before running any
+  cases if an evaluator struct has an invalid name, callback or threshold.
+  Previously a negative threshold could turn every negative grade into a
+  pass and make a candidate appear to improve. When updating an evaluator,
+  keep its threshold numeric and within the inclusive range 0 to 1.
+
+- **Changed** — When evaluating an `ExAgent` target, `Eval.run/3` checks
+  the merged run options of every case before making model requests.
+  Unknown or duplicate effective keys and malformed message history raise
+  `ArgumentError` naming the case. Previously these configuration mistakes
+  counted as failed attempts and other cases could incur costs. Function
+  targets keep their own option contract.
+
+- **Fixed** — `Jobs.agent_tool/1` checks child run option names, duplicates
+  and message history before submitting work. Invalid static options raise
+  `ArgumentError` at construction. If the options callback returns malformed
+  data, the tool reports `"not_started"` without a job ID. Previously these
+  cases could create a job that failed before the child's first request.
+
+- **Fixed** — `Jobs.background/2` raises `ArgumentError` when the original
+  tool's callback and `:takes_ctx` disagree. Previously the wrapper could
+  submit a job that failed on invocation, or run a one-argument callback
+  with an invalid flag. Use `takes_ctx: true` for `fn ctx, args -> ... end`
+  and `takes_ctx: false` for `fn args -> ... end`.
+
+- **Fixed** — A successful background job could be reported as failed when
+  its JSON encoder threw or exited. `Jobs.wait/3`, `job_status` and
+  completion notifications now report success with the bounded inspect
+  representation already used when encoding raises.
+
+- **Changed** — Session sets the existing `Event.participant_id` on member
+  joins, departures, shared-state updates and turn changes. A turn change
+  identifies the incoming participant. Previously subscribers had to read
+  the ID from the payload, where it remains available for older producers.
+  Integer and string IDs retain their types.
+
+- **Fixed** — A JSON encoder throwing or exiting while the Server prepares a
+  terminal event could stop the conversation after a confirmed checkpoint
+  and leave `chat/3` reporting `:result_unconfirmed`. The caller now receives
+  its original result. The event substitutes the existing serialization
+  error marker for an unencodable output. Binary output with invalid UTF-8
+  also leaves `payload.output_text` as `nil` so the event can be encoded.
+
+- **Performance** — Starting a Session with a long explicit `:initiative`
+  order no longer scans the entire preferred list for each participant.
+  Omitted members still follow in their original roster order.
+
+- **Fixed** — Built-in Session turn policies now use the same exact ID
+  comparison as the roster. In a session without a Store, `1` and `1.0`
+  have separate turns. Previously a worker could be skipped or the current
+  participant could get a second turn when another left. An explicitly
+  configured `supervisor: false` now selects the participant with that ID.
+  Omit the option or pass `nil` to select the first participant.
+
+- **Changed** — A stored Session now restores its confirmed membership
+  when the original startup options still name an unbound participant who
+  has left. Previously the replacement failed with `:snapshot_roster_mismatch`,
+  which could exhaust the supervisor's restart limit. A surplus unbound
+  ID in the startup options is ignored. Hosts that require an exact roster
+  can compare IDs and kinds with `Session.participants/1` after startup.
+  Use `Session.join/2` for an intended addition. A kind mismatch or a
+  binding for an absent member still prevents restore.
+
+- **Fixed** — When a Session shared-state codec returns data that fails
+  JSON conversion, `CheckpointError.reason` now carries the same fixed
+  `ArgumentError` as a failing `encode/1` callback. Hosts that matched
+  Jason exceptions or thrown terms can handle the checkpoint error and
+  retry saving with `Session.checkpoint/1`. The error's `result` retains
+  the outcome of the turn.
+
+- **Changed** — With a Store, Server and Session require `:metadata` to
+  encode as a JSON object at startup. An invalid value returns
+  `{:error, {:restore_failed, :invalid_metadata}}` before the first Store
+  read or turn. Wrap scalar or list metadata in a map and replace values
+  such as functions with portable data. Checkpoints use the object captured
+  at startup and events retain the original value. If an earlier version
+  saved a snapshot with a non-object root in its metadata field, restore a
+  valid copy or start under a new ID.
+
+- **Changed** — New sessions using the `:supervisor` turn policy validate
+  the supervisor and worker rotation at startup. Previously a session could
+  confirm its first checkpoint and then fail to restore it. Put the supervisor
+  and each named worker in the initial roster, with each worker listed once.
+  To add workers later, start with the supervisor present and call
+  `Session.join/2` as they arrive. This also applies to sessions without a
+  Store. An existing invalid snapshot still requires recovery from a valid
+  copy or starting a new session.
+
+- **Added** — `Session.health/1` returns `:session_id` alongside `:namespace`
+  and `:emitter_id`. A host with the session PID can now subscribe to its
+  events even when the runtime generated the ID.
+
+- **Fixed** — A supervised Server or Session keeps its generated conversation
+  or session ID when OTP restarts the child. Previously the replacement could
+  start empty while its confirmed snapshot or pending approval remained under
+  the original ID. Each newly built child specification gets a fresh default
+  ID. Build a separate specification for each independent conversation and
+  supply an explicit ID to restore it after rebuilding the supervision tree.
+
+- **Performance** — Memory checks the resulting byte counts before joining
+  the pieces of an insertion or replacement. Rejecting growth in a large
+  host-seeded file previously allocated a second file-sized binary.
+
+- **Changed** — A memory scope selector that throws or exits now fails the
+  tool call before the backend is touched. The error identifies the failure
+  as `:throw` or `:exit` and omits the term supplied by the selector.
+  Hosts calling the tool callback directly can match
+  `{:error, {:memory_scope_failed, kind}}` in place of catching the throw or exit.
+
+- **Changed** — When a custom memory backend throws during a read or write,
+  host callers now receive `{:error, {:memory_backend_throw, term}}`. Match
+  that return value if you previously caught the throw. The memory tool lets
+  the model continue after a failed read and reports a write with a missing
+  acknowledgement as `:memory_write_unconfirmed`. Both report `:unavailable`
+  in command telemetry.
+
+- **Performance** — After loading a memory file, `view_range` locates the
+  first requested line and renders through the end of the page. Previously
+  a two-line read counted every line in the file before rendering.
+
+- **Performance** — Memory's `insert` command locates a line by byte
+  offset. Editing a large file with many short lines previously allocated
+  a list of every line and could exhaust the tool process heap.
+
+- **Performance** — Checking valid JSON objects for duplicate keys takes
+  less CPU work when decoding tool arguments and MCP messages. The check
+  uses the decoded key names, including Unicode escapes.
+
+- **Changed** — `Jobs.notify_server/2` returns `{:error, :job_running}` for a
+  running snapshot, including one returned by `Jobs.wait/3`. Previously it
+  could start a conversation turn describing an unknown error before the job
+  finished. Pass the terminal snapshot to deliver its result. For an
+  intentional progress turn, use `Server.send_message/3` with the status text
+  from `Jobs.notification/1`.
+
+- **Fixed** — Eval records a grading error when a custom evaluator wraps an
+  already explained score in a second pair. Previously the outer explanation
+  could replace the grader's reason and the run could pass. When composing
+  evaluators, return one `{score, reason}` pair and propagate grading errors
+  as `{:error, reason}`.
+
+- **Fixed** — When Judge asks a reviewer to correct a malformed verdict, the
+  second request uses the model state returned by the first. A stateful
+  reviewer could previously repeat its first reply and let an answer pass
+  under the default error policy. In scripted tests, provide two replies
+  when exercising the format retry.
+
+- **Fixed** — `Judge.approver/1` now rejects misspelled, duplicate or malformed
+  options at construction. A misspelled `:escalate` could leave an ASK verdict
+  without its human callback. Use `Keyword.merge(defaults, overrides)` when
+  replacing an option and pass run settings separately.
+
+- **Fixed** — `Judge.output_validator/1`, `Eval.judge/1` and `Judge.approver/1`
+  now reject blank or invalid UTF-8 criteria and policies at construction.
+  An invalid criterion could previously cause the default output validator
+  to accept an answer without a review. Supply non-blank UTF-8 text when
+  loading these settings from a file or environment variable.
+
+- **Fixed** — `Eval.Report.format/1` displays complete totals below 0.01
+  cents at their reported precision. A small positive cost could previously
+  appear as zero. Integer totals print exactly (`17 cents` for an integer
+  input), including amounts too large to convert to a float.
+
+- **Fixed** — Comparing repeated evaluations can now report an exact tie
+  when successes move between shared cases. Previously, rounding each
+  case's change separately could make a balanced result fail a CI check
+  for `common_case_pass_rate_delta >= 0.0`.
+
+- **Fixed** — Loading a tool return with an omission marker and a missing
+  status could turn an uncertain effect into a reported success.
+  `Message.from_json/1` now rejects that combination, including when only
+  usage details were omitted. For an affected export, restore the status
+  recorded by the producer. Unmarked legacy returns retain their default.
+
+- **Fixed** — `Eval.tool_called/2` with a status filter could credit an
+  earlier call with a later turn's tool result when a function target supplied
+  a trimmed history. A user part now closes outstanding calls at its position.
+
+- **Performance** — The default compaction estimator counts encoded JSON
+  bytes without copying each structured tool result or schema into a single
+  binary. The estimate and the threshold for summarizing stay the same.
+
+- **Fixed** — After history trimming, a shortened `Tool.Search` result could
+  offer tools from an earlier search with the same call ID. Each tool result
+  or retry now consumes its pending query, and a user part clears outstanding
+  queries. Structured results still restore their tool names independently.
+
+- **Added** — `Compaction.Summary` accepts `keep_recent: {:turns, n}` to
+  preserve complete user turns. With `{:turns, 1}`, all tool calls and
+  results from the active turn stay after the user's prompt while earlier
+  work can be summarized. The default remains six messages.
+
+- **Performance** — `Tool.RepeatGuard` uses message positions to place
+  warnings in an unmodified request history. It indexes full responses only
+  when placing a warning in a rewritten projection. This reduces work in
+  long tool loops, especially when responses contain extensive reasoning.
+
+- **Performance** — The built-in summary compactor validates the projected
+  history once per successful compaction, including on a memo hit. This saves
+  a second pass over retained tool calls and their results. Custom compactor
+  outputs still pass through the capability's validator.
+
+- **Fixed** — In agents with instructions, a conversation summary now keeps
+  later updates after the first user prompt. Previously, compaction could
+  present the original value as the most recent one. Imported histories with
+  instructions interleaved with conversation may retain more messages.
+  A cached summary that crosses one of those groups is rebuilt on demand.
+
+- **Performance** — When a summarizer returns a slice of a larger binary,
+  the compaction memo now keeps only the summary bytes. This can release
+  an entire HTTP response body while the summary remains available for reuse.
+
+- **Added** — `Compaction.Summary` accepts a two-argument `:summarize`
+  callback. It receives the messages and the run's effective deadline, so a
+  shared summarizer can bound its own model requests for each chat. Direct
+  `Summary.compact/2` calls and runs without a deadline pass `nil`.
+
+- **Fixed** — Built-in summary compaction now uses the run's remaining time
+  when waiting for a memo read or write. It also checks the deadline before
+  calling the summarizer. Previously a busy memo could delay the run by
+  seconds and trigger a new summarizer request after the deadline.
+
+- **Changed** — `Compaction.Memo.start_link/1` raises `ArgumentError` before
+  startup for unknown or duplicate options. Previously a typo in `:max_entries`
+  selected the default capacity of 1,024 conversations, and the first of two
+  limits won. Merge defaults and overrides with `Keyword.merge/2`. Supply
+  supervisor settings such as `:restart` through `Supervisor.child_spec/2`.
+
+- **Changed** — `Tool.OutputLimit.new/1` and `Tool.RepeatGuard.new/1` raise
+  `ArgumentError` for duplicate options. Previously the last value won, so
+  appending defaults could raise a byte limit, delay a repetition warning
+  or exclude a tool from either capability. Use
+  `Keyword.merge(defaults, overrides)` to choose the effective options.
+
+- **Fixed** — `Tool.Search` now offers the same tools before and after a
+  JSON history round trip when a result hook returns plain maps with atom
+  keys, such as `%{tools: [%{name: "list_logs"}]}`. An empty list also stays
+  empty. Previously the next request could omit a match or offer tools the
+  hook had removed.
+
+- **Performance** — `Tool.Search` skips keyword normalization for exact tool names
+  and counts short keyword matches without building a temporary set for each
+  field. Search results retain their catalogue order for ties.
+
+- **Performance** — When counting repeated tool calls, `Tool.RepeatGuard`
+  skips indexing responses that contain no watched call with decodable
+  arguments. This reduces work in long turns that use a mix of tools.
+
+- **Changed** — `Skills.tools/2` raises `ArgumentError` at construction for
+  unknown, duplicate or malformed options. A misspelled byte limit previously
+  selected the default, and the first of two limits won. Pass
+  `[max_file_bytes: limit]` explicitly when reading shared configuration.
+  Use `Keyword.merge/2` to combine skill-tool defaults and overrides.
+
+- **Fixed** — `load_skill` now marks a partial file list when its entry or
+  directory-depth limit leaves part of the tree unvisited, including when
+  the list contains no filenames. Load the skill again to refresh a result
+  recorded by an earlier version.
+
+- **Changed** — A compaction memo rebuilds its summary when an earlier message
+  becomes eligible, even if the cached projection would fit. Previously, a user
+  update could appear after a later tool result and reverse their meaning.
+  After a long tool-using turn, the next turn can therefore call the summarizer
+  with all eligible originals. Replace a live memo on upgrade to discard
+  summaries that may already have been generated out of order.
+
+- **Performance** — Conversation compaction selects messages for summarization
+  in one pass over validated groups, allocating positions only for eligible
+  messages. This reduces selection time on long tool-call histories.
+
+- **Changed** — The default compaction estimate now includes the native
+  output schema alongside advertised tools. An agent using
+  `output_mode: :native` can invoke its summarizer earlier, including any
+  model calls the host makes in that callback. A custom `:token_counter` still
+  supplies the entire estimate.
+
+- **Changed** — `Compaction.Summary` rejects empty and whitespace-only
+  summaries with `{:error, :invalid_summary}`. The capability sends the
+  incoming request projection in that case. A later request can retry
+  summarization, including when a live memo contains an old blank entry.
+  Return `{:no_change}` to keep the projection, or a nonblank omission
+  notice if your policy deliberately discards earlier context.
+
+- **Performance** — A tool can return small binary slices in lists or plain
+  maps, including map keys, without its conversation history keeping the
+  larger source buffers alive through those slices. Equal slices share one
+  copy within the result. Checking a structured result adds a traversal.
+
+- **Changed** — `Message.from_json/1` rejects a tool return missing its
+  `content` field. Previously, restoring and saving such a history wrote
+  JSON `null` in its place. Custom exporters must preserve explicit nulls
+  and the content field on returns with omission markers. Histories written
+  by ExAgent already include the field.
+
+- **Performance** — While collecting Eval scores, the runner releases a
+  case's private history as soon as it builds that case's report entry.
+  This reduces memory retained while waiting for later graders. The full
+  target results still accumulate before scoring starts.
+
+- **Added** — `Eval.tool_called/2` accepts a `:status` filter. Combine it
+  with `:args` to require a recorded return for the same call, even when
+  several calls to one tool share a batch. Omitting `:status` keeps the
+  existing count of requested calls.
+
+- **Changed** — A missing required option in `Eval.judge/1`,
+  `Judge.output_validator/1` or `Judge.approver/1` raises a `KeyError`
+  containing only the missing key. Its `term` field is now `nil`.
+  Read `error.key` to identify the option. Previously the exception
+  retained the supplied model, review text and settings.
+
+- **Changed** — `Eval.judge/1` and `Eval.matches/2` reject unknown or
+  duplicate options at construction. A misspelled transcript limit previously
+  let the judge use its default, and a repeated `:model` selected the first
+  reviewer. Merge defaults with `Keyword.merge(defaults, overrides)` before
+  construction. Remove any `:threshold` passed to these two constructors,
+  which previously ignored it.
+
+- **Added** — Eval callbacks can return `{:error, reason}` with a text reason
+  when grading cannot finish. The score records `error: true`, and
+  `summary.evaluators[name].errors` counts grading errors included in
+  `scored`. Use this count to check grader availability separately from the
+  quality threshold. `summary.errors` still counts target failures.
+- **Changed** — A judge without a usable verdict and a `contains` evaluator
+  with an invalid reference now fail even at threshold zero. When matching
+  entire score or summary maps, allow the additional keys. Earlier reports
+  do not record the grading-error count.
+- **Performance** — Tools validate a text result's UTF-8 bytes directly.
+  Large strings containing quotes, newlines or control characters no longer
+  require an escaped JSON copy during result validation.
+
+- **Fixed** — A live Server can restore a shortened tool search after loading
+  new code with a `Tool.Search` index built on ExAgent 2.3.0. Previously its
+  next chat could fail before reaching the model.
+
+- **Fixed** — A background job could succeed with an encoded result that
+  `job_status` could not deliver to the model. Jobs now checks the complete
+  JSON from structured results before shortening it. Malformed JSON,
+  duplicate object keys and values outside Jason's decoding limits use
+  bounded Elixir inspect text. A valid fragment keeps its original bytes.
+
+- **Added** — `Tool.Search` can discover tools by the descriptions of their
+  top-level arguments when a search by tool name, tool description and
+  argument name returns no matches. As with other ranking changes, restoring
+  a shortened search result uses the current catalogue and ranking.
+
+- **Changed** — `Jobs.start/4` rejects job names containing invalid UTF-8
+  before submission. `Jobs.background/2` and `Jobs.agent_tool/1` reject
+  them when building the tool. Previously a job could finish successfully
+  and then fail to deliver its Server notification or a readable tool status.
+  Encode binary identifiers as text before submission. Jobs already in memory
+  and submissions from older nodes retain their original names until eviction.
+
+- **Performance** — `Tool.OutputLimit` checks a binary tool result's byte
+  size before scanning its text. Results within `:max_bytes` now pass through
+  the hook without a UTF-8 scan.
+
+- **Performance** — Tool Search resolves previously discovered tools in one
+  pass over the current offer and checks the agent's inventory only for names
+  still missing. This reduces preparation time for large restored catalogues
+  and later turns with many loaded tools.
+
+- **Changed** — `Tool.Search.new/1` rejects unknown and duplicate options at
+  construction. A misspelled `:max_results` previously loaded up to five
+  tools per search. Repeating the option used its first value. Use
+  `Keyword.merge(defaults, overrides)` to set the intended limit. Malformed
+  option lists, a missing catalogue and an invalid search tool name now raise
+  the documented `ArgumentError`.
+
+- **Fixed** — Paginated MCP tool discovery now stops with
+  `{:error, :session_invalidated}` if the registered client is replaced or an
+  HTTP session reconnects between pages. Earlier versions could send the old
+  cursor to the new peer and return a catalogue assembled from both. Call
+  `Client.tools/1` again on the ready client to restart discovery.
+
+- **Changed** — MCP clients validate `:timeout` and the HTTP-only
+  `:control_timeout` before opening a transport. Configure each as an integer
+  from 1 to 4,294,967,295 milliseconds. An oversized stdio wait could previously
+  succeed with an immediate reply or fail after sending `initialize`. An
+  oversized HTTP control wait could open a session and later fail to send its
+  `DELETE` on close.
+
+- **Fixed** — `Server.chat/3` and `BoundedProcessor.shutdown/2` now validate
+  the caller's wait before sending the request. Invalid waits raise
+  `ArgumentError`. In earlier versions an oversized integer could raise
+  `:timeout_value` after delivery. If that happened, check the conversation
+  history or the processor's state before repeating the operation.
+- **Changed** — `PubSub.subscribe/2` and `unsubscribe/2` now return
+  `{:error, {:pubsub_subscription_unconfirmed, operation, module}}` when a
+  callback raises, exits, throws or returns an unexpected value. Callers that
+  rescued these failures should handle the tuple. The subscription may have
+  changed before the callback failed.
+- **Fixed** — Suspending a one-shot stream on its final result or error now
+  releases the guardian and its monitor before the consumer handles the terminal.
+- **Changed** — Run start, stop and exception metadata now include
+  `:telemetry_span_context`, an opaque string shared by the events of one
+  attempt. Handlers comparing complete metadata maps should include the new key
+  or match the fields they consume.
+- **Fixed** — Continuation pruning reports `:invalid_store_return` for a row
+  when its adapter acknowledges deletion with a retained record or receipt.
+  Custom atomic Stores must return `{:ok, %{record: nil, receipt: nil, replayed: false}}`
+  only after deleting the row at the expected revision.
+- **Changed** — A confirmed approval pause now emits `[:exagent, :run, :stop]`
+  with `status: :paused`. Successful completion emits `status: :succeeded`.
+  Filter on `:succeeded` when counting completed runs or aggregating their
+  final usage and steps. These totals include work done before the pause.
+- **Fixed** — Run start telemetry now reports Unix system time in native units.
+  Handlers that added a time offset to this field should remove that conversion.
+  Job start timestamps and stop durations now begin at admission, including task
+  startup and time spent in synchronous start handlers.
+- **Fixed** — Background jobs with names extracted from larger binaries now
+  retain only the name bytes from admission through completion.
+- **Fixed** — A custom atomic Store could return a fresh intent receipt
+  alongside a record updated by a subsequent cancellation and let model
+  dispatch proceed.
+  Inconsistent revisions now return `:invalid_store_return`. Adapters
+  should return the record committed by the same transaction for a fresh
+  write. A replay keeps the original receipt and can return a later record.
+- **Performance** — Reading an atomic continuation from ETS or PostgreSQL
+  now parses the stored row's JSON once for classification and validation.
+- **Fixed** — Store scans, continuation listing and pruning accept a
+  returned cursor longer than 4,096 bytes. Long physical keys could
+  previously prevent access to the next page. Hosts that relied on the
+  old input check should keep cursors server-side or enforce their own
+  limit at their API boundary.
+- **Performance** — ETS continuation scans skip row lookups and full key
+  decoding for keys outside the requested namespace. Each physical key
+  still counts toward the page limit.
+- **Fixed** — `Continuation.prune_page/4` can delete an eligible terminal
+  record even when a host operation already used the generated delete ID.
+  The delete still checks the scanned record ID and revision.
+- **Changed** — `Continuation.get/2` offers effect retries only for an
+  `:uncertain` agent run. Model intents also need saved request data.
+  To monitor in-flight work, inspect the intents in the record. Read fresh
+  retry bindings after recovering an expired claim.
+- **Fixed** — A late model response could overwrite a retired attempt and
+  skip its authorized retry. Reconciliation now preserves the original
+  uncertainty, including for direct model and tool Store commands. If an
+  earlier release confirmed a retired model attempt, read its receipt with
+  `Continuation.get/2` before resuming. Repeating that API call now returns
+  `:invalid_model_reconciliation`. Existing records receive no automatic repair.
+- **Changed** — `Continuation.reconcile_model/5` authorizes a portable proposal
+  before invoking the codec or adapter checks. A denied proposal returns
+  `:unauthorized` ahead of any adapter, codec or profile rejection. Data and
+  portability checks precede authorization. Authorizers may see proposals
+  that later fail validation, and the Store receipt confirms the write.
+- **Changed** — `Continuation.get/2` and `list_runs/2` report `:executing` for
+  claimed records with an unconfirmed host callback. Operator views that used
+  only `:claimed` for these records should also include `:executing`.
+- **Fixed** — Composition and Flow apply estimated cost limits to the recorded
+  subtotal before preparing a successor. When this check stops a Composition
+  step, its failure phase is `:prepare`.
+- **Fixed** — Composition can resume a recovered ready sequence at its initial
+  boundary or between steps when the completed results are available. It
+  restores recorded usage and starts the next step without replaying the
+  confirmed prefix.
+- **Changed** — Judge output validation fails in durable runs with a model
+  request, token, cost or model concurrency limit, even with capacity left
+  and `on_error: :accept`. Validation detects the conflict after the executor
+  request and before sending the review. Cancel affected in-flight records
+  and use a separate durable step for reviews that must share those limits.
+  Permitted separate reviews inherit the scope's deadline.
+- **Changed** — Advisor skips consultations in durable runs with a model
+  request, token, cost or model concurrency limit on the run or an ancestor,
+  even when capacity remains. The tool returns an unavailable note. Use a
+  continuation-aware delegation to consult another model under those limits.
+  Separate consultations that can run also honor the scope's deadline.
+- **Changed** — `Jobs.cancel/2` returns `{:error, :unavailable}` when the
+  store is observed absent before sending and `{:error, :result_unconfirmed}`
+  when cancellation has no reply. Replace exit handlers with these return
+  branches. The `cancel_job` tool reports an unconfirmed cancellation with
+  the original job ID so the agent can query its status.
+- **Performance** — Judge, Advisor and Eval defer rendering conversation
+  entries until needed for the bounded transcript.
+- **Fixed** — An approval callback that raises, throws or exits leaves the tool
+  `:not_executed`. When handling this failure, match
+  `{:tool_approval_failed, name, cause}` in `RunError.reason` in place of the
+  former `:tool_execution_failed` reason. The tool history receives a fixed notice.
+- **Fixed** — Judge stops the run when shared concurrency or strict accounting
+  prevents a verdict, including with `on_error: :accept`. The run retains
+  usage already recorded for the answer and review.
+- **Fixed** — Native JSON output rejects duplicate object keys, including
+  escaped equivalents. If a response reaches validation after resume, the
+  same check can use the run's output retry budget to request a correction.
+- **Fixed** — Fallback rejects a malformed buffered model result before tools
+  execute or a Server adopts the candidate state. Custom adapters must return
+  a `Message.Response` and a model struct on success.
+- **Fixed** — Resuming or halting a suspended run stream from a different
+  process raises `ArgumentError` before changing its progress. The process
+  that started enumeration can still resume or halt it.
+- **Changed** — Jobs limits pending and running completion notifications to
+  `max_running`, with capacity tracked separately from job execution. Starts
+  with `:notify` can return `{:error, :busy}` even when execution slots are
+  free. Retry after a notification finishes, or omit `:notify` and use job status.
+- **Fixed** — A job's timeout stops its task even while the Jobs store is
+  busy. The store preserves results the task already sent and publishes
+  terminal updates when its mailbox becomes available.
+- **Fixed** — A Session with a Store validates participant IDs at startup and
+  join. Use integers or valid UTF-8 strings. Convert other IDs to stable strings
+  in the host before starting or adding participants. Sessions without a Store
+  still accept any non-`nil` term.
+- **Fixed** — Ordinary runs publish a tool's post-hook result in progress as
+  soon as the runtime observes the task complete. A Server interrupted after
+  that update keeps the transformed result even while a sibling is still running.
+- **Fixed** — Aborting a Server run force-stops its owned task. This removes
+  the graceful shutdown wait for models trapping exits and releases the
+  shared task supervisor for other Servers.
+- **Performance** — Direct streaming runs build cumulative responses during
+  the stream only when an `:on_progress` callback receives them.
+- **Fixed** — Malformed optional model state or partial response from a custom
+  adapter no longer masks a `RequestError` or prevents the next Server turn
+  from using a valid model.
+- **Fixed** — A reserved model request rechecks shared token and cost limits
+  before dispatch, so usage reported by a sibling during an observability
+  callback or durable intent write can stop the request before provider IO.
+- **Fixed** — When a model stream fails without a new usage report, its
+  metered subtotal stays in the shared budget with partial coverage.
+  Closing the stream does not call the estimator again for that report.
+
+- **Fixed** — A terminal preflight error from a nested `Fallback` stops the
+  request before an outer retry or backup, even when its status would normally
+  trigger a retry for a dispatched request.
+
+- **Changed** — Discovered stdio MCP tools project valid JSON-RPC errors to
+  `{:jsonrpc_error, code}` and record a failed outcome. Update matches on the
+  error map in `RunError.reason`, generated callbacks and `after_tool_execute`.
+  For detailed server diagnostics, a direct `Client.call_tool/3` returns the
+  full error map. Sanitize it before logging.
+
+- **Changed** — `Client.call_tool/3` returns `{:error, :result_unconfirmed}`
+  when its GenServer call exits without a reply. Migrate `catch_exit` handlers
+  to this return and reconcile the remote effect before repeating the call.
+  A local client PID already dead before sending returns
+  `{:error, :client_not_running}`.
+
+- **Changed** — Discovered MCP HTTP tools treat 500, 502, 503, 504, 520 and
+  524 as `:unknown` outcomes. A server or proxy can return these codes after
+  the tool has run. Hosts that matched `:failed` must reconcile before
+  retrying, including during gateway outages. Use server-side idempotency for
+  effects that may be repeated. Direct calls return `{:error, {:http_status, status}}`.
+
+- **Changed** — Discovered MCP HTTP tools record `:unknown` when Finch begins
+  writing the request body and fails before a final HTTP status. Reconcile
+  these effects before retrying, including ambiguous failures on reused
+  connections. Direct calls retain their error values. Keep Finch's default
+  `TCP_NODELAY` for separate header and body writes. The request body callback
+  requires HTTP/1.1. Pools that negotiate HTTP/2 return `:http_transport_error`
+  for discovery and tool calls.
+
+- **Fixed** — MCP Streamable HTTP waits for the final HTTP response after
+  informational statuses such as 100 and 103. Only the final headers can
+  select the MCP session or content type. Informational blocks count
+  toward the response header budget.
+
+- **Changed** — Discovered Streamable HTTP tools also record `:unknown` when
+  the request receives a 2xx status other than 200 without a usable JSON-RPC
+  response. Reconcile the effect before repeating the call. Direct callers
+  receive `{:error, {:http_status, status}}` for these statuses.
+
+- **Changed** — Discovered Streamable HTTP tools record `:unknown` when the
+  local request worker exits without returning its result. Hosts that handled
+  `:http_worker_down` as a confirmed failure must reconcile the effect before
+  repeating the call. Direct `Client.call_tool/3` returns
+  `{:error, :http_worker_down}`.
+
+- **Changed** — A JSON-RPC error reply over MCP stdio requires an integer
+  `code` and string `message`. Direct callers that matched malformed error
+  strings or maps now receive `{:error, :invalid_jsonrpc}`. Discovered tools
+  record an `:unknown` outcome. Stdio ignores messages that combine `method`
+  with `result` or `error`, so the pending call can still receive its reply.
+
+- **Fixed** — Memory rejects reads that pair version `0` with files. Write
+  replies with a negative version, `0` for a nonempty scope, or the previous
+  positive version leave the tool effect `:unknown`. Custom backends must
+  return a fresh positive version even when storing identical files. Return
+  `0` only when the scope is absent.
+
+- **Changed** — `Memory.preload/3` raises `ArgumentError` for unknown,
+  duplicate or malformed options before loading memory. Use `:max_bytes`
+  for the budget and `Keyword.merge(defaults, overrides)` to combine options.
+
+- **Performance** — `Memory.preload/3` skips formatting files that fall
+  outside the displayed prefix, including files whose raw bytes exceed
+  the remaining budget. It keeps the same rendered text and ordering.
+
+- **Changed** — An unconfirmed `Memory.tool/2` write returns
+  `{:unknown, :memory_write_unconfirmed}` and stops the run. A persisted
+  continuation waits for reconciliation. Match the tool failure instead of
+  looking for warning text in a successful result. Verify the write before
+  repeating it. An immediate read can race a pending write.
+
+- **Changed** — Owned MCP stdio subprocesses inherit only a small OS runtime
+  allowlist plus explicit `:env` by default. Pass the server's credentials,
+  proxy settings or other required variables through `:env`. Select
+  `environment_policy: :inherit` to preserve full inheritance for a trusted
+  server. Advance the persisted endpoint reference version when its launch
+  environment changes. Binary environment entries now work alongside
+  charlists and `false` removals. Invalid options and spawn failures return
+  bounded reasons without including launch arguments or environment values.
+
+- **Changed** — MCP stdio rejects JSON with duplicate object keys. A response
+  with one valid ID gives a direct caller `:duplicate_json_key` and a
+  generated tool an `:unknown` outcome. Messages without a single response
+  ID are ignored. Reconcile an uncertain remote effect before retrying.
+
+- **Changed** — A stdio MCP reply containing both `result` and `error` for the
+  same request is rejected as `:invalid_jsonrpc`. A generated tool reports
+  `:unknown`. Reconcile the remote effect before retrying.
+
+- **Changed** — An unreadable MCP tool result with a matching request ID gives
+  a generated tool `:unknown` and leaves a durable effect uncertain. Reconcile
+  the remote effect before retrying. Direct `Client.call_tool/3` calls retain
+  their original format errors.
+
+- **Changed** — After a failed model request, `RunError.partial.model` holds the
+  live model state. Read it there in place of the `RequestError.model` copy in
+  `RunError.reason`. This keeps large model state from displacing the provider
+  diagnosis under the error retention limit. Direct `Model` calls still return
+  the updated state in `RequestError.model`.
+
+- **Changed** — Fallback uses the state a candidate returns in
+  `RequestError.model` for later attempts and keeps the group intact on error.
+  Hosts that reuse a Fallback's `RequestError.model` now receive the updated
+  Fallback, or `nil` when no attempt reported state.
+
+- **Changed** — Fallback reports partial usage when an earlier dispatched
+  attempt failed without reporting usage, including retries after a 429 or 503.
+  A strict token or cost budget can now stop before tools execute. An explicit
+  `:estimate_cost` callback can receive partial usage with input and output
+  subtotals. A numeric estimate for that usage counts toward estimated thresholds
+  and is reported as a subtotal rather than a full cost.
+
+- **Changed** — Persisted OpenAI and OpenRouter Chat tool profiles bind the
+  effective base URL, including when used through Fallback. Before upgrading,
+  finish pending OpenAI runs with `reasoning_mode: nil` and no binding, and
+  pending runs with an `endpoint: nil` binding, using the previous release and
+  original endpoint. Those records and later endpoint changes return
+  `:continuation_model_binding_changed`.
+
+- **Changed** — When a Fallback request fails and every remaining candidate is
+  skipped for a continuation target mismatch, the last provider error is
+  returned. Handle its HTTP status or transport error in place of the mismatch
+  previously returned in this case. An outer Fallback can use that provider
+  error to reach its own backups.
+
+- **Changed** — `Models.Fallback` returns a candidate's preflight rejection before
+  dispatch. A continuation target mismatch still advances to the next candidate.
+  For persisted runs, every candidate, including nested candidates, must implement
+  `Model.validate_resume/4`. Add the callback to custom adapters used in persisted
+  fallbacks and return `:ok` when they can accept the request. Ordinary fallbacks
+  still allow adapters without the callback.
+
+- **Fixed** — Buffered and streaming ReqLLM requests stop at the run deadline
+  even while data is arriving. Expiry during the request reports
+  `:deadline_exceeded` at the run boundary. A per-operation timeout returned
+  before the run deadline retains its model error.
+
+- **Fixed** — Ordinary runs check the reserved batch against accumulated usage
+  after tool permission checks. An exhausted budget or unavailable strict
+  accounting now skips the tool with `:not_executed`. A scope closure or deadline
+  during approval also produces `:not_executed` with its cause, replacing `:denied`.
+
+- **Changed** — `Server.abort/1`, `abort_run/2`, `set_model/2`, `reset/1` and
+  `checkpoint/1` return `{:error, :result_unconfirmed}` when the call exits
+  without a reply. Replace a catch for the call exit with a match on this tuple.
+  Confirm the original operation before repeating a cancellation or reset.
+
+- **Changed** — Session mutation calls that exit without a reply return
+  `{:error, :result_unconfirmed}`. Replace a catch for the call exit with a
+  match on this tuple. The mutation may have committed. Check the live or
+  restored Session state before resubmitting it.
+
+- **Changed** — If a failed child run reports an `:unknown` outcome in its new
+  history, the enclosing tool records `:unknown` and a standalone continuation
+  records the effect as uncertain. Match `:unknown` in place of `:failed` for
+  these effects and reconcile before repeating them. A failed background job
+  also advises checking the effect when its agent reports this evidence.
+
+- **Changed** — Tools that return `{:error, :result_unconfirmed}`,
+  `{:error, :delivery_unconfirmed}` or
+  `{:error, {:delivery_unconfirmed, job_id}}` now record `:unknown` and leave
+  persisted runs uncertain. The `RunError` retains the original cause. If you
+  matched on `:failed` for these errors, handle `:unknown` and reconcile the
+  original operation. Job callbacks returning these errors include an
+  uncertainty notice in `Job.error`.
+
+- **Fixed** — The MCP stdio client delivers complete replies from the same
+  chunk before closing the transport after a failed ping reply.
+
+- **Performance** — Continuation stores write the JSON bytes produced during
+  record capacity validation.
+
+- **Performance** — Continuation record decoding checks for duplicate JSON keys
+  in the same parse that produces the record for validation.
+
+- **Changed** — Generated MCP tools record `:unknown` when a stdio frame
+  error or a failed reply to a server ping closes the transport while an
+  already sent request is pending. Reconcile the remote effect before retrying.
+  Direct calls still return the underlying error.
+
+- **Changed** — Generated MCP tools record `:unknown` when Streamable HTTP
+  accepts a call with HTTP 200 and the client loses or cannot decode the
+  matching JSON-RPC response. Reconcile the remote effect before retrying.
+  Direct client calls and discovery retain their error reasons.
+
+- **Changed** — In Streamable HTTP, pending MCP calls and tool discovery can
+  return `{:error, :session_invalidated}` when a separate POST reports session
+  expiry. The request whose HTTP 404 is observed still returns `:session_expired`.
+  Handle both errors to reconnect explicitly. Generated tools record
+  `:session_invalidated` as `:unknown`, so reconcile the effect before retrying.
+
+- **Changed** — `Jobs.Job.error` uses an interruption message with the
+  exception class or exit kind. Run and provider errors contribute selected
+  diagnostic fields, and unconfirmed checkpoints advise checking the effect.
+  Return `{:error, "message for the reader"}` to supply deliberate failure text.
+
+- **Changed** — `Jobs.start/4` returns `{:error, :unavailable}` for a store
+  observed absent before sending and `{:error, {:delivery_unconfirmed, job_id}}`
+  when the call exits without a response. Match these results in place of
+  catching the exit. The unconfirmed job can still run.
+
+- **Changed** — Continuation decisions, recovery, reconciliation, effect retry
+  and history acknowledgement reject malformed option lists and unknown or
+  duplicate keys. This also applies to `Server.decide/3`. Use
+  `Keyword.merge(defaults, overrides)` or `Keyword.put/3` to set one value
+  per option.
+
+- **Added** — Session publishes `:session_done` on its topic when the turn
+  policy is exhausted. Subscribers that match event types exhaustively can
+  handle or ignore the new type.
+
+- **Changed** — `Server.start_link/1` and `Session.start_link/1` raise
+  `ArgumentError` for malformed option lists and unknown or duplicate keys.
+  Correct or remove unknown keys and use `Keyword.merge(defaults, overrides)`
+  to combine startup settings.
+
+- **Fixed** — Composition and Flow reject invalid step scope options before
+  opening or claiming a continuation. All supplied `:step_options` entries are
+  checked, including options for completed or unselected steps.
+
+- **Changed** — Execution scopes reject permission values other than
+  `ExAgent.Permissions` or `nil` before calling the affected agent's model.
+  Use `nil` or omit the option to add no policy. To deny all tools, use
+  `ExAgent.Permissions.new!(default: :deny)`.
+
+- **Changed** — Single-agent run, stream and resume options and Server request
+  options reject unknown or duplicate keys with `ArgumentError` before execution
+  or submission. Use `Keyword.merge(defaults, overrides)` for policies and other
+  overrides. For Server requests, correlate with `:request_id` and use its
+  published events for progress. Resume loads and validates its own record.
+
+- **Changed** — `ExAgent.new/1` raises `ArgumentError` for malformed option
+  lists and unknown or duplicate keys. Pass `:permissions`, `:deps` and
+  `:approve` in `ExAgent.run/3` or the Server request options. Use
+  `Keyword.merge(defaults, overrides)` to override constructor defaults.
+
+- **Changed** — Durable model responses with non-portable tool arguments or
+  duplicate encoded keys return `:invalid_checkpoint_response` before the
+  response is confirmed. The same evidence returns `:invalid_model_reconciliation`
+  during recovery. Use strings for custom atom values and plain maps or lists
+  for structured data. Keep object keys unique after converting atoms to strings.
+
+- **Changed** — `ToolCall.args_as_map/1` now returns a `uniqueKeys` error for
+  repeated object keys in raw JSON. ReqLLM rejects the same ambiguity when
+  decoding a tool envelope. Emit each object key once, including equivalent
+  escaped spellings. The check needs the original JSON argument text.
+
+- **Fixed** — Function call size limits apply before decoding the prepared
+  arguments. Oversized malformed arguments now record `:not_executed` with
+  a retention error and consume no corrective retry. New composition records
+  identify this rejection as `preparation_retention`.
+
+- **Fixed** — Rejected tool arguments changed by `before_tool_execute` produce
+  a fixed retry notice. Decoder and schema errors can contain the effective
+  values and remain available to the host when retries run out.
+
+- **Fixed** — Failed `before_tool_execute` hooks record a fixed diagnostic
+  for `:not_executed` in standalone agent runs. The bounded cause remains
+  available in `RunError`.
+
+- **Fixed** — Histories and continuation records use fixed notices for
+  unexpected tool exceptions, throws, and exits. Inspect the bounded
+  `RunError` cause in trusted application code for details.
+
+- **Fixed** — A duplicate declared tool name or an invalid declared tool schema
+  fails before opening a continuation. Correcting the definition lets the host
+  retry with the same ID.
+
+- **Fixed** — Restored tools are checked for callable arity and execution
+  controls before dispatch. An invalid definition in a resumed agent run
+  preserves the ready revision and its remaining active time.
+
+- **Fixed** — Restoring a continuation rejects duplicate names in either
+  the agent's tools or the list returned by `:rehydrate_tools`. A duplicate
+  can no longer select a different callback by list order.
+
+- **Fixed** — A restored agent tool batch blocked by `on_max_steps: :final`
+  returns the step-limit error before claiming the continuation or reserving
+  its remaining active time. The same reference can be used with corrected limits.
+
+- **Fixed** — When a restored tool batch stops before dispatch, its error
+  history reports confirmed tool returns within the history limit. Stored
+  receipts remain available through `Continuation.get/2`.
+
+- **Changed** — A tool returning `{:error, %ExAgent.CheckpointError{}}` records
+  an `:unknown` outcome and leaves a persisted continuation uncertain. The
+  tool message contains a fixed notice. Reconcile the effect when handling
+  this outcome in place of the former `:failed` status.
+
+- **Changed** — `Server.decide/3` returns `{:error, :result_unconfirmed}` when
+  the call exits before its reply. Match the tuple instead of catching an exit.
+  The decision may already be stored.
+
+- **Changed** — `Server.chat/3` and `resume/2` return
+  `{:error, :result_unconfirmed}` when their call exits without a result.
+  Match that tuple instead of catching a GenServer exit. Both calls wait
+  indefinitely by default. The turn may still complete or have completed.
+
+- **Changed** — `Server.send_message/3`, `steer/3` and `stream/3` return
+  `{:error, :delivery_unconfirmed}` when the admission call exits. Match that
+  tuple instead of catching a GenServer exit. The Server may still admit the turn.
+
+- **Fixed** — `Continuation.get/2` leaves `:retryable_effects` empty for
+  Composition and Flow records, where administrative effect retry is unavailable.
+
+- **Changed** — ReqLLM sends tool results that encode to a JSON string, such as
+  dates, decimals and atoms, as plain text, matching restored history. Update
+  prompts that expected JSON quotes. To include literal quotes, return text
+  that contains them.
+
+- **Fixed** — An `after_tool_execute` hook can transform result content.
+  ExAgent keeps the omission marker it recorded, so hook-supplied markers
+  can no longer invalidate history or crash a durable writer.
+
+- **Fixed** — `Continuation.reconcile_model/5` rejects missing, invalid or duplicate
+  tool call IDs with `:invalid_model_reconciliation`. An older record with an
+  invalid outstanding response is rejected on resume before tools run.
+
+- **Fixed** — A model response that cannot be encoded for a persisted
+  continuation returns a `RunError` with reason `:invalid_checkpoint_response`
+  before tools run. The model attempt remains available for recovery.
+
+- **Changed** — Tool call IDs in model responses must be UTF-8 and 1 to 512
+  bytes in all run modes. An invalid ID returns `:invalid_tool_call_id` before
+  tools run. Custom adapters can pass `nil` for a generated ID when the provider
+  supplies none.
+
+- **Changed** — `Jobs.start/4`, `Jobs.background/2`, `Jobs.agent_tool/1` and
+  `Jobs.tools/2` raise `ArgumentError` for malformed option lists or unknown
+  and duplicate keys. Use atom keys and `Keyword.merge(defaults, overrides)`
+  to replace defaults such as `:timeout`.
+
+- **Added** — Server `:tool_call_finished` events and `[:exagent, :tool, :stop]`
+  telemetry metadata now include the tool return's `:status`, so subscribers can
+  distinguish a denied call from a call whose effect is unknown.
+
+- **Fixed** — When a tool worker exits before returning its duration,
+  `:tool_call_finished` and `[:exagent, :tool, :stop]` report elapsed time
+  for the batch. Filter on `duration_measured: true` for per-call latency.
+
+- **Fixed** — A tool call that waits for a parallel execution slot now gets
+  only the time remaining until the run deadline when its task starts.
+
+- **Changed** — `ExAgent.Tool.Advisor.new/1` raises `ArgumentError` for malformed
+  option lists and unknown or duplicate keys. Use `:max_uses` for the consultation
+  limit and `Keyword.merge(defaults, overrides)` to replace an existing limit.
+
+- **Changed** — `ExAgent.Coordination.delegation_tool/2` raises `ArgumentError`
+  at construction for malformed option lists and unknown or duplicate keys.
+  Use `:prompt_arg` to name the prompt field and `Keyword.merge(defaults, overrides)`
+  when overriding a child option such as `:deadline`.
+
+- **Changed** — When a tool propagates a failed `ExAgent.run_child/4`, match
+  the parent's error as `{:tool_execution_failed, tool_name, child_reason}`.
+  The third element now carries the child's cause directly. The existing error
+  size limit still applies.
+
+- **Performance** — Queuing a prompt or retaining it in Server history now keeps
+  only the bytes in its text and attachment fields when they are slices of a
+  larger binary, such as a decoded HTTP request body.
+
+- **Performance** — When a tool returns a slice of a larger binary as its
+  result, the conversation history now retains only the bytes in the slice.
+
+- **Changed** — `ExAgent.Judge.output_validator/1` requires a keyword list and
+  raises `ArgumentError` for unknown or duplicate options. When overriding a
+  default such as `:on_error`, pass `Keyword.merge(defaults, overrides)`.
+
+- **Fixed** — Host macros can now generate `deftool` and `tool_plain`
+  declarations whose guards and bodies refer to their parameters.
+
+- **Changed** — Tool parameters annotated with `byte()` now publish the same
+  inclusive bounds as `0..255`, including inside lists. Finish pending
+  continuations that use these tools before deploying the recompiled definitions.
+
+- **Changed** — Ecto output fields declared as `{:map, type}` now advertise a
+  JSON object, including inside arrays. Each value may be `null` or match the
+  published value type. Send integer values as JSON numbers (for example, `7`).
+  Complete pending continuations using an affected schema before upgrading,
+  since their output schema fingerprint changes.
+
+- **Changed** — `Eval.evaluator/3` now requires a keyword list containing at
+  most one `:threshold` and rejects unknown options. To override a default
+  threshold, pass `Keyword.merge(defaults, overrides)`.
+
+- **Fixed** — Closing or stopping an MCP client while a generated tool is
+  waiting for its reply now records the tool outcome as `:unknown`. Reconcile
+  the remote effect before retrying the operation.
+
+- **Changed** — ExAgent now requires ReqLLM `~> 1.31.0`. When the provider
+  reports a USD charge, including zero, ReqLLM uses it ahead of catalogue
+  pricing. ExAgent still records the cost as estimated. An existing budget
+  can stop a run earlier, before its next tool or model request.
+
+- **Performance** — Eval releases failed targets' histories before scoring a
+  suite. Reports still include the error and the usage reported by each attempt.
+
+- **Changed** — Tools returned by `ExAgent.MCP.Client.tools/1` now record
+  `:unknown` when a call times out on either transport or the stdio server or
+  port closes before replying. Hosts handling persisted tool outcomes should
+  reconcile these calls with the remote system before retrying.
+
+- **Fixed** — The MCP stdio client answers server `ping` requests during
+  initialization, between calls and while a tool call is pending. Servers that
+  check client liveness can now complete the handshake or return their tool result.
+
+- **Fixed** — `Eval.equals/1` and `Eval.contains/1` raise `ArgumentError` at
+  construction for unknown or duplicate options. Pass `:trim` and
+  `:case_sensitive` as booleans, or omit them to use the evaluator's defaults.
+
+- **Security** — The approval demo requires Phoenix LiveView 1.2.14 or a later
+  1.2.x patch for the authorization fix. [Phoenix advisory](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-v4p7-3pm2-wq6c)
+
+- **Fixed** — The LiveView example reloads conversation history and continuation
+  state when the tracked turn pauses or is cancelled by another caller. Its
+  resume notice distinguishes a new pause from successful completion.
+
+- **Fixed** — Deleting an agent or session snapshot through `ExAgent.Store`
+  without a namespace now returns `{:error, reason}` for adapter exceptions,
+  exits and invalid replies, matching scoped deletes. Both delete callbacks
+  accept `:ok` or `{:error, reason}`. If confirmation is lost, the snapshot
+  may already have been deleted.
+
+- **Performance** — Listing agent snapshots for a PostgreSQL namespace now
+  reads matching rows in a single query and validates each snapshot against
+  the key returned with it.
+
+- **Security** — Schema validation now uses JSV 0.28.x and requires IDNA 8.x
+  when present. Hosts that pin IDNA 7 need to update that constraint and their
+  lockfile. JSV's diagnostic for an extra property now puts the specific
+  explanation at the property's path. [IDNA security advisory](https://cna.erlef.org/cves/CVE-2026-117678.html)
+
+- **Added** — The Hex package includes `usage-rules.md` so applications using
+  UsageRules can discover the integration guide for their installed version.
+
+- **Fixed** — `ExAgent.Models.Test` identifies the request number when a script
+  runs out or yields an unsupported response. These diagnostics use
+  `ArgumentError` and omit the scripted value.
+
+- **Fixed** — Estimated budgets now count a partial cost subtotal reported by
+  a model when the host supplies no cost estimator. A subtotal at or above
+  the budget stops the next tool batch or model request.
+
+- **Fixed** — Fallback stops checking history compatibility at the first
+  accepting model. An unused backup's preflight could exhaust the deadline
+  before a healthy primary received a nested fallback request.
+
+- **Fixed** — Memory `str_replace` now counts disjoint matches in large files
+  while keeping only the first ten locations for its ambiguity diagnostic.
+
+- **Fixed** — Local `Jobs.wait/3` and `wait_job` count time spent in the job
+  store's mailbox toward the requested wait. When that time is used up, the
+  store can return the current job status during the call's five-second grace period.
+
+- **Changed** — `Eval.Report.format/1` now lists how many times each evaluator
+  skipped, including evaluators that skipped every attempt.
+
+- **Changed** — Tool arguments annotated with `nonempty_list(T)` or `[T, ...]`
+  now require at least one element of type `T`. The untyped forms
+  `nonempty_list()` and `[...]` also require at least one element. Use
+  `list(T)` to accept empty batches. Resume continuations that recorded the
+  earlier tool schema with their original tool definition.
+
+- **Changed** — A memory file view whose range starts inside the file and ends
+  past its last line now returns the remaining numbered lines. Paginators can
+  recognize the final partial page by its length. A start past EOF still
+  returns a range error.
+
+- **Changed** — `Jobs.notify_server/2` sets the Server request ID to the job
+  ID. If the call exits, match `{:error, :delivery_unconfirmed}` in place of
+  `{:error, {:exit, reason}}`. The former exit reason could contain the full
+  job output. The Server can still process a notification after a timeout.
+  Admission errors such as `{:error, :queue_full}` retain their existing shape.
+
+- **Changed** — `Eval.tool_called/2` now raises `ArgumentError` when an option
+  is unknown or repeated, the count is invalid, or the argument filter has the
+  wrong type or arity. Use `:times` for an exact non-negative integer count and
+  `:args` for a one-argument filter. Omit `:times` or pass `nil` to require at
+  least one matching call.
+
+- **Added** — `Server.abort_run(server, run_id)` cancels the active run shown
+  in a `:run_started` event. A stale cancel button gets `{:error, :run_not_active}`
+  when a different turn has started.
+
+- **Docs** — Corrected the claim that repeating `Server.abort/1` is harmless.
+  Each call acts on the work current at the time the Server handles it.
+
+- **Changed** — Server submissions now reject invalid `:request_id` values
+  with `{:error, :invalid_request_id}` before starting or queuing work.
+  Supply 1 to 512 bytes of valid UTF-8. For an opaque binary, use
+  `Base.url_encode64(id, padding: false)` if the encoded text fits, or use a
+  hex-encoded digest. Omission, `nil` and `false` still generate an ID.
+
+- **Docs** — The PubSub catalog now lists Session pause and resume, identifies
+  the run as the source of approval requests, and explains how to read token
+  usage from `:run_finished` and observe compaction through OpenTelemetry.
+
+- **Fixed** — The Server now emits the documented `:server_request_queued`
+  event when a request enters the pending queue. Subscribers can use its
+  request ID and insertion position to show which requests are waiting.
+
+- **Fixed** — Terminal events from a continuation-enabled Server now report
+  the execution status and record revision at the end of the attempt,
+  including the revision confirmed during an abort.
+
+- **Fixed** — A continuation-enabled Server keeps its confirmed history, model,
+  usage and continuation reference when a new turn or resume returns a run
+  error before its writer registers. A failed new turn releases the queue.
+  After a failed resume, queued requests wait for explicit recovery.
+
+- **Changed** — Server requests reject malformed prompts before starting a run
+  or reserving queue space. Match `{:error, :invalid_prompt}` or
+  `{:error, {:invalid_prompt_part, index}}` at submission. Previously these
+  errors surfaced inside a `RunError` after admission and could leave a
+  continuation-enabled Server blocked before its first record existed.
+
+- **Changed** — Run and Server request functions raise `ArgumentError` in the
+  caller for a malformed `:message_history` option. Restore saved ExAgent JSON
+  with `ExAgent.Message.from_json/1` before passing the history. Previously a
+  failed Server request could replace confirmed conversation history with raw maps.
+
+- **Fixed** — `Eval.tool_called/2` and `Eval.judge/1` fail the criterion when a
+  function target supplies malformed message history. A list of raw JSON maps
+  previously looked like an empty transcript. Restore persisted ExAgent history
+  with `ExAgent.Message.from_json/1` before returning it from the target.
+
+- **Changed** — `Memory.tool/2` raises `ArgumentError` for unknown, duplicate
+  or non-atom option keys. For read-only memory, pass `read_only: true` once.
+  The misspelling `readonly: true` previously built a writable tool.
+
+- **Fixed** — Memory's `insert` command preserves CRLF line endings in files
+  that use them throughout, including when appending at the end.
+
+- **Fixed** — RepeatGuard's synthetic notes now omit the timestamp so model
+  adapters can compare the full message prefix across successive requests.
+
+- **Fixed** — Tool Search matches canonically equivalent Unicode keywords in
+  queries and catalogue entries, including composed and decomposed accents.
+
+- **Changed** — `Eval.Case.new/3` raises `ArgumentError` for malformed option
+  lists and unknown or duplicate keys. Use `:expected` for the reference answer,
+  `:metadata` for custom case attributes and `:run_opts` for target options.
+
+- **Fixed** — Native structured output now reports JSON Schema violations with
+  the same path, keyword and message as tool argument validation. These details
+  also appear in the reason when output retries are exhausted.
+
+- **Fixed** — Structured output schemas now declare integer items for arrays
+  of `:id` and string items for arrays of `:binary` or `:binary_id`, including
+  nested arrays. Send integer IDs as JSON numbers and omit null elements.
+  Fields and array items declared as `Ecto.UUID` now advertise a string with
+  `format: "uuid"`. Complete pending continuations that use an affected output
+  schema before upgrading.
+
+- **Fixed** — Structured output schemas reflect integer and float
+  `:not_equal_to` constraints from Ecto's `validate_number/3`. For example,
+  a model can now see that a calibration offset must differ from zero.
+
+- **Fixed** — Reviewer prompts now use a neutral omission notice when
+  shortening the task, reference answer or final answer. Long verdict reasons
+  use the same notice. Previously these fields were labelled as tool results.
+
+- **Fixed** — `Tool.OutputLimit` drops an invalid UTF-8 hint from
+  `:on_truncate`. Previously, the bytes before the first invalid sequence
+  could point the model to a different stored result.
+
+- **Changed** — `ExAgent.run/3`, `run!/3`, `resume/3` and the run and resume
+  streams require a keyword list for options. A string key such as
+  `"deadline"` previously allowed execution to proceed without the requested
+  deadline. Pass `deadline: value`. Malformed options raise `ArgumentError`
+  immediately, including when constructing a stream. The same check runs in the
+  caller for `ExAgent.Server.chat/3`, `send_message/3`, `steer/3`, `stream/3`
+  and `resume/2`, before a request can enter the Server's queue.
+
+- **Fixed** — `Jobs.agent_tool/1` checks that the child's `:run_opts` are a
+  keyword list. Invalid static options raise at construction. If the host's
+  function returns malformed options, the tool reports `"not_started"`
+  before submitting the job. Use atom keys such as `:deadline`.
+
+- **Changed** — `ExAgent.Jobs.start_link/1` raises `ArgumentError` before
+  starting the store if its options contain an unknown or duplicate key.
+  Correct misspelled limits and pass each option once. Hosts that share a
+  configuration list should pass only the store's options.
+
+- **Changed** — `ExAgent.run/3` and its streaming variant return
+  `:invalid_prompt` before calling the model for inputs such as `nil`, a lone
+  map, a number or an improper list. Wrap a single content part in `[part]`.
+  Encode domain data as text for the model or supply it to callbacks in `:deps`.
+  Prompt text and the string fields of content parts must be valid UTF-8.
+  Decode other character encodings in the host or send binary data as a base64 file part.
+
+- **Changed** — Single-agent runs, resumes and Server requests reject a
+  non-nil `:usage_limits` call option that previously allowed work to proceed
+  under the agent's existing budget. Move the limits to `ExAgent.new/1` or
+  pass an agent configured for that invocation. The run error reason is
+  `{:unsupported, {:run_option, :usage_limits}}`.
+
+- **Changed** — `Eval.run/3` raises `ArgumentError` for unknown or duplicate
+  suite options before starting a target. Supply each option once. If a host
+  shares a configuration list, select the suite keys with `Keyword.take/2`
+  and pass target options under `:run_opts`. Set `:timeout` and
+  `:evaluator_timeout` to durations of `1..4_294_967_295` milliseconds.
+  Larger integers now raise before any target runs.
+
+- **Documentation** — The tools guide explains how the number of online BEAM
+  schedulers limits concurrent calls within a parallel tool batch.
+
+- **Fixed** — The continuation job recipe routes a redelivery with an expired
+  lease to host recovery so the Oban demo stops snoozing that job.
+
+- **Fixed** — A tool diagnostic containing invalid UTF-8 can now be sent back
+  to the model and saved in a continuation. Invalid bytes become `?` in the
+  message history. List diagnostics that cannot be encoded as JSON retain
+  their failure or retry status.
+
+- **Added** — Tool Search uses top-level argument names when a query has no
+  matches in tool names or descriptions. On restore, a shortened search from
+  an earlier version can now find a tool by its argument names.
+  When upgrading a running node, call `ExAgent.Tool.Search.new/1` again and
+  start the replacement Server with the rebuilt agent and catalogue.
+
+- **Fixed** — `Eval.tool_called/2` counts a named call even when its arguments
+  are malformed. A `times: 0` check now fails if the model attempted that call.
+  Use `args: fn _ -> true end` to count only calls with decodable argument maps
+  (including calls with absent arguments).
+
+- **Changed** — Transcripts for reviewers and advisors now number tool calls,
+  matching results and matching runtime retries so reviewers can attribute
+  each result or correction to its call.
+  When the runtime omits a tool result, the transcript explicitly marks the missing value.
+
+- **Fixed** — A background tool or `Jobs.start/3` callback that returns
+  `{:retry, reason}` or `{:unknown, reason}` now finishes as `:failed` with
+  that diagnostic. For an unknown outcome, the message asks the caller to
+  verify the effect before retrying. Use `{:ok, value}` to return either tuple as data.
+
+- **Fixed** — `Eval.Report.format/1` replaces invalid UTF-8 in console reports
+  so a diagnostic copied from stderr can be printed alongside other failures.
+
+- **Fixed** — `Eval.contains/1` now skips empty reference terms for structured
+  outputs as well as text, preventing a false regression when the output type changes.
+
+- **Documentation** — The coordination guide explains how to retry a shared
+  state change safely when a caller or tool times out before receiving its reply.
+
+- **Fixed** — Structured output schemas now describe the types and reflected
+  constraints of virtual fields that the Ecto changeset marks as required.
+  Resume pending runs that use those definitions on the version that created
+  them. A continuation bound to the earlier output schema can report
+  `:continuation_output_changed` after upgrade.
+
+- **Fixed** — Overlapping Ecto `validate_required/2` calls now produce a valid
+  `required` list for structured output in both tool and native modes.
+
+- **Documentation** — The PostgreSQL snapshot and memory guides now explain how to serialize first-time schema creation across replicas.
+
+- **Fixed** — `Store.Postgres` and `Memory.Postgres` reject invalid table
+  options before issuing SQL. A misspelled option or an explicit `table: nil`
+  previously sent writes to the default table. Pass the Repo alone for the
+  default, or `{Repo, table: "archive"}` for a custom table.
+
+- **Fixed** — The memory tool can display a short line range from a large
+  host-seeded file without allocating a list of all its numbered lines.
+
+- **Fixed** — ReqLLM now identifies a Finch connection failure or a timed-out
+  wait for a stream event in `RequestError.transport`. With
+  `retry_transport: true`, Fallback can make another request if the failure
+  preceded the first event. The provider may bill the first attempt.
+
+- **Fixed** — A run deadline could extend a ReqLLM candidate's receive timeout
+  to the entire remaining run time. Direct and fallback requests now resolve
+  the request or instance timeout first, then cap it at the remaining time.
+  Use `nil` to inherit a timeout. An invalid selected value such as `false`
+  returns a request error before HTTP dispatch.
+
+- **Fixed** — ReqLLM rejects `max_tokens: false` before sending a streaming
+  request or a buffered request with `reasoning_mode: :none`. Use `nil` to
+  select the default of 4096 tokens in these profiles.
+
+- **Changed** — `ExAgent.Message.from_json/1` rejects histories with misplaced
+  message parts, invalid message roots or a `parts` field that is not an array.
+  Snapshots use the same checks. Custom history writers should encode an empty
+  parts list as `[]`.
+
+- **Changed** — JSON history and persisted continuations now store a tool's
+  `nil` result as null and a result such as `:settled` as `"settled"`, like
+  the same atom inside a map. Booleans keep their JSON type. Strings written by
+  earlier versions, including `"nil"` and `":settled"`, keep their exact text.
+  During a rolling upgrade, keep runs that depend on the new representations
+  on updated workers through completion. Older writers can turn null back into
+  a string or compute a different outcome hash from a live atom.
+
+- **Fixed** — Starting or resuming a persisted run now rejects an invalid
+  monotonic `:deadline` or UTC `:deadline_at` before any model call or record
+  change. Previously, combining deadlines could hide an invalid value.
+
+- **Added** — Tools and output validators can raise `ExAgent.ModelRetry` with
+  a binary `:message` keyword, using the same retry budget as the string form.
+
+- **Fixed** — If the guardian of a public run stream dies during enumeration,
+  the consumer now receives the failure without an extra one-second cleanup wait.
+  Halting also stops a worker trapping exits when its guardian dies during close.
+
+- **Added** — `deftool` and `tool_plain` derive required object properties from
+  nonempty map annotations with distinct atom field names, including maps in
+  lists. Previously these arguments accepted any JSON value. Use `any()` for
+  that behavior. For pending durable runs, retain the original tool definition
+  until they finish.
+
+- **Fixed** — A long user message could displace even a one-line tool result
+  from a reviewer's or advisor's transcript. Shortened transcripts now leave
+  room for recent activity while retaining the beginning and end of the task.
+
+- **Added** — Eval reports include `:scored`, the number of scores behind each
+  evaluator's mean and pass rate. CI can check coverage for a required criterion
+  even when other evaluators score the same cases.
+
+- Output validators and evaluation judges now recognize PASS and FAIL labels
+  formatted as inline code or with Markdown underscore emphasis. A formatted
+  FAIL reaches the output validator as feedback on the first review.
+
+- Reviewers and advisors now receive every rendered transcript entry when
+  the entries and separators fit within `:max_transcript_bytes`. Previously
+  space reserved for omission notices could cut evidence from a transcript
+  that already fit.
+
+- **Changed** — `Eval.contains/1` drops expected terms that normalize to an
+  empty string before calculating the score. An all-empty reference now
+  skips. With `trim: false`, a space still matches a literal space.
+
+- **Changed** — `ExAgent.new/1` requires positive integers for `:max_steps`
+  and `:tool_timeout` and a non-negative integer for `:output_retries`.
+  Tool definitions also require a non-negative `:max_retries`. Invalid values
+  raise `ArgumentError` at construction. Parse environment strings to integers
+  before passing them in. Previously, string limits could allow extra model
+  requests and tool calls. For `:tool_timeout`, omit the option to use 30
+  seconds or replace `:infinity` with a finite duration in milliseconds.
+
+- Tools selected by a capability now receive the same execution-control
+  checks before the model request. An invalid control fails the run with
+  `{:invalid_tool_control, name, field}`.
+
+- Structured output leaves inclusion and exclusion lists containing a
+  non-JSON choice, such as a `Decimal`, to the Ecto changeset. Decimal choices
+  previously produced string alternatives on a numeric field.
+
+- Structured output schemas now expose finite `validate_subset/3` choices on
+  scalar array items, including the stored values of mapped Ecto enums.
+
+- The Session guide shows how to reject a delayed form submission when the
+  same participant gets another turn on a draft that has since changed.
+
+- Added `ExAgent.PubSub.unsubscribe/2` for Local and Phoenix. Custom backends
+  can implement the optional callback to support callers that switch topics.
+
+- A PubSub broadcast callback that raises, exits, throws or returns an
+  unexpected value now reports `{:error, {:pubsub_broadcast_failed, module}}`.
+  Server and Session can finish their work during a bus outage. The Phoenix
+  adapter also propagates reported broadcast and subscription errors.
+
+- Eval results and summaries expose `known_cost_cents`. The formatted report
+  shows the known subtotal when a complete target cost is unavailable.
+
+- Jobs now raises `ArgumentError` before submission for configured job timeouts
+  above 4,294,967,295 ms. The maximum `Jobs.wait/3` duration is 4,294,962,295 ms
+  and the maximum `:max_wait` for job tools is 4,294,962 seconds. Lower larger
+  configured durations before upgrading, including timeouts inherited from a
+  tool wrapped with `Jobs.background/2`.
+
+- Fallback now tries the next configured model when the local retry delay
+  would exhaust the deadline, including on errors without `Retry-After`.
+  Previously it could return the primary's error with time left for a backup.
+
+- Background job notifications now escape mixed-case and uppercase
+  `job_output` tags in both results and errors sent to a Server conversation.
+
+- The memory guide clarifies that concurrent whole-file writes can overwrite
+  edits made since a previous read. The default memory tool description now
+  recommends `str_replace` for small edits.
+
+- `Memory.update/3` rejects a struct returned in place of the file map with
+  `:invalid_memory_files`. Previously an empty `MapSet` could replace existing
+  files and advance their version, and a struct such as `Date` could raise.
+
+- The asynchronous Server example now handles a persisted approval pause in
+  the same receive as completion, failure and cancellation. The event catalog
+  lists `:run_paused` and `:approval_decided`.
+
+- `Eval.Report.format/1` shows `>99%` or `<1%` when rounding an intermediate
+  pass rate would display `100%` or `0%`. This applies to both the suite and
+  each evaluator.
+
+- Tool macros now derive inclusive integer bounds from literal range
+  annotations such as `1..5` and `-3..-1`. Calls outside the declared range
+  previously passed validation and now receive an argument validation error.
+  Unions such as `-1 | 0 | 1` also preserve negative numeric literals.
+  Previously the negative branch let unrelated values through.
+
+- Inspecting an approval request now omits its tool arguments. The tool
+  name and identifiers remain available for diagnostics. Review interfaces
+  can access the full arguments through `request.args`.
+
+- A tool's `@doc` immediately before `deftool` or `tool_plain` now supplies
+  its model-facing description in notebooks, scripts and releases with
+  stripped documentation. Recompile the declaring module to embed the
+  description. Use `@doc false` to leave it absent.
+
+- Tool macros report unsupported defaults and argument patterns at compile
+  time. Previously a default could register the operator itself as a required
+  parameter. For optional arguments, define the schema with `ExAgent.Tool.new/1`
+  and handle an omitted key in the callback.
+
+- `deftool` and `tool_plain` now enforce their Elixir `when` guards on
+  direct calls and agent tool calls. Previously a call outside the guard
+  could execute the body and return success. Use an explicit JSON Schema
+  to make constraints visible to the model during argument validation.
+
+- Eval treats malformed optional usage, request, tool-call and cost metrics
+  from function targets as missing. Previously one case could abort the
+  entire report or reduce a token subtotal by supplying a negative count.
+
+- Background jobs use bounded Elixir inspect text when a result map contains
+  keys that encode to the same JSON name. Previously a JSON reader could
+  silently discard one of the values in the stored result.
+
+- Tool search splits acronym prefixes in operation names. Searching for
+  `DB instances` now finds `DescribeDBInstances`. For a partial name,
+  use its original casing or separate words instead of `dbinstances`.
+
+- Direct MCP tool calls now return a local encoding error when two Elixir
+  map keys encode to the same JSON member name, including in nested arguments.
+  Previously a server could receive both names and silently discard a value.
+
+- MCP tool calls with empty `content` now report `:invalid_tool_result`
+  if the server supplies a non-object `structuredContent`. Both transports
+  previously returned an empty success in this case.
+
+- When a changeset applies several list-based inclusion or exclusion rules
+  to one output field, the schema now lists their common allowed values and
+  all excluded values. Previously one rule could hide another from the model.
+
+- Structured output schemas now describe every dimension of nested Ecto
+  arrays. A list of maps also advertises object elements, so a model can
+  see the expected shape before it returns a result.
+
+- Structured outputs now advertise standard JSON Schema `date` and
+  `date-time` formats for Ecto dates and UTC timestamps, including array
+  elements. Local times and naive datetimes are strings and can omit the offset.
+
+- `Eval.judge/1` now shows the task text and file name when a multimodal
+  case uses Elixir atoms for its content types. A judge previously saw
+  image placeholders for both and could score an answer against the wrong task.
+
+- Elixir model adapters can use atom or string keys for background agent
+  submission, job status, waiting, cancellation, memory commands and advisor
+  questions. Previously the schema accepted atom keys, but a job call could
+  fail, memory could report a missing command, and `%{question: "..."}`
+  could abort the parent run before the advisor received the question.
+
+- Skill names now support lowercase Unicode names such as `revisión` and
+  `技能`. Constructors and directory imports normalize names to NFKC before
+  checking the 64-code-point limit and catalog uniqueness. A trailing
+  line feed previously passed validation and could leave the advertised
+  skill unusable. Remove it from affected names before importing them.
+
+- Skill discovery now rejects a `SKILL.md` whose instruction body contains
+  invalid UTF-8. Previously the model could see the skill in its catalog
+  and encounter the error only when it tried to load it.
+
+- MCP stdio discovery now returns `{:error, :invalid_tools}` if a page
+  lacks a `tools` list. Previously the client could report a partial
+  catalogue as complete. Servers with an empty page should send `"tools": []`.
+
+- MCP stdio now returns `{:error, :invalid_tool_result}` when a tool reply
+  lacks a content list or has a non-boolean `isError`. Previously a malformed
+  reply could expose envelope metadata such as `_meta` in the tool text.
+  Servers returning only structured data should send `content: []` alongside
+  `structuredContent`.
+
+- The memory tool accepts whole-valued JSON numbers for line positions.
+  A model can now read lines with `view_range: [2.0, -1.0]` or insert
+  after line `1.0` on its first attempt.
+
+- Parallel skill loads now survive history imports that put each tool result
+  in a separate message. All successfully loaded skills keep their tools and
+  their recorded instructions after compaction.
+
+- `Eval.judge/1` now calls the configured reviewer for a function target
+  that returns only its output. This can incur reviewer cost where the
+  evaluator previously failed before making a request. A malformed transcript
+  fails locally. Missing or malformed `:new_messages` also produces a short
+  `tool_called` failure reason without including the target's metadata.
+
+- The `Tool.RepeatGuard` prompt now asks the model to check the latest
+  result when a call repeats. A stateful tool can return a new value for
+  identical arguments.
+
+- `Tool.Search` now accepts exact tool names on separate lines or separated
+  by tabs. A keyword match could previously displace a named tool in these lists.
+  Elixir model adapters can also pass `%{query: "..."}` to `search_tools`.
+  Previously this passed argument validation and then failed during execution.
+  When loading older histories, a full search result keeps its recorded names.
+  A shortened result is reconstructed using the corrected query.
+
+- A local `Jobs.wait/3` call that timed out while the store was stalled could
+  suppress the job's completion notification if its caller stayed alive.
+  The store now checks the call deadline before replying to that waiter.
+
+- If casting structured output raises again while ExAgent gathers validation
+  errors, the model now receives a generic error and can use its remaining
+  output retries. Previously the second exception ended the run.
+
+- Structured outputs with `{:array, Ecto.Enum}` now advertise the allowed
+  integer or string storage values for each element. A model following the
+  schema can select a valid value on its first attempt.
+
+- Structured output now works with nested Ecto schemas that omit
+  `changeset/2`. The default requires single embeds and accepts an empty
+  or omitted embedded list. A custom changeset that raises on missing
+  input can now return a validation error even when its schema has embeds.
+
+- Macro-defined tools now validate `list(t)` arguments just like `[t]`,
+  including nested lists. Previously a scalar or an array with the wrong
+  element type could reach the callback. Use `any()` if every value is valid.
+  Before upgrading, finish durable runs that have saved the old tool definition,
+  or keep that definition available through `:rehydrate_tools` for those runs.
+
+- Structured output schemas now retain the tightest numeric bounds across
+  `validate_number/3` calls. A `Decimal` threshold previously produced an
+  invalid JSON Schema. ExAgent now leaves that threshold to the local changeset
+  and includes its exact value in the validation message.
+
+- Structured outputs now support custom Ecto validators tagged with an atom
+  or other application metadata. Schema generation skips unrecognized metadata
+  and the changeset still enforces the rule when validating the model's output.
+
+- Structured output retries now identify the invalid field inside an Ecto
+  embed. For example, an error in the second receipt item carries
+  `path: ["items", 1, "name"]`. Previously a validation failure confined to
+  embedded records could return an empty error list.
+
+- The memory tool's `str_replace` command rejects overlapping matches. For
+  example, replacing `---` in `----` previously edited the first three dashes.
+  Supply enough surrounding text to identify the intended occurrence.
+
+- Eval results retain the reported `run_status`. The summary counts
+  `paused_runs` and the text report identifies their cases and attempts.
+  Approval tests can still pass when their evaluator expects the run to pause.
+
+- `Jobs.agent_tool/1` reports a failed job with an approval message when the
+  child agent pauses. Previously it reported success with an empty result.
+  The host can review and resume the pending continuation.
+
+- `ExAgent.resume_stream/3` with a missing reference now yields one terminal
+  error. It previously started a fresh run and could invoke models and tools.
+  With valid continuation configuration, both resume APIs return
+  `:continuation_conflict` for an incomplete reference.
+
+- `Server.health/1` includes `:agent_id`. The LiveView recipe verifies both
+  the namespace and the agent ID of the resolved conversation on mount and
+  when resolving a target for a server operation. Reviewers following the same
+  request now see its approval status update when another view decides through the Server.
+
+- A tool batch rejected before dispatch because its per-return payload limit
+  is too small reports `:tool_return` with the required reservation size.
+  Insufficient space for the batch in history still reports `:history`.
+
+- An ambiguous memory `str_replace` reports the exact match count and the
+  line numbers of the first ten occurrences. Additional matches are counted
+  in the diagnostic.
+
+- ETS memory gives each stored record a fresh version across owner restarts
+  within the same VM. An in-flight update now retries against a recreated
+  scope instead of overwriting its new files.
+
+- `Models.Test` streams only nonempty text chunks. Whitespace is preserved
+  exactly. Tests that count text callbacks receive fewer events for the same
+  response, and empty separators no longer consume the run's chunk allowance.
+
+- Runs skip building intermediate progress reports when no progress callback
+  is registered. This avoids repeatedly measuring unused report data in direct
+  streaming runs that consume text deltas.
+
+- `Coordination.Flow.new/1` now rejects router and parallel definitions whose
+  portable identity exceeds 65,536 encoded JSON bytes, including the
+  fingerprint. Such definitions previously failed at binding or execution.
+  Binding an incomplete Flow struct returns `{:error, :invalid_flow_definition}`.
+
+- Background job errors replace invalid UTF-8 sequences with `?` before
+  truncation. Querying such a failure with `job_status` or `wait_job` now
+  returns the diagnostic to the agent and lets its run continue.
+
+- Eval reports count successful target runs where every configured evaluator
+  skipped in `summary.all_skipped_runs`. The console summary shows the count
+  when positive so a CI pass rate can be checked against scoring coverage.
+
+- Security fix for `Judge.approver/1`. The model may review an action only
+  when its complete JSON arguments fit in 8,192 bytes. Larger or invalid
+  arguments go directly to the configured escalation callback. The default
+  decision is denial.
+
+- Fallback checks the run deadline after a candidate's preflight, before
+  dispatching a buffered or streaming request. If the backup has run out of
+  time, the caller can still inspect the primary's error.
+
+- Finished jobs detach result and error text from larger backing binaries.
+  Direct and wrapped `ModelRetry` failures now use the same 2,048-byte
+  error limit as ordinary job failures.
+
+- A bounded transcript for a judge or advisor can retain the beginning and
+  end of a recent entry that would otherwise be dropped entirely. A byte
+  count marks the omitted middle.
+
+- `Eval.tool_called/2` counts calls with absent arguments and passes `%{}`
+  to the argument filter, matching the value the tool receives.
+
+- `Tool.RepeatGuard` now associates each warning with the occurrence that
+  triggered it, including when a model returns identical response structs.
+  Later repetitions preserve earlier warning counts in the model request.
+
+- `Jobs.wait/3` releases the wait and its timer when the caller exits or its
+  node disconnects. The job keeps running. A lost remote waiter no longer
+  suppresses a completion notification once the store observes the disconnect.
+
+- Deferred tool discovery preserves earlier matches when a later model
+  response reuses a tool call ID and the search results were shortened.
+  Restoring the conversation preserves their original discovery order.
+
+- Evaluations without evaluators skip the scoring phase and discard unused
+  target histories in the worker. A slow first case can now finish after
+  later cases without holding their histories in the runner.
+
+- `Eval.run/3` warns once before execution when evaluators share a name.
+  Reports continue pooling scores under that name in 2.x. Set a distinct
+  `:name` on each criterion before the next major version, which is planned
+  to require unique evaluator names.
+
+- Streaming HTTP failures from ReqLLM now expose their status when the stream
+  error contains a direct HTTP cause. With `Models.Fallback`, an eligible
+  429 or 503 before the first event can now trigger another request. Adapters
+  can return `RequestError.retry_after_ms` to set a minimum wait. If the
+  wait exceeds the configured ceiling or would reach the run deadline,
+  Fallback skips the remaining retries on that candidate. A backup can run
+  immediately. Applications can use `retry_statuses` to control that policy.
+
+- Jobs strips message history from its notification context at submission.
+  Argument-only tools also avoid sending the unused run context to the job
+  store. Context-aware tools retain access to the original messages.
+
+- Background submission tools return `status: "unknown"` with a queryable
+  job ID when an acknowledgement is lost. Previously they said
+  `"not_started"` and suggested retrying even if the original job then ran.
+  Match the new outcome and query `job_status`. Upgrade remote job stores
+  before their clients.
+
+- PostgreSQL continuation scans omit other namespaces' canonical row bodies
+  before returning the physical page to the application. Existing cursors,
+  page limits and Store schemas continue to work.
+
+- Evaluation results and summaries expose `token_coverage` for input and
+  output. The text report labels unknown counts and partial subtotals.
+  Existing numeric subtotal fields remain available to CI consumers.
+
+- `ExAgent.Eval.Report.compare/2` also returns `common_case_count` and
+  `common_case_pass_rate_delta`. CI can distinguish changes in performance
+  on shared cases from changes caused by adding or removing cases.
+
+- `ExAgent.Continuation.list_runs/2` lists a bounded page of execution
+  summaries in a scoped Store, optionally filtering by status. A reviewer
+  can discover pending work across agent IDs before opening a specific request.
+
+- Applications can list pending tool decisions with
+  `ExAgent.Continuation.pending_approvals/2` and submit the returned request to
+  `decide/4` with their authenticated actor and authorizer. A fully approved
+  request returns the reference to resume. Existing ID-based callers continue
+  to receive the original Store receipt.
+- Added a runnable LiveView/Oban/PostgreSQL restart demo under
+  `examples/approval_demo` and task-oriented model configurations in the model guide.
+
 ## [2.3.0]
 
 Feature release, 2026-11-17. Additive: no published signature, default or

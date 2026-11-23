@@ -1,4 +1,6 @@
 defmodule ExAgent.CompositionToolRestoreFixture do
+  import ExUnit.Assertions, only: [assert: 2]
+
   alias ExAgent.{ExecutionScope, Message, Store, Tool}
   alias ExAgent.Continuation.{Record, Writer}
   alias ExAgent.Coordination.Composition
@@ -294,18 +296,26 @@ defmodule ExAgent.CompositionToolRestoreFixture do
   def capture(table, opts \\ []) do
     definition = definition(opts)
     config = config(table, definition, opts)
+    # Shorten the wait for recovery of the captured record. Reuse the regular
+    # lease when the caller resumes with the returned configuration.
+    capture_config = %{config | lease_ms: opts[:lease_ms] || 1_000}
     {:ok, scope} = ExecutionScope.start_structural("root", opts[:root_options] || [])
 
     # Historical format 9 is seeded through CAS and checked by the record codec.
     {:ok, writer, _} =
       ExAgent.LegacyStructuralFixture.open(
         %{run_id: "root", execution_scope: scope, input: "probe"},
-        config
+        capture_config
       )
 
     try do
       result = ExAgent.run_composition_step(writer, definition, "A", opts[:run_options] || [])
       {:ok, record} = Store.load_record(config.store, :agent, config.id)
+      lease_until = record["execution"]["lease_until"]
+
+      assert is_nil(lease_until) or lease_until > System.system_time(:millisecond),
+             "preparation exceeded its lease"
+
       {result, record, config, Writer.pending(writer).token}
     after
       Writer.stop(writer)

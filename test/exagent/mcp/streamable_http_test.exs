@@ -52,6 +52,16 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
   alias ExAgent.MCP.Client
   alias ExAgent.Test.MCPHTTPServer, as: Server
 
+  defmodule DiscoveryRegistry do
+    def whereis_name(owner) do
+      send(owner, {:discovery_lookup, self()})
+
+      receive do
+        {:discovery_client, pid} -> pid
+      end
+    end
+  end
+
   setup do
     server = start_supervised!({Server, owner: self()})
 
@@ -236,6 +246,24 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     end
   end
 
+  test "HTTP validates request and control timeouts before opening the session", ctx do
+    Process.flag(:trap_exit, true)
+    max_ms = 4_294_967_295
+    opts = [transport: :streamable_http, finch: __MODULE__.Pool, url: ctx.url]
+
+    for {key, reason} <- [
+          timeout: {:invalid_option, :timeout},
+          control_timeout: :invalid_http_configuration
+        ] do
+      assert {:error, ^reason} = Client.start_link(Keyword.put(opts, key, max_ms + 1))
+      assert Server.journal(ctx.server) == []
+    end
+
+    c = client(ctx, timeout: max_ms, control_timeout: max_ms)
+    assert :ok = Client.close(c)
+    assert Enum.map(Server.journal(ctx.server), & &1.method) == ["POST", "POST", "DELETE"]
+  end
+
   test "HTTP1 wire handshake, discovery, exact schema, session and close", ctx do
     c = client(ctx, headers: [{"authorization", "Bearer synthetic-a"}])
     assert {:ok, [tool]} = Client.tools(c)
@@ -258,6 +286,54 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
 
     assert delete.method == "DELETE"
     assert Enum.count(Server.journal(ctx.server), &(&1.method == "GET")) == 0
+  end
+
+  for change <- [:replacement, :reconnect] do
+    @change change
+    test "paginated discovery rejects a cursor after #{@change} and can restart", ctx do
+      Server.handler(ctx.server, fn
+        %{json: %{"method" => "tools/list", "params" => %{"cursor" => "p2"}}} = req ->
+          Server.normal(req)
+
+        %{json: %{"method" => "tools/list", "id" => id}} ->
+          Server.json(id, %{"tools" => [], "nextCursor" => "p2"})
+
+        %{json: %{"method" => "tools/call"}} ->
+          {404, [], ""}
+
+        req ->
+          Server.normal(req)
+      end)
+
+      first = client(ctx)
+      owner = self()
+      discovery = Task.async(fn -> Client.tools({:via, DiscoveryRegistry, owner}) end)
+      pid = discovery.pid
+      assert_receive {:discovery_lookup, ^pid}, 2_000
+      send(pid, {:discovery_client, first})
+      assert_receive {:discovery_lookup, ^pid}, 2_000
+
+      current =
+        case @change do
+          :replacement ->
+            client(ctx)
+
+          :reconnect ->
+            assert {:error, :session_expired} = Client.call_tool(first, "expire", %{})
+            assert :ok = Client.reconnect(first)
+            first
+        end
+
+      send(pid, {:discovery_client, current})
+      assert {:error, :session_invalidated} = Task.await(discovery)
+
+      pages =
+        for %{json: %{"method" => "tools/list", "params" => params}} <- Server.journal(ctx.server),
+            do: params
+
+      assert pages == [%{}]
+      assert {:ok, [%{name: "echo"}]} = Client.tools(current)
+    end
   end
 
   test "two clients isolate auth and negotiated session; diagnostic state is redacted", ctx do
@@ -446,6 +522,35 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     assert {:error, :unsupported_tool_content} = Client.call_tool(c, "echo", %{})
   end
 
+  test "empty content returns the structured object or reports a malformed result", ctx do
+    c = client(ctx)
+
+    for {result, expected} <- [
+          {%{"content" => [], "structuredContent" => ["receipt 42"]},
+           {:error, :invalid_tool_result}},
+          {%{"content" => []}, {:ok, ""}},
+          {%{"content" => [], "structuredContent" => %{"amount" => 42}}, {:ok, ~s({"amount":42})}}
+        ] do
+      intercept(ctx.server, fn %{json: %{"id" => id}} -> Server.json(id, result) end)
+      assert Client.call_tool(c, "echo", %{}) == expected
+    end
+
+    assert length(calls(ctx.server)) == 3
+  end
+
+  test "a nested JSON key collision never reaches the HTTP server", ctx do
+    c = client(ctx)
+    ambiguous = %{rows: [%{"label" => "tea", :label => "coffee"}]}
+    assert Client.call_tool(c, "menu", ambiguous) == {:error, :invalid_request}
+    assert calls(ctx.server) == []
+    assert :sys.get_state(c).pending == %{}
+
+    valid = %{rows: [%{"label" => "tea", count: 2}]}
+    assert Client.call_tool(c, "menu", valid) == {:ok, "ok"}
+    assert [%{json: %{"params" => %{"arguments" => args}}}] = calls(ctx.server)
+    assert args == %{"rows" => [%{"label" => "tea", "count" => 2}]}
+  end
+
   test "discovery follows pages within max_tools for the whole catalogue", ctx do
     c = client(ctx, max_tools: 3)
     tool = fn name -> %{"name" => name, "inputSchema" => %{}} end
@@ -570,20 +675,20 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     assert_receive {:mcp_socket_closed, _, ^socket_worker}, 2_000
     assert_receive {:mcp_request, _, _, %{json: %{"method" => "notifications/cancelled"}}}, 2_000
 
-    spawn(fn ->
-      try do
-        Client.call_tool(c, "echo", %{})
-      catch
-        :exit, _ -> :ok
-      end
-    end)
+    arguments = %{"text" => "synthetic request sentinel"}
+    task = Task.async(fn -> Client.call_tool(c, "echo", arguments) end)
 
-    assert_receive {:mcp_request, _, socket_worker2, %{json: %{"method" => "tools/call"}}}, 2_000
+    assert_receive {:mcp_request, _, socket_worker2,
+                    %{json: %{"method" => "tools/call", "params" => %{"arguments" => ^arguments}}}},
+                   2_000
+
     [pending2] = Map.values(:sys.get_state(c).pending)
     ref2 = Process.monitor(pending2.worker)
     Process.exit(c, :kill)
+    assert Task.await(task) == {:error, :result_unconfirmed}
     assert_receive {:DOWN, ^ref2, :process, _, _}, 2_000
     assert_receive {:mcp_socket_closed, _, ^socket_worker2}, 2_000
+    assert Client.call_tool(c, "echo", arguments) == {:error, :client_not_running}
     assert length(calls(ctx.server)) == 2
   end
 
@@ -609,7 +714,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     [{old_id, pending} | _] = Map.to_list(old.pending)
     Server.release(a, {404, [], ""})
     assert {:error, :session_expired} = Task.await(first)
-    assert {:error, :session_expired} = Task.await(second)
+    assert {:error, :session_invalidated} = Task.await(second)
     assert_receive {:mcp_socket_closed, _, ^b}, 2_000
     assert {:error, :not_ready} = Client.tools(c)
     assert :sys.get_state(c).session == nil
@@ -982,10 +1087,28 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     all_headers =
       headers ++ [{"content-length", to_string(byte_size(body))}, {"connection", "close"}]
 
-    size = Enum.reduce(all_headers, 0, fn {k, v}, n -> n + byte_size(k) + byte_size(v) end)
-    :sys.replace_state(c, fn s -> %{s | http: %{s.http | max_header_bytes: size}} end)
-    assert {:ok, "ok"} = Client.call_tool(c, "echo", %{})
-    :sys.replace_state(c, fn s -> %{s | http: %{s.http | max_header_bytes: size - 1}} end)
-    assert {:error, :header_byte_limit} = Client.call_tool(c, "echo", %{})
+    hints = [{"link", "</assets.css>; rel=preload; as=style"}]
+
+    for blocks <- [[], [{100, []}, {103, hints}]] do
+      size =
+        Enum.reduce(blocks, header_bytes(all_headers), fn {_, headers}, total ->
+          total + 3 + header_bytes(headers)
+        end)
+
+      intercept(ctx.server, fn %{json: %{"id" => id}} ->
+        {:informational, blocks, response(id)}
+      end)
+
+      :sys.replace_state(c, fn s -> %{s | http: %{s.http | max_header_bytes: size}} end)
+      assert {:ok, "ok"} = Client.call_tool(c, "echo", %{})
+      :sys.replace_state(c, fn s -> %{s | http: %{s.http | max_header_bytes: size - 1}} end)
+      assert {:error, :header_byte_limit} = Client.call_tool(c, "echo", %{})
+    end
   end
+
+  defp header_bytes(headers),
+    do:
+      Enum.reduce(headers, 0, fn {key, value}, size ->
+        size + byte_size(key) + byte_size(value)
+      end)
 end

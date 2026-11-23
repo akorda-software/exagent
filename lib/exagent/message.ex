@@ -216,6 +216,14 @@ defmodule ExAgent.Message do
     end
 
     @doc false
+    def priceable?(%__MODULE__{input_tokens: input, output_tokens: output} = usage) do
+      availability = qualify(usage).accounting["availability"]
+
+      is_integer(input) and is_integer(output) and
+        Enum.all?(~w(input output), &(availability[&1] in ~w(available partial)))
+    end
+
+    @doc false
     def partial(usage) do
       usage = qualify(usage)
 
@@ -455,9 +463,11 @@ defmodule ExAgent.Message do
 
       @doc false
       # Canonical string-keyed parts, so history compares equal after JSON round trips.
-      def normalize_content(content) when is_binary(content), do: {:ok, content}
+      def normalize_content(content) when is_binary(content) do
+        if String.valid?(content), do: {:ok, content}, else: {:error, :invalid_prompt}
+      end
 
-      def normalize_content([_ | _] = parts) do
+      def normalize_content(parts) when is_list(parts) and length(parts) > 0 do
         parts
         |> Enum.with_index()
         |> Enum.reduce_while({:ok, []}, fn {part, index}, {:ok, acc} ->
@@ -481,7 +491,10 @@ defmodule ExAgent.Message do
         with true <- keys? and map_size(normalized) == map_size(part),
              normalized =
                Map.update(normalized, "type", nil, &if(is_atom(&1), do: to_string(&1), else: &1)),
-             true <- Enum.all?(normalized, fn {_, value} -> is_binary(value) end),
+             true <-
+               Enum.all?(normalized, fn {_, value} ->
+                 is_binary(value) and String.valid?(value)
+               end),
              true <- valid_part?(normalized) do
           {:ok, normalized}
         else
@@ -518,6 +531,9 @@ defmodule ExAgent.Message do
       message history (usage is accounted for at runtime).
 
       `payload_omitted` distinguishes an omitted value from a genuine nil result.
+      A genuine nil is serialized as JSON null. A literal string such as
+      `"nil"` stays a string when the history is loaded.
+      Booleans retain their JSON type. Other atom results are stored as their name.
       Status describes the effect even when its payload was omitted. Such history
       is diagnostic and cannot be executed as ordinary model context.
       """
@@ -608,16 +624,17 @@ defmodule ExAgent.Message do
             }
 
       @doc """
-      Decode `args` to a map. Accepts a map (passthrough), a JSON string, or
-      `nil`. On unparseable JSON, returns `:error` (the agent turns that into a
-      retry prompt so the model can fix its arguments).
+      Decode `args` to a map. Maps pass through and `nil` returns `:empty`.
+      Invalid JSON returns `{:error, reason}`. Duplicate object keys, including
+      differently escaped spellings of the same key, return a `uniqueKeys` error.
+      The agent can ask the model to correct invalid arguments.
       """
       @spec args_as_map(t()) :: {:ok, map()} | {:error, term()} | :empty
       def args_as_map(%__MODULE__{args: nil}), do: :empty
       def args_as_map(%__MODULE__{args: args}) when is_map(args), do: {:ok, args}
 
       def args_as_map(%__MODULE__{args: args}) when is_binary(args) do
-        case Jason.decode(args) do
+        case ExAgent.Tool.JSON.decode_unique(args) do
           {:ok, map} when is_map(map) -> {:ok, map}
           {:ok, other} -> {:error, {:not_an_object, other}}
           {:error, _} = e -> e
@@ -688,6 +705,22 @@ defmodule ExAgent.Message do
       Enum.filter(parts, &match?(%Part.ToolCall{}, &1))
     end
 
+    @doc false
+    def validate_tool_call_ids(%__MODULE__{} = response) do
+      ids = response |> tool_calls() |> Enum.map(& &1.tool_call_id)
+
+      cond do
+        Enum.any?(ids, &(not ExAgent.Continuation.Record.text?(&1))) ->
+          {:error, :invalid_tool_call_id}
+
+        length(ids) != length(Enum.uniq(ids)) ->
+          {:error, :duplicate_tool_call_id}
+
+        true ->
+          :ok
+      end
+    end
+
     @doc "True if the response contains no tool calls and no text."
     @spec empty?(t()) :: boolean()
     def empty?(%__MODULE__{} = resp) do
@@ -750,17 +783,79 @@ defmodule ExAgent.Message do
     Jason.encode!(Enum.map(messages, &to_encodable/1))
   end
 
-  @doc "Parse a JSON binary back into a message history."
+  @doc false
+  def checkpoint_response_json(%Response{} = response) do
+    with true <- Enum.all?(Response.tool_calls(response), &portable_tool_args?/1),
+         json = to_json([response]),
+         true <- ExAgent.Tool.JSON.unique_encoded?(json) do
+      {:ok, json}
+    else
+      false -> {:error, :invalid_checkpoint_response}
+    end
+  rescue
+    _ in [Jason.EncodeError, ArgumentError, Protocol.UndefinedError] ->
+      {:error, :invalid_checkpoint_response}
+  end
+
+  defp portable_tool_args?(%Part.ToolCall{args: args}),
+    do: match?({:ok, _}, ExAgent.Tool.JSON.normalize(args))
+
+  @doc """
+  Parse a JSON binary back into a message history. Each entry must be a
+  request or response with a list of parts for that role. Tool arguments
+  and result content remain application data. A tool return must include
+  `content`, even when its value is JSON null or it carries an omission marker.
+  A tool return with an omission marker must include its explicit `status`.
+  Older histories without a marker can omit `status`. That legacy form loads
+  as `:succeeded`, and `to_json/1` writes the status explicitly.
+  """
   @spec from_json(String.t() | binary()) :: {:ok, [t()]} | {:error, term()}
   def from_json(binary) when is_binary(binary) do
     case Jason.decode(binary) do
-      {:ok, list} when is_list(list) -> {:ok, Enum.map(list, &from_encodable/1)}
+      {:ok, list} when is_list(list) -> decode_history(list)
       {:ok, other} -> {:error, {:not_a_list, other}}
       {:error, _} = e -> e
     end
   rescue
     error -> {:error, {:invalid_message, Exception.message(error)}}
   end
+
+  defp decode_history(list) do
+    messages = Enum.map(list, &from_encodable/1)
+
+    if valid_history?(messages),
+      do: {:ok, messages},
+      else: {:error, {:invalid_message, "invalid message history structure"}}
+  end
+
+  @doc false
+  def valid_history?(messages), do: list_of?(messages, &valid_message?/1)
+
+  @doc false
+  def validate_history_option!(history) do
+    unless valid_history?(history) do
+      raise ArgumentError,
+            ":message_history must be a list of ExAgent.Message structs; " <>
+              "decode persisted history with ExAgent.Message.from_json/1"
+    end
+  end
+
+  defp list_of?(list, predicate),
+    do: is_list(list) and not List.improper?(list) and Enum.all?(list, predicate)
+
+  defp valid_message?(%Request{parts: parts}), do: list_of?(parts, &request_part?/1)
+
+  defp valid_message?(%Response{parts: parts, usage: usage}),
+    do: (is_nil(usage) or is_struct(usage, Usage)) and list_of?(parts, &response_part?/1)
+
+  defp valid_message?(_), do: false
+
+  defp request_part?(%mod{}) when mod in [Part.System, Part.User, Part.ToolReturn, Part.Retry],
+    do: true
+
+  defp request_part?(_), do: false
+  defp response_part?(%mod{}) when mod in [Part.Text, Part.Thinking, Part.ToolCall], do: true
+  defp response_part?(_), do: false
 
   defp to_encodable(%Request{parts: parts} = r) do
     request = %{
@@ -804,7 +899,7 @@ defmodule ExAgent.Message do
     %{
       "__type__" => if(part.payload_omitted, do: "tool_return_omitted_v1", else: "tool_return"),
       "tool_name" => n,
-      "content" => if(part.payload_omitted && is_nil(c), do: nil, else: encode_content(c)),
+      "content" => if(is_atom(c), do: c, else: encode_content(c)),
       "tool_call_id" => id,
       "status" => Atom.to_string(status)
     }
@@ -846,7 +941,7 @@ defmodule ExAgent.Message do
 
   defp from_encodable(%{"__type__" => "request"} = r) do
     %Request{
-      parts: Enum.map(r["parts"], &from_encodable/1),
+      parts: decode_parts(r["parts"]),
       instructions: r["instructions"],
       run_id: r["run_id"],
       conversation_id: r["conversation_id"],
@@ -860,7 +955,7 @@ defmodule ExAgent.Message do
       do: raise(ArgumentError, "missing omission marker")
 
     %Response{
-      parts: Enum.map(r["parts"], &from_encodable/1),
+      parts: decode_parts(r["parts"]),
       usage: from_encodable(r["usage"]),
       model_name: r["model_name"],
       finish_reason: parse_atom(r["finish_reason"]),
@@ -886,12 +981,19 @@ defmodule ExAgent.Message do
     if type == "tool_return_omitted_v1" and is_nil(p["payload_omitted"]),
       do: raise(ArgumentError, "missing omission marker")
 
+    unless Map.has_key?(p, "content"), do: raise(ArgumentError, "missing tool return content")
+
+    marker = ExAgent.Retention.marker!(p["payload_omitted"])
+
+    if not is_nil(marker) and not Map.has_key?(p, "status"),
+      do: raise(ArgumentError, "missing tool return status for omitted payload")
+
     %Part.ToolReturn{
       tool_name: p["tool_name"],
       content: p["content"],
       tool_call_id: p["tool_call_id"],
       status: tool_return_status(Map.get(p, "status", "succeeded")),
-      payload_omitted: ExAgent.Retention.marker!(p["payload_omitted"])
+      payload_omitted: marker
     }
   end
 
@@ -925,6 +1027,9 @@ defmodule ExAgent.Message do
       kind: parse_atom(p["kind"]),
       metadata: read_metadata(p)
     }
+
+  defp decode_parts(parts) when is_list(parts), do: Enum.map(parts, &from_encodable/1)
+  defp decode_parts(_), do: raise(ArgumentError, "message parts must be an array")
 
   defp read_metadata(part),
     do: ExAgent.Message.Continuation.metadata!(Map.get(part, "metadata", %{}))

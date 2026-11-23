@@ -14,6 +14,7 @@ defmodule ExAgent.ExecutionScopeTest do
 
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.Models.Test, as: TestModel
+  alias ExAgent.Observability.OpenTelemetry
 
   defmodule Controlled do
     @behaviour ExAgent.Model
@@ -72,6 +73,87 @@ defmodule ExAgent.ExecutionScopeTest do
     refute_receive {:model_started, _, _, _}
   end
 
+  test "reserved requests recheck the shared budget after observability and before model IO" do
+    owner = self()
+    waiting = ExAgent.new(model: %Controlled{owner: owner, label: "waiting", input: 2})
+    charging = ExAgent.new(model: %Controlled{owner: owner, label: "charging", input: 8})
+
+    observability =
+      OpenTelemetry.new(
+        content: true,
+        redact: fn
+          :input, messages ->
+            if Enum.any?(List.flatten(messages), &match?(%{role: "user", content: "wait"}, &1)) do
+              send(owner, {:before_waiting_dispatch, self()})
+              receive do: (:dispatch -> :ok)
+            end
+
+            :drop
+
+          _, _ ->
+            :drop
+        end
+      )
+
+    delegate =
+      tool(
+        "delegate",
+        fn ctx, _ ->
+          send(owner, {:delegate, self()})
+          waiting_run = Task.async(fn -> ExAgent.run_child(ctx, waiting, "wait") end)
+          receive do: (:charge -> :ok)
+          {:ok, _} = ExAgent.run_child(ctx, charging, "charge")
+          send(owner, :charge_accounted)
+          send(owner, {:waiting_result, Task.await(waiting_run)})
+          "done"
+        end,
+        true
+      )
+
+    for {limit, expected_input} <- [{8, 9}, {12, 11}] do
+      agent =
+        ExAgent.new(
+          model: %TestModel{script: [{:tool_calls, [call("delegate")]}]},
+          tools: [delegate],
+          usage_limits: %UsageLimits{
+            accounting: :estimated,
+            request_limit: 3,
+            input_tokens_limit: limit
+          }
+        )
+
+      run = Task.async(fn -> ExAgent.run(agent, "go", observability: observability) end)
+      assert_receive {:delegate, delegate_pid}, 1_000
+      assert_receive {:before_waiting_dispatch, waiting_pid}, 1_000
+      send(delegate_pid, :charge)
+      assert_receive {:model_started, "charging", _, _}, 1_000
+      assert_receive :charge_accounted, 1_000
+      send(waiting_pid, :dispatch)
+
+      assert {:error,
+              %RunError{reason: {:usage_limit_exceeded, :request_limit, 3}, partial: root}} =
+               Task.await(run)
+
+      assert %{request_count: 3, usage: %Usage{input_tokens: ^expected_input}} = root
+
+      if limit == 8 do
+        assert_received {:waiting_result,
+                         {:error,
+                          %RunError{
+                            reason: {:usage_limit_exceeded, :input_tokens, 9},
+                            partial: %{request_count: 1, usage_status: :partial}
+                          }}}
+
+        refute_received {:model_started, "waiting", _, _}
+      else
+        assert_received {:waiting_result, {:ok, %{output: "waiting", request_count: 1}}}
+        assert_received {:model_started, "waiting", _, _}
+      end
+
+      refute_received {:model_started, _, _, _}
+    end
+  end
+
   test "atomic batch admission refuses all builders and effects when the batch cannot fit" do
     owner = self()
 
@@ -125,6 +207,98 @@ defmodule ExAgent.ExecutionScopeTest do
     assert_receive :effect
   end
 
+  test "a later callback cannot dispatch after a child exhausts the reserved batch's budget" do
+    owner = self()
+    child = ExAgent.new(model: %Controlled{input: 7})
+
+    charge =
+      tool(
+        "charge",
+        fn ctx, _ ->
+          {:ok, %{usage: %Usage{input_tokens: 7}}} = ExAgent.run_child(ctx, child, "charge")
+          "charged"
+        end,
+        true
+      )
+
+    write =
+      tool("write", fn _ ->
+        send(owner, :receipt)
+        "written"
+      end)
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{script: [{:tool_calls, [call("charge"), call("write")]}]},
+        tools: [%{charge | concurrency: :exclusive}, write],
+        usage_limits: %UsageLimits{input_tokens_limit: 5}
+      )
+
+    permissions = Permissions.new!(default: :allow, rules: [{"write", :ask}])
+
+    approve = fn %Part.ToolCall{tool_name: "write"} ->
+      send(owner, :write_approved)
+      :approve
+    end
+
+    reason = {:usage_limit_exceeded, :input_tokens, 8}
+
+    assert {:error, %RunError{reason: ^reason, partial: partial}} =
+             ExAgent.run(agent, "go", permissions: permissions, approve: approve)
+
+    assert %{request_count: 2, tool_calls: 2, usage: %Usage{input_tokens: 8}} = partial
+    assert_received :write_approved
+    refute_received :receipt
+
+    assert [
+             %Part.ToolReturn{tool_name: "charge", status: :succeeded, content: "charged"},
+             %Part.ToolReturn{tool_name: "write", status: :not_executed, content: content}
+           ] = returns(partial)
+
+    assert content == inspect(reason)
+  end
+
+  test "an approval callback failure leaves the tool unexecuted" do
+    owner = self()
+    record = tool("record", fn _ -> send(owner, :effect) end)
+    call = %{call("record") | tool_call_id: "call-1"}
+    permissions = Permissions.new!(default: :ask)
+    on_event = fn event -> send(owner, {:event, event.type}) end
+
+    agent =
+      ExAgent.new(model: %TestModel{script: [{:tool_calls, [call]}, "later"]}, tools: [record])
+
+    for {approve, cause} <- [
+          {fn _ -> raise "private approval failure" end,
+           %RuntimeError{message: "private approval failure"}},
+          {fn _ -> throw(:approval_failure) end, {:throw, :approval_failure}},
+          {fn _ -> exit(:approval_failure) end, {:exit, :approval_failure}}
+        ] do
+      assert {:error,
+              %RunError{
+                reason: {:tool_approval_failed, "record", ^cause},
+                partial: %{request_count: 1} = partial
+              } = error} =
+               ExAgent.run(agent, "go",
+                 permissions: permissions,
+                 approve: approve,
+                 on_event: on_event
+               )
+
+      assert [
+               %Part.ToolReturn{
+                 tool_call_id: "call-1",
+                 status: :not_executed,
+                 content: "The tool approval callback failed."
+               }
+             ] = returns(partial)
+
+      refute RunError.unconfirmed_effect?(error)
+      refute_received {:event, :tool_call_started}
+      refute_received :effect
+    end
+  end
+
   test "allow on a delegated tool does not widen the authority of child operations" do
     owner = self()
     child = effect_child(owner)
@@ -132,6 +306,44 @@ defmodule ExAgent.ExecutionScopeTest do
     policy = Permissions.new!(default: :deny, rules: [{"delegate", :allow}])
     assert {:ok, _} = ExAgent.run(agent, "go", permissions: policy)
     refute_receive :effect
+  end
+
+  test "invalid permission policies reject direct and delegated model requests" do
+    owner = self()
+
+    child = %{
+      effect_child(owner)
+      | model: %TestModel{
+          script: [
+            fn ->
+              send(owner, :model_requested)
+              {:tool_calls, [call("effect")]}
+            end,
+            "done"
+          ]
+        }
+    }
+
+    for permissions <- [false, %{default: :deny}] do
+      assert {:error,
+              %RunError{
+                reason: :invalid_execution_scope_options,
+                partial: %{request_count: 0}
+              }} = ExAgent.run(child, "go", permissions: permissions)
+
+      agent = parent(child, ["delegate"], [], permissions: permissions)
+
+      assert {:error,
+              %RunError{
+                reason:
+                  {:tool_execution_failed, "delegate",
+                   %RunError{reason: :invalid_execution_scope_options}},
+                partial: %{request_count: 1}
+              }} = ExAgent.run(agent, "go")
+
+      refute_received :model_requested
+      refute_received :effect
+    end
   end
 
   test "each ancestral ask requires its own approver and child callbacks cannot substitute" do
@@ -246,6 +458,63 @@ defmodule ExAgent.ExecutionScopeTest do
       assert_receive {:model_started, _, _, _}
       assert partial.request_count == 1
       assert partial.cost_status == :unknown
+    end
+  end
+
+  test "estimated budgets count a model's partial cost before dispatching tools" do
+    owner = self()
+
+    effect =
+      tool("effect", fn _ ->
+        send(owner, :effect)
+        "done"
+      end)
+
+    unpriced = Usage.normalized(%{input_tokens: 2, output_tokens: 3})
+
+    for stream? <- [false, true],
+        {dollars, limit, blocked?} <- [{0.11, 10, true}, {0.11, 12, false}, {0, 10, false}] do
+      priced = Usage.normalized(%{input_tokens: 2, output_tokens: 3, total_cost: dollars})
+      first = Message.new_response([call("effect")], usage: Usage.add(priced, unpriced))
+
+      agent =
+        ExAgent.new(
+          model: %TestModel{script: [first, "done"]},
+          tools: [effect],
+          usage_limits: %UsageLimits{
+            request_limit: 3,
+            max_budget_cents: limit,
+            accounting: :estimated
+          }
+        )
+
+      outcome = ExAgent.run(agent, "go", stream_text: stream?)
+
+      result =
+        if blocked? do
+          assert {:error,
+                  %RunError{
+                    reason: {:usage_limit_exceeded, :budget_cents, 11.0},
+                    partial: partial
+                  }} = outcome
+
+          assert partial.request_count == 1
+          refute_received :effect
+          partial
+        else
+          assert {:ok, result} = outcome
+          assert result.request_count == 2
+          assert_received :effect
+          result
+        end
+
+      assert result.cost_status == :unknown
+      assert result.cost_cents == nil
+
+      assert %{"availability" => "partial", "cents" => nil, "subtotal_cents" => subtotal} =
+               result.usage.accounting["cost"]
+
+      assert subtotal == dollars * 100
     end
   end
 
@@ -418,6 +687,113 @@ defmodule ExAgent.ExecutionScopeTest do
 
     assert CostGuard.estimator(%{}).(usage(1, 1)) == :unknown
     assert_raise ArgumentError, fn -> CostGuard.estimator(%{input_per_1k_cents: -1}) end
+  end
+
+  test "a flat tariff quotes the priced tokens when the other direction has no rate" do
+    input = CostGuard.estimator(%{input_per_1k_cents: 250})
+    output = CostGuard.estimator(%{output_per_1k_cents: 250})
+    assert input.(usage(1, 2)) == {:partial, 0.25}
+    assert output.(usage(1, 2)) == {:partial, 0.5}
+    assert input.(usage(1, 0)) == 0.25
+    assert input.(usage(0, 1)) == :unknown
+    assert input.(usage(1, nil)) == :unknown
+    assert CostGuard.estimator(%{output_per_1k_cents: 0}).(usage(1, 2)) == {:partial, 0.0}
+
+    assert CostGuard.estimate(fn _, _ -> {:partial, -1} end, nil, usage(1, 2)) ==
+             {:error, :invalid_cost_estimate}
+  end
+
+  test "a flat tariff rejects unknown fields when the estimator is built" do
+    for pricing <- [
+          %{input_per_1k_cents: 1_000, output_per_1k_cent: 1_000},
+          %{"input_per_1k_cents" => 1_000},
+          %{input_per_1k_cents: 1_000, output_per_1k_cents: 1_000, currency: "USD"}
+        ] do
+      assert_raise ArgumentError,
+                   "pricing accepts only :input_per_1k_cents and :output_per_1k_cents",
+                   fn ->
+                     CostGuard.estimator(pricing)
+                   end
+    end
+  end
+
+  test "flat pricing preserves the coverage of accumulated and restored token counts" do
+    price = CostGuard.estimator(%{input_per_1k_cents: 1_000, output_per_1k_cents: 500})
+    strict = %UsageLimits{max_budget_cents: 10}
+    full = Usage.qualify(usage(8, 2))
+    legacy = Usage.from_map!(%{"input_tokens" => 8, "output_tokens" => 2})
+
+    for {sample, expected} <- [
+          {full, 9.0},
+          {Usage.sum([usage(8, 1), usage(nil, 1)]), {:partial, 9.0}},
+          {Usage.sum([usage(4, 2), usage(4, nil)]), {:partial, 9.0}},
+          {Usage.partial(usage(0, 0)), {:partial, 0.0}},
+          {usage(0, 0), 0.0},
+          {put_in(full.accounting["availability"]["input"], "unavailable"), :unknown}
+        ] do
+      assert price.(sample) == expected
+      decision = if is_number(expected), do: :ok, else: {:error, :cost_unknown}
+      assert UsageLimits.check_before_request(strict, sample, 1, expected) == decision
+    end
+
+    assert price.(legacy) == :unknown
+
+    assert {:error, {:accounting_unavailable, "cost", :unreported}} =
+             UsageLimits.check_before_request(strict, legacy, 1, price.(legacy))
+  end
+
+  test "an incomplete price contributes to the monetary limit before tools run" do
+    owner = self()
+
+    tool =
+      Tool.new(
+        name: "effect",
+        takes_ctx: false,
+        call: fn _ ->
+          send(owner, :effect)
+          "ok"
+        end
+      )
+
+    first = Message.new_response([call("effect")], usage: usage(8, 2))
+    last = Message.new_response([%Part.Text{content: "done"}], usage: usage(0, 0))
+    price = CostGuard.estimator(%{input_per_1k_cents: 1_000})
+
+    for {policy, cap, expected} <- [
+          {:estimated, 8, {:usage_limit_exceeded, :budget_cents, 8.0}},
+          {:strict, 9, :cost_unknown},
+          {:estimated, 9, :ok}
+        ] do
+      agent =
+        ExAgent.new(
+          model: %TestModel{script: [first, last]},
+          tools: [tool],
+          usage_limits: %UsageLimits{accounting: policy, max_budget_cents: cap, request_limit: 2}
+        )
+
+      outcome = ExAgent.run(agent, "go", estimate_cost: price)
+
+      result =
+        case expected do
+          :ok ->
+            assert {:ok, %{output: "done", request_count: 2} = result} = outcome
+            assert_received :effect
+            result
+
+          reason ->
+            assert {:error, %RunError{reason: ^reason, partial: %{request_count: 1} = result}} =
+                     outcome
+
+            refute_received :effect
+            result
+        end
+
+      assert result.cost_status == :unknown
+      assert result.cost_cents == nil
+
+      assert %{"availability" => "partial", "subtotal_cents" => 8.0} =
+               result.usage.accounting["cost"]
+    end
   end
 
   test "owner death closes the scope and cancels a blocked delegated model" do

@@ -54,6 +54,119 @@ defmodule ExAgent.StructuredOutputTest do
     end
   end
 
+  defmodule CitedPrice do
+    use Ecto.Schema
+    import Ecto.Changeset
+
+    @primary_key false
+    embedded_schema do
+      field(:currency, :string)
+      field(:source, Ecto.Enum, values: [quote: 10, estimate: 20], virtual: true)
+      field(:local_cache, :string, virtual: true)
+    end
+
+    def changeset(price, attrs) do
+      price
+      |> cast(attrs, [:currency, :source])
+      |> validate_required([:currency, :source])
+      |> validate_inclusion(:currency, ["EUR", "USD"])
+      |> validate_inclusion(:source, [:quote])
+    end
+  end
+
+  test "a required virtual field publishes its type and constraints alongside persisted fields" do
+    schema = ExAgent.OutputSchema.json_schema(CitedPrice)
+    assert schema.required == ["currency", "source"]
+
+    assert schema.properties == %{
+             "currency" => %{type: "string", enum: ["EUR", "USD"]},
+             "source" => %{type: "integer", enum: [10]}
+           }
+
+    tool = ExAgent.Tool.new(parameters_json_schema: schema)
+    assert {:ok, _} = ExAgent.Tool.validate_args(tool, %{"currency" => "EUR", "source" => 10})
+    assert {:error, _} = ExAgent.Tool.validate_args(tool, %{"currency" => "EUR", "source" => 20})
+  end
+
+  test "following the published schema supplies a required virtual field in one request" do
+    for mode <- [:tool, :native] do
+      agent = ExAgent.new(model: %EnumFollowingModel{}, output: CitedPrice, output_mode: mode)
+
+      assert {:ok, %{request_count: 1, output: %CitedPrice{currency: "EUR", source: :quote}}} =
+               ExAgent.run(agent, "Return a quoted currency")
+    end
+  end
+
+  defmodule EnumLists do
+    use Ecto.Schema
+
+    @primary_key false
+    embedded_schema do
+      field(:states, {:array, Ecto.Enum}, values: [waiting: 0, done: 1])
+      field(:roles, {:array, Ecto.Enum}, values: [:author, :editor])
+    end
+  end
+
+  defmodule RaisingCode do
+    use Ecto.Type
+    def type, do: :string
+    def cast("valid"), do: {:ok, "valid"}
+    def cast(value), do: raise(ArgumentError, "unsupported code #{inspect(value)}")
+    def load(value), do: {:ok, value}
+    def dump(value), do: {:ok, value}
+  end
+
+  defmodule CodedOutput do
+    use Ecto.Schema
+    @primary_key false
+    embedded_schema do
+      field(:code, RaisingCode)
+    end
+  end
+
+  test "enum lists advertise the storage type and allowed values for each element" do
+    schema = ExAgent.OutputSchema.json_schema(EnumLists)
+
+    assert schema.properties["states"] == %{
+             type: "array",
+             items: %{type: "integer", enum: [0, 1]}
+           }
+
+    assert schema.properties["roles"] == %{
+             type: "array",
+             items: %{type: "string", enum: ["author", "editor"]}
+           }
+  end
+
+  test "the model can correct an invalid enum list using the advertised choices" do
+    reply = fn state ->
+      {:tool_calls,
+       [
+         %Part.ToolCall{
+           tool_name: "final_result",
+           args: %{"states" => [state], "roles" => ["author"]}
+         }
+       ]}
+    end
+
+    model = %ExAgent.Models.Test{
+      script: [
+        reply.(9),
+        fn messages, params ->
+          assert %Part.Retry{} = find_part(messages, Part.Retry)
+          [tool] = params.output_tools
+          choices = tool.parameters_json_schema.properties["states"].items.enum
+          reply.(List.last(choices))
+        end
+      ]
+    }
+
+    agent = ExAgent.new(model: model, output: EnumLists, output_retries: 1)
+
+    assert {:ok, %{output: %EnumLists{states: [:done], roles: [:author]}, request_count: 2}} =
+             ExAgent.run(agent, "Return states and roles")
+  end
+
   test "following mapped enum schemas succeeds in one request in tool and native modes" do
     for mode <- [:tool, :native] do
       agent =
@@ -68,6 +181,62 @@ defmodule ExAgent.StructuredOutputTest do
   end
 
   describe "structured output via the output tool" do
+    test "a cast exception allows the model to correct the output" do
+      reply = fn code ->
+        {:tool_calls, [%Part.ToolCall{tool_name: "final_result", args: %{"code" => code}}]}
+      end
+
+      model = %ExAgent.Models.Test{
+        script: [
+          reply.("other"),
+          fn messages, _params ->
+            retry = find_part(messages, Part.Retry)
+
+            assert %{"errors" => [%{"field" => "__changeset__", "message" => message}]} =
+                     Jason.decode!(retry.content)
+
+            refute message =~ "other"
+            reply.("valid")
+          end
+        ]
+      }
+
+      agent = ExAgent.new(model: model, output: CodedOutput, output_retries: 1)
+
+      assert {:ok, %{request_count: 2, output: %CodedOutput{code: "valid"}}} =
+               ExAgent.run(agent, "Return a code")
+    end
+
+    test "the model can correct the exact receipt item named in a retry" do
+      reply = fn items ->
+        {:tool_calls, [%Part.ToolCall{tool_name: "final_result", args: %{"items" => items}}]}
+      end
+
+      items = [%{"name" => "Pen"}, %{"name" => " "}]
+
+      model = %ExAgent.Models.Test{
+        script: [
+          reply.(items),
+          fn messages, _params ->
+            retry = find_part(messages, Part.Retry)
+
+            assert %{
+                     "errors" => [
+                       %{"path" => ["items", index, "name"], "message" => "can't be blank"}
+                     ]
+                   } =
+                     Jason.decode!(retry.content)
+
+            reply.(List.replace_at(items, index, %{"name" => "Milk"}))
+          end
+        ]
+      }
+
+      agent = ExAgent.new(model: model, output: ExAgent.Test.Receipt, output_retries: 1)
+      assert {:ok, %{request_count: 2, output: receipt}} = ExAgent.run(agent, "Receipt")
+      assert Enum.map(receipt.items, & &1.name) == ["Pen", "Milk"]
+    end
+
     test "valid output call → returns a validated struct" do
       model = %ExAgent.Models.Test{
         script: [

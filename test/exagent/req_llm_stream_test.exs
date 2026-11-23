@@ -197,10 +197,9 @@ defmodule ExAgent.ReqLLMStreamTest do
         :gen_tcp.close(listener)
       end)
 
-    on_exit(fn ->
-      :gen_tcp.close(listener)
-      Process.exit(pid, :kill)
-    end)
+    # ExUnit stops the test process before running on_exit callbacks.
+    :ok = :gen_tcp.controlling_process(listener, pid)
+    on_exit(fn -> ExAgent.Test.TestingAuditCore.stop_and_assert_down(pid) end)
 
     {"http://127.0.0.1:#{port}/v1", pid}
   end
@@ -373,10 +372,10 @@ defmodule ExAgent.ReqLLMStreamTest do
   end
 
   test "routed stream invalid envelopes and incomplete terminals cannot authorize effects" do
-    for {args, finish} <- [
-          {"[]", "tool_calls"},
-          {"{\"arguments\":[]}", "tool_calls"},
-          {"{\"arguments\":{}}", "length"}
+    for {args, finish, reason} <- [
+          {"[]", "tool_calls", :invalid_tool_arguments},
+          {"{\"arguments\":[]}", "tool_calls", :invalid_tool_arguments},
+          {"{\"arguments\":{}}", "length", {:incomplete_response, :length}}
         ] do
       {url, peer} = scripted([reply([call(args)], finish)])
 
@@ -392,11 +391,18 @@ defmodule ExAgent.ReqLLMStreamTest do
           provider_options: [openrouter_provider: %{only: ["decart"]}]
         )
 
-      assert [{:error, %ExAgent.RunError{}}] =
+      assert [
+               {:error,
+                %ExAgent.RunError{
+                  reason: {:model_request_failed, %ExAgent.RequestError{reason: ^reason}},
+                  partial: %{request_count: 1}
+                }}
+             ] =
                ExAgent.run_stream(ExAgent.new(model: m, tools: [tool()]), "go") |> Enum.to_list()
 
       assert_receive {:script_request, ^peer, 0, body}
       assert body["provider"] == %{"only" => ["decart"]}
+      refute_receive {:script_request, ^peer, _, _}, 0
       refute_receive {:effect, _, _}, 0
     end
   end
@@ -694,9 +700,9 @@ defmodule ExAgent.ReqLLMStreamTest do
       assert metadata["arguments_codec"] == "exagent.arguments/1"
 
       if layout in [:empty, :prefix] do
-        assert metadata["invalid_arguments"] == true
-        assert metadata["unparseable_arguments"] == true
-        assert metadata["raw_arguments"] == if(layout == :empty, do: "", else: "{")
+        refute Map.has_key?(metadata, "invalid_arguments")
+        refute Map.has_key?(metadata, "unparseable_arguments")
+        refute Map.has_key?(metadata, "raw_arguments")
       end
 
       assert_receive {:script_request, ^peer, 0, %{"stream" => true}}
@@ -805,12 +811,23 @@ defmodule ExAgent.ReqLLMStreamTest do
     for {args, finish} <- cases, layout <- [:name, :empty, :full] do
       {url, peer} = scripted([Map.put(reply([call(args)], finish), :layout, layout)])
 
-      assert [{:error, error}] =
+      assert [
+               {:error,
+                %ExAgent.RunError{
+                  reason: {:model_request_failed, %ExAgent.RequestError{reason: reason}},
+                  partial: %{request_count: 1}
+                }}
+             ] =
                ExAgent.run_stream(ExAgent.new(model: model(url), tools: [tool()]), "go")
                |> Enum.to_list()
 
-      assert %ExAgent.RunError{} = error
-      assert error.partial.request_count == 1
+      case finish do
+        "tool_calls" -> assert reason == :invalid_tool_arguments
+        "length" -> assert reason == {:incomplete_response, :length}
+        "content_filter" -> assert reason == {:incomplete_response, :content_filter}
+        _ -> assert {:incomplete_response, _} = reason
+      end
+
       assert_receive {:script_request, ^peer, 0, %{"stream" => true}}
       refute_receive {:script_request, ^peer, _, _}, 0
       refute_receive {:effect, _, _}, 0
@@ -928,7 +945,7 @@ defmodule ExAgent.ReqLLMStreamTest do
     end
   end
 
-  test "reconstructed diagnostics survive persisted approval and resume without duplicate Model or tool effects" do
+  test "assembled arguments survive approval and resume without stale diagnostics or duplicate effects" do
     start_supervised!({ExAgent.Store.ETS, table: __MODULE__})
     store = ExAgent.Store.scoped({ExAgent.Store.ETS, __MODULE__}, "admission")
 
@@ -996,8 +1013,8 @@ defmodule ExAgent.ReqLLMStreamTest do
       |> Enum.filter(&match?(%Message.Response{}, &1))
       |> Enum.flat_map(&Message.Response.tool_calls/1)
 
-    assert call.metadata["invalid_arguments"] == true
-    assert call.metadata["raw_arguments"] == ""
+    refute Map.has_key?(call.metadata, "invalid_arguments")
+    refute Map.has_key?(call.metadata, "raw_arguments")
     assert Message.from_json(Message.to_json(result.messages)) == {:ok, result.messages}
     assert {:error, _} = ExAgent.resume(agent, reference, opts)
     refute_receive {:effect, _, _}, 0
@@ -1087,6 +1104,20 @@ defmodule ExAgent.ReqLLMStreamTest do
              stream(model(url, tool_profile: nil)) |> Enum.to_list()
 
     refute_receive {:request, ^peer, _}, 20
+  end
+
+  test "a stream run with a deadline rejects an invalid inherited receive timeout before IO" do
+    {url, peer} = peer()
+    agent = ExAgent.new(model: model(url, http_options: [receive_timeout: false]))
+
+    assert [{:error, %ExAgent.RunError{reason: {:model_request_failed, error}}}] =
+             ExAgent.run_stream(agent, "hi",
+               deadline: System.monotonic_time(:millisecond) + 30_000
+             )
+             |> Enum.to_list()
+
+    assert %ExAgent.RequestError{reason: {:invalid_option, :receive_timeout}} = error
+    refute_received {:request, ^peer, _}
   end
 
   def telemetry_barrier(_, _, _, {owner, block?}) do
@@ -1401,9 +1432,55 @@ defmodule ExAgent.ReqLLMStreamTest do
       monitor = Process.monitor(worker)
       Process.exit(guardian, :kill)
       assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 2000
-      assert_receive {:consumer_exit, {:stream_owner_failed, :killed}}, 2000
+      assert_receive {:consumer_exit, {:stream_owner_failed, :killed}}, 600
       if mode == :req_llm, do: assert({:error, :closed} == command(peer, :closed))
     end
+  end
+
+  test "halting still stops a worker trapping exits if the guardian dies during close" do
+    parent = self()
+    agent = ExAgent.new(model: %ExAgent.Models.Test{label: "one two"})
+
+    owner =
+      spawn(fn ->
+        on_event = fn
+          %{type: :text_delta, data: %{text: text}} ->
+            Process.flag(:trap_exit, true)
+            send(parent, {:delta_worker, self(), text})
+
+          _ ->
+            :ok
+        end
+
+        stream = ExAgent.run_stream(agent, "go", on_event: on_event)
+
+        Enum.reduce_while(stream, nil, fn _, _ ->
+          send(parent, :consuming)
+          receive do: (:halt -> {:halt, nil})
+        end)
+
+        send(parent, :halted)
+      end)
+
+    on_exit(fn -> Process.exit(owner, :kill) end)
+    assert_receive {:delta_worker, worker, "one "}, 2000
+    on_exit(fn -> Process.exit(worker, :kill) end)
+    assert_receive :consuming, 2000
+    monitor = Process.monitor(worker)
+    guardian = guardian(owner)
+    true = :erlang.suspend_process(guardian)
+    resume_on_exit(guardian)
+    send(owner, :halt)
+
+    await_value(fn ->
+      {:messages, messages} = Process.info(guardian, :messages)
+      Enum.find(messages, &match?({_, :close}, &1))
+    end)
+
+    Process.exit(guardian, :kill)
+    assert_receive :halted, 2000
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 1000
+    refute_received {:delta_worker, ^worker, _}
   end
 
   test "owner kill while public progress ACK is pending releases Test and ReqLLM without effects" do

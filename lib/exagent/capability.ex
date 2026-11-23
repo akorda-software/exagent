@@ -21,15 +21,21 @@ defmodule ExAgent.Capability do
       responded (state already includes the new response + merged usage).
     * `before_tool_execute(cap, ctx, tool_call)` — observe or transform arguments,
       revalidated before authority. ID, name, kind and metadata are immutable for
-      every Model; context includes call identity/retry fields.
-    * `after_tool_execute(cap, ctx, tool_call, result)` — observe a tool result.
+      every Model; context includes call identity/retry fields. Validate the
+      values you introduce because the model receives a fixed notice if
+      transformed arguments are rejected.
+    * `after_tool_execute(cap, ctx, tool_call, result)` — observe a tool result
+      or return an updated `ToolReturn`. Its `content` is the only field adopted.
+      The runtime retains the tool identity, status, usage and omission marker.
 
   Model after-hooks transform the effective response before tool admission;
   their output still passes validation, limits and ancestor authority.
-  Before-tool exceptions report `:not_executed`; after-tool failures retain
-  confirmed effects. Hooks are trusted host code, not a sandbox. Run identity,
-  scope handles, prepared validators and accounting fields are internal and must
-  not be replaced.
+  Before-tool exceptions and throws report `:not_executed` with a fixed notice
+  in history. In a standalone agent run, the bounded cause remains in
+  `ExAgent.RunError` for the host.
+  After-tool failures retain confirmed effects. Hooks are trusted host code.
+  Run identity, scope handles, prepared validators and accounting fields are
+  internal and must not be replaced.
 
   In Model hooks, `tool_retries`, `output_retries_used`, `run_step`, `tool_calls`,
   `max_steps` and `agent.output_retries` are observable, runtime-owned values.
@@ -38,6 +44,8 @@ defmodule ExAgent.Capability do
   Configure limits before starting the run; callbacks cannot replenish budgets.
   Other valid agent/model/settings/tool selections and response/projection
   transformations remain supported, including selected tools' `max_retries`.
+  A selected tool with an invalid `timeout`, `concurrency` or `max_retries`
+  fails the run before the model request with `{:invalid_tool_control, name, field}`.
   This applies to actual runs, not generic maps passed to <code>ExAgent.Capabilities</code>.
   It is a behavioral change for the pending major; invalid callback results are
   not repaired into valid runs, and historical persisted counters are not migrated.

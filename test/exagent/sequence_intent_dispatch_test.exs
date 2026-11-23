@@ -286,4 +286,14 @@ defmodule ExAgent.SequenceIntentDispatchTest do
       refute Process.alive?(writer)
     end
   end
+
+  test "the model intent preserves an inherited receive timeout across a checkpoint", c do
+    task = launch(c, :stream, "model", c.config)
+    assert_receive {:intent_committed, writer}, 2000
+    {:ok, record} = Store.load_record(c.store, :agent, "run")
+    assert %{"timeout" => nil} = record["execution"]["progress"]["runtime"]["settings"]
+    send(writer, :release_ack)
+    assert_receive {:dispatch, :stream, timeout} when is_integer(timeout) and timeout > 0
+    assert {:ok, _} = Task.await(task)
+  end
 end

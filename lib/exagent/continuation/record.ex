@@ -22,6 +22,18 @@ defmodule ExAgent.Continuation.Record do
 
   def max_bytes, do: @max_bytes
 
+  @doc false
+  def runtime_reference(record, id) do
+    %{
+      version: 1,
+      id: id,
+      record_id: record["record_id"],
+      revision: record["revision"],
+      run_id: record["execution"]["run_id"],
+      attempt_id: record["execution"]["attempt_id"]
+    }
+  end
+
   def key({namespace, kind, id}) when kind in [:agent, :session] do
     with true <- text?(namespace) and text?(id),
          {:ok, encoded} <- RuntimeIdentity.key(namespace, kind, id) do
@@ -43,14 +55,24 @@ defmodule ExAgent.Continuation.Record do
     codec = if kind == :agent, do: Snapshot, else: SessionSnapshot
 
     with {:ok, snapshot} <- codec.deserialize(Jason.encode!(data)),
-         {:ok, snapshot} <- codec.validate(snapshot, id) do
-      {:ok, snapshot}
-    end
+         do: validate_decoded_snapshot(snapshot, id)
   rescue
     _ -> {:error, :invalid_snapshot}
   end
 
   def snapshot(_, _), do: {:error, :invalid_snapshot}
+
+  @doc false
+  def validate_decoded_snapshot(%Snapshot{message_history: history} = snapshot, id) do
+    # deserialize/1 already checked these exact history bytes. The normalized
+    # fields (including the UTC timestamp) still need to survive a round trip.
+    with {:ok, checked} <- Snapshot.validate(%{snapshot | message_history: nil}, id) do
+      {:ok, %{checked | message_history: history}}
+    end
+  end
+
+  def validate_decoded_snapshot(%SessionSnapshot{} = snapshot, id),
+    do: SessionSnapshot.validate(snapshot, id)
 
   @doc false
   def execution_snapshot(data, key, %{"execution_version" => 2, "kind" => "composition"}),
@@ -59,8 +81,7 @@ defmodule ExAgent.Continuation.Record do
   def execution_snapshot(data, key, _), do: snapshot(data, key)
 
   def encode(record, key) do
-    with :ok <- validate(record, key),
-         {:ok, json} <- Jason.encode(record),
+    with {:ok, json} <- validate_and_encode(record, key),
          true <- byte_size(json) <= @max_bytes do
       {:ok, json}
     else
@@ -70,9 +91,33 @@ defmodule ExAgent.Continuation.Record do
   end
 
   def decode(json, key) when is_binary(json) and byte_size(json) <= @max_bytes do
-    with {:ok, ordered} <- Jason.decode(json, objects: :ordered_objects),
-         {:ok, _} <- JSON.encoded_result(ordered),
-         {:ok, record} <- Jason.decode(json),
+    case decode_stored(json, key) do
+      {:error, :legacy_snapshot} -> {:error, :invalid_record}
+      result -> result
+    end
+  end
+
+  def decode(_, _), do: {:error, :invalid_record}
+
+  @doc false
+  def decode_stored(json, key) do
+    case JSON.decode_ordered(json) do
+      {:ok, %Jason.OrderedObject{values: fields} = value} ->
+        if List.keymember?(fields, "record_version", 0),
+          do: decode_envelope(json, value, key),
+          else: {:error, :legacy_snapshot}
+
+      {:ok, _} ->
+        {:error, :legacy_snapshot}
+
+      {:error, _} ->
+        {:error, :invalid_record}
+    end
+  end
+
+  defp decode_envelope(json, ordered, key)
+       when is_binary(json) and byte_size(json) <= @max_bytes do
+    with {:ok, record} <- JSON.unique_value(ordered),
          :ok <- validate(record, key) do
       {:ok, record}
     else
@@ -80,9 +125,13 @@ defmodule ExAgent.Continuation.Record do
     end
   end
 
-  def decode(_, _), do: {:error, :invalid_record}
+  defp decode_envelope(_, _, _), do: {:error, :invalid_record}
 
-  def validate(record, key) when is_map(record) do
+  def validate(record, key) do
+    with {:ok, _json} <- validate_and_encode(record, key), do: :ok
+  end
+
+  defp validate_and_encode(record, key) when is_map(record) do
     with {:ok, _} <- key(key),
          true <- exact?(record, @fields),
          true <- record_version?(record) and record["key"] == key_data(key),
@@ -101,13 +150,13 @@ defmodule ExAgent.Continuation.Record do
          true <- map_size(record["receipts"]) + receipt_reserve(record["execution"]) <= 1024,
          {:ok, normalized} <- JSON.normalize(record),
          true <- normalized === record do
-      within_limit(record)
+      encode_within_limit(record)
     else
       _ -> {:error, :invalid_record}
     end
   end
 
-  def validate(_, _), do: {:error, :invalid_record}
+  defp validate_and_encode(_, _), do: {:error, :invalid_record}
 
   defp record_version?(%{"record_version" => 1, "execution" => %{"execution_version" => 1}}),
     do: true
@@ -128,7 +177,7 @@ defmodule ExAgent.Continuation.Record do
 
   defp structural_consistent?(_), do: true
 
-  defp within_limit(record) do
+  defp encode_within_limit(record) do
     reserve = cleanup_reserve_bytes(record)
     root = record["execution"]["progress"]["runtime"]
 
@@ -138,7 +187,7 @@ defmodule ExAgent.Continuation.Record do
         else: @max_bytes
 
     case Jason.encode(record) do
-      {:ok, json} when byte_size(json) + reserve <= limit -> :ok
+      {:ok, json} when byte_size(json) + reserve <= limit -> {:ok, json}
       {:ok, _} -> {:error, :record_limit}
       _ -> {:error, :invalid_record}
     end

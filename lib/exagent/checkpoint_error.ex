@@ -7,6 +7,10 @@ defmodule ExAgent.CheckpointError do
   `Session.checkpoint/1`, never the prompt, tool or change function. A failed save
   does not prove the backend did not write. This runtime value can contain a live
   model; use the event projection rather than serializing it directly.
+
+  A tool that returns `{:error, checkpoint_error}` records an `:unknown`
+  outcome with a fixed message. Its bounded cause remains available in
+  `RunError.reason`.
   """
   @enforce_keys [:operation, :reason, :result, :revision]
   defstruct [:operation, :reason, :result, :revision]

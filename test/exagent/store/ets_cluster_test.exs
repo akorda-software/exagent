@@ -41,27 +41,29 @@ defmodule ExAgent.Store.ETSClusterTest do
   end
 
   defp peer(label) do
-    {:ok, peer, node} =
-      :peer.start_link(%{
-        name: :peer.random_name(String.to_charlist("exagent_store_" <> label)),
-        host: ~c"localhost",
-        longnames: false,
-        connection: :standard_io,
-        args: [
-          ~c"+S",
-          ~c"2:2",
-          ~c"-setcookie",
-          ~c"exagent_store_cluster_fixture",
-          ~c"-kernel",
-          ~c"inet_dist_use_interface",
-          ~c"{127,0,0,1}"
-        ],
-        wait_boot: 15_000
-      })
+    opts = %{
+      name: :peer.random_name(String.to_charlist("exagent_store_" <> label)),
+      host: ~c"localhost",
+      longnames: false,
+      connection: :standard_io,
+      args: [
+        ~c"+S",
+        ~c"2:2",
+        ~c"-setcookie",
+        ~c"exagent_store_cluster_fixture",
+        ~c"-kernel",
+        ~c"inet_dist_use_interface",
+        ~c"{127,0,0,1}"
+      ],
+      wait_boot: 15_000
+    }
 
-    on_exit(fn ->
-      if Process.alive?(peer), do: :peer.stop(peer)
-    end)
+    {:ok, peer, node} =
+      start_supervised(%{
+        id: make_ref(),
+        start: {:peer, :start_link, [opts]},
+        restart: :temporary
+      })
 
     :ok = call(peer, :code, :add_paths, [:code.get_path()])
     :ok = call(peer, Application, :put_env, [:req_llm, :load_dotenv, false])

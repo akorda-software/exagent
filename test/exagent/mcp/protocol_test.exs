@@ -27,15 +27,72 @@ defmodule ExAgent.MCP.ProtocolTest do
     end
 
     test "an error response" do
-      line = ~s({"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"no such method"}})
+      error = %{"code" => -32601, "message" => "no such method", "data" => %{"context" => "test"}}
+      line = Jason.encode!(%{"jsonrpc" => "2.0", "id" => 3, "error" => error})
 
-      assert Protocol.decode(line) ==
-               {:error_response, 3, %{"code" => -32601, "message" => "no such method"}}
+      assert Protocol.decode(line) == {:error_response, 3, error}
+    end
+
+    test "malformed errors report a fixed reason for the response ID" do
+      for error <- [
+            "denied",
+            nil,
+            %{"message" => "denied"},
+            %{"code" => -32601},
+            %{"code" => -32601.0, "message" => "denied"},
+            %{"code" => -32601, "message" => false}
+          ] do
+        line = Jason.encode!(%{"jsonrpc" => "2.0", "id" => 3, "error" => error})
+        assert Protocol.decode(line) == {:error_response, 3, :invalid_jsonrpc}
+      end
+    end
+
+    test "a message with a method cannot also act as a response" do
+      assert Protocol.decode(
+               ~s({"jsonrpc":"2.0","id":3,"method":"sampling/createMessage","result":{}})
+             ) ==
+               :ignore
+
+      assert Protocol.decode(
+               ~s({"jsonrpc":"2.0","id":3,"method":"sampling/createMessage","error":null})
+             ) ==
+               :ignore
+    end
+
+    test "a response with both result and error is invalid even if error is null" do
+      line = ~s({"jsonrpc":"2.0","id":3,"result":{"tools":[]},"error":null})
+      assert Protocol.decode(line) == {:error_response, 3, :invalid_jsonrpc}
     end
 
     test "a notification (no id)" do
       line = ~s({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"x":1}})
       assert Protocol.decode(line) == {:notification, "notifications/cancelled", %{"x" => 1}}
+    end
+
+    test "duplicate JSON keys in a server request or a message without a terminal are ignored" do
+      assert Protocol.decode(~s({"jsonrpc":"2.0","id":3,"method":"ping","result":{},"result":{}})) ==
+               :ignore
+
+      assert Protocol.decode(~s({"jsonrpc":"2.0","id":3,"params":{},"params":{}})) == :ignore
+    end
+
+    test "a response keeps distinct Unicode keys and reports a duplicate for its own ID" do
+      fields = Enum.map_join(1..31, ",", fn i -> ~s("k#{i}":#{i}) end)
+      result = ~S("é":1,"e\u0301":2,) <> fields
+      line = fn pairs -> ~s({"jsonrpc":"2.0","id":7,"result":{#{pairs}}}) end
+
+      assert {:response, 7, %{"é" => 1, "e\u0301" => 2} = decoded} =
+               Protocol.decode(line.(result))
+
+      assert map_size(decoded) == 33
+
+      for duplicate <- [
+            ~s({"id":7,"result":{},"result":{}}),
+            line.(~S("items":[{"a":1,"\u0061":2}])),
+            line.(result <> ~S(,"\u00e9":3))
+          ] do
+        assert {:error_response, 7, :duplicate_json_key} = Protocol.decode(duplicate)
+      end
     end
 
     test "garbage is ignored" do

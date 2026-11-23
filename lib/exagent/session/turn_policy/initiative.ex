@@ -29,7 +29,8 @@ defmodule ExAgent.Session.TurnPolicy.Initiative do
     # Keep only ids that actually correspond to a participant, then append any
     # participants the caller forgot to order (stable, deduped).
     ordered = order |> Enum.filter(&MapSet.member?(known, &1)) |> Enum.uniq()
-    rest = Enum.reject(participants, &(&1.id in ordered))
+    selected = MapSet.new(ordered)
+    rest = Enum.reject(participants, &MapSet.member?(selected, &1.id))
     ids = ordered ++ Enum.map(rest, & &1.id)
 
     %__MODULE__{ids: ids}
@@ -45,7 +46,7 @@ defmodule ExAgent.Session.TurnPolicy.Initiative do
   end
 
   @impl true
-  def can_act?(%__MODULE__{current: current}, id, _ctx), do: current != nil and current == id
+  def can_act?(%__MODULE__{current: current}, id, _ctx), do: current != nil and current === id
 
   @impl true
   def participant_joined(%__MODULE__{ids: ids} = state, participant) do
@@ -63,7 +64,7 @@ defmodule ExAgent.Session.TurnPolicy.Initiative do
     i = ExAgent.Session.PolicyCodec.cursor(i, length(ids))
     # Realign `index` so removing a participant before it doesn't shift the
     # next pick forward (skipping someone).
-    leaver_at = Enum.find_index(ids, &(&1 == id))
+    leaver_at = Enum.find_index(ids, &(&1 === id))
     new_ids = List.delete(ids, id)
 
     new_index =
@@ -73,7 +74,7 @@ defmodule ExAgent.Session.TurnPolicy.Initiative do
         true -> i
       end
 
-    current = if state.current == id, do: nil, else: state.current
+    current = if state.current === id, do: nil, else: state.current
     %{state | ids: new_ids, index: new_index, current: current}
   end
 

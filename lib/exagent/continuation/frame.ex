@@ -2217,6 +2217,7 @@ defmodule ExAgent.Continuation.Frame do
          {:ok, messages} <- Snapshot.messages(snapshot),
          :ok <- executable(messages),
          :ok <- restore_position(record, frame, messages),
+         :ok <- validate_current_call_ids(frame, messages),
          {:ok, model} <- load_bound_model(state.agent.model, frame, config),
          {:ok, tools} <- restore_tools(state.agent.tools, frame["selected_tools"], config),
          {:ok, permission_floor} <- restore_permissions(frame["permissions"]),
@@ -2291,6 +2292,12 @@ defmodule ExAgent.Continuation.Frame do
   rescue
     _ -> {:error, :invalid_continuation_frame}
   end
+
+  defp validate_current_call_ids(%{"cursor" => cursor}, messages)
+       when cursor in ["response", "batch"],
+       do: messages |> List.last() |> Message.Response.validate_tool_call_ids()
+
+  defp validate_current_call_ids(_, _), do: :ok
 
   defp restore_graph(
          %{
@@ -2906,9 +2913,13 @@ defmodule ExAgent.Continuation.Frame do
   end
 
   def dump_model(model, %{model_codec: %{dump: dump}}) when is_function(dump, 1) do
-    with {:ok, data} <- dump.(model), {:ok, data} <- JSON.normalize(data), do: {:ok, data}
-  rescue
-    _ -> {:error, :model_state_not_persistable}
+    case dump.(model) do
+      {:ok, data} -> JSON.normalize(data)
+      {:error, _} = error -> error
+      _ -> {:error, :model_state_not_persistable}
+    end
+  catch
+    _, _ -> {:error, :model_state_not_persistable}
   end
 
   def dump_model(_, _), do: {:error, :model_checkpoint_codec_required}
@@ -2984,6 +2995,8 @@ defmodule ExAgent.Continuation.Frame do
       {:ok, %_{} = restored} -> {:ok, restored}
       _ -> {:error, :model_state_not_restorable}
     end
+  catch
+    _, _ -> {:error, :model_state_not_restorable}
   end
 
   defp load_model(_, _, _), do: {:error, :model_checkpoint_codec_required}
@@ -3006,21 +3019,33 @@ defmodule ExAgent.Continuation.Frame do
   end
 
   defp restore_tools(tools, selected, config) do
-    tools =
-      case config[:rehydrate_tools] do
-        nil -> tools
-        fun when is_function(fun, 1) -> fun.(selected)
-      end
+    with {:ok, tools} <- index_tool_names(tools),
+         {:ok, available} <- rehydrate_tool_inventory(tools, selected, config[:rehydrate_tools]) do
+      Enum.reduce_while(selected, {:ok, %{}}, fn {name, hash}, {:ok, acc} ->
+        with %Tool{} = tool <- available[name],
+             {:ok, ^hash} <- fingerprint(tool),
+             {:ok, tool} <- Tool.prepare(tool),
+             {:invocation, :ok} <- {:invocation, Tool.validate_invocation(tool)} do
+          {:cont, {:ok, Map.put(acc, name, tool)}}
+        else
+          {:invocation, {:error, _} = error} -> {:halt, error}
+          _ -> {:halt, {:error, :continuation_tools_changed}}
+        end
+      end)
+    end
+  end
 
-    available = Map.new(tools, &{&1.name, &1})
+  defp rehydrate_tool_inventory(tools, _, nil), do: {:ok, tools}
 
-    Enum.reduce_while(selected, {:ok, %{}}, fn {name, hash}, {:ok, acc} ->
-      with %Tool{} = tool <- available[name],
-           {:ok, ^hash} <- fingerprint(tool),
-           {:ok, tool} <- Tool.prepare(tool) do
-        {:cont, {:ok, Map.put(acc, name, tool)}}
+  defp rehydrate_tool_inventory(_, selected, fun) when is_function(fun, 1),
+    do: index_tool_names(fun.(selected))
+
+  defp index_tool_names(tools) do
+    Enum.reduce_while(tools, {:ok, %{}}, fn %{name: name} = tool, {:ok, index} ->
+      if Map.has_key?(index, name) do
+        {:halt, {:error, {:duplicate_tool_name, name}}}
       else
-        _ -> {:halt, {:error, :continuation_tools_changed}}
+        {:cont, {:ok, Map.put(index, name, tool)}}
       end
     end)
   end

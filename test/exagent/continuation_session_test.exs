@@ -16,6 +16,10 @@ defmodule ExAgent.ContinuationSessionTest do
           :ok = Store.ETS.save_session_snapshot(table, snapshot)
           {:error, :ack_lost}
 
+        :kill_after ->
+          :ok = Store.ETS.save_session_snapshot(table, snapshot)
+          Process.exit(self(), :kill)
+
         :ok ->
           Store.ETS.save_session_snapshot(table, snapshot)
       end
@@ -77,7 +81,7 @@ defmodule ExAgent.ContinuationSessionTest do
       continuations: %{"worker" => %{store: Store.scoped(store, "session-c7"), id: "agent"}}
     ]
 
-    %{server: server, opts: opts, store: Store.scoped(store, "session-c7")}
+    %{server: server, opts: opts, store: Store.scoped(store, "session-c7"), config: config}
   end
 
   defp approve(server) do
@@ -275,6 +279,35 @@ defmodule ExAgent.ContinuationSessionTest do
              |> Task.await()
   end
 
+  test "restore rejects a changed member kind and a binding for an absent member in v2 and v3",
+       ctx do
+    Process.flag(:trap_exit, true)
+
+    for version <- [2, 3] do
+      id = "roster-v#{version}"
+      opts = Keyword.put(ctx.opts, :session_id, id)
+      opts = if version == 2, do: Keyword.delete(opts, :continuations), else: opts
+      {:ok, session} = Session.start_link(opts)
+      assert {:ok, "worker"} = Session.start(session)
+      GenServer.stop(session)
+      assert {:ok, %{version: ^version} = saved} = Store.load_session_snapshot(ctx.store, id)
+
+      wrong_kind = Keyword.put(opts, :participants, [Participant.new(id: "worker", kind: :human)])
+      extra = Keyword.update!(opts, :participants, &[Participant.new(id: "extra") | &1])
+      binding = %{store: ctx.store, id: "absent-agent"}
+
+      bound =
+        Keyword.put(extra, :continuations, Map.put(opts[:continuations] || %{}, "extra", binding))
+
+      for invalid <- [wrong_kind, bound] do
+        assert {:error, {:restore_failed, :snapshot_roster_mismatch}} =
+                 Session.start_link(invalid)
+
+        assert {:ok, ^saved} = Store.load_session_snapshot(ctx.store, id)
+      end
+    end
+  end
+
   test "paused callback preserves shared state and turn; explicit completion survives restart and reset",
        ctx do
     {:ok, session} = Session.start_link(ctx.opts)
@@ -447,6 +480,130 @@ defmodule ExAgent.ContinuationSessionTest do
       GenServer.stop(restored)
       Agent.stop(fault)
     end
+  end
+
+  test "a completion without a reply remains consumed after Session restore", ctx do
+    fault = start_supervised!({Agent, fn -> :ok end})
+    opts = Keyword.put(ctx.opts, :store, {SessionFaultStore, {__MODULE__, fault}})
+    {:ok, session} = Session.start_link(opts)
+    Process.unlink(session)
+    on_exit(fn -> if Process.alive?(session), do: Process.exit(session, :kill) end)
+    monitor = Process.monitor(session)
+
+    assert {:ok, "worker"} = Session.start(session)
+    assert {:ok, _} = Server.chat(ctx.server, "go")
+    assert_receive :effect
+    assert {:ok, %{reference: ref}} = Session.continuation(session, "worker")
+    revision = Session.health(session).persistence.revision + 1
+
+    owner = self()
+
+    change = fn %{"count" => count} ->
+      send(owner, :calculated)
+      %{"count" => count + 1}
+    end
+
+    Agent.update(fault, fn _ -> :kill_after end)
+
+    assert {:error, :result_unconfirmed} = Session.complete_turn(session, "worker", ref, change)
+    assert_receive {:DOWN, ^monitor, :process, ^session, :killed}
+    assert {:error, :result_unconfirmed} = Session.pause(session)
+    assert_receive :calculated
+
+    restored = start_supervised!({Session, opts})
+    assert %{persistence: %{status: :confirmed, revision: ^revision}} = Session.health(restored)
+    assert Session.read_state(restored) == %{"count" => 1}
+
+    assert {:error, :invalid_session_continuation_reference} =
+             Session.complete_turn(restored, "worker", ref, change)
+
+    refute_received :calculated
+  end
+
+  @tag :capture_log
+  test "a tool's unconfirmed Session checkpoint keeps the effect uncertain and the state private",
+       ctx do
+    owner = self()
+    private = "SYNTHETIC_PRIVATE_SESSION_STATE"
+    expected = %{"count" => 1, "private" => private}
+    {:ok, fault} = Agent.start_link(fn -> :ok end)
+
+    for mode <- [:ordinary, :durable, :explicit_unknown] do
+      id = "tool-checkpoint-#{mode}"
+
+      opts =
+        ctx.opts
+        |> Keyword.delete(:continuations)
+        |> Keyword.put(:session_id, id)
+        |> Keyword.put(:store, {SessionFaultStore, {__MODULE__, fault}})
+
+      {:ok, session} = Session.start_link(opts)
+      assert {:ok, "worker"} = Session.start(session)
+      handle = ExAgent.Session.SharedState.new(session, "worker")
+
+      tool =
+        Tool.new(
+          name: "edit",
+          parameters_json_schema: %{"type" => "object"},
+          call: fn _, _ ->
+            result =
+              ExAgent.Session.SharedState.propose_change(handle, fn %{"count" => 0} ->
+                send(owner, :state_changed)
+                {:ok, expected}
+              end)
+
+            case result do
+              {:error, error} when mode == :explicit_unknown -> {:unknown, error}
+              _ -> result
+            end
+          end
+        )
+
+      call = %Part.ToolCall{tool_name: "edit", tool_call_id: "edit-1", args: %{}}
+      model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}
+      agent = ExAgent.new(model: model, tools: [tool])
+      config = Map.merge(ctx.config, %{store: ctx.store, id: id})
+      run_opts = if mode == :durable, do: [continuation: config], else: []
+      Agent.update(fault, fn _ -> :after end)
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason:
+                  {:tool_execution_failed, "edit",
+                   %ExAgent.CheckpointError{reason: :ack_lost, result: {:ok, ^expected}}},
+                partial: %{messages: messages}
+              }} = ExAgent.run(agent, "edit once", run_opts)
+
+      assert [result] =
+               Enum.filter(ExAgent.Message.parts(messages), &match?(%Part.ToolReturn{}, &1))
+
+      assert result.status == :unknown
+      assert result.content == "The state checkpoint was not confirmed."
+
+      refute ExAgent.Message.to_json(messages) =~ private
+      assert {:ok, %{shared_state: ^expected}} = Store.load_session_snapshot(ctx.store, id)
+      assert :ok = Session.checkpoint(session)
+      assert Session.read_state(session) == expected
+      assert_receive :state_changed
+      refute_received :state_changed
+
+      if mode == :durable do
+        assert {:ok, %{status: :uncertain, record: record}} =
+                 ExAgent.Continuation.get(ctx.store, id)
+
+        statuses =
+          for {_, %{"intent" => %{"kind" => "tool"}, "outcome" => outcome}} <-
+                record["execution"]["effects"],
+              do: outcome["status"]
+
+        assert statuses == ["unknown"]
+        refute Jason.encode!(record) =~ private
+      end
+
+      GenServer.stop(session)
+    end
+
+    Agent.stop(fault)
   end
 
   test "unbound paused-shaped application maps remain ordinary data and v3 cannot downgrade guard data",

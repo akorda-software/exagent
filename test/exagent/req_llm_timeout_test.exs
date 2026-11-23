@@ -39,6 +39,194 @@ defmodule ExAgent.ReqLLMTimeoutTest do
     end
   end
 
+  test "a direct streaming HTTP error exposes only its status and delay" do
+    for status <- [400, 429] do
+      {url, count, _} =
+        peer(fn socket, _ ->
+          reply(
+            socket,
+            status,
+            ~s({"error":{"message":"private-body"}}),
+            "Retry-After: 60\r\nX-Fixture: private-header\r\n"
+          )
+        end)
+
+      model = ExAgent.Models.Fallback.new(models: [stream_adapter(url)], max_retries: 2)
+
+      assert [{:error, %RequestError{status: ^status, retry_after_ms: 60_000} = error}] =
+               stream_events(model)
+
+      assert Agent.get(count, & &1) == 1
+      refute inspect(error) =~ "private-"
+    end
+  end
+
+  test "a stream 429 above budget skips all remaining retries and makes one backup POST" do
+    {primary, first_count, _} =
+      peer(fn socket, _ -> reply(socket, 429, body(), "Retry-After: 60\r\n") end)
+
+    {backup, backup_count, _} = peer(fn socket, _ -> sse_reply(socket, :complete) end)
+    model = ExAgent.Models.Fallback.new(models: [stream_adapter(primary), stream_adapter(backup)])
+    ref = :telemetry_test.attach_event_handlers(self(), [[:exagent, :model, :retry]])
+    assert [{:text_delta, "hello"}, {:response, _, _}] = stream_events(model)
+    assert Agent.get(first_count, & &1) == 1
+    assert Agent.get(backup_count, & &1) == 1
+    assert_receive {[:exagent, :model, :retry], ^ref, %{delay: 0}, %{status: 429, fallback: true}}
+  end
+
+  test "503 without a hint retries the same stream with the configured backoff" do
+    ref = :telemetry_test.attach_event_handlers(self(), [[:exagent, :model, :retry]])
+
+    {url, count, _} =
+      peer(fn socket, _ ->
+        if Process.put(:already_requested, true),
+          do: sse_reply(socket, :complete),
+          else: reply(socket, 503, body())
+      end)
+
+    model =
+      ExAgent.Models.Fallback.new(models: [stream_adapter(url)], backoff_ms: 20, max_retries: 1)
+
+    assert [{:text_delta, "hello"}, {:response, _, _}] = stream_events(model)
+    assert Agent.get(count, & &1) == 2
+
+    assert_receive {[:exagent, :model, :retry], ^ref, %{delay: delay},
+                    %{status: 503, fallback: false}}
+
+    assert delay in 10..20
+  end
+
+  test "a truncated HTTP response after a text delta ends the stream" do
+    {url, count, _} = peer(fn socket, _ -> sse_reply(socket, :truncated) end)
+    model = ExAgent.Models.Fallback.new(models: [stream_adapter(url)], retry_transport: true)
+    assert [{:text_delta, "hello"}, {:error, %RequestError{}}] = stream_events(model)
+    assert Agent.get(count, & &1) == 1
+  end
+
+  test "a stream transport failure falls back only on opt-in" do
+    for failure <- [:closed, :timeout] do
+      {url, first_count, _} =
+        peer(fn socket, _ ->
+          if failure == :timeout, do: :gen_tcp.recv(socket, 0, 2000)
+        end)
+
+      {backup, backup_count, _} = peer(fn socket, _ -> sse_reply(socket, :complete) end)
+      primary = %{stream_adapter(url) | http_options: [receive_timeout: 120]}
+      models = [primary, stream_adapter(backup)]
+      default = ExAgent.Models.Fallback.new(models: models, max_retries: 0)
+
+      assert [{:error, %RequestError{transport: ^failure, status: nil}}] = stream_events(default)
+      assert Agent.get(first_count, & &1) == 1
+      assert Agent.get(backup_count, & &1) == 0
+
+      assert [{:text_delta, "hello"}, {:response, _, _}] =
+               stream_events(%{default | retry_transport: true})
+
+      assert Agent.get(first_count, & &1) == 2
+      assert Agent.get(backup_count, & &1) == 1
+    end
+  end
+
+  test "a receive timeout after the first text delta keeps the backup idle" do
+    {url, first_count, _} =
+      peer(fn socket, _ ->
+        sse_reply(socket, :truncated)
+        :gen_tcp.recv(socket, 0, 2000)
+      end)
+
+    {backup, backup_count, _} = peer(fn socket, _ -> sse_reply(socket, :complete) end)
+    primary = %{stream_adapter(url) | http_options: [receive_timeout: 120]}
+
+    model =
+      ExAgent.Models.Fallback.new(
+        models: [primary, stream_adapter(backup)],
+        retry_transport: true
+      )
+
+    assert [{:text_delta, "hello"}, {:error, %RequestError{transport: :timeout}}] =
+             stream_events(model)
+
+    assert Agent.get(first_count, & &1) == 1
+    assert Agent.get(backup_count, & &1) == 0
+  end
+
+  test "provider error text mentioning timeout stays opaque" do
+    {url, count, _} =
+      peer(fn socket, _ ->
+        data = "data: " <> Jason.encode!(%{error: %{message: "private timeout"}}) <> "\n\n"
+
+        :gen_tcp.send(socket, [
+          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
+          "Connection: close\r\nContent-Length: ",
+          Integer.to_string(byte_size(data)),
+          "\r\n\r\n",
+          data
+        ])
+      end)
+
+    model = ExAgent.Models.Fallback.new(models: [stream_adapter(url)], retry_transport: true)
+    assert [{:error, %RequestError{transport: nil} = error}] = stream_events(model)
+    refute inspect(error) =~ "private timeout"
+    assert Agent.get(count, & &1) == 1
+  end
+
+  test "ambiguous stock stream errors keep the outer error" do
+    alias ReqLLM.Error.API
+    http = %API.Request{status: 429}
+
+    for cause <- [
+          nil,
+          "HTTP 503",
+          %API.Request{},
+          %{http | status: 200},
+          %{http | cause: %Req.TransportError{reason: :closed}},
+          %API.Stream{cause: http}
+        ] do
+      result = {:error, %API.Stream{cause: cause}}
+      assert ExAgent.Models.ReqLLMStream.unwrap_http_error(result) == result
+    end
+  end
+
+  defp stream_adapter(url) do
+    spec =
+      Map.merge(@model, %{
+        extra: %{wire: %{protocol: "openai_chat"}},
+        capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}
+      })
+
+    Adapter.new(model: spec, api_key: "synthetic", base_url: url, tool_profile: :chat_tools_v1)
+  end
+
+  defp stream_events(model) do
+    messages = [Message.new_request([%Message.Part.User{content: "synthetic"}])]
+
+    model
+    |> Model.request_stream(messages, %ModelSettings{}, %ModelRequestParameters{})
+    |> Enum.to_list()
+  end
+
+  defp sse_reply(socket, mode) do
+    first = sse_frame(%{"content" => "hello"}, nil)
+    final = sse_frame(%{}, "stop") <> "data: [DONE]\n\n"
+
+    :gen_tcp.send(socket, [
+      "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: ",
+      Integer.to_string(byte_size(first) + byte_size(final)),
+      "\r\n\r\n",
+      first,
+      if(mode == :complete, do: final, else: "")
+    ])
+  end
+
+  defp sse_frame(delta, finish) do
+    "data: " <>
+      Jason.encode!(%{
+        "id" => "fixture",
+        "model" => "timeout-fixture",
+        "choices" => [%{"index" => 0, "delta" => delta, "finish_reason" => finish}]
+      }) <> "\n\n"
+  end
+
   test "receive inactivity times out on actual HTTP while the server withholds headers" do
     parent = self()
 
@@ -152,6 +340,82 @@ defmodule ExAgent.ReqLLMTimeoutTest do
     assert error.partial.usage_status == :partial
     assert error.partial.cost_status == :unknown
     refute inspect(error.reason) =~ "synthetic-total-secret"
+  end
+
+  for stream? <- [false, true] do
+    @stream? stream?
+    test "the run deadline closes an active ReqLLM response (stream: #{@stream?})" do
+      parent = self()
+
+      {url, count, _} =
+        peer(fn socket, _ ->
+          send(parent, {:drip_end, drip_response(socket, @stream?)})
+        end)
+
+      model = %{stream_adapter(url) | total_timeout: 2500}
+      agent = ExAgent.new(model: model)
+      deadline = System.monotonic_time(:millisecond) + 500
+      result = ExAgent.run(agent, "held", deadline: deadline, stream_text: @stream?)
+
+      assert_receive {:drip_end, {:error, :closed}}, 500
+      assert Agent.get(count, & &1) == 1
+
+      assert {:error, %ExAgent.RunError{reason: :deadline_exceeded, partial: partial}} = result
+      assert %{request_count: 1, tool_calls: 0, usage_status: :partial} = partial
+
+      if @stream? do
+        assert %Message.Response{parts: [%Message.Part.Text{content: "drip" <> _}]} =
+                 partial.pending_response
+      else
+        assert is_nil(partial.pending_response)
+      end
+    end
+  end
+
+  test "a distant run deadline fits the buffered guardian's receive timeout" do
+    {url, count, _} = peer(fn socket, _ -> reply(socket, 200, body()) end)
+    agent = ExAgent.new(model: stream_adapter(url))
+    deadline = System.monotonic_time(:millisecond) + 4_295_100_000
+
+    assert {:ok, %{output: "ok", request_count: 1}} =
+             ExAgent.run(agent, "go", deadline: deadline)
+
+    assert Agent.get(count, & &1) == 1
+  end
+
+  defp drip_response(socket, stream?) do
+    {type, fragment, terminal} =
+      if stream? do
+        {"text/event-stream", sse_frame(%{"content" => "drip"}, nil),
+         sse_frame(%{}, "stop") <> "data: [DONE]\n\n"}
+      else
+        {"application/json", " ", body()}
+      end
+
+    chunks = 36
+    size = chunks * byte_size(fragment) + byte_size(terminal)
+
+    :ok =
+      :gen_tcp.send(socket, [
+        "HTTP/1.1 200 OK\r\nContent-Type: ",
+        type,
+        "\r\nContent-Length: ",
+        Integer.to_string(size),
+        "\r\nConnection: close\r\n\r\n",
+        fragment
+      ])
+
+    outcome =
+      Enum.reduce_while(2..chunks, :open, fn _, _ ->
+        with {:error, :timeout} <- :gen_tcp.recv(socket, 0, 25),
+             :ok <- :gen_tcp.send(socket, fragment) do
+          {:cont, :open}
+        else
+          reason -> {:halt, reason}
+        end
+      end)
+
+    if outcome == :open, do: {:terminal, :gen_tcp.send(socket, terminal)}, else: outcome
   end
 
   test "qualified buffered tools never execute on partial HTTP followed by timeout or owner cancellation" do

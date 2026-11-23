@@ -4,18 +4,21 @@ defmodule ExAgent.RunStream do
   # Only the next demand releases the worker past its last public event. This
   # bounds the bridge, not an adapter's independent HTTP push buffers. Progress
   # also waits for a correlated guardian ACK so accumulated snapshots cannot queue.
-  def new(agent, prompt, opts) do
+  def new(agent, prompt, opts),
+    do: stream(fn run_opts -> ExAgent.run(agent, prompt, run_opts) end, opts)
+
+  def resume(agent, reference, opts),
+    do: stream(fn run_opts -> ExAgent.resume(agent, reference, run_opts) end, opts)
+
+  defp stream(execute, opts) do
     Stream.resource(
-      fn -> open(agent, prompt, opts) end,
+      fn -> open(execute, opts) end,
       &next/1,
       &close/1
     )
   end
 
-  def resume(agent, reference, opts),
-    do: new(agent, nil, Keyword.put(opts, :__resume_reference, reference))
-
-  defp open(agent, prompt, opts) do
+  defp open(execute, opts) do
     opts = ExAgent.Observability.OpenTelemetry.options(opts)
     owner = self()
     ref = make_ref()
@@ -27,7 +30,7 @@ defmodule ExAgent.RunStream do
         guardian = self()
 
         {worker, worker_monitor} =
-          :erlang.spawn_opt(fn -> run(owner, guardian, ref, agent, prompt, opts) end, [
+          :erlang.spawn_opt(fn -> run(owner, guardian, ref, execute, opts) end, [
             :link,
             :monitor
           ])
@@ -38,14 +41,21 @@ defmodule ExAgent.RunStream do
 
     receive do
       {^ref, :ready, worker} ->
-        %{guardian: guardian, monitor: monitor, worker: worker, ref: ref, done: false}
+        %{
+          owner: owner,
+          guardian: guardian,
+          monitor: monitor,
+          worker: worker,
+          ref: ref,
+          done: false
+        }
 
       {:DOWN, ^monitor, :process, ^guardian, reason} ->
         exit(ExAgent.Retention.reason({:stream_start_failed, reason}))
     end
   end
 
-  defp run(owner, guardian, ref, agent, prompt, opts) do
+  defp run(owner, guardian, ref, execute, opts) do
     await_demand(ref)
     event_sink = Keyword.get(opts, :on_event)
     progress_sink = Keyword.get(opts, :on_progress)
@@ -79,14 +89,8 @@ defmodule ExAgent.RunStream do
       |> Keyword.put(:on_event, on_event)
       |> Keyword.put(:on_progress, on_progress)
 
-    result =
-      case Keyword.pop(opts, :__resume_reference) do
-        {nil, opts} -> ExAgent.run(agent, prompt, opts)
-        {reference, opts} -> ExAgent.resume(agent, reference, opts)
-      end
-
     terminal =
-      case result do
+      case execute.(opts) do
         {:ok, result} -> {:result, result}
         {:error, error} -> {:error, error}
       end
@@ -110,6 +114,7 @@ defmodule ExAgent.RunStream do
     throw(:exagent_stream_cancelled)
   end
 
+  defp next(%{owner: owner}) when owner != self(), do: wrong_owner!()
   defp next(%{done: true} = state), do: {:halt, state}
 
   defp next(state) do
@@ -121,6 +126,7 @@ defmodule ExAgent.RunStream do
         {[event], state}
 
       {^ref, :event, terminal} ->
+        close(state)
         {[terminal], %{state | done: true}}
 
       {:DOWN, ^monitor, :process, ^guardian, reason} ->
@@ -128,21 +134,31 @@ defmodule ExAgent.RunStream do
     end
   end
 
+  defp close(%{owner: owner}) when owner != self(), do: wrong_owner!()
+  defp close(%{done: true}), do: :ok
+
   defp close(state) do
-    send(state.guardian, {state.ref, :close})
     monitor = state.monitor
 
-    receive do
-      {:DOWN, ^monitor, :process, _, _} -> :ok
-    after
-      1_000 ->
-        Process.exit(state.worker, :kill)
-        Process.exit(state.guardian, :kill)
+    if Process.alive?(state.guardian) do
+      send(state.guardian, {state.ref, :close})
+
+      receive do
+        {:DOWN, ^monitor, :process, _, _} -> :ok
+      after
+        1_000 -> Process.exit(state.guardian, :kill)
+      end
     end
 
+    # A healthy guardian has already stopped the worker. If it died during
+    # close, a worker trapping exits can still be waiting for demand.
+    Process.exit(state.worker, :kill)
     Process.demonitor(monitor, [:flush])
     flush(state.ref)
   end
+
+  defp wrong_owner!,
+    do: raise(ArgumentError, "a suspended run stream can only be resumed or halted by its owner")
 
   defp guard(owner, owner_monitor, worker, worker_monitor, ref, partial) do
     receive do

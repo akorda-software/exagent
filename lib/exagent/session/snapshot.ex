@@ -51,7 +51,7 @@ defmodule ExAgent.Session.Snapshot do
           current: state.current,
           status: state.status,
           seq: state.seq,
-          metadata: state.metadata,
+          metadata: SnapshotData.snapshot_metadata(state),
           continuations: ExAgent.Session.Continuations.dump(state),
           version: if(map_size(Map.get(state, :continuation_bindings, %{})) == 0, do: 2, else: 3),
           revision: state.revision,
@@ -104,7 +104,8 @@ defmodule ExAgent.Session.Snapshot do
       else: {:error, :snapshot_policy_mismatch}
   end
 
-  defp from_map(map) do
+  @doc false
+  def from_map(map) do
     version = Map.get(map, "version", 1)
     status = Enum.find(@statuses, &(Atom.to_string(&1) == map["status"]))
     participants = map["participants"]
@@ -149,7 +150,7 @@ defmodule ExAgent.Session.Snapshot do
 
           current = map["current"]
 
-          if (is_nil(current) or Enum.any?(roster, &(&1.id == current))) and
+          if (is_nil(current) or Enum.any?(roster, &(&1.id === current))) and
                (status != :running or not is_nil(current)) and
                (status not in [:created, :done] or is_nil(current)) do
             {:ok,

@@ -4,6 +4,21 @@ defmodule ExAgent.CoordinationPromptTest do
   alias ExAgent.{Coordination, Message}
   alias ExAgent.Message.Part
 
+  test "invalid delegation options raise at construction without printing their values" do
+    child = ExAgent.new(model: "test")
+    permissions = ExAgent.Permissions.new!(default: :ask)
+
+    for {opts, message} <- [
+          {[prompt_key: "private"],
+           "unknown or duplicate delegation_tool options: [:prompt_key]"},
+          {[{"prompt_arg", "private"}], "delegation_tool options must be a keyword list"},
+          {[permissions: permissions, permissions: permissions],
+           "unknown or duplicate delegation_tool options: [:permissions]"}
+        ] do
+      assert_raise ArgumentError, message, fn -> Coordination.delegation_tool(child, opts) end
+    end
+  end
+
   test "default and custom prompt keys preserve string/atom arguments and the builder context" do
     journal = start_supervised!({Agent, fn -> [] end})
 

@@ -32,6 +32,9 @@ defmodule ExAgent.Retention do
 
   def marker!(_), do: raise(ArgumentError, "invalid payload omission marker")
 
+  def content_omitted?(%{"boundary" => "usage"}), do: false
+  def content_omitted?(marker), do: not is_nil(marker)
+
   def executable?(messages) do
     Enum.all?(messages, fn message ->
       is_nil(Map.get(message, :payload_omitted)) and
@@ -68,12 +71,67 @@ defmodule ExAgent.Retention do
          false, error(:tool_return, original_bytes, limit)}
 
       usage_error ->
-        {%{part | payload_omitted: usage && usage.payload_omitted}, false, usage_error}
+        {detach_content(%{part | payload_omitted: usage && usage.payload_omitted}), false,
+         usage_error}
 
       true ->
-        {part, retry?, reason(reason)}
+        {detach_content(part), retry?, reason(reason)}
     end
   end
+
+  defp detach_content(%{content: content} = part) when is_binary(content),
+    do: %{part | content: detach_binary(content)}
+
+  defp detach_content(%{content: content} = part) do
+    copies = collect_slices(content, %{})
+    if map_size(copies) == 0, do: part, else: %{part | content: replace_slices(content, copies)}
+  end
+
+  # Copy equal slices once per result. Rebuild a container only if the result
+  # contains a slice, so ordinary JSON values can keep their original representation.
+  defp collect_slices([head | tail], copies),
+    do: collect_slices(tail, collect_slices(head, copies))
+
+  defp collect_slices(map, copies) when is_map(map) and not is_struct(map) do
+    :maps.fold(
+      fn key, value, acc -> collect_slices(value, collect_slices(key, acc)) end,
+      copies,
+      map
+    )
+  end
+
+  defp collect_slices(value, copies) when is_binary(value) do
+    if references_larger_binary?(value) and not is_map_key(copies, value),
+      do: Map.put(copies, value, :binary.copy(value)),
+      else: copies
+  end
+
+  defp collect_slices(_, copies), do: copies
+
+  defp replace_slices([head | tail], copies),
+    do: [replace_slices(head, copies) | replace_slices(tail, copies)]
+
+  defp replace_slices(map, copies) when is_map(map) and not is_struct(map) do
+    Map.new(map, fn {key, value} ->
+      {replace_slices(key, copies), replace_slices(value, copies)}
+    end)
+  end
+
+  defp replace_slices(value, copies) when is_binary(value) do
+    if references_larger_binary?(value), do: Map.fetch!(copies, value), else: value
+  end
+
+  defp replace_slices(value, _copies), do: value
+
+  # A retained slice can otherwise keep its entire source buffer alive.
+  def detach_binary(value) when is_binary(value) do
+    if references_larger_binary?(value), do: :binary.copy(value), else: value
+  end
+
+  def detach_binary(value), do: value
+
+  defp references_larger_binary?(value),
+    do: :binary.referenced_byte_size(value) > byte_size(value)
 
   def durable_tool_outcome(outcome, limit) do
     {part, retry, reason} = tool_outcome(outcome, limit)
@@ -240,8 +298,9 @@ defmodule ExAgent.Retention do
     if calls == [] do
       with :ok <- check(base, history_limit, :history), do: {:ok, payload_limit}
     else
-      available = history_limit - bytes(base ++ [request])
-      slot = min(payload_limit, div(available, length(calls)))
+      base_bytes = bytes(base ++ [request])
+      call_count = length(calls)
+      history_slot = div(history_limit - base_bytes, call_count)
 
       needed =
         Enum.map(calls, fn call ->
@@ -256,11 +315,16 @@ defmodule ExAgent.Retention do
         end)
         |> Enum.max()
 
-      if slot >= needed,
-        do: {:ok, slot},
-        else:
-          {:error,
-           error(:history, bytes(base ++ [request]) + needed * length(calls), history_limit)}
+      cond do
+        history_slot < needed ->
+          {:error, error(:history, base_bytes + needed * call_count, history_limit)}
+
+        payload_limit < needed ->
+          {:error, error(:tool_return, needed, payload_limit)}
+
+        true ->
+          {:ok, min(payload_limit, history_slot)}
+      end
     end
   end
 end

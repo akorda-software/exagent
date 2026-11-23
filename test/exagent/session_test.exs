@@ -1,9 +1,23 @@
 defmodule ExAgent.SessionTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Event, PubSub}
+  alias ExAgent.{Event, PubSub, Store}
   alias ExAgent.Session
-  alias ExAgent.Session.{Participant, SharedState}
+  alias ExAgent.Session.{Participant, SharedState, TurnPolicy}
+
+  defmodule OneTurnPolicy do
+    @behaviour TurnPolicy
+    defstruct current: nil
+
+    def init(_opts), do: %__MODULE__{}
+
+    def next_participant(%{current: nil} = state, %{participants: [participant]}) do
+      {:ok, participant.id, %{state | current: participant.id}}
+    end
+
+    def next_participant(state, _context), do: {:done, %{state | current: nil}}
+    def can_act?(state, id, _context), do: state.current == id
+  end
 
   describe "round-robin coordination" do
     test "turns cycle through participants and a change is visible to the next" do
@@ -92,6 +106,29 @@ defmodule ExAgent.SessionTest do
     end
   end
 
+  test "built-in policies keep numerically equal roster keys in separate turns" do
+    for policy <- [:round_robin, :initiative, :supervisor] do
+      {:ok, session} =
+        Session.start_link(policy: policy, participants: Enum.map([1, "x", 1.0, "z"], &p/1))
+
+      assert {:ok, 1} = Session.start(session)
+
+      assert {:error, :not_your_turn} =
+               Session.update_state(session, 1.0, fn _ -> flunk("unexpected participant") end)
+
+      assert :ok = Session.leave(session, 1.0)
+      assert Session.current(session) === 1
+      assert {:ok, "x"} = Session.end_turn(session, 1)
+      assert :ok = Session.join(session, id: 1.0)
+      assert :ok = Session.leave(session, 1.0)
+      assert Session.current(session) === "x"
+
+      if policy == :supervisor, do: assert({:ok, 1} = Session.end_turn(session, "x"))
+      assert {:ok, "z"} = Session.end_turn(session, Session.current(session))
+      GenServer.stop(session)
+    end
+  end
+
   describe "pause / resume" do
     test "a paused session refuses turns and resumes on demand" do
       {:ok, session} =
@@ -133,7 +170,87 @@ defmodule ExAgent.SessionTest do
   end
 
   describe "events" do
+    test "ending the last turn publishes session_done while the process stays alive" do
+      id = "finite-session-events"
+      namespace = "review-workspace"
+      :ok = PubSub.subscribe(PubSub.normalize(:local), Event.session_topic(id, namespace))
+
+      session =
+        start_supervised!(
+          {Session,
+           policy: OneTurnPolicy,
+           participants: [p("reviewer")],
+           session_id: id,
+           namespace: namespace,
+           pubsub: :local}
+        )
+
+      assert {:ok, "reviewer"} = Session.start(session)
+      assert_receive {:exagent_event, %Event{type: :session_started}}
+
+      assert_receive {:exagent_event,
+                      %Event{type: :session_turn_changed, seq: last_seq, emitter_id: emitter}}
+
+      assert {:ok, :done} = Session.end_turn(session, "reviewer")
+      assert :done = Session.status(session)
+      assert nil == Session.current(session)
+      assert Process.alive?(session)
+      assert %{persistence: %{revision: revision}} = Session.health(session)
+
+      assert_receive {:exagent_event,
+                      %Event{
+                        type: :session_done,
+                        source: :session,
+                        session_id: ^id,
+                        namespace: ^namespace,
+                        emitter_id: ^emitter,
+                        seq: seq,
+                        payload: %{persistence: %{status: :disabled, revision: ^revision}}
+                      }}
+
+      assert seq == last_seq + 1
+      assert {:error, {:not_running, :done}} = Session.end_turn(session, "reviewer")
+      refute_receive {:exagent_event, %Event{session_id: ^id}}
+    end
+
+    test "the last participant leaving publishes session_done on its saved revision" do
+      table = __MODULE__.DoneSnapshots
+      start_supervised!({Store.ETS, table: table})
+      store = {Store.ETS, table}
+      id = "stored-session-events"
+      :ok = PubSub.subscribe(PubSub.normalize(:local), Event.session_topic(id))
+
+      options = [session_id: id, store: store, pubsub: :local]
+      session = start_supervised!({Session, Keyword.put(options, :participants, [p("a")])})
+      assert {:ok, "a"} = Session.start(session)
+      assert_receive {:exagent_event, %Event{type: :session_started}}
+      assert_receive {:exagent_event, %Event{type: :session_turn_changed}}
+
+      assert :ok = Session.leave(session, "a")
+      assert {:ok, %{status: :done, revision: revision}} = Store.load_session_snapshot(store, id)
+
+      events =
+        for _ <- 1..2 do
+          assert_receive {:exagent_event,
+                          %Event{
+                            session_id: ^id,
+                            payload: %{persistence: %{status: :confirmed, revision: ^revision}}
+                          } = event}
+
+          event.type
+        end
+
+      assert events == [:participant_left, :session_done]
+      :ok = stop_supervised!(Session)
+      restored = start_supervised!({Session, options})
+      assert :done = Session.status(restored)
+      assert %{persistence: %{status: :confirmed, revision: ^revision}} = Session.health(restored)
+      refute_receive {:exagent_event, %Event{session_id: ^id}}
+    end
+
     test "emits session lifecycle + turn + state events on the session topic" do
+      table = __MODULE__.EventSnapshots
+      start_supervised!({Store.ETS, table: table})
       id = "session-events-#{System.unique_integer([:positive])}"
       :ok = PubSub.subscribe({PubSub.Local, []}, Event.session_topic(id))
 
@@ -142,39 +259,52 @@ defmodule ExAgent.SessionTest do
           {Session,
            shared_state: %{n: 0},
            policy: :round_robin,
-           participants: [p("a"), p("b")],
+           participants: [p(7), p("7")],
            session_id: id,
+           store: {Store.ETS, table},
            pubsub: :local}
         )
 
-      assert {:ok, "a"} = Session.start(session)
+      assert {:ok, 7} = Session.start(session)
       assert :ok = Session.join(session, id: "joined", kind: :human)
       assert "joined" in Enum.map(Session.participants(session), & &1.id)
-      assert {:ok, %{n: 1}, "b"} = Session.take_turn(session, "a", fn s -> %{s | n: 1} end)
+      assert {:ok, %{n: 1}, "7"} = Session.take_turn(session, 7, fn s -> %{s | n: 1} end)
+      assert {:ok, "joined"} = Session.handoff(session, "joined")
+      assert :ok = Session.leave(session, "joined")
       assert :ok = Session.close(session)
 
       events =
-        for _ <- 1..6 do
+        for _ <- 1..9 do
           assert_receive {:exagent_event, %Event{session_id: ^id} = event}
           event
         end
 
       assert [
-               %Event{type: :session_started, payload: %{first: "a"}},
-               %Event{type: :session_turn_changed, payload: %{participant_id: "a"}},
+               %Event{type: :session_started, payload: %{first: 7}},
+               %Event{type: :session_turn_changed, payload: %{participant_id: 7}},
                %Event{
                  type: :participant_joined,
                  payload: %{participant_id: "joined", kind: :human}
                },
-               %Event{type: :shared_state_updated, payload: %{participant_id: "a"}},
-               %Event{type: :session_turn_changed, payload: %{participant_id: "b"}},
+               %Event{type: :shared_state_updated, payload: %{participant_id: 7}},
+               %Event{type: :session_turn_changed, payload: %{participant_id: "7"}},
+               %Event{
+                 type: :session_turn_changed,
+                 payload: %{participant_id: "joined", via: :handoff}
+               },
+               %Event{type: :participant_left, payload: %{participant_id: "joined"}},
+               %Event{type: :session_turn_changed, payload: %{participant_id: 7}},
                %Event{type: :session_closed}
              ] = events
 
-      assert Enum.map(events, & &1.seq) == Enum.to_list(1..6)
+      actors = [nil, 7, "joined", 7, "7", "joined", "joined", 7, nil]
+      assert Enum.map(events, & &1.participant_id) === actors
+      json = Jason.decode!(Jason.encode!(events))
+      assert Enum.map(json, &Map.fetch!(&1, "participant_id")) === actors
+      assert Enum.map(events, & &1.seq) == Enum.to_list(1..9)
       emitter = Session.health(session).emitter_id
       assert Enum.all?(events, &(&1.emitter_id == emitter and &1.source == :session))
-      assert Enum.map(events, & &1.payload.persistence.revision) == [1, 1, 2, 3, 3, 4]
+      assert Enum.map(events, & &1.payload.persistence.revision) == [1, 1, 2, 3, 3, 4, 5, 5, 6]
       refute_received {:exagent_event, %Event{session_id: ^id}}
     end
   end

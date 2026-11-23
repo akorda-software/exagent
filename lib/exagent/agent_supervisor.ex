@@ -2,10 +2,13 @@ defmodule ExAgent.AgentSupervisor do
   @moduledoc """
   A `DynamicSupervisor` that owns `ExAgent.Server` processes.
 
-  Each long-lived agent is a supervised GenServer started under this supervisor,
-  so a crash (or an explicit stop) is isolated from the rest of the application
-  and the agent can be restarted by its host app. Agents are looked up by name
-  via the same `:name`/`:agent_id` passed to `ExAgent.Server.start_link/1`.
+  After an abnormal exit the supervisor restarts the Server with a new PID,
+  subject to its restart limit. Calling `stop_agent/1` removes the child.
+  Supply `:name` to address the replacement process. The `:agent_id` identifies
+  the conversation in events and storage. With a Store, the replacement can
+  restore the conversation's last confirmed snapshot.
+  Omitting `:agent_id` generates one per child specification. Supply a stable
+  ID to restore the conversation after a new `start_agent/1` call.
 
   ## Example
 

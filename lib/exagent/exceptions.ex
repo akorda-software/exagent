@@ -2,15 +2,37 @@ defmodule ExAgent.RequestError do
   @moduledoc """
   Structured error returned by providers for transport/API failures.
 
-  Every provider wraps failures in this struct so callers can pattern-match on a
-  single shape instead of opaque tuples. `ExAgent.run/3` surfaces it (wrapped in
-  `{:error, {:model_request_failed, %RequestError{}}}`) rather than raising.
+  A provider model can return `{:error, %ExAgent.RequestError{}}`.
+  Match a provider failure from `ExAgent.run/3` as
+  `{:error, %ExAgent.RunError{reason: {:model_request_failed, %ExAgent.RequestError{}}}}`.
+  `ExAgent.run!/3` raises `ExAgent.UnexpectedModelBehavior` with that run error
+  in its `:error` field.
 
-  `transport` is set (for example to `:econnrefused`, `:closed` or `:timeout`)
-  when the connection failed without an HTTP response; it is `nil` otherwise.
+  `transport` identifies a connection failure such as `:econnrefused` or
+  `:closed`. In streaming, `:timeout` can also mean the wait for the next
+  event expired. A stream can report a transport failure after emitting text.
+  `retry_after_ms` is the provider's minimum delay before another attempt, in
+  milliseconds, when available on an HTTP error. ReqLLM saturates oversized
+  delays at the maximum signed 64-bit integer. Fallback skips that wait.
+
+  `model` carries optional updated live model state from a dispatched request.
+  When the request used a Fallback group, that field carries the updated group
+  if any candidate reported state. In a RunError's model-request failure,
+  `RequestError.model` is nil and the live state is in `RunError.partial.model`.
+  The run treats values outside the types of `model` and `partial_response`
+  as absent and keeps the provider failure details.
   """
   @enforce_keys [:provider, :reason]
-  defstruct [:provider, :status, :reason, :body, :partial_response, :model, :transport]
+  defstruct [
+    :provider,
+    :status,
+    :reason,
+    :body,
+    :partial_response,
+    :model,
+    :transport,
+    :retry_after_ms
+  ]
 
   @type t :: %__MODULE__{
           provider: atom(),
@@ -19,7 +41,8 @@ defmodule ExAgent.RequestError do
           body: term() | nil,
           partial_response: ExAgent.Message.Response.t() | nil,
           model: struct() | nil,
-          transport: atom() | nil
+          transport: atom() | nil,
+          retry_after_ms: non_neg_integer() | nil
         }
 end
 
@@ -41,12 +64,14 @@ end
 
 defmodule ExAgent.ModelRetry do
   @moduledoc """
-  A tool or output validator can return/raise this to ask the model to try
-  again. In Elixir we mostly use `{:error, reason}` tuples, but this exception
-  exists for the rescue-based escape hatch.
+  A tool or output validator can ask the model to correct its input with
+  `raise ExAgent.ModelRetry, message: "Use the current code"`. A string
+  argument is also accepted. Request a retry only when repeating the
+  operation is safe.
   """
   defexception [:message]
 
   @impl true
+  def exception(message: text) when is_binary(text), do: exception(text)
   def exception(message) when is_binary(message), do: %__MODULE__{message: message}
 end

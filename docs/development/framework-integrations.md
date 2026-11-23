@@ -55,6 +55,11 @@ decision actor can have different permissions.
 
 ## LiveView events and reconnect
 
+The recipe compares the namespace and agent ID from `Server.health/1` with
+the target authorized by the host. Both must match before reading history or
+acting on the conversation. Return a PID or keep a registered name bound to
+the same Server for the duration of the event.
+
 The recipe subscribes after an authorized connected mount. Private socket state
 holds the actor and trusted target. Render assigns hold presented history,
 status, bounded correlation/approval identifiers and provisional text.
@@ -66,6 +71,8 @@ updating the screen. Ignore duplicate and foreign attempts. Restrict access to
 the PubSub bus; sequence numbers are not a durable cursor or peer authentication.
 
 Mount/refresh query `Server.history/1`, `health/1` and `continuation/1`.
+When the tracked request finishes, fails, pauses or is cancelled, the view
+reads those values again to replace provisional text and update the available approvals.
 Reconnect can recover current state even when notifications were lost. A restarted
 Server has a new emitter; the host resolves it under the same trusted identity.
 Mount and refresh do not resume work automatically.
@@ -77,8 +84,13 @@ hash and per-view operation ID. The host authorizer and persisted compare-and-sw
 validate those values against the current pending request. Keep the operation ID
 stable while displaying that revision. A stale or lost reply requires refresh.
 
+When another reviewer decides through the same Server, a view following that
+request reloads the persisted state and removes the completed approval. Refresh
+explicitly after a decision written directly through `Continuation.decide/4`.
+
 Approve only persists a decision. Resume is a separate authorized action using
-`Server.resume/2` through LiveView `start_async/3`. Refresh on completion.
+`Server.resume/2` through LiveView `start_async/3`. A resumed turn can pause
+again for another approval. Refresh when the call returns to show the current state.
 Closing a view ends its caller task; Server still owns admitted work.
 Use `Server.abort/1` for explicit cancellation and reconcile uncertain effects.
 
@@ -86,12 +98,25 @@ Use `Server.abort/1` for explicit cancellation and reconcile uncertain effects.
 
 The worker accepts exactly `%{"reference" => binary_reference}` and calls the
 shared `ContinuationJob.dispatch/4`. New work runs; pending work waits; approved
-work resumes its cursor; terminal duplicates return existing data.
+work resumes its cursor; a duplicate delivery returns terminal data while the
+record is retained. After pruning, the same reference can start a fresh run.
 
-Pending/terminal/success returns `:ok`. Enqueue a wake-up after approval commits;
-a pending `:ok` neither polls nor grants execution. Errors, an active attempt or
+Pending/terminal/success returns `:ok`. A pending job waits for a new delivery
+after approval. Errors, an active attempt or
 uncertainty return `{:cancel, reason}`. The example uses `max_attempts: 1` so an
 operator resolves the condition before inserting/retrying another delivery.
+
+When the PostgreSQL Store and Oban share an Ecto Repo, commit the decision and
+its wake-up in one transaction. Call `Continuation.decide/4` with the displayed
+approval request in the process that opened the transaction. Enqueue only if
+`reply.continuation` is present. Roll back on any error and keep the authorizer
+fast because it runs inside the transaction. See the [demo approval handler](https://github.com/akorda-software/exagent/blob/main/examples/approval_demo/demo.exs).
+
+`Server.decide/3` runs in the Server process. If you use it or use separate
+backends, enqueue after the decision commits. To recover a missed wake-up,
+page through `Continuation.list_runs(store, %{status: :approved})` and enqueue
+the runs that still need delivery. Retrying a decision with a current continuation
+can enqueue another wake-up. The worker checks the persisted cursor on delivery.
 
 Job uniqueness can help queue admission; the persisted continuation controls the
 execution cursor. A queue/Store transaction cannot make an arbitrary external

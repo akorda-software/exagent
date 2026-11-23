@@ -7,7 +7,10 @@
 
 <!-- MDOC -->
 
-> **ExAgent 2.3.0** — see the [Hex release](https://hex.pm/packages/exagent/2.3.0).
+> **ExAgent 3.0.0** (in development) hardens the 2.x contracts and adds a
+> [human review queue](docs/guides/durability-and-approvals.md) for persisted
+> agents and workflows. The latest published release is
+> [2.3.0](https://hex.pm/packages/exagent/2.3.0).
 > When upgrading from 1.x, read the [migration guide](docs/guides/migration.md)
 > for the runtime, model, event and snapshot changes. See
 > [supported features and limits](docs/guides/support.md) for deployment requirements.
@@ -93,7 +96,7 @@ Add the published package to your application:
 
 ```elixir
 def deps do
-  [{:exagent, "~> 2.3.0"}]
+  [{:exagent, "~> 3.0.0"}]
 end
 ```
 
@@ -113,12 +116,18 @@ config :exagent, :finch_pools, %{:default => [size: 32]}
 
 ## Quick start
 
+From the source checkout, try a human-reviewed workflow with
+`bash examples/approval_demo/run.sh`. Stop the app at the approval prompt,
+restart it, and check the publication count after a duplicate job delivery.
+See the [browser walkthrough](https://github.com/akorda-software/exagent/tree/main/examples/approval_demo) and
+[model configurations by task](docs/guides/models-and-limits.md#choose-by-task).
+
 The fastest way to try ExAgent is with [`Mix.install/2`] (Livebook or a script) —
 using the built-in `ExAgent.Models.Test` model, **no API key needed**:
 
 ```elixir
 Mix.install([
-  {:exagent, "~> 2.2"}
+  {:exagent, "~> 3.0.0"}
 ])
 
 agent = ExAgent.new(model: "test", instructions: "Be concise.")
@@ -499,7 +508,7 @@ alias ExAgent.MCP.Client
 
 {:ok, fs} =
   Client.start_link(
-    command: "npx",
+    command: System.find_executable("npx") || raise("npx not found on PATH"),
     args: ["-y", "@modelcontextprotocol/server-filesystem", "./data"]
   )
 
