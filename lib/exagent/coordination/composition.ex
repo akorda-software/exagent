@@ -698,7 +698,8 @@ defmodule ExAgent.Coordination.Composition do
   end
 
   @doc """
-  Validate a sequence definition without executing user code.
+  Validate a sequence definition without executing user code other than the step
+  capabilities' `tools/1`, which `ExAgent.new/1` also calls.
 
   Required keyword options: `:id`, `:version` (nonempty UTF-8 strings, at most
   512 bytes each), and `:steps` (1..255 atom-keyed maps with unique IDs).
@@ -712,6 +713,9 @@ defmodule ExAgent.Coordination.Composition do
   (a pure arity-2 function) and `:input_version` (a version string). It will receive
   the initial input and confirmed outputs by step ID when execution is integrated.
   Without mapping, the first input is initial input and successors use prior output.
+  A step agent whose capabilities fail the guard of `ExAgent.new/1` (a 2.x hook, or
+  capability tools missing from its inventory after a struct update) raises
+  `ArgumentError`, here and when `run/3` or `resume/3` revalidate the definition.
 
   The complete encoded identity binding, including fingerprint, is limited to
   65,536 JSON bytes. This is a definition limit, not a runtime journal reservation.
@@ -825,6 +829,8 @@ defmodule ExAgent.Coordination.Composition do
 
     with true <- Record.exact?(step, keys),
          true <- Record.text?(step.id) and is_struct(step.agent, ExAgent),
+         # The guard of ExAgent.new/1: a step agent never passes through run/3.
+         %ExAgent{} <- ExAgent.Run.Config.capability_package!(step.agent),
          true <- Record.exact?(step.model_codec, [:dump, :load]),
          true <- is_function(step.model_codec.dump, 1) and is_function(step.model_codec.load, 2),
          true <- not mapped? or (is_function(step.input, 2) and Record.text?(step.input_version)),

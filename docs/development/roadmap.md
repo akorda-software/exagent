@@ -358,6 +358,42 @@ excluidas (`:postgres`, `:integration`). El único fallo era una aserción de
 `{:capability_failed, Observe, :after_model_request, _}` y
 `native_otlp_scenario_test.exs` pasa (3/3). No se repitió la ejecución completa.
 
+**Revisión y correcciones (2026-11-24, sin segunda revisión independiente):**
+una revisión de K4 encontró cinco hallazgos, que su sonda reprodujo y que se
+corrigieron en el carril `lane-rk4`:
+1. Al reanudar se perdían los `model_settings` del run. Ahora Frame3 guarda en
+   `settings` la base del run, y cada petición conserva los suyos en
+   `request_data`, que son los que envía el reintento persistido. No hay versión
+   persistida nueva y los registros 2.0–2.3 restauran igual.
+   `:rehydrate_tools` solo completa el lote o el reintento restaurados, y luego
+   se ofrece el inventario 3.0; está documentado en la guía de durabilidad.
+2. Una petición durable reescrita en Frame10/11 (`instructions/2`, compactación,
+   aviso de `on_max_steps: :final` o `Tool.Search`) se rechaza antes del intent
+   con `{:unsupported, :composition_request_projection | :composition_request_change}`
+   en lugar de `{:invalid_record, _}`. El registro queda `claimed` sin intent,
+   como en cualquier fallo previo al IO. Dejarlo en terminal exige una
+   transición nueva del reducer (K6). El límite está en known-limits y en la
+   guía de coordinación.
+3. El guard 2.x y el de inventario se aplican también en `Composition.new/1`,
+   `Flow.new/1`, `delegation_tool/2` y los builders durables, mediante
+   `Run.Config.capability_package!/1`.
+4. Re-ofrecer el struct de `tools/1` usa la igualdad de `new/1`.
+5. Los `settings` de un hook se validan con `ModelSettings.new/1`. Se
+   documentan el arrastre del `model` y el cambio del código persistido de
+   `:tool_call_identity_changed` (`"runtime_error"` → `"tool_hook_failed"`), y se
+   corrige el texto de `Compaction.capability/2`, que valida con el
+   `validate/1` opcional.
+
+La evidencia de la revisión son cinco tests nuevos y uno ampliado, en
+`capability_v2_test.exs`, `continuation_retry_test.exs`, `sequence_run_test.exs`,
+`composition_definition_test.exs` y `continuation_tree_test.exs`. Cada uno
+falla con la versión de `main` de su cambio, y la sonda se borró. La ejecución
+de `bin/check --partitions 9` (`20261124T094703Z-202750`, copia en
+`.exagent-local/checks/lane-rk4/`) dio 2.273 pruebas, 36 excluidas y 0
+fallos, con compilación, formato, sondas, docs, enlaces y paquete en verde.
+`package-match` falló solo por las cabeceras de `hex.build` en tmpfs (mismos
+miembros y modos), y `package-isolation`, ejecutado a mano, pasa.
+
 **Diseño de partida:**
 
 

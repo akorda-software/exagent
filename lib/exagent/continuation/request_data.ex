@@ -131,13 +131,31 @@ defmodule ExAgent.Continuation.RequestData do
          true <-
            Record.digest(state.continuation_frame["model_data"]) ==
              {:ok, data["model_state_hash"]},
-         {:ok, settings} <-
-           Tool.JSON.normalize(Map.from_struct(state.settings) |> Map.delete(:timeout)),
-         true <- settings === data["settings"] do
+         {:ok, settings} <- request_settings(state.settings, data["settings"]) do
       {:ok,
-       %{state | request_messages: messages, params: %{state.params | instructions: instructions}}}
+       %{
+         state
+         | request_messages: messages,
+           settings: settings,
+           params: %{state.params | instructions: instructions}
+       }}
     else
       _ -> {:error, :retry_model_request_changed}
+    end
+  end
+
+  # A retry sends the settings its request was sent with, which a hook may have
+  # changed; the frame keeps the run's settings, where later requests start.
+  # Only the attempt-local timeout comes from the restored run. Records written
+  # before 3.0 hold the same settings in both places.
+  defp request_settings(%ExAgent.ModelSettings{} = current, data) do
+    keys = Map.keys(Map.from_struct(current)) -- [:timeout]
+
+    with true <- Record.exact?(data, Enum.map(keys, &Atom.to_string/1)),
+         fields = Map.new(keys, &{&1, Map.fetch!(data, Atom.to_string(&1))}),
+         settings = struct!(ExAgent.ModelSettings, Map.put(fields, :timeout, current.timeout)),
+         {:ok, ^data} <- Tool.JSON.normalize(Map.from_struct(settings) |> Map.delete(:timeout)) do
+      {:ok, settings}
     end
   end
 end

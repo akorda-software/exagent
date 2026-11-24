@@ -48,8 +48,10 @@ defmodule ExAgent.Coordination do
       ancestor's policy or limits. Use `:continuation` for the child's durable
       definition and bindings. Unknown or duplicate options and invalid values
       (including the child restrictions and the `:continuation` descriptor)
-      raise `ArgumentError` at construction. Builders only choose the child
-      definition.
+      raise `ArgumentError` at construction, as does a delegate whose
+      capabilities fail the guard of `ExAgent.new/1`. Builders only choose the
+      child definition; a builder that returns such an agent fails the call
+      before the child runs, like any other invalid builder result.
 
   ## Example
 
@@ -75,6 +77,9 @@ defmodule ExAgent.Coordination do
 
     unless delegate?,
       do: raise(ArgumentError, "delegation_tool expects an %ExAgent{} or a function of arity 2")
+
+    # The guard of ExAgent.new/1, for a delegate updated after it was built.
+    if is_struct(delegate, ExAgent), do: ExAgent.Run.Config.capability_package!(delegate)
 
     name = opts[:name] || "delegate"
     prompt_arg = opts[:prompt_arg] || "prompt"

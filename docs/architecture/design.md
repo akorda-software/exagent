@@ -1350,6 +1350,24 @@ decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/d
   nuevos: las huellas de `definition/1` no cambian y el código persistido de evidencia sigue siendo
   `"tool_hook_failed"`. Fuera de alcance (cortes 10–11): `{:skip, _}`, `{:recover, _}`, deny de capability.
 - **Evidencia:** `test/exagent/capability_v2_test.exs`, suites existentes migradas y `bin/check --partitions 9`.
+- **Revisión (2026-11-24, sin segunda revisión independiente):** (1) Frame3 guarda en `settings` los ajustes
+  base del run y no los de la última petición; los de cada petición siguen en su `request_data`, y
+  `RequestData.restore` los devuelve al reintento (exactos salvo `timeout`, que es del intento). Así, tras
+  reanudar, las peticiones parten de la misma base que sin pausa; los `model_settings` de `resume` no la
+  sustituyen, como en 2.x. No hay versión persistida nueva: en 2.0–2.3 ambos valores coinciden, y solo un
+  lector 2.3 rechaza (`:retry_model_request_changed`) el reintento de una petición cuyos settings cambió un
+  hook. `:rehydrate_tools` solo completa el lote o el reintento restaurados; cada petición posterior parte
+  del inventario 3.0. (2) Frame10/11 certifican cada petición contra la historia canónica y un único
+  binding de tools y settings por nodo: `handle10({:model_begin, _})` rechaza antes del intent una
+  proyección (`instructions/2`, compactación, aviso de `on_max_steps: :final`) con
+  `{:unsupported, :composition_request_projection}` y un cambio de tools o settings respecto de las
+  peticiones previas del nodo con `{:unsupported, :composition_request_change}`, en vez del
+  `{:invalid_record, _}` opaco. El registro queda `claimed` sin intent, como cualquier fallo previo al IO;
+  un terminal requeriría una transición nueva del reducer. Alternativa descartada: ampliar el certificado
+  con proyecciones (formato persistido nuevo). (3) El guard 2.x y el de inventario se aplican también en
+  `Composition.new/1`, `Flow.new/1`, `delegation_tool/2` y los builders durables. (4) Re-ofrecer el struct
+  de `tools/1` usa la igualdad de `new/1`; los `settings` de un hook deben ser los que construye
+  `ModelSettings.new/1`; el `model` elegido por un hook se arrastra (el struct lleva su estado).
 
 ### 2026-11-23 — Vocabulario único de resultados y errores (K2 y resto de K1)
 

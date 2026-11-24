@@ -37,8 +37,7 @@ defmodule ExAgent.Run.Config do
     check!(Retention.limit?(agent.max_history_bytes), :max_history_bytes, @retention)
     usage_limits!(agent.usage_limits)
 
-    capabilities!(agent.capabilities)
-    ExAgent.Run.Capabilities.check_inventory!(agent.tools, agent.capabilities)
+    capability_package!(agent)
 
     check!(
       is_list(agent.output_validators) and Enum.all?(agent.output_validators, &is_function(&1, 2)),
@@ -53,6 +52,18 @@ defmodule ExAgent.Run.Config do
 
   def definition!(_other),
     do: raise(ArgumentError, "expected an %ExAgent{} agent definition built with ExAgent.new/1")
+
+  @doc false
+  # The capability guard of a definition: loaded capabilities without 2.x hooks
+  # and an inventory that holds every capability tool. Composition and Flow
+  # steps and durable delegates apply it too, because their agents reach the
+  # loop without passing through run/3.
+  def capability_package!(%ExAgent{} = agent) do
+    check!(tools?(agent.tools), :tools, "a list of %ExAgent.Tool{} structs")
+    capabilities!(agent.capabilities)
+    ExAgent.Run.Capabilities.check_inventory!(agent.tools, agent.capabilities)
+    agent
+  end
 
   @doc false
   # A list of loaded capability modules or structs, none exporting a 2.x hook.

@@ -66,6 +66,30 @@ defmodule ExAgent.CapabilityV2Test do
     end
   end
 
+  defmodule Warm do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    # Reports the settings each request starts from and warms only the first.
+    def before_model_request(cap, req, _ctx) do
+      send(cap.owner, {:starts_from, req.step, req.settings.temperature})
+
+      if req.step == 1,
+        do: {:ok, %{req | settings: %{req.settings | temperature: 0.9}}},
+        else: {:ok, req}
+    end
+  end
+
+  defmodule Reoffer do
+    use ExAgent.Capability
+    defstruct [:tool, :settings]
+
+    def tools(cap), do: [cap.tool]
+
+    def before_model_request(cap, req, _ctx),
+      do: {:ok, %{req | tools: [cap.tool], settings: cap.settings || req.settings}}
+  end
+
   defmodule DeadlineProbe do
     @behaviour ExAgent.Compaction
     @impl true
@@ -268,6 +292,62 @@ defmodule ExAgent.CapabilityV2Test do
 
       assert_receive {:invoked, "deploy", %{}}
       refute_received {:invoked, "deploy", _}
+    end
+
+    test "run settings survive a pause and a hook's request settings never become the base",
+         %{store: store} do
+      owner = self()
+
+      build = fn ->
+        ExAgent.new(
+          model: %Test{script: [call("deploy", "d1"), "done"]},
+          tools: [echo(owner, "deploy")],
+          capabilities: [%Warm{owner: owner}]
+        )
+      end
+
+      opts = [
+        continuation: config(store, "settings"),
+        permissions: Permissions.new!(default: :ask)
+      ]
+
+      assert {:ok, %{status: :paused, continuation: reference}} =
+               ExAgent.run(build.(), "go", opts ++ [model_settings: [temperature: 0.3]])
+
+      assert_received {:starts_from, 1, 0.3}
+      reference = approve(store, reference)
+
+      assert {:ok, %{status: :succeeded}} =
+               Task.async(fn -> ExAgent.resume(build.(), reference, opts) end) |> Task.await()
+
+      # Not nil (the resume options) and not 0.9 (the first request's hook).
+      assert_receive {:starts_from, 2, 0.3}
+    end
+
+    test "a hook re-offers the struct its tools/1 contributed and must return valid settings" do
+      owner = self()
+      tool = echo(owner, "mine")
+      model = %Test{script: [call("mine", "m1"), "done"]}
+
+      agent = ExAgent.new(model: model, capabilities: [%Reoffer{tool: tool}])
+      assert {:ok, %{output: "done"}} = ExAgent.run(agent, "go")
+      assert_received {:invoked, "mine", %{}}
+
+      for settings <- [
+            %ExAgent.ModelSettings{temperature: "hot"},
+            %ExAgent.ModelSettings{extra: [seed: 1]}
+          ] do
+        agent =
+          ExAgent.new(model: model, capabilities: [%Reoffer{tool: tool, settings: settings}])
+
+        assert {:error,
+                %RunError{
+                  reason:
+                    {:capability_failed, Reoffer, :before_model_request,
+                     {:invalid_field, :settings}},
+                  partial: %{request_count: 0}
+                }} = ExAgent.run(agent, "go")
+      end
     end
 
     test "same name with another struct raises in new/1, an identical tool is kept once" do

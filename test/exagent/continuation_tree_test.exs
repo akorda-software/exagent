@@ -25,9 +25,64 @@ defmodule ExAgent.ContinuationTreeTest do
     end
   end
 
+  defmodule Legacy do
+    @behaviour ExAgent.Capability
+    def before_tool_execute(_cap, _ctx, call), do: call
+  end
+
   setup do
     start_supervised!({Store.ETS, table: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "tree")}
+  end
+
+  test "a delegate updated past the guard of ExAgent.new/1 raises, or fails before the child runs",
+       %{store: store} do
+    owner = self()
+    child = %{ExAgent.new(model: model(owner, :child, ["child done"])) | capabilities: [Legacy]}
+
+    assert_raise ArgumentError, ~r/before_tool_execute/, fn ->
+      Coordination.delegation_tool(child, name: "delegate", continuation: refs("child"))
+    end
+
+    # A durable builder's agent takes the path of any invalid builder result.
+    [invalid, bypass] =
+      for {id, built} <- [{"invalid", :not_an_agent}, {"bypass", child}] do
+        delegate =
+          Coordination.delegation_tool(fn _, _ -> built end,
+            name: "delegate",
+            continuation: refs("child")
+          )
+
+        root =
+          ExAgent.new(
+            model: model(owner, :root, [call("delegate", "d1", %{"prompt" => "task"}), "done"]),
+            tools: [delegate]
+          )
+
+        config =
+          Map.merge(refs("root"), %{
+            store: store,
+            id: id,
+            durability: :ephemeral,
+            expires_at: nil,
+            lease_ms: 60_000
+          })
+
+        assert {:error, %ExAgent.RunError{reason: reason, partial: partial}} =
+                 ExAgent.run(root, "root task", continuation: config)
+
+        assert [%Part.ToolReturn{status: :failed}] =
+                 for(
+                   %ExAgent.Message.Request{parts: parts} <- partial.messages,
+                   %Part.ToolReturn{} = part <- parts,
+                   do: part
+                 )
+
+        reason
+      end
+
+    assert bypass == invalid
+    refute_received {:model, :child, _}
   end
 
   test "public delegated pause retains confirmed sibling and resumes without parent callable or double admission",

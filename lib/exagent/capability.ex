@@ -34,7 +34,8 @@ defmodule ExAgent.Capability do
     * `before_model_request(cap, request, ctx)` — receives an
       `ExAgent.ModelRequest` and returns `{:ok, request}` or `{:error, reason}`.
       Only `:messages`, `:tools`, `:settings` and `:model` are writable. Each
-      request starts from the whole inventory and the run's settings.
+      request starts from the whole inventory and the run's settings, and from
+      the model the previous request used (the struct carries its state).
     * `after_model_request(cap, response, request, ctx)` — returns
       `{:ok, response}` or `{:error, reason}`. Only `:parts` may change; the
       reported usage, finish reason and other fields are read-only.

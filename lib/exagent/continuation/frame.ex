@@ -24,7 +24,9 @@ defmodule ExAgent.Continuation.Frame do
          {:ok, binding} <- Model.continuation_binding(state.model),
          {:ok, model_data} <- dump_model(state.model, config),
          {:ok, selected} <- inventory(Map.values(state.prepared_tools)),
-         {:ok, settings} <- JSON.normalize(Map.from_struct(state.settings)),
+         # The run's settings, where its next request starts. A request's own
+         # settings (a hook may change them) stay in its request data.
+         {:ok, settings} <- JSON.normalize(Map.from_struct(state.base_settings || state.settings)),
          {:ok, limits} <- limits(state),
          {:ok, output_hash} <- output_fingerprint(state.params) do
       frame = %{
@@ -1534,6 +1536,7 @@ defmodule ExAgent.Continuation.Frame do
           usage_limits: usage_limits,
           usage: Snapshot.usage_struct(snapshot),
           settings: struct!(ExAgent.ModelSettings, settings),
+          base_settings: struct!(ExAgent.ModelSettings, settings),
           prepared_tools: tools,
           continuation_retry: Retry.model_plan(record["execution"], frame)
       }

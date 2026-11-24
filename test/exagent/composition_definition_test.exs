@@ -4,6 +4,16 @@ defmodule ExAgent.CompositionDefinitionTest do
   alias ExAgent.Coordination.Composition
   alias ExAgent.Continuation.Record
 
+  defmodule Legacy do
+    @behaviour ExAgent.Capability
+    def before_tool_execute(_cap, _ctx, call), do: call
+  end
+
+  defmodule Provide do
+    use ExAgent.Capability
+    def tools(_cap), do: [ExAgent.Tool.new(name: "provided", call: fn _ -> "ok" end)]
+  end
+
   defp ref(id), do: %{id: id, version: "1"}
 
   defp step(id) do
@@ -149,6 +159,28 @@ defmodule ExAgent.CompositionDefinitionTest do
           Map.put(a, "id", "other")
         ] do
       assert {:error, :invalid_composition_definition} = Composition.new(options([invalid]))
+    end
+  end
+
+  test "a step agent updated past the guard of ExAgent.new/1 raises in Composition and Flow" do
+    a = step("a")
+    assert {:ok, definition} = Composition.new(options([a]))
+
+    for capabilities <- [[Legacy], [Provide]] do
+      bypass = %{a | agent: %{a.agent | capabilities: capabilities}}
+      assert_raise ArgumentError, fn -> Composition.new(options([bypass])) end
+
+      assert_raise ArgumentError, fn ->
+        ExAgent.Coordination.Flow.new(
+          id: "fan",
+          version: "1",
+          kind: :parallel,
+          branches: [bypass]
+        )
+      end
+
+      mutated = %{definition | steps: [bypass]}
+      assert_raise ArgumentError, fn -> Composition.run(mutated, "input", continuation: %{}) end
     end
   end
 

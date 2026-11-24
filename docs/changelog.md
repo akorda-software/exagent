@@ -92,12 +92,46 @@ will replace this list before publication.
   and use `Skills.capabilities(skills, opts)` instead of
   `Skills.tools/2` plus `Skills.capabilities/1`. Persisted records are
   unchanged: tool fingerprints use the same `definition/1`, and the persisted
-  tool evidence code stays `"tool_hook_failed"`.
+  tool evidence code stays `"tool_hook_failed"`. One persisted value changes:
+  a tool hook that changed the call identity was stored as `"runtime_error"`
+  and is now `"tool_hook_failed"`, like every `{:capability_failed, _, _, _}`
+  of a tool; readers accept both codes.
+
+- **Changed** — Capability v2 at durable and composed boundaries (K4 review).
+  An agent continuation's frame `settings` now hold the run's settings, where
+  every request starts; a request's own settings, which a hook may change,
+  stay in its persisted request data and a persisted retry sends those.
+  Resume restores the run's settings from the record, so later requests
+  start from the same settings as a run that never paused; the run-level
+  `model_settings` given to `resume` do not replace them, as in 2.x. The
+  record format is unchanged and 2.0–2.3 records restore as before; a 2.3
+  reader refuses a persisted retry whose settings a hook changed
+  (`:retry_model_request_changed`), so do not mix versions during a
+  deployment. A durable `Composition` or `Flow` step (frames 10/11) whose
+  capability projects the request messages (`instructions/2`, compaction)
+  now fails with `{:unsupported, :composition_request_projection}`, and one
+  that offers other tools or settings than the step's earlier requests (for
+  example `Tool.Search`) with `{:unsupported, :composition_request_change}`,
+  both before the model intent is written and without model IO; before, the
+  write was rejected as `{:invalid_record, _}`. Observing hooks are
+  unaffected. `Composition.new/1`, `Flow.new/1`, `Coordination.delegation_tool/2`
+  and durable delegation builders now apply the 2.x hook guard and the
+  inventory check of `ExAgent.new/1` to an agent updated with
+  `%{agent | capabilities: ...}`, raising `ArgumentError` (a builder result
+  fails the call before the child runs). A hook may re-offer the struct a
+  capability contributed through `tools/1`, and the `settings` a hook returns
+  must be what `ExAgent.ModelSettings.new/1` builds, otherwise
+  `{:capability_failed, mod, :before_model_request, {:invalid_field, :settings}}`.
+  A `model` chosen by a hook carries over to later requests, because the
+  struct holds the model's state.
 
 - **Changed** — Compaction v2: `compact(messages, opts, ctx)` with
   `ctx = %{deadline, params, run_id, step}` and an optional `validate/1`.
-  `ExAgent.Compaction.capability(compactor, opts)` validates at construction
-  (an unknown option raises `ArgumentError`) and replaces
+  `ExAgent.Compaction.capability(compactor, opts)` checks `opts` at
+  construction with the compactor's optional `validate/1`, raising
+  `ArgumentError` when it fails (`Compaction.Summary` rejects unknown,
+  duplicate or invalid options; a compactor without `validate/1` receives its
+  options unchecked), and replaces
   `Compaction.Summary.capability/1`; `%Compaction.Capability{}` is private
   and `Summary.compact/2` is now `compact/3`. A failure still keeps the
   incoming projection and the run continues, but is now reported by the new

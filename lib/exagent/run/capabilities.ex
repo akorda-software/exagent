@@ -235,7 +235,7 @@ defmodule ExAgent.Run.Capabilities do
             _ -> {:error, {:invalid_field, :tools}}
           end
 
-        not is_struct(next.settings, ModelSettings) ->
+        not settings?(next.settings) ->
           {:error, {:invalid_field, :settings}}
 
         not is_struct(next.model) ->
@@ -251,10 +251,21 @@ defmodule ExAgent.Run.Capabilities do
   defp message?(%Response{parts: parts}), do: is_list(parts)
   defp message?(_), do: false
 
+  # The equality of the inventory in new/1: the struct a capability returned
+  # from tools/1 is the prepared inventory tool.
   defp inventory_tool?(%Tool{name: name} = tool, inventory) when is_map_key(inventory, name),
-    do: Map.fetch!(inventory, name) == tool
+    do: same_tool?(Map.fetch!(inventory, name), tool)
 
   defp inventory_tool?(_tool, _inventory), do: false
+
+  # Settings a run could have been given: what ModelSettings.new/1 builds.
+  defp settings?(%ModelSettings{} = settings) do
+    ModelSettings.new(Map.from_struct(settings)) == settings
+  rescue
+    ArgumentError -> false
+  end
+
+  defp settings?(_settings), do: false
 
   @doc false
   def after_model_request(caps, %Response{} = response, request, ctx) do

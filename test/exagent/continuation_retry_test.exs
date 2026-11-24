@@ -9,7 +9,13 @@ defmodule ExAgent.ContinuationRetryTest do
 
     def before_model_request(hook, req, _ctx) do
       send(hook.owner, :before_model)
-      {:ok, %{req | messages: [%Request{parts: [%Part.User{content: "projected"}]}]}}
+
+      {:ok,
+       %{
+         req
+         | messages: [%Request{parts: [%Part.User{content: "projected"}]}],
+           settings: %{req.settings | temperature: 0.7}
+       }}
     end
   end
 
@@ -21,8 +27,9 @@ defmodule ExAgent.ContinuationRetryTest do
     def profile(_), do: %ExAgent.ModelProfile{supports_tools: false}
     def validate_resume(_, _, _, _), do: :ok
 
-    def request(model, messages, _, params) do
+    def request(model, messages, settings, params) do
       attempt = Agent.get_and_update(model.journal, &{&1 + 1, &1 + 1})
+      send(model.owner, {:model_settings, attempt, settings.temperature})
 
       send(
         model.owner,
@@ -176,6 +183,8 @@ defmodule ExAgent.ContinuationRetryTest do
     assert {:error, :not_found} = Continuation.get(store, "conversation")
   end
 
+  # The retried request keeps the hook's settings from its request data; the
+  # frame holds the run's settings, where later requests start.
   test "Model retry preserves the effective request and delivers the retry key without repeating before-model",
        %{store: store} do
     owner = self()
@@ -258,6 +267,9 @@ defmodule ExAgent.ContinuationRetryTest do
     assert result.usage.accounting["cost"]["availability"] == "partial"
     assert result.usage.accounting["cost"]["subtotal_cents"] == 11
     assert_receive {:model_attempt, _, 2, "stable-model-key", ^messages, ^instructions}
+    assert_received {:model_settings, 1, 0.7}
+    assert_received {:model_settings, 2, 0.7}
+    assert record["execution"]["progress"]["runtime"]["settings"]["temperature"] == nil
     assert_receive :priced_retry
     refute_receive :priced_retry
     refute_receive :before_model

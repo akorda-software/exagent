@@ -17,8 +17,14 @@ defmodule ExAgent.ModelRequest do
       the run before IO with
       `{:capability_failed, module, :before_model_request, {:unknown_tool, name}}`.
       Only the offered tools are executable for that request.
-    * `:settings` — the `ExAgent.ModelSettings` for this request.
-    * `:model` — the model struct that handles this request.
+    * `:settings` — the `ExAgent.ModelSettings` for this request. It starts
+      as the run's settings for every request and must be a struct that
+      `ExAgent.ModelSettings.new/1` would build; any other value fails the run
+      before IO with `{:invalid_field, :settings}`.
+    * `:model` — the model struct that handles this request. Unlike the other
+      writable fields, a change carries over: the struct holds the model's own
+      state (a scripted position, a fallback candidate, a continuation
+      binding), so the next request starts from the model this one used.
 
   The other fields are read-only: `:history` (the canonical history),
   `:inventory` (every function tool of the agent, resolved by `ExAgent.new/1`),

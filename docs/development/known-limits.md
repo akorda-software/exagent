@@ -112,3 +112,25 @@ los errores JSV. Está documentado en `guides/tools-and-output.md`.
 **Siguiente acción:** llevar los errores JSV acotados en `error["details"]`, que el
 schema del registro ya admite, y construir el contenido desde ahí en `host_raw10`
 (revisión de K3, 2026-11-23).
+
+## Peticiones reescritas por capabilities en composiciones durables
+
+**Causa:** los frames 10/11 certifican cada petición de modelo de un paso contra
+su historia canónica y un único binding de tools y settings para todas sus
+peticiones (`frame.ex`, validación del registro; `transition.ex` fija el binding
+en cada `begin_effect`). Una capability que proyecta los mensajes
+(`instructions/2`, compactación, y también el aviso de `on_max_steps: :final`)
+o que ofrece otras tools o settings que las peticiones anteriores del paso (por
+ejemplo `Tool.Search`) no cabe en ese certificado.
+**Tratamiento:** desde la revisión de K4 (2026-11-24), `handle10({:model_begin, _})`
+la rechaza antes de escribir el intent y sin IO de modelo, con
+`{:unsupported, :composition_request_projection}` o
+`{:unsupported, :composition_request_change}`; antes era un `{:invalid_record, _}`
+opaco. Un hook que solo observa, o que deja la petición igual, sigue
+funcionando. El registro queda `claimed` sin intent, como cualquier fallo
+previo al IO, hasta que expira el lease y se recupera. Está documentado en
+`guides/coordination.md`.
+**Siguiente acción:** si un consumidor lo necesita, persistir la proyección y el
+binding por petición en el certificado de los frames 10/11 (formato persistido
+nuevo, con su lector) y una transición terminal para los fallos previos al IO;
+ambas son contrato de continuación (K6 o posterior).

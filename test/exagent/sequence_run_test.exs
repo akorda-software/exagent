@@ -26,6 +26,21 @@ defmodule ExAgent.SequenceRunTest do
     end
   end
 
+  defmodule Brief do
+    use ExAgent.Capability
+    def instructions(_cap, _ctx), do: "Capability brief."
+  end
+
+  defmodule Observe do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    def before_model_request(cap, req, _ctx) do
+      send(cap.owner, {:observed, req.step})
+      {:ok, req}
+    end
+  end
+
   defmodule FaultStore do
     def capabilities(_), do: %{continuation: :atomic, durability: :ephemeral}
     def load_record(c, key), do: Store.ETS.load_record(c.table, key)
@@ -620,6 +635,78 @@ defmodule ExAgent.SequenceRunTest do
     assert result.error_phase == :prepare and result.error_step_id == "B"
     assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
     refute_receive {:io, "B", _}
+  end
+
+  test "a step capability that rewrites its durable request fails before the intent", c do
+    owner = self()
+
+    with_agent = fn agent ->
+      [a | rest] = c.definition.steps
+
+      {:ok, definition} =
+        Composition.new(id: "sequence", version: "1", steps: [%{a | agent: agent} | rest])
+
+      definition
+    end
+
+    observed =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{script: ["A output"]},
+        capabilities: [%Observe{owner: owner}]
+      )
+
+    assert {:ok, %{status: :succeeded}} =
+             Composition.run(with_agent.(observed), "initial", continuation: c.config)
+
+    assert_received {:observed, 1}
+
+    deploy =
+      ExAgent.Tool.new(
+        name: "deploy",
+        takes_ctx: false,
+        call: fn _ -> send(owner, :deployed) && "ok" end
+      )
+
+    call = fn name, id, args ->
+      {:tool_calls, [%Part.ToolCall{tool_name: name, tool_call_id: id, args: args}]}
+    end
+
+    projected = fn _, _ -> send(owner, :projected_io) && "A output" end
+
+    cases = [
+      {"projection",
+       ExAgent.new(model: %ExAgent.Models.Test{script: [projected]}, capabilities: [Brief]),
+       :composition_request_projection, 0},
+      {"change",
+       ExAgent.new(
+         model: %ExAgent.Models.Test{
+           script: [
+             call.("search_tools", "s1", %{"query" => "deploy"}),
+             call.("deploy", "d1", %{}),
+             "A output"
+           ]
+         },
+         capabilities: [ExAgent.Tool.Search.new(deferred: [deploy])]
+       ), :composition_request_change, 1}
+    ]
+
+    for {id, agent, reason, requests} <- cases do
+      assert {:error, %RunError{reason: {:unsupported, ^reason}, partial: result}} =
+               Composition.run(with_agent.(agent), "initial", continuation: %{c.config | id: id})
+
+      assert result.error_step_id == "A" and result.request_count == requests
+      # Same record as any other pre-IO failure: no intent for the refused request.
+      {:ok, record} = Store.load_record(c.store, :agent, id)
+      assert record["execution"]["state"] == "claimed"
+
+      models =
+        for {_, %{"intent" => %{"kind" => "model"}}} <- record["execution"]["effects"], do: 1
+
+      assert length(models) == requests
+    end
+
+    refute_received :projected_io
+    refute_received :deployed
   end
 
   test "oversized mapping input fails between steps with A intact", c do

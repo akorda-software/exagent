@@ -160,6 +160,14 @@ Each selected tool must also provide a callback with the arity declared by
 `{:invalid_tool_callable, name}` or `{:invalid_tool_control, name, field}`,
 correct the definition and reuse the reference.
 
+Rehydrated tools only complete the restored work: the approved tool batch,
+or a persisted model retry, which is sent again with its original tools,
+settings and message projection. Every later request starts again from the
+agent's inventory (its `:tools` and its capabilities' `tools/1`) and from the
+run's settings stored in the record. The `model_settings` given to `resume`
+do not replace those settings, but a `before_model_request` hook can still
+change each request's settings.
+
 Model responses for persisted continuations must be JSON-portable after hooks run.
 Use JSON values in tool arguments and a single spelling for each object key.
 A response that fails this check returns `:invalid_checkpoint_response` before

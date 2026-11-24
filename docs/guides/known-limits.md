@@ -16,7 +16,7 @@ configuration, results and failure handling.
 | Cancellation | Framework-owned tasks can close; arbitrary callbacks and external effects cannot be rolled back. |
 | Checkpoints | Confirmed data is durable only according to the Store. ETS is ephemeral, and failed saves block mutations until storage retry succeeds. |
 | External effects | Timeouts, owner loss or lost acknowledgement can leave outcomes uncertain. Recovery requires host reconciliation; approval is not universal exactly-once execution. |
-| Coordination | Trusted definitions and versioned bindings constrain branches. Flow has bounded flat branch/concurrency and journal/result limits. Fail-fast cannot undo sibling effects. |
+| Coordination | Trusted definitions and versioned bindings constrain branches. Flow has bounded flat branch/concurrency and journal/result limits. Fail-fast cannot undo sibling effects. A durable step cannot use a capability that rewrites its requests (instructions, compaction, tool search). |
 | MCP | Streamable HTTP requires an application-owned HTTP1-only Finch pool. A local timeout or reconnect cannot establish remote rollback or peer identity. |
 | Trace ingestion | HTTP success and exporter callbacks do not prove durable acceptance of every span. Sampling, saturation and partial rejection can lose data. |
 | Direct OTLP HTTP | Native exporter timeout/shutdown can retain profiles, atoms or sockets. Use an application-owned isolated VM/Collector when bounded cleanup is required. |

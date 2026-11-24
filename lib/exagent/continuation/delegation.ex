@@ -33,6 +33,7 @@ defmodule ExAgent.Continuation.Delegation do
   def resolve(%__MODULE__{} = descriptor, context, args) do
     with {:ok, _} <- descriptor_data(descriptor),
          %ExAgent{} = agent <- agent(descriptor.delegate, context, args),
+         %ExAgent{} <- ExAgent.Run.Config.capability_package!(agent),
          prompt when is_binary(prompt) <- argument(args, descriptor.prompt_arg) do
       {:ok, agent, prompt, descriptor.options, descriptor.config}
     else
@@ -79,6 +80,7 @@ defmodule ExAgent.Continuation.Delegation do
          true <- catalog?([entry]),
          {:ok, %ExAgent{} = agent, opts, %{model_codec: codec} = codecs} <-
            entry.load.(context, args),
+         %ExAgent{} <- ExAgent.Run.Config.capability_package!(agent),
          true <- Record.exact?(codecs, [:model_codec]),
          true <-
            Record.exact?(codec, [:dump, :load]) and is_function(codec.dump, 1) and

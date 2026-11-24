@@ -285,6 +285,26 @@ Previously confirmed parent work remains recorded if that policy is invalid.
 On resume, loading a delegate can happen after the claim. Check the current
 revision and state with `ExAgent.Continuation.get/2` before recovery.
 
+Step and delegate agents pass the same capability checks as `ExAgent.new/1`,
+also when updated with `%{agent | capabilities: ...}`. `Composition.new/1`,
+`Flow.new/1` and `Coordination.delegation_tool/2` raise `ArgumentError` for a
+capability that exports a 2.x hook or contributes a tool that conflicts with
+the agent's inventory. A durable delegation builder that returns such an agent
+fails the call before the child runs.
+
+A durable step certifies each model request against the step's history and
+one set of tools and settings for all its requests. A step capability that
+rewrites the request therefore fails the run before the model is called.
+Projecting the messages (`instructions/2`, compaction, or the notice of
+`on_max_steps: :final` at the last step) fails with
+`{:unsupported, :composition_request_projection}`. Offering other tools or
+settings than the step's earlier requests, as `Tool.Search` does, fails with
+`{:unsupported, :composition_request_change}`. As with any failure before
+model IO, the record stays claimed without an intent for that request until
+its lease expires. Hooks that only observe, or that return the request
+unchanged, work as usual. In a durable step, put instructions in the agent's
+`:instructions` and every tool in its `:tools`.
+
 After administrative recovery, `Composition.resume/3` can start a ready
 sequence before the first step or continue between completed steps. It uses
 the retained outputs and usage of the completed prefix, including completed

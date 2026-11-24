@@ -1999,6 +1999,7 @@ defmodule ExAgent.Continuation.Writer do
 
   defp handle10({:model_begin, run}, _, s) do
     with :ok <- OutputResolution.preflight(run),
+         :ok <- request_binding10(run, s),
          :ok <- ExecutionScope.admit_request(run.execution_scope, run.model_request_id, run.model),
          root = root10(s),
          {:ok, data} <-
@@ -2275,6 +2276,39 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp handle10(_, _, s), do: {:reply, {:error, :unsupported_structural_operation}, s}
+
+  # Frame10/11 certify every model request of a node against its canonical
+  # history and one tools and settings binding shared by all its requests. A
+  # capability that projects the messages (instructions/2, compaction, the
+  # final-step notice) or offers other tools or settings than the node's
+  # earlier requests is refused here, before the intent, with a K2 reason
+  # instead of an opaque rejection of the candidate record.
+  defp request_binding10(run, s) do
+    frame = Frame.node(root10(s), run.run_id)
+
+    earlier? =
+      Enum.any?(s.record["execution"]["effects"], fn {_, e} ->
+        e["intent"]["kind"] == "model" and e["intent"]["payload"]["run_id"] == run.run_id
+      end)
+
+    cond do
+      not (is_nil(run.request_messages) or run.request_messages === run.messages) ->
+        {:error, {:unsupported, :composition_request_projection}}
+
+      not earlier? ->
+        :ok
+
+      true ->
+        settings = Map.from_struct(run.settings) |> Map.delete(:timeout)
+
+        with {:ok, tools} <- Frame.inventory(Map.values(run.prepared_tools)),
+             {:ok, settings} <- ExAgent.Tool.JSON.normalize(settings) do
+          if tools === frame["selected_tools"] and settings === frame["settings"],
+            do: :ok,
+            else: {:error, {:unsupported, :composition_request_change}}
+        end
+    end
+  end
 
   defp capture_new_delegate(run, config, parent_scope) do
     case Frame.capture(run, config, "request") do
