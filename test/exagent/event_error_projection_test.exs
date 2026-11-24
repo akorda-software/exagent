@@ -85,6 +85,19 @@ defmodule ExAgent.EventErrorProjectionTest do
     end
   end
 
+  test "a custom model's exception keeps its class, never its message" do
+    for {reason, projected} <- [
+          {%RuntimeError{message: @sentinel}, %{exception: "Elixir.RuntimeError"}},
+          {{:exit, %ArgumentError{message: @sentinel}},
+           ["exit", %{exception: "Elixir.ArgumentError"}]},
+          {%URI{host: @sentinel}, "opaque"}
+        ] do
+      payload = nil |> request_error(nil, reason) |> Event.error_payload()
+      assert payload.reason.reason === projected
+      assert_private_runtime_absent(payload)
+    end
+  end
+
   test "malformed provider and HTTP status values are omitted safely" do
     for {provider, status} <- [
           {%{api_key: @sentinel}, @sentinel},

@@ -775,12 +775,13 @@ progress made so far. Its reasons, grouped by cause:
 | Limits and budgets | `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, value}`, `:cost_unknown`, `{:accounting_unavailable, dimension, why}`, `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` |
 | Retention | `{:retention_limit_exceeded, %{boundary, bytes, limit}}`, `:omitted_payload_history` |
 | Model and profile | `{:model_request_failed, %RequestError{}}`, `{:incomplete_response, finish}`, `{:unsupported, :tools}`, `{:unsupported, :native_output}`, `:invalid_model_profile` |
+| Model response | `:duplicate_tool_call_id`, `:invalid_tool_call_id`, `:invalid_model_usage`, `:invalid_model_response_transform` (an `after_model_request` result whose calls or size cannot be accepted) |
 | Tools offered in a request | `{:invalid_tool_schema, name, errors}`, `{:duplicate_tool_name, name}`, `{:invalid_tool_callable, name}`, `{:invalid_tool_control, name, field}`, `:invalid_tool_definition` |
 | Output | `{:invalid_output_schema, errors}`, `:invalid_output_configuration`, `{:output_validation_failed, reason}`, `{:output_retries_exhausted, error}` |
 | Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_retries_exhausted, name, error}`, `{:tool_approval_failed, name, cause}`, `{:invalid_tool_result, name, reason}` |
 | Capabilities | `{:capability_failed, module, hook, reason}`; see `ExAgent.Capability` |
-| Persisted continuation | `:invalid_continuation_configuration`, `:continuation_conflict` and store errors |
-| Composition and Flow | `:invalid_execution_scope_options`, `{:invalid_usage_limit, field}`, `:invalid_retention_limits` |
+| Persisted continuation | `:invalid_continuation_configuration`, `:continuation_conflict`, `:model_continuation_preflight_required` (a model without `validate_resume/4`), `:invalid_model_continuation_preflight` (the callback raised or returned outside its contract) and store errors |
+| Composition and Flow | `:invalid_composition_options`, `:invalid_execution_scope_options`, `{:invalid_usage_limit, field}`, `:invalid_retention_limits`, `:invalid_delegation_definition` |
 | Anything else | `{:execution_failed, exception}` |
 
 Tool and output reasons describe the set offered in each request, after
@@ -795,13 +796,22 @@ reason, a result outside the callback contract (`{:invalid_model_result,
 value}`), an exception and the stream dispatch failures (`{:unsupported,
 :streaming}`, `:incomplete_stream`, `{:invalid_stream_event, event}`) keep their
 reason inside a `RequestError` with `provider: nil`. `Models.Test` uses
-`provider: :test` and Fallback's own failures `provider: :fallback`.
+`provider: :test` and Fallback's own failures `provider: :fallback`. A
+persisted run checks the model's `validate_resume/4` before resuming and
+before each request; a failure it reports has the same shape, as if the
+request had been dispatched, also when every Fallback candidate reports a
+continuation mismatch. Only the two preflight reasons of the persisted
+continuation row are reasons of their own.
 
 A terminal response whose finish is `:length`, `:content_filter`, `:unknown`,
 `:incomplete` or `:error` ends the run with `{:incomplete_response, finish}`,
 from a custom model or from an adapter's `RequestError` with that reason. The
 response is in `partial.pending_response`, not in `partial.messages`, and no
-`after_model_request` hook or tool runs for it.
+`after_model_request` hook or tool runs for it. A response larger than
+`max_payload_bytes` keeps that reason; `pending_response` then carries only
+its finish, usage and a `payload_omitted` marker. While streaming, the text
+bound is checked before the terminal arrives, so an oversized stream ends with
+`{:retention_limit_exceeded, %{boundary: :stream}}` for every model.
 
 `ExAgent.RunError` is an exception: `ExAgent.run!/3` raises the error that
 `run/3` returns. A paused run raises `ExAgent.RunPaused` from `run!/3`; its

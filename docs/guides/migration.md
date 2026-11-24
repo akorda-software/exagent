@@ -318,12 +318,14 @@ Update `case` clauses and `rescue` blocks:
 | `{:max_tokens_exceeded, m}`, `{:content_filter, m}`, `{:incomplete_model_response, f}` and ReqLLM's `{:model_request_failed, %RequestError{reason: {:incomplete_response, f}}}` | `{:incomplete_response, f}` for every model, with the response in `partial.pending_response`, never in `partial.messages`. |
 | `{:model_request_failed, reason}` with a bare atom, tuple or exception | `{:model_request_failed, %RequestError{reason: reason}}`; `provider: nil` when ExAgent wrapped it, `:test` for `Models.Test`, `:fallback` for Fallback's own failures. |
 | `:continuation_target_mismatch`, `:continuation_routing_mismatch`, `:continuation_mode_mismatch` | `{:continuation_mismatch, :target \| :routing \| :mode}`; Fallback skips all three. |
+| A persisted run that failed `validate_resume/4` ended with the callback's reason (a `RequestError` or a bare term) | `{:model_request_failed, %RequestError{}}`, as for a request; `:model_continuation_preflight_required` and `:invalid_model_continuation_preflight` are unchanged. |
 | Composition and Flow `status: :completed`, steps `:completed`, branches `"completed"` | `:succeeded` and `"succeeded"`. Eval no longer accepts `:completed`. |
 | `Server.abort/2` reason `:aborted` | `:cancelled`, as for a stopped stream. |
 | `rescue ExAgent.UnexpectedModelBehavior` around `run!/3`, with `error.error` | `rescue error in ExAgent.RunError` (`error.reason`, `error.partial`), and `ExAgent.RunPaused` (`error.result.continuation`) for a pause. |
 | `{:unexpected_model_behavior, {:output_retries_exhausted, e}}`, `{..., {:tool_retries_exhausted, name, e}}` | `{:output_retries_exhausted, e}`, `{:tool_retries_exhausted, name, e}`. |
 | `run/3` accepted `:on_event`, `:run_id`, `:prepend_instructions`, `:parent_context`, `:observability_operation` | `ArgumentError`. Use `run_child/4` for nested runs and `Server` or `run_stream/3` for events. |
 | `run_child/4` returned `{:error, :continuation_child_descriptor_required}` and dropped `:run_id` or `:execution_scope` | `{:error, %RunError{reason: :continuation_child_descriptor_required}}`; those options raise. |
+| Composition and Flow `:step_options`, and the options of a `:delegate_definitions` loader, accepted `:on_event`, `:prepend_instructions`, `:permission_floor` and `:permission_floors` | Only `run/3` options, with its value rules: others give `:invalid_composition_options` or `:invalid_delegation_definition`. Observe steps with `:on_progress`. |
 | `MCP.Client.start_link/1` returned `{:invalid_option, k}`, `:invalid_http_configuration` or `:invalid_mcp_continuation_binding` | `ArgumentError` naming the key. |
 | Stdio JSON-RPC error map; HTTP `:invalid_jsonrpc_response`, `:unsupported_tool_content`; `{:invalid_response, e}` | `{:jsonrpc_error, code}`, `:invalid_jsonrpc`, `:invalid_tool_result`; a mapping failure is `:invalid_tools`, `:invalid_tool_result` or `:invalid_jsonrpc`. |
 

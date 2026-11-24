@@ -100,6 +100,27 @@ defmodule ExAgent.ResultVocabularyTest do
       lease_ms: 60_000
     }
 
+  defp agent_config(store, id),
+    do: %{
+      store: store,
+      id: id,
+      durability: :ephemeral,
+      expires_at: nil,
+      deadline_at: nil,
+      lease_ms: 60_000,
+      active_time_limit_ms: 30_000,
+      definition: ref("agent"),
+      policy: ref("policy"),
+      model_ref: ref("model"),
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => Map.get(model, :index)}} end,
+        load: fn
+          %Test{} = model, %{"index" => index} -> {:ok, %{model | index: index}}
+          model, _ -> {:ok, model}
+        end
+      }
+    }
+
   describe "incomplete terminal" do
     test "every incomplete finish of a custom model is one reason, outside history, hooks and tools" do
       owner = self()
@@ -152,6 +173,32 @@ defmodule ExAgent.ResultVocabularyTest do
 
       assert %Response{parts: [%Part.Text{content: "cut"}]} = partial.pending_response
       refute Enum.any?(partial.messages, &match?(%Response{}, &1))
+    end
+
+    test "an oversized incomplete response keeps its terminal and omits the payload, as an adapter's" do
+      text = String.duplicate("x", 20_000)
+      cut = %Response{parts: [%Part.Text{content: text}], finish_reason: :length, model_name: "m"}
+
+      reply =
+        {:error,
+         %RequestError{
+           provider: :custom,
+           reason: {:incomplete_response, :length},
+           partial_response: cut
+         }}
+
+      for model <- [%Test{script: [cut]}, %Adapter{owner: self(), reply: reply}] do
+        assert {:error, %RunError{reason: {:incomplete_response, :length}, partial: partial}} =
+                 ExAgent.run(ExAgent.new(model: model), "go", max_payload_bytes: 8_192)
+
+        assert %Response{
+                 parts: [],
+                 finish_reason: :length,
+                 payload_omitted: %{"boundary" => "response", "limit" => 8_192}
+               } = partial.pending_response
+
+        refute Enum.any?(partial.messages, &match?(%Response{}, &1))
+      end
     end
   end
 
@@ -211,6 +258,43 @@ defmodule ExAgent.ResultVocabularyTest do
                ExAgent.run(ExAgent.new(model: model), "go")
 
       assert_received {:requested, "answer"}
+      refute_received {:requested, _}
+    end
+
+    test "a durable run's preflight reports a mismatch with the shape of a request failure" do
+      store = store()
+      owner = self()
+      single = %Candidate{owner: owner, name: "a", mismatch: :target}
+
+      group =
+        Fallback.new(
+          models: [
+            %Candidate{owner: owner, name: "x", mismatch: :routing},
+            %Candidate{owner: owner, name: "y", mismatch: :mode}
+          ]
+        )
+
+      # Fallback preflights its candidates in every run; a durable run also
+      # preflights its model before resuming and before each request.
+      assert {:error, %RunError{reason: ordinary}} = ExAgent.run(ExAgent.new(model: group), "go")
+
+      assert {:model_request_failed,
+              %RequestError{provider: :custom, reason: {:continuation_mismatch, :routing}}} =
+               ordinary
+
+      for {model, id} <- [{single, "single"}, {group, "group"}] do
+        assert {:error, %RunError{reason: reason, partial: %{request_count: 0}}} =
+                 ExAgent.run(ExAgent.new(model: model), "go",
+                   continuation: agent_config(store, id)
+                 )
+
+        assert {:model_request_failed,
+                %RequestError{provider: :custom, reason: {:continuation_mismatch, _}, model: nil}} =
+                 reason
+
+        if model == group, do: assert(reason == ordinary)
+      end
+
       refute_received {:requested, _}
     end
 
@@ -365,6 +449,79 @@ defmodule ExAgent.ResultVocabularyTest do
               }} = ExAgent.run_child(parent, agent, "go")
 
       refute_received {:requested, _}
+    end
+
+    test "run_child/4 asks the execution scope, not the context, whether the run is durable" do
+      store = store()
+      owner = self()
+      child = ExAgent.new(model: %Adapter{owner: owner, reply: {:error, :busy}, name: "child"})
+
+      tool =
+        Tool.new(
+          name: "delegate",
+          takes_ctx: true,
+          parameters_json_schema: %{"type" => "object"},
+          call: fn ctx, _ ->
+            send(owner, {:child, ExAgent.run_child(%{ctx | continuation: nil}, child, "x")})
+            {:ok, "ok"}
+          end
+        )
+
+      call = %Part.ToolCall{tool_name: "delegate", tool_call_id: "c1", args: %{}}
+      agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "done"]}, tools: [tool])
+
+      assert {:ok, %{status: :succeeded}} =
+               ExAgent.run(agent, "go", continuation: agent_config(store, "guard"))
+
+      assert_received {:child,
+                       {:error,
+                        %RunError{
+                          reason: :continuation_child_descriptor_required,
+                          partial: %{request_count: 0}
+                        }}}
+
+      refute_received {:requested, "child"}
+
+      # Without a journal the same context runs the child under the parent's scope.
+      assert {:ok, %{status: :succeeded}} = ExAgent.run(agent, "go")
+      assert_received {:child, {:error, %RunError{reason: {:model_request_failed, _}}}}
+      assert_received {:requested, "child"}
+    end
+
+    test "Composition and Flow step options are run/3 options under its rules" do
+      store = store()
+      owner = self()
+      {:ok, sequence} = Composition.new(id: "seq", version: "1", steps: [leaf("A", ["A out"])])
+
+      {:ok, flow} =
+        Flow.new(id: "par", version: "1", kind: :parallel, branches: [leaf("A", ["A out"])])
+
+      invalid = [
+        [on_event: fn event -> send(owner, {:event, event.type}) end],
+        [prepend_instructions: false],
+        [permission_floor: Permissions.new!(default: :deny)],
+        [on_progress: :not_a_function]
+      ]
+
+      for {module, definition} <- [{Composition, sequence}, {Flow, flow}], options <- invalid do
+        assert {:error, %RunError{reason: :invalid_composition_options}} =
+                 module.run(definition, "in",
+                   continuation: workflow_config(store),
+                   step_options: %{"A" => options}
+                 )
+
+        assert {:error, :not_found} = Store.load_record(store, :agent, "workflow")
+      end
+
+      refute_received {:event, _}
+
+      assert {:ok, %{status: :succeeded}} =
+               Composition.run(sequence, "in",
+                 continuation: workflow_config(store),
+                 step_options: %{"A" => [on_progress: fn _ -> send(owner, :progress) end]}
+               )
+
+      assert_received :progress
     end
   end
 end

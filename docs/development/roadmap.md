@@ -219,10 +219,39 @@ opción en stdio y HTTP. Sin formatos persistidos nuevos: los registros 2.x
 siguen reanudando (`published_continuation_restore_test.exs`). Evidencia:
 `result_vocabulary_test.exs`, los tests de MCP, Fallback, retención y
 ReqLLM actualizados, y el check de la sección Estado.
+**Revisión independiente y correcciones (2026-11-24):** la revisión encontró
+seis hallazgos (uno medio y cinco bajos), corregidos en el carril `lane-rk2`
+sin segunda revisión independiente:
+- el preflight `validate_resume/4` de un run persistido termina como
+  `{:model_request_failed, %RequestError{}}`, igual que un run sin continuación
+  (también un Fallback con todos los candidatos en mismatch); solo
+  `:model_continuation_preflight_required` e
+  `:invalid_model_continuation_preflight` son propias, y
+  `Continuation.reconcile_model/5` no cambia;
+- un incompleto de un modelo propio mayor que `max_payload_bytes` da
+  `{:incomplete_response, f}` con la carga omitida, como el de un adapter; en
+  streaming manda la cota `:stream` para todos;
+- `:step_options` de Composition y Flow y las opciones de un loader de
+  delegación son las de `run/3` que no fija el workflow, validadas con
+  `Run.Config` (fuera `:on_event`, `:prepend_instructions` y
+  `:permission_floor*`);
+- el guard de `run_child/4` pregunta al `ExecutionScope`, que el Writer marca
+  al abrir, en vez de a `ctx.continuation`;
+- la proyección de errores conserva la clase de la excepción de un adapter;
+- la guía MCP, el changelog y el catálogo de `RunError` se alinean con el
+  código.
+Evidencia: regresiones en `result_vocabulary_test.exs`,
+`delegation_runtime_test.exs` y `event_error_projection_test.exs` (fallan sin
+las correcciones), tests de Fallback y Server actualizados y
+`bin/check --partitions 9` en
+`.exagent-local/checks/lane-rk2/20261124T095212Z-266340/` (2274 tests en
+verde; `package-match` falló solo por los metadatos de `hex.build` en tmpfs,
+con miembros y modos iguales, y `package-isolation` pasó a mano).
 **Pendiente:** errores administrativos de `Continuation` (K6). El perfil de
 protocolo stdio sigue en `2024-11-05` y su `initialize` no se valida como el de
-HTTP hasta tener evidencia con servidores reales (G3). La preflight
-`validate_resume/4` conserva sus razones propias porque no es una petición.
+HTTP hasta tener evidencia con servidores reales (G3). La rama fallida de un
+Flow proyectada como `"running"` y el `ArgumentError` para opciones de workflow
+pasan a K8.
 
 
 - **Terminal incompleto único:** `{:incomplete_response, finish}`, con la

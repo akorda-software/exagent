@@ -264,6 +264,17 @@ expired claim, use `ExAgent.Continuation.recover/3` with the current revision.
 Once it is ready, pass the recovered revision and original Flow definition
 to `Flow.resume/3`.
 
+`:step_options` maps a step ID to `ExAgent.run/3` options for that step,
+checked with the rules of `run/3`: `:deps`, `:model_settings`,
+`:max_payload_bytes`, `:max_history_bytes`, `:on_progress`, `:permissions`,
+`:approve`, `:estimate_cost`, `:deadline` and `:max_concurrent_requests`. The
+workflow owns the continuation, the step input, streaming and tracing. Another
+key, such as `:on_event`, or another invalid value fails with
+`:invalid_composition_options`; scope restrictions and retention limits keep
+the reasons below. The options a `:delegate_definitions` entry's `load/2`
+returns for a durable delegate follow the same rules; others fail with
+`:invalid_delegation_definition`.
+
 Composition and Flow validate scope restrictions in every supplied `:step_options`
 entry, including completed and unselected steps, before opening or claiming a
 continuation. Both also check the effective `max_history_bytes` and

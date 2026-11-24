@@ -246,10 +246,11 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   `{:invalid_tool_result, name, r}`, `{:retention_limit_exceeded, %{boundary, bytes, limit}}`,
   `:omitted_payload_history`, `{:execution_failed, e}` y los errores de configuración
   que solo se conocen al ejecutar: prompt (`:invalid_prompt`, `{:invalid_prompt_part, i}`),
-  tools y salida ofrecidas tras los hooks (§5), perfil del modelo (§6), datos
-  persistidos y caminos estructurales de Composition/Flow
-  (`:invalid_execution_scope_options`, `{:invalid_usage_limit, f}`,
-  `:invalid_retention_limits`). La razón se acota a 4 KiB (`Retention.reason/1`).
+  tools y salida ofrecidas tras los hooks (§5), perfil del modelo (§6), respuesta del
+  modelo (`:duplicate_tool_call_id`, `:invalid_tool_call_id`, `:invalid_model_usage`,
+  `:invalid_model_response_transform`), datos persistidos y caminos estructurales de
+  Composition/Flow (`:invalid_composition_options`, `:invalid_execution_scope_options`,
+  `{:invalid_usage_limit, f}`, `:invalid_retention_limits`). La razón se acota a 4 KiB (`Retention.reason/1`).
 - Stream: `{:delta, text}` provisionales (todas las peticiones) y un único terminal
   `{:result, result}` (succeeded o paused) o `{:error, %RunError{}}`; caída del
   worker tras progreso → `{:worker_exit, r}`. Cada enumeración es un run nuevo;
@@ -285,6 +286,10 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   termina el run con `{:incomplete_response, f}` antes de los hooks after-model: no
   ejecuta tools ni entra en historia; el `finish_reason` efectivo es siempre el del
   proveedor y el uso informado se cuenta. Tiene prioridad sobre `:deadline_exceeded`.
+  Si supera `max_payload_bytes`, conserva la razón y `pending_response` lleva solo
+  finish, uso y `payload_omitted`, como el `RequestError` de un adapter. En streaming,
+  la cota del texto acumulado actúa antes del terminal: `{:retention_limit_exceeded,
+  %{boundary: :stream}}` para cualquier modelo.
 - Autorización positiva: solo `:allow` o `:ask` aprobado (`:approve` exacto)
   ejecutan; políticas del árbol se intersectan (deny > ask > allow; cada ask exige
   su callback; sin callback → deny). Fallo del callback → `:not_executed`.
@@ -498,14 +503,14 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 *Behaviour.*
 - `request/4 :: {:ok, Response, model} | {:error, term}`. El modelo devuelto es el estado: Test lo avanza y ReqLLM lo devuelve sin cambios.
-- El dispatch (`Model.request/4`, `request_stream/4`) y el run devuelven todo fallo como `%RequestError{}`: el del adapter tal cual; una razón suelta, un resultado fuera de contrato (`{:invalid_model_result, v}`), una excepción o `{kind, r}` y los fallos propios del dispatch se envuelven con `provider: nil` (`provider: :test` en Test, `:fallback` en Fallback).
+- El dispatch (`Model.request/4`, `request_stream/4`) y el run devuelven todo fallo como `%RequestError{}`: el del adapter tal cual; una razón suelta, un resultado fuera de contrato (`{:invalid_model_result, v}`) y los fallos propios del dispatch se envuelven con `provider: nil` (`provider: :test` en Test, `:fallback` en Fallback). El run y `request_stream/4` envuelven también una excepción o `{kind, r}` del adapter; `Model.request/4` la deja propagarse.
 - Una respuesta terminal con `finish_reason` incompleto termina el run con `{:incomplete_response, f}` (§4), igual que el `RequestError{reason: {:incomplete_response, f}}` de un adapter.
 - `request_stream/4` es opcional y devuelve `Enumerable | {:error, _}`. Eventos: `{:text_delta, bin}`, `{:thinking_delta, bin}`, `{:usage, %Usage{}}` (snapshot acumulado que sustituye al anterior, no un delta) y `{:tool_call_delta, %{index, name | nil, fragment}}`, este último solo con `params.tool_call_deltas`. Siempre hay exactamente un terminal: `{:response, resp, model}` o `{:error, r}`.
 - El dispatch del stream normaliza los casos anómalos dentro de `RequestError`: un evento ajeno da `{:invalid_stream_event, e}`, un final sin terminal da `:incomplete_stream` y la falta de callback da `{:unsupported, :streaming}`. Un halt cierra la fuente.
 - `model_name/1` y `system/1` son obligatorias, locales y rápidas. Si fallan al abrir el ámbito, el run devuelve `{:model_request_failed, %RequestError{reason: :invalid_model_identity}}` sin contar ninguna petición.
 - Callbacks opcionales:
   - `profile/1`: si falta, se usa `%ModelProfile{}` (todo false, `accounting_quality: :unknown`).
-  - `validate_resume/4`: preflight sin IO, obligatorio para una continuación persistida (si falta, `:model_continuation_preflight_required`).
+  - `validate_resume/4`: preflight sin IO, obligatorio para una continuación persistida (si falta, `:model_continuation_preflight_required`). El run lo llama al reanudar y antes de cada petición; su fallo tiene la forma de una petición, `{:model_request_failed, %RequestError{}}` (también un Fallback con todos los candidatos en mismatch o un grupo inválido). Solo la falta del callback y `:invalid_model_continuation_preflight` (lanzó o salió del contrato) son razones propias. `Continuation.reconcile_model/5` devuelve la razón del callback tal cual.
   - `continuation_binding/1`: JSON de ≤4096 B sin credenciales; si falta, `{:ok, nil}`. Sus errores se normalizan a `:invalid_model_continuation_binding` o `:model_continuation_binding_too_large`.
 - Reglas de la respuesta: los IDs de tool call son strings UTF-8 de 1..512 B, distintos entre sí (con `nil`, ExAgent genera uno). La respuesta debe ser JSON-portable si se persiste. `Model.request` rechaza un historial con payload omitido (`:omitted_payload_history`).
 - El core rechaza las tools sin `supports_tools: true` y el output native sin `supports_json_schema_output: true`. Un límite strict con `accounting_quality: :normalized` rechaza antes del IO.
@@ -1004,6 +1009,8 @@ la tool devuelve solo la salida. Si el hijo falla, el padre recibe
 `:unknown` en el historial nuevo del hijo vuelve `:unknown` el resultado del padre. En un
 run durable, `run_child` sin descriptor devuelve
 `{:error, %RunError{reason: :continuation_child_descriptor_required}}` antes de cualquier IO.
+Lo decide el `ExecutionScope`, que el Writer marca al abrir (marca en memoria, no persistida),
+no el campo `continuation` del contexto, que el llamante puede reescribir.
 `run_child/4` valida las opciones del llamante como `run/3`: la fontanería interna y
 `:execution_scope` lanzan `ArgumentError` en vez de descartarse.
 
@@ -1018,6 +1025,11 @@ salida anterior. Admite de 1 a 255 pasos, con IDs y versiones de 1 a 512 bytes.
 Writer). Opciones: `:root_options` (restricciones del ámbito compartido), `:step_options`
 (`%{step_id => opciones de hoja}`), `:delegate_definitions` (catálogo de hasta 255 entradas
 `%{definition, policy, model_ref, load/2}`), `:observability` y `:trace_context` (efímeras).
+Las opciones de hoja (de `:step_options` y las que devuelve `load/2`) son las de `run/3` que
+no fija el workflow (`:deps`, `:model_settings`, retención, `:on_progress`, `:permissions`,
+`:approve`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`), validadas con
+`Run.Config` como en `run/3`; otra clave o valor da `:invalid_composition_options` o
+`:invalid_delegation_definition` (el `ArgumentError` de los workflows es de K8).
 Los `usage_limits` de cada paso se configuran en su agente, no en `:step_options`.
 
 *Flow.* `new(id:, version:, kind:, branches:, ...)`. Cada rama usa el descriptor de paso de
@@ -1389,6 +1401,17 @@ decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/d
   persistido ni guard; los registros 2.0–2.3 siguen reanudando. Detalle en `development/specs/K2-vocabulary.md`.
 - **Evidencia:** `test/exagent/result_vocabulary_test.exs`, tests existentes actualizados y
   `bin/check --partitions 9`.
+- **Correcciones tras la revisión (2026-11-24):** el preflight `validate_resume/4` de un run
+  persistido da `{:model_request_failed, %RequestError{}}` como una petición (revoca la decisión 8
+  de la spec; solo `:model_continuation_preflight_required` e `:invalid_model_continuation_preflight`
+  son propias); un incompleto mayor que `max_payload_bytes` conserva `{:incomplete_response, f}` con
+  la carga omitida, como el de un adapter; las opciones de hoja de Composition, Flow y los loaders de
+  delegación son las de `run/3` con sus reglas (fuera `:on_event`, `:prepend_instructions` y los
+  `:permission_floor*`); el guard de `run_child/4` pregunta al `ExecutionScope`, que el Writer marca;
+  la proyección conserva la clase de una excepción envuelta. Sin formatos persistidos nuevos.
+  Evidencia: regresiones en `result_vocabulary_test.exs`, `delegation_runtime_test.exs` y
+  `event_error_projection_test.exs` y `bin/check --partitions 9` en
+  `.exagent-local/checks/lane-rk2/20261124T095212Z-266340/`; sin segunda revisión independiente.
 
 ### 2026-11-23 — Contrato cerrado de tools y validación lógica en el core (K3)
 

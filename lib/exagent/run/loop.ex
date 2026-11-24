@@ -8,7 +8,7 @@ defmodule ExAgent.Run.Loop do
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
-  alias ExAgent.Run.{Capabilities, ModelRequest, Output, Result, ToolBatch}
+  alias ExAgent.Run.{Capabilities, ModelRequest, Output, Restore, Result, ToolBatch}
 
   @final_step_instruction "The step limit has been reached and tools can no longer be called. " <>
                             "Give your final answer now with the information you already have."
@@ -228,7 +228,7 @@ defmodule ExAgent.Run.Loop do
            :ok <-
              if(state.continuation,
                do:
-                 Model.validate_resume(
+                 Restore.model_preflight(
                    state.model,
                    state.request_messages || state.messages,
                    state.settings,

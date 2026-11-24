@@ -18,6 +18,11 @@ defmodule ExAgent.Run.Config do
   # documented options.
   @internal_options ~w(on_event run_id prepend_instructions parent_context
                        observability_operation)a
+  # The run/3 options of a durable leaf: a Composition or Flow step and a
+  # delegated child loaded from a catalog. The workflow or the parent owns the
+  # continuation, the input history, streaming and tracing.
+  @leaf_options @run_options --
+                  ~w(message_history stream_text observability trace_context continuation)a
 
   @doc false
   # Checks a whole definition. new/1 runs it after building the struct; the run
@@ -105,6 +110,20 @@ defmodule ExAgent.Run.Config do
   # callers cannot pass (a parent context would bypass run_child/4's guard).
   def internal_run_options!(opts, label \\ "run", required \\ []),
     do: validate_run!(opts, label, required, @run_options ++ @internal_options)
+
+  @doc false
+  def leaf_options, do: @leaf_options
+
+  @doc false
+  # Whether `opts` are valid leaf options under the rules of run/3. Composition
+  # and Flow still report invalid options as a RunError, and a delegation
+  # loader runs during the parent's run, so this answers instead of raising.
+  def leaf_options?(opts) do
+    validate_run!(opts, "step", [], @leaf_options)
+    true
+  rescue
+    ArgumentError -> false
+  end
 
   defp validate_run!(opts, label, required, keys) do
     run = Options.validate!(opts, label, keys, required)

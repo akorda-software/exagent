@@ -7,7 +7,10 @@ defmodule ExAgent.RequestError do
   `{:error, %ExAgent.RunError{reason: {:model_request_failed, %ExAgent.RequestError{}}}}`.
   `ExAgent.run!/3` raises that `ExAgent.RunError`.
 
-  Inside a run, every model failure has this shape. A reason a custom model
+  Inside a run, every model failure has this shape, also one reported by the
+  continuation preflight `validate_resume/4` of a persisted run, except a
+  missing callback (`:model_continuation_preflight_required`) or one that broke
+  its contract (`:invalid_model_continuation_preflight`). A reason a custom model
   returns outside this struct (`{:error, :busy}`), an exception it raises and
   the dispatcher's own failures (`{:unsupported, :streaming}`,
   `:incomplete_stream`, `{:invalid_stream_event, event}`,

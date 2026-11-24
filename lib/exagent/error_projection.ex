@@ -88,6 +88,10 @@ defmodule ExAgent.ErrorProjection do
   defp category(value, depth) when is_tuple(value),
     do: value |> Tuple.to_list() |> Enum.take(16) |> Enum.map(&category(&1, depth + 1))
 
+  # An exception a custom model raised: its class, never its message or fields.
+  defp category(%module{} = value, _) when is_exception(value),
+    do: %{exception: Atom.to_string(module)}
+
   defp category(_, _), do: "opaque"
 
   defp provider(nil), do: nil

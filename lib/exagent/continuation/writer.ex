@@ -175,6 +175,7 @@ defmodule ExAgent.Continuation.Writer do
            Retention.bytes(token(%{config: config}, :absent, command)) <=
              Map.get(config, :max_checkpoint_bytes, Record.max_bytes()),
          {:ok, checkpoint} <- Checkpoint.new(config.store, :agent, config.id, config.durability),
+         :ok <- ExecutionScope.mark_durable(run.execution_scope),
          {:ok, pid} <- GenServer.start_link(__MODULE__, {self(), config, checkpoint}) do
       case register_owner(pid, config) do
         :ok ->
@@ -208,6 +209,7 @@ defmodule ExAgent.Continuation.Writer do
              )
            ),
          {:ok, checkpoint} <- Checkpoint.new(config.store, :agent, config.id, config.durability),
+         :ok <- ExecutionScope.mark_durable(state.execution_scope),
          {:ok, pid} <- GenServer.start_link(__MODULE__, {self(), config, checkpoint}) do
       case register_owner(pid, config) do
         :ok ->

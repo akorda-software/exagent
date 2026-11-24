@@ -183,9 +183,8 @@ Protocol switches (101) are rejected.
 - On both transports, a valid, matching JSON-RPC error is
   `{:jsonrpc_error, code}` from direct calls, discovery and initialization, and
   generated tools record it as failed. The server's message and data are not
-  returned because they can contain credentials. The history keeps a fixed
-  notice. To inspect the full error map on stdio, call `Client.call_tool/3`
-  directly and sanitize its diagnostics before logging.
+  returned on either transport, also from a direct `Client.call_tool/3`,
+  because they can contain credentials. The history keeps a fixed notice.
 - A result with `isError: true` is a confirmed execution error: the generated
   tool returns `{:tool_error, text}`, the model sees the text marked as an
   error and the run continues without spending the tool's retries.

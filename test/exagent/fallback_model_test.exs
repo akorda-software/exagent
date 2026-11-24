@@ -231,8 +231,11 @@ defmodule ExAgent.FallbackModelTest do
     rejects = %{primary | preflight: fn _ -> {:error, :invalid_history} end}
     nested = fallback([%Unchecked{owner: self()}])
 
+    # The preflight reports a model failure as a request would; a missing callback
+    # keeps its own reason.
     for {models, reason} <- [
-          {[rejects, backup], :invalid_history},
+          {[rejects, backup],
+           {:model_request_failed, %RequestError{provider: nil, reason: :invalid_history}}},
           {[primary, nested], :model_continuation_preflight_required}
         ] do
       agent = ExAgent.new(model: fallback(models, max_retries: 0))

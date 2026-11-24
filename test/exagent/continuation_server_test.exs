@@ -258,7 +258,7 @@ defmodule ExAgent.ContinuationServerTest do
 
     assert {:error,
             %ExAgent.RunError{
-              reason: :model_unavailable,
+              reason: {:model_request_failed, %ExAgent.RequestError{reason: :model_unavailable}},
               partial: %{request_count: 0, tool_calls: 0}
             }} = Server.chat(server, "rejected")
 
@@ -317,7 +317,10 @@ defmodule ExAgent.ContinuationServerTest do
 
     :atomics.put(gate, 1, 1)
 
-    assert {:error, %ExAgent.RunError{reason: :model_unavailable}} =
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:model_request_failed, %ExAgent.RequestError{reason: :model_unavailable}}
+            }} =
              Server.chat(server, "rejected")
 
     assert %{status: :idle, continuation: ^reference} = Server.health(server)
@@ -378,7 +381,11 @@ defmodule ExAgent.ContinuationServerTest do
     usage = Server.usage(server)
 
     :atomics.put(gate, 1, 1)
-    assert {:error, %ExAgent.RunError{reason: :model_unavailable}} = Server.resume(server, opts)
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:model_request_failed, %ExAgent.RequestError{reason: :model_unavailable}}
+            }} = Server.resume(server, opts)
 
     assert Server.history(server) == history
     assert Server.usage(server) == usage

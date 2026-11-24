@@ -81,6 +81,17 @@ defmodule ExAgent.ExecutionScope do
   @doc false
   def check(scope), do: call(scope.pid, {:check, scope.token})
 
+  # Trusted runtime marker, never an option or a field of a run context: a
+  # continuation Writer journals this tree's effects. Set when the Writer opens
+  # and never cleared, so run_child/4 can refuse an unjournaled child even when
+  # the caller rewrites its context. Not persisted.
+  @doc false
+  def mark_durable(%__MODULE__{pid: pid}), do: call(pid, :mark_durable)
+  def mark_durable(_), do: {:error, :invalid_parent_execution_scope}
+
+  @doc false
+  def durable?(%__MODULE__{pid: pid}), do: call(pid, :durable?) == true
+
   # Not ledger rollback: any operation or descendant forbids removal.
   @doc false
   def discard_empty_child(%__MODULE__{} = parent, %__MODULE__{pid: pid} = child)
@@ -329,12 +340,16 @@ defmodule ExAgent.ExecutionScope do
        tool_receipts: %{},
        batches: MapSet.new(),
        batch_counts: %{},
-       retry_batches: %{}
+       retry_batches: %{},
+       durable: false
      }}
   end
 
   @impl true
   def handle_call(:root, _, state), do: {:reply, {:ok, handle(state, state.root)}, state}
+
+  def handle_call(:mark_durable, _, state), do: {:reply, :ok, %{state | durable: true}}
+  def handle_call(:durable?, _, state), do: {:reply, state.durable, state}
 
   def handle_call({:join_for, parent, run_id, model, opts, owner}, _, state),
     do: handle_call({:join, parent, run_id, model, opts}, {owner, nil}, state)

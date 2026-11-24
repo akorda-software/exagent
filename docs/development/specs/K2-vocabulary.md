@@ -89,7 +89,10 @@ Un consumidor genérico (Eval, una UI, una cola) necesita hoy varias ramas para 
    `RunStream`. `run_child/4` valida las opciones del llamante como `run/3` y rechaza en vez de descartar.
 8. **Preflight de reanudación.** `validate_resume/4` no es una petición: conserva sus razones
    (`:model_continuation_preflight_required`, el `{:invalid_option, f}` de Fallback o el `RequestError` de
-   mismatch del adapter) y el run termina con esa razón, como antes.
+   mismatch del adapter) y el run termina con esa razón, como antes. **Revocada tras la revisión
+   (2026-11-24):** en un run el fallo del preflight es `{:model_request_failed, %RequestError{}}`,
+   como el de una petición; solo `:model_continuation_preflight_required` e
+   `:invalid_model_continuation_preflight` son propias (design §12).
 9. **Observabilidad.** El span del modelo marca el terminal incompleto como fallo con
    `error.type = "incomplete_response"`; la cancelación de `Server.abort/1` usa el mismo resultado que el núcleo.
 

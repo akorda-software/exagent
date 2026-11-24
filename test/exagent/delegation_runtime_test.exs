@@ -222,6 +222,28 @@ defmodule ExAgent.DelegationRuntimeTest do
     assert {:ok, ^record} = Store.load_record(c.store, :agent, "run")
   end
 
+  @tag :tmp_dir
+  test "a delegate loader's run plumbing is rejected before child admission", c do
+    alias ExAgent.DelegationRuntimeFixture, as: F
+    effects = Path.join(c.tmp_dir, "receipts")
+    {definition, [entry]} = F.host(effects)
+    owner = self()
+
+    loader = fn ctx, args ->
+      {:ok, child, opts, codecs} = entry.load.(ctx, args)
+      {:ok, child, Keyword.put(opts, :on_event, &send(owner, {:child_event, &1.type})), codecs}
+    end
+
+    assert {:error, %ExAgent.RunError{reason: :invalid_delegation_definition}} =
+             Composition.run(definition, "root",
+               continuation: c.config,
+               delegate_definitions: [%{entry | load: loader}]
+             )
+
+    refute_received {:child_event, _}
+    refute "D" in String.split(File.read!(effects), "\n")
+  end
+
   defmodule Workers do
     use ExAgent.Capability
     defstruct [:owner]
@@ -300,16 +322,8 @@ defmodule ExAgent.DelegationRuntimeTest do
         model_ref: ref("model"),
         load: fn _, _ ->
           {:ok, d,
-           [
-             permissions: ExAgent.Permissions.new!(default: :allow, rules: [{"ask", :ask}]),
-             on_event: fn
-               %{type: :run_failed, data: %{reason: reason}} ->
-                 send(owner, {:child_failed, reason})
-
-               _ ->
-                 :ok
-             end
-           ], %{model_codec: codec()}}
+           [permissions: ExAgent.Permissions.new!(default: :allow, rules: [{"ask", :ask}])],
+           %{model_codec: codec()}}
         end
       }
     ]
@@ -320,7 +334,6 @@ defmodule ExAgent.DelegationRuntimeTest do
         delegate_definitions: catalog
       )
 
-    refute_receive {:child_failed, _}
     assert {:ok, result} = outcome
 
     assert result.status == :paused and result.output == nil
@@ -374,7 +387,6 @@ defmodule ExAgent.DelegationRuntimeTest do
     refute_receive {:ask_effect, _}
     refute_receive {:effect, _, _}
     refute_receive {:worker, _, _, _}
-    refute_receive {:child_failed, _}
     assert {:ok, completed} = Store.load_record(c.store, :agent, "run")
     assert :ok = Record.validate(completed, {c.store.namespace, :agent, "run"})
     assert completed["execution"]["state"] == "completed"

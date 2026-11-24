@@ -465,17 +465,33 @@ will replace this list before publication.
   `:deadline_exceeded`. An adapter still reports this case as a
   `RequestError` with `reason: {:incomplete_response, f}` and the response in
   `partial_response`. The model span's outcome is `failed` for every
-  incomplete finish. Match `{:incomplete_response, _}` and read the response
-  from `pending_response`.
+  incomplete finish. A response larger than `max_payload_bytes` keeps this
+  reason for every model, with only its finish, usage and a `payload_omitted`
+  marker in `pending_response`; a custom model's used to end with
+  `{:retention_limit_exceeded, _}`. A stream whose text exceeds the bound
+  before its terminal still ends with `{:retention_limit_exceeded, %{boundary:
+  :stream}}`. Match `{:incomplete_response, _}` and read the response from
+  `pending_response`.
 
 - **Changed** — A model failure inside a run is always
   `{:model_request_failed, %ExAgent.RequestError{}}`, and `Model.request/4`
-  and `Model.request_stream/4` return every error as a `RequestError`. A bare
-  reason from a custom model (`{:error, :busy}`), a result outside the
-  callback contract (`{:invalid_model_result, value}`), an exception, a throw
-  or exit, and the stream dispatch failures `{:unsupported, :streaming}`,
-  `:incomplete_stream` and `{:invalid_stream_event, event}` keep their reason
-  inside a `RequestError` with `provider: nil`. An exhausted or invalid
+  and `Model.request_stream/4` return every error result as a `RequestError`.
+  A bare reason from a custom model (`{:error, :busy}`), a result outside the
+  callback contract (`{:invalid_model_result, value}`) and the stream
+  dispatch failures `{:unsupported, :streaming}`, `:incomplete_stream` and
+  `{:invalid_stream_event, event}` keep their reason inside a `RequestError`
+  with `provider: nil`. The run and `Model.request_stream/4` also wrap an
+  exception, a throw or an exit of the adapter; `Model.request/4` lets it
+  propagate to its caller. A persisted run reports a failure of the model's
+  continuation preflight (`validate_resume/4`, checked before resuming and
+  before each request) with the same shape, also when every Fallback
+  candidate reports a continuation mismatch; it used to end with the
+  callback's own reason. Only `:model_continuation_preflight_required` and
+  `:invalid_model_continuation_preflight` keep their reason.
+  `ExAgent.Continuation.reconcile_model/5` still returns the callback's
+  reason. Event and `RunError` message projections show a wrapped
+  exception's module (`%{exception: "Elixir.RuntimeError"}`), never its
+  message. An exhausted or invalid
   `Models.Test` script uses `provider: :test`, and Fallback's own failures
   (`{:invalid_option, field}`, `{:invalid_model_result, value}`, an empty
   stream) use `provider: :fallback`. A model identity that fails at admission
@@ -529,8 +545,18 @@ will replace this list before publication.
   and for `:execution_scope`, which it used to drop. Inside a durable run
   without a descriptor it returns
   `{:error, %RunError{reason: :continuation_child_descriptor_required}}`
-  instead of the bare reason. Use `run_child/4` for nested runs and
-  `Server` or `run_stream/3` for events.
+  instead of the bare reason, also for a context whose `:continuation` was
+  cleared: the execution scope records that a Writer journals the tree.
+  Composition and Flow `:step_options` and the options a
+  `:delegate_definitions` loader returns accept only the `run/3` options of a
+  durable leaf (`:deps`, `:model_settings`, `:max_payload_bytes`,
+  `:max_history_bytes`, `:on_progress`, `:permissions`, `:approve`,
+  `:estimate_cost`, `:deadline`, `:max_concurrent_requests`) under the same
+  value rules. `:on_event`, `:prepend_instructions`, `:permission_floor`,
+  `:permission_floors` or an invalid value give `:invalid_composition_options`
+  or `:invalid_delegation_definition` before opening a record or admitting
+  the child. Use `run_child/4` for nested runs, `Server` or `run_stream/3`
+  for events and `:on_progress` for workflow steps.
 
 - **Changed** — MCP stdio and Streamable HTTP share one error vocabulary.
   `start_link/1` raises `ArgumentError` naming the key for an invalid option

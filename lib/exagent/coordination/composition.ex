@@ -41,15 +41,19 @@ defmodule ExAgent.Coordination.Composition do
   @max_binding_bytes 65_536
 
   @root_options ~w(usage_limits permissions approve estimate_cost deadline max_concurrent_requests permission_floor permission_floors)a
-  @leaf_options ~w(deps model_settings prepend_instructions max_payload_bytes max_history_bytes on_event on_progress permissions approve estimate_cost deadline max_concurrent_requests permission_floor permission_floors)a
 
   @doc """
   Execute a sequence using a required `:continuation` Writer configuration.
 
   Optional `:root_options` restrict the shared scope; `:step_options` maps step IDs
-  to ordinary run options. Scope restrictions in each supplied step's options
-  are validated before opening or claiming the continuation. For every direct
-  step, both retention limits must be integers from 1 byte through 64 MiB.
+  to `ExAgent.run/3` options for that step, checked with the same rules:
+  `:deps`, `:model_settings`, `:max_payload_bytes`, `:max_history_bytes`,
+  `:on_progress`, `:permissions`, `:approve`, `:estimate_cost`, `:deadline` and
+  `:max_concurrent_requests`. The workflow owns `:continuation`,
+  `:message_history`, `:stream_text`, `:observability` and `:trace_context`.
+  Invalid step options fail with `:invalid_composition_options` (or the scope or
+  retention reason below) before opening or claiming the continuation. For every
+  direct step, both retention limits must be integers from 1 byte through 64 MiB.
   A supplied step option overrides the corresponding agent default.
   Each direct step's agent must also have valid usage limits, including when
   reading a completed run.
@@ -270,7 +274,8 @@ defmodule ExAgent.Coordination.Composition do
          true <- is_map(steps) and not is_struct(steps),
          true <-
            Enum.all?(steps, fn {id, options} ->
-             Enum.any?(definition.steps, &(&1.id == id)) and options?(options, @leaf_options)
+             Enum.any?(definition.steps, &(&1.id == id)) and
+               options?(options, ExAgent.Run.Config.leaf_options())
            end),
          true <-
            is_nil(opts[:observability]) or opts[:observability] == false or
@@ -279,7 +284,9 @@ defmodule ExAgent.Coordination.Composition do
            is_nil(opts[:trace_context]) or
              is_struct(opts[:trace_context], Observability.Context),
          :ok <- validate_step_scopes(definition.steps, steps),
-         :ok <- validate_step_retention(definition.steps, steps) do
+         :ok <- validate_step_retention(definition.steps, steps),
+         true <-
+           Enum.all?(steps, fn {_, options} -> ExAgent.Run.Config.leaf_options?(options) end) do
       :ok
     else
       {:error, _} = error -> error

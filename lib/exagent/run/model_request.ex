@@ -194,6 +194,11 @@ defmodule ExAgent.Run.ModelRequest do
       :ok when is_nil(usage_error) ->
         {:ok, response, model}
 
+      # As for an adapter's RequestError {:incomplete_response, f}: the terminal
+      # keeps its reason and only the oversized diagnostic payload is omitted.
+      {:error, _} when is_nil(usage_error) and response.finish_reason in @incomplete ->
+        {:ok, Retention.omit_response(response, state.max_payload_bytes), model}
+
       check ->
         error = usage_error || elem(check, 1)
         ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, true)

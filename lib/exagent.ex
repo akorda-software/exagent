@@ -344,15 +344,18 @@ defmodule ExAgent do
   Inside a run with a persisted continuation, a child without a durable
   descriptor cannot reserve its requests in the journal: the call returns
   `{:error, %ExAgent.RunError{reason: :continuation_child_descriptor_required}}`
-  without running. Use `ExAgent.Coordination.delegation_tool/2` with
-  `:continuation` for durable delegation.
+  without running. The execution scope decides, so a context whose
+  `:continuation` was cleared is refused too. Use
+  `ExAgent.Coordination.delegation_tool/2` with `:continuation` for durable
+  delegation.
   """
   @spec run_child(map(), t(), prompt(), keyword()) ::
           {:ok, result()} | {:error, ExAgent.RunError.t()}
-  def run_child(%{execution_scope: %ExecutionScope{}} = parent, agent, prompt, opts \\ []) do
+  def run_child(%{execution_scope: %ExecutionScope{} = scope} = parent, agent, prompt, opts \\ []) do
     opts = run_options!(opts)
 
-    if Map.get(parent, :continuation) do
+    # The scope, not the caller's context, knows whether a Writer journals the tree.
+    if Map.get(parent, :continuation) || ExecutionScope.durable?(scope) do
       Lifecycle.reject(
         Config.definition!(agent),
         prompt,

@@ -46,8 +46,6 @@ defmodule ExAgent.Continuation.Delegation do
     _, _ -> {:error, :invalid_delegation_definition}
   end
 
-  @leaf_options ~w(deps model_settings prepend_instructions max_payload_bytes max_history_bytes on_event on_progress permissions approve estimate_cost deadline max_concurrent_requests permission_floor permission_floors)a
-
   def catalog?(entries) when is_list(entries) and length(entries) <= 255 do
     Enum.all?(entries, fn entry ->
       Record.exact?(entry, [:definition, :policy, :model_ref, :load]) and
@@ -101,13 +99,8 @@ defmodule ExAgent.Continuation.Delegation do
     _, _ -> {:error, :invalid_delegation_definition}
   end
 
-  defp leaf_options?(opts) when is_list(opts),
-    do:
-      Keyword.keyword?(opts) and
-        length(Keyword.keys(opts)) == length(Enum.uniq(Keyword.keys(opts))) and
-        Enum.all?(Keyword.keys(opts), &(&1 in @leaf_options))
-
-  defp leaf_options?(_), do: false
+  # A loaded child takes the run/3 options of a durable leaf, under the same rules.
+  defp leaf_options?(opts), do: ExAgent.Run.Config.leaf_options?(opts)
 
   defp restrict_options(original, current) do
     # Non-authority values are loader configuration; all authority is conjunctive.

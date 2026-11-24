@@ -16,7 +16,8 @@ defmodule ExAgent.Run.Restore do
          {:ok, data} <- ExAgent.Continuation.Frame.dump_model(state.model, config),
          true <- data === frame["model_data"],
          state = %{state | continuation_frame: frame},
-         :ok <- continuation_model_preflight(state),
+         # Administrative validation, not a run: the callback's reason is returned as is.
+         {:ok, _} <- continuation_model_preflight_with_outputs(state, &Model.validate_resume/4),
          {mode, outputs, allow_text, object} = Output.output_config(state.agent),
          params = %ModelRequestParameters{
            function_tools: Map.values(state.prepared_tools),
@@ -237,7 +238,7 @@ defmodule ExAgent.Run.Restore do
     with {:ok, _} <- continuation_model_preflight_with_outputs(state), do: :ok
   end
 
-  defp continuation_model_preflight_with_outputs(state) do
+  defp continuation_model_preflight_with_outputs(state, preflight \\ &model_preflight/4) do
     {mode, outputs, allow_text, object} = Output.output_config(state.agent)
 
     tools =
@@ -273,7 +274,7 @@ defmodule ExAgent.Run.Restore do
           },
           else: state.params
 
-      case Model.validate_resume(
+      case preflight.(
              state.model,
              state.request_messages || state.messages,
              state.settings,
@@ -285,5 +286,28 @@ defmodule ExAgent.Run.Restore do
     end
   rescue
     _ -> {:error, :invalid_continuation_configuration}
+  end
+
+  # The continuation preflight of a run's model, before resuming and before each
+  # request. A failure reported by the model layer has the single model failure
+  # shape of a run, as if the request had been dispatched; only a missing or
+  # broken callback keeps its own reason. An invalid Fallback group reports the
+  # RequestError of its request.
+  @doc false
+  def model_preflight(model, messages, settings, params) do
+    with :ok <- Model.validate_for_run(model),
+         :ok <- Model.validate_resume(model, messages, settings, params) do
+      :ok
+    else
+      {:error, reason}
+      when reason in [
+             :model_continuation_preflight_required,
+             :invalid_model_continuation_preflight
+           ] ->
+        {:error, reason}
+
+      {:error, reason} ->
+        {:error, {:model_request_failed, %{ExAgent.RequestError.wrap(reason) | model: nil}}}
+    end
   end
 end
