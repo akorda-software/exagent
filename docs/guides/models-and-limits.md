@@ -267,8 +267,8 @@ and the JSON Schema supplied in native output mode. The schema stays in
 the request even after older messages have been summarized. If you set
 `:token_counter`, your function supplies the entire estimate.
 
-`ExAgent.Compaction.Summary.capability/1` builds a validated
-`ExAgent.Compaction.Capability` that replaces older messages in the request
+`ExAgent.Compaction.capability(ExAgent.Compaction.Summary, opts)` builds a
+validated capability that replaces older messages in the request
 with a summary once the estimated size exceeds a threshold; the canonical history is unchanged. Each request is compacted again
 from that history, so by default every step past the threshold calls your
 summarizer and sends a different prefix. Add an `ExAgent.Compaction.Memo` to
@@ -282,7 +282,7 @@ children =
   end
 
 compaction =
-  ExAgent.Compaction.Summary.capability(
+  ExAgent.Compaction.capability(ExAgent.Compaction.Summary,
     threshold_tokens: 60_000,
     keep_recent: 8,
     summarize: &MyApp.Summaries.spanish/1,
@@ -291,7 +291,16 @@ compaction =
 ```
 
 An unknown option, a missing `:summarize` or an invalid value raises
-`ArgumentError` when the capability is built.
+`ArgumentError` when the capability is built. A compaction failure is never
+fatal: the request keeps its incoming projection, and
+`[:exagent, :compaction, :stop]` reports `status: :error` with a bounded
+diagnostic (`:compacted` and `:no_change` otherwise).
+
+A custom compactor implements `compact(messages, opts, ctx)`, where `ctx` is
+`%{deadline, params, run_id, step}`, and may implement `validate(opts)` so
+`ExAgent.Compaction.capability/2` rejects bad options at construction. Its
+output must be a valid projection of its input, or the request keeps the
+input.
 
 An agent with `:instructions` keeps those instructions and the first user
 prompt in one message. On later turns, a summary of subsequent updates
@@ -348,7 +357,7 @@ the cache when the memo process becomes available.
 A two-argument summarizer receives the old messages and the effective run
 deadline. The latter is an absolute monotonic timestamp in milliseconds on
 the current node. It is `nil` for a run without a deadline and for a direct
-call to `ExAgent.Compaction.Summary.compact/2`. The following callback gives
+call to `ExAgent.Compaction.Summary.compact/3` with `%{deadline: nil}`. The following callback gives
 the summary model at most two seconds and reserves 100 ms for the main run.
 
 ```elixir
@@ -668,7 +677,7 @@ each admission can include several provider attempts with
 
 Configuration that can be checked without running fails early with
 `ArgumentError`. Constructors (`ExAgent.new/1`, `Models.ReqLLM.new/1`,
-`Tool.new/1`, `Compaction.Summary.capability/1`, `MCP.Client.start_link/1` and
+`Tool.new/1`, `Compaction.capability/2`, `MCP.Client.start_link/1` and
 the others) and the call boundary (`run/3`, `run_stream/3`, `resume/3`,
 `resume_stream/3`) accept options only as a keyword list. They reject unknown,
 duplicate and missing required keys and values of the wrong type or range.
@@ -697,13 +706,15 @@ progress made so far. Its reasons, grouped by cause:
 | Model and profile | `{:model_request_failed, %RequestError{}}`, `{:incomplete_response, finish}`, `{:unsupported, :tools}`, `{:unsupported, :native_output}`, `:invalid_model_profile` |
 | Tools offered in a request | `{:invalid_tool_schema, name, errors}`, `{:duplicate_tool_name, name}`, `{:invalid_tool_callable, name}`, `{:invalid_tool_control, name, field}`, `:invalid_tool_definition` |
 | Output | `{:invalid_output_schema, errors}`, `:invalid_output_configuration`, `{:output_validation_failed, reason}`, `{:output_retries_exhausted, error}` |
-| Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_retries_exhausted, name, error}`, `{:tool_approval_failed, name, cause}`, `{:tool_hook_failed, name, reason}`, `{:invalid_tool_result, name, reason}` |
+| Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_retries_exhausted, name, error}`, `{:tool_approval_failed, name, cause}`, `{:invalid_tool_result, name, reason}` |
+| Capabilities | `{:capability_failed, module, hook, reason}`; see `ExAgent.Capability` |
 | Persisted continuation | `:invalid_continuation_configuration`, `:continuation_conflict` and store errors |
 | Composition and Flow | `:invalid_execution_scope_options`, `{:invalid_usage_limit, field}`, `:invalid_retention_limits` |
 | Anything else | `{:execution_failed, exception}` |
 
 Tool and output reasons describe the set offered in each request, after
-capability hooks, so they stay runtime errors. Model adapters keep their own
+capability hooks, so they stay runtime errors. A hook can offer only tools of
+the agent's inventory, which `ExAgent.new/1` already checked. Model adapters keep their own
 checks before IO, which report through `:model_request_failed` (for example
 `{:invalid_option, field}` for a struct changed after `new/1`).
 

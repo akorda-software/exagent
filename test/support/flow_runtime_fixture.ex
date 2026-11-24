@@ -5,13 +5,14 @@ defmodule ExAgent.FlowRuntimeFixture do
   defmodule FatalAfter do
     use ExAgent.Capability
     defstruct []
-    def after_tool_execute(_, _, _, _), do: raise("confirmed A wrapper failure")
+    def after_tool_call(_, _, _, _), do: raise("confirmed A wrapper failure")
   end
 
   def host(path, fresh? \\ false) do
     {sequence, catalog} = DelegationRuntimeFixture.host(path, fresh?)
     [a | rest] = sequence.steps
-    a = %{a | agent: %{a.agent | capabilities: a.agent.capabilities ++ [%FatalAfter{}]}}
+    # First in the list, so its after hook runs last (after hooks run in reverse).
+    a = %{a | agent: %{a.agent | capabilities: [%FatalAfter{} | a.agent.capabilities]}}
 
     {:ok, flow} =
       Flow.new(

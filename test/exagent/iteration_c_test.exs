@@ -11,8 +11,8 @@ defmodule ExAgent.IterationCTest do
     defstruct [:n]
 
     @impl true
-    def before_model_request(%__MODULE__{n: n}, state),
-      do: %{state | request_messages: Enum.take(state.messages, -n)}
+    def before_model_request(%__MODULE__{n: n}, req, _ctx),
+      do: {:ok, %{req | messages: Enum.take(req.history, -n)}}
   end
 
   # A capability that collects tool results into a target process.
@@ -21,9 +21,9 @@ defmodule ExAgent.IterationCTest do
     defstruct [:to]
 
     @impl true
-    def after_tool_execute(%__MODULE__{to: to}, _ctx, tool_call, result) do
-      send(to, {:tool_result, tool_call.tool_name, result})
-      result
+    def after_tool_call(%__MODULE__{to: to}, part, tool_call, _ctx) do
+      send(to, {:tool_result, tool_call.tool_name, {:ok, part}})
+      {:ok, part}
     end
   end
 
@@ -169,7 +169,7 @@ defmodule ExAgent.IterationCTest do
       assert Enum.take(all, 5) === history
     end
 
-    test "after_tool_execute observes tool results" do
+    test "after_tool_call observes tool results" do
       add =
         Tool.new(
           name: "add",

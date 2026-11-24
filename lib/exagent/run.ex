@@ -28,6 +28,14 @@ defmodule ExAgent.Run do
             capabilities: [],
             # transient override of messages sent to the model (set by capabilities)
             request_messages: nil,
+            # prepared function tools of the agent, in inventory order
+            inventory: [],
+            # capability instructions/2 of this attempt (nil until evaluated)
+            capability_instructions: nil,
+            # the ExAgent.ModelRequest sent by the current model request
+            model_request: nil,
+            # the run's settings, where every model request starts
+            base_settings: nil,
             run_step: 0,
             max_steps: 50,
             max_payload_bytes: 1_048_576,
@@ -105,6 +113,7 @@ defmodule ExAgent.Run do
       first_new_message_index: length(history),
       deps: Keyword.get(opts, :deps),
       settings: settings,
+      base_settings: settings,
       params: %ModelRequestParameters{},
       prompt: prompt,
       tool_timeout: agent.tool_timeout,
@@ -179,6 +188,7 @@ defmodule ExAgent.Run do
       run_id: run_id,
       execution_scope: execution_scope,
       continuation: continuation,
+      deadline: if(execution_scope, do: execution_scope.deadline),
       root_run_id: root_run_id,
       parent_run_id: parent_run_id,
       observability: observability,

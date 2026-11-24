@@ -226,9 +226,9 @@ defmodule ExAgent.DelegationRuntimeTest do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def before_tool_execute(%{owner: owner}, ctx, call) do
+    def before_tool_call(%{owner: owner}, call, ctx) do
       send(owner, {:worker, ctx.run_id, call.tool_call_id, self()})
-      call
+      {:ok, call}
     end
   end
 

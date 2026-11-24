@@ -68,26 +68,26 @@ defmodule ExAgent.Tool.RepeatGuard do
   end
 
   @impl true
-  def before_model_request(%__MODULE__{} = guard, state) do
+  def before_model_request(%__MODULE__{} = guard, req, _ctx) do
     validate!(guard)
 
-    {active, earlier} = Enum.split_while(Enum.reverse(state.messages), &(not user_request?(&1)))
+    {active, earlier} = Enum.split_while(Enum.reverse(req.history), &(not user_request?(&1)))
 
     active = Enum.reverse(active)
     slots = note_slots(guard, active)
 
     cond do
       Enum.all?(slots, fn {_, _, text} -> is_nil(text) end) ->
-        state
+        {:ok, req}
 
-      projection = state.request_messages ->
-        positions = projected_notes(projection, earlier, slots)
-        %{state | request_messages: insert(projection, positions)}
+      req.messages !== req.history ->
+        positions = projected_notes(req.messages, earlier, slots)
+        {:ok, %{req | messages: insert(req.messages, positions)}}
 
       true ->
         # The unmodified history already gives every response an exact position.
         positions = for {index, _, text} <- slots, text != nil, into: %{}, do: {index, text}
-        %{state | request_messages: Enum.reverse(earlier, insert(active, positions))}
+        {:ok, %{req | messages: Enum.reverse(earlier, insert(active, positions))}}
     end
   end
 

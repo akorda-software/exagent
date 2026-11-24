@@ -42,7 +42,7 @@ defmodule ExAgent.ExecutionScopeSequenceTest do
   defmodule SwapModel do
     use ExAgent.Capability
     defstruct [:model]
-    def before_model_request(cap, state), do: %{state | model: cap.model}
+    def before_model_request(cap, req, _ctx), do: {:ok, %{req | model: cap.model}}
   end
 
   for constraint <- [:requests, :concurrency, :budget] do

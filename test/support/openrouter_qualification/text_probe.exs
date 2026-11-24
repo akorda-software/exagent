@@ -9,7 +9,7 @@ Code.require_file(
 defmodule G2.TextAdmission do
   use ExAgent.Capability
 
-  def before_model_request(_, state) do
+  def before_model_request(_, req, _ctx) do
     Agent.get_and_update(G2.TextLedger, fn data ->
       next = %{data | count: data.count + 1, reserved_usd: data.reserved_usd + data.unit}
       if next.count > 80 or next.reserved_usd > 5, do: raise("multimodel budget exhausted")
@@ -22,7 +22,7 @@ defmodule G2.TextAdmission do
       {:ok, next}
     end)
 
-    state
+    {:ok, req}
   end
 end
 

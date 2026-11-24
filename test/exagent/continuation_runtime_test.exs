@@ -12,43 +12,39 @@ defmodule ExAgent.ContinuationRuntimeTest do
     use ExAgent.Capability
     defstruct [:args, :call_id]
 
-    def before_tool_execute(%{args: args, call_id: id}, _, call)
+    def before_tool_call(%{args: args, call_id: id}, call, _)
         when is_nil(id) or id == call.tool_call_id,
-        do: %{call | args: args}
+        do: {:ok, %{call | args: args}}
 
-    def before_tool_execute(_, _, call), do: call
+    def before_tool_call(_, call, _), do: {:ok, call}
   end
 
   defmodule BeforeToolFailure do
     use ExAgent.Capability
     defstruct [:mode]
 
-    def before_tool_execute(%{mode: :raise}, ctx, _call),
+    def before_tool_call(%{mode: :raise}, _call, ctx),
       do: raise(ArgumentError, ctx.deps.private)
 
-    def before_tool_execute(%{mode: :change_identity}, _ctx, call),
-      do: %{call | tool_name: "other"}
+    def before_tool_call(%{mode: :change_identity}, call, _ctx),
+      do: {:ok, %{call | tool_name: "other"}}
   end
 
   defmodule InvalidResponseText do
     use ExAgent.Capability
     defstruct []
 
-    def after_model_request(_, run) do
-      messages =
-        update_in(run.messages, [Access.at(-1), Access.key(:parts)], fn parts ->
-          [%Part.Text{content: <<"bad hook text", 255>>} | parts]
-        end)
-
-      %{run | messages: messages}
-    end
+    def after_model_request(_, response, _req, _ctx),
+      do:
+        {:ok,
+         %{response | parts: [%Part.Text{content: <<"bad hook text", 255>>} | response.parts]}}
   end
 
   defmodule AfterTool do
     use ExAgent.Capability
     defstruct [:owner, :mode]
 
-    def after_tool_execute(hook, _, %{tool_name: "first"}, {:ok, part}) do
+    def after_tool_call(hook, part, %{tool_name: "first"}, _ctx) do
       send(hook.owner, :after_first)
 
       case hook.mode do
@@ -74,7 +70,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       end
     end
 
-    def after_tool_execute(_, _, _, result), do: result
+    def after_tool_call(_, part, _, _), do: {:ok, part}
   end
 
   defmodule TypedOutput do
@@ -1578,9 +1574,12 @@ defmodule ExAgent.ContinuationRuntimeTest do
     private = "SYNTHETIC_PRIVATE_HOOK_CONTEXT"
 
     cases = [
-      {:raise, {:tool_hook_failed, "effect", %ArgumentError{message: private}},
-       "The tool preparation hook failed."},
-      {:change_identity, :tool_call_identity_changed, ":tool_call_identity_changed"}
+      {:raise,
+       {:capability_failed, BeforeToolFailure, :before_tool_call,
+        %ArgumentError{message: private}}, "The tool preparation hook failed."},
+      {:change_identity,
+       {:capability_failed, BeforeToolFailure, :before_tool_call, {:read_only, :tool_name}},
+       "The tool preparation hook failed."}
     ]
 
     for {mode, reason, text} <- cases, durable? <- [false, true] do
@@ -2740,8 +2739,19 @@ defmodule ExAgent.ContinuationRuntimeTest do
           {"replacement", :transform, "transformed"}
         ],
         opts <- [[], [continuation: %{config(store) | id: id}]] do
-      assert {:ok, %{request_count: 2, tool_calls: 1, messages: messages}} =
-               ExAgent.run(after_agent(self(), mode), "after", opts)
+      # A marker is read-only: the hook fails after the confirmed effect.
+      messages =
+        case ExAgent.run(after_agent(self(), mode), "after", opts) do
+          {:ok, %{request_count: 2, tool_calls: 1, messages: messages}} when mode == :transform ->
+            messages
+
+          {:error, %{reason: reason, partial: %{request_count: 1, tool_calls: 1} = partial}} ->
+            assert reason ==
+                     {:capability_failed, AfterTool, :after_tool_call,
+                      {:read_only, :payload_omitted}}
+
+            partial.messages
+        end
 
       assert [%Part.ToolReturn{status: :succeeded, content: ^expected, payload_omitted: nil}] =
                for(%Part.ToolReturn{} = part <- ExAgent.Message.parts(messages), do: part)
@@ -2749,7 +2759,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       assert {:ok, _} = messages |> ExAgent.Message.to_json() |> ExAgent.Message.from_json()
 
       if opts != [] do
-        assert {:ok, %{status: :completed, record: record}} = Continuation.get(store, id)
+        assert {:ok, %{record: record}} = Continuation.get(store, id)
 
         assert [%{"state" => "confirmed", "outcome" => %{"status" => "succeeded"}}] =
                  for(

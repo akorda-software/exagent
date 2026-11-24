@@ -9,17 +9,16 @@ defmodule ExAgent.Tool.Search do
   those tools are offered from the next request on, for the rest of the
   conversation.
 
-      search = ExAgent.Tool.Search.new(deferred: mcp_tools, max_results: 5)
-
       ExAgent.new(
         model: model,
-        tools: [lookup_order | ExAgent.Tool.Search.tools(search)],
-        capabilities: [search]
+        tools: [lookup_order],
+        capabilities: [ExAgent.Tool.Search.new(deferred: mcp_tools, max_results: 5)]
       )
 
-  `tools/1` returns the `search_tools` tool followed by the deferred tools: they
-  stay in the agent's inventory, so validation, permissions, approvals and
-  persisted continuations treat them like any other tool. Which tools are loaded
+  Configure it only in `:capabilities`: its `c:ExAgent.Capability.tools/1`
+  contributes the `search_tools` tool followed by the deferred tools to the
+  agent's inventory, so validation, permissions, approvals and persisted
+  continuations treat them like any other tool. Which tools are loaded
   is derived from the `search_tools` results in the history, so it survives
   restore without extra state. Loaded tools follow the regular tools in load
   order, in this and later runs, so the tool list only changes when a search
@@ -45,7 +44,7 @@ defmodule ExAgent.Tool.Search do
   the preceding model call against the current catalogue and keyword rules.
   Rebuild live search capabilities after a tokenizer upgrade to refresh
   the catalogue's stored keywords. If
-  `before_tool_execute` changed that query, the recorded query can select
+  `before_tool_call` changed that query, the recorded query can select
   different tools. In that case, preserve the structured result and apply
   `ExAgent.Tool.OutputLimit` to the other tools. Call IDs can be reused in
   later turns. A tool result or retry consumes the pending query for its ID,
@@ -145,22 +144,23 @@ defmodule ExAgent.Tool.Search do
     }
   end
 
-  @doc "The search tool followed by the deferred tools, for the agent's `:tools`."
+  @doc "The search tool followed by the deferred tools, resolved into the agent's inventory."
+  @impl true
   @spec tools(t()) :: [Tool.t()]
   def tools(%__MODULE__{tool: tool, deferred: deferred}), do: [tool | deferred]
 
   @impl true
-  def before_model_request(%__MODULE__{} = search, state) do
-    offered = state.params.function_tools
+  def before_model_request(%__MODULE__{} = search, req, _ctx) do
+    offered = req.tools
 
     # Regular tools keep their order and loaded tools follow in load order, so a
     # new run over the same history offers the same list as the last request.
-    names = loaded(search, state.messages)
+    names = loaded(search, req.history)
 
     {_, found} =
       case collect_tools(offered, Map.from_keys(names, true), %{}) do
         {missing, found} when map_size(missing) > 0 ->
-          collect_tools(state.agent.tools, missing, found)
+          collect_tools(req.inventory, missing, found)
 
         complete ->
           complete
@@ -169,7 +169,7 @@ defmodule ExAgent.Tool.Search do
     loaded = for name <- names, tool = found[name], do: tool
 
     kept = Enum.reject(offered, &deferred?(search, &1))
-    %{state | params: %{state.params | function_tools: kept ++ loaded}}
+    {:ok, %{req | tools: kept ++ loaded}}
   end
 
   defp collect_tools(_tools, missing, found) when map_size(missing) == 0, do: {missing, found}

@@ -7,18 +7,9 @@ defmodule ExAgent.ContinuationRetryTest do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def before_model_request(hook, state) do
+    def before_model_request(hook, req, _ctx) do
       send(hook.owner, :before_model)
-
-      %{
-        state
-        | request_messages: [%Request{parts: [%Part.User{content: "projected"}]}],
-          params: %{
-            state.params
-            | instructions: [%Part.System{content: "selected"}],
-              idempotency_key: "stable-model-key"
-          }
-      }
+      {:ok, %{req | messages: [%Request{parts: [%Part.User{content: "projected"}]}]}}
     end
   end
 
@@ -57,7 +48,7 @@ defmodule ExAgent.ContinuationRetryTest do
   defmodule FloatArgs do
     use ExAgent.Capability
     defstruct []
-    def before_tool_execute(_, _, call), do: %{call | args: %{"n" => 1.0}}
+    def before_tool_call(_, call, _), do: {:ok, %{call | args: %{"n" => 1.0}}}
   end
 
   setup do
@@ -185,7 +176,7 @@ defmodule ExAgent.ContinuationRetryTest do
     assert {:error, :not_found} = Continuation.get(store, "conversation")
   end
 
-  test "Model retry preserves the effective request and delivers its original key without repeating before-model",
+  test "Model retry preserves the effective request and delivers the retry key without repeating before-model",
        %{store: store} do
     owner = self()
     journal = start_supervised!({Agent, fn -> 0 end})
@@ -202,7 +193,12 @@ defmodule ExAgent.ContinuationRetryTest do
       Task.start(fn -> ExAgent.run(agent, "canonical input", continuation: config) end)
 
     assert_receive :before_model
-    assert_receive {:model_attempt, ^runner, 1, "stable-model-key", messages, instructions}, 2_000
+    # Capability v2 hooks cannot set a model idempotency key: the first attempt
+    # has none and the host supplies one with retry_effect/4.
+    assert_receive {:model_attempt, ^runner, 1, nil, messages, instructions}, 2_000
+
+    assert ExAgent.Message.from_json(messages) ==
+             {:ok, [%Request{parts: [%Part.User{content: "projected"}]}]}
 
     assert {:ok, %{status: :executing, retryable_effects: [], record: live}} =
              Continuation.get(store, "conversation")
@@ -223,14 +219,6 @@ defmodule ExAgent.ContinuationRetryTest do
       idempotency_key: "stable-model-key",
       accept_duplicate_risk: true
     ]
-
-    assert {:error, :invalid_effect_retry} =
-             Continuation.retry_effect(
-               store,
-               "conversation",
-               binding,
-               Keyword.put(opts, :idempotency_key, "changed-key")
-             )
 
     assert {:ok, %{record: authorized}} =
              Continuation.retry_effect(store, "conversation", binding, opts)

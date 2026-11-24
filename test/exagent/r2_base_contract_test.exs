@@ -19,15 +19,13 @@ defmodule ExAgent.R2BaseContractTest do
   defmodule Rewrite do
     use ExAgent.Capability
     defstruct [:field, :value]
-    def before_tool_execute(cap, _, call), do: Map.put(call, cap.field, cap.value)
+    def before_tool_call(cap, call, _), do: {:ok, Map.put(call, cap.field, cap.value)}
   end
 
   defmodule Select do
     use ExAgent.Capability
 
-    def before_model_request(_, state) do
-      %{state | params: %{state.params | function_tools: []}}
-    end
+    def before_model_request(_, req, _), do: {:ok, %{req | tools: []}}
   end
 
   defmodule RequestModel do
@@ -62,65 +60,67 @@ defmodule ExAgent.R2BaseContractTest do
     use ExAgent.Capability
     defstruct [:label, :fail]
 
-    def before_model_request(cap, state) do
-      send(state.deps.owner, {:before, cap.label, state.deps.tag, state.run_step})
+    def before_model_request(cap, req, ctx) do
+      send(ctx.deps.owner, {:before, cap.label, ctx.deps.tag, req.step})
       if cap.fail == :before, do: raise("before request")
 
       if cap.label == :select do
-        %{
-          state
-          | model: %RequestModel{owner: state.deps.owner, index: state.run_step - 1},
-            params: %{state.params | function_tools: [state.deps.tool]}
-        }
+        {:ok,
+         %{
+           req
+           | model: %RequestModel{owner: ctx.deps.owner, index: req.step - 1},
+             tools: Enum.filter(req.inventory, &(&1.name == "selected"))
+         }}
       else
-        state
+        {:ok, req}
       end
     end
 
-    def after_model_request(cap, state) do
-      send(state.deps.owner, {:after, cap.label, state.deps.tag, state.run_step})
+    def after_model_request(cap, response, req, ctx) do
+      send(ctx.deps.owner, {:after, cap.label, ctx.deps.tag, req.step})
       if cap.fail == :after, do: raise("after request")
-      state
+      {:ok, response}
     end
 
-    def before_tool_execute(_, ctx, call) do
+    def before_tool_call(_, call, ctx) do
       send(ctx.deps.owner, {:tool_context, ctx.tool_name, ctx.tool_call_id, ctx.deps.tag})
-      call
+      {:ok, call}
     end
   end
 
   defmodule BeforeFailure do
     use ExAgent.Capability
-    def before_tool_execute(_, _, _), do: raise("before effect")
+    def before_tool_call(_, _, _), do: raise("before effect")
   end
 
   test "request selection composes in order with isolated DI and populated tool context" do
     owner = self()
 
+    tool =
+      Tool.new(
+        name: "selected",
+        takes_ctx: true,
+        parameters_json_schema: %{
+          "type" => "object",
+          "properties" => %{"n" => %{"type" => "integer"}},
+          "required" => ["n"]
+        },
+        call: fn ctx, args ->
+          send(owner, {:effect, ctx.deps.tag, args})
+          "saved"
+        end
+      )
+
     agent =
       ExAgent.new(
         model: %Undeclared{owner: owner},
+        tools: [tool, Tool.new(name: "unselected", takes_ctx: false, call: fn _ -> "never" end)],
         capabilities: [%PerRequest{label: :select}, %PerRequest{label: :observe}]
       )
 
     for tag <- [:one, :two] do
-      tool =
-        Tool.new(
-          name: "selected",
-          takes_ctx: true,
-          parameters_json_schema: %{
-            "type" => "object",
-            "properties" => %{"n" => %{"type" => "integer"}},
-            "required" => ["n"]
-          },
-          call: fn ctx, args ->
-            send(owner, {:effect, ctx.deps.tag, args})
-            "saved"
-          end
-        )
-
       assert {:ok, %{output: "done", request_count: 2}} =
-               ExAgent.run(agent, "go", deps: %{owner: owner, tag: tag, tool: tool})
+               ExAgent.run(agent, "go", deps: %{owner: owner, tag: tag})
 
       # Receive without selective patterns: an inverted hook order must fail,
       # not be hidden by searching ahead in the mailbox.
@@ -134,22 +134,22 @@ defmodule ExAgent.R2BaseContractTest do
                {:before, :select, ^tag, 1},
                {:before, :observe, ^tag, 1},
                {:request, 0, _, ["selected"]},
-               {:after, :select, ^tag, 1},
                {:after, :observe, ^tag, 1},
+               {:after, :select, ^tag, 1},
                {:tool_context, "selected", "selected-call", ^tag},
                {:tool_context, "selected", "selected-call", ^tag},
                {:effect, ^tag, %{"n" => 3}},
                {:before, :select, ^tag, 2},
                {:before, :observe, ^tag, 2},
                {:request, 1, _, ["selected"]},
-               {:after, :select, ^tag, 2},
-               {:after, :observe, ^tag, 2}
+               {:after, :observe, ^tag, 2},
+               {:after, :select, ^tag, 2}
              ] = events
 
       refute_receive _, 0
     end
 
-    assert agent.tools == []
+    assert [%{name: "selected"}, %{name: "unselected"}] = agent.tools
     assert agent.model == %Undeclared{owner: owner}
   end
 
@@ -200,24 +200,21 @@ defmodule ExAgent.R2BaseContractTest do
     end
   end
 
-  test "invalid controls on a dynamically selected tool reject before a model attempt" do
+  test "invalid controls on an inventory tool reject at definition, before any selection" do
     owner = self()
     tool = Tool.new(name: "selected", takes_ctx: false, call: fn _ -> send(owner, :effect) end)
 
-    agent =
-      ExAgent.new(model: %Undeclared{owner: owner}, capabilities: [%PerRequest{label: :select}])
-
+    # A hook can only offer inventory tools, and ExAgent.new/1 validates them.
     for {field, value} <- [max_retries: "0", timeout: 0, concurrency: :serial] do
-      deps = %{owner: owner, tag: field, tool: Map.replace!(tool, field, value)}
+      assert_raise ArgumentError, ~r/invalid Tool option :#{field}/, fn ->
+        ExAgent.new(
+          model: %Undeclared{owner: owner},
+          tools: [Map.replace!(tool, field, value)],
+          capabilities: [%PerRequest{label: :select}]
+        )
+      end
 
-      assert {:error,
-              %RunError{
-                reason: {:invalid_tool_control, "selected", ^field},
-                partial: %{request_count: 0, tool_calls: 0}
-              }} =
-               ExAgent.run(agent, "go", deps: deps)
-
-      assert_received {:before, :select, ^field, 1}
+      refute_received {:before, :select, _, _}
       refute_received {:request, _, _, _}
       refute_received :effect
     end
@@ -254,8 +251,11 @@ defmodule ExAgent.R2BaseContractTest do
           capabilities: [%Rewrite{field: field, value: value}]
         )
 
-      assert {:error, %RunError{reason: :tool_call_identity_changed, partial: partial}} =
-               run(agent, mode)
+      assert {:error,
+              %RunError{
+                reason: {:capability_failed, Rewrite, :before_tool_call, {:read_only, ^field}},
+                partial: partial
+              }} = run(agent, mode)
 
       assert [%Part.ToolReturn{tool_name: "effect", tool_call_id: "call", status: :not_executed}] =
                returns(partial)

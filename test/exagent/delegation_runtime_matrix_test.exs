@@ -38,9 +38,9 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def after_tool_execute(%{owner: owner}, _, _, result) do
+    def after_tool_call(%{owner: owner}, part, _, _) do
       send(owner, :wrapped)
-      result
+      {:ok, part}
     end
   end
 

@@ -40,7 +40,9 @@ defmodule ExAgent.Tool.OutputLimit do
       the host, for example with `Base.url_encode64(ref, padding: false)`.
       A malformed hint leaves the preview and its omission notice intact.
 
-  List this capability after hooks that should see the full result. In an ordinary
+  After-tool hooks run in reverse list order, so list this capability
+  **before** the capabilities whose `after_tool_call/4` should see the full
+  result. In an ordinary
   run, progress uses the shortened result once the runtime observes completion
   of the tool task. A Server interrupted after that update retains the shortened
   result in its history. Snapshots taken earlier, including runs interrupted
@@ -74,7 +76,7 @@ defmodule ExAgent.Tool.OutputLimit do
   end
 
   @impl true
-  def after_tool_execute(%__MODULE__{} = limit, _ctx, call, {:ok, %Part.ToolReturn{} = part}) do
+  def after_tool_call(%__MODULE__{} = limit, %Part.ToolReturn{} = part, call, _ctx) do
     validate!(limit)
 
     with true <-
@@ -87,8 +89,6 @@ defmodule ExAgent.Tool.OutputLimit do
       _ -> {:ok, part}
     end
   end
-
-  def after_tool_execute(_limit, _ctx, _call, result), do: result
 
   @doc false
   def shorten(

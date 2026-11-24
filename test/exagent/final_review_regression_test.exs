@@ -8,18 +8,13 @@ defmodule ExAgent.FinalReviewRegressionTest do
     use ExAgent.Capability
     defstruct [:parts, invalid: false]
 
-    def after_model_request(cap, state) do
-      replacement =
-        if cap.invalid,
-          do: :not_a_response,
-          else: %{
-            List.last(state.messages)
-            | parts: cap.parts,
-              usage: %Usage{input_tokens: 999, output_tokens: 999}
-          }
+    def after_model_request(%{invalid: false} = cap, response, _req, _ctx),
+      do: {:ok, %{response | parts: cap.parts}}
 
-      %{state | messages: List.replace_at(state.messages, -1, replacement)}
-    end
+    def after_model_request(%{invalid: :usage}, response, _req, _ctx),
+      do: {:ok, %{response | usage: %Usage{input_tokens: 999, output_tokens: 999}}}
+
+    def after_model_request(_cap, _response, _req, _ctx), do: :not_a_response
   end
 
   defmodule Source do
@@ -58,9 +53,9 @@ defmodule ExAgent.FinalReviewRegressionTest do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def before_model_request(cap, state) do
-      send(cap.owner, {:stream_scope, state.execution_scope})
-      state
+    def before_model_request(cap, req, ctx) do
+      send(cap.owner, {:stream_scope, ctx.execution_scope})
+      {:ok, req}
     end
   end
 
@@ -139,11 +134,16 @@ defmodule ExAgent.FinalReviewRegressionTest do
   end
 
   test "an invalid response transformation is a controlled error with valid partial history" do
-    agent =
-      ExAgent.new(model: %TestModel{script: ["raw"]}, capabilities: [%Transform{invalid: true}])
+    for {invalid, cause} <- [{true, :invalid_return}, {:usage, {:read_only, :usage}}],
+        mode <- [:sync, :stream_text, :public_stream] do
+      agent =
+        ExAgent.new(
+          model: %TestModel{script: ["raw"]},
+          capabilities: [%Transform{invalid: invalid}]
+        )
 
-    for mode <- [:sync, :stream_text, :public_stream] do
-      assert {:error, %RunError{partial: partial}} = run_mode(agent, mode)
+      assert {:error, %RunError{reason: reason, partial: partial}} = run_mode(agent, mode)
+      assert reason == {:capability_failed, Transform, :after_model_request, cause}
       assert partial.status == :failed
       assert partial.usage.input_tokens == 1
       assert %Response{} = List.last(partial.messages)

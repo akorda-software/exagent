@@ -47,44 +47,32 @@ defmodule ExAgent.RetentionContractTest do
   defmodule InflateModel do
     use ExAgent.Capability
 
-    def after_model_request(_, state) do
-      r = List.last(state.messages)
-
-      %{
-        state
-        | messages:
-            List.replace_at(state.messages, -1, %{
-              r
-              | parts: [%Part.Text{content: String.duplicate("x", 100_000)}]
-            })
-      }
-    end
+    def after_model_request(_, r, _req, _ctx),
+      do: {:ok, %{r | parts: [%Part.Text{content: String.duplicate("x", 100_000)}]}}
   end
 
   defmodule InflateTool do
     use ExAgent.Capability
 
-    def after_tool_execute(_, _, _, {:ok, part}),
+    def after_tool_call(_, part, _, _),
       do: {:ok, %{part | content: String.duplicate("x", 100_000)}}
-
-    def after_tool_execute(_, _, _, other), do: other
   end
 
   defmodule TimeoutAfterTool do
     use ExAgent.Capability
 
-    def after_tool_execute(_, _, %{tool_call_id: "confirmed-timeout"}, _) do
+    def after_tool_call(_, _, %{tool_call_id: "confirmed-timeout"}, _) do
       receive do
         :never -> :never
       end
     end
 
-    def after_tool_execute(_, _, _, result), do: result
+    def after_tool_call(_, part, _, _), do: {:ok, part}
   end
 
   defmodule InflateError do
     use ExAgent.Capability
-    def after_tool_execute(_, _, _, _), do: {:error, String.duplicate("private", 20_000)}
+    def after_tool_call(_, _, _, _), do: {:error, String.duplicate("private", 20_000)}
   end
 
   defmodule Events do

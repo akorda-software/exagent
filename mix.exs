@@ -249,7 +249,7 @@ defmodule ExAgent.MixProject do
           ExAgent.Models.Fallback,
           ExAgent.Models.Test
         ],
-        "Capabilities & Telemetry": [ExAgent.Capability, ExAgent.Capabilities, ExAgent.Telemetry],
+        "Capabilities & Telemetry": [ExAgent.Capability, ExAgent.ModelRequest, ExAgent.Telemetry],
         Observability: [
           ExAgent.Observability.OpenTelemetry,
           ExAgent.Observability.ReqLLM,

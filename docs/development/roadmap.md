@@ -24,13 +24,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 - **Conocido:** `isolated_http_transport_test.exs:130,151` agota su plazo con
   la carga de la máquina por encima de ~40; pasa aislado. No se ha tocado el
   guard.
-- **Fase actual:** N1, K0, N2, K1, K2, K3 y K9 cerradas (árbol sin commit).
-  Siguiente ola: K4 con K7, después K5 con K6, y K8.
-- **Última verificación (2026-11-23, árbol sin commit con K1, K2, K3 y K9 unidas
-  y las correcciones de la revisión de K3):** `bin/check --partitions 9` en
-  `.exagent-local/checks/20261123T233019Z-524128`: 2.280 pruebas, 36 exclusiones y
-  0 fallos. Pasan compilación, sondas, documentación, enlaces, paquete y
-  aislamiento.
+- **Fase actual:** N1, K0, N2, K1, K2, K3, K4 y K9 cerradas (árbol sin commit).
+  K7 está a medias en su carril aislado `scratchpad/lane-k7`, con su
+  `HANDOFF-K7.md`: K7.1–K7.4 en código, y faltan tests nuevos, docs y el check.
+  Gemini pasa a 3.1. Después: K5 con K6, y K8.
+- **Última verificación (2026-11-24, árbol sin commit con K4 unida):**
+  `bin/check --partitions 9` en `.exagent-local/checks/20261124T002447Z-900677`:
+  2.268 pruebas, 36 exclusiones y 0 fallos. Pasan compilación, sondas,
+  documentación, enlaces, paquete y aislamiento. La verificación anterior, sin
+  K4, dio 2.280 pruebas (`20261123T233019Z-524128`). K4 migró o fusionó tests de
+  hooks 2.x.
 
 | Unidad | Estado |
 |---|---|
@@ -40,10 +43,10 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K1 Frontera de configuración | hecho (callbacks de streaming en `deps`: K5) |
 | K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: K6; perfil MCP stdio: G3) |
 | K3 Contrato de tools y validación | hecho (C4, aprobación antes del despacho, pasa a 3.1) |
-| K4 Capability v2 | pendiente |
+| K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
 | K5 Event v2, stream tipado y telemetría | pendiente |
 | K6 Aprobación e interrupciones v2 | pendiente |
-| K7 Modelos multiproveedor | pendiente |
+| K7 Modelos multiproveedor | en curso, pausado (ver `.exagent-local/lanes/k7/HANDOFF-K7.md`) |
 | K8 Workflows | pendiente |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | pendiente |
@@ -304,7 +307,58 @@ fijo en lugar de los errores de schema.
 - **Cierre:** un test por backend (ReqLLM con fixture, Test y uno propio)
   demuestra la autocorrección. La guía de tools coincide con el código.
 
-### K4. Capability v2 — pendiente
+### K4. Capability v2 — hecho, cortes 1–4 (2026-11-23)
+
+Propuesta: [specs/K4-K5-capability-events.md](specs/K4-K5-capability-events.md),
+con las decisiones del coordinador (hooks por fases, inventario estricto en
+`new/1`, `%ModelRequest{}` público).
+
+**Hecho (cortes 1–4):**
+- Behaviour v2 con callbacks opcionales: paquete (`tools/1`, `settings/1`,
+  `instructions/2`) y hooks `before_model_request/3`, `after_model_request/4`,
+  `on_model_request_error/4`, `before_tool_call/3` y `after_tool_call/4` que
+  devuelven `{:ok, v}` o `{:error, r}`. `before_*` en orden de lista, `after_*`
+  y `on_*_error` al revés. `ExAgent.ModelRequest` público con cuatro campos
+  escribibles; el runtime de fases es `ExAgent.Run.Capabilities`.
+- Política fuera de la cadena: identidad inmutable, revalidación de args,
+  autoridad tras todos los `before_tool_call`, `tools ⊆ inventory`, límites y
+  retención. Un campo de lectura cambiado, una tool ajena o un retorno inválido
+  dan `{:capability_failed, mod, hook, r}` (sustituye a `{:tool_hook_failed, …}` y
+  `:tool_call_identity_changed`). Guard 2.x: `CompileError` con `use` y
+  `ArgumentError` en `new/1` y en la frontera del run.
+- Inventario único en `new/1` (idéntico se deduplica; mismo nombre con otro
+  struct, `ArgumentError`); settings capabilities < agente < run < hook;
+  `instructions/2` una vez por intento, solo en la proyección.
+- Search, `Skills.Gate`, OutputLimit, RepeatGuard, `Skills.Restore` y
+  Compaction migrados; ninguno referencia `ExAgent.Run`. Compaction v2:
+  `compact/3` con `ctx`, `Compaction.capability/2` validado y
+  `[:exagent, :compaction, :stop]`. `RunContext.deadline` aditivo.
+- Sin formatos persistidos nuevos: huellas de `definition/1` iguales y código
+  persistido `"tool_hook_failed"` conservado.
+
+**Pendiente:** cortes 10–11 (`{:skip, _}`, `{:recover, _}`, deny de capability,
+`tool_data`/`child_events`), `Memory.capability/2` (tool más `instructions/2`
+para el `preload`) y `agent` en la metadata de `[:compaction, :stop]` (K5).
+No hay `before_run`/`after_run`: la fase de run es `instructions/2`.
+
+**Evidencia:** `capability_v2_test.exs` (orden A→B/B→A en modelo y tool; args
+cambiados a denegados quedan `:denied` sin invocar; tool fuera del inventario
+sin IO; guard 2.x; pausa y reanudación en otro proceso de una tool de
+capability y de Search solo en `capabilities:`; inventario estricto;
+`instructions/2` una vez por intento; OutputLimit primero; módulos sin
+`ExAgent.Run`; Compaction v2 con opción desconocida, resumidor fallido con
+`status: :error` y `ctx.deadline`), suites existentes migradas y
+`published_continuation_restore_test.exs` en verde. `bin/check --partitions 9`
+(2026-11-24, evidencia `.exagent-local/checks/lane-k4/20261124T001546Z-839233`):
+compile, formato, docs, c0, r3, evals y load en verde; suite 2267/2268 con 36
+excluidas (`:postgres`, `:integration`). El único fallo era una aserción de
+`test/support/native_otlp_scenario_probe.exs` que esperaba la forma 2.x
+`{:execution_failed, _}` de un after-hook que lanza; se corrigió a
+`{:capability_failed, Observe, :after_model_request, _}` y
+`native_otlp_scenario_test.exs` pasa (3/3). No se repitió la ejecución completa.
+
+**Diseño de partida:**
+
 
 - **Una capability como paquete:** callbacks opcionales para tools,
   instrucciones y settings. Hooks por fases (`before_*`, `after_*`,

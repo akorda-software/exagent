@@ -85,7 +85,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
     use ExAgent.Capability
     defstruct [:control]
 
-    def after_tool_execute(hook, _, %{tool_name: "delegate"}, {:ok, part}) do
+    def after_tool_call(hook, part, %{tool_name: "delegate"}, _) do
       Agent.update(hook.control, fn data ->
         update_in(data.calls, &Map.update(&1, :hook, 1, fn n -> n + 1 end))
       end)
@@ -93,7 +93,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
       {:ok, %{part | content: "hooked"}}
     end
 
-    def after_tool_execute(_, _, _, result), do: result
+    def after_tool_call(_, part, _, _), do: {:ok, part}
   end
 
   setup do

@@ -38,30 +38,29 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
     import ExUnit.Assertions
     alias ExAgent.Test.NativeOTLPScenarioProbe, as: Probe
 
-    def before_model_request(_, state) do
-      assert state.deps.private == Probe.sentinel(:dependency)
-      assert state.model.label == Probe.sentinel(:model)
-      if state.observability, do: Probe.assert_active_context(state.deps)
-      :atomics.add(state.deps.counts, 2, 1)
-      state
+    def before_model_request(_, req, ctx) do
+      assert ctx.deps.private == Probe.sentinel(:dependency)
+      assert req.model.label == Probe.sentinel(:model)
+      if ctx.observability, do: Probe.assert_active_context(ctx.deps)
+      :atomics.add(ctx.deps.counts, 2, 1)
+      {:ok, req}
     end
 
-    def after_model_request(_, state) do
-      if state.deps[:record_generations] do
+    def after_model_request(_, response, req, ctx) do
+      if ctx.deps[:record_generations] do
         send(
-          state.deps.owner,
-          {:generation_identity, state.deps.counts, state.run_id, state.run_step,
-           state.model_request_id}
+          ctx.deps.owner,
+          {:generation_identity, ctx.deps.counts, ctx.run_id, req.step, ctx.model_request_id}
         )
       end
 
-      if state.deps[:fail_after_model] == true and state.run_step == 2 do
-        assert ExAgent.Message.Response.text(List.last(state.messages)) == Probe.sentinel(:output)
-        send(state.deps.owner, {:after_model_observed, Probe.sentinel(:error)})
+      if ctx.deps[:fail_after_model] == true and req.step == 2 do
+        assert ExAgent.Message.Response.text(response) == Probe.sentinel(:output)
+        send(ctx.deps.owner, {:after_model_observed, Probe.sentinel(:error)})
         raise Probe.sentinel(:error)
       end
 
-      state
+      {:ok, response}
     end
   end
 
@@ -478,7 +477,9 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
         )
       end)
 
-    assert {:execution_failed, %RuntimeError{message: error}} = reason
+    assert {:capability_failed, Observe, :after_model_request, %RuntimeError{message: error}} =
+             reason
+
     assert error == sentinel(:error)
     assert_receive {:after_model_observed, ^error}, 1000
     assert_receive :rich_progress_observed_model, 1000
@@ -880,9 +881,8 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
         capabilities: [Observe]
       )
 
-    compact = %ExAgent.Compaction.Capability{
-      compactor: ExAgent.Compaction.Summary,
-      opts: [
+    compact =
+      ExAgent.Compaction.capability(ExAgent.Compaction.Summary,
         threshold_tokens: 0,
         keep_recent: 0,
         summarize: fn old ->
@@ -893,8 +893,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
             do: "bounded synthetic summary",
             else: {:no_change}
         end
-      ]
-    }
+      )
 
     history = [
       %Request{parts: [%Part.User{content: "old synthetic history"}]},

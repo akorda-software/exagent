@@ -30,7 +30,7 @@ end
 defmodule G2.Admission do
   use ExAgent.Capability
 
-  def before_model_request(_, state) do
+  def before_model_request(_, req, _ctx) do
     Agent.get_and_update(G2.Ledger, fn ledger ->
       count = ledger.count + 1
       reserve = Map.get(ledger, :reserved_usd, 0.0) + Map.get(ledger, :unit, 0.025)
@@ -48,7 +48,7 @@ defmodule G2.Admission do
       {:ok, updated}
     end)
 
-    state
+    {:ok, req}
   end
 end
 

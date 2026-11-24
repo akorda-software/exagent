@@ -11,6 +11,57 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Changed** — Capability v2 (`ExAgent.Capability`). Every callback is
+  optional and hooks act on one phase: `before_model_request(cap, req, ctx)`,
+  `after_model_request(cap, response, req, ctx)`,
+  `on_model_request_error(cap, reason, req, ctx)` (observer of
+  `{:model_request_failed, _}`), `before_tool_call(cap, call, ctx)` and
+  `after_tool_call(cap, return, call, ctx)`, each returning `{:ok, value}` or
+  `{:error, reason}`. Model hooks receive the new public
+  `ExAgent.ModelRequest` instead of the run state: `messages`, `tools`,
+  `settings` and `model` are writable; `history`, `inventory`, `output`,
+  `step` and `final_step` are read-only, and counters are no longer visible.
+  `before_*` hooks run in list order and `after_*`/`on_*_error` hooks in
+  reverse. A hook that changes a read-only field (call identity, response
+  usage or finish reason, a return's status), offers a tool outside the
+  inventory, returns an invalid value or raises fails the run with
+  `{:capability_failed, module, hook, reason}`, which replaces
+  `{:tool_hook_failed, name, reason}` and `:tool_call_identity_changed`;
+  2.x silently kept the original value instead. Permissions and approvals
+  decide on the effective call after every `before_tool_call`. Migrate:
+  rename `before_tool_execute/3` to `before_tool_call/3` (arguments
+  `cap, call, ctx`) and `after_tool_execute/4` to `after_tool_call/4`
+  (`cap, return, call, ctx`), read `req.*`/`ctx.*` instead of the state,
+  return `{:ok, value}`, and list `Tool.OutputLimit` **before** capabilities
+  whose `after_tool_call/4` needs the full result. `use ExAgent.Capability`
+  raises `CompileError` for a 2.x hook and `ExAgent.new/1` raises
+  `ArgumentError` for a module that exports one.
+
+- **Added** — Capability packages: `tools/1`, `settings/1` and
+  `instructions/2`. `ExAgent.new/1` resolves the agent's `:tools` followed by
+  each capability's `tools/1` into `agent.tools`; an identical tool is kept
+  once and another tool with the same name raises `ArgumentError`. Capability
+  tools are authorized, validated, persisted and resumed like the agent's
+  own. Settings precedence is capabilities < agent < run < hook.
+  `instructions/2` is evaluated once per run attempt and enters the request
+  projection as system parts after the first request's instructions, never
+  the history or `new_messages`. `ExAgent.RunContext` gains `:deadline`.
+  `Tool.Search` and `Skills.Gate` contribute their tools this way: remove
+  `Search.tools(search)` from `:tools` (harmless if kept: it is identical),
+  and use `Skills.capabilities(skills, opts)` instead of
+  `Skills.tools/2` plus `Skills.capabilities/1`. Persisted records are
+  unchanged: tool fingerprints use the same `definition/1`, and the persisted
+  tool evidence code stays `"tool_hook_failed"`.
+
+- **Changed** — Compaction v2: `compact(messages, opts, ctx)` with
+  `ctx = %{deadline, params, run_id, step}` and an optional `validate/1`.
+  `ExAgent.Compaction.capability(compactor, opts)` validates at construction
+  (an unknown option raises `ArgumentError`) and replaces
+  `Compaction.Summary.capability/1`; `%Compaction.Capability{}` is private
+  and `Summary.compact/2` is now `compact/3`. A failure still keeps the
+  incoming projection and the run continues, but is now reported by the new
+  `[:exagent, :compaction, :stop]` telemetry event with `status: :error`.
+
 - **Changed** — Tool callbacks follow one closed result contract,
   `t:ExAgent.Tool.result/0`: a value, `{:ok, value}`,
   `{:ok, value, %Usage{}}`, `{:tool_error, message}`,

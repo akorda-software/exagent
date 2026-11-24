@@ -71,9 +71,9 @@ defmodule ExAgent.OnMaxStepsTest do
     defstruct [:owner]
 
     @impl true
-    def before_model_request(%__MODULE__{owner: owner}, state) do
-      send(owner, {:capability_sees, state.params.final_step})
-      state
+    def before_model_request(%__MODULE__{owner: owner}, req, _ctx) do
+      send(owner, {:capability_sees, req.final_step})
+      {:ok, req}
     end
   end
 

@@ -35,6 +35,11 @@ defmodule ExAgent.Telemetry do
       metadata: `%{kind, verdict}`
     * `[:exagent, :memory, :command]` — `ExAgent.Memory.tool/2`; measurements:
       `%{count: 1}`, metadata: `%{command, status}` (no scope or content)
+    * `[:exagent, :compaction, :stop]` — `ExAgent.Compaction.capability/2`, once per
+      model request; measurements: `%{duration, input_messages, output_messages}`,
+      metadata: `%{run_id, step, compactor, status, error}`. `status` is `:compacted`,
+      `:no_change` or `:error`; on `:error` the request keeps its incoming projection and
+      `error` is a bounded diagnostic (no content).
   """
   @spec execute([atom()], map(), map()) :: :ok
   def execute(event, measurements, metadata \\ %{}) when is_list(event) do

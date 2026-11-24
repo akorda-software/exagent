@@ -61,8 +61,12 @@ defmodule ExAgent.ToolEvidenceProducerTest do
     refute ToolEvidence.error?(Map.put(valid, "exception", "private"))
     refute ToolEvidence.error?(Map.delete(valid, "omitted"))
     refute ToolEvidence.error?(%{valid | "code" => "new_unsupported_code"})
-    safe = ToolEvidence.error({:tool_hook_failed, "effect", fn -> :private end})
+
+    safe =
+      ToolEvidence.error({:capability_failed, __MODULE__, :before_tool_call, fn -> :private end})
+
     assert ToolEvidence.error?(safe)
+    assert safe["code"] == "tool_hook_failed"
     assert safe["details"] == nil
   end
 end

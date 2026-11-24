@@ -8,7 +8,7 @@ defmodule ExAgent.FlowRuntimeTest do
   defmodule FatalWrapper do
     use ExAgent.Capability
     defstruct []
-    def after_tool_execute(_, _, _, _), do: raise("confirmed wrapper failure")
+    def after_tool_call(_, _, _, _), do: raise("confirmed wrapper failure")
   end
 
   defmodule UnportableOutput do

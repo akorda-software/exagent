@@ -439,7 +439,15 @@ defmodule ExAgent.SkillsTest do
       agent =
         ExAgent.new(model: "test", capabilities: [ExAgent.SkillsTest.Identity], skills: [skill])
 
-      assert [ExAgent.SkillsTest.Identity, ExAgent.Skills.Restore] = agent.capabilities
+      # The gate carries the skill tools, so it is present even without gated tools.
+      assert [
+               %ExAgent.Skills.Gate{gates: gates},
+               ExAgent.SkillsTest.Identity,
+               ExAgent.Skills.Restore
+             ] =
+               agent.capabilities
+
+      assert gates == %{}
 
       gated = %{skill | tools: [echo_tool("x")]}
 
@@ -1149,15 +1157,13 @@ defmodule ExAgent.SkillsTest do
   defmodule ReadOnly do
     use ExAgent.Capability
     @impl true
-    def before_model_request(_cap, state) do
-      tools = Enum.reject(state.params.function_tools, &(&1.name == "deploy_now"))
-      %{state | params: %{state.params | function_tools: tools}}
-    end
+    def before_model_request(_cap, req, _ctx),
+      do: {:ok, %{req | tools: Enum.reject(req.tools, &(&1.name == "deploy_now"))}}
   end
 
   defmodule Identity do
     use ExAgent.Capability
     @impl true
-    def before_model_request(_cap, state), do: %{state | request_messages: state.messages}
+    def before_model_request(_cap, req, _ctx), do: {:ok, req}
   end
 end

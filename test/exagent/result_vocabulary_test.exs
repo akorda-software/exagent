@@ -12,9 +12,9 @@ defmodule ExAgent.ResultVocabularyTest do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def after_model_request(cap, state) do
+    def after_model_request(cap, response, _req, _ctx) do
       send(cap.owner, :after_model)
-      state
+      {:ok, response}
     end
   end
 

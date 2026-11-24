@@ -19,14 +19,14 @@ defmodule ExAgent.DelegationRuntimeFixture do
     use ExAgent.Capability
     defstruct [:path]
 
-    def before_tool_execute(%{path: path}, _, call) do
+    def before_tool_call(%{path: path}, call, _) do
       File.write!(path, "before:#{call.tool_call_id}\n", [:append])
-      call
+      {:ok, call}
     end
 
-    def after_tool_execute(%{path: path}, _, call, result) do
+    def after_tool_call(%{path: path}, part, call, _) do
       File.write!(path, "after:#{call.tool_call_id}\n", [:append])
-      result
+      {:ok, part}
     end
   end
 

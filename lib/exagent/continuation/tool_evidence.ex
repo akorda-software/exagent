@@ -101,7 +101,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
   def error(reason) do
     code =
       case reason do
-        {:tool_hook_failed, _, _} -> "tool_hook_failed"
+        # The persisted code predates Capability v2 and is kept for 2.x records.
+        {:capability_failed, _, _, _} -> "tool_hook_failed"
         {:tool_execution_failed, _, _} -> "tool_execution_failed"
         {:invalid_tool_result, _, _} -> "invalid_tool_result"
         :invalid_tool_accounting -> "invalid_tool_result"

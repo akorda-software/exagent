@@ -10,10 +10,10 @@ defmodule ExAgent.ToolSearchTest do
     use ExAgent.Capability
     defstruct [:content]
 
-    def after_tool_execute(hook, _, %{tool_name: "search_tools"}, {:ok, part}),
+    def after_tool_call(hook, part, %{tool_name: "search_tools"}, _),
       do: {:ok, %{part | content: hook.content}}
 
-    def after_tool_execute(_, _, _, result), do: result
+    def after_tool_call(_, part, _, _), do: {:ok, part}
   end
 
   defp tool(name, description) do
@@ -278,8 +278,9 @@ defmodule ExAgent.ToolSearchTest do
     ]
 
     tools = Search.tools(search)
-    state = %{params: %{function_tools: tools}, agent: %{tools: tools}, messages: messages}
-    assert Search.before_model_request(search, state).params.function_tools == [search.tool]
+    req = %{tools: tools, inventory: tools, history: messages}
+    assert {:ok, %{tools: [tool]}} = Search.before_model_request(search, req, nil)
+    assert tool == search.tool
   end
 
   test "restored shortened results consume one pending search and respect user boundaries" do
@@ -339,14 +340,14 @@ defmodule ExAgent.ToolSearchTest do
       content: %{"tools" => Enum.map([write, issues, read, invoice], &%{"name" => &1.name})}
     }
 
-    state = %{
-      params: %{function_tools: [invoice, search.tool, selected, lookup, read]},
-      agent: %{tools: [read, write, invoice, lookup, search.tool]},
-      messages: [ExAgent.Message.new_request([result])]
+    req = %{
+      tools: [invoice, search.tool, selected, lookup, read],
+      inventory: [read, write, invoice, lookup, search.tool],
+      history: [ExAgent.Message.new_request([result])]
     }
 
-    assert Search.before_model_request(search, state).params.function_tools ==
-             [search.tool, lookup, write, selected, invoice]
+    assert {:ok, %{tools: tools}} = Search.before_model_request(search, req, nil)
+    assert tools == [search.tool, lookup, write, selected, invoice]
   end
 
   test "an unloaded deferred tool cannot be called" do

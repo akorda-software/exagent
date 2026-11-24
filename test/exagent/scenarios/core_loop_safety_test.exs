@@ -57,12 +57,12 @@ defmodule ExAgent.Scenarios.CoreLoopSafetyTest do
                        }}
     end
 
-    test "a capability that raises in before_tool_execute is contained" do
+    test "a capability that raises in before_tool_call is contained" do
       defmodule BoomCap do
         use ExAgent.Capability
 
         @impl true
-        def before_tool_execute(_, _ctx, _call), do: raise("boom in capability")
+        def before_tool_call(_, _call, _ctx), do: raise("boom in capability")
       end
 
       model = %Test{

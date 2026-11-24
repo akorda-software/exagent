@@ -1,0 +1,70 @@
+defmodule ExAgent.ModelRequest do
+  @moduledoc """
+  The model request that capability hooks see and transform.
+
+  `c:ExAgent.Capability.before_model_request/3` receives one for every request
+  the run is about to send and returns it, possibly changed. Four fields are
+  writable:
+
+    * `:messages` — the projection sent to the model. It starts as the
+      canonical history with the capabilities' `instructions/2` inserted after
+      the first request's own instructions. Changing it never changes the
+      history, `new_messages` or a later request.
+    * `:tools` — the function tools offered in this request. It starts as the
+      whole `:inventory`, in order, for every request: a selection never
+      carries over to the next one. A hook may drop and reorder tools, but
+      every tool must be one of the `:inventory` structs; any other value fails
+      the run before IO with
+      `{:capability_failed, module, :before_model_request, {:unknown_tool, name}}`.
+      Only the offered tools are executable for that request.
+    * `:settings` — the `ExAgent.ModelSettings` for this request.
+    * `:model` — the model struct that handles this request.
+
+  The other fields are read-only: `:history` (the canonical history),
+  `:inventory` (every function tool of the agent, resolved by `ExAgent.new/1`),
+  `:output` (`%{mode, tools, object}`), `:step` and `:final_step`. A hook that
+  changes one fails the run with
+  `{:capability_failed, module, hook, {:read_only, field}}`. Budgets, retry
+  counters and other runtime state are not part of the request.
+  """
+
+  alias ExAgent.{Message, Model, ModelSettings, Tool}
+
+  @enforce_keys [:messages, :tools, :settings, :model, :history, :inventory, :output, :step]
+  defstruct [
+    :messages,
+    :tools,
+    :settings,
+    :model,
+    :history,
+    :inventory,
+    :output,
+    :step,
+    final_step: false
+  ]
+
+  @typedoc "Structured output of the request: its mode, output tools and native schema."
+  @type output :: %{
+          mode: :tool | :native,
+          tools: [Tool.t()],
+          object: ExAgent.ModelRequestParameters.output_object() | nil
+        }
+
+  @type t :: %__MODULE__{
+          messages: [Message.t()],
+          tools: [Tool.t()],
+          settings: ModelSettings.t(),
+          model: Model.model(),
+          history: [Message.t()],
+          inventory: [Tool.t()],
+          output: output(),
+          step: pos_integer(),
+          final_step: boolean()
+        }
+
+  @doc false
+  def writable, do: [:messages, :tools, :settings, :model]
+
+  @doc false
+  def read_only, do: [:history, :inventory, :output, :step, :final_step]
+end

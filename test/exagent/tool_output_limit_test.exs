@@ -95,7 +95,7 @@ defmodule ExAgent.ToolOutputLimitTest do
     }
 
     call = %Part.ToolCall{tool_name: "over", tool_call_id: "over"}
-    assert {:ok, ^invalid} = OutputLimit.after_tool_execute(limit, nil, call, {:ok, invalid})
+    assert {:ok, ^invalid} = OutputLimit.after_tool_call(limit, invalid, call, nil)
     refute_received {:truncated, _}
   end
 
@@ -144,7 +144,7 @@ defmodule ExAgent.ToolOutputLimitTest do
 
     for max <- [256, 257] do
       limit = OutputLimit.new(max_bytes: max)
-      assert {:ok, updated} = OutputLimit.after_tool_execute(limit, nil, call, {:ok, part})
+      assert {:ok, updated} = OutputLimit.after_tool_call(limit, part, call, nil)
       if max == 257, do: assert(updated === part), else: assert(is_binary(updated.content))
       assert_received :encoded
       refute_received :encoded
@@ -220,15 +220,12 @@ defmodule ExAgent.ToolOutputLimitTest do
     failed = %Part.ToolReturn{tool_name: "x", tool_call_id: "x", status: :failed, content: big}
 
     assert {:ok, ^failed} =
-             OutputLimit.after_tool_execute(
+             OutputLimit.after_tool_call(
                OutputLimit.new(max_bytes: 300),
-               %{},
                failed,
-               {:ok, failed}
+               %Part.ToolCall{tool_name: "x", tool_call_id: "x"},
+               %{}
              )
-
-    assert {:error, :e} =
-             OutputLimit.after_tool_execute(OutputLimit.new(), %{}, failed, {:error, :e})
   end
 
   test "invalid options are rejected" do
@@ -254,7 +251,7 @@ defmodule ExAgent.ToolOutputLimitTest do
         ] do
       assert %RepeatGuard{tools: ^filter} = RepeatGuard.new(tools: filter)
       limit = OutputLimit.new(tools: filter, max_bytes: 256)
-      assert {:ok, limited} = OutputLimit.after_tool_execute(limit, nil, part, {:ok, part})
+      assert {:ok, limited} = OutputLimit.after_tool_call(limit, part, part, nil)
       assert byte_size(limited.content) == bytes
     end
 
@@ -269,14 +266,15 @@ defmodule ExAgent.ToolOutputLimitTest do
       assert_raise ArgumentError, fn -> RepeatGuard.new(tools: filter) end
 
       assert_raise ArgumentError, fn ->
-        OutputLimit.after_tool_execute(%OutputLimit{tools: filter}, nil, part, {:ok, part})
+        OutputLimit.after_tool_call(%OutputLimit{tools: filter}, part, part, nil)
       end
 
       assert_raise ArgumentError, fn ->
-        RepeatGuard.before_model_request(%RepeatGuard{tools: filter}, %{
-          messages: [],
-          request_messages: nil
-        })
+        RepeatGuard.before_model_request(
+          %RepeatGuard{tools: filter},
+          %{messages: [], history: []},
+          nil
+        )
       end
     end
   end

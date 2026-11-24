@@ -52,15 +52,15 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
   defmodule Observe do
     use ExAgent.Capability
 
-    def before_tool_execute(_, ctx, call) do
+    def before_tool_call(_, call, ctx) do
       send(ctx.deps.owner, {:hook, call})
 
       case ctx.deps[:rewrite] do
-        :args -> %{call | args: %{"value" => "bad"}}
-        :name -> %{call | tool_name: "other"}
-        :id -> %{call | tool_call_id: "other-id"}
-        :valid -> %{call | args: %{"value" => 9}}
-        _ -> call
+        :args -> {:ok, %{call | args: %{"value" => "bad"}}}
+        :name -> {:ok, %{call | tool_name: "other"}}
+        :id -> {:ok, %{call | tool_call_id: "other-id"}}
+        :valid -> {:ok, %{call | args: %{"value" => 9}}}
+        _ -> {:ok, call}
       end
     end
   end
@@ -498,9 +498,16 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
       agent =
         ExAgent.new(model: m, tools: [tool(), tool(@schema, "other")], capabilities: [Observe])
 
-      ExAgent.run(agent, "go", deps: %{owner: self(), rewrite: rewrite})
+      result = ExAgent.run(agent, "go", deps: %{owner: self(), rewrite: rewrite})
       assert_receive {:hook, %Part.ToolCall{args: %{"value" => 7}}}
       refute_receive {:effect, _, _, _}, 0
+
+      if rewrite != :args,
+        do:
+          assert(
+            {:error, %{reason: {:capability_failed, Observe, :before_tool_call, {:read_only, _}}}} =
+              result
+          )
     end
 
     m = model([response([call(wire(%{"value" => 7}))]), final()])

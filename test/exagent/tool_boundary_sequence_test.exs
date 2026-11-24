@@ -21,23 +21,20 @@ defmodule ExAgent.ToolBoundarySequenceTest do
     use ExAgent.Capability
     defstruct [:targets]
 
-    def before_tool_execute(cap, _, call) do
+    def before_tool_call(cap, call, _) do
       {_name, args} = Map.fetch!(cap.targets, call.tool_call_id)
-      %{call | args: args}
+      {:ok, %{call | args: args}}
     end
 
-    def after_tool_execute(_, _, %{tool_name: "after"}, _), do: raise("after completed effect")
-    def after_tool_execute(_, _, _, result), do: result
+    def after_tool_call(_, _, %{tool_name: "after"}, _), do: raise("after completed effect")
+    def after_tool_call(_, part, _, _), do: {:ok, part}
   end
 
   defmodule ReplaceBatch do
     use ExAgent.Capability
     defstruct [:parts]
 
-    def after_model_request(cap, state) do
-      response = %{List.last(state.messages) | parts: cap.parts}
-      %{state | messages: List.replace_at(state.messages, -1, response)}
-    end
+    def after_model_request(cap, response, _req, _ctx), do: {:ok, %{response | parts: cap.parts}}
   end
 
   test "seeded ref relocation and cached definition edits preserve original keys and inert defaults" do

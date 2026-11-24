@@ -85,42 +85,41 @@ defmodule ExAgent.CoreContractTest do
     use ExAgent.Capability
     defstruct [:name, :args, :id]
 
-    def before_tool_execute(cap, _, call),
-      do: %{
-        call
-        | tool_name: cap.name || call.tool_name,
-          args: cap.args || call.args,
-          tool_call_id: cap.id || call.tool_call_id
-      }
+    def before_tool_call(cap, call, _),
+      do:
+        {:ok,
+         %{
+           call
+           | tool_name: cap.name || call.tool_name,
+             args: cap.args || call.args,
+             tool_call_id: cap.id || call.tool_call_id
+         }}
   end
 
   defmodule AfterFailure do
     use ExAgent.Capability
     defstruct sleep: false
-    def after_tool_execute(%{sleep: true}, _, _, _), do: Process.sleep(:infinity)
-    def after_tool_execute(_, _, _, _), do: raise("after effect")
+    def after_tool_call(%{sleep: true}, _, _, _), do: Process.sleep(:infinity)
+    def after_tool_call(_, _, _, _), do: raise("after effect")
   end
 
   defmodule AfterRewrite do
     use ExAgent.Capability
     defstruct [:owner, :mode]
 
-    def after_tool_execute(cap, _ctx, _call, {:ok, part}) do
+    def after_tool_call(cap, part, _call, _ctx) do
       send(cap.owner, {:after_tool_barrier, self(), part})
 
       receive do
         :continue_after_tool -> :ok
       end
 
-      updated = %{
-        part
-        | content: %{"receipt" => 73, "reviewed" => true},
-          status: :failed,
-          usage: %Usage{input_tokens: 999, output_tokens: 888}
-      }
+      updated = %{part | content: %{"receipt" => 73, "reviewed" => true}}
 
       case cap.mode do
         :transform -> {:ok, updated}
+        :forged_status -> {:ok, %{updated | status: :failed}}
+        :forged_usage -> {:ok, %{updated | usage: %Usage{input_tokens: 999, output_tokens: 888}}}
         :changed_id -> {:ok, %{updated | tool_call_id: "forged-id"}}
         :changed_name -> {:ok, %{updated | tool_name: "forged-name"}}
         :invalid_json -> {:ok, %{updated | content: self()}}
@@ -133,16 +132,16 @@ defmodule ExAgent.CoreContractTest do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def after_model_request(cap, state) do
-      send(cap.owner, {:after_model, List.last(state.messages), state.model.index})
-      state
+    def after_model_request(cap, response, req, _ctx) do
+      send(cap.owner, {:after_model, response, req.model.index})
+      {:ok, response}
     end
   end
 
   defmodule FailSecondResponse do
     use ExAgent.Capability
-    def after_model_request(_, %{run_step: 2}), do: raise("second response hook")
-    def after_model_request(_, state), do: state
+    def after_model_request(_, _, %{step: 2}, _), do: raise("second response hook")
+    def after_model_request(_, response, _, _), do: {:ok, response}
   end
 
   test "sync and stream preserve state, usage and successful effect when the next model fails" do
@@ -215,8 +214,9 @@ defmodule ExAgent.CoreContractTest do
     end
 
     assert sync.usage == streamed.usage
+    # The hook sees the request it answers: the model as sent, before its update.
+    assert_receive {:after_model, %Response{}, 0}
     assert_receive {:after_model, %Response{}, 1}
-    assert_receive {:after_model, %Response{}, 2}
   end
 
   test "fatal first batch member cannot erase a later completed effect or contributed usage" do
@@ -365,13 +365,25 @@ defmodule ExAgent.CoreContractTest do
     end
   end
 
-  test "invalid after-tool identity, JSON and throw preserve the confirmed effect without replay" do
-    for invalid <- [:changed_id, :changed_name, :invalid_json, :throw],
+  test "invalid after-tool identity, status, usage, JSON and throw preserve the confirmed effect without replay" do
+    for {invalid, cause} <- [
+          forged_status: {:read_only, :status},
+          forged_usage: {:read_only, :usage},
+          changed_id: {:read_only, :tool_call_id},
+          changed_name: {:read_only, :tool_name},
+          invalid_json: :any,
+          throw: {:throw, :after_tool_failed}
+        ],
         mode <- [:sync, :stream] do
       {task, journal, confirmed} = start_after_rewrite(invalid, mode)
 
-      assert {:error, %RunError{reason: {:tool_hook_failed, "receipt", _}, partial: partial}} =
-               Task.await(task)
+      assert {:error,
+              %RunError{
+                reason: {:capability_failed, AfterRewrite, :after_tool_call, reason},
+                partial: partial
+              }} = Task.await(task)
+
+      if cause != :any, do: assert(reason == cause)
 
       assert partial.status == :failed
       assert partial.output == nil
@@ -471,8 +483,12 @@ defmodule ExAgent.CoreContractTest do
 
     assert [%Part.ToolReturn{status: :validation_error}] = returns(invalid)
 
-    assert {:error, %RunError{reason: :tool_call_identity_changed, partial: partial}} =
-             ExAgent.run(%{base | capabilities: [%Rewrite{id: "changed"}]}, "go")
+    assert {:error,
+            %RunError{
+              reason:
+                {:capability_failed, Rewrite, :before_tool_call, {:read_only, :tool_call_id}},
+              partial: partial
+            }} = ExAgent.run(%{base | capabilities: [%Rewrite{id: "changed"}]}, "go")
 
     assert [%Part.ToolReturn{status: :not_executed, tool_call_id: "fixed"}] = returns(partial)
   end

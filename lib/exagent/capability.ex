@@ -1,169 +1,164 @@
 defmodule ExAgent.Capability do
   @moduledoc """
-  Composable middleware that observes/transforms an agent run at well-defined
-  points. This is ExAgent's "capabilities" spine, modelled the Elixir way: a
-  behaviour whose callbacks default to no-ops via `use ExAgent.Capability`, so
-  a capability overrides only the hooks it cares about.
+  The single extension point of an agent: a package of tools, settings and
+  instructions plus optional hooks around each model request and tool call.
 
   A capability is a module or a configured struct. That value is passed as the
-  first argument to its callbacks, keeping configuration explicit without global
-  state. Hooks compose in list order.
+  first argument to its callbacks, so configuration stays explicit without
+  global state. Every callback is optional: implement only the ones you need.
+  `use ExAgent.Capability` declares the behaviour and refuses, at compile time,
+  a module that still defines a 2.x hook (see "Migrating from 2.x").
 
-  ## Hooks (all optional)
+  ## Package
 
-    * `before_model_request(cap, state)` — return (possibly modified) `state`.
-      Set `state.request_messages` to alter what's sent to the model without
-      touching the canonical history (e.g. keep a sliding window, redact PII).
-      Select `state.model`, `state.settings` and `state.params.function_tools`
-      here. Selected tools are prepared and become this request's executable set;
-      the wider agent inventory does not authorize omitted tools.
-    * `after_model_request(cap, state)` — observe/modify state after the model
-      responded (state already includes the new response + merged usage).
-    * `before_tool_execute(cap, ctx, tool_call)` — observe or transform arguments,
-      revalidated before authority. ID, name, kind and metadata are immutable for
-      every Model; context includes call identity/retry fields. Validate the
-      values you introduce because the model receives a fixed notice if
-      transformed arguments are rejected.
-    * `after_tool_execute(cap, ctx, tool_call, result)` — observe a tool result
-      or return an updated `ToolReturn`. Its `content` is the only field adopted.
-      The runtime retains the tool identity, status, usage and omission marker.
+    * `tools(cap)` — function tools the capability contributes. `ExAgent.new/1`
+      resolves them once into the agent's inventory, after the agent's own
+      `:tools` and in capability order. An identical tool is kept once; another
+      tool with the same name raises `ArgumentError`. Inventory tools are
+      validated, authorized and persisted in continuations like any other tool.
+      Keep it pure and cheap: each run checks that it is still in the inventory.
+    * `settings(cap)` — options of `ExAgent.ModelSettings.new/1`. In increasing
+      precedence: capabilities (in list order), the agent's `:model_settings`,
+      the run's `:model_settings` and a `before_model_request/3` hook.
+    * `instructions(cap, ctx)` — `nil`, a string or a list of strings, evaluated
+      once per run attempt, before its first model request. They enter the
+      request projection as `ExAgent.Message.Part.System` parts after the
+      instructions of its first request, never the history or `new_messages`,
+      so they are fresh in every run (and every `ExAgent.Server` turn).
 
-  Model after-hooks transform the effective response before tool admission;
-  their output still passes validation, limits and ancestor authority.
-  Before-tool exceptions and throws report `:not_executed` with a fixed notice
-  in history. In a standalone agent run, the bounded cause remains in
-  `ExAgent.RunError` for the host.
-  After-tool failures retain confirmed effects. Hooks are trusted host code.
-  Run identity, scope handles, prepared validators and accounting fields are
-  internal and must not be replaced.
+  ## Hooks
 
-  In Model hooks, `tool_retries`, `output_retries_used`, `run_step`, `tool_calls`,
-  `max_steps` and `agent.output_retries` are observable, runtime-owned values.
-  Writes to these six fields are ignored: each callback's result restores the
-  confirmed values before the next capability and before admission/persistence/IO.
-  Configure limits before starting the run; callbacks cannot replenish budgets.
-  Other valid agent/model/settings/tool selections and response/projection
-  transformations remain supported, including selected tools' `max_retries`.
-  A selected tool with an invalid `timeout`, `concurrency` or `max_retries`
-  fails the run before the model request with `{:invalid_tool_control, name, field}`.
-  This applies to actual runs, not generic maps passed to <code>ExAgent.Capabilities</code>.
-  It is a behavioral change for the pending major; invalid callback results are
-  not repaired into valid runs, and historical persisted counters are not migrated.
+  `before_*` hooks run in list order; `after_*` and `on_*_error` hooks run in
+  reverse order, so the first capability wraps the others.
+
+    * `before_model_request(cap, request, ctx)` — receives an
+      `ExAgent.ModelRequest` and returns `{:ok, request}` or `{:error, reason}`.
+      Only `:messages`, `:tools`, `:settings` and `:model` are writable. Each
+      request starts from the whole inventory and the run's settings.
+    * `after_model_request(cap, response, request, ctx)` — returns
+      `{:ok, response}` or `{:error, reason}`. Only `:parts` may change; the
+      reported usage, finish reason and other fields are read-only.
+    * `on_model_request_error(cap, reason, request, ctx)` — observes a
+      `{:model_request_failed, %ExAgent.RequestError{}}` failure and returns
+      `{:error, reason}` with the reason it received. Guard reasons (deadline,
+      limits, accounting, retention, cancellation) never reach it.
+    * `before_tool_call(cap, call, ctx)` — runs in the tool's task and returns
+      `{:ok, call}` or `{:error, reason}`. Only `:args` may change; the runtime
+      validates the effective arguments against the schema and authorizes the
+      effective call after every hook.
+    * `after_tool_call(cap, tool_return, call, ctx)` — runs after the outcome is
+      confirmed and returns `{:ok, tool_return}` or `{:error, reason}`. Only the
+      `:content` of a `:succeeded`, `:tool_error` or `:validation_error` return
+      may change; it is validated again as JSON.
+
+  `ctx` is the `ExAgent.RunContext` of the run (of the call, in tool hooks).
+
+  ## Policy outside the chain
+
+  Hooks cannot widen authority. The runtime always applies, on the hooks'
+  output: immutable call identity and schema validation of effective
+  arguments; `ExAgent.Permissions`, ancestor policies and approvals after all
+  `before_tool_call` hooks; limits, deadline, concurrency and retention at
+  admission and before dispatch; and `request.tools ⊆ request.inventory`.
+  The history is append-only and the projection is validated as before.
+
+  ## Errors
+
+  `{:error, reason}`, an exception, a throw, an exit or an invalid return value
+  fails the run with `{:capability_failed, module, hook, reason}`, where
+  `reason` is the returned reason, the exception, `{kind, value}`,
+  `:invalid_return`, `{:read_only, field}`, `{:invalid_field, field}` or
+  `{:unknown_tool, name}`. A failure always closes its stage: before the model,
+  without IO; before a tool, with the call `:not_executed` and the run failing
+  after the batch; after a tool, keeping the confirmed effect. Stream
+  cancellation passes through every hook.
 
   ## Example
 
-      defmodule MyApp.RedactPII do
+      defmodule MyApp.Guard do
         use ExAgent.Capability
 
         @impl true
-        def before_model_request(_cap, state) do
-          redacted = redact(state.messages)
-          %{state | request_messages: redacted}
-        end
+        def before_model_request(_cap, req, _ctx),
+          do: {:ok, %{req | messages: redact(req.messages)}}
+
+        @impl true
+        def before_tool_call(_cap, call, _ctx), do: {:ok, call}
       end
 
-      ExAgent.new(model: "test", capabilities: [MyApp.RedactPII])
+      ExAgent.new(model: model, capabilities: [ExAgent.Tool.Search.new(deferred: tools), MyApp.Guard])
+
+  ## Migrating from 2.x
+
+  Rename `before_tool_execute/3` to `before_tool_call/3` and
+  `after_tool_execute/4` to `after_tool_call/4`, read the request from
+  `ExAgent.ModelRequest` instead of the run state, return `{:ok, value}`, and
+  move tools injected by a hook into `tools/1`. After-hooks now run in reverse
+  order. `use ExAgent.Capability` raises `CompileError` for a module that
+  defines a 2.x hook, and `ExAgent.new/1` raises `ArgumentError` for one that
+  exports it, so a 2.x hook never stays silently inert.
   """
 
-  @type state :: map()
+  alias ExAgent.{ModelRequest, RunContext, Tool}
+  alias ExAgent.Message.{Part, Response}
 
-  @callback before_model_request(cap :: module(), state()) :: state()
-  @callback after_model_request(cap :: module(), state()) :: state()
-  @callback before_tool_execute(cap :: module(), map(), struct()) :: struct()
-  @callback after_tool_execute(cap :: module(), map(), struct(), term()) :: term()
+  @type t :: module() | struct()
 
-  @optional_callbacks [
+  @callback tools(cap :: t()) :: [Tool.t()]
+  @callback settings(cap :: t()) :: keyword()
+  @callback instructions(cap :: t(), RunContext.t()) :: nil | String.t() | [String.t()]
+  @callback before_model_request(cap :: t(), ModelRequest.t(), RunContext.t()) ::
+              {:ok, ModelRequest.t()} | {:error, term()}
+  @callback after_model_request(cap :: t(), Response.t(), ModelRequest.t(), RunContext.t()) ::
+              {:ok, Response.t()} | {:error, term()}
+  @callback on_model_request_error(cap :: t(), term(), ModelRequest.t(), RunContext.t()) ::
+              {:error, term()}
+  @callback before_tool_call(cap :: t(), Part.ToolCall.t(), RunContext.t()) ::
+              {:ok, Part.ToolCall.t()} | {:error, term()}
+  @callback after_tool_call(cap :: t(), Part.ToolReturn.t(), Part.ToolCall.t(), RunContext.t()) ::
+              {:ok, Part.ToolReturn.t()} | {:error, term()}
+
+  @optional_callbacks tools: 1,
+                      settings: 1,
+                      instructions: 2,
+                      before_model_request: 3,
+                      after_model_request: 4,
+                      on_model_request_error: 4,
+                      before_tool_call: 3,
+                      after_tool_call: 4
+
+  @legacy [
     before_model_request: 2,
     after_model_request: 2,
     before_tool_execute: 3,
     after_tool_execute: 4
   ]
 
+  @doc false
+  # 2.x hooks: their names or arities changed, so they would never run.
+  def legacy_hooks, do: @legacy
+
   defmacro __using__(_opts) do
     quote do
       @behaviour ExAgent.Capability
-
-      def before_model_request(_cap, state), do: state
-      def after_model_request(_cap, state), do: state
-      def before_tool_execute(_cap, ctx, tool_call), do: tool_call
-      def after_tool_execute(_cap, ctx, tool_call, result), do: result
-
-      defoverridable before_model_request: 2,
-                     after_model_request: 2,
-                     before_tool_execute: 3,
-                     after_tool_execute: 4
-    end
-  end
-end
-
-defmodule ExAgent.Capabilities do
-  @moduledoc false
-  # Reduces a list of capability modules over the run state / call / result,
-  # calling each implemented hook. Capabilities compose in list order.
-
-  @spec before_model_request([module()], map()) :: map()
-  def before_model_request(caps, state) do
-    Enum.reduce(caps, state, fn cap, acc ->
-      call_if(cap, :before_model_request, [cap, acc], acc)
-      |> runtime_counters(state)
-    end)
-  end
-
-  @spec after_model_request([module()], map()) :: map()
-  def after_model_request(caps, state) do
-    Enum.reduce(caps, state, fn cap, acc ->
-      call_if(cap, :after_model_request, [cap, acc], acc)
-      |> runtime_counters(state)
-    end)
-  end
-
-  # Restore only existing fields: malformed callback results must not acquire
-  # defaults or be rebuilt as valid runs. Generic map pipelines remain generic.
-  defp runtime_counters(transformed, %ExAgent.Run{} = confirmed) do
-    %{
-      transformed
-      | tool_retries: confirmed.tool_retries,
-        output_retries_used: confirmed.output_retries_used,
-        run_step: confirmed.run_step,
-        tool_calls: confirmed.tool_calls,
-        max_steps: confirmed.max_steps,
-        agent: %{transformed.agent | output_retries: confirmed.agent.output_retries}
-    }
-  end
-
-  defp runtime_counters(transformed, _confirmed), do: transformed
-
-  @spec before_tool_execute([module()], map(), struct()) :: struct()
-  def before_tool_execute(caps, ctx, tool_call) do
-    Enum.reduce(caps, tool_call, fn cap, acc ->
-      call_if(cap, :before_tool_execute, [cap, ctx, acc], acc)
-    end)
-  end
-
-  @spec after_tool_execute([module()], map(), struct(), term()) :: term()
-  def after_tool_execute(caps, ctx, tool_call, result) do
-    Enum.reduce(caps, result, fn cap, acc ->
-      call_if(cap, :after_tool_execute, [cap, ctx, tool_call, acc], acc)
-    end)
-  end
-
-  defp call_if(cap, fun, args, default) do
-    mod = impl(cap)
-
-    # `function_exported?/3` returns false if the module isn't loaded in the
-    # current process (e.g. a Task spawned by Task.Supervisor that has the code
-    # path but hasn't touched the module yet). Host-app capabilities defined in
-    # their own modules routinely hit this in async tool/run paths — so force
-    # a load before the check. Cheap when the module is already loaded.
-    Code.ensure_loaded(mod)
-
-    if function_exported?(mod, fun, length(args)) do
-      apply(mod, fun, args)
-    else
-      default
+      @before_compile ExAgent.Capability
     end
   end
 
-  defp impl(mod) when is_atom(mod), do: mod
-  defp impl(%{__struct__: mod}), do: mod
+  defmacro __before_compile__(env) do
+    case Enum.filter(@legacy, &Module.defines?(env.module, &1)) do
+      [] ->
+        :ok
+
+      legacy ->
+        hooks = Enum.map_join(legacy, ", ", fn {name, arity} -> "#{name}/#{arity}" end)
+
+        raise CompileError,
+          file: env.file,
+          line: env.line,
+          description:
+            "#{inspect(env.module)} defines 2.x capability hooks (#{hooks}); " <>
+              "see \"Migrating from 2.x\" in ExAgent.Capability"
+    end
+  end
 end

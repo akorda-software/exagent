@@ -45,14 +45,9 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def after_model_request(hook, state) do
+    def after_model_request(hook, response, _req, _ctx) do
       send(hook.owner, :after_model)
-
-      %{
-        state
-        | messages:
-            List.update_at(state.messages, -1, &%{&1 | parts: [%Part.Text{content: "effective"}]})
-      }
+      {:ok, %{response | parts: [%Part.Text{content: "effective"}]}}
     end
   end
 

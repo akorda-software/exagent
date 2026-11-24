@@ -117,10 +117,13 @@ defmodule ExAgent.ConfigurationBoundaryTest do
           {fn -> Skill.new(name: "s") end, "missing required Skill options: [:description]"},
           {fn -> Tool.Search.new(max_results: 3) end,
            "missing required Tool.Search options: [:deferred]"},
-          {fn -> Compaction.Summary.capability(keep_recent: 2) end,
+          {fn -> Compaction.capability(Compaction.Summary, keep_recent: 2) end,
            "missing required Compaction.Summary options: [:summarize]"},
           {fn ->
-             Compaction.Summary.capability(summarize: fn _, _ -> "s" end, keep_recent: -1)
+             Compaction.capability(Compaction.Summary,
+               summarize: fn _, _ -> "s" end,
+               keep_recent: -1
+             )
            end, "invalid Compaction.Summary option :keep_recent"},
           {fn -> Permissions.new!(default: :approve, rules: [{@secret, :allow}]) end,
            "invalid Permissions option :default"},

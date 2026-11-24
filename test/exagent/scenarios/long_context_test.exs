@@ -25,9 +25,9 @@ defmodule ExAgent.Scenarios.LongContextTest do
     use ExAgent.Capability
     defstruct [:parent]
 
-    def before_model_request(%{parent: parent}, state) do
-      send(parent, {:projection, state.request_messages || state.messages})
-      state
+    def before_model_request(%{parent: parent}, req, _ctx) do
+      send(parent, {:projection, req.messages})
+      {:ok, req}
     end
   end
 
@@ -188,7 +188,7 @@ defmodule ExAgent.Scenarios.LongContextTest do
         @behaviour ExAgent.Compaction
 
         @impl true
-        def compact(messages, opts) do
+        def compact(messages, opts, _ctx) do
           send(opts[:parent], {:compact_called, messages})
           {:ok, Enum.take(messages, -2)}
         end

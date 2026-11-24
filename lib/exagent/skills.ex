@@ -9,7 +9,9 @@ defmodule ExAgent.Skills do
       skills = ExAgent.Skills.from_dir!(Application.app_dir(:my_app, "priv/skills"))
       agent = ExAgent.new(model: model, instructions: "You are...", skills: skills)
 
-  `ExAgent.new/1` with `:skills` adds:
+  `ExAgent.new/1` with `:skills` adds an `ExAgent.Skills.Gate` before the
+  agent's capabilities and `ExAgent.Skills.Restore` after them. The gate
+  contributes, through its `c:ExAgent.Capability.tools/1`:
 
     * a `load_skill` tool whose description lists the catalog. Its result (the
       skill instructions, plus its file list and newly available tools) becomes
@@ -17,11 +19,10 @@ defmodule ExAgent.Skills do
       across steps, `ExAgent.Server` turns, snapshots and continuations;
     * a `read_skill_file` tool, when a skill has a directory, to read files
       such as `references/forms.md` relative to that directory, never outside it;
-    * every skill's `:tools` and, when there are any, an `ExAgent.Skills.Gate`
-      before the agent's capabilities that offers them only once their skill has
-      been loaded;
-    * `ExAgent.Skills.Restore` after the agent's capabilities, which restores
-      loaded skills that a compaction capability removed from the request.
+    * every skill's `:tools`, offered only once their skill has been loaded.
+
+  `ExAgent.Skills.Restore` restores loaded skills that a compaction capability
+  removed from the request.
 
   A skill that cannot be loaded (too large or unreadable) and a file that
   `read_skill_file` cannot read return a `:tool_error` result: the model sees
@@ -66,10 +67,11 @@ defmodule ExAgent.Skills do
 
   ## Composing by hand
 
-  `tools/2` and `capabilities/1` return the pieces `ExAgent.new/1` adds, for
-  example to place a capability that measures the final request after
-  `:restore`. Keep `:gate` before capabilities that restrict `function_tools`
-  (so they keep the final say) and `:restore` after any compaction capability.
+  `capabilities/2` returns the pieces `ExAgent.new/1` adds, for example to
+  place a capability that measures the final request after `:restore`. Keep
+  `:gate` before capabilities that restrict the offered tools (so they keep the
+  final say) and `:restore` after any compaction capability. `tools/2` returns
+  the tools the gate contributes.
 
   Skills only add instructions and tools; they do not grant permissions or
   execute skill scripts.
@@ -212,19 +214,25 @@ defmodule ExAgent.Skills do
   @doc """
   Build the capabilities added for `skills`:
 
-    * `:gate` — an `ExAgent.Skills.Gate`, or `nil` when no skill has tools.
-      Place it before capabilities that restrict `function_tools`.
+    * `:gate` — an `ExAgent.Skills.Gate` that contributes `tools(skills, opts)`
+      and gates the skills' own tools. Place it before capabilities that
+      restrict the offered tools.
     * `:restore` — `ExAgent.Skills.Restore`. Place it after compaction.
+
+  `opts` are those of `tools/2`.
   """
-  @spec capabilities([Skill.t()]) :: %{gate: ExAgent.Skills.Gate.t() | nil, restore: module()}
-  def capabilities(skills) when is_list(skills) do
+  @spec capabilities([Skill.t()], keyword()) :: %{
+          gate: ExAgent.Skills.Gate.t(),
+          restore: module()
+        }
+  def capabilities(skills, opts \\ []) when is_list(skills) do
     gates =
       for skill <- skills, tool <- skill.tools, reduce: %{} do
         acc -> Map.update(acc, tool.name, [skill.name], &Enum.uniq(&1 ++ [skill.name]))
       end
 
     %{
-      gate: if(gates != %{}, do: %ExAgent.Skills.Gate{gates: gates}),
+      gate: %ExAgent.Skills.Gate{gates: gates, tools: tools(skills, opts)},
       restore: ExAgent.Skills.Restore
     }
   end
@@ -258,10 +266,7 @@ defmodule ExAgent.Skills do
              nil <- Enum.find(tools, &clash?(&1, added)),
              caps when is_list(caps) <- Keyword.get(opts, :capabilities, []) do
           %{gate: gate, restore: restore} = capabilities(skills)
-
-          opts
-          |> Keyword.put(:tools, tools ++ Enum.reject(added, &(&1 in tools)))
-          |> Keyword.put(:capabilities, List.wrap(gate) ++ caps ++ [restore])
+          Keyword.put(opts, :capabilities, [gate | caps] ++ [restore])
         else
           {:error, reason} ->
             raise ArgumentError, "invalid skills: #{inspect(reason)}"

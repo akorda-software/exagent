@@ -4,12 +4,12 @@ defmodule ExAgent.Run.ModelRequest do
   # after-model hooks and request failure accounting.
 
   alias ExAgent.Model
-  alias ExAgent.Message.{Part, Request, Response, Usage}
+  alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Loop, ModelStream, Result}
+  alias ExAgent.Run.{Capabilities, Loop, ModelStream, Result}
 
   # Terminal responses that are not a usable answer. The run ends with
   # {:incomplete_response, finish} before after-model hooks, history or tools.
@@ -271,9 +271,17 @@ defmodule ExAgent.Run.ModelRequest do
       case accounting do
         :ok ->
           Run.protect(state, fn ->
-            transformed = ExAgent.Capabilities.after_model_request(state.capabilities, state)
+            effective =
+              with {:ok, transformed} <-
+                     Capabilities.after_model_request(
+                       state.capabilities,
+                       response,
+                       state.model_request || Loop.sent_request(state),
+                       Run.build_context(state)
+                     ),
+                   do: effective_response(transformed, response, state)
 
-            case effective_response(transformed, response, state) do
+            case effective do
               {:ok, effective, transformed} ->
                 Run.protect(transformed, fn ->
                   case ExecutionScope.check(transformed.execution_scope) do
@@ -330,59 +338,37 @@ defmodule ExAgent.Run.ModelRequest do
     end
   end
 
-  defp effective_response(%Run{messages: messages} = transformed, original, confirmed)
-       when is_list(messages) do
-    with true <-
-           Enum.all?(messages, fn
-             %Request{parts: parts} when is_list(parts) -> true
-             %Response{parts: parts} when is_list(parts) -> true
-             _ -> false
-           end),
-         %Response{parts: parts} = response when is_list(parts) <- List.last(messages),
-         true <- response == original or Enum.all?(parts, &valid_response_part?/1),
-         {:ok, response} <- identify_calls(response) do
-      # The hook controls content, not the provider's already reported bill or
-      # finish reason. Neither is recomputed from transformed text/tools.
-      response = %{response | usage: original.usage, finish_reason: original.finish_reason}
+  # The hooks control the parts, never the provider's reported bill, finish
+  # reason or identity; the effective response is bounded again.
+  defp effective_response(original, original, confirmed), do: {:ok, original, confirmed}
 
-      transformed = %{
-        transformed
-        | messages: List.replace_at(messages, -1, response),
-          usage: confirmed.usage,
-          usage_status: confirmed.usage_status,
-          scope_snapshot: confirmed.scope_snapshot
-      }
-
-      with {:ok, transformed} <- Loop.retained_transform(transformed, confirmed, true),
-           :ok <- Retention.check(response, confirmed.max_payload_bytes, :response),
-           {:ok, slot} <-
-             response_slots(
-               confirmed,
-               Enum.drop(transformed.messages, -1),
-               response,
-               confirmed.run_id,
-               confirmed.max_history_bytes,
-               confirmed.max_payload_bytes
-             ) do
-        {:ok, response, Result.progress(%{transformed | tool_return_bytes: slot})}
-      end
+  defp effective_response(%Response{} = response, original, confirmed) do
+    with {:ok, response} <- identify_calls(response),
+         response = %{response | usage: original.usage, finish_reason: original.finish_reason},
+         messages = List.replace_at(confirmed.messages, -1, response),
+         :ok <- Retention.check(messages, confirmed.max_history_bytes, :hook),
+         :ok <- Retention.check(response, confirmed.max_payload_bytes, :response),
+         {:ok, slot} <-
+           response_slots(
+             confirmed,
+             Enum.drop(messages, -1),
+             response,
+             confirmed.run_id,
+             confirmed.max_history_bytes,
+             confirmed.max_payload_bytes
+           ) do
+      {:ok, response, Result.progress(%{confirmed | messages: messages, tool_return_bytes: slot})}
     else
+      {:error, {:retention_limit_exceeded, _}} = error -> error
       _ -> {:error, :invalid_model_response_transform}
     end
   end
-
-  defp effective_response(_, _, _), do: {:error, :invalid_model_response_transform}
 
   defp response_slots(state, messages, response, run_id, history_limit, payload_limit) do
     if state.continuation_version in [10, 11],
       do: Retention.durable_slots(messages, response, run_id, history_limit, payload_limit),
       else: Retention.slots(messages, response, run_id, history_limit, payload_limit)
   end
-
-  defp valid_response_part?(%Part.Text{content: text}), do: is_binary(text)
-  defp valid_response_part?(%Part.Thinking{content: text}), do: is_binary(text)
-  defp valid_response_part?(%Part.ToolCall{tool_name: name}), do: is_binary(name)
-  defp valid_response_part?(_), do: false
 
   def request_failed(state, %ExAgent.RequestError{} = reason) do
     model = if is_struct(reason.model), do: reason.model, else: state.model
@@ -427,7 +413,15 @@ defmodule ExAgent.Run.ModelRequest do
         Run.fail(state, :deadline_exceeded)
 
       true ->
-        Run.fail(state, {:model_request_failed, reason})
+        reason =
+          Capabilities.on_model_request_error(
+            state.capabilities,
+            {:model_request_failed, reason},
+            state.model_request || Loop.sent_request(state),
+            Run.build_context(state)
+          )
+
+        Run.fail(state, reason)
     end
   end
 

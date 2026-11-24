@@ -9,7 +9,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
   defmodule FatalAfter do
     use ExAgent.Capability
     defstruct []
-    def after_tool_execute(_, _, _, _), do: raise("confirmed A wrapper failure")
+    def after_tool_call(_, _, _, _), do: raise("confirmed A wrapper failure")
   end
 
   defmodule Journal do

@@ -257,7 +257,7 @@ or runs the configuration.
 | `Tool.OutputLimit`, `Tool.RepeatGuard`, `Models.Fallback` and `ModelSettings` accepted maps, streams or unknown fields | Keyword lists with known keys; `ModelSettings.new/1` still accepts a map or a settings struct. |
 | `Eval.run/3` warned about repeated evaluator names and pooled their scores | `ArgumentError`; give each evaluator a distinct `:name`. |
 | `Models.ReqLLM.new/1` accepted any value until the first request | Types and enumerations are checked in `new/1`, offline. |
-| `%Compaction.Capability{compactor: Compaction.Summary, opts: opts}` | `Compaction.Summary.capability(opts)`; the struct form still works but is not validated. |
+| `%Compaction.Capability{compactor: Compaction.Summary, opts: opts}` | `Compaction.capability(Compaction.Summary, opts)`; the struct is private. |
 | `MCP.Client.start_link/1` returned `{:invalid_option, key}` for a missing `:command` or a repeated key; stdio accepted `:protocol_version` | `ArgumentError`, also for another transport's key. Stdio always uses `2024-11-05`. |
 
 Messages changed to one format, for example
@@ -267,6 +267,44 @@ message. `RunError` now reports only facts known while running; the
 [catalogue](models-and-limits.md#configuration-errors-and-run-failures) lists
 its reasons. A host that turned the replaced `RunError` reasons into a user
 message should validate its configuration at startup instead.
+
+### Capability v2: phase hooks and a package
+
+Capabilities keep the `:capabilities` option but have a new shape. Every
+callback is optional, hooks receive an `ExAgent.ModelRequest` or the part
+they act on instead of the run state, and they return `{:ok, value}` or
+`{:error, reason}`. `use ExAgent.Capability` raises `CompileError` for a
+module that still defines a 2.x hook, and `ExAgent.new/1` raises
+`ArgumentError` for one that exports it, so no 2.x hook stays silently inert.
+
+| 2.x | 3.0 |
+|---|---|
+| `before_model_request(cap, state)` returning the state | `before_model_request(cap, req, ctx)` returning `{:ok, req}`; write `req.messages`, `req.tools`, `req.settings` or `req.model`. |
+| `state.request_messages \|\| state.messages` | `req.messages` (the projection); the canonical history is `req.history`. |
+| `state.params.function_tools`, `state.agent.tools` | `req.tools` (offered) and `req.inventory` (every tool of the agent). |
+| `state.run_step`, `state.params.final_step`, `state.deps`, `state.execution_scope` | `req.step`, `req.final_step`, `ctx.deps`, `ctx.execution_scope`. Counters and budgets are no longer visible. |
+| `after_model_request(cap, state)` editing the last message | `after_model_request(cap, response, req, ctx)` returning `{:ok, response}`; only `parts` may change. |
+| `before_tool_execute(cap, ctx, call)` returning the call | `before_tool_call(cap, call, ctx)` returning `{:ok, call}`; only `args` may change. |
+| `after_tool_execute(cap, ctx, call, {:ok, part} \| {:error, e})` | `after_tool_call(cap, part, call, ctx)` returning `{:ok, part}`; only `content` may change, and the hook sees only confirmed returns. |
+| After-hooks ran in list order | They run in reverse order. List `Tool.OutputLimit` **before** capabilities whose `after_tool_call/4` needs the full result. |
+| A hook added a tool to `params.function_tools` | Return it from the capability's `tools/1`; a hook may offer only inventory tools, otherwise `{:capability_failed, mod, :before_model_request, {:unknown_tool, name}}`. |
+| `tools: Search.tools(search)` plus `capabilities: [search]` | `capabilities: [search]` only; the search tools join `agent.tools`. |
+| `Skills.tools(skills, opts)` plus `Skills.capabilities(skills)` | `Skills.capabilities(skills, opts)`; the gate carries the skill tools. |
+| `{:tool_hook_failed, name, reason}`, `:tool_call_identity_changed` | `{:capability_failed, module, hook, reason}`; changing a read-only field gives the reason `{:read_only, field}`. |
+| A hook changed usage, finish reason, call identity or a return's status, and the runtime silently kept the original | `{:capability_failed, module, hook, {:read_only, field}}`. |
+| `compact(messages, opts)` and `Summary.compact/2` | `compact(messages, opts, ctx)` with `ctx = %{deadline, params, run_id, step}`; optional `validate(opts)`. |
+| `Compaction.Summary.capability(opts)`, `%Compaction.Capability{}` | `Compaction.capability(Compaction.Summary, opts)`; unknown options raise `ArgumentError`. |
+
+Two tools with the same name but different definitions across `:tools` and
+the capabilities' `tools/1` raise `ArgumentError` in `ExAgent.new/1`; an
+identical tool is kept once. A capability that provided instructions through a
+hook can return them from `instructions/2`, evaluated once per run attempt and
+placed in the request projection, never in the history. A failing compactor is
+reported by `[:exagent, :compaction, :stop]` with `status: :error`.
+
+Persisted records do not change: tool fingerprints use the same
+`definition/1`, so a 2.x record whose tools came from `Search.tools/1` restores
+unchanged, and the persisted tool evidence code stays `"tool_hook_failed"`.
 
 ### One vocabulary for results and errors
 

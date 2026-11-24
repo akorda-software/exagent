@@ -1,0 +1,402 @@
+defmodule ExAgent.Run.Capabilities do
+  @moduledoc false
+  # Capability v2 runtime: the definition-time package (inventory, settings,
+  # 2.x guard) and the phase chains. `before_*` hooks run in list order,
+  # `after_*` and `on_*_error` in reverse order. Every failure becomes
+  # {:capability_failed, module, hook, reason}; the policy outside the chain
+  # (identity, schema, authority, limits, retention) stays with the caller.
+
+  alias ExAgent.{ModelRequest, ModelSettings, Options, Tool}
+  alias ExAgent.Message.{Part, Request, Response}
+
+  @definition "ExAgent.new"
+  @content_statuses [:succeeded, :tool_error, :validation_error]
+  @call_identity [:tool_call_id, :tool_name, :kind, :metadata]
+
+  # -------------------------------------------------------------------------
+  # Definition
+  # -------------------------------------------------------------------------
+
+  @doc false
+  # The agent's own tools followed by each capability's tools/1, in order. An
+  # identical tool (ignoring a prepared validator, derived from its schema) is
+  # kept once; another struct with the same name raises.
+  def inventory!(own, caps) when is_list(own) and is_list(caps) do
+    (own ++ Enum.flat_map(caps, &capability_tools!/1))
+    |> Enum.reduce({[], %{}}, fn
+      %Tool{name: name} = tool, {acc, seen} ->
+        case seen do
+          %{^name => kept} ->
+            unless same_tool?(kept, tool), do: duplicate!()
+            {acc, seen}
+
+          _ ->
+            {[tool | acc], Map.put(seen, name, tool)}
+        end
+
+      other, {acc, seen} ->
+        {[other | acc], seen}
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  def inventory!(own, _caps), do: own
+
+  @doc false
+  # Run boundary: a map update can bypass new/1, so the inventory must still
+  # hold every capability tool. Duplicate names there stay the run's
+  # {:duplicate_tool_name, name} error, as for rehydrated tools.
+  def check_inventory!(tools, caps) do
+    by_name = Map.new(tools, &{&1.name, &1})
+
+    for cap <- caps, tool <- capability_tools!(cap) do
+      unless Map.has_key?(by_name, tool.name) and same_tool?(by_name[tool.name], tool) do
+        Options.invalid!(
+          @definition,
+          :capabilities,
+          "capability tools resolved in the agent inventory; build the agent with ExAgent.new/1"
+        )
+      end
+    end
+
+    :ok
+  end
+
+  defp duplicate!,
+    do:
+      Options.invalid!(
+        @definition,
+        :tools,
+        "unique tool names across :tools and capability tools/1 (an identical tool is kept once)"
+      )
+
+  defp same_tool?(%Tool{} = a, %Tool{} = b),
+    do: %{a | prepared_validator: nil} == %{b | prepared_validator: nil}
+
+  defp capability_tools!(cap) do
+    case definition_call(cap, :tools, [cap]) do
+      :skip ->
+        []
+
+      {:ok, tools} when is_list(tools) ->
+        if Enum.all?(tools, &match?(%Tool{kind: :function}, &1)),
+          do: tools,
+          else: invalid_package!(:tools)
+
+      _ ->
+        invalid_package!(:tools)
+    end
+  end
+
+  @doc false
+  # Capability settings in list order, lowest precedence first.
+  def settings!(caps) when is_list(caps) do
+    Enum.reduce(caps, %ModelSettings{}, fn cap, acc ->
+      case definition_call(cap, :settings, [cap]) do
+        :skip ->
+          acc
+
+        {:ok, settings} when is_list(settings) ->
+          ModelSettings.merge(acc, ModelSettings.new(settings))
+
+        _ ->
+          invalid_package!(:settings)
+      end
+    end)
+  end
+
+  def settings!(_caps), do: %ModelSettings{}
+
+  @doc false
+  # A 2.x hook would never run under the v2 names; refuse it loudly.
+  def check_legacy!(caps) do
+    for cap <- caps,
+        mod = impl(cap),
+        Code.ensure_loaded?(mod),
+        {name, arity} <- ExAgent.Capability.legacy_hooks(),
+        function_exported?(mod, name, arity) do
+      Options.invalid!(
+        @definition,
+        :capabilities,
+        "capabilities without 2.x hooks (#{name}/#{arity}); see ExAgent.Capability"
+      )
+    end
+
+    :ok
+  end
+
+  defp invalid_package!(callback),
+    do:
+      Options.invalid!(
+        @definition,
+        :capabilities,
+        "capabilities whose #{callback}/1 returns a valid #{callback} list"
+      )
+
+  defp definition_call(cap, fun, args) do
+    mod = impl(cap)
+    Code.ensure_loaded(mod)
+
+    if function_exported?(mod, fun, length(args)),
+      do: {:ok, apply(mod, fun, args)},
+      else: :skip
+  end
+
+  # -------------------------------------------------------------------------
+  # Run attempt
+  # -------------------------------------------------------------------------
+
+  @doc false
+  # instructions/2 of every capability, once per attempt, as System parts.
+  def instructions(caps, ctx) do
+    Enum.reduce_while(caps, {:ok, []}, fn cap, {:ok, acc} ->
+      case invoke(cap, :instructions, [cap, ctx]) do
+        :skip ->
+          {:cont, {:ok, acc}}
+
+        {:ok, value} ->
+          case system_parts(value) do
+            {:ok, parts} -> {:cont, {:ok, acc ++ parts}}
+            :error -> {:halt, failed(cap, :instructions, :invalid_return)}
+          end
+
+        {:raised, reason} ->
+          {:halt, failed(cap, :instructions, reason)}
+      end
+    end)
+  end
+
+  defp system_parts(nil), do: {:ok, []}
+  defp system_parts(text) when is_binary(text), do: system_parts([text])
+
+  defp system_parts(list) when is_list(list) do
+    if Enum.all?(list, &(is_binary(&1) and String.valid?(&1))),
+      do: {:ok, for(text <- list, text != "", do: %Part.System{content: text})},
+      else: :error
+  end
+
+  defp system_parts(_value), do: :error
+
+  @doc false
+  # The projection a request starts from: the history with the capability
+  # instructions after the leading System parts of its first request.
+  def project(history, []), do: history
+
+  def project(history, parts) do
+    case Enum.split_while(history, &(not match?(%Request{}, &1))) do
+      {before, [%Request{parts: request_parts} = first | rest]} ->
+        {system, others} = Enum.split_while(request_parts, &match?(%Part.System{}, &1))
+        before ++ [%{first | parts: system ++ parts ++ others} | rest]
+
+      _ ->
+        history
+    end
+  end
+
+  # -------------------------------------------------------------------------
+  # Model request
+  # -------------------------------------------------------------------------
+
+  @doc false
+  def before_model_request(caps, %ModelRequest{} = request, ctx) do
+    inventory = Map.new(request.inventory, &{&1.name, &1})
+
+    Enum.reduce_while(caps, {:ok, request}, fn cap, {:ok, current} ->
+      case invoke(cap, :before_model_request, [cap, current, ctx]) do
+        :skip ->
+          {:cont, {:ok, current}}
+
+        {:ok, {:ok, %ModelRequest{} = next}} ->
+          # Only the writable fields carry over to the next hook.
+          case check_request(next, current, inventory) do
+            :ok -> {:cont, {:ok, Map.merge(current, Map.take(next, ModelRequest.writable()))}}
+            {:error, reason} -> {:halt, failed(cap, :before_model_request, reason)}
+          end
+
+        other ->
+          {:halt, failed(cap, :before_model_request, failure(other))}
+      end
+    end)
+  end
+
+  defp check_request(next, current, inventory) do
+    with :ok <- read_only(next, current, ModelRequest.read_only()) do
+      cond do
+        not (is_list(next.messages) and Enum.all?(next.messages, &message?/1)) ->
+          {:error, {:invalid_field, :messages}}
+
+        not is_list(next.tools) ->
+          {:error, {:invalid_field, :tools}}
+
+        tool = Enum.find(next.tools, &(not inventory_tool?(&1, inventory))) ->
+          case tool do
+            %Tool{name: name} -> {:error, {:unknown_tool, name}}
+            _ -> {:error, {:invalid_field, :tools}}
+          end
+
+        not is_struct(next.settings, ModelSettings) ->
+          {:error, {:invalid_field, :settings}}
+
+        not is_struct(next.model) ->
+          {:error, {:invalid_field, :model}}
+
+        true ->
+          :ok
+      end
+    end
+  end
+
+  defp message?(%Request{parts: parts}), do: is_list(parts)
+  defp message?(%Response{parts: parts}), do: is_list(parts)
+  defp message?(_), do: false
+
+  defp inventory_tool?(%Tool{name: name} = tool, inventory) when is_map_key(inventory, name),
+    do: Map.fetch!(inventory, name) == tool
+
+  defp inventory_tool?(_tool, _inventory), do: false
+
+  @doc false
+  def after_model_request(caps, %Response{} = response, request, ctx) do
+    caps
+    |> Enum.reverse()
+    |> Enum.reduce_while({:ok, response}, fn cap, {:ok, current} ->
+      case invoke(cap, :after_model_request, [cap, current, request, ctx]) do
+        :skip ->
+          {:cont, {:ok, current}}
+
+        {:ok, {:ok, %Response{} = next}} ->
+          fields = Map.keys(Map.from_struct(current)) -- [:parts]
+
+          with :ok <- read_only(next, current, fields),
+               true <- is_list(next.parts) and Enum.all?(next.parts, &response_part?/1) do
+            {:cont, {:ok, %{current | parts: next.parts}}}
+          else
+            false -> {:halt, failed(cap, :after_model_request, {:invalid_field, :parts})}
+            {:error, reason} -> {:halt, failed(cap, :after_model_request, reason)}
+          end
+
+        other ->
+          {:halt, failed(cap, :after_model_request, failure(other))}
+      end
+    end)
+  end
+
+  defp response_part?(%Part.Text{content: text}), do: is_binary(text)
+  defp response_part?(%Part.Thinking{content: text}), do: is_binary(text)
+  defp response_part?(%Part.ToolCall{tool_name: name}), do: is_binary(name)
+  defp response_part?(_), do: false
+
+  @doc false
+  # Observers of an operational model failure; a different reason is a hook
+  # failure, never a replacement of the runtime's vocabulary.
+  def on_model_request_error(caps, reason, request, ctx) do
+    caps
+    |> Enum.reverse()
+    |> Enum.reduce_while(reason, fn cap, current ->
+      case invoke(cap, :on_model_request_error, [cap, current, request, ctx]) do
+        :skip -> {:cont, current}
+        {:ok, {:error, ^current}} -> {:cont, current}
+        other -> {:halt, elem(failed(cap, :on_model_request_error, failure(other)), 1)}
+      end
+    end)
+  end
+
+  # -------------------------------------------------------------------------
+  # Tool call
+  # -------------------------------------------------------------------------
+
+  @doc false
+  def before_tool_call(caps, ctx, %Part.ToolCall{} = call) do
+    Enum.reduce_while(caps, {:ok, call}, fn cap, {:ok, current} ->
+      case invoke(cap, :before_tool_call, [cap, current, ctx]) do
+        :skip ->
+          {:cont, {:ok, current}}
+
+        {:ok, {:ok, %Part.ToolCall{} = next}} ->
+          case read_only(next, current, @call_identity) do
+            :ok -> {:cont, {:ok, %{current | args: next.args}}}
+            {:error, reason} -> {:halt, failed(cap, :before_tool_call, reason)}
+          end
+
+        other ->
+          {:halt, failed(cap, :before_tool_call, failure(other))}
+      end
+    end)
+  end
+
+  @doc false
+  # The confirmed return goes through the hooks; only its content can change,
+  # and only for results the model sees verbatim. `validate` checks content.
+  def after_tool_call(caps, ctx, call, %Part.ToolReturn{} = part, validate) do
+    caps
+    |> Enum.reverse()
+    |> Enum.reduce_while({:ok, part}, fn cap, {:ok, current} ->
+      case invoke(cap, :after_tool_call, [cap, current, call, ctx]) do
+        :skip ->
+          {:cont, {:ok, current}}
+
+        {:ok, {:ok, %Part.ToolReturn{} = next}} ->
+          fields = Map.keys(Map.from_struct(current)) -- [:content]
+
+          with :ok <- read_only(next, current, fields),
+               :ok <- content_change(next, current, validate) do
+            {:cont, {:ok, %{current | content: next.content}}}
+          else
+            {:error, reason} -> {:halt, failed(cap, :after_tool_call, reason)}
+          end
+
+        other ->
+          {:halt, failed(cap, :after_tool_call, failure(other))}
+      end
+    end)
+  end
+
+  defp content_change(next, current, validate) do
+    cond do
+      next.content === current.content -> :ok
+      current.status not in @content_statuses -> {:error, {:read_only, :content}}
+      true -> with {:ok, _} <- validate.(next.content), do: :ok
+    end
+  end
+
+  # -------------------------------------------------------------------------
+  # Shared
+  # -------------------------------------------------------------------------
+
+  defp read_only(next, current, fields) do
+    case Enum.find(fields, &(Map.get(next, &1) != Map.get(current, &1))) do
+      nil -> :ok
+      field -> {:error, {:read_only, field}}
+    end
+  end
+
+  defp failure({:ok, {:error, reason}}), do: reason
+  defp failure({:ok, _invalid}), do: :invalid_return
+  defp failure({:raised, reason}), do: reason
+
+  defp failed(cap, hook, reason), do: {:error, {:capability_failed, impl(cap), hook, reason}}
+
+  # Hooks are trusted host code, but a crash must close its stage instead of
+  # escaping the run; stream cancellation still unwinds through it.
+  defp invoke(cap, fun, args) do
+    mod = impl(cap)
+
+    # function_exported?/3 is false for a module not yet loaded in this
+    # process (a tool task, for example), so load it first.
+    Code.ensure_loaded(mod)
+
+    if function_exported?(mod, fun, length(args)),
+      do: {:ok, apply(mod, fun, args)},
+      else: :skip
+  rescue
+    error -> {:raised, error}
+  catch
+    :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
+    kind, reason -> {:raised, {kind, reason}}
+  end
+
+  @doc false
+  def impl(mod) when is_atom(mod), do: mod
+  def impl(%{__struct__: mod}), do: mod
+end

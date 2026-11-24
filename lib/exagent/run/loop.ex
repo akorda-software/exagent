@@ -8,7 +8,7 @@ defmodule ExAgent.Run.Loop do
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
-  alias ExAgent.Run.{ModelRequest, Output, Result, ToolBatch}
+  alias ExAgent.Run.{Capabilities, ModelRequest, Output, Result, ToolBatch}
 
   @final_step_instruction "The step limit has been reached and tools can no longer be called. " <>
                             "Give your final answer now with the information you already have."
@@ -34,15 +34,15 @@ defmodule ExAgent.Run.Loop do
     {mode, outputs, allow_text, object} = Output.output_config(state.agent)
 
     case prepare_agent_tools(state.agent.tools, outputs) do
-      {:ok, tools} ->
+      {:ok, all} ->
         selected? = state.continuation_frame && state.run_step > 0
-        tools = if selected?, do: state.prepared_tools, else: tools
+        tools = if selected?, do: state.prepared_tools, else: all
 
         params = %ModelRequestParameters{
           function_tools:
             if(selected?,
               do: Map.values(tools),
-              else: Enum.map(state.agent.tools, &Map.fetch!(tools, &1.name))
+              else: Enum.map(state.agent.tools, &Map.fetch!(all, &1.name))
             ),
           output_tools: outputs,
           output_mode: mode,
@@ -51,7 +51,12 @@ defmodule ExAgent.Run.Loop do
           instructions: state.agent.instructions
         }
 
-        state = %{state | params: params, prepared_tools: tools}
+        state = %{
+          state
+          | params: params,
+            prepared_tools: tools,
+            inventory: Enum.map(state.agent.tools, &Map.fetch!(all, &1.name))
+        }
 
         case {state.continuation_frame, state.continuation_retry} do
           {%{"cursor" => "request"}, %{} = retry} ->
@@ -90,32 +95,6 @@ defmodule ExAgent.Run.Loop do
     end
   end
 
-  def retained_transform(transformed, confirmed, response_transform? \\ false) do
-    transformed = %{
-      transformed
-      | max_payload_bytes: confirmed.max_payload_bytes,
-        max_history_bytes: confirmed.max_history_bytes,
-        tool_return_bytes: confirmed.tool_return_bytes,
-        pending_response: confirmed.pending_response,
-        continuation: confirmed.continuation,
-        continuation_frame: confirmed.continuation_frame
-    }
-
-    prefix =
-      if response_transform?, do: Enum.drop(confirmed.messages, -1), else: confirmed.messages
-
-    with true <- Enum.take(transformed.messages, length(prefix)) == prefix,
-         :ok <- Retention.check(transformed.messages, confirmed.max_history_bytes, :hook),
-         :ok <-
-           Retention.check(transformed.request_messages, confirmed.max_history_bytes, :projection),
-         true <- Retention.executable?(transformed.messages) do
-      {:ok, transformed}
-    else
-      false -> {:error, :invalid_canonical_history_transform}
-      error -> error
-    end
-  end
-
   def drive(%Run{run_step: step, max_steps: max} = state) when step >= max,
     do: Run.fail(state, {:max_steps_exceeded, max})
 
@@ -136,10 +115,16 @@ defmodule ExAgent.Run.Loop do
           state = Result.progress(state)
 
           Run.protect(state, fn ->
-            transformed = ExAgent.Capabilities.before_model_request(state.capabilities, state)
-
-            case retained_transform(transformed, state) do
-              {:ok, transformed} -> request_step(final_step_projection(transformed))
+            with {:ok, state} <- attempt_instructions(state),
+                 {:ok, request} <-
+                   Capabilities.before_model_request(
+                     state.capabilities,
+                     model_request(state),
+                     Run.build_context(state)
+                   ),
+                 {:ok, state} <- apply_request(state, request) do
+              request_step(final_step_projection(state))
+            else
               {:error, reason} -> Run.fail(state, reason)
             end
           end)
@@ -148,6 +133,66 @@ defmodule ExAgent.Run.Loop do
           Run.fail(state, reason)
       end
     end)
+  end
+
+  # Capability instructions are evaluated once per attempt, before its first
+  # fresh request, and enter only the projection.
+  defp attempt_instructions(%Run{capability_instructions: nil} = state) do
+    with {:ok, parts} <- Capabilities.instructions(state.capabilities, Run.build_context(state)),
+         do: {:ok, %{state | capability_instructions: parts}}
+  end
+
+  defp attempt_instructions(state), do: {:ok, state}
+
+  # Every request starts from the whole inventory and the run's settings; a
+  # hook's selection never carries over to the next request.
+  defp model_request(state) do
+    %ExAgent.ModelRequest{
+      messages: Capabilities.project(state.messages, state.capability_instructions || []),
+      tools: state.inventory,
+      settings: state.base_settings || state.settings,
+      model: state.model,
+      history: state.messages,
+      inventory: state.inventory,
+      output: output(state.params),
+      step: state.run_step,
+      final_step: state.params.final_step
+    }
+  end
+
+  @doc false
+  # The request as sent, for after-model and error hooks (also on a persisted
+  # retry, whose projection and selection were restored without hooks).
+  def sent_request(state) do
+    %ExAgent.ModelRequest{
+      messages: state.request_messages || state.messages,
+      tools: state.params.function_tools,
+      settings: state.settings,
+      model: state.model,
+      history: state.messages,
+      inventory: state.inventory,
+      output: output(state.params),
+      step: state.run_step,
+      final_step: state.params.final_step
+    }
+  end
+
+  defp output(params),
+    do: %{mode: params.output_mode, tools: params.output_tools, object: params.output_object}
+
+  defp apply_request(state, request) do
+    projection = if request.messages === state.messages, do: nil, else: request.messages
+
+    with :ok <- Retention.check(projection || [], state.max_history_bytes, :projection) do
+      {:ok,
+       %{
+         state
+         | request_messages: projection,
+           model: request.model,
+           settings: request.settings,
+           params: %{state.params | function_tools: request.tools}
+       }}
+    end
   end
 
   # The instruction belongs to this request's projection only, so canonical
@@ -191,7 +236,7 @@ defmodule ExAgent.Run.Loop do
                  ),
                else: :ok
              ) do
-        ModelRequest.request_model(state)
+        ModelRequest.request_model(%{state | model_request: sent_request(state)})
       else
         {:error, reason} -> Run.fail(state, reason)
         false -> Run.fail(state, :omitted_payload_history)

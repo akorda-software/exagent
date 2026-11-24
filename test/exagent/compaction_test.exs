@@ -8,7 +8,7 @@ defmodule ExAgent.CompactionTest do
 
   defmodule Custom do
     @behaviour ExAgent.Compaction
-    def compact(messages, opts), do: opts[:callback].(messages)
+    def compact(messages, opts, _ctx), do: opts[:callback].(messages)
   end
 
   describe "estimate_tokens/1" do
@@ -56,7 +56,7 @@ defmodule ExAgent.CompactionTest do
       # ~ 20 * ~40 chars / 4 ≈ 200 tokens; threshold 50 forces compaction.
       opts = [threshold_tokens: 50, keep_recent: 4, summarize: fn _old -> "SUMMARY" end]
 
-      assert {:ok, compacted} = Summary.compact(history, opts)
+      assert {:ok, compacted} = compact(history, opts)
 
       # 4 recent kept + 1 summary.
       assert length(compacted) == 5
@@ -72,12 +72,12 @@ defmodule ExAgent.CompactionTest do
     test "leaves the history alone when under the threshold" do
       history = [msg("short"), msg("also short")]
       opts = [threshold_tokens: 10_000, keep_recent: 4, summarize: fn _ -> "S" end]
-      assert {:no_change} = Summary.compact(history, opts)
+      assert {:no_change} = compact(history, opts)
     end
 
     test "does nothing without a :summarize function" do
       history = for _ <- 1..30, do: msg("padding padding padding padding padding")
-      assert {:no_change} = Summary.compact(history, threshold_tokens: 1, keep_recent: 2)
+      assert {:no_change} = compact(history, threshold_tokens: 1, keep_recent: 2)
     end
 
     test "instructions and the active user survive even when both are outside the recent window" do
@@ -95,7 +95,7 @@ defmodule ExAgent.CompactionTest do
       parent = self()
 
       assert {:ok, projection} =
-               Summary.compact(history,
+               compact(history,
                  threshold_tokens: 0,
                  keep_recent: 1,
                  summarize: fn old ->
@@ -139,7 +139,7 @@ defmodule ExAgent.CompactionTest do
 
       history = [msg("old"), text("old answer"), msg("active"), calls, first, second]
 
-      assert {:ok, compacted} = Summary.compact(history, force_opts(keep_recent: 1))
+      assert {:ok, compacted} = compact(history, force_opts(keep_recent: 1))
       assert Enum.take(compacted, -3) === [calls, first, second]
       assert last_user(compacted) === msg("active")
     end
@@ -148,7 +148,7 @@ defmodule ExAgent.CompactionTest do
       response = text("invalid output")
       retry = %Request{parts: [%Part.Retry{content: "Try again"}]}
       history = [msg("old"), text("old answer"), msg("active"), response, retry]
-      assert {:ok, compacted} = Summary.compact(history, force_opts(keep_recent: 1))
+      assert {:ok, compacted} = compact(history, force_opts(keep_recent: 1))
       assert Enum.take(compacted, -2) === [response, retry]
     end
 
@@ -165,7 +165,7 @@ defmodule ExAgent.CompactionTest do
       end
 
       assert {:ok, [summary | ^tail]} =
-               Summary.compact(
+               compact(
                  history,
                  force_opts(keep_recent: {:turns, 2}, summarize: summarize)
                )
@@ -174,14 +174,14 @@ defmodule ExAgent.CompactionTest do
       assert_received {:summarized, [_, _]}
 
       assert {:no_change} =
-               Summary.compact(
+               compact(
                  history,
                  force_opts(keep_recent: {:turns, 4}, summarize: summarize)
                )
 
       for invalid <- [{:turns, 0}, {:turns, -1}, {:turns, 1.5}, {:messages, 2}] do
         assert {:error, :invalid_compaction_options} =
-                 Summary.compact(history, force_opts(keep_recent: invalid, summarize: summarize))
+                 compact(history, force_opts(keep_recent: invalid, summarize: summarize))
       end
 
       refute_received {:summarized, _}
@@ -190,7 +190,7 @@ defmodule ExAgent.CompactionTest do
     test "mixed system/user requests are preserved verbatim and summaries are never System" do
       active = %Request{parts: [%Part.System{content: "Rules"}, %Part.User{content: "Do this"}]}
       history = [msg("old"), text("old answer"), active] ++ exchange("a", "result")
-      assert {:ok, compacted} = Summary.compact(history, force_opts(keep_recent: 1))
+      assert {:ok, compacted} = compact(history, force_opts(keep_recent: 1))
       assert active in compacted
       assert systems(compacted) === systems(history)
       assert last_user(compacted) === active
@@ -218,13 +218,13 @@ defmodule ExAgent.CompactionTest do
         )
 
       assert {:ok, [^old, ^left, summary, ^active, ^right_call, ^right_result, ^recent]} =
-               Summary.compact(history, opts)
+               compact(history, opts)
 
       assert summary?(summary)
       assert_received {:old, [^update, ^call, ^result]}
 
       # On the first turn, the mixed prompt itself is still the active request.
-      assert {:ok, [summary, ^left]} = Summary.compact([left, call, result], opts)
+      assert {:ok, [summary, ^left]} = compact([left, call, result], opts)
       assert summary?(summary)
       assert_received {:old, [^call, ^result]}
     end
@@ -233,7 +233,7 @@ defmodule ExAgent.CompactionTest do
       instructions = %Request{parts: [%Part.System{content: "Rules"}]}
       active = msg("active")
       history = [instructions, msg("old"), active] ++ exchange("a", "completed")
-      assert {:ok, compacted} = Summary.compact(history, force_opts(keep_recent: 0))
+      assert {:ok, compacted} = compact(history, force_opts(keep_recent: 0))
       assert instructions in compacted
       assert last_user(compacted) === active
       assert length(compacted) == 3
@@ -241,7 +241,7 @@ defmodule ExAgent.CompactionTest do
 
     test "identical older user messages are not all mistaken for the active request" do
       repeated = msg("same prompt")
-      assert {:ok, compacted} = Summary.compact(List.duplicate(repeated, 10), force_opts())
+      assert {:ok, compacted} = compact(List.duplicate(repeated, 10), force_opts())
       assert length(compacted) == 2
       assert List.last(compacted) === repeated
     end
@@ -254,7 +254,7 @@ defmodule ExAgent.CompactionTest do
       parent = self()
 
       assert {:ok, compacted} =
-               Summary.compact(
+               compact(
                  source,
                  force_opts(
                    summarize: fn old ->
@@ -276,10 +276,10 @@ defmodule ExAgent.CompactionTest do
       active = msg("active")
       instructions = %Request{parts: [%Part.System{content: "Rules"}]}
       source = [instructions, msg("old"), active] ++ exchange("a", "a") ++ exchange("b", "b")
-      assert {:ok, first} = Summary.compact(source, force_opts(keep_recent: 1))
+      assert {:ok, first} = compact(source, force_opts(keep_recent: 1))
 
       assert {:ok, second} =
-               Summary.compact(first ++ exchange("c", "c"), force_opts(keep_recent: 1))
+               compact(first ++ exchange("c", "c"), force_opts(keep_recent: 1))
 
       assert last_user(second) === active
       assert systems(second) === systems(source)
@@ -294,7 +294,7 @@ defmodule ExAgent.CompactionTest do
 
       for source <- [[msg("active"), call], [msg("active"), result]] do
         assert {:error, _} =
-                 Summary.compact(
+                 compact(
                    source,
                    force_opts(
                      summarize: fn _ ->
@@ -312,21 +312,21 @@ defmodule ExAgent.CompactionTest do
       source = [msg("old"), text("older answer"), msg("active")]
 
       assert {:no_change} =
-               Summary.compact(source, force_opts(summarize: fn _ -> {:no_change} end))
+               compact(source, force_opts(summarize: fn _ -> {:no_change} end))
 
       assert {:error, :unavailable} =
-               Summary.compact(source, force_opts(summarize: fn _ -> {:error, :unavailable} end))
+               compact(source, force_opts(summarize: fn _ -> {:error, :unavailable} end))
 
       for invalid <- [123, <<255>>, "", " \r\n\t", "\u2003"] do
         assert {:error, :invalid_summary} =
-                 Summary.compact(source, force_opts(summarize: fn _ -> invalid end))
+                 compact(source, force_opts(summarize: fn _ -> invalid end))
       end
 
       assert {:error, {:compaction_failed, %RuntimeError{}}} =
-               Summary.compact(source, force_opts(summarize: fn _ -> raise "failed" end))
+               compact(source, force_opts(summarize: fn _ -> raise "failed" end))
 
       assert {:error, {:compaction_failed, {:throw, :failed}}} =
-               Summary.compact(source, force_opts(summarize: fn _ -> throw(:failed) end))
+               compact(source, force_opts(summarize: fn _ -> throw(:failed) end))
     end
   end
 
@@ -481,17 +481,19 @@ defmodule ExAgent.CompactionTest do
         assert_received {:compacted, true}
       end
 
-      assert {:ok, _} = Summary.compact(history ++ [msg("continue")], cap.opts)
+      assert {:ok, _} = compact(history ++ [msg("continue")], cap.opts)
       assert_received {:review, nil}
     end
 
     test "compacts the history before the first model request" do
       history = for i <- 1..20, do: msg("turn #{i} lorem ipsum dolor sit amet consectetur")
 
-      compaction = %Compaction.Capability{
-        compactor: Summary,
-        opts: [threshold_tokens: 50, keep_recent: 4, summarize: fn _old -> "EARLIER" end]
-      }
+      compaction =
+        Compaction.capability(Summary,
+          threshold_tokens: 50,
+          keep_recent: 4,
+          summarize: fn _old -> "EARLIER" end
+        )
 
       parent = self()
 
@@ -583,65 +585,65 @@ defmodule ExAgent.CompactionTest do
           end
         )
 
-      assert {:error, :invalid_compaction_projection} = Summary.compact(invalid, opts)
+      assert {:error, :invalid_compaction_projection} = compact(invalid, opts)
       assert_received :summarized
       memo = start_supervised!(Compaction.Memo)
       opts = Keyword.put(opts, :memo, memo)
-      assert {:error, :invalid_compaction_projection} = Summary.compact(invalid, opts)
+      assert {:error, :invalid_compaction_projection} = compact(invalid, opts)
       assert_received :summarized
       assert Compaction.Memo.size(memo) == 0
 
-      assert {:ok, first} = Summary.compact(valid, opts)
+      assert {:ok, first} = compact(valid, opts)
       assert :ok = Compaction.Projection.validate(valid, first)
       assert_received :summarized
 
       cap = capability(opts)
-      assert Compaction.Capability.before_model_request(cap, state(invalid)) === state(invalid)
+      input = req(invalid)
+      assert {:ok, ^input} = hook(cap, input)
       refute_received :summarized
 
       assert {:error, :invalid_compaction_projection} =
-               Summary.compact(valid ++ exchange("second", ambiguous), opts)
+               compact(valid ++ exchange("second", ambiguous), opts)
 
       assert_received :summarized
       # A rejected merge leaves the earlier summary usable.
-      assert {:ok, hit} = Summary.compact(valid, opts)
+      assert {:ok, hit} = compact(valid, opts)
       assert :ok = Compaction.Projection.validate(valid, hit)
       refute_received :summarized
 
       extended = valid ++ exchange("second", "updated")
-      assert {:ok, merged} = Summary.compact(extended, opts)
+      assert {:ok, merged} = compact(extended, opts)
       assert :ok = Compaction.Projection.validate(extended, merged)
       assert_received :summarized
     end
 
-    test "repeated response occurrences compact only request_messages" do
+    test "repeated response occurrences compact only the request messages" do
       same = text("same answer")
       retry = %Request{parts: [%Part.Retry{content: "correct it"}]}
       active = msg("active")
       source = [msg("old"), same, retry, active, same]
-      input = %{state(source) | first_new_message_index: 3}
+      input = req(source)
 
-      output = Compaction.Capability.before_model_request(capability([]), input)
+      {:ok, output} = hook(capability([]), input)
 
-      assert [summary, ^active, ^same] = output.request_messages
+      assert [summary, ^active, ^same] = output.messages
       assert summary?(summary)
-      assert Map.delete(output, :request_messages) === Map.delete(input, :request_messages)
-      assert output.messages === source
-      assert Enum.drop(output.messages, output.first_new_message_index) === [active, same]
+      assert %{output | messages: nil} === %{input | messages: nil}
+      assert output.history === source
     end
 
-    test "only request_messages changes, including compaction of same-run tool growth" do
+    test "only the request messages change, including compaction of same-run tool growth" do
       active = msg("active")
 
       source =
         [active] ++ exchange("a", String.duplicate("large", 400)) ++ exchange("b", "recent")
 
-      state = state(source)
-      updated = Compaction.Capability.before_model_request(capability(keep_recent: 1), state)
-      assert Map.delete(updated, :request_messages) === Map.delete(state, :request_messages)
-      assert length(updated.request_messages) < length(source)
-      assert last_user(updated.request_messages) === active
-      assert Enum.take(updated.request_messages, -2) === exchange("b", "recent")
+      input = req(source)
+      {:ok, updated} = hook(capability(keep_recent: 1), input)
+      assert %{updated | messages: nil} === %{input | messages: nil}
+      assert length(updated.messages) < length(source)
+      assert last_user(updated.messages) === active
+      assert Enum.take(updated.messages, -2) === exchange("b", "recent")
     end
 
     test "uses a preceding capability projection without resurrecting redacted canonical data" do
@@ -657,12 +659,11 @@ defmodule ExAgent.CompactionTest do
           end
         )
 
-      input = %{state(canonical) | request_messages: redacted}
-      output = Compaction.Capability.before_model_request(cap, input)
-      assert output.messages === canonical
+      {:ok, output} = hook(cap, req(canonical, redacted))
+      assert output.history === canonical
       assert_receive {:old, [first | _]}
       assert first === msg("[redacted]")
-      refute Enum.any?(output.request_messages, &(&1 === msg("SECRET")))
+      refute Enum.any?(output.messages, &(&1 === msg("SECRET")))
     end
 
     test "tool definitions contribute to the default threshold, while custom counters stay authoritative" do
@@ -671,15 +672,14 @@ defmodule ExAgent.CompactionTest do
       tool =
         ExAgent.Tool.new(name: "big", description: String.duplicate("schema documentation", 500))
 
-      input = Map.put(state(source), :params, %{function_tools: [tool], output_tools: []})
+      input = %{req(source) | tools: [tool], inventory: [tool]}
       cap = capability(threshold_tokens: 500)
       assert Compaction.estimate_tokens(source) < 500
-      assert Compaction.Capability.before_model_request(cap, input).request_messages != nil
+      assert {:ok, %{messages: compacted}} = hook(cap, input)
+      assert compacted != source
 
-      assert Compaction.Capability.before_model_request(
-               capability(threshold_tokens: 500, token_counter: fn _ -> 0 end),
-               input
-             ) === input
+      assert {:ok, ^input} =
+               hook(capability(threshold_tokens: 500, token_counter: fn _ -> 0 end), input)
     end
 
     test "invalid custom projections cannot remove instructions/prompt, forge tool exchanges or create orphans" do
@@ -697,12 +697,10 @@ defmodule ExAgent.CompactionTest do
             [%Request{parts: [%Part.User{content: self()}]} | source],
             source ++ [msg("replaced active prompt")]
           ] do
-        cap = %Compaction.Capability{
-          compactor: Custom,
-          opts: [callback: fn _ -> {:ok, candidate} end]
-        }
+        cap = Compaction.capability(Custom, callback: fn _ -> {:ok, candidate} end)
 
-        assert Compaction.Capability.before_model_request(cap, state(source)) === state(source)
+        input = req(source)
+        assert {:ok, ^input} = hook(cap, input)
       end
     end
 
@@ -710,12 +708,10 @@ defmodule ExAgent.CompactionTest do
       response = text("invalid output")
       source = [msg("active"), response, %Request{parts: [%Part.Retry{content: "correct it"}]}]
 
-      cap = %Compaction.Capability{
-        compactor: Custom,
-        opts: [callback: fn _ -> {:ok, [msg("active"), response]} end]
-      }
+      cap = Compaction.capability(Custom, callback: fn _ -> {:ok, [msg("active"), response]} end)
 
-      assert Compaction.Capability.before_model_request(cap, state(source)) === state(source)
+      input = req(source)
+      assert {:ok, ^input} = hook(cap, input)
     end
 
     test "another complete retry occurrence does not authorize retaining a split occurrence" do
@@ -729,12 +725,10 @@ defmodule ExAgent.CompactionTest do
             [msg("old"), same, retry, active, same],
             [active, same, retry, same, retry]
           ] do
-        cap = %Compaction.Capability{
-          compactor: Custom,
-          opts: [callback: fn _ -> {:ok, candidate} end]
-        }
+        cap = Compaction.capability(Custom, callback: fn _ -> {:ok, candidate} end)
 
-        assert Compaction.Capability.before_model_request(cap, state(source)) === state(source)
+        input = req(source)
+        assert {:ok, ^input} = hook(cap, input)
       end
     end
 
@@ -745,14 +739,11 @@ defmodule ExAgent.CompactionTest do
       source = [msg("old"), same, retry, active, same, retry]
 
       for candidate <- [[active, same, retry], source] do
-        cap = %Compaction.Capability{
-          compactor: Custom,
-          opts: [callback: fn _ -> {:ok, candidate} end]
-        }
+        cap = Compaction.capability(Custom, callback: fn _ -> {:ok, candidate} end)
 
-        output = Compaction.Capability.before_model_request(cap, state(source))
-        assert output.request_messages === candidate
-        assert output.messages === source
+        {:ok, output} = hook(cap, req(source))
+        assert output.messages === candidate
+        assert output.history === source
       end
     end
 
@@ -762,12 +753,10 @@ defmodule ExAgent.CompactionTest do
       active = msg("active")
       source = [msg("old"), same, retry, active, same]
 
-      cap = %Compaction.Capability{
-        compactor: Custom,
-        opts: [callback: fn _ -> {:ok, [same, active]} end]
-      }
+      cap = Compaction.capability(Custom, callback: fn _ -> {:ok, [same, active]} end)
 
-      assert Compaction.Capability.before_model_request(cap, state(source)) === state(source)
+      input = req(source)
+      assert {:ok, ^input} = hook(cap, input)
     end
 
     test "reused call IDs cannot splice results from distinct complete occurrences" do
@@ -776,22 +765,21 @@ defmodule ExAgent.CompactionTest do
       [^call, second_return] = exchange("reused", "second")
       source = [msg("old"), call, first_return, active, call, second_return]
 
-      invalid = %Compaction.Capability{
-        compactor: Custom,
-        opts: [callback: fn _ -> {:ok, [call, second_return, active]} end]
-      }
+      invalid =
+        Compaction.capability(Custom, callback: fn _ -> {:ok, [call, second_return, active]} end)
 
-      assert Compaction.Capability.before_model_request(invalid, state(source)) === state(source)
+      input = req(source)
+      assert {:ok, ^input} = hook(invalid, input)
 
-      output = Compaction.Capability.before_model_request(capability([]), state(source))
-      assert [summary, ^active, ^call, ^second_return] = output.request_messages
+      {:ok, output} = hook(capability([]), input)
+      assert [summary, ^active, ^call, ^second_return] = output.messages
       assert summary?(summary)
-      assert output.messages === source
+      assert output.history === source
     end
 
     test "compactor errors, no-change, raises and throws preserve all incoming state" do
       source = [msg("old"), text("older answer"), msg("active")]
-      input = %{state(source) | request_messages: source}
+      input = req(source, source)
 
       for callback <- [
             fn _ -> {:no_change} end,
@@ -800,16 +788,13 @@ defmodule ExAgent.CompactionTest do
             fn _ -> throw(:failed) end,
             fn _ -> {:ok, :not_messages} end
           ] do
-        cap = %Compaction.Capability{compactor: Custom, opts: [callback: callback]}
-        assert Compaction.Capability.before_model_request(cap, input) === input
+        cap = Compaction.capability(Custom, callback: callback)
+        assert {:ok, ^input} = hook(cap, input)
       end
 
-      cap = %Compaction.Capability{
-        compactor: Custom,
-        opts: [callback: fn _ -> throw(:exagent_stream_cancelled) end]
-      }
+      cap = Compaction.capability(Custom, callback: fn _ -> throw(:exagent_stream_cancelled) end)
 
-      assert catch_throw(Compaction.Capability.before_model_request(cap, input)) ==
+      assert catch_throw(hook(cap, input)) ==
                :exagent_stream_cancelled
     end
   end
@@ -827,16 +812,25 @@ defmodule ExAgent.CompactionTest do
     do:
       Keyword.merge([threshold_tokens: 0, keep_recent: 1, summarize: fn _ -> "SUMMARY" end], opts)
 
-  defp capability(opts),
-    do: %Compaction.Capability{compactor: Summary, opts: force_opts(opts)}
+  defp capability(opts), do: Compaction.capability(Summary, force_opts(opts))
 
-  defp state(messages),
-    do: %{
-      messages: messages,
-      request_messages: nil,
-      first_new_message_index: 0,
-      marker: :preserved
+  defp compact(messages, opts), do: Summary.compact(messages, opts, %{deadline: nil})
+
+  # A model request over `history`, optionally already projected by an earlier capability.
+  defp req(history, projection \\ nil),
+    do: %ExAgent.ModelRequest{
+      messages: projection || history,
+      tools: [],
+      settings: ExAgent.ModelSettings.new([]),
+      model: %Test{},
+      history: history,
+      inventory: [],
+      output: %{mode: :tool, tools: [], object: nil},
+      step: 1
     }
+
+  defp hook(cap, req),
+    do: Compaction.Capability.before_model_request(cap, req, %ExAgent.RunContext{run_id: "run"})
 
   defp last_user(messages),
     do:

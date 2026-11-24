@@ -125,7 +125,7 @@ Criterios para congelar la 3.0.0:
 | `Message`, `Part.*`, `Usage` y su codec JSON | Pública estable: historial portable y versionado. |
 | `Model` (behaviour), `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `ModelSettings` | Pública estable. Solo los perfiles cualificados de ReqLLM tienen soporte. |
 | `Tool`, `Tools`/`deftool`, `RunContext`, `Permissions`, `UsageLimits` | Pública estable. |
-| `Capability` y las piezas incluidas (`Tool.Search`, `OutputLimit`, `RepeatGuard`, `Judge`, `Advisor`) | Pública estable (la forma de Capability se revisa en la ventana 3.0). |
+| `Capability` (v2, K4), `ModelRequest` y las piezas incluidas (`Tool.Search`, `OutputLimit`, `RepeatGuard`, `Judge`, `Advisor`) | Pública estable. |
 | `Server`, `Session`, `Store`, `PubSub`, `Event`, `TurnPolicy` | Pública estable. |
 | `Continuation` (bandeja, decisiones, reconciliación) y `Store.Postgres` | Pública estable. |
 | `Jobs`, `Memory`, `Compaction`, `Skills`, `MCP.Client`, `Eval` | Pública estable. |
@@ -138,7 +138,7 @@ Criterios para congelar la 3.0.0:
   └─ run / run_stream / resume / run_child
        ├─ Model → ReqLLM stock | Fallback | Test | propio
        ├─ Tool → schema + permiso + ejecución + resultado JSON
-       ├─ Capability → hooks antes y después del modelo y de las tools
+       ├─ Capability → paquete (tools, settings, instrucciones) y hooks por fases
        └─ ExecutionScope → autoridad, presupuestos y contabilidad del árbol
 
 Server  → conversación, cola acotada, eventos → Store opcional
@@ -242,7 +242,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   de cualquier modelo; la respuesta en `pending_response`),
   `{:output_retries_exhausted, e}`, `{:tool_retries_exhausted, name, e}`,
   `{:output_validation_failed, r}`, `{:tool_execution_failed, name, r}`,
-  `{:tool_approval_failed, name, cause}`, `{:tool_hook_failed, name, r}`,
+  `{:tool_approval_failed, name, cause}`, `{:capability_failed, mod, hook, r}`,
   `{:invalid_tool_result, name, r}`, `{:retention_limit_exceeded, %{boundary, bytes, limit}}`,
   `:omitted_payload_history`, `{:execution_failed, e}` y los errores de configuración
   que solo se conocen al ejecutar: prompt (`:invalid_prompt`, `{:invalid_prompt_part, i}`),
@@ -288,9 +288,9 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Autorización positiva: solo `:allow` o `:ask` aprobado (`:approve` exacto)
   ejecutan; políticas del árbol se intersectan (deny > ask > allow; cada ask exige
   su callback; sin callback → deny). Fallo del callback → `:not_executed`.
-- Identidad inmutable: `before_tool_execute` solo cambia args; schema y permisos
+- Identidad inmutable: `before_tool_call` solo cambia args; schema y permisos
   se aplican a la llamada efectiva; prefijo canónico intacto tras hooks.
-- Evidencia del efecto confirmada (ACK al dueño) antes de `after_tool_execute`:
+- Evidencia del efecto confirmada (ACK al dueño) antes de `after_tool_call`:
   un hook que falla no borra el outcome.
 - Slot de modelo liberado antes de hooks/tools; concurrencia fail-fast sin cola.
 - Uso reconciliado por identidad de operación (snapshot acumulado por petición,
@@ -343,8 +343,8 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - `ExAgent.Tools`: `use` más las macros `deftool` (con ctx como primer argumento) y `tool_plain`. Genera `tools/0`, `tool/1` y `__exagent_tool_names__/0`.
 - `ExAgent.Schema`: traduce el AST de un typespec a un fragmento JSON Schema. Solo lo usa `Tools`.
 - `ExAgent.OutputSchema`: deriva el JSON Schema de un módulo Ecto (`json_schema/1`) y valida con su changeset (`validate/2`).
-- `ExAgent.Capability` (behaviour de 4 hooks) y `ExAgent.Capabilities` (privado): reduce los hooks en el orden de la lista.
-- Capabilities (structs): `Tool.OutputLimit`, `Tool.RepeatGuard` y `Tool.Search`. `Tool.Advisor` es otra cosa: una fábrica de `%Tool{}`.
+- `ExAgent.Capability` (behaviour v2, todos los callbacks opcionales) y `ExAgent.ModelRequest` (struct público de la petición). El runtime de fases es `ExAgent.Run.Capabilities` (privado): inventario, settings, guard 2.x y las cadenas `before_*` en orden de lista y `after_*`/`on_*_error` en orden inverso.
+- Capabilities (structs): `Tool.OutputLimit`, `Tool.RepeatGuard` y `Tool.Search`. `Tool.Advisor` es otra cosa: una fábrica de `%Tool{}`. No dependen de `ExAgent.Run` (tampoco Skills, Memory ni Compaction; lo comprueba `capability_v2_test.exs`).
 - `ExAgent.Judge`: `output_validator/1` y `approver/1`.
 - Módulos privados:
   - `Tool.JSON`: normalización, decodificación con claves únicas y errores con JSON Pointer.
@@ -371,7 +371,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - En `:failed` y `:unknown` el historial lleva un aviso fijo ("The tool failed." o "The tool did not return a confirmed result."); la causa solo vive en `RunError`. También en la delegación y en el timeout de lote.
   - Estados posibles: `:succeeded | :tool_error | :validation_error | :denied | :failed | :unknown | :not_executed`.
 - *Argumentos inválidos o tool desconocida.*
-  - Dan `:validation_error` y un reintento con los errores JSV; la tool desconocida lleva el motivo `{:unknown_tool, name}`. Igual con Test, Models propios y ReqLLM: el adapter solo valida el sobre y el core valida el schema lógico tras `before_tool_execute`.
+  - Dan `:validation_error` y un reintento con los errores JSV; la tool desconocida lleva el motivo `{:unknown_tool, name}`. Igual con Test, Models propios y ReqLLM: el adapter solo valida el sobre y el core valida el schema lógico tras `before_tool_call`.
   - `max_retries` cuenta los reintentos consecutivos de cada nombre, y un éxito o un `:tool_error` reinicia la cuenta. Al agotarse: `{:unexpected_model_behavior, {:tool_retries_exhausted, name, err}}`.
   - Una tool desconocida usa el presupuesto por defecto de `Tool` (1); en composiciones durables (frame 10/11) es 0, porque su huella persistida lo fija así.
 - *Errores del conjunto ofrecido en cada petición* (tras los hooks), `RunError` antes del IO del modelo: `{:invalid_tool_schema, name, errs}`, `{:duplicate_tool_name, n}`, `{:invalid_tool_callable, n}`, `{:invalid_tool_control, n, field}`, `:invalid_tool_definition`, `{:invalid_output_schema, errs}`, `:invalid_output_configuration` y `{:unsupported, :native_output | :tools}`.
@@ -387,15 +387,22 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
     - Al terminar se vuelven a comprobar el deadline, los límites y la cancelación.
   - Al agotarse los reintentos: `{:unexpected_model_behavior, {:output_retries_exhausted, err}}`.
   - `OutputSchema.validate/2 :: {:ok, struct} | {:error, [%{field, message, type, path?}]}`. `path` es una lista de nombres e índices desde la raíz, solo para errores dentro de embeds.
-- *Hooks.*
-  - `before_model_request/2` puede reescribir `request_messages`, `model`, `settings` y `params.function_tools`.
-  - `after_model_request/2` recibe el estado con la respuesta ya incorporada.
-  - `before_tool_execute/3` devuelve la call y recibe los argumentos originales aunque no cumplan el schema; `after_tool_execute/4` recibe `{:ok, ToolReturn}` (también con `status: :tool_error`, del que solo puede cambiar `content`) o `{:error, e}`.
-  - Si un after-hook devuelve algo inválido, el error es `{:tool_hook_failed, name, _}`.
+- *Capability v2* (`ExAgent.Capability`; `cap` es un módulo o un struct, `ctx` el `RunContext`).
+  - Paquete, resuelto en `new/1`: `tools(cap)`, `settings(cap)` (opciones de `ModelSettings.new/1`) e `instructions(cap, ctx)` (`nil`, texto o lista de textos).
+  - Inventario: `agent.tools` = `:tools` propias ++ `tools/1` de cada capability, en orden. Un struct idéntico (sin contar `prepared_validator`) se deduplica; el mismo nombre con otro struct lanza `ArgumentError`. En la frontera del run, el inventario debe contener todas las tools de capability (`ArgumentError` si un `%{agent | …}` lo rompió); los nombres repetidos siguen dando `{:duplicate_tool_name, n}`.
+  - Settings, de menor a mayor precedencia: capabilities en orden, agente, run y hook. Instrucciones: una vez por intento, como `Part.System` tras las instrucciones de la primera petición, solo en la proyección.
+  - `before_model_request(cap, %ModelRequest{}, ctx) :: {:ok, req} | {:error, r}`. Escribibles: `messages` (la proyección), `tools` (las ofrecidas), `settings` y `model`; de lectura: `history`, `inventory`, `output` (`%{mode, tools, object}`), `step` y `final_step`. Cada petición parte del inventario completo, de los settings del run y del modelo vigente.
+  - `after_model_request(cap, response, req, ctx) :: {:ok, response} | {:error, r}`: solo cambian `parts` (Text, Thinking o ToolCall con binarios); `usage`, `finish_reason` y el resto son de lectura. `req` es la petición enviada.
+  - `on_model_request_error(cap, reason, req, ctx) :: {:error, reason}`: observador de `{:model_request_failed, _}`; devolver otra razón es un fallo del hook. Las razones de guard no llegan.
+  - `before_tool_call(cap, call, ctx) :: {:ok, call} | {:error, r}`, en la tarea de la tool, con los argumentos originales aunque no cumplan el schema; solo cambia `args`.
+  - `after_tool_call(cap, return, call, ctx) :: {:ok, return} | {:error, r}`, tras confirmar el outcome; solo cambia `content` de un return `:succeeded`, `:tool_error` o `:validation_error`, revalidado como JSON.
+  - Errores: `{:error, r}`, una excepción, un throw, un exit o un retorno inválido dan `{:capability_failed, mod, hook, r}` con `r` ∈ la razón devuelta, la excepción, `{kind, valor}`, `:invalid_return`, `{:read_only, campo}`, `{:invalid_field, campo}` o `{:unknown_tool, n}`. Antes del modelo no hay IO; antes de la tool la call queda `:not_executed` con un aviso fijo y el run falla tras el lote; después de la tool se conserva el efecto. La cancelación del stream atraviesa los hooks.
+  - Guard 2.x: `use ExAgent.Capability` lanza `CompileError` si el módulo define `before_tool_execute/3`, `after_tool_execute/4` o las aridades 2 de los hooks de modelo; `new/1` y la frontera del run lanzan `ArgumentError` si un módulo las exporta.
+  - Solo los campos escribibles pasan de un hook al siguiente: una clave añadida al struct se descarta.
 - *Constructores opt-in.* Todos pasan por `ExAgent.Options`: keyword list, claves conocidas, únicas y obligatorias, y valores comprobados con `ArgumentError`.
   - `OutputLimit.new(max_bytes: 32_768 ≥256, keep: :head_tail|:head|:tail, tools:, on_truncate: fn info -> hint | nil)`.
   - `RepeatGuard.new(warn_at: 3 ≥2, tools:)`.
-  - `Search.new(deferred:, max_results: 5 (1..50), name: "search_tools")`, más `Search.tools/1` en `:tools`. La búsqueda devuelve `%{"tools" => [%{"name","description"}], "message"}`.
+  - `Search.new(deferred:, max_results: 5 (1..50), name: "search_tools")`; su `tools/1` aporta `search_tools` y las diferidas al inventario. La búsqueda devuelve `%{"tools" => [%{"name","description"}], "message"}`.
   - `Advisor.new(model:, name: "consult_advisor", description:, instructions:, max_uses: 3, max_transcript_bytes: 32_000, model_settings:, timeout: 120_000)` devuelve un `%Tool{}` con un timeout 5 s mayor.
   - `Judge.output_validator(model:, criteria:, model_settings:, max_transcript_bytes: 24_000, on_error: :accept|:fail)`.
   - `Judge.approver(model:, policy:, model_settings:, escalate: fn call -> :approve|:deny, timeout: 20_000)`.
@@ -417,13 +424,14 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - Las claves átomo y string se comparan como JSON. Las colisiones, los valores no JSON y las claves repetidas en el JSON crudo (incluidas las escapadas) se rechazan con `uniqueKeys`. Motivo: Jason ya habría elegido uno de los valores.
 - El callback recibe el mapa original. Las tools integradas normalizan a claves string con `with_string_keys`. Motivo: compatibilidad con callbacks del host.
 - El conjunto ejecutable es el ofrecido en cada petición, ya preparado tras los hooks. El inventario completo no autoriza una tool omitida. Motivo: Search y la selección por capability no deben abrir autoridad.
-- `before_tool_execute` no puede cambiar la identidad de la call (id, nombre, kind, metadata) y sus argumentos se revalidan antes de los permisos. Si se rechazan, el modelo ve un aviso fijo.
-- `after_tool_execute` solo puede cambiar `content`, que se revalida como JSON. El outcome bruto se confirma antes del hook. Motivo: un fallo del hook no borra un efecto ya ocurrido.
+- `before_tool_call` no puede cambiar la identidad de la call (id, nombre, kind, metadata): intentarlo es `{:capability_failed, mod, :before_tool_call, {:read_only, campo}}`. Los argumentos efectivos se revalidan y la autoridad (Permissions, ancestros, `:approve` o la continuación) decide sobre la call efectiva tras todos los hooks. Si se rechazan, el modelo ve un aviso fijo.
+- `after_tool_call` solo puede cambiar `content`, que se revalida como JSON. El outcome bruto se confirma antes del hook. Motivo: un fallo del hook no borra un efecto ya ocurrido.
+- Política fuera de la cadena: `ModelRequest.tools ⊆ inventory` (los mismos structs) o `{:unknown_tool, n}` antes del IO; límites, plazo, concurrencia y retención al admitir y antes del despacho. Motivo: un hook no puede abrir autoridad ni presupuesto.
 - No hay replay automático: una excepción, timeout o exit da `:unknown` y el run falla. `{:retry, msg}`/`ModelRetry` sirve solo para un rechazo corregible antes del efecto; `{:tool_error, msg}` es un resultado confirmado.
 - Una causa fatal (`{:error, r}`, `{:unknown, r}`, excepción) no entra en el historial ni en la petición al proveedor: solo en `RunError`. Motivo: puede llevar datos privados del host.
 - Lote: se recogen todos los outcomes antes de decidir, los resultados mantienen el orden del modelo y cada call obtiene una resolución.
-- Los contadores `tool_retries`, `output_retries_used`, `run_step`, `tool_calls`, `max_steps` y `agent.output_retries` se restauran tras cada hook de Model, y los controles se revalidan tras la selección. Motivo: un hook no puede reponer presupuestos.
-- El changeset Ecto es la autoridad final de la salida. No hay fallback entre modos ni reparación de JSON. Un schema native inválido tras un hook falla con `{:invalid_output_schema, _}` sin reintento: es configuración, no un dato del modelo.
+- Los contadores (`tool_retries`, `output_retries_used`, `run_step`, `tool_calls`, `max_steps`, `output_retries`) no forman parte de `ModelRequest` ni de la respuesta que ve un hook. Motivo: un hook no puede reponer presupuestos.
+- El changeset Ecto es la autoridad final de la salida. No hay fallback entre modos ni reparación de JSON. La salida (`req.output`) es de lectura para los hooks; la validación de `{:invalid_output_schema, _}` antes del IO se mantiene.
 - Revisores:
   - Reciben un transcript de texto acotado, sin datos de replay del proveedor.
   - Una salida nunca se acepta sin revisar si la revisión se cortó por deadline, límites, concurrencia, contabilidad estricta o cancelación (`judge.ex:283-302`).
@@ -442,11 +450,11 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - `{:error, r}` de una tool es fatal para el run. Vuelven al modelo `{:retry, msg}`/`ModelRetry` (reintento corregible) y `{:tool_error, msg}` (resultado final). MCP `isError`, Memory, Skills, Advisor y Jobs usan `:tool_error`.
 - `timeout` y `concurrency` por tool: las calls paralelas consecutivas forman grupo, una exclusiva corre sola y cada tarea se acota por el deadline del run. Superar el timeout da `:unknown`.
 - `deftool`/`tool_plain` derivan el esquema del typespec: todos los parámetros son requeridos, los rangos literales dan `minimum`/`maximum`, `byte()`=0..255, `nonempty_list` da `minItems: 1` y un mapa literal con átomos da propiedades requeridas y `additionalProperties` abiertas. Se conservan las guardas `when`, sin reflejarlas, y el `@doc` se captura al compilar.
-- OutputLimit, RepeatGuard y Search son capabilities opt-in sobre hooks existentes: el núcleo no trunca ni bloquea.
+- OutputLimit, RepeatGuard y Search son capabilities opt-in: el núcleo no trunca ni bloquea.
 - `tools: {:except, names}` evita que una tool añadida después escape a un filtro por lista.
 - Search clasifica en local: nombre ×3 más descripción, después nombres de argumentos y después sus descripciones. Acepta nombres exactos separados por comas o espacios y sugiere hasta 200 si no encuentra nada. Si OutputLimit acorta su resultado, recalcula desde la consulta registrada. Sin embeddings.
 - Judge usa un veredicto de una línea en texto, válido con cualquier modelo. Un formato inválido recibe un recordatorio con el estado de modelo devuelto. El validador usa `run_child/4`; el aprobador ejecuta un run separado dentro del timeout de la tool.
-- Ordenación: `[search, compaction]`, RepeatGuard después de compaction y OutputLimit después de los hooks que necesitan el resultado completo.
+- Ordenación: `[search, compaction]`, RepeatGuard después de compaction y OutputLimit **antes** de las capabilities cuyo `after_tool_call` necesita el resultado completo (los after corren en orden inverso).
 - Opciones: un único helper interno, `ExAgent.Options`, sustituye a `Keyword.validate`, `Options.unique`+`struct!` y `struct!` sueltos; la precedencia se expresa con `Keyword.merge/2`.
 
 **Límites conocidos.**
@@ -1140,7 +1148,7 @@ permisos y continuación.
 **Módulos.**
 - `ExAgent.Memory`: behaviour de backend, `tool/2`, `preload/3`, `files/2`, `update/3` y `clear/2`. `Memory.Files` (privado) contiene los comandos puros.
 - `Memory.ETS` (tabla por defecto, atajo `:ets`, versiones únicas por VM) y `Memory.Postgres` (Repo del host, `migrate/2`).
-- `ExAgent.Compaction`: behaviour y `estimate_tokens/1`. Además `Compaction.Summary`, `Compaction.Capability`, `Compaction.Memo` y los privados `Estimate` y `Projection`.
+- `ExAgent.Compaction`: behaviour, `capability/2` y `estimate_tokens/1`. Además `Compaction.Summary`, `Compaction.Memo` y los privados `Compaction.Capability`, `Estimate` y `Projection`.
 - `ExAgent.Skill` (+ `Frontmatter` privado), `ExAgent.Skills`, `Skills.Gate` y `Skills.Restore`.
 - `ExAgent.MCP.Client` (GenServer dueño del transporte), `MCP.Protocol` (JSON-RPC puro y `to_tool/3`), `MCP.StreamableHTTP` (+ `Message`, `SSE`) y `MCP.Binding` (privado).
 
@@ -1166,11 +1174,11 @@ permisos y continuación.
 - Formato en Postgres: `scope` (PK), `version bigint` (secuencia `<tabla>_version_seq`), `data` (JSON en texto) y `updated_at`. La tabla es `exagent_memory` o `{Repo, table: nombre}`, de hasta 48 caracteres `[A-Za-z0-9_]`.
 
 *Compactación.*
-- `compact(messages, opts) :: {:ok, msgs} | {:no_change} | {:error, t}`.
-- `Summary.capability/1` construye la capability validada (`:summarize` obligatoria; `ArgumentError`). El struct `%Compaction.Capability{compactor:, opts:}` escrito a mano sigue funcionando sin validar; actúa en `before_model_request` y solo escribe `request_messages`. Parte del override previo o, si no hay, de la historia.
-  - Un error, `{:no_change}` o una proyección inválida dejan el estado como estaba y no avisan al host.
+- `compact(messages, opts, ctx) :: {:ok, msgs} | {:no_change} | {:error, t}`, con `ctx = %{deadline, params, run_id, step}`; `validate(opts) :: :ok | {:error, t}` opcional.
+- `Compaction.capability(compactor, opts)` exige un módulo cargado con `compact/3` y una keyword list, llama a `validate/1` si existe (Summary: `:summarize` obligatoria y opciones conocidas) y lanza `ArgumentError`. Actúa en `before_model_request` y solo escribe `req.messages`, partiendo de la proyección entrante (la de una capability anterior o la historia).
+  - Un error, `{:no_change}` o una proyección inválida dejan la proyección entrante intacta; el run sigue.
   - Propaga la cancelación del stream.
-  - La única señal es el span OTel `exagent.compaction` (`changed`, `input_messages`, `output_messages`): no hay `Event` ni telemetría propia.
+  - Telemetría `[:exagent, :compaction, :stop]` por petición: `%{duration, input_messages, output_messages}` y `%{run_id, step, compactor, status ∈ :compacted|:no_change|:error, error}`, con `error` como diagnóstico acotado y sin contenido. Sigue el span OTel `exagent.compaction`.
 - `Summary`:
   - Opciones: `:threshold_tokens` (4000), `:keep_recent` (6 mensajes o `{:turns, n}` con n ≥ 1), `:summarize`, `:token_counter` y `:memo`.
   - `:summarize` es `fn old` o `fn old, deadline`, con el instante monotónico en ms o `nil`. Devuelve texto UTF-8 con algún carácter no blanco, `{:no_change}` o `{:error, r}`; el texto en blanco da `:invalid_summary`.
@@ -1182,11 +1190,11 @@ permisos y continuación.
 - `%Skill{name, description, content, path, tools, frontmatter}`. Funciones: `new/1` (lanza), `parse/2`, `from_dir/2` (`{:invalid_skill, dir, r}`), `instructions/1` (si `content` es `nil` relee `SKILL.md`; `:name_changed`) y `validate/1`.
   - Errores de `validate/1`: `{:invalid_name, n}`, `:missing_description`, `:description_too_long`, `:missing_content` e `:invalid_tools`.
   - El nombre se normaliza a NFKC: 1..64 puntos de código, minúsculas y guiones simples. La descripción tiene como máximo 1024 caracteres y el cuerpo debe ser UTF-8.
-- `Skills`: `from_dir/2` y `from_dir!/2` (`tools: %{nombre => [Tool]}`), `validate/1`, `tools/2` (única opción `max_file_bytes`, 256 KiB por defecto), `capabilities/1` → `%{gate, restore}` y `loaded/1`.
+- `Skills`: `from_dir/2` y `from_dir!/2` (`tools: %{nombre => [Tool]}`), `validate/1`, `tools/2` (única opción `max_file_bytes`, 256 KiB por defecto), `capabilities/2` → `%{gate, restore}` (el `Gate` aporta las tools de skills con `tools/1`) y `loaded/1`.
 - `ExAgent.new(skills:)` añade:
   - la tool `load_skill`, con el catálogo en su descripción, `enum` de nombres y `max_retries: 2`;
   - `read_skill_file`, si alguna skill tiene ruta;
-  - las tools condicionadas y las capabilities `[Gate | caps] ++ [Restore]`.
+  - las tools condicionadas, a través del `Gate`, y las capabilities `[Gate | caps] ++ [Restore]`.
   Reserva `load_skill`, `read_skill_file` y `final_result`; un choque lanza `ArgumentError`.
 - Una carga devuelve `<skill name="…">cuerpo, ficheros (≤200, «(list truncated)») y «Tools now available»</skill>`. Si falla, devuelve `ModelRetry`.
 
@@ -1300,6 +1308,27 @@ Una entrada por decisión de contrato tomada desde la 3.0, la más reciente
 arriba. Formato: título con fecha, y luego problema, decisión, alternativas
 descartadas, impacto y migración, y evidencia (§2.2), en 5–15 líneas. Las
 decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/design-history.md).
+
+### 2026-11-23 — Capability v2: paquete, hooks por fases y `ModelRequest` (K4)
+
+- **Problema:** los hooks 2.x recibían y devolvían el `%Run{}` interno, así que cualquier campo era contrato
+  de hecho y el runtime tenía que restaurar contadores tras cada hook; las tools que aportaba una capability
+  se inyectaban en `params.function_tools` y no existían para `new/1`, la restauración ni las huellas; los
+  after corrían en orden de lista; un fallo era `{:tool_hook_failed, n, r}` o `:tool_call_identity_changed`;
+  la compactación fallida era invisible y un compactador propio no veía el plazo.
+- **Decisión:** behaviour con callbacks opcionales por fases (sin `wrap_*`): paquete `tools/1`, `settings/1`,
+  `instructions/2` resuelto en `new/1`; `%ModelRequest{}` público con cuatro campos escribibles; `before_*` en
+  orden y `after_*`/`on_*_error` al revés; política fuera de la cadena (identidad, schema, autoridad tras los
+  hooks, `tools ⊆ inventory`, límites, retención); `{:capability_failed, mod, hook, r}` con `{:read_only, campo}`
+  en vez de ignorar en silencio; guard 2.x en compilación y en `new/1`; `compact/3` con `ctx`,
+  `Compaction.capability/2` y `[:compaction, :stop]`; `RunContext.deadline` aditivo.
+- **Alternativas:** `wrap_*` con `next` (el journal corta en fases y un `next` doble sería replay); `tools/2`
+  por run (huellas dependientes de `deps`); mantener un adaptador 2.x (sin consumidor que no migre con un
+  renombrado, y un hook inerte sería peor que un error).
+- **Impacto y migración:** `[Unreleased]` del changelog y `guides/migration.md`. Sin formatos persistidos
+  nuevos: las huellas de `definition/1` no cambian y el código persistido de evidencia sigue siendo
+  `"tool_hook_failed"`. Fuera de alcance (cortes 10–11): `{:skip, _}`, `{:recover, _}`, deny de capability.
+- **Evidencia:** `test/exagent/capability_v2_test.exs`, suites existentes migradas y `bin/check --partitions 9`.
 
 ### 2026-11-23 — Vocabulario único de resultados y errores (K2 y resto de K1)
 

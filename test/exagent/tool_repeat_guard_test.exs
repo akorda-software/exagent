@@ -159,7 +159,7 @@ defmodule ExAgent.ToolRepeatGuardTest do
     guard = RepeatGuard.new(warn_at: 2, tools: ["search"])
 
     project = fn messages ->
-      RepeatGuard.before_model_request(guard, %{messages: messages, request_messages: nil}).request_messages
+      project(guard, messages, nil)
     end
 
     assert note(List.last(project.(history))) =~
@@ -233,10 +233,8 @@ defmodule ExAgent.ToolRepeatGuardTest do
 
     {:ok, restored} = ExAgent.Message.from_json(ExAgent.Message.to_json(history))
 
-    projection =
-      RepeatGuard.before_model_request(guard, %{messages: restored, request_messages: nil})
-
-    assert [^warning] = projection.request_messages |> Enum.map(&note/1) |> Enum.reject(&is_nil/1)
+    projection = project(guard, restored, nil)
+    assert [^warning] = projection |> Enum.map(&note/1) |> Enum.reject(&is_nil/1)
   end
 
   test "identical responses preserve existing request parts and get individual counts" do
@@ -281,14 +279,14 @@ defmodule ExAgent.ToolRepeatGuardTest do
     history = [user | exchange ++ exchange]
 
     project = fn projection ->
-      RepeatGuard.before_model_request(guard, %{messages: history, request_messages: projection}).request_messages
+      project(guard, history, projection)
     end
 
     assert {:ok, [summary, ^user, ^response, ^answer] = compacted} =
-             ExAgent.Compaction.Summary.compact(history,
-               threshold_tokens: 0,
-               keep_recent: 2,
-               summarize: fn _ -> "summary" end
+             ExAgent.Compaction.Summary.compact(
+               history,
+               [threshold_tokens: 0, keep_recent: 2, summarize: fn _ -> "summary" end],
+               %{deadline: nil}
              )
 
     assert [^summary, ^user, ^response, ^answer, warning] = project.(compacted)
@@ -303,15 +301,19 @@ defmodule ExAgent.ToolRepeatGuardTest do
     history = [previous | exchange] ++ history
 
     assert [^previous, ^response, ^answer, ^user, ^response, ^answer, ^response, ^answer, warning] =
-             RepeatGuard.before_model_request(guard, %{messages: history, request_messages: nil}).request_messages
+             project(guard, history, nil)
 
     assert note(warning) =~ "2 times"
     ambiguous = [rewritten | exchange]
 
-    assert RepeatGuard.before_model_request(guard, %{
-             messages: history,
-             request_messages: ambiguous
-           }).request_messages == ambiguous
+    assert project(guard, history, ambiguous) == ambiguous
+  end
+
+  # The request messages a guard produces for a history and an optional projection.
+  defp project(guard, history, projection) do
+    req = %{history: history, messages: projection || history}
+    {:ok, req} = RepeatGuard.before_model_request(guard, req, nil)
+    req.messages
   end
 
   test "invalid options are rejected" do

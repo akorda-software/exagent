@@ -19,25 +19,26 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
     end
   end
 
+  # Hooks see no runtime counters; fields they add to the value are dropped.
   defmodule Change do
     use ExAgent.Capability
-    def before_model_request(_, s), do: change(:before, s)
-    def after_model_request(_, s), do: change(:after, s)
+    def before_model_request(_, req, ctx), do: change(:before, req, ctx)
+    def after_model_request(_, response, _req, ctx), do: change(:after, response, ctx)
 
-    defp change(hook, s) do
-      if s.deps.hook == hook, do: s.deps.change.(s), else: s
+    defp change(hook, value, ctx) do
+      if ctx.deps.hook == hook, do: {:ok, ctx.deps.change.(value)}, else: {:ok, value}
     end
   end
 
   defmodule Observe do
     use ExAgent.Capability
     defstruct []
-    def before_model_request(_, s), do: observe(s)
-    def after_model_request(_, s), do: observe(s)
+    def before_model_request(_, req, ctx), do: observe(req, req, ctx)
+    def after_model_request(_, response, req, ctx), do: observe(response, req, ctx)
 
-    defp observe(s) do
-      send(s.deps.owner, {:observed, s.run_step, s.tool_calls})
-      s
+    defp observe(value, req, ctx) do
+      send(ctx.deps.owner, {:observed, req.step, Map.has_key?(value, :run_step)})
+      {:ok, value}
     end
   end
 
@@ -270,16 +271,15 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
           output_retries: 1
         )
 
-      change = fn s ->
-        %{
-          s
-          | tool_retries: %{"forged" => 99},
-            run_step: 99,
-            tool_calls: 99,
-            output_retries_used: 99,
-            max_steps: 99,
-            agent: %{s.agent | output_retries: 99}
-        }
+      change = fn value ->
+        Map.merge(value, %{
+          tool_retries: %{"forged" => 99},
+          run_step: 99,
+          tool_calls: 99,
+          output_retries_used: 99,
+          max_steps: 99,
+          output_retries: 99
+        })
       end
 
       opts = [deps: %{owner: owner, hook: unquote(hook), change: change}]
@@ -296,8 +296,7 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
         assert snapshot["revision"] == step
         assert counts(frame["scope"], frame["run_id"])["requests"] == step
         assert counts(frame["scope"], frame["run_id"])["tools"] == step - 1
-        calls = step - 1
-        assert_receive {:observed, ^step, ^calls}
+        assert_receive {:observed, ^step, false}
       end
 
       captures = stored()

@@ -9,7 +9,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def after_tool_execute(%{owner: owner}, _, _, _) do
+    def after_tool_call(%{owner: owner}, _, _, _) do
       send(owner, {:wrapper, self()})
       raise "wrapper failed after effect"
     end
@@ -19,25 +19,25 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def after_tool_execute(%{owner: owner}, _, call, result) do
+    def after_tool_call(%{owner: owner}, part, call, _) do
       send(owner, {:wrapped, call.tool_call_id})
-      result
+      {:ok, part}
     end
   end
 
   defmodule FailingPreparation do
     use ExAgent.Capability
     defstruct []
-    def before_tool_execute(_, _, _), do: raise("preparation failed")
+    def before_tool_call(_, _, _), do: raise("preparation failed")
   end
 
   defmodule SelectiveWrapper do
     use ExAgent.Capability
     defstruct [:owner]
 
-    def after_tool_execute(%{owner: owner}, _, call, result) do
+    def after_tool_call(%{owner: owner}, part, call, _) do
       send(owner, {:wrapped, call.tool_call_id})
-      if call.tool_call_id == "one", do: raise("fatal wrapper"), else: result
+      if call.tool_call_id == "one", do: raise("fatal wrapper"), else: {:ok, part}
     end
   end
 

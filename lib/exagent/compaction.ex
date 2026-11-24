@@ -7,20 +7,95 @@ defmodule ExAgent.Compaction do
   `ExAgent.Compaction.Summary` replaces older messages with an LLM-generated
   summary while keeping the most recent ones verbatim.
 
-  Compaction is wired into a run as a **capability** (see
-  `ExAgent.Compaction.Capability`) that fires on the `before_model_request`
-  hook. It changes only `request_messages`: the authoritative history remains
-  append-only and `new_messages` remains its real suffix. Compaction is opt-in and
-  does not guarantee that pinned context fits a provider's context window.
+  Compaction is wired into a run as a capability built with `capability/2`. It
+  acts in `c:ExAgent.Capability.before_model_request/3` and changes only the
+  request's `:messages`: the authoritative history remains append-only and
+  `new_messages` remains its real suffix. Compaction is opt-in and does not
+  guarantee that pinned context fits a provider's context window.
+
+      compaction =
+        ExAgent.Compaction.capability(ExAgent.Compaction.Summary,
+          threshold_tokens: 6000,
+          summarize: &MyApp.summarize/2
+        )
+
+      ExAgent.new(model: model, capabilities: [compaction])
+
+  ## Custom compactors
+
+  `compact/3` receives the projection, the options given to `capability/2` and
+  a context `%{deadline, params, run_id, step}`: the run's absolute monotonic
+  deadline in milliseconds (or `nil`), the request's
+  `ExAgent.ModelRequestParameters` (offered and output tools, native output
+  schema), the run ID and the step. Its output must preserve the original
+  instructions, the latest user request and complete, unmodified tool
+  exchanges, and must not insert new System instructions; an invalid
+  projection is treated as an error. The optional `validate/1` checks the
+  options when the capability is built.
+
+  ## Failures and telemetry
+
+  A compaction error never fails the run: the request keeps the incoming
+  projection. Every attempt emits `[:exagent, :compaction, :stop]` with
+  measurements `%{duration, input_messages, output_messages}` (`duration` in
+  native units) and metadata `%{run_id, step, compactor, status, error}`, where
+  `status` is `:compacted`, `:no_change` or `:error` and `error` is a projected
+  class such as `%{type: "invalid_summary"}` (`nil` otherwise). The metadata
+  never contains messages or summaries. Stream cancellation is propagated.
   """
 
   alias ExAgent.Message
 
   @type messages :: [Message.t()]
   @type opts :: keyword()
+  @type context :: %{
+          deadline: integer() | nil,
+          params: ExAgent.ModelRequestParameters.t(),
+          run_id: String.t() | nil,
+          step: non_neg_integer()
+        }
 
-  @callback compact(messages(), opts()) ::
+  @callback compact(messages(), opts(), context()) ::
               {:ok, messages()} | {:no_change} | {:error, term()}
+
+  @doc "Optional: check the options at construction. Return `:ok` or `{:error, reason}`, or raise `ArgumentError`."
+  @callback validate(opts()) :: :ok | {:error, term()}
+
+  @optional_callbacks validate: 1
+
+  @doc """
+  Build the capability that compacts each request with `compactor`.
+
+  `compactor` must be a loaded module implementing `c:compact/3`, and `opts`
+  a keyword list, checked by the compactor's `c:validate/1` when it exports
+  one (`ExAgent.Compaction.Summary` does). Invalid values raise
+  `ArgumentError` before any run.
+  """
+  @spec capability(module(), opts()) :: ExAgent.Capability.t()
+  def capability(compactor, opts \\ []) do
+    label = "Compaction.capability"
+
+    ExAgent.Options.check!(
+      is_atom(compactor) and Code.ensure_loaded?(compactor) and
+        function_exported?(compactor, :compact, 3),
+      label,
+      :compactor,
+      "a loaded module implementing ExAgent.Compaction.compact/3"
+    )
+
+    ExAgent.Options.check!(Keyword.keyword?(opts), label, :opts, "a keyword list")
+
+    if function_exported?(compactor, :validate, 1) do
+      ExAgent.Options.check!(
+        compactor.validate(opts) == :ok,
+        label,
+        :opts,
+        "options accepted by #{inspect(compactor)}.validate/1"
+      )
+    end
+
+    struct(ExAgent.Compaction.Capability, compactor: compactor, opts: opts)
+  end
 
   @doc """
   A rough context estimate using content bytes / 4 plus message/part overhead.
@@ -72,7 +147,7 @@ defmodule ExAgent.Compaction.Summary do
     * `:summarize` — a function of the old messages, optionally taking the
       effective run deadline as its second argument. The deadline is an absolute
       monotonic millisecond timestamp on this node, or `nil` when the run has
-      no deadline or the caller uses `compact/2` directly. Required to compact; if
+      no deadline (`ctx.deadline` of `compact/3`). Required to compact; if
       absent, the projection is left untouched. Return valid UTF-8 text with
       at least one non-whitespace character, `{:no_change}` or `{:error, reason}`.
       Blank or invalid text returns `{:error, :invalid_summary}`.
@@ -112,12 +187,13 @@ defmodule ExAgent.Compaction.Summary do
 
   ## Wiring
 
-  Build the capability with `capability/1`, which validates the options above.
-  Supply a trusted, explicitly configured `model` and `summarizer_agent`; ReqLLM
-  credentials and tool/stream qualification belong to those instances.
+  Build the capability with `ExAgent.Compaction.capability/2`, which validates
+  the options above. Supply a trusted, explicitly configured `model` and
+  `summarizer_agent`; ReqLLM credentials and tool/stream qualification belong
+  to those instances.
 
       compaction =
-        ExAgent.Compaction.Summary.capability(
+        ExAgent.Compaction.capability(ExAgent.Compaction.Summary,
           threshold_tokens: 6000,
           keep_recent: 8,
           summarize: fn old, deadline ->
@@ -130,9 +206,8 @@ defmodule ExAgent.Compaction.Summary do
 
       ExAgent.new(model: model, capabilities: [compaction])
 
-  A hand-built `%ExAgent.Compaction.Capability{compactor: ExAgent.Compaction.Summary,
-  opts: opts}` still works but is not validated: invalid options then leave the
-  projection unchanged at run time, without an error.
+  A failing `:summarize` leaves the projection unchanged and is reported by
+  `[:exagent, :compaction, :stop]` with `status: :error`.
   """
 
   @behaviour ExAgent.Compaction
@@ -143,13 +218,11 @@ defmodule ExAgent.Compaction.Summary do
   @options [:threshold_tokens, :keep_recent, :summarize, :token_counter, :memo]
 
   @doc """
-  Build a validated compaction capability that uses this compactor.
-
-  Takes the options documented above; `:summarize` is required. Unknown,
+  Check the options documented above; `:summarize` is required. Unknown,
   duplicate or missing options and invalid values raise `ArgumentError`.
   """
-  @spec capability(keyword()) :: ExAgent.Compaction.Capability.t()
-  def capability(opts) do
+  @impl true
+  def validate(opts) do
     label = "Compaction.Summary"
     opts = Options.validate!(opts, label, @options, [:summarize])
     summarize = opts[:summarize]
@@ -170,15 +243,16 @@ defmodule ExAgent.Compaction.Summary do
     Options.check!(counter?, label, :token_counter, "a function of arity 1")
     memo = "an ExAgent.Compaction.Memo pid or registered name"
     Options.check!(valid_memo?(opts[:memo]), label, :memo, memo)
-    struct(ExAgent.Compaction.Capability, compactor: __MODULE__, opts: opts)
+    :ok
   end
 
-  @doc "Compact a history with the configured summarizer. A two-argument summarizer receives `nil` for the deadline."
+  @doc """
+  Compact a projection with the configured summarizer. A two-argument
+  summarizer receives `ctx.deadline` (`nil` without one).
+  """
   @impl true
-  def compact(messages, opts), do: compact(messages, opts, nil)
-
-  @doc false
-  def compact(messages, opts, deadline) do
+  def compact(messages, opts, ctx) do
+    deadline = Map.get(ctx, :deadline)
     threshold = opts[:threshold_tokens] || 4000
     keep = opts[:keep_recent] || 6
     summarize = opts[:summarize]
@@ -375,112 +449,117 @@ defmodule ExAgent.Compaction.Summary do
 end
 
 defmodule ExAgent.Compaction.Capability do
-  @moduledoc """
-  A capability that compacts only the projection sent by `before_model_request`.
-
-  It accepts the current `request_messages` override, or the full authoritative
-  history when no override exists, so it can compact growth within a run without
-  undoing an earlier capability's redaction. It never changes `messages` or
-  `first_new_message_index`. Errors, no-change and invalid projections leave the
-  incoming state unchanged; stream cancellation is propagated.
-
-  Custom compactors retain `compact/2`, but must preserve original instructions,
-  the latest user request and complete, unmodified tool exchanges. They must not
-  insert new System instructions. With the built-in Summary/default counter,
-  advertised tool definitions and the native output schema also contribute
-  to the rough estimate.
-  A supplied `:token_counter` retains its one-argument interface and owns its
-  entire estimate; capture tool definitions and the output schema when needed.
-
-  Add it to an agent's `:capabilities`. For the built-in compactor, build it
-  with `ExAgent.Compaction.Summary.capability/1`, which validates its options:
-
-      ExAgent.Compaction.Summary.capability(
-        threshold_tokens: 6000,
-        keep_recent: 8,
-        summarize: &my_summarize/1
-      )
-
-  A custom compactor uses the struct directly:
-
-      %ExAgent.Compaction.Capability{compactor: MyApp.Compactor, opts: [...]}
-  """
+  @moduledoc false
+  # Built only by ExAgent.Compaction.capability/2. It compacts the request
+  # projection, which may already carry an earlier capability's redaction, and
+  # never the history. A failure keeps the incoming projection and is visible
+  # in [:exagent, :compaction, :stop]; stream cancellation is propagated.
 
   use ExAgent.Capability
+
+  alias ExAgent.Compaction.{Estimate, Projection}
+  alias ExAgent.ModelRequestParameters
+  alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   defstruct [:compactor, :opts]
 
   @type t :: %__MODULE__{compactor: module(), opts: keyword()}
 
   @impl true
-  def before_model_request(%__MODULE__{compactor: mod, opts: opts} = _cap, state) do
-    source = state.request_messages || state.messages
-    opts = counter_options(mod, opts || [], state)
+  def before_model_request(%__MODULE__{compactor: mod, opts: opts}, req, ctx) do
+    source = req.messages
+    start = System.monotonic_time()
+
+    params = %ModelRequestParameters{
+      function_tools: req.tools,
+      output_tools: req.output.tools,
+      output_mode: req.output.mode,
+      output_object: req.output.object,
+      final_step: req.final_step,
+      deadline: ctx.deadline
+    }
+
+    context = %{deadline: ctx.deadline, params: params, run_id: ctx.run_id, step: req.step}
 
     result =
-      ExAgent.Observability.OpenTelemetry.around(
-        Map.get(state, :observability),
+      Observability.around(
+        ctx.observability,
         :compaction,
-        ExAgent.Observability.OpenTelemetry.ids(state),
-        Map.get(state, :trace_context),
+        Observability.ids(ctx),
+        ctx.trace_context,
         fn operation ->
-          with {:ok, _groups} <- ExAgent.Compaction.Projection.groups(source),
-               {:ok, compacted} <- compact(mod, source, opts, state) do
-            ExAgent.Observability.OpenTelemetry.attributes(operation, %{
-              "exagent.compaction.changed" => compacted != source,
-              "exagent.compaction.input_messages" => length(source),
-              "exagent.compaction.output_messages" => length(compacted)
-            })
+          result =
+            protected_compact(mod, source, counter_options(mod, opts || [], params), context)
 
-            {:ok, compacted}
-          else
-            {:no_change} ->
-              ExAgent.Observability.OpenTelemetry.attributes(operation, %{
-                "exagent.compaction.changed" => false
-              })
+          Observability.attributes(operation, %{
+            "exagent.compaction.changed" => match?({:ok, _}, result),
+            "exagent.compaction.input_messages" => length(source),
+            "exagent.compaction.output_messages" => length(elem_messages(result, source))
+          })
 
-              {:no_change}
-
-            other ->
-              other
-          end
+          result
         end
       )
 
-    with {:ok, compacted} <- result do
-      %{state | request_messages: compacted}
+    {status, error} =
+      case result do
+        {:ok, _} -> {:compacted, nil}
+        {:no_change} -> {:no_change, nil}
+        {:error, reason} -> {:error, ExAgent.ErrorProjection.diagnostic(reason)}
+      end
+
+    ExAgent.Telemetry.execute(
+      [:compaction, :stop],
+      %{
+        duration: System.monotonic_time() - start,
+        input_messages: length(source),
+        output_messages: length(elem_messages(result, source))
+      },
+      %{run_id: ctx.run_id, step: req.step, compactor: mod, status: status, error: error}
+    )
+
+    {:ok, %{req | messages: elem_messages(result, source)}}
+  end
+
+  defp elem_messages({:ok, compacted}, _source), do: compacted
+  defp elem_messages(_result, source), do: source
+
+  # Every output, also a custom compactor's, must be a valid projection of
+  # its input; an identical result is no change.
+  defp protected_compact(mod, source, opts, context) do
+    with {:ok, _groups} <- Projection.groups(source),
+         {:ok, compacted} <- mod.compact(source, opts, context),
+         :ok <- valid_output(mod, source, compacted) do
+      if compacted == source, do: {:no_change}, else: {:ok, compacted}
     else
-      _ -> state
+      {:no_change} -> {:no_change}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_compaction_result}
     end
   rescue
-    _ -> state
+    error -> {:error, {:compaction_failed, error}}
   catch
     :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
-    _, _ -> state
+    kind, reason -> {:error, {:compaction_failed, {kind, reason}}}
   end
 
-  # Summary validates new and merged projections before storing them, and
-  # validates the entire current projection on every memo hit.
-  defp compact(ExAgent.Compaction.Summary, source, opts, %{execution_scope: %{deadline: deadline}}),
-       do: ExAgent.Compaction.Summary.compact(source, opts, deadline)
+  # Summary validates every candidate projection it returns (memo hits too).
+  defp valid_output(ExAgent.Compaction.Summary, _source, compacted) when is_list(compacted),
+    do: :ok
 
-  defp compact(ExAgent.Compaction.Summary, source, opts, _state),
-    do: ExAgent.Compaction.Summary.compact(source, opts)
+  defp valid_output(_mod, source, compacted) when is_list(compacted),
+    do: Projection.validate(source, compacted)
 
-  defp compact(mod, source, opts, _state) do
-    with {:ok, compacted} <- mod.compact(source, opts),
-         :ok <- ExAgent.Compaction.Projection.validate(source, compacted),
-         do: {:ok, compacted}
-  end
+  defp valid_output(_mod, _source, _compacted), do: {:error, :invalid_compaction_result}
 
-  defp counter_options(ExAgent.Compaction.Summary, opts, state) do
+  defp counter_options(ExAgent.Compaction.Summary, opts, params) do
     if opts[:token_counter] do
       opts
     else
-      overhead = ExAgent.Compaction.Estimate.request_parameters(Map.get(state, :params) || %{})
+      overhead = Estimate.request_parameters(params)
       Keyword.put(opts, :token_counter, &(ExAgent.Compaction.estimate_tokens(&1) + overhead))
     end
   end
 
-  defp counter_options(_mod, opts, _state), do: opts
+  defp counter_options(_mod, opts, _params), do: opts
 end

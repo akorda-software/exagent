@@ -1,8 +1,8 @@
 defmodule G2.InputBudget do
   use ExAgent.Capability
   @limit 16_384
-  def measure(state) do
-    messages = state.request_messages || state.messages
+  def measure(req) do
+    messages = req.messages
 
     tool = fn t ->
       %{
@@ -19,17 +19,16 @@ defmodule G2.InputBudget do
 
     projection = %{
       messages_json: ExAgent.Message.to_json(messages),
-      instructions: Enum.map(state.params.instructions, & &1.content),
-      function_tools: Enum.map(state.params.function_tools, tool),
-      output_tools: Enum.map(state.params.output_tools, tool),
-      native_schema: if(state.params.output_object, do: state.params.output_object.json_schema)
+      function_tools: Enum.map(req.tools, tool),
+      output_tools: Enum.map(req.output.tools, tool),
+      native_schema: if(req.output.object, do: req.output.object.json_schema)
     }
 
     {byte_size(Jason.encode!(projection)), length(messages)}
   end
 
-  def before_model_request(_, state) do
-    {bytes, count} = measure(state)
+  def before_model_request(_, req, _ctx) do
+    {bytes, count} = measure(req)
     accepted = bytes <= @limit and count <= 10
 
     File.write!(
@@ -39,6 +38,6 @@ defmodule G2.InputBudget do
     )
 
     unless accepted, do: raise("synthetic input budget exceeded before model IO")
-    state
+    {:ok, req}
   end
 end

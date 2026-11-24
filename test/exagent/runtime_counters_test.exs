@@ -1,20 +1,22 @@
 defmodule ExAgent.RuntimeCountersTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Capabilities, Tool}
+  alias ExAgent.Tool
   alias ExAgent.Message.Part
 
+  # Counters, limits and retry budgets are not part of `ExAgent.ModelRequest`
+  # or the response a hook sees: hooks can neither read nor replenish them.
   defmodule Change do
     use ExAgent.Capability
     defstruct []
-    def before_model_request(_, state), do: change(:before, state)
-    def after_model_request(_, state), do: change(:after, state)
+    def before_model_request(_, req, ctx), do: change(:before, req, ctx)
+    def after_model_request(_, response, _req, ctx), do: change(:after, response, ctx)
 
-    defp change(hook, state) do
-      if state.deps.hook == hook do
-        send(state.deps.owner, {:confirmed, hook, state})
-        state.deps.change.(state)
+    defp change(hook, value, ctx) do
+      if ctx.deps.hook == hook do
+        send(ctx.deps.owner, {:confirmed, hook, value})
+        ctx.deps.change.(value)
       else
-        state
+        {:ok, value}
       end
     end
   end
@@ -22,19 +24,13 @@ defmodule ExAgent.RuntimeCountersTest do
   defmodule Observe do
     use ExAgent.Capability
     defstruct []
-    def before_model_request(_, state), do: observe(:before, state)
-    def after_model_request(_, state), do: observe(:after, state)
+    def before_model_request(_, req, ctx), do: observe(:before, req, req, ctx)
+    def after_model_request(_, response, req, ctx), do: observe(:after, response, req, ctx)
 
-    defp observe(hook, state) do
-      send(state.deps.owner, {:observed, hook, state})
-      state
+    defp observe(hook, value, req, ctx) do
+      send(ctx.deps.owner, {:observed, hook, req.step, value})
+      {:ok, value}
     end
-  end
-
-  defmodule Generic do
-    use ExAgent.Capability
-    def before_model_request(_, state), do: Map.put(state, :tool_retries, :host)
-    def after_model_request(_, state), do: Map.put(state, :run_step, :host)
   end
 
   defp call(id, mode) do
@@ -74,43 +70,37 @@ defmodule ExAgent.RuntimeCountersTest do
     ExAgent.run(agent, "input", deps: %{owner: self(), hook: hook, change: change})
   end
 
-  defp counters(state) do
-    {state.tool_retries, state.output_retries_used, state.run_step, state.tool_calls,
-     state.max_steps, state.agent.output_retries}
-  end
+  @forged %{
+    tool_retries: %{"effect" => 0},
+    output_retries_used: 0,
+    run_step: 0,
+    tool_calls: 0,
+    max_steps: 100,
+    output_retries: 100
+  }
+
+  defp forge(value), do: {:ok, Map.merge(value, @forged)}
 
   defp caps(:module), do: [Change, %Observe{}]
   defp caps(:struct), do: [%Change{}, Observe]
-  defp value(:reset), do: %{}
-  defp value(:foreign), do: %{"foreign" => 4}
-  defp alter(state, :tool_retries), do: %{state | tool_retries: %{"foreign" => 99}}
-  defp alter(state, :output_retries), do: %{state | agent: %{state.agent | output_retries: 99}}
-  defp alter(state, key), do: Map.replace!(state, key, 99)
 
-  for hook <- [:before, :after],
-      field <- [
-        :tool_retries,
-        :output_retries_used,
-        :run_step,
-        :tool_calls,
-        :max_steps,
-        :output_retries
-      ],
-      form <- [:module, :struct] do
-    test "#{hook} #{field} preserved between callbacks (#{form}) through retry and reset" do
+  for hook <- [:before, :after], form <- [:module, :struct] do
+    test "#{hook} forged counter fields are dropped between callbacks (#{form})" do
       hook = unquote(hook)
-      field = unquote(field)
-      caps = caps(unquote(form))
-      change = &alter(&1, field)
 
-      assert {:ok, %{output: "done"}} =
-               run([call("a", "retry"), call("b", "ok"), "done"], hook, change, caps: caps)
+      assert {:ok, result} =
+               run([call("a", "retry"), call("b", "ok"), "done"], hook, &forge/1,
+                 caps: caps(unquote(form))
+               )
 
-      for {step, retries, calls} <- [{1, %{}, 0}, {2, %{"effect" => 1}, 1}, {3, %{}, 2}] do
+      assert result.output == "done"
+      assert {result.request_count, result.run_step, result.tool_calls} == {3, 3, 2}
+
+      for step <- 1..3 do
         assert_receive {:confirmed, ^hook, confirmed}
-        assert_receive {:observed, ^hook, observed}
-        assert counters(confirmed) == {retries, 0, step, calls, 5, 1}
-        assert counters(observed) == counters(confirmed)
+        assert_receive {:observed, ^hook, ^step, observed}
+        refute Map.has_key?(confirmed, :run_step)
+        refute Map.has_key?(observed, :run_step) or Map.has_key?(observed, :tool_retries)
       end
 
       assert_receive {:effect, "retry"}
@@ -119,33 +109,10 @@ defmodule ExAgent.RuntimeCountersTest do
     end
   end
 
-  for hook <- [:before, :after], mutation <- [:reset, :foreign] do
-    @tag :causal
-    test "causal #{hook} tool counter #{mutation} cannot reach the next callback" do
-      hook = unquote(hook)
-      value = value(unquote(mutation))
-      change = fn state -> %{state | tool_retries: value} end
-      assert {:ok, _} = run([call("a", "retry"), "done"], hook, change)
-      assert_receive {:observed, ^hook, %{run_step: 1}}
-      assert_receive {:observed, ^hook, %{run_step: 2, tool_retries: %{"effect" => 1}}}
-    end
-  end
-
-  test "generic maps retain transformations without runtime fields being invented" do
-    assert Capabilities.before_model_request([Generic], %{}) == %{tool_retries: :host}
-
-    assert Capabilities.after_model_request([Generic], %{agent: nil}) == %{
-             agent: nil,
-             run_step: :host
-           }
-  end
-
   for hook <- [:before, :after] do
     test "#{hook} cannot replenish exhausted tool retries" do
-      change = fn state -> %{state | tool_retries: %{}} end
-
       assert {:error, error} =
-               run([call("a", "retry"), call("b", "retry"), "extra"], unquote(hook), change)
+               run([call("a", "retry"), call("b", "retry"), "extra"], unquote(hook), &forge/1)
 
       assert inspect(error.reason) =~ "tool_retries_exhausted"
       assert error.partial.request_count == 2
@@ -155,10 +122,8 @@ defmodule ExAgent.RuntimeCountersTest do
     end
 
     test "#{hook} cannot replenish max_steps or run_step" do
-      change = fn state -> %{state | run_step: 0, max_steps: 100} end
-
       assert {:error, %{reason: {:max_steps_exceeded, 1}, partial: partial}} =
-               run([call("a", "ok"), "extra"], unquote(hook), change, max_steps: 1)
+               run([call("a", "ok"), "extra"], unquote(hook), &forge/1, max_steps: 1)
 
       assert partial.request_count == 1
       assert partial.run_step == 1
@@ -166,10 +131,8 @@ defmodule ExAgent.RuntimeCountersTest do
     end
 
     test "#{hook} cannot replenish tool_calls under a real admission limit" do
-      change = fn state -> %{state | tool_calls: 0} end
-
       assert {:error, error} =
-               run([call("a", "ok"), call("b", "ok"), "extra"], unquote(hook), change,
+               run([call("a", "ok"), call("b", "ok"), "extra"], unquote(hook), &forge/1,
                  usage_limits: %ExAgent.UsageLimits{tool_calls_limit: 1}
                )
 
@@ -187,12 +150,8 @@ defmodule ExAgent.RuntimeCountersTest do
         "not typed"
       end
 
-      change = fn state ->
-        %{state | output_retries_used: 0, agent: %{state.agent | output_retries: 100}}
-      end
-
       assert {:error, error} =
-               run([invalid, invalid, invalid], unquote(hook), change,
+               run([invalid, invalid, invalid], unquote(hook), &forge/1,
                  output: ExAgent.CompositionOutputSuccessFixture.Output
                )
 
@@ -201,35 +160,56 @@ defmodule ExAgent.RuntimeCountersTest do
       assert_receive :model_io
       assert_receive :model_io
       refute_receive :model_io
-      assert_receive {:observed, _, %{output_retries_used: 1, run_step: 2}}
+      assert_receive {:observed, _, 2, _}
     end
 
     test "#{hook} invalid results are not repaired and later hooks and tool IO do not run" do
       owner = self()
+      hook = unquote(hook)
+      name = :"#{hook}_model_request"
+      # The observer runs after the changing hook: before hooks run in list
+      # order, after hooks in reverse.
+      caps = observed_after_change(hook)
 
       script = fn _, _ ->
         send(owner, :model_io)
         call("a", "ok")
       end
 
-      for change <- [
-            fn _ -> nil end,
-            fn _ -> %{} end,
-            fn s -> %{s | agent: nil} end,
-            fn s -> %{s | agent: Map.delete(s.agent, :output_retries)} end,
-            fn s -> Map.delete(s, :tool_retries) end,
-            fn _ -> raise "bad callback" end
+      read_only = read_only_cause(hook)
+
+      for {change, reason} <- [
+            {fn _ -> nil end, :invalid_return},
+            {fn _ -> {:ok, %{}} end, :invalid_return},
+            {fn _ -> {:error, :refused} end, :refused},
+            {fn v -> {:ok, %{v | parts: :none}} end, nil},
+            {fn
+               %{step: _} = v ->
+                 {:ok, %{v | step: 99}}
+
+               v ->
+                 {:ok, %{v | usage: %ExAgent.Message.Usage{input_tokens: 99, output_tokens: 99}}}
+             end, read_only},
+            {fn _ -> raise "bad callback" end, nil}
           ] do
-        assert {:error, _} = run([script], unquote(hook), change)
-        refute_receive {:observed, unquote(hook), _}
+        assert {:error, error} = run([script], hook, change, caps: caps)
+        assert {:capability_failed, Change, ^name, cause} = error.reason
+        if reason, do: assert(cause == reason)
+        refute_receive {:observed, ^hook, _, _}
         refute_receive {:effect, _}
       end
 
-      if unquote(hook) == :before, do: refute_received(:model_io)
+      if model_io_refuted?(hook), do: refute_received(:model_io)
     end
   end
 
-  test "legitimate selection, agent edits, projection and response transformations survive" do
+  defp observed_after_change(:before), do: [Change, %Observe{}]
+  defp observed_after_change(:after), do: [%Observe{}, Change]
+  defp read_only_cause(:before), do: {:read_only, :step}
+  defp read_only_cause(:after), do: {:read_only, :usage}
+  defp model_io_refuted?(hook), do: hook == :before
+
+  test "legitimate selection, projection, settings, model and response transformations survive" do
     owner = self()
 
     selected = %ExAgent.Models.Test{
@@ -242,43 +222,24 @@ defmodule ExAgent.RuntimeCountersTest do
     }
 
     projection = [ExAgent.Message.new_request([%Part.User{content: "projected"}])]
-    selected_tool = %{tool() | max_retries: 7}
 
-    change = fn s ->
-      %{
-        s
-        | model: selected,
-          request_messages: projection,
-          settings: %{s.settings | temperature: 0.25},
-          params: %{s.params | function_tools: [selected_tool]},
-          agent: %{
-            s.agent
-            | instructions: [%Part.System{content: "host edit"}],
-              output_retries: 99
-          }
-      }
+    change = fn req ->
+      {:ok,
+       %{
+         req
+         | model: selected,
+           messages: projection,
+           settings: %{req.settings | temperature: 0.25},
+           tools: Enum.take(req.inventory, 1)
+       }}
     end
 
     assert {:ok, %{output: "original"}} = run(["unused"], :before, change)
-    assert_receive {:selected_io, ^projection, [%{max_retries: 7}]}
-    assert_receive {:observed, :before, observed}
-    assert observed.agent.instructions == [%Part.System{content: "host edit"}]
-    assert observed.agent.output_retries == 1
+    assert_receive {:selected_io, ^projection, [%{name: "effect"}]}
+    assert_receive {:observed, :before, 1, observed}
     assert observed.settings.temperature == 0.25
 
-    rewrite = fn s ->
-      response = List.last(s.messages)
-
-      %{
-        s
-        | messages:
-            List.replace_at(s.messages, -1, %{
-              response
-              | parts: [%Part.Text{content: "rewritten"}]
-            })
-      }
-    end
-
+    rewrite = fn response -> {:ok, %{response | parts: [%Part.Text{content: "rewritten"}]}} end
     assert {:ok, %{output: "rewritten"}} = run(["original"], :after, rewrite)
   end
 end

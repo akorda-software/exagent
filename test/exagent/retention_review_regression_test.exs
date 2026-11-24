@@ -37,26 +37,26 @@ defmodule ExAgent.RetentionReviewRegressionTest do
   defmodule Capture do
     use ExAgent.Capability
 
-    def before_model_request(_, state) do
-      Process.put(:retention_review_scope, state.execution_scope.pid)
-      send(state.model.owner, {:scope, state.execution_scope.pid})
-      state
+    def before_model_request(_, req, ctx) do
+      Process.put(:retention_review_scope, ctx.execution_scope.pid)
+      send(req.model.owner, {:scope, ctx.execution_scope.pid})
+      {:ok, req}
     end
   end
 
   defmodule Transform do
     use ExAgent.Capability
 
-    def after_model_request(_, state) do
-      response = %{List.last(state.messages) | parts: [%Part.Text{content: "transformed"}]}
-
-      %{
-        state
-        | messages: List.replace_at(state.messages, -1, response),
-          pending_response: %Response{
-            parts: [%Part.Text{content: String.duplicate("SOURCE-", 30_000)}]
-          }
-      }
+    # The extra key tries to forge internal pending data; only `parts` carries over.
+    def after_model_request(_, response, _req, _ctx) do
+      {:ok,
+       Map.put(
+         %{response | parts: [%Part.Text{content: "transformed"}]},
+         :pending_response,
+         %Response{
+           parts: [%Part.Text{content: String.duplicate("SOURCE-", 30_000)}]
+         }
+       )}
     end
   end
 

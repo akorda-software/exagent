@@ -22,19 +22,19 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
   defmodule Hook do
     use ExAgent.Capability
 
-    def before_model_request(_, state) do
-      send(state.deps.owner, {:hook, :before, state.run_id})
-      state
+    def before_model_request(_, req, ctx) do
+      send(ctx.deps.owner, {:hook, :before, ctx.run_id})
+      {:ok, req}
     end
 
-    def after_model_request(_, state) do
-      send(state.deps.owner, {:hook, :after, state.run_id})
-      state
+    def after_model_request(_, response, _req, ctx) do
+      send(ctx.deps.owner, {:hook, :after, ctx.run_id})
+      {:ok, response}
     end
 
-    def before_tool_execute(_, ctx, call) do
+    def before_tool_call(_, call, ctx) do
       send(ctx.deps.owner, {:logical_hook, ctx.deps.lane, call})
-      call
+      {:ok, call}
     end
   end
 

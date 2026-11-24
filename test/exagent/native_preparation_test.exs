@@ -36,28 +36,26 @@ defmodule ExAgent.NativePreparationTest do
     end
   end
 
+  # Output is read-only in `ExAgent.ModelRequest`: a hook that tries to select
+  # another schema or output inventory fails before IO.
   defmodule Select do
     use ExAgent.Capability
-    defstruct [:change]
-    def before_model_request(cap, run), do: %{run | params: cap.change.(run)}
-  end
+    defstruct [:change, from_step: 1]
 
-  defp schema(minimum) do
-    %{
-      "type" => "object",
-      "properties" => %{"count" => %{"type" => "integer", "minimum" => minimum}},
-      "required" => ["count"]
-    }
+    def before_model_request(cap, req, _ctx) do
+      if req.step >= cap.from_step,
+        do: {:ok, %{req | output: cap.change.(req.output)}},
+        else: {:ok, req}
+    end
   end
 
   defp invalid_schema,
     do: %{"type" => "object", "properties" => %{"count" => %{"type" => "impossible"}}}
 
-  defp select_schema(fun),
+  defp select_schema(fun, from_step \\ 1),
     do: %Select{
-      change: fn run ->
-        %{run.params | output_object: %{run.params.output_object | json_schema: fun.(run)}}
-      end
+      from_step: from_step,
+      change: fn output -> %{output | object: %{output.object | json_schema: fun.()}} end
     }
 
   defp agent(replies, capability) do
@@ -97,7 +95,7 @@ defmodule ExAgent.NativePreparationTest do
     end
   end
 
-  test "hook-selected invalid schema rejects before requests and sibling tool effects in all modes" do
+  test "a hook-selected schema fails as read-only before requests and sibling tool effects in all modes" do
     for mode <- [:sync, :stream_text, :run_stream] do
       replies = [
         [%Part.ToolCall{tool_name: "effect", args: %{}, tool_call_id: "effect-1"}],
@@ -106,9 +104,11 @@ defmodule ExAgent.NativePreparationTest do
       ]
 
       assert {:error, error} =
-               run(agent(replies, select_schema(fn _ -> invalid_schema() end)), mode)
+               run(agent(replies, select_schema(fn -> invalid_schema() end)), mode)
 
-      assert {:invalid_output_schema, [_ | _]} = error.reason
+      assert error.reason ==
+               {:capability_failed, Select, :before_model_request, {:read_only, :output}}
+
       assert error.partial.request_count == 0
       assert error.partial.tool_calls == 0
       refute_receive {:request, _, _}, 0
@@ -116,7 +116,7 @@ defmodule ExAgent.NativePreparationTest do
     end
   end
 
-  test "hook-selected invalid schema rejects ReqLLM before host request admission too" do
+  test "a hook-selected schema rejects ReqLLM before host request admission too" do
     model =
       ExAgent.Models.ReqLLM.new(
         model: %{
@@ -132,9 +132,12 @@ defmodule ExAgent.NativePreparationTest do
       )
 
     for mode <- [:sync, :stream_text, :run_stream] do
-      definition = %{agent([], select_schema(fn _ -> invalid_schema() end)) | model: model}
+      definition = %{agent([], select_schema(fn -> invalid_schema() end)) | model: model}
       assert {:error, error} = run(definition, mode)
-      assert {:invalid_output_schema, [_ | _]} = error.reason
+
+      assert {:capability_failed, Select, :before_model_request, {:read_only, :output}} =
+               error.reason
+
       assert error.partial.request_count == 0
       assert error.partial.tool_calls == 0
       refute_receive :effect, 0
@@ -143,14 +146,17 @@ defmodule ExAgent.NativePreparationTest do
 
   test "malformed native object and mixed output inventory fail before custom IO" do
     changes = [
-      fn run -> %{run.params | output_object: nil} end,
-      fn run -> %{run.params | output_object: %{json_schema: nil}} end,
-      fn run -> %{run.params | output_tools: [ExAgent.Tool.new(name: "final_result")]} end
+      fn output -> %{output | object: nil} end,
+      fn output -> %{output | object: %{json_schema: nil}} end,
+      fn output -> %{output | tools: [ExAgent.Tool.new(name: "final_result")]} end
     ]
 
     for mode <- [:sync, :stream_text, :run_stream], change <- changes do
       assert {:error, error} = run(agent(["{}", "{}"], %Select{change: change}), mode)
-      assert error.reason == :invalid_output_configuration
+
+      assert error.reason ==
+               {:capability_failed, Select, :before_model_request, {:read_only, :output}}
+
       assert error.partial.request_count == 0
       assert error.partial.tool_calls == 0
       refute_receive {:request, _, _}, 0
@@ -158,37 +164,29 @@ defmodule ExAgent.NativePreparationTest do
     end
   end
 
-  test "valid effective schema changes on retry without stale validator and Ecto remains final" do
+  test "native retries keep the agent schema and Ecto remains final" do
     for mode <- [:sync, :stream_text, :run_stream] do
-      # First value passes schema but fails Ecto; the second passes Ecto but fails
-      # the newly selected schema. Only the third satisfies both authorities.
-      cap = select_schema(fn run -> schema(if run.run_step == 1, do: -10, else: 10) end)
-
       definition = %{
-        agent([~s({"count":-1}), ~s({"count":2}), ~s({"count":12})], cap)
-        | output_retries: 2
+        agent([~s({"count":-1}), ~s({"count":12})], %Select{change: & &1})
+        | output_retries: 1
       }
 
       assert {:ok, result} = run(definition, mode)
       assert result.output == %Output{count: 12}
-      assert result.request_count == 3
+      assert result.request_count == 2
       assert result.tool_calls == 0
 
-      for minimum <- [-10, 10, 10] do
-        assert_receive {:request, params, _}
-        assert params.output_object.json_schema == schema(minimum)
-        assert params.output_tools == []
-        assert Map.keys(params.output_object) |> Enum.sort() == [:json_schema, :module]
-      end
-
+      assert_receive {:request, first, _}
+      assert_receive {:request, second, _}
+      assert first.output_object == second.output_object
+      assert first.output_tools == [] and second.output_tools == []
       refute_receive :effect, 0
     end
   end
 
-  test "invalid schema on a later step preserves confirmed effect but admits no further request" do
+  test "a later-step output change preserves confirmed effect but admits no further request" do
     for mode <- [:sync, :stream_text, :run_stream] do
-      cap =
-        select_schema(fn run -> if run.run_step == 1, do: schema(1), else: invalid_schema() end)
+      cap = select_schema(fn -> invalid_schema() end, 2)
 
       replies = [
         [%Part.ToolCall{tool_name: "effect", args: %{}, tool_call_id: "effect-1"}],
@@ -197,7 +195,10 @@ defmodule ExAgent.NativePreparationTest do
       ]
 
       assert {:error, error} = run(agent(replies, cap), mode)
-      assert {:invalid_output_schema, [_ | _]} = error.reason
+
+      assert {:capability_failed, Select, :before_model_request, {:read_only, :output}} =
+               error.reason
+
       assert error.partial.request_count == 1
       assert error.partial.tool_calls == 1
       assert_receive {:request, _, _}

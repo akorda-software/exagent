@@ -9,7 +9,9 @@ defmodule ExAgent.Run.ToolExecution do
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{DurableToolExecution, Lifecycle, Restore}
+  alias ExAgent.Run.{Capabilities, DurableToolExecution, Lifecycle, Restore}
+
+  @hook_notice "The tool preparation hook failed."
 
   def run_tool_raw(
         original,
@@ -49,31 +51,14 @@ defmodule ExAgent.Run.ToolExecution do
         max_retries(state, find_tool(state, original.tool_name))
       )
 
-    case before_tool_call(state.capabilities, ctx, original) do
+    case Capabilities.before_tool_call(state.capabilities, ctx, original) do
       {:ok, call} ->
         transformed? = call.args !== original.args
         execute_effective_call(call, ctx, state, owner, batch_ref, operation, transformed?)
 
-      {:error, {:tool_hook_failed, _, _} = reason} ->
-        {tool_return(original, :not_executed, "The tool preparation hook failed."), false, reason}
-
       {:error, reason} ->
-        {tool_return(original, :not_executed, reason_msg(reason)), false, reason}
+        {tool_return(original, :not_executed, @hook_notice), false, reason}
     end
-  end
-
-  def before_tool_call(caps, ctx, original) do
-    call = ExAgent.Capabilities.before_tool_execute(caps, ctx, original)
-
-    if match?(%Part.ToolCall{}, call) and call.tool_call_id == original.tool_call_id and
-         call.tool_name == original.tool_name and call.kind == original.kind and
-         call.metadata == original.metadata,
-       do: {:ok, call},
-       else: {:error, :tool_call_identity_changed}
-  rescue
-    reason -> {:error, {:tool_hook_failed, original.tool_name, reason}}
-  catch
-    kind, reason -> {:error, {:tool_hook_failed, original.tool_name, {kind, reason}}}
   end
 
   defp execute_effective_call(call, ctx, state, owner, batch_ref, operation, transformed?) do
@@ -338,27 +323,14 @@ defmodule ExAgent.Run.ToolExecution do
     end
   end
 
+  # The confirmed outcome stays the effect of record: a failing hook keeps it
+  # and fails the run after the batch (the tool's own cause takes precedence).
   def after_tool_outcome({part, retry?, error} = outcome, caps, ctx, call, tool) do
-    hook_result = if error, do: {:error, error}, else: {:ok, part}
-
-    case ExAgent.Capabilities.after_tool_execute(caps, ctx, call, hook_result) do
-      ^hook_result ->
-        outcome
-
-      {:ok, %Part.ToolReturn{} = updated}
-      when updated.tool_call_id == part.tool_call_id and updated.tool_name == part.tool_name ->
-        case Tool.validate_result(tool, updated.content) do
-          {:ok, _} -> {%{part | content: updated.content}, retry?, error}
-          {:error, reason} -> {part, false, {:tool_hook_failed, tool.name, reason}}
-        end
-
-      other ->
-        {part, false, {:tool_hook_failed, tool.name, other}}
+    case Capabilities.after_tool_call(caps, ctx, call, part, &Tool.validate_result(tool, &1)) do
+      {:ok, ^part} -> outcome
+      {:ok, updated} -> {%{part | content: updated.content}, retry?, error}
+      {:error, reason} -> {part, false, error || reason}
     end
-  rescue
-    reason -> {part, false, {:tool_hook_failed, tool.name, reason}}
-  catch
-    kind, reason -> {part, false, {:tool_hook_failed, tool.name, {kind, reason}}}
   end
 
   def tool_return(call, status, content),

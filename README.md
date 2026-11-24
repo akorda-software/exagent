@@ -469,7 +469,7 @@ alias ExAgent.{Compaction, CostGuard, Permissions, UsageLimits}
 
 # Summarize old turns once the context grows (capability hook).
 compaction =
-  Compaction.Summary.capability(
+  Compaction.capability(Compaction.Summary,
     threshold_tokens: 6000,
     keep_recent: 8,
     summarize: &MyApp.summarize/1

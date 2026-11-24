@@ -11,6 +11,8 @@ defmodule ExAgent.RunContext do
   `execution_scope` is an opaque, ephemeral handle for `ExAgent.run_child/4`.
   Run/parent/root identities and `model_request_id` correlate work without
   treating model request counts as local loop steps. Never serialize the handle.
+  `deadline` is the run's absolute deadline in monotonic milliseconds
+  (`System.monotonic_time(:millisecond)`), or `nil` without one.
   `observability` and `trace_context` are likewise ephemeral; framework delegation
   explicitly carries them across task boundaries and restores prior context.
   """
@@ -21,6 +23,7 @@ defmodule ExAgent.RunContext do
             run_id: nil,
             execution_scope: nil,
             continuation: nil,
+            deadline: nil,
             root_run_id: nil,
             parent_run_id: nil,
             observability: nil,
@@ -44,6 +47,7 @@ defmodule ExAgent.RunContext do
           deps: term(),
           run_id: String.t() | nil,
           execution_scope: ExAgent.ExecutionScope.t() | nil,
+          deadline: integer() | nil,
           root_run_id: String.t() | nil,
           parent_run_id: String.t() | nil,
           observability: ExAgent.Observability.OpenTelemetry.t() | nil,

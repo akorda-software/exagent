@@ -143,6 +143,8 @@ defmodule ExAgent do
   def new(opts) do
     opts = ExAgent.Options.validate!(opts, "ExAgent.new", @agent_options, [:model])
     opts = ExAgent.Skills.expand(opts)
+    capabilities = Keyword.get(opts, :capabilities, [])
+    Config.capabilities!(capabilities)
 
     model =
       case Keyword.fetch!(opts, :model) do
@@ -157,8 +159,12 @@ defmodule ExAgent do
       instructions: Config.instructions(Keyword.get(opts, :instructions)),
       output_type: Keyword.get(opts, :output, defaults.output_type),
       output_mode: Keyword.get(opts, :output_mode, defaults.output_mode),
-      tools: Keyword.get(opts, :tools, []),
-      settings: Config.settings!(Keyword.get(opts, :model_settings, [])),
+      tools: ExAgent.Run.Capabilities.inventory!(Keyword.get(opts, :tools, []), capabilities),
+      settings:
+        ModelSettings.merge(
+          ExAgent.Run.Capabilities.settings!(capabilities),
+          Config.settings!(Keyword.get(opts, :model_settings, []))
+        ),
       output_retries: Keyword.get(opts, :output_retries, defaults.output_retries),
       tool_timeout: Keyword.get(opts, :tool_timeout, defaults.tool_timeout),
       max_steps: Keyword.get(opts, :max_steps, defaults.max_steps),
@@ -166,7 +172,7 @@ defmodule ExAgent do
       max_payload_bytes: Keyword.get(opts, :max_payload_bytes, defaults.max_payload_bytes),
       max_history_bytes: Keyword.get(opts, :max_history_bytes, defaults.max_history_bytes),
       usage_limits: Keyword.get(opts, :usage_limits),
-      capabilities: Keyword.get(opts, :capabilities, []),
+      capabilities: capabilities,
       output_validators: Keyword.get(opts, :output_validators, []),
       name: Keyword.get(opts, :name),
       observability: Keyword.get(opts, :observability)

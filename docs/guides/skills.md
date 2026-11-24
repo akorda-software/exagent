@@ -179,7 +179,7 @@ the same name as a skill tool raises `ArgumentError`. So does a tool named
 
 ## Compaction
 
-When an `ExAgent.Compaction.Capability` summarises older messages, a loaded
+When `ExAgent.Compaction.capability/2` summarises older messages, a loaded
 skill's instructions could otherwise be summarised away. `ExAgent.Skills.Restore`
 runs after the agent's own capabilities. If the request projection no longer
 contains a loaded skill, it puts that skill's instructions back as one
@@ -195,8 +195,9 @@ the results share a message or occupy separate tool messages.
 
 ## Compose it yourself
 
-`ExAgent.Skills.tools/2` and `ExAgent.Skills.capabilities/1` return the pieces
-that `:skills` adds. Use them to:
+`ExAgent.Skills.capabilities/2` returns the pieces that `:skills` adds: the
+gate, which contributes the skill tools through `tools/1`, and the restorer.
+Use them to:
 
 - change the order, for example to place a capability that measures the final
   request after `:restore`;
@@ -209,16 +210,14 @@ compaction.
 For example, to limit each instruction body and reference file to 32 KiB:
 
 ```elixir
-%{gate: gate, restore: restore} = ExAgent.Skills.capabilities(skills)
+%{gate: gate, restore: restore} =
+  ExAgent.Skills.capabilities(skills, max_file_bytes: 32_768)
 
-ExAgent.new(
-  model: model,
-  tools: ExAgent.Skills.tools(skills, max_file_bytes: 32_768),
-  capabilities: List.wrap(gate) ++ [restore]
-)
+ExAgent.new(model: model, capabilities: [gate, restore])
 ```
 
-`Skills.tools/2` accepts the default options or one `:max_file_bytes` entry.
+`Skills.capabilities/2` and `Skills.tools/2` accept the default options or one
+`:max_file_bytes` entry.
 It raises `ArgumentError` for a misspelled or repeated option before creating
 the tools. The load result includes its wrapper, file list and tool names in
 addition to the bounded instruction body.

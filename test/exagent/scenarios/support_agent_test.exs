@@ -24,9 +24,9 @@ defmodule ExAgent.Scenarios.SupportAgentTest do
     defstruct [:to]
 
     @impl true
-    def after_tool_execute(%__MODULE__{to: to}, _ctx, tool_call, result) do
-      send(to, {:spied, tool_call.tool_name, result})
-      result
+    def after_tool_call(%__MODULE__{to: to}, part, tool_call, _ctx) do
+      send(to, {:spied, tool_call.tool_name, {:ok, part}})
+      {:ok, part}
     end
   end
 
@@ -263,7 +263,7 @@ defmodule ExAgent.Scenarios.SupportAgentTest do
   end
 
   describe "Capability spies on tool results" do
-    test "after_tool_execute observes every function tool call" do
+    test "after_tool_call observes every function tool call" do
       model = %Test{
         script: [
           {:tool_calls, [%Part.ToolCall{tool_name: "lookup_user", args: %{"user_id" => 7}}]},

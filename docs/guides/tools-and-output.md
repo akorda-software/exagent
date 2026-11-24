@@ -151,7 +151,7 @@ any other tuple are invalid results.
 
 Arguments that fail the tool's JSON Schema reach the model as a
 `:validation_error` with the schema errors, and the tool is not invoked. This
-applies with every model adapter. `before_tool_execute` hooks see the original
+applies with every model adapter. `before_tool_call` hooks see the original
 arguments and may repair them; the effective arguments are validated again.
 With ReqLLM, an envelope that is not valid JSON or is not exactly
 `{"arguments": {...}}` still fails the request before any hook or effect. A call
@@ -247,6 +247,59 @@ enclosing run kills the tool first, use the run's ordinary uncertain-effect
 recovery. For a job store on another node, upgrade the store and its
 clients together. A network interruption can affect delivery and later status queries.
 
+## Extend the loop with capabilities
+
+A capability is a module or a configured struct passed in `:capabilities`. It
+can contribute a package — `tools/1`, `settings/1` and `instructions/2` — and
+hooks around each model request and tool call. Every callback is optional;
+`use ExAgent.Capability` declares the behaviour.
+
+```elixir
+defmodule MyApp.Redact do
+  use ExAgent.Capability
+
+  @impl true
+  def instructions(_cap, ctx), do: "Today is #{ctx.deps.today}."
+
+  @impl true
+  def before_model_request(_cap, req, _ctx),
+    do: {:ok, %{req | messages: MyApp.redact(req.messages)}}
+
+  @impl true
+  def before_tool_call(_cap, call, _ctx), do: {:ok, call}
+end
+```
+
+- **Inventory.** `ExAgent.new/1` resolves the agent's `:tools` followed by
+  each capability's `tools/1` into `agent.tools`. An identical tool is kept
+  once; another tool with the same name raises `ArgumentError`. Inventory
+  tools are authorized, validated and resumed like your own tools.
+- **Requests.** `before_model_request/3` receives an `ExAgent.ModelRequest`.
+  Only `:messages`, `:tools`, `:settings` and `:model` are writable. Each
+  request starts from the whole inventory and the run's settings, so a
+  selection never carries over, and a hook can only offer inventory tools.
+  `after_model_request/4` may change only the response parts: usage and
+  finish reason stay as reported.
+- **Tools.** `before_tool_call/3` may change only `args`. The effective
+  arguments are validated against the schema, and permissions and approvals
+  decide on the effective call after every hook, so a hook cannot widen
+  authority. `after_tool_call/4` may change only the content of a
+  `:succeeded`, `:tool_error` or `:validation_error` return, after the effect
+  is confirmed.
+- **Order.** `before_*` hooks run in list order; `after_*` and
+  `on_model_request_error/4` in reverse, so the first capability wraps the
+  others.
+- **Settings and instructions.** Capability settings have the lowest
+  precedence: then the agent's, the run's and a hook's. `instructions/2` runs
+  once per run attempt and enters the request projection after the agent's
+  instructions; it never enters the history or `new_messages`, so each run
+  sees fresh text.
+- **Errors.** `{:error, reason}`, an exception, an invalid return or a change
+  to a read-only field fails the run with
+  `{:capability_failed, module, hook, reason}`. A failure before the model
+  sends nothing; one before a tool leaves the call `:not_executed`; one after
+  a tool keeps the confirmed effect.
+
 ## Keep tool results and loops in check
 
 A tool result stays in the conversation and is sent again on every later step.
@@ -276,6 +329,10 @@ guard = ExAgent.Tool.RepeatGuard.new(warn_at: 3, tools: {:except, ["job_status"]
 
 ExAgent.new(model: model, tools: tools, capabilities: [limit, guard])
 ```
+
+After-hooks run in reverse list order, so list `OutputLimit` **before** any
+capability whose `after_tool_call/4` must see the full result; that hook runs
+first and the limit shortens what remains.
 
 Pass the options of either capability as a keyword list, each key once; a map
 or stream raises `ArgumentError`. Use
@@ -308,7 +365,7 @@ history space. For unpredictable output sizes, save the content inside the tool
 and return a short reference. If the return exceeds its reservation, the run
 fails before `:on_truncate` sees it, so check the effect before repeating the call.
 ExAgent applies `:max_payload_bytes` to the prepared function call before
-decoding its arguments, including changes from `before_tool_execute`.
+decoding its arguments, including changes from `before_tool_call`.
 
 `ExAgent.Tool.RepeatGuard` notices when the latest response repeats an identical
 call (same tool name and equal arguments) for the `warn_at`-th time since the
@@ -365,12 +422,12 @@ rarely used ones out of the request until the model searches for them:
 ```elixir
 search = ExAgent.Tool.Search.new(deferred: mcp_tools, max_results: 5)
 
-ExAgent.new(
-  model: model,
-  tools: [lookup_order | ExAgent.Tool.Search.tools(search)],
-  capabilities: [search]
-)
+ExAgent.new(model: model, tools: [lookup_order], capabilities: [search])
 ```
+
+Search contributes `search_tools` and the deferred tools to the agent's
+inventory through `tools/1`, so `agent.tools` lists them and a paused run
+resumes them. Adding `Search.tools(search)` to `:tools` is no longer needed.
 
 `Search.new/1` accepts `:deferred`, `:max_results` and `:name` once each.
 Use `Keyword.merge(defaults, overrides)` when overriding a default. Unknown
@@ -423,18 +480,18 @@ load zero new tools. Use a string for the tool name, or an atom that encodes
 as a JSON string. A struct's JSON encoder can expose different fields from
 its Elixir struct, so project it to a plain map in the hook.
 
-If a `before_tool_execute` hook rewrites a search query, keep the returned
+If a `before_tool_call` hook rewrites a search query, keep the returned
 names structured through all result hooks. For example, if the model asks for
 `read_file` and the hook changes it to `archive_file`, shortening the result
 to text makes the next request offer `read_file`. To preserve the search
 result and limit every other tool, exclude the search tool by name.
 
 ```elixir
-agent_tools = [lookup_order | ExAgent.Tool.Search.tools(search)]
 limit = ExAgent.Tool.OutputLimit.new(max_bytes: 256, tools: {:except, [search.tool.name]})
+ExAgent.new(model: model, tools: [lookup_order], capabilities: [limit, search])
 ```
 
-Pass `agent_tools` as `:tools` and include `limit` in `:capabilities`. The
+The
 search result now retains the matched tools' descriptions, so choose a small
 `:max_results` for verbose catalogues. If your hook keeps the search query intact, the default
 `tools: :all` can also shorten search results. Changing the limit affects

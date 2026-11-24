@@ -36,7 +36,7 @@ defmodule ExAgent.Run.DurableToolExecution do
           with :ok <-
                  Writer.phase10(state.continuation, state, original.tool_call_id, "call_prepare"),
                :ok <- check_callback10(state) do
-            case ToolExecution.before_tool_call(state.capabilities, ctx, original) do
+            case ExAgent.Run.Capabilities.before_tool_call(state.capabilities, ctx, original) do
               {:ok, effective} -> prepare_tool10(original, effective, ctx, state, operation)
               {:error, error} -> reject_tool10(original, state, "before_hook_error", error)
             end

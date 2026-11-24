@@ -6,6 +6,7 @@ defmodule ExAgent.CompactionMemoTest do
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.Models.Test
 
+  defp compact(messages, opts), do: Summary.compact(messages, opts, %{deadline: nil})
   defp msg(text), do: %Request{parts: [%Part.User{content: text}]}
   defp text(text), do: %Response{parts: [%Part.Text{content: text}]}
 
@@ -44,7 +45,7 @@ defmodule ExAgent.CompactionMemoTest do
     memo = start_supervised!(Memo)
     h1 = turns(3) ++ [msg("u4")]
 
-    assert {:ok, c1} = Summary.compact(h1, opts(memo))
+    assert {:ok, c1} = compact(h1, opts(memo))
     assert_receive {:summarized, old}
     assert old == Enum.take(h1, 5)
     s1 = summary_text(c1)
@@ -53,7 +54,7 @@ defmodule ExAgent.CompactionMemoTest do
     # Two more messages: summary + newer verbatim still fit, so no model call and
     # an identical prefix for the provider cache.
     h2 = h1 ++ [text("r4"), msg("u5")]
-    assert {:ok, c2} = Summary.compact(h2, opts(memo))
+    assert {:ok, c2} = compact(h2, opts(memo))
     refute_receive {:summarized, _}
     assert summary_text(c2) == s1
     assert Enum.drop(c2, 1) == Enum.drop(h2, 5)
@@ -61,7 +62,7 @@ defmodule ExAgent.CompactionMemoTest do
     # Over the threshold again: one merged summary of the previous summary plus
     # the newly replaceable messages.
     h3 = h2 ++ [text("r5"), msg("u6")]
-    assert {:ok, c3} = Summary.compact(h3, opts(memo))
+    assert {:ok, c3} = compact(h3, opts(memo))
     assert_receive {:summarized, [previous | newer]}
     assert summary_text([previous]) == s1
     assert newer == Enum.slice(h3, 5..8)
@@ -70,7 +71,7 @@ defmodule ExAgent.CompactionMemoTest do
     assert Enum.drop(c3, 1) == Enum.drop(h3, 9)
 
     h4 = h3 ++ [text("r6"), msg("u7")]
-    assert {:ok, c4} = Summary.compact(h4, opts(memo))
+    assert {:ok, c4} = compact(h4, opts(memo))
     refute_receive {:summarized, _}
     assert summary_text(c4) == s3
     assert Memo.size(memo) == 1
@@ -91,11 +92,11 @@ defmodule ExAgent.CompactionMemoTest do
     end
 
     options = opts(memo, summarize: summarize)
-    assert {:ok, first} = Summary.compact(history, options)
+    assert {:ok, first} = compact(history, options)
     assert_received :summarized
     assert summary_text(first) == expected
 
-    assert {:ok, hit} = Summary.compact(history, options)
+    assert {:ok, hit} = compact(history, options)
     refute_received :summarized
     assert summary_text(hit) == expected
 
@@ -133,17 +134,17 @@ defmodule ExAgent.CompactionMemoTest do
       options =
         opts(memo, threshold_tokens: @threshold, token_counter: &length/1, summarize: summarize)
 
-      assert {:ok, _} = Summary.compact(history, options)
+      assert {:ok, _} = compact(history, options)
       assert_received {:summarized, [_, _ | ^first_batch]}
 
       latest = msg("Which route?")
       final = text("done")
       next = history ++ [final, latest]
-      assert {:ok, [summary, ^final, ^latest]} = Summary.compact(next, options)
+      assert {:ok, [summary, ^final, ^latest]} = compact(next, options)
       assert_received {:summarized, ^history}
       assert summary_text([summary]) == "Valencia"
 
-      assert {:ok, [reused, ^final, ^latest]} = Summary.compact(next, options)
+      assert {:ok, [reused, ^final, ^latest]} = compact(next, options)
       assert summary_text([reused]) == "Valencia"
       refute_received {:summarized, _}
     end
@@ -154,9 +155,9 @@ defmodule ExAgent.CompactionMemoTest do
     pinned = %Request{instructions: "Keep the journal.", parts: []}
     history = [msg("old"), pinned, text("receipt"), msg("active")]
     options = opts(memo, keep_recent: 0, threshold_tokens: 0)
-    assert {:ok, _} = Summary.compact(history, options)
+    assert {:ok, _} = compact(history, options)
     assert_receive {:summarized, [_, %Response{}]}
-    assert {:ok, compacted} = Summary.compact(history ++ [msg("next")], options)
+    assert {:ok, compacted} = compact(history ++ [msg("next")], options)
     assert_receive {:summarized, [previous, former_user]}
     assert summary_text([previous]) =~ "S"
     assert former_user == msg("active")
@@ -167,8 +168,8 @@ defmodule ExAgent.CompactionMemoTest do
     h1 = turns(3) ++ [msg("u4")]
     h2 = h1 ++ [text("r4"), msg("u5")]
 
-    assert {:ok, _} = Summary.compact(h1, opts(nil))
-    assert {:ok, _} = Summary.compact(h2, opts(nil))
+    assert {:ok, _} = compact(h1, opts(nil))
+    assert {:ok, _} = compact(h2, opts(nil))
     assert_receive {:summarized, _}
     assert_receive {:summarized, _}
   end
@@ -176,11 +177,11 @@ defmodule ExAgent.CompactionMemoTest do
   test "a different or edited history never reuses a stored summary" do
     memo = start_supervised!(Memo)
     h1 = turns(3) ++ [msg("u4")]
-    assert {:ok, _} = Summary.compact(h1, opts(memo))
+    assert {:ok, _} = compact(h1, opts(memo))
     assert_receive {:summarized, _}
 
     edited = List.replace_at(h1, 2, msg("edited")) ++ [text("r4"), msg("u5")]
-    assert {:ok, _} = Summary.compact(edited, opts(memo))
+    assert {:ok, _} = compact(edited, opts(memo))
     assert_receive {:summarized, old}
     assert Enum.at(old, 2) == msg("edited")
   end
@@ -189,10 +190,10 @@ defmodule ExAgent.CompactionMemoTest do
     memo = start_supervised!(Memo)
     h1 = turns(3) ++ [msg("u4")]
 
-    assert {:no_change} = Summary.compact(h1, opts(memo, summarize: fn _ -> {:no_change} end))
+    assert {:no_change} = compact(h1, opts(memo, summarize: fn _ -> {:no_change} end))
 
     assert {:error, :boom} =
-             Summary.compact(h1, opts(memo, summarize: fn _ -> {:error, :boom} end))
+             compact(h1, opts(memo, summarize: fn _ -> {:error, :boom} end))
 
     assert Memo.size(memo) == 0
   end
@@ -201,7 +202,7 @@ defmodule ExAgent.CompactionMemoTest do
     {:ok, memo} = Memo.start_link()
     GenServer.stop(memo)
     h1 = turns(3) ++ [msg("u4")]
-    assert {:ok, _} = Summary.compact(h1, opts(memo))
+    assert {:ok, _} = compact(h1, opts(memo))
     assert_receive {:summarized, _}
   end
 
@@ -268,7 +269,7 @@ defmodule ExAgent.CompactionMemoTest do
 
   test "invalid memo values are rejected as options" do
     assert {:error, :invalid_compaction_options} =
-             Summary.compact(turns(4), opts("not a server"))
+             compact(turns(4), opts("not a server"))
   end
 
   for operation <- [:read, :write] do

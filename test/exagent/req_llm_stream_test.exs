@@ -7,13 +7,13 @@ defmodule ExAgent.ReqLLMStreamTest do
     use ExAgent.Capability
     defstruct [:rewrite]
 
-    def before_tool_execute(%{rewrite: rewrite}, ctx, call) do
+    def before_tool_call(%{rewrite: rewrite}, call, ctx) do
       send(ctx.deps.owner, {:admission_hook, call.args})
 
       case rewrite do
-        :bad -> %{call | args: %{"value" => "bad"}}
-        :id -> %{call | tool_call_id: "changed"}
-        _ -> %{call | args: %{"value" => 9}}
+        :bad -> {:ok, %{call | args: %{"value" => "bad"}}}
+        :id -> {:ok, %{call | tool_call_id: "changed"}}
+        _ -> {:ok, %{call | args: %{"value" => 9}}}
       end
     end
   end
