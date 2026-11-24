@@ -271,7 +271,7 @@ defmodule ExAgent.Run.Composition do
         end
 
       {:completed, output} ->
-        {:ok, %{status: :completed, output: output}}
+        {:ok, %{status: :succeeded, output: output}}
 
       error ->
         error

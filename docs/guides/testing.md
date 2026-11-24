@@ -230,10 +230,9 @@ can find the case and attempt waiting for approval. When the pause itself is
 the expected behavior, score it with
 `Eval.evaluator("asks for approval", fn outcome -> outcome.result.status == :paused end)`.
 For a suite that requires every target to finish and pass grading, check
-`row.passed and row.run_status in [:succeeded, :completed]` for each row.
-A finished agent reports `:succeeded`. A function target returning the result
-of a finished Composition or Flow reports `:completed`. Custom targets that
-omit the status or supply an unrecognized one report `nil` for that field.
+`row.passed and row.run_status == :succeeded` for each row. A finished agent,
+Composition or Flow reports `:succeeded`. Custom targets that omit the status
+or supply an unrecognized one, such as `:completed`, report `nil` for that field.
 
 A function target can return `{:ok, %{output: answer}}` to grade just the
 answer. A configured `Eval.judge/1` still calls its reviewer and explicitly

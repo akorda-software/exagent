@@ -574,7 +574,7 @@ defmodule ExAgent.ContinuationSessionTest do
                Enum.filter(ExAgent.Message.parts(messages), &match?(%Part.ToolReturn{}, &1))
 
       assert result.status == :unknown
-      assert result.content == "The state checkpoint was not confirmed."
+      assert result.content == "The tool did not return a confirmed result."
 
       refute ExAgent.Message.to_json(messages) =~ private
       assert {:ok, %{shared_state: ^expected}} = Store.load_session_snapshot(ctx.store, id)

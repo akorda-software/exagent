@@ -122,7 +122,7 @@ defmodule ExAgent.ToolBoundarySequenceTest do
       changed = %{agent | tools: [cached]}
 
       for mode <- [:sync, :stream] do
-        assert {:error, %RunError{reason: {:invalid_tool_schema, [_ | _]}, partial: partial}} =
+        assert {:error, %RunError{reason: {:invalid_tool_schema, _, [_ | _]}, partial: partial}} =
                  run(changed, mode)
 
         assert partial.request_count == 0

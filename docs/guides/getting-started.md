@@ -81,7 +81,7 @@ includes the progress known before it failed.
 ```elixir
 case ExAgent.run(agent, "Hello!") do
   {:ok, %{status: :succeeded, output: output}} ->
-    {:completed, output}
+    {:answer, output}
 
   {:ok, %{status: :paused, continuation: reference}} ->
     {:paused, reference}

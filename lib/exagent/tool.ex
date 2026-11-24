@@ -47,6 +47,44 @@ defmodule ExAgent.Tool do
 
   @type kind :: :function | :output | :external | :unapproved
 
+  @typedoc "A JSON-portable success value that is neither a tuple nor the atom `:error`."
+  @type value :: nil | boolean() | number() | String.t() | atom() | list() | map()
+
+  @typedoc """
+  What a tool callback returns. The contract is closed: any other shape is an
+  invalid result, never a success.
+
+  | Return | Status | The model sees | The run |
+  |---|---|---|---|
+  | `value`, `{:ok, value}`, `{:ok, value, %Usage{}}` | `:succeeded` | the value | continues; usage is added; the tool's retry count resets |
+  | `{:tool_error, message}`, `{:tool_error, message, %Usage{}}` | `:tool_error` | `message`, as an error | continues; uses no `max_retries`; the retry count resets |
+  | `{:retry, message}`, `raise ExAgent.ModelRetry` | `:validation_error` | `message`, as an error | continues while `max_retries` consecutive retries remain |
+  | `{:error, reason}` | `:failed` | the fixed notice "The tool failed." | fails with `{:tool_execution_failed, name, reason}` |
+  | `{:unknown, reason}`, an unconfirmed `{:error, reason}`, an exception, throw, exit or timeout | `:unknown` | the fixed notice "The tool did not return a confirmed result." | fails; the host reconciles the effect |
+  | any other tuple, a bare `:error`, a returned `%ExAgent.ModelRetry{}` (alone or in `{:error, _}`), a non-UTF-8 or non-binary message | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, :unsupported_return}` |
+  | a value that is not JSON-portable | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, errors}` |
+
+  Use `{:retry, message}` when the model's input can be corrected and repeating
+  the call is safe, before any effect. Use `{:tool_error, message}` for a known,
+  final outcome the model can act on ("not found", "conflict", a business
+  rule); it is a confirmed result and is never re-executed on resume. Use
+  `{:error, reason}` for a host or configuration failure the model cannot fix,
+  and `{:unknown, reason}` when the effect may have happened. A fatal reason
+  never enters the history or the provider request: read it from
+  `ExAgent.RunError`.
+  """
+  @type result ::
+          value()
+          | {:ok, value()}
+          | {:ok, value(), ExAgent.Message.Usage.t()}
+          | {:tool_error, String.t()}
+          | {:tool_error, String.t(), ExAgent.Message.Usage.t()}
+          | {:retry, String.t()}
+          | {:error, term()}
+          | {:unknown, term()}
+
+  @type callback :: (ExAgent.RunContext.t(), map() -> result()) | (map() -> result())
+
   defstruct name: nil,
             description: nil,
             parameters_json_schema: %{},
@@ -66,7 +104,7 @@ defmodule ExAgent.Tool do
           parameters_json_schema: map() | boolean(),
           kind: kind(),
           takes_ctx: boolean(),
-          call: (ExAgent.RunContext.t(), map() -> term()) | (map() -> term()) | nil,
+          call: callback() | nil,
           max_retries: non_neg_integer(),
           delegation: term(),
           execution_binding: map() | :unbound | nil,
@@ -97,8 +135,11 @@ defmodule ExAgent.Tool do
   candidate targets conservatively across embedded resources. Inert defaults
   are omitted only from the private build projection; referenced defaults are
   kept verbatim and remain subject to JSV's identifier-scanning restrictions.
+  An invalid schema returns `{:error, {:invalid_tool_schema, name, errors}}`,
+  naming the tool; a run reports the same reason before requesting the model.
   """
-  @spec prepare(t()) :: {:ok, t()} | {:error, {:invalid_tool_schema, [validation_error()]}}
+  @spec prepare(t()) ::
+          {:ok, t()} | {:error, {:invalid_tool_schema, String.t() | nil, [validation_error()]}}
   def prepare(
         %__MODULE__{parameters_json_schema: schema, prepared_validator: {schema, _}} = tool
       ),
@@ -110,7 +151,7 @@ defmodule ExAgent.Tool do
         {:ok, %{tool | prepared_validator: {tool.parameters_json_schema, validator}}}
 
       {:error, errors} ->
-        {:error, {:invalid_tool_schema, errors}}
+        {:error, {:invalid_tool_schema, tool.name, errors}}
     end
   end
 
@@ -129,7 +170,7 @@ defmodule ExAgent.Tool do
          {:ok, _} <- ExAgent.Tool.Validator.validate(normal, validator) do
       {:ok, args}
     else
-      {:error, {:invalid_tool_schema, errors}} -> {:error, errors}
+      {:error, {:invalid_tool_schema, _name, errors}} -> {:error, errors}
       {:error, _} = error -> error
     end
   end

@@ -111,7 +111,7 @@ defmodule ExAgent.ReqLLMModelTest do
     assert Req.Request.get_header(wire, "authorization") == ["Bearer synthetic-key"]
     refute inspect(response) =~ "synthetic-key"
 
-    assert [{:error, {:unsupported, :streaming}}] =
+    assert [{:error, %ExAgent.RequestError{reason: {:unsupported, :streaming}}}] =
              Enum.to_list(Model.request_stream(model, [], nil, params()))
 
     refute_receive {:http, _, _, _}, 0

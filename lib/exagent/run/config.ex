@@ -11,6 +11,13 @@ defmodule ExAgent.Run.Config do
 
   @definition "ExAgent.new"
   @retention "an integer from 1 to 67108864"
+  @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
+                  stream_text estimate_cost deadline max_concurrent_requests on_progress
+                  observability trace_context permissions approve continuation)a
+  # Internal plumbing of Server, run_child/4 and streams, outside the
+  # documented options.
+  @internal_options ~w(on_event run_id prepend_instructions parent_context
+                       observability_operation)a
 
   @doc false
   # Checks a whole definition. new/1 runs it after building the struct; the run
@@ -68,8 +75,19 @@ defmodule ExAgent.Run.Config do
   def settings!(settings), do: ModelSettings.new(settings)
 
   @doc false
-  def run_options!(opts, label \\ "run", required \\ []) do
-    run = Options.validate!(opts, label, run_option_keys(), required)
+  # The documented options of run/3, run_stream/3, resume/3, resume_stream/3
+  # and run_child/4.
+  def run_options!(opts, label \\ "run", required \\ []),
+    do: validate_run!(opts, label, required, @run_options)
+
+  @doc false
+  # Also accepts the plumbing of Server, run_child/4 and streams, which public
+  # callers cannot pass (a parent context would bypass run_child/4's guard).
+  def internal_run_options!(opts, label \\ "run", required \\ []),
+    do: validate_run!(opts, label, required, @run_options ++ @internal_options)
+
+  defp validate_run!(opts, label, required, keys) do
+    run = Options.validate!(opts, label, keys, required)
     ExAgent.Message.validate_history_option!(Keyword.get(run, :message_history, []))
 
     for key <- [:max_payload_bytes, :max_history_bytes],
@@ -102,16 +120,6 @@ defmodule ExAgent.Run.Config do
 
     opts
   end
-
-  @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
-                  stream_text estimate_cost deadline max_concurrent_requests on_progress
-                  observability trace_context permissions approve continuation)a
-  # Internal plumbing of Server, run_child/4 and streams, outside the
-  # documented options.
-  @internal_options ~w(on_event run_id prepend_instructions parent_context
-                       observability_operation)a
-
-  defp run_option_keys, do: @run_options ++ @internal_options
 
   defp output!(:text, :tool), do: :ok
 

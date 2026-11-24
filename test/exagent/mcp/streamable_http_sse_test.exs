@@ -77,16 +77,16 @@ defmodule ExAgent.MCP.StreamableHTTPSSETest do
     base = [url: "https://example.invalid/mcp", finch: __MODULE__.Pool]
     assert {:ok, _} = HTTP.config(base)
 
-    for opts <- [
-          [url: "https://user:secret@example.invalid/mcp"],
-          [url: "https://example.invalid/mcp#fragment"],
-          [headers: [{"MCP-Session-ID", "secret"}]],
-          [headers: [{"Authorization", "secret\r\nx: y"}]],
-          [max_controls: 0],
-          [headers: [{"Content-Type", "application/json"}]],
-          [max_header_bytes: 1, headers: [{"x", "y"}]]
+    for {opts, key} <- [
+          {[url: "https://user:secret@example.invalid/mcp"], :url},
+          {[url: "https://example.invalid/mcp#fragment"], :url},
+          {[headers: [{"MCP-Session-ID", "secret"}]], :headers},
+          {[headers: [{"Authorization", "secret\r\nx: y"}]], :headers},
+          {[max_controls: 0], :max_controls},
+          {[headers: [{"Content-Type", "application/json"}]], :headers},
+          {[max_header_bytes: 1, headers: [{"x", "y"}]], :headers}
         ] do
-      assert {:error, :invalid_http_configuration} = HTTP.config(Keyword.merge(base, opts))
+      assert {:error, {:invalid_option, ^key}} = HTTP.config(Keyword.merge(base, opts))
     end
   end
 

@@ -225,7 +225,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
                ExAgent.run(%{agent | tools: tools}, "invalid definition", opts)
 
       case id do
-        "invalid-schema" -> assert {:invalid_tool_schema, [_ | _]} = reason
+        "invalid-schema" -> assert {:invalid_tool_schema, _, [_ | _]} = reason
         "duplicate-name" -> assert reason == {:duplicate_tool_name, "effect"}
       end
 
@@ -493,7 +493,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_received :effect
   end
 
-  test "a durable tool can request corrected input with non-UTF-8 feedback", %{store: store} do
+  test "a durable tool can request corrected input", %{store: store} do
     owner = self()
 
     lookup =
@@ -501,7 +501,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
         name: "lookup",
         call: fn
           _, %{"code" => "old"} ->
-            {:retry, <<"choose ", 255, " B">>}
+            {:retry, "choose B"}
 
           _, %{"code" => "B"} ->
             send(owner, :lookup_completed)
@@ -515,7 +515,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     end
 
     correct = fn messages, _ ->
-      [%Part.ToolReturn{status: :validation_error, content: "choose ? B"}] =
+      [%Part.ToolReturn{status: :validation_error, content: "choose B"}] =
         for %Part.ToolReturn{} = part <- ExAgent.Message.parts(messages), do: part
 
       call.("B")
@@ -1107,6 +1107,61 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_receive :second_effect
   end
 
+  test "a confirmed tool error survives a pause and is not reinvoked on resume", %{store: store} do
+    owner = self()
+
+    first =
+      Tool.new(
+        name: "first",
+        max_retries: 0,
+        parameters_json_schema: %{"type" => "object"},
+        call: fn _, _ ->
+          send(owner, :first_effect)
+          {:tool_error, "first rejected"}
+        end
+      )
+
+    second =
+      Tool.new(
+        name: "second",
+        parameters_json_schema: %{"type" => "object"},
+        call: fn _, _ -> {:ok, "second saved"} end
+      )
+
+    model = %ExAgent.Models.Test{
+      script: [
+        {:tool_calls,
+         [
+           %Part.ToolCall{tool_name: "first", tool_call_id: "a", args: %{}},
+           %Part.ToolCall{tool_name: "second", tool_call_id: "b", args: %{}}
+         ]},
+        "done"
+      ]
+    }
+
+    agent = ExAgent.new(model: model, tools: [first, second])
+
+    opts = [
+      continuation: config(store),
+      permissions: Permissions.new!(default: :allow, rules: [{"second", :ask}])
+    ]
+
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent, "batch", opts)
+    assert_receive :first_effect
+    {:ok, %{record: r}} = Continuation.get(store, "conversation")
+    ref = approve(store, r, paused.continuation)
+
+    assert {:ok, %{status: :succeeded, output: "done"} = result} =
+             ExAgent.resume(agent, ref, opts)
+
+    refute_receive :first_effect
+
+    assert %Part.ToolReturn{status: :tool_error, content: "first rejected"} =
+             result.messages
+             |> ExAgent.Message.parts()
+             |> Enum.find(&match?(%Part.ToolReturn{tool_name: "first"}, &1))
+  end
+
   test "owner death during an effect requires host reconciliation and never replays confirmed IO",
        %{store: store} do
     owner = self()
@@ -1423,7 +1478,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     end
   end
 
-  test "interrupted and unconfirmed tool returns preserve the cause and outcome", %{
+  test "interrupted and unconfirmed tool returns keep the cause in the RunError", %{
     store: store
   } do
     owner = self()
@@ -1490,15 +1545,15 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
           :explicit ->
             assert reason == diagnostic
-            {:unknown, diagnostic, :uncertain}
+            {:unknown, interrupted, :uncertain}
 
           :busy ->
             assert reason == :busy
-            {:failed, ":busy", :claimed}
+            {:failed, "The tool failed.", :claimed}
 
           _ ->
             assert reason == errors[mode]
-            {:unknown, inspect(reason), :uncertain}
+            {:unknown, interrupted, :uncertain}
         end
 
       returns = for %Part.ToolReturn{} = part <- ExAgent.Message.parts(partial.messages), do: part
@@ -1623,8 +1678,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
         if retries == 0 do
           assert {:error,
                   %ExAgent.RunError{
-                    reason:
-                      {:unexpected_model_behavior, {:tool_retries_exhausted, "effect", ^reason}},
+                    reason: {:tool_retries_exhausted, "effect", ^reason},
                     partial: result
                   }} = outcome
 
@@ -1835,7 +1889,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       end
     ]
 
-    {pid, monitor} = spawn_monitor(fn -> ExAgent.run(agent(owner), "kill", opts) end)
+    {pid, monitor} = spawn_monitor(fn -> ExAgent.run_internal(agent(owner), "kill", opts) end)
     assert_receive :claimed_before_io, 2_000
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
@@ -1942,7 +1996,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       expected =
         "The advisor is unavailable (:continuation_child_descriptor_required). Continue on your own."
 
-      assert [%Part.ToolReturn{content: ^expected, status: :succeeded}] =
+      assert [%Part.ToolReturn{content: ^expected, status: :tool_error}] =
                for(
                  message <- result.new_messages,
                  %Part.ToolReturn{tool_name: "consult_advisor"} = part <- message.parts,

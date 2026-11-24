@@ -118,7 +118,12 @@ defmodule ExAgent.RetentionReviewRegressionTest do
     if mode in [:crash, :large_error],
       do: assert(match?({:retention_limit_exceeded, _}, reason))
 
-    if mode == :error, do: assert(reason == {:model_request_failed, :small_failure})
+    if mode == :error,
+      do:
+        assert(
+          reason ==
+            {:model_request_failed, %ExAgent.RequestError{provider: nil, reason: :small_failure}}
+        )
 
     if mode == :small_crash,
       do:

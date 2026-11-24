@@ -130,7 +130,7 @@ defmodule DocumentationProbe do
     assert Keyword.fetch!(bindings, :second).model.index == 2
     clean!(diagnostics)
 
-    {{:completed, "a test response"}, _, diagnostics} =
+    {{:answer, "a test response"}, _, diagnostics} =
       evaluate(block("docs/guides/getting-started.md", "## Handle success and failure"),
         agent: agent
       )
@@ -637,8 +637,12 @@ defmodule DocumentationProbe do
     assert :atomics.get(effects, 1) == 0
     clean!(diagnostics)
 
-    {{:recorded, {:model_request_failed, %RuntimeError{message: "fixture model failure"}},
-      partial}, _, diagnostics} =
+    {{:recorded,
+      {:model_request_failed,
+       %ExAgent.RequestError{
+         provider: :test,
+         reason: %RuntimeError{message: "fixture model failure"}
+       }}, partial}, _, diagnostics} =
       evaluate(snippet, agent: agent, prompt: "go", run_opts: [])
 
     assert partial.status == :failed

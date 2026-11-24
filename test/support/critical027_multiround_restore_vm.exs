@@ -141,7 +141,7 @@ defmodule ExAgent.Critical027MultiroundRestoreVM do
       )
 
     {:ok, completed} = Flow.resume(flow, reference(ready), opts)
-    check(completed.status == :completed)
+    check(completed.status == :succeeded)
     check(completed.request_count == 5 and completed.tool_calls == 3)
     effect("a2")
 

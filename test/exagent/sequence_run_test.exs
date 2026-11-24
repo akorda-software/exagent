@@ -110,12 +110,12 @@ defmodule ExAgent.SequenceRunTest do
 
   test "API runs three leaves, returns confirmed portable result and closes owned runtime", c do
     assert {:ok, result} = Composition.run(c.definition, "initial", continuation: c.config)
-    assert result.status == :completed
+    assert result.status == :succeeded
     assert result.output == "C output"
     assert result.model == nil and result.messages == [] and result.new_messages == []
     assert result.request_count == 3 and result.tool_calls == 0
     assert Enum.map(result.steps, & &1.input) == ["initial", "A output", "B output"]
-    assert Enum.all?(result.steps, &(&1.status == :completed and length(&1.messages) == 2))
+    assert Enum.all?(result.steps, &(&1.status == :succeeded and length(&1.messages) == 2))
     assert_receive {:writer, writer}
     refute Process.alive?(writer)
     for id <- ["A", "B", "C"], do: assert_receive({:io, ^id, _})
@@ -179,7 +179,7 @@ defmodule ExAgent.SequenceRunTest do
 
     assert result.error_phase == :mapping and result.error_step_id == "B"
     assert result.status == :failed and is_nil(result.output)
-    assert Enum.map(result.steps, & &1.status) == [:completed, :not_started, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
     assert result.request_count == 1
     assert_receive {:mapping, "initial", %{"A" => "A output"}}
     assert_receive {:writer, writer}
@@ -296,7 +296,7 @@ defmodule ExAgent.SequenceRunTest do
     assert result.request_count == 1
     assert result.error_step_id == "B"
     assert result.error_phase == :prepare
-    assert Enum.map(result.steps, & &1.status) == [:completed, :not_started, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
     assert_receive {:writer, writer}
     refute Process.alive?(writer)
     refute_receive {:io, "B", _}
@@ -475,7 +475,7 @@ defmodule ExAgent.SequenceRunTest do
                  ]
                )
 
-      assert result.status == :completed and result.output == "C output"
+      assert result.status == :succeeded and result.output == "C output"
       assert result.run_id == saved["execution"]["run_id"]
       assert result.attempt_id != saved["execution"]["attempt_id"]
       assert result.request_count == 3
@@ -523,7 +523,7 @@ defmodule ExAgent.SequenceRunTest do
       resume = fn reference, opts -> Composition.resume(definition, reference, opts) end
       cases = [ExAgent.Eval.Case.new("completed sequence", result.continuation)]
       report = ExAgent.Eval.run(resume, cases, run_opts: [continuation: c.config])
-      assert [%{passed: true, output: "B", requests: 2, run_status: :completed}] = report.results
+      assert [%{passed: true, output: "B", requests: 2, run_status: :succeeded}] = report.results
       assert report.summary.token_coverage == %{input: :complete, output: :partial}
       assert report.summary.cost_cents == unquote(total)
       assert report.summary.known_cost_cents == unquote(known)
@@ -592,7 +592,7 @@ defmodule ExAgent.SequenceRunTest do
           assert [%{"link" => %{"step_id" => "A"}}] = Map.values(frame(record)["children"])
           result
         else
-          assert {:ok, %{status: :completed, output: "B output", request_count: 2} = result} =
+          assert {:ok, %{status: :succeeded, output: "B output", request_count: 2} = result} =
                    outcome
 
           assert_received {:mapped, "A output"}
@@ -618,7 +618,7 @@ defmodule ExAgent.SequenceRunTest do
              )
 
     assert result.error_phase == :prepare and result.error_step_id == "B"
-    assert Enum.map(result.steps, & &1.status) == [:completed, :not_started, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
     refute_receive {:io, "B", _}
   end
 
@@ -643,7 +643,7 @@ defmodule ExAgent.SequenceRunTest do
              Composition.run(definition, "initial", continuation: c.config)
 
     assert result.error_phase == :mapping and result.error_step_id == "B"
-    assert Enum.map(result.steps, & &1.status) == [:completed, :not_started, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
     refute_receive {:io, "B", _}
   end
 
@@ -692,7 +692,7 @@ defmodule ExAgent.SequenceRunTest do
     send(mapper, :return_input)
     assert {:error, %RunError{reason: :deadline_exceeded, partial: result}} = Task.await(task)
     assert result.error_step_id == "B" and result.error_phase == :prepare
-    assert Enum.map(result.steps, & &1.status) == [:completed, :not_started, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
     refute_receive {:io, "B", _}
   end
 
@@ -744,7 +744,7 @@ defmodule ExAgent.SequenceRunTest do
     send(writer, :release_input)
     assert {:error, %RunError{reason: :deadline_exceeded, partial: result}} = Task.await(task)
     assert result.error_phase == :prepare and result.error_step_id == "B"
-    assert Enum.map(result.steps, & &1.status) == [:completed, :not_started, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
     assert result.request_count == 1 and result.continuation_checkpoint == nil
     assert {:ok, ^before} = Store.load_record(c.store, :agent, "run")
     refute_receive :unexpected_mapping
@@ -780,7 +780,7 @@ defmodule ExAgent.SequenceRunTest do
                Composition.run(definition, "initial", continuation: c.config)
 
       assert result.error_phase == :mapping and result.error_step_id == "B"
-      assert Enum.map(result.steps, & &1.status) == [:completed, :not_started, :not_started]
+      assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
       assert result.continuation_checkpoint == nil
       refute_receive {:io, "B", _}
     end
@@ -835,7 +835,7 @@ defmodule ExAgent.SequenceRunTest do
     assert result.error_step_id == "B"
     assert result.usage_status == :partial and result.cost_status == :unknown
     assert result.request_count == 2 and result.tool_calls == 1
-    assert Enum.map(result.steps, & &1.status) == [:completed, :running, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :running, :not_started]
     {:ok, record} = Store.load_record(c.store, :agent, "run")
     projected = Composition.project(definition, record, c.config)
     assert projected.usage_status == :partial
@@ -894,7 +894,7 @@ defmodule ExAgent.SequenceRunTest do
 
     assert result.status == :paused and result.error_step_id == nil
     assert result.output == nil and result.continuation_checkpoint == nil
-    assert Enum.map(result.steps, & &1.status) == [:completed, :paused, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :paused, :not_started]
     {:ok, record} = Store.load_record(c.store, :agent, "run")
     assert record["execution"]["state"] == "pending"
     assert record["revision"] == result.continuation.revision
@@ -938,7 +938,7 @@ defmodule ExAgent.SequenceRunTest do
     assert result.output == nil and result.status == :failed
     assert result.error_step_id == "C"
     assert result.error_phase == :checkpoint
-    assert Enum.all?(result.steps, &(&1.status == :completed))
+    assert Enum.all?(result.steps, &(&1.status == :succeeded))
     assert is_map(List.last(result.steps).output_omitted)
     {:ok, record} = Store.load_record(c.store, :agent, "run")
     assert record["execution"]["state"] == "completed"
@@ -1065,7 +1065,7 @@ defmodule ExAgent.SequenceRunTest do
       assert result.output == nil
 
       if target == :pending do
-        assert Enum.map(result.steps, & &1.status) == [:completed, :not_started, :not_started]
+        assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
         assert result.request_count == 1 and result.continuation.revision == before["revision"]
       else
         assert Enum.all?(result.steps, &(&1.status == :not_started))
@@ -1173,7 +1173,7 @@ defmodule ExAgent.SequenceRunTest do
       assert_receive {:DOWN, ^monitor, :process, ^runner, :normal}, 5_000
       assert_receive {:DOWN, ^scope_ref, :process, ^scope, _}, 5_000
       assert result.error_phase == :execute and result.error_step_id == "B"
-      assert Enum.map(result.steps, & &1.status) == [:completed, :not_started, :not_started]
+      assert Enum.map(result.steps, & &1.status) == [:succeeded, :not_started, :not_started]
       assert result.request_count == 1 and result.usage_status == :partial
       assert result.output == nil and result.continuation_checkpoint == nil
       assert result.continuation.revision < before["revision"] or c.loss_stage == :mapping

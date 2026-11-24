@@ -233,7 +233,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
 
     {:ok, definition} = Composition.new(id: "multiple", version: "1", steps: [step("A", agent)])
 
-    assert {:ok, %{status: :completed, output: "parent done"} = result} =
+    assert {:ok, %{status: :succeeded, output: "parent done"} = result} =
              Composition.run(definition, "input",
                continuation: c.config,
                delegate_definitions: catalog
@@ -323,7 +323,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
             end)
 
     outcomes = Enum.map(tasks, &Task.await(&1, 30_000))
-    assert Enum.count(outcomes, &match?({:ok, %{status: :completed}}, &1)) == 1
+    assert Enum.count(outcomes, &match?({:ok, %{status: :succeeded}}, &1)) == 1
     assert Enum.count(outcomes, &match?({:error, %RunError{}}, &1)) == 1
     assert_receive :loaded_child
     refute_receive :loaded_child
@@ -363,7 +363,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
         ]
       )
 
-    assert {:ok, %{status: :completed}} = result
+    assert {:ok, %{status: :succeeded}} = result
     lines = String.split(File.read!(effects), "\n", trim: true)
     refute "ASK:ask1" in lines or "ASK:ask2" in lines
     {:ok, denied} = Store.load_record(c.store, :agent, "run")

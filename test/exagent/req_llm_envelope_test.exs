@@ -178,6 +178,10 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
 
   defp prompt, do: Message.new_request([%Part.User{content: "go"}])
 
+  defp returns(result) do
+    result.messages |> Message.parts() |> Enum.filter(&match?(%Part.ToolReturn{}, &1))
+  end
+
   test "tool result text is stable across a history round trip" do
     cases =
       Enum.with_index(
@@ -275,15 +279,14 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
   end
 
   test "tool envelope rejects duplicate keys in raw arguments reaching the adapter" do
-    definitions = ReqLLMEnvelope.prepare!([tool()])
     args = ~S({"arguments":{"value":1,"\u0076alue":2}})
     duplicate = ReqLLM.ToolCall.new("duplicate", "effect", args)
     valid = ReqLLM.ToolCall.new("valid", "effect", wire(%{"value" => 2}))
 
-    assert catch_throw(ReqLLMEnvelope.decode!(duplicate, definitions)) ==
+    assert catch_throw(ReqLLMEnvelope.decode!(duplicate)) ==
              {:req_llm_adapter, :invalid_tool_arguments}
 
-    assert ReqLLMEnvelope.decode!(valid, definitions) == %{"value" => 2}
+    assert ReqLLMEnvelope.decode!(valid) == %{"value" => 2}
   end
 
   test "public response metadata: historical diagnostics survive but every explicit error rejects before effects" do
@@ -396,7 +399,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     assert Message.from_json(Message.to_json([response])) == {:ok, [response]}
   end
 
-  test "public run rejects invalid envelopes and logical schemas before hook or effect" do
+  test "public run rejects invalid envelopes before hook or effect" do
     for args <- [
           "[]",
           "[{}]",
@@ -408,8 +411,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
           "{\"arguments\":{}",
           "{\"arguments\":[]}",
           "{\"other\":{}}",
-          "{\"arguments\":{},\"extra\":true}",
-          wire(%{"value" => "bad"})
+          "{\"arguments\":{},\"extra\":true}"
         ] do
       m = model([response([call(args)])])
 
@@ -425,16 +427,68 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     end
   end
 
-  test "empty logical tool and boolean true schema accept objects; false rejects" do
+  test "empty logical tool and boolean true schema accept objects; false asks for a correction" do
     for schema <- [@empty, true] do
       m = model([response([call(wire(%{}))]), final()])
       assert {:ok, _} = ExAgent.run(ExAgent.new(model: m, tools: [tool(schema)]), "go")
       assert_receive {:effect, "effect", "call-1", %{}}
     end
 
-    m = model([response([call(wire(%{}))])])
-    assert {:error, _} = ExAgent.run(ExAgent.new(model: m, tools: [tool(false)]), "go")
+    m = model([response([call(wire(%{}))]), final()])
+    assert {:ok, result} = ExAgent.run(ExAgent.new(model: m, tools: [tool(false)]), "go")
+    assert [%Part.ToolReturn{status: :validation_error}] = returns(result)
     refute_receive {:effect, _, _, _}, 0
+  end
+
+  test "logical schema failures and unknown names in a well-formed envelope are retried" do
+    m =
+      model([
+        response([call(wire(%{"value" => "bad"}))]),
+        response([call(wire(%{"value" => 7}), "effect", "call-2")]),
+        final()
+      ])
+
+    agent = ExAgent.new(model: m, tools: [tool()], capabilities: [Observe])
+    assert {:ok, result} = ExAgent.run(agent, "go", deps: %{owner: self()})
+    assert_receive {:effect, "effect", "call-2", %{"value" => 7}}
+    refute_receive {:effect, _, _, _}, 0
+    # Hooks see the original arguments and may repair them; JSV runs after them.
+    assert_receive {:hook, %Part.ToolCall{tool_call_id: "call-1", args: %{"value" => "bad"}}}
+    assert_receive {:request, 1, _, retry}
+    [assistant | _] = Enum.filter(retry["messages"], &(&1["role"] == "assistant"))
+
+    # The history resends the model's envelope as it was, with the JSV errors.
+    assert [%{"id" => "call-1", "function" => %{"arguments" => original}}] =
+             assistant["tool_calls"]
+
+    assert Jason.decode!(original) == %{"arguments" => %{"value" => "bad"}}
+    assert [tool_result] = Enum.filter(retry["messages"], &(&1["role"] == "tool"))
+    assert tool_result["tool_call_id"] == "call-1"
+    assert inspect(tool_result["content"]) =~ "/value"
+    assert [%Part.ToolReturn{status: :validation_error} | _] = returns(result)
+    assert Message.from_json(Message.to_json(result.messages)) == {:ok, result.messages}
+
+    m =
+      model([
+        response([call(wire(%{"value" => 7}), "missing")]),
+        response([call(wire(%{"value" => 8}), "effect", "call-2")]),
+        final()
+      ])
+
+    assert {:ok, result} = ExAgent.run(ExAgent.new(model: m, tools: [tool()]), "go")
+    assert_receive {:effect, "effect", "call-2", %{"value" => 8}}
+    refute_receive {:effect, _, _, _}, 0
+
+    assert [
+             %Part.ToolReturn{tool_name: "missing", status: :validation_error, content: unknown}
+             | _
+           ] =
+             returns(result)
+
+    assert unknown =~ "missing"
+    assert_receive {:request, 1, _, unknown_retry}
+    [assistant | _] = Enum.filter(unknown_retry["messages"], &(&1["role"] == "assistant"))
+    assert [%{"function" => %{"name" => "missing"}}] = assistant["tool_calls"]
   end
 
   test "effective hook arguments revalidate and qualified identity cannot change" do
@@ -509,7 +563,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     end
   end
 
-  test "history requires explicit codec and valid logical maps and stays once wrapped" do
+  test "history requires explicit codec and JSON object arguments and stays once wrapped" do
     m = model([response([call(wire(%{"value" => 7}))]), final()])
     assert {:ok, response, _} = Model.request(m, [prompt()], nil, params())
     assert_receive {:request, 0, _, _}
@@ -539,7 +593,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
           %{restored | continuation: nil},
           %{restored | parts: [text, %{call | args: "[]"}]},
           %{restored | parts: [text, %{call | metadata: %{}}]},
-          %{restored | parts: [text, %{call | args: %{}}]}
+          %{restored | parts: [text, %{call | args: %{"value" => {:not, :json}}}]}
         ] do
       assert {:error, _} = Model.request(model([]), [invalid], nil, params())
       refute_receive {:request, _, _, _}, 0
@@ -579,6 +633,21 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
            )
 
     refute_receive {:request, 2, _, _}, 0
+
+    # JSV checks the advertised schema before the changeset casts a value.
+    m =
+      model([
+        response([call(wire(%{"value" => 7}), "final_result")]),
+        response([call(wire(%{"value" => "ok"}), "final_result", "call-2")])
+      ])
+
+    assert {:ok, %{output: %TypedOutput{value: "ok"}} = result} =
+             ExAgent.run(ExAgent.new(model: m, output: TypedOutput), "go")
+
+    assert [%Part.Retry{content: content}] =
+             result.messages |> Message.parts() |> Enum.filter(&match?(%Part.Retry{}, &1))
+
+    assert content =~ ~s("path":"/value")
   end
 
   test "restored qualified continuation is bound to provider model and endpoint before IO" do

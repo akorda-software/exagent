@@ -352,7 +352,9 @@ defmodule ExAgent.JobsTest do
           {:result_unconfirmed, notice <> ":result_unconfirmed"},
           {:delivery_unconfirmed, notice <> ":delivery_unconfirmed"},
           {job_ref, notice <> inspect(job_ref)},
-          {:busy, ":busy"}
+          {:busy, ":busy"},
+          {%{token: "private-job-secret"}, ":details_withheld"},
+          {{:http, [token: "private-job-secret"]}, "{:http, :details_withheld}"}
         ] do
       assert {:ok, %{id: id}} = Jobs.start(jobs, "save", fn -> {:error, reason} end)
       assert {:ok, %Job{status: :failed, error: ^text}} = Jobs.wait(jobs, id, 1_000)
@@ -600,11 +602,19 @@ defmodule ExAgent.JobsTest do
     assert {:ok, _} = Jason.encode(notification)
   end
 
-  test "returned and raised retry messages retain bounded error text" do
+  test "retry and tool_error messages retain bounded error text" do
     jobs = jobs()
-    retry = %ExAgent.ModelRetry{message: "first " <> String.duplicate("é", 5_376) <> " last"}
+    message = "first " <> String.duplicate("é", 5_376) <> " last"
+    retry = %ExAgent.ModelRetry{message: message}
 
-    for work <- [fn -> retry end, fn -> {:error, retry} end, fn -> raise retry end] do
+    for work <- [
+          fn -> {:retry, message} end,
+          fn -> raise retry end,
+          fn -> {:tool_error, message} end,
+          fn ->
+            {:tool_error, message, %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1}}
+          end
+        ] do
       {:ok, %{id: id}} = Jobs.start(jobs, "validate", work)
       assert {:ok, %Job{status: :failed, error: error}} = Jobs.wait(jobs, id, 1_000)
       assert String.valid?(error) and byte_size(error) <= 2_048
@@ -613,10 +623,21 @@ defmodule ExAgent.JobsTest do
     end
   end
 
-  test "a retry without a message returns a textual failure" do
+  test "a returned ModelRetry or another shape outside the tool contract fails the job" do
     jobs = jobs()
-    {:ok, %{id: id}} = Jobs.start(jobs, "validate", fn -> %ExAgent.ModelRetry{} end)
-    assert {:ok, %Job{status: :failed, error: "nil"}} = Jobs.wait(jobs, id, 1_000)
+
+    for result <- [
+          %ExAgent.ModelRetry{message: "again"},
+          {:error, %ExAgent.ModelRetry{message: "again"}},
+          {:ok, 1, 2},
+          :error,
+          {:retry, :not_text}
+        ] do
+      {:ok, %{id: id}} = Jobs.start(jobs, "validate", fn -> result end)
+      assert {:ok, %Job{status: :failed, error: error}} = Jobs.wait(jobs, id, 1_000)
+      assert error =~ "unsupported result"
+      refute error =~ "again"
+    end
   end
 
   test "a background tool that requests corrected input finishes failed after one call" do

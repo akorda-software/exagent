@@ -16,7 +16,7 @@ defmodule ExAgent.MemoryTest do
     {:ok, memory: {ExAgent.Memory.ETS, name}}
   end
 
-  # Model-facing errors are ordinary results that start with "Error: ".
+  # Model-facing errors are tool errors whose text starts with "Error: ".
   defp call(memory, args, opts \\ []) do
     tool = Memory.tool(memory, Keyword.put_new(opts, :scope, "user:1"))
     {:ok, args} = ExAgent.Tool.validate_args(tool, args)
@@ -47,7 +47,7 @@ defmodule ExAgent.MemoryTest do
         "file_text" => "second writer"
       }
 
-      assert {:ok, "Error: /memories/café already exists." <> _} =
+      assert {:tool_error, "Error: /memories/café already exists." <> _} =
                call(backend, args, scope: "new", overwrite_on_create: false)
 
       assert {:ok, %{"/memories/café" => "first writer"}} = Memory.files(backend, "new")
@@ -68,11 +68,11 @@ defmodule ExAgent.MemoryTest do
       assert {:ok, version, tree} = backend.load(table, "user:1")
       alias_path = %{args | "path" => "/memories/cafe\u0301/"}
 
-      assert {:ok, "Error: `file_text` is required."} =
+      assert {:tool_error, "Error: `file_text` is required."} =
                call(memory, Map.delete(alias_path, "file_text"), opts)
 
       for text <- ["", "new", "more than 8 bytes"] do
-        assert {:ok, "Error: /memories/café already exists." <> _} =
+        assert {:tool_error, "Error: /memories/café already exists." <> _} =
                  call(memory, %{alias_path | "file_text" => text}, opts)
 
         assert {:ok, ^version, ^tree} = backend.load(table, "user:1")
@@ -316,15 +316,16 @@ defmodule ExAgent.MemoryTest do
           )
 
         assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
-        assert_received {:edit, ^pid, {:ok, message}}
-        message
+        assert_received {:edit, ^pid, result}
+        result
       end
 
       assert edit.(200_002) ==
-               "Error: Invalid insert_line 200002: use 0 (top of the file) to 200001 (after the last line)."
+               {:tool_error,
+                "Error: Invalid insert_line 200002: use 0 (top of the file) to 200001 (after the last line)."}
 
       assert {:ok, ^version, ^files} = backend.load(config, scope)
-      assert edit.(100_000) == "The memory file #{path} has been edited."
+      assert edit.(100_000) == {:ok, "The memory file #{path} has been edited."}
       expected = half <> String.duplicate("ñ\r\n", 90_000) <> half <> "end"
       assert {:ok, %{^path => ^expected}} = Memory.files(memory, scope)
     end
@@ -355,7 +356,7 @@ defmodule ExAgent.MemoryTest do
         args = Map.put(insert, "insert_line", invalid)
         assert {:error, _} = ExAgent.Tool.validate_args(tool, args)
 
-        assert {:ok, "Error: `insert_line` must be an integer."} =
+        assert {:tool_error, "Error: `insert_line` must be an integer."} =
                  tool.call.(%ExAgent.RunContext{}, args)
       end
 
@@ -378,7 +379,7 @@ defmodule ExAgent.MemoryTest do
         assert {:ok, version, ^files} = backend.load(config, "edits")
 
         args = %{"command" => "str_replace", "path" => path, "old_str" => old, "new_str" => "X"}
-        assert {:ok, "Error: " <> diagnostic} = tool.call.(ctx, args)
+        assert {:tool_error, "Error: " <> diagnostic} = tool.call.(ctx, args)
         assert diagnostic =~ "overlapping"
         assert diagnostic =~ "lines " <> lines
         assert {:ok, ^version, ^files} = backend.load(config, "edits")
@@ -424,7 +425,7 @@ defmodule ExAgent.MemoryTest do
         expected =
           "Error: No replacement was performed: old_str appears #{detail}. Include more context so it is unique."
 
-        assert_received {:edit, ^pid, {:ok, ^expected}}
+        assert_received {:edit, ^pid, {:tool_error, ^expected}}
         assert {:ok, ^version, ^files} = backend.load(config, scope)
       end
     end
@@ -671,7 +672,7 @@ defmodule ExAgent.MemoryTest do
                )
 
       # Even if a call bypasses schema validation, writes are refused.
-      assert {:ok, "Error: Memory is read-only" <> _} =
+      assert {:tool_error, "Error: Memory is read-only" <> _} =
                tool.call.(%ExAgent.RunContext{}, %{
                  "command" => "delete",
                  "path" => "/memories/a.md"
@@ -688,7 +689,7 @@ defmodule ExAgent.MemoryTest do
     test "an empty old_str is a model-facing error", %{memory: memory} do
       call(memory, %{"command" => "create", "path" => "/memories/a", "file_text" => "x"})
 
-      assert {:ok, "Error: old_str must not be empty."} =
+      assert {:tool_error, "Error: old_str must not be empty."} =
                call(memory, %{
                  "command" => "str_replace",
                  "path" => "/memories/a",
@@ -758,7 +759,7 @@ defmodule ExAgent.MemoryTest do
       end
 
       view = %{"command" => "view", "path" => "/memories"}
-      unavailable = {:ok, "Error: memory is unavailable right now. Continue without it."}
+      unavailable = {:tool_error, "Error: memory is unavailable right now. Continue without it."}
 
       assert ^unavailable =
                Memory.tool({Exiting, nil}, scope: "s").call.(%ExAgent.RunContext{}, view)
@@ -847,7 +848,7 @@ defmodule ExAgent.MemoryTest do
       assert {:ok, "The memory file /memories/big has been edited."} =
                edit.(prefix, "")
 
-      assert {:ok, "Error: A memory file may hold at most 10 bytes." <> _} =
+      assert {:tool_error, "Error: A memory file may hold at most 10 bytes." <> _} =
                edit.("xxxxx", String.duplicate("y", 20))
     end
 
@@ -991,7 +992,7 @@ defmodule ExAgent.MemoryTest do
         |> Enum.map(fn {:ok, result} -> result end)
 
       created = Enum.count(results, &match?({:ok, "File created" <> _}, &1))
-      busy = Enum.count(results, &match?({:ok, "Error: memory is busy" <> _}, &1))
+      busy = Enum.count(results, &match?({:tool_error, "Error: memory is busy" <> _}, &1))
       assert created + busy == 20
 
       # No lost update: every acknowledged create is stored.
@@ -1104,7 +1105,7 @@ defmodule ExAgent.MemoryTest do
       tool = Memory.tool({Broken, nil}, scope: "s")
       ref = :telemetry_test.attach_event_handlers(self(), [[:exagent, :memory, :command]])
 
-      assert {:ok, "Error: memory is unavailable right now. Continue without it."} =
+      assert {:tool_error, "Error: memory is unavailable right now. Continue without it."} =
                tool.call.(%ExAgent.RunContext{}, %{"command" => "view", "path" => "/memories"})
 
       assert_receive {[:exagent, :memory, :command], ^ref, _, %{status: :unavailable}}
@@ -1122,7 +1123,7 @@ defmodule ExAgent.MemoryTest do
       assert {:error, {:memory_backend_throw, :read_detail}} =
                Memory.files({Broken, :throw_load}, "s")
 
-      assert {:ok, "Error: memory is unavailable right now. Continue without it."} =
+      assert {:tool_error, "Error: memory is unavailable right now. Continue without it."} =
                call({Broken, :throw_load}, %{command: "view", path: "/memories"})
 
       assert_receive {[:exagent, :memory, :command], ^ref, _,
@@ -1486,7 +1487,8 @@ defmodule ExAgent.MemoryTest do
   test "telemetry reports commands without scope or content", %{memory: memory} do
     ref = :telemetry_test.attach_event_handlers(self(), [[:exagent, :memory, :command]])
     call(memory, %{"command" => "view", "path" => "/memories"})
-    call(memory, %{"command" => "view", "path" => "/nope"})
+    # A rejection is a tool error the model sees; its telemetry status is unchanged.
+    assert {:tool_error, "Error: " <> _} = call(memory, %{"command" => "view", "path" => "/nope"})
 
     assert_receive {[:exagent, :memory, :command], ^ref, %{count: 1},
                     %{command: :view, status: :ok} = meta}

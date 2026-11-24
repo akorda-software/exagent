@@ -215,7 +215,7 @@ defmodule ExAgent.ToolValidationTest do
           %{required: ["a", "a"]},
           %{properties: %{child: 42}}
         ] do
-      assert {:error, {:invalid_tool_schema, [_ | _]}} = Tool.prepare(tool(schema))
+      assert {:error, {:invalid_tool_schema, "record", [_ | _]}} = Tool.prepare(tool(schema))
       assert {:error, [_ | _]} = invoke(tool(schema), %{})
       assert Process.get(:tool_effects, 0) == 0
     end
@@ -227,7 +227,7 @@ defmodule ExAgent.ToolValidationTest do
           %{"$ref" => "file:///tmp/exagent-schema.json"},
           %{"$schema" => "https://example.test/custom-dialect"}
         ] do
-      assert {:error, {:invalid_tool_schema, [_ | _]}} = Tool.prepare(tool(schema))
+      assert {:error, {:invalid_tool_schema, _, [_ | _]}} = Tool.prepare(tool(schema))
     end
   end
 
@@ -259,7 +259,7 @@ defmodule ExAgent.ToolValidationTest do
           %{default: self()},
           %{properties: %{x: fn -> :ok end}}
         ] do
-      assert {:error, {:invalid_tool_schema, [_ | _]}} = Tool.prepare(tool(schema))
+      assert {:error, {:invalid_tool_schema, _, [_ | _]}} = Tool.prepare(tool(schema))
     end
   end
 
@@ -272,7 +272,7 @@ defmodule ExAgent.ToolValidationTest do
           %{"properties" => %{"nested" => %{key => [module, "tag"]}}},
           %{"$defs" => %{"hidden" => %{key => [module, "tag"]}}}
         ] do
-      assert {:error, {:invalid_tool_schema, [error]}} = Tool.prepare(tool(schema))
+      assert {:error, {:invalid_tool_schema, _, [error]}} = Tool.prepare(tool(schema))
       assert error.message =~ "Executable schema casts"
       assert Process.get(:schema_executions, 0) == 0
     end
@@ -283,7 +283,7 @@ defmodule ExAgent.ToolValidationTest do
 
     for key <- ["$ref", "$dynamicRef", "$schema", "$id"],
         schema <- [%{key => ref}, %{"properties" => %{"x" => %{key => ref}}}] do
-      assert {:error, {:invalid_tool_schema, [error]}} = Tool.prepare(tool(schema))
+      assert {:error, {:invalid_tool_schema, _, [error]}} = Tool.prepare(tool(schema))
       assert error.message =~ "Module schema references"
       assert Process.get(:schema_executions, 0) == 0
     end
@@ -316,7 +316,7 @@ defmodule ExAgent.ToolValidationTest do
 
     for literal <- [cast, module], keyword <- ["const", "default"] do
       schema = %{keyword => literal, "$ref" => "#/" <> keyword}
-      assert {:error, {:invalid_tool_schema, [_ | _]}} = Tool.prepare(tool(schema))
+      assert {:error, {:invalid_tool_schema, _, [_ | _]}} = Tool.prepare(tool(schema))
       assert Process.get(:schema_executions, 0) == 0
     end
 
@@ -329,12 +329,12 @@ defmodule ExAgent.ToolValidationTest do
 
     for ref <- ["#/default/a%2Fb", "#/default/a~1b"] do
       schema = %{"default" => %{"a/b" => cast}, "$ref" => ref}
-      assert {:error, {:invalid_tool_schema, [_ | _]}} = Tool.prepare(tool(schema))
+      assert {:error, {:invalid_tool_schema, _, [_ | _]}} = Tool.prepare(tool(schema))
       assert Process.get(:schema_executions, 0) == 0
     end
 
     schema = %{"default" => Map.put(cast, "$dynamicAnchor", "hidden"), "$dynamicRef" => "#hidden"}
-    assert {:error, {:invalid_tool_schema, [_ | _]}} = Tool.prepare(tool(schema))
+    assert {:error, {:invalid_tool_schema, _, [_ | _]}} = Tool.prepare(tool(schema))
     assert Process.get(:schema_executions, 0) == 0
   end
 
@@ -408,7 +408,7 @@ defmodule ExAgent.ToolValidationTest do
           },
           %{"default" => %{"$schema" => draft}, "$ref" => "#/default"}
         ] do
-      assert {:error, {:invalid_tool_schema, errors}} = Tool.prepare(tool(schema))
+      assert {:error, {:invalid_tool_schema, _, errors}} = Tool.prepare(tool(schema))
       assert Enum.any?(errors, &(&1.keyword == "$schema"))
     end
 
@@ -468,7 +468,7 @@ defmodule ExAgent.ToolValidationTest do
       "$ref" => "#/default/properties/n"
     }
 
-    assert {:error, {:invalid_tool_schema, errors}} = Tool.prepare(tool(schema))
+    assert {:error, {:invalid_tool_schema, _, errors}} = Tool.prepare(tool(schema))
     assert Enum.any?(errors, &(&1.keyword == "$schema"))
   end
 
@@ -536,7 +536,7 @@ defmodule ExAgent.ToolValidationTest do
         value = if array?, do: [unsafe], else: unsafe
         ref = "#/" <> keyword <> if(array?, do: "/0", else: "")
 
-        assert {:error, {:invalid_tool_schema, _}} =
+        assert {:error, {:invalid_tool_schema, _, _}} =
                  Tool.prepare(tool(%{keyword => value, "$ref" => ref}))
 
         assert Process.get(:schema_executions) == 0

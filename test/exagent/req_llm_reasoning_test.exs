@@ -298,7 +298,7 @@ defmodule ExAgent.ReqLLMReasoningTest do
             %ExAgent.RunError{
               reason:
                 {:model_request_failed,
-                 %ExAgent.RequestError{reason: :continuation_mode_mismatch}}
+                 %ExAgent.RequestError{reason: {:continuation_mismatch, :mode}}}
             }} = ExAgent.run(strict, "again", message_history: history)
 
     portable =

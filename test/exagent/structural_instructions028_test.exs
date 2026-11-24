@@ -93,7 +93,7 @@ defmodule ExAgent.StructuralInstructions028Test do
 
       assert {:ok, result} = module.run(definition, "BOUND_INPUT", options)
       expected = if kind == :router, do: ["B"], else: ["A", "B"]
-      assert result.status == :completed
+      assert result.status == :succeeded
       assert result.request_count == length(expected)
       assert result.tool_calls == 0
 

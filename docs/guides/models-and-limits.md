@@ -509,9 +509,11 @@ own from another route or reasoning mode) as plain text and tool calls,
 without their reasoning, signatures or provider metadata, instead of
 rejecting it. Tool calls keep ExAgent's argument codec, so tool history stays
 exact. A conversation that only uses one model and route is sent exactly as
-before. Fallback skips a candidate whose optional preflight reports a history
-target mismatch, without IO or retry telemetry. A persisted backup conversation
-can therefore continue with that compatible model. Any other preflight error
+before. Fallback skips a candidate whose optional preflight reports a
+history from another target, routing or mode
+(`{:continuation_mismatch, :target | :routing | :mode}`), without IO or retry
+telemetry. A persisted backup conversation can therefore continue with that
+compatible model. Any other preflight error
 ends the request before dispatch. If all remaining candidates are skipped after
 a dispatched request fails, Fallback returns the last provider error with its
 status and retry delay. If every candidate reports a mismatch before dispatch,
@@ -692,10 +694,10 @@ progress made so far. Its reasons, grouped by cause:
 | Prompt data | `:invalid_prompt`, `{:invalid_prompt_part, index}` |
 | Limits and budgets | `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, value}`, `:cost_unknown`, `{:accounting_unavailable, dimension, why}`, `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` |
 | Retention | `{:retention_limit_exceeded, %{boundary, bytes, limit}}`, `:omitted_payload_history` |
-| Model and profile | `{:model_request_failed, error}`, `{:unsupported, :tools}`, `{:unsupported, :native_output}`, `:invalid_model_profile`, `{:max_tokens_exceeded, m}`, `{:content_filter, m}`, `{:incomplete_model_response, finish}` |
-| Tools offered in a request | `{:invalid_tool_schema, errors}`, `{:duplicate_tool_name, name}`, `{:invalid_tool_callable, name}`, `{:invalid_tool_control, name, field}`, `:invalid_tool_definition` |
-| Output | `{:invalid_output_schema, errors}`, `:invalid_output_configuration`, `{:output_validation_failed, reason}`, `{:unexpected_model_behavior, detail}` |
-| Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_approval_failed, name, cause}`, `{:tool_hook_failed, name, reason}`, `{:invalid_tool_result, name, reason}` |
+| Model and profile | `{:model_request_failed, %RequestError{}}`, `{:incomplete_response, finish}`, `{:unsupported, :tools}`, `{:unsupported, :native_output}`, `:invalid_model_profile` |
+| Tools offered in a request | `{:invalid_tool_schema, name, errors}`, `{:duplicate_tool_name, name}`, `{:invalid_tool_callable, name}`, `{:invalid_tool_control, name, field}`, `:invalid_tool_definition` |
+| Output | `{:invalid_output_schema, errors}`, `:invalid_output_configuration`, `{:output_validation_failed, reason}`, `{:output_retries_exhausted, error}` |
+| Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_retries_exhausted, name, error}`, `{:tool_approval_failed, name, cause}`, `{:tool_hook_failed, name, reason}`, `{:invalid_tool_result, name, reason}` |
 | Persisted continuation | `:invalid_continuation_configuration`, `:continuation_conflict` and store errors |
 | Composition and Flow | `:invalid_execution_scope_options`, `{:invalid_usage_limit, field}`, `:invalid_retention_limits` |
 | Anything else | `{:execution_failed, exception}` |
@@ -704,6 +706,24 @@ Tool and output reasons describe the set offered in each request, after
 capability hooks, so they stay runtime errors. Model adapters keep their own
 checks before IO, which report through `:model_request_failed` (for example
 `{:invalid_option, field}` for a struct changed after `new/1`).
+
+Every model failure is `{:model_request_failed, %ExAgent.RequestError{}}`. A
+custom model may return its own `RequestError` or a bare reason; a bare
+reason, a result outside the callback contract (`{:invalid_model_result,
+value}`), an exception and the stream dispatch failures (`{:unsupported,
+:streaming}`, `:incomplete_stream`, `{:invalid_stream_event, event}`) keep their
+reason inside a `RequestError` with `provider: nil`. `Models.Test` uses
+`provider: :test` and Fallback's own failures `provider: :fallback`.
+
+A terminal response whose finish is `:length`, `:content_filter`, `:unknown`,
+`:incomplete` or `:error` ends the run with `{:incomplete_response, finish}`,
+from a custom model or from an adapter's `RequestError` with that reason. The
+response is in `partial.pending_response`, not in `partial.messages`, and no
+`after_model_request` hook or tool runs for it.
+
+`ExAgent.RunError` is an exception: `ExAgent.run!/3` raises the error that
+`run/3` returns. A paused run raises `ExAgent.RunPaused` from `run!/3`; its
+`result.continuation` is the reference for `ExAgent.resume/3`.
 `Composition` and `Flow` do not go through `run/3`; they still report invalid
 scope options, usage limits and retention limits as `RunError`. Reasons are
 bounded to 4 KiB.
@@ -726,8 +746,9 @@ limits apply after stock decoding; no upstream hard RAM bound before decoding is
 promised. [Migration](migration.md) documents option precedence and failure shapes.
 
 An incomplete response stays in `RunError.partial.pending_response`, outside
-executable history. Its duplicate in `RunError.reason` may carry an explicit
-`payload_omitted` marker when that error copy would exceed 4 KiB. Read the cause
+executable history, and `{:incomplete_response, finish}` carries no copy of it.
+For other model failures, the copy in `RequestError.partial_response` may carry
+an explicit `payload_omitted` marker when it would exceed 4 KiB. Read the cause
 from the bounded RequestError and diagnostic partial data from RunError;
 neither authorizes tools or proves that a turn completed. Arbitrary oversized
 error control still fails the original retention limit.

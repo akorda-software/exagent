@@ -50,10 +50,11 @@ Check the outcome before repeating an effect after a model failure. Live results
 and errors can contain credentials and application data. Persist history with
 the message codec and send deliberate safe projections to logs and exporters.
 
-An incomplete response stays outside executable history in
-`partial.pending_response`. Its duplicate error copy may replace large parts with
-an explicit omission marker; read the original diagnostic partial from RunError.
-Neither copy authorizes a tool or proves completion.
+An incomplete response (`{:incomplete_response, finish}`) stays outside
+executable history in `partial.pending_response`; the reason carries no copy of
+it. The `RequestError.partial_response` of another model failure may replace
+large parts with an explicit omission marker. Neither authorizes a tool or
+proves completion.
 
 ## 2. Streaming runs the full loop
 
@@ -127,10 +128,13 @@ explicit values must be 1–4,096.
 
 ## 4. Validate tools and typed output locally
 
-Tool parameters use JSON Schema and are validated before invocation. Tools can
-return a value, `{:ok, value}` or `{:error, reason}`; successful values must be
-JSON-portable. Use `ExAgent.ModelRetry` only for a correctable rejection. A timeout
-or arbitrary execution failure cannot establish that the effect never happened.
+Tool parameters use JSON Schema and are validated before invocation. Tools
+return one of the closed `t:ExAgent.Tool.result/0` forms: a value, `{:ok, value}`,
+`{:tool_error, message}` for a final outcome the model should see,
+`{:retry, message}` (or `raise ExAgent.ModelRetry`) for a correctable rejection,
+or `{:error, reason}` for a fatal failure whose reason stays in `RunError`.
+Successful values must be JSON-portable. A timeout or arbitrary execution
+failure cannot establish that the effect never happened.
 
 An Ecto output schema uses tool mode by default. Native output requires agent
 `output_mode: :native` and model `output_profile: :chat_json_schema_v1`.
@@ -263,3 +267,26 @@ message. `RunError` now reports only facts known while running; the
 [catalogue](models-and-limits.md#configuration-errors-and-run-failures) lists
 its reasons. A host that turned the replaced `RunError` reasons into a user
 message should validate its configuration at startup instead.
+
+### One vocabulary for results and errors
+
+Each outcome now has one shape, whatever the model, transport or entry point.
+Update `case` clauses and `rescue` blocks:
+
+| 2.x | 3.0 |
+|---|---|
+| `{:max_tokens_exceeded, m}`, `{:content_filter, m}`, `{:incomplete_model_response, f}` and ReqLLM's `{:model_request_failed, %RequestError{reason: {:incomplete_response, f}}}` | `{:incomplete_response, f}` for every model, with the response in `partial.pending_response`, never in `partial.messages`. |
+| `{:model_request_failed, reason}` with a bare atom, tuple or exception | `{:model_request_failed, %RequestError{reason: reason}}`; `provider: nil` when ExAgent wrapped it, `:test` for `Models.Test`, `:fallback` for Fallback's own failures. |
+| `:continuation_target_mismatch`, `:continuation_routing_mismatch`, `:continuation_mode_mismatch` | `{:continuation_mismatch, :target \| :routing \| :mode}`; Fallback skips all three. |
+| Composition and Flow `status: :completed`, steps `:completed`, branches `"completed"` | `:succeeded` and `"succeeded"`. Eval no longer accepts `:completed`. |
+| `Server.abort/2` reason `:aborted` | `:cancelled`, as for a stopped stream. |
+| `rescue ExAgent.UnexpectedModelBehavior` around `run!/3`, with `error.error` | `rescue error in ExAgent.RunError` (`error.reason`, `error.partial`), and `ExAgent.RunPaused` (`error.result.continuation`) for a pause. |
+| `{:unexpected_model_behavior, {:output_retries_exhausted, e}}`, `{..., {:tool_retries_exhausted, name, e}}` | `{:output_retries_exhausted, e}`, `{:tool_retries_exhausted, name, e}`. |
+| `run/3` accepted `:on_event`, `:run_id`, `:prepend_instructions`, `:parent_context`, `:observability_operation` | `ArgumentError`. Use `run_child/4` for nested runs and `Server` or `run_stream/3` for events. |
+| `run_child/4` returned `{:error, :continuation_child_descriptor_required}` and dropped `:run_id` or `:execution_scope` | `{:error, %RunError{reason: :continuation_child_descriptor_required}}`; those options raise. |
+| `MCP.Client.start_link/1` returned `{:invalid_option, k}`, `:invalid_http_configuration` or `:invalid_mcp_continuation_binding` | `ArgumentError` naming the key. |
+| Stdio JSON-RPC error map; HTTP `:invalid_jsonrpc_response`, `:unsupported_tool_content`; `{:invalid_response, e}` | `{:jsonrpc_error, code}`, `:invalid_jsonrpc`, `:invalid_tool_result`; a mapping failure is `:invalid_tools`, `:invalid_tool_result` or `:invalid_jsonrpc`. |
+
+Records persisted by 2.0–2.3 keep restoring: none of these reasons is stored,
+and records keep their own `"completed"` states. A Flow result saved by 2.x
+keeps the `"completed"` branch statuses it stored.

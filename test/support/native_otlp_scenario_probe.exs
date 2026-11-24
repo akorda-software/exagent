@@ -572,7 +572,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
 
         {{:ok, result}, parent} =
           in_caller(fixture.tracer, tenant, fn span ->
-            ExAgent.run(agent, sentinel(:prompt),
+            ExAgent.run_internal(agent, sentinel(:prompt),
               deps: Map.put(deps(counts, tenant), :expected_trace, trace_id(span)),
               on_progress: fn progress ->
                 assert progress.model.label == sentinel(:model)

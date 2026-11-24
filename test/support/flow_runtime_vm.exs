@@ -50,10 +50,10 @@ config = if mode == "crash", do: %{config | lease_ms: 12_000}, else: config
     delegate_definitions: catalog
   )
 
-:completed = result.status
+:succeeded = result.status
 6 = result.request_count
 6 = result.tool_calls
-["failed", "completed", "completed"] = Enum.map(result.output, & &1["status"])
+["failed", "succeeded", "succeeded"] = Enum.map(result.output, & &1["status"])
 {:ok, completed} = Store.load_record(store, :agent, "run")
 :ok = Record.validate(completed, {"delegation-runtime", :agent, "run"})
 

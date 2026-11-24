@@ -279,7 +279,7 @@ defmodule ExAgent.ExecutionScopeTest do
                 reason: {:tool_approval_failed, "record", ^cause},
                 partial: %{request_count: 1} = partial
               } = error} =
-               ExAgent.run(agent, "go",
+               ExAgent.run_internal(agent, "go",
                  permissions: permissions,
                  approve: approve,
                  on_event: on_event
@@ -397,8 +397,7 @@ defmodule ExAgent.ExecutionScopeTest do
       tool(
         "child",
         fn ctx, _ ->
-          {:ok, result} =
-            ExAgent.run_child(ctx, child, "go", execution_scope: :ignored, run_id: "ignored")
+          {:ok, result} = ExAgent.run_child(ctx, child, "go")
 
           send(owner, {:child_result, result})
           {:ok, result.output}

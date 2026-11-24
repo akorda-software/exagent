@@ -887,7 +887,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert_receive {:effect_in_flight, effect}, 1_000
     monitor = Process.monitor(effect)
     assert :ok = Server.abort(server)
-    assert {:error, %ExAgent.RunError{reason: :aborted}} = Task.await(caller)
+    assert {:error, %ExAgent.RunError{reason: :cancelled}} = Task.await(caller)
     assert_receive {:DOWN, ^monitor, :process, ^effect, _}, 1_000
     assert {:ok, %{status: :uncertain, record: record}} = Server.continuation(server)
     assert_receive {:exagent_event, %Event{type: :server_request_cancelled, payload: cancelled}}
@@ -942,7 +942,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:error, :model_state_not_persistable} = Server.abort(server)
     assert {:error, :not_found} = Server.continuation(server)
     assert :ok = Server.abort(server)
-    assert {:error, %ExAgent.RunError{reason: :aborted}} = Task.await(caller)
+    assert {:error, %ExAgent.RunError{reason: :cancelled}} = Task.await(caller)
     assert_receive {:DOWN, ^monitor, :process, ^writer, _}, 1_000
     assert {:ok, %{status: :cancelled, record: cancelled}} = Server.continuation(server)
     assert cancelled["execution"]["effects"] == %{}
@@ -1082,7 +1082,7 @@ defmodule ExAgent.ContinuationServerTest do
       monitor = Process.monitor(writer)
       assert :ok = Server.abort(server)
 
-      assert {:error, %ExAgent.RunError{reason: :aborted, partial: %{run_id: aborted_id}}} =
+      assert {:error, %ExAgent.RunError{reason: :cancelled, partial: %{run_id: aborted_id}}} =
                Task.await(caller)
 
       assert_receive {:DOWN, ^monitor, :process, ^writer, _}, 1_000
@@ -1236,7 +1236,7 @@ defmodule ExAgent.ContinuationServerTest do
       assert_receive {:deferred_commit, ^operation, external, _}, 1_000
       on_exit(fn -> if Process.alive?(external), do: Process.exit(external, :kill) end)
       assert {:error, %ExAgent.CheckpointError{result: :ok}} = Server.abort(server)
-      assert {:error, %ExAgent.RunError{reason: :aborted}} = Task.await(caller)
+      assert {:error, %ExAgent.RunError{reason: :cancelled}} = Task.await(caller)
       assert Server.health(server).persistence.status == :unconfirmed
       assert {:error, :checkpoint_pending} = Server.chat(server, "blocked")
       assert {:error, :checkpoint_pending} = Server.reset(server)
@@ -1333,7 +1333,7 @@ defmodule ExAgent.ContinuationServerTest do
              Server.abort(server)
 
     assert bytes > 10_000
-    assert {:error, %ExAgent.RunError{reason: :aborted}} = Task.await(caller)
+    assert {:error, %ExAgent.RunError{reason: :cancelled}} = Task.await(caller)
     assert Server.health(server).status == :blocked
     assert {:error, :not_found} = Server.continuation(server)
     send(external, :commit)

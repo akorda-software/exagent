@@ -35,26 +35,44 @@ defmodule ExAgent.MCP.StreamableHTTP do
   @doc false
   def option_keys, do: [:url, :finch, :headers | Keyword.keys(@limits)]
 
+  # Returns the first invalid key; Client.start_link/1 raises ArgumentError with it.
+  @doc false
   def config(opts) do
     url = opts[:url]
     headers = Keyword.get(opts, :headers, [])
     config = Map.new(@limits, fn {key, default} -> {key, Keyword.get(opts, key, default)} end)
 
-    with true <- is_binary(url) and byte_size(url) <= 8_192,
-         %URI{scheme: scheme, host: host, userinfo: nil, fragment: nil} <- URI.parse(url),
-         true <- scheme in ["http", "https"] and is_binary(host) and host != "",
-         true <- is_atom(opts[:finch]) and not is_nil(opts[:finch]),
-         true <- Enum.all?(config, fn {_, value} -> is_integer(value) and value > 0 end),
-         true <- is_finite_timeout(config.control_timeout),
-         true <- is_list(headers) and Enum.all?(headers, &header?/1),
-         true <- headers_size(headers) <= config.max_header_bytes do
-      {:ok, Map.merge(config, %{url: url, finch: opts[:finch], headers: headers})}
-    else
-      _ -> {:error, :invalid_http_configuration}
+    limit =
+      Enum.find_value(@limits, fn {key, _} ->
+        if not (is_integer(config[key]) and config[key] > 0), do: key
+      end)
+
+    cond do
+      not url?(url) -> invalid(:url)
+      not (is_atom(opts[:finch]) and not is_nil(opts[:finch])) -> invalid(:finch)
+      limit -> invalid(limit)
+      not is_finite_timeout(config.control_timeout) -> invalid(:control_timeout)
+      not (is_list(headers) and Enum.all?(headers, &header?/1)) -> invalid(:headers)
+      headers_size(headers) > config.max_header_bytes -> invalid(:headers)
+      true -> {:ok, Map.merge(config, %{url: url, finch: opts[:finch], headers: headers})}
     end
   rescue
-    _ -> {:error, :invalid_http_configuration}
+    _ -> invalid(:headers)
   end
+
+  defp invalid(key), do: {:error, {:invalid_option, key}}
+
+  defp url?(url) when is_binary(url) and byte_size(url) <= 8_192 do
+    case URI.parse(url) do
+      %URI{scheme: scheme, host: host, userinfo: nil, fragment: nil} ->
+        scheme in ["http", "https"] and is_binary(host) and host != ""
+
+      _ ->
+        false
+    end
+  end
+
+  defp url?(_), do: false
 
   defp header?({name, value}) when is_binary(name) and is_binary(value),
     do:
@@ -462,7 +480,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
         case Message.decode(acc.body |> Enum.reverse() |> IO.iodata_to_binary(), acc.id) do
           {:result, result} -> {:ok, result, acc.session}
           {:error, error} -> {:error, error}
-          _ -> {:error, :invalid_jsonrpc_response}
+          _ -> {:error, :invalid_jsonrpc}
         end
 
       true ->

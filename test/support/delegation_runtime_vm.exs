@@ -89,7 +89,7 @@ config = if mode in ["crash", "wrapping"], do: %{config | lease_ms: 8_000}, else
     delegate_definitions: catalog
   )
 
-:completed = result.status
+:succeeded = result.status
 "C final" = result.output
 7 = result.request_count
 6 = result.tool_calls

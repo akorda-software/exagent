@@ -60,8 +60,18 @@ defmodule ExAgent.Model do
 
   When a run opens its execution scope, it calls `system/1` and `model_name/1`
   synchronously. Keep both callbacks local and prompt. If either raises,
-  throws or exits, admission fails with `{:model_request_failed, :invalid_model_identity}`
+  throws or exits, admission fails with
+  `{:model_request_failed, %ExAgent.RequestError{reason: :invalid_model_identity}}`
   before a request is counted.
+
+  The dispatch functions return every failure as `%ExAgent.RequestError{}`. An
+  implementation may return its own `RequestError` or a bare reason; a bare
+  reason, a result outside the callback contract (`{:invalid_model_result, value}`)
+  and the dispatcher's own stream failures are wrapped with `provider: nil`.
+  A terminal response whose `finish_reason` is `:length`, `:content_filter`,
+  `:unknown`, `:incomplete` or `:error` ends the run with
+  `{:incomplete_response, finish_reason}`, the response in
+  `partial.pending_response`; it is never added to the history.
 
   This uses Elixir behaviours plus struct dispatch so providers can stay small
   and explicit.
@@ -212,11 +222,17 @@ defmodule ExAgent.Model do
   end
 
   @spec request(model(), messages, ModelSettings.t() | nil, ModelRequestParameters.t()) ::
-          {:ok, Message.Response.t(), model()} | {:error, term()}
+          {:ok, Message.Response.t(), model()} | {:error, ExAgent.RequestError.t()}
   def request(%mod{} = model, messages, settings, params) do
-    if ExAgent.Retention.executable?(messages),
-      do: mod.request(model, messages, settings, params),
-      else: {:error, :omitted_payload_history}
+    if ExAgent.Retention.executable?(messages) do
+      case mod.request(model, messages, settings, params) do
+        {:ok, %Message.Response{}, %_{}} = result -> result
+        {:error, reason} -> {:error, ExAgent.RequestError.wrap(reason)}
+        other -> {:error, ExAgent.RequestError.wrap({:invalid_model_result, other})}
+      end
+    else
+      {:error, ExAgent.RequestError.wrap(:omitted_payload_history)}
+    end
   end
 
   @spec request_stream(model(), messages, ModelSettings.t() | nil, ModelRequestParameters.t()) ::
@@ -274,23 +290,25 @@ defmodule ExAgent.Model do
           {:response, %Message.Response{}, %_{}} ->
             {[event], {:done, continuation}}
 
-          {:error, _} ->
-            {[event], {:done, continuation}}
+          {:error, reason} ->
+            {[stream_error(reason)], {:done, continuation}}
 
           other ->
-            {[{:error, {:invalid_stream_event, other}}], {:done, continuation}}
+            {[stream_error({:invalid_stream_event, other})], {:done, continuation}}
         end
 
       {status, _} when status in [:done, :halted] ->
-        {[{:error, :incomplete_stream}], {:done, nil}}
+        {[stream_error(:incomplete_stream)], {:done, nil}}
     end
   rescue
     # A resumed source owns cleanup when its reduction raises. Its previous
     # continuation has been consumed and must never receive a second halt.
-    error -> {[{:error, error}], {:done, nil}}
+    error -> {[stream_error(error)], {:done, nil}}
   catch
-    kind, reason -> {[{:error, {kind, reason}}], {:done, nil}}
+    kind, reason -> {[stream_error({kind, reason})], {:done, nil}}
   end
+
+  defp stream_error(reason), do: {:error, ExAgent.RequestError.wrap(reason)}
 
   defp suspend_event(event, _), do: {:suspend, event}
 
@@ -306,8 +324,10 @@ defmodule ExAgent.Model do
   defp stream_close(_), do: :ok
 
   @doc false
-  def validate_for_run(model) when is_struct(model, ExAgent.Models.Fallback),
-    do: ExAgent.Models.Fallback.validate_tree(model)
+  def validate_for_run(model) when is_struct(model, ExAgent.Models.Fallback) do
+    with {:error, reason} <- ExAgent.Models.Fallback.validate_tree(model),
+         do: {:error, ExAgent.Models.Fallback.own_error(reason)}
+  end
 
   def validate_for_run(_model), do: :ok
 

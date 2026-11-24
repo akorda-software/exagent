@@ -32,8 +32,13 @@ defmodule ExAgent.Jobs do
   Unexpected interruptions report the category and ask the reader to check
   for effects before repeating the work. A background agent's run failure
   contributes a diagnostic category and, for provider errors, its provider
-  and HTTP status when available. Return `{:error, "message for the reader"}`
-  to provide deliberate failure text.
+  and HTTP status when available. Return `{:tool_error, "message for the reader"}`
+  or `{:error, "message for the reader"}` to provide deliberate failure text.
+  Other failure reasons are summarized: atoms, numbers and tuples of them are
+  shown, while maps and lists inside a reason appear as `:details_withheld`.
+  A job's function follows the tool result contract (`t:ExAgent.Tool.result/0`):
+  any other shape, such as a returned `%ExAgent.ModelRetry{}`, fails the job
+  as an unsupported result.
 
   ## Boundaries
 
@@ -914,7 +919,7 @@ defmodule ExAgent.Jobs do
   # Runs in the job process: user code and result encoding can fail or be slow
   # there without touching the store, which only receives bounded text.
   defp outcome(fun, max) do
-    case normalize(fun.()) do
+    case normalize(Tool.Result.normalize(fun.())) do
       {:ok, nil} -> {:ok, nil}
       {:ok, value} -> {:ok, result_text(value, max)}
       {:error, _message} = error -> error
@@ -1015,15 +1020,10 @@ defmodule ExAgent.Jobs do
     end
   end
 
-  # Same result shapes a tool may return.
+  # The same closed result contract as a tool (`ExAgent.Tool.result/0`).
   defp normalize({:ok, value, _usage}), do: {:ok, value}
-  defp normalize({:ok, value}), do: {:ok, value}
-
-  defp normalize({:error, %ExAgent.ModelRetry{message: message}}),
-    do: {:error, error_message(message)}
-
-  defp normalize(%ExAgent.ModelRetry{message: message}), do: {:error, error_message(message)}
-  defp normalize({:retry, reason}), do: {:error, error_message(reason)}
+  defp normalize({:tool_error, message, _usage}), do: {:error, error_message(message)}
+  defp normalize({:retry, message}), do: {:error, error_message(message)}
 
   defp normalize({:unknown, reason}) do
     {:error,
@@ -1031,12 +1031,16 @@ defmodule ExAgent.Jobs do
   end
 
   defp normalize({:error, reason}) do
-    if Tool.unconfirmed_error?(reason) or ExAgent.RunError.unconfirmed_effect?(reason),
+    if ExAgent.RunError.unconfirmed_effect?(reason),
       do: normalize({:unknown, reason}),
       else: {:error, error_message(reason)}
   end
 
-  defp normalize(value), do: {:ok, value}
+  defp normalize({:invalid, :unsupported_return}),
+    do: {:error, interrupted_message("unsupported result")}
+
+  defp normalize({:invalid, :unsupported_return, _usage}),
+    do: normalize({:invalid, :unsupported_return})
 
   defp exit_message({%module{__exception__: true}, stacktrace}) when is_list(stacktrace),
     do: interrupted_message("raised " <> Atom.to_string(module))
@@ -1067,6 +1071,10 @@ defmodule ExAgent.Jobs do
   defp safe_reason(reason) when is_tuple(reason),
     do: reason |> Tuple.to_list() |> Enum.map(&safe_reason/1) |> List.to_tuple()
 
+  defp safe_reason(%{__exception__: true} = exception), do: exception
+  # Maps and lists can hold credentials or private input; job status and
+  # notifications reach the model, so only their kind is reported.
+  defp safe_reason(reason) when is_map(reason) or is_list(reason), do: :details_withheld
   defp safe_reason(reason), do: reason
 
   defp bounded(text) do

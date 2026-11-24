@@ -1,6 +1,6 @@
 defmodule ExAgent.Tool.OutputLimit do
   @moduledoc """
-  Capability that shortens large successful tool results before the model sees them.
+  Capability that shortens large successful and `:tool_error` results before the model sees them.
 
   A tool result stays in the conversation and is sent again on every later step,
   so one large file read or command log can dominate the context window and the
@@ -14,7 +14,9 @@ defmodule ExAgent.Tool.OutputLimit do
   notice saying how much was omitted, so the model can ask for a narrower read
   instead of guessing. Text is cut on UTF-8 character boundaries. Non-string
   results are measured and cut as their JSON encoding, so the model receives a
-  string. Results within the limit, failures and retries are left unchanged.
+  string. A `{:tool_error, message}` result (for example an MCP `isError`
+  reply) is shortened the same way. Results within the limit, fatal failures
+  and retries are left unchanged.
 
       ExAgent.new(model: model, tools: tools, capabilities: [ExAgent.Tool.OutputLimit.new(max_bytes: 16_000)])
 
@@ -75,7 +77,9 @@ defmodule ExAgent.Tool.OutputLimit do
   def after_tool_execute(%__MODULE__{} = limit, _ctx, call, {:ok, %Part.ToolReturn{} = part}) do
     validate!(limit)
 
-    with true <- part.status == :succeeded and Selection.member?(limit.tools, call.tool_name),
+    with true <-
+           part.status in [:succeeded, :tool_error] and
+             Selection.member?(limit.tools, call.tool_name),
          {:ok, text} <- oversized_text(part.content, limit.max_bytes) do
       hint = hint(limit, part, byte_size(text))
       {:ok, %{part | content: shorten(text, limit, hint)}}

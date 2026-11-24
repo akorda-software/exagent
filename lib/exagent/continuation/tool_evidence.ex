@@ -10,14 +10,21 @@ defmodule ExAgent.Continuation.ToolEvidence do
   def effect_id(run, request, call),
     do: "tool-" <> elem(Record.digest([run, request, "tool", call]), 1)
 
+  # A name the request did not offer gets the default tool budget, so the model
+  # can correct it once per name; it is never executed. Durable compositions
+  # (Frame10/11) persist and validate a zero budget for such names in their
+  # batch bindings, which 2.x records share, so there it stays fatal.
+  @unknown_tool_retries %ExAgent.Tool{}.max_retries
+  def unknown_tool_retries(%{continuation_version: version}) when version in [10, 11], do: 0
+  def unknown_tool_retries(_run), do: @unknown_tool_retries
+
   def batch(run) do
     limits =
       Map.new(Message.Response.tool_calls(List.last(run.messages)), fn call ->
         tool = run.prepared_tools[call.tool_name]
         hash = if tool, do: elem(Frame.fingerprint(tool), 1)
-
-        {call.tool_name,
-         %{"schema_hash" => hash, "max_retries" => if(tool, do: tool.max_retries, else: 0)}}
+        retries = if tool, do: tool.max_retries, else: unknown_tool_retries(run)
+        {call.tool_name, %{"schema_hash" => hash, "max_retries" => retries}}
       end)
 
     %{
@@ -417,11 +424,14 @@ defmodule ExAgent.Continuation.ToolEvidence do
           counts = Map.put(counts, name, used)
 
           if used > limits[name]["max_retries"],
-            do: {counts, {:unexpected_model_behavior, {:tool_retries_exhausted, name, error}}},
+            do: {counts, {:tool_retries_exhausted, name, error}},
             else: {counts, nil}
         else
-          {if(status in [:succeeded, "succeeded"], do: Map.delete(counts, name), else: counts),
-           error}
+          # A confirmed execution with valid arguments resets the tool's count.
+          {if(status in [:succeeded, "succeeded", :tool_error, "tool_error"],
+             do: Map.delete(counts, name),
+             else: counts
+           ), error}
         end
 
       {counts, fatal || error}

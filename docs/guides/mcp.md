@@ -45,12 +45,16 @@ Each transport accepts its own options plus the common ones (`:name`,
 `:transport`, `:timeout`, `:max_pending`, `:max_frame_bytes` and
 `:continuation_binding`). An unknown or repeated key, a key of the other
 transport or a missing `:command` (stdio) or `:url`/`:finch` (HTTP) raises
-`ArgumentError` before any process starts. Stdio has no `:protocol_version`
-option.
+`ArgumentError` before any process starts. So does an invalid option value on
+either transport, including `:continuation_binding`; the message names the
+key, never the value. Stdio has no `:protocol_version` option.
+`start_link/1` returns `{:error, reason}` only for failures found while
+starting: `{:stdio_spawn_failed, reason}`, a failed handshake or
+`:mcp_protocol_binding_mismatch`.
 
 Set `:timeout` to an integer from 1 to 4,294,967,295 milliseconds for either
-transport. An out-of-range value returns `{:error, {:invalid_option, :timeout}}`
-before the client opens the transport.
+transport. An out-of-range value raises `ArgumentError` before the client opens
+the transport.
 
 By default, a spawned server inherits a small set of OS runtime variables for
 command lookup, user directories, locale and temporary files. Pass each
@@ -131,7 +135,7 @@ HTTP/1.1.
 
 HTTP also accepts `:control_timeout` in the same range. It defaults to 1,000 ms
 and applies to control messages and session deletion. An out-of-range value
-returns `{:error, :invalid_http_configuration}` before the first POST.
+raises `ArgumentError` before the first POST.
 
 Informational responses such as 100 and 103 leave the client waiting for the
 final response. Only final headers can select the MCP session and content type.
@@ -176,10 +180,31 @@ Protocol switches (101) are rejected.
   from a generated tool. Direct calls and initialization receive
   `{:error, :invalid_jsonrpc}`. Stdio ignores messages that combine `method`
   with a response member, including malformed notifications without an ID.
-- On both transports, generated tools record a valid, matching JSON-RPC error
-  as failed with `{:jsonrpc_error, code}`. To inspect the full error map on
-  stdio, call `Client.call_tool/3` directly and sanitize its diagnostics before
-  logging. A result with `isError: true` supplies tool execution output.
+- On both transports, a valid, matching JSON-RPC error is
+  `{:jsonrpc_error, code}` from direct calls, discovery and initialization, and
+  generated tools record it as failed. The server's message and data are not
+  returned because they can contain credentials. The history keeps a fixed
+  notice. To inspect the full error map on stdio, call `Client.call_tool/3`
+  directly and sanitize its diagnostics before logging.
+- A result with `isError: true` is a confirmed execution error: the generated
+  tool returns `{:tool_error, text}`, the model sees the text marked as an
+  error and the run continues without spending the tool's retries.
+  `Client.call_tool/3` returns the same `{:tool_error, text}`.
+
+Both transports report the same protocol failure with the same reason:
+
+| Failure | Direct call, discovery or handshake | Generated tool |
+|---|---|---|
+| Valid JSON-RPC error | `{:error, {:jsonrpc_error, code}}` | failed, `{:jsonrpc_error, code}` |
+| Unreadable JSON-RPC reply | `{:error, :invalid_jsonrpc}` | `{:unknown, :invalid_jsonrpc}` |
+| Unreadable `tools/call` content | `{:error, :invalid_tool_result}` | `{:unknown, :invalid_tool_result}` |
+| Unreadable catalogue | `{:error, :invalid_tools}` | not applicable |
+| Duplicate JSON keys | `{:error, :duplicate_json_key}` | `{:unknown, :duplicate_json_key}` |
+
+Transport-specific failures keep their own reasons: stdio `{:server_exited,
+status}`, `:eof` and `{:send_failed, reason}`; HTTP `{:http_status, status}`,
+`:session_expired`, `:session_invalidated` and `:http_worker_down`. Stdio keeps
+the `2024-11-05` profile and HTTP `2025-06-18`.
 - Stdio rejects duplicate JSON keys, including equivalent escaped names.
   A response with one valid ID fails that request with
   `{:error, :duplicate_json_key}`, or `{:unknown, :duplicate_json_key}` from a

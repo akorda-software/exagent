@@ -132,6 +132,39 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     assert_received :model_second
   end
 
+  test "a durable HTTP isError reply is a confirmed tool error and the run continues", ctx do
+    {_, tool} = tool(ctx.first)
+
+    HTTPServer.handler(ctx.first, fn
+      %{json: %{"method" => "tools/call", "id" => id}} ->
+        HTTPServer.json(id, %{
+          "isError" => true,
+          "content" => [%{"type" => "text", "text" => "remote rejection"}]
+        })
+
+      request ->
+        HTTPServer.normal(request)
+    end)
+
+    assert {:ok, %{output: "done", status: :succeeded, request_count: 2} = result} =
+             ExAgent.run(agent(tool), "go", Keyword.delete(opts(ctx.store), :permissions))
+
+    assert_tool_outcome(ctx.store, result, :tool_error, :completed)
+    assert_received :model_second
+
+    assert [%Part.ToolReturn{content: "remote rejection"}] =
+             for(
+               %Request{parts: parts} <- result.messages,
+               %Part.ToolReturn{} = p <- parts,
+               do: p
+             )
+
+    assert ExAgent.Message.from_json(ExAgent.Message.to_json(result.messages)) ==
+             {:ok, result.messages}
+
+    assert length(effects(ctx.first)) == 1
+  end
+
   test "an HTTP tool timeout leaves a durable effect for reconciliation", ctx do
     {_, tool} = tool(ctx.first)
 
@@ -242,9 +275,8 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
         {:forbidden_ack, :forbidden, :unknown, :uncertain},
         {:disconnected_sse, :http_transport_error, :unknown, :uncertain},
         {:http_worker_down, :http_worker_down, :unknown, :uncertain},
-        {:malformed_result_block, :unsupported_tool_content, :unknown, :uncertain},
+        {:malformed_result_block, :invalid_tool_result, :unknown, :uncertain},
         {:malformed_structured_content, :invalid_tool_result, :unknown, :uncertain},
-        {:tool_error, "remote rejection", :failed, :claimed},
         {:rpc_error, {:jsonrpc_error, -32602}, :failed, :claimed},
         {:forbidden_call, :forbidden, :failed, :claimed}
       ] do
@@ -427,7 +459,8 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
         do: refute(Jason.encode!(record) =~ @malformed_stdio_error)
 
       if source == :method_with_result do
-        assert [%Part.ToolReturn{content: "{:jsonrpc_error, -32602}"}] =
+        # The fatal cause stays in RunError.reason, never in history.
+        assert [%Part.ToolReturn{content: "The tool failed."}] =
                  for(
                    %Request{parts: parts} <- partial.messages,
                    %Part.ToolReturn{} = part <- parts,

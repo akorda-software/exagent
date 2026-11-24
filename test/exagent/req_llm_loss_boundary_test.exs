@@ -18,19 +18,21 @@ defmodule ExAgent.ReqLLMLossBoundaryTest do
 
     invalid = fn args -> put_in(%{valid | "id" => "invalid"}, ["function", "arguments"], args) end
 
+    # A malformed envelope is fatal (R1.2). A well-formed envelope whose
+    # arguments fail the logical schema is a correctable retry for that call.
     observations =
-      for {label, sibling, visible?, denied?} <- [
-            {:positive, :none, false, false},
-            {:lost_id_only, %{"id" => "incomplete"}, false, false},
-            {:lost_null, nil, false, false},
-            {:lost_name_only, %{"function" => %{"name" => "effect"}}, false, false},
-            {:truncated_visible, invalid.("{"), true, false},
-            {:missing_envelope_visible, invalid.("{}"), true, false},
-            {:schema_invalid_visible, invalid.(~s|{"arguments":{"extra":1}}|), true, false},
-            {:lost_but_denied, %{"id" => "incomplete"}, false, true}
+      for {label, sibling, visible?, denied?, retried?} <- [
+            {:positive, :none, false, false, false},
+            {:lost_id_only, %{"id" => "incomplete"}, false, false, false},
+            {:lost_null, nil, false, false, false},
+            {:lost_name_only, %{"function" => %{"name" => "effect"}}, false, false, false},
+            {:truncated_visible, invalid.("{"), true, false, false},
+            {:missing_envelope_visible, invalid.("{}"), true, false, false},
+            {:schema_invalid_visible, invalid.(~s|{"arguments":{"extra":1}}|), true, false, true},
+            {:lost_but_denied, %{"id" => "incomplete"}, false, true, false}
           ] do
         calls = if sibling == :none, do: [valid], else: [valid, sibling]
-        url = peer(calls, if(visible?, do: 2, else: 3))
+        url = peer(calls, if(visible? and not retried?, do: 2, else: 3))
 
         {:ok, public} =
           ReqLLM.generate_text(@specification, "go",
@@ -81,7 +83,7 @@ defmodule ExAgent.ReqLLMLossBoundaryTest do
         result = ExAgent.run(ExAgent.new(model: model, tools: [tool]), "go", options)
         actual_effects = :atomics.get(effects, 1)
 
-        if visible? do
+        if visible? and not retried? do
           assert {:error, %ExAgent.RunError{partial: partial}} = result
           assert partial.request_count == 1
           assert partial.tool_calls == 0
@@ -90,15 +92,18 @@ defmodule ExAgent.ReqLLMLossBoundaryTest do
           assert {:ok, final} = result
           assert final.output == "done"
           assert final.request_count == 2
-          assert final.tool_calls == 1
 
           returns =
             for %Message.Request{parts: parts} <- final.messages,
                 %Message.Part.ToolReturn{} = part <- parts,
                 do: part
 
+          {returns, rejected} = Enum.split_with(returns, &(&1.tool_call_id == "valid"))
           assert [return] = returns
-          assert return.tool_call_id == "valid"
+
+          assert Enum.map(rejected, &{&1.tool_call_id, &1.status}) ==
+                   if(retried?, do: [{"invalid", :validation_error}], else: [])
+
           assert return.status == if(denied?, do: :denied, else: :succeeded)
           assert actual_effects == if(denied?, do: 0, else: 1)
         end
@@ -125,7 +130,7 @@ defmodule ExAgent.ReqLLMLossBoundaryTest do
                {:lost_name_only, :ok, 1},
                {:truncated_visible, :error, 0},
                {:missing_envelope_visible, :error, 0},
-               {:schema_invalid_visible, :error, 0},
+               {:schema_invalid_visible, :ok, 1},
                {:lost_but_denied, :ok, 0}
              ]
   end

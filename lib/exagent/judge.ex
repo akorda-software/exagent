@@ -18,7 +18,7 @@ defmodule ExAgent.Judge do
   PASS or FAIL with feedback. For a reply in another format, Judge sends one
   reminder using the model state returned by that review. On FAIL the feedback
   goes back to the agent, which answers again using the `:output_retries` budget. The
-  run fails with `{:unexpected_model_behavior, {:output_retries_exhausted, _}}`
+  run fails with `{:output_retries_exhausted, _}`
   if the answer never passes. In an ordinary run, `ExAgent.run_child/4` charges
   the review to the run's usage and limits. With a persisted continuation the
   review runs separately, under the scope's deadline, and its usage is not

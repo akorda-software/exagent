@@ -39,12 +39,15 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
         "additionalProperties" => false
       }
 
-      outer = prepare_tool!(%{logical | parameters_json_schema: wire})
-      {definition.name, %{logical: logical, outer: outer, wire: wire}}
+      {definition.name, %{logical: logical, wire: wire}}
     end)
   end
 
-  def decode!(call, definitions) do
+  # R1.2: only the wire envelope is checked here, and every envelope or JSON
+  # defect stays fatal. The logical schema, like an unknown tool name, belongs
+  # to the core, which validates with JSV before hooks' revalidation, permissions
+  # and invocation, and returns a correctable `:validation_error` to the model.
+  def decode!(call) do
     metadata = ReqLLM.ToolCall.metadata(call)
 
     # Fragment diagnostics can survive successful stock assembly. Explicit errors
@@ -52,33 +55,24 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
     if not is_map(metadata) or not is_nil(metadata[:error]) or not is_nil(metadata["error"]),
       do: fail!(:invalid_tool_arguments)
 
-    %{logical: logical, outer: outer} = lookup!(definitions, call.function.name)
+    case Tool.JSON.decode_unique(call.function.arguments) do
+      {:ok, %{"arguments" => args} = envelope} when map_size(envelope) == 1 and is_map(args) ->
+        args
 
-    with {:ok, decoded} <- Tool.JSON.decode_unique(call.function.arguments),
-         {:ok, %{"arguments" => args}} <- Tool.validate_args(outer, decoded),
-         {:ok, ^args} <- Tool.validate_args(logical, args) do
-      args
-    else
-      _ -> fail!(:invalid_tool_arguments)
+      _ ->
+        fail!(:invalid_tool_arguments)
     end
   end
 
-  def encode!(call, definitions) do
-    %{logical: logical} = lookup!(definitions, call.tool_name)
-
+  # The same rule as decode!/1: the history keeps the arguments the model sent,
+  # even when they failed the logical schema or named a tool not offered now.
+  def encode!(call) do
     unless call.metadata["arguments_codec"] == @codec,
       do: fail!({:unsupported, :tool_history_codec})
 
-    case Tool.validate_args(logical, call.args) do
-      {:ok, args} -> Jason.encode!(%{"arguments" => args})
+    case Tool.JSON.normalize(call.args) do
+      {:ok, args} when is_map(args) -> Jason.encode!(%{"arguments" => call.args})
       _ -> fail!(:invalid_tool_history)
-    end
-  end
-
-  defp lookup!(definitions, name) do
-    case Map.fetch(definitions, name) do
-      {:ok, definition} -> definition
-      :error -> fail!(:unknown_tool)
     end
   end
 

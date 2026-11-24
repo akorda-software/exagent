@@ -11,6 +11,73 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Changed** — Tool callbacks follow one closed result contract,
+  `t:ExAgent.Tool.result/0`: a value, `{:ok, value}`,
+  `{:ok, value, %Usage{}}`, `{:tool_error, message}`,
+  `{:tool_error, message, %Usage{}}`, `{:retry, message}`, `{:error, reason}`
+  or `{:unknown, reason}`. Anything else now records `:unknown` and fails the
+  run with `{:invalid_tool_result, name, :unsupported_return}`. A bare `:error`
+  was previously a successful value; other tuples, including a three-element
+  `{:ok, value, other}` without a `Usage`, failed with
+  `{:invalid_tool_result, name, json_errors}`; a `{:retry, _}` whose message is
+  not a UTF-8 string was a retry. A usage reported with an invalid
+  `{:tool_error, _, %Usage{}}` is still counted. Background job functions
+  follow the same contract, and a job failure reason that holds maps or lists
+  reaches the model as `:details_withheld`. Fix the return in the tool.
+
+- **Added** — `{:tool_error, message}` and `{:tool_error, message, %Usage{}}`
+  report a confirmed, final tool outcome the model can act on, with the new
+  `ToolReturn` status `:tool_error`. The model sees the message as an error
+  (ReqLLM sends the error flag to Anthropic and Bedrock; on OpenAI-compatible
+  Chat the text is the only signal), the run continues, the call spends no
+  `max_retries` and resets the tool's retry count, and a resumed continuation
+  never runs it again. MCP `isError` replies, `ExAgent.Memory` command
+  errors, `ExAgent.Skills` load and file errors and an unavailable
+  `Tool.Advisor` use it, and in a job function it marks the job failed: Memory errors and the advisor note
+  were `:succeeded`, MCP `isError` was `:failed` and ended the run, and Skills
+  errors were `:validation_error` and spent retries. Add `:tool_error` to any
+  `case` over tool statuses (UIs, `Eval` checks). Direct
+  `MCP.Client.call_tool/3` callers handle `{:tool_error, text}`. Return
+  `{:tool_error, message}` where a tool returned `{:error, message}` meant for
+  the model. A 2.x node rejects a continuation record holding `"tool_error"`,
+  so do not run 2.x and 3.0 nodes against one Store during a rolling deploy.
+
+- **Changed** — A fatal tool cause no longer enters the history or a provider
+  request. A `:failed` return carries the fixed notice "The tool failed." and
+  an `:unknown` return "The tool did not return a confirmed result.", also for
+  delegated children and batch timeouts; the reason stays in
+  `RunError.reason`, for example `{:tool_execution_failed, name, reason}`.
+  Read diagnostics from the `RunError`, not the `ToolReturn` content.
+
+- **Removed** — A returned `%ExAgent.ModelRetry{}` and
+  `{:error, %ExAgent.ModelRetry{}}` as a retry, from tools and output
+  validators. A tool now fails with
+  `{:invalid_tool_result, name, :unsupported_return}` and a validator with
+  `{:output_validation_failed, {:invalid_validator_result, _}}`. Return
+  `{:retry, message}` or `raise ExAgent.ModelRetry`.
+
+- **Changed** — With `ExAgent.Models.ReqLLM`, tool arguments that fail the
+  tool's JSON Schema inside a well-formed `{"arguments": {...}}` envelope, and
+  calls naming a tool the request did not offer, are correctable
+  `:validation_error` returns with the JSON Schema errors or
+  `{:unknown_tool, name}`, on every model adapter. Schema-invalid arguments
+  were already corrected with the Test model and custom models; with ReqLLM
+  they previously failed the request with `:invalid_tool_arguments`. An
+  unknown tool previously failed the run with every adapter. A malformed
+  envelope or invalid JSON is still fatal before any hook or effect.
+  `before_tool_execute` hooks can now receive arguments that fail the schema;
+  the effective arguments are validated after them. The history keeps the
+  arguments the model sent. Set `max_retries: 0` on a tool to fail on the
+  first invalid call without a second request. An unknown tool gets one
+  correction (none in durable compositions).
+
+- **Changed** — Typed output in tool mode checks `final_result` with JSON
+  Schema before the changeset, as native mode did, so the changeset no longer
+  casts a value the advertised schema rejects, such as `"7"` for an integer;
+  the model receives a correction instead. `Tool.prepare/1` and the run error
+  return `{:invalid_tool_schema, name, errors}`, naming the tool, instead of
+  `{:invalid_tool_schema, errors}`. Update matches to the three-element tuple.
+
 - **Changed** — Configuration errors use one boundary. Constructors and the
   run calls accept options only as a keyword list. Unknown, duplicate and
   missing required keys raise `ArgumentError` in one format that names the
@@ -83,7 +150,7 @@ will replace this list before publication.
   unknown or repeated key, a key of the other transport or a missing
   `:command`, `:url` or `:finch` raises `ArgumentError` before any process
   starts, instead of returning `{:error, {:invalid_option, key}}`. Invalid
-  values still return `{:error, reason}`.
+  values raise as well; see the MCP error entry below.
 
 - **Removed** — The undocumented stdio `:protocol_version` option of
   `MCP.Client` and its continuation binding. Stdio always uses
@@ -258,6 +325,102 @@ will replace this list before publication.
   `docs/guides/recipes/`, and their HexDocs pages keep their names. The Hex
   package no longer ships internal development records; it still ships the
   guides, the architecture overview and the examples.
+
+- **Changed** — A terminal model response that is not usable ends the run
+  with one reason for every model: `{:incomplete_response, finish_reason}`,
+  where the finish is `:length`, `:content_filter`, `:unknown`, `:incomplete`
+  or `:error`. The response is in `RunError.partial.pending_response` and never
+  in `messages`. A custom model previously produced `{:max_tokens_exceeded,
+  model}`, `{:content_filter, model}` or `{:incomplete_model_response, finish}`
+  with the truncated response appended to the history, and ReqLLM produced
+  `{:model_request_failed, %RequestError{reason: {:incomplete_response, f}}}`.
+  The run now stops before `after_model_request` hooks, which can no longer
+  replace the provider's finish reason, and the reason takes precedence over
+  `:deadline_exceeded`. An adapter still reports this case as a
+  `RequestError` with `reason: {:incomplete_response, f}` and the response in
+  `partial_response`. The model span's outcome is `failed` for every
+  incomplete finish. Match `{:incomplete_response, _}` and read the response
+  from `pending_response`.
+
+- **Changed** — A model failure inside a run is always
+  `{:model_request_failed, %ExAgent.RequestError{}}`, and `Model.request/4`
+  and `Model.request_stream/4` return every error as a `RequestError`. A bare
+  reason from a custom model (`{:error, :busy}`), a result outside the
+  callback contract (`{:invalid_model_result, value}`), an exception, a throw
+  or exit, and the stream dispatch failures `{:unsupported, :streaming}`,
+  `:incomplete_stream` and `{:invalid_stream_event, event}` keep their reason
+  inside a `RequestError` with `provider: nil`. An exhausted or invalid
+  `Models.Test` script uses `provider: :test`, and Fallback's own failures
+  (`{:invalid_option, field}`, `{:invalid_model_result, value}`, an empty
+  stream) use `provider: :fallback`. A model identity that fails at admission
+  is `%RequestError{reason: :invalid_model_identity}`. `RequestError.reason`
+  is typed `term()`. Match `%RequestError{reason: reason}` instead of a bare
+  reason after `:model_request_failed`.
+
+- **Changed** — The continuation mismatch reasons of `Models.ReqLLM` are
+  `{:continuation_mismatch, :target | :routing | :mode}` instead of
+  `:continuation_target_mismatch`, `:continuation_routing_mismatch` and
+  `:continuation_mode_mismatch`. `Models.Fallback` now skips a candidate for
+  any of the three, without a request or retry, where it only skipped a target
+  mismatch and ended the request for the other two. A custom candidate's
+  `validate_resume/4` can return the same reason in a `RequestError` without
+  status, transport or partial response to be skipped.
+
+- **Changed** — Success is `:succeeded` in every public projection.
+  `Composition` and `Flow` results and their `steps[].status` report
+  `:succeeded` instead of `:completed`, and Flow `branches` and the outcomes
+  passed to `merge/1` (also the default merge output) report `"succeeded"`
+  instead of `"completed"`. A Flow result already persisted by 2.x keeps the
+  `"completed"` it stored. `Eval` no longer accepts `:completed` as a run
+  status. Persisted records and `Continuation.get/2` statuses are unchanged.
+  Replace `:completed` and `"completed"` in matches on workflow results.
+
+- **Changed** — `Server.abort/2` and `Server.abort_run/3` end the run with
+  `RunError.reason` `:cancelled` instead of `:aborted`, the same reason as a
+  stopped stream. The `:server_request_cancelled` event still identifies the
+  cause. Match `:cancelled`.
+
+- **Changed** — `ExAgent.RunError` is an exception, and `ExAgent.run!/3`
+  raises the same `%RunError{reason, partial}` that `run/3` returns. Its
+  message is the bounded projection of the reason, never the partial state.
+  A run paused for a persisted approval raises the new `ExAgent.RunPaused`,
+  whose `result` carries the `:continuation` reference for `resume/3`.
+  `run/3` and `run_child/4` are specified as `{:error, RunError.t()}`. Rescue
+  `ExAgent.RunError` and `ExAgent.RunPaused` instead of
+  `ExAgent.UnexpectedModelBehavior`.
+
+- **Removed** — `ExAgent.UnexpectedModelBehavior`. Exhausted retries are
+  flat reasons: `{:output_retries_exhausted, error}` and
+  `{:tool_retries_exhausted, tool_name, error}` instead of
+  `{:unexpected_model_behavior, {...}}`. Persisted error codes are unchanged.
+
+- **Removed** — The internal options `:on_event`, `:run_id`,
+  `:prepend_instructions`, `:parent_context` and `:observability_operation`
+  from `run/3`, `run_stream/3`, `resume/3`, `resume_stream/3` and
+  `run_child/4`. They raise `ArgumentError` as unknown keys. A
+  `parent_context` passed to `run/3` bypassed the guard of `run_child/4`.
+  `run_child/4` now checks its options like `run/3` and raises for these keys
+  and for `:execution_scope`, which it used to drop. Inside a durable run
+  without a descriptor it returns
+  `{:error, %RunError{reason: :continuation_child_descriptor_required}}`
+  instead of the bare reason. Use `run_child/4` for nested runs and
+  `Server` or `run_stream/3` for events.
+
+- **Changed** — MCP stdio and Streamable HTTP share one error vocabulary.
+  `start_link/1` raises `ArgumentError` naming the key for an invalid option
+  value on both transports, including `:continuation_binding`, instead of
+  returning `{:error, {:invalid_option, key}}`, `:invalid_http_configuration`
+  or `:invalid_mcp_continuation_binding`; it returns `{:error, reason}` only for
+  spawn, handshake and protocol binding failures. A JSON-RPC error on stdio
+  returns `{:error, {:jsonrpc_error, code}}` like HTTP, from `call_tool/3`,
+  `tools/1` and the handshake, instead of the server's error map. An
+  unreadable HTTP reply returns `:invalid_jsonrpc` instead of
+  `:invalid_jsonrpc_response`, unreadable HTTP tool content returns
+  `:invalid_tool_result` instead of `:unsupported_tool_content`, and a reply
+  that cannot be mapped returns `:invalid_tools` (discovery),
+  `:invalid_tool_result` (tool call, unconfirmed for generated tools) or
+  `:invalid_jsonrpc` instead of `{:invalid_response, exception}`. The stdio
+  protocol profile is unchanged.
 
 - **Fixed** — A fresh typed approval request with an edited tool name or
   arguments returns `{:error, :invalid_decision}` before authorization. An

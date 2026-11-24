@@ -251,11 +251,11 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     max_ms = 4_294_967_295
     opts = [transport: :streamable_http, finch: __MODULE__.Pool, url: ctx.url]
 
-    for {key, reason} <- [
-          timeout: {:invalid_option, :timeout},
-          control_timeout: :invalid_http_configuration
-        ] do
-      assert {:error, ^reason} = Client.start_link(Keyword.put(opts, key, max_ms + 1))
+    for key <- [:timeout, :control_timeout] do
+      assert_raise ArgumentError, ~r/^invalid MCP.Client option #{inspect(key)}:/, fn ->
+        Client.start_link(Keyword.put(opts, key, max_ms + 1))
+      end
+
       assert Server.journal(ctx.server) == []
     end
 
@@ -519,7 +519,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
       Server.json(id, %{"content" => [%{"type" => "image", "mimeType" => "image/png"}]})
     end)
 
-    assert {:error, :unsupported_tool_content} = Client.call_tool(c, "echo", %{})
+    assert {:error, :invalid_tool_result} = Client.call_tool(c, "echo", %{})
   end
 
   test "empty content returns the structured object or reports a malformed result", ctx do

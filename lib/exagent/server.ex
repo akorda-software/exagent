@@ -699,7 +699,7 @@ defmodule ExAgent.Server do
         if current do
           finish(
             state,
-            failure(current, :aborted, :cancelled),
+            failure(current, :cancelled, :cancelled),
             :server_request_cancelled,
             :last_progress,
             &reconcile_abort(&1, cancelled)
@@ -718,7 +718,7 @@ defmodule ExAgent.Server do
   def handle_call(:abort, _from, state) do
     cur = state.current
     _ = Task.Supervisor.terminate_child(ExAgent.TaskSupervisor, cur.pid)
-    result = failure(cur, :aborted, :cancelled)
+    result = failure(cur, :cancelled, :cancelled)
     {:reply, :ok, finish(state, result, :server_request_cancelled, :last_progress)}
   end
 
@@ -999,8 +999,8 @@ defmodule ExAgent.Server do
             if streaming? do
               stream =
                 if reference,
-                  do: ExAgent.resume_stream(agent, reference, run_opts),
-                  else: ExAgent.run_stream(agent, prompt, run_opts)
+                  do: ExAgent.resume_stream_internal(agent, reference, run_opts),
+                  else: ExAgent.run_stream_internal(agent, prompt, run_opts)
 
               stream
               |> Enum.reduce(nil, fn
@@ -1016,8 +1016,8 @@ defmodule ExAgent.Server do
               end)
             else
               if reference,
-                do: ExAgent.resume(agent, reference, run_opts),
-                else: ExAgent.run(agent, prompt, run_opts)
+                do: ExAgent.resume_internal(agent, reference, run_opts),
+                else: ExAgent.run_internal(agent, prompt, run_opts)
             end
         end
       end)

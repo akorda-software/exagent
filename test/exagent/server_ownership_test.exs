@@ -198,7 +198,7 @@ defmodule ExAgent.ServerOwnershipTest do
     refute_received :graceful_shutdown_received
 
     assert_receive {:chat_result,
-                    {:error, %ExAgent.RunError{reason: :aborted, partial: %{run_id: run_id}}}}
+                    {:error, %ExAgent.RunError{reason: :cancelled, partial: %{run_id: run_id}}}}
 
     assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run_id}}
     assert %{status: :idle} = Server.health(server)

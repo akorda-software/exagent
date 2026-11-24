@@ -12,13 +12,21 @@ defmodule ExAgent.RunError do
 
   The partial model is a live runtime value and may contain credentials. Use
   the message/snapshot codecs rather than exporting this struct as JSON.
+
+  `RunError` is an exception: `ExAgent.run!/3` raises the same value that
+  `ExAgent.run/3` returns in `{:error, error}`. Its message is the bounded
+  projection of `reason`, never the partial state.
   """
   alias ExAgent.Message.{Part, Request}
 
   @enforce_keys [:reason, :partial]
-  defstruct [:reason, :partial]
+  defexception [:reason, :partial]
 
   @type t :: %__MODULE__{reason: term(), partial: map()}
+
+  @impl true
+  def message(%__MODULE__{reason: reason}),
+    do: "ExAgent run failed: " <> ExAgent.ErrorProjection.message(reason)
 
   @doc false
   def unconfirmed_effect?(%__MODULE__{partial: %{new_messages: messages}})

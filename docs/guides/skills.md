@@ -75,7 +75,7 @@ when building the catalog. Save the file as UTF-8 if discovery returns
 `SKILL.md` is read again on each load, so edits apply without restarting. The
 catalog is built with the agent; rebuild the agent to add or remove skills. If a
 load fails (the file was removed, or its instructions exceed the size limit),
-the model receives a retry message and can continue without that skill.
+the model receives a tool error and can continue without that skill.
 
 Skills can also be defined in code:
 
@@ -141,8 +141,9 @@ read even if the search omitted it. The following are rejected:
   out of the file list;
 - binary files and files over the size limit.
 
-Each rejection reaches the model as a retry so it can correct the path. As with
-any tool, repeated failures beyond the tool's retry budget end the run.
+Each rejection reaches the model as a `:tool_error` so it can correct the path.
+These rejections spend no tool retries, so the run continues until another
+limit, such as `:max_steps`, ends it.
 
 ExAgent does not execute skill scripts. If a skill needs to run code, expose that
 operation as your own tool, with your own permissions and limits.
@@ -162,7 +163,8 @@ The keys are skill names from the frontmatter. Until `deploy` is loaded, an
 `ExAgent.Skills.Gate` omits its tools from model requests, so they cannot be
 executed. The catalog does not name them; the load result announces them. A call
 made before loading is treated like a call to any tool the request did not
-offer. With the default retry budget, that ends the run. The tools remain in the
+offer: the model receives `{:unknown_tool, name}` as a `:validation_error` and
+gets one correction before the run fails. The tools remain in the
 agent's tool inventory, so persisted continuations restore them as usual.
 
 The gate runs before the agent's own capabilities. A capability that removes a

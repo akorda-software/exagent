@@ -145,7 +145,10 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
 
       for adapter <- [model, ExAgent.Models.Fallback.new(models: [model])] do
         agent = ExAgent.new(model: adapter)
-        reason = {:model_request_failed, :invalid_model_identity}
+
+        reason =
+          {:model_request_failed,
+           %ExAgent.RequestError{provider: nil, reason: :invalid_model_identity}}
 
         assert {:error, %ExAgent.RunError{reason: ^reason, partial: %{request_count: 0}}} =
                  ExAgent.run(agent, "go")
@@ -172,7 +175,8 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
     with_step(ExAgent.new(model: model), store, fn writer, definition ->
       assert {:ok, before} = Store.load_record(store, :agent, "run")
 
-      assert {:error, {:model_request_failed, :invalid_model_identity}} =
+      assert {:error,
+              {:model_request_failed, %ExAgent.RequestError{reason: :invalid_model_identity}}} =
                ExAgent.run_composition_step(writer, definition, "A")
 
       assert {:ok, ^before} = Store.load_record(store, :agent, "run")

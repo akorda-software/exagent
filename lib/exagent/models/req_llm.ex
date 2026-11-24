@@ -993,15 +993,17 @@ defmodule ExAgent.Models.ReqLLM do
       end)
   end
 
-  defp message!(%Message.Response{} = response, resolved, endpoint, model, definitions) do
+  # Tool-call history carries the arguments the model sent; it is encoded by
+  # the envelope rule alone, never revalidated against the current schemas.
+  defp message!(%Message.Response{} = response, resolved, endpoint, model, _definitions) do
     continuation = Continuation.validate!(response.continuation)
 
     case foreign_reason(continuation, resolved, endpoint, model) do
       nil ->
-        native_message!(response, continuation, resolved, model, definitions)
+        native_message!(response, continuation, resolved, model)
 
       _ when model.foreign_history == :portable ->
-        portable_message!(response, continuation, model, definitions)
+        portable_message!(response, continuation, model)
 
       reason ->
         fail!(reason)
@@ -1018,22 +1020,22 @@ defmodule ExAgent.Models.ReqLLM do
       openrouter? and
           not (match?(%{"version" => 4}, continuation) and
                    continuation["routing"] == routing_data(model)) ->
-        :continuation_routing_mismatch
+        {:continuation_mismatch, :routing}
 
       openrouter? and continuation["reasoning_mode"] != mode_name(model) ->
-        :continuation_mode_mismatch
+        {:continuation_mismatch, :mode}
 
       not openrouter? and
           not ((model.reasoning_mode == :none and
                   match?(%{"version" => 3, "reasoning_mode" => "none"}, continuation)) or
                    (is_nil(model.reasoning_mode) and
                       not match?(%{"version" => v} when v in [3, 4], continuation))) ->
-        :continuation_mode_mismatch
+        {:continuation_mismatch, :mode}
 
       continuation &&
           (continuation["provider"] != to_string(resolved.provider) or
              continuation["model"] != resolved.id or continuation["endpoint"] != endpoint) ->
-        :continuation_target_mismatch
+        {:continuation_mismatch, :target}
 
       true ->
         nil
@@ -1042,7 +1044,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   # Another model's response, sent as plain text and tool calls. Its reasoning,
   # signatures and provider metadata only make sense to the model that made it.
-  defp portable_message!(response, continuation, model, definitions) do
+  defp portable_message!(response, continuation, model) do
     {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
     tool_codec!(calls, continuation, model)
 
@@ -1053,7 +1055,7 @@ defmodule ExAgent.Models.ReqLLM do
         _ -> fail!({:unsupported, :response_part})
       end)
 
-    tool_calls = Enum.map(calls, &backend_call!(&1, definitions, %{}))
+    tool_calls = Enum.map(calls, &backend_call!(&1, %{}))
     content = if content == [] and tool_calls == [], do: [Content.text("")], else: content
     [%BackendMessage{role: :assistant, content: content, tool_calls: tool_calls}]
   end
@@ -1071,15 +1073,15 @@ defmodule ExAgent.Models.ReqLLM do
            do: fail!({:unsupported, :tool_history_codec})
   end
 
-  defp backend_call!(call, definitions, metadata) do
+  defp backend_call!(call, metadata) do
     unless is_binary(call.tool_call_id) and call.tool_call_id != "",
       do: fail!(:missing_tool_call_id)
 
-    Backend.ToolCall.new(call.tool_call_id, call.tool_name, Envelope.encode!(call, definitions))
+    Backend.ToolCall.new(call.tool_call_id, call.tool_name, Envelope.encode!(call))
     |> Backend.ToolCall.put_metadata(metadata)
   end
 
-  defp native_message!(response, continuation, resolved, model, definitions) do
+  defp native_message!(response, continuation, resolved, model) do
     {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
 
     if model.reasoning_mode != :enabled and
@@ -1109,7 +1111,7 @@ defmodule ExAgent.Models.ReqLLM do
           fail!({:unsupported, :response_part})
       end)
 
-    tool_calls = Enum.map(calls, &backend_call!(&1, definitions, metadata!(&1.metadata)))
+    tool_calls = Enum.map(calls, &backend_call!(&1, metadata!(&1.metadata)))
 
     [
       %BackendMessage{
@@ -1210,7 +1212,7 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
-  defp response!(response, resolved, endpoint, model, definitions, output_mode) do
+  defp response!(response, resolved, endpoint, model, _definitions, output_mode) do
     if output_mode == :native and Backend.Response.refusals(response) != [],
       do: fail!({:unsupported, :refused_output})
 
@@ -1264,7 +1266,7 @@ defmodule ExAgent.Models.ReqLLM do
 
         %Part.ToolCall{
           tool_name: call.function.name,
-          args: Envelope.decode!(call, definitions),
+          args: Envelope.decode!(call),
           tool_call_id: call.id,
           metadata:
             Backend.ToolCall.metadata(call)

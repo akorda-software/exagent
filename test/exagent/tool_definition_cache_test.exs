@@ -67,7 +67,7 @@ defmodule ExAgent.ToolDefinitionCacheTest do
     }
 
     for agent <- [invalid_agent, changed_agent] do
-      assert {:error, %RunError{reason: {:invalid_tool_schema, [_ | _]}, partial: partial}} =
+      assert {:error, %RunError{reason: {:invalid_tool_schema, _, [_ | _]}, partial: partial}} =
                ExAgent.run(agent, "go")
 
       assert partial.run_step == 0

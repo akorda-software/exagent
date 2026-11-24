@@ -118,10 +118,12 @@ defmodule ExAgent do
   `:output_validators` is a list of `fn output, ctx -> ... end` checks that run,
   in order, on a final output that already passed schema validation, before
   the run accepts it. Return `:ok`, `{:ok, output}` to replace the output for
-  later validators and the result, `{:retry, message}` (or an
-  `ExAgent.ModelRetry`) to send `message` back to the model and continue the
+  later validators and the result, `{:retry, message}` (or `raise
+  ExAgent.ModelRetry`) to send `message` back to the model and continue the
   run, or `{:error, reason}` to fail it with `{:output_validation_failed,
-  reason}`. Retries share the `:output_retries` budget. A validator may call
+  reason}`. Any other return, including a returned `%ExAgent.ModelRetry{}`,
+  fails it with `{:output_validation_failed, {:invalid_validator_result, _}}`.
+  Retries share the `:output_retries` budget. A validator may call
   another model through `ExAgent.run_child/4` with its `ctx`, as
   `ExAgent.Judge.output_validator/1` does, so that usage counts toward the
   run's limits. A resumed run does not check an output it already accepted.
@@ -257,7 +259,7 @@ defmodule ExAgent do
     * `:trace_context`     — ephemeral context captured with the OTel adapter;
       use for application-owned process boundaries, never persisted snapshots.
   """
-  @spec run(t(), prompt(), keyword()) :: {:ok, result()} | {:error, term()}
+  @spec run(t(), prompt(), keyword()) :: {:ok, result()} | {:error, ExAgent.RunError.t()}
   def run(agent, prompt, opts \\ []) do
     opts = run_options!(opts)
     Lifecycle.run(Config.definition!(agent), prompt, opts)
@@ -265,6 +267,34 @@ defmodule ExAgent do
 
   @doc false
   defdelegate run_options!(opts), to: Config
+
+  # Internal entry points of Server, run_child/4 and RunStream. Besides the
+  # documented options they accept the run plumbing (`:on_event`, `:run_id`,
+  # `:prepend_instructions`, `:parent_context`, `:observability_operation`),
+  # which the public functions reject.
+  @doc false
+  def run_internal(agent, prompt, opts) do
+    opts = Config.internal_run_options!(opts)
+    Lifecycle.run(Config.definition!(agent), prompt, opts)
+  end
+
+  @doc false
+  def resume_internal(agent, reference, opts) do
+    opts = Config.internal_run_options!(opts, "run", [:continuation])
+    Lifecycle.resume(Config.definition!(agent), reference, opts)
+  end
+
+  @doc false
+  def run_stream_internal(agent, prompt, opts) do
+    opts = Config.internal_run_options!(opts)
+    ExAgent.RunStream.new(Config.definition!(agent), prompt, opts)
+  end
+
+  @doc false
+  def resume_stream_internal(agent, reference, opts) do
+    opts = Config.internal_run_options!(opts, "run", [:continuation])
+    ExAgent.RunStream.resume(Config.definition!(agent), reference, opts)
+  end
 
   @doc """
   Resume a persisted approval from an explicitly supplied trusted agent and configuration.
@@ -285,18 +315,33 @@ defmodule ExAgent do
   @doc """
   Run an auxiliary/delegated agent under an existing run's execution scope.
 
-  Accepts a `RunContext` or the state passed to a model capability. The helper
-  inherits dependencies and fixes ancestry after caller options; a builder cannot
-  replace the inherited scope. Child limits/policies add restrictions to all
-  ancestors. Child progress is not forwarded as parent conversation history.
+  Accepts a `RunContext` or the state passed to a model capability. Options are
+  those of `run/3`, checked the same way. The helper inherits dependencies and
+  fixes ancestry, tracing and observability after caller options; a builder
+  cannot replace the inherited scope. Child limits/policies add restrictions to
+  all ancestors. Child progress is not forwarded as parent conversation history.
+
+  Inside a run with a persisted continuation, a child without a durable
+  descriptor cannot reserve its requests in the journal: the call returns
+  `{:error, %ExAgent.RunError{reason: :continuation_child_descriptor_required}}`
+  without running. Use `ExAgent.Coordination.delegation_tool/2` with
+  `:continuation` for durable delegation.
   """
+  @spec run_child(map(), t(), prompt(), keyword()) ::
+          {:ok, result()} | {:error, ExAgent.RunError.t()}
   def run_child(%{execution_scope: %ExecutionScope{}} = parent, agent, prompt, opts \\ []) do
+    opts = run_options!(opts)
+
     if Map.get(parent, :continuation) do
-      {:error, :continuation_child_descriptor_required}
+      Lifecycle.reject(
+        Config.definition!(agent),
+        prompt,
+        opts,
+        :continuation_child_descriptor_required
+      )
     else
       opts =
         opts
-        |> Keyword.drop([:parent_context, :execution_scope, :run_id])
         |> Keyword.put_new(:deps, Map.get(parent, :deps))
         |> Keyword.put(:parent_context, parent)
         |> Keyword.put(:trace_context, Map.get(parent, :trace_context))
@@ -310,7 +355,11 @@ defmodule ExAgent do
         Observability.ids(parent),
         opts[:trace_context],
         fn operation ->
-          run(agent, prompt, Keyword.put(opts, :trace_context, Observability.context(operation)))
+          run_internal(
+            agent,
+            prompt,
+            Keyword.put(opts, :trace_context, Observability.context(operation))
+          )
         end
       )
     end
@@ -340,13 +389,20 @@ defmodule ExAgent do
   @doc false
   defdelegate run_composition_step(writer, definition, step_id, opts \\ []), to: Composition
 
-  @doc "Run synchronously and return the output value directly, raising on error."
+  @doc """
+  Run synchronously and return the output value directly.
+
+  A failure raises the `ExAgent.RunError` that `run/3` would return, with its
+  `reason` and `partial` progress. A run paused for a persisted approval is not
+  a failure, but it has no output: `run!/3` raises `ExAgent.RunPaused`, whose
+  `result` carries the `:continuation` reference for `resume/3`.
+  """
   @spec run!(t(), prompt(), keyword()) :: term()
   def run!(agent, prompt, opts \\ []) do
     case run(agent, prompt, opts) do
-      {:ok, %{status: :paused}} -> raise ExAgent.UnexpectedModelBehavior, :run_paused
+      {:ok, %{status: :paused} = result} -> raise ExAgent.RunPaused, result: result
       {:ok, %{output: out}} -> out
-      {:error, reason} -> raise ExAgent.UnexpectedModelBehavior, reason
+      {:error, %ExAgent.RunError{} = error} -> raise error
     end
   end
 

@@ -9,7 +9,8 @@ without turning uncertainty into permission to repeat work.
 | Symptom | Inspect | Next action |
 |---|---|---|
 | A provider resolves but tools/streaming are rejected | Model protocol, capabilities and explicit profile. | Configure the [qualified profile](models-and-limits.md); catalogue membership is insufficient. |
-| `invalid_tool_arguments` before invocation | Final arguments envelope, strict JSON, schema and stock diagnostics. | Fix the producer/profile. Preserve the argument gate; do not strip evidence or repair JSON. |
+| `invalid_tool_arguments` before invocation | Final arguments envelope, strict JSON and stock diagnostics. | Fix the producer/profile. Preserve the argument gate; do not strip evidence or repair JSON. Schema errors inside a valid envelope are retried, not reported here. |
+| A run fails with `:tool_execution_failed` and the history only says "The tool failed." | `RunError.reason`, which holds the tool's `{:error, reason}`. | Return `{:tool_error, message}` for outcomes the model should see; keep `{:error, reason}` for host failures. |
 | Output validation fails | Ecto changeset, output mode and remaining request budget. | Fix the output contract or input. Deliver only the successful terminal output. |
 | Server returns `:busy` / `:queue_full` | Active run, pending count and byte bounds via `Server.health/1`. | Apply application backpressure; queue admission is volatile. |
 | An event appears on the wrong screen | `namespace`, `agent_id` and `request_id` in `ExAgent.Event`. | Subscribe to the authenticated conversation's topic and match all three fields. [Receive example](runtime-and-events.md#subscribe-before-asynchronous-admission) |

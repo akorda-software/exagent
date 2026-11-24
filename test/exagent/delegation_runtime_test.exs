@@ -179,7 +179,7 @@ defmodule ExAgent.DelegationRuntimeTest do
                delegate_definitions: catalog
              )
 
-    assert result.status == :completed and result.output == "C final"
+    assert result.status == :succeeded and result.output == "C final"
     assert result.request_count == 7 and result.tool_calls == 4
     assert Enum.map(result.steps, & &1.input) == ["root input", "A final", "B final"]
     for label <- ~w(A B D), do: assert_receive({:effect, ^label, _pid})
@@ -214,7 +214,7 @@ defmodule ExAgent.DelegationRuntimeTest do
                continuation: c.config
              )
 
-    assert projected.status == :completed and projected.output == "C final"
+    assert projected.status == :succeeded and projected.output == "C final"
     assert projected.request_count == 7 and projected.tool_calls == 4
     refute_receive {:effect, _, _}
     refute_receive {:loaded, _}
@@ -325,7 +325,7 @@ defmodule ExAgent.DelegationRuntimeTest do
 
     assert result.status == :paused and result.output == nil
     assert result.request_count == 4 and result.tool_calls == 6
-    assert Enum.map(result.steps, & &1.status) == [:completed, :paused, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :paused, :not_started]
     for label <- ~w(A B D), do: assert_receive({:effect, ^label, _})
 
     for _ <- 1..5 do
@@ -363,7 +363,7 @@ defmodule ExAgent.DelegationRuntimeTest do
                delegate_definitions: catalog
              )
 
-    assert resumed.status == :completed and resumed.output == "C final"
+    assert resumed.status == :succeeded and resumed.output == "C final"
     assert resumed.request_count == 7 and resumed.tool_calls == 6
 
     for _ <- 1..2 do

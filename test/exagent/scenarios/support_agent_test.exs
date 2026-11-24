@@ -125,7 +125,7 @@ defmodule ExAgent.Scenarios.SupportAgentTest do
 
       assert {:error,
               %ExAgent.RunError{
-                reason: {:unexpected_model_behavior, {:output_retries_exhausted, _}}
+                reason: {:output_retries_exhausted, _}
               }} =
                ExAgent.run(agent, "x")
     end

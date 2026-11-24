@@ -12,8 +12,9 @@ defmodule ExAgent.Tool.Advisor do
 
       ExAgent.new(model: fast_model, tools: [advisor | tools])
 
-  If the advisor fails, the agent receives a note saying so and continues on its
-  own; the run's own limits still stop it at the next check.
+  If the advisor fails, the agent receives a note saying so as a `:tool_error`
+  result and continues on its own; the run's own limits still stop it at the
+  next check.
 
   The transcript is plain text, so the advisor may use any provider: it never
   receives the executor's provider replay data such as signed reasoning. Inside
@@ -156,18 +157,18 @@ defmodule ExAgent.Tool.Advisor do
 
       # Count what the failed consultation used.
       {:error, %ExAgent.RunError{partial: %{usage: %ExAgent.Message.Usage{} = usage}} = error} ->
-        {:ok, note} = unavailable(error)
-        {:ok, note, usage}
+        {:tool_error, note} = unavailable(error)
+        {:tool_error, note, usage}
 
       {:error, error} ->
         unavailable(error)
     end
   end
 
-  # An ordinary result, so the agent continues on its own: a tool error would
-  # fail the whole run. Run limits still stop the run at its next check.
+  # A tool error the agent sees, so it continues on its own. Run limits still
+  # stop the run at its next check.
   defp unavailable(error),
-    do: {:ok, "The advisor is unavailable (#{reason(error)}). Continue on your own."}
+    do: {:tool_error, "The advisor is unavailable (#{reason(error)}). Continue on your own."}
 
   defp reason(%ExAgent.RunError{reason: reason}),
     do: ExAgent.ErrorProjection.reason(reason) |> inspect(limit: 10)
@@ -190,7 +191,8 @@ defmodule ExAgent.Tool.Advisor do
   end
 
   # Consultations since the latest user message; a failed one returns a note
-  # with status :succeeded and counts too.
+  # with status :tool_error and counts too, so max_uses also bounds consultations
+  # that failed after spending tokens.
   defp uses(messages, name) do
     messages
     |> Enum.reverse()
@@ -205,6 +207,12 @@ defmodule ExAgent.Tool.Advisor do
       %Request{parts: parts} when is_list(parts) -> parts
       _ -> []
     end)
-    |> Enum.count(&match?(%Part.ToolReturn{tool_name: ^name, status: :succeeded}, &1))
+    |> Enum.count(
+      &match?(
+        %Part.ToolReturn{tool_name: ^name, status: status}
+        when status in [:succeeded, :tool_error],
+        &1
+      )
+    )
   end
 end

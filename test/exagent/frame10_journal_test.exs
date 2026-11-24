@@ -110,7 +110,7 @@ defmodule ExAgent.Frame10JournalTest do
       |> put_in(F.batch_path() ++ ~w(calls z-first control retry), true)
       |> put_in(F.batch_path() ++ ~w(limits tool max_retries), 0)
 
-    assert {%{}, {:unexpected_model_behavior, {:tool_retries_exhausted, "tool", ^error}}} =
+    assert {%{}, {:tool_retries_exhausted, "tool", ^error}} =
              reduce(exhausted)
 
     assert_raise MatchError, fn -> reduce(exhausted, %{"tool" => 1}) end

@@ -285,19 +285,9 @@ defmodule ExAgent.Run.ToolBatch do
               {outcome, duration, true}
 
             {:exit, reason} ->
+              # The exit reason, timeout included, stays in the RunError.
               part =
-                Map.get(confirmed, call.tool_call_id) ||
-                  case reason do
-                    :timeout ->
-                      ToolExecution.tool_return(
-                        call,
-                        :unknown,
-                        ToolExecution.reason_msg(:timeout)
-                      )
-
-                    _ ->
-                      ToolExecution.interrupted_return(call)
-                  end
+                Map.get(confirmed, call.tool_call_id) || ToolExecution.interrupted_return(call)
 
               {{part, false, {:tool_execution_failed, call.tool_name, {:exit, reason}}},
                batch_duration, false}

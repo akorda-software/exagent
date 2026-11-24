@@ -31,7 +31,7 @@ defmodule ExAgent.SkillsTest do
     end
   end
 
-  # The model was asked to correct the call (argument validation or ModelRetry).
+  # The model was asked to correct the call (argument validation or a retry).
   defp corrected?(messages, name) do
     Enum.any?(messages, fn
       %Request{parts: parts} ->
@@ -374,7 +374,7 @@ defmodule ExAgent.SkillsTest do
         call("read_skill_file", %{"skill" => "manual", "path" => "guide.txt"}, "read")
       ]
 
-      for {limit, status} <- [{65, :succeeded}, {64, :validation_error}] do
+      for {limit, status} <- [{65, :succeeded}, {64, :tool_error}] do
         model = %Test{script: [{:tool_calls, calls}, "done"]}
         agent = ExAgent.new(model: model, tools: Skills.tools([skill], max_file_bytes: limit))
         assert {:ok, result} = ExAgent.run(agent, "load and read")
@@ -570,10 +570,13 @@ defmodule ExAgent.SkillsTest do
         ]
       }
 
-      # The model is asked to continue without the skill; the run goes on.
+      # The model sees a tool error and continues without the skill.
       {:ok, result} = ExAgent.run(ExAgent.new(model: model, skills: [skill]), "go")
       assert Skills.loaded(result.messages) == []
-      assert corrected?(result.messages, "load_skill")
+
+      assert [%Part.ToolReturn{status: :tool_error, content: "skill gone is unavailable" <> _}] =
+               returns(result.messages, "load_skill")
+
       assert_receive {:request, tools, _}
       refute "gone_tool" in tools
     end
@@ -696,14 +699,15 @@ defmodule ExAgent.SkillsTest do
 
       model = %Test{script: [{:tool_calls, [call("deploy_now", %{}, "c1")]}, "done"]}
 
-      # Same outcome as any tool absent from the request: never invoked.
-      assert {:error, %ExAgent.RunError{reason: reason, partial: %{messages: messages}}} =
+      # Same outcome as any tool absent from the request: never invoked, and the
+      # model is asked to correct the call within the default retry budget.
+      assert {:ok, %{output: "done", messages: messages}} =
                ExAgent.run(ExAgent.new(model: model, skills: [skill]), "go")
 
-      assert {:unexpected_model_behavior,
-              {:tool_retries_exhausted, "deploy_now", {:unknown_tool, "deploy_now"}}} = reason
+      assert [%Part.ToolReturn{status: :validation_error, content: content}] =
+               returns(messages, "deploy_now")
 
-      refute Enum.any?(returns(messages, "deploy_now"), &(&1.status == :succeeded))
+      assert content =~ "unknown_tool"
     end
 
     test "stay unlocked on later Server turns" do
@@ -841,12 +845,29 @@ defmodule ExAgent.SkillsTest do
           ] do
         messages = read(skills, path)
 
-        assert [%Part.ToolReturn{status: :validation_error, content: reason}] =
+        assert [%Part.ToolReturn{status: :tool_error, content: reason}] =
                  returns(messages, "read_skill_file"),
                path
 
         assert reason =~ path or reason =~ "UTF-8" or reason =~ "exceeds", path
       end
+    end
+
+    test "repeated unreadable paths spend no tool retries", %{skills: skills} do
+      reads =
+        for id <- ["r1", "r2", "r3"],
+            do:
+              {:tool_calls,
+               [call("read_skill_file", %{"skill" => "docs", "path" => "missing.md"}, id)]}
+
+      model = %Test{script: reads ++ ["done"]}
+
+      # max_retries: 2 would be exhausted by a third consecutive retry.
+      assert {:ok, %{output: "done"} = result} =
+               ExAgent.run(ExAgent.new(model: model, skills: skills), "read")
+
+      assert [:tool_error, :tool_error, :tool_error] =
+               Enum.map(returns(result.messages, "read_skill_file"), & &1.status)
     end
 
     test "serves files of several directory skills", %{tmp_dir: tmp} do

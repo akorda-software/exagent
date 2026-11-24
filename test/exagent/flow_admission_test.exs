@@ -303,7 +303,7 @@ defmodule ExAgent.FlowAdmissionTest do
       if c.operation == "flow_merge" do
         assert retried["execution"]["state"] == "completed"
 
-        assert {:ok, %{status: :completed}} =
+        assert {:ok, %{status: :succeeded}} =
                  Flow.resume(d, reference(retried), continuation: c.config)
       else
         assert retried["execution"]["state"] == "claimed"
@@ -401,7 +401,7 @@ defmodule ExAgent.FlowAdmissionTest do
     send(a, :commit)
     send(b, :commit)
     results = Enum.map(tasks, &Task.await(&1, 30_000))
-    assert Enum.count(results, &match?({:ok, %{status: :completed}}, &1)) == 1
+    assert Enum.count(results, &match?({:ok, %{status: :succeeded}}, &1)) == 1
     assert Enum.count(results, &match?({:error, %ExAgent.RunError{}}, &1)) == 1
     assert_receive :codec_load
     refute_receive :codec_load
@@ -443,7 +443,7 @@ defmodule ExAgent.FlowAdmissionTest do
     refute_received :selected
     refute_received :model
 
-    assert {:ok, %{status: :completed, request_count: 1}} =
+    assert {:ok, %{status: :succeeded, request_count: 1}} =
              Flow.run(router, "root",
                continuation: c.config,
                step_options: %{"B" => [max_history_bytes: 1]}
@@ -531,7 +531,7 @@ defmodule ExAgent.FlowAdmissionTest do
       end
 
       opts = put_in(opts[:step_options]["A"][:estimate_cost], fn _usage -> 1 end)
-      assert {:ok, %{status: :completed, request_count: 2}} = module.resume(definition, ref, opts)
+      assert {:ok, %{status: :succeeded, request_count: 2}} = module.resume(definition, ref, opts)
       assert_received :codec_load
       assert_received :after_approval_model
       assert_received {:effect, "one"}
@@ -943,7 +943,7 @@ defmodule ExAgent.FlowAdmissionTest do
                  }
                )
 
-      assert result.status == :completed
+      assert result.status == :succeeded
       assert result.request_count == if(c.history == :unchosen, do: 2, else: 3)
       assert result.tool_calls == 2
       refute_receive :model
@@ -1213,7 +1213,7 @@ defmodule ExAgent.FlowAdmissionTest do
       [approval] = Map.keys(paused["execution"]["progress"]["approvals"])
       approved = approve(c.store, paused, approval)
 
-      assert {:ok, %{status: :completed, request_count: 2, tool_calls: 1}} =
+      assert {:ok, %{status: :succeeded, request_count: 2, tool_calls: 1}} =
                Flow.resume(d, reference(approved), opts)
 
       assert_receive {:effect, "one"}

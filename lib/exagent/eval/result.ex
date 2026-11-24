@@ -14,10 +14,10 @@ defmodule ExAgent.Eval.Result do
   both counts when the target provides no directional accounting.
   `cost_cents` is the run's reported total. `known_cost_cents` retains that
   total or the known subtotal when only part of the run could be priced.
-  `run_status` retains the target's reported `:succeeded`, `:completed`,
-  `:paused`, `:failed`, `:cancelled` or `:running` status. A completed
-  Composition or Flow reports `:completed`. Absent or unrecognized statuses
-  give `nil`. An evaluator can pass a run whose status is `:paused`.
+  `run_status` retains the target's reported `:succeeded`, `:paused`,
+  `:failed`, `:cancelled` or `:running` status. Runs, Composition and Flow
+  report success as `:succeeded`. Absent or unrecognized statuses give `nil`.
+  An evaluator can pass a run whose status is `:paused`.
 
   `continuation_id` is the logical ID returned by a successful paused target,
   when present as a valid UTF-8 string of 1 to 512 bytes. Other attempts

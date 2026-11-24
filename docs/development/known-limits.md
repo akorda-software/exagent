@@ -100,3 +100,15 @@ completaron los seis pasos con efectos únicos.
 del consumidor y la evidencia por intento de
 `.exagent-local/releases/2.4.0-candidate-v2.3-base/acceptance/`, y corregir la
 causa con su regresión. Ver [E2E del consumidor](real-consumer-e2e.md).
+
+## Errores de schema en composiciones durables
+
+**Causa:** en Flow y Sequence con `:continuation` (frames 10/11), la corrección de
+una call con argumentos inválidos toma el contenido de `error["message"]`, que es
+el aviso fijo «Tool batch control failed.». Desde K3 también llegan por aquí los
+errores de schema de ReqLLM.
+**Tratamiento:** la call se corrige igual y nunca se ejecuta, pero el modelo no ve
+los errores JSV. Está documentado en `guides/tools-and-output.md`.
+**Siguiente acción:** llevar los errores JSV acotados en `error["details"]`, que el
+schema del registro ya admite, y construir el contenido desde ahí en `host_raw10`
+(revisión de K3, 2026-11-23).

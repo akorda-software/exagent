@@ -549,7 +549,13 @@ defmodule ExAgent.Message do
       ]
 
       @type status ::
-              :succeeded | :validation_error | :denied | :failed | :unknown | :not_executed
+              :succeeded
+              | :tool_error
+              | :validation_error
+              | :denied
+              | :failed
+              | :unknown
+              | :not_executed
 
       @type t :: %__MODULE__{
               tool_name: String.t(),
@@ -1067,6 +1073,7 @@ defmodule ExAgent.Message do
   end
 
   defp tool_return_status("succeeded"), do: :succeeded
+  defp tool_return_status("tool_error"), do: :tool_error
   defp tool_return_status("validation_error"), do: :validation_error
   defp tool_return_status("denied"), do: :denied
   defp tool_return_status("failed"), do: :failed

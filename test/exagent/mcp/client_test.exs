@@ -129,14 +129,34 @@ defmodule ExAgent.MCP.ClientTest do
   end
 
   describe "generated tool outcomes" do
-    test "a lost stdio reply records uncertainty and a server tool error records failure" do
+    test "an isError reply reaches the model as a tool error and the run continues" do
+      {client, ref} = controlled_client()
+      agent = discovered_agent(client)
+      run = Task.async(fn -> ExAgent.run(agent, "issue a receipt") end)
+      assert_receive {:outbound, ^client, ^ref, %{"method" => "tools/call", "id" => id}}, 1_000
+
+      send_resp(ref, client, id, %{
+        "isError" => true,
+        "content" => [%{"type" => "text", "text" => "declined"}]
+      })
+
+      assert {:ok, %{output: "done", request_count: 2} = result} = Task.await(run)
+
+      assert [%ExAgent.Message.Part.ToolReturn{status: :tool_error, content: "declined"}] =
+               for(
+                 msg <- result.messages,
+                 %ExAgent.Message.Part.ToolReturn{} = part <- msg.parts,
+                 do: part
+               )
+    end
+
+    test "a lost stdio reply records uncertainty" do
       for {reason, status} <- [
             {:timeout, :unknown},
             {:eof, :unknown},
             {:closed, :unknown},
             {{:client_stopped, :normal}, :unknown},
-            {{:server_exited, 7}, :unknown},
-            {"declined", :failed}
+            {{:server_exited, 7}, :unknown}
           ] do
         {client, ref} = controlled_client()
         agent = discovered_agent(client)
@@ -159,12 +179,6 @@ defmodule ExAgent.MCP.ClientTest do
 
           {:server_exited, code} ->
             send(client, {ref, {:exit_status, code}})
-
-          "declined" ->
-            send_resp(ref, client, id, %{
-              "isError" => true,
-              "content" => [%{"type" => "text", "text" => "declined"}]
-            })
         end
 
         assert {:error,
@@ -523,7 +537,7 @@ defmodule ExAgent.MCP.ClientTest do
       {client, ref} = controlled_client()
       {task, ^ref, id, entry} = pending_request(client)
       send(ref, client, id, "error", %{"code" => -32601, "message" => "unsupported"})
-      assert {:error, %{"code" => -32601}} = Task.await(task)
+      assert {:error, {:jsonrpc_error, -32601}} = Task.await(task)
       assert_clean(client, [entry])
     end
 
@@ -667,7 +681,7 @@ defmodule ExAgent.MCP.ClientTest do
       {client, ref} = controlled_client()
       {task, ^ref, id, entry} = pending_request(client)
       send_resp(ref, client, id, %{"tools" => [123]})
-      assert {:error, {:invalid_response, _}} = Task.await(task)
+      assert {:error, :invalid_tools} = Task.await(task)
       assert_clean(client, [entry])
     end
 
@@ -861,8 +875,9 @@ defmodule ExAgent.MCP.ClientTest do
         {:error, :unexpected_send}
       end
 
-      assert {:error, {:invalid_option, :timeout}} =
-               Client.start_link(timeout: 4_294_967_296, transport: {transport, make_ref()})
+      assert_raise ArgumentError, ~r/^invalid MCP.Client option :timeout:/, fn ->
+        Client.start_link(timeout: 4_294_967_296, transport: {transport, make_ref()})
+      end
 
       refute_received :initialize_sent
     end
@@ -1030,7 +1045,7 @@ defmodule ExAgent.MCP.ClientTest do
       end
     end
 
-    test "an error response surfaces as {:error, _}" do
+    test "an error response surfaces as {:jsonrpc_error, code} without the server message" do
       ref = make_ref()
 
       respond = fn
@@ -1041,7 +1056,7 @@ defmodule ExAgent.MCP.ClientTest do
       mock = start_mock(ref, respond)
       {:ok, client} = client_with(ref, mock)
 
-      assert {:error, %{"code" => -32601}} = Client.tools(client)
+      assert {:error, {:jsonrpc_error, -32601}} = Client.tools(client)
     end
 
     test "malformed tool results return a fixed error and the client can serve the next call" do
@@ -1082,7 +1097,7 @@ defmodule ExAgent.MCP.ClientTest do
       assert {:ok, ~s({"count":2})} = Task.await(task)
     end
 
-    test "a tools/call with isError becomes an error" do
+    test "a tools/call with isError becomes a tool error" do
       ref = make_ref()
 
       respond = fn
@@ -1099,7 +1114,7 @@ defmodule ExAgent.MCP.ClientTest do
       mock = start_mock(ref, respond)
       {:ok, client} = client_with(ref, mock)
 
-      assert {:error, "kaboom"} = Client.call_tool(client, "boom", %{})
+      assert {:tool_error, "kaboom"} = Client.call_tool(client, "boom", %{})
     end
 
     test "transport exit fails pending callers and leaves the client available for close" do

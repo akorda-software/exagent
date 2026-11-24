@@ -132,7 +132,7 @@ defmodule ExAgent.FallbackModelTest do
     do: %RequestError{provider: :fixture, reason: :model_request_failed, transport: :econnrefused}
 
   defp mismatch,
-    do: %RequestError{provider: :fixture, reason: :continuation_target_mismatch}
+    do: %RequestError{provider: :fixture, reason: {:continuation_mismatch, :target}}
 
   defp fallback(models, opts \\ []),
     do: Fallback.new(Keyword.merge([models: models, backoff_ms: 1, max_backoff_ms: 2], opts))
@@ -187,9 +187,9 @@ defmodule ExAgent.FallbackModelTest do
     backup = Scripted.new("backup", [:ok, :ok])
     model = fallback([primary, backup])
 
-    assert {:error, ^reason} = request(model)
+    assert {:error, %RequestError{provider: nil, reason: ^reason}} = request(model)
 
-    assert [{:error, ^reason}] =
+    assert [{:error, %RequestError{provider: nil, reason: ^reason}}] =
              model |> Model.request_stream([], nil, %ModelRequestParameters{}) |> Enum.to_list()
 
     refute_received {:attempt, _, _}
@@ -300,7 +300,13 @@ defmodule ExAgent.FallbackModelTest do
         ] do
       a = Scripted.new("a", [error])
       b = Scripted.new("b", [:ok])
-      assert {:error, ^error} = request(fallback([a, b]))
+
+      expected =
+        if is_struct(error, RequestError),
+          do: error,
+          else: %RequestError{provider: nil, reason: error}
+
+      assert {:error, ^expected} = request(fallback([a, b]))
       assert_receive {:attempt, "a", _}
       refute_receive {:attempt, _, _}, 0
     end
@@ -738,7 +744,9 @@ defmodule ExAgent.FallbackModelTest do
 
     assert {:error,
             %RunError{
-              reason: {:model_request_failed, {:invalid_model_result, ^malformed}},
+              reason:
+                {:model_request_failed,
+                 %RequestError{provider: nil, reason: {:invalid_model_result, ^malformed}}},
               partial: %{model: ^group, request_count: 1}
             }} = Server.chat(server, "first")
 
@@ -983,11 +991,12 @@ defmodule ExAgent.FallbackModelTest do
         Fallback.new(models: model.models, retry_statuses: model.retry_statuses)
       end
 
-      expected = {:error, {:invalid_option, field}}
+      expected = {:error, %RequestError{provider: :fallback, reason: {:invalid_option, field}}}
       params = %ModelRequestParameters{}
       assert request(model, nil, params) == expected
       assert model |> Model.request_stream([], nil, params) |> Enum.to_list() == [expected]
-      assert Model.validate_resume(model, [], nil, params) == expected
+      # The resume preflight keeps its own bare reasons (it is not a request).
+      assert Model.validate_resume(model, [], nil, params) == {:error, {:invalid_option, field}}
       refute_received :checked
       refute_received {:attempt, _, _}
     end
@@ -1009,7 +1018,10 @@ defmodule ExAgent.FallbackModelTest do
           {%Fallback{models: [primary], retry_statuses: [500 | :invalid]}, :retry_statuses}
         ] do
       agent = ExAgent.new(model: model)
-      reason = {:model_request_failed, {:invalid_option, field}}
+
+      reason =
+        {:model_request_failed,
+         %RequestError{provider: :fallback, reason: {:invalid_option, field}}}
 
       assert {:error, %RunError{reason: ^reason, partial: %{request_count: 0}}} =
                ExAgent.run(agent, "go")
@@ -1037,7 +1049,7 @@ defmodule ExAgent.FallbackModelTest do
         ] do
       script = {:raw, if(mode == :stream, do: [result], else: result)}
 
-      assert {:error, {^category, ^result}} =
+      assert {:error, %RequestError{provider: :fallback, reason: {^category, ^result}}} =
                request_error(mode, fallback([Scripted.new("bad-success", [script])]), params)
 
       assert_received {:attempt, "bad-success", _}
@@ -1287,7 +1299,7 @@ defmodule ExAgent.FallbackModelTest do
       assert {:ok, response, _} = Model.request(backup, initial, nil, params)
       assert {:ok, history} = Message.from_json(Message.to_json(initial ++ [response]))
 
-      assert {:error, %RequestError{reason: :continuation_target_mismatch}} =
+      assert {:error, %RequestError{reason: {:continuation_mismatch, :target}}} =
                Model.validate_resume(primary, history, nil, params)
 
       assert :ok = Model.validate_resume(backup, history, nil, params)
@@ -1309,13 +1321,13 @@ defmodule ExAgent.FallbackModelTest do
 
       rejected = fallback([primary, primary])
 
-      assert {:error, %RequestError{reason: :continuation_target_mismatch}} =
+      assert {:error, %RequestError{reason: {:continuation_mismatch, :target}}} =
                Model.validate_resume(rejected, history, nil, params)
 
-      assert {:error, %RequestError{reason: :continuation_target_mismatch}} =
+      assert {:error, %RequestError{reason: {:continuation_mismatch, :target}}} =
                Model.request(rejected, history, nil, params)
 
-      assert [{:error, %RequestError{reason: :continuation_target_mismatch}}] =
+      assert [{:error, %RequestError{reason: {:continuation_mismatch, :target}}}] =
                rejected |> Model.request_stream(history, nil, params) |> Enum.to_list()
 
       assert ExAgent.Test.MCPHTTPServer.journal(server) == requests

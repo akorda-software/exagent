@@ -138,7 +138,10 @@ defmodule ExAgent.ContinuationRetryTest do
     event = fn event -> send(owner, {:event, event.type, event.data}) end
 
     assert {:ok, result} =
-             ExAgent.resume(agent, reference(authorized), continuation: config, on_event: event)
+             ExAgent.resume_internal(agent, reference(authorized),
+               continuation: config,
+               on_event: event
+             )
 
     assert result.output == "done"
     assert result.tool_calls == 2

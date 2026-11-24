@@ -5,10 +5,10 @@ defmodule ExAgent.RunStream do
   # bounds the bridge, not an adapter's independent HTTP push buffers. Progress
   # also waits for a correlated guardian ACK so accumulated snapshots cannot queue.
   def new(agent, prompt, opts),
-    do: stream(fn run_opts -> ExAgent.run(agent, prompt, run_opts) end, opts)
+    do: stream(fn run_opts -> ExAgent.run_internal(agent, prompt, run_opts) end, opts)
 
   def resume(agent, reference, opts),
-    do: stream(fn run_opts -> ExAgent.resume(agent, reference, run_opts) end, opts)
+    do: stream(fn run_opts -> ExAgent.resume_internal(agent, reference, run_opts) end, opts)
 
   defp stream(execute, opts) do
     Stream.resource(

@@ -677,7 +677,7 @@ defmodule ExAgent.RetentionContractTest do
     assert count(j, :closed) == 4
   end
 
-  test "bounded incomplete responses preserve their cause when the duplicate error copy exceeds 4KiB",
+  test "an adapter's large incomplete response keeps its cause and lives only in pending_response",
        %{journal: j} do
     for finish <- [:length, :content_filter], surface <- [:sync, :stream_text, :stream] do
       r = %{
@@ -694,25 +694,10 @@ defmodule ExAgent.RetentionContractTest do
       assert size({:model_request_failed, provider_error}) > 4096
       a = agent(j, [{:error, provider_error}], nil)
 
-      assert {:error,
-              %RunError{
-                reason: {:model_request_failed, %ExAgent.RequestError{} = error},
-                partial: p
-              }} = terminal(a, surface, max_payload_bytes: 16_384)
+      # K2: the incomplete terminal carries no copy of the response.
+      assert {:error, %RunError{reason: {:incomplete_response, ^finish}, partial: p}} =
+               terminal(a, surface, max_payload_bytes: 16_384)
 
-      assert error.reason == {:incomplete_response, finish}
-      assert error.partial_response.parts == []
-      assert error.partial_response.usage == nil
-      assert error.partial_response.finish_reason == finish
-
-      assert error.partial_response.payload_omitted == %{
-               "version" => 1,
-               "boundary" => "error",
-               "bytes" => size(r),
-               "limit" => 4096
-             }
-
-      assert size({:model_request_failed, error}) <= 4096
       assert p.pending_response == r
       assert p.request_count == 1 and p.tool_calls == 0
       assert p.usage.output_tokens == 3
@@ -729,7 +714,7 @@ defmodule ExAgent.RetentionContractTest do
 
     error = %ExAgent.RequestError{
       provider: :test,
-      reason: {:incomplete_response, :length},
+      reason: :lost,
       partial_response: base
     }
 
@@ -746,7 +731,7 @@ defmodule ExAgent.RetentionContractTest do
                 partial: p
               }} = ExAgent.run(agent(j, [{:error, request_error}], nil), "go")
 
-      assert retained.reason == {:incomplete_response, :length}
+      assert retained.reason == :lost
       assert p.pending_response == r
 
       if extra == 0 do
@@ -773,15 +758,9 @@ defmodule ExAgent.RetentionContractTest do
 
     server = start_supervised!({Server, agent: agent(j, [{:error, provider_error}], nil)})
 
-    assert {:error,
-            %RunError{
-              reason: {:model_request_failed, %ExAgent.RequestError{} = error},
-              partial: p
-            }} = Server.chat(server, "go")
+    assert {:error, %RunError{reason: {:incomplete_response, :length}, partial: p}} =
+             Server.chat(server, "go")
 
-    assert error.reason == {:incomplete_response, :length}
-    assert size({:model_request_failed, error}) <= 4096
-    assert error.partial_response.payload_omitted["boundary"] == "error"
     assert p.pending_response == r
     refute Enum.any?(Server.history(server), &is_struct(&1, Response))
     assert count(j, :effect) == 0
@@ -793,7 +772,7 @@ defmodule ExAgent.RetentionContractTest do
 
     provider_error = %ExAgent.RequestError{
       provider: :test,
-      reason: {:incomplete_response, :length},
+      reason: :lost,
       body: String.duplicate("unbounded-error", 900),
       partial_response: r
     }
@@ -834,7 +813,7 @@ defmodule ExAgent.RetentionContractTest do
       refute inspect(public(p)) =~ "private"
       a = agent(j, [%{response([call("unknown")]) | finish_reason: :unknown}], "bad")
 
-      assert {:error, %RunError{reason: {:incomplete_model_response, :unknown}}} =
+      assert {:error, %RunError{reason: {:incomplete_response, :unknown}}} =
                terminal(a, surface, [])
     end
 

@@ -163,8 +163,11 @@ defmodule ExAgent.CoreContractTest do
           do: agent |> ExAgent.run_stream("go") |> Enum.to_list() |> List.last(),
           else: ExAgent.run(agent, "go")
 
-      assert {:error, %RunError{reason: {:model_request_failed, :busy}, partial: partial}} =
-               result
+      assert {:error,
+              %RunError{
+                reason: {:model_request_failed, %RequestError{provider: nil, reason: :busy}},
+                partial: partial
+              }} = result
 
       assert partial.output == nil
       assert partial.status == :failed
@@ -391,7 +394,8 @@ defmodule ExAgent.CoreContractTest do
 
     agent = ExAgent.new(model: %Script{owner: self()}, tools: [invalid])
 
-    assert {:error, %RunError{reason: {:invalid_tool_schema, _}, partial: %{run_step: 0}}} =
+    assert {:error,
+            %RunError{reason: {:invalid_tool_schema, "effect", [_ | _]}, partial: %{run_step: 0}}} =
              ExAgent.run(agent, "go")
 
     refute_receive {:request, _}
@@ -561,10 +565,12 @@ defmodule ExAgent.CoreContractTest do
     agent =
       ExAgent.new(model: model, tools: [tool("effect", fn _ -> flunk("truncated effect") end)])
 
-    assert {:error, %RunError{reason: {:max_tokens_exceeded, _}, partial: partial}} =
+    assert {:error, %RunError{reason: {:incomplete_response, :length}, partial: partial}} =
              ExAgent.run(agent, "go")
 
-    assert [%Part.ToolReturn{status: :not_executed}] = returns(partial)
+    assert returns(partial) == []
+    assert [%Part.ToolCall{tool_name: "effect"}] = partial.pending_response.parts
+    refute Enum.any?(partial.messages, &match?(%Response{}, &1))
   end
 
   test "a reused provider call ID in a later request still gets its own failure resolution" do
@@ -655,12 +661,14 @@ defmodule ExAgent.CoreContractTest do
     assert [%Part.ToolReturn{status: :unknown}] = returns(partial)
   end
 
-  test "run! retains its exception type and exposes the partial run error" do
+  test "run! raises the run error with its partial run" do
     agent = ExAgent.new(model: %Script{script: [{:error, :busy}]})
-    exception = assert_raise ExAgent.UnexpectedModelBehavior, fn -> ExAgent.run!(agent, "go") end
+    exception = assert_raise RunError, fn -> ExAgent.run!(agent, "go") end
 
-    assert %RunError{reason: {:model_request_failed, :busy}, partial: %{status: :failed}} =
-             exception.error
+    assert %RunError{
+             reason: {:model_request_failed, %ExAgent.RequestError{reason: :busy}},
+             partial: %{status: :failed}
+           } = exception
   end
 
   test "delegated failure usage is retained without copying its live model to history" do
@@ -775,9 +783,9 @@ defmodule ExAgent.CoreContractTest do
     ]
 
     for {terminal, reason} <- [
-          {[{:error, :lost}], :lost},
+          {[{:error, :lost}], %RequestError{provider: nil, reason: :lost}},
           {[{:error, request_error}], request_error},
-          {[], :incomplete_stream}
+          {[], %RequestError{provider: nil, reason: :incomplete_stream}}
         ] do
       source = %Source{owner: owner, events: events ++ terminal}
 
@@ -854,8 +862,11 @@ defmodule ExAgent.CoreContractTest do
 
     projections =
       for progress_opts <- [[], [on_progress: fn _ -> :ok end]] do
-        assert {:error, %RunError{reason: {:model_request_failed, :lost}, partial: partial}} =
-                 ExAgent.run(agent, "go", opts ++ progress_opts)
+        assert {:error,
+                %RunError{
+                  reason: {:model_request_failed, %RequestError{reason: :lost}},
+                  partial: partial
+                }} = ExAgent.run(agent, "go", opts ++ progress_opts)
 
         Map.take(partial, [:pending_response, :usage, :usage_status, :cost_cents, :cost_status])
       end

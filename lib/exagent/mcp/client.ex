@@ -157,13 +157,18 @@ defmodule ExAgent.MCP.Client do
   Options are checked per transport before anything starts: an unknown option,
   an option of the other transport (for example `:url` with stdio or `:env`
   with `:streamable_http`), a duplicate, or a missing `:command` (stdio) or
-  `:url`/`:finch` (HTTP) raises `ArgumentError` naming the keys. Stdio
-  negotiates MCP `2024-11-05`; the protocol version is not an option.
-  Invalid option values are returned as `{:error, reason}` by `start_link/1`.
+  `:url`/`:finch` (HTTP) raises `ArgumentError` naming the keys. An invalid
+  option value, including `:continuation_binding`, also raises `ArgumentError`
+  in the caller naming the key, for both transports. Stdio negotiates MCP
+  `2024-11-05`; the protocol version is not an option. `start_link/1` returns
+  `{:error, reason}` only for runtime failures: `{:stdio_spawn_failed, reason}`,
+  a failed handshake (`:timeout`, `{:jsonrpc_error, code}`, ...) or
+  `:mcp_protocol_binding_mismatch`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
     options!(opts)
+    values!(opts)
     name = Keyword.get(opts, :name)
 
     case GenServer.start_link(__MODULE__, opts, name: name) do
@@ -215,6 +220,70 @@ defmodule ExAgent.MCP.Client do
         )
     end
   end
+
+  # Option values, checked in the caller like the keys. init/1 repeats the same
+  # checks for a process started without start_link/1.
+  defp values!(opts) do
+    result =
+      with {:ok, _} <- request_timeout(opts),
+           {:ok, _} <- positive_option(opts, :max_pending, @default_max_pending),
+           {:ok, _} <- positive_option(opts, :max_frame_bytes, @default_max_frame_bytes),
+           :ok <- transport_values(opts),
+           {:ok, _} <- ExAgent.MCP.Binding.from_options(opts),
+           do: :ok
+
+    case result do
+      :ok ->
+        :ok
+
+      {:error, :invalid_mcp_continuation_binding} ->
+        ExAgent.Options.invalid!("MCP.Client", :continuation_binding, expectation(:binding))
+
+      {:error, {:invalid_option, key}} ->
+        ExAgent.Options.invalid!("MCP.Client", key, expectation(key))
+    end
+  end
+
+  defp transport_values(opts) do
+    case opts[:transport] do
+      :streamable_http ->
+        with {:ok, _} <- HTTP.config(opts), do: :ok
+
+      nil ->
+        with {:ok, _} <- port_path(opts, :command),
+             {:ok, _} <- port_path(opts, :cd),
+             {:ok, _} <- port_list(:args, Keyword.get(opts, :args, []), &port_string/1, []),
+             {:ok, _} <- port_environment(opts),
+             do: :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp expectation(key) when key in [:timeout, :control_timeout],
+    do: "an integer from 1 to 4294967295"
+
+  defp expectation(:command), do: "an executable path (non-empty binary or charlist, no NUL)"
+  defp expectation(:cd), do: "a directory path (binary or charlist, no NUL), nil or false"
+  defp expectation(:args), do: "a list of binaries or charlists without NUL"
+  defp expectation(:env), do: "a list of {name, value} pairs; value a string, charlist or false"
+  defp expectation(:environment_policy), do: ":isolated or :inherit"
+
+  defp expectation(:url),
+    do: "an http(s) URL of at most 8192 bytes without userinfo or fragment"
+
+  defp expectation(:finch), do: "the name of an application-owned Finch pool"
+
+  defp expectation(:headers),
+    do: "a list of {name, value} binaries without reserved headers, within :max_header_bytes"
+
+  defp expectation(:binding),
+    do:
+      ~s(%{endpoint: reference, principal: reference}, each %{"id" => id, "version" => v}; ) <>
+        "HTTP also needs a URL without userinfo, query or fragment"
+
+  defp expectation(_), do: "a positive integer"
 
   @doc "Start a fresh HTTP handshake after session invalidation; never replay tools."
   def reconnect(client), do: GenServer.call(client, :http_initialize, :infinity)
@@ -274,7 +343,9 @@ defmodule ExAgent.MCP.Client do
 
   @doc """
   Call a tool on the server by name. Returns `{:ok, text}` (the concatenated
-  content text) or `{:error, reason}`. Used by the generated `ExAgent.Tool`s.
+  content text), `{:tool_error, text}` when the server reports `isError: true`,
+  or `{:error, reason}`. Used by the generated `ExAgent.Tool`s, which pass
+  `{:tool_error, text}` to the model as a `:tool_error` result.
 
   On Streamable HTTP, `:session_expired` means this request's own HTTP 404
   was observed. `:session_invalidated` means a separate POST reported expiry
@@ -291,13 +362,15 @@ defmodule ExAgent.MCP.Client do
 
   On stdio, `{:send_failed, reason}` can refer to writing the request or to
   writing a reply to a server ping while the request was pending.
-  A valid stdio JSON-RPC error returns its full error map. Sanitize its
-  diagnostics before logging them. Generated tools keep only the error code.
-  An unreadable matching result returns the format error. A generated tool
-  treats that same result as unconfirmed because the tool may have executed.
+  Both transports share the protocol failures: a valid JSON-RPC error returns
+  `{:error, {:jsonrpc_error, code}}` (server messages and data are dropped
+  because they can contain credentials); an unreadable JSON-RPC reply returns
+  `{:error, :invalid_jsonrpc}`; unreadable `tools/call` content returns
+  `{:error, :invalid_tool_result}`. A generated tool treats an unreadable
+  matching result as unconfirmed because the tool may have executed.
   """
   @spec call_tool(GenServer.server(), String.t(), map()) ::
-          {:ok, String.t()} | {:error, term()}
+          {:ok, String.t()} | {:tool_error, String.t()} | {:error, term()}
   def call_tool(client, name, arguments) do
     case call_tool_request(client, name, arguments) do
       {:error, {:response_unconfirmed, reason}} -> {:error, reason}
@@ -866,12 +939,16 @@ defmodule ExAgent.MCP.Client do
         dispatch_lines(rest, state, on_reply.(acc, id, {:ok, result}), on_reply, send_error)
 
       {:error_response, id, error} ->
-        dispatch_lines(rest, state, on_reply.(acc, id, {:error, error}), on_reply, send_error)
+        dispatch_lines(rest, state, on_reply.(acc, id, error_reply(error)), on_reply, send_error)
 
       _ ->
         dispatch_lines(rest, state, acc, on_reply, send_error)
     end
   end
+
+  # Server data/strings can contain credentials. Expose only the code, as HTTP.
+  defp error_reply(%{"code" => code}), do: {:error, {:jsonrpc_error, code}}
+  defp error_reply(reason), do: {:error, reason}
 
   defp finish_pending(%{pending: pending} = state, id, reply) do
     case Map.pop(pending, id) do
@@ -909,7 +986,12 @@ defmodule ExAgent.MCP.Client do
       _ -> reply
     end
   rescue
-    error -> {:error, {:invalid_response, error}}
+    _ ->
+      case method do
+        "tools/list" -> {:error, :invalid_tools}
+        "tools/call" -> {:error, {:response_unconfirmed, :invalid_tool_result}}
+        _ -> {:error, :invalid_jsonrpc}
+      end
   end
 
   defp map_tools_reply({:ok, %{"tools" => tools} = result}, state) when is_list(tools) do
@@ -938,9 +1020,8 @@ defmodule ExAgent.MCP.Client do
        when reason in [:invalid_jsonrpc, :duplicate_json_key],
        do: {:error, {:response_unconfirmed, reason}}
 
-  defp unconfirmed_result({:error, reason}, _state)
-       when reason in [:invalid_tool_result, :unsupported_tool_content],
-       do: {:error, {:response_unconfirmed, reason}}
+  defp unconfirmed_result({:error, :invalid_tool_result = reason}, _state),
+    do: {:error, {:response_unconfirmed, reason}}
 
   defp unconfirmed_result(reply, _state), do: reply
 
@@ -974,10 +1055,6 @@ defmodule ExAgent.MCP.Client do
 
       {:error, {kind, _} = reason} when kind in [:server_exited, :port_exited, :client_stopped] ->
         {:unknown, reason}
-
-      {:error, %{"code" => code, "message" => message}}
-      when is_integer(code) and is_binary(message) ->
-        {:error, {:jsonrpc_error, code}}
 
       reply ->
         reply

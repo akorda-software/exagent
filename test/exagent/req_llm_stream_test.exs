@@ -391,14 +391,13 @@ defmodule ExAgent.ReqLLMStreamTest do
           provider_options: [openrouter_provider: %{only: ["decart"]}]
         )
 
-      assert [
-               {:error,
-                %ExAgent.RunError{
-                  reason: {:model_request_failed, %ExAgent.RequestError{reason: ^reason}},
-                  partial: %{request_count: 1}
-                }}
-             ] =
+      assert [{:error, %ExAgent.RunError{reason: actual, partial: %{request_count: 1}}}] =
                ExAgent.run_stream(ExAgent.new(model: m, tools: [tool()]), "go") |> Enum.to_list()
+
+      case reason do
+        {:incomplete_response, _} -> assert actual == reason
+        _ -> assert {:model_request_failed, %ExAgent.RequestError{reason: ^reason}} = actual
+      end
 
       assert_receive {:script_request, ^peer, 0, body}
       assert body["provider"] == %{"only" => ["decart"]}
@@ -811,21 +810,23 @@ defmodule ExAgent.ReqLLMStreamTest do
     for {args, finish} <- cases, layout <- [:name, :empty, :full] do
       {url, peer} = scripted([Map.put(reply([call(args)], finish), :layout, layout)])
 
-      assert [
-               {:error,
-                %ExAgent.RunError{
-                  reason: {:model_request_failed, %ExAgent.RequestError{reason: reason}},
-                  partial: %{request_count: 1}
-                }}
-             ] =
+      assert [{:error, %ExAgent.RunError{reason: reason, partial: %{request_count: 1}}}] =
                ExAgent.run_stream(ExAgent.new(model: model(url), tools: [tool()]), "go")
                |> Enum.to_list()
 
       case finish do
-        "tool_calls" -> assert reason == :invalid_tool_arguments
-        "length" -> assert reason == {:incomplete_response, :length}
-        "content_filter" -> assert reason == {:incomplete_response, :content_filter}
-        _ -> assert {:incomplete_response, _} = reason
+        "tool_calls" ->
+          assert {:model_request_failed, %ExAgent.RequestError{reason: :invalid_tool_arguments}} =
+                   reason
+
+        "length" ->
+          assert reason == {:incomplete_response, :length}
+
+        "content_filter" ->
+          assert reason == {:incomplete_response, :content_filter}
+
+        _ ->
+          assert {:incomplete_response, _} = reason
       end
 
       assert_receive {:script_request, ^peer, 0, %{"stream" => true}}
@@ -1100,7 +1101,7 @@ defmodule ExAgent.ReqLLMStreamTest do
              )
              |> Enum.to_list()
 
-    assert [{:error, {:unsupported, :streaming}}] =
+    assert [{:error, %ExAgent.RequestError{reason: {:unsupported, :streaming}}}] =
              stream(model(url, tool_profile: nil)) |> Enum.to_list()
 
     refute_receive {:request, ^peer, _}, 20
@@ -1359,7 +1360,9 @@ defmodule ExAgent.ReqLLMStreamTest do
     agent = ExAgent.new(model: %ExAgent.Models.Test{label: String.duplicate("word ", 100)})
 
     task =
-      Task.async(fn -> ExAgent.run_stream(agent, "go", on_event: on_event) |> Enum.to_list() end)
+      Task.async(fn ->
+        ExAgent.run_stream_internal(agent, "go", on_event: on_event) |> Enum.to_list()
+      end)
 
     assert_receive {:first_public_delta, worker}, 5000
     guardian = guardian(task.pid)
@@ -1414,7 +1417,7 @@ defmodule ExAgent.ReqLLMStreamTest do
       owner =
         spawn(fn ->
           try do
-            Enum.to_list(ExAgent.run_stream(agent, "go", on_event: on_event))
+            Enum.to_list(ExAgent.run_stream_internal(agent, "go", on_event: on_event))
           catch
             :exit, reason -> send(parent, {:consumer_exit, reason})
           end
@@ -1452,7 +1455,7 @@ defmodule ExAgent.ReqLLMStreamTest do
             :ok
         end
 
-        stream = ExAgent.run_stream(agent, "go", on_event: on_event)
+        stream = ExAgent.run_stream_internal(agent, "go", on_event: on_event)
 
         Enum.reduce_while(stream, nil, fn _, _ ->
           send(parent, :consuming)
@@ -1504,7 +1507,9 @@ defmodule ExAgent.ReqLLMStreamTest do
         )
 
       owner =
-        spawn(fn -> ExAgent.run_stream(agent, "go", on_event: on_event) |> Enum.to_list() end)
+        spawn(fn ->
+          ExAgent.run_stream_internal(agent, "go", on_event: on_event) |> Enum.to_list()
+        end)
 
       on_exit(fn -> Process.exit(owner, :kill) end)
 

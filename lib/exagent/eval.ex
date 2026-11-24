@@ -383,7 +383,7 @@ defmodule ExAgent.Eval do
   defp partial_cost(_), do: nil
 
   defp run_status(%{status: status})
-       when status in [:succeeded, :completed, :paused, :failed, :cancelled, :running],
+       when status in [:succeeded, :paused, :failed, :cancelled, :running],
        do: status
 
   defp run_status(_), do: nil
@@ -399,7 +399,7 @@ defmodule ExAgent.Eval do
            }
          }
        })
-       when status in [:succeeded, :completed] and
+       when status == :succeeded and
               ((input == "available" and output in ["partial", "unavailable"]) or
                  (output == "available" and input in ["partial", "unavailable"])),
        do: false
@@ -641,7 +641,15 @@ defmodule ExAgent.Eval do
     status = Keyword.get(opts, :status)
 
     if Keyword.has_key?(opts, :status) and
-         status not in [:succeeded, :validation_error, :denied, :failed, :unknown, :not_executed],
+         status not in [
+           :succeeded,
+           :tool_error,
+           :validation_error,
+           :denied,
+           :failed,
+           :unknown,
+           :not_executed
+         ],
        do: raise(ArgumentError, "Eval.tool_called :status must be a ToolReturn status")
 
     evaluator(Keyword.get(opts, :name, "tool_called:" <> name), fn outcome ->

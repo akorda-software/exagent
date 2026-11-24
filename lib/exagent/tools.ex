@@ -36,7 +36,10 @@ defmodule ExAgent.Tools do
       passes schema validation but misses the guard raises `FunctionClauseError`
       if no clause matches. An annotation such as `value :: 1..5` advertises
       the inclusive integer range to the model and validates it before the call.
-    * The function may return `value`, `{:ok, value}`, or `{:error, reason}`.
+    * The function returns an `t:ExAgent.Tool.result/0`: `value`, `{:ok, value}`,
+      `{:tool_error, message}` for a final outcome the model can act on,
+      `{:retry, message}` (or `raise ExAgent.ModelRetry`) to ask for corrected
+      input, or `{:error, reason}` for a failure that ends the run.
   """
 
   alias ExAgent.{Schema, Tool}

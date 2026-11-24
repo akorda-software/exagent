@@ -50,9 +50,9 @@ defmodule ExAgent.Examples.CoordinationWorkflows do
         )
 
       {:ok, routed} = Flow.run(router, "checked", continuation: config(store, "route"))
-      :completed = routed.status
+      :succeeded = routed.status
 
-      [%{"id" => "checked", "output" => "checked", "status" => "completed"}] =
+      [%{"id" => "checked", "output" => "checked", "status" => "succeeded"}] =
         Enum.map(routed.output, &Map.take(&1, ["id", "output", "status"]))
 
       0 = :atomics.get(counts, 2)
@@ -103,7 +103,7 @@ defmodule ExAgent.Examples.CoordinationWorkflows do
         Continuation.decide(store, request, :approve, actor: :reviewer, authorize: &authorize/3)
 
       {:ok, completed} = Composition.resume(pipeline, reference, options)
-      :completed = completed.status
+      :succeeded = completed.status
       "published" = completed.output
       3 = completed.request_count
       2 = :atomics.get(counts, 1)

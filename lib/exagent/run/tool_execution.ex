@@ -46,7 +46,7 @@ defmodule ExAgent.Run.ToolExecution do
         original.tool_name,
         original.tool_call_id,
         Map.get(state.tool_retries, original.tool_name, 0),
-        max_retries(find_tool(state, original.tool_name))
+        max_retries(state, find_tool(state, original.tool_name))
       )
 
     case before_tool_call(state.capabilities, ctx, original) do
@@ -95,7 +95,7 @@ defmodule ExAgent.Run.ToolExecution do
         call.tool_name,
         call.tool_call_id,
         Map.get(state.tool_retries, call.tool_name, 0),
-        max_retries(tool)
+        max_retries(state, tool)
       )
 
     args =
@@ -250,12 +250,11 @@ defmodule ExAgent.Run.ToolExecution do
             {tool_return(call, :succeeded, value), false, nil}
 
           {:error, reason} ->
-            {tool_return(call, :unknown, reason_msg(reason)), false,
-             {:invalid_tool_result, tool.name, reason}}
+            {interrupted_return(call), false, {:invalid_tool_result, tool.name, reason}}
         end
 
       {:error, reason} ->
-        {tool_return(call, :failed, reason_msg(reason)), false, reason}
+        {fatal_return(call, :failed), false, reason}
     end
   end
 
@@ -285,6 +284,9 @@ defmodule ExAgent.Run.ToolExecution do
   def resolve_delegate(_, descriptor, ctx, args),
     do: ExAgent.Continuation.Delegation.resolve(descriptor, ctx, args)
 
+  # The closed `Tool.result()` table: success and `:tool_error` are confirmed
+  # effects the model sees; a retry is a correctable rejection; every fatal
+  # outcome carries a fixed notice, and its cause stays in the RunError reason.
   def invoke_outcome(tool, ctx, call, args) do
     case invoke(tool, ctx, args) do
       {:ok, value, usage} ->
@@ -293,12 +295,15 @@ defmodule ExAgent.Run.ToolExecution do
             {%{tool_return(call, :succeeded, value) | usage: usage}, false, nil}
 
           {:error, reason} ->
-            {%{tool_return(call, :unknown, reason_msg(reason)) | usage: usage}, false,
+            {%{interrupted_return(call) | usage: usage}, false,
              {:invalid_tool_result, tool.name, reason}}
         end
 
-      {:retry, reason} ->
-        {tool_return(call, :validation_error, reason_msg(reason)), true, reason}
+      {:tool_error, message, usage} ->
+        {%{tool_return(call, :tool_error, message) | usage: usage}, false, nil}
+
+      {:retry, message} ->
+        {tool_return(call, :validation_error, message), true, message}
 
       {:error, %ExAgent.RunError{partial: %{usage: %Usage{} = usage}} = error} ->
         status = if ExAgent.RunError.unconfirmed_effect?(error), do: :unknown, else: :failed
@@ -311,17 +316,22 @@ defmodule ExAgent.Run.ToolExecution do
         reason = if accounted, do: error.reason, else: error
 
         {%{
-           tool_return(call, status, reason_msg(reason))
+           fatal_return(call, status)
            | usage: if(accounted, do: nil, else: usage)
          }, false, {:tool_execution_failed, tool.name, reason}}
 
       {:error, reason} ->
-        {tool_return(call, :failed, reason_msg(reason)), false,
-         {:tool_execution_failed, tool.name, reason}}
+        {fatal_return(call, :failed), false, {:tool_execution_failed, tool.name, reason}}
 
       {:unknown, reason} ->
-        {tool_return(call, :unknown, reason_msg(reason)), false,
-         {:tool_execution_failed, tool.name, reason}}
+        {interrupted_return(call), false, {:tool_execution_failed, tool.name, reason}}
+
+      {:invalid, :unsupported_return} ->
+        {interrupted_return(call), false, {:invalid_tool_result, tool.name, :unsupported_return}}
+
+      {:invalid, :unsupported_return, usage} ->
+        {%{interrupted_return(call) | usage: usage}, false,
+         {:invalid_tool_result, tool.name, :unsupported_return}}
 
       {:interrupted, reason} ->
         {interrupted_return(call), false, {:tool_execution_failed, tool.name, reason}}
@@ -359,13 +369,22 @@ defmodule ExAgent.Run.ToolExecution do
       content: content
     }
 
-  def interrupted_return(call),
-    do: tool_return(call, :unknown, "The tool did not return a confirmed result.")
+  @failed_notice "The tool failed."
+  @unconfirmed_notice "The tool did not return a confirmed result."
+
+  # A fatal tool outcome never copies its cause into history or the provider.
+  def fatal_return(call, :failed), do: tool_return(call, :failed, @failed_notice)
+  def fatal_return(call, :unknown), do: tool_return(call, :unknown, @unconfirmed_notice)
+
+  def interrupted_return(call), do: fatal_return(call, :unknown)
 
   def find_tool(%Run{prepared_tools: tools}, name), do: Map.get(tools, name)
 
   def max_retries(nil), do: 0
   def max_retries(%Tool{max_retries: m}), do: m
+
+  defp max_retries(state, nil), do: ExAgent.Continuation.ToolEvidence.unknown_tool_retries(state)
+  defp max_retries(_state, tool), do: max_retries(tool)
 
   def decode_args(%Part.ToolCall{} = call) do
     case Part.ToolCall.args_as_map(call) do
@@ -377,34 +396,9 @@ defmodule ExAgent.Run.ToolExecution do
 
   defp invoke(tool, ctx, args) do
     res = if tool.takes_ctx, do: tool.call.(ctx, args), else: tool.call.(args)
-
-    case res do
-      {:ok, _value, %Usage{}} = ok ->
-        ok
-
-      {:ok, value} ->
-        {:ok, value, nil}
-
-      {:error, %ExAgent.ModelRetry{message: message}} ->
-        {:retry, message}
-
-      {:error, reason} = error ->
-        if Tool.unconfirmed_error?(reason), do: {:unknown, reason}, else: error
-
-      {:retry, _} = retry ->
-        retry
-
-      {:unknown, _} = unknown ->
-        unknown
-
-      %ExAgent.ModelRetry{message: message} ->
-        {:retry, message}
-
-      value ->
-        {:ok, value, nil}
-    end
+    Tool.Result.normalize(res)
   rescue
-    e in ExAgent.ModelRetry -> {:retry, e.message}
+    e in ExAgent.ModelRetry -> Tool.Result.normalize({:retry, e.message})
     error -> {:interrupted, error}
   catch
     kind, reason -> {:interrupted, {kind, reason}}

@@ -286,7 +286,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
     refute_receive {:effect, _, _}
     ready = approve_all(c, pending)
     assert {:ok, result} = Flow.resume(flow, reference(ready), opts)
-    assert result.status == :completed and result.request_count == 5 and result.tool_calls == 3
+    assert result.status == :succeeded and result.request_count == 5 and result.tool_calls == 3
     assert_receive {:effect, "a2", pid}
     refute Process.alive?(pid)
     refute_receive {:effect, _, _}
@@ -316,7 +316,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
 
     assert batch["calls"]["b1"]["source"] == %{"kind" => "host", "reason" => "permission_denied"}
     ready = approve_all(c, pending)
-    assert {:ok, %{status: :completed}} = Flow.resume(flow, reference(ready), deny_opts)
+    assert {:ok, %{status: :succeeded}} = Flow.resume(flow, reference(ready), deny_opts)
     assert_receive {:effect, "a2", _}
     refute_receive {:effect, _, _}
     stored(c)
@@ -378,7 +378,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
     assert_receive {:effect, "b1", _}
     refute_receive {:effect, _, _}
     ready = approve_all(c, pending)
-    assert {:ok, %{status: :completed}} = Flow.resume(flow, reference(ready), opts)
+    assert {:ok, %{status: :succeeded}} = Flow.resume(flow, reference(ready), opts)
     assert_receive {:effect, "a2", _}
     refute_receive {:effect, _, _}
     closed = stored(c)
@@ -477,7 +477,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
         pending = stored(c)
         ready = approve_all(c, pending)
 
-        assert {:ok, %{status: :completed, request_count: 5, tool_calls: 3}} =
+        assert {:ok, %{status: :succeeded, request_count: 5, tool_calls: 3}} =
                  Flow.resume(flow, reference(ready), opts)
 
         assert_receive {:effect, "a2", _}
@@ -540,7 +540,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
     assert map_size(pending["execution"]["progress"]["approvals"]) == 4
     ready = approve_all(c, pending)
 
-    assert {:ok, %{status: :completed, request_count: 7, tool_calls: 4}} =
+    assert {:ok, %{status: :succeeded, request_count: 7, tool_calls: 4}} =
              Flow.resume(flow, reference(ready), opts)
 
     assert_receive {:effect, "a2", pid_a}

@@ -47,7 +47,7 @@ defmodule ExAgent.CorrectnessFixesTest do
       # max_retries defaults to 1 → 1 failure tolerated, 2nd consecutive failure errors.
       assert {:error,
               %ExAgent.RunError{
-                reason: {:unexpected_model_behavior, {:tool_retries_exhausted, "boom", _}}
+                reason: {:tool_retries_exhausted, "boom", _}
               }} =
                ExAgent.run(agent, "x")
     end
@@ -98,39 +98,49 @@ defmodule ExAgent.CorrectnessFixesTest do
     call = %Part.ToolCall{tool_name: "lookup", tool_call_id: "first", args: %{}}
     private = %ExAgent.RunError{reason: :offline, partial: %{model: "private-model-marker"}}
 
-    for {reason, expected} <- [
-          {<<"choose ", 255, " B">>, "choose ? B"},
-          {[field: "choose B"], "choose B"},
-          {[upstream: private], "offline"},
-          {[1 | 2], "Tool diagnostic could not be encoded."}
-        ],
+    for reason <- [<<"choose ", 255, " B">>, [field: "choose B"], [upstream: private], [1 | 2]],
         tag <- [:error, :retry] do
       tool = Tool.new(name: "lookup", call: fn _, _ -> {tag, reason} end)
       model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "done"]}
       agent = ExAgent.new(model: model, tools: [tool])
 
-      {run, status} =
+      # A fatal cause stays in the RunError. A retry message must be UTF-8
+      # text, so these diagnostics are not retries either.
+      {run, status, notice} =
         case tag do
           :error ->
             assert {:error, %{reason: {:tool_execution_failed, "lookup", ^reason}, partial: run}} =
                      ExAgent.run(agent, "go")
 
-            assert run.request_count == 1
-            {run, :failed}
+            {run, :failed, "The tool failed."}
 
           :retry ->
-            assert {:ok, %{output: "done", request_count: 2} = run} = ExAgent.run(agent, "go")
-            {run, :validation_error}
+            assert {:error,
+                    %{reason: {:invalid_tool_result, "lookup", :unsupported_return}, partial: run}} =
+                     ExAgent.run(agent, "go")
+
+            {run, :unknown, "The tool did not return a confirmed result."}
         end
 
+      assert run.request_count == 1
       assert {:ok, history} = Msg.from_json(Msg.to_json(run.messages))
 
-      assert %Part.ToolReturn{status: ^status, content: feedback} =
+      assert %Part.ToolReturn{status: ^status, content: ^notice} =
                find_part(history, Part.ToolReturn)
 
-      assert feedback =~ expected
-      refute feedback =~ "private-model-marker"
+      refute inspect(history) =~ "private-model-marker"
     end
+
+    tool = Tool.new(name: "lookup", call: fn _, _ -> {:retry, "choose B"} end)
+    model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "done"]}
+
+    assert {:ok, %{output: "done", request_count: 2} = run} =
+             ExAgent.run(ExAgent.new(model: model, tools: [tool]), "go")
+
+    assert {:ok, history} = Msg.from_json(Msg.to_json(run.messages))
+
+    assert %Part.ToolReturn{status: :validation_error, content: "choose B"} =
+             find_part(history, Part.ToolReturn)
   end
 
   describe "dangling tool calls / replayable history (BUG 2)" do
@@ -253,8 +263,10 @@ defmodule ExAgent.CorrectnessFixesTest do
       model = %ExAgent.Models.Test{script: [truncated, truncated]}
       agent = ExAgent.new(model: model, output_retries: 3)
 
-      assert {:error, %ExAgent.RunError{reason: {:max_tokens_exceeded, "m"}}} =
+      assert {:error, %ExAgent.RunError{reason: {:incomplete_response, :length}, partial: p}} =
                ExAgent.run(agent, "x")
+
+      assert p.request_count == 1 and p.pending_response.model_name == "m"
     end
 
     test ":content_filter -> error" do
@@ -263,7 +275,8 @@ defmodule ExAgent.CorrectnessFixesTest do
       model = %ExAgent.Models.Test{script: [filtered]}
       agent = ExAgent.new(model: model)
 
-      assert {:error, %ExAgent.RunError{reason: {:content_filter, "m"}}} = ExAgent.run(agent, "x")
+      assert {:error, %ExAgent.RunError{reason: {:incomplete_response, :content_filter}}} =
+               ExAgent.run(agent, "x")
     end
   end
 

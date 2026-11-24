@@ -609,7 +609,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   defp outcome({:error, %ExAgent.RunError{reason: reason, partial: %{status: :cancelled}}}),
     do: {"cancelled", reason}
 
-  defp outcome({:error, reason}) when reason in [:cancelled, :aborted, :exagent_stream_cancelled],
+  defp outcome({:error, reason}) when reason in [:cancelled, :exagent_stream_cancelled],
     do: {"cancelled", :cancelled}
 
   defp outcome({:error, reason}), do: {"failed", reason}
@@ -617,8 +617,8 @@ defmodule ExAgent.Observability.OpenTelemetry do
   defp outcome({:ok, %{status: :paused}}), do: {"paused", nil}
 
   defp outcome({:ok, %Response{finish_reason: reason}, _})
-       when reason in [:length, :content_filter],
-       do: {"failed", reason}
+       when reason in [:length, :content_filter, :unknown, :incomplete, :error],
+       do: {"failed", {:incomplete_response, reason}}
 
   defp outcome({:stream_response, %Response{} = response, _, _, _}),
     do: outcome({:ok, response, nil})
@@ -626,7 +626,8 @@ defmodule ExAgent.Observability.OpenTelemetry do
   defp outcome({%Part.ToolReturn{status: status}, _, reason}),
     do:
       {Atom.to_string(status),
-       reason || if(status in [:failed, :unknown, :denied, :validation_error], do: status)}
+       reason ||
+         if(status in [:failed, :unknown, :denied, :validation_error, :tool_error], do: status)}
 
   defp outcome(_), do: {"succeeded", nil}
 

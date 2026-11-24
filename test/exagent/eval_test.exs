@@ -411,11 +411,11 @@ defmodule ExAgent.EvalTest do
     end
   end
 
-  test "a function target can report workflow completion" do
+  test "a function target can report workflow success, and :completed is not a status" do
     target = fn status, _ -> {:ok, %{output: "ok", status: status}} end
-    cases = [Case.new("workflow", :completed), Case.new("custom status", :done)]
+    cases = [Case.new("workflow", :succeeded), Case.new("custom status", :completed)]
 
-    assert [%{run_status: :completed}, %{run_status: nil}] = Eval.run(target, cases).results
+    assert [%{run_status: :succeeded}, %{run_status: nil}] = Eval.run(target, cases).results
   end
 
   test "a failed grading batch preserves only the paused target's logical ID in the report" do
@@ -439,7 +439,7 @@ defmodule ExAgent.EvalTest do
           {:paused, %{id: ""}},
           {:paused, %{id: <<255>>}},
           {:paused, %{id: :binary.copy("a", 513)}},
-          {:completed, %{id: "previous"}}
+          {:succeeded, %{id: "previous"}}
         ] do
       target = fn _, _ -> {:ok, %{output: nil, status: status, continuation: reference}} end
       assert [%{continuation_id: nil}] = Eval.run(target, [Case.new("case", "?")]).results

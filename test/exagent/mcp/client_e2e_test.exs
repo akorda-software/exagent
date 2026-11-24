@@ -119,12 +119,18 @@ defmodule ExAgent.MCP.ClientE2ETest do
     missing = Path.join(tmp_dir, "nonexistent")
     env = [{"EXAGENT_MCP_ENV_EXPLICIT", sentinel}]
 
-    cases = [
-      {[command: missing, args: [:invalid], env: env], {:invalid_option, :args}},
-      {[command: missing, cd: :invalid, env: env], {:invalid_option, :cd}},
-      {[command: missing, environment_policy: :invalid, env: env],
-       {:invalid_option, :environment_policy}},
-      {[command: missing, env: env], {:stdio_spawn_failed, :enoent}}
+    invalid_values = [
+      {[command: missing, args: [:invalid], env: env], :args},
+      {[command: missing, cd: :invalid, env: env], :cd},
+      {[command: missing, environment_policy: :invalid, env: env], :environment_policy}
+    ]
+
+    invalid_env = [
+      :malformed,
+      {"MISSING", nil},
+      {"A=B", sentinel},
+      {"NUL", [0]},
+      {<<255>>, sentinel}
     ]
 
     log =
@@ -139,21 +145,23 @@ defmodule ExAgent.MCP.ClientE2ETest do
           assert_raise ArgumentError, message, fn -> Client.start_link(opts) end
         end
 
-        for {opts, reason} <- cases do
-          assert {:error, ^reason} = Client.start_link(opts)
-          refute inspect(reason) =~ sentinel
+        # An invalid value raises in the caller and names only the key.
+        cases =
+          invalid_values ++ Enum.map(invalid_env, &{[command: missing, env: env ++ [&1]], :env})
+
+        for {opts, key} <- cases do
+          error =
+            assert_raise ArgumentError, ~r/^invalid MCP.Client option #{inspect(key)}:/, fn ->
+              Client.start_link(opts)
+            end
+
+          refute Exception.message(error) =~ sentinel
         end
 
-        for invalid <- [
-              :malformed,
-              {"MISSING", nil},
-              {"A=B", sentinel},
-              {"NUL", [0]},
-              {<<255>>, sentinel}
-            ] do
-          assert {:error, {:invalid_option, :env}} =
-                   Client.start_link(command: missing, env: env ++ [invalid])
-        end
+        assert {:error, {:stdio_spawn_failed, :enoent} = reason} =
+                 Client.start_link(command: missing, env: env)
+
+        refute inspect(reason) =~ sentinel
       end)
 
     refute log =~ sentinel

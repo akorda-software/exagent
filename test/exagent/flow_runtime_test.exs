@@ -110,12 +110,12 @@ defmodule ExAgent.FlowRuntimeTest do
     refute_received {:selected, _}
 
     assert {:ok, result} = Flow.run(d, "root", continuation: c.config)
-    assert result.status == :completed
+    assert result.status == :succeeded
 
     assert result.output == [
              %{
                "id" => "B",
-               "status" => "completed",
+               "status" => "succeeded",
                "output" => "B",
                "output_omitted" => nil,
                "error" => nil
@@ -159,7 +159,7 @@ defmodule ExAgent.FlowRuntimeTest do
     [row] =
       ExAgent.Eval.run(resume, cases, evaluators: checks, run_opts: [continuation: c.config]).results
 
-    assert row.run_status == :completed and row.passed
+    assert row.run_status == :succeeded and row.passed
     assert row.output == result.output and row.requests == result.request_count
     assert {:ok, ^record} = Store.load_record(c.store, :agent, "flow")
   end
@@ -197,7 +197,7 @@ defmodule ExAgent.FlowRuntimeTest do
     assert {:ok, result} = Flow.run(d, "root", continuation: c.config)
     {:messages, queued} = Process.info(self(), :messages)
     assert Enum.filter(queued, &(&1 in unrelated)) == unrelated
-    assert result.status == :completed and Enum.map(result.output, & &1["id"]) == ~w(A B C)
+    assert result.status == :succeeded and Enum.map(result.output, & &1["id"]) == ~w(A B C)
     assert result.request_count == 6 and result.tool_calls == 3
     assert Enum.map(result.steps, & &1.input) == ["root", "root", "root"]
     for id <- ~w(A B C), do: assert_receive({:effect, ^id, _})
@@ -274,7 +274,7 @@ defmodule ExAgent.FlowRuntimeTest do
       assert :ok = Record.validate(record, {c.store.namespace, :agent, "flow"})
 
       if c.delta == 0 do
-        assert {:ok, %{output: result, status: :completed}} = outcome
+        assert {:ok, %{output: result, status: :succeeded}} = outcome
         assert byte_size(Jason.encode!(result)) == 4096
       else
         assert {:error, %ExAgent.RunError{partial: partial, reason: reason}} = outcome
@@ -384,7 +384,7 @@ defmodule ExAgent.FlowRuntimeTest do
              Flow.run(d, "root", continuation: c.config)
 
     assert result.request_count == 2 and result.tool_calls == 1
-    assert Enum.map(result.branches, & &1["status"]) == ~w(completed failed not_started)
+    assert Enum.map(result.branches, & &1["status"]) == ~w(succeeded failed not_started)
     assert result.error_phase == nil
     assert_receive {:effect, "effect", _}
     refute_receive :forbidden
@@ -498,9 +498,9 @@ defmodule ExAgent.FlowRuntimeTest do
     assert {:ok, completed} =
              Flow.resume(flow, reference, continuation: c.config, delegate_definitions: catalog)
 
-    assert completed.status == :completed
+    assert completed.status == :succeeded
     assert Enum.map(completed.output, & &1["id"]) == ~w(A B C)
-    assert Enum.map(completed.output, & &1["status"]) == ~w(failed completed completed)
+    assert Enum.map(completed.output, & &1["status"]) == ~w(failed succeeded succeeded)
     assert completed.request_count == 6 and completed.tool_calls == 3
     assert_receive {:effect, "ask", _}
     refute_receive {:blocked_effect, _}
@@ -536,8 +536,8 @@ defmodule ExAgent.FlowRuntimeTest do
       )
 
     assert {:ok, result} = Flow.run(d, "root", continuation: c.config)
-    assert result.status == :completed
-    assert Enum.map(result.output, & &1["status"]) == ~w(failed completed)
+    assert result.status == :succeeded
+    assert Enum.map(result.output, & &1["status"]) == ~w(failed succeeded)
     assert result.request_count == 2 and result.tool_calls == 1
     assert_receive :retry_effect
     refute_receive :retry_effect
@@ -568,7 +568,7 @@ defmodule ExAgent.FlowRuntimeTest do
       assert b["output"] == "B"
 
       if c.delta == 0 do
-        assert a["status"] == "completed" and byte_size(Jason.encode!(a["output"])) == 4096
+        assert a["status"] == "succeeded" and byte_size(Jason.encode!(a["output"])) == 4096
       else
         assert a["status"] == "failed" and a["output"] == nil
         assert a["output_omitted"] == ExAgent.Retention.marker(:output, 4097, 4096)

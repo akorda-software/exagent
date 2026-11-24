@@ -259,8 +259,8 @@ defmodule ExAgent.MixProject do
         ],
         Exceptions: [
           ExAgent.RunError,
+          ExAgent.RunPaused,
           ExAgent.RequestError,
-          ExAgent.UnexpectedModelBehavior,
           ExAgent.ModelRetry
         ]
       ]

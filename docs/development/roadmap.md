@@ -24,23 +24,22 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 - **Conocido:** `isolated_http_transport_test.exs:130,151` agota su plazo con
   la carga de la máquina por encima de ~40; pasa aislado. No se ha tocado el
   guard.
-- **Fase actual:** N1, K0, N2 y K9 cerradas; K1 casi cerrada. Siguiente: K2 (con
-  el resto de K1) y K3 en paralelo.
-- **Última verificación (2026-11-23, árbol sin commit tras unir K1 y K9):**
-  `bin/check --partitions 9` en `.exagent-local/checks/20261123T220637Z-3987602`:
-  2.256 de 2.258 pruebas, con 36 exclusiones; pasan compilación, documentación y
-  paquete. Los dos fallos tenían una causa (se había quitado el guard de
-  `:delivery_unconfirmed` sin identificador). Se restauró, y `jobs_test` y
-  `continuation_runtime_test` pasan de nuevo.
+- **Fase actual:** N1, K0, N2, K1, K2, K3 y K9 cerradas (árbol sin commit).
+  Siguiente ola: K4 con K7, después K5 con K6, y K8.
+- **Última verificación (2026-11-23, árbol sin commit con K1, K2, K3 y K9 unidas
+  y las correcciones de la revisión de K3):** `bin/check --partitions 9` en
+  `.exagent-local/checks/20261123T233019Z-524128`: 2.280 pruebas, 36 exclusiones y
+  0 fallos. Pasan compilación, sondas, documentación, enlaces, paquete y
+  aislamiento.
 
 | Unidad | Estado |
 |---|---|
 | N1 Documentación normalizada | hecho |
 | K0 Retirada de legado | hecho |
 | N2 Higiene del código | hecho |
-| K1 Frontera de configuración | en curso (falta sacar las opciones internas de `run/3`) |
-| K2 Vocabulario de resultados y errores | en curso (hecho: llamadas sin acuse, Session y Jobs) |
-| K3 Contrato de tools y validación | pendiente |
+| K1 Frontera de configuración | hecho (callbacks de streaming en `deps`: K5) |
+| K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: K6; perfil MCP stdio: G3) |
+| K3 Contrato de tools y validación | hecho (C4, aprobación antes del despacho, pasa a 3.1) |
 | K4 Capability v2 | pendiente |
 | K5 Event v2, stream tipado y telemetría | pendiente |
 | K6 Aprobación e interrupciones v2 | pendiente |
@@ -102,8 +101,8 @@ N1 → K0 → N2 → K1 → K2 → K3 → K4 → K5 → K6 ─┐
   - mover `ToolEvidence.reservation_*` a `test/support`, ya que solo lo usan
     los tests;
   - posibles fallos latentes: `prepare_flow_restore` no comprueba que
-    encuentre el paso, `prepare_composition_tree` solo acepta el frame 10 y
-    `run_child` devuelve un error sin `RunError`. Se tratan en K2/K8.
+    encuentre el paso y `prepare_composition_tree` solo acepta el frame 10. Se
+    tratan en K8. El error de `run_child` sin `RunError` se cerró en K2.
 
 ## Fase K — Ventana de contratos 3.0
 
@@ -147,7 +146,7 @@ vigente pasa a `design.md` y la propuesta se archiva.
 - **Supuesto:** ningún consumidor guardó registros con builds candidatas
   anteriores a 2.0.0, que nunca se publicaron.
 
-### K1. Frontera de configuración — en curso
+### K1. Frontera de configuración — hecho
 
 **Hecho (2026-11-23):** `ExAgent.Options` es la frontera única de
 constructores y llamadas. `Run.Config` valida la definición en `new/1` y las
@@ -159,8 +158,13 @@ run y el `:protocol_version` stdio. El catálogo de `RunError` está en
 `guides/models-and-limits.md` y la migración en `guides/migration.md`.
 Evidencia: `configuration_boundary_test.exs`, y los tests de Server y de
 continuación, con el check de la sección Estado.
-**Falta:** sacar las opciones internas de `run/3` (va con K2). Los callbacks
-de streaming en `deps` pasan a K5.
+**Cerrado con K2 (2026-11-23):** `run/3`, `run_stream/3`, `resume/3`,
+`resume_stream/3` y `run_child/4` rechazan `parent_context`,
+`observability_operation`, `prepend_instructions`, `run_id` y `on_event` con
+`ArgumentError`; Server, `run_child/4` y `RunStream` usan las entradas internas
+`*_internal` (`@doc false`). `run_child/4` valida las opciones del llamante y,
+en un run durable, rechaza con `RunError` en lugar de descartar (A1). Los
+callbacks de streaming en `deps` pasan a K5.
 
 
 - Un solo helper de opciones: lista keyword y `ArgumentError` que nombra la
@@ -187,11 +191,34 @@ de streaming en `deps` pasan a K5.
 - **Cierre:** un test por superficie prueba que una clave o un valor inválidos
   fallan sin IO. La guía documenta el catálogo de razones de `RunError`.
 
-### K2. Vocabulario de resultados y errores — en curso
+### K2. Vocabulario de resultados y errores — hecho
+
+Propuesta y decisiones: [specs/K2-vocabulary.md](specs/K2-vocabulary.md).
 
 **Hecho con K9:** las llamadas sin respuesta usan un solo vocabulario
 (`ServerCall`), los errores de Session son coherentes, y las lecturas de Jobs
 devuelven `:unavailable`.
+
+**Hecho (2026-11-23):** cualquier modelo que termina con `:length`,
+`:content_filter`, `:unknown`, `:incomplete` o `:error` da
+`{:incomplete_response, finish}`, con la respuesta solo en `pending_response`,
+antes de los hooks after-model y de las tools. La capa Model devuelve siempre
+`%RequestError{}` (`provider: nil` si ExAgent envolvió la razón, `:fallback` en
+los fallos propios de Fallback) y los mismatch son
+`{:continuation_mismatch, :target | :routing | :mode}`; Fallback salta los tres.
+Composition, Flow, sus pasos y ramas, y Eval usan `:succeeded`.
+`Server.abort/1` da `:cancelled`. `RunError` es excepción, `run!/3` la levanta y
+una pausa levanta `ExAgent.RunPaused`; se retira `UnexpectedModelBehavior` y se
+aplanan los reintentos agotados. MCP comparte `{:jsonrpc_error, code}`,
+`:invalid_jsonrpc`, `:invalid_tool_result` y `ArgumentError` para valores de
+opción en stdio y HTTP. Sin formatos persistidos nuevos: los registros 2.x
+siguen reanudando (`published_continuation_restore_test.exs`). Evidencia:
+`result_vocabulary_test.exs`, los tests de MCP, Fallback, retención y
+ReqLLM actualizados, y el check de la sección Estado.
+**Pendiente:** errores administrativos de `Continuation` (K6). El perfil de
+protocolo stdio sigue en `2024-11-05` y su `initialize` no se valida como el de
+HTTP hasta tener evidencia con servidores reales (G3). La preflight
+`validate_resume/4` conserva sus razones propias porque no es una petición.
 
 
 - **Terminal incompleto único:** `{:incomplete_response, finish}`, con la
@@ -214,9 +241,52 @@ devuelven `:unavailable`.
 - **Cierre:** tipos y guías actualizados. Un consumidor genérico (Eval, una UI)
   necesita un solo `case` por concepto.
 
-### K3. Contrato de tools y validación — pendiente
+### K3. Contrato de tools y validación — hecho (2026-11-23)
 
-Propuesta: [specs/K3-tools.md](specs/K3-tools.md).
+Propuesta: [specs/K3-tools.md](specs/K3-tools.md), con las decisiones P1–P5 del
+coordinador.
+
+**Hecho (cortes C1–C3):**
+- `Tool.result()` cerrado y normalizado en `Tool.Result`, compartido con Jobs.
+  Una forma fuera de contrato da `:unknown` con
+  `{:invalid_tool_result, n, :unsupported_return}`. Se retira el `%ModelRetry{}`
+  devuelto, también en los validadores de salida (P3).
+- Estado `:tool_error` (P2): lo ve el modelo, no gasta `max_retries`, reinicia la
+  cuenta y es un efecto confirmado en record 1/2 y Frame10/11, sin formato nuevo.
+  Lo usan MCP `isError`, Memory, Skills, Advisor (cuenta en `max_uses`) y Jobs.
+- `:failed` y `:unknown` llevan un aviso fijo y la causa solo en `RunError`
+  (P1), también en la delegación y en el timeout de lote.
+- ReqLLM valida solo el sobre (R1.2 intacto); el schema lógico y la tool
+  desconocida vuelven al reintento en el core (P4). Presupuesto de la tool
+  desconocida: el de `Tool` (1), 0 en frame 10/11 porque su huella lo fija.
+- JSV antes del changeset en `final_result` para `:tool` y `:native`;
+  `{:invalid_tool_schema, name, errs}`.
+
+**Pendiente:** C4 (aprobación síncrona resuelta antes de lanzar la tarea, con
+`{:tool_admission_timeout, n}`) pasa a 3.1 como corrección; hoy una espera larga
+da `:unknown`. La aceptación de `is_error` en proveedores reales queda para G3.
+
+**Evidencia:** `tool_result_contract_test.exs` (tool_error sin gastar
+reintentos, tabla fuera de contrato, causa fuera del historial y del turno
+siguiente), `req_llm_envelope_test.exs` y `req_llm_loss_boundary_test.exs`
+(reintento lógico y tool desconocida con fixture; el sobre roto sigue fatal),
+`structured_output_test.exs` (JSV antes del changeset con Test y un modelo
+propio), reanudación con `tool_error` en `continuation_runtime_test.exs`, MCP
+`isError` en `client_test.exs` y `continuation_binding_test.exs`, y
+`published_continuation_restore_test.exs` en verde. `bin/check --partitions 9` en verde (exit 0):
+2.267 tests, 36 excluidos, 0 fallos
+(`.exagent-local/checks/20261123T230053Z-230078`).
+
+**Revisión independiente (única, 2026-11-23):** sin bloqueantes ni hallazgos
+importantes, y cinco menores. Se corrigieron cuatro sin una segunda revisión:
+- `{:tool_error, no_texto, %Usage{}}` conserva el uso (`Tool.Result`).
+- Jobs no pasa al modelo mapas ni listas de una razón (`:details_withheld`).
+- El changelog y el diseño describen bien qué hacía 2.x.
+- El ejemplo LangChain usa `:tool_error`.
+El quinto queda como límite conocido: en frames 10/11 el modelo recibe un aviso
+fijo en lugar de los errores de schema.
+
+**Diseño de partida:**
 
 - `Tool.result()` documentado y cerrado: las tuplas desconocidas pasan a ser un
   resultado inválido (A1, A2).

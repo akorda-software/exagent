@@ -233,11 +233,13 @@ agent = ExAgent.new(model: chat_model, tools: MyApp.Tools.tools())
 
 `deftool` receives the `ExAgent.RunContext` as its first arg (named `ctx` by convention);
 `tool_plain` takes only parameters. Each parameter is `name :: Type`, so the JSON
-Schema is derived for you. A tool may return `value`, `{:ok, value}` or
-`{:error, reason}`. Arguments are validated locally before invocation, and results
-must be JSON-portable. Use `ExAgent.ModelRetry` explicitly for a correctable
-rejection before an uncertain effect; execution exceptions/timeouts are not
-automatic permission to replay it. Valid tool schemas are prepared on the reusable
+Schema is derived for you. A tool may return `value`, `{:ok, value}`,
+`{:tool_error, message}` for an outcome the model should see and act on,
+`{:retry, message}` (or `raise ExAgent.ModelRetry`) for a correctable rejection
+before any effect, or `{:error, reason}` for a failure that ends the run with
+its reason kept out of the history. Any other shape fails the run. Arguments are
+validated locally before invocation, and results must be JSON-portable.
+Execution exceptions/timeouts are not automatic permission to replay a call. Valid tool schemas are prepared on the reusable
 agent definition and checked again if their schema changes.
 
 ### Structured output

@@ -42,8 +42,9 @@ Operational failures return `{:error, %ExAgent.RunError{reason: cause, partial: 
 Construction errors can raise.
 `result` is a map: `:output`, `:messages`, `:new_messages`, `:usage`
 (`%{input_tokens:, output_tokens:}`), `:run_step`, `:model`.
-`run!/3` returns the output on success and raises on failure or pause.
-Use `run/3` to handle a persisted approval.
+`run!/3` returns the output on success, raises the `ExAgent.RunError` on
+failure and `ExAgent.RunPaused` on a pause. Use `run/3` to handle a persisted
+approval.
 
 ### 2. Choose a model
 

@@ -254,8 +254,10 @@ defmodule ExAgent.ToolExecutionControlsTest do
 
     assert elapsed < 1_000
 
-    assert [{"trap1", :unknown, ":timeout"}, {"patient2", :succeeded, "patient-2"}] =
-             returns(messages)
+    assert [
+             {"trap1", :unknown, "The tool did not return a confirmed result."},
+             {"patient2", :succeeded, "patient-2"}
+           ] = returns(messages)
   end
 
   test "default tools keep one concurrent batch" do

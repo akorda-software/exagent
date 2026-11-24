@@ -157,7 +157,7 @@ defmodule ExAgent.Frame10SuccessTerminalTest do
       lease_ms: 60_000
     }
 
-    assert {:ok, %{status: :completed, output: "B confirmed"}} =
+    assert {:ok, %{status: :succeeded, output: "B confirmed"}} =
              ExAgent.Coordination.Composition.resume(definition, reference, continuation: config)
 
     assert {:ok, ^r} = Store.load_record(store, :agent, "conversation")

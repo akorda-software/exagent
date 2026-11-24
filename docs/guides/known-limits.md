@@ -7,7 +7,7 @@ configuration, results and failure handling.
 | Boundary | What to account for |
 |---|---|
 | Provider capabilities | A catalogue model ID does not certify Chat tools, streaming or native JSON output. Declare the actual compatible profile and verify your endpoint. |
-| Tool arguments | Function calls require the mandatory `arguments` envelope. Invalid/truncated calls reject before effects; there is no JSON repair. |
+| Tool arguments | Function calls require the mandatory `arguments` envelope. A malformed or truncated envelope rejects the request before effects; there is no JSON repair. Arguments that fail the tool schema inside a valid envelope go back to the model as a correctable retry. |
 | Retries and fallback | A retried request counts as one admitted request. Transport failures and timeouts are only retried on request, because the provider may have billed them. A portable history drops another model's reasoning and provider metadata. |
 | Native output | The provider receives a non-strict schema. Local schema/Ecto validation decides success. Stock responses may omit a refusal that accompanies valid JSON. |
 | Usage and cost | Tokens retain normalized/reported quality and cost is estimated. Unknown is not zero. A retrospective threshold cannot bound an invoice for work already in flight. |

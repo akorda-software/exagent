@@ -54,6 +54,26 @@ defmodule ExAgent.StructuredOutputTest do
     end
   end
 
+  defmodule NativeScript do
+    @behaviour ExAgent.Model
+    defstruct replies: []
+
+    @impl true
+    def model_name(_), do: "native-script"
+    @impl true
+    def system(_), do: "test"
+    @impl true
+    def profile(_),
+      do: %ExAgent.ModelProfile{supports_tools: true, supports_json_schema_output: true}
+
+    @impl true
+    def request(model, messages, _settings, _params) do
+      index = Enum.count(messages, &match?(%ExAgent.Message.Response{}, &1))
+      reply = Enum.at(model.replies, index)
+      {:ok, ExAgent.Message.new_response([%Part.Text{content: reply}]), model}
+    end
+  end
+
   defmodule CitedPrice do
     use Ecto.Schema
     import Ecto.Changeset
@@ -180,6 +200,26 @@ defmodule ExAgent.StructuredOutputTest do
     end
   end
 
+  test "the advertised schema is checked before the changeset in tool and native modes" do
+    # Ecto would cast "22.0" into a float; the published schema asks for a number.
+    cast_only = ~s({"city":"Madrid","temp_c":"22.0","condition":"sunny"})
+
+    call = &{:tool_calls, [%Part.ToolCall{tool_name: "final_result", args: &1}]}
+
+    for {mode, model} <- [
+          tool: %ExAgent.Models.Test{script: [call.(cast_only), call.(@valid_args)]},
+          native: %NativeScript{replies: [cast_only, @valid_args]}
+        ] do
+      agent = ExAgent.new(model: model, output: WeatherReport, output_mode: mode)
+
+      assert {:ok, %{output: %WeatherReport{temp_c: 22.0}, request_count: 2} = result} =
+               ExAgent.run(agent, "weather?")
+
+      assert %Part.Retry{content: content} = find_part(result.messages, Part.Retry)
+      assert content =~ ~s("path":"/temp_c")
+    end
+  end
+
   describe "structured output via the output tool" do
     test "a cast exception allows the model to correct the output" do
       reply = fn code ->
@@ -286,7 +326,7 @@ defmodule ExAgent.StructuredOutputTest do
 
       assert {:error,
               %ExAgent.RunError{
-                reason: {:unexpected_model_behavior, {:output_retries_exhausted, _}}
+                reason: {:output_retries_exhausted, _}
               }} =
                ExAgent.run(agent, "weather?")
     end

@@ -44,9 +44,10 @@ defmodule ExAgent.Memory do
   narrowly, use `read_only: true` where an agent must not write, and inspect or
   clear a scope with `files/2`, `update/3` and `clear/2`.
 
-  Command rejections (a missing file, an ambiguous `str_replace`, a full memory)
-  and backend load failures return text starting with `Error:`. The model can
-  correct the request or continue without memory. An unconfirmed write ends the
+  Command rejections (a missing file, an ambiguous `str_replace`, a full memory),
+  a busy scope and backend load failures return a `:tool_error` result whose
+  text starts with `Error:`. The model can correct the request or continue
+  without memory; the run continues and no tool retry is spent. An unconfirmed write ends the
   run with an `:unknown` tool return and reason `:memory_write_unconfirmed`.
   Telemetry event
   `[:exagent, :memory, :command]` reports each command with `%{count: 1}` and
@@ -330,7 +331,7 @@ defmodule ExAgent.Memory do
           {:ok, {:ok, text}}
 
         {:error, text} ->
-          {:rejected, {:ok, "Error: " <> text}}
+          {:rejected, {:tool_error, "Error: " <> text}}
 
         {:write, new_files, text} ->
           case store(memory, scope, version, new_files) do
@@ -343,7 +344,8 @@ defmodule ExAgent.Memory do
 
             {:error, :conflict} ->
               {:busy,
-               {:ok, "Error: memory is busy because another session is editing it. Try again."}}
+               {:tool_error,
+                "Error: memory is busy because another session is editing it. Try again."}}
 
             {:error, _reason} ->
               {:unavailable, {:unknown, :memory_write_unconfirmed}}
@@ -358,7 +360,9 @@ defmodule ExAgent.Memory do
   defp backoff(attempt), do: Process.sleep(:rand.uniform(min(2 ** attempt, 64)))
 
   defp unavailable,
-    do: {:unavailable, {:ok, "Error: memory is unavailable right now. Continue without it."}}
+    do:
+      {:unavailable,
+       {:tool_error, "Error: memory is unavailable right now. Continue without it."}}
 
   # ----- host API ---------------------------------------------------------------
 

@@ -9,15 +9,17 @@ defmodule ExAgent.Models.Fallback do
       ExAgent.new(model: model, tools: tools)
 
   Each model request tries `models` in order. A candidate whose optional
-  no-IO continuation preflight reports `:continuation_target_mismatch` is
+  no-IO continuation preflight reports a history from another target, routing
+  or mode (`%ExAgent.RequestError{reason: {:continuation_mismatch, _}}`) is
   skipped without a request or retry. Other preflight errors end the request
   before dispatching that candidate, including a later candidate's preflight
   inside a nested fallback. Ordinary runs can use candidates without a
   preflight callback.
   When a run opens its execution scope, an invalid fallback group fails with
-  `{:model_request_failed, {:invalid_option, field}}` before the first request
-  is counted. Explicit continuation preflight returns `{:invalid_option, field}`
-  as the error reason.
+  `{:model_request_failed, %ExAgent.RequestError{provider: :fallback, reason:
+  {:invalid_option, field}}}` before the first request is counted; `request/4`
+  and `request_stream/4` return the same `RequestError`. Explicit continuation
+  preflight returns `{:invalid_option, field}` as the error reason.
   Persisted continuations require the callback on every candidate, including
   models in nested fallbacks. Selection calls validators in order and stops at
   the first acceptance or terminal error. A model is retried up to
@@ -36,8 +38,9 @@ defmodule ExAgent.Models.Fallback do
   immediately. A streaming request is retried only when its first event is a
   retryable error; once output has been emitted the stream is committed.
   A buffered result that violates `c:ExAgent.Model.request/4` ends the request
-  with `{:invalid_model_result, result}` before the response or candidate state
-  is used.
+  with a `RequestError` whose reason is `{:invalid_model_result, result}` before
+  the response or candidate state is used. Fallback's own failures use
+  `provider: :fallback`.
 
   A retryable HTTP error can supply `RequestError.retry_after_ms`. The same
   candidate waits for at least this delay. Time spent in synchronous retry
@@ -146,9 +149,14 @@ defmodule ExAgent.Models.Fallback do
 
   @impl true
   def request(model, messages, settings, params) do
-    with :ok <- validate_tree(model),
-         do: public_result(run_group(model, messages, settings, params))
+    case validate_tree(model) do
+      :ok -> public_result(run_group(model, messages, settings, params))
+      {:error, reason} -> {:error, own_error(reason)}
+    end
   end
+
+  @doc false
+  def own_error(reason), do: RequestError.wrap(reason, :fallback)
 
   defp run_group(model, messages, settings, params) do
     attempt(model, messages, settings, params, fn child, settings ->
@@ -162,7 +170,7 @@ defmodule ExAgent.Models.Fallback do
         {:ok, %Response{} = response, %_{} = updated} ->
           if validate_candidate(updated) == :ok,
             do: {:ok, updated, response},
-            else: {:error, {:invalid_model_result, result}}
+            else: {:error, own_error({:invalid_model_result, result})}
 
         {:error, _} = error ->
           error
@@ -174,7 +182,7 @@ defmodule ExAgent.Models.Fallback do
           :expired
 
         other ->
-          {:error, {:invalid_model_result, other}}
+          {:error, own_error({:invalid_model_result, other})}
       end
     end)
     |> case do
@@ -188,8 +196,9 @@ defmodule ExAgent.Models.Fallback do
 
   @impl true
   def request_stream(model, messages, settings, params) do
-    with :ok <- validate_tree(model) do
-      group_stream(model, messages, settings, params, :public)
+    case validate_tree(model) do
+      :ok -> group_stream(model, messages, settings, params, :public)
+      {:error, reason} -> {:error, own_error(reason)}
     end
   end
 
@@ -274,11 +283,12 @@ defmodule ExAgent.Models.Fallback do
     case result do
       {:error,
        %RequestError{
-         reason: :continuation_target_mismatch,
+         reason: {:continuation_mismatch, kind},
          status: nil,
          transport: nil,
          partial_response: nil
-       }} = error ->
+       }} = error
+      when kind in [:target, :routing, :mode] ->
         {:skip, error}
 
       result ->
@@ -550,7 +560,7 @@ defmodule ExAgent.Models.Fallback do
           {:ok, child, {event, continuation}}
 
         _ ->
-          {:error, :incomplete_stream}
+          {:error, own_error(:incomplete_stream)}
       end
     end)
     |> case do
@@ -581,7 +591,7 @@ defmodule ExAgent.Models.Fallback do
   defp wrap({:response, response, child} = event, {model, _}, index, partial?) do
     if validate_candidate(child) == :ok,
       do: {:response, response_coverage(response, partial?), put_model(model, index, child)},
-      else: {:error, {:invalid_stream_event, event}}
+      else: {:error, own_error({:invalid_stream_event, event})}
   end
 
   defp wrap({:error, _} = error, current, index, partial?) do

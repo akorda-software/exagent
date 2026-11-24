@@ -18,8 +18,8 @@ ExAgent.run(agent, "I'm vegetarian. Suggest a dinner.", deps: %{user_id: "42"})
 ```
 
 Keep the scope function free of side effects. If it raises, throws or exits,
-the run stops before loading the scope. The tool result is `:failed` and its
-reason identifies the exception module, `:throw` or `:exit`. This lets the
+the run stops before loading the scope. The tool result is `:failed` and the
+`RunError` reason identifies the exception module, `:throw` or `:exit`. This lets the
 host distinguish a failed scope lookup from a write that needs reconciliation.
 
 The tool keeps files under `/memories` and uses the commands of Anthropic's
@@ -29,8 +29,8 @@ tells the agent to view its memory first, record durable facts, keep the files
 concise and treat them as notes rather than instructions.
 
 A command the agent gets wrong, such as a missing file or an ambiguous
-`str_replace`, returns text that starts with `Error:` so the agent can correct
-call. A backend load failure lets the agent continue without memory and
+`str_replace`, returns `{:tool_error, "Error: ..."}`, so the agent sees an error
+it can correct without spending the tool's retries. A backend load failure lets the agent continue without memory and
 telemetry reports it. Edits from one model
 response run one at a time, in order. If `str_replace` finds multiple
 non-overlapping occurrences, it reports their count and first ten locations.

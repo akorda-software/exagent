@@ -261,14 +261,13 @@ defmodule ExAgent.Run.Loop do
     text = Response.text(response)
 
     cond do
-      response.finish_reason == :length ->
-        Run.fail(state, {:max_tokens_exceeded, response.model_name})
-
-      response.finish_reason == :content_filter ->
-        Run.fail(state, {:content_filter, response.model_name})
-
-      response.finish_reason in [:unknown, :incomplete, :error] ->
-        Run.fail(state, {:incomplete_model_response, response.finish_reason})
+      # A new run ends an incomplete terminal before history (ModelRequest);
+      # this guard covers one restored from a persisted journal.
+      ExAgent.Run.ModelRequest.incomplete_finish?(response.finish_reason) ->
+        Run.fail(
+          %{state | pending_response: response},
+          {:incomplete_response, response.finish_reason}
+        )
 
       tool_calls != [] ->
         ToolBatch.handle_tool_calls(tool_calls, state)

@@ -238,11 +238,11 @@ defmodule ExAgent.Scenarios.PermissionsMcpTest do
     end
   end
 
-  describe "an MCP execution error preserves its outcome without replay" do
-    test "a tool that returns {:error, _} fails without repeating the remote call" do
+  describe "an MCP isError result is a tool error the model sees" do
+    test "the run continues, the model receives the text and nothing is replayed" do
       parent = self()
       ref = make_ref()
-      # A server whose tool always errors.
+
       mock =
         start_mock_server(ref, [{"flaky", "flaky", %{type: "object", properties: %{}}}], fn _,
                                                                                             _ ->
@@ -257,31 +257,39 @@ defmodule ExAgent.Scenarios.PermissionsMcpTest do
 
       {:ok, [flaky]} = Client.tools(client)
 
+      # max_retries: 0 proves a tool error consumes no retry budget.
+      flaky = %{flaky | max_retries: 0}
+
       model = %Test{
         script: [
-          {:tool_calls, [%Part.ToolCall{tool_name: "flaky", args: %{}}]},
-          {:tool_calls, [%Part.ToolCall{tool_name: "flaky", args: %{}}]},
-          {:tool_calls, [%Part.ToolCall{tool_name: "flaky", args: %{}}]}
+          {:tool_calls, [%Part.ToolCall{tool_name: "flaky", tool_call_id: "a", args: %{}}]},
+          {:tool_calls, [%Part.ToolCall{tool_name: "flaky", tool_call_id: "b", args: %{}}]},
+          fn messages, _params ->
+            send(parent, {:seen, messages})
+            "recovered"
+          end
         ]
       }
 
       agent = ExAgent.new(model: model, tools: [flaky])
+      assert {:ok, %{output: "recovered", request_count: 3}} = ExAgent.run(agent, "go")
 
-      # Remote execution failure is not an explicit ModelRetry authorization.
-      assert {:error,
-              %ExAgent.RunError{
-                reason: {:tool_execution_failed, "flaky", "boom"},
-                partial: partial
-              }} =
-               ExAgent.run(agent, "go")
+      assert_receive {:seen, messages}
 
-      assert partial.request_count == 1
-      assert find_return(partial.messages, "flaky") == "boom"
+      assert [
+               %Part.ToolReturn{tool_call_id: "a", status: :tool_error, content: "boom"},
+               %Part.ToolReturn{tool_call_id: "b", status: :tool_error, content: "boom"}
+             ] =
+               for(
+                 %ExAgent.Message.Request{parts: parts} <- messages,
+                 %Part.ToolReturn{} = p <- parts,
+                 do: p
+               )
+
+      assert_received :flaky_called
       assert_received :flaky_called
       refute_received :flaky_called
-      assert_receive {:remote_call, ^ref, "flaky", %{}}
-      refute_receive {:remote_call, ^ref, _, _}, 0
-
+      assert find_return(messages, "flaky") == "boom"
       Client.close(client)
     end
   end

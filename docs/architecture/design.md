@@ -171,13 +171,15 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   (salida, validadores y reintentos), `Run.Result` (mapa resultado, progreso y contabilidad del scope),
   `Run.Restore` (reanudación de un agente y su árbol) y `Run.Composition` (pasos y restauración de
   Composition/Flow).
-- `ExAgent.RunError` — fallo operacional `%{reason, partial}`; `ExAgent.RequestError`, `ExAgent.ModelRetry`, `ExAgent.UnexpectedModelBehavior` (exceptions.ex).
+- `ExAgent.RunError` — excepción del fallo operacional `%RunError{reason, partial}`; `ExAgent.RequestError`, `ExAgent.ModelRetry` y `ExAgent.RunPaused` (exceptions.ex).
 - `ExAgent.Message` (+ `Part.*`, `Usage`, `to_json/1`, `from_json/1`) — historia canónica y codec; `Message.Transcript` (interno) — transcripción acotada para revisores.
 - `ExAgent.UsageLimits` + `ExAgent.CostGuard` — umbrales puros y estimador de coste plano.
 - `ExAgent.ExecutionScope` — ledger/admisión del árbol (GenServer efímero, opaco).
 - `ExAgent.Permissions` — reglas glob allow/ask/deny, última coincidencia gana.
 - `ExAgent.ModelSettings` (settings.ex) — settings por petición; merge de no-nil.
-- Internos: `RunStream` (puente lazy), `RunEvent` (sink `:on_event`), `Options` (helper único de opciones), `CallTimeout`, `SnapshotData`.
+- Internos: `RunStream` (puente lazy), `RunEvent` (sink `:on_event`), `Options` (helper único de opciones), `CallTimeout`, `SnapshotData`;
+  `ExAgent.run_internal/3`, `resume_internal/3`, `run_stream_internal/3` y `resume_stream_internal/3` (`@doc false`) son la
+  entrada de Server, `run_child/4` y `RunStream`.
 
 **Contrato público.**
 - Frontera estática (`ExAgent.Options`): opciones solo como keyword list (un mapa o
@@ -210,12 +212,16 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   `usage_limits` es una clave desconocida y `:approve` con `:continuation` lanza
   (la continuación persiste el `:ask`). `resume/3` exige `:continuation`. El
   contenido del mapa `:continuation` lo valida su writer
-  (`:invalid_continuation_configuration`).
+  (`:invalid_continuation_configuration`). La fontanería interna (`:on_event`,
+  `:run_id`, `:prepend_instructions`, `:parent_context`, `:observability_operation`)
+  solo la acepta la entrada interna: en `run/3`, `run_stream/3`, `resume/3`,
+  `resume_stream/3` y `run_child/4` es una clave desconocida.
 - Retornos: `{:ok, %{status: :succeeded, output: …}}`; `{:ok, %{status: :paused,
   output: nil, continuation: ref}}` (pausa confirmada en Store, no éxito final);
   `{:error, %RunError{reason: r, partial: %{status: :failed | :cancelled}}}`.
   `:running` solo aparece en snapshots de `on_progress`. `run!/3` devuelve el
-  output o levanta `UnexpectedModelBehavior` (también para `:run_paused`).
+  output, levanta el mismo `%RunError{}` (es una excepción; su mensaje es la razón
+  proyectada) o, ante una pausa, `%ExAgent.RunPaused{result}` con la `continuation`.
 - Mapa resultado: `output, messages, new_messages` (sufijo real), `usage,
   usage_status (:complete|:partial), cost_cents, cost_status (:known|:unknown),
   request_count, tool_calls, run_step, model` (vivo; el host lo reinyecta en la
@@ -229,10 +235,12 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Razones principales: `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, v}`
   (`:request_limit|:total_tokens|:input_tokens|:output_tokens|:budget_cents|:tool_calls`),
   `:cost_unknown`, `{:accounting_unavailable, dim, :unreported|:missing}`,
-  `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled`,
-  `{:model_request_failed, %RequestError{} | term}`, `{:max_tokens_exceeded, m}`,
-  `{:content_filter, m}`, `{:incomplete_model_response, finish}`,
-  `{:unexpected_model_behavior, {:output_retries_exhausted | :tool_retries_exhausted, …}}`,
+  `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` (única
+  razón de cancelación: stream parado, `Server.abort/1`, `abort_run/2`),
+  `{:model_request_failed, %RequestError{}}` (siempre el struct, §6),
+  `{:incomplete_response, finish}` (`finish` ∈ `:length|:content_filter|:unknown|:incomplete|:error`,
+  de cualquier modelo; la respuesta en `pending_response`),
+  `{:output_retries_exhausted, e}`, `{:tool_retries_exhausted, name, e}`,
   `{:output_validation_failed, r}`, `{:tool_execution_failed, name, r}`,
   `{:tool_approval_failed, name, cause}`, `{:tool_hook_failed, name, r}`,
   `{:invalid_tool_result, name, r}`, `{:retention_limit_exceeded, %{boundary, bytes, limit}}`,
@@ -273,8 +281,10 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   automático — la app es dueña de la idempotencia.
 - Cada llamada de una respuesta completa recibe exactamente un `ToolReturn`
   (stubs `:not_executed`) — pareo call/result que exigen los proveedores.
-- Un terminal incompleto (`length`, `content_filter`, `unknown`) no ejecuta tools
-  ni entra en historia ejecutable; los hooks no pueden borrar esa señal ni el uso.
+- Un terminal incompleto (`length`, `content_filter`, `unknown`, `incomplete`, `error`)
+  termina el run con `{:incomplete_response, f}` antes de los hooks after-model: no
+  ejecuta tools ni entra en historia; el `finish_reason` efectivo es siempre el del
+  proveedor y el uso informado se cuenta. Tiene prioridad sobre `:deadline_exceeded`.
 - Autorización positiva: solo `:allow` o `:ask` aprobado (`:approve` exacto)
   ejecutan; políticas del árbol se intersectan (deny > ask > allow; cada ask exige
   su callback; sin callback → deny). Fallo del callback → `:not_executed`.
@@ -295,7 +305,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 
 **Decisiones vigentes.**
 - Un solo loop para sync, `stream_text`, `run_stream`, Server y delegados — evita divergencias de validación/límites.
-- Pausa = `{:ok, status: :paused}` en el mapa común, no struct ni excepción aparte — consumidores discriminan `status`.
+- Pausa = `{:ok, status: :paused}` en el mapa común, no struct ni excepción aparte — consumidores discriminan `status`; solo `run!/3`, que promete un output, levanta `RunPaused`.
 - Error con progreso (`RunError.partial`) en vez de pseudo-éxito — conserva historia, uso y modelo confirmados.
 - `{:error, r}` de una tool es fatal; corrección solo vía `ModelRetry`/validación — no reintentar efectos.
 - `max_steps` local por run (1 paso = 1 petición, incluidos reintentos de output); límites de uso abarcan el árbol.
@@ -320,7 +330,6 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - `{:ok, value, %Usage{}}` aporta uso fuera del ámbito (Advisor); se cuenta una vez, sin precio del modelo.
 - Cambiar `instructions` no afecta a conversaciones que continúan con `message_history`.
 - El core ramifica por `continuation_version in [10, 11]` (frames de Composition/Flow).
-- `:cancelled` solo surge al parar un stream; Server usa razón `:aborted` con el mismo status.
 
 ## 5. Herramientas, salida estructurada y revisores
 
@@ -349,37 +358,39 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - Campos internos: `delegation`, `execution_binding` y `prepared_validator`. No se serializan en `definition/1`.
   - `new/1` acepta solo claves del struct (frontera `ExAgent.Options`) y valida el nombre (nil o cadena no vacía) y los tres controles con `ArgumentError`. `ExAgent.new/1` vuelve a validar los controles y prepara los esquemas válidos; un esquema inválido se queda sin preparar y falla en la petición, porque los hooks pueden cambiar el conjunto ofrecido.
 - *Validación.*
-  - `prepare/1 :: {:ok, t} | {:error, {:invalid_tool_schema, errs}}`. Admite draft 2020-12 (por defecto) y draft-07, con referencias locales o embebidas. El validador se reutiliza solo para el esquema exacto del que se construyó.
+  - `prepare/1 :: {:ok, t} | {:error, {:invalid_tool_schema, name, errs}}`, que nombra la tool. Admite draft 2020-12 (por defecto) y draft-07, con referencias locales o embebidas. El validador se reutiliza solo para el esquema exacto del que se construyó.
   - `validate_args/2 :: {:ok, args_originales} | {:error, [%{path: pointer, keyword, message}]}`.
   - `validate_result/2`: acepta un binario UTF-8 o un término que Jason codifique con `maps: :strict` y claves únicas.
-- *Retorno del callback* (`exagent.ex:3629-3661`, `3543-3579`):
+- *Retorno del callback* (`t:Tool.result/0`, cerrado; normaliza `Tool.Result`, compartido con Jobs):
   - `v`, `{:ok, v}` y `{:ok, v, %Usage{}}` dan `:succeeded`, y el usage se suma al run.
-  - `{:retry, msg}`, `raise ModelRetry` y `%ModelRetry{}` (suelto o en `{:error, _}`) dan `:validation_error` y un reintento.
+  - `{:tool_error, msg}` y `{:tool_error, msg, %Usage{}}` dan `:tool_error`: el modelo ve `msg` como error (`is_error` en ReqLLM), el run sigue, no gasta `max_retries` y reinicia la cuenta. Es un efecto confirmado y no se re-ejecuta al reanudar.
+  - `{:retry, msg}` y `raise ModelRetry` dan `:validation_error` y un reintento.
   - `{:error, r}` da `:failed` y el run falla con `{:tool_execution_failed, name, r}`.
   - `{:unknown, r}`, los marcadores no confirmados, una excepción, un throw, un exit o un timeout dan `:unknown`, y el run falla.
-  - Un resultado no portable da `:unknown` con `{:invalid_tool_result, name, errs}`.
-  - Estados posibles: `:succeeded | :validation_error | :denied | :failed | :unknown | :not_executed`.
+  - Fuera de contrato (otra tupla, `:error` suelto, `%ModelRetry{}` devuelto suelto o en `{:error, _}`, `msg` no UTF-8 o no binario) da `:unknown` con `{:invalid_tool_result, name, :unsupported_return}`; un resultado no portable, con `{:invalid_tool_result, name, errs}`.
+  - En `:failed` y `:unknown` el historial lleva un aviso fijo ("The tool failed." o "The tool did not return a confirmed result."); la causa solo vive en `RunError`. También en la delegación y en el timeout de lote.
+  - Estados posibles: `:succeeded | :tool_error | :validation_error | :denied | :failed | :unknown | :not_executed`.
 - *Argumentos inválidos o tool desconocida.*
-  - Dan `:validation_error` y un reintento; la tool desconocida lleva el motivo `{:unknown_tool, name}`.
-  - `max_retries` cuenta los reintentos consecutivos de cada nombre, y un éxito reinicia la cuenta. Al agotarse: `{:unexpected_model_behavior, {:tool_retries_exhausted, name, err}}`.
-  - Este camino solo se recorre con Models custom o Test (ver Discrepancias).
-- *Errores del conjunto ofrecido en cada petición* (tras los hooks), `RunError` antes del IO del modelo: `{:invalid_tool_schema, errs}`, `{:duplicate_tool_name, n}`, `{:invalid_tool_callable, n}`, `{:invalid_tool_control, n, field}`, `:invalid_tool_definition`, `{:invalid_output_schema, errs}`, `:invalid_output_configuration` y `{:unsupported, :native_output | :tools}`.
+  - Dan `:validation_error` y un reintento con los errores JSV; la tool desconocida lleva el motivo `{:unknown_tool, name}`. Igual con Test, Models propios y ReqLLM: el adapter solo valida el sobre y el core valida el schema lógico tras `before_tool_execute`.
+  - `max_retries` cuenta los reintentos consecutivos de cada nombre, y un éxito o un `:tool_error` reinicia la cuenta. Al agotarse: `{:unexpected_model_behavior, {:tool_retries_exhausted, name, err}}`.
+  - Una tool desconocida usa el presupuesto por defecto de `Tool` (1); en composiciones durables (frame 10/11) es 0, porque su huella persistida lo fija así.
+- *Errores del conjunto ofrecido en cada petición* (tras los hooks), `RunError` antes del IO del modelo: `{:invalid_tool_schema, name, errs}`, `{:duplicate_tool_name, n}`, `{:invalid_tool_callable, n}`, `{:invalid_tool_control, n, field}`, `:invalid_tool_definition`, `{:invalid_output_schema, errs}`, `:invalid_output_configuration` y `{:unsupported, :native_output | :tools}`.
 - *Salida* (`ExAgent.new/1`).
   - Opciones: `output: :text | ModuloEcto` (sin alias), `output_mode: :tool | :native`, `output_retries` (por defecto 1) y `output_validators: [fn output, ctx]`. `:text` con `:native` o un `output` que no es módulo Ecto cargado → `ArgumentError` en `new/1`.
   - `:text`: si la respuesta llega vacía, reintenta con "Please respond.".
-  - Ecto + `:tool`: crea la tool sintética `final_result`, cuyos argumentos valida `OutputSchema.validate/2`. Un fallo produce un `Part.Retry` con `tool_call_id`. Gana la primera llamada de salida; las demás y sus hermanas reciben un stub `:not_executed`.
+  - Ecto + `:tool`: crea la tool sintética `final_result`, cuyos argumentos valida JSV contra el esquema anunciado y después `OutputSchema.validate/2`. Un fallo produce un `Part.Retry` con `tool_call_id`. Gana la primera llamada de salida; las demás y sus hermanas reciben un stub `:not_executed`.
   - Ecto + `:native`: el esquema viaja en `params.output_object`. El texto debe ser un objeto JSON estricto, con claves únicas y sin fences ni reparación. Se valida con JSV contra el esquema anunciado y después con el changeset. Exige `supports_json_schema_output: true`; en ReqLLM, `output_profile: :chat_json_schema_v1`.
   - Los validadores del host corren después del esquema y del changeset:
     - `:ok` acepta y `{:ok, nuevo}` reemplaza la salida.
-    - `{:retry, msg}` y `ModelRetry` piden otro intento.
-    - `{:error, r}` falla con `{:output_validation_failed, r}`. Una excepción da `{:validator_raised, _}` y cualquier otro valor `{:invalid_validator_result, _}`.
+    - `{:retry, msg}` y `raise ModelRetry` piden otro intento.
+    - `{:error, r}` falla con `{:output_validation_failed, r}`. Una excepción da `{:validator_raised, _}` y cualquier otro valor, incluido un `%ModelRetry{}` devuelto, `{:invalid_validator_result, _}`.
     - Al terminar se vuelven a comprobar el deadline, los límites y la cancelación.
   - Al agotarse los reintentos: `{:unexpected_model_behavior, {:output_retries_exhausted, err}}`.
   - `OutputSchema.validate/2 :: {:ok, struct} | {:error, [%{field, message, type, path?}]}`. `path` es una lista de nombres e índices desde la raíz, solo para errores dentro de embeds.
 - *Hooks.*
   - `before_model_request/2` puede reescribir `request_messages`, `model`, `settings` y `params.function_tools`.
   - `after_model_request/2` recibe el estado con la respuesta ya incorporada.
-  - `before_tool_execute/3` devuelve la call; `after_tool_execute/4` recibe `{:ok, ToolReturn}` o `{:error, e}`.
+  - `before_tool_execute/3` devuelve la call y recibe los argumentos originales aunque no cumplan el schema; `after_tool_execute/4` recibe `{:ok, ToolReturn}` (también con `status: :tool_error`, del que solo puede cambiar `content`) o `{:error, e}`.
   - Si un after-hook devuelve algo inválido, el error es `{:tool_hook_failed, name, _}`.
 - *Constructores opt-in.* Todos pasan por `ExAgent.Options`: keyword list, claves conocidas, únicas y obligatorias, y valores comprobados con `ArgumentError`.
   - `OutputLimit.new(max_bytes: 32_768 ≥256, keep: :head_tail|:head|:tail, tools:, on_truncate: fn info -> hint | nil)`.
@@ -408,7 +419,8 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - El conjunto ejecutable es el ofrecido en cada petición, ya preparado tras los hooks. El inventario completo no autoriza una tool omitida. Motivo: Search y la selección por capability no deben abrir autoridad.
 - `before_tool_execute` no puede cambiar la identidad de la call (id, nombre, kind, metadata) y sus argumentos se revalidan antes de los permisos. Si se rechazan, el modelo ve un aviso fijo.
 - `after_tool_execute` solo puede cambiar `content`, que se revalida como JSON. El outcome bruto se confirma antes del hook. Motivo: un fallo del hook no borra un efecto ya ocurrido.
-- No hay replay automático: una excepción, timeout o exit da `:unknown` y el run falla. `ModelRetry` sirve solo para un rechazo corregible antes del efecto.
+- No hay replay automático: una excepción, timeout o exit da `:unknown` y el run falla. `{:retry, msg}`/`ModelRetry` sirve solo para un rechazo corregible antes del efecto; `{:tool_error, msg}` es un resultado confirmado.
+- Una causa fatal (`{:error, r}`, `{:unknown, r}`, excepción) no entra en el historial ni en la petición al proveedor: solo en `RunError`. Motivo: puede llevar datos privados del host.
 - Lote: se recogen todos los outcomes antes de decidir, los resultados mantienen el orden del modelo y cada call obtiene una resolución.
 - Los contadores `tool_retries`, `output_retries_used`, `run_step`, `tool_calls`, `max_steps` y `agent.output_retries` se restauran tras cada hook de Model, y los controles se revalidan tras la selección. Motivo: un hook no puede reponer presupuestos.
 - El changeset Ecto es la autoridad final de la salida. No hay fallback entre modos ni reparación de JSON. Un schema native inválido tras un hook falla con `{:invalid_output_schema, _}` sin reintento: es configuración, no un dato del modelo.
@@ -427,7 +439,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - Ecto es la única autoridad de salida estructurada. El esquema se refleja de un changeset con atributos vacíos: optional → `anyOf` con null (salvo `embeds_many`), Ecto.Enum → valores de almacenamiento, inclusión y exclusión solo si son representables en JSON, la cota más estricta, los umbrales Decimal quedan en el changeset y fechas → `date`/`date-time`. No se añade un segundo sistema de esquemas.
 - `output_mode: :tool` por defecto. `:native` es explícito, con `strict:false` y un esquema sin refs. Sin fallback entre modos.
 - Un único presupuesto `output_retries` por run, sin reinicio, compartido por esquema, validadores, respuesta vacía o sin `final_result` y JSON native inválido. `max_retries` es por tool.
-- `{:error, r}` de una tool es fatal para el run. Solo `{:retry}`/`ModelRetry` vuelve al modelo. Por eso Advisor devuelve sus fallos como texto con `:ok`.
+- `{:error, r}` de una tool es fatal para el run. Vuelven al modelo `{:retry, msg}`/`ModelRetry` (reintento corregible) y `{:tool_error, msg}` (resultado final). MCP `isError`, Memory, Skills, Advisor y Jobs usan `:tool_error`.
 - `timeout` y `concurrency` por tool: las calls paralelas consecutivas forman grupo, una exclusiva corre sola y cada tarea se acota por el deadline del run. Superar el timeout da `:unknown`.
 - `deftool`/`tool_plain` derivan el esquema del typespec: todos los parámetros son requeridos, los rangos literales dan `minimum`/`maximum`, `byte()`=0..255, `nonempty_list` da `minItems: 1` y un mapa literal con átomos da propiedades requeridas y `additionalProperties` abiertas. Se conservan las guardas `when`, sin reflejarlas, y el `@doc` se captura al compilar.
 - OutputLimit, RepeatGuard y Search son capabilities opt-in sobre hooks existentes: el núcleo no trunca ni bloquea.
@@ -441,7 +453,9 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - La reflexión no describe reglas custom o condicionales. Un changeset que lanza con `%{}` produce un esquema sin `required`.
 - No hay modo strict ni `additionalProperties: false`. Hay que comprobar contra el backend real el soporte de `anyOf`.
 - Native: puede pasar un refusal perdido junto a JSON válido. El output solo puede ser `:text` o un módulo Ecto.
-- OutputLimit no rescata un resultado que supera su reserva, que falla antes del hook, y tampoco acorta fallos ni reintentos.
+- OutputLimit no rescata un resultado que supera su reserva, que falla antes del hook. Acorta éxitos y `:tool_error`, no fallos ni reintentos.
+- La aprobación síncrona (`:approve`) aún corre dentro de la tarea de la tool: una espera que supera el timeout da `:unknown`, no `:not_executed` (corte C4 de K3, pendiente).
+- Un registro 2.x en vuelo con cursor en la respuesta y un `final_result` que Ecto casteaba pero JSV rechaza se resuelve ahora como reintento, no como éxito.
 - Search no indexa propiedades anidadas ni enums. Su plural es mínimo y no es una barrera de seguridad.
 - RepeatGuard cuenta por separado `%{id: 7}` y `%{"id" => 7}` en memoria.
 - `deftool` no tiene argumentos opcionales ni defaults (se usa `Tool.new/1`).
@@ -476,9 +490,11 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 *Behaviour.*
 - `request/4 :: {:ok, Response, model} | {:error, term}`. El modelo devuelto es el estado: Test lo avanza y ReqLLM lo devuelve sin cambios.
+- El dispatch (`Model.request/4`, `request_stream/4`) y el run devuelven todo fallo como `%RequestError{}`: el del adapter tal cual; una razón suelta, un resultado fuera de contrato (`{:invalid_model_result, v}`), una excepción o `{kind, r}` y los fallos propios del dispatch se envuelven con `provider: nil` (`provider: :test` en Test, `:fallback` en Fallback).
+- Una respuesta terminal con `finish_reason` incompleto termina el run con `{:incomplete_response, f}` (§4), igual que el `RequestError{reason: {:incomplete_response, f}}` de un adapter.
 - `request_stream/4` es opcional y devuelve `Enumerable | {:error, _}`. Eventos: `{:text_delta, bin}`, `{:thinking_delta, bin}`, `{:usage, %Usage{}}` (snapshot acumulado que sustituye al anterior, no un delta) y `{:tool_call_delta, %{index, name | nil, fragment}}`, este último solo con `params.tool_call_deltas`. Siempre hay exactamente un terminal: `{:response, resp, model}` o `{:error, r}`.
-- El dispatch del stream normaliza los casos anómalos: un evento ajeno da `{:invalid_stream_event, e}`, un final sin terminal da `:incomplete_stream` y la falta de callback da `{:unsupported, :streaming}`. Un halt cierra la fuente.
-- `model_name/1` y `system/1` son obligatorias, locales y rápidas. Si fallan al abrir el ámbito, el run devuelve `{:model_request_failed, :invalid_model_identity}` sin contar ninguna petición.
+- El dispatch del stream normaliza los casos anómalos dentro de `RequestError`: un evento ajeno da `{:invalid_stream_event, e}`, un final sin terminal da `:incomplete_stream` y la falta de callback da `{:unsupported, :streaming}`. Un halt cierra la fuente.
+- `model_name/1` y `system/1` son obligatorias, locales y rápidas. Si fallan al abrir el ámbito, el run devuelve `{:model_request_failed, %RequestError{reason: :invalid_model_identity}}` sin contar ninguna petición.
 - Callbacks opcionales:
   - `profile/1`: si falta, se usa `%ModelProfile{}` (todo false, `accounting_quality: :unknown`).
   - `validate_resume/4`: preflight sin IO, obligatorio para una continuación persistida (si falta, `:model_continuation_preflight_required`).
@@ -528,7 +544,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - OpenAI: `[key: k]` envía `prompt_cache_key`.
   - El resto de providers lo rechaza. No forma parte del binding.
 - Errores: siempre `%RequestError{}`.
-  - Antes del IO, `provider: :req_llm` con `reason` del vocabulario `{:invalid_option, f}`, `{:unsupported_options, kind}`, `{:unsupported, what}`, `:missing_credentials`, `:invalid_base_url`, `:invalid_tool_arguments`, `:continuation_{target,routing,mode}_mismatch`, `{:stream_limit, :chunks | :chunk_bytes | :response_bytes}` o `{:observability_conflict, :req_llm_bridge}`.
+  - Antes del IO, `provider: :req_llm` con `reason` del vocabulario `{:invalid_option, f}`, `{:unsupported_options, kind}`, `{:unsupported, what}`, `:missing_credentials`, `:invalid_base_url`, `:invalid_tool_arguments`, `{:continuation_mismatch, :target | :routing | :mode}`, `{:stream_limit, :chunks | :chunk_bytes | :response_bytes}` o `{:observability_conflict, :req_llm_bridge}`.
   - Del proveedor: `reason: :model_request_failed` con `status`, `retry_after_ms` y `transport`, o bien `{:timeout, :total}`.
   - Un finish distinto de stop/tool_calls da `{:incomplete_response, finish}`, con `partial_response` validada o nil.
 
@@ -538,19 +554,19 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - v2: v1 + `arguments_codec: "exagent.arguments/1"`, con perfil de tools.
   - v3: v2 + `reasoning_mode: "none"`, para OpenAI none.
   - v4: v2 + `reasoning_mode: disabled | none | enabled` + `routing`, para OpenRouter.
-- `ToolCall.metadata["arguments_codec"]`. El historial guarda argumentos lógicos y el sobre se aplica al proyectar.
+- `ToolCall.metadata["arguments_codec"]`. El historial guarda los argumentos lógicos tal como los envió el modelo (aunque no cumplan el schema o nombren una tool no ofrecida) y el sobre se aplica al proyectar; solo exige un objeto JSON.
 - Binding ReqLLM v1: `adapter: "req_llm"`, provider, model, endpoint efectivo, tool_profile, output_profile y reasoning_mode, más `capabilities` en none/OpenRouter y `routing` en OpenRouter. Sin perfil y con modo nil, el binding es nil.
 - Binding Fallback: `{"adapter": "exagent.fallback", "version": 1, "models": [...]}`.
 - ReqLLM marca `Usage.accounting` v1 con `source: "req_llm"` y `quality: "normalized"`. El coste en USD del proveedor se convierte una vez a céntimos estimados.
 
 *Models.Fallback.*
-- `new/1` (`:models` obligatoria, solo keyword list) valida el árbol y la unicidad de claves, y lanza ArgumentError si falla. Defaults: `max_retries` 2 (0..10), `backoff_ms` 500, `max_backoff_ms` 8000, `retry_statuses` [408, 429, 500, 502, 503, 504, 529] y `retry_transport` false. Un grupo inválido en un run devuelve `{:model_request_failed, {:invalid_option, f}}` con cero peticiones.
+- `new/1` (`:models` obligatoria, solo keyword list) valida el árbol y la unicidad de claves, y lanza ArgumentError si falla. Defaults: `max_retries` 2 (0..10), `backoff_ms` 500, `max_backoff_ms` 8000, `retry_statuses` [408, 429, 500, 502, 503, 504, 529] y `retry_transport` false. Un grupo inválido en un run devuelve `{:model_request_failed, %RequestError{provider: :fallback, reason: {:invalid_option, f}}}` con cero peticiones.
 - Plan: hasta `max_retries+1` intentos por candidato y después el siguiente.
 - Solo reintenta un `RequestError` sin `partial_response` cuyo status esté en `retry_statuses`. Con `retry_transport: true` reintenta también los fallos de transporte y `{:timeout, :total}`.
 - Espera: `max(backoff con jitter, Retry-After)`. Si supera `max_backoff_ms` o el plazo, salta al siguiente candidato.
-- Preflight: `validate_resume/4` se llama al llegar a cada candidato y tras adoptar un estado nuevo. Solo `:continuation_target_mismatch` sin status, transporte ni parcial salta al candidato. Cualquier otro error es terminal, también dentro de un grupo anidado.
+- Preflight: `validate_resume/4` se llama al llegar a cada candidato y tras adoptar un estado nuevo. Solo `{:continuation_mismatch, :target | :routing | :mode}` sin status, transporte ni parcial salta al candidato. Cualquier otro error es terminal, también dentro de un grupo anidado.
 - Streaming: solo reintenta si el primer evento es un error; a partir de ahí el stream queda comprometido.
-- Estado: adopta el `RequestError.model` válido de cada candidato, y el error del grupo lleva el grupo actualizado o nil. Un éxito malformado da `{:invalid_model_result, r}`.
+- Estado: adopta el `RequestError.model` válido de cada candidato, y el error del grupo lleva el grupo actualizado o nil. Un éxito malformado da `RequestError{provider: :fallback, reason: {:invalid_model_result, r}}`.
 - Uso: si un intento despachado anterior falló sin informar de uso, el uso de la respuesta (o del parcial) se marca `partial`.
 - `profile` es la intersección de los perfiles, y `normalized` contamina al grupo. `model_name/1` y `system/1` informan del primer candidato.
 - Emite `[:exagent, :model, :retry]` (`%{attempt, delay}`; `%{model, status, fallback}`) antes de la espera.
@@ -569,7 +585,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 **Invariantes y guards.**
 - Sobre obligatorio `{"arguments": obj}` con `additionalProperties: false`. Stock convierte los argumentos que no son un objeto en `{}`, y sin sobre una tool vacía se ejecutaría con datos perdidos.
-- Validación local doble (sobre exterior y schema lógico con JSV) sobre JSON estricto sin claves duplicadas. Cualquier `:error`/`"error"` no nil en `ToolCall.metadata` rechaza: fail-closed ante la pérdida upstream.
+- El adapter valida solo el sobre, estructuralmente (`{"arguments": objeto}` y nada más), sobre JSON estricto sin claves duplicadas; un sobre o JSON inválido es fatal (R1.2). Cualquier `:error`/`"error"` no nil en `ToolCall.metadata` rechaza: fail-closed ante la pérdida upstream. El schema lógico y el nombre de la tool los valida el core, que devuelve un `:validation_error` corregible.
 - Subset de schema: raíz object o boolean, sin `$ref`, `$defs`, `$id` ni anchors. Anidar un schema bajo `arguments` cambiaría la resolución de sus refs.
 - El historial de tools exige el codec `exagent.arguments/1`. Nunca se envuelve historia antigua ni se adivina su versión: eso legitimaría llamadas inválidas.
 - El target, el modo y el routing de la continuación deben coincidir, salvo con `:portable`, que descarta reasoning, firmas y metadatos. Sin esta comprobación se reenviarían firmas a otro destino.
@@ -822,7 +838,7 @@ antes de cualquier efecto.
 `%{version: 1, id, record_id, revision, run_id, attempt_id}`; `attempt_id` cambia en cada claim.
 Si la persistencia falló, el resultado lleva además `continuation_checkpoint` (token),
 `max_checkpoint_bytes`, `continuation_retention` y `effect_attempts`, y también
-`historical_uncertainty` cuando existe. `run!/3` lanza `:run_paused`. `resume*` exige una
+`historical_uncertainty` cuando existe. `run!/3` lanza `ExAgent.RunPaused` con el resultado. `resume*` exige una
 referencia completa; si falta algún campo devuelve `:continuation_conflict` antes de cualquier IO.
 
 *API administrativa (`ExAgent.Continuation`, siempre sobre un `Store.Scope`).*
@@ -982,8 +998,10 @@ descriptor inválido producen `ArgumentError` al construir. El hijo se ejecuta c
 la tool devuelve solo la salida. Si el hijo falla, el padre recibe
 `{:tool_execution_failed, name, causa_del_hijo}`, sin el parcial del hijo. Un retorno
 `:unknown` en el historial nuevo del hijo vuelve `:unknown` el resultado del padre. En un
-run durable, `run_child` sin descriptor devuelve `{:error, :continuation_child_descriptor_required}`
-antes de cualquier IO.
+run durable, `run_child` sin descriptor devuelve
+`{:error, %RunError{reason: :continuation_child_descriptor_required}}` antes de cualquier IO.
+`run_child/4` valida las opciones del llamante como `run/3`: la fontanería interna y
+`:execution_scope` lanzan `ArgumentError` en vez de descartarse.
 
 *Composition.* `new(id:, version:, steps:, kind: :sequence, failure_policy: :fail_fast)` → `{:ok, t}`
 o `{:error, :invalid_composition_definition | :composition_definition_too_large}`. Cada paso:
@@ -1007,10 +1025,10 @@ y `max_result_bytes` y `max_branch_result_bytes` en 1..65 536 (por defecto 64 Ki
 Cualquier error devuelve `{:error, :invalid_flow_definition}`. Las opciones de `run`/`resume`
 son las de Composition.
 
-*Resultado de un workflow.* `{:ok, map}` con `status: :completed | :paused`, o `{:error, %RunError{partial: map}}`
+*Resultado de un workflow.* `{:ok, map}` con `status: :succeeded | :paused`, o `{:error, %RunError{partial: map}}`
 con `:failed`/`:cancelled`. El mapa contiene `output` (la del último paso o la del merge),
 `steps` (por orden declarado: `id`, `index`, `run_id`, `status` en
-`:not_started|:running|:paused|:completed|:failed|:cancelled`, `input`, `output`,
+`:not_started|:running|:paused|:succeeded|:failed|:cancelled`, `input`, `output`,
 `output_omitted` y `messages` retenidos), `usage`, `usage_status`, `request_count`, `tool_calls`,
 `cost_cents`, `cost_status`, `continuation` (referencia v1: `id`, `record_id`, `revision`,
 `run_id`, `attempt_id`), `continuation_checkpoint` (token de reintento), `attempt_id`, `error_step_id`
@@ -1073,7 +1091,7 @@ el texto de consola o CI.
 - Al reanudar, la autoridad es la intersección de la original y la actual. Los plazos y presupuestos no se amplían, y un presupuesto finito abandonado sigue agotado.
 - La pausa solo se publica tras el ACK y el DOWN de todos los workers. Una aprobación abre un drenaje común: no arranca ramas en cola y termina las ya admitidas.
 - Los outcomes de Flow siguen el orden de la definición. Cada rama envía una confirmación de tamaño fijo etiquetada con el PID del Writer. Motivo: no copiar resultados grandes ni consumir mensajes ajenos del buzón del llamante.
-- `fail_fast` deja de admitir ramas tras el primer fatal confirmado y drena las admitidas. No deshace los efectos de las hermanas. `:collect` puede terminar en `:completed` con ramas fallidas.
+- `fail_fast` deja de admitir ramas tras el primer fatal confirmado y drena las admitidas. No deshace los efectos de las hermanas. `:collect` puede terminar en `:succeeded` con ramas fallidas.
 - Un workflow completado con scope v2 calcula sus totales sumando las vistas por operación del ancestro raíz. En otro estado, la proyección parcial es conservadora.
 - Jobs asigna el ID en el cliente antes de enviar. `not_started` solo indica un rechazo confirmado o una ausencia local observada antes del envío. Si no hay confirmación, la respuesta es `unknown` con el ID. Motivo: un alta tardía no se repite a ciegas.
 - Un job vive fuera del run: no hereda su plazo, sus límites ni su cancelación, y su uso no se suma. Permisos y continuaciones solo ven el alta.
@@ -1178,12 +1196,13 @@ permisos y continuación.
   - HTTP: `transport: :streamable_http`, `:url`, `:finch` (HTTP/1, de la app), `:headers`, `:control_timeout` (1000) y límites `max_*`;
   - comunes: `:timeout` (5000, 1..2³²-1), `:max_pending` (128), `:max_frame_bytes` (8 MiB, solo stdio) y `:continuation_binding`.
   - Las claves se validan por transporte: una desconocida, repetida, del otro transporte o una obligatoria ausente (`:command`; `:url` y `:finch`) → `ArgumentError` antes de arrancar procesos.
-  - Errores de arranque por valor: `{:invalid_option, k}`, `:invalid_http_configuration`, `{:stdio_spawn_failed, r}`, `:invalid_mcp_continuation_binding` y `:mcp_protocol_binding_mismatch`.
+  - Un valor de opción inválido (también `:continuation_binding`) lanza `ArgumentError` en el llamante con la clave, en ambos transportes. `start_link` solo devuelve errores de ejecución: `{:stdio_spawn_failed, r}`, el fallo del handshake y `:mcp_protocol_binding_mismatch`.
   - Perfiles fijos: stdio `2024-11-05`, HTTP `2025-06-18` (sin opción `:protocol_version`).
 - `tools/1` sigue `nextCursor` hasta 32 páginas; en HTTP, `max_tools` (256) acota el catálogo total. Errores: `:invalid_tools`, `:discovery_limit` y `:session_invalidated`. Nunca devuelve un catálogo truncado.
-- `call_tool/3` → `{:ok, texto} | {:error, r}`: es IO directo, sin aprobación. `reconnect/1` solo existe en HTTP. `close/1` envía un DELETE acotado.
+- `call_tool/3` → `{:ok, texto} | {:tool_error, texto} | {:error, r}`: es IO directo, sin aprobación. `reconnect/1` solo existe en HTTP. `close/1` envía un DELETE acotado.
 - Tools generadas:
-  - `{:ok, texto}`; `{:error, texto}` si `isError: true` (`:failed`); `{:error, {:jsonrpc_error, code}}` ante un error JSON-RPC válido.
+  - `{:ok, texto}`; `{:tool_error, texto}` si `isError: true` (`:tool_error`, el run sigue); `{:error, {:jsonrpc_error, code}}` ante un error JSON-RPC válido.
+- Taxonomía común stdio/HTTP: un error JSON-RPC válido es `{:jsonrpc_error, code}` en `call_tool/3`, `tools/1` y el handshake (sin mensaje ni datos del servidor); una respuesta JSON-RPC ilegible, `:invalid_jsonrpc`; un contenido de `tools/call` ilegible, `:invalid_tool_result` (no confirmado en las tools generadas); un catálogo ilegible, `:invalid_tools`.
   - `{:unknown, r}` si hubo timeout, cierre, EOF, caída del servidor, del puerto o del cliente, `:session_invalidated`, `:http_worker_down` o `:result_unconfirmed`.
   - También `{:unknown, r}` si el resultado correlacionado es ilegible, y en HTTP ante un 2xx sin respuesta, un 500/502/503/504/520/524 o un cuerpo enviado sin status final.
 - Resultado a texto:
@@ -1281,6 +1300,47 @@ Una entrada por decisión de contrato tomada desde la 3.0, la más reciente
 arriba. Formato: título con fecha, y luego problema, decisión, alternativas
 descartadas, impacto y migración, y evidencia (§2.2), en 5–15 líneas. Las
 decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/design-history.md).
+
+### 2026-11-23 — Vocabulario único de resultados y errores (K2 y resto de K1)
+
+- **Problema:** un mismo concepto tenía varias formas según el modelo o el módulo: el terminal incompleto
+  (`{:max_tokens_exceeded, m}`, `{:content_filter, m}`, `{:incomplete_model_response, f}` o un `RequestError`
+  de ReqLLM, y la respuesta truncada en `messages` tras los hooks), los errores de modelo (struct, átomo,
+  tupla o excepción), el éxito (`:completed` en Composition/Flow) y la cancelación (`:aborted` en Server).
+  `run!/3` envolvía todo en `UnexpectedModelBehavior`, también la pausa, y `run/3` aceptaba la fontanería
+  interna: `parent_context` saltaba el guard de `run_child/4`. MCP difería entre stdio y HTTP.
+- **Decisión:** `{:incomplete_response, f}` con la respuesta en `pending_response`, antes de hooks e historia;
+  `{:model_request_failed, %RequestError{}}` siempre (`provider: nil` si ExAgent envuelve) y
+  `{:continuation_mismatch, :target | :routing | :mode}`, que Fallback salta; `:succeeded` en todas las
+  proyecciones; `:cancelled` única razón de cancelación; `RunError` es excepción, `run!/3` la levanta y una
+  pausa levanta `RunPaused`; razones de reintento planas; entrada interna `@doc false` para la fontanería;
+  MCP con `ArgumentError` por valor y `{:jsonrpc_error, code}`, `:invalid_jsonrpc`, `:invalid_tool_result`.
+- **Alternativas:** alias de las formas 2.x (dos vocabularios sin consumidor que no migre con un `case`);
+  `run!/3` devolviendo nil en pausa; cambiar el perfil MCP de stdio (rompería bindings 2.x persistidos).
+- **Impacto y migración:** `[Unreleased]` del changelog y `guides/migration.md`. No cambia ningún formato
+  persistido ni guard; los registros 2.0–2.3 siguen reanudando. Detalle en `development/specs/K2-vocabulary.md`.
+- **Evidencia:** `test/exagent/result_vocabulary_test.exs`, tests existentes actualizados y
+  `bin/check --partitions 9`.
+
+### 2026-11-23 — Contrato cerrado de tools y validación lógica en el core (K3)
+
+- **Problema:** un `:error` suelto era un éxito y otras tuplas fallaban con errores JSON opacos; no había forma de
+  decir al modelo "no encontrado" sin `{:error}` fatal o un `:ok` falso; la causa de un fallo fatal
+  entraba en el historial y en la petición; con ReqLLM un argumento fuera del schema lógico era fatal y
+  con Test un reintento; `final_result` en `:tool` solo pasaba por el changeset.
+- **Decisión:** `Tool.result()` cerrado; estado `:tool_error` (`{:tool_error, msg[, usage]}`) que el modelo
+  ve, no gasta `max_retries` y no se re-ejecuta al reanudar. `:failed`/`:unknown` llevan aviso fijo y la
+  causa solo en `RunError`. Se retira el `%ModelRetry{}` devuelto. El adapter ReqLLM valida solo el sobre
+  (R1.2 intacto) y el core valida el schema lógico y la tool desconocida (presupuesto 1; 0 en frame
+  10/11). JSV antes del changeset en `:tool` y `:native`; `{:invalid_tool_schema, name, errs}`.
+- **Alternativas:** `{:error, binary}` corregible (semántica según el tipo del dato); mantener la validación
+  lógica fatal en ReqLLM (Test y ReqLLM divergen); un formato persistido nuevo (innecesario: `tool_error` es
+  un estado más en record 1/2 y en Frame10/11).
+- **Impacto y migración:** `[Unreleased]` y `guides/tools-and-output.md`; un nodo 2.x que lea un registro
+  con `tool_error` lo rechaza, así que no se mezclan versiones durante un despliegue.
+- **Evidencia:** `tool_result_contract_test.exs`, `req_llm_envelope_test.exs`, `req_llm_loss_boundary_test.exs`,
+  `structured_output_test.exs`, la reanudación con `tool_error` en `continuation_runtime_test.exs` y MCP
+  `isError` en `continuation_binding_test.exs`; `published_continuation_restore_test.exs` sigue en verde.
 
 ### 2026-11-23 — Contrato coherente del runtime: arranque, llamadas y persistencia (K1, K2, K9)
 

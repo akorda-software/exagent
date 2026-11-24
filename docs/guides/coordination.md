@@ -59,7 +59,8 @@ An invalid policy fails scope admission before the child's model is called.
 
 When a tool returns an error from `ExAgent.run_child/4`, the parent reports
 `{:tool_execution_failed, name, child_reason}` when the cause fits its error
-budget. An `:unknown` tool result in the child's retained new history also
+budget. The parent's history keeps a fixed notice, not the child's reason.
+An `:unknown` tool result in the child's retained new history also
 makes the enclosing tool result `:unknown`. History limits can omit that
 evidence. Check the child's receipt before repeating the delegation. If a
 durable delegation returns

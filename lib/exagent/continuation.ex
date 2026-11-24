@@ -270,8 +270,9 @@ defmodule ExAgent.Continuation do
   Options use the same lifetime/revision/operation/actor/authorize binding as decide.
 
   Pass exactly `%{"status" => status, "data" => value}` with a JSON-portable
-  value and a status of `"succeeded"`, `"validation_error"`, `"denied"`,
-  `"failed"` or `"not_executed"`. Success returns
+  value and a status of `"succeeded"`, `"tool_error"`, `"validation_error"`,
+  `"denied"`, `"failed"` or `"not_executed"`. `"tool_error"` confirms a domain
+  failure the model sees, like a tool's `{:tool_error, message}`. Success returns
   `{:ok, %{record: record, receipt: receipt, replayed: boolean}}`. The record
   contains the current state and revision. Errors return `{:error, reason}`.
   """
@@ -285,7 +286,7 @@ defmodule ExAgent.Continuation do
            {:ok, value} <- ExAgent.Tool.JSON.normalize(outcome["data"]),
            status when not is_nil(status) <-
              Enum.find(
-               [:succeeded, :validation_error, :denied, :failed, :not_executed],
+               [:succeeded, :tool_error, :validation_error, :denied, :failed, :not_executed],
                &(Atom.to_string(&1) == outcome["status"])
              ) do
         part = %ExAgent.Message.Part.ToolReturn{

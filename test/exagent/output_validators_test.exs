@@ -113,7 +113,7 @@ defmodule ExAgent.OutputValidatorsTest do
 
       assert {:error,
               %ExAgent.RunError{
-                reason: {:unexpected_model_behavior, {:output_retries_exhausted, "Try again."}}
+                reason: {:output_retries_exhausted, "Try again."}
               }} =
                ExAgent.run(agent, "go")
     end
@@ -587,7 +587,7 @@ defmodule ExAgent.OutputValidatorsTest do
 
       assert {:error,
               %ExAgent.RunError{
-                reason: {:unexpected_model_behavior, {:output_retries_exhausted, _}},
+                reason: {:output_retries_exhausted, _},
                 partial: partial
               }} = ExAgent.run(agent, "Give the total.")
 
@@ -798,11 +798,42 @@ defmodule ExAgent.OutputValidatorsTest do
 
       assert {:ok, %{output: "done alone", messages: messages}} = ExAgent.run(agent, "go")
 
-      assert [%Part.ToolReturn{status: :succeeded, content: note}] =
+      assert [%Part.ToolReturn{status: :tool_error, content: note}] =
                for(%Request{parts: p} <- messages, %Part.ToolReturn{} = r <- p, do: r)
 
       assert note =~ "The advisor is unavailable"
       assert note =~ "Continue on your own."
+    end
+
+    test "a failed consultation counts toward max_uses" do
+      owner = self()
+
+      down = %Test{
+        script: [
+          fn _, _ ->
+            send(owner, :consulted)
+            raise "down"
+          end
+        ]
+      }
+
+      advisor = ExAgent.Tool.Advisor.new(model: down, max_uses: 1)
+
+      script = [
+        {:tool_calls, [call("consult_advisor", "a1", %{"question" => "q1"})]},
+        {:tool_calls, [call("consult_advisor", "a2", %{"question" => "q2"})]},
+        "done alone"
+      ]
+
+      agent = ExAgent.new(model: %Test{script: script}, tools: [advisor])
+      assert {:ok, %{output: "done alone", messages: messages}} = ExAgent.run(agent, "go")
+      assert_receive :consulted
+      refute_receive :consulted, 0
+
+      assert [%Part.ToolReturn{status: :tool_error}, %Part.ToolReturn{content: limit}] =
+               for(%Request{parts: p} <- messages, %Part.ToolReturn{} = r <- p, do: r)
+
+      assert limit =~ "advisor limit"
     end
 
     test "invalid options are rejected" do

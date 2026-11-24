@@ -297,13 +297,11 @@ defmodule ExAgent.ReqLLMOutputTest do
 
       cond do
         content in duplicates ->
-          assert {:unexpected_model_behavior,
-                  {:output_retries_exhausted, [%{path: "", keyword: "uniqueKeys"}]}} = reason
+          assert {:output_retries_exhausted, [%{path: "", keyword: "uniqueKeys"}]} = reason
 
         content in ["{", "[]"] ->
-          assert {:unexpected_model_behavior,
-                  {:output_retries_exhausted,
-                   "Return a JSON object matching the output schema, without fences or repair."}} =
+          assert {:output_retries_exhausted,
+                  "Return a JSON object matching the output schema, without fences or repair."} =
                    reason
 
         true ->
@@ -534,7 +532,7 @@ defmodule ExAgent.ReqLLMOutputTest do
 
       assert {:error,
               %RunError{
-                reason: {:unexpected_model_behavior, {:output_retries_exhausted, _}},
+                reason: {:output_retries_exhausted, _},
                 partial: partial
               }} = execute(agent, surface, [])
 

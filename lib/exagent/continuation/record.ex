@@ -758,7 +758,7 @@ defmodule ExAgent.Continuation.Record do
   def outcome?(outcome) when is_map(outcome),
     do:
       exact?(outcome, ~w(status data)) and
-        outcome["status"] in ~w(succeeded validation_error denied failed not_executed unknown) and
+        outcome["status"] in ~w(succeeded tool_error validation_error denied failed not_executed unknown) and
         (not Outcome.tagged?(outcome["data"]) or Outcome.valid?(outcome["data"])) and
         (not Outcome.model_tagged?(outcome["data"]) or Outcome.model_valid?(outcome["data"]))
 

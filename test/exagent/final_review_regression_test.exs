@@ -273,10 +273,10 @@ defmodule ExAgent.FinalReviewRegressionTest do
     assert inspect(metadata) =~ "openai"
     assert inspect(metadata) =~ "429"
     assert inspect(metadata) =~ "stream_limit"
-    exception = assert_raise ExAgent.UnexpectedModelBehavior, fn -> ExAgent.run!(agent, "go") end
+    exception = assert_raise ExAgent.RunError, fn -> ExAgent.run!(agent, "go") end
     refute Exception.message(exception) =~ sentinel
-    assert exception.error.reason == {:model_request_failed, retained_error}
-    assert exception.error.partial.model == live_model
+    assert exception.reason == {:model_request_failed, retained_error}
+    assert exception.partial.model == live_model
   end
 
   test "stream failure retains its last published cost after the ledger disappears" do

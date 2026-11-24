@@ -23,6 +23,12 @@ defmodule ExAgent.Skills do
     * `ExAgent.Skills.Restore` after the agent's capabilities, which restores
       loaded skills that a compaction capability removed from the request.
 
+  A skill that cannot be loaded (too large or unreadable) and a file that
+  `read_skill_file` cannot read return a `:tool_error` result: the model sees
+  the reason and the run continues without spending tool retries. The tools'
+  `max_retries: 2` applies to arguments that fail their schema, such as an
+  unknown skill name.
+
   Keeping the catalog in the tool definition leaves `:instructions` and the
   history unchanged, and lets providers cache it with the other tool definitions.
   Changing the skill set changes that definition, like changing any tool. Without
@@ -374,19 +380,19 @@ defmodule ExAgent.Skills do
     """
   end
 
-  # Read-only, so failures are retries: the model may continue without the skill.
-  # The size bound keeps one load from exhausting the history budget.
+  # Read-only, so failures are tool errors: the model sees them and may continue
+  # without the skill, spending no retries. The size bound keeps one load from
+  # exhausting the history budget.
   defp load(skill, max_bytes) do
     case Skill.instructions(skill) do
       {:ok, body} when byte_size(body) > max_bytes ->
-        {:error, %ExAgent.ModelRetry{message: "skill #{skill.name} exceeds #{max_bytes} bytes"}}
+        {:tool_error, "skill #{skill.name} exceeds #{max_bytes} bytes"}
 
       {:ok, body} ->
         {:ok, render(skill, body)}
 
       {:error, reason} ->
-        {:error,
-         %ExAgent.ModelRetry{message: "skill #{skill.name} is unavailable: #{inspect(reason)}"}}
+        {:tool_error, "skill #{skill.name} is unavailable: #{inspect(reason)}"}
     end
   end
 
@@ -495,14 +501,13 @@ defmodule ExAgent.Skills do
       {:ok, content}
     else
       {:error, :too_large} ->
-        {:error, %ExAgent.ModelRetry{message: "#{path} exceeds #{max_bytes} bytes"}}
+        {:tool_error, "#{path} exceeds #{max_bytes} bytes"}
 
       {:error, :binary} ->
-        {:error, %ExAgent.ModelRetry{message: "#{path} is not a UTF-8 text file"}}
+        {:tool_error, "#{path} is not a UTF-8 text file"}
 
       _ ->
-        {:error,
-         %ExAgent.ModelRetry{message: "#{path} is not a readable file of skill #{skill.name}"}}
+        {:tool_error, "#{path} is not a readable file of skill #{skill.name}"}
     end
   end
 

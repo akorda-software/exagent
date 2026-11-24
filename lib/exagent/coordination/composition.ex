@@ -581,7 +581,7 @@ defmodule ExAgent.Coordination.Composition do
           status:
             cond do
               is_nil(child) -> :not_started
-              child["status"] == "completed" -> :completed
+              child["status"] == "completed" -> :succeeded
               record["execution"]["state"] in ["pending", "denied"] -> :paused
               true -> :running
             end,
@@ -630,7 +630,7 @@ defmodule ExAgent.Coordination.Composition do
     result = %{
       status:
         cond do
-          complete -> :completed
+          complete -> :succeeded
           record && record["execution"]["state"] == "pending" -> :paused
           true -> :failed
         end,

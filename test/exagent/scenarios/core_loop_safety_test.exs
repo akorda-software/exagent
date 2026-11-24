@@ -119,7 +119,7 @@ defmodule ExAgent.Scenarios.CoreLoopSafetyTest do
       # error that exhausts retries and returns a clean error.
       assert {:error,
               %ExAgent.RunError{
-                reason: {:unexpected_model_behavior, {:output_retries_exhausted, _}}
+                reason: {:output_retries_exhausted, _}
               }} =
                ExAgent.run(agent, "go")
     end

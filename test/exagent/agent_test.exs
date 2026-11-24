@@ -146,7 +146,9 @@ defmodule ExAgent.AgentTest do
 
       assert {:error,
               %ExAgent.RunError{
-                reason: {:model_request_failed, %ArgumentError{} = error},
+                reason:
+                  {:model_request_failed,
+                   %ExAgent.RequestError{provider: :test, reason: %ArgumentError{} = error}},
                 partial: partial
               }} =
                run.(ExAgent.new(model: model, tools: [save]))
@@ -158,7 +160,11 @@ defmodule ExAgent.AgentTest do
       invalid = %ExAgent.Models.Test{script: [fn -> {:secret, "SENTINEL"} end]}
 
       assert {:error,
-              %ExAgent.RunError{reason: {:model_request_failed, %ArgumentError{} = error}}} =
+              %ExAgent.RunError{
+                reason:
+                  {:model_request_failed,
+                   %ExAgent.RequestError{provider: :test, reason: %ArgumentError{} = error}}
+              }} =
                run.(ExAgent.new(model: invalid))
 
       assert error.message == "invalid ExAgent.Models.Test response at request 1"
@@ -212,7 +218,7 @@ defmodule ExAgent.AgentTest do
 
       assert {:error,
               %ExAgent.RunError{
-                reason: {:unexpected_model_behavior, {:output_retries_exhausted, _}}
+                reason: {:output_retries_exhausted, _}
               }} =
                ExAgent.run(agent, "loop?")
     end

@@ -115,7 +115,7 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
   def tool_result(%{"content" => content} = result) when is_list(content) do
     if Map.get(result, "isError", false) in [true, false] and Enum.all?(content, &block?/1),
       do: {:ok, result},
-      else: {:error, :unsupported_tool_content}
+      else: {:error, :invalid_tool_result}
   end
 
   def tool_result(_), do: {:error, :invalid_tool_result}

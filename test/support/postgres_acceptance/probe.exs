@@ -403,8 +403,8 @@ defmodule ExAgent.PostgresAcceptance do
                delegate_definitions: catalog
              )
 
-    assert result.status == :completed and result.request_count == 6 and result.tool_calls == 6
-    assert Enum.map(result.output, & &1["status"]) == ~w(failed completed completed)
+    assert result.status == :succeeded and result.request_count == 6 and result.tool_calls == 6
+    assert Enum.map(result.output, & &1["status"]) == ~w(failed succeeded succeeded)
     assert {:ok, %{status: :completed, record: completed}} = Continuation.get(store(), "flow-a8")
     assert Record.validate(completed, {@namespace, :agent, "flow-a8"}) == :ok
     lines = File.read!(path) |> String.split("\n", trim: true)

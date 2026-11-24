@@ -38,15 +38,22 @@ defmodule ExAgent.Run.Output do
 
   def output_config(_), do: raise(ArgumentError, "unsupported output mode or output type")
 
+  # Both typed modes prepare the same JSV validator from the advertised schema,
+  # so `:tool` and `:native` apply one pre-check before the Ecto changeset.
   def prepare_request_output(%Run{params: %{output_mode: :native}} = state) do
     case state.params do
       %{output_object: %{json_schema: schema}, output_tools: []} when is_map(schema) ->
-        validator = state.prepared_output || Tool.new(name: @output_tool_name)
+        prepare_output_validator(state, schema)
 
-        case Tool.prepare(%{validator | parameters_json_schema: schema}) do
-          {:ok, prepared} -> {:ok, %{state | prepared_output: prepared}}
-          {:error, {:invalid_tool_schema, errors}} -> {:error, {:invalid_output_schema, errors}}
-        end
+      _ ->
+        {:error, :invalid_output_configuration}
+    end
+  end
+
+  def prepare_request_output(%Run{params: %{output_mode: :tool}} = state) do
+    case state.params do
+      %{output_tools: [%Tool{name: @output_tool_name, parameters_json_schema: schema}]} ->
+        prepare_output_validator(state, schema)
 
       _ ->
         {:error, :invalid_output_configuration}
@@ -54,6 +61,15 @@ defmodule ExAgent.Run.Output do
   end
 
   def prepare_request_output(state), do: {:ok, %{state | prepared_output: nil}}
+
+  defp prepare_output_validator(state, schema) do
+    validator = state.prepared_output || Tool.new(name: @output_tool_name)
+
+    case Tool.prepare(%{validator | parameters_json_schema: schema}) do
+      {:ok, prepared} -> {:ok, %{state | prepared_output: prepared}}
+      {:error, {:invalid_tool_schema, _, errors}} -> {:error, {:invalid_output_schema, errors}}
+    end
+  end
 
   def actionable_hint(%Run{params: %{output_tools: [_ | _]}}),
     do: "Please call the #{@output_tool_name} tool to return your answer."
@@ -106,7 +122,13 @@ defmodule ExAgent.Run.Output do
         fn operation ->
           with {:ok, args} <- ToolExecution.decode_args(call) do
             Observability.content(operation, :input, args)
-            ExAgent.OutputSchema.validate(mod, args)
+
+            # JSV first, as for native output and function tools, so the
+            # changeset never casts what the advertised schema rejects.
+            validator = state.prepared_output || hd(state.params.output_tools)
+
+            with {:ok, ^args} <- Tool.validate_args(validator, args),
+                 do: ExAgent.OutputSchema.validate(mod, args)
           end
         end
       )
@@ -218,10 +240,11 @@ defmodule ExAgent.Run.Output do
           :ok -> {:cont, {:ok, output}}
           {:ok, replaced} -> {:cont, {:ok, replaced}}
           {:retry, message} when is_binary(message) -> {:halt, {:error, message}}
-          %ExAgent.ModelRetry{message: message} -> {:halt, {:error, message}}
-          {:error, %ExAgent.ModelRetry{message: message}} -> {:halt, {:error, message}}
+          {__MODULE__, :raised_retry, message} -> {:halt, {:error, message}}
+          # A returned ModelRetry was an undocumented synonym of `{:retry, message}`.
+          {:error, %ExAgent.ModelRetry{}} = other -> {:halt, invalid_validator_result(other)}
           {:error, reason} -> {:halt, {:fail, reason}}
-          other -> {:halt, {:fail, {:invalid_validator_result, inspect(other, limit: 5)}}}
+          other -> {:halt, invalid_validator_result(other)}
         end
       end)
 
@@ -233,10 +256,13 @@ defmodule ExAgent.Run.Output do
 
   defp check_output(output, _state), do: {:ok, output}
 
+  defp invalid_validator_result(other),
+    do: {:fail, {:invalid_validator_result, inspect(other, limit: 5)}}
+
   defp run_output_validator(validator, output, ctx) do
     validator.(output, ctx)
   rescue
-    error in ExAgent.ModelRetry -> error
+    error in ExAgent.ModelRetry -> {__MODULE__, :raised_retry, error.message}
     error -> {:error, {:validator_raised, Exception.message(error)}}
   catch
     :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
@@ -255,7 +281,7 @@ defmodule ExAgent.Run.Output do
       )
       when used >= max do
     state = Run.append_returns(state, [retry | extra_parts])
-    Run.fail(state, {:unexpected_model_behavior, {:output_retries_exhausted, error}})
+    Run.fail(state, {:output_retries_exhausted, error})
   end
 
   def retry_or_fail(%Run{} = state, _error, %Part.Retry{} = retry, extra_parts) do

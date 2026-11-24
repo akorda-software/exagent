@@ -17,7 +17,8 @@ defmodule ExAgent.MCP.Protocol do
           | {:notification, method :: String.t(), params :: map()}
           | :ignore
 
-  @typep tool_reply :: {:ok, String.t()} | {:error, term()} | {:unknown, term()}
+  @typep tool_reply ::
+           {:ok, String.t()} | {:tool_error, String.t()} | {:error, term()} | {:unknown, term()}
 
   @version Mix.Project.config()[:version]
 
@@ -163,7 +164,8 @@ defmodule ExAgent.MCP.Protocol do
   @doc """
   Map an MCP `tools/list` entry to an `ExAgent.Tool` whose `call` forwards to the
   server via `call_fun`. The tool's result text is extracted from the MCP
-  `content` blocks; an MCP `isError: true` becomes `{:error, _}`.
+  `content` blocks; an MCP `isError: true` becomes `{:tool_error, text}`, so
+  the model sees the text and the run continues. JSON-RPC errors stay fatal.
 
   An explicit false or invalid `inputSchema` is preserved for the common Tool
   validation boundary; only an absent schema uses the default object schema.
@@ -203,16 +205,17 @@ defmodule ExAgent.MCP.Protocol do
   resources and resource links are named by URI. An empty content list with
   `structuredContent` returns that object as JSON. If it is the only content
   and is not an object, the result is `{:error, :invalid_tool_result}`.
-  The optional boolean `isError` selects an error or success reply. A missing or non-list `content`
-  or a non-boolean `isError` returns `{:error, :invalid_tool_result}`.
+  The optional boolean `isError` selects `{:tool_error, text}` or `{:ok, text}`.
+  A missing or non-list `content` or a non-boolean `isError` returns
+  `{:error, :invalid_tool_result}`.
   """
-  @spec result_to_text(map()) :: {:ok, String.t()} | {:error, term()}
+  @spec result_to_text(map()) :: {:ok, String.t()} | {:tool_error, String.t()} | {:error, term()}
   def result_to_text(%{"content" => [], "structuredContent" => value}) when not is_map(value),
     do: {:error, :invalid_tool_result}
 
   def result_to_text(%{"content" => content} = result) when is_list(content) do
     case Map.get(result, "isError", false) do
-      true -> {:error, extract_text(result)}
+      true -> {:tool_error, extract_text(result)}
       false -> {:ok, extract_text(result)}
       _ -> {:error, :invalid_tool_result}
     end

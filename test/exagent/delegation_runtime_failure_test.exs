@@ -255,7 +255,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
         ExAgent.Message.from_json(phase["raw"]["result"])
 
       if c.delta == 0 do
-        assert {:ok, %{status: :completed, output: "done"}} = result
+        assert {:ok, %{status: :succeeded, output: "done"}} = result
         assert raw.content == content and raw.payload_omitted == nil
         assert_receive {:wrapped, "one"}
       else

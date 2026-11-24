@@ -161,9 +161,9 @@ defmodule ExAgent.MCP.ProtocolTest do
       assert Protocol.result_to_text(result) == {:ok, ~s({"temperature":21})}
     end
 
-    test "an isError result becomes an error" do
+    test "an isError result becomes a tool error the model can see" do
       result = %{"isError" => true, "content" => [%{"type" => "text", "text" => "boom"}]}
-      assert {:error, "boom"} = Protocol.result_to_text(result)
+      assert {:tool_error, "boom"} = Protocol.result_to_text(result)
     end
   end
 end

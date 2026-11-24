@@ -8,7 +8,6 @@ defmodule ExAgent.FrameworkScenarios do
     CheckpointError,
     Coordination,
     Message,
-    ModelRetry,
     Permissions,
     RunError,
     Server
@@ -122,7 +121,7 @@ defmodule ExAgent.FrameworkScenarios do
 
         if revision == 1,
           do: {:ok, values},
-          else: {:error, %ModelRetry{message: "Read the current revision, 1"}}
+          else: {:retry, "Read the current revision, 1"}
       end
     )
   end
@@ -512,7 +511,7 @@ defmodule ExAgent.FrameworkScenarios do
 
     {:error,
      %RunError{
-       reason: {:unexpected_model_behavior, {:output_retries_exhausted, _}},
+       reason: {:output_retries_exhausted, _},
        partial: output_partial
      }} =
       ExAgent.run(invalid_output, "invalid typed output")

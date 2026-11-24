@@ -11,6 +11,13 @@ defmodule ExAgent.Run.ModelRequest do
   alias ExAgent.Run
   alias ExAgent.Run.{Loop, ModelStream, Result}
 
+  # Terminal responses that are not a usable answer. The run ends with
+  # {:incomplete_response, finish} before after-model hooks, history or tools.
+  @incomplete [:length, :content_filter, :unknown, :incomplete, :error]
+
+  @doc false
+  def incomplete_finish?(finish), do: finish in @incomplete
+
   def request_model(state) do
     id =
       if state.continuation_retry,
@@ -54,8 +61,16 @@ defmodule ExAgent.Run.ModelRequest do
       {response, accounting} = observed_model_request(state, messages)
 
       case response do
+        {:ok, %Response{finish_reason: finish} = response, model}
+        when finish in @incomplete ->
+          incomplete_response(state, response, model)
+
         {:ok, %Response{} = response, model} ->
           accept_response(state, response, model, accounting)
+
+        {:stream_response, %Response{finish_reason: finish} = response, model, snapshot, _}
+        when finish in @incomplete ->
+          incomplete_response(%{state | scope_snapshot: snapshot}, response, model)
 
         {:stream_response, %Response{} = response, model, snapshot, _complete?} ->
           accept_response(%{state | scope_snapshot: snapshot}, response, model, accounting)
@@ -187,22 +202,44 @@ defmodule ExAgent.Run.ModelRequest do
     end
   end
 
+  # The same terminal as an adapter's RequestError {:incomplete_response, f}:
+  # the bounded response is only diagnostic (pending_response), never history,
+  # and after-model hooks cannot replace the provider's finish reason.
+  defp incomplete_response(state, response, model) do
+    ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
+    response = snapshot_usage(state, response)
+
+    state = %{
+      state
+      | model: model,
+        request_messages: nil,
+        pending_response: response,
+        usage: Result.merge_usage(state.usage, response.usage),
+        usage_status: if(response.usage, do: state.usage_status, else: :partial)
+    }
+
+    Run.fail(Result.refresh_scope(state), {:incomplete_response, response.finish_reason})
+  end
+
+  defp snapshot_usage(state, response) do
+    case ExecutionScope.request_snapshot(state.execution_scope, state.model_request_id) do
+      {:ok, snapshot} ->
+        %{
+          response
+          | usage: snapshot.usage,
+            payload_omitted: response.payload_omitted || snapshot.usage.payload_omitted
+        }
+
+      _ ->
+        response
+    end
+  end
+
   defp accept_response(state, response, model, accounting) do
     # Release the model slot before hooks can delegate and before tools execute.
     ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
 
-    response =
-      case ExecutionScope.request_snapshot(state.execution_scope, state.model_request_id) do
-        {:ok, snapshot} ->
-          %{
-            response
-            | usage: snapshot.usage,
-              payload_omitted: response.payload_omitted || snapshot.usage.payload_omitted
-          }
-
-        _ ->
-          response
-      end
+    response = snapshot_usage(state, response)
 
     state = %{
       state
@@ -305,13 +342,8 @@ defmodule ExAgent.Run.ModelRequest do
          true <- response == original or Enum.all?(parts, &valid_response_part?/1),
          {:ok, response} <- identify_calls(response) do
       # The hook controls content, not the provider's already reported bill or
-      # truncation signal. Neither is recomputed from transformed text/tools.
-      finish_reason =
-        if original.finish_reason in [:length, :content_filter],
-          do: original.finish_reason,
-          else: response.finish_reason
-
-      response = %{response | usage: original.usage, finish_reason: finish_reason}
+      # finish reason. Neither is recomputed from transformed text/tools.
+      response = %{response | usage: original.usage, finish_reason: original.finish_reason}
 
       transformed = %{
         transformed
@@ -377,16 +409,26 @@ defmodule ExAgent.Run.ModelRequest do
     end
   end
 
+  # A bare reason, an exception or a throw from a custom model has the single
+  # model failure shape of a run.
   def request_failed(state, reason),
-    do: fail_model_request(%{state | usage_status: :partial}, reason)
+    do: request_failed(state, ExAgent.RequestError.wrap(reason))
 
   defp fail_model_request(state, reason, usage \\ nil) do
     ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, false)
     ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
 
-    if ExecutionScope.remaining_timeout(state.execution_scope, :infinity) == 0,
-      do: Run.fail(state, :deadline_exceeded),
-      else: Run.fail(state, {:model_request_failed, reason})
+    cond do
+      # The provider answered: its incomplete terminal outranks the deadline.
+      match?(%ExAgent.RequestError{reason: {:incomplete_response, _}}, reason) ->
+        Run.fail(state, reason.reason)
+
+      ExecutionScope.remaining_timeout(state.execution_scope, :infinity) == 0 ->
+        Run.fail(state, :deadline_exceeded)
+
+      true ->
+        Run.fail(state, {:model_request_failed, reason})
+    end
   end
 
   defp identify_calls(%Response{} = response) do

@@ -31,7 +31,7 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     {definition, opts} = Fixture.sequence(self(), c.store)
     reference = approve(c.store, "sequence", 10)
 
-    assert {:ok, %{status: :completed, output: "B output"}} =
+    assert {:ok, %{status: :succeeded, output: "B output"}} =
              Composition.resume(definition, reference, opts)
 
     assert_receive {:effect, "b-effect"}
@@ -40,7 +40,7 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
   test "a paused Frame 11 flow approves and resumes its paused branch", c do
     {definition, opts} = Fixture.flow(self(), c.store)
     reference = approve(c.store, "flow", 11)
-    assert {:ok, %{status: :completed, output: output}} = Flow.resume(definition, reference, opts)
+    assert {:ok, %{status: :succeeded, output: output}} = Flow.resume(definition, reference, opts)
     assert Enum.map(output, &{&1["id"], &1["output"]}) == [{"A", "A done"}, {"B", "B done"}]
     assert_receive {:effect, "b-effect"}
   end

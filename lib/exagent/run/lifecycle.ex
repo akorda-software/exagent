@@ -23,21 +23,29 @@ defmodule ExAgent.Run.Lifecycle do
            do: :ok
 
     case admission do
-      :ok ->
-        run_retained(state, opts)
-
-      {:error, reason} ->
-        previous = Keyword.get(opts, :message_history, [])
-
-        previous =
-          if Retention.limit?(state.max_history_bytes) and
-               Retention.bytes(previous) <= state.max_history_bytes, do: previous, else: []
-
-        Run.fail(
-          %{state | messages: previous, first_new_message_index: length(previous), prompt: nil},
-          reason
-        )
+      :ok -> run_retained(state, opts)
+      {:error, reason} -> rejected(state, opts, reason)
     end
+  end
+
+  # A run refused before it starts (ExAgent.run_child/4 inside a durable run):
+  # the same failed result as an admission error, without telemetry or effects.
+  def reject(agent, prompt, opts, reason) do
+    {prompt, _} = prompt_content(prompt)
+    rejected(Run.init_state(agent, prompt, opts), opts, reason)
+  end
+
+  defp rejected(state, opts, reason) do
+    previous = Keyword.get(opts, :message_history, [])
+
+    previous =
+      if Retention.limit?(state.max_history_bytes) and
+           Retention.bytes(previous) <= state.max_history_bytes, do: previous, else: []
+
+    Run.fail(
+      %{state | messages: previous, first_new_message_index: length(previous), prompt: nil},
+      reason
+    )
   end
 
   defp prompt_content(prompt) do

@@ -5,8 +5,21 @@ defmodule ExAgent.RequestError do
   A provider model can return `{:error, %ExAgent.RequestError{}}`.
   Match a provider failure from `ExAgent.run/3` as
   `{:error, %ExAgent.RunError{reason: {:model_request_failed, %ExAgent.RequestError{}}}}`.
-  `ExAgent.run!/3` raises `ExAgent.UnexpectedModelBehavior` with that run error
-  in its `:error` field.
+  `ExAgent.run!/3` raises that `ExAgent.RunError`.
+
+  Inside a run, every model failure has this shape. A reason a custom model
+  returns outside this struct (`{:error, :busy}`), an exception it raises and
+  the dispatcher's own failures (`{:unsupported, :streaming}`,
+  `:incomplete_stream`, `{:invalid_stream_event, event}`,
+  `{:invalid_model_result, value}`, `:invalid_model_identity`) arrive wrapped
+  with `provider: nil`; Fallback's own failures use `provider: :fallback`. A
+  continuation history that belongs to another target, routing or mode is
+  `reason: {:continuation_mismatch, :target | :routing | :mode}`.
+
+  An adapter reports a terminal response that is not `:stop` or `:tool_calls`
+  as `reason: {:incomplete_response, finish_reason}` with the response in
+  `partial_response`; the run turns it into
+  `RunError.reason = {:incomplete_response, finish_reason}`.
 
   `transport` identifies a connection failure such as `:econnrefused` or
   `:closed`. In streaming, `:timeout` can also mean the wait for the next
@@ -35,31 +48,40 @@ defmodule ExAgent.RequestError do
   ]
 
   @type t :: %__MODULE__{
-          provider: atom(),
+          provider: atom() | nil,
           status: pos_integer() | nil,
-          reason: atom() | tuple(),
+          reason: term(),
           body: term() | nil,
           partial_response: ExAgent.Message.Response.t() | nil,
           model: struct() | nil,
           transport: atom() | nil,
           retry_after_ms: non_neg_integer() | nil
         }
+
+  # The single shape of a model failure: keep a RequestError, wrap anything else.
+  @doc false
+  def wrap(error, provider \\ nil)
+  def wrap(%__MODULE__{} = error, _provider), do: error
+  def wrap(reason, provider), do: %__MODULE__{provider: provider, reason: reason}
 end
 
-defmodule ExAgent.UnexpectedModelBehavior do
+defmodule ExAgent.RunPaused do
   @moduledoc """
-  Raised/returned when the model behaves in a way the loop cannot recover from
-  (retries exhausted, no progress, usage limits hit).
+  Raised by `ExAgent.run!/3` when the run paused for a persisted approval.
+
+  A pause is not a failure: `ExAgent.run/3` returns it as
+  `{:ok, %{status: :paused}}`. `run!/3` promises the output and there is none
+  yet, so it raises this exception. `result` is that paused result; resume it
+  with `ExAgent.resume/3` and `result.continuation`.
   """
-  defexception [:message, :error]
+  @enforce_keys [:result]
+  defexception [:result]
+
+  @type t :: %__MODULE__{result: map()}
 
   @impl true
-  def exception(message) when is_binary(message), do: %__MODULE__{message: message}
-
-  def exception(%ExAgent.RunError{} = error),
-    do: %__MODULE__{message: ExAgent.ErrorProjection.message(error.reason), error: error}
-
-  def exception(reason), do: %__MODULE__{message: ExAgent.ErrorProjection.message(reason)}
+  def message(%__MODULE__{}),
+    do: "ExAgent run paused for approval; resume it with ExAgent.resume/3"
 end
 
 defmodule ExAgent.ModelRetry do
@@ -67,7 +89,9 @@ defmodule ExAgent.ModelRetry do
   A tool or output validator can ask the model to correct its input with
   `raise ExAgent.ModelRetry, message: "Use the current code"`. A string
   argument is also accepted. Request a retry only when repeating the
-  operation is safe.
+  operation is safe. Raise it; returning the struct, alone or in
+  `{:error, _}`, is an invalid result. A tool can also return
+  `{:retry, message}`.
   """
   defexception [:message]
 

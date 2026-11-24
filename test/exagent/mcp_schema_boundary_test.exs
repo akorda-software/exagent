@@ -56,7 +56,7 @@ defmodule ExAgent.MCPSchemaBoundaryTest do
           ] ++ Enum.map(unsafe, &%{"inputSchema" => &1}) do
       {client, tool} = discover(fields, c.journal)
 
-      assert {:error, %RunError{reason: {:invalid_tool_schema, _}, partial: result}} =
+      assert {:error, %RunError{reason: {:invalid_tool_schema, _, _}, partial: result}} =
                run(tool, %{}, c.journal)
 
       assert result.request_count == 0

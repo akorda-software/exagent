@@ -18,7 +18,8 @@ defmodule ExAgent.Models.Test do
   script must cover every expected model request, including requests after tools
   and corrective output. Exhausting it fails the request; it does not silently
   supply a generic response. Two-argument functions receive the message list and
-  parameters.
+  parameters. A script error (exhausted or invalid item) fails the request with
+  `%ExAgent.RequestError{provider: :test, reason: exception}`.
   """
   @behaviour ExAgent.Model
 
@@ -48,7 +49,7 @@ defmodule ExAgent.Models.Test do
     {response, model2} = pick(model, messages, params)
     {:ok, response, model2}
   rescue
-    e -> {:error, e}
+    e -> {:error, %ExAgent.RequestError{provider: :test, reason: e}}
   end
 
   @impl true
@@ -60,14 +61,27 @@ defmodule ExAgent.Models.Test do
     # and resolve immediately; text responses chunk into word-sized deltas so
     # streaming consumers see tokens arrive.
     Stream.flat_map([:start], fn :start ->
-      {response, next} = pick(model, messages, params)
-      chunks = word_chunks(Response.text(response))
+      case pick_stream(model, messages, params) do
+        {:ok, response, next} ->
+          chunks = word_chunks(Response.text(response))
 
-      Stream.concat([
-        Stream.map(chunks, fn c -> {:text_delta, c} end),
-        [{:response, response, next}]
-      ])
+          Stream.concat([
+            Stream.map(chunks, fn c -> {:text_delta, c} end),
+            [{:response, response, next}]
+          ])
+
+        {:error, _} = error ->
+          [error]
+      end
     end)
+  end
+
+  # The same RequestError as request/4 for an exhausted or invalid script.
+  defp pick_stream(model, messages, params) do
+    {response, next} = pick(model, messages, params)
+    {:ok, response, next}
+  rescue
+    e -> {:error, %ExAgent.RequestError{provider: :test, reason: e}}
   end
 
   defp word_chunks(""), do: []

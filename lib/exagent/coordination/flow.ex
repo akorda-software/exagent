@@ -573,13 +573,17 @@ defmodule ExAgent.Coordination.Flow do
 
       %{
         "id" => step["id"],
-        "status" => if(node, do: node["status"], else: "not_started"),
+        "status" => if(node, do: branch_status(node["status"]), else: "not_started"),
         "output" => if(node, do: node["result"]),
         "output_omitted" => if(node, do: node["result_omitted"] || node["error"]["omitted"]),
         "error" => if(node, do: node["error"])
       }
     end
   end
+
+  # The record keeps "completed"; the public vocabulary of success is "succeeded".
+  defp branch_status("completed"), do: "succeeded"
+  defp branch_status(status), do: status
 
   @doc false
   def project(d, record, config, pending \\ nil) do

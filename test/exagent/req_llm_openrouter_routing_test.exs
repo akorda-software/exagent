@@ -262,7 +262,7 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
     assert_receive {:effect, _}
     assert Message.from_json(Message.to_json(result.messages)) == {:ok, result.messages}
 
-    assert {:error, %ExAgent.RequestError{reason: :continuation_routing_mismatch}} =
+    assert {:error, %ExAgent.RequestError{reason: {:continuation_mismatch, :routing}}} =
              Model.validate_resume(
                other,
                result.messages,

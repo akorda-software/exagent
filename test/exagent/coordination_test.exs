@@ -77,7 +77,9 @@ defmodule ExAgent.CoordinationTest do
       assert %Part.ToolReturn{status: :failed, content: message} =
                find_return(p.messages, "delegate")
 
-      assert message == inspect(cause)
+      # The cause stays in the RunError reason; the history keeps a fixed notice.
+      assert message == "The tool failed."
+      refute inspect(Message.to_json(p.messages)) =~ "review_unavailable"
       assert {p.request_count, p.tool_calls} == {3, 2}
       assert_received :receipt
       refute_received :receipt
@@ -97,7 +99,10 @@ defmodule ExAgent.CoordinationTest do
       owner = self()
       cause = {:tool_execution_failed, "record", :busy}
 
-      for {kind, status} <- [error: :failed, unknown: :unknown] do
+      for {kind, status, notice} <- [
+            {:error, :failed, "The tool failed."},
+            {:unknown, :unknown, "The tool did not return a confirmed result."}
+          ] do
         tool =
           ExAgent.Tool.new(
             name: "record",
@@ -125,7 +130,7 @@ defmodule ExAgent.CoordinationTest do
         assert %Part.ToolReturn{status: ^status, content: content, usage: nil} =
                  find_return(p.messages, "delegate")
 
-        assert content == inspect(cause)
+        assert content == notice
         assert %Usage{input_tokens: 2, output_tokens: 2} = p.usage
         assert {p.request_count, p.tool_calls} == {2, 2}
         assert_received {:receipt, ^kind}

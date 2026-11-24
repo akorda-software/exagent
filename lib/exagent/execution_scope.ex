@@ -1344,7 +1344,8 @@ defmodule ExAgent.ExecutionScope do
         try do
           {:ok, identity(model)}
         catch
-          _, _ -> {:error, {:model_request_failed, :invalid_model_identity}}
+          _, _ ->
+            {:error, {:model_request_failed, ExAgent.RequestError.wrap(:invalid_model_identity)}}
         end
 
       {:error, reason} ->

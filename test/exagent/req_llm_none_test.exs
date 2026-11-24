@@ -208,7 +208,7 @@ defmodule ExAgent.ReqLLMNoneTest do
           {base, %{response | continuation: nil}},
           {default, response}
         ] do
-      assert {:error, %ExAgent.RequestError{reason: :continuation_mode_mismatch}} =
+      assert {:error, %ExAgent.RequestError{reason: {:continuation_mismatch, :mode}}} =
                Model.request(candidate, [previous], %ModelSettings{}, %ModelRequestParameters{})
     end
 
@@ -565,17 +565,11 @@ defmodule ExAgent.ReqLLMNoneTest do
 
       agent = ExAgent.new(model: model(url), tools: [tool()], model_settings: [max_tokens: 1500])
 
+      # K2: the incomplete terminal carries no second copy of the response.
       assert {:error,
-              %ExAgent.RunError{
-                reason: {:model_request_failed, %ExAgent.RequestError{} = error},
-                partial: partial
-              }} = ExAgent.run(agent, "go", stream_text: stream?)
+              %ExAgent.RunError{reason: {:incomplete_response, :length}, partial: partial}} =
+               ExAgent.run(agent, "go", stream_text: stream?)
 
-      assert error.reason == {:incomplete_response, :length}
-      assert error.partial_response.payload_omitted["boundary"] == "error"
-      assert error.partial_response.parts == []
-      assert error.partial_response.usage == nil
-      assert :erlang.external_size({:model_request_failed, error}) <= 4096
       assert partial.pending_response.finish_reason == :length
       assert partial.pending_response.payload_omitted == nil
       assert Message.Response.text(partial.pending_response) == value
@@ -616,22 +610,28 @@ defmodule ExAgent.ReqLLMNoneTest do
 
       agent = ExAgent.new(model: model(url), tools: [tool()], model_settings: [max_tokens: 16])
 
-      assert {:error, %ExAgent.RunError{reason: {:model_request_failed, error}, partial: partial}} =
+      assert {:error, %ExAgent.RunError{reason: reason, partial: partial}} =
                ExAgent.run(agent, "go", stream_text: stream?)
 
-      assert error.reason == expected
+      if match?({:incomplete_response, _}, expected),
+        do: assert(reason == expected),
+        else: assert({:model_request_failed, %ExAgent.RequestError{reason: ^expected}} = reason)
+
       assert partial.request_count == 1 and partial.tool_calls == 0
+      pending = partial.pending_response
 
       if projected? do
-        assert error.partial_response.finish_reason == :length
-        assert error.partial_response.usage.input_tokens == 3
-        assert error.partial_response.usage.output_tokens == 16
+        assert pending.finish_reason == :length
+        assert pending.usage.input_tokens == 3
+        assert pending.usage.output_tokens == 16
 
         assert [%Message.Part.ToolCall{args: %{"value" => 7}}] =
-                 Message.Response.tool_calls(error.partial_response)
+                 Message.Response.tool_calls(pending)
       else
-        assert error.partial_response == nil
+        assert pending == nil or Message.Response.tool_calls(pending) == []
       end
+
+      refute Enum.any?(partial.messages, &is_struct(&1, Message.Response))
 
       assert_receive {:request, ^peer, 0, payload}
       assert payload["stream"] == true == stream?

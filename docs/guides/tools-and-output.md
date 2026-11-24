@@ -92,7 +92,7 @@ defmodule MyApp.LangChainTools do
         case LangChain.Function.execute(function, args, ctx.deps) do
           {:ok, text} when is_binary(text) -> {:ok, text}
           {:ok, text, _processed} when is_binary(text) -> {:ok, text}
-          {:error, message} when is_binary(message) -> {:error, message}
+          {:error, message} when is_binary(message) -> {:tool_error, message}
           _other -> raise "LangChain tool did not return a text result"
         end
       end
@@ -111,8 +111,56 @@ outcome before retrying. [LangChain.Function](https://hexdocs.pm/langchain/0.15.
 
 ## Decide what a failure means
 
-Arguments are validated **before invocation**. Tool results must be JSON-portable
-and can be returned as a value, `{:ok, value}` or `{:error, reason}`.
+Arguments are validated **before invocation**. A tool returns one of the forms
+of `t:ExAgent.Tool.result/0`. The contract is closed: any other shape fails the
+run instead of reaching the model as a success. Successful values must be
+JSON-portable.
+
+| Return | Status | What the model sees | Effect on the run |
+|---|---|---|---|
+| `value`, `{:ok, value}`, `{:ok, value, %Usage{}}` | `:succeeded` | the value | continues; usage is added |
+| `{:tool_error, message}`, `{:tool_error, message, %Usage{}}` | `:tool_error` | `message`, marked as an error | continues; spends no `max_retries` |
+| `{:retry, message}`, `raise ExAgent.ModelRetry` | `:validation_error` | `message`, marked as an error | continues while the tool's `max_retries` lasts |
+| `{:error, reason}` | `:failed` | "The tool failed." | fails with `{:tool_execution_failed, name, reason}` |
+| `{:unknown, reason}`, an exception, throw, exit or timeout | `:unknown` | "The tool did not return a confirmed result." | fails; reconcile the effect |
+| any other shape | `:unknown` | the same notice | fails with `{:invalid_tool_result, name, :unsupported_return}` |
+
+`%Usage{}` is `ExAgent.Message.Usage`. ReqLLM sends the error mark to Anthropic
+and Bedrock; on OpenAI-compatible Chat the text is the only signal, so write
+messages that read as errors. Choose the form by what the model can do with the
+outcome:
+
+- `{:tool_error, message}` is a known, final result the model can act on:
+  "order not found", "that slot is taken", a business rule. It is a confirmed
+  result, so a resumed continuation never runs the call again, and it resets
+  the tool's retry count. MCP `isError` replies, `ExAgent.Memory`,
+  `ExAgent.Skills` and `ExAgent.Tool.Advisor` use it. In a background job
+  function, it marks the job failed with that message.
+- `{:retry, message}` asks the model to correct its input. Use it only before
+  any effect, when repeating the call is safe. When a tool exceeds its
+  consecutive retries, the run fails with `:tool_retries_exhausted`.
+- `{:error, reason}` is a host or configuration failure the model cannot fix.
+  The reason never enters the history or a provider request; read it from
+  `ExAgent.RunError`.
+- `{:unknown, reason}` says the effect may have happened. Check the original
+  operation before retrying.
+
+Messages are valid UTF-8 strings. A returned `%ExAgent.ModelRetry{}`, alone or
+in `{:error, _}`, a bare `:error`, `{:ok, value, other}` without a `Usage` and
+any other tuple are invalid results.
+
+Arguments that fail the tool's JSON Schema reach the model as a
+`:validation_error` with the schema errors, and the tool is not invoked. This
+applies with every model adapter. `before_tool_execute` hooks see the original
+arguments and may repair them; the effective arguments are validated again.
+With ReqLLM, an envelope that is not valid JSON or is not exactly
+`{"arguments": {...}}` still fails the request before any hook or effect. A call
+naming a tool the request did not offer is a `:validation_error` with
+`{:unknown_tool, name}` and gets one correction, like the default tool budget.
+In durable compositions it ends the run on the first such call. In durable
+compositions (Flow and Sequence with `:continuation`) a schema-invalid call is
+also corrected, but the model receives a fixed notice instead of the schema
+errors.
 
 If a tool extracts fields from a large binary, ExAgent copies the slices it
 retains as text, in lists, or in plain map keys and values. Equal slices
@@ -130,7 +178,6 @@ The tool is not invoked. Rewrite nested quantifiers or overlapping alternatives
 if legitimate input reaches that limit. This security correction is included in
 ExAgent 2.2.4's JSV 0.27 dependency update; no error-shape migration is required.
 
-For a correctable rejection before an uncertain effect, use `ExAgent.ModelRetry`.
 If a synchronous `:approve` callback raises, throws or exits, the tool is
 recorded as `:not_executed` and the run fails with `:tool_approval_failed`.
 The host receives the bounded cause in `RunError`, and the history receives
@@ -138,14 +185,12 @@ a fixed notice. A timeout or forced stop of the tool task can still leave
 the tool outcome unknown.
 An execution exception or timeout may occur after an external effect; it does not
 authorize automatic replay. Your application owns idempotency and reconciliation.
-An explicit `{:error, reason}` usually ends the run with a `:failed` tool return.
 A `CheckpointError` records `:unknown`, as do unexpected exceptions and timeouts.
 Returning an unconfirmed Server result or delivery, or an unconfirmed Jobs
 submission, also records `:unknown`. An unconfirmed `ExAgent.Memory` write
 records the same status. Check the original operation before retrying.
-Exceptions, throws, and exits during tool invocation produce a fixed notice
-in tool history. Use `{:unknown, message}` or `{:error, message}` for a diagnostic
-you intend to include in the history. When a tool calls
+To show the model a diagnostic, return `{:tool_error, message}`; a fatal reason
+stays in `RunError`. When a tool calls
 `SharedState.propose_change/2`, return its result or handle failures explicitly.
 Use [persisted approvals](durability-and-approvals.md) when a decision must survive
 process loss or wait for a human.
@@ -416,7 +461,10 @@ ExAgent.new(model: model, tools: tools, output_validators: [cites_sources], outp
 ```
 
 `:ok` accepts, `{:ok, replaced}` replaces the output, and `{:error, reason}`
-fails the run with `{:output_validation_failed, reason}`. Retries share the
+fails the run with `{:output_validation_failed, reason}`. Raising
+`ExAgent.ModelRetry` is the same as `{:retry, message}`. Any other return,
+including a returned `%ExAgent.ModelRetry{}`, fails the run with
+`{:output_validation_failed, {:invalid_validator_result, _}}`. Retries share the
 `:output_retries` budget. Checks also see Ecto structs and native JSON output.
 
 `ExAgent.Judge.output_validator/1` lets another model do the check against
@@ -524,7 +572,7 @@ If you omit `changeset/2`, ExAgent requires the scalar fields and each
 uses its own changeset when it defines one, or follows the same rules.
 
 A field listed in `validate_required/2` stays required in the published schema even with a struct default.
-Native mode checks that schema before the changeset. In tool mode, both the provider and the changeset must accept the output.
+Both output modes check that schema with JSON Schema before the changeset, so a value the changeset would cast, such as `"7"` for an integer, goes back to the model for correction.
 If the model may omit `currency`, leave it out of `validate_required/2` so omission keeps the struct default.
 If explicit `null` should also keep it, follow `cast` in `changeset(receipt, attrs)` with
 `update_change(:currency, &if(is_nil(&1), do: receipt.currency, else: &1))`.
