@@ -65,10 +65,10 @@ Cada ejecución deja su evidencia en `.exagent-local/checks/<timestamp>-<pid>/`:
 
 - **Códigos:** 64 es uso o runtime incorrecto. 70 indica que Mix volvió con 0
   sin escribir su `.done` (VM interrumpida). Otro código de Mix se conserva.
-- **Exclusiones:** con `EXAGENT_OFFLINE=1` se excluyen `integration` (22 casos
+- **Exclusiones:** con `EXAGENT_OFFLINE=1` se excluyen `integration` (45 casos
   de `real_providers_test.exs`) y `postgres` (14 casos de Store, Session, Memory
   y portabilidad ETS/Postgres); sin `python3`, también `mcp_e2e`. La cifra de
-  ExUnit es la referencia; hoy, 36. Una exclusión no es un pase.
+  ExUnit es la referencia; hoy, 59. Una exclusión no es un pase.
 - **Timeout conocido bajo carga:**
   `test/exagent/observability/isolated_http_transport_test.exs:130,151` agota
   su plazo cuando la carga media del host supera ~40 (`uptime`). Si son los
@@ -140,33 +140,47 @@ y `provenance.term` las rutas fuente y BEAM de los módulos de ExAgent.
 <rama>`) para cualificar compatibilidad o una release: suite en 1.18.4/OTP 28.0
 y 1.20.0/OTP 29.0.5 (formato sólo en 1.20), harness en 1.20, un TAR con su
 SHA256 y consumidores de esos bytes en ambos runtimes. No repite aceptación real
-de OpenRouter, SQL, Langfuse u Opik. Publicar: ver [releasing](releasing.md).
+con proveedores, SQL, Langfuse u Opik. Publicar: ver [releasing](releasing.md).
 
 ## Aceptación real opt-in
 
-**OpenRouter.** `test/support/openrouter_qualification/` (su README detalla
+**Proveedores (G3).** `test/support/live_qualification/` (su README detalla
 perfiles y oráculos) no forma parte de `mix test` ni es un fallback para obtener
-verde. Cada ola usa un directorio nuevo y fija modelo, casos y presupuesto antes
-del primer request, con concurrencia 1 y retries 0. Sólo recibe
-`OPENROUTER_API_KEY` (entorno privado o `--dotenv` 0600), nunca en argv ni logs.
+verde. Cualifica cada perfil de K7 contra su API: por defecto OpenAI directo con
+`openai:gpt-6-luna` (`:openai_responses_v1`, 14 casos); Anthropic directo con
+`anthropic:claude-haiku-5-5` (`:anthropic_messages_v1`, 12 casos sin native) es
+opcional, y los perfiles de OpenRouter (`openai/gpt-4o-mini`, `openai/gpt-6-luna`
+con 14 casos; `z-ai/glm-5.3-flash` y `deepseek/deepseek-v4.1-flash`, sólo
+`text_sync`) siguen disponibles. Cada ola usa un directorio nuevo y fija modelo,
+casos y presupuesto antes del primer request, con concurrencia 1 y retries 0.
+
+Las claves van en el `.env` de la raíz (modo 0600, ignorado por Git):
+`OPENAI_API_KEY`, `ANTHROPIC_API_KEY` y, si se usa, `OPENROUTER_API_KEY`. El
+runner pasa al hijo sólo las del proveedor elegido (del entorno o de `--dotenv`),
+nunca en argv ni logs, y las redacta de la salida.
 
 ```bash
-python3 test/support/openrouter_qualification/run.py \
-  --live --dotenv .env --model openai/gpt-4o-mini \
-  --artifacts <directorio-nuevo> --max-admissions 20 --budget-usd 1.0
-python3 test/support/openrouter_qualification/run.py \
-  --offline-check --model openai/gpt-6-luna --catalog <snapshot.json> \
-  --artifacts <directorio-nuevo> --cases tools_stream,native_sync
+python3 test/support/live_qualification/run.py \
+  --live --dotenv .env --model openai:gpt-6-luna \
+  --artifacts <directorio-nuevo> --max-admissions 40 --budget-usd 1.0
+python3 test/support/live_qualification/run.py \
+  --live --suite integration --providers openai,anthropic --dotenv .env
+python3 test/support/live_qualification/run.py \
+  --offline-check --model openai:gpt-6-luna --artifacts <directorio-nuevo>
 ```
 
-Modelos: `openai/gpt-4o-mini` y `openai/gpt-6-luna` (14 casos), y
-`z-ai/glm-5.3-flash` y `deepseek/deepseek-v4.1-flash` (sólo `text_sync`). Sin
-`--live` ni `--offline-check` sale 64 antes de leer la clave. Máximo 80
+Sin `--live` ni `--offline-check` sale 64 antes de leer claves. Máximo 80
 admisiones y USD 5 por invocación; son reservas operativas, no factura. El
-entry exige ReqLLM 1.31.0 exacto. Un directorio reutilizado se rechaza: no
-borrar un ledger para repetir, ni cambiar oráculos o presupuesto tras un rojo.
-`--include integration` ejecuta `real_providers_test.exs`, otro perfil sin este
-presupuesto.
+entry exige ReqLLM 1.31.0 exacto y comprueba sin IO el perfil y el modo
+resueltos. Un directorio reutilizado se rechaza: no borrar un ledger para
+repetir, ni cambiar oráculos o presupuesto tras un rojo. `--suite integration`
+ejecuta `real_providers_test.exs` (`EXAGENT_LIVE_PROVIDERS`, por defecto
+`openai,anthropic`; OpenRouter sólo si se lista), sin el ledger de la puerta;
+sin clave, cada caso se salta. En modo offline, los perfiles directos sólo
+planifican cada caso: construyen el agente y no envían nada.
+`--reasoning-effort <nivel>` activa el reasoning en un perfil directo y exige
+que al menos un caso de tools reenvíe reasoning reproducible (cifrado en
+Responses, firmado en Anthropic) aceptado por el proveedor.
 
 **PostgreSQL.** `test/support/postgres_acceptance/run.py` crea un cluster nativo
 propio con socket privado y TCP desactivado; `--list` no arranca nada.

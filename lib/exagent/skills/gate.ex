@@ -10,6 +10,11 @@ defmodule ExAgent.Skills.Gate do
   gated tool from the offered tools until one of its skills has been loaded
   successfully in the conversation.
 
+  Its `c:ExAgent.Capability.instructions/2` adds one constant line pointing at
+  `load_skill`. The catalog stays in the tool description, but an agent
+  instruction that restrains tool use can otherwise outweigh it (GPT-6 Luna
+  answered a matching request without loading the skill).
+
   Omitted tools are not executable for that request. Capabilities that run later
   can still remove tools, so the gate is a disclosure mechanism, not a security
   boundary; use `ExAgent.Permissions` for authority.
@@ -23,8 +28,17 @@ defmodule ExAgent.Skills.Gate do
   @typedoc "Gated tool name => names of the skills that unlock it, plus the tools it contributes."
   @type t :: %__MODULE__{gates: %{String.t() => [String.t()]}, tools: [ExAgent.Tool.t()]}
 
+  @instruction "Skills are available through the load_skill tool: when a request matches " <>
+                 "a skill's description, load that skill before answering."
+
+  @doc false
+  def instruction, do: @instruction
+
   @impl true
   def tools(%__MODULE__{tools: tools}), do: tools
+
+  @impl true
+  def instructions(%__MODULE__{}, _ctx), do: @instruction
 
   @impl true
   def before_model_request(%__MODULE__{gates: gates}, req, _ctx) when map_size(gates) > 0 do

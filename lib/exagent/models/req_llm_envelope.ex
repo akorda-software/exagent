@@ -76,6 +76,42 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
     end
   end
 
+  # OpenAI strict mode constrains a call to its schema, but stock 1.31 first marks
+  # every property required and closes every object. A wire schema qualifies only
+  # where that rewrite is a narrowing: every object lists all its properties as
+  # required and allows no others, and every keyword is one whose strict meaning
+  # was checked against the API. Anything else keeps `strict: false`.
+  @strict_object ~w(type properties required additionalProperties description title)
+  @strict_array ~w(type items minItems maxItems description title)
+  @strict_scalar ~w(type enum description title minimum maximum exclusiveMinimum exclusiveMaximum pattern)
+  @strict_types ~w(string integer number boolean null)
+
+  def strict?(%{"type" => "object", "properties" => properties} = schema)
+      when is_map(properties) do
+    only?(schema, @strict_object) and
+      Enum.sort(Map.get(schema, "required", [])) == Enum.sort(Map.keys(properties)) and
+      Map.get(schema, "additionalProperties", false) == false and
+      Enum.all?(Map.values(properties), &strict?/1)
+  end
+
+  def strict?(%{"type" => "array", "items" => items} = schema) when is_map(items),
+    do: only?(schema, @strict_array) and strict?(items)
+
+  def strict?(%{"anyOf" => [_ | _] = variants} = schema),
+    do: only?(schema, ~w(anyOf description title)) and Enum.all?(variants, &strict?/1)
+
+  def strict?(%{"type" => type} = schema) do
+    types = List.wrap(type)
+
+    only?(schema, @strict_scalar) and types != [] and
+      Enum.all?(types, &(&1 in @strict_types))
+  end
+
+  def strict?(%{"enum" => [_ | _]} = schema), do: only?(schema, ~w(enum description title))
+  def strict?(_schema), do: false
+
+  defp only?(schema, keys), do: Enum.all?(Map.keys(schema), &(&1 in keys))
+
   defp prepare_tool!(tool) do
     case Tool.prepare(tool) do
       {:ok, prepared} -> prepared

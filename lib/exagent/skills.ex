@@ -30,10 +30,11 @@ defmodule ExAgent.Skills do
   `max_retries: 2` applies to arguments that fail their schema, such as an
   unknown skill name.
 
-  Keeping the catalog in the tool definition leaves `:instructions` and the
-  history unchanged, and lets providers cache it with the other tool definitions.
-  Changing the skill set changes that definition, like changing any tool. Without
-  `:skills`, agents are unaffected.
+  The catalog lives in the tool definition, so providers cache it with the other
+  tool definitions; changing the skill set changes that definition, like changing
+  any tool. The history is unchanged. The gate adds one constant instruction line
+  pointing at `load_skill` to each request; `agent.instructions` is unchanged.
+  Without `:skills`, agents are unaffected.
 
   ## Directory layout
 

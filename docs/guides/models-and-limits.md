@@ -117,7 +117,15 @@ ReqLLM itself declares the Responses wire for the OpenAI IDs it routes there
 (o-series, `gpt-4o`, `gpt-4.1`, `gpt-5` and later); the profile follows the
 endpoint stock will call. Google models resolve to `:text_v1` in 3.0;
 `:gemini_v1` is reserved for 3.1. Tools also need `tools.enabled` in the
-catalogue, and every tool is sent with `strict: false`.
+catalogue. Tools are sent with `strict: false`, except on
+`:openai_responses_v1` when OpenAI strict mode would not change the schema:
+every property of every object is required and no other keys are allowed. Under
+strict mode OpenAI guarantees the mandatory `{"arguments": ...}` envelope, which
+GPT-6 Luna otherwise drops on parallel calls. To opt a tool in, make each
+optional property required and nullable (`anyOf` with `null`) and keep to
+`type`, `properties`, `required`, `additionalProperties`, `items`, `anyOf`,
+`enum`, `minItems`/`maxItems`, numeric bounds, `pattern`, `description` and
+`title`.
 
 What a profile can never do fails in `ExAgent.new/1` with an `ArgumentError`
 naming the model and profile, for example
@@ -305,8 +313,9 @@ Parts are `text`, `image_url` (`http`, `https` or `data` URL), `image` and
 any request; an invalid part fails with `{:invalid_prompt_part, index}` and an
 empty list with `:invalid_prompt`. The model then accepts or rejects each
 modality before IO: images need `:image` in the model's input modalities, and
-PDFs need `:pdf` and a provider that sends documents (OpenRouter, Anthropic or
-Google; stock OpenAI Chat accepts only images). Base64 content counts towards
+PDFs need `:pdf` and a transport that sends documents: OpenRouter, Anthropic,
+Google or OpenAI on `:openai_responses_v1` (an `input_file` part). Stock OpenAI
+Chat and the OpenAI `:text_v1` profile accept only images. Base64 content counts towards
 `max_history_bytes`, so raise it for large files.
 
 ## Cache stable prompt prefixes
@@ -326,7 +335,9 @@ On OpenRouter it marks the last system message and the newest message with a
 `cache_control` breakpoint, which Anthropic and Gemini routes use; `ttl` is
 `"5m"` or `"1h"`. OpenAI caches long prefixes automatically, and
 `prompt_cache: [key: "tenant:42"]` sends a stable `prompt_cache_key` to improve
-hits. Other providers reject the option before IO. Cache reads and writes show
+hits. `Models.ReqLLM.new/1` raises `ArgumentError` for another provider or an
+option the provider cannot honour (an OpenAI `ttl`, an OpenRouter `key`). Cache
+reads and writes show
 up in `result.usage.details` when the provider reports them.
 
 ## Compact long conversations

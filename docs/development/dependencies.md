@@ -77,7 +77,7 @@ Aplicaciones del repositorio con su propio grafo:
    fallback y observabilidad para ReqLLM; validación de tools para JSV; probes
    OTLP para el exporter; resolución de modelos para llm_db.
 5. Si cambia ReqLLM, actualizar la versión exacta que exige
-   `test/support/openrouter_qualification/entry.exs` y valorar una ola real.
+   `test/support/live_qualification/entry.exs` y valorar una ola real.
 6. `./bin/check --package-consumers`: los consumidores sin lock comprueban que
    Hex resuelve los mínimos declarados.
 7. Registrar en el changelog (sección de dependencias) y en el

@@ -29,6 +29,35 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   bindings. Migrate the old profile keys, reasoning options and request
   timeouts. Keep the mandatory tool arguments envelope. Token usage and cost
   preserve missing or partial evidence.
+- `Models.ReqLLM.new/1` validates `:prompt_cache` against the resolved
+  provider. A provider without prompt caching (Anthropic, Google, Groq…) or an
+  option the provider cannot honour (OpenAI `ttl`, OpenRouter `key`, an unknown
+  `ttl`) raises `ArgumentError` at construction instead of returning
+  `RequestError` `{:unsupported, :prompt_cache}` (or `:invalid_option`,
+  `:unsupported_options`) from the first request. The request keeps the check
+  for structs changed after `new/1`. Build models in a `try` or validate
+  configuration at boot if the cache settings come from user input.
+- `:skills` adds one constant instruction line per request pointing at
+  `load_skill` (`ExAgent.Skills.Gate.instructions/2`). The catalog stays in the
+  tool description and `agent.instructions` is unchanged. With an agent
+  instruction that restrained tool use, GPT-6 Luna answered a matching request
+  without loading the skill (0 of 3); with the line it loaded it (3 of 3).
+- `:openai_responses_v1` sends a tool with `strict: true` when OpenAI strict
+  mode leaves its envelope schema unchanged: every object property required, no
+  additional properties and only common keywords (`type`, `properties`,
+  `required`, `additionalProperties`, `items`, `anyOf`, `enum`, item counts,
+  numeric bounds, `pattern`, `description`, `title`). Without it GPT-6 Luna
+  dropped the mandatory `{"arguments": ...}` envelope on parallel calls and the
+  run failed with `:invalid_tool_arguments`. Other tools keep `strict: false`;
+  make optional properties required (nullable if needed) to opt in. The envelope
+  check is unchanged.
+- PDF parts reach OpenAI on `:openai_responses_v1` as a stock `input_file`
+  (qualified live with `openai:gpt-6-luna`). OpenAI Chat and the OpenAI
+  `:text_v1` profile still reject them with `{:unsupported, :modality}` before IO.
+- An `image_url` part with a base64 `data:image/...` URL is sent inline as image
+  bytes: an Anthropic base64 source, a data URL on OpenAI. Anthropic used to
+  receive it as a URL source and answered HTTP 400. A data URL that is not a
+  base64 image fails with `:invalid_image_url` before IO.
 - Tools validate logical arguments and results. Use `requires_approval: true`
   for mandatory review. Toolsets compose names, selectors and approval floors.
   Reserve the `final_result` prefix for typed output, including unions;
@@ -63,6 +92,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - `[:exagent, :run, :exception]` `reason` and `Event.strip_content/1` carry
   the bounded diagnostic instead of the UI projection. `Event.error_payload/1`
   and `persistence.error` add `diagnostic`. Match `reason.type`.
+- **`ExAgent.Jobs` replies are tagged and name an unreachable store.** `list/1,2`
+  returns `{:ok, jobs}` or `{:error, :unavailable}` instead of a bare list.
+  `status/2` and `wait/3` add `{:error, :unavailable}` (the store did not reply
+  in time; a read has no effect to confirm). `cancel/2` adds `:unavailable` (the
+  store was absent before sending) and `:result_unconfirmed` (the call exited
+  without a reply; the job may have stopped). `start/4` adds `:unavailable` and
+  `{:delivery_unconfirmed, id}`. Migration: match `{:ok, jobs}` from `list`, and
+  after `:result_unconfirmed` or `{:delivery_unconfirmed, id}` read `status/2`
+  with the same id instead of retrying blindly.
 - Server, Session and Jobs states inspect with identifiers and status only, so
   crash reports omit content. An unknown Server call returns
   `{:error, :unsupported_request}`.

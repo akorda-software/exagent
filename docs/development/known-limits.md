@@ -102,7 +102,10 @@ que Fallback respeta la espera indicada.
 caso complejo 24 devolvió `invalid_record` al reanudar en el primer intento; el
 último registro persistido era válido y dos repeticiones en bases nuevas
 completaron los seis pasos con efectos únicos.
-**Tratamiento:** ninguno todavía; no se ha relajado ninguna validación.
+**Tratamiento:** ninguno todavía; no se ha relajado ninguna validación. En G3
+de 3.0 (2026-11-24, APIs directas) el 24 pasó en las diez ejecuciones reales en
+que entró (seis con `openai:gpt-6-luna`, cuatro con `anthropic:claude-haiku-5-5`),
+sin reproducir el fallo.
 **Siguiente acción:** reproducirlo con `scripts/run_complex_e2e.py --offline`
 del consumidor y la evidencia por intento de
 `.exagent-local/releases/2.4.0-candidate-v2.3-base/acceptance/`, y corregir la

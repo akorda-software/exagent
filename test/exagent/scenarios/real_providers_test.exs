@@ -1,31 +1,61 @@
 defmodule ExAgent.Scenarios.RealProvidersTest do
   @moduledoc """
-  Scenario 7 — real wire-format validation across many providers via OpenRouter.
+  Real wire-format checks against provider APIs. Excluded by default (`:integration`).
 
-  Opt-in: excluded by default (`:integration` tag). Run with:
+  Each provider runs only when it is selected *and* its key is in the environment;
+  otherwise its tests skip with the reason. `EXAGENT_LIVE_PROVIDERS` is a comma list
+  and defaults to `openai,anthropic`; OpenRouter costs extra and runs only when it is
+  listed explicitly.
 
-      MIX_ENV=test mix test --include integration
+  | Provider | Model | Profile | Key |
+  |---|---|---|---|
+  | `openai` | `openai:gpt-6-luna` (reasoning effort `low`) | `:openai_responses_v1` | `OPENAI_API_KEY` |
+  | `anthropic` | `anthropic:claude-haiku-5-5` (reasoning disabled) | `:anthropic_messages_v1` | `ANTHROPIC_API_KEY` |
+  | `openrouter` | nine vendor slugs | `:openrouter_chat_tools_v1` | `OPENROUTER_API_KEY` |
 
-  and `OPENROUTER_API_KEY` in the environment. Per-test skip when the key is
-  absent.
+  Prefer the runner, which loads only the selected keys from a 0600 dotenv and
+  redacts them from the output:
 
-  All models route through OpenRouter (OpenAI Chat Completions wire format),
-  so the historical matrix exercised the retired Chat wrapper against each backend's
-  response quirks: usage shape, finish_reason, content extraction and tool-call
-  round-tripping. It catches parsing/integration bugs that the offline
-  `ExAgent.Models.Test` cannot.
+      python3 test/support/live_qualification/run.py --live --suite integration \\
+        --providers openai,anthropic --dotenv .env
+
+  These tests catch wire and integration defects the offline fixtures cannot; they
+  are not a substitute for the per-profile qualification in
+  `test/support/live_qualification`.
   """
 
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Tool, Models}
+  alias ExAgent.{Message, Models, Tool}
   alias ExAgent.Message.Part
   alias ExAgent.Test.TestingAuditCore
 
   @moduletag :integration
 
-  # The nine model slugs (via OpenRouter) covering the major providers.
-  @models [
+  # Direct providers: no sampling controls (Responses rejects them; Claude Haiku 5.5
+  # rejects a non-default temperature).
+  @direct [
+    %{
+      provider: "openai",
+      key: "OPENAI_API_KEY",
+      model: "openai:gpt-6-luna",
+      opts: [reasoning_effort: "low"],
+      profile: :openai_responses_v1,
+      mode: :enabled,
+      native: true
+    },
+    %{
+      provider: "anthropic",
+      key: "ANTHROPIC_API_KEY",
+      model: "anthropic:claude-haiku-5-5",
+      opts: [reasoning_mode: :disabled],
+      profile: :anthropic_messages_v1,
+      mode: :disabled,
+      native: false
+    }
+  ]
+
+  @openrouter [
     "deepseek/deepseek-v4-flash",
     "minimax/minimax-m3",
     "xiaomi/mimo-v2.5",
@@ -37,114 +67,326 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
     "qwen/qwen3.7-plus"
   ]
 
-  setup do
-    if System.get_env("OPENROUTER_API_KEY") in ["", nil] do
-      {:skip, "OPENROUTER_API_KEY not set"}
-    else
-      :ok
+  @keys %{
+    "openai" => "OPENAI_API_KEY",
+    "anthropic" => "ANTHROPIC_API_KEY",
+    "openrouter" => "OPENROUTER_API_KEY"
+  }
+
+  # Selection and keys are read when the file compiles, at the start of the run:
+  # ExUnit cannot skip from `setup`.
+  @selected "EXAGENT_LIVE_PROVIDERS"
+            |> System.get_env("openai,anthropic")
+            |> String.split(",", trim: true)
+            |> Enum.map(&String.trim/1)
+
+  skip_reason = fn provider ->
+    key = Map.fetch!(@keys, provider)
+
+    cond do
+      provider not in @selected ->
+        "#{provider} not selected (EXAGENT_LIVE_PROVIDERS=#{Enum.join(@selected, ",")})"
+
+      System.get_env(key) in ["", nil] ->
+        "#{key} not set"
+
+      true ->
+        nil
     end
   end
 
   # ---------------------------------------------------------------------------
-  # Basic run + usage accounting — one test per model.
+  # Direct providers: the K7 profiles against their own APIs.
   # ---------------------------------------------------------------------------
-  for slug <- @models do
-    @tag :integration
-    test "basic run + usage: #{slug}" do
-      assert {:ok, %{output: text, usage: usage}} =
-               run(unquote(slug), "Reply with exactly: pong")
+  for spec <- @direct do
+    @spec_data spec
 
-      assert is_binary(text) and text != ""
-      # Real providers report non-zero token usage.
-      assert (usage.input_tokens || 0) > 0
-      assert (usage.output_tokens || 0) > 0
-    end
-  end
+    describe "#{spec.model}" do
+      @describetag provider: spec.provider
+      if reason = skip_reason.(spec.provider), do: @describetag(skip: reason)
 
-  # ---------------------------------------------------------------------------
-  # Tool-call round-trip — one test per model.
-  # ---------------------------------------------------------------------------
-  for slug <- @models do
-    @tag :integration
-    test "tool-call round-trip: #{slug}" do
-      weather =
-        Tool.new(
-          name: "get_weather",
-          description: "Get the current weather for a city.",
-          parameters_json_schema: %{
-            type: "object",
-            properties: %{city: %{type: "string", description: "City name"}},
-            required: ["city"]
-          },
-          takes_ctx: false,
-          call: fn %{"city" => city} -> {:ok, "#{city}: 22C, clear"} end
+      test "profile resolves offline" do
+        model = direct_model(@spec_data)
+        assert model.profile == @spec_data.profile
+        assert model.reasoning_mode == @spec_data.mode
+      end
+
+      test "basic run, normalized usage and native continuation" do
+        assert {:ok, result} = ExAgent.run(direct_agent(@spec_data), "Reply with exactly: pong")
+        assert result.output =~ ~r/pong/i
+        assert result.status == :succeeded
+        assert result.usage.accounting["quality"] == "normalized"
+        assert result.usage.input_tokens > 0 and result.usage.output_tokens > 0
+        assert_native_continuations(result.messages, @spec_data)
+      end
+
+      # The getting-started path: a catalogue string, the key read per request
+      # from the provider's environment variable through `ReqLLM.Keys`.
+      test "getting-started path: model string with the environment key" do
+        agent = ExAgent.new(model: @spec_data.model, model_settings: [max_tokens: 1024])
+        assert {:ok, result} = ExAgent.run(agent, "Reply with exactly: pong")
+        assert result.output =~ ~r/pong/i
+        assert result.usage.input_tokens > 0 and result.usage.output_tokens > 0
+      end
+
+      test "tool-call round-trip" do
+        {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+        assert {:ok, result} =
+                 ExAgent.run(
+                   direct_agent(@spec_data, tools: [weather(counter)]),
+                   "What's the weather in Madrid? You MUST call the get_weather tool."
+                 )
+
+        assert Agent.get(counter, & &1) == 1
+        assert find_return(result.messages, "get_weather") =~ "22C"
+        assert_native_continuations(result.messages, @spec_data)
+      end
+
+      # GPT-6 Luna dropped the mandatory envelope on parallel calls until Responses
+      # sent qualifying schemas with `strict: true`.
+      test "parallel tool calls keep the envelope" do
+        {:ok, counter} = Agent.start_link(fn -> [] end)
+
+        count_words =
+          Tool.new(
+            name: "count_words",
+            description: "Count the words in a text.",
+            parameters_json_schema: %{
+              type: "object",
+              properties: %{text: %{type: "string"}},
+              required: ["text"]
+            },
+            takes_ctx: false,
+            call: fn %{"text" => text} ->
+              Agent.update(counter, &[text | &1])
+              {:ok, length(String.split(text))}
+            end
+          )
+
+        prompt = """
+        Call count_words for each of these three phrases, all in the same turn, then
+        reply with the three counts separated by commas.
+        (a) Waterproof hiking boots with a lightweight sole
+        (b) Organic cotton t-shirt in five colours
+        (c) Stainless steel bottle keeps drinks cold for a day
+        """
+
+        assert {:ok, result} =
+                 ExAgent.run(direct_agent(@spec_data, tools: [count_words]), prompt)
+
+        assert length(Agent.get(counter, & &1)) == 3
+        assert result.output =~ "7" and result.output =~ "6" and result.output =~ "9"
+        assert_native_continuations(result.messages, @spec_data)
+      end
+
+      # K3: `{:tool_error, _}` goes back as an error result (`is_error` on Anthropic);
+      # the provider accepts it and the model answers from it without a retry.
+      test "tool error result continues the run" do
+        {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+        lookup =
+          Tool.new(
+            name: "lookup_order",
+            description: "Look up an order by id.",
+            parameters_json_schema: %{
+              type: "object",
+              properties: %{id: %{type: "string"}},
+              required: ["id"]
+            },
+            takes_ctx: false,
+            call: fn %{"id" => _} ->
+              Agent.update(counter, &(&1 + 1))
+              {:tool_error, "Order archive offline; error code ARCH-503."}
+            end
+          )
+
+        prompt =
+          "Look up order A-17 with lookup_order once. If it fails, do not retry: " <>
+            "reply with the error code only."
+
+        assert {:ok, result} = ExAgent.run(direct_agent(@spec_data, tools: [lookup]), prompt)
+        assert Agent.get(counter, & &1) == 1
+        assert result.output =~ "ARCH-503"
+        assert find_return_status(result.messages, "lookup_order") == :tool_error
+        assert_native_continuations(result.messages, @spec_data)
+      end
+
+      test "history restored from JSON continues with its reasoning" do
+        {:ok, counter} = Agent.start_link(fn -> 0 end)
+        agent = direct_agent(@spec_data, tools: [weather(counter)])
+
+        assert {:ok, first} =
+                 ExAgent.run(agent, "Check the weather in Madrid with get_weather.")
+
+        assert Agent.get(counter, & &1) >= 1
+        assert {:ok, restored} = first.messages |> Message.to_json() |> Message.from_json()
+        assert restored == first.messages
+
+        assert {:ok, second} =
+                 ExAgent.run(agent, "Which city did you check? Answer with the city name only.",
+                   message_history: restored
+                 )
+
+        assert second.output =~ ~r/madrid/i
+        assert_native_continuations(second.messages, @spec_data)
+      end
+
+      test "streaming deltas" do
+        agent = direct_agent(@spec_data)
+
+        events =
+          agent
+          |> ExAgent.run_stream("Reply with exactly: one two three four five")
+          |> Enum.to_list()
+
+        TestingAuditCore.assert_successful_text_stream(
+          events,
+          "one two three four five",
+          ExAgent.Model.model_name(agent.model)
         )
+      end
 
-      assert {:ok, %{messages: messages}} =
-               run(
-                 unquote(slug),
-                 "What's the weather in Madrid? You MUST call the get_weather tool.",
-                 tools: [weather]
+      test "structured output through the output tool" do
+        assert {:ok, %{output: ticket}} =
+                 ExAgent.run(
+                   direct_agent(@spec_data, output: ExAgent.Test.Ticket, output_mode: :tool),
+                   "Classify this support ticket: 'I was charged twice and want a refund.'"
+                 )
+
+        assert %ExAgent.Test.Ticket{category: category} = ticket
+        assert category in ["billing", "bug", "feature", "other"]
+      end
+
+      # Anthropic rejects a data URL as an image URL source; it must travel inline.
+      test "image input from a data URL" do
+        prompt = [
+          %{type: :text, text: "What colour fills this image? Answer with one lowercase word."},
+          %{type: :image_url, url: "data:image/png;base64," <> Base.encode64(red_png())}
+        ]
+
+        assert {:ok, result} = ExAgent.run(direct_agent(@spec_data), prompt)
+        assert result.output =~ ~r/red/i
+      end
+
+      test "PDF document input" do
+        pdf = %{
+          type: :file,
+          data: Base.encode64(invoice_pdf()),
+          media_type: "application/pdf",
+          filename: "invoice.pdf"
+        }
+
+        prompt = [
+          %{
+            type: :text,
+            text: "What total does this invoice state? Answer with the number only."
+          },
+          pdf
+        ]
+
+        assert {:ok, result} = ExAgent.run(direct_agent(@spec_data), prompt)
+        assert result.output =~ "417"
+        assert_native_continuations(result.messages, @spec_data)
+      end
+
+      if spec.native do
+        test "native structured output" do
+          assert {:ok, %{output: ticket, messages: messages}} =
+                   ExAgent.run(
+                     direct_agent(@spec_data, output: ExAgent.Test.Ticket, output_mode: :native),
+                     "Classify this support ticket: 'The export button crashes the app.'"
+                   )
+
+          assert %ExAgent.Test.Ticket{category: category} = ticket
+          assert category in ["billing", "bug", "feature", "other"]
+          assert Enum.flat_map(responses(messages), &Message.Response.tool_calls/1) == []
+        end
+      end
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # OpenRouter: the same wire checks across vendors (explicit opt-in).
+  # ---------------------------------------------------------------------------
+  describe "openrouter" do
+    @describetag provider: "openrouter"
+    if reason = skip_reason.("openrouter"), do: @describetag(skip: reason)
+
+    for slug <- @openrouter do
+      test "basic run + usage: #{slug}" do
+        assert {:ok, %{output: text, usage: usage}} =
+                 ExAgent.run(openrouter_agent(unquote(slug)), "Reply with exactly: pong")
+
+        assert is_binary(text) and text != ""
+        assert (usage.input_tokens || 0) > 0
+        assert (usage.output_tokens || 0) > 0
+      end
+
+      test "tool-call round-trip: #{slug}" do
+        {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+        assert {:ok, %{messages: messages}} =
+                 ExAgent.run(
+                   openrouter_agent(unquote(slug), tools: [weather(counter)]),
+                   "What's the weather in Madrid? You MUST call the get_weather tool."
+                 )
+
+        assert find_return(messages, "get_weather") =~ "22C"
+      end
+    end
+
+    for slug <- ["openai/gpt-5.4-nano", "anthropic/claude-haiku-4.5", "z-ai/glm-4.7-flash"] do
+      test "streaming deltas: #{slug}" do
+        events =
+          unquote(slug)
+          |> openrouter_agent()
+          |> ExAgent.run_stream("Reply with exactly: one two three four five")
+          |> Enum.to_list()
+
+        TestingAuditCore.assert_successful_text_stream(
+          events,
+          "one two three four five",
+          unquote(slug)
+        )
+      end
+    end
+
+    test "structured output (Ecto schema): anthropic/claude-haiku-4.5" do
+      agent = openrouter_agent("anthropic/claude-haiku-4.5", output: ExAgent.Test.Ticket)
+
+      assert {:ok, %{output: ticket}} =
+               ExAgent.run(
+                 agent,
+                 "Classify this support ticket: 'I was charged twice and want a refund.'"
                )
 
-      # The model should have called the tool, and exAgent should have executed
-      # it (its ToolReturn is in the history).
-      assert find_return(messages, "get_weather") =~ "22C"
+      assert %ExAgent.Test.Ticket{category: category} = ticket
+      assert category in ["billing", "bug", "feature", "other"]
     end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Streaming — provisional deltas followed by successful terminal acceptance.
-  # ---------------------------------------------------------------------------
-  for slug <- ["openai/gpt-5.4-nano", "anthropic/claude-haiku-4.5", "z-ai/glm-4.7-flash"] do
-    @tag :integration
-    test "streaming deltas: #{slug}" do
-      agent = agent(unquote(slug))
-
-      events =
-        ExAgent.run_stream(agent, "Reply with exactly: one two three four five")
-        |> Enum.to_list()
-
-      TestingAuditCore.assert_successful_text_stream(
-        events,
-        "one two three four five",
-        unquote(slug)
-      )
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # Structured output via Ecto schema (representative).
-  # ---------------------------------------------------------------------------
-  @tag :integration
-  test "structured output (Ecto schema): anthropic/claude-haiku-4.5" do
-    agent =
-      agent("anthropic/claude-haiku-4.5",
-        output: ExAgent.Test.Ticket,
-        model_settings: [max_tokens: 1024, temperature: 0.0]
-      )
-
-    assert {:ok, %{output: ticket}} =
-             ExAgent.run(
-               agent,
-               "Classify this support ticket: 'I was charged twice and want a refund.'"
-             )
-
-    assert %ExAgent.Test.Ticket{category: cat, priority: _p, summary: _s} = ticket
-    assert cat in ["billing", "bug", "feature", "other"]
   end
 
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
 
-  defp run(slug, prompt, opts \\ []) do
-    slug
-    |> agent(opts)
-    |> ExAgent.run(prompt)
+  defp direct_model(spec) do
+    Models.ReqLLM.new(
+      [model: spec.model, api_key: System.get_env(spec.key), total_timeout: 60_000] ++ spec.opts
+    )
   end
 
-  defp agent(slug, opts \\ []) do
+  defp direct_agent(spec, opts \\ []) do
+    ExAgent.new(
+      [
+        model: direct_model(spec),
+        instructions: "Be concise and direct.",
+        model_settings: [max_tokens: 1024]
+      ] ++ opts
+    )
+  end
+
+  defp openrouter_agent(slug, opts \\ []) do
     model =
       Models.ReqLLM.new(
         model: %{provider: :openrouter, id: slug},
@@ -156,16 +398,115 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
       instructions: "Be concise and direct.",
       tools: Keyword.get(opts, :tools, []),
       output: Keyword.get(opts, :output, :text),
-      # Reasoning models (glm-4.7-flash, etc.) consume tokens on internal
-      # thinking, so a tight cap aborts mid-thought and yields finish_reason
-      # :length. 1024 leaves comfortable room for both thinking and output.
-      model_settings: Keyword.get(opts, :model_settings, max_tokens: 1024, temperature: 0.0)
+      # Reasoning models consume tokens on internal thinking; 1024 leaves room
+      # for both thinking and output instead of finishing with :length.
+      model_settings: [max_tokens: 1024, temperature: 0.0]
     )
+  end
+
+  defp weather(counter) do
+    Tool.new(
+      name: "get_weather",
+      description: "Get the current weather for a city.",
+      parameters_json_schema: %{
+        type: "object",
+        properties: %{city: %{type: "string", description: "City name"}},
+        required: ["city"]
+      },
+      takes_ctx: false,
+      call: fn %{"city" => city} ->
+        Agent.update(counter, &(&1 + 1))
+        {:ok, "#{city}: 22C, clear"}
+      end
+    )
+  end
+
+  defp responses(messages), do: Enum.filter(messages, &match?(%Message.Response{}, &1))
+
+  # Every response is native to this instance: v5 continuation with the resolved
+  # profile and mode; Responses reasoning items keep their encrypted payload.
+  defp assert_native_continuations(messages, spec) do
+    for response <- responses(messages) do
+      continuation = response.continuation
+      assert continuation["version"] == 5
+      assert continuation["profile"] == to_string(spec.profile)
+      assert continuation["reasoning_mode"] == to_string(spec.mode)
+      assert continuation["provider"] == spec.provider
+
+      for %{"kind" => "responses_reasoning"} = item <- continuation["reasoning"] do
+        assert is_binary(item["encrypted_content"])
+      end
+    end
+  end
+
+  # A 32x32 solid red RGB PNG.
+  defp red_png do
+    row = <<0>> <> :binary.copy(<<255, 0, 0>>, 32)
+
+    chunk = fn type, data ->
+      <<byte_size(data)::32, type::binary, data::binary, :erlang.crc32(type <> data)::32>>
+    end
+
+    <<137, 80, 78, 71, 13, 10, 26, 10>> <>
+      chunk.("IHDR", <<32::32, 32::32, 8, 2, 0, 0, 0>>) <>
+      chunk.("IDAT", :zlib.compress(:binary.copy(row, 32))) <>
+      chunk.("IEND", "")
+  end
+
+  # A one-page PDF with a text layer: "Invoice INV-2026-0042" and a 417.00 EUR total.
+  defp invoice_pdf do
+    lines = ["Invoice INV-2026-0042", "Supplier: Northwind Paper", "Total due: 417.00 EUR"]
+
+    content =
+      lines
+      |> Enum.with_index()
+      |> Enum.map_join("\n", fn {line, i} ->
+        "BT /F1 14 Tf 72 #{760 - i * 24} Td (#{line}) Tj ET"
+      end)
+
+    objects = [
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R " <>
+        "/Resources << /Font << /F1 5 0 R >> >> >>",
+      "<< /Length #{byte_size(content)} >>\nstream\n#{content}\nendstream",
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    ]
+
+    {body, offsets} =
+      objects
+      |> Enum.with_index(1)
+      |> Enum.reduce({"%PDF-1.4\n", []}, fn {object, n}, {acc, offsets} ->
+        {acc <> "#{n} 0 obj\n#{object}\nendobj\n", [byte_size(acc) | offsets]}
+      end)
+
+    xref =
+      offsets
+      |> Enum.reverse()
+      |> Enum.map_join(&(String.pad_leading(Integer.to_string(&1), 10, "0") <> " 00000 n \n"))
+
+    body <>
+      "xref\n0 #{length(objects) + 1}\n0000000000 65535 f \n" <>
+      xref <>
+      "trailer\n<< /Size #{length(objects) + 1} /Root 1 0 R >>\nstartxref\n#{byte_size(body)}\n%%EOF\n"
+  end
+
+  defp find_return_status(messages, name) do
+    Enum.find_value(messages, fn
+      %Message.Request{parts: parts} ->
+        Enum.find_value(parts, fn
+          %Part.ToolReturn{tool_name: ^name, status: status} -> status
+          _ -> nil
+        end)
+
+      _ ->
+        nil
+    end)
   end
 
   defp find_return(messages, name) do
     Enum.find_value(messages, fn
-      %ExAgent.Message.Request{parts: parts} ->
+      %Message.Request{parts: parts} ->
         Enum.find_value(parts, fn
           %Part.ToolReturn{tool_name: ^name, content: c} -> c
           _ -> nil

@@ -153,13 +153,15 @@ defmodule G2 do
     {result, events}
   end
 
-  def one({name, kind, surface}, model) do
-    {:ok, counter} = Agent.start_link(fn -> 0 end)
-    before = Agent.get(G2.Ledger, & &1.count)
+  # Direct profiles and the `none` Luna profile send no sampling controls.
+  defp temperature do
+    if System.get_env("G2_NONE_MODEL") == "1" or System.get_env("G2_NO_TEMPERATURE") == "1",
+      do: nil,
+      else: 0.0
+  end
 
-    if before + 3 > Agent.get(G2.Ledger, &Map.get(&1, :max_count, 30)),
-      do: raise("insufficient remaining request reservation")
-
+  @doc "The agent and prompt of one case; `ExAgent.new/1` validates it without IO."
+  def build({_name, kind, _surface}, model, counter) do
     common = [
       model: model,
       capabilities:
@@ -169,8 +171,13 @@ defmodule G2 do
         ),
       output_retries: 0,
       model_settings: [
-        temperature: if(System.get_env("G2_NONE_MODEL") == "1", do: nil, else: 0.0),
-        max_tokens: if(kind == :length, do: 16, else: 256)
+        temperature: temperature(),
+        # A reasoning profile spends part of the output budget on thinking.
+        max_tokens:
+          if(kind == :length,
+            do: 16,
+            else: String.to_integer(System.get_env("G2_MAX_TOKENS") || "256")
+          )
       ],
       usage_limits: %ExAgent.UsageLimits{request_limit: 3, tool_calls_limit: 1},
       instructions: "Follow the synthetic user instruction exactly. Be concise."
@@ -183,7 +190,12 @@ defmodule G2 do
 
         :tools ->
           {[tools: [tool(counter)]],
-           "Call record_marker exactly once with marker seven. After receiving its tool result, reply with exactly the receipt returned by that tool. Do not call any tool again."}
+           if(System.get_env("G2_REQUIRE_REASONING") == "1",
+             do:
+               "First work out how many days a week has and write that number as one lowercase English word. Then call record_marker exactly once with that word as the marker. After receiving its tool result, reply with exactly the receipt returned by that tool. Do not call any tool again.",
+             else:
+               "Call record_marker exactly once with marker seven. After receiving its tool result, reply with exactly the receipt returned by that tool. Do not call any tool again."
+           )}
 
         :ecto ->
           {[output: G2.Output, output_mode: :tool],
@@ -202,8 +214,49 @@ defmodule G2 do
            "Do not call any tools. Write one paragraph of at least 120 words explaining why plants need sunlight, water and soil."}
       end
 
+    {ExAgent.new(common ++ extra), prompt}
+  end
+
+  @doc "Offline plan of a direct-provider case: the agent builds, nothing is sent."
+  def plan({name, kind, surface} = c, model) do
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+    built =
+      try do
+        {%ExAgent{}, _prompt} = build(c, model, counter)
+        :ok
+      rescue
+        error -> {:error, Exception.message(error)}
+      end
+
+    Agent.stop(counter)
+
+    record = %{
+      name: name,
+      kind: kind,
+      surface: surface,
+      planned: built == :ok,
+      reason: if(match?({:error, _}, built), do: elem(built, 1)),
+      effects: 0,
+      admissions: 0,
+      accepted: built == :ok
+    }
+
+    File.write!(path("results.jsonl"), Jason.encode!(record) <> "\n", [:append])
+    IO.puts(Jason.encode!(Map.take(record, [:name, :planned, :reason])))
+    record
+  end
+
+  def one({name, kind, surface} = c, model) do
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+    before = Agent.get(G2.Ledger, & &1.count)
+
+    if before + 3 > Agent.get(G2.Ledger, &Map.get(&1, :max_count, 30)),
+      do: raise("insufficient remaining request reservation")
+
+    {agent, prompt} = build(c, model, counter)
     started = System.monotonic_time(:millisecond)
-    {result, events} = execute(ExAgent.new(common ++ extra), prompt, surface)
+    {result, events} = execute(agent, prompt, surface)
     elapsed = System.monotonic_time(:millisecond) - started
     effects = Agent.get(counter, & &1)
     Agent.stop(counter)
@@ -236,6 +289,7 @@ defmodule G2 do
         Agent.get(G2.Ledger, &Map.get(&1, :reserved_usd, after_count * 0.025)),
       event_tags: Enum.map(events, fn {tag, _} -> tag end),
       checks: checks,
+      replay_evidence: replay_evidence?(kind, result),
       accepted: Enum.all?(Map.values(checks)),
       result: summary
     }
@@ -251,7 +305,8 @@ defmodule G2 do
           :effects,
           :admissions,
           :elapsed_ms,
-          :cumulative_admissions
+          :cumulative_admissions,
+          :replay_evidence
         ])
       )
     )
@@ -314,6 +369,30 @@ defmodule G2 do
         Message.from_json(Message.to_json(result.messages)) == {:ok, result.messages},
       valid_finish: Enum.all?(responses, &(&1.finish_reason in [:stop, :tool_calls]))
     }
+
+    common =
+      case System.get_env("G2_EXPECT_PROFILE") do
+        nil ->
+          common
+
+        profile ->
+          Map.merge(common, %{
+            continuation_profile:
+              Enum.all?(
+                responses,
+                &(&1.continuation["version"] == 5 and &1.continuation["profile"] == profile and
+                    &1.continuation["reasoning_mode"] == System.fetch_env!("G2_EXPECT_MODE") and
+                    &1.continuation["provider"] == System.fetch_env!("G2_EXPECT_PROVIDER"))
+              ),
+            encrypted_reasoning_kept:
+              Enum.all?(responses, fn response ->
+                Enum.all?(
+                  response.continuation["reasoning"],
+                  &(&1["kind"] != "responses_reasoning" or is_binary(&1["encrypted_content"]))
+                )
+              end)
+          })
+      end
 
     common =
       if System.get_env("G2_NONE_MODEL") == "1" do
@@ -387,6 +466,24 @@ defmodule G2 do
   end
 
   def check(_, _, effects), do: %{expected_result: false, zero_effects: effects == 0}
+
+  # Replay is evidenced only when the first response of a two-request tools run
+  # carried replayable reasoning and the provider accepted the second request.
+  defp replay_evidence?(:tools, {:ok, result}) do
+    System.get_env("G2_REQUIRE_REASONING") == "1" and result.request_count == 2 and
+      match?([%Response{} | _], Enum.filter(result.messages, &match?(%Response{}, &1))) and
+      Enum.any?(
+        hd(Enum.filter(result.messages, &match?(%Response{}, &1))).continuation["reasoning"],
+        &replayable?/1
+      )
+  end
+
+  defp replay_evidence?(_kind, _result), do: false
+
+  defp replayable?(%{"kind" => "responses_reasoning", "encrypted_content" => c}), do: is_binary(c)
+  defp replayable?(%{"kind" => "anthropic_thinking", "signature" => s}), do: is_binary(s)
+  defp replayable?(%{"kind" => "anthropic_redacted", "data" => d}), do: is_binary(d)
+  defp replayable?(_), do: false
 
   def main do
     if System.get_env("G2_LIVE_AUTHORIZED") != "1", do: raise("live authorization required")

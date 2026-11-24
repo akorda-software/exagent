@@ -273,7 +273,7 @@ autorización o salen de la documentación del proveedor.
   con unión devuelven el mismo struct, y un descriptor v1 de 2.x restaura; (c) una colisión de
   nombres → `ArgumentError`; (d) `run`, `run_stream` y `RunError.partial` devuelven
   `%ExAgent.Result{}`.
-- **K7.7 Cualificación real y getting started.** `test/support/openrouter_qualification/` se
+- **K7.7 Cualificación real y getting started.** `test/support/live_qualification/` (antes `openrouter_qualification`) se
   generaliza a un escenario por perfil (tool, stream y segundo turno con reasoning, con
   presupuesto USD). Se excluye con `EXAGENT_OFFLINE=1` y se lanza solo con autorización del autor.
   El getting started se valida con Anthropic, OpenAI y Gemini.

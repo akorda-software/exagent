@@ -488,7 +488,13 @@ defmodule ExAgent.ReqLLMProfilesTest do
         assert [{_, first}, {_, _second}] = requests()
         assert [definition] = first["tools"]
         parameters = definition["input_schema"] || definition["parameters"]
-        assert parameters["properties"]["arguments"] == schema
+        # Responses strict mode spells out an empty `required`.
+        assert Map.delete(parameters["properties"]["arguments"], "required") ==
+                 Map.delete(schema, "required")
+
+        assert Map.get(parameters["properties"]["arguments"], "required", []) ==
+                 Map.get(schema, "required", [])
+
         assert parameters["required"] == ["arguments"]
       end
     end
@@ -873,18 +879,79 @@ defmodule ExAgent.ReqLLMProfilesTest do
     end
   end
 
-  test "responses: a catalogue tools.strict model still sends strict: false" do
+  test "responses: strict only where OpenAI strict mode keeps the envelope schema" do
     url = serve(:openai_responses_v1, :buffered, [final()])
     model = model(:openai_responses_v1, url, model: "openai:gpt-4o-mini")
     {:ok, resolved} = ReqLLM.model("openai:gpt-4o-mini")
     assert resolved.capabilities.tools.strict == true
     assert model.reasoning_mode == :disabled
 
-    assert {:ok, %{output: "done"}} = run(ExAgent.new(model: model, tools: [tool()]), :buffered)
+    # Stock strict mode would require `note` and close `open`: both stay non-strict.
+    optional = %{
+      "type" => "object",
+      "properties" => %{"value" => %{"type" => "integer"}, "note" => %{"type" => "string"}},
+      "required" => ["value"]
+    }
+
+    open = %{"type" => "object", "properties" => %{"value" => %{"type" => "integer"}}}
+
+    closed = %{
+      "type" => "object",
+      "properties" => %{
+        "items" => %{
+          "type" => "array",
+          "minItems" => 1,
+          "items" => %{
+            "anyOf" => [%{"type" => "string", "pattern" => "^[a-z]+$"}, %{"enum" => [nil]}]
+          }
+        },
+        "level" => %{"type" => ["integer", "null"], "minimum" => 0, "description" => "Level"}
+      },
+      "required" => ["level", "items"]
+    }
+
+    tools =
+      for {name, schema} <- [
+            {"object", @object},
+            {"closed", closed},
+            {"optional", optional},
+            {"open", open},
+            {"formatted",
+             put_in(@object, ["properties", "value"], %{"type" => "string", "format" => "date"})}
+          ],
+          do: %{tool(schema) | name: name}
+
+    assert {:ok, %{output: "done"}} = run(ExAgent.new(model: model, tools: tools), :buffered)
     assert [{_, payload}] = requests()
-    assert [%{"type" => "function", "name" => "effect", "strict" => false}] = payload["tools"]
+    strict = Map.new(payload["tools"], &{&1["name"], &1["strict"]})
+
+    assert strict == %{
+             "object" => true,
+             "closed" => true,
+             "optional" => false,
+             "open" => false,
+             "formatted" => false
+           }
+
+    # A qualifying schema reaches the wire unchanged apart from the closed objects.
+    object = Enum.find(payload["tools"], &(&1["name"] == "object"))
+    assert object["parameters"]["properties"]["arguments"] == @object
+    assert object["parameters"]["required"] == ["arguments"]
     assert payload["store"] == false
     refute Map.has_key?(payload, "include")
+  end
+
+  test "responses: strict calls without the envelope still never execute" do
+    url = serve(:openai_responses_v1, :buffered, [turn(calls: [call(~s({"value":7}))])])
+    agent = ExAgent.new(model: model(:openai_responses_v1, url), tools: [tool()])
+
+    assert {:error, %ExAgent.RunError{reason: {:model_request_failed, error}}} =
+             run(agent, :buffered)
+
+    assert error.reason == :invalid_tool_arguments
+    assert [{_, payload}] = requests()
+    assert [%{"strict" => true}] = payload["tools"]
+    refute_receive {:effect, _, _}, 0
   end
 
   test "responses: native output round-trips through text.format and history" do
@@ -914,6 +981,88 @@ defmodule ExAgent.ReqLLMProfilesTest do
     end
 
     assert Enum.any?(two["input"], &(&1["role"] == "assistant"))
+  end
+
+  test "a data URL image is sent inline: Anthropic base64 source, Responses data URL" do
+    png = <<137, 80, 78, 71, 13, 10, 26, 10>>
+    data_url = "data:image/png;base64," <> Base.encode64(png)
+
+    prompt = [
+      %{type: :text, text: "Describe"},
+      %{type: :image_url, url: data_url},
+      %{type: :image_url, url: "https://example.com/a.png"}
+    ]
+
+    url = serve(:anthropic_messages_v1, :buffered, [final()])
+
+    assert {:ok, _} =
+             ExAgent.run(ExAgent.new(model: model(:anthropic_messages_v1, url)), prompt)
+
+    assert [{_, anthropic}] = requests()
+    assert [%{"content" => [_text, inline, remote]}] = anthropic["messages"]
+
+    assert inline == %{
+             "type" => "image",
+             "source" => %{
+               "type" => "base64",
+               "media_type" => "image/png",
+               "data" => Base.encode64(png)
+             }
+           }
+
+    assert remote["source"] == %{"type" => "url", "url" => "https://example.com/a.png"}
+
+    url = serve(:openai_responses_v1, :buffered, [final()])
+    assert {:ok, _} = ExAgent.run(ExAgent.new(model: model(:openai_responses_v1, url)), prompt)
+    assert [{_, responses}] = requests()
+    assert [%{"content" => [_text, inline, _remote]}] = responses["input"]
+    assert inline["type"] == "input_image" and inline["image_url"] == data_url
+
+    # Only base64 image data URLs are inline images; anything else rejects before IO.
+    for bad <- ["data:image/png,raw", "data:text/plain;base64,QQ==", "data:image/png;base64,***"] do
+      agent = ExAgent.new(model: model(:anthropic_messages_v1, url))
+      prompt = [%{type: :text, text: "Describe"}, %{type: :image_url, url: bad}]
+
+      assert {:error, %ExAgent.RunError{reason: {:model_request_failed, error}}} =
+               ExAgent.run(agent, prompt)
+
+      assert error.reason == :invalid_image_url
+    end
+
+    assert requests() == []
+  end
+
+  test "responses: a PDF part is sent as a stock input_file; other OpenAI profiles reject it" do
+    pdf = %{
+      type: :file,
+      data: Base.encode64("%PDF-1.4 fixture"),
+      media_type: "application/pdf",
+      filename: "report.pdf"
+    }
+
+    prompt = [%{type: :text, text: "Summarize"}, pdf]
+    url = serve(:openai_responses_v1, :buffered, [final()])
+    model = model(:openai_responses_v1, url)
+
+    assert {:ok, %{output: "done"}} = ExAgent.run(ExAgent.new(model: model), prompt)
+    assert [{_, payload}] = requests()
+    assert [%{"role" => "user", "content" => content}] = payload["input"]
+
+    assert [
+             %{"type" => "input_text", "text" => "Summarize"},
+             %{"type" => "input_file", "filename" => "report.pdf", "file_data" => data}
+           ] = content
+
+    assert data == "data:application/pdf;base64," <> Base.encode64("%PDF-1.4 fixture")
+
+    # The same catalogue model on the text profile has no qualified document wire.
+    text = model(:openai_responses_v1, url, profile: :text_v1)
+
+    assert {:error, %ExAgent.RunError{reason: {:model_request_failed, error}}} =
+             ExAgent.run(ExAgent.new(model: text), prompt)
+
+    assert error.reason == {:unsupported, :modality}
+    assert requests() == []
   end
 
   defp prompt, do: Message.new_request([%Part.User{content: "go"}])

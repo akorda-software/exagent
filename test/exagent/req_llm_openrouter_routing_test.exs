@@ -208,13 +208,22 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
     assert Message.from_json(Message.to_json(result.messages)) == {:ok, result.messages}
   end
 
-  test "prompt_cache rejects options the provider cannot honour before IO" do
+  test "prompt_cache rejects options the provider cannot honour at construction" do
+    for cache <- [[key: "tenant"], [ttl: "2h"], [ttl: "5m", ttl: "1h"]] do
+      assert_raise ArgumentError, ~r/:prompt_cache: expected .* for :openrouter/, fn ->
+        model(prompt_cache: cache)
+      end
+    end
+
+    # The request keeps the check as a guard for a struct changed after `new/1`.
     for {cache, reason} <- [
           {[key: "tenant"], {:unsupported_options, :prompt_cache}},
           {[ttl: "2h"], {:invalid_option, :prompt_cache}}
         ] do
+      changed = %{model() | prompt_cache: cache}
+
       assert {:error, %ExAgent.RunError{reason: {:model_request_failed, error}}} =
-               ExAgent.run(ExAgent.new(model: model(prompt_cache: cache)), "go")
+               ExAgent.run(ExAgent.new(model: changed), "go")
 
       assert error.reason == reason
     end

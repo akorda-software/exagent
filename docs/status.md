@@ -15,16 +15,19 @@ Until the release gates pass, `main` makes no support promise beyond 2.3.0.
 
 - **Candidate contracts and migration:** see the grouped [release notes](changelog.md)
   and [2.x upgrade guide](guides/migration.md#upgrade-from-2x-to-30).
-- **Reviewed base (2026-11-24):** 2,457 offline tests, 36 excluded, with
+- **Reviewed base (2026-11-24):** 2,460 offline tests, 59 excluded, with
   strict docs, links, package identity and isolation checked, after a final
   independent review. The package installs and passes its smoke cases in four
   clean consumer graphs, and the generated Phoenix chat passes eight consumer
   tests with Models.Test and PostgreSQL 17.4. The approval demo covers editing,
   denial with a message and a deferred result after restart. See the
   [roadmap](development/roadmap.md) for the separate G3 and G4 gates.
-- **Latest real acceptance:** the 2.4 candidate passed 35 OpenRouter scenarios
-  in the ChatApp consumer on 2026-11-22. Later changes on `main` have not been
-  through real acceptance yet.
+- **Latest real acceptance (G3, 2026-11-24):** the ChatApp consumer passed its
+  35 scenarios against the OpenAI API with `openai:gpt-6-luna`
+  (`:openai_responses_v1`) and 33 against the Anthropic API with
+  `anthropic:claude-haiku-5-5`. Two cases do not apply to Anthropic: native JSON
+  output (08) and `prompt_cache` (33). `real_providers_test.exs` passed 23 of 23
+  on both direct APIs. The OpenRouter profiles were not re-run for 3.0.
 
 ## Published releases
 

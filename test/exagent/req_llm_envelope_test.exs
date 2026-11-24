@@ -778,16 +778,31 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     assert_receive {:request, 0, _, automatic}
     refute Map.has_key?(automatic, "prompt_cache_key")
 
-    other = model([], model: %{spec() | provider: :groq}, profile: :text_v1, prompt_cache: true)
+    for cache <- [[key: ""], [ttl: "5m"]] do
+      assert_raise ArgumentError, ~r/:prompt_cache: expected .* for :openai/, fn ->
+        model([], prompt_cache: cache)
+      end
+    end
+
+    # A provider without prompt caching rejects it at construction, offline.
+    assert_raise ArgumentError, ~r/:prompt_cache: expected nil or false for :groq/, fn ->
+      model([], model: %{spec() | provider: :groq}, profile: :text_v1, prompt_cache: true)
+    end
+
+    # false disables it like nil, on any provider; the request keeps the check as
+    # a guard for a struct changed after `new/1`.
+    other = model([], model: %{spec() | provider: :groq}, profile: :text_v1, prompt_cache: false)
+    assert other.prompt_cache == false
 
     assert {:error, %ExAgent.RequestError{reason: {:unsupported, :prompt_cache}}} =
-             Model.request(other, [prompt()], nil, %ModelRequestParameters{})
+             Model.request(
+               %{other | prompt_cache: true},
+               [prompt()],
+               nil,
+               %ModelRequestParameters{}
+             )
 
     refute_receive {:request, _, _, _}, 0
-
-    # false disables it like nil, on any provider.
-    disabled = %{other | prompt_cache: false, http_options: []}
-    assert ExAgent.Models.ReqLLMPromptCache.resolve!(disabled.prompt_cache, :groq) == nil
   end
 
   test "terminal failures, no hidden retry, reserved options and unqualified APIs stay closed" do

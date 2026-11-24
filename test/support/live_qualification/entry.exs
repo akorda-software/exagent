@@ -10,6 +10,7 @@
       budget_usd: :float,
       reserve_usd: :float,
       cases: :string,
+      reasoning_effort: :string,
       catalog: :string,
       source_id: :string
     ]
@@ -23,13 +24,65 @@ end
 true = rest == [] and invalid == [] and not (opts[:live] == true and opts[:offline_check] == true)
 model_id = Keyword.fetch!(opts, :model)
 
+# Direct providers resolve from the local catalogue with `profile: :auto`; the
+# resolved profile and mode are asserted before any IO. Neither sends sampling
+# controls (Responses rejects them, Claude Haiku 5.5 rejects a non-default
+# temperature); Responses spends part of the output budget on reasoning.
+direct_profiles = %{
+  "openai:gpt-6-luna" => %{
+    provider: "openai",
+    key: "OPENAI_API_KEY",
+    opts: [reasoning_effort: "low"],
+    profile: :openai_responses_v1,
+    mode: :enabled,
+    native: true,
+    max_tokens: 1024
+  },
+  "anthropic:claude-haiku-5-5" => %{
+    provider: "anthropic",
+    key: "ANTHROPIC_API_KEY",
+    opts: [reasoning_mode: :disabled],
+    profile: :anthropic_messages_v1,
+    mode: :disabled,
+    native: false,
+    max_tokens: 256
+  }
+}
+
 true =
   model_id in [
     "openai/gpt-4o-mini",
     "openai/gpt-6-luna",
     "z-ai/glm-5.3-flash",
     "deepseek/deepseek-v4.1-flash"
+    | Map.keys(direct_profiles)
   ]
+
+direct = direct_profiles[model_id]
+
+# `--reasoning-effort` qualifies reasoning replay on a direct profile: reasoning
+# is enabled at that effort (Anthropic turns adaptive thinking on), the output
+# budget grows, and the first response of each tools case must carry replayable
+# reasoning (encrypted Responses items, signed or redacted Anthropic thinking).
+effort = opts[:reasoning_effort]
+true = is_nil(effort) or (direct != nil and effort in ~w(low medium high xhigh max))
+
+direct =
+  cond do
+    is_nil(effort) ->
+      direct
+
+    direct.provider == "openai" ->
+      %{direct | opts: [reasoning_effort: effort], max_tokens: 2048}
+
+    true ->
+      %{
+        direct
+        | opts: [reasoning_mode: :enabled, reasoning_effort: effort],
+          mode: :enabled,
+          max_tokens: 2048
+      }
+  end
 
 text_only = model_id in ["z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash"]
 none = model_id == "openai/gpt-6-luna"
@@ -39,14 +92,25 @@ true = File.dir?(Path.dirname(artifact))
 false = File.exists?(artifact)
 max_count = opts[:max_admissions] || 30
 max_usd = opts[:budget_usd] || 2.0
-minimum_unit = if(none, do: 0.05, else: if(text_only, do: 0.6, else: 0.025))
+# Conservative per-admission reservations, not invoices. Both direct models list
+# USD 0.10/M input and 0.50/M output, so 0.01 covers a 16 KiB request and its
+# output many times over.
+minimum_unit =
+  cond do
+    direct -> 0.01
+    none -> 0.05
+    text_only -> 0.6
+    true -> 0.025
+  end
+
 unit = opts[:reserve_usd] || minimum_unit
 
 true =
   max_count in 1..80 and max_usd > 0 and max_usd <= 5 and unit >= minimum_unit and unit <= max_usd
 
 true = to_string(Application.spec(:req_llm, :vsn)) == "1.31.0"
-key = if live, do: System.fetch_env!("OPENROUTER_API_KEY"), else: "synthetic-not-a-credential"
+key_name = if direct, do: direct.key, else: "OPENROUTER_API_KEY"
+key = if live, do: System.fetch_env!(key_name), else: "synthetic-not-a-credential"
 true = byte_size(key) > 0
 :ok = File.mkdir(artifact)
 
@@ -55,7 +119,13 @@ for name <- [
       "G2_GLOBAL_LEDGER",
       "G2_NONE_LIVE_AUTHORIZED",
       "G2_LIVE_AUTHORIZED",
-      "G2_TEXT_LIVE_AUTHORIZED"
+      "G2_TEXT_LIVE_AUTHORIZED",
+      "G2_NO_TEMPERATURE",
+      "G2_MAX_TOKENS",
+      "G2_EXPECT_PROFILE",
+      "G2_EXPECT_MODE",
+      "G2_EXPECT_PROVIDER",
+      "G2_REQUIRE_REASONING"
     ] do
   System.delete_env(name)
 end
@@ -67,11 +137,23 @@ System.put_env("G2_LOAD_ONLY", "1")
 System.put_env("G2_BOUNDED_INPUT", "1")
 System.put_env("G2_REQUESTED_MODEL", model_id)
 if none, do: System.put_env("G2_NONE_MODEL", "1")
+
+if direct do
+  System.put_env("G2_NO_TEMPERATURE", "1")
+  System.put_env("G2_MAX_TOKENS", to_string(direct.max_tokens))
+  System.put_env("G2_EXPECT_PROFILE", to_string(direct.profile))
+  System.put_env("G2_EXPECT_MODE", to_string(direct.mode))
+  System.put_env("G2_EXPECT_PROVIDER", direct.provider)
+  if effort, do: System.put_env("G2_REQUIRE_REASONING", "1")
+end
+
 Code.require_file("g2.exs", __DIR__)
 Code.require_file("input_budget.exs", __DIR__)
 
-# Load the selected optional helper before compiling its consumer.
-if not live or text_only do
+# Load the selected optional helper before compiling its consumer. Direct
+# profiles have no synthetic wire here: offline they only plan each case (the
+# per-profile wire suites are `test/exagent/req_llm_profiles_test.exs`).
+if (not live and is_nil(direct)) or text_only do
   System.put_env("G2_TCP_LIBRARY", "1")
   System.put_env("G2_SYNTHETIC_NAME", "offline-fixture")
   Code.require_file("synthetic.exs", __DIR__)
@@ -140,17 +222,46 @@ end
 
 fingerprint = PortableQualification.fingerprint()
 
+direct_model =
+  if direct do
+    model =
+      ExAgent.Models.ReqLLM.new(
+        [model: model_id, api_key: key, total_timeout: 45_000] ++ direct.opts
+      )
+
+    true = model.profile == direct.profile and model.reasoning_mode == direct.mode
+    model
+  end
+
 catalog =
-  if opts[:catalog] do
-    Jason.decode!(File.read!(opts[:catalog]))
-  else
-    true = live
+  cond do
+    direct ->
+      {:ok, resolved} = ReqLLM.model(model_id)
 
-    response =
-      Req.get!("https://openrouter.ai/api/v1/models", retry: false, receive_timeout: 30_000)
+      %{
+        "models" => [
+          %{
+            "id" => model_id,
+            "source" => "llm_db #{Application.spec(:llm_db, :vsn)}",
+            "capabilities" => resolved.capabilities,
+            "cost" => resolved.cost,
+            "limits" => resolved.limits,
+            "wire" => (resolved.extra || %{})[:wire]
+          }
+        ]
+      }
 
-    true = response.status == 200
-    %{"models" => response.body["data"]}
+    opts[:catalog] ->
+      Jason.decode!(File.read!(opts[:catalog]))
+
+    true ->
+      true = live
+
+      response =
+        Req.get!("https://openrouter.ai/api/v1/models", retry: false, receive_timeout: 30_000)
+
+      true = response.status == 200
+      %{"models" => response.body["data"]}
   end
 
 target = Enum.find(catalog["models"], &(&1["id"] == model_id))
@@ -165,16 +276,22 @@ end
 if text_only, do: true = target["reasoning"]["default_enabled"] == true
 File.write!(G2.path("catalog-targets.json"), Jason.encode!(%{models: [target]}, pretty: true))
 
+# A profile without native output (Anthropic Messages) has no native cases.
+available =
+  Enum.filter(G2.cases(), fn {_, kind, _} ->
+    kind != :native or is_nil(direct) or direct.native
+  end)
+
 selection =
   if opts[:cases],
     do: String.split(opts[:cases], ",", trim: true),
-    else: if(text_only, do: ["text_sync"], else: Enum.map(G2.cases(), &elem(&1, 0)))
+    else: if(text_only, do: ["text_sync"], else: Enum.map(available, &elem(&1, 0)))
 
 true = selection != [] and length(selection) == length(Enum.uniq(selection))
 
 true =
   Enum.all?(selection, fn selected ->
-    Enum.any?(G2.cases(), fn c -> elem(c, 0) == selected end)
+    Enum.any?(available, fn c -> elem(c, 0) == selected end)
   end)
 
 if text_only, do: true = selection == ["text_sync"]
@@ -182,10 +299,14 @@ if text_only, do: true = selection == ["text_sync"]
 manifest = %{
   model: model_id,
   profile:
-    if(text_only,
-      do: "buffered_text_only",
-      else: if(none, do: "chat_tools_v1/none", else: "chat_tools_v1")
-    ),
+    cond do
+      direct -> "#{direct.profile}/#{direct.mode}"
+      text_only -> "buffered_text_only"
+      none -> "chat_tools_v1/none"
+      true -> "chat_tools_v1"
+    end,
+  provider: if(direct, do: direct.provider, else: "openrouter"),
+  reasoning_effort: effort,
   source: fingerprint,
   declared_source_id: opts[:source_id],
   live: live,
@@ -216,22 +337,41 @@ records =
   Enum.reduce_while(selection, [], fn name, acc ->
     c = Enum.find(G2.cases(), &(elem(&1, 0) == name))
 
-    {model, peer} =
-      if live, do: {G2.model(key), nil}, else: G2.TCP.start(G2.TCP.specs(elem(c, 1)))
-
     record =
-      if text_only,
-        do: PortableQualification.text(model_id, key, model.base_url),
-        else: G2.one(c, model)
+      cond do
+        direct && live ->
+          G2.one(c, direct_model)
 
-    if peer, do: G2.TCP.finish(peer)
+        direct ->
+          G2.plan(c, direct_model)
+
+        true ->
+          {model, peer} =
+            if live, do: {G2.model(key), nil}, else: G2.TCP.start(G2.TCP.specs(elem(c, 1)))
+
+          record =
+            if text_only,
+              do: PortableQualification.text(model_id, key, model.base_url),
+              else: G2.one(c, model)
+
+          if peer, do: G2.TCP.finish(peer)
+          record
+      end
+
     if record.accepted, do: {:cont, acc ++ [record]}, else: {:halt, acc ++ [record]}
   end)
 
 true = PortableQualification.fingerprint() == fingerprint
 
+# With `--reasoning-effort`, at least one tools case must evidence replay; a
+# case whose model chose not to reason is recorded, never counted as replay.
+replay_cases = for r <- records, Map.get(r, :replay_evidence), do: r.name
+
 summary = %{
-  accepted: length(records) == length(selection) and Enum.all?(records, & &1.accepted),
+  accepted:
+    length(records) == length(selection) and Enum.all?(records, & &1.accepted) and
+      (is_nil(effort) or not live or replay_cases != []),
+  replay_evidence_cases: replay_cases,
   cases: Enum.map(records, &Map.take(&1, [:name, :accepted, :effects, :admissions])),
   ledger: Agent.get(G2.Ledger, & &1),
   live: live,

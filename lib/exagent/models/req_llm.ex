@@ -42,7 +42,12 @@ defmodule ExAgent.Models.ReqLLM do
   call. `:gemini_v1` is reserved for 3.1; Google models resolve to `:text_v1` in
   3.0.
   Tools also need `tools.enabled` in the catalogue; OpenAI Chat additionally
-  rejects a catalogue `tools.strict`. Every tool is sent with `strict: false`.
+  rejects a catalogue `tools.strict`. Tools are sent with `strict: false`, except
+  on `:openai_responses_v1` when the envelope schema stays the same under
+  OpenAI strict mode: every object property required, no other properties, and
+  only `type`, `properties`, `required`, `additionalProperties`, `items`,
+  `anyOf`, `enum`, `minItems`/`maxItems`, numeric bounds, `pattern`,
+  `description` and `title`. The envelope is validated either way.
 
   ## Reasoning
 
@@ -152,8 +157,9 @@ defmodule ExAgent.Models.ReqLLM do
   OpenRouter routing and attribution, and Responses `:store` only for
   `:text_v1`; anything else rejects. Non-empty provider-option defaults from
   application configuration or model `extra` reject before IO.
-  `:prompt_cache` (OpenRouter `true` or `[ttl: "5m" | "1h"]`, OpenAI
-  `[key: key]`) is a cost optimization outside the binding.
+  `:prompt_cache` (OpenRouter `true` or `[ttl: "5m" | "1h"]`, OpenAI `true` or
+  `[key: key]`; any other provider rejects it in `new/1`) is a cost optimization
+  outside the binding.
   """
   @behaviour ExAgent.Model
   alias Elixir.ReqLLM, as: Backend
@@ -243,9 +249,10 @@ defmodule ExAgent.Models.ReqLLM do
   120,000), `:foreign_history` (`:reject` or `:portable`), `:prompt_cache`,
   `:provider_options` and `:http_options`. Unknown, duplicate or missing options,
   values of the wrong type, a model the catalogue cannot resolve, a profile that
-  contradicts the catalogue and an unsupported reasoning mode or effort raise
-  `ArgumentError`, offline and without reading credentials. The result stores
-  the resolved profile and reasoning mode.
+  contradicts the catalogue, an unsupported reasoning mode or effort and a
+  `:prompt_cache` the provider cannot honour raise `ArgumentError`, offline and
+  without reading credentials. The result stores the resolved profile and
+  reasoning mode.
   """
   @spec new(keyword()) :: t()
   def new(opts) do
@@ -324,7 +331,29 @@ defmodule ExAgent.Models.ReqLLM do
     mode = resolve_mode!(model.reasoning_mode, profile, resolved)
     model = %{model | profile: profile, reasoning_mode: mode}
     validate_effort!(model, resolved)
+    validate_prompt_cache!(model.prompt_cache, resolved.provider)
     model
+  end
+
+  # The request repeats this check as a guard for structs built without `new/1`.
+  defp validate_prompt_cache!(cache, provider) do
+    PromptCache.resolve!(cache, provider)
+    :ok
+  catch
+    {:req_llm_adapter, _reason} ->
+      expectation =
+        case provider do
+          :openrouter ->
+            ~s(nil, a boolean or [ttl: "5m" | "1h"] for :openrouter)
+
+          :openai ->
+            "nil, a boolean or [key: a 1..256-byte string] for :openai"
+
+          other ->
+            "nil or false for #{inspect(other)} (prompt caching supports :openrouter and :openai)"
+        end
+
+      ExAgent.Options.invalid!(@label, :prompt_cache, expectation)
   end
 
   defp resolve_profile!(:auto, resolved), do: catalogue_profile(resolved)
@@ -1134,6 +1163,11 @@ defmodule ExAgent.Models.ReqLLM do
            do: fail!({:unsupported_options, kind})
   end
 
+  # Without `strict: true`, Responses models can drop the mandatory envelope (GPT-6
+  # Luna does on parallel calls); the envelope is still checked after decoding.
+  defp strict_tool?(%{profile: :openai_responses_v1}, wire), do: Envelope.strict?(wire)
+  defp strict_tool?(_model, _wire), do: false
+
   defp options!(model, resolved, settings, params, endpoint, definitions, credential) do
     unless settings.extra == %{}, do: fail!({:unsupported_options, :extra})
 
@@ -1149,7 +1183,7 @@ defmodule ExAgent.Models.ReqLLM do
           name: tool.name,
           description: tool.description || "",
           parameter_schema: Map.fetch!(definitions, tool.name).wire,
-          strict: false,
+          strict: strict_tool?(model, Map.fetch!(definitions, tool.name).wire),
           callback: fn _ -> {:error, :execution_owned_by_exagent} end
         )
       end)
@@ -1353,7 +1387,7 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
-  defp message!(%Message.Request{} = request, resolved, _, _) do
+  defp message!(%Message.Request{} = request, resolved, _, model) do
     prefix =
       if is_binary(request.instructions),
         do: [%BackendMessage{role: :system, content: [Content.text(request.instructions)]}],
@@ -1365,7 +1399,7 @@ defmodule ExAgent.Models.ReqLLM do
           %BackendMessage{role: :system, content: text_content!(text)}
 
         %Part.User{content: content} ->
-          %BackendMessage{role: :user, content: user_content!(content, resolved)}
+          %BackendMessage{role: :user, content: user_content!(content, resolved, model.profile)}
 
         %Part.ToolReturn{} = part ->
           tool_result(part.tool_call_id, part.tool_name, part.content, part.status != :succeeded)
@@ -1630,9 +1664,9 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp text_content!(text) when is_binary(text), do: [Content.text(text)]
   defp text_content!(_), do: fail!({:unsupported, :request_part})
-  defp user_content!(text, _) when is_binary(text), do: [Content.text(text)]
+  defp user_content!(text, _, _) when is_binary(text), do: [Content.text(text)]
 
-  defp user_content!(parts, resolved) when is_list(parts) do
+  defp user_content!(parts, resolved, profile) when is_list(parts) do
     Enum.map(parts, fn part ->
       part = Continuation.metadata!(part)
 
@@ -1642,8 +1676,12 @@ defmodule ExAgent.Models.ReqLLM do
 
         %{"type" => "image_url", "url" => url} when is_binary(url) and map_size(part) == 2 ->
           image_allowed!(resolved)
-          unless URI.parse(url).scheme in ["http", "https", "data"], do: fail!(:invalid_image_url)
-          Content.image_url(url)
+
+          case URI.parse(url).scheme do
+            scheme when scheme in ["http", "https"] -> Content.image_url(url)
+            "data" -> data_image!(url)
+            _ -> fail!(:invalid_image_url)
+          end
 
         %{"type" => "image", "data" => data, "media_type" => media}
         when is_binary(data) and is_binary(media) and map_size(part) == 3 ->
@@ -1661,7 +1699,7 @@ defmodule ExAgent.Models.ReqLLM do
           unless map_size(rest) == 3 and is_binary(filename),
             do: fail!({:unsupported, :request_part})
 
-          document_allowed!(resolved, media)
+          document_allowed!(resolved, profile, media)
 
           case Base.decode64(data) do
             {:ok, bytes} -> Content.file(bytes, filename, media)
@@ -1674,17 +1712,37 @@ defmodule ExAgent.Models.ReqLLM do
     end)
   end
 
-  defp user_content!(_, _), do: fail!({:unsupported, :request_part})
+  defp user_content!(_, _, _), do: fail!({:unsupported, :request_part})
 
-  # Providers whose stock ReqLLM encoding sends documents; OpenAI Chat and most
+  # Stock sends an `image_url` as a URL source, and Anthropic rejects `data:` URLs
+  # there (HTTP 400). Inline bytes take each provider's native form instead
+  # (OpenAI Chat and Responses send the same data URL back).
+  defp data_image!("data:" <> rest) do
+    with [meta, payload] <- String.split(rest, ",", parts: 2),
+         [media | params] <- String.split(meta, ";"),
+         true <- String.starts_with?(media, "image/") and List.last(params) == "base64",
+         {:ok, bytes} <- Base.decode64(payload, ignore: :whitespace, padding: false) do
+      Content.image(bytes, media)
+    else
+      _ -> fail!(:invalid_image_url)
+    end
+  end
+
+  defp data_image!(_url), do: fail!(:invalid_image_url)
+
+  # Transports whose stock ReqLLM encoding sends documents: OpenRouter, Anthropic,
+  # Google and OpenAI Responses (`input_file`). OpenAI Chat and most
   # OpenAI-compatible transports accept only image attachments.
   @document_providers [:openrouter, :anthropic, :google]
 
-  defp document_allowed!(resolved, media) do
-    unless media == "application/pdf" and resolved.provider in @document_providers and
+  defp document_allowed!(resolved, profile, media) do
+    unless media == "application/pdf" and document_transport?(resolved.provider, profile) and
              :pdf in ((resolved.modalities || %{})[:input] || []),
            do: fail!({:unsupported, :modality})
   end
+
+  defp document_transport?(:openai, profile), do: profile == :openai_responses_v1
+  defp document_transport?(provider, _profile), do: provider in @document_providers
 
   defp image_allowed!(resolved) do
     unless :image in ((resolved.modalities || %{})[:input] || []),

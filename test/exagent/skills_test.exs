@@ -402,6 +402,14 @@ defmodule ExAgent.SkillsTest do
       assert agent.instructions == plain.instructions
       assert Enum.map(agent.tools, & &1.name) == ["load_skill", "go"]
 
+      # Each request adds one constant line after the agent's instructions.
+      pid = self()
+      model = %Test{script: [observe(pid, "done")]}
+      assert {:ok, _} = ExAgent.run(%{agent | model: model}, "hi")
+      assert_receive {:request, _tools, [%Request{parts: parts}]}
+      systems = for %Part.System{content: text} <- parts, do: text
+      assert systems == ["Base.", ExAgent.Skills.Gate.instruction()]
+
       assert [%ExAgent.Skills.Gate{gates: %{"go" => ["beta"]}}, ExAgent.Skills.Restore] =
                agent.capabilities
 

@@ -494,7 +494,7 @@ run that started it: that run's deadline, usage limits and cancellation do not
 apply, and permissions see only the start. Job output reaches the model as a
 user message marked as data; treat it as untrusted, like any tool result. For a
 dashboard, `ExAgent.Jobs.list(MyApp.Jobs, status: :running, limit: 10)` returns
-up to ten active jobs, newest first. `ExAgent.Jobs` documents every return
+`{:ok, jobs}` with up to ten active jobs, newest first, or `{:error, :unavailable}`. `ExAgent.Jobs` documents every return
 value, the timeout and result-encoding rules, and failure texts.
 
 ## Cancel and checkpoint

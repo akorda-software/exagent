@@ -1,0 +1,135 @@
+"""Explicit paid opt-in; private child environment; optional in-memory dotenv.
+
+Suites:
+  qualification (default)  per-profile cases of entry.exs for one --model
+  integration              test/exagent/scenarios/real_providers_test.exs for --providers
+
+Only the keys of the selected providers reach the child, and they are redacted
+from everything it prints. Without --live or --offline-check nothing runs.
+"""
+
+import argparse
+import os
+import pathlib
+import stat
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent
+REPO = ROOT.parents[2]
+KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+}
+ALLOWED = [
+    "PATH",
+    "LANG",
+    "HOME",
+    "MIX_HOME",
+    "MIX_ARCHIVES",
+    "HEX_HOME",
+    "MIX_REBAR3",
+    "REBAR_CACHE_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "MIX_BUILD_PATH",
+    "MIX_DEPS_PATH",
+    "ERL_FLAGS",
+    "HEX_OFFLINE",
+]
+
+
+def provider_of(model):
+    """`openai:gpt-6-luna` is a direct provider; a `vendor/slug` goes through OpenRouter."""
+    return model.split(":", 1)[0] if ":" in model else "openrouter"
+
+
+def read_dotenv(path, names):
+    path = pathlib.Path(path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600, f"{path} must be mode 0600"
+    found = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        name, sep, value = line.partition("=")
+        if sep and name.strip() in names:
+            assert name.strip() not in found, f"{name.strip()} is defined twice in {path}"
+            found[name.strip()] = value.strip().strip("\"'")
+    return found
+
+
+def main():
+    if "--live" not in sys.argv and "--offline-check" not in sys.argv:
+        print(
+            "No Model IO: pass --live or --offline-check explicitly.", file=sys.stderr
+        )
+        return 64
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--dotenv")
+    parser.add_argument("--suite", choices=["qualification", "integration"], default="qualification")
+    parser.add_argument("--providers", default="openai")
+    opts, args = parser.parse_known_args()
+    live = "--live" in args
+    assert not (live and "--offline-check" in args)
+    # The child runs from the repository root: paths are the caller's.
+    for flag in ("--artifacts", "--catalog"):
+        if flag in args:
+            i = args.index(flag) + 1
+            args[i] = str(pathlib.Path(args[i]).resolve())
+    assert live or not opts.dotenv, "offline checks never load dotenv"
+
+    if opts.suite == "integration":
+        providers = [p.strip() for p in opts.providers.split(",") if p.strip()]
+        assert providers and all(p in KEYS for p in providers), f"--providers from {sorted(KEYS)}"
+        assert args in (["--live"], ["--offline-check"]), "integration takes no other arguments"
+    else:
+        assert "--model" in args, "--model is required"
+        providers = [provider_of(args[args.index("--model") + 1])]
+        assert providers[0] in KEYS
+
+    env = {k: os.environ[k] for k in ALLOWED if k in os.environ}
+    env.update({"MIX_ENV": "test", "EXAGENT_OFFLINE": "1"})
+    secrets = []
+    if live:
+        names = [KEYS[p] for p in providers]
+        values = {n: os.environ[n] for n in names if os.environ.get(n)}
+        missing = [n for n in names if n not in values]
+        if missing and opts.dotenv:
+            values.update({n: v for n, v in read_dotenv(opts.dotenv, missing).items() if v})
+        missing = [n for n in names if n not in values]
+        assert not missing, f"missing {', '.join(missing)}; use the environment or --dotenv"
+        env.update(values)
+        secrets = list(values.values())
+
+    if opts.suite == "integration":
+        # Offline: compile and skip every case (no keys reach the child).
+        env["EXAGENT_LIVE_PROVIDERS"] = ",".join(providers)
+        command = [
+            "mix",
+            "test",
+            "--include",
+            "integration",
+            "test/exagent/scenarios/real_providers_test.exs",
+        ]
+    else:
+        command = ["mix", "run", str(ROOT / "entry.exs"), *args]
+
+    result = subprocess.run(
+        command, cwd=REPO, env=env, capture_output=True, text=True, timeout=1800
+    )
+    output = result.stdout + result.stderr
+    for secret in secrets:
+        output = output.replace(secret, "[REDACTED]")
+    if "--artifacts" in args:
+        artifact = pathlib.Path(args[args.index("--artifacts") + 1])
+        if artifact.is_dir():
+            # Do not overwrite a prior execution's log when directory reuse is rejected.
+            log = artifact / "process.log"
+            if not log.exists():
+                log.write_text(output)
+    print(output)
+    return result.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

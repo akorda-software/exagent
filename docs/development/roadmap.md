@@ -45,9 +45,67 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   2.457 pruebas, 36 exclusiones, 0 fallos, todos los gates; gen-live 8/8
   (`.exagent-local/checks/claude-final2/`). Desde la matriz de consumidores
   solo cambiaron documentación, ejemplos y locks de test, no `lib/`.
+- **G3, perfiles de la biblioteca contra APIs directas (2026-11-24):** el arnés
+  pasa a `test/support/live_qualification/` y cualifica cada perfil de K7 contra
+  su API con claves directas (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`; OpenRouter
+  solo si se elige). OpenAI `openai:gpt-6-luna` (`:openai_responses_v1`, effort
+  `low`) 14/14 con 17 admisiones; Anthropic `anthropic:claude-haiku-5-5`
+  (`:anthropic_messages_v1`, reasoning desactivado) 12/12 con 15. Con effort
+  `low` Luna no devolvió reasoning, así que el reenvío se cualifica aparte con
+  `--reasoning-effort high`: el proveedor aceptó el reasoning cifrado reenviado
+  (OpenAI, `tools_sync` y `tools_stream`) y el thinking firmado (Anthropic,
+  `tools_sync`, `tools_stream_text` y `tools_stream`). Un diagnóstico con un
+  problema que exige razonar mostró reasoning reproducible en `sync`,
+  `stream_text` y `stream` en ambos: los casos sin reasoning eran decisión del
+  modelo, no pérdida. `real_providers_test.exs` 15/15 (8 OpenAI, 7 Anthropic),
+  incluidos el camino de getting started (`model: "provider:id"` con la clave del
+  entorno) y un historial restaurado desde JSON entre dos turnos reales. La suite
+  devolvía `{:skip, _}` desde `setup`, que ExUnit 1.20 trata como fallo: ahora
+  usa tags `skip`. Tokens de reasoning `available` en Responses; Anthropic no
+  los informa y el coste de OpenAI queda `partial` (límite upstream ya
+  documentado). Coste del arnés: unos 16.800 tokens de entrada y 1.500 de
+  salida (≈ USD 0,003). Evidencia en `.exagent-local/checks/g3-live/20261124T174641Z/`.
+  La migración de ChatApp destapó dos huecos de contrato, ya cerrados:
+  `prompt_cache` se valida contra el provider en `Models.ReqLLM.new/1`
+  (`ArgumentError`, antes un `RequestError` en la primera petición) y PDF llega a
+  OpenAI en `:openai_responses_v1` como `input_file` stock. El caso real
+  `PDF document input` pasa con OpenAI y Anthropic directos: la suite queda en
+  17/17 sin OpenRouter (9 OpenAI, 8 Anthropic).
+  **ChatApp (35 escenarios) contra las APIs directas:** ola final con una huella
+  única. Luna 23/23 smoke, 4/4 skills, 4/4 features y 4/4 complex. Haiku 22/22
+  smoke (08 no aplica: sin salida nativa), 4/4 skills, 3/3 features (33 no
+  aplica: `prompt_cache` no admite `:anthropic`) y complex 4/4 tras corregir el
+  arnés. La migración destapó tres defectos más de la biblioteca, corregidos con
+  regresión y caso real:
+  - Luna omitía el sobre de tools en llamadas paralelas sin `strict` (0/18 en
+    sondas). Ahora Responses envía `strict: true` cuando el schema lo admite.
+  - Con una instrucción que restringía tools, Luna no cargaba la skill (0/3).
+    `Skills.Gate` añade una línea constante (3/3).
+  - Anthropic respondía 400 a un `image_url` con URL `data:`. El adapter lo envía
+    ahora como bytes.
+
+  Correcciones del arnés, sin tocar oráculos:
+  - el 27 admite las tres ramas antes de la pausa paralela (`max_concurrency: 3`);
+  - la entrada de los pasos mapeados es un dato, no una orden: con «Process the
+    verified order value.» Haiku seguía el turno de usuario y no la instrucción
+    del paso (1/8 en sonda, con el `system` presente; 8/8 con la entrada nueva).
+
+  Todos los intentos rojos quedan registrados. Reserva de los ledgers: 1.015
+  admisiones (USD 10,15 a 0,01; no es factura). Escaneo de claves en 912
+  artefactos: 0 valores. `real_providers_test.exs` 23/23 (12 OpenAI, 11
+  Anthropic; los 22 casos de OpenRouter, saltados), con un caso nuevo de K3:
+  `{:tool_error, _}` vuelve como resultado de error (`is_error` en Anthropic) y
+  los dos proveedores lo aceptan. Offline, `bin/check --partitions 9` da 2.460
+  pases y 59 exclusiones. Evidencia en
+  `.exagent-local/checks/g3-chatapp-20261124T194853Z/`.
+  **Pendiente de G3, sin proveedor de modelo en la ruta crítica:** la medida
+  real de 5 minutos del chat generado (F1.4) y MCP stdio contra servidores reales
+  (K2).
 - **Fase actual:** revisión final y segunda ola (documentación y API) unidas;
-  G2 repetida sobre las fuentes finales. G3 y G4 esperan autorización por
-  separado. F3.4 y Gemini (K7.5) pasan a 3.1.
+  G2 repetida sobre las fuentes finales. G3 de proveedores hecha con las APIs
+  directas de OpenAI y Anthropic (perfiles de K7 y ChatApp). Quedan la medida
+  real de F1.4 y MCP stdio con servidores reales (K2). G4 espera autorización.
+  F3.4 y Gemini (K7.5) pasan a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -74,11 +132,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11 pasan a 3.1) |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6; K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3) (K7.5 Gemini: 3.1) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; medición real en G3. F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
-| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 y G4 pendientes de autorización. |
+| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; medida real de F1.4 pendiente (G3). F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
+| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; quedan la medida real de F1.4 y MCP stdio real (K2). G4 pendiente de autorización. |
 
 ### Revisión final de la candidata (2026-11-24)
 
@@ -337,7 +395,9 @@ coordinador.
 
 **Pendiente:** C4 (aprobación síncrona resuelta antes de lanzar la tarea, con
 `{:tool_admission_timeout, n}`) pasa a 3.1 como corrección; hoy una espera larga
-da `:unknown`. La aceptación de `is_error` en proveedores reales queda para G3.
+da `:unknown`. `is_error` en proveedores reales: aceptado en G3 (caso real
+`tool error result continues the run` con OpenAI y Anthropic, y caso 19 de
+ChatApp).
 
 **Evidencia:** `tool_result_contract_test.exs` (tool_error sin gastar
 reintentos, tabla fuera de contrato, causa fuera del historial y del turno
@@ -672,8 +732,11 @@ cambios).
 **Pendiente:**
 - K7.5 Gemini (`:gemini_v1` y su `kind` reservados): 3.1.
 - K7.6b funciones de salida: 3.x.
-- K7.7 cualificación real por perfil y getting started con proveedores reales:
-  en G3, solo con autorización del autor.
+- K7.7 cualificación real por perfil: `:openai_responses_v1` y
+  `:anthropic_messages_v1` cualificados contra sus APIs, con reenvío de
+  reasoning, getting started validado con OpenAI y Anthropic, y ChatApp entero
+  sobre los dos (ver el estado de G3). `:chat_tools_v1` y `:openrouter_chat_tools_v1` no se han repetido
+  contra APIs reales en 3.0 (sus recibos son de 2.x, vía OpenRouter).
 - Eventos y spans con `exagent.model.profile`/`exagent.reasoning_mode`: K5.
 
 **Evidencia:** `req_llm_profile_contract_test.exs` (Fallback salta `:routing`
@@ -841,7 +904,9 @@ plantillas coinciden con main. Recibo en
   `compile`. Recibo archivado en main, `.exagent-local/checks/lane-g2/consumers/summary.term`.
   La [verificación](verification.md#consumidores-de-bytes-del-paquete) describe los artefactos.
 - **G3. Aceptación real.** ChatApp con proveedores reales y los perfiles de K7.
-  Requiere la autorización del usuario porque tiene coste.
+  Requiere la autorización del usuario porque tiene coste. Por defecto usa las
+  APIs directas: OpenAI `openai:gpt-6-luna` y, opcional, Anthropic
+  `anthropic:claude-haiku-5-5`; las claves van en el `.env` de la raíz (0600).
 - **G4. Publicación.** `bin/release-check v3.0.0 --prepare`, y luego commit,
   tag, push y Hex como pasos separados, cada uno con autorización expresa.
 
