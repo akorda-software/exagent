@@ -187,7 +187,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6 (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
+| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 Runtime v1, F3.1–F3.4, F4 E1–E3 y prompt, y F5 implementados |
 | G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). G4 pendiente de autorización. |
 
 ### Revisión final de la candidata (2026-11-24)
@@ -888,6 +888,15 @@ decisiones del coordinador: [F1](specs/F1-installer.md), [F2](specs/F2-dashboard
 Evidencia en `continuation_server_test.exs` (dos escritores, carrera de create,
 cancelación de cola y resume directo), `store_test.exs` y `store/postgres_test.exs`
 (revisión obsoleta e idempotencia).
+
+**F3.4 hecho (2026-11-24).** `registry: :global | {módulo, opts}` en
+Conversations con el behaviour `ExAgent.Conversations.Registry`; un registro de
+clúster exige continuación durable en un Store atómico y durable, y al sanar una
+partición el dueño descartado termina su run, cancela la cola y para con
+`{:shutdown, :superseded}` (`conversations_cluster_test.exs` con tres peers,
+design §12; `bin/check --partitions 9` con 2.529 pruebas y 73 exclusiones,
+`.exagent-local/checks/20261124T232441Z-1463506/`).
+
 En main, `bin/check --partitions 9` pasó con 2.375 pruebas y 36 exclusiones,
 incluidos los gates de documentación y paquete
 (`.exagent-local/checks/20261124T111618Z-942430/`). Las siete pruebas del
@@ -926,7 +935,7 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   parada por inactividad. Evidencia en `conversations_test.exs` (100 llamadas
   concurrentes, crash, cola y timeout), `continuation_server_test.exs`
   (restauración pausada y reintento tras valla), `server_checkpoint_contract_test.exs`
-  (checkpoint pendiente) y `runtime_test.exs` (proyección). Registro global F3.4 en 3.1.
+  (checkpoint pendiente) y `runtime_test.exs` (proyección). Registro global F3.4 hecho en 3.0 (abajo).
   En main, `bin/check --partitions 9` pasó con 2.400 pruebas y 36 exclusiones.
   Pasaron ExDoc, enlaces, comparación byte a byte del TAR y aislamiento del
   paquete (`.exagent-local/checks/20261124T120146Z-1337631/`). Sigue F1.

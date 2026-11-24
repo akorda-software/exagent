@@ -706,6 +706,18 @@ y `Conversations.call/4` reintenta. La parada del host emite la cancelación de
 la petición activa y de la cola, y `:server_stopped` con `:stopped`. Runtime v1
 expone el tiempo monotónico transcurrido en milisegundos y el número de adjuntos.
 
+Con `registry: :global`, o un adaptador `{módulo, opts}` de
+`ExAgent.Conversations.Registry`, el nombre del dueño vale en todo el clúster
+conectado y `ensure/3` arranca el dueño en el nodo que llama. El registro es
+best effort y el Store arbitra: un registro de ámbito `:cluster` exige una
+continuación durable sobre un Store atómico y durable, así que en una partición
+cada lado puede activar la conversación, pero cada turno lo confirma como mucho
+un dueño y el otro recibe `:superseded` antes de cualquier IO de modelo o tool.
+Al sanar, la resolución de `:global` conserva el dueño del nodo de nombre menor,
+sin IO de Store, y avisa al otro con `{:exagent_conversation_superseded, kept}`
+en lugar de matarlo: termina el run en curso, cuyos efectos pueden haber
+ocurrido, cancela su cola sin arrancarla y para con `{:shutdown, :superseded}`.
+
 Runtime v1 enumera Server, Session y Jobs por nodo, kind y namespace. El detalle
 consulta memoria y proyecta antes del salto de nodo. Solo `pending/2` consulta
 el Store. El host autoriza al operador y controla cualquier MFA de redacción.
@@ -1511,9 +1523,19 @@ Reabrir uno exige una entrada en el registro de decisiones.
   cuyo resultado no está confirmado.
 - **Sin fork ni parche de ReqLLM** (principio 6).
 - **Servidor MCP, A2A y distribución entre nodos:** fuera del núcleo actual; el
-  [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
+  [roadmap](../development/roadmap.md) los evalúa como funciones posteriores. De
+  la distribución, 3.0 solo trae el registro de Conversations en el clúster
+  (F3.4): sin colocación por hash, recuperación automática tras la caída de un
+  nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Registro de Conversations en el clúster (F3.4)
+- **Problema:** Conversations solo nombraba dueños en el nodo local. En un clúster, cada nodo activaba su propio dueño de la misma conversación y el host tenía que montar el enrutado; con `:global` a pelo, la resolución por defecto mata uno de los dos al sanar una partición, quizá a mitad de un turno con efectos.
+- **Decisión:** opción `registry: :local | :global | {módulo, opts}`, con el behaviour público `ExAgent.Conversations.Registry` (`child_specs/2`, `via/2`, `whereis/2`, `scope/0`). `:local` es el Registry particionado de siempre; `:global` registra con `:global.register_name/3` y una resolución propia que conserva el dueño del nodo de nombre menor y avisa al otro. La configuración sigue en el Registry local del gestor en todos los modos. Un registro `:cluster` exige continuación `durability: :durable` sobre un Store `%{continuation: :atomic, durability: :durable}` y `ensure/3` lanza `ArgumentError` si no, porque el registro es best effort y solo la valla del Store (F3.2) impide confirmar dos veces un turno. El Server avisado para enseguida si no tiene run; si lo tiene, lo termina, cancela la cola con `"superseded"` y para con `{:shutdown, :superseded}`, que `call/4` ya trata como no entrega. `whereis/2` comprueba en el nodo del dueño que sigue vivo e inicializado.
+- **Alternativas:** la resolución por defecto de `:global` (mata a mitad de un efecto); elegir el dueño por revisión del Store (IO dentro del lock de `:global`, y la valla ya rechaza al atrasado en su siguiente turno); recargar en sitio al superado (la spec F3 ya decidió parar); Horde o `:syn` como dependencia (caben como adaptador del host).
+- **Impacto y migración:** aditivo. `Conversations.via/2` lanza `ArgumentError` con un gestor que no está arrancado, y `whereis/2` deja de devolver un dueño ya salido. Sin cambios en formatos persistidos. Límites: el dueño arranca en el nodo que llama; sin colocación, recuperación automática ni Jobs distribuidos.
+- **Evidencia:** `conversations_cluster_test.exs`, con tres peers (un nodo Store oculto y dos dueños que lo usan por `:erpc`): `ensure` concurrente en ambos nodos da un dueño; el otro nodo enruta al dueño remoto; partido, cada lado activa el suyo, uno confirma y el otro queda `:superseded` sin llamadas al modelo; al sanar queda el de A, el de B termina su turno, cancela el encolado y para; la siguiente llamada en A reintenta sobre un dueño restaurado con los cuatro turnos. Además, el aviso en un Server ocioso y en uno con run, y opciones inválidas o un clúster sin continuación durable. Las sondas sin aviso, drenando la cola, matando en la resolución y sin el requisito hacen fallar sus pruebas. `bin/check --partitions 9` (2.529 pruebas, 73 exclusiones).
 
 ### 2026-11-24 — Datos desde tools y eventos de hijos (K4/K5 corte 11)
 - **Problema:** una tool no tenía canal para progreso o datos de UI (filas parciales, estado de una búsqueda) sin meterlos en su resultado, que entra en la historia; y un subagente de `run_child/4` corría a oscuras: su texto, tools y pasos no llegaban al stream ni a los suscriptores del Server.

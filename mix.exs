@@ -184,6 +184,8 @@ defmodule ExAgent.MixProject do
         "Stateful Runtime": [
           ExAgent.Server,
           ExAgent.AgentSupervisor,
+          ExAgent.Conversations,
+          ExAgent.Conversations.Registry,
           ExAgent.Server.Snapshot,
           ExAgent.Jobs,
           ExAgent.Jobs.Job

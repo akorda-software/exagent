@@ -15,7 +15,7 @@ Until the release gates pass, `main` makes no support promise beyond 2.3.0.
 
 - **Candidate contracts and migration:** see the grouped [release notes](changelog.md)
   and [2.x upgrade guide](guides/migration.md#upgrade-from-2x-to-30).
-- **Reviewed base (2026-11-24):** 2,524 offline tests, 73 excluded, with
+- **Reviewed base (2026-11-24):** 2,529 offline tests, 73 excluded, with
   strict docs, links, package identity and isolation checked, after a final
   independent review. The package installs and passes its smoke cases in four
   clean consumer graphs, and the generated Phoenix chat passes eight consumer

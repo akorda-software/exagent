@@ -1,11 +1,18 @@
 defmodule ExAgent.Conversations do
   @moduledoc """
-  Supervise temporary, lazily restored conversation Servers on this node.
+  Supervise temporary, lazily restored conversation Servers.
   Keys are `{namespace, agent_id}` using the same identity rules as Server.
   The `:server` factory receives the key as its first argument.
+
+  `:registry` names the owners: `:local` (default) on this node, `:global`
+  across the connected cluster, or a `{module, opts}` adapter of
+  `ExAgent.Conversations.Registry`. A cluster registry requires durable,
+  atomic continuations; see that behaviour for the netsplit guarantees.
+  Owners start on the node that calls `ensure/3`.
   """
   use Supervisor
   alias ExAgent.{CallTimeout, Server}
+  alias ExAgent.Conversations.{GlobalRegistry, LocalRegistry}
 
   @type key :: {String.t() | nil, String.t()}
 
@@ -33,9 +40,7 @@ defmodule ExAgent.Conversations do
              match?({m, f, a} when is_atom(m) and is_atom(f) and is_list(a), factory),
            do: raise(ArgumentError, "expected a unary :server function or MFA")
 
-    unless Keyword.get(opts, :registry, :local) == :local,
-      do: raise(ArgumentError, "expected :local registry")
-
+    {adapter, adapter_opts} = registry!(Keyword.get(opts, :registry, :local))
     partitions = Keyword.get(opts, :partitions, System.schedulers_online())
 
     config =
@@ -43,25 +48,51 @@ defmodule ExAgent.Conversations do
        [
          idle_timeout: CallTimeout.validate!(Keyword.get(opts, :idle_timeout, 900_000)),
          hibernate_after: CallTimeout.validate!(Keyword.get(opts, :hibernate_after, 15_000))
-       ]}
+       ], adapter}
 
-    children = [
-      {Registry,
-       keys: :unique, name: registry(name), partitions: partitions, meta: [server: config]},
-      {PartitionSupervisor,
-       child_spec: DynamicSupervisor, name: partitions_name(name), partitions: partitions}
-    ]
+    children =
+      [
+        {Registry,
+         keys: :unique, name: registry(name), partitions: partitions, meta: [server: config]}
+      ] ++
+        adapter.child_specs(name, adapter_opts) ++
+        [
+          {PartitionSupervisor,
+           child_spec: DynamicSupervisor, name: partitions_name(name), partitions: partitions}
+        ]
 
     Supervisor.init(children, strategy: :rest_for_one)
   end
 
-  @doc "Local registered address of the conversation."
-  def via(name, key), do: {:via, Registry, {registry(name), key}}
+  defp registry!(:local), do: {LocalRegistry, []}
+  defp registry!(:global), do: {GlobalRegistry, []}
 
-  @doc "Look up an initialized local owner."
+  defp registry!({mod, opts} = registry) when is_atom(mod) and is_list(opts) do
+    _ = Code.ensure_loaded(mod)
+
+    if Enum.all?([child_specs: 2, via: 2, whereis: 2, scope: 0], fn {f, a} ->
+         function_exported?(mod, f, a)
+       end) and mod.scope() in [:node, :cluster],
+       do: registry,
+       else: raise(ArgumentError, "expected an ExAgent.Conversations.Registry adapter")
+  end
+
+  defp registry!(_),
+    do: raise(ArgumentError, "expected :local, :global or a {module, opts} :registry")
+
+  @doc "Registered address of the conversation in the configured registry."
+  def via(name, key) do
+    case configuration(name) do
+      {:ok, {_, _, adapter}} -> adapter.via(name, key)
+      {:error, :unavailable} -> raise ArgumentError, "unknown Conversations #{inspect(name)}"
+    end
+  end
+
+  @doc "Look up an initialized owner, on this node or, with a cluster registry, another."
   def whereis(name, key) do
-    with pid when is_pid(pid) <- GenServer.whereis(via(name, key)),
-         :server <- ExAgent.Runtime.Index.kind(pid) do
+    with {:ok, {_, _, adapter}} <- configuration(name),
+         pid when is_pid(pid) <- adapter.whereis(name, key),
+         :server <- kind(pid) do
       pid
     else
       _ -> nil
@@ -69,6 +100,21 @@ defmodule ExAgent.Conversations do
   rescue
     ArgumentError -> nil
   end
+
+  defp kind(pid) when node(pid) == node(), do: owner_kind(pid)
+
+  # A cluster registry can name an owner on another node.
+  defp kind(pid) do
+    :erpc.call(node(pid), __MODULE__, :owner_kind, [pid], 5_000)
+  catch
+    _, _ -> nil
+  end
+
+  @doc false
+  def owner_kind(pid), do: if(Process.alive?(pid), do: ExAgent.Runtime.Index.kind(pid))
+
+  @doc false
+  def registry_name(name), do: registry(name)
 
   @doc "Return the current owner, or start one. Set create: false to require stored state."
   @spec ensure(atom(), key(), keyword()) :: {:ok, pid()} | {:error, term()}
@@ -107,7 +153,7 @@ defmodule ExAgent.Conversations do
   end
 
   defp start_owner(name, {namespace, id} = key, create) do
-    with {:ok, {factory, lifecycle}} <- configuration(name) do
+    with {:ok, {factory, lifecycle, adapter}} <- configuration(name) do
       opts =
         case factory do
           {m, f, args} -> apply(m, f, [key | args])
@@ -122,13 +168,27 @@ defmodule ExAgent.Conversations do
                  "conversation Server options must match namespace and agent_id"
                )
 
+      # A registry shared by nodes is best effort: only an atomic, durable
+      # continuation Store arbitrates two owners of one conversation.
+      if adapter.scope() == :cluster and
+           not (match?(%{durability: :durable}, Keyword.get(opts, :continuation)) and
+                  match?(
+                    %{continuation: :atomic, durability: :durable},
+                    ExAgent.Store.capabilities(Keyword.get(opts, :store))
+                  )),
+         do:
+           raise(
+             ArgumentError,
+             "a cluster registry requires a durable :continuation on an atomic, durable Store"
+           )
+
       options =
         opts
         |> Keyword.merge(lifecycle)
         |> Keyword.merge(
           agent_id: id,
           namespace: namespace,
-          name: via(name, key),
+          name: adapter.via(name, key),
           missing: if(create, do: :create, else: :error)
         )
 

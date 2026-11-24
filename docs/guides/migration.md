@@ -384,7 +384,9 @@ handle `:server_stopped` with reason `:idle`, `:superseded` or `:stopped`. When 
 returns a superseded `CheckpointError`, reconcile its retained outcome. Runtime
 inspection clients now receive integer elapsed milliseconds and attachment counts.
 `Coordination.handoff(session, to)` is removed: call `ExAgent.Session.handoff/3`,
-which also accepts `:timeout`.
+which also accepts `:timeout`. `ExAgent.Conversations.via/2` raises
+`ArgumentError` for a manager that is not running; resolve the address after
+starting it, or use `whereis/2`, which returns `nil`.
 
 ## Older upgrades
 

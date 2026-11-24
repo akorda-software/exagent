@@ -149,6 +149,8 @@ defmodule ExAgent.Server do
               continuation_checkpoint_error: nil,
               continuation_abort_run_id: nil,
               continuation_abort_request_id: nil,
+              # a cluster registry kept another owner while a run was active
+              superseded_by: nil,
               observability: nil,
               # bounded replay buffer of published events (nil when disabled)
               event_buffer: nil,
@@ -949,7 +951,10 @@ defmodule ExAgent.Server do
         end
 
       reply = with {:ok, _} <- cancelled, do: :ok
-      {:reply, reply, state}
+
+      if superseded?(state),
+        do: {:stop, {:shutdown, :superseded}, reply, state},
+        else: {:reply, reply, state}
     end
   end
 
@@ -961,9 +966,16 @@ defmodule ExAgent.Server do
     result = failure(cur, :cancelled, :cancelled)
     state = finish(state, result, :server_request_cancelled, :last_progress)
 
-    if state.status == :superseded,
-      do: {:stop, {:shutdown, :superseded}, {:error, state.checkpoint_error}, state},
-      else: {:reply, :ok, state}
+    cond do
+      state.status == :superseded ->
+        {:stop, {:shutdown, :superseded}, {:error, state.checkpoint_error}, state}
+
+      superseded?(state) ->
+        {:stop, {:shutdown, :superseded}, :ok, state}
+
+      true ->
+        {:reply, :ok, state}
+    end
   end
 
   # Read/control remain available while the last complete revision is unconfirmed.
@@ -1207,6 +1219,17 @@ defmodule ExAgent.Server do
     end
   end
 
+  # A cluster registry kept another owner after a partition healed. A run in
+  # progress finishes, since its effects may have happened; queued turns are
+  # cancelled, never started, and the Server stops so callers reach the owner
+  # that was kept. The Store keeps arbitrating what each of them confirmed.
+  def handle_info({:exagent_conversation_superseded, kept}, %{current: nil} = state)
+      when is_pid(kept),
+      do: {:stop, {:shutdown, :superseded}, cancel_superseded(state)}
+
+  def handle_info({:exagent_conversation_superseded, kept}, state) when is_pid(kept),
+    do: {:noreply, %{state | superseded_by: kept}}
+
   def handle_info({:DOWN, ref, :process, pid, _}, %{attachments: attachments} = state)
       when :erlang.map_get(pid, attachments) == ref do
     {:noreply, activity(%{state | attachments: Map.delete(attachments, pid)})}
@@ -1268,8 +1291,13 @@ defmodule ExAgent.Server do
   defp stopped(state, reason),
     do: broadcast(state, :server_stopped, %{request_id: nil}, %{reason: reason})
 
-  defp finish_info(%{status: :superseded} = state), do: {:stop, {:shutdown, :superseded}, state}
-  defp finish_info(state), do: {:noreply, state}
+  defp finish_info(state) do
+    if superseded?(state),
+      do: {:stop, {:shutdown, :superseded}, state},
+      else: {:noreply, state}
+  end
+
+  defp superseded?(state), do: state.status == :superseded or is_pid(state.superseded_by)
 
   defp start_run(state, prompt, opts, reply_to, resume \\ nil) do
     state = activity(state)
@@ -1472,7 +1500,7 @@ defmodule ExAgent.Server do
       GenServer.reply(from, reply)
     end
 
-    if status == :superseded, do: cancel_superseded(state), else: drain(state)
+    if superseded?(state), do: cancel_superseded(state), else: drain(state)
   end
 
   defp snapshot_reply({:error, %CheckpointError{reason: :superseded}} = error, state),

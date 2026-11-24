@@ -103,6 +103,23 @@ its attachment. Each owner admits up to 1024 distinct viewers. Runtime.info
 reports elapsed milliseconds since activity and the current attachment count.
 Reading the projection or history leaves the idle deadline intact.
 
+For a cluster, start the manager with `registry: :global` on each node. An
+owner then has one name across the connected nodes: `ensure/3` on any node
+returns it wherever it runs, or starts one on the calling node. The registry is
+best effort, since during a netsplit each side can activate the same
+conversation. The Store arbitrates, so a cluster registry requires Server options
+with a `:continuation` of `durability: :durable` on a Store whose
+`ExAgent.Store.capabilities/1` is `%{continuation: :atomic, durability:
+:durable}`; `ensure/3` raises `ArgumentError` otherwise. Each turn is then
+confirmed by at most one owner: the other gets `{:error, :superseded}` before
+any model or tool IO and stops. When the partition heals, `:global` keeps the
+owner on the node whose name sorts first. The other one finishes its current
+run, cancels its queued requests with reason `"superseded"`, emits
+`:server_stopped` with `:superseded` and exits with `{:shutdown, :superseded}`.
+`call/4` retries on the owner that was kept, and on a restored one if the
+stopped owner had confirmed turns the kept one had not seen. Another registry
+plugs in as a `{module, opts}` adapter of `ExAgent.Conversations.Registry`.
+
 To name a Server directly under AgentSupervisor, add
 `{Registry, keys: :unique, name: MyApp.Conversations}` to your application's
 supervision tree. Pass `name: {:via, Registry, {MyApp.Conversations, {namespace, id}}}`

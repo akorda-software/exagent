@@ -265,4 +265,4 @@ distribuidos.
   reconcilia de forma explícita); la valla compara contra el snapshot base del turno; la condición
   de inactividad se reevalúa al recibir el temporizador; Sessions bajo Conversations en 3.x.
 - Imprescindible para 3.0: F3.1, F3.2 y F3.3. F3.4 (registro global) entra si no retrasa la
-  ventana; si no, 3.1.
+  ventana; si no, 3.1. Entró en 3.0 el 2026-11-24 (roadmap, fase F).

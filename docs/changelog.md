@@ -144,6 +144,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Local Conversations activate keyed Servers, track attachments and stop idle
   conversations. Snapshot writers use revisions and replay identical saves.
   Runtime inspection exposes redacted summaries and persisted expiration.
+- `ExAgent.Conversations` takes `registry: :local | :global | {module, opts}`
+  (an `ExAgent.Conversations.Registry` adapter). `:global` names owners across
+  connected nodes and requires a durable `:continuation` on an atomic, durable
+  Store; `ensure/3` raises `ArgumentError` otherwise. When a partition heals,
+  the owner that is not kept finishes its current run, cancels its queue with
+  reason `"superseded"` and stops with `{:shutdown, :superseded}`.
+  `Conversations.via/2` raises `ArgumentError` for a manager that is not
+  running, and `whereis/2` no longer returns an owner that already exited.
 - Composition and Flow are stable APIs. Use `steps:`, tagged callback returns
   and `ExAgent.Coordination.Result`. Preserve compatible callback versions for
   in-flight workflow records.
