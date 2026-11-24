@@ -138,7 +138,9 @@ or runs the configuration.
 | `Models.ReqLLM.new/1` accepted any value until the first request | Types and enumerations are checked in `new/1`, offline. |
 | `prompt_cache` on a provider without caching (Anthropic, Google…) returned `{:unsupported, :prompt_cache}` from the first request | `ArgumentError` from `Models.ReqLLM.new/1`, also for an option the provider cannot honour. |
 | `%Compaction.Capability{compactor: Compaction.Summary, opts: opts}` | `Compaction.capability(Compaction.Summary, opts)`; the struct is private. |
-| `MCP.Client.start_link/1` returned `{:invalid_option, key}` for a missing `:command` or a repeated key; stdio accepted `:protocol_version` | `ArgumentError`, also for another transport's key. Stdio always uses `2024-11-05`. |
+| `MCP.Client.start_link/1` returned `{:invalid_option, key}` for a missing `:command` or a repeated key; stdio accepted `:protocol_version` | `ArgumentError`, also for another transport's key. There is no `:protocol_version` option. |
+| Stdio requested MCP `2024-11-05` and accepted any `initialize` result | It requests `2025-06-18` and accepts `2025-06-18`, `2025-03-26` or `2024-11-05`. A result without a `capabilities` object or a `serverInfo` with string `name` and `version` gives `:invalid_initialize`; another revision gives `:unsupported_protocol_version`. |
+| A 2.x record with bound MCP stdio tools restored with `continuation_binding: %{endpoint: e, principal: p}` | Add `protocol_version: "2024-11-05"` to that binding. Without it the client binds `2025-06-18`, the tool fingerprint differs and the record does not restore. New bindings use the default. |
 
 Messages changed to one format, for example
 `unknown or duplicate Models.Fallback options: [:models]` instead of

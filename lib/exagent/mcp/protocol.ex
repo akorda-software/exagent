@@ -26,6 +26,33 @@ defmodule ExAgent.MCP.Protocol do
   # The ExAgent version reported as `clientInfo.version` in `initialize`.
   def client_version, do: @version
 
+  # Stdio requests the HTTP revision. An unbound client accepts a server's answer
+  # with any revision whose tool surface it implements; a bound client pins one.
+  @stdio_protocol_versions ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+  @doc false
+  def stdio_protocol_version, do: hd(@stdio_protocol_versions)
+
+  @doc false
+  def stdio_protocol_versions, do: @stdio_protocol_versions
+
+  @doc false
+  # Shared `initialize` result check: `:invalid_initialize` for a malformed
+  # result, `:unsupported_protocol_version` for a well-formed one in another revision.
+  def initialize_result(
+        %{
+          "protocolVersion" => version,
+          "capabilities" => caps,
+          "serverInfo" => %{"name" => name, "version" => server_version}
+        },
+        accepted
+      )
+      when is_binary(version) and is_map(caps) and is_binary(name) and is_binary(server_version) do
+    if version in accepted, do: {:ok, version}, else: {:error, :unsupported_protocol_version}
+  end
+
+  def initialize_result(_, _), do: {:error, :invalid_initialize}
+
   @doc "Encode a JSON-RPC request (with an `id`) as a newline-terminated binary."
   @spec encode_request(term(), String.t(), map()) :: iodata()
   def encode_request(id, method, params) when is_binary(method) do

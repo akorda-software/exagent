@@ -83,7 +83,9 @@ Un consumidor genérico (Eval, una UI, una cola) necesita hoy varias ramas para 
 6. **MCP.** Los valores de opción pasan a la frontera única (§2.3) en el llamante, como `Server.start_link`.
    El perfil de protocolo **no** cambia en 3.0: el binding persistido de stdio contiene `"2024-11-05"` y pasar
    a `2025-06-18` impediría reanudar registros 2.x; validar el `initialize` de stdio como el de HTTP requiere
-   evidencia con servidores reales (G3). Queda pendiente.
+   evidencia con servidores reales (G3). Queda pendiente. **Revisada el 2026-11-24 con esa evidencia:** stdio
+   pide `2025-06-18` y valida el `initialize`; el binding admite `protocol_version: "2024-11-05"` para
+   restaurar registros 2.x (design §12, «MCP stdio en `2025-06-18`»).
 7. **Entrada interna.** `ExAgent.run_internal/3`, `resume_internal/3`, `run_stream_internal/3` y
    `resume_stream_internal/3` (`@doc false`) aceptan además la fontanería; los usan Server, `run_child/4` y
    `RunStream`. `run_child/4` valida las opciones del llamante como `run/3` y rechaza en vez de descartar.

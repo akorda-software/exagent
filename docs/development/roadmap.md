@@ -104,13 +104,28 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   reanudación por Oban, un único efecto y segunda entrega inerte. Pasa 2/2 con
   Luna (primer turno en 2,6 s) y 2/2 con Haiku (1,6 s). No se mide la descarga en
   frío ni el tiempo humano. Evidencia en `.exagent-local/checks/g3-genlive/`.
-  **Pendiente de G3:** MCP stdio contra servidores reales (K2). Exige ejecutar
-  servidores de terceros descargados.
+  **MCP stdio con servidores reales (K2):** `@modelcontextprotocol/server-everything`
+  2.2.1 y `mcp-server-time` 2026.11.4, oficiales, en bubblewrap sin red, sin home
+  y sin `/run`, pasan el arnés `test/support/mcp_real_servers/` (descubrimiento,
+  schemas reales, llamadas, `isError`, permisos, validación local sin IO y
+  clientes enlazados en `2025-06-18` y `2024-11-05`). Con esa evidencia stdio pide
+  `2025-06-18` y valida el `initialize` (design §12). El arnés del SDK oficial,
+  que seguía esperando `{:error, texto}` para `isError` desde A7, se corrigió y
+  pasa 5/5. Evidencia en `.exagent-local/checks/mcp-real-servers/`;
+  `bin/check --partitions 9` pasa con 2.463 pruebas y 59 exclusiones.
+  **OpenRouter:** `:chat_tools_v1` con `openai/gpt-6-luna` por la URL de
+  OpenRouter pasa 3/3 (`tools_sync`, `tools_stream`, `native_sync`; 5 admisiones).
+  En `real_providers_test.exs`, el agente OpenRouter usaba un mapa sin
+  capacidades de catálogo y ExAgent rechazaba las tools antes de IO (17 rojos):
+  ahora usa la cadena `openrouter:<slug>`, y `EXAGENT_LIVE_OPENROUTER_MODELS`
+  acota los slugs. Con `openai/gpt-5.4-nano` y `google/gemini-3.1-flash-lite`
+  pasan los 5 casos seleccionados. Evidencia en `.exagent-local/checks/g3-openrouter/`.
 - **Fase actual:** revisión final y segunda ola (documentación y API) unidas;
   G2 repetida sobre las fuentes finales. G3 de proveedores hecha con las APIs
-  directas de OpenAI y Anthropic (perfiles de K7, ChatApp y chat generado). Queda
-  MCP stdio con servidores reales (K2). G4 espera autorización.
-  F3.4 y Gemini (K7.5) pasan a 3.1.
+  directas de OpenAI y Anthropic (perfiles de K7, ChatApp y chat generado), MCP
+  stdio con servidores oficiales y OpenRouter. G4 espera autorización. Por
+  decisión del titular (2026-11-24), `prompt_cache` de Anthropic y Gemini (K7.5)
+  entran en 3.0, y la 3.0 no aplaza lo previsto para 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -132,16 +147,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K0 Retirada de legado | hecho |
 | N2 Higiene del código | hecho |
 | K1 Frontera de configuración | hecho (callbacks de streaming en `deps` retirados en K5) |
-| K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; perfil MCP stdio: G3) |
-| K3 Contrato de tools y validación | hecho (C4, aprobación antes del despacho, pasa a 3.1) |
+| K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; MCP stdio en `2025-06-18` con `initialize` validado y servidores oficiales reales, G3) |
+| K3 Contrato de tools y validación | hecho (C4, aprobación antes del despacho: pendiente en 3.0) |
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
-| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11 pasan a 3.1) |
+| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11: pendientes en 3.0) |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6; K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3) (K7.5 Gemini: 3.1) |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6; K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3) (K7.5 Gemini: pendiente en 3.0) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
-| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); queda MCP stdio real (K2). G4 pendiente de autorización. |
+| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). G4 pendiente de autorización. |
 
 ### Revisión final de la candidata (2026-11-24)
 
@@ -351,8 +366,8 @@ las correcciones), tests de Fallback y Server actualizados y
 verde; `package-match` falló solo por los metadatos de `hex.build` en tmpfs,
 con miembros y modos iguales, y `package-isolation` pasó a mano).
 **Pendiente:** los errores administrativos de `Continuation` se cerraron en K6. El perfil de
-protocolo stdio sigue en `2024-11-05` y su `initialize` no se valida como el de
-HTTP hasta tener evidencia con servidores reales (G3). La rama fallida de un
+protocolo stdio pasó a `2025-06-18` con `initialize` validado tras la evidencia con
+servidores reales (G3, design §12). La rama fallida de un
 Flow proyectada como `"running"` y el `ArgumentError` para opciones de workflow
 pasan a K8.
 

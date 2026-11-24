@@ -33,7 +33,7 @@ skips, profile substitutions or fallback peers.
 
 | Selector | MCP revision | Transport | Session |
 | --- | --- | --- | --- |
-| `stdio` | `2024-11-05` | SDK stdio | No HTTP session |
+| `stdio` | `2025-06-18` | SDK stdio | No HTTP session |
 | `http-json-session` | `2025-06-18` | SDK Streamable HTTP, JSON | Negotiated |
 | `http-json-stateless` | `2025-06-18` | SDK Streamable HTTP, JSON | Stateless |
 | `http-sse-session` | `2025-06-18` | SDK Streamable HTTP, SSE | Negotiated |

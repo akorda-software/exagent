@@ -31,7 +31,7 @@ defmodule ExAgent.Scenarios.PermissionsMcpTest do
       unless req["id"] == nil do
         case req["method"] do
           "initialize" ->
-            reply(ref, from, req["id"], %{"capabilities" => %{}})
+            reply(ref, from, req["id"], ExAgent.Test.MCPInitialize.result())
 
           "tools/list" ->
             reply(ref, from, req["id"], %{"tools" => Enum.map(tools, &tool_spec/1)})

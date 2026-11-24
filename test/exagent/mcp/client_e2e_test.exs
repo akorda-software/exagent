@@ -51,7 +51,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
         req = json.loads(line)
         if req.get("method") == "initialize":
             print(json.dumps({"jsonrpc": "2.0", "id": req["id"],
-                              "result": {"capabilities": {}}}), flush=True)
+                              "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "fixture", "version": "1"}}}), flush=True)
         elif req.get("method") == "tools/list":
             sys.exit(7)
     """
@@ -259,7 +259,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
     for line in sys.stdin:
         req = json.loads(line)
         if req.get("method") == "initialize":
-            print(json.dumps({"id": req["id"], "result": {}}), flush=True)
+            print(json.dumps({"id": req["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "f", "version": "1"}}}), flush=True)
     """
 
     [command: System.find_executable("python3"), args: ["-u", "-c", script], timeout: 10_000]
@@ -305,7 +305,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
             continue  # notification, no reply
         m = req.get("method")
         if m == "initialize":
-            r = {"capabilities": {}}
+            r = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "fixture", "version": "1"}}
         elif m == "tools/list":
             r = {"tools": [{"name": "greet", "description": "Greet someone",
                             "inputSchema": {"type": "object",

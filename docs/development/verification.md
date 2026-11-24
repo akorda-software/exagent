@@ -182,6 +182,16 @@ planifican cada caso: construyen el agente y no envían nada.
 que al menos un caso de tools reenvíe reasoning reproducible (cifrado en
 Responses, firmado en Anthropic) aceptado por el proveedor.
 
+**MCP.** `test/support/mcp_sdk_interop/run.py --profile all` cruza el cliente con
+el SDK oficial de Python 2.2.0 (stdio y cuatro perfiles HTTP, peers sintéticos en
+localhost). `test/support/mcp_real_servers/run.py --run --python <python3>`
+descarga dos servidores oficiales fijados (`server-everything` 2.2.1 de npm sin
+scripts de instalación y con firmas verificadas, `mcp-server-time` 2026.11.4 de
+PyPI sólo en wheels) y los ejecuta por stdio dentro de bubblewrap, sin red, sin
+home, sin `/run` y con el entorno vacío. `--servers <dir>` reutiliza una
+preparación sin red. Ninguno lee `.env` ni credenciales. Los dos READMEs listan
+los oráculos.
+
 **PostgreSQL.** `test/support/postgres_acceptance/run.py` crea un cluster nativo
 propio con socket privado y TCP desactivado; `--list` no arranca nada.
 `--execute --project <checkout-aislado> --pg-bin <bin>` ejecuta las fases; su

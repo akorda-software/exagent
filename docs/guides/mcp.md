@@ -52,9 +52,13 @@ end
 `chat_model` is the application's qualified model from
 [Models](models-and-limits.md). The example command may download a package;
 production applications should manage and pin their chosen server separately.
-Stdio uses the 2024-11-05 protocol profile. The client answers server `ping`
-requests during initialization and throughout the session. Other server-initiated
-request methods are unsupported over stdio.
+Stdio requests MCP `2025-06-18`, like HTTP, and accepts a server that answers
+`2025-06-18`, `2025-03-26` or `2024-11-05`. Another revision fails with
+`:unsupported_protocol_version`; an `initialize` result without a
+`capabilities` object or a `serverInfo` with string `name` and `version` fails
+with `:invalid_initialize`. The client answers server `ping` requests during
+initialization and throughout the session. Other server-initiated request
+methods are unsupported over stdio.
 
 Each transport accepts its own options plus the common ones (`:name`,
 `:transport`, `:timeout`, `:max_pending`, `:max_frame_bytes` and
@@ -217,8 +221,8 @@ Both transports report the same protocol failure with the same reason:
 
 Transport-specific failures keep their own reasons: stdio `{:server_exited,
 status}`, `:eof` and `{:send_failed, reason}`; HTTP `{:http_status, status}`,
-`:session_expired`, `:session_invalidated` and `:http_worker_down`. Stdio keeps
-the `2024-11-05` profile and HTTP `2025-06-18`.
+`:session_expired`, `:session_invalidated` and `:http_worker_down`. The handshake
+can also return `:invalid_initialize` or `:unsupported_protocol_version`.
 - Stdio rejects duplicate JSON keys, including equivalent escaped names.
   A response with one valid ID fails that request with
   `{:error, :duplicate_json_key}`, or `{:unknown, :duplicate_json_key}` from a

@@ -544,7 +544,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     send_fun = fn ^ref, bytes ->
       case Jason.decode!(IO.iodata_to_binary(bytes)) do
         %{"method" => "initialize", "id" => id} ->
-          stdio_result(ref, id, %{"protocolVersion" => "2024-11-05", "capabilities" => %{}})
+          stdio_result(ref, id, ExAgent.Test.MCPInitialize.result())
 
         %{"method" => "tools/list", "id" => id} ->
           stdio_result(ref, id, %{"tools" => [%{"name" => "echo"}]})
@@ -826,7 +826,11 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
       result =
         case request["method"] do
           "initialize" ->
-            %{"protocolVersion" => "2024-11-05", "capabilities" => %{}}
+            send(owner, {:stdio_requested, request["params"]["protocolVersion"]})
+
+            ExAgent.Test.MCPInitialize.result(%{
+              "protocolVersion" => request["params"]["protocolVersion"]
+            })
 
           "tools/list" ->
             %{"tools" => [%{"name" => "echo", "inputSchema" => %{"type" => "object"}}]}
@@ -859,12 +863,14 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     on_exit(fn -> if Process.alive?(client), do: Client.close(client) end)
     assert {:ok, [bound]} = Client.tools(client)
 
+    assert_receive {:stdio_requested, "2025-06-18"}
+
     assert Frame.fingerprint(bound) ==
-             {:ok, "b7bcb091a24e1631d42cb0c58057a6c052027325a3a534da8aeaa28b40b4b4c7"}
+             {:ok, "c9ad4ac210217244b359360edf44c3820aa05b1ea598fa117994c200528d80b0"}
 
     assert {:ok, descriptor} = Frame.fingerprint_data(bound)
     assert descriptor["execution_binding"]["transport"] == "stdio"
-    assert descriptor["execution_binding"]["protocol_version"] == "2024-11-05"
+    assert descriptor["execution_binding"]["protocol_version"] == "2025-06-18"
 
     for private <- ["private-command", "private-arg", "private-env", "#PID", "#Reference"] do
       refute Jason.encode!(descriptor) =~ private
@@ -877,6 +883,21 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     assert_receive {:stdio_sent, "tools/list"}
     assert_receive {:stdio_sent, "tools/call"}
 
+    # A 2.x record bound "2024-11-05": the pinned client keeps its fingerprint.
+    {:ok, legacy} =
+      Client.start_link(
+        transport: {send_fun, transport_ref},
+        continuation_binding: Map.put(identity(), :protocol_version, "2024-11-05")
+      )
+
+    assert_receive {:stdio_requested, "2024-11-05"}
+    assert {:ok, [pinned]} = Client.tools(legacy)
+
+    assert Frame.fingerprint(pinned) ==
+             {:ok, "b7bcb091a24e1631d42cb0c58057a6c052027325a3a534da8aeaa28b40b4b4c7"}
+
+    assert :ok = Client.close(legacy)
+
     mismatched = fn ref, bytes ->
       request = Jason.decode!(IO.iodata_to_binary(bytes))
       send(owner, {:mismatch_sent, request["method"]})
@@ -887,7 +908,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
          {:data,
           Jason.encode!(%{
             "id" => request["id"],
-            "result" => %{"protocolVersion" => "2025-06-18"}
+            "result" => ExAgent.Test.MCPInitialize.result(%{"protocolVersion" => "2024-11-05"})
           }) <> "\n"}}
       )
     end
@@ -915,7 +936,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     assert {:ok, hash} = Frame.fingerprint(original)
 
     for changed <- [
-          Map.put(stdio, "protocol_version", "2025-06-18"),
+          Map.put(stdio, "protocol_version", "2024-11-05"),
           http,
           put_in(stdio, ["endpoint", "version"], "2"),
           put_in(stdio, ["principal", "version"], "2")

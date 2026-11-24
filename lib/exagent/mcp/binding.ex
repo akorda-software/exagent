@@ -1,6 +1,7 @@
 defmodule ExAgent.MCP.Binding do
   @moduledoc false
   alias ExAgent.Continuation.Record
+  alias ExAgent.MCP.Protocol
 
   # Host references declare stable identities; they neither authenticate the
   # peer nor prove that two credentials belong to the same principal.
@@ -9,9 +10,11 @@ defmodule ExAgent.MCP.Binding do
       nil ->
         {:ok, :unbound}
 
-      %{endpoint: endpoint, principal: principal} = identity when map_size(identity) == 2 ->
+      %{endpoint: endpoint, principal: principal} = identity
+      when map_size(identity) == 2 or
+             (map_size(identity) == 3 and is_map_key(identity, :protocol_version)) ->
         with true <- Record.reference?(endpoint) and Record.reference?(principal),
-             {:ok, transport, protocol, target} <- target(opts) do
+             {:ok, transport, protocol, target} <- target(opts, identity) do
           descriptor = %{
             "binding_version" => 1,
             "adapter" => "mcp",
@@ -34,17 +37,27 @@ defmodule ExAgent.MCP.Binding do
     _ -> invalid()
   end
 
-  defp target(opts) do
-    case opts[:transport] do
-      :streamable_http ->
+  # Stdio pins one revision per bound client: `2025-06-18` unless the host names
+  # another supported one, e.g. `2024-11-05` to restore a 2.x record. HTTP is fixed.
+  defp target(opts, identity) do
+    case {opts[:transport], Map.fetch(identity, :protocol_version)} do
+      {:streamable_http, :error} ->
         with {:ok, url} <- public_url(opts[:url]) do
           {:ok, "streamable_http", "2025-06-18", hash(url)}
         else
           _ -> invalid()
         end
 
-      _ ->
-        {:ok, "stdio", "2024-11-05", nil}
+      {:streamable_http, _} ->
+        invalid()
+
+      {_, :error} ->
+        {:ok, "stdio", Protocol.stdio_protocol_version(), nil}
+
+      {_, {:ok, version}} ->
+        if version in Protocol.stdio_protocol_versions(),
+          do: {:ok, "stdio", version, nil},
+          else: invalid()
     end
   end
 
@@ -76,7 +89,7 @@ defmodule ExAgent.MCP.Binding do
       Record.reference?(data["endpoint"]) and Record.reference?(data["principal"]) and
       case data["transport"] do
         "stdio" ->
-          Record.text?(data["protocol_version"])
+          data["protocol_version"] in Protocol.stdio_protocol_versions()
 
         "streamable_http" ->
           data["protocol_version"] === "2025-06-18" and hash?(data["target_hash"])

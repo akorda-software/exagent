@@ -115,7 +115,7 @@ defmodule ExAgent.MCPSchemaBoundaryTest do
       result =
         case request["method"] do
           "initialize" ->
-            %{"capabilities" => %{}}
+            ExAgent.Test.MCPInitialize.result()
 
           "tools/list" ->
             %{"tools" => [spec]}

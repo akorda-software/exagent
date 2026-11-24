@@ -135,6 +135,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - MCP stdio limits inherited environment variables. Configure required
   variables and handle transport-specific uncertainty and JSON-RPC errors.
   Host post-decode retention is bounded; upstream decoding has separate limits.
+- MCP stdio requests protocol `2025-06-18`, like HTTP, and accepts a server's
+  answer in `2025-06-18`, `2025-03-26` or `2024-11-05`. Both transports validate
+  `initialize`: `capabilities` must be an object and `serverInfo` needs string
+  `name` and `version` (`:invalid_initialize`); another revision gives
+  `:unsupported_protocol_version`. A bound stdio client pins one revision,
+  `2025-06-18` by default or `protocol_version:` in `:continuation_binding`.
+  To restore a 2.x record with bound MCP stdio tools, pass
+  `protocol_version: "2024-11-05"`. Accepted against two official third-party
+  servers and the official Python SDK.
 - Cancel and expire are final. Reconciling or supplying the effect they left
   uncertain ends the run `:cancelled` or `:expired`, and `retry_effect/4`
   returns `:invalid_transition`. A resolved run with an open deferred call is

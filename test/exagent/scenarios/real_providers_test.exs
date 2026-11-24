@@ -67,6 +67,12 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
     "qwen/qwen3.7-plus"
   ]
 
+  # `EXAGENT_LIVE_OPENROUTER_MODELS` (comma list) narrows the OpenRouter slugs.
+  @openrouter_selected "EXAGENT_LIVE_OPENROUTER_MODELS"
+                       |> System.get_env(Enum.join(@openrouter, ","))
+                       |> String.split(",", trim: true)
+                       |> Enum.map(&String.trim/1)
+
   @keys %{
     "openai" => "OPENAI_API_KEY",
     "anthropic" => "ANTHROPIC_API_KEY",
@@ -313,7 +319,7 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
     @describetag provider: "openrouter"
     if reason = skip_reason.("openrouter"), do: @describetag(skip: reason)
 
-    for slug <- @openrouter do
+    for slug <- @openrouter_selected do
       test "basic run + usage: #{slug}" do
         assert {:ok, %{output: text, usage: usage}} =
                  ExAgent.run(openrouter_agent(unquote(slug)), "Reply with exactly: pong")
@@ -336,7 +342,8 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
       end
     end
 
-    for slug <- ["openai/gpt-5.4-nano", "anthropic/claude-haiku-4.5", "z-ai/glm-4.7-flash"] do
+    for slug <- ["openai/gpt-5.4-nano", "anthropic/claude-haiku-4.5", "z-ai/glm-4.7-flash"],
+        slug in @openrouter_selected do
       test "streaming deltas: #{slug}" do
         events =
           unquote(slug)
@@ -352,17 +359,19 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
       end
     end
 
-    test "structured output (Ecto schema): anthropic/claude-haiku-4.5" do
-      agent = openrouter_agent("anthropic/claude-haiku-4.5", output: ExAgent.Test.Ticket)
+    if "anthropic/claude-haiku-4.5" in @openrouter_selected do
+      test "structured output (Ecto schema): anthropic/claude-haiku-4.5" do
+        agent = openrouter_agent("anthropic/claude-haiku-4.5", output: ExAgent.Test.Ticket)
 
-      assert {:ok, %{output: ticket}} =
-               ExAgent.run(
-                 agent,
-                 "Classify this support ticket: 'I was charged twice and want a refund.'"
-               )
+        assert {:ok, %{output: ticket}} =
+                 ExAgent.run(
+                   agent,
+                   "Classify this support ticket: 'I was charged twice and want a refund.'"
+                 )
 
-      assert %ExAgent.Test.Ticket{category: category} = ticket
-      assert category in ["billing", "bug", "feature", "other"]
+        assert %ExAgent.Test.Ticket{category: category} = ticket
+        assert category in ["billing", "bug", "feature", "other"]
+      end
     end
   end
 
@@ -387,9 +396,11 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
   end
 
   defp openrouter_agent(slug, opts \\ []) do
+    # The catalogue string: an inline `%{provider:, id:}` spec declares no
+    # capabilities, so ExAgent would refuse tools before IO.
     model =
       Models.ReqLLM.new(
-        model: %{provider: :openrouter, id: slug},
+        model: "openrouter:" <> slug,
         api_key: System.get_env("OPENROUTER_API_KEY")
       )
 

@@ -54,9 +54,26 @@ ID enters the binding.
 Stdio uses the same `continuation_binding` option. The host endpoint reference must
 identify the command/arguments/environment's semantics because those values may
 contain secrets and are not persisted. Stdio binds protocol revision
-`2024-11-05` and requires that revision in the initialize reply before completing
-the handshake. A mismatch returns `:mcp_protocol_binding_mismatch`. This equality
-check does not qualify every possible MCP revision or authenticate the executable.
+`2025-06-18`, or the `protocol_version:` given in the binding (`2025-06-18`,
+`2025-03-26` or `2024-11-05`), requests it and requires it in the initialize
+reply before completing the handshake. A mismatch returns
+`:mcp_protocol_binding_mismatch`. This equality check does not authenticate the
+executable. HTTP rejects `protocol_version:`.
+
+Records persisted by 2.x bound `2024-11-05`. Restore them with a client whose
+binding adds `protocol_version: "2024-11-05"`; new executions can use the default.
+
+```elixir
+{:ok, legacy} = ExAgent.MCP.Client.start_link(
+  command: server_path,
+  args: server_args,
+  continuation_binding: %{
+    endpoint: %{"id" => "files-server", "version" => "1"},
+    principal: %{"id" => "tenant-42", "version" => "1"},
+    protocol_version: "2024-11-05"
+  }
+)
+```
 
 Protocol/Client tools without a trusted reference remain usable for ordinary
 calls; persisted selection fails `:tool_continuation_binding_required` before

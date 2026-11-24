@@ -117,7 +117,10 @@ defmodule ExAgent.MCP.FragmentationSequenceTest do
             Jason.encode!(%{
               "jsonrpc" => "2.0",
               "id" => id,
-              "result" => %{"serverInfo" => %{"name" => "ñ😊"}}
+              "result" =>
+                ExAgent.Test.MCPInitialize.result(%{
+                  "serverInfo" => %{"name" => "😊", "version" => "1"}
+                })
             }) <> "\n"
 
           deliver(self(), ref, Fragments.partition(wire, seed))

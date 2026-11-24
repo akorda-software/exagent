@@ -23,6 +23,7 @@ KEYS = {
     "openrouter": "OPENROUTER_API_KEY",
 }
 ALLOWED = [
+    "EXAGENT_LIVE_OPENROUTER_MODELS",
     "PATH",
     "LANG",
     "HOME",

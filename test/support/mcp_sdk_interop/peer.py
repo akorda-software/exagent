@@ -20,7 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 SDK_VERSION = "2.2.0"
 PROFILES = {
-    "stdio": {"protocol": "2024-11-05"},
+    "stdio": {"protocol": "2025-06-18"},
     "http-json-session": {"protocol": "2025-06-18", "json": True, "stateless": False},
     "http-json-stateless": {"protocol": "2025-06-18", "json": True, "stateless": True},
     "http-sse-session": {"protocol": "2025-06-18", "json": False, "stateless": False},

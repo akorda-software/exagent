@@ -73,14 +73,9 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
     end
   end
 
-  def initialize(%{
-        "protocolVersion" => "2025-06-18",
-        "capabilities" => caps,
-        "serverInfo" => %{"name" => name, "version" => version}
-      })
-      when is_map(caps) and is_binary(name) and is_binary(version), do: :ok
-
-  def initialize(_), do: {:error, :invalid_initialize}
+  def initialize(result) do
+    with {:ok, _} <- ExAgent.MCP.Protocol.initialize_result(result, ["2025-06-18"]), do: :ok
+  end
 
   def tools(%{"tools" => tools} = result, limit) when is_list(tools) do
     cond do

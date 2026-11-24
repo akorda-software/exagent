@@ -93,7 +93,8 @@ defmodule ExAgent.MCPSDKInterop.Probe do
       assert Enum.all?(effects, &(&1["text"] == text))
       assert length(Enum.uniq_by(effects, & &1["id"])) == 2
 
-      {:error, failure} = Client.call_tool(client, "fail", %{})
+      # isError is the shared tool-error result (A7), not a transport error.
+      {:tool_error, failure} = Client.call_tool(client, "fail", %{})
       assert is_binary(failure)
       assert failure =~ "synthetic tool failure"
 
@@ -146,7 +147,7 @@ defmodule ExAgent.MCPSDKInterop.Probe do
         requests: length(ids),
         remote_effects: length(effects),
         runtime: %{elixir: System.version(), otp: System.otp_release()},
-        transport_protocol: if(name == "stdio", do: "2024-11-05", else: "2025-06-18")
+        transport_protocol: before_state.protocol_version
       }
 
       File.write!(profile["result"], Jason.encode!(result, pretty: true) <> "\n")

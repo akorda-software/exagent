@@ -43,7 +43,7 @@ defmodule ExAgent.MCP.ClientTest do
   defp default_respond do
     fn
       "initialize", _ ->
-        {:ok, %{"capabilities" => %{}, "serverInfo" => %{"name" => "mock"}}}
+        {:ok, ExAgent.Test.MCPInitialize.result()}
 
       "tools/list", _ ->
         {:ok,
@@ -77,7 +77,7 @@ defmodule ExAgent.MCP.ClientTest do
 
       case request do
         %{"method" => "initialize", "id" => id} ->
-          send_resp(ref, self(), id, %{"capabilities" => %{}})
+          send_resp(ref, self(), id, ExAgent.Test.MCPInitialize.result())
 
         %{"id" => _} ->
           send(parent, {:outbound, self(), ref, request})
@@ -238,7 +238,11 @@ defmodule ExAgent.MCP.ClientTest do
             suffix = [
               ~s("method":"ping","id":"early"}),
               Jason.encode!(%{jsonrpc: "2.0", method: "ping", id: id, params: %{}}),
-              Jason.encode!(%{jsonrpc: "2.0", id: id, result: %{capabilities: %{}}}),
+              Jason.encode!(%{
+                jsonrpc: "2.0",
+                id: id,
+                result: ExAgent.Test.MCPInitialize.result()
+              }),
               ~s({"jsonrpc":"2.0","method":"ping","id":"late"})
             ]
 
@@ -299,11 +303,16 @@ defmodule ExAgent.MCP.ClientTest do
         send_fun = fn ^ref, data ->
           case Jason.decode!(IO.iodata_to_binary(data)) do
             %{"method" => "initialize", "id" => id} when phase == :initialize ->
-              response = %{"jsonrpc" => "2.0", "id" => id, "result" => %{"capabilities" => %{}}}
+              response = %{
+                "jsonrpc" => "2.0",
+                "id" => id,
+                "result" => ExAgent.Test.MCPInitialize.result()
+              }
+
               send(self(), {ref, {:data, ping <> "\n" <> Jason.encode!(response) <> "\n"}})
 
             %{"method" => "initialize", "id" => id} ->
-              send_resp(ref, self(), id, %{"capabilities" => %{}})
+              send_resp(ref, self(), id, ExAgent.Test.MCPInitialize.result())
 
             %{"id" => id, "result" => result} when map_size(result) == 0 ->
               send(parent, {:ping_write, id})
@@ -720,7 +729,11 @@ defmodule ExAgent.MCP.ClientTest do
           case Jason.decode!(IO.iodata_to_binary(data)) do
             %{"id" => id} ->
               notification = Jason.encode!(%{"method" => "noop", "params" => %{}}) <> "\n"
-              response = Jason.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => %{}}) <> "\n"
+              result = ExAgent.Test.MCPInitialize.result()
+
+              response =
+                Jason.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => result}) <> "\n"
+
               prefix = notification <> response <> notification
               tail = String.duplicate("x", 129)
               chunks = if chunked?, do: [prefix, tail], else: [prefix <> tail]
@@ -755,7 +768,7 @@ defmodule ExAgent.MCP.ClientTest do
               Jason.encode!(%{
                 "jsonrpc" => "2.0",
                 "id" => id,
-                "result" => %{"capabilities" => %{}}
+                "result" => ExAgent.Test.MCPInitialize.result()
               })
 
             send(self(), {ref, {:data, response <> "\n" <> partial}})
@@ -778,7 +791,7 @@ defmodule ExAgent.MCP.ClientTest do
 
       send_fun = fn ^ref, data ->
         %{"id" => id} = Jason.decode!(IO.iodata_to_binary(data))
-        send_resp(foreign, self(), id, %{"capabilities" => %{}})
+        send_resp(foreign, self(), id, ExAgent.Test.MCPInitialize.result())
       end
 
       assert {:stop, :timeout} = Client.init(transport: {send_fun, ref}, timeout: 10)
@@ -806,7 +819,7 @@ defmodule ExAgent.MCP.ClientTest do
 
         case request do
           %{"method" => "initialize", "id" => id} ->
-            send_resp(ref, self(), id, %{"capabilities" => %{}})
+            send_resp(ref, self(), id, ExAgent.Test.MCPInitialize.result())
 
           %{"method" => "tools/call", "id" => id, "params" => %{"name" => name}} ->
             send(parent, {:attempted, id})
@@ -844,7 +857,7 @@ defmodule ExAgent.MCP.ClientTest do
 
       send_fun = fn ^ref, data ->
         case Jason.decode!(IO.iodata_to_binary(data)) do
-          %{"id" => id} -> send_resp(ref, self(), id, %{"capabilities" => %{}})
+          %{"id" => id} -> send_resp(ref, self(), id, ExAgent.Test.MCPInitialize.result())
           _ -> {:error, :closed}
         end
       end
@@ -883,6 +896,112 @@ defmodule ExAgent.MCP.ClientTest do
     end
   end
 
+  describe "stdio protocol revision" do
+    # Answers initialize with `result.(requested)` and records what was sent.
+    defp revision_init(result, opts \\ []) do
+      owner = self()
+      ref = make_ref()
+
+      send_fun = fn ^ref, data ->
+        request = Jason.decode!(IO.iodata_to_binary(data))
+        send(owner, {:sent, request["method"], request["params"]})
+
+        if request["method"] == "initialize" do
+          response = %{
+            "jsonrpc" => "2.0",
+            "id" => request["id"],
+            "result" => result.(request["params"]["protocolVersion"])
+          }
+
+          send(self(), {ref, {:data, Jason.encode!(response) <> "\n"}})
+        end
+      end
+
+      Client.init(Keyword.merge([transport: {send_fun, ref}, timeout: 1_000], opts))
+    end
+
+    test "requests 2025-06-18 and accepts an answer in a revision whose tools it implements" do
+      for answered <- ["2025-06-18", "2025-03-26", "2024-11-05"] do
+        assert {:ok, %{ready: true, protocol_version: ^answered}} =
+                 revision_init(fn _ ->
+                   ExAgent.Test.MCPInitialize.result(%{"protocolVersion" => answered})
+                 end)
+
+        assert_received {:sent, "initialize", %{"protocolVersion" => "2025-06-18"}}
+        assert_received {:sent, "notifications/initialized", _}
+      end
+    end
+
+    test "rejects another revision and a malformed initialize before initialized" do
+      cases = [
+        {%{"protocolVersion" => "2025-11-25"}, :unsupported_protocol_version},
+        {%{"protocolVersion" => 20_250_618}, :invalid_initialize},
+        {%{"capabilities" => []}, :invalid_initialize},
+        {%{"serverInfo" => %{"name" => "f"}}, :invalid_initialize},
+        {%{"serverInfo" => nil}, :invalid_initialize}
+      ]
+
+      for {override, reason} <- cases do
+        assert {:stop, ^reason} =
+                 revision_init(fn _ -> ExAgent.Test.MCPInitialize.result(override) end)
+
+        assert {:stop, :invalid_initialize} = revision_init(fn _ -> %{} end)
+        refute_received {:sent, "notifications/initialized", _}
+      end
+    end
+
+    test "a bound client requests its pinned revision and requires the same answer" do
+      identity = %{
+        endpoint: %{"id" => "files", "version" => "1"},
+        principal: %{"id" => "tenant", "version" => "1"}
+      }
+
+      for {binding, pinned} <- [
+            {identity, "2025-06-18"},
+            {Map.put(identity, :protocol_version, "2024-11-05"), "2024-11-05"}
+          ] do
+        assert {:ok, %{ready: true, protocol_version: ^pinned}} =
+                 revision_init(
+                   &ExAgent.Test.MCPInitialize.result(%{"protocolVersion" => &1}),
+                   continuation_binding: binding
+                 )
+
+        assert_received {:sent, "initialize", %{"protocolVersion" => ^pinned}}
+
+        assert {:stop, :mcp_protocol_binding_mismatch} =
+                 revision_init(
+                   fn _ ->
+                     ExAgent.Test.MCPInitialize.result(%{"protocolVersion" => "2025-03-26"})
+                   end,
+                   continuation_binding: binding
+                 )
+      end
+
+      for bad <- ["2025-11-25", "", nil, 1] do
+        assert_raise ArgumentError, ~r/continuation_binding/, fn ->
+          Client.start_link(
+            command: "mock",
+            transport: {fn _, _ -> :ok end, make_ref()},
+            continuation_binding: Map.put(identity, :protocol_version, bad)
+          )
+        end
+      end
+
+      assert_raise ArgumentError, ~r/continuation_binding/, fn ->
+        Client.start_link(
+          transport: :streamable_http,
+          url: "https://example.invalid/mcp",
+          finch: ExAgent.MCP.ClientTest.Finch,
+          continuation_binding: Map.put(identity, :protocol_version, "2025-06-18")
+        )
+      end
+
+      assert {:ok, stdio} = ExAgent.MCP.Binding.from_options(continuation_binding: identity)
+      refute ExAgent.MCP.Binding.valid?(Map.put(stdio, "protocol_version", "2025-11-25"))
+      assert ExAgent.MCP.Binding.valid?(Map.put(stdio, "protocol_version", "2024-11-05"))
+    end
+  end
+
   describe "stdio client (mock transport)" do
     test "handshakes, lists tools, and calls a tool end-to-end" do
       ref = make_ref()
@@ -911,7 +1030,7 @@ defmodule ExAgent.MCP.ClientTest do
                Jason.encode!(%{
                  "jsonrpc" => "2.0",
                  "id" => id,
-                 "result" => %{"capabilities" => %{}, "serverInfo" => %{"name" => "split"}}
+                 "result" => ExAgent.Test.MCPInitialize.result()
                }) <> "\n"
 
              # Split at an arbitrary byte boundary that is NOT a newline.
@@ -935,7 +1054,7 @@ defmodule ExAgent.MCP.ClientTest do
 
       respond = fn
         "initialize", _ ->
-          {:ok, %{"capabilities" => %{}}}
+          {:ok, ExAgent.Test.MCPInitialize.result()}
 
         "tools/list", _ ->
           {:chunks,
@@ -962,7 +1081,7 @@ defmodule ExAgent.MCP.ClientTest do
 
       respond = fn
         "initialize", _ ->
-          {:ok, %{"capabilities" => %{}}}
+          {:ok, ExAgent.Test.MCPInitialize.result()}
 
         "tools/list", params ->
           send(parent, {:cursor, params["cursor"]})
@@ -994,7 +1113,7 @@ defmodule ExAgent.MCP.ClientTest do
             {%{"tools" => [], "nextCursor" => "p3"}, {:ok, ["first", "last"]}}
           ] do
         respond = fn
-          "initialize", _ -> {:ok, %{"capabilities" => %{}}}
+          "initialize", _ -> {:ok, ExAgent.Test.MCPInitialize.result()}
           "tools/list", %{"cursor" => "p2"} -> {:ok, second}
           "tools/list", %{"cursor" => "p3"} -> {:ok, last}
           "tools/list", %{} -> {:ok, first}
@@ -1036,7 +1155,7 @@ defmodule ExAgent.MCP.ClientTest do
         ref = make_ref()
 
         respond = fn
-          "initialize", _ -> {:ok, %{"capabilities" => %{}}}
+          "initialize", _ -> {:ok, ExAgent.Test.MCPInitialize.result()}
           "tools/list", params -> {:ok, page.(params["cursor"])}
         end
 
@@ -1049,7 +1168,7 @@ defmodule ExAgent.MCP.ClientTest do
       ref = make_ref()
 
       respond = fn
-        "initialize", _ -> {:ok, %{"capabilities" => %{}}}
+        "initialize", _ -> {:ok, ExAgent.Test.MCPInitialize.result()}
         "tools/list", _ -> {:error, %{"code" => -32601, "message" => "not supported"}}
       end
 
@@ -1102,7 +1221,7 @@ defmodule ExAgent.MCP.ClientTest do
 
       respond = fn
         "initialize", _ ->
-          {:ok, %{"capabilities" => %{}}}
+          {:ok, ExAgent.Test.MCPInitialize.result()}
 
         "tools/list", _ ->
           {:ok, %{"tools" => [%{"name" => "boom"}]}}
@@ -1123,7 +1242,7 @@ defmodule ExAgent.MCP.ClientTest do
 
       respond = fn
         "initialize", _ ->
-          {:ok, %{"capabilities" => %{}}}
+          {:ok, ExAgent.Test.MCPInitialize.result()}
 
         "tools/list", _ ->
           send(parent, {:saw, :tools_list})

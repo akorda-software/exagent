@@ -71,7 +71,6 @@ defmodule ExAgent.MCP.Client do
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
   @default_timeout 5_000
-  @stdio_protocol_version "2024-11-05"
   @default_max_pending 128
   @default_max_frame_bytes 8_388_608
   @stdio_unix_env ~w(HOME LANG LC_ALL LC_CTYPE LOGNAME PATH SHELL TERM TMPDIR USER)c
@@ -99,6 +98,8 @@ defmodule ExAgent.MCP.Client do
             workers: %{},
             controls: %{},
             execution_binding: :unbound,
+            # Negotiated MCP revision once initialize succeeds.
+            protocol_version: nil,
             closing: false
 
   @type t :: GenServer.server()
@@ -153,16 +154,29 @@ defmodule ExAgent.MCP.Client do
       Headers, credentials, Finch names, PIDs and session IDs are never in this
       binding. Missing binding leaves ordinary IO usable but durable execution
       fails before model/tool IO; invalid explicit binding rejects startup.
+      Stdio may add `protocol_version:` with one of the accepted revisions
+      (default `"2025-06-18"`). Records persisted by 2.x bound `"2024-11-05"`:
+      restore them with a client that passes that value. HTTP rejects the key.
 
   Options are checked per transport before anything starts: an unknown option,
   an option of the other transport (for example `:url` with stdio or `:env`
   with `:streamable_http`), a duplicate, or a missing `:command` (stdio) or
   `:url`/`:finch` (HTTP) raises `ArgumentError` naming the keys. An invalid
   option value, including `:continuation_binding`, also raises `ArgumentError`
-  in the caller naming the key, for both transports. Stdio negotiates MCP
-  `2024-11-05`; the protocol version is not an option. `start_link/1` returns
+  in the caller naming the key, for both transports. `start_link/1` returns
   `{:error, reason}` only for runtime failures: `{:stdio_spawn_failed, reason}`,
-  a failed handshake (`:timeout`, `{:jsonrpc_error, code}`, ...) or
+  a failed handshake (`:timeout`, `{:jsonrpc_error, code}`, `:invalid_initialize`,
+  `:unsupported_protocol_version`, ...) or `:mcp_protocol_binding_mismatch`.
+
+  ## Protocol revision
+
+  The revision is not an option. Stdio requests MCP `2025-06-18`, like HTTP.
+  An unbound stdio client accepts the server's answer in `2025-06-18`,
+  `2025-03-26` or `2024-11-05`, whose tool surface it implements; HTTP requires
+  `2025-06-18`. Both require a `capabilities` object and a `serverInfo` with
+  string `name` and `version`; otherwise `:invalid_initialize`. Another revision
+  gives `:unsupported_protocol_version`. A bound stdio client requests the pinned
+  revision of its `:continuation_binding` and requires the same answer, otherwise
   `:mcp_protocol_binding_mismatch`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -281,6 +295,7 @@ defmodule ExAgent.MCP.Client do
   defp expectation(:binding),
     do:
       ~s(%{endpoint: reference, principal: reference}, each %{"id" => id, "version" => v}; ) <>
+        ~s(stdio may add protocol_version: "2025-06-18", "2025-03-26" or "2024-11-05"; ) <>
         "HTTP also needs a URL without userinfo, query or fragment"
 
   defp expectation(_), do: "a positive integer"
@@ -457,7 +472,7 @@ defmodule ExAgent.MCP.Client do
         max_frame_bytes: max_frame_bytes
       }
 
-      initialize_stdio(opts, state)
+      initialize_stdio(state)
     else
       {:error, reason} -> {:stop, reason}
     end
@@ -479,15 +494,15 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp initialize_stdio(opts, state) do
+  defp initialize_stdio(state) do
     # Consume initialize synchronously. A known response followed by a broken
     # frame still completes initialize, then leaves Client alive but not ready,
     # just as when those bytes arrive as separate chunks.
     with {:ok, result, state, frame_error} <-
-           request_sync(state, "initialize", handshake_params(opts)),
-         :ok <- bound_stdio_protocol(state, result),
+           request_sync(state, "initialize", handshake_params(state)),
+         {:ok, version} <- stdio_initialize(state, result),
          :ok <- send_data(state, Protocol.encode_notification("notifications/initialized", %{})) do
-      state = %{state | ready: true}
+      state = %{state | ready: true, protocol_version: version}
 
       if frame_error do
         close_transport(state)
@@ -502,12 +517,16 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp bound_stdio_protocol(%{execution_binding: :unbound}, _), do: :ok
+  defp stdio_initialize(%{execution_binding: :unbound}, result),
+    do: Protocol.initialize_result(result, Protocol.stdio_protocol_versions())
 
-  defp bound_stdio_protocol(%{execution_binding: binding}, result) do
-    if is_map(result) and result["protocolVersion"] === binding["protocol_version"],
-      do: :ok,
-      else: {:error, :mcp_protocol_binding_mismatch}
+  # A bound client requested its pinned revision; any other answer cannot carry
+  # the persisted identity.
+  defp stdio_initialize(%{execution_binding: binding}, result) do
+    case Protocol.initialize_result(result, [binding["protocol_version"]]) do
+      {:error, :unsupported_protocol_version} -> {:error, :mcp_protocol_binding_mismatch}
+      other -> other
+    end
   end
 
   # GenServer handles its parent's EXIT in the normal loop. During the inline
@@ -520,9 +539,15 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp handshake_params(_opts) do
+  defp handshake_params(state) do
+    version =
+      case state.execution_binding do
+        :unbound -> Protocol.stdio_protocol_version()
+        binding -> binding["protocol_version"]
+      end
+
     %{
-      "protocolVersion" => @stdio_protocol_version,
+      "protocolVersion" => version,
       "capabilities" => %{},
       "clientInfo" => %{"name" => "exagent", "version" => ExAgent.MCP.Protocol.client_version()}
     }
@@ -1118,10 +1143,21 @@ defmodule ExAgent.MCP.Client do
 
   defp http_result(state, id, {:ok, result, session}) do
     case state.pending[id].method do
-      :initialize -> finish_pending(%{state | ready: true, session: session}, id, :ok)
-      :delete -> finish_pending(state, id, :ok)
-      "tools/list" -> finish_pending(state, id, HTTPMessage.tools(result, state.http.max_tools))
-      "tools/call" -> finish_pending(state, id, HTTPMessage.tool_result(result))
+      :initialize ->
+        finish_pending(
+          %{state | ready: true, session: session, protocol_version: "2025-06-18"},
+          id,
+          :ok
+        )
+
+      :delete ->
+        finish_pending(state, id, :ok)
+
+      "tools/list" ->
+        finish_pending(state, id, HTTPMessage.tools(result, state.http.max_tools))
+
+      "tools/call" ->
+        finish_pending(state, id, HTTPMessage.tool_result(result))
     end
   end
 
