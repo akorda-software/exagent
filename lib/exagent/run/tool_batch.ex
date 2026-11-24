@@ -231,8 +231,12 @@ defmodule ExAgent.Run.ToolBatch do
                         end
                       catch
                         kind, reason ->
-                          {ToolExecution.interrupted_return(call), false,
-                           {:tool_execution_failed, call.tool_name, {kind, reason}}}
+                          part =
+                            if state.continuation_version in [10, 11] or dispatched?(),
+                              do: ToolExecution.interrupted_return(call),
+                              else: ToolExecution.not_admitted_return(call)
+
+                          {part, false, {:tool_execution_failed, call.tool_name, {kind, reason}}}
                       end
 
                     {Retention.tool_outcome(outcome, state.tool_return_bytes),
@@ -260,10 +264,10 @@ defmodule ExAgent.Run.ToolBatch do
 
     watch_batch_owner(owner, producer)
 
-    {results, confirmed, state} =
+    {results, {confirmed, dispatched}, state} =
       try do
-        {results, confirmed, state, down?} =
-          await_tool_batch(batch_ref, monitor, calls, state, %{})
+        {results, confirmed, dispatched, state, down?} =
+          await_tool_batch(batch_ref, monitor, calls, state, %{}, MapSet.new())
 
         if state.continuation_version in [10, 11] do
           unless down? do
@@ -278,7 +282,7 @@ defmodule ExAgent.Run.ToolBatch do
           end
         end
 
-        {results, confirmed, state}
+        {results, {confirmed, dispatched}, state}
       after
         Process.unlink(producer)
         if Process.alive?(producer), do: Process.exit(producer, :kill)
@@ -296,12 +300,7 @@ defmodule ExAgent.Run.ToolBatch do
               {outcome, duration, true}
 
             {:exit, reason} ->
-              # The exit reason, timeout included, stays in the RunError.
-              part =
-                Map.get(confirmed, call.tool_call_id) || ToolExecution.interrupted_return(call)
-
-              {{part, false, {:tool_execution_failed, call.tool_name, {:exit, reason}}},
-               batch_duration, false}
+              {stopped(call, reason, confirmed, dispatched, state), batch_duration, false}
           end
 
         # A call waiting for approval finishes in the attempt that executes it.
@@ -327,6 +326,28 @@ defmodule ExAgent.Run.ToolBatch do
       end)
 
     {parts, controls, state}
+  end
+
+  # A task stopped before the owner recorded its dispatch never started the
+  # effect (K3 C4); afterwards it may have. Durable frames classify by their
+  # persisted phase and keep `:unknown`. The exit reason stays in the RunError.
+  defp stopped(call, reason, confirmed, dispatched, state) do
+    cond do
+      part = Map.get(confirmed, call.tool_call_id) ->
+        {part, false, {:tool_execution_failed, call.tool_name, {:exit, reason}}}
+
+      state.continuation_version in [10, 11] or MapSet.member?(dispatched, call.tool_call_id) ->
+        {ToolExecution.interrupted_return(call), false,
+         {:tool_execution_failed, call.tool_name, {:exit, reason}}}
+
+      reason == :timeout ->
+        {ToolExecution.not_admitted_return(call), false,
+         {:tool_admission_timeout, call.tool_name}}
+
+      true ->
+        {ToolExecution.not_admitted_return(call), false,
+         {:tool_execution_failed, call.tool_name, {:exit, reason}}}
+    end
   end
 
   # Results stay in call order: groups preserve it, and run one after another.
@@ -357,20 +378,20 @@ defmodule ExAgent.Run.ToolBatch do
   defp run_tool_group(entries, execute_call, state, owner, batch_ref) do
     scope = state.execution_scope
     max_timeout = entries |> Enum.map(&elem(&1, 1)) |> Enum.max()
-    longest = ExecutionScope.remaining_timeout(scope, max_timeout)
+    # Admission and effect each have the tool's timeout; each task arms its
+    # own timers, and this bound only backs them up.
+    backstop = ExecutionScope.remaining_timeout(scope, 2 * max_timeout)
     publish? = is_function(state.on_progress, 1) and is_nil(state.continuation)
 
     outcomes =
       entries
       |> Task.async_stream(
         fn {call, timeout} ->
-          # A later wave may have spent part of its deadline waiting for a slot.
-          limit = ExecutionScope.remaining_timeout(scope, timeout)
-          {call.tool_call_id, execute_timed_tool(call, execute_call, limit, longest)}
+          {call.tool_call_id, execute_timed_tool(call, execute_call, scope, timeout)}
         end,
         ordered: false,
         zip_input_on_exit: true,
-        timeout: longest,
+        timeout: backstop,
         on_timeout: :kill_task
       )
       |> Map.new(fn
@@ -380,13 +401,9 @@ defmodule ExAgent.Run.ToolBatch do
 
           {id, {:ok, result}}
 
-        {:exit, {{call, timeout}, :killed}} ->
-          reason =
-            if timeout < longest or ExecutionScope.remaining_timeout(scope, timeout) == 0,
-              do: :timeout,
-              else: :killed
-
-          {call.tool_call_id, {:exit, reason}}
+        # The task's own timer stops it with an untrappable kill.
+        {:exit, {{call, _timeout}, :killed}} ->
+          {call.tool_call_id, {:exit, :timeout}}
 
         {:exit, {{call, _timeout}, reason}} ->
           {call.tool_call_id, {:exit, reason}}
@@ -397,18 +414,50 @@ defmodule ExAgent.Run.ToolBatch do
     end)
   end
 
-  # A shorter per-tool limit can stop a task even when it traps exits.
-  defp execute_timed_tool(call, execute_call, limit, longest) when limit < longest do
-    {:ok, timer} = :timer.kill_after(limit)
+  @phase :exagent_tool_phase
+
+  # The admission (hooks, validation, permissions, `:approve`) runs under its
+  # own timer, within the run deadline; `dispatch/3` rearms it for the effect.
+  # A kill stops the task even when it traps exits. A later wave may have spent
+  # part of its deadline waiting for a slot.
+  defp execute_timed_tool(call, execute_call, scope, timeout) do
+    {:ok, timer} = :timer.kill_after(ExecutionScope.remaining_timeout(scope, timeout))
+    Process.put(@phase, {:admission, timer, scope, timeout})
 
     try do
       execute_call.(call)
     after
-      :timer.cancel(timer)
+      case Process.delete(@phase) do
+        {_, timer, _, _} -> :timer.cancel(timer)
+        nil -> :ok
+      end
     end
   end
 
-  defp execute_timed_tool(call, execute_call, _limit, _longest), do: execute_call.(call)
+  @doc false
+  # Called by a tool task right before the effect. The task waits until the
+  # owner has recorded the dispatch, so a task stopped earlier never started it
+  # (`:not_executed`), and one stopped later may have (`:unknown`).
+  def dispatch(owner, batch_ref, call_id) do
+    case Process.get(@phase) do
+      {:admission, timer, scope, timeout} ->
+        send(owner, {:exagent_tool_dispatched, batch_ref, self(), call_id})
+
+        receive do
+          {^batch_ref, :dispatched, ^call_id} -> :ok
+        end
+
+        :timer.cancel(timer)
+        {:ok, timer} = :timer.kill_after(ExecutionScope.remaining_timeout(scope, timeout))
+        Process.put(@phase, {:effect, timer, scope, timeout})
+        :ok
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp dispatched?, do: match?({:effect, _, _, _}, Process.get(@phase))
 
   defp tool_timeout(%Tool{timeout: timeout}, _default) when is_integer(timeout) and timeout > 0,
     do: timeout
@@ -418,8 +467,13 @@ defmodule ExAgent.Run.ToolBatch do
   defp exclusive_tool?(%Tool{concurrency: :exclusive}), do: true
   defp exclusive_tool?(_tool), do: false
 
-  defp await_tool_batch(ref, monitor, calls, state, confirmed) do
+  defp await_tool_batch(ref, monitor, calls, state, confirmed, dispatched) do
     receive do
+      {:exagent_tool_dispatched, ^ref, task, call_id} ->
+        dispatched = MapSet.put(dispatched, call_id)
+        send(task, {ref, :dispatched, call_id})
+        await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)
+
       {:exagent_tool_confirmed, ^ref, task, part, _effect_attempt, observed_usage} ->
         persistence =
           ExAgent.Continuation.Writer.observed_outcome(
@@ -438,30 +492,31 @@ defmodule ExAgent.Run.ToolBatch do
         confirmed = Map.put(confirmed, part.tool_call_id, part)
         state = batch_progress(state, calls, confirmed)
         send(task, {ref, :confirmed, part.tool_call_id, part, persistence})
-        await_tool_batch(ref, monitor, calls, state, confirmed)
+        await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)
 
       {:exagent_tool_settled, ^ref, part} ->
         case Map.get(confirmed, part.tool_call_id) do
           ^part ->
-            await_tool_batch(ref, monitor, calls, state, confirmed)
+            await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)
 
           _ ->
             confirmed = Map.put(confirmed, part.tool_call_id, part)
             state = batch_progress(state, calls, confirmed)
-            await_tool_batch(ref, monitor, calls, state, confirmed)
+            await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)
         end
 
       {:exagent_batch, ^ref, results} ->
-        {results, confirmed, state, false}
+        {results, confirmed, dispatched, state, false}
 
       {:DOWN, ^monitor, :process, _, reason} ->
-        {Enum.map(calls, &{{:exit, reason}, &1}), confirmed, state, true}
+        {Enum.map(calls, &{{:exit, reason}, &1}), confirmed, dispatched, state, true}
     end
   end
 
   defp flush_tool_batch(ref) do
     receive do
       {:exagent_tool_confirmed, ^ref, _, _, _, _} -> flush_tool_batch(ref)
+      {:exagent_tool_dispatched, ^ref, _, _} -> flush_tool_batch(ref)
       {:exagent_tool_settled, ^ref, _} -> flush_tool_batch(ref)
       {:exagent_batch, ^ref, _} -> flush_tool_batch(ref)
     after

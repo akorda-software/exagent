@@ -798,7 +798,7 @@ progress made so far. Its reasons, grouped by cause:
 | Model response | `:duplicate_tool_call_id`, `:invalid_tool_call_id`, `:invalid_model_usage`, `:invalid_model_response_transform` (an `after_model_request` result whose calls or size cannot be accepted) |
 | Tools offered in a request | `{:invalid_tool_schema, name, errors}`, `{:duplicate_tool_name, name}`, `{:invalid_tool_callable, name}`, `{:invalid_tool_control, name, field}`, `:invalid_tool_definition` |
 | Output | `{:invalid_output_schema, errors}`, `:invalid_output_configuration`, `{:output_validation_failed, reason}`, `{:output_retries_exhausted, error}` |
-| Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_retries_exhausted, name, error}`, `{:tool_approval_failed, name, cause}`, `{:invalid_tool_result, name, reason}` |
+| Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_retries_exhausted, name, error}`, `{:tool_approval_failed, name, cause}`, `{:tool_admission_timeout, name}`, `{:invalid_tool_result, name, reason}` |
 | Capabilities | `{:capability_failed, module, hook, reason}`; see `ExAgent.Capability` |
 | Persisted continuation | `:invalid_continuation_configuration`, `:continuation_conflict`, `:model_continuation_preflight_required` (a model without `validate_resume/4`), `:invalid_model_continuation_preflight` (the callback raised or returned outside its contract) and store errors |
 | Composition and Flow | Invalid workflow options raise `ArgumentError`. Invalid delegate loader results give `:invalid_delegation_definition`. |

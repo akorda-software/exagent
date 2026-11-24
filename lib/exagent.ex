@@ -90,8 +90,11 @@ defmodule ExAgent do
   `{:capability_failed, ExAgent, :instructions, reason}`. Durable composition
   steps refuse them, as they refuse capability instructions.
 
-  `:tool_timeout` sets the default execution timeout for tools in milliseconds.
-  It must be a positive integer and defaults to 30_000.
+  `:tool_timeout` sets the default timeout for tool calls in milliseconds,
+  counted from each call's dispatch; the admission before it (hooks,
+  validation, permissions, `:approve`) has a separate budget of the same
+  length (see `ExAgent.Tool`). It must be a positive integer and defaults to
+  30_000.
   `:max_steps` must be a positive integer (default 50). `:output_retries`
   must be a non-negative integer (default 1). Use zero to disable output retries.
 

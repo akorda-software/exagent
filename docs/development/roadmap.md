@@ -173,7 +173,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | N2 Higiene del código | hecho |
 | K1 Frontera de configuración | hecho (callbacks de streaming en `deps` retirados en K5) |
 | K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; MCP stdio en `2025-06-18` con `initialize` validado y servidores oficiales reales, G3) |
-| K3 Contrato de tools y validación | hecho (C4, aprobación antes del despacho: pendiente en 3.0) |
+| K3 Contrato de tools y validación | hecho, C4 incluido (admisión con plazo propio antes del despacho) |
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11: pendientes en 3.0) |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
@@ -438,9 +438,13 @@ coordinador.
 - JSV antes del changeset en `final_result` para `:tool` y `:native`;
   `{:invalid_tool_schema, name, errs}`.
 
-**Pendiente:** C4 (aprobación síncrona resuelta antes de lanzar la tarea, con
-`{:tool_admission_timeout, n}`) pasa a 3.1 como corrección; hoy una espera larga
-da `:unknown`. `is_error` en proveedores reales: aceptado en G3 (caso real
+**C4 (2026-11-24, hecho en 3.0):** la admisión (hook before, validación,
+permisos, `:approve`) tiene un presupuesto igual al timeout de la tool y el
+efecto cuenta desde su despacho, que el owner acusa antes de que empiece; una
+tarea parada antes da `:not_executed` con `{:tool_admission_timeout, n}`
+(`tool_admission_test.exs`, design §12; `bin/check --partitions 9` con 2.497
+pruebas y 73 exclusiones, `.exagent-local/checks/20261124T221504Z-939573/`).
+`is_error` en proveedores reales: aceptado en G3 (caso real
 `tool error result continues the run` con OpenAI y Anthropic, y caso 19 de
 ChatApp).
 

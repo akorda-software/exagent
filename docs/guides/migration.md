@@ -48,6 +48,14 @@ update permission globs and capability selectors. Keep the original inventory
 for pending runs: changing a name, review flag or MCP mapping invalidates its
 fingerprint. Old descriptors remain readable.
 
+A tool call's timeout now counts from its dispatch, and its admission
+(preparation hooks, validation, permissions, a synchronous `:approve`) has a
+separate budget of the same length. An approval or hook that outlived the
+timeout used to leave the call `:unknown` with `{:tool_execution_failed, name,
+{:exit, :timeout}}`; it is now `:not_executed` with `{:tool_admission_timeout,
+name}`, which also tells the host that nothing ran. Match the new reason where
+you handle tool timeouts, and allow up to twice the timeout per call.
+
 Move scrapers of raw Server, Session and Jobs OTP status to
 `ExAgent.Runtime.info/2`. OTP status now contains redacted summaries.
 Use the authorized application's history or pending APIs when actual messages

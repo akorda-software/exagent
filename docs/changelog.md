@@ -75,6 +75,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   bytes: an Anthropic base64 source, a data URL on OpenAI. Anthropic used to
   receive it as a URL source and answered HTTP 400. A data URL that is not a
   base64 image fails with `:invalid_image_url` before IO.
+- A tool call's timeout counts from its dispatch. Its admission (preparation
+  hooks, argument validation, permissions, a synchronous `:approve`) has a
+  separate budget of the same length, within the run deadline. A call stopped
+  during admission is recorded `:not_executed` and the run fails with the new
+  reason `{:tool_admission_timeout, name}`; it used to be `:unknown` with
+  `{:tool_execution_failed, name, {:exit, :timeout}}`. A call can take up to
+  twice its timeout end to end.
 - Tools validate logical arguments and results. Use `requires_approval: true`
   for mandatory review. Toolsets compose names, selectors and approval floors.
   Reserve the `final_result` prefix for typed output, including unions;

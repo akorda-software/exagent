@@ -31,7 +31,11 @@ defmodule ExAgent.Permissions do
 
   During a run, if the approval callback raises, throws or exits, the run
   fails with `{:tool_approval_failed, tool_name, cause}` and records the tool
-  as `:not_executed`.
+  as `:not_executed`. The callback runs within the call's admission, whose
+  budget equals the tool's timeout: a slower decision stops the call before it
+  runs, records it as `:not_executed` and fails the run with
+  `{:tool_admission_timeout, tool_name}`. Use a durable `:continuation` for
+  reviews that take longer.
 
   ## Example
 

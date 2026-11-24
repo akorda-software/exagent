@@ -192,8 +192,11 @@ if legitimate input reaches that limit.
 If a synchronous `:approve` callback raises, throws or exits, the tool is
 recorded as `:not_executed` and the run fails with `:tool_approval_failed`.
 The host receives the bounded cause in `RunError`, and the history receives
-a fixed notice. A timeout or forced stop of the tool task can still leave
-the tool outcome unknown.
+a fixed notice. The admission (preparation hooks, argument validation,
+permissions and `:approve`) has its own budget equal to the tool's timeout,
+and the timeout of the effect counts from its dispatch. A call stopped during
+admission is `:not_executed` with `{:tool_admission_timeout, name}`; a call
+stopped after its dispatch is `:unknown`, because the effect may have started.
 An execution exception or timeout may occur after an external effect; it does not
 authorize automatic replay. Your application owns idempotency and reconciliation.
 A `CheckpointError` records `:unknown`, as do unexpected exceptions and timeouts.

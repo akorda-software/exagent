@@ -26,9 +26,14 @@ defmodule ExAgent.Tool do
   agent's `:tool_timeout`. Two optional fields refine that per tool:
 
     * `timeout` — milliseconds for this tool's calls instead of the agent's
-      `:tool_timeout` (still capped by the run deadline). A call that exceeds it
-      is killed and reported with an `:unknown` outcome, which fails the run, as
-      with `:tool_timeout`.
+      `:tool_timeout` (still capped by the run deadline). It counts from the
+      call's dispatch. The admission before it (preparation hooks, argument
+      validation, permissions and a synchronous `:approve`) has a separate
+      budget of the same length: a call stopped there is `:not_executed` and
+      fails the run with `{:tool_admission_timeout, name}`. A call that exceeds
+      the timeout after its dispatch is killed and reported `:unknown`, which
+      fails the run, as with `:tool_timeout`. A call can take up to twice its
+      timeout end to end.
     * `concurrency` — `:parallel` (default) or `:exclusive`. An exclusive call
       runs alone: calls before it finish first and calls after it start only once
       it has finished. Use it for tools that mutate shared state (writing files,
@@ -64,6 +69,7 @@ defmodule ExAgent.Tool do
   | any other tuple, a bare `:error`, a returned `%ExAgent.ModelRetry{}` (alone or in `{:error, _}`), a non-UTF-8 or non-binary message | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, :unsupported_return}` |
   | a value that is not JSON-portable | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, errors}` |
   | `{:defer, meta}`, `{:defer, meta, kind: :external \\| :input}` | `:deferred` | nothing until a result is supplied | pauses with a durable `:continuation`; otherwise `:unknown` and fails with `{:deferral_unsupported, name}` |
+  | no return: the admission (hooks, validation, permissions, `:approve`) outlived the timeout | `:not_executed` | the fixed notice "The tool call was stopped before it ran." | fails with `{:tool_admission_timeout, name}` |
 
   Use `{:retry, message}` when the model's input can be corrected and repeating
   the call is safe, before any effect. Use `{:tool_error, message}` for a known,

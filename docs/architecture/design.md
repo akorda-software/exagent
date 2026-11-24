@@ -242,7 +242,8 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   de cualquier modelo; la respuesta en `pending_response`),
   `{:output_retries_exhausted, e}`, `{:tool_retries_exhausted, name, e}`,
   `{:output_validation_failed, r}`, `{:tool_execution_failed, name, r}`,
-  `{:tool_approval_failed, name, cause}`, `{:capability_failed, mod, hook, r}`,
+  `{:tool_approval_failed, name, cause}`, `{:tool_admission_timeout, name}`,
+  `{:capability_failed, mod, hook, r}`,
   `{:invalid_tool_result, name, r}`, `{:retention_limit_exceeded, %{boundary, bytes, limit}}`,
   `:omitted_payload_history`, `{:execution_failed, e}` y los errores de configuración
   que solo se conocen al ejecutar: prompt (`:invalid_prompt`, `{:invalid_prompt_part, i}`),
@@ -347,8 +348,6 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Pausa confirmada cierra el intento con `:stop`/`:paused`; contar runs filtrando `:succeeded`.
 
 **Límites conocidos.**
-- El callback `:approve` corre dentro de la tarea de la tool y consume su timeout:
-  matarla deja `:unknown` aunque la tool no llegara a ejecutarse.
 - Con `on_max_steps: :error` las tools del último paso se ejecutan y luego el run falla.
 - Con `:continuation`, `:ask` siempre pausa; pasar además `:approve` lanza `ArgumentError`.
 - Retención mide el término materializado; no protege mailbox ni buffers del adapter.
@@ -476,7 +475,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - `output_mode: :tool` por defecto. `:native` es explícito, con `strict:false` y un esquema sin refs. Sin fallback entre modos.
 - Un único presupuesto `output_retries` por run, sin reinicio, compartido por esquema, validadores, respuesta vacía o sin `final_result` y JSON native inválido. `max_retries` es por tool.
 - `{:error, r}` de una tool es fatal para el run. Vuelven al modelo `{:retry, msg}`/`ModelRetry` (reintento corregible) y `{:tool_error, msg}` (resultado final). MCP `isError`, Memory, Skills, Advisor y Jobs usan `:tool_error`.
-- `timeout` y `concurrency` por tool: las calls paralelas consecutivas forman grupo, una exclusiva corre sola y cada tarea se acota por el deadline del run. Superar el timeout da `:unknown`.
+- `timeout` y `concurrency` por tool: las calls paralelas consecutivas forman grupo, una exclusiva corre sola y cada tarea se acota por el deadline del run. El timeout cuenta desde el despacho del efecto; la admisión previa (hook before, validación, permisos, `:approve` y reserva) tiene un presupuesto propio del mismo valor. La tarea avisa al owner antes del efecto y espera su acuse; sin acuse no hay efecto. Una tarea parada antes del despacho da `:not_executed` con `{:tool_admission_timeout, name}` (u otra causa en `{:tool_execution_failed, name, {:exit, r}}`); después, `:unknown`. Un resultado aportado de una diferida cuenta como despachado. Frames 10/11 clasifican por su fase persistida y siguen en `:unknown`.
 - `deftool`/`tool_plain` derivan el esquema del typespec: todos los parámetros son requeridos, los rangos literales dan `minimum`/`maximum`, `byte()`=0..255, `nonempty_list` da `minItems: 1` y un mapa literal con átomos da propiedades requeridas y `additionalProperties` abiertas. Se conservan las guardas `when`, sin reflejarlas, y el `@doc` se captura al compilar.
 - OutputLimit, RepeatGuard y Search son capabilities opt-in: el núcleo no trunca ni bloquea.
 - `tools: {:except, names}` evita que una tool añadida después escape a un filtro por lista.
@@ -490,7 +489,6 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - No hay modo strict ni `additionalProperties: false`. Hay que comprobar contra el backend real el soporte de `anyOf`.
 - Native: puede pasar un refusal perdido junto a JSON válido. El output solo puede ser `:text` o un módulo Ecto.
 - OutputLimit no rescata un resultado que supera su reserva, que falla antes del hook. Acorta éxitos y `:tool_error`, no fallos ni reintentos.
-- La aprobación síncrona (`:approve`) aún corre dentro de la tarea de la tool: una espera que supera el timeout da `:unknown`, no `:not_executed` (corte C4 de K3, pendiente).
 - Un registro 2.x en vuelo con cursor en la respuesta y un `final_result` que Ecto casteaba pero JSV rechaza se resuelve ahora como reintento, no como éxito.
 - Search no indexa propiedades anidadas ni enums. Su plural es mínimo y no es una barrera de seguridad.
 - RepeatGuard cuenta por separado `%{id: 7}` y `%{"id" => 7}` en memoria.
@@ -1504,6 +1502,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Plazo propio de la admisión de una tool (K3 C4)
+- **Problema:** el hook before, la validación, los permisos y el `:approve` síncrono corrían en la tarea de la tool bajo su mismo timeout. Una aprobación lenta consumía el plazo del efecto, y matar la tarea dejaba `:unknown` aunque la tool no hubiera empezado: el host tenía que reconciliar un efecto que nunca ocurrió.
+- **Decisión:** la admisión tiene un presupuesto igual al timeout de la tool, dentro del deadline del run, y el timeout del efecto cuenta desde su despacho. Justo antes del efecto la tarea avisa al owner del lote y espera su acuse; después rearma su temporizador. El owner clasifica una tarea parada: con resultado confirmado, su parte; despachada, `:unknown`; sin despachar, `:not_executed` con `{:tool_admission_timeout, name}` si fue el plazo (otra salida conserva `{:tool_execution_failed, name, {:exit, r}}`). Cada tarea arma siempre sus temporizadores; el timeout de `Task.async_stream` pasa a `min(deadline, 2 × el mayor)` y solo los respalda. Un resultado aportado de una diferida cuenta como despachado. Frames 10/11 no cambian.
+- **Alternativas:** un aviso sin acuse (el owner podría leer la salida de la tarea antes que el aviso y declarar `:not_executed` un efecto empezado); una opción `:approval_timeout` (sin consumidor; una revisión larga va por la aprobación persistida, C7).
+- **Impacto y migración:** una llamada puede tardar hasta dos veces su timeout. Lo que antes era `:unknown` con `{:tool_execution_failed, name, {:exit, :timeout}}` durante la admisión pasa a `:not_executed` con `{:tool_admission_timeout, name}`; nunca al revés. Sin cambios en formatos persistidos. Detalle en `[Unreleased]` y en la guía de migración.
+- **Evidencia:** `tool_admission_test.exs` (aprobación más lenta que el timeout sin efecto; 0,6× de admisión y 0,6× de efecto con éxito; efecto que se pasa tras aprobarse, `:unknown`; hook before lento; deadline del run) y `bin/check --partitions 9`.
 
 ### 2026-11-24 — Perfil `:gemini_v1` en 3.0 (K7.5)
 - **Problema:** Google solo tenía `:text_v1` (texto buffered, sin tools ni stream) y K7 aplazaba `:gemini_v1` a 3.1. El titular lo pidió en 3.0. Stock ReqLLM 1.31.0 codifica la Gemini API (`generateContent`, `streamGenerateContent?alt=sse`), pero las sondas sobre fixtures muestran seis huecos: un tool_choice `%{type: "tool"}` se manda como `AUTO`; las penalties se aceptan y no se envían; un candidato sin `finishReason` (o un prompt bloqueado sin candidatos) se lee como stop; una firma perdida se sustituye en silencio por el placeholder que salta la validación; el reenvío nativo genérico perdería la firma del texto y de las partes thought; y `message_metadata` guarda una copia cruda del turno (`google_tool_history`).

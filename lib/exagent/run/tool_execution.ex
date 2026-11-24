@@ -12,6 +12,7 @@ defmodule ExAgent.Run.ToolExecution do
   alias ExAgent.Run.{Capabilities, DurableToolExecution, Lifecycle, Restore}
 
   @hook_notice "The tool preparation hook failed."
+  @not_admitted_notice "The tool call was stopped before it ran."
   @edit_notice "The reviewer's arguments were rejected."
 
   def run_tool_raw(
@@ -38,6 +39,8 @@ defmodule ExAgent.Run.ToolExecution do
       # on the first attempt after the supply, before the call is finalized.
       {:supplied, part, args} ->
         call = %{original | args: args}
+        # The supplied result is an effect that already happened.
+        ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id)
 
         case find_tool(state, call.tool_name) do
           %Tool{} = tool ->
@@ -161,6 +164,7 @@ defmodule ExAgent.Run.ToolExecution do
             {tool_return(call, :not_executed, reason_msg(reason)), false, reason}
 
           :allow ->
+            ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id)
             Run.emit(state, :tool_call_started, %{call: call, args_source: source})
 
             outcome =
@@ -456,6 +460,8 @@ defmodule ExAgent.Run.ToolExecution do
   def fatal_return(call, :unknown), do: tool_return(call, :unknown, @unconfirmed_notice)
 
   def interrupted_return(call), do: fatal_return(call, :unknown)
+
+  def not_admitted_return(call), do: tool_return(call, :not_executed, @not_admitted_notice)
 
   def find_tool(%Run{prepared_tools: tools}, name), do: Map.get(tools, name)
 
