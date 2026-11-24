@@ -4,8 +4,9 @@ A tool gives an agent a bounded way to invoke application code. An output schema
 gives your application a validated final value. They share JSON Schema support,
 but a tool return and the final agent output are different results.
 
-This page uses the deterministic Test model throughout. To use these APIs with
-a provider, configure the explicit [Chat tools profile](models-and-limits.md).
+This page uses the deterministic Test model throughout. With a provider, a
+catalogue model such as `"anthropic:claude-sonnet-5-5"` already supports tools and
+typed output; see [Models and limits](models-and-limits.md) for other endpoints.
 
 ## Compose tool lists
 
@@ -171,8 +172,7 @@ naming a tool the request did not offer is a `:validation_error` with
 `{:unknown_tool, name}` and gets one correction, like the default tool budget.
 In durable compositions it ends the run on the first such call. Durable workflows persist an ordered prefix of the schema errors and
 a `truncated` count. The complete portable error fits in 4096 JSON bytes.
-A rejected argument rewrite by a host hook gets a fixed diagnostic. Records
-written by 2.x keep their original feedback.
+A rejected argument rewrite by a host hook gets a fixed diagnostic.
 
 If a tool extracts fields from a large binary, ExAgent copies the slices it
 retains as text, in lists, or in plain map keys and values. Equal slices
@@ -187,8 +187,7 @@ re-encoding arguments upstream, including OpenAI Chat buffered and streaming.
 When a schema regex exhausts its backtracking budget, validation rejects with
 `indeterminate_pattern`, including inside `not`, `anyOf` and `patternProperties`.
 The tool is not invoked. Rewrite nested quantifiers or overlapping alternatives
-if legitimate input reaches that limit. This security correction is included in
-ExAgent 2.2.4's JSV 0.27 dependency update; no error-shape migration is required.
+if legitimate input reaches that limit.
 
 If a synchronous `:approve` callback raises, throws or exits, the tool is
 recorded as `:not_executed` and the run fails with `:tool_approval_failed`.
@@ -305,25 +304,34 @@ end
   precedence: then the agent's, the run's and a hook's. `instructions/2` runs
   once per run attempt and enters the request projection after the agent's
   instructions; it never enters the history or `new_messages`, so each run
-  sees fresh text.
+  sees fresh text. For computed text without a capability, put
+  `fn ctx -> ... end` in the agent's `:instructions`: it runs the same way,
+  before capability instructions, and fails the run with
+  `{:capability_failed, ExAgent, :instructions, reason}`.
 - **Errors.** `{:error, reason}`, an exception, an invalid return or a change
   to a read-only field fails the run with
   `{:capability_failed, module, hook, reason}`. A failure before the model
   sends nothing; one before a tool leaves the call `:not_executed`; one after
   a tool keeps the confirmed effect.
 
+Instructions computed per run need no capability. Mix strings and functions of
+the `ExAgent.RunContext`; each function returns a string, a list of strings or
+`nil` and runs once per attempt, in list order:
+
+```elixir
+ExAgent.new(model: model, instructions: ["Be brief.", fn ctx -> "User: #{ctx.deps.user}" end])
+```
+
+The text is recorded in a persisted request, never in the history. Durable
+Composition and Flow steps reject instruction functions.
+
 ## Keep tool results and loops in check
 
 A tool result stays in the conversation and is sent again on every later step.
 `ExAgent.Tool.OutputLimit` shortens large successful results to their beginning
 and end, with a notice of how much was omitted. To let the model recover the
-rest, register a host tool such as `read_output` in `tools`. In this example,
-`MyApp.Outputs.store/1` returns a fresh, short ID (for example, a UUID)
-after saving each result. A provider can reuse a tool call ID in a later turn.
-Keep the whole hint short. It shares `:max_bytes` with the preview. A hint
-that fits exactly can take all the space available for the source text.
-If the hint is too long, the model receives the ordinary preview and has
-no recovery ID from that notice. Apply the host's retention policy to the
+rest, register a host tool such as `read_output` in `tools` and return a fresh,
+short storage ID from `:on_truncate`. Apply the host's retention policy to the
 saved copy even when the model never retrieves it.
 
 ```elixir
@@ -343,87 +351,29 @@ ExAgent.new(model: model, tools: tools, capabilities: [limit, guard])
 ```
 
 After-hooks run in reverse list order, so list `OutputLimit` **before** any
-capability whose `after_tool_call/4` must see the full result; that hook runs
-first and the limit shortens what remains.
+capability whose `after_tool_call/4` must see the full result. Both capabilities
+select tools by exact name: a list, `{:except, names}` or `:all`. Later
+requests, the history and events see the shortened result; a persisted effect
+record can still hold the full one.
 
-Pass the options of either capability as a keyword list, each key once; a map
-or stream raises `ArgumentError`. Use
-`Keyword.merge/2` to override a default byte limit, repetition threshold or
-tool filter. For example, the following limit applies only to reads.
+Before dispatching a tool, ExAgent reserves history space for its return,
+roughly 4.5 KiB for a short tool name and call ID. A pre-dispatch `:tool_return`
+retention error reports the bytes required and the effective limit; a `:history`
+error means the history cannot hold the whole batch. If a return exceeds its
+reservation, the run fails after the tool executed and before `:on_truncate`
+sees it, so check the effect before repeating the call. For unpredictable sizes,
+save the content inside the tool and return a short reference.
+`:max_payload_bytes` also bounds the prepared function call before its
+arguments are decoded, including changes from `before_tool_call`.
 
-```elixir
-defaults = [max_bytes: 2_048, keep: :head_tail]
-overrides = [max_bytes: 256, tools: ["read"]]
-limit = ExAgent.Tool.OutputLimit.new(Keyword.merge(defaults, overrides))
-```
-
-`:keep` chooses `:head_tail` (default), `:head` or `:tail`. Both capabilities
-match exact tool names. A name list selects its members, and `{:except, names}`
-applies the capability to every other name, including tools added later.
-An empty list selects zero tools, and `{:except, []}` selects all tools.
-Structured results are shortened as their JSON
-encoding, so the model then receives a string. Later requests, the history and
-events see the shortened result; the raw outcome confirmed before hooks run, as
-kept in persisted effect records, may still hold the full one.
-
-Before dispatching a tool, ExAgent also reserves space for its return. This
-requires roughly 4.5 KiB for a short tool name and call ID, even when the
-tool would return only a few characters. A pre-dispatch `:tool_return`
-retention error reports the bytes required and the effective per-return
-limit. A `:history` error means the history cannot accommodate the whole batch.
-After the tool executes, ExAgent checks the whole return against its reservation,
-which can be smaller than `:max_payload_bytes` when calls share the remaining
-history space. For unpredictable output sizes, save the content inside the tool
-and return a short reference. If the return exceeds its reservation, the run
-fails before `:on_truncate` sees it, so check the effect before repeating the call.
-ExAgent applies `:max_payload_bytes` to the prepared function call before
-decoding its arguments, including changes from `before_tool_call`.
-
-`ExAgent.Tool.RepeatGuard` notices when the latest response repeats an identical
-call (same tool name and equal arguments) for the `warn_at`-th time since the
-latest user message, and adds a short runtime note to the model request asking
-it to review the latest tool result before calling again. A read after an
-update can return a different value with exactly the same arguments. The note
-identifies the last matching call by position when the same response calls
-one tool with different arguments. For example, two searches for Paris
-interleaved with two for Lima can each reach the threshold. The positions
-let the model locate the corresponding results. Numbering starts at one and
-counts all tool calls in that response, including unwatched calls. The note
-is not added to the canonical history or events, and is rebuilt in the same position on later
-requests, so it keeps provider cache prefixes stable. It never blocks a call. List it after
-compaction, and exclude tools that are expected to repeat, such as polling.
-Changing the guard's filter during an active turn can change earlier notes
-when it rebuilds the request prefix from history.
-When equal responses occur several times, the guard matches the most recent
-occurrences retained by compaction. A custom projection that adds extra copies
-of a response suppresses the note for that response. A projection that keeps
-an older identical exchange while dropping a newer one loses the information
-needed to recover the older exchange's original count.
-
-**Custom model adapters.** The guard compares decoded argument terms.
-Whitespace and object key order in raw JSON do not affect the count. Array
-order and value types do: `7` and `"7"` are distinct. If the adapter
-alternates `%{id: 7}` and `%{"id" => 7}`, they also count separately in
-memory. Rebuilding the same active turn from JSON turns both keys into
-strings and can produce an earlier warning.
-
-For tools that accept string keys, emit string-keyed objects at every level
-or pass through the provider's raw JSON object. If the adapter starts with
-a map of JSON-compatible arguments, it can encode the map once when building
-the call.
-
-```elixir
-%ExAgent.Message.Part.ToolCall{
-  tool_name: name,
-  tool_call_id: id,
-  args: Jason.encode!(arguments, maps: :strict)
-}
-```
-
-Strict map encoding rejects colliding keys such as `:id` and `"id"` in the
-same object. The tool receives the decoded JSON values. Update callbacks
-that pattern-match atom keys before switching representations. ReqLLM
-already decodes tool arguments with string keys.
+`ExAgent.Tool.RepeatGuard` adds a short note to the next model request when the
+latest response repeats an identical call (same tool and equal arguments) for
+the `warn_at`-th time since the latest user message. The note never blocks a
+call and never enters the history or events, so provider cache prefixes stay
+stable. List it after compaction and exclude tools that are expected to repeat,
+such as polling. The module docs of `ExAgent.Tool.OutputLimit` and
+`ExAgent.Tool.RepeatGuard` describe every option, the matching rules and the
+argument encoding custom model adapters should use.
 
 ## Offer a large catalogue on demand
 
@@ -439,81 +389,32 @@ ExAgent.new(model: model, tools: [lookup_order], capabilities: [search])
 
 Search contributes `search_tools` and the deferred tools to the agent's
 inventory through `tools/1`, so `agent.tools` lists them and a paused run
-resumes them. Adding `Search.tools(search)` to `:tools` is no longer needed.
+resumes them. `Search.new/1` accepts `:deferred`, `:max_results` and `:name`.
+With [summary compaction](models-and-limits.md#compact-long-conversations), set
+`capabilities: [search, compaction]` so the token estimate counts only the
+tools Search offers.
 
-`Search.new/1` accepts `:deferred`, `:max_results` and `:name` once each.
-Use `Keyword.merge(defaults, overrides)` when overriding a default. Unknown
-and duplicate options raise `ArgumentError` at construction.
+The model sees `lookup_order` and `search_tools`. A query of exact names
+separated by commas or whitespace, such as `{"query": "read_text_file,write_file"}`,
+loads those tools; otherwise Search ranks tools by keywords in their names,
+descriptions and top-level argument names. A miss suggests up to 200 names.
+Tools found are offered from the next request on, in an order read from the
+conversation history, so a restored conversation offers the same tools and
+provider prompt caches stay valid. Hiding a tool does not restrict it: deferred
+tools keep their permissions and approvals. Do not gate the same tools with skills.
 
-When you also use [summary compaction](models-and-limits.md#compact-long-conversations),
-set `capabilities: [search, compaction]` so the default token estimate counts only the
-tools Search offers and hidden definitions cannot trigger an unnecessary summary call.
-
-The model sees `lookup_order` and `search_tools`. To load known tools, pass
-their names separated by commas or whitespace, for example
-`{"query": "read_text_file,write_file"}`. If any name matches exactly, Search
-returns the exact matches in catalogue order up to `:max_results`. If none
-matches, it uses the query as keywords. For example, `última` matches the
-argument name `fechaÚltimaCompra`, and `खोज` matches that word in a
-description. Accents and vowel signs are significant. Check the returned
-names when your workflow requires a specific tool.
-
-On a miss, `tools` is empty. The message suggests up to 200 names in
-catalogue order and indicates when more exist. The model can search for
-a suggested name or refine its keywords to find a tool outside that list.
-Only matches in `tools` are loaded for the next request.
-
-The tools found are offered from the next request on. Which tools are loaded is
-read from the conversation history, so a restored conversation or a later run
-offers the same tools in the same order, which keeps provider prompt caches
-valid. Deferred tools keep their permissions and approvals; hiding a tool does
-not restrict it. Do not gate the same tools with skills.
-
-If no tool name or description matches, Search tries top-level argument names.
-For example, `width height` can find a tool that takes both arguments. If
-those names also yield no matches, Search tries their descriptions. A search
-for `jpeg` can then find a screenshot tool whose filename argument mentions
-JPEG. Nested schema properties and enum values are outside the search index.
-
-If an output limit shortens a search result to text, discovery reruns the
-query recorded in that turn's model call using the current catalogue, ranking
-and `:max_results`. An older shortened search can therefore find a tool after
-an upgrade. A structured result restores the original names still present in
-the catalogue, even if its call was trimmed. A later turn can reuse the same
-call ID. Search consumes a pending query at the first tool result or retry
-for that ID. Other calls in the same batch can still receive their results.
-Parts are read in order, so a user part clears pending queries before the
-next result is read. If trimming removed a shortened result's call, run the
-search again to offer its tools.
-
-In a result hook, return plain maps such as `%{tools: [%{name: "list_logs"}]}`.
-Both `tools` and `name` accept string or atom keys. Return an empty list to
-load zero new tools. Use a string for the tool name, or an atom that encodes
-as a JSON string. A struct's JSON encoder can expose different fields from
-its Elixir struct, so project it to a plain map in the hook.
-
-If a `before_tool_call` hook rewrites a search query, keep the returned
-names structured through all result hooks. For example, if the model asks for
-`read_file` and the hook changes it to `archive_file`, shortening the result
-to text makes the next request offer `read_file`. To preserve the search
-result and limit every other tool, exclude the search tool by name.
+If `OutputLimit` shortens a search result to text, Search reruns the recorded
+query against the current catalogue. To keep the structured result, exclude the
+search tool from the limit:
 
 ```elixir
 limit = ExAgent.Tool.OutputLimit.new(max_bytes: 256, tools: {:except, [search.tool.name]})
 ExAgent.new(model: model, tools: [lookup_order], capabilities: [limit, search])
 ```
 
-The
-search result now retains the matched tools' descriptions, so choose a small
-`:max_results` for verbose catalogues. If your hook keeps the search query intact, the default
-`tools: :all` can also shorten search results. Changing the limit affects
-future results. With an already shortened history, search again to load the
-intended tool. Previously loaded tools stay in the conversation.
-
-A search capability built by 2.x cannot cross a hot code upgrade: rebuild it
-with `Search.new/1` and restart the Server with the rebuilt agent.
-When trimming history, keep the original call alongside a shortened result
-so discovery can recover its matches.
+Search results include the matched tools' descriptions, so choose a small
+`:max_results` for verbose catalogues. `ExAgent.Tool.Search` documents the
+ranking, result hooks, rewritten queries and trimmed histories.
 
 ## Check the final answer
 
@@ -562,11 +463,8 @@ character in `:criteria` or `:policy`. They raise `ArgumentError` immediately
 if a configured value is blank or incorrectly encoded. Valid text reaches
 the reviewer with its original indentation and line breaks.
 
-When overriding an approval callback, pass
-`Keyword.merge(defaults, escalate: callback)` to `ExAgent.Judge.approver/1`.
-A misspelled or repeated option raises
-`ArgumentError` during setup. Pass run options such as `:permissions` to
-`ExAgent.run/3`.
+Pass run options such as `:permissions` to `ExAgent.run/3`, not to the Judge
+constructors.
 
 For an unrecognized verdict, Judge sends the original prompt with a format
 reminder and the model state returned by the first review. Each new verdict
@@ -706,8 +604,10 @@ root receive a generic request for a JSON object.
 Repeated keys in the response text, including escaped equivalents and keys in
 nested objects, receive a `uniqueKeys` validation error.
 
-Read the [native-output migration contract](migration.md#4-validate-tools-and-typed-output-locally)
-for qualification, refusal and streaming limits before choosing this mode.
+Corrective retries spend the same request budget as tool mode. Stock Chat may
+discard a wire refusal beside otherwise valid JSON; ExAgent validates the
+exposed response, not the original wire representation. Verify native output
+against the deployed model before relying on it.
 
 API: `ExAgent.Tools`, `ExAgent.Tool`,
 `ExAgent.OutputSchema`,

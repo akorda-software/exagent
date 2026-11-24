@@ -1,8 +1,8 @@
 # Documentation map
 
 Start with a task guide, then follow its API links for exact options and return
-values. These pages describe ExAgent 2.x; use [Migration](migration.md) when
-upgrading an application from 1.x.
+values. These pages describe ExAgent 3.0; use [Migration](migration.md) when
+upgrading an application from 2.x or 1.x.
 
 ## Learn and build
 

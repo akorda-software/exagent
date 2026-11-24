@@ -465,6 +465,19 @@ defmodule ExAgent.ServerTest do
                Enum.find(events, &(&1.type == :run_finished))
     end
 
+    test "without :pubsub the deltas are kept for events_since/2" do
+      {:ok, server} = start_server(model: %Test{label: "hello world"})
+
+      assert {:ok, request_id} = Server.send_message(server, "hi", stream_text: true)
+      events = buffered_until_finished(server, request_id)
+
+      deltas =
+        for %Event{type: :text_delta, request_id: ^request_id, payload: %{text: t}} <- events,
+            do: t
+
+      assert Enum.join(deltas) == "hello world"
+    end
+
     test "without stream_text no deltas are published and Server.stream is gone" do
       {:ok, server} =
         start_server(pubsub: :local, agent_id: "quiet-agent", model: %Test{label: "hello world"})
@@ -528,6 +541,22 @@ defmodule ExAgent.ServerTest do
         end
       ]
     }
+  end
+
+  defp buffered_until_finished(server, request_id, attempts \\ 200) do
+    {:ok, events, _cursor} = Server.events_since(server, nil)
+
+    cond do
+      Enum.any?(events, &match?(%Event{type: :run_finished, request_id: ^request_id}, &1)) ->
+        events
+
+      attempts > 0 ->
+        Process.sleep(5)
+        buffered_until_finished(server, request_id, attempts - 1)
+
+      true ->
+        flunk("run #{request_id} did not finish")
+    end
   end
 
   defp collect_until_finished(acc \\ []) do

@@ -14,13 +14,11 @@ qualified for your endpoint.
 | Own credentials or the endpoint (multitenant, gateway) | `ExAgent.Models.ReqLLM.new/1` with `api_key:` and, when needed, `base_url:` and an explicit model map | The instance never reads the environment. |
 | Extract native structured output | An OpenAI Chat or Responses model with `output_mode: :native` | The Ecto changeset checks the response locally. Anthropic and OpenRouter use `output_mode: :tool`. |
 
-### Copy the tested gateway configuration
+### Copy a tested gateway configuration
 
-The October 2026 consumer runs exercised `openai/gpt-6-luna` and
-`deepseek/deepseek-v4.1-flash` via OpenRouter's OpenAI Chat endpoint with
-stock ReqLLM 1.26. The model map declares the OpenAI Chat wire, so the adapter
-selects `:chat_tools_v1`. The following constructor reproduces the gateway and
-reasoning setting; the consumer used a 512-token output budget.
+This constructor reaches a model through OpenRouter's OpenAI Chat endpoint with
+reasoning disabled. The model map declares the OpenAI Chat wire, so the adapter
+selects `:chat_tools_v1`.
 
 ```elixir
 model = ExAgent.Models.ReqLLM.new(
@@ -45,8 +43,8 @@ For your own Ecto schema and tools, build the agent with
 Use `ExAgent.run_stream/3` for progress and read the typed output from the
 terminal result. When changing the model, gateway or backend version, open a
 fresh run and verify a tool call, a streamed completion and an extraction
-against that combination. The [consumer scenarios](https://github.com/akorda-software/exagent/blob/main/docs/development/real-consumer-e2e.md)
-describe the live observations for their stated versions. ExAgent 3.0 uses ReqLLM 1.31.
+against that combination. [Supported features and limits](support.md) lists the
+supported profiles and their boundaries.
 
 ## Connect a catalogue model in one line
 
@@ -198,7 +196,7 @@ explicitly.
 Persisted runs bind the effective base URL, including when ReqLLM supplies it
 from provider configuration or defaults. Finish pending runs before changing
 that URL or upgrading dependencies that change the default. See
-[the migration guide](migration.md#3-configure-the-reqllm-backend-explicitly).
+[the migration guide](migration.md#models-one-line-form-profiles-and-reasoning).
 
 Custom adapters must supply tool call IDs as UTF-8 strings of 1 to 512 bytes,
 distinct within each response. Use `nil` if the adapter has no ID. ExAgent
@@ -393,11 +391,8 @@ Turn counting uses the incoming request projection. Place compaction before
 `ExAgent.Tool.RepeatGuard` and other capabilities that insert user-level
 messages, or their notes will also count as turns. The built-in skill
 restorer runs after compaction when you use the agent's `:skills` option.
-ExAgent 2.3.0 accepts only an integer for `:keep_recent`; supplying a tuple
-on that release leaves the request projection untouched.
 
-The memo accepts `:name` and `:max_entries` once each. To override a default,
-combine the option lists with `Keyword.merge(defaults, overrides)`. Put
+The memo accepts `:name` and `:max_entries`. Put
 supervision settings such as `:id` and `:restart` in the second argument to
 `Supervisor.child_spec/2`, as shown above for `:id`.
 
@@ -447,8 +442,7 @@ Pass this function as `:summarize`. Giving the summary model the full
 deadline can leave no time for the main request. For a client that takes a
 relative timeout, compute `max(cutoff - System.monotonic_time(:millisecond), 0)`
 before dispatch and skip the call when it reaches zero. The nested run has
-its own execution scope, cancellation and usage accounting. ExAgent 2.3.0
-supports only the one-argument callback.
+its own execution scope, cancellation and usage accounting.
 
 If the summarizer produces empty or whitespace-only text, the model receives
 the incoming request projection for that turn. The memo keeps any earlier
@@ -478,9 +472,7 @@ groups, before trying the primary. Each custom model must implement
 serves streaming requests can implement `request/4` to return
 `{:error, {:unsupported, :buffered}}`.
 
-Supply each Fallback option once. To disable retries on the same candidate
-for one agent, pass `Keyword.merge(defaults, max_retries: 0)` to the
-constructor. Appending a second `:max_retries` entry raises `ArgumentError`.
+To disable retries on the same candidate for one agent, set `max_retries: 0`.
 
 Only failures that returned no output are retried: HTTP 408, 429, 500, 502,
 503, 504 and 529 by default (`:retry_statuses`). A gateway may still bill an

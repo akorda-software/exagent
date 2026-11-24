@@ -23,7 +23,8 @@ defmodule ExAgent.Capability do
     * `instructions(cap, ctx)` — `nil`, a string or a list of strings, evaluated
       once per run attempt, before its first model request. They enter the
       request projection as `ExAgent.Message.Part.System` parts after the
-      instructions of its first request, never the history or `new_messages`,
+      instructions of its first request and the agent's instruction functions,
+      never the history or `new_messages`,
       so they are fresh in every run (and every `ExAgent.Server` turn).
 
   ## Hooks

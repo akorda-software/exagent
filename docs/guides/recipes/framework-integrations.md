@@ -3,8 +3,8 @@
 ## Generate a Phoenix chat
 
 In a Phoenix 1.8 application with PostgreSQL, install Igniter in development
-and add ExAgent from the candidate checkout. Configure Oban on the same Repo. Generate authentication with
-`mix phx.gen.auth Accounts User users --live` if the app needs it. Then run
+and add the ExAgent dependency. Configure Oban on the same Repo. Generate
+authentication with `mix phx.gen.auth Accounts User users --live` if the app needs it. Then run
 `mix exagent.install`, `mix exagent.gen.live Chat` and `mix ecto.migrate`.
 The authenticated routes live under `/chat`. Run the generated tests with
 `mix test` and configure the selected provider before starting a real chat.

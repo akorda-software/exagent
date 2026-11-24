@@ -86,7 +86,7 @@ defmodule ExAgent.Run do
 
     settings =
       ModelSettings.merge(
-        agent.settings,
+        agent.model_settings,
         ModelSettings.new(Keyword.get(opts, :model_settings, []))
       )
 
@@ -99,7 +99,8 @@ defmodule ExAgent.Run do
 
     user = %Part.User{content: prompt, timestamp: DateTime.utc_now()}
 
-    first_parts = if prepend_instructions?, do: agent.instructions ++ [user], else: [user]
+    static = ExAgent.Run.Config.static_instructions(agent.instructions)
+    first_parts = if prepend_instructions?, do: static ++ [user], else: [user]
 
     run_id = Keyword.get(opts, :run_id) || new_id("run")
 

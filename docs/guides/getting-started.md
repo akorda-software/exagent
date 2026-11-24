@@ -5,8 +5,7 @@ the result contract before introducing a provider, streaming or persistence.
 
 ## Install ExAgent
 
-This guide targets **ExAgent 3.0.0**. Use the source checkout below while 3.0 is in development.
-After publication, use this constraint:
+Add ExAgent 3.0 to your dependencies:
 
 ```elixir
 def deps do
@@ -14,11 +13,12 @@ def deps do
 end
 ```
 
-For local source development, use `{:exagent, path: "../exAgent"}` with the clone
-beside your application. See [Supported features and limits](support.md).
+Until 3.0.0 is on Hex, or to develop against a source checkout, use
+`{:exagent, path: "../exAgent"}` with the clone beside your application.
 
 Run `mix deps.get`, then `iex -S mix` in your application. The supported runtime
-targets are Elixir 1.18 / OTP 28 and Elixir 1.20 / OTP 29. ExAgent starts its own
+targets are Elixir 1.18 / OTP 28 and Elixir 1.20 / OTP 29; see
+[Supported features and limits](support.md). ExAgent starts its own
 supervised runtime; a one-shot run needs no database, Phoenix or tracing service.
 
 If your application manages its own environment and credentials, set this in
@@ -47,8 +47,13 @@ application's handling of results before making real requests.
 
 An agent definition is reusable configuration. A run produces history and a
 possibly updated model; the definition itself does not hold a conversation.
-Pass per-run options such as `:permissions` to `ExAgent.run/3`. Agent
-construction rejects unknown or repeated keys.
+Pass per-run options such as `:permissions` to `ExAgent.run/3`.
+
+Every ExAgent constructor and entry point takes a keyword list with known,
+unique keys. A malformed list, an unknown or repeated key, or a value that can
+be checked without running raises `ArgumentError` naming the key, never its
+value, before any IO. To override defaults, combine the lists with
+`Keyword.merge(defaults, overrides)` rather than appending a second entry.
 
 ## Keep a conversation
 
@@ -116,7 +121,7 @@ See [Supported features and limits](support.md) for the available combinations.
 ## Generate a Phoenix chat
 
 Start in a Phoenix 1.8 application with an Ecto PostgreSQL Repo and Oban
-configured on that Repo. Add the candidate path dependency above and
+configured on that Repo. Add the ExAgent dependency above and
 `{:igniter, "~> 0.8", only: :dev}` to the host. Fetch dependencies. For a new
 authenticated app, generate the scope first. Skip the first command if your
 app already has the Phoenix authentication scope and live session.
@@ -135,7 +140,6 @@ model's credentials, start `mix phx.server` and open `/chat` as a signed-in
 user. For local development without accounts, skip auth generation and use
 `mix exagent.gen.live Chat --no-auth`. See the
 [generated modules and queue delivery](recipes/framework-integrations.md).
-The five-minute setup with a real provider awaits G3 measurement.
 
 ## Next steps
 

@@ -28,6 +28,7 @@ paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
 | Lazy streaming | `ExAgent.run_stream/3` | [Runtime](runtime-and-events.md) |
 | Define tools | `ExAgent.Tools`, `Tool.new/1` | [Tools and output](tools-and-output.md) |
 | Typed output | `output: MyEmbeddedSchema`, `output_mode:` | [Tools and output](tools-and-output.md) |
+| Per-run instructions | `instructions: ["Be brief.", fn ctx -> ... end]` | [Tools and output](tools-and-output.md#extend-the-loop-with-capabilities) |
 | Skills loaded on demand | `ExAgent.new(skills:)`, `Skills.from_dir!/2`, `Skill.new/1` | [Skills](skills.md) |
 | Provider/model | `Model.resolve/2`, `Models.ReqLLM.new/1` | [Models](models-and-limits.md) |
 | Qualified OpenRouter routing | `provider: :openrouter`, bounded `provider_options:` | [Models](models-and-limits.md) |
@@ -48,25 +49,26 @@ paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
 | Retrieval | Host-owned integration recipes | [Documentation map](index.md) |
 | Traces and mixed ReqLLM calls | `ExAgent.Observability.OpenTelemetry`, `ExAgent.Observability.ReqLLM.attach/1` | [Observability](observability.md) |
 | Long-lived tracing cleanup | Supervise `ExAgent.Observability.ReqLLM.Maintenance`; set a finite processor `max_exporter_restarts` when needed | [Observability](observability.md) |
-| ReqLLM metrics | `ReqLLM.attach(metrics: [models: [...]])`; host experimental API/SDK 0.6 and reader | [Observability](observability.md) |
+| ReqLLM metrics | `ExAgent.Observability.ReqLLM.attach(metrics: [models: [...]])`; host experimental API/SDK 0.6 and reader | [Observability](observability.md) |
 | Disposable native HTTP/gRPC export | Application-owned VM recipe with finite batch and deadline | [Isolated transport](recipes/otlp-isolated-transport.md) |
 | Offline verification | `%ExAgent.Models.Test{script: ...}` | [Testing](testing.md) |
 | Unexpected behavior | Sanitized reason + relevant boundary | [Troubleshooting](troubleshooting.md) |
 
 ## Preserve these contracts
 
-- **Result:** `{:ok, result}` or `{:error, %ExAgent.RunError{reason: reason,
-  partial: result}}` for operational run failures. Invalid construction can raise.
-  Deliver `result.output` only for `status: :succeeded`. For
-  `{:ok, %{status: :paused, continuation: reference}}`, keep the reference and
-  follow the [approval workflow](durability-and-approvals.md#use-persisted-approval).
-  Do not serialize live results wholesale.
+- **Result:** deliver `result.output` only for `status: :succeeded`; keep the
+  continuation reference of a paused run and the `partial` of a
+  `%ExAgent.RunError{}`. [Handle success and failure](getting-started.md#handle-success-and-failure)
+  is the contract. Do not serialize live results wholesale.
 - **Stream:** typed `{type, data}` elements (provisional `{:text_delta, %{text: text}}`,
   steps, responses, tool calls), then exactly one `{:result, result}` or
   `{:error, error}`. Keep a catch-all clause. Enumerate once; own and close
   suspended continuations.
-- **Model:** official stock ReqLLM. Catalogue resolution alone does not qualify
-  tools/streaming/native output. Configure an explicit compatible profile.
+- **Model:** official stock ReqLLM. A catalogue string selects the profile from
+  the provider and the wire surface the catalogue declares; declare the protocol
+  and capabilities of an endpoint it does not describe. A profile is
+  configuration, not proof: verify tools, streaming and typed output against the
+  deployed model.
 - **Tools:** validate before invocation. Keep results JSON-portable. A tool timeout
   or failure is not evidence that its external effect never occurred.
 - **Authority:** derive namespace/actor from authenticated host state. Ancestor
@@ -98,4 +100,4 @@ the confirmed transition and duplicate-attempt behavior. Run the app's own tests
 Changes to a real provider profile need separate opt-in acceptance and credentials
 supplied by the host. Passing offline cases must not be reported as live compatibility.
 
-If upgrading 1.x, read [Migration](migration.md) before copying an old example.
+When upgrading from 2.x or 1.x, read [Migration](migration.md) before copying an old example.

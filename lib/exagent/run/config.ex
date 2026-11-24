@@ -11,6 +11,7 @@ defmodule ExAgent.Run.Config do
 
   @definition "ExAgent.new"
   @retention "an integer from 1 to 67108864"
+  @instructions "a string, a function of arity 1 or a list of them"
   @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
                   fixture stream_text tool_call_deltas estimate_cost deadline max_concurrent_requests
                   on_progress observability trace_context permissions approve continuation)a
@@ -29,11 +30,11 @@ defmodule ExAgent.Run.Config do
   # boundary runs it again because map updates can bypass new/1.
   def definition!(%ExAgent{} = agent) do
     check!(is_struct(agent.model), :model, "a model struct or a resolvable model spec")
-    check!(instructions?(agent.instructions), :instructions, "a string or a list of strings")
+    check!(instructions?(agent.instructions), :instructions, @instructions)
     check!(tools?(agent.tools), :tools, "a list of %ExAgent.Tool{} structs")
     Enum.each(agent.tools, &Tool.validate_execution!/1)
-    output!(agent.output_type, agent.output_mode)
-    names = Enum.map(ExAgent.Output.branches!(agent.output_type), & &1.name)
+    output!(agent.output, agent.output_mode)
+    names = Enum.map(ExAgent.Output.branches!(agent.output), & &1.name)
 
     check!(
       Enum.all?(agent.tools, fn tool ->
@@ -43,7 +44,7 @@ defmodule ExAgent.Run.Config do
       "tool names distinct from output tools and outside the reserved final_result prefix"
     )
 
-    check!(is_struct(agent.settings, ModelSettings), :model_settings, "model settings")
+    check!(is_struct(agent.model_settings, ModelSettings), :model_settings, "model settings")
     check!(integer?(agent.output_retries, 0), :output_retries, "a non-negative integer")
     check!(integer?(agent.tool_timeout, 1), :tool_timeout, "a positive integer")
     check!(integer?(agent.max_steps, 1), :max_steps, "a positive integer")
@@ -93,16 +94,35 @@ defmodule ExAgent.Run.Config do
   end
 
   @doc false
+  # Strings become the System parts of the conversation's first request; a
+  # function stays as is and is evaluated once per run attempt.
   def instructions(nil), do: []
   def instructions(text) when is_binary(text), do: [%Part.System{content: text}]
+  def instructions(fun) when is_function(fun, 1), do: [fun]
 
   def instructions(list) when is_list(list) do
-    check!(Enum.all?(list, &is_binary/1), :instructions, "a string or a list of strings")
-    Enum.map(list, &%Part.System{content: &1})
+    check!(
+      Enum.all?(list, &(is_binary(&1) or is_function(&1, 1))),
+      :instructions,
+      @instructions
+    )
+
+    Enum.map(list, fn
+      text when is_binary(text) -> %Part.System{content: text}
+      fun -> fun
+    end)
   end
 
-  def instructions(_other),
-    do: Options.invalid!(@definition, :instructions, "a string or a list of strings")
+  def instructions(_other), do: Options.invalid!(@definition, :instructions, @instructions)
+
+  @doc false
+  # The fixed System parts of a definition, which enter the history. Composition
+  # steps reach a run without definition!/1, so a replaced field still raises
+  # ArgumentError here.
+  def static_instructions(instructions) do
+    check!(instructions?(instructions), :instructions, @instructions)
+    Enum.filter(instructions, &is_struct(&1, Part.System))
+  end
 
   @doc false
   # Model settings as given to new/1 or to a run: a keyword list, a map or a
@@ -212,7 +232,10 @@ defmodule ExAgent.Run.Config do
   defp instructions?(list),
     do:
       is_list(list) and
-        Enum.all?(list, &match?(%Part.System{content: text} when is_binary(text), &1))
+        Enum.all?(
+          list,
+          &(match?(%Part.System{content: text} when is_binary(text), &1) or is_function(&1, 1))
+        )
 
   defp tools?(tools), do: is_list(tools) and Enum.all?(tools, &is_struct(&1, Tool))
 

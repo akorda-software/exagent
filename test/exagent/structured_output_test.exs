@@ -49,7 +49,7 @@ defmodule ExAgent.StructuredOutputTest do
 
     assert {:error, %ExAgent.RunError{partial: %ExAgent.Result{status: :failed}}} =
              ExAgent.run(
-               %{agent | output_type: [WeatherReport, MappedEnums], output_retries: 0},
+               %{agent | output: [WeatherReport, MappedEnums], output_retries: 0},
                "choose"
              )
   end

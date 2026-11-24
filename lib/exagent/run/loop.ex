@@ -48,7 +48,7 @@ defmodule ExAgent.Run.Loop do
           output_mode: mode,
           output_object: object,
           allow_text_output: allow_text,
-          instructions: state.agent.instructions
+          instructions: ExAgent.Run.Config.static_instructions(state.agent.instructions)
         }
 
         state = %{
@@ -138,11 +138,15 @@ defmodule ExAgent.Run.Loop do
     end)
   end
 
-  # Capability instructions are evaluated once per attempt, before its first
-  # fresh request, and enter only the projection.
+  # The agent's instruction functions, then capability instructions, are
+  # evaluated once per attempt, before its first fresh request, and enter only
+  # the projection.
   defp attempt_instructions(%Run{capability_instructions: nil} = state) do
-    with {:ok, parts} <- Capabilities.instructions(state.capabilities, Run.build_context(state)),
-         do: {:ok, %{state | capability_instructions: parts}}
+    ctx = Run.build_context(state)
+
+    with {:ok, own} <- Capabilities.agent_instructions(state.agent.instructions, ctx),
+         {:ok, parts} <- Capabilities.instructions(state.capabilities, ctx),
+         do: {:ok, %{state | capability_instructions: own ++ parts}}
   end
 
   defp attempt_instructions(state), do: {:ok, state}

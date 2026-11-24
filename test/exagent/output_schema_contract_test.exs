@@ -7,9 +7,9 @@ defmodule ExAgent.OutputSchemaContractTest do
 
   test "original schema API and default tool mode are preserved with explicit native selection" do
     assert OutputSchema.__info__(:functions) == [json_schema: 1, validate: 2]
-    assert %ExAgent{output_type: :text, observability: nil} = ExAgent.new(model: "test")
+    assert %ExAgent{output: :text, observability: nil} = ExAgent.new(model: "test")
 
-    assert %ExAgent{output_type: OptionalOutput, output_mode: :tool} =
+    assert %ExAgent{output: OptionalOutput, output_mode: :tool} =
              ExAgent.new(model: "test", output: OptionalOutput)
 
     assert_raise ArgumentError, "unknown or duplicate ExAgent.new options: [:output_type]", fn ->
@@ -24,14 +24,14 @@ defmodule ExAgent.OutputSchemaContractTest do
                :max_payload_bytes,
                :max_steps,
                :model,
+               :model_settings,
                :name,
                :observability,
                :on_max_steps,
+               :output,
                :output_mode,
                :output_retries,
-               :output_type,
                :output_validators,
-               :settings,
                :tool_timeout,
                :tools,
                :usage_limits

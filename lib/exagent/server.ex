@@ -59,7 +59,11 @@ defmodule ExAgent.Server do
   Events (`ExAgent.Event`, envelope version 2) use the agent topic and a `seq`
   local to `emitter_id`. A run's elements are the same as `ExAgent.run_stream/3`
   (`Event.payload/2`); pass `stream_text: true` for `:text_delta` and
-  `tool_call_deltas: true` for `:tool_call_delta`. Delivery is synchronous:
+  `tool_call_deltas: true` for `:tool_call_delta`. Each event goes to the
+  `:pubsub` (none by default) and to the event buffer, so without `:pubsub`
+  the deltas are read by polling `events_since/2`; `attach/2` keeps the Server
+  alive but delivers no events. With `event_buffer: false` and no `:pubsub`, no
+  event leaves the Server and the deltas are discarded. Delivery is synchronous:
   the run waits while the Server publishes each event. A living owner attempts
   one terminal emission per run; PubSub is not a durable event log.
 

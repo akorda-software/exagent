@@ -29,8 +29,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   descargada (`20261124T145127Z-2500065`, `20261124T155808Z-2870630`).
 - **Límite upstream:** ReqLLM 1.31 de serie no conserva si OpenAI informó los
   tokens de caché, así que su coste sale `partial` (subtotal como cota superior).
-- **Fase actual:** segunda ola de la revisión (documentación y API). Después,
-  repetir G2 sobre las fuentes finales. G3 y G4 esperan autorización por
+- **G2 sobre las fuentes finales (2026-11-24):** `bin/check --partitions 9
+  --package-consumers` en `.exagent-local/checks/20261124T163316Z-3049722/`:
+  2.457 pruebas, 36 exclusiones, 0 fallos; todos los gates en 0 y 8/8 en los
+  cuatro grafos de consumidores (none, api, sdk, exporter), con
+  `runtime_contracts` en `passed`. `package-consumers` sale con 1 solo por el
+  diagnóstico estricto: 38 avisos de compilación de `websockex` y `toml`
+  upstream; ExAgent compila limpio. gen-live 8/8 con PostgreSQL 17.4 y limpieza
+  confirmada (`.exagent-local/checks/claude-genlive/gen-live-w8ei75cm/`).
+- **Fase actual:** revisión final y segunda ola (documentación y API) unidas;
+  G2 repetida sobre las fuentes finales. G3 y G4 esperan autorización por
   separado. La demo K6 C6 sigue pendiente; F3.4 y Gemini (K7.5) pasan a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
@@ -74,6 +82,8 @@ Evidencia por área (regresiones en los tests citados):
 - **K8/F5/K7.6:** max_steps de paso/rama confirmado con node_fail (collect sigue, relectura workflow_failed), motivo vivo de rama en Flow, step_result.output_name, claves de Coordination.Result declaradas y prefijo final_result reservado en Toolset; límites antes del IO, validador {:fail} y fallos de modelo siguen claimed (known-limits).
 - **F1/F2:** estado fuera de los informes de caída, Conversations antes de Oban con reintento transitorio del worker, denegación sin motivo, topic canónico, `Agents` ajeno, Igniter añadido más tarde e identidad por petición en `Runtime.pending`. Las regresiones están en `runtime_test`, `continuation_server_test`, `exagent_install_test` y el consumidor generado (8/8, offline, PostgreSQL 17.4 privado).
 - **K5/K7:** uso ReqLLM con evidencia por dimensión y semántica por perfil, coste `partial` con dimensiones desconocidas, diagnóstico acotado en `[:run, :exception]` y `strip_content/1`, y `:stop` ante terminal incompleto; regresiones en `req_llm_profiles_test` y `event_stream_contract_test`.
+- **API (ola 2):** campos `output`/`model_settings`, instrucciones como funciones del `RunContext` sobre `instructions/2` (C7 sin cambios), `Session.handoff/3` como única entrada y destino documentado de `stream_text` sin PubSub; regresiones en `capability_v2_test`, `output_schema_contract_test`, `structured_output_test`, `coordination_test` y `server_test`.
+- **Documentación (ola 2):** README de 681 a 126 líneas, `testing.md` de 558 a 315, guía de Jobs de 154 a 30; textos de 2.x y jerga interna retirados; migración 2.x → 3.0 primero. Sonda 18/18, ExDoc estricto sin avisos, enlaces sin errores, 8 ejemplos offline con salida 0.
 
 ## Orden y dependencias
 

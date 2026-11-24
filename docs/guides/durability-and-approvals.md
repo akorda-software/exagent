@@ -52,12 +52,7 @@ credentials and closures come from the trusted template on restart. Strings can
 still contain secrets introduced by your application; JSON portability is not
 secret detection.
 
-Since 3.0.0, a tool returning `nil` stores JSON `null`
-in the history. Older writers stored the text `"nil"` for both a missing value
-and that literal string. The loader preserves those strings because their
-original value cannot be inferred. When
-upgrading workers gradually, keep a run with a new null result on updated
-workers for each subsequent checkpoint and resume.
+A tool returning `nil` stores JSON `null` in the history.
 
 ## Handle a failed save
 
@@ -138,7 +133,7 @@ For a local browser walkthrough with LiveView, Oban and PostgreSQL, run
 [restart walkthrough](https://github.com/akorda-software/exagent/tree/main/examples/approval_demo)
 includes prerequisites and expected results.
 
-Since 3.0.0, authorize access to the execution, then call
+Authorize access to the execution, then call
 `ExAgent.Continuation.pending(store, id)`, the run's review inbox. It returns
 `%ExAgent.Continuation.ApprovalRequest{}` items for undecided tool calls and
 `%ExAgent.Continuation.DeferredCall{}` items for deferred ones (see
@@ -192,7 +187,6 @@ whose fields are not a compatibility contract. Read evidence from `get/2`
 instead: its `:effects` list one typed entry per journaled effect, without
 arguments.
 
-Build decision and recovery options with `Keyword.merge(defaults, overrides)`.
 Administrative calls raise `ArgumentError` for malformed lists and unknown,
 duplicate or missing keys before loading the record or calling the authorizer.
 
@@ -335,13 +329,17 @@ per-record result and scan again for the current revision.
 
 ### Find work across runs
 
-Since 3.0.0, an operator authorized for a namespace can call
+An operator authorized for a namespace can call
 `ExAgent.Continuation.list_runs(store, status: :pending, limit: 20)` to
 discover agent executions waiting for human decisions. Use `:uncertain` to
 find executions awaiting reconciliation. The result is
 `{:ok, %{runs: summaries, cursor: next}}`. Each summary carries the logical
 ID, current status, revision, update time in UTC milliseconds, and the
-number of open approvals and deferred calls (`:pending`). Follow a non-nil cursor by passing
+number of open approvals and deferred calls (`:pending`). A record status
+(`:pending`, `:ready`, `:completed`, `:failed`, `:denied`, `:expired`,
+`:cancelled` and others) describes the stored record's lifecycle; a run's outcome
+is the `ExAgent.Result` status, `:succeeded`, `:paused`, `:failed` or `:cancelled`.
+Follow a non-nil cursor by passing
 `after: next` with the same filter, including when the returned list is empty.
 `list_runs/2` and `prune_page/4` take keyword options (`:limit` 1–100, `:after`,
 and `:status` for `list_runs/2`) and raise `ArgumentError` for an unknown key or

@@ -12,8 +12,8 @@
 
 > #### Package version {: .info}
 >
-> These pages describe the **ExAgent 3.0.0 candidate**. Published 2.x packages have older
-> contracts. Check [supported features and limits](guides/support.md), use the dependency in
+> These pages describe **ExAgent 3.0**. Published 2.x packages have older contracts.
+> Check [supported features and limits](guides/support.md), use the dependency in
 > [Getting started](guides/getting-started.md), or read
 > [Migration](guides/migration.md) when upgrading an existing application.
 

@@ -1,10 +1,12 @@
 # Migration guide
 
+Upgrade one major version at a time. Each section lists the changes an
+application makes; the task guides describe the resulting behavior.
+
 ## Upgrade from 2.x to 3.0
 
-Use the candidate path dependency in [Getting started](getting-started.md)
-until 3.0 is released. Before switching writers, stop admission and drain
-active runs and workers. Back up the Store and retain the old executable,
+Update the dependency to `{:exagent, "~> 3.0.0"}`. Before switching writers,
+stop admission and drain active runs and workers. Back up the Store and retain the old executable,
 endpoint, tool inventory, definition versions and codecs for unfinished runs.
 Test restoration on a copy. Complete records lacking endpoint evidence with
 their original release. For an unconfirmed effect, reconcile against the
@@ -12,23 +14,23 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. Once 3.0 writes newer bindings or decision
 formats, keep those records on a compatible reader.
 
-### Update a generated Phoenix chat
+### Phoenix chat and job integrations
 
-Hosts own the files generated during the candidate window. Compare your
-`ChatLive.Show` and its tests with fresh output from the same auth variant in
-a disposable host. Port the field projection for both `Server.history/1` and
-`:run_finished` updates, including the fallback to confirmed history. Assert
+Hosts that copied the earlier LiveView or Oban macros can migrate their
+authorization and presentation logic to the generated chat and resume worker.
+Keep pending decisions on their original scoped Store and bindings. Standalone
+jobs can keep using `job_dispatch.ex`. See [Framework integrations](recipes/framework-integrations.md).
+
+The host owns the files the generator writes. If you generated the chat with a
+3.0 pre-release, compare your `ChatLive.Show` and its tests with fresh output
+from the same auth variant in a disposable host. Port the field projection for
+both `Server.history/1` and `:run_finished` updates, including the fallback to confirmed history. Assert
 that private instructions and reasoning are absent from the DOM after a turn
 and after remount. Handle `{:delivery_unconfirmed, request_id}` in the submit
 handler, retain the ID, disable the button and guard repeated submits until
 a matching event arrives from the authorized conversation and emitter. Keep
 ordinary admission errors distinct. Port the lost-reply and duplicate-job
 tests and run them against your own LiveView and worker.
-
-Hosts that copied the earlier LiveView or Oban macros can migrate their
-authorization and presentation logic to the generated chat and resume worker.
-Keep pending decisions on their original scoped Store and bindings. Standalone
-jobs can keep using `job_dispatch.ex`. See [Framework integrations](recipes/framework-integrations.md).
 
 ### Configure MCP subprocesses
 
@@ -59,12 +61,21 @@ timestamp. Custom adapters can advertise `snapshot_cas: true` in
 `capabilities/1` once they atomically accept creation, the immediate
 successor, and identical bytes, rejecting other writes with `:superseded`.
 
+A tool returning `nil` now stores JSON `null` in the history. 2.x stored the
+text `"nil"` for both a missing value and that literal string; the loader keeps
+those strings because their original value cannot be inferred. When upgrading
+workers gradually, keep a run with a new null result on updated workers for each
+subsequent checkpoint and resume.
+
+### Results and output unions
+
 Agent run terminals and agent error partials are `%ExAgent.Result{}`. Field patterns
 and bracket reads still work. For map enumeration use `Map.from_struct/1`.
 Export history with `ExAgent.Message.to_json/1` because the live model can hold credentials.
-Rename application and skill tools whose names start with `final_result`.
-Single-schema C7 fingerprints stay compatible. After adopting a union, resume it
-with the same ordered branches, names and schemas on 3.0.
+Rename application and skill tools whose names start with `final_result`, the
+prefix reserved for output tools. Persisted runs with a single output schema keep
+their fingerprints. After adopting an [output union](tools-and-output.md#select-among-output-schemas),
+resume each run with the same ordered branches, names and schemas.
 
 ### Durable workflows
 
@@ -106,6 +117,7 @@ or runs the configuration.
 | 2.x | 3.0 |
 |---|---|
 | `ExAgent.new(output_type: Schema)` | `ExAgent.new(output: Schema)`; `:output_type` is an unknown key. |
+| `agent.output_type`, `agent.settings`, `%{agent \| output_type: x}` | `agent.output`, `agent.model_settings`, `%{agent \| output: x}`: the struct fields have the option names; the old fields raise `KeyError`. |
 | `run(agent, prompt, usage_limits: limits)` returned `{:unsupported, {:run_option, :usage_limits}}` | Set `:usage_limits` on the agent; the run option is an unknown key. |
 | Invalid `permissions`, `deadline`, `max_concurrent_requests` or `estimate_cost` returned `:invalid_execution_scope_options` | `ArgumentError` from `run/3`, `resume/3` and their streams. |
 | Invalid `usage_limits`, retention bytes, output mode or capability in `ExAgent.new/1` failed when the run started | `ArgumentError` from `ExAgent.new/1`. |
@@ -125,6 +137,11 @@ message. `RunError` now reports only facts known while running; the
 [catalogue](models-and-limits.md#configuration-errors-and-run-failures) lists
 its reasons. A host that turned the replaced `RunError` reasons into a user
 message should validate its configuration at startup instead.
+
+For `Store.Postgres` and `Memory.Postgres`, pass `Repo` or `{Repo, []}` for
+the default table. A custom table takes exactly one option, as in
+`{Repo, table: "archive"}`. If the table name comes from the environment,
+check that it is set before constructing this tuple.
 
 ### Capability v2: phase hooks and a package
 
@@ -157,7 +174,9 @@ Two tools with the same name but different definitions across `:tools` and
 the capabilities' `tools/1` raise `ArgumentError` in `ExAgent.new/1`; an
 identical tool is kept once. A capability that provided instructions through a
 hook can return them from `instructions/2`, evaluated once per run attempt and
-placed in the request projection, never in the history. A failing compactor is
+placed in the request projection, never in the history. Computed instructions
+that need no capability can be functions in the agent's `:instructions`, which
+run the same way before capability instructions. A failing compactor is
 reported by `[:exagent, :compaction, :stop]` with `status: :error`.
 
 Persisted records do not change: tool fingerprints use the same
@@ -219,10 +238,10 @@ redactor now matches a field and returns the same kind of data, for example
 `fn :tool_result, _value -> {:ok, "[withheld]"}; _field, data -> {:ok, data} end`
 or `:drop`; see [Observability](observability.md#3-privacy-before-export).
 
-### One vocabulary for results and errors
+### Error reasons and outcome statuses
 
-Each outcome now has one shape, whatever the model, transport or entry point.
-Update `case` clauses and `rescue` blocks:
+Each error below now has one reason across models, transports and entry points,
+and workflow outcomes use the run statuses. Update `case` clauses and `rescue` blocks:
 
 | 2.x | 3.0 |
 |---|---|
@@ -239,6 +258,13 @@ Update `case` clauses and `rescue` blocks:
 | Composition and Flow `:step_options`, and the options of a `:delegate_definitions` loader, accepted `:on_event`, `:prepend_instructions`, `:permission_floor` and `:permission_floors` | Only `run/3` options, with its value rules: invalid workflow options raise `ArgumentError` and invalid loader results give `:invalid_delegation_definition`. Observe steps with `:on_progress`. |
 | `MCP.Client.start_link/1` returned `{:invalid_option, k}`, `:invalid_http_configuration` or `:invalid_mcp_continuation_binding` | `ArgumentError` naming the key. |
 | Stdio JSON-RPC error map; HTTP `:invalid_jsonrpc_response`, `:unsupported_tool_content`; `{:invalid_response, e}` | `{:jsonrpc_error, code}`, `:invalid_jsonrpc`, `:invalid_tool_result`; a mapping failure is `:invalid_tools`, `:invalid_tool_result` or `:invalid_jsonrpc`. |
+
+Two status vocabularies remain, for different things. `ExAgent.Result`,
+`ExAgent.Coordination.Result` and workflow steps report a run's outcome:
+`:succeeded`, `:paused`, `:failed` or `:cancelled`. A continuation record's
+status (`:pending`, `:ready`, `:completed`, `:failed`, `:denied`, `:expired`,
+`:cancelled` and others) describes the stored record's lifecycle, as listed by
+`ExAgent.Continuation.get/2` and `list_runs/2`.
 
 Records persisted by 2.0–2.3 keep restoring: none of these reasons is stored,
 and records keep their own `"completed"` states. A Flow result saved by 2.x
@@ -262,7 +288,7 @@ Update administrative code:
 | `list_runs/2` entries with `:pending_approvals` | `:pending` (open approvals plus deferred calls). |
 | `list_runs(store, %{status: s, limit: n, after: c})` and `prune_page(store, before, actor, %{limit: n, after: c})`; a bad query returned `{:error, :invalid_scan}` | Keyword options: `list_runs(store, status: s, limit: n, after: c)`, `prune_page(store, before, actor, limit: n, after: c)`; an unknown key or invalid value raises `ArgumentError`. |
 | After a cancel or expire left an external effect uncertain, reconciling it made the run `:ready` again, also past its deadline | The run ends `:cancelled` or `:expired` (`:expired` past its deadline) with no continuation, and `retry_effect/4` returns `:invalid_transition` after a cancel or expire. |
-| Frame10/11 deny, cancel and expire returned `:unsupported_structural_operation` or `:invalid_frame10_transition` | Supported per call and per run; `reconcile`, `reconcile_model` and `retry_effect` return `:unsupported_operation`. |
+| In durable compositions, deny, cancel and expire returned `:unsupported_structural_operation` or `:invalid_frame10_transition` | Supported per call and per run; `reconcile`, `reconcile_model` and `retry_effect` return `:unsupported_operation`. |
 | A durable Server conversation ended in `:receipt_limit` after 1024 lifetime receipts | Receipts are bounded per run; the next turn of a 2.3 record at the limit starts. |
 
 Decisions also accept `{:approve, args: map}` (an edit, with the offered tool as
@@ -309,21 +335,39 @@ saved by 2.x on such a model reports `{:continuation_mismatch, :target}` under
 the new profile: continue it with `profile: :text_v1`, or send it as portable
 history with `foreign_history: :portable`.
 
-### Conversation lifecycle in 3.0
+Finish pending Chat tool runs that lack endpoint evidence using the original
+release and endpoint before upgrading. This includes OpenAI `:chat_tools_v1`
+records with `reasoning_mode: nil` and no binding, and OpenAI `:none` or
+OpenRouter bindings with `"endpoint" => nil`. It also applies to paused
+approvals and these profiles inside a Fallback. For uncertain effects, use
+independent evidence to resolve the original effect before starting a new run
+with a new ID. The provider's current URL cannot establish where an earlier
+request went.
+
+ExAgent 3.0 uses ReqLLM 1.31. Check estimated budgets against provider charges:
+a reported USD charge, including zero, takes precedence over the catalogue estimate.
+
+### Conversation lifecycle
 
 Applications can adopt the local manager per conversation using their existing
 Store, namespace and agent ID. Event consumers with exhaustive matching must
 handle `:server_stopped` with reason `:idle`, `:superseded` or `:stopped`. When abort
 returns a superseded `CheckpointError`, reconcile its retained outcome. Runtime
 inspection clients now receive integer elapsed milliseconds and attachment counts.
+`Coordination.handoff(session, to)` is removed: call `ExAgent.Session.handoff/3`,
+which also accepts `:timeout`.
 
-## Upgrade from ExAgent 1.x to 2.0
+## Older upgrades
+
+These steps take a 1.x application to 2.0 and describe the 2.0 contracts. Then
+apply the 2.x to 3.0 section above, which changes several of them. The code
+examples use the 3.0 API.
 
 ExAgent 2 changes model configuration, operational failures, streaming, events,
 accounting and persistence contracts. Upgrade the application's dependency and
 review each boundary it uses before resuming existing conversations or jobs.
 
-## Update the dependency and environment
+### Update the dependency and environment
 
 ```elixir
 {:exagent, "~> 2.0"}
@@ -340,7 +384,7 @@ config :req_llm, load_dotenv: false
 ReqLLM otherwise loads `.env` from the working directory. Credentials belong in
 trusted application configuration, outside prompts, snapshots and trace payloads.
 
-## 1. Run failures retain progress
+### 1. Run failures retain progress
 
 Operational failures carry the original cause and last known progress.
 Pass your application's options in `run_opts`.
@@ -358,29 +402,21 @@ case ExAgent.run(agent, prompt, run_opts) do
 end
 ```
 
-Keep the reference from a paused run for the
-[approval workflow](durability-and-approvals.md#use-persisted-approval).
 The two functions are application callbacks. Update nested error patterns to
-match the original cause in `RunError.reason`.
-Invalid construction options can still raise before execution.
+match the original cause in `RunError.reason`; the
+[result contract](getting-started.md#handle-success-and-failure) describes the
+pause, the partial result and safe logging.
 
-Keep `reason` and `partial` in trusted application code for reconciliation.
-Check the outcome before repeating an effect after a model failure. Live results
-and errors can contain credentials and application data. Persist history with
-the message codec and send deliberate safe projections to logs and exporters.
+An incomplete response stays outside executable history in
+`partial.pending_response`. Its duplicate error copy may replace large parts with
+an explicit omission marker; read the original diagnostic partial from RunError.
+Neither copy authorizes a tool or proves completion.
 
-An incomplete response (`{:incomplete_response, finish}`) stays outside
-executable history in `partial.pending_response`; the reason carries no copy of
-it. The `RequestError.partial_response` of another model failure may replace
-large parts with an explicit omission marker. Neither authorizes a tool or
-proves completion.
+### 2. Streaming runs the full loop
 
-## 2. Streaming runs the full loop
-
-`run_stream/3` executes tools, output validation, hooks and limits. In 2.x it
-emits provisional `{:delta, text}` events followed by `{:result, result}` or
-`{:error, %RunError{}}`; 3.0 types every element (see
-[Typed streams and Event v2](#typed-streams-and-event-v2)). A failure is not another successful result containing an
+`run_stream/3` executes tools, output validation, hooks and limits. It emits
+provisional `{:delta, text}` events followed by `{:result, result}` or
+`{:error, %RunError{}}`. A failure is not another successful result containing an
 error field. Use the validated terminal result instead of concatenating deltas
 and assuming they are final output.
 
@@ -389,56 +425,42 @@ and can repeat effects; enumerate once. Halting closes owned resources. If your
 application suspends enumeration, it owns resuming or halting that continuation.
 Custom streaming Models emit a complete terminal response or an error.
 
-## 3. Configure the ReqLLM backend explicitly
+### 3. Configure the ReqLLM backend explicitly
 
 Replace legacy provider-specific wrappers with `ExAgent.Models.ReqLLM.new/1` or
 `ExAgent.Model.resolve/2`. Supply instance `api_key:` and, for a gateway,
-`base_url:`. Anthropic may use explicit `auth_token:` instead. Only the one-line
-`ExAgent.new(model: "provider:id")` form reads the provider key from the
-environment, on each request.
+`base_url:`. Anthropic may use explicit `auth_token:` instead. Resolution alone
+does not supply credentials or enable a tool/stream/native-output profile.
 
-The profile comes from the provider and the wire surface the catalogue declares
-(`profile: :auto`): OpenAI Chat and Responses, Anthropic Messages and OpenRouter
-support tools and streaming; other providers are buffered text. A reasoning
-model runs with `reasoning_mode: :disabled` or `:enabled`, resolved from its
-catalogue when omitted; merely declaring capability flags cannot establish
-provider compatibility. See [Models](models-and-limits.md) for constructors,
-reasoning and routing options.
+Tools require `:chat_tools_v1` or OpenRouter's `:openrouter_chat_tools_v1`, with
+truthful Chat protocol and capability metadata. Models with reasoning enabled
+require the separately supported `reasoning_mode: :none` capabilities or, on
+OpenRouter's profile, `reasoning_mode: :enabled`, which replays reasoning blocks
+unchanged; merely declaring those flags cannot establish provider compatibility.
 
 The provider sees each function's mandatory outer `arguments` object. Callers,
 hooks and local tools continue to work with logical argument objects. Invalid
 or truncated arguments reject before execution; no unwrapping, JSON repair or
 guessing old history is performed.
 
-The profile, endpoint, OpenRouter route and reasoning mode participate in static
-bindings and in each response's continuation. Reusing history with a changed
-target, mode or route rejects unless the model sets `foreign_history: :portable`.
+OpenRouter's provider route and reasoning mode participate in static bindings
+and response continuation version 4. Reusing routed history with a changed mode
+or route rejects. OpenAI's supported continuation versions remain separate.
 Pre-envelope or unbound routed history cannot be silently upgraded: reconcile
 the old conversation and start a fresh one with the current configuration.
-
-Finish pending Chat tool runs that lack endpoint evidence using the original
-release and endpoint before upgrading. This includes OpenAI `:chat_tools_v1`
-records with `reasoning_mode: nil` and no binding, and OpenAI `:none` or
-OpenRouter bindings with `"endpoint" => nil`. It also applies to paused
-approvals and these profiles inside a Fallback. For uncertain effects, use
-independent evidence to resolve the original effect before starting a new run
-with a new ID. The provider's current URL cannot establish where an earlier
-request went.
 
 `zai:` resolves the stock ZAI provider. OpenCode Go/Zen require explicit gateway
 specifications and endpoints; do not treat those aliases as interchangeable.
 Custom implementations of `ExAgent.Model` remain supported.
 
-### Timeouts and retention
+#### Timeouts and retention
 
 Receive inactivity timeout precedence is request `ModelSettings.timeout`, model
-`http_options[:receive_timeout]`, then 60,000 ms. A run deadline can shorten the
-selected timeout. Set an explicit request timeout to override a shorter instance
-default. Stock ReqLLM also uses a finite receive timeout as its pool-checkout
-default.
+`http_options[:receive_timeout]`, then 60,000 ms. Stock pool checkout also uses that
+receive value; there is no separate exposed pool timeout.
 
-`total_timeout:` bounds one operation, buffered or streamed: 120,000 ms by
-default, 1–300,000 ms.
+`total_timeout:` bounds one buffered operation and may inherit the ReqLLM default
+when nil. Streaming nil means 60,000 ms; explicit stream values are 1–300,000 ms.
 Run `deadline:` is a separate absolute monotonic-millisecond admission boundary.
 None of these can roll back an external effect or stop arbitrary callback descendants.
 
@@ -448,18 +470,15 @@ queues can allocate before those checks. No hard predecode RAM guarantee or
 end-to-end backpressure is provided. Streaming `max_tokens` defaults to 4,096 and
 explicit values must be 1–4,096.
 
-## 4. Validate tools and typed output locally
+### 4. Validate tools and typed output locally
 
-Tool parameters use JSON Schema and are validated before invocation. Tools
-return one of the closed `t:ExAgent.Tool.result/0` forms: a value, `{:ok, value}`,
-`{:tool_error, message}` for a final outcome the model should see,
-`{:retry, message}` (or `raise ExAgent.ModelRetry`) for a correctable rejection,
-or `{:error, reason}` for a fatal failure whose reason stays in `RunError`.
-Successful values must be JSON-portable. A timeout or arbitrary execution
-failure cannot establish that the effect never happened.
+Tool parameters use JSON Schema and are validated before invocation. Tools can
+return a value, `{:ok, value}` or `{:error, reason}`; successful values must be
+JSON-portable. Use `ExAgent.ModelRetry` only for a correctable rejection. A timeout
+or arbitrary execution failure cannot establish that the effect never happened.
 
 An Ecto output schema uses tool mode by default. Native output requires agent
-`output_mode: :native` and an OpenAI Chat or Responses model.
+`output_mode: :native` and model `output_profile: :chat_json_schema_v1`.
 The non-strict remote schema is a request hint; local JSON/schema validation and
 the actual changeset decide success. Corrective retries spend the same request
 budget. Native output does not silently fall back to tool output.
@@ -469,14 +488,14 @@ Unsupported adapter schemas reject rather than strengthening optional fields.
 Stock Chat may discard a wire refusal beside otherwise valid JSON; the exposed
 response, rather than the original wire representation, is validated.
 
-## 5. Use scoped events and conversation ownership
+### 5. Use scoped events and conversation ownership
 
 Server async calls acknowledge volatile admission with a request ID. Completion
 arrives through versioned `ExAgent.Event` envelopes. Derive the namespace from
 authenticated application state and match the namespace, conversation and request ID.
 Events are notifications; query Server history/health on reconnect.
 
-### Minimal runtime integration recipe
+#### Minimal runtime integration recipe
 
 The application supplies `agent`. Local PubSub and ETS need no Phoenix or database;
 ETS does not survive loss of its table owner or VM.
@@ -506,7 +525,7 @@ PubSub. For the matching conversation and request in that namespace, bind the ca
 `run_id` from `:run_started`. A late click returns `{:error, :run_not_active}`
 once a different run is active. Closing the UI can leave admitted work running.
 
-## 6. Migrate snapshots and persisted approvals deliberately
+### 6. Migrate snapshots and persisted approvals deliberately
 
 Snapshots hold portable data; restore obtains live models, tools, policy and
 codecs from trusted application templates. Restore validates structure, version,
@@ -518,11 +537,6 @@ With a Store, positive completion acknowledgement follows a confirmed save.
 `CheckpointError` retains the new state and blocks further mutations while dirty.
 Retry `Server.checkpoint/1` or `Session.checkpoint/1` to save that same transition;
 do not run the prompt, tool or state-change callback again.
-
-For `Store.Postgres` and `Memory.Postgres`, pass `Repo` or `{Repo, []}` for
-the default table. A custom table takes exactly one option, as in
-`{Repo, table: "archive"}`. If the table name comes from the environment,
-check that it is set before constructing this tuple.
 
 Applications provide their Repo/database lifecycle for `Store.Postgres` and run
 `Store.Postgres.migrate/1`. A typed Session supplies `shared_state_codec:` on
@@ -536,15 +550,13 @@ explicit recovery and effect reconciliation determine what may execute next.
 See [Durability and approvals](durability-and-approvals.md) and
 [Continuation jobs](recipes/continuation-jobs.md).
 
-## 7. Keep accounting quality and observability ownership
+### 7. Keep accounting quality and observability ownership
 
 Request/tool counts are exact host admissions. Tokens retain declared normalized
 or reported quality, costs are estimated cents and missing values remain unknown.
 Parent totals include descendants; do not add inclusive parent and child totals.
 Strict token/cost limits reject normalized accounting. Opt into estimated
 thresholds with a finite request limit if that contract fits your application.
-When upgrading to ReqLLM 1.31, check estimated budgets against provider charges.
-A reported USD charge, including zero, takes precedence over the catalogue estimate.
 
 Native OpenTelemetry is optional. The application owns its SDK, processors and
 exporter. Use `ExAgent.Observability.ReqLLM.attach/1` once when also tracing ReqLLM

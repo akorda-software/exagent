@@ -210,7 +210,7 @@ defmodule ExAgent.CoordinationTest do
     end
   end
 
-  describe "handoff/2 (direct control transfer in a Session)" do
+  describe "Session.handoff/3 (direct control transfer in a Session)" do
     setup do
       {:ok, session} =
         Session.start_link(
@@ -230,7 +230,7 @@ defmodule ExAgent.CoordinationTest do
     test "transfers control to the target, skipping the normal order", %{session: session} do
       # Round-robin starts at "a"; hand off directly to "c".
       assert Session.current(session) == "a"
-      assert {:ok, "c"} = Coordination.handoff(session, "c")
+      assert {:ok, "c"} = Session.handoff(session, "c")
       assert Session.current(session) == "c"
 
       # "b" is NOT current now (we handed control to "c"), so it can't act yet.
@@ -245,7 +245,7 @@ defmodule ExAgent.CoordinationTest do
     end
 
     test "rejects an unknown participant", %{session: session} do
-      assert {:error, :not_a_participant} = Coordination.handoff(session, "zzz")
+      assert {:error, :not_a_participant} = Session.handoff(session, "zzz")
     end
 
     test "rejects handoff when not running" do
@@ -257,7 +257,12 @@ defmodule ExAgent.CoordinationTest do
         )
 
       # Not started yet → not running.
-      assert {:error, {:not_running, :created}} = Coordination.handoff(session, "a")
+      assert {:error, {:not_running, :created}} = Session.handoff(session, "a")
+    end
+
+    test "has a single public entry point" do
+      Code.ensure_loaded!(Coordination)
+      refute function_exported?(Coordination, :handoff, 2)
     end
   end
 

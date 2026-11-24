@@ -8,7 +8,7 @@ defmodule ExAgent.Coordination do
       delegate runs its own model⇄tools loop and its output is returned to the
       parent; the shared execution scope accounts for the delegate's usage.
     * **Hand-off** (level 3) — application code (or a supervisor agent)
-      transfers control between participants in a Session.
+      transfers control between participants with `ExAgent.Session.handoff/3`.
 
   These complement — but don't replace — the BEAM-native coordination model: in
   ExAgent, multiple agents are usually separate supervised processes that
@@ -155,21 +155,6 @@ defmodule ExAgent.Coordination do
         end
       end
     )
-  end
-
-  @doc """
-  Hand off control within a `ExAgent.Session` from the current participant to
-  `to_id`, bypassing the normal turn policy. Emits `:session_turn_changed`.
-
-  This is the BEAM-native equivalent of a programmatic hand-off: control moves
-  directly between participants by message. After `to_id` takes its turn, the
-  policy resumes its normal ordering from there.
-
-  Returns `{:ok, to_id}` or `{:error, reason}` (`:not_running`, `:not_a_participant`).
-  """
-  @spec handoff(GenServer.server(), term()) :: {:ok, term()} | {:error, term()}
-  def handoff(session, to_id) do
-    ExAgent.Session.handoff(session, to_id)
   end
 
   # ---------------------------------------------------------------------------

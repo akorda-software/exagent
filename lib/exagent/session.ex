@@ -164,7 +164,16 @@ defmodule ExAgent.Session do
           {:ok, TurnPolicy.id() | :done} | {:error, term()}
   def end_turn(session, id, opts \\ []), do: call(session, {:end_turn, id}, opts)
 
-  @doc "Override the actor while preserving the policy scheduling cursor."
+  @doc """
+  Hand the turn to participant `id`, bypassing the policy's next choice while
+  preserving its scheduling cursor; after `id` acts, the policy's order resumes
+  from there. The policy may refuse through its optional `handoff/3` callback.
+  Emits `:session_turn_changed` with `via: :handoff`.
+
+  Returns `{:ok, id}` or `{:error, reason}`, for example `{:not_running, status}`,
+  `:not_a_participant` or `:unsupported_handoff`. `:timeout` bounds the call
+  (5000 ms by default).
+  """
   @spec handoff(GenServer.server(), TurnPolicy.id(), keyword()) ::
           {:ok, TurnPolicy.id()} | {:error, term()}
   def handoff(session, id, opts \\ []), do: call(session, {:handoff, id}, opts)

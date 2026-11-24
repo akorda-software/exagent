@@ -10,7 +10,7 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
       mutations through their `RunContext.deps`; the Session is the only writer.
     * `ExAgent.Coordination.delegation_tool/2` — a supervisor agent delegates a
       sub-task to a specialist (agent-as-tool, usage merged up the tree).
-    * `ExAgent.Coordination.handoff/2` — direct control transfer bypassing the
+    * `ExAgent.Session.handoff/3` — direct control transfer bypassing the
       policy; plus session events on the session topic.
 
   Everything offline (`ExAgent.Models.Test`).
@@ -233,7 +233,7 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
                       %Event{type: :session_turn_changed, payload: %{participant_id: "a"}}}
 
       # Hand off directly to the human, skipping "b".
-      assert {:ok, "human"} = Coordination.handoff(game, "human")
+      assert {:ok, "human"} = Session.handoff(game, "human")
       assert Session.current(game) == "human"
 
       assert_receive {:exagent_event,

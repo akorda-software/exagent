@@ -152,9 +152,9 @@ and the [offline queue example](../../examples/continuation_job.exs).
 | key | default | notes |
 |---|---|---|
 | `:model` | — | **required**. `"provider:model"` string or struct. |
-| `:instructions` | `[]` | string or list of strings → system parts. |
+| `:instructions` | `[]` | string, `fn ctx -> ... end` or a list of them; strings → system parts. |
 | `:tools` | `[]` | `[ExAgent.Tool.t()]`, usually `MyApp.Tools.tools()`. |
-| `:output` / `:output_type` | `:text` | an Ecto schema module for structured output. |
+| `:output` | `:text` | an Ecto schema module for structured output. |
 | `:model_settings` | `%{}` | `[max_tokens:, temperature:, cache:, ...]`. |
 | `:output_retries` | `1` | retries on output-validation failure. |
 | `:max_steps` | `50` | cap on model⇄tool iterations. |
@@ -173,7 +173,8 @@ and the [offline queue example](../../examples/continuation_job.exs).
   key and no network (see `exagent-test`).
 - With `output: Module`, the model is **forced** to call the `final_result` tool;
   free-text answers are rejected and retried.
-- `instructions` can be a string **or** a list of strings (each becomes a system part).
+- `instructions` can be a string, a `fn ctx -> ... end` or a list of them: strings become
+  system parts; functions run once per attempt with the `RunContext` and are not stored in history.
 - Invalid envelopes/history/terminals reject before effects. Stock usage is
   normalized with unknown presence; strict metric limits reject, estimated mode
   requires a finite request bound and never promises an invoice cap.

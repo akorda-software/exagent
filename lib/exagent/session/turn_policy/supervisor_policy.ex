@@ -7,7 +7,7 @@ defmodule ExAgent.Session.TurnPolicy.SupervisorPolicy do
   supervisor, worker[0], …`. This models a "DM" or triage coordinator that
   stays in the loop between every worker action — useful when the supervisor
   must react (narrate, validate, re-route) each time a worker acts. The
-  supervisor may also hand off mid-turn via `ExAgent.Coordination.handoff/2`, or
+  supervisor may also hand off mid-turn via `ExAgent.Session.handoff/3`, or
   delegate sub-tasks via `ExAgent.Coordination.delegation_tool/2`.
 
       ExAgent.Session.start_link(

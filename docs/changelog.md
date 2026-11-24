@@ -14,6 +14,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Constructors and call boundaries validate known, unique options before IO.
   Invalid configuration raises `ArgumentError`. Operational failures retain
   their cause and partial result in `RunError`. Agent terminals use `ExAgent.Result`.
+- `%ExAgent{}` fields match their options: `output_type` → `output`,
+  `settings` → `model_settings`. Old fields raise `KeyError`. Persisted records
+  do not change.
+- `:instructions` accepts functions
+  `(ExAgent.RunContext.t() -> String.t() | [String.t()] | nil)`, alone or mixed
+  with strings. Functions run once per attempt, in list order, before capability
+  `instructions/2`. They are recorded in the persisted request, never in the
+  history. An exception or invalid return gives
+  `{:capability_failed, ExAgent, :instructions, reason}`. Durable Composition and
+  Flow steps reject them.
 - Stock ReqLLM selects profiles from provider and wire protocol. OpenAI Chat,
   Responses, OpenRouter and Anthropic have explicit capabilities and history
   bindings. Migrate the old profile keys, reasoning options and request
@@ -21,7 +31,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   preserve missing or partial evidence.
 - Tools validate logical arguments and results. Use `requires_approval: true`
   for mandatory review. Toolsets compose names, selectors and approval floors.
-  Reserve the `final_result` prefix for typed output, including unions.
+  Reserve the `final_result` prefix for typed output, including unions;
+  Toolset names with that prefix raise `ArgumentError`.
 - Capability v2 replaces state callbacks with phase hooks and a model-request
   projection. Migrate custom hooks and handle confirmed tool returns separately
   from failures and uncertain outcomes.
@@ -33,7 +44,6 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   is exported. An incomplete adapter terminal emits
   `[:exagent, :model, :request, :stop]` with its `finish_reason` and tokens.
   Expect `usage_status: :partial` for sparse reports.
-- Toolset names with the reserved `final_result` prefix raise `ArgumentError`.
 
 ### Stateful runtime, events and workflows
 
@@ -46,6 +56,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Composition and Flow are stable APIs. Use `steps:`, tagged callback returns
   and `ExAgent.Coordination.Result`. Preserve compatible callback versions for
   in-flight workflow records.
+- `Coordination.handoff(session, to)` is removed; use `ExAgent.Session.handoff/3`,
+  which also accepts `:timeout`.
+- A Server without `:pubsub` keeps `:text_delta` events for `events_since/2`.
+  It drops them only with `event_buffer: false`.
 - `[:exagent, :run, :exception]` `reason` and `Event.strip_content/1` carry
   the bounded diagnostic instead of the UI projection. `Event.error_payload/1`
   and `persistence.error` add `diagnostic`. Match `reason.type`.
@@ -64,8 +78,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   delivered.
 - A step or branch that exhausts `max_steps` is a confirmed `:failed` node.
   A `:collect` Flow runs the other branches, and rereading returns
-  `{:workflow_failed, error}`. Frame10/11 gain the `node_fail` operation
-  without a new version; 2.x readers reject such records, so do not mix
+  `{:workflow_failed, error}`. Durable composition records gain the
+  `node_fail` operation without a new version; 2.x readers reject such records, so do not mix
   versions during a deploy. Usage limits before IO, a validator `{:fail}` and
   model errors still leave the step running and the record claimed. A live
   failed Flow branch returns its own reason. `step_result` adds `output_name`.
@@ -112,7 +126,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   before Oban and port `resume_worker.ex`, `show.ex` and `agents.ex`.
 - The fixture fingerprint includes the model's `continuation_binding/1` and
   excludes `:timeout`; deterministic tool call IDs have the live shape.
-  Re-record cassettes made with earlier 3.0 candidates. Deterministic failures
+  Re-record cassettes made with 3.0 pre-releases. Deterministic failures
   are recorded and judged by the gate; a run that bypasses its fixture fails
   with `:fixture_bypassed`. Approval callbacks, compaction summarizers and
   workflows (`root_options: [fixture: f]`) use the run's fixture, and a
@@ -121,9 +135,6 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   or nested replay miss. `--baseline` works in a fresh VM,
   `Report.to_json/2` accepts `reasons: false`, and the reasoning judge
   tolerates Markdown emphasis, case and a final period.
-
-The candidate has offline runtime and generated-host evidence. Real-provider
-qualification, the timed setup and release are separate gates.
 
 ## [2.3.0]
 

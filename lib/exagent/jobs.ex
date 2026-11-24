@@ -61,7 +61,10 @@ defmodule ExAgent.Jobs do
   before it returns the ID, even though the queued job may still start.
   Check the completion notification or the host's record for the business
   operation before resubmitting. A missing volatile record cannot establish whether work ran.
-  Cross-node delivery and subsequent lookups can race.
+  Cross-node delivery and subsequent lookups can race. A store answers a request
+  it does not know, such as one from another release, with
+  `{:error, :unsupported_request}` instead of stopping its jobs; run the same
+  release on a remote store and its clients.
 
   Options for `start_link/1`:
 

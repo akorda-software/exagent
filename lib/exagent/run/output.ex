@@ -15,15 +15,15 @@ defmodule ExAgent.Run.Output do
   # When output is an Ecto schema module, the model is forced to call an output
   # tool whose args are the schema; we validate those args (retry on failure).
   # For `:text` there's no output tool and free-text responses are allowed.
-  def output_config(%ExAgent{output_type: :text, output_mode: :tool}),
+  def output_config(%ExAgent{output: :text, output_mode: :tool}),
     do: {:text, [], true, nil}
 
-  def output_config(%ExAgent{output_type: mod, output_mode: :native})
+  def output_config(%ExAgent{output: mod, output_mode: :native})
       when is_atom(mod) and mod not in [:text, nil] do
     {:native, [], true, %{json_schema: ExAgent.OutputSchema.json_schema(mod), module: mod}}
   end
 
-  def output_config(%ExAgent{output_type: output, output_mode: :tool}) do
+  def output_config(%ExAgent{output: output, output_mode: :tool}) do
     tools =
       for branch <- ExAgent.Output.branches!(output) do
         %Tool{
@@ -96,7 +96,7 @@ defmodule ExAgent.Run.Output do
     validation =
       with {:ok, data} when is_map(data) <- Tool.JSON.decode_unique(text),
            {:ok, ^data} <- Tool.validate_args(state.prepared_output, data) do
-        ExAgent.OutputSchema.validate(state.agent.output_type, data)
+        ExAgent.OutputSchema.validate(state.agent.output, data)
       else
         {:error, [_ | _] = errors} ->
           {:error, errors}
@@ -120,7 +120,7 @@ defmodule ExAgent.Run.Output do
         %Run{} = state
       ) do
     branch =
-      Enum.find(ExAgent.Output.branches!(state.agent.output_type), &(&1.name == call.tool_name))
+      Enum.find(ExAgent.Output.branches!(state.agent.output), &(&1.name == call.tool_name))
 
     attributes =
       Observability.ids(state)

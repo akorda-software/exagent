@@ -68,8 +68,7 @@ Whole files are included while their escaped text and per-file markup fit
 in `:max_bytes`. At the first file that exceeds the remaining budget,
 preload switches to listing paths, including when that file has priority.
 The enclosing instructions and separators add bytes to the returned string.
-Pass each option once. Unknown or duplicate options raise `ArgumentError`
-before loading memory. Use `Keyword.merge(defaults, overrides)` to combine options.
+Unknown or duplicate options raise `ArgumentError` before loading memory.
 File text is escaped inside the `<memory>` frame. Preload only scopes whose
 writers you trust as much as the agent itself, because the text reaches the
 system prompt.

@@ -7,8 +7,9 @@ defmodule ExAgent.ModelRequest do
   writable:
 
     * `:messages` — the projection sent to the model. It starts as the
-      canonical history with the capabilities' `instructions/2` inserted after
-      the first request's own instructions. Changing it never changes the
+      canonical history with the agent's instruction functions and then the
+      capabilities' `instructions/2` inserted after the first request's own
+      instructions. Changing it never changes the
       history, `new_messages` or a later request.
     * `:tools` — the function tools offered in this request. It starts as the
       whole `:inventory`, in order, for every request: a selection never

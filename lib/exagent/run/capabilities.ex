@@ -167,6 +167,35 @@ defmodule ExAgent.Run.Capabilities do
     end)
   end
 
+  @doc false
+  # The agent's own instruction functions, in list order. A failure has the
+  # shape of a capability's, attributed to ExAgent.
+  def agent_instructions(instructions, ctx) do
+    instructions
+    |> Enum.filter(&is_function(&1, 1))
+    |> Enum.reduce_while({:ok, []}, fn fun, {:ok, acc} ->
+      case call(fun, ctx) do
+        {:ok, value} ->
+          case system_parts(value) do
+            {:ok, parts} -> {:cont, {:ok, acc ++ parts}}
+            :error -> {:halt, failed(ExAgent, :instructions, :invalid_return)}
+          end
+
+        {:raised, reason} ->
+          {:halt, failed(ExAgent, :instructions, reason)}
+      end
+    end)
+  end
+
+  defp call(fun, ctx) do
+    {:ok, fun.(ctx)}
+  rescue
+    error -> {:raised, error}
+  catch
+    :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
+    kind, reason -> {:raised, {kind, reason}}
+  end
+
   defp system_parts(nil), do: {:ok, []}
   defp system_parts(text) when is_binary(text), do: system_parts([text])
 

@@ -207,7 +207,7 @@ defmodule DocumentationProbe do
     end
 
     snippet =
-      block("docs/guides/models-and-limits.md", "### Copy the tested gateway configuration")
+      block("docs/guides/models-and-limits.md", "### Copy a tested gateway configuration")
       |> replace!(~s|System.fetch_env!("OPENROUTER_API_KEY")|, ~s("synthetic-doc-key"))
 
     {model, _, diagnostics} = evaluate(snippet)
@@ -403,67 +403,51 @@ defmodule DocumentationProbe do
     assert {:ok, ^draft} = save_form.(reviewed, draft)
   end
 
-  test "README one-shot and streaming consume the actual selected codeblocks" do
-    block = block("README.md", "## Layer 0 — the one-shot loop")
-    {{:ok, %{output: "a test response"} = result}, bindings, warnings} = evaluate(block)
-    assert result.status == :succeeded
-    assert result.request_count == 1
-    assert result.usage.input_tokens == 1
-    assert result.usage.output_tokens == 1
-    assert Keyword.fetch!(bindings, :text) == result.output
-    clean!(warnings)
-
-    streaming = block("README.md", "### Streaming")
+  test "README tools and typed output derive both schemas and run the documented loop" do
+    snippet = block("README.md", "## Tools and typed output")
     owner = self()
 
     model = %TestModel{
       script: [
-        fn _, _ ->
-          send(owner, :stream_request)
-          "one two three four five"
-        end
+        {:tool_calls, [call("get_weather", %{"city" => "Madrid", "days" => 2})]},
+        fn _, params ->
+          send(owner, {:output_tools, params.output_tools})
+          {:tool_calls, [call("final_result", %{"city" => "Madrid", "temp_c" => 100})]}
+        end,
+        {:tool_calls, [call("final_result", %{"city" => "Madrid", "temp_c" => 22})]}
       ]
     }
 
-    agent = ExAgent.new(model: model)
-
-    output =
-      capture_io(fn ->
-        {:ok, _, diagnostics} = evaluate(streaming, agent: agent)
-        clean!(diagnostics)
-      end)
-
-    assert output =~ "one two three four five\n1 tokens"
-    assert_receive :stream_request
-    refute_receive :stream_request
-  end
-
-  test "README deftool preserves city/days schema and executes valid input" do
-    snippet = block("README.md", "### Define a tool")
-
-    model = %TestModel{
-      script: [{:tool_calls, [call("get_weather", %{"city" => "Madrid", "days" => 2})]}, "done"]
-    }
-
-    {agent, _, warnings} = evaluate(snippet, chat_model: model)
-    [tool] = agent.tools
+    {22.0, bindings, warnings} = evaluate(snippet, model: model)
+    clean!(warnings)
+    [tool] = Keyword.fetch!(bindings, :agent).tools
     schema = tool.parameters_json_schema |> Jason.encode!() |> Jason.decode!()
     assert schema["required"] == ["city", "days"]
     assert schema["properties"]["city"]["type"] == "string"
     assert schema["properties"]["days"]["type"] == "integer"
     assert tool.takes_ctx
-    assert {:ok, result} = ExAgent.run(agent, "weather")
-    assert result.output == "done"
-    assert result.model.index == 2
 
-    assert [%Part.ToolReturn{status: :succeeded, content: "Madrid: sunny for 2 day(s)"}] =
-             returns(result)
+    result = Keyword.fetch!(bindings, :result)
+    assert result.output.__struct__ == MyApp.Forecast
+    assert result.model.index == 3
+    assert_receive {:output_tools, [_]}
 
-    clean!(warnings)
+    assert [
+             %Part.ToolReturn{status: :succeeded, content: "Madrid: sunny for 2 day(s)"} | _
+           ] = returns(result)
+
+    output = ExAgent.OutputSchema.json_schema(MyApp.Forecast)
+    assert Enum.sort(output.required) == ["city", "temp_c"]
+
+    assert output.properties["temp_c"] == %{
+             type: "number",
+             exclusiveMinimum: -100,
+             exclusiveMaximum: 100
+           }
   end
 
   test "runtime recipe scopes public events and rejects cancellation after completion" do
-    recipe = block("docs/guides/migration.md", "### Minimal runtime integration recipe")
+    recipe = block("docs/guides/migration.md", "#### Minimal runtime integration recipe")
     agent = ExAgent.new(model: %TestModel{label: "hello"})
     {handles, _, warnings} = evaluate(recipe, agent: agent)
     clean!(warnings)
@@ -495,118 +479,8 @@ defmodule DocumentationProbe do
       ExAgent.Store.delete_agent_snapshot(ExAgent.Store.scoped(:ets, namespace), "conversation-1")
   end
 
-  test "README explicit Chat constructor resolves and admits the documented profile without IO" do
-    snippet = block("README.md", "### Tools with derived schemas")
-    snippet = replace!(snippet, ~s|System.fetch_env!("OPENAI_API_KEY")|, ~s("synthetic-doc-key"))
-    {model, _, diagnostics} = evaluate(snippet)
-    assert %ExAgent.Models.ReqLLM{profile: :chat_tools_v1} = model
-    assert ExAgent.Model.model_name(model) == "gpt-4o-mini"
-    assert ExAgent.Model.profile(model).supports_tools
-    assert {:ok, ^model} = ExAgent.Model.resolve(model)
-    clean!(diagnostics)
-  end
-
-  test "README Ecto block compiles in a fresh context and validates its real schema" do
-    snippet = block("README.md", "### Structured output")
-    owner = self()
-
-    model = %TestModel{
-      script: [
-        fn _, params ->
-          send(owner, {:output_schema, params.output_tools})
-
-          {:tool_calls,
-           [call("final_result", %{"city" => "Madrid", "temp_c" => 22, "condition" => "sunny"})]}
-        end
-      ]
-    }
-
-    {{:ok, result}, bindings, warnings} = evaluate(snippet, chat_model: model)
-    assert result.output.__struct__ == WeatherReport
-
-    assert Map.take(result.output, [:city, :temp_c, :condition]) == %{
-             city: "Madrid",
-             temp_c: 22.0,
-             condition: :sunny
-           }
-
-    assert result.model.index == 1
-    assert_receive {:output_schema, [_]}
-    schema = ExAgent.OutputSchema.json_schema(WeatherReport)
-    assert Enum.sort(schema.required) == ["city", "temp_c"]
-
-    assert schema.properties["temp_c"] == %{
-             type: "number",
-             exclusiveMinimum: -100,
-             exclusiveMaximum: 100
-           }
-
-    assert {:error, _} =
-             ExAgent.OutputSchema.validate(WeatherReport, %{"city" => "Madrid", "temp_c" => 100})
-
-    retry = %TestModel{
-      script: [
-        {:tool_calls, [call("final_result", %{"city" => "Madrid", "temp_c" => 100})]},
-        {:tool_calls,
-         [call("final_result", %{"city" => "Madrid", "temp_c" => 22, "condition" => "sunny"})]}
-      ]
-    }
-
-    assert {:ok, corrected} =
-             ExAgent.run(%{Keyword.fetch!(bindings, :agent) | model: retry}, "weather")
-
-    assert corrected.output.temp_c == 22.0
-    assert corrected.model.index == 2
-    clean!(warnings)
-  end
-
-  test "README Session and Coordination blocks preserve turns, handoff and inclusive usage" do
-    snippet = block("README.md", "## Layer 3 — multi-agent sessions")
-    {{:ok, world, "fighter"}, bindings, warnings} = evaluate(snippet)
-    game = Keyword.fetch!(bindings, :game)
-
-    try do
-      assert world == %{log: ["rogue acts"]}
-      assert ExAgent.Session.read_state(game) == world
-      clean!(warnings)
-      coordination = block("README.md", "## Coordination")
-
-      coordination =
-        replace!(
-          coordination,
-          "helper = ExAgent.new(model: chat_model",
-          "helper = ExAgent.new(model: helper_model"
-        )
-
-      coordination = replace!(coordination, "model: chat_model", "model: parent_model")
-
-      parent_model = %TestModel{
-        script: [{:tool_calls, [call("summarize", %{"prompt" => "subtask"})]}, "parent done"]
-      }
-
-      {{:ok, "fighter"}, next_bindings, diagnostics} =
-        evaluate(coordination,
-          game: game,
-          helper_model: %TestModel{label: "summary"},
-          parent_model: parent_model
-        )
-
-      parent = Keyword.fetch!(next_bindings, :parent)
-      assert {:ok, result} = ExAgent.run(parent, "delegate")
-      assert result.output == "parent done"
-      assert result.request_count == 3
-      assert result.usage.input_tokens == 3
-      assert result.usage.output_tokens == 3
-      assert [%Part.ToolReturn{status: :succeeded, content: "summary"}] = returns(result)
-      assert {:ok, ^world, "rogue"} = ExAgent.Session.take_turn(game, "fighter", &{:ok, &1})
-      clean!(diagnostics)
-    after
-      GenServer.stop(game)
-    end
-  end
-
   test "MIGRATION handles success, approval pause and failure with trusted callback placeholders" do
-    snippet = block("docs/guides/migration.md", "## 1. Run failures retain progress")
+    snippet = block("docs/guides/migration.md", "### 1. Run failures retain progress")
 
     snippet = %{
       snippet
@@ -708,15 +582,11 @@ defmodule DocumentationProbe do
   test "opt-in tracing snippets run with TestModel and content redaction reaches native spans" do
     # Literal construction/run first: API-only no-op, no SDK startup/configuration.
     model = %TestModel{label: "fixture output"}
-    snippet = block("README.md", "## OpenTelemetry")
-    {agent, _, warnings} = evaluate(snippet, model: model)
-    assert agent.observability.content == false
-    assert {:ok, %{output: "fixture output"}} = ExAgent.run(agent, "fixture prompt")
-    clean!(warnings)
-
     snippet = block("docs/guides/observability.md", "## 2. Enable instrumentation")
-    {{:ok, result}, _, diagnostics} = evaluate(snippet, model: model)
+    {{:ok, result}, bindings, diagnostics} = evaluate(snippet, model: model)
     assert result.output == "fixture output"
+    agent = Keyword.fetch!(bindings, :agent)
+    assert agent.observability.content == false
     clean!(diagnostics)
 
     # A named SDK provider in this disposable VM, without replacing the global
@@ -836,11 +706,9 @@ defmodule DocumentationProbe do
       {"docs/guides/mcp.md", "## Connect a stdio server", 1, "external stdio: MCP SDK gate"},
       {"docs/guides/mcp.md", "## Supply an HTTP pool", 1, "Finch child: host supervision gate"},
       {"docs/guides/mcp.md", "## Supply an HTTP pool", 2, "external HTTP: MCP SDK gate"},
+      {"README.md", "## Installation", 1, "deps: package consumer gate"},
       {"docs/guides/getting-started.md", "## Install ExAgent", 1, "deps: package consumer gate"},
       {"docs/guides/getting-started.md", "## Install ExAgent", 2, "Config: host startup gate"},
-      {"README.md", "## Quick start", 2, "stock tuple with explicit auth: resolution TCP gate"},
-      {"README.md", "## Layer 2 — snapshots & resume", 2, "Postgres: authorized Repo/DB gate"},
-      {"README.md", "## External tools (MCP)", 1, "npx/MCP: separate authorized backend gate"},
       {"docs/guides/observability.md", "## 1. Application setup", 2,
        "runtime Config/native OTLP: N01-N04 plus external endpoint gate"}
     ]

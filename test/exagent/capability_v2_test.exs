@@ -412,6 +412,126 @@ defmodule ExAgent.CapabilityV2Test do
     end
   end
 
+  describe "dynamic agent instructions" do
+    test "functions run once per attempt with the run context, after strings and before capabilities" do
+      owner = self()
+
+      reply = fn answer ->
+        fn messages, _ ->
+          send(owner, {:messages, messages})
+          answer
+        end
+      end
+
+      tenant = fn ctx ->
+        send(owner, {:dynamic, ctx.run_id})
+        "Tenant #{ctx.deps.tenant}."
+      end
+
+      agent =
+        ExAgent.new(
+          model: %Test{script: [reply.(call("echo", "c1")), reply.("done")]},
+          instructions: [
+            "Base.",
+            tenant,
+            fn _ -> ["Two.", "Three."] end,
+            "Tail.",
+            fn _ -> nil end
+          ],
+          tools: [echo(owner)],
+          capabilities: [%Provide{brief: "Capability brief.", owner: owner}]
+        )
+
+      assert {:ok, result} = ExAgent.run(agent, "go", deps: %{tenant: "acme"})
+      run_id = result.run_id
+      assert_received {:dynamic, ^run_id}
+      refute_received {:dynamic, _}
+
+      for _ <- 1..2 do
+        assert_received {:messages, [first | _]}
+
+        assert systems(first) ==
+                 ["Base.", "Tail.", "Tenant acme.", "Two.", "Three.", "Capability brief."]
+      end
+
+      assert systems(hd(result.messages)) == ["Base.", "Tail."]
+      refute inspect(result.new_messages) =~ "Tenant"
+    end
+
+    test "a paused run evaluates them again on resume and records them in the request",
+         %{store: store} do
+      owner = self()
+
+      build = fn ->
+        model = fn answer ->
+          fn messages, _ ->
+            send(owner, {:messages, messages})
+            answer
+          end
+        end
+
+        ExAgent.new(
+          model: %Test{script: [model.(call("echo", "c1")), model.("done")]},
+          instructions: ["Base.", fn ctx -> "Run #{ctx.run_id}." end],
+          tools: [echo(owner)]
+        )
+      end
+
+      permissions = Permissions.new!(rules: [{"echo", :ask}])
+
+      assert {:ok, %{status: :succeeded, run_id: run_id} = result} =
+               pause_and_resume(build, store, "dynamic", permissions)
+
+      for _ <- 1..2 do
+        assert_received {:messages, [first | _]}
+        assert systems(first) == ["Base.", "Run #{run_id}."]
+      end
+
+      assert_received {:invoked, "echo", %{}}
+      {:ok, %{record: record}} = Continuation.get(store, "dynamic")
+      assert Jason.encode!(record["execution"]["effects"]) =~ "Run #{run_id}."
+      refute record["snapshot"]["message_history"] =~ "Run #{run_id}."
+      refute inspect(result.messages) =~ "Run #{run_id}."
+    end
+
+    test "invalid functions raise at construction and run; failures are capability failures" do
+      for bad <- [fn -> "x" end, [fn _, _ -> "x" end], [:text], %{}] do
+        assert_raise ArgumentError, ~r/:instructions/, fn ->
+          ExAgent.new(model: "test", instructions: bad)
+        end
+      end
+
+      agent = ExAgent.new(model: %Test{script: ["unreached"]})
+
+      assert_raise ArgumentError, ~r/:instructions/, fn ->
+        ExAgent.run(%{agent | instructions: [fn -> "x" end]}, "go")
+      end
+
+      for {fun, reason} <- [
+            {fn _ -> raise "no tenant" end, %RuntimeError{message: "no tenant"}},
+            {fn _ -> 42 end, :invalid_return},
+            {fn _ -> ["ok", :bad] end, :invalid_return}
+          ] do
+        owner = self()
+
+        model =
+          %Test{
+            script: [
+              fn _, _ ->
+                send(owner, :model_io)
+                "unreached"
+              end
+            ]
+          }
+
+        assert {:error, %RunError{reason: {:capability_failed, ExAgent, :instructions, ^reason}}} =
+                 ExAgent.run(ExAgent.new(model: model, instructions: ["Base.", fun]), "go")
+
+        refute_received :model_io
+      end
+    end
+  end
+
   describe "cut 3: migrated extensions" do
     test "Search configured only in capabilities loads a deferred tool and resumes it",
          %{store: store} do

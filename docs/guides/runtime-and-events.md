@@ -26,8 +26,7 @@ tenant names to atoms. `chat/3` is synchronous and returns `{:error, :busy}` whi
 another run is active.
 Server and Session validate their startup options before starting a process.
 A malformed list, an unknown or duplicate key, or an invalid value raises
-`ArgumentError` naming the key, never its value. Combine defaults with
-`Keyword.merge(defaults, overrides)` to give overrides precedence.
+`ArgumentError` naming the key, never its value.
 `{:error, {:restore_failed, reason}}` is reserved for data: a Store load
 failure or a stored snapshot that cannot be restored.
 
@@ -266,7 +265,6 @@ The payload reports the end of that attempt. By the time you read
 The Server admits up to `max_pending` queued requests, then returns
 `{:error, :queue_full}`.
 Server requests reject unknown and duplicate option keys before admission.
-Use `Keyword.merge(defaults, overrides)` when combining request options.
 `send_message/3` and `steer/3` return
 `{:error, {:delivery_unconfirmed, request_id}}` when the admission call exits
 without a reply. The ID is the one you supplied or the one generated before
@@ -326,7 +324,7 @@ types you do not know: new types are additive.
 A run publishes the same elements as `ExAgent.run_stream/3`, projected to JSON
 by `ExAgent.Event.payload/2`: `:run_started` (with the prompt),
 `:run_step_started`, `:text_delta` and `:thinking_delta` (only with
-`stream_text: true`), `:tool_call_delta` (only with `tool_call_deltas: true`),
+`stream_text: true`, and buffered for replay even without `:pubsub`), `:tool_call_delta` (only with `tool_call_deltas: true`),
 `:model_response`, `:tool_call_started` (`tool_name`, `tool_call_id`, `args`, `args_source`),
 `:tool_call_finished` (`status`, `content`, `duration_ms`),
 `:approval_requested` and `:run_step_finished` (`step`, `outcome`), then one
@@ -347,6 +345,8 @@ with the error's bounded `diagnostic` (`%{type: ...}`).
 The Server keeps its latest events in a bounded buffer, set with the start
 option `event_buffer: [max_events: 1024, max_bytes: 524_288]` (the default;
 bytes are the Erlang external size of each event) or `event_buffer: false`.
+A Server without `:pubsub` still buffers its events, `:text_delta` included, so
+`events_since/2` returns them; only `event_buffer: false` drops them.
 To reconnect, subscribe first, then replay what you missed and drop live
 events the replay already covered:
 
@@ -467,123 +467,35 @@ crawl = ExAgent.Jobs.background(crawl_tool, jobs: MyApp.Jobs)
 agent = ExAgent.new(model: model, tools: [research, crawl | ExAgent.Jobs.tools(MyApp.Jobs)])
 ```
 
-`Jobs.background/2` checks the tool when building the wrapper. Set
-`takes_ctx: true` for a callback receiving the run context and arguments,
-or `takes_ctx: false` for a callback receiving only arguments. A missing
-callback, a mismatched arity or a non-boolean flag raises `ArgumentError`.
+`Jobs.background/2` wraps a tool; set `takes_ctx: true` when its callback
+receives the run context. `Jobs.tools/2` adds `job_status`, `wait_job` and
+`cancel_job` for the model. With `notify_server/2`, a finished job sends its
+result to the Server conversation as a runtime message, which starts a new turn
+through the ordinary queue with the job ID as its `request_id`. A live
+`wait_job` caller that receives the result first suppresses the notification.
+Omit `:notify` to deliver results only by querying the job.
 
-`ExAgent.Jobs.tools/2` adds `job_status`, `wait_job` and `cancel_job`. With
-`notify_server/2`, a finished job sends its result to the Server conversation as
-a message marked as coming from the runtime, which starts a new turn through the
-ordinary queue. A live waiter already registered when the job finishes can
-suppress the notification. A later `wait_job` reads the retained result and
-leaves any queued notification in place, so it can still start another turn.
-Omit `:notify` to get results only by querying the job, or correlate both
-deliveries by `job_id`.
+Keep the `:notify` callback short and handle delivery errors inside it: Jobs
+discards its return value. A job with `:notify` reserves a notification slot at
+admission, so a start can return `{:error, :busy}` while notification slots are
+full. On `{:error, :queue_full}` the Server refused the turn; resend when it has
+room. On `{:error, {:delivery_unconfirmed, job_id}}` the turn may still run, so
+check events or history before resending.
 
-The completion callback in the example receives a terminal job. If you
-deliver results after polling, check the status in the returned snapshot.
-`Jobs.notify_server/2` returns `{:error, :job_running}` for a running
-snapshot, even if the job finished after you read it. Fetch the current
-job with `Jobs.status/2` or `Jobs.wait/3` to obtain the result. To start an
-intentional progress turn, call
-`ExAgent.Server.send_message(server, ExAgent.Jobs.notification(running))`.
+A submission that returns `"unknown"` keeps its job ID: the job can still start
+after the call timed out, so check `job_status` or the host's business record
+before resubmitting. If a background agent pauses for approval, its job ends
+`"failed"`; [review and resume the pending run](durability-and-approvals.md#use-persisted-approval)
+with the child's store and execution ID.
 
-Jobs counts outstanding notifications separately from running work. Both limits
-use `:max_running`. A job with `:notify` reserves capacity for the callback at
-admission. An occupied notification slot can make a start with `:notify` return
-`{:error, :busy}` while jobs without a notification can still start. Keep the
-callback short. Waiting inside it for another job with `:notify` in the same
-store can hit this limit. `notify_server/2` can hold the slot while it waits for
-the Server's admission reply.
-
-Jobs discards the return value of `:notify`, so handle delivery errors inside
-the callback. On `{:error, :queue_full}` the Server refused the turn. The host
-can resend the notification when the queue has room.
-
-On the conversation topic, the notification turn carries the job ID as its
-`request_id`. `Jobs.notify_server/2` returns `{:error, :unavailable}` when no
-Server process exists. If it returns
-`{:error, {:delivery_unconfirmed, job_id}}`, the turn may still run. Check observed events or conversation history before
-resending the notification. Reusing the same ID can start another turn.
-
-Job names appear in status responses and Server notification text. Use a
-valid UTF-8 label. For an opaque binary identifier, one option is
-`Base.url_encode64(id, padding: false)`. An invalid byte sequence raises
-`ArgumentError` when the host submits a job or builds a background tool.
-
-For structured results, Jobs encodes the value once and validates the complete
-JSON in the job process before applying `:max_result_bytes`. If a custom
-encoder raises, throws, exits, emits malformed JSON or duplicate keys, or
-exceeds Jason's numeric decoding limits, Jobs uses bounded Elixir inspect
-text for the returned value. The completed job keeps its success status.
-A callback can return UTF-8 text directly when
-the intended result is a text document.
-
-For host calls to `Jobs.start/4`, `{:error, :unavailable}` means the store
-was absent before sending. On `{:error, {:delivery_unconfirmed, job_id}}`,
-query the original job by ID when the store is reachable.
-
-For `Jobs.cancel/2`, `{:error, :unavailable}` also means the store was absent
-before sending. On `{:error, :result_unconfirmed}`, the request may have
-stopped the job. Check `Jobs.status/2` with the same ID when the store is
-reachable. `cancel_job` reports `"unknown"` with that ID and points the
-agent to `job_status`. A repeated cancellation returns the existing result
-if the job has already finished and the store still retains it. A caller
-linked to a failing store can still exit through the link.
-
-`Jobs.status/2`, `Jobs.wait/3` and `Jobs.list/2` return
-`{:error, :unavailable}` instead of exiting when the store does not reply.
-The store answers a request it does not know, such as one from another
-release, with `{:error, :unsupported_request}` instead of stopping its jobs.
-
-If the store takes over five seconds to acknowledge a submission, a tool still
-waiting for the reply returns `"unknown"` with its job ID. With a shorter agent
-`:tool_timeout`, the run can fail with an `:unknown` tool outcome and no job ID
-even if the queued job later starts. Before resubmitting, check the completion notification
-or look up the operation using the host's business key.
-
-A job's `:timeout` starts at admission and includes result encoding. A separate
-process stops the job task even when the Jobs store is busy. The worker also
-checks the deadline after preparing the result. If the deadline has been
-reached, the job reports `:timeout` and discards the value. Close to the
-deadline the timer can still stop the worker before it sends its reply.
-A reply sent on time is preserved. Uninterruptible native code can delay the task's
-exit, and completed effects remain. The store still has to process the exit
-or result before callers and notifications see the terminal status.
-
-If an overloaded store processes completion after a local
-`Jobs.wait/3` call has timed out, the job remains eligible for notification.
-Job interruptions expose a failure category and ask the reader to verify
-effects. A failed background agent also asks the reader to verify effects
-when its retained new history contains an `:unknown` tool result.
-Return `{:error, "message for the reader"}` to supply deliberate
-text for status tools and notifications.
-
-`Jobs.agent_tool/1` checks static `:run_opts` when building the tool and
-checks options returned by a callback before submitting a job. Use known,
-unique run option keys and decoded ExAgent messages for `:message_history`.
-Malformed options returned by the callback produce `"not_started"` without
-a job ID. The callback itself is host code. If it raises or exits before
-returning options, its own effects can remain uncertain. A valid deadline
-can still expire when the background job runs.
-
-If a background agent pauses for approval, `job_status` reports `"failed"`
-and explains why. Use the child's configured store and execution ID to
-[review and resume the pending run](durability-and-approvals.md#use-persisted-approval).
-The original job keeps its terminal status.
-The job output is marked as data, but it reaches the model as a user message:
-treat it as untrusted, like any tool result. Jobs are volatile and bounded (`:max_running`, `:max_finished`,
-`:max_result_bytes`, `:timeout`). A job runs outside the run that started it:
-that run's deadline, usage limits and cancellation do not apply, and permissions
-see only the start.
-
-For a host dashboard, `ExAgent.Jobs.list(MyApp.Jobs, status: :running, limit: 10)`
-returns `{:ok, jobs}` with up to ten active jobs, newest by start time first. For recent failures,
-use `status: :failed`. A local store filters its retained jobs before sending
-the reply, so the dashboard only receives the selected job structs and their
-results. A store on another node filters the same way; run the same release on
-the store and its clients.
+Jobs are volatile and bounded (`:max_running`, `:max_finished`,
+`:max_result_bytes`, `:timeout`) and are lost on restart. A job runs outside the
+run that started it: that run's deadline, usage limits and cancellation do not
+apply, and permissions see only the start. Job output reaches the model as a
+user message marked as data; treat it as untrusted, like any tool result. For a
+dashboard, `ExAgent.Jobs.list(MyApp.Jobs, status: :running, limit: 10)` returns
+up to ten active jobs, newest first. `ExAgent.Jobs` documents every return
+value, the timeout and result-encoding rules, and failure texts.
 
 ## Cancel and checkpoint
 

@@ -1165,7 +1165,7 @@ durables definidos por el host (`Composition`, `Flow`), lanzar trabajo volátil 
 del run (`Jobs`) y medir la calidad de un agente sobre casos repetibles (`Eval`).
 
 **Módulos.**
-- `ExAgent.Coordination`: `delegation_tool/2` (agente como tool) y `handoff/2` (alias de `Session.handoff/2`).
+- `ExAgent.Coordination`: `delegation_tool/2` (agente como tool). La transferencia de turno es `Session.handoff/3`.
 - `ExAgent.Coordination.Composition`: secuencia durable fail-fast (`new/1`, `binding/1`, `validate_binding/2`, `run/3`, `resume/3`).
 - `ExAgent.Coordination.Flow`: router (`kind: :router`) o paralelo plano (`kind: :parallel`) durable (`new/1`, `binding/1`, `run/3`, `resume/3`).
 - `ExAgent.Jobs` (+ `Jobs.Job`): almacén GenServer volátil con su propio `Task.Supervisor`.
@@ -1500,6 +1500,18 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Documentación de la 3.0 (ola 2)
+- **Problema:** README de 681 líneas que duplicaba las guías, textos de 2.x que contradecían la 3.0, jerga interna en docs de usuario y guías con forma de registro de QA.
+- **Decisión:** el README es la entrada breve y el moduledoc de `ExAgent`; las guías enseñan tareas y los moduledocs son la referencia contractual. El contrato de resultado y las reglas de opciones viven en una sola fuente (getting-started). La migración presenta primero 2.x → 3.0. Los estados del registro de Continuation (ciclo de vida) se distinguen de los estados de resultado de una run (`:succeeded | :paused | :failed | :cancelled`).
+- **Impacto:** sin cambios de código ni de formatos persistidos; la sonda de documentación cubre los bloques que quedan.
+
+### 2026-11-24 — Coherencia de API: campos del agente, instrucciones dinámicas y handoff
+- **Problema:** `ExAgent.new(output:, model_settings:)` guardaba en `output_type` y `settings`, así que `%{agent | output: x}` lanzaba `KeyError`; unas instrucciones calculadas exigían escribir una Capability; `Coordination.handoff/2` era un alias de `Session.handoff/3` que perdía `:timeout` y documentaba errores que no devuelve.
+- **Decisión:** los campos llevan el nombre de su opción, sin alias. `:instructions` acepta funciones del `RunContext` evaluadas por el mismo camino que `instructions/2` (una vez por intento, en orden, antes de las de capabilities, registradas en el request persistido y fuera del historial). Solo queda `Session.handoff/3`. `stream_text` sin `:pubsub` no se rechaza: el buffer de `events_since/2` es su destino.
+- **Alternativas:** alias de los campos viejos (dos nombres por concepto, sin consumidor); intercalar funciones entre strings (los strings viven en el historial y no admiten posición relativa); rechazar `stream_text` sin PubSub (rompe el sondeo con `events_since/2`, y el llamador no ve la configuración del Server).
+- **Impacto y migración:** renombrar accesos y actualizaciones del struct; sustituir `Coordination.handoff/2` por `Session.handoff/3`. C7 y la restauración no cambian. Detalle en `[Unreleased]`.
+- **Evidencia:** `capability_v2_test.exs` (instrucciones dinámicas), `output_schema_contract_test.exs`, `structured_output_test.exs`, `coordination_test.exs`, `server_test.exs`.
 
 ### 2026-11-24 — Cierre definitivo, bandeja coherente y opciones keyword (K6, revisión final)
 

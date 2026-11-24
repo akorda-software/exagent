@@ -14,10 +14,10 @@ defmodule ExAgent do
 
   defstruct model: nil,
             instructions: [],
-            output_type: :text,
+            output: :text,
             output_mode: :tool,
             tools: [],
-            settings: %ModelSettings{},
+            model_settings: %ModelSettings{},
             output_retries: 1,
             tool_timeout: 30_000,
             max_steps: 50,
@@ -35,14 +35,15 @@ defmodule ExAgent do
              :ok | {:ok, term()} | {:retry, String.t()} | {:error, term()})
   @type output_type ::
           :text | module() | ExAgent.Output.spec() | [module() | ExAgent.Output.spec() | :text]
+  @type instruction :: (RunContext.t() -> String.t() | [String.t()] | nil)
   @type prompt :: String.t() | [ExAgent.Message.Part.User.content_part()]
   @type t :: %__MODULE__{
           model: Model.model(),
-          instructions: [Part.System.t()],
-          output_type: output_type(),
+          instructions: [Part.System.t() | instruction()],
+          output: output_type(),
           output_mode: :tool | :native,
           tools: [Tool.t()],
-          settings: ModelSettings.t(),
+          model_settings: ModelSettings.t(),
           output_retries: non_neg_integer(),
           tool_timeout: pos_integer(),
           max_steps: pos_integer(),
@@ -77,6 +78,17 @@ defmodule ExAgent do
   Valid tool schemas are prepared once on the reusable definition. Invalid
   schemas still fail as operational `RunError`s when running the agent; each
   run also checks that a prepared validator matches the tool's current schema.
+
+  `:instructions` is a string, a function `(ExAgent.RunContext.t() -> String.t() |
+  [String.t()] | nil)` or a list mixing both. Strings are the System parts of
+  the conversation's first request and stay in its history. Functions are
+  evaluated in list order once per run attempt, before the first model request,
+  with the run's context (`deps`, `run_id`...). Like a capability's
+  `instructions/2`, their text enters only the request, after the history's
+  leading System parts and before capability instructions, never the history.
+  A function that raises or returns another value fails the run with
+  `{:capability_failed, ExAgent, :instructions, reason}`. Durable composition
+  steps refuse them, as they refuse capability instructions.
 
   `:tool_timeout` sets the default execution timeout for tools in milliseconds.
   It must be a positive integer and defaults to 30_000.
@@ -140,10 +152,10 @@ defmodule ExAgent do
     agent = %__MODULE__{
       model: model,
       instructions: Config.instructions(Keyword.get(opts, :instructions)),
-      output_type: Keyword.get(opts, :output, defaults.output_type),
+      output: Keyword.get(opts, :output, defaults.output),
       output_mode: Keyword.get(opts, :output_mode, defaults.output_mode),
       tools: ExAgent.Run.Capabilities.inventory!(Keyword.get(opts, :tools, []), capabilities),
-      settings:
+      model_settings:
         ModelSettings.merge(
           ExAgent.Run.Capabilities.settings!(capabilities),
           Config.settings!(Keyword.get(opts, :model_settings, []))
@@ -168,7 +180,7 @@ defmodule ExAgent do
 
   # What a ReqLLM profile can never do fails here, before any run.
   defp check_model_profile!(%{model: %ExAgent.Models.ReqLLM{} = model} = agent) do
-    native = if agent.output_type, do: agent.output_mode
+    native = if agent.output, do: agent.output_mode
 
     ExAgent.Models.ReqLLM.check_definition!(model, agent.tools != [], native)
   end

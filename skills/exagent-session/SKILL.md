@@ -124,7 +124,7 @@ advancing the turn (mid-turn changes). Finish the turn with `Session.end_turn/2`
 
 `start/1`, `current/1`, `participants/1`, `status/1` (`:created|:running|:paused|:closed|:done`),
 `read_state/1` (anyone, read-only), `take_turn/3`, `update_state/3` (no turn advance),
-`end_turn/2`, `handoff/2` (explicit turn transfer), `pause/1`, `resume/1`,
+`end_turn/2`, `handoff/3` (explicit turn transfer), `pause/1`, `resume/1`,
 `close/1`, `join/2`, `leave/2`.
 
 ## Turn policies
@@ -153,7 +153,7 @@ parent =
 Hand-off inside a session (bypasses the policy, emits `:session_turn_changed`):
 
 ```elixir
-{:ok, "wizard"} = ExAgent.Coordination.handoff(game, "wizard")
+{:ok, "wizard"} = ExAgent.Session.handoff(game, "wizard")
 ```
 
 ## Events
@@ -180,7 +180,7 @@ Events carry ids/status, **never the bulk `shared_state`** — read it with `rea
   the session if the roster is empty) — no deadlock.
 - On restart, Session restores the shared state, turn owner, policy cursor and
   roster from the confirmed snapshot. Supply live refs in `:participants`.
-  Use `handoff/2` when you intend to transfer the turn.
+  Use `handoff/3` when you intend to transfer the turn.
 
 ## Validation
 
