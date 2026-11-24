@@ -483,6 +483,7 @@ defmodule G2 do
   defp replayable?(%{"kind" => "responses_reasoning", "encrypted_content" => c}), do: is_binary(c)
   defp replayable?(%{"kind" => "anthropic_thinking", "signature" => s}), do: is_binary(s)
   defp replayable?(%{"kind" => "anthropic_redacted", "data" => d}), do: is_binary(d)
+  defp replayable?(%{"kind" => "gemini_signature", "thought_signature" => s}), do: is_binary(s)
   defp replayable?(_), do: false
 
   def main do

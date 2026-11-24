@@ -10,14 +10,15 @@ exact ReqLLM release before Model IO and records the runtime in the manifest.
 |---|---|---|---|
 | `openai:gpt-6-luna` (**G3 default**) | OpenAI direct, `:openai_responses_v1`, reasoning `:enabled` with effort `low` | `OPENAI_API_KEY` | 14 |
 | `anthropic:claude-haiku-5-5` (optional) | Anthropic direct, `:anthropic_messages_v1`, reasoning `:disabled` | `ANTHROPIC_API_KEY` | 12 (no native) |
+| `google:gemini-3.5-flash-lite` (optional) | Gemini API direct, `:gemini_v1`, reasoning `:enabled` with effort `low` | `GOOGLE_API_KEY` | 12 (no native) |
 | `openai/gpt-6-luna`, `openai/gpt-4o-mini` | OpenRouter, Chat profiles below | `OPENROUTER_API_KEY` | 14 |
 | `z-ai/glm-5.3-flash`, `deepseek/deepseek-v4.1-flash` | OpenRouter, buffered text only | `OPENROUTER_API_KEY` | 1 |
 
 The direct profiles resolve from the local catalogue with `profile: :auto`, and
 the entry asserts the resolved profile and reasoning mode before any IO. They send
 no sampling controls (Responses rejects them; Claude Haiku 5.5 rejects a
-non-default temperature). Responses gets `max_tokens` 1024 because reasoning
-spends part of it; Anthropic keeps 256; the length cases keep 16. Besides the
+non-default temperature). Responses gets `max_tokens` 1024 and Gemini 2048
+because reasoning spends part of it; Anthropic keeps 256; the length cases keep 16. Besides the
 common oracles, every response must carry a v5 continuation with the expected
 profile, mode and provider, and Responses reasoning items must keep their
 encrypted payload (`continuation_profile`, `encrypted_reasoning_kept`). A profile
@@ -48,7 +49,7 @@ direct profile: reasoning is enabled at that effort (Anthropic turns adaptive
 thinking on), the output budget is 2048 and the tools prompt asks for a small
 deduction first. Each tools case records `replay_evidence` when its first
 response carried replayable reasoning (encrypted Responses items, signed or
-redacted Anthropic thinking) and the provider accepted the second request; a
+redacted Anthropic thinking, Gemini thought signatures) and the provider accepted the second request; a
 live run is accepted only if at least one case evidences it. A model that chose
 not to reason is recorded, never counted as replay. Select the relevant cases:
 

@@ -347,6 +347,13 @@ saved by 2.x on such a model reports `{:continuation_mismatch, :target}` under
 the new profile: continue it with `profile: :text_v1`, or send it as portable
 history with `foreign_history: :portable`.
 
+Google models now select `:gemini_v1` (Gemini API with tools and streaming)
+instead of `:text_v1`. A Google text conversation saved by 2.x or a 3.0
+candidate reports `{:continuation_mismatch, :target}` under the new profile;
+continue it the same way, with `profile: :text_v1` or `foreign_history:
+:portable`. Remove `presence_penalty` and `frequency_penalty` from Gemini
+settings: stock never sent them, and they now reject.
+
 Finish pending Chat tool runs that lack endpoint evidence using the original
 release and endpoint before upgrading. This includes OpenAI `:chat_tools_v1`
 records with `reasoning_mode: nil` and no binding, and OpenAI `:none` or

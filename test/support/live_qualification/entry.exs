@@ -25,9 +25,10 @@ true = rest == [] and invalid == [] and not (opts[:live] == true and opts[:offli
 model_id = Keyword.fetch!(opts, :model)
 
 # Direct providers resolve from the local catalogue with `profile: :auto`; the
-# resolved profile and mode are asserted before any IO. Neither sends sampling
+# resolved profile and mode are asserted before any IO. None sends sampling
 # controls (Responses rejects them, Claude Haiku 5.5 rejects a non-default
-# temperature); Responses spends part of the output budget on reasoning.
+# temperature); Responses and Gemini spend part of the output budget on
+# reasoning, which Gemini 3 cannot turn off.
 direct_profiles = %{
   "openai:gpt-6-luna" => %{
     provider: "openai",
@@ -46,6 +47,15 @@ direct_profiles = %{
     mode: :disabled,
     native: false,
     max_tokens: 256
+  },
+  "google:gemini-3.5-flash-lite" => %{
+    provider: "google",
+    key: "GOOGLE_API_KEY",
+    opts: [reasoning_effort: "low"],
+    profile: :gemini_v1,
+    mode: :enabled,
+    native: false,
+    max_tokens: 2048
   }
 }
 
@@ -72,7 +82,7 @@ direct =
     is_nil(effort) ->
       direct
 
-    direct.provider == "openai" ->
+    direct.provider in ["openai", "google"] ->
       %{direct | opts: [reasoning_effort: effort], max_tokens: 2048}
 
     true ->
@@ -92,9 +102,10 @@ true = File.dir?(Path.dirname(artifact))
 false = File.exists?(artifact)
 max_count = opts[:max_admissions] || 30
 max_usd = opts[:budget_usd] || 2.0
-# Conservative per-admission reservations, not invoices. Both direct models list
-# USD 0.10/M input and 0.50/M output, so 0.01 covers a 16 KiB request and its
-# output many times over.
+# Conservative per-admission reservations, not invoices. A 16 KiB request is
+# about 4,000 tokens: at the dearest direct rates (Gemini 3.5 Flash Lite, USD
+# 0.30/M input and 2.50/M output) it costs about USD 0.0012, and 2,048 output
+# tokens USD 0.0051, so 0.01 covers one admission.
 minimum_unit =
   cond do
     direct -> 0.01

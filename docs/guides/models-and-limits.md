@@ -111,12 +111,13 @@ instance stores the result. An explicit `profile:` must equal that result or be
 | `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
 | `:openai_responses_v1` | `:openai` with wire `openai_responses` | yes | yes | both |
 | `:anthropic_messages_v1` | `:anthropic` | yes | no | both |
+| `:gemini_v1` | `:google` (Gemini API) | yes | no | both |
 | `:text_v1` | any other provider, or `:openai` without a wire | buffered text only | no | catalogue default |
 
 ReqLLM itself declares the Responses wire for the OpenAI IDs it routes there
 (o-series, `gpt-4o`, `gpt-4.1`, `gpt-5` and later); the profile follows the
-endpoint stock will call. Google models resolve to `:text_v1` in 3.0;
-`:gemini_v1` is reserved for 3.1. Tools also need `tools.enabled` in the
+endpoint stock will call. Google models resolve to `:gemini_v1`;
+`profile: :text_v1` keeps the 2.x buffered text path. Tools also need `tools.enabled` in the
 catalogue. Tools are sent with `strict: false`, except on
 `:openai_responses_v1` when OpenAI strict mode would not change the schema:
 every property of every object is required and no other keys are allowed. Under
@@ -170,6 +171,18 @@ model = ExAgent.Models.ReqLLM.new(model: "openai:gpt-5.5", api_key: key,
   `reasoning_effort: none` with `max_completion_tokens`, requires a nil
   temperature and limits `max_tokens` to 1..4096 (4096 by default). Exposed
   reasoning rejects.
+- **Gemini.** Thought signatures on thought, text and function-call parts are
+  kept in the continuation and replayed byte for byte on their own part; a
+  changed or lost one fails `:invalid_history` before IO. With reasoning on, a
+  response whose first function call is unsigned rejects before any effect.
+  Gemini signs only the first of parallel calls, and stock sends its
+  placeholder signature on the others. `reasoning_effort` becomes
+  `thinkingLevel` on Gemini 3 and a thinking budget on 2.5. Only
+  `finishReason: STOP` authorizes tools or output; a named tool choice is sent
+  as `ANY` with `allowedFunctionNames`; penalties reject. Stock removes
+  `additionalProperties` from the declared schema, so extra keys are caught
+  only by the local envelope check. Gemini caches prompts implicitly and
+  reports cached tokens as `cache_read`; `prompt_cache` rejects.
 
 Returned reasoning becomes `ExAgent.Message.Part.Thinking` parts; streamed
 reasoning arrives as provisional `{:thinking_delta, text}` events. Output

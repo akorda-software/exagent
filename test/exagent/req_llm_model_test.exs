@@ -448,7 +448,7 @@ defmodule ExAgent.ReqLLMModelTest do
     refute Map.has_key?(next, "previous_response_id")
   end
 
-  test "stock Google preserves the signature and unqualified adapter tools reject before IO" do
+  test "stock Google preserves the signature; only the 2.x text profile rejects tools" do
     body = %{
       "candidates" => [
         %{
@@ -471,7 +471,7 @@ defmodule ExAgent.ReqLLMModelTest do
       }
     }
 
-    model = model([{200, body}], model: spec(:google))
+    model = model([{200, body}], model: spec(:google), profile: :text_v1)
 
     assert {:ok, response} =
              ReqLLM.generate_text(model.model, "synthetic",
@@ -493,6 +493,11 @@ defmodule ExAgent.ReqLLMModelTest do
 
     refute_receive {:http, _, _, _}, 0
     refute_receive {:effect, _}, 0
+
+    # `:auto` resolves the catalogue's Google wire to the qualified profile.
+    native = model([], model: spec(:google))
+    assert native.profile == :gemini_v1
+    assert Model.profile(native).supports_tools
   end
 
   test "continuation versions and nonportable metadata reject in codec" do

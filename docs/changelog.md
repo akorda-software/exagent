@@ -29,6 +29,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   bindings. Migrate the old profile keys, reasoning options and request
   timeouts. Keep the mandatory tool arguments envelope. Token usage and cost
   preserve missing or partial evidence.
+- Google models resolve to the new `:gemini_v1` profile (Gemini API) with
+  tools, streaming and both reasoning modes. Thought signatures on thought,
+  text and function-call parts are stored in the continuation and replayed
+  byte for byte; a changed or lost signature fails `:invalid_history` before
+  IO, and with reasoning a response whose first call is unsigned rejects
+  before any effect. Only `finishReason: STOP` authorizes tools or output, a
+  named tool choice is sent as `ANY` with `allowedFunctionNames`, and
+  `presence_penalty`/`frequency_penalty` reject (stock drops them). Parallel
+  calls after the first carry stock's placeholder signature. A Google text
+  conversation saved on `:text_v1` reports `{:continuation_mismatch, :target}`
+  under the new profile: continue it with `profile: :text_v1` or pass
+  `foreign_history: :portable`.
 - `prompt_cache` supports the Anthropic API: `true` or `[ttl: "5m" | "1h"]`
   enables stock ReqLLM's `anthropic_prompt_cache` and `anthropic_cache_messages`
   (breakpoints on the last tool, the last system block and the newest message).
@@ -73,7 +85,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - ReqLLM usage counts a dimension only with provider evidence. Zero-filled
   counters are unavailable, and Anthropic never reports reasoning separately.
   A cost with an unknown billed dimension is partial: `cents` is nil and the
-  known subtotal is kept. This includes OpenAI responses without cache
+  known subtotal is kept. With no billed dimension known (for example a zero
+  report alongside output) the cost is unavailable, never a zero subtotal. This includes OpenAI responses without cache
   evidence. Profiles declare input semantics, so `gen_ai.usage.input_tokens`
   is exported. An incomplete adapter terminal emits
   `[:exagent, :model, :request, :stop]` with its `finish_reason` and tokens.

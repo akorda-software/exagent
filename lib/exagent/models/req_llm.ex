@@ -34,13 +34,14 @@ defmodule ExAgent.Models.ReqLLM do
   | `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
   | `:openai_responses_v1` | `:openai`, wire `openai_responses` | yes | yes | both |
   | `:anthropic_messages_v1` | `:anthropic` | yes | no | both |
+  | `:gemini_v1` | `:google` (Gemini API) | yes | no | both |
   | `:text_v1` | any other provider, or `:openai` without wire | buffered text only | no | `:disabled` |
 
   The wire is the one `ReqLLM.model/1` declares: stock itself declares
   `openai_responses` for the OpenAI ids it routes to Responses (o-series,
   `gpt-4o`, `gpt-4.1`, `gpt-5`), so the profile follows the endpoint stock will
-  call. `:gemini_v1` is reserved for 3.1; Google models resolve to `:text_v1` in
-  3.0.
+  call. Google models resolve to `:gemini_v1`; `profile: :text_v1` keeps the 2.x
+  buffered text path.
   Tools also need `tools.enabled` in the catalogue; OpenAI Chat additionally
   rejects a catalogue `tools.strict`. Tools are sent with `strict: false`, except
   on `:openai_responses_v1` when the envelope schema stays the same under
@@ -85,6 +86,22 @@ defmodule ExAgent.Models.ReqLLM do
     `reasoning_effort: none` and `max_completion_tokens`; it requires a nil
     temperature and `max_tokens` in 1..4096 (default 4096). Exposed reasoning
     rejects.
+  - **Gemini.** Thought signatures on thought, text and function-call parts are
+    stored in the continuation by part and replayed byte for byte on their own
+    part; a part whose signature differs from the continuation, or a lost one,
+    fails `:invalid_history` before IO. With `:enabled`, a response whose first
+    function call is unsigned rejects before any effect, because Gemini
+    requires that signature back. Gemini signs only the first of parallel
+    calls: stock sends its documented placeholder signature on the others and
+    on portable foreign calls. Call ids are not replayed. `reasoning_effort`
+    becomes `thinkingLevel` on Gemini 3 and a thinking budget on 2.5. Only
+    `finishReason: STOP` can authorize tools or output: stock reads a missing
+    reason, or a blocked prompt without candidates, as a stop; here they are
+    `:incomplete`. A named tool choice is sent as `ANY` with
+    `allowedFunctionNames` (stock would silently send `AUTO` for any other
+    form), and `presence_penalty`/`frequency_penalty` reject (stock drops
+    them). Stock removes `additionalProperties` from declared schemas, so the
+    local envelope check is the only guard against extra keys.
 
   ## Tools, envelope and history
 
@@ -139,12 +156,13 @@ defmodule ExAgent.Models.ReqLLM do
   reports no thinking count, so it is never available there. A zero without
   evidence is `"unavailable"` and nil.
 
-  The tool profiles state their semantics: Chat, OpenRouter and Responses
-  input includes cached tokens (`"inclusive"`), Anthropic input excludes them
+  The tool profiles state their semantics: Chat, OpenRouter, Responses and
+  Gemini input includes cached tokens (`"inclusive"`), Anthropic input excludes them
   (`"exclusive_cache"`), and output includes reasoning. `:text_v1` keeps
   stock's, unknown when absent. USD totals are estimates converted once to
   cents. A total computed while a billed dimension is unavailable is a
-  `"partial"` cost (`cents` nil, `subtotal_cents` kept); cache counts are
+  `"partial"` cost (`cents` nil, `subtotal_cents` kept), and with no billed
+  dimension available the cost is `"unavailable"`; cache counts are
   billed unless input is inclusive and the catalogue has no cache rate. A
   provider-reported charge (OpenRouter `cost`) stays available. Strict metric
   limits reject this contract before IO.
@@ -163,7 +181,8 @@ defmodule ExAgent.Models.ReqLLM do
   message and the newest message. Anthropic uses stock ReqLLM's breakpoints on
   the last tool, the last system block and the newest message, so each request
   reads the prefix the previous one wrote; cache reads and writes are reported
-  as exact usage.
+  as exact usage. Gemini caches implicitly: cached prompt tokens are reported
+  as `cache_read` without configuration, and `:prompt_cache` rejects.
   """
   @behaviour ExAgent.Model
   alias Elixir.ReqLLM, as: Backend
@@ -188,7 +207,8 @@ defmodule ExAgent.Models.ReqLLM do
     :chat_tools_v1,
     :openrouter_chat_tools_v1,
     :openai_responses_v1,
-    :anthropic_messages_v1
+    :anthropic_messages_v1,
+    :gemini_v1
   ]
   @chat_profiles [:chat_tools_v1, :openrouter_chat_tools_v1]
   @efforts %{
@@ -364,14 +384,6 @@ defmodule ExAgent.Models.ReqLLM do
   defp resolve_profile!(:auto, resolved), do: catalogue_profile(resolved)
   defp resolve_profile!(:text_v1, _resolved), do: :text_v1
 
-  defp resolve_profile!(:gemini_v1, resolved),
-    do:
-      raise(
-        ArgumentError,
-        "#{label(resolved)}: profile :gemini_v1 is reserved for a later release; " <>
-          "use profile: :auto (#{inspect(catalogue_profile(resolved))})"
-      )
-
   defp resolve_profile!(profile, resolved) do
     case catalogue_profile(resolved) do
       ^profile ->
@@ -391,6 +403,7 @@ defmodule ExAgent.Models.ReqLLM do
       {:openai, "openai_responses"} -> :openai_responses_v1
       {:openrouter, wire} when wire in [nil, "openai_chat"] -> :openrouter_chat_tools_v1
       {:anthropic, wire} when wire in [nil, "anthropic_messages"] -> :anthropic_messages_v1
+      {:google, nil} -> :gemini_v1
       _ -> :text_v1
     end
   end
@@ -462,7 +475,7 @@ defmodule ExAgent.Models.ReqLLM do
       profile == :openai_responses_v1 ->
         none_capable?(resolved)
 
-      profile == :anthropic_messages_v1 ->
+      profile in [:anthropic_messages_v1, :gemini_v1] ->
         caps(resolved, [:reasoning, :thinking, :disable_supported]) == true
 
       true ->
@@ -478,7 +491,8 @@ defmodule ExAgent.Models.ReqLLM do
           :text_v1,
           :openrouter_chat_tools_v1,
           :openai_responses_v1,
-          :anthropic_messages_v1
+          :anthropic_messages_v1,
+          :gemini_v1
         ]
 
   defp none_capable?(resolved) do
@@ -784,7 +798,7 @@ defmodule ExAgent.Models.ReqLLM do
   # The Chat and text profiles keep the 2.x history endpoint (`base_url` or the
   # catalogue's); the 3.0 profiles bind the effective endpoint they call.
   defp endpoints(%{profile: profile} = model, resolved)
-       when profile in [:openai_responses_v1, :anthropic_messages_v1] do
+       when profile in [:openai_responses_v1, :anthropic_messages_v1, :gemini_v1] do
     endpoint = effective_endpoint(model, resolved)
     {endpoint, endpoint}
   end
@@ -805,6 +819,19 @@ defmodule ExAgent.Models.ReqLLM do
       "completed" -> response.finish_reason
       "failed" -> :error
       _ when response.finish_reason in [:stop, :tool_calls] -> :incomplete
+      _ -> response.finish_reason
+    end
+  end
+
+  # Stock reads a Gemini candidate without `finishReason` (or a body without
+  # candidates, such as a blocked prompt) as a stop. Only Gemini's own `STOP`
+  # may authorize tools or output.
+  defp finish_reason(%{profile: :gemini_v1}, response) do
+    meta = response.provider_meta || %{}
+
+    case Map.get(meta, "finish_reason_raw", Map.get(meta, :finish_reason_raw)) do
+      "STOP" -> response.finish_reason
+      _ when response.finish_reason in [nil, :stop, :tool_calls] -> :incomplete
       _ -> response.finish_reason
     end
   end
@@ -978,6 +1005,18 @@ defmodule ExAgent.Models.ReqLLM do
     for {key, value} <- [
           temperature: settings.temperature,
           top_p: settings.top_p,
+          presence_penalty: settings.presence_penalty,
+          frequency_penalty: settings.frequency_penalty
+        ],
+        not is_nil(value),
+        do: fail!({:unsupported_options, key})
+
+    settings
+  end
+
+  # Stock Gemini accepts penalties but never sends them; reject instead.
+  defp reasoning_settings!(%{profile: :gemini_v1}, _resolved, settings) do
+    for {key, value} <- [
           presence_penalty: settings.presence_penalty,
           frequency_penalty: settings.frequency_penalty
         ],
@@ -1267,6 +1306,15 @@ defmodule ExAgent.Models.ReqLLM do
     case tool_choice(params) do
       choice when choice in [:auto, :none] -> choice
       _forced -> :auto
+    end
+  end
+
+  # Stock Gemini only reads a named choice in the function form; any other map
+  # would silently become AUTO.
+  defp tool_choice(%{profile: :gemini_v1}, params) do
+    case tool_choice(params) do
+      %{type: "tool", name: name} -> %{type: "function", function: %{name: name}}
+      choice -> choice
     end
   end
 
@@ -1583,6 +1631,65 @@ defmodule ExAgent.Models.ReqLLM do
     ]
   end
 
+  # Gemini signs text, thought and function-call parts. The continuation's
+  # items are the only authority: each names its part, the part's own copy must
+  # agree, and with reasoning the first call must be signed, so stock's dummy
+  # signature never stands in for a lost one. Unsigned thoughts are not resent.
+  defp native_message!(response, continuation, _resolved, %{profile: :gemini_v1} = model) do
+    indexed = Enum.with_index(response.parts)
+    signatures = gemini_signatures!(continuation["reasoning"], response.parts)
+    first_call_signed!(model, response.parts, signatures, :invalid_history)
+    calls = for {%Part.ToolCall{} = call, _} <- indexed, do: call
+    tool_codec!(calls, continuation, model)
+
+    content =
+      for {%Part.Text{} = part, index} <- indexed do
+        Content.text(part.content, part.metadata |> metadata!() |> signed(signatures[index]))
+      end
+
+    thoughts =
+      for {%Part.Thinking{} = part, index} <- indexed, is_binary(signatures[index]) do
+        {part.content, signatures[index]}
+      end
+
+    tool_calls =
+      for {%Part.ToolCall{} = call, index} <- indexed do
+        backend_call!(
+          call,
+          Envelope.encode!(call),
+          call.metadata |> metadata!() |> signed(signatures[index])
+        )
+      end
+
+    for {part, _} <- indexed,
+        not match?(%Part.Text{}, part) and not match?(%Part.Thinking{}, part) and
+          not match?(%Part.ToolCall{}, part),
+        do: fail!({:unsupported, :request_part})
+
+    [
+      %BackendMessage{
+        role: :assistant,
+        content: content,
+        tool_calls: tool_calls,
+        metadata: metadata!(continuation["message_metadata"]),
+        reasoning_details:
+          thoughts
+          |> Enum.with_index()
+          |> Enum.map(fn {{text, signature}, index} ->
+            %ReasoningDetails{
+              text: text,
+              signature: signature,
+              encrypted?: true,
+              provider: :google,
+              format: "google-gemini-v1",
+              index: index,
+              provider_data: %{"thought" => true}
+            }
+          end)
+      }
+    ]
+  end
+
   defp native_message!(response, continuation, resolved, model) do
     {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
     chat? = model.profile in @chat_profiles
@@ -1628,6 +1735,92 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   defp reasoning_metadata(continuation), do: continuation["message_metadata"]
+
+  # Stock keeps a raw copy of a Gemini turn with native call ids, replayed only
+  # with server-side tools; this profile replays from its own items instead.
+  defp message_metadata(%{profile: :gemini_v1}, message),
+    do: Map.delete(message.metadata || %{}, "google_tool_history")
+
+  defp message_metadata(_model, message), do: message.metadata
+
+  defp signed(metadata, nil), do: Map.delete(metadata, :thought_signature)
+  defp signed(metadata, signature), do: Map.put(metadata, :thought_signature, signature)
+
+  defp gemini_signature(%Part.Text{metadata: metadata}),
+    do: (metadata || %{})["thought_signature"]
+
+  defp gemini_signature(%Part.Thinking{signature: signature}), do: signature
+
+  defp gemini_signature(%Part.ToolCall{metadata: metadata}),
+    do: (metadata || %{})["thought_signature"]
+
+  defp gemini_signature(_part), do: nil
+
+  defp gemini_items!(model, parts) do
+    items =
+      parts
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {part, index} ->
+        case gemini_signature(part) do
+          nil ->
+            []
+
+          signature when is_binary(signature) and signature != "" ->
+            [
+              %{
+                "kind" => "gemini_signature",
+                "part_index" => index,
+                "thought_signature" => signature
+              }
+            ]
+
+          _ ->
+            fail!({:unsupported, :response_part})
+        end
+      end)
+
+    first_call_signed!(
+      model,
+      parts,
+      Map.new(items, &{&1["part_index"], &1["thought_signature"]}),
+      {:unsupported, :response_part}
+    )
+
+    items
+  end
+
+  # Each item names a distinct part, and every part's own signature matches.
+  defp gemini_signatures!(items, parts) do
+    count = length(parts)
+
+    signatures =
+      Enum.reduce(items, %{}, fn
+        %{"kind" => "gemini_signature", "part_index" => index, "thought_signature" => signature},
+        acc
+        when index < count and not is_map_key(acc, index) ->
+          Map.put(acc, index, signature)
+
+        _, _ ->
+          fail!(:invalid_history)
+      end)
+
+    for {part, index} <- Enum.with_index(parts),
+        gemini_signature(part) != signatures[index],
+        do: fail!(:invalid_history)
+
+    signatures
+  end
+
+  # Gemini signs the first function call of a reasoning turn; without it stock
+  # would send its validator-skipping dummy.
+  defp first_call_signed!(%{reasoning_mode: :enabled}, parts, signatures, reason) do
+    case Enum.find_index(parts, &match?(%Part.ToolCall{}, &1)) do
+      nil -> :ok
+      index -> unless is_binary(signatures[index]), do: fail!(reason)
+    end
+  end
+
+  defp first_call_signed!(_model, _parts, _signatures, _reason), do: :ok
 
   defp reasoning_detail(%{"kind" => "anthropic_thinking"} = item, index) do
     %ReasoningDetails{
@@ -1819,6 +2012,11 @@ defmodule ExAgent.Models.ReqLLM do
     unless Enum.all?(ids, &(is_binary(&1) and &1 != "")) and length(ids) == length(Enum.uniq(ids)),
       do: fail!(:invalid_tool_call_ids)
 
+    items =
+      if model.profile == :gemini_v1,
+        do: gemini_items!(model, parts ++ calls),
+        else: items
+
     continuation = %{
       "version" => 5,
       "profile" => to_string(model.profile),
@@ -1829,7 +2027,7 @@ defmodule ExAgent.Models.ReqLLM do
       "reasoning_effort" => model.reasoning_effort,
       "routing" => routing_identity(model),
       "arguments_codec" => if(tools?, do: Envelope.codec()),
-      "message_metadata" => Continuation.metadata!(message.metadata),
+      "message_metadata" => Continuation.metadata!(message_metadata(model, message)),
       "reasoning_details" => reasoning_details!(model, message),
       "reasoning" => items
     }
@@ -1884,16 +2082,25 @@ defmodule ExAgent.Models.ReqLLM do
 
     billed = ~w(input output) ++ cache ++ reasoning
 
-    if provider_cost?(public) or
-         Enum.all?(billed, &(accounting["availability"][&1] == "available")),
-       do: usage,
-       else:
-         ExAgent.Message.Usage.with_cost(
-           usage,
-           ExAgent.Message.Usage.estimated_cost(usage),
-           "req_llm",
-           false
-         )
+    available = Enum.filter(billed, &(accounting["availability"][&1] == "available"))
+
+    cond do
+      provider_cost?(public) or available == billed ->
+        usage
+
+      # Stock prices unreported counters as zero; with none reported there is
+      # no subtotal to keep.
+      available == [] ->
+        ExAgent.Message.Usage.with_cost(usage, nil, "req_llm")
+
+      true ->
+        ExAgent.Message.Usage.with_cost(
+          usage,
+          ExAgent.Message.Usage.estimated_cost(usage),
+          "req_llm",
+          false
+        )
+    end
   end
 
   defp reported_usage(public, model, resolved) when is_map(public) do
@@ -2071,6 +2278,60 @@ defmodule ExAgent.Models.ReqLLM do
       end)
 
     {Enum.reverse(parts), thinking ++ Enum.reverse(blocks)}
+  end
+
+  # Thought signatures arrive as stock reasoning details: one per thought part,
+  # or one per streamed fragment when stock merges the thought text into a
+  # single part. A signature that cannot be placed rejects.
+  defp content!(%{profile: :gemini_v1}, message, _output_mode) do
+    details =
+      (message.reasoning_details || [])
+      |> Enum.sort_by(& &1.index)
+      |> Enum.map(fn
+        %ReasoningDetails{provider: :google} = detail -> detail
+        _ -> fail!({:unsupported, :response_part})
+      end)
+
+    thinking = Enum.count(message.content, &match?(%Content{type: :thinking}, &1))
+
+    signatures =
+      cond do
+        length(details) == thinking ->
+          Enum.map(details, & &1.signature)
+
+        thinking == 1 ->
+          case for(%{signature: signature} <- details, is_binary(signature), do: signature) do
+            [] -> [nil]
+            [signature] -> [signature]
+            _ -> fail!({:unsupported, :response_part})
+          end
+
+        Enum.all?(details, &is_nil(&1.signature)) ->
+          List.duplicate(nil, thinking)
+
+        true ->
+          fail!({:unsupported, :response_part})
+      end
+
+    {parts, []} =
+      Enum.map_reduce(message.content, signatures, fn
+        %Content{type: :text} = part, rest ->
+          {text_part(part), rest}
+
+        %Content{type: :thinking} = part, [signature | rest] ->
+          {%{thinking_part(part) | signature: signature}, rest}
+
+        %Content{type: :provider_block}, _ ->
+          fail!({:unsupported, :provider_owned_tool})
+
+        _, _ ->
+          fail!({:unsupported, :response_part})
+      end)
+
+    # Gemini emits a turn's thoughts before its answer, and stock replays them
+    # first; its stream accumulator appends merged thinking after the text.
+    {thoughts, rest} = Enum.split_with(parts, &match?(%Part.Thinking{}, &1))
+    {thoughts ++ rest, []}
   end
 
   defp content!(%{profile: :openai_responses_v1}, message, output_mode) do

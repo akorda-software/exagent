@@ -136,6 +136,21 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   castellano. Evidencia en `.exagent-local/checks/prompt-cache-live/`;
   `bin/check --partitions 9` pasa con 2.464 pruebas y 61 exclusiones
   (`.exagent-local/checks/20261124T213748Z-734091/`).
+- **Gemini `:gemini_v1` (K7.5, 2026-11-24, offline hecho):** Google resuelve a
+  un perfil con tools, stream y ambos modos sobre la Gemini API stock. Cierra
+  seis huecos de stock medidos con sondas: tool_choice con nombre mandado como
+  `AUTO`, penalties descartadas, terminal sin `finishReason` leído como stop,
+  firma perdida sustituida por el placeholder, firmas de texto y thought
+  perdidas en el reenvío nativo y copia cruda `google_tool_history` en la
+  continuación. `req_llm_gemini_test.exs` (28 pruebas: R1.2 en `:buffered`,
+  `:stream` y `:fragmented`, firmas byte a byte y manipuladas, primera llamada
+  sin firmar sin efectos, usage, `ANY` con nombre, `thinkingLevel`, binding y
+  migración desde `:text_v1`). Sale también un arreglo común de contabilidad: sin
+  dimensión facturable disponible el coste es `unavailable`, no `partial` con
+  subtotal 0. Los arneses live (`real_providers_test.exs` y
+  `live_qualification`) ya aceptan `google`. `bin/check --partitions 9` pasa
+  con 2.492 pruebas y 73 exclusiones
+  (`.exagent-local/checks/20261124T220031Z-863383/`).
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -162,7 +177,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11: pendientes en 3.0) |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6; K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic (K7.5 Gemini: pendiente en 3.0) |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.6 (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
@@ -724,7 +739,7 @@ enlaces y aislamiento del paquete. La comparación con un snapshot corregido
 dio igualdad de miembros, contenido y modos, con orden distinto en el tar y
 la lista de ficheros de los metadatos de Hex en tmpfs.
 
-### K7. Modelos multiproveedor — hecho, K7.1–K7.4 y K7.6 (2026-11-24)
+### K7. Modelos multiproveedor — hecho, K7.1–K7.6 (2026-11-24)
 
 Propuesta: [specs/K7-models.md](specs/K7-models.md), con las decisiones del
 coordinador (credenciales del entorno solo en la forma de una línea, reasoning
@@ -760,7 +775,9 @@ cambios).
   pasaron. `package-match` difirió por el orden de entradas del TAR en tmpfs.
 
 **Pendiente:**
-- K7.5 Gemini (`:gemini_v1` y su `kind` reservados): 3.1.
+- K7.5 Gemini: hecho offline (design §12, «Perfil `:gemini_v1` en 3.0»); falta la
+  cualificación real con `GOOGLE_API_KEY` (`--providers google` y
+  `--model google:gemini-3.5-flash-lite`).
 - K7.6b funciones de salida: 3.x.
 - K7.7 cualificación real por perfil: `:openai_responses_v1` y
   `:anthropic_messages_v1` cualificados contra sus APIs, con reenvío de

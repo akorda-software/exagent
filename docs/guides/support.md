@@ -9,10 +9,10 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 
 | Capability | Configuration | Boundary |
 |---|---|---|
-| Tools and streaming in one line | `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)` | The profile (`:anthropic_messages_v1`, `:openai_responses_v1`, `:chat_tools_v1`, `:openrouter_chat_tools_v1`) comes from the provider and the catalogue's wire, never the name. The key is read from the provider's environment variable on each request. |
-| Explicit credentials or endpoint | `Models.ReqLLM.new/1` or `Model.resolve/2` with `api_key:` | Never reads the environment. Other providers, Google included, are buffered text (`:text_v1`) in 3.0. |
+| Tools and streaming in one line | `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)` | The profile (`:anthropic_messages_v1`, `:openai_responses_v1`, `:chat_tools_v1`, `:openrouter_chat_tools_v1`, `:gemini_v1`) comes from the provider and the catalogue's wire, never the name. The key is read from the provider's environment variable on each request. |
+| Explicit credentials or endpoint | `Models.ReqLLM.new/1` or `Model.resolve/2` with `api_key:` | Never reads the environment. Other providers are buffered text (`:text_v1`) in 3.0. |
 | OpenRouter tool routing | `provider: :openrouter`, bounded `openrouter_provider:` | Provider routing, reasoning mode and effort are bound to the conversation. |
-| Reasoning with tools | `reasoning_mode: :enabled` on Anthropic, OpenAI Responses or OpenRouter | Signed or encrypted reasoning is replayed unchanged; with thinking, tool choice is `auto`. `:disabled` does not promise zero thinking. |
+| Reasoning with tools | `reasoning_mode: :enabled` on Anthropic, OpenAI Responses, OpenRouter or Gemini | Signed or encrypted reasoning is replayed unchanged; with Anthropic or OpenRouter thinking, tool choice is `auto`. `:disabled` does not promise zero thinking. |
 | Tool timeouts and exclusive tools | `ExAgent.Tool` fields `timeout` and `concurrency` | Exclusive calls run alone; results keep call order. |
 | Tool output limits and repeated calls | `Tool.OutputLimit`, `Tool.RepeatGuard` capabilities | Results over `:max_payload_bytes` (1 MiB by default) still fail; repeated-call notes never block. |
 | Background tools and sub-agents | `ExAgent.Jobs` with `background/2`, `agent_tool/1`, `tools/2` | Volatile; jobs run outside the starting run's deadline, limits and cancellation. |
@@ -22,7 +22,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Measuring agent quality | `ExAgent.Eval` with `Eval.Report.compare/2` | Real model calls; a reviewer model can be wrong and its usage is not in the report. |
 | Long-term memory | `ExAgent.Memory.tool/2`, `preload/3`; ETS or Postgres backends | Small text files per host-chosen scope; no semantic search; edits are not undone when a run fails. |
 | Reusable compaction summaries | `Compaction.Summary` with `memo: Compaction.Memo` | In-memory and bounded; a lost memo costs one extra summary. |
-| Native JSON Schema output | `output_mode: :native` on an OpenAI Chat or Responses model | Non-strict remote schema; local Ecto validation remains authoritative. Anthropic and OpenRouter raise at construction: use `:tool`. |
+| Native JSON Schema output | `output_mode: :native` on an OpenAI Chat or Responses model | Non-strict remote schema; local Ecto validation remains authoritative. Anthropic, OpenRouter and Gemini raise at construction: use `:tool`. |
 | Images and documents | `ExAgent.run(agent, [%{type: "text", ...}, %{type: "image", ...}])` | Each modality must be declared by the model; PDFs need a document-capable transport: OpenRouter, Anthropic, Google or OpenAI Responses. |
 | Prompt caching | `Models.ReqLLM.new(prompt_cache: ...)` | OpenRouter `cache_control` breakpoints, ReqLLM's Anthropic breakpoints or an OpenAI cache key; other providers reject it. |
 | Retries and fallback models | `Models.Fallback.new(models: [...])` | Retries only failures without output; switching models needs `foreign_history: :portable`. |

@@ -20,6 +20,7 @@ REPO = ROOT.parents[2]
 KEYS = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
+    "google": "GOOGLE_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
 }
 ALLOWED = [

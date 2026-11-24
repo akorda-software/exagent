@@ -1,0 +1,682 @@
+defmodule ExAgent.ReqLLMGeminiTest do
+  # K7.5 (Gemini) on stock ReqLLM, offline. Every wire body follows Google's
+  # published generateContent and streamGenerateContent (`alt=sse`) formats as
+  # stock 1.31 decodes them; a loopback HTTP fixture serves them buffered,
+  # streamed one chunk per frame, or fragmented into one-codepoint text deltas
+  # split across HTTP chunks.
+  use ExUnit.Case, async: false
+  # Stock's stream server crashes (logged) on a non-object `args`; the run still fails closed.
+  @moduletag :capture_log
+  alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, RequestError, Tool}
+  alias ExAgent.Message.Part
+  alias ExAgent.Models.ReqLLM, as: Adapter
+  alias ExAgent.Test.MCPHTTPServer
+
+  @modes [:buffered, :stream, :fragmented]
+  @model_id "gemini-3.5-flash-lite"
+  @empty %{"type" => "object", "properties" => %{}, "additionalProperties" => false}
+  @object %{
+    "type" => "object",
+    "properties" => %{"value" => %{"type" => "integer"}},
+    "required" => ["value"],
+    "additionalProperties" => false
+  }
+  # Gemini sends `args` as a JSON value, so a truncated object cannot reach the
+  # wire; every other R1.2 envelope can.
+  @invalid [
+    "[]",
+    "[{}]",
+    "null",
+    "\"text\"",
+    "1",
+    "true",
+    "{}",
+    "{\"arguments\":[]}",
+    "{\"other\":{}}",
+    "{\"arguments\":{},\"extra\":1}",
+    "{\"arguments\":null}"
+  ]
+  @signature "CiIBVKhc7vX+/thought==é"
+  @dummy Base.encode64("skip_thought_signature_validator")
+
+  defmodule Answer do
+    use Ecto.Schema
+    import Ecto.Changeset
+    @primary_key false
+    embedded_schema do
+      field(:value, :integer)
+    end
+
+    def changeset(data, attrs), do: data |> cast(attrs, [:value]) |> validate_required([:value])
+  end
+
+  # --- fixtures ---------------------------------------------------------------
+
+  defp model(url, opts \\ []) do
+    Adapter.new(
+      [
+        model: "google:" <> @model_id,
+        base_url: url <> "/v1beta",
+        api_key: "synthetic",
+        total_timeout: 8000,
+        http_options: [receive_timeout: 5000]
+      ]
+      |> Keyword.merge(opts)
+    )
+  end
+
+  defp tool(schema \\ @object, name \\ "effect") do
+    owner = self()
+
+    Tool.new(
+      name: name,
+      description: "Synthetic effect",
+      parameters_json_schema: schema,
+      call: fn ctx, args ->
+        send(owner, {:effect, ctx.tool_call_id, args})
+        %{"done" => true}
+      end
+    )
+  end
+
+  # A Gemini candidate: thought parts (`{text, signature | nil}`), text with an
+  # optional signature, function calls and `finish` (a finishReason or nil).
+  defp turn(fields) do
+    Map.merge(
+      %{thinking: [], text: nil, text_signature: nil, calls: [], finish: "STOP"},
+      Map.new(fields)
+    )
+  end
+
+  defp call(arguments, fields \\ []),
+    do:
+      Map.merge(%{id: nil, name: "effect", arguments: arguments, signature: nil}, Map.new(fields))
+
+  defp final(text \\ "done"), do: turn(text: text)
+
+  defp serve(mode, turns) do
+    owner = self()
+    queue = start_supervised!({Agent, fn -> turns end}, id: make_ref())
+
+    handler = fn request ->
+      send(owner, {:wire, request.path, request.json, request.headers})
+      turn = Agent.get_and_update(queue, fn [next | rest] -> {next, rest} end)
+      render(mode, turn)
+    end
+
+    server = start_supervised!({MCPHTTPServer, owner: owner, handler: handler}, id: make_ref())
+    String.replace_suffix(MCPHTTPServer.url(server), "/mcp", "")
+  end
+
+  defp run(agent, mode, opts \\ []),
+    do: ExAgent.run(agent, "go", Keyword.put(opts, :stream_text, mode != :buffered))
+
+  defp render(:buffered, turn),
+    do: {200, [{"content-type", "application/json"}], Jason.encode!(body(turn, parts(turn)))}
+
+  defp render(mode, turn) do
+    pieces = if mode == :fragmented, do: &String.codepoints/1, else: &List.wrap/1
+    events = Enum.map(chunks(turn, pieces), &"data: #{Jason.encode!(&1)}\r\n\r\n")
+
+    if mode == :stream do
+      {200, [{"content-type", "text/event-stream"}], Enum.join(events)}
+    else
+      # Each SSE frame also arrives split across two HTTP chunks.
+      {:stream, Enum.flat_map(events, &halves/1), :done}
+    end
+  end
+
+  defp halves(bytes) do
+    half = div(byte_size(bytes), 2)
+    [binary_part(bytes, 0, half), binary_part(bytes, half, byte_size(bytes) - half)]
+  end
+
+  defp signed(part, nil), do: part
+  defp signed(part, signature), do: Map.put(part, "thoughtSignature", signature)
+
+  defp function_call(call) do
+    args =
+      case Jason.decode(call.arguments) do
+        {:ok, value} -> value
+      end
+
+    function = if call.id, do: %{"id" => call.id}, else: %{}
+
+    signed(
+      %{"functionCall" => Map.merge(function, %{"name" => call.name, "args" => args})},
+      call.signature
+    )
+  end
+
+  # https://ai.google.dev/api/generate-content#v1beta.GenerateContentResponse
+  defp parts(turn) do
+    Enum.map(turn.thinking, fn {text, signature} ->
+      signed(%{"text" => text, "thought" => true}, signature)
+    end) ++
+      if(turn.text, do: [signed(%{"text" => turn.text}, turn.text_signature)], else: []) ++
+      Enum.map(turn.calls, &function_call/1)
+  end
+
+  defp body(turn, parts, finish? \\ true) do
+    candidate = %{"content" => %{"role" => "model", "parts" => parts}, "index" => 0}
+
+    candidate =
+      if finish? and turn.finish,
+        do: Map.put(candidate, "finishReason", turn.finish),
+        else: candidate
+
+    base = %{"candidates" => [candidate], "modelVersion" => @model_id, "responseId" => "fixture"}
+
+    case Map.get(turn, :usage, %{
+           "promptTokenCount" => 11,
+           "candidatesTokenCount" => 7,
+           "totalTokenCount" => 18
+         }) do
+      :none -> base
+      usage when finish? -> Map.put(base, "usageMetadata", usage)
+      _ -> base
+    end
+  end
+
+  # One chunk per part (text and thoughts split into pieces, the signature on
+  # the last piece) and a final chunk with the finish reason and usage.
+  defp chunks(turn, pieces) do
+    thought =
+      Enum.flat_map(turn.thinking, fn {text, signature} ->
+        texted(text, pieces, fn piece -> %{"text" => piece, "thought" => true} end, signature)
+      end)
+
+    text =
+      if turn.text,
+        do: texted(turn.text, pieces, &%{"text" => &1}, turn.text_signature),
+        else: []
+
+    calls = Enum.map(turn.calls, &[function_call(&1)])
+    body = Enum.map(thought ++ text ++ calls, &body(turn, &1, false))
+    body ++ [body(turn, [], true)]
+  end
+
+  defp texted(text, pieces, part, signature) do
+    split = pieces.(text)
+    last = length(split) - 1
+
+    split
+    |> Enum.with_index()
+    |> Enum.map(fn {piece, index} ->
+      [if(index == last, do: signed(part.(piece), signature), else: part.(piece))]
+    end)
+  end
+
+  defp requests do
+    receive do
+      {:wire, path, json, headers} -> [{path, json, headers} | requests()]
+    after
+      0 -> []
+    end
+  end
+
+  defp prompt, do: Message.new_request([%Part.User{content: "go"}])
+
+  defp model_parts(body, role \\ "model"),
+    do: for(%{"role" => ^role, "parts" => parts} <- body["contents"], part <- parts, do: part)
+
+  defp params(tools \\ [tool()]), do: %ModelRequestParameters{function_tools: tools}
+
+  defp observe_requests do
+    owner = self()
+    handler = "gemini-usage-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach_many(
+      handler,
+      [[:exagent, :model, :request, :stop], [:exagent, :model, :request, :exception]],
+      fn [_, _, _, kind], measurements, metadata, _ ->
+        send(owner, {:request, kind, Map.delete(measurements, :duration), metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp accounting(result), do: List.last(result.messages).usage.accounting
+
+  # --- R1.2 (K7.5a) -------------------------------------------------------------
+
+  for mode <- @modes do
+    @mode mode
+
+    test "gemini #{mode}: invalid or non-object envelopes never execute a tool" do
+      url = serve(@mode, Enum.map(@invalid, &turn(calls: [call(&1, signature: "s")])))
+      agent = ExAgent.new(model: model(url), tools: [tool(@empty)])
+
+      for arguments <- @invalid do
+        assert {:error, %ExAgent.RunError{}} = run(agent, @mode),
+               "#{inspect(arguments)} was accepted"
+
+        refute_receive {:effect, _, _}, 0
+      end
+
+      assert length(requests()) == length(@invalid)
+    end
+
+    test "gemini #{mode}: empty and non-empty envelopes execute exactly once" do
+      for {schema, args} <- [{@empty, %{}}, {@object, %{"value" => 7}}] do
+        wire = Jason.encode!(%{"arguments" => args})
+        url = serve(@mode, [turn(calls: [call(wire, signature: "s")]), final()])
+        agent = ExAgent.new(model: model(url), tools: [tool(schema)])
+
+        assert {:ok, %{output: "done", tool_calls: 1}} = run(agent, @mode)
+        assert_receive {:effect, _, ^args}
+        refute_receive {:effect, _, _}, 0
+        assert [{_, first, _}, {_, _second, _}] = requests()
+        assert [%{"functionDeclarations" => [definition]}] = first["tools"]
+        parameters = definition["parametersJsonSchema"]
+        assert parameters["required"] == ["arguments"]
+        # Stock removes `additionalProperties`: the local envelope check is the guard.
+        refute inspect(parameters) =~ "additionalProperties"
+
+        assert parameters["properties"]["arguments"] ==
+                 Map.delete(schema, "additionalProperties")
+      end
+    end
+
+    test "gemini #{mode}: complete arguments cannot authorize an incomplete terminal" do
+      finishes = ["MAX_TOKENS", "SAFETY", "MALFORMED_FUNCTION_CALL", "OTHER", nil]
+      calls = [call(~s({"arguments":{}}), signature: "s")]
+      url = serve(@mode, Enum.map(finishes, &turn(calls: calls, finish: &1)))
+      agent = ExAgent.new(model: model(url), tools: [tool(@empty)])
+
+      for finish <- finishes do
+        assert {:error, %ExAgent.RunError{}} = run(agent, @mode),
+               "terminal #{inspect(finish)} was accepted"
+
+        refute_receive {:effect, _, _}, 0
+      end
+    end
+  end
+
+  test "gemini: a blocked prompt without candidates is not an empty answer" do
+    owner = self()
+
+    handler = fn request ->
+      send(owner, {:wire, request.path, request.json, request.headers})
+      body = %{"promptFeedback" => %{"blockReason" => "SAFETY"}, "modelVersion" => @model_id}
+      {200, [{"content-type", "application/json"}], Jason.encode!(body)}
+    end
+
+    server = start_supervised!({MCPHTTPServer, owner: owner, handler: handler})
+    url = String.replace_suffix(MCPHTTPServer.url(server), "/mcp", "")
+
+    assert {:error, %ExAgent.RunError{reason: {:incomplete_response, :incomplete}}} =
+             run(ExAgent.new(model: model(url)), :buffered)
+  end
+
+  # --- K7.5b: thought signatures ------------------------------------------------
+
+  for mode <- @modes do
+    @mode mode
+
+    test "gemini #{mode}: turn two returns every signature on its own part" do
+      args = %{"value" => 7}
+
+      first =
+        turn(
+          thinking: [{"Plan the call.", @signature}],
+          text: "Calling.",
+          text_signature: "text-signature",
+          calls: [
+            call(Jason.encode!(%{"arguments" => args}), signature: "call-signature", id: "fc_1"),
+            call(~s({"arguments":{"value":8}}))
+          ]
+        )
+
+      url = serve(@mode, [first, final()])
+      model = model(url)
+      assert model.reasoning_mode == :enabled
+
+      assert {:ok, %{output: "done"} = result} =
+               run(ExAgent.new(model: model, tools: [tool()]), @mode)
+
+      assert_receive {:effect, "fc_1", ^args}
+      assert_receive {:effect, _, %{"value" => 8}}
+      assert [{path, _one, headers}, {_, two, _}] = requests()
+      assert path =~ "/v1beta/models/#{@model_id}:"
+      assert headers["x-goog-api-key"] == "synthetic"
+
+      [thought | rest] = model_parts(two)
+
+      assert thought == %{
+               "text" => "Plan the call.",
+               "thought" => true,
+               "thoughtSignature" => @signature
+             }
+
+      {texts, calls} = Enum.split_with(rest, &Map.has_key?(&1, "text"))
+
+      # Stock keeps a streamed signature on the fragment that carried it.
+      assert Enum.map_join(texts, & &1["text"]) == "Calling."
+      assert List.last(texts)["thoughtSignature"] == "text-signature"
+      assert Enum.all?(Enum.drop(texts, -1), &(not Map.has_key?(&1, "thoughtSignature")))
+
+      assert [
+               %{"functionCall" => %{"name" => "effect", "args" => %{"arguments" => ^args}}} =
+                 signed,
+               unsigned
+             ] = calls
+
+      assert signed["thoughtSignature"] == "call-signature"
+      # Gemini signs only the first parallel call; stock fills the others with
+      # its documented validator-skipping value.
+      assert unsigned["thoughtSignature"] == @dummy
+
+      assert [_, response | _] = result.messages
+      assert response.continuation["profile"] == "gemini_v1"
+      refute Map.has_key?(response.continuation["message_metadata"], "google_tool_history")
+      indexed = Enum.with_index(response.parts)
+
+      expected =
+        for {part, index} <- indexed,
+            signature = signature(part),
+            is_binary(signature),
+            do: %{
+              "kind" => "gemini_signature",
+              "part_index" => index,
+              "thought_signature" => signature
+            }
+
+      assert response.continuation["reasoning"] == expected
+
+      assert Enum.map(expected, & &1["thought_signature"]) ==
+               [@signature, "text-signature", "call-signature"]
+
+      assert {:ok, restored} = result.messages |> Message.to_json() |> Message.from_json()
+      assert :ok = Model.validate_resume(model, restored, nil, params())
+    end
+  end
+
+  defp signature(%Part.Thinking{signature: signature}), do: signature
+  defp signature(%{metadata: metadata}), do: (metadata || %{})["thought_signature"]
+
+  test "gemini: a signature the continuation does not hold fails closed before IO" do
+    first =
+      turn(
+        text: "Calling.",
+        text_signature: "text-signature",
+        calls: [call(~s({"arguments":{"value":7}}), signature: "call-signature")]
+      )
+
+    url = serve(:buffered, [first, final()])
+    model = model(url)
+    assert {:ok, result} = run(ExAgent.new(model: model, tools: [tool()]), :buffered)
+    _ = requests()
+    [request, response | tail] = result.messages
+    items = response.continuation["reasoning"]
+    call_index = Enum.find_index(response.parts, &match?(%Part.ToolCall{}, &1))
+
+    tampered = [
+      # The first call's signature lost from the continuation.
+      put_in(
+        response.continuation["reasoning"],
+        Enum.reject(items, &(&1["part_index"] == call_index))
+      ),
+      # A part whose own signature differs from the continuation.
+      %{
+        response
+        | parts:
+            List.update_at(response.parts, call_index, fn call ->
+              put_in(call.metadata["thought_signature"], "forged")
+            end)
+      },
+      # An item naming a part that does not exist, or the same part twice.
+      put_in(response.continuation["reasoning"], items ++ [%{hd(items) | "part_index" => 99}]),
+      put_in(response.continuation["reasoning"], items ++ [hd(items)])
+    ]
+
+    for response <- tampered do
+      assert {:error, %RequestError{reason: :invalid_history}} =
+               Model.validate_resume(model, [request, response | tail], nil, params())
+    end
+
+    assert requests() == []
+  end
+
+  test "gemini: a reasoning turn whose first call is unsigned never executes" do
+    url = serve(:buffered, [turn(calls: [call(~s({"arguments":{}}))])])
+    agent = ExAgent.new(model: model(url), tools: [tool(@empty)])
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason:
+                {:model_request_failed, %RequestError{reason: {:unsupported, :response_part}}}
+            }} = run(agent, :buffered)
+
+    refute_receive {:effect, _, _}, 0
+    assert [_] = requests()
+
+    # A model without reasoning has nothing to sign.
+    url = serve(:buffered, [turn(calls: [call(~s({"arguments":{}}))]), final()])
+    plain = model(url, model: "google:gemini-2.5-flash-lite")
+    assert plain.reasoning_mode == :disabled
+
+    assert {:ok, %{output: "done"}} =
+             run(ExAgent.new(model: plain, tools: [tool(@empty)]), :buffered)
+
+    assert [{_, one, _}, {_, two, _}] = requests()
+    refute Map.has_key?(one["generationConfig"], "thinkingConfig")
+    assert [%{"functionCall" => _} = replayed] = model_parts(two)
+    assert replayed["thoughtSignature"] == @dummy
+  end
+
+  test "gemini: foreign tool history carries stock's dummy only when portable" do
+    test_model = %ExAgent.Models.Test{
+      script: [
+        {:tool_calls,
+         [%Part.ToolCall{tool_name: "effect", tool_call_id: "t1", args: %{"value" => 1}}]},
+        "first"
+      ]
+    }
+
+    assert {:ok, first} = ExAgent.run(ExAgent.new(model: test_model, tools: [tool()]), "go")
+    assert_receive {:effect, "t1", _}
+    url = serve(:buffered, [final()])
+
+    assert {:error, %RequestError{reason: {:continuation_mismatch, :target}}} =
+             Model.validate_resume(model(url), first.messages, nil, params())
+
+    portable = model(url, foreign_history: :portable)
+
+    assert {:ok, %{output: "done"}} =
+             run(ExAgent.new(model: portable, tools: [tool()]), :buffered,
+               message_history: first.messages
+             )
+
+    assert [{_, body, _}] = requests()
+
+    assert [%{"functionCall" => %{"args" => %{"arguments" => %{"value" => 1}}}} = call | _] =
+             Enum.filter(model_parts(body), &Map.has_key?(&1, "functionCall"))
+
+    assert call["thoughtSignature"] == @dummy
+  end
+
+  # --- K7.5c: usage ---------------------------------------------------------------
+
+  for mode <- @modes do
+    @mode mode
+
+    test "gemini #{mode}: zero usage alongside output is unknown, never zero" do
+      observe_requests()
+
+      zero = %{"promptTokenCount" => 0, "candidatesTokenCount" => 0, "totalTokenCount" => 0}
+      url = serve(@mode, [turn(text: "done", usage: zero), turn(text: "done", usage: :none)])
+
+      for _ <- 1..2 do
+        assert {:ok, result} = run(ExAgent.new(model: model(url)), @mode)
+        assert_receive {:request, :stop, measurements, _}
+        assert measurements == %{}
+        accounting = accounting(result)
+        assert accounting["availability"]["input"] == "unavailable"
+        assert accounting["availability"]["output"] == "unavailable"
+        assert accounting["cost"]["availability"] == "unavailable"
+      end
+    end
+
+    test "gemini #{mode}: reported cache and thought counts are available; output includes them" do
+      observe_requests()
+
+      usage = %{
+        "promptTokenCount" => 11,
+        "candidatesTokenCount" => 7,
+        "thoughtsTokenCount" => 3,
+        "cachedContentTokenCount" => 4,
+        "totalTokenCount" => 21
+      }
+
+      url = serve(@mode, [turn(text: "done", usage: usage)])
+      assert {:ok, result} = run(ExAgent.new(model: model(url)), @mode)
+      assert_receive {:request, :stop, measurements, _}
+
+      assert measurements == %{
+               input_tokens: 11,
+               output_tokens: 10,
+               cache_read_tokens: 4,
+               reasoning_tokens: 3
+             }
+
+      accounting = accounting(result)
+      assert accounting["input_semantics"] == "inclusive"
+      assert accounting["reasoning_semantics"] == "included_in_output"
+      assert accounting["availability"]["cache_write"] == "unavailable"
+    end
+  end
+
+  # --- request shape --------------------------------------------------------------
+
+  test "gemini: a forced output tool is ANY with its name, never silently AUTO" do
+    output =
+      turn(calls: [call(~s({"arguments":{"value":3}}), name: "final_result", signature: "s")])
+
+    url = serve(:buffered, [output, output])
+    agent = ExAgent.new(model: model(url), output: Answer, tools: [tool()])
+
+    # A step that may still call function tools only requires some call.
+    assert {:ok, %{output: %Answer{value: 3}}} = run(agent, :buffered)
+    assert [{_, payload, _}] = requests()
+    assert payload["toolConfig"] == %{"functionCallingConfig" => %{"mode" => "ANY"}}
+
+    # The final step names the output tool; stock reads only the function form.
+    final = %{agent | max_steps: 1, on_max_steps: :final}
+    assert {:ok, %{output: %Answer{value: 3}}} = run(final, :buffered)
+    assert [{_, payload, _}] = requests()
+
+    assert payload["toolConfig"] == %{
+             "functionCallingConfig" => %{
+               "mode" => "ANY",
+               "allowedFunctionNames" => ["final_result"]
+             }
+           }
+
+    assert ["effect", "final_result"] ==
+             payload["tools"]
+             |> hd()
+             |> Map.fetch!("functionDeclarations")
+             |> Enum.map(& &1["name"])
+             |> Enum.sort()
+  end
+
+  test "gemini: stock-dropped penalties and native output reject before IO" do
+    url = serve(:buffered, [])
+
+    for {key, settings} <- [
+          presence_penalty: %ModelSettings{presence_penalty: 0.5},
+          frequency_penalty: %ModelSettings{frequency_penalty: 0.5}
+        ] do
+      assert {:error, %RequestError{reason: {:unsupported_options, ^key}}} =
+               Model.request(model(url), [prompt()], settings, params())
+    end
+
+    assert_raise ArgumentError, ~r/does not support output_mode :native/, fn ->
+      ExAgent.new(model: model(url), output: Answer, output_mode: :native)
+    end
+
+    assert requests() == []
+  end
+
+  test "gemini: reasoning effort becomes a thinking level; the mode cannot be turned off" do
+    url = serve(:stream, [final()])
+    model = model(url, reasoning_effort: "low")
+    assert {:ok, _} = run(ExAgent.new(model: model), :stream)
+    assert [{_, payload, _}] = requests()
+
+    assert payload["generationConfig"]["thinkingConfig"] == %{
+             "thinkingLevel" => "low",
+             "includeThoughts" => true
+           }
+
+    assert_raise ArgumentError, ~r/cannot turn reasoning off/, fn ->
+      model(url, reasoning_mode: :disabled)
+    end
+  end
+
+  test "gemini: thought deltas are provisional events of the stream" do
+    url = serve(:fragmented, [turn(thinking: [{"Weighing it.", nil}], text: "done")])
+
+    events =
+      model(url)
+      |> Model.request_stream([prompt()], %ModelSettings{}, %ModelRequestParameters{})
+      |> Enum.to_list()
+
+    assert Enum.join(for {:thinking_delta, text} <- events, do: text) == "Weighing it."
+    assert {:response, response, _} = List.last(events)
+
+    assert [%Part.Thinking{content: "Weighing it.", signature: nil}, %Part.Text{content: "done"}] =
+             response.parts
+
+    assert response.continuation["reasoning"] == []
+  end
+
+  test "gemini: a :text_v1 Google conversation continues on :text_v1 or as portable" do
+    url = serve(:buffered, [turn(text: "first"), final(), final()])
+    text = model(url, profile: :text_v1)
+    assert {:ok, %{output: "first"} = first} = run(ExAgent.new(model: text), :buffered)
+
+    assert {:error, %RequestError{reason: {:continuation_mismatch, :target}}} =
+             Model.validate_resume(model(url), first.messages, nil, params([]))
+
+    assert :ok = Model.validate_resume(text, first.messages, nil, params([]))
+
+    assert {:ok, %{output: "done"}} =
+             run(ExAgent.new(model: text), :buffered, message_history: first.messages)
+
+    portable = model(url, foreign_history: :portable)
+
+    assert {:ok, %{output: "done"}} =
+             run(ExAgent.new(model: portable), :buffered, message_history: first.messages)
+
+    assert [_, {_, two, _}, {_, three, _}] = requests()
+    assert [%{"text" => "first"}] = model_parts(two)
+    assert [%{"text" => "first"}] = model_parts(three)
+  end
+
+  test "gemini: the binding names the profile; :text_v1 keeps 2.x text histories" do
+    url = serve(:buffered, [])
+    model = model(url)
+    assert model.profile == :gemini_v1
+    assert Model.profile(model).supports_tools
+
+    assert {:ok,
+            %{
+              "version" => 2,
+              "provider" => "google",
+              "model" => @model_id,
+              "profile" => "gemini_v1",
+              "reasoning_mode" => "enabled",
+              "endpoint" => endpoint
+            }} = Model.continuation_binding(model)
+
+    assert endpoint == url <> "/v1beta"
+
+    text = model(url, profile: :text_v1)
+    assert text.profile == :text_v1
+    assert {:ok, nil} = Model.continuation_binding(text)
+  end
+end

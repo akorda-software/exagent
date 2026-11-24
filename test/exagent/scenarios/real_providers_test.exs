@@ -4,13 +4,14 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
 
   Each provider runs only when it is selected *and* its key is in the environment;
   otherwise its tests skip with the reason. `EXAGENT_LIVE_PROVIDERS` is a comma list
-  and defaults to `openai,anthropic`; OpenRouter costs extra and runs only when it is
+  and defaults to `openai,anthropic`; Google and OpenRouter run only when they are
   listed explicitly.
 
   | Provider | Model | Profile | Key |
   |---|---|---|---|
   | `openai` | `openai:gpt-6-luna` (reasoning effort `low`) | `:openai_responses_v1` | `OPENAI_API_KEY` |
   | `anthropic` | `anthropic:claude-haiku-5-5` (reasoning disabled) | `:anthropic_messages_v1` | `ANTHROPIC_API_KEY` |
+  | `google` | `google:gemini-3.5-flash-lite` (reasoning effort `low`) | `:gemini_v1` | `GOOGLE_API_KEY` |
   | `openrouter` | nine vendor slugs | `:openrouter_chat_tools_v1` | `OPENROUTER_API_KEY` |
 
   Prefer the runner, which loads only the selected keys from a 0600 dotenv and
@@ -52,6 +53,15 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
       profile: :anthropic_messages_v1,
       mode: :disabled,
       native: false
+    },
+    %{
+      provider: "google",
+      key: "GOOGLE_API_KEY",
+      model: "google:gemini-3.5-flash-lite",
+      opts: [reasoning_effort: "low"],
+      profile: :gemini_v1,
+      mode: :enabled,
+      native: false
     }
   ]
 
@@ -76,6 +86,7 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
   @keys %{
     "openai" => "OPENAI_API_KEY",
     "anthropic" => "ANTHROPIC_API_KEY",
+    "google" => "GOOGLE_API_KEY",
     "openrouter" => "OPENROUTER_API_KEY"
   }
 
@@ -296,12 +307,18 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
         assert_native_continuations(result.messages, @spec_data)
       end
 
-      # A stable policy above both providers' minimum cacheable prefix; a later
+      # A stable policy above every provider's minimum cacheable prefix; a later
       # turn must read cached tokens (OpenAI with a routing key, Anthropic with
-      # stock breakpoints).
+      # stock breakpoints, Gemini through its implicit cache).
       test "prompt cache reads the prefix of an earlier turn" do
-        cache = if @spec_data.provider == "openai", do: [key: "exagent-live-cache"], else: true
-        model = Models.ReqLLM.new(direct_options(@spec_data) ++ [prompt_cache: cache])
+        cache =
+          case @spec_data.provider do
+            "openai" -> [prompt_cache: [key: "exagent-live-cache"]]
+            "anthropic" -> [prompt_cache: true]
+            "google" -> []
+          end
+
+        model = Models.ReqLLM.new(direct_options(@spec_data) ++ cache)
 
         agent =
           ExAgent.new(
