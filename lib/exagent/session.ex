@@ -36,11 +36,16 @@ defmodule ExAgent.Session do
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(name policy participants session_id namespace shared_state shared_state_codec
-                    observability pubsub metadata continuations store)a
+                    observability pubsub metadata continuations store event_buffer)a
 
   defmodule State do
     @moduledoc false
     defstruct session_id: nil,
+              event_buffer: nil,
+              events: :queue.new(),
+              event_bytes: 0,
+              event_count: 0,
+              event_floor: 0,
               namespace: nil,
               shared_state: nil,
               shared_state_codec: nil,
@@ -283,6 +288,8 @@ defmodule ExAgent.Session do
     %{
       policy: {mod, Keyword.put(policy_opts, :participants, participants)},
       state: %State{
+        event_buffer:
+          ExAgent.Event.Buffer.options!(Keyword.get(opts, :event_buffer, false), "Session"),
         session_id: id,
         namespace: namespace,
         shared_state: opts[:shared_state],
@@ -335,8 +342,12 @@ defmodule ExAgent.Session do
   @impl true
   def init(%{state: state, policy: {_mod, policy_opts}}) do
     case restore(state, policy_opts) do
-      {:ok, state} -> {:ok, Continuations.refresh(state)}
-      {:error, reason} -> {:stop, reason}
+      {:ok, state} ->
+        :ok = ExAgent.Runtime.Index.register(:session, state.namespace, state.session_id)
+        {:ok, Continuations.refresh(state)}
+
+      {:error, reason} ->
+        {:stop, reason}
     end
   end
 
@@ -345,6 +356,29 @@ defmodule ExAgent.Session do
     do: Observability.with_context(context, fn -> handle_call(command, from, state) end)
 
   def handle_call(:read_state, _from, state), do: {:reply, state.shared_state, state}
+
+  def handle_call({:runtime_info, limit, cursor}, _from, state) do
+    reply =
+      with {:ok, events} <- ExAgent.Event.Buffer.page(state, cursor, limit) do
+        {:ok,
+         %{
+           version: 1,
+           kind: :session,
+           session_id: state.session_id,
+           namespace: state.namespace,
+           status: state.status,
+           current: state.current,
+           participants: map_size(state.participants),
+           revision: state.revision,
+           shared_state: %{bytes: ExAgent.Retention.bytes(state.shared_state)},
+           events: events,
+           process: ExAgent.Runtime.process_stats()
+         }}
+      end
+
+    {:reply, reply, state}
+  end
+
   def handle_call(:current, _from, state), do: {:reply, state.current, state}
 
   def handle_call(:participants, _from, state),
@@ -826,7 +860,19 @@ defmodule ExAgent.Session do
       {:error, _} -> Logger.warning("exagent session pubsub broadcast failed")
     end
 
-    %{state | seq: seq}
+    ExAgent.Event.Buffer.push(%{state | seq: seq}, event)
+  end
+
+  @impl true
+  def format_status(%{state: state} = status) do
+    keys = if is_map(state.shared_state), do: Map.keys(state.shared_state), else: :redacted
+
+    ExAgent.Runtime.format_status(status, %{
+      status: state.status,
+      participants: map_size(state.participants),
+      metadata: Map.keys(state.metadata),
+      shared_state: keys
+    })
   end
 
   defp normalize_policy(:round_robin), do: {ExAgent.Session.TurnPolicy.RoundRobin, []}

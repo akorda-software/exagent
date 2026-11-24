@@ -30,8 +30,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   espera a expiración en la prueba corregida. Repetir en G2 sin carga externa.
 - **Fase actual:** N1, N2, K0–K5, K7.1–K7.4, K7.6 y K9 integradas, junto con
   K8 W1/W2/W4/W5 y F4 E1–E3 y prompt del juez. K6 C1–C5 implementados;
-  la demo C6 sigue pendiente. F3.2, F5 y K8 W3/W6 implementados. Sigue F2
-  (introspección). Gemini (K7.5) pasa a 3.1.
+  la demo C6 sigue pendiente. F3.2, F5, K8 W3/W6 y F2 Runtime v1 implementados.
+  Siguen el ciclo de vida y Conversations (F3.1/F3.3). Gemini (K7.5) pasa a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -61,7 +61,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F3.2, F4 E1–E3 y prompt, y F5 implementados; resto pendiente |
+| F1–F5 Funciones de adopción | F2 Runtime v1, F3.2, F4 E1–E3 y prompt, y F5 implementados; resto pendiente |
 | G1–G4 Puertas de publicación | pendiente |
 
 ## Orden y dependencias
@@ -727,8 +727,13 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   exagent` y `mix exagent.gen.live`: chat con streaming, aprobación durable,
   worker de Oban y migraciones. **Cierre:** una app nueva funciona en 5
   minutos.
-- **F2. Depurador en vivo.** Página de LiveDashboard con runs, eventos, uso,
-  aprobaciones pendientes y continuaciones.
+- **F2. Depurador en vivo.** Core implementado: estado OTP redactado,
+  listado acotado y Runtime v1 con eventos y pendientes en el nodo de origen.
+  Evidencia offline en `runtime_test.exs`, `continuation_server_test.exs` y
+  `store/ets_cluster_test.exs`. La página `exagent_dashboard` queda para 3.1.
+  En main con F5, `bin/check --partitions 9` pasó con 2.391 pruebas y 36
+  exclusiones; ExDoc, enlaces, identidad y aislamiento del TAR pasaron en
+  `.exagent-local/checks/20261124T114507Z-1184620/`.
 - **F3. Conversaciones como procesos.** Obtener o arrancar por clave,
   activación perezosa desde el Store, hibernación por inactividad y registro
   distribuible.

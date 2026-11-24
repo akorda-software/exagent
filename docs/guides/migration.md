@@ -245,6 +245,11 @@ update permission globs and capability selectors. Keep the original inventory
 for pending runs: changing a name, review flag or MCP mapping invalidates its
 fingerprint. Old descriptors remain readable.
 
+Move scrapers of raw Server, Session and Jobs OTP status to
+`ExAgent.Runtime.info/2`. OTP status now contains redacted summaries.
+Use the authorized application's history or pending APIs when actual messages
+or actionable approval requests are needed.
+
 ### Snapshot writers
 
 When replacing a snapshot in ETS or PostgreSQL, increment its stored revision

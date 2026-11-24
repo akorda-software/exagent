@@ -666,6 +666,12 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 ## 7. Runtime con estado, eventos y observabilidad
 
+Runtime v1 enumera Server, Session y Jobs por nodo, kind y namespace. El detalle
+consulta memoria y proyecta antes del salto de nodo. Solo `pending/2` consulta
+el Store. El host autoriza al operador y controla cualquier MFA de redacción.
+Las páginas de eventos reutilizan el buffer acotado; Session lo activa bajo demanda
+en el arranque. Las claves nuevas de los mapas v1 son aditivas.
+
 **Responsabilidad.** Dar dueño supervisado a una conversación (`Server`) y a una
 coordinación entre participantes (`Session`), con admisión acotada, checkpoint
 opcional y avisos versionados por PubSub. La observabilidad técnica (`:telemetry` y
@@ -1433,6 +1439,16 @@ por `requires_approval: true`. La huella incluye el flag solo al activarlo y la
 identidad remota MCP solo al renombrarla. Una reanudación con otro mapeo o flag
 falla antes del efecto. Evidencia offline en `toolset_test.exs`,
 `mcp/continuation_binding_test.exs` y `delegation_runtime_test.exs`.
+
+### 2026-11-24 — Introspección Runtime v1 y diagnóstico OTP (F2)
+
+Server, Session y Jobs exponían contenido en su estado formateado. Ahora
+proyectan resúmenes en `format_status/1`. Los consumidores de diagnóstico migran
+a `Runtime.info/2`. La historia y los resultados completos siguen en las APIs
+autorizadas de la aplicación. Un Registry local mantiene las altas y un índice
+ETS permite aplicar el límite en la selección. `Registry.select/2` materializaría
+todas las coincidencias en cada consulta. Pruebas de privacidad, paginación y
+proyección entre nodos en `runtime_test.exs` y `ets_cluster_test.exs`.
 
 ### 2026-11-24 — Resultado de coordinación y evidencia de validación (K8 W3/W6)
 

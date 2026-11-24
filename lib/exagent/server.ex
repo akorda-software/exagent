@@ -508,7 +508,7 @@ defmodule ExAgent.Server do
       end)
 
     observability = Keyword.get(opts, :observability, agent.observability)
-    event_buffer = event_buffer!(Keyword.get(opts, :event_buffer, []))
+    event_buffer = ExAgent.Event.Buffer.options!(Keyword.get(opts, :event_buffer, []), "Server")
 
     unless observability in [nil, false] or is_struct(observability, Observability),
       do: invalid!(:observability, "must be nil, false or an observability configuration")
@@ -527,25 +527,6 @@ defmodule ExAgent.Server do
       event_buffer: event_buffer,
       continuation: continuation!(opts[:continuation], store, id)
     }
-  end
-
-  defp event_buffer!(false), do: nil
-
-  defp event_buffer!(opts) do
-    expectation = "must be false or [max_events: 1..65536, max_bytes: 1..67108864]"
-    unless Keyword.keyword?(opts), do: invalid!(:event_buffer, expectation)
-
-    case Keyword.validate(opts, max_events: 1024, max_bytes: 524_288) do
-      {:ok, buffer} ->
-        unless is_integer(buffer[:max_events]) and buffer[:max_events] in 1..65_536 and
-                 is_integer(buffer[:max_bytes]) and buffer[:max_bytes] in 1..67_108_864,
-               do: invalid!(:event_buffer, expectation)
-
-        Map.new(buffer)
-
-      {:error, _} ->
-        invalid!(:event_buffer, expectation)
-    end
   end
 
   defp generated_id(value, prefix) when value in [nil, false], do: generate_id(prefix)
@@ -590,6 +571,8 @@ defmodule ExAgent.Server do
     with {:ok, restored} <- load_runtime_state(store, id, prepared.continuation, agent),
          :ok <- size_limit(restored.history, limits.max_history_bytes, :history_too_large),
          :ok <- ExAgent.Retention.check(restored.usage, ExAgent.Retention.usage_bytes(), :usage) do
+      :ok = ExAgent.Runtime.Index.register(:server, prepared.namespace, id)
+
       {:ok,
        %State{
          agent: agent,
@@ -624,6 +607,55 @@ defmodule ExAgent.Server do
   @impl true
   def handle_call({:observed, command, context}, from, state) do
     Observability.with_context(context, fn -> handle_call(command, from, state) end)
+  end
+
+  def handle_call({:runtime_info, limit, cursor}, _from, state) do
+    reply =
+      with {:ok, events} <- ExAgent.Event.Buffer.page(state, cursor, limit) do
+        current =
+          if cur = state.current do
+            %{
+              request_id: cur.request_id,
+              run_id: cur.run_id,
+              kind: cur.kind,
+              started_at: cur.started_at,
+              step: Map.get(cur.progress, :run_step)
+            }
+          end
+
+        role =
+          case List.last(state.history) do
+            %ExAgent.Message.Request{} -> :request
+            %ExAgent.Message.Response{} -> :response
+            _ -> nil
+          end
+
+        {:ok,
+         %{
+           version: 1,
+           kind: :server,
+           status: state.status,
+           agent_id: state.agent_id,
+           namespace: state.namespace,
+           emitter_id: state.emitter_id,
+           persistence: ExAgent.Runtime.hide_causes(persistence(state)),
+           continuation: state.continuation_reference,
+           current: current,
+           usage: state.usage,
+           pending: %{count: :queue.len(state.pending), bytes: state.pending_bytes},
+           history: %{
+             count: length(state.history),
+             bytes: Retention.bytes(state.history),
+             last_role: role
+           },
+           events: events,
+           process: ExAgent.Runtime.process_stats(),
+           idle_ms: nil,
+           attachments: nil
+         }}
+      end
+
+    {:reply, reply, state}
   end
 
   def handle_call(:history, _from, state), do: {:reply, state.history, state}
@@ -1156,6 +1188,13 @@ defmodule ExAgent.Server do
       | status: :running,
         current: %{
           ref: task.ref,
+          kind:
+            cond do
+              reference -> :resume
+              reply_to == :event -> :message
+              true -> :chat
+            end,
+          started_at: System.system_time(:millisecond),
           pid: task.pid,
           writer: nil,
           resuming?: not is_nil(reference),
@@ -1856,61 +1895,24 @@ defmodule ExAgent.Server do
       {:error, _} -> Logger.warning("exagent pubsub broadcast failed")
     end
 
-    buffer_event(%{state | seq: seq}, event)
-  end
-
-  defp buffer_event(%{event_buffer: nil} = state, event), do: %{state | event_floor: event.seq}
-
-  defp buffer_event(%{event_buffer: limits} = state, event) do
-    bytes = :erlang.external_size(event)
-
-    %{
-      state
-      | events: :queue.in({event, bytes}, state.events),
-        event_count: state.event_count + 1,
-        event_bytes: state.event_bytes + bytes
-    }
-    |> trim_events(limits)
-  end
-
-  defp trim_events(state, %{max_events: max_events, max_bytes: max_bytes} = limits) do
-    if state.event_count > max_events or state.event_bytes > max_bytes do
-      {{:value, {event, bytes}}, events} = :queue.out(state.events)
-
-      trim_events(
-        %{
-          state
-          | events: events,
-            event_count: state.event_count - 1,
-            event_bytes: state.event_bytes - bytes,
-            event_floor: event.seq
-        },
-        limits
-      )
-    else
-      state
-    end
+    ExAgent.Event.Buffer.push(%{state | seq: seq}, event)
   end
 
   defp events_since_reply(state, cursor) do
-    current = state.emitter_id <> ":" <> Integer.to_string(state.seq)
-
-    case cursor do
-      nil ->
-        {:ok, buffered_events(state, 0), current}
-
-      {:ok, emitter, seq}
-      when emitter == state.emitter_id and seq <= state.seq and
-             seq >= state.event_floor ->
-        {:ok, buffered_events(state, seq), current}
-
-      _ ->
-        {:error, {:cursor_expired, current}}
+    with {:ok, page} <- ExAgent.Event.Buffer.page(state, cursor, state.event_count) do
+      {:ok, page.items, page.cursor}
     end
   end
 
-  defp buffered_events(state, after_seq),
-    do: for({event, _} <- :queue.to_list(state.events), event.seq > after_seq, do: event)
+  @impl true
+  def format_status(%{state: state} = status) do
+    ExAgent.Runtime.format_status(status, %{
+      status: state.status,
+      history: {:redacted, length(state.history)},
+      pending: :queue.len(state.pending),
+      metadata: Map.keys(state.metadata)
+    })
+  end
 
   # Guardian is established before executing user code; handles even owner :kill.
   defp start_owned_task(fun) do

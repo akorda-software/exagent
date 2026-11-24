@@ -748,6 +748,8 @@ defmodule ExAgent.ContinuationServerTest do
     GenServer.stop(server)
   end
 
+  def mask_args(:args, args) when is_map(args), do: :masked
+
   test "a denial resumes without the effect and then drains the queue", %{store: store} do
     id = "server-deny"
     :ok = ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic(id, "server-c7"))
@@ -767,6 +769,15 @@ defmodule ExAgent.ContinuationServerTest do
     assert_receive {:model, 0}
     assert {:ok, _} = Server.send_message(server, "queued")
     assert {:ok, [request]} = Server.pending(server)
+    assert {:ok, [%{args: :redacted, decisions: decisions}]} = ExAgent.Runtime.pending(server)
+    assert decisions == request.decisions
+
+    assert {:ok, [%{args: :redaction_failed}]} =
+             ExAgent.Runtime.pending(server, content: {:redact, {Map, :fetch!, []}})
+
+    assert {:ok, [%{args: :masked}]} =
+             ExAgent.Runtime.pending(server, content: {:redact, {__MODULE__, :mask_args, []}})
+
     message = "Not on this account."
     never = fn _, _, _ -> flunk("a stale request reached authorization") end
 

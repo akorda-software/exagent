@@ -17,6 +17,12 @@ will replace this list before publication.
   `ExAgent.Toolset`. Policies match the final names. Restore the same names,
   MCP remote mapping and approval flags when resuming existing runs.
 
+- **Runtime inspection** — Server, Session and Jobs now summarize their state
+  in OTP status and crash diagnostics. Migrate status scrapers to
+  `ExAgent.Runtime.list/1`, `info/2` and `pending/2`. These read-only v1
+  projections redact classified content on the originating node by default.
+  Session accepts an opt-in bounded event buffer and Jobs accepts a namespace.
+
 - **Security** — A continuation-backed Server checks the record identity and
   its confirmed conversation snapshot before starting or resuming a turn. A
   superseded Server cancels queued requests and exits. ETS and PostgreSQL

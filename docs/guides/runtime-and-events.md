@@ -100,6 +100,36 @@ so submissions have no `:timeout`. Usage limits come from the agent definition.
 
 ## Server states
 
+### Inspect running processes
+
+Authorize the operator in the host application before exposing runtime data.
+The namespace filter selects rows within that authorization scope. Process
+IDs can also be queried directly.
+
+```elixir
+{:ok, rows} = ExAgent.Runtime.list(kind: :server, namespace: "support", node: node())
+for %{pid: pid} <- rows, do: ExAgent.Runtime.info(pid, events: 10)
+```
+
+Listing defaults to 500 rows (maximum 10,000). Detail reads are in-memory,
+with a one-second timeout. Use the returned event cursor as `:after` for the
+next page (at most 256 events). On `{:error, {:cursor_expired, head}}`, mark
+the gap and restart the view. Sessions support the same bounded `:event_buffer`
+options as Servers and default to disabled. Jobs may set `:namespace` at startup.
+Usage retains its accounting quality. Idle time and attachment count are
+`nil` until the host runtime measures them.
+
+Fetch `ExAgent.Runtime.pending(pid)` for the open detail only; this reads the
+Server's Store. Items contain identifiers and accepted decisions, with
+`:redacted` arguments. Only trusted host configuration may set
+`content: {:redact, {module, function, extra_args}}`. The MFA runs on the
+target node and its output is visible to the operator. Exceptions yield
+`:redaction_failed`. Never accept a callback from a dashboard request.
+
+OTP status and formatted crash state summarize private values. Keep application
+secrets out of identifiers, names and diagnostic key names. Privileged
+`:sys.get_state/1`, process tracing and application APIs can read raw content.
+
 A continuation-backed Server whose base snapshot has changed returns
 `{:error, :superseded}` before dispatch. A snapshot-only Server discovers a
 conflict at checkpoint and returns a `CheckpointError` with that reason and

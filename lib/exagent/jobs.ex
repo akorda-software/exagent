@@ -133,7 +133,7 @@ defmodule ExAgent.Jobs do
     unless Keyword.keyword?(opts), do: raise(ArgumentError, "Jobs options must be a keyword list")
 
     {name, opts} =
-      case Keyword.validate(opts, [:name | @defaults]) do
+      case Keyword.validate(opts, [:name, :namespace | @defaults]) do
         {:ok, validated} ->
           Keyword.pop(validated, :name)
 
@@ -149,6 +149,11 @@ defmodule ExAgent.Jobs do
     end
 
     checked_timeout!(opts[:timeout])
+
+    unless is_nil(opts[:namespace]) or
+             (is_binary(opts[:namespace]) and opts[:namespace] != "" and
+                String.valid?(opts[:namespace])),
+           do: raise(ArgumentError, "invalid Jobs option :namespace")
 
     unless opts[:max_result_bytes] >= 256,
       do: raise(ArgumentError, "max_result_bytes must be at least 256")
@@ -690,6 +695,7 @@ defmodule ExAgent.Jobs do
   @impl true
   def init(opts) do
     {:ok, sup} = Task.Supervisor.start_link()
+    :ok = ExAgent.Runtime.Index.register(:jobs, opts[:namespace], nil)
 
     {:ok,
      %{
@@ -705,6 +711,31 @@ defmodule ExAgent.Jobs do
   end
 
   @impl true
+  def format_status(%{state: state} = status) do
+    ExAgent.Runtime.format_status(status, %{
+      running: map_size(state.running),
+      finished: :queue.len(state.finished),
+      results: :redacted
+    })
+  end
+
+  @impl true
+  def handle_call({:runtime_info, _, _}, _from, state) do
+    jobs = for {_id, job} <- state.jobs, do: Map.take(job, [:id, :name, :status, :started_at])
+
+    {:reply,
+     {:ok,
+      %{
+        version: 1,
+        kind: :jobs,
+        running: map_size(state.running),
+        max_running: state.opts.max_running,
+        finished: :queue.len(state.finished),
+        jobs: jobs,
+        process: ExAgent.Runtime.process_stats()
+      }}, state}
+  end
+
   def handle_call({:start, id, name, fun, notify, timeout}, _from, state) do
     if map_size(state.running) >= state.opts.max_running or Map.has_key?(state.jobs, id) or
          (notify != nil and notices_full?(state)) do

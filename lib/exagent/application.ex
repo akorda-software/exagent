@@ -27,6 +27,9 @@ defmodule ExAgent.Application do
            :default => [size: 32, pool_max_idle_time: 15_000]
          })},
       {Registry, keys: :duplicate, name: ExAgent.PubSub.Registry},
+      {Registry,
+       keys: :duplicate, name: ExAgent.Runtime.Registry, partitions: System.schedulers_online()},
+      ExAgent.Runtime.Index,
       {Task.Supervisor, name: ExAgent.TaskSupervisor},
       {ExAgent.Store.ETS, []},
       {ExAgent.Memory.ETS, []},

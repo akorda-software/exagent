@@ -40,6 +40,31 @@ defmodule ExAgent.Store.ETSClusterTest do
     assert_local_stores(left, left_node, right, right_node)
   end
 
+  @tag :distributed
+  test "Runtime projects content on the originating peer before replying" do
+    {operator, _} = peer("operator")
+    {origin, origin_node} = peer("origin")
+    connect(operator, origin, origin_node)
+    {:ok, _} = call(origin, Application, :ensure_all_started, [:exagent])
+    agent = ExAgent.new(model: %ExAgent.Models.Test{label: "remote secret"})
+    {:ok, server} = call(origin, ExAgent.AgentSupervisor, :start_agent, [[agent: agent]])
+    {:ok, _} = call(origin, ExAgent.Server, :chat, [server, "remote secret"])
+    {:ok, [%{pid: ^server}]} = call(operator, ExAgent.Runtime, :list, [[node: origin_node]])
+    :ok = call(origin, :persistent_term, :put, [:prompt, "origin mask"])
+    :ok = call(origin, :persistent_term, :put, [:metadata, %{}])
+
+    {:ok, info} =
+      call(operator, ExAgent.Runtime, :info, [
+        server,
+        [events: 1, content: {:redact, {:persistent_term, :get, []}}]
+      ])
+
+    assert [%{payload: %{prompt: "origin mask"}}] = info.events.items
+    refute inspect(info) =~ "remote secret"
+    assert {:ok, safe} = call(operator, ExAgent.Runtime, :info, [server, [events: 256]])
+    assert :binary.match(:erlang.term_to_binary(safe), "remote secret") == :nomatch
+  end
+
   defp peer(label) do
     opts = %{
       name: :peer.random_name(String.to_charlist("exagent_store_" <> label)),
