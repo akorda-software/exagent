@@ -259,10 +259,15 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   `model_response` (`step response`, la efectiva tras los hooks after),
   `tool_call_started` (`step call`, validada y autorizada), `tool_call_finished`
   (`step return duration_ms duration_measured`, una por llamada ejecutada; la que
-  espera aprobación termina en el intento que la ejecuta), `approval_requested`
+  espera aprobación termina en el intento que la ejecuta), `tool_data` (`step
+  tool_call_id tool_name part_id name data transient`, de `RunContext.emit/4`),
+  `approval_requested`
   (`continuation`, solo raíz) y `run_step_finished` (`step outcome`, con outcome
   `:continued|:retry|:succeeded|:paused|:failed`): todo paso iniciado termina una
-  vez antes del terminal, también en fallo y pausa. Un worker matado no emite
+  vez antes del terminal, también en fallo y pausa. Con `child_events: :all`, los
+  elementos de un hijo de `run_child/4` llegan como `{:child, %{run_id
+  parent_run_id root_run_id}, elemento}` con el linaje del hijo (un nieto, una
+  sola vez y con el suyo). Un worker matado no emite
   `run_step_finished`: el guardián sintetiza el terminal `{:error, _}`
   (`{:worker_exit, r}` tras progreso). Entrega síncrona: el guardián es un broker
   de una entrega por demanda; el worker (que arranca bloqueado) y cada tarea de
@@ -800,7 +805,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   Catálogo por fuente:
   - `:run`: los elementos del stream tipado (§4) con `Event.payload/2`, una cláusula por tipo (`run_started`
     añade el `prompt` del run que arranca el Server; `model_response` es `Message.to_json/1` de la respuesta
-    efectiva; `tool_call_finished` sin `success`), y los terminales `run_finished run_paused run_failed`.
+    efectiva; `tool_call_finished` sin `success`; `tool_data` con `data` como contenido y, si es
+    `transient`, fuera del buffer de `events_since/2`), y los terminales `run_finished run_paused run_failed`.
+    Un elemento `{:child, linaje, elemento}` se publica como un Event del tipo del elemento con el linaje
+    del hijo en el sobre.
   - `:server`: `server_request_queued` (`run_id: nil`, `payload.position` `:front`/`:back`),
     `server_request_cancelled` y `approval_decided`.
   - `:session`: `session_started session_paused session_resumed session_done session_closed participant_joined
@@ -1506,6 +1514,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Datos desde tools y eventos de hijos (K4/K5 corte 11)
+- **Problema:** una tool no tenía canal para progreso o datos de UI (filas parciales, estado de una búsqueda) sin meterlos en su resultado, que entra en la historia; y un subagente de `run_child/4` corría a oscuras: su texto, tools y pasos no llegaban al stream ni a los suscriptores del Server.
+- **Decisión:** `RunContext.emit(ctx, name, data, opts)` entrega `{:tool_data, %{step tool_call_id tool_name part_id name data transient}}` al sink del run desde la tarea de la tool (o un `before_tool_call`), de forma síncrona. `name` y `id:` son etiquetas de 1–128 bytes UTF-8; `data` es un objeto JSON normalizado de ≤64 KiB; sin `id:` cada emisión tiene un `part_id` nuevo. El contador de 256 emisiones es un `:atomics` por call que comparten sus hooks y la tool. Sin stream devuelve `:ok` tras validar y contar, así el comportamiento no depende de que haya consumidor. Nunca entra en la historia, los resultados ni los registros. La opción de run y de petición de Server `child_events: :none | :all` hace que `run_child/4` dé al hijo un sink que envuelve sus eventos como `:child` (sin volver a envolver los de un nieto) y que herede `stream_text`, `tool_call_deltas` y `child_events` salvo que se pasen. El Server publica un elemento hijo como un Event de su tipo con el linaje del hijo, y no guarda en el buffer los `tool_data` transitorios.
+- **Alternativas:** descartar y contar ante un consumidor lento (riesgo 5 de la propuesta; se mantiene la entrega síncrona por la cota de memoria y se documenta que consume el timeout de la tool); errores con `ArgumentError` para opciones inválidas (una tool fallaría por un dato de UI; el retorno tipado no altera el outcome); anidar `{:child, _, {:child, _, _}}` por nivel (el linaje ya identifica al nieto).
+- **Impacto y migración:** aditivo. Nuevo campo privado `events` en `RunContext`, tipo de elemento y de Event `:tool_data` (contenido `data`, que `Event.strip_content/1` anula) y elemento `{:child, linaje, elemento}`. `child_events` no se admite en hojas durables (igual que `stream_text`), y `run_child/4` ya rechaza los runs durables. Sin cambios en formatos persistidos.
+- **Evidencia:** `tool_data_test.exs` (orden y `part_id` de dos emisiones, la 257 da `:tool_data_limit` y el outcome no cambia; datos inválidos con y sin stream; `:not_in_tool_call` fuera de una tool; hijo con linaje y elementos con `:all` y nada con `:none`; nieto una sola vez con su padre y la raíz; Server con eventos del hijo y buffer sin el transitorio), el catálogo de `strip_content` en `event_stream_contract_test.exs` y `bin/check --partitions 9` (2.524 pruebas, 73 exclusiones).
 
 ### 2026-11-24 — Una capability responde por el modelo o deniega una tool (K4/K5 corte 10)
 - **Problema:** una capability solo podía transformar o fallar. Una caché de respuestas, un fallback ante un proveedor caído o una sesión de solo lectura tenían que envolver el modelo o la tool del host, o usar `Permissions`, que es autoridad persistida y no depende del contexto de la capability.

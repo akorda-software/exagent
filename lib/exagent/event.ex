@@ -41,8 +41,12 @@ defmodule ExAgent.Event do
 
       :run_started · :run_step_started · :text_delta · :thinking_delta
       :tool_call_delta · :model_response · :tool_call_started
-      :tool_call_finished · :approval_requested · :run_step_finished
-      :run_finished · :run_paused · :run_failed
+      :tool_call_finished · :tool_data · :approval_requested
+      :run_step_finished · :run_finished · :run_paused · :run_failed
+
+  With `child_events: :all`, the elements of a child started with
+  `ExAgent.run_child/4` arrive as Events of the same types whose
+  `run_id`, `parent_run_id` and `root_run_id` are the child's.
 
   `:server`
 
@@ -230,6 +234,7 @@ defmodule ExAgent.Event do
   | `:model_response` | `step response` (`ExAgent.Message.to_json/1` of the effective response) | `response` |
   | `:tool_call_started` | `step tool_name tool_call_id args args_source` | `args` |
   | `:tool_call_finished` | `step tool_name tool_call_id status content duration_ms duration_measured` | `content` |
+  | `:tool_data` | `step tool_call_id tool_name part_id name data transient` | `data` |
   | `:approval_requested` | `continuation pending` (item identifiers) | — |
   | `:approval_decided` | `action approval_id call_id tool_name continuation` | — |
   | `:deferred_result_supplied` | `deferral_id call_id tool_name status continuation` | — |
@@ -277,6 +282,9 @@ defmodule ExAgent.Event do
       duration_measured: data[:duration_measured]
     }
   end
+
+  def payload(:tool_data, data),
+    do: Map.take(data, [:step, :tool_call_id, :tool_name, :part_id, :name, :data, :transient])
 
   def payload(:approval_requested, data),
     do: %{
@@ -350,6 +358,7 @@ defmodule ExAgent.Event do
   defp strip(%__MODULE__{type: :model_response} = event), do: clear(event, [:response])
   defp strip(%__MODULE__{type: :tool_call_started} = event), do: clear(event, [:args])
   defp strip(%__MODULE__{type: :tool_call_finished} = event), do: clear(event, [:content])
+  defp strip(%__MODULE__{type: :tool_data} = event), do: clear(event, [:data])
 
   defp strip(%__MODULE__{type: type} = event)
        when type in [:run_finished, :run_paused],

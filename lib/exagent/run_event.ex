@@ -32,7 +32,7 @@ defmodule ExAgent.RunEvent do
   # The stream element, with explicit keys per type. The terminal RunEvents
   # (`:run_finished`, `:run_paused`, `:run_failed`) have none: the stream ends
   # with `{:result, r}` or `{:error, %RunError{}}` instead.
-  @spec element(t()) :: {atom(), map()} | nil
+  @spec element(t()) :: {atom(), map()} | {:child, map(), {atom(), map()}} | nil
   def element(%__MODULE__{type: :run_started} = event) do
     {:run_started,
      %{
@@ -76,6 +76,25 @@ defmodule ExAgent.RunEvent do
 
   def element(%__MODULE__{type: :run_step_finished, step: step, data: %{outcome: outcome}}),
     do: {:run_step_finished, %{step: step, outcome: outcome}}
+
+  def element(%__MODULE__{type: :tool_data, step: step, data: data}),
+    do: {:tool_data, Map.put(data, :step, step)}
+
+  # A child's element (child_events: :all), with the child's lineage.
+  def element(%__MODULE__{type: :child, data: %{event: inner}}) do
+    case element(inner) do
+      nil ->
+        nil
+
+      element ->
+        {:child,
+         %{
+           run_id: inner.run_id,
+           parent_run_id: inner.parent_run_id,
+           root_run_id: inner.root_run_id
+         }, element}
+    end
+  end
 
   def element(%__MODULE__{}), do: nil
 end

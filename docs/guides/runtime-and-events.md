@@ -138,7 +138,7 @@ Each Server function accepts only the options that apply to it and raises
 | `checkpoint/2` | only `:timeout` (`:infinity`) |
 
 The run options are `:deps`, `:model_settings`, `:stream_text`,
-`:tool_call_deltas`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
+`:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
 `:approve`, `:observability` and `:trace_context`. Admission does no Store IO,
 so submissions have no `:timeout`. Usage limits come from the agent definition.
 
@@ -326,7 +326,8 @@ by `ExAgent.Event.payload/2`: `:run_started` (with the prompt),
 `:run_step_started`, `:text_delta` and `:thinking_delta` (only with
 `stream_text: true`, and buffered for replay even without `:pubsub`), `:tool_call_delta` (only with `tool_call_deltas: true`),
 `:model_response`, `:tool_call_started` (`tool_name`, `tool_call_id`, `args`, `args_source`),
-`:tool_call_finished` (`status`, `content`, `duration_ms`),
+`:tool_call_finished` (`status`, `content`, `duration_ms`), `:tool_data`
+(transient data is published but not buffered),
 `:approval_requested` and `:run_step_finished` (`step`, `outcome`), then one
 terminal: `:run_finished`, `:run_paused` or `:run_failed`. A terminal result
 carries `new_messages`, never the whole history: read it with
@@ -407,8 +408,34 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:model_response` | `step`, `response` (the accepted response) |
 | `:tool_call_started` | `step`, `call` (validated and authorized), `args_source` (`:model` or `:reviewer`) |
 | `:tool_call_finished` | `step`, `return`, `duration_ms`, `duration_measured` |
+| `:tool_data` | `step`, `tool_call_id`, `tool_name`, `part_id`, `name`, `data`, `transient` |
 | `:approval_requested` | `continuation`, `pending` (item identifiers) |
 | `:run_step_finished` | `step`, `outcome`: `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed` |
+| `{:child, lineage, element}` | a child's element, with `child_events: :all` |
+
+A tool streams progress or UI data with `ExAgent.RunContext.emit/4`; it never
+enters the history or the result:
+
+```elixir
+Tool.new(name: "search", call: fn ctx, %{"q" => q} ->
+  :ok = ExAgent.RunContext.emit(ctx, "status", %{phase: "querying"}, id: "status")
+  rows = MyApp.search(q)
+  :ok = ExAgent.RunContext.emit(ctx, "status", %{phase: "done", count: length(rows)}, id: "status")
+  rows
+end)
+```
+
+Emissions with the same `id:` update one UI part; `transient: true` keeps one
+out of a Server's replay buffer. A call can emit 256 times; later emissions
+return `{:error, :tool_data_limit}` and the call goes on. Delivery is
+synchronous, so a slow consumer spends the tool's timeout.
+
+With `child_events: :all`, children started with `ExAgent.run_child/4` (and
+the delegation tools built on it) hand their elements to the parent's stream
+as `{:child, %{run_id: id, parent_run_id: id, root_run_id: id}, element}`,
+streaming text like the parent. A grandchild arrives once, with its own
+lineage. A Server publishes a child's element as an Event of that type whose
+envelope carries the child's lineage.
 
 Keep a catch-all clause: new element types can be added. Every started step
 finishes once before the terminal, also on failure and pause. If the worker is

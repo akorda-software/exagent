@@ -59,7 +59,9 @@ defmodule ExAgent.Server do
   Events (`ExAgent.Event`, envelope version 2) use the agent topic and a `seq`
   local to `emitter_id`. A run's elements are the same as `ExAgent.run_stream/3`
   (`Event.payload/2`); pass `stream_text: true` for `:text_delta` and
-  `tool_call_deltas: true` for `:tool_call_delta`. Each event goes to the
+  `tool_call_deltas: true` for `:tool_call_delta`, and `child_events: :all` for
+  the elements of children started with `ExAgent.run_child/4`, published with
+  the child's lineage. Each event goes to the
   `:pubsub` (none by default) and to the event buffer, so without `:pubsub`
   the deltas are read by polling `events_since/2`; `attach/2` keeps the Server
   alive but delivers no events. With `event_buffer: false` and no `:pubsub`, no
@@ -99,8 +101,9 @@ defmodule ExAgent.Server do
                     max_input_bytes max_pending_bytes max_history_bytes continuation observability
                     event_buffer idle_timeout hibernate_after missing)a
   # Usage limits belong to the agent definition; a run cannot replace them.
-  @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas estimate_cost
-                                deadline max_concurrent_requests permissions approve)a
+  @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas child_events
+                                estimate_cost deadline max_concurrent_requests permissions
+                                approve)a
   @request_base @forwarded_request_options ++ ~w(observability trace_context)a
   @chat_options @request_base ++ ~w(message_history timeout request_id)a
   @submit_options @request_base ++ ~w(message_history request_id)a
@@ -226,7 +229,7 @@ defmodule ExAgent.Server do
 
   @doc """
   Execute a run. Options are `:deps`, `:model_settings`, `:stream_text`,
-  `:tool_call_deltas`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
+  `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
   `:approve`, `:observability`, `:trace_context`, `:message_history`, `:timeout`
   and `:request_id`. Usage limits come from the agent definition. Explicit message_history
   overrides accumulated context; run_id, on_event, on_progress and instruction
@@ -1164,6 +1167,25 @@ defmodule ExAgent.Server do
       when is_map(progress) do
     # This is a run subtotal, not an increment. Only terminal integration adds it.
     {:noreply, %{state | current: %{cur | progress: progress}}}
+  end
+
+  # A child's event (child_events: :all) belongs to the current run's tree and
+  # carries the child's lineage in its envelope.
+  def handle_info(
+        {:run_event, %RunEvent{type: :child, data: %{event: inner}} = event},
+        %{current: %{run_id: run_id} = cur} = state
+      )
+      when inner.root_run_id == run_id do
+    case RunEvent.element(event) do
+      {:child, lineage, {type, data}} ->
+        data =
+          if type == :run_started, do: Map.put(data, :prompt, inner.data[:prompt]), else: data
+
+        {:noreply, broadcast(state, type, cur, Event.payload(type, data), lineage)}
+
+      nil ->
+        {:noreply, state}
+    end
   end
 
   # Terminal RunEvents have no element: the Server publishes its own terminal

@@ -254,6 +254,10 @@ defmodule ExAgent do
     * `:tool_call_deltas`  — opt in to `{:tool_call_delta, _}` previews of tool
       arguments in `run_stream/3` and Server events. Previews never enter
       history; the terminal response carries the authoritative calls.
+    * `:child_events`      — `:none` (default) or `:all`. With `:all`, children
+      started with `run_child/4` hand their stream elements to this run's
+      stream as `{:child, lineage, element}` and inherit `:stream_text`,
+      `:tool_call_deltas` and `:child_events` unless given.
     * `:permissions`       — an `ExAgent.Permissions` policy or `nil` to add no policy.
     * `:approve`           — `(tool_call -> :approve | :deny)` callback for `:ask`
       rules. It cannot be combined with `:continuation`, which persists the
@@ -374,6 +378,7 @@ defmodule ExAgent do
         |> Keyword.put(:parent_context, parent)
         |> Keyword.put(:trace_context, Map.get(parent, :trace_context))
         |> Keyword.put(:observability, Map.get(parent, :observability))
+        |> child_events(Map.get(parent, :events))
 
       config = Map.get(parent, :observability)
 
@@ -392,6 +397,24 @@ defmodule ExAgent do
       )
     end
   end
+
+  # With child_events: :all the child hands its events to the parent's sink as
+  # {:child, lineage, element} and streams like its parent; its own option
+  # (inherited unless given) decides for its children.
+  defp child_events(opts, %{sink: sink, child_events: :all} = events) when is_function(sink, 1) do
+    child_sink = fn
+      %ExAgent.RunEvent{type: :child} = event -> sink.(event)
+      event -> sink.(%{event | type: :child, data: %{event: event}})
+    end
+
+    opts
+    |> Keyword.put_new(:child_events, :all)
+    |> Keyword.put_new(:stream_text, events.stream_text)
+    |> Keyword.put_new(:tool_call_deltas, events.tool_call_deltas)
+    |> Keyword.put(:on_event, child_sink)
+  end
+
+  defp child_events(opts, _events), do: opts
 
   # Entry points of Coordination.Composition and Coordination.Flow.
   @doc false
@@ -450,8 +473,10 @@ defmodule ExAgent do
   | `:model_response` | `step`, `response` (the accepted `%ExAgent.Message.Response{}`) |
   | `:tool_call_started` | `step`, `call` (the validated, authorized `%Part.ToolCall{}`), `args_source` (`:model` or `:reviewer`) |
   | `:tool_call_finished` | `step`, `return` (`%Part.ToolReturn{}`), `duration_ms`, `duration_measured` |
+  | `:tool_data` | `step`, `tool_call_id`, `tool_name`, `part_id`, `name`, `data`, `transient` (from `ExAgent.RunContext.emit/4`) |
   | `:approval_requested` | `continuation`, `pending` (identifiers of approvals and deferred calls) |
   | `:run_step_finished` | `step`, `outcome` (`:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`) |
+  | `{:child, lineage, element}` | a child's element with its `run_id`, `parent_run_id` and `root_run_id` (only with `child_events: :all`) |
 
   Every started step finishes once, before the terminal, also on pause and
   failure; a worker killed abruptly ends with the terminal alone. A call

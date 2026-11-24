@@ -22,6 +22,9 @@ defmodule ExAgent.Event.Buffer do
 
   def push(%{event_buffer: nil} = state, event), do: %{state | event_floor: event.seq}
 
+  # Transient tool data reaches live subscribers only.
+  def push(state, %ExAgent.Event{type: :tool_data, payload: %{transient: true}}), do: state
+
   def push(%{event_buffer: limits} = state, event) do
     bytes = :erlang.external_size(event)
 

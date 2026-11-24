@@ -79,7 +79,9 @@ defmodule ExAgent.Run do
             # calls emitted mid-stream still feed the agentic loop normally.
             stream_text: false,
             # opt-in :tool_call_delta previews while streaming
-            tool_call_deltas: false
+            tool_call_deltas: false,
+            # :all hands the event sink to run_child/4 children
+            child_events: :none
 
   def init_state(agent, prompt, opts) do
     history = Keyword.get(opts, :message_history, [])
@@ -135,7 +137,8 @@ defmodule ExAgent.Run do
       permissions: Keyword.get(opts, :permissions),
       approve: Keyword.get(opts, :approve),
       stream_text: Keyword.get(opts, :stream_text, false),
-      tool_call_deltas: Keyword.get(opts, :tool_call_deltas, false)
+      tool_call_deltas: Keyword.get(opts, :tool_call_deltas, false),
+      child_events: Keyword.get(opts, :child_events, :none)
     }
   end
 
@@ -159,7 +162,8 @@ defmodule ExAgent.Run do
   def emit(%Run{on_event: nil}, _type, _data), do: :ok
 
   def emit(%Run{on_event: fun} = state, type, data) when is_function(fun, 1) do
-    event =
+    deliver(
+      fun,
       ExAgent.RunEvent.new(type,
         run_id: state.run_id,
         root_run_id: state.root_run_id,
@@ -168,7 +172,13 @@ defmodule ExAgent.Run do
         step: state.run_step,
         data: data
       )
+    )
+  end
 
+  @doc false
+  # Hands one event to a sink, from any process of the run (tool data and
+  # child runs included). Stream cancellation passes through.
+  def deliver(fun, event) do
     fun.(event)
     :ok
   rescue
@@ -199,24 +209,26 @@ defmodule ExAgent.Run do
     end
   end
 
-  def build_context(%Run{
-        agent: agent,
-        deps: deps,
-        model: model,
-        messages: messages,
-        usage: usage,
-        prompt: prompt,
-        run_id: run_id,
-        execution_scope: execution_scope,
-        continuation: continuation,
-        root_run_id: root_run_id,
-        parent_run_id: parent_run_id,
-        observability: observability,
-        trace_context: trace_context,
-        model_request_id: model_request_id,
-        run_step: run_step,
-        tool_retries: retries
-      }) do
+  def build_context(
+        %Run{
+          agent: agent,
+          deps: deps,
+          model: model,
+          messages: messages,
+          usage: usage,
+          prompt: prompt,
+          run_id: run_id,
+          execution_scope: execution_scope,
+          continuation: continuation,
+          root_run_id: root_run_id,
+          parent_run_id: parent_run_id,
+          observability: observability,
+          trace_context: trace_context,
+          model_request_id: model_request_id,
+          run_step: run_step,
+          tool_retries: retries
+        } = state
+      ) do
     %RunContext{
       deps: deps,
       agent_name: agent && agent.name,
@@ -234,17 +246,33 @@ defmodule ExAgent.Run do
       run_step: run_step,
       retries: retries,
       messages: messages,
-      usage: usage
+      usage: usage,
+      events: %{
+        sink: state.on_event,
+        attempt_id: state.attempt_id,
+        child_events: state.child_events,
+        stream_text: state.stream_text,
+        tool_call_deltas: state.tool_call_deltas
+      }
     }
   end
 
+  # A call keeps one emission counter across its hooks and its tool function.
   def put_tool_info(%RunContext{} = ctx, tool_name, tool_call_id, retry, max_retries) do
+    events =
+      case ctx.events do
+        %{call: ^tool_call_id} = events -> events
+        %{} = events -> Map.merge(events, %{call: tool_call_id, emitted: :atomics.new(1, [])})
+        nil -> nil
+      end
+
     %{
       ctx
       | tool_name: tool_name,
         tool_call_id: tool_call_id,
         retry: retry,
-        max_retries: max_retries
+        max_retries: max_retries,
+        events: events
     }
   end
 

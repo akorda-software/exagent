@@ -405,6 +405,16 @@ defmodule ExAgent.EventStreamContractTest do
            duration_ms: 2,
            duration_measured: true
          })},
+        {:tool_data,
+         Event.payload(:tool_data, %{
+           step: 1,
+           tool_call_id: "c",
+           tool_name: "t",
+           part_id: "p",
+           name: "progress",
+           data: %{"note" => @canary},
+           transient: false
+         })},
         {:approval_requested, Event.payload(:approval_requested, %{continuation: nil})},
         {:run_step_finished, Event.payload(:run_step_finished, %{step: 1, outcome: :continued})},
         {:run_finished, Event.result_payload(result)},

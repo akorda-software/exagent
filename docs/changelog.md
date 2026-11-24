@@ -104,6 +104,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   and `[:exagent, :memory, :command]` reports `command: :preload`. To migrate a
   preload concatenated into `:instructions`, move the tool from `:tools` to the
   capability.
+- Tools stream application data with `ExAgent.RunContext.emit/4` (additive):
+  `{:tool_data, %{step, tool_call_id, tool_name, part_id, name, data,
+  transient}}` in `run_stream/3` and as an `ExAgent.Event` (content `data`).
+  `data` is a JSON object of at most 64 KiB, `id:` reconciles a UI part and
+  `transient: true` keeps it out of a Server's replay buffer. Up to 256
+  emissions per call; then `{:error, :tool_data_limit}`, and the call's
+  outcome never changes. The new run and Server request option
+  `child_events: :all` streams the elements of `run_child/4` children as
+  `{:child, lineage, element}` (Server: Events with the child's lineage).
 - Capabilities can answer and deny (additive): `before_model_request/3` may
   return `{:skip, response}` and `on_model_request_error/4`
   `{:recover, response}`, with a final text/thinking answer validated like a

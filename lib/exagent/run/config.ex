@@ -13,7 +13,8 @@ defmodule ExAgent.Run.Config do
   @retention "an integer from 1 to 67108864"
   @instructions "a string, a function of arity 1 or a list of them"
   @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
-                  fixture stream_text tool_call_deltas estimate_cost deadline max_concurrent_requests
+                  fixture stream_text tool_call_deltas child_events estimate_cost deadline
+                  max_concurrent_requests
                   on_progress observability trace_context permissions approve continuation)a
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
@@ -23,7 +24,8 @@ defmodule ExAgent.Run.Config do
   # delegated child loaded from a catalog. The workflow or the parent owns the
   # continuation, the input history, streaming and tracing.
   @leaf_options @run_options --
-                  ~w(message_history stream_text observability trace_context continuation fixture)a
+                  ~w(message_history stream_text tool_call_deltas child_events observability
+                     trace_context continuation fixture)a
 
   @doc false
   # Checks a whole definition. new/1 runs it after building the struct; the run
@@ -166,6 +168,7 @@ defmodule ExAgent.Run.Config do
     optional!(run, label, :fixture, &ExAgent.Fixture.valid?/1, "an open ExAgent.Fixture")
     optional!(run, label, :stream_text, &is_boolean/1, "a boolean")
     optional!(run, label, :tool_call_deltas, &is_boolean/1, "a boolean")
+    optional!(run, label, :child_events, &(&1 in [:none, :all]), ":none or :all")
     estimate = &(is_function(&1, 1) or is_function(&1, 2))
     optional!(run, label, :estimate_cost, estimate, "a function of arity 1 or 2")
     optional!(run, label, :deadline, &is_integer/1, "absolute monotonic milliseconds")

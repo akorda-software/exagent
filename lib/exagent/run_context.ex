@@ -16,6 +16,8 @@ defmodule ExAgent.RunContext do
   (`System.monotonic_time(:millisecond)`), or `nil` without one.
   `observability` and `trace_context` are likewise ephemeral; framework delegation
   explicitly carries them across task boundaries and restores prior context.
+  `events` is a private handle of the run's event sink used by `emit/4` and
+  `ExAgent.run_child/4`; never read or serialize it.
   """
 
   alias ExAgent.{Message, Model}
@@ -43,7 +45,8 @@ defmodule ExAgent.RunContext do
             idempotency_key: nil,
             retry: 0,
             max_retries: 1,
-            metadata: %{}
+            metadata: %{},
+            events: nil
 
   @type t :: %__MODULE__{
           deps: term(),
@@ -67,12 +70,103 @@ defmodule ExAgent.RunContext do
           idempotency_key: String.t() | nil,
           retry: non_neg_integer(),
           max_retries: non_neg_integer(),
-          metadata: map()
+          metadata: map(),
+          events: map() | nil
         }
+
+  @max_emissions 256
+  @max_data_bytes 65_536
 
   @doc "Build a fresh context for a run."
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
     struct!(__MODULE__, opts)
   end
+
+  @doc """
+  Emits application data from a tool call to the run's stream.
+
+  Call it from a tool (or a `before_tool_call/3` hook) with the tool's
+  context. The element `{:tool_data, %{step, tool_call_id, tool_name,
+  part_id, name, data, transient}}` reaches `ExAgent.run_stream/3` and, as an
+  `ExAgent.Event`, a Server's subscribers. `name` is a label of 1 to 128
+  bytes of UTF-8 and `data` a JSON object (atom keys become strings) of at
+  most 64 KiB encoded. Options:
+
+    * `:id` — the `part_id` (1 to 128 bytes of UTF-8) by which a UI
+      reconciles successive emissions of the same part. Without it each
+      emission gets a fresh id.
+    * `:transient` — `true` to keep the element out of the Server's event
+      buffer (`ExAgent.Server.events_since/2`). Default `false`.
+
+  Delivery is synchronous: a slow consumer spends the tool's timeout. Data
+  never enters the history, results or persisted records and never changes
+  the call's outcome. Without a stream it returns `:ok`. It returns
+  `{:error, :invalid_tool_data}` for an invalid name, data or option,
+  `{:error, :tool_data_limit}` after 256 emissions in one call and
+  `{:error, :not_in_tool_call}` outside a tool call.
+  """
+  @spec emit(t(), String.t(), map(), keyword()) ::
+          :ok | {:error, :invalid_tool_data | :tool_data_limit | :not_in_tool_call}
+  def emit(ctx, name, data, opts \\ [])
+
+  def emit(
+        %__MODULE__{tool_call_id: id, events: %{call: id, emitted: counter} = events} = ctx,
+        name,
+        data,
+        opts
+      )
+      when is_binary(id) do
+    with true <- label?(name),
+         {:ok, part_id, transient} <- emit_options(opts),
+         true <- is_map(data) and not is_struct(data),
+         {:ok, data} <- ExAgent.Tool.JSON.normalize(data),
+         true <- byte_size(Jason.encode!(data)) <= @max_data_bytes do
+      cond do
+        :atomics.add_get(counter, 1, 1) > @max_emissions ->
+          {:error, :tool_data_limit}
+
+        is_nil(events.sink) ->
+          :ok
+
+        true ->
+          ExAgent.Run.deliver(
+            events.sink,
+            ExAgent.RunEvent.new(:tool_data,
+              run_id: ctx.run_id,
+              root_run_id: ctx.root_run_id,
+              parent_run_id: ctx.parent_run_id,
+              attempt_id: events.attempt_id,
+              step: ctx.run_step,
+              data: %{
+                tool_call_id: id,
+                tool_name: ctx.tool_name,
+                part_id: part_id || ExAgent.Run.new_id("data"),
+                name: name,
+                data: data,
+                transient: transient
+              }
+            )
+          )
+      end
+    else
+      _ -> {:error, :invalid_tool_data}
+    end
+  end
+
+  def emit(%__MODULE__{}, _name, _data, _opts), do: {:error, :not_in_tool_call}
+
+  defp emit_options(opts) do
+    with true <- Keyword.keyword?(opts),
+         {:ok, opts} <- Keyword.validate(opts, id: nil, transient: false),
+         true <- is_nil(opts[:id]) or label?(opts[:id]),
+         true <- is_boolean(opts[:transient]) do
+      {:ok, opts[:id], opts[:transient]}
+    else
+      _ -> :error
+    end
+  end
+
+  defp label?(value),
+    do: is_binary(value) and byte_size(value) in 1..128 and String.valid?(value)
 end
