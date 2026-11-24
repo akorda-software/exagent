@@ -46,7 +46,7 @@ defmodule ExAgent.Event do
 
   `:server`
 
-      :server_request_queued · :server_request_cancelled
+      :server_request_queued · :server_request_cancelled · :server_stopped
       :approval_decided · :deferred_result_supplied
 
   `:session`
@@ -327,6 +327,10 @@ defmodule ExAgent.Event do
     do: %{event | payload: payload(:deferred_result_supplied, event.payload)}
 
   def strip_content(%__MODULE__{type: :tool_call_delta} = event), do: clear(event, [:fragment])
+
+  def strip_content(%__MODULE__{type: :server_stopped, payload: %{reason: reason}} = event)
+      when reason in [:idle, :superseded], do: %{event | payload: %{reason: reason}}
+
   def strip_content(%__MODULE__{type: :model_response} = event), do: clear(event, [:response])
   def strip_content(%__MODULE__{type: :tool_call_started} = event), do: clear(event, [:args])
   def strip_content(%__MODULE__{type: :tool_call_finished} = event), do: clear(event, [:content])

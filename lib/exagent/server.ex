@@ -93,7 +93,7 @@ defmodule ExAgent.Server do
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
                     max_input_bytes max_pending_bytes max_history_bytes continuation observability
-                    event_buffer)a
+                    event_buffer idle_timeout hibernate_after missing)a
   # Usage limits belong to the agent definition; a run cannot replace them.
   @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas estimate_cost
                                 deadline max_concurrent_requests permissions approve)a
@@ -111,6 +111,10 @@ defmodule ExAgent.Server do
               usage: Usage.sum([]),
               status: :idle,
               current: nil,
+              last_activity: nil,
+              idle_timeout: :infinity,
+              idle_timer: nil,
+              attachments: %{},
               pending: :queue.new(),
               max_pending: 8,
               pending_bytes: 0,
@@ -165,6 +169,10 @@ defmodule ExAgent.Server do
 
   Only Store `:not_found` starts a new conversation. A Store load failure or an
   invalid or incompatible snapshot returns `{:error, {:restore_failed, reason}}`.
+  Set `missing: :error` to return `{:error, :not_found}` for an absent conversation.
+  A finite `:idle_timeout` requires a Store. After the last activity, eviction
+  waits for confirmed persistence, empty work and no attached processes.
+  `:hibernate_after` controls OTP hibernation. Both timeouts default to infinity.
 
   Payload admission options are `:max_input_bytes` (1MiB), `:max_pending_bytes`
   and `:max_history_bytes` (8MiB each), integers1..64MiB. Bytes mean uncompressed
@@ -190,7 +198,8 @@ defmodule ExAgent.Server do
           raise ArgumentError, "unknown or duplicate Server options: #{inspect(keys)}"
       end
 
-    GenServer.start_link(__MODULE__, prepare!(opts), name: name)
+    hibernate = ExAgent.CallTimeout.validate!(Keyword.get(opts, :hibernate_after, :infinity))
+    GenServer.start_link(__MODULE__, prepare!(opts), name: name, hibernate_after: hibernate)
   end
 
   @doc """
@@ -267,7 +276,13 @@ defmodule ExAgent.Server do
   Use `abort_run/3` to target a specific active run.
   """
   def abort(server, opts \\ []),
-    do: ServerCall.call(server, :abort, control_timeout!(opts, 5_000), :result_unconfirmed)
+    do:
+      ServerCall.call(
+        server,
+        {:activity, :abort},
+        control_timeout!(opts, 5_000),
+        :result_unconfirmed
+      )
 
   @doc """
   Cancel the active run identified by the `run_id` from its `:run_started` event.
@@ -277,7 +292,7 @@ defmodule ExAgent.Server do
   """
   def abort_run(server, run_id, opts \\ []) do
     timeout = control_timeout!(opts, 5_000)
-    ServerCall.call(server, {:abort_run, run_id}, timeout, :result_unconfirmed)
+    ServerCall.call(server, {:activity, {:abort_run, run_id}}, timeout, :result_unconfirmed)
   end
 
   @doc """
@@ -287,11 +302,17 @@ defmodule ExAgent.Server do
   """
   def set_model(server, model, opts \\ []) do
     timeout = control_timeout!(opts, 5_000)
-    ServerCall.call(server, {:set_model, model}, timeout, :result_unconfirmed)
+    ServerCall.call(server, {:activity, {:set_model, model}}, timeout, :result_unconfirmed)
   end
 
   def history(server), do: GenServer.call(server, :history)
   def usage(server), do: GenServer.call(server, :usage)
+
+  @doc "Keep this Server active while the attached process lives (up to 1024 distinct pids)."
+  def attach(server, pid) when is_pid(pid), do: GenServer.call(server, {:attach, pid})
+
+  @doc "Remove a process attachment. Repeated detachments are harmless."
+  def detach(server, pid) when is_pid(pid), do: GenServer.call(server, {:detach, pid})
 
   @doc "Report the server's agent ID, namespace, emitter, queue and persistence status."
   def health(server), do: GenServer.call(server, :health)
@@ -352,7 +373,13 @@ defmodule ExAgent.Server do
   """
   def decide(server, target, decision, opts) do
     ExAgent.Continuation.decide_options!(target, decision, opts)
-    ServerCall.call(server, {:decide, target, decision, opts}, :infinity, :result_unconfirmed)
+
+    ServerCall.call(
+      server,
+      {:activity, {:decide, target, decision, opts}},
+      :infinity,
+      :result_unconfirmed
+    )
   end
 
   @doc """
@@ -368,7 +395,7 @@ defmodule ExAgent.Server do
 
     ServerCall.call(
       server,
-      {:supply_result, call, supplied, opts},
+      {:activity, {:supply_result, call, supplied, opts}},
       :infinity,
       :result_unconfirmed
     )
@@ -385,7 +412,7 @@ defmodule ExAgent.Server do
   def resume(server, opts \\ []) do
     opts = request_options!(opts, @resume_options)
     timeout = ExAgent.CallTimeout.validate!(Keyword.get(opts, :timeout, :infinity))
-    call!(server, {:resume, opts}, timeout, :result_unconfirmed)
+    call!(server, {:activity, {:resume, opts}}, timeout, :result_unconfirmed)
   end
 
   defp request_options!(opts, allowed) do
@@ -483,6 +510,13 @@ defmodule ExAgent.Server do
     end
 
     store = scoped_store!(opts[:store], namespace)
+    idle_timeout = ExAgent.CallTimeout.validate!(Keyword.get(opts, :idle_timeout, :infinity))
+
+    if idle_timeout != :infinity and is_nil(store),
+      do: invalid!(:idle_timeout, "requires a Store")
+
+    missing = Keyword.get(opts, :missing, :create)
+    unless missing in [:create, :error], do: invalid!(:missing, "must be :create or :error")
     metadata = Keyword.get(opts, :metadata, %{})
     unless is_map(metadata), do: invalid!(:metadata, "must be a map")
 
@@ -518,6 +552,8 @@ defmodule ExAgent.Server do
       agent_id: id,
       namespace: namespace,
       store: store,
+      idle_timeout: idle_timeout,
+      missing: missing,
       pubsub: pubsub!(opts[:pubsub]),
       metadata: metadata,
       snapshot_metadata: snapshot_metadata,
@@ -569,6 +605,7 @@ defmodule ExAgent.Server do
     %{store: store, agent_id: id, agent: agent, limits: limits} = prepared
 
     with {:ok, restored} <- load_runtime_state(store, id, prepared.continuation, agent),
+         false <- prepared.missing == :error and Map.get(restored, :absent, false),
          :ok <- size_limit(restored.history, limits.max_history_bytes, :history_too_large),
          :ok <- ExAgent.Retention.check(restored.usage, ExAgent.Retention.usage_bytes(), :usage) do
       :ok = ExAgent.Runtime.Index.register(:server, prepared.namespace, id)
@@ -589,6 +626,7 @@ defmodule ExAgent.Server do
          topic: Event.agent_topic(id, prepared.namespace),
          pubsub: prepared.pubsub,
          store: store,
+         idle_timeout: prepared.idle_timeout,
          observability: prepared.observability,
          max_pending: prepared.max_pending,
          max_input_bytes: limits.max_input_bytes,
@@ -598,15 +636,45 @@ defmodule ExAgent.Server do
          snapshot_metadata: prepared.snapshot_metadata,
          event_buffer: prepared.event_buffer,
          emitter_id: generate_id("emitter_")
-       }}
+       }
+       |> activity()}
     else
+      true -> {:stop, :not_found}
       {:error, reason} -> {:stop, {:restore_failed, reason}}
     end
   end
 
   @impl true
   def handle_call({:observed, command, context}, from, state) do
-    Observability.with_context(context, fn -> handle_call(command, from, state) end)
+    Observability.with_context(context, fn -> handle_call(command, from, activity(state)) end)
+  end
+
+  def handle_call({:activity, command}, from, state),
+    do: handle_call(command, from, activity(state))
+
+  def handle_call({:attach, pid}, _from, state) do
+    cond do
+      Map.has_key?(state.attachments, pid) ->
+        {:reply, :ok, state}
+
+      map_size(state.attachments) >= 1024 ->
+        {:reply, {:error, :too_many_attachments}, state}
+
+      true ->
+        attachments = Map.put(state.attachments, pid, Process.monitor(pid))
+        {:reply, :ok, activity(%{state | attachments: attachments})}
+    end
+  end
+
+  def handle_call({:detach, pid}, _from, state) do
+    case Map.pop(state.attachments, pid) do
+      {nil, _} ->
+        {:reply, :ok, state}
+
+      {ref, attachments} ->
+        Process.demonitor(ref, [:flush])
+        {:reply, :ok, activity(%{state | attachments: attachments})}
+    end
   end
 
   def handle_call({:runtime_info, limit, cursor}, _from, state) do
@@ -650,8 +718,8 @@ defmodule ExAgent.Server do
            },
            events: events,
            process: ExAgent.Runtime.process_stats(),
-           idle_ms: nil,
-           attachments: nil
+           idle_ms: idle_ms(state),
+           attachments: map_size(state.attachments)
          }}
       end
 
@@ -879,7 +947,7 @@ defmodule ExAgent.Server do
     state = finish(state, result, :server_request_cancelled, :last_progress)
 
     if state.status == :superseded,
-      do: {:stop, {:shutdown, :superseded}, {:error, :superseded}, state},
+      do: {:stop, {:shutdown, :superseded}, {:error, state.checkpoint_error}, state},
       else: {:reply, :ok, state}
   end
 
@@ -946,7 +1014,7 @@ defmodule ExAgent.Server do
             do: {:queue.in_r({entry, bytes}, state.pending), :front},
             else: {:queue.in({entry, bytes}, state.pending), :back}
 
-        state = %{state | pending: pending, pending_bytes: state.pending_bytes + bytes}
+        state = activity(%{state | pending: pending, pending_bytes: state.pending_bytes + bytes})
         request = %{run_id: nil, request_id: id}
         state = broadcast(state, :server_request_queued, request, %{position: position})
         {:reply, {:ok, id}, state}
@@ -1092,12 +1160,52 @@ defmodule ExAgent.Server do
     end
   end
 
+  def handle_info({:DOWN, ref, :process, pid, _}, %{attachments: attachments} = state)
+      when :erlang.map_get(pid, attachments) == ref do
+    {:noreply, activity(%{state | attachments: Map.delete(attachments, pid)})}
+  end
+
+  def handle_info({:timeout, ref, :idle}, %{idle_timer: ref} = state) do
+    state = %{state | idle_timer: nil}
+    remaining = state.idle_timeout - idle_ms(state)
+
+    cond do
+      state.status not in [:idle, :paused] or state.current != nil or
+        not :queue.is_empty(state.pending) or map_size(state.attachments) > 0 or
+        state.checkpoint_error != nil or state.continuation_checkpoint != nil ->
+        {:noreply, state}
+
+      remaining > 0 ->
+        {:noreply, schedule_idle(state, remaining)}
+
+      true ->
+        {:stop, {:shutdown, :idle}, stopped(state, :idle)}
+    end
+  end
+
   def handle_info(_, state), do: {:noreply, state}
+
+  defp idle_ms(state), do: System.monotonic_time(:millisecond) - state.last_activity
+
+  defp activity(state) do
+    state = %{state | last_activity: System.monotonic_time(:millisecond)}
+
+    if state.idle_timer == nil and state.idle_timeout != :infinity,
+      do: schedule_idle(state, state.idle_timeout),
+      else: state
+  end
+
+  defp schedule_idle(state, delay),
+    do: %{state | idle_timer: :erlang.start_timer(delay, self(), :idle)}
+
+  defp stopped(state, reason),
+    do: broadcast(state, :server_stopped, %{request_id: nil}, %{reason: reason})
 
   defp finish_info(%{status: :superseded} = state), do: {:stop, {:shutdown, :superseded}, state}
   defp finish_info(state), do: {:noreply, state}
 
   defp start_run(state, prompt, opts, reply_to, resume \\ nil) do
+    state = activity(state)
     prompt = detach_prompt(prompt)
     id = request_id(opts)
 
@@ -1271,7 +1379,7 @@ defmodule ExAgent.Server do
       end
 
     {outcome, state, status} = apply_run_outcome(state, outcome, observation_source)
-    state = reconcile.(%{state | current: nil, status: status})
+    state = activity(reconcile.(%{state | current: nil, status: status}))
 
     Observability.run_result(cur.observation, outcome, observation_source)
     Observability.finish(cur.observation, outcome)
@@ -1319,6 +1427,7 @@ defmodule ExAgent.Server do
           broadcast(acc, :server_request_cancelled, %{request_id: opts[:request_id]}, payload)
       end
     )
+    |> stopped(:superseded)
   end
 
   defp fenced_record(state) do
@@ -1769,7 +1878,7 @@ defmodule ExAgent.Server do
     }
 
   defp load_state(nil, _),
-    do: {:ok, %{history: [], usage: Usage.sum([]), revision: 0}}
+    do: {:ok, %{history: [], usage: Usage.sum([]), revision: 0, absent: true}}
 
   defp load_state(store, id) do
     case Store.load_agent_snapshot(store, id) do
@@ -1873,6 +1982,7 @@ defmodule ExAgent.Server do
           if(
             type in [
               :server_request_queued,
+              :server_stopped,
               :server_request_cancelled,
               :approval_decided,
               :deferred_result_supplied
@@ -1887,7 +1997,7 @@ defmodule ExAgent.Server do
         namespace: state.namespace,
         request_id: cur.request_id,
         payload: payload,
-        metadata: state.metadata
+        metadata: if(type == :server_stopped, do: %{}, else: state.metadata)
       )
 
     case PubSub.broadcast(state.pubsub, state.topic, event) do

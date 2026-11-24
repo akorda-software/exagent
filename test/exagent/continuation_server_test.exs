@@ -247,11 +247,48 @@ defmodule ExAgent.ContinuationServerTest do
         assert {:error, :superseded} = Server.chat(other, "loser")
       end
 
+      assert_receive {:exagent_event,
+                      %Event{type: :server_stopped, payload: %{reason: :superseded}}}
+
       assert_receive {:DOWN, ^mon, :process, ^other, {:shutdown, :superseded}}
       assert {:ok, ^record} = Server.continuation(winner)
       refute_received {:model, _}
       refute_received :effect
     end
+  end
+
+  test "Conversations retries a fenced turn and restores a paused approval", %{store: store} do
+    alias ExAgent.Conversations
+    key = {"server-c7", "managed"}
+    opts = [agent: agent(self()), continuation: config(), store: store]
+
+    start_supervised!(
+      {Conversations,
+       name: __MODULE__.Chats, server: fn _ -> opts end, partitions: 1, idle_timeout: 500}
+    )
+
+    {:ok, stale} = Conversations.ensure(__MODULE__.Chats, key)
+
+    winner =
+      start_supervised!({Server, opts ++ [agent_id: elem(key, 1), namespace: elem(key, 0)]})
+
+    assert {:ok, _} = Server.chat(winner, "first")
+    assert_received :effect
+    assert {:ok, _} = Conversations.call(__MODULE__.Chats, key, &Server.chat(&1, "next"))
+    refute Process.alive?(stale)
+    refute_received :effect
+
+    paused_key = {"server-c7", "managed-paused"}
+    {:ok, paused} = Conversations.ensure(__MODULE__.Chats, paused_key)
+    mon = Process.monitor(paused)
+
+    assert {:ok, %{status: :paused}} =
+             Server.chat(paused, "review", permissions: Permissions.new!(default: :ask))
+
+    assert_receive {:DOWN, ^mon, :process, ^paused, {:shutdown, :idle}}, 3000
+    {:ok, restored} = Conversations.ensure(__MODULE__.Chats, paused_key, create: false)
+    assert %{status: :paused} = Server.health(restored)
+    refute_received :effect
   end
 
   test "direct resume supersedes the paused Server", %{store: store} do

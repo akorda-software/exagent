@@ -104,6 +104,22 @@ defmodule ExAgent.ServerCheckpointContractTest do
     refute_receive {:exagent_event, %Event{type: :run_finished}}
   end
 
+  test "idle eviction waits for confirmation of a failed checkpoint" do
+    store = store({:error, :offline})
+
+    server =
+      start_supervised!(
+        {Server, [agent: ExAgent.new(model: %Test{}), idle_timeout: 80] ++ opts(store)}
+      )
+
+    mon = Process.monitor(server)
+    assert {:error, %CheckpointError{}} = Server.chat(server, "persist")
+    refute_receive {:DOWN, ^mon, _, _, _}, 180
+    mode(store, :ok)
+    assert :ok = Server.checkpoint(server)
+    assert_receive {:DOWN, ^mon, _, _, {:shutdown, :idle}}, 1500
+  end
+
   test "a snapshot save conflict returns the completed outcome and stops the Server" do
     store = store({:error, :superseded})
     server = server(store)
@@ -113,6 +129,24 @@ defmodule ExAgent.ServerCheckpointContractTest do
              Server.chat(server, "go")
 
     assert_receive {:DOWN, ^monitor, :process, ^server, {:shutdown, :superseded}}
+  end
+
+  test "aborting a snapshot writer retains a post-execution checkpoint conflict" do
+    owner = self()
+
+    model = %Test{
+      script: [
+        fn ->
+          send(owner, :started)
+          Process.sleep(:infinity)
+        end
+      ]
+    }
+
+    server = server(store({:error, :superseded}), model)
+    {:ok, _} = Server.send_message(server, "start")
+    assert_receive :started
+    assert {:error, %CheckpointError{reason: :superseded}} = Server.abort(server)
   end
 
   for failure <- [{:error, :disk_full}, :raise, :exit, :invalid_return] do

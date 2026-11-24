@@ -11,6 +11,12 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Local conversations** — Supervise `ExAgent.Conversations` for keyed lazy
+  restore, attachment-aware idle eviction and OTP hibernation. Standalone
+  Servers can opt in with a Store and finite `:idle_timeout`. Runtime v1 now
+  returns integer `idle_ms` and `attachments`. Handle the new `:server_stopped`
+  event and retain checkpoint conflicts on abort for reconciliation.
+
 - **Changed** — Replace `kind: :unapproved` with `requires_approval: true`.
   Marked tools need a synchronous approval or a durable review even under an
   allow rule. Without either they are denied. Compose inventories with

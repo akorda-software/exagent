@@ -505,3 +505,11 @@ model map with `extra: %{wire: %{protocol: "openai_chat"}}`. A text conversation
 saved by 2.x on such a model reports `{:continuation_mismatch, :target}` under
 the new profile: continue it with `profile: :text_v1`, or send it as portable
 history with `foreign_history: :portable`.
+
+### Conversation lifecycle in 3.0
+
+Applications can adopt the local manager per conversation using their existing
+Store, namespace and agent ID. Event consumers with exhaustive matching must
+handle `:server_stopped` with reason `:idle` or `:superseded`. When abort
+returns a superseded `CheckpointError`, reconcile its retained outcome. Runtime
+inspection clients now receive integer elapsed milliseconds and attachment counts.

@@ -666,6 +666,12 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 ## 7. Runtime con estado, eventos y observabilidad
 
+Conversations activa un Server temporal por clave local. Por defecto hiberna
+tras 15 segundos y para tras 15 minutos de inactividad confirmada en idle o
+paused. Trabajo actual o en cola, checkpoints pendientes y pids adjuntos
+impiden la parada. Las lecturas no cuentan como actividad. Runtime v1 expone
+el tiempo monotónico transcurrido en milisegundos y el número de adjuntos.
+
 Runtime v1 enumera Server, Session y Jobs por nodo, kind y namespace. El detalle
 consulta memoria y proyecta antes del salto de nodo. Solo `pending/2` consulta
 el Store. El host autoriza al operador y controla cualquier MFA de redacción.
@@ -1429,6 +1435,16 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Activación local y ciclo de vida (F3.1, F3.3)
+
+El registro manual no resolvía la carrera de arranque ni el crecimiento de
+procesos ociosos. Conversations usa hijos temporales y restaura bajo demanda
+desde el Store. Un Server independiente conserva el timeout infinito. El evento
+`:server_stopped` comunica `:idle` o `:superseded`. Los conflictos de checkpoint
+mantienen el resultado para reconciliación, también al abortar un turno.
+No cambia el formato persistido. Evidencia en las pruebas de Conversations,
+Server, continuaciones y Runtime. El registro entre nodos queda para 3.1.
 
 ### 2026-11-24 — Identidad y aprobación de toolsets (F5)
 

@@ -77,7 +77,12 @@ defmodule ExAgent.RuntimeTest do
     assert {:ok, info} = Runtime.info(server, events: 256)
     assert info.usage == Server.usage(server)
     assert %{count: 2, last_role: :response} = info.history
-    assert info.idle_ms == nil and info.attachments == nil
+    assert is_integer(info.idle_ms) and info.idle_ms >= 0
+    assert info.attachments == 0
+    :ok = Server.attach(server, self())
+    assert {:ok, %{attachments: 1}} = Runtime.info(server, content: false)
+    :ok = Server.detach(server, self())
+    assert {:ok, %{attachments: 0}} = Runtime.info(server, content: false)
     assert Enum.all?(info.events.items, &(&1.metadata == %{}))
     private?(info)
     check_status(Server, server)

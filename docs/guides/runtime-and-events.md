@@ -59,7 +59,41 @@ rejects a `:request_id` option. Read the record
 with `Continuation.get/2` and [recover an expired claim](durability-and-approvals.md#recover-uncertainty-explicitly)
 before deciding whether to resume the same execution.
 
-To reach the same conversation after a supervised restart, add
+For lazy local activation, supervise a named conversation manager and use a key
+from the application's trusted namespace and stable agent ID.
+
+```elixir
+children = [
+  {ExAgent.Conversations, name: MyApp.Chats,
+   server: fn _key -> [agent: ExAgent.new(model: "test"), store: :ets] end}
+]
+
+# After the application supervisor starts these children
+key = {"docs-workspace", "docs-conversation"}
+ExAgent.Conversations.call(MyApp.Chats, key, &ExAgent.Server.chat(&1, "Hello!"))
+```
+
+Concurrent callers get the same local owner. A crashed or evicted owner is
+restored on the next activation. Pass `create: false` to require an existing
+owner or stored conversation. The factory can also be `{module, function, args}`,
+with the key prepended to the arguments. Its namespace and ID must match the key.
+Use one Server operation per `call/4` callback. It can retry once after
+non-delivery or a pre-execution fence. Reconcile an unconfirmed reply or a
+snapshot conflict before issuing another operation.
+
+The manager defaults to 15 minutes before eviction and 15 seconds before OTP
+hibernation. Standalone Servers default to infinite idle and hibernation
+timeouts. A finite `idle_timeout` requires a Store. Eviction waits for an idle
+or paused Server with confirmed persistence, no queued or active work, and no
+attachments. It emits `:server_stopped` with reason `:idle` and exits with
+`{:shutdown, :idle}`. A fenced owner emits the same event with `:superseded`.
+Use `Server.attach(pid, self())` to keep a viewer's conversation active and
+`Server.detach(pid, self())` when the viewer leaves. A viewer's death releases
+its attachment. Each owner admits up to 1024 distinct viewers. Runtime.info
+reports elapsed milliseconds since activity and the current attachment count.
+Reading the projection or history leaves the idle deadline intact.
+
+To name a Server directly under AgentSupervisor, add
 `{Registry, keys: :unique, name: MyApp.Conversations}` to your application's
 supervision tree. Pass `name: {:via, Registry, {MyApp.Conversations, {namespace, id}}}`
 to `start_agent/1` and use that via tuple when calling `Server.chat/3`.

@@ -31,7 +31,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 - **Fase actual:** N1, N2, K0–K5, K7.1–K7.4, K7.6 y K9 integradas, junto con
   K8 W1/W2/W4/W5 y F4 E1–E3 y prompt del juez. K6 C1–C5 implementados;
   la demo C6 sigue pendiente. F3.2, F5, K8 W3/W6 y F2 Runtime v1 implementados.
-  Siguen el ciclo de vida y Conversations (F3.1/F3.3). Gemini (K7.5) pasa a 3.1.
+  Implementados el ciclo de vida y Conversations local. F3.4 y Gemini (K7.5) pasan a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -61,7 +61,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F2 Runtime v1, F3.2, F4 E1–E3 y prompt, y F5 implementados; resto pendiente |
+| F1–F5 Funciones de adopción | F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados; resto pendiente |
 | G1–G4 Puertas de publicación | pendiente |
 
 ## Orden y dependencias
@@ -717,7 +717,7 @@ decisiones del coordinador: [F1](specs/F1-installer.md), [F2](specs/F2-dashboard
 **F3.2 hecho.** Valla al abrir/reanudar y CAS de snapshots en ETS y Postgres.
 Evidencia en `continuation_server_test.exs` (dos escritores, carrera de create,
 cancelación de cola y resume directo), `store_test.exs` y `store/postgres_test.exs`
-(revisión obsoleta e idempotencia). Quedan F3.1, F3.3 y F3.4.
+(revisión obsoleta e idempotencia).
 En main, `bin/check --partitions 9` pasó con 2.375 pruebas y 36 exclusiones,
 incluidos los gates de documentación y paquete
 (`.exagent-local/checks/20261124T111618Z-942430/`). Las siete pruebas del
@@ -734,9 +734,14 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   En main con F5, `bin/check --partitions 9` pasó con 2.391 pruebas y 36
   exclusiones; ExDoc, enlaces, identidad y aislamiento del TAR pasaron en
   `.exagent-local/checks/20261124T114507Z-1184620/`.
-- **F3. Conversaciones como procesos.** Obtener o arrancar por clave,
-  activación perezosa desde el Store, hibernación por inactividad y registro
-  distribuible.
+- **F3.1 y F3.3 implementados.** Activación local, hibernación, adjuntos y
+  parada por inactividad. Evidencia en `conversations_test.exs` (100 llamadas
+  concurrentes, crash, cola y timeout), `continuation_server_test.exs`
+  (restauración pausada y reintento tras valla), `server_checkpoint_contract_test.exs`
+  (checkpoint pendiente) y `runtime_test.exs` (proyección). Registro global F3.4 en 3.1.
+  En main, `bin/check --partitions 9` pasó con 2.400 pruebas y 36 exclusiones.
+  Pasaron ExDoc, enlaces, comparación byte a byte del TAR y aislamiento del
+  paquete (`.exagent-local/checks/20261124T120146Z-1337631/`). Sigue F1.
 - **F4. Evals para CI.** E1–E3 y prompt implementados: cassette en Model, replay con guard, runner, informe v1 y gate de baseline. Evidencia offline: `test/exagent/eval_fixture_test.exs` y `test/exagent/eval_test.exs`. Quedan estadística pareada, `pass^k`, uso del juez, aviso de modelo compartido y calibración.
 - **F5. Toolsets componibles.** `prefix/2`, `filter/2`, `rename/2` y
   `require_approval/2`, que resuelven los nombres duplicados entre servidores
