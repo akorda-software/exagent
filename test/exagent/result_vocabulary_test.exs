@@ -317,7 +317,7 @@ defmodule ExAgent.ResultVocabularyTest do
     test "Composition reports :succeeded for the result and each step" do
       store = store()
 
-      {:ok, definition} =
+      definition =
         Composition.new(
           id: "sequence",
           version: "1",
@@ -334,12 +334,12 @@ defmodule ExAgent.ResultVocabularyTest do
     test "Flow reports :succeeded for the result, steps, branches and merge input" do
       store = store()
 
-      {:ok, definition} =
+      definition =
         Flow.new(
           id: "parallel",
           version: "1",
           kind: :parallel,
-          branches: [leaf("A", ["A out"]), leaf("B", ["B out"])]
+          steps: [leaf("A", ["A out"]), leaf("B", ["B out"])]
         )
 
       assert {:ok, result} = Flow.run(definition, "in", continuation: workflow_config(store))
@@ -491,10 +491,10 @@ defmodule ExAgent.ResultVocabularyTest do
     test "Composition and Flow step options are run/3 options under its rules" do
       store = store()
       owner = self()
-      {:ok, sequence} = Composition.new(id: "seq", version: "1", steps: [leaf("A", ["A out"])])
+      sequence = Composition.new(id: "seq", version: "1", steps: [leaf("A", ["A out"])])
 
-      {:ok, flow} =
-        Flow.new(id: "par", version: "1", kind: :parallel, branches: [leaf("A", ["A out"])])
+      flow =
+        Flow.new(id: "par", version: "1", kind: :parallel, steps: [leaf("A", ["A out"])])
 
       invalid = [
         [on_event: fn event -> send(owner, {:event, event.type}) end],
@@ -504,11 +504,12 @@ defmodule ExAgent.ResultVocabularyTest do
       ]
 
       for {module, definition} <- [{Composition, sequence}, {Flow, flow}], options <- invalid do
-        assert {:error, %RunError{reason: :invalid_composition_options}} =
-                 module.run(definition, "in",
-                   continuation: workflow_config(store),
-                   step_options: %{"A" => options}
-                 )
+        assert_raise ArgumentError, fn ->
+          module.run(definition, "in",
+            continuation: workflow_config(store),
+            step_options: %{"A" => options}
+          )
+        end
 
         assert {:error, :not_found} = Store.load_record(store, :agent, "workflow")
       end

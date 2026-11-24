@@ -612,7 +612,7 @@ defmodule ExAgent.Eval do
   or no `:times`, at least one call must match. Use `:name` to label the score.
   Unknown or duplicate options raise `ArgumentError` at construction.
   By default this evaluator counts the target's `:new_messages`. A Composition
-  or Flow root has an empty list. Pass `step: "id"` to count calls in the
+  or Flow requires an explicit step. Pass `step: "id"` to count calls in the
   retained `:messages` of that direct step or branch, including history from
   before a resume. A declared step that never started has an empty history.
   A function target using this option must supply a `:steps` list with exactly
@@ -669,6 +669,9 @@ defmodule ExAgent.Eval do
       end
     end)
   end
+
+  defp tool_history!(%{result: %{steps: _}}, nil),
+    do: raise(ArgumentError, "tool_called requires :step for a workflow")
 
   defp tool_history!(%{result: %{new_messages: messages}}, nil) when is_list(messages),
     do: validate_history!(messages, ":new_messages")
@@ -796,7 +799,7 @@ defmodule ExAgent.Eval do
   `:messages` must be a list of ExAgent messages. In imported histories,
   a notice identifies model response parts omitted by the runtime.
 
-  Pass `step: "id"` to review the overall answer using only that direct step's
+  Workflow results require `:step`. Pass `step: "id"` to review the overall answer using only that direct step's
   retained transcript. The task and expected answer still come from the case.
   A declared step with an empty history is identified in the prompt. A missing
   or duplicate ID or an invalid selected history records a grading error before
@@ -862,6 +865,9 @@ defmodule ExAgent.Eval do
       end
     end)
   end
+
+  defp judge_transcript!(%{result: %{steps: _}}, nil, _),
+    do: raise(ArgumentError, "judge requires :step for a workflow")
 
   defp judge_transcript!(%{result: %{messages: messages}}, nil, max_bytes) do
     unless is_list(messages),

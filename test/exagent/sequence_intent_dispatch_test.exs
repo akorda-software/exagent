@@ -133,7 +133,7 @@ defmodule ExAgent.SequenceIntentDispatchTest do
         }
       end
 
-    {:ok, definition} = Composition.new(id: "intent", version: "1", steps: steps)
+    definition = Composition.new(id: "intent", version: "1", steps: steps)
     {definition, agent}
   end
 

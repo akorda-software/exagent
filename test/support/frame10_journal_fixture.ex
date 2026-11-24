@@ -21,8 +21,8 @@ defmodule ExAgent.Frame10JournalFixture do
       model_codec: %{dump: fn _ -> raise "no codec" end, load: fn _, _ -> raise "no codec" end}
     }
 
-    {:ok, definition} = Composition.new(id: "journal", version: "1", steps: [step])
-    {:ok, binding} = Composition.binding(definition)
+    definition = Composition.new(id: "journal", version: "1", steps: [step])
+    binding = Composition.binding(definition)
     schema = String.duplicate("a", 64)
 
     calls =

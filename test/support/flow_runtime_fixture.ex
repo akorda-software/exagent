@@ -14,14 +14,14 @@ defmodule ExAgent.FlowRuntimeFixture do
     # First in the list, so its after hook runs last (after hooks run in reverse).
     a = %{a | agent: %{a.agent | capabilities: [%FatalAfter{} | a.agent.capabilities]}}
 
-    {:ok, flow} =
+    flow =
       Flow.new(
         id: "flow-vm",
         version: "1",
         kind: :parallel,
         max_concurrency: 3,
         failure_policy: :collect,
-        branches: [a | rest]
+        steps: [a | rest]
       )
 
     {flow, catalog}

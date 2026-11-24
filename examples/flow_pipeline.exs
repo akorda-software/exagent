@@ -27,14 +27,14 @@ defmodule ExAgent.Examples.FlowPipeline do
           )
         )
 
-      {:ok, router} =
+      router =
         Flow.new(
           id: "router",
           version: "1",
           kind: :router,
-          select: fn _ -> "selected" end,
+          select: fn _ -> {:ok, "selected"} end,
           select_version: "1",
-          branches: [unused, route]
+          steps: [unused, route]
         )
 
       router_config = config(store, "router")
@@ -84,14 +84,14 @@ defmodule ExAgent.Examples.FlowPipeline do
         }
       ]
 
-      {:ok, parallel} =
+      parallel =
         Flow.new(
           id: "parallel",
           version: "1",
           kind: :parallel,
           max_concurrency: 2,
           failure_policy: :collect,
-          branches: [branch("A", a), branch("B", b)]
+          steps: [branch("A", a), branch("B", b)]
         )
 
       parallel_config = config(store, "parallel")

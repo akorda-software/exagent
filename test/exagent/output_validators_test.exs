@@ -205,7 +205,7 @@ defmodule ExAgent.OutputValidatorsTest do
         }
       }
 
-      {:ok, definition} =
+      definition =
         ExAgent.Coordination.Composition.new(id: "sequence", version: "1", steps: [step])
 
       config = %{

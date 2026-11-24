@@ -91,19 +91,19 @@ defmodule ExAgent.PublishedContinuationFixture do
       step("B", agent(owner, [calls([{"b-effect", "b"}]), "B output"], ["b-effect"]))
     ]
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
     {definition, composition_options(store, "sequence")}
   end
 
   # Parallel flow with branch B paused (Frame 11).
   def flow(owner, store) do
-    {:ok, definition} =
+    definition =
       Flow.new(
         id: "flow",
         version: "1",
         kind: :parallel,
         max_concurrency: 2,
-        branches: [
+        steps: [
           step("A", agent(owner, ["A done"], [])),
           step("B", agent(owner, [calls([{"b-effect", "b"}]), "B done"], ["b-effect"]))
         ]

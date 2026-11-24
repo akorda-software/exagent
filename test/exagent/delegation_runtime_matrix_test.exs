@@ -142,7 +142,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
           }
         )
 
-      {:ok, definition} = Composition.new(id: "ack", version: "1", steps: [step("A", agent)])
+      definition = Composition.new(id: "ack", version: "1", steps: [step("A", agent)])
 
       assert {:error, %RunError{partial: partial}} =
                Composition.run(definition, "input", continuation: %{c.config | store: store})
@@ -231,7 +231,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
         }
       end
 
-    {:ok, definition} = Composition.new(id: "multiple", version: "1", steps: [step("A", agent)])
+    definition = Composition.new(id: "multiple", version: "1", steps: [step("A", agent)])
 
     assert {:ok, %{status: :succeeded, output: "parent done"} = result} =
              Composition.run(definition, "input",
@@ -423,7 +423,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
       }
     ]
 
-    {:ok, definition} =
+    definition =
       Composition.new(id: "current-slot", version: "1", steps: [step("B", parent)])
 
     assert {:ok, %{status: :paused}} =
@@ -490,7 +490,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
         }
       )
 
-    {:ok, definition} =
+    definition =
       Composition.new(id: "recover-slot", version: "1", steps: [step("B", agent)])
 
     assert {:error, %RunError{partial: partial}} =
@@ -612,7 +612,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
         }
       ]
 
-      {:ok, definition} =
+      definition =
         Composition.new(id: "retained-child", version: "1", steps: [step("A", agent)])
 
       assert {:error, %RunError{}} =

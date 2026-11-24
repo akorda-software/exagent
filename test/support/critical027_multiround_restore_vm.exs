@@ -81,14 +81,14 @@ defmodule ExAgent.Critical027MultiroundRestoreVM do
     a = branch("A", [old_model, old_model, final.("A")], [tool("a1"), tool("a2")])
     b = branch("B", [old_model, final.("B")], [tool("b1")])
 
-    {:ok, flow} =
+    flow =
       Flow.new(
         id: "two-round-parallel",
         version: "1",
         kind: :parallel,
         failure_policy: :collect,
         max_concurrency: 2,
-        branches: [a, b]
+        steps: [a, b]
       )
 
     config = %{

@@ -48,7 +48,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K5 Event v2, stream tipado y telemetría | pendiente |
 | K6 Aprobación e interrupciones v2 | pendiente |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 (K7.5 Gemini y K7.6 salida/`Result`: 3.1 o tras K5; K7.7 real: G3) |
-| K8 Workflows | pendiente |
+| K8 Workflows | W1, W2, W4 y W5 implementados; W3 y W6 tras K6 |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | pendiente |
 | G1–G4 Puertas de publicación | pendiente |
@@ -550,22 +550,15 @@ cabeceras del archivo (miembros y modos iguales: orden de directorios en
 tmpfs) y `package-isolation`, lanzado a mano sobre ese paquete, pasa
 (`package-isolation.manual.log`).
 
-### K8. Workflows — pendiente
+### K8. Workflows — parcial
 
-Propuesta: [specs/K8-workflows.md](specs/K8-workflows.md) (cortes W1–W6; Composition y Flow
-estables con SemVer; workflows en código journalizados en 3.x).
-
-- **Estabilidad de Composition y Flow:** se declaran estables con SemVer o se
-  marcan como experimentales fuera del congelado. En los dos casos llevan
-  `@doc` y `@spec` completos (A6).
-- **Vocabulario común:** la clave `:steps`, errores simétricos y
-  `error_step_id` en las ramas de Flow. Los callbacks devuelven `{:ok, v} |
-  {:error, r}`.
-- **Resultado:** sin `model: nil`, `messages: []` ni `new_messages: []` en la
-  raíz. Eval exige `:step` cuando el resultado tiene pasos. `steps` incluye el
-  error.
-- **Workflows en código con pasos journalizados:** se decide si van en 3.0 o
-  en 3.x (I:orchestration 5).
+[Contrato y cortes](specs/K8-workflows.md). W1, W2, W4 y W5 implementados:
+Composition y Flow estables con SemVer, frontera de opciones antes del Store,
+callbacks etiquetados, Eval por paso y restauración defensiva. Los workflows en
+código con pasos journalizados quedan para 3.x.
+Evidencia offline: `composition_definition_test`, `flow_runtime_test`, `sequence_run_test`,
+`eval_test` y `published_continuation_restore_test` (Frame10/11 de 2.3).
+Pendientes W3 (proyección y errores simétricos) tras K6 C2 y W6 (schema en 10/11) tras K6 C3.
 
 ### K9. Runtime con estado — hecho
 

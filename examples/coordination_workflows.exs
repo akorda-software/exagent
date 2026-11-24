@@ -33,17 +33,17 @@ defmodule ExAgent.Examples.CoordinationWorkflows do
       %Reading{amount: 7} = extracted.output
       1 = :atomics.get(counts, 1)
 
-      {:ok, router} =
+      router =
         Flow.new(
           id: "specialists",
           version: "1",
           kind: :router,
           select_version: "1",
           select: fn
-            "checked" -> "checked"
-            _ -> "draft"
+            "checked" -> {:ok, "checked"}
+            _ -> {:ok, "draft"}
           end,
-          branches: [
+          steps: [
             branch("draft", specialist(counts, 2, "draft")),
             branch("checked", specialist(counts, 3, "checked"))
           ]
@@ -72,7 +72,7 @@ defmodule ExAgent.Examples.CoordinationWorkflows do
           input_version: "1"
         })
 
-      {:ok, pipeline} =
+      pipeline =
         Composition.new(
           id: "human-reviewed",
           version: "1",

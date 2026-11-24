@@ -2,7 +2,7 @@ defmodule ExAgent.Coordination.Composition do
   import Kernel, except: [binding: 1]
 
   @moduledoc """
-  Experimental trusted-host definition of a bounded agent sequence.
+  Stable trusted-host definition of a bounded agent sequence.
 
   `run/3` executes a durable, fail-fast sequence in one attempt. `resume/3` restores
   admitted ready boundaries without replaying completed steps. No agent, mapping, model codec or other callback runs
@@ -51,8 +51,7 @@ defmodule ExAgent.Coordination.Composition do
   `:on_progress`, `:permissions`, `:approve`, `:estimate_cost`, `:deadline` and
   `:max_concurrent_requests`. The workflow owns `:continuation`,
   `:message_history`, `:stream_text`, `:observability` and `:trace_context`.
-  Invalid step options fail with `:invalid_composition_options` (or the scope or
-  retention reason below) before opening or claiming the continuation. For every
+  Invalid workflow options raise `ArgumentError` before opening or claiming the continuation. For every
   direct step, both retention limits must be integers from 1 byte through 64 MiB.
   A supplied step option overrides the corresponding agent default.
   Each direct step's agent must also have valid usage limits, including when
@@ -63,10 +62,12 @@ defmodule ExAgent.Coordination.Composition do
   Pass a router or parallel flow to `ExAgent.Coordination.Flow.run/3`.
   A non-sequence definition fails before opening a continuation.
   """
+  @spec run(t(), term(), keyword()) ::
+          {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def run(definition, input, opts \\ [])
 
   def run(%__MODULE__{} = definition, input, opts) do
-    with {:ok, identity} <- binding(definition),
+    with identity = binding(definition),
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]) do
       root_opts = Keyword.get(opts, :root_options, [])
@@ -112,12 +113,13 @@ defmodule ExAgent.Coordination.Composition do
   `ExAgent.Coordination.Flow.resume/3` for a router or parallel flow. Confirmed
   completed steps are data only. Options match `run/3`.
   """
+  @spec resume(t(), term(), keyword()) ::
+          {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def resume(definition, reference, opts \\ [])
 
   def resume(%__MODULE__{} = definition, reference, opts) do
-    with {:ok, identity} <- binding(definition),
+    with identity = binding(definition),
          :ok <- run_options(definition, opts),
-         :ok <- ExecutionScope.validate_structural_options(Keyword.get(opts, :root_options, [])),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]),
          bound =
            Writer.bind_deadline(
@@ -159,7 +161,7 @@ defmodule ExAgent.Coordination.Composition do
   def resume(_, _, _), do: invalid_sequence()
 
   defp invalid_sequence,
-    do: failure(nil, nil, nil, nil, :invalid_composition_definition, nil, :open)
+    do: raise(ArgumentError, "expected a Composition definition")
 
   defp resume_claim(definition, baseline, config, opts, boundary, step, status) do
     case Writer.claim_composition(baseline, config) do
@@ -262,70 +264,58 @@ defmodule ExAgent.Coordination.Composition do
 
   @doc false
   def run_options(definition, opts) do
-    with true <-
-           options?(
-             opts,
-             ~w(continuation root_options step_options delegate_definitions observability trace_context)a
-           ),
-         true <-
-           ExAgent.Continuation.Delegation.catalog?(Keyword.get(opts, :delegate_definitions, [])),
-         true <- options?(Keyword.get(opts, :root_options, []), @root_options),
-         steps = Keyword.get(opts, :step_options, %{}),
-         true <- is_map(steps) and not is_struct(steps),
-         true <-
-           Enum.all?(steps, fn {id, options} ->
-             Enum.any?(definition.steps, &(&1.id == id)) and
-               options?(options, ExAgent.Run.Config.leaf_options())
-           end),
-         true <-
-           is_nil(opts[:observability]) or opts[:observability] == false or
-             is_struct(opts[:observability], Observability),
-         true <-
-           is_nil(opts[:trace_context]) or
-             is_struct(opts[:trace_context], Observability.Context),
-         :ok <- validate_step_scopes(definition.steps, steps),
-         :ok <- validate_step_retention(definition.steps, steps),
-         true <-
-           Enum.all?(steps, fn {_, options} -> ExAgent.Run.Config.leaf_options?(options) end) do
-      :ok
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :invalid_composition_options}
-    end
-  end
+    ExAgent.Options.validate!(
+      opts,
+      "workflow",
+      ~w(continuation root_options step_options delegate_definitions observability trace_context)a
+    )
 
-  defp validate_step_scopes(steps, step_options) do
-    Enum.reduce_while(steps, :ok, fn step, :ok ->
-      options =
-        Keyword.put(Map.get(step_options, step.id, []), :usage_limits, step.agent.usage_limits)
+    root = Keyword.get(opts, :root_options, [])
+    ExAgent.Options.validate!(root, "root_options", @root_options)
+    check!(ExecutionScope.validate_structural_options(root) == :ok, "root_options")
+    check!(is_nil(root[:approve]) or is_function(root[:approve], 1), "root_options.approve")
 
-      case ExecutionScope.validate_options(options) do
-        :ok -> {:cont, :ok}
-        {:error, _} = error -> {:halt, error}
+    check!(
+      ExAgent.Continuation.Delegation.catalog?(Keyword.get(opts, :delegate_definitions, [])),
+      "delegate_definitions"
+    )
+
+    check!(
+      opts[:observability] in [nil, false] or is_struct(opts[:observability], Observability),
+      "observability"
+    )
+
+    check!(
+      is_nil(opts[:trace_context]) or is_struct(opts[:trace_context], Observability.Context),
+      "trace_context"
+    )
+
+    steps = Keyword.get(opts, :step_options, %{})
+    check!(is_map(steps) and not is_struct(steps), "step_options")
+
+    Enum.each(steps, fn {id, options} ->
+      check!(
+        Enum.any?(definition.steps, &(&1.id == id)) and ExAgent.Run.Config.leaf_options?(options),
+        "step_options"
+      )
+    end)
+
+    Enum.each(Enum.with_index(definition.steps), fn {step, index} ->
+      options = Map.get(steps, step.id, [])
+      scope = Keyword.put(options, :usage_limits, step.agent.usage_limits)
+      check!(ExecutionScope.validate_options(scope) == :ok, "steps[#{index}].usage_limits")
+
+      for key <- [:max_history_bytes, :max_payload_bytes] do
+        limit = Keyword.get(options, key, Map.get(step.agent, key))
+        check!(Retention.limit?(limit), "steps[#{index}].#{key}")
       end
     end)
+
+    :ok
   end
 
-  defp validate_step_retention(steps, step_options) do
-    valid? =
-      Enum.all?(steps, fn step ->
-        options = Map.get(step_options, step.id, [])
-
-        Enum.all?([:max_payload_bytes, :max_history_bytes], fn key ->
-          Retention.limit?(Keyword.get(options, key, Map.get(step.agent, key)))
-        end)
-      end)
-
-    if valid?, do: :ok, else: {:error, :invalid_retention_limits}
-  end
-
-  defp options?(opts, allowed) when is_list(opts) do
-    Keyword.keyword?(opts) and length(opts) == MapSet.size(MapSet.new(Keyword.keys(opts))) and
-      Enum.all?(Keyword.keys(opts), &(&1 in allowed)) and
-      (is_nil(opts[:deadline]) or is_integer(opts[:deadline]))
-  end
-
-  defp options?(_, _), do: false
+  defp check!(true, _path), do: :ok
+  defp check!(false, path), do: raise(ArgumentError, "invalid workflow #{path}")
 
   @doc false
   def run_config(definition, identity, config) when is_map(config) and not is_struct(config) do
@@ -501,7 +491,8 @@ defmodule ExAgent.Coordination.Composition do
   defp error_phase(_, _, _, %RunError{reason: {:continuation_checkpoint_failed, _}}),
     do: :checkpoint
 
-  defp error_phase(_, _, _, :invalid_composition_input), do: :mapping
+  defp error_phase(_, _, _, {:retention_limit_exceeded, %{boundary: :checkpoint}}), do: :mapping
+  defp error_phase(_, _, _, {:callback_failed, :mapping, _}), do: :mapping
   defp error_phase(_, _, _, :continuation_owner_lost), do: :execute
 
   defp error_phase(record, id, _, error) do
@@ -559,11 +550,7 @@ defmodule ExAgent.Coordination.Composition do
     frame = if record, do: record["execution"]["progress"]["runtime"]
     children = if frame, do: frame["children"], else: %{}
 
-    steps =
-      if (is_struct(definition, __MODULE__) or is_struct(definition, ExAgent.Coordination.Flow)) and
-           (not is_nil(record) or match?({:ok, _}, binding(definition))),
-         do: definition.steps,
-         else: []
+    steps = definition.steps
 
     steps =
       Enum.with_index(steps, fn step, index ->
@@ -727,29 +714,26 @@ defmodule ExAgent.Coordination.Composition do
   The complete encoded identity binding, including fingerprint, is limited to
   65,536 JSON bytes. This is a definition limit, not a runtime journal reservation.
   """
-  @spec new(keyword()) :: {:ok, t()} | {:error, atom()}
-  def new(opts) when is_list(opts) do
-    with true <- Keyword.keyword?(opts),
-         keys = Keyword.keys(opts),
-         true <- length(keys) == MapSet.size(MapSet.new(keys)),
-         true <- Enum.all?(keys, &(&1 in [:id, :version, :steps, :kind, :failure_policy])),
-         true <- Keyword.get(opts, :kind, :sequence) == :sequence,
-         true <- Keyword.get(opts, :failure_policy, :fail_fast) == :fail_fast,
-         {:ok, steps, binding} <- build(opts[:id], opts[:version], opts[:steps]) do
-      {:ok,
-       %__MODULE__{
-         id: opts[:id],
-         version: opts[:version],
-         steps: steps,
-         fingerprint: binding["fingerprint"]
-       }}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :invalid_composition_definition}
-    end
-  end
+  @spec new(keyword()) :: t()
+  def new(opts) do
+    ExAgent.Options.validate!(
+      opts,
+      "Composition",
+      [:id, :version, :steps, :kind, :failure_policy],
+      [:id, :version, :steps]
+    )
 
-  def new(_), do: {:error, :invalid_composition_definition}
+    check!(Keyword.get(opts, :kind, :sequence) == :sequence, "kind")
+    check!(Keyword.get(opts, :failure_policy, :fail_fast) == :fail_fast, "failure_policy")
+    {steps, binding} = build(opts[:id], opts[:version], opts[:steps])
+
+    %__MODULE__{
+      id: opts[:id],
+      version: opts[:version],
+      steps: steps,
+      fingerprint: binding["fingerprint"]
+    }
+  end
 
   @doc """
   Return the explicitly versioned portable identity of a trusted definition.
@@ -758,21 +742,21 @@ defmodule ExAgent.Coordination.Composition do
   structs, model state, credentials, dependency objects or tracing context. Host
   references themselves must be nonsecret. A mutated definition is revalidated.
   """
-  @spec binding(t()) :: {:ok, map()} | {:error, atom()}
+  @spec binding(t()) :: map()
   def binding(%__MODULE__{id: id, version: version, steps: steps, fingerprint: fingerprint}) do
-    with {:ok, _, binding} <- build(id, version, steps),
-         true <- binding["fingerprint"] === fingerprint do
-      {:ok, binding}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :invalid_composition_definition}
-    end
+    {_, binding} = build(id, version, steps)
+    check!(binding["fingerprint"] === fingerprint, "fingerprint")
+    binding
   end
 
-  def binding(%{__struct__: ExAgent.Coordination.Flow} = definition),
-    do: ExAgent.Coordination.Flow.binding(definition)
+  def binding(_), do: raise(ArgumentError, "expected a Composition definition")
 
-  def binding(_), do: {:error, :invalid_composition_definition}
+  @doc false
+  def trusted_binding(%{__struct__: module} = d)
+      when module in [__MODULE__, ExAgent.Coordination.Flow],
+      do: {:ok, module.binding(d)}
+
+  def trusted_binding(_), do: {:error, :invalid_continuation_configuration}
 
   @doc """
   Validate stored identity against a freshly supplied trusted definition, without IO.
@@ -782,34 +766,34 @@ defmodule ExAgent.Coordination.Composition do
   definitions or resolve modules from the stored binding. This check alone is not
   runtime admission, approval, or validation of a continuation's journal/ledger.
   """
-  @spec validate_binding(t(), term()) :: :ok | {:error, atom()}
+  @spec validate_binding(t(), term()) ::
+          :ok | {:error, :invalid_composition_binding | :composition_definition_changed}
   def validate_binding(definition, stored) do
-    with {:ok, current} <- binding(definition),
+    with {:ok, current} <- trusted_binding(definition),
          :ok <- validate_stored(stored) do
       if current === stored, do: :ok, else: {:error, :composition_definition_changed}
     end
   end
 
   defp build(id, version, steps) do
-    with true <- Record.text?(id) and Record.text?(version),
-         true <- bounded_steps?(steps),
-         {:ok, normalized} <- normalize_steps(steps),
-         true <- unique_ids?(normalized),
-         data = %{
-           "composition_definition_version" => 1,
-           "kind" => "sequence",
-           "id" => id,
-           "version" => version,
-           "steps" => Enum.with_index(normalized, &step_binding/2)
-         },
-         {:ok, hash} <- Record.digest(data),
-         binding = Map.put(data, "fingerprint", hash),
-         :ok <- within_limit(binding) do
-      {:ok, normalized, binding}
-    else
-      {:error, :composition_definition_too_large} = error -> error
-      _ -> {:error, :invalid_composition_definition}
-    end
+    check!(Record.text?(id), "id")
+    check!(Record.text?(version), "version")
+    check!(bounded_steps?(steps), "steps")
+    normalized = Enum.with_index(steps, &normalize_step!/2)
+    check!(unique_ids?(normalized), "steps.id")
+
+    data = %{
+      "composition_definition_version" => 1,
+      "kind" => "sequence",
+      "id" => id,
+      "version" => version,
+      "steps" => Enum.with_index(normalized, &step_binding/2)
+    }
+
+    {:ok, hash} = Record.digest(data)
+    binding = Map.put(data, "fingerprint", hash)
+    check!(within_limit(binding) == :ok, "binding exceeds 65536 bytes")
+    {normalized, binding}
   end
 
   defp bounded_steps?(steps) when is_list(steps) and length(steps) in 1..@max_steps, do: true
@@ -817,53 +801,45 @@ defmodule ExAgent.Coordination.Composition do
 
   defp unique_ids?(steps), do: MapSet.size(MapSet.new(steps, & &1.id)) == length(steps)
 
-  defp normalize_steps(steps) do
-    Enum.reduce_while(steps, {:ok, []}, fn step, {:ok, acc} ->
-      case normalize_step(step) do
-        {:ok, step} -> {:cont, {:ok, [step | acc]}}
-        error -> {:halt, error}
-      end
-    end)
-    |> case do
-      {:ok, steps} -> {:ok, Enum.reverse(steps)}
-      error -> error
-    end
-  end
-
-  defp normalize_step(step) when is_map(step) do
+  @doc false
+  def normalize_step!(step, index) do
+    path = "steps[#{index}]"
+    check!(is_map(step), path)
     mapped? = Map.has_key?(step, :input)
     keys = @step_keys ++ if(mapped?, do: [:input, :input_version], else: [])
+    Enum.each(keys, &check!(Map.has_key?(step, &1), "#{path}.#{&1}"))
+    check!(Record.exact?(step, keys), path)
+    check!(Record.text?(step.id), "#{path}.id")
+    check!(is_struct(step.agent, ExAgent), "#{path}.agent")
+    ExAgent.Run.Config.capability_package!(step.agent)
 
-    with true <- Record.exact?(step, keys),
-         true <- Record.text?(step.id) and is_struct(step.agent, ExAgent),
-         # The guard of ExAgent.new/1: a step agent never passes through run/3.
-         %ExAgent{} <- ExAgent.Run.Config.capability_package!(step.agent),
-         true <- Record.exact?(step.model_codec, [:dump, :load]),
-         true <- is_function(step.model_codec.dump, 1) and is_function(step.model_codec.load, 2),
-         true <- not mapped? or (is_function(step.input, 2) and Record.text?(step.input_version)),
-         {:ok, refs} <- normalize_references(Map.take(step, @references)) do
-      {:ok, Map.merge(step, refs)}
-    else
-      _ -> {:error, :invalid_composition_definition}
+    check!(
+      Record.exact?(step.model_codec, [:dump, :load]) and is_function(step.model_codec.dump, 1) and
+        is_function(step.model_codec.load, 2),
+      "#{path}.model_codec"
+    )
+
+    if mapped? do
+      check!(is_function(step.input, 2), "#{path}.input")
+      check!(Record.text?(step.input_version), "#{path}.input_version")
     end
-  end
 
-  defp normalize_step(_), do: {:error, :invalid_composition_definition}
+    Enum.reduce(@references, step, fn key, acc ->
+      ref = Map.fetch!(step, key)
 
-  defp normalize_references(refs) do
-    Enum.reduce_while(refs, {:ok, %{}}, fn {key, ref}, {:ok, acc} ->
       with true <- is_map(ref) and map_size(ref) == 2,
            true <- Enum.all?(Map.values(ref), &Record.text?/1),
-           {:ok, ref} <- JSON.normalize(ref),
-           true <- Record.reference?(ref) do
-        {:cont, {:ok, Map.put(acc, key, ref)}}
+           {:ok, normalized} <- JSON.normalize(ref),
+           true <- Record.reference?(normalized) do
+        Map.put(acc, key, normalized)
       else
-        _ -> {:halt, {:error, :invalid_composition_definition}}
+        _ -> raise ArgumentError, "invalid workflow #{path}.#{key}"
       end
     end)
   end
 
-  defp step_binding(step, index) do
+  @doc false
+  def step_binding(step, index) do
     references = Map.new(@references, &{Atom.to_string(&1), Map.fetch!(step, &1)})
 
     Map.merge(references, %{

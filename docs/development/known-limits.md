@@ -6,6 +6,13 @@ fechada, sus controles y los límites ya cerrados (como la extracción nativa de
 caso 08 de ChatApp, resuelta en el contrato de la aplicación) están en el
 [historial](../archive/2026-v2-development/known-limits-history.md).
 
+## Mapper de secuencias
+
+El Writer ejecuta `input/2` de forma síncrona antes de confirmar el input del paso.
+Un mapper lento bloquea ese Writer y puede agotar el plazo del intento.
+Tras recuperar un claim con input sin confirmar, el mapper puede volver a ejecutarse.
+Usar mappers puros y rápidos. Mover su ejecución fuera del Writer queda para 3.x.
+
 ## Avisos estrictos de dependencias
 
 | Ruta | Aviso | Por qué sigue abierto |

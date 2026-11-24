@@ -22,6 +22,40 @@ defmodule ExAgent.Coordination do
   Structural roots have no Model request; leaves use the original agent loop.
   """
 
+  @type phase :: :open | :prepare | :mapping | :select | :execute | :merge | :checkpoint
+  @type step_status :: :not_started | :running | :paused | :succeeded | :failed | :cancelled
+  @type portable_error :: %{String.t() => term()}
+  @type step_result :: %{
+          id: String.t(),
+          index: non_neg_integer(),
+          run_id: String.t() | nil,
+          status: step_status(),
+          input: term(),
+          output: term(),
+          output_omitted: map() | nil,
+          messages: [ExAgent.Message.t()]
+        }
+  @type result :: %{
+          required(:status) => :succeeded | :paused | :failed | :cancelled,
+          required(:steps) => [step_result()],
+          required(:output) => term(),
+          required(:run_id) => String.t() | nil,
+          required(:root_run_id) => String.t() | nil,
+          required(:usage) => ExAgent.Message.Usage.t(),
+          required(:usage_status) => :complete | :partial,
+          required(:request_count) => non_neg_integer(),
+          required(:tool_calls) => non_neg_integer(),
+          required(:cost_cents) => number() | nil,
+          required(:cost_status) => :known | :unknown,
+          required(:continuation) => map() | nil,
+          required(:continuation_checkpoint) => term(),
+          required(:attempt_id) => String.t() | nil,
+          required(:error_step_id) => String.t() | nil,
+          required(:error_phase) => phase() | nil,
+          optional(:output_omitted) => map() | nil,
+          optional(atom()) => term()
+        }
+
   alias ExAgent.Tool
 
   @child_opts [:permissions, :approve, :estimate_cost, :deadline, :max_concurrent_requests]

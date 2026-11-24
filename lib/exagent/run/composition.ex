@@ -71,15 +71,25 @@ defmodule ExAgent.Run.Composition do
     end
   end
 
+  defp prepare_composition_tree(_, _, _, _, _, _, _, _),
+    do: {:error, :invalid_composition_restore}
+
   defp structural_restore_depth(frame, id) do
     if id == frame["run_id"],
       do: 0,
       else: 1 + structural_restore_depth(frame, frame["children"][id]["parent_run_id"])
   end
 
-  def prepare_flow_restore(writer, root, record, config, definition, opts) do
+  def prepare_flow_restore(
+        writer,
+        root,
+        %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 11} = frame}}} =
+          record,
+        config,
+        definition,
+        opts
+      ) do
     alias ExAgent.Continuation.{CompositionRestore, Writer}
-    frame = record["execution"]["progress"]["runtime"]
 
     ids =
       frame["children"]
@@ -96,7 +106,8 @@ defmodule ExAgent.Run.Composition do
              step = Enum.find(definition.steps, &(&1.id == branch))
              leaf_opts = Map.get(opts[:step_options] || %{}, branch, [])
 
-             with :ok <- CompositionRestore.flow_admission(record, opts),
+             with true <- not is_nil(step),
+                  :ok <- CompositionRestore.flow_admission(record, opts),
                   :ok <- CompositionRestore.check_deadline(deadline),
                   {:ok, agent, prompt, node_opts, leaf_config, parent} <-
                     structural_restore_host(id, frame, nodes, root, step, config, leaf_opts),
@@ -114,6 +125,7 @@ defmodule ExAgent.Run.Composition do
                     ) do
                {:cont, {:ok, Map.put(nodes, id, node)}}
              else
+               false -> {:halt, {:error, :invalid_composition_restore}}
                error -> {:halt, error}
              end
            end),
@@ -131,6 +143,8 @@ defmodule ExAgent.Run.Composition do
       {:ok, branches}
     end
   end
+
+  def prepare_flow_restore(_, _, _, _, _, _), do: {:error, :invalid_composition_restore}
 
   def run_flow_restored(node, opts) do
     Lifecycle.run_retained(

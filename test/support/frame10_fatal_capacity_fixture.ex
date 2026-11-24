@@ -50,10 +50,10 @@ defmodule ExAgent.Frame10FatalCapacityFixture do
       model_codec: %{dump: fn _ -> raise "no codec" end, load: fn _, _ -> raise "no codec" end}
     }
 
-    {:ok, definition} =
+    definition =
       ExAgent.Coordination.Composition.new(id: "operations", version: "1", steps: [step])
 
-    {:ok, binding} = ExAgent.Coordination.Composition.binding(definition)
+    binding = ExAgent.Coordination.Composition.binding(definition)
 
     root = %{
       "frame_version" => 10,

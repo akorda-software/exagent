@@ -1239,6 +1239,38 @@ defmodule ExAgent.EvalTest do
     refute prompt =~ url
   end
 
+  test "workflow roots require an explicit step before counting tools or calling a reviewer" do
+    owner = self()
+
+    reviewer = %ExAgent.Models.Test{
+      script: [
+        fn _, _ ->
+          send(owner, :reviewed)
+          "PASS"
+        end
+      ]
+    }
+
+    target = fn _, _ -> {:ok, %{output: "done", steps: [], messages: [], new_messages: []}} end
+
+    checks = [
+      Eval.tool_called("lookup", times: 0),
+      Eval.judge(model: reviewer, criteria: "Check the result")
+    ]
+
+    assert [%{passed: false, scores: scores}] =
+             Eval.run(target, [Case.new("root", "input")], evaluators: checks).results
+
+    assert length(scores) == 2
+
+    for score <- scores do
+      assert score.error and not score.passed
+      assert score.reason =~ "requires :step"
+    end
+
+    refute_received :reviewed
+  end
+
   test "tool_called requires evidence even when expecting zero calls" do
     call = %Part.ToolCall{tool_name: "lookup", tool_call_id: "one", args: %{}}
     json = Message.to_json([Message.new_response([call])])

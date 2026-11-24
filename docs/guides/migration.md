@@ -237,6 +237,22 @@ counters, follow [Observability](observability.md). Traces are not a billing led
 
 ## Upgrade from 2.x to 3.0
 
+### Durable workflows
+
+Composition and Flow are stable SemVer APIs from 3.0. Assign the struct returned
+by `new/1` and the map returned by `binding/1` directly. Rename Flow's
+`branches:` option to `steps:`. Validate dynamic worker options before dispatch:
+invalid definitions and workflow options raise `ArgumentError` before Store IO.
+An invalid continuation configuration still returns a `RunError`.
+
+Return `{:ok, value}` or `{:error, reason}` from input mappers, selectors and
+merges. For an in-flight 2.x record, adapt the return shape of `select` and
+`merge` **without increasing `select_version` or `merge_version`**. Increasing
+either version changes the fingerprint. An old bare return on resume becomes
+a confirmed terminal host failure. The live reason is `{:callback_failed, phase, reason}`.
+Reading a failed Flow returns `{:workflow_failed, portable_error}`. Pass a
+direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
+
 ### Configuration errors raise before IO
 
 ExAgent 3.0 checks configuration in one place. Constructors and the run
@@ -325,7 +341,7 @@ Update `case` clauses and `rescue` blocks:
 | `{:unexpected_model_behavior, {:output_retries_exhausted, e}}`, `{..., {:tool_retries_exhausted, name, e}}` | `{:output_retries_exhausted, e}`, `{:tool_retries_exhausted, name, e}`. |
 | `run/3` accepted `:on_event`, `:run_id`, `:prepend_instructions`, `:parent_context`, `:observability_operation` | `ArgumentError`. Use `run_child/4` for nested runs and `Server` or `run_stream/3` for events. |
 | `run_child/4` returned `{:error, :continuation_child_descriptor_required}` and dropped `:run_id` or `:execution_scope` | `{:error, %RunError{reason: :continuation_child_descriptor_required}}`; those options raise. |
-| Composition and Flow `:step_options`, and the options of a `:delegate_definitions` loader, accepted `:on_event`, `:prepend_instructions`, `:permission_floor` and `:permission_floors` | Only `run/3` options, with its value rules: others give `:invalid_composition_options` or `:invalid_delegation_definition`. Observe steps with `:on_progress`. |
+| Composition and Flow `:step_options`, and the options of a `:delegate_definitions` loader, accepted `:on_event`, `:prepend_instructions`, `:permission_floor` and `:permission_floors` | Only `run/3` options, with its value rules: invalid workflow options raise `ArgumentError` and invalid loader results give `:invalid_delegation_definition`. Observe steps with `:on_progress`. |
 | `MCP.Client.start_link/1` returned `{:invalid_option, k}`, `:invalid_http_configuration` or `:invalid_mcp_continuation_binding` | `ArgumentError` naming the key. |
 | Stdio JSON-RPC error map; HTTP `:invalid_jsonrpc_response`, `:unsupported_tool_content`; `{:invalid_response, e}` | `{:jsonrpc_error, code}`, `:invalid_jsonrpc`, `:invalid_tool_result`; a mapping failure is `:invalid_tools`, `:invalid_tool_result` or `:invalid_jsonrpc`. |
 

@@ -23,7 +23,7 @@ agents does not require a fixed researcher, worker and reviewer pipeline.
 | A resumable sequence | `Coordination.Composition` | Completed steps must survive a pause or restart. |
 | A selected branch or bounded parallel branches | `Coordination.Flow` | The host needs explicit routing or bounded fan-out. |
 
-Composition and Flow are experimental host-defined APIs with bounded supported
+Composition and Flow are stable host-defined APIs from 3.0 with bounded supported
 combinations. They do not provide a general distributed workflow engine.
 
 ## Delegate inside the parent's scope
@@ -243,18 +243,18 @@ does not execute callbacks or recover configuration from serialized data.
 
 Use `Composition.run/3` and `Composition.resume/3` for sequences, and
 `Flow.run/3` and `Flow.resume/3` for routers and parallel branches. Passing
-a Flow to either sequence function returns a run error with reason
-`:invalid_composition_definition` before accessing the Store.
+a Flow to either sequence function raises `ArgumentError` before accessing the Store.
 
 If a Flow fails, inspect `error.partial.error_phase`. A confirmed selector
 failure gives `:select`, and a confirmed merge failure gives `:merge`.
-Other Flow outcomes leave the field `nil`. A lost checkpoint acknowledgement
+A failure during branch restore preparation gives `:prepare`. A lost checkpoint acknowledgement
 can leave the phase unknown to the caller. Resolve the checkpoint before
 attributing the failure to a callback. For a sequence, the reported failure
 phases are `:open`, `:prepare`, `:mapping`, `:execute` and `:checkpoint`.
 
-The first call can return the selector's live error. Resuming a failed Flow
-returns the portable error saved in its record, without calling the selector
+Input, select and merge return `{:ok, value}` or `{:error, reason}`.
+The live failure is `{:callback_failed, phase, reason}`. Resuming a failed Flow
+returns `{:workflow_failed, portable_error}`, without calling the selector
 or merge again. Older records retain their original diagnostic text; the
 phase is also available when reading those records.
 
@@ -269,9 +269,7 @@ checked with the rules of `run/3`: `:deps`, `:model_settings`,
 `:max_payload_bytes`, `:max_history_bytes`, `:on_progress`, `:permissions`,
 `:approve`, `:estimate_cost`, `:deadline` and `:max_concurrent_requests`. The
 workflow owns the continuation, the step input, streaming and tracing. Another
-key, such as `:on_event`, or another invalid value fails with
-`:invalid_composition_options`; scope restrictions and retention limits keep
-the reasons below. The options a `:delegate_definitions` entry's `load/2`
+key, such as `:on_event`, or an invalid value raises `ArgumentError`. The options a `:delegate_definitions` entry's `load/2`
 returns for a durable delegate follow the same rules; others fail with
 `:invalid_delegation_definition`.
 
@@ -337,8 +335,8 @@ undo effects that a sibling already completed. Current limits include at most
 an 8 MiB journal. The versioned definition must also fit in 64 KiB, including
 the references for every branch and the fingerprint. If long references push
 a definition over that limit, use shorter stable identifiers. See the module
-reference for the exact definitions, options,
-outcome shapes and unsupported nesting combinations.
+documentation for `ExAgent.Coordination.Flow`. Define branches with `steps:`.
+Use a direct step ID with Eval’s `tool_called` and `judge` to grade its retained history.
 
 API: `ExAgent.Coordination`,
 `ExAgent.Session`,

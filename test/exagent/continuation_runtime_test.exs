@@ -1738,7 +1738,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     cfg = config(store)
 
-    {:ok, composition} =
+    composition =
       Composition.new(
         id: "preparation-limit",
         version: "1",

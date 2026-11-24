@@ -108,7 +108,7 @@ defmodule ExAgent.StructuralRootPersistenceTest do
       input_version: "1"
     }
 
-    assert {:ok, definition} = Composition.new(id: "pipeline", version: "1", steps: [step])
+    definition = Composition.new(id: "pipeline", version: "1", steps: [step])
     assert {:ok, scope} = ExecutionScope.start_structural("root-run", [])
     on_exit(fn -> ExecutionScope.stop(scope) end)
 
@@ -340,8 +340,8 @@ defmodule ExAgent.StructuralRootPersistenceTest do
 
     changed = %{c.definition | version: "2"}
 
-    assert {:ok, changed} =
-             Composition.new(id: changed.id, version: changed.version, steps: changed.steps)
+    changed =
+      Composition.new(id: changed.id, version: changed.version, steps: changed.steps)
 
     changed_config = %{
       config

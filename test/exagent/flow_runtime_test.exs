@@ -77,7 +77,7 @@ defmodule ExAgent.FlowRuntimeTest do
   test "router checkpoints trusted selection and terminal projection is data only", c do
     owner = self()
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "route",
         version: "1",
@@ -85,26 +85,15 @@ defmodule ExAgent.FlowRuntimeTest do
         select_version: "1",
         select: fn input ->
           send(owner, {:selected, input})
-          "B"
+          {:ok, "B"}
         end,
-        branches: [
+        steps: [
           branch("A", agent([{:tool_calls, [call("a", "a")]}, "A"], [effect(owner, "a")])),
           branch("B", agent([{:tool_calls, [call("b", "b")]}, "B"], [effect(owner, "b")]))
         ]
       )
 
-    assert {:error, %ExAgent.RunError{reason: :invalid_composition_definition, partial: rejected}} =
-             Composition.run(d, "root", continuation: c.config)
-
-    assert %{
-             status: :failed,
-             error_phase: :open,
-             steps: [],
-             run_id: nil,
-             continuation: nil,
-             request_count: 0,
-             tool_calls: 0
-           } = rejected
+    assert_raise ArgumentError, fn -> Composition.run(d, "root", continuation: c.config) end
 
     assert {:error, :not_found} = Continuation.get(c.store, "flow")
     refute_received {:selected, _}
@@ -133,9 +122,9 @@ defmodule ExAgent.FlowRuntimeTest do
     assert frame["frame_version"] == 11 and frame["flow"]["selected"] == ["B"]
     assert :ok = Frame.validate(frame)
 
-    assert {:error,
-            %ExAgent.RunError{reason: :invalid_composition_definition, partial: ^rejected}} =
-             Composition.resume(d, result.continuation, continuation: c.config)
+    assert_raise ArgumentError, fn ->
+      Composition.resume(d, result.continuation, continuation: c.config)
+    end
 
     assert {:ok, ^record} = Store.load_record(c.store, :agent, "flow")
     refute_received {:selected, _}
@@ -175,13 +164,13 @@ defmodule ExAgent.FlowRuntimeTest do
               agent([{:tool_calls, [call(id, id)]}, id <> " final"], [effect(owner, id)])
             )
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "parallel",
         version: "1",
         kind: :parallel,
         max_concurrency: 2,
-        branches: branches
+        steps: branches
       )
 
     ref = make_ref()
@@ -224,13 +213,13 @@ defmodule ExAgent.FlowRuntimeTest do
         )
       end
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "concurrency",
         version: "1",
         kind: :parallel,
         max_concurrency: 2,
-        branches: branches
+        steps: branches
       )
 
     task = Task.async(fn -> Flow.run(d, "root", continuation: c.config) end)
@@ -254,17 +243,17 @@ defmodule ExAgent.FlowRuntimeTest do
     test "merged portable result bound exact/+1 #{delta} has data or marker, without replay", c do
       owner = self()
 
-      {:ok, d} =
+      d =
         Flow.new(
           id: "merge-limit",
           version: "1",
           kind: :parallel,
-          branches: [branch("A", agent(["A"]))],
+          steps: [branch("A", agent(["A"]))],
           max_result_bytes: 4096,
           merge_version: "1",
           merge: fn _ ->
             send(owner, :merged)
-            String.duplicate("x", 4094 + c.delta)
+            {:ok, String.duplicate("x", 4094 + c.delta)}
           end
         )
 
@@ -279,8 +268,7 @@ defmodule ExAgent.FlowRuntimeTest do
       else
         assert {:error, %ExAgent.RunError{partial: partial, reason: reason}} = outcome
         assert partial.error_phase == :merge
-        assert reason["message"] == "Flow result is too large."
-        assert reason["code"] == "retention_limit_exceeded"
+        assert {:retention_limit_exceeded, _} = reason
         assert record["execution"]["state"] == "failed"
         assert partial.output == nil
         assert partial.output_omitted == ExAgent.Retention.marker(:output, 4097, 4096)
@@ -308,17 +296,71 @@ defmodule ExAgent.FlowRuntimeTest do
     end
   end
 
+  for {phase, reason} <- [select: :no_route, merge: {:invalid_return, "private"}] do
+    @tag phase: phase, reason: reason
+    test "confirmed #{phase} failure preserves its live cause and never replays", c do
+      owner = self()
+
+      opts =
+        case c.phase do
+          :select ->
+            [
+              kind: :router,
+              select_version: "1",
+              select: fn _ ->
+                send(owner, :called)
+                {:error, :no_route}
+              end
+            ]
+
+          :merge ->
+            [
+              kind: :parallel,
+              merge_version: "1",
+              merge: fn _ ->
+                send(owner, :called)
+                "private"
+              end
+            ]
+        end
+
+      flow = Flow.new([id: "host", version: "1", steps: [branch("A", agent(["ok"]))]] ++ opts)
+      phase = c.phase
+      reason = c.reason
+
+      assert {:error,
+              %ExAgent.RunError{reason: {:callback_failed, ^phase, ^reason}, partial: partial}} =
+               Flow.run(flow, "root", continuation: c.config)
+
+      assert partial.error_phase == phase
+      assert_received :called
+      assert {:ok, record} = Store.load_record(c.store, :agent, "flow")
+      assert record["execution"]["state"] == "failed"
+      refute Jason.encode!(record) =~ "private"
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:workflow_failed, %{"code" => "runtime_error"}},
+                partial: %{error_phase: ^phase}
+              }} =
+               Flow.resume(flow, partial.continuation, continuation: c.config)
+
+      assert {:ok, ^record} = Store.load_record(c.store, :agent, "flow")
+      refute_received :called
+    end
+  end
+
   test "unknown route rejects before agent IO and closes a confirmed host failure", c do
     owner = self()
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "bad-route",
         version: "1",
         kind: :router,
         select_version: "1",
-        select: fn _ -> "untrusted" end,
-        branches: [
+        select: fn _ -> {:ok, "untrusted"} end,
+        steps: [
           branch(
             "A",
             agent([
@@ -331,7 +373,11 @@ defmodule ExAgent.FlowRuntimeTest do
         ]
       )
 
-    assert {:error, %ExAgent.RunError{reason: :invalid_flow_selection, partial: result}} =
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:callback_failed, :select, {:unknown_step, "untrusted"}},
+              partial: result
+            }} =
              Flow.run(d, "root", continuation: c.config)
 
     assert result.error_phase == :select
@@ -341,7 +387,7 @@ defmodule ExAgent.FlowRuntimeTest do
     assert record["execution"]["state"] == "failed"
     assert :ok = Record.validate(record, {c.store.namespace, :agent, "flow"})
 
-    assert {:error, %ExAgent.RunError{partial: replay, reason: portable}} =
+    assert {:error, %ExAgent.RunError{partial: replay, reason: {:workflow_failed, portable}}} =
              Flow.resume(d, result.continuation, continuation: c.config)
 
     assert replay.error_phase == :select
@@ -359,13 +405,13 @@ defmodule ExAgent.FlowRuntimeTest do
       | capabilities: [%FatalWrapper{}]
     }
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "fail-fast",
         version: "1",
         kind: :parallel,
         max_concurrency: 1,
-        branches: [
+        steps: [
           branch("done", agent(["done"])),
           branch("A", a),
           branch(
@@ -436,14 +482,14 @@ defmodule ExAgent.FlowRuntimeTest do
         delegate
       ])
 
-    {:ok, flow} =
+    flow =
       Flow.new(
         id: "collect",
         version: "1",
         kind: :parallel,
         failure_policy: :collect,
         max_concurrency: 2,
-        branches: [branch("A", a), branch("B", b), branch("C", agent(["C final"]))]
+        steps: [branch("A", a), branch("B", b), branch("C", agent(["C final"]))]
       )
 
     catalog = [
@@ -526,13 +572,13 @@ defmodule ExAgent.FlowRuntimeTest do
 
     a = agent([{:tool_calls, [call("retry", "r")]}], [tool])
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "collect-retry",
         version: "1",
         kind: :parallel,
         failure_policy: :collect,
-        branches: [branch("A", a), branch("B", agent(["B"]))]
+        steps: [branch("A", a), branch("B", agent(["B"]))]
       )
 
     assert {:ok, result} = Flow.run(d, "root", continuation: c.config)
@@ -550,14 +596,14 @@ defmodule ExAgent.FlowRuntimeTest do
     @tag delta: delta
     test "branch portable output bound #{delta} preserves confirmed source and produces exact value or marker",
          c do
-      {:ok, d} =
+      d =
         Flow.new(
           id: "branch-limit",
           version: "1",
           kind: :parallel,
           failure_policy: :collect,
           max_branch_result_bytes: 4096,
-          branches: [
+          steps: [
             branch("A", agent([String.duplicate("x", 4094 + c.delta)])),
             branch("B", agent(["B"]))
           ]
@@ -646,12 +692,12 @@ defmodule ExAgent.FlowRuntimeTest do
         }
       )
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "typed",
         version: "1",
         kind: :parallel,
-        branches: [branch("typed", typed), branch("text", agent(["text"]))]
+        steps: [branch("typed", typed), branch("text", agent(["text"]))]
       )
 
     assert {:ok, result} = Flow.run(d, "root", continuation: c.config)
@@ -671,13 +717,13 @@ defmodule ExAgent.FlowRuntimeTest do
         }
       )
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "typed-omission",
         version: "1",
         kind: :parallel,
         failure_policy: :collect,
-        branches: [branch("typed", typed), branch("text", agent(["text"]))]
+        steps: [branch("typed", typed), branch("text", agent(["text"]))]
       )
 
     assert {:ok, result} = Flow.run(d, "root", continuation: c.config)
@@ -732,13 +778,13 @@ defmodule ExAgent.FlowRuntimeTest do
           [tool.("B")]
         )
 
-      {:ok, d} =
+      d =
         Flow.new(
           id: "fatal-drain",
           version: "1",
           kind: :parallel,
           max_concurrency: 2,
-          branches: [
+          steps: [
             branch("A", a),
             branch("B", b),
             branch(

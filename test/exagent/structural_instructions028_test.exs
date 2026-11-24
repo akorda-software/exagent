@@ -39,31 +39,31 @@ defmodule ExAgent.StructuralInstructions028Test do
   end
 
   defp definition(:sequence, steps) do
-    {:ok, definition} = Composition.new(id: "definition", version: "1", steps: steps)
+    definition = Composition.new(id: "definition", version: "1", steps: steps)
     {Composition, definition}
   end
 
   defp definition(:router, steps) do
-    {:ok, definition} =
+    definition =
       Flow.new(
         id: "definition",
         version: "1",
         kind: :router,
-        branches: steps,
+        steps: steps,
         select_version: "1",
-        select: fn _ -> "B" end
+        select: fn _ -> {:ok, "B"} end
       )
 
     {Flow, definition}
   end
 
   defp definition(:parallel, steps) do
-    {:ok, definition} =
+    definition =
       Flow.new(
         id: "definition",
         version: "1",
         kind: :parallel,
-        branches: steps,
+        steps: steps,
         max_concurrency: 2
       )
 

@@ -111,7 +111,7 @@ defmodule ExAgent.SequenceApprovalFixture do
         }
       end
 
-    {:ok, definition} = Composition.new(id: "sequence-approval", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence-approval", version: "1", steps: steps)
     definition
   end
 

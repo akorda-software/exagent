@@ -113,10 +113,10 @@ defmodule ExAgent.Frame10SuccessTerminalTest do
         input_version: "mapping-1"
       })
 
-    {:ok, definition} =
+    definition =
       ExAgent.Coordination.Composition.new(id: "operations", version: "1", steps: [a, b])
 
-    {:ok, binding} = ExAgent.Coordination.Composition.binding(definition)
+    binding = ExAgent.Coordination.Composition.binding(definition)
 
     command =
       F.create()

@@ -11,6 +11,13 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Changed** — Stable workflow API. Use the direct values of `new/1` and `binding/1`,
+  and `steps:` in Flow. Invalid workflow configuration raises `ArgumentError` before Store IO.
+  Input, select and merge callbacks return `{:ok, value} | {:error, reason}`.
+  Adapt in-flight 2.x selectors and merges without bumping their versions to preserve
+  the binding. Match live callback failures by phase and terminal Flow reads with
+  `{:workflow_failed, portable_error}`. Supply `:step` when grading workflow histories.
+
 - **Changed** — Multi-provider models (`ExAgent.Models.ReqLLM`).
   `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)` runs tools
   and streaming: the one-line form reads the provider key on each request
@@ -553,9 +560,8 @@ will replace this list before publication.
   `:max_history_bytes`, `:on_progress`, `:permissions`, `:approve`,
   `:estimate_cost`, `:deadline`, `:max_concurrent_requests`) under the same
   value rules. `:on_event`, `:prepend_instructions`, `:permission_floor`,
-  `:permission_floors` or an invalid value give `:invalid_composition_options`
-  or `:invalid_delegation_definition` before opening a record or admitting
-  the child. Use `run_child/4` for nested runs, `Server` or `run_stream/3`
+  `:permission_floors` or an invalid value raise `ArgumentError` before opening
+  a workflow record. Invalid loader options give `:invalid_delegation_definition` before admitting the child. Use `run_child/4` for nested runs, `Server` or `run_stream/3`
   for events and `:on_progress` for workflow steps.
 
 - **Changed** — MCP stdio and Streamable HTTP share one error vocabulary.

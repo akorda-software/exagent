@@ -25,7 +25,7 @@ steps =
     }
   end
 
-{:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
 config = %{
   store: store,

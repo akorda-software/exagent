@@ -130,7 +130,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
           }
         )
 
-      {:ok, definition} = definition(agent)
+      definition = definition(agent)
 
       assert {:error, %RunError{partial: result, reason: reason}} =
                Composition.run(definition, "input", continuation: c.config)
@@ -243,7 +243,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
           }
         )
 
-      {:ok, definition} = definition(agent)
+      definition = definition(agent)
       result = Composition.run(definition, "input", continuation: c.config)
       assert_receive :effect
       {:ok, record} = Store.load_record(c.store, :agent, "run")
@@ -297,7 +297,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
         }
       )
 
-    {:ok, definition} = definition(agent)
+    definition = definition(agent)
     assert {:error, %RunError{}} = Composition.run(definition, "input", continuation: c.config)
     refute_receive :forbidden_effect
     {:ok, record} = Store.load_record(c.store, :agent, "run")
@@ -345,7 +345,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
         }
       )
 
-    {:ok, definition} = definition(agent)
+    definition = definition(agent)
     task = Task.async(fn -> Composition.run(definition, "input", continuation: c.config) end)
     assert_receive {:entered, "one", first}, 3_000
     assert_receive {:entered, "two", second}, 3_000
@@ -403,7 +403,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
         }
       )
 
-    {:ok, definition} = definition(agent)
+    definition = definition(agent)
     config = %{c.config | lease_ms: 2_000}
 
     assert {:error, %RunError{partial: result}} =
@@ -465,7 +465,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
         }
       )
 
-    {:ok, definition} = definition(agent)
+    definition = definition(agent)
     config = %{c.config | lease_ms: 2_000}
 
     assert {:error, %RunError{partial: %{usage_status: :partial}}} =

@@ -38,16 +38,16 @@ branch = %{
   model_codec: F.codec()
 }
 
-{:ok, definition} =
+definition =
   Flow.new(
     id: "host-vm",
     version: "1",
     kind: :router,
     select_version: "1",
-    select: fn _ -> callback.("selecting", "A") end,
+    select: fn _ -> {:ok, callback.("selecting", "A")} end,
     merge_version: "1",
-    merge: fn outcomes -> callback.("merging", outcomes) end,
-    branches: [branch]
+    merge: fn outcomes -> {:ok, callback.("merging", outcomes)} end,
+    steps: [branch]
   )
 
 if mode == "run" do

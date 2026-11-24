@@ -104,7 +104,7 @@ defmodule ExAgent.SequenceRunTest do
         }
       end
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
     config = %{
       store: store,
@@ -187,9 +187,9 @@ defmodule ExAgent.SequenceRunTest do
           step
       end)
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
-    assert {:error, %RunError{reason: :invalid_composition_input, partial: result}} =
+    assert {:error, %RunError{reason: {:callback_failed, :mapping, :no_input}, partial: result}} =
              Composition.run(definition, "initial", continuation: c.config)
 
     assert result.error_phase == :mapping and result.error_step_id == "B"
@@ -208,19 +208,26 @@ defmodule ExAgent.SequenceRunTest do
   test "strict options reject injection, duplicates, unknown IDs and derived contradictions before IO",
        c do
     bad = [
-      [],
-      [continuation: nil],
       [continuation: c.config, unknown: true],
       [continuation: c.config, continuation: c.config],
       [continuation: c.config, step_options: %{"missing" => []}],
       [continuation: c.config, step_options: %{"B" => [run_id: "injected"]}],
       [continuation: c.config, step_options: %{"B" => [deadline: 1, deadline: 2]}],
-      [continuation: c.config, root_options: [execution_scope: self()]],
+      [continuation: c.config, root_options: [execution_scope: self()]]
+    ]
+
+    for opts <- bad do
+      assert_raise ArgumentError, fn -> Composition.run(c.definition, "initial", opts) end
+    end
+
+    bad_config = [
+      [],
+      [continuation: nil],
       [continuation: Map.put(c.config, :kind, :leaf)],
       [continuation: Map.put(c.config, :definition, %{"id" => "wrong", "version" => "1"})]
     ]
 
-    for opts <- bad do
+    for opts <- bad_config do
       assert {:error, %RunError{partial: %{error_phase: :open, run_id: nil, output: nil}}} =
                Composition.run(c.definition, "initial", opts)
     end
@@ -231,15 +238,12 @@ defmodule ExAgent.SequenceRunTest do
 
   test "invalid retention in a later step rejects the sequence before the first request", c do
     for options <- [[max_payload_bytes: 0], [max_history_bytes: nil]] do
-      assert {:error,
-              %RunError{
-                reason: :invalid_retention_limits,
-                partial: %{error_phase: :open, request_count: 0, tool_calls: 0}
-              }} =
-               Composition.run(c.definition, "initial",
-                 continuation: c.config,
-                 step_options: %{"B" => options}
-               )
+      assert_raise ArgumentError, fn ->
+        Composition.run(c.definition, "initial",
+          continuation: c.config,
+          step_options: %{"B" => options}
+        )
+      end
 
       assert {:error, :not_found} = Store.load_record(c.store, :agent, "run")
       refute_received {:io, _, _}
@@ -254,15 +258,16 @@ defmodule ExAgent.SequenceRunTest do
       %{c.definition | steps: [a, %{b | agent: %{b.agent | usage_limits: limits}}, last]}
     end
 
-    for {limits, reason} <- [
-          {%UsageLimits{request_limit: -1}, {:invalid_usage_limit, :request_limit}},
-          {%UsageLimits{accounting: :unknown}, {:invalid_usage_limit, :accounting}},
-          {false, :invalid_usage_limits},
-          {Map.delete(%UsageLimits{}, :request_limit), :invalid_usage_limits},
-          {Map.put(%UsageLimits{}, :extra, 1), :invalid_usage_limits}
+    for limits <- [
+          %UsageLimits{request_limit: -1},
+          %UsageLimits{accounting: :unknown},
+          false,
+          Map.delete(%UsageLimits{}, :request_limit),
+          Map.put(%UsageLimits{}, :extra, 1)
         ] do
-      assert {:error, %RunError{reason: ^reason, partial: %{request_count: 0, tool_calls: 0}}} =
-               Composition.run(definition.(limits), "initial", continuation: c.config)
+      assert_raise ArgumentError, fn ->
+        Composition.run(definition.(limits), "initial", continuation: c.config)
+      end
 
       assert {:error, :not_found} = Store.load_record(c.store, :agent, "run")
       refute_received {:io, _, _}
@@ -299,7 +304,7 @@ defmodule ExAgent.SequenceRunTest do
           step
       end)
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
     assert {:error,
             %RunError{reason: {:usage_limit_exceeded, :request_limit, 1}, partial: result}} =
@@ -371,7 +376,7 @@ defmodule ExAgent.SequenceRunTest do
             else: step
         end)
 
-      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+      definition = Composition.new(id: "sequence", version: "1", steps: steps)
       assert {:ok, result} = Composition.run(definition, "initial", continuation: c.config)
       expected = if mode == :typed, do: %{"count" => 7}, else: "text"
       assert result.output == expected
@@ -444,7 +449,7 @@ defmodule ExAgent.SequenceRunTest do
           end
         })
 
-      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: [a, b, c_step])
+      definition = Composition.new(id: "sequence", version: "1", steps: [a, b, c_step])
 
       assert {:error, %RunError{partial: %{continuation_checkpoint: %{}}}} =
                Composition.run(definition, "initial",
@@ -522,7 +527,7 @@ defmodule ExAgent.SequenceRunTest do
           %{step | agent: ExAgent.new(model: %ExAgent.Models.Test{script: [response]})}
         end)
 
-      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+      definition = Composition.new(id: "sequence", version: "1", steps: steps)
       assert {:ok, result} = Composition.run(definition, "root", continuation: c.config)
       assert result.output == "B" and result.request_count == 2
       assert result.usage_status == :partial
@@ -576,7 +581,7 @@ defmodule ExAgent.SequenceRunTest do
           end
         })
 
-      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: [a, b])
+      definition = Composition.new(id: "sequence", version: "1", steps: [a, b])
       budget = unquote(budget)
       limits = %{leaf_limits | request_limit: 2, max_budget_cents: budget}
 
@@ -643,7 +648,7 @@ defmodule ExAgent.SequenceRunTest do
     with_agent = fn agent ->
       [a | rest] = c.definition.steps
 
-      {:ok, definition} =
+      definition =
         Composition.new(id: "sequence", version: "1", steps: [%{a | agent: agent} | rest])
 
       definition
@@ -724,7 +729,7 @@ defmodule ExAgent.SequenceRunTest do
           step
       end)
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
     assert {:error, %RunError{partial: result}} =
              Composition.run(definition, "initial", continuation: c.config)
@@ -756,7 +761,7 @@ defmodule ExAgent.SequenceRunTest do
           step
       end)
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
     task =
       Task.async(fn ->
@@ -806,7 +811,7 @@ defmodule ExAgent.SequenceRunTest do
           step
       end)
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
     task =
       Task.async(fn ->
@@ -861,9 +866,9 @@ defmodule ExAgent.SequenceRunTest do
             step
         end)
 
-      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+      definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
-      assert {:error, %RunError{reason: :invalid_composition_input, partial: result}} =
+      assert {:error, %RunError{reason: {:callback_failed, :mapping, _}, partial: result}} =
                Composition.run(definition, "initial", continuation: c.config)
 
       assert result.error_phase == :mapping and result.error_step_id == "B"
@@ -913,7 +918,7 @@ defmodule ExAgent.SequenceRunTest do
           step
       end)
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
     assert {:error, %RunError{partial: result}} =
              Composition.run(definition, "initial", continuation: c.config)
@@ -971,7 +976,7 @@ defmodule ExAgent.SequenceRunTest do
           step
       end)
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
     assert {:ok, result} =
              Composition.run(definition, "initial",
@@ -1017,7 +1022,7 @@ defmodule ExAgent.SequenceRunTest do
           step
       end)
 
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
     assert {:error, %RunError{partial: result}} =
              Composition.run(definition, "initial", continuation: c.config)
@@ -1229,7 +1234,7 @@ defmodule ExAgent.SequenceRunTest do
             step
         end)
 
-      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+      definition = Composition.new(id: "sequence", version: "1", steps: steps)
 
       {runner, monitor} =
         spawn_monitor(fn ->
@@ -1324,7 +1329,7 @@ defmodule ExAgent.SequenceRunTest do
             step
         end)
 
-      {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: steps)
+      definition = Composition.new(id: "sequence", version: "1", steps: steps)
       config = %{c.config | store: store}
       runner = spawn(fn -> Composition.run(definition, "initial", continuation: config) end)
       runner_ref = Process.monitor(runner)

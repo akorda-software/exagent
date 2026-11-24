@@ -35,8 +35,8 @@ defmodule ExAgent.CompositionDefinitionTest do
     do: [id: "extract-review", version: "1", steps: steps]
 
   test "constructs a sequence and emits only an explicit bounded portable definition" do
-    assert {:ok, definition} = Composition.new(options())
-    assert {:ok, binding} = Composition.binding(definition)
+    definition = Composition.new(options())
+    binding = Composition.binding(definition)
     assert binding["composition_definition_version"] == 1
     assert binding["kind"] == "sequence"
     assert binding["id"] == "extract-review"
@@ -54,40 +54,77 @@ defmodule ExAgent.CompositionDefinitionTest do
   test "construction and binding validation never invoke trusted callbacks" do
     mapping = fn _, _ -> raise "mapping called" end
     mapped = Map.merge(step("b"), %{input: mapping, input_version: "mapping-v1"})
-    assert {:ok, definition} = Composition.new(options([step("a"), mapped]))
-    assert {:ok, binding} = Composition.binding(definition)
+    definition = Composition.new(options([step("a"), mapped]))
+    binding = Composition.binding(definition)
     assert List.last(binding["steps"])["input_kind"] == "host"
     assert List.last(binding["steps"])["input_version"] == "mapping-v1"
     assert :ok = Composition.validate_binding(definition, binding)
   end
 
-  test "truncated definition structs reject without raising" do
-    assert {:ok, definition} = Composition.new(options())
-    assert {:ok, binding} = Composition.binding(definition)
+  test "workflow APIs have public docs and specs" do
+    for module <- [Composition, ExAgent.Coordination.Flow] do
+      {:docs_v1, _, _, _, _, _, docs} = Code.fetch_docs(module)
+      {:ok, specs} = Code.Typespec.fetch_specs(module)
+
+      for {name, arity} <- [new: 1, binding: 1, validate_binding: 2, run: 3, resume: 3] do
+        assert Enum.any?(docs, &match?({{:function, ^name, ^arity}, _, _, %{"en" => _}, _}, &1))
+        assert List.keymember?(specs, {name, arity}, 0)
+      end
+    end
+  end
+
+  test "definition errors identify the option without its value" do
+    alias ExAgent.Coordination.Flow
+
+    options = [
+      id: "x",
+      version: "1",
+      kind: :router,
+      select: fn _ -> {:ok, "a"} end,
+      steps: [step("a")]
+    ]
+
+    assert_raise ArgumentError, ~r/select_version/, fn -> Flow.new(options) end
+
+    assert_raise ArgumentError, ~r/branches/, fn ->
+      Flow.new(Keyword.put(options, :branches, "secret"))
+    end
+
+    e =
+      assert_raise ArgumentError, fn ->
+        Composition.new(options([step("a"), %{step("b") | model_codec: "secret"}]))
+      end
+
+    assert e.message =~ "steps[1].model_codec"
+    refute e.message =~ "secret"
+  end
+
+  test "truncated definition structs raise ArgumentError" do
+    definition = Composition.new(options())
+    binding = Composition.binding(definition)
 
     truncated =
       [%{__struct__: Composition}] ++
         Enum.map([:id, :version, :steps, :fingerprint], &Map.delete(definition, &1))
 
     for invalid <- truncated do
-      assert {:error, :invalid_composition_definition} = Composition.binding(invalid)
+      assert_raise ArgumentError, fn -> Composition.binding(invalid) end
 
-      assert {:error, :invalid_composition_definition} =
-               Composition.validate_binding(invalid, binding)
+      assert_raise ArgumentError, fn -> Composition.validate_binding(invalid, binding) end
     end
   end
 
   test "canonical references ignore map key representation and insertion order" do
     a = step("a")
     b = %{a | policy: %{"version" => "1", "id" => "policy"}}
-    assert {:ok, first} = Composition.new(options([a]))
-    assert {:ok, second} = Composition.new(options([b]))
+    first = Composition.new(options([a]))
+    second = Composition.new(options([b]))
     assert Composition.binding(first) == Composition.binding(second)
   end
 
   test "identity, order and every declared reference version bind the definition" do
-    assert {:ok, original} = Composition.new(options())
-    assert {:ok, binding} = Composition.binding(original)
+    original = Composition.new(options())
+    binding = Composition.binding(original)
 
     variants = [
       Keyword.put(options(), :id, "other"),
@@ -102,7 +139,7 @@ defmodule ExAgent.CompositionDefinitionTest do
         end
 
     for opts <- variants do
-      assert {:ok, changed} = Composition.new(opts)
+      changed = Composition.new(opts)
 
       assert {:error, :composition_definition_changed} =
                Composition.validate_binding(changed, binding)
@@ -112,11 +149,11 @@ defmodule ExAgent.CompositionDefinitionTest do
   test "mapping version changes fingerprint; callbacks themselves are not serialized or hashed" do
     first = Map.merge(step("a"), %{input: fn _, _ -> :first end, input_version: "1"})
     second = %{first | input: fn _, _ -> :second end}
-    assert {:ok, a} = Composition.new(options([first]))
-    assert {:ok, b} = Composition.new(options([second]))
+    a = Composition.new(options([first]))
+    b = Composition.new(options([second]))
     assert Composition.binding(a) == Composition.binding(b)
-    assert {:ok, c} = Composition.new(options([%{second | input_version: "2"}]))
-    assert {:ok, binding} = Composition.binding(a)
+    c = Composition.new(options([%{second | input_version: "2"}]))
+    binding = Composition.binding(a)
     assert {:error, :composition_definition_changed} = Composition.validate_binding(c, binding)
   end
 
@@ -138,7 +175,7 @@ defmodule ExAgent.CompositionDefinitionTest do
           options([nil]),
           options([step("a") | :improper])
         ] do
-      assert {:error, :invalid_composition_definition} = Composition.new(opts)
+      assert_raise ArgumentError, fn -> Composition.new(opts) end
     end
   end
 
@@ -158,13 +195,13 @@ defmodule ExAgent.CompositionDefinitionTest do
           Map.put(a, :deps, self()),
           Map.put(a, "id", "other")
         ] do
-      assert {:error, :invalid_composition_definition} = Composition.new(options([invalid]))
+      assert_raise ArgumentError, fn -> Composition.new(options([invalid])) end
     end
   end
 
   test "a step agent updated past the guard of ExAgent.new/1 raises in Composition and Flow" do
     a = step("a")
-    assert {:ok, definition} = Composition.new(options([a]))
+    definition = Composition.new(options([a]))
 
     for capabilities <- [[Legacy], [Provide]] do
       bypass = %{a | agent: %{a.agent | capabilities: capabilities}}
@@ -175,7 +212,7 @@ defmodule ExAgent.CompositionDefinitionTest do
           id: "fan",
           version: "1",
           kind: :parallel,
-          branches: [bypass]
+          steps: [bypass]
         )
       end
 
@@ -185,26 +222,28 @@ defmodule ExAgent.CompositionDefinitionTest do
   end
 
   test "identifier boundary is 512 UTF-8 bytes, not characters" do
-    assert {:ok, _} = Composition.new(Keyword.put(options(), :id, String.duplicate("é", 256)))
+    _ = Composition.new(Keyword.put(options(), :id, String.duplicate("é", 256)))
 
-    assert {:error, :invalid_composition_definition} =
-             Composition.new(Keyword.put(options(), :id, String.duplicate("é", 256) <> "x"))
+    assert_raise ArgumentError, fn ->
+      Composition.new(Keyword.put(options(), :id, String.duplicate("é", 256) <> "x"))
+    end
   end
 
   test "step cardinality and encoded binding bytes are independently bounded" do
-    assert {:error, :invalid_composition_definition} =
-             Composition.new(options(for n <- 1..256, do: step(Integer.to_string(n))))
+    assert_raise ArgumentError, fn ->
+      Composition.new(options(for n <- 1..256, do: step(Integer.to_string(n))))
+    end
 
     large =
       for n <- 1..100, do: %{step(Integer.to_string(n)) | policy: ref(String.duplicate("x", 512))}
 
-    assert {:error, :composition_definition_too_large} = Composition.new(options(large))
+    assert_raise ArgumentError, fn -> Composition.new(options(large)) end
   end
 
   test "full encoded binding accepts exactly 65536 bytes and rejects one additional byte" do
     steps = for n <- 1..128, do: %{step(Integer.to_string(n)) | policy: ref("x")}
-    assert {:ok, base} = Composition.new(options(steps))
-    assert {:ok, binding} = Composition.binding(base)
+    base = Composition.new(options(steps))
+    binding = Composition.binding(base)
     gap = 65_536 - byte_size(Jason.encode!(binding))
     assert gap > 0
 
@@ -214,13 +253,13 @@ defmodule ExAgent.CompositionDefinitionTest do
         {%{step | policy: ref(String.duplicate("x", 1 + extra))}, remaining - extra}
       end)
 
-    assert {:ok, exact} = Composition.new(options(padded))
-    assert {:ok, exact_binding} = Composition.binding(exact)
+    exact = Composition.new(options(padded))
+    exact_binding = Composition.binding(exact)
     assert byte_size(Jason.encode!(exact_binding)) == 65_536
     assert :ok = Composition.validate_binding(exact, exact_binding)
 
     over = List.update_at(padded, -1, &%{&1 | policy: ref("xx")})
-    assert {:error, :composition_definition_too_large} = Composition.new(options(over))
+    assert_raise ArgumentError, fn -> Composition.new(options(over)) end
   end
 
   test "255 minimal steps are accepted independently of the encoded size limit" do
@@ -235,14 +274,14 @@ defmodule ExAgent.CompositionDefinitionTest do
         )
       end
 
-    assert {:ok, definition} = Composition.new(options(steps))
-    assert {:ok, binding} = Composition.binding(definition)
+    definition = Composition.new(options(steps))
+    binding = Composition.binding(definition)
     assert length(binding["steps"]) == 255
   end
 
   test "unknown versions, extra fields, corrupted hash and malformed bindings reject" do
-    assert {:ok, definition} = Composition.new(options())
-    assert {:ok, binding} = Composition.binding(definition)
+    definition = Composition.new(options())
+    binding = Composition.binding(definition)
 
     for bad <- [
           nil,
@@ -262,23 +301,22 @@ defmodule ExAgent.CompositionDefinitionTest do
   end
 
   test "even rehashed malformed bindings cannot become definitions or authority" do
-    assert {:ok, definition} = Composition.new(options())
-    assert {:ok, binding} = Composition.binding(definition)
+    definition = Composition.new(options())
+    binding = Composition.binding(definition)
     bad = put_in(binding, ["steps", Access.at(0), "policy"], %{"id" => "p"})
     assert {:ok, hash} = Record.digest(Map.delete(bad, "fingerprint"))
 
     assert {:error, :invalid_composition_binding} =
              Composition.validate_binding(definition, Map.put(bad, "fingerprint", hash))
 
-    assert {:error, :invalid_composition_definition} = Composition.binding(binding)
+    assert_raise ArgumentError, fn -> Composition.binding(binding) end
 
-    assert {:error, :invalid_composition_definition} =
-             Composition.binding(%{definition | id: "tampered"})
+    assert_raise ArgumentError, fn -> Composition.binding(%{definition | id: "tampered"}) end
   end
 
   test "semantic corruption rejects even with a recomputed digest" do
-    assert {:ok, definition} = Composition.new(options())
-    assert {:ok, binding} = Composition.binding(definition)
+    definition = Composition.new(options())
+    binding = Composition.binding(definition)
 
     for bad <- [
           Map.put(binding, "composition_definition_version", 1.0),
@@ -298,8 +336,8 @@ defmodule ExAgent.CompositionDefinitionTest do
   end
 
   test "a correctly hashed changed reference is data, not permission to replace host configuration" do
-    assert {:ok, definition} = Composition.new(options())
-    assert {:ok, binding} = Composition.binding(definition)
+    definition = Composition.new(options())
+    binding = Composition.binding(definition)
     changed = put_in(binding, ["steps", Access.at(0), "policy", "version"], "2")
     assert {:ok, hash} = Record.digest(Map.delete(changed, "fingerprint"))
 

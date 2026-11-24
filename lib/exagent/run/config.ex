@@ -115,9 +115,7 @@ defmodule ExAgent.Run.Config do
   def leaf_options, do: @leaf_options
 
   @doc false
-  # Whether `opts` are valid leaf options under the rules of run/3. Composition
-  # and Flow still report invalid options as a RunError, and a delegation
-  # loader runs during the parent's run, so this answers instead of raising.
+  # Whether `opts` are valid leaf options under the rules of run/3. Workflow admission and delegation loaders share this predicate.
   def leaf_options?(opts) do
     validate_run!(opts, "step", [], @leaf_options)
     true

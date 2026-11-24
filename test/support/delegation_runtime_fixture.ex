@@ -158,7 +158,7 @@ defmodule ExAgent.DelegationRuntimeFixture do
         }
       end
 
-    {:ok, definition} = Composition.new(id: "delegation-vm", version: "1", steps: steps)
+    definition = Composition.new(id: "delegation-vm", version: "1", steps: steps)
 
     catalog = [
       %{

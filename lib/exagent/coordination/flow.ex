@@ -4,7 +4,7 @@ defmodule ExAgent.Coordination.Flow do
   @moduledoc """
   A bounded, trusted host router or parallel fan-out/fan-in.
 
-  A router's versioned `:select` callback returns one declared branch ID. A
+  A router's versioned `:select` callback returns `{:ok, id}` for one declared branch or `{:error, reason}`. A
   parallel flow admits every declared branch, with at most `:max_concurrency`
   live branch workers. Every branch receives the root input and may delegate
   through ordinary agent tools. Branches and their portable outcomes are ordered
@@ -18,7 +18,7 @@ defmodule ExAgent.Coordination.Flow do
   and never replays an uncertain callback.
 
   For a confirmed failure of selection or merge, `RunError.partial.error_phase`
-  is `:select` or `:merge`. This field is `nil` for other Flow outcomes.
+  is `:select` or `:merge`. Restore preparation failures use `:prepare`.
   A terminal resume reads the phase and portable error from the record.
 
   Selection and merge are pure trusted host callbacks. Put external effects in
@@ -56,123 +56,114 @@ defmodule ExAgent.Coordination.Flow do
 
   @keys ~w(flow_definition_version kind id version steps max_concurrency failure_policy max_result_bytes max_branch_result_bytes select_version merge_version fingerprint)
 
+  @opaque t :: %__MODULE__{}
+
+  @doc "Construct a bounded router or parallel flow with declared :steps. Invalid definitions raise ArgumentError."
+  @spec new(keyword()) :: t()
   def new(opts) do
-    with true <- is_list(opts) and Keyword.keyword?(opts),
-         true <- length(opts) == MapSet.size(MapSet.new(Keyword.keys(opts))),
-         true <-
-           Enum.all?(
-             Keyword.keys(opts),
-             &(&1 in [
-                 :id,
-                 :version,
-                 :kind,
-                 :branches,
-                 :max_concurrency,
-                 :failure_policy,
-                 :max_result_bytes,
-                 :max_branch_result_bytes,
-                 :select,
-                 :select_version,
-                 :merge,
-                 :merge_version
-               ])
-           ),
-         branches when is_list(branches) and length(branches) in 1..32 <- opts[:branches],
-         {:ok, steps} <- normalize_branches(branches),
-         definition = %__MODULE__{
-           id: opts[:id],
-           version: opts[:version],
-           kind: opts[:kind],
-           steps: steps,
-           max_concurrency: Keyword.get(opts, :max_concurrency, 4),
-           failure_policy: Keyword.get(opts, :failure_policy, :fail_fast),
-           max_result_bytes: Keyword.get(opts, :max_result_bytes, 65_536),
-           max_branch_result_bytes: Keyword.get(opts, :max_branch_result_bytes, 65_536),
-           select: opts[:select],
-           select_version: opts[:select_version],
-           merge: opts[:merge],
-           merge_version: opts[:merge_version],
-           fingerprint: nil
-         },
-         {:ok, data} <- definition_data(definition),
-         {:ok, fingerprint} <- Record.digest(data),
-         :ok <- validate_stored(Map.put(data, "fingerprint", fingerprint)) do
-      {:ok, %{definition | fingerprint: fingerprint}}
-    else
-      _ -> {:error, :invalid_flow_definition}
-    end
+    defaults = [
+      max_concurrency: 4,
+      failure_policy: :fail_fast,
+      max_result_bytes: 65_536,
+      max_branch_result_bytes: 65_536
+    ]
+
+    opts =
+      ExAgent.Options.validate!(
+        opts,
+        "Flow",
+        [:id, :version, :kind, :steps, :select, :select_version, :merge, :merge_version] ++
+          defaults,
+        [:id, :version, :kind, :steps]
+      )
+
+    definition = struct!(__MODULE__, Keyword.put(opts, :fingerprint, nil))
+    {steps, data} = identity(definition)
+    %{definition | steps: steps, fingerprint: data["fingerprint"]}
   end
 
-  defp normalize_branches(branches) do
-    Enum.reduce_while(branches, {:ok, []}, fn branch, {:ok, acc} ->
-      # Branch input is always the root input. Mapping belongs in the explicitly
-      # versioned selector or in the agent, rather than a previous-output edge.
-      case Composition.new(id: "branch", version: "1", steps: [branch]) do
-        {:ok, %{steps: [step]}} when not is_map_key(step, :input) -> {:cont, {:ok, acc ++ [step]}}
-        _ -> {:halt, {:error, :invalid_flow_definition}}
-      end
-    end)
-  end
-
+  @doc "Return the portable identity after validating the trusted definition and its fingerprint."
+  @spec binding(t()) :: map()
   def binding(%__MODULE__{} = definition) do
-    with true <- Enum.all?(@fields, &Map.has_key?(definition, &1)),
-         {:ok, data} <- definition_data(definition),
-         {:ok, hash} <- Record.digest(data),
-         true <- hash === definition.fingerprint,
-         data = Map.put(data, "fingerprint", hash),
-         :ok <- validate_stored(data) do
-      {:ok, data}
-    else
-      _ -> {:error, :invalid_flow_definition}
+    check!(Enum.all?(@fields, &Map.has_key?(definition, &1)), "definition")
+    {_, data} = identity(definition)
+    check!(definition.fingerprint === data["fingerprint"], "fingerprint")
+    data
+  end
+
+  def binding(_), do: raise(ArgumentError, "expected a Flow definition")
+
+  @doc "Compare a stored identity with the trusted Flow definition."
+  @spec validate_binding(t(), term()) ::
+          :ok | {:error, :invalid_composition_binding | :composition_definition_changed}
+  def validate_binding(d, stored) do
+    current = binding(d)
+
+    with :ok <- validate_stored(stored) do
+      if current === stored, do: :ok, else: {:error, :composition_definition_changed}
     end
   end
 
-  def binding(_), do: {:error, :invalid_flow_definition}
+  defp identity(d) do
+    check!(Record.text?(d.id), "id")
+    check!(Record.text?(d.version), "version")
+    check!(d.kind in [:router, :parallel], "kind")
+    check!(is_integer(d.max_concurrency) and d.max_concurrency in 1..32, "max_concurrency")
+    check!(d.failure_policy in [:fail_fast, :collect], "failure_policy")
+    check!(is_integer(d.max_result_bytes) and d.max_result_bytes in 1..65_536, "max_result_bytes")
 
-  defp definition_data(d) do
-    with true <- Record.text?(d.id) and Record.text?(d.version),
-         true <- d.kind in [:router, :parallel],
-         true <- is_integer(d.max_concurrency) and d.max_concurrency in 1..32,
-         true <- d.failure_policy in [:fail_fast, :collect],
-         true <- is_integer(d.max_result_bytes) and d.max_result_bytes in 1..65_536,
-         true <- is_integer(d.max_branch_result_bytes) and d.max_branch_result_bytes in 1..65_536,
-         true <-
-           (d.kind == :router and is_function(d.select, 1) and Record.text?(d.select_version)) or
-             (d.kind == :parallel and is_nil(d.select) and is_nil(d.select_version)),
-         true <-
-           (is_nil(d.merge) and is_nil(d.merge_version)) or
-             (is_function(d.merge, 1) and Record.text?(d.merge_version)),
-         true <- is_list(d.steps) and length(d.steps) in 1..32,
-         {:ok, steps} <- normalize_branches(d.steps),
-         true <- length(steps) == MapSet.size(MapSet.new(steps, & &1.id)) do
-      identities =
-        Enum.map(steps, fn step ->
-          {:ok, b} =
-            Composition.binding(
-              elem(Composition.new(id: "branch", version: "1", steps: [step]), 1)
-            )
+    check!(
+      is_integer(d.max_branch_result_bytes) and d.max_branch_result_bytes in 1..65_536,
+      "max_branch_result_bytes"
+    )
 
-          b["steps"] |> hd() |> Map.put("input_kind", "initial")
-        end)
+    check!(if(d.kind == :router, do: is_function(d.select, 1), else: is_nil(d.select)), "select")
 
-      {:ok,
-       %{
-         "flow_definition_version" => 1,
-         "kind" => Atom.to_string(d.kind),
-         "id" => d.id,
-         "version" => d.version,
-         "steps" => identities,
-         "max_concurrency" => d.max_concurrency,
-         "failure_policy" => Atom.to_string(d.failure_policy),
-         "max_result_bytes" => d.max_result_bytes,
-         "max_branch_result_bytes" => d.max_branch_result_bytes,
-         "select_version" => d.select_version,
-         "merge_version" => d.merge_version
-       }}
-    else
-      _ -> {:error, :invalid_flow_definition}
-    end
+    check!(
+      if(d.kind == :router, do: Record.text?(d.select_version), else: is_nil(d.select_version)),
+      "select_version"
+    )
+
+    check!(is_nil(d.merge) or is_function(d.merge, 1), "merge")
+
+    check!(
+      if(d.merge, do: Record.text?(d.merge_version), else: is_nil(d.merge_version)),
+      "merge_version"
+    )
+
+    check!(is_list(d.steps) and length(d.steps) in 1..32, "steps")
+
+    steps =
+      Enum.with_index(d.steps, fn step, index ->
+        step = Composition.normalize_step!(step, index)
+        check!(not Map.has_key?(step, :input), "steps[#{index}].input")
+        step
+      end)
+
+    check!(length(steps) == MapSet.size(MapSet.new(steps, & &1.id)), "steps.id")
+
+    data = %{
+      "flow_definition_version" => 1,
+      "kind" => Atom.to_string(d.kind),
+      "id" => d.id,
+      "version" => d.version,
+      "steps" => Enum.map(steps, &Composition.step_binding(&1, 0)),
+      "max_concurrency" => d.max_concurrency,
+      "failure_policy" => Atom.to_string(d.failure_policy),
+      "max_result_bytes" => d.max_result_bytes,
+      "max_branch_result_bytes" => d.max_branch_result_bytes,
+      "select_version" => d.select_version,
+      "merge_version" => d.merge_version
+    }
+
+    {:ok, hash} = Record.digest(data)
+    data = Map.put(data, "fingerprint", hash)
+    check!(byte_size(Jason.encode!(data)) <= 65_536, "binding exceeds 65536 bytes")
+    {steps, data}
   end
+
+  defp check!(true, _path), do: :ok
+  defp check!(false, path), do: raise(ArgumentError, "invalid Flow #{path}")
 
   @doc false
   def validate_stored(b) do
@@ -208,8 +199,11 @@ defmodule ExAgent.Coordination.Flow do
       b["input_kind"] == "initial" and is_nil(b["input_version"])
   end
 
+  @doc "Execute a flow using the supplied continuation configuration."
+  @spec run(t(), term(), keyword()) ::
+          {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def run(definition, input, opts \\ []) do
-    with {:ok, identity} <- binding(definition),
+    with identity = binding(definition),
          :ok <- Composition.run_options(definition, opts),
          {:ok, config} <- Composition.run_config(definition, identity, opts[:continuation]),
          root_opts = Keyword.get(opts, :root_options, []),
@@ -241,10 +235,12 @@ defmodule ExAgent.Coordination.Flow do
     end
   end
 
+  @doc "Resume from an exact continuation reference or read a confirmed terminal result."
+  @spec resume(t(), term(), keyword()) ::
+          {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def resume(definition, reference, opts \\ []) do
-    with {:ok, identity} <- binding(definition),
+    with identity = binding(definition),
          :ok <- Composition.run_options(definition, opts),
-         :ok <- ExecutionScope.validate_structural_options(Keyword.get(opts, :root_options, [])),
          {:ok, config} <- Composition.run_config(definition, identity, opts[:continuation]),
          bound =
            Writer.bind_deadline(Keyword.put(opts[:root_options] || [], :continuation, config)),
@@ -252,7 +248,7 @@ defmodule ExAgent.Coordination.Flow do
          {:ok, record, config} <-
            CompositionRestore.flow_preflight(definition, reference, config, opts) do
       if record["execution"]["state"] in ~w(completed failed) do
-        terminal(definition, record, config)
+        terminal(definition, record, config, :resume)
       else
         resume_claim(definition, record, config, opts)
       end
@@ -279,10 +275,15 @@ defmodule ExAgent.Coordination.Flow do
                        :ok <-
                          Writer.delegate_definitions(writer, opts[:delegate_definitions] || []),
                        {:ok, restored} <-
-                         ExAgent.prepare_flow_restore(writer, root, record, config, d, opts) do
+                         safe_restore(writer, root, record, config, d, opts) do
                     execute(d, root, writer, config, opts, restored)
                   else
-                    {:error, reason} -> failure(d, writer, config, reason)
+                    {:restore_error, reason} ->
+                      {:error, error} = failure(d, writer, config, reason)
+                      {:error, %{error | partial: Map.put(error.partial, :error_phase, :prepare)}}
+
+                    {:error, reason} ->
+                      failure(d, writer, config, reason)
                   end
                 after
                   ExecutionScope.stop(root)
@@ -301,6 +302,17 @@ defmodule ExAgent.Coordination.Flow do
       {:error, reason} ->
         failure(d, nil, config, reason, baseline)
     end
+  end
+
+  defp safe_restore(writer, root, record, config, d, opts) do
+    case ExAgent.prepare_flow_restore(writer, root, record, config, d, opts) do
+      {:error, reason} -> {:restore_error, reason}
+      result -> result
+    end
+  rescue
+    e -> {:restore_error, {:composition_step_failed, Retention.reason(e)}}
+  catch
+    kind, reason -> {:restore_error, {:composition_step_failed, Retention.reason({kind, reason})}}
   end
 
   defp execute(d, root, writer, config, opts, restored) do
@@ -359,12 +371,11 @@ defmodule ExAgent.Coordination.Flow do
   defp invoke_select(%{kind: :parallel, steps: steps}, _), do: {:ok, Enum.map(steps, & &1.id)}
 
   defp invoke_select(%{select: select, steps: steps}, input) do
-    id = select.(input)
-    if Enum.any?(steps, &(&1.id === id)), do: {:ok, [id]}, else: {:error, :invalid_flow_selection}
-  rescue
-    e -> {:error, {:flow_selection_failed, Retention.reason(e)}}
-  catch
-    kind, reason -> {:error, {:flow_selection_failed, Retention.reason({kind, reason})}}
+    with {:ok, id} <- ExAgent.Coordination.Callback.invoke(:select, select, [input]) do
+      if Enum.any?(steps, &(&1.id === id)),
+        do: {:ok, [id]},
+        else: ExAgent.Coordination.Callback.failure(:select, id, :unknown_step)
+    end
   end
 
   defp branches(d, root, writer, opts, restored, operation) do
@@ -518,7 +529,7 @@ defmodule ExAgent.Coordination.Flow do
                      "error" => host_error(reason),
                      "marker" => marker
                    }),
-                 do: terminal(d, Writer.confirmed_record(writer), config)
+                 do: failure(d, writer, config, reason)
         end
       end
       |> case do
@@ -530,9 +541,13 @@ defmodule ExAgent.Coordination.Flow do
   end
 
   defp invoke_merge(d, outcomes) do
-    result = if d.merge, do: d.merge.(outcomes), else: outcomes
+    reply =
+      if d.merge,
+        do: ExAgent.Coordination.Callback.invoke(:merge, d.merge, [outcomes]),
+        else: {:ok, outcomes}
 
-    with {:ok, value} <- JSON.normalize(result),
+    with {:callback, {:ok, result}} <- {:callback, reply},
+         {:ok, value} <- JSON.normalize(result),
          {:ok, json} <- Record.canonical(value) do
       if byte_size(json) <= d.max_result_bytes,
         do: {:ok, value},
@@ -540,21 +555,18 @@ defmodule ExAgent.Coordination.Flow do
           {:error, :flow_result_limit,
            Retention.marker(:output, byte_size(json), d.max_result_bytes)}
     else
-      _ -> {:error, :unrepresentable_flow_result, nil}
+      {:callback, {:error, reason}} -> {:error, reason, nil}
+      _ -> {:error, {:callback_failed, :merge, :invalid_json}, nil}
     end
-  rescue
-    e -> {:error, {:flow_merge_failed, Retention.reason(e)}, nil}
-  catch
-    kind, reason -> {:error, {:flow_merge_failed, Retention.reason({kind, reason})}, nil}
   end
 
   defp host_error(reason) do
     message =
       case reason do
-        :invalid_flow_selection -> "Invalid Flow branch ID."
-        {:flow_selection_failed, _} -> "Flow selector failed."
-        {:flow_merge_failed, _} -> "Flow merge failed."
-        :unrepresentable_flow_result -> "Invalid Flow JSON result."
+        {:callback_failed, :select, {:unknown_step, _}} -> "Invalid Flow branch ID."
+        {:callback_failed, :select, _} -> "Flow selector failed."
+        {:callback_failed, :merge, :invalid_json} -> "Invalid Flow JSON result."
+        {:callback_failed, :merge, _} -> "Flow merge failed."
         {:retention_limit_exceeded, _} -> "Flow result is too large."
       end
 
@@ -623,15 +635,17 @@ defmodule ExAgent.Coordination.Flow do
     |> Map.put(:output_omitted, if(frame, do: frame["flow"]["result_omitted"]))
   end
 
-  defp terminal(d, record, config) do
+  defp terminal(d, record, config, mode \\ :live) do
     result = project(d, record, config)
+
+    portable = record["execution"]["progress"]["runtime"]["frontier"]["fatal"]["error"]
 
     if record["execution"]["state"] == "completed",
       do: {:ok, result},
       else:
         {:error,
          %RunError{
-           reason: record["execution"]["progress"]["runtime"]["frontier"]["fatal"]["error"],
+           reason: if(mode == :resume, do: {:workflow_failed, portable}, else: portable),
            partial: result
          }}
   end

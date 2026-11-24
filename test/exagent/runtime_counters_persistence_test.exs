@@ -103,7 +103,7 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
 
   defp with_step(agent, store, fun) do
     step = Map.merge(refs(), %{id: "A", agent: agent, model_codec: codec()})
-    {:ok, definition} = Composition.new(id: "sequence", version: "1", steps: [step])
+    definition = Composition.new(id: "sequence", version: "1", steps: [step])
     {:ok, scope} = ExecutionScope.start_structural("root", [])
 
     config = %{

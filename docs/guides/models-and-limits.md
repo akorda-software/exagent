@@ -781,7 +781,7 @@ progress made so far. Its reasons, grouped by cause:
 | Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_retries_exhausted, name, error}`, `{:tool_approval_failed, name, cause}`, `{:invalid_tool_result, name, reason}` |
 | Capabilities | `{:capability_failed, module, hook, reason}`; see `ExAgent.Capability` |
 | Persisted continuation | `:invalid_continuation_configuration`, `:continuation_conflict`, `:model_continuation_preflight_required` (a model without `validate_resume/4`), `:invalid_model_continuation_preflight` (the callback raised or returned outside its contract) and store errors |
-| Composition and Flow | `:invalid_composition_options`, `:invalid_execution_scope_options`, `{:invalid_usage_limit, field}`, `:invalid_retention_limits`, `:invalid_delegation_definition` |
+| Composition and Flow | Invalid workflow options raise `ArgumentError`. Invalid delegate loader results give `:invalid_delegation_definition`. |
 | Anything else | `{:execution_failed, exception}` |
 
 Tool and output reasons describe the set offered in each request, after

@@ -35,7 +35,7 @@ defmodule ExAgent.Continuation.Writer do
       ~w(kind composition store id definition policy durability expires_at lease_ms deadline_at active_time_limit_ms max_checkpoint_bytes on_writer)a
 
     with true <- Enum.all?(Map.keys(config), &(&1 in allowed)),
-         {:ok, binding} <- ExAgent.Coordination.Composition.binding(config[:composition]),
+         {:ok, binding} <- ExAgent.Coordination.Composition.trusted_binding(config[:composition]),
          true <- config[:definition] === Map.take(binding, ~w(id version)),
          true <- Record.reference?(config[:policy]) and Record.text?(config[:id]),
          true <- Map.has_key?(config, :expires_at),
@@ -959,7 +959,7 @@ defmodule ExAgent.Continuation.Writer do
             {:reply, {:ok, descriptor}, %{s | step_ticket: descriptor}}
           else
             {:error, reason} -> {:reply, {:error, Retention.reason(reason)}, s}
-            _ -> {:reply, {:error, :invalid_composition_input}, s}
+            _ -> {:reply, {:error, :omitted_payload_history}, s}
           end
 
         {"completed", "completed"} ->
@@ -1591,7 +1591,9 @@ defmodule ExAgent.Continuation.Writer do
          :ok <- Retention.check(input, checkpoint_limit(s), :checkpoint) do
       {:ok, input}
     else
-      _ -> {:error, :invalid_composition_input}
+      {:error, {:callback_failed, _, _}} = error -> error
+      {:error, {:retention_limit_exceeded, _}} = error -> error
+      _ -> {:error, {:callback_failed, :mapping, :invalid_json}}
     end
   end
 
@@ -1617,12 +1619,8 @@ defmodule ExAgent.Continuation.Writer do
     outputs = Map.new(children, &{&1["link"]["step_id"], &1["result"]})
 
     if Map.has_key?(step, :input),
-      do: step.input.(frame["input"], outputs),
+      do: ExAgent.Coordination.Callback.invoke(:mapping, step.input, [frame["input"], outputs]),
       else: {:ok, if(children == [], do: frame["input"], else: List.last(children)["result"])}
-  rescue
-    _ -> {:error, :invalid_composition_input}
-  catch
-    _, _ -> {:error, :invalid_composition_input}
   end
 
   defp step_deadline(s) do

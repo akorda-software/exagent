@@ -154,7 +154,7 @@ defmodule ExAgent.DelegationRuntimeTest do
 
     last = agent(["C final"], [])
 
-    {:ok, definition} =
+    definition =
       Composition.new(
         id: "real-delegation",
         version: "1",
@@ -308,7 +308,7 @@ defmodule ExAgent.DelegationRuntimeTest do
 
     b = %{b | capabilities: [%Workers{owner: owner}]}
 
-    {:ok, definition} =
+    definition =
       Composition.new(
         id: "mixed-delegation",
         version: "1",

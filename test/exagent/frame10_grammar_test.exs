@@ -24,10 +24,10 @@ defmodule ExAgent.Frame10GrammarTest do
       }
     }
 
-    {:ok, definition} =
+    definition =
       Composition.new(id: "typed", version: "1", steps: [step, %{step | id: "B"}])
 
-    {:ok, binding} = Composition.binding(definition)
+    binding = Composition.binding(definition)
 
     authority = %{
       "policies" => [%{"default" => "allow", "rules" => []}],

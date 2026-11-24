@@ -101,24 +101,21 @@ defmodule ExAgent.FlowAdmissionTest do
 
   defp definition(owner),
     do:
-      elem(
-        Flow.new(
-          id: "admission",
-          version: "1",
-          kind: :router,
-          select_version: "1",
-          select: fn _ ->
-            send(owner, :selected)
-            "A"
-          end,
-          merge_version: "1",
-          merge: fn outcomes ->
-            send(owner, :merged)
-            outcomes
-          end,
-          branches: [branch(owner)]
-        ),
-        1
+      Flow.new(
+        id: "admission",
+        version: "1",
+        kind: :router,
+        select_version: "1",
+        select: fn _ ->
+          send(owner, :selected)
+          {:ok, "A"}
+        end,
+        merge_version: "1",
+        merge: fn outcomes ->
+          send(owner, :merged)
+          {:ok, outcomes}
+        end,
+        steps: [branch(owner)]
       )
 
   defp reference(record),
@@ -131,13 +128,13 @@ defmodule ExAgent.FlowAdmissionTest do
     }
 
   defp waiting_definition(owner) do
-    {:ok, flow} =
+    flow =
       Flow.new(
         id: "wait",
         version: "1",
         kind: :parallel,
         failure_policy: :collect,
-        branches: [approval_step(owner, ~w(one two))]
+        steps: [approval_step(owner, ~w(one two))]
       )
 
     flow
@@ -348,13 +345,13 @@ defmodule ExAgent.FlowAdmissionTest do
        c do
     owner = self()
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "limit",
         version: "1",
         kind: :parallel,
         max_concurrency: 1,
-        branches: [branch(owner), %{branch(owner) | id: "B", definition: ref("B")}]
+        steps: [branch(owner), %{branch(owner) | id: "B", definition: ref("B")}]
       )
 
     assert {:error, %ExAgent.RunError{partial: result}} =
@@ -388,7 +385,23 @@ defmodule ExAgent.FlowAdmissionTest do
     assert {:ok, ^partial} = Store.load_record(c.store, :agent, "flow")
     ready = approve(c.store, partial, two)
     assert ready["execution"]["state"] == "ready"
-    assert {:error, _} = Flow.resume(%{d | version: "changed"}, reference(ready), opts)
+
+    assert_raise ArgumentError, fn ->
+      Flow.resume(%{d | version: "changed"}, reference(ready), opts)
+    end
+
+    changed =
+      Flow.new(
+        id: d.id,
+        version: "changed",
+        kind: d.kind,
+        failure_policy: d.failure_policy,
+        steps: d.steps
+      )
+
+    assert {:error, %ExAgent.RunError{reason: :composition_definition_changed}} =
+             Flow.resume(changed, reference(ready), opts)
+
     refute_receive :codec_load
     refute_receive {:effect, _}
     assert {:ok, ^ready} = Store.load_record(c.store, :agent, "flow")
@@ -418,26 +431,26 @@ defmodule ExAgent.FlowAdmissionTest do
     a = branch(owner)
     b = %{a | id: "B", agent: %{a.agent | max_history_bytes: 0}}
 
-    {:ok, router} =
+    router =
       Flow.new(
         id: "route",
         version: "1",
         kind: :router,
-        branches: [a, b],
+        steps: [a, b],
         select_version: "1",
         select: fn _ ->
           send(owner, :selected)
-          "A"
+          {:ok, "A"}
         end
       )
 
-    assert {:error, %ExAgent.RunError{reason: :invalid_retention_limits}} =
-             Flow.run(router, "root", continuation: c.config)
+    assert_raise ArgumentError, fn -> Flow.run(router, "root", continuation: c.config) end
 
     bad_policy = %{b | agent: %{a.agent | usage_limits: %{request_limit: 1}}}
 
-    assert {:error, %ExAgent.RunError{reason: :invalid_usage_limits}} =
-             Flow.run(%{router | steps: [a, bad_policy]}, "root", continuation: c.config)
+    assert_raise ArgumentError, fn ->
+      Flow.run(%{router | steps: [a, bad_policy]}, "root", continuation: c.config)
+    end
 
     assert {:error, :not_found} = Store.load_record(c.store, :agent, c.config.id)
     refute_received :selected
@@ -471,10 +484,10 @@ defmodule ExAgent.FlowAdmissionTest do
 
       module = c.workflow
 
-      {:ok, definition} =
+      definition =
         case module do
           Flow ->
-            Flow.new(id: "wait", version: "1", kind: :parallel, branches: [step])
+            Flow.new(id: "wait", version: "1", kind: :parallel, steps: [step])
 
           Composition ->
             Composition.new(id: "wait", version: "1", steps: [step])
@@ -483,8 +496,7 @@ defmodule ExAgent.FlowAdmissionTest do
       config = Map.put(c.config, :active_time_limit_ms, 20_000)
       invalid = [continuation: config, step_options: %{"A" => [permissions: false]}]
 
-      assert {:error, %ExAgent.RunError{reason: :invalid_execution_scope_options}} =
-               module.run(definition, "root", invalid)
+      assert_raise ArgumentError, fn -> module.run(definition, "root", invalid) end
 
       assert {:error, :not_found} = Store.load_record(c.store, :agent, config.id)
       refute_received :before_approval_model
@@ -506,23 +518,23 @@ defmodule ExAgent.FlowAdmissionTest do
 
       changed = %{definition | steps: [%{step | agent: %{step.agent | usage_limits: false}}]}
 
-      assert {:error, %ExAgent.RunError{reason: :invalid_usage_limits}} =
-               module.resume(changed, ref, opts)
+      assert_raise ArgumentError, fn -> module.resume(changed, ref, opts) end
 
       assert {:ok, ^ready} = Store.load_record(c.store, :agent, config.id)
       refute_received :codec_load
       refute_received {:effect, _}
 
-      for {options, reason} <- [
-            {[permissions: false], :invalid_execution_scope_options},
-            {[max_concurrent_requests: "2"], :invalid_execution_scope_options},
-            {[max_payload_bytes: 67_108_865], :invalid_retention_limits}
+      for options <- [
+            [permissions: false],
+            [max_concurrent_requests: "2"],
+            [max_payload_bytes: 67_108_865]
           ] do
-        assert {:error, %ExAgent.RunError{reason: ^reason}} =
-                 module.resume(definition, ref,
-                   continuation: config,
-                   step_options: %{"A" => options}
-                 )
+        assert_raise ArgumentError, fn ->
+          module.resume(definition, ref,
+            continuation: config,
+            step_options: %{"A" => options}
+          )
+        end
 
         assert {:ok, ^ready} = Store.load_record(c.store, :agent, config.id)
         refute_received :codec_load
@@ -613,13 +625,13 @@ defmodule ExAgent.FlowAdmissionTest do
         }
       )
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "uncertain",
         version: "1",
         kind: :parallel,
         failure_policy: :collect,
-        branches: [%{branch(owner) | agent: a}]
+        steps: [%{branch(owner) | agent: a}]
       )
 
     config = Map.merge(c.config, %{lease_ms: 800, active_time_limit_ms: 5000})
@@ -727,7 +739,7 @@ defmodule ExAgent.FlowAdmissionTest do
        _ do
     owner = self()
     d = definition(owner)
-    assert {:ok, b} = Flow.binding(d)
+    b = Flow.binding(d)
     assert :ok = Flow.validate_stored(b)
 
     for opts <- [
@@ -738,27 +750,30 @@ defmodule ExAgent.FlowAdmissionTest do
           max_branch_result_bytes: 65_537
         ] do
       {key, value} = opts
-      assert {:error, :invalid_flow_definition} = Flow.binding(Map.put(d, key, value))
+      assert_raise ArgumentError, fn -> Flow.binding(Map.put(d, key, value)) end
     end
 
-    assert {:error, :invalid_flow_definition} =
-             Flow.new(id: "x", version: "1", kind: :graph, branches: [branch(owner)])
+    assert_raise ArgumentError, fn ->
+      Flow.new(id: "x", version: "1", kind: :graph, steps: [branch(owner)])
+    end
 
-    assert {:error, :invalid_flow_definition} =
-             Flow.new(
-               id: "x",
-               version: "1",
-               kind: :parallel,
-               branches: [branch(owner), branch(owner)]
-             )
+    assert_raise ArgumentError, fn ->
+      Flow.new(
+        id: "x",
+        version: "1",
+        kind: :parallel,
+        steps: [branch(owner), branch(owner)]
+      )
+    end
 
-    assert {:error, :invalid_flow_definition} =
-             Flow.new(
-               id: "x",
-               version: "1",
-               kind: :parallel,
-               branches: Enum.map(1..33, fn i -> %{branch(owner) | id: Integer.to_string(i)} end)
-             )
+    assert_raise ArgumentError, fn ->
+      Flow.new(
+        id: "x",
+        version: "1",
+        kind: :parallel,
+        steps: Enum.map(1..33, fn i -> %{branch(owner) | id: Integer.to_string(i)} end)
+      )
+    end
 
     refute_receive :selected
     refute_receive :model
@@ -775,9 +790,9 @@ defmodule ExAgent.FlowAdmissionTest do
         %{last | id: "branch-#{i}", definition: ref, policy: ref, model_ref: ref, output_ref: ref}
       end
 
-    options = [id: "demo", version: "1", kind: :parallel, branches: branches ++ [last]]
-    assert {:ok, base} = Flow.new(options)
-    assert {:ok, data} = Flow.binding(base)
+    options = [id: "demo", version: "1", kind: :parallel, steps: branches ++ [last]]
+    base = Flow.new(options)
+    data = Flow.binding(base)
 
     # Spread the remaining bytes over two fields so every reference is legal.
     padding = 65_536 - byte_size(Jason.encode!(data))
@@ -788,20 +803,20 @@ defmodule ExAgent.FlowAdmissionTest do
       "version" => last.definition["version"] <> String.duplicate("b", padding - id_padding)
     }
 
-    options = Keyword.put(options, :branches, branches ++ [%{last | definition: last_ref}])
+    options = Keyword.put(options, :steps, branches ++ [%{last | definition: last_ref}])
 
-    assert {:ok, flow} = Flow.new(options)
-    assert {:ok, binding} = Flow.binding(flow)
+    flow = Flow.new(options)
+    binding = Flow.binding(flow)
     assert byte_size(Jason.encode!(binding)) == 65_536
     assert :ok = Flow.validate_stored(binding)
-    assert {:error, :invalid_flow_definition} = Flow.new(Keyword.put(options, :id, "demo2"))
+    assert_raise ArgumentError, fn -> Flow.new(Keyword.put(options, :id, "demo2")) end
   end
 
   test "an incomplete flow struct returns a binding error" do
     flow = definition(self())
 
     for field <- Map.keys(Map.from_struct(flow)) do
-      assert {:error, :invalid_flow_definition} = Flow.binding(Map.delete(flow, field))
+      assert_raise ArgumentError, fn -> Flow.binding(Map.delete(flow, field)) end
     end
   end
 
@@ -844,7 +859,7 @@ defmodule ExAgent.FlowAdmissionTest do
     branches =
       for n <- 1..32, do: %{branch(self()) | id: "branch#{n}", definition: ref("branch#{n}")}
 
-    {:ok, d} = Flow.new(id: "maximum", version: "1", kind: :parallel, branches: branches)
+    d = Flow.new(id: "maximum", version: "1", kind: :parallel, steps: branches)
     Agent.update(c.control, fn _ -> {"flow_select_begin", :before} end)
     assert {:error, _} = Flow.run(d, "root", continuation: c.config)
     refute_receive :model
@@ -856,15 +871,15 @@ defmodule ExAgent.FlowAdmissionTest do
   end
 
   test "restored host omission requires its persisted merged slot and matching causal error", c do
-    {:ok, d} =
+    d =
       Flow.new(
         id: "host-limit",
         version: "1",
         kind: :parallel,
-        branches: [branch(self())],
+        steps: [branch(self())],
         max_result_bytes: 4096,
         merge_version: "1",
-        merge: fn _ -> String.duplicate("x", 4095) end
+        merge: fn _ -> {:ok, String.duplicate("x", 4095)} end
       )
 
     assert {:error, %ExAgent.RunError{partial: partial}} =
@@ -908,12 +923,12 @@ defmodule ExAgent.FlowAdmissionTest do
           do: [
             kind: :router,
             select_version: "1",
-            select: fn _ -> "A" end,
-            branches: [hd(waiting.steps), unused]
+            select: fn _ -> {:ok, "A"} end,
+            steps: [hd(waiting.steps), unused]
           ],
-          else: [kind: :parallel, max_concurrency: 1, branches: [unused, hd(waiting.steps)]]
+          else: [kind: :parallel, max_concurrency: 1, steps: [unused, hd(waiting.steps)]]
 
-      {:ok, d} = Flow.new([id: "deadline-data", version: "1"] ++ opts)
+      d = Flow.new([id: "deadline-data", version: "1"] ++ opts)
       permissions = ExAgent.Permissions.new!(default: :ask)
       config = Map.put(c.config, :lease_ms, 5000)
 
@@ -1126,12 +1141,12 @@ defmodule ExAgent.FlowAdmissionTest do
         }
     }
 
-    {:ok, d} =
+    d =
       Flow.new(
         id: "pre-attach-ask",
         version: "1",
         kind: :parallel,
-        branches: [%{branch(owner) | agent: a}, b_branch],
+        steps: [%{branch(owner) | agent: a}, b_branch],
         max_concurrency: 2
       )
 
@@ -1307,13 +1322,13 @@ defmodule ExAgent.FlowAdmissionTest do
           tools: [if(c.boundary == :delegate, do: delegate, else: tool)]
         )
 
-      {:ok, d} =
+      d =
         Flow.new(
           id: "approval-race",
           version: "1",
           kind: :parallel,
           max_concurrency: 2,
-          branches: [
+          steps: [
             %{branch(owner) | agent: a},
             %{branch(owner) | id: "B", definition: ref("B"), agent: b}
           ]

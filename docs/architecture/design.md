@@ -129,7 +129,7 @@ Criterios para congelar la 3.0.0:
 | `Server`, `Session`, `Store`, `PubSub`, `Event`, `TurnPolicy` | Pública estable. |
 | `Continuation` (bandeja, decisiones, reconciliación) y `Store.Postgres` | Pública estable. |
 | `Jobs`, `Memory`, `Compaction`, `Skills`, `MCP.Client`, `Eval` | Pública estable. |
-| `Coordination.Composition` y `Coordination.Flow` | Pendiente de decidir en la ventana 3.0. |
+| `Coordination.Composition` y `Coordination.Flow` | Pública estable con SemVer desde 3.0. |
 | `Observability.OpenTelemetry` y `BoundedProcessor` | Pública estable; contenido desactivado por defecto. |
 | `ExAgent.Run` y `ExAgent.Run.*` (loop), `ExecutionScope`, `RunEvent`, `Options`, `SnapshotData`, `ReqLLMEnvelope`/`Buffered`/`Stream`, `Continuation.Frame`/`Writer`/`Transition` | Internos aunque sean accesibles: sin compatibilidad de campos ni de funciones. |
 
@@ -248,9 +248,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   que solo se conocen al ejecutar: prompt (`:invalid_prompt`, `{:invalid_prompt_part, i}`),
   tools y salida ofrecidas tras los hooks (§5), perfil del modelo (§6), respuesta del
   modelo (`:duplicate_tool_call_id`, `:invalid_tool_call_id`, `:invalid_model_usage`,
-  `:invalid_model_response_transform`), datos persistidos y caminos estructurales de
-  Composition/Flow (`:invalid_composition_options`, `:invalid_execution_scope_options`,
-  `{:invalid_usage_limit, f}`, `:invalid_retention_limits`). La razón se acota a 4 KiB (`Retention.reason/1`).
+  `:invalid_model_response_transform`), datos persistidos y errores operacionales del workflow. La razón se acota a 4 KiB (`Retention.reason/1`).
 - Stream: `{:delta, text}` provisionales (todas las peticiones) y un único terminal
   `{:result, result}` (succeeded o paused) o `{:error, %RunError{}}`; caída del
   worker tras progreso → `{:worker_exit, r}`. Cada enumeración es un run nuevo;
@@ -1014,11 +1012,10 @@ no el campo `continuation` del contexto, que el llamante puede reescribir.
 `run_child/4` valida las opciones del llamante como `run/3`: la fontanería interna y
 `:execution_scope` lanzan `ArgumentError` en vez de descartarse.
 
-*Composition.* `new(id:, version:, steps:, kind: :sequence, failure_policy: :fail_fast)` → `{:ok, t}`
-o `{:error, :invalid_composition_definition | :composition_definition_too_large}`. Cada paso:
+*Composition.* `new(id:, version:, steps:, kind: :sequence, failure_policy: :fail_fast)` → `t()`; una definición inválida lanza `ArgumentError`. Cada paso:
 `:id`, `:agent`, `:model_codec` (`dump/1`, `load/2`), referencias `%{id, version}` en
 `:definition`, `:policy`, `:model_ref` y `:output_ref`, y un mapper opcional `:input` (aridad 2:
-input inicial y salidas confirmadas por ID; debe devolver `{:ok, json}`) con
+input inicial y salidas confirmadas por ID; devuelve `{:ok, json} | {:error, reason}`) con
 `:input_version`. Sin mapper, el primer paso recibe el input inicial y los siguientes la
 salida anterior. Admite de 1 a 255 pasos, con IDs y versiones de 1 a 512 bytes.
 `run/3` y `resume(definition, reference, opts)` exigen `:continuation` (configuración del
@@ -1028,17 +1025,16 @@ Writer). Opciones: `:root_options` (restricciones del ámbito compartido), `:ste
 Las opciones de hoja (de `:step_options` y las que devuelve `load/2`) son las de `run/3` que
 no fija el workflow (`:deps`, `:model_settings`, retención, `:on_progress`, `:permissions`,
 `:approve`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`), validadas con
-`Run.Config` como en `run/3`; otra clave o valor da `:invalid_composition_options` o
-`:invalid_delegation_definition` (el `ArgumentError` de los workflows es de K8).
+`Run.Config` como en `run/3`; las opciones inválidas del workflow lanzan `ArgumentError` y un resultado inválido de loader da `:invalid_delegation_definition`.
 Los `usage_limits` de cada paso se configuran en su agente, no en `:step_options`.
 
-*Flow.* `new(id:, version:, kind:, branches:, ...)`. Cada rama usa el descriptor de paso de
+*Flow.* `new(id:, version:, kind:, steps:, ...)`. Cada rama usa el descriptor de paso de
 Composition sin mapper: todas reciben el input raíz. El router necesita `select/1` (devuelve
-un ID declarado) y `select_version`. `merge/1` es opcional (recibe los outcomes portables en
-orden de definición) y requiere `merge_version`; sin él, el resultado es esa lista.
+`{:ok, id_declarado} | {:error, reason}`) y `select_version`. `merge/1` es opcional (recibe los outcomes portables en
+orden de definición, devuelve `{:ok, json} | {:error, reason}`) y requiere `merge_version`; sin él, el resultado es esa lista.
 `failure_policy: :fail_fast | :collect`, `max_concurrency` 1..32 (por defecto 4), 1..32 ramas,
 y `max_result_bytes` y `max_branch_result_bytes` en 1..65 536 (por defecto 64 KiB).
-Cualquier error devuelve `{:error, :invalid_flow_definition}`. Las opciones de `run`/`resume`
+Una definición inválida lanza `ArgumentError`. Las opciones de `run`/`resume`
 son las de Composition.
 
 *Resultado de un workflow.* `{:ok, map}` con `status: :succeeded | :paused`, o `{:error, %RunError{partial: map}}`
@@ -1051,8 +1047,8 @@ con `:failed`/`:cancelled`. El mapa contiene `output` (la del último paso o la 
 y `error_phase`. La raíz tiene `model: nil` y `messages`/`new_messages` vacíos. Flow añade
 `branches` (mapas JSON `id/status/output/output_omitted/error`) y `output_omitted`. Valores de
 `error_phase`: en Composition, `:open | :prepare | :mapping | :execute | :checkpoint`; en Flow,
-`:select | :merge | nil`. Un `resume/3` sobre un registro terminal solo lee datos: devuelve el
-resultado o el error portable guardado.
+`:select | :merge | :prepare | nil`. Un `resume/3` sobre un registro terminal solo lee datos: devuelve el
+resultado o, para un Flow fallido, `{:workflow_failed, error_portable}`.
 
 *Formatos persistidos.* Identidad portable `composition_definition_version: 1` (`kind: "sequence"`,
 pasos con `input_kind` `initial|previous_output|host`) o `flow_definition_version: 1`. Ambas
@@ -1117,6 +1113,7 @@ el texto de consola o CI.
 - `notify_server` rechaza un snapshot `:running` y usa `job.id` como `request_id`. Una espera viva cuando termina el job suprime el aviso, y cancelar nunca avisa.
 - Eval separa la fase de runs y la de puntuación, cada una con su propio plazo, en tasks sin enlace bajo su propio supervisor. Motivo: un evaluador lento no descarta un run terminado y un target que cae no tumba al llamante.
 - Un run fallido no se puntúa, pero conserva el uso de su parcial. Un error de calificación puntúa 0, lleva `error: true` y falla con cualquier umbral; una abstención es `nil`. Un par anidado también es un error.
+- En workflows, `judge` y `tool_called` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
 - En `tool_called`, si se omitieron partes de la respuesta, la cuenta es una cota inferior y un resultado indecidible es un error de calificación. `:status` empareja las llamadas por ID dentro del lote y cada parte de usuario cierra el lote.
 - Una cobertura desconocida no equivale a cero. Tokens, peticiones y llamadas a herramientas llevan cobertura propia.
 
@@ -1316,6 +1313,17 @@ Una entrada por decisión de contrato tomada desde la 3.0, la más reciente
 arriba. Formato: título con fecha, y luego problema, decisión, alternativas
 descartadas, impacto y migración, y evidencia (§2.2), en 5–15 líneas. Las
 decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/design-history.md).
+
+### 2026-11-24 — Contrato SemVer de workflows (K8 W1/W2/W4/W5)
+
+Las opciones producían errores operacionales y los callbacks perdían la causa.
+Los constructores y bindings devuelven la definición y su identidad directamente.
+La validación ocurre antes del Store. Los callbacks usan retornos etiquetados y el journal
+conserva solo el error portable del selector o merge. Eval exige evidencia de un paso.
+Un alias para `branches` o admitir dos formas de retorno prolongaría la ambigüedad.
+La migración a `steps` y la adaptación de callbacks mantienen las versiones y el fingerprint.
+Las pruebas de restauración incluyen bytes de 2.3 con merge versionado. Los workflows en
+código con pasos journalizados quedan para 3.x; requieren otro modelo de almacenamiento.
 
 ### 2026-11-24 — Modelos multiproveedor: perfil por catálogo, reasoning y continuación v5 (K7.1–K7.4)
 

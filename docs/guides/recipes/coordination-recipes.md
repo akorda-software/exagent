@@ -13,7 +13,7 @@ network services or a database. Adapt its trusted definitions to your applicatio
 
 ## Select one specialist
 
-The host supplies a versioned selector. The selected branch executes; unselected
+The host supplies a versioned selector returning `{:ok, step_id}` or `{:error, reason}`. The selected branch executes; unselected
 branches do not. Branch descriptors bind trusted agent, policy, model and output
 references plus a host model codec. Version a reference when its meaning changes.
 Portable binding data cannot reconstruct a live agent or authenticate an actor.

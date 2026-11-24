@@ -72,7 +72,7 @@ defmodule ExAgent.Continuation.Frame do
          true <- scope.run_id === run_id and scope.root_run_id === run_id,
          {:error, :structural_scope_effect} <- ExecutionScope.check_request(scope),
          :ok <- ExecutionScope.check(scope),
-         {:ok, binding} <- ExAgent.Coordination.Composition.binding(config.composition),
+         {:ok, binding} <- ExAgent.Coordination.Composition.trusted_binding(config.composition),
          {:ok, input} <- JSON.normalize(input),
          {:ok, _} <- JSON.encoded_result(input),
          {:ok, ledger} <- ExecutionScope.export_tree(scope),

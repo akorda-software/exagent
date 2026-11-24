@@ -113,14 +113,14 @@ defmodule ExAgent.FlowApprovalDrainTest do
     b_call = call(b_tool.name, "b1", opts[:b_args] || %{})
     b = branch("B", [initial.("B", b_call), "B done"], [b_tool])
 
-    {:ok, flow} =
+    flow =
       Flow.new(
         id: "approval-drain",
         version: "1",
         kind: :parallel,
         failure_policy: if(opts[:fatal], do: :fail_fast, else: :collect),
         max_concurrency: 2,
-        branches: [a, b]
+        steps: [a, b]
       )
 
     flow
