@@ -534,7 +534,11 @@ la petición fallida) y `{:skip, {:deny, msg}}` en `before_tool_call`, con
 `"capability_denied"` en frames 10/11; skip y recover durables dan
 `{:unsupported, _}` (`capability_answers_test.exs`, design §12; `bin/check
 --partitions 9` con 2.519 pruebas y 73 exclusiones,
-`.exagent-local/checks/20261124T225416Z-1219724/`).
+`.exagent-local/checks/20261124T225416Z-1219724/`). Seguimiento de la revisión
+independiente: el recover conserva la contabilidad de la petición fallida y la
+respuesta aportada es solo texto, también tras `after_model_request` (design §12
+corte 10; `bin/check --partitions 9` con 2.532 pruebas y 73 exclusiones,
+`.exagent-local/checks/20261124T232943Z-1507555/`).
 
 **Corte 11 (2026-11-24, hecho):** `RunContext.emit/4` con `:tool_data`
 (256 emisiones por call, `transient` fuera del buffer del Server) y

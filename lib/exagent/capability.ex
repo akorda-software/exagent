@@ -68,15 +68,19 @@ defmodule ExAgent.Capability do
 
   `{:skip, response}` and `{:recover, response}` stop the chain: later hooks
   of the same stage do not run. The response is validated as a final answer
-  of the model: `ExAgent.Message.Part.Text` and `Part.Thinking` parts only (a
-  tool batch needs an admitted request), a `:finish_reason` of `nil` or
-  `:stop`, no `:continuation`, and a binary or `nil` `:model_name`. The usage
-  is the runtime's: a skip reports an explicit zero and makes no request, so
-  it adds no model telemetry, span or request count; a recovered request keeps
-  the usage it recorded (`usage_status: :partial` without a report) and its
-  answer carries `usage: nil`. The answer then follows the path of a model
-  response: `after_model_request/4` hooks, the history, output validation and
-  a `:model_response` stream element, without text deltas. Neither is
+  of the model: `ExAgent.Message.Part.Text` parts only (a tool batch needs an
+  admitted request, and thinking without the provider's continuation is
+  foreign history the next provider request rejects), a `:finish_reason` of
+  `nil` or `:stop`, no `:continuation`, and a binary or `nil` `:model_name`.
+  The usage is the runtime's: a skip reports an explicit zero and makes no
+  request, so it adds no model telemetry, span or request count; a recovered
+  request keeps the usage it recorded (`usage_status: :partial` without a
+  report) and its accounting checks, so a usage that strict accounting or the
+  usage validation rejects fails the run as it would for a model's answer. The
+  answer carries `usage: nil`. It then follows the path of a model response:
+  `after_model_request/4` hooks, which keep it text only, the history, output
+  validation and a `:model_response` stream element, without text deltas.
+  Neither is
   supported in a durable run, which fails with `{:unsupported,
   {:capability_skip, :continuation}}` or `{:unsupported, {:capability_recover,
   :continuation}}` instead of persisting an answer no request produced.

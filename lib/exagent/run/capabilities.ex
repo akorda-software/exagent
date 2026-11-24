@@ -258,13 +258,14 @@ defmodule ExAgent.Run.Capabilities do
   end
 
   # A response a capability supplies (skip or recover) is validated as a
-  # model's final answer: text and thinking only, since no admitted request
-  # could own a tool batch, and no provider continuation the capability cannot
-  # vouch for. The usage is the runtime's, never the capability's.
+  # model's final answer of text only: no admitted request could own a tool
+  # batch, and thinking without the provider's continuation is foreign history
+  # that the next provider request rejects. No provider continuation the
+  # capability cannot vouch for. The usage is the runtime's, never the
+  # capability's.
   defp supplied_response(%Response{parts: parts} = response, usage) do
     cond do
-      not (is_list(parts) and Enum.all?(parts, &response_part?/1)) or
-          Enum.any?(parts, &match?(%Part.ToolCall{}, &1)) ->
+      not (is_list(parts) and Enum.all?(parts, &supplied_part?/1)) ->
         {:error, {:invalid_field, :parts}}
 
       response.finish_reason not in [nil, :stop] ->
@@ -340,7 +341,8 @@ defmodule ExAgent.Run.Capabilities do
   defp settings?(_settings), do: false
 
   @doc false
-  def after_model_request(caps, %Response{} = response, request, ctx) do
+  # A supplied answer stays text only through these hooks too.
+  def after_model_request(caps, %Response{} = response, request, ctx, supplied? \\ false) do
     caps
     |> Enum.reverse()
     |> Enum.reduce_while({:ok, response}, fn cap, {:ok, current} ->
@@ -351,8 +353,10 @@ defmodule ExAgent.Run.Capabilities do
         {:ok, {:ok, %Response{} = next}} ->
           fields = Map.keys(Map.from_struct(current)) -- [:parts]
 
+          part? = if supplied?, do: &supplied_part?/1, else: &response_part?/1
+
           with :ok <- read_only(next, current, fields),
-               true <- is_list(next.parts) and Enum.all?(next.parts, &response_part?/1) do
+               true <- is_list(next.parts) and Enum.all?(next.parts, part?) do
             {:cont, {:ok, %{current | parts: next.parts}}}
           else
             false -> {:halt, failed(cap, :after_model_request, {:invalid_field, :parts})}
@@ -369,6 +373,9 @@ defmodule ExAgent.Run.Capabilities do
   defp response_part?(%Part.Thinking{content: text}), do: is_binary(text)
   defp response_part?(%Part.ToolCall{tool_name: name}), do: is_binary(name)
   defp response_part?(_), do: false
+
+  defp supplied_part?(%Part.Text{content: text}), do: is_binary(text)
+  defp supplied_part?(_), do: false
 
   @doc false
   # Observers of an operational model failure; a different reason is a hook

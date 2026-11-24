@@ -115,8 +115,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `{:child, lineage, element}` (Server: Events with the child's lineage).
 - Capabilities can answer and deny (additive): `before_model_request/3` may
   return `{:skip, response}` and `on_model_request_error/4`
-  `{:recover, response}`, with a final text/thinking answer validated like a
-  model's; `before_tool_call/3` may return `{:skip, {:deny, message}}`, which
+  `{:recover, response}`, with a final text-only answer validated like a
+  model's, which `after_model_request/4` cannot extend with tool calls or
+  thinking and whose recovered request keeps its accounting checks; `before_tool_call/3` may return `{:skip, {:deny, message}}`, which
   settles the call `:denied` without consulting permissions or the approver.
   A skip makes no request (zero usage, no model telemetry, not counted in
   `request_count`); a recovered request keeps its recorded usage and the

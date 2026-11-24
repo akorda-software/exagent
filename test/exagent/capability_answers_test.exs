@@ -33,6 +33,41 @@ defmodule ExAgent.CapabilityAnswersTest do
     def before_tool_call(cap, _call, _ctx), do: {:skip, {:deny, cap.message}}
   end
 
+  # Appends a part to whatever answer reaches the after-model stage.
+  defmodule Extend do
+    use ExAgent.Capability
+    defstruct part: %Part.ToolCall{tool_name: "effect", tool_call_id: "added", args: %{}}
+
+    def after_model_request(cap, %Response{parts: parts} = response, _req, _ctx),
+      do: {:ok, %{response | parts: parts ++ [cap.part]}}
+  end
+
+  defmodule SkipFirst do
+    use ExAgent.Capability
+
+    def before_model_request(_cap, req, _ctx),
+      do:
+        if(req.step == 1,
+          do: {:skip, %Response{parts: [%Part.Text{content: "cached"}]}},
+          else: {:ok, req}
+        )
+  end
+
+  # A provider failure whose partial response reports `usage`.
+  defmodule PartialFailure do
+    @behaviour ExAgent.Model
+    defstruct [:usage]
+
+    def request(model, _messages, _settings, _params) do
+      partial = %Response{parts: [%Part.Text{content: "part"}], usage: model.usage}
+      {:error, %ExAgent.RequestError{provider: :test, reason: :down, partial_response: partial}}
+    end
+
+    def model_name(_), do: "partial"
+    def system(_), do: "test"
+    def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
+  end
+
   defmodule Trace do
     use ExAgent.Capability
     def after_model_request(_cap, response, _req, ctx), do: tag(ctx, :after_model, response)
@@ -138,6 +173,9 @@ defmodule ExAgent.CapabilityAnswersTest do
       bad = [
         {%Response{parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "c", args: %{}}]},
          {:invalid_field, :parts}},
+        # Thinking without the provider's continuation is foreign history.
+        {%Response{parts: [%Part.Thinking{content: "t"}, %Part.Text{content: "x"}]},
+         {:invalid_field, :parts}},
         {%{answer("x") | continuation: %{"items" => []}}, {:invalid_field, :continuation}},
         {%{answer("x") | finish_reason: :length}, {:invalid_field, :finish_reason}},
         {:cached, :invalid_return}
@@ -152,6 +190,85 @@ defmodule ExAgent.CapabilityAnswersTest do
       end
 
       refute_received :model_called
+    end
+
+    test "stays text only through later hooks, for a skip and a recover" do
+      owner = self()
+      failing = %Test{script: [fn _, _ -> raise "provider down" end]}
+
+      for supplier <- [%Cached{answer: answer("cached")}, %Fallback{owner: owner}],
+          part <- [nil, %Part.Thinking{content: "added thought"}] do
+        extend = if part, do: %Extend{part: part}, else: %Extend{}
+
+        agent =
+          ExAgent.new(model: failing, tools: [effect(owner)], capabilities: [extend, supplier])
+
+        assert {:error,
+                %RunError{
+                  reason:
+                    {:capability_failed, Extend, :after_model_request, {:invalid_field, :parts}}
+                }} = ExAgent.run(agent, "hi")
+      end
+
+      refute_received :effect_ran
+    end
+
+    test "a text answer is portable history for the next provider request" do
+      parent = self()
+
+      transport = fn request ->
+        send(parent, {:wire, Jason.decode!(IO.iodata_to_binary(request.body))})
+
+        body = %{
+          "id" => "answers-1",
+          "model" => "answers",
+          "usage" => %{"prompt_tokens" => 3, "completion_tokens" => 2, "total_tokens" => 5},
+          "choices" => [
+            %{
+              "index" => 0,
+              "message" => %{"role" => "assistant", "content" => "from provider"},
+              "finish_reason" => "stop"
+            }
+          ]
+        }
+
+        {request,
+         Req.Response.new(
+           status: 200,
+           headers: [{"content-type", "application/json"}],
+           body: Jason.encode!(body)
+         )}
+      end
+
+      model =
+        ExAgent.Models.ReqLLM.new(
+          model: %{
+            provider: :openai,
+            id: "answers",
+            extra: %{wire: %{protocol: "openai_chat"}},
+            capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}
+          },
+          api_key: "synthetic-answers-key",
+          base_url: "https://fixture.invalid/v1",
+          profile: :chat_tools_v1,
+          http_options: [adapter: ExAgent.Test.ReqTransport.bind(transport)]
+        )
+
+      retry_first = fn output, ctx ->
+        if ctx.run_step == 1, do: raise(ExAgent.ModelRetry, message: "again"), else: {:ok, output}
+      end
+
+      agent =
+        ExAgent.new(
+          model: model,
+          capabilities: [SkipFirst],
+          output_validators: [retry_first],
+          output_retries: 1
+        )
+
+      assert {:ok, %{output: "from provider", request_count: 1}} = ExAgent.run(agent, "hi")
+      assert_received {:wire, %{"messages" => messages}}
+      assert Enum.any?(messages, &(&1["role"] == "assistant" and inspect(&1) =~ "cached"))
     end
 
     test "is unsupported in a durable run", %{store: store} do
@@ -183,6 +300,28 @@ defmodule ExAgent.CapabilityAnswersTest do
       assert_received {:telemetry, :start, _}
       assert_received {:telemetry, :exception, %{reason: %{type: _}}}
       refute_received {:telemetry, :stop, _}
+    end
+
+    test "keeps the failed request's accounting checks" do
+      fallback = [%Fallback{owner: self()}]
+      failing = %Test{script: [fn _, _ -> raise "provider down" end]}
+      limits = %ExAgent.UsageLimits{total_tokens_limit: 1_000}
+
+      # Strict accounting cannot bill an unreported request, recovered or not.
+      agent = ExAgent.new(model: failing, usage_limits: limits, capabilities: fallback)
+
+      assert {:error, %RunError{reason: {:accounting_unavailable, _, :missing}}} =
+               ExAgent.run(agent, "hi")
+
+      invalid = %PartialFailure{usage: %Usage{input_tokens: -5, output_tokens: 1}}
+      agent = ExAgent.new(model: invalid, capabilities: fallback)
+      assert {:error, %RunError{reason: :invalid_model_usage}} = ExAgent.run(agent, "hi")
+
+      # A valid partial report is kept and the answer recovers.
+      valid = %PartialFailure{usage: %Usage{input_tokens: 5, output_tokens: 1}}
+      agent = ExAgent.new(model: valid, capabilities: fallback)
+      assert {:ok, %{output: "fallback", usage: usage}} = ExAgent.run(agent, "hi")
+      assert {usage.input_tokens, usage.output_tokens} == {5, 1}
     end
 
     test "never sees a deadline" do

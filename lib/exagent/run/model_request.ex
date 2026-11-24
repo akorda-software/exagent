@@ -75,8 +75,8 @@ defmodule ExAgent.Run.ModelRequest do
         {:stream_response, %Response{} = response, model, snapshot, _complete?} ->
           accept_response(%{state | scope_snapshot: snapshot}, response, model, accounting)
 
-        {:request_failed, state, reason} ->
-          request_error(state, reason)
+        {:request_failed, state, reason, accounting} ->
+          request_error(state, reason, accounting)
 
         {:error, %ExAgent.RunError{}} = error ->
           error
@@ -85,8 +85,10 @@ defmodule ExAgent.Run.ModelRequest do
   end
 
   # Error hooks run after the failed request is closed, as after-model hooks
-  # do after an accepted one: they observe it or answer for it.
-  defp request_error(state, reason) do
+  # do after an accepted one: they observe it or answer for it. A recovered
+  # answer keeps the failed request's accounting result, as an accepted
+  # response keeps its own.
+  defp request_error(state, reason, accounting) do
     case Capabilities.on_model_request_error(
            state.capabilities,
            reason,
@@ -100,7 +102,7 @@ defmodule ExAgent.Run.ModelRequest do
       # response is replaced by the capability's answer.
       {:recover, response} ->
         state = %{state | request_messages: nil, pending_response: nil}
-        accepted(Result.refresh_scope(state), response, :ok)
+        accepted(Result.refresh_scope(state), response, accounting, :supplied)
 
       {:error, reason} ->
         Run.fail(state, reason)
@@ -112,7 +114,7 @@ defmodule ExAgent.Run.ModelRequest do
   # admitted, so there is nothing to finish, record or observe.
   def accept_skipped(state, response) do
     state = %{state | model_request_id: nil, request_messages: nil, pending_response: nil}
-    accepted(Result.refresh_scope(state), response, :ok)
+    accepted(Result.refresh_scope(state), response, :ok, :supplied)
   end
 
   defp observed_model_request(state, messages) do
@@ -214,7 +216,8 @@ defmodule ExAgent.Run.ModelRequest do
         end
 
         observed =
-          with {:request_failed, _state, reason} <- response, do: {:error, reason}
+          with {:request_failed, _state, reason, _accounting} <- response,
+               do: {:error, reason}
 
         Observability.finish(operation, observed)
         request_telemetry_end(telemetry, observed, snapshot)
@@ -427,12 +430,13 @@ defmodule ExAgent.Run.ModelRequest do
         usage_status: if(response.usage, do: state.usage_status, else: :partial)
     }
 
-    accepted(Result.refresh_scope(state), response, accounting)
+    accepted(Result.refresh_scope(state), response, accounting, :model)
   end
 
-  # The accepted answer of a step, from the model or a capability: history,
-  # after-model hooks, checkpoint and the next stage of the loop.
-  defp accepted(state, response, accounting) do
+  # The accepted answer of a step, from the model or a capability (:supplied,
+  # which after-model hooks cannot turn into a tool batch or foreign thinking):
+  # history, after-model hooks, checkpoint and the next stage of the loop.
+  defp accepted(state, response, accounting, source) do
     confirmed_messages = state.messages
 
     with {:ok, response} <- identify_calls(response),
@@ -459,7 +463,8 @@ defmodule ExAgent.Run.ModelRequest do
                        state.capabilities,
                        response,
                        state.model_request || Loop.sent_request(state),
-                       Run.build_context(state)
+                       Run.build_context(state),
+                       source == :supplied
                      ),
                    do: effective_response(transformed, response, state)
 
@@ -561,7 +566,7 @@ defmodule ExAgent.Run.ModelRequest do
     case reason.partial_response do
       %Response{} = raw ->
         # The adapter's partial response replaces the provisional request snapshot.
-        {bounded_usage, _} = Retention.usage(raw.usage)
+        {bounded_usage, usage_error} = Retention.usage(raw.usage)
 
         response =
           if Retention.check(raw, state.max_payload_bytes, :response) == :ok,
@@ -571,7 +576,13 @@ defmodule ExAgent.Run.ModelRequest do
         previous = if state.pending_response, do: state.pending_response.usage, else: nil
         usage = replace_request_usage(state.usage, previous, response.usage)
         state = %{state | pending_response: response, usage: usage}
-        fail_model_request(state, %{reason | partial_response: response}, response.usage)
+
+        fail_model_request(
+          state,
+          %{reason | partial_response: response},
+          response.usage,
+          usage_error
+        )
 
       _ ->
         fail_model_request(state, %{reason | partial_response: nil})
@@ -583,7 +594,9 @@ defmodule ExAgent.Run.ModelRequest do
   def request_failed(state, reason),
     do: request_failed(state, ExAgent.RequestError.wrap(reason))
 
-  defp fail_model_request(state, reason, usage \\ nil) do
+  # The accounting result is the one an accepted response would get: it
+  # decides only when a capability recovers the request.
+  defp fail_model_request(state, reason, usage \\ nil, usage_error \\ nil) do
     # A provider terminal reports the whole request's usage, as a custom model's
     # incomplete finish does; any other failure leaves its usage partial.
     complete? =
@@ -594,7 +607,10 @@ defmodule ExAgent.Run.ModelRequest do
           reason
         )
 
-    ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, complete?)
+    accounting =
+      ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, complete?)
+
+    accounting = if usage_error, do: {:error, usage_error}, else: accounting
     ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
 
     cond do
@@ -607,7 +623,7 @@ defmodule ExAgent.Run.ModelRequest do
 
       # The error hooks run once the request's span and telemetry are closed.
       true ->
-        {:request_failed, state, {:model_request_failed, reason}}
+        {:request_failed, state, {:model_request_failed, reason}, accounting}
     end
   end
 

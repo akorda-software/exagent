@@ -297,11 +297,13 @@ end
 - **Answering for the model.** `before_model_request/3` may return
   `{:skip, response}` (a cache, a canned reply) and
   `on_model_request_error/4` `{:recover, response}` (a fallback answer). The
-  response must be a final answer: text and thinking parts, a `nil` or `:stop`
-  finish reason and no `:continuation`. A skip makes no request and reports an
-  explicit zero usage; a recovered request keeps the usage it recorded and the
-  run reports `usage_status: :partial`. Both then run `after_model_request/4`
-  and output validation like a model answer, and both fail a durable run with
+  response must be a final answer: text parts only, a `nil` or `:stop` finish
+  reason and no `:continuation`. A skip makes no request and reports an
+  explicit zero usage; a recovered request keeps the usage it recorded and its
+  accounting checks, and the run reports `usage_status: :partial`. Both then
+  run `after_model_request/4`, which cannot add tool calls or thinking to
+  them, and output validation like a model answer, and both fail a durable
+  run with
   `{:unsupported, {:capability_skip, :continuation}}` or
   `{:unsupported, {:capability_recover, :continuation}}`.
 - **Tools.** `before_tool_call/3` may change only `args`. The effective
