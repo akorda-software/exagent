@@ -89,6 +89,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Capability v2 replaces state callbacks with phase hooks and a model-request
   projection. Migrate custom hooks and handle confirmed tool returns separately
   from failures and uncertain outcomes.
+- `ExAgent.Memory.capability/2` (additive) contributes the memory tool and, by
+  default, renders the scope into the instructions of every run attempt, so each
+  `Server` turn sees the edits of earlier turns; the text never enters the
+  history. It takes the `tool/2` options plus `:preload` (`true`, `false` or the
+  `preload/3` options), validated at construction. A scope that cannot be
+  resolved fails with `{:capability_failed, ExAgent.Memory.Capability,
+  :instructions, {:throw, reason}}`; a backend load failure degrades to a notice
+  and `[:exagent, :memory, :command]` reports `command: :preload`. To migrate a
+  preload concatenated into `:instructions`, move the tool from `:tools` to the
+  capability.
 - ReqLLM usage counts a dimension only with provider evidence. Zero-filled
   counters are unavailable, and Anthropic never reports reasoning separately.
   A cost with an unknown billed dimension is partial: `cents` is nil and the

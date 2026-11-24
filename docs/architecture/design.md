@@ -1345,7 +1345,7 @@ remotas MCP. Todo son tools y capabilities normales, sujetas a la misma validaci
 permisos y continuación.
 
 **Módulos.**
-- `ExAgent.Memory`: behaviour de backend, `tool/2`, `preload/3`, `files/2`, `update/3` y `clear/2`. `Memory.Files` (privado) contiene los comandos puros.
+- `ExAgent.Memory`: behaviour de backend, `tool/2`, `capability/2`, `preload/3`, `files/2`, `update/3` y `clear/2`. `Memory.Files` y `Memory.Capability` (privados) contienen los comandos puros y la capability.
 - `Memory.ETS` (tabla por defecto, atajo `:ets`, versiones únicas por VM) y `Memory.Postgres` (Repo del host, `migrate/2`).
 - `ExAgent.Compaction`: behaviour, `capability/2` y `estimate_tokens/1`. Además `Compaction.Summary`, `Compaction.Memo` y los privados `Compaction.Capability`, `Estimate` y `Projection`.
 - `ExAgent.Skill` (+ `Frontmatter` privado), `ExAgent.Skills`, `Skills.Gate` y `Skills.Restore`.
@@ -1366,10 +1366,13 @@ permisos y continuación.
   - `{:unknown, :memory_write_unconfirmed}`: cualquier otro fallo de `store`, incluidos throw, exit y raise. Para el run.
   - `{:error, {:memory_scope_failed, kind}}` o `{:error, {:invalid_memory_scope, kind}}`: estado `:failed`, antes de cualquier IO.
 - `preload(memory, scope, max_bytes: 8_000, priority_paths: [])` → `{:ok, texto}` dentro de `<memory>`. Incluye ficheros completos (primero los prioritarios, después por ruta) hasta el primero que no cabe; luego solo lista rutas. Escapa `</file` y `</memory`.
+- `capability(memory, opts)`: las opciones de `tool/2` más `:preload` (`true` por defecto, `false` o las opciones de `preload/3`), validadas al construir. `tools/1` aporta la misma tool que `tool/2`. Con preload, `instructions/2` resuelve el ámbito con el `ctx` del run y renderiza la memoria una vez por intento, con el encabezado «loaded at the start of this turn» y nunca en la historia.
+  - Un ámbito irresoluble para el run antes de la primera petición: `{:capability_failed, ExAgent.Memory.Capability, :instructions, {:throw, {:memory_scope_failed | :invalid_memory_scope, kind}}}`.
+  - Un fallo de `load` no es fatal: la instrucción dice que la memoria no se pudo cargar y la telemetría da `command: :preload, status: :unavailable`.
 - API del host:
   - `update/3` puede ejecutar el callback varias veces y exige un mapa plano válido (`:invalid_memory_files`).
   - Errores: `{:memory_backend_throw | _exit | _raised, _}`, `{:invalid_memory_backend_result, r}`, `:invalid_memory_record` y `:invalid_memory_scope`.
-- Telemetría `[:exagent, :memory, :command]` con `%{count: 1}` y `%{command, status ∈ :ok|:rejected|:busy|:unavailable}`, sin ámbito ni contenido.
+- Telemetría `[:exagent, :memory, :command]` con `%{count: 1}` y `%{command, status ∈ :ok|:rejected|:busy|:unavailable}`, sin ámbito ni contenido. El preload de `capability/2` la emite con `command: :preload` y `status ∈ :ok|:unavailable`.
 - Formato en Postgres: `scope` (PK), `version bigint` (secuencia `<tabla>_version_seq`), `data` (JSON en texto) y `updated_at`. La tabla es `exagent_memory` o `{Repo, table: nombre}`, de hasta 48 caracteres `[A-Za-z0-9_]`.
 
 *Compactación.*
@@ -1455,7 +1458,7 @@ permisos y continuación.
 - El backend se reduce a `load`/`store` de un registro versionado. Así el rename y el borrado de directorios son atómicos, y no hay que ampliar `Store`, cuyos registros tienen semántica de continuación.
 - Los errores corregibles de memoria vuelven al modelo como texto `Error:`; solo la escritura sin acuse detiene el run.
 - `overwrite_on_create` se configura en la tool y no por llamada, para que el modelo no pueda omitir la condición.
-- `preload` es opt-in, con presupuesto y `priority_paths`, para ahorrar vueltas de `view`. Solo conviene con escritores de confianza.
+- `preload` es opt-in en `tool/2` y por defecto en `capability/2`, con presupuesto y `priority_paths`, para ahorrar vueltas de `view`. Solo conviene con escritores de confianza. La capability lo renderiza en cada intento como instrucción y no en `:instructions`, así que cada run (y cada turno de un `Server`) ve las ediciones anteriores.
 - La compactación es una capability sobre la proyección, no una reescritura de la historia: así se mantienen el append-only, los snapshots y las continuaciones.
 - `{:turns, n}` es opt-in y el entero sigue siendo el valor por defecto, para no aumentar el tamaño de las peticiones actuales.
 - El memo pertenece al host, es acotado y volátil. Si falla, se resume como sin memo.
@@ -1470,7 +1473,7 @@ permisos y continuación.
 - Dos `create` sobre la misma vista dejan la última copia completa, salvo con `overwrite_on_create: false`.
 - Las ediciones de memoria no se deshacen si el run falla. ETS se pierde al reiniciar su dueño.
 - Cada comando carga el ámbito entero. No hay memoria semántica.
-- `preload` queda fijado en el primer turno de un `Server`.
+- `preload/3` sigue siendo un texto que el host fija; con `capability/2`, las ediciones del propio run no se reflejan en el texto hasta el siguiente intento (el modelo las ve en sus resultados de tool).
 - La compactación no garantiza que el contexto quepa: el estimador es aproximado y `Server.max_history_bytes` no se alivia.
 - Con un `keep_recent` entero, los resultados del turno activo pueden quedar resumidos delante de la petición del usuario.
 - El coste del resumidor no se imputa al run, y la llamada puede repetirse.
@@ -1502,6 +1505,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — `Memory.capability/2` con preload por intento (K4)
+- **Problema:** el preload era un texto que el host concatenaba en `:instructions`. En un `Server` quedaba fijado en el primer turno: el modelo editaba la memoria y en el turno siguiente leía la versión vieja bajo el encabezado «as of the start of this conversation», y podía repetir una inserción. Montarlo con una función de instrucciones obligaba a cada host a resolver el ámbito, degradar el fallo de backend y medirlo por su cuenta.
+- **Decisión:** `Memory.capability(memory, opts)` acepta las opciones de `tool/2` y `:preload` (`true` por defecto, `false` o las opciones de `preload/3`), validadas al construir con la misma frontera de opciones. `tools/1` devuelve la tool que construiría `tool/2` (misma definición y huella), e `instructions/2` resuelve el ámbito con el `ctx` y renderiza la memoria una vez por intento, con un encabezado que dice que incluye las ediciones de turnos anteriores. Un ámbito irresoluble lanza la razón de la tool como throw, que el runtime convierte en `{:capability_failed, ExAgent.Memory.Capability, :instructions, {:throw, reason}}`; un fallo de `load` degrada a un aviso y se emite `[:exagent, :memory, :command]` con `command: :preload`. El struct es privado.
+- **Alternativas:** una opción `:preload` en `tool/2` (una tool no aporta instrucciones); renderizar en `before_model_request` (cambiaría el texto dentro del run y rompería el prefijo de la caché); devolver un error tipado desde `instructions/2` (el callback no admite errores y añadirlo cambiaría el contrato de todas las capabilities).
+- **Impacto y migración:** aditivo. `tool/2` y `preload/3` no cambian. Quien concatenaba `preload/3` en `:instructions` puede pasar a `capabilities: [Memory.capability(memory, scope: ...)]` y quitar la tool de `:tools` (otra tool con el mismo nombre lanza `ArgumentError`). Nuevo valor `:preload` en el metadato `command` de la telemetría. Sin cambios en formatos persistidos.
+- **Evidencia:** `memory_capability_test.exs` (opciones desconocidas, también dentro de `:preload`; misma definición que `tool/2`; segundo run con historia que ve la edición entre turnos y sin `<memory>` en la historia; presupuesto y prioridad; `preload: false`; ámbito irresoluble sin petición; backend caído con aviso y telemetría) y `bin/check --partitions 9`.
 
 ### 2026-11-24 — Plazo propio de la admisión de una tool (K3 C4)
 - **Problema:** el hook before, la validación, los permisos y el `:approve` síncrono corrían en la tarea de la tool bajo su mismo timeout. Una aprobación lenta consumía el plazo del efecto, y matar la tarea dejaba `:unknown` aunque la tool no hubiera empezado: el host tenía que reconciliar un efecto que nunca ocurrió.

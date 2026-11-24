@@ -40,7 +40,35 @@ places in `----`. The tool keeps the file intact and asks for a longer excerpt.
 ## Start with the memory already loaded
 
 Viewing memory costs one or two model round trips per session. To skip them,
-render the scope into the instructions:
+use the capability instead of the bare tool. It contributes the same tool and
+renders the scope into the instructions at the start of every run:
+
+```elixir
+memory = ExAgent.Memory.capability(:ets,
+  scope: fn ctx -> "user:" <> ctx.deps.user_id end,
+  preload: [max_bytes: 8_000]
+)
+
+agent = ExAgent.new(model: model, instructions: base_instructions, capabilities: [memory])
+```
+
+It takes every option of `Memory.tool/2`, plus `:preload`: `true` (the
+default), `false` for the tool alone, or the options of `Memory.preload/3`
+below. Do not also list the memory tool in `:tools`. Another tool with the
+same name raises `ArgumentError`.
+
+The text is rendered again for each run attempt and never enters the
+history. Each `ExAgent.Server` turn therefore starts with the edits of the
+earlier turns. Edits during a run reach the model through their tool results,
+not through the preload. If the scope function fails, the run stops before
+its first model request with
+`{:capability_failed, ExAgent.Memory.Capability, :instructions, {:throw, {:memory_scope_failed, kind}}}`.
+If the backend cannot load the scope, the run continues. The instructions
+say that memory could not be loaded, and telemetry reports
+`command: :preload, status: :unavailable`.
+
+To place the text yourself, render it with `Memory.preload/3`. That text is
+fixed when you build the agent:
 
 ```elixir
 {:ok, notes} = ExAgent.Memory.preload(:ets, "user:42", max_bytes: 8_000)

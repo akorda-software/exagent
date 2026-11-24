@@ -58,7 +58,8 @@ defmodule ExAgent.Telemetry do
       `status` on stop)
     * `[:exagent, :judge, :verdict]` — `ExAgent.Judge`; measurements: `%{count: 1}`,
       metadata: `%{kind, verdict}`
-    * `[:exagent, :memory, :command]` — `ExAgent.Memory.tool/2`; measurements:
+    * `[:exagent, :memory, :command]` — `ExAgent.Memory.tool/2` and the preload of
+      `ExAgent.Memory.capability/2` (`command: :preload`); measurements:
       `%{count: 1}`, metadata: `%{command, status}` (no scope or content)
     * `[:exagent, :compaction, :stop]` — `ExAgent.Compaction.capability/2`, once per
       model request; measurements: `%{duration, input_messages, output_messages}`,
