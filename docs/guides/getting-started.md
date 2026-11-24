@@ -100,13 +100,17 @@ than the whole result or error.
 
 ## Connect a real model
 
-Resolve a catalogue model for text, or explicitly configure a qualified tools
-profile. [Models and limits](models-and-limits.md) explains the difference and
-shows the constructor. Keep keys in application configuration, outside prompts,
-source code and serialized results.
+Set the provider's key in its environment variable, such as
+`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, and name the model:
+`ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)`. ExAgent
+selects the profile from the catalogue and reads the key on each request
+without storing it. To own the credentials explicitly, for example per tenant,
+build the model with `ExAgent.Models.ReqLLM.new/1` and `api_key:`;
+[Models and limits](models-and-limits.md) shows both forms. Keep keys outside
+prompts, source code and serialized results.
 
-Check the endpoint's actual Chat, reasoning, tool and output capabilities before
-choosing a profile. Catalogue membership alone does not enable those features.
+A catalogue entry does not prove that your endpoint complies. Verify a tool
+call, a streamed completion and a typed result against the model you deploy.
 See [Supported features and limits](support.md) for the available combinations.
 
 ## Next steps

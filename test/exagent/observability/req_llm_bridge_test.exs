@@ -655,7 +655,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
       },
       api_key: "SYNTHETIC_BRIDGE_KEY",
       base_url: url,
-      tool_profile: :chat_tools_v1,
+      profile: :chat_tools_v1,
       total_timeout: Keyword.get(opts, :total_timeout, 5_000)
     )
   end

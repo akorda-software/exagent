@@ -41,14 +41,22 @@ defmodule ExAgent.ModelResolutionTest do
     assert {:ok, %ExAgent.Models.Test{}} = Model.resolve("test")
     assert {:error, :custom_model_options} = Model.resolve(custom, api_key: "synthetic")
 
-    for spec <- ["openai:gpt-4o", {:openai, id: "gpt-4o"}, @chat, ReqLLM.model!(@chat)] do
+    # The catalogue's declared wire surface, never the model name, picks the profile.
+    for {spec, profile} <- [
+          {"openai:gpt-4o", :openai_responses_v1},
+          {{:openai, id: "gpt-4o"}, :openai_responses_v1},
+          {@chat, :chat_tools_v1},
+          {ReqLLM.model!(@chat), :chat_tools_v1},
+          {Map.delete(@chat, :extra), :text_v1}
+        ] do
       assert {:ok, %Adapter{} = model} = Model.resolve(spec, api_key: "synthetic")
-      assert model.api_key == "synthetic"
+      assert model.api_key == "synthetic" and model.profile == profile
+      assert model.credentials == :instance
       assert Model.system(model) == "openai"
-      refute Model.profile(model).supports_tools
+      assert Model.profile(model).supports_tools == (profile != :text_v1)
     end
 
-    assert {:ok, model} = Model.resolve(@chat, tool_profile: :chat_tools_v1)
+    assert {:ok, model} = Model.resolve(@chat, profile: :chat_tools_v1)
     assert Model.profile(model).supports_tools
     assert Model.model_name(model) == "outside-catalogue"
     assert {:error, %RequestError{reason: :missing_credentials}} = request(model)
@@ -84,11 +92,10 @@ defmodule ExAgent.ModelResolutionTest do
           put_in(@chat, [:capabilities, :reasoning, :enabled], true),
           put_in(@chat, [:extra, :wire, :protocol], "openai_responses")
         ] do
-      assert {:ok, model} =
-               Model.resolve(spec, api_key: "synthetic", tool_profile: :chat_tools_v1)
-
-      refute Model.profile(model).supports_tools
-      assert {:error, %RequestError{reason: {:unsupported, :tool_profile}}} = request(model)
+      # An explicit profile the catalogue contradicts, or a reasoning model the
+      # profile can neither disable nor replay, fails construction.
+      assert {:error, :invalid_model_spec_or_options} =
+               Model.resolve(spec, api_key: "synthetic", profile: :chat_tools_v1)
     end
   end
 
@@ -108,7 +115,7 @@ defmodule ExAgent.ModelResolutionTest do
     opts = [
       api_key: "synthetic",
       base_url: peer(:openrouter, "/api/v1"),
-      tool_profile: :openrouter_chat_tools_v1
+      profile: :openrouter_chat_tools_v1
     ]
 
     assert {:ok, model} = Model.resolve(spec, opts)
@@ -137,11 +144,15 @@ defmodule ExAgent.ModelResolutionTest do
 
     refute Model.profile(disabled).supports_tools
 
+    assert_raise ArgumentError, ~r/does not support tools/, fn ->
+      ExAgent.new(model: disabled, tools: [tool])
+    end
+
     assert {:error,
             %ExAgent.RunError{
               reason: {:unsupported, :tools},
               partial: %{request_count: 0}
-            }} = ExAgent.run(ExAgent.new(model: disabled, tools: [tool]), "go")
+            }} = ExAgent.run(%{ExAgent.new(model: disabled) | tools: [tool]}, "go")
 
     refute_receive {:request, _, _}, 0
   end
@@ -242,7 +253,7 @@ defmodule ExAgent.ModelResolutionTest do
           model: @chat,
           api_key: "synthetic",
           base_url: url,
-          tool_profile: :chat_tools_v1
+          profile: :chat_tools_v1
         )
 
       effects = :atomics.new(1, [])
@@ -297,7 +308,7 @@ defmodule ExAgent.ModelResolutionTest do
           model: @chat,
           api_key: "synthetic",
           base_url: url,
-          tool_profile: :chat_tools_v1
+          profile: :chat_tools_v1
         )
 
       effects = :atomics.new(1, [])

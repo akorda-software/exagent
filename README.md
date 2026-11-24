@@ -83,12 +83,11 @@ ReqLLM starts its own supervisor and Finch pool alongside ExAgent. Its default
 startup loads `.env` in the host's working directory. Applications that manage
 credentials themselves should set `config :req_llm, load_dotenv: false` before
 startup. `ExAgent.Models.ReqLLM.new/1` is the general backend; custom Model/Test
-remain extension points. Tools, Ecto-tool output and streaming use an explicit
-Chat profile: `:chat_tools_v1`, or `:openrouter_chat_tools_v1` for OpenRouter
-provider routing. Native JSON Schema uses a separate opt-in profile. Catalogue
-resolution alone does not enable those capabilities. See
-[models and limits](docs/guides/models-and-limits.md) for credentials, profiles,
-routing, normalized usage and host retention boundaries.
+remain extension points. Tools, Ecto-tool output and streaming work with OpenAI
+(Chat and Responses), Anthropic Messages and OpenRouter: the profile comes from
+the provider and the wire surface the catalogue declares, never from the model
+name. See [models and limits](docs/guides/models-and-limits.md) for credentials,
+profiles, reasoning, routing, normalized usage and host retention boundaries.
 
 ## Installation
 
@@ -134,7 +133,10 @@ agent = ExAgent.new(model: "test", instructions: "Be concise.")
 {:ok, %{output: text}} = ExAgent.run(agent, "Hello!")
 ```
 
-Resolve a stock catalogue string or tuple with explicit instance credentials:
+With a provider key in its environment variable (for example
+`ANTHROPIC_API_KEY`), a catalogue string is enough:
+`ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)`. For explicit
+ownership, resolve the model with instance credentials:
 
 ```elixir
 {:ok, model} = ExAgent.Model.resolve({:openai, id: "gpt-4o"},
@@ -194,27 +196,28 @@ projections for logs/events instead of serializing the whole result.
 
 ### Tools with derived schemas
 
-For tools/streaming, explicitly declare the actual protocol and capabilities of
-your chosen model/endpoint. These declarations are configuration, not proof that
-every model in a catalogue supports this profile. This example selects Chat with
-non-reasoning tools; qualify your exact backend before production use:
+A catalogue string such as `"anthropic:claude-sonnet-5-5"` or `"openai:gpt-5.5"`
+already supports tools and streaming. For an endpoint the catalogue does not
+describe, declare its actual protocol and capabilities; the profile follows
+those declarations, which are configuration, not proof that the endpoint
+complies. This example declares an OpenAI Chat endpoint with non-reasoning
+tools; qualify your exact backend before production use:
 
 ```elixir
 chat_model = ExAgent.Models.ReqLLM.new(
   model: %{provider: :openai, id: "gpt-4o-mini",
     capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}},
     extra: %{wire: %{protocol: "openai_chat"}}},
-  api_key: System.fetch_env!("OPENAI_API_KEY"),
-  tool_profile: :chat_tools_v1
+  api_key: System.fetch_env!("OPENAI_API_KEY")
 )
 ```
 
 Reuse `chat_model` in the following tool, output, runtime and coordination examples.
 
-For OpenRouter, select `tool_profile: :openrouter_chat_tools_v1` and configure
-provider routing through `provider_options: [openrouter_provider: ...]`.
-Routing is bound to the conversation; a follow-up cannot silently change it.
-The [model guide](docs/guides/models-and-limits.md) shows the full constructor.
+For OpenRouter, use `provider: :openrouter` and configure provider routing
+through `provider_options: [openrouter_provider: ...]`. Routing is bound to the
+conversation; a follow-up cannot silently change it. The
+[model guide](docs/guides/models-and-limits.md) shows the full constructor.
 
 ### Define a tool
 
@@ -272,9 +275,9 @@ agent = ExAgent.new(model: chat_model, output: WeatherReport)
   ExAgent.run(agent, "It's 22 and sunny in Madrid")
 ```
 
-Tool mode is the default. For native JSON Schema, set
-`output_profile: :chat_json_schema_v1` on the qualified Chat model above and use
-`ExAgent.new(model: native_model, output: WeatherReport, output_mode: :native)`.
+Tool mode is the default. For native JSON Schema on an OpenAI Chat or Responses
+model, such as the Chat model above, use
+`ExAgent.new(model: chat_model, output: WeatherReport, output_mode: :native)`.
 This sends a separate, non-strict schema without an output tool; function tools
 still use their validated envelope. Optional fields/defaults are preserved, and
 the final changeset remains authoritative. Corrective retries consume the same
@@ -590,9 +593,11 @@ ExAgent.new(model: model)
 ExAgent.new(model: %ExAgent.Models.Test{script: ["offline"]})
 ```
 
-Strings alone resolve identity; they do not load credentials or enable tools/Chat.
-`resolve/2` accepts public stock map/tuple/LLMDB specs and instance options; custom
-Model structs remain unchanged through `resolve/1`. Unknown options reject.
+`resolve/2` never reads credentials from the environment; only the one-line
+`ExAgent.new(model: "provider:id")` form reads the provider's key, on each
+request. `resolve/2` accepts public stock map/tuple/LLMDB specs and instance
+options; custom Model structs remain unchanged through `resolve/1`. Unknown
+options reject.
 OpenCode Go/Zen require explicit endpoints; stock `zai:` means ZAI, **not** the old
 Anthropic gateway alias. See the exact migration recipes. Bring your own model by
 implementing `ExAgent.Model`, without private ReqLLM APIs. The adapter never

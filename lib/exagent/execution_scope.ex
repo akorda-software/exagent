@@ -1177,10 +1177,14 @@ defmodule ExAgent.ExecutionScope do
         limits.accounting == :estimated and not descriptor.bounded ->
           {:halt, {:error, :estimated_accounting_requires_request_limit}}
 
-        limits.accounting == :strict and Model.profile(model).accounting_quality == :normalized ->
-          {:halt,
-           {:error,
-            {:accounting_unavailable, hd(UsageLimits.dimensions(limits)), :normalized_only}}}
+        limits.accounting == :strict and
+            Model.profile(model).accounting_quality in [:normalized, :estimated] ->
+          only =
+            if Model.profile(model).accounting_quality == :estimated,
+              do: :estimated_only,
+              else: :normalized_only
+
+          {:halt, {:error, {:accounting_unavailable, hd(UsageLimits.dimensions(limits)), only}}}
 
         limits.accounting == :strict and limits.max_budget_cents != nil and
             descriptor.estimator == nil ->

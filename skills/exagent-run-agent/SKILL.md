@@ -48,25 +48,31 @@ approval.
 
 ### 2. Choose a model
 
-Resolve stock strings/maps/tuples through `Model.resolve/2` with instance options,
-or pass a custom Model struct. Strings alone resolve identity, not auth or tools.
-For tools/Ecto-tool/stream select the actual Chat-compatible non-reasoning profile:
+`ExAgent.new(model: "provider:id")` resolves the catalogue offline, selects the
+profile (`profile: :auto`) and reads the provider key from its environment
+variable on each request. Tools, Ecto-tool output and streaming work with
+OpenAI (Chat and Responses), Anthropic and OpenRouter; other providers are
+buffered text. For explicit credentials or an endpoint the catalogue does not
+describe, use `Models.ReqLLM.new/1` (it never reads the environment):
 
 ```elixir
+ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)
+
 chat_model = ExAgent.Models.ReqLLM.new(
   model: %{provider: :openai, id: "gpt-4o-mini",
     capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}},
     extra: %{wire: %{protocol: "openai_chat"}}},
-  api_key: System.fetch_env!("OPENAI_API_KEY"), tool_profile: :chat_tools_v1)
+  api_key: System.fetch_env!("OPENAI_API_KEY"))
 ExAgent.new(model: chat_model)
 ExAgent.new(model: "test")
 ```
 
-Custom gateways require explicit `base_url`, exact model ID and actual capabilities.
-OpenCode Go/Zen have distinct URLs; `zai:` now resolves stock ZAI, not the old
-Anthropic alias. Anthropic `auth_token` maps to stock Bearer auth, but affected
-reasoning/continuation/tools remain closed. See `docs/guides/migration.md` for
-recipes and limits. No profile is certified live merely by catalogue membership.
+`reasoning_mode` is `:disabled` or `:enabled` (resolved from the catalogue when
+omitted) and `reasoning_effort` a string such as `"medium"`. Custom gateways
+require explicit `base_url`, exact model ID and actual capabilities. OpenCode
+Go/Zen have distinct URLs; `zai:` resolves stock ZAI. Anthropic `auth_token` maps
+to stock Bearer auth. See `docs/guides/migration.md` for recipes and limits. No
+profile is certified live merely by catalogue membership.
 
 ### 3. Structured output (any Ecto `embedded_schema`)
 

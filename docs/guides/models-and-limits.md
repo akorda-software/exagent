@@ -2,25 +2,25 @@
 
 ExAgent uses **official stock ReqLLM** as its general backend. Custom adapters
 implement `ExAgent.Model`; the Test adapter runs locally. A model being present
-in a catalogue is distinct from its tools, output and streaming profile being
-qualified for ExAgent.
+in a catalogue is distinct from its tools, output and streaming behavior being
+qualified for your endpoint.
 
 ## Choose by task
 
 | Application task | Starting configuration | Evidence and next check |
 |---|---|---|
 | Test a tool, a pause or a restart locally | `ExAgent.new(model: "test")` or a scripted `ExAgent.Models.Test` | Deterministic runtime execution. Use a real endpoint to evaluate prompt quality. |
-| Generate plain text | Resolve the model with credentials as shown below | Test one request against your endpoint. |
-| Stream progress, call tools and return an Ecto struct | Chat tools profile below, `output: YourSchema`, `output_mode: :tool` | Consumer tests exercised streaming, tools and Ecto extraction through OpenRouter. Validate the final result before consuming the struct. |
-| Extract native structured output | Add `output_profile: :chat_json_schema_v1` on the OpenAI Chat adapter and use `output_mode: :native` | The Ecto changeset checks the response locally. Follow the native-output guide for supported combinations. |
+| Call tools, stream and return an Ecto struct | `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools, output: YourSchema)` with the provider key in its environment variable | The profile comes from the catalogue. Verify a tool call, a streamed completion and an extraction against your model before production. |
+| Own credentials or the endpoint (multitenant, gateway) | `ExAgent.Models.ReqLLM.new/1` with `api_key:` and, when needed, `base_url:` and an explicit model map | The instance never reads the environment. |
+| Extract native structured output | An OpenAI Chat or Responses model with `output_mode: :native` | The Ecto changeset checks the response locally. Anthropic and OpenRouter use `output_mode: :tool`. |
 
 ### Copy the tested gateway configuration
 
 The October 2026 consumer runs exercised `openai/gpt-6-luna` and
 `deepseek/deepseek-v4.1-flash` via OpenRouter's OpenAI Chat endpoint with
-stock ReqLLM 1.26. The adapter's provider identifies the protocol here.
-The following constructor reproduces the gateway, reasoning setting and
-profiles. The consumer used a 512-token output budget.
+stock ReqLLM 1.26. The model map declares the OpenAI Chat wire, so the adapter
+selects `:chat_tools_v1`. The following constructor reproduces the gateway and
+reasoning setting; the consumer used a 512-token output budget.
 
 ```elixir
 model = ExAgent.Models.ReqLLM.new(
@@ -36,23 +36,38 @@ model = ExAgent.Models.ReqLLM.new(
   },
   base_url: "https://openrouter.ai/api/v1",
   api_key: System.fetch_env!("OPENROUTER_API_KEY"),
-  tool_profile: :chat_tools_v1, output_profile: :chat_json_schema_v1,
-  reasoning_mode: :none, total_timeout: 45_000
+  profile: :chat_tools_v1, reasoning_mode: :disabled, total_timeout: 45_000
 )
 ```
 
 For your own Ecto schema and tools, build the agent with
-`ExAgent.new(model: model, tools: tools, output: YourSchema, output_mode: :tool, model_settings: [max_tokens: 512])`.
+`ExAgent.new(model: model, tools: tools, output: YourSchema, model_settings: [max_tokens: 512])`.
 Use `ExAgent.run_stream/3` for progress and read the typed output from the
 terminal result. When changing the model, gateway or backend version, open a
 fresh run and verify a tool call, a streamed completion and an extraction
 against that combination. The [consumer scenarios](https://github.com/akorda-software/exagent/blob/main/docs/development/real-consumer-e2e.md)
 describe the live observations for their stated versions. ExAgent 3.0 uses ReqLLM 1.31.
 
-## Resolve a text model
+## Connect a catalogue model in one line
 
-The application supplies credentials. This example resolves configuration;
-calling `ExAgent.run/3` with it makes a real provider request:
+```elixir
+agent = ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)
+```
+
+`ExAgent.new/1` resolves `"provider:id"` from the local catalogue, without IO,
+and selects the profile. Without explicit credentials it reads the provider's
+key on each request through `ReqLLM.Keys`: the `config :req_llm` key, then the
+provider's environment variable, such as `ANTHROPIC_API_KEY` or
+`OPENAI_API_KEY`. The key is never stored in the agent, the model, a
+continuation binding or a snapshot. A missing key fails the run with
+`{:model_request_failed, %RequestError{reason: :missing_credentials}}` before
+IO, naming the variable in `body`. ReqLLM's startup environment loading is
+described in [Getting started](getting-started.md).
+
+## Resolve a model with instance credentials
+
+`ExAgent.Model.resolve/2` and `ExAgent.Models.ReqLLM.new/1` take the key as an
+option and never read the environment, so ownership stays explicit:
 
 ```elixir
 {:ok, model} = ExAgent.Model.resolve({:openai, id: "gpt-4o-mini"},
@@ -61,42 +76,106 @@ calling `ExAgent.run/3` with it makes a real provider request:
 agent = ExAgent.new(model: model, instructions: "Be concise.")
 ```
 
-Use instance credentials for explicit ownership. ReqLLM's startup environment
-loading is described in [Getting started](getting-started.md). Never place a key
-in a prompt or persist the complete live model.
+Calling `ExAgent.run/3` with it makes a real provider request. Never place a
+key in a prompt or persist the complete live model. Anthropic also accepts
+`auth_token:`, an OAuth bearer that takes precedence over `api_key:`.
 
-Catalogue updates can remove a model or change its prices, limits and capabilities.
-ExAgent 2.2.4 requires ReqLLM 1.30 and updates the checkout
-lock to LLMDB 2026.11.2. Some former OpenRouter entries, including
-`unbiased/pareto` and `inclusionai/ling-3.0-flash-fin`, are no longer present.
-Resolving an absent ID can still succeed as an unverified model without catalogue
-metadata. Do not interpret that success as tool qualification or known pricing.
+Catalogue updates can remove a model or change its prices, limits and
+capabilities. Resolving an absent ID can still succeed as an unverified model
+without catalogue metadata; do not read that success as tool qualification or
+known pricing. A library's lockfile does not constrain consuming applications:
+after updating ExAgent, update the application lock with
+`mix deps.update exagent req_llm llm_db` and review the resulting model metadata.
 
-The 2026.11.2 snapshot adds 434 model IDs and removes 258 relative to 2026.10.7;
-prices, limits and capabilities also change for retained models.
-The retired OpenRouter IDs include `minimax/minimax-m2`, `inception/mercury-2`
-and `openai/gpt-4-turbo`. A library's lockfile does not constrain consuming
-applications. After adopting the updated ExAgent manifest, update the application
-lock with `mix deps.update exagent req_llm jsv ecto llm_db zoi nimble_options`
-and review the resulting model metadata.
+Applications that need stable metadata can pass an explicit model map with the
+provider, exact `id`, verified `capabilities`, `limits`, `cost` and wire
+protocol they rely on. Maintain those facts against the actual provider;
+ExAgent does not restore retired catalogue entries or invent prices. Review a
+model change before resuming persisted work, and keep continuation mismatch
+checks intact.
 
-Applications that need stable metadata can pass an explicit model map to
-`ExAgent.Model.resolve/2` or `ExAgent.Models.ReqLLM.new/1`, with the provider,
-exact `id`, verified `capabilities`, `limits`, `cost` and wire protocol they rely
-on. Maintain those facts against the actual provider; ExAgent does not restore
-retired catalogue entries or invent prices. Review a model change before resuming
-persisted work, and keep continuation mismatch checks intact.
-
-ReqLLM 1.29 can merge `provider_options` from its application configuration or
-the resolved model's `extra` metadata. ExAgent rejects non-empty defaults with
+ReqLLM can merge `provider_options` from its application configuration or the
+resolved model's `extra` metadata. ExAgent rejects non-empty defaults with
 `{:unsupported_options, :provider_defaults}` before IO and continuation binding:
 these options would otherwise bypass the instance allowlist and persisted route.
-Remove those defaults and pass supported options explicitly as
-`ExAgent.Models.ReqLLM.new(provider_options: ...)`. Empty defaults are accepted.
+Pass supported options explicitly as `ExAgent.Models.ReqLLM.new(provider_options: ...)`.
 
-## Configure Chat tools and streaming
+## Profiles
 
-The explicit profile binds the protocol, tools and reasoning capability:
+`profile: :auto`, the default, picks the profile from the provider and the
+wire surface the catalogue declares, never from the model name, and the
+instance stores the result. An explicit `profile:` must equal that result or be
+`:text_v1`; anything else raises `ArgumentError` with the profile to use.
+
+| Profile | Selected for | Tools and streaming | `output_mode: :native` | Reasoning modes |
+|---|---|---|---|---|
+| `:chat_tools_v1` | `:openai` with wire `openai_chat` | yes | yes | `:disabled` |
+| `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
+| `:openai_responses_v1` | `:openai` with wire `openai_responses` | yes | yes | both |
+| `:anthropic_messages_v1` | `:anthropic` | yes | no | both |
+| `:text_v1` | any other provider, or `:openai` without a wire | buffered text only | no | catalogue default |
+
+ReqLLM itself declares the Responses wire for the OpenAI IDs it routes there
+(o-series, `gpt-4o`, `gpt-4.1`, `gpt-5` and later); the profile follows the
+endpoint stock will call. Google models resolve to `:text_v1` in 3.0;
+`:gemini_v1` is reserved for 3.1. Tools also need `tools.enabled` in the
+catalogue, and every tool is sent with `strict: false`.
+
+What a profile can never do fails in `ExAgent.new/1` with an `ArgumentError`
+naming the model and profile, for example
+`"anthropic:claude-sonnet-5-5" (profile :anthropic_messages_v1) does not support output_mode :native; use :tool`.
+Tools on `:text_v1` fail the same way. Checks that depend on a request
+(modality, history, options changed after `new/1`) return
+`%RequestError{reason: {:unsupported, what}}` before IO.
+
+## Choose the reasoning mode
+
+`reasoning_mode` is `:disabled` or `:enabled` and is always stored explicitly.
+When omitted it is `:disabled` if the model can turn reasoning off (the
+catalogue declares no reasoning, or declares how to disable it) and `:enabled`
+otherwise, as for gpt-5.5. An explicit `:disabled` the model cannot honour, or
+`:enabled` on a profile that cannot replay reasoning, raises. `:disabled` sends
+the catalogue's off control and does not promise zero thinking: whatever
+reasoning a provider still returns is preserved. `reasoning_effort` is a string
+from the catalogue's `effort.values` (`"minimal"`, `"low"`, `"medium"`,
+`"high"`, `"xhigh"` or `"max"`) and requires `:enabled`:
+
+```elixir
+model = ExAgent.Models.ReqLLM.new(model: "openai:gpt-5.5", api_key: key,
+  reasoning_mode: :enabled, reasoning_effort: "medium")
+```
+
+- **Anthropic Messages.** Signed `thinking` and `redacted_thinking` blocks are
+  kept in the response continuation and replayed byte for byte with the same
+  `tool_use.input`. With thinking on, a forced tool choice becomes `auto`
+  (stock would silently drop the thinking), and the loop's output retries
+  enforce required output. A fixed thinking budget that does not fit
+  `max_tokens` rejects with `{:unsupported, :thinking_budget}` instead of
+  stock's silent enlargement.
+- **OpenAI Responses.** Always stateless: `store: false` with
+  `include: ["reasoning.encrypted_content"]`, never `previous_response_id`.
+  Encrypted reasoning items are replayed from the continuation. `max_tokens` is
+  sent as `max_completion_tokens` and must be at least 16. A response whose
+  status is not `completed` ends incomplete and never executes tools. Stock has
+  no sampling controls here, so `temperature`, `top_p` and penalties reject.
+- **OpenRouter.** `:enabled` replays stock `reasoning_details` unchanged and
+  never forces a tool choice; see [below](#keep-reasoning-on-with-openrouter-tools).
+- **OpenAI Chat.** `:disabled` on a reasoning model sends
+  `reasoning_effort: none` with `max_completion_tokens`, requires a nil
+  temperature and limits `max_tokens` to 1..4096 (4096 by default). Exposed
+  reasoning rejects.
+
+Returned reasoning becomes `ExAgent.Message.Part.Thinking` parts; streamed
+reasoning arrives as provisional `{:thinking_delta, text}` events. Output
+budgets usually include reasoning tokens, and streaming keeps its `max_tokens`
+limit of 4096, which can be too small for high effort. Reasoning-signing
+providers may check that earlier messages did not change, so compaction can be
+rejected on those routes; keep its thresholds high or start a new conversation.
+
+## Configure an explicit endpoint
+
+An explicit model map declares the protocol, tools and reasoning capability
+of an endpoint the catalogue does not describe:
 
 ```elixir
 model = ExAgent.Models.ReqLLM.new(
@@ -106,32 +185,38 @@ model = ExAgent.Models.ReqLLM.new(
     capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}},
     extra: %{wire: %{protocol: "openai_chat"}}
   },
-  api_key: System.fetch_env!("OPENAI_API_KEY"),
-  tool_profile: :chat_tools_v1
+  api_key: System.fetch_env!("OPENAI_API_KEY")
 )
 ```
 
 These declarations configure admission; they do not prove the endpoint behaves
 correctly. Qualify the exact gateway/model combination you deploy. The
-[supported profiles](support.md) describe the available tool/output combinations.
-Unrepresented reasoning, modality and continuation combinations reject explicitly.
+[supported profiles](support.md) describe the available combinations.
+Unrepresented reasoning, modality and continuation combinations reject
+explicitly.
 
-Persisted runs using either Chat tools profile bind the effective base URL,
-including when ReqLLM supplies it from provider configuration or defaults.
-Finish pending runs before changing that URL or upgrading dependencies that
-change the default. See [the migration guide](migration.md#3-configure-the-reqllm-backend-explicitly).
+Persisted runs bind the effective base URL, including when ReqLLM supplies it
+from provider configuration or defaults. Finish pending runs before changing
+that URL or upgrading dependencies that change the default. See
+[the migration guide](migration.md#3-configure-the-reqllm-backend-explicitly).
 
 Custom adapters must supply tool call IDs as UTF-8 strings of 1 to 512 bytes,
 distinct within each response. Use `nil` if the adapter has no ID. ExAgent
 generates an ID in that case.
 
-Native output is separate: `output_profile: :chat_json_schema_v1` plus agent
-`output_mode: :native`. See [Tools and output](tools-and-output.md).
+## Bound each model operation
+
+`total_timeout` bounds one model operation, buffered or streamed: 120,000 ms by
+default and at most 300,000. It no longer inherits the `config :req_llm`
+total timeout. For longer generations, raise it within that range or stream.
+The receive timeout measures inactivity: `ModelSettings.timeout`, then
+`http_options[:receive_timeout]`, then 60 seconds, always capped by the run
+deadline.
 
 ## Route OpenRouter Chat tools explicitly
 
-Use `tool_profile: :openrouter_chat_tools_v1` for a qualified OpenRouter Chat
-endpoint. The host supplies the exact model ID and truthful capabilities:
+`:openrouter` models select `:openrouter_chat_tools_v1`. The host supplies the
+exact model ID and truthful capabilities for a qualified endpoint:
 
 ```elixir
 model = ExAgent.Models.ReqLLM.new(
@@ -142,7 +227,6 @@ model = ExAgent.Models.ReqLLM.new(
     extra: %{wire: %{protocol: "openai_chat"}}
   },
   api_key: System.fetch_env!("OPENROUTER_API_KEY"),
-  tool_profile: :openrouter_chat_tools_v1,
   provider_options: [
     openrouter_provider: %{only: [qualified_provider_id], allow_fallbacks: false}
   ]
@@ -154,16 +238,15 @@ Routing admits `order`, `only`, `ignore`, `allow_fallbacks` and
 `app_title` and `app_referer` are attribution; other wire settings remain closed.
 The mandatory tool argument envelope and validation still apply.
 
-For a reasoning-capable model, `reasoning_mode: :none` additionally requires
-declared support for effort `"none"` and disabling thinking. It sends one
-`max_tokens` budget. Declaring those capabilities does not establish real
-provider compatibility. This tools profile does not enable native JSON output.
+For a reasoning-capable model, `reasoning_mode: :disabled` requires declared
+support for effort `"none"` and disabling thinking. It sends one `max_tokens`
+budget. Declaring those capabilities does not establish real provider
+compatibility. This profile does not enable native JSON output.
 
-The route and reasoning mode are bound before the first request and in tool
-history. Changing them requires a fresh conversation; an existing approval or
-uncertain request cannot resume through another route. Earlier unbound
-OpenRouter history is rejected. See [Migration](migration.md) for continuation
-version 4 and the unaffected OpenAI history versions.
+The route, reasoning mode and effort are bound before the first request and in
+tool history. Changing them requires a fresh conversation; an existing approval
+or uncertain request cannot resume through another route. See
+[Migration](migration.md) for the continuation versions 2.x wrote.
 
 ## Keep reasoning on with OpenRouter tools
 
@@ -182,21 +265,18 @@ model = ExAgent.Models.ReqLLM.new(
     extra: %{wire: %{protocol: "openai_chat"}}
   },
   api_key: System.fetch_env!("OPENROUTER_API_KEY"),
-  tool_profile: :openrouter_chat_tools_v1,
   reasoning_mode: :enabled,
-  reasoning_effort: :medium,
+  reasoning_effort: "medium",
   provider_options: [
     openrouter_provider: %{only: [qualified_provider_id], allow_fallbacks: false}
   ]
 )
 ```
 
-The model must declare `reasoning.enabled: true`. Returned reasoning becomes
-`ExAgent.Message.Part.Thinking` parts, and the provider's `reasoning_details`
-(including signatures and encrypted blocks) are kept in the response's
-continuation and replayed unchanged on the next request, as tool loops on these
-models require. `reasoning_effort` is optional (`:minimal` to `:xhigh`) and must
-be one of the declared effort values when the model lists them.
+The provider's `reasoning_details` (including signatures and encrypted blocks)
+are kept in the response's continuation and replayed unchanged on the next
+request, as tool loops on these models require. `reasoning_effort` is optional
+and must be one of the declared effort values when the model lists them.
 
 These endpoints reject forced tool use, so this mode always sends `auto`: typed
 output relies on the loop's output retries when the model answers in text, and
@@ -204,14 +284,6 @@ output relies on the loop's output retries when the model answers in text, and
 upstream provider: one conversation must not move between upstreams that sign
 reasoning differently. The mode is bound to the conversation like routing;
 history from another mode is rejected unless `foreign_history: :portable` is set.
-OpenAI Chat does not return reasoning to replay, so `:enabled` applies only to
-this OpenRouter profile.
-
-Reasoning-signing providers may check that earlier messages did not change.
-Compaction rewrites older messages and can therefore be rejected by them; keep
-compaction thresholds high or start a new conversation on those routes. Output
-budgets usually include reasoning tokens; streaming keeps its `max_tokens` limit
-of 4096, which can be too small for high effort.
 
 ## Send images and documents
 
@@ -248,7 +320,6 @@ without changing what is sent:
 model = ExAgent.Models.ReqLLM.new(
   model: openrouter_spec,
   api_key: System.fetch_env!("OPENROUTER_API_KEY"),
-  tool_profile: :openrouter_chat_tools_v1,
   prompt_cache: [ttl: "5m"]
 )
 ```
@@ -744,7 +815,7 @@ bounded to 4 KiB.
 | Boundary | Meaning |
 |---|---|
 | `ModelSettings.timeout` | Receive inactivity timeout; takes precedence over the model's receive setting. |
-| ReqLLM `total_timeout` | Positive millisecond bound on one model operation, buffered or streaming. |
+| ReqLLM `total_timeout` | Bound on one model operation, buffered or streaming: 120,000 ms by default, 1..300,000. |
 | Run `deadline` | Absolute monotonic milliseconds, inherited and narrowed by child scope. |
 | Continuation lease and active-time budget | Bounds one owned continuation attempt; not permission to retry an uncertain effect. |
 

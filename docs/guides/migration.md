@@ -73,24 +73,26 @@ Custom streaming Models emit a complete terminal response or an error.
 
 Replace legacy provider-specific wrappers with `ExAgent.Models.ReqLLM.new/1` or
 `ExAgent.Model.resolve/2`. Supply instance `api_key:` and, for a gateway,
-`base_url:`. Anthropic may use explicit `auth_token:` instead. Resolution alone
-does not supply credentials or enable a tool/stream/native-output profile.
+`base_url:`. Anthropic may use explicit `auth_token:` instead. Only the one-line
+`ExAgent.new(model: "provider:id")` form reads the provider key from the
+environment, on each request.
 
-Tools require `:chat_tools_v1` or OpenRouter's `:openrouter_chat_tools_v1`, with
-truthful Chat protocol and capability metadata. Models with reasoning enabled
-require the separately supported `reasoning_mode: :none` capabilities or, on
-OpenRouter's profile, `reasoning_mode: :enabled`, which replays reasoning blocks
-unchanged; merely declaring those flags cannot establish provider compatibility. See
-[Models](models-and-limits.md) for constructors and routing options.
+The profile comes from the provider and the wire surface the catalogue declares
+(`profile: :auto`): OpenAI Chat and Responses, Anthropic Messages and OpenRouter
+support tools and streaming; other providers are buffered text. A reasoning
+model runs with `reasoning_mode: :disabled` or `:enabled`, resolved from its
+catalogue when omitted; merely declaring capability flags cannot establish
+provider compatibility. See [Models](models-and-limits.md) for constructors,
+reasoning and routing options.
 
 The provider sees each function's mandatory outer `arguments` object. Callers,
 hooks and local tools continue to work with logical argument objects. Invalid
 or truncated arguments reject before execution; no unwrapping, JSON repair or
 guessing old history is performed.
 
-OpenRouter's provider route and reasoning mode participate in static bindings
-and response continuation version 4. Reusing routed history with a changed mode
-or route rejects. OpenAI's supported continuation versions remain separate.
+The profile, endpoint, OpenRouter route and reasoning mode participate in static
+bindings and in each response's continuation. Reusing history with a changed
+target, mode or route rejects unless the model sets `foreign_history: :portable`.
 Pre-envelope or unbound routed history cannot be silently upgraded: reconcile
 the old conversation and start a fresh one with the current configuration.
 
@@ -115,8 +117,8 @@ selected timeout. Set an explicit request timeout to override a shorter instance
 default. Stock ReqLLM also uses a finite receive timeout as its pool-checkout
 default.
 
-`total_timeout:` bounds one buffered operation and may inherit the ReqLLM default
-when nil. Streaming nil means 60,000 ms; explicit stream values are 1–300,000 ms.
+`total_timeout:` bounds one operation, buffered or streamed: 120,000 ms by
+default, 1–300,000 ms.
 Run `deadline:` is a separate absolute monotonic-millisecond admission boundary.
 None of these can roll back an external effect or stop arbitrary callback descendants.
 
@@ -137,7 +139,7 @@ Successful values must be JSON-portable. A timeout or arbitrary execution
 failure cannot establish that the effect never happened.
 
 An Ecto output schema uses tool mode by default. Native output requires agent
-`output_mode: :native` and model `output_profile: :chat_json_schema_v1`.
+`output_mode: :native` and an OpenAI Chat or Responses model.
 The non-strict remote schema is a request hint; local JSON/schema validation and
 the actual changeset decide success. Corrective retries spend the same request
 budget. Native output does not silently fall back to tool output.
@@ -328,3 +330,36 @@ Update `case` clauses and `rescue` blocks:
 Records persisted by 2.0–2.3 keep restoring: none of these reasons is stored,
 and records keep their own `"completed"` states. A Flow result saved by 2.x
 keeps the `"completed"` branch statuses it stored.
+
+### Models: one-line form, profiles and reasoning
+
+`ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)` now runs tools
+and streaming, and OpenAI Responses and Anthropic Messages join the Chat
+profiles. One `profile:` key replaces the two profile keys, and a profile is
+selected from the catalogue instead of requested:
+
+| 2.x | 3.0 |
+|---|---|
+| `tool_profile: :chat_tools_v1` or `:openrouter_chat_tools_v1` | Remove it (`profile: :auto` selects it from the provider and the declared wire) or pass `profile:`. A profile that contradicts the catalogue raises. |
+| `output_profile: :chat_json_schema_v1` | Remove it: `output_mode: :native` works on `:chat_tools_v1` and `:openai_responses_v1`, and raises in `ExAgent.new/1` on other profiles. |
+| `reasoning_mode: :none`, or nil | `:disabled`. When omitted, the mode is resolved from the catalogue (`:enabled` for a model that cannot turn reasoning off) and stored. |
+| `reasoning_effort: :medium` | `reasoning_effort: "medium"`, a string from the catalogue's `effort.values`. |
+| Buffered `total_timeout` nil inherited `config :req_llm` (unbounded by default); stream nil was 60 s | 120,000 ms for both; raise it up to 300,000 or stream. |
+| Anthropic rejected tools, thinking and any history with a response | Tools, streaming and signed thinking replay; `output_mode: :native` raises. |
+| `%ModelProfile{}` had `supports_json_object_output`, `supports_thinking` and `default_output_mode`; `output_mode` admitted `:prompted` and `:auto` | Those fields and modes are gone; remove them from custom models. |
+| A text-only or tool-call history without continuation was native on some profiles | Only a text-only response without continuation is accepted everywhere. Tool calls without one (for example from `Models.Test`) need `foreign_history: :portable`. |
+
+Each new response stores continuation version 5 and each persisted run binding
+version 2 (Fallback's too), which add `profile` and typed provider reasoning.
+Versions 1–4 and binding version 1 written by 2.x are still read: a run paused
+in 2.x resumes in 3.0 when its configuration is unchanged. 2.x cannot read what
+3.0 writes, so there is no downgrade.
+
+OpenAI IDs that stock ReqLLM routes to Responses (o-series, `gpt-4o`, `gpt-4.1`,
+`gpt-5`) now select `:openai_responses_v1`. Such a model built from the
+catalogue in 2.x had no tool profile; with tools it now sends Responses
+requests, always with `store: false`. To keep OpenAI Chat, pass an explicit
+model map with `extra: %{wire: %{protocol: "openai_chat"}}`. A text conversation
+saved by 2.x on such a model reports `{:continuation_mismatch, :target}` under
+the new profile: continue it with `profile: :text_v1`, or send it as portable
+history with `foreign_history: :portable`.

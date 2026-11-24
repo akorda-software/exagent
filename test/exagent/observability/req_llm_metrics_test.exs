@@ -231,7 +231,7 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
           extra: %{wire: %{protocol: "openai_chat"}}
         },
         api_key: "synthetic",
-        tool_profile: :chat_tools_v1,
+        profile: :chat_tools_v1,
         base_url: "https://fixture.invalid/v1",
         http_options: [adapter: ExAgent.Test.ReqTransport.bind(transport)]
       )

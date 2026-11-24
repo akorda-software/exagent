@@ -63,7 +63,7 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
           },
           api_key: "synthetic",
           base_url: "https://fixture.invalid/v1",
-          tool_profile: :openrouter_chat_tools_v1,
+          profile: :openrouter_chat_tools_v1,
           provider_options: [
             openrouter_provider: %{order: ["decart"], only: ["decart"], allow_fallbacks: false},
             app_title: "fixture"
@@ -220,7 +220,7 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
   end
 
   test "reasoning none routes without a duplicate budget or temperature" do
-    m = model(reasoning_mode: :none)
+    m = model(reasoning_mode: :disabled)
 
     m =
       put_in(m.model.capabilities.reasoning, %{
@@ -275,14 +275,22 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
   end
 
   test "old Chat and unqualified OpenRouter profiles remain closed" do
-    for m <- [model(tool_profile: :chat_tools_v1), model(tool_profile: nil)] do
-      assert {:error, _} =
-               Model.request(m, [], %ModelSettings{}, %ModelRequestParameters{
-                 function_tools: [tool()]
-               })
+    assert_raise ArgumentError, ~r/declares profile :openrouter_chat_tools_v1/, fn ->
+      model(profile: :chat_tools_v1)
     end
 
-    native = model(output_profile: :chat_json_schema_v1)
+    assert {:error, %ExAgent.RequestError{}} =
+             Model.request(
+               model(profile: :text_v1),
+               [],
+               %ModelSettings{},
+               %ModelRequestParameters{
+                 function_tools: [tool()]
+               }
+             )
+
+    # OpenRouter has no native output profile.
+    native = model([])
 
     assert {:error, _} =
              Model.request(native, [], %ModelSettings{}, %ModelRequestParameters{

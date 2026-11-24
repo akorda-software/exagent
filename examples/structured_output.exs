@@ -41,7 +41,7 @@ model =
       extra: %{wire: %{protocol: "openai_chat"}}
     },
     api_key: key,
-    tool_profile: :chat_tools_v1
+    profile: :chat_tools_v1
   )
 
 agent =

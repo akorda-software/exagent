@@ -9,7 +9,7 @@ defmodule ExAgent.ModelRequestParameters do
   """
   alias ExAgent.{Tool, Message}
 
-  @type output_mode :: :text | :tool | :native | :prompted | :auto
+  @type output_mode :: :text | :tool | :native
   @type output_object :: %{json_schema: map(), module: module() | nil}
 
   defstruct function_tools: [],
@@ -184,6 +184,35 @@ defmodule ExAgent.Model do
   catch
     _, _ -> {:error, :invalid_model_continuation_binding}
   end
+
+  @doc false
+  # A record written by 2.x stores the v1 ReqLLM and Fallback bindings. They are
+  # read canonicalized, so the same configuration still matches; the v1 reader
+  # is retired in 4.0.
+  def binding_match?(stored, current), do: canonical_binding(stored, current) === current
+
+  defp canonical_binding(%{"adapter" => "req_llm", "version" => 1} = stored, current),
+    do: ExAgent.Models.ReqLLM.canonical_binding(stored, current)
+
+  defp canonical_binding(
+         %{"adapter" => "exagent.fallback", "version" => 1, "models" => models} = stored,
+         current
+       )
+       when is_list(models) do
+    currents =
+      case current do
+        %{"adapter" => "exagent.fallback", "models" => list}
+        when is_list(list) and length(list) == length(models) ->
+          list
+
+        _ ->
+          List.duplicate(nil, length(models))
+      end
+
+    %{stored | "version" => 2, "models" => Enum.zip_with(models, currents, &canonical_binding/2)}
+  end
+
+  defp canonical_binding(stored, _current), do: stored
 
   @doc false
   def resume_preflight?(%mod{}),

@@ -59,7 +59,7 @@ allowlist; no fallback/substitution or generic forced capabilities are provided.
 - GPT-4o-mini:14 text/tools/Ecto/native/empty/length cases, three surfaces;
   temperature0.0, max256/length16, synthetic prompts/schema and public oracles.
 - GPT-6 Luna: the same cases with truthful reasoning capabilities,
-  `reasoning_mode: :none`, nil temperature, canonical max_tokens256/16 translated
+  `reasoning_mode: :disabled`, nil temperature, canonical max_tokens256/16 translated
   by the product to stock max_completion_tokens; continuation3 checks included.
 - GLM5.3Flash and DeepSeek4.1Flash: **buffered text only**, truthful reasoning,
   existing stock OpenRouter provider, max256 and zero tools. They are not accepted

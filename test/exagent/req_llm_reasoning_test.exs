@@ -1,6 +1,6 @@
 defmodule ExAgent.ReqLLMReasoningTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Message, Model, Tool}
+  alias ExAgent.{Message, Tool}
   alias ExAgent.Models.ReqLLM, as: Adapter
 
   defmodule Total do
@@ -66,7 +66,7 @@ defmodule ExAgent.ReqLLMReasoningTest do
           },
           api_key: "synthetic",
           base_url: "https://fixture.invalid/v1",
-          tool_profile: :openrouter_chat_tools_v1,
+          profile: :openrouter_chat_tools_v1,
           reasoning_mode: :enabled,
           provider_options: [openrouter_provider: %{only: ["anthropic"], allow_fallbacks: false}],
           http_options: [adapter: ExAgent.Test.ReqTransport.bind(transport)]
@@ -123,7 +123,7 @@ defmodule ExAgent.ReqLLMReasoningTest do
   test "enabled reasoning survives the tool loop and is replayed with its signature" do
     agent =
       ExAgent.new(
-        model: model([reasoning_call(), text("417")], reasoning_effort: :high),
+        model: model([reasoning_call(), text("417")], reasoning_effort: "high"),
         tools: [tool()]
       )
 
@@ -146,7 +146,7 @@ defmodule ExAgent.ReqLLMReasoningTest do
     assert [%{"signature" => "sig-1"}] = response.continuation["reasoning_details"]
     assert Enum.any?(response.parts, &match?(%Message.Part.Thinking{}, &1))
     assert Message.from_json(Message.to_json(result.messages)) == {:ok, result.messages}
-    assert Model.profile(agent.model).supports_thinking
+    assert agent.model.reasoning_mode == :enabled
   end
 
   test "forced tool choices become auto, and the loop still requires the output tool" do
@@ -213,7 +213,7 @@ defmodule ExAgent.ReqLLMReasoningTest do
             %ExAgent.RunError{
               reason:
                 {:model_request_failed,
-                 %ExAgent.RequestError{reason: {:unsupported, :tool_profile_content}}}
+                 %ExAgent.RequestError{reason: {:unsupported, :response_part}}}
             }} = ExAgent.run(exposed, "go")
 
     refute_receive {:effect, _}, 0
@@ -234,39 +234,34 @@ defmodule ExAgent.ReqLLMReasoningTest do
       extra: %{wire: %{protocol: "openai_chat"}}
     }
 
-    # Not a qualified tools profile at all: the loop refuses tools before IO.
-    # OpenAI Chat does not return reasoning to replay, so enabled is routed-only.
-    for opts <- [
-          [tool_profile: :chat_tools_v1, provider_options: []],
-          [tool_profile: :chat_tools_v1, provider_options: [], model: openai_reasoning],
-          [model: no_reasoning]
+    # A profile the catalogue contradicts, or a mode the profile cannot honour
+    # (OpenAI Chat returns no reasoning to replay), fails construction.
+    for {opts, message} <- [
+          {[profile: :chat_tools_v1, provider_options: []], ~r/declares profile/},
+          {[profile: :chat_tools_v1, provider_options: [], model: openai_reasoning],
+           ~r/reasoning_mode :enabled/},
+          {[model: no_reasoning], ~r/reasoning_mode :enabled/},
+          {[reasoning_effort: :extreme], ~r/^invalid Models.ReqLLM option :reasoning_effort/},
+          {[reasoning_effort: "medium"], ~r/invalid reasoning_effort "medium"/},
+          {[reasoning_mode: nil, model: no_reasoning, reasoning_effort: "low"],
+           ~r/requires reasoning_mode: :enabled/}
         ] do
-      refute Model.profile(model([], opts)).supports_tools
-      agent = ExAgent.new(model: model([], opts), tools: [tool()])
-
-      assert {:error, %ExAgent.RunError{reason: {:unsupported, :tools}}} =
-               ExAgent.run(agent, "go")
+      assert_raise ArgumentError, message, fn -> model([], opts) end
     end
 
-    # Qualified tools, invalid reasoning options: the adapter rejects before IO.
-    assert_raise ArgumentError, ~r/^invalid Models.ReqLLM option :reasoning_effort/, fn ->
-      model([], reasoning_effort: :extreme)
-    end
-
-    cases = [
-      {[reasoning_effort: :medium], {:unsupported, :reasoning_effort}},
-      {[reasoning_mode: nil, model: no_reasoning, reasoning_effort: :low],
-       {:invalid_option, :reasoning_effort}}
-    ]
-
-    for {opts, reason} <- cases do
-      agent = ExAgent.new(model: model([], opts), tools: [tool()])
+    # A struct update that bypasses new/1 still rejects before IO.
+    for {changed, reason} <- [
+          {%{model([]) | reasoning_effort: "medium"}, {:invalid_option, :reasoning_effort}},
+          {%{model([]) | reasoning_mode: :enabled, model: no_reasoning},
+           {:unsupported, :reasoning_mode}}
+        ] do
+      agent = %{ExAgent.new(model: model([])) | model: changed, tools: [tool()]}
 
       assert {:error,
               %ExAgent.RunError{
                 reason: {:model_request_failed, %ExAgent.RequestError{reason: ^reason}}
               }} = ExAgent.run(agent, "go"),
-             inspect(opts)
+             inspect(reason)
     end
 
     refute_receive {:http, _, _}, 0
@@ -310,7 +305,7 @@ defmodule ExAgent.ReqLLMReasoningTest do
   test "modes without reasoning still accept text responses that carry no continuation" do
     openai = [
       reasoning_mode: nil,
-      tool_profile: :chat_tools_v1,
+      profile: :chat_tools_v1,
       provider_options: [],
       model: %{
         provider: :openai,

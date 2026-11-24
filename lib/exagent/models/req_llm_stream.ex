@@ -37,6 +37,7 @@ defmodule ExAgent.Models.ReqLLMStream do
           end
         end,
         on_result: fn text -> emit.({:text_delta, text}) end,
+        on_thinking: fn text -> emit.({:thinking_delta, text}) end,
         on_tool_call: fn chunk -> emit_tool_start(chunk, emit) end,
         on_meta: fn chunk -> emit_tool_fragment(chunk, emit) end
       )

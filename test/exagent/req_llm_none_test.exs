@@ -30,10 +30,9 @@ defmodule ExAgent.ReqLLMNoneTest do
       },
       api_key: "synthetic",
       base_url: url,
-      tool_profile: :chat_tools_v1,
+      profile: :chat_tools_v1,
       total_timeout: 8000
     )
-    |> Map.put(:reasoning_mode, :none)
   end
 
   defp tool do
@@ -80,8 +79,8 @@ defmodule ExAgent.ReqLLMNoneTest do
       assert Jason.decode!(args) == %{"arguments" => %{"value" => 7}}
 
       for %Message.Response{continuation: continuation} <- result.messages do
-        assert continuation["version"] == 3
-        assert continuation["reasoning_mode"] == "none"
+        assert continuation["version"] == 5
+        assert continuation["reasoning_mode"] == "disabled"
       end
 
       assert Message.from_json(Message.to_json(result.messages)) == {:ok, result.messages}
@@ -95,9 +94,8 @@ defmodule ExAgent.ReqLLMNoneTest do
 
     invalid = [
       %{base | reasoning_mode: :low},
-      %{base | reasoning_mode: nil},
-      %{base | tool_profile: nil},
-      put_in(base.model.capabilities.reasoning.enabled, false),
+      %{base | reasoning_mode: :enabled},
+      %{base | profile: :text_v1},
       put_in(base.model.capabilities.reasoning.effort.supported, false),
       put_in(base.model.capabilities.reasoning.effort.values, ["high", "low"]),
       put_in(base.model.capabilities.reasoning.thinking.disable_supported, false),
@@ -150,7 +148,7 @@ defmodule ExAgent.ReqLLMNoneTest do
   test "none mode binding is normalized, nonsecret, order-independent and sensitive to target/config" do
     base = model("https://fixture.invalid/v1")
     assert {:ok, binding} = Model.continuation_binding(base)
-    assert binding["reasoning_mode"] == "none" and binding["version"] == 1
+    assert binding["reasoning_mode"] == "disabled" and binding["version"] == 2
     refute Jason.encode!(binding) =~ "synthetic"
 
     assert Model.continuation_binding(
@@ -162,8 +160,8 @@ defmodule ExAgent.ReqLLMNoneTest do
     for changed <- [
           %{base | base_url: "https://other.invalid/v1"},
           put_in(base.model.id, "other"),
-          %{base | output_profile: :chat_json_schema_v1},
-          %{base | reasoning_mode: nil}
+          %{base | reasoning_mode: :enabled},
+          %{base | profile: :text_v1}
         ] do
       refute Model.continuation_binding(changed) == {:ok, binding}
     end
@@ -181,11 +179,11 @@ defmodule ExAgent.ReqLLMNoneTest do
                Model.continuation_binding(%{base | base_url: endpoint})
     end
 
-    refute Model.profile(base).supports_thinking
+    assert base.reasoning_mode == :disabled
     assert Model.profile(base).supports_tools
   end
 
-  test "message v3 requires the same effective mode; legacy and downcast history reject before IO" do
+  test "history requires the same effective mode; 2.x modes keep their catalogue binding" do
     {url, peer} = peer([:text])
     base = model(url)
 
@@ -195,24 +193,46 @@ defmodule ExAgent.ReqLLMNoneTest do
     assert_receive {:request, ^peer, 0, payload}
     assert payload["max_completion_tokens"] == 4096
 
-    legacy = %{
-      response
-      | continuation:
-          response.continuation |> Map.delete("reasoning_mode") |> Map.put("version", 2)
-    }
+    legacy = fn version, mode ->
+      continuation = %{
+        "version" => version,
+        "provider" => "openai",
+        "model" => "none-fixture",
+        "endpoint" => url,
+        "arguments_codec" => "exagent.arguments/1",
+        "message_metadata" => %{},
+        "reasoning_details" => []
+      }
+
+      continuation =
+        if mode, do: Map.put(continuation, "reasoning_mode", mode), else: continuation
+
+      %{response | continuation: continuation}
+    end
 
     default = %{put_in(base.model.capabilities.reasoning.enabled, false) | reasoning_mode: nil}
 
-    for {candidate, previous} <- [
-          {base, legacy},
-          {base, %{response | continuation: nil}},
-          {default, response}
-        ] do
+    # 2.x `disabled` sent no control and `none` the off control: both are
+    # `:disabled` now, still bound to whether the catalogue declared reasoning.
+    for {candidate, previous} <- [{base, legacy.(2, nil)}, {default, legacy.(3, "none")}] do
       assert {:error, %ExAgent.RequestError{reason: {:continuation_mismatch, :mode}}} =
                Model.request(candidate, [previous], %ModelSettings{}, %ModelRequestParameters{})
     end
 
     refute_receive {:request, ^peer, _, _}, 0
+    assert response.continuation["reasoning_mode"] == "disabled"
+
+    # Text without continuation loses nothing; a 2.x reasoning-none response
+    # with the same catalogue fact is native.
+    for previous <- [%{response | continuation: nil}, legacy.(3, "none")] do
+      assert :ok =
+               Model.validate_resume(
+                 base,
+                 [previous],
+                 %ModelSettings{},
+                 %ModelRequestParameters{}
+               )
+    end
   end
 
   test "native empty Ecto output uses none and the same bounded token authority on both surfaces" do
@@ -221,7 +241,7 @@ defmodule ExAgent.ReqLLMNoneTest do
 
       agent =
         ExAgent.new(
-          model: %{model(url) | output_profile: :chat_json_schema_v1},
+          model: model(url),
           output: EmptyOutput,
           output_mode: :native
         )
@@ -258,7 +278,7 @@ defmodule ExAgent.ReqLLMNoneTest do
       {:ok, %{record: record}} = ExAgent.Continuation.get(store, "conversation")
 
       assert record["execution"]["progress"]["runtime"]["model_binding"]["reasoning_mode"] ==
-               if(@routing_mode == :openrouter_disabled, do: "disabled", else: "none")
+               "disabled"
 
       [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
@@ -345,7 +365,7 @@ defmodule ExAgent.ReqLLMNoneTest do
       assert {:ok, ^binding} = Model.continuation_binding(%{base | api_key: "rotated"})
 
       if @routing_mode == :openai_disabled do
-        assert {:ok, nil} = Model.continuation_binding(%{base | tool_profile: nil})
+        assert {:ok, nil} = Model.continuation_binding(%{base | profile: :text_v1})
       end
 
       for {instance, default} <- [{other_url, url}, {nil, other_url}] do
@@ -384,7 +404,7 @@ defmodule ExAgent.ReqLLMNoneTest do
   defp routed_model(model, mode) do
     model = %{
       model
-      | tool_profile: :openrouter_chat_tools_v1,
+      | profile: :openrouter_chat_tools_v1,
         provider_options: [openrouter_provider: %{only: ["decart"], allow_fallbacks: false}]
     }
 
@@ -397,7 +417,10 @@ defmodule ExAgent.ReqLLMNoneTest do
 
   defp assert_changed_before_claim(agent, base, reference, config, store, record) do
     changed_models = [
-      %{base | reasoning_mode: if(base.reasoning_mode, do: nil, else: :none)},
+      %{
+        base
+        | reasoning_mode: if(base.reasoning_mode == :enabled, do: :disabled, else: :enabled)
+      },
       %{base | base_url: "https://other.invalid/v1"},
       put_in(base.model.id, "other"),
       %{
@@ -410,7 +433,7 @@ defmodule ExAgent.ReqLLMNoneTest do
     ]
 
     changed_models =
-      if base.tool_profile == :openrouter_chat_tools_v1,
+      if base.profile == :openrouter_chat_tools_v1,
         do: [
           %{base | provider_options: [openrouter_provider: %{only: ["io-net"]}]} | changed_models
         ],
@@ -540,7 +563,7 @@ defmodule ExAgent.ReqLLMNoneTest do
             %ExAgent.RunError{
               reason:
                 {:model_request_failed,
-                 %ExAgent.RequestError{reason: {:unsupported, :tool_profile_content}}}
+                 %ExAgent.RequestError{reason: {:unsupported, :response_part}}}
             }} = ExAgent.run(ExAgent.new(model: base, tools: [tool()]), "go")
 
     assert_receive :reasoning_request

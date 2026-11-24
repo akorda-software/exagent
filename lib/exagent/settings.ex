@@ -10,7 +10,8 @@ defmodule ExAgent.ModelSettings do
   not expose a total-call deadline or pool-checkout timeout; those are distinct
   transport budgets, not aliases for `timeout`. Stock ReqLLM nevertheless derives
   its pool default from the receive value. The adapter's separate per-instance
-  `total_timeout` bounds a single buffered operation, not the whole agent run.
+  `total_timeout` bounds a single operation, buffered or streamed, not the whole
+  agent run.
   """
   @enforce_keys []
   defstruct max_tokens: nil,

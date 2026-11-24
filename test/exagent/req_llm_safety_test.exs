@@ -116,14 +116,24 @@ defmodule ExAgent.ReqLLMSafetyTest do
 
   test "non-object stock tool arguments cannot trigger an empty-object-compatible effect" do
     m = model([reply("[]"), final()])
-    assert {:error, _} = ExAgent.run(ExAgent.new(model: m, tools: [tool()]), "go")
+
+    assert_raise ArgumentError, ~r/does not support tools/, fn ->
+      ExAgent.new(model: m, tools: [tool()])
+    end
+
+    assert {:error, _} = ExAgent.run(%{ExAgent.new(model: m) | tools: [tool()]}, "go")
     refute_receive {:effect, _}, 0
     refute_receive {:request, _}, 0
   end
 
   test "even a valid stock object tool path is unavailable until argument provenance is faithful" do
     m = model([reply("{}"), final()])
-    assert {:error, _} = ExAgent.run(ExAgent.new(model: m, tools: [tool()]), "go")
+
+    assert_raise ArgumentError, ~r/does not support tools/, fn ->
+      ExAgent.new(model: m, tools: [tool()])
+    end
+
+    assert {:error, _} = ExAgent.run(%{ExAgent.new(model: m) | tools: [tool()]}, "go")
     refute_receive {:effect, _}, 0
     refute_receive {:request, _}, 0
 
@@ -142,31 +152,35 @@ defmodule ExAgent.ReqLLMSafetyTest do
     refute_receive {:request, _}, 0
   end
 
-  test "disabled reasoning is not advertised as supported thinking" do
+  test "a text profile sends no reasoning control and takes the catalogue mode" do
     m = model([])
-    refute Model.profile(m).supports_thinking
+    assert {m.profile, m.reasoning_mode} == {:text_v1, :disabled}
 
-    enabled = %{
+    reasoning =
+      Map.put(spec(), :capabilities, %{reasoning: %{enabled: true, thinking: %{supported: true}}})
+
+    assert Adapter.new(model: reasoning, api_key: "synthetic").reasoning_mode == :enabled
+
+    for {opts, message} <- [
+          {[reasoning_mode: :disabled], ~r/cannot turn reasoning off/},
+          {[reasoning_effort: "low"], ~r/sends no reasoning control/}
+        ] do
+      assert_raise ArgumentError, message, fn ->
+        Adapter.new([model: reasoning, api_key: "synthetic"] ++ opts)
+      end
+    end
+
+    assert_raise ArgumentError, ~r/reasoning_mode :enabled/, fn ->
+      Adapter.new(model: spec(), api_key: "synthetic", reasoning_mode: :enabled)
+    end
+
+    anthropic = %{
       m
-      | model:
-          Map.put(m.model, :capabilities, %{
-            reasoning: %{enabled: true, thinking: %{supported: true}}
-          })
+      | model: Map.put(reasoning, :provider, :anthropic),
+        profile: :text_v1,
+        reasoning_mode: :enabled
     }
 
-    assert Model.profile(enabled).supports_thinking
-
-    disabled = %{
-      m
-      | model:
-          Map.put(m.model, :capabilities, %{
-            reasoning: %{enabled: true, thinking: %{supported: false}}
-          })
-    }
-
-    refute Model.profile(disabled).supports_thinking
-    anthropic = %{enabled | model: Map.put(enabled.model, :provider, :anthropic)}
-    refute Model.profile(anthropic).supports_thinking
     assert {:error, _} = Model.request(anthropic, [], nil, %ModelRequestParameters{})
     refute_receive {:request, _}, 0
   end
@@ -181,7 +195,7 @@ defmodule ExAgent.ReqLLMSafetyTest do
   end
 
   @tag :req_llm_characterization
-  test "stock preserves redacted Anthropic blocks while the unqualified thinking guard stays closed" do
+  test "stock preserves redacted Anthropic blocks; Messages stores them and the text path stays closed" do
     body = %{
       "id" => "redacted",
       "type" => "message",
@@ -195,7 +209,7 @@ defmodule ExAgent.ReqLLMSafetyTest do
       "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
     }
 
-    m = model([body, body], model: spec(:anthropic))
+    m = model([body, body, body], model: spec(:anthropic))
     assert {:ok, stock} = stock(m)
 
     assert [
@@ -219,9 +233,20 @@ defmodule ExAgent.ReqLLMSafetyTest do
 
     refute_receive {:request, _}, 0
 
-    # Without thinking options, a returned opaque provider block must still
-    # reject explicitly rather than be dropped from canonical continuation.
-    assert {:error, %ExAgent.RequestError{reason: {:unsupported, :output_content}}} =
+    # The 2.x text path cannot replay an opaque provider block: it rejects
+    # explicitly rather than drop it from the canonical continuation.
+    assert {:error, %ExAgent.RequestError{reason: {:unsupported, :response_part}}} =
+             Model.request(
+               %{m | provider_options: [], profile: :text_v1},
+               [Message.new_request([%Part.User{content: "go"}])],
+               nil,
+               %ModelRequestParameters{}
+             )
+
+    assert_receive {:request, 1}
+
+    # The Messages profile stores the block for byte-identical replay.
+    assert {:ok, response, _} =
              Model.request(
                %{m | provider_options: []},
                [Message.new_request([%Part.User{content: "go"}])],
@@ -229,7 +254,11 @@ defmodule ExAgent.ReqLLMSafetyTest do
                %ModelRequestParameters{}
              )
 
-    assert_receive {:request, 1}
+    assert [%{"kind" => "anthropic_redacted", "data" => "opaque-redacted-block"}] =
+             response.continuation["reasoning"]
+
+    assert [%Part.Text{content: "done"}] = response.parts
+    assert_receive {:request, 2}
     refute_receive {:request, _}, 0
   end
 end

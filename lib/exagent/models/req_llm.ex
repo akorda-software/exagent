@@ -1,148 +1,143 @@
 defmodule ExAgent.Models.ReqLLM do
   @moduledoc """
-  Model adapter over ReqLLM's public one-interaction APIs.
+  Model adapter over ReqLLM's public one-interaction APIs (`generate_text/3`,
+  `stream_text/3` and `StreamResponse.process_stream/2`), used as published.
 
-  `:model` accepts a catalogue string or an explicit model spec. Supply `:api_key`
-  explicitly; `:base_url` selects an instance/gateway. Anthropic also accepts
-  explicit `:auth_token` (Bearer), which takes precedence over `:api_key` through
-  stock public OAuth options without enabling subscription behavior. Neither mode
-  reads credentials from the environment. Model capabilities for tools
-  and image input must be declared in the spec when absent from the catalogue.
+  ## Construction
 
-  `:http_options` currently accepts `:adapter` (trusted transport injection) and
-  `:receive_timeout`. `:provider_options` accepts Anthropic version/top-k,
-  stop sequences and Responses `:store` (use `false` for stateless continuation).
-  The explicit `:openrouter_chat_tools_v1` profile additionally permits bounded
-  `:openrouter_provider` routing and `:app_title`/`:app_referer` attribution.
-  Other options fail explicitly, never override auth, tools,
-  history, model or retries. Non-empty ReqLLM provider-option defaults from
-  application configuration or model `extra` metadata reject before IO and
-  continuation binding; supply supported options on this adapter instance.
-  Native JSON output requires the separate explicit
-  `output_profile: :chat_json_schema_v1` alongside `tool_profile: :chat_tools_v1`.
-  It sends a reference-free object schema via the public `response_format` option,
-  with `strict: false`, preserving optional fields and inert defaults. Set the
-  agent's `output_mode: :native` with an Ecto module; local schema validation and
-  the actual changeset are authoritative, with counted corrective retries.
-  Streaming is
-  limited to the explicit Chat tool profiles below and rejects HTTP `:adapter`
-  injection (stock streaming uses its own public transport path).
+  `new/1` takes `:model` (a catalogue string such as `"anthropic:claude-sonnet-5-5"`,
+  an `LLMDB.Model` or an explicit model spec) and validates every option offline,
+  raising `ArgumentError` that names the key. It resolves the catalogue locally,
+  without IO, and stores a concrete `:profile` and `:reasoning_mode`.
 
-  `:prompt_cache` (default `nil`; `false` also disables it) enables provider
-  prompt caching without
-  changing history, tools or continuation binding. On OpenRouter, `true` or
-  `[ttl: "5m" | "1h"]` adds `cache_control` breakpoints to the last system
-  message and the newest message (used by Anthropic and Gemini routes). OpenAI
-  caches automatically; `[key: key]` sends a stable `prompt_cache_key` to
-  improve cache hits. Other providers reject the option before IO. Cache reads
-  and writes appear in the usage details when the provider reports them.
+      ExAgent.Models.ReqLLM.new(model: "openai:gpt-5.5", api_key: key,
+        reasoning_mode: :enabled, reasoning_effort: "medium", total_timeout: 120_000)
 
-  Public ReqLLM Response metrics retain this adapter's conservative normalized
-  accounting contract. ReqLLM 1.26 adds usage-presence metadata, but its complete
-  provider/surface semantics are not qualified as observed host accounting. Metrics are
-  exposed as `Usage.accounting` quality `"normalized"`, including zero; unavailable
-  metrics remain nil. Public USD totals are estimates converted once to cents.
-  Strict metric limits reject this declared normalized contract before IO. Opt in
-  to `UsageLimits.accounting: :estimated` with a finite effective request limit
-  for retrospective thresholds; neither mode promises an invoice or monetary cap.
+  `ExAgent.new(model: "provider:id")` builds the same instance and, without
+  explicit credentials, reads the provider's key on each request through
+  `ReqLLM.Keys` (the `:api_key` option, then `config :req_llm`, then the
+  provider's environment variable such as `ANTHROPIC_API_KEY`). The key is never
+  stored in the struct, the continuation binding or a snapshot. An instance built
+  with `new/1` never reads the environment: pass `:api_key`, or Anthropic's
+  `:auth_token` (an OAuth bearer that takes precedence over `:api_key`). A
+  missing key fails with `:missing_credentials` before IO.
 
-  Tools and Ecto tool output require `tool_profile: :chat_tools_v1` (OpenAI) or
-  `:openrouter_chat_tools_v1` (OpenRouter), explicit
-  `extra: %{wire: %{protocol: "openai_chat"}}` model metadata, tools enabled and
-   reasoning disabled, or explicit `reasoning_mode: :none` with truthful reasoning
-   enabled, effort supported with `"none"` among its values, and
-   thinking.disable_supported=true. None mode sends public reasoning_effort:none,
-   requires nil temperature, and maps the sole ModelSettings.max_tokens authority
-   (1..4096, default4096) to max_completion_tokens for OpenAI, or canonical
-   max_tokens for OpenRouter, without duplicate budget keys.
-   It rejects exposed reasoning and does not qualify reasoning continuation.
-   This non-strict profile validates a mandatory
-  wire envelope and a reference-free logical schema subset locally. Defaults remain
-  inert and optional fields stay optional. Strict tools and additional provider
-  options reject. Callers/hooks use logical objects; continuation2 and call metadata
-   identify `exagent.arguments/1`. OpenAI none writes continuation3 with an explicit
-   reasoning_mode binding and rejects legacy/different-mode response history.
-   Persisted Chat tool profiles bind the effective ReqLLM base URL before and
-   after app-codec load, even before a first response exists.
-   OpenRouter writes continuation4 with bounded routing and disabled/none/enabled
-   mode; every mode binds routing statically and rejects changed or legacy routed
-   history.
+  ## Profiles
 
-   `reasoning_mode: :enabled` (OpenRouter profile only) keeps provider reasoning on
-   for models whose capabilities declare `reasoning.enabled: true`, including
-   endpoints where reasoning is mandatory. Returned thinking parts and stock
-   `reasoning_details` (text, signatures, encrypted data) are stored in the
-   response continuation and replayed unchanged on the next request of the same
-   route and mode. Optional `reasoning_effort` (`:minimal`, `:low`, `:medium`,
-   `:high`, `:xhigh`) is sent as-is and, when the model declares effort values,
-   must be one of them. Forced tool choices are never sent in this mode, because
-   reasoning endpoints such as Claude 5.x reject them: typed tool output and the
-   final step use `auto`, the loop retries an answer that skipped the output tool,
-   and calls on the final step are still not executed.
-   Pre-envelope call history rejects, without repair
-  or migration by guessing. Other profiles reject tool requests because
-  stock normalization can turn non-object arguments into `{}`. Select the
-  explicit compatible profile described in the model and migration guides.
-  Custom Model and Test remain independent. Anthropic thinking-enabled
-  requests and response continuation are unsupported. ReqLLM 1.26 preserves
-  opaque redacted provider blocks; this adapter rejects them because its
-  canonical continuation contract cannot round-trip them;
-  accepting the `:thinking` option for validation does not enable that route.
+  `profile: :auto` (the default) picks the profile from the provider and the
+  wire surface the catalogue declares, never from the model name. An explicit
+  profile must equal it, or be `:text_v1`.
 
-  Receive timeout precedence is request `ModelSettings.timeout`, instance
-  `http_options[:receive_timeout]`, then 60 seconds. A run deadline caps the
-  selected value at the remaining time. The receive timeout applies to inactivity.
-  Stock ReqLLM also uses a finite receive value as its pool-checkout default.
-  `:total_timeout` is an optional positive millisecond budget for this single
-  buffered ReqLLM operation. Nil inherits the public ReqLLM application default
-  (normally infinity). A host guardian applies the earlier of the run and
-  operation deadlines and owns one linked worker. ReqLLM's internal total timeout
-  is disabled to avoid orphaned nolink HTTP work on caller death. Success,
-  exception, timeout and caller death terminate the owned worker. Completed
-  effects and arbitrary external callback descendants are outside this cleanup.
-  Instructions come from the supplied canonical/projected message history;
-  `ModelRequestParameters.instructions` is not independently prepended.
-  Qualified function tools add one backend-only system message explaining their
-  mandatory arguments envelope. Caller messages and canonical history stay unchanged;
-  this guidance does not repair or admit invalid tool arguments.
+  | Profile | `:auto` when | Tools and stream | `output_mode: :native` | Reasoning |
+  |---|---|---|---|---|
+  | `:chat_tools_v1` | `:openai`, wire `openai_chat` | yes | yes | `:disabled` |
+  | `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
+  | `:openai_responses_v1` | `:openai`, wire `openai_responses` | yes | yes | both |
+  | `:anthropic_messages_v1` | `:anthropic` | yes | no | both |
+  | `:text_v1` | any other provider, or `:openai` without wire | buffered text only | no | `:disabled` |
 
-  Streaming is lazy, consumes `ReqLLM.StreamResponse.process_stream/2` once, and
-  shares buffered schema/history/response validation. Deltas are provisional;
-  only a validated complete terminal authorizes tools or final output. Each new
-  enumeration starts one new interaction. Halt, exception, deadline and owner
-  death close the public backend response and terminate owned work.
+  The wire is the one `ReqLLM.model/1` declares: stock itself declares
+  `openai_responses` for the OpenAI ids it routes to Responses (o-series,
+  `gpt-4o`, `gpt-4.1`, `gpt-5`), so the profile follows the endpoint stock will
+  call. `:gemini_v1` is reserved for 3.1; Google models resolve to `:text_v1` in
+  3.0.
+  Tools also need `tools.enabled` in the catalogue; OpenAI Chat additionally
+  rejects a catalogue `tools.strict`. Every tool is sent with `strict: false`.
 
-  The qualified stream profile admits at most 4096 public chunks, 65,536 bytes
-  per chunk and 1,048,576 bytes summed across chunks, measured **after decode**
-  using `:erlang.external_size/1` (serialized representation, not heap size).
-  The rejecting chunk has already been allocated upstream. The bridge holds one
-  unacknowledged delta; the upstream collector retains O(response) data, and
-  upstream queues/accumulators can run ahead. This is not end-to-end backpressure
-  or a hard RAM/predecode limit. Canonical input/history and caller-retained events
-  are separate; scope request/concurrency/deadline limits remain app-configured.
+  ## Reasoning
 
-  Streaming requests default to `max_tokens: 4096` when unset and reject explicit
-  values outside 1..4096 before IO. Streaming `total_timeout: nil` means 60,000ms,
-  unlike buffered's inherited default. Explicit values must be in 1..300,000ms
-  for this qualified profile. The earlier run or operation deadline bounds the
-  stream, including slow-consumer waiting.
-  Completion is timestamped before delivery, preserving timely queued results and
-  rejecting late completion even if the guardian timer was delayed. Cancellation
-  cannot undo effects from previously completed interactions. Errors without a
-  public usage snapshot remain unavailable; this profile does not certify a live
-  provider or all ReqLLM models.
+  `reasoning_mode` is `:disabled` or `:enabled`. When omitted it resolves to
+  `:disabled` if the model can turn reasoning off (`reasoning.enabled` is not
+  true, or the catalogue declares how to disable it) and to `:enabled` otherwise,
+  for example gpt-5.5 or Claude Opus 5.5. An explicit `:disabled` the model
+  cannot honour, or `:enabled` on a profile that cannot replay reasoning, raises.
+  `:disabled` sends the catalogue's off control (`reasoning_effort: none`,
+  Anthropic's off thinking type) and does not promise zero thinking: whatever
+  reasoning a provider still returns is preserved. `reasoning_effort` is a string
+  from the catalogue's `effort.values` (one of `minimal`, `low`, `medium`,
+  `high`, `xhigh`, `max`) and requires `:enabled`.
 
-  Native stream text is preserved when stock exposes text. Object content, if
-  exposed by stock, becomes JSON Text history without promising original
-  whitespace/key ordering. Any publicly exposed
-  refusal rejects. Stock Chat 1.26 can discard a wire refusal field alongside
-  valid JSON content, so that content can still produce a locally valid output;
-  refusal detection is not a wire-fidelity guarantee. A refusal without valid
-  output, malformed/non-object JSON and incomplete terminals never succeed.
-  Native output with qualified function tools is supported; tools retain their
-  envelope, authority and effect accounting. Provider strict enforcement and
-  `parallel_tool_calls: false` are not promised. Verify the exact endpoint/model
-  configuration before relying on its native output behavior.
+  - **Anthropic.** Signed `thinking` and `redacted_thinking` blocks are stored in
+    the response continuation and replayed byte for byte with the same
+    `tool_use.input`. With `:enabled`, a forced tool choice becomes `auto`
+    (stock would silently drop thinking), and the loop's output retries enforce
+    required output. A fixed thinking budget that does not fit `max_tokens`
+    rejects with `{:unsupported, :thinking_budget}` instead of stock's silent
+    enlargement.
+  - **OpenAI Responses.** Always `store: false` with
+    `include: ["reasoning.encrypted_content"]`; `previous_response_id` is never
+    sent. Encrypted reasoning items are replayed from the continuation. Native
+    output uses `text.format` with `strict: false`. `max_tokens` is sent as
+    `max_completion_tokens` and must be at least 16. Stock reads every status
+    but `incomplete` as a stop; here only `completed` can authorize tools or
+    output, `failed` is `:error` and any other status `:incomplete`. Responses
+    has no sampling controls in stock, so `temperature`, `top_p` and penalties
+    reject.
+  - **OpenRouter.** `:enabled` replays stock `reasoning_details` unchanged and
+    never forces a tool choice. Bounded `openrouter_provider` routing and
+    `app_title`/`app_referer` attribution are bound to the continuation.
+  - **OpenAI Chat.** `:disabled` on a reasoning model sends
+    `reasoning_effort: none` and `max_completion_tokens`; it requires a nil
+    temperature and `max_tokens` in 1..4096 (default 4096). Exposed reasoning
+    rejects.
+
+  ## Tools, envelope and history
+
+  Each tool is declared under a mandatory `{"arguments": {...}}` envelope with
+  `additionalProperties: false`, and one backend-only system message explains
+  it. Stock can turn non-object arguments into `{}`; the envelope makes that loss
+  fatal: a non-object, truncated or invalid envelope never executes a
+  tool. The logical schema and the tool name are validated by the core, which
+  returns a correctable `:validation_error`. The history keeps the logical
+  arguments the model sent; continuation and call metadata name the
+  `exagent.arguments/1` codec.
+
+  Each response stores a closed, versioned continuation (v5: profile, target,
+  mode, effort, routing, codec, metadata and provider reasoning). A response is
+  *native* when its continuation is valid and matches this instance; it is then
+  replayed with its reasoning. Otherwise it is *foreign*, including a response
+  without continuation (from `ExAgent.Models.Test` or a custom model), except a
+  text-only response without continuation, which loses nothing. With
+  `foreign_history: :reject` (the default) a foreign response fails with
+  `{:continuation_mismatch, :target | :routing | :mode}` before IO; with
+  `:portable` it is sent as text and tool calls without reasoning or signatures.
+  Continuations written by 2.x (v1-v4) are still read.
+
+  ## Time, streaming and limits
+
+  `total_timeout` bounds one operation, buffered or streamed: 120,000 ms by
+  default, 1..300,000. A host guardian applies the earlier of the run and
+  operation deadlines and owns one linked worker; ReqLLM's own total timeout is
+  disabled to avoid orphaned work. The receive timeout (inactivity) is
+  `ModelSettings.timeout`, then `http_options[:receive_timeout]`, then 60 s,
+  capped by the run deadline.
+
+  Streaming needs a tool profile and no `http_options[:adapter]`. It defaults to
+  `max_tokens: 4096` and rejects values outside 1..4096. Deltas, including
+  `{:thinking_delta, text}`, are provisional: only the validated terminal
+  authorizes tools or output. The stream admits at most 4096 public chunks,
+  65,536 bytes per chunk and 1,048,576 bytes in total, measured after decode with
+  `:erlang.external_size/1`; this is not a predecode RAM limit or end-to-end
+  backpressure. Halt, exception, deadline and owner death close the backend
+  response and terminate owned work.
+
+  ## Accounting
+
+  Usage is `Usage.accounting` quality `"normalized"`; metrics stock does not
+  report stay nil, and a report of zero input and zero output alongside output is
+  unknown, not zero. USD totals are estimates converted once to cents. Strict
+  metric limits reject this contract before IO.
+
+  ## Other options
+
+  `:base_url` selects an instance or gateway. `:http_options` accepts `:adapter`
+  (trusted transport injection, buffered only) and `:receive_timeout`.
+  `:provider_options` accepts Anthropic `:anthropic_version`/`:stop_sequences`,
+  OpenRouter routing and attribution, and Responses `:store` only for
+  `:text_v1`; anything else rejects. Non-empty provider-option defaults from
+  application configuration or model `extra` reject before IO.
+  `:prompt_cache` (OpenRouter `true` or `[ttl: "5m" | "1h"]`, OpenAI
+  `[key: key]`) is a cost optimization outside the binding.
   """
   @behaviour ExAgent.Model
   alias Elixir.ReqLLM, as: Backend
@@ -150,11 +145,36 @@ defmodule ExAgent.Models.ReqLLM do
   alias Message.{Part, Continuation}
   alias Backend.Message, as: BackendMessage
   alias Backend.Message.ContentPart, as: Content
+  alias Backend.Message.ReasoningDetails
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
   alias ExAgent.Models.ReqLLMPromptCache, as: PromptCache
 
   @label "Models.ReqLLM"
-  @reasoning_efforts [:minimal, :low, :medium, :high, :xhigh]
+  @profiles [
+    :chat_tools_v1,
+    :openrouter_chat_tools_v1,
+    :openai_responses_v1,
+    :anthropic_messages_v1,
+    :gemini_v1,
+    :text_v1
+  ]
+  @tool_profiles [
+    :chat_tools_v1,
+    :openrouter_chat_tools_v1,
+    :openai_responses_v1,
+    :anthropic_messages_v1
+  ]
+  @chat_profiles [:chat_tools_v1, :openrouter_chat_tools_v1]
+  @efforts %{
+    "minimal" => :minimal,
+    "low" => :low,
+    "medium" => :medium,
+    "high" => :high,
+    "xhigh" => :xhigh,
+    "max" => :max
+  }
+  @max_total_timeout 300_000
+  @options ~w(model profile api_key auth_token base_url reasoning_mode reasoning_effort total_timeout foreign_history prompt_cache provider_options http_options)a
   @envelope_instruction "All function calls must use one outer JSON object with an \"arguments\" object containing the declared parameters. For a function with no parameters, use {\"arguments\": {}}. Do not send declared parameters at the top level."
 
   @derive {Inspect, except: [:api_key, :auth_token, :http_options]}
@@ -163,69 +183,93 @@ defmodule ExAgent.Models.ReqLLM do
     :api_key,
     :auth_token,
     :base_url,
-    :total_timeout,
-    :tool_profile,
-    :output_profile,
     :reasoning_mode,
     :reasoning_effort,
     :prompt_cache,
+    profile: :auto,
+    total_timeout: 120_000,
     foreign_history: :reject,
     provider_options: [],
-    http_options: []
+    http_options: [],
+    credentials: :instance
   ]
+
+  @type profile ::
+          :chat_tools_v1
+          | :openrouter_chat_tools_v1
+          | :openai_responses_v1
+          | :anthropic_messages_v1
+          | :gemini_v1
+          | :text_v1
 
   @type t :: %__MODULE__{
           model: String.t() | map() | tuple(),
           api_key: String.t() | nil,
           auth_token: String.t() | nil,
           base_url: String.t() | nil,
-          total_timeout: pos_integer() | nil,
-          tool_profile: :chat_tools_v1 | :openrouter_chat_tools_v1 | nil,
-          output_profile: :chat_json_schema_v1 | nil,
-          reasoning_mode: :none | :enabled | nil,
-          reasoning_effort: :minimal | :low | :medium | :high | :xhigh | nil,
+          profile: :auto | profile(),
+          reasoning_mode: :disabled | :enabled | nil,
+          reasoning_effort: String.t() | nil,
+          total_timeout: 1..300_000,
           prompt_cache: boolean() | keyword() | nil,
           foreign_history: :reject | :portable,
           provider_options: keyword(),
-          http_options: keyword()
+          http_options: keyword(),
+          credentials: :instance | :environment
         }
+
   @doc """
-  Build an adapter instance from a keyword list of its fields; `:model` is
-  required. Unknown, duplicate or missing options and values of the wrong type
-  or outside their enumeration raise `ArgumentError`, offline and without
-  reading credentials. Provider qualification (profiles, reasoning, tools and
-  credentials) is still checked before each request.
+  Build an adapter instance; `:model` is required.
+
+  Options: `:model`, `:profile` (`:auto` or a profile atom), `:api_key`,
+  `:auth_token`, `:base_url`, `:reasoning_mode` (`:disabled` or `:enabled`),
+  `:reasoning_effort` (a string), `:total_timeout` (1..300,000 ms, default
+  120,000), `:foreign_history` (`:reject` or `:portable`), `:prompt_cache`,
+  `:provider_options` and `:http_options`. Unknown, duplicate or missing options,
+  values of the wrong type, a model the catalogue cannot resolve, a profile that
+  contradicts the catalogue and an unsupported reasoning mode or effort raise
+  `ArgumentError`, offline and without reading credentials. The result stores
+  the resolved profile and reasoning mode.
   """
   @spec new(keyword()) :: t()
   def new(opts) do
-    model = ExAgent.Options.struct!(__MODULE__, opts, @label, [:model])
+    opts = ExAgent.Options.validate!(opts, @label, @options, [:model])
+    build!(struct(__MODULE__, opts))
+  end
+
+  @doc false
+  # The one-line form of `ExAgent.new/1` reads the provider key per request.
+  def environment_credentials(%__MODULE__{api_key: nil, auth_token: nil} = model),
+    do: %{model | credentials: :environment}
+
+  def environment_credentials(%__MODULE__{} = model), do: model
+
+  defp build!(model) do
     spec? = is_binary(model.model) or is_map(model.model) or is_tuple(model.model)
     check!(spec?, :model, "a catalogue string or a model spec")
     check!(nil_or_binary?(model.api_key), :api_key, "nil or a string")
     check!(nil_or_binary?(model.auth_token), :auth_token, "nil or a string")
     check!(valid_endpoint?(model.base_url), :base_url, "nil or an http(s) URL without userinfo")
 
-    timeout? =
-      is_nil(model.total_timeout) or (is_integer(model.total_timeout) and model.total_timeout > 0)
-
-    check!(timeout?, :total_timeout, "nil or a positive integer")
-    profiles = [nil, :chat_tools_v1, :openrouter_chat_tools_v1]
-    check!(model.tool_profile in profiles, :tool_profile, enumeration(profiles))
-
     check!(
-      model.output_profile in [nil, :chat_json_schema_v1],
-      :output_profile,
-      "nil or :chat_json_schema_v1"
+      is_integer(model.total_timeout) and model.total_timeout in 1..@max_total_timeout,
+      :total_timeout,
+      "an integer in 1..300000 (milliseconds)"
     )
 
+    check!(model.profile in [:auto | @profiles], :profile, enumeration([:auto | @profiles]))
+
     check!(
-      model.reasoning_mode in [nil, :none, :enabled],
+      model.reasoning_mode in [nil, :disabled, :enabled],
       :reasoning_mode,
-      "nil, :none or :enabled"
+      ":disabled or :enabled"
     )
 
-    efforts = [nil | @reasoning_efforts]
-    check!(model.reasoning_effort in efforts, :reasoning_effort, enumeration(efforts))
+    check!(
+      is_nil(model.reasoning_effort) or is_binary(model.reasoning_effort),
+      :reasoning_effort,
+      "nil or a string"
+    )
 
     cache? =
       is_boolean(model.prompt_cache) or is_nil(model.prompt_cache) or
@@ -241,12 +285,210 @@ defmodule ExAgent.Models.ReqLLM do
 
     check!(Keyword.keyword?(model.provider_options), :provider_options, "a keyword list")
     check!(Keyword.keyword?(model.http_options), :http_options, "a keyword list")
+    check!(model.credentials in [:instance, :environment], :credentials, ":instance")
+
+    resolved =
+      case Backend.model(model.model) do
+        {:ok, resolved} -> resolved
+        _ -> ExAgent.Options.invalid!(@label, :model, "a model the ReqLLM catalogue resolves")
+      end
+
+    profile = resolve_profile!(model.profile, resolved)
+    mode = resolve_mode!(model.reasoning_mode, profile, resolved)
+    model = %{model | profile: profile, reasoning_mode: mode}
+    validate_effort!(model, resolved)
     model
   end
 
+  defp resolve_profile!(:auto, resolved), do: catalogue_profile(resolved)
+  defp resolve_profile!(:text_v1, _resolved), do: :text_v1
+
+  defp resolve_profile!(:gemini_v1, resolved),
+    do:
+      raise(
+        ArgumentError,
+        "#{label(resolved)}: profile :gemini_v1 is reserved for a later release; " <>
+          "use profile: :auto (#{inspect(catalogue_profile(resolved))})"
+      )
+
+  defp resolve_profile!(profile, resolved) do
+    case catalogue_profile(resolved) do
+      ^profile ->
+        profile
+
+      declared ->
+        raise ArgumentError,
+              "#{label(resolved)} declares profile #{inspect(declared)}, not #{inspect(profile)}; " <>
+                "use profile: :auto or :text_v1"
+    end
+  end
+
+  # Provider and declared wire surface only: model names never select a profile.
+  defp catalogue_profile(resolved) do
+    case {resolved.provider, wire(resolved)} do
+      {:openai, "openai_chat"} -> :chat_tools_v1
+      {:openai, "openai_responses"} -> :openai_responses_v1
+      {:openrouter, wire} when wire in [nil, "openai_chat"] -> :openrouter_chat_tools_v1
+      {:anthropic, wire} when wire in [nil, "anthropic_messages"] -> :anthropic_messages_v1
+      _ -> :text_v1
+    end
+  end
+
+  defp wire(resolved) do
+    extra = if is_map(resolved.extra), do: resolved.extra, else: %{}
+    wire = Map.get(extra, :wire, Map.get(extra, "wire"))
+    protocol = if is_map(wire), do: Map.get(wire, :protocol, Map.get(wire, "protocol"))
+
+    cond do
+      is_binary(protocol) ->
+        protocol
+
+      is_atom(protocol) and not is_nil(protocol) and not is_boolean(protocol) ->
+        Atom.to_string(protocol)
+
+      true ->
+        nil
+    end
+  end
+
+  defp resolve_mode!(requested, profile, resolved) do
+    disable? = can_disable?(profile, resolved)
+    enable? = can_enable?(profile, resolved)
+
+    case requested do
+      nil when disable? ->
+        :disabled
+
+      nil when enable? ->
+        :enabled
+
+      nil ->
+        raise ArgumentError,
+              "#{label(resolved)} (profile #{inspect(profile)}) cannot turn reasoning off and " <>
+                "cannot replay it; use a model or profile that supports one of them"
+
+      :disabled when disable? ->
+        :disabled
+
+      :disabled ->
+        raise ArgumentError,
+              "#{label(resolved)} (profile #{inspect(profile)}) cannot turn reasoning off; " <>
+                "use reasoning_mode: :enabled"
+
+      :enabled when enable? ->
+        :enabled
+
+      :enabled ->
+        raise ArgumentError,
+              "#{label(resolved)} (profile #{inspect(profile)}) does not support " <>
+                "reasoning_mode :enabled; use :disabled"
+    end
+  end
+
+  defp reasoning?(resolved), do: caps(resolved, [:reasoning, :enabled]) == true
+
+  defp can_disable?(profile, resolved) do
+    cond do
+      not reasoning?(resolved) ->
+        true
+
+      profile == :text_v1 ->
+        false
+
+      profile in @chat_profiles ->
+        none_capable?(resolved)
+
+      profile == :openai_responses_v1 ->
+        none_capable?(resolved)
+
+      profile == :anthropic_messages_v1 ->
+        caps(resolved, [:reasoning, :thinking, :disable_supported]) == true
+
+      true ->
+        false
+    end
+  end
+
+  # `:text_v1` sends no reasoning control: its mode is the catalogue default.
+  defp can_enable?(profile, resolved),
+    do:
+      reasoning?(resolved) and
+        profile in [
+          :text_v1,
+          :openrouter_chat_tools_v1,
+          :openai_responses_v1,
+          :anthropic_messages_v1
+        ]
+
+  defp none_capable?(resolved) do
+    caps(resolved, [:reasoning, :effort, :supported]) == true and
+      "none" in effort_values(resolved) and
+      caps(resolved, [:reasoning, :thinking, :disable_supported]) == true
+  end
+
+  defp effort_values(resolved),
+    do: Enum.map(caps(resolved, [:reasoning, :effort, :values]) || [], &to_string/1)
+
+  defp validate_effort!(%{reasoning_effort: nil}, _resolved), do: :ok
+
+  defp validate_effort!(%{reasoning_effort: effort} = model, resolved) do
+    values = caps(resolved, [:reasoning, :effort, :values])
+
+    cond do
+      model.reasoning_mode != :enabled ->
+        raise ArgumentError,
+              "#{label(resolved)}: reasoning_effort requires reasoning_mode: :enabled"
+
+      model.profile == :text_v1 ->
+        raise ArgumentError,
+              "#{label(resolved)} (profile :text_v1) sends no reasoning control; " <>
+                "omit reasoning_effort or use a reasoning profile"
+
+      not Map.has_key?(@efforts, effort) or
+          (is_list(values) and effort not in effort_values(resolved)) ->
+        allowed = if is_list(values), do: effort_values(resolved), else: Map.keys(@efforts)
+
+        raise ArgumentError,
+              "#{label(resolved)}: invalid reasoning_effort #{inspect(effort)}; " <>
+                "expected one of #{inspect(Enum.filter(allowed, &Map.has_key?(@efforts, &1)))}"
+
+      true ->
+        :ok
+    end
+  end
+
+  defp label(resolved), do: inspect("#{resolved.provider}:#{resolved.id}")
   defp check!(valid?, key, expected), do: ExAgent.Options.check!(valid?, @label, key, expected)
   defp nil_or_binary?(value), do: is_nil(value) or is_binary(value)
   defp enumeration(values), do: Enum.map_join(values, ", ", &inspect/1)
+  defp caps(resolved, path), do: get_in(resolved.capabilities || %{}, path)
+
+  # A struct literal or a struct update can bypass `new/1`; settle it the same way.
+  defp settle!(%__MODULE__{profile: profile, reasoning_mode: mode} = model)
+       when profile in @profiles and mode in [:disabled, :enabled],
+       do: model
+
+  defp settle!(%__MODULE__{} = model), do: build!(model)
+
+  @doc false
+  # Static agent checks for `ExAgent.new/1`: what this profile can never do.
+  def check_definition!(%__MODULE__{} = model, tools?, output_mode) do
+    model = settle!(model)
+    {:ok, resolved} = Backend.model(model.model)
+    name = "#{label(resolved)} (profile #{inspect(model.profile)})"
+
+    if tools? and not tools_supported?(model, resolved),
+      do:
+        raise(
+          ArgumentError,
+          "#{name} does not support tools; use a model whose catalogue declares tools and a tool profile"
+        )
+
+    if output_mode == :native and not native_supported?(model, resolved),
+      do: raise(ArgumentError, "#{name} does not support output_mode :native; use :tool")
+
+    :ok
+  end
 
   @impl true
   def model_name(model) do
@@ -266,25 +508,21 @@ defmodule ExAgent.Models.ReqLLM do
 
   @impl true
   def profile(model) do
-    thinking =
-      case Backend.model(model.model) do
-        {:ok, resolved} ->
-          model.reasoning_mode == :enabled or
-            (model.reasoning_mode != :none and resolved.provider == :openai and
-               get_in(resolved.capabilities || %{}, [:reasoning, :enabled]) == true and
-               get_in(resolved.capabilities || %{}, [:reasoning, :thinking, :supported]) != false)
-
-        _ ->
-          false
+    {tools, native} =
+      with {:ok, resolved} <- Backend.model(model.model),
+           model = settle!(model) do
+        {tools_supported?(model, resolved), native_supported?(model, resolved)}
+      else
+        _ -> {false, false}
       end
 
     %ModelProfile{
-      supports_tools: tools_supported?(model),
-      supports_json_schema_output: native_supported?(model),
-      supports_json_object_output: false,
-      supports_thinking: thinking,
+      supports_tools: tools,
+      supports_json_schema_output: native,
       accounting_quality: :normalized
     }
+  rescue
+    _ -> %ModelProfile{accounting_quality: :normalized}
   end
 
   @impl true
@@ -295,10 +533,15 @@ defmodule ExAgent.Models.ReqLLM do
   def validate_resume(model, messages, settings, params),
     do: interaction(model, messages, settings, params, :preflight)
 
+  # --- continuation binding --------------------------------------------------
+
   @impl true
   def continuation_binding(model) do
     with {:ok, resolved} <- Backend.model(model.model) do
+      model = settle!(model)
       validate_provider_defaults!(resolved)
+      validate_profile!(model, resolved)
+      validate_reasoning_mode!(model, resolved)
       model_binding(model, resolved)
     else
       _ -> {:error, :invalid_model_binding}
@@ -310,143 +553,124 @@ defmodule ExAgent.Models.ReqLLM do
     _, _ -> {:error, :invalid_model_binding}
   end
 
-  defp model_binding(%{tool_profile: :openrouter_chat_tools_v1} = model, resolved) do
-    with true <- tools_supported?(model),
-         true <- is_nil(model.output_profile) do
-      endpoint = effective_endpoint(model, resolved)
-      validate_config!(model, endpoint)
+  # Text has no tool effects to pause on and keeps the 2.x nil binding.
+  defp model_binding(%{profile: :text_v1}, _resolved), do: {:ok, nil}
 
-      {:ok,
-       %{
-         "version" => 1,
-         "adapter" => "req_llm",
-         "provider" => "openrouter",
-         "model" => resolved.id,
-         "endpoint" => endpoint,
-         "tool_profile" => "openrouter_chat_tools_v1",
-         "reasoning_mode" => mode_name(model),
-         "capabilities" => %{
-           "tools" =>
-             Continuation.metadata!(Map.take(resolved.capabilities.tools, [:enabled, :strict])),
-           "reasoning" =>
-             case model.reasoning_mode do
-               :none ->
-                 %{
-                   "enabled" => true,
-                   "disable_supported" => true,
-                   "effort_supported" => true,
-                   "effort_values" =>
-                     resolved.capabilities.reasoning.effort.values |> Enum.uniq() |> Enum.sort()
-                 }
+  defp model_binding(model, resolved) do
+    endpoint = effective_endpoint(model, resolved)
+    validate_options!(model, endpoint)
 
-               :enabled ->
-                 %{"enabled" => true}
-
-               nil ->
-                 %{"enabled" => false}
-             end,
-           "protocol" => "openai_chat"
-         },
-         "routing" => routing_data(model)
-       }}
-    else
-      _ -> {:error, :unsupported_tool_profile}
-    end
+    {:ok,
+     %{
+       "version" => 2,
+       "adapter" => "req_llm",
+       "provider" => to_string(resolved.provider),
+       "model" => resolved.id,
+       "endpoint" => endpoint,
+       "profile" => to_string(model.profile),
+       "reasoning_mode" => to_string(model.reasoning_mode),
+       "reasoning_effort" => model.reasoning_effort,
+       "capabilities" => binding_capabilities(model, resolved),
+       "routing" => routing_identity(model)
+     }}
   end
 
-  defp model_binding(%{tool_profile: :chat_tools_v1, reasoning_mode: nil} = model, resolved) do
-    with true <- chat_tools_model?(resolved, nil, :chat_tools_v1),
-         endpoint = effective_endpoint(model, resolved),
-         true <- valid_endpoint?(endpoint) do
-      {:ok,
-       %{
-         "version" => 1,
-         "adapter" => "req_llm",
-         "provider" => to_string(resolved.provider),
-         "model" => resolved.id,
-         "endpoint" => endpoint,
-         "tool_profile" => "chat_tools_v1",
-         "output_profile" => model.output_profile && to_string(model.output_profile),
-         "reasoning_mode" => nil
-       }}
-    else
-      _ -> {:error, :invalid_model_binding}
-    end
+  # Catalogue facts the Chat profiles' wire behavior depends on, as 2.x bound them.
+  defp binding_capabilities(%{profile: :chat_tools_v1}, resolved) do
+    if reasoning?(resolved), do: chat_capabilities(resolved, none_reasoning(resolved))
   end
 
-  defp model_binding(%{reasoning_mode: nil}, _resolved), do: {:ok, nil}
+  defp binding_capabilities(%{profile: :openrouter_chat_tools_v1} = model, resolved) do
+    reasoning =
+      cond do
+        model.reasoning_mode == :enabled -> %{"enabled" => true}
+        reasoning?(resolved) -> none_reasoning(resolved)
+        true -> %{"enabled" => false}
+      end
 
-  defp model_binding(%{reasoning_mode: :none} = model, resolved) do
-    with true <- none_supported?(model, resolved),
-         endpoint = effective_endpoint(model, resolved),
-         true <- valid_endpoint?(endpoint),
-         true <- model.output_profile in [nil, :chat_json_schema_v1] do
-      binding = %{
-        "version" => 1,
-        "adapter" => "req_llm",
-        "provider" => to_string(resolved.provider),
-        "model" => resolved.id,
-        "endpoint" => endpoint,
-        "tool_profile" => to_string(model.tool_profile),
-        "output_profile" => if(model.output_profile, do: to_string(model.output_profile)),
-        "reasoning_mode" => "none",
-        "capabilities" => %{
-          "tools" => Map.take(resolved.capabilities.tools, [:enabled, :strict]),
-          "reasoning" => %{
-            "enabled" => true,
-            "disable_supported" => true,
-            "effort_supported" => true,
-            "effort_values" =>
-              resolved.capabilities.reasoning.effort.values |> Enum.uniq() |> Enum.sort()
-          },
-          "protocol" => "openai_chat"
-        }
-      }
-
-      {:ok, binding}
-    else
-      _ -> {:error, :unsupported_reasoning_mode}
-    end
+    chat_capabilities(resolved, reasoning)
   end
 
-  defp model_binding(_, _), do: {:error, :unsupported_reasoning_mode}
+  defp binding_capabilities(_model, _resolved), do: nil
+
+  defp chat_capabilities(resolved, reasoning) do
+    %{
+      "tools" =>
+        Continuation.metadata!(Map.take(resolved.capabilities.tools, [:enabled, :strict])),
+      "reasoning" => reasoning,
+      "protocol" => "openai_chat"
+    }
+  end
+
+  defp none_reasoning(resolved) do
+    %{
+      "enabled" => true,
+      "disable_supported" => true,
+      "effort_supported" => true,
+      "effort_values" => resolved |> effort_values() |> Enum.uniq() |> Enum.sort()
+    }
+  end
+
+  @doc false
+  # Binding v1 (2.x) in the v2 vocabulary: `tool_profile` becomes `profile`, nil
+  # and "none" become "disabled" and `output_profile` disappears, because native
+  # output is a property of the profile. 2.x never bound the effort.
+  def canonical_binding(%{"version" => 1, "adapter" => "req_llm"} = stored, current) do
+    mode = if stored["reasoning_mode"] == "enabled", do: "enabled", else: "disabled"
+
+    effort =
+      case current do
+        %{"adapter" => "req_llm", "reasoning_effort" => effort} when mode == "enabled" -> effort
+        _ -> nil
+      end
+
+    %{
+      "version" => 2,
+      "adapter" => "req_llm",
+      "provider" => stored["provider"],
+      "model" => stored["model"],
+      "endpoint" => stored["endpoint"],
+      "profile" => stored["tool_profile"],
+      "reasoning_mode" => mode,
+      "reasoning_effort" => effort,
+      "capabilities" => stored["capabilities"],
+      "routing" => stored["routing"]
+    }
+  end
+
+  def canonical_binding(stored, _current), do: stored
 
   defp effective_endpoint(model, resolved) do
     {:ok, provider} = Backend.provider(resolved.provider)
     Backend.Provider.Options.effective_base_url(provider, resolved, base_url: model.base_url)
   end
 
-  defp request_endpoint(%{tool_profile: profile} = model, resolved, _)
-       when profile in [:chat_tools_v1, :openrouter_chat_tools_v1],
-       do: effective_endpoint(model, resolved)
-
-  defp request_endpoint(_, _, endpoint), do: endpoint
+  # --- interaction -----------------------------------------------------------
 
   defp interaction(model, messages, settings, params, mode) do
     with {:ok, resolved} <- Backend.model(model.model) do
+      model = settle!(model)
       validate_provider_defaults!(resolved)
-      # Preserve endpoint metadata for existing response history.
-      endpoint = model.base_url || resolved.base_url
-      request_endpoint = request_endpoint(model, resolved, endpoint)
-      validate_config!(model, request_endpoint)
+      validate_profile!(model, resolved)
+      {endpoint, request_endpoint} = endpoints(model, resolved)
+      credential = credential!(model, resolved)
+      validate_options!(model, request_endpoint)
       validate_auth!(model, resolved)
       validate_reasoning_mode!(model, resolved)
-      validate_tool_profile!(model, resolved)
-      validate_output_profile!(model)
-      validate_continuation_support!(model, resolved, messages)
+      validate_text_anthropic!(model, resolved, messages)
       cache = PromptCache.resolve!(model.prompt_cache, resolved.provider)
       settings = settings || %ModelSettings{}
       settings = stream_settings!(model, settings, mode)
-      settings = reasoning_settings!(model, settings)
+      settings = reasoning_settings!(model, resolved, settings)
 
       definitions =
-        if tools_supported?(model),
+        if tools_supported?(model, resolved),
           do: Envelope.prepare!(params.function_tools ++ params.output_tools),
           else: %{}
 
       opts =
         model
-        |> options!(settings, params, request_endpoint, definitions)
+        |> options!(resolved, settings, params, request_endpoint, definitions, credential)
         |> PromptCache.put_key(cache)
 
       context =
@@ -464,24 +688,17 @@ defmodule ExAgent.Models.ReqLLM do
 
         case invoke(model, resolved, context, opts, params.deadline, mode) do
           {:ok, response} ->
+            response = %{response | finish_reason: finish_reason(model, response)}
+
             if response.finish_reason in [:stop, :tool_calls] do
-              {:ok,
-               response!(response, resolved, endpoint, model, definitions, params.output_mode),
-               model}
+              {:ok, response!(response, resolved, endpoint, model, params.output_mode), model}
             else
               {:error,
                %RequestError{
                  provider: resolved.provider,
                  reason: {:incomplete_response, response.finish_reason},
                  partial_response:
-                   partial_response(
-                     response,
-                     resolved,
-                     endpoint,
-                     model,
-                     definitions,
-                     params.output_mode
-                   )
+                   partial_response(response, resolved, endpoint, model, params.output_mode)
                }}
             end
 
@@ -499,11 +716,42 @@ defmodule ExAgent.Models.ReqLLM do
     error ->
       {:error, safe_error(error, :req_llm)}
   catch
+    {:req_llm_adapter, %RequestError{} = error} -> {:error, error}
     {:req_llm_adapter, reason} -> {:error, %RequestError{provider: :req_llm, reason: reason}}
   end
 
-  defp partial_response(response, resolved, endpoint, model, definitions, output_mode) do
-    response!(response, resolved, endpoint, model, definitions, output_mode)
+  # The Chat and text profiles keep the 2.x history endpoint (`base_url` or the
+  # catalogue's); the 3.0 profiles bind the effective endpoint they call.
+  defp endpoints(%{profile: profile} = model, resolved)
+       when profile in [:openai_responses_v1, :anthropic_messages_v1] do
+    endpoint = effective_endpoint(model, resolved)
+    {endpoint, endpoint}
+  end
+
+  defp endpoints(%{profile: profile} = model, resolved) when profile in @chat_profiles,
+    do: {model.base_url || resolved.base_url, effective_endpoint(model, resolved)}
+
+  defp endpoints(model, resolved) do
+    endpoint = model.base_url || resolved.base_url
+    {endpoint, endpoint}
+  end
+
+  # Stock reads every Responses status except "incomplete" as a stop, including
+  # "failed", "cancelled", "in_progress" and a missing one. Only a completed
+  # response may authorize tools or output (R1.2).
+  defp finish_reason(%{profile: :openai_responses_v1}, response) do
+    case Map.get(response.provider_meta || %{}, "status") do
+      "completed" -> response.finish_reason
+      "failed" -> :error
+      _ when response.finish_reason in [:stop, :tool_calls] -> :incomplete
+      _ -> response.finish_reason
+    end
+  end
+
+  defp finish_reason(_model, response), do: response.finish_reason
+
+  defp partial_response(response, resolved, endpoint, model, output_mode) do
+    response!(response, resolved, endpoint, model, output_mode)
   rescue
     _ -> nil
   catch
@@ -511,40 +759,51 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   @impl true
-  def request_stream(%{tool_profile: nil}, _, _, _), do: {:error, {:unsupported, :streaming}}
-
   def request_stream(model, messages, settings, params) do
-    timeout = model.total_timeout || 60_000
+    with {:ok, resolved} <- Backend.model(model.model),
+         %{profile: profile, total_timeout: timeout} when profile in @tool_profiles <-
+           settle!(model) do
+      if is_integer(timeout) and timeout in 1..@max_total_timeout do
+        _ = resolved
 
-    if is_integer(timeout) and timeout > 0 and timeout <= 300_000 do
-      ExAgent.Models.ReqLLMStream.new(
-        fn register, emit ->
-          # Tool-argument previews are opt-in; other consumers never see them.
-          emit =
-            if params.tool_call_deltas,
-              do: emit,
-              else: fn
-                {:tool_call_delta, _} -> :ok
-                event -> emit.(event)
-              end
+        ExAgent.Models.ReqLLMStream.new(
+          fn register, emit ->
+            # Tool-argument previews are opt-in; other consumers never see them.
+            emit =
+              if params.tool_call_deltas,
+                do: emit,
+                else: fn
+                  {:tool_call_delta, _} -> :ok
+                  event -> emit.(event)
+                end
 
-          case interaction(model, messages, settings, params, {:stream, register, emit}) do
-            {:ok, response, final_model} -> {:response, response, final_model}
-            {:error, _} = error -> error
-          end
-        end,
-        timeout,
-        params.deadline
-      )
+            case interaction(model, messages, settings, params, {:stream, register, emit}) do
+              {:ok, response, final_model} -> {:response, response, final_model}
+              {:error, _} = error -> error
+            end
+          end,
+          timeout,
+          params.deadline
+        )
+      else
+        {:error, %RequestError{provider: :req_llm, reason: {:invalid_option, :total_timeout}}}
+      end
     else
-      {:error, %RequestError{provider: :req_llm, reason: {:invalid_option, :total_timeout}}}
+      {:error, _} ->
+        {:error, %RequestError{provider: :req_llm, reason: :invalid_model}}
+
+      _ ->
+        {:error, %RequestError{provider: :req_llm, reason: {:unsupported, :streaming}}}
     end
+  rescue
+    _ in ArgumentError ->
+      {:error, %RequestError{provider: :req_llm, reason: :invalid_message_or_options}}
   end
 
   defp stream_settings!(_, settings, mode) when mode in [:buffered, :preflight], do: settings
 
   defp stream_settings!(model, settings, {:stream, _, _}) do
-    unless tools_supported?(model), do: fail!({:unsupported, :streaming})
+    unless model.profile in @tool_profiles, do: fail!({:unsupported, :streaming})
 
     if Keyword.has_key?(model.http_options, :adapter),
       do: fail!({:unsupported_options, :stream_http_adapter})
@@ -580,120 +839,126 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp fail!(reason), do: throw({:req_llm_adapter, reason})
 
-  defp tools_supported?(%{tool_profile: profile} = model)
-       when profile in [:chat_tools_v1, :openrouter_chat_tools_v1] do
-    case Backend.model(model.model) do
-      {:ok, resolved} -> chat_tools_model?(resolved, model.reasoning_mode, profile)
-      _ -> false
-    end
+  # --- capabilities ----------------------------------------------------------
+
+  defp tools_supported?(%{profile: profile}, resolved) when profile in @tool_profiles do
+    caps(resolved, [:tools, :enabled]) == true and
+      (profile != :chat_tools_v1 or caps(resolved, [:tools, :strict]) != true)
   end
 
-  defp tools_supported?(_), do: false
+  defp tools_supported?(_, _), do: false
 
-  defp native_supported?(
-         %{tool_profile: :chat_tools_v1, output_profile: :chat_json_schema_v1} = model
-       ),
-       do: tools_supported?(model)
+  defp native_supported?(%{profile: profile} = model, resolved)
+       when profile in [:chat_tools_v1, :openai_responses_v1],
+       do: tools_supported?(model, resolved)
 
-  defp native_supported?(_), do: false
+  defp native_supported?(_, _), do: false
 
-  defp validate_output_profile!(%{output_profile: nil}), do: :ok
-
-  defp validate_output_profile!(model) do
-    unless native_supported?(model), do: fail!({:unsupported, :output_profile})
+  defp validate_profile!(model, resolved) do
+    unless model.profile == :text_v1 or model.profile == catalogue_profile(resolved),
+      do: fail!({:unsupported, :profile})
   end
 
-  defp chat_tools_model?(resolved, mode, profile) do
-    ((profile == :chat_tools_v1 and resolved.provider == :openai) or
-       (profile == :openrouter_chat_tools_v1 and resolved.provider == :openrouter)) and
-      (mode != :enabled or profile == :openrouter_chat_tools_v1) and
-      reasoning_admitted?(resolved, mode) and
-      get_in(resolved.capabilities || %{}, [:tools, :enabled]) == true and
-      get_in(resolved.capabilities || %{}, [:tools, :strict]) != true and
-      get_in(Continuation.metadata!(resolved.extra || %{}), ["wire", "protocol"]) == "openai_chat"
-  end
+  defp validate_reasoning_mode!(model, resolved) do
+    valid? =
+      case model.reasoning_mode do
+        :disabled -> can_disable?(model.profile, resolved)
+        :enabled -> can_enable?(model.profile, resolved)
+      end
 
-  defp validate_tool_profile!(%{tool_profile: nil}, _), do: :ok
+    unless valid?, do: fail!({:unsupported, :reasoning_mode})
 
-  defp validate_tool_profile!(%{tool_profile: profile} = model, resolved)
-       when profile in [:chat_tools_v1, :openrouter_chat_tools_v1] do
-    unless chat_tools_model?(resolved, model.reasoning_mode, profile),
-      do: fail!({:unsupported, :tool_profile})
-  end
+    effort = model.reasoning_effort
 
-  defp validate_tool_profile!(_, _), do: fail!({:unsupported, :tool_profile})
-
-  defp reasoning_admitted?(resolved, nil),
-    do: get_in(resolved.capabilities || %{}, [:reasoning, :enabled]) == false
-
-  defp reasoning_admitted?(resolved, :none) do
-    caps = resolved.capabilities || %{}
-
-    get_in(caps, [:reasoning, :enabled]) == true and
-      get_in(caps, [:reasoning, :effort, :supported]) == true and
-      "none" in (get_in(caps, [:reasoning, :effort, :values]) || []) and
-      get_in(caps, [:reasoning, :thinking, :disable_supported]) == true
-  end
-
-  # Reasoning stays on and its returned blocks are replayed unchanged. Only the
-  # routed OpenRouter profile qualifies this: stock ReqLLM round-trips its
-  # `reasoning_details`, while OpenAI Chat does not return reasoning to replay.
-  defp reasoning_admitted?(resolved, :enabled),
-    do: get_in(resolved.capabilities || %{}, [:reasoning, :enabled]) == true
-
-  defp reasoning_admitted?(_, _), do: false
-
-  defp none_supported?(model, resolved),
-    do:
-      model.tool_profile in [:chat_tools_v1, :openrouter_chat_tools_v1] and
-        chat_tools_model?(resolved, :none, model.tool_profile)
-
-  defp validate_reasoning_mode!(%{reasoning_effort: effort, reasoning_mode: mode}, _)
-       when not is_nil(effort) and (mode != :enabled or effort not in @reasoning_efforts),
+    if effort &&
+         (model.reasoning_mode != :enabled or model.profile == :text_v1 or
+            not Map.has_key?(@efforts, effort) or
+            (is_list(caps(resolved, [:reasoning, :effort, :values])) and
+               effort not in effort_values(resolved))),
        do: fail!({:invalid_option, :reasoning_effort})
-
-  defp validate_reasoning_mode!(%{reasoning_mode: nil}, _), do: :ok
-
-  defp validate_reasoning_mode!(%{reasoning_mode: :enabled} = model, resolved) do
-    unless model.tool_profile == :openrouter_chat_tools_v1 and
-             chat_tools_model?(resolved, :enabled, model.tool_profile),
-           do: fail!({:unsupported, :reasoning_mode})
-
-    values = get_in(resolved.capabilities || %{}, [:reasoning, :effort, :values])
-
-    if model.reasoning_effort && is_list(values) &&
-         to_string(model.reasoning_effort) not in Enum.map(values, &to_string/1),
-       do: fail!({:unsupported, :reasoning_effort})
   end
 
-  defp validate_reasoning_mode!(%{reasoning_mode: :none} = model, resolved) do
-    unless none_supported?(model, resolved), do: fail!({:unsupported, :reasoning_mode})
-  end
-
-  defp validate_reasoning_mode!(_, _), do: fail!({:invalid_option, :reasoning_mode})
-
-  defp reasoning_settings!(%{reasoning_mode: :none}, settings) do
-    unless is_nil(settings.temperature), do: fail!({:invalid_option, :reasoning_none_temperature})
-    max_tokens = if is_nil(settings.max_tokens), do: 4096, else: settings.max_tokens
-
-    unless is_integer(max_tokens) and max_tokens in 1..4096,
-      do: fail!({:invalid_option, :reasoning_none_max_tokens})
-
-    %{settings | max_tokens: max_tokens}
-  end
-
-  defp reasoning_settings!(_, settings), do: settings
-
-  # Remove these temporary admission guards only after the public dependency
-  # preserves argument identity and complete reasoning continuation data.
-  defp validate_continuation_support!(model, %{provider: :anthropic} = resolved, messages) do
+  # The 2.x text path cannot replay Anthropic reasoning through stock; only
+  # `:anthropic_messages_v1` stores it. Keep the 2.x single-turn admission guard.
+  defp validate_text_anthropic!(
+         %{profile: :text_v1} = model,
+         %{provider: :anthropic} = resolved,
+         messages
+       ) do
     if Keyword.has_key?(model.provider_options, :thinking) or
-         get_in(resolved.capabilities || %{}, [:reasoning, :enabled]) != false or
+         caps(resolved, [:reasoning, :enabled]) != false or
          Enum.any?(messages, &match?(%Message.Response{}, &1)),
        do: fail!({:unsupported, :anthropic_reasoning_continuation})
   end
 
-  defp validate_continuation_support!(_, _, _), do: :ok
+  defp validate_text_anthropic!(_, _, _), do: :ok
+
+  # OpenAI Chat and OpenRouter turn reasoning off with `none`, which these
+  # endpoints only qualify without temperature and within the stream budget.
+  defp reasoning_settings!(%{profile: profile, reasoning_mode: :disabled}, resolved, settings)
+       when profile in @chat_profiles do
+    if reasoning?(resolved) do
+      unless is_nil(settings.temperature),
+        do: fail!({:invalid_option, :reasoning_none_temperature})
+
+      max_tokens = if is_nil(settings.max_tokens), do: 4096, else: settings.max_tokens
+
+      unless is_integer(max_tokens) and max_tokens in 1..4096,
+        do: fail!({:invalid_option, :reasoning_none_max_tokens})
+
+      %{settings | max_tokens: max_tokens}
+    else
+      settings
+    end
+  end
+
+  # Stock Responses sends no sampling controls; reject instead of dropping them.
+  defp reasoning_settings!(%{profile: :openai_responses_v1}, _resolved, settings) do
+    for {key, value} <- [
+          temperature: settings.temperature,
+          top_p: settings.top_p,
+          presence_penalty: settings.presence_penalty,
+          frequency_penalty: settings.frequency_penalty
+        ],
+        not is_nil(value),
+        do: fail!({:unsupported_options, key})
+
+    settings
+  end
+
+  # Stock removes or rewrites sampling controls when thinking is on, and enlarges
+  # `max_tokens` when a fixed budget does not fit. Both reject here instead.
+  defp reasoning_settings!(%{profile: :anthropic_messages_v1} = model, resolved, settings) do
+    if model.reasoning_mode == :enabled do
+      for {key, value} <- [temperature: settings.temperature, top_p: settings.top_p],
+          not is_nil(value),
+          do: fail!({:unsupported_options, key})
+
+      unless Backend.ModelHelpers.adaptive_thinking_required?(resolved) do
+        budget =
+          Backend.Providers.Anthropic.map_reasoning_effort_to_budget(
+            anthropic_effort(model, resolved)
+          )
+
+        max_tokens =
+          settings.max_tokens || get_in(resolved.limits || %{}, [:output]) || 4096
+
+        unless is_integer(max_tokens) and max_tokens > budget,
+          do: fail!({:unsupported, :thinking_budget})
+      end
+    end
+
+    settings
+  end
+
+  defp reasoning_settings!(_, _, settings), do: settings
+
+  defp anthropic_effort(%{reasoning_effort: effort}, _resolved) when is_binary(effort),
+    do: Map.fetch!(@efforts, effort)
+
+  defp anthropic_effort(_model, resolved) do
+    if Backend.ModelHelpers.adaptive_thinking_required?(resolved), do: :default, else: :medium
+  end
 
   # ReqLLM 1.29 merges these defaults after this adapter has validated its
   # explicit options. Inheriting them would bypass the allowlist and the C7
@@ -720,13 +985,44 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp provider_defaults(_), do: []
 
-  defp validate_config!(model, endpoint) do
-    credential = if is_nil(model.auth_token), do: model.api_key, else: model.auth_token
-    unless is_binary(credential) and credential != "", do: fail!(:missing_credentials)
+  # Read per request and never stored: the struct, binding and snapshots stay
+  # credential-free in the environment form.
+  # An explicit credential never falls back, not even an empty one.
+  defp credential!(%{auth_token: token}, _resolved) when is_binary(token) do
+    if token == "", do: fail!(:missing_credentials), else: {:auth_token, token}
+  end
 
-    unless is_nil(model.total_timeout) or
-             (is_integer(model.total_timeout) and model.total_timeout > 0),
-           do: fail!({:invalid_option, :total_timeout})
+  defp credential!(%{api_key: key}, _resolved) when is_binary(key) do
+    if key == "", do: fail!(:missing_credentials), else: {:api_key, key}
+  end
+
+  defp credential!(%{credentials: :environment, api_key: nil, auth_token: nil}, resolved) do
+    found =
+      try do
+        Backend.Keys.get(resolved.provider, [])
+      rescue
+        _ -> :error
+      end
+
+    case found do
+      {:ok, key, _source} when is_binary(key) and key != "" ->
+        {:api_key, key}
+
+      _ ->
+        # Name the variable consulted, never a value.
+        fail!(%RequestError{
+          provider: :req_llm,
+          reason: :missing_credentials,
+          body: %{"env_var" => Backend.Keys.env_var_name(resolved.provider)}
+        })
+    end
+  end
+
+  defp credential!(_, _), do: fail!(:missing_credentials)
+
+  defp validate_options!(model, endpoint) do
+    unless is_integer(model.total_timeout) and model.total_timeout in 1..@max_total_timeout,
+      do: fail!({:invalid_option, :total_timeout})
 
     if endpoint do
       uri = URI.parse(endpoint)
@@ -741,18 +1037,13 @@ defmodule ExAgent.Models.ReqLLM do
     unless model.foreign_history in [:reject, :portable],
       do: fail!({:invalid_option, :foreign_history})
 
-    allowed =
-      if model.tool_profile == :openrouter_chat_tools_v1,
-        do: [:openrouter_provider, :app_title, :app_referer],
-        else: [:thinking, :anthropic_version, :anthropic_top_k, :stop_sequences, :store]
+    allow_keys!(model.provider_options, allowed_provider_options(model), :provider_options)
 
-    allow_keys!(
-      model.provider_options,
-      allowed,
-      :provider_options
-    )
+    if model.profile == :openai_responses_v1 and
+         Keyword.get(model.provider_options, :store, false) != false,
+       do: fail!({:invalid_option, :store})
 
-    if model.tool_profile == :openrouter_chat_tools_v1 do
+    if model.profile == :openrouter_chat_tools_v1 do
       routing!(model.provider_options[:openrouter_provider])
 
       for key <- [:app_title, :app_referer],
@@ -764,6 +1055,19 @@ defmodule ExAgent.Models.ReqLLM do
       end
     end
   end
+
+  defp allowed_provider_options(%{profile: :openrouter_chat_tools_v1}),
+    do: [:openrouter_provider, :app_title, :app_referer]
+
+  defp allowed_provider_options(%{profile: :anthropic_messages_v1}),
+    do: [:anthropic_version, :stop_sequences]
+
+  defp allowed_provider_options(%{profile: :openai_responses_v1}), do: [:store]
+
+  defp allowed_provider_options(%{profile: :text_v1}),
+    do: [:anthropic_version, :anthropic_top_k, :stop_sequences, :store]
+
+  defp allowed_provider_options(_), do: []
 
   defp routing!(nil), do: :ok
 
@@ -779,16 +1083,18 @@ defmodule ExAgent.Models.ReqLLM do
   defp routing_data(model),
     do: Continuation.metadata!(model.provider_options[:openrouter_provider] || %{})
 
-  defp valid_endpoint?(nil), do: true
+  defp routing_identity(%{profile: :openrouter_chat_tools_v1} = model), do: routing_data(model)
+  defp routing_identity(_model), do: nil
 
-  defp valid_endpoint?(endpoint) when is_binary(endpoint) do
-    uri = URI.parse(endpoint)
-
-    uri.scheme in ["http", "https"] and is_binary(uri.host) and
-      is_nil(uri.userinfo) and is_nil(uri.query) and is_nil(uri.fragment)
+  defp valid_endpoint?(endpoint) do
+    is_nil(endpoint) or
+      (is_binary(endpoint) and
+         match?(
+           %URI{scheme: scheme, host: host, userinfo: nil, query: nil, fragment: nil}
+           when scheme in ["http", "https"] and is_binary(host),
+           URI.parse(endpoint)
+         ))
   end
-
-  defp valid_endpoint?(_), do: false
 
   defp validate_auth!(%{auth_token: nil}, _), do: :ok
   defp validate_auth!(_, %{provider: :anthropic}), do: :ok
@@ -801,16 +1107,14 @@ defmodule ExAgent.Models.ReqLLM do
            do: fail!({:unsupported_options, kind})
   end
 
-  defp options!(model, settings, params, endpoint, definitions) do
-    if tools_supported?(model) and model.provider_options != [] and
-         model.tool_profile != :openrouter_chat_tools_v1,
-       do: fail!({:unsupported_options, :tool_profile})
-
+  defp options!(model, resolved, settings, params, endpoint, definitions, credential) do
     unless settings.extra == %{}, do: fail!({:unsupported_options, :extra})
-    provider_options = output_options!(model, params)
 
-    if params.function_tools ++ params.output_tools != [] and not profile(model).supports_tools,
-      do: fail!({:unsupported, :tools})
+    if params.function_tools ++ params.output_tools != [] and
+         not tools_supported?(model, resolved),
+       do: fail!({:unsupported, :tools})
+
+    provider_options = provider_options!(model, resolved, params)
 
     tools =
       Enum.map(params.function_tools ++ params.output_tools, fn tool ->
@@ -823,7 +1127,7 @@ defmodule ExAgent.Models.ReqLLM do
         )
       end)
 
-    (auth_options(model) ++
+    (auth_options(credential) ++
        [
          base_url: endpoint,
          tools: tools,
@@ -831,10 +1135,9 @@ defmodule ExAgent.Models.ReqLLM do
          max_retries: 0,
          telemetry: [payloads: :none],
          json_repair: false,
-         total_timeout: model.total_timeout,
          on_unsupported: :error,
          provider_options: provider_options,
-         req_http_options: retry_http_options!(model, params),
+         req_http_options: retry_http_options!(model, resolved, params),
          max_tokens: settings.max_tokens,
          temperature: settings.temperature,
          top_p: settings.top_p,
@@ -843,8 +1146,38 @@ defmodule ExAgent.Models.ReqLLM do
          receive_timeout: receive_timeout!(settings.timeout, model.http_options, params.deadline)
        ])
     |> Enum.reject(fn {_, value} -> is_nil(value) end)
-    |> reasoning_options!(model, settings)
+    |> reasoning_options!(model, resolved, settings)
+    |> output_tokens!(model, resolved)
   end
+
+  # Stock fills a missing limit with the catalogue's as `max_tokens` and then
+  # renames it for reasoning models, or raises one below 16; with
+  # `on_unsupported: :error` both are failures. Responses always sends the name
+  # the endpoint takes, with the same default.
+  defp output_tokens!(options, %{profile: :openai_responses_v1}, resolved) do
+    {tokens, options} = Keyword.pop(options, :max_tokens)
+
+    tokens =
+      tokens ||
+        Backend.Provider.Options.put_model_max_tokens_default([], resolved)[:max_tokens]
+
+    cond do
+      is_nil(tokens) ->
+        options
+
+      is_integer(tokens) and tokens >= 16 ->
+        Keyword.update!(
+          options,
+          :provider_options,
+          &Keyword.put(&1, :max_completion_tokens, tokens)
+        )
+
+      true ->
+        fail!({:invalid_option, :max_tokens})
+    end
+  end
+
+  defp output_tokens!(options, _model, _resolved), do: options
 
   defp receive_timeout!(requested, http_options, deadline) do
     timeout = if is_nil(requested), do: http_options[:receive_timeout], else: requested
@@ -860,9 +1193,11 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   # Reasoning endpoints reject forced tool use (Claude 5.x returns 400 for
-  # `any`/named choices). Keep `auto`: the loop already retries a text answer
-  # that skipped the output tool, and never executes calls on the final step.
-  defp tool_choice(%{reasoning_mode: :enabled}, params) do
+  # `any`/named choices, and stock Anthropic silently drops thinking for a named
+  # one). Keep `auto`: the loop retries a text answer that skipped the output
+  # tool, and never executes calls on the final step.
+  defp tool_choice(%{reasoning_mode: :enabled, profile: profile}, params)
+       when profile in [:openrouter_chat_tools_v1, :anthropic_messages_v1] do
     case tool_choice(params) do
       choice when choice in [:auto, :none] -> choice
       _forced -> :auto
@@ -882,52 +1217,73 @@ defmodule ExAgent.Models.ReqLLM do
   defp tool_choice(%{allow_text_output: true}), do: :auto
   defp tool_choice(_), do: :required
 
-  defp reasoning_options!(
-         options,
-         %{reasoning_mode: :none, tool_profile: :openrouter_chat_tools_v1},
-         _settings
-       ),
-       do: Keyword.put(options, :reasoning_effort, :none)
+  defp reasoning_options!(options, %{profile: :text_v1}, _resolved, _settings), do: options
 
-  defp reasoning_options!(options, %{reasoning_mode: :none}, settings) do
-    options
-    |> Keyword.delete(:max_tokens)
-    |> Keyword.put(:reasoning_effort, :none)
-    |> Keyword.update!(
-      :provider_options,
-      &Keyword.put(&1, :max_completion_tokens, settings.max_tokens)
-    )
+  defp reasoning_options!(options, %{reasoning_mode: :disabled} = model, resolved, settings) do
+    cond do
+      not reasoning?(resolved) ->
+        options
+
+      model.profile == :chat_tools_v1 ->
+        options
+        |> Keyword.delete(:max_tokens)
+        |> Keyword.put(:reasoning_effort, :none)
+        |> Keyword.update!(
+          :provider_options,
+          &Keyword.put(&1, :max_completion_tokens, settings.max_tokens)
+        )
+
+      true ->
+        Keyword.put(options, :reasoning_effort, :none)
+    end
   end
 
-  defp reasoning_options!(options, %{reasoning_mode: :enabled, reasoning_effort: effort}, _)
-       when not is_nil(effort),
-       do: Keyword.put(options, :reasoning_effort, effort)
+  defp reasoning_options!(options, %{profile: :anthropic_messages_v1} = model, resolved, _),
+    do: Keyword.put(options, :reasoning_effort, anthropic_effort(model, resolved))
 
-  defp reasoning_options!(options, _, _), do: options
+  defp reasoning_options!(options, %{reasoning_effort: effort}, _resolved, _)
+       when is_binary(effort),
+       do: Keyword.put(options, :reasoning_effort, Map.fetch!(@efforts, effort))
 
-  defp output_options!(model, %{output_mode: :native} = params) do
-    unless native_supported?(model), do: fail!({:unsupported, :native_output})
+  defp reasoning_options!(options, _, _, _), do: options
 
-    unless params.output_tools == [] and is_map(params.output_object),
-      do: fail!({:unsupported, :native_output_contract})
+  defp provider_options!(model, resolved, params) do
+    # Stateless Responses: no stored conversation and, for reasoning models,
+    # the encrypted reasoning that replaces it.
+    base =
+      cond do
+        model.profile != :openai_responses_v1 -> model.provider_options
+        reasoning?(resolved) -> [store: false, include: ["reasoning.encrypted_content"]]
+        true -> [store: false]
+      end
 
-    schema = Envelope.schema!(params.output_object.json_schema)
-    unless is_map(schema), do: fail!({:unsupported, :native_schema_root})
+    case params.output_mode do
+      :native ->
+        unless native_supported?(model, resolved), do: fail!({:unsupported, :native_output})
 
-    [
-      response_format: %{
-        type: "json_schema",
-        json_schema: %{name: "final_result", strict: false, schema: schema}
-      }
-    ]
+        unless params.output_tools == [] and is_map(params.output_object),
+          do: fail!({:unsupported, :native_output_contract})
+
+        schema = Envelope.schema!(params.output_object.json_schema)
+        unless is_map(schema), do: fail!({:unsupported, :native_schema_root})
+
+        base ++
+          [
+            response_format: %{
+              type: "json_schema",
+              json_schema: %{name: "final_result", strict: false, schema: schema}
+            }
+          ]
+
+      mode when mode in [:text, :tool] ->
+        base
+
+      _ ->
+        fail!({:unsupported, :native_output})
+    end
   end
 
-  defp output_options!(model, %{output_mode: mode}) when mode in [:text, :tool, :auto],
-    do: model.provider_options
-
-  defp output_options!(_, _), do: fail!({:unsupported, :native_output})
-
-  defp retry_http_options!(model, params) do
+  defp retry_http_options!(model, resolved, params) do
     http = model.http_options |> Keyword.delete(:receive_timeout) |> Keyword.put(:redirect, false)
 
     case params.idempotency_key do
@@ -935,21 +1291,21 @@ defmodule ExAgent.Models.ReqLLM do
         http
 
       key ->
-        unless tools_supported?(model) and ExAgent.Continuation.Retry.key?(key),
+        unless tools_supported?(model, resolved) and ExAgent.Continuation.Retry.key?(key),
           do: fail!({:unsupported, :idempotency_transport})
 
         Keyword.put(http, :headers, [{"idempotency-key", key}])
     end
   end
 
-  defp auth_options(%{auth_token: nil, api_key: key}), do: [api_key: key]
+  defp auth_options({:api_key, key}), do: [api_key: key]
+  defp auth_options({:auth_token, token}), do: [auth_mode: :oauth, access_token: token]
 
-  defp auth_options(%{auth_token: token}),
-    do: [auth_mode: :oauth, access_token: token]
+  # --- history projection ----------------------------------------------------
 
   defp context!(messages, resolved, endpoint, model, definitions) do
     unless ExAgent.Retention.executable?(messages), do: fail!(:omitted_payload_history)
-    msgs = Enum.flat_map(messages, &message!(&1, resolved, endpoint, model, definitions))
+    msgs = Enum.flat_map(messages, &message!(&1, resolved, endpoint, model))
 
     # Wire guidance belongs to this qualified transport profile. Keep the
     # caller's canonical history and logical tool arguments unchanged; the
@@ -965,7 +1321,7 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
-  defp message!(%Message.Request{} = request, resolved, _, _, _) do
+  defp message!(%Message.Request{} = request, resolved, _, _) do
     prefix =
       if is_binary(request.instructions),
         do: [%BackendMessage{role: :system, content: [Content.text(request.instructions)]}],
@@ -993,52 +1349,57 @@ defmodule ExAgent.Models.ReqLLM do
       end)
   end
 
-  # Tool-call history carries the arguments the model sent; it is encoded by
-  # the envelope rule alone, never revalidated against the current schemas.
-  defp message!(%Message.Response{} = response, resolved, endpoint, model, _definitions) do
+  # One rule for every profile: a response is native when its continuation is
+  # valid and identifies this instance. Anything else is foreign, including a
+  # response without continuation, except plain text without one, which loses
+  # nothing. Tool-call history is encoded by the envelope rule alone, never
+  # revalidated against the current schemas.
+  defp message!(%Message.Response{} = response, resolved, endpoint, model) do
     continuation = Continuation.validate!(response.continuation)
 
-    case foreign_reason(continuation, resolved, endpoint, model) do
-      nil ->
+    case classify(continuation, response, resolved, endpoint, model) do
+      :native ->
         native_message!(response, continuation, resolved, model)
+
+      :lossless ->
+        portable_message!(response, nil, model)
 
       _ when model.foreign_history == :portable ->
         portable_message!(response, continuation, model)
 
-      reason ->
-        fail!(reason)
+      class ->
+        fail!({:continuation_mismatch, class})
     end
   end
 
-  defp message!(_, _, _, _, _), do: fail!(:invalid_history)
+  defp message!(_, _, _, _), do: fail!(:invalid_history)
 
-  # nil when the response was produced by this exact target and mode.
-  defp foreign_reason(continuation, resolved, endpoint, model) do
-    openrouter? = model.tool_profile == :openrouter_chat_tools_v1
+  defp classify(nil, response, _resolved, _endpoint, _model) do
+    if Enum.all?(response.parts, &match?(%Part.Text{}, &1)), do: :lossless, else: :target
+  end
+
+  defp classify(continuation, _response, resolved, endpoint, model) do
+    identity = Continuation.identity(continuation)
 
     cond do
-      openrouter? and
-          not (match?(%{"version" => 4}, continuation) and
-                   continuation["routing"] == routing_data(model)) ->
-        {:continuation_mismatch, :routing}
+      identity["profile"] != to_string(model.profile) or
+        identity["provider"] != to_string(resolved.provider) or
+        identity["model"] != resolved.id or identity["endpoint"] != endpoint ->
+        :target
 
-      openrouter? and continuation["reasoning_mode"] != mode_name(model) ->
-        {:continuation_mismatch, :mode}
+      identity["routing"] != routing_identity(model) ->
+        :routing
 
-      not openrouter? and
-          not ((model.reasoning_mode == :none and
-                  match?(%{"version" => 3, "reasoning_mode" => "none"}, continuation)) or
-                   (is_nil(model.reasoning_mode) and
-                      not match?(%{"version" => v} when v in [3, 4], continuation))) ->
-        {:continuation_mismatch, :mode}
-
-      continuation &&
-          (continuation["provider"] != to_string(resolved.provider) or
-             continuation["model"] != resolved.id or continuation["endpoint"] != endpoint) ->
-        {:continuation_mismatch, :target}
+      (identity["reasoning_mode"] != :unbound and
+         identity["reasoning_mode"] != to_string(model.reasoning_mode)) or
+        (identity["reasoning_effort"] != :unbound and
+           identity["reasoning_effort"] != model.reasoning_effort) or
+          (is_boolean(identity["legacy_reasoning"]) and
+             identity["legacy_reasoning"] != reasoning?(resolved)) ->
+        :mode
 
       true ->
-        nil
+        :native
     end
   end
 
@@ -1046,47 +1407,118 @@ defmodule ExAgent.Models.ReqLLM do
   # signatures and provider metadata only make sense to the model that made it.
   defp portable_message!(response, continuation, model) do
     {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
-    tool_codec!(calls, continuation, model)
+
+    if calls != [] do
+      unless model.profile in @tool_profiles, do: fail!({:unsupported, :request_part})
+
+      unless is_nil(continuation) or
+               continuation["arguments_codec"] == Envelope.codec(),
+             do: fail!({:unsupported, :tool_history_codec})
+    end
 
     content =
       Enum.flat_map(parts, fn
         %Part.Text{content: text} -> [Content.text(text)]
         %Part.Thinking{} -> []
-        _ -> fail!({:unsupported, :response_part})
+        _ -> fail!({:unsupported, :request_part})
       end)
 
-    tool_calls = Enum.map(calls, &backend_call!(&1, %{}))
+    tool_calls =
+      Enum.map(calls, fn call ->
+        # A response without continuation (Test or a custom model) carries
+        # logical arguments without the codec marker; they are wrapped once.
+        arguments =
+          if is_nil(continuation), do: portable_arguments!(call), else: Envelope.encode!(call)
+
+        backend_call!(call, arguments, %{})
+      end)
+
     content = if content == [] and tool_calls == [], do: [Content.text("")], else: content
     [%BackendMessage{role: :assistant, content: content, tool_calls: tool_calls}]
+  end
+
+  defp portable_arguments!(call) do
+    case ExAgent.Tool.JSON.normalize(call.args) do
+      {:ok, args} when is_map(args) -> Jason.encode!(%{"arguments" => args})
+      _ -> fail!(:invalid_tool_history)
+    end
   end
 
   defp tool_codec!([], _continuation, _model), do: :ok
 
   defp tool_codec!(_calls, continuation, model) do
-    unless tools_supported?(model), do: fail!({:unsupported, :tool_argument_fidelity})
+    unless model.profile in @tool_profiles, do: fail!({:unsupported, :request_part})
 
-    unless match?(
-             %{"version" => version, "arguments_codec" => "exagent.arguments/1"}
-             when version in [2, 3, 4],
-             continuation
-           ),
-           do: fail!({:unsupported, :tool_history_codec})
+    unless continuation["arguments_codec"] == Envelope.codec(),
+      do: fail!({:unsupported, :tool_history_codec})
   end
 
-  defp backend_call!(call, metadata) do
+  defp backend_call!(call, arguments, metadata) do
     unless is_binary(call.tool_call_id) and call.tool_call_id != "",
       do: fail!(:missing_tool_call_id)
 
-    Backend.ToolCall.new(call.tool_call_id, call.tool_name, Envelope.encode!(call))
+    Backend.ToolCall.new(call.tool_call_id, call.tool_name, arguments)
     |> Backend.ToolCall.put_metadata(metadata)
+  end
+
+  # Anthropic and Responses replay provider reasoning from the continuation, the
+  # only authority for signatures and encrypted payloads; visible thinking parts
+  # are not resent.
+  defp native_message!(response, continuation, _resolved, %{profile: profile} = model)
+       when profile in [:anthropic_messages_v1, :openai_responses_v1] do
+    {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
+    tool_codec!(calls, continuation, model)
+
+    content =
+      Enum.flat_map(parts, fn
+        %Part.Text{} = part ->
+          [Content.text(part.content, part.metadata |> metadata!() |> put_if(:id, part.id))]
+
+        %Part.Thinking{} ->
+          []
+
+        _ ->
+          fail!({:unsupported, :request_part})
+      end)
+
+    tool_calls =
+      Enum.map(calls, &backend_call!(&1, Envelope.encode!(&1), metadata!(&1.metadata)))
+
+    # Without `store`, an item lacking encrypted content names nothing the
+    # provider can resolve; it is kept in history but not resent.
+    items =
+      Enum.reject(continuation["reasoning"], fn item ->
+        item["kind"] == "responses_reasoning" and is_nil(item["encrypted_content"])
+      end)
+
+    # Stateless Responses: no response id may become `previous_response_id`.
+    metadata =
+      continuation
+      |> reasoning_metadata()
+      |> metadata!()
+      |> Map.delete(:response_id)
+
+    [
+      %BackendMessage{
+        role: :assistant,
+        content: content,
+        tool_calls: tool_calls,
+        metadata: metadata,
+        reasoning_details:
+          items
+          |> Enum.with_index()
+          |> Enum.map(fn {item, index} -> reasoning_detail(item, index) end)
+      }
+    ]
   end
 
   defp native_message!(response, continuation, resolved, model) do
     {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
+    chat? = model.profile in @chat_profiles
+    reasoning? = model.reasoning_mode == :enabled
 
-    if model.reasoning_mode != :enabled and
-         ((tools_supported?(model) and continuation) && continuation["reasoning_details"] != []),
-       do: fail!({:unsupported, :tool_profile_content})
+    if chat? and not reasoning? and continuation["reasoning_details"] != [],
+      do: fail!({:unsupported, :request_part})
 
     tool_codec!(calls, continuation, model)
 
@@ -1096,8 +1528,7 @@ defmodule ExAgent.Models.ReqLLM do
           Content.text(part.content, part.metadata |> metadata!() |> put_if(:id, part.id))
 
         %Part.Thinking{} = part ->
-          if tools_supported?(model) and model.reasoning_mode != :enabled,
-            do: fail!({:unsupported, :tool_profile_content})
+          if chat? and not reasoning?, do: fail!({:unsupported, :request_part})
 
           Content.thinking(
             part.content,
@@ -1108,28 +1539,65 @@ defmodule ExAgent.Models.ReqLLM do
           )
 
         _ ->
-          fail!({:unsupported, :response_part})
+          fail!({:unsupported, :request_part})
       end)
 
-    tool_calls = Enum.map(calls, &backend_call!(&1, metadata!(&1.metadata)))
+    tool_calls =
+      Enum.map(calls, &backend_call!(&1, Envelope.encode!(&1), metadata!(&1.metadata)))
 
     [
       %BackendMessage{
         role: :assistant,
         content: content,
         tool_calls: tool_calls,
-        metadata: if(continuation, do: metadata!(continuation["message_metadata"]), else: %{}),
-        reasoning_details:
-          if(continuation,
-            do: Enum.map(continuation["reasoning_details"], &reasoning!(&1, resolved)),
-            else: nil
-          )
+        metadata: metadata!(continuation["message_metadata"]),
+        reasoning_details: Enum.map(continuation["reasoning_details"], &reasoning!(&1, resolved))
       }
     ]
   end
 
+  defp reasoning_metadata(continuation), do: continuation["message_metadata"]
+
+  defp reasoning_detail(%{"kind" => "anthropic_thinking"} = item, index) do
+    %ReasoningDetails{
+      text: item["text"],
+      signature: item["signature"],
+      encrypted?: item["signature"] != nil,
+      provider: :anthropic,
+      format: "anthropic-thinking-v1",
+      index: index,
+      provider_data: %{"type" => "thinking"}
+    }
+  end
+
+  defp reasoning_detail(%{"kind" => "anthropic_redacted", "data" => data}, index) do
+    %ReasoningDetails{
+      text: nil,
+      signature: nil,
+      encrypted?: true,
+      provider: :anthropic,
+      format: "anthropic-thinking-v1",
+      index: index,
+      provider_data: %{"type" => "redacted_thinking", "data" => data}
+    }
+  end
+
+  defp reasoning_detail(%{"kind" => "responses_reasoning"} = item, index) do
+    %ReasoningDetails{
+      text: nil,
+      signature: item["encrypted_content"],
+      encrypted?: item["encrypted_content"] != nil,
+      provider: :openai,
+      format: "openai-responses-v1",
+      index: index,
+      provider_data: %{"id" => item["id"], "type" => "reasoning", "summary" => item["summary"]}
+    }
+  end
+
+  defp reasoning_detail(_item, _index), do: fail!({:unsupported, :request_part})
+
   defp text_content!(text) when is_binary(text), do: [Content.text(text)]
-  defp text_content!(_), do: fail!({:unsupported, :system_content})
+  defp text_content!(_), do: fail!({:unsupported, :request_part})
   defp user_content!(text, _) when is_binary(text), do: [Content.text(text)]
 
   defp user_content!(parts, resolved) when is_list(parts) do
@@ -1159,7 +1627,7 @@ defmodule ExAgent.Models.ReqLLM do
           {filename, rest} = Map.pop(file, "filename", "document.pdf")
 
           unless map_size(rest) == 3 and is_binary(filename),
-            do: fail!({:unsupported, :input_content})
+            do: fail!({:unsupported, :request_part})
 
           document_allowed!(resolved, media)
 
@@ -1169,12 +1637,12 @@ defmodule ExAgent.Models.ReqLLM do
           end
 
         _ ->
-          fail!({:unsupported, :input_content})
+          fail!({:unsupported, :request_part})
       end
     end)
   end
 
-  defp user_content!(_, _), do: fail!({:unsupported, :input_content})
+  defp user_content!(_, _), do: fail!({:unsupported, :request_part})
 
   # Providers whose stock ReqLLM encoding sends documents; OpenAI Chat and most
   # OpenAI-compatible transports accept only image attachments.
@@ -1183,12 +1651,12 @@ defmodule ExAgent.Models.ReqLLM do
   defp document_allowed!(resolved, media) do
     unless media == "application/pdf" and resolved.provider in @document_providers and
              :pdf in ((resolved.modalities || %{})[:input] || []),
-           do: fail!({:unsupported, :document_input})
+           do: fail!({:unsupported, :modality})
   end
 
   defp image_allowed!(resolved) do
     unless :image in ((resolved.modalities || %{})[:input] || []),
-      do: fail!({:unsupported, :image_input})
+      do: fail!({:unsupported, :modality})
   end
 
   defp tool_result(id, name, content, error?) do
@@ -1212,52 +1680,28 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
-  defp response!(response, resolved, endpoint, model, _definitions, output_mode) do
+  # --- response projection ---------------------------------------------------
+
+  defp response!(response, resolved, endpoint, model, output_mode) do
     if output_mode == :native and Backend.Response.refusals(response) != [],
       do: fail!({:unsupported, :refused_output})
 
-    if Backend.Response.tool_calls(response) != [] and not tools_supported?(model),
-      do: fail!({:unsupported, :tool_argument_fidelity})
+    tools? = tools_supported?(model, resolved)
+
+    if Backend.Response.tool_calls(response) != [] and not tools?,
+      do: fail!({:unsupported, :response_part})
 
     %BackendMessage{} = message = response.message
 
-    reasoning? = model.reasoning_mode == :enabled
+    if Map.has_key?(message.metadata || %{}, :responses_replay),
+      do: fail!({:unsupported, :response_part})
 
-    if tools_supported?(model) and
-         (((message.reasoning_details || []) != [] and not reasoning?) or
-            Enum.any?(message.content, fn part ->
-              part.type != :text and not (reasoning? and part.type == :thinking) and
-                not (output_mode == :native and part.type == :object)
-            end)),
-       do: fail!({:unsupported, :tool_profile_content})
-
-    if resolved.provider == :anthropic and
+    if model.profile == :text_v1 and resolved.provider == :anthropic and
          ((message.reasoning_details || []) != [] or
             Enum.any?(message.content, &(&1.type == :thinking))),
        do: fail!({:unsupported, :anthropic_reasoning_continuation})
 
-    parts =
-      Enum.map(message.content, fn
-        %{type: :object, object: object} when output_mode == :native and is_map(object) ->
-          %Part.Text{content: Jason.encode!(object)}
-
-        %Content{type: :text, text: text, metadata: metadata} when is_binary(text) ->
-          metadata = Continuation.metadata!(metadata)
-          %Part.Text{content: text, id: metadata["id"], metadata: Map.delete(metadata, "id")}
-
-        %Content{type: :thinking, text: text, metadata: metadata} ->
-          metadata = Continuation.metadata!(metadata)
-
-          %Part.Thinking{
-            content: text || "",
-            id: metadata["id"],
-            signature: metadata["signature"],
-            metadata: Map.drop(metadata, ["id", "signature"])
-          }
-
-        _ ->
-          fail!({:unsupported, :output_content})
-      end)
+    {parts, items} = content!(model, message, output_mode)
 
     calls =
       Enum.map(Backend.Response.tool_calls(response), fn call ->
@@ -1281,44 +1725,214 @@ defmodule ExAgent.Models.ReqLLM do
       do: fail!(:invalid_tool_call_ids)
 
     continuation = %{
-      "version" => 1,
+      "version" => 5,
+      "profile" => to_string(model.profile),
       "provider" => to_string(resolved.provider),
       "model" => resolved.id,
       "endpoint" => endpoint,
+      "reasoning_mode" => to_string(model.reasoning_mode),
+      "reasoning_effort" => model.reasoning_effort,
+      "routing" => routing_identity(model),
+      "arguments_codec" => if(tools?, do: Envelope.codec()),
       "message_metadata" => Continuation.metadata!(message.metadata),
-      "reasoning_details" => Enum.map(message.reasoning_details || [], &portable_reasoning/1)
+      "reasoning_details" => reasoning_details!(model, message),
+      "reasoning" => items
     }
 
-    continuation =
-      if tools_supported?(model),
-        do: continuation |> Map.put("version", 2) |> Map.put("arguments_codec", Envelope.codec()),
-        else: continuation
-
-    continuation =
-      if model.reasoning_mode == :none,
-        do: continuation |> Map.put("version", 3) |> Map.put("reasoning_mode", "none"),
-        else: continuation
-
-    continuation =
-      if model.tool_profile == :openrouter_chat_tools_v1 do
-        continuation
-        |> Map.put("version", 4)
-        |> Map.put("reasoning_mode", mode_name(model))
-        |> Map.put("routing", routing_data(model))
-      else
-        continuation
-      end
+    usage =
+      Backend.Response.usage(response)
+      |> honest_usage(parts ++ calls)
+      |> ExAgent.Message.Usage.normalized(usage_currency(resolved))
 
     Message.new_response(parts ++ calls,
       model_name: resolved.id,
       finish_reason: response.finish_reason,
-      usage:
-        ExAgent.Message.Usage.normalized(
-          Backend.Response.usage(response),
-          usage_currency(resolved)
-        ),
+      usage: usage,
       continuation: Continuation.validate!(continuation)
     )
+  end
+
+  # A report of zero input and zero output alongside output cannot be a real
+  # count: stock fills absent metrics with zero for some providers.
+  @token_keys [:input_tokens, :input, :output_tokens, :output, :total_tokens]
+  defp honest_usage(public, [_ | _]) when is_map(public) do
+    case ExAgent.Message.Usage.normalized(public) do
+      %{input_tokens: 0, output_tokens: 0} ->
+        Map.drop(public, @token_keys ++ Enum.map(@token_keys, &Atom.to_string/1))
+
+      _ ->
+        public
+    end
+  end
+
+  defp honest_usage(public, _parts), do: public
+
+  # Stock reasoning details are replayed as-is only by the 2.x text profile and
+  # OpenRouter with reasoning; the 3.0 profiles store typed items instead.
+  defp reasoning_details!(%{profile: :text_v1}, message),
+    do: Enum.map(message.reasoning_details || [], &portable_reasoning/1)
+
+  defp reasoning_details!(
+         %{profile: :openrouter_chat_tools_v1, reasoning_mode: :enabled},
+         message
+       ),
+       do: Enum.map(message.reasoning_details || [], &portable_reasoning/1)
+
+  defp reasoning_details!(%{profile: profile}, message) when profile in @chat_profiles do
+    unless (message.reasoning_details || []) == [], do: fail!({:unsupported, :response_part})
+    []
+  end
+
+  defp reasoning_details!(_model, _message), do: []
+
+  defp content!(%{profile: :anthropic_messages_v1}, message, _output_mode) do
+    {parts, blocks} =
+      Enum.reduce(message.content, {[], []}, fn part, {parts, blocks} ->
+        case part do
+          %Content{type: :text} = part ->
+            {[text_part(part) | parts], blocks}
+
+          %Content{type: :thinking} = part ->
+            {[thinking_part(part) | parts], blocks}
+
+          %Content{type: :provider_block, data: %{"type" => "redacted_thinking", "data" => data}}
+          when is_binary(data) ->
+            {parts, [%{"kind" => "anthropic_redacted", "data" => data} | blocks]}
+
+          %Content{type: :provider_block, data: %{"type" => "thinking"} = block} ->
+            text = block["thinking"] || block["text"] || ""
+            signature = if block["signature"] in [nil, ""], do: nil, else: block["signature"]
+
+            {[%Part.Thinking{content: text, signature: signature} | parts],
+             [
+               %{"kind" => "anthropic_thinking", "text" => text, "signature" => signature}
+               | blocks
+             ]}
+
+          %Content{type: :provider_block} ->
+            fail!({:unsupported, :provider_owned_tool})
+
+          _ ->
+            fail!({:unsupported, :response_part})
+        end
+      end)
+
+    # Stock keeps thinking before any server-side block as reasoning details
+    # (with the streamed signature) and later reasoning as ordered blocks; its
+    # own encoder replays them in this order.
+    thinking =
+      (message.reasoning_details || [])
+      |> Enum.sort_by(& &1.index)
+      |> Enum.map(fn
+        %ReasoningDetails{provider: :anthropic, provider_data: %{"data" => data}}
+        when is_binary(data) ->
+          %{"kind" => "anthropic_redacted", "data" => data}
+
+        %ReasoningDetails{provider: :anthropic} = detail ->
+          %{
+            "kind" => "anthropic_thinking",
+            "text" => detail.text || "",
+            "signature" => detail.signature
+          }
+
+        _ ->
+          fail!({:unsupported, :response_part})
+      end)
+
+    {Enum.reverse(parts), thinking ++ Enum.reverse(blocks)}
+  end
+
+  defp content!(%{profile: :openai_responses_v1}, message, output_mode) do
+    parts =
+      Enum.map(message.content, fn
+        %{type: :object, object: object} when output_mode == :native and is_map(object) ->
+          %Part.Text{content: Jason.encode!(object)}
+
+        %Content{type: :text} = part ->
+          text_part(part)
+
+        %Content{type: :thinking} = part ->
+          thinking_part(part)
+
+        %Content{type: :provider_block} ->
+          fail!({:unsupported, :provider_owned_tool})
+
+        _ ->
+          fail!({:unsupported, :response_part})
+      end)
+
+    items =
+      (message.reasoning_details || [])
+      |> Enum.sort_by(& &1.index)
+      |> Enum.map(fn
+        %ReasoningDetails{provider: :openai} = detail ->
+          data = Continuation.metadata!(detail.provider_data || %{})
+
+          summary =
+            case data["summary"] do
+              summary when is_list(summary) ->
+                summary
+
+              _ when is_binary(detail.text) ->
+                [%{"type" => "summary_text", "text" => detail.text}]
+
+              _ ->
+                []
+            end
+
+          %{
+            "kind" => "responses_reasoning",
+            "id" => data["id"],
+            "encrypted_content" => detail.signature,
+            "summary" => summary
+          }
+
+        _ ->
+          fail!({:unsupported, :response_part})
+      end)
+
+    {parts, items}
+  end
+
+  defp content!(model, message, output_mode) do
+    chat? = model.profile in @chat_profiles
+    reasoning? = model.reasoning_mode == :enabled
+
+    parts =
+      Enum.map(message.content, fn
+        %{type: :object, object: object}
+        when output_mode == :native and chat? and is_map(object) ->
+          %Part.Text{content: Jason.encode!(object)}
+
+        %Content{type: :text, text: text} = part when is_binary(text) ->
+          text_part(part)
+
+        %Content{type: :thinking} = part when not chat? or reasoning? ->
+          thinking_part(part)
+
+        _ ->
+          fail!({:unsupported, :response_part})
+      end)
+
+    {parts, []}
+  end
+
+  defp text_part(%Content{text: text, metadata: metadata}) when is_binary(text) do
+    metadata = Continuation.metadata!(metadata)
+    %Part.Text{content: text, id: metadata["id"], metadata: Map.delete(metadata, "id")}
+  end
+
+  defp text_part(_), do: fail!({:unsupported, :response_part})
+
+  defp thinking_part(%Content{text: text, metadata: metadata}) do
+    metadata = Continuation.metadata!(metadata)
+
+    %Part.Thinking{
+      content: text || "",
+      id: metadata["id"],
+      signature: metadata["signature"],
+      metadata: Map.drop(metadata, ["id", "signature"])
+    }
   end
 
   defp usage_currency(%{pricing: pricing}) when is_map(pricing) do
@@ -1351,7 +1965,7 @@ defmodule ExAgent.Models.ReqLLM do
 
     if data["provider"] && is_nil(provider), do: fail!(:invalid_reasoning_provider)
 
-    %BackendMessage.ReasoningDetails{
+    %ReasoningDetails{
       text: data["text"],
       signature: data["signature"],
       encrypted?: data["encrypted"],
@@ -1362,7 +1976,7 @@ defmodule ExAgent.Models.ReqLLM do
     }
   end
 
-  @metadata_keys ~w(response_id signature thought_signature id encrypted? redacted data is_error)a
+  @metadata_keys ~w(response_id signature thought_signature id encrypted? redacted data is_error phase)a
   defp metadata!(data) do
     data = Continuation.metadata!(data)
 
@@ -1373,10 +1987,6 @@ defmodule ExAgent.Models.ReqLLM do
       end
     end)
   end
-
-  defp mode_name(%{reasoning_mode: :none}), do: "none"
-  defp mode_name(%{reasoning_mode: :enabled}), do: "enabled"
-  defp mode_name(_), do: "disabled"
 
   defp put_if(map, _, nil), do: map
   defp put_if(map, key, value), do: Map.put(map, key, value)

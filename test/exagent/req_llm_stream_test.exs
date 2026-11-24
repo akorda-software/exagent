@@ -216,7 +216,7 @@ defmodule ExAgent.ReqLLMStreamTest do
             extra: %{wire: %{protocol: "openai_chat"}},
             capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}
           },
-          tool_profile: :chat_tools_v1,
+          profile: :chat_tools_v1,
           api_key: "synthetic",
           base_url: url,
           total_timeout: 8000,
@@ -307,8 +307,17 @@ defmodule ExAgent.ReqLLMStreamTest do
       assert result.usage.accounting["provider_presence"] == "unknown"
       assert result.usage.accounting["version"] == 1
 
-      if surface != :run and usage in [:missing, nil] do
-        assert result.usage_status == :partial
+      # Zero input and zero output alongside output is unknown, never zero:
+      # stock fills an absent report with zeros on some surfaces.
+      unknown = [
+        :missing,
+        nil,
+        %{},
+        %{"prompt_tokens" => 0, "completion_tokens" => 0, "total_tokens" => 0}
+      ]
+
+      if usage in unknown do
+        assert result.usage_status == :partial, inspect({surface, usage, result.usage})
         assert {result.usage.input_tokens, result.usage.output_tokens} == {nil, nil}
         assert result.usage.accounting["availability"]["input"] == "unavailable"
       else
@@ -342,7 +351,7 @@ defmodule ExAgent.ReqLLMStreamTest do
           extra: %{wire: %{protocol: "openai_chat"}},
           capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}
         },
-        tool_profile: :openrouter_chat_tools_v1,
+        profile: :openrouter_chat_tools_v1,
         provider_options: [
           openrouter_provider: %{only: ["io-net"], order: ["io-net"], allow_fallbacks: false}
         ]
@@ -381,7 +390,7 @@ defmodule ExAgent.ReqLLMStreamTest do
 
       m =
         model(url,
-          tool_profile: :openrouter_chat_tools_v1,
+          profile: :openrouter_chat_tools_v1,
           model: %{
             provider: :openrouter,
             id: "stream-gate",
@@ -411,7 +420,7 @@ defmodule ExAgent.ReqLLMStreamTest do
 
     m =
       model(url,
-        tool_profile: :openrouter_chat_tools_v1,
+        profile: :openrouter_chat_tools_v1,
         model: %{
           provider: :openrouter,
           id: "stream-gate",
@@ -568,7 +577,7 @@ defmodule ExAgent.ReqLLMStreamTest do
 
     assert Message.Response.text(response) == "hello world"
     assert response.finish_reason == :stop
-    assert response.continuation["version"] == 2
+    assert response.continuation["version"] == 5
     assert response.usage.accounting["quality"] == "normalized"
     assert response.usage.accounting["provider_presence"] == "unknown"
     refute_receive {:request, _, _}, 0
@@ -759,7 +768,7 @@ defmodule ExAgent.ReqLLMStreamTest do
       response =
         Enum.find(result.messages, &match?(%Message.Response{finish_reason: :tool_calls}, &1))
 
-      assert response.continuation["version"] == 2
+      assert response.continuation["version"] == 5
       assert response.continuation["arguments_codec"] == "exagent.arguments/1"
       assert Message.from_json(Message.to_json(result.messages)) == {:ok, result.messages}
 
@@ -1102,7 +1111,7 @@ defmodule ExAgent.ReqLLMStreamTest do
              |> Enum.to_list()
 
     assert [{:error, %ExAgent.RequestError{reason: {:unsupported, :streaming}}}] =
-             stream(model(url, tool_profile: nil)) |> Enum.to_list()
+             stream(model(url, profile: :text_v1)) |> Enum.to_list()
 
     refute_receive {:request, ^peer, _}, 20
   end

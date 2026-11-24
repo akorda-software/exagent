@@ -55,8 +55,7 @@ defmodule ExAgent.ReqLLMOutputTest do
       },
       api_key: "synthetic",
       base_url: url,
-      tool_profile: :chat_tools_v1,
-      output_profile: :chat_json_schema_v1,
+      profile: :chat_tools_v1,
       total_timeout: 5000
     )
   end
@@ -342,7 +341,13 @@ defmodule ExAgent.ReqLLMOutputTest do
       | http_options: [adapter: ExAgent.Test.ReqTransport.bind(transport)]
     }
 
-    agent = ExAgent.new(model: %{base | output_profile: nil}, output: Empty, output_mode: :native)
+    text = %{base | profile: :text_v1}
+
+    assert_raise ArgumentError, ~r/does not support output_mode :native/, fn ->
+      ExAgent.new(model: text, output: Empty, output_mode: :native)
+    end
+
+    agent = %{ExAgent.new(model: text, output: Empty) | output_mode: :native}
 
     assert {:error,
             %RunError{reason: {:unsupported, :native_output}, partial: %{request_count: 0}}} =
@@ -378,8 +383,7 @@ defmodule ExAgent.ReqLLMOutputTest do
     messages = [Message.new_request([%Part.User{content: "test"}])]
 
     for incompatible <- [
-          %{base | output_profile: :unknown},
-          %{base | tool_profile: nil},
+          %{base | profile: :text_v1},
           %{base | provider_options: [openai_json_schema_strict: true]},
           %{base | model: put_in(base.model, [:capabilities, :tools, :strict], true)},
           %{base | model: put_in(base.model, [:capabilities, :reasoning, :enabled], true)}

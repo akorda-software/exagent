@@ -110,7 +110,7 @@ defmodule ExAgent.ReqLLMProviderDefaultsTest do
     assert {:error, @reason} = Adapter.continuation_binding(model)
     assert {:error, :invalid_model_continuation_binding} = Model.continuation_binding(model)
 
-    if model.tool_profile do
+    if model.profile != :text_v1 do
       assert [{:error, %RequestError{reason: @reason}}] =
                model |> Model.request_stream(messages(), nil, params()) |> Enum.to_list()
     end
@@ -136,13 +136,13 @@ defmodule ExAgent.ReqLLMProviderDefaultsTest do
         capabilities: %{tools: %{enabled: true}, reasoning: reasoning},
         extra: %{wire: %{protocol: "openai_chat"}}
       },
-      tool_profile:
+      profile:
         cond do
-          kind == :plain -> nil
+          kind == :plain -> :text_v1
           router? -> :openrouter_chat_tools_v1
           true -> :chat_tools_v1
         end,
-      reasoning_mode: if(none?, do: :none),
+      reasoning_mode: :disabled,
       api_key: "synthetic-instance",
       base_url: url,
       total_timeout: 5000

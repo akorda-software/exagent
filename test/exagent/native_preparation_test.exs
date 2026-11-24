@@ -127,8 +127,7 @@ defmodule ExAgent.NativePreparationTest do
         },
         api_key: "synthetic",
         base_url: "https://fixture.invalid/v1",
-        tool_profile: :chat_tools_v1,
-        output_profile: :chat_json_schema_v1
+        profile: :chat_tools_v1
       )
 
     for mode <- [:sync, :stream_text, :run_stream] do

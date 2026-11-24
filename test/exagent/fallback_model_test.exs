@@ -957,7 +957,7 @@ defmodule ExAgent.FallbackModelTest do
              Model.continuation_binding(fallback([tools, tools]))
 
     # Strict accounting rejects :normalized, so it must not hide behind :unknown.
-    normalized = ReqLLM.new(model: spec("model-a"), tool_profile: :chat_tools_v1)
+    normalized = ReqLLM.new(model: spec("model-a"), profile: :chat_tools_v1)
     assert %{accounting_quality: :normalized} = Model.profile(fallback([normalized, tools]))
     assert %{accounting_quality: :unknown} = Model.profile(fallback([tools, tools]))
 
@@ -1156,7 +1156,7 @@ defmodule ExAgent.FallbackModelTest do
       Keyword.merge(
         [
           model: spec(id),
-          tool_profile: :chat_tools_v1,
+          profile: :chat_tools_v1,
           api_key: "synthetic",
           base_url: "https://fixture.invalid/v1",
           http_options: [adapter: transport]

@@ -1,43 +1,34 @@
 defmodule ExAgent.ModelProfile do
   @moduledoc """
-  Declaration of what a given model/provider supports, so callers
-  and future capabilities can negotiate gracefully per model — e.g. whether the
-  provider can do native JSON-schema output, forced tool calls, or extended
-  thinking.
+  The capabilities a model declares, so the core rejects what it cannot do
+  instead of silently downgrading.
 
-  Every model returns one via the optional `c:ExAgent.Model.profile/1`
-  callback; providers that don't implement it get conservative defaults: extra
-  capabilities are not negotiated until explicitly declared. Basic text needs
-  no capability flag.
+  Every model returns one through the optional `c:ExAgent.Model.profile/1`
+  callback; a model without it gets the conservative defaults below. Basic text
+  needs no capability flag, and streaming is the optional
+  `c:ExAgent.Model.request_stream/4` callback, not a flag.
 
-  The core enforces `supports_tools` for function tools and tool-based structured
-  output. It rejects unsupported requirements instead of silently downgrading.
-  Native JSON and thinking flags remain advisory for features not selected by
-  the current tool-output mode; `supports_json_schema_output: false` therefore
-  does not disable Ecto output through a tool. Streaming requires the optional
-  model callback and is not required for a synchronous custom model.
+  - `supports_tools` — function tools and tool-based structured output.
+  - `supports_json_schema_output` — `output_mode: :native`. It does not disable
+    Ecto output through a tool.
+  - `accounting_quality` — the usage contract for preflight. `:exact` is an
+    exact host counter, `:normalized` and `:estimated` are qualified provider
+    reports that cannot satisfy strict metric limits, and the default
+    `:unknown` permits the operation and checks the actual report before later
+    effects. None of them promises provider presence or available pricing.
 
-  `accounting_quality` declares a known metric contract for preflight: `:normalized`
-  cannot satisfy strict metric thresholds. The default `:unknown` permits the
-  operation and checks its actual host report before subsequent effects; it is
-  not a guarantee of provider presence or available pricing.
+  `ExAgent.Models.Fallback` intersects the three fields over its candidates.
   """
-
-  @type output_mode :: :text | :tool | :native | :prompted | :auto
 
   defstruct supports_tools: false,
             supports_json_schema_output: false,
-            supports_json_object_output: false,
-            supports_thinking: false,
-            default_output_mode: :tool,
             accounting_quality: :unknown
+
+  @type accounting_quality :: :exact | :normalized | :estimated | :unknown
 
   @type t :: %__MODULE__{
           supports_tools: boolean(),
           supports_json_schema_output: boolean(),
-          supports_json_object_output: boolean(),
-          supports_thinking: boolean(),
-          default_output_mode: output_mode(),
-          accounting_quality: :unknown | :reported | :normalized
+          accounting_quality: accounting_quality()
         }
 end

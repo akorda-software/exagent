@@ -2412,7 +2412,7 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp same_binding(previous, current) do
-    if Map.get(previous, "model_binding") === current["model_binding"],
+    if ExAgent.Model.binding_match?(Map.get(previous, "model_binding"), current["model_binding"]),
       do: :ok,
       else: {:error, :continuation_model_binding_changed}
   end

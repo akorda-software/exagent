@@ -270,7 +270,7 @@ defmodule ExAgent.R2BaseContractTest do
     assert %ModelProfile{
              supports_tools: false,
              supports_json_schema_output: false,
-             supports_json_object_output: false
+             accounting_quality: :unknown
            } = ExAgent.Model.profile(model)
 
     tool =

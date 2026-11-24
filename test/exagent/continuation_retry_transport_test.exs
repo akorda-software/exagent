@@ -19,7 +19,7 @@ defmodule ExAgent.ContinuationRetryTransportTest do
           model: @specification,
           api_key: "synthetic",
           base_url: url,
-          tool_profile: :chat_tools_v1
+          profile: :chat_tools_v1
         )
 
       messages = [Message.new_request([%Message.Part.User{content: "synthetic"}])]
@@ -61,12 +61,13 @@ defmodule ExAgent.ContinuationRetryTransportTest do
         model: @specification,
         api_key: "synthetic",
         base_url: "http://127.0.0.1:1/v1",
+        profile: :text_v1,
         http_options: [adapter: ExAgent.Test.ReqTransport.bind(adapter)]
       )
 
     messages = [Message.new_request([%Message.Part.User{content: "synthetic"}])]
 
-    for candidate <- [model, %{model | tool_profile: :chat_tools_v1}],
+    for candidate <- [model, %{model | profile: :chat_tools_v1}],
         key <- ["key\r\ninjected: value", ""] do
       assert {:error, _} =
                Model.request(candidate, messages, %ModelSettings{}, %ModelRequestParameters{

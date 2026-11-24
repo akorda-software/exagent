@@ -146,7 +146,7 @@ defmodule ExAgent.ConsolidationProbe do
           },
           api_key: "synthetic",
           base_url: "http://127.0.0.1:#{port}/v1",
-          tool_profile: :chat_tools_v1
+          profile: :chat_tools_v1
         )
 
       send(self(), control)

@@ -112,7 +112,7 @@ defmodule ExAgent.OutputSchemaContractTest do
               extra: %{wire: %{protocol: "openai_chat"}}
             },
             api_key: "offline",
-            tool_profile: :chat_tools_v1
+            profile: :chat_tools_v1
           )
 
         agent = ExAgent.new(model: model, output: unquote(schema_module))

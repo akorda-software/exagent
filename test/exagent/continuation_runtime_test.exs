@@ -2344,7 +2344,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
         },
         api_key: "synthetic-key",
         base_url: "https://fixture.invalid/v1",
-        tool_profile: :chat_tools_v1,
+        profile: :chat_tools_v1,
         http_options: [adapter: ExAgent.Test.ReqTransport.bind(adapter)]
       )
 

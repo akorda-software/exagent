@@ -160,7 +160,32 @@ defmodule DocumentationProbe do
   end
 
   test "model guide resolves configuration without requests and bounds the local run" do
-    for heading <- ["## Resolve a text model", "## Configure Chat tools and streaming"] do
+    tool =
+      ExAgent.Tool.new(
+        name: "noop",
+        parameters_json_schema: %{"type" => "object"},
+        call: fn _ctx, _args -> "ok" end
+      )
+
+    {agent, _, diagnostics} =
+      evaluate(
+        block("docs/guides/models-and-limits.md", "## Connect a catalogue model in one line"),
+        tools: [tool]
+      )
+
+    assert %ExAgent.Models.ReqLLM{
+             profile: :anthropic_messages_v1,
+             credentials: :environment,
+             api_key: nil
+           } = agent.model
+
+    clean!(diagnostics)
+
+    # The catalogue declares Responses for gpt-4o-mini; the explicit map, Chat.
+    for {heading, profile} <- [
+          {"## Resolve a model with instance credentials", :openai_responses_v1},
+          {"## Configure an explicit endpoint", :chat_tools_v1}
+        ] do
       snippet = block("docs/guides/models-and-limits.md", heading)
 
       snippet =
@@ -169,10 +194,7 @@ defmodule DocumentationProbe do
       {_, bindings, diagnostics} = evaluate(snippet)
       model = Keyword.fetch!(bindings, :model)
       assert ExAgent.Model.model_name(model) == "gpt-4o-mini"
-
-      if heading == "## Configure Chat tools and streaming",
-        do: assert(model.tool_profile == :chat_tools_v1)
-
+      assert model.profile == profile
       clean!(diagnostics)
     end
 
@@ -183,7 +205,7 @@ defmodule DocumentationProbe do
     {model, _, diagnostics} = evaluate(snippet)
     profile = ExAgent.Model.profile(model)
     assert profile.supports_tools and profile.supports_json_schema_output
-    assert model.reasoning_mode == :none
+    assert %{profile: :chat_tools_v1, reasoning_mode: :disabled} = model
     clean!(diagnostics)
 
     {1, bindings, diagnostics} =
@@ -469,7 +491,7 @@ defmodule DocumentationProbe do
     snippet = block("README.md", "### Tools with derived schemas")
     snippet = replace!(snippet, ~s|System.fetch_env!("OPENAI_API_KEY")|, ~s("synthetic-doc-key"))
     {model, _, diagnostics} = evaluate(snippet)
-    assert %ExAgent.Models.ReqLLM{tool_profile: :chat_tools_v1} = model
+    assert %ExAgent.Models.ReqLLM{profile: :chat_tools_v1} = model
     assert ExAgent.Model.model_name(model) == "gpt-4o-mini"
     assert ExAgent.Model.profile(model).supports_tools
     assert {:ok, ^model} = ExAgent.Model.resolve(model)

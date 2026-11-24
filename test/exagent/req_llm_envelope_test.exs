@@ -126,7 +126,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
       Keyword.merge(
         [
           model: spec(),
-          tool_profile: :chat_tools_v1,
+          profile: :chat_tools_v1,
           api_key: "synthetic",
           base_url: "https://fixture.invalid/v1",
           http_options: [adapter: ExAgent.Test.ReqTransport.bind(transport, fixture_adapter)]
@@ -394,7 +394,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     response =
       Enum.find(result.messages, &match?(%Message.Response{parts: [_, %Part.ToolCall{} | _]}, &1))
 
-    assert response.continuation["version"] == 2
+    assert response.continuation["version"] == 5
     assert response.continuation["arguments_codec"] == "exagent.arguments/1"
     assert Message.from_json(Message.to_json([response])) == {:ok, [response]}
   end
@@ -778,7 +778,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     assert_receive {:request, 0, _, automatic}
     refute Map.has_key?(automatic, "prompt_cache_key")
 
-    other = model([], model: %{spec() | provider: :groq}, tool_profile: nil, prompt_cache: true)
+    other = model([], model: %{spec() | provider: :groq}, profile: :text_v1, prompt_cache: true)
 
     assert {:error, %ExAgent.RequestError{reason: {:unsupported, :prompt_cache}}} =
              Model.request(other, [prompt()], nil, %ModelRequestParameters{})
@@ -818,7 +818,15 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
           put_in(spec(), [:capabilities, :reasoning, :enabled], true),
           %{spec() | provider: :google}
         ] do
-      assert {:error, _} = Model.request(model([], model: model_spec), [prompt()], nil, params())
+      # A profile the catalogue contradicts now fails at construction.
+      result =
+        try do
+          Model.request(model([], model: model_spec), [prompt()], nil, params())
+        rescue
+          ArgumentError -> {:error, :construction}
+        end
+
+      assert {:error, _} = result
       refute_receive {:request, _, _, _}, 0
     end
 

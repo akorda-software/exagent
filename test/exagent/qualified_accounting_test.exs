@@ -299,8 +299,6 @@ defmodule ExAgent.QualifiedAccountingTest do
       assert result.usage.accounting["quality"] == "normalized"
       assert result.usage.accounting["provider_presence"] == "unknown"
       assert result.usage.accounting["version"] == 1
-      assert result.usage_status == :complete
-
       # ReqLLM 1.28 keeps a sparse counter; 1.27 dropped the whole sparse map.
       expected =
         case wire do
@@ -308,7 +306,15 @@ defmodule ExAgent.QualifiedAccountingTest do
           _ -> {0, 0}
         end
 
-      assert {result.usage.input_tokens, result.usage.output_tokens} == expected
+      # Zero input and zero output alongside output is unknown, never zero.
+      if expected == {0, 0} do
+        assert result.usage_status == :partial
+        assert {result.usage.input_tokens, result.usage.output_tokens} == {nil, nil}
+        assert result.usage.accounting["availability"]["input"] == "unavailable"
+      else
+        assert result.usage_status == :complete
+        assert {result.usage.input_tokens, result.usage.output_tokens} == expected
+      end
     end
   end
 

@@ -74,7 +74,7 @@ defmodule ExAgent.ReqLLMLossBoundaryTest do
             model: @specification,
             api_key: "synthetic",
             base_url: url,
-            tool_profile: :chat_tools_v1
+            profile: :chat_tools_v1
           )
 
         options =

@@ -379,7 +379,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - Opciones: `output: :text | ModuloEcto` (sin alias), `output_mode: :tool | :native`, `output_retries` (por defecto 1) y `output_validators: [fn output, ctx]`. `:text` con `:native` o un `output` que no es módulo Ecto cargado → `ArgumentError` en `new/1`.
   - `:text`: si la respuesta llega vacía, reintenta con "Please respond.".
   - Ecto + `:tool`: crea la tool sintética `final_result`, cuyos argumentos valida JSV contra el esquema anunciado y después `OutputSchema.validate/2`. Un fallo produce un `Part.Retry` con `tool_call_id`. Gana la primera llamada de salida; las demás y sus hermanas reciben un stub `:not_executed`.
-  - Ecto + `:native`: el esquema viaja en `params.output_object`. El texto debe ser un objeto JSON estricto, con claves únicas y sin fences ni reparación. Se valida con JSV contra el esquema anunciado y después con el changeset. Exige `supports_json_schema_output: true`; en ReqLLM, `output_profile: :chat_json_schema_v1`.
+  - Ecto + `:native`: el esquema viaja en `params.output_object`. El texto debe ser un objeto JSON estricto, con claves únicas y sin fences ni reparación. Se valida con JSV contra el esquema anunciado y después con el changeset. Exige `supports_json_schema_output: true`; en ReqLLM, los perfiles `:chat_tools_v1` y `:openai_responses_v1`.
   - Los validadores del host corren después del esquema y del changeset:
     - `:ok` acepta y `{:ok, nuevo}` reemplaza la salida.
     - `{:retry, msg}` y `raise ModelRetry` piden otro intento.
@@ -520,51 +520,46 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - `"test"` y `"test:label"` dan un modelo Test.
   - Un string, un mapa, una tupla o un `%LLMDB.Model{}` pasan por `ReqLLM.model/1` y `Models.ReqLLM.new/1`. Rechaza opciones duplicadas y nunca lee credenciales del entorno.
   - Un spec que no resuelve en `ExAgent.new/1` → `ArgumentError` sobre `:model`.
-  - La presencia en el catálogo no habilita tools ni streaming.
+  - `ExAgent.new(model: "proveedor:id")` sin credenciales marca la instancia `credentials: :environment`: la clave se lee en cada petición con `ReqLLM.Keys` (config `:req_llm`, después la variable del proveedor) y nunca se guarda en el struct, el binding ni un snapshot. Si falta, `:missing_credentials` antes del IO con la variable en `body`.
+  - `ExAgent.new/1` llama a `Models.ReqLLM.check_definition!/3`: tools en un perfil sin tools u `output_mode: :native` en un perfil sin native → `ArgumentError` con modelo, perfil y alternativa.
 
 *Models.ReqLLM.*
-- `new/1` (`:model` obligatoria) valida sin IO claves, tipos y enumeraciones (`api_key`/`auth_token` binarios, `base_url`, `total_timeout` positivo, perfiles, `reasoning_*`, `prompt_cache`, `foreign_history`, `provider_options` y `http_options` keyword) con `ArgumentError`. Los guards previos al IO siguen activos para structs actualizados y para lo que depende del modelo resuelto o de la petición.
-- Campos: `model`, `api_key` o `auth_token` (solo Anthropic, como OAuth bearer), `base_url`, `total_timeout`, `tool_profile`, `output_profile`, `reasoning_mode`, `reasoning_effort`, `prompt_cache`, `foreign_history` (`:reject` por defecto o `:portable`), `provider_options` y `http_options` (`:adapter`, `:receive_timeout`).
-- Perfiles:
-  - Sin perfil: texto buffered, sin tools ni stream.
-  - `:chat_tools_v1`: provider `:openai`, `extra.wire.protocol: "openai_chat"`, `tools.enabled` sin strict y `provider_options: []`.
-  - `:openrouter_chat_tools_v1`: provider `:openrouter`, el mismo wire, más `openrouter_provider` acotado (order/only/ignore con 1..32 ids, allow_fallbacks, require_parameters) y los campos de atribución `app_title`/`app_referer`.
-  - `output_profile: :chat_json_schema_v1`: solo con `:chat_tools_v1` en modo nil o `:none`. Envía un `response_format` json_schema con `strict: false`.
-- `reasoning_mode`:
-  - `nil` exige `reasoning.enabled == false`.
-  - `:none` exige reasoning enabled, effort con `"none"` y `thinking.disable_supported`. Envía `reasoning_effort: none`, exige temperature nil y limita max_tokens a 1..4096 (4096 por defecto). En OpenAI va como `max_completion_tokens` y en OpenRouter como `max_tokens`.
-  - `:enabled` solo existe en OpenRouter. Guarda y reenvía `reasoning_details` y las partes Thinking sin transformarlas, y sustituye todo tool_choice forzado por `auto`. Admite `reasoning_effort` (`:minimal`..`:xhigh`) validado contra los valores declarados.
-- `tool_choice`:
-  - `final_step` con output tool: esa tool por nombre.
-  - `final_step` con function tools y texto permitido: `none`.
-  - Texto permitido: `auto`.
-  - En otro caso: `required`.
+- `new/1` (`:model` obligatoria) valida sin IO claves, tipos y enumeraciones (`api_key`/`auth_token` binarios, `base_url`, `total_timeout` en 1..300 000, `profile`, `reasoning_*`, `prompt_cache`, `foreign_history`, `provider_options` y `http_options` keyword) con `ArgumentError`, resuelve el catálogo en local y guarda `profile` y `reasoning_mode` concretos. Los guards previos al IO siguen activos para structs actualizados y para lo que depende del modelo resuelto o de la petición.
+- Campos: `model`, `api_key` o `auth_token` (solo Anthropic, como OAuth bearer), `base_url`, `profile` (`:auto` por defecto), `reasoning_mode`, `reasoning_effort`, `total_timeout` (120 000), `prompt_cache`, `foreign_history` (`:reject` por defecto o `:portable`), `provider_options`, `http_options` (`:adapter`, `:receive_timeout`) y `credentials` (`:instance` | `:environment`, interno).
+- Perfiles. `:auto` usa el proveedor y el wire que declara el catálogo (el que ReqLLM normaliza: stock declara `openai_responses` para los ids OpenAI que enruta a Responses), nunca el nombre. Un perfil explícito debe coincidir o ser `:text_v1`.
+  - `:chat_tools_v1`: `:openai` con wire `openai_chat`, `tools.enabled` sin strict y `provider_options: []`. Native con `response_format` json_schema `strict: false`. Solo `:disabled`.
+  - `:openrouter_chat_tools_v1`: `:openrouter` (wire nil u `openai_chat`), más `openrouter_provider` acotado (order/only/ignore con 1..32 ids, allow_fallbacks, require_parameters) y `app_title`/`app_referer`. Sin native. Ambos modos.
+  - `:openai_responses_v1`: `:openai` con wire `openai_responses`. Siempre `store: false`, `include: ["reasoning.encrypted_content"]` con reasoning y nunca `previous_response_id`. `max_tokens` viaja como `max_completion_tokens` (≥ 16). Un `status` distinto de `completed` es terminal incompleto (`failed` → `:error`, el resto → `:incomplete`): stock lo leería como stop. Native con `text.format` `strict: false`. Sin sampling (temperature, top_p y penalties rechazan). Ambos modos.
+  - `:anthropic_messages_v1`: `:anthropic`. Sin native en 3.0. Ambos modos; con thinking, todo tool_choice forzado pasa a `auto` (stock desactivaría el thinking) y un presupuesto fijo que no cabe en `max_tokens` → `{:unsupported, :thinking_budget}`.
+  - `:text_v1`: cualquier otro proveedor (Google incluido en 3.0) u `:openai` sin wire. Texto buffered, sin tools ni stream; su binding es nil. `:gemini_v1` queda reservado para 3.1.
+- `reasoning_mode` (`:disabled | :enabled`, nunca nil):
+  - Omitido: `:disabled` si el modelo puede apagarlo (`reasoning.enabled != true`, `effort` con `"none"` y `thinking.disable_supported` en Chat/OpenRouter/Responses, `thinking.disable_supported` en Anthropic) y `:enabled` si no. Un `:disabled` no admitido o `:enabled` en un perfil que no reenvía reasoning → `ArgumentError`.
+  - `:disabled` envía el control de apagado del catálogo (`reasoning_effort: none`, el tipo de thinking apagado de Anthropic) sin prometer cero thinking; lo que el proveedor devuelva se conserva. En Chat/OpenRouter exige temperature nil y limita max_tokens a 1..4096 (4096 por defecto); en OpenAI va como `max_completion_tokens` y en OpenRouter como `max_tokens`. Chat rechaza reasoning expuesto.
+  - `:enabled` guarda y reenvía el reasoning del proveedor sin transformarlo. `reasoning_effort` es un string de `effort.values` (`minimal`..`max`) y exige `:enabled`.
 - Opciones que el adapter fija siempre: `max_retries: 0`, `json_repair: false`, `strict: false`, callbacks noop, `telemetry: [payloads: :none]`, `on_unsupported: :error`, `redirect: false` y `total_timeout: :infinity` interno.
 - Timeouts:
   - receive: `ModelSettings.timeout`, si no `http_options[:receive_timeout]`, si no 60 000 ms, siempre acotado por el plazo restante.
-  - `total_timeout` en buffered: nil hereda `:req_llm, :total_timeout` (∞).
-  - `total_timeout` en stream: nil es 60 000 ms; un valor explícito debe estar en 1..300 000.
+  - `total_timeout`: 120 000 ms por defecto en buffered y en stream, 1..300 000; no hereda `config :req_llm`.
   - El guardian aplica `min(deadline del run, plazo de la operación)`.
-- Stream: solo con perfil de tools, sin `http_options[:adapter]` y con `max_tokens` de 1..4096 (4096 por defecto).
+- Stream: solo con perfil de tools, sin `http_options[:adapter]` y con `max_tokens` de 1..4096 (4096 por defecto). El `on_thinking` stock alimenta `{:thinking_delta, text}` dentro de los mismos límites.
 - Entrada: texto o partes `text`/`image_url`/`image`/`file`. Una imagen exige la modalidad `:image`. Un PDF exige la modalidad `:pdf` y un provider openrouter, anthropic o google.
 - `prompt_cache`:
   - OpenRouter: `true` o `[ttl: "5m" | "1h"]` añade `cache_control` al último mensaje system y al último mensaje.
   - OpenAI: `[key: k]` envía `prompt_cache_key`.
   - El resto de providers lo rechaza. No forma parte del binding.
 - Errores: siempre `%RequestError{}`.
-  - Antes del IO, `provider: :req_llm` con `reason` del vocabulario `{:invalid_option, f}`, `{:unsupported_options, kind}`, `{:unsupported, what}`, `:missing_credentials`, `:invalid_base_url`, `:invalid_tool_arguments`, `{:continuation_mismatch, :target | :routing | :mode}`, `{:stream_limit, :chunks | :chunk_bytes | :response_bytes}` o `{:observability_conflict, :req_llm_bridge}`.
+  - Antes del IO, `provider: :req_llm` con `reason` del vocabulario `{:invalid_option, f}`, `{:unsupported_options, kind}`, `{:unsupported, what}` (`what` incluye `:streaming`, `:profile`, `:request_part`, `:modality` y `:thinking_budget`), `:missing_credentials`, `:invalid_base_url`, `:invalid_tool_arguments`, `{:continuation_mismatch, :target | :routing | :mode}`, `{:stream_limit, :chunks | :chunk_bytes | :response_bytes}` o `{:observability_conflict, :req_llm_bridge}`.
   - Del proveedor: `reason: :model_request_failed` con `status`, `retry_after_ms` y `transport`, o bien `{:timeout, :total}`.
   - Un finish distinto de stop/tool_calls da `{:incomplete_response, finish}`, con `partial_response` validada o nil.
 
 *Formatos persistidos.*
-- `Response.continuation` (JSON con claves cerradas):
-  - v1: `{version, provider, model, endpoint, message_metadata, reasoning_details[7 claves]}`.
-  - v2: v1 + `arguments_codec: "exagent.arguments/1"`, con perfil de tools.
-  - v3: v2 + `reasoning_mode: "none"`, para OpenAI none.
-  - v4: v2 + `reasoning_mode: disabled | none | enabled` + `routing`, para OpenRouter.
+- `Response.continuation` (JSON con claves cerradas). Solo se escribe v5:
+  - v5: `{version, profile, provider, model, endpoint, reasoning_mode, reasoning_effort, routing, arguments_codec, message_metadata, reasoning_details, reasoning}`, con `reasoning: [item]` de `kind` `"anthropic_thinking"` (texto y `signature`), `"anthropic_redacted"` (`data`), `"responses_reasoning"` (`id`, `encrypted_content`, `summary`) o `"gemini_signature"` (reservado). Cuenta en la retención post-decode.
+  - Lectores de 2.x: v1 `{version, provider, model, endpoint, message_metadata, reasoning_details[7 claves]}` (texto), v2 = v1 + `arguments_codec` (Chat), v3 = v2 + `reasoning_mode: "none"` (OpenAI none) y v4 = v2 + `reasoning_mode` + `routing` (OpenRouter). `Continuation.identity/1` los lee en el vocabulario v5: perfil por versión, `none` → `disabled` atado al hecho de catálogo que usó, esfuerzo sin binding.
+- Regla única de historia: una respuesta es nativa si su continuación es válida y su identidad coincide (perfil, proveedor, modelo y endpoint → `:target`; routing → `:routing`; modo o esfuerzo → `:mode`). Una respuesta sin continuación con solo texto se acepta (no pierde nada); cualquier otra es ajena: `{:continuation_mismatch, clase}` con `:reject` o texto y tool calls sin reasoning con `:portable`.
 - `ToolCall.metadata["arguments_codec"]`. El historial guarda los argumentos lógicos tal como los envió el modelo (aunque no cumplan el schema o nombren una tool no ofrecida) y el sobre se aplica al proyectar; solo exige un objeto JSON.
-- Binding ReqLLM v1: `adapter: "req_llm"`, provider, model, endpoint efectivo, tool_profile, output_profile y reasoning_mode, más `capabilities` en none/OpenRouter y `routing` en OpenRouter. Sin perfil y con modo nil, el binding es nil.
-- Binding Fallback: `{"adapter": "exagent.fallback", "version": 1, "models": [...]}`.
+- Binding ReqLLM v2: `version: 2, adapter: "req_llm"`, provider, model, endpoint efectivo, `profile`, `reasoning_mode` (`"disabled"`|`"enabled"`), `reasoning_effort`, `capabilities` (en los perfiles Chat, los hechos de catálogo de los que depende su wire, como en 2.x) y `routing` en OpenRouter. `:text_v1` no tiene binding (nil). El v1 de 2.x se lee canonicalizado (`Model.binding_match?/2`: `tool_profile` → `profile`, nil o `"none"` → `"disabled"`, sin `output_profile`) y se retira en 4.0.
+- Binding Fallback v2: `{"adapter": "exagent.fallback", "version": 2, "models": [...]}`; el v1 se lee canonicalizando cada candidato.
 - ReqLLM marca `Usage.accounting` v1 con `source: "req_llm"` y `quality: "normalized"`. El coste en USD del proveedor se convierte una vez a céntimos estimados.
 
 *Models.Fallback.*
@@ -603,19 +598,20 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Una vista y una interacción por enumeración. Los deltas son provisionales: solo el terminal validado autoriza tools u output.
 - Límites postdecode del stream: 4096 chunks, 64 KiB por chunk y 1 MiB en total (`external_size`), con una delta sin ACK. No hay cota predecode ni backpressure de extremo a extremo.
 - Unos `provider_options` por defecto no vacíos (en la config de la app o en `extra`) rechazan con `{:unsupported_options, :provider_defaults}`: eludirían la allowlist y el binding.
-- Anthropic rechaza thinking, reasoning distinto de false, historial con Response y bloques redacted: la continuación canónica no puede hacer su round-trip.
+- Anthropic reenvía `thinking` con su `signature` y `redacted_thinking` con su `data` byte a byte desde la continuación, con el mismo `tool_use.input`. `:text_v1` explícito sobre Anthropic conserva el guard 2.x (sin thinking ni historial con Response).
+- Responses: solo un `status: "completed"` autoriza tools u output; stock lee cualquier otro status como stop.
 - En native, un refusal expuesto rechaza. No se promete detectar un refusal que stock haya borrado.
 - El accounting de ReqLLM es `normalized` porque la API pública no distingue ausente de cero. Los límites strict lo rechazan antes del IO.
 - `Retry-After` es un mínimo y no se recorta al techo de backoff (RFC 9110). El plazo se comprueba antes de cada preflight y antes de despachar.
 
 **Decisiones vigentes.**
 - ReqLLM oficial stock como backend general único, sin fork, vendor, parche, parser wire propio ni runtime Jido. Así se retira responsabilidad duplicada; lo que stock pierde queda cerrado antes del IO.
-- Las capacidades se declaran con un perfil explícito y metadata verdadera, nunca por catálogo o nombre: una spec válida no certifica tools ni streaming.
-- Credenciales por instancia, sin lectura del entorno, para que el ownership sea explícito.
+- El perfil sale del proveedor y del wire que declara el catálogo, nunca del nombre: una spec válida no certifica que el endpoint cumpla.
+- Credenciales por instancia, sin lectura del entorno, para que el ownership sea explícito. La única excepción es la forma de una línea de `ExAgent.new/1`, que lee la clave por petición y no la guarda.
 - Las instrucciones salen solo de los mensajes. Así no se duplican ni reaparece contenido que un hook retiró.
 - Con tools se añade una única guía system sobre el sobre: mejora el cumplimiento sin reparar ni relajar.
-- El output native es opt-in y separado (`output_profile` + `output_mode: :native`), con `strict: false` y el changeset como autoridad final. No hay fallback a tool.
-- `reasoning_mode` es explícito: `:none` desactiva el razonamiento con evidencia de capacidad y `:enabled` solo existe en OpenRouter, con replay intacto y tool_choice `auto` (Claude 5.x rechaza el forzado).
+- El output native es opt-in (`output_mode: :native`) y propiedad del perfil (Chat y Responses), con `strict: false` y el changeset como autoridad final. No hay fallback a tool.
+- `reasoning_mode` siempre está resuelto y guardado: `:disabled` con evidencia de capacidad y `:enabled` con replay intacto y tool_choice `auto` en OpenRouter y en Anthropic con thinking.
 - La continuación es versionada y existe un binding estático por instancia: un codec de app no puede ocultar un cambio de destino.
 - Un terminal incompleto (`{:incomplete_response, f}`) tiene prioridad sobre un fallo de proyección, sin inventar uso.
 - El uso es normalizado con cobertura y el coste es una estimación en céntimos. El modo `estimated` es opt-in y exige un `request_limit` finito.
@@ -1308,6 +1304,31 @@ Una entrada por decisión de contrato tomada desde la 3.0, la más reciente
 arriba. Formato: título con fecha, y luego problema, decisión, alternativas
 descartadas, impacto y migración, y evidencia (§2.2), en 5–15 líneas. Las
 decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/design-history.md).
+
+### 2026-11-24 — Modelos multiproveedor: perfil por catálogo, reasoning y continuación v5 (K7.1–K7.4)
+
+- **Problema:** tools y stream solo existían con `:openai`/`:openrouter` y un wire `openai_chat` explícito, así
+  que ningún spec de catálogo tenía tools; Anthropic estaba bloqueado incluso en texto multiturno; un modelo
+  real pedía ~15 líneas; `reasoning_mode` mezclaba `nil` y `:none`; buffered heredaba `:infinity` y stream
+  60 s; Fallback solo saltaba el mismatch de destino y la regla sin continuación cambiaba por perfil.
+- **Decisión:** `profile: :auto` resuelto en `new/1` desde proveedor + wire declarado (el normalizado por
+  stock), nunca el nombre, y guardado; perfiles nuevos `:openai_responses_v1` (sin estado: `store: false`,
+  cifrado reenviado, `max_completion_tokens`, solo `completed` autoriza) y `:anthropic_messages_v1` (thinking
+  firmado byte a byte, `auto` con thinking, presupuesto que no cabe rechaza); `:gemini_v1` reservado.
+  `reasoning_mode :disabled | :enabled` siempre resuelto, esfuerzo string; `total_timeout` 120 s en ambos
+  modos; una regla de continuación con tres clases que Fallback salta; capacidades estáticas en
+  `ExAgent.new/1`; credenciales por petición solo en la forma de una línea; binding v2 y continuación v5
+  con lectores v1–v4 y binding v1 canonicalizado.
+- **Alternativas:** parser o fork (prohibido); capacidades por nombre (se rompe con cada modelo); un perfil
+  genérico que confíe en stock (ocultaría `store`, el tool_choice forzado y la pérdida de argumentos);
+  `:portable` por defecto (Fallback dejaría de saltar); mantener `tool_profile` y `output_profile`.
+- **Impacto y migración:** `[Unreleased]` del changelog y `guides/migration.md` (2.x → 3.0, modelos). Sin
+  downgrade: 2.x no lee v5 ni el binding v2. Los ids OpenAI que stock enruta a Responses cambian de perfil;
+  una conversación de texto 2.x sigue con `profile: :text_v1`. Pendiente: Gemini (K7.5) y salida/`Result`
+  (K7.6) a 3.1 o tras K5; cualificación real por perfil (K7.7) en G3 con autorización.
+- **Evidencia:** `req_llm_profile_contract_test.exs` (K7.1/K7.2), `req_llm_profiles_test.exs` (R1.2 por
+  perfil en `:buffered`, `:stream` y `:fragmented`, K7.3/K7.4), suites ReqLLM migradas,
+  `published_continuation_restore_test.exs` y `bin/check --partitions 9`.
 
 ### 2026-11-23 — Capability v2: paquete, hooks por fases y `ModelRequest` (K4)
 

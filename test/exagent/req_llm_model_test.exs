@@ -170,7 +170,12 @@ defmodule ExAgent.ReqLLMModelTest do
       )
 
     model = model([first, text("finished")])
-    agent = ExAgent.new(model: model, tools: [tool(self())])
+
+    assert_raise ArgumentError, ~r/does not support tools/, fn ->
+      ExAgent.new(model: model, tools: [tool(self())])
+    end
+
+    agent = %{ExAgent.new(model: model) | tools: [tool(self())]}
     assert {:error, _} = ExAgent.run(agent, "lookup twice")
     refute_receive {:effect, _}, 0
     refute_receive {:http, _, _, _}, 0
@@ -258,7 +263,7 @@ defmodule ExAgent.ReqLLMModelTest do
           [%{"type" => "video_url", "url" => "https://fixture.invalid/video"}],
           [%{"type" => "file", "data" => "secret"}]
         ] do
-      assert {:error, %RequestError{reason: {:unsupported, :input_content}}} =
+      assert {:error, %RequestError{reason: {:unsupported, :request_part}}} =
                Model.request(model, [request(content)], nil, params())
     end
 
@@ -298,7 +303,7 @@ defmodule ExAgent.ReqLLMModelTest do
     assert url == "data:image/png;base64,AQID"
     no_image = %{model | model: %{spec() | modalities: %{input: [:text], output: [:text]}}}
 
-    assert {:error, %RequestError{reason: {:unsupported, :image_input}}} =
+    assert {:error, %RequestError{reason: {:unsupported, :modality}}} =
              Model.request(no_image, history, nil, params())
 
     refute_receive {:http, _, _, _}, 0
@@ -327,8 +332,13 @@ defmodule ExAgent.ReqLLMModelTest do
           %{spec(:openai) | modalities: %{input: [:text, :pdf], output: [:text]}},
           spec(:openrouter)
         ] do
-      assert {:error, %RequestError{reason: {:unsupported, :document_input}}} =
-               Model.request(%{model | model: spec}, history, nil, params())
+      assert {:error, %RequestError{reason: {:unsupported, :modality}}} =
+               Model.request(
+                 %{model | model: spec, profile: :auto, reasoning_mode: nil},
+                 history,
+                 nil,
+                 params()
+               )
     end
 
     refute_receive {:http, _, _, _}, 0
@@ -361,7 +371,12 @@ defmodule ExAgent.ReqLLMModelTest do
     assert {:ok, ^history} = ExAgent.Server.Snapshot.messages(restored)
     assert {:ok, decoded} = Message.from_json(restored.message_history)
 
+    # 2.x had no Anthropic multi-turn path: its text profile keeps the guard,
+    # and the Messages profile treats the 2.x continuation as another target.
     assert {:error, %RequestError{reason: {:unsupported, :anthropic_reasoning_continuation}}} =
+             Model.request(%{model | profile: :text_v1}, decoded, nil, params())
+
+    assert {:error, %RequestError{reason: {:continuation_mismatch, :target}}} =
              Model.request(model, decoded, nil, params())
 
     refute_receive {:http, _, _, _}, 0
@@ -399,8 +414,18 @@ defmodule ExAgent.ReqLLMModelTest do
     assert {:ok, response, _} = Model.request(model, [request()], nil, params())
     assert [] = Message.Response.tool_calls(response)
 
-    assert [%{"signature" => "opaque-reasoning", "provider_data" => %{"id" => "reason-1"}}] =
-             response.continuation["reasoning_details"]
+    assert model.profile == :openai_responses_v1
+
+    assert [
+             %{
+               "kind" => "responses_reasoning",
+               "id" => "reason-1",
+               "encrypted_content" => "opaque-reasoning",
+               "summary" => [%{"type" => "summary_text", "text" => "summary"}]
+             }
+           ] = response.continuation["reasoning"]
+
+    assert response.continuation["reasoning_details"] == []
 
     history = [
       request(),

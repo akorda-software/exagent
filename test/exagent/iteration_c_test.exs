@@ -111,18 +111,19 @@ defmodule ExAgent.IterationCTest do
                Model.profile(%ExAgent.Models.Test{})
     end
 
-    test "thinking is qualified by effective capabilities, not provider name" do
+    test "reasoning mode is resolved from catalogue capabilities, not provider name" do
       for provider <- [:anthropic, :openai] do
         model = ExAgent.Models.ReqLLM.new(model: %{provider: provider, id: "x"})
-        refute Model.profile(model).supports_thinking
+        assert model.reasoning_mode == :disabled
       end
 
-      model =
-        ExAgent.Models.ReqLLM.new(
-          model: %{provider: :openai, id: "x", capabilities: %{reasoning: %{enabled: true}}}
-        )
+      # A text profile sends no reasoning control: the mode is the catalogue's.
+      reasoning = %{provider: :openai, id: "x", capabilities: %{reasoning: %{enabled: true}}}
+      assert ExAgent.Models.ReqLLM.new(model: reasoning).reasoning_mode == :enabled
 
-      assert Model.profile(model).supports_thinking
+      assert_raise ArgumentError, ~r/cannot turn reasoning off/, fn ->
+        ExAgent.Models.ReqLLM.new(model: reasoning, reasoning_mode: :disabled)
+      end
     end
 
     test "native JSON-schema output stays closed until R2.3 qualification" do

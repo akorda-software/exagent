@@ -670,9 +670,10 @@ repetitions. Subsets of mapped enum members use their declared storage values.
 
 ## Choose native output deliberately
 
-Native JSON Schema uses `output_profile: :chat_json_schema_v1` on the model and
-`output_mode: :native` on the agent. It sends a separate, non-strict schema and
-does not create an output tool. The local changeset remains authoritative;
+Native JSON Schema uses `output_mode: :native` on the agent with an OpenAI Chat
+or Responses model; on any other profile `ExAgent.new/1` raises. It sends a
+separate, non-strict schema (`response_format` on Chat, `text.format` on
+Responses) and does not create an output tool. The local changeset remains authoritative;
 there is no automatic fallback to tool mode or JSON repair. `ExAgent.new/1`
 raises `ArgumentError` for `output_mode: :native` with text output, or when
 `:output` is neither `:text` nor a loaded Ecto schema module.

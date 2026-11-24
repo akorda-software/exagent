@@ -550,7 +550,7 @@ defmodule ExAgent.Continuation.Frame do
 
   def validate_binding(frame, model) do
     with {:ok, binding} <- Model.continuation_binding(model) do
-      if binding === Map.get(frame, "model_binding"),
+      if Model.binding_match?(Map.get(frame, "model_binding"), binding),
         do: :ok,
         else: {:error, :continuation_model_binding_changed}
     end

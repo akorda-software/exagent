@@ -97,7 +97,11 @@ defmodule ExAgent.ConfigurationBoundaryTest do
   test "model constructors validate types and enumerations offline" do
     for {opts, message} <- [
           {[model: "openai:gpt-4o", api_key: {:secret, @secret}], "option :api_key"},
-          {[model: "openai:gpt-4o", tool_profile: :tools], "option :tool_profile"},
+          {[model: "openai:gpt-4o", profile: :tools], "option :profile"},
+          {[model: "openai:gpt-4o", reasoning_mode: :none], "option :reasoning_mode"},
+          {[model: "openai:gpt-4o", total_timeout: 300_001], "option :total_timeout"},
+          {[model: "openai:gpt-4o", tool_profile: :chat_tools_v1],
+           "unknown or duplicate Models.ReqLLM options"},
           {[model: "openai:gpt-4o", foreign_history: :keep], "option :foreign_history"},
           {[model: "openai:gpt-4o", key: @secret], "unknown or duplicate Models.ReqLLM options"}
         ] do

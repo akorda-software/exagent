@@ -29,7 +29,7 @@ model =
     },
     api_key: key,
     base_url: "https://openrouter.ai/api/v1",
-    tool_profile: :chat_tools_v1
+    profile: :chat_tools_v1
   )
 
 # A simple function tool so we can see a real tool-call round trip.

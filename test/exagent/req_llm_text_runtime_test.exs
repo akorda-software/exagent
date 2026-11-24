@@ -740,7 +740,7 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
           extra: %{wire: %{protocol: "openai_chat"}},
           capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}
         },
-        tool_profile: :chat_tools_v1,
+        profile: :chat_tools_v1,
         api_key: "synthetic-composed-key",
         base_url: "http://127.0.0.1:#{port}/v1",
         total_timeout: 8000

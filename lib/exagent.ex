@@ -179,8 +179,18 @@ defmodule ExAgent do
     }
 
     agent = Config.definition!(agent)
+    check_model_profile!(agent)
     %{agent | tools: Enum.map(agent.tools, &prepare_tool/1)}
   end
+
+  # What a ReqLLM profile can never do fails here, before any run.
+  defp check_model_profile!(%{model: %ExAgent.Models.ReqLLM{} = model} = agent) do
+    native = if agent.output_type, do: agent.output_mode
+
+    ExAgent.Models.ReqLLM.check_definition!(model, agent.tools != [], native)
+  end
+
+  defp check_model_profile!(_agent), do: :ok
 
   # Valid schemas are prepared once; an invalid one stays a run error.
   defp prepare_tool(tool) do
@@ -190,8 +200,12 @@ defmodule ExAgent do
     end
   end
 
+  # The one-line form alone reads the provider key, on each request.
   defp resolve_model!(spec) do
     case Model.resolve(spec) do
+      {:ok, %ExAgent.Models.ReqLLM{} = model} ->
+        ExAgent.Models.ReqLLM.environment_credentials(model)
+
       {:ok, model} ->
         model
 

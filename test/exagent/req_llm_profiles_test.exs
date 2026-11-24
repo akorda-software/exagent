@@ -1,0 +1,780 @@
+defmodule ExAgent.ReqLLMProfilesTest do
+  # K7.3 (Anthropic Messages) and K7.4 (OpenAI Responses) on stock ReqLLM,
+  # offline. Every wire body below follows the provider's published Messages and
+  # Responses formats (JSON and SSE) as stock 1.31 decodes them; a loopback HTTP
+  # fixture serves them buffered, streamed one event per frame, or fragmented
+  # into one-codepoint deltas split across HTTP chunks.
+  use ExUnit.Case, async: false
+  alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, RequestError, Tool}
+  alias ExAgent.Message.Part
+  alias ExAgent.Models.ReqLLM, as: Adapter
+  alias ExAgent.Test.MCPHTTPServer
+
+  @modes [:buffered, :stream, :fragmented]
+  @profiles [:anthropic_messages_v1, :openai_responses_v1]
+  @empty %{"type" => "object", "properties" => %{}, "additionalProperties" => false}
+  @object %{
+    "type" => "object",
+    "properties" => %{"value" => %{"type" => "integer"}},
+    "required" => ["value"],
+    "additionalProperties" => false
+  }
+  @invalid [
+    "[]",
+    "[{}]",
+    "null",
+    "\"text\"",
+    "1",
+    "true",
+    "{}",
+    "{\"arguments\":{}",
+    "{\"arguments\":[]}",
+    "{\"other\":{}}",
+    "{\"arguments\":{},\"extra\":1}",
+    "{\"arguments\":null}"
+  ]
+
+  defmodule Answer do
+    use Ecto.Schema
+    import Ecto.Changeset
+    @primary_key false
+    embedded_schema do
+      field(:value, :integer)
+    end
+
+    def changeset(data, attrs), do: data |> cast(attrs, [:value]) |> validate_required([:value])
+  end
+
+  # --- fixtures ---------------------------------------------------------------
+
+  defp model(profile, url, opts \\ [])
+
+  defp model(:anthropic_messages_v1, url, opts),
+    do: adapter([model: "anthropic:claude-sonnet-4-5", base_url: url], opts)
+
+  defp model(:openai_responses_v1, url, opts),
+    do: adapter([model: "openai:gpt-5.5", base_url: url <> "/v1"], opts)
+
+  defp adapter(base, opts) do
+    Adapter.new(
+      [api_key: "synthetic", total_timeout: 8000, http_options: [receive_timeout: 5000]]
+      |> Keyword.merge(base)
+      |> Keyword.merge(opts)
+    )
+  end
+
+  defp tool(schema \\ @object) do
+    owner = self()
+
+    Tool.new(
+      name: "effect",
+      description: "Synthetic effect",
+      parameters_json_schema: schema,
+      call: fn ctx, args ->
+        send(owner, {:effect, ctx.tool_call_id, args})
+        %{"done" => true}
+      end
+    )
+  end
+
+  # A provider-neutral assistant turn; `finish: :ok` is the natural terminal.
+  defp turn(fields) do
+    Map.merge(
+      %{thinking: [], redacted: [], reasoning: [], text: nil, calls: [], finish: :ok},
+      Map.new(fields)
+    )
+  end
+
+  defp call(arguments, id \\ "call_1"), do: %{id: id, name: "effect", arguments: arguments}
+  defp final(text \\ "done"), do: turn(text: text)
+
+  defp serve(profile, mode, turns) do
+    owner = self()
+    queue = start_supervised!({Agent, fn -> turns end}, id: make_ref())
+
+    handler = fn request ->
+      send(owner, {:wire, request.path, request.json})
+      turn = Agent.get_and_update(queue, fn [next | rest] -> {next, rest} end)
+      render(profile, mode, turn)
+    end
+
+    server = start_supervised!({MCPHTTPServer, owner: owner, handler: handler}, id: make_ref())
+    String.replace_suffix(MCPHTTPServer.url(server), "/mcp", "")
+  end
+
+  defp run(agent, mode, opts \\ []),
+    do: ExAgent.run(agent, "go", Keyword.put(opts, :stream_text, mode != :buffered))
+
+  defp render(profile, :buffered, turn) do
+    body = if profile == :anthropic_messages_v1, do: anthropic(turn), else: responses(turn)
+    {200, [{"content-type", "application/json"}], Jason.encode!(body)}
+  end
+
+  defp render(profile, mode, turn) do
+    pieces = if mode == :fragmented, do: &String.codepoints/1, else: &List.wrap/1
+
+    events =
+      if profile == :anthropic_messages_v1,
+        do: anthropic_events(turn, pieces),
+        else: responses_events(turn, pieces)
+
+    if mode == :stream do
+      {200, [{"content-type", "text/event-stream"}], Enum.join(events)}
+    else
+      # Each SSE frame also arrives split across two HTTP chunks.
+      {:stream, Enum.flat_map(events, &halves/1), :done}
+    end
+  end
+
+  defp halves(bytes) do
+    half = div(byte_size(bytes), 2)
+    [binary_part(bytes, 0, half), binary_part(bytes, half, byte_size(bytes) - half)]
+  end
+
+  defp sse(event, data), do: "event: #{event}\ndata: #{Jason.encode!(data)}\n\n"
+
+  # Anthropic Messages: https://docs.anthropic.com/en/api/messages and
+  # .../messages-streaming (thinking, signature_delta, redacted_thinking).
+  defp anthropic_blocks(turn) do
+    Enum.map(turn.thinking, fn {text, signature} ->
+      %{"type" => "thinking", "thinking" => text, "signature" => signature}
+    end) ++
+      Enum.map(turn.redacted, &%{"type" => "redacted_thinking", "data" => &1}) ++
+      if(turn.text, do: [%{"type" => "text", "text" => turn.text}], else: []) ++
+      Enum.map(turn.calls, fn call ->
+        %{"type" => "tool_use", "id" => call.id, "name" => call.name, "raw" => call.arguments}
+      end)
+  end
+
+  defp stop_reason(%{finish: :ok, calls: [_ | _]}), do: "tool_use"
+  defp stop_reason(%{finish: :ok}), do: "end_turn"
+  defp stop_reason(%{finish: :length}), do: "max_tokens"
+  defp stop_reason(%{finish: :filter}), do: "refusal"
+  defp stop_reason(%{finish: :pause}), do: "pause_turn"
+  defp stop_reason(%{finish: :unknown}), do: "fixture_reason"
+  defp stop_reason(%{finish: nil}), do: nil
+
+  defp anthropic(turn) do
+    content =
+      Enum.map(anthropic_blocks(turn), fn
+        %{"type" => "tool_use"} = block ->
+          block |> Map.delete("raw") |> Map.put("input", Jason.decode!(block["raw"]))
+
+        block ->
+          block
+      end)
+
+    %{
+      "id" => "msg_fixture",
+      "type" => "message",
+      "role" => "assistant",
+      "model" => "claude-sonnet-4-5",
+      "content" => content,
+      "stop_reason" => stop_reason(turn),
+      "stop_sequence" => nil,
+      "usage" => %{"input_tokens" => 11, "output_tokens" => 7}
+    }
+  end
+
+  defp anthropic_events(turn, pieces) do
+    start =
+      sse("message_start", %{
+        "type" => "message_start",
+        "message" => %{
+          "id" => "msg_fixture",
+          "type" => "message",
+          "role" => "assistant",
+          "model" => "claude-sonnet-4-5",
+          "content" => [],
+          "stop_reason" => nil,
+          "stop_sequence" => nil,
+          "usage" => %{"input_tokens" => 11, "output_tokens" => 1}
+        }
+      })
+
+    blocks =
+      turn
+      |> anthropic_blocks()
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {block, index} -> block_events(block, index, pieces) end)
+
+    tail =
+      case stop_reason(turn) do
+        nil ->
+          []
+
+        reason ->
+          [
+            sse("message_delta", %{
+              "type" => "message_delta",
+              "delta" => %{"stop_reason" => reason, "stop_sequence" => nil},
+              "usage" => %{"output_tokens" => 7}
+            }),
+            sse("message_stop", %{"type" => "message_stop"})
+          ]
+      end
+
+    [start | blocks] ++ tail
+  end
+
+  defp block_events(block, index, pieces) do
+    {open, deltas} =
+      case block do
+        %{"type" => "thinking"} ->
+          {%{"type" => "thinking", "thinking" => ""},
+           Enum.map(pieces.(block["thinking"]), &%{"type" => "thinking_delta", "thinking" => &1}) ++
+             [%{"type" => "signature_delta", "signature" => block["signature"]}]}
+
+        %{"type" => "text"} ->
+          {%{"type" => "text", "text" => ""},
+           Enum.map(pieces.(block["text"]), &%{"type" => "text_delta", "text" => &1})}
+
+        %{"type" => "tool_use"} ->
+          {%{"type" => "tool_use", "id" => block["id"], "name" => block["name"], "input" => %{}},
+           Enum.map(
+             pieces.(block["raw"]),
+             &%{"type" => "input_json_delta", "partial_json" => &1}
+           )}
+
+        block ->
+          {block, []}
+      end
+
+    [
+      sse("content_block_start", %{
+        "type" => "content_block_start",
+        "index" => index,
+        "content_block" => open
+      })
+    ] ++
+      Enum.map(
+        deltas,
+        &sse("content_block_delta", %{
+          "type" => "content_block_delta",
+          "index" => index,
+          "delta" => &1
+        })
+      ) ++ [sse("content_block_stop", %{"type" => "content_block_stop", "index" => index})]
+  end
+
+  # OpenAI Responses: https://platform.openai.com/docs/api-reference/responses
+  # and its streaming events (output_item, function_call_arguments, completed).
+  defp response_items(turn) do
+    Enum.map(turn.reasoning, fn {id, encrypted, summary} ->
+      %{
+        "id" => id,
+        "type" => "reasoning",
+        "encrypted_content" => encrypted,
+        "summary" => [%{"type" => "summary_text", "text" => summary}]
+      }
+    end) ++
+      if(turn.text,
+        do: [
+          %{
+            "id" => "msg_item",
+            "type" => "message",
+            "role" => "assistant",
+            "status" => "completed",
+            "content" => [%{"type" => "output_text", "text" => turn.text, "annotations" => []}]
+          }
+        ],
+        else: []
+      ) ++
+      Enum.map(turn.calls, fn call ->
+        %{
+          "id" => "fc_" <> call.id,
+          "type" => "function_call",
+          "call_id" => call.id,
+          "name" => call.name,
+          "arguments" => call.arguments,
+          "status" => "completed"
+        }
+      end)
+  end
+
+  defp responses(turn) do
+    base = %{
+      "id" => "resp_fixture",
+      "object" => "response",
+      "created_at" => 1_795_000_000,
+      "model" => "gpt-5.5",
+      "output" => response_items(turn),
+      "usage" => %{"input_tokens" => 11, "output_tokens" => 7, "total_tokens" => 18}
+    }
+
+    case turn.finish do
+      :ok -> Map.put(base, "status", "completed")
+      :length -> incomplete(base, "max_output_tokens")
+      :filter -> incomplete(base, "content_filter")
+      :missing -> base
+      status when is_binary(status) -> Map.put(base, "status", status)
+    end
+  end
+
+  defp incomplete(body, reason),
+    do:
+      Map.merge(body, %{"status" => "incomplete", "incomplete_details" => %{"reason" => reason}})
+
+  defp responses_events(turn, pieces) do
+    items = response_items(turn)
+    created = %{"id" => "resp_fixture", "object" => "response", "status" => "in_progress"}
+
+    body =
+      items
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {item, index} -> item_events(item, index, pieces) end)
+
+    tail =
+      case turn.finish do
+        nil ->
+          []
+
+        :ok ->
+          [
+            sse("response.completed", %{
+              "type" => "response.completed",
+              "response" => responses(turn)
+            })
+          ]
+
+        finish ->
+          [
+            sse("response.incomplete", %{
+              "type" => "response.incomplete",
+              "response" => responses(%{turn | finish: finish})
+            })
+          ]
+      end
+
+    [sse("response.created", %{"type" => "response.created", "response" => created}) | body] ++
+      tail
+  end
+
+  defp item_events(%{"type" => "function_call"} = item, index, pieces) do
+    [
+      sse("response.output_item.added", %{
+        "type" => "response.output_item.added",
+        "output_index" => index,
+        "item" => %{item | "arguments" => "", "status" => "in_progress"}
+      })
+    ] ++
+      Enum.map(pieces.(item["arguments"]), fn fragment ->
+        sse("response.function_call_arguments.delta", %{
+          "type" => "response.function_call_arguments.delta",
+          "item_id" => item["id"],
+          "output_index" => index,
+          "delta" => fragment
+        })
+      end) ++
+      [
+        sse("response.function_call_arguments.done", %{
+          "type" => "response.function_call_arguments.done",
+          "item_id" => item["id"],
+          "output_index" => index,
+          "arguments" => item["arguments"]
+        }),
+        sse("response.output_item.done", %{
+          "type" => "response.output_item.done",
+          "output_index" => index,
+          "item" => item
+        })
+      ]
+  end
+
+  defp item_events(%{"type" => "message"} = item, index, pieces) do
+    [%{"text" => text}] = item["content"]
+
+    [
+      sse("response.output_item.added", %{
+        "type" => "response.output_item.added",
+        "output_index" => index,
+        "item" => %{item | "content" => [], "status" => "in_progress"}
+      })
+    ] ++
+      Enum.map(pieces.(text), fn fragment ->
+        sse("response.output_text.delta", %{
+          "type" => "response.output_text.delta",
+          "item_id" => item["id"],
+          "output_index" => index,
+          "content_index" => 0,
+          "delta" => fragment
+        })
+      end) ++
+      [
+        sse("response.output_text.done", %{
+          "type" => "response.output_text.done",
+          "item_id" => item["id"],
+          "output_index" => index,
+          "content_index" => 0,
+          "text" => text
+        }),
+        sse("response.output_item.done", %{
+          "type" => "response.output_item.done",
+          "output_index" => index,
+          "item" => item
+        })
+      ]
+  end
+
+  defp item_events(item, index, _pieces) do
+    [
+      sse("response.output_item.added", %{
+        "type" => "response.output_item.added",
+        "output_index" => index,
+        "item" => Map.delete(item, "encrypted_content")
+      }),
+      sse("response.output_item.done", %{
+        "type" => "response.output_item.done",
+        "output_index" => index,
+        "item" => item
+      })
+    ]
+  end
+
+  defp requests do
+    receive do
+      {:wire, path, json} -> [{path, json} | requests()]
+    after
+      0 -> []
+    end
+  end
+
+  # --- R1.2 per profile (K7.3a, K7.4a) ----------------------------------------
+
+  for profile <- @profiles, mode <- @modes do
+    @profile profile
+    @mode mode
+
+    test "#{profile} #{mode}: invalid or non-object envelopes never execute a tool" do
+      # A buffered Messages body carries `input` as parsed JSON, so truncation
+      # only exists on the streamed wire.
+      cases =
+        if @profile == :anthropic_messages_v1 and @mode == :buffered,
+          do: Enum.filter(@invalid, &match?({:ok, _}, Jason.decode(&1))),
+          else: @invalid
+
+      url = serve(@profile, @mode, Enum.map(cases, &turn(calls: [call(&1)])))
+      agent = ExAgent.new(model: model(@profile, url), tools: [tool(@empty)])
+
+      for arguments <- cases do
+        assert {:error, %ExAgent.RunError{}} = run(agent, @mode),
+               "#{inspect(arguments)} was accepted"
+
+        refute_receive {:effect, _, _}, 0
+      end
+
+      assert length(requests()) == length(cases)
+    end
+
+    test "#{profile} #{mode}: empty and non-empty envelopes execute exactly once" do
+      for {schema, args} <- [{@empty, %{}}, {@object, %{"value" => 7}}] do
+        wire = Jason.encode!(%{"arguments" => args})
+        url = serve(@profile, @mode, [turn(calls: [call(wire)]), final()])
+        agent = ExAgent.new(model: model(@profile, url), tools: [tool(schema)])
+
+        assert {:ok, %{output: "done", tool_calls: 1}} = run(agent, @mode)
+        assert_receive {:effect, "call_1", ^args}
+        refute_receive {:effect, _, _}, 0
+        assert [{_, first}, {_, _second}] = requests()
+        assert [definition] = first["tools"]
+        parameters = definition["input_schema"] || definition["parameters"]
+        assert parameters["properties"]["arguments"] == schema
+        assert parameters["required"] == ["arguments"]
+      end
+    end
+
+    test "#{profile} #{mode}: complete arguments cannot authorize an incomplete terminal" do
+      finishes =
+        case {@profile, @mode} do
+          {:anthropic_messages_v1, :buffered} ->
+            [:length, :filter, :pause, :unknown, nil]
+
+          {:anthropic_messages_v1, _} ->
+            [:length, :filter, :pause, :unknown, nil]
+
+          {:openai_responses_v1, :buffered} ->
+            [:length, :filter, "failed", "cancelled", "in_progress", "queued", :missing]
+
+          {:openai_responses_v1, _} ->
+            [:length, :filter, nil]
+        end
+
+      calls = [call(Jason.encode!(%{"arguments" => %{}}))]
+      url = serve(@profile, @mode, Enum.map(finishes, &turn(calls: calls, finish: &1)))
+      agent = ExAgent.new(model: model(@profile, url), tools: [tool(@empty)])
+
+      for finish <- finishes do
+        assert {:error, %ExAgent.RunError{}} = run(agent, @mode),
+               "terminal #{inspect(finish)} was accepted"
+
+        refute_receive {:effect, _, _}, 0
+      end
+    end
+  end
+
+  # --- K7.3 Anthropic Messages -------------------------------------------------
+
+  @signature "EqQBCkYIBxgCKkB+/x9ZpQ==é"
+  @redacted "RVJSOk5ldmVyIHJlYWQgdGhpcw=="
+
+  for mode <- @modes do
+    @mode mode
+
+    test "anthropic #{mode}: turn two replays signed and redacted thinking and the same input" do
+      args = %{"value" => 7}
+
+      first =
+        turn(
+          thinking: [{"Plan the call.", @signature}],
+          redacted: [@redacted],
+          text: "Calling.",
+          calls: [call(Jason.encode!(%{"arguments" => args}), "toolu_1")]
+        )
+
+      url = serve(:anthropic_messages_v1, @mode, [first, final()])
+      model = model(:anthropic_messages_v1, url, reasoning_mode: :enabled)
+      agent = ExAgent.new(model: model, tools: [tool()])
+
+      assert {:ok, %{output: "done"} = result} = run(agent, @mode)
+      assert_receive {:effect, "toolu_1", ^args}
+      assert [{"/v1/messages", one}, {"/v1/messages", two}] = requests()
+      assert one["thinking"] == %{"type" => "enabled", "budget_tokens" => 2048}
+
+      assert [_user, %{"role" => "assistant", "content" => replayed}, _result] = two["messages"]
+
+      assert replayed == [
+               %{"type" => "thinking", "thinking" => "Plan the call.", "signature" => @signature},
+               %{"type" => "redacted_thinking", "data" => @redacted},
+               %{"type" => "text", "text" => "Calling."},
+               %{
+                 "type" => "tool_use",
+                 "id" => "toolu_1",
+                 "name" => "effect",
+                 "input" => %{"arguments" => args}
+               }
+             ]
+
+      # The persisted continuation is the authority: a JSON round trip replays
+      # the same bytes on a later request.
+      assert [_, response | _] = result.messages
+      assert response.continuation["version"] == 5
+      assert response.continuation["profile"] == "anthropic_messages_v1"
+
+      assert response.continuation["reasoning"] == [
+               %{
+                 "kind" => "anthropic_thinking",
+                 "text" => "Plan the call.",
+                 "signature" => @signature
+               },
+               %{"kind" => "anthropic_redacted", "data" => @redacted}
+             ]
+
+      # The visible part carries the text; the continuation keeps the signature.
+      assert [%Part.Thinking{content: "Plan the call."}] =
+               Enum.filter(response.parts, &match?(%Part.Thinking{}, &1))
+
+      assert {:ok, restored} = result.messages |> Message.to_json() |> Message.from_json()
+
+      assert :ok =
+               Model.validate_resume(model, restored, nil, %ModelRequestParameters{
+                 function_tools: [tool()]
+               })
+    end
+  end
+
+  test "anthropic: required output with thinking keeps auto tool choice and the thinking" do
+    output =
+      turn(
+        thinking: [{"Answer with the tool.", @signature}],
+        calls: [
+          %{id: "toolu_out", name: "final_result", arguments: ~s({"arguments":{"value":3}})}
+        ]
+      )
+
+    url = serve(:anthropic_messages_v1, :buffered, [output])
+    model = model(:anthropic_messages_v1, url, reasoning_mode: :enabled)
+
+    assert {:ok, %{output: %Answer{value: 3}} = result} =
+             run(ExAgent.new(model: model, output: Answer), :buffered)
+
+    assert [{_, payload}] = requests()
+    assert payload["tool_choice"] == %{"type" => "auto"}
+    assert payload["thinking"] == %{"type" => "enabled", "budget_tokens" => 2048}
+    assert [_, response | _] = result.messages
+    assert [%Part.Thinking{content: "Answer with the tool."} | _] = response.parts
+
+    assert response.continuation["reasoning"] == [
+             %{
+               "kind" => "anthropic_thinking",
+               "text" => "Answer with the tool.",
+               "signature" => @signature
+             }
+           ]
+
+    # Without thinking the same output is forced, as in 2.x.
+    url = serve(:anthropic_messages_v1, :buffered, [%{output | thinking: []}])
+    model = model(:anthropic_messages_v1, url)
+    assert model.reasoning_mode == :disabled
+
+    assert {:ok, %{output: %Answer{value: 3}}} =
+             run(ExAgent.new(model: model, output: Answer), :buffered)
+
+    assert [{_, payload}] = requests()
+    assert payload["tool_choice"] == %{"type" => "any"}
+    refute Map.has_key?(payload, "thinking")
+  end
+
+  test "anthropic: a thinking budget that does not fit max_tokens rejects before IO" do
+    url = serve(:anthropic_messages_v1, :stream, [])
+    model = model(:anthropic_messages_v1, url, reasoning_mode: :enabled, reasoning_effort: "high")
+
+    assert [{:error, %RequestError{reason: {:unsupported, :thinking_budget}}}] =
+             model
+             |> Model.request_stream([prompt()], %ModelSettings{}, %ModelRequestParameters{})
+             |> Enum.to_list()
+
+    assert requests() == []
+  end
+
+  test "anthropic: thinking deltas are provisional events and the chunk limit stops effects" do
+    thinking = "Weighing it."
+
+    url =
+      serve(:anthropic_messages_v1, :fragmented, [
+        turn(thinking: [{thinking, @signature}], calls: [call(~s({"arguments":{}}))])
+      ])
+
+    model = model(:anthropic_messages_v1, url, reasoning_mode: :enabled)
+    params = %ModelRequestParameters{function_tools: [tool(@empty)]}
+    events = model |> Model.request_stream([prompt()], %ModelSettings{}, params) |> Enum.to_list()
+
+    deltas = for {:thinking_delta, text} <- events, do: text
+    assert Enum.join(deltas) == thinking and length(deltas) == String.length(thinking)
+    assert {:response, response, _} = List.last(events)
+    assert [%Part.ToolCall{args: %{}}] = Message.Response.tool_calls(response)
+    _ = requests()
+
+    # More public chunks than the stream admits (thinking deltas count like
+    # any other): an incomplete terminal with zero effects, even though a
+    # complete tool call follows.
+    url =
+      serve(:anthropic_messages_v1, :fragmented, [
+        turn(
+          thinking: [{thinking, @signature}],
+          text: String.duplicate("x", 4096),
+          calls: [call(~s({"arguments":{}}))]
+        )
+      ])
+
+    agent =
+      ExAgent.new(
+        model: model(:anthropic_messages_v1, url, reasoning_mode: :enabled),
+        tools: [tool(@empty)]
+      )
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:model_request_failed, %RequestError{reason: {:stream_limit, :chunks}}}
+            }} = run(agent, :fragmented)
+
+    refute_receive {:effect, _, _}, 0
+  end
+
+  # --- K7.4 OpenAI Responses ---------------------------------------------------
+
+  @encrypted "gAAAAABpZ2VuY3J5cHRlZC1yZWFzb25pbmc+/=="
+
+  for mode <- @modes do
+    @mode mode
+
+    test "responses #{mode}: turn two resends encrypted reasoning statelessly" do
+      args = %{"value" => 7}
+
+      first =
+        turn(
+          reasoning: [{"rs_1", @encrypted, "Plan."}],
+          calls: [call(Jason.encode!(%{"arguments" => args}))]
+        )
+
+      url = serve(:openai_responses_v1, @mode, [first, final()])
+      model = model(:openai_responses_v1, url)
+      assert model.reasoning_mode == :enabled
+
+      assert {:ok, %{output: "done"} = result} =
+               run(ExAgent.new(model: model, tools: [tool()]), @mode)
+
+      assert_receive {:effect, "call_1", ^args}
+      assert [{"/v1/responses", one}, {"/v1/responses", two}] = requests()
+
+      for payload <- [one, two] do
+        assert payload["store"] == false
+        assert payload["include"] == ["reasoning.encrypted_content"]
+        refute Map.has_key?(payload, "previous_response_id")
+      end
+
+      assert [reasoning] = Enum.filter(two["input"], &(&1["type"] == "reasoning"))
+      assert reasoning["id"] == "rs_1" and reasoning["encrypted_content"] == @encrypted
+      assert [replayed_call] = Enum.filter(two["input"], &(&1["type"] == "function_call"))
+      assert replayed_call["call_id"] == "call_1"
+      assert Jason.decode!(replayed_call["arguments"]) == %{"arguments" => args}
+      assert [output] = Enum.filter(two["input"], &(&1["type"] == "function_call_output"))
+      assert output["call_id"] == "call_1"
+
+      assert [_, response | _] = result.messages
+
+      assert response.continuation["reasoning"] == [
+               %{
+                 "kind" => "responses_reasoning",
+                 "id" => "rs_1",
+                 "encrypted_content" => @encrypted,
+                 "summary" => [%{"type" => "summary_text", "text" => "Plan."}]
+               }
+             ]
+    end
+  end
+
+  test "responses: a catalogue tools.strict model still sends strict: false" do
+    url = serve(:openai_responses_v1, :buffered, [final()])
+    model = model(:openai_responses_v1, url, model: "openai:gpt-4o-mini")
+    {:ok, resolved} = ReqLLM.model("openai:gpt-4o-mini")
+    assert resolved.capabilities.tools.strict == true
+    assert model.reasoning_mode == :disabled
+
+    assert {:ok, %{output: "done"}} = run(ExAgent.new(model: model, tools: [tool()]), :buffered)
+    assert [{_, payload}] = requests()
+    assert [%{"type" => "function", "name" => "effect", "strict" => false}] = payload["tools"]
+    assert payload["store"] == false
+    refute Map.has_key?(payload, "include")
+  end
+
+  test "responses: native output round-trips through text.format and history" do
+    url = serve(:openai_responses_v1, :buffered, [final(~s({"value":5})), final(~s({"value":6}))])
+    model = model(:openai_responses_v1, url, model: "openai:gpt-4o-mini")
+    agent = ExAgent.new(model: model, output: Answer, output_mode: :native)
+
+    assert {:ok, %{output: %Answer{value: 5}} = first} = run(agent, :buffered)
+    assert {:ok, history} = first.messages |> Message.to_json() |> Message.from_json()
+
+    assert {:ok, %{output: %Answer{value: 6}}} =
+             run(agent, :buffered, message_history: history)
+
+    assert [{_, one}, {_, two}] = requests()
+
+    for payload <- [one, two] do
+      assert %{
+               "type" => "json_schema",
+               "name" => "final_result",
+               "strict" => false,
+               "schema" => schema
+             } =
+               payload["text"]["format"]
+
+      assert schema["properties"]["value"]["type"] == "integer"
+      refute Map.has_key?(payload, "tools")
+    end
+
+    assert Enum.any?(two["input"], &(&1["role"] == "assistant"))
+  end
+
+  defp prompt, do: Message.new_request([%Part.User{content: "go"}])
+end

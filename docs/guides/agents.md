@@ -30,7 +30,7 @@ paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
 | Typed output | `output: MyEmbeddedSchema`, `output_mode:` | [Tools and output](tools-and-output.md) |
 | Skills loaded on demand | `ExAgent.new(skills:)`, `Skills.from_dir!/2`, `Skill.new/1` | [Skills](skills.md) |
 | Provider/model | `Model.resolve/2`, `Models.ReqLLM.new/1` | [Models](models-and-limits.md) |
-| Qualified OpenRouter routing | `tool_profile: :openrouter_chat_tools_v1`, bounded `provider_options:` | [Models](models-and-limits.md) |
+| Qualified OpenRouter routing | `provider: :openrouter`, bounded `provider_options:` | [Models](models-and-limits.md) |
 | Conversation owner | `AgentSupervisor.start_agent/1`, `Server.chat/3` | [Runtime](runtime-and-events.md) |
 | UI updates | `Event.agent_topic/2`, `PubSub.subscribe/2` | [Runtime](runtime-and-events.md) |
 | Checkpoint | `store:`, `Server.checkpoint/1`, `Session.checkpoint/1` | [Durability](durability-and-approvals.md) |

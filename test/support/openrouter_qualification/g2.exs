@@ -70,8 +70,7 @@ defmodule G2 do
         },
         api_key: key,
         base_url: base_url,
-        tool_profile: :chat_tools_v1,
-        output_profile: :chat_json_schema_v1,
+        profile: :chat_tools_v1,
         total_timeout: 45_000
       )
 
@@ -96,7 +95,8 @@ defmodule G2 do
           }
       }
 
-      base |> Map.put(:model, spec) |> Map.put(:reasoning_mode, :none)
+      # The catalogue declares an off control, so `:disabled` sends `none`.
+      base |> Map.put(:model, spec) |> Map.put(:reasoning_mode, :disabled)
     else
       base
     end
@@ -318,10 +318,11 @@ defmodule G2 do
     common =
       if System.get_env("G2_NONE_MODEL") == "1" do
         Map.merge(common, %{
-          continuation_none_v3:
+          continuation_disabled_v5:
             Enum.all?(
               responses,
-              &(&1.continuation["version"] == 3 and &1.continuation["reasoning_mode"] == "none")
+              &(&1.continuation["version"] == 5 and
+                  &1.continuation["reasoning_mode"] == "disabled")
             ),
           no_reasoning_continuation:
             Enum.all?(responses, &(&1.continuation["reasoning_details"] == []))

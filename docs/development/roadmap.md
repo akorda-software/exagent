@@ -24,10 +24,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 - **Conocido:** `isolated_http_transport_test.exs:130,151` agota su plazo con
   la carga de la máquina por encima de ~40; pasa aislado. No se ha tocado el
   guard.
-- **Fase actual:** N1, K0, N2, K1, K2, K3, K4 y K9 cerradas (árbol sin commit).
-  K7 está a medias en su carril aislado `scratchpad/lane-k7`, con su
-  `HANDOFF-K7.md`: K7.1–K7.4 en código, y faltan tests nuevos, docs y el check.
-  Gemini pasa a 3.1. Después: K5 con K6, y K8.
+- **Fase actual:** N1, K0, N2, K1, K2, K3, K4, K7 (K7.1–K7.4) y K9 cerradas.
+  K5 y K6 están en curso en carriles aislados, igual que las correcciones de
+  las revisiones independientes de K2 y K4. Gemini (K7.5) y salida/`Result`
+  (K7.6) pasan a 3.1 o tras K5. Después: F3.2 (valla de un solo escritor), K8
+  y la fase F.
 - **Última verificación (2026-11-24, árbol sin commit con K4 unida):**
   `bin/check --partitions 9` en `.exagent-local/checks/20261124T002447Z-900677`:
   2.268 pruebas, 36 exclusiones y 0 fallos. Pasan compilación, sondas,
@@ -46,7 +47,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
 | K5 Event v2, stream tipado y telemetría | pendiente |
 | K6 Aprobación e interrupciones v2 | pendiente |
-| K7 Modelos multiproveedor | en curso, pausado (ver `.exagent-local/lanes/k7/HANDOFF-K7.md`) |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.4 (K7.5 Gemini y K7.6 salida/`Result`: 3.1 o tras K5; K7.7 real: G3) |
 | K8 Workflows | pendiente |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | pendiente |
@@ -428,28 +429,66 @@ Propuesta: [specs/K6-approvals.md](specs/K6-approvals.md).
 - **Cierre:** el demo de aprobación cubre editar, denegar con mensaje y aportar
   un resultado externo tras reiniciar la VM.
 
-### K7. Modelos multiproveedor — pendiente
+### K7. Modelos multiproveedor — hecho, K7.1–K7.4 (2026-11-24)
 
-Propuesta: [specs/K7-models.md](specs/K7-models.md).
+Propuesta: [specs/K7-models.md](specs/K7-models.md), con las decisiones del
+coordinador (credenciales del entorno solo en la forma de una línea, reasoning
+resuelto y explícito, Gemini solo si pasa sus fixtures, límites del stream sin
+cambios).
 
-- **Un modelo real en una línea:** `ExAgent.new(model: "anthropic:…")` con tools
-  nativas y streaming, mediante el `Context`/`ToolCall` normalizado de ReqLLM
-  stock. Perfiles: Anthropic Messages con thinking firmado, OpenAI Responses y
-  Gemini, además de los OpenAI-compatibles y OpenRouter actuales. Cada perfil
-  se cualifica con fixtures y una prueba real (I:elixir-ecosystem 1–2).
-- **`ModelProfile` y `output_mode`:** se poda `ModelProfile` y `output_mode`
-  queda en `:text | :tool | :native` (más `:prompted` si K3 lo añade).
-- **Defaults:** `reasoning_mode: :disabled` explícito, el mismo
-  `total_timeout` en buffered y en stream, y una regla única para respuestas
-  sin continuación (A3).
-- **Salida:** uniones `output: [A, B, :text]` y funciones de salida; el nombre
-  persistido de las tools de salida se fija aquí (I:pydantic-ai 3).
-- **Resultado:** `%ExAgent.Result{}` con un tipo completo (A1).
-- **Cierre:** el getting started funciona con Anthropic, OpenAI y Gemini sin
-  configurar el perfil a mano. La prueba real se lanza solo con la autorización
-  del usuario.
+**Hecho (K7.1–K7.4):**
+- **Contrato base (K7.1):** `ModelProfile` podado a `supports_tools`,
+  `supports_json_schema_output` y `accounting_quality`; `output_mode` en
+  `:text | :tool | :native`. `reasoning_mode :disabled | :enabled` resuelto
+  desde el catálogo y guardado; `reasoning_effort` string. Un `total_timeout`
+  de 120 s en buffered y stream (1..300 000), sin heredar `config :req_llm`.
+  Regla única de continuación con `{:continuation_mismatch, :target | :routing
+  | :mode}`, que Fallback salta, y texto sin continuación aceptado.
+- **`:auto`, binding v2 y continuación v5 (K7.2):** perfil por proveedor y wire
+  declarado, nunca por nombre; capacidades estáticas en `ExAgent.new/1`;
+  credenciales por petición en la forma de una línea; binding ReqLLM/Fallback
+  v2 con v1 canonicalizado; continuación v5 con `profile` y `reasoning`
+  tipado, lectores v1–v4.
+- **Anthropic Messages (K7.3):** tools, stream y thinking firmado/redacted
+  reenviado byte a byte; `auto` con thinking; presupuesto que no cabe →
+  `{:unsupported, :thinking_budget}`; `{:thinking_delta, _}` en stream.
+- **OpenAI Responses (K7.4):** `store: false`, `include` cifrado, sin
+  `previous_response_id`; `strict: false` aunque el catálogo marque strict;
+  native con `text.format`. Dos guards nuevos del propio K7: `max_tokens` viaja
+  como `max_completion_tokens` (stock fallaba con `on_unsupported: :error` en
+  los modelos de reasoning) y un `status` distinto de `completed` es terminal
+  incompleto (stock lo leía como stop y habría ejecutado la tool).
+
+**Pendiente:**
+- K7.5 Gemini (`:gemini_v1` y su `kind` reservados): 3.1.
+- K7.6 salida (uniones, nombres persistidos, descriptor C7 v2) y
+  `%ExAgent.Result{}`: 3.1 o tras K5, cuyo stream tipado comparte el tipo.
+- K7.7 cualificación real por perfil y getting started con proveedores reales:
+  en G3, solo con autorización del autor.
+- Eventos y spans con `exagent.model.profile`/`exagent.reasoning_mode`: K5.
+
+**Evidencia:** `req_llm_profile_contract_test.exs` (Fallback salta `:routing`
+y `:mode` sin IO; historias v1/v3/v4 de 2.x; continuación nil por perfil;
+mismo `RequestError` lento en buffered y stream; `:auto` sin IO y sin nombre;
+Anthropic native → `ArgumentError`; C7 pausado con binding v1 reanuda con un
+efecto; clave por petición nunca guardada; texto 2.x con `profile: :text_v1`) y
+`req_llm_profiles_test.exs` (suite R1.2 por perfil en `:buffered`, `:stream` y
+`:fragmented`, estados Responses no completados, `signature` y `data` byte a
+byte, `tool_choice` con thinking, límite de chunks con cero efectos,
+`encrypted_content` sin `previous_response_id`, `strict: false` de
+`gpt-4o-mini` y native de ida y vuelta). Suites ReqLLM migradas,
+`published_continuation_restore_test.exs`. `bin/check --partitions 9` del
+carril en `.exagent-local/checks/lane-k7/20261124T094120Z-147510`: 2.306
+pruebas, 36 exclusiones y 0 fallos; pasan formato, sondas (documentación
+incluida), ExDoc, enlaces y paquete. `package-match` solo difiere en las
+cabeceras del archivo (miembros y modos iguales: orden de directorios en
+tmpfs) y `package-isolation`, lanzado a mano sobre ese paquete, pasa
+(`package-isolation.manual.log`).
 
 ### K8. Workflows — pendiente
+
+Propuesta: [specs/K8-workflows.md](specs/K8-workflows.md) (cortes W1–W6; Composition y Flow
+estables con SemVer; workflows en código journalizados en 3.x).
 
 - **Estabilidad de Composition y Flow:** se declaran estables con SemVer o se
   marcan como experimentales fuera del congelado. En los dos casos llevan
@@ -491,7 +530,14 @@ el check de la sección Estado.
 ## Fase F — Funciones de adopción
 
 La investigación coincide en que adoptar ExAgent cuesta más que su calidad. Lo
-que más movería la adopción, por orden (I:elixir-ecosystem §2):
+que más movería la adopción, por orden (I:elixir-ecosystem §2). Propuestas con
+decisiones del coordinador: [F1](specs/F1-installer.md), [F2](specs/F2-dashboard.md),
+[F3](specs/F3-conversations.md), [F4](specs/F4-evals.md) y [F5](specs/F5-toolsets.md).
+
+**Corrección previa (F3.2):** dos Servers con el mismo ID, o un `ExAgent.resume`
+directo, pueden pisar en silencio un turno confirmado (`open` escribe `start`
+sobre la revisión actual con la historia en memoria). La valla de un solo
+escritor y el CAS de snapshot se hacen justo después de K6, antes del resto de F.
 
 - **F1. Instalador Igniter y generador LiveView.** `mix igniter.install
   exagent` y `mix exagent.gen.live`: chat con streaming, aprobación durable,

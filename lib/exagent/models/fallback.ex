@@ -217,9 +217,6 @@ defmodule ExAgent.Models.Fallback do
     %ModelProfile{
       supports_tools: all?.(:supports_tools),
       supports_json_schema_output: all?.(:supports_json_schema_output),
-      supports_json_object_output: all?.(:supports_json_object_output),
-      supports_thinking: all?.(:supports_thinking),
-      default_output_mode: hd(profiles).default_output_mode,
       accounting_quality: accounting_quality(qualities)
     }
   end
@@ -251,7 +248,7 @@ defmodule ExAgent.Models.Fallback do
     |> case do
       {:ok, bindings} ->
         {:ok,
-         %{"adapter" => "exagent.fallback", "version" => 1, "models" => Enum.reverse(bindings)}}
+         %{"adapter" => "exagent.fallback", "version" => 2, "models" => Enum.reverse(bindings)}}
 
       error ->
         error
@@ -511,11 +508,12 @@ defmodule ExAgent.Models.Fallback do
 
   defp usage_coverage(usage, _), do: usage
 
-  # Strict accounting rejects :normalized, so any normalized model taints the chain.
+  # Strict accounting rejects qualified reports, so one such model taints the chain.
   defp accounting_quality(qualities) do
     cond do
       :normalized in qualities -> :normalized
-      Enum.all?(qualities, &(&1 == :reported)) -> :reported
+      :estimated in qualities -> :estimated
+      Enum.all?(qualities, &(&1 == :exact)) -> :exact
       true -> :unknown
     end
   end

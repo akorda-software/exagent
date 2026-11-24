@@ -143,8 +143,8 @@ defmodule PackageAcceptance.ReqLLMProbe do
     end
     Agent.update(Transport, fn _ -> transport end)
     model = ExAgent.Models.ReqLLM.new(model: %{provider: :openai, id: "package-native", extra: %{wire: %{protocol: "openai_chat"}}, capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}},
-      api_key: "synthetic", base_url: "https://fixture.invalid/v1", tool_profile: :chat_tools_v1,
-      output_profile: :chat_json_schema_v1, http_options: [adapter: Transport])
+      api_key: "synthetic", base_url: "https://fixture.invalid/v1", profile: :chat_tools_v1,
+      http_options: [adapter: Transport])
     agent = ExAgent.new(model: model, output: NativeOutput, output_mode: :native)
     assert {:ok, result} = ExAgent.run(agent, "native")
     assert %NativeOutput{value: "accepted", optional: nil} = result.output
@@ -153,7 +153,7 @@ defmodule PackageAcceptance.ReqLLMProbe do
     assert {:ok, history} = result.messages |> ExAgent.Message.to_json() |> ExAgent.Message.from_json()
     assert history == result.messages
     assert {:error, %ExAgent.RunError{reason: {:unsupported, :native_output}, partial: %{request_count: 0}}} =
-      ExAgent.run(%{agent | model: %{model | output_profile: nil}}, "no native declaration")
+      ExAgent.run(%{agent | model: %{model | profile: :text_v1}}, "no native declaration")
     assert Agent.get(counter, & &1) == 2
   end
 
@@ -183,7 +183,7 @@ defmodule PackageAcceptance.ReqLLMProbe do
             "choices" => [%{"index" => 0, "message" => message, "finish_reason" => if(index == 0, do: "tool_calls", else: "stop")}]}))}
       end
       Agent.update(Transport, fn _ -> transport end)
-      model = ExAgent.Models.ReqLLM.new(model: spec, tool_profile: :chat_tools_v1,
+      model = ExAgent.Models.ReqLLM.new(model: spec, profile: :chat_tools_v1,
         api_key: "synthetic", base_url: "https://fixture.invalid/v1", http_options: [adapter: Transport])
       result = ExAgent.run(ExAgent.new(model: model, tools: [tool],
         usage_limits: %ExAgent.UsageLimits{accounting: :estimated, request_limit: 2, total_tokens_limit: 100}), "go")

@@ -8,12 +8,12 @@ defmodule ExAgent.Models.ReqLLMBuffered do
   # monitors exist and the caller acknowledges readiness; the guardian survives
   # caller death long enough to kill and reap that worker.
   def run(fun, timeout, run_deadline \\ nil) do
-    timeout = timeout || Application.get_env(:req_llm, :total_timeout, :infinity)
-
-    unless timeout == :infinity or (is_integer(timeout) and timeout > 0),
+    # The adapter validates one bounded total timeout; nothing inherits an
+    # unbounded application default.
+    unless is_integer(timeout) and timeout > 0,
       do: fail!({:invalid_option, :total_timeout})
 
-    operation_deadline = if timeout == :infinity, do: :infinity, else: now() + timeout
+    operation_deadline = now() + timeout
     deadline = min(run_deadline || :infinity, operation_deadline)
     context = OpenTelemetry.capture_context()
     owner = self()

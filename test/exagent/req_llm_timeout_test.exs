@@ -194,7 +194,7 @@ defmodule ExAgent.ReqLLMTimeoutTest do
         capabilities: %{tools: %{enabled: true}, reasoning: %{enabled: false}}
       })
 
-    Adapter.new(model: spec, api_key: "synthetic", base_url: url, tool_profile: :chat_tools_v1)
+    Adapter.new(model: spec, api_key: "synthetic", base_url: url, profile: :chat_tools_v1)
   end
 
   defp stream_events(model) do
@@ -448,7 +448,7 @@ defmodule ExAgent.ReqLLMTimeoutTest do
       model =
         Adapter.new(
           model: spec,
-          tool_profile: :chat_tools_v1,
+          profile: :chat_tools_v1,
           api_key: "synthetic",
           base_url: url,
           total_timeout: if(action == :timeout, do: 300, else: 1000)
@@ -531,7 +531,7 @@ defmodule ExAgent.ReqLLMTimeoutTest do
     end
   end
 
-  test "nil total timeout inherits the public application default without changing receive precedence" do
+  test "the instance total timeout is the only operation bound; the application default is ignored" do
     previous = Application.fetch_env(:req_llm, :total_timeout)
     Application.put_env(:req_llm, :total_timeout, 80)
 
@@ -542,17 +542,22 @@ defmodule ExAgent.ReqLLMTimeoutTest do
       end
     end)
 
-    owner = self()
+    assert %Adapter{total_timeout: 120_000} = Adapter.new(model: @model, api_key: "synthetic")
 
+    for invalid <- [nil, :infinity, 0, 300_001] do
+      assert_raise ArgumentError, ~r/option :total_timeout/, fn ->
+        Adapter.new(model: @model, api_key: "synthetic", total_timeout: invalid)
+      end
+    end
+
+    # A reply after 300 ms outlives the 80 ms application value and succeeds.
     {url, count, _} =
       peer(fn socket, _ ->
-        send(owner, :default_timeout_started)
-        send(owner, {:default_timeout_closed, :gen_tcp.recv(socket, 0, 1500)})
+        Process.sleep(300)
+        reply(socket, 200, body())
       end)
 
-    assert {:error, %RequestError{reason: {:timeout, :total}}} = request(url, 1000)
-    assert_receive :default_timeout_started
-    assert_receive {:default_timeout_closed, {:error, :closed}}, 1500
+    assert {:ok, _, _} = request(url, 1000)
     assert Agent.get(count, & &1) == 1
   end
 
@@ -617,7 +622,7 @@ defmodule ExAgent.ReqLLMTimeoutTest do
       model =
         Adapter.new(
           model: spec,
-          tool_profile: :chat_tools_v1,
+          profile: :chat_tools_v1,
           api_key: "synthetic",
           base_url: "https://fixture.invalid/v1",
           total_timeout: 1000,

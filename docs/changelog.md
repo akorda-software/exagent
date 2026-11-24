@@ -11,6 +11,47 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Changed** — Multi-provider models (`ExAgent.Models.ReqLLM`).
+  `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)` runs tools
+  and streaming: the one-line form reads the provider key on each request
+  through `ReqLLM.Keys` and never stores it, while `Models.ReqLLM.new/1` and
+  `Model.resolve/2` still never read the environment. One `profile:` option
+  (`:auto` by default) replaces `tool_profile:` and `output_profile:`; it is
+  selected from the provider and the catalogue's wire surface, never the model
+  name, and stored: `:chat_tools_v1`, `:openrouter_chat_tools_v1`, the new
+  `:openai_responses_v1` and `:anthropic_messages_v1`, or `:text_v1`
+  (`:gemini_v1` is reserved for 3.1; Google stays text). An explicit profile
+  that contradicts the catalogue, tools on `:text_v1` and `output_mode:
+  :native` outside OpenAI Chat/Responses raise `ArgumentError` in `new/1`.
+  `reasoning_mode` is `:disabled | :enabled` (resolved from the catalogue when
+  omitted and always stored) and `reasoning_effort` a string. Anthropic
+  replays signed and redacted thinking byte for byte and never forces a tool
+  choice with thinking; a thinking budget that does not fit `max_tokens`
+  rejects with `{:unsupported, :thinking_budget}`. Responses is stateless
+  (`store: false`, encrypted reasoning replayed, no `previous_response_id`),
+  sends `max_tokens` as `max_completion_tokens` (at least 16) and treats any
+  status other than `completed` as incomplete, so no tool runs. Streaming emits
+  `{:thinking_delta, text}`. `total_timeout` defaults to 120,000 ms in both
+  modes (1..300,000) and no longer inherits `config :req_llm`. One continuation
+  rule for every profile: a response is native when its continuation matches,
+  a text-only response without one is accepted, anything else is
+  `{:continuation_mismatch, :target | :routing | :mode}` unless
+  `foreign_history: :portable`; Fallback skips all three. `ModelProfile` keeps
+  `supports_tools`, `supports_json_schema_output` and `accounting_quality`;
+  `output_mode` loses `:prompted` and `:auto`. Persisted: responses write
+  continuation v5 (adds `profile`, effort and typed `reasoning` items) and runs
+  bind ReqLLM and Fallback binding v2; v1–v4 continuations and v1 bindings
+  written by 2.x are still read, and 2.x cannot read 3.0 records (no
+  downgrade). Migrate: drop `tool_profile:`/`output_profile:` or pass
+  `profile:`; `reasoning_mode: :none` → `:disabled`; `reasoning_effort:
+  :medium` → `"medium"`; set `total_timeout` for buffered calls longer than
+  120 s; remove the retired `ModelProfile` fields from custom models; pass
+  `foreign_history: :portable` for histories with tool calls but no
+  continuation (for example from `Models.Test`). OpenAI IDs that stock routes
+  to Responses (`gpt-4o`, `gpt-4.1`, `gpt-5`, o-series) now select
+  `:openai_responses_v1`; continue a 2.x text conversation on them with
+  `profile: :text_v1`. See `guides/migration.md`.
+
 - **Changed** — Capability v2 (`ExAgent.Capability`). Every callback is
   optional and hooks act on one phase: `before_model_request(cap, req, ctx)`,
   `after_model_request(cap, response, req, ctx)`,
