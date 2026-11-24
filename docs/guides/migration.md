@@ -188,6 +188,7 @@ module that still defines a 2.x hook, and `ExAgent.new/1` raises
 | `Skills.tools(skills, opts)` plus `Skills.capabilities(skills)` | `Skills.capabilities(skills, opts)`; the gate carries the skill tools. |
 | `{:tool_hook_failed, name, reason}`, `:tool_call_identity_changed` | `{:capability_failed, module, hook, reason}`; changing a read-only field gives the reason `{:read_only, field}`. |
 | A hook changed usage, finish reason, call identity or a return's status, and the runtime silently kept the original | `{:capability_failed, module, hook, {:read_only, field}}`. |
+| `on_model_request_error/4` ran inside the failed request's span and its result was the telemetry `reason` | It runs after the request's span and `[:exagent, :model, :request, :exception]` close, whose `reason` is always the request's own failure. It may now return `{:recover, response}`. |
 | `compact(messages, opts)` and `Summary.compact/2` | `compact(messages, opts, ctx)` with `ctx = %{deadline, params, run_id, step}`; optional `validate(opts)`. |
 | `Compaction.Summary.capability(opts)`, `%Compaction.Capability{}` | `Compaction.capability(Compaction.Summary, opts)`; unknown options raise `ArgumentError`. |
 

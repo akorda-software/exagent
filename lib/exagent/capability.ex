@@ -33,27 +33,53 @@ defmodule ExAgent.Capability do
   reverse order, so the first capability wraps the others.
 
     * `before_model_request(cap, request, ctx)` — receives an
-      `ExAgent.ModelRequest` and returns `{:ok, request}` or `{:error, reason}`.
-      Only `:messages`, `:tools`, `:settings` and `:model` are writable. Each
-      request starts from the whole inventory and the run's settings, and from
-      the model the previous request used (the struct carries its state).
+      `ExAgent.ModelRequest` and returns `{:ok, request}`, `{:skip, response}`
+      or `{:error, reason}`. Only `:messages`, `:tools`, `:settings` and
+      `:model` are writable. Each request starts from the whole inventory and
+      the run's settings, and from the model the previous request used (the
+      struct carries its state). `{:skip, response}` answers the step instead
+      of the model (see "Answering for the model").
     * `after_model_request(cap, response, request, ctx)` — returns
       `{:ok, response}` or `{:error, reason}`. Only `:parts` may change; the
       reported usage, finish reason and other fields are read-only.
-    * `on_model_request_error(cap, reason, request, ctx)` — observes a
-      `{:model_request_failed, %ExAgent.RequestError{}}` failure and returns
-      `{:error, reason}` with the reason it received. Guard reasons (deadline,
-      limits, accounting, retention, cancellation) never reach it.
+    * `on_model_request_error(cap, reason, request, ctx)` — runs after the
+      failed request is closed, for a `{:model_request_failed,
+      %ExAgent.RequestError{}}` failure. It returns `{:error, reason}` with the
+      reason it received, or `{:recover, response}` to answer for the request.
+      Guard reasons (deadline, limits, accounting, retention, cancellation,
+      an incomplete finish) never reach it.
     * `before_tool_call(cap, call, ctx)` — runs in the tool's task and returns
-      `{:ok, call}` or `{:error, reason}`. Only `:args` may change; the runtime
-      validates the effective arguments against the schema and authorizes the
-      effective call after every hook.
+      `{:ok, call}`, `{:skip, {:deny, message}}` or `{:error, reason}`. Only
+      `:args` may change; the runtime validates the effective arguments
+      against the schema and authorizes the effective call after every hook.
+      A denial settles the call `:denied` with `message` (1 to 4096 bytes of
+      UTF-8) for the model, without consulting `ExAgent.Permissions`, the
+      approver or the continuation, and runs nothing; durable runs record it
+      as `"capability_denied"`. A capability can add a denial, never an
+      approval.
     * `after_tool_call(cap, tool_return, call, ctx)` — runs after the outcome is
       confirmed and returns `{:ok, tool_return}` or `{:error, reason}`. Only the
       `:content` of a `:succeeded`, `:tool_error` or `:validation_error` return
       may change; it is validated again as JSON.
 
   `ctx` is the `ExAgent.RunContext` of the run (of the call, in tool hooks).
+
+  ## Answering for the model
+
+  `{:skip, response}` and `{:recover, response}` stop the chain: later hooks
+  of the same stage do not run. The response is validated as a final answer
+  of the model: `ExAgent.Message.Part.Text` and `Part.Thinking` parts only (a
+  tool batch needs an admitted request), a `:finish_reason` of `nil` or
+  `:stop`, no `:continuation`, and a binary or `nil` `:model_name`. The usage
+  is the runtime's: a skip reports an explicit zero and makes no request, so
+  it adds no model telemetry, span or request count; a recovered request keeps
+  the usage it recorded (`usage_status: :partial` without a report) and its
+  answer carries `usage: nil`. The answer then follows the path of a model
+  response: `after_model_request/4` hooks, the history, output validation and
+  a `:model_response` stream element, without text deltas. Neither is
+  supported in a durable run, which fails with `{:unsupported,
+  {:capability_skip, :continuation}}` or `{:unsupported, {:capability_recover,
+  :continuation}}` instead of persisting an answer no request produced.
 
   ## Policy outside the chain
 
@@ -70,7 +96,8 @@ defmodule ExAgent.Capability do
   fails the run with `{:capability_failed, module, hook, reason}`, where
   `reason` is the returned reason, the exception, `{kind, value}`,
   `:invalid_return`, `{:read_only, field}`, `{:invalid_field, field}` or
-  `{:unknown_tool, name}`. A failure always closes its stage: before the model,
+  `{:unknown_tool, name}`; an invalid answer or denial is
+  `{:invalid_field, field}` too. A failure always closes its stage: before the model,
   without IO; before a tool, with the call `:not_executed` and the run failing
   after the batch; after a tool, keeping the confirmed effect. Stream
   cancellation passes through every hook.
@@ -110,13 +137,13 @@ defmodule ExAgent.Capability do
   @callback settings(cap :: t()) :: keyword()
   @callback instructions(cap :: t(), RunContext.t()) :: nil | String.t() | [String.t()]
   @callback before_model_request(cap :: t(), ModelRequest.t(), RunContext.t()) ::
-              {:ok, ModelRequest.t()} | {:error, term()}
+              {:ok, ModelRequest.t()} | {:skip, Response.t()} | {:error, term()}
   @callback after_model_request(cap :: t(), Response.t(), ModelRequest.t(), RunContext.t()) ::
               {:ok, Response.t()} | {:error, term()}
   @callback on_model_request_error(cap :: t(), term(), ModelRequest.t(), RunContext.t()) ::
-              {:error, term()}
+              {:error, term()} | {:recover, Response.t()}
   @callback before_tool_call(cap :: t(), Part.ToolCall.t(), RunContext.t()) ::
-              {:ok, Part.ToolCall.t()} | {:error, term()}
+              {:ok, Part.ToolCall.t()} | {:skip, {:deny, String.t()}} | {:error, term()}
   @callback after_tool_call(cap :: t(), Part.ToolReturn.t(), Part.ToolCall.t(), RunContext.t()) ::
               {:ok, Part.ToolReturn.t()} | {:error, term()}
 

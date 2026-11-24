@@ -155,6 +155,9 @@ defmodule ExAgent.Continuation.ToolEvidence do
     end)
   end
 
+  # A capability denial is not an error: its bounded message is the evidence.
+  def rejection_error("capability_denied", message), do: message
+
   def rejection_error(_, reason), do: error(reason)
 
   def error?(nil), do: true
@@ -420,9 +423,11 @@ defmodule ExAgent.Continuation.ToolEvidence do
       end
 
     expected_raw =
-      if reason == "reviewer_denied",
-        do: reviewer_denial10(record, batch, id, call),
-        else: host_raw10(reason, call, c["raw"]["control"]["error"])
+      case reason do
+        "reviewer_denied" -> reviewer_denial10(record, batch, id, call)
+        "capability_denied" -> host_raw10(reason, call, denied_content10(c["raw"]))
+        _ -> host_raw10(reason, call, c["raw"]["control"]["error"])
+      end
 
     root["frame_version"] in [10, 11] and
       root["tool_batches"][key(batch["run_id"], batch["request_id"])] === batch and
@@ -441,6 +446,12 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def host_raw10("permission_denied", call, nil),
     do: {:ok, raw10(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted.", nil)}
+
+  def host_raw10("capability_denied", call, message) do
+    if ExAgent.Continuation.Approval.message?(message),
+      do: {:ok, raw10(call, :denied, message, nil)},
+      else: {:error, :invalid_host_source}
+  end
 
   def host_raw10(reason, call, error)
       when reason in ~w(before_hook_error unknown_tool malformed_args args_validation_error preparation_retention admission_error) do
@@ -463,6 +474,20 @@ defmodule ExAgent.Continuation.ToolEvidence do
   end
 
   def host_raw10(_, _, _), do: {:error, :invalid_host_source}
+
+  # The denial message is the settled content itself; the raw is then checked
+  # to be exactly the denied return the host builds from that message.
+  defp denied_content10(%{"result" => bytes}) when is_binary(bytes) do
+    case Message.from_json(bytes) do
+      {:ok, [%Message.Request{parts: [%Message.Part.ToolReturn{status: :denied} = part]}]} ->
+        part.content
+
+      _ ->
+        nil
+    end
+  end
+
+  defp denied_content10(_raw), do: nil
 
   defp rejection_content(%{"details" => nil, "message" => message}, _), do: {:ok, message}
 
@@ -642,7 +667,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
   defp source10?(%{"kind" => "host", "phase" => "unprepared"} = source, _, c, _, _) do
     Record.exact?(source, ~w(kind phase reason tool_name call_hash)) and is_nil(c["binding"]) and
       Record.text?(source["tool_name"]) and hash?(source["call_hash"]) and
-      source["reason"] in ~w(before_hook_error unknown_tool malformed_args args_validation_error preparation_retention)
+      source["reason"] in ~w(before_hook_error capability_denied unknown_tool malformed_args args_validation_error preparation_retention)
   end
 
   defp source10?(%{"kind" => "host", "reason" => reason} = source, _, c, _, _)

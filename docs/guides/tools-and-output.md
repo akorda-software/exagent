@@ -294,10 +294,23 @@ end
   selection never carries over, and a hook can only offer inventory tools.
   `after_model_request/4` may change only the response parts: usage and
   finish reason stay as reported.
+- **Answering for the model.** `before_model_request/3` may return
+  `{:skip, response}` (a cache, a canned reply) and
+  `on_model_request_error/4` `{:recover, response}` (a fallback answer). The
+  response must be a final answer: text and thinking parts, a `nil` or `:stop`
+  finish reason and no `:continuation`. A skip makes no request and reports an
+  explicit zero usage; a recovered request keeps the usage it recorded and the
+  run reports `usage_status: :partial`. Both then run `after_model_request/4`
+  and output validation like a model answer, and both fail a durable run with
+  `{:unsupported, {:capability_skip, :continuation}}` or
+  `{:unsupported, {:capability_recover, :continuation}}`.
 - **Tools.** `before_tool_call/3` may change only `args`. The effective
   arguments are validated against the schema, and permissions and approvals
   decide on the effective call after every hook, so a hook cannot widen
-  authority. `after_tool_call/4` may change only the content of a
+  authority. `before_tool_call/3` may instead return
+  `{:skip, {:deny, message}}` (1 to 4096 bytes): the call is `:denied` with
+  that message, no approver or permission is consulted and nothing runs.
+  `after_tool_call/4` may change only the content of a
   `:succeeded`, `:tool_error` or `:validation_error` return, after the effect
   is confirmed.
 - **Order.** `before_*` hooks run in list order; `after_*` and

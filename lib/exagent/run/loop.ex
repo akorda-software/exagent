@@ -119,14 +119,9 @@ defmodule ExAgent.Run.Loop do
 
           Run.protect(state, fn ->
             with {:ok, state} <- attempt_instructions(state),
-                 {:ok, request} <-
-                   Capabilities.before_model_request(
-                     state.capabilities,
-                     model_request(state),
-                     Run.build_context(state)
-                   ),
+                 {:ok, request, skipped} <- request_hooks(state),
                  {:ok, state} <- apply_request(state, request) do
-              request_step(final_step_projection(state))
+              request_step(final_step_projection(state), skipped)
             else
               {:error, reason} -> Run.fail(state, reason)
             end
@@ -136,6 +131,28 @@ defmodule ExAgent.Run.Loop do
           Run.fail(state, reason)
       end
     end)
+  end
+
+  # A before-model hook may answer instead of the model ({:skip, response}).
+  # A durable run cannot persist an answer that no request produced.
+  defp request_hooks(state) do
+    case Capabilities.before_model_request(
+           state.capabilities,
+           model_request(state),
+           Run.build_context(state)
+         ) do
+      {:ok, request} ->
+        {:ok, request, nil}
+
+      {:skip, _response, _request} when not is_nil(state.continuation) ->
+        {:error, {:unsupported, {:capability_skip, :continuation}}}
+
+      {:skip, response, request} ->
+        {:ok, request, response}
+
+      {:error, _reason} = error ->
+        error
+    end
   end
 
   # The agent's instruction functions, then capability instructions, are
@@ -221,7 +238,24 @@ defmodule ExAgent.Run.Loop do
   def final_step?(state),
     do: state.agent.on_max_steps == :final and state.run_step >= state.max_steps
 
-  defp request_step(state) do
+  defp request_step(state, skipped \\ nil)
+
+  # A skipped step shapes the request as sent, for the after-model hooks and
+  # output handling, but neither checks nor calls the model.
+  defp request_step(state, %Response{} = skipped) do
+    state = %{state | params: %{state.params | final_step: final_step?(state)}}
+
+    Run.protect(state, fn ->
+      with {:ok, state} <- prepare_request_tools(state),
+           {:ok, state} <- Output.prepare_request_output(state) do
+        ModelRequest.accept_skipped(%{state | model_request: sent_request(state)}, skipped)
+      else
+        {:error, reason} -> Run.fail(state, reason)
+      end
+    end)
+  end
+
+  defp request_step(state, nil) do
     state = Result.refresh_scope(state)
     state = %{state | params: %{state.params | final_step: final_step?(state)}}
 

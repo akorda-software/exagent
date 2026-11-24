@@ -7,7 +7,7 @@ defmodule ExAgent.Run.Capabilities do
   # (identity, schema, authority, limits, retention) stays with the caller.
 
   alias ExAgent.{ModelRequest, ModelSettings, Options, Tool}
-  alias ExAgent.Message.{Part, Request, Response}
+  alias ExAgent.Message.{Part, Request, Response, Usage}
 
   @definition "ExAgent.new"
   @content_statuses [:succeeded, :tool_error, :validation_error]
@@ -243,11 +243,54 @@ defmodule ExAgent.Run.Capabilities do
             {:error, reason} -> {:halt, failed(cap, :before_model_request, reason)}
           end
 
+        # The capability answers instead of the model; later hooks do not run.
+        # No request is made, so the usage is an explicit zero.
+        {:ok, {:skip, response}} ->
+          case supplied_response(response, Usage.sum([])) do
+            {:ok, response} -> {:halt, {:skip, response, current}}
+            {:error, reason} -> {:halt, failed(cap, :before_model_request, reason)}
+          end
+
         other ->
           {:halt, failed(cap, :before_model_request, failure(other))}
       end
     end)
   end
+
+  # A response a capability supplies (skip or recover) is validated as a
+  # model's final answer: text and thinking only, since no admitted request
+  # could own a tool batch, and no provider continuation the capability cannot
+  # vouch for. The usage is the runtime's, never the capability's.
+  defp supplied_response(%Response{parts: parts} = response, usage) do
+    cond do
+      not (is_list(parts) and Enum.all?(parts, &response_part?/1)) or
+          Enum.any?(parts, &match?(%Part.ToolCall{}, &1)) ->
+        {:error, {:invalid_field, :parts}}
+
+      response.finish_reason not in [nil, :stop] ->
+        {:error, {:invalid_field, :finish_reason}}
+
+      not (is_nil(response.model_name) or is_binary(response.model_name)) ->
+        {:error, {:invalid_field, :model_name}}
+
+      not is_nil(response.continuation) ->
+        {:error, {:invalid_field, :continuation}}
+
+      not (is_nil(response.timestamp) or is_struct(response.timestamp, DateTime)) ->
+        {:error, {:invalid_field, :timestamp}}
+
+      true ->
+        {:ok,
+         %{
+           response
+           | usage: usage,
+             payload_omitted: nil,
+             timestamp: response.timestamp || DateTime.utc_now()
+         }}
+    end
+  end
+
+  defp supplied_response(_response, _usage), do: {:error, :invalid_return}
 
   defp check_request(next, current, inventory) do
     with :ok <- read_only(next, current, ModelRequest.read_only()) do
@@ -330,14 +373,28 @@ defmodule ExAgent.Run.Capabilities do
   @doc false
   # Observers of an operational model failure; a different reason is a hook
   # failure, never a replacement of the runtime's vocabulary.
+  # A hook may instead answer for the failed request with {:recover, response};
+  # the remaining hooks do not run.
   def on_model_request_error(caps, reason, request, ctx) do
     caps
     |> Enum.reverse()
-    |> Enum.reduce_while(reason, fn cap, current ->
+    |> Enum.reduce_while({:error, reason}, fn cap, {:error, current} = acc ->
       case invoke(cap, :on_model_request_error, [cap, current, request, ctx]) do
-        :skip -> {:cont, current}
-        {:ok, {:error, ^current}} -> {:cont, current}
-        other -> {:halt, elem(failed(cap, :on_model_request_error, failure(other)), 1)}
+        :skip ->
+          {:cont, acc}
+
+        {:ok, {:error, ^current}} ->
+          {:cont, acc}
+
+        # The failed request keeps its recorded usage; the answer has none.
+        {:ok, {:recover, response}} ->
+          case supplied_response(response, nil) do
+            {:ok, response} -> {:halt, {:recover, response}}
+            {:error, invalid} -> {:halt, failed(cap, :on_model_request_error, invalid)}
+          end
+
+        other ->
+          {:halt, failed(cap, :on_model_request_error, failure(other))}
       end
     end)
   end
@@ -358,6 +415,12 @@ defmodule ExAgent.Run.Capabilities do
             :ok -> {:cont, {:ok, %{current | args: next.args}}}
             {:error, reason} -> {:halt, failed(cap, :before_tool_call, reason)}
           end
+
+        # A denial needs no authority and runs nothing; later hooks do not run.
+        {:ok, {:skip, {:deny, message}}} ->
+          if ExAgent.Continuation.Approval.message?(message),
+            do: {:halt, {:deny, message}},
+            else: {:halt, failed(cap, :before_tool_call, {:invalid_field, :message})}
 
         other ->
           {:halt, failed(cap, :before_tool_call, failure(other))}

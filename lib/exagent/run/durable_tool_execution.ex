@@ -38,6 +38,7 @@ defmodule ExAgent.Run.DurableToolExecution do
                :ok <- check_callback10(state) do
             case ExAgent.Run.Capabilities.before_tool_call(state.capabilities, ctx, original) do
               {:ok, effective} -> prepare_tool10(original, effective, ctx, state, operation)
+              {:deny, message} -> reject_tool10(original, state, "capability_denied", message)
               {:error, error} -> reject_tool10(original, state, "before_hook_error", error)
             end
           else

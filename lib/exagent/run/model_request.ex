@@ -75,10 +75,44 @@ defmodule ExAgent.Run.ModelRequest do
         {:stream_response, %Response{} = response, model, snapshot, _complete?} ->
           accept_response(%{state | scope_snapshot: snapshot}, response, model, accounting)
 
+        {:request_failed, state, reason} ->
+          request_error(state, reason)
+
         {:error, %ExAgent.RunError{}} = error ->
           error
       end
     end)
+  end
+
+  # Error hooks run after the failed request is closed, as after-model hooks
+  # do after an accepted one: they observe it or answer for it.
+  defp request_error(state, reason) do
+    case Capabilities.on_model_request_error(
+           state.capabilities,
+           reason,
+           state.model_request || Loop.sent_request(state),
+           Run.build_context(state)
+         ) do
+      {:recover, _response} when not is_nil(state.continuation) ->
+        Run.fail(state, {:unsupported, {:capability_recover, :continuation}})
+
+      # The failed request keeps its recorded (partial) usage; its partial
+      # response is replaced by the capability's answer.
+      {:recover, response} ->
+        state = %{state | request_messages: nil, pending_response: nil}
+        accepted(Result.refresh_scope(state), response, :ok)
+
+      {:error, reason} ->
+        Run.fail(state, reason)
+    end
+  end
+
+  @doc false
+  # A before-model hook answered instead of the model: no request was
+  # admitted, so there is nothing to finish, record or observe.
+  def accept_skipped(state, response) do
+    state = %{state | model_request_id: nil, request_messages: nil, pending_response: nil}
+    accepted(Result.refresh_scope(state), response, :ok)
   end
 
   defp observed_model_request(state, messages) do
@@ -179,8 +213,11 @@ defmodule ExAgent.Run.ModelRequest do
           Observability.model_result(operation, snapshot, state.model)
         end
 
-        Observability.finish(operation, response)
-        request_telemetry_end(telemetry, response, snapshot)
+        observed =
+          with {:request_failed, _state, reason} <- response, do: {:error, reason}
+
+        Observability.finish(operation, observed)
+        request_telemetry_end(telemetry, observed, snapshot)
         {response, accounting}
       catch
         kind, reason ->
@@ -234,6 +271,9 @@ defmodule ExAgent.Run.ModelRequest do
         request_stop(metadata, accounting, finish, duration, snapshot)
 
       {:error, %ExAgent.RunError{reason: reason}} ->
+        request_exception(metadata, accounting, reason, duration)
+
+      {:error, reason} ->
         request_exception(metadata, accounting, reason, duration)
 
       {:raised, _kind, reason} ->
@@ -387,7 +427,12 @@ defmodule ExAgent.Run.ModelRequest do
         usage_status: if(response.usage, do: state.usage_status, else: :partial)
     }
 
-    state = Result.refresh_scope(state)
+    accepted(Result.refresh_scope(state), response, accounting)
+  end
+
+  # The accepted answer of a step, from the model or a capability: history,
+  # after-model hooks, checkpoint and the next stage of the loop.
+  defp accepted(state, response, accounting) do
     confirmed_messages = state.messages
 
     with {:ok, response} <- identify_calls(response),
@@ -560,16 +605,9 @@ defmodule ExAgent.Run.ModelRequest do
       ExecutionScope.remaining_timeout(state.execution_scope, :infinity) == 0 ->
         Run.fail(state, :deadline_exceeded)
 
+      # The error hooks run once the request's span and telemetry are closed.
       true ->
-        reason =
-          Capabilities.on_model_request_error(
-            state.capabilities,
-            {:model_request_failed, reason},
-            state.model_request || Loop.sent_request(state),
-            Run.build_context(state)
-          )
-
-        Run.fail(state, reason)
+        {:request_failed, state, {:model_request_failed, reason}}
     end
   end
 

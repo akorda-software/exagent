@@ -181,8 +181,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K1 Frontera de configuración | hecho (callbacks de streaming en `deps` retirados en K5) |
 | K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; MCP stdio en `2025-06-18` con `initialize` validado y servidores oficiales reales, G3) |
 | K3 Contrato de tools y validación | hecho, C4 incluido (admisión con plazo propio antes del despacho) |
-| K4 Capability v2 | hecho, cortes 1–4 y `Memory.capability/2` (10–11: pendientes en 3.0) |
-| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11: pendientes en 3.0) |
+| K4 Capability v2 | hecho, cortes 1–4, 10 y `Memory.capability/2` (11: pendiente en 3.0) |
+| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–10 (11: pendiente en 3.0) |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6 (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
 | K8 Workflows | W1–W6 implementados |
@@ -528,8 +528,15 @@ caído degradado con `command: :preload` en la telemetría
 (`memory_capability_test.exs`, design §12; `bin/check --partitions 9` con 2.503
 pruebas y 73 exclusiones, `.exagent-local/checks/20261124T222406Z-990477/`).
 
-**Pendiente en 3.0:** cortes 10–11 (`{:skip, _}`, `{:recover, _}`, deny de
-capability, `tool_data`/`child_events`). `agent` en la metadata de
+**Corte 10 (2026-11-24, hecho):** `{:skip, response}` en `before_model_request`,
+`{:recover, response}` en `on_model_request_error` (que pasa a correr tras cerrar
+la petición fallida) y `{:skip, {:deny, msg}}` en `before_tool_call`, con
+`"capability_denied"` en frames 10/11; skip y recover durables dan
+`{:unsupported, _}` (`capability_answers_test.exs`, design §12; `bin/check
+--partitions 9` con 2.519 pruebas y 73 exclusiones,
+`.exagent-local/checks/20261124T225416Z-1219724/`).
+
+**Pendiente en 3.0:** corte 11 (`tool_data`/`child_events`). `agent` en la metadata de
 `[:compaction, :stop]` quedó hecho en K5.
 No hay `before_run`/`after_run`: la fase de run es `instructions/2`.
 
@@ -648,8 +655,8 @@ Propuesta: [specs/K4-K5-capability-events.md](specs/K4-K5-capability-events.md)
   existían; quedan cubiertos por tests. Sin formatos persistidos nuevos.
 
 **Pendiente:**
-- 3.1: cortes 10–11 (`{:skip, _}`, `{:recover, _}` y deny de capability;
-  `tool_data` con `RunContext.emit/4` y `child_events`).
+- 3.0: corte 11 (`tool_data` con `RunContext.emit/4` y `child_events`). El
+  corte 10 está hecho (ver K4).
 - 3.x: `{:output_partial, _}`, buffer y log durable de Session, `tool.start`,
   `Telemetry.metrics/0` y un observador `after_run`.
 - El cierre «Langfuse u Opik reconocen entrada y salida sin mapeo propio» solo

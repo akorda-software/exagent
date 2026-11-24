@@ -84,6 +84,10 @@ defmodule ExAgent.Run.ToolExecution do
         transformed? = call.args !== original.args
         execute_effective_call(call, ctx, state, owner, batch_ref, operation, transformed?)
 
+      # A capability denial needs no authority and runs nothing.
+      {:deny, message} ->
+        {tool_return(original, :denied, message), false, nil}
+
       {:error, reason} ->
         {tool_return(original, :not_executed, @hook_notice), false, reason}
     end

@@ -104,6 +104,19 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   and `[:exagent, :memory, :command]` reports `command: :preload`. To migrate a
   preload concatenated into `:instructions`, move the tool from `:tools` to the
   capability.
+- Capabilities can answer and deny (additive): `before_model_request/3` may
+  return `{:skip, response}` and `on_model_request_error/4`
+  `{:recover, response}`, with a final text/thinking answer validated like a
+  model's; `before_tool_call/3` may return `{:skip, {:deny, message}}`, which
+  settles the call `:denied` without consulting permissions or the approver.
+  A skip makes no request (zero usage, no model telemetry, not counted in
+  `request_count`); a recovered request keeps its recorded usage and the
+  answer has `usage: nil`. Both fail a durable run with
+  `{:unsupported, {:capability_skip | :capability_recover, :continuation}}`.
+  Durable compositions record a denial as the new `call_reject` reason
+  `"capability_denied"`. Behaviour change: `on_model_request_error/4` now runs
+  after the failed request's span and telemetry close, so the `reason` of
+  `[:exagent, :model, :request, :exception]` is always the request's failure.
 - ReqLLM usage counts a dimension only with provider evidence. Zero-filled
   counters are unavailable, and Anthropic never reports reasoning separately.
   A cost with an unknown billed dimension is partial: `cents` is nil and the
