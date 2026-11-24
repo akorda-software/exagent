@@ -96,7 +96,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =
-      Continuation.decide(store, "conversation", :approve,
+      ExAgent.Test.Review.decide(store, "conversation", :approve,
         record_id: record["record_id"],
         revision: record["revision"],
         operation_id: "approve",

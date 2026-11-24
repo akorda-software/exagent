@@ -655,7 +655,7 @@ defmodule DocumentationProbe do
     {{:paused, %{id: "migration"}}, _, diagnostics} =
       evaluate(snippet, agent: agent, prompt: "go", run_opts: run_opts)
 
-    assert {:ok, [_request]} = ExAgent.Continuation.pending_approvals(store, "migration")
+    assert {:ok, [_request]} = ExAgent.Continuation.pending(store, "migration")
     assert :atomics.get(effects, 1) == 0
     clean!(diagnostics)
 

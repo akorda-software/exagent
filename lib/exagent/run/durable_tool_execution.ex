@@ -140,6 +140,9 @@ defmodule ExAgent.Run.DurableToolExecution do
       permission == :deny ->
         reject_tool10(original, state, "permission_denied", nil)
 
+      permission == :reviewer_denied ->
+        reject_tool10(original, state, "reviewer_denied", nil)
+
       permission != :allow ->
         {ToolExecution.tool_return(call, :unknown, ToolExecution.reason_msg(permission)), false,
          permission}
@@ -147,12 +150,14 @@ defmodule ExAgent.Run.DurableToolExecution do
       true ->
         with :ok <- check_callback10(state) do
           Observability.content(operation, :tool_arguments, args)
-          Run.emit(state, :tool_call_started, %{call: %{call | args: args}})
+          Run.emit(state, :tool_call_started, %{call: call, args_source: :model})
 
           outcome =
             if tool.delegation,
               do: ToolExecution.delegated_outcome(tool, ctx, state, call),
               else: ToolExecution.invoke_outcome(tool, ctx, call, args)
+
+          outcome = ToolExecution.deferral(outcome, call, state)
 
           {part, retry, error} = Retention.durable_tool_outcome(outcome, state.tool_return_bytes)
 

@@ -6,6 +6,9 @@ defmodule ExAgent.Continuation.Approval do
   @binding ~w(approval_version id run_id call_id tool_name args schema_hash definition policy requested_revision)
   @fields @binding ++ ~w(payload_hash decision)
 
+  @default_denial "The reviewer denied this tool call."
+  @max_message_bytes 4096
+
   def new(attributes) do
     with {:ok, attributes} <- JSON.normalize(attributes),
          binding = Map.put(attributes, "approval_version", 1),
@@ -45,6 +48,46 @@ defmodule ExAgent.Continuation.Approval do
   end
 
   def approved?(approval), do: match?(%{"action" => "approve"}, approval["decision"])
+  def denied?(approval), do: match?(%{"action" => "deny"}, approval["decision"])
+  def decided?(approval), do: is_map(approval) and not is_nil(approval["decision"])
+
+  # Arguments the reviewer approved: an edit replaces the model's arguments,
+  # which stay bound by the approval's payload hash.
+  def approved_args(%{"decision" => %{"action" => "approve", "args" => args}}), do: args
+  def approved_args(approval), do: approval["args"]
+
+  def edited?(approval), do: match?(%{"action" => "approve", "args" => _}, approval["decision"])
+
+  def denial_message(%{"decision" => %{"action" => "deny", "message" => message}}), do: message
+  def denial_message(_), do: @default_denial
+
+  def message?(message),
+    do:
+      is_binary(message) and byte_size(message) in 1..@max_message_bytes and
+        String.valid?(message)
+
+  # A 3.0 decision adds edited `args`/`args_hash` or a denial `message`; 2.x
+  # readers accept only the plain three keys and reject these exactly.
+  def decision(action, actor_id, at, extra \\ %{})
+
+  def decision("approve", actor_id, at, %{"args" => args}) do
+    with {:ok, hash} <- Record.digest(args),
+         do:
+           {:ok,
+            %{
+              "action" => "approve",
+              "actor_id" => actor_id,
+              "at" => at,
+              "args" => args,
+              "args_hash" => hash
+            }}
+  end
+
+  def decision("deny", actor_id, at, %{"message" => message}),
+    do: {:ok, %{"action" => "deny", "actor_id" => actor_id, "at" => at, "message" => message}}
+
+  def decision(action, actor_id, at, extra) when extra == %{},
+    do: {:ok, %{"action" => action, "actor_id" => actor_id, "at" => at}}
 
   defp binding?(b) do
     Record.exact?(b, @binding) and b["approval_version"] == 1 and
@@ -56,9 +99,21 @@ defmodule ExAgent.Continuation.Approval do
 
   defp decision?(nil), do: true
 
+  defp decision?(%{"action" => "approve", "args" => args} = decision),
+    do:
+      Record.exact?(decision, ~w(action actor_id at args args_hash)) and is_map(args) and
+        actor?(decision) and Record.digest(args) == {:ok, decision["args_hash"]}
+
+  defp decision?(%{"action" => "deny", "message" => message} = decision),
+    do:
+      Record.exact?(decision, ~w(action actor_id at message)) and message?(message) and
+        actor?(decision)
+
   defp decision?(decision),
     do:
       Record.exact?(decision, ~w(action actor_id at)) and
-        decision["action"] in ~w(approve deny) and Record.text?(decision["actor_id"]) and
-        Record.timestamp?(decision["at"])
+        decision["action"] in ~w(approve deny) and actor?(decision)
+
+  defp actor?(decision),
+    do: Record.text?(decision["actor_id"]) and Record.timestamp?(decision["at"])
 end

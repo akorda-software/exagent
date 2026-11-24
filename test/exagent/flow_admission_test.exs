@@ -189,7 +189,7 @@ defmodule ExAgent.FlowAdmissionTest do
 
   defp approve(store, record, id) do
     {:ok, %{record: next}} =
-      Continuation.decide(store, "flow", :approve,
+      ExAgent.Test.Review.decide(store, "flow", :approve,
         record_id: record["record_id"],
         revision: record["revision"],
         operation_id: "approve-#{record["revision"]}",
@@ -218,7 +218,8 @@ defmodule ExAgent.FlowAdmissionTest do
         revision: record["revision"],
         operation_id: "recover-#{record["revision"]}",
         actor: "host",
-        authorize: fn actor, _, _ -> {:ok, actor} end
+        authorize: fn actor, _, _ -> {:ok, actor} end,
+        diagnostics: true
       )
 
     next

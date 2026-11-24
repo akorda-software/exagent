@@ -198,12 +198,10 @@ defmodule ExAgent.ContinuationCleanupTest do
   end
 
   @tag timeout: 120_000
-  test "receipt cardinality admission leaves recover and cancel slots without eviction", %{
-    store: store
-  } do
-    id = "receipts"
-    ready = commit(store, id, nil, create(id))
-    claimed = commit(store, id, ready, claim(now() + 60_000))
+  test "receipt cardinality admission per run leaves recover and cancel slots without eviction" do
+    # A logical clock keeps the long fill inside the lease; recovery then runs
+    # after it on the same record.
+    {:ok, %{record: claimed}} = Transition.apply(ready(), key(), 1, claim(100_000), 1_001)
 
     payload = fn record ->
       worker(record, %{
@@ -212,40 +210,37 @@ defmodule ExAgent.ContinuationCleanupTest do
       })
     end
 
-    prefix =
-      Enum.reduce(3..1018, claimed, fn index, current ->
-        commit(
-          store,
-          id,
-          current,
-          command("checkpoint", payload.(current), "checkpoint-#{index}")
-        )
+    full =
+      Enum.reduce_while(Stream.iterate(3, &(&1 + 1)), claimed, fn index, current ->
+        cmd = command("checkpoint", payload.(current), "checkpoint-#{index}")
+
+        case Transition.apply(current, key(), current["revision"], cmd, 1_000 + index) do
+          {:ok, %{record: next}} ->
+            assert_bounded(next)
+            {:cont, next}
+
+          {:error, :receipt_limit} ->
+            {:halt, current}
+        end
       end)
 
-    # Keep the long lease while filling the journal. Start the short lease only
-    # for the final checkpoint, overflow and recovery on the same persisted record.
-    finished = commit(store, id, prefix, command("finish", payload.(prefix)))
-
-    next_execution =
-      Map.merge(execution(), %{"continuation_id" => "continuation-2", "run_id" => "run-2"})
-
-    ready = commit(store, id, finished, command("start", %{"execution" => next_execution}))
-    claimed = commit(store, id, ready, claim(now() + 3_000, "second-attempt"))
-    full = commit(store, id, claimed, command("checkpoint", payload.(claimed), "last-checkpoint"))
+    assert Record.run_receipts(full) + Record.receipt_reserve(full["execution"]) == 1024
 
     assert {:error, :receipt_limit} =
-             Store.transition(
-               store,
-               :agent,
-               id,
+             Transition.apply(
+               full,
+               key(),
                full["revision"],
-               command("checkpoint", payload.(full), "overflow")
+               command("checkpoint", payload.(full), "overflow"),
+               50_000
              )
 
-    assert {:ok, ^full} = Store.load_record(store, :agent, id)
-    wait_until(full["execution"]["lease_until"])
-    recovered = commit(store, id, full, command("recover"))
-    closed = commit(store, id, recovered, command("cancel"))
+    {:ok, %{record: recovered}} =
+      Transition.apply(full, key(), full["revision"], command("recover"), 100_001)
+
+    {:ok, %{record: closed}} =
+      Transition.apply(recovered, key(), recovered["revision"], command("cancel"), 100_002)
+
     assert map_size(closed["receipts"]) == 1024
     assert Map.take(closed["receipts"], Map.keys(full["receipts"])) == full["receipts"]
     assert_bounded(closed)

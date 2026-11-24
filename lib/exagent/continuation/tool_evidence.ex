@@ -358,10 +358,15 @@ defmodule ExAgent.Continuation.ToolEvidence do
           }
       end
 
+    expected_raw =
+      if reason == "reviewer_denied",
+        do: reviewer_denial10(record, batch, id, call),
+        else: host_raw10(reason, call, c["raw"]["control"]["error"])
+
     root["frame_version"] in [10, 11] and
       root["tool_batches"][key(batch["run_id"], batch["request_id"])] === batch and
       binding_valid and host_reason10?(record, batch, call, c) and
-      host_raw10(reason, call, c["raw"]["control"]["error"]) === {:ok, c["raw"]} and
+      expected_raw === {:ok, c["raw"]} and
       c["result"] === c["raw"]["result"] and c["control"] === c["raw"]["control"] and
       c["state"] == "settled" and is_nil(c["blocked_by"]) and
       batch["observations"][effect] === pre_dispatch() and
@@ -396,6 +401,23 @@ defmodule ExAgent.Continuation.ToolEvidence do
   end
 
   def host_raw10(_, _, _), do: {:error, :invalid_host_source}
+
+  # A reviewer's denial carries the persisted decision's message, not a host error.
+  def reviewer_raw10(call, approval),
+    do: raw10(call, :denied, ExAgent.Continuation.Approval.denial_message(approval), nil)
+
+  # Only a persisted denial of this exact prepared binding settles a call as reviewer_denied.
+  defp reviewer_denial10(record, batch, id, call) do
+    {:ok, hash} = Record.digest([batch["run_id"], batch["request_id"], "approval", id])
+    approval = record["execution"]["progress"]["approvals"]["approval-" <> hash]
+    binding = batch["calls"][id]["binding"]
+
+    if ExAgent.Continuation.Approval.denied?(approval) and
+         Map.take(approval, ~w(tool_name args schema_hash)) ===
+           Map.take(binding, ~w(tool_name args schema_hash)),
+       do: {:ok, reviewer_raw10(call, approval)},
+       else: {:error, :invalid_host_source}
+  end
 
   defp host_reason10?(record, batch, call, c) do
     data = Frame.request_data10(record, batch["run_id"], batch["request_id"])
@@ -551,7 +573,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
   end
 
   defp source10?(%{"kind" => "host", "reason" => reason} = source, _, c, _, _)
-       when reason in ~w(permission_denied admission_error) do
+       when reason in ~w(permission_denied admission_error reviewer_denied) do
     Record.exact?(source, ~w(kind reason)) and not is_nil(c["binding"])
   end
 
@@ -792,7 +814,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
            record
        )
        when durable_version in [10, 11] do
-    record["execution"]["state"] in ~w(ready claimed pending uncertain expired completed failed) and
+    record["execution"]["state"] in ~w(ready claimed pending uncertain expired cancelled completed failed) and
       Enum.all?(record["execution"]["effects"], fn {_, effect} ->
         effect["intent"]["kind"] != "model" or
           ExAgent.Continuation.RequestData.valid10?(effect["intent"]["payload"]["request_data"])
@@ -1146,7 +1168,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
           host_source10?(record, batch, call.tool_call_id)
 
         "child" ->
-          record["execution"]["state"] in ~w(ready claimed pending uncertain expired completed failed) and
+          record["execution"]["state"] in ~w(ready claimed pending uncertain expired cancelled completed failed) and
             ExAgent.Continuation.RequestData.valid10?(
               Frame.request_data10(record, batch["run_id"], batch["request_id"])
             ) and

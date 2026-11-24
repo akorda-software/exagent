@@ -72,7 +72,8 @@ defmodule FrameworkIntegrations.CrashProbe do
                actor: :synthetic_operator,
                authorize: fn :synthetic_operator, :recover, _ ->
                  {:ok, "alpha/synthetic-operator"}
-               end
+               end,
+               diagnostics: true
              )
 
     assert {:ok, %{status: :uncertain, record: uncertain}} =

@@ -407,6 +407,7 @@ defmodule ExAgent.DelegationRuntimeTest do
   end
 
   @tag :tmp_dir
+  @tag timeout: 180_000
   test "two decisions, fresh VM child completion, crash before wrapper and explicit recovery",
        c do
     alias ExAgent.DelegationRuntimeFixture, as: F
@@ -488,6 +489,7 @@ defmodule ExAgent.DelegationRuntimeTest do
   end
 
   @tag :tmp_dir
+  @tag timeout: 180_000
   test "wrapper admission ACK without settlement stays uncertain in a fresh VM", c do
     alias ExAgent.DelegationRuntimeFixture, as: F
 

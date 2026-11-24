@@ -11,6 +11,97 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Changed** — Approvals and continuation administration (K6). Seven
+  changes for a 2.x consumer:
+  1. `decide(store, id, :approve | :deny, opts)` is gone: read the run's
+     review inbox with `Continuation.pending/2` (it replaces the unpublished
+     `pending_approvals/2`) and pass an item to `decide/4`. The ID form keeps
+     only `:cancel` and `:expire`. `list_runs/2` entries report `:pending`
+     (open approvals plus deferrals) instead of `:pending_approvals`.
+  2. A denial no longer ends the run, also for pending 2.x records: the
+     resumed call returns `:denied` with the reviewer's message (by default
+     "The reviewer denied this tool call.") and the model continues. Use
+     `:cancel` to stop a run. The `:denied` status is only read from 2.x
+     records.
+  3. Every mutation (`decide/4`, `supply_result/4`, `recover/3`,
+     `reconcile/5`, `reconcile_model/5`, `retry_effect/4`,
+     `acknowledge_history/3`) returns one `t:ExAgent.Continuation.admin_reply/0`,
+     `%{status, revision, replayed, continuation, pending}`; `record` and
+     `receipt` come only with `diagnostics: true`. Read `reply.status` and
+     `reply.continuation` instead of `reply.record["execution"]["state"]`.
+     `:approved` now means the last write was a decision or supplied result:
+     after `recover` or `reconcile` a resumable run is `:ready`.
+  4. `Server.decide/3` is `Server.decide/4` (`target` is an item of the new
+     `Server.pending/1` or `:run` for `:cancel`/`:expire`); an item of another
+     agent or namespace returns `{:error, :stale_request}` before any IO.
+  5. `get/2` adds `:kind`, `:revision`, `:record_id`, `:run_id`, `:pending`
+     and `:effects`, a typed projection of the journal without arguments
+     (`effect_id`, `kind`, `run_id`, `call_id`, `tool_name`, `phase`, `state`,
+     `status`, `args_source`). Read evidence there instead of from `record`,
+     whose fields are not a contract.
+  6. An unknown, duplicate or missing required option of an administrative
+     call raises `ArgumentError` before any read or authorization; it
+     previously returned an error tuple. Invalid reviewer values (decision,
+     arguments, message, result) still return `{:error, reason}`.
+  7. A lost reply of a write from an earlier run can no longer be replayed
+     once `start` compacted its receipt: repeating it returns `:conflict`.
+     Resolve it with `get/2`.
+
+  Requests read by one `pending/2` call can be decided in any order: each
+  binds its record, approval ID and payload hash instead of the whole
+  revision, and a retry with the same item replays its receipt. A stale item
+  returns `:stale_request`, another lifetime `:record_mismatch` and an item
+  already decided `:decision_conflict`. Composition and Flow roots take the
+  same administration: `:approve` or `:deny` (with a message) per call,
+  `:cancel`, `:expire` and pruning of cancelled and expired roots; `reconcile`,
+  `reconcile_model`, `retry_effect` and the other effect-recovery operations
+  return `:unsupported_operation`, replacing
+  `:unsupported_structural_operation`. Persisted formats keep their record,
+  execution and frame versions; 2.0–2.3 records restore as before.
+
+- **Added** — Rich reviewer decisions. `decide/4` takes `:approve`,
+  `{:approve, args: map}` (an edit; pass the offered `ExAgent.Tool` as
+  `:tool`), `:deny`, `{:deny, message: text}` (1 to 4096 bytes of UTF-8) or
+  `:cancel`; `ApprovalRequest.decisions` lists what a request accepts
+  (`[:approve, :edit, :deny]` for an agent, `[:approve, :deny]` for
+  Composition and Flow), and anything else returns `:unsupported_decision`.
+  An edit is checked against the tool's name and schema fingerprint
+  (`:tool_mismatch`), its validation, JSON normalization and
+  `max_payload_bytes` (`{:invalid_args, errors}`), persisted with its digest
+  and bound to the effect intent; arguments equal to the model's are a plain
+  approval. The resumed call runs the edited arguments once; the model's tool
+  call in the history is not rewritten. `authorize` sees `:edit` separately
+  from `:approve`, and its target adds `:original_args`, `:args`, `:message`
+  and `:result`. The one-shot `:approve` callback of `Permissions` accepts the
+  same decisions, and `Permissions.resolve/3` returns `{:allow, args}` and
+  `{:deny, message}` as well. Edited arguments that fail validation when the
+  run resumes fail it with `{:tool_approval_failed, name, {:invalid_args, _}}`
+  and record the call `:not_executed`.
+
+- **Added** — Deferred tool calls. A tool returns `{:defer, meta}` or
+  `{:defer, meta, kind: :external | :input}` when its work continues outside
+  the run. A durable agent run pauses; `pending/2` lists the call as an
+  `%ExAgent.Continuation.DeferredCall{}` (`meta` is for the host, never the
+  model) and `Continuation.supply_result/4` or `Server.supply_result/4`
+  records `{:succeeded | :failed | :denied | :not_executed, content}` without
+  running the callable again; then resume. A different result for the same
+  call returns `:decision_conflict`. Cancelling an open `:external` deferral
+  leaves the run `:uncertain` (its result can still be supplied); an `:input`
+  deferral cancels cleanly. Without a durable `:continuation`, or in a
+  delegated child, the call is `:unknown` and the run fails with
+  `{:deferral_unsupported, name}`. Composition and Flow nodes do not support
+  deferrals.
+
+- **Changed** — Receipts are bounded per run instead of per lifetime. A run
+  holds up to 1024 receipts; an agent `start` keeps only the last receipt of
+  each of the 64 most recent earlier runs and rejects their run and
+  continuation IDs (`:invalid_start`). A durable Server conversation no longer
+  ends in `:receipt_limit`, and a 2.3 record at the old limit starts its next
+  turn. Server events add `:deferred_result_supplied`; `:approval_decided`
+  carries `action`, `approval_id`, `call_id` and `tool_name`, and
+  `:approval_requested` the argument-free `pending` items. None of them
+  carries arguments, messages, meta or results.
+
 - **Changed** — Agent runs, resumes, stream terminals and agent run error partials
   return `%ExAgent.Result{}`. Match the struct or its fields. Use the message
   codec to export history. Progress snapshots with `:running` remain maps.
@@ -1689,7 +1780,8 @@ will replace this list before publication.
 
 - **Changed** — Continuation decisions, recovery, reconciliation, effect retry
   and history acknowledgement reject malformed option lists and unknown or
-  duplicate keys. This also applies to `Server.decide/3`. Use
+  duplicate keys (now with `ArgumentError`). This also applies to
+  `Server.decide/4`. Use
   `Keyword.merge(defaults, overrides)` or `Keyword.put/3` to set one value
   per option.
 
@@ -1775,7 +1867,7 @@ will replace this list before publication.
   tool message contains a fixed notice. Reconcile the effect when handling
   this outcome in place of the former `:failed` status.
 
-- **Changed** — `Server.decide/3` returns `{:error, :result_unconfirmed}` when
+- **Changed** — `Server.decide/4` returns `{:error, :result_unconfirmed}` when
   the call exits before its reply. Match the tuple instead of catching an exit.
   The decision may already be stored.
 
@@ -2558,10 +2650,9 @@ will replace this list before publication.
   can discover pending work across agent IDs before opening a specific request.
 
 - Applications can list pending tool decisions with
-  `ExAgent.Continuation.pending_approvals/2` and submit the returned request to
+  `ExAgent.Continuation.pending/2` and submit the returned request to
   `decide/4` with their authenticated actor and authorizer. A fully approved
-  request returns the reference to resume. Existing ID-based callers continue
-  to receive the original Store receipt.
+  request returns the reference to resume.
 - Added a runnable LiveView/Oban/PostgreSQL restart demo under
   `examples/approval_demo` and task-oriented model configurations in the model guide.
 

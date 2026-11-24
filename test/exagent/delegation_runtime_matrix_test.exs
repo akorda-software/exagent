@@ -512,7 +512,8 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
                revision: acknowledged["revision"],
                operation_id: "recover",
                actor: "host",
-               authorize: fn a, _, _ -> {:ok, a} end
+               authorize: fn a, _, _ -> {:ok, a} end,
+               diagnostics: true
              )
 
     assert ready["execution"]["state"] == "ready"

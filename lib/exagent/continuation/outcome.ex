@@ -75,5 +75,59 @@ defmodule ExAgent.Continuation.Outcome do
   def valid?(_), do: false
   def hash?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{64}\z/, value)
 
+  @max_meta_bytes 65_536
+
+  # The confirmed return of a deferred tool: the callable ran and handed its work
+  # to the host. 2.x readers reject this data and the "deferred" status exactly.
+  def deferred(kind, meta) when kind in ~w(external input) do
+    with true <- meta?(meta),
+         {:ok, raw_hash} <- Record.digest(%{"kind" => kind, "meta" => meta}) do
+      {:ok,
+       %{
+         "status" => "deferred",
+         "data" => %{
+           "phase" => "deferred",
+           "deferral_version" => 1,
+           "kind" => kind,
+           "meta" => meta,
+           "raw_hash" => raw_hash
+         }
+       }}
+    else
+      _ -> {:error, :invalid_deferral}
+    end
+  end
+
+  def deferred_tagged?(data), do: is_map(data) and Map.has_key?(data, "deferral_version")
+
+  def deferred?(data) do
+    Record.exact?(data, ~w(phase deferral_version kind meta raw_hash)) and
+      data["phase"] == "deferred" and data["deferral_version"] == 1 and
+      data["kind"] in ~w(external input) and meta?(data["meta"]) and
+      Record.digest(%{"kind" => data["kind"], "meta" => data["meta"]}) == {:ok, data["raw_hash"]}
+  end
+
+  def meta?(meta) do
+    is_map(meta) and not is_struct(meta) and
+      case Record.canonical(meta) do
+        {:ok, bytes} -> byte_size(bytes) <= @max_meta_bytes
+        _ -> false
+      end
+  end
+
+  def max_meta_bytes, do: @max_meta_bytes
+
+  # A host-supplied raw result bound to its deferral by `deferred_hash`, the
+  # digest of the deferred outcome data. Finalization drops the binding.
+  def supplied(part, deferred_hash) do
+    with {:ok, outcome} <- new(part, "raw"),
+         do: {:ok, put_in(outcome, ["data", "deferred_hash"], deferred_hash)}
+  end
+
+  def supplied?(data) do
+    is_map(data) and hash?(data["deferred_hash"]) and data["phase"] == "raw" and
+      valid?(Map.delete(data, "deferred_hash"))
+  end
+
   def tagged?(data), do: is_map(data) and Map.has_key?(data, "runtime_outcome_version")
 end

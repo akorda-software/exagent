@@ -1036,6 +1036,9 @@ defmodule ExAgent.Jobs do
       else: {:error, error_message(reason)}
   end
 
+  # A job has no continuation to wait in: the callable ran and its work is elsewhere.
+  defp normalize({:defer, _meta, _kind}), do: {:error, interrupted_message("deferred result")}
+
   defp normalize({:invalid, :unsupported_return}),
     do: {:error, interrupted_message("unsupported result")}
 

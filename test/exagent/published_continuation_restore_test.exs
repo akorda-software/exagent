@@ -1,7 +1,9 @@
 defmodule ExAgent.PublishedContinuationRestoreTest do
   # Stored record bytes written by the published 2.3.0 runtime (agent Frame 3 tree
-  # with a scope-1 child frame, composition Frame 10, flow Frame 11 and abort
-  # frame 2) must keep restoring after prototype formats were removed.
+  # with a scope-1 child frame, a pending Frame 3 batch, composition Frame 10,
+  # flow Frame 11, abort frame 2 and a Server lifetime at the receipt limit) must
+  # keep restoring after prototype formats were removed. A 2.3 pending record
+  # takes the 3.0 decision vocabulary: a denial is per call and resumes.
   use ExUnit.Case, async: false
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.{Continuation, Server, Store}
@@ -151,6 +153,153 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     refute_received {:effect, _}
   end
 
+  test "a pending Frame 3 batch denies one call with a message and completes", c do
+    {root, _config, opts} = Fixture.pending_agent(self(), c.store)
+    {:ok, requests} = Continuation.pending(c.store, "agent")
+    assert Enum.all?(requests, &(&1.decisions == [:approve, :edit, :deny]))
+    a = Enum.find(requests, &(&1.tool_name == "effect-a"))
+    b = Enum.find(requests, &(&1.tool_name == "effect-b"))
+    assert {:ok, %{pending: 1}} = decide(c.store, a, {:deny, message: "Not this one."})
+    assert {:ok, %{status: :approved, continuation: ref}} = decide(c.store, b, :approve)
+
+    assert {:ok, %{status: :succeeded, output: "agent done"} = result} =
+             ExAgent.resume(root, ref, opts)
+
+    assert_receive {:effect, "effect-b"}
+    refute_receive {:effect, "effect-a"}
+
+    assert %ExAgent.Message.Part.ToolReturn{status: :denied, content: "Not this one."} =
+             result.messages
+             |> ExAgent.Message.parts()
+             |> Enum.find(&match?(%{tool_name: "effect-a", status: :denied}, &1))
+
+    assert {:ok, %{status: :completed}} = Continuation.get(c.store, "agent")
+  end
+
+  test "a delegated Frame 3 tree denies its child's call and completes", c do
+    {root, config} = Fixture.tree(self(), c.store)
+    {:ok, [request]} = Continuation.pending(c.store, "tree")
+
+    assert {:ok, %{status: :approved, continuation: ref}} =
+             decide(c.store, request, {:deny, message: "Skip the child effect."})
+
+    assert {:ok, %{status: :succeeded, output: "root done"}} =
+             ExAgent.resume(root, ref, continuation: config)
+
+    refute_receive {:effect, _}
+  end
+
+  test "a paused Frame 10 sequence denies its call with a message and finishes the step", c do
+    {definition, opts} = Fixture.sequence(self(), c.store)
+    {:ok, [request]} = Continuation.pending(c.store, "sequence")
+    assert request.decisions == [:approve, :deny]
+
+    assert {:ok, %{status: :approved, continuation: ref}} =
+             decide(c.store, request, {:deny, message: "Skip the effect."})
+
+    assert {:ok, %{status: :succeeded, output: "B output"}} =
+             Composition.resume(definition, ref, opts)
+
+    refute_receive {:effect, _}
+  end
+
+  test "a paused Frame 11 flow denies its branch call with a message and merges", c do
+    {definition, opts} = Fixture.flow(self(), c.store)
+    {:ok, [request]} = Continuation.pending(c.store, "flow")
+
+    assert {:ok, %{status: :approved, continuation: ref}} =
+             decide(c.store, request, {:deny, message: "Skip the effect."})
+
+    assert {:ok, %{status: :succeeded, output: output}} = Flow.resume(definition, ref, opts)
+    assert Enum.map(output, &{&1["id"], &1["output"]}) == [{"A", "A done"}, {"B", "B done"}]
+    refute_receive {:effect, _}
+  end
+
+  test "a paused Frame 11 flow expires once its deadline passes" do
+    key = {Fixture.namespace(), :agent, "flow"}
+    {:ok, record} = Continuation.Record.decode(File.read!(Path.join(@fixtures, "flow.json")), key)
+    record = put_in(record, ["execution", "expires_at"], record["updated_at"] + 1)
+
+    command = %{
+      "record_id" => record["record_id"],
+      "operation" => "expire",
+      "operation_id" => "expire",
+      "actor_id" => "host",
+      "payload" => %{}
+    }
+
+    assert {:error, :invalid_transition} =
+             Continuation.Transition.apply(
+               record,
+               key,
+               record["revision"],
+               command,
+               record["updated_at"]
+             )
+
+    assert {:ok, %{record: expired}} =
+             Continuation.Transition.apply(
+               record,
+               key,
+               record["revision"],
+               command,
+               record["updated_at"] + 1
+             )
+
+    assert expired["execution"]["state"] == "expired"
+    assert Continuation.Record.receipt_reserve(expired["execution"]) == 0
+  end
+
+  test "a paused Frame 11 flow is cancelled and pruned; effect recovery does not exist", c do
+    {:ok, %{status: :pending, effects: effects, record: record}} =
+      Continuation.get(c.store, "flow")
+
+    id_options = [
+      record_id: record["record_id"],
+      revision: record["revision"],
+      actor: "host",
+      authorize: fn actor, _, _ -> {:ok, actor} end
+    ]
+
+    for %{kind: :tool, effect_id: effect_id} <- effects do
+      assert {:error, :unsupported_operation} =
+               Continuation.reconcile(
+                 c.store,
+                 "flow",
+                 effect_id,
+                 %{"status" => "succeeded", "data" => "x"},
+                 id_options ++ [operation_id: "reconcile"]
+               )
+    end
+
+    assert {:ok, %{status: :cancelled, continuation: nil, pending: 0}} =
+             Continuation.decide(c.store, "flow", :cancel, id_options ++ [operation_id: "cancel"])
+
+    {:ok, %{record: cancelled}} = Continuation.get(c.store, "flow")
+    {:ok, page} = Continuation.prune_page(c.store, cancelled["updated_at"] + 1, "host")
+    assert {_, {:ok, _}} = Enum.find(page.results, &match?({[_, "agent", "flow"], _}, &1))
+    assert {:error, :not_found} = Continuation.get(c.store, "flow")
+  end
+
+  test "a Server lifetime at the 2.3 receipt limit starts its next turn", c do
+    {:ok, stuck} = Store.load_record(c.store, :agent, "receipts")
+    assert map_size(stuck["receipts"]) == 1020
+    server = start_supervised!({Server, Fixture.receipts_options({Store.ETS, __MODULE__})})
+    assert {:ok, %{output: "turn"}} = Server.chat(server, "next", message_history: [])
+    {:ok, %{record: record}} = Server.continuation(server)
+    previous = Enum.max_by(stuck["receipts"], fn {_, r} -> r["revision"] end)
+
+    assert [^previous] =
+             Enum.filter(record["receipts"], fn {key, _} -> key == elem(previous, 0) end)
+
+    # The last receipt of each of the 64 most recent 2.3 runs, plus this turn's.
+    current = record["execution"]["run_id"]
+    earlier = Enum.reject(record["receipts"], fn {_, r} -> r["run_id"] == current end)
+    assert length(earlier) == ExAgent.Continuation.Record.retained_runs()
+    assert earlier |> Enum.map(fn {_, r} -> r["run_id"] end) |> Enum.uniq() |> length() == 64
+    assert Enum.all?(earlier, fn {key, receipt} -> stuck["receipts"][key] === receipt end)
+  end
+
   test "an abort frame 2 record restores the Server model and stays cancelled", c do
     {:ok, record} = Store.load_record(c.store, :agent, "abort")
     assert record["execution"]["progress"]["runtime"]["abort_frame_version"] == 2
@@ -159,6 +308,13 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     assert {:ok, %{status: :cancelled, record: ^record}} = Server.continuation(server)
     assert {:ok, %{output: "done"}} = Server.chat(server, "after abort")
   end
+
+  defp decide(store, request, decision),
+    do:
+      Continuation.decide(store, request, decision,
+        actor: "human",
+        authorize: fn actor, _, _ -> {:ok, actor} end
+      )
 
   defp import!(id) do
     key = {Fixture.namespace(), :agent, id}
@@ -174,7 +330,7 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =
-      Continuation.decide(store, id, :approve,
+      ExAgent.Test.Review.decide(store, id, :approve,
         record_id: record["record_id"],
         revision: record["revision"],
         operation_id: "approve-#{id}",

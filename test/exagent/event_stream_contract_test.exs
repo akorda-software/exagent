@@ -346,6 +346,26 @@ defmodule ExAgent.EventStreamContractTest do
 
     @canary "CANARY-7f3a"
 
+    test "review events expose identifiers and exclude decision and deferral content" do
+      item = %{kind: :deferred, id: "d", run_id: "r", call_id: "c", tool_name: "tool"}
+      private = %{args: @canary, message: @canary, meta: @canary, result: @canary}
+
+      for {type, data, expected} <- [
+            {:approval_requested, %{pending: [Map.merge(item, private)]}, %{pending: [item]}},
+            {:approval_decided, %{action: :edit, approval_id: "a"},
+             %{action: :edit, approval_id: "a"}},
+            {:deferred_result_supplied, %{deferral_id: "d", status: :succeeded},
+             %{deferral_id: "d", status: :succeeded}}
+          ] do
+        data = Map.merge(data, private)
+        expected = Map.put(expected, :continuation, nil)
+        assert Event.payload(type, data) == expected
+
+        assert Event.strip_content(Event.new(type: type, seq: 1, payload: data)).payload ==
+                 expected
+      end
+    end
+
     test "strip_content clears every content field of the catalog and keeps the rest" do
       part = %Part.ToolReturn{tool_name: "t", tool_call_id: "c", content: @canary}
       tool_call = %Part.ToolCall{tool_name: "t", tool_call_id: "c", args: %{"q" => @canary}}

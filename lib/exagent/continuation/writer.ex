@@ -337,6 +337,11 @@ defmodule ExAgent.Continuation.Writer do
   def saved(nil, _, _), do: nil
   def saved(pid, run_id, id), do: call(pid, {:saved, run_id, id})
   def admit(pid, state, call, tool), do: call(pid, {:admit, state, call, tool})
+
+  # Second admission of an edited call, with the reviewer's arguments revalidated.
+  def admit_edited(pid, state, call, tool, args),
+    do: call(pid, {:admit, state, call, tool, args})
+
   def outcome(nil, _, _), do: :ok
   def outcome(pid, state, part), do: call(pid, {:outcome, state, part})
   def pause(pid, state, parts), do: call(pid, {:pause, state, parts})
@@ -643,7 +648,7 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def handle_call({:open, _, _, _}, _, %{config: %{kind: :composition}} = s),
-    do: {:reply, {:error, :unsupported_structural_operation}, s}
+    do: {:reply, {:error, :unsupported_operation}, s}
 
   def handle_call({:open, run, frame, nil}, _, s) do
     progress = %{
@@ -1044,7 +1049,7 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def handle_call(_, _, %{config: %{kind: :composition}, record: nil} = s),
-    do: {:reply, {:error, :unsupported_structural_operation}, s}
+    do: {:reply, {:error, :unsupported_operation}, s}
 
   def handle_call(
         _,
@@ -1054,11 +1059,11 @@ defmodule ExAgent.Continuation.Writer do
           record: %{"execution" => %{"progress" => %{"runtime" => %{"cursor" => "empty"}}}}
         } = s
       ),
-      do: {:reply, {:error, :unsupported_structural_operation}, s}
+      do: {:reply, {:error, :unsupported_operation}, s}
 
   def handle_call({:saved, run_id, id}, _, s) do
-    {:reply, Frame.outcome(Frame.node(s.record["execution"]["progress"]["runtime"], run_id), id),
-     s}
+    node = Frame.node(s.record["execution"]["progress"]["runtime"], run_id)
+    {:reply, saved_outcome(s.record, node, id), s}
   end
 
   def handle_call(_, _, %{checkpoint: %{pending: pending}} = s) when not is_nil(pending),
@@ -1158,7 +1163,14 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  def handle_call({:admit, run, call, tool}, _, s) do
+  def handle_call({:admit, run, call, tool}, from, s),
+    do: handle_call({:admit, run, call, tool, nil}, from, s)
+
+  # A persisted decision binds the call whatever the current policy says,
+  # because the journal accepts a dispatch only for approved arguments: a denial
+  # resolves the call without an effect and an edit dispatches the reviewer's
+  # arguments, compared by canonical bytes after the loop revalidates them.
+  def handle_call({:admit, run, call, tool, edited}, _, s) do
     budget = ExecutionScope.check_reserved_tools(run.execution_scope, run.model_request_id)
     action = ExecutionScope.decision(run.execution_scope, call.tool_name)
     approval_id = effect_id(run, "approval", call.tool_call_id)
@@ -1187,10 +1199,21 @@ defmodule ExAgent.Continuation.Writer do
       previous && not approval_matches?(previous, binding) ->
         {:reply, {:error, :approval_payload_changed}, s}
 
+      is_map(previous) and Approval.denied?(previous) ->
+        {:reply, {:denied, Approval.denial_message(previous)}, s}
+
       action == :ask and not (is_map(previous) and Approval.approved?(previous)) ->
         {:reply, :pending, %{s | pending: Map.put(s.pending, approval_id, binding)}}
 
+      is_map(previous) and Approval.edited?(previous) and is_nil(edited) ->
+        {:reply, {:edit, Approval.approved_args(previous)}, s}
+
+      not edited_matches?(previous, edited) ->
+        {:reply, {:error, :approval_payload_changed}, s}
+
       not is_nil(tool.delegation) ->
+        args = effective_args(previous, args)
+
         case Frame.child_for(
                s.record["execution"]["progress"]["runtime"],
                run.run_id,
@@ -1213,7 +1236,7 @@ defmodule ExAgent.Continuation.Writer do
           "call_id" => call.tool_call_id,
           "payload" => %{
             "tool_name" => call.tool_name,
-            "args" => args,
+            "args" => effective_args(previous, args),
             "schema_hash" => schema_hash,
             "run_id" => run.run_id,
             "model_request_id" => run.model_request_id
@@ -1258,6 +1281,30 @@ defmodule ExAgent.Continuation.Writer do
          ) do
       nil -> handle_call({:tool_outcome, run, part}, nil, s)
       {id, _} -> delegation_outcome(s, run, part, id, "raw")
+    end
+  end
+
+  # The callable returned `{:defer, ...}`: its effect is confirmed as deferred,
+  # with no frame outcome, so the batch pauses and the call is never re-invoked.
+  def handle_call({:tool_outcome, run, %{status: :deferred} = part}, _, s) do
+    {:ok, outcome} = Outcome.deferred(part.content["kind"], part.content["meta"])
+
+    payload =
+      worker(s, %{
+        "effect_id" =>
+          Retry.active_id(s.record["execution"], effect_id(run, "tool", part.tool_call_id)),
+        "outcome" => outcome,
+        "snapshot" => s.record["snapshot"],
+        "progress" => s.record["execution"]["progress"]
+      })
+
+    case tool_command_capacity(s, "outcome", payload) do
+      {:ok, s} ->
+        {reply, s} = write(s, "outcome", payload)
+        {:reply, ok(reply), s}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, s}
     end
   end
 
@@ -1339,7 +1386,7 @@ defmodule ExAgent.Continuation.Writer do
     with {:ok, progress} <- frame_progress(s, run, "batch") do
       frame =
         Enum.reduce(parts, Frame.node(progress["runtime"], run.run_id), fn
-          %{status: :pending}, f -> f
+          %{status: status}, f when status in [:pending, :deferred] -> f
           part, f -> Frame.put_outcome(f, part)
         end)
 
@@ -1355,8 +1402,11 @@ defmodule ExAgent.Continuation.Writer do
 
       progress = Map.put(progress, "runtime", runtime)
 
+      # A batch of deferred calls alone adds no approval collection.
       progress =
-        if run.parent_run_id, do: progress, else: Map.put(progress, "approvals", approvals)
+        if run.parent_run_id != nil or approvals == %{},
+          do: progress,
+          else: Map.put(progress, "approvals", approvals)
 
       {operation, progress} =
         if run.parent_run_id do
@@ -1395,7 +1445,7 @@ defmodule ExAgent.Continuation.Writer do
   def handle_call({:settle, run, parts}, _, s) do
     result =
       Enum.reduce_while(parts, {:ok, s, %{}, nil}, fn
-        %{status: :pending}, acc ->
+        %{status: status}, acc when status in [:pending, :deferred] ->
           {:cont, acc}
 
         part, {:ok, current, replacements, error} ->
@@ -2084,6 +2134,10 @@ defmodule ExAgent.Continuation.Writer do
       action == :deny ->
         {:reply, :deny, s}
 
+      action == :ask and current["state"] == "approval" and
+          reviewer_denied10?(s.record, run, call.tool_call_id, current["binding"]) ->
+        {:reply, :reviewer_denied, s}
+
       action == :ask and not approved ->
         {reply, next} =
           if root["frame_version"] == 11 and current["state"] == "approval" and
@@ -2275,7 +2329,7 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp handle10(_, _, s), do: {:reply, {:error, :unsupported_structural_operation}, s}
+  defp handle10(_, _, s), do: {:reply, {:error, :unsupported_operation}, s}
 
   # Frame10/11 certify every model request of a node against its canonical
   # history and one tools and settings binding shared by all its requests. A
@@ -2355,6 +2409,71 @@ defmodule ExAgent.Continuation.Writer do
       Enum.any?(own, fn {_, w} -> w.down end) -> {:error, :unconfirmed_continuation_worker}
       true -> :waiting
     end
+  end
+
+  # Only an edit decision admits revalidated arguments, and only its exact bytes.
+  defp edited_matches?(previous, nil), do: not (is_map(previous) and Approval.edited?(previous))
+
+  defp edited_matches?(previous, edited) do
+    is_map(previous) and Approval.edited?(previous) and
+      match?({:ok, _}, Record.canonical(edited)) and
+      Record.canonical(edited) == Record.canonical(Approval.approved_args(previous))
+  end
+
+  defp effective_args(previous, args) do
+    if is_map(previous) and Approval.edited?(previous),
+      do: Approval.approved_args(previous),
+      else: args
+  end
+
+  # A frame outcome is the saved return. A host-supplied result of a deferred
+  # call also asks for its after-hook, once: on the first claim after the latest
+  # supply. A crash after that claim finalizes the supplied return unchanged.
+  defp saved_outcome(record, node, id) do
+    case Frame.outcome(node, id) do
+      %Message.Part.ToolReturn{} = part ->
+        effect = frame3_effect(record, node, id)
+
+        if is_map(effect) and Outcome.supplied?(effect["outcome"]["data"]) and
+             first_claim_after_supply?(record),
+           do: {:supplied, part, effect["intent"]["payload"]["args"]},
+           else: part
+
+      other ->
+        other
+    end
+  end
+
+  defp frame3_effect(%{"record_version" => 1} = record, %{"frame_version" => 3} = node, id) do
+    {:ok, digest} = Record.digest([node["run_id"], node["model_request_id"], "tool", id])
+    record["execution"]["effects"][Retry.active_id(record["execution"], "tool-" <> digest)]
+  end
+
+  defp frame3_effect(_, _, _), do: nil
+
+  defp first_claim_after_supply?(record) do
+    receipts = Map.values(record["receipts"])
+
+    supplied =
+      for %{"operation" => "supply_result", "revision" => revision} <- receipts, do: revision
+
+    supplied != [] and
+      Enum.count(receipts, &(&1["operation"] == "claim" and &1["revision"] > Enum.max(supplied))) ==
+        1
+  end
+
+  defp reviewer_denied10?(record, run, call_id, binding) do
+    approval =
+      get_in(record, [
+        "execution",
+        "progress",
+        "approvals",
+        effect_id(run, "approval", call_id)
+      ])
+
+    Approval.denied?(approval) and
+      Map.take(approval, ~w(tool_name args schema_hash)) ===
+        Map.take(binding || %{}, ~w(tool_name args schema_hash))
   end
 
   defp approval_matches?(previous, binding) do

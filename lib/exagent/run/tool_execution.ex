@@ -12,6 +12,7 @@ defmodule ExAgent.Run.ToolExecution do
   alias ExAgent.Run.{Capabilities, DurableToolExecution, Lifecycle, Restore}
 
   @hook_notice "The tool preparation hook failed."
+  @edit_notice "The reviewer's arguments were rejected."
 
   def run_tool_raw(
         original,
@@ -32,6 +33,30 @@ defmodule ExAgent.Run.ToolExecution do
          ) do
       %Part.ToolReturn{} = part ->
         {part, false, nil}
+
+      # A host-supplied result of a deferred call: its after-hook runs once,
+      # on the first attempt after the supply, before the call is finalized.
+      {:supplied, part, args} ->
+        call = %{original | args: args}
+
+        case find_tool(state, call.tool_name) do
+          %Tool{} = tool ->
+            ctx =
+              Run.put_tool_info(
+                ctx,
+                call.tool_name,
+                call.tool_call_id,
+                Map.get(state.tool_retries, call.tool_name, 0),
+                max_retries(tool)
+              )
+
+            {part, false, nil}
+            |> after_tool_outcome(state.capabilities, ctx, call, tool)
+            |> Retention.tool_outcome(state.tool_return_bytes)
+
+          nil ->
+            {part, false, nil}
+        end
 
       nil ->
         run_unsaved_tool(original, ctx, state, owner, batch_ref, operation)
@@ -110,10 +135,7 @@ defmodule ExAgent.Run.ToolExecution do
         call = %{call | args: args}
         Observability.content(operation, :tool_arguments, args)
 
-        permission =
-          if state.continuation,
-            do: ExAgent.Continuation.Writer.admit(state.continuation, state, call, tool),
-            else: ExecutionScope.authorize(state.execution_scope, call, state.model_request_id)
+        {permission, call, args, source} = admit(call, tool, state)
 
         {permission, ctx, effect_attempt} =
           case permission do
@@ -125,6 +147,12 @@ defmodule ExAgent.Run.ToolExecution do
           :pending ->
             {tool_return(call, :pending, nil), false, nil}
 
+          {:denied, message} ->
+            {tool_return(call, :denied, message), false, nil}
+
+          {:error, {:tool_approval_failed, _, {:invalid_args, _}} = reason} ->
+            {tool_return(call, :not_executed, @edit_notice), false, reason}
+
           {:error, {:tool_approval_failed, _, _} = reason} ->
             {tool_return(call, :not_executed, "The tool approval callback failed."), false,
              reason}
@@ -133,15 +161,16 @@ defmodule ExAgent.Run.ToolExecution do
             {tool_return(call, :not_executed, reason_msg(reason)), false, reason}
 
           :allow ->
-            Run.emit(state, :tool_call_started, %{call: call})
+            Run.emit(state, :tool_call_started, %{call: call, args_source: source})
 
             outcome =
               if state.continuation && tool.delegation,
                 do: delegated_outcome(tool, ctx, state, call),
                 else: invoke_outcome(tool, ctx, call, args)
 
+            outcome = deferral(outcome, call, state)
             observed_usage = elem(outcome, 0).usage
-            outcome = Retention.tool_outcome(outcome, state.tool_return_bytes)
+            outcome = retained(call, outcome, state)
             {part, _, _} = outcome
 
             if part.status == :pending do
@@ -164,6 +193,10 @@ defmodule ExAgent.Run.ToolExecution do
                 match?({:error, _}, persistence) ->
                   {part, false, elem(persistence, 1)}
 
+                # A deferred call has no result yet: hooks run on the supplied one.
+                part.status == :deferred ->
+                  outcome
+
                 part.payload_omitted || (part.usage && part.usage.payload_omitted) ->
                   outcome
 
@@ -178,6 +211,59 @@ defmodule ExAgent.Run.ToolExecution do
             {tool_return(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted."),
              false, nil}
         end
+    end
+  end
+
+  # Admission returns the call to execute and where its arguments came from. A
+  # reviewer's edit (persisted or from the synchronous callback) is revalidated
+  # against the tool before execution; the durable writer then compares its
+  # canonical bytes with the stored decision before journaling the intent.
+  defp admit(call, tool, %Run{continuation: nil} = state) do
+    case ExecutionScope.authorize(state.execution_scope, call, state.model_request_id) do
+      {:allow, edited} ->
+        case revalidate(call, tool, edited, state) do
+          {:ok, args} -> {:allow, %{call | args: args}, args, :reviewer}
+          {:error, reason} -> {{:error, reason}, call, call.args, :reviewer}
+        end
+
+      {:deny, message} ->
+        {{:denied, message}, call, call.args, :model}
+
+      other ->
+        {other, call, call.args, :model}
+    end
+  end
+
+  defp admit(call, tool, state) do
+    case ExAgent.Continuation.Writer.admit(state.continuation, state, call, tool) do
+      {:edit, edited} ->
+        with {:ok, args} <- revalidate(call, tool, edited, state),
+             permission =
+               ExAgent.Continuation.Writer.admit_edited(
+                 state.continuation,
+                 state,
+                 call,
+                 tool,
+                 args
+               ) do
+          {permission, %{call | args: args}, args, :reviewer}
+        else
+          {:error, reason} -> {{:error, reason}, call, call.args, :reviewer}
+        end
+
+      other ->
+        {other, call, call.args, :model}
+    end
+  end
+
+  # Measured like `ExAgent.Continuation.decide/4` measures an edit: the arguments alone.
+  defp revalidate(call, tool, edited, state) do
+    with :ok <- Retention.check(edited, state.max_payload_bytes, :hook),
+         {:ok, args} <- Tool.validate_args(tool, edited) do
+      {:ok, args}
+    else
+      {:error, reason} ->
+        {:error, {:tool_approval_failed, call.tool_name, {:invalid_args, reason}}}
     end
   end
 
@@ -265,6 +351,28 @@ defmodule ExAgent.Run.ToolExecution do
   def resolve_delegate(_, descriptor, ctx, args),
     do: ExAgent.Continuation.Delegation.resolve(descriptor, ctx, args)
 
+  # A deferral waits in the agent run's own durable record. Anywhere else the
+  # callable already ran, so the call is unconfirmed and the run fails.
+  def deferral({%Part.ToolReturn{status: :deferred} = part, _, _}, call, state) do
+    if state.continuation && state.continuation_version not in [10, 11] &&
+         is_nil(state.parent_run_id),
+       do: {part, false, nil},
+       else:
+         {%{interrupted_return(call) | usage: part.usage}, false,
+          {:deferral_unsupported, call.tool_name}}
+  end
+
+  def deferral(outcome, _call, _state), do: outcome
+
+  # Retention applies to the deferral metadata as to any return; metadata the
+  # limit omits cannot be resumed, so the unconfirmed call fails the run.
+  defp retained(call, outcome, state) do
+    case Retention.tool_outcome(outcome, state.tool_return_bytes) do
+      {%{status: :deferred, content: nil}, _, reason} -> {interrupted_return(call), false, reason}
+      retained -> retained
+    end
+  end
+
   # The closed `Tool.result()` table: success and `:tool_error` are confirmed
   # effects the model sees; a retry is a correctable rejection; every fatal
   # outcome carries a fixed notice, and its cause stays in the RunError reason.
@@ -306,6 +414,9 @@ defmodule ExAgent.Run.ToolExecution do
 
       {:unknown, reason} ->
         {interrupted_return(call), false, {:tool_execution_failed, tool.name, reason}}
+
+      {:defer, meta, kind} ->
+        {tool_return(call, :deferred, %{"kind" => kind, "meta" => meta}), false, nil}
 
       {:invalid, :unsupported_return} ->
         {interrupted_return(call), false, {:invalid_tool_result, tool.name, :unsupported_return}}

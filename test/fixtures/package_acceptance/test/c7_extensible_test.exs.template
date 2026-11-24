@@ -53,9 +53,8 @@ defmodule PackageAcceptance.C7ExtensibleTest do
     topic = Event.agent_topic("custom", "consumer")
     assert_receive {:custom_event, ^topic, %Event{type: :run_paused}}
     refute_receive {:consumer_effect, _}
-    {:ok, %{record: record}} = Server.continuation(server)
-    [{id, approval}] = Enum.to_list(record["execution"]["progress"]["approvals"])
-    assert {:ok, _} = Server.decide(server, :approve, record_id: record["record_id"], revision: record["revision"], operation_id: "approve", approval_id: id, payload_hash: approval["payload_hash"], actor: :host, authorize: fn :host, :approve, _ -> {:ok, "human"} end)
+    assert {:ok, [request]} = Server.pending(server)
+    assert {:ok, %{status: :approved, pending: 0}} = Server.decide(server, request, :approve, actor: :host, authorize: fn :host, :approve, _ -> {:ok, "human"} end)
     assert {:ok, %{output: "custom done", request_count: 2, tool_calls: 1}} = Server.resume(server, opts)
     assert_receive {:consumer_effect, 2}
     refute_receive {:consumer_effect, _}

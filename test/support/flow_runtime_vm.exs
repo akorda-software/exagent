@@ -29,7 +29,8 @@ record =
         revision: record["revision"],
         operation_id: "flow-explicit-recover",
         actor: "host",
-        authorize: fn actor, _, _ -> {:ok, actor} end
+        authorize: fn actor, _, _ -> {:ok, actor} end,
+        diagnostics: true
       )
 
     "ready" = next["execution"]["state"]

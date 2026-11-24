@@ -169,7 +169,7 @@ defmodule ApprovalDemo.Review do
           {:new, []}
 
         {:ok, %{status: status}} ->
-          {:ok, requests} = Continuation.pending_approvals(Worker.store(), Worker.id())
+          {:ok, requests} = Continuation.pending(Worker.store(), Worker.id())
           {status, requests}
       end
 

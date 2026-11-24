@@ -18,7 +18,8 @@ defmodule ExAgent.Server do
     * `:idle`: no run is active; queued turns start in order.
     * `:running`: one owned worker executes a run. `chat/3`, `set_model/3` and
       `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue.
-    * `:paused`: a durable continuation waits for `decide/3` and `resume/2`.
+    * `:paused`: a durable continuation waits for `decide/4` or
+      `supply_result/4`, then `resume/2`.
     * `:blocked`: the durable continuation needs recovery because its record is
       claimed or uncertain, its last save is unconfirmed, or a continuation run
       failed. `checkpoint/2`, `resume/2` on a ready record and `abort/2` leave it.
@@ -214,7 +215,7 @@ defmodule ExAgent.Server do
   management belong to the Server.
 
   Invalid option values raise `ArgumentError` in the caller, as in `ExAgent.run/3`.
-  A Server started with `:continuation` persists `:ask` decisions for `decide/3`,
+  A Server started with `:continuation` persists `:ask` decisions for `decide/4`,
   so it also rejects an `:approve` callback that way.
 
   `:timeout` bounds the caller's wait. Pass `:infinity` (the default) or an
@@ -327,13 +328,49 @@ defmodule ExAgent.Server do
     do: ServerCall.call(server, :continuation, 5_000, :unavailable)
 
   @doc """
-  Persist a host-authorized decision without resuming the run.
-  Options follow the validation rules of `ExAgent.Continuation.decide/4`.
-  A call that exits without a reply returns `{:error, :result_unconfirmed}`.
-  Read the stored decision or repeat the same operation to resolve the outcome.
+  Read the review inbox of the Server's continuation: the
+  `%ExAgent.Continuation.ApprovalRequest{}` and `%ExAgent.Continuation.DeferredCall{}`
+  items of `ExAgent.Continuation.pending/2`, read from one revision.
+  Returns `{:error, :unavailable}` if the Server does not reply.
   """
-  def decide(server, decision, opts),
-    do: ServerCall.call(server, {:decide, decision, opts}, :infinity, :result_unconfirmed)
+  def pending(server), do: ServerCall.call(server, :pending, 5_000, :unavailable)
+
+  @doc """
+  Persist a host-authorized decision without resuming the run.
+
+  `target` is an item from `pending/1` with the decisions and options of
+  `ExAgent.Continuation.decide/4`, or `:run` for `:cancel` and `:expire` with
+  the binding options of its logical-ID form. Invalid options raise
+  `ArgumentError` in the caller. An item of another agent or namespace returns
+  `{:error, :stale_request}` before any IO. Returns the
+  `t:ExAgent.Continuation.admin_reply/0` and, unless replayed, broadcasts
+  `:approval_decided`. A call that exits without a reply returns
+  `{:error, :result_unconfirmed}`: repeat the same item and decision to resolve
+  the outcome.
+  """
+  def decide(server, target, decision, opts) do
+    ExAgent.Continuation.decide_options!(target, decision, opts)
+    ServerCall.call(server, {:decide, target, decision, opts}, :infinity, :result_unconfirmed)
+  end
+
+  @doc """
+  Record the result of a `%ExAgent.Continuation.DeferredCall{}` from `pending/1`
+  without resuming the run, as `ExAgent.Continuation.supply_result/4` does.
+  Invalid options raise `ArgumentError` in the caller; an item of another agent
+  or namespace returns `{:error, :stale_request}` before any IO. Unless
+  replayed, broadcasts `:deferred_result_supplied`. A call that exits without a
+  reply returns `{:error, :result_unconfirmed}`.
+  """
+  def supply_result(server, call, supplied, opts) do
+    ExAgent.Continuation.supply_options!(opts)
+
+    ServerCall.call(
+      server,
+      {:supply_result, call, supplied, opts},
+      :infinity,
+      :result_unconfirmed
+    )
+  end
 
   @doc """
   Resume the pending logical run with fresh host deps/options in a new owned worker.
@@ -371,7 +408,7 @@ defmodule ExAgent.Server do
     Observability.options(opts)
   end
 
-  # A continuation Server persists :ask decisions for decide/3, so a callback
+  # A continuation Server persists :ask decisions for decide/4, so a callback
   # is a configuration error of the call, raised in the caller like the others.
   defp approve_admission(%{continuation_config: config}, opts) when not is_nil(config) do
     if is_nil(opts[:approve]), do: :ok, else: {:error, :approve_with_continuation}
@@ -385,7 +422,7 @@ defmodule ExAgent.Server do
         Options.invalid!(
           "run",
           :approve,
-          "no callback on a Server with :continuation, which persists :ask decisions for decide/3"
+          "no callback on a Server with :continuation, which persists :ask decisions for decide/4"
         )
 
       reply ->
@@ -628,42 +665,52 @@ defmodule ExAgent.Server do
   def handle_call(:continuation, _from, state),
     do: {:reply, ExAgent.Continuation.get(state.store, state.agent_id), state}
 
-  def handle_call({:decide, _, _}, _from, %{continuation_config: nil} = state),
+  def handle_call(:pending, _from, %{continuation_config: nil} = state),
     do: {:reply, {:error, :continuation_not_configured}, state}
 
-  def handle_call({:decide, _, _}, _from, %{continuation_checkpoint: token} = state)
-      when not is_nil(token),
+  def handle_call(:pending, _from, state),
+    do: {:reply, ExAgent.Continuation.pending(state.store, state.agent_id), state}
+
+  def handle_call({operation, _, _, _}, _from, %{continuation_config: nil} = state)
+      when operation in [:decide, :supply_result],
+      do: {:reply, {:error, :continuation_not_configured}, state}
+
+  def handle_call({operation, _, _, _}, _from, %{continuation_checkpoint: token} = state)
+      when operation in [:decide, :supply_result] and not is_nil(token),
       do: {:reply, {:error, :checkpoint_pending}, state}
 
-  def handle_call({:decide, decision, opts}, _from, state) do
-    result = ExAgent.Continuation.decide(state.store, state.agent_id, decision, opts)
+  def handle_call({:decide, target, decision, opts}, _from, state) do
+    internal = Keyword.put(opts, :diagnostics, true)
 
-    state =
-      case result do
-        {:ok, %{record: record, replayed: replayed}} ->
-          state = state_from_record(state, record)
-
-          if replayed,
-            do: state,
-            else:
-              broadcast(
-                state,
-                :approval_decided,
-                %{
-                  run_id: record["execution"]["run_id"],
-                  request_id: record["execution"]["request_id"]
-                },
-                %{
-                  decision: decision,
-                  continuation: Event.continuation_reference(state.continuation_reference)
-                }
-              )
-
-        _ ->
-          state
+    result =
+      with :ok <- own_item(state, target) do
+        case target do
+          :run -> ExAgent.Continuation.decide(state.store, state.agent_id, decision, internal)
+          request -> ExAgent.Continuation.decide(state.store, request, decision, internal)
+        end
       end
 
-    {:reply, result, drain(state)}
+    administered(state, result, opts, fn record ->
+      {:approval_decided, decided_payload(record, target, decision)}
+    end)
+  end
+
+  def handle_call({:supply_result, call, supplied, opts}, _from, state) do
+    internal = Keyword.put(opts, :diagnostics, true)
+
+    result =
+      with :ok <- own_item(state, call),
+           do: ExAgent.Continuation.supply_result(state.store, call, supplied, internal)
+
+    administered(state, result, opts, fn _record ->
+      {:deferred_result_supplied,
+       %{
+         deferral_id: call.deferral_id,
+         call_id: call.call_id,
+         tool_name: call.tool_name,
+         status: elem(supplied, 0)
+       }}
+    end)
   end
 
   def handle_call({:resume, _}, _from, %{continuation_config: nil} = state),
@@ -1623,6 +1670,72 @@ defmodule ExAgent.Server do
     end
   end
 
+  # The item is checked against this Server before any Store IO.
+  defp own_item(_state, :run), do: :ok
+
+  defp own_item(state, %module{id: id, namespace: namespace})
+       when module in [ExAgent.Continuation.ApprovalRequest, ExAgent.Continuation.DeferredCall] do
+    if id == state.agent_id and namespace == state.store.namespace,
+      do: :ok,
+      else: {:error, :stale_request}
+  end
+
+  defp own_item(_state, _), do: {:error, :stale_request}
+
+  defp administered(state, result, opts, event) do
+    case result do
+      {:ok, %{record: record, replayed: replayed} = reply} ->
+        state = state_from_record(state, record)
+
+        state =
+          if replayed do
+            state
+          else
+            {type, payload} = event.(record)
+
+            broadcast(
+              state,
+              type,
+              %{
+                run_id: record["execution"]["run_id"],
+                request_id: record["execution"]["request_id"]
+              },
+              Event.payload(type, Map.put(payload, :continuation, reply.continuation))
+            )
+          end
+
+        reply =
+          if opts[:diagnostics] == true, do: reply, else: Map.drop(reply, [:record, :receipt])
+
+        {:reply, {:ok, reply}, drain(state)}
+
+      other ->
+        {:reply, other, drain(state)}
+    end
+  end
+
+  defp decided_payload(_record, :run, decision),
+    do: %{action: decision, approval_id: nil, call_id: nil, tool_name: nil}
+
+  defp decided_payload(record, request, decision) do
+    stored = get_in(record, ["execution", "progress", "approvals", request.approval_id])
+
+    action =
+      case {decision, stored} do
+        {:cancel, _} -> :cancel
+        {_, %{"decision" => %{"action" => "approve", "args" => _}}} -> :edit
+        {_, %{"decision" => %{"action" => "deny"}}} -> :deny
+        _ -> :approve
+      end
+
+    %{
+      action: action,
+      approval_id: request.approval_id,
+      call_id: request.call_id,
+      tool_name: request.tool_name
+    }
+  end
+
   # Server runs are roots: without a RunEvent's lineage, the run is its own root.
   defp broadcast(state, type, cur, payload, lineage \\ nil) do
     seq = state.seq + 1
@@ -1635,7 +1748,13 @@ defmodule ExAgent.Server do
         seq: seq,
         emitter_id: state.emitter_id,
         source:
-          if(type in [:server_request_queued, :server_request_cancelled, :approval_decided],
+          if(
+            type in [
+              :server_request_queued,
+              :server_request_cancelled,
+              :approval_decided,
+              :deferred_result_supplied
+            ],
             do: :server,
             else: :run
           ),

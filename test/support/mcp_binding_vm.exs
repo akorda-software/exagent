@@ -50,17 +50,15 @@ store = ExAgent.Store.scoped({MCPBindingDisk, disk}, "mcp-vm")
 
 if phase == "approve" do
   {:ok, %{status: :pending, record: record}} = ExAgent.Continuation.get(store, "conversation")
-  [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+  [_] = Map.to_list(record["execution"]["progress"]["approvals"])
+
+  {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")
 
   {:ok, %{record: approved}} =
-    ExAgent.Continuation.decide(store, "conversation", :approve,
-      record_id: record["record_id"],
-      revision: record["revision"],
-      operation_id: "human-approve",
-      approval_id: id,
-      payload_hash: approval["payload_hash"],
+    ExAgent.Continuation.decide(store, %{request | operation_id: "human-approve"}, :approve,
       actor: :host,
-      authorize: fn :host, :approve, _ -> {:ok, "human"} end
+      authorize: fn :host, :approve, _ -> {:ok, "human"} end,
+      diagnostics: true
     )
 
   File.write!(

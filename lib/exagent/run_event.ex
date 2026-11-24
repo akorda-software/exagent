@@ -58,8 +58,8 @@ defmodule ExAgent.RunEvent do
   def element(%__MODULE__{type: :model_response, step: step, data: %{response: response}}),
     do: {:model_response, %{step: step, response: response}}
 
-  def element(%__MODULE__{type: :tool_call_started, step: step, data: %{call: call}}),
-    do: {:tool_call_started, %{step: step, call: call}}
+  def element(%__MODULE__{type: :tool_call_started, step: step, data: data}),
+    do: {:tool_call_started, %{step: step, call: data.call, args_source: data.args_source}}
 
   def element(%__MODULE__{type: :tool_call_finished, step: step, data: data}) do
     {:tool_call_finished,
@@ -71,8 +71,8 @@ defmodule ExAgent.RunEvent do
      }}
   end
 
-  def element(%__MODULE__{type: :approval_requested, data: %{continuation: continuation}}),
-    do: {:approval_requested, %{continuation: continuation}}
+  def element(%__MODULE__{type: :approval_requested, data: data}),
+    do: {:approval_requested, %{continuation: data.continuation, pending: data.pending}}
 
   def element(%__MODULE__{type: :run_step_finished, step: step, data: %{outcome: outcome}}),
     do: {:run_step_finished, %{step: step, outcome: outcome}}

@@ -15,9 +15,19 @@ defmodule ExAgent.Permissions do
   * `:deny` — never run it; the model receives a "permission denied" tool return
     so it can adapt.
   * `:ask` — require human approval. In a one-shot `ExAgent.run/3` you pass an
-    `:approve` callback `(tool_call -> :approve | :deny)`; the run calls it (it
-    may block on a PubSub round-trip in a LiveView). With no callback, `:ask`
-    is treated as `:deny` (fail closed).
+    `:approve` callback `(tool_call -> decision())`; the run calls it (it may
+    block on a PubSub round-trip in a LiveView). With no callback, `:ask` is
+    treated as `:deny` (fail closed). A durable continuation persists the same
+    decisions through `ExAgent.Continuation.decide/4` instead.
+
+  A `t:decision/0` is `:approve`, `{:approve, args: map}` (run the call with
+  the reviewer's arguments, revalidated against the tool before it runs; the
+  model's tool call in the history is not rewritten), `:deny` or
+  `{:deny, message: text}` (the model receives a `:denied` tool return with
+  the message, 1 to 4096 bytes of UTF-8, and continues). Any other callback
+  result denies. Edited arguments that fail the tool's validation fail the run
+  with `{:tool_approval_failed, tool_name, {:invalid_args, errors}}` and record
+  the call as `:not_executed`.
 
   During a run, if the approval callback raises, throws or exits, the run
   fails with `{:tool_approval_failed, tool_name, cause}` and records the tool
@@ -37,6 +47,10 @@ defmodule ExAgent.Permissions do
   """
 
   @type action :: :allow | :ask | :deny
+
+  @typedoc "A reviewer decision for an `:ask` tool call."
+  @type decision ::
+          :approve | {:approve, [args: map()]} | :deny | {:deny, [message: String.t()]}
 
   defstruct rules: [], default: :allow
   @actions [:allow, :ask, :deny]
@@ -97,17 +111,29 @@ defmodule ExAgent.Permissions do
   * `:allow` → `:allow`.
   * `:deny` → `:deny`.
   * `:ask` with a callback → calls it with `tool_call` and maps `:approve` to
-    `:allow`, anything else to `:deny`.
+    `:allow`, `{:approve, args: map}` to `{:allow, map}`,
+    `{:deny, message: text}` with a valid message to `{:deny, text}` and
+    anything else to `:deny`.
   * `:ask` without a callable one-argument callback → `:deny` (fail closed).
   * An unknown action → `:deny` (fail closed).
   """
-  @spec resolve(action(), term(), (term() -> :approve | term()) | nil) :: :allow | :deny
+  @spec resolve(action(), term(), (term() -> decision() | term()) | nil) ::
+          :allow | {:allow, map()} | :deny | {:deny, String.t()}
   def resolve(:allow, _tool_call, _approve), do: :allow
 
   def resolve(:ask, tool_call, approve) when is_function(approve, 1) do
     case approve.(tool_call) do
-      :approve -> :allow
-      _ -> :deny
+      :approve ->
+        :allow
+
+      {:approve, [args: args]} when is_map(args) and not is_struct(args) ->
+        {:allow, args}
+
+      {:deny, [message: message]} ->
+        if ExAgent.Continuation.Approval.message?(message), do: {:deny, message}, else: :deny
+
+      _ ->
+        :deny
     end
   end
 

@@ -573,6 +573,7 @@ defmodule ExAgent.Message do
 
       @type status ::
               :succeeded
+              | :deferred
               | :tool_error
               | :validation_error
               | :denied

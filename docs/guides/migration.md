@@ -419,6 +419,36 @@ Records persisted by 2.0–2.3 keep restoring: none of these reasons is stored,
 and records keep their own `"completed"` states. A Flow result saved by 2.x
 keeps the `"completed"` branch statuses it stored.
 
+### Approvals and continuation administration
+
+Persisted approvals have one review inbox, one reply and per-call decisions.
+Update administrative code:
+
+| 2.x | 3.0 |
+|---|---|
+| `Continuation.decide(store, id, :approve \| :deny, record_id:, revision:, approval_id:, payload_hash:, operation_id:, …)` | `{:ok, items} = Continuation.pending(store, id)`, then `Continuation.decide(store, request, decision, actor:, authorize:)`. The ID form takes only `:cancel` and `:expire`. |
+| A denial ended the run as `denied` | The call returns `:denied` with the reviewer's message and the model continues, also for pending 2.x records. Use `:cancel` to stop. |
+| `{:ok, %{record: record, receipt: receipt, replayed: r}}`, then `record["execution"]["state"]` | `{:ok, %{status: s, continuation: ref, pending: n, revision: rev, replayed: r}}`; pass `diagnostics: true` for `:record` and `:receipt`. |
+| `get/2` was `:approved` after `recover` or `reconcile` | `:ready`; `:approved` means the last write was a decision or a supplied result. |
+| `Server.decide(server, decision, opts)` by ID | `Server.pending(server)`, then `Server.decide(server, request, decision, opts)`, or `Server.decide(server, :run, :cancel \| :expire, opts)`. |
+| Reading `record["execution"]["effects"]` | `get/2` `:effects` (`effect_id`, `kind`, `run_id`, `call_id`, `tool_name`, `phase`, `state`, `status`, `args_source`). |
+| An unknown, duplicate or missing option returned an error tuple | `ArgumentError` before any read or authorization. |
+| A lost reply from an earlier run replayed its receipt | `:conflict` once the next `start` compacted that run's receipts; read `get/2`. |
+| `list_runs/2` entries with `:pending_approvals` | `:pending` (open approvals plus deferred calls). |
+| Frame10/11 deny, cancel and expire returned `:unsupported_structural_operation` or `:invalid_frame10_transition` | Supported per call and per run; `reconcile`, `reconcile_model` and `retry_effect` return `:unsupported_operation`. |
+| A durable Server conversation ended in `:receipt_limit` after 1024 lifetime receipts | Receipts are bounded per run; the next turn of a 2.3 record at the limit starts. |
+
+Decisions also accept `{:approve, args: map}` (an edit, with the offered tool as
+`tool:`) and `{:deny, message: text}`; the authorizer sees `:edit` apart from
+`:approve`. The same values work as the result of the one-shot `:approve`
+callback. A tool can return `{:defer, meta}` to pause a durable run until
+`Continuation.supply_result/4` records its result; see
+[Defer a tool call](durability-and-approvals.md#defer-a-tool-call).
+
+Records persisted by 2.0–2.3 keep restoring, pending approvals included. A
+record that 3.0 writes with an edit, a denial message or a deferral is rejected
+by 2.x readers.
+
 ### Models: one-line form, profiles and reasoning
 
 `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)` now runs tools

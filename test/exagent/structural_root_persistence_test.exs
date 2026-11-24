@@ -31,7 +31,7 @@ defmodule ExAgent.StructuralRootPersistenceTest do
     assert {:ok, ready} = Store.load_record(store, :agent, "root")
     assert ready["revision"] == 1
     assert ready["execution"]["state"] == "ready"
-    assert {:error, :unsupported_structural_operation} = Writer.model_begin(writer, %{})
+    assert {:error, :unsupported_operation} = Writer.model_begin(writer, %{})
     Writer.stop(writer)
     assert {:ok, checkpoint} = Checkpoint.new(store, :agent, "root", :ephemeral)
     checkpoint = %{checkpoint | pending: {:absent, token["command"]}}
@@ -239,24 +239,20 @@ defmodule ExAgent.StructuralRootPersistenceTest do
 
   test "reserved execution and snapshot paths cannot activate a leaf", c do
     {writer, record} = open(c)
-    assert {:error, :unsupported_structural_operation} = Writer.model_begin(writer, %{})
+    assert {:error, :unsupported_operation} = Writer.model_begin(writer, %{})
 
-    assert {:error, :unsupported_structural_operation} =
-             Writer.attach(writer, nil, nil, nil, nil, nil)
-
-    assert {:error, :unsupported_structural_operation} = Writer.finish(writer, nil, "fake")
+    assert {:error, :unsupported_operation} = Writer.attach(writer, nil, nil, nil, nil, nil)
+    assert {:error, :unsupported_operation} = Writer.finish(writer, nil, "fake")
     assert {:error, :structural_root_requires_definition} = Writer.open(%{}, %{}, record)
     assert {:error, :structural_root_requires_definition} = Frame.restore(%{}, record, %{})
 
     for operation <- ~w(checkpoint start begin_effect node_checkpoint pause finish reset_snapshot) do
-      # Admitted structural operations require a fenced frontier payload;
-      # unrelated generic commands remain rejected by the command gate.
+      # Operations outside the structural grammar are unsupported; unrelated
+      # generic commands remain rejected by the command gate.
       expected =
-        case operation do
-          op when op in ~w(begin_effect pause finish) -> :invalid_command
-          "reset_snapshot" -> :unsupported_structural_operation
-          _ -> :invalid_frame10_transition
-        end
+        if operation in ~w(begin_effect pause finish),
+          do: :invalid_command,
+          else: :unsupported_operation
 
       assert {:error, ^expected} =
                Store.transition(

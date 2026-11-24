@@ -54,7 +54,7 @@ defmodule ExAgent.Frame10OutputCASTest do
           end)
 
         assert {:ok, _} =
-                 ExAgent.Continuation.decide(store, "conversation", :approve,
+                 ExAgent.Test.Review.decide(store, "conversation", :approve,
                    record_id: current["record_id"],
                    revision: current["revision"],
                    operation_id: "decide-#{expected}",

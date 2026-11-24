@@ -410,7 +410,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     assert content =~ ~s("keyword":"uniqueKeys")
     assert {:ok, %{status: :completed}} = Continuation.get(store, cfg.id)
-    assert {:ok, []} = Continuation.pending_approvals(store, cfg.id)
+    assert {:ok, []} = Continuation.pending(store, cfg.id)
     refute_received :effect
   end
 
@@ -680,7 +680,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
       assert {:ok, %{status: :paused}} = ExAgent.run(agent, "look up", opts)
       assert_received {:lookup, ^id}
-      assert {:ok, [approval]} = Continuation.pending_approvals(store, id)
+      assert {:ok, [approval]} = Continuation.pending(store, id)
 
       assert {:ok, %{continuation: ref}} =
                Continuation.decide(store, approval, :approve,
@@ -789,7 +789,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     [paused, finished] = report.results
     assert paused.continuation_id == "conversation"
     assert finished.continuation_id == nil
-    assert {:ok, [_approval]} = Continuation.pending_approvals(store, paused.continuation_id)
+    assert {:ok, [_approval]} = Continuation.pending(store, paused.continuation_id)
     refute_received :effect
   end
 
@@ -825,7 +825,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert_received :model_first
     refute_received :effect
 
-    assert {:ok, [request]} = Continuation.pending_approvals(store, "conversation")
+    assert {:ok, [request]} = Continuation.pending(store, "conversation")
 
     assert {:ok, %{continuation: reference}} =
              Continuation.decide(store, request, :approve,
@@ -2948,7 +2948,8 @@ defmodule ExAgent.ContinuationRuntimeTest do
       revision: record["revision"],
       operation_id: operation,
       actor: :host,
-      authorize: fn :host, _, _ -> {:ok, "operator"} end
+      authorize: fn :host, _, _ -> {:ok, "operator"} end,
+      diagnostics: true
     ]
 
   defp wait_until(time) do
@@ -3065,7 +3066,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =
-      Continuation.decide(store, reference.id, :approve,
+      ExAgent.Test.Review.decide(store, reference.id, :approve,
         record_id: record["record_id"],
         revision: record["revision"],
         operation_id: "approve",

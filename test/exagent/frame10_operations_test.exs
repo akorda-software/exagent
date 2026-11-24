@@ -1,6 +1,6 @@
 defmodule ExAgent.Frame10OperationsTest do
   use ExUnit.Case, async: false
-  alias ExAgent.{Continuation, Store}
+  alias ExAgent.Store
   alias ExAgent.Frame10OperationsFixture, as: F
 
   setup do
@@ -182,7 +182,7 @@ defmodule ExAgent.Frame10OperationsTest do
         end)
 
       assert {:ok, _} =
-               Continuation.decide(store, "conversation", :approve,
+               ExAgent.Test.Review.decide(store, "conversation", :approve,
                  record_id: current["record_id"],
                  revision: current["revision"],
                  operation_id: "decision-#{expected}",

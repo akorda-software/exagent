@@ -477,7 +477,8 @@ defmodule ExAgent.SequenceRunTest do
                  revision: saved["revision"],
                  operation_id: "recover-prefix",
                  actor: :host,
-                 authorize: fn :host, :recover, _ -> {:ok, "host"} end
+                 authorize: fn :host, :recover, _ -> {:ok, "host"} end,
+                 diagnostics: true
                )
 
       assert ready["execution"]["state"] == "ready"

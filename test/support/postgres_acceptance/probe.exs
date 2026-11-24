@@ -192,17 +192,15 @@ defmodule ExAgent.PostgresAcceptance do
 
   defp execute("resume", _) do
     assert {:ok, %{status: :pending, record: record}} = Continuation.get(store(), "runtime")
-    [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+    [_] = Map.to_list(record["execution"]["progress"]["approvals"])
+
+    {:ok, [request]} = Continuation.pending(store(), "runtime")
 
     assert {:ok, %{record: approved}} =
-             Continuation.decide(store(), "runtime", :approve,
-               record_id: record["record_id"],
-               revision: record["revision"],
-               operation_id: "approve-runtime",
-               approval_id: approval_id,
-               payload_hash: approval["payload_hash"],
+             Continuation.decide(store(), %{request | operation_id: "approve-runtime"}, :approve,
                actor: :synthetic,
-               authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end
+               authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end,
+               diagnostics: true
              )
 
     reference = %{id: "runtime", record_id: approved["record_id"], revision: approved["revision"]}
@@ -241,17 +239,18 @@ defmodule ExAgent.PostgresAcceptance do
              )
 
     assert {:ok, %{status: :pending, record: record}} = Continuation.get(store(), "two-resumers")
-    [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+    [_] = Map.to_list(record["execution"]["progress"]["approvals"])
+
+    {:ok, [request]} = Continuation.pending(store(), "two-resumers")
 
     assert {:ok, %{record: approved}} =
-             Continuation.decide(store(), "two-resumers", :approve,
-               record_id: record["record_id"],
-               revision: record["revision"],
-               operation_id: "approve-two-resumers",
-               approval_id: approval_id,
-               payload_hash: approval["payload_hash"],
+             Continuation.decide(
+               store(),
+               %{request | operation_id: "approve-two-resumers"},
+               :approve,
                actor: :synthetic,
-               authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end
+               authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end,
+               diagnostics: true
              )
 
     reference = %{
@@ -369,18 +368,18 @@ defmodule ExAgent.PostgresAcceptance do
       Enum.reduce(
         Map.keys(initial["execution"]["progress"]["approvals"]),
         initial,
-        fn approval_id, record ->
-          approval = record["execution"]["progress"]["approvals"][approval_id]
+        fn approval_id, _record ->
+          {:ok, requests} = Continuation.pending(store(), "flow-a8")
+          request = Enum.find(requests, &(&1.approval_id == approval_id))
 
           assert {:ok, %{record: next}} =
-                   Continuation.decide(store(), "flow-a8", :approve,
-                     record_id: record["record_id"],
-                     revision: record["revision"],
-                     operation_id: "flow-approve-#{approval_id}",
-                     approval_id: approval_id,
-                     payload_hash: approval["payload_hash"],
+                   Continuation.decide(
+                     store(),
+                     %{request | operation_id: "flow-approve-#{approval_id}"},
+                     :approve,
                      actor: :synthetic,
-                     authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end
+                     authorize: fn :synthetic, :approve, _ -> {:ok, "synthetic-human"} end,
+                     diagnostics: true
                    )
 
           next
@@ -454,7 +453,8 @@ defmodule ExAgent.PostgresAcceptance do
                revision: before["revision"],
                operation_id: "recover-crash",
                actor: :synthetic,
-               authorize: fn :synthetic, :recover, _ -> {:ok, "synthetic-host"} end
+               authorize: fn :synthetic, :recover, _ -> {:ok, "synthetic-host"} end,
+               diagnostics: true
              )
 
     assert {:ok, %{status: :uncertain}} = Continuation.get(store(), "crash")

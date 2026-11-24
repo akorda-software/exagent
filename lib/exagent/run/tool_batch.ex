@@ -83,11 +83,15 @@ defmodule ExAgent.Run.ToolBatch do
         cond do
           error ->
             Run.fail(
-              Run.append_returns(state, Enum.reject(parts, &(&1.status == :pending))),
+              Run.append_returns(
+                state,
+                Enum.reject(parts, &(&1.status in [:pending, :deferred]))
+              ),
               error
             )
 
-          Enum.any?(parts, &(&1.status == :pending)) ->
+          # An approval or a deferred call waits; the batch resumes when all resolve.
+          Enum.any?(parts, &(&1.status in [:pending, :deferred])) ->
             pause_run(state, parts)
 
           true ->
@@ -131,8 +135,14 @@ defmodule ExAgent.Run.ToolBatch do
         paused = Result.result(nil, state, :paused) |> Map.put(:continuation, reference)
         Result.notify_progress(state, paused)
 
-        if is_nil(state.parent_run_id),
-          do: Run.emit(state, :approval_requested, %{continuation: reference})
+        if is_nil(state.parent_run_id) do
+          record = ExAgent.Continuation.Writer.confirmed_record(state.continuation)
+
+          Run.emit(state, :approval_requested, %{
+            continuation: reference,
+            pending: ExAgent.Continuation.inbox(record)
+          })
+        end
 
         {:ok, paused}
 
@@ -298,7 +308,7 @@ defmodule ExAgent.Run.ToolBatch do
         if part.status != :pending,
           do:
             Run.emit(state, :tool_call_finished, %{
-              return: part,
+              return: if(part.status == :deferred, do: %{part | content: nil}, else: part),
               duration_measured: duration_measured?,
               duration_ms: System.convert_time_unit(duration, :native, :millisecond)
             })
@@ -365,7 +375,7 @@ defmodule ExAgent.Run.ToolBatch do
       )
       |> Map.new(fn
         {:ok, {id, {{part, _, _}, _} = result}} ->
-          if publish? and part.status != :pending,
+          if publish? and part.status not in [:pending, :deferred],
             do: send(owner, {:exagent_tool_settled, batch_ref, part})
 
           {id, {:ok, result}}

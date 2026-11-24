@@ -32,9 +32,9 @@ The trusted app supplies the template, scoped Store, stable run ID, versioned
 definition/policy/model references, codecs and credentials. Job arguments carry
 only the application's identifier. Tenant/actor authorization is resolved from
 authenticated app state; a prompt, job payload or notification cannot approve a
-tool. Pass the server-held request from `ExAgent.Continuation.pending_approvals/2`
+tool. Pass the server-held request from `ExAgent.Continuation.pending/2`
 to `ExAgent.Continuation.decide/4` with an authenticated actor and authorizer.
-The request carries the exact record lifetime, revision, approval ID and payload hash.
+The request carries the exact record lifetime, approval ID and payload hash.
 If the reply has a continuation, enqueue a wake-up. See [Queue delivery](framework-integrations.md#queue-delivery)
 for the shared-Repo transaction and recovery with separate backends.
 A duplicate wake-up inspects the same record while it is retained. After

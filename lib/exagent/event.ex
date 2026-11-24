@@ -47,7 +47,7 @@ defmodule ExAgent.Event do
   `:server`
 
       :server_request_queued · :server_request_cancelled
-      :approval_decided
+      :approval_decided · :deferred_result_supplied
 
   `:session`
 
@@ -227,9 +227,11 @@ defmodule ExAgent.Event do
   | `:text_delta`, `:thinking_delta` | `step text` | `text` |
   | `:tool_call_delta` | `step index name fragment` | `fragment` |
   | `:model_response` | `step response` (`ExAgent.Message.to_json/1` of the effective response) | `response` |
-  | `:tool_call_started` | `step tool_name tool_call_id args` | `args` |
+  | `:tool_call_started` | `step tool_name tool_call_id args args_source` | `args` |
   | `:tool_call_finished` | `step tool_name tool_call_id status content duration_ms duration_measured` | `content` |
-  | `:approval_requested` | `continuation` (validated reference) | — |
+  | `:approval_requested` | `continuation pending` (item identifiers) | — |
+  | `:approval_decided` | `action approval_id call_id tool_name continuation` | — |
+  | `:deferred_result_supplied` | `deferral_id call_id tool_name status continuation` | — |
   | `:run_step_finished` | `step outcome` | — |
 
   The stream's `:run_started` data has no `prompt`; the Server adds the prompt
@@ -258,7 +260,8 @@ defmodule ExAgent.Event do
       step: data[:step],
       tool_name: call.tool_name,
       tool_call_id: call.tool_call_id,
-      args: json_value(call.args)
+      args: json_value(call.args),
+      args_source: Map.get(data, :args_source, :model)
     }
   end
 
@@ -275,7 +278,26 @@ defmodule ExAgent.Event do
   end
 
   def payload(:approval_requested, data),
-    do: %{continuation: continuation_reference(data[:continuation])}
+    do: %{
+      continuation: continuation_reference(data[:continuation]),
+      pending:
+        Enum.map(
+          Map.get(data, :pending, []),
+          &Map.take(&1, [:kind, :id, :run_id, :call_id, :tool_name])
+        )
+    }
+
+  def payload(:approval_decided, data),
+    do:
+      data
+      |> Map.take([:action, :approval_id, :call_id, :tool_name])
+      |> Map.put(:continuation, continuation_reference(data[:continuation]))
+
+  def payload(:deferred_result_supplied, data),
+    do:
+      data
+      |> Map.take([:deferral_id, :call_id, :tool_name, :status])
+      |> Map.put(:continuation, continuation_reference(data[:continuation]))
 
   def payload(:run_step_finished, data), do: Map.take(data, [:step, :outcome])
 
@@ -295,6 +317,15 @@ defmodule ExAgent.Event do
       when type in [:text_delta, :thinking_delta],
       do: clear(event, [:text])
 
+  def strip_content(%__MODULE__{type: :approval_requested} = event),
+    do: %{event | payload: payload(:approval_requested, event.payload)}
+
+  def strip_content(%__MODULE__{type: :approval_decided} = event),
+    do: %{event | payload: payload(:approval_decided, event.payload)}
+
+  def strip_content(%__MODULE__{type: :deferred_result_supplied} = event),
+    do: %{event | payload: payload(:deferred_result_supplied, event.payload)}
+
   def strip_content(%__MODULE__{type: :tool_call_delta} = event), do: clear(event, [:fragment])
   def strip_content(%__MODULE__{type: :model_response} = event), do: clear(event, [:response])
   def strip_content(%__MODULE__{type: :tool_call_started} = event), do: clear(event, [:args])
@@ -312,7 +343,6 @@ defmodule ExAgent.Event do
       when type in [
              :run_step_started,
              :run_step_finished,
-             :approval_requested,
              :server_request_queued,
              :session_started,
              :session_paused,

@@ -226,17 +226,15 @@ case phase do
 
   "resume" ->
     {:ok, %{status: :pending, record: r}} = ExAgent.Continuation.get(store, "conversation")
-    [{id, approval}] = Map.to_list(r["execution"]["progress"]["approvals"])
+    [_] = Map.to_list(r["execution"]["progress"]["approvals"])
+
+    {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")
 
     {:ok, %{record: approved}} =
-      ExAgent.Continuation.decide(store, "conversation", :approve,
-        record_id: r["record_id"],
-        revision: r["revision"],
-        operation_id: "approval",
-        approval_id: id,
-        payload_hash: approval["payload_hash"],
+      ExAgent.Continuation.decide(store, %{request | operation_id: "approval"}, :approve,
         actor: :host,
-        authorize: fn :host, :approve, _ -> {:ok, "human"} end
+        authorize: fn :host, :approve, _ -> {:ok, "human"} end,
+        diagnostics: true
       )
 
     ref = %{id: "conversation", record_id: approved["record_id"], revision: approved["revision"]}
@@ -257,17 +255,15 @@ case phase do
 
   "tree-resume" ->
     {:ok, %{status: :pending, record: record}} = ExAgent.Continuation.get(store, "conversation")
-    [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+    [_] = Map.to_list(record["execution"]["progress"]["approvals"])
+
+    {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")
 
     {:ok, %{record: approved}} =
-      ExAgent.Continuation.decide(store, "conversation", :approve,
-        record_id: record["record_id"],
-        revision: record["revision"],
-        operation_id: "tree-approval",
-        approval_id: id,
-        payload_hash: approval["payload_hash"],
+      ExAgent.Continuation.decide(store, %{request | operation_id: "tree-approval"}, :approve,
         actor: :host,
-        authorize: fn :host, :approve, _ -> {:ok, "human"} end
+        authorize: fn :host, :approve, _ -> {:ok, "human"} end,
+        diagnostics: true
       )
 
     ref = %{id: "conversation", record_id: approved["record_id"], revision: approved["revision"]}

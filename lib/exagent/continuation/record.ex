@@ -6,9 +6,11 @@ defmodule ExAgent.Continuation.Record do
   # secret-free.
   #
   # Records are bounded to 8 MiB encoded JSON, 256 effect entries and 1024
-  # receipts, reserving minimal cleanup receipts/bytes before admitting further
-  # work. Receipts live until the whole terminal record is explicitly deleted;
-  # reaching a bound rejects a write rather than evicting idempotency evidence.
+  # receipts per run, reserving minimal cleanup receipts/bytes before admitting
+  # further work. An agent `start` keeps only the last receipt of each of the 64
+  # most recent earlier runs (their anti-reuse window); otherwise receipts live
+  # until the whole terminal record is explicitly deleted, and reaching a bound
+  # rejects a write rather than evicting idempotency evidence.
   alias ExAgent.{RuntimeIdentity, Tool.JSON}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
@@ -21,6 +23,48 @@ defmodule ExAgent.Continuation.Record do
   @states ~w(ready claimed pending uncertain completed denied expired cancelled)
 
   def max_bytes, do: @max_bytes
+
+  @max_run_receipts 1024
+  @retained_runs 64
+
+  def retained_runs, do: @retained_runs
+
+  @doc false
+  # Receipts of the current run: an agent lifetime spans many runs, a
+  # Composition/Flow record exactly one.
+  def run_receipts(%{"record_version" => 1, "execution" => %{"run_id" => run}} = record),
+    do: Enum.count(record["receipts"], fn {_, receipt} -> receipt["run_id"] == run end)
+
+  def run_receipts(record), do: map_size(record["receipts"])
+
+  def max_receipts(%{"record_version" => 1}), do: @max_run_receipts + @retained_runs
+  def max_receipts(_), do: @max_run_receipts
+
+  @doc false
+  # Both the current run and the whole lifetime keep room for cleanup receipts.
+  def receipt_capacity?(record) do
+    reserve = receipt_reserve(record["execution"])
+
+    run_receipts(record) + reserve <= @max_run_receipts and
+      map_size(record["receipts"]) + reserve <= max_receipts(record)
+  end
+
+  @doc false
+  def receipts_full?(record),
+    do:
+      run_receipts(record) >= @max_run_receipts or
+        map_size(record["receipts"]) >= max_receipts(record)
+
+  @doc false
+  # Keep the last receipt of each of the most recent earlier runs, unchanged.
+  def compact_receipts(receipts) do
+    receipts
+    |> Enum.group_by(fn {_, receipt} -> receipt["run_id"] end)
+    |> Enum.map(fn {_, entries} -> Enum.max_by(entries, fn {_, r} -> r["revision"] end) end)
+    |> Enum.sort_by(fn {_, receipt} -> receipt["revision"] end, :desc)
+    |> Enum.take(@retained_runs)
+    |> Map.new()
+  end
 
   @doc false
   def runtime_reference(record, id) do
@@ -143,7 +187,7 @@ defmodule ExAgent.Continuation.Record do
            record["execution"]["progress"]["runtime"]["frame_version"] in [10, 11] or
              Enum.all?(record["receipts"], fn {_, receipt} -> receipt["state"] != "failed" end),
          true <- ExAgent.Continuation.Retry.authorizations_valid?(record),
-         true <- map_size(record["receipts"]) + receipt_reserve(record["execution"]) <= 1024,
+         true <- receipt_capacity?(record),
          {:ok, normalized} <- JSON.normalize(record),
          true <- normalized === record do
       encode_within_limit(record)
@@ -684,7 +728,7 @@ defmodule ExAgent.Continuation.Record do
 
     exact?(e, fields) and Enum.all?(~w(continuation_id run_id), &text?(e[&1])) and
       Enum.all?(~w(definition policy), &reference?(e[&1])) and
-      e["state"] in ~w(ready claimed pending uncertain expired completed failed) and
+      e["state"] in ~w(ready claimed pending uncertain expired cancelled completed failed) and
       counter?(e["fence"]) and
       nullable_timestamp?(e["deadline_at"]) and nullable_timestamp?(e["expires_at"]) and
       exact?(
@@ -693,11 +737,11 @@ defmodule ExAgent.Continuation.Record do
           if(Map.has_key?(e["progress"], "approvals"), do: ["approvals"], else: [])
       ) and
       is_map(e["progress"]["active_budget"]) and Budget.valid?(e["progress"]["active_budget"]) and
-      approvals?(e) and effects?(e["effects"]) and owner_fields?(e) and state_consistent?(e) and
-      tree_slots?(e) and
+      approvals?(e) and effects?(e["effects"]) and no_deferrals?(e["effects"]) and
+      owner_fields?(e) and state_consistent?(e) and tree_slots?(e) and
       e["run_id"] === e["progress"]["runtime"]["run_id"] and
       e["definition"] === Map.take(e["progress"]["runtime"]["binding"], ~w(id version)) and
-      (e["state"] in ~w(claimed completed) or
+      (e["state"] in ~w(claimed completed cancelled) or
          Frame.recovered_flow_drain11?(e) or
          (e["state"] in ~w(ready uncertain expired) and
             e["progress"]["runtime"]["frontier"]["state"] == "open") or
@@ -748,6 +792,14 @@ defmodule ExAgent.Continuation.Record do
 
   defp effects?(_), do: false
 
+  # Deferred tool calls exist only in agent (Frame3) executions.
+  defp no_deferrals?(effects),
+    do:
+      not Enum.any?(effects, fn {_, effect} ->
+        data = (effect["outcome"] || %{})["data"]
+        Outcome.deferred_tagged?(data) or (is_map(data) and Map.has_key?(data, "deferred_hash"))
+      end)
+
   def intent?(intent) when is_map(intent),
     do:
       exact?(intent, ~w(kind call_id payload)) and intent["kind"] in ~w(model tool) and
@@ -755,16 +807,24 @@ defmodule ExAgent.Continuation.Record do
 
   def intent?(_), do: false
 
-  def outcome?(outcome) when is_map(outcome),
-    do:
-      exact?(outcome, ~w(status data)) and
+  def outcome?(outcome) when is_map(outcome) do
+    data = outcome["data"]
+
+    exact?(outcome, ~w(status data)) and
+      if Outcome.deferred_tagged?(data) do
+        # An open deferral, or one a cancellation left unconfirmed.
+        outcome["status"] in ~w(deferred unknown) and Outcome.deferred?(data)
+      else
         outcome["status"] in ~w(succeeded tool_error validation_error denied failed not_executed unknown) and
-        (not Outcome.tagged?(outcome["data"]) or Outcome.valid?(outcome["data"])) and
-        (not Outcome.model_tagged?(outcome["data"]) or Outcome.model_valid?(outcome["data"]))
+          (not Outcome.tagged?(data) or Outcome.valid?(data) or Outcome.supplied?(data)) and
+          (not Outcome.model_tagged?(data) or Outcome.model_valid?(data))
+      end
+  end
 
   def outcome?(_), do: false
 
-  defp receipts?(receipts, revision) when is_map(receipts) and map_size(receipts) <= 1024 do
+  defp receipts?(receipts, revision)
+       when is_map(receipts) and map_size(receipts) <= @max_run_receipts + @retained_runs do
     Enum.all?(receipts, fn {id, r} ->
       text?(id) and is_map(r) and
         exact?(r, ~w(digest revision operation actor_id attempt_id continuation_id run_id state)) and
@@ -825,7 +885,7 @@ defmodule ExAgent.Continuation.Record do
       length(pending_text10(e)) +
       ExAgent.Continuation.Retry.pending_receipts(e) + 1 +
       if(e["state"] == "claimed", do: 1, else: 0) +
-      Approval.pending_count(e["progress"])
+      Approval.pending_count(e["progress"]) + ExAgent.Continuation.Deferral.count(e)
   end
 
   defp flow_receipts11(%{"progress" => %{"runtime" => %{"frame_version" => 11} = root}}) do
@@ -942,19 +1002,22 @@ defmodule ExAgent.Continuation.Record do
   defp approvals?(e) do
     case Map.fetch(e["progress"], "approvals") do
       :error ->
-        e["state"] not in ~w(pending denied)
+        e["state"] not in ~w(pending denied) or
+          (e["state"] == "pending" and ExAgent.Continuation.Deferral.count(e) > 0)
 
       {:ok, approvals} ->
         Approval.collection?(approvals) and
           case e["state"] do
             "pending" ->
-              Approval.pending_count(e["progress"]) > 0
+              Approval.pending_count(e["progress"]) > 0 or
+                ExAgent.Continuation.Deferral.count(e) > 0
 
             "denied" ->
               Enum.any?(approvals, fn {_, a} -> a["decision"]["action"] == "deny" end)
 
+            # 3.0 decisions are per call: a denial no longer ends the run.
             state when state in ~w(ready claimed completed) ->
-              Enum.all?(approvals, fn {_, a} -> Approval.approved?(a) end)
+              Enum.all?(approvals, fn {_, a} -> Approval.decided?(a) end)
 
             _ ->
               true

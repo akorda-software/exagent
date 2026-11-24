@@ -171,7 +171,7 @@ defmodule ExAgent.ContinuationTreeTest do
     assert approval["run_id"] == child_id
 
     {:ok, %{record: approved}} =
-      Continuation.decide(store, "conversation", :approve,
+      ExAgent.Test.Review.decide(store, "conversation", :approve,
         record_id: record["record_id"],
         revision: record["revision"],
         operation_id: "approve-child",
@@ -581,7 +581,8 @@ defmodule ExAgent.ContinuationTreeTest do
       revision: record["revision"],
       operation_id: operation,
       actor: :host,
-      authorize: fn :host, _, _ -> {:ok, "human"} end
+      authorize: fn :host, _, _ -> {:ok, "human"} end,
+      diagnostics: true
     ]
 
   defp import_record(store, record) do
@@ -681,7 +682,7 @@ defmodule ExAgent.ContinuationTreeTest do
       end)
 
     {:ok, %{record: approved}} =
-      Continuation.decide(store, "conversation", :approve,
+      ExAgent.Test.Review.decide(store, "conversation", :approve,
         record_id: record["record_id"],
         revision: record["revision"],
         operation_id: "approval-#{record["revision"]}",

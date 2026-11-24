@@ -92,7 +92,7 @@ defmodule ExAgent.Examples.CoordinationWorkflows do
       0 = :atomics.get(counts, 5)
       1 = :atomics.get(counts, 7)
 
-      {:ok, [request]} = Continuation.pending_approvals(store, "pipeline")
+      {:ok, [request]} = Continuation.pending(store, "pipeline")
 
       {:error, :unauthorized} =
         Continuation.decide(store, request, :approve, actor: :guest, authorize: &authorize/3)

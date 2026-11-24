@@ -12,10 +12,12 @@ defmodule ExAgent.Tool.Result do
           | {:retry, String.t()}
           | {:error, term()}
           | {:unknown, term()}
+          | {:defer, map(), String.t()}
           | {:invalid, :unsupported_return}
           | {:invalid, :unsupported_return, Usage.t()}
 
   @invalid {:invalid, :unsupported_return}
+  @defer_kinds [:external, :input]
 
   @spec normalize(term()) :: normalized()
   def normalize({:ok, value, %Usage{} = usage}), do: {:ok, value, usage}
@@ -31,6 +33,11 @@ defmodule ExAgent.Tool.Result do
   end
 
   def normalize({:unknown, reason}), do: {:unknown, reason}
+  def normalize({:defer, meta}), do: defer(meta, :external)
+
+  def normalize({:defer, meta, [kind: kind]}) when kind in @defer_kinds,
+    do: defer(meta, kind)
+
   def normalize(%ExAgent.ModelRetry{}), do: @invalid
   def normalize(:error), do: @invalid
   def normalize(value) when is_tuple(value), do: @invalid
@@ -46,4 +53,14 @@ defmodule ExAgent.Tool.Result do
   end
 
   defp text?(message), do: is_binary(message) and String.valid?(message)
+
+  # Host-only metadata of a deferred call: a JSON object of at most 64 KiB.
+  defp defer(meta, kind) do
+    with true <- ExAgent.Continuation.Outcome.meta?(meta),
+         {:ok, meta} <- ExAgent.Tool.JSON.normalize(meta) do
+      {:defer, meta, Atom.to_string(kind)}
+    else
+      _ -> @invalid
+    end
+  end
 end

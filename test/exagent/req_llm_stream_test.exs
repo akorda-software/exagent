@@ -1012,7 +1012,7 @@ defmodule ExAgent.ReqLLMStreamTest do
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     assert {:ok, %{record: approved}} =
-             ExAgent.Continuation.decide(store, "conversation", :approve,
+             ExAgent.Test.Review.decide(store, "conversation", :approve,
                record_id: record["record_id"],
                revision: record["revision"],
                operation_id: "approve",

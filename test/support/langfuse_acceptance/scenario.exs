@@ -198,19 +198,17 @@ defmodule LangfuseAcceptance.Scenario do
       assert {:ok, paused} = ExAgent.run(make.(), "LF015_PRIVATE_PROMPT", options)
       assert paused.status == :paused and :atomics.get(counts, 3) == 0
       {:ok, %{record: record}} = ExAgent.Continuation.get(store, "approval")
-      [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+      [_] = Map.to_list(record["execution"]["progress"]["approvals"])
+
+      {:ok, [request]} = ExAgent.Continuation.pending(store, "approval")
 
       {:ok, %{record: approved}} =
-        ExAgent.Continuation.decide(store, "approval", :approve,
-          record_id: record["record_id"],
-          revision: record["revision"],
-          operation_id: "approve",
-          approval_id: approval_id,
-          payload_hash: approval["payload_hash"],
+        ExAgent.Continuation.decide(store, %{request | operation_id: "approve"}, :approve,
           actor: "LF015_PRIVATE_ACTOR",
           authorize: fn "LF015_PRIVATE_ACTOR", :approve, _ ->
             {:ok, "LF015_PRIVATE_AUTHORIZATION"}
-          end
+          end,
+          diagnostics: true
         )
 
       reference = %{paused.continuation | revision: approved["revision"]}

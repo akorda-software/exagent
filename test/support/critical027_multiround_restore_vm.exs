@@ -127,17 +127,17 @@ defmodule ExAgent.Critical027MultiroundRestoreVM do
 
     approvals = pending["execution"]["progress"]["approvals"]
     check(map_size(approvals) == 3)
-    [{id, approval}] = Enum.filter(approvals, fn {_, a} -> is_nil(a["decision"]) end)
+    check(Enum.count(approvals, fn {_, a} -> is_nil(a["decision"]) end) == 1)
+    {:ok, [request]} = Continuation.pending(store, "flow")
 
     {:ok, %{record: ready}} =
-      Continuation.decide(store, "flow", :approve,
-        record_id: pending["record_id"],
-        revision: pending["revision"],
-        operation_id: "fresh-approve-#{pending["revision"]}",
+      Continuation.decide(
+        store,
+        %{request | operation_id: "fresh-approve-#{pending["revision"]}"},
+        :approve,
         actor: "human",
         authorize: fn actor, _, _ -> {:ok, actor} end,
-        approval_id: id,
-        payload_hash: approval["payload_hash"]
+        diagnostics: true
       )
 
     {:ok, completed} = Flow.resume(flow, reference(ready), opts)

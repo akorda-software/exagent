@@ -28,7 +28,7 @@ defmodule ExAgent.Examples.ContinuationJob.Demo do
                ContinuationJob.dispatch(template.(), "queue retry", config, options)
 
       assert Agent.get(counter, & &1) == %{requests: 1, effects: 0}
-      assert {:ok, [request]} = Continuation.pending_approvals(store, config.id)
+      assert {:ok, [request]} = Continuation.pending(store, config.id)
 
       decision = [
         actor: :unauthorized,

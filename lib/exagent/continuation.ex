@@ -6,31 +6,99 @@ defmodule ExAgent.Continuation do
   owns templates, policies, credentials and effect dispatch. A Store receipt says
   a data transition committed, not that an external effect ran exactly once.
 
-  Options for decisions, recovery, reconciliation, effect retries and history
-  acknowledgements must be keyword lists with known, unique keys. Invalid lists
-  are rejected before reading a record or calling the authorizer.
+  Every mutation (`decide/4`, `supply_result/4`, `recover/3`, `reconcile/5`,
+  `reconcile_model/5`, `retry_effect/4` and `acknowledge_history/3`) returns the
+  same `t:admin_reply/0`. Options are keyword lists with known, unique keys; an
+  unknown, duplicate or missing required key raises `ArgumentError` before the
+  record is read or the authorizer runs. An invalid reviewer value (decision,
+  arguments, message or result) returns `{:error, reason}`.
+
+  The trusted `authorize.(actor, operation, target)` must return
+  `{:ok, actor_id}`; every other return and every exception denies with
+  `{:error, :unauthorized}`. `operation` is `:approve`, `:edit`, `:deny`,
+  `:cancel`, `:expire`, `:supply_result`, `:recover`, `:reconcile`,
+  `:reconcile_model`, `:retry_effect` or `:acknowledge_history`, so a policy can
+  approve without authorizing edits. `target` is a map with `:id`, `:record_id`,
+  `:revision`, `:operation_id`, `:run_id`, `:call_id`, `:tool_name`,
+  `:definition`, `:policy`, `:original_args`, `:args`, `:message` and `:result`
+  (nil when they do not apply). `:record` is the current record for
+  diagnostics only; its fields are not a compatibility contract. Recovery
+  operations also receive the exact data proposal as `:payload`. Only the
+  bounded string actor ID is persisted, never the actor context or callback.
   """
-  alias ExAgent.Store
-  alias ExAgent.Continuation.{ApprovalRequest, ModelRecovery, Record}
+  alias ExAgent.{Options, Retention, Store, Tool}
+  alias ExAgent.Continuation.{ApprovalRequest, Approval, DeferredCall, Deferral, Frame}
+  alias ExAgent.Continuation.{ModelRecovery, Outcome, Record, Retry}
 
   @stored_statuses [:pending, :uncertain, :completed, :failed, :denied, :expired, :cancelled]
   @run_statuses @stored_statuses ++ [:claimed, :executing, :ready, :approved]
 
-  @actor_options [:actor, :authorize]
-  @binding_options [:record_id, :revision, :operation_id | @actor_options]
-  @decision_options [:approval_id, :payload_hash | @binding_options]
+  @typedoc """
+  Status of a run as `get/2` and `list_runs/2` report it. `:executing` is a
+  claimed record with an admitted intent or callback whose outcome is
+  unconfirmed; `:approved` is a ready record whose current revision was written
+  by `decide/4` or `supply_result/4`. `:denied` is only read from 2.x records.
+  """
+  @type run_status ::
+          :ready
+          | :approved
+          | :claimed
+          | :executing
+          | :pending
+          | :uncertain
+          | :completed
+          | :failed
+          | :denied
+          | :expired
+          | :cancelled
+
+  @typedoc """
+  The single return of every administrative mutation.
+
+  `:revision` is the revision the committed transition wrote; a replay reports
+  the original one. `:status` and `:pending` (open approvals plus deferrals)
+  describe the current record. `:continuation` is the reference to resume only
+  when this transition left the current revision `:ready` or `:approved`; a
+  replay never points to a later revision. With `diagnostics: true` the reply
+  also carries the current `:record` and the Store `:receipt`.
+  """
+  @type admin_reply :: %{
+          required(:status) => run_status(),
+          required(:revision) => pos_integer() | nil,
+          required(:replayed) => boolean(),
+          required(:continuation) => map() | nil,
+          required(:pending) => non_neg_integer(),
+          optional(:record) => map(),
+          optional(:receipt) => map()
+        }
+
+  @typedoc """
+  A host-supplied result for a deferred call. `:succeeded` values are checked
+  with `ExAgent.Tool.validate_result/2`; the other statuses carry any
+  JSON-portable content the model sees.
+  """
+  @type supplied :: {:succeeded | :failed | :denied | :not_executed, term()}
+
+  @actor [:actor, :authorize]
+  @request_options [:actor, :authorize, :tool, :diagnostics]
+  @id_options [:record_id, :revision, :operation_id, :actor, :authorize, :diagnostics]
+  @binding_required [:record_id, :revision, :operation_id | @actor]
   @administrative_options %{
-    recover: @binding_options,
-    reconcile: @binding_options,
-    reconcile_model: [:agent, :continuation | @binding_options],
-    retry_effect: [:idempotency_key, :accept_duplicate_risk | @binding_options],
-    acknowledge_history: [:evidence_hash, :allow_evidence_deletion | @binding_options]
+    recover: {@id_options, @binding_required},
+    reconcile: {@id_options, @binding_required},
+    reconcile_model: {[:agent, :continuation | @id_options], [:agent, :continuation]},
+    retry_effect:
+      {[:idempotency_key, :accept_duplicate_risk | @id_options], [:operation_id | @actor]},
+    acknowledge_history:
+      {[:evidence_hash, :allow_evidence_deletion | @id_options], @binding_required}
   }
+  @supplied_statuses [:succeeded, :failed, :denied, :not_executed]
 
   @doc """
   Read one page of agent runs in a trusted scoped Store. Each entry contains
   the logical `:id`, current `:status` (as in `get/2`), `:revision`,
-  `:updated_at` (UTC milliseconds) and the count of `:pending_approvals`.
+  `:updated_at` (UTC milliseconds) and the `:pending` count of open approvals
+  and deferred calls.
 
   The `:executing` filter finds claimed records with an admitted intent or
   callback whose outcome is unconfirmed. That status can outlive the worker.
@@ -41,8 +109,8 @@ defmodule ExAgent.Continuation do
   cursor on the server and pass it back unchanged. Its size is adapter-defined.
   Pages reflect successive reads, not a consistent snapshot.
 
-  Authorize the operator for the namespace before listing. Use
-  `pending_approvals/2` for a fresh review request on the selected run.
+  Authorize the operator for the namespace before listing. Use `pending/2`
+  for fresh review items on the selected run.
   """
   def list_runs(store, query \\ %{})
 
@@ -60,11 +128,7 @@ defmodule ExAgent.Continuation do
             status: state,
             revision: record["revision"],
             updated_at: record["updated_at"],
-            pending_approvals:
-              if(state == :pending,
-                do: ExAgent.Continuation.Approval.pending_count(record["execution"]["progress"]),
-                else: 0
-              )
+            pending: pending_count(record)
           }
         end
 
@@ -78,17 +142,22 @@ defmodule ExAgent.Continuation do
   def list_runs(_, _), do: {:error, :invalid_scan}
 
   @doc """
-  List undecided tool requests in approval-ID order. Returns an empty list for
-  an existing execution outside the pending state. Refresh after each decision
-  when reviewing several tools because their shared record revision changes.
+  The review inbox of one run: undecided `%ApprovalRequest{}` items in
+  approval-ID order followed by open `%DeferredCall{}` items in effect-ID order,
+  all read from one revision because a batch can mix them and the run is ready
+  only when every item is resolved. Each item carries a fresh `:operation_id`;
+  keep the item server-side and pass it unchanged to `decide/4` or
+  `supply_result/4`, also when retrying after a lost reply.
+
+  Returns `{:ok, []}` for a run with nothing to resolve. A deferred call that a
+  cancellation left unconfirmed is listed while the run is `:uncertain`.
   """
-  def pending_approvals(store, id) do
+  @spec pending(Store.scoped(), String.t()) ::
+          {:ok, [ApprovalRequest.t() | DeferredCall.t()]} | {:error, term()}
+  def pending(%Store.Scope{} = store, id) do
     with {:ok, record} <- Store.load_record(store, :agent, id) do
-      requests =
-        for {key, approval} <-
-              Enum.sort(get_in(record, ["execution", "progress", "approvals"]) || %{}),
-            record["execution"]["state"] == "pending",
-            is_nil(approval["decision"]) do
+      approvals =
+        for {key, approval} <- open_approvals(record) do
           %ApprovalRequest{
             id: id,
             namespace: store.namespace,
@@ -96,143 +165,503 @@ defmodule ExAgent.Continuation do
             revision: record["revision"],
             approval_id: key,
             payload_hash: approval["payload_hash"],
-            operation_id: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false),
+            operation_id: operation_id(),
+            run_id: approval["run_id"],
+            call_id: approval["call_id"],
             tool_name: approval["tool_name"],
-            args: approval["args"]
+            args: approval["args"],
+            definition: approval["definition"],
+            decisions: decisions(record)
           }
         end
 
-      {:ok, requests}
+      deferrals =
+        for {effect_id, effect} <- open_deferrals(record) do
+          data = effect["outcome"]["data"]
+          payload = effect["intent"]["payload"]
+          {:ok, hash} = Deferral.hash(effect)
+
+          %DeferredCall{
+            id: id,
+            namespace: store.namespace,
+            record_id: record["record_id"],
+            revision: record["revision"],
+            operation_id: operation_id(),
+            deferral_id: effect_id,
+            run_id: payload["run_id"],
+            call_id: effect["intent"]["call_id"],
+            tool_name: payload["tool_name"],
+            args: payload["args"],
+            kind: String.to_existing_atom(data["kind"]),
+            meta: data["meta"],
+            deferred_hash: hash,
+            definition: record["execution"]["definition"]
+          }
+        end
+
+      {:ok, approvals ++ deferrals}
     end
   end
 
+  def pending(_, _), do: {:error, :invalid_scan}
+
+  # Argument-free summary of the open items, for the `:approval_requested` event.
+  @doc false
+  def inbox(record) do
+    approvals =
+      for {key, a} <- open_approvals(record),
+          do: %{
+            kind: :approval,
+            id: key,
+            run_id: a["run_id"],
+            call_id: a["call_id"],
+            tool_name: a["tool_name"]
+          }
+
+    deferrals =
+      for {key, effect} <- open_deferrals(record),
+          do: %{
+            kind: :deferred,
+            id: key,
+            run_id: effect["intent"]["payload"]["run_id"],
+            call_id: effect["intent"]["call_id"],
+            tool_name: effect["intent"]["payload"]["tool_name"]
+          }
+
+    approvals ++ deferrals
+  end
+
   @doc """
-  Read one agent continuation from the trusted scoped Store, independently of its
-  former runtime process. Returns data only, including the current record/revision.
-  A claimed record is reported as `:executing` when an admitted intent or
-  callback has an unconfirmed outcome. It can retain that status after the
-  worker exits and until recovery.
-  Agent runs expose retry bindings only in `:uncertain`. A model retry also
-  needs the saved request data. While a run is `:executing`, inspect the
-  effect intents in the record. Read fresh bindings after recovering the
-  expired claim. Authorization, expiry and capacity are checked separately.
-  For Composition and Flow records, `:retryable_effects` is empty because those
-  executions have no administrative effect retry.
-  This query never authorizes execution or resolves executable configuration.
+  Read one continuation from the trusted scoped Store, independently of its
+  former runtime process. Returns data only:
+
+    * `:status` (see `t:run_status/0`), `:kind` (`:agent`, `:composition` or
+      `:flow`), `:revision`, `:record_id`, `:run_id` and the `:pending` count;
+    * `:effects`, one typed entry per journaled effect, without arguments:
+      `%{effect_id, kind: :tool | :model, run_id, call_id, tool_name,
+      phase: :intent | :raw | :deferred | :final,
+      state: :running | :uncertain | :confirmed | :retired, status,
+      args_source: :model | :reviewer | nil}`;
+    * `:retryable_effects`, the bindings `retry_effect/4` accepts (only while
+      an agent run is `:uncertain`; empty for Composition and Flow);
+    * `:historical_uncertainty`, the summary `acknowledge_history/3` binds;
+    * `:record`, the stored data for diagnostics. Its fields are not a
+      compatibility contract.
+
+  A claimed record with an admitted intent or callback whose outcome is
+  unconfirmed reports `:executing`, even after the worker exits and until
+  recovery. This query never authorizes execution or resolves executable
+  configuration.
   """
   def get(store, id) do
     with {:ok, record} <- Store.load_record(store, :agent, id) do
+      e = record["execution"]
+
       {:ok,
        %{
          status: status(record),
-         record: record,
-         retryable_effects: ExAgent.Continuation.Retry.bindings(record),
-         historical_uncertainty: ExAgent.Continuation.Retry.summary(record["execution"])
+         kind: kind(record),
+         revision: record["revision"],
+         record_id: record["record_id"],
+         run_id: e["run_id"],
+         pending: pending_count(record),
+         effects: effects(record),
+         retryable_effects: Retry.bindings(record),
+         historical_uncertainty: Retry.summary(e),
+         record: record
        }}
     end
   end
 
   @doc """
-  Persist an `:approve`, `:deny`, `:cancel` or `:expire` decision without executing IO
-  on behalf of the agent. Deny terminates the pending execution, retaining effects.
-  Malformed option lists and unknown or duplicate keys return `{:error, :invalid_decision}`.
+  Persist a reviewer decision without executing IO on behalf of the agent.
 
-  With a request from `pending_approvals/2`, pass `:approve` or `:deny` and
-  just `:actor` and `:authorize`. Success includes the current `:status` and a
-  `:continuation` reference if this decision made the current revision ready
-  to resume (otherwise nil). Replaying an earlier decision after the record
-  advanced never produces a reference to the later revision.
+  With a request from `pending/2`, the decision is `:approve`,
+  `{:approve, args: map}` (an edit), `:deny`, `{:deny, message: text}` or
+  `:cancel`. Options are `:actor` and `:authorize` (required), `:tool` (the
+  `ExAgent.Tool` the model was offered, required to edit) and `:diagnostics`.
 
-  With a logical ID, required options are `:record_id`, `:revision`, `:operation_id`, `:actor` and
-  `:authorize`. Approve/deny also require `:approval_id` and `:payload_hash`.
-  The trusted `authorize.(actor, decision, target)` must return `{:ok, actor_id}`;
-  all other returns and exceptions deny. Only that bounded string actor ID is
-  persisted, never the actor context or callback. Target contains the current
-  data record and exact requested binding; applications enforce tenant/business
-  authorization here, not through model text.
+    * An edit must use a tool with the request's name and schema fingerprint
+      (`{:error, :tool_mismatch}`) and arguments that pass its validation, JSON
+      normalization and the run's `max_payload_bytes`
+      (`{:error, {:invalid_args, errors}}`). Arguments equal to the request's
+      are a plain approval. The resumed call executes the edited arguments;
+      the model's tool call in the history is not rewritten.
+    * A denial is per call and does not end the run: the resumed call returns
+      `:denied` with the message (1 to 4096 bytes of UTF-8; by default "The
+      reviewer denied this tool call.") and the model continues. Use
+      `:cancel` to stop the run.
+    * `:decisions` in the request lists what it accepts; anything else
+      returns `{:error, :unsupported_decision}`.
 
-  Reuse all binding options and operation ID to retry a lost ACK. A receipt proves
-  the earlier transition committed, not permission for new model/tool effects.
-  Opposite decisions and changed bindings cannot reuse an operation ID.
+  With a logical ID, the decision is `:cancel` or `:expire` and the options
+  are `:record_id`, `:revision`, `:operation_id`, `:actor`, `:authorize`
+  (required) and `:diagnostics`. Cancel closes a ready, claimed or pending run
+  (`:uncertain` when an intent, callback or external deferral is still
+  unconfirmed); expire closes a ready or pending run whose deadline passed.
+
+  Requests read by one `pending/2` call can be decided in any order: each binds
+  its record ID, approval ID and payload hash rather than the whole revision,
+  and the write compares the revision it reads. A request whose namespace,
+  approval, tool name or arguments no longer match returns
+  `{:error, :stale_request}`, another lifetime `{:error, :record_mismatch}` and
+  an item already decided `{:error, :decision_conflict}`.
+  Repeat the same request and decision to retry a lost reply: the Store replays
+  the original receipt (`replayed: true`). A receipt proves the transition
+  committed, not permission for new model or tool effects.
   """
-  def decide(
-        %Store.Scope{namespace: ns} = store,
-        %ApprovalRequest{namespace: ns} = request,
-        decision,
-        opts
-      )
-      when decision in [:approve, :deny] and is_list(opts) do
-    with true <- options?(opts, @actor_options),
-         binding =
-           Map.take(request, [:record_id, :revision, :operation_id, :approval_id, :payload_hash]),
-         {:ok, reply} <-
-           decide_record(store, request.id, decision, Map.to_list(binding) ++ opts, request) do
-      state = status(reply.record)
+  @spec decide(
+          Store.scoped(),
+          ApprovalRequest.t() | String.t(),
+          ExAgent.Permissions.decision() | :cancel | :expire,
+          keyword()
+        ) :: {:ok, admin_reply()} | {:error, term()}
+  def decide(store, target, decision, opts)
 
-      reference =
-        if state == :approved and reply.receipt["revision"] == reply.record["revision"],
-          do: Record.runtime_reference(reply.record, request.id)
+  def decide(%Store.Scope{} = store, %ApprovalRequest{} = request, decision, opts) do
+    {opts, tool} = decide_options!(request, decision, opts)
 
-      {:ok, %{status: state, continuation: reference, replayed: reply.replayed}}
-    else
-      false -> {:error, :invalid_decision}
-      error -> error
+    with :ok <- same_scope(store, request),
+         {:ok, normalized} <- normalize_decision(decision),
+         {:ok, record} <- Store.load_record(store, :agent, request.id) do
+      case expected(record, request.operation_id) do
+        {:replay, expected} ->
+          submit_decision(store, record, request, normalized, tool, opts, expected)
+
+        :fresh ->
+          fresh_decision(store, record, request, normalized, tool, opts)
+      end
     end
   end
 
-  def decide(_, %ApprovalRequest{}, _, _), do: {:error, :invalid_decision}
+  def decide(%Store.Scope{} = store, id, decision, opts) when is_binary(id) do
+    {opts, nil} = decide_options!(id, decision, opts)
 
-  def decide(store, id, decision, opts) when is_list(opts),
-    do: decide_record(store, id, decision, opts, nil)
-
-  def decide(_, _, _, _), do: {:error, :invalid_decision}
-
-  defp decide_record(store, id, decision, opts, request) do
-    with true <- options?(opts, @decision_options),
-         {:ok, operation, payload} <- decision_payload(decision, opts),
-         true <- Record.text?(opts[:record_id]) and Record.text?(opts[:operation_id]),
-         true <- Record.positive?(opts[:revision]) and Keyword.has_key?(opts, :actor),
+    with true <- decision in [:cancel, :expire],
+         true <- binding?(opts),
          {:ok, record} <- Store.load_record(store, :agent, id),
-         :ok <- verify_presentation(record, request),
          {:ok, actor_id} <-
-           authorize(opts, decision, %{
-             record: record,
-             record_id: opts[:record_id],
-             revision: opts[:revision],
-             operation_id: opts[:operation_id],
-             payload: payload
-           }) do
-      command = %{
-        "record_id" => opts[:record_id],
-        "operation_id" => opts[:operation_id],
-        "operation" => operation,
-        "actor_id" => actor_id,
-        "payload" => payload
-      }
-
-      Store.transition(store, :agent, id, opts[:revision], command)
+           authorize(opts, decision, target(record, id, opts[:revision], opts[:operation_id])) do
+      command(opts[:record_id], opts[:operation_id], Atom.to_string(decision), actor_id, %{})
+      |> then(&Store.transition(store, :agent, id, opts[:revision], &1))
+      |> reply(id, opts)
     else
       false -> {:error, :invalid_decision}
       {:error, _} = error -> error
     end
   end
 
-  # Once the frame advances, the Store binds an exact replay to its receipt.
-  defp verify_presentation(
-         %{"revision" => revision} = record,
-         %ApprovalRequest{revision: revision} = request
-       ) do
-    case get_in(record, ["execution", "progress", "approvals", request.approval_id]) do
-      %{"tool_name" => name, "args" => args}
-      when name === request.tool_name and args === request.args ->
-        :ok
+  def decide(_, _, _, _), do: {:error, :invalid_decision}
 
-      _ ->
-        {:error, :invalid_decision}
+  # Option checks run before any read, so a Server can raise them in its caller.
+  @doc false
+  def decide_options!(%ApprovalRequest{}, decision, opts) do
+    opts = Options.validate!(opts, "Continuation.decide", @request_options, @actor)
+    diagnostics!(opts, "Continuation.decide")
+    {opts, tool!(opts, "Continuation.decide", match?({:approve, _}, decision))}
+  end
+
+  def decide_options!(_id, _decision, opts) do
+    opts = Options.validate!(opts, "Continuation.decide", @id_options, @binding_required)
+    diagnostics!(opts, "Continuation.decide")
+    {opts, nil}
+  end
+
+  @doc false
+  def supply_options!(opts) do
+    opts =
+      Options.validate!(opts, "Continuation.supply_result", @request_options, [:tool | @actor])
+
+    diagnostics!(opts, "Continuation.supply_result")
+    {opts, tool!(opts, "Continuation.supply_result", true)}
+  end
+
+  defp fresh_decision(store, record, request, decision, tool, opts) do
+    approval = get_in(record, ["execution", "progress", "approvals", request.approval_id])
+
+    cond do
+      record["record_id"] != request.record_id ->
+        {:error, :record_mismatch}
+
+      decision == :cancel ->
+        submit_decision(store, record, request, decision, tool, opts, record["revision"])
+
+      Approval.decided?(approval) ->
+        {:error, :decision_conflict}
+
+      not is_map(approval) or approval["payload_hash"] !== request.payload_hash or
+        approval["tool_name"] !== request.tool_name or approval["args"] !== request.args or
+          approval["call_id"] !== request.call_id ->
+        {:error, :stale_request}
+
+      true ->
+        submit_decision(store, record, request, decision, tool, opts, record["revision"])
     end
   end
 
-  defp verify_presentation(_record, _request), do: :ok
+  # The command is rebuilt from the request and decision alone, so a retry
+  # produces the same digest whatever the record became in between. A fresh
+  # write expects the revision just read; a retry, the one its receipt followed.
+  defp submit_decision(store, record, request, decision, tool, opts, expected) do
+    replay? = replay?(record, request.operation_id)
+
+    with {:ok, operation, payload, fields} <-
+           decision_command(record, request, decision, tool, replay?),
+         {:ok, actor_id} <-
+           authorize(
+             opts,
+             operation,
+             target(record, request.id, request.revision, request.operation_id, fields)
+           ) do
+      name = if operation == :cancel, do: "cancel", else: "decide"
+
+      command(request.record_id, request.operation_id, name, actor_id, payload)
+      |> then(&Store.transition(store, :agent, request.id, expected, &1))
+      |> reply(request.id, opts)
+    end
+  end
+
+  defp decision_command(_record, request, :cancel, _tool, _replay?),
+    do:
+      {:ok, :cancel, %{},
+       %{run_id: request.run_id, call_id: request.call_id, tool_name: request.tool_name}}
+
+  defp decision_command(record, request, decision, tool, replay?) do
+    base = %{
+      "approval_id" => request.approval_id,
+      "payload_hash" => request.payload_hash
+    }
+
+    fields = %{
+      run_id: request.run_id,
+      call_id: request.call_id,
+      tool_name: request.tool_name,
+      definition: request.definition,
+      policy:
+        get_in(record, ["execution", "progress", "approvals", request.approval_id, "policy"]) ||
+          record["execution"]["policy"],
+      original_args: request.args
+    }
+
+    with :ok <- supported(request, decision) do
+      case decision do
+        {:approve, nil} ->
+          {:ok, :approve, Map.put(base, "decision", "approve"),
+           Map.put(fields, :args, request.args)}
+
+        {:edit, args} ->
+          with {:ok, args} <- edited_args(record, request, args, tool, replay?) do
+            if Record.digest(args) == Record.digest(request.args) do
+              {:ok, :approve, Map.put(base, "decision", "approve"),
+               Map.put(fields, :args, request.args)}
+            else
+              {:ok, :edit, Map.merge(base, %{"decision" => "approve", "args" => args}),
+               Map.put(fields, :args, args)}
+            end
+          end
+
+        {:deny, nil} ->
+          {:ok, :deny, Map.put(base, "decision", "deny"), fields}
+
+        {:deny, message} ->
+          {:ok, :deny, Map.merge(base, %{"decision" => "deny", "message" => message}),
+           Map.put(fields, :message, message)}
+      end
+    end
+  end
+
+  defp supported(request, {:edit, _}),
+    do: if(:edit in request.decisions, do: :ok, else: {:error, :unsupported_decision})
+
+  defp supported(_request, _decision), do: :ok
+
+  defp edited_args(record, request, args, tool, replay?) do
+    with true <- tool.name == request.tool_name,
+         {:ok, hash} <- Frame.fingerprint(tool),
+         true <- replay? or hash == approval_schema(record, request) do
+      with {:ok, _} <- Tool.validate_args(tool, args),
+           {:ok, args} <- ExAgent.Tool.JSON.normalize(args),
+           :ok <- payload_limit(record, request, args) do
+        {:ok, args}
+      else
+        {:error, errors} -> {:error, {:invalid_args, errors}}
+      end
+    else
+      _ -> {:error, :tool_mismatch}
+    end
+  end
+
+  defp approval_schema(record, request),
+    do: get_in(record, ["execution", "progress", "approvals", request.approval_id, "schema_hash"])
+
+  defp payload_limit(record, request, args) do
+    limit =
+      case get_in(record, ["execution", "progress", "runtime"]) do
+        %{"frame_version" => 3} = runtime ->
+          get_in(Frame.node(runtime, request.run_id) || %{}, ["limits", "max_payload_bytes"])
+
+        _ ->
+          nil
+      end
+
+    if is_integer(limit) and Retention.bytes(args) > limit,
+      do:
+        ExAgent.Tool.JSON.error(
+          "",
+          "maxBytes",
+          "Tool arguments exceed max_payload_bytes (#{limit} bytes)"
+        ),
+      else: :ok
+  end
+
+  defp normalize_decision(:approve), do: {:ok, {:approve, nil}}
+
+  defp normalize_decision({:approve, [args: args]}) when is_map(args) and not is_struct(args),
+    do: {:ok, {:edit, args}}
+
+  defp normalize_decision(:deny), do: {:ok, {:deny, nil}}
+
+  defp normalize_decision({:deny, [message: message]}) do
+    if Approval.message?(message), do: {:ok, {:deny, message}}, else: {:error, :invalid_decision}
+  end
+
+  defp normalize_decision(:cancel), do: {:ok, :cancel}
+  defp normalize_decision(_), do: {:error, :invalid_decision}
+
+  @doc """
+  Record the result of a deferred call listed by `pending/2`, without resuming
+  the run. `supplied` is `{:succeeded, value}` (checked with
+  `ExAgent.Tool.validate_result/2`) or `{:failed | :denied | :not_executed,
+  content}` with JSON-portable content the model sees; anything else returns
+  `{:error, {:invalid_result, reason}}`.
+
+  Options are `:actor`, `:authorize` and `:tool` (required: the tool that
+  deferred, with the same name and schema fingerprint, or
+  `{:error, :tool_mismatch}`) and `:diagnostics`. The authorizer receives the
+  operation `:supply_result` with the result in `target.result`.
+
+  The write is idempotent by the call's `:operation_id` and bound by record ID
+  and `:deferred_hash`: another result for a resolved deferral returns
+  `{:error, :decision_conflict}`. A retry replays only while the record has not
+  changed since; afterwards inspect it with `get/2`. The result is stored with the tool's
+  `tool_return_bytes` retention. On resume `after_tool_execute` runs once on it
+  and the call is finalized like a callable's. A webhook is one more actor;
+  verifying its signature belongs to the host.
+  """
+  @spec supply_result(Store.scoped(), DeferredCall.t(), supplied(), keyword()) ::
+          {:ok, admin_reply()} | {:error, term()}
+  def supply_result(%Store.Scope{} = store, %DeferredCall{} = call, supplied, opts) do
+    {opts, tool} = supply_options!(opts)
+
+    with :ok <- same_scope(store, call),
+         {:ok, status, content} <- supplied_result(supplied, tool),
+         {:ok, record} <- Store.load_record(store, :agent, call.id),
+         :ok <- deferral_presentation(record, call),
+         :ok <- supplied_tool(record, call, tool),
+         {:ok, payload, part} <- supplied_payload(record, call, status, content),
+         {:ok, actor_id} <-
+           authorize(
+             opts,
+             :supply_result,
+             target(record, call.id, call.revision, call.operation_id, %{
+               run_id: call.run_id,
+               call_id: call.call_id,
+               tool_name: call.tool_name,
+               definition: call.definition,
+               original_args: call.args,
+               args: call.args,
+               result: %{status: part.status, content: part.content}
+             })
+           ) do
+      command(call.record_id, call.operation_id, "supply_result", actor_id, payload)
+      |> then(&Store.transition(store, :agent, call.id, expected!(record, call), &1))
+      |> reply(call.id, opts)
+    end
+  end
+
+  def supply_result(_, _, _, _), do: {:error, {:invalid_result, :unsupported_result}}
+
+  defp supplied_result({status, value}, tool) when status in @supplied_statuses do
+    checked = if status == :succeeded, do: Tool.validate_result(tool, value), else: {:ok, value}
+
+    with {:ok, value} <- checked,
+         {:ok, content} <- ExAgent.Tool.JSON.normalize(value) do
+      {:ok, status, content}
+    else
+      {:error, reason} -> {:error, {:invalid_result, reason}}
+    end
+  end
+
+  defp supplied_result(_, _), do: {:error, {:invalid_result, :unsupported_result}}
+
+  defp deferral_presentation(record, call) do
+    effect = record["execution"]["effects"][call.deferral_id]
+
+    cond do
+      replay?(record, call.operation_id) ->
+        :ok
+
+      record["record_id"] != call.record_id ->
+        {:error, :record_mismatch}
+
+      not Enum.any?(open_deferrals(record), fn {id, _} -> id == call.deferral_id end) ->
+        if is_map(effect), do: {:error, :decision_conflict}, else: {:error, :stale_request}
+
+      Deferral.hash(effect) != {:ok, call.deferred_hash} or
+        effect["intent"]["call_id"] !== call.call_id or
+          effect["intent"]["payload"]["tool_name"] !== call.tool_name ->
+        {:error, :stale_request}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp supplied_tool(record, call, tool) do
+    schema =
+      get_in(record, [
+        "execution",
+        "effects",
+        call.deferral_id,
+        "intent",
+        "payload",
+        "schema_hash"
+      ])
+
+    if tool.name == call.tool_name and Frame.fingerprint(tool) == {:ok, schema},
+      do: :ok,
+      else: {:error, :tool_mismatch}
+  end
+
+  # Built from the stored record; a replay re-sends the original command only
+  # when this rebuild is byte-identical, otherwise the Store reports a conflict.
+  defp supplied_payload(record, call, status, content) do
+    progress = record["execution"]["progress"]
+    runtime = progress["runtime"]
+    node = Frame.node(runtime, call.run_id)
+
+    part = %ExAgent.Message.Part.ToolReturn{
+      tool_name: call.tool_name,
+      tool_call_id: call.call_id,
+      status: status,
+      content: content
+    }
+
+    {part, _, _} = Retention.tool_outcome({part, false, nil}, node["tool_return_bytes"])
+    {:ok, outcome} = Outcome.supplied(part, call.deferred_hash)
+    frame = Frame.put_node(runtime, call.run_id, Frame.put_outcome(node, part))
+
+    {:ok,
+     %{
+       "effect_id" => call.deferral_id,
+       "deferred_hash" => call.deferred_hash,
+       "outcome" => outcome,
+       "snapshot" => record["snapshot"],
+       "progress" => Map.put(progress, "runtime", frame)
+     }, part}
+  rescue
+    _ -> {:error, :stale_request}
+  end
 
   @doc """
   Retry only the exact data transition from a failed runtime checkpoint. Store
@@ -258,7 +687,12 @@ defmodule ExAgent.Continuation do
     _ -> {:error, :invalid_checkpoint_token}
   end
 
-  @doc "Revoke an expired claim; unresolved effect intents become uncertain, never automatic retries."
+  @doc """
+  Revoke an expired claim; unresolved effect intents become uncertain, never
+  automatic retries. Options are `:record_id`, `:revision`, `:operation_id`,
+  `:actor`, `:authorize` (required) and `:diagnostics`. Returns an
+  `t:admin_reply/0`; a recovered ready run reports `:ready`.
+  """
   def recover(store, id, opts),
     do: administrative(store, id, :recover, opts, fn _ -> {:ok, %{}} end)
 
@@ -267,21 +701,22 @@ defmodule ExAgent.Continuation do
   obtain the real external result (or prove non-execution); this API performs no
   external IO and does not roll back or retry the tool. Model recovery requires its
   explicit model-state/frame evidence and is not inferred from a tool outcome.
-  Options use the same lifetime/revision/operation/actor/authorize binding as decide.
+  Options are those of `recover/3`.
 
   Pass exactly `%{"status" => status, "data" => value}` with a JSON-portable
   value and a status of `"succeeded"`, `"tool_error"`, `"validation_error"`,
   `"denied"`, `"failed"` or `"not_executed"`. `"tool_error"` confirms a domain
-  failure the model sees, like a tool's `{:tool_error, message}`. Success returns
-  `{:ok, %{record: record, receipt: receipt, replayed: boolean}}`. The record
-  contains the current state and revision. Errors return `{:error, reason}`.
+  failure the model sees, like a tool's `{:tool_error, message}`. An effect a
+  cancellation left unconfirmed, including an external deferral, is reconciled
+  the same way. Returns an `t:admin_reply/0`. Composition and Flow records
+  return `{:error, :unsupported_operation}`.
   """
   def reconcile(store, id, effect_id, outcome, opts) do
     administrative(store, id, :reconcile, opts, fn record ->
       effect = record["execution"]["effects"][effect_id]
 
       with %{"intent" => %{"kind" => "tool", "call_id" => call_id, "payload" => intent}} <- effect,
-           false <- ExAgent.Continuation.Retry.retired?(record["execution"], effect_id),
+           false <- Retry.retired?(record["execution"], effect_id),
            true <- Record.outcome?(outcome) and outcome["status"] != "unknown",
            {:ok, value} <- ExAgent.Tool.JSON.normalize(outcome["data"]),
            status when not is_nil(status) <-
@@ -301,16 +736,9 @@ defmodule ExAgent.Continuation do
         run_id = Map.get(intent, "run_id", runtime["run_id"])
 
         frame =
-          ExAgent.Continuation.Frame.put_node(
-            runtime,
-            run_id,
-            ExAgent.Continuation.Frame.put_outcome(
-              ExAgent.Continuation.Frame.node(runtime, run_id),
-              part
-            )
-          )
+          Frame.put_node(runtime, run_id, Frame.put_outcome(Frame.node(runtime, run_id), part))
 
-        {:ok, stored_outcome} = ExAgent.Continuation.Outcome.new(part, "final")
+        {:ok, stored_outcome} = Outcome.new(part, "final")
 
         {:ok,
          %{
@@ -326,34 +754,76 @@ defmodule ExAgent.Continuation do
   end
 
   defp administrative(store, id, operation, opts, payload, validate \\ fn _, _ -> :ok end) do
-    with true <- options?(opts, Map.fetch!(@administrative_options, operation)),
-         true <- Record.text?(opts[:record_id]) and Record.text?(opts[:operation_id]),
-         true <- Record.positive?(opts[:revision]) and Keyword.has_key?(opts, :actor),
+    {allowed, required} = Map.fetch!(@administrative_options, operation)
+    label = "Continuation.#{operation}"
+    opts = Options.validate!(opts, label, allowed, required)
+    diagnostics!(opts, label)
+    administrative_validated(store, id, operation, opts, payload, validate)
+  end
+
+  defp administrative_validated(
+         store,
+         id,
+         operation,
+         opts,
+         payload,
+         validate \\ fn _, _ -> :ok end
+       ) do
+    with true <- binding?(opts),
          {:ok, record} <- Store.load_record(store, :agent, id),
+         :ok <- administrative_kind(record, operation),
          {:ok, payload} <- payload.(record),
          {:ok, actor_id} <-
-           authorize(opts, operation, %{
-             record: record,
-             record_id: opts[:record_id],
-             revision: opts[:revision],
-             operation_id: opts[:operation_id],
-             payload: payload
-           }),
+           authorize(
+             opts,
+             operation,
+             record
+             |> target(id, opts[:revision], opts[:operation_id], effect_fields(record, payload))
+             |> Map.put(:payload, payload)
+           ),
          :ok <- validate.(record, payload) do
-      Store.transition(store, :agent, id, opts[:revision], %{
-        "record_id" => opts[:record_id],
-        "operation_id" => opts[:operation_id],
-        "operation" => Atom.to_string(operation),
-        "actor_id" => actor_id,
-        "payload" => payload
-      })
+      command(opts[:record_id], opts[:operation_id], Atom.to_string(operation), actor_id, payload)
+      |> then(&Store.transition(store, :agent, id, opts[:revision], &1))
+      |> reply(id, opts)
     else
-      false -> {:error, :invalid_decision}
+      false -> {:error, invalid(operation)}
       {:error, _} = error -> error
     end
   rescue
-    _ -> {:error, :invalid_reconciliation}
+    _ -> {:error, invalid(operation)}
   end
+
+  # Structural roots have no administrative reconciliation or effect retry.
+  defp administrative_kind(%{"record_version" => 2}, operation)
+       when operation in [:reconcile, :reconcile_model, :retry_effect, :acknowledge_history],
+       do: {:error, :unsupported_operation}
+
+  defp administrative_kind(_, _), do: :ok
+
+  defp invalid(:reconcile), do: :invalid_reconciliation
+  defp invalid(:reconcile_model), do: :invalid_model_reconciliation
+  defp invalid(:retry_effect), do: :invalid_effect_retry
+  defp invalid(operation) when operation in [:recover, :acknowledge_history], do: :invalid_command
+
+  defp effect_fields(record, %{"effect_id" => effect_id} = payload) do
+    case record["execution"]["effects"][effect_id] do
+      %{"intent" => intent} ->
+        %{
+          run_id: intent["payload"]["run_id"] || record["execution"]["run_id"],
+          call_id: intent["call_id"],
+          tool_name: intent["payload"]["tool_name"],
+          result: if(intent["kind"] == "tool", do: payload["outcome"])
+        }
+
+      _ ->
+        %{}
+    end
+  end
+
+  defp effect_fields(record, %{"binding" => %{"effect_id" => effect_id}}),
+    do: effect_fields(record, %{"effect_id" => effect_id})
+
+  defp effect_fields(_, _), do: %{}
 
   @doc """
   Reconcile an uncertain Model request with host-confirmed effective (post-hook)
@@ -369,46 +839,46 @@ defmodule ExAgent.Continuation do
   `{:error, :invalid_model_reconciliation}`. Use the active attempt's effect ID
   when reconciling its response.
 
-  In addition to the administrative actor/revision/authorize options, pass the
-  trusted target `:agent` and its `:continuation` references/model codec. For a
-  child this is that child's host definition, not code selected from stored data.
-  Malformed option lists and unknown or duplicate keys return
-  `{:error, :invalid_model_reconciliation}`.
+  In addition to the options of `recover/3`, pass the trusted target `:agent`
+  and its `:continuation` references/model codec (both required). For a child
+  this is that child's host definition, not code selected from stored data.
   The authorizer receives a portable proposal after its data checks and before
   the codec, Model's no-IO resume preflight, and output profile checks. An
   authorized proposal can still fail validation. The Store receipt confirms
-  the write.
-  No Model request or after-model hook is executed by this operation.
+  the write. No Model request or after-model hook is executed by this operation.
   """
-  def reconcile_model(store, id, effect_id, evidence, opts) when is_list(opts) do
-    with true <- options?(opts, @administrative_options.reconcile_model),
-         config when is_map(config) <- opts[:continuation] do
-      config = config |> Map.put(:store, store) |> Map.put(:id, id)
-      opts = Keyword.put(opts, :continuation, config)
+  def reconcile_model(store, id, effect_id, evidence, opts) do
+    {allowed, required} = @administrative_options.reconcile_model
+    opts = Options.validate!(opts, "Continuation.reconcile_model", allowed, required)
+    diagnostics!(opts, "Continuation.reconcile_model")
 
-      administrative(
-        store,
-        id,
-        :reconcile_model,
-        opts,
-        &ModelRecovery.payload(&1, effect_id, evidence),
-        &ModelRecovery.validate(&1, &2, opts)
-      )
-    else
-      _ -> {:error, :invalid_model_reconciliation}
+    case opts[:continuation] do
+      config when is_map(config) ->
+        config = config |> Map.put(:store, store) |> Map.put(:id, id)
+        opts = Keyword.put(opts, :continuation, config)
+
+        administrative_validated(
+          store,
+          id,
+          :reconcile_model,
+          opts,
+          &ModelRecovery.payload(&1, effect_id, evidence),
+          &ModelRecovery.validate(&1, &2, opts)
+        )
+
+      _ ->
+        {:error, :invalid_model_reconciliation}
     end
   end
-
-  def reconcile_model(_, _, _, _, _), do: {:error, :invalid_model_reconciliation}
 
   @doc """
   Explicitly accept the risk of duplicating one uncertain effect and authorize a
   new linked attempt. Pass a binding returned in `get/2`'s `:retryable_effects` and
-  the usual operation/actor/authorize options, plus `accept_duplicate_risk: true`
-  and a nonsecret visible-ASCII `:idempotency_key` (at most512 bytes).
-  The binding supplies the record ID and revision even if both keys are present
-  in a shared option list. Malformed or ambiguous options return
-  `{:error, :invalid_effect_retry}`.
+  the options `:operation_id`, `:actor`, `:authorize` (required),
+  `accept_duplicate_risk: true` and a nonsecret visible-ASCII `:idempotency_key`
+  (at most 512 bytes). The binding supplies the record ID and revision even if
+  both keys are present in a shared option list. A malformed binding, key or
+  acceptance returns `{:error, :invalid_effect_retry}`.
 
   This only records the decision; resume still needs a new claim and intent ACK.
   The original intent/outcome stays literally uncertain in historical evidence.
@@ -416,16 +886,20 @@ defmodule ExAgent.Continuation do
   that the external service deduplicates it, especially if the first call had no
   key. Context-free tools and unsupported Model transports reject retry before IO.
   """
-  def retry_effect(store, id, binding, opts) when is_map(binding) and is_list(opts) do
-    with true <- options?(opts, @administrative_options.retry_effect),
+  def retry_effect(store, id, binding, opts) do
+    {allowed, required} = @administrative_options.retry_effect
+    opts = Options.validate!(opts, "Continuation.retry_effect", allowed, required)
+    diagnostics!(opts, "Continuation.retry_effect")
+
+    with true <- is_map(binding),
          {:ok, data} <- ExAgent.Tool.JSON.normalize(binding) do
       opts =
         opts
         |> Keyword.put(:record_id, data["record_id"])
         |> Keyword.put(:revision, data["revision"])
 
-      administrative(store, id, :retry_effect, opts, fn record ->
-        ExAgent.Continuation.Retry.command_payload(
+      administrative_validated(store, id, :retry_effect, opts, fn record ->
+        Retry.command_payload(
           record,
           data,
           opts[:idempotency_key],
@@ -434,19 +908,17 @@ defmodule ExAgent.Continuation do
         )
       end)
     else
-      false -> {:error, :invalid_effect_retry}
-      {:error, _} = error -> error
+      _ -> {:error, :invalid_effect_retry}
     end
   end
 
-  def retry_effect(_, _, _, _), do: {:error, :invalid_effect_retry}
-
   @doc """
   Explicitly allow later deletion/replacement of an exact terminal run's retained
-  historical uncertainty. Requires administrative bindings/authorization, the
-  `:evidence_hash` from `get/2` and `allow_evidence_deletion: true`. This is not an
-  assertion that the old external effect was reconciled and does not delete data.
-  Without it, start/prune cannot silently discard evidence retired by a retry.
+  historical uncertainty. Requires the options of `recover/3`, the
+  `:evidence_hash` from `get/2` and `allow_evidence_deletion: true`. This is not
+  an assertion that the old external effect was reconciled and does not delete
+  data. Without it, start/prune cannot silently discard evidence retired by a
+  retry.
   """
   def acknowledge_history(store, id, opts) do
     administrative(store, id, :acknowledge_history, opts, fn _ ->
@@ -458,31 +930,108 @@ defmodule ExAgent.Continuation do
     end)
   end
 
-  defp options?(opts, allowed),
-    do: Keyword.keyword?(opts) and match?({:ok, _}, Keyword.validate(opts, allowed))
+  defp command(record_id, operation_id, operation, actor_id, payload),
+    do: %{
+      "record_id" => record_id,
+      "operation_id" => operation_id,
+      "operation" => operation,
+      "actor_id" => actor_id,
+      "payload" => payload
+    }
 
-  defp decision_payload(decision, opts) when decision in [:approve, :deny] do
-    if Record.text?(opts[:approval_id]) and Record.text?(opts[:payload_hash]) do
-      {:ok, "decide",
-       %{
-         "approval_id" => opts[:approval_id],
-         "payload_hash" => opts[:payload_hash],
-         "decision" => Atom.to_string(decision)
-       }}
-    else
-      {:error, :invalid_decision}
+  defp reply({:ok, %{record: record, receipt: receipt, replayed: replayed}}, id, opts)
+       when is_map(record) do
+    state = status(record)
+
+    reference =
+      if receipt["revision"] == record["revision"] and state in [:ready, :approved],
+        do: Record.runtime_reference(record, id)
+
+    reply = %{
+      status: state,
+      revision: receipt["revision"],
+      replayed: replayed,
+      continuation: reference,
+      pending: pending_count(record)
+    }
+
+    {:ok,
+     if(opts[:diagnostics] == true,
+       do: Map.merge(reply, %{record: record, receipt: receipt}),
+       else: reply
+     )}
+  end
+
+  defp reply({:error, _} = error, _, _), do: error
+
+  defp binding?(opts),
+    do:
+      Record.text?(opts[:record_id]) and Record.text?(opts[:operation_id]) and
+        Record.positive?(opts[:revision])
+
+  defp same_scope(%Store.Scope{namespace: ns}, %{namespace: ns}), do: :ok
+  defp same_scope(_, _), do: {:error, :stale_request}
+
+  defp replay?(record, operation_id), do: Map.has_key?(record["receipts"], operation_id)
+
+  # Each inbox item binds its own approval or deferral, so items read from one
+  # revision can be decided in any order; the Store still compares revisions.
+  defp expected(record, operation_id) do
+    case record["receipts"][operation_id] do
+      %{"revision" => revision} -> {:replay, revision - 1}
+      nil -> :fresh
     end
   end
 
-  defp decision_payload(decision, _) when decision in [:cancel, :expire],
-    do: {:ok, Atom.to_string(decision), %{}}
+  defp expected!(record, call) do
+    case expected(record, call.operation_id) do
+      {:replay, revision} -> revision
+      :fresh -> record["revision"]
+    end
+  end
 
-  defp decision_payload(_, _), do: {:error, :invalid_decision}
+  defp diagnostics!(opts, label),
+    do: Options.check!(opts[:diagnostics] in [nil, true, false], label, :diagnostics, "a boolean")
 
-  defp authorize(opts, decision, target) do
+  defp tool!(opts, label, required?) do
+    tool = opts[:tool]
+
+    cond do
+      match?(%Tool{}, tool) -> tool
+      is_nil(tool) and not required? -> nil
+      is_nil(tool) -> raise ArgumentError, "missing required #{label} options: [:tool]"
+      true -> Options.invalid!(label, :tool, "an ExAgent.Tool")
+    end
+  end
+
+  defp target(record, id, revision, operation_id, fields \\ %{}) do
+    e = record["execution"]
+
+    Map.merge(
+      %{
+        id: id,
+        record_id: record["record_id"],
+        revision: revision,
+        operation_id: operation_id,
+        run_id: e["run_id"],
+        call_id: nil,
+        tool_name: nil,
+        definition: e["definition"],
+        policy: e["policy"],
+        original_args: nil,
+        args: nil,
+        message: nil,
+        result: nil,
+        record: record
+      },
+      fields
+    )
+  end
+
+  defp authorize(opts, operation, target) do
     case opts[:authorize] do
       fun when is_function(fun, 3) ->
-        case fun.(opts[:actor], decision, target) do
+        case fun.(opts[:actor], operation, target) do
           {:ok, actor_id} ->
             if Record.text?(actor_id), do: {:ok, actor_id}, else: {:error, :unauthorized}
 
@@ -499,19 +1048,110 @@ defmodule ExAgent.Continuation do
     _, _ -> {:error, :unauthorized}
   end
 
+  defp operation_id, do: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+
+  defp kind(%{"record_version" => 2} = record) do
+    case record["execution"]["progress"]["runtime"]["frame_version"] do
+      11 -> :flow
+      _ -> :composition
+    end
+  end
+
+  defp kind(_), do: :agent
+
+  defp decisions(%{"record_version" => 2}), do: [:approve, :deny]
+  defp decisions(_), do: [:approve, :edit, :deny]
+
+  defp open_approvals(%{"execution" => %{"state" => "pending"} = e}),
+    do:
+      e["progress"]
+      |> Map.get("approvals", %{})
+      |> Enum.sort()
+      |> Enum.reject(&Approval.decided?(elem(&1, 1)))
+
+  defp open_approvals(_), do: []
+
+  defp open_deferrals(%{"record_version" => 1, "execution" => %{"state" => "pending"} = e}),
+    do: Deferral.open(e)
+
+  defp open_deferrals(%{"record_version" => 1, "execution" => %{"state" => "uncertain"} = e}),
+    do: Deferral.unconfirmed(e)
+
+  defp open_deferrals(_), do: []
+
+  defp pending_count(record), do: length(open_approvals(record)) + length(open_deferrals(record))
+
   defp status(%{"execution" => %{"state" => "claimed"} = execution}) do
     if Record.unresolved?(execution), do: :executing, else: :claimed
   end
 
-  defp status(%{"execution" => %{"state" => "ready", "progress" => progress}}),
-    do: if(Map.has_key?(progress, "approvals"), do: :approved, else: :ready)
+  defp status(%{"execution" => %{"state" => "ready"}} = record) do
+    if Enum.any?(record["receipts"], fn {_, receipt} ->
+         receipt["revision"] == record["revision"] and
+           receipt["operation"] in ~w(decide supply_result)
+       end),
+       do: :approved,
+       else: :ready
+  end
 
   defp status(%{"execution" => %{"state" => state}}),
-    do:
-      Enum.find(
-        @stored_statuses,
-        &(Atom.to_string(&1) == state)
-      )
+    do: Enum.find(@stored_statuses, &(Atom.to_string(&1) == state))
+
+  @outcome_statuses ~w(succeeded tool_error validation_error denied failed not_executed unknown deferred)a
+
+  defp effects(record) do
+    e = record["execution"]
+
+    for {id, effect} <- Enum.sort(e["effects"]) do
+      intent = effect["intent"]
+      payload = intent["payload"]
+      outcome = effect["outcome"]
+
+      %{
+        effect_id: id,
+        kind: if(intent["kind"] == "model", do: :model, else: :tool),
+        run_id: payload["run_id"] || e["run_id"],
+        call_id: intent["call_id"],
+        tool_name: if(intent["kind"] == "tool", do: payload["tool_name"]),
+        phase: effect_phase(effect),
+        state: effect_state(e, id, effect),
+        status:
+          if(outcome,
+            do: Enum.find(@outcome_statuses, &(Atom.to_string(&1) == outcome["status"]))
+          ),
+        args_source: args_source(e, intent)
+      }
+    end
+  end
+
+  defp effect_phase(%{"state" => "running"}), do: :intent
+
+  defp effect_phase(%{"outcome" => %{"data" => %{"phase" => phase}}})
+       when phase in ~w(raw deferred final),
+       do: String.to_existing_atom(phase)
+
+  defp effect_phase(_), do: :final
+
+  defp effect_state(e, id, effect) do
+    cond do
+      Retry.retired?(e, id) -> :retired
+      effect["state"] == "running" and e["state"] == "claimed" -> :running
+      Retry.active_uncertain?(e, id, effect) -> :uncertain
+      true -> :confirmed
+    end
+  end
+
+  defp args_source(e, %{"kind" => "tool", "call_id" => call_id, "payload" => payload}) do
+    if payload["phase"] == "dispatch" and is_binary(payload["model_request_id"]) do
+      {:ok, hash} =
+        Record.digest([payload["run_id"], payload["model_request_id"], "approval", call_id])
+
+      approval = get_in(e, ["progress", "approvals", "approval-" <> hash])
+      if is_map(approval) and Approval.edited?(approval), do: :reviewer, else: :model
+    end
+  end
+
+  defp args_source(_, _), do: nil
 
   @doc """
   Delete eligible terminal records from one bounded page in the trusted namespace.
@@ -526,9 +1166,7 @@ defmodule ExAgent.Continuation do
   retire the queue reference durably and drain deliveries already admitted.
   """
   def prune_page(store, before, actor_id, query \\ %{}) do
-    with true <-
-           ExAgent.Continuation.Record.timestamp?(before) and
-             ExAgent.Continuation.Record.text?(actor_id),
+    with true <- Record.timestamp?(before) and Record.text?(actor_id),
          {:ok, page} <- Store.scan_records(store, query) do
       results =
         Enum.map(page.records, fn record ->

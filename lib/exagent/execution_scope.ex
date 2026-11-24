@@ -283,21 +283,26 @@ defmodule ExAgent.ExecutionScope do
       if Enum.any?(decisions, fn {action, _} -> action not in [:allow, :ask] end) do
         :deny
       else
-        with :ok <- resolve_approvals(decisions, tool_call),
-             :ok <- check_reserved_tools(scope, request_id),
-             do: :allow
+        with {:ok, args} <- resolve_approvals(decisions, tool_call),
+             :ok <- check_reserved_tools(scope, request_id) do
+          if args === tool_call.args, do: :allow, else: {:allow, args}
+        end
       end
     else
       _ -> :deny
     end
   end
 
+  # Policies resolve in order: an edit is what the next reviewer sees, and the
+  # first denial wins with its message.
   defp resolve_approvals(decisions, %{tool_name: name} = tool_call) do
-    if Enum.all?(decisions, fn {action, approve} ->
-         Permissions.resolve(action, tool_call, approve) == :allow
-       end),
-       do: :ok,
-       else: :deny
+    Enum.reduce_while(decisions, {:ok, tool_call.args}, fn {action, approve}, {:ok, args} ->
+      case Permissions.resolve(action, %{tool_call | args: args}, approve) do
+        :allow -> {:cont, {:ok, args}}
+        {:allow, edited} -> {:cont, {:ok, edited}}
+        denial -> {:halt, denial}
+      end
+    end)
   rescue
     reason -> {:error, {:tool_approval_failed, name, reason}}
   catch

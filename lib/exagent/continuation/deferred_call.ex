@@ -1,0 +1,50 @@
+defmodule ExAgent.Continuation.DeferredCall do
+  @moduledoc """
+  An open deferred tool call read from a trusted scoped Store by
+  `ExAgent.Continuation.pending/2`.
+
+  A tool returned `{:defer, meta}` or `{:defer, meta, kind: kind}`: its work
+  continues outside the run (`:external`) or it waits for a datum (`:input`).
+  Pass this value to `ExAgent.Continuation.supply_result/4` with the result.
+
+  `:deferral_id` is the effect ID of the call, `:meta` the JSON object the tool
+  returned for the host (never sent to the model) and `:deferred_hash` binds
+  the supplied result to this deferral. `:args` are the arguments the call was
+  dispatched with. Ordinary inspection omits `:args` and `:meta`.
+  """
+  @derive {Inspect, except: [:args, :meta]}
+  @enforce_keys [
+    :id,
+    :namespace,
+    :record_id,
+    :revision,
+    :operation_id,
+    :deferral_id,
+    :run_id,
+    :call_id,
+    :tool_name,
+    :args,
+    :kind,
+    :meta,
+    :deferred_hash,
+    :definition
+  ]
+  defstruct @enforce_keys
+
+  @type t :: %__MODULE__{
+          id: String.t(),
+          namespace: String.t(),
+          record_id: String.t(),
+          revision: pos_integer(),
+          operation_id: String.t(),
+          deferral_id: String.t(),
+          run_id: String.t(),
+          call_id: String.t(),
+          tool_name: String.t(),
+          args: map(),
+          kind: :external | :input,
+          meta: map(),
+          deferred_hash: String.t(),
+          definition: %{String.t() => String.t()}
+        }
+end

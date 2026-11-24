@@ -101,14 +101,15 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
 
     opts = admin(record, "binding-reconcile") ++ [agent: agent, continuation: config]
 
-    assert {:error, :invalid_model_reconciliation} =
-             Continuation.reconcile_model(
-               store,
-               "conversation",
-               effect_id,
-               evidence,
-               opts ++ [continuation: :invalid_override]
-             )
+    assert_raise ArgumentError, ~r/duplicate Continuation.reconcile_model options/, fn ->
+      Continuation.reconcile_model(
+        store,
+        "conversation",
+        effect_id,
+        evidence,
+        opts ++ [continuation: :invalid_override]
+      )
+    end
 
     refute_received :binding_codec_load
     assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
@@ -578,7 +579,8 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
       revision: record["revision"],
       operation_id: op,
       actor: :host,
-      authorize: fn :host, _, _ -> {:ok, "operator"} end
+      authorize: fn :host, _, _ -> {:ok, "operator"} end,
+      diagnostics: true
     ]
 
   defp config(store),

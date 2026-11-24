@@ -332,7 +332,7 @@ report =
 
 For each paused entry in `report.results`, read `row.continuation_id`.
 Use opaque IDs if these reports will be shared. Keep each ID exclusive to its
-attempt. To act on it, query `ExAgent.Continuation.pending_approvals/2`
+attempt. To act on it, query `ExAgent.Continuation.pending/2`
 in the trusted Store and use the returned request with the host's normal
 authorization policy. Resuming the run later leaves the report's score for
 the original pause intact. [Handle a persisted approval](durability-and-approvals.md#use-persisted-approval)

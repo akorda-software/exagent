@@ -128,22 +128,90 @@ For a local browser walkthrough with LiveView, Oban and PostgreSQL, run
 includes prerequisites and expected results.
 
 Since 3.0.0, authorize access to the execution, then call
-`ExAgent.Continuation.pending_approvals(store, id)`. Each request carries the
-tool name and arguments to review. Keep it in trusted server state. On a click,
-pass the **same** request to
-`ExAgent.Continuation.decide(store, request, :approve, actor: actor, authorize: authorize)`.
-When this decision makes the current revision ready, the success map contains
-`:continuation`, directly usable with the trusted template and resume options. A partial decision leaves
-the status pending. Reload outstanding requests after each decision.
+`ExAgent.Continuation.pending(store, id)`, the run's review inbox. It returns
+`%ExAgent.Continuation.ApprovalRequest{}` items for undecided tool calls and
+`%ExAgent.Continuation.DeferredCall{}` items for deferred ones (see
+[Defer a tool call](#defer-a-tool-call)), all read from one revision. Each
+request carries the tool name and arguments to review. Keep it in trusted
+server state. On a click, pass the **same** request to
+`ExAgent.Continuation.decide(store, request, decision, actor: actor, authorize: authorize)`.
+The items of one read can be decided in any order; the run becomes ready when
+every item is resolved.
+
+Every administrative call returns the same reply,
+`%{status, revision, replayed, continuation, pending}`. When the write made the
+current revision ready, `:continuation` is the reference to resume with the
+trusted template and resume options; `:pending` counts the items still open.
+Pass `diagnostics: true` to also receive the stored `:record` and `:receipt`,
+whose fields are not a compatibility contract. Read evidence from `get/2`
+instead: its `:effects` list one typed entry per journaled effect, without
+arguments.
 
 Build decision and recovery options with `Keyword.merge(defaults, overrides)`.
-Administrative calls reject malformed lists and unknown or duplicate keys
-before loading the record or calling the authorizer.
+Administrative calls raise `ArgumentError` for malformed lists and unknown,
+duplicate or missing keys before loading the record or calling the authorizer.
 
-`Server.decide/3` returns `{:error, :result_unconfirmed}` if the call exits before
-the reply, and the decision may already be stored. For a lost acknowledgement,
-repeat the exact decision with the original binding, actor and operation ID.
-If those are unavailable, read `get/2` or `pending_approvals/2` before deciding again.
+`Server.pending/1` and `Server.decide/4` read and decide the inbox of a
+Server's own continuation. `Server.decide/4` returns
+`{:error, :result_unconfirmed}` if the call exits before the reply, and the
+decision may already be stored. For a lost acknowledgement, repeat the same
+request and decision: the Store replays the original receipt
+(`replayed: true`). If the request is unavailable, read `get/2` or `pending/2`
+before deciding again.
+
+### Review decisions
+
+A request's `:decisions` lists what it accepts:
+
+| Decision | Effect |
+| --- | --- |
+| `:approve` | The call runs with the model's arguments. |
+| `{:approve, args: map}` | An edit: the call runs once with the reviewer's arguments. Pass the `ExAgent.Tool` the model was offered as `tool:`. |
+| `:deny`, `{:deny, message: text}` | The call returns `:denied` with the message (1 to 4096 bytes; by default "The reviewer denied this tool call.") and the model continues. |
+| `:cancel` | Stops the run, like `decide(store, id, :cancel, opts)`. |
+
+Agent runs accept `[:approve, :edit, :deny]`; Composition and Flow calls accept
+`[:approve, :deny]`. Another decision returns `{:error, :unsupported_decision}`.
+An edit must use a tool with the request's name and schema fingerprint
+(`{:error, :tool_mismatch}`) and arguments that pass its validation and the
+run's `max_payload_bytes` (`{:error, {:invalid_args, errors}}`); nothing is
+written in either case. The model's tool call in the history is not
+rewritten: the model sees the result of the edited call. The authorizer
+receives `:edit` instead of `:approve`, with `:original_args` and `:args` in
+its target, so a policy can approve without allowing edits.
+
+A denial is per call. To stop the whole run, use `:cancel`. A request that no
+longer matches the record returns `{:error, :stale_request}`, and one already
+decided `{:error, :decision_conflict}`.
+
+### Defer a tool call
+
+A tool whose work continues outside the run (a render job, a form a person
+fills in) returns `{:defer, meta}` or `{:defer, meta, kind: :input}`. A durable
+agent run pauses; `pending/2` lists the call as a `%DeferredCall{}` with the
+tool name, arguments and `meta` (for the host, never the model). When the
+result arrives, record it without running the callable again:
+
+```elixir
+ExAgent.Continuation.supply_result(store, call, {:succeeded, %{"url" => url}},
+  actor: actor,
+  authorize: authorize,
+  tool: tool
+)
+```
+
+The status is `:succeeded`, `:failed`, `:denied` or `:not_executed`; a
+`:succeeded` value is validated like a tool result. Then resume with the
+reply's `:continuation`. A different result for the same call returns
+`{:error, :decision_conflict}`; repeating the same item replays.
+`Server.supply_result/4` does the same for a Server's continuation.
+
+The default `kind: :external` means the outside work may have effects:
+cancelling the run leaves it `:uncertain`, and a supplied result still
+confirms it. `kind: :input` only waits for data, so cancelling ends cleanly.
+Without a durable `:continuation`, or in a delegated child, the call is
+`:unknown` and the run fails with `{:deferral_unsupported, name}`. Composition
+and Flow nodes do not support deferrals.
 
 Call `ExAgent.resume/3` or `ExAgent.resume_stream/3` only when the reply
 contains a continuation reference. With valid configuration, a missing
@@ -182,13 +250,13 @@ The demonstrated sequence is:
 
 1. Run a trusted template with a scoped Store and stable execution ID.
 2. Pause before a tool that requires approval; its effect has not executed.
-3. Read the pending tool requests using `ExAgent.Continuation.pending_approvals/2`.
+3. Read the pending tool requests using `ExAgent.Continuation.pending/2`.
 4. Authenticate the actor and persist the exact decision with `decide/4`.
 5. If the reply has a continuation, enqueue a wake-up. With a shared PostgreSQL Repo,
    commit both writes together as shown in [Queue delivery](recipes/framework-integrations.md#queue-delivery).
 6. Inspect the same record, then resume its approved cursor with the trusted template.
 
-An approval binds the record lifetime, revision, approval ID and payload hash.
+An approval binds the record lifetime, approval ID and payload hash.
 The host's `authorize` callback establishes authority; the prompt cannot approve
 itself. A decision changes data and does not execute the tool. While the record
 exists, a duplicate job reads its current state. Once a terminal record is
@@ -210,7 +278,7 @@ discover agent executions waiting for human decisions. Use `:uncertain` to
 find executions awaiting reconciliation. The result is
 `{:ok, %{runs: summaries, cursor: next}}`. Each summary carries the logical
 ID, current status, revision, update time in UTC milliseconds, and the
-number of outstanding approvals. Follow a non-nil cursor by passing
+number of open approvals and deferred calls (`:pending`). Follow a non-nil cursor by passing
 `after: next` with the same filter, including when the returned list is empty.
 Keep cursors in trusted host state because the underlying Store can use a
 physical storage key as its cursor. Pass the complete value back, including
@@ -223,7 +291,7 @@ namespaces still count toward the page limit. Matching rows go through the
 usual identity and record validation.
 
 Multiple operators can discover the same work. After selecting an ID, load
-fresh requests with `pending_approvals/2` or inspect `get/2` for the current
+fresh requests with `pending/2` or inspect `get/2` for the current
 recovery evidence. Use `:executing` to find claimed records with an unresolved
 intent or an admitted host callback whose outcome is unconfirmed. This includes
 Flow selection and merge and durable tool preparation and wrapping. The status
@@ -231,8 +299,8 @@ can outlive a worker, and the callback may still have been waiting for its
 admission acknowledgement. An expired lease can appear as `:claimed` or
 `:executing` until the host explicitly recovers it.
 
-While a run is `:executing`, inspect its intents in the record's
-`execution.effects`. After recovering the claim, read `get/2` again.
+While a run is `:executing`, inspect its intents in the `:effects` of
+`get/2`. After recovering the claim, read `get/2` again.
 An `:uncertain` agent run can now offer retry bindings for the new revision.
 A model intent needs its saved request data to appear in `:retryable_effects`.
 The retry decision still checks authorization, expiry and capacity.
@@ -241,13 +309,13 @@ The retry decision still checks authorization, expiry and capacity.
 
 After owner loss, recover an expired claim with `ExAgent.Continuation.recover/3`.
 When `ExAgent.Continuation.get/2` reports `:uncertain`, inspect the unresolved
-effect's intent or callback phase in the record. For a `"tool"` intent, match its
+effect in `:effects` (`state: :uncertain`). For a tool intent, match its
 effect ID to an authoritative external receipt. Have an authorized
 caller submit that effect ID and the verified outcome, such as
 `%{"status" => "succeeded", "data" => receipt_value}`, to
 `ExAgent.Continuation.reconcile/5`. Leave the effect uncertain while evidence
-is missing. When the returned record's execution state is `"ready"`, the host
-chooses whether to resume using its record ID and revision. The model receives
+is missing. When the reply's status is `:ready`, the host chooses whether to
+resume with its `:continuation`. The model receives
 the reconciled tool result and can still finish successfully after a tool
 failure. To stop after a confirmed failure, call
 `ExAgent.Continuation.decide(store, id, :cancel, opts)` with the ready revision,
@@ -258,11 +326,12 @@ tool returns when the batch fits the history limit. Consult the stored receipts
 with `ExAgent.Continuation.get/2` if the limit leaves the batch out of the partial.
 
 For `Composition` and `Flow` executions, `recover/3` revokes an expired claim
-and `get/2` exposes the stored evidence. When recovery leaves the record
-`:uncertain`, resuming the execution and calling `reconcile/5`,
-`reconcile_model/5` or `retry_effect/4` are unavailable for that record.
-Keep the record and use external receipts to resolve the effect in the host
-application before admitting new work that could repeat it.
+and `get/2` exposes the stored evidence. Their approvals take `:approve` or
+`:deny` per call, and the run takes `:cancel` and `:expire`; cancelled and
+expired roots can be pruned. `reconcile/5`, `reconcile_model/5` and
+`retry_effect/4` return `{:error, :unsupported_operation}`. When recovery leaves
+the record `:uncertain`, keep it and use external receipts to resolve the
+effect in the host application before admitting new work that could repeat it.
 
 For a `"model"` intent in an agent run, use `ExAgent.Continuation.reconcile_model/5` with the
 effect ID, the revision just read, and the trusted agent and continuation
@@ -303,6 +372,12 @@ If the reconciliation acknowledgement is lost, read `ExAgent.Continuation.get/2`
 and check the effect and its operation receipt. An immediate repeat with the
 same inputs can replay the receipt. Once the run has advanced, the repeat can
 return `:operation_conflict` even though the record contains the earlier receipt.
+
+A record holds up to 1024 receipts per run. When an agent run starts, the
+record keeps only the last receipt of each of the 64 most recent earlier runs
+and rejects their run and continuation IDs. A lost reply of a write from an
+earlier run therefore returns `:conflict` instead of a replay: read `get/2` to
+see what committed.
 
 Changing an agent's instructions, tools, policy, mapping or codec
 requires an appropriate version/binding change. Reusing an ID under changed code

@@ -63,6 +63,7 @@ defmodule ExAgent.Tool do
   | `{:unknown, reason}`, an unconfirmed `{:error, reason}`, an exception, throw, exit or timeout | `:unknown` | the fixed notice "The tool did not return a confirmed result." | fails; the host reconciles the effect |
   | any other tuple, a bare `:error`, a returned `%ExAgent.ModelRetry{}` (alone or in `{:error, _}`), a non-UTF-8 or non-binary message | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, :unsupported_return}` |
   | a value that is not JSON-portable | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, errors}` |
+  | `{:defer, meta}`, `{:defer, meta, kind: :external \\| :input}` | `:deferred` | nothing until a result is supplied | pauses with a durable `:continuation`; otherwise `:unknown` and fails with `{:deferral_unsupported, name}` |
 
   Use `{:retry, message}` when the model's input can be corrected and repeating
   the call is safe, before any effect. Use `{:tool_error, message}` for a known,
@@ -72,6 +73,16 @@ defmodule ExAgent.Tool do
   and `{:unknown, reason}` when the effect may have happened. A fatal reason
   never enters the history or the provider request: read it from
   `ExAgent.RunError`.
+
+  Return `{:defer, meta}` when the callable handed its work to the outside
+  (a render job, a human form) and the result arrives later. `meta` is a JSON
+  object of at most 64 KiB that the host sees in
+  `ExAgent.Continuation.pending/2`, never the model. `kind: :external` (the
+  default) means the outside work may have effects; `kind: :input` only waits
+  for data, so cancelling it ends cleanly. The callable is never invoked again:
+  the host records what happened with `ExAgent.Continuation.supply_result/4`
+  and resumes. Deferrals need an agent run (not a delegated child) with a
+  durable `:continuation`; Composition and Flow nodes do not support them yet.
   """
   @type result ::
           value()
@@ -82,6 +93,8 @@ defmodule ExAgent.Tool do
           | {:retry, String.t()}
           | {:error, term()}
           | {:unknown, term()}
+          | {:defer, map()}
+          | {:defer, map(), [kind: :external | :input]}
 
   @type callback :: (ExAgent.RunContext.t(), map() -> result()) | (map() -> result())
 

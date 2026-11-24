@@ -114,19 +114,19 @@ defmodule ExAgent.ContinuationApprovalTest do
                status: :pending,
                revision: pending["revision"],
                updated_at: pending["updated_at"],
-               pending_approvals: 1
+               pending: 1
              }
            ]
 
     assert {:ok, %{runs: runs}} = Continuation.list_runs(store)
     assert Enum.sort(Enum.map(runs, & &1.id)) == ["conversation", "unstarted"]
-    assert {:ok, [request]} = Continuation.pending_approvals(store, "conversation")
-    opts = Keyword.take(options(pending), [:actor, :authorize])
-    assert {:ok, _} = Continuation.decide(store, request, :deny, opts)
+    assert {:ok, [request]} = Continuation.pending(store, "conversation")
+    assert {:ok, _} = Continuation.decide(store, request, :deny, host())
     assert {:ok, %{runs: []}} = Continuation.list_runs(store, %{status: :pending})
 
-    assert {:ok, %{runs: [%{id: "conversation", status: :denied, pending_approvals: 0}]}} =
-             Continuation.list_runs(store, %{status: :denied})
+    # A denial resolves the call; the run itself continues.
+    assert {:ok, %{runs: [%{id: "conversation", status: :approved, pending: 0}]}} =
+             Continuation.list_runs(store, %{status: :approved})
 
     for invalid <- [%{status: "pending"}, %{limit: 101}, %{order: :desc}, []] do
       assert {:error, :invalid_scan} = Continuation.list_runs(store, invalid)
@@ -138,23 +138,27 @@ defmodule ExAgent.ContinuationApprovalTest do
   } do
     r = store_pending(store)
     id = "conversation"
-    opts = Keyword.take(options(r), [:actor, :authorize])
-    assert {:ok, [request]} = Continuation.pending_approvals(store, id)
+    opts = host()
+    assert {:ok, [request]} = Continuation.pending(store, id)
     assert request.args == r["execution"]["progress"]["approvals"][request.approval_id]["args"]
+    assert {request.run_id, request.call_id} == {"run-1", "call-approval-1"}
+    assert request.decisions == [:approve, :edit, :deny]
     refute inspect(request) =~ "amount"
 
     for edited <- [%{request | tool_name: "preview"}, %{request | args: %{"amount" => 0}}] do
-      assert {:error, :invalid_decision} = Continuation.decide(store, edited, :approve, opts)
+      assert {:error, :stale_request} = Continuation.decide(store, edited, :approve, opts)
     end
 
-    assert {:ok, [second_view]} = Continuation.pending_approvals(store, id)
+    assert {:ok, [second_view]} = Continuation.pending(store, id)
     other = Store.scoped({Store.ETS, __MODULE__}, "tenant-b")
-    assert {:error, :invalid_decision} = Continuation.decide(other, request, :approve, opts)
+    assert {:error, :stale_request} = Continuation.decide(other, request, :approve, opts)
 
-    assert {:error, :invalid_decision} =
-             Continuation.decide(store, request, :approve, opts ++ [revision: 1])
+    assert_raise ArgumentError, ~r/unknown or duplicate Continuation.decide options/, fn ->
+      Continuation.decide(store, request, :approve, opts ++ [revision: 1])
+    end
 
-    assert {:error, :unauthorized} = Continuation.decide(store, request, :approve, actor: :guest)
+    assert {:error, :unauthorized} =
+             Continuation.decide(store, request, :approve, Keyword.put(opts, :actor, :guest))
 
     assert {:ok, %{status: :approved, replayed: false, continuation: ref}} =
              Continuation.decide(store, request, :approve, opts)
@@ -164,27 +168,31 @@ defmodule ExAgent.ContinuationApprovalTest do
     assert {:ok, %{replayed: true, continuation: ^ref}} =
              Continuation.decide(store, request, :approve, opts)
 
-    assert {:error, :conflict} = Continuation.decide(store, second_view, :approve, opts)
-    assert {:ok, []} = Continuation.pending_approvals(store, id)
+    assert {:error, :decision_conflict} = Continuation.decide(store, second_view, :approve, opts)
+    assert {:ok, []} = Continuation.pending(store, id)
   end
 
   test "host actor authorization is mandatory, fail closed and never persisted", %{store: store} do
     r = store_pending(store)
-    opts = options(r)
+    opts = host()
+    {:ok, [request]} = Continuation.pending(store, "conversation")
+
+    assert_raise ArgumentError, ~r/missing required Continuation.decide options/, fn ->
+      Continuation.decide(store, request, :approve, Keyword.delete(opts, :authorize))
+    end
 
     for changed <- [
-          Keyword.delete(opts, :authorize),
           Keyword.put(opts, :authorize, fn _, _, _ -> :approve end),
           Keyword.put(opts, :authorize, fn _, _, _ -> raise "private actor context" end),
+          Keyword.put(opts, :authorize, :not_a_function),
           Keyword.put(opts, :actor, :model_text)
         ] do
-      assert {:error, :unauthorized} =
-               Continuation.decide(store, "conversation", :approve, changed)
-
+      assert {:error, :unauthorized} = Continuation.decide(store, request, :approve, changed)
       assert {:ok, ^r} = Store.load_record(store, :agent, "conversation")
     end
 
-    assert {:ok, %{record: approved}} = Continuation.decide(store, "conversation", :approve, opts)
+    assert {:ok, %{record: approved}} =
+             Continuation.decide(store, request, :approve, opts ++ [diagnostics: true])
 
     assert approved["execution"]["progress"]["approvals"]["approval-1"]["decision"]["actor_id"] ==
              "human-1"
@@ -196,7 +204,7 @@ defmodule ExAgent.ContinuationApprovalTest do
   test "ambiguous approval options do not authorize or advance a record", %{store: store} do
     pending = store_pending(store)
     id = "conversation"
-    assert {:ok, [request]} = Continuation.pending_approvals(store, id)
+    assert {:ok, [request]} = Continuation.pending(store, id)
     owner = self()
 
     allow = fn _, _, _ ->
@@ -211,14 +219,22 @@ defmodule ExAgent.ContinuationApprovalTest do
 
     opts = Keyword.put(options(pending), :authorize, allow)
 
-    for {target, options} <- [{id, opts}, {request, Keyword.take(opts, [:actor, :authorize])}],
+    for {target, decision, options} <- [
+          {id, :cancel, opts},
+          {request, :approve, Keyword.take(opts, [:actor, :authorize])}
+        ],
         extra <- [[authorize: deny], [authorization: deny], [{"authorize", deny}]] do
-      assert {:error, :invalid_decision} =
-               Continuation.decide(store, target, :approve, options ++ extra)
+      assert_raise ArgumentError, fn ->
+        Continuation.decide(store, target, decision, options ++ extra)
+      end
 
       assert {:ok, ^pending} = Store.load_record(store, :agent, id)
       refute_received {:authorize, _}
     end
+
+    # Approval and denial are decisions on a request, never on a bare ID.
+    assert {:error, :invalid_decision} = Continuation.decide(store, id, :approve, opts)
+    refute_received {:authorize, _}
 
     assert {:error, :unauthorized} =
              Continuation.decide(store, request, :approve, actor: :host, authorize: deny)
@@ -242,12 +258,9 @@ defmodule ExAgent.ContinuationApprovalTest do
       authorize: fn _, _, _ -> {:ok, "reviewer"} end
     ]
 
-    assert {:error, :invalid_decision} =
-             Continuation.recover(
-               store,
-               "conversation",
-               opts ++ [authorize: fn _, _, _ -> :deny end]
-             )
+    assert_raise ArgumentError, ~r/unknown or duplicate Continuation.recover options/, fn ->
+      Continuation.recover(store, "conversation", opts ++ [authorize: fn _, _, _ -> :deny end])
+    end
 
     assert {:ok, ^claimed} = Store.load_record(store, :agent, "conversation")
   end
@@ -255,54 +268,43 @@ defmodule ExAgent.ContinuationApprovalTest do
   test "exact receipt retry is idempotent, opposite/actor/payload/stale operation conflicts", %{
     store: store
   } do
-    r = store_pending(store)
-    opts = options(r)
+    store_pending(store)
+    opts = host() ++ [diagnostics: true]
+    {:ok, [request]} = Continuation.pending(store, "conversation")
 
     assert {:ok, %{record: approved, replayed: false}} =
-             Continuation.decide(store, "conversation", :approve, opts)
+             Continuation.decide(store, request, :approve, opts)
 
     assert {:ok, %{record: ^approved, replayed: true}} =
-             Continuation.decide(store, "conversation", :approve, opts)
+             Continuation.decide(store, request, :approve, opts)
 
-    assert {:error, :operation_conflict} = Continuation.decide(store, "conversation", :deny, opts)
+    for {changed, decision, options} <- [
+          {request, :deny, opts},
+          {request, {:deny, message: "No."}, opts},
+          {request, :approve,
+           Keyword.put(opts, :authorize, fn _, _, _ -> {:ok, "another-human"} end)},
+          {%{request | payload_hash: String.duplicate("f", 64)}, :approve, opts}
+        ] do
+      assert {:error, :operation_conflict} =
+               Continuation.decide(store, changed, decision, options)
+    end
 
-    assert {:error, :operation_conflict} =
-             Continuation.decide(
-               store,
-               "conversation",
-               :approve,
-               Keyword.put(opts, :authorize, fn _, _, _ -> {:ok, "another-human"} end)
-             )
-
-    assert {:error, :operation_conflict} =
-             Continuation.decide(
-               store,
-               "conversation",
-               :approve,
-               Keyword.put(opts, :payload_hash, String.duplicate("f", 64))
-             )
-
-    assert {:error, :conflict} =
-             Continuation.decide(
-               store,
-               "conversation",
-               :approve,
-               Keyword.put(opts, :operation_id, "new-operation")
-             )
+    assert {:error, :decision_conflict} =
+             Continuation.decide(store, %{request | operation_id: "new-operation"}, :deny, opts)
   end
 
   test "competing approve and deny both authorize at a barrier but only one commits", %{
     store: store
   } do
-    r = store_pending(store)
+    store_pending(store)
+    {:ok, [request]} = Continuation.pending(store, "conversation")
     owner = self()
 
     tasks =
       for decision <- [:approve, :deny] do
         Task.async(fn ->
           opts =
-            options(r)
-            |> Keyword.put(:operation_id, Atom.to_string(decision))
+            host()
             |> Keyword.put(:authorize, fn _, _, _ ->
               send(owner, {:authorized, self()})
 
@@ -311,7 +313,8 @@ defmodule ExAgent.ContinuationApprovalTest do
               end
             end)
 
-          Continuation.decide(store, "conversation", decision, opts)
+          request = %{request | operation_id: Atom.to_string(decision)}
+          Continuation.decide(store, request, decision, opts)
         end)
       end
 
@@ -361,25 +364,40 @@ defmodule ExAgent.ContinuationApprovalTest do
              )
   end
 
-  test "partial approval and denial offer no resume reference", %{store: store} do
+  test "a partial decision offers no resume reference; the last one, even a denial, does", %{
+    store: store
+  } do
     id = "conversation"
     r = store_claimed(store)
-    {:ok, %{record: pending}} = Store.transition(store, :agent, id, r["revision"], pause(r, 2))
-    host = Keyword.take(options(pending), [:actor, :authorize])
-    {:ok, [first, second]} = Continuation.pending_approvals(store, id)
+    {:ok, %{record: _}} = Store.transition(store, :agent, id, r["revision"], pause(r, 2))
+    {:ok, [first, second]} = Continuation.pending(store, id)
     assert first.approval_id == "approval-1"
 
-    assert {:ok, %{status: :pending, continuation: nil}} =
-             Continuation.decide(store, first, :approve, host)
+    assert {:ok, %{status: :pending, continuation: nil, pending: 1} = reply} =
+             Continuation.decide(store, first, :approve, host())
 
-    assert {:error, :conflict} = Continuation.decide(store, second, :deny, host)
-    {:ok, [remaining]} = Continuation.pending_approvals(store, id)
+    assert Map.keys(reply) |> Enum.sort() == [
+             :continuation,
+             :pending,
+             :replayed,
+             :revision,
+             :status
+           ]
+
+    {:ok, [remaining]} = Continuation.pending(store, id)
     assert remaining.approval_id == second.approval_id
 
-    assert {:ok, %{status: :denied, continuation: nil}} =
-             Continuation.decide(store, remaining, :deny, host)
+    # Both requests came from one read: each binds its own approval, so the
+    # second still applies after the first moved the revision.
+    assert second.revision < reply.revision
 
-    assert {:ok, []} = Continuation.pending_approvals(store, id)
+    assert {:ok, %{status: :approved, continuation: %{id: ^id}, pending: 0}} =
+             Continuation.decide(store, second, {:deny, message: "Use the test account."}, host())
+
+    assert {:ok, []} = Continuation.pending(store, id)
+    {:ok, %{record: ready}} = Continuation.get(store, id)
+    decision = ready["execution"]["progress"]["approvals"][second.approval_id]["decision"]
+    assert decision["message"] == "Use the test account."
   end
 
   test "replaying the first of two approvals cannot issue the second decision's reference", %{
@@ -389,16 +407,16 @@ defmodule ExAgent.ContinuationApprovalTest do
     r = store_claimed(store)
     {:ok, %{record: pending}} = Store.transition(store, :agent, id, r["revision"], pause(r, 2))
     host = Keyword.take(options(pending), [:actor, :authorize])
-    {:ok, [first, _]} = Continuation.pending_approvals(store, id)
+    {:ok, [first, _]} = Continuation.pending(store, id)
     assert {:ok, %{continuation: nil}} = Continuation.decide(store, first, :approve, host)
-    {:ok, [last]} = Continuation.pending_approvals(store, id)
+    {:ok, [last]} = Continuation.pending(store, id)
     assert {:ok, %{continuation: %{id: ^id}}} = Continuation.decide(store, last, :approve, host)
 
     assert {:ok, %{status: :approved, replayed: true, continuation: nil}} =
              Continuation.decide(store, first, :approve, host)
   end
 
-  test "deny/cancel terminate; nil expiry stays pending, deadline expires in Store clock" do
+  test "deny resolves the call, cancel/expire terminate; deadline expires in Store clock" do
     for decision <- ["deny", "cancel", "expire"] do
       r = claimed()
       r = if decision == "expire", do: put_in(r, ["execution", "expires_at"], 1_010), else: r
@@ -412,9 +430,9 @@ defmodule ExAgent.ContinuationApprovalTest do
       {:ok, %{record: closed}} = Transition.apply(pending, key(), 3, cmd, 1_010)
 
       assert closed["execution"]["state"] ==
-               %{"deny" => "denied", "cancel" => "cancelled", "expire" => "expired"}[decision]
+               %{"deny" => "ready", "cancel" => "cancelled", "expire" => "expired"}[decision]
 
-      assert Record.receipt_reserve(closed["execution"]) == 0
+      if decision != "deny", do: assert(Record.receipt_reserve(closed["execution"]) == 0)
     end
 
     r = claimed()
@@ -452,15 +470,17 @@ defmodule ExAgent.ContinuationApprovalTest do
     assert Record.receipt_reserve(pending["execution"]) == 3
 
     final =
-      Enum.reduce(1..2, pending, fn index, current ->
+      Enum.reduce(1..2, pending, fn index, _current ->
+        {:ok, [request | _]} = Continuation.pending(store, "conversation")
+        assert request.approval_id == "approval-#{index}"
+        request = %{request | operation_id: String.duplicate(<<1>>, 511) <> <<index>>}
+
         opts =
-          options(current, "approval-#{index}")
-          |> Keyword.put(:operation_id, String.duplicate(<<1>>, 511) <> <<index>>)
+          host()
           |> Keyword.put(:authorize, fn _, _, _ -> {:ok, String.duplicate(<<1>>, 512)} end)
+          |> Keyword.put(:diagnostics, true)
 
-        assert {:ok, %{record: updated}} =
-                 Continuation.decide(store, "conversation", :approve, opts)
-
+        assert {:ok, %{record: updated}} = Continuation.decide(store, request, :approve, opts)
         updated
       end)
 
@@ -470,6 +490,7 @@ defmodule ExAgent.ContinuationApprovalTest do
       options(final)
       |> Keyword.put(:operation_id, String.duplicate(<<1>>, 511) <> <<3>>)
       |> Keyword.put(:authorize, fn _, _, _ -> {:ok, String.duplicate(<<1>>, 512)} end)
+      |> Keyword.put(:diagnostics, true)
 
     assert {:ok, %{record: closed}} = Continuation.decide(store, "conversation", :cancel, opts)
     assert closed["execution"]["state"] == "cancelled"
@@ -495,16 +516,17 @@ defmodule ExAgent.ContinuationApprovalTest do
     r = store_pending(store)
     {:ok, fault} = Agent.start_link(fn -> :before end)
     faulty = Store.scoped({FaultStore, {__MODULE__, fault}}, "tenant-a")
-    opts = options(r)
-    assert {:error, :save_failed} = Continuation.decide(faulty, "conversation", :approve, opts)
+    opts = host() ++ [diagnostics: true]
+    {:ok, [request]} = Continuation.pending(store, "conversation")
+    assert {:error, :save_failed} = Continuation.decide(faulty, request, :approve, opts)
     assert {:ok, ^r} = Store.load_record(store, :agent, "conversation")
     Agent.update(fault, fn _ -> :after end)
-    assert {:error, :ack_lost} = Continuation.decide(faulty, "conversation", :approve, opts)
+    assert {:error, :ack_lost} = Continuation.decide(faulty, request, :approve, opts)
     assert {:ok, committed} = Store.load_record(store, :agent, "conversation")
     assert committed["revision"] == r["revision"] + 1
 
     assert {:ok, %{record: ^committed, replayed: true}} =
-             Continuation.decide(faulty, "conversation", :approve, opts)
+             Continuation.decide(faulty, request, :approve, opts)
 
     Agent.stop(fault)
   end
@@ -573,13 +595,18 @@ defmodule ExAgent.ContinuationApprovalTest do
         "decide-#{id}"
       )
 
+  # Logical-ID options of cancel/expire and the recovery operations.
   defp options(r, id \\ "approval-1"),
+    do:
+      [
+        record_id: r["record_id"],
+        revision: r["revision"],
+        operation_id: "decision-#{id}"
+      ] ++ host()
+
+  # Options of a decision on a request from `pending/2`.
+  defp host,
     do: [
-      record_id: r["record_id"],
-      revision: r["revision"],
-      operation_id: "decision-#{id}",
-      approval_id: id,
-      payload_hash: r["execution"]["progress"]["approvals"][id]["payload_hash"],
       actor: %{private_context: true},
       authorize: fn actor, _, _ ->
         if actor == %{private_context: true}, do: {:ok, "human-1"}, else: :deny

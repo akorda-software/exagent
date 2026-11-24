@@ -136,7 +136,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
       {:ok, %{record: pending}} = Continuation.get(ctx.store, "conversation")
 
       {:ok, %{record: approved}} =
-        Continuation.decide(ctx.store, "conversation", :approve, decision(pending))
+        ExAgent.Test.Review.decide(ctx.store, "conversation", :approve, decision(pending))
 
       assert closed_spans() == []
       reference = %{paused.continuation | revision: approved["revision"]}

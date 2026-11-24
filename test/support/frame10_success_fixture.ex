@@ -285,7 +285,7 @@ defmodule ExAgent.Frame10SuccessFixture do
           end)
 
         assert {:ok, _} =
-                 ExAgent.Continuation.decide(store, "conversation", :approve,
+                 ExAgent.Test.Review.decide(store, "conversation", :approve,
                    record_id: r["record_id"],
                    revision: r["revision"],
                    operation_id: id,

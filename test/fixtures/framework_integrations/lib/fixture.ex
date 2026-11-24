@@ -134,8 +134,8 @@ defmodule FrameworkIntegrations.Host do
     )
   end
 
-  def present_approval(approval),
-    do: approval["tool_name"] <> " " <> Jason.encode!(approval["args"])
+  def present_approval(%ExAgent.Continuation.ApprovalRequest{} = request),
+    do: request.tool_name <> " " <> Jason.encode!(request.args)
 
   defp count(reference, kind),
     do:

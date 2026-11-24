@@ -161,7 +161,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
     actor = String.duplicate(<<1>>, 512)
 
     {:ok, %{record: approved}} =
-      Continuation.decide(
+      ExAgent.Test.Review.decide(
         ctx.store,
         "agent",
         :approve,
@@ -212,7 +212,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
     import_record(ctx.store, exact)
 
     {:ok, %{record: approved}} =
-      Continuation.decide(ctx.store, "agent", :approve, decision(exact))
+      ExAgent.Test.Review.decide(ctx.store, "agent", :approve, decision(exact))
 
     reference = %{id: "agent", record_id: approved["record_id"], revision: approved["revision"]}
 
@@ -308,7 +308,8 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
           actor: :host,
           authorize: fn :host, _, _ -> {:ok, "human"} end,
           idempotency_key: "model-key",
-          accept_duplicate_risk: true
+          accept_duplicate_risk: true,
+          diagnostics: true
         )
 
       assert {:ok, %{request_count: 4, historical_uncertainty: %{count: 1}}} =
@@ -438,7 +439,8 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
       actor: :host,
       authorize: fn :host, _, _ -> {:ok, "human"} end,
       idempotency_key: "key",
-      accept_duplicate_risk: true
+      accept_duplicate_risk: true,
+      diagnostics: true
     ]
 
   defp threshold(low, high, _) when low == high, do: low
@@ -478,7 +480,8 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
       revision: record["revision"],
       operation_id: operation,
       actor: :host,
-      authorize: fn :host, _, _ -> {:ok, "human"} end
+      authorize: fn :host, _, _ -> {:ok, "human"} end,
+      diagnostics: true
     ]
 
   defp decision(record) do

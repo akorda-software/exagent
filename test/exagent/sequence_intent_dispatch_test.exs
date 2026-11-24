@@ -174,7 +174,8 @@ defmodule ExAgent.SequenceIntentDispatchTest do
                revision: r["revision"],
                operation_id: "recover",
                actor: "host",
-               authorize: fn a, _, _ -> {:ok, a} end
+               authorize: fn a, _, _ -> {:ok, a} end,
+               diagnostics: true
              )
 
     assert r["execution"]["state"] == "ready"

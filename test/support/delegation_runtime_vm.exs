@@ -38,7 +38,8 @@ record =
         revision: record["revision"],
         operation_id: "explicit-recover",
         actor: "host",
-        authorize: fn actor, _, _ -> {:ok, actor} end
+        authorize: fn actor, _, _ -> {:ok, actor} end,
+        diagnostics: true
       )
 
     true = next["execution"]["progress"]["runtime"] === record["execution"]["progress"]["runtime"]
@@ -78,10 +79,9 @@ if mode == "uncertain" do
   :erlang.halt(0)
 end
 
+# The lease is also the execution deadline. Allow the nested workers to reach
+# call_wrap under partitioned-suite load before injecting the VM fault.
 config = F.config(store)
-
-# Only these attempts halt with a lease that the next VM has to recover.
-config = if mode in ["crash", "wrapping"], do: %{config | lease_ms: 8_000}, else: config
 
 {:ok, result} =
   Composition.resume(definition, SequenceApprovalFixture.reference(record),

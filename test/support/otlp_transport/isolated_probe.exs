@@ -411,17 +411,15 @@ defmodule OTLPTransportProbe.IsolatedProbe do
     assert attributes(first_run)["exagent.attempt_id"] == paused.attempt_id
     refute attributes(first_run)["error.type"]
     {:ok, %{record: record}} = ExAgent.Continuation.get(store, "conversation")
-    [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+    [_] = Map.to_list(record["execution"]["progress"]["approvals"])
+
+    {:ok, [request]} = ExAgent.Continuation.pending(store, "conversation")
 
     {:ok, %{record: approved}} =
-      ExAgent.Continuation.decide(store, "conversation", :approve,
-        record_id: record["record_id"],
-        revision: record["revision"],
-        operation_id: "approve",
-        approval_id: approval_id,
-        payload_hash: approval["payload_hash"],
+      ExAgent.Continuation.decide(store, %{request | operation_id: "approve"}, :approve,
         actor: "PRIVATE_ACTOR",
-        authorize: fn "PRIVATE_ACTOR", :approve, _ -> {:ok, "PRIVATE_AUTHORIZATION"} end
+        authorize: fn "PRIVATE_ACTOR", :approve, _ -> {:ok, "PRIVATE_AUTHORIZATION"} end,
+        diagnostics: true
       )
 
     reference = %{paused.continuation | revision: approved["revision"]}

@@ -429,7 +429,8 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
                revision: record["revision"],
                operation_id: "recover-tool",
                actor: "host",
-               authorize: fn actor, _, _ -> {:ok, actor} end
+               authorize: fn actor, _, _ -> {:ok, actor} end,
+               diagnostics: true
              )
 
     assert recovered["execution"]["state"] == "uncertain"
@@ -487,7 +488,8 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
                revision: record["revision"],
                operation_id: "recover-model",
                actor: "host",
-               authorize: fn actor, _, _ -> {:ok, actor} end
+               authorize: fn actor, _, _ -> {:ok, actor} end,
+               diagnostics: true
              )
 
     assert recovered["execution"]["state"] == "uncertain"

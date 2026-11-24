@@ -200,6 +200,6 @@ defmodule ExAgent.DelegationRuntimeFixture do
       policy: reference("policy"),
       durability: :ephemeral,
       expires_at: nil,
-      lease_ms: 20_000
+      lease_ms: 30_000
     }
 end

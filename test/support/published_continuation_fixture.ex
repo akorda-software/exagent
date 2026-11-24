@@ -1,8 +1,9 @@
 defmodule ExAgent.PublishedContinuationFixture do
   @moduledoc false
   # Trusted definitions behind test/fixtures/published-2.3.0. The stored record
-  # bytes there were produced by `generate/1` with this file copied into a
-  # v2.3.0 tag checkout (`MIX_ENV=test mix run -e
+  # bytes there were produced by `generate/1` (tree, sequence, flow, abort) and
+  # `generate_k6/1` (agent, receipts) with this file copied into a v2.3.0 tag
+  # checkout (`MIX_ENV=test mix run -e
   # 'ExAgent.PublishedContinuationFixture.generate("out")'`); the restore test
   # rebuilds the same definitions at HEAD.
 
@@ -12,6 +13,7 @@ defmodule ExAgent.PublishedContinuationFixture do
 
   @namespace "published"
   @ids ~w(tree sequence flow abort)
+  @k6_ids ~w(agent receipts)
 
   defmodule BlockingCreate do
     @moduledoc false
@@ -31,7 +33,7 @@ defmodule ExAgent.PublishedContinuationFixture do
   end
 
   def namespace, do: @namespace
-  def ids, do: @ids
+  def ids, do: @ids ++ @k6_ids
   def ref(id), do: %{"id" => id, "version" => "1"}
 
   def codec,
@@ -112,6 +114,46 @@ defmodule ExAgent.PublishedContinuationFixture do
     {definition, composition_options(store, "flow")}
   end
 
+  # Frame 3 root whose batch of two effects waits for approval.
+  def pending_agent(owner, store) do
+    root =
+      agent(
+        owner,
+        [calls([{"effect-a", "a-call"}, {"effect-b", "b-call"}]), "agent done"],
+        ["effect-a", "effect-b"]
+      )
+
+    config =
+      Map.merge(refs("agent"), %{
+        store: store,
+        id: "agent",
+        durability: :ephemeral,
+        expires_at: nil,
+        deadline_at: nil,
+        lease_ms: 60_000,
+        active_time_limit_ms: 30_000
+      })
+
+    {root, config, [permissions: ask(), continuation: config]}
+  end
+
+  # Durable Server whose lifetime receipts reached the 2.3 limit.
+  def receipts_options(store),
+    do: [
+      agent: ExAgent.new(model: %ExAgent.Models.Test{label: "turn"}),
+      agent_id: "receipts",
+      namespace: @namespace,
+      store: store,
+      continuation:
+        Map.merge(refs("receipts"), %{
+          durability: :ephemeral,
+          lease_ms: 60_000,
+          expires_at: nil,
+          deadline_at: nil,
+          active_time_limit_ms: 30_000
+        })
+    ]
+
   # Server run aborted before its initial record dispatch (abort frame 2).
   def server_options(owner, store, agent_id) do
     [
@@ -159,6 +201,45 @@ defmodule ExAgent.PublishedContinuationFixture do
       {:ok, physical} = ExAgent.Continuation.Record.key({@namespace, :agent, id})
       [{^physical, bytes}] = :ets.lookup(table, physical)
       File.write!(Path.join(dir, id <> ".json"), bytes)
+    end
+  end
+
+  # `receipts` is the completed record just before the turn that 2.3.0 could
+  # no longer finish: that turn fails with `:receipt_limit`.
+  def generate_k6(dir) do
+    table = :published_continuation_fixture_k6
+    {:ok, _} = Store.ETS.start_link(table: table)
+    store = Store.scoped({Store.ETS, table}, @namespace)
+
+    {root, _config, opts} = pending_agent(self(), store)
+    {:ok, %{status: :paused}} = ExAgent.run(root, "agent task", opts)
+    agent = stored(table, "agent")
+
+    {:ok, server} = Server.start_link(receipts_options({Store.ETS, table}))
+    {turns, receipts} = chat_until_limit(server, table, 0)
+    GenServer.stop(server)
+
+    File.mkdir_p!(dir)
+    File.write!(Path.join(dir, "agent.json"), agent)
+    File.write!(Path.join(dir, "receipts.json"), receipts)
+    turns
+  end
+
+  defp chat_until_limit(server, table, turns) do
+    before = stored(table, "receipts")
+
+    case Server.chat(server, "turn", message_history: []) do
+      {:ok, _} -> chat_until_limit(server, table, turns + 1)
+      {:error, %{reason: :receipt_limit}} -> {turns, before}
+    end
+  end
+
+  defp stored(table, id) do
+    {:ok, physical} = ExAgent.Continuation.Record.key({@namespace, :agent, id})
+
+    case :ets.lookup(table, physical) do
+      [{^physical, bytes}] -> bytes
+      [] -> nil
     end
   end
 

@@ -1,10 +1,10 @@
 defmodule ExAgent.Continuation.Transition do
   @moduledoc false
   alias ExAgent.Continuation.Record
-  alias ExAgent.Continuation.{Approval, Budget, Outcome, Frame, Retry}
+  alias ExAgent.Continuation.{Approval, Budget, Deferral, Outcome, Frame, Retry}
   alias ExAgent.Tool.JSON
 
-  @operations ~w(create create_cancelled start claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed)
+  @operations ~w(create create_cancelled start claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -117,7 +117,7 @@ defmodule ExAgent.Continuation.Transition do
       c["operation"] in ~w(create create_cancelled) ->
         {:error, :conflict}
 
-      map_size(current["receipts"]) >= 1024 and c["operation"] != "delete" ->
+      c["operation"] not in ~w(delete start) and Record.receipts_full?(current) ->
         {:error, :receipt_limit}
 
       true ->
@@ -146,14 +146,22 @@ defmodule ExAgent.Continuation.Transition do
         reduce(r, "recover", command["payload"], now)
 
       "decide" ->
-        if command["payload"]["decision"] == "approve",
-          do: decide(r, command["payload"], command["actor_id"], now),
-          else: {:error, :unsupported_structural_operation}
+        # Frame10/11 decide per call: approve, or deny with an optional message.
+        if Map.has_key?(command["payload"], "args"),
+          do: {:error, :unsupported_operation},
+          else: decide(r, command["payload"], command["actor_id"], now)
 
-      operation when operation in ~w(delete reset_snapshot) ->
-        if r["execution"]["state"] in ~w(completed failed),
-          do: reduce(r, operation, command["payload"], now),
-          else: {:error, :unsupported_structural_operation}
+      operation when operation in ~w(cancel expire) ->
+        reduce(r, operation, command["payload"], now)
+
+      "delete" ->
+        if r["execution"]["state"] in ~w(completed failed cancelled expired),
+          do: reduce(r, "delete", command["payload"], now),
+          else: {:error, :active_or_retained}
+
+      # Effect recovery does not exist on structural roots.
+      operation when operation in ~w(reset_snapshot reconcile reconcile_model retry_effect) ->
+        {:error, :unsupported_operation}
 
       operation ->
         reduce10(r, operation, command["payload"], now)
@@ -162,7 +170,7 @@ defmodule ExAgent.Continuation.Transition do
 
   # Composition records have only the published Frame10/11 grammar above.
   defp reduce_command(%{"record_version" => 2}, _, _),
-    do: {:error, :unsupported_structural_operation}
+    do: {:error, :unsupported_operation}
 
   defp reduce_command(r, %{"operation" => "decide"} = command, now),
     do: decide(r, command["payload"], command["actor_id"], now)
@@ -254,7 +262,7 @@ defmodule ExAgent.Continuation.Transition do
         "receipts" => Map.put(record["receipts"], command["operation_id"], receipt)
     }
 
-    if map_size(record["receipts"]) + Record.receipt_reserve(record["execution"]) > 1024 do
+    if not Record.receipt_capacity?(record) do
       {:error, :receipt_limit}
     else
       with {:ok, _} <- Record.encode(record, key),
@@ -262,6 +270,9 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
+  # A new run keeps the last receipt of each of the 64 most recent runs. Reuse
+  # of their run/continuation IDs is rejected; older IDs are random 128-bit
+  # values and an older command fails its revision CAS.
   defp reduce(r, "start", p, now) do
     with true <- Record.exact?(p, ~w(execution)),
          true <- r["execution"]["state"] in ~w(completed denied expired cancelled),
@@ -272,6 +283,7 @@ defmodule ExAgent.Continuation.Transition do
              receipt["continuation_id"] == execution["continuation_id"] or
                receipt["run_id"] == execution["run_id"]
            end) do
+      r = Map.put(r, "receipts", Record.compact_receipts(r["receipts"]))
       {:ok, put_execution(r, %{execution | "fence" => r["execution"]["fence"] + 1})}
     else
       {:error, _} = error -> error
@@ -343,12 +355,21 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
+  # A batch pauses for new approvals, open deferrals or both.
   defp reduce(r, "pause", p, now) do
+    deferred? = Deferral.count(r["execution"]) > 0
+
     with :ok <- worker(r, p, ~w(snapshot progress), now),
          :ok <- no_running(r),
          false <- expired?(r["execution"], now),
-         true <- is_map(p["progress"]) and Approval.collection?(p["progress"]["approvals"]),
-         true <- valid_pause_approvals?(r, p["progress"]["approvals"]) do
+         true <- is_map(p["progress"]),
+         true <-
+           if(Map.has_key?(p["progress"], "approvals"),
+             do:
+               Approval.collection?(p["progress"]["approvals"]) and
+                 valid_pause_approvals?(r, p["progress"]["approvals"], deferred?),
+             else: deferred? and not Map.has_key?(r["execution"]["progress"], "approvals")
+           ) do
       r =
         r
         |> Map.put("snapshot", p["snapshot"])
@@ -492,7 +513,8 @@ defmodule ExAgent.Continuation.Transition do
          %{"state" => "confirmed", "intent" => %{"kind" => "tool"}} <-
            r["execution"]["effects"][p["effect_id"]],
          true <-
-           Record.outcome?(p["outcome"]) and Outcome.valid?(previous["data"]) and
+           Record.outcome?(p["outcome"]) and
+             (Outcome.valid?(previous["data"]) or Outcome.supplied?(previous["data"])) and
              Outcome.valid?(p["outcome"]["data"]),
          true <- previous["data"]["phase"] == "raw" and p["outcome"]["data"]["phase"] == "final",
          true <-
@@ -607,7 +629,47 @@ defmodule ExAgent.Continuation.Transition do
         {:error, :invalid_transition}
 
       true ->
-        {:ok, put_execution(r, release(r["execution"], "expired"))}
+        e = close_deferrals(r["execution"])
+        {:ok, put_execution(r, release(e, if(unresolved?(e), do: "uncertain", else: "expired")))}
+    end
+  end
+
+  # A host-supplied result for a deferral: data only, bound to the deferred
+  # outcome by hash. The run is ready once nothing else is open; a deferral a
+  # cancellation left unconfirmed resolves its uncertainty instead.
+  defp reduce(r, "supply_result", p, _now) do
+    e = r["execution"]
+    effect = e["effects"][p["effect_id"]]
+
+    with true <- Record.exact?(p, ~w(effect_id deferred_hash outcome snapshot progress)),
+         true <- e["state"] in ~w(pending uncertain) or {:error, :invalid_transition},
+         true <- Deferral.deferred?(effect) or {:error, :decision_conflict},
+         status = if(e["state"] == "pending", do: "deferred", else: "unknown"),
+         true <-
+           (effect["outcome"]["status"] == status and not Retry.retired?(e, p["effect_id"])) or
+             {:error, :decision_conflict},
+         true <- Deferral.hash(effect) == {:ok, p["deferred_hash"]},
+         true <-
+           Record.outcome?(p["outcome"]) and Outcome.supplied?(p["outcome"]["data"]) and
+             p["outcome"]["data"]["deferred_hash"] === p["deferred_hash"] and
+             p["outcome"]["status"] in ~w(succeeded failed denied not_executed),
+         true <- p["snapshot"] === r["snapshot"] and is_map(p["progress"]),
+         true <- Map.delete(p["progress"], "runtime") === Map.delete(e["progress"], "runtime"),
+         :ok <- Frame.validate(p["progress"]["runtime"]) do
+      r = save_outcome(r, p)
+      e = r["execution"]
+
+      state =
+        cond do
+          e["state"] == "uncertain" -> if(unresolved?(e), do: "uncertain", else: "ready")
+          open?(e) -> "pending"
+          true -> "ready"
+        end
+
+      {:ok, put_in(r, ["execution", "state"], state)}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_command}
     end
   end
 
@@ -650,6 +712,7 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce(r, "cancel", p, _now) do
     if p == %{} and r["execution"]["state"] in ~w(ready claimed pending) do
+      r = put_execution(r, close_deferrals(r["execution"]))
       state = if unresolved?(r["execution"]), do: "uncertain", else: "cancelled"
 
       e =
@@ -664,6 +727,21 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp reduce(_, _, _, _), do: {:error, :invalid_transition}
+
+  # An open external deferral may still take effect: closing its run leaves the
+  # effect unconfirmed. An input deferral only waited for a datum.
+  defp close_deferrals(e) do
+    open = Map.new(Deferral.open(e))
+
+    effects =
+      Map.new(e["effects"], fn {id, effect} ->
+        if Map.has_key?(open, id) and effect["outcome"]["data"]["kind"] == "external",
+          do: {id, put_in(effect, ["outcome", "status"], "unknown")},
+          else: {id, effect}
+      end)
+
+    %{e | "effects" => effects}
+  end
 
   # Narrow data-only operations. Callback results are trusted command inputs;
   # every mutation is assembled here and certified before Store saves anything.
@@ -749,7 +827,7 @@ defmodule ExAgent.Continuation.Transition do
           nil
       end
 
-    with true <- is_list(fields),
+    with {:fields, true} <- {:fields, is_list(fields)},
          :ok <- worker(r, p, ["epoch" | fields], now),
          false <- expired?(r["execution"], now),
          true <- p["epoch"] === root["frontier"]["epoch"],
@@ -768,6 +846,7 @@ defmodule ExAgent.Continuation.Transition do
          else: close_call_fatal10(next)
        )}
     else
+      {:fields, false} -> {:error, :unsupported_operation}
       {:error, _} = error -> error
       _ -> {:error, :invalid_frame10_transition}
     end
@@ -1289,12 +1368,16 @@ defmodule ExAgent.Continuation.Transition do
         &(&1.tool_call_id == p["call_id"])
       )
 
-    prepared = p["reason"] in ~w(permission_denied admission_error)
+    prepared = p["reason"] in ~w(permission_denied admission_error reviewer_denied)
+    denial = reviewer_denial10(r, p, call)
 
     true =
-      call["state"] == if(prepared, do: "prepared", else: "preparing") or
+      (call["state"] == if(prepared, do: "prepared", else: "preparing") and
+         p["reason"] != "reviewer_denied") or
         (call["state"] == "approval" and p["reason"] == "permission_denied" and
-           Frame.permission10(r, p["run_id"], original.tool_name) != :allow)
+           Frame.permission10(r, p["run_id"], original.tool_name) != :allow) or
+        (call["state"] == "approval" and p["reason"] == "reviewer_denied" and
+           is_nil(p["error"]) and not is_nil(denial))
 
     data = Frame.request_data10(r, p["run_id"], p["request_id"])
     true = p["reason"] != "unknown_tool" or is_nil(data["tool_descriptors"][original.tool_name])
@@ -1303,7 +1386,10 @@ defmodule ExAgent.Continuation.Transition do
       p["reason"] != "permission_denied" or
         Frame.permission10(r, p["run_id"], original.tool_name) != :allow
 
-    {:ok, raw} = ExAgent.Continuation.ToolEvidence.host_raw10(p["reason"], original, p["error"])
+    {:ok, raw} =
+      if p["reason"] == "reviewer_denied",
+        do: {:ok, ExAgent.Continuation.ToolEvidence.reviewer_raw10(original, denial)},
+        else: ExAgent.Continuation.ToolEvidence.host_raw10(p["reason"], original, p["error"])
 
     source =
       if prepared,
@@ -1667,7 +1753,7 @@ defmodule ExAgent.Continuation.Transition do
     true = root["frontier"]["state"] == "quiescent"
 
     true =
-      Enum.all?(r["execution"]["progress"]["approvals"], fn {_, a} -> Approval.approved?(a) end)
+      Enum.all?(r["execution"]["progress"]["approvals"], fn {_, a} -> Approval.decided?(a) end)
 
     root =
       root
@@ -1836,7 +1922,18 @@ defmodule ExAgent.Continuation.Transition do
     {:ok, put_execution(r, release(%{r["execution"] | "progress" => progress}, "failed"))}
   end
 
-  defp mutate10(_, _, _, _), do: {:error, :unsupported_structural_operation}
+  defp mutate10(_, _, _, _), do: {:error, :unsupported_operation}
+
+  # The persisted denial of the call's exact binding, or nil.
+  defp reviewer_denial10(r, p, call) do
+    {:ok, hash} = Record.digest([p["run_id"], p["request_id"], "approval", p["call_id"]])
+    approval = get_in(r, ["execution", "progress", "approvals", "approval-" <> hash])
+
+    if Approval.denied?(approval) and
+         Map.take(approval, ~w(tool_name args schema_hash)) ===
+           Map.take(call["binding"] || %{}, ~w(tool_name args schema_hash)),
+       do: approval
+  end
 
   defp complete_delegate10(r, root, node, p) do
     target = %{
@@ -2047,11 +2144,11 @@ defmodule ExAgent.Continuation.Transition do
         else: :ok
       )
 
-  defp valid_pause_approvals?(r, approvals) do
+  defp valid_pause_approvals?(r, approvals, deferred?) do
     previous = Map.get(r["execution"]["progress"], "approvals", %{})
     added = Map.drop(approvals, Map.keys(previous))
 
-    map_size(added) > 0 and
+    (map_size(added) > 0 or deferred?) and
       Enum.all?(previous, fn {id, value} -> approvals[id] === value end) and
       Enum.all?(added, fn {_, a} ->
         is_nil(a["decision"]) and a["requested_revision"] == r["revision"] + 1
@@ -2076,13 +2173,16 @@ defmodule ExAgent.Continuation.Transition do
 
   defp delegation_phase?(_, _, _), do: false
 
+  # A decision is per call and never terminal: the run is ready once nothing
+  # is open. Plain approve/deny keep the 2.x three-key payload; an edit adds
+  # `args` and a denial may add `message`.
   defp decide(r, p, actor_id, now) do
     e = r["execution"]
     approval = get_in(e, ["progress", "approvals", p["approval_id"]])
+    extra = Map.drop(p, ~w(approval_id payload_hash decision))
 
     cond do
-      not Record.exact?(p, ~w(approval_id payload_hash decision)) or
-          p["decision"] not in ~w(approve deny) ->
+      not decision_payload?(p, extra) ->
         {:error, :invalid_command}
 
       e["state"] != "pending" ->
@@ -2098,19 +2198,25 @@ defmodule ExAgent.Continuation.Transition do
         {:error, :decision_conflict}
 
       true ->
-        decision = %{"action" => p["decision"], "actor_id" => actor_id, "at" => now}
+        {:ok, decision} = Approval.decision(p["decision"], actor_id, now, extra)
         e = put_in(e, ["progress", "approvals", p["approval_id"], "decision"], decision)
-
-        state =
-          cond do
-            p["decision"] == "deny" -> "denied"
-            Approval.pending_count(e["progress"]) == 0 -> "ready"
-            true -> "pending"
-          end
-
-        {:ok, put_execution(r, %{e | "state" => state})}
+        {:ok, put_execution(r, %{e | "state" => if(open?(e), do: "pending", else: "ready")})}
     end
   end
+
+  defp decision_payload?(p, extra) do
+    Record.exact?(p, ~w(approval_id payload_hash decision) ++ Map.keys(extra)) and
+      case {p["decision"], extra} do
+        {decision, extra} when decision in ~w(approve deny) and extra == %{} -> true
+        {"approve", %{"args" => args}} when map_size(extra) == 1 -> is_map(args)
+        {"deny", %{"message" => message}} when map_size(extra) == 1 -> Approval.message?(message)
+        _ -> false
+      end
+  end
+
+  # Undecided approvals or open deferrals keep a paused run pending.
+  defp open?(e),
+    do: Approval.pending_count(e["progress"]) > 0 or Deferral.count(e) > 0
 
   defp approvals_not_regressed(_, :delete, _), do: :ok
   defp approvals_not_regressed(_, _, operation) when operation in ~w(start decide), do: :ok

@@ -142,7 +142,7 @@ defmodule ExAgent.SequenceApprovalFixture do
     }
 
   def decide(store, record, id, action \\ :approve) do
-    ExAgent.Continuation.decide(store, "run", action,
+    ExAgent.Test.Review.decide(store, "run", action,
       record_id: record["record_id"],
       revision: record["revision"],
       operation_id: "decision-#{record["revision"]}",

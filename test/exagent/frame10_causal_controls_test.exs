@@ -1,6 +1,6 @@
 defmodule ExAgent.Frame10CausalControlsTest do
   use ExUnit.Case, async: false
-  alias ExAgent.{Store, Message, Continuation}
+  alias ExAgent.{Store, Message}
   alias ExAgent.Message.Part
   alias ExAgent.Continuation.{Record, Outcome, ToolEvidence, RequestData}
   alias ExAgent.Frame10OperationsFixture, as: F
@@ -317,7 +317,19 @@ defmodule ExAgent.Frame10CausalControlsTest do
       actor: :human
     ]
 
-    assert {:error, :unauthorized} = Continuation.decide(store, "conversation", :approve, options)
+    assert_raise ArgumentError,
+                 ~r/missing required Continuation.decide options: \[:authorize\]/,
+                 fn ->
+                   ExAgent.Test.Review.decide(store, "conversation", :approve, options)
+                 end
+
+    assert {:error, :unauthorized} =
+             ExAgent.Test.Review.decide(
+               store,
+               "conversation",
+               :approve,
+               options ++ [authorize: fn _, _, _ -> :deny end]
+             )
 
     reject(
       store,
@@ -346,7 +358,7 @@ defmodule ExAgent.Frame10CausalControlsTest do
           authorize: fn :human, :approve, _ -> {:ok, "admin-reviewer"} end
         )
 
-      assert {:ok, _} = Continuation.decide(store, "conversation", :approve, opts)
+      assert {:ok, _} = ExAgent.Test.Review.decide(store, "conversation", :approve, opts)
       {:ok, current} = Store.load_record(store, :agent, "conversation")
       assert {:ok, bytes} = Record.encode(current, {store.namespace, :agent, "conversation"})
       assert {:ok, ^current} = Record.decode(bytes, {store.namespace, :agent, "conversation"})

@@ -147,7 +147,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
                                                                          current ->
       if is_nil(approval["decision"]) do
         {:ok, %{record: next}} =
-          Continuation.decide(c.store, "flow", :approve,
+          ExAgent.Test.Review.decide(c.store, "flow", :approve,
             record_id: current["record_id"],
             revision: current["revision"],
             operation_id: "approve-#{current["revision"]}",
@@ -234,7 +234,8 @@ defmodule ExAgent.FlowApprovalDrainTest do
         revision: stopped["revision"],
         operation_id: "recover-#{stopped["revision"]}",
         actor: "host",
-        authorize: fn actor, _, _ -> {:ok, actor} end
+        authorize: fn actor, _, _ -> {:ok, actor} end,
+        diagnostics: true
       )
 
     ready

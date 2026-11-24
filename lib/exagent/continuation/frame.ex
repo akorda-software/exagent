@@ -655,7 +655,7 @@ defmodule ExAgent.Continuation.Frame do
                   end)
                 end)),
          true <-
-           e["state"] in ~w(claimed completed) or
+           e["state"] in ~w(claimed completed cancelled) or
              recovered_flow_drain11?(e) or
              (e["state"] in ~w(ready uncertain expired) and root["frontier"]["state"] == "open") or
              (e["state"] == "ready" and root["cursor"] == "empty") or
@@ -1206,7 +1206,9 @@ defmodule ExAgent.Continuation.Frame do
           c = batch["calls"][a["call_id"]]
 
           approval_binding?(record, batch, id, a) and c["binding"]["args"] === a["args"] and
-            (c["state"] in ~w(approval blocked) or ExAgent.Continuation.Approval.approved?(a))
+            (c["state"] in ~w(approval blocked) or ExAgent.Continuation.Approval.approved?(a) or
+               (ExAgent.Continuation.Approval.denied?(a) and c["state"] == "settled" and
+                  c["source"]["reason"] == "reviewer_denied"))
         end)
     end) and
       (record["execution"]["state"] != "pending" or
@@ -1925,7 +1927,11 @@ defmodule ExAgent.Continuation.Frame do
                 is_nil(bytes) ->
               {:halt, {:error, :continuation_outcome_unavailable}}
 
-            effect && effect["state"] == "confirmed" && is_nil(bytes) ->
+            # An open deferral is confirmed without a return until it is supplied.
+            effect && effect["state"] == "confirmed" && is_nil(bytes) &&
+                not (record["execution"]["state"] == "pending" and
+                       ExAgent.Continuation.Deferral.deferred?(effect) and
+                         effect["outcome"]["status"] == "deferred") ->
               {:halt, {:error, :continuation_outcome_unavailable}}
 
             bytes &&
@@ -2011,7 +2017,7 @@ defmodule ExAgent.Continuation.Frame do
     approvals = Map.get(record["execution"]["progress"], "approvals", %{})
 
     Enum.all?(approvals, fn {approval_id, approval} ->
-      if approval["run_id"] == frame["run_id"] and Approval.approved?(approval) do
+      if approval["run_id"] == frame["run_id"] and Approval.decided?(approval) do
         request =
           Enum.find_value(record["execution"]["effects"], fn {_, effect} ->
             id = effect["intent"]["call_id"]
@@ -2080,17 +2086,20 @@ defmodule ExAgent.Continuation.Frame do
         payload["schema_hash"] === frame["selected_tools"][call.tool_name] and
         part.tool_name === call.tool_name and
         effect["outcome"]["status"] === Atom.to_string(part.status) and
-        Outcome.valid?(data) and Outcome.hash(bytes) == {:ok, data["result_hash"]}
+        (Outcome.valid?(data) or Outcome.supplied?(data)) and
+        Outcome.hash(bytes) == {:ok, data["result_hash"]}
 
     case payload["phase"] do
       "pre_dispatch" ->
         base and part.status in [:validation_error, :denied, :not_executed, :unknown]
 
+      # Reviewed calls dispatch the approved arguments: the model's, or an
+      # edit's exact bytes. A denied call never has a dispatch intent.
       "dispatch" ->
         base and is_map(payload["args"]) and
           (is_nil(approval) or
              (Approval.approved?(approval) and
-                Record.digest(payload["args"]) == Record.digest(approval["args"])))
+                Record.digest(payload["args"]) == Record.digest(Approval.approved_args(approval))))
 
       _ ->
         false

@@ -347,7 +347,7 @@ defmodule FrameworkIntegrations.Cases do
     assert Host.counts(target.reference) == %{"request" => 1, "effect" => 0}
     store = target.continuation.store
     {:ok, pending} = Continuation.get(store, target.agent_id)
-    {:ok, [request]} = Continuation.pending_approvals(store, target.agent_id)
+    {:ok, [request]} = Continuation.pending(store, target.agent_id)
     {:ok, context} = Host.open(%{"session_ref" => target.reference, "access" => "owner"})
 
     approve_and_enqueue = fn ->

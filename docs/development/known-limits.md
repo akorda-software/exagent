@@ -120,6 +120,20 @@ los errores JSV. Está documentado en `guides/tools-and-output.md`.
 schema del registro ya admite, y construir el contenido desde ahí en `host_raw10`
 (revisión de K3, 2026-11-23).
 
+## Ventana anti-reuso de 64 runs
+
+**Causa:** desde K6 un `start` de agente conserva solo el último recibo de cada
+uno de los 64 runs anteriores más recientes (`Record.compact_receipts/1`), para
+que un Server duradero no acabe en `:receipt_limit`.
+**Tratamiento:** `start` rechaza los `run_id` y `continuation_id` de esos 64 runs
+(`:invalid_start`) y conserva sus recibos sin cambios. Un ID de un run más antiguo
+no se detecta como reutilizado, y el ACK perdido de una escritura de un run
+anterior ya compactado da `:conflict` en vez de un replay; se resuelve leyendo
+`get/2`. Documentado en el diseño §8 y en `guides/durability-and-approvals.md`.
+**Siguiente acción:** ninguna mientras los IDs del runtime sean aleatorios. Si un
+consumidor necesita deduplicar IDs propios más allá de 64 runs, medir el coste de
+una ventana configurable antes de ampliarla.
+
 ## Peticiones reescritas por capabilities en composiciones durables
 
 **Causa:** los frames 10/11 certifican cada petición de modelo de un paso contra

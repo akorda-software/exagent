@@ -44,9 +44,9 @@ Resolve executable configuration in trusted host code, never from browser/job JS
 |---|---|
 | `open(session)` | Authenticate and authorize the conversation. Return `{:ok, %{actor: authenticated_context, reference: opaque_host_reference}}` or an error. |
 | `live_target(context, action)` | Reauthorize `:view`, `:stream`, `:decision` or `:resume`. Resolve server, namespace, agent ID and PubSub; execution also supplies trusted prompt and options. Return `{:ok, target}` or an error. |
-| `authorize(context, actor, decision, requested)` | Enforce current authority over the exact persisted request. Return `{:ok, bounded_actor_id}` or an error; passed to `Server.decide/3`. |
+| `authorize(context, actor, decision, requested)` | Enforce current authority over the exact persisted request. Return `{:ok, bounded_actor_id}` or an error; passed to `Server.decide/4`. |
 | `present_history(history)` | Produce authorized, redacted text from `Server.history/1`. |
-| `present_approval(approval)` | Present the tool and arguments while preserving the bound payload hash. |
+| `present_approval(request)` | Present the tool and arguments of an `%ExAgent.Continuation.ApprovalRequest{}`. |
 | `job_target(reference)` | Authorize the service principal and resolve trusted agent, prompt, continuation and options for the opaque reference. Return `{:ok, target}` or an error. |
 
 Bind references to the authenticated tenant/owner. A queue reference selects work;
@@ -74,7 +74,7 @@ reconnect, `Server.events_since/2` with the last `ExAgent.Event.cursor/1`
 replays the events still in the Server's bounded buffer; on
 `{:error, {:cursor_expired, _}}`, query the state below.
 
-Mount/refresh query `Server.history/1`, `health/1` and `continuation/1`.
+Mount/refresh query `Server.history/1`, `health/1`, `continuation/1` and, while pending, `pending/1`.
 When the tracked request finishes, fails, pauses or is cancelled, the view
 reads those values again to replace provisional text and update the available approvals.
 Reconnect can recover current state even when notifications were lost. A restarted
@@ -83,10 +83,12 @@ Mount and refresh do not resume work automatically.
 
 ## Approval and resume
 
-An approval event carries the exact record ID, revision, approval ID, payload
-hash and per-view operation ID. The host authorizer and persisted compare-and-swap
-validate those values against the current pending request. Keep the operation ID
-stable while displaying that revision. A stale or lost reply requires refresh.
+The view keeps the requests from `Server.pending/1` in its server-side assigns.
+An approval event carries the record ID, revision, approval ID, payload hash and
+operation ID of one of them; the view submits that held request unchanged with
+`Server.decide/4`, and the host authorizer and the Store validate it against the
+current record. A request stays held, with its operation ID, while its approval
+is open, so repeating a lost reply replays it. A stale reply requires refresh.
 
 When another reviewer decides through the same Server, a view following that
 request reloads the persisted state and removes the completed approval. Refresh
@@ -116,7 +118,7 @@ approval request in the process that opened the transaction. Enqueue only if
 `reply.continuation` is present. Roll back on any error and keep the authorizer
 fast because it runs inside the transaction. See the [demo approval handler](https://github.com/akorda-software/exagent/blob/main/examples/approval_demo/demo.exs).
 
-`Server.decide/3` runs in the Server process. If you use it or use separate
+`Server.decide/4` runs in the Server process. If you use it or use separate
 backends, enqueue after the decision commits. To recover a missed wake-up,
 page through `Continuation.list_runs(store, %{status: :approved})` and enqueue
 the runs that still need delivery. Retrying a decision with a current continuation

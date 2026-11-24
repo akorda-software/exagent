@@ -181,7 +181,7 @@ defmodule ExAgent.Frame10OutputExhaustionTest do
           end)
 
         assert {:ok, _} =
-                 Continuation.decide(store, "conversation", :approve,
+                 ExAgent.Test.Review.decide(store, "conversation", :approve,
                    record_id: r["record_id"],
                    revision: r["revision"],
                    operation_id: "decision-#{i}",

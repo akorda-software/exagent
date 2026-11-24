@@ -89,7 +89,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     assert {:error, :continuation_pending} = Server.reset(server)
     assert {:ok, _} = Server.send_message(server, "queued")
     assert Server.health(server).pending == 1
-    {:ok, _} = Server.decide(server, :approve, decision(record))
+    {:ok, _} = ExAgent.Test.Review.server_decide(server, :approve, decision(record))
 
     assert {:ok, %{status: :succeeded, run_id: ^run_id, request_count: 4, tool_calls: 3}} =
              Server.resume(server, stream_text: true)
@@ -152,7 +152,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     assert :ok = Session.pause(session)
     assert :ok = Session.resume(session)
     {:ok, %{record: record}} = Server.continuation(server)
-    {:ok, _} = Server.decide(server, :approve, decision(record))
+    {:ok, _} = ExAgent.Test.Review.server_decide(server, :approve, decision(record))
     assert {:ok, %{status: :succeeded}} = Server.resume(server)
     {:ok, %{reference: reference, status: :completed}} = Session.continuation(session, "worker")
 
@@ -196,7 +196,10 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     assert_receive {:model, :child, 0}
     assert_receive {:native_mode, :native}
     {:ok, %{record: record}} = Continuation.get(store, "agent")
-    {:ok, %{record: approved}} = Continuation.decide(store, "agent", :approve, decision(record))
+
+    {:ok, %{record: approved}} =
+      ExAgent.Test.Review.decide(store, "agent", :approve, decision(record))
+
     reference = %{paused.continuation | revision: approved["revision"]}
 
     assert {:error, %{reason: :continuation_output_changed}} =
@@ -222,10 +225,11 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     refute_receive {:effect, "child-effect"}
   end
 
-  test "deny and cancel retain confirmed siblings and require reset across Server restart", %{
+  # A denial is per call and resumes; only cancel ends the tree.
+  test "cancel retains confirmed siblings and requires reset across Server restart", %{
     store: store
   } do
-    for action <- [:deny, :cancel] do
+    for action <- [:cancel] do
       opts = server_options(store, self()) |> Keyword.put(:agent_id, Atom.to_string(action))
       {:ok, server} = Server.start_link(opts)
       {:ok, %{status: :paused}} = Server.chat(server, "first")
@@ -240,7 +244,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
         |> Keyword.put(:operation_id, Atom.to_string(action))
         |> Keyword.put(:authorize, fn :host, _, _ -> {:ok, "human"} end)
 
-      assert {:ok, _} = Server.decide(server, action, command)
+      assert {:ok, _} = ExAgent.Test.Review.server_decide(server, action, command)
       assert Server.health(server).status == :reset_required
       assert Server.health(server).pending == 1
       assert {:error, :continuation_pending} = Server.chat(server, "blocked")

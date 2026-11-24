@@ -71,7 +71,8 @@ else
       revision: record["revision"],
       operation_id: "recover",
       actor: "host",
-      authorize: fn actor, _, _ -> {:ok, actor} end
+      authorize: fn actor, _, _ -> {:ok, actor} end,
+      diagnostics: true
     )
 
   "uncertain" = uncertain["execution"]["state"]

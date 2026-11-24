@@ -703,7 +703,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - Al desencolar se revalidan entrada e historia: un fallo produce un terminal `:run_failed` sin request al modelo.
 - *Server: controles.* `abort/2` cancela el trabajo actual (con continuación, también la pendiente) y
   `abort_run/3` solo el `run_id` activo (`:run_not_active`). También `set_model/3`, `reset/2`, `checkpoint/2`
-  (reintenta solo el guardado: `:ok | {:error, %CheckpointError{}} | {:error, :busy}`), `decide/3` y
+  (reintenta solo el guardado: `:ok | {:error, %CheckpointError{}} | {:error, :busy}`), `pending/1`,
+  `decide/4`, `supply_result/4` y
   `resume/2` (requieren `continuation:`; `:continuation_not_configured`, `{:continuation_not_ready, state}`).
   Los controles de IO aceptan solo `:timeout` (5 s; `:infinity` en `checkpoint/2`); `resume/2` nunca
   sobrescribe el `request_id` del run.
@@ -866,7 +867,8 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
 - `ExAgent.Continuation`: API administrativa pública (bandeja, consulta, decisiones, recuperación y poda).
-- `Continuation.ApprovalRequest`: struct público de una solicitud pendiente (`Inspect` oculta `:args`).
+- `Continuation.ApprovalRequest` y `Continuation.DeferredCall`: structs públicos de la bandeja, una aprobación pendiente o una llamada diferida abierta (`Inspect` oculta `:args` y `:meta`).
+- `Continuation.Approval` y `Continuation.Deferral` (internos): binding y decisión v1 de una aprobación; llamadas diferidas abiertas o sin confirmar de un Frame3.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
 - `Continuation.Transition` (interno): reducer cerrado de 48 operaciones con recibos e idempotencia por `operation_id`.
 - `Continuation.Writer` (interno): writer efímero por run, enlazado a la raíz. Serializa las transiciones y proyecta las reservas antes de cada IO.
@@ -902,30 +904,62 @@ referencia completa; si falta algún campo devuelve `:continuation_conflict` ant
 *API administrativa (`ExAgent.Continuation`, siempre sobre un `Store.Scope`).*
 | Función | Efecto | Retorno |
 |---|---|---|
-| `list_runs(store, %{status, limit 1..100 (50), after})` | Lee una página física con el mismo estado que `get/2` | `{:ok, %{runs: [%{id, status, revision, updated_at, pending_approvals}], cursor}}` |
-| `pending_approvals(store, id)` | Solicitudes sin decidir, ordenadas por `approval_id`, cada una con un `operation_id` nuevo | `{:ok, [%ApprovalRequest{}]}`; `[]` si el registro no está en `pending` |
-| `get(store, id)` | Consulta de datos; no autoriza nada | `{:ok, %{status, record, retryable_effects, historical_uncertainty}}` |
-| `decide(store, %ApprovalRequest{}, :approve \| :deny, actor:, authorize:)` | Decisión de la bandeja; antes de autorizar comprueba nombre y args frente a la revisión vigente | `{:ok, %{status, continuation \| nil, replayed}}` |
-| `decide(store, id, :approve \| :deny \| :cancel \| :expire, opts)` | Forma de bajo nivel: `record_id`, `revision`, `operation_id`, `actor`, `authorize` (+ `approval_id`, `payload_hash`) | `{:ok, %{record, receipt, replayed}}` |
+| `list_runs(store, %{status, limit 1..100 (50), after})` | Lee una página física con el mismo estado que `get/2` | `{:ok, %{runs: [%{id, status, revision, updated_at, pending}], cursor}}` |
+| `pending(store, id)` | Bandeja de un run leída de una sola revisión: aprobaciones sin decidir (orden de `approval_id`) y diferidas abiertas (orden de `effect_id`), cada una con un `operation_id` nuevo | `{:ok, [%ApprovalRequest{} \| %DeferredCall{}]}`; `[]` si no hay nada que resolver |
+| `get(store, id)` | Consulta de datos; no autoriza nada | `{:ok, %{status, kind, revision, record_id, run_id, pending, effects, retryable_effects, historical_uncertainty, record}}` |
+| `decide(store, %ApprovalRequest{}, decisión, actor:, authorize:, tool:)` | `:approve`, `{:approve, args: map}` (edición; exige `tool:`), `:deny`, `{:deny, message: texto}` o `:cancel`; antes de autorizar comprueba la solicitud frente al registro vigente | `admin_reply` |
+| `decide(store, id, :cancel \| :expire, opts)` | Forma por ID: `record_id`, `revision`, `operation_id`, `actor`, `authorize` | `admin_reply` |
+| `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable | `admin_reply` |
 | `retry_checkpoint(store, token)` | Reaplica exactamente la transición de datos fallida | igual que `Store.transition` |
 | `recover(store, id, opts)` | Revoca un claim con el lease vencido | intents sin resolver → `uncertain`; si no → `ready` o `expired` |
-| `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `validation_error`, `denied`, `failed`, `not_executed`) | `{:ok, %{record, receipt, replayed}}` |
+| `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `validation_error`, `denied`, `failed`, `not_executed`) | `admin_reply` |
 | `reconcile_model(store, id, effect_id, %{response, model_data}, opts + agent/continuation)` | Respuesta efectiva tras los hooks y estado portable; sin IO de modelo | ídem |
 | `retry_effect(store, id, binding, opts + accept_duplicate_risk: true, idempotency_key)` | Autoriza un intento nuevo enlazado; no ejecuta | ídem |
 | `acknowledge_history(store, id, opts + evidence_hash, allow_evidence_deletion: true)` | Permite borrar más tarde la incertidumbre histórica; no la resuelve | ídem |
 | `prune_page(store, before_ms, actor_id, query)` | Borra los terminales elegibles de una página | `{:ok, %{results: [{key, result}], cursor}}` |
 
+Cada mutación devuelve el mismo `admin_reply`: `%{status, revision, replayed, continuation, pending}`,
+con `record` y `receipt` solo si `diagnostics: true`. `continuation` es la referencia para reanudar
+solo cuando esta transición dejó la revisión vigente `ready` o `approved`; un replay nunca apunta a
+una revisión posterior.
+
 `authorize.(actor, operación, target)` debe devolver `{:ok, actor_id}` (texto de 1 a 512 bytes).
 Cualquier otro valor, excepción o throw se traduce en `:unauthorized`. Solo se persiste el `actor_id`.
-Las opciones se validan como keyword con claves conocidas y únicas antes de leer el registro.
+La operación distingue `:approve`, `:edit`, `:deny`, `:cancel`, `:expire`, `:supply_result` y las de
+recuperación, y el target lleva `original_args`, `args`, `message` y `result`. Las opciones se
+validan como keyword con claves conocidas, únicas y obligatorias antes de leer el registro; si no,
+`ArgumentError`. Un valor inválido del revisor (decisión, args, mensaje o resultado) devuelve un error.
+
+*Bandeja.* Las solicitudes de una misma lectura de `pending/2` se deciden en cualquier orden: cada
+una liga `record_id`, `approval_id` y `payload_hash` (o la diferida y su `deferred_hash`), no la
+revisión entera; la escritura compara la revisión que lee y un reintento con el mismo item
+reproduce su recibo. Una solicitud que ya no coincide da `:stale_request`, otro lifetime
+`:record_mismatch` y un item ya decidido `:decision_conflict`. `decisions` declara lo que acepta
+cada solicitud: `[:approve, :edit, :deny]` en el agente y `[:approve, :deny]` en Composition/Flow;
+lo demás, `:unsupported_decision`. Una edición exige la tool con el nombre y el fingerprint de
+schema de la solicitud (`:tool_mismatch`) y args que pasan su validación, la normalización JSON y
+`max_payload_bytes` (`{:invalid_args, errores}`); args iguales a los del modelo son una aprobación
+simple. Un deny lleva un mensaje de 1 a 4096 bytes (por defecto "The reviewer denied this tool
+call."). `Server.pending/1`, `Server.decide/4` (item o `:run`) y `Server.supply_result/4` delegan
+aquí; un item de otro agente o namespace da `:stale_request` sin IO.
+
+*Diferidas.* Una tool que devuelve `{:defer, meta}` o `{:defer, meta, kind: :external | :input}`
+pausa un run de agente (no un hijo delegado) con `:continuation`: el outcome confirmado
+`deferred` guarda `kind` y `meta` (objeto JSON ≤ 64 KiB, sujeto a la retención). `supply_result`
+liga el resultado a esa diferida; al reanudar, el after-hook corre una vez sobre el resultado y el
+callable no se vuelve a invocar. Sin continuación, o en un hijo, la llamada queda `:unknown` y el
+run falla con `{:deferral_unsupported, name}`. Composition y Flow no las admiten.
 
 *Estados.* Almacenados: `ready`, `claimed`, `pending`, `uncertain`, `completed`, `denied`,
 `expired` y `cancelled`; `failed` solo existe en Frame10/11. La consulta deriva dos más:
 `:executing` (claimed con un intent o callback sin confirmar; puede sobrevivir al worker) y
-`:approved` (ready con aprobaciones). El claim solo parte de `ready`. Una aprobación parcial
-mantiene `pending`, la última aprobación pasa a `ready` y un deny termina en `denied` sin
-inventar ToolReturns. `cancel`/`expire` cierran `ready`, `claimed` o `pending`; si hay un intent
-en vuelo, el resultado es `uncertain`.
+`:approved` (ready cuyo último recibo es `decide` o `supply_result`; tras `recover` o
+`reconcile` es `:ready`). El claim solo parte de `ready`. Una decisión parcial mantiene `pending`
+y la última pasa a `ready`. Un deny es por llamada y no termina el run, tampoco en registros 2.x
+pendientes: la llamada reanudada devuelve `:denied` con el mensaje y el modelo continúa; `denied`
+solo se lee de registros 2.x. `cancel`/`expire` cierran `ready`, `claimed` o `pending` en los
+tres frames; si hay un intent, un callback o una diferida `:external` sin confirmar, el resultado
+es `uncertain`. Una diferida `:external` cancelada aún admite `supply_result`, que la confirma.
 
 *Errores frecuentes.* `:conflict` (revisión), `:operation_conflict` (mismo `operation_id`
 con otro digest), `:record_mismatch` (otro lifetime), `:not_found`, `:invalid_command`,
@@ -933,11 +967,17 @@ con otro digest), `:record_mismatch` (otro lifetime), `:not_found`, `:invalid_co
 `:invalid_store_return`, `:unsupported_store_capability`, `:invalid_decision`,
 `:invalid_reconciliation`, `:invalid_model_reconciliation`, `:invalid_effect_retry`,
 `:invalid_checkpoint_token`, `:invalid_scan`, `:invalid_retention`,
-`:model_state_not_persistable` y `:model_state_not_restorable`. En registros estructurales:
-`:unsupported_structural_operation` e `:invalid_frame10_transition`.
+`:model_state_not_persistable`, `:model_state_not_restorable`, `:invalid_start` (IDs de un run
+reciente) y, en la bandeja, `:stale_request`, `:decision_conflict`, `:unsupported_decision`,
+`:tool_mismatch`, `{:invalid_args, _}` e `{:invalid_result, _}`. En registros estructurales,
+`:unsupported_operation` para una operación pública que no existe (`reconcile`,
+`reconcile_model`, `retry_effect`, `reset_snapshot`) e `:invalid_frame10_transition` para una
+transición del worker inválida.
 
-*Eventos y telemetría.* Server emite `:approval_requested`, `:run_paused` y `:approval_decided`
-con la referencia proyectada. La pausa confirmada cierra el intento con `:stop` (Telemetry y
+*Eventos y telemetría.* Server emite `:approval_requested` (con los items `pending` sin args),
+`:run_paused`, `:approval_decided` (`action`, `approval_id`, `call_id`, `tool_name`) y
+`:deferred_result_supplied` (`deferral_id`, `call_id`, `tool_name`, `status`) con la referencia
+proyectada; ninguno lleva args, mensajes, meta ni resultados. La pausa confirmada cierra el intento con `:stop` (Telemetry y
 span OTel) y el estado del resultado. Cada reanudación abre un intento nuevo correlacionado.
 
 *Formato persistido (contrato).* Cada clave física `agent:<id canónico>` guarda un único JSON:
@@ -956,13 +996,19 @@ solo guardan snapshots de Session; el envelope atómico no admite la clase `:ses
   `continuation_id`, `run_id` y `state`.
 - Approval v1: `id`, `run_id`, `call_id`, `tool_name`, los args efectivos tras los hooks,
   `schema_hash`, `definition`, `policy`, `requested_revision`, `payload_hash` y
-  `decision{action, actor_id, at}`.
+  `decision{action, actor_id, at}`; desde 3.0 una edición añade `args` y `args_hash` (digest
+  canónico) y un deny `message`. El intent de la tool se liga a los args aprobados.
+- Diferida: outcome confirmado con estado `deferred` y datos `{phase: "deferred",
+  deferral_version: 1, kind, meta}`; el resultado aportado es un raw con `deferred_hash` (digest de
+  esos datos), que la finalización descarta. Los lectores 2.x rechazan estos campos.
 - Token v1: `token_version`, `namespace`, `id`, `expected_revision` y `command`.
   Binding de reintento v1: `version`, `record_id`, `revision`, `run_id`, `node_id`, `effect_id`
   e `intent_hash`.
 - Frames vigentes: Frame3 para el agente (con `model_binding`, `children` y el ledger
   `scope_version` 2 en la raíz), Frame10 para Composition, Frame11 para Flow y `abort_frame_version` 2.
-- Límites: 8 MiB de JSON (menos la reserva de limpieza), ≤256 effects, ≤1024 recibos por lifetime,
+- Límites: 8 MiB de JSON (menos la reserva de limpieza), ≤256 effects, ≤1024 recibos por run (un
+  `start` de agente conserva solo el último recibo de cada uno de los 64 runs anteriores más
+  recientes y rechaza sus IDs),
   1 a 256 aprobaciones, IDs UTF-8 de 1 a 512 bytes, clave de idempotencia ASCII visible de 1 a 512
   bytes, binding de modelo ≤4096 B y tiempos en ms UTC dentro de 0..2^63-1. El token EFT (formato
   externo de Erlang) no supera `max_checkpoint_bytes`.
@@ -1006,7 +1052,11 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - Una fila CAS por ejecución con un reducer cerrado, solo datos, sin callbacks — descartados event sourcing, una tabla por frame y un motor de workflows.
 - Writer efímero enlazado a la raíz que desaparece mientras espera al humano — el callback `ask` bloqueado no sobrevive a una VM nueva.
 - `decide` solo persiste datos; reanudar es otro paso (`resume` o un job) — permite encolar en la misma transacción SQL que la decisión.
-- Bandeja `pending_approvals/2` + `decide(request)`, que compara la presentación con la revisión vigente — evita que cada consumidor reconstruya la identidad desde el JSON persistido.
+- Bandeja `pending/2` + `decide(request)`/`supply_result(call)`, con binding por item y no por revisión — evita que cada consumidor reconstruya la identidad desde el JSON persistido y permite decidir un lote leído una vez.
+- Un único `admin_reply` para toda mutación, con `record`/`receipt` solo en diagnóstico — el consumidor lee `status` y `continuation` sin depender del formato almacenado.
+- Deny por llamada que no termina el run; para parar, `:cancel` — el modelo puede adaptarse, como con un deny de política.
+- La decisión persistida liga la llamada aunque cambie la política vigente; la edición se revalida al reanudar — un registro alterado no puede ejecutar args sin digest ni saltarse la validación.
+- Compactación de recibos en `start` con ventana anti-reuso de 64 runs — una conversación duradera no tiene fin por recibos y la deduplicación sigue cubriendo los runs recientes.
 - `list_runs/2` filtra después de una página física, sin índice secundario — no hay que mantener consistencia al restaurar; un ámbito poco frecuente puede exigir muchas páginas.
 - `:executing` y `:claimed` comparten el predicado con `recover` — un solo cálculo de estado para la consulta y el listado.
 - Las raíces Composition/Flow exponen `retryable_effects: []` — sus transiciones no admiten retry ni reconcile, y se evita ofrecer una acción inviable.
@@ -1021,8 +1071,8 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 
 **Límites conocidos.**
 - No hay exactly-once ni rollback de efectos externos. Entre el ACK de `begin_effect` y la API externa puede perderse el fence: ese caso queda incierto.
-- Los recibos solo se acumulan durante todo el lifetime (también entre `start` sucesivos) hasta 1024. Una conversación duradera larga acaba en `:receipt_limit`.
-- Las raíces Composition y Flow no admiten `reconcile`, `reconcile_model` ni `retry_effect`. Además, Frame10/11 rechazan deny, cancel y expire administrativos, y solo se pueden borrar en `completed` o `failed`.
+- Un run admite 1024 recibos. Entre runs solo se conserva el último recibo de los 64 anteriores más recientes: reutilizar IDs de un run más antiguo no se detecta, y el ACK perdido de una escritura de un run anterior compactado da `:conflict` (se resuelve con `get/2`).
+- Las raíces Composition y Flow no admiten `reconcile`, `reconcile_model` ni `retry_effect` (`:unsupported_operation`), ni ediciones ni diferidas. Se borran en `completed`, `failed`, `cancelled` o `expired`.
 - Tras borrar un registro ya no se garantiza la deduplicación: un job que encuentra `:not_found` arranca un run nuevo.
 - `list_runs` no es un snapshot consistente. Las claves de otros namespaces cuentan para el límite de página.
 - Postgres usa `statement_timeout` y un timeout de transacción de 5 s fijos (`postgres.ex:406,413`). La DDL, los backups y la disponibilidad son responsabilidad de la aplicación.
@@ -1364,6 +1414,30 @@ Una entrada por decisión de contrato tomada desde la 3.0, la más reciente
 arriba. Formato: título con fecha, y luego problema, decisión, alternativas
 descartadas, impacto y migración, y evidencia (§2.2), en 5–15 líneas. Las
 decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/design-history.md).
+
+### 2026-11-24 — Aprobaciones y administración de continuaciones (K6)
+
+- **Problema:** dos formas de `decide` con retornos distintos (`%{status, continuation}` frente a
+  `%{record, receipt}`), `Server.decide/3` solo por ID, un deny que terminaba el run, aprobar o
+  denegar sin editar ni explicar, sin pausa para trabajo externo, Frame10/11 sin deny, cancel ni
+  expire, y recibos acumulados por lifetime hasta `:receipt_limit` en un Server duradero.
+- **Decisión:** bandeja `pending/2` (aprobaciones y diferidas de una revisión) con binding por item;
+  `admin_reply` único; decisiones ricas (`{:approve, args:}`, `{:deny, message:}`) declaradas en
+  `decisions`, persistidas con digest y ligadas al intent; deny por llamada; `{:defer, meta}` +
+  `supply_result/4` en Frame3 raíz; administración uniforme de Frame10/11 con
+  `:unsupported_operation`; `get/2.effects` tipado; recibos ≤1024 por run y compactación en `start`
+  con ventana anti-reuso de 64 runs; opciones inválidas → `ArgumentError`.
+- **Alternativas:** versión nueva de record/frame (rompe la lectura 2.x sin necesidad: los campos
+  nuevos son aditivos y los lectores antiguos los rechazan); binding por revisión completa (impide
+  decidir un lote leído una vez); reescribir la llamada del modelo con los args editados (falsea la
+  historia); anti-reuso ilimitado (sin cota de recibos).
+- **Impacto y migración:** siete rupturas en `[Unreleased]` del changelog y `guides/migration.md`.
+  Sin versiones nuevas de record, execution ni frame; 2.0–2.3 se restauran (fixtures 2.3 Frame3 y
+  Flow pendientes y Server con 1020 recibos). Fuera de alcance (3.x): editar en Frame10/11,
+  diferidas en Composition/Flow, `Tool.new(kind: :external)`, `expires_at`, `decide_many`.
+- **Evidencia:** `continuation_decisions_test.exs` (C3a manipulación primero),
+  `continuation_deferral_test.exs`, `continuation_inbox_test.exs`, `structural_admin_test.exs`,
+  `published_continuation_restore_test.exs` y `event_stream_contract_test.exs`.
 
 ### 2026-11-24 — Salida tipada y resultado terminal (K7.6)
 

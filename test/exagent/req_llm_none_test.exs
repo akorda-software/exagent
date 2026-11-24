@@ -283,7 +283,7 @@ defmodule ExAgent.ReqLLMNoneTest do
       [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
       {:ok, %{record: approved}} =
-        ExAgent.Continuation.decide(
+        ExAgent.Test.Review.decide(
           store,
           "conversation",
           :approve,
@@ -339,7 +339,8 @@ defmodule ExAgent.ReqLLMNoneTest do
         actor: :host,
         authorize: fn :host, _, _ -> {:ok, "operator"} end,
         idempotency_key: "none-key",
-        accept_duplicate_risk: true
+        accept_duplicate_risk: true,
+        diagnostics: true
       ]
 
       assert {:error, _} =
@@ -495,7 +496,8 @@ defmodule ExAgent.ReqLLMNoneTest do
       revision: record["revision"],
       operation_id: op,
       actor: :host,
-      authorize: fn :host, _, _ -> {:ok, "operator"} end
+      authorize: fn :host, _, _ -> {:ok, "operator"} end,
+      diagnostics: true
     ]
 
   test "none Ecto-tool and empty-start arguments remain schema-authoritative with terminal/loss negatives" do

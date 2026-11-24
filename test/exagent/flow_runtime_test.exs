@@ -526,7 +526,7 @@ defmodule ExAgent.FlowRuntimeTest do
     record =
       Enum.reduce(Map.keys(record["execution"]["progress"]["approvals"]), record, fn id, r ->
         {:ok, %{record: next}} =
-          ExAgent.Continuation.decide(c.store, "flow", :approve,
+          ExAgent.Test.Review.decide(c.store, "flow", :approve,
             record_id: r["record_id"],
             revision: r["revision"],
             operation_id: "approve-#{r["revision"]}",
@@ -849,7 +849,8 @@ defmodule ExAgent.FlowRuntimeTest do
           record_id: record["record_id"],
           revision: record["revision"],
           actor: "host",
-          authorize: fn actor, _, _ -> {:ok, actor} end
+          authorize: fn actor, _, _ -> {:ok, actor} end,
+          diagnostics: true
         ]
 
         {:ok, %{record: uncertain}} =
@@ -880,10 +881,10 @@ defmodule ExAgent.FlowRuntimeTest do
             accept_duplicate_risk: true
           )
 
-        assert {:error, :invalid_frame10_transition} =
+        assert {:error, :unsupported_operation} =
                  Continuation.retry_effect(c.store, "flow", binding, retry_options)
 
-        assert {:error, :invalid_frame10_transition} =
+        assert {:error, :unsupported_operation} =
                  Continuation.reconcile(
                    c.store,
                    "flow",

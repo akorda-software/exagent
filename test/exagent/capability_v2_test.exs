@@ -146,7 +146,7 @@ defmodule ExAgent.CapabilityV2Test do
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     {:ok, %{record: approved}} =
-      Continuation.decide(store, reference.id, :approve,
+      ExAgent.Test.Review.decide(store, reference.id, :approve,
         record_id: record["record_id"],
         revision: record["revision"],
         operation_id: "approve",

@@ -26,11 +26,15 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   guard. En el check de K7.6 también falló el caso de VM nueva «wrapper
   admission ACK without settlement stays uncertain» de
   `delegation_runtime_test.exs`; ambos archivos pasaron dos veces aislados.
-  La atribución a carga sigue sin confirmar. Repetir en G2 con la máquina
-  descargada.
+  K6 reprodujo la expiración del lease de 1 s en esa fixture y conservó la
+  espera a expiración en la prueba corregida. Repetir en G2 sin carga externa.
 - **Fase actual:** N1, N2, K0–K5, K7.1–K7.4, K7.6 y K9 integradas, junto con
-  K8 W1/W2/W4/W5 y F4 E1–E3 y prompt del juez. K6 está en su copia aislada.
-  Después de K6 siguen F3.2 y K8 W3/W6. Gemini (K7.5) pasa a 3.1.
+  K8 W1/W2/W4/W5 y F4 E1–E3 y prompt del juez. K6 C1–C5 implementados;
+  la demo C6 sigue pendiente. Siguen F3.2 y K8 W3/W6. Gemini (K7.5) pasa a 3.1.
+- **Verificación conjunta de K6 y F4 en main (2026-11-24):**
+  `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
+  ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
+  pasaron en `.exagent-local/checks/20261124T105853Z-795943/`.
 - **Verificación de F4 en main (2026-11-24):** `bin/check --partitions 9`,
   2.347 pruebas pasadas, 36 excluidas, incluidos los casos de Flow que
   fallaron en la copia. ExDoc, enlaces, identidad y aislamiento del paquete
@@ -48,11 +52,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K0 Retirada de legado | hecho |
 | N2 Higiene del código | hecho |
 | K1 Frontera de configuración | hecho (callbacks de streaming en `deps` retirados en K5) |
-| K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: K6; perfil MCP stdio: G3) |
+| K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; perfil MCP stdio: G3) |
 | K3 Contrato de tools y validación | hecho (C4, aprobación antes del despacho, pasa a 3.1) |
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11 pasan a 3.1) |
-| K6 Aprobación e interrupciones v2 | pendiente |
+| K6 Aprobación e interrupciones v2 | hecho, cortes C1–C5 (C6, demo de aprobación: pendiente) |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1, W2, W4 y W5 implementados; W3 y W6 tras K6 |
 | K9 Runtime con estado | hecho |
@@ -253,7 +257,7 @@ las correcciones), tests de Fallback y Server actualizados y
 `.exagent-local/checks/lane-rk2/20261124T095212Z-266340/` (2274 tests en
 verde; `package-match` falló solo por los metadatos de `hex.build` en tmpfs,
 con miembros y modos iguales, y `package-isolation` pasó a mano).
-**Pendiente:** errores administrativos de `Continuation` (K6). El perfil de
+**Pendiente:** los errores administrativos de `Continuation` se cerraron en K6. El perfil de
 protocolo stdio sigue en `2024-11-05` y su `initialize` no se valida como el de
 HTTP hasta tener evidencia con servidores reales (G3). La rama fallida de un
 Flow proyectada como `"running"` y el `ArgumentError` para opciones de workflow
@@ -520,28 +524,85 @@ excluidas y 0 fallos. `package-match` falló solo por las cabeceras del archivo
 («Member contents and modes match», orden de directorio en tmpfs);
 `package-isolation` se ejecutó a mano y pasó.
 
-### K6. Aprobación e interrupciones v2 — pendiente
+### K6. Aprobación e interrupciones v2 — hecho, cortes C1–C5 (2026-11-24)
 
 Propuesta: [specs/K6-approvals.md](specs/K6-approvals.md).
 
-- **`decide/4`:** un único retorno, `%{status, continuation}` más
-  `record`/`receipt` opcionales. `Server.decide/3` acepta `ApprovalRequest`
-  (A5).
-- **Decisiones ricas:** `{:approve, args: editados}` y `{:deny, message: …}`
-  que ve el modelo, y decisión por llamada dentro de un lote paralelo
-  (I:pydantic-ai 6, I:elixir-ecosystem 8).
-- **Tools externas diferidas:** la tool devuelve `{:defer, meta}` y
-  `Continuation.supply_result/4` aporta el resultado, también para preguntas al
-  usuario.
-- **Acciones administrativas uniformes:** deny, cancel, expire y prune en
-  Frame10/11; si alguna no existe, `pending_approvals` declara cuáles sí (A5).
-- **`get/2`:** proyección tipada de la evidencia (`effects: [%{effect_id,
-  kind, tool_name, call_id, phase, state}]`). `record` queda solo para
-  diagnóstico.
-- **Recibos acotados por lifetime:** se compactan en `start`. `:approved` se
-  deriva del último recibo. `ApprovalRequest` incluye `run_id` y `call_id`.
-- **Cierre:** el demo de aprobación cubre editar, denegar con mensaje y aportar
-  un resultado externo tras reiniciar la VM.
+**Hecho:**
+- **C1. Bandeja y retorno.** `Continuation.pending/2` (sustituye a
+  `pending_approvals/2`) devuelve `ApprovalRequest` y `DeferredCall` de una
+  revisión, con binding por item: las solicitudes de una lectura se deciden en
+  cualquier orden (escritura nueva con la revisión leída, replay con la del
+  recibo). Toda mutación devuelve `admin_reply` (`status revision replayed
+  continuation pending`; `record`/`receipt` con `diagnostics: true`);
+  `:approved` sale del último recibo. `Server.pending/1`, `Server.decide/4` (item
+  o `:run`) y `Server.supply_result/4`, con `:stale_request` sin IO para un item
+  ajeno. Opciones inválidas → `ArgumentError`.
+- **C2. Frame10/11.** Deny por llamada (con mensaje), cancel, expire y poda de
+  raíces canceladas o expiradas; `reconcile`, `reconcile_model`, `retry_effect`
+  y `reset_snapshot` → `:unsupported_operation`. La evidencia estructural
+  acepta el estado `cancelled`.
+- **C5. Proyección y compactación.** `get/2` añade `effects` tipados sin args
+  (incluidos los de modelo), `kind`, `revision`, `record_id`, `run_id` y
+  `pending`. Recibos ≤1024 por run; `start` conserva el último de los 64 runs
+  anteriores más recientes y rechaza sus IDs (`:invalid_start`).
+- **C3. Decisiones ricas.** `{:approve, args:}` (con `tool:`; nombre, fingerprint,
+  validación, normalización y `max_payload_bytes`), `{:deny, message:}` y
+  `:cancel`; `decisions` declara lo admitido. La decisión persistida lleva
+  `args`/`args_hash` o `message`, liga el intent a los args aprobados y se
+  revalida al reanudar (`{:tool_approval_failed, n, {:invalid_args, _}}` y
+  `:not_executed`). Deny por llamada no termina el run, tampoco en registros 2.x.
+  El callback síncrono `:approve` y `Permissions.resolve/3` aceptan las mismas
+  decisiones.
+- **C4. Diferidas.** `{:defer, meta}`/`{:defer, meta, kind:}` en un run de agente
+  raíz con continuación; `supply_result/4` liga el resultado por
+  `deferred_hash` y el callable no se repite; cancelar una `:external` abierta
+  deja `:uncertain`. Sin continuación o en un hijo: `{:deferral_unsupported, n}`
+  y llamada `:unknown`. Eventos `:approval_decided` (`action`, `approval_id`,
+  `call_id`, `tool_name`), `:deferred_result_supplied` y `pending` en
+  `:approval_requested`, sin args, mensajes, meta ni resultados.
+- Sin versiones nuevas de record, execution ni frame. Fixtures 2.3 nuevas
+  generadas con el código 2.3.0 publicado: `agent.json` (Frame3 `pending` con dos
+  aprobaciones) y `receipts.json` (Server con 1020 recibos, el último registro
+  completado antes de que 2.3.0 falle por `:receipt_limit`; 1024 exactos no se
+  alcanzan por la reserva de limpieza). La Flow `pending` ya existía.
+
+**Pendiente:** C6, el demo `examples/approval_demo` con edición, deny con
+mensaje y resultado externo tras reiniciar: exige navegador y dependencias
+descargadas, así que no cabe en el gate offline; el demo actual ya usa
+`pending/2` + `decide/4`. La receta LiveView (`examples/continuation_integrations`)
+se migró a `Server.pending/1` + `Server.decide/4`, pero su gate
+(`test/support/framework_integrations/run.py`, Phoenix y PostgreSQL) no se ha
+ejecutado. Fuera de alcance (3.x): `notify_model`, editar en Frame10/11,
+diferidas en Composition/Flow, `Tool.new(kind: :external)`, `Tools.ask_user/1`,
+`expires_at` por solicitud, `decide_many` y elicitación MCP.
+
+**Evidencia:** `continuation_decisions_test.exs` (C3a: manipular
+`decision.args` sin y con digest falla antes de IO, bytes intactos; C3b: lote
+editar/denegar/permitir tras reinicio de Store y tools, args editados una vez;
+C3c: validación de ediciones y de la decisión persistida),
+`continuation_deferral_test.exs` (C4a–d), `continuation_inbox_test.exs` (C1,
+C5a con 2.000 turnos de Server, C5b, C5d), `structural_admin_test.exs` (C2) y
+`published_continuation_restore_test.exs` (2.3 Frame3 y árbol con deny, Flow
+y Sequence con deny, cancel/expire/poda de Flow, Server con 1020 recibos que
+arranca turno). El catálogo Event v2 y el stream tipado conservan el origen de
+los argumentos y los identificadores de la bandeja; la prueba de redacción
+comprueba mensajes, args, meta y resultados. La suite focal de siete archivos
+pasó 73 pruebas. En la prueba de delegación entre VMs se reprodujo
+`:unconfirmed_continuation_worker` con un lease de 1 s: el lease limita el
+plazo del worker y bajo carga podía vencer antes de `call_wrap`. La fixture
+usa 30 s y espera la expiración real antes de recuperar. El archivo pasó
+aislado dos veces (7/7) y dentro de la suite particionada.
+
+`bin/check --partitions 9`, carril `lane-k6b`, evidencia en
+`.exagent-local/checks/lane-k6b/20261124T105030Z-724505/`: 2.365 pasadas, 36 excluidas,
+cero fallos en las nueve particiones. Formato, compilación y sondas pasaron.
+El comando salió con 1 en ExDoc por tres referencias al tipo oculto de Store.
+Se corrigieron a `Store.scoped()` y se declaró `:deferred` en el tipo
+`ToolReturn.status()`. Después pasaron 35 pruebas, formato, ExDoc estricto,
+enlaces y aislamiento del paquete. La comparación con un snapshot corregido
+dio igualdad de miembros, contenido y modos, con orden distinto en el tar y
+la lista de ficheros de los metadatos de Hex en tmpfs.
 
 ### K7. Modelos multiproveedor — hecho, K7.1–K7.4 y K7.6 (2026-11-24)
 

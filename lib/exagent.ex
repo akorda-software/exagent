@@ -430,9 +430,9 @@ defmodule ExAgent do
   | `:text_delta`, `:thinking_delta` | `step`, `text` (provisional, every request) |
   | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
   | `:model_response` | `step`, `response` (the accepted `%ExAgent.Message.Response{}`) |
-  | `:tool_call_started` | `step`, `call` (the validated, authorized `%Part.ToolCall{}`) |
+  | `:tool_call_started` | `step`, `call` (the validated, authorized `%Part.ToolCall{}`), `args_source` (`:model` or `:reviewer`) |
   | `:tool_call_finished` | `step`, `return` (`%Part.ToolReturn{}`), `duration_ms`, `duration_measured` |
-  | `:approval_requested` | `continuation` (root run paused for a persisted approval) |
+  | `:approval_requested` | `continuation`, `pending` (identifiers of approvals and deferred calls) |
   | `:run_step_finished` | `step`, `outcome` (`:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`) |
 
   Every started step finishes once, before the terminal, also on pause and

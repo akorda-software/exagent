@@ -106,7 +106,7 @@ so submissions have no `:timeout`. Usage limits come from the agent definition.
 | --- | --- | --- |
 | `:idle` | No run is active; queued turns start in order. | a submission |
 | `:running` | One owned worker runs. `chat/3`, `set_model/3` and `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue. | the run's terminal |
-| `:paused` | A durable continuation waits for a decision. | `decide/3`, then `resume/2`, or `abort/2` |
+| `:paused` | A durable continuation waits for a decision or a deferred result. | `decide/4` or `supply_result/4`, then `resume/2`, or `abort/2` |
 | `:blocked` | The durable continuation needs recovery: its record is claimed or uncertain, its save is unconfirmed or a continuation run failed. | `checkpoint/2`, `resume/2` on a ready record, or `abort/2` |
 | `:reset_required` | The restored history ends in an unanswered tool batch. | `reset/2` or `abort/2` |
 
@@ -233,7 +233,7 @@ A run publishes the same elements as `ExAgent.run_stream/3`, projected to JSON
 by `ExAgent.Event.payload/2`: `:run_started` (with the prompt),
 `:run_step_started`, `:text_delta` and `:thinking_delta` (only with
 `stream_text: true`), `:tool_call_delta` (only with `tool_call_deltas: true`),
-`:model_response`, `:tool_call_started` (`tool_name`, `tool_call_id`, `args`),
+`:model_response`, `:tool_call_started` (`tool_name`, `tool_call_id`, `args`, `args_source`),
 `:tool_call_finished` (`status`, `content`, `duration_ms`),
 `:approval_requested` and `:run_step_finished` (`step`, `outcome`), then one
 terminal: `:run_finished`, `:run_paused` or `:run_failed`. A terminal result
@@ -308,9 +308,9 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:text_delta`, `:thinking_delta` | `step`, `text` |
 | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
 | `:model_response` | `step`, `response` (the accepted response) |
-| `:tool_call_started` | `step`, `call` (validated and authorized) |
+| `:tool_call_started` | `step`, `call` (validated and authorized), `args_source` (`:model` or `:reviewer`) |
 | `:tool_call_finished` | `step`, `return`, `duration_ms`, `duration_measured` |
-| `:approval_requested` | `continuation` |
+| `:approval_requested` | `continuation`, `pending` (item identifiers) |
 | `:run_step_finished` | `step`, `outcome`: `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed` |
 
 Keep a catch-all clause: new element types can be added. Every started step

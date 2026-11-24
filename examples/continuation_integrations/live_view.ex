@@ -4,8 +4,9 @@ defmodule ExAgent.Examples.ContinuationLive do
 
       use ExAgent.Examples.ContinuationLive, host: MyApp.ContinuationHost
 
-  The host implements `open/1`, `live_target/2`, `authorize/4` and
-  `present_history/1` and `present_approval/1`. Session authentication, namespace ownership, prompt,
+  The host implements `open/1`, `live_target/2`, `authorize/4`,
+  `present_history/1` and `present_approval/1` (which receives an
+  `%ExAgent.Continuation.ApprovalRequest{}`). Session authentication, namespace ownership, prompt,
   fresh run options and server resolution belong to that host. Neither client
   params nor PubSub payloads resolve configuration or grant authority.
   Supply a PID or a name that resolves to the same Server throughout an event.
@@ -13,9 +14,14 @@ defmodule ExAgent.Examples.ContinuationLive do
   Views following the same request refresh on a Server approval decision.
   Refresh explicitly for decisions made directly through `Continuation.decide/4`
   or when the view is not following the request.
+
+  Pending requests from `Server.pending/1` stay in the socket assigns, on the
+  server. A click only selects one of them; the decision submits the held
+  request unchanged, so a retry after a lost reply repeats its operation ID.
   """
   use Phoenix.Component
   alias ExAgent.{Event, Server}
+  alias ExAgent.Continuation.ApprovalRequest
   alias Phoenix.LiveView
   require Phoenix.LiveView
 
@@ -97,20 +103,17 @@ defmodule ExAgent.Examples.ContinuationLive do
 
   def event(host, "approve", params, socket) do
     with {:ok, target, _health} <- resolve(socket, host, :decision),
-         {:ok, %{status: :pending, record: record}} <- Server.continuation(target.server),
-         {:ok, binding} <- decision_binding(record, params, socket.assigns.approvals) do
+         {:ok, request} <- held_request(params, socket.assigns.approvals) do
       context = socket.private.exagent_integration.context
 
-      opts =
-        binding ++
-          [
-            actor: context.actor,
-            authorize: fn actor, decision, requested ->
-              host.authorize(context, actor, decision, requested)
-            end
-          ]
+      opts = [
+        actor: context.actor,
+        authorize: fn actor, decision, requested ->
+          host.authorize(context, actor, decision, requested)
+        end
+      ]
 
-      case Server.decide(target.server, :approve, opts) do
+      case Server.decide(target.server, request, :approve, opts) do
         {:ok, _} ->
           {:noreply, socket |> assign(:notice, "approved") |> refresh(host)}
 
@@ -227,7 +230,7 @@ defmodule ExAgent.Examples.ContinuationLive do
         text: host.present_history(history),
         request_id:
           if(record, do: record["execution"]["request_id"], else: socket.assigns.request_id),
-        approvals: approval_views(record, socket.assigns.approvals, host)
+        approvals: approval_views(status, target.server, socket.assigns.approvals, host)
       )
     else
       _ -> assign(socket, authorized: false, notice: "unauthorized", approvals: [], text: "")
@@ -267,49 +270,45 @@ defmodule ExAgent.Examples.ContinuationLive do
       else: :ok
   end
 
-  defp approval_views(nil, _, _), do: []
+  # A request already shown keeps its operation ID while its approval is open.
+  defp approval_views(:pending, server, old, host) do
+    case Server.pending(server) do
+      {:ok, items} ->
+        for %ApprovalRequest{} = request <- items do
+          request =
+            case Enum.find(old, &same_approval?(&1.request, request)) do
+              %{request: previous} -> previous
+              nil -> request
+            end
 
-  defp approval_views(record, old, host) do
-    for {id, approval} <- Map.get(record["execution"]["progress"], "approvals", %{}),
-        is_nil(approval["decision"]) do
-      previous = Enum.find(old, &(&1.approval_id == id && &1.revision == record["revision"]))
+          %{request: request, summary: host.present_approval(request)}
+        end
 
-      %{
-        record_id: record["record_id"],
-        revision: record["revision"],
-        approval_id: id,
-        payload_hash: approval["payload_hash"],
-        summary: host.present_approval(approval),
-        operation_id:
-          if(previous,
-            do: previous.operation_id,
-            else: "live_" <> Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
-          )
-      }
+      _ ->
+        []
     end
   end
 
-  defp decision_binding(record, params, visible) do
+  defp approval_views(_status, _server, _old, _host), do: []
+
+  defp same_approval?(a, b),
+    do:
+      {a.record_id, a.approval_id, a.payload_hash} == {b.record_id, b.approval_id, b.payload_hash}
+
+  defp held_request(params, visible) do
     keys = ~w(approval_id operation_id payload_hash record_id revision)
 
     with true <- Enum.sort(Map.keys(params)) == keys,
          value when is_binary(value) and byte_size(value) <= 20 <- params["revision"],
          {revision, ""} <- Integer.parse(value),
-         true <- revision == record["revision"] && params["record_id"] == record["record_id"],
-         binding when not is_nil(binding) <-
-           Enum.find(visible, fn binding ->
-             binding.record_id == params["record_id"] && binding.revision == revision &&
-               binding.approval_id == params["approval_id"] &&
-               binding.payload_hash == params["payload_hash"] &&
-               binding.operation_id == params["operation_id"]
-           end),
-         approval when is_map(approval) <-
-           record["execution"]["progress"]["approvals"][binding.approval_id],
-         true <- is_nil(approval["decision"]) && approval["payload_hash"] == binding.payload_hash do
-      {:ok,
-       binding
-       |> Map.take([:record_id, :revision, :approval_id, :payload_hash, :operation_id])
-       |> Map.to_list()}
+         %{request: request} <-
+           Enum.find(visible, fn %{request: r} ->
+             r.record_id == params["record_id"] && r.revision == revision &&
+               r.approval_id == params["approval_id"] &&
+               r.payload_hash == params["payload_hash"] &&
+               r.operation_id == params["operation_id"]
+           end) do
+      {:ok, request}
     else
       _ -> {:error, :stale_decision}
     end
@@ -329,10 +328,10 @@ defmodule ExAgent.Examples.ContinuationLive do
         <button id="run" phx-click="run">Run host template</button>
         <button id="refresh" phx-click="refresh">Refresh persisted state</button>
         <button id="resume" phx-click="resume" disabled={@resuming}>Resume approved run</button>
-        <button :for={approval <- @approvals} id={"approve-" <> approval.approval_id} phx-click="approve"
-          phx-value-record_id={approval.record_id} phx-value-revision={approval.revision}
-          phx-value-approval_id={approval.approval_id} phx-value-payload_hash={approval.payload_hash}
-          phx-value-operation_id={approval.operation_id}>Approve: {approval.summary}</button>
+        <button :for={%{request: r} = approval <- @approvals} id={"approve-" <> r.approval_id}
+          phx-click="approve" phx-value-record_id={r.record_id} phx-value-revision={r.revision}
+          phx-value-approval_id={r.approval_id} phx-value-payload_hash={r.payload_hash}
+          phx-value-operation_id={r.operation_id}>Approve: {approval.summary}</button>
       </div>
     </main>
     """

@@ -23,7 +23,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
          true <-
            terminal or
              Enum.all?(Map.get(record["execution"]["progress"], "approvals", %{}), fn {_, a} ->
-               ExAgent.Continuation.Approval.approved?(a)
+               ExAgent.Continuation.Approval.decided?(a)
              end),
          true <-
            terminal or
@@ -258,7 +258,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
 
     if e["state"] == "ready" and root["cursor"] == "running" and (paused? or open?) and
          not Record.unresolved?(e) and (not paused? or approvals != %{}) and
-         Enum.all?(approvals, fn {_, a} -> ExAgent.Continuation.Approval.approved?(a) end) and
+         Enum.all?(approvals, fn {_, a} -> ExAgent.Continuation.Approval.decided?(a) end) and
          Enum.all?(root["children"], fn {_, n} ->
            n["status"] in ~w(completed suspended running)
          end) do

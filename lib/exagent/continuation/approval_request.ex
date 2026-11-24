@@ -1,10 +1,17 @@
 defmodule ExAgent.Continuation.ApprovalRequest do
   @moduledoc """
-  A pending tool decision read from a trusted scoped Store.
+  A pending tool decision read from a trusted scoped Store by
+  `ExAgent.Continuation.pending/2`.
 
   Present `:tool_name` and `:args` only to an authorized reviewer. Keep the
   request server-side and pass that same value to `ExAgent.Continuation.decide/4`
   when submitting or retrying a decision. Its identity is not an authorization.
+
+  `:run_id` and `:call_id` identify the call inside the run, `:definition` is
+  the `%{"id", "version"}` reference of the agent that requested it and
+  `:decisions` lists what this request accepts: `:approve`, `:edit` (approve
+  with replacement arguments) and `:deny`. Composition and Flow calls accept
+  only `[:approve, :deny]`.
 
   Ordinary inspection omits `:args`. An authorized review interface can read
   them through `request.args`. Run histories and stored records can also
@@ -19,8 +26,29 @@ defmodule ExAgent.Continuation.ApprovalRequest do
     :approval_id,
     :payload_hash,
     :operation_id,
+    :run_id,
+    :call_id,
     :tool_name,
-    :args
+    :args,
+    :definition,
+    :decisions
   ]
   defstruct @enforce_keys
+
+  @type decision_kind :: :approve | :edit | :deny
+  @type t :: %__MODULE__{
+          id: String.t(),
+          namespace: String.t(),
+          record_id: String.t(),
+          revision: pos_integer(),
+          approval_id: String.t(),
+          payload_hash: String.t(),
+          operation_id: String.t(),
+          run_id: String.t(),
+          call_id: String.t(),
+          tool_name: String.t(),
+          args: map(),
+          definition: %{String.t() => String.t()},
+          decisions: [decision_kind()]
+        }
 end

@@ -491,17 +491,13 @@ defmodule ExAgent.ReqLLMProfileContractTest do
 
     {:ok, %{record: record}} = Continuation.get(store, "conversation")
     assert get_in(record, path) == v1
-    [{approval_id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+    {:ok, [request]} = Continuation.pending(store, "conversation")
 
     {:ok, %{record: approved}} =
-      Continuation.decide(store, "conversation", :approve,
-        record_id: record["record_id"],
-        revision: record["revision"],
-        operation_id: "approve",
+      Continuation.decide(store, request, :approve,
         actor: :host,
         authorize: fn :host, _, _ -> {:ok, "operator"} end,
-        approval_id: approval_id,
-        payload_hash: approval["payload_hash"]
+        diagnostics: true
       )
 
     reference = %{paused.continuation | revision: approved["revision"]}

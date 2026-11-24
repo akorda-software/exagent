@@ -109,7 +109,8 @@ defmodule ExAgent.ContinuationRetryTest do
       operation_id: "retry-tool",
       actor: :host,
       authorize: &authorize/3,
-      idempotency_key: "tool-key"
+      idempotency_key: "tool-key",
+      diagnostics: true
     ]
 
     assert {:error, :invalid_effect_retry} =
@@ -117,13 +118,14 @@ defmodule ExAgent.ContinuationRetryTest do
 
     opts = Keyword.put(opts, :accept_duplicate_risk, true)
 
-    assert {:error, :invalid_effect_retry} =
-             Continuation.retry_effect(
-               store,
-               "conversation",
-               binding,
-               opts ++ [accept_duplicate_risk: false]
-             )
+    assert_raise ArgumentError, ~r/duplicate Continuation.retry_effect options/, fn ->
+      Continuation.retry_effect(
+        store,
+        "conversation",
+        binding,
+        opts ++ [accept_duplicate_risk: false]
+      )
+    end
 
     assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
 
@@ -226,7 +228,8 @@ defmodule ExAgent.ContinuationRetryTest do
       actor: :host,
       authorize: &authorize/3,
       idempotency_key: "stable-model-key",
-      accept_duplicate_risk: true
+      accept_duplicate_risk: true,
+      diagnostics: true
     ]
 
     assert {:ok, %{record: authorized}} =
@@ -609,7 +612,8 @@ defmodule ExAgent.ContinuationRetryTest do
       actor: :host,
       authorize: &authorize/3,
       idempotency_key: key,
-      accept_duplicate_risk: true
+      accept_duplicate_risk: true,
+      diagnostics: true
     ]
 
   defp kill(pid) do
@@ -642,7 +646,8 @@ defmodule ExAgent.ContinuationRetryTest do
       revision: record["revision"],
       operation_id: op,
       actor: :host,
-      authorize: &authorize/3
+      authorize: &authorize/3,
+      diagnostics: true
     ]
 
   defp config(store),

@@ -89,7 +89,7 @@ defmodule ExAgent.ContinuationSessionTest do
     [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
 
     assert {:ok, _} =
-             Server.decide(server, :approve,
+             ExAgent.Test.Review.server_decide(server, :approve,
                record_id: record["record_id"],
                revision: record["revision"],
                operation_id: "approve",
