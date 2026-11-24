@@ -216,7 +216,13 @@ defmodule PackageAcceptance.Tracing do
       assert root.parent == ""
       for span <- own do
         assert span.trace == root.trace
-        assert span.name == "exagent." <> span.attrs["exagent.operation"]
+        assert span.attrs["exagent.profile"] == "exagent.gen_ai.v2"
+        case span.attrs["exagent.operation"] do
+          "run" -> assert span.name == "invoke_agent"
+          "model" -> assert span.name == "chat test"
+          "tool" -> assert span.name == "execute_tool add"
+          "checkpoint" -> assert span.name == "exagent.checkpoint"
+        end
         if span.id != root.id, do: assert(span.parent == root.id)
         if span.attrs["exagent.operation"] == "tool", do: assert(span.attrs["exagent.tool_call_id"] == "typed-add")
         if span.attrs["exagent.operation"] == "checkpoint" do

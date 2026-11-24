@@ -92,7 +92,15 @@ defmodule PackageAcceptanceTest do
     agent = ExAgent.new(model: model)
     assert {:error, %ExAgent.RunError{partial: %{status: :failed}}} = ExAgent.run(agent, "fail")
 
-    assert [{:error, %ExAgent.RunError{partial: %{status: :failed}}}] =
+    assert [
+             {:run_started, %{run_id: run_id}},
+             {:run_step_started, %{step: 1}},
+             {:run_step_finished, %{step: 1, outcome: :failed}},
+             {:error, %ExAgent.RunError{
+               reason: {:model_request_failed, %ExAgent.RequestError{reason: %RuntimeError{message: "synthetic failure"}}},
+               partial: %ExAgent.Result{run_id: run_id, status: :failed}
+             }}
+           ] =
              Enum.to_list(ExAgent.run_stream(agent, "fail"))
   end
 

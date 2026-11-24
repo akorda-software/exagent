@@ -126,6 +126,14 @@ elixir test/support/package_acceptance.exs --tar <dir>/exagent.tar \
 el SHA256 y `--lock` usa un lock de entrada. Se rechaza un exit 0 al que le
 falte un caso del manifiesto o tenga skips/exclusiones.
 
+En `summary.term`, cada consumidor registra `runtime_contracts` y los
+diagnósticos por fase. Si los ocho casos pasan y aparece `stage: :phase_warnings`,
+el runner conserva el exit 1. El log de la fase identifica la dependencia que
+emitió los avisos. Para comprobar qué se ejecutó, cotejar `package-files.sha256`
+desde la raíz del checkout o desde `vendor/exagent` del consumidor. El
+`mix.lock` de cada consumidor registra la resolución, `graph.term` sus aristas
+y `provenance.term` las rutas fuente y BEAM de los módulos de ExAgent.
+
 ## CI manual
 
 `.github/workflows/ci.yml` sólo se lanza a mano (`gh workflow run ci.yml --ref

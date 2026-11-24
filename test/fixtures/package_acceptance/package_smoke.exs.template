@@ -67,12 +67,22 @@ defmodule PackageAcceptance.Scenario do
         stream = ExAgent.run_stream(agent, "add two numbers", opts)
         refute_received {:effect, _, _}
         events = Enum.to_list(stream)
-        assert [{:result, result}] = Enum.filter(events, &match?({:result, _}, &1))
-
-        assert Enum.map_join(events, fn
-                 {:delta, text} -> text
-                 _ -> ""
-               end) == "sum is five"
+        assert [
+          {:run_started, %{run_id: run_id}},
+          {:run_step_started, %{step: 1}},
+          {:model_response, %{step: 1}},
+          {:tool_call_started, %{call: %Part.ToolCall{tool_call_id: "typed-add"}}},
+          {:tool_call_finished, %{return: %Part.ToolReturn{tool_call_id: "typed-add", status: :succeeded}}},
+          {:run_step_finished, %{step: 1, outcome: :continued}},
+          {:run_step_started, %{step: 2}} | rest
+        ] = events
+        {deltas, terminal} = Enum.split_while(rest, &match?({:text_delta, _}, &1))
+        assert Enum.map_join(deltas, fn {:text_delta, %{step: 2, text: text}} -> text end) == "sum is five"
+        assert [
+          {:model_response, %{step: 2}},
+          {:run_step_finished, %{step: 2, outcome: :succeeded}},
+          {:result, %ExAgent.Result{run_id: ^run_id} = result}
+        ] = terminal
 
         result
       else

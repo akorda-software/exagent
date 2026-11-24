@@ -27,11 +27,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   admission ACK without settlement stays uncertain» de
   `delegation_runtime_test.exs`; ambos archivos pasaron dos veces aislados.
   K6 reprodujo la expiración del lease de 1 s en esa fixture y conservó la
-  espera a expiración en la prueba corregida. Repetir en G2 sin carga externa.
-- **Fase actual:** N1, N2, K0–K5, K7.1–K7.4, K7.6 y K9 integradas, junto con
-  K8 W1/W2/W4/W5 y F4 E1–E3 y prompt del juez. K6 C1–C5 implementados;
-  la demo C6 sigue pendiente. F3.2, F5, K8 W3/W6 y F2 Runtime v1 implementados.
-  Implementados el ciclo de vida y Conversations local. F3.4 y Gemini (K7.5) pasan a 3.1.
+  espera a expiración en la prueba corregida. Ambos archivos pasaron en la
+  suite integrada de la candidata.
+- **Fase actual:** G1/F1.4 integrado. En G2 pasaron la suite offline, gen-live
+  y los cuatro consumidores del TAR. Los avisos de dependencias siguen dando
+  salida 1 en el diagnóstico estricto. G3 y G4 esperan autorización por
+  separado. La demo K6 C6 sigue pendiente; F3.4 y Gemini (K7.5) pasan a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -62,7 +63,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; medición real en G3. F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
-| G1–G4 Puertas de publicación | Seis correcciones de revisión integradas y verificadas. G1/F1.4 cerrado. G2 en verificación de consumidores. |
+| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 y G4 pendientes de autorización. |
 
 ## Orden y dependencias
 
@@ -797,9 +798,17 @@ plantillas coinciden con main. Recibo en
   El perfil gen-live de estas fuentes pasó sus seis pruebas con Models.Test y
   PostgreSQL 17.4, incluida la regeneración idéntica y el cierre del clúster
   (`.exagent-local/checks/g2-framework/gen-live-js9n2p5z/report.json`).
-  Sigue la calificación del TAR en los cuatro grafos de consumidor. La sonda
-  de streaming todavía esperaba el evento 2.x `{:delta, text}`; regresión
-  reproducida en `.exagent-local/checks/g2-framework/consumer-stream-before.log`.
+  El TAR integrado (SHA-256 `94e0256535c03aad08cb5e80f5cdb725cde0e891e672233152ed9784c0d37359`)
+  pasó los ocho casos del manifiesto en cada grafo (none/API/SDK/exporter,
+  semilla 771506, Elixir 1.20.0/OTP 29, cero exclusiones). Los 201 módulos
+  de ExAgent en cada grafo proceden de esos bytes. C7 pasó con la sonda original;
+  SDK y exporter verificaron 13 spans cada uno, con OTLP en loopback para exporter.
+  La sonda 2.x de streaming se reprodujo en `.exagent-local/checks/g2-framework/consumer-stream-before.log`.
+  Se actualizaron las expectativas de stream, ReqLLM y nombres de spans.
+  El runner final sale 1: cada grafo registra 19 avisos de TOML 0.7.0 y 19 de
+  WebSockex 0.5.1 en `compile-edge`; exporter añade 9 de gproc 1.2.0 en
+  `compile`. Recibo archivado en main, `.exagent-local/checks/lane-g2/consumers/summary.term`.
+  La [verificación](verification.md#consumidores-de-bytes-del-paquete) describe los artefactos.
 - **G3. Aceptación real.** ChatApp con proveedores reales y los perfiles de K7.
   Requiere la autorización del usuario porque tiene coste.
 - **G4. Publicación.** `bin/release-check v3.0.0 --prepare`, y luego commit,

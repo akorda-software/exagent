@@ -70,7 +70,7 @@ defmodule PackageAcceptance.ReqLLMProbe do
       agent = ExAgent.new(model: %ToolModel{owner: self(), fail: fail}, tools: [tool])
       result = ExAgent.run(agent, "tools", deps: %{owner: self()})
       partial = if fail do
-        assert {:error, %ExAgent.RunError{reason: {:model_request_failed, :consumer_failure}, partial: partial}} = result
+        assert {:error, %ExAgent.RunError{reason: {:model_request_failed, %ExAgent.RequestError{reason: :consumer_failure}}, partial: partial}} = result
         assert partial.status == :failed
         partial
       else
@@ -104,7 +104,9 @@ defmodule PackageAcceptance.ReqLLMProbe do
       api_key: "synthetic-key", base_url: "https://fixture.invalid/v1", http_options: [adapter: Transport])
     tool = ExAgent.Tool.new(name: "lookup", description: "Local effect", parameters_json_schema: %{"type" => "object"}, takes_ctx: false,
       call: fn _ -> send(owner, :effect); "found" end)
-    assert {:error, _} = ExAgent.run(ExAgent.new(model: model, tools: [tool]), "go")
+    assert_raise ArgumentError, ~r/profile :text_v1\) does not support tools/, fn ->
+      ExAgent.new(model: model, tools: [tool])
+    end
     assert Agent.get(counter, & &1) == 0
     refute_receive :effect, 0
     assert {:error, %ExAgent.RunError{reason: {:accounting_unavailable, "input", :normalized_only}}} =
@@ -112,12 +114,12 @@ defmodule PackageAcceptance.ReqLLMProbe do
     assert Agent.get(counter, & &1) == 0
     assert {:ok, result} = ExAgent.run(ExAgent.new(model: model), "go")
     assert result.output == "done"
-    assert result.usage_status == :complete
+    assert result.usage_status == :partial
     assert result.usage.accounting["version"] == 1
     assert result.usage.accounting["quality"] == "normalized"
     assert result.usage.accounting["provider_presence"] == "unknown"
-    assert result.usage.input_tokens == 0
-    assert result.usage.output_tokens == 0
+    assert is_nil(result.usage.input_tokens)
+    assert is_nil(result.usage.output_tokens)
     assert result.cost_status == :unknown
     assert result.cost_cents == nil
     assert Agent.get(counter, & &1) == 1
@@ -196,11 +198,13 @@ defmodule PackageAcceptance.ReqLLMProbe do
         assert {:ok, restored} = result.messages |> ExAgent.Message.to_json() |> ExAgent.Message.from_json()
         assert restored == result.messages
         assert Enum.any?(restored, fn
-          %ExAgent.Message.Response{continuation: %{"version" => 2, "arguments_codec" => "exagent.arguments/1"}} -> true
+          %ExAgent.Message.Response{continuation: %{"version" => 5, "arguments_codec" => "exagent.arguments/1"}} -> true
           _ -> false
         end)
       else
-        assert {:error, _} = result
+        assert {:error, %ExAgent.RunError{
+          reason: {:model_request_failed, %ExAgent.RequestError{reason: :invalid_tool_arguments}}
+        }} = result
         assert Agent.get(counter, & &1) == 1
       end
       refute_receive :effect, 0
