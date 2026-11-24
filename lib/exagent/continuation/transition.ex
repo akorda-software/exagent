@@ -1312,7 +1312,10 @@ defmodule ExAgent.Continuation.Transition do
 
         "call_wait" ->
           true = call["state"] == "prepared"
-          true = Frame.permission10(r, p["run_id"], call["binding"]["tool_name"]) == :ask
+
+          true =
+            Frame.permission10(r, p["run_id"], p["request_id"], call["binding"]["tool_name"]) ==
+              :ask
 
           frontier =
             if root["frontier"]["state"] == "open",
@@ -1375,7 +1378,7 @@ defmodule ExAgent.Continuation.Transition do
       (call["state"] == if(prepared, do: "prepared", else: "preparing") and
          p["reason"] != "reviewer_denied") or
         (call["state"] == "approval" and p["reason"] == "permission_denied" and
-           Frame.permission10(r, p["run_id"], original.tool_name) != :allow) or
+           Frame.permission10(r, p["run_id"], p["request_id"], original.tool_name) != :allow) or
         (call["state"] == "approval" and p["reason"] == "reviewer_denied" and
            is_nil(p["error"]) and not is_nil(denial))
 
@@ -1384,7 +1387,7 @@ defmodule ExAgent.Continuation.Transition do
 
     true =
       p["reason"] != "permission_denied" or
-        Frame.permission10(r, p["run_id"], original.tool_name) != :allow
+        Frame.permission10(r, p["run_id"], p["request_id"], original.tool_name) != :allow
 
     {:ok, raw} =
       if p["reason"] == "reviewer_denied",

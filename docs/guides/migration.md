@@ -238,6 +238,13 @@ counters, follow [Observability](observability.md). Traces are not a billing led
 
 ## Upgrade from 2.x to 3.0
 
+Replace `kind: :unapproved` with `kind: :function, requires_approval: true`.
+Supply the run's `:approve` callback or use a durable `:continuation` to review
+marked tools. Existing permission denies still win. After composing names,
+update permission globs and capability selectors. Keep the original inventory
+for pending runs: changing a name, review flag or MCP mapping invalidates its
+fingerprint. Old descriptors remain readable.
+
 ### Snapshot writers
 
 When replacing a snapshot in ETS or PostgreSQL, increment its stored revision

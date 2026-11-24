@@ -4,6 +4,21 @@
 exposes them as `ExAgent.Tool` values. Use those tools through the ordinary agent
 loop to retain local validation, permissions and scoped accounting.
 
+## Combine servers
+
+```elixir
+alias ExAgent.Toolset
+{:ok, github} = ExAgent.MCP.Client.tools(github_client)
+{:ok, jira} = ExAgent.MCP.Client.tools(jira_client)
+tools = Toolset.prefix(github, "gh_") ++ (jira |> Toolset.require_approval() |> Toolset.prefix("jira_"))
+agent = ExAgent.new(model: model, tools: tools)
+```
+
+The model sees `gh_search` and `jira_search`; each client calls its remote
+`search`. Permission globs match the final names. Marking the Jira tools
+keeps review mandatory through later renames. Durable runs require bound MCP
+clients and the same local-to-remote mapping on resume.
+
 With many MCP tools, offer them on demand with `ExAgent.Tool.Search`
 ([Tools and output](tools-and-output.md#offer-a-large-catalogue-on-demand)).
 

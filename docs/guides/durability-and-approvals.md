@@ -125,6 +125,10 @@ a key the Server sets for its runs, raises `ArgumentError` for `:continuation`.
 
 ## Use persisted approval
 
+A tool marked with `requires_approval: true` pauses for review even when
+the run's permissions allow its name. A deny still prevents dispatch. Restore
+the same tool definition and review flag to resume the approved call.
+
 ExAgent checks the names and schemas of the agent's declared tools before
 opening a continuation. If this check fails, correct the definition and retry
 with the same ID.

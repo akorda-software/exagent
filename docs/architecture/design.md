@@ -358,6 +358,10 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 
 ## 5. Herramientas, salida estructurada y revisores
 
+El inventario se compone con `ExAgent.Toolset` al construir el agente. Las reglas
+casan con los nombres finales. `requires_approval: true` exige al menos una revisión
+positiva, incluso sin política o con un glob allow. Un deny sigue vetando el efecto.
+
 **Responsabilidad.** Definir las herramientas que el modelo puede invocar (esquema JSON, validación
 local de argumentos y resultados, controles de ejecución) y la salida final tipada (Ecto, modos
 tool/native, reintentos correctivos y validadores del host). Sobre los hooks de capabilities ofrece
@@ -1251,6 +1255,10 @@ el texto de consola o CI.
 
 ## 10. Contexto y extensiones: memoria, compactación, skills y MCP
 
+Al componer tools MCP, el binding v1 conserva `remote_name` (1–128 bytes UTF-8)
+si difiere del nombre local. Los renombrados sucesivos mantienen la identidad
+remota original. El adaptador despacha usando ese nombre remoto.
+
 **Responsabilidad.** Ampliar el contexto de un agente sin cambiar el loop. Cubre
 la memoria curada entre ejecuciones, la reducción de la petición enviada al modelo
 sin tocar la historia canónica, la carga progresiva de procedimientos y las tools
@@ -1415,6 +1423,16 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Identidad y aprobación de toolsets (F5)
+
+Un glob podía dejar de pedir revisión tras renombrar una tool. Se elige un suelo
+de aprobación ligado a la definición, con reglas por nombre final y prefijos
+explícitos para resolver colisiones entre servidores. Sustituir `kind: :unapproved`
+por `requires_approval: true`. La huella incluye el flag solo al activarlo y la
+identidad remota MCP solo al renombrarla. Una reanudación con otro mapeo o flag
+falla antes del efecto. Evidencia offline en `toolset_test.exs`,
+`mcp/continuation_binding_test.exs` y `delegation_runtime_test.exs`.
 
 ### 2026-11-24 — Resultado de coordinación y evidencia de validación (K8 W3/W6)
 

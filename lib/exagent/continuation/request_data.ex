@@ -54,11 +54,13 @@ defmodule ExAgent.Continuation.RequestData do
       Record.exact?(
         d,
         ~w(definition kind takes_ctx max_retries) ++
+          if(Map.has_key?(d, "requires_approval"), do: ["requires_approval"], else: []) ++
           if(Map.has_key?(d, "delegation"), do: ["delegation"], else: []) ++
           if(Map.has_key?(d, "execution_binding"), do: ["execution_binding"], else: [])
       ) and
       d["kind"] in ~w(function output external unapproved) and is_boolean(d["takes_ctx"]) and
       Record.counter?(d["max_retries"]) and
+      Map.get(d, "requires_approval", true) === true and
       Record.exact?(d["definition"], ~w(name description parameters)) and
       d["definition"]["name"] === name and
       (is_nil(d["definition"]["description"]) or is_binary(d["definition"]["description"])) and

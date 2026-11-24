@@ -30,8 +30,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   espera a expiración en la prueba corregida. Repetir en G2 sin carga externa.
 - **Fase actual:** N1, N2, K0–K5, K7.1–K7.4, K7.6 y K9 integradas, junto con
   K8 W1/W2/W4/W5 y F4 E1–E3 y prompt del juez. K6 C1–C5 implementados;
-  la demo C6 sigue pendiente. F3.2 y K8 W3/W6 implementados. Siguen F5
-  (toolsets) y F2 (introspección). Gemini (K7.5) pasa a 3.1.
+  la demo C6 sigue pendiente. F3.2, F5 y K8 W3/W6 implementados. Sigue F2
+  (introspección). Gemini (K7.5) pasa a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -61,7 +61,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F3.2 y F4 E1–E3 y prompt implementados; resto pendiente |
+| F1–F5 Funciones de adopción | F3.2, F4 E1–E3 y prompt, y F5 implementados; resto pendiente |
 | G1–G4 Puertas de publicación | pendiente |
 
 ## Orden y dependencias
@@ -735,7 +735,16 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
 - **F4. Evals para CI.** E1–E3 y prompt implementados: cassette en Model, replay con guard, runner, informe v1 y gate de baseline. Evidencia offline: `test/exagent/eval_fixture_test.exs` y `test/exagent/eval_test.exs`. Quedan estadística pareada, `pass^k`, uso del juez, aviso de modelo compartido y calibración.
 - **F5. Toolsets componibles.** `prefix/2`, `filter/2`, `rename/2` y
   `require_approval/2`, que resuelven los nombres duplicados entre servidores
-  MCP (I:pydantic-ai 5).
+  MCP (I:pydantic-ai 5). Implementado el suelo de aprobación y la identidad
+  remota en el binding v1. Evidencia offline en `toolset_test.exs`,
+  `mcp/continuation_binding_test.exs` y `delegation_runtime_test.exs`. Quedan
+  para 3.x los predicados por argumentos y las anotaciones MCP.
+  Verificación en main: 2.386 pruebas pasadas por particiones, 36 excluidas.
+  La primera ejecución de `bin/check --partitions 9` salió con 2 (dos plazos
+  HTTP y un lease de Flow vencido). Las dos particiones afectadas pasaron
+  completas al repetir con el mismo snapshot y semilla. ExDoc, enlaces, TAR
+  idéntico y aislamiento pasaron. Logs en
+  `.exagent-local/checks/20261124T113607Z-1101323/` y `recovery/`.
 
 ## Fase G — Puertas de publicación 3.0
 

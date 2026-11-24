@@ -644,7 +644,7 @@ defmodule ExAgent.Message do
       defstruct [:tool_name, :args, :tool_call_id, kind: :function, metadata: %{}]
 
       @type arg :: nil | map() | binary()
-      @type kind :: :function | :output | :external | :unapproved
+      @type kind :: :function | :output | :external
       @type t :: %__MODULE__{
               tool_name: String.t(),
               args: arg(),
@@ -1054,7 +1054,7 @@ defmodule ExAgent.Message do
       tool_name: p["tool_name"],
       args: p["args"],
       tool_call_id: p["tool_call_id"],
-      kind: parse_atom(p["kind"]),
+      kind: decode_tool_kind(p["kind"]),
       metadata: read_metadata(p)
     }
 
@@ -1106,6 +1106,10 @@ defmodule ExAgent.Message do
 
   defp tool_return_status(other),
     do: raise(ArgumentError, "invalid tool return status: #{inspect(other)}")
+
+  # Retain the kind when decoding historical 2.x tool calls in a fresh VM.
+  defp decode_tool_kind("unapproved"), do: :unapproved
+  defp decode_tool_kind(kind), do: parse_atom(kind)
 
   defp parse_atom(nil), do: nil
 

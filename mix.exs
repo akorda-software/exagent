@@ -229,6 +229,7 @@ defmodule ExAgent.MixProject do
         Messages: [ExAgent.Message],
         "Tools & Output": [
           ExAgent.Tool,
+          ExAgent.Toolset,
           ExAgent.Tools,
           ExAgent.Tool.Search,
           ExAgent.Tool.Advisor,

@@ -155,7 +155,7 @@ defmodule ExAgent.StructuralScopeTest do
     assert {:ok, child} =
              ExecutionScope.join(scope, "A", model, permissions: %Permissions{default: :allow})
 
-    assert ExecutionScope.decision(child, "effect") == :deny
+    assert ExecutionScope.decision(child, %ExAgent.Tool{name: "effect"}) == :deny
     expired = root(deadline: System.monotonic_time(:millisecond) - 1)
     assert {:error, _} = ExecutionScope.join(expired, "A", model, [])
   end
@@ -212,7 +212,7 @@ defmodule ExAgent.StructuralScopeTest do
 
     assert {:ok, leaf2} = ExecutionScope.join(restored, "A", model, [])
     assert :ok = ExecutionScope.restore_tree(restored, data)
-    assert :deny = ExecutionScope.decision(leaf2, "effect")
+    assert :deny = ExecutionScope.decision(leaf2, %ExAgent.Tool{name: "effect"})
     assert {:ok, next} = ExecutionScope.join(restored, "B", model, [])
 
     assert {:error, {:usage_limit_exceeded, :request_limit, 1}} =

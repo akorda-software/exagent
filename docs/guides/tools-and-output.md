@@ -7,6 +7,17 @@ but a tool return and the final agent output are different results.
 This page uses the deterministic Test model throughout. To use these APIs with
 a provider, configure the explicit [Chat tools profile](models-and-limits.md).
 
+## Compose tool lists
+
+`ExAgent.Toolset.prefix/2` prepends its literal prefix. `rename/2` takes a map
+from current names to new names. Produced names match `^[A-Za-z_][A-Za-z0-9_-]{0,63}$`.
+Output tools, collisions and the reserved name `final_result` raise `ArgumentError`.
+`filter/2` preserves order and takes names to keep, `{:except, names}`, or a
+predicate on the tool. Explicit unknown names raise. `require_approval/2`
+uses the same selection and defaults to all tools. Renaming preserves review.
+Permissions, RepeatGuard, OutputLimit, Search, eval assertions and telemetry
+use final names. Per-step selection still uses `before_model_request`.
+
 ## Define a tool
 
 ```elixir

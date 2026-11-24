@@ -270,10 +270,10 @@ defmodule ExAgent.DelegationRuntimeTest do
     d =
       agent(
         [
-          {:tool_calls, [call("effect", "d"), call("ask", "ask1"), call("ask", "ask2")]},
+          {:tool_calls, [call("effect", "d"), call("ask", "ask1"), call("review", "ask2")]},
           "D final"
         ],
-        [free, ask],
+        [free, ask, %{ask | name: "review", requires_approval: true}],
         16_384
       )
 

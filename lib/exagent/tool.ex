@@ -45,7 +45,7 @@ defmodule ExAgent.Tool do
       tools = Enum.map(MyApp.Tools.tools(), &%{&1 | timeout: 5_000})
   """
 
-  @type kind :: :function | :output | :external | :unapproved
+  @type kind :: :function | :output | :external
 
   @typedoc "A JSON-portable success value that is neither a tuple nor the atom `:error`."
   @type value :: nil | boolean() | number() | String.t() | atom() | list() | map()
@@ -102,6 +102,7 @@ defmodule ExAgent.Tool do
             description: nil,
             parameters_json_schema: %{},
             kind: :function,
+            requires_approval: false,
             takes_ctx: true,
             call: nil,
             max_retries: 1,
@@ -116,6 +117,7 @@ defmodule ExAgent.Tool do
           description: String.t() | nil,
           parameters_json_schema: map() | boolean(),
           kind: kind(),
+          requires_approval: boolean(),
           takes_ctx: boolean(),
           call: callback() | nil,
           max_retries: non_neg_integer(),
@@ -247,6 +249,13 @@ defmodule ExAgent.Tool do
   def validate_callable(tool), do: {:error, {:invalid_tool_callable, tool.name}}
 
   @doc false
+  def validate_execution(%__MODULE__{kind: kind})
+      when kind not in [:function, :output, :external],
+      do: {:error, :kind}
+
+  def validate_execution(%__MODULE__{requires_approval: flag}) when not is_boolean(flag),
+    do: {:error, :requires_approval}
+
   def validate_execution(%__MODULE__{timeout: timeout})
       when not is_nil(timeout) and not (is_integer(timeout) and timeout > 0),
       do: {:error, :timeout}
@@ -269,6 +278,16 @@ defmodule ExAgent.Tool do
 
       {:error, :timeout} ->
         ExAgent.Options.invalid!("Tool", :timeout, "nil or a positive integer")
+
+      {:error, :kind} ->
+        ExAgent.Options.invalid!(
+          "Tool",
+          :kind,
+          ":function, :output or :external; use requires_approval: true for approval"
+        )
+
+      {:error, :requires_approval} ->
+        ExAgent.Options.invalid!("Tool", :requires_approval, "a boolean")
 
       {:error, :concurrency} ->
         ExAgent.Options.invalid!("Tool", :concurrency, ":parallel or :exclusive")

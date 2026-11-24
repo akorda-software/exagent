@@ -11,6 +11,12 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Changed** — Replace `kind: :unapproved` with `requires_approval: true`.
+  Marked tools need a synchronous approval or a durable review even under an
+  allow rule. Without either they are denied. Compose inventories with
+  `ExAgent.Toolset`. Policies match the final names. Restore the same names,
+  MCP remote mapping and approval flags when resuming existing runs.
+
 - **Security** — A continuation-backed Server checks the record identity and
   its confirmed conversation snapshot before starting or resuming a turn. A
   superseded Server cancels queued requests and exits. ETS and PostgreSQL

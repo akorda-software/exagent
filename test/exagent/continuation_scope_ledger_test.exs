@@ -97,7 +97,7 @@ defmodule ExAgent.ContinuationScopeLedgerTest do
     {:ok, saved} = ExecutionScope.export_tree(root)
     {r2, _, l2, _, _} = tree(permissions: %Permissions{default: :deny})
     assert :ok = ExecutionScope.restore_tree(r2, saved)
-    assert ExecutionScope.decision(l2, "effect") == :deny
+    assert ExecutionScope.decision(l2, %ExAgent.Tool{name: "effect"}) == :deny
   end
 
   test "corrupt ancestry, counters, duplicate identities and missing ancestor prices reject atomically" do

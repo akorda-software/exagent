@@ -234,10 +234,9 @@ defmodule ExAgent.ExecutionScope do
     do: call(scope.pid, {:restore_composition_tree, scope.token, frame})
 
   @doc false
-  def decision(scope, name) do
+  def decision(scope, tool) do
     with {:ok, policies} <- call(scope.pid, {:policies, scope.token}) do
-      actions =
-        Enum.map(policies, fn {p, _} -> if p, do: Permissions.decide(p, name), else: :allow end)
+      actions = Enum.map(tool_decisions(policies, tool), &elem(&1, 0))
 
       cond do
         :deny in actions -> :deny
@@ -270,15 +269,9 @@ defmodule ExAgent.ExecutionScope do
   end
 
   @doc false
-  def authorize(scope, tool_call, request_id) do
+  def authorize(scope, tool, tool_call, request_id) do
     with {:ok, policies} <- call(scope.pid, {:policies, scope.token}) do
-      decisions =
-        Enum.map(policies, fn {permissions, approve} ->
-          action =
-            if permissions, do: Permissions.decide(permissions, tool_call.tool_name), else: :allow
-
-          {action, approve}
-        end)
+      decisions = tool_decisions(policies, tool)
 
       if Enum.any?(decisions, fn {action, _} -> action not in [:allow, :ask] end) do
         :deny
@@ -290,6 +283,20 @@ defmodule ExAgent.ExecutionScope do
       end
     else
       _ -> :deny
+    end
+  end
+
+  defp tool_decisions(policies, tool) do
+    decisions =
+      Enum.map(policies, fn {permissions, approve} ->
+        {if(permissions, do: Permissions.decide(permissions, tool.name), else: :allow), approve}
+      end)
+
+    if tool.requires_approval and Enum.all?(decisions, &(elem(&1, 0) == :allow)) do
+      approve = policies |> Enum.reverse() |> Enum.find_value(&elem(&1, 1))
+      [{:ask, approve}]
+    else
+      decisions
     end
   end
 

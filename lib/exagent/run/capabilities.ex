@@ -27,7 +27,7 @@ defmodule ExAgent.Run.Capabilities do
       %Tool{name: name} = tool, {acc, seen} ->
         case seen do
           %{^name => kept} ->
-            unless same_tool?(kept, tool), do: duplicate!()
+            unless same_tool?(kept, tool), do: duplicate!(name)
             {acc, seen}
 
           _ ->
@@ -63,12 +63,12 @@ defmodule ExAgent.Run.Capabilities do
     :ok
   end
 
-  defp duplicate!,
+  defp duplicate!(name),
     do:
       Options.invalid!(
         @definition,
         :tools,
-        "unique tool names across :tools and capability tools/1 (an identical tool is kept once)"
+        "unique tool names across :tools and capability tools/1; duplicate #{inspect(name)}, use ExAgent.Toolset.prefix/2"
       )
 
   defp same_tool?(%Tool{} = a, %Tool{} = b),

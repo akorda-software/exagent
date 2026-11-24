@@ -58,7 +58,13 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
           send(owner, :model_first)
 
           {:tool_calls,
-           [%Part.ToolCall{tool_name: "echo", tool_call_id: "one", args: %{"text" => "effect"}}]}
+           [
+             %Part.ToolCall{
+               tool_name: tool.name,
+               tool_call_id: "one",
+               args: %{"text" => "effect"}
+             }
+           ]}
         end,
         fn ->
           send(owner, :model_second)
@@ -111,6 +117,53 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
   defp effects(remote),
     do: Enum.filter(HTTPServer.journal(remote), &match?(%{json: %{"method" => "tools/call"}}, &1))
+
+  test "review binds both the final name and the original remote identity", ctx do
+    alias ExAgent.Toolset
+
+    discover = fn name ->
+      HTTPServer.handler(ctx.first, fn
+        %{json: %{"method" => "tools/list", "id" => id}} ->
+          HTTPServer.json(id, %{
+            "tools" => [
+              %{"name" => name, "description" => "Lookup", "inputSchema" => %{"type" => "object"}}
+            ]
+          })
+
+        request ->
+          HTTPServer.normal(request)
+      end)
+
+      {_, remote} = tool(ctx.first)
+
+      [local] =
+        [remote]
+        |> Toolset.require_approval()
+        |> Toolset.rename(%{name => "search"})
+        |> Toolset.prefix("gh_")
+
+      local
+    end
+
+    original = discover.("search")
+    opts = Keyword.delete(opts(ctx.store), :permissions)
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent(original), "go", opts)
+
+    assert {:ok, [%Continuation.ApprovalRequest{tool_name: "gh_search"}]} =
+             Continuation.pending(ctx.store, "conversation")
+
+    reference = approve(ctx.store, paused)
+
+    for changed <- [discover.("lookup"), %{original | requires_approval: false}] do
+      assert {:error, %{reason: :continuation_tools_changed}} =
+               ExAgent.resume(agent(changed), reference, opts)
+
+      assert effects(ctx.first) == []
+    end
+
+    assert {:ok, %{output: "done"}} = ExAgent.resume(agent(discover.("search")), reference, opts)
+    assert [%{json: %{"params" => %{"name" => "search"}}}] = effects(ctx.first)
+  end
 
   test "a durable HTTP tool uses the final result after informational responses", ctx do
     {_, tool} = tool(ctx.first)
@@ -742,6 +795,10 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
     assert {:ok, normalized} = ExAgent.Tool.JSON.normalize(old)
     assert Frame.fingerprint_data(local) == {:ok, normalized}
+
+    assert Frame.fingerprint(local) ==
+             {:ok, "1f910dea8447298d8eb6dddf89359435068ff41eee689fdd44234c4216d19214"}
+
     assert Frame.fingerprint(local) == ExAgent.Continuation.Record.digest(normalized)
     config = [transport: :streamable_http, continuation_binding: identity()]
 
@@ -801,6 +858,10 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
     on_exit(fn -> if Process.alive?(client), do: Client.close(client) end)
     assert {:ok, [bound]} = Client.tools(client)
+
+    assert Frame.fingerprint(bound) ==
+             {:ok, "b7bcb091a24e1631d42cb0c58057a6c052027325a3a534da8aeaa28b40b4b4c7"}
+
     assert {:ok, descriptor} = Frame.fingerprint_data(bound)
     assert descriptor["execution_binding"]["transport"] == "stdio"
     assert descriptor["execution_binding"]["protocol_version"] == "2024-11-05"
@@ -900,7 +961,18 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     descriptor = data["tool_descriptors"][bound.name]
     assert descriptor["execution_binding"] == bound.execution_binding
 
+    legacy = Map.put(descriptor, "kind", "unapproved")
+    {:ok, legacy_hash} = Record.digest(legacy)
+
+    assert RequestData.valid10?(
+             data
+             |> put_in(["tool_descriptors", bound.name], legacy)
+             |> put_in(["tools", bound.name], legacy_hash)
+           )
+
     for invalid <- [
+          Map.put(bound.execution_binding, "remote_name", ""),
+          Map.put(bound.execution_binding, "remote_name", String.duplicate("x", 129)),
           Map.put(bound.execution_binding, "binding_version", 1.0),
           Map.put(bound.execution_binding, "credentials", "synthetic-private"),
           Map.delete(bound.execution_binding, "principal"),

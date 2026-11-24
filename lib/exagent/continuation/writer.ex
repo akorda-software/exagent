@@ -1217,7 +1217,7 @@ defmodule ExAgent.Continuation.Writer do
   # arguments, compared by canonical bytes after the loop revalidates them.
   def handle_call({:admit, run, call, tool, edited}, _, s) do
     budget = ExecutionScope.check_reserved_tools(run.execution_scope, run.model_request_id)
-    action = ExecutionScope.decision(run.execution_scope, call.tool_name)
+    action = ExecutionScope.decision(run.execution_scope, tool)
     approval_id = effect_id(run, "approval", call.tool_call_id)
     previous = get_in(s.record, ["execution", "progress", "approvals", approval_id])
     {:ok, schema_hash} = Frame.fingerprint(tool)
@@ -2161,7 +2161,7 @@ defmodule ExAgent.Continuation.Writer do
       ]
 
     current = batch["calls"][call.tool_call_id]
-    action = ExecutionScope.decision(run.execution_scope, call.tool_name)
+    action = ExecutionScope.decision(run.execution_scope, tool)
 
     approved =
       Frame.authorized10?(

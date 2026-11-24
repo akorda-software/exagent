@@ -1136,21 +1136,29 @@ defmodule ExAgent.Continuation.Frame do
       end)
   end
 
-  def permission10(record, run, name) do
+  def permission10(record, run, request, name) do
     actions =
       Enum.map(record["execution"]["progress"]["runtime"]["authority"][run]["policies"], fn p ->
         p |> Authority.policy_load() |> ExAgent.Permissions.decide(name)
       end)
 
     cond do
-      :deny in actions -> :deny
-      :ask in actions -> :ask
-      true -> :allow
+      :deny in actions ->
+        :deny
+
+      :ask in actions ->
+        :ask
+
+      request_data10(record, run, request)["tool_descriptors"][name]["requires_approval"] == true ->
+        :ask
+
+      true ->
+        :allow
     end
   end
 
   def authorized10?(record, run, request, id, binding) do
-    case permission10(record, run, binding["tool_name"]) do
+    case permission10(record, run, request, binding["tool_name"]) do
       :allow ->
         true
 
@@ -2171,6 +2179,7 @@ defmodule ExAgent.Continuation.Frame do
       }
 
       data = if delegation, do: Map.put(data, "delegation", delegation), else: data
+      data = if tool.requires_approval, do: Map.put(data, "requires_approval", true), else: data
       data = if binding, do: Map.put(data, "execution_binding", binding), else: data
       JSON.normalize(data)
     end

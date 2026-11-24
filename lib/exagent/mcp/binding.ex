@@ -66,11 +66,13 @@ defmodule ExAgent.MCP.Binding do
   def valid?(data) do
     is_map(data) and
       Record.exact?(
-        data,
+        Map.delete(data, "remote_name"),
         ~w(binding_version adapter endpoint principal transport protocol_version) ++
           if(data["transport"] == "streamable_http", do: ["target_hash"], else: [])
       ) and
       data["binding_version"] === 1 and data["adapter"] === "mcp" and
+      (not Map.has_key?(data, "remote_name") or
+         (Record.text?(data["remote_name"]) and byte_size(data["remote_name"]) <= 128)) and
       Record.reference?(data["endpoint"]) and Record.reference?(data["principal"]) and
       case data["transport"] do
         "stdio" ->

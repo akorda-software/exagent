@@ -219,7 +219,7 @@ defmodule ExAgent.Run.ToolExecution do
   # against the tool before execution; the durable writer then compares its
   # canonical bytes with the stored decision before journaling the intent.
   defp admit(call, tool, %Run{continuation: nil} = state) do
-    case ExecutionScope.authorize(state.execution_scope, call, state.model_request_id) do
+    case ExecutionScope.authorize(state.execution_scope, tool, call, state.model_request_id) do
       {:allow, edited} ->
         case revalidate(call, tool, edited, state) do
           {:ok, args} -> {:allow, %{call | args: args}, args, :reviewer}
