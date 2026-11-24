@@ -26,8 +26,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   guard.
 - **Fase actual:** N1, K0, N2, K1, K2, K3, K4, K7 (K7.1–K7.4) y K9 cerradas.
   K5 y K6 están en curso en carriles aislados, igual que las correcciones de
-  las revisiones independientes de K2 y K4. Gemini (K7.5) y salida/`Result`
-  (K7.6) pasan a 3.1 o tras K5. Después: F3.2 (valla de un solo escritor), K8
+  las revisiones independientes de K2 y K4. Salida/`Result` (K7.6) implementada; Gemini (K7.5) pasa a 3.1. Después: F3.2 (valla de un solo escritor), K8
   y la fase F.
 - **Última verificación (2026-11-24, árbol sin commit con K4 unida):**
   `bin/check --partitions 9` en `.exagent-local/checks/20261124T002447Z-900677`:
@@ -47,7 +46,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11 pasan a 3.1) |
 | K6 Aprobación e interrupciones v2 | pendiente |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.4 (K7.5 Gemini y K7.6 salida/`Result`: 3.1 o tras K5; K7.7 real: G3) |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1, W2, W4 y W5 implementados; W3 y W6 tras K6 |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | pendiente |
@@ -537,7 +536,7 @@ Propuesta: [specs/K6-approvals.md](specs/K6-approvals.md).
 - **Cierre:** el demo de aprobación cubre editar, denegar con mensaje y aportar
   un resultado externo tras reiniciar la VM.
 
-### K7. Modelos multiproveedor — hecho, K7.1–K7.4 (2026-11-24)
+### K7. Modelos multiproveedor — hecho, K7.1–K7.4 y K7.6 (2026-11-24)
 
 Propuesta: [specs/K7-models.md](specs/K7-models.md), con las decisiones del
 coordinador (credenciales del entorno solo en la forma de una línea, reasoning
@@ -567,10 +566,14 @@ cambios).
   los modelos de reasoning) y un `status` distinto de `completed` es terminal
   incompleto (stock lo leía como stop y habría ejecutado la tool).
 
+- **Salida y resultado (K7.6).** `structured_output_test` cubre ramas, texto, colisiones y terminales.
+  `continuation_runtime_test` verifica la huella y el struct al reanudar. En el carril aislado,
+  2.341 pruebas offline pasaron y 36 quedaron excluidas. ExDoc, enlaces y aislamiento del paquete
+  pasaron. `package-match` difirió por el orden de entradas del TAR en tmpfs.
+
 **Pendiente:**
 - K7.5 Gemini (`:gemini_v1` y su `kind` reservados): 3.1.
-- K7.6 salida (uniones, nombres persistidos, descriptor C7 v2) y
-  `%ExAgent.Result{}`: 3.1 o tras K5, cuyo stream tipado comparte el tipo.
+- K7.6b funciones de salida: 3.x.
 - K7.7 cualificación real por perfil y getting started con proveedores reales:
   en G3, solo con autorización del autor.
 - Eventos y spans con `exagent.model.profile`/`exagent.reasoning_mode`: K5.

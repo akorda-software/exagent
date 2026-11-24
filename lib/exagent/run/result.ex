@@ -71,6 +71,7 @@ defmodule ExAgent.Run.Result do
 
     result = %{
       output: output,
+      output_name: if(status == :succeeded, do: state.output_name),
       messages: state.messages,
       new_messages: new,
       usage: state.usage,
@@ -96,6 +97,9 @@ defmodule ExAgent.Run.Result do
     |> Map.put(:usage_status, state.usage_status)
     |> continuation_result(state)
     |> retention_metrics(state)
+    |> then(fn projection ->
+      if status == :running, do: projection, else: ExAgent.Result.from_terminal(projection)
+    end)
   end
 
   defp continuation_result(result, %{continuation: nil}), do: result

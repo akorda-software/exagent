@@ -32,7 +32,7 @@ defmodule ExAgent.ServerTest do
             id: id
           )
 
-        assert {:ok, %{output: ^output, run_id: run_id, request_count: 1}} =
+        assert {:ok, %ExAgent.Result{output: ^output, run_id: run_id, request_count: 1}} =
                  Server.chat(server, "go")
 
         assert_receive {:exagent_event,

@@ -249,7 +249,7 @@ defmodule ExAgent.RunStream do
 
           error = %ExAgent.RunError{
             reason: ExAgent.Retention.reason({:worker_exit, reason}),
-            partial: partial
+            partial: ExAgent.Result.from_terminal(partial)
           }
 
           # This monitor notification was consumed here; cancellation must not

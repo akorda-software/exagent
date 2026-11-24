@@ -168,7 +168,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   hooks de modelo y despacho de la respuesta), `Run.ModelRequest` (admisión, petición observada y aceptación
   acotada), `Run.ModelStream` (puente de `stream_text`), `Run.ToolBatch` (admisión del lote, grupos, progreso
   y pausa), `Run.ToolExecution` y `Run.DurableToolExecution` (una llamada viva o en Frame10/11), `Run.Output`
-  (salida, validadores y reintentos), `Run.Result` (mapa resultado, progreso y contabilidad del scope),
+  (salida, validadores y reintentos), `Run.Result` (struct público `ExAgent.Result`, progreso y contabilidad del scope),
   `Run.Restore` (reanudación de un agente y su árbol) y `Run.Composition` (pasos y restauración de
   Composition/Flow).
 - `ExAgent.RunError` — excepción del fallo operacional `%RunError{reason, partial}`; `ExAgent.RequestError`, `ExAgent.ModelRetry` y `ExAgent.RunPaused` (exceptions.ex).
@@ -1364,6 +1364,18 @@ Una entrada por decisión de contrato tomada desde la 3.0, la más reciente
 arriba. Formato: título con fecha, y luego problema, decisión, alternativas
 descartadas, impacto y migración, y evidencia (§2.2), en 5–15 líneas. Las
 decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/design-history.md).
+
+### 2026-11-24 — Salida tipada y resultado terminal (K7.6)
+
+El mapa de resultado no distinguía progreso y terminal en el tipo público. Una única
+tool de salida impedía elegir entre cambiosets sin codificar la selección en el prompt.
+El agente devuelve `%ExAgent.Result{}` y valida cada rama por su nombre. Se conserva
+`final_result` para una sola salida y el descriptor previo para sus checkpoints.
+Una unión persiste el descriptor v2 con nombre, tipo y huella de cada rama en orden.
+Al reanudar se contrasta con la definición del host antes de ejecutar efectos.
+Los consumidores pueden conservar los patrones por campo y deben renombrar tools con
+el prefijo reservado. Las pruebas de salida y continuación cubren selección, colisión y
+reanudación. La cualificación del proveedor real corresponde a G3.
 
 ### 2026-11-24 — Event v2, stream tipado, telemetría sin contenido y `exagent.gen_ai.v2` (K5)
 

@@ -21,6 +21,65 @@ defmodule ExAgent.StructuredOutputTest do
       do: s |> cast(a, [:numeric, :named]) |> validate_required([:numeric, :named])
   end
 
+  test "tool unions select the schema and preserve the chosen name in history and results" do
+    branches = [
+      WeatherReport,
+      ExAgent.Output.tool(MappedEnums, name: "enums", description: "Return enums"),
+      :text
+    ]
+
+    for {name, args, mod} <- [
+          {"final_result_weather_report", @valid_args, WeatherReport},
+          {"enums", %{"numeric" => 1, "named" => "D"}, MappedEnums}
+        ] do
+      reply = {:tool_calls, [%Part.ToolCall{tool_name: name, args: args, tool_call_id: "output"}]}
+      agent = ExAgent.new(model: %ExAgent.Models.Test{script: [reply]}, output: branches)
+
+      assert {:ok,
+              %ExAgent.Result{status: :succeeded, output: %^mod{}, output_name: ^name} = result} =
+               ExAgent.run(agent, "choose")
+
+      assert [%Part.ToolReturn{tool_name: ^name}] = List.last(result.messages).parts
+    end
+
+    agent = ExAgent.new(model: %ExAgent.Models.Test{script: ["reply"]}, output: branches)
+
+    assert {:result, %ExAgent.Result{output: "reply", output_name: nil}} =
+             List.last(Enum.to_list(ExAgent.run_stream(agent, "choose")))
+
+    assert {:error, %ExAgent.RunError{partial: %ExAgent.Result{status: :failed}}} =
+             ExAgent.run(
+               %{agent | output_type: [WeatherReport, MappedEnums], output_retries: 0},
+               "choose"
+             )
+  end
+
+  test "invalid output inventories fail at construction" do
+    model = %ExAgent.Models.Test{}
+
+    for output <- [
+          [],
+          [WeatherReport, WeatherReport],
+          [ExAgent.Output.tool(WeatherReport, name: "bad name"), :text]
+        ] do
+      assert_raise ArgumentError, fn -> ExAgent.new(model: model, output: output) end
+    end
+
+    for name <- ["final_result_extra", "chosen"] do
+      assert_raise ArgumentError, fn ->
+        ExAgent.new(
+          model: model,
+          tools: [ExAgent.Tool.new(name: name)],
+          output: [ExAgent.Output.tool(WeatherReport, name: "chosen"), :text]
+        )
+      end
+    end
+
+    assert_raise ArgumentError, fn ->
+      ExAgent.new(model: model, output: [WeatherReport, :text], output_mode: :native)
+    end
+  end
+
   defmodule EnumFollowingModel do
     @behaviour ExAgent.Model
     defstruct []

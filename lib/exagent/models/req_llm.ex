@@ -1208,11 +1208,16 @@ defmodule ExAgent.Models.ReqLLM do
 
   # The final step keeps tool definitions visible (providers can reject tool
   # history without them) and only lets the model answer.
-  defp tool_choice(%{final_step: true, output_tools: [%{name: name}]}),
+  defp tool_choice(%{final_step: true, allow_text_output: false, output_tools: [%{name: name}]}),
     do: %{type: "tool", name: name}
 
-  defp tool_choice(%{final_step: true, function_tools: [_ | _], allow_text_output: true}),
-    do: :none
+  defp tool_choice(%{
+         final_step: true,
+         output_tools: [],
+         function_tools: [_ | _],
+         allow_text_output: true
+       }),
+       do: :none
 
   defp tool_choice(%{allow_text_output: true}), do: :auto
   defp tool_choice(_), do: :required

@@ -668,6 +668,15 @@ For an array of strings, `validate_subset(:labels, ["ready", "later"])` puts
 those choices in `items.enum`. Each item can use either value, including
 repetitions. Subsets of mapped enum members use their declared storage values.
 
+## Select among output schemas
+
+Use `output: [MyApp.Invoice, ExAgent.Output.tool(MyApp.Refund, name: "refund"), :text]`.
+A model can call `final_result_invoice` or `refund`, or reply in text. Each tool has
+its own advertised schema and changeset. Match `%ExAgent.Result{output_name: "refund",
+output: %MyApp.Refund{}}` to consume a refund. Text has a binary output and a nil
+branch name. Omit `:text` to require a structured branch. A single schema still
+uses `final_result`. Use tool mode for unions.
+
 ## Choose native output deliberately
 
 Native JSON Schema uses `output_mode: :native` on the agent with an OpenAI Chat

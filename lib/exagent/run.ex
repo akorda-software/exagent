@@ -65,6 +65,7 @@ defmodule ExAgent.Run do
             attempt_id: nil,
             prepared_tools: %{},
             prepared_output: nil,
+            output_name: nil,
             # number of tool calls executed so far this run (drives tool_calls_limit)
             tool_calls: 0,
             # optional (Usage.t() -> cents()) for max_budget_cents enforcement

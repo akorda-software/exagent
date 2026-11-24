@@ -22,7 +22,10 @@ defmodule ExAgent.RunError do
   @enforce_keys [:reason, :partial]
   defexception [:reason, :partial]
 
-  @type t :: %__MODULE__{reason: term(), partial: map()}
+  @type t :: %__MODULE__{
+          reason: term(),
+          partial: ExAgent.Result.t() | ExAgent.Coordination.result()
+        }
 
   @impl true
   def message(%__MODULE__{reason: reason}),

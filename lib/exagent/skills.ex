@@ -87,7 +87,7 @@ defmodule ExAgent.Skills do
   @max_depth 8
   @reserved [@load_tool, @read_tool]
   # Skill tools must not take the default output tool's name either.
-  @reserved_skill_tools [@load_tool, @read_tool, "final_result"]
+  @reserved_skill_tools [@load_tool, @read_tool]
   @skill_file "SKILL.md"
   @max_visited 2_000
 
@@ -167,7 +167,8 @@ defmodule ExAgent.Skills do
         duplicated != [] ->
           {:error, {:duplicate_skill_tools, duplicated}}
 
-        reserved = Enum.find(names, &(&1 in @reserved_skill_tools)) ->
+        reserved =
+            Enum.find(names, &(&1 in @reserved_skill_tools or ExAgent.Output.reserved?(&1))) ->
           {:error, {:reserved_tool_name, reserved}}
 
         true ->

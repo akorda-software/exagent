@@ -238,6 +238,13 @@ counters, follow [Observability](observability.md). Traces are not a billing led
 
 ## Upgrade from 2.x to 3.0
 
+Agent run terminals and agent error partials are `%ExAgent.Result{}`. Field patterns
+and bracket reads still work. For map enumeration use `Map.from_struct/1`.
+Export history with `ExAgent.Message.to_json/1` because the live model can hold credentials.
+Rename application and skill tools whose names start with `final_result`.
+Single-schema C7 fingerprints stay compatible. After adopting a union, resume it
+with the same ordered branches, names and schemas on 3.0.
+
 ### Durable workflows
 
 Composition and Flow are stable SemVer APIs from 3.0. Assign the struct returned

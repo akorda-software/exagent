@@ -1053,6 +1053,7 @@ defmodule ExAgent.Server do
       model: state.model,
       run_step: 0,
       run_id: run_id,
+      root_run_id: run_id,
       status: :running,
       usage_status: :unknown
     }
@@ -1061,7 +1062,11 @@ defmodule ExAgent.Server do
       start_owned_task(fn ->
         case admission do
           {:error, reason} ->
-            {:error, %RunError{reason: reason, partial: %{partial | status: :failed}}}
+            {:error,
+             %RunError{
+               reason: reason,
+               partial: ExAgent.Result.from_terminal(%{partial | status: :failed})
+             }}
 
           :ok ->
             if reference,
@@ -1120,7 +1125,11 @@ defmodule ExAgent.Server do
         usage: Usage.partial(cur.progress.usage)
       })
 
-    {:error, %RunError{reason: ExAgent.Retention.reason(reason), partial: partial}}
+    {:error,
+     %RunError{
+       reason: ExAgent.Retention.reason(reason),
+       partial: ExAgent.Result.from_terminal(partial)
+     }}
   end
 
   defp finish(
@@ -1200,7 +1209,10 @@ defmodule ExAgent.Server do
       if retention_error,
         do:
           {:error,
-           %RunError{reason: retention_error, partial: Map.put(progress, :status, :failed)}},
+           %RunError{
+             reason: retention_error,
+             partial: ExAgent.Result.from_terminal(%{progress | status: :failed})
+           }},
         else: outcome
 
     {outcome, state} =

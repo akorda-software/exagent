@@ -1,0 +1,68 @@
+defmodule ExAgent.Result do
+  @moduledoc """
+  Terminal result of an agent run. A structured tool output identifies its
+  selected branch in `output_name`. The live model can contain credentials.
+  """
+  @enforce_keys [:status, :output, :messages, :new_messages, :usage, :run_id, :root_run_id]
+  defstruct @enforce_keys ++
+              [
+                :output_name,
+                :parent_run_id,
+                :attempt_id,
+                :model,
+                :model_request_id,
+                :pending_response,
+                :continuation,
+                :continuation_checkpoint,
+                :max_checkpoint_bytes,
+                :historical_uncertainty,
+                :cost_cents,
+                :retention,
+                run_step: 0,
+                request_count: 0,
+                tool_calls: 0,
+                usage_status: :complete,
+                cost_status: :unknown,
+                effect_attempts: %{}
+              ]
+
+  @type status :: :succeeded | :paused | :failed | :cancelled
+  @type t :: %__MODULE__{
+          status: status(),
+          output: term(),
+          output_name: String.t() | nil,
+          messages: [ExAgent.Message.t()],
+          new_messages: [ExAgent.Message.t()],
+          usage: ExAgent.Message.Usage.t(),
+          run_id: String.t(),
+          root_run_id: String.t(),
+          parent_run_id: String.t() | nil,
+          model: ExAgent.Model.model(),
+          model_request_id: String.t() | nil,
+          attempt_id: String.t() | nil,
+          pending_response: ExAgent.Message.Response.t() | nil,
+          continuation: map() | nil,
+          continuation_checkpoint: map() | nil,
+          max_checkpoint_bytes: pos_integer() | nil,
+          historical_uncertainty: map() | nil,
+          retention: map() | nil,
+          cost_cents: number() | nil,
+          run_step: non_neg_integer(),
+          request_count: non_neg_integer(),
+          tool_calls: non_neg_integer(),
+          usage_status: :complete | :partial | :unknown,
+          cost_status: :known | :unknown,
+          effect_attempts: %{optional(String.t()) => non_neg_integer()}
+        }
+
+  @doc false
+  def from_terminal(%__MODULE__{} = result), do: result
+
+  def from_terminal(%{status: status} = fields)
+      when status in [:succeeded, :paused, :failed, :cancelled],
+      do: struct!(__MODULE__, fields)
+
+  # Existing runtime consumers use bracket reads on both progress maps and results.
+  @doc false
+  defdelegate fetch(result, key), to: Map
+end

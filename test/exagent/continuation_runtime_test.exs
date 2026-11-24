@@ -694,6 +694,44 @@ defmodule ExAgent.ContinuationRuntimeTest do
     end
   end
 
+  test "a paused union binds its named branches and resumes into the selected struct", %{
+    store: store
+  } do
+    base = agent(self())
+    [first, _] = base.model.script
+
+    final =
+      {:tool_calls,
+       [%Part.ToolCall{tool_name: "count", args: %{"count" => 7}, tool_call_id: "final"}]}
+
+    model = %{base.model | script: [first, final]}
+
+    build = fn name ->
+      ExAgent.new(
+        model: model,
+        tools: base.tools,
+        output: [ExAgent.Output.tool(TypedOutput, name: name), :text]
+      )
+    end
+
+    opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
+
+    assert {:ok, %ExAgent.Result{status: :paused, continuation: reference}} =
+             ExAgent.run(build.("count"), "ask", opts)
+
+    {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    reference = approve(store, record, reference)
+
+    assert {:error, %ExAgent.RunError{reason: :continuation_output_changed}} =
+             ExAgent.resume(build.("renamed"), reference, opts)
+
+    assert {:ok, %ExAgent.Result{output_name: "count", output: %TypedOutput{count: 7}}} =
+             ExAgent.resume(build.("count"), reference, opts)
+
+    assert_received :effect
+    refute_received :effect
+  end
+
   test "root pause releases its processes and resume restores model cursor and exact accounting",
        %{store: store} do
     owner = self()

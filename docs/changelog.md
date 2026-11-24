@@ -11,6 +11,15 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Changed** — Agent runs, resumes, stream terminals and agent run error partials
+  return `%ExAgent.Result{}`. Match the struct or its fields. Use the message
+  codec to export history. Progress snapshots with `:running` remain maps.
+- **Added** — Tool-mode output unions accept schema modules, named
+  `ExAgent.Output.tool/2` branches and optional `:text`. The selected tool name
+  is in `result.output_name`. Rename application and skill tools beginning
+  with `final_result` before upgrading. Existing single-schema checkpoints keep
+  their tool name and fingerprint. Union checkpoints require the new reader.
+
 - **Changed** — `ExAgent.run_stream/3` yields typed `{type, data}` elements
   with explicit keys and ends with exactly one terminal, `{:result, result}`
   (also for a durable pause) or `{:error, %ExAgent.RunError{}}`. Before it:

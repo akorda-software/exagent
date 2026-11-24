@@ -7,7 +7,7 @@ defmodule ExAgent do
              |> Enum.at(1)
 
   alias ExAgent.{Model, ModelSettings, RunContext, Tool}
-  alias ExAgent.Message.{Part, Response, Usage}
+  alias ExAgent.Message.Part
   alias ExAgent.ExecutionScope
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run.{Composition, Config, Lifecycle, Restore}
@@ -33,7 +33,8 @@ defmodule ExAgent do
   @type output_validator ::
           (term(), RunContext.t() ->
              :ok | {:ok, term()} | {:retry, String.t()} | {:error, term()})
-  @type output_type :: :text | module()
+  @type output_type ::
+          :text | module() | ExAgent.Output.spec() | [module() | ExAgent.Output.spec() | :text]
   @type prompt :: String.t() | [ExAgent.Message.Part.User.content_part()]
   @type t :: %__MODULE__{
           model: Model.model(),
@@ -55,25 +56,7 @@ defmodule ExAgent do
           observability: Observability.t() | nil
         }
 
-  @type result :: %{
-          output: term(),
-          messages: [ExAgent.Message.t()],
-          new_messages: [ExAgent.Message.t()],
-          usage: Usage.t(),
-          run_step: non_neg_integer(),
-          model: Model.model(),
-          run_id: String.t(),
-          root_run_id: String.t(),
-          parent_run_id: String.t() | nil,
-          model_request_id: String.t() | nil,
-          request_count: non_neg_integer(),
-          tool_calls: non_neg_integer(),
-          cost_cents: number() | nil,
-          cost_status: :known | :unknown,
-          status: :succeeded | :failed | :cancelled | :running | :paused,
-          usage_status: :complete | :partial,
-          pending_response: Response.t() | nil
-        }
+  @type result :: ExAgent.Result.t()
 
   @agent_options ~w(model instructions output output_mode tools model_settings
                     output_retries tool_timeout max_steps on_max_steps max_payload_bytes

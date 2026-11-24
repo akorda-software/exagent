@@ -1802,6 +1802,32 @@ defmodule ExAgent.Continuation.Frame do
     with {:ok, descriptor} <- output_descriptor(params), do: Record.digest(descriptor)
   end
 
+  # Legacy single-output fingerprints are part of published checkpoints.
+  # Unions persist ordered branch identities without persisting Elixir modules.
+  def output_descriptor(%{
+        output_mode: :tool,
+        output_tools: [_ | _] = tools,
+        allow_text_output: text
+      })
+      when length(tools) > 1 or text do
+    with {:ok, hashes} <- inventory(tools) do
+      {:ok,
+       %{
+         "version" => 2,
+         "mode" => "tool",
+         "allow_text" => text,
+         "outputs" =>
+           Enum.map(tools, fn tool ->
+             %{
+               "kind" => "tool",
+               "name" => tool.name,
+               "fingerprint" => Map.fetch!(hashes, tool.name)
+             }
+           end)
+       }}
+    end
+  end
+
   def output_descriptor(params),
     do:
       JSON.normalize(%{

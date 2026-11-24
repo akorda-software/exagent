@@ -12,6 +12,25 @@ defmodule ExAgent.Continuation.OutputResolution do
   def output_config(%{
         "descriptor" =>
           %{
+            "version" => 2,
+            "mode" => "tool",
+            "allow_text" => text,
+            "outputs" => [_ | _] = outputs
+          } = descriptor
+      })
+      when is_boolean(text) do
+    if Record.exact?(descriptor, ~w(version mode allow_text outputs)) and
+         Enum.all?(outputs, &valid_branch?/1) and
+         Enum.uniq_by(outputs, & &1["name"]) == outputs do
+      {:ok, Enum.map(outputs, & &1["name"])}
+    else
+      {:error, :invalid_output_descriptor}
+    end
+  end
+
+  def output_config(%{
+        "descriptor" =>
+          %{
             "mode" => "tool",
             "allow_text" => false,
             "object" => nil,
@@ -38,11 +57,20 @@ defmodule ExAgent.Continuation.OutputResolution do
     }
 
     if Frame.output_descriptor(params) == {:ok, descriptor},
-      do: {:ok, {:tool, tools, false, nil}},
+      do: {:ok, Enum.map(tools, & &1.name)},
       else: {:error, :invalid_output_descriptor}
   end
 
   def output_config(_), do: {:error, :invalid_output_descriptor}
+
+  defp valid_branch?(%{"kind" => "tool", "name" => name, "fingerprint" => hash} = branch)
+       when is_binary(name) and is_binary(hash) do
+    Record.exact?(branch, ~w(kind name fingerprint)) and
+      Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, name) and
+      Regex.match?(~r/\A[0-9a-f]{64}\z/, hash)
+  end
+
+  defp valid_branch?(_), do: false
 
   def preflight(%{params: %{output_tools: []}}), do: :ok
 
@@ -220,13 +248,11 @@ defmodule ExAgent.Continuation.OutputResolution do
     with true <- Record.exact?(e, @fields) and e["output_resolution_version"] == 1,
          true <- e["run_id"] === frame["run_id"] and e["request_id"] === request,
          true <- e["decision"] in ~w(succeeded retry),
-         true <- Record.exact?(descriptor, ~w(mode allow_text object tools)),
-         true <- is_list(descriptor["tools"]) and descriptor["tools"] != [],
          true <- byte_size(Jason.encode!(descriptor)) <= 65_536,
          true <-
            Record.digest(descriptor) ==
              {:ok, model["intent"]["payload"]["request_data"]["output_fingerprint"]},
-         names = Enum.map(descriptor["tools"], & &1["name"]),
+         {:ok, names} <- output_config(e),
          true <- Enum.all?(names, &Record.text?/1) and length(names) == length(Enum.uniq(names)),
          calls = Message.Response.tool_calls(response),
          {[selected | extra], siblings} <- Enum.split_with(calls, &(&1.tool_name in names)),
@@ -257,8 +283,7 @@ defmodule ExAgent.Continuation.OutputResolution do
        when durable_version in [10, 11] do
     frame = child["frame"]
 
-    match?({:ok, _}, output_config(e)) and
-      (is_nil(e["result_omitted"]) or child["link"]["kind"] == "step") and
+    (is_nil(e["result_omitted"]) or child["link"]["kind"] == "step") and
       (e["decision"] != "retry" or frame["model_request_id"] != e["request_id"] or
          frame["cursor"] != "response" or
          frame["output_retries_used"] < frame["limits"]["output_retries"] or

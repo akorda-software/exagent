@@ -30,9 +30,19 @@ defmodule ExAgent.Run.Config do
   def definition!(%ExAgent{} = agent) do
     check!(is_struct(agent.model), :model, "a model struct or a resolvable model spec")
     check!(instructions?(agent.instructions), :instructions, "a string or a list of strings")
-    output!(agent.output_type, agent.output_mode)
     check!(tools?(agent.tools), :tools, "a list of %ExAgent.Tool{} structs")
     Enum.each(agent.tools, &Tool.validate_execution!/1)
+    output!(agent.output_type, agent.output_mode)
+    names = Enum.map(ExAgent.Output.branches!(agent.output_type), & &1.name)
+
+    check!(
+      Enum.all?(agent.tools, fn tool ->
+        !ExAgent.Output.reserved?(tool.name) and tool.name not in names
+      end),
+      :tools,
+      "tool names distinct from output tools and outside the reserved final_result prefix"
+    )
+
     check!(is_struct(agent.settings, ModelSettings), :model_settings, "model settings")
     check!(integer?(agent.output_retries, 0), :output_retries, "a non-negative integer")
     check!(integer?(agent.tool_timeout, 1), :tool_timeout, "a positive integer")
@@ -159,7 +169,7 @@ defmodule ExAgent.Run.Config do
     opts
   end
 
-  defp output!(:text, :tool), do: :ok
+  defp output!(_output, :tool), do: :ok
 
   defp output!(:text, :native),
     do:
@@ -169,7 +179,7 @@ defmodule ExAgent.Run.Config do
         ":tool for text output (:native needs an Ecto schema :output)"
       )
 
-  defp output!(output, mode) when mode in [:tool, :native] do
+  defp output!(output, mode) when mode == :native do
     check!(
       is_atom(output) and output not in [nil, true, false] and Code.ensure_loaded?(output) and
         function_exported?(output, :__schema__, 1),

@@ -23,17 +23,22 @@ defmodule ExAgent.Run.Output do
     {:native, [], true, %{json_schema: ExAgent.OutputSchema.json_schema(mod), module: mod}}
   end
 
-  def output_config(%ExAgent{output_type: mod, output_mode: :tool}) when is_atom(mod) do
-    tool = %Tool{
-      name: @output_tool_name,
-      description: "Return the final answer as structured data.",
-      parameters_json_schema: ExAgent.OutputSchema.json_schema(mod),
-      kind: :output,
-      takes_ctx: false,
-      call: nil
-    }
+  def output_config(%ExAgent{output_type: output, output_mode: :tool}) do
+    tools =
+      for branch <- ExAgent.Output.branches!(output) do
+        %Tool{
+          name: branch.name,
+          description: branch.description || "Return the final answer as structured data.",
+          parameters_json_schema: ExAgent.OutputSchema.json_schema(branch.module),
+          kind: :output,
+          takes_ctx: false,
+          call: nil
+        }
+      end
 
-    {:tool, [tool], false, nil}
+    if tools == [],
+      do: {:text, [], true, nil},
+      else: {:tool, tools, is_list(output) and :text in output, nil}
   end
 
   def output_config(_), do: raise(ArgumentError, "unsupported output mode or output type")
@@ -50,13 +55,24 @@ defmodule ExAgent.Run.Output do
     end
   end
 
-  def prepare_request_output(%Run{params: %{output_mode: :tool}} = state) do
-    case state.params do
-      %{output_tools: [%Tool{name: @output_tool_name, parameters_json_schema: schema}]} ->
-        prepare_output_validator(state, schema)
+  def prepare_request_output(%Run{params: %{output_mode: :tool, output_tools: []}}),
+    do: {:error, :invalid_output_configuration}
 
-      _ ->
-        {:error, :invalid_output_configuration}
+  def prepare_request_output(%Run{params: %{output_mode: :tool}} = state) do
+    Enum.reduce_while(state.params.output_tools, {:ok, %{}}, fn tool, {:ok, prepared} ->
+      cached = Map.get(state.prepared_output || %{}, tool.name, tool)
+
+      case Tool.prepare(%{cached | parameters_json_schema: tool.parameters_json_schema}) do
+        {:ok, validator} ->
+          {:cont, {:ok, Map.put(prepared, tool.name, validator)}}
+
+        {:error, {:invalid_tool_schema, _, errors}} ->
+          {:halt, {:error, {:invalid_output_schema, errors}}}
+      end
+    end)
+    |> case do
+      {:ok, validators} -> {:ok, %{state | prepared_output: validators}}
+      error -> error
     end
   end
 
@@ -71,8 +87,8 @@ defmodule ExAgent.Run.Output do
     end
   end
 
-  def actionable_hint(%Run{params: %{output_tools: [_ | _]}}),
-    do: "Please call the #{@output_tool_name} tool to return your answer."
+  def actionable_hint(%Run{params: %{output_tools: [_ | _] = tools}}),
+    do: "Please call #{Enum.map_join(tools, " or ", & &1.name)} to return your answer."
 
   def actionable_hint(%Run{}), do: "Please respond."
 
@@ -101,15 +117,17 @@ defmodule ExAgent.Run.Output do
   def handle_output_call(
         %Part.ToolCall{tool_call_id: id} = call,
         siblings,
-        %Run{agent: %{output_type: mod}} = state
-      )
-      when is_atom(mod) and mod != :text do
+        %Run{} = state
+      ) do
+    branch =
+      Enum.find(ExAgent.Output.branches!(state.agent.output_type), &(&1.name == call.tool_name))
+
     attributes =
       Observability.ids(state)
       |> Map.merge(%{
         "exagent.tool_call_id" => Observability.label(id),
         "gen_ai.tool.call.id" => Observability.label(id),
-        "gen_ai.tool.name" => @output_tool_name,
+        "gen_ai.tool.name" => call.tool_name,
         "exagent.tool.kind" => "output"
       })
 
@@ -125,10 +143,10 @@ defmodule ExAgent.Run.Output do
 
             # JSV first, as for native output and function tools, so the
             # changeset never casts what the advertised schema rejects.
-            validator = state.prepared_output || hd(state.params.output_tools)
+            validator = Map.fetch!(state.prepared_output, call.tool_name)
 
             with {:ok, ^args} <- Tool.validate_args(validator, args),
-                 do: ExAgent.OutputSchema.validate(mod, args)
+                 do: ExAgent.OutputSchema.validate(branch.module, args)
           end
         end
       )
@@ -136,7 +154,7 @@ defmodule ExAgent.Run.Output do
     with {:ok, data} <- validation,
          {:ok, data} <- check_output(data, state) do
       parts = [
-        %Part.ToolReturn{tool_name: @output_tool_name, content: "ok", tool_call_id: id}
+        %Part.ToolReturn{tool_name: call.tool_name, content: "ok", tool_call_id: id}
         | Enum.map(siblings, &stub_return/1)
       ]
 
@@ -147,8 +165,11 @@ defmodule ExAgent.Run.Output do
              parts,
              data
            ) do
-        :ok -> Run.succeed(data, Run.append_returns(state, parts))
-        {:error, reason} -> Run.fail(state, reason)
+        :ok ->
+          Run.succeed(data, Run.append_returns(%{state | output_name: call.tool_name}, parts))
+
+        {:error, reason} ->
+          Run.fail(state, reason)
       end
     else
       {:error, errors} ->
@@ -180,7 +201,7 @@ defmodule ExAgent.Run.Output do
             else:
               Run.append_returns(state, [
                 %Part.ToolReturn{
-                  tool_name: @output_tool_name,
+                  tool_name: call.tool_name,
                   content: "Output rejected by a validator.",
                   tool_call_id: id,
                   status: :failed

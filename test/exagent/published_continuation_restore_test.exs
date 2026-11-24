@@ -16,6 +16,36 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     %{store: store}
   end
 
+  test "the 2.x single output descriptor still binds final_result to the host schema" do
+    alias ExAgent.Continuation.{Frame, OutputResolution, Record}
+    schema = %{"type" => "object"}
+
+    descriptor = %{
+      "mode" => "tool",
+      "object" => nil,
+      "allow_text" => false,
+      "tools" => [%{"name" => "final_result", "parameters" => schema, "description" => "Output"}]
+    }
+
+    assert {:ok, ["final_result"]} = OutputResolution.output_config(%{"descriptor" => descriptor})
+    {:ok, hash} = Record.digest(descriptor)
+
+    params = %ExAgent.ModelRequestParameters{
+      output_mode: :tool,
+      allow_text_output: false,
+      output_tools: [
+        %ExAgent.Tool{
+          name: "final_result",
+          parameters_json_schema: schema,
+          description: "Output",
+          kind: :output
+        }
+      ]
+    }
+
+    assert :ok = Frame.validate_output(%{"output_fingerprint" => hash}, params)
+  end
+
   test "a delegated Frame 3 tree approves and resumes without replaying confirmed work", c do
     {root, config} = Fixture.tree(self(), c.store)
     reference = approve(c.store, "tree", 3)
