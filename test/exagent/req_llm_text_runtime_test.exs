@@ -589,7 +589,8 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
     :ok = ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, ExAgent.Event.agent_topic(aid))
 
     assert {:ok, request_id} =
-             Server.stream(server, "restricted-parent",
+             Server.send_message(server, "restricted-parent",
+               stream_text: true,
                permissions:
                  ExAgent.Permissions.new!(default: :deny, rules: [{"delegate", :allow}])
              )

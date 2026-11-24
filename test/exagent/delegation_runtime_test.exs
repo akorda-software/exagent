@@ -277,7 +277,21 @@ defmodule ExAgent.DelegationRuntimeTest do
         16_384
       )
 
-    d = %{d | capabilities: [%Workers{owner: owner}]}
+    d_name = "delegate-d-#{System.unique_integer([:positive])}"
+    d = %{d | name: d_name, capabilities: [%Workers{owner: owner}]}
+    handler = "delegation-child-failure-#{d_name}"
+
+    :telemetry.attach(
+      handler,
+      [:exagent, :run, :exception],
+      fn
+        _, _, %{agent: ^d_name, reason: reason}, _ -> send(owner, {:child_failed, reason})
+        _, _, _, _ -> :ok
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
 
     descriptor = %{
       definition: ref("D"),

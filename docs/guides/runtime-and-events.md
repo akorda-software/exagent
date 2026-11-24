@@ -88,13 +88,13 @@ Each Server function accepts only the options that apply to it and raises
 | Function | Options besides the run options |
 | --- | --- |
 | `chat/3` | `:timeout` (`:infinity`), `:request_id`, `:message_history` |
-| `send_message/3`, `steer/3`, `stream/3` | `:request_id`, `:message_history` |
+| `send_message/3`, `steer/3` | `:request_id`, `:message_history` |
 | `resume/2` | `:timeout` (`:infinity`) |
 | `abort/2`, `abort_run/3`, `set_model/3`, `reset/2` | only `:timeout` (5000 ms) |
 | `checkpoint/2` | only `:timeout` (`:infinity`) |
 
 The run options are `:deps`, `:model_settings`, `:stream_text`,
-`:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
+`:tool_call_deltas`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
 `:approve`, `:observability` and `:trace_context`. Admission does no Store IO,
 so submissions have no `:timeout`. Usage limits come from the agent definition.
 
@@ -105,12 +105,12 @@ so submissions have no `:timeout`. Usage limits come from the agent definition.
 | Status | Meaning | Leaves it |
 | --- | --- | --- |
 | `:idle` | No run is active; queued turns start in order. | a submission |
-| `:running` | One owned worker runs. `chat/3`, `stream/3`, `set_model/3` and `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue. | the run's terminal |
+| `:running` | One owned worker runs. `chat/3`, `set_model/3` and `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue. | the run's terminal |
 | `:paused` | A durable continuation waits for a decision. | `decide/3`, then `resume/2`, or `abort/2` |
 | `:blocked` | The durable continuation needs recovery: its record is claimed or uncertain, its save is unconfirmed or a continuation run failed. | `checkpoint/2`, `resume/2` on a ready record, or `abort/2` |
 | `:reset_required` | The restored history ends in an unanswered tool batch. | `reset/2` or `abort/2` |
 
-In `:paused`, `:blocked` and `:reset_required`, `chat/3`, `stream/3` and
+In `:paused`, `:blocked` and `:reset_required`, `chat/3` and
 `set_model/3` return `{:error, :continuation_pending}` and queued turns wait;
 `reset/2` returns the same error in `:paused` and `:blocked`. Independently of
 the status, an unconfirmed save makes every mutation return
@@ -173,7 +173,7 @@ The Server admits up to `max_pending` queued requests, then returns
 `{:error, :queue_full}`.
 Server requests reject unknown and duplicate option keys before admission.
 Use `Keyword.merge(defaults, overrides)` when combining request options.
-`send_message/3`, `steer/3` and `stream/3` return
+`send_message/3` and `steer/3` return
 `{:error, {:delivery_unconfirmed, request_id}}` when the admission call exits
 without a reply. The ID is the one you supplied or the one generated before
 sending, so it matches the turn's events if it runs. Check correlated events or
@@ -181,8 +181,9 @@ confirmed state before resending.
 When a request enters the queue, subscribers receive `:server_request_queued`
 with its `request_id`, a nil `run_id` and `payload.position` (`:back` for
 `send_message/3`, `:front` for `steer/3`). The same `request_id` identifies
-the run when it starts. After reconnecting, read `Server.history/1`,
-`Server.health/1` or confirmed Store data. Queue events have no replay.
+the run when it starts. After reconnecting, replay the missed events with
+`Server.events_since/2` (below) or read `Server.history/1`,
+`Server.health/1` or confirmed Store data.
 
 For Phoenix, use `{ExAgent.PubSub.Phoenix, MyApp.PubSub}` after your application
 starts that PubSub. [Framework recipes](recipes/framework-integrations.md)
@@ -220,6 +221,61 @@ before subscribing to the new topic. Local and Phoenix remove all of the caller'
 registrations for the old topic. Continue checking the active namespace and
 conversation ID when handling messages already in the mailbox.
 
+## Event envelope, content and replay
+
+Events use envelope `version: 2`. Besides the correlation fields, each event
+carries the lineage of its run: `run_id`, `root_run_id` and `parent_run_id`.
+A Server run is a root, so `root_run_id == run_id` and `parent_run_id` is
+`nil`; Session and queue events outside a run leave them `nil`. Ignore event
+types you do not know: new types are additive.
+
+A run publishes the same elements as `ExAgent.run_stream/3`, projected to JSON
+by `ExAgent.Event.payload/2`: `:run_started` (with the prompt),
+`:run_step_started`, `:text_delta` and `:thinking_delta` (only with
+`stream_text: true`), `:tool_call_delta` (only with `tool_call_deltas: true`),
+`:model_response`, `:tool_call_started` (`tool_name`, `tool_call_id`, `args`),
+`:tool_call_finished` (`status`, `content`, `duration_ms`),
+`:approval_requested` and `:run_step_finished` (`step`, `outcome`), then one
+terminal: `:run_finished`, `:run_paused` or `:run_failed`. A terminal result
+carries `new_messages`, never the whole history: read it with
+`Server.history/1`. Publishing is synchronous: the run waits while the Server
+broadcasts each event.
+
+Events carry content (prompts, deltas, responses, tool arguments and results,
+outputs) because they serve your own UI. Before an event leaves your trust
+boundary for logs or an external bus, pass it through
+`ExAgent.Event.strip_content/1`, which sets every content field to `nil` and
+empties the payload of an unknown type.
+
+The Server keeps its latest events in a bounded buffer, set with the start
+option `event_buffer: [max_events: 1024, max_bytes: 524_288]` (the default;
+bytes are the Erlang external size of each event) or `event_buffer: false`.
+To reconnect, subscribe first, then replay what you missed and drop live
+events the replay already covered:
+
+```elixir
+alias ExAgent.{Event, Server}
+
+handle = fn last_cursor ->
+  case Server.events_since(server, last_cursor) do
+    {:ok, events, cursor} ->
+      {:replayed, Enum.map(events, & &1.type), cursor}
+
+    {:error, {:cursor_expired, cursor}} ->
+      {:reload, Server.history(server), cursor}
+  end
+end
+
+# A live event is new when Event.after?(event, cursor) is true.
+```
+
+`events_since/2` returns the buffered events after the cursor, in `seq`
+order, and the cursor of the last published event. `nil` replays the whole
+buffer. A cursor of another `emitter_id` (the Server restarted), one older than
+the buffer or one ahead of the Server is expired: reload the persisted state,
+which is never lost, and continue from the returned cursor. Session has no
+event buffer.
+
 ## Stream a one-shot run
 
 ```elixir
@@ -227,18 +283,39 @@ agent = ExAgent.new(model: %ExAgent.Models.Test{label: "Hello from Elixir"})
 
 ExAgent.run_stream(agent, "Hello!")
 |> Enum.reduce(nil, fn
-  {:delta, text}, nil ->
+  {:text_delta, %{text: text}}, nil ->
     IO.write(text)
     nil
 
-  terminal, nil ->
+  {type, _} = terminal, nil when type in [:result, :error] ->
     terminal
+
+  _element, nil ->
+    nil
 end)
 # Prints "Hello from Elixir" as the deltas arrive.
 # Returns {:result, result} or {:error, error}.
 ```
 
-The stream emits `{:delta, text}`, then `{:result, result}` or `{:error, error}`.
+The stream yields typed `{type, data}` elements and ends with exactly one
+terminal, `{:result, result}` (also for a durable pause) or
+`{:error, %ExAgent.RunError{}}`:
+
+| Element | Data |
+| --- | --- |
+| `:run_started` | `run_id`, `root_run_id`, `parent_run_id`, `attempt_id` |
+| `:run_step_started` | `step` |
+| `:text_delta`, `:thinking_delta` | `step`, `text` |
+| `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
+| `:model_response` | `step`, `response` (the accepted response) |
+| `:tool_call_started` | `step`, `call` (validated and authorized) |
+| `:tool_call_finished` | `step`, `return`, `duration_ms`, `duration_measured` |
+| `:approval_requested` | `continuation` |
+| `:run_step_finished` | `step`, `outcome`: `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed` |
+
+Keep a catch-all clause: new element types can be added. Every started step
+finishes once before the terminal, also on failure and pause. If the worker is
+killed, the stream ends with the error terminal alone.
 Deltas can span tool and corrective-output requests; they are provisional until
 the final validated result. A tool may already have performed its action
 before the first delta arrives. If you stop reading, check the outcome with
@@ -249,14 +326,17 @@ process that started enumeration. Either instruction raises `ArgumentError`
 from another process. With a persisted continuation, halting during a model request
 can leave its outcome uncertain. See [Reconcile an effect](durability-and-approvals.md#reconcile-an-effect).
 
-The stream releases its worker and guardian before your reducer receives the
-terminal event. Suspending on a delta keeps the stream open for further demand.
+Delivery is synchronous backpressure. The run and each of its tool tasks hand
+over one element and wait until you demand the next, so a slow consumer slows
+the run instead of filling a buffer. The stream releases its worker and
+guardian before your reducer receives the terminal event. Suspending on an
+element keeps the stream open for further demand.
 If the guardian is unresponsive, cleanup can delay delivery of the terminal
 while the owner waits up to one second before forcing shutdown.
 
 Per model request, the run retains up to 4,096 text and thinking fragments
 combined. Cumulative usage updates replace the previous snapshot, and tool
-argument previews go to the callback. Both are outside that fragment count.
+argument previews are only stream elements. Both are outside that fragment count.
 Custom streaming adapters should honor the request deadline and release their
 resources when enumeration halts.
 

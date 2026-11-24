@@ -74,7 +74,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     server =
       start_supervised!({Server, server_options(store, self()) ++ [pubsub: ExAgent.PubSub.Local]})
 
-    {:ok, request_id} = Server.stream(server, "first")
+    {:ok, request_id} = Server.send_message(server, "first", stream_text: true)
 
     assert_receive {:exagent_event,
                     %Event{type: :run_paused, request_id: ^request_id, run_id: run_id}},

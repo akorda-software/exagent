@@ -4,8 +4,8 @@ defmodule ExAgent.Server do
 
   Runs execute in owned supervised tasks. Stopping or killing the Server kills
   its active worker; external effects and detached user processes cannot be undone.
-  `chat/3` waits for completion; `send_message/3`, `steer/3` and `stream/3` return
-  an admission id for volatile work, not a durable execution acknowledgement.
+  `chat/3` waits for completion; `send_message/3` and `steer/3` return an
+  admission id for volatile work, not a durable execution acknowledgement.
   Each request function accepts only its own options, as a keyword list with
   known, unique keys. Invalid options raise `ArgumentError` before submission.
   A malformed prompt fails admission with `{:error, :invalid_prompt}` or
@@ -16,9 +16,8 @@ defmodule ExAgent.Server do
   `health/1` reports one of these statuses:
 
     * `:idle`: no run is active; queued turns start in order.
-    * `:running`: one owned worker executes a run. `chat/3`, `stream/3`,
-      `set_model/3` and `reset/2` return `{:error, :busy}`; `send_message/3`
-      and `steer/3` queue.
+    * `:running`: one owned worker executes a run. `chat/3`, `set_model/3` and
+      `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue.
     * `:paused`: a durable continuation waits for `decide/3` and `resume/2`.
     * `:blocked`: the durable continuation needs recovery because its record is
       claimed or uncertain, its last save is unconfirmed, or a continuation run
@@ -26,8 +25,8 @@ defmodule ExAgent.Server do
     * `:reset_required`: the restored history ends in an unanswered tool batch.
       `reset/2` or `abort/2` leaves it.
 
-  In `:paused`, `:blocked` and `:reset_required`, `chat/3`, `stream/3` and
-  `set_model/3` return `{:error, :continuation_pending}` and queued turns wait.
+  In `:paused`, `:blocked` and `:reset_required`, `chat/3` and `set_model/3`
+  return `{:error, :continuation_pending}` and queued turns wait.
   `reset/2` returns the same error in `:paused` and `:blocked`.
 
   ## Persistence
@@ -54,8 +53,21 @@ defmodule ExAgent.Server do
   have happened. Other exits from the reads `history/1`, `usage/1` and
   `health/1` propagate.
 
-  Events use the agent topic and a sequence local to `emitter_id`. A living owner
-  attempts one terminal emission per run; PubSub is not a durable event log.
+  ## Events
+
+  Events (`ExAgent.Event`, envelope version 2) use the agent topic and a `seq`
+  local to `emitter_id`. A run's elements are the same as `ExAgent.run_stream/3`
+  (`Event.payload/2`); pass `stream_text: true` for `:text_delta` and
+  `tool_call_deltas: true` for `:tool_call_delta`. Delivery is synchronous:
+  the run waits while the Server publishes each event. A living owner attempts
+  one terminal emission per run; PubSub is not a durable event log.
+
+  The Server keeps the last events in a bounded buffer (`:event_buffer`) for
+  `events_since/2`. To reconnect, subscribe, call `events_since(server,
+  last_cursor)` and discard live events for which `Event.after?(event,
+  cursor)` is false. A cursor of another `emitter_id` (the Server restarted) or
+  older than the buffer is expired: read `history/1` again; persisted state is
+  never lost.
   """
   use GenServer
   require Logger
@@ -79,9 +91,10 @@ defmodule ExAgent.Server do
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
-                    max_input_bytes max_pending_bytes max_history_bytes continuation observability)a
+                    max_input_bytes max_pending_bytes max_history_bytes continuation observability
+                    event_buffer)a
   # Usage limits belong to the agent definition; a run cannot replace them.
-  @forwarded_request_options ~w(deps model_settings stream_text estimate_cost
+  @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas estimate_cost
                                 deadline max_concurrent_requests permissions approve)a
   @request_base @forwarded_request_options ++ ~w(observability trace_context)a
   @chat_options @request_base ++ ~w(message_history timeout request_id)a
@@ -120,13 +133,26 @@ defmodule ExAgent.Server do
               continuation_checkpoint_error: nil,
               continuation_abort_run_id: nil,
               continuation_abort_request_id: nil,
-              observability: nil
+              observability: nil,
+              # bounded replay buffer of published events (nil when disabled)
+              event_buffer: nil,
+              events: :queue.new(),
+              event_count: 0,
+              event_bytes: 0,
+              # seq of the newest event no longer buffered
+              event_floor: 0
   end
 
   @doc """
   Start with `:agent` and optional `:agent_id`, `:name`, `:store`, `:pubsub`,
   `:namespace` (trusted application string, nil for legacy), `:metadata`,
-  `:max_pending` (8), `:observability` and `:continuation`.
+  `:max_pending` (8), `:observability`, `:continuation` and `:event_buffer`.
+
+  `:event_buffer` bounds the events kept for `events_since/2`:
+  `[max_events: 1024, max_bytes: 524_288]` by default (`max_events` in
+  1..65536, `max_bytes` in 1..67108864, measured as Erlang external term size
+  of each event), or `false` to keep none. The oldest events leave first, and
+  an event larger than `max_bytes` is never kept.
 
   Option values are validated before starting the process. A malformed list,
   an unknown or duplicate key or an invalid value raises `ArgumentError` naming
@@ -181,7 +207,7 @@ defmodule ExAgent.Server do
 
   @doc """
   Execute a run. Options are `:deps`, `:model_settings`, `:stream_text`,
-  `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
+  `:tool_call_deltas`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
   `:approve`, `:observability`, `:trace_context`, `:message_history`, `:timeout`
   and `:request_id`. Usage limits come from the agent definition. Explicit message_history
   overrides accumulated context; run_id, on_event, on_progress and instruction
@@ -217,12 +243,6 @@ defmodule ExAgent.Server do
 
   @doc "Submit a turn at the front of the queue, with the same admission reply as `send_message/3`."
   def steer(server, prompt, opts \\ []), do: submit(server, :steer, prompt, opts)
-
-  @doc """
-  Run the same agentic loop with provisional text deltas and one complete terminal.
-  The options and admission reply follow `send_message/3`.
-  """
-  def stream(server, prompt, opts \\ []), do: submit(server, :stream, prompt, opts)
 
   defp submit(server, kind, prompt, opts) do
     opts = request_options!(opts, @submit_options)
@@ -272,6 +292,32 @@ defmodule ExAgent.Server do
 
   @doc "Report the server's agent ID, namespace, emitter, queue and persistence status."
   def health(server), do: GenServer.call(server, :health)
+
+  @doc """
+  Replay the buffered events published after `cursor` (`ExAgent.Event.cursor/1`).
+
+  Returns `{:ok, events, cursor}` with the events in `seq` order and the
+  cursor of the last event published, so a consumer that has seen `cursor`
+  misses nothing between them. A `nil` cursor returns every buffered event.
+  A cursor of another emitter (the Server restarted), one ahead of the Server
+  or one older than the buffer returns `{:error, {:cursor_expired, current}}`
+  with the current cursor: read `history/1` again. Returns `{:error,
+  :unavailable}` if the Server does not reply in 5 seconds. A malformed cursor
+  raises `ArgumentError` in the caller.
+  """
+  @spec events_since(GenServer.server(), Event.cursor() | nil) ::
+          {:ok, [Event.t()], Event.cursor()}
+          | {:error, {:cursor_expired, Event.cursor()} | :unavailable}
+  def events_since(server, cursor) do
+    parsed =
+      case cursor do
+        nil -> nil
+        cursor -> Event.parse_cursor(cursor)
+      end
+
+    if parsed == :error, do: raise(ArgumentError, "invalid event cursor")
+    ServerCall.call(server, {:events_since, parsed}, 5_000, :unavailable)
+  end
 
   @doc """
   Query the persisted continuation independently of PubSub delivery.
@@ -423,6 +469,7 @@ defmodule ExAgent.Server do
       end)
 
     observability = Keyword.get(opts, :observability, agent.observability)
+    event_buffer = event_buffer!(Keyword.get(opts, :event_buffer, []))
 
     unless observability in [nil, false] or is_struct(observability, Observability),
       do: invalid!(:observability, "must be nil, false or an observability configuration")
@@ -438,8 +485,28 @@ defmodule ExAgent.Server do
       max_pending: max_pending,
       limits: limits,
       observability: observability,
+      event_buffer: event_buffer,
       continuation: continuation!(opts[:continuation], store, id)
     }
+  end
+
+  defp event_buffer!(false), do: nil
+
+  defp event_buffer!(opts) do
+    expectation = "must be false or [max_events: 1..65536, max_bytes: 1..67108864]"
+    unless Keyword.keyword?(opts), do: invalid!(:event_buffer, expectation)
+
+    case Keyword.validate(opts, max_events: 1024, max_bytes: 524_288) do
+      {:ok, buffer} ->
+        unless is_integer(buffer[:max_events]) and buffer[:max_events] in 1..65_536 and
+                 is_integer(buffer[:max_bytes]) and buffer[:max_bytes] in 1..67_108_864,
+               do: invalid!(:event_buffer, expectation)
+
+        Map.new(buffer)
+
+      {:error, _} ->
+        invalid!(:event_buffer, expectation)
+    end
   end
 
   defp generated_id(value, prefix) when value in [nil, false], do: generate_id(prefix)
@@ -506,6 +573,7 @@ defmodule ExAgent.Server do
          max_history_bytes: limits.max_history_bytes,
          metadata: prepared.metadata,
          snapshot_metadata: prepared.snapshot_metadata,
+         event_buffer: prepared.event_buffer,
          emitter_id: generate_id("emitter_")
        }}
     else
@@ -547,6 +615,9 @@ defmodule ExAgent.Server do
        continuation: state.continuation_reference
      }, state}
   end
+
+  def handle_call({:events_since, cursor}, _from, state),
+    do: {:reply, events_since_reply(state, cursor), state}
 
   def handle_call(:checkpoint, _from, %{current: current} = state) when not is_nil(current),
     do: {:reply, {:error, :busy}, state}
@@ -619,8 +690,7 @@ defmodule ExAgent.Server do
 
       opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
 
-      {:noreply,
-       start_run(state, nil, opts, {:call, from}, opts[:stream_text] == true, {ref, base})}
+      {:noreply, start_run(state, nil, opts, {:call, from}, {ref, base})}
     else
       {:ok, record} ->
         {:reply, {:error, {:continuation_not_ready, record["execution"]["state"]}}, state}
@@ -734,7 +804,7 @@ defmodule ExAgent.Server do
     do: {:reply, {:error, :busy}, state}
 
   def handle_call({kind, _, _}, _from, %{status: status} = state)
-      when kind in [:chat, :stream] and status in [:paused, :blocked, :reset_required],
+      when kind == :chat and status in [:paused, :blocked, :reset_required],
       do: {:reply, {:error, :continuation_pending}, state}
 
   def handle_call({:set_model, _}, _from, %{status: status} = state)
@@ -746,24 +816,22 @@ defmodule ExAgent.Server do
 
   def handle_call({:chat, prompt, opts}, from, state) do
     case request_admission(state, {prompt, opts}, opts[:request_id]) do
-      :ok -> {:noreply, start_run(state, prompt, opts, {:call, from}, false)}
+      :ok -> {:noreply, start_run(state, prompt, opts, {:call, from})}
       {:error, _} = error -> {:reply, error, state}
     end
   end
 
   def handle_call({kind, prompt, opts}, _from, %{status: :idle} = state)
-      when kind in [:send_message, :steer, :stream] do
+      when kind in [:send_message, :steer] do
     case request_admission(state, {prompt, opts}, opts[:request_id]) do
       :ok ->
-        state = start_run(state, prompt, opts, :event, kind == :stream)
+        state = start_run(state, prompt, opts, :event)
         {:reply, {:ok, state.current.request_id}, state}
 
       {:error, _} = error ->
         {:reply, error, state}
     end
   end
-
-  def handle_call({:stream, _, _}, _from, state), do: {:reply, {:error, :busy}, state}
 
   def handle_call({kind, prompt, opts}, _from, state) when kind in [:send_message, :steer] do
     id = request_id(opts)
@@ -889,11 +957,6 @@ defmodule ExAgent.Server do
     {:reply, :ok, state}
   end
 
-  def handle_call({:stream_delta_ack, run_id, text}, _from, state) do
-    {:noreply, state} = handle_info({:stream_delta, run_id, text}, state)
-    {:reply, :ok, state}
-  end
-
   def handle_call({:run_progress_ack, _, _}, _from, state), do: {:reply, :stale, state}
 
   @impl true
@@ -909,23 +972,28 @@ defmodule ExAgent.Server do
     {:noreply, %{state | current: %{cur | progress: progress}}}
   end
 
-  def handle_info({:stream_delta, run_id, text}, %{current: %{run_id: run_id} = cur} = state),
-    do: {:noreply, broadcast(state, :text_delta, cur, %{text: text})}
-
+  # Terminal RunEvents have no element: the Server publishes its own terminal
+  # with persistence after integrating the outcome.
   def handle_info(
         {:run_event, %RunEvent{run_id: run_id} = event},
         %{current: %{run_id: run_id} = cur} = state
       ) do
-    cond do
-      event.type in [:run_finished, :run_failed, :run_paused] -> {:noreply, state}
-      cur.streaming? and event.type == :text_delta -> {:noreply, state}
-      true -> {:noreply, broadcast(state, event.type, cur, build_payload(event))}
+    case RunEvent.element(event) do
+      nil ->
+        {:noreply, state}
+
+      {type, data} ->
+        data =
+          if type == :run_started, do: Map.put(data, :prompt, event.data[:prompt]), else: data
+
+        lineage = Map.take(event, [:run_id, :root_run_id, :parent_run_id])
+        {:noreply, broadcast(state, type, cur, Event.payload(type, data), lineage)}
     end
   end
 
   def handle_info(_, state), do: {:noreply, state}
 
-  defp start_run(state, prompt, opts, reply_to, streaming?, resume \\ nil) do
+  defp start_run(state, prompt, opts, reply_to, resume \\ nil) do
     prompt = detach_prompt(prompt)
     id = request_id(opts)
 
@@ -996,29 +1064,9 @@ defmodule ExAgent.Server do
             {:error, %RunError{reason: reason, partial: %{partial | status: :failed}}}
 
           :ok ->
-            if streaming? do
-              stream =
-                if reference,
-                  do: ExAgent.resume_stream_internal(agent, reference, run_opts),
-                  else: ExAgent.run_stream_internal(agent, prompt, run_opts)
-
-              stream
-              |> Enum.reduce(nil, fn
-                {:delta, text}, acc ->
-                  GenServer.call(parent, {:stream_delta_ack, run_id, text}, :infinity)
-                  acc
-
-                {:result, result}, _ ->
-                  {:ok, result}
-
-                {:error, reason}, _ ->
-                  {:error, reason}
-              end)
-            else
-              if reference,
-                do: ExAgent.resume_internal(agent, reference, run_opts),
-                else: ExAgent.run_internal(agent, prompt, run_opts)
-            end
+            if reference,
+              do: ExAgent.resume_internal(agent, reference, run_opts),
+              else: ExAgent.run_internal(agent, prompt, run_opts)
         end
       end)
 
@@ -1036,7 +1084,6 @@ defmodule ExAgent.Server do
           run_id: run_id,
           progress: partial,
           base_usage: base_usage,
-          streaming?: streaming?,
           observation: operation,
           observability: config
         }
@@ -1229,8 +1276,7 @@ defmodule ExAgent.Server do
           %{state | pending: rest, pending_bytes: state.pending_bytes - bytes},
           prompt,
           opts,
-          :event,
-          false
+          :event
         )
     end
   end
@@ -1565,8 +1611,11 @@ defmodule ExAgent.Server do
     end
   end
 
-  defp broadcast(state, type, cur, payload) do
+  # Server runs are roots: without a RunEvent's lineage, the run is its own root.
+  defp broadcast(state, type, cur, payload, lineage \\ nil) do
     seq = state.seq + 1
+    run_id = cur[:run_id]
+    lineage = lineage || %{run_id: run_id, root_run_id: run_id, parent_run_id: nil}
 
     event =
       Event.new(
@@ -1579,7 +1628,9 @@ defmodule ExAgent.Server do
             else: :run
           ),
         agent_id: state.agent_id,
-        run_id: cur.run_id,
+        run_id: lineage.run_id,
+        root_run_id: lineage.root_run_id,
+        parent_run_id: lineage.parent_run_id,
         namespace: state.namespace,
         request_id: cur.request_id,
         payload: payload,
@@ -1591,39 +1642,61 @@ defmodule ExAgent.Server do
       {:error, _} -> Logger.warning("exagent pubsub broadcast failed")
     end
 
-    %{state | seq: seq}
+    buffer_event(%{state | seq: seq}, event)
   end
 
-  defp build_payload(%RunEvent{type: :run_started, data: data}),
-    do: Map.take(data, [:prompt, :attempt_id])
+  defp buffer_event(%{event_buffer: nil} = state, event), do: %{state | event_floor: event.seq}
 
-  defp build_payload(%RunEvent{type: :approval_requested, data: data}),
-    do: %{
-      continuation: Event.continuation_reference(data[:continuation]),
-      attempt_id: data[:attempt_id]
+  defp buffer_event(%{event_buffer: limits} = state, event) do
+    bytes = :erlang.external_size(event)
+
+    %{
+      state
+      | events: :queue.in({event, bytes}, state.events),
+        event_count: state.event_count + 1,
+        event_bytes: state.event_bytes + bytes
     }
-
-  defp build_payload(%RunEvent{type: type, step: step})
-       when type in [:run_step_started, :run_step_finished], do: %{step: step}
-
-  defp build_payload(%RunEvent{type: type, data: data})
-       when type in [:text_delta, :thinking_delta], do: Map.take(data, [:text])
-
-  defp build_payload(%RunEvent{type: type, step: step, data: data})
-       when type in [:tool_call_started, :tool_call_finished] do
-    Map.take(data, [
-      :tool_name,
-      :tool_call_id,
-      :args,
-      :status,
-      :success,
-      :duration_ms,
-      :duration_measured
-    ])
-    |> Map.put(:step, step)
+    |> trim_events(limits)
   end
 
-  defp build_payload(_), do: %{}
+  defp trim_events(state, %{max_events: max_events, max_bytes: max_bytes} = limits) do
+    if state.event_count > max_events or state.event_bytes > max_bytes do
+      {{:value, {event, bytes}}, events} = :queue.out(state.events)
+
+      trim_events(
+        %{
+          state
+          | events: events,
+            event_count: state.event_count - 1,
+            event_bytes: state.event_bytes - bytes,
+            event_floor: event.seq
+        },
+        limits
+      )
+    else
+      state
+    end
+  end
+
+  defp events_since_reply(state, cursor) do
+    current = state.emitter_id <> ":" <> Integer.to_string(state.seq)
+
+    case cursor do
+      nil ->
+        {:ok, buffered_events(state, 0), current}
+
+      {:ok, emitter, seq}
+      when emitter == state.emitter_id and seq <= state.seq and
+             seq >= state.event_floor ->
+        {:ok, buffered_events(state, seq), current}
+
+      _ ->
+        {:error, {:cursor_expired, current}}
+    end
+  end
+
+  defp buffered_events(state, after_seq),
+    do: for({event, _} <- :queue.to_list(state.events), event.seq > after_seq, do: event)
 
   # Guardian is established before executing user code; handles even owner :kill.
   defp start_owned_task(fun) do

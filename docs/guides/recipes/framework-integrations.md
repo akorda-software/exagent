@@ -65,10 +65,14 @@ holds the actor and trusted target. Render assigns hold presented history,
 status, bounded correlation/approval identifiers and provisional text.
 The browser cannot choose a module, template or executable run option.
 
-`Server.stream/3` acknowledges admission with `{:ok, request_id}`. Match event
-version, namespace, agent ID, emitter, request ID and increasing sequence before
-updating the screen. Ignore duplicate and foreign attempts. Restrict access to
-the PubSub bus; sequence numbers are not a durable cursor or peer authentication.
+`Server.send_message/3` with `stream_text: true` acknowledges admission with
+`{:ok, request_id}` and publishes `:text_delta` events. Match event version (2),
+namespace, agent ID, emitter, request ID and increasing sequence before updating
+the screen. Ignore duplicate and foreign attempts. Restrict access to the PubSub
+bus; sequence numbers are not a durable cursor or peer authentication. After a
+reconnect, `Server.events_since/2` with the last `ExAgent.Event.cursor/1`
+replays the events still in the Server's bounded buffer; on
+`{:error, {:cursor_expired, _}}`, query the state below.
 
 Mount/refresh query `Server.history/1`, `health/1` and `continuation/1`.
 When the tracked request finishes, fails, pauses or is cancelled, the view

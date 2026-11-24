@@ -633,6 +633,11 @@ defmodule ExAgent.Test.NativeOTLPProbe do
     assert attributes(run)["exagent.usage.tool_calls"] == 1
     refute Map.has_key?(attributes(run), "gen_ai.usage.input_tokens")
     assert attributes(tool)["exagent.tool_call_id"] == "synthetic-call"
+    assert attributes(tool)["gen_ai.tool.call.id"] == "synthetic-call"
+    # Pinned semconv span names and kinds survive the native protobuf export.
+    assert "invoke_agent" <> _ = run.name
+    assert tool.name == "execute_tool record_effect"
+    assert {run.kind, tool.kind} == {:SPAN_KIND_INTERNAL, :SPAN_KIND_INTERNAL}
 
     for span <- spans do
       attrs = attributes(span)
@@ -640,13 +645,23 @@ defmodule ExAgent.Test.NativeOTLPProbe do
       refute span.span_id == <<0::64>>
       assert span.trace_id == run.trace_id
       assert span.end_time_unix_nano >= span.start_time_unix_nano
-      assert attrs["exagent.profile"] == "exagent.gen_ai.v1"
+      assert attrs["exagent.profile"] == "exagent.gen_ai.v2"
+      assert attrs["exagent.gen_ai.revision"] == "371eb36a5258cfef7d80328755d5ef65251c2145"
       assert attrs["exagent.status"] == "succeeded"
       refute Enum.any?(Map.keys(attrs), &String.starts_with?(&1, "exagent.content."))
+
+      refute Enum.any?(
+               ~w(gen_ai.system_instructions gen_ai.input.messages gen_ai.output.messages
+                  gen_ai.tool.call.arguments gen_ai.tool.call.result),
+               &Map.has_key?(attrs, &1)
+             )
+
       if span != run, do: assert(span.parent_span_id == run.span_id)
     end
 
     for span <- by_operation["model"] do
+      assert span.name == "chat test"
+      assert span.kind == :SPAN_KIND_CLIENT
       assert attributes(span)["gen_ai.request.model"] == "test"
       assert attributes(span)["gen_ai.usage.input_tokens"] == 1
       assert attributes(span)["gen_ai.usage.output_tokens"] == 1

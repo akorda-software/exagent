@@ -231,7 +231,7 @@ defmodule ExAgent.RuntimeSequenceTest do
       :chat,
       :send_message,
       :steer,
-      :stream,
+      :stream_message,
       :reset,
       :set_model,
       {:retry, :error},
@@ -242,35 +242,27 @@ defmodule ExAgent.RuntimeSequenceTest do
   end
 
   defp choose_command(%{active: nil}),
-    do: Enum.random([:chat, :send_message, :steer, :stream, {:retry, :ok}])
+    do: Enum.random([:chat, :send_message, :steer, :stream_message, {:retry, :ok}])
 
-  defp choose_command(%{active: {_, kind}}) do
-    endings = for mode <- [:ok, :error, :raise], do: {:finish, :complete, mode}
-    # Streaming worker ownership is already covered independently. Abrupt loss
-    # here targets the Server-owned sync worker, whose readiness pid is exact.
+  # A streamed turn runs in the same Server-owned worker as any other, whose
+  # readiness pid is exact, so abrupt loss applies to every kind.
+  defp choose_command(%{active: {_, _kind}}) do
     endings =
-      if kind == :stream,
-        do: endings,
-        else:
-          endings ++
-            [
-              {:finish, :abort, :error},
-              {:finish, :crash, :raise},
-              {:finish, :abort, :ok}
-            ]
+      for(mode <- [:ok, :error, :raise], do: {:finish, :complete, mode}) ++
+        [{:finish, :abort, :error}, {:finish, :crash, :raise}, {:finish, :abort, :ok}]
 
-    Enum.random([:chat, :stream, :send_message, :steer, {:retry, :ok}] ++ endings)
+    Enum.random([:chat, :stream_message, :send_message, :steer, {:retry, :ok}] ++ endings)
   end
 
   defp transition(ctx, %{dirty: true} = expected, command, id)
-       when command in [:chat, :send_message, :steer, :stream, :reset, :set_model] do
+       when command in [:chat, :send_message, :steer, :stream_message, :reset, :set_model] do
     revision = length(expected.completed)
 
     result =
       case command do
         :reset -> Server.reset(ctx.server)
         :set_model -> Server.set_model(ctx.server, ctx.agent.model)
-        _ -> apply(Server, command, [ctx.server, id, [request_id: id]])
+        _ -> submit(ctx, command, id)
       end
 
     assert {:error, :checkpoint_pending} = result
@@ -282,7 +274,7 @@ defmodule ExAgent.RuntimeSequenceTest do
   end
 
   defp transition(ctx, expected, command, id)
-       when command in [:chat, :send_message, :steer, :stream] do
+       when command in [:chat, :send_message, :steer, :stream_message] do
     cond do
       expected.active == nil ->
         if command == :chat do
@@ -298,22 +290,22 @@ defmodule ExAgent.RuntimeSequenceTest do
             )
           )
         else
-          assert {:ok, ^id} = apply(Server, command, [ctx.server, id, [request_id: id]])
+          assert {:ok, ^id} = submit(ctx, command, id)
         end
 
         expected = activate(expected, {id, command})
         {ready(ctx, id), expected}
 
-      command in [:chat, :stream] ->
-        assert {:error, :busy} = apply(Server, command, [ctx.server, id, [request_id: id]])
+      command == :chat ->
+        assert {:error, :busy} = submit(ctx, command, id)
         {ctx, expected}
 
       length(expected.queue) == 2 ->
-        assert {:error, :queue_full} = apply(Server, command, [ctx.server, id, [request_id: id]])
+        assert {:error, :queue_full} = submit(ctx, command, id)
         {ctx, expected}
 
       true ->
-        assert {:ok, ^id} = apply(Server, command, [ctx.server, id, [request_id: id]])
+        assert {:ok, ^id} = submit(ctx, command, id)
         entry = {id, command}
 
         queue =
@@ -393,6 +385,13 @@ defmodule ExAgent.RuntimeSequenceTest do
 
     maybe_drain(%{ctx | worker: nil}, expected)
   end
+
+  # A streamed turn is `send_message/3` with `stream_text: true`: it queues like
+  # any other submission.
+  defp submit(ctx, :stream_message, id),
+    do: Server.send_message(ctx.server, id, request_id: id, stream_text: true)
+
+  defp submit(ctx, command, id), do: apply(Server, command, [ctx.server, id, [request_id: id]])
 
   defp activate(expected, {id, _} = active),
     do: %{expected | active: active, started: expected.started ++ [id]}

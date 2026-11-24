@@ -108,7 +108,7 @@ defmodule ExAgent.Run.ToolExecution do
 
       {:ok, args} ->
         call = %{call | args: args}
-        Observability.content(operation, :input, args)
+        Observability.content(operation, :tool_arguments, args)
 
         permission =
           if state.continuation,
@@ -133,11 +133,7 @@ defmodule ExAgent.Run.ToolExecution do
             {tool_return(call, :not_executed, reason_msg(reason)), false, reason}
 
           :allow ->
-            Run.emit(state, :tool_call_started, %{
-              tool_name: call.tool_name,
-              tool_call_id: call.tool_call_id,
-              args: args
-            })
+            Run.emit(state, :tool_call_started, %{call: call})
 
             outcome =
               if state.continuation && tool.delegation,

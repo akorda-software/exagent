@@ -61,8 +61,10 @@ paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
   `{:ok, %{status: :paused, continuation: reference}}`, keep the reference and
   follow the [approval workflow](durability-and-approvals.md#use-persisted-approval).
   Do not serialize live results wholesale.
-- **Stream:** provisional `{:delta, text}` events, then `{:result, result}` or
-  `{:error, error}`. Enumerate once; own and close suspended continuations.
+- **Stream:** typed `{type, data}` elements (provisional `{:text_delta, %{text: text}}`,
+  steps, responses, tool calls), then exactly one `{:result, result}` or
+  `{:error, error}`. Keep a catch-all clause. Enumerate once; own and close
+  suspended continuations.
 - **Model:** official stock ReqLLM. Catalogue resolution alone does not qualify
   tools/streaming/native output. Configure an explicit compatible profile.
 - **Tools:** validate before invocation. Keep results JSON-portable. A tool timeout

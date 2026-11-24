@@ -5,39 +5,44 @@ defmodule ExAgent.Event do
   `ExAgent.Event` is what LiveView, CLI frontends, channels, product logs and
   flow tests subscribe to. It is deliberately distinct from `:telemetry`, which
   stays the channel for technical observability (metrics, OTel, dashboards) and
-  may be emitted in parallel.
+  never carries content.
 
   Events flow through `ExAgent.PubSub`. A subscriber receives messages shaped as
   `{:exagent_event, %ExAgent.Event{}}`. Build scoped topics with
   `agent_topic(agent_id, namespace)` and `session_topic(session_id, namespace)`.
-  The one-argument helpers produce legacy `"exagent:agent:<agent_id>"` and
+  The one-argument helpers produce `"exagent:agent:<agent_id>"` and
   `"exagent:session:<session_id>"` topics; a nil namespace preserves those topics.
 
-  ## Fields
+  ## Envelope (version 2)
 
-    * `version`     — envelope schema version (currently `1`).
+    * `version`     — envelope schema version, `2`.
     * `id`          — unique event id (`"evt_..."`).
     * `seq`         — monotonic within one emitter incarnation, not durable.
     * `emitter_id`  — identifies that incarnation; changes after a runtime restart.
     * `type`        — identifies the event. Built-in types are listed below.
-    * `source`      — identifies the emitter of each event type.
+    * `source`      — `:run`, `:server` or `:session`.
     * `occurred_at` — `DateTime.utc_now/0` at emission.
-    * correlation   — `run_id`, `request_id`, `agent_id`, `session_id`,
+    * correlation   — `request_id`, `agent_id`, `session_id` and
                        `participant_id` (any may be `nil`).
-    * `namespace`   — trusted application consumer scope; nil for legacy.
+    * lineage       — `run_id`, `parent_run_id` and `root_run_id` of the run
+                       the event belongs to (`nil` outside a run).
+    * `namespace`   — trusted application consumer scope; nil without one.
                       Logical conversation/participant IDs are local to it.
-    * `payload`     — JSON-encodable map with event-specific data.
+    * `payload`     — JSON-encodable map; its shape per type is `payload/2`.
     * `metadata`    — free-form, JSON-encodable map.
+
+  A consumer ignores the types it does not know: new types are additive in
+  3.x.
 
   ## Built-in event types by source
 
-  `:run`
+  `:run` — the elements of `ExAgent.run_stream/3` (see `payload/2`) and the
+  terminals that correspond to its `{:result, _}` or `{:error, _}`:
 
-      :run_started · :run_finished · :run_failed · :run_paused
-      :run_step_started · :run_step_finished
-      :text_delta · :thinking_delta
-      :tool_call_started · :tool_call_finished
-      :approval_requested
+      :run_started · :run_step_started · :text_delta · :thinking_delta
+      :tool_call_delta · :model_response · :tool_call_started
+      :tool_call_finished · :approval_requested · :run_step_finished
+      :run_finished · :run_paused · :run_failed
 
   `:server`
 
@@ -50,6 +55,12 @@ defmodule ExAgent.Event do
       :participant_joined · :participant_left
       :session_turn_changed · :shared_state_updated
 
+  `:run_finished` and `:run_paused` carry `result_payload/1`, which keeps
+  `new_messages` but neither the whole history (`messages`) nor `steps`: read
+  the conversation with `ExAgent.Server.history/1`. `:run_failed` and
+  `:server_request_cancelled` carry `error_payload/1`. All terminals carry
+  `payload.persistence`.
+
   `:session_done` reports that the turn policy is exhausted. The Session process
   stays alive. Read `payload.persistence` for the checkpoint status at that revision.
 
@@ -58,10 +69,20 @@ defmodule ExAgent.Event do
   receiving the turn. These events also carry the same ID in the payload.
   Session lifecycle events leave the envelope field `nil`.
 
-  Read the run's usage from `payload.usage` on `:run_finished` and the
-  conversation total from `ExAgent.Server.usage/1`. With OpenTelemetry enabled,
-  inspect the `exagent.compaction` span's `exagent.compaction.changed` attribute
-  to see whether compaction changed the messages sent to the model.
+  ## Content
+
+  Events are the application's UI channel, inside its trust boundary, so they
+  carry content: prompts, deltas, model responses, tool arguments and results,
+  and outputs. `strip_content/1` sets every content field to `nil` before an
+  event leaves for logs or external buses.
+
+  ## Cursor
+
+  `cursor/1` is `"emitter_id:seq"`. `ExAgent.Server.events_since/2` replays the
+  events after a cursor from the Server's bounded buffer, and `after?/2`
+  discards live events already seen. A cursor of another emitter (a restart)
+  or one the buffer no longer covers is expired: read the persisted state
+  again, which is never lost.
   """
 
   @derive {Jason.Encoder,
@@ -75,6 +96,8 @@ defmodule ExAgent.Event do
              :source,
              :occurred_at,
              :run_id,
+             :parent_run_id,
+             :root_run_id,
              :request_id,
              :agent_id,
              :session_id,
@@ -84,7 +107,7 @@ defmodule ExAgent.Event do
            ]}
 
   @enforce_keys [:id, :seq, :type, :occurred_at]
-  defstruct version: 1,
+  defstruct version: 2,
             namespace: nil,
             emitter_id: nil,
             id: nil,
@@ -93,6 +116,8 @@ defmodule ExAgent.Event do
             source: nil,
             occurred_at: nil,
             run_id: nil,
+            parent_run_id: nil,
+            root_run_id: nil,
             request_id: nil,
             agent_id: nil,
             session_id: nil,
@@ -100,7 +125,8 @@ defmodule ExAgent.Event do
             payload: %{},
             metadata: %{}
 
-  @type source :: :run | :server | :session | :coordination | atom()
+  @type source :: :run | :server | :session
+  @type cursor :: String.t()
   @type t :: %__MODULE__{
           version: pos_integer(),
           namespace: String.t() | nil,
@@ -111,6 +137,8 @@ defmodule ExAgent.Event do
           source: source() | nil,
           occurred_at: DateTime.t(),
           run_id: String.t() | nil,
+          parent_run_id: String.t() | nil,
+          root_run_id: String.t() | nil,
           request_id: String.t() | nil,
           agent_id: String.t() | nil,
           session_id: String.t() | nil,
@@ -131,12 +159,196 @@ defmodule ExAgent.Event do
       opts
       |> Keyword.put_new_lazy(:id, &generate_id/0)
       |> Keyword.put_new_lazy(:occurred_at, &DateTime.utc_now/0)
-      |> Keyword.put_new(:version, 1)
+      |> Keyword.put_new(:version, 2)
       |> Keyword.put_new(:payload, %{})
       |> Keyword.put_new(:metadata, %{})
 
     struct!(__MODULE__, opts)
   end
+
+  @doc """
+  The event's position, `"emitter_id:seq"`.
+
+  Pass it to `ExAgent.Server.events_since/2` and `after?/2`. It identifies an
+  emitter incarnation, not a durable log offset.
+  """
+  @spec cursor(t()) :: cursor()
+  def cursor(%__MODULE__{emitter_id: emitter, seq: seq})
+      when is_binary(emitter) and is_integer(seq) and seq >= 0,
+      do: emitter <> ":" <> Integer.to_string(seq)
+
+  @doc """
+  Whether `event` is not covered by `cursor`, so a consumer that has seen
+  everything up to `cursor` has not seen it yet.
+
+  It is `false` only for an event of the cursor's emitter with a `seq` at or
+  below the cursor's. An event of another emitter (a new incarnation after a
+  restart) or a `nil` cursor gives `true`. A malformed cursor raises
+  `ArgumentError`.
+  """
+  @spec after?(t(), cursor() | nil) :: boolean()
+  def after?(%__MODULE__{}, nil), do: true
+
+  def after?(%__MODULE__{emitter_id: emitter, seq: seq}, cursor) do
+    case parse_cursor(cursor) do
+      {:ok, ^emitter, last} -> seq > last
+      {:ok, _other, _} -> true
+      :error -> raise ArgumentError, "invalid event cursor"
+    end
+  end
+
+  @doc false
+  def parse_cursor(cursor) when is_binary(cursor) and byte_size(cursor) <= 600 do
+    with [emitter, seq] <- :binary.split(cursor, ":", [:global]) |> split_last(),
+         true <- emitter != "",
+         {seq, ""} when seq >= 0 <- Integer.parse(seq) do
+      {:ok, emitter, seq}
+    else
+      _ -> :error
+    end
+  end
+
+  def parse_cursor(_), do: :error
+
+  defp split_last([_]), do: :error
+  defp split_last(parts), do: [Enum.join(Enum.drop(parts, -1), ":"), List.last(parts)]
+
+  @doc """
+  The JSON payload of a run event from its stream data.
+
+  `data` is the second element of an `ExAgent.run_stream/3` element
+  `{type, data}`; Server and Session use the same projection inside their
+  `%Event{}`. One clause per type:
+
+  | `type` | payload | content |
+  |---|---|---|
+  | `:run_started` | `run_id root_run_id parent_run_id attempt_id prompt` | `prompt` |
+  | `:run_step_started` | `step` | — |
+  | `:text_delta`, `:thinking_delta` | `step text` | `text` |
+  | `:tool_call_delta` | `step index name fragment` | `fragment` |
+  | `:model_response` | `step response` (`ExAgent.Message.to_json/1` of the effective response) | `response` |
+  | `:tool_call_started` | `step tool_name tool_call_id args` | `args` |
+  | `:tool_call_finished` | `step tool_name tool_call_id status content duration_ms duration_measured` | `content` |
+  | `:approval_requested` | `continuation` (validated reference) | — |
+  | `:run_step_finished` | `step outcome` | — |
+
+  The stream's `:run_started` data has no `prompt`; the Server adds the prompt
+  of the run it starts. A value that cannot be projected to JSON becomes
+  `%{serialization_error: true}`.
+  """
+  @spec payload(atom(), map()) :: map()
+  def payload(:run_started, data) do
+    data
+    |> Map.take([:run_id, :root_run_id, :parent_run_id, :attempt_id])
+    |> Map.put(:prompt, json_value(Map.get(data, :prompt)))
+  end
+
+  def payload(:run_step_started, data), do: Map.take(data, [:step])
+
+  def payload(type, data) when type in [:text_delta, :thinking_delta],
+    do: Map.take(data, [:step, :text])
+
+  def payload(:tool_call_delta, data), do: Map.take(data, [:step, :index, :name, :fragment])
+
+  def payload(:model_response, %{response: response} = data),
+    do: %{step: data[:step], response: response_value(response)}
+
+  def payload(:tool_call_started, %{call: call} = data) do
+    %{
+      step: data[:step],
+      tool_name: call.tool_name,
+      tool_call_id: call.tool_call_id,
+      args: json_value(call.args)
+    }
+  end
+
+  def payload(:tool_call_finished, %{return: part} = data) do
+    %{
+      step: data[:step],
+      tool_name: part.tool_name,
+      tool_call_id: part.tool_call_id,
+      status: part.status,
+      content: json_value(part.content),
+      duration_ms: data[:duration_ms],
+      duration_measured: data[:duration_measured]
+    }
+  end
+
+  def payload(:approval_requested, data),
+    do: %{continuation: continuation_reference(data[:continuation])}
+
+  def payload(:run_step_finished, data), do: Map.take(data, [:step, :outcome])
+
+  @doc """
+  The event with every content field set to `nil`, for logs or buses outside
+  the application's trust boundary.
+
+  Content is the `content` column of `payload/2`, plus `output`,
+  `output_text`, `new_messages` and `pending_response` of terminal results
+  (also the partial result of an error). Other fields are kept. An unknown
+  type loses its whole payload, so a type added later never leaks content.
+  """
+  @spec strip_content(t()) :: t()
+  def strip_content(%__MODULE__{type: :run_started} = event), do: clear(event, [:prompt])
+
+  def strip_content(%__MODULE__{type: type} = event)
+      when type in [:text_delta, :thinking_delta],
+      do: clear(event, [:text])
+
+  def strip_content(%__MODULE__{type: :tool_call_delta} = event), do: clear(event, [:fragment])
+  def strip_content(%__MODULE__{type: :model_response} = event), do: clear(event, [:response])
+  def strip_content(%__MODULE__{type: :tool_call_started} = event), do: clear(event, [:args])
+  def strip_content(%__MODULE__{type: :tool_call_finished} = event), do: clear(event, [:content])
+
+  def strip_content(%__MODULE__{type: type} = event)
+      when type in [:run_finished, :run_paused],
+      do: %{event | payload: strip_result(event.payload)}
+
+  def strip_content(%__MODULE__{type: type} = event)
+      when type in [:run_failed, :server_request_cancelled],
+      do: %{event | payload: strip_error(event.payload)}
+
+  def strip_content(%__MODULE__{type: type} = event)
+      when type in [
+             :run_step_started,
+             :run_step_finished,
+             :approval_requested,
+             :server_request_queued,
+             :session_started,
+             :session_paused,
+             :session_resumed,
+             :session_done,
+             :session_closed,
+             :participant_joined,
+             :participant_left,
+             :session_turn_changed,
+             :shared_state_updated
+           ],
+      do: event
+
+  def strip_content(%__MODULE__{} = event), do: %{event | payload: %{}}
+
+  defp clear(event, keys), do: %{event | payload: put_nil(event.payload, keys)}
+
+  defp put_nil(map, keys) when is_map(map),
+    do: Enum.reduce(keys, map, &if(Map.has_key?(&2, &1), do: Map.put(&2, &1, nil), else: &2))
+
+  defp put_nil(other, _keys), do: other
+
+  @result_content [:output, :output_text, :new_messages, :pending_response]
+
+  defp strip_result(payload), do: put_nil(payload, @result_content)
+
+  defp strip_error(%{partial: partial} = payload) when is_map(partial),
+    do: %{payload | partial: strip_result(partial)}
+
+  defp strip_error(%{result: %{result: result} = outcome} = payload) when is_map(result),
+    do: %{payload | result: %{outcome | result: strip_result(result)}}
+
+  defp strip_error(%{result: %{error: error} = outcome} = payload) when is_map(error),
+    do: %{payload | result: %{outcome | error: strip_error(error)}}
+
+  defp strip_error(payload), do: payload
 
   @doc "Recommended PubSub topic for an agent (`\"exagent:agent:<id>\"`)."
   @spec agent_topic(String.t() | nil) :: String.t()
@@ -162,10 +374,13 @@ defmodule ExAgent.Event do
   end
 
   @doc """
-  JSON projection of a result with the live model omitted. If encoding the output fails, `:output` is
-  `%{serialization_error: true}` and `:output_text` is `nil`. Each history,
-  pending response or usage field that fails conversion is `nil`.
-  The original result remains available to the caller.
+  JSON projection of a result for a terminal event.
+
+  It keeps `new_messages` (the run's own messages) and drops the whole history
+  and the live model: read the conversation with `ExAgent.Server.history/1`.
+  If encoding the output fails, `:output` is `%{serialization_error: true}` and
+  `:output_text` is `nil`. Each message, pending response or usage field that
+  fails conversion is `nil`. The original result remains available to the caller.
   """
   def result_payload(result) when is_map(result) do
     output = Map.get(result, :output)
@@ -175,15 +390,13 @@ defmodule ExAgent.Event do
       output: projected,
       output_kind: if(is_binary(output), do: :text, else: :structured),
       output_text: if(is_binary(output) and is_binary(projected), do: projected),
-      messages: messages_value(Map.get(result, :messages, [])),
       new_messages: messages_value(Map.get(result, :new_messages, [])),
       pending_response: response_value(Map.get(result, :pending_response)),
       usage: usage_value(Map.get(result, :usage)),
       run_id: Map.get(result, :run_id),
       status: Map.get(result, :status),
       usage_status: Map.get(result, :usage_status),
-      run_step: Map.get(result, :run_step),
-      steps: Map.get(result, :run_step)
+      run_step: Map.get(result, :run_step)
     }
     |> Map.merge(result_metadata(result))
     |> continuation_payload(result)

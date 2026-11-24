@@ -291,7 +291,7 @@ defmodule ExAgent.FinalReviewRegressionTest do
       )
 
     reducer = fn
-      {:delta, _} = event, acc -> {:suspend, [event | acc]}
+      {:text_delta, _} = event, acc -> {:suspend, [event | acc]}
       event, acc -> {:cont, [event | acc]}
     end
 
@@ -302,8 +302,11 @@ defmodule ExAgent.FinalReviewRegressionTest do
     assert published.usage.accounting["cost"]["subtotal_cents"] == 2
     Process.exit(scope.pid, :kill)
 
-    assert {status, [{:error, %RunError{partial: partial}} | ^events]} =
-             continuation.({:cont, events})
+    assert {status,
+            [
+              {:error, %RunError{partial: partial}},
+              {:run_step_finished, %{step: 1, outcome: :failed}} | ^events
+            ]} = continuation.({:cont, events})
 
     assert status in [:done, :halted]
 
@@ -361,7 +364,16 @@ defmodule ExAgent.FinalReviewRegressionTest do
 
     send(consumer, :continue_stream)
     assert_receive {:DOWN, ^monitor, :process, ^guardian, :normal}, 2_000
-    assert_receive {:stream_result, [{:delta, "first"}, {:error, %RunError{}}]}, 2_000
+
+    # A killed worker cannot finish its step: the guardian's terminal follows.
+    assert_receive {:stream_result,
+                    [
+                      {:run_started, _},
+                      {:run_step_started, %{step: 1}},
+                      {:text_delta, %{text: "first"}},
+                      {:error, %RunError{}}
+                    ]},
+                   2_000
   end
 
   test "a terminal releases the guardian while its live consumer is suspended" do
@@ -401,7 +413,7 @@ defmodule ExAgent.FinalReviewRegressionTest do
       stream = ExAgent.run_stream(ExAgent.new(model: model), "go")
 
       reducer = fn
-        {:delta, _} = event, acc ->
+        {:text_delta, _} = event, acc ->
           {:monitors, monitors} = Process.info(self(), :monitors)
           [{:process, guardian}] = monitors
           send(owner, {:guardian, self(), guardian})
@@ -416,6 +428,9 @@ defmodule ExAgent.FinalReviewRegressionTest do
           if mode == {:suspend, terminal},
             do: {:suspend, [event | acc]},
             else: {:cont, [event | acc]}
+
+        lifecycle, acc ->
+          {:cont, [lifecycle | acc]}
       end
 
       case Enumerable.reduce(stream, {:cont, []}, reducer) do

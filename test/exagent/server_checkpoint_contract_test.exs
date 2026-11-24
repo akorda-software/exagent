@@ -241,7 +241,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
 
     server = server(store, %Test{script: [response]})
     subscribe(server)
-    assert {:ok, id} = Server.stream(server, "go")
+    assert {:ok, id} = Server.send_message(server, "go", stream_text: true)
 
     assert_receive {:exagent_event,
                     %Event{type: :run_finished, request_id: ^id, payload: payload}}

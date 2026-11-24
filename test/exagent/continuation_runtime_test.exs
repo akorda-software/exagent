@@ -889,7 +889,21 @@ defmodule ExAgent.ContinuationRuntimeTest do
     opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
     stream = ExAgent.run_stream(agent, "synthetic", opts)
     refute_receive :model_first
-    assert [{:result, %{status: :paused} = paused}] = Enum.to_list(stream)
+
+    # The pause finishes its step before the terminal; the call awaiting
+    # approval neither starts nor finishes in this attempt.
+    assert [
+             {:run_started, %{run_id: run_id, attempt_id: attempt_id}},
+             {:run_step_started, %{step: 1}},
+             {:model_response, %{step: 1}},
+             {:approval_requested, %{continuation: requested}},
+             {:run_step_finished, %{step: 1, outcome: :paused}},
+             {:result, %{status: :paused} = paused}
+           ] = Enum.to_list(stream)
+
+    assert {run_id, attempt_id, requested} ==
+             {paused.run_id, paused.attempt_id, paused.continuation}
+
     {:ok, %{record: r}} = Continuation.get(store, "conversation")
     reference = approve(store, r, paused.continuation)
     assert {:ok, approved} = Continuation.get(store, "conversation")
@@ -906,6 +920,16 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     assert [{:result, %{status: :succeeded, output: "done"}}] =
              Enum.filter(events, &match?({:result, _}, &1))
+
+    # A new attempt of the same run executes the approved call once.
+    assert [{:run_started, %{run_id: ^run_id, attempt_id: resumed}} | _] = events
+    assert resumed != attempt_id
+
+    assert [_] =
+             for({:tool_call_started, %{call: %{tool_name: "effect"}}} <- events, do: :started)
+
+    assert [%{status: :succeeded}] =
+             for({:tool_call_finished, %{return: return}} <- events, do: return)
 
     assert_receive :effect
     refute_receive :effect

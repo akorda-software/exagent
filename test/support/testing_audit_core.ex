@@ -4,11 +4,14 @@ defmodule ExAgent.Test.TestingAuditCore do
 
   # Shared by external acceptance and its offline positive/negative controls.
   # Deltas are provisional: only the terminal output is compared to the answer.
+  # Every element before the single terminal is a typed `{type, map}`.
   def assert_successful_text_stream(events, expected_output, model_name) do
-    {deltas, terminal} = Enum.split_while(events, &match?({:delta, _}, &1))
+    {elements, terminal} = Enum.split_while(events, &(not terminal?(&1)))
     assert [{:result, result}] = terminal
-    assert Enum.all?(deltas, fn {:delta, text} -> is_binary(text) end)
-    assert Enum.map_join(deltas, fn {:delta, text} -> text end) != ""
+    assert Enum.all?(elements, &match?({type, %{}} when is_atom(type), &1))
+    deltas = for {:text_delta, %{text: text}} <- elements, do: text
+    assert Enum.all?(deltas, &is_binary/1)
+    assert Enum.join(deltas) != ""
     assert result.output == expected_output
     assert result.status == :succeeded
     assert result.usage_status == :complete
@@ -17,6 +20,9 @@ defmodule ExAgent.Test.TestingAuditCore do
     assert ExAgent.Model.model_name(result.model) == model_name
     result
   end
+
+  defp terminal?({type, _}) when type in [:result, :error], do: true
+  defp terminal?(_), do: false
 
   # The mock owns no Port. Its lifetime belongs to the creating test instead.
   # Register cleanup before returning the PID, including for failed assertions.

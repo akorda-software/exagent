@@ -13,6 +13,8 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
   @provider :exagent_instrumentation_test
   @processor :exagent_instrumentation_export
   @secret "synthetic_C6_SECRET_94e7"
+  @content_keys ~w(gen_ai.system_instructions gen_ai.input.messages gen_ai.output.messages
+                   gen_ai.tool.call.arguments gen_ai.tool.call.result)
 
   defmodule Exporter do
     def init(pid), do: {:ok, pid}
@@ -266,8 +268,9 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     agent = ExAgent.new(model: %TestModel{label: "one two three"}, observability: tracing)
     stream = ExAgent.run_stream(agent, @secret)
     refute_receive {:otel_batch, _, _}, 30
-    {events, app} = in_app_span(tracer, fn _ -> Enum.take(stream, 1) end)
-    assert [{:delta, _}] = events
+    first_delta = Stream.drop_while(stream, &(not match?({:text_delta, _}, &1)))
+    {events, app} = in_app_span(tracer, fn _ -> Enum.take(first_delta, 1) end)
+    assert [{:text_delta, %{text: "one "}}] = events
     spans = collect(3)
     [run] = kind(spans, :run)
     [model] = kind(spans, :model)
@@ -298,17 +301,10 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
   test "configuration defaults omit content; opt-in redacts before attributes and fails closed",
        %{tracer: tracer} do
     for redactor <- [
-          fn _, value ->
-            {:ok,
-             String.replace(
-               if(is_binary(value), do: value, else: Jason.encode!(value)),
-               @secret,
-               "[redacted]"
-             )}
-          end,
+          fn _, value -> {:ok, scrub(value)} end,
           fn _, _ -> raise @secret end,
-          fn _, _ -> {:ok, String.duplicate("x", 128)} end,
-          fn _, _ -> {:ok, <<255>>} end
+          fn _, value -> {:ok, scrub(value, String.duplicate("x", 128))} end,
+          fn _, value -> {:ok, scrub(value, <<255>>)} end
         ] do
       config =
         OpenTelemetry.new(tracer: tracer, content: true, redact: redactor, max_content_bytes: 96)
@@ -320,7 +316,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
       assert Enum.all?(spans, fn span ->
                Enum.all?(span.attrs, fn {key, value} ->
-                 not String.starts_with?(key, "exagent.content.") or byte_size(value) <= 96
+                 key not in @content_keys or (byte_size(value) <= 96 and String.valid?(value))
                end)
              end)
     end
@@ -348,7 +344,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     refute_receive :redactor_called
 
     assert Enum.all?(spans, fn span ->
-             Enum.all?(Map.keys(span.attrs), &(not String.starts_with?(&1, "exagent.content.")))
+             Enum.all?(Map.keys(span.attrs), &(&1 not in @content_keys))
            end)
   end
 
@@ -691,7 +687,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       assert model.attrs["gen_ai.usage.input_tokens"] == 100
       assert model.attrs["gen_ai.usage.output_tokens"] == 20
       assert model.attrs["gen_ai.usage.cache_read.input_tokens"] == 40
-      assert model.attrs["exagent.usage.reasoning_tokens"] == 5
+      assert model.attrs["gen_ai.usage.reasoning.output_tokens"] == 5
       assert model.attrs["exagent.usage.quality"] == "normalized"
       assert model.attrs["exagent.usage.provider_presence"] == "unknown"
       assert model.attrs["exagent.cost.quality"] == "estimated"
@@ -756,22 +752,22 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
     for value <- [huge, -huge, %{"n" => huge}] do
       OpenTelemetry.around(tracing, :tool, %{}, nil, fn operation ->
-        OpenTelemetry.content(operation, :input, value)
+        OpenTelemetry.content(operation, :tool_arguments, value)
       end)
 
-      refute_receive {:content_redactor_called, :input}
+      refute_receive {:content_redactor_called, :tool_arguments}
       [span] = collect(1)
-      refute Map.has_key?(span.attrs, "exagent.content.input")
+      refute Map.has_key?(span.attrs, "gen_ai.tool.call.arguments")
     end
 
     for value <- [42, -42, 1.25, %{"n" => 42}] do
       OpenTelemetry.around(tracing, :tool, %{}, nil, fn operation ->
-        OpenTelemetry.content(operation, :input, value)
+        OpenTelemetry.content(operation, :tool_arguments, value)
       end)
 
-      assert_receive {:content_redactor_called, :input}
+      assert_receive {:content_redactor_called, :tool_arguments}
       [span] = collect(1)
-      assert span.attrs["exagent.content.input"] == "safe"
+      assert span.attrs["gen_ai.tool.call.arguments"] == ~s("safe")
     end
   end
 
@@ -1043,6 +1039,177 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert Enum.count(kind(spans, :model), &(&1.attrs["exagent.usage.status"] == "partial")) == 1
   end
 
+  @fixture "test/fixtures/otel/exagent_gen_ai_v2.json" |> File.read!() |> Jason.decode!()
+
+  defp lookup_agent(observability, secret \\ "q") do
+    lookup =
+      Tool.new(
+        name: "lookup",
+        takes_ctx: false,
+        parameters_json_schema: %{"type" => "object"},
+        call: fn %{"q" => q} -> {:ok, %{"found" => q}} end
+      )
+
+    ExAgent.new(
+      name: "planner",
+      instructions: "be #{secret}",
+      model: %TestModel{
+        script: [{:tool_calls, [call("lookup", "c1", %{"q" => secret})]}, "answer #{secret}"]
+      },
+      tools: [lookup],
+      observability: observability
+    )
+  end
+
+  test "gen_ai v2 spans match the pinned semconv fixture without content", %{tracing: tracing} do
+    revision = @fixture["semconv"]["revision"]
+    server = start_supervised!({Server, agent: lookup_agent(tracing), agent_id: "conv-1"})
+    assert {:ok, %{output: "answer q"}} = Server.chat(server, "find q", stream_text: true)
+    spans = collect(4)
+
+    for span <- spans do
+      assert span.attrs["exagent.profile"] == @fixture["profile"]
+      assert span.attrs["exagent.gen_ai.revision"] == revision
+      refute Enum.any?(Map.keys(span.attrs), &String.starts_with?(&1, "exagent.content."))
+      refute Enum.any?(Map.keys(span.attrs), &(&1 in @content_keys))
+    end
+
+    for {operation, expected} <- @fixture["spans"] do
+      [span | _] = kind(spans, String.to_atom(operation))
+      assert Atom.to_string(span.kind) == expected["kind"]
+      assert span.name == interpolate(expected["name"], span.attrs)
+
+      for {key, value} <- expected["attributes"] do
+        case value do
+          "{integer}" -> assert is_integer(span.attrs[key]), key
+          "{" <> _ -> assert span.attrs[key] == interpolate(value, span.attrs), key
+          literal -> assert span.attrs[key] == literal, key
+        end
+      end
+    end
+
+    assert [%{name: "invoke_agent planner"}] = kind(spans, :run)
+    assert Enum.map(kind(spans, :model), & &1.name) == ["chat test", "chat test"]
+
+    assert [%{name: "execute_tool lookup", attrs: %{"gen_ai.tool.call.id" => "c1"}}] =
+             kind(spans, :tool)
+
+    assert hd(kind(spans, :run)).attrs["gen_ai.conversation.id"] == "conv-1"
+    refute Enum.any?(spans, &Map.has_key?(&1.attrs, "exagent.usage.reasoning_tokens"))
+  end
+
+  test "opt-in content exports redacted semconv messages and drops a field entirely", %{
+    tracer: tracer
+  } do
+    parent = self()
+
+    :telemetry.attach(
+      "k5-content-dropped",
+      [:exagent, :observability, :content_dropped],
+      fn _, _, %{stage: stage}, _ -> send(parent, {:dropped, stage}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach("k5-content-dropped") end)
+
+    redact = fn
+      :tool_result, _ ->
+        :drop
+
+      field, value ->
+        send(parent, {:redacted, field})
+        {:ok, scrub(value)}
+    end
+
+    config =
+      OpenTelemetry.new(tracer: tracer, content: true, redact: redact, max_content_bytes: 2048)
+
+    assert {:ok, _} = ExAgent.run(lookup_agent(config, @secret), "find #{@secret}")
+    spans = collect(4)
+    refute inspect(spans) =~ @secret
+    roles = @fixture["message_roles"]
+
+    for span <- spans,
+        key <- ["gen_ai.input.messages", "gen_ai.output.messages"],
+        json = span.attrs[key],
+        json != nil do
+      for message <- Jason.decode!(json) do
+        assert message["role"] in roles
+
+        for part <- message["parts"] do
+          required = @fixture["part_types"][part["type"]]
+          assert required, "unknown part #{inspect(part)}"
+          assert Enum.all?(required, &Map.has_key?(part, &1))
+        end
+      end
+    end
+
+    [first, second] = spans |> kind(:model) |> Enum.sort_by(& &1.start_time)
+
+    assert Jason.decode!(first.attrs["gen_ai.system_instructions"]) == [
+             %{"type" => "text", "content" => "be [redacted]"}
+           ]
+
+    assert Jason.decode!(first.attrs["gen_ai.input.messages"]) == [
+             %{"role" => "user", "parts" => [%{"type" => "text", "content" => "find [redacted]"}]}
+           ]
+
+    assert Jason.decode!(first.attrs["gen_ai.output.messages"]) == [
+             %{
+               "role" => "assistant",
+               "parts" => [
+                 %{
+                   "type" => "tool_call",
+                   "id" => "c1",
+                   "name" => "lookup",
+                   "arguments" => %{"q" => "[redacted]"}
+                 }
+               ]
+             }
+           ]
+
+    assert %{
+             "role" => "tool",
+             "parts" => [
+               %{
+                 "type" => "tool_call_response",
+                 "id" => "c1",
+                 "response" => %{"found" => "[redacted]"}
+               }
+             ]
+           } =
+             second.attrs["gen_ai.input.messages"] |> Jason.decode!() |> List.last()
+
+    [tool] = kind(spans, :tool)
+    assert Jason.decode!(tool.attrs["gen_ai.tool.call.arguments"]) == %{"q" => "[redacted]"}
+    refute Map.has_key?(tool.attrs, "gen_ai.tool.call.result")
+    assert_received {:dropped, :tool_result}
+
+    [run] = kind(spans, :run)
+
+    assert Jason.decode!(run.attrs["gen_ai.output.messages"]) == [
+             %{
+               "role" => "assistant",
+               "parts" => [%{"type" => "text", "content" => "answer [redacted]"}]
+             }
+           ]
+
+    # A result outside the schema drops the field instead of exporting it.
+    config =
+      OpenTelemetry.new(tracer: tracer, content: true, redact: fn _, _ -> {:ok, "flat"} end)
+
+    assert {:ok, _} = ExAgent.run(lookup_agent(config), "find q")
+    spans = collect(4)
+    [model | _] = kind(spans, :model)
+    refute Map.has_key?(model.attrs, "gen_ai.input.messages")
+    assert hd(kind(spans, :tool)).attrs["gen_ai.tool.call.arguments"] == ~s("flat")
+    assert_received {:dropped, :input_messages}
+  end
+
+  defp interpolate(template, attrs) do
+    Regex.replace(~r/\{([a-z_.]+)\}/, template, fn _, key -> to_string(attrs[key]) end)
+  end
+
   defp collect(count, acc \\ [])
   defp collect(count, acc) when length(acc) == count, do: acc
 
@@ -1062,11 +1229,19 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       trace_id: span(record, :trace_id),
       parent_id: span(record, :parent_span_id),
       name: span(record, :name),
+      kind: span(record, :kind),
       attrs: :otel_attributes.map(span(record, :attributes)),
       start_time: span(record, :start_time),
       end_time: span(record, :end_time)
     }
   end
+
+  # The redactor of these tests: every string leaf without the secret.
+  defp scrub(value, replacement \\ "[redacted]")
+  defp scrub(value, r) when is_binary(value), do: String.replace(value, @secret, r)
+  defp scrub(value, r) when is_list(value), do: Enum.map(value, &scrub(&1, r))
+  defp scrub(value, r) when is_map(value), do: Map.new(value, fn {k, v} -> {k, scrub(v, r)} end)
+  defp scrub(value, _), do: value
 
   defp kind(spans, name),
     do: Enum.filter(spans, &(&1.attrs["exagent.operation"] == Atom.to_string(name)))

@@ -773,7 +773,21 @@ defmodule DocumentationProbe do
       spans = collect_spans(2)
       assert Enum.all?(spans, &(span(&1, :span_id) > 0))
       attrs = Enum.map(spans, &:otel_attributes.map(span(&1, :attributes)))
-      assert Enum.any?(attrs, &("[content withheld]" in Map.values(&1)))
+      # Content attributes are JSON strings in the semconv message schema: the
+      # prompt on the run span and the projection on the request span.
+      inputs = for %{"gen_ai.input.messages" => json} <- attrs, do: Jason.decode!(json)
+      assert length(inputs) == 2
+
+      assert Enum.all?(
+               inputs,
+               &match?(
+                 [%{"role" => "user", "parts" => [%{"content" => "[content withheld]"}]}],
+                 &1
+               )
+             )
+
+      outputs = for %{"gen_ai.output.messages" => json} <- attrs, do: json
+      assert outputs != [] and Enum.all?(outputs, &(&1 =~ "[content withheld]"))
       refute inspect(attrs) =~ "fixture prompt"
       refute inspect(attrs) =~ "fixture output"
       clean!(diagnostics)
@@ -797,7 +811,7 @@ defmodule DocumentationProbe do
       :otel_span.end_span(parent)
       propagated = collect_spans(3)
       assert Enum.all?(propagated, &(span(&1, :trace_id) == :otel_span.trace_id(parent)))
-      [run] = Enum.filter(propagated, &(span(&1, :name) == "exagent.run"))
+      [run] = Enum.filter(propagated, &match?("invoke_agent" <> _, span(&1, :name)))
       assert span(run, :parent_span_id) == :otel_span.span_id(parent)
       assert :otel_tracer.current_span_ctx() == :undefined
       assert :opentelemetry.get_tracer() == global

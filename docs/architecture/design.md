@@ -177,7 +177,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - `ExAgent.ExecutionScope` — ledger/admisión del árbol (GenServer efímero, opaco).
 - `ExAgent.Permissions` — reglas glob allow/ask/deny, última coincidencia gana.
 - `ExAgent.ModelSettings` (settings.ex) — settings por petición; merge de no-nil.
-- Internos: `RunStream` (puente lazy), `RunEvent` (sink `:on_event`), `Options` (helper único de opciones), `CallTimeout`, `SnapshotData`;
+- Internos: `RunStream` (puente lazy con una entrega por demanda), `RunEvent` (evento vivo del sink `:on_event` y su elemento de stream), `Options` (helper único de opciones), `CallTimeout`, `SnapshotData`;
   `ExAgent.run_internal/3`, `resume_internal/3`, `run_stream_internal/3` y `resume_stream_internal/3` (`@doc false`) son la
   entrada de Server, `run_child/4` y `RunStream`.
 
@@ -204,7 +204,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   (`ArgumentError` en la frontera, también al construir un stream); historia
   malformada → `ArgumentError`. Opciones documentadas: `deps`, `message_history`,
   `max_payload_bytes`, `max_history_bytes`, `model_settings`, `stream_text`,
-  `permissions` (nil | `Permissions`), `approve`, `estimate_cost` (aridad 1 ó 2),
+  `tool_call_deltas` (previas de argumentos en el stream), `permissions` (nil | `Permissions`), `approve`, `estimate_cost` (aridad 1 ó 2),
   `deadline` (ms monotónicos absolutos), `max_concurrent_requests`, `on_progress`,
   `observability`, `trace_context`, `continuation`. Se validan `permissions`,
   `approve` (aridad 1), `estimate_cost`, `deadline` (entero), `max_concurrent_requests`
@@ -249,11 +249,27 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   tools y salida ofrecidas tras los hooks (§5), perfil del modelo (§6), respuesta del
   modelo (`:duplicate_tool_call_id`, `:invalid_tool_call_id`, `:invalid_model_usage`,
   `:invalid_model_response_transform`), datos persistidos y errores operacionales del workflow. La razón se acota a 4 KiB (`Retention.reason/1`).
-- Stream: `{:delta, text}` provisionales (todas las peticiones) y un único terminal
-  `{:result, result}` (succeeded o paused) o `{:error, %RunError{}}`; caída del
-  worker tras progreso → `{:worker_exit, r}`. Cada enumeración es un run nuevo;
-  continuar/parar una continuación suspendida desde otro proceso → `ArgumentError`.
-  El terminal se entrega tras cerrar worker y guardián.
+- Stream tipado (K5): elementos `{type, data}` con claves explícitas y un único
+  terminal `{:result, result}` (succeeded o paused) o `{:error, %RunError{}}`.
+  Antes: `run_started` (`run_id root_run_id parent_run_id attempt_id`),
+  `run_step_started` (`step`), `text_delta`/`thinking_delta` (`step text`,
+  provisionales, de todas las peticiones), `tool_call_delta` (`step index name
+  fragment`, solo con `tool_call_deltas: true`; nunca entra en historia),
+  `model_response` (`step response`, la efectiva tras los hooks after),
+  `tool_call_started` (`step call`, validada y autorizada), `tool_call_finished`
+  (`step return duration_ms duration_measured`, una por llamada ejecutada; la que
+  espera aprobación termina en el intento que la ejecuta), `approval_requested`
+  (`continuation`, solo raíz) y `run_step_finished` (`step outcome`, con outcome
+  `:continued|:retry|:succeeded|:paused|:failed`): todo paso iniciado termina una
+  vez antes del terminal, también en fallo y pausa. Un worker matado no emite
+  `run_step_finished`: el guardián sintetiza el terminal `{:error, _}`
+  (`{:worker_exit, r}` tras progreso). Entrega síncrona: el guardián es un broker
+  de una entrega por demanda; el worker (que arranca bloqueado) y cada tarea de
+  tool entregan un elemento y esperan a la siguiente demanda tras su entrega, y el
+  progreso espera un ACK correlado, así que el puente retiene a lo sumo una entrega
+  por emisor. No acota los buffers HTTP propios de un adaptador. Cada enumeración es
+  un run nuevo; continuar/parar una continuación suspendida desde otro proceso →
+  `ArgumentError`. El terminal se entrega tras cerrar worker y guardián.
 - Outcomes de tool (`ToolReturn.status`): `:succeeded`, `:validation_error`
   (args/schema inválidos, tool desconocida, `ModelRetry`: retry correctivo contra
   `Tool.max_retries`, se reinicia al tener éxito), `:denied` (permiso; el run sigue
@@ -263,15 +279,21 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   previo: hook, aprobación fallida, límite, paso final, hermana de la llamada de
   output). `failed/unknown/not_executed` con causa terminan el run tras recoger
   el lote; `:pending` es interno (pausa), nunca historia.
-- Telemetría: `[:exagent, :run, :start]` `%{system_time}` / `%{agent, prompt,
-  telemetry_span_context}`; `:stop` `%{duration}` / `%{agent, status
-  (:succeeded|:paused), usage, steps, …}`; `:exception` `%{duration}` /
-  `%{agent, reason proyectada, …}`; `[:exagent, :tool, :stop]` con `status,
-  success, duration_measured`. Un contexto por intento; al reanudar se renueva.
-- RunEvents (`:on_event`, puente interno de Server/stream): `run_started`,
-  `run_step_started`, `text_delta`, `thinking_delta`, `tool_call_started`,
-  `tool_call_finished`, `approval_requested` (solo raíz), `run_paused`,
-  `run_finished`, `run_failed`, `run_step_finished` (solo al tener éxito).
+- Telemetría (sin contenido): `[:exagent, :run, :start]` `%{system_time}` /
+  `%{agent, telemetry_span_context}` más linaje (`run_id root_run_id
+  parent_run_id attempt_id`); `:stop` `%{duration}` / `%{agent, status
+  (:succeeded|:paused), usage, steps}` más linaje; `:exception` `%{duration}` /
+  `%{agent, reason proyectada}` más linaje; `[:exagent, :model, :request,
+  :start|:stop|:exception]` una vez por petición admitida (reintentos de output
+  incluidos), con `agent run_id root_run_id model_request_id step model provider
+  stream`, contabilidad (`usage_status usage_quality cost_status`) y medidas de
+  tokens solo para las dimensiones informadas (desconocido = ausente, nunca 0);
+  `[:exagent, :tool, :stop]` con `run_id, tool_call_id, status, success,
+  duration_measured`. Un contexto por intento; al reanudar se renueva.
+- RunEvents (`:on_event`, puente interno de Server/stream, desde el run y sus
+  tareas de tool): un tipo por elemento del stream más los terminales internos
+  `run_paused`, `run_finished` y `run_failed`, que el stream sustituye por su
+  terminal y el Server publica como Event (§7).
 - Historia persistida: `Message.to_json/1` con `__type__`; `from_json/1` valida
   roles/partes; `ToolReturn` nil ↔ JSON null; status ausente (legado) → `:succeeded`.
 
@@ -410,11 +432,10 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - `Judge.output_validator(model:, criteria:, model_settings:, max_transcript_bytes: 24_000, on_error: :accept|:fail)`.
   - `Judge.approver(model:, policy:, model_settings:, escalate: fn call -> :approve|:deny, timeout: 20_000)`.
 - *Eventos y telemetría.*
-  - `:tool_call_started` lleva `tool_name`, `tool_call_id` y `args`.
-  - `:tool_call_finished` lleva además `status`, `success`, `duration_ms` y `duration_measured`.
-  - `[:exagent, :tool, :stop]`: `duration` en unidades nativas; metadatos `agent`, `tool_name`, `status`, `success` y `duration_measured`.
+  - En el stream, `:tool_call_started` lleva la `call` validada y autorizada, y `:tool_call_finished` el `return`, `duration_ms` y `duration_measured`. En el Event (`Event.payload/2`), `tool_name`, `tool_call_id` y `args`; y `tool_name`, `tool_call_id`, `status`, `content`, `duration_ms` y `duration_measured`.
+  - `[:exagent, :tool, :stop]`: `duration` en unidades nativas; metadatos `agent`, `run_id`, `tool_name`, `tool_call_id`, `status`, `success` y `duration_measured`.
   - `[:exagent, :judge, :verdict]`: `%{count: 1}`, con `kind` (`:output` o `:approval`) y `verdict`.
-  - Vista previa opt-in: `{:tool_call_delta, %{index, name, fragment}}` con `deps.on_tool_call_delta`. No entra en el historial.
+  - Vista previa opt-in: `{:tool_call_delta, %{step, index, name, fragment}}` con la opción de run `tool_call_deltas: true`. No entra en el historial.
 - *Formatos persistidos.*
   - `ToolReturn` exige la clave `content`. `nil` se guarda como null, los átomos por su nombre y los booleanos como booleanos. También lleva `status` (si falta, vale succeeded, salvo que haya marcador de omisión) y `payload_omitted`.
   - `Retry{content, tool_name, tool_call_id}`.
@@ -654,12 +675,13 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   (handle en `deps` para proponer cambios), `Session.StateCodec`, `Session.Snapshot` (v2; v3 con bindings).
 - Internos: `Session.Continuations`, `Session.PolicyCodec`, `RuntimeCheckpoint`, `RuntimeIdentity`, `RunEvent`.
 - `ExAgent.AgentSupervisor`: DynamicSupervisor global de Servers (`max_restarts: 100/5s`).
-- `ExAgent.Event` (sobre v1), `ExAgent.PubSub` (behaviour + None/Local/Phoenix), `ExAgent.Telemetry`.
+- `ExAgent.Event` (sobre v2), `ExAgent.PubSub` (behaviour + None/Local/Phoenix), `ExAgent.Telemetry`.
 - `Observability.OpenTelemetry`, `BoundedProcessor`, `Observability.ReqLLM` (+ `Maintenance`, `Metrics`).
 
 **Contrato público.**
 - *Server: arranque.* Claves `agent agent_id name store pubsub namespace metadata max_pending(8)
-  max_input_bytes(1MiB) max_pending_bytes(8MiB) max_history_bytes(8MiB) continuation observability`.
+  max_input_bytes(1MiB) max_pending_bytes(8MiB) max_history_bytes(8MiB) continuation observability
+  event_buffer([max_events: 1024, max_bytes: 512KiB] | false)`.
   Una clave desconocida o duplicada, o un valor inválido, lanza `ArgumentError` en el llamante antes de crear
   el proceso; el mensaje nombra la clave y nunca el valor.
   Límites de bytes: enteros entre 1 y 64MiB, medidos con `:erlang.external_size`.
@@ -668,13 +690,14 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   `continuation` es la configuración de agente sin `:store` ni `:id` (los pone el Server).
   `child_spec/1` fija `agent_id` en la
   especificación (`restart: :transient`), así que un reinicio OTP conserva la identidad y genera `emitter_id` nuevo.
-- *Server: peticiones.* Base `deps model_settings stream_text estimate_cost deadline
+- *Server: peticiones.* Base `deps model_settings stream_text tool_call_deltas estimate_cost deadline
   max_concurrent_requests permissions approve observability trace_context`. `chat/3` añade
-  `message_history timeout request_id`; `send_message/3`, `steer/3` y `stream/3`, `message_history request_id`;
+  `message_history timeout request_id`; `send_message/3` y `steer/3`, `message_history request_id`;
   `resume/2`, `timeout`. Una opción que no corresponde a la función lanza `ArgumentError` en el llamante.
   - `chat/3` espera el turno (`:timeout`, `:infinity` por defecto). Devuelve `{:error, :busy}` si hay un run activo.
-  - `send_message/3`, `steer/3` (frente de la cola) y `stream/3` devuelven `{:ok, request_id}` al admitir
-    (`stream/3` no encola: `:busy`). Superados `max_pending` o `max_pending_bytes` → `:queue_full`.
+  - `send_message/3` y `steer/3` (frente de la cola) devuelven `{:ok, request_id}` al admitir. Superados
+    `max_pending` o `max_pending_bytes` → `:queue_full`. `Server.stream/3` se retiró en 3.0: el texto
+    provisional llega como Events `:text_delta` con `stream_text: true`.
   - Rechazos previos a la admisión: `:invalid_prompt`, `{:invalid_prompt_part, i}`, `:invalid_request_id`
     (UTF-8 de 1–512 bytes; `nil` o `false` generan uno), `{:input_too_large | :history_too_large, %{bytes, limit}}`.
   - Al desencolar se revalidan entrada e historia: un fallo produce un terminal `:run_failed` sin request al modelo.
@@ -687,7 +710,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   Lecturas: `history/1`, `usage/1` y `health/1` (`status pending pending_bytes persistence agent_id
   emitter_id namespace continuation …`) propagan exits; `continuation/1` devuelve `:unavailable`.
 - *Server: estados.* `:idle → :running → :idle | :paused | :blocked`; `:reset_required` solo tras restaurar
-  un batch abierto. Con `:paused`, `:blocked` o `:reset_required`, `chat`, `stream` y `set_model` devuelven
+  un batch abierto. Con `:paused`, `:blocked` o `:reset_required`, `chat` y `set_model` devuelven
   `{:error, :continuation_pending}` y la cola no avanza; `reset` también en `:paused` y `:blocked`.
   `:blocked` sale con `checkpoint/2`, `resume/2` sobre un registro listo o `abort/2`; `:reset_required`, con
   `reset/2` o `abort/2`. La tabla está en el moduledoc y en la guía de runtime.
@@ -698,7 +721,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - *Retornos sin acuse.* Cuando la llamada sale sin respuesta, Server, Session, Jobs, `BoundedProcessor.shutdown/2`
   y `Maintenance.stats/0` devuelven una tupla en vez de propagar el exit de OTP:
   `:unavailable` (no había proceso con ese pid o nombre: no se envió), `{:delivery_unconfirmed, request_id}`
-  (admisión sin acuse de send_message/steer/stream o `Jobs.submit`; el ID se genera en el llamante) o
+  (admisión sin acuse de send_message/steer o `Jobs.submit`; el ID se genera en el llamante) o
   `:result_unconfirmed` (el efecto pudo ocurrir: chat, resume, decide, controles, mutaciones de Session,
   `Jobs.cancel` y `shutdown/2`). Las lecturas de Jobs devuelven `:unavailable` para cualquier exit.
   `Tool.unconfirmed_error?/1` convierte estas formas en `:unknown` dentro de una tool.
@@ -720,36 +743,63 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `child_spec/1` usa `{:exagent_session, session_id}` (genera el ID una vez) y `restart: :transient`.
   - Con Store, los IDs de participante son enteros o UTF-8; sin Store, cualquier término no nulo.
   - Al restaurar manda el roster guardado: la plantilla del host solo reanexa refs y metadata.
-- *Event v1.* Campos `version id seq emitter_id type source occurred_at run_id request_id agent_id session_id
-  participant_id namespace payload metadata`. Se entrega como `{:exagent_event, %Event{}}`.
-  `seq` es monótono por `emitter_id` y no persiste.
+- *Event v2 (K5).* Campos `version(2) id seq emitter_id type source occurred_at run_id parent_run_id
+  root_run_id request_id agent_id session_id participant_id namespace payload metadata`. El linaje es el
+  del run al que pertenece el evento (un run de Server es raíz; `nil` fuera de un run). Se entrega como
+  `{:exagent_event, %Event{}}`. `seq` es monótono por `emitter_id` y no persiste; Session usa el mismo sobre.
   Catálogo por fuente:
-  - `:run`: `run_started run_finished run_failed run_paused run_step_started run_step_finished text_delta
-    thinking_delta tool_call_started tool_call_finished approval_requested`.
+  - `:run`: los elementos del stream tipado (§4) con `Event.payload/2`, una cláusula por tipo (`run_started`
+    añade el `prompt` del run que arranca el Server; `model_response` es `Message.to_json/1` de la respuesta
+    efectiva; `tool_call_finished` sin `success`), y los terminales `run_finished run_paused run_failed`.
   - `:server`: `server_request_queued` (`run_id: nil`, `payload.position` `:front`/`:back`),
     `server_request_cancelled` y `approval_decided`.
   - `:session`: `session_started session_paused session_resumed session_done session_closed participant_joined
     participant_left session_turn_changed shared_state_updated`.
 
   Los terminales llevan `Event.result_payload/1` o `error_payload/1` (proyecciones JSON; si el encoder falla,
-  `output` es `%{serialization_error: true}`) y `payload.persistence`.
+  `output` es `%{serialization_error: true}`) y `payload.persistence`. `result_payload/1` conserva
+  `new_messages` y no lleva `messages` ni `steps`: la historia se lee con `history/1`.
+  - Contenido: los Events viven dentro de la frontera de confianza de la aplicación y llevan contenido
+    completo (prompt, deltas, respuestas, args, resultados y outputs). `Event.strip_content/1` lo pone a
+    `nil` según la columna de contenido del catálogo, una cláusula por tipo; un tipo desconocido pierde
+    todo el payload.
+  - Backlog: `Event.cursor/1` (`"emitter_id:seq"`) y `Event.after?/2`. El Server guarda los últimos eventos
+    en `event_buffer` (por cuenta y por `external_size`; un evento mayor que `max_bytes` no se guarda) y
+    `events_since/2` devuelve `{:ok, events, cursor}` sin hueco frente a los vivos, o
+    `{:error, {:cursor_expired, actual}}` si el cursor es de otro emisor, adelantado o más viejo que el
+    buffer. La entrega al buffer y a PubSub es síncrona dentro del callback del Server.
 - *Topics.* Con namespace nil: `"exagent:agent:<id>"` y `"exagent:session:<id>"`. Con namespace:
   `"exagent:<kind>:exagent.scope.v1:" <> b64url(JSON [ns, kind, id])`. Construirlos con `Event.agent_topic/2` y `session_topic/2`.
 - *PubSub.* El behaviour exige `broadcast/3` y `subscribe/2`; `unsubscribe/2` es opcional. Un fallo del callback
   devuelve `{:pubsub_broadcast_failed, mod}` o `{:pubsub_subscription_unconfirmed, op, mod}`, sin exit.
-- *Telemetry.*
-  - `[:exagent, :run, :start|:stop|:exception]` con `telemetry_span_context` opaco por intento.
+- *Telemetry* (nunca lleva contenido; tabla en el moduledoc de `ExAgent.Telemetry`).
+  - `[:exagent, :run, :start|:stop|:exception]` con `telemetry_span_context` opaco por intento y linaje
+    `run_id root_run_id parent_run_id attempt_id`, sin `prompt`.
     `:stop` cubre `:succeeded` y `:paused`; su duración es la del intento, y el uso y los pasos son acumulados.
-  - `[:exagent, :tool, :stop]` (`status`, `duration_measured`), `[:exagent, :model, :retry]` (Fallback),
+  - `[:exagent, :model, :request, :start|:stop|:exception]`, uno por petición admitida (§4); las medidas de
+    tokens solo aparecen si el proveedor las informó.
+  - `[:exagent, :compaction, :stop]` (`agent run_id step compactor status error`).
+  - `[:exagent, :tool, :stop]` (`run_id tool_call_id status success duration_measured`), `[:exagent, :model, :retry]` (Fallback),
     `[:exagent, :job, :start|:stop]`, `[:exagent, :judge, :verdict]` y `[:exagent, :memory, :command]`.
   - `[:exagent, :observability, :processor|:failure|:content_dropped]`.
   - `system_time` es Unix nativo; `duration` es monotónica nativa.
 - *OpenTelemetry (opt-in).* `OpenTelemetry.new(content:, redact:, max_content_bytes: 4096,
   max_content_input_bytes: 65536, tracer:)` en la definición, el run, el Server o la Session (`false` lo desactiva).
-  - Spans `exagent.{run,model,tool,delegation,compaction,checkpoint}`; `model` es de tipo client.
+  - Perfil `exagent.gen_ai.v2` (K5), fijado al commit `371eb36a5258cfef7d80328755d5ef65251c2145` de
+    `open-telemetry/semantic-conventions-genai` (2026-11-05) y registrado en `exagent.gen_ai.revision`; sin
+    emisión dual de los nombres v1. Spans `invoke_agent {agent}`, `chat {model}` (client) y
+    `execute_tool {tool}` con `gen_ai.operation.name agent.name conversation.id provider.name request.model
+    request.stream response.model response.finish_reasons tool.name tool.call.id tool.type`;
+    `exagent.{delegation,compaction,checkpoint}` y los de coordinación siguen siendo internos.
   - Atributos `exagent.<id>` (etiquetas de 256 bytes como máximo), `exagent.status` (incluye `paused`) y `exagent.continuation.*`.
-  - Perfil `exagent.gen_ai.v1`, fijado a la revisión GenAI `b5d8440`. `gen_ai.usage.*` va solo en el span de
-    request; `exagent.usage.*` en el run es inclusivo del árbol.
+  - `gen_ai.usage.*` (incluido `usage.reasoning.output_tokens`) va solo en el span de request y solo para
+    dimensiones informadas; `exagent.usage.*` en el run es inclusivo del árbol.
+  - Contenido opt-in (`content: true` y `redact`): campos `:system_instructions :input_messages
+    :output_messages :tool_arguments :tool_result` → `gen_ai.system_instructions`, `gen_ai.input.messages`,
+    `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. El redactor recibe y
+    devuelve datos con el esquema de mensajes de la semconv (`role` y `parts` `text`, `tool_call`,
+    `tool_call_response`, sin razonamiento) y se exportan como JSON; hasta 3 campos por span, y un campo
+    fuera del esquema o del límite se descarta entero. `exagent.content.*` desaparece.
   - `capture_context/0` y `with_context/2` sirven para fronteras de proceso de la aplicación.
 - *BoundedProcessor.* Processor del SDK, propiedad de la aplicación. Opciones `name exporter max_queue_size(≤65536)
   max_export_batch_size scheduled_delay_ms exporting_timeout_ms shutdown_timeout_ms(≤4000)
@@ -780,7 +830,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - La cola acota entradas y bytes (`external_size`) y revalida al desencolar. El historial canónico nunca se trunca, porque contar solo entradas dejaba retener prompts arbitrarios.
 - `request_id` del host (1–512 bytes) para correlacionar eventos tras perder un acuse. El mismo formato sirve al registro de continuación.
 - Identidad `{namespace, kind, id}` codificada en la clave de Store y en el topic: dos tenants con el mismo ID colisionaban.
-- `emitter_id` cambia en cada encarnación y `seq` es local a él; no hay cursor durable de eventos.
+- `emitter_id` cambia en cada encarnación y `seq` es local a él; el cursor de `events_since/2` solo cubre el buffer de esa encarnación, no es un log durable.
+- Backpressure síncrono en stream y Events (K5): el run espera a su consumidor. Un buffer asíncrono habría desacoplado la latencia a cambio de memoria sin cota o de perder deltas.
 - Session persiste un checkpoint por transición completa; un cambio de turno nombra a quien recibe el turno y `shared_state_updated` a quien escribe.
 - En Session, las políticas integradas comparan IDs con igualdad exacta (como claves de mapa) y validan los roles al iniciarse con la misma regla que al restaurar.
 - La metadata se proyecta a JSON una sola vez al arrancar con Store: así no se confirman snapshots que el reinicio rechazaría.
@@ -791,12 +842,12 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - `max_exporter_restarts` acota la recreación de exporters y `Maintenance` poda el bridge de forma explícita; nada se instala oculto.
 
 **Límites conocidos.**
-- No hay replay de eventos ni de la cola, ni una API para listar o cancelar una petición encolada concreta.
+- El replay de eventos se limita al buffer acotado de la encarnación del Server (`events_since/2`); Session no tiene buffer ni log durable (3.x). No hay replay de la cola ni una API para listar o cancelar una petición encolada concreta.
 - Las lecturas (`history`, `health`, `read_state`…) propagan exits (5 s).
 - Un Store síncrono puede agotar la espera de los controles (`:timeout`, 5 s por defecto) mientras la operación termina.
 - Las cotas de bytes se miden tras materializar el término del llamante; no protegen el buzón.
 - `seq` y `emitter_id` no autentican ni ordenan entre reinicios.
-- Telemetry y OTel no exportan `namespace`; la telemetría tampoco lleva `run_id`.
+- Telemetry y OTel no exportan `namespace`.
 - El HTTP nativo del exporter retiene perfiles y sockets (hay receta de VM aislada); `partial_success` se ignora.
 - El tracking ETS de ReqLLM necesita poda explícita.
 - Las métricas dependen de la API experimental 0.6.
@@ -1313,6 +1364,35 @@ Una entrada por decisión de contrato tomada desde la 3.0, la más reciente
 arriba. Formato: título con fecha, y luego problema, decisión, alternativas
 descartadas, impacto y migración, y evidencia (§2.2), en 5–15 líneas. Las
 decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/design-history.md).
+
+### 2026-11-24 — Event v2, stream tipado, telemetría sin contenido y `exagent.gen_ai.v2` (K5)
+
+- **Problema:** el stream solo daba `{:delta, t}` y el resultado, así que una UI no veía tools, pasos ni
+  pausas sin `Server.stream/3` o callbacks `deps.on_*_delta`, tres rutas distintas para lo mismo; los Events
+  v1 no tenían linaje, `run_step_finished` solo salía al tener éxito y `run_finished` difundía la historia
+  entera (hasta 8 MiB por turno) sin forma de reconectar; `[:exagent, :run, :start]` llevaba el prompt en la
+  metadata; no había telemetría por petición, y el perfil OTel v1 usaba nombres propios
+  (`exagent.run|model|tool`, `exagent.content.*`) frente a la semconv GenAI.
+- **Decisión:** un único sink (`RunEvent`, interno) del run y de sus tareas de tool alimenta el stream tipado
+  `{type, data}` (un terminal; `run_step_finished` con `outcome` en cada paso) y los Events v2 del Server
+  (`Event.payload/2`, una cláusula por tipo); se retiran `Server.stream/3`, los callbacks de `deps` y `on_event`
+  en hojas. Backpressure síncrono: una entrega por demanda y emisor. Events con contenido completo y
+  `strip_content/1`; linaje en el sobre; `run_finished` sin `messages` ni `steps`; `event_buffer` acotado con
+  `events_since/2` y `{:cursor_expired, actual}`. Telemetría sin contenido, con linaje,
+  `[:exagent, :model, :request, *]` y tokens solo si se informaron. OTel `exagent.gen_ai.v2` fijado al commit
+  `371eb36a5258cfef7d80328755d5ef65251c2145` de `semantic-conventions-genai` (2026-11-05, la revisión más
+  reciente con al menos dos semanas cuyo contenido de span admite la API Erlang 1.x: valores JSON string), sin
+  emisión dual; contenido opt-in con campos por atributo semconv y datos con su esquema.
+- **Alternativas:** buffer asíncrono en el puente (memoria sin cota o deltas perdidos); `event_content: false`
+  por defecto (aditivo en 3.x si hace falta); emisión dual v1+v2 de atributos (duplica coste y no tiene
+  consumidor con criterio de retirada); log durable de eventos (3.x, como el buffer de Session).
+- **Impacto y migración:** `[Unreleased]` del changelog y `guides/migration.md`. Sin formatos persistidos
+  nuevos: los Events no se persisten y los snapshots de Server v4 y Session no cambian. Persistencia (corte 9):
+  la forma única de `persistence` y `:checkpoint_pending` ya cumplían §7 y quedan cubiertas por tests. Cortes
+  10–11 (`skip`/`recover`/`deny` de capability, `tool_data` y `child_events`) pasan a 3.1.
+- **Evidencia:** `test/exagent/event_stream_contract_test.exs`,
+  `test/exagent/observability/open_telemetry_test.exs` con `test/fixtures/otel/exagent_gen_ai_v2.json`, suites
+  migradas y `bin/check --partitions 9`.
 
 ### 2026-11-24 — Contrato SemVer de workflows (K8 W1/W2/W4/W5)
 

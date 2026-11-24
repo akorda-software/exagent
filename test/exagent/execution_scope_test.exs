@@ -82,8 +82,16 @@ defmodule ExAgent.ExecutionScopeTest do
       OpenTelemetry.new(
         content: true,
         redact: fn
-          :input, messages ->
-            if Enum.any?(List.flatten(messages), &match?(%{role: "user", content: "wait"}, &1)) do
+          :input_messages, messages ->
+            wait? =
+              Enum.any?(
+                messages,
+                &match?(%{"role" => "user", "parts" => [%{"content" => "wait"}]}, &1)
+              )
+
+            # The run span sees the prompt first; the second sight is the
+            # model request, after its reservation and before its IO.
+            if wait? and Process.put(:wait_prompt_seen, true) do
               send(owner, {:before_waiting_dispatch, self()})
               receive do: (:dispatch -> :ok)
             end

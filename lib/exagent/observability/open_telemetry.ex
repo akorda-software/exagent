@@ -13,12 +13,33 @@ defmodule ExAgent.Observability.OpenTelemetry do
   performs network IO. `:tracer` may be an application-supplied native tracer;
   otherwise the instrumentation scope is `:exagent`, version `"1"`.
 
-  The small `exagent.gen_ai.v1` profile uses `gen_ai.usage.*` on model requests
-  only. Run totals use `exagent.usage.*` and are inclusive of descendants; do not
-  sum them with generation usage. Costs are estimates in cents from the existing
-  execution ledger, not a second pricing callback or an authoritative bill.
-  The profile is pinned to GenAI commit
-  `b5d8440f6f126738fd50f927752cd669772c517b`; no schema URL is invented. Native
+  ## Profile `exagent.gen_ai.v2`
+
+  Spans follow the OpenTelemetry GenAI semantic conventions pinned to commit
+  `371eb36a5258cfef7d80328755d5ef65251c2145` of
+  `open-telemetry/semantic-conventions-genai`, recorded in every span as
+  `exagent.gen_ai.revision`; no schema URL is invented and no older names are
+  emitted alongside.
+
+  | Span | Kind | `gen_ai.*` |
+  |---|---|---|
+  | `invoke_agent {gen_ai.agent.name}` | internal | `operation.name`, `agent.name`, `conversation.id` (the Server `agent_id` or the Session `session_id`) |
+  | `chat {gen_ai.request.model}` | client | `operation.name`, `provider.name`, `request.model`, `request.stream`, `response.model`, `response.finish_reasons`, `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read.input_tokens`, `usage.cache_write.input_tokens`, `usage.reasoning.output_tokens` |
+  | `execute_tool {gen_ai.tool.name}` | internal | `operation.name`, `tool.name`, `tool.call.id`, `tool.type` (`function`) |
+
+  A failed span carries `error.type`. A name without a known agent, model or
+  tool is the bare operation (`invoke_agent`). `exagent.delegation`,
+  `exagent.compaction`, `exagent.checkpoint` and the coordination spans stay
+  internal ExAgent spans. `exagent.*` keeps the IDs, `exagent.operation`,
+  `exagent.status` (including `paused`), the inclusive run accounting and
+  `exagent.continuation.*`. `gen_ai.response.id` is not set: responses carry
+  no provider response identity.
+
+  `gen_ai.usage.*` appears on model requests only, and only for dimensions the
+  request reported (unknown is absent, never zero). Run totals use
+  `exagent.usage.*` and are inclusive of descendants; do not sum them with
+  generation usage. Costs are estimates in cents from the existing execution
+  ledger, not a second pricing callback or an authoritative bill. Native
   Anthropic input is cache-exclusive and is normalized only for generation
   `gen_ai.usage.input_tokens`; OpenAI-compatible built-ins already report an
   inclusive total. Custom model semantics are unknown: their input remains in
@@ -36,21 +57,37 @@ defmodule ExAgent.Observability.OpenTelemetry do
   monetary subtotal uses `exagent.cost.known_subtotal_cents` instead of claiming
   a complete `exagent.cost.cents`. Normal core results keep their reported status.
 
-  Content is off by default. Opting in requires both `content: true` and
-  `redact: fn field, value -> {:ok, safe_binary} | :drop end`. The callback sees
-  only explicitly selected prompt/output/messages/tool arguments/results, never
-  model structs, dependencies, configuration, exceptions or hidden reasoning.
-  Content is admitted only after successful redaction, valid UTF-8 and byte-limit
-  checks. Invalid/raising callbacks and oversized values drop the entire field.
-  Opaque values and structs are dropped; redaction input is bounded plain data.
-  No prefixes of unredacted content are exported. Redactors are trusted local
-  callbacks and should be fast; they are not sandboxed.
+  ## Content
 
-  `max_content_bytes` defaults to 4096 per field (at most two fields per span).
-  `max_content_input_bytes` defaults to 65536; oversized inputs are not sent to
-  the redactor. Labels/IDs are bounded to 256 bytes. Use non-secret identifiers
-  for agent, tool, model and correlation names. Arbitrary metadata, baggage,
-  provider bodies, exception messages and stacktraces are never attributes.
+  Content is off by default. Opting in requires both `content: true` and
+  `redact: fn field, data -> {:ok, data} | :drop end`. The fields are
+
+  | field | attribute | spans |
+  |---|---|---|
+  | `:system_instructions` | `gen_ai.system_instructions` | `chat` |
+  | `:input_messages` | `gen_ai.input.messages` | `chat` (the projection sent), `invoke_agent` (the prompt) |
+  | `:output_messages` | `gen_ai.output.messages` | `chat` (the response), `invoke_agent` (the final output) |
+  | `:tool_arguments` | `gen_ai.tool.call.arguments` | `execute_tool` |
+  | `:tool_result` | `gen_ai.tool.call.result` | `execute_tool`, successful calls only |
+
+  The callback receives plain data in the pinned semconv message schema:
+  messages are `%{"role" => role, "parts" => parts}` with roles `"system"`,
+  `"user"`, `"assistant"` and `"tool"`, and parts `%{"type" => "text",
+  "content" => text}`, `%{"type" => "tool_call", "id" => id, "name" => name,
+  "arguments" => args}` or `%{"type" => "tool_call_response", "id" => id,
+  "response" => value}`; system instructions are a list of parts; tool
+  arguments and results are their JSON values. Hidden reasoning, signatures,
+  binary attachments, model structs, dependencies, configuration, exceptions
+  and stacktraces never reach it. The returned data must keep that schema; it
+  is exported as JSON. Values over `max_content_input_bytes` (65536) are not
+  sent to the redactor; a field whose JSON exceeds `max_content_bytes` (4096,
+  up to three fields per span), an invalid or raising callback and a result
+  outside the schema drop the entire field and emit `content_dropped`. No
+  prefix of unredacted content is exported. Redactors are trusted local
+  callbacks and should be fast; they are not sandboxed. Labels/IDs are bounded
+  to 256 bytes. Use non-secret identifiers for agent, tool, model and
+  correlation names. Arbitrary metadata, baggage, provider bodies, exception
+  messages and stacktraces are never attributes.
 
   `capture_context/0` and `with_context/2` propagate only span context and this
   configuration across application-owned tasks. These handles are ephemeral,
@@ -82,8 +119,18 @@ defmodule ExAgent.Observability.OpenTelemetry do
   @key {__MODULE__, :configuration}
   @model_key {__MODULE__, :model_span}
   @logger_keys [:otel_trace_id, :otel_span_id, :otel_trace_flags]
-  @profile "exagent.gen_ai.v1"
-  @gen_ai_revision "b5d8440f6f126738fd50f927752cd669772c517b"
+  @profile "exagent.gen_ai.v2"
+  # open-telemetry/semantic-conventions-genai, 2026-11-05: the newest revision at
+  # least two weeks old whose span content rules the Erlang API 1.x can satisfy
+  # (JSON strings; structured AnyValue attributes are not available there).
+  @gen_ai_revision "371eb36a5258cfef7d80328755d5ef65251c2145"
+  @content_attributes %{
+    system_instructions: "gen_ai.system_instructions",
+    input_messages: "gen_ai.input.messages",
+    output_messages: "gen_ai.output.messages",
+    tool_arguments: "gen_ai.tool.call.arguments",
+    tool_result: "gen_ai.tool.call.result"
+  }
   @compile {:no_warn_undefined,
             [:otel_ctx, :otel_tracer, :otel_span, :opentelemetry, :otel_tracer_provider]}
 
@@ -213,10 +260,12 @@ defmodule ExAgent.Observability.OpenTelemetry do
         # a tracer from an earlier SDK instance after an application restart.
         tracer = config.tracer || :otel_tracer_provider.get_tracer(:exagent, "1", :undefined)
 
+        attributes = compact(Map.merge(base_attributes(kind, attributes), attributes))
+
         span =
-          :otel_tracer.start_span(native, tracer, "exagent." <> Atom.to_string(kind), %{
+          :otel_tracer.start_span(native, tracer, span_name(kind, attributes), %{
             kind: if(kind == :model, do: :client, else: :internal),
-            attributes: compact(Map.merge(base_attributes(kind), attributes))
+            attributes: attributes
           })
 
         context = %Context{
@@ -294,9 +343,35 @@ defmodule ExAgent.Observability.OpenTelemetry do
   @doc false
   def attributes(nil, _attrs), do: :ok
 
-  def attributes(operation, attrs),
-    do:
-      safely(:attributes, :ok, fn -> :otel_span.set_attributes(operation.span, compact(attrs)) end)
+  def attributes(operation, attrs) do
+    safely(:attributes, :ok, fn ->
+      attrs = compact(attrs)
+      :otel_span.set_attributes(operation.span, attrs)
+
+      # The semconv span name carries the agent or tool name known only later.
+      case {operation.kind, attrs} do
+        {:run, %{"gen_ai.agent.name" => _}} ->
+          :otel_span.update_name(operation.span, span_name(:run, attrs))
+
+        {:tool, %{"gen_ai.tool.name" => _}} ->
+          :otel_span.update_name(operation.span, span_name(:tool, attrs))
+
+        _ ->
+          :ok
+      end
+    end)
+  end
+
+  @doc false
+  def agent_attributes(name), do: %{"gen_ai.agent.name" => label(name)}
+
+  defp span_name(:run, attrs), do: semconv_name("invoke_agent", attrs["gen_ai.agent.name"])
+  defp span_name(:model, attrs), do: semconv_name("chat", attrs["gen_ai.request.model"])
+  defp span_name(:tool, attrs), do: semconv_name("execute_tool", attrs["gen_ai.tool.name"])
+  defp span_name(kind, _attrs), do: "exagent." <> Atom.to_string(kind)
+
+  defp semconv_name(operation, nil), do: operation
+  defp semconv_name(operation, name), do: operation <> " " <> name
 
   @doc false
   def ids(state) do
@@ -359,7 +434,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
       )
     )
 
-    content(operation, :output, result[:output])
+    case result[:output] do
+      nil -> :ok
+      output -> content(operation, :output_messages, output_messages(output))
+    end
   end
 
   def run_result(_, _, _), do: :ok
@@ -432,7 +510,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
             detail(details, [:cached_tokens, :cache_read_input_tokens]),
           "gen_ai.usage.cache_write.input_tokens" =>
             detail(details, [:cache_creation_input_tokens]),
-          "exagent.usage.reasoning_tokens" => detail(details, [:reasoning_tokens]),
+          "gen_ai.usage.reasoning.output_tokens" => detail(details, [:reasoning_tokens]),
           "exagent.usage.status" => label(snapshot.usage_status),
           "exagent.cost.cents" => number(snapshot.cost_cents),
           "exagent.cost.status" => label(snapshot.cost_status)
@@ -512,17 +590,22 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   @doc false
-  def content(nil, _field, _value), do: :ok
+  # Opt-in content: `data` is the semconv-shaped plain value of `field`. It
+  # reaches the redactor only within `max_content_input_bytes`; the redacted
+  # value must keep the field's schema and fit `max_content_bytes` as JSON.
+  def content(nil, _field, _data), do: :ok
   def content(%Operation{context: %Context{config: %{content: false}}}, _, _), do: :ok
+  def content(%Operation{}, field, :invalid), do: diagnostic(:content_dropped, field)
 
-  def content(%Operation{context: %Context{config: config}} = operation, field, value) do
+  def content(%Operation{context: %Context{config: config}} = operation, field, data)
+      when is_map_key(@content_attributes, field) do
     try do
-      with true <- content_size(value, config.max_content_input_bytes, 0) >= 0,
-           {:ok, safe} <- config.redact.(field, value),
-           true <-
-             is_binary(safe) and byte_size(safe) <= config.max_content_bytes and
-               String.valid?(safe) do
-        attributes(operation, %{("exagent.content." <> Atom.to_string(field)) => safe})
+      with true <- content_size(data, config.max_content_input_bytes, 0) >= 0,
+           {:ok, safe} <- config.redact.(field, data),
+           true <- content_shape?(field, safe),
+           {:ok, json} <- Jason.encode(safe),
+           true <- byte_size(json) <= config.max_content_bytes and String.valid?(json) do
+        attributes(operation, %{Map.fetch!(@content_attributes, field) => json})
       else
         _ -> diagnostic(:content_dropped, field)
       end
@@ -534,48 +617,168 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   @doc false
+  # The model request's projection: system parts become the system
+  # instructions, the rest the input messages.
   def messages(nil, _messages), do: :ok
   def messages(%Operation{context: %Context{config: %{content: false}}}, _), do: :ok
 
   def messages(operation, messages) do
-    # Only conversational content, not message/model dumps or thinking/signatures.
     safely(:content_projection, :ok, fn ->
-      budget = operation.context.config.max_content_input_bytes
+      {system, input} =
+        Enum.reduce(messages, {[], []}, fn
+          %Request{parts: parts}, {system, input} ->
+            instructions = for %Part.System{content: text} <- parts, is_binary(text), do: text
 
-      selected =
-        Enum.reduce_while(messages, {[], budget}, fn message, {acc, remaining} ->
-          parts =
-            case message do
-              %Request{parts: parts} -> parts
-              %Response{parts: parts} -> parts
-            end
+            {system ++ Enum.map(instructions, &text_part/1),
+             input ++ request_messages(Enum.reject(parts, &match?(%Part.System{}, &1)))}
 
-          case Enum.reduce_while(parts, {[], remaining - 1}, fn part, {acc, remaining} ->
-                 value = message_part(part)
-                 remaining = content_size(value, remaining - 1, 0)
+          %Response{} = response, {system, input} ->
+            {system, input ++ response_messages(response)}
 
-                 if remaining < 0,
-                   do: {:halt, :oversized},
-                   else: {:cont, {[value | acc], remaining}}
-               end) do
-            :oversized -> {:halt, :oversized}
-            {parts, remaining} -> {:cont, {[Enum.reverse(parts) | acc], remaining}}
-          end
+          _, acc ->
+            acc
         end)
 
-      case selected do
-        :oversized -> diagnostic(:content_dropped, :input)
-        {messages, _remaining} -> content(operation, :input, Enum.reverse(messages))
-      end
+      if system != [], do: content(operation, :system_instructions, system)
+      content(operation, :input_messages, input)
     end)
   end
 
-  defp message_part(%Part.System{content: text}), do: %{role: "system", content: text}
-  defp message_part(%Part.User{content: text}), do: %{role: "user", content: text}
-  defp message_part(%Part.Text{content: text}), do: %{role: "assistant", content: text}
-  defp message_part(%Part.ToolCall{args: args}), do: %{role: "tool_call", content: args}
-  defp message_part(%Part.ToolReturn{content: value}), do: %{role: "tool_result", content: value}
-  defp message_part(_), do: nil
+  @doc false
+  # The model response: finish reason and model (not content), then the
+  # opt-in output messages.
+  def response(nil, _response), do: :ok
+
+  def response(operation, %Response{} = response) do
+    attributes(operation, %{
+      "gen_ai.response.model" => label(response.model_name),
+      "gen_ai.response.finish_reasons" => finish_reasons(response.finish_reason)
+    })
+
+    content(operation, :output_messages, response_messages(response))
+  end
+
+  @doc false
+  # The run prompt as input messages.
+  def prompt_messages(prompt), do: [%{"role" => "user", "parts" => user_parts(prompt)}]
+
+  defp output_messages(output) when is_binary(output),
+    do: [%{"role" => "assistant", "parts" => [text_part(output)]}]
+
+  defp output_messages(output) do
+    case Jason.encode(output) do
+      {:ok, json} -> output_messages(json)
+      _ -> :invalid
+    end
+  end
+
+  defp finish_reasons(nil), do: nil
+  defp finish_reasons(reason) when reason in [:tool_call, :tool_calls], do: ["tool_call"]
+  defp finish_reasons(reason) when is_atom(reason), do: [Atom.to_string(reason)]
+  defp finish_reasons(_), do: nil
+
+  # Consecutive parts of one role form one message; tool returns and retries
+  # tied to a call are tool responses.
+  defp request_messages(parts) do
+    parts
+    |> Enum.flat_map(fn
+      %Part.User{content: content} ->
+        [{"user", user_parts(content)}]
+
+      %Part.ToolReturn{tool_call_id: id, content: value} ->
+        [{"tool", [tool_response_part(id, value)]}]
+
+      %Part.Retry{tool_call_id: id, content: value} when is_binary(id) ->
+        [{"tool", [tool_response_part(id, value)]}]
+
+      %Part.Retry{content: value} when is_binary(value) ->
+        [{"user", [text_part(value)]}]
+
+      _ ->
+        []
+    end)
+    |> Enum.chunk_by(&elem(&1, 0))
+    |> Enum.map(fn [{role, _} | _] = group ->
+      %{"role" => role, "parts" => Enum.flat_map(group, &elem(&1, 1))}
+    end)
+    |> Enum.reject(&(&1["parts"] == []))
+  end
+
+  defp response_messages(%Response{parts: parts}) do
+    parts =
+      Enum.flat_map(parts, fn
+        %Part.Text{content: text} when is_binary(text) ->
+          [text_part(text)]
+
+        %Part.ToolCall{tool_call_id: id, tool_name: name, args: args} ->
+          [%{"type" => "tool_call", "id" => id, "name" => name, "arguments" => args}]
+
+        _ ->
+          []
+      end)
+
+    if parts == [], do: [], else: [%{"role" => "assistant", "parts" => parts}]
+  end
+
+  # Only text reaches the projection; binary attachments are not content parts here.
+  defp user_parts(text) when is_binary(text), do: [text_part(text)]
+
+  defp user_parts(parts) when is_list(parts) do
+    for %{"type" => "text", "text" => text} <- parts, is_binary(text), do: text_part(text)
+  end
+
+  defp user_parts(_), do: []
+
+  defp text_part(text), do: %{"type" => "text", "content" => text}
+
+  defp tool_response_part(id, value),
+    do: %{"type" => "tool_call_response", "id" => id, "response" => value}
+
+  defp content_shape?(field, parts) when field == :system_instructions,
+    do: is_list(parts) and Enum.all?(parts, &part?/1)
+
+  defp content_shape?(field, messages) when field in [:input_messages, :output_messages],
+    do: is_list(messages) and Enum.all?(messages, &message?/1)
+
+  defp content_shape?(_field, value), do: json_value?(value)
+
+  defp message?(%{"role" => role, "parts" => parts} = message)
+       when is_binary(role) and is_list(parts),
+       do:
+         Enum.all?(parts, &part?/1) and
+           Enum.all?(Map.keys(message), &(&1 in ["role", "parts", "name"])) and
+           (is_nil(message["name"]) or is_binary(message["name"]))
+
+  defp message?(_), do: false
+
+  defp part?(%{"type" => "text", "content" => text} = part) when is_binary(text),
+    do: map_size(part) == 2
+
+  defp part?(%{"type" => "tool_call", "name" => name} = part) when is_binary(name) do
+    Enum.all?(Map.keys(part), &(&1 in ["type", "id", "name", "arguments"])) and
+      (is_nil(part["id"]) or is_binary(part["id"])) and json_value?(part["arguments"])
+  end
+
+  defp part?(%{"type" => "tool_call_response", "response" => response} = part) do
+    Enum.all?(Map.keys(part), &(&1 in ["type", "id", "response"])) and
+      (is_nil(part["id"]) or is_binary(part["id"])) and json_value?(response)
+  end
+
+  defp part?(_), do: false
+
+  defp json_value?(value) when is_binary(value) or is_number(value) or is_boolean(value),
+    do: true
+
+  defp json_value?(nil), do: true
+  defp json_value?(%_{}), do: false
+
+  defp json_value?(value) when is_map(value),
+    do:
+      Enum.all?(value, fn {key, val} -> (is_binary(key) or is_atom(key)) and json_value?(val) end)
+
+  defp json_value?(value) when is_list(value), do: Enum.all?(value, &json_value?/1)
+  defp json_value?(value) when is_atom(value), do: true
+  defp json_value?(_), do: false
 
   defp content_size(_, left, depth) when left < 0 or depth > 16, do: -1
   defp content_size(value, left, _) when is_binary(value), do: left - byte_size(value)
@@ -662,7 +865,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
     :otel_span.end_span(span)
   end
 
-  defp base_attributes(kind) do
+  defp base_attributes(kind, attributes) do
     operation =
       case kind do
         :run -> "invoke_agent"
@@ -675,7 +878,12 @@ defmodule ExAgent.Observability.OpenTelemetry do
       "exagent.profile" => @profile,
       "exagent.gen_ai.revision" => @gen_ai_revision,
       "exagent.operation" => Atom.to_string(kind),
-      "gen_ai.operation.name" => operation
+      "gen_ai.operation.name" => operation,
+      "gen_ai.tool.type" => if(kind == :tool, do: "function"),
+      "gen_ai.conversation.id" =>
+        if(kind == :run,
+          do: attributes["exagent.session_id"] || attributes["exagent.agent_id"]
+        )
     })
   end
 

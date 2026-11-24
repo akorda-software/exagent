@@ -26,6 +26,16 @@ For per-tool latency, include only `:tool_call_finished` events or
 event payload or telemetry metadata. When a worker exits before reporting its
 duration, the elapsed time covers the whole batch and can include slower calls.
 
+Telemetry metadata never carries prompts, messages, tool arguments or results.
+Run events carry the lineage `run_id`, `root_run_id`, `parent_run_id` and
+`attempt_id`, and tool stops carry `run_id` and `tool_call_id`. For per-request
+latency and tokens, attach to `[:exagent, :model, :request, :stop]`: one stop
+(or `:exception`) follows each admitted request, including output retries, and
+its token measurements (`:input_tokens`, `:output_tokens`, `:cache_read_tokens`,
+`:cache_write_tokens`, `:reasoning_tokens`) are present only for the dimensions
+the provider reported. Treat a missing measurement as unknown, never as zero.
+`ExAgent.Telemetry` lists every event.
+
 ## 1. Application setup
 
 Add these dependencies when your application needs native OTLP tracing:
@@ -220,21 +230,51 @@ Prompts, responses and tool arguments/results are off by default. ExAgent export
 bounded IDs, status and usage rather than live model/dependency configuration,
 arbitrary exception messages, stacks or provider bodies.
 
-Opt-in capture requires an explicit redactor:
+Opt-in capture requires an explicit redactor. It receives one field at a time,
+already in the GenAI message schema, and returns the same kind of data:
 
 ```elixir
+withhold = fn
+  %{"type" => "text"} = part -> %{part | "content" => "[content withheld]"}
+  %{"type" => "tool_call"} = part -> Map.put(part, "arguments", "[content withheld]")
+  %{"type" => "tool_call_response"} = part -> %{part | "response" => "[content withheld]"}
+end
+
 tracing = OpenTelemetry.new(
   content: true,
-  redact: fn _field, _value -> {:ok, "[content withheld]"} end,
+  redact: fn
+    :system_instructions, parts ->
+      {:ok, Enum.map(parts, withhold)}
+
+    field, messages when field in [:input_messages, :output_messages] ->
+      {:ok, Enum.map(messages, &Map.update!(&1, "parts", fn parts -> Enum.map(parts, withhold) end))}
+
+    _tool_field, _value ->
+      {:ok, "[content withheld]"}
+  end,
   max_content_bytes: 4096,
   max_content_input_bytes: 65_536
 )
 ```
 
-A redactor returns `{:ok, safe_utf8_binary}` or `:drop`. Oversized input is dropped
-before calling it. Invalid/oversized output or callback failure drops the field
-before creating SDK attributes. No unredacted prefix is exported. Keep synchronous
-redactors fast; they are trusted callbacks, not sandboxed workers.
+| Field | Attribute | Data |
+| --- | --- | --- |
+| `:system_instructions` | `gen_ai.system_instructions` | a list of parts |
+| `:input_messages` | `gen_ai.input.messages` | messages: the run prompt on `invoke_agent`, the projection sent on `chat` |
+| `:output_messages` | `gen_ai.output.messages` | messages: the response on `chat`, the final output on `invoke_agent` |
+| `:tool_arguments` | `gen_ai.tool.call.arguments` | the call's JSON arguments |
+| `:tool_result` | `gen_ai.tool.call.result` | the JSON result of a successful call |
+
+A message is `%{"role" => role, "parts" => parts}` and a part is
+`%{"type" => "text", "content" => text}`,
+`%{"type" => "tool_call", "id" => id, "name" => name, "arguments" => args}` or
+`%{"type" => "tool_call_response", "id" => id, "response" => value}`. Hidden
+reasoning is never included. The redactor returns `{:ok, data}` or `:drop`, and
+the data is exported as a JSON string. Oversized input is dropped before calling
+it. Output outside the schema, JSON over `max_content_bytes` (up to three fields
+fit per span) or a callback failure drops the whole field before creating SDK
+attributes and emits `content_dropped`. No unredacted prefix is exported. Keep
+synchronous redactors fast; they are trusted callbacks, not sandboxed workers.
 
 Only bounded plain data is admitted. Structs, including Ecto output, and opaque
 values are dropped before redaction. Enabling content does not automatically
@@ -279,8 +319,14 @@ by ExAgent. Each native subscriber controls what it exports.
 
 ## 4. Usage and cost
 
-The `exagent.gen_ai.v1` profile uses an explicit subset of
-[GenAI conventions](https://github.com/open-telemetry/semantic-conventions-genai/tree/b5d8440f6f126738fd50f927752cd669772c517b).
+The `exagent.gen_ai.v2` profile follows the
+[GenAI conventions](https://github.com/open-telemetry/semantic-conventions-genai/tree/371eb36a5258cfef7d80328755d5ef65251c2145)
+at the revision recorded in every span as `exagent.gen_ai.revision`. Spans are
+`invoke_agent {agent}`, `chat {model}` (kind client) and `execute_tool {tool}`;
+delegation, compaction, checkpoint and coordination spans keep `exagent.*` names.
+Request spans carry `gen_ai.usage.input_tokens`, `output_tokens`,
+`cache_read.input_tokens`, `cache_write.input_tokens` and
+`reasoning.output_tokens` only for the dimensions the provider reported.
 
 - `gen_ai.usage.*` describes model requests; `exagent.usage.*` on a run is its
   inclusive subtree aggregate. Summing both counts work twice.

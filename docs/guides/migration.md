@@ -58,9 +58,10 @@ proves completion.
 
 ## 2. Streaming runs the full loop
 
-`run_stream/3` executes tools, output validation, hooks and limits. It emits
-provisional `{:delta, text}` events followed by `{:result, result}` or
-`{:error, %RunError{}}`. A failure is not another successful result containing an
+`run_stream/3` executes tools, output validation, hooks and limits. In 2.x it
+emits provisional `{:delta, text}` events followed by `{:result, result}` or
+`{:error, %RunError{}}`; 3.0 types every element (see
+[Typed streams and Event v2](#typed-streams-and-event-v2)). A failure is not another successful result containing an
 error field. Use the validated terminal result instead of concatenating deltas
 and assuming they are final output.
 
@@ -323,6 +324,61 @@ reported by `[:exagent, :compaction, :stop]` with `status: :error`.
 Persisted records do not change: tool fingerprints use the same
 `definition/1`, so a 2.x record whose tools came from `Search.tools/1` restores
 unchanged, and the persisted tool evidence code stays `"tool_hook_failed"`.
+
+### Typed streams and Event v2
+
+`ExAgent.run_stream/3` now yields `{type, data}` elements with explicit keys
+and still ends with one terminal, `{:result, result}` or
+`{:error, %RunError{}}`. Steps, model responses, tool calls and approvals are
+elements too, so match the ones you need and keep a catch-all clause:
+
+```elixir
+ExAgent.run_stream(agent, prompt)
+|> Enum.each(fn
+  {:text_delta, %{text: text}} -> IO.write(text)
+  {:tool_call_finished, %{return: return}} -> IO.inspect(return.status)
+  {:result, result} -> IO.inspect(result.status)
+  {:error, error} -> IO.puts(Exception.message(error))
+  _element -> :ok
+end)
+```
+
+| 2.x | 3.0 |
+|---|---|
+| `{:delta, text}` | `{:text_delta, %{step: step, text: text}}`; thinking is `{:thinking_delta, _}`. |
+| The terminal followed the deltas | Lifecycle elements come before it: `:run_started`, `:run_step_started`, `:model_response`, `:tool_call_started`, `:tool_call_finished`, `:approval_requested` and `:run_step_finished` (`outcome`). Find the terminal by its type. |
+| `Server.stream(server, prompt, opts)` | `Server.send_message(server, prompt, [stream_text: true] ++ opts)` and the `:text_delta` events. It queues behind an active run or a pending continuation instead of returning `:busy` or `:continuation_pending`. |
+| `deps: %{on_text_delta: fun, on_tool_call_delta: fun}` | Consume `run_stream/3` or Server events. Tool-argument previews need `tool_call_deltas: true`; the callbacks are no longer called. |
+| `:on_event` in a delegation or composition leaf | Removed; observe the root run's stream or Server events. |
+| Event `version: 1` | `version: 2` with `run_id`, `root_run_id` and `parent_run_id` in the envelope. |
+| `:tool_call_finished` `payload.success` | `payload.status == :succeeded`. |
+| `:approval_requested` `payload.attempt_id` | `payload.continuation.attempt_id`. |
+| `:run_finished` `payload.messages` and `payload.steps` | `payload.new_messages` and `payload.run_step`; read the conversation with `Server.history/1`. |
+| `:run_step_finished` only on success | Once per step, with `outcome` `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`. |
+| Queue and run events had no replay | `Server.events_since(server, cursor)` from a bounded `event_buffer`; `{:error, {:cursor_expired, current}}` means reload state. |
+
+Events keep carrying content for your UI. Call `ExAgent.Event.strip_content/1`
+before sending one to logs or an external bus.
+
+### Telemetry and traces without content
+
+| 2.x | 3.0 |
+|---|---|
+| `[:exagent, :run, :start]` metadata `prompt` | Removed; take the prompt from your application or from `:run_started` events. |
+| Run events without lineage | `run_id`, `root_run_id`, `parent_run_id` and `attempt_id` on start, stop and exception. |
+| `[:exagent, :tool, :stop]` without run or call IDs | Adds `run_id` and `tool_call_id`. |
+| `[:exagent, :compaction, :stop]` without the agent | Adds `agent`. |
+| No per-request event | `[:exagent, :model, :request, :start \| :stop \| :exception]`; token measurements appear only when reported. |
+| OTel profile `exagent.gen_ai.v1` (revision `b5d8440`) | `exagent.gen_ai.v2`, revision `371eb36a5258cfef7d80328755d5ef65251c2145` in `exagent.gen_ai.revision`. |
+| Spans `exagent.run`, `exagent.model`, `exagent.tool` | `invoke_agent {agent}`, `chat {model}`, `execute_tool {tool}`. |
+| `exagent.usage.reasoning_tokens` on requests | `gen_ai.usage.reasoning.output_tokens`. |
+| Redactor fields `:input` and `:output`, returning a binary | `:system_instructions`, `:input_messages`, `:output_messages`, `:tool_arguments`, `:tool_result`, returning data in the semconv message schema. |
+| Attributes `exagent.content.input` and `exagent.content.output` | `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. |
+
+Rewrite dashboards and trace queries on the span and attribute names. A
+redactor now matches a field and returns the same kind of data, for example
+`fn :tool_result, _value -> {:ok, "[withheld]"}; _field, data -> {:ok, data} end`
+or `:drop`; see [Observability](observability.md#3-privacy-before-export).
 
 ### One vocabulary for results and errors
 

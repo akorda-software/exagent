@@ -675,7 +675,6 @@ defmodule ExAgent.ContinuationServerTest do
       assert Server.health(server).status == :reset_required
       assert Server.health(server).pending == 1
       assert {:error, :continuation_pending} = Server.chat(server, "bypass")
-      assert {:error, :continuation_pending} = Server.stream(server, "bypass")
       refute_receive {:model, 1}
       refute_receive :effect
       assert :ok = Server.reset(server)
@@ -1282,7 +1281,7 @@ defmodule ExAgent.ContinuationServerTest do
       )
 
     opts = [permissions: Permissions.new!(default: :ask)]
-    assert {:ok, request_id} = Server.stream(server, "go", opts)
+    assert {:ok, request_id} = Server.send_message(server, "go", [stream_text: true] ++ opts)
 
     assert_receive {:exagent_event,
                     %Event{type: :run_paused, request_id: ^request_id, run_id: run_id}},

@@ -176,19 +176,27 @@ defmodule ExAgent.BeamHardeningTest do
         success? = status == :succeeded
 
         assert_received {:metric, %{duration: duration},
-                         %{status: ^status, success: ^success?, duration_measured: ^measured?}}
+                         %{
+                           tool_call_id: ^id,
+                           status: ^status,
+                           success: ^success?,
+                           duration_measured: ^measured?
+                         }}
 
+        # Event v2 carries the status alone; `success` is derived telemetry.
         assert_received {:exagent_event,
                          %{
                            type: :tool_call_finished,
-                           payload: %{
-                             tool_call_id: ^id,
-                             status: ^status,
-                             success: ^success?,
-                             duration_ms: ms,
-                             duration_measured: ^measured?
-                           }
+                           payload:
+                             %{
+                               tool_call_id: ^id,
+                               status: ^status,
+                               duration_ms: ms,
+                               duration_measured: ^measured?
+                             } = payload
                          }}
+
+        refute Map.has_key?(payload, :success)
 
         assert ms == System.convert_time_unit(duration, :native, :millisecond)
         assert ms in 0..elapsed

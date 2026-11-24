@@ -8,7 +8,12 @@ defmodule ExAgent.TestingAuditCoreTest do
     result = result()
 
     assert TestingAuditCore.assert_successful_text_stream(
-             [{:delta, "provisional preview"}, {:result, result}],
+             [
+               {:run_started, %{run_id: "run_1"}},
+               {:text_delta, %{step: 1, text: "provisional preview"}},
+               {:run_step_finished, %{step: 1, outcome: :succeeded}},
+               {:result, result}
+             ],
              "one two three four five",
              "test"
            ) == result
@@ -16,7 +21,7 @@ defmodule ExAgent.TestingAuditCoreTest do
 
   test "external stream oracle rejects failed, missing, duplicate and malformed terminals" do
     result = result()
-    delta = {:delta, "one"}
+    delta = {:text_delta, %{step: 1, text: "one"}}
     success = {:result, result}
     error = {:error, %ExAgent.RunError{reason: :truncated, partial: result}}
 
@@ -28,6 +33,8 @@ defmodule ExAgent.TestingAuditCoreTest do
           [delta, success, error],
           [success, delta],
           [success],
+          [{:delta, "one"}, success],
+          [:not_an_element, delta, success],
           [delta, {:result, %{result | output: "wrong answer"}}],
           [delta, {:result, %{result | status: :failed}}],
           [delta, {:result, %{result | usage_status: :partial}}],

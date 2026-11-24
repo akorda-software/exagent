@@ -41,11 +41,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | N1 Documentación normalizada | hecho |
 | K0 Retirada de legado | hecho |
 | N2 Higiene del código | hecho |
-| K1 Frontera de configuración | hecho (callbacks de streaming en `deps`: K5) |
+| K1 Frontera de configuración | hecho (callbacks de streaming en `deps` retirados en K5) |
 | K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: K6; perfil MCP stdio: G3) |
 | K3 Contrato de tools y validación | hecho (C4, aprobación antes del despacho, pasa a 3.1) |
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
-| K5 Event v2, stream tipado y telemetría | pendiente |
+| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11 pasan a 3.1) |
 | K6 Aprobación e interrupciones v2 | pendiente |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 (K7.5 Gemini y K7.6 salida/`Result`: 3.1 o tras K5; K7.7 real: G3) |
 | K8 Workflows | W1, W2, W4 y W5 implementados; W3 y W6 tras K6 |
@@ -168,7 +168,7 @@ continuación, con el check de la sección Estado.
 `ArgumentError`; Server, `run_child/4` y `RunStream` usan las entradas internas
 `*_internal` (`@doc false`). `run_child/4` valida las opciones del llamante y,
 en un run durable, rechaza con `RunError` en lugar de descartar (A1). Los
-callbacks de streaming en `deps` pasan a K5.
+callbacks de streaming en `deps` se retiraron en K5.
 
 
 - Un solo helper de opciones: lista keyword y `ArgumentError` que nombra la
@@ -367,8 +367,9 @@ con las decisiones del coordinador (hooks por fases, inventario estricto en
   persistido `"tool_hook_failed"` conservado.
 
 **Pendiente:** cortes 10–11 (`{:skip, _}`, `{:recover, _}`, deny de capability,
-`tool_data`/`child_events`), `Memory.capability/2` (tool más `instructions/2`
-para el `preload`) y `agent` en la metadata de `[:compaction, :stop]` (K5).
+`tool_data`/`child_events`, que pasan a 3.1 con K5) y `Memory.capability/2`
+(tool más `instructions/2` para el `preload`). `agent` en la metadata de
+`[:compaction, :stop]` quedó hecho en K5.
 No hay `before_run`/`after_run`: la fase de run es `instructions/2`.
 
 **Evidencia:** `capability_v2_test.exs` (orden A→B/B→A en modelo y tool; args
@@ -450,26 +451,68 @@ miembros y modos), y `package-isolation`, ejecutado a mano, pasa.
 - **Cierre:** las extensiones incluidas usan solo la API pública de
   Capability. `Tool.Search` se configura en un único sitio.
 
-### K5. Event v2, stream tipado y telemetría — pendiente
+### K5. Event v2, stream tipado y telemetría — hecho, cortes 5–9 (2026-11-24)
 
-- **Elementos del stream tipados:** deltas de texto y de thinking, tool call,
-  tool result, salida parcial validada y terminal. `Server.stream/3` se retira o
-  se convierte en alias (I:pydantic-ai 4, A4).
-- **Event v2:** `seq` como cursor reanudable, linaje (`run_id`,
-  `parent_run_id`, `root_run_id`) y partes de datos emitidas desde las tools.
-  Payload documentado por tipo (I:orchestration 1, 3, 4).
-- **Privacidad:** `prompt` sale de la metadata de `[:run, :start]`. Se decide
-  qué contenido difunden los Events (prompt y args).
-- **`:run_step_finished`:** se emite en cada paso, también en fallo y en pausa
-  (A1).
-- **OTel:** alineación con las convenciones GenAI (`gen_ai.*`, contenido en los
-  atributos estándar cuando se activa) y eventos `:telemetry` por petición al
-  modelo (I:evals-observability 1, 6).
-- **Persistencia:** una sola forma de `persistence` en `health` y en los
-  eventos, un único error de «guardado pendiente» y `checkpoint/1 :: :ok |
-  {:error, _}` (A4).
-- **Cierre:** Langfuse u Opik reconocen la entrada y la salida sin mapeo propio.
-  Una UI se reconecta desde `seq` sin perder eventos persistidos.
+Propuesta: [specs/K4-K5-capability-events.md](specs/K4-K5-capability-events.md)
+(§2.2–2.4 y decisiones del coordinador); decisión en design §12 (2026-11-24).
+
+**Hecho (cortes 5–9):**
+- **Stream tipado:** `run_stream/3` da `{type, data}` con claves explícitas
+  (`run_started`, `run_step_started`, `text_delta`, `thinking_delta`,
+  `tool_call_delta` solo con `tool_call_deltas: true`, `model_response`,
+  `tool_call_started`, `tool_call_finished`, `approval_requested`,
+  `run_step_finished` con `outcome`) y un terminal `{:result, r}` o
+  `{:error, %RunError{}}`. Todo paso iniciado termina una vez, también en fallo
+  y pausa. Un sink interno (`RunEvent`) recibe del run y de sus tareas de tool;
+  `RunStream` es un broker de una entrega por demanda y emisor, con el worker
+  bloqueado hasta la primera demanda. Se retiran `Server.stream/3` (usar
+  `send_message(stream_text: true)`), `deps.on_text_delta`/`on_tool_call_delta`
+  y `on_event` en hojas de delegación y composición.
+- **Event v2:** linaje en el sobre (los runs de Server son raíz), payload por
+  tipo en `Event.payload/2` y `strip_content/1` con una cláusula por tipo (K6
+  añade las suyas), `run_finished` sin `messages` ni `steps`,
+  `Event.cursor/1`/`after?/2`, `event_buffer` acotado por cuenta y
+  `external_size` y `Server.events_since/2` con `{:cursor_expired, actual}`.
+  Session usa el mismo sobre.
+- **Telemetría:** sin `prompt`; linaje en `[:exagent, :run, *]`; `run_id` y
+  `tool_call_id` en `[:tool, :stop]`; `[:exagent, :model, :request, *]` con
+  tokens solo si se informaron; `agent` en `[:compaction, :stop]`.
+- **OTel `exagent.gen_ai.v2`:** semconv fijada al commit
+  `371eb36a5258cfef7d80328755d5ef65251c2145` (2026-11-05), spans
+  `invoke_agent`/`chat`/`execute_tool`, contenido opt-in en los atributos
+  `gen_ai.*` con datos del esquema de mensajes; sin `exagent.content.*` ni
+  emisión dual.
+- **Persistencia:** la forma única de `persistence` en `health/1` y terminales,
+  `:checkpoint_pending` en los dos modos y `checkpoint/1 :: :ok | {:error, r}` ya
+  existían; quedan cubiertos por tests. Sin formatos persistidos nuevos.
+
+**Pendiente:**
+- 3.1: cortes 10–11 (`{:skip, _}`, `{:recover, _}` y deny de capability;
+  `tool_data` con `RunContext.emit/4` y `child_events`).
+- 3.x: `{:output_partial, _}`, buffer y log durable de Session, `tool.start`,
+  `Telemetry.metrics/0` y un observador `after_run`.
+- El cierre «Langfuse u Opik reconocen entrada y salida sin mapeo propio» solo
+  tiene evidencia offline (fixture de la semconv); los arneses remotos de
+  aceptación se actualizaron a las claves `gen_ai.*` pero no se ejecutaron.
+
+**Evidencia:** `event_stream_contract_test.exs` (secuencia exacta de un paso con
+tool y uno final; `step_finished(:failed)` antes de `{:error, _}`; sin demanda
+el worker y las tareas de tool se bloquean tras una entrega; previas opt-in;
+`events_since` k+1..n sin hueco y `{:cursor_expired, _}` de otro emisor y de un
+buffer superado; `strip_content/1` sobre el catálogo; canario de prompt en toda
+la metadata y medidas `[:exagent | _]`; un `model.request.stop` por petición con
+reintento de output y claves ausentes con uso desconocido; `persistence` igual
+en `health` y terminal en los tres modos), `open_telemetry_test.exs` contra
+`test/fixtures/otel/exagent_gen_ai_v2.json` (spans, tipos y atributos; sin
+contenido no hay `gen_ai.*.messages`; con redactor el JSON cumple el esquema y
+`:drop` quita el campo), suites migradas y
+`published_continuation_restore_test.exs` en verde.
+`bin/check --partitions 9` (2026-11-24, evidencia
+`.exagent-local/checks/lane-k5/20261124T101642Z-454470`): whitespace, formato,
+sondas, documentación, enlaces y paquete en verde; suite 2.280 pruebas, 36
+excluidas y 0 fallos. `package-match` falló solo por las cabeceras del archivo
+(«Member contents and modes match», orden de directorio en tmpfs);
+`package-isolation` se ejecutó a mano y pasó.
 
 ### K6. Aprobación e interrupciones v2 — pendiente
 

@@ -58,8 +58,8 @@ ExAgent.Server.history(dm)     # [ExAgent.Message.t()]
 
 ### 3. Observe an asynchronous turn
 
-Subscribe once per process to the conversation topic before calling `Server.send_message/3` or
-`Server.stream/3`. Match the namespace, agent ID and returned request ID when
+Subscribe once per process to the conversation topic before calling `Server.send_message/3`
+(pass `stream_text: true` for `:text_delta` events). Match the namespace, agent ID and returned request ID when
 waiting for a terminal event. If the wait expires, check `Server.history/1` and
 `Server.health/1` before resubmitting because a tool may already have acted.
 [Subscribe before asynchronous admission](../../docs/guides/runtime-and-events.md#subscribe-before-asynchronous-admission)

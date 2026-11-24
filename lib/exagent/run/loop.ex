@@ -63,6 +63,9 @@ defmodule ExAgent.Run.Loop do
             prepare_model_retry(state, retry)
 
           {%{"cursor" => cursor}, _} when cursor in ["response", "batch"] ->
+            # The resumed attempt reopens the step its response belongs to.
+            Run.start_step(state)
+
             case Output.prepare_request_output(state) do
               {:ok, state} -> handle_response(List.last(state.messages), state)
               {:error, reason} -> Run.fail(state, reason)
@@ -87,7 +90,7 @@ defmodule ExAgent.Run.Loop do
           params: %{state.params | idempotency_key: retry["plan"]["idempotency_key"]}
       }
 
-      Run.emit(state, :run_step_started, %{step: state.run_step})
+      Run.start_step(state)
       request_step(state)
     else
       false -> Run.fail(state, {:max_steps_exceeded, state.max_steps})
@@ -111,7 +114,7 @@ defmodule ExAgent.Run.Loop do
             | params: %{state.params | idempotency_key: nil, final_step: final_step?(state)}
           }
 
-          Run.emit(state, :run_step_started, %{step: state.run_step})
+          Run.start_step(state)
           state = Result.progress(state)
 
           Run.protect(state, fn ->

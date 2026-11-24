@@ -713,7 +713,10 @@ defmodule ExAgent.CoreContractTest do
     refute_receive {:opened, _}
     assert [{:text_delta, "one"}] = Enum.take(model_stream, 1)
     assert_receive {:closed, _}
-    assert [{:delta, "one"}] = Enum.take(public_stream, 1)
+
+    assert [{:text_delta, %{step: 1, text: "one"}}] =
+             public_stream |> Stream.filter(&match?({:text_delta, _}, &1)) |> Enum.take(1)
+
     assert_receive {:closed, _}
     refute_receive {:source_event, 1}
   end
@@ -724,9 +727,9 @@ defmodule ExAgent.CoreContractTest do
     events = [{:text_delta, "one"}, {:text_delta, "two"}, {:response, final, source}]
     stream = ExAgent.run_stream(ExAgent.new(model: %{source | events: events}), "go")
 
-    assert {:suspended, [{:delta, "one"}] = first, continuation} =
+    assert {:suspended, [{:text_delta, %{text: "one"}} | _] = first, continuation} =
              Enumerable.reduce(stream, {:cont, []}, fn
-               {:delta, "one"} = event, acc -> {:suspend, [event | acc]}
+               {:text_delta, %{text: "one"}} = event, acc -> {:suspend, [event | acc]}
                event, acc -> {:cont, [event | acc]}
              end)
 
@@ -751,9 +754,11 @@ defmodule ExAgent.CoreContractTest do
     refute_receive {:source_event, 1}
     refute_received {:closed, _}
 
-    assert {:halted,
-            [{:result, %{output: "onetwo", status: :succeeded}}, delta: "two", delta: "one"]} =
+    assert {:halted, [{:result, %{output: "onetwo", status: :succeeded}} | _] = acc} =
              continuation.({:cont, first})
+
+    assert [{:text_delta, %{text: "one"}}, {:text_delta, %{text: "two"}}] =
+             acc |> Enum.reverse() |> text_and_terminal() |> Enum.drop(-1)
 
     assert_receive {:closed, _}
   end
@@ -765,12 +770,16 @@ defmodule ExAgent.CoreContractTest do
     consumer =
       spawn(fn ->
         ExAgent.run_stream(ExAgent.new(model: source), "go")
-        |> Enum.each(fn _ ->
-          send(owner, :consuming)
+        |> Enum.each(fn
+          {:text_delta, _} ->
+            send(owner, :consuming)
 
-          receive do
-            :never -> :ok
-          end
+            receive do
+              :never -> :ok
+            end
+
+          _lifecycle ->
+            :ok
         end)
       end)
 
@@ -806,12 +815,13 @@ defmodule ExAgent.CoreContractTest do
       source = %Source{owner: owner, events: events ++ terminal}
 
       assert [
-               {:delta, "partial"},
+               {:text_delta, %{text: "partial"}},
                {:error, %RunError{reason: {:model_request_failed, ^reason}, partial: partial}}
              ] =
                ExAgent.new(model: source)
                |> ExAgent.run_stream("go", estimate_cost: estimate_cost)
                |> Enum.to_list()
+               |> text_and_terminal()
 
       assert %Usage{input_tokens: 2, output_tokens: 3, accounting: accounting} = partial.usage
       assert %{"input" => "partial", "output" => "partial"} = accounting["availability"]
@@ -846,6 +856,7 @@ defmodule ExAgent.CoreContractTest do
              ExAgent.new(model: source)
              |> ExAgent.run_stream("go", estimate_cost: estimate_cost)
              |> Enum.to_list()
+             |> text_and_terminal()
 
     assert %Usage{input_tokens: 3, output_tokens: 2} = partial.usage
     assert partial.usage.accounting["cost"]["subtotal_cents"] == 5
@@ -921,7 +932,10 @@ defmodule ExAgent.CoreContractTest do
     }
 
     assert [{:result, result}] =
-             ExAgent.new(model: source) |> ExAgent.run_stream("go") |> Enum.to_list()
+             ExAgent.new(model: source)
+             |> ExAgent.run_stream("go")
+             |> Enum.to_list()
+             |> text_and_terminal()
 
     assert result.usage.input_tokens == 5
     assert result.model == final_model
@@ -934,11 +948,14 @@ defmodule ExAgent.CoreContractTest do
       source = %Source{owner: self(), events: events}
 
       assert [{:error, %RunError{reason: {:model_request_failed, _}}}] =
-               ExAgent.new(model: source) |> ExAgent.run_stream("go") |> Enum.to_list()
+               ExAgent.new(model: source)
+               |> ExAgent.run_stream("go")
+               |> Enum.to_list()
+               |> text_and_terminal()
     end
   end
 
-  test "thinking deltas remain separate from text callbacks and preserve the terminal response" do
+  test "thinking deltas remain separate from text deltas and preserve the terminal response" do
     owner = self()
 
     final =
@@ -958,17 +975,23 @@ defmodule ExAgent.CoreContractTest do
 
     agent = ExAgent.new(model: source)
 
-    assert [{:delta, "answer"}, {:result, result}] =
-             ExAgent.run_stream(agent, "go", deps: %{on_text_delta: &send(owner, {:text, &1})})
-             |> Enum.to_list()
+    elements = ExAgent.run_stream(agent, "go") |> Enum.to_list()
+
+    assert [
+             {:thinking_delta, %{step: 1, text: "thought"}},
+             {:text_delta, %{step: 1, text: "answer"}},
+             {:result, result}
+           ] =
+             Enum.filter(
+               elements,
+               &match?({type, _} when type in [:thinking_delta, :text_delta, :result], &1)
+             )
 
     assert result.output == "answer"
     assert List.last(result.messages) == %{final | usage: Usage.qualify(final.usage)}
-    assert_receive {:text, "answer"}
-    refute_receive {:text, "thought"}
   end
 
-  test "a raising text observer preserves the delta and successful terminal" do
+  test "stream callbacks in deps are inert: deltas reach only the stream" do
     owner = self()
 
     observer = fn chunk ->
@@ -978,10 +1001,14 @@ defmodule ExAgent.CoreContractTest do
 
     agent = ExAgent.new(model: %TestModel{label: "answer"})
 
-    assert [{:delta, "answer"}, {:result, %{status: :succeeded, output: "answer"}}] =
-             ExAgent.run_stream(agent, "go", deps: %{on_text_delta: observer}) |> Enum.to_list()
+    assert [{:text_delta, %{text: "answer"}}, {:result, %{status: :succeeded, output: "answer"}}] =
+             ExAgent.run_stream(agent, "go",
+               deps: %{on_text_delta: observer, on_tool_call_delta: observer}
+             )
+             |> Enum.to_list()
+             |> text_and_terminal()
 
-    assert_received {:observed, "answer"}
+    refute_received {:observed, _}
   end
 
   defmodule ToolPreviewSource do
@@ -1003,27 +1030,29 @@ defmodule ExAgent.CoreContractTest do
     end
   end
 
-  test "tool-argument previews reach an opted-in callback and never the result" do
+  test "tool-argument previews reach an opted-in stream and never the result" do
     owner = self()
     final = response([%Part.Text{content: "Hola"}])
     agent = ExAgent.new(model: %ToolPreviewSource{owner: owner, final: final})
 
-    assert {:ok, result} =
-             ExAgent.run(agent, "go",
-               stream_text: true,
-               deps: %{on_tool_call_delta: &send(owner, {:preview, &1})}
-             )
-
+    elements = ExAgent.run_stream(agent, "go", tool_call_deltas: true) |> Enum.to_list()
+    assert {:result, result} = List.last(elements)
     assert result.output == "Hola"
     assert_receive {:opt_in, true}
-    assert_receive {:preview, %{index: 0, name: "final_result", fragment: ""}}
-    assert_receive {:preview, %{fragment: ~s({"text":"Ho)}}
-    assert_receive {:preview, %{fragment: ~s(la"})}}
 
-    # Without a callback the request does not opt in, and stray previews are ignored.
-    assert {:ok, %{output: "Hola"}} = ExAgent.run(agent, "go", stream_text: true)
+    assert [
+             %{index: 0, name: "final_result", fragment: ""},
+             %{fragment: ~s({"text":"Ho)},
+             %{fragment: ~s(la"})}
+           ] = for({:tool_call_delta, preview} <- elements, do: preview)
+
+    refute Enum.any?(Message.parts(result.messages), &match?(%Part.ToolCall{}, &1))
+
+    # Without the option the request does not opt in, and stray previews are ignored.
+    elements = ExAgent.run_stream(agent, "go") |> Enum.to_list()
+    assert {:result, %{output: "Hola"}} = List.last(elements)
     assert_receive {:opt_in, false}
-    refute_receive {:preview, _}
+    refute Enum.any?(elements, &match?({:tool_call_delta, _}, &1))
   end
 
   test "tool statuses survive JSON round trips; invalid statuses reject" do
@@ -1044,6 +1073,10 @@ defmodule ExAgent.CoreContractTest do
                ~s([{"__type__":"request","parts":[{"__type__":"tool_return","content":null,"status":"bogus"}]}])
              )
   end
+
+  # Text deltas and terminals of a public stream, in order.
+  defp text_and_terminal(elements),
+    do: Enum.filter(elements, &match?({type, _} when type in [:text_delta, :result, :error], &1))
 
   defp tool(name, fun, ctx? \\ false),
     do:
@@ -1097,7 +1130,7 @@ defmodule ExAgent.CoreContractTest do
 
           :stream ->
             events = ExAgent.run_stream(agent, "save", opts) |> Enum.to_list()
-            terminals = Enum.reject(events, &match?({:delta, _}, &1))
+            terminals = Enum.filter(events, &match?({type, _} when type in [:result, :error], &1))
 
             case terminals do
               [{:result, result}] -> {:ok, result}

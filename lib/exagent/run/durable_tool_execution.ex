@@ -146,13 +146,8 @@ defmodule ExAgent.Run.DurableToolExecution do
 
       true ->
         with :ok <- check_callback10(state) do
-          Observability.content(operation, :input, args)
-
-          Run.emit(state, :tool_call_started, %{
-            tool_name: call.tool_name,
-            tool_call_id: call.tool_call_id,
-            args: args
-          })
+          Observability.content(operation, :tool_arguments, args)
+          Run.emit(state, :tool_call_started, %{call: %{call | args: args}})
 
           outcome =
             if tool.delegation,

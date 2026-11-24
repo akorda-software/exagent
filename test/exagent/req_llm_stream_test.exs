@@ -206,6 +206,20 @@ defmodule ExAgent.ReqLLMStreamTest do
 
   # Predeclared finite profile: 64KiB external_size/chunk, 1MiB/4096 chunks,
   # one bridge delta, cleanup within 2s, fixture at most 2MiB, concurrency 1/8.
+  defp terminals(elements),
+    do: Enum.filter(elements, &match?({type, _} when type in [:result, :error], &1))
+
+  # The terminal of a stream whose model request failed: no response was
+  # accepted and no tool started before it.
+  defp failed_terminal(elements) do
+    refute Enum.any?(
+             elements,
+             &match?({type, _} when type in [:model_response, :tool_call_started], &1)
+           )
+
+    terminals(elements)
+  end
+
   defp model(url, opts \\ []) do
     Adapter.new(
       Keyword.merge(
@@ -401,7 +415,9 @@ defmodule ExAgent.ReqLLMStreamTest do
         )
 
       assert [{:error, %ExAgent.RunError{reason: actual, partial: %{request_count: 1}}}] =
-               ExAgent.run_stream(ExAgent.new(model: m, tools: [tool()]), "go") |> Enum.to_list()
+               ExAgent.run_stream(ExAgent.new(model: m, tools: [tool()]), "go")
+               |> Enum.to_list()
+               |> failed_terminal()
 
       case reason do
         {:incomplete_response, _} -> assert actual == reason
@@ -736,7 +752,7 @@ defmodule ExAgent.ReqLLMStreamTest do
             source = ExAgent.run_stream(agent, "go")
             refute_receive {:script_request, ^peer, _, _}, 20
             events = Enum.to_list(source)
-            assert {:delta, "done"} in events
+            assert {:text_delta, %{step: 2, text: "done"}} in events
             assert [{:result, result}] = Enum.filter(events, &match?({:result, _}, &1))
             result
 
@@ -822,6 +838,7 @@ defmodule ExAgent.ReqLLMStreamTest do
       assert [{:error, %ExAgent.RunError{reason: reason, partial: %{request_count: 1}}}] =
                ExAgent.run_stream(ExAgent.new(model: model(url), tools: [tool()]), "go")
                |> Enum.to_list()
+               |> failed_terminal()
 
       case finish do
         "tool_calls" ->
@@ -860,6 +877,7 @@ defmodule ExAgent.ReqLLMStreamTest do
              ] =
                ExAgent.run_stream(ExAgent.new(model: model(url), tools: [tool()]), "go")
                |> Enum.to_list()
+               |> failed_terminal()
 
       assert partial.request_count == 1
       assert_receive {:script_request, ^peer, 0, %{"stream" => true}}
@@ -893,7 +911,7 @@ defmodule ExAgent.ReqLLMStreamTest do
                       {:model_request_failed,
                        %ExAgent.RequestError{reason: :invalid_tool_call_ids}}
                   }}
-               ] = result
+               ] = failed_terminal(result)
 
         refute_receive {:effect, _, _}, 0
       else
@@ -1039,7 +1057,7 @@ defmodule ExAgent.ReqLLMStreamTest do
       ExAgent.new(model: model(empty_url), output: EmptyOutput, output_mode: :tool)
 
     assert [{:result, %{output: %EmptyOutput{}, request_count: 1}}] =
-             ExAgent.run_stream(empty_agent, "go") |> Enum.to_list()
+             ExAgent.run_stream(empty_agent, "go") |> Enum.to_list() |> terminals()
 
     {url, _} =
       scripted([
@@ -1067,7 +1085,10 @@ defmodule ExAgent.ReqLLMStreamTest do
         ])
 
       agent = ExAgent.new(model: model(url), output: TypedOutput, output_mode: :tool)
-      assert [{:result, result}] = ExAgent.run_stream(agent, "go") |> Enum.to_list()
+
+      assert [{:result, result}] =
+               ExAgent.run_stream(agent, "go") |> Enum.to_list() |> terminals()
+
       assert %TypedOutput{} = result.output
       assert result.output.value == attrs["value"]
       assert result.request_count == 2
@@ -1125,6 +1146,7 @@ defmodule ExAgent.ReqLLMStreamTest do
                deadline: System.monotonic_time(:millisecond) + 30_000
              )
              |> Enum.to_list()
+             |> failed_terminal()
 
     assert %ExAgent.RequestError{reason: {:invalid_option, :receive_timeout}} = error
     refute_received {:request, ^peer, _}
@@ -1171,6 +1193,16 @@ defmodule ExAgent.ReqLLMStreamTest do
         _ -> nil
       end
     end)
+  end
+
+  # Element or progress handoffs waiting in a (suspended) guardian's mailbox.
+  defp handoffs(guardian) do
+    {:messages, messages} = Process.info(guardian, :messages)
+
+    Enum.filter(
+      messages,
+      &(is_tuple(&1) and tuple_size(&1) == 5 and elem(&1, 1) in [:emit, :progress])
+    )
   end
 
   defp resume_on_exit(pid) do
@@ -1284,7 +1316,7 @@ defmodule ExAgent.ReqLLMStreamTest do
       assert_receive {:request, ^peer, _}, 5000
       bytes = frame(%{"tool_calls" => [Map.put(call("{\"arguments\":{}}"), "index", 0)]})
       assert :ok = command(peer, {:send, bytes})
-      assert [{:error, %ExAgent.RunError{partial: partial}}] = Task.await(task)
+      assert [{:error, %ExAgent.RunError{partial: partial}}] = failed_terminal(Task.await(task))
       assert partial.request_count == 1
       refute_receive {:effect, _, _}, 0
       assert {:error, :closed} = command(peer, :closed)
@@ -1355,7 +1387,10 @@ defmodule ExAgent.ReqLLMStreamTest do
     end
   end
 
-  test "shared public RunStream progress bridge retains only one unacknowledged snapshot" do
+  # Each emitter (the run, a tool task) hands the guardian one element or one
+  # progress snapshot at a time and waits for its correlated release, so a
+  # suspended guardian holds at most one handoff per emitter.
+  test "shared public RunStream bridge retains only one unacknowledged handoff per emitter" do
     parent = self()
     marker = make_ref()
 
@@ -1385,21 +1420,15 @@ defmodule ExAgent.ReqLLMStreamTest do
     end)
 
     Process.sleep(20)
-    {:messages, pending} = Process.info(guardian, :messages)
 
-    progress =
-      Enum.filter(pending, &(is_tuple(&1) and tuple_size(&1) >= 3 and elem(&1, 1) == :progress))
+    assert [{ref, :emit, ^worker, tag, {:text_delta, %{step: 1, text: "word "}}}] =
+             handoffs(guardian)
 
-    assert length(progress) == 1
-    [{ref, :progress, _, _}] = progress
+    # Releases with another correlation never advance the emitter.
     send(worker, {ref, :progress_ack, make_ref()})
+    send(worker, {make_ref(), :resume})
     Process.sleep(10)
-    {:messages, still_pending} = Process.info(guardian, :messages)
-
-    assert Enum.count(
-             still_pending,
-             &(is_tuple(&1) and tuple_size(&1) == 4 and elem(&1, 1) == :progress)
-           ) == 1
+    assert [{^ref, :emit, ^worker, ^tag, _}] = handoffs(guardian)
 
     true = :erlang.resume_process(guardian)
     assert {:result, result} = task |> Task.await() |> List.last()
@@ -1466,9 +1495,13 @@ defmodule ExAgent.ReqLLMStreamTest do
 
         stream = ExAgent.run_stream_internal(agent, "go", on_event: on_event)
 
-        Enum.reduce_while(stream, nil, fn _, _ ->
-          send(parent, :consuming)
-          receive do: (:halt -> {:halt, nil})
+        Enum.reduce_while(stream, nil, fn
+          {:text_delta, _}, _ ->
+            send(parent, :consuming)
+            receive do: (:halt -> {:halt, nil})
+
+          _lifecycle, acc ->
+            {:cont, acc}
         end)
 
         send(parent, :halted)
@@ -1495,7 +1528,7 @@ defmodule ExAgent.ReqLLMStreamTest do
     refute_received {:delta_worker, ^worker, _}
   end
 
-  test "owner kill while public progress ACK is pending releases Test and ReqLLM without effects" do
+  test "owner kill while a public handoff ACK is pending releases Test and ReqLLM without effects" do
     for mode <- [:test, :req_llm] do
       parent = self()
       {url, peer} = peer()
@@ -1544,10 +1577,7 @@ defmodule ExAgent.ReqLLMStreamTest do
                  )
       end
 
-      await_value(fn ->
-        {:messages, messages} = Process.info(guardian, :messages)
-        Enum.find(messages, &(is_tuple(&1) and tuple_size(&1) == 4 and elem(&1, 1) == :progress))
-      end)
+      await_value(fn -> List.first(handoffs(guardian)) end)
 
       monitors = Enum.map([worker, guardian], &{&1, Process.monitor(&1)})
       Process.exit(owner, :kill)

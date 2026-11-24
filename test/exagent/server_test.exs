@@ -190,7 +190,7 @@ defmodule ExAgent.ServerTest do
       assert_receive {:DOWN, ^ref, :process, ^server, :normal}
       opts = [deps: %{private: "value"}]
 
-      for operation <- [:send_message, :steer, :stream] do
+      for operation <- [:send_message, :steer] do
         assert {:error, :unavailable} = apply(Server, operation, [server, "private prompt", opts])
 
         assert {:error, {:delivery_unconfirmed, id}} =
@@ -250,7 +250,9 @@ defmodule ExAgent.ServerTest do
       assert seqs == Enum.to_list(1..length(seqs))
       assert length(seqs) > 1
       assert Enum.all?(events, &(&1.agent_id == "evt-agent"))
-      assert Enum.all?(events, &(&1.version == 1))
+      assert Enum.all?(events, &(&1.version == 2))
+      assert [run_id] = events |> Enum.map(& &1.run_id) |> Enum.uniq()
+      assert Enum.all?(events, &(&1.root_run_id == run_id and &1.parent_run_id == nil))
       assert [request_id] = events |> Enum.map(& &1.request_id) |> Enum.uniq()
       assert is_binary(request_id)
     end
@@ -444,17 +446,17 @@ defmodule ExAgent.ServerTest do
     end
   end
 
-  describe "stream/3 — text deltas via events" do
+  describe "send_message(stream_text: true) — text deltas via events" do
     test "publishes :text_delta chunks then :run_finished" do
       {:ok, server} =
         start_server(pubsub: :local, agent_id: "stream-agent", model: %Test{label: "hello world"})
 
       :ok = PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic("stream-agent"))
 
-      assert {:ok, request_id} = Server.stream(server, "hi")
+      assert {:ok, request_id} = Server.send_message(server, "hi", stream_text: true)
 
       events = collect_until_finished()
-      deltas = for %Event{type: :text_delta, payload: %{text: t}} <- events, do: t
+      deltas = for %Event{type: :text_delta, payload: %{step: 1, text: t}} <- events, do: t
 
       assert deltas != []
       assert Enum.join(deltas) == "hello world"
@@ -463,17 +465,15 @@ defmodule ExAgent.ServerTest do
                Enum.find(events, &(&1.type == :run_finished))
     end
 
-    test "returns :busy if a run is in flight" do
-      model = blocking_model()
+    test "without stream_text no deltas are published and Server.stream is gone" do
+      {:ok, server} =
+        start_server(pubsub: :local, agent_id: "quiet-agent", model: %Test{label: "hello world"})
 
-      {:ok, server} = start_server(model: model)
-
-      runner = Task.async(fn -> Server.chat(server, "blocking") end)
-      assert_receive {:model_waiting, worker}, 1000
-
-      assert {:error, :busy} = Server.stream(server, "meanwhile")
-      send(worker, :release_model)
-      assert {:ok, %{output: "done"}} = Task.await(runner)
+      :ok = PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic("quiet-agent"))
+      assert {:ok, _} = Server.send_message(server, "hi")
+      refute Enum.any?(collect_until_finished(), &(&1.type == :text_delta))
+      refute function_exported?(Server, :stream, 2)
+      refute function_exported?(Server, :stream, 3)
     end
   end
 

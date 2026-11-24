@@ -153,7 +153,7 @@ defmodule LangfuseAcceptance.AdmissionExporter do
         parent = Map.get(span, :parent_span_id, <<>>)
         true = parent == <<>> or MapSet.member?(known_ids, parent)
         attributes = attributes(span)
-        false = Enum.any?(Map.keys(attributes), &String.starts_with?(&1, "exagent.content."))
+        false = Enum.any?(Map.keys(attributes), &content_key?/1)
         true = span.end_time_unix_nano >= span.start_time_unix_nano
 
         %{
@@ -183,6 +183,13 @@ defmodule LangfuseAcceptance.AdmissionExporter do
       spans: projected
     }
   end
+
+  # Opt-in content attributes of the pinned GenAI profile, and the retired namespace.
+  defp content_key?(key),
+    do:
+      String.starts_with?(key, "exagent.content.") or
+        key in ~w(gen_ai.system_instructions gen_ai.input.messages gen_ai.output.messages
+                  gen_ai.tool.call.arguments gen_ai.tool.call.result)
 
   defp attributes(%{attributes: values}),
     do: Map.new(values, fn %{key: key, value: %{value: {_type, value}}} -> {key, value} end)

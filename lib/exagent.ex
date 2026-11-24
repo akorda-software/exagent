@@ -249,6 +249,9 @@ defmodule ExAgent do
       measurements of history and public data, excluding live model/configuration.
     * `:model_settings`    — per-run settings overrides.
     * `:stream_text`       — stream model text through the same agent loop.
+    * `:tool_call_deltas`  — opt in to `{:tool_call_delta, _}` previews of tool
+      arguments in `run_stream/3` and Server events. Previews never enter
+      history; the terminal response carries the authoritative calls.
     * `:permissions`       — an `ExAgent.Permissions` policy or `nil` to add no policy.
     * `:approve`           — `(tool_call -> :approve | :deny)` callback for `:ask`
       rules. It cannot be combined with `:continuation`, which persists the
@@ -430,17 +433,36 @@ defmodule ExAgent do
   end
 
   @doc ~S"""
-  Run the agent, returning a **lazy stream** of events as the model generates.
+  Run the agent, returning a **lazy stream** of typed `{type, data}` elements.
 
-  This is the streaming variant. It yields:
+  The stream runs the same tools/output/hooks/limits loop as `run/3` and ends
+  with exactly one terminal: `{:result, result}` (also for a durable pause,
+  with `status: :paused`) or `{:error, %ExAgent.RunError{}}`. Before it:
 
-    * `{:delta, binary}` — incremental output text (one per model text chunk),
-    * `{:result, map}` — the final result once the stream completes.
+  | Element | Data |
+  |---|---|
+  | `:run_started` | `run_id`, `root_run_id`, `parent_run_id`, `attempt_id` |
+  | `:run_step_started` | `step` |
+  | `:text_delta`, `:thinking_delta` | `step`, `text` (provisional, every request) |
+  | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
+  | `:model_response` | `step`, `response` (the accepted `%ExAgent.Message.Response{}`) |
+  | `:tool_call_started` | `step`, `call` (the validated, authorized `%Part.ToolCall{}`) |
+  | `:tool_call_finished` | `step`, `return` (`%Part.ToolReturn{}`), `duration_ms`, `duration_measured` |
+  | `:approval_requested` | `continuation` (root run paused for a persisted approval) |
+  | `:run_step_finished` | `step`, `outcome` (`:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`) |
+
+  Every started step finishes once, before the terminal, also on pause and
+  failure; a worker killed abruptly ends with the terminal alone. A call
+  awaiting approval finishes in the attempt that executes it. Deltas are
+  provisional: validate the terminal, not the text. Match the elements you
+  need and keep a catch-all clause; new element types can be added.
+
+  Delivery is synchronous backpressure: the run and each of its tool tasks
+  hand over one element and wait until the consumer demands the next, so an
+  element the consumer has not asked for is not produced. A slow consumer
+  slows the run; it does not bound an adapter's own HTTP buffers.
 
   Malformed run options raise `ArgumentError` when constructing the stream.
-  A failure during execution yields one `{:error, %ExAgent.RunError{}}` terminal. Deltas
-  are provisional text from all model requests; the final output is validated
-  by the same tools/output/hooks/limits loop as `run/3`.
 
   The stream closes its worker and guardian before delivering the terminal
   event, including when the consumer suspends on that event.

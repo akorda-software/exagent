@@ -89,8 +89,10 @@ defmodule ExAgent.CustomUsageContractTest do
         ExAgent.run(agent, "go", opts ++ [stream_text: true])
 
       :public_stream ->
-        case Enum.to_list(ExAgent.run_stream(agent, "go", opts)) do
-          [{:delta, "done"}, {:result, result}] -> {:ok, result}
+        elements = Enum.to_list(ExAgent.run_stream(agent, "go", opts))
+
+        case Enum.filter(elements, &match?({t, _} when t in [:text_delta, :result, :error], &1)) do
+          [{:text_delta, %{text: "done"}}, {:result, result}] -> {:ok, result}
           [{:error, %RunError{}} = error] -> error
         end
     end

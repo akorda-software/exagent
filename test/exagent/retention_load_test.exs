@@ -113,16 +113,15 @@ defmodule ExAgent.RetentionLoadTest do
 
             stream = ExAgent.run_stream(agent, "go", on_progress: progress)
 
-            {:suspended, [{:delta, first}], continuation} =
-              Enumerable.reduce(stream, {:cont, []}, fn event, acc ->
-                {:suspend, [event | acc]}
-              end)
+            # Suspend at each text delta; lifecycle elements pass through.
+            {:suspended, [{:text_delta, %{text: first}} | _] = seen, continuation} =
+              Enumerable.reduce(stream, {:cont, []}, &suspend_at_delta/2)
 
             send(parent, {:suspended, id, self(), byte_size(first)})
 
             receive do
               :resume ->
-                {status, events} = drain(continuation, [{:delta, first}])
+                {status, events} = drain(continuation, seen)
                 true = status in [:done, :halted]
                 [{:result, result} | _] = events
                 bytes = result |> ExAgent.Event.result_payload() |> :erlang.external_size()
@@ -176,6 +175,9 @@ defmodule ExAgent.RetentionLoadTest do
     assert stats.event <= 16 * @data_bound
     IO.inspect(stats, label: "R3.4 finite smoke serialized maxima/counters")
   end
+
+  defp suspend_at_delta({:text_delta, _} = element, acc), do: {:suspend, [element | acc]}
+  defp suspend_at_delta(element, acc), do: {:cont, [element | acc]}
 
   defp drain(continuation, events) do
     case continuation.({:cont, events}) do

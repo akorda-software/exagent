@@ -98,7 +98,7 @@ agent = ExAgent.new(model: model)
 
 events = ExAgent.run_stream(agent, "go") |> Enum.to_list()
 
-assert Enum.any?(events, &match?({:delta, _}, &1))     # text deltas were emitted
+assert Enum.any?(events, &match?({:text_delta, %{text: _}}, &1))  # text deltas were emitted
 
 {:result, final} = Enum.find(events, &match?({:result, _}, &1))
 assert final.output == "hello world"

@@ -12,8 +12,8 @@ defmodule ExAgent.Run.Config do
   @definition "ExAgent.new"
   @retention "an integer from 1 to 67108864"
   @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
-                  stream_text estimate_cost deadline max_concurrent_requests on_progress
-                  observability trace_context permissions approve continuation)a
+                  stream_text tool_call_deltas estimate_cost deadline max_concurrent_requests
+                  on_progress observability trace_context permissions approve continuation)a
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
   @internal_options ~w(on_event run_id prepend_instructions parent_context
@@ -134,6 +134,7 @@ defmodule ExAgent.Run.Config do
     if Keyword.has_key?(run, :model_settings), do: settings!(run[:model_settings])
 
     optional!(run, label, :stream_text, &is_boolean/1, "a boolean")
+    optional!(run, label, :tool_call_deltas, &is_boolean/1, "a boolean")
     estimate = &(is_function(&1, 1) or is_function(&1, 2))
     optional!(run, label, :estimate_cost, estimate, "a function of arity 1 or 2")
     optional!(run, label, :deadline, &is_integer/1, "absolute monotonic milliseconds")

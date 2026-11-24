@@ -121,7 +121,7 @@ defmodule ExAgent.Run.Output do
         state.trace_context,
         fn operation ->
           with {:ok, args} <- ToolExecution.decode_args(call) do
-            Observability.content(operation, :input, args)
+            Observability.content(operation, :tool_arguments, args)
 
             # JSV first, as for native output and function tools, so the
             # changeset never casts what the advertised schema rejects.
@@ -293,8 +293,12 @@ defmodule ExAgent.Run.Output do
            do: ExAgent.Continuation.Writer.consume10(state.continuation, state, "output_consume"),
            else: :ok
          ) do
-      :ok -> Loop.drive(state)
-      {:error, reason} -> Run.fail(state, reason)
+      :ok ->
+        Run.finish_step(state, :retry)
+        Loop.drive(state)
+
+      {:error, reason} ->
+        Run.fail(state, reason)
     end
   end
 end

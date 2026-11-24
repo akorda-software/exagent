@@ -107,7 +107,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
 
             assert events
                    |> Enum.flat_map(fn
-                     {:delta, text} -> [text]
+                     {:text_delta, %{text: text}} -> [text]
                      _ -> []
                    end)
                    |> Enum.join() == result.output
@@ -181,7 +181,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
 
           :stream ->
             assert [{:error, error}] =
-                     Enum.to_list(ExAgent.run_stream(agent, "PRIVATE_BRIDGE_PROMPT"))
+                     terminals(Enum.to_list(ExAgent.run_stream(agent, "PRIVATE_BRIDGE_PROMPT")))
 
             error
         end
@@ -300,8 +300,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
             assert {:ok, %{output: "TRACE_OK"}} = Task.await(run, 5_000)
 
           :stream ->
-            assert [{:result, %{output: "TRACE_OK"}}] =
-                     Enum.reject(Task.await(run, 5_000), fn {kind, _} -> kind == :delta end)
+            assert [{:result, %{output: "TRACE_OK"}}] = terminals(Task.await(run, 5_000))
         end
 
         assert :ok == Task.await(peer, 5_000)
@@ -515,9 +514,7 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
     {url, peer} = peer(:stream)
     agent = ExAgent.new(model: model(url), observability: OpenTelemetry.new())
 
-    assert [{:result, _}] =
-             ExAgent.run_stream(agent, "PRIVATE_BRIDGE_PROMPT")
-             |> Enum.reject(fn {kind, _} -> kind == :delta end)
+    assert [{:result, _}] = terminals(ExAgent.run_stream(agent, "PRIVATE_BRIDGE_PROMPT"))
 
     assert :ok == Task.await(peer, 5_000)
     assert_receive {:req_journal, :start, start}
@@ -644,6 +641,10 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
       {:req_journal, kind, Map.take(metadata, [:request_id, :request_payload, :response_payload])}
     )
   end
+
+  # The single terminal of a public stream, without its typed elements.
+  defp terminals(elements),
+    do: Enum.filter(elements, &match?({kind, _} when kind in [:result, :error], &1))
 
   defp model(url, opts \\ []) do
     ExAgent.Models.ReqLLM.new(

@@ -79,7 +79,12 @@ defmodule ExAgent.Examples.ContinuationLive do
 
   def event(host, "run", _params, socket) do
     with {:ok, target, _health} <- resolve(socket, host, :stream),
-         {:ok, request_id} <- Server.stream(target.server, target.prompt, target.options) do
+         {:ok, request_id} <-
+           Server.send_message(
+             target.server,
+             target.prompt,
+             Keyword.put(target.options, :stream_text, true)
+           ) do
       {:noreply, assign(socket, request_id: request_id, text: "", notice: "admitted", deltas: 0)}
     else
       {:error, {:delivery_unconfirmed, request_id}} ->
@@ -143,7 +148,7 @@ defmodule ExAgent.Examples.ContinuationLive do
   def info(host, {:exagent_event, %Event{} = event}, socket) do
     state = socket.private[:exagent_integration]
 
-    if state && socket.assigns.authorized && event.version == 1 &&
+    if state && socket.assigns.authorized && event.version == 2 &&
          event.namespace == state.target.namespace && event.agent_id == state.target.agent_id &&
          event.emitter_id == state.emitter_id && event.request_id == socket.assigns.request_id &&
          is_binary(event.request_id) && is_integer(event.seq) && event.seq > state.seq do

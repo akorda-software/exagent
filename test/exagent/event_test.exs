@@ -10,7 +10,8 @@ defmodule ExAgent.EventTest do
       assert %Event{} = event
       assert event.type == :run_started
       assert event.seq == 0
-      assert event.version == 1
+      assert event.version == 2
+      assert {event.run_id, event.parent_run_id, event.root_run_id} == {nil, nil, nil}
       assert String.starts_with?(event.id, "evt_")
       assert %DateTime{} = event.occurred_at
       assert event.payload == %{}
@@ -31,7 +32,7 @@ defmodule ExAgent.EventTest do
           run_id: "run_abc",
           request_id: "req_1",
           agent_id: "agent_dm",
-          payload: %{tool_name: "roll_dice", success: true}
+          payload: %{tool_name: "roll_dice", status: :succeeded}
         )
 
       assert event.seq == 7
@@ -82,12 +83,15 @@ defmodule ExAgent.EventTest do
                output: "2026-11-22",
                output_kind: :structured,
                output_text: nil,
-               messages: nil,
                new_messages: nil,
                pending_response: nil,
                usage: nil,
                request_count: 1
              } = payload
+
+      # v2: the terminal carries the turn, never the whole history or the steps.
+      refute Map.has_key?(payload, :messages)
+      refute Map.has_key?(payload, :steps)
     end
 
     test "round-trips through JSON with all envelope fields" do
@@ -103,18 +107,20 @@ defmodule ExAgent.EventTest do
           source: :run,
           agent_id: "agent_x",
           run_id: "run_1",
+          parent_run_id: "run_0",
+          root_run_id: "run_0",
           request_id: "req_1",
           session_id: "session_1",
           participant_id: "participant_1",
           metadata: %{tenant: "synthetic"},
-          payload: %{steps: 2, usage: %{input_tokens: 10, output_tokens: 4}}
+          payload: %{request_count: 2, usage: %{input_tokens: 10, output_tokens: 4}}
         )
 
       json = Jason.encode!(event)
       decoded = Jason.decode!(json)
 
       assert decoded == %{
-               "version" => 1,
+               "version" => 2,
                "id" => "evt_fixed",
                "emitter_id" => "emitter_fixed",
                "namespace" => nil,
@@ -124,12 +130,14 @@ defmodule ExAgent.EventTest do
                "source" => "run",
                "agent_id" => "agent_x",
                "run_id" => "run_1",
+               "parent_run_id" => "run_0",
+               "root_run_id" => "run_0",
                "request_id" => "req_1",
                "session_id" => "session_1",
                "participant_id" => "participant_1",
                "metadata" => %{"tenant" => "synthetic"},
                "payload" => %{
-                 "steps" => 2,
+                 "request_count" => 2,
                  "usage" => %{"input_tokens" => 10, "output_tokens" => 4}
                }
              }

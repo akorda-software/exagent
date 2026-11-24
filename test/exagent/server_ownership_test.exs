@@ -75,7 +75,8 @@ defmodule ExAgent.ServerOwnershipTest do
     end
   end
 
-  for mode <- [:send_message, :stream], stop <- [:normal, :kill, :stop_agent] do
+  for {mode, request_opts} <- [send_message: [], streamed: [stream_text: true]],
+      stop <- [:normal, :kill, :stop_agent] do
     test "#{stop} cancels the #{mode} worker" do
       parent = self()
 
@@ -102,7 +103,7 @@ defmodule ExAgent.ServerOwnershipTest do
           start_supervised!(Supervisor.child_spec({Server, opts}, restart: :temporary))
         end
 
-      assert {:ok, _} = apply(Server, unquote(mode), [server, "go"])
+      assert {:ok, _} = Server.send_message(server, "go", unquote(request_opts))
       # Wait for the provider's readiness barrier before testing cancellation;
       # scheduling this async worker is not a 100 ms startup-latency contract.
       assert_receive {:working, worker}, 1000
@@ -188,10 +189,10 @@ defmodule ExAgent.ServerOwnershipTest do
       )
 
     start_supervised!({Task, fn -> send(parent, {:chat_result, Server.chat(server, "go")}) end})
-    assert_receive {:working, worker}
+    # Readiness barrier, as above: worker scheduling has no 100 ms contract.
+    assert_receive {:working, worker}, 1000
     ref = Process.monitor(worker)
     assert {:error, :busy} = Server.chat(server, "busy")
-    assert {:error, :busy} = Server.stream(server, "busy")
     assert :ok = Server.abort(server)
     refute Process.alive?(worker)
     assert_receive {:DOWN, ^ref, :process, ^worker, :killed}, 1000

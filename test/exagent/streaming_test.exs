@@ -32,7 +32,7 @@ defmodule ExAgent.StreamingTest do
 
       events = agent |> ExAgent.run_stream("hi") |> Enum.to_list()
 
-      deltas = for {:delta, text} <- events, do: text
+      deltas = for {:text_delta, %{step: 1, text: text}} <- events, do: text
       assert Enum.join(deltas) == "hello streaming world"
 
       result =
@@ -58,8 +58,14 @@ defmodule ExAgent.StreamingTest do
       {text, terminals} =
         ExAgent.run_stream(agent, "x")
         |> Enum.reduce({"", []}, fn
-          {:delta, text}, {acc, terminals} -> {acc <> text, terminals}
-          terminal, {acc, terminals} -> {acc, terminals ++ [terminal]}
+          {:text_delta, %{text: text}}, {acc, terminals} ->
+            {acc <> text, terminals}
+
+          {type, _} = terminal, {acc, terminals} when type in [:result, :error] ->
+            {acc, terminals ++ [terminal]}
+
+          _element, acc ->
+            acc
         end)
 
       assert text == "one two three"

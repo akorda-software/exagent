@@ -94,6 +94,7 @@ defmodule ExAgent.Run.ToolBatch do
             case consume_tool_batch(state) do
               :ok ->
                 state = Run.append_returns(%{state | continuation_frame: nil}, parts)
+                Run.finish_step(state, :continued)
                 Loop.drive(state)
 
               {:error, reason} ->
@@ -205,7 +206,7 @@ defmodule ExAgent.Run.ToolBatch do
                                 {part, _, _} = outcome
 
                                 if part.status == :succeeded,
-                                  do: Observability.content(operation, :output, part.content)
+                                  do: Observability.content(operation, :tool_result, part.content)
 
                                 outcome
                               end
@@ -293,17 +294,19 @@ defmodule ExAgent.Run.ToolBatch do
                batch_duration, false}
           end
 
-        Run.emit(state, :tool_call_finished, %{
-          tool_name: part.tool_name,
-          tool_call_id: part.tool_call_id,
-          success: part.status == :succeeded,
-          status: part.status,
-          duration_measured: duration_measured?,
-          duration_ms: System.convert_time_unit(duration, :native, :millisecond)
-        })
+        # A call waiting for approval finishes in the attempt that executes it.
+        if part.status != :pending,
+          do:
+            Run.emit(state, :tool_call_finished, %{
+              return: part,
+              duration_measured: duration_measured?,
+              duration_ms: System.convert_time_unit(duration, :native, :millisecond)
+            })
 
         ExAgent.Telemetry.execute([:tool, :stop], %{duration: duration}, %{
           tool_name: part.tool_name,
+          tool_call_id: part.tool_call_id,
+          run_id: state.run_id,
           agent: state.agent.name,
           status: part.status,
           duration_measured: duration_measured?,

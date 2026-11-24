@@ -515,7 +515,14 @@ defmodule ExAgent.Compaction.Capability do
         input_messages: length(source),
         output_messages: length(elem_messages(result, source))
       },
-      %{run_id: ctx.run_id, step: req.step, compactor: mod, status: status, error: error}
+      %{
+        agent: ctx.agent_name,
+        run_id: ctx.run_id,
+        step: req.step,
+        compactor: mod,
+        status: status,
+        error: error
+      }
     )
 
     {:ok, %{req | messages: elem_messages(result, source)}}

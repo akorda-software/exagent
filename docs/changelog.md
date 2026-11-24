@@ -11,6 +11,98 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Changed** — `ExAgent.run_stream/3` yields typed `{type, data}` elements
+  with explicit keys and ends with exactly one terminal, `{:result, result}`
+  (also for a durable pause) or `{:error, %ExAgent.RunError{}}`. Before it:
+  `:run_started` (`run_id`, `root_run_id`, `parent_run_id`, `attempt_id`),
+  `:run_step_started`, `:text_delta` and `:thinking_delta` (`step`, `text`),
+  `:model_response` (the effective response), `:tool_call_started` (the
+  validated, authorized call), `:tool_call_finished` (one per executed call:
+  `return`, `duration_ms`, `duration_measured`), `:approval_requested` and
+  `:run_step_finished` with `outcome` `:continued`, `:retry`, `:succeeded`,
+  `:paused` or `:failed`, also on failure and pause. `:tool_call_delta`
+  previews appear only with the new run option `tool_call_deltas: true`.
+  Delivery is synchronous backpressure for the run and its tool tasks: each
+  hands over one element and waits for the next demand. Migrate:
+  `{:delta, text}` becomes `{:text_delta, %{text: text}}`; keep a catch-all
+  clause for the other elements, and match the terminal rather than assuming it
+  is the second element. A run whose worker is killed ends with the terminal
+  alone, without `:run_step_finished`.
+
+- **Removed** — `ExAgent.Server.stream/3`: use
+  `Server.send_message(server, prompt, stream_text: true)` and the Server's
+  `:text_delta` events. `send_message/3` queues behind an active run or a
+  pending continuation where `stream/3` returned `{:error, :busy}` or
+  `{:error, :continuation_pending}`. The `deps.on_text_delta` and
+  `deps.on_tool_call_delta` callbacks are no longer called (they are plain
+  dependencies now): consume `run_stream/3` elements or Server events, with
+  `tool_call_deltas: true` for argument previews. Delegation and composition
+  leaves no longer accept `:on_event`.
+
+- **Changed** — `ExAgent.Event` envelope version 2. Every event carries the
+  lineage `run_id`, `parent_run_id` and `root_run_id` (a Server run is a root;
+  `nil` outside a run). Run event payloads are `ExAgent.Event.payload/2` of the
+  stream element, one shape per type: `:tool_call_started` carries `tool_name`,
+  `tool_call_id` and `args`; `:tool_call_finished` carries `status` and
+  `content` and no longer `success`; `:model_response` carries the effective
+  response as `ExAgent.Message.to_json/1` (new); `:approval_requested`
+  carries only `continuation` (its `attempt_id` is inside the reference);
+  `:run_step_finished` is published for every step with `outcome`, not only on
+  success.
+  `:run_finished` and `:run_paused` (`result_payload/1`) drop `messages` and
+  `steps` and keep `new_messages`: read the conversation with
+  `Server.history/1`. Session events use the same envelope. Migrate: match
+  `version: 2`, read lineage from the envelope and replace reads of
+  `payload.messages`, `payload.steps`, `payload.success` and the
+  `:approval_requested` `payload.attempt_id`.
+
+- **Added** — `ExAgent.Event.strip_content/1` sets every content field
+  (prompt, deltas, responses, tool arguments and results, outputs, new
+  messages) to `nil`, and empties the payload of an unknown type.
+  `Event.cursor/1` (`"emitter_id:seq"`), `Event.after?/2` and
+  `ExAgent.Server.events_since/2` replay the events after a cursor from a
+  bounded buffer, configured with the new Server option
+  `event_buffer: [max_events: 1024, max_bytes: 524_288]` (the default; sizes
+  are Erlang external term bytes) or `false`. A cursor of another emitter or
+  older than the buffer returns `{:error, {:cursor_expired, current}}`.
+  `ExAgent.RunContext` gains `:agent_name`.
+
+- **Changed** — Telemetry carries no content. `[:exagent, :run, :start]` no
+  longer has `:prompt`; every `[:exagent, :run, *]` event carries `:run_id`,
+  `:root_run_id`, `:parent_run_id` and `:attempt_id`. `[:exagent, :tool, :stop]`
+  adds `:run_id` and `:tool_call_id` (`:success` stays).
+  `[:exagent, :compaction, :stop]` adds `:agent`. New
+  `[:exagent, :model, :request, :start | :stop | :exception]`, one start and
+  one stop or exception per model request (output retries included), with
+  token measurements (`:input_tokens`, `:output_tokens`, `:cache_read_tokens`,
+  `:cache_write_tokens`, `:reasoning_tokens`) only for the dimensions the
+  provider reported: an unknown dimension is absent, never zero. Migrate:
+  handlers that read `metadata.prompt` must read the prompt from the
+  application or from `:run_started` events.
+
+- **Changed** — OpenTelemetry profile `exagent.gen_ai.v2`, pinned to
+  `open-telemetry/semantic-conventions-genai` commit
+  `371eb36a5258cfef7d80328755d5ef65251c2145` and recorded as
+  `exagent.gen_ai.revision`, with no dual emission of the v1 names. Spans are
+  `invoke_agent {agent}`, `chat {model}` (kind client) and
+  `execute_tool {tool}` instead of `exagent.run`, `exagent.model` and
+  `exagent.tool`, with `gen_ai.operation.name`, `gen_ai.agent.name`,
+  `gen_ai.conversation.id`, `gen_ai.request.stream`,
+  `gen_ai.response.finish_reasons`, `gen_ai.tool.name`, `gen_ai.tool.call.id`
+  and `gen_ai.tool.type`; `exagent.usage.reasoning_tokens` becomes
+  `gen_ai.usage.reasoning.output_tokens`. Opt-in content uses the redactor
+  fields `:system_instructions`, `:input_messages`, `:output_messages`,
+  `:tool_arguments` and `:tool_result` instead of `:input` and `:output`, and
+  the attributes `gen_ai.system_instructions`, `gen_ai.input.messages`,
+  `gen_ai.output.messages`, `gen_ai.tool.call.arguments` and
+  `gen_ai.tool.call.result` instead of `exagent.content.*`. The redactor
+  receives and returns data in the semconv message schema
+  (`%{"role" => _, "parts" => [...]}`), exported as JSON; a result outside the
+  schema drops the field. Up to three content fields fit per span. Migrate:
+  rewrite trace queries on the span names, `exagent.content.*` and the
+  reasoning attribute, and redactors that matched `:input`/`:output` or
+  returned a binary.
+
 - **Changed** — Stable workflow API. Use the direct values of `new/1` and `binding/1`,
   and `steps:` in Flow. Invalid workflow configuration raises `ArgumentError` before Store IO.
   Input, select and merge callbacks return `{:ok, value} | {:error, reason}`.

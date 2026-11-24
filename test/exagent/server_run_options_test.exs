@@ -116,7 +116,6 @@ defmodule ExAgent.ServerRunOptionsTest do
           fn -> Server.chat(server, "go", opts) end,
           fn -> Server.send_message(server, "go", opts) end,
           fn -> Server.steer(server, "go", opts) end,
-          fn -> Server.stream(server, "go", opts) end,
           fn -> Server.resume(server, opts) end
         ] do
       assert_raise ArgumentError, "run options must be a keyword list", request
@@ -130,7 +129,6 @@ defmodule ExAgent.ServerRunOptionsTest do
     for {request, key} <- [
           {fn -> Server.chat(server, "go", usage_limits: limits) end, :usage_limits},
           {fn -> Server.send_message(server, "go", timeout: 1_000) end, :timeout},
-          {fn -> Server.stream(server, "go", timeout: 1_000) end, :timeout},
           {fn -> Server.resume(server, request_id: "caller") end, :request_id},
           {fn -> Server.resume(server, message_history: []) end, :message_history},
           {fn -> Server.abort(server, request_id: "caller") end, :request_id},

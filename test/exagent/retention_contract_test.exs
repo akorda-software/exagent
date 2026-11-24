@@ -430,13 +430,19 @@ defmodule ExAgent.RetentionContractTest do
 
     a = ExAgent.new(model: m)
 
+    elements = Enum.to_list(ExAgent.run_stream(a, "go"))
+
     assert [
+             {:run_started, _},
+             {:run_step_started, %{step: 1}},
+             {:run_step_finished, %{step: 1, outcome: :failed}},
              {:error,
               %RunError{reason: {:retention_limit_exceeded, %{boundary: :stream}}, partial: p}}
-           ] = Enum.to_list(ExAgent.run_stream(a, "go"))
+           ] = elements
 
     assert count(j, :closed) == 1
     refute inspect(public(p)) =~ "secret"
+    refute inspect(Enum.drop(elements, -1)) =~ "secret"
   end
 
   test "input external size boundary is exact and rejected history never reaches Model", %{
@@ -827,7 +833,7 @@ defmodule ExAgent.RetentionContractTest do
     ]
 
     {:ok, server} = Server.start_link(opts)
-    assert {:ok, id} = Server.stream(server, "go")
+    assert {:ok, id} = Server.send_message(server, "go", stream_text: true)
 
     assert_receive {:retention_event,
                     %ExAgent.Event{type: :run_failed, request_id: ^id, payload: payload}},

@@ -126,7 +126,7 @@ def privacy(work, fixed):
     mutations = {
         "baseline": lambda page: None,
         "extra_content_metadata": lambda page: page["content"][0]["metadata"].update(
-            {"exagent.content.prompt": "SYNTHETIC_NEW_PRIVATE_CONTENT"}),
+            {"gen_ai.input.messages": "SYNTHETIC_NEW_PRIVATE_CONTENT"}),
         "input_content": lambda page: page["content"][0].update(input={"prompt": "SYNTHETIC_NEW_PRIVATE_CONTENT"}),
         "error_message_content": lambda page: page["content"][1]["error_info"].update(
             message="SYNTHETIC_NEW_PRIVATE_CONTENT", traceback="SYNTHETIC_NEW_PRIVATE_CONTENT"),

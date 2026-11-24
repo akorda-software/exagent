@@ -144,7 +144,7 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
 
       :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(server_agent_id(server)))
 
-      assert {:ok, _req} = Server.stream(server, "greet")
+      assert {:ok, _req} = Server.send_message(server, "greet", stream_text: true)
       assert_receive {:exagent_event, %Event{type: :run_finished}}, 200
 
       # The streamed request + response are now part of history & usage.

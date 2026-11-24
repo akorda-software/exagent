@@ -295,16 +295,20 @@ incomplete terminals fail; total wire refusal detection is not promised. See the
 ```elixir
 ExAgent.run_stream(agent, "count to five")
 |> Stream.each(fn
-  {:delta, t} -> IO.write(t)
+  {:text_delta, %{text: t}} -> IO.write(t)
   {:result, %{usage: u}} -> IO.puts("\n#{u.output_tokens} tokens")
   {:error, error} -> IO.puts(Exception.message(error))
+  _element -> :ok
 end)
 |> Stream.run()
 ```
 
 `ExAgent.run_stream/3` uses the full loop, including tools, hooks, Ecto output
-validation and limits. Deltas are provisional across all model requests; the final
-result supplies the validated output. Each enumeration is a new run, so enumerate
+validation and limits. It yields typed `{type, data}` elements (steps, text and
+thinking deltas, model responses, tool calls and their results, approvals) and
+exactly one terminal, `{:result, result}` or `{:error, error}`; keep a catch-all
+clause. Delivery is synchronous: the run waits for your demand. Deltas are
+provisional across all model requests; the final result supplies the validated output. Each enumeration is a new run, so enumerate
 once. Halting closes owned resources; a deliberately suspended continuation must
 be resumed or halted. Custom Model adapters emit a terminal
 `{:response, response, final_model}` or an error.
@@ -535,8 +539,10 @@ and the qualified independent SDK scenarios.
 
 ## Events & PubSub
 
-Every layer emits versioned `ExAgent.Event` envelopes (distinct from
-`:telemetry`). Subscribe to drive a UI:
+Every layer emits versioned `ExAgent.Event` envelopes (version 2, with run
+lineage; distinct from `:telemetry`, which never carries content). Subscribe to
+drive a UI, replay missed events with `ExAgent.Server.events_since/2` and use
+`ExAgent.Event.strip_content/1` before exporting events outside your app:
 
 ```elixir
 :ok = ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, ExAgent.Event.agent_topic("dm"))
@@ -560,9 +566,10 @@ tracing = ExAgent.Observability.OpenTelemetry.new()
 agent = ExAgent.new(model: model, observability: tracing)
 ```
 
-Spans cover runs, model requests, tools, delegation, compaction and checkpoints.
-Content is off by default; enabling it requires explicit redaction before
-attributes reach the exporter. Request usage and inclusive run totals are kept
+Spans cover runs, model requests, tools, delegation, compaction and checkpoints,
+with the GenAI semantic-convention names (`invoke_agent`, `chat`, `execute_tool`)
+pinned to a recorded revision. Content is off by default; enabling it requires
+explicit redaction before `gen_ai.*` message attributes reach the exporter. Request usage and inclusive run totals are kept
 separate to avoid double counting. The optional bounded processor provides an
 asynchronous export route with observable saturation and failures.
 

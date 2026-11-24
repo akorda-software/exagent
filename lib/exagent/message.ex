@@ -156,6 +156,29 @@ defmodule ExAgent.Message do
     @doc false
     def canonical_details(usage), do: additive_details(usage.details)
 
+    @doc false
+    # Token measurements of one request: only the dimensions whose availability
+    # is "available". A dimension that was not reported is absent, never zero.
+    def available_measurements(%__MODULE__{} = usage) do
+      usage = qualify(usage)
+      availability = usage.accounting["availability"] || %{}
+      details = additive_details(usage.details)
+
+      [
+        {:input_tokens, "input", usage.input_tokens},
+        {:output_tokens, "output", usage.output_tokens},
+        {:cache_read_tokens, "cache_read", details["cached_tokens"]},
+        {:cache_write_tokens, "cache_write", details["cache_creation_input_tokens"]},
+        {:reasoning_tokens, "reasoning", details["reasoning_tokens"]}
+      ]
+      |> Enum.filter(fn {_, dimension, value} ->
+        availability[dimension] == "available" and is_integer(value) and value >= 0
+      end)
+      |> Map.new(fn {key, _, value} -> {key, value} end)
+    end
+
+    def available_measurements(_), do: %{}
+
     defp detail_value(details, key),
       do:
         Map.get(

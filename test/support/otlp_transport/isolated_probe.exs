@@ -576,9 +576,16 @@ defmodule OTLPTransportProbe.IsolatedProbe do
       assert span.trace_id == run.trace_id
       assert attributes(span)["exagent.status"] == "succeeded"
       if span != run, do: assert(span.parent_span_id == run.span_id)
-      refute Enum.any?(Map.keys(attributes(span)), &String.starts_with?(&1, "exagent.content."))
+      refute Enum.any?(Map.keys(attributes(span)), &content_key?/1)
     end
   end
+
+  # Opt-in content attributes of the pinned GenAI profile, and the retired namespace.
+  defp content_key?(key),
+    do:
+      String.starts_with?(key, "exagent.content.") or
+        key in ~w(gen_ai.system_instructions gen_ai.input.messages gen_ai.output.messages
+                  gen_ai.tool.call.arguments gen_ai.tool.call.result)
 
   defp typed(%{attributes: attrs}),
     do: Map.new(attrs, fn %{key: key, value: %{value: value}} -> {key, value} end)

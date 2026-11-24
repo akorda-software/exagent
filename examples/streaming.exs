@@ -3,6 +3,8 @@
 #   mix run examples/streaming.exs
 #
 # Prints text deltas as they arrive (typewriter effect) then the final result.
+# The stream also carries lifecycle elements ({:run_step_started, _},
+# {:model_response, _}, ...); the catch-all clause ignores them.
 
 key = System.get_env("OPENAI_API_KEY")
 
@@ -36,7 +38,7 @@ IO.puts("=== STREAMING ===")
 
 ExAgent.run_stream(agent, "count!")
 |> Stream.each(fn
-  {:delta, text} ->
+  {:text_delta, %{text: text}} ->
     IO.write(text)
 
   {:result, %{usage: usage}} ->
@@ -44,5 +46,8 @@ ExAgent.run_stream(agent, "count!")
 
   {:error, reason} ->
     IO.puts("\nERROR: #{Exception.message(reason)}")
+
+  _element ->
+    :ok
 end)
 |> Stream.run()

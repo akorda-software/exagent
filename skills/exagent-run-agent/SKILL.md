@@ -115,15 +115,18 @@ args match the schema; exAgent validates with the changeset and retries on failu
 ### 4. Streaming text deltas
 
 `run_stream/3` returns a lazy stream. Best for chat/typewriter UIs. It yields
-`{:delta, binary}` per chunk then `{:result, map}` or an error. It uses the full
+typed `{type, data}` elements (`{:text_delta, %{text: t}}` per chunk, plus step,
+model-response and tool-call elements) and exactly one terminal, `{:result, map}`
+or `{:error, %ExAgent.RunError{}}`. Keep a catch-all clause. It uses the full
 agentic loop; provisional deltas never authorize effects before a valid terminal.
 
 ```elixir
 ExAgent.run_stream(agent, "count to five")
 |> Stream.each(fn
-  {:delta, t} -> IO.write(t)
+  {:text_delta, %{text: t}} -> IO.write(t)
   {:result, %{usage: u}} -> IO.puts("\n#{u.output_tokens} out tokens")
   {:error, _error} -> IO.puts("\nRun failed.")
+  _element -> :ok
 end)
 |> Stream.run()
 ```

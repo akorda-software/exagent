@@ -16,6 +16,9 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
   @provider :native_otlp_scenario_provider
   @processor :native_otlp_scenario_processor
   @logger_keys [:otel_trace_id, :otel_span_id, :otel_trace_flags]
+  @gen_ai_revision "371eb36a5258cfef7d80328755d5ef65251c2145"
+  @content_attributes ~w(gen_ai.system_instructions gen_ai.input.messages gen_ai.output.messages
+                         gen_ai.tool.call.arguments gen_ai.tool.call.result)
   @sentinels Map.new(
                [
                  :prompt,
@@ -32,6 +35,21 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
              )
 
   def sentinel(key), do: Map.fetch!(@sentinels, key)
+
+  # Counts the Server's published text deltas without a subscriber registry.
+  defmodule DeltaCounter do
+    @behaviour ExAgent.PubSub
+    def subscribe(_, _), do: :ok
+    def unsubscribe(_, _), do: :ok
+
+    def broadcast(counter, _topic, %ExAgent.Event{type: :text_delta, payload: %{text: text}})
+        when is_binary(text) do
+      :atomics.add(counter, 1, 1)
+      :ok
+    end
+
+    def broadcast(_, _, _), do: :ok
+  end
 
   defmodule Observe do
     use ExAgent.Capability
@@ -546,13 +564,20 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
           assert Logger.metadata()[:otel_trace_id] == :otel_span.hex_trace_id(current)
           assert :otel_ctx.get_value(:baggage) == :undefined
           number = :atomics.add_get(count, 1, 1)
-          allowed = "#{tenant}-#{number}-#{field}"
-          true = :ets.insert(observations, {number, field, value, allowed, trace_id(current)})
+          allowed = redacted(field, "#{tenant}-#{number}")
+          exported = Jason.encode!(allowed)
+          true = :ets.insert(observations, {number, field, value, exported, trace_id(current)})
 
           case mode do
-            :raise -> raise sentinel(:error)
-            :oversize_return -> {:ok, sentinel(:output) <> String.duplicate("x", 80)}
-            _ -> {:ok, allowed}
+            :raise ->
+              raise sentinel(:error)
+
+            # Schema-valid but over max_content_bytes as JSON.
+            :oversize_return ->
+              {:ok, redacted(field, sentinel(:output) <> String.duplicate("x", 200))}
+
+            _ ->
+              {:ok, allowed}
           end
         end
 
@@ -564,7 +589,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
                 tracer: fixture.tracer,
                 content: true,
                 redact: redactor,
-                max_content_bytes: 64,
+                max_content_bytes: 128,
                 max_content_input_bytes: if(mode == :oversize_input, do: 8, else: 4096)
               )
 
@@ -580,7 +605,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
                 send(owner, {:rich_model_observed, tenant})
               end,
               on_event: fn
-                %ExAgent.RunEvent{type: :tool_call_started, data: %{args: args}} ->
+                %ExAgent.RunEvent{type: :tool_call_started, data: %{call: %{args: args}}} ->
                   assert args == %{"value" => sentinel(:argument)}
                   send(owner, {:rich_args_observed, tenant})
 
@@ -602,8 +627,12 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
         content =
           for span <- spans,
               {key, value} <- span.attrs,
-              String.starts_with?(key, "exagent.content."),
+              key in @content_attributes,
               do: value
+
+        refute Enum.any?(spans, fn span ->
+                 Enum.any?(Map.keys(span.attrs), &String.starts_with?(&1, "exagent.content."))
+               end)
 
         seen = :ets.tab2list(observations)
         drops = assert_private_diagnostics()
@@ -619,18 +648,27 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
             assert length(seen) == 8
             assert length(content) == 8
             assert MapSet.new(content) == MapSet.new(Enum.map(seen, &elem(&1, 3)))
-            assert Enum.any?(seen, &(elem(&1, 2) == sentinel(:prompt)))
+
+            assert Enum.frequencies(Enum.map(seen, &elem(&1, 1))) == %{
+                     input_messages: 3,
+                     output_messages: 3,
+                     tool_arguments: 1,
+                     tool_result: 1
+                   }
+
+            assert Enum.any?(seen, &mentions?(elem(&1, 2), sentinel(:prompt)))
             assert Enum.any?(seen, &(elem(&1, 2) == %{"value" => sentinel(:argument)}))
             assert Enum.any?(seen, &(elem(&1, 2) == sentinel(:result)))
-            assert Enum.any?(seen, &(elem(&1, 2) == sentinel(:output)))
+            assert Enum.any?(seen, &mentions?(elem(&1, 2), sentinel(:output)))
             assert Enum.all?(seen, &(elem(&1, 4) == trace_id(parent)))
-            assert Enum.all?(content, &String.starts_with?(&1, tenant <> "-"))
+            assert Enum.all?(content, &String.contains?(&1, tenant <> "-"))
             assert drops == 0
 
           :oversize_input ->
-            assert [{1, :output, "", allowed, _}] = seen
-            assert content == [allowed]
-            assert drops == 7
+            # Every field exceeds 8 input bytes: none reaches the redactor.
+            assert seen == []
+            assert content == []
+            assert drops == 8
 
           failure when failure in [:raise, :oversize_return] ->
             assert length(seen) == 8
@@ -656,6 +694,22 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
       assert_private_diagnostics()
     end)
   end
+
+  # A redacted value in the field's semconv schema.
+  defp redacted(:input_messages, text),
+    do: [%{"role" => "user", "parts" => [%{"type" => "text", "content" => text}]}]
+
+  defp redacted(:output_messages, text),
+    do: [%{"role" => "assistant", "parts" => [%{"type" => "text", "content" => text}]}]
+
+  defp redacted(:system_instructions, text), do: [%{"type" => "text", "content" => text}]
+  defp redacted(_tool_field, text), do: text
+
+  defp mentions?(value, text) when is_map(value),
+    do: Enum.any?(Map.values(value), &mentions?(&1, text))
+
+  defp mentions?(value, text) when is_list(value), do: Enum.any?(value, &mentions?(&1, text))
+  defp mentions?(value, text), do: value == text
 
   defp privacy_agent(tracing) do
     ExAgent.new(
@@ -948,10 +1002,16 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
       )
 
     {:ok, store} = Agent.start_link(fn -> {0, owner} end)
-    {:ok, server} = Server.start_link(agent: agent, store: {FailingOnceStore, store})
-    context = OpenTelemetry.capture_context()
     deltas = :atomics.new(1, [])
-    deps = Map.put(deps, :on_text_delta, fn _ -> :atomics.add(deltas, 1, 1) end)
+
+    {:ok, server} =
+      Server.start_link(
+        agent: agent,
+        store: {FailingOnceStore, store},
+        pubsub: {DeltaCounter, deltas}
+      )
+
+    context = OpenTelemetry.capture_context()
 
     task =
       Task.async(fn ->
@@ -1052,7 +1112,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
         Map.new(details, fn
           {:cache_read, n} -> {"gen_ai.usage.cache_read.input_tokens", n}
           {:cache_write, n} -> {"gen_ai.usage.cache_write.input_tokens", n}
-          {:reasoning, n} -> {"exagent.usage.reasoning_tokens", n}
+          {:reasoning, n} -> {"gen_ai.usage.reasoning.output_tokens", n}
         end)
         |> Map.merge(%{
           "gen_ai.usage.input_tokens" => input,
@@ -1061,7 +1121,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
 
       actual_usage =
         Map.filter(model.attrs, fn {name, _} ->
-          String.starts_with?(name, "gen_ai.usage.") or name == "exagent.usage.reasoning_tokens"
+          String.starts_with?(name, "gen_ai.usage.")
         end)
 
       assert actual_usage == expected_usage, "generation accounting #{inspect(key)}"
@@ -1240,8 +1300,10 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
       assert byte_size(span.trace_id) == 16 and span.trace_id != <<0::128>>
       assert span.start_time <= span.end_time
 
-      if span.attrs["exagent.operation"],
-        do: assert(span.attrs["exagent.profile"] == "exagent.gen_ai.v1")
+      if span.attrs["exagent.operation"] do
+        assert span.attrs["exagent.profile"] == "exagent.gen_ai.v2"
+        assert span.attrs["exagent.gen_ai.revision"] == @gen_ai_revision
+      end
     end
 
     Receiver.reply(handler, 200)

@@ -112,26 +112,31 @@ defmodule ExAgent.Run.Lifecycle do
 
   defp run_observed(state, opts, operation) do
     agent = state.agent
-    prompt = state.prompt
     state = %{state | trace_context: Observability.context(operation)}
-    Observability.attributes(operation, %{"gen_ai.agent.name" => Observability.label(agent.name)})
-    Observability.content(operation, :input, prompt)
-    run_metadata = %{agent: agent.name, telemetry_span_context: Run.new_id("span")}
-    start = System.monotonic_time()
+    Observability.attributes(operation, Observability.agent_attributes(agent.name))
+    Observability.content(operation, :input_messages, Observability.prompt_messages(state.prompt))
 
-    ExAgent.Telemetry.execute(
-      [:run, :start],
-      %{system_time: System.system_time()},
-      Map.put(run_metadata, :prompt, prompt)
-    )
+    run_metadata = %{
+      agent: agent.name,
+      run_id: state.run_id,
+      root_run_id: state.root_run_id,
+      parent_run_id: state.parent_run_id,
+      attempt_id: state.attempt_id,
+      telemetry_span_context: Run.new_id("span")
+    }
+
+    start = System.monotonic_time()
+    ExAgent.Telemetry.execute([:run, :start], %{system_time: System.system_time()}, run_metadata)
 
     result = Run.protect(state, fn -> execute_scoped(state, opts) end)
     duration = System.monotonic_time() - start
 
     case result do
       {:ok, %{status: :paused} = res} ->
+        finish_step(state, res, :paused)
+
         Run.emit(
-          %{state | run_step: res.run_step},
+          %{state | run_step: res.run_step, attempt_id: res[:attempt_id]},
           :run_paused,
           Map.merge(
             %{continuation: res.continuation},
@@ -142,8 +147,10 @@ defmodule ExAgent.Run.Lifecycle do
         emit_run_stop(run_metadata, res, duration)
 
       {:ok, %{usage: usage, run_step: steps} = res} ->
+        finish_step(state, res, :succeeded)
+
         Run.emit(
-          %{state | run_step: steps},
+          %{state | run_step: steps, attempt_id: res[:attempt_id]},
           :run_finished,
           Map.merge(
             %{
@@ -158,12 +165,21 @@ defmodule ExAgent.Run.Lifecycle do
         emit_run_stop(run_metadata, res, duration)
 
       {:error, %ExAgent.RunError{} = error} ->
-        Run.emit(%{state | run_step: error.partial.run_step}, :run_failed, %{reason: error.reason})
+        finish_step(state, error.partial, :failed)
+
+        Run.emit(
+          %{state | run_step: error.partial.run_step, attempt_id: error.partial[:attempt_id]},
+          :run_failed,
+          %{reason: error.reason}
+        )
 
         ExAgent.Telemetry.execute(
           [:run, :exception],
           %{duration: duration},
-          Map.put(run_metadata, :reason, ExAgent.ErrorProjection.reason(error.reason))
+          Map.merge(run_metadata, %{
+            attempt_id: error.partial[:attempt_id],
+            reason: ExAgent.ErrorProjection.reason(error.reason)
+          })
         )
     end
 
@@ -171,11 +187,16 @@ defmodule ExAgent.Run.Lifecycle do
     result
   end
 
+  # The run's outcome closes the step still open, after its last element.
+  defp finish_step(state, result, outcome),
+    do: Run.finish_step(%{state | attempt_id: result[:attempt_id]}, outcome)
+
   defp emit_run_stop(run_metadata, result, duration) do
     ExAgent.Telemetry.execute(
       [:run, :stop],
       %{duration: duration},
       Map.merge(run_metadata, %{
+        attempt_id: result[:attempt_id],
         status: result.status,
         usage: result.usage,
         steps: result.run_step

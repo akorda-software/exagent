@@ -1,9 +1,14 @@
 defmodule ExAgent.RunStream do
   @moduledoc false
 
-  # Only the next demand releases the worker past its last public event. This
-  # bounds the bridge, not an adapter's independent HTTP push buffers. Progress
-  # also waits for a correlated guardian ACK so accumulated snapshots cannot queue.
+  # Lazy bridge behind ExAgent.run_stream/3. The guardian is a broker with one
+  # delivery per demand: any process of the run (the worker, tool tasks) hands
+  # it a public element and blocks until the consumer's next demand after that
+  # element was delivered. The worker itself starts gated, so an element the
+  # consumer has not asked for is never produced, and at most one element waits
+  # in the owner's mailbox. This bounds the bridge, not an adapter's independent
+  # HTTP push buffers. Progress also waits for a correlated guardian ACK so
+  # accumulated snapshots cannot queue.
   def new(agent, prompt, opts),
     do: stream(fn run_opts -> ExAgent.run_internal(agent, prompt, run_opts) end, opts)
 
@@ -28,15 +33,29 @@ defmodule ExAgent.RunStream do
         Process.flag(:trap_exit, true)
         owner_monitor = Process.monitor(owner)
         guardian = self()
+        start = make_ref()
 
         {worker, worker_monitor} =
-          :erlang.spawn_opt(fn -> run(owner, guardian, ref, execute, opts) end, [
+          :erlang.spawn_opt(fn -> run(guardian, ref, start, execute, opts) end, [
             :link,
             :monitor
           ])
 
         send(owner, {ref, :ready, worker})
-        guard(owner, owner_monitor, worker, worker_monitor, ref, nil)
+
+        guard(%{
+          owner: owner,
+          owner_monitor: owner_monitor,
+          worker: worker,
+          worker_monitor: worker_monitor,
+          ref: ref,
+          partial: nil,
+          queue: :queue.new(),
+          # the emitter of the last delivered element, released by the next demand
+          delivered: {worker, start},
+          demand: false,
+          terminal: nil
+        })
       end)
 
     receive do
@@ -55,28 +74,31 @@ defmodule ExAgent.RunStream do
     end
   end
 
-  defp run(owner, guardian, ref, execute, opts) do
-    await_demand(ref)
+  defp run(guardian, ref, start, execute, opts) do
+    await_release(guardian, ref, start)
     event_sink = Keyword.get(opts, :on_event)
     progress_sink = Keyword.get(opts, :on_progress)
 
+    # Called from the run process and from its tool tasks.
     on_event = fn event ->
       safe_call(event_sink, event)
 
-      if event.type == :text_delta do
-        send(owner, {ref, :event, {:delta, event.data.text}})
-        await_demand(ref)
+      case ExAgent.RunEvent.element(event) do
+        nil -> :ok
+        element -> deliver(guardian, ref, element)
       end
     end
 
     on_progress = fn partial ->
-      unless Process.get(ref) == :cancelled do
+      unless cancelled?(ref) do
         progress_ref = make_ref()
-        send(guardian, {ref, :progress, progress_ref, partial})
+        monitor = Process.monitor(guardian)
+        send(guardian, {ref, :progress, self(), progress_ref, partial})
 
         receive do
-          {^ref, :progress_ack, ^progress_ref} -> :ok
-          {^ref, :cancel} -> cancel_run(ref)
+          {^ref, :progress_ack, ^progress_ref} -> Process.demonitor(monitor, [:flush])
+          {^ref, :cancel} -> cancel_run(ref, monitor)
+          {:DOWN, ^monitor, :process, _, _} -> cancel_run(ref, nil)
         end
 
         safe_call(progress_sink, partial)
@@ -102,15 +124,40 @@ defmodule ExAgent.RunStream do
     :throw, :exagent_stream_cancelled -> :ok
   end
 
-  defp await_demand(ref) do
+  defp deliver(guardian, ref, element) do
+    unless cancelled?(ref) do
+      tag = make_ref()
+      monitor = Process.monitor(guardian)
+      send(guardian, {ref, :emit, self(), tag, element})
+
+      receive do
+        {^tag, :resume} -> Process.demonitor(monitor, [:flush])
+        {^tag, :cancel} -> cancel_run(ref, monitor)
+        {^ref, :cancel} -> cancel_run(ref, monitor)
+        {:DOWN, ^monitor, :process, _, _} -> cancel_run(ref, nil)
+      end
+    end
+
+    :ok
+  end
+
+  defp await_release(guardian, ref, tag) do
+    monitor = Process.monitor(guardian)
+
     receive do
-      {^ref, :demand} -> :ok
-      {^ref, :cancel} -> cancel_run(ref)
+      {^tag, :resume} -> Process.demonitor(monitor, [:flush])
+      {^tag, :cancel} -> cancel_run(ref, monitor)
+      {^ref, :cancel} -> cancel_run(ref, monitor)
+      {:DOWN, ^monitor, :process, _, _} -> cancel_run(ref, nil)
     end
   end
 
-  defp cancel_run(ref) do
-    Process.put(ref, :cancelled)
+  defp cancelled?(ref), do: Process.get({__MODULE__, ref}) == :cancelled
+
+  # Every later emission or progress of this process is a no-op.
+  defp cancel_run(ref, monitor) do
+    if monitor, do: Process.demonitor(monitor, [:flush])
+    Process.put({__MODULE__, ref}, :cancelled)
     throw(:exagent_stream_cancelled)
   end
 
@@ -118,14 +165,14 @@ defmodule ExAgent.RunStream do
   defp next(%{done: true} = state), do: {:halt, state}
 
   defp next(state) do
-    %{ref: ref, worker: worker, monitor: monitor, guardian: guardian} = state
-    send(worker, {ref, :demand})
+    %{ref: ref, monitor: monitor, guardian: guardian} = state
+    send(guardian, {ref, :demand})
 
     receive do
-      {^ref, :event, {:delta, _} = event} ->
-        {[event], state}
+      {^ref, :element, element} ->
+        {[element], state}
 
-      {^ref, :event, terminal} ->
+      {^ref, :terminal, terminal} ->
         close(state)
         {[terminal], %{state | done: true}}
 
@@ -160,33 +207,42 @@ defmodule ExAgent.RunStream do
   defp wrong_owner!,
     do: raise(ArgumentError, "a suspended run stream can only be resumed or halted by its owner")
 
-  defp guard(owner, owner_monitor, worker, worker_monitor, ref, partial) do
+  defp guard(%{ref: ref, owner: owner, worker: worker} = g) do
+    owner_monitor = g.owner_monitor
+    worker_monitor = g.worker_monitor
+
     receive do
-      {^ref, :progress, progress_ref, result} ->
-        send(worker, {ref, :progress_ack, progress_ref})
-        guard(owner, owner_monitor, worker, worker_monitor, ref, result)
+      {^ref, :emit, pid, tag, element} ->
+        resume_guard(dispatch(%{g | queue: :queue.in({pid, tag, element}, g.queue)}))
+
+      {^ref, :demand} ->
+        release(g.delivered)
+        resume_guard(dispatch(%{g | delivered: nil, demand: true}))
+
+      {^ref, :progress, pid, progress_ref, result} ->
+        send(pid, {ref, :progress_ack, progress_ref})
+        guard(%{g | partial: result})
 
       {:EXIT, ^worker, _} ->
-        guard(owner, owner_monitor, worker, worker_monitor, ref, partial)
+        guard(g)
 
       {^ref, :terminal, terminal} ->
-        send(owner, {ref, :event, terminal})
-        finished(owner_monitor, worker, worker_monitor, ref)
+        resume_guard(dispatch(%{g | terminal: terminal}))
 
       {^ref, :close} ->
-        cancel(worker, worker_monitor, ref)
+        cancel(g)
 
       {:DOWN, ^owner_monitor, :process, ^owner, _} ->
-        cancel(worker, worker_monitor, ref)
+        cancel(g)
 
       {:DOWN, ^worker_monitor, :process, ^worker, reason} ->
-        if partial do
+        if g.partial do
           partial = %{
-            partial
+            g.partial
             | output: nil,
               status: :failed,
               usage_status: :partial,
-              usage: ExAgent.Message.Usage.partial(partial.usage),
+              usage: ExAgent.Message.Usage.partial(g.partial.usage),
               cost_cents: nil,
               cost_status: :unknown
           }
@@ -196,29 +252,88 @@ defmodule ExAgent.RunStream do
             partial: partial
           }
 
-          send(owner, {ref, :event, {:error, error}})
           # This monitor notification was consumed here; cancellation must not
           # wait for the same DOWN a second time.
-          finished(owner_monitor, nil, nil, ref)
+          resume_guard(
+            dispatch(%{g | worker: nil, worker_monitor: nil, terminal: {:error, error}})
+          )
         else
           exit(ExAgent.Retention.reason({:stream_worker_failed, reason}))
         end
     end
   end
 
-  defp finished(owner_monitor, worker, worker_monitor, ref) do
-    receive do
-      {^ref, :close} -> cancel(worker, worker_monitor, ref)
-      {:DOWN, ^owner_monitor, :process, _, _} -> cancel(worker, worker_monitor, ref)
-      {:DOWN, ^worker_monitor, :process, ^worker, _} -> finished(owner_monitor, nil, nil, ref)
-      {^ref, :progress, _, _} -> finished(owner_monitor, worker, worker_monitor, ref)
-      {:EXIT, ^worker, _} -> finished(owner_monitor, worker, worker_monitor, ref)
+  defp resume_guard(%{terminal: :delivered} = g), do: finished(g)
+  defp resume_guard(g), do: guard(g)
+
+  # Deliver the queue head on pending demand. The terminal goes last, once the
+  # elements already handed over have been delivered.
+  defp dispatch(%{demand: false} = g), do: g
+
+  defp dispatch(%{demand: true} = g) do
+    case :queue.out(g.queue) do
+      {{:value, {pid, tag, element}}, queue} ->
+        send(g.owner, {g.ref, :element, element})
+        %{g | queue: queue, delivered: {pid, tag}, demand: false}
+
+      {:empty, _} when g.terminal != nil ->
+        send(g.owner, {g.ref, :terminal, g.terminal})
+        %{g | demand: false, terminal: :delivered}
+
+      {:empty, _} ->
+        g
     end
   end
 
-  defp cancel(nil, _, _), do: :ok
+  defp release(nil), do: :ok
+  defp release({pid, tag}), do: send(pid, {tag, :resume})
 
-  defp cancel(worker, monitor, ref) do
+  # After the terminal only teardown remains. A process that still hands over
+  # an element is released as cancelled.
+  defp finished(%{ref: ref, worker: worker} = g) do
+    owner_monitor = g.owner_monitor
+    worker_monitor = g.worker_monitor
+
+    receive do
+      {^ref, :close} ->
+        cancel(g)
+
+      {:DOWN, ^owner_monitor, :process, _, _} ->
+        cancel(g)
+
+      {:DOWN, ^worker_monitor, :process, ^worker, _} ->
+        finished(%{g | worker: nil, worker_monitor: nil})
+
+      {^ref, :emit, pid, tag, _} ->
+        send(pid, {tag, :cancel})
+        finished(g)
+
+      {^ref, :progress, pid, progress_ref, _} ->
+        send(pid, {ref, :progress_ack, progress_ref})
+        finished(g)
+
+      {^ref, :demand} ->
+        finished(g)
+
+      {:EXIT, ^worker, _} ->
+        finished(g)
+    end
+  end
+
+  defp cancel(g) do
+    for {pid, tag, _} <- :queue.to_list(g.queue), do: send(pid, {tag, :cancel})
+
+    case g.delivered do
+      {pid, tag} -> send(pid, {tag, :cancel})
+      nil -> :ok
+    end
+
+    stop_worker(g.worker, g.worker_monitor, g.ref)
+  end
+
+  defp stop_worker(nil, _, _), do: :ok
+
+  defp stop_worker(worker, monitor, ref) do
     send(worker, {ref, :cancel})
 
     receive do
@@ -235,7 +350,8 @@ defmodule ExAgent.RunStream do
 
   defp flush(ref) do
     receive do
-      {^ref, :event, _} -> flush(ref)
+      {^ref, :element, _} -> flush(ref)
+      {^ref, :terminal, _} -> flush(ref)
       {^ref, :ready, _} -> flush(ref)
     after
       0 -> :ok

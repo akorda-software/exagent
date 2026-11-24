@@ -86,8 +86,10 @@ defmodule ExAgent.Run.ModelRequest do
       Observability.ids(state)
       |> Map.merge(Observability.model_attributes(state.observability, state.model))
       |> Map.put("exagent.run_step", state.run_step)
+      |> Map.put("gen_ai.request.stream", if(state.stream_text, do: true))
 
     operation = Observability.start(state.observability, :model, attrs, state.trace_context)
+    telemetry = request_telemetry_start(state)
 
     Observability.within(operation, fn ->
       try do
@@ -129,7 +131,7 @@ defmodule ExAgent.Run.ModelRequest do
         accounting =
           case response do
             {:ok, %Response{} = result, _} ->
-              Observability.content(operation, :output, Response.text(result))
+              Observability.response(operation, result)
 
               ExecutionScope.record_usage(
                 state.execution_scope,
@@ -139,7 +141,7 @@ defmodule ExAgent.Run.ModelRequest do
               )
 
             {:stream_response, %Response{} = result, _, _, complete?} ->
-              Observability.content(operation, :output, Response.text(result))
+              Observability.response(operation, result)
 
               ExecutionScope.record_usage(
                 state.execution_scope,
@@ -152,22 +154,127 @@ defmodule ExAgent.Run.ModelRequest do
               :ok
           end
 
+        snapshot = ExecutionScope.request_snapshot(state.execution_scope, state.model_request_id)
+
         if operation do
-          Observability.model_result(
-            operation,
-            ExecutionScope.request_snapshot(state.execution_scope, state.model_request_id),
-            state.model
-          )
+          Observability.model_result(operation, snapshot, state.model)
         end
 
         Observability.finish(operation, response)
+        request_telemetry_end(telemetry, response, snapshot)
         {response, accounting}
       catch
         kind, reason ->
           Observability.finish(operation, {:error, reason})
+          request_telemetry_end(telemetry, {:raised, kind, reason}, nil)
           :erlang.raise(kind, reason, __STACKTRACE__)
       end
     end)
+  end
+
+  # [:exagent, :model, :request, *]: one start and one stop or exception per
+  # admitted request, output retries included. Metadata never carries content;
+  # token measurements appear only for dimensions the request reported.
+  defp request_telemetry_start(state) do
+    metadata = %{
+      agent: state.agent.name,
+      run_id: state.run_id,
+      root_run_id: state.root_run_id,
+      model_request_id: state.model_request_id,
+      step: state.run_step,
+      model: model_identity(&Model.model_name/1, state.model),
+      provider: model_identity(&Model.system/1, state.model),
+      stream: state.stream_text,
+      telemetry_span_context: Run.new_id("span")
+    }
+
+    ExAgent.Telemetry.execute(
+      [:model, :request, :start],
+      %{system_time: System.system_time()},
+      metadata
+    )
+
+    {metadata, System.monotonic_time()}
+  end
+
+  defp request_telemetry_end({metadata, start}, response, snapshot) do
+    duration = System.monotonic_time() - start
+    accounting = request_accounting(snapshot)
+
+    case response do
+      {:ok, %Response{finish_reason: finish}, _} ->
+        request_stop(metadata, accounting, finish, duration, snapshot)
+
+      {:stream_response, %Response{finish_reason: finish}, _, _, _} ->
+        request_stop(metadata, accounting, finish, duration, snapshot)
+
+      {:error, %ExAgent.RunError{reason: reason}} ->
+        request_exception(metadata, accounting, reason, duration)
+
+      {:raised, _kind, reason} ->
+        request_exception(metadata, accounting, reason, duration)
+
+      _ ->
+        request_exception(metadata, accounting, :invalid_model_result, duration)
+    end
+  end
+
+  defp request_stop(metadata, accounting, finish, duration, snapshot) do
+    tokens =
+      case snapshot do
+        {:ok, %{usage: usage}} -> Usage.available_measurements(usage)
+        _ -> %{}
+      end
+
+    ExAgent.Telemetry.execute(
+      [:model, :request, :stop],
+      Map.put(tokens, :duration, duration),
+      metadata |> Map.merge(accounting) |> Map.put(:finish_reason, finish)
+    )
+  end
+
+  defp request_exception(metadata, accounting, reason, duration) do
+    reason = if reason == :exagent_stream_cancelled, do: :cancelled, else: reason
+
+    ExAgent.Telemetry.execute(
+      [:model, :request, :exception],
+      %{duration: duration},
+      metadata
+      |> Map.merge(accounting)
+      |> Map.put(:reason, ExAgent.ErrorProjection.diagnostic(reason))
+    )
+  end
+
+  defp request_accounting({:ok, snapshot}) do
+    quality =
+      case snapshot.usage do
+        %Usage{} = usage -> Usage.qualify(usage).accounting["quality"]
+        _ -> nil
+      end
+
+    accounting = %{
+      usage_status: snapshot.usage_status,
+      usage_quality: quality,
+      cost_status: snapshot.cost_status
+    }
+
+    if is_number(snapshot.cost_cents),
+      do: Map.put(accounting, :cost_cents, snapshot.cost_cents),
+      else: accounting
+  end
+
+  defp request_accounting(_),
+    do: %{usage_status: :unknown, usage_quality: nil, cost_status: :unknown}
+
+  defp model_identity(fun, model) do
+    case fun.(model) do
+      value when is_binary(value) or is_atom(value) -> value
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  catch
+    _, _ -> nil
   end
 
   defp request_sync(state, messages) do
@@ -296,6 +403,7 @@ defmodule ExAgent.Run.ModelRequest do
                              transformed
                            ) do
                         :ok ->
+                          Run.emit(transformed, :model_response, %{response: effective})
                           Loop.handle_response(effective, transformed)
 
                         {:error, :invalid_checkpoint_response = reason} ->

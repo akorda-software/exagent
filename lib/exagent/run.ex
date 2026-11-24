@@ -76,7 +76,9 @@ defmodule ExAgent.Run do
             # when true, the loop consumes the model's stream and emits
             # :text_delta RunEvents so a UI can render tokens live. Tool
             # calls emitted mid-stream still feed the agentic loop normally.
-            stream_text: false
+            stream_text: false,
+            # opt-in :tool_call_delta previews while streaming
+            tool_call_deltas: false
 
   def init_state(agent, prompt, opts) do
     history = Keyword.get(opts, :message_history, [])
@@ -130,7 +132,8 @@ defmodule ExAgent.Run do
       cost_estimator: Keyword.get(opts, :estimate_cost),
       permissions: Keyword.get(opts, :permissions),
       approve: Keyword.get(opts, :approve),
-      stream_text: Keyword.get(opts, :stream_text, false)
+      stream_text: Keyword.get(opts, :stream_text, false),
+      tool_call_deltas: Keyword.get(opts, :tool_call_deltas, false)
     }
   end
 
@@ -148,14 +151,24 @@ defmodule ExAgent.Run do
     end
   end
 
-  # Emit a loop event to the optional :on_event sink. No-op when unset, so the
-  # pure one-shot path is unaffected. `state` is read for run_id/step context.
+  # Emit a loop event to the optional :on_event sink, from the run process or
+  # one of its tool tasks. No-op when unset, so the pure one-shot path is
+  # unaffected. `state` supplies the lineage and the step.
   def emit(%Run{on_event: nil}, _type, _data), do: :ok
 
   def emit(%Run{on_event: fun} = state, type, data) when is_function(fun, 1) do
-    data = if state.attempt_id, do: Map.put(data, :attempt_id, state.attempt_id), else: data
-    event = ExAgent.RunEvent.new(type, run_id: state.run_id, step: state.run_step, data: data)
+    event =
+      ExAgent.RunEvent.new(type,
+        run_id: state.run_id,
+        root_run_id: state.root_run_id,
+        parent_run_id: state.parent_run_id,
+        attempt_id: state.attempt_id,
+        step: state.run_step,
+        data: data
+      )
+
     fun.(event)
+    :ok
   rescue
     # A misbehaving event sink must never break a run.
     _ -> :ok
@@ -164,7 +177,28 @@ defmodule ExAgent.Run do
     _, _ -> :ok
   end
 
+  # Every :run_step_started has exactly one :run_step_finished with its outcome.
+  # The open step lives in the run process, keyed by run, so a stale state
+  # threaded through a failure path can neither lose nor repeat it. Only the
+  # loop closes a step to continue (:continued, :retry); the lifecycle closes
+  # the last one with the run's outcome (:succeeded, :paused, :failed).
+  def start_step(%Run{on_event: nil}), do: :ok
+
+  def start_step(%Run{} = state) do
+    Process.put({__MODULE__, :open_step, state.run_id}, state.run_step)
+    emit(state, :run_step_started, %{step: state.run_step})
+  end
+
+  def finish_step(%Run{} = state, outcome)
+      when outcome in [:continued, :retry, :succeeded, :paused, :failed] do
+    case Process.delete({__MODULE__, :open_step, state.run_id}) do
+      nil -> :ok
+      step -> emit(%{state | run_step: step}, :run_step_finished, %{outcome: outcome})
+    end
+  end
+
   def build_context(%Run{
+        agent: agent,
         deps: deps,
         model: model,
         messages: messages,
@@ -183,6 +217,7 @@ defmodule ExAgent.Run do
       }) do
     %RunContext{
       deps: deps,
+      agent_name: agent && agent.name,
       model: model,
       prompt: prompt,
       run_id: run_id,
@@ -347,7 +382,6 @@ defmodule ExAgent.Run do
   defp confirmed_success(output, state) do
     result = Result.result(output, state, :succeeded)
     Result.notify_progress(state, result)
-    emit(state, :run_step_finished, %{step: state.run_step})
     {:ok, result}
   end
 

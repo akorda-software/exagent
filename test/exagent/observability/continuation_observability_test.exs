@@ -383,8 +383,9 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
   end
 
   defp assert_run_terminal(ref, phase) do
-    assert_received {first, ^ref, _, %{telemetry_span_context: context}}
+    assert_received {first, ^ref, _, %{telemetry_span_context: context} = start}
     assert first == [:exagent, :run, :start]
+    refute Map.has_key?(start, :prompt)
     assert is_binary(context) and byte_size(context) > 0
     assert_received {last, ^ref, %{duration: duration}, metadata}
     assert last == [:exagent, :run, phase]
@@ -397,11 +398,16 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
   defp assert_attempt_stop(ref, agent, result) do
     metadata = assert_run_terminal(ref, :stop)
 
+    # Lineage and the attempt identify the closed span; there is no prompt.
     assert Map.delete(metadata, :telemetry_span_context) == %{
              agent: agent.name,
              status: result.status,
              usage: result.usage,
-             steps: result.run_step
+             steps: result.run_step,
+             run_id: result.run_id,
+             root_run_id: result.run_id,
+             parent_run_id: nil,
+             attempt_id: result.attempt_id
            }
 
     metadata.telemetry_span_context

@@ -1,7 +1,8 @@
 defmodule ExAgent.Run.ModelStream do
   @moduledoc false
   # Streaming bridge for `stream_text`: bounded deltas, provisional partial
-  # responses and progress while the model stream is consumed.
+  # responses and progress while the model stream is consumed. Deltas reach
+  # the run's sink only (`ExAgent.run_stream/3`, Server events).
 
   alias ExAgent.Model
   alias ExAgent.Message.{Part, Response, Usage}
@@ -11,9 +12,7 @@ defmodule ExAgent.Run.ModelStream do
   alias ExAgent.Run.{ModelRequest, Result}
 
   def drive_stream(model, messages, settings, params, state) do
-    on_delta = deps_on_text_delta(state.deps)
-    on_tool_delta = deps_on_tool_call_delta(state.deps)
-    params = if on_tool_delta, do: %{params | tool_call_deltas: true}, else: params
+    params = %{params | tool_call_deltas: state.tool_call_deltas}
 
     initial = %{
       text: [],
@@ -37,7 +36,6 @@ defmodule ExAgent.Run.ModelStream do
               acc = %{acc | text: [chunk | acc.text]}
               acc = %{acc | bytes: acc.bytes + byte_size(chunk), chunks: acc.chunks + 1}
               acc = stream_progress(state, acc)
-              if on_delta, do: safe_apply(on_delta, chunk)
 
               try do
                 Run.emit(state, :text_delta, %{text: chunk})
@@ -48,10 +46,19 @@ defmodule ExAgent.Run.ModelStream do
               end
           end
 
-        # Argument previews never enter the partial response; the terminal
-        # response carries the authoritative tool calls.
-        {:tool_call_delta, %{} = delta}, acc ->
-          if on_tool_delta, do: safe_apply(on_tool_delta, delta)
+        # Argument previews (opt-in `tool_call_deltas: true`) never enter the
+        # partial response; the terminal response carries the authoritative
+        # tool calls. A malformed or oversized fragment is not previewed.
+        {:tool_call_delta, %{index: index, fragment: fragment} = delta}, acc
+        when is_integer(index) and is_binary(fragment) and byte_size(fragment) <= 65_536 ->
+          if state.tool_call_deltas do
+            name = if is_binary(delta[:name]), do: delta.name
+            Run.emit(state, :tool_call_delta, %{index: index, name: name, fragment: fragment})
+          end
+
+          {:cont, acc}
+
+        {:tool_call_delta, _}, acc ->
           {:cont, acc}
 
         {:usage, %Usage{} = usage}, acc ->
@@ -147,19 +154,5 @@ defmodule ExAgent.Run.ModelStream do
         usage: Result.merge_usage(state.usage, acc.usage),
         usage_status: :partial
     }
-  end
-
-  defp deps_on_text_delta(%{on_text_delta: fun}) when is_function(fun, 1), do: fun
-  defp deps_on_text_delta(_), do: nil
-
-  defp deps_on_tool_call_delta(%{on_tool_call_delta: fun}) when is_function(fun, 1), do: fun
-  defp deps_on_tool_call_delta(_), do: nil
-
-  defp safe_apply(fun, arg) do
-    fun.(arg)
-  rescue
-    _ -> :ok
-  catch
-    _, _ -> :ok
   end
 end
