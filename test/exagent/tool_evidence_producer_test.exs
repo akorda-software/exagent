@@ -3,6 +3,27 @@ defmodule ExAgent.ToolEvidenceProducerTest do
   alias ExAgent.{ExecutionScope, Message}
   alias ExAgent.Continuation.ToolEvidence
 
+  test "legacy nil-details feedback and bounded Frame10 validation diagnostics" do
+    call = %Message.Part.ToolCall{tool_name: "tool", tool_call_id: "call", args: %{}}
+    legacy = ToolEvidence.error(:invalid)
+    assert {:ok, raw} = ToolEvidence.host_raw10("args_validation_error", call, legacy)
+    {:ok, [request]} = Message.from_json(raw["result"])
+    assert hd(request.parts).content == legacy["message"]
+
+    errors =
+      for i <- 1..60, do: %{path: "/#{i}", keyword: "type", message: String.duplicate("x", 80)}
+
+    bounded = ToolEvidence.rejection_error("args_validation_error", errors)
+    assert bounded == ToolEvidence.rejection_error("args_validation_error", errors)
+    assert byte_size(Jason.encode!(bounded)) <= 4096
+    retained = bounded["details"]["errors"]
+    assert bounded["details"]["truncated"] == 60 - length(retained)
+    assert length(retained) in 1..59
+
+    assert Enum.map(retained, & &1["path"]) ==
+             Enum.map(Enum.take(errors, length(retained)), & &1.path)
+  end
+
   test "Scope input receipts are idempotent for nil/rejected/contributed and conflicting input never replaces an operation" do
     owner = self()
 

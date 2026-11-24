@@ -74,6 +74,160 @@ defmodule ExAgent.FlowRuntimeTest do
     }
   end
 
+  for module <- [Composition, Flow] do
+    @tag workflow: module, tmp_dir: true
+    test "#{inspect(module)} persists bounded ordered validation feedback and verifies it on restore",
+         %{workflow: module} = c do
+      owner = self()
+      fields = Map.new(1..60, fn i -> {"field_#{i}", %{"type" => "integer"}} end)
+      args = Map.new(fields, fn {k, _} -> {k, "invalid"} end)
+
+      tool =
+        Tool.new(
+          name: "checked",
+          parameters_json_schema: %{"type" => "object", "properties" => fields},
+          call: fn _, _ -> send(owner, :invalid_effect) end
+        )
+
+      step =
+        branch(
+          "B",
+          agent(
+            [
+              {:tool_calls, [call("checked", "bad", args)]},
+              fn messages, _ ->
+                send(owner, {:feedback, ExAgent.Message.parts(messages)})
+                "done"
+              end
+            ],
+            [tool]
+          )
+        )
+
+      kind = if module == Flow, do: :parallel, else: :sequence
+      definition = module.new(kind: kind, id: "validation", version: "1", steps: [step])
+      assert {:ok, result} = module.run(definition, "root", continuation: c.config)
+      assert_receive {:feedback, parts}
+      feedback = Enum.find(parts, &match?(%ExAgent.Message.Part.ToolReturn{}, &1)).content
+      details = Jason.decode!(feedback)
+      assert {:error, expected} = Tool.validate_args(tool, args)
+      expected = expected |> Jason.encode!() |> Jason.decode!()
+      assert length(expected) >= 60
+      assert details["truncated"] > 0
+      assert details["truncated"] + length(details["errors"]) == length(expected)
+      assert details["errors"] == Enum.take(expected, length(details["errors"]))
+      assert {:ok, record} = Store.load_record(c.store, :agent, "flow")
+      [batch] = Map.values(record["execution"]["progress"]["runtime"]["tool_batches"])
+      error = batch["calls"]["bad"]["raw"]["control"]["error"]
+      assert error["details"] == details and byte_size(Jason.encode!(error)) <= 4096
+
+      path = Path.join(c.tmp_dir, "evidence.json")
+      File.write!(path, Jason.encode!(record))
+      paths = Path.wildcard(Path.join([Mix.Project.build_path(), "lib", "*", "ebin"]))
+
+      script = """
+      [path] = System.argv()
+      {:ok, record} = ExAgent.Continuation.Record.decode(File.read!(path), {"flow-runtime", :agent, "flow"})
+      [batch] = Map.values(record["execution"]["progress"]["runtime"]["tool_batches"])
+      {:ok, [request]} = ExAgent.Message.from_json(batch["calls"]["bad"]["raw"]["result"])
+      IO.write(hd(request.parts).content)
+      """
+
+      assert {^feedback, 0} =
+               System.cmd(
+                 System.find_executable("elixir"),
+                 ["--erl", "+S 2:2"] ++
+                   Enum.flat_map(paths, &["-pa", &1]) ++ ["-e", script, "--", path]
+               )
+
+      assert {:ok, ^result} =
+               module.resume(definition, result.continuation, continuation: c.config)
+
+      [key] = Map.keys(record["execution"]["progress"]["runtime"]["tool_batches"])
+
+      corrupted =
+        put_in(
+          record,
+          [
+            "execution",
+            "progress",
+            "runtime",
+            "tool_batches",
+            key,
+            "calls",
+            "bad",
+            "raw",
+            "control",
+            "error",
+            "details",
+            "truncated"
+          ],
+          0
+        )
+
+      # Keep both control copies consistent; only the confirmed raw bytes now disagree.
+      path = [
+        "execution",
+        "progress",
+        "runtime",
+        "tool_batches",
+        key,
+        "calls",
+        "bad",
+        "control",
+        "error",
+        "details",
+        "truncated"
+      ]
+
+      corrupted = put_in(corrupted, path, 0)
+      {:ok, physical} = Record.key({c.store.namespace, :agent, "flow"})
+      bytes = Jason.encode!(corrupted)
+      :ets.insert(__MODULE__, {physical, bytes})
+
+      assert {:error, %ExAgent.RunError{partial: %{error_phase: :open}}} =
+               module.resume(definition, result.continuation, continuation: c.config)
+
+      assert [{^physical, ^bytes}] = :ets.lookup(__MODULE__, physical)
+      refute_received {:feedback, _}
+      refute_received :invalid_effect
+    end
+  end
+
+  for module <- [Composition, Flow] do
+    @tag workflow: module
+    test "#{inspect(module)} rejects a claimed reference before another model call",
+         %{workflow: module} = c do
+      owner = self()
+
+      leaf =
+        agent([
+          fn _, _ ->
+            send(owner, {:model_started, self()})
+
+            receive do
+              :release -> "done"
+            end
+          end
+        ])
+
+      kind = if module == Flow, do: :parallel, else: :sequence
+      definition = module.new(kind: kind, id: "claimed", version: "1", steps: [branch("A", leaf)])
+      task = Task.async(fn -> module.run(definition, "root", continuation: c.config) end)
+      assert_receive {:model_started, pid}, 5000
+      {:ok, record} = Store.load_record(c.store, :agent, "flow")
+      ref = %{ExAgent.SequenceApprovalFixture.reference(record) | id: "flow"}
+
+      assert {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :claimed}}} =
+               module.resume(definition, ref, continuation: c.config)
+
+      assert {:ok, ^record} = Store.load_record(c.store, :agent, "flow")
+      send(pid, :release)
+      assert {:ok, _} = Task.await(task)
+      refute_received {:model_started, _}
+    end
+  end
+
   test "router checkpoints trusted selection and terminal projection is data only", c do
     owner = self()
 
@@ -267,7 +421,7 @@ defmodule ExAgent.FlowRuntimeTest do
         assert byte_size(Jason.encode!(result)) == 4096
       else
         assert {:error, %ExAgent.RunError{partial: partial, reason: reason}} = outcome
-        assert partial.error_phase == :merge
+        assert partial.error_phase == :checkpoint
         assert {:retention_limit_exceeded, _} = reason
         assert record["execution"]["state"] == "failed"
         assert partial.output == nil
@@ -400,7 +554,7 @@ defmodule ExAgent.FlowRuntimeTest do
        c do
     owner = self()
 
-    a = %{
+    failing = %{
       agent([{:tool_calls, [call("effect", "a")]}], [effect(owner, "effect")])
       | capabilities: [%FatalWrapper{}]
     }
@@ -413,7 +567,7 @@ defmodule ExAgent.FlowRuntimeTest do
         max_concurrency: 1,
         steps: [
           branch("done", agent(["done"])),
-          branch("A", a),
+          branch("B", failing),
           branch(
             "never",
             agent([
@@ -430,8 +584,13 @@ defmodule ExAgent.FlowRuntimeTest do
              Flow.run(d, "root", continuation: c.config)
 
     assert result.request_count == 2 and result.tool_calls == 1
-    assert Enum.map(result.branches, & &1["status"]) == ~w(succeeded failed not_started)
-    assert result.error_phase == nil
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :failed, :not_started]
+    assert result.error_phase == :execute and result.error_step_id == "B"
+
+    assert {:error, %ExAgent.RunError{reason: {:workflow_failed, error}, partial: ^result}} =
+             Flow.resume(d, result.continuation, continuation: c.config)
+
+    assert Enum.at(result.steps, 1).error == error and is_map(error)
     assert_receive {:effect, "effect", _}
     refute_receive :forbidden
     {:ok, record} = Store.load_record(c.store, :agent, "flow")
@@ -521,7 +680,7 @@ defmodule ExAgent.FlowRuntimeTest do
     frame = record["execution"]["progress"]["runtime"]
     assert map_size(frame["flow"]["failures"]) == 1
     assert frame["flow"]["failures"]["A"]["kind"] == "call"
-    assert Enum.any?(paused.branches, &(&1["id"] == "A" and &1["status"] == "failed"))
+    assert Enum.any?(paused.steps, &(&1.id == "A" and &1.status == :failed))
 
     record =
       Enum.reduce(Map.keys(record["execution"]["progress"]["approvals"]), record, fn id, r ->
@@ -727,7 +886,7 @@ defmodule ExAgent.FlowRuntimeTest do
       )
 
     assert {:ok, result} = Flow.run(d, "root", continuation: c.config)
-    [a, b] = result.branches
+    [a, b] = result.output
     assert a["status"] == "failed" and a["output"] == nil
     assert a["output_omitted"]["boundary"] == "checkpoint"
     assert a["error"]["omitted"] == a["output_omitted"]

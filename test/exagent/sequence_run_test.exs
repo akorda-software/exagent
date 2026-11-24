@@ -127,7 +127,16 @@ defmodule ExAgent.SequenceRunTest do
     assert {:ok, result} = Composition.run(c.definition, "initial", continuation: c.config)
     assert result.status == :succeeded
     assert result.output == "C output"
-    assert result.model == nil and result.messages == [] and result.new_messages == []
+    assert %ExAgent.Coordination.Result{} = result
+
+    assert Enum.sort(Map.keys(Map.from_struct(result))) ==
+             Enum.sort(
+               ~w(status output output_omitted steps run_id root_run_id usage usage_status request_count tool_calls cost_cents cost_status continuation continuation_checkpoint attempt_id error_step_id error_phase)a
+             )
+
+    assert Enum.sort(Map.keys(hd(result.steps))) ==
+             Enum.sort(~w(id index run_id status input output output_omitted error messages)a)
+
     assert result.request_count == 3 and result.tool_calls == 0
     assert Enum.map(result.steps, & &1.input) == ["initial", "A output", "B output"]
     assert Enum.all?(result.steps, &(&1.status == :succeeded and length(&1.messages) == 2))
@@ -928,7 +937,7 @@ defmodule ExAgent.SequenceRunTest do
     assert result.error_step_id == "B"
     assert result.usage_status == :partial and result.cost_status == :unknown
     assert result.request_count == 2 and result.tool_calls == 1
-    assert Enum.map(result.steps, & &1.status) == [:succeeded, :running, :not_started]
+    assert Enum.map(result.steps, & &1.status) == [:succeeded, :cancelled, :not_started]
     {:ok, record} = Store.load_record(c.store, :agent, "run")
     projected = Composition.project(definition, record, c.config)
     assert projected.usage_status == :partial
@@ -1046,8 +1055,10 @@ defmodule ExAgent.SequenceRunTest do
     assert {:error, %RunError{partial: result}} =
              Composition.run(c.definition, "initial", continuation: config)
 
-    assert result.error_phase == :open and result.error_step_id == nil
+    assert result.error_phase == :checkpoint and result.error_step_id == nil
     assert result.continuation_checkpoint != nil
+    assert is_integer(result.max_checkpoint_bytes)
+    assert is_map(result.effect_attempts)
     assert Enum.all?(result.steps, &(&1.status == :not_started))
     assert_receive {:writer, writer}
     refute Process.alive?(writer)

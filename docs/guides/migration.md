@@ -266,7 +266,11 @@ merges. For an in-flight 2.x record, adapt the return shape of `select` and
 `merge` **without increasing `select_version` or `merge_version`**. Increasing
 either version changes the fingerprint. An old bare return on resume becomes
 a confirmed terminal host failure. The live reason is `{:callback_failed, phase, reason}`.
-Reading a failed Flow returns `{:workflow_failed, portable_error}`. Pass a
+Match `%ExAgent.Coordination.Result{}` for workflows. Read the ordered `steps`
+for per-agent messages, portable errors and status. Remove workflow-root reads
+of `model`, `messages`, `new_messages`, `parent_run_id` and `branches`.
+Flow's default output remains the stored list of JSON outcomes.
+Reading a failed sequence or Flow returns `{:workflow_failed, portable_error}`. Pass a
 direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
 
 ### Evaluation reviewers

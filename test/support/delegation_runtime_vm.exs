@@ -67,7 +67,7 @@ if mode == "uncertain" do
   catalog =
     for entry <- catalog, do: %{entry | load: fn _, _ -> raise("uncertain loader replay") end}
 
-  {:error, %ExAgent.RunError{reason: :unsupported_composition_boundary}} =
+  {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :uncertain}}} =
     Composition.resume(%{definition | steps: steps}, SequenceApprovalFixture.reference(record),
       continuation: F.config(store),
       delegate_definitions: catalog

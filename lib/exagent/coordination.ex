@@ -33,28 +33,10 @@ defmodule ExAgent.Coordination do
           input: term(),
           output: term(),
           output_omitted: map() | nil,
+          error: portable_error() | nil,
           messages: [ExAgent.Message.t()]
         }
-  @type result :: %{
-          required(:status) => :succeeded | :paused | :failed | :cancelled,
-          required(:steps) => [step_result()],
-          required(:output) => term(),
-          required(:run_id) => String.t() | nil,
-          required(:root_run_id) => String.t() | nil,
-          required(:usage) => ExAgent.Message.Usage.t(),
-          required(:usage_status) => :complete | :partial,
-          required(:request_count) => non_neg_integer(),
-          required(:tool_calls) => non_neg_integer(),
-          required(:cost_cents) => number() | nil,
-          required(:cost_status) => :known | :unknown,
-          required(:continuation) => map() | nil,
-          required(:continuation_checkpoint) => term(),
-          required(:attempt_id) => String.t() | nil,
-          required(:error_step_id) => String.t() | nil,
-          required(:error_phase) => phase() | nil,
-          optional(:output_omitted) => map() | nil,
-          optional(atom()) => term()
-        }
+  @type result :: ExAgent.Coordination.Result.t()
 
   alias ExAgent.Tool
 

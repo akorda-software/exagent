@@ -1166,7 +1166,7 @@ defmodule ExAgent.FlowAdmissionTest do
     send(b_pid, :release)
     assert {:ok, %{status: :paused} = paused} = Task.await(task, 10_000)
     assert paused.request_count == 1 and paused.tool_calls == 1
-    assert Enum.find(paused.branches, &(&1["id"] == "B"))["status"] == "not_started"
+    assert Enum.find(paused.steps, &(&1.id == "B")).status == :not_started
     refute Process.alive?(a_pid)
     refute Process.alive?(b_pid)
     refute_receive :effect

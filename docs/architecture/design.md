@@ -1144,18 +1144,18 @@ y `max_result_bytes` y `max_branch_result_bytes` en 1..65 536 (por defecto 64 Ki
 Una definición inválida lanza `ArgumentError`. Las opciones de `run`/`resume`
 son las de Composition.
 
-*Resultado de un workflow.* `{:ok, map}` con `status: :succeeded | :paused`, o `{:error, %RunError{partial: map}}`
+*Resultado de un workflow.* `{:ok, %ExAgent.Coordination.Result{}}` con `status: :succeeded | :paused`, o `{:error, %RunError{partial: map}}`
 con `:failed`/`:cancelled`. El mapa contiene `output` (la del último paso o la del merge),
 `steps` (por orden declarado: `id`, `index`, `run_id`, `status` en
 `:not_started|:running|:paused|:succeeded|:failed|:cancelled`, `input`, `output`,
-`output_omitted` y `messages` retenidos), `usage`, `usage_status`, `request_count`, `tool_calls`,
+`output_omitted`, `error` portable y `messages` retenidos), `usage`, `usage_status`, `request_count`, `tool_calls`,
 `cost_cents`, `cost_status`, `continuation` (referencia v1: `id`, `record_id`, `revision`,
 `run_id`, `attempt_id`), `continuation_checkpoint` (token de reintento), `attempt_id`, `error_step_id`
-y `error_phase`. La raíz tiene `model: nil` y `messages`/`new_messages` vacíos. Flow añade
-`branches` (mapas JSON `id/status/output/output_omitted/error`) y `output_omitted`. Valores de
-`error_phase`: en Composition, `:open | :prepare | :mapping | :execute | :checkpoint`; en Flow,
-`:select | :merge | :prepare | nil`. Un `resume/3` sobre un registro terminal solo lee datos: devuelve el
-resultado o, para un Flow fallido, `{:workflow_failed, error_portable}`.
+y `error_phase`. Las historias pertenecen a los pasos. Ambos workflows exponen `output_omitted`.
+Las fases son `:open | :prepare | :mapping | :select | :execute | :merge | :checkpoint`.
+La relectura de un fallo devuelve `{:workflow_failed, error_portable}` con la fase
+y el paso confirmado. Cancelación y expiración devuelven su motivo y estado
+`:cancelled`. La relectura terminal no reclama el registro.
 
 *Formatos persistidos.* Identidad portable `composition_definition_version: 1` (`kind: "sequence"`,
 pasos con `input_kind` `initial|previous_output|host`) o `flow_definition_version: 1`. Ambas
@@ -1415,6 +1415,16 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Resultado de coordinación y evidencia de validación (K8 W3/W6)
+
+Una raíz estructural carece de conversación. Composition y Flow comparten un
+struct con la historia y el error en cada paso. El cliente puede releer fallos
+sin reclamar el registro. Los errores de argumentos de Frame10/11 conservan un
+prefijo ordenado en 4096 bytes y el número omitido. El raw se deriva del JSON
+canónico para verificarlo en otra VM. Las filas 2.x con `details: nil` conservan
+su mensaje. Migración en el changelog, pruebas en `flow_runtime_test`,
+`delegation_runtime_failure_test` y `published_continuation_restore_test`.
 
 Una entrada por decisión de contrato tomada desde la 3.0, la más reciente
 arriba. Formato: título con fecha, y luego problema, decisión, alternativas

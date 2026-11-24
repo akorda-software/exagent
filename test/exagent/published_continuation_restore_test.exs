@@ -69,6 +69,43 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     assert_receive {:effect, "b-effect"}
   end
 
+  for {id, module} <- [{"sequence", Composition}, {"flow", Flow}] do
+    @tag id: id, workflow: module
+    test "#{id} reads pending and cancelled states without claiming", %{
+      store: store,
+      id: id,
+      workflow: module
+    } do
+      {definition, opts} = apply(Fixture, String.to_existing_atom(id), [self(), store])
+      {:ok, record} = Store.load_record(store, :agent, id)
+      ref = ExAgent.SequenceApprovalFixture.reference(record) |> Map.put(:id, id)
+
+      assert {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :pending}}} =
+               module.resume(definition, ref, opts)
+
+      assert {:ok, ^record} = Store.load_record(store, :agent, id)
+
+      assert {:ok, %{record: cancelled}} =
+               Continuation.decide(store, id, :cancel,
+                 actor: "host",
+                 authorize: fn a, _, _ -> {:ok, a} end,
+                 diagnostics: true,
+                 operation_id: "cancel",
+                 record_id: ref.record_id,
+                 revision: ref.revision
+               )
+
+      assert {:error, %ExAgent.RunError{reason: :continuation_conflict}} =
+               module.resume(definition, ref, opts)
+
+      assert {:error, %ExAgent.RunError{reason: :cancelled, partial: %{status: :cancelled}}} =
+               module.resume(definition, %{ref | revision: cancelled["revision"]}, opts)
+
+      assert {:ok, ^cancelled} = Store.load_record(store, :agent, id)
+      refute_received {:effect, _}
+    end
+  end
+
   test "a paused Frame 11 flow approves and resumes its paused branch", c do
     {definition, opts} = Fixture.flow(self(), c.store)
     reference = approve(c.store, "flow", 11)

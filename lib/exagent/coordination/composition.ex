@@ -17,9 +17,9 @@ defmodule ExAgent.Coordination.Composition do
   """
 
   alias ExAgent.Continuation.Record
-  alias ExAgent.Continuation.{Authority, CompositionRestore, ScopeLedger, ToolEvidence, Writer}
+  alias ExAgent.Continuation.{Authority, CompositionRestore, Writer}
   alias ExAgent.{ExecutionScope, Retention, RunError}
-  alias ExAgent.Message.Usage
+  alias ExAgent.Coordination.Result
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Tool.JSON
 
@@ -113,7 +113,7 @@ defmodule ExAgent.Coordination.Composition do
   `ExAgent.Coordination.Flow.resume/3` for a router or parallel flow. Confirmed
   completed steps are data only. Options match `run/3`.
   """
-  @spec resume(t(), term(), keyword()) ::
+  @spec resume(t(), ExAgent.Continuation.continuation_reference(), keyword()) ::
           {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def resume(definition, reference, opts \\ [])
 
@@ -128,26 +128,31 @@ defmodule ExAgent.Coordination.Composition do
          config = bound[:continuation],
          {:ok, boundary, record, config, step, status} <-
            CompositionRestore.sequence_preflight(definition, reference, config, opts) do
-      if boundary == :completed do
-        result = project(definition, record, config)
+      cond do
+        boundary in [:cancelled, :expired, :failed] ->
+          Result.terminal(definition, record, config)
 
-        case Enum.find(result.steps, & &1.output_omitted) do
-          nil ->
-            {:ok, result}
+        boundary == :completed ->
+          result = project(definition, record, config)
 
-          omitted ->
-            failure(
-              definition,
-              record,
-              config,
-              nil,
-              {:composition_output_omitted, omitted.output_omitted},
-              omitted.id,
-              :checkpoint
-            )
-        end
-      else
-        resume_claim(definition, record, config, opts, boundary, step, status)
+          case Enum.find(result.steps, & &1.output_omitted) do
+            nil ->
+              {:ok, result}
+
+            omitted ->
+              failure(
+                definition,
+                record,
+                config,
+                nil,
+                {:composition_output_omitted, omitted.output_omitted},
+                omitted.id,
+                :checkpoint
+              )
+          end
+
+        true ->
+          resume_claim(definition, record, config, opts, boundary, step, status)
       end
     else
       {:error, reason, record, config} ->
@@ -525,9 +530,14 @@ defmodule ExAgent.Coordination.Composition do
 
     partial = project(definition, record, config, pending)
 
+    phase =
+      if partial.continuation_checkpoint || reason == :continuation_frame_limit,
+        do: :checkpoint,
+        else: phase
+
     partial = %{
       partial
-      | status: if(reason == :cancelled, do: :cancelled, else: :failed),
+      | status: if(reason in [:cancelled, :expired], do: :cancelled, else: :failed),
         output: nil,
         error_step_id: id,
         error_phase: phase
@@ -536,160 +546,14 @@ defmodule ExAgent.Coordination.Composition do
     partial =
       if phase == :execute or reason == :continuation_owner_lost or
            (is_map(pending) and not is_nil(pending[:token])),
-         do: partial_usage(partial),
+         do: Result.partial_usage(partial),
          else: partial
 
     {:error, %RunError{reason: Retention.reason(reason), partial: partial}}
   end
 
-  # Common data-only projection. Callers validate external records first; execution
-  # supplies only the Writer's last ACK, never a potentially newer Store row.
   @doc false
-  def project(definition, record, config, pending \\ nil) do
-    pending = pending || if(config, do: Writer.record_metadata(record, config))
-    frame = if record, do: record["execution"]["progress"]["runtime"]
-    children = if frame, do: frame["children"], else: %{}
-
-    steps = definition.steps
-
-    steps =
-      Enum.with_index(steps, fn step, index ->
-        found = Enum.find(children, fn {_, child} -> child["link"]["step_id"] == step.id end)
-        {id, child} = found || {nil, nil}
-
-        messages =
-          if child do
-            {:ok, snapshot} =
-              ExAgent.Server.Snapshot.deserialize(Jason.encode!(child["snapshot"]))
-
-            {:ok, messages} = ExAgent.Server.Snapshot.messages(snapshot)
-            messages
-          else
-            []
-          end
-
-        %{
-          id: step.id,
-          index: index,
-          run_id: id,
-          status:
-            cond do
-              is_nil(child) -> :not_started
-              child["status"] == "completed" -> :succeeded
-              record["execution"]["state"] in ["pending", "denied"] -> :paused
-              true -> :running
-            end,
-          input: if(child, do: child["link"]["input"]),
-          output: if(child, do: child["result"]),
-          output_omitted: if(child, do: child["result_omitted"]),
-          messages: messages
-        }
-      end)
-
-    root = if frame, do: frame["run_id"]
-
-    usage =
-      if frame do
-        {:ok, usage} = ScopeLedger.usage(frame["scope"], root)
-        usage
-      else
-        Usage.sum([])
-      end
-
-    complete =
-      frame && frame["cursor"] == "completed" && Enum.all?(steps, &is_nil(&1.output_omitted))
-
-    # Scope v2 already qualifies each ancestor's token counts and price per operation.
-    completed_ledger? =
-      complete && record["execution"]["state"] == "completed" &&
-        frame["scope"]["scope_version"] == 2
-
-    counts = if frame, do: frame["scope"]["nodes"][root], else: %{}
-    attempt = confirmed_attempt(record)
-
-    reference =
-      if record do
-        %{
-          version: 1,
-          id: config.id,
-          record_id: record["record_id"],
-          revision: record["revision"],
-          run_id: root,
-          attempt_id: attempt
-        }
-      end
-
-    cost = Usage.estimated_cost(usage)
-
-    result = %{
-      status:
-        cond do
-          complete -> :succeeded
-          record && record["execution"]["state"] == "pending" -> :paused
-          true -> :failed
-        end,
-      output: if(complete, do: List.last(steps).output),
-      model: nil,
-      messages: [],
-      new_messages: [],
-      run_id: root,
-      root_run_id: root,
-      parent_run_id: nil,
-      steps: steps,
-      usage: usage,
-      usage_status: if(Usage.complete?(usage), do: :complete, else: :partial),
-      request_count: counts["requests"] || 0,
-      tool_calls: counts["tools"] || 0,
-      cost_cents: cost,
-      cost_status: if(is_number(cost), do: :known, else: :unknown),
-      continuation: reference,
-      continuation_checkpoint: if(is_map(pending), do: pending[:token]),
-      attempt_id: attempt,
-      error_step_id: nil,
-      error_phase: nil
-    }
-
-    result =
-      if frame &&
-           ((not completed_ledger? and
-               Enum.any?(frame["scope"]["operations"], &(not &1["complete"]))) or
-              Enum.any?(Map.keys(children), &ToolEvidence.rejected?(frame, &1))),
-         do: partial_usage(result),
-         else: result
-
-    if is_map(pending) do
-      result
-      |> Map.put(:max_checkpoint_bytes, pending.max_bytes)
-      |> Map.put(:continuation_retention, %{
-        record_bytes: pending.record_bytes,
-        record_json_bytes: pending.record_json_bytes
-      })
-      |> Map.put(:effect_attempts, pending.effect_attempts)
-      |> Map.put(:historical_uncertainty, pending.historical_uncertainty)
-    else
-      result
-    end
-  end
-
-  defp partial_usage(result),
-    do: %{
-      result
-      | usage: Usage.partial(result.usage),
-        usage_status: :partial,
-        cost_cents: nil,
-        cost_status: :unknown
-    }
-
-  defp confirmed_attempt(nil), do: nil
-
-  defp confirmed_attempt(record) do
-    record["execution"]["attempt_id"] ||
-      record["receipts"]
-      |> Map.values()
-      |> Enum.filter(&(&1["operation"] == "claim"))
-      |> Enum.max_by(& &1["revision"], fn -> %{} end)
-      |> Map.get("attempt_id")
-  end
+  defdelegate project(definition, record, config, pending \\ nil), to: Result
 
   @doc """
   Validate a sequence definition without executing user code other than the step

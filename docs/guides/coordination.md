@@ -245,15 +245,18 @@ Use `Composition.run/3` and `Composition.resume/3` for sequences, and
 `Flow.run/3` and `Flow.resume/3` for routers and parallel branches. Passing
 a Flow to either sequence function raises `ArgumentError` before accessing the Store.
 
+Both workflows return `%ExAgent.Coordination.Result{}`. Inspect each declared
+step for its messages, output, omission marker and portable error. A root
+failure during execution identifies the affected step in `error_step_id`.
 If a Flow fails, inspect `error.partial.error_phase`. A confirmed selector
 failure gives `:select`, and a confirmed merge failure gives `:merge`.
 A failure during branch restore preparation gives `:prepare`. A lost checkpoint acknowledgement
-can leave the phase unknown to the caller. Resolve the checkpoint before
+with a pending retry token reports `:checkpoint`. Resolve the checkpoint before
 attributing the failure to a callback. For a sequence, the reported failure
 phases are `:open`, `:prepare`, `:mapping`, `:execute` and `:checkpoint`.
 
 Input, select and merge return `{:ok, value}` or `{:error, reason}`.
-The live failure is `{:callback_failed, phase, reason}`. Resuming a failed Flow
+The live failure is `{:callback_failed, phase, reason}`. Resuming a failed Flow or sequence
 returns `{:workflow_failed, portable_error}`, without calling the selector
 or merge again. Older records retain their original diagnostic text; the
 phase is also available when reading those records.

@@ -19,6 +19,15 @@ will replace this list before publication.
   snapshot. Custom Stores can implement the same atomic check and advertise
   `snapshot_cas: true`. Existing stored versions remain readable.
 
+- **Changed** — Composition and Flow return `%ExAgent.Coordination.Result{}`.
+  Move transcript and branch reads to `steps`. Each step exposes its portable
+  error and confirmed status. Terminal reads preserve the revision and return
+  `{:workflow_failed, portable_error}`, `:cancelled` or `:expired` on error.
+  Claimed, pending and uncertain records return `{:continuation_not_ready, state}`.
+  Server resume now also reports the state as an atom. Frame10/11 validation feedback now includes ordered diagnostics and the omitted
+  count within the 4096-byte error budget. Read new records with 3.0. Existing
+  records retain their original validation feedback.
+
 - **Changed** — Approvals and continuation administration (K6). Seven
   changes for a 2.x consumer:
   1. `decide(store, id, :approve | :deny, opts)` is gone: read the run's

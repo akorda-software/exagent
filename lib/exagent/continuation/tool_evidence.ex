@@ -128,6 +128,35 @@ defmodule ExAgent.Continuation.ToolEvidence do
     }
   end
 
+  def rejection_error(reason, error)
+      when reason in ~w(unknown_tool malformed_args args_validation_error) do
+    errors =
+      cond do
+        is_list(error) -> error
+        reason == "unknown_tool" -> [%{path: "", keyword: "tool", message: "Unknown tool"}]
+        true -> [%{path: "", keyword: "json", message: "Expected a JSON object"}]
+      end
+
+    base = %{error(error) | "details" => %{"errors" => [], "truncated" => length(errors)}}
+
+    Enum.reduce_while(errors, base, fn diagnostic, acc ->
+      {:ok, entry} = JSON.normalize(diagnostic)
+      details = acc["details"]
+
+      next = %{
+        acc
+        | "details" => %{
+            "errors" => details["errors"] ++ [entry],
+            "truncated" => details["truncated"] - 1
+          }
+      }
+
+      if byte_size(Jason.encode!(next)) <= 4096, do: {:cont, next}, else: {:halt, acc}
+    end)
+  end
+
+  def rejection_error(_, reason), do: error(reason)
+
   def error?(nil), do: true
 
   def error?(e) do
@@ -383,24 +412,36 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def host_raw10(reason, call, error)
       when reason in ~w(before_hook_error unknown_tool malformed_args args_validation_error preparation_retention admission_error) do
-    if not is_nil(error) and error?(error) do
-      retry = reason in ~w(unknown_tool malformed_args args_validation_error)
+    retry = reason in ~w(unknown_tool malformed_args args_validation_error)
 
+    with true <- not is_nil(error) and error?(error),
+         {:ok, content} <- rejection_content(error, retry) do
       raw =
         raw10(
           call,
           if(retry, do: :validation_error, else: :not_executed),
-          error["message"],
+          content,
           error
         )
 
       {:ok, put_in(raw, ["control", "retry"], retry)}
     else
-      {:error, :invalid_host_source}
+      _ -> {:error, :invalid_host_source}
     end
   end
 
   def host_raw10(_, _, _), do: {:error, :invalid_host_source}
+
+  defp rejection_content(%{"details" => nil, "message" => message}, _), do: {:ok, message}
+
+  defp rejection_content(%{"details" => %{"errors" => errors, "truncated" => n} = details}, true)
+       when map_size(details) == 2 and is_list(errors) and is_integer(n) and n >= 0 do
+    if Enum.all?(errors, fn e ->
+         Record.exact?(e, ~w(path keyword message)) and Enum.all?(Map.values(e), &is_binary/1)
+       end), do: Record.canonical(details), else: :error
+  end
+
+  defp rejection_content(_, _), do: :error
 
   # A reviewer's denial carries the persisted decision's message, not a host error.
   def reviewer_raw10(call, approval),

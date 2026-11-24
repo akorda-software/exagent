@@ -14,12 +14,17 @@ defmodule ExAgent.Continuation.CompositionRestore do
          true <- root["frame_version"] == 11,
          :ok <- ExAgent.Coordination.Composition.validate_binding(definition, root["binding"]),
          true <- record["execution"]["policy"] === config.policy,
-         terminal = record["execution"]["state"] in ~w(completed failed),
-         true <-
-           terminal or
-             (record["execution"]["state"] == "ready" and
-                root["flow"]["phase"] in ~w(idle running) and
-                not Record.unresolved?(record["execution"])),
+         :ok <- checked(readiness(record), record, config),
+         terminal = record["execution"]["state"] in ~w(completed failed cancelled expired),
+         :ok <-
+           if(
+             terminal or
+               (record["execution"]["state"] == "ready" and
+                  root["flow"]["phase"] in ~w(idle running) and
+                  not Record.unresolved?(record["execution"])),
+             do: :ok,
+             else: {:error, :unsupported_composition_boundary}
+           ),
          true <-
            terminal or
              Enum.all?(Map.get(record["execution"]["progress"], "approvals", %{}), fn {_, a} ->
@@ -53,6 +58,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
          :ok <- read_limit(record, config) do
       {:ok, record, config}
     else
+      {:error, _, _, _} = error -> error
       {:error, _} = error -> error
       _ -> {:error, :continuation_conflict}
     end
@@ -117,6 +123,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
          frame = record["execution"]["progress"]["runtime"],
          :ok <- ExAgent.Coordination.Composition.validate_binding(definition, frame["binding"]),
          true <- record["execution"]["policy"] === config.policy,
+         :ok <- checked(readiness(record), record, config),
          {:ok, boundary} <- checked(structural_boundary(record), record, config),
          :ok <- checked(structural_catalog(record, boundary, opts), record, config),
          step_count = Enum.count(frame["children"], fn {_, c} -> c["link"]["kind"] == "step" end),
@@ -146,7 +153,7 @@ defmodule ExAgent.Continuation.CompositionRestore do
            ),
          :ok <- checked(read_limit(record, config), record, config) do
       status =
-        if frame["cursor"] == "running" do
+        if boundary == :structural_tree and frame["cursor"] == "running" do
           {:ok, status} = Writer.step_status(record, config, step.id)
           status
         else
@@ -210,10 +217,25 @@ defmodule ExAgent.Continuation.CompositionRestore do
          Enum.all?([ref.id, ref.record_id, ref.run_id], &Record.text?/1) and
          (is_nil(ref[:attempt_id]) or Record.text?(ref.attempt_id)),
        do: :ok,
-       else: {:error, :invalid_composition_restore}
+       else: {:error, :continuation_conflict}
   end
 
-  defp public_reference(_), do: {:error, :invalid_composition_restore}
+  defp public_reference(_), do: {:error, :continuation_conflict}
+
+  defp readiness(%{"execution" => %{"state" => state}})
+       when state in ~w(claimed pending uncertain),
+       do: {:error, {:continuation_not_ready, ExAgent.Continuation.stored_status(state)}}
+
+  defp readiness(_), do: :ok
+
+  defp structural_boundary(%{
+         "execution" => %{
+           "state" => state,
+           "progress" => %{"runtime" => %{"frame_version" => 10}}
+         }
+       })
+       when state in ~w(failed cancelled expired),
+       do: {:ok, ExAgent.Continuation.stored_status(state)}
 
   defp structural_boundary(%{
          "execution" => %{
@@ -290,7 +312,8 @@ defmodule ExAgent.Continuation.CompositionRestore do
 
   defp structural_catalog(_, _, _), do: :ok
 
-  defp logical_time(_, :completed, _), do: :ok
+  defp logical_time(_, state, _) when state in [:completed, :failed, :cancelled, :expired],
+    do: :ok
 
   defp logical_time(record, _, opts) do
     frame = record["execution"]["progress"]["runtime"]

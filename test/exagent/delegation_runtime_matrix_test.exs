@@ -261,7 +261,7 @@ defmodule ExAgent.DelegationRuntimeMatrixTest do
     [id | _] = Map.keys(record["execution"]["progress"]["approvals"])
     {:ok, %{record: partial}} = ExAgent.SequenceApprovalFixture.decide(c.store, record, id)
 
-    assert {:error, %RunError{reason: :unsupported_composition_boundary}} =
+    assert {:error, %RunError{reason: {:continuation_not_ready, :pending}}} =
              Composition.resume(definition, ExAgent.SequenceApprovalFixture.reference(partial),
                continuation: c.config,
                delegate_definitions: catalog

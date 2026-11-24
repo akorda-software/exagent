@@ -331,7 +331,7 @@ defmodule ExAgent.ResultVocabularyTest do
       assert Enum.map(result.steps, & &1.status) == [:succeeded, :succeeded]
     end
 
-    test "Flow reports :succeeded for the result, steps, branches and merge input" do
+    test "Flow reports :succeeded for the result, steps and default JSON output" do
       store = store()
 
       definition =
@@ -345,7 +345,7 @@ defmodule ExAgent.ResultVocabularyTest do
       assert {:ok, result} = Flow.run(definition, "in", continuation: workflow_config(store))
       assert result.status == :succeeded
       assert Enum.map(result.steps, & &1.status) == [:succeeded, :succeeded]
-      assert Enum.map(result.branches, & &1["status"]) == ["succeeded", "succeeded"]
+      refute Map.has_key?(result, :branches)
       assert Enum.map(result.output, & &1["status"]) == ["succeeded", "succeeded"]
     end
   end

@@ -165,6 +165,15 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
       assert Enum.all?(record["execution"]["effects"], fn {_, e} -> e["state"] == "confirmed" end)
       assert {:ok, inspected} = ExAgent.Continuation.get(c.store, "run")
       assert inspected.record["execution"]["state"] == "failed"
+      portable = root["frontier"]["fatal"]["error"]
+
+      assert {:error, %RunError{reason: {:workflow_failed, ^portable}, partial: replay}} =
+               Composition.resume(definition, result.continuation, continuation: c.config)
+
+      assert replay.error_phase == :execute and replay.error_step_id == result.error_step_id
+      assert {:ok, ^record} = Store.load_record(c.store, :agent, "run")
+      refute_received {:writer, _}
+      refute_received {:effect, _}
     end
   end
 
@@ -438,7 +447,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
     assert recovered["execution"]["progress"]["active_budget"] ==
              record["execution"]["progress"]["active_budget"]
 
-    assert {:error, %RunError{reason: :unsupported_composition_boundary}} =
+    assert {:error, %RunError{reason: {:continuation_not_ready, :uncertain}}} =
              Composition.resume(
                definition,
                ExAgent.SequenceApprovalFixture.reference(recovered),
@@ -495,7 +504,7 @@ defmodule ExAgent.DelegationRuntimeFailureTest do
     assert recovered["execution"]["state"] == "uncertain"
     reference = ExAgent.SequenceApprovalFixture.reference(recovered)
 
-    assert {:error, %RunError{reason: :unsupported_composition_boundary}} =
+    assert {:error, %RunError{reason: {:continuation_not_ready, :uncertain}}} =
              Composition.resume(definition, reference, continuation: config)
 
     refute_receive :model_entered

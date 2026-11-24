@@ -742,7 +742,10 @@ defmodule ExAgent.Server do
       {:noreply, start_run(state, nil, opts, {:call, from}, {ref, base})}
     else
       {:ok, record} ->
-        {:reply, {:error, {:continuation_not_ready, record["execution"]["state"]}}, state}
+        {:reply,
+         {:error,
+          {:continuation_not_ready,
+           ExAgent.Continuation.stored_status(record["execution"]["state"])}}, state}
 
       {:error, :superseded} ->
         stop_superseded(state)

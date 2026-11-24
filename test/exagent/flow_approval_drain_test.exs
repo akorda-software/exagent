@@ -280,7 +280,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
     assert Map.take(approvals, Map.keys(ready["execution"]["progress"]["approvals"])) ===
              ready["execution"]["progress"]["approvals"]
 
-    assert {:error, %ExAgent.RunError{reason: :continuation_conflict}} =
+    assert {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :pending}}} =
              Flow.resume(flow, reference(pending), opts)
 
     assert stored(c) === pending
@@ -458,7 +458,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
         assert budget["limit_ms"] == 50_000 and budget["remaining_ms"] == 0
         assert budget["reserved_ms"] == nil and budget["refund_at"] == nil
 
-        assert {:error, %ExAgent.RunError{reason: :continuation_conflict}} =
+        assert {:error, %ExAgent.RunError{reason: {:continuation_not_ready, :uncertain}}} =
                  Flow.resume(flow, reference(recovered), opts)
 
         assert stored(c) === recovered

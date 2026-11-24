@@ -213,12 +213,17 @@ defmodule ExAgent.Coordination.Flow do
            ExecutionScope.start_structural(new_id(), logical_options(root_opts, config)) do
       try do
         case Writer.open(%{run_id: root.run_id, execution_scope: root, input: input}, config) do
-          {:ok, writer, _record} ->
+          {:ok, writer, opened} ->
             try do
-              with :ok <- Writer.delegate_definitions(writer, opts[:delegate_definitions] || []) do
+              with {:opened, record} when is_map(record) <- {:opened, opened},
+                   :ok <- Writer.delegate_definitions(writer, opts[:delegate_definitions] || []) do
                 execute(definition, root, writer, config, opts, %{})
               else
-                {:error, reason} -> failure(definition, writer, config, reason)
+                {:opened, {:error, reason}} ->
+                  failure(definition, writer, config, reason, nil, :open)
+
+                {:error, reason} ->
+                  failure(definition, writer, config, reason, nil, :prepare)
               end
             after
               Writer.stop(writer)
@@ -236,7 +241,7 @@ defmodule ExAgent.Coordination.Flow do
   end
 
   @doc "Resume from an exact continuation reference or read a confirmed terminal result."
-  @spec resume(t(), term(), keyword()) ::
+  @spec resume(t(), ExAgent.Continuation.continuation_reference(), keyword()) ::
           {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def resume(definition, reference, opts \\ []) do
     with identity = binding(definition),
@@ -247,12 +252,18 @@ defmodule ExAgent.Coordination.Flow do
          config = bound[:continuation],
          {:ok, record, config} <-
            CompositionRestore.flow_preflight(definition, reference, config, opts) do
-      if record["execution"]["state"] in ~w(completed failed) do
-        terminal(definition, record, config, :resume)
-      else
-        resume_claim(definition, record, config, opts)
+      case record["execution"]["state"] do
+        "completed" ->
+          {:ok, project(definition, record, config)}
+
+        state when state in ~w(failed expired cancelled) ->
+          ExAgent.Coordination.Result.terminal(definition, record, config)
+
+        "ready" ->
+          resume_claim(definition, record, config, opts)
       end
     else
+      {:error, reason, record, config} -> failure(definition, nil, config, reason, record)
       {:error, reason} -> failure(definition, nil, nil, reason)
     end
   end
@@ -279,11 +290,10 @@ defmodule ExAgent.Coordination.Flow do
                     execute(d, root, writer, config, opts, restored)
                   else
                     {:restore_error, reason} ->
-                      {:error, error} = failure(d, writer, config, reason)
-                      {:error, %{error | partial: Map.put(error.partial, :error_phase, :prepare)}}
+                      failure(d, writer, config, reason, nil, :prepare)
 
                     {:error, reason} ->
-                      failure(d, writer, config, reason)
+                      failure(d, writer, config, reason, nil, :prepare)
                   end
                 after
                   ExecutionScope.stop(root)
@@ -298,6 +308,16 @@ defmodule ExAgent.Coordination.Flow do
         after
           Writer.stop(writer)
         end
+
+      {:error, {:composition_claim_failed, error, token}} ->
+        reason =
+          case error do
+            {:error, reason} -> reason
+            other -> other
+          end
+
+        pending = Writer.record_metadata(baseline, config, token)
+        failure(d, nil, config, reason, baseline, :open, pending)
 
       {:error, reason} ->
         failure(d, nil, config, reason, baseline)
@@ -334,7 +354,17 @@ defmodule ExAgent.Coordination.Flow do
               merge(d, writer, config)
             end
           else
-            {:error, reason} -> failure(d, writer, config, reason)
+            {:branch_error, id, reason} ->
+              {:error, error} = failure(d, writer, config, reason)
+
+              {:error,
+               %{
+                 error
+                 | partial: %{error.partial | error_step_id: error.partial.error_step_id || id}
+               }}
+
+            {:error, reason} ->
+              failure(d, writer, config, reason)
           end
 
         Observability.run_result(operation, result)
@@ -451,7 +481,7 @@ defmodule ExAgent.Coordination.Flow do
         schedule(queue, workers, error, d, root, writer, opts, restored, operation)
 
       map_size(workers) == 0 ->
-        if error, do: {:error, error}, else: :ok
+        if error, do: {:branch_error, elem(error, 0), elem(error, 1)}, else: :ok
 
       true ->
         receive do
@@ -476,13 +506,13 @@ defmodule ExAgent.Coordination.Flow do
                   error
 
                 {{:error, r}, {:error, outcome}, _} ->
-                  error || if(r == :continuation_uncertain, do: outcome, else: r)
+                  error || {id, if(r == :continuation_uncertain, do: outcome, else: r)}
 
                 {{:error, r}, _, _} ->
-                  error || r
+                  error || {id, r}
 
                 _ ->
-                  error || :flow_branch_lost
+                  error || {id, :flow_branch_lost}
               end
 
             schedule(
@@ -598,44 +628,9 @@ defmodule ExAgent.Coordination.Flow do
   defp branch_status(status), do: status
 
   @doc false
-  def project(d, record, config, pending \\ nil) do
-    base = Composition.project(d, record, config, pending)
-    frame = if record, do: record["execution"]["progress"]["runtime"]
+  defdelegate project(d, record, config, pending \\ nil), to: ExAgent.Coordination.Result
 
-    outcomes = if record, do: portable_outcomes(record), else: []
-
-    steps =
-      Enum.map(base.steps, fn step ->
-        case Enum.find(outcomes, &(&1["id"] == step.id)) do
-          %{"status" => status, "output_omitted" => omitted}
-          when status in ~w(failed cancelled) ->
-            %{
-              step
-              | status: String.to_existing_atom(status),
-                output_omitted: omitted
-            }
-
-          _ ->
-            step
-        end
-      end)
-
-    error_phase =
-      case frame["flow"]["host_error"]["phase"] do
-        "selecting" -> :select
-        "merging" -> :merge
-        _ -> nil
-      end
-
-    base
-    |> Map.put(:error_phase, error_phase)
-    |> Map.put(:steps, steps)
-    |> Map.put(:branches, outcomes)
-    |> Map.put(:output, if(frame && frame["cursor"] == "completed", do: frame["flow"]["result"]))
-    |> Map.put(:output_omitted, if(frame, do: frame["flow"]["result_omitted"]))
-  end
-
-  defp terminal(d, record, config, mode \\ :live) do
+  defp terminal(d, record, config) do
     result = project(d, record, config)
 
     portable = record["execution"]["progress"]["runtime"]["frontier"]["fatal"]["error"]
@@ -645,18 +640,48 @@ defmodule ExAgent.Coordination.Flow do
       else:
         {:error,
          %RunError{
-           reason: if(mode == :resume, do: {:workflow_failed, portable}, else: portable),
+           reason: portable,
            partial: result
          }}
   end
 
-  defp failure(d, writer, config, reason, record \\ nil) do
-    record = if writer, do: Writer.confirmed_record(writer), else: record
-    pending = if writer, do: Writer.pending(writer)
+  defp failure(
+         d,
+         writer,
+         config,
+         reason,
+         record \\ nil,
+         fallback_phase \\ nil,
+         claim_pending \\ nil
+       ) do
+    confirmed = if writer, do: Writer.confirmed_record(writer), else: record
+    record = if is_map(confirmed), do: confirmed, else: record
+    pending = if writer, do: Writer.pending(writer), else: claim_pending
     reason = if is_struct(reason, RunError), do: reason.reason, else: reason
 
-    {:error,
-     %RunError{reason: Retention.reason(reason), partial: project(d, record, config, pending)}}
+    partial = project(d, record, config, pending)
+
+    phase =
+      cond do
+        partial.continuation_checkpoint || reason == :continuation_frame_limit -> :checkpoint
+        partial.error_phase -> partial.error_phase
+        fallback_phase -> fallback_phase
+        is_nil(writer) -> :open
+        true -> :execute
+      end
+
+    partial = %{
+      partial
+      | status: if(reason in [:expired, :cancelled], do: :cancelled, else: :failed),
+        error_phase: phase
+    }
+
+    partial =
+      if phase == :execute || partial.continuation_checkpoint,
+        do: ExAgent.Coordination.Result.partial_usage(partial),
+        else: partial
+
+    {:error, %RunError{reason: Retention.reason(reason), partial: partial}}
   end
 
   defp new_id, do: "run_" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)

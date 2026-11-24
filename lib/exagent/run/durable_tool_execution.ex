@@ -68,12 +68,22 @@ defmodule ExAgent.Run.DurableToolExecution do
           :ok ->
             case ToolExecution.decode_args(effective) do
               {:error, reason} ->
-                reject_tool10(original, state, "malformed_args", reason)
+                reject_tool10(
+                  original,
+                  state,
+                  "malformed_args",
+                  diagnostic(original, effective, reason)
+                )
 
               {:ok, args} ->
                 case Tool.validate_args(tool, args) do
                   {:error, reason} ->
-                    reject_tool10(original, state, "args_validation_error", reason)
+                    reject_tool10(
+                      original,
+                      state,
+                      "args_validation_error",
+                      diagnostic(original, effective, reason)
+                    )
 
                   {:ok, args} ->
                     with {:ok, args} <- Tool.JSON.normalize(args),
@@ -100,13 +110,24 @@ defmodule ExAgent.Run.DurableToolExecution do
     end
   end
 
+  defp diagnostic(call, call, reason), do: reason
+
+  defp diagnostic(_, _, _),
+    do: [
+      %{
+        path: "",
+        keyword: "preparation",
+        message: "Tool arguments were rejected after preparation."
+      }
+    ]
+
   defp reject_tool10(call, state, reason, error) do
     alias ExAgent.Continuation.{ToolEvidence, Writer}
 
     with :ok <-
            Writer.phase10(state.continuation, state, call.tool_call_id, "call_reject", %{
              "reason" => reason,
-             "error" => ToolEvidence.error(error)
+             "error" => ToolEvidence.rejection_error(reason, error)
            }),
          {:ok, phase} <- Writer.call10(state.continuation, state, call.tool_call_id) do
       decode_outcome10(phase["result"], phase["control"])

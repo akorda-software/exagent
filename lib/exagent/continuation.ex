@@ -33,6 +33,20 @@ defmodule ExAgent.Continuation do
   @stored_statuses [:pending, :uncertain, :completed, :failed, :denied, :expired, :cancelled]
   @run_statuses @stored_statuses ++ [:claimed, :executing, :ready, :approved]
 
+  @typedoc "Exact public continuation reference, optionally including its confirmed attempt."
+  @type continuation_reference :: %{
+          required(:version) => 1,
+          required(:id) => String.t(),
+          required(:record_id) => String.t(),
+          required(:revision) => pos_integer(),
+          required(:run_id) => String.t(),
+          optional(:attempt_id) => String.t() | nil
+        }
+
+  @doc false
+  def stored_status(state),
+    do: Enum.find([:claimed, :ready | @stored_statuses], &(Atom.to_string(&1) == state))
+
   @typedoc """
   Status of a run as `get/2` and `list_runs/2` report it. `:executing` is a
   claimed record with an admitted intent or callback whose outcome is
@@ -1095,7 +1109,7 @@ defmodule ExAgent.Continuation do
   end
 
   defp status(%{"execution" => %{"state" => state}}),
-    do: Enum.find(@stored_statuses, &(Atom.to_string(&1) == state))
+    do: stored_status(state)
 
   @outcome_statuses ~w(succeeded tool_error validation_error denied failed not_executed unknown deferred)a
 

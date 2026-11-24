@@ -30,7 +30,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   espera a expiración en la prueba corregida. Repetir en G2 sin carga externa.
 - **Fase actual:** N1, N2, K0–K5, K7.1–K7.4, K7.6 y K9 integradas, junto con
   K8 W1/W2/W4/W5 y F4 E1–E3 y prompt del juez. K6 C1–C5 implementados;
-  la demo C6 sigue pendiente. F3.2 implementado. Sigue K8 W3/W6. Gemini (K7.5) pasa a 3.1.
+  la demo C6 sigue pendiente. F3.2 y K8 W3/W6 implementados. Siguen F5
+  (toolsets) y F2 (introspección). Gemini (K7.5) pasa a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -58,7 +59,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11 pasan a 3.1) |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C5 (C6, demo de aprobación: pendiente) |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
-| K8 Workflows | W1, W2, W4 y W5 implementados; W3 y W6 tras K6 |
+| K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F3.2 y F4 E1–E3 y prompt implementados; resto pendiente |
 | G1–G4 Puertas de publicación | pendiente |
@@ -326,8 +327,7 @@ importantes, y cinco menores. Se corrigieron cuatro sin una segunda revisión:
 - Jobs no pasa al modelo mapas ni listas de una razón (`:details_withheld`).
 - El changelog y el diseño describen bien qué hacía 2.x.
 - El ejemplo LangChain usa `:tool_error`.
-El quinto queda como límite conocido: en frames 10/11 el modelo recibe un aviso
-fijo en lugar de los errores de schema.
+K8 W6 resolvió el quinto punto con errores de schema acotados en Frame10/11.
 
 **Diseño de partida:**
 
@@ -664,7 +664,7 @@ cabeceras del archivo (miembros y modos iguales: orden de directorios en
 tmpfs) y `package-isolation`, lanzado a mano sobre ese paquete, pasa
 (`package-isolation.manual.log`).
 
-### K8. Workflows — parcial
+### K8. Workflows — implementado
 
 [Contrato y cortes](specs/K8-workflows.md). W1, W2, W4 y W5 implementados:
 Composition y Flow estables con SemVer, frontera de opciones antes del Store,
@@ -672,7 +672,15 @@ callbacks etiquetados, Eval por paso y restauración defensiva. Los workflows en
 código con pasos journalizados quedan para 3.x.
 Evidencia offline: `composition_definition_test`, `flow_runtime_test`, `sequence_run_test`,
 `eval_test` y `published_continuation_restore_test` (Frame10/11 de 2.3).
-Pendientes W3 (proyección y errores simétricos) tras K6 C2 y W6 (schema en 10/11) tras K6 C3.
+W3/W6 añaden el resultado estructural, la relectura de estados terminales y errores
+de schema acotados con validación del raw. Evidencia en `flow_runtime_test`,
+`delegation_runtime_failure_test` y las fixtures publicadas. El harness, ExDoc,
+enlaces, paquete byte a byte y aislamiento pasaron en el carril. Nueve particiones:
+2.371/2.378 pruebas pasadas y 36 exclusiones; cuatro expectativas migradas y
+tres timeouts de transporte pasaron al repetir los casos afectados. En main,
+con F3.2 integrado, pasaron las 2.382 pruebas y hubo 36 exclusiones. Todos
+los gates de `bin/check --partitions 9` salieron con 0. Evidencia en
+`.exagent-local/checks/20261124T112047Z-978090/`.
 
 ### K9. Runtime con estado — hecho
 
