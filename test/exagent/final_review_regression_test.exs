@@ -270,9 +270,8 @@ defmodule ExAgent.FinalReviewRegressionTest do
 
     assert_receive {:telemetry_error, metadata}
     refute inspect(metadata) =~ sentinel
-    assert inspect(metadata) =~ "openai"
-    assert inspect(metadata) =~ "429"
-    assert inspect(metadata) =~ "stream_limit"
+    # Telemetry carries the bounded diagnostic, not the runtime projection.
+    assert metadata.reason == %{type: "request_error", provider: "openai", status: 429}
     exception = assert_raise ExAgent.RunError, fn -> ExAgent.run!(agent, "go") end
     refute Exception.message(exception) =~ sentinel
     assert exception.reason == {:model_request_failed, retained_error}

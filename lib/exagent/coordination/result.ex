@@ -1,7 +1,11 @@
 defmodule ExAgent.Coordination.Result do
-  @moduledoc "Confirmed workflow result. Per-agent messages and errors belong to the declared steps."
+  @moduledoc """
+  Confirmed workflow result. Per-agent messages and errors belong to the declared
+  steps. A step's `output_name` is its selected output tool, as in `ExAgent.Result`.
+  """
   alias ExAgent.Continuation.{ScopeLedger, ToolEvidence}
   alias ExAgent.Message.Usage
+  alias ExAgent.Message.Part.ToolReturn
 
   defstruct [
     :status,
@@ -18,9 +22,13 @@ defmodule ExAgent.Coordination.Result do
     :cost_status,
     :continuation,
     :continuation_checkpoint,
+    :max_checkpoint_bytes,
+    :continuation_retention,
+    :historical_uncertainty,
     :attempt_id,
     :error_step_id,
-    :error_phase
+    :error_phase,
+    effect_attempts: %{}
   ]
 
   @type t :: %__MODULE__{
@@ -38,6 +46,11 @@ defmodule ExAgent.Coordination.Result do
           cost_status: :known | :unknown,
           continuation: ExAgent.Continuation.continuation_reference() | nil,
           continuation_checkpoint: map() | nil,
+          max_checkpoint_bytes: pos_integer() | nil,
+          continuation_retention:
+            %{record_bytes: non_neg_integer(), record_json_bytes: non_neg_integer()} | nil,
+          historical_uncertainty: map() | nil,
+          effect_attempts: %{optional(String.t()) => non_neg_integer()},
           attempt_id: String.t() | nil,
           error_step_id: String.t() | nil,
           error_phase: ExAgent.Coordination.phase() | nil
@@ -86,6 +99,7 @@ defmodule ExAgent.Coordination.Result do
             end,
           input: if(child, do: child["link"]["input"]),
           output: if(child, do: child["result"]),
+          output_name: output_name(frame, id, child),
           output_omitted: child["result_omitted"] || child["error"]["omitted"],
           error: child["error"],
           messages: messages
@@ -186,14 +200,16 @@ defmodule ExAgent.Coordination.Result do
          else: result
 
     if is_map(pending) and not is_nil(pending[:token]) do
-      result
-      |> Map.put(:max_checkpoint_bytes, pending.max_bytes)
-      |> Map.put(:continuation_retention, %{
-        record_bytes: pending.record_bytes,
-        record_json_bytes: pending.record_json_bytes
-      })
-      |> Map.put(:effect_attempts, pending.effect_attempts)
-      |> Map.put(:historical_uncertainty, pending.historical_uncertainty)
+      %{
+        result
+        | max_checkpoint_bytes: pending.max_bytes,
+          continuation_retention: %{
+            record_bytes: pending.record_bytes,
+            record_json_bytes: pending.record_json_bytes
+          },
+          effect_attempts: pending.effect_attempts,
+          historical_uncertainty: pending.historical_uncertainty
+      }
     else
       result
     end
@@ -228,6 +244,22 @@ defmodule ExAgent.Coordination.Result do
         cost_cents: nil,
         cost_status: :unknown
     }
+
+  # As in `ExAgent.Result`, the selected tool-output branch of a succeeded step.
+  # Read from the step's persisted output resolution; text, native and
+  # structural steps, and records without that evidence, have nil.
+  defp output_name(frame, id, %{"status" => "completed", "frame" => %{} = leaf}) do
+    with %{"decision" => "succeeded", "run_id" => ^id, "parts" => parts} when is_binary(parts) <-
+           Map.get(frame["output_resolutions"] || %{}, leaf["model_request_id"]),
+         {:ok, [%ExAgent.Message.Request{parts: [%ToolReturn{tool_name: name} | _]}]} <-
+           ExAgent.Message.from_json(parts) do
+      name
+    else
+      _ -> nil
+    end
+  end
+
+  defp output_name(_, _, _), do: nil
 
   defp confirmed_attempt(nil), do: nil
 

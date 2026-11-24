@@ -29,5 +29,8 @@ defmodule ExAgent.ServerPersistence do
     do: %{mode: :atomic, status: :unconfirmed, revision: revision, error: project(error)}
 
   defp project(error),
-    do: error |> Event.error_payload() |> Map.take([:type, :operation, :reason, :revision])
+    do:
+      error
+      |> Event.error_payload()
+      |> Map.take([:type, :operation, :reason, :diagnostic, :revision])
 end

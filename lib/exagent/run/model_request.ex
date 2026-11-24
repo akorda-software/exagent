@@ -228,6 +228,11 @@ defmodule ExAgent.Run.ModelRequest do
       {:stream_response, %Response{finish_reason: finish}, _, _, _} ->
         request_stop(metadata, accounting, finish, duration, snapshot)
 
+      # An adapter's incomplete terminal is the provider's answer, as for a
+      # custom model's incomplete finish: a stop with that finish reason.
+      {:error, %ExAgent.RunError{reason: {:incomplete_response, finish}}} ->
+        request_stop(metadata, accounting, finish, duration, snapshot)
+
       {:error, %ExAgent.RunError{reason: reason}} ->
         request_exception(metadata, accounting, reason, duration)
 
@@ -534,7 +539,17 @@ defmodule ExAgent.Run.ModelRequest do
     do: request_failed(state, ExAgent.RequestError.wrap(reason))
 
   defp fail_model_request(state, reason, usage \\ nil) do
-    ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, false)
+    # A provider terminal reports the whole request's usage, as a custom model's
+    # incomplete finish does; any other failure leaves its usage partial.
+    complete? =
+      usage != nil and
+        match?(
+          %ExAgent.RequestError{reason: {:incomplete_response, finish}}
+          when finish in @incomplete,
+          reason
+        )
+
+    ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, complete?)
     ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
 
     cond do

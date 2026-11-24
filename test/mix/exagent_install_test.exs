@@ -118,6 +118,28 @@ defmodule ExAgent.InstallTest do
     assert {:error, _} = Igniter.Test.apply_igniter(changes)
   end
 
+  test "install refuses an existing Agents module without server_options/1" do
+    own = "defmodule ChatHost.Agents do\n  def list, do: []\nend\n"
+    files = Map.put(skeleton(), "lib/chat_host/agents.ex", own)
+
+    test_project(app_name: :chat_host, files: files)
+    |> compose_task("exagent.install", [])
+    |> assert_has_issue("ChatHost.Agents exists without server_options/1")
+  end
+
+  test "the installer source defines a module without Igniter" do
+    # Mix tracks only sources that define a module: adding Igniter later must recompile it.
+    source = Path.expand("../../lib/mix/exagent_install.ex", __DIR__)
+
+    script =
+      "IO.inspect({Code.ensure_loaded?(Igniter), Code.compile_file(#{inspect(source)}) |> Enum.map(&elem(&1, 0))})"
+
+    assert {"{false, [ExAgent.Install]}\n", 0} =
+             System.cmd(System.find_executable("elixir"), ["-e", script],
+               env: [{"ERL_LIBS", nil}]
+             )
+  end
+
   defp verify_calls!(ast) do
     aliases =
       for {:alias, _, [{{:., _, [{:__aliases__, _, [:ExAgent]}, :{}]}, _, names}]} <-

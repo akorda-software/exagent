@@ -48,23 +48,30 @@ para cualificar adaptadores (K7, G3) y se graban con autorización.
 ```elixir
 # ExAgent.Fixture — cassette de un caso; ExAgent.run/3 y run_stream/3 aceptan fixture: Fixture.t()
 @type mode :: :replay | :record | :record_missing
-@spec open(Path.t(), keyword()) :: {:ok, t()} | {:error, term()} # mode:, redact_*:
+@spec open(Path.t(), keyword()) :: {:ok, t()} | {:error, term()}
+#   mode:, case:, store_requests:, redact_request:, redact_response:
 @spec close(t()) :: {:ok, %{hits: n, recorded: n, misses: n, pruned: n}} | {:error, term()}
 @spec deny_live_models(keyword()) :: :ok                          # allow: [module()]
 @spec allow_live_models() :: :ok
+@spec denials() :: non_neg_integer()        # rechazos del guard desde que se instaló
 # ExAgent.Eval — run/3 añade fixtures: [dir:, mode:, redact_request:, redact_response:]
 @spec calibration(Report.t(), String.t(), %{String.t() => boolean()}, keyword()) ::
         {:ok, calibration()} | {:error, term()}
 # ExAgent.Eval.Report
-@spec to_json(t()) :: {:ok, map()} | {:error, term()}
+@spec to_json(t(), keyword()) :: {:ok, map()} | {:error, term()} # output_preview:, reasons:
 @spec from_json(map()) :: {:ok, t()} | {:error, term()}
 # ExAgent.Eval.Suite (behaviour) — target/1, cases/0, evaluators/0; opcionales options/0, labels/0
 ```
 
 ### 2.3 Cassette: emparejado, modos y redacción
 
-**Huella de petición.** `sha256` del JSON canónico v1 (`continuation/record.ex:987-998`) de `{v: 1,
-model: {system, name}, messages, tools: definition/1 en orden, output: {mode, schema}, settings}`.
+**Huella de petición (v1).** `sha256` del JSON canónico v1 (`continuation/record.ex:987-998`) de
+`{v: 1, model: {system, name, binding}, messages, instructions, tools: definition/1 en orden,
+output: {mode, schema, allow_text, final_step}, settings}`. `binding` es
+`Model.continuation_binding/1`: la configuración estática que cambia la respuesta (en ReqLLM
+proveedor, modelo, endpoint, perfil, modo y esfuerzo de razonamiento, capacidades y enrutado),
+sin credenciales; un binding inválido falla cerrado como `:invalid_fixture_request`. `settings` son
+los `ExAgent.Settings` salvo `timeout`, que solo afecta al transporte.
 Los mensajes van por el codec sin `timestamp`, `run_id`, `conversation_id`, `usage`, `model_name`,
 `continuation` ni `payload_omitted`. No entran el modo stream ni los deltas: lo grabado en buffered
 sirve a `run_stream` y viceversa. Huellas iguales se consumen en orden grabado; distintas casan en
@@ -80,10 +87,16 @@ emparejado laxo por orden daría respuestas viejas a preguntas nuevas.
 
 **Modos.** `:replay` (por defecto) nunca llama al modelo. `:record` llama a todo y reescribe.
 `:record_missing` llama solo en fallos y poda lo no usado. Un request fallido no se graba en 3.0: el
-caso no se escribe y el informe lo marca `fixture: :not_written`.
+caso no se escribe y el informe lo marca `fixture: :not_written`. Un fallo determinista con todos
+los requests correctos (validador agotado, nota que no se puede leer) sí se graba: en replay el gate
+de `--min-pass-rate` decide, no la ausencia de cassette. Tampoco se escribe un intento abortado
+(timeout o salida del run o de la nota), un límite de entradas, una cassette ilegible en
+`:record_missing`, ni un run que admitió más requests de los que pasaron por la fixture
+(`:fixture_bypassed`: un target que no reenvía `fixture:`).
 
 **Determinismo.** Con fixture, los `tool_call_id` nulos (hoy aleatorios, `model_request.ex:431`)
-pasan a `"call_" <> hex(sha256(huella <> índice))`, porque reentran en la petición siguiente. El uso
+pasan a `"call_" <> base64url(primeros 16 bytes de sha256(huella <> índice))`, con la forma y
+longitud de los ids vivos, porque reentran en la petición siguiente. El uso
 se reproduce tal como se grabó: `UsageLimits` y la contabilidad se comportan igual y la calidad
 (K7) se conserva; el informe dice "coste grabado, no gastado". En stream, replay re-trocea texto
 por palabras y emite thinking y tool calls como partes completas; no reproduce tiempos.
@@ -95,7 +108,14 @@ bucle: el run que graba ve exactamente lo que verá replay. La petición solo se
 `store_requests: true` (para `nearest` legible); por defecto solo la huella.
 
 **Alcance.** La fixture va en el `ExecutionScope`: la usa todo el árbol (raíz y `run_child`:
-delegación, `Judge.output_validator`, Advisor). Jobs o Server del target no: los para el guard.
+delegación, `Judge.output_validator`, Advisor). Un workflow la recibe en
+`root_options: [fixture: f]` (Composition y Flow; no se persiste y se vuelve a pasar a `resume/3`).
+Las runs que un callback `:approve` (`Judge.approver`) o un `summarize` de Compaction arrancan de
+forma síncrona con `ExAgent.run/3` heredan la fixture del run que las llama, salvo `fixture: nil`.
+Un fallo de fixture en esas revisiones falla cerrado: el approver no escala (`:tool_approval_failed`)
+y `output_validator` no acepta aunque tenga `on_error: :accept` (`:judge_failed`). El primer miss de
+un intento decide su error aunque un tool, Advisor o validador propio lo absorba. Jobs o Server del
+target no: los para el guard.
 
 ### 2.4 Formato persistido de fixtures
 
@@ -116,18 +136,22 @@ automático; un target función recibe `fixture:` en sus `run_opts` y basta reen
 de cualquier IO todo módulo fuera de `allow` (por defecto `Models.Test` y `Models.Fallback`, cuyos
 hijos se comprueban uno a uno) con `%RequestError{provider: :fixture, reason: :live_model_denied}`.
 Es el `ALLOW_MODEL_REQUESTS = False` de Pydantic AI: un target que ignora `fixture:` o arranca un
-Server falla en vez de gastar. Sirve igual en `test_helper.exs` de las apps.
+Server falla en vez de gastar. Sirve igual en `test_helper.exs` de las apps. `denials/0` cuenta los
+rechazos; `mix exagent.eval` sale con 2 si el replay tuvo alguno, aunque un evaluador propio o un
+tool absorba el error.
 
 ### 2.6 Informe JSON v1 y `compare/2`
 
 `to_json/1` produce `{"format":"exagent.eval_report","version":1,"exagent","created_at","suite",
 "mode":"replay"|"record"|"live"|null,"evaluators":[{name,threshold}],"cases":[{name,digest}],
 "results":[…]}`. Cada resultado lleva los campos de `Result` salvo `output`, que pasa a
-`output_preview` (≤ 1 KiB; `output_preview: 0` lo omite); el error va por
+`output_preview` (≤ 1 KiB; `output_preview: 0` lo omite); el `reason` de cada score se acota a
+2 KiB y `reasons: false` lo escribe `null` (el texto del juez puede citar la salida); el error va por
 `ErrorProjection.diagnostic/1` (`error_projection.ex:11-37`); cada score lleva `error: boolean`.
 `digest` es la huella canónica de input, expected y evaluadores: el informe no guarda inputs.
 `from_json/1` es estricto y **recalcula** `summary` desde los resultados, así cambiar fórmulas del
-resumen no cambia el formato. Persistido = contrato; `summary` en memoria = mapa aditivo.
+resumen no cambia el formato. Lee claves y valores con tablas explícitas, sin crear ni exigir átomos:
+funciona en una VM nueva antes de `app.start` (`mix exagent.eval --baseline`). Persistido = contrato; `summary` en memoria = mapa aditivo.
 
 `compare/2` conserva sus claves y añade `pass_rate_delta_interval: {lo, hi}`, `verdict: :improved |
 :regressed | :inconclusive | :no_common_cases`, `significant_regressions`, `changed_cases` (digest
@@ -147,8 +171,9 @@ la verdad: inferencia sobre *esta* suite fija, no sobre la población de tareas.
 ### 2.8 Juez: razona, cuenta y se calibra
 
 - **Prompt (3.0, cambio de comportamiento).** `Eval.judge(reasoning: true)` por defecto: razona y
-  termina en una línea `VERDICT: PASS|FAIL`; el parser lee la última línea no vacía y conserva el
-  recordatorio de formato. `reasoning: false` mantiene el prompt actual. `Judge.output_validator`
+  termina en una línea `VERDICT: PASS|FAIL`; el parser lee la última línea no vacía y tolera
+  énfasis Markdown, marca de cita o encabezado, mayúsculas o minúsculas y un punto final (otro texto
+  en esa línea no es veredicto); conserva el recordatorio de formato. `reasoning: false` mantiene el prompt actual. `Judge.output_validator`
   y `Judge.approver` siguen con etiqueta primero (están en el bucle; latencia).
 - **Uso.** `Judge.verdict` (privado) devuelve también el `%Message.Usage{}`; un evaluador puede
   devolver `{score, reason, %Message.Usage{}}` (aditivo). `Result.grading` y `summary.grading`
@@ -182,8 +207,9 @@ defecto `evals/fixtures`), `--record`, `--record-missing`, `--live`, `--allow-ci
 `--baseline`, `--min-pass-rate`, `--fail-on-regression` (activo con baseline), `--format
 text|json|junit`. Sin flag de grabación es replay con `deny_live_models/1`. Con `CI=true`,
 `--record*` se rechaza salvo `--allow-ci-record`; `--live` (nightly de pago, sin fixtures) se
-imprime en la primera línea. Salida: 0 ok, 1 gate fallido, 2 configuración o fixture ausente
-(chequeo previo, antes de gastar). La guía recomienda `preferred_envs: ["exagent.eval": :test]`.
+imprime en la primera línea. Salida: 0 ok, 1 gate fallido, 2 configuración, cassette ausente
+(chequeo previo, antes de gastar), ilegible o no escrita, miss de replay (también dentro de una
+revisión de aprobación, salida o nota) o un request vivo rechazado por el guard. La guía recomienda `preferred_envs: ["exagent.eval": :test]`.
 
 ### 2.10 Paquete, dependencias y contrato
 

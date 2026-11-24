@@ -55,6 +55,13 @@ defmodule ExAgent.Judge do
 
   @max_approval_args_bytes 8_192
 
+  # A fixture replay miss or a guard denial of a review.
+  defguardp fixture_failure?(reason)
+            when is_tuple(reason) and tuple_size(reason) == 2 and
+                   elem(reason, 0) == :model_request_failed and
+                   is_struct(elem(reason, 1), ExAgent.RequestError) and
+                   :erlang.map_get(:provider, elem(reason, 1)) == :fixture
+
   @output_instructions """
   You review an AI agent's final answer before it reaches the user. Judge it
   only against the criteria and the conversation shown. Reply with one line:
@@ -80,7 +87,10 @@ defmodule ExAgent.Judge do
   or cancellation stop the reviewer. For a durable run with model limits,
   validation detects the conflict after the executor's request and returns
   `{:error, {:judge_failed, :continuation_child_descriptor_required}}` even
-  with `on_error: :accept`.
+  with `on_error: :accept`. Under an `ExAgent.Fixture` the review replays from the
+  run's fixture; a replay miss or a `:live_model_denied` review fails with
+  `{:judge_failed, {:model_request_failed, %ExAgent.RequestError{provider: :fixture}}}`
+  even with `on_error: :accept`.
   Unknown or duplicate options raise `ArgumentError` when the validator is built.
   """
   @spec output_validator(keyword()) :: ExAgent.output_validator()
@@ -121,8 +131,9 @@ defmodule ExAgent.Judge do
         {:error, reason} ->
           telemetry(:output, :error)
 
-          # Never pass an unreviewed answer because the run itself ran out.
-          if on_error == :accept and not run_limit?(reason),
+          # Never pass an unreviewed answer because the run itself ran out or
+          # its fixture could not supply the review.
+          if on_error == :accept and not run_limit?(reason) and not fixture_failure?(reason),
             do: :ok,
             else: {:error, {:judge_failed, reason}}
       end
@@ -145,6 +156,11 @@ defmodule ExAgent.Judge do
   If the arguments exceed that limit or cannot be represented as a JSON
   object, the original call goes directly to `:escalate` (default: deny).
   The `:approval` verdict event reports `:error` when review is unavailable.
+
+  During a run with an `ExAgent.Fixture`, the review records and replays through
+  that fixture. A replay miss or a `:live_model_denied` review is not escalated:
+  it fails the run with
+  `{:tool_approval_failed, tool_name, {:exit, {:model_request_failed, %ExAgent.RequestError{provider: :fixture}}}}`.
 
   The `:approve` callback receives only the tool call, not the run, so each
   review is a separate run: its usage is not added to the run's usage, limits
@@ -181,6 +197,12 @@ defmodule ExAgent.Judge do
         {:ok, "ASK", _} ->
           telemetry(:approval, :ask)
           escalate(escalate, call)
+
+        # A replay miss or a live-model denial is not a reviewer outage: fail
+        # the run (Permissions turns the exit into :tool_approval_failed).
+        {:error, reason} when fixture_failure?(reason) ->
+          telemetry(:approval, :error)
+          exit(reason)
 
         {:error, _} ->
           telemetry(:approval, :error)
@@ -237,17 +259,19 @@ defmodule ExAgent.Judge do
   defp parse_review(%{output: output}, labels, false) when is_binary(output),
     do: parse(output, labels)
 
+  # The last non-empty line holds the verdict. Markdown emphasis, a heading or
+  # quote marker, the case of "verdict" and of the label, and a closing period
+  # are tolerated; any other text on that line is not a verdict.
   defp parse_review(%{output: output}, labels, true) when is_binary(output) do
     {line, reason} = output |> String.trim() |> String.split("\n") |> List.pop_at(-1)
 
-    case String.trim(line) do
-      "VERDICT: " <> label ->
-        if label in labels,
-          do: {:ok, label, reason |> Enum.join("\n") |> String.trim() |> shorten(2048)},
-          else: {:error, :invalid_verdict}
-
-      _ ->
-        {:error, :invalid_verdict}
+    with [_, word] <-
+           Regex.run(~r/\A[\s*_`#>]*verdict\s*[:\-]\s*[*_`]*([A-Za-z]+)[*_`]*[\s.!]*\z/i, line),
+         label = String.upcase(word),
+         true <- label in labels do
+      {:ok, label, reason |> Enum.join("\n") |> String.trim() |> shorten(2048)}
+    else
+      _ -> {:error, :invalid_verdict}
     end
   end
 

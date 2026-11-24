@@ -589,6 +589,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Binding ReqLLM v2: `version: 2, adapter: "req_llm"`, provider, model, endpoint efectivo, `profile`, `reasoning_mode` (`"disabled"`|`"enabled"`), `reasoning_effort`, `capabilities` (en los perfiles Chat, los hechos de catálogo de los que depende su wire, como en 2.x) y `routing` en OpenRouter. `:text_v1` no tiene binding (nil). El v1 de 2.x se lee canonicalizado (`Model.binding_match?/2`: `tool_profile` → `profile`, nil o `"none"` → `"disabled"`, sin `output_profile`) y se retira en 4.0.
 - Binding Fallback v2: `{"adapter": "exagent.fallback", "version": 2, "models": [...]}`; el v1 se lee canonicalizando cada candidato.
 - ReqLLM marca `Usage.accounting` v1 con `source: "req_llm"` y `quality: "normalized"`. El coste en USD del proveedor se convierte una vez a céntimos estimados.
+  - Stock rellena con cero los contadores omitidos: una dimensión es `available` solo con evidencia (el flag `usage_reported` de stock: input/output en todos los wires, cache en Anthropic; si no, un conteo de cache positivo). Reasoning exige el detalle del proveedor (Responses `output_tokens_details.reasoning_tokens`, o en Chat un conteo distinto de la completion entera, que stock infiere); en Anthropic nunca. Sin evidencia, `unavailable` y nil.
+  - Semántica por perfil: input `inclusive` en Chat, OpenRouter y Responses, `exclusive_cache` en Anthropic; el output incluye el reasoning. `:text_v1` conserva la de stock (desconocida si falta).
+  - Un coste calculado con una dimensión facturable `unavailable` es `partial` (`cents` nil, `subtotal_cents` conservado); la cache no se factura si el input es inclusivo y el catálogo no tiene tarifa de cache. Un cargo informado por el proveedor (OpenRouter `cost`) sigue `available`.
 
 *Models.Fallback.*
 - `new/1` (`:models` obligatoria, solo keyword list) valida el árbol y la unicidad de claves, y lanza ArgumentError si falla. Defaults: `max_retries` 2 (0..10), `backoff_ms` 500, `max_backoff_ms` 8000, `retry_statuses` [408, 429, 500, 502, 503, 504, 529] y `retry_transport` false. Un grupo inválido en un run devuelve `{:model_request_failed, %RequestError{provider: :fallback, reason: {:invalid_option, f}}}` con cero peticiones.
@@ -629,7 +632,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Anthropic reenvía `thinking` con su `signature` y `redacted_thinking` con su `data` byte a byte desde la continuación, con el mismo `tool_use.input`. `:text_v1` explícito sobre Anthropic conserva el guard 2.x (sin thinking ni historial con Response).
 - Responses: solo un `status: "completed"` autoriza tools u output; stock lee cualquier otro status como stop.
 - En native, un refusal expuesto rechaza. No se promete detectar un refusal que stock haya borrado.
-- El accounting de ReqLLM es `normalized` porque la API pública no distingue ausente de cero. Los límites strict lo rechazan antes del IO.
+- El accounting de ReqLLM es `normalized` porque la API pública no distingue ausente de cero en todos los contadores. Los límites strict lo rechazan antes del IO; los `:estimated` comparan el subtotal conocido con un `request_limit` finito obligatorio.
 - `Retry-After` es un mínimo y no se recorta al techo de backoff (RFC 9110). El plazo se comprueba antes de cada preflight y antes de despachar.
 
 **Decisiones vigentes.**
@@ -673,17 +676,35 @@ se conserva la receta `job_dispatch.ex`.
 El chat generado proyecta el texto del usuario y las partes Text del asistente
 al montar y al finalizar. Si pierde el ACK de admisión, conserva el request_id
 y bloquea otro envío hasta recibir un evento de esa petición, conversación y
-emisor. Runtime.pending lee la caducidad del registro que aporta cada item.
+emisor. Se suscribe al topic del id canónico de la fila, no al parámetro de la
+URL. Denegar sin motivo registra el mensaje por defecto. El instalador arranca
+Conversations justo después del Repo, antes de Oban, y rechaza un módulo
+`Agents` ajeno sin `server_options/1`. El worker de reanudación devuelve el
+error, y Oban reintenta con backoff hasta 20 veces, si el registro no está
+disponible o la conversación no arranca o no se restaura; la reentrega es
+segura porque C7 nunca repite un efecto sin confirmar. Runtime.pending lee la
+caducidad del registro que aporta cada item; cada item lleva el id de la
+conversación, el `call_id` estable de la llamada retenida y un `operation_id`
+nuevo en cada lectura, como `Continuation.pending/2`.
 
 Conversations activa un Server temporal por clave local. Por defecto hiberna
 tras 15 segundos y para tras 15 minutos de inactividad confirmada en idle o
 paused. Trabajo actual o en cola, checkpoints pendientes y pids adjuntos
-impiden la parada. Las lecturas no cuentan como actividad. Runtime v1 expone
-el tiempo monotónico transcurrido en milisegundos y el número de adjuntos.
+impiden la parada. Las lecturas no cuentan como actividad. Una petición que ya
+está en el buzón cuando vence el temporizador se lee antes de decidir. Las
+paradas propias (`:idle`, `:superseded`) y la del host (`:stopped`) responden
+antes a toda petición leída, así que una salida con esas razones es no entrega
+y `Conversations.call/4` reintenta. La parada del host emite la cancelación de
+la petición activa y de la cola, y `:server_stopped` con `:stopped`. Runtime v1
+expone el tiempo monotónico transcurrido en milisegundos y el número de adjuntos.
 
 Runtime v1 enumera Server, Session y Jobs por nodo, kind y namespace. El detalle
 consulta memoria y proyecta antes del salto de nodo. Solo `pending/2` consulta
 el Store. El host autoriza al operador y controla cualquier MFA de redacción.
+Los estados de Server, Session y Jobs derivan `Inspect` solo con ids y estado:
+los informes de caída de OTP 27+ imprimen los argumentos del stacktrace, que
+`format_status/1` no filtra. Una llamada desconocida responde
+`{:error, :unsupported_request}` (Session: `{:error, :invalid_command}`).
 Las páginas de eventos reutilizan el buffer acotado; Session lo activa bajo demanda
 en el arranque. Las claves nuevas de los mapas v1 son aditivas.
 
@@ -788,7 +809,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - Contenido: los Events viven dentro de la frontera de confianza de la aplicación y llevan contenido
     completo (prompt, deltas, respuestas, args, resultados y outputs). `Event.strip_content/1` lo pone a
     `nil` según la columna de contenido del catálogo, una cláusula por tipo; un tipo desconocido pierde
-    todo el payload.
+    todo el payload. `error_payload/1` lleva `reason` (proyección de UI, conserva strings) y `diagnostic`
+    (`ErrorProjection.diagnostic/1`); `strip_content/1` sustituye cada `reason` de error (raíz, outcome
+    anidado y `persistence.error`) por su `diagnostic`.
   - Backlog: `Event.cursor/1` (`"emitter_id:seq"`) y `Event.after?/2`. El Server guarda los últimos eventos
     en `event_buffer` (por cuenta y por `external_size`; un evento mayor que `max_bytes` no se guarda) y
     `events_since/2` devuelve `{:ok, events, cursor}` sin hueco frente a los vivos, o
@@ -802,8 +825,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `[:exagent, :run, :start|:stop|:exception]` con `telemetry_span_context` opaco por intento y linaje
     `run_id root_run_id parent_run_id attempt_id`, sin `prompt`.
     `:stop` cubre `:succeeded` y `:paused`; su duración es la del intento, y el uso y los pasos son acumulados.
+    El `reason` de `:exception` es el diagnóstico acotado.
   - `[:exagent, :model, :request, :start|:stop|:exception]`, uno por petición admitida (§4); las medidas de
-    tokens solo aparecen si el proveedor las informó.
+    tokens solo aparecen si el proveedor las informó. Un terminal incompleto del proveedor
+    (`{:incomplete_response, f}`) es `:stop` con `finish_reason` y sus tokens, con cualquier modelo.
   - `[:exagent, :compaction, :stop]` (`agent run_id step compactor status error`).
   - `[:exagent, :tool, :stop]` (`run_id tool_call_id status success duration_measured`), `[:exagent, :model, :retry]` (Fallback),
     `[:exagent, :job, :start|:stop]`, `[:exagent, :judge, :verdict]` y `[:exagent, :memory, :command]`.
@@ -819,7 +844,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     `exagent.{delegation,compaction,checkpoint}` y los de coordinación siguen siendo internos.
   - Atributos `exagent.<id>` (etiquetas de 256 bytes como máximo), `exagent.status` (incluye `paused`) y `exagent.continuation.*`.
   - `gen_ai.usage.*` (incluido `usage.reasoning.output_tokens`) va solo en el span de request y solo para
-    dimensiones informadas; `exagent.usage.*` en el run es inclusivo del árbol.
+    dimensiones informadas; `exagent.usage.*` en el run es inclusivo del árbol. `gen_ai.usage.input_tokens`
+    exige semántica de input conocida (en Anthropic suma la cache leída y escrita informadas);
+    `gen_ai.response.id` solo lo pone el bridge de ReqLLM.
   - Contenido opt-in (`content: true` y `redact`): campos `:system_instructions :input_messages
     :output_messages :tool_arguments :tool_result` → `gen_ai.system_instructions`, `gen_ai.input.messages`,
     `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. El redactor recibe y
@@ -883,8 +910,14 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 El Server conserva la identidad del registro, la revisión y el digest del
 snapshot confirmado. El Writer los comprueba antes de abrir o reanudar y el
 CAS protege la ventana hasta la escritura. La administración que solo cambia
-la revisión del registro conserva la valla. En modo snapshot, ETS y Postgres
-comprueban la revisión al guardar tanto Server como Session.
+la revisión del registro conserva la valla. Si el snapshot solo avanzó por el
+intento propio del Server (mismo registro, run y `attempt_id`, porque el worker
+murió sin informar), el Server adopta el registro en lugar de declararse
+superado. Un Server en espera (paused, blocked o reset_required) con turnos en
+cola relee la valla cada `idle_timeout`; sin temporizador la lee al admitir un
+turno, de modo que nunca acepta un turno que no podrá arrancar. En modo
+snapshot, ETS y Postgres comprueban la revisión al guardar tanto Server como
+Session.
 
 **Responsabilidad.** Persistir snapshots de conversación (Server/Session) y, de forma
 opcional, un registro atómico por ejecución que permite pausar ante una aprobación humana,
@@ -935,19 +968,19 @@ referencia completa; si falta algún campo devuelve `:continuation_conflict` ant
 *API administrativa (`ExAgent.Continuation`, siempre sobre un `Store.Scope`).*
 | Función | Efecto | Retorno |
 |---|---|---|
-| `list_runs(store, %{status, limit 1..100 (50), after})` | Lee una página física con el mismo estado que `get/2` | `{:ok, %{runs: [%{id, status, revision, updated_at, pending}], cursor}}` |
+| `list_runs(store, status:, limit: 1..100 (50), after:)` | Lee una página física con el mismo estado que `get/2`; opciones keyword (`ArgumentError` ante clave o valor inválido) | `{:ok, %{runs: [%{id, status, revision, updated_at, pending}], cursor}}` |
 | `pending(store, id)` | Bandeja de un run leída de una sola revisión: aprobaciones sin decidir (orden de `approval_id`) y diferidas abiertas (orden de `effect_id`), cada una con un `operation_id` nuevo | `{:ok, [%ApprovalRequest{} \| %DeferredCall{}]}`; `[]` si no hay nada que resolver |
 | `get(store, id)` | Consulta de datos; no autoriza nada | `{:ok, %{status, kind, revision, record_id, run_id, pending, effects, retryable_effects, historical_uncertainty, record}}` |
-| `decide(store, %ApprovalRequest{}, decisión, actor:, authorize:, tool:)` | `:approve`, `{:approve, args: map}` (edición; exige `tool:`), `:deny`, `{:deny, message: texto}` o `:cancel`; antes de autorizar comprueba la solicitud frente al registro vigente | `admin_reply` |
+| `decide(store, %ApprovalRequest{}, decisión, actor:, authorize:, tool:)` | `:approve`, `{:approve, args: map}` (edición; exige `tool:`), `:deny`, `{:deny, message: texto}` o `:cancel` (solo si su aprobación sigue en el run vigente); antes de autorizar comprueba la solicitud frente al registro vigente | `admin_reply` |
 | `decide(store, id, :cancel \| :expire, opts)` | Forma por ID: `record_id`, `revision`, `operation_id`, `actor`, `authorize` | `admin_reply` |
-| `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable | `admin_reply` |
+| `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable; tras la fecha límite, `:expired` | `admin_reply` |
 | `retry_checkpoint(store, token)` | Reaplica exactamente la transición de datos fallida | igual que `Store.transition` |
-| `recover(store, id, opts)` | Revoca un claim con el lease vencido | intents sin resolver → `uncertain`; si no → `ready` o `expired` |
+| `recover(store, id, opts)` | Revoca un claim con el lease vencido; vencido el plazo cierra las diferidas como `expire` | intents sin resolver → `uncertain`; si no → `expired`, `pending` (diferida abierta) o `ready` |
 | `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `validation_error`, `denied`, `failed`, `not_executed`) | `admin_reply` |
 | `reconcile_model(store, id, effect_id, %{response, model_data}, opts + agent/continuation)` | Respuesta efectiva tras los hooks y estado portable; sin IO de modelo | ídem |
 | `retry_effect(store, id, binding, opts + accept_duplicate_risk: true, idempotency_key)` | Autoriza un intento nuevo enlazado; no ejecuta | ídem |
 | `acknowledge_history(store, id, opts + evidence_hash, allow_evidence_deletion: true)` | Permite borrar más tarde la incertidumbre histórica; no la resuelve | ídem |
-| `prune_page(store, before_ms, actor_id, query)` | Borra los terminales elegibles de una página | `{:ok, %{results: [{key, result}], cursor}}` |
+| `prune_page(store, before_ms, actor_id, limit:, after:)` | Borra los terminales elegibles de una página; opciones keyword como `list_runs` | `{:ok, %{results: [{key, result}], cursor}}` |
 
 Cada mutación devuelve el mismo `admin_reply`: `%{status, revision, replayed, continuation, pending}`,
 con `record` y `receipt` solo si `diagnostics: true`. `continuation` es la referencia para reanudar
@@ -960,14 +993,18 @@ La operación distingue `:approve`, `:edit`, `:deny`, `:cancel`, `:expire`, `:su
 recuperación, y el target lleva `original_args`, `args`, `message` y `result`. Las opciones se
 validan como keyword con claves conocidas, únicas y obligatorias antes de leer el registro; si no,
 `ArgumentError`. Un valor inválido del revisor (decisión, args, mensaje o resultado) devuelve un error.
+El target describe el registro y el item almacenado (`run_id`, `call_id`, `tool_name`, `definition`,
+`policy`, `original_args`), nunca campos copiados de la solicitud.
 
 *Bandeja.* Las solicitudes de una misma lectura de `pending/2` se deciden en cualquier orden: cada
 una liga `record_id`, `approval_id` y `payload_hash` (o la diferida y su `deferred_hash`), no la
 revisión entera; la escritura compara la revisión que lee y un reintento con el mismo item
-reproduce su recibo. Una solicitud que ya no coincide da `:stale_request`, otro lifetime
-`:record_mismatch` y un item ya decidido `:decision_conflict`. `decisions` declara lo que acepta
-cada solicitud: `[:approve, :edit, :deny]` en el agente y `[:approve, :deny]` en Composition/Flow;
-lo demás, `:unsupported_decision`. Una edición exige la tool con el nombre y el fingerprint de
+reproduce su recibo. Una solicitud que ya no coincide da `:stale_request` (también un `:cancel`
+con una solicitud de un run anterior), otro lifetime `:record_mismatch` y un item ya decidido
+`:decision_conflict`; tras la fecha límite, `:expired`, y sobre un run que ya no está pendiente,
+`:invalid_transition`. `decisions` declara las decisiones por llamada que acepta el registro:
+`[:approve, :edit, :deny]` en el agente y `[:approve, :deny]` en Composition/Flow; lo demás,
+`:unsupported_decision`, diga lo que diga la solicitud. `:cancel` es del run y no figura ahí. Una edición exige la tool con el nombre y el fingerprint de
 schema de la solicitud (`:tool_mismatch`) y args que pasan su validación, la normalización JSON y
 `max_payload_bytes` (`{:invalid_args, errores}`); args iguales a los del modelo son una aprobación
 simple. Un deny lleva un mensaje de 1 a 4096 bytes (por defecto "The reviewer denied this tool
@@ -978,7 +1015,10 @@ aquí; un item de otro agente o namespace da `:stale_request` sin IO.
 pausa un run de agente (no un hijo delegado) con `:continuation`: el outcome confirmado
 `deferred` guarda `kind` y `meta` (objeto JSON ≤ 64 KiB, sujeto a la retención). `supply_result`
 liga el resultado a esa diferida; al reanudar, el after-hook corre una vez sobre el resultado y el
-callable no se vuelve a invocar. Sin continuación, o en un hijo, la llamada queda `:unknown` y el
+callable no se vuelve a invocar. El comando lleva solo la diferida, su `deferred_hash`, el outcome y
+los bytes del `ToolReturn`; el reductor lo coloca en el frame, así que un reintento con el mismo
+item reproduce su recibo aunque después se decidieran otros items de la bandeja. Una diferida de un
+lote cuya otra llamada quedó incierta vuelve a la bandeja al reconciliarla: el run queda `pending`. Sin continuación, o en un hijo, la llamada queda `:unknown` y el
 run falla con `{:deferral_unsupported, name}`. Composition y Flow no las admiten.
 
 *Estados.* Almacenados: `ready`, `claimed`, `pending`, `uncertain`, `completed`, `denied`,
@@ -990,13 +1030,20 @@ y la última pasa a `ready`. Un deny es por llamada y no termina el run, tampoco
 pendientes: la llamada reanudada devuelve `:denied` con el mensaje y el modelo continúa; `denied`
 solo se lee de registros 2.x. `cancel`/`expire` cierran `ready`, `claimed` o `pending` en los
 tres frames; si hay un intent, un callback o una diferida `:external` sin confirmar, el resultado
-es `uncertain`. Una diferida `:external` cancelada aún admite `supply_result`, que la confirma.
+es `uncertain`. Una diferida `:external` cancelada o caducada aún admite `supply_result`, que la
+confirma. Ese cierre es definitivo para el run: el último recibo `cancel`/`expire` del run vigente
+sin un `claim` posterior (`Record.closing/1`) hace que `reconcile`, `reconcile_model` y
+`supply_result` resuelvan la incertidumbre en `cancelled` o `expired`, nunca en `ready`, y que
+`retry_effect` devuelva `:invalid_transition` sin bindings. Resolver la incertidumbre con una
+diferida abierta deja el run `pending` (pasada la fecha límite, `expire` la cierra); sin nada
+abierto y pasada la fecha límite, `expired`, como `recover`.
 
 *Errores frecuentes.* `:conflict` (revisión), `:operation_conflict` (mismo `operation_id`
 con otro digest), `:record_mismatch` (otro lifetime), `:not_found`, `:invalid_command`,
 `:invalid_time`, `:clock_regressed`, `:record_limit`, `:receipt_limit`, `:active_or_retained`,
 `:invalid_store_return`, `:unsupported_store_capability`, `:invalid_decision`,
-`:invalid_reconciliation`, `:invalid_model_reconciliation`, `:invalid_effect_retry`,
+`:invalid_transition` (operación no válida en el estado vigente), `:expired` (fecha límite
+vencida), `:invalid_reconciliation`, `:invalid_model_reconciliation`, `:invalid_effect_retry`,
 `:invalid_checkpoint_token`, `:invalid_scan`, `:invalid_retention`,
 `:model_state_not_persistable`, `:model_state_not_restorable`, `:invalid_start` (IDs de un run
 reciente) y, en la bandeja, `:stale_request`, `:decision_conflict`, `:unsupported_decision`,
@@ -1172,15 +1219,20 @@ son las de Composition.
 *Resultado de un workflow.* `{:ok, %ExAgent.Coordination.Result{}}` con `status: :succeeded | :paused`, o `{:error, %RunError{partial: map}}`
 con `:failed`/`:cancelled`. El mapa contiene `output` (la del último paso o la del merge),
 `steps` (por orden declarado: `id`, `index`, `run_id`, `status` en
-`:not_started|:running|:paused|:succeeded|:failed|:cancelled`, `input`, `output`,
+`:not_started|:running|:paused|:succeeded|:failed|:cancelled`, `input`, `output`, `output_name`
+(la tool de salida elegida, como en `ExAgent.Result`, leída de la resolución de salida
+persistida; `nil` en texto, native y registros sin esa evidencia),
 `output_omitted`, `error` portable y `messages` retenidos), `usage`, `usage_status`, `request_count`, `tool_calls`,
 `cost_cents`, `cost_status`, `continuation` (referencia v1: `id`, `record_id`, `revision`,
 `run_id`, `attempt_id`), `continuation_checkpoint` (token de reintento), `attempt_id`, `error_step_id`
-y `error_phase`. Las historias pertenecen a los pasos. Ambos workflows exponen `output_omitted`.
+y `error_phase`; con un token pendiente, también `max_checkpoint_bytes`, `continuation_retention`,
+`effect_attempts` e `historical_uncertainty`, declarados en el struct. Las historias pertenecen a los pasos.
+Ambos workflows exponen `output_omitted`.
 Las fases son `:open | :prepare | :mapping | :select | :execute | :merge | :checkpoint`.
-La relectura de un fallo devuelve `{:workflow_failed, error_portable}` con la fase
-y el paso confirmado. Cancelación y expiración devuelven su motivo y estado
-`:cancelled`. La relectura terminal no reclama el registro.
+El motivo vivo de un paso o rama fallidos es el suyo (`{:capability_failed, …}`,
+`{:max_steps_exceeded, n}`), también en Flow. La relectura de un fallo devuelve
+`{:workflow_failed, error_portable}` con la fase y el paso confirmado. Cancelación y
+expiración devuelven su motivo y estado `:cancelled`. La relectura terminal no reclama el registro.
 
 *Formatos persistidos.* Identidad portable `composition_definition_version: 1` (`kind: "sequence"`,
 pasos con `input_kind` `initial|previous_output|host`) o `flow_definition_version: 1`. Ambas
@@ -1208,7 +1260,7 @@ con `job_id` y `name` en los metadatos.
 devuelve un `Report`; una configuración inválida, incluidos nombres de evaluador repetidos, lanza `ArgumentError` antes de ejecutar nada.
 El target es `%ExAgent{}` o `fn input, run_opts -> {:ok, result} | {:error, reason} end`.
 `Case.new(name, input, expected:, metadata:, run_opts:)`. `evaluator(name, fun/1, threshold: 1.0)`
-recibe `outcome = %{case, output, result, error}` y devuelve `true | false | 0..1 | :skip`,
+recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fixture`) y devuelve `true | false | 0..1 | :skip`,
 `{valor, razón}` o `{:error, texto}`. Evaluadores incluidos: `equals/1`, `contains/1`,
 `matches/2`, `tool_called/2` (`:times`, `:args`, `:status`, `:step`) y `judge/1` (`:model`,
 `:criteria`, `:model_settings`, `:max_transcript_bytes` ≥1024 con 16 000 por defecto, `:step`,
@@ -1236,6 +1288,7 @@ el texto de consola o CI.
 - La pausa solo se publica tras el ACK y el DOWN de todos los workers. Una aprobación abre un drenaje común: no arranca ramas en cola y termina las ya admitidas.
 - Los outcomes de Flow siguen el orden de la definición. Cada rama envía una confirmación de tamaño fijo etiquetada con el PID del Writer. Motivo: no copiar resultados grandes ni consumir mensajes ajenos del buzón del llamante.
 - `fail_fast` deja de admitir ramas tras el primer fatal confirmado y drena las admitidas. No deshace los efectos de las hermanas. `:collect` puede terminar en `:succeeded` con ramas fallidas.
+- Un fallo terminal de nodo solo se escribe con un certificado del propio registro: fatal de tool, salida agotada, retención, o un paso en `request` con su último lote consumido y `run_step >= max_steps` (`node_fail`, error portable fijo `runtime_error` con `details.reason = "max_steps_exceeded"`). Los demás fallos del run (límites antes del IO, validador `{:fail}`, modelo) dejan el paso `running` y el registro `claimed`. Motivo: ningún texto de error autoriza una escritura terminal ni un replay.
 - Un workflow completado con scope v2 calcula sus totales sumando las vistas por operación del ancestro raíz. En otro estado, la proyección parcial es conservadora.
 - Jobs asigna el ID en el cliente antes de enviar. `not_started` solo indica un rechazo confirmado o una ausencia local observada antes del envío. Si no hay confirmación, la respuesta es `unknown` con el ID. Motivo: un alta tardía no se repite a ciegas.
 - Un job vive fuera del run: no hereda su plazo, sus límites ni su cancelación, y su uso no se suma. Permisos y continuaciones solo ven el alta.
@@ -1246,6 +1299,9 @@ el texto de consola o CI.
 - Eval separa la fase de runs y la de puntuación, cada una con su propio plazo, en tasks sin enlace bajo su propio supervisor. Motivo: un evaluador lento no descarta un run terminado y un target que cae no tumba al llamante.
 - Un run fallido no se puntúa, pero conserva el uso de su parcial. Un error de calificación puntúa 0, lleva `error: true` y falla con cualquier umbral; una abstención es `nil`. Un par anidado también es un error.
 - En workflows, `judge` y `tool_called` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
+- La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
+- La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
+- `mix exagent.eval` sale con 2 ante cassette ausente, ilegible o no escrita, miss anidado o rechazos del guard (`Fixture.denials/0`); con 1 solo por el gate. El informe acota cada `reason` a 2 KiB (`reasons: false` lo omite) y `from_json/1` lee con tablas explícitas, sin átomos previos.
 - En `tool_called`, si se omitieron partes de la respuesta, la cuenta es una cota inferior y un resultado indecidible es un error de calificación. `:status` empareja las llamadas por ID dentro del lote y cada parte de usuario cierra el lote.
 - Una cobertura desconocida no equivale a cero. Tokens, peticiones y llamadas a herramientas llevan cobertura propia.
 
@@ -1271,7 +1327,7 @@ el texto de consola o CI.
 - Un mapper cuyo input no se confirmó puede volver a ejecutarse. No hay exactly-once para callbacks arbitrarios del host.
 - Jobs pierde todo al reiniciarse, y un registro ausente no dice si el trabajo llegó a ejecutarse. Los IDs no sirven como clave de idempotencia. Entre nodos, la entrega y las consultas pueden competir.
 - Un `:tool_timeout` del agente más corto puede cortar la tool antes de que devuelva el ID, aunque el job se ejecute después.
-- Eval admite fixtures por caso, intento y grading. El uso reproducido procede de la grabación. El uso del revisor de `judge` sigue fuera de los totales. `repeat` con una misma clave de continuación produce conflictos; usa un target función con una clave por intento.
+- Eval admite fixtures por caso, intento y grading. El uso reproducido procede de la grabación. El uso del revisor de `judge` sigue fuera de los totales. La fixture ambiente de `:approve` y `summarize` solo alcanza runs síncronas del mismo proceso; un evaluador propio que llama a un modelo debe pasar `fixture: outcome.fixture`. `repeat` con una misma clave de continuación produce conflictos; usa un target función con una clave por intento.
 - `tool_called` y `judge` sin `:step` ven en un workflow un historial raíz vacío (ver Candidatos).
 
 ## 10. Contexto y extensiones: memoria, compactación, skills y MCP
@@ -1444,6 +1500,44 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Cierre definitivo, bandeja coherente y opciones keyword (K6, revisión final)
+
+- **Problema:** un `:cancel` con una solicitud de un run anterior cancelaba el vigente; tras `cancel`/`expire`, `reconcile` o `supply_result` devolvían el run a `ready`; una diferida junto a una llamada incierta quedaba inalcanzable; el replay de `supply_result` dependía de otras decisiones; `list_runs`/`prune_page` tomaban un mapa.
+- **Decisión:** el último recibo `cancel`/`expire` del run vigente sin `claim` posterior cierra el run; resolver deja `uncertain`, ese cierre, `pending` (diferida abierta), `expired` (plazo vencido) o `ready`. `:cancel` por solicitud exige su aprobación en la ejecución vigente y el target sale del registro. El comando `supply_result` lleva solo la diferida y los bytes del `ToolReturn`. Opciones keyword con `ArgumentError`.
+- **Alternativas:** un campo persistido de cierre (versión nueva); mantener `ready` y confiar en el host.
+- **Impacto y migración:** sin formato nuevo; los registros 2.x (recibos con `run_id`) siguen restaurando. Migrar los mapas de `list_runs`/`prune_page`.
+- **Evidencia:** `continuation_{deferral,decisions,inbox,approval,cleanup}_test.exs`, `structural_admin_test.exs`.
+
+### 2026-11-24 — Ciclo de vida F3: no entrega al parar, parada ordenada y valla en espera
+- **Problema:** una petición que llegaba durante la expulsión por inactividad salía `:result_unconfirmed` y no se reintentaba. Un Server pausado y superado admitía turnos que nunca iban a correr. `Conversations.stop` descartaba la cola sin eventos. El propio intento caído se tomaba por un supersede.
+- **Decisión:** un Server que sale con `{:shutdown, :idle | :superseded | :stopped}` ya respondió todo lo que leyó, así que esa salida significa no entrega (`:unavailable`) y `Conversations.call/4` reintenta. La expulsión espera un buzón vacío. Un Server de continuación en espera relee la valla en cada tick, o al admitir si no tiene temporizador, y al quedar superado cancela su cola. Una parada del host cancela en orden con razón `:stopped` y sin IO de Store. El intento propio (`record_id`, `run_id`, `attempt_id`) se adopta.
+- **Alternativas:** tratar toda salida como no confirmada (rompe el reintento seguro); bloquear la expulsión con trabajo en vuelo sin leer el buzón (deja la carrera); persistir en `terminate/2` (efecto no confirmado, contra C7); `@derive Inspect` y un `handle_call` comodín (pertenecen a otra corrección).
+- **Impacto y migración:** `[Unreleased]` del changelog y `guides/migration.md`. Los monitores de `stop/3` ven `{:shutdown, :stopped}`. Sin formatos nuevos; los registros 2.0–2.3 siguen restaurando.
+- **Evidencia:** `conversations_test.exs` y `continuation_server_test.exs` (cinco regresiones), `published_continuation_restore_test.exs`.
+
+### 2026-11-24 — Correcciones de revisión de F4: alcance, huella y gate
+La fixture cubre todo lo que un run ejecuta en su nombre: workflows por `root_options`, y revisores y resumidores síncronos por fixture ambiente; un fallo de fixture en una revisión falla cerrado. La huella v1 incluye el binding estático y excluye `timeout`, sin versión nueva porque F4 no se publicó. Se graban los fallos deterministas y el gate decide; un run que esquiva la fixture no se escribe. Las denegaciones del guard y los miss anidados salen con 2. El lector del informe no depende de átomos cargados.
+
+### 2026-11-24 — Fallos confirmados de paso y resultados coherentes de workflow (revisión final K8/F5/K7.6)
+
+- **Problema:** un paso o rama que agotaba `max_steps` quedaba `running` con el registro `claimed`, la relectura daba `:continuation_not_ready` y `:collect` abortaba; en Flow el motivo vivo era el mapa portable; `step_result` no tenía `output_name`; `Coordination.Result` añadía claves fuera del struct; `Toolset` solo reservaba `final_result` exacto.
+- **Decisión:** transición `node_fail` en Frame10/11, certificada solo por el frame (paso en `request`, último lote consumido, `run_step >= max_steps`), con error portable fijo; el fatal se selecciona como los de salida y retención. Los demás fallos del run siguen sin escritura terminal. Flow devuelve el motivo vivo de la rama del fatal. `output_name` se lee de la resolución de salida persistida. Claves declaradas. `Output.reserved?/1` en `Toolset`.
+- **Alternativas:** marcar `:failed` solo en la proyección viva (registro bloqueado y `:collect` roto); confiar en el texto del error (viola «ningún error autoriza una escritura terminal»); campo `output_name` persistido (innecesario: la evidencia ya existe); certificar límites y validador ya (estado persistido nuevo, 3.x).
+- **Impacto y migración:** `[Unreleased]`, `guides/coordination.md`, `guides/tools-and-output.md`, known-limits; un nodo 2.x que lea un registro con `node_fail` lo rechaza.
+- **Evidencia:** `sequence_run_test.exs`, `flow_runtime_test.exs`, `toolset_test.exs`; frame10_*, flow_*, composition_*, delegation_runtime_* y `published_continuation_restore_test.exs` en verde.
+
+### 2026-11-24 — Informes de caída sin contenido y reanudación generada robusta (F1, F2)
+- **Problema:** en OTP 27+ el informe de caída imprime los argumentos del stacktrace, que `format_status/1` no filtra: una llamada desconocida a Server volcaba el estado, historial incluido. El chat generado arrancaba Conversations después de Oban y el worker cancelaba `:unavailable` con `max_attempts: 1`, de modo que la continuación quedaba `:approved`. Además: denegar sin motivo fallaba, un UUID en mayúsculas no recibía eventos, el instalador cableaba un `Agents` ajeno y añadir Igniter después dejaba `ExAgent.Install` sin compilar.
+- **Decisión:** los estados de Server, Session y Jobs derivan `Inspect` solo con ids y estado, y Server responde `{:error, :unsupported_request}` a una llamada desconocida. El instalador pone Conversations tras el Repo y antes de Oban, lee el PubSub del entorno del Endpoint, da un issue ante un `Agents` sin `server_options/1` y, sin Igniter, define un `ExAgent.Install` vacío. El worker devuelve el error para `:unavailable`, `{:start_failed, _}` y `{:restore_failed, _}`, y Oban reintenta con backoff hasta 20 veces (reentrega segura por C7). Denegar en blanco usa el mensaje por defecto; el topic usa `row.id`; `Runtime.pending` añade `:call_id` y un `:operation_id` por lectura.
+- **Alternativas:** `{:snooze, _}` para los transitorios (el motor Basic devuelve el intento al posponer, así que la espera no tendría cota); redactar en `format_status/1` (no alcanza al stacktrace); `:before` en Igniter (no existe).
+- **Impacto y migración:** `[Unreleased]`; las apps ya generadas portan a mano el orden del hijo, el worker, `show.ex` y `pubsub/0`. Sin formatos persistidos nuevos.
+- **Evidencia:** `runtime_test.exs`, `continuation_server_test.exs`, `exagent_install_test.exs` (golden, issue, subproceso sin Igniter) y el consumidor `gen-live` offline 8/8; `published_continuation_restore_test.exs` en verde.
+
+### 2026-11-24 — Uso con evidencia, diagnóstico acotado y terminal incompleto (revisión K5/K7)
+Stock rellena con cero lo omitido; una dimensión ReqLLM solo es `available` con `usage_reported`, un conteo de cache positivo o el detalle de reasoning del proveedor (nunca en Anthropic), y cada perfil de tools declara su semántica de input. Un coste calculado con una dimensión facturable desconocida es `partial`; el cargo del proveedor no. `[:run, :exception]` y `strip_content/1` usan `ErrorProjection.diagnostic/1`: `error_payload/1` lleva `diagnostic` junto a la proyección de UI. Un `{:incomplete_response, f}` del adaptador es `:stop` con sus tokens, como en un modelo propio. Sin formato persistido nuevo: `diagnostic` es un campo aditivo de eventos y health.
+
+ReqLLM 1.31 de serie no conserva si OpenAI informó los tokens de caché, así que el coste de OpenAI sin evidencia de caché es `partial`: el subtotal se calcula con toda la entrada a tarifa completa, cota superior que mantiene conservadores los presupuestos estimados. Recuperar el coste exacto exige que ReqLLM exponga esa evidencia (cambio upstream, no un parche local).
 
 ### 2026-11-24 — Retirada de las macros de ejemplo (F1.4/G1)
 

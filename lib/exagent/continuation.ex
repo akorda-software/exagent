@@ -107,6 +107,7 @@ defmodule ExAgent.Continuation do
       {[:evidence_hash, :allow_evidence_deletion | @id_options], @binding_required}
   }
   @supplied_statuses [:succeeded, :failed, :denied, :not_executed]
+  @scan_options [:limit, :after]
 
   @doc """
   Read one page of agent runs in a trusted scoped Store. Each entry contains
@@ -117,8 +118,9 @@ defmodule ExAgent.Continuation do
   The `:executing` filter finds claimed records with an admitted intent or
   callback whose outcome is unconfirmed. That status can outlive the worker.
 
-  Pass a map with optional `:status`, `:limit` (1–100, default 50) and
-  `:after` (the previous page's cursor). The limit bounds physical rows
+  Options are `:status` (one of `t:run_status/0`), `:limit` (1–100, default 50)
+  and `:after` (the previous page's cursor, or nil). An unknown option or an
+  invalid value raises `ArgumentError`. The limit bounds physical rows
   examined. Even an empty page can have a next cursor. Keep the complete Store
   cursor on the server and pass it back unchanged. Its size is adapter-defined.
   Pages reflect successive reads, not a consistent snapshot.
@@ -126,13 +128,20 @@ defmodule ExAgent.Continuation do
   Authorize the operator for the namespace before listing. Use `pending/2`
   for fresh review items on the selected run.
   """
-  def list_runs(store, query \\ %{})
+  def list_runs(store, opts \\ [])
 
-  def list_runs(%Store.Scope{} = store, query) when is_map(query) do
-    {wanted, scan} = Map.pop(query, :status)
+  def list_runs(%Store.Scope{} = store, opts) do
+    opts = Options.validate!(opts, "Continuation.list_runs", @scan_options ++ [:status])
+    wanted = opts[:status]
 
-    with true <- is_nil(wanted) or wanted in @run_statuses,
-         {:ok, page} <- Store.scan_records(store, scan) do
+    Options.check!(
+      is_nil(wanted) or wanted in @run_statuses,
+      "Continuation.list_runs",
+      :status,
+      "a run status"
+    )
+
+    with {:ok, page} <- Store.scan_records(store, scan_query(opts, "Continuation.list_runs")) do
       runs =
         for %{"key" => [_, "agent", id]} = record <- page.records,
             state = status(record),
@@ -147,13 +156,18 @@ defmodule ExAgent.Continuation do
         end
 
       {:ok, %{runs: runs, cursor: page.cursor}}
-    else
-      false -> {:error, :invalid_scan}
-      error -> error
     end
   end
 
   def list_runs(_, _), do: {:error, :invalid_scan}
+
+  defp scan_query(opts, label) do
+    limit = Keyword.get(opts, :limit, 50)
+    cursor = opts[:after]
+    Options.check!(is_integer(limit) and limit in 1..100, label, :limit, "an integer in 1..100")
+    Options.check!(is_nil(cursor) or is_binary(cursor), label, :after, "a cursor binary or nil")
+    if is_nil(cursor), do: %{limit: limit}, else: %{limit: limit, after: cursor}
+  end
 
   @doc """
   The review inbox of one run: undecided `%ApprovalRequest{}` items in
@@ -307,21 +321,29 @@ defmodule ExAgent.Continuation do
       `:denied` with the message (1 to 4096 bytes of UTF-8; by default "The
       reviewer denied this tool call.") and the model continues. Use
       `:cancel` to stop the run.
-    * `:decisions` in the request lists what it accepts; anything else
-      returns `{:error, :unsupported_decision}`.
+    * `:decisions` in the request lists the per-call decisions the stored
+      record accepts; anything else returns `{:error, :unsupported_decision}`.
+    * `:cancel` stops the run the request belongs to, decided or not; a
+      request whose approval is no longer in the current execution (another
+      run of the same lifetime) returns `{:error, :stale_request}`.
 
   With a logical ID, the decision is `:cancel` or `:expire` and the options
   are `:record_id`, `:revision`, `:operation_id`, `:actor`, `:authorize`
   (required) and `:diagnostics`. Cancel closes a ready, claimed or pending run
   (`:uncertain` when an intent, callback or external deferral is still
   unconfirmed); expire closes a ready or pending run whose deadline passed.
+  A run that cancel or expire left `:uncertain` ends `:cancelled` or `:expired`
+  once its uncertainty is resolved: it is never offered for resume again.
 
   Requests read by one `pending/2` call can be decided in any order: each binds
   its record ID, approval ID and payload hash rather than the whole revision,
   and the write compares the revision it reads. A request whose namespace,
   approval, tool name or arguments no longer match returns
   `{:error, :stale_request}`, another lifetime `{:error, :record_mismatch}` and
-  an item already decided `{:error, :decision_conflict}`.
+  an item already decided `{:error, :decision_conflict}`. A decision after the
+  run's deadline returns `{:error, :expired}` and one on a run that is not
+  pending `{:error, :invalid_transition}`. The authorizer's target describes
+  the stored approval and run, never fields copied from the request.
   Repeat the same request and decision to retry a lost reply: the Store replays
   the original receipt (`replayed: true`). A receipt proves the transition
   committed, not permission for new model or tool effects.
@@ -392,12 +414,17 @@ defmodule ExAgent.Continuation do
     {opts, tool!(opts, "Continuation.supply_result", true)}
   end
 
+  # A cancel through a request stops only the run that request belongs to: its
+  # approval must still be in the current execution, decided or not.
   defp fresh_decision(store, record, request, decision, tool, opts) do
-    approval = get_in(record, ["execution", "progress", "approvals", request.approval_id])
+    approval = stored_approval(record, request)
 
     cond do
       record["record_id"] != request.record_id ->
         {:error, :record_mismatch}
+
+      decision == :cancel and not same_item?(approval, request) ->
+        {:error, :stale_request}
 
       decision == :cancel ->
         submit_decision(store, record, request, decision, tool, opts, record["revision"])
@@ -405,15 +432,22 @@ defmodule ExAgent.Continuation do
       Approval.decided?(approval) ->
         {:error, :decision_conflict}
 
-      not is_map(approval) or approval["payload_hash"] !== request.payload_hash or
-        approval["tool_name"] !== request.tool_name or approval["args"] !== request.args or
-          approval["call_id"] !== request.call_id ->
+      not same_item?(approval, request) ->
         {:error, :stale_request}
 
       true ->
         submit_decision(store, record, request, decision, tool, opts, record["revision"])
     end
   end
+
+  defp stored_approval(record, request),
+    do: get_in(record, ["execution", "progress", "approvals", request.approval_id])
+
+  defp same_item?(approval, request),
+    do:
+      is_map(approval) and approval["payload_hash"] === request.payload_hash and
+        approval["tool_name"] === request.tool_name and approval["args"] === request.args and
+        approval["call_id"] === request.call_id
 
   # The command is rebuilt from the request and decision alone, so a retry
   # produces the same digest whatever the record became in between. A fresh
@@ -427,7 +461,7 @@ defmodule ExAgent.Continuation do
            authorize(
              opts,
              operation,
-             target(record, request.id, request.revision, request.operation_id, fields)
+             target(record, request.id, record["revision"], request.operation_id, fields)
            ) do
       name = if operation == :cancel, do: "cancel", else: "decide"
 
@@ -437,39 +471,42 @@ defmodule ExAgent.Continuation do
     end
   end
 
-  defp decision_command(_record, request, :cancel, _tool, _replay?),
-    do:
-      {:ok, :cancel, %{},
-       %{run_id: request.run_id, call_id: request.call_id, tool_name: request.tool_name}}
+  # The authorizer's target describes the stored approval and run, never the
+  # request: a request only selects the item it was read for.
+  defp decision_command(record, request, :cancel, _tool, _replay?) do
+    approval = stored_approval(record, request) || %{}
+
+    {:ok, :cancel, %{}, %{call_id: approval["call_id"], tool_name: approval["tool_name"]}}
+  end
 
   defp decision_command(record, request, decision, tool, replay?) do
+    approval = stored_approval(record, request) || %{}
+
     base = %{
       "approval_id" => request.approval_id,
       "payload_hash" => request.payload_hash
     }
 
     fields = %{
-      run_id: request.run_id,
-      call_id: request.call_id,
-      tool_name: request.tool_name,
-      definition: request.definition,
-      policy:
-        get_in(record, ["execution", "progress", "approvals", request.approval_id, "policy"]) ||
-          record["execution"]["policy"],
-      original_args: request.args
+      run_id: approval["run_id"] || record["execution"]["run_id"],
+      call_id: approval["call_id"],
+      tool_name: approval["tool_name"],
+      definition: approval["definition"] || record["execution"]["definition"],
+      policy: approval["policy"] || record["execution"]["policy"],
+      original_args: approval["args"]
     }
 
-    with :ok <- supported(request, decision) do
+    with :ok <- supported(record, decision) do
       case decision do
         {:approve, nil} ->
           {:ok, :approve, Map.put(base, "decision", "approve"),
-           Map.put(fields, :args, request.args)}
+           Map.put(fields, :args, fields.original_args)}
 
         {:edit, args} ->
-          with {:ok, args} <- edited_args(record, request, args, tool, replay?) do
-            if Record.digest(args) == Record.digest(request.args) do
+          with {:ok, args} <- edited_args(record, request, fields, args, tool, replay?) do
+            if Record.digest(args) == Record.digest(fields.original_args) do
               {:ok, :approve, Map.put(base, "decision", "approve"),
-               Map.put(fields, :args, request.args)}
+               Map.put(fields, :args, fields.original_args)}
             else
               {:ok, :edit, Map.merge(base, %{"decision" => "approve", "args" => args}),
                Map.put(fields, :args, args)}
@@ -486,18 +523,19 @@ defmodule ExAgent.Continuation do
     end
   end
 
-  defp supported(request, {:edit, _}),
-    do: if(:edit in request.decisions, do: :ok, else: {:error, :unsupported_decision})
+  # What the stored record accepts, whatever the request struct claims.
+  defp supported(record, {:edit, _}),
+    do: if(:edit in decisions(record), do: :ok, else: {:error, :unsupported_decision})
 
-  defp supported(_request, _decision), do: :ok
+  defp supported(_record, _decision), do: :ok
 
-  defp edited_args(record, request, args, tool, replay?) do
-    with true <- tool.name == request.tool_name,
+  defp edited_args(record, request, fields, args, tool, replay?) do
+    with true <- tool.name == fields.tool_name,
          {:ok, hash} <- Frame.fingerprint(tool),
          true <- replay? or hash == approval_schema(record, request) do
       with {:ok, _} <- Tool.validate_args(tool, args),
            {:ok, args} <- ExAgent.Tool.JSON.normalize(args),
-           :ok <- payload_limit(record, request, args) do
+           :ok <- payload_limit(record, fields.run_id, args) do
         {:ok, args}
       else
         {:error, errors} -> {:error, {:invalid_args, errors}}
@@ -510,11 +548,11 @@ defmodule ExAgent.Continuation do
   defp approval_schema(record, request),
     do: get_in(record, ["execution", "progress", "approvals", request.approval_id, "schema_hash"])
 
-  defp payload_limit(record, request, args) do
+  defp payload_limit(record, run_id, args) do
     limit =
       case get_in(record, ["execution", "progress", "runtime"]) do
         %{"frame_version" => 3} = runtime ->
-          get_in(Frame.node(runtime, request.run_id) || %{}, ["limits", "max_payload_bytes"])
+          get_in(Frame.node(runtime, run_id) || %{}, ["limits", "max_payload_bytes"])
 
         _ ->
           nil
@@ -558,11 +596,21 @@ defmodule ExAgent.Continuation do
 
   The write is idempotent by the call's `:operation_id` and bound by record ID
   and `:deferred_hash`: another result for a resolved deferral returns
-  `{:error, :decision_conflict}`. A retry replays only while the record has not
-  changed since; afterwards inspect it with `get/2`. The result is stored with the tool's
+  `{:error, :decision_conflict}`. The command depends only on the deferral and
+  the result, so repeating the same item and result replays the original
+  receipt (`replayed: true`) even after other items of the inbox were decided;
+  once a new run started on the record it returns `{:error, :stale_request}`,
+  so inspect it with `get/2`. A pending run past its
+  deadline returns `{:error, :expired}` (expire it first) and a run with
+  nothing to supply `{:error, :invalid_transition}`.
+
+  A run that `:cancel` or `:expire` left `:uncertain` because an external
+  deferral was open still accepts its result as evidence, and then ends
+  `:cancelled` or `:expired` with no `:continuation`. The result is stored with the tool's
   `tool_return_bytes` retention. On resume `after_tool_execute` runs once on it
-  and the call is finalized like a callable's. A webhook is one more actor;
-  verifying its signature belongs to the host.
+  and the call is finalized like a callable's. The authorizer's target
+  describes the stored deferral. A webhook is one more actor; verifying its
+  signature belongs to the host.
   """
   @spec supply_result(Store.scoped(), DeferredCall.t(), supplied(), keyword()) ::
           {:ok, admin_reply()} | {:error, term()}
@@ -574,18 +622,17 @@ defmodule ExAgent.Continuation do
          {:ok, record} <- Store.load_record(store, :agent, call.id),
          :ok <- deferral_presentation(record, call),
          :ok <- supplied_tool(record, call, tool),
-         {:ok, payload, part} <- supplied_payload(record, call, status, content),
+         {:ok, payload, part, intent} <- supplied_payload(record, call, status, content),
          {:ok, actor_id} <-
            authorize(
              opts,
              :supply_result,
-             target(record, call.id, call.revision, call.operation_id, %{
-               run_id: call.run_id,
-               call_id: call.call_id,
-               tool_name: call.tool_name,
-               definition: call.definition,
-               original_args: call.args,
-               args: call.args,
+             target(record, call.id, record["revision"], call.operation_id, %{
+               run_id: intent["payload"]["run_id"],
+               call_id: intent["call_id"],
+               tool_name: intent["payload"]["tool_name"],
+               original_args: intent["payload"]["args"],
+               args: intent["payload"]["args"],
                result: %{status: part.status, content: part.content}
              })
            ) do
@@ -649,32 +696,30 @@ defmodule ExAgent.Continuation do
       else: {:error, :tool_mismatch}
   end
 
-  # Built from the stored record; a replay re-sends the original command only
-  # when this rebuild is byte-identical, otherwise the Store reports a conflict.
+  # Built from the deferral's stored intent and the supplied value alone, so a
+  # retry re-sends the same command whatever else the run's inbox decided since;
+  # the reducer places the return in the frame.
   defp supplied_payload(record, call, status, content) do
-    progress = record["execution"]["progress"]
-    runtime = progress["runtime"]
-    node = Frame.node(runtime, call.run_id)
+    intent = record["execution"]["effects"][call.deferral_id]["intent"]
+    node = Frame.node(record["execution"]["progress"]["runtime"], intent["payload"]["run_id"])
 
     part = %ExAgent.Message.Part.ToolReturn{
-      tool_name: call.tool_name,
-      tool_call_id: call.call_id,
+      tool_name: intent["payload"]["tool_name"],
+      tool_call_id: intent["call_id"],
       status: status,
       content: content
     }
 
     {part, _, _} = Retention.tool_outcome({part, false, nil}, node["tool_return_bytes"])
     {:ok, outcome} = Outcome.supplied(part, call.deferred_hash)
-    frame = Frame.put_node(runtime, call.run_id, Frame.put_outcome(node, part))
 
     {:ok,
      %{
        "effect_id" => call.deferral_id,
        "deferred_hash" => call.deferred_hash,
        "outcome" => outcome,
-       "snapshot" => record["snapshot"],
-       "progress" => Map.put(progress, "runtime", frame)
-     }, part}
+       "result" => Outcome.encode(part)
+     }, part, intent}
   rescue
     _ -> {:error, :stale_request}
   end
@@ -707,7 +752,9 @@ defmodule ExAgent.Continuation do
   Revoke an expired claim; unresolved effect intents become uncertain, never
   automatic retries. Options are `:record_id`, `:revision`, `:operation_id`,
   `:actor`, `:authorize` (required) and `:diagnostics`. Returns an
-  `t:admin_reply/0`; a recovered ready run reports `:ready`.
+  `t:admin_reply/0`; a recovered ready run reports `:ready`, one with an open
+  deferred call `:pending` (supply it through `pending/2`) and one past its
+  deadline `:expired` (`:uncertain` while an external deferral is open).
   """
   def recover(store, id, opts),
     do: administrative(store, id, :recover, opts, fn _ -> {:ok, %{}} end)
@@ -724,8 +771,11 @@ defmodule ExAgent.Continuation do
   `"denied"`, `"failed"` or `"not_executed"`. `"tool_error"` confirms a domain
   failure the model sees, like a tool's `{:tool_error, message}`. An effect a
   cancellation left unconfirmed, including an external deferral, is reconciled
-  the same way. Returns an `t:admin_reply/0`. Composition and Flow records
-  return `{:error, :unsupported_operation}`.
+  the same way. Returns an `t:admin_reply/0`: `:ready` once nothing is
+  unconfirmed, `:pending` while a deferred call of the batch is still open,
+  `:cancelled` or `:expired` for a run that cancel or expire closed, and
+  `:expired` for one past its deadline with nothing left open.
+  Composition and Flow records return `{:error, :unsupported_operation}`.
   """
   def reconcile(store, id, effect_id, outcome, opts) do
     administrative(store, id, :reconcile, opts, fn record ->
@@ -1175,15 +1225,20 @@ defmodule ExAgent.Continuation do
   Active/uncertain records are never deleted. Stop admissions and writers before
   using this for namespace removal; this is not a namespace-wide atomic operation.
   `before` is an exclusive UTC-millisecond retention cutoff. Actor is host supplied.
-  Each delete uses an operation ID that is free in the scanned revision.
+  Each delete uses an operation ID that is free in the scanned revision. Options
+  are `:limit` (1–100, default 50) and `:after` (the previous page's cursor), as
+  in `list_runs/2`; an unknown option or an invalid value raises
+  `ArgumentError`.
 
   If queue delivery starts a run when its ID is absent, keep its terminal record
   through the last possible redelivery or manual retry. To prune earlier, first
   retire the queue reference durably and drain deliveries already admitted.
   """
-  def prune_page(store, before, actor_id, query \\ %{}) do
+  def prune_page(store, before, actor_id, opts \\ []) do
+    opts = Options.validate!(opts, "Continuation.prune_page", @scan_options)
+
     with true <- Record.timestamp?(before) and Record.text?(actor_id),
-         {:ok, page} <- Store.scan_records(store, query) do
+         {:ok, page} <- Store.scan_records(store, scan_query(opts, "Continuation.prune_page")) do
       results =
         Enum.map(page.records, fn record ->
           [_, "agent", id] = record["key"]

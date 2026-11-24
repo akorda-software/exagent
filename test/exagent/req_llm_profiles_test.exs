@@ -171,9 +171,17 @@ defmodule ExAgent.ReqLLMProfilesTest do
       "model" => "claude-sonnet-4-5",
       "content" => content,
       "stop_reason" => stop_reason(turn),
-      "stop_sequence" => nil,
-      "usage" => %{"input_tokens" => 11, "output_tokens" => 7}
+      "stop_sequence" => nil
     }
+    |> with_usage(turn, %{"input_tokens" => 11, "output_tokens" => 7})
+  end
+
+  # A buffered turn may carry its own `usage` block, or `:none` to omit it.
+  defp with_usage(body, turn, default) do
+    case Map.get(turn, :usage, default) do
+      :none -> body
+      usage -> Map.put(body, "usage", usage)
+    end
   end
 
   defp anthropic_events(turn, pieces) do
@@ -298,9 +306,11 @@ defmodule ExAgent.ReqLLMProfilesTest do
       "object" => "response",
       "created_at" => 1_795_000_000,
       "model" => "gpt-5.5",
-      "output" => response_items(turn),
-      "usage" => %{"input_tokens" => 11, "output_tokens" => 7, "total_tokens" => 18}
+      "output" => response_items(turn)
     }
+
+    base =
+      with_usage(base, turn, %{"input_tokens" => 11, "output_tokens" => 7, "total_tokens" => 18})
 
     case turn.finish do
       :ok -> Map.put(base, "status", "completed")
@@ -509,6 +519,136 @@ defmodule ExAgent.ReqLLMProfilesTest do
 
         refute_receive {:effect, _, _}, 0
       end
+    end
+  end
+
+  # --- usage evidence and request telemetry (K5 cut 7, K7) --------------------
+
+  defp observe_requests do
+    owner = self()
+    handler = "profiles-usage-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach_many(
+      handler,
+      [[:exagent, :model, :request, :stop], [:exagent, :model, :request, :exception]],
+      fn [_, _, _, kind], measurements, metadata, _ ->
+        send(owner, {:request, kind, Map.delete(measurements, :duration), metadata})
+      end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  defp accounting(result), do: List.last(result.messages).usage.accounting
+
+  for profile <- @profiles, mode <- @modes do
+    @profile profile
+    @mode mode
+
+    test "#{profile} #{mode}: unreported cache and reasoning are unavailable, never zero" do
+      observe_requests()
+      thinking = if @profile == :anthropic_messages_v1, do: [{"Plan.", "sig-usage"}], else: []
+      url = serve(@profile, @mode, [turn(text: "done", thinking: thinking)])
+      model = model(@profile, url, reasoning_mode: :enabled)
+
+      assert {:ok, result} = run(ExAgent.new(model: model), @mode)
+      assert_receive {:request, :stop, measurements, _}
+      assert measurements == %{input_tokens: 11, output_tokens: 7}
+
+      accounting = accounting(result)
+      assert accounting["availability"]["cache_read"] == "unavailable"
+      assert accounting["availability"]["cache_write"] == "unavailable"
+      assert accounting["availability"]["reasoning"] == "unavailable"
+      assert accounting["reasoning_semantics"] == "included_in_output"
+
+      assert accounting["input_semantics"] ==
+               if(@profile == :anthropic_messages_v1, do: "exclusive_cache", else: "inclusive")
+
+      # The catalogue prices cache tokens these counts did not cover.
+      assert accounting["cost"]["cents"] == nil
+      assert accounting["cost"]["availability"] in ~w(partial unavailable)
+    end
+
+    test "#{profile} #{mode}: an incomplete terminal is a request stop with its tokens" do
+      observe_requests()
+      url = serve(@profile, @mode, [turn(text: "trunc", finish: :length)])
+
+      assert {:error, %ExAgent.RunError{reason: {:incomplete_response, :length}}} =
+               run(ExAgent.new(model: model(@profile, url)), @mode)
+
+      assert_receive {:request, :stop, measurements, %{finish_reason: :length} = metadata}
+      assert measurements == %{input_tokens: 11, output_tokens: 7}
+      assert metadata.usage_status == :complete
+      refute_receive {:request, :exception, _, _}, 0
+    end
+  end
+
+  test "anthropic: reported cache counts, zero included, are available; thinking never is" do
+    observe_requests()
+
+    usage = %{
+      "input_tokens" => 11,
+      "output_tokens" => 7,
+      "cache_read_input_tokens" => 0,
+      "cache_creation_input_tokens" => 3,
+      "output_tokens_details" => %{"thinking_tokens" => 5}
+    }
+
+    url =
+      serve(:anthropic_messages_v1, :buffered, [
+        turn(text: "done", thinking: [{"Plan.", "sig-usage"}], usage: usage)
+      ])
+
+    model = model(:anthropic_messages_v1, url, reasoning_mode: :enabled)
+    assert {:ok, result} = run(ExAgent.new(model: model), :buffered)
+    assert_receive {:request, :stop, measurements, _}
+
+    assert measurements == %{
+             input_tokens: 11,
+             output_tokens: 7,
+             cache_read_tokens: 0,
+             cache_write_tokens: 3
+           }
+
+    assert accounting(result)["availability"]["reasoning"] == "unavailable"
+  end
+
+  test "responses: reported cached and reasoning details are available" do
+    observe_requests()
+
+    usage = %{
+      "input_tokens" => 11,
+      "output_tokens" => 7,
+      "total_tokens" => 18,
+      "input_tokens_details" => %{"cached_tokens" => 2},
+      "output_tokens_details" => %{"reasoning_tokens" => 5}
+    }
+
+    url = serve(:openai_responses_v1, :buffered, [turn(text: "done", usage: usage)])
+    assert {:ok, _} = run(ExAgent.new(model: model(:openai_responses_v1, url)), :buffered)
+    assert_receive {:request, :stop, measurements, _}
+
+    assert measurements == %{
+             input_tokens: 11,
+             output_tokens: 7,
+             cache_read_tokens: 2,
+             reasoning_tokens: 5
+           }
+  end
+
+  for profile <- @profiles do
+    @profile profile
+
+    test "#{profile}: a response without a usage block measures nothing" do
+      observe_requests()
+      url = serve(@profile, :buffered, [turn(text: "done", usage: :none)])
+      assert {:ok, result} = run(ExAgent.new(model: model(@profile, url)), :buffered)
+      assert_receive {:request, :stop, measurements, %{usage_status: :partial}}
+      assert measurements == %{}
+      accounting = accounting(result)
+      assert Enum.all?(Map.values(accounting["availability"]), &(&1 == "unavailable"))
+      assert accounting["cost"]["availability"] == "unavailable"
     end
   end
 

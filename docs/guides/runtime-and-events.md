@@ -86,7 +86,18 @@ hibernation. Standalone Servers default to infinite idle and hibernation
 timeouts. A finite `idle_timeout` requires a Store. Eviction waits for an idle
 or paused Server with confirmed persistence, no queued or active work, and no
 attachments. It emits `:server_stopped` with reason `:idle` and exits with
-`{:shutdown, :idle}`. A fenced owner emits the same event with `:superseded`.
+`{:shutdown, :idle}`. A request already in the owner's mailbox when the idle
+deadline passes is read first. A fenced owner emits the same event with
+`:superseded`. `ExAgent.Conversations.stop/3` emits `:server_request_cancelled` with
+reason `"stopped"` for the active turn and each queued request, replies
+`{:error, :result_unconfirmed}` to a waiting `chat/3` or `resume/2` caller,
+then emits `:server_stopped` with `:stopped` and exits with
+`{:shutdown, :stopped}`. It does no Store IO: the next owner restores the last
+confirmed snapshot or continuation transition, so an interrupted turn is lost
+or, with a continuation, restores blocked.
+A request that an owner stopping with `{:shutdown, :idle | :superseded | :stopped}`
+never read returns `{:error, :unavailable}`, and `ExAgent.Conversations.call/4` retries it
+once on a new owner.
 Use `Server.attach(pid, self())` to keep a viewer's conversation active and
 `Server.detach(pid, self())` when the viewer leaves. A viewer's death releases
 its attachment. Each owner admits up to 1024 distinct viewers. Runtime.info
@@ -155,15 +166,20 @@ Usage retains its accounting quality. Idle time and attachment count are
 
 Fetch `ExAgent.Runtime.pending(pid)` for the open detail only; this reads the
 Server's Store. Each item includes the same execution revision's `expires_at`
-(Unix milliseconds or `nil`), identifiers and accepted decisions, with
+(Unix milliseconds or `nil`), the conversation `:id`, the held call's stable
+`:call_id`, a fresh per-read `:operation_id` and accepted decisions, with
 `:redacted` arguments. Only trusted host configuration may set
 `content: {:redact, {module, function, extra_args}}`. The MFA runs on the
 target node and its output is visible to the operator. Exceptions yield
 `:redaction_failed`. Never accept a callback from a dashboard request.
 
-OTP status and formatted crash state summarize private values. Keep application
-secrets out of identifiers, names and diagnostic key names. Privileged
-`:sys.get_state/1`, process tracing and application APIs can read raw content.
+OTP status and formatted crash state summarize private values. Server, Session
+and Jobs states inspect as `#ExAgent.Server.State<...>` with identifiers and
+status only, so stacktrace arguments in crash reports stay summarized too. An
+unknown call returns `{:error, :unsupported_request}` (Session:
+`{:error, :invalid_command}`) instead of crashing. Keep application secrets out
+of identifiers, names and diagnostic key names. Privileged `:sys.get_state/1`,
+process tracing and application APIs can read raw content.
 
 A continuation-backed Server whose base snapshot has changed returns
 `{:error, :superseded}` before dispatch. A snapshot-only Server discovers a
@@ -171,7 +187,12 @@ conflict at checkpoint and returns a `CheckpointError` with that reason and
 the turn outcome. The active turn emits its terminal event and each queued
 request emits `:server_request_cancelled` with its request ID and reason
 `"superseded"`. Monitor the Server for `{:shutdown, :superseded}`; a fresh
-Server restores the winner.
+Server restores the winner. A snapshot advanced only by the Server's own
+interrupted attempt (same record, run and attempt) is adopted instead.
+A paused, blocked or reset-required Server with queued turns rereads the fence
+every `idle_timeout`, even while attached. Without an idle timeout it reads the
+fence before queuing `send_message/3` or `steer/3`, and a superseded owner
+answers `{:error, :superseded}` instead of admitting a turn that cannot start.
 
 `Server.health/1` reports one status:
 
@@ -318,7 +339,10 @@ Events carry content (prompts, deltas, responses, tool arguments and results,
 outputs) because they serve your own UI. Before an event leaves your trust
 boundary for logs or an external bus, pass it through
 `ExAgent.Event.strip_content/1`, which sets every content field to `nil` and
-empties the payload of an unknown type.
+empties the payload of an unknown type. An error's `reason` (in `:run_failed`,
+`:server_request_cancelled`, a nested outcome and `persistence.error`) is the UI
+projection and can keep application strings, so `strip_content/1` replaces it
+with the error's bounded `diagnostic` (`%{type: ...}`).
 
 The Server keeps its latest events in a bounded buffer, set with the start
 option `event_buffer: [max_events: 1024, max_bytes: 524_288]` (the default;

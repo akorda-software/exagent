@@ -112,6 +112,13 @@ defmodule ExAgent.Jobs do
           }
   end
 
+  defmodule State do
+    @moduledoc false
+    # Crash reports print callback arguments, including this state, in the stacktrace.
+    @derive {Inspect, only: []}
+    defstruct [:sup, :opts, jobs: %{}, running: %{}, notices: %{}, finished: nil, waiters: %{}]
+  end
+
   @type server :: GenServer.server()
   @type notify :: (Job.t() -> term()) | nil
 
@@ -698,7 +705,7 @@ defmodule ExAgent.Jobs do
     :ok = ExAgent.Runtime.Index.register(:jobs, opts[:namespace], nil)
 
     {:ok,
-     %{
+     %State{
        sup: sup,
        opts: Map.new(opts),
        jobs: %{},

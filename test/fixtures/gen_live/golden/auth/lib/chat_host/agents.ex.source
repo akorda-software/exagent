@@ -1,7 +1,11 @@
 defmodule ChatHost.Agents do
   @moduledoc "Host authority and configuration for ExAgent conversations."
   def repo, do: ChatHost.Repo
-  def pubsub, do: {ExAgent.PubSub.Phoenix, ChatHostWeb.Endpoint.config(:pubsub_server)}
+
+  def pubsub,
+    do:
+      {ExAgent.PubSub.Phoenix,
+       Application.fetch_env!(:chat_host, ChatHostWeb.Endpoint)[:pubsub_server]}
 
   def store(ns),
     do:

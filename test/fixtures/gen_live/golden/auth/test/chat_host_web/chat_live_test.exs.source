@@ -113,9 +113,14 @@ defmodule ChatHostWeb.ChatLiveTest do
     :ok = Conversations.stop(Agents.Conversations, key)
   end
 
-  for decision <- [:approve, :deny] do
+  for {decision, reason, label} <- [
+        {:approve, "Please revise", "approve"},
+        {:deny, "Please revise", "deny"},
+        {:deny, "", "deny without a reason"}
+      ] do
     @decision decision
-    test "restores a pending request and records #{@decision}", %{conn: conn, scope: scope} do
+    @reason reason
+    test "restores a pending request and records #{label}", %{conn: conn, scope: scope} do
       parent = self()
 
       call = %ExAgent.Message.Part.ToolCall{
@@ -145,13 +150,14 @@ defmodule ChatHostWeb.ChatLiveTest do
       {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
       assert has_element?(view, "h2", "Review review_note")
 
-      form(view, "form[id^=review-]", message: "Please revise")
+      form(view, "form[id^=review-]", message: @reason)
       |> render_submit(%{"action" => Atom.to_string(@decision)})
 
       [job] = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
       assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
       assert_receive {:resumed, messages}
-      if @decision == :deny, do: assert(inspect(messages) =~ "Please revise")
+      denial = if @reason == "", do: "The reviewer denied this tool call.", else: @reason
+      if @decision == :deny, do: assert(inspect(messages) =~ denial)
       owner = Conversations.whereis(Agents.Conversations, key)
 
       if @decision == :approve do
@@ -168,6 +174,42 @@ defmodule ChatHostWeb.ChatLiveTest do
       refute_receive {:resumed, _}
       :ok = Conversations.stop(Agents.Conversations, key)
     end
+  end
+
+  test "a resume job retries while conversations are unavailable", %{conn: conn, scope: scope} do
+    call = %ExAgent.Message.Part.ToolCall{
+      tool_name: "review_note",
+      tool_call_id: "call",
+      args: %{"note" => "example"}
+    }
+
+    Application.put_env(:chat_host, :chat_model, %Test{
+      script: [{:tool_calls, [call]}, "Finished"]
+    })
+
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    # Ecto.UUID accepts any letter case; the view must still follow the canonical topic.
+    {:ok, view, _} = live(conn, ~p"/chat/#{String.upcase(row.id)}")
+    form(view, "#prompt", prompt: "Review") |> render_submit()
+    assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
+    assert has_element?(view, "h2", "Review review_note")
+    form(view, "form[id^=review-]", message: "") |> render_submit(%{"action" => "approve"})
+    [job] = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
+    :ok = Supervisor.terminate_child(ChatHost.Supervisor, Agents.Conversations)
+
+    try do
+      assert {:error, :unavailable} =
+               Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+    after
+      {:ok, _} = Supervisor.restart_child(ChatHost.Supervisor, Agents.Conversations)
+    end
+
+    assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+    owner = Conversations.whereis(Agents.Conversations, key)
+    assert {:ok, %{status: :completed}} = Server.continuation(owner)
+    :ok = Conversations.stop(Agents.Conversations, key)
   end
 
   test "another owner cannot open a conversation", %{scope: scope} do

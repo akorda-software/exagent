@@ -108,6 +108,57 @@ defmodule ExAgent.RuntimeTest do
     end
   end
 
+  # A crash prints the callback arguments of the failing frame and the state.
+  defmodule Holder do
+    use GenServer
+    def init(state), do: {:ok, state}
+    def handle_info(:crash, state), do: {:noreply, crash!(state, Process.get(:absent))}
+    def handle_cast(:crash, state), do: {:noreply, crash!(state, Process.get(:absent))}
+    defp crash!(state, %{never: true}), do: state
+  end
+
+  test "crash reports and stacktrace arguments omit private state" do
+    temporary = &Supervisor.child_spec(&1, id: make_ref(), restart: :temporary)
+    agent = ExAgent.new(model: %Test{label: @secret})
+
+    server =
+      start_supervised!(temporary.({Server, agent: agent, metadata: %{private: @secret}}))
+
+    {:ok, _} = Server.chat(server, @secret)
+    session = start_supervised!(temporary.({Session, shared_state: %{value: @secret}}))
+    jobs = start_supervised!(temporary.({Jobs, []}))
+    {:ok, job} = Jobs.start(jobs, "work", fn -> @secret end)
+    assert {:ok, %{result: @secret}} = Jobs.wait(jobs, job.id, 1_000)
+
+    assert {:error, :unsupported_request} = GenServer.call(server, {:unknown, @secret})
+    assert {:error, :invalid_command} = GenServer.call(session, {:unknown, @secret})
+    assert {:error, :unsupported_request} = GenServer.call(jobs, {:unknown, @secret})
+    states = Enum.map([server, session, jobs], &:sys.get_state/1)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        holders =
+          for state <- states, message <- [:info, :cast] do
+            {:ok, pid} = GenServer.start(Holder, state)
+            if message == :info, do: send(pid, :crash), else: GenServer.cast(pid, :crash)
+            pid
+          end
+
+        for pid <- holders ++ [server, session, jobs] do
+          ref = Process.monitor(pid)
+          if pid in [server, session, jobs], do: GenServer.cast(pid, :crash)
+          assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1_000
+        end
+
+        Logger.flush()
+      end)
+
+    assert log =~ "#ExAgent.Server.State<"
+    assert log =~ "#ExAgent.Jobs.State<"
+    assert length(Regex.scan(~r/terminating/, log)) >= 9
+    refute log =~ @secret
+  end
+
   test "invalid options, timeout and unavailable" do
     for opts <- [
           [content: {:redact, fn -> :secret end}],

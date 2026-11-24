@@ -121,6 +121,64 @@ defmodule ExAgent.ContinuationInboxTest do
     assert Record.run_receipts(started) == 1
   end
 
+  # The block of the guide's "Use persisted approval", with its values.
+  test "the guide's pause, pending, decide and resume flow" do
+    owner = self()
+
+    refund =
+      Tool.new(
+        name: "refund",
+        parameters_json_schema: %{"type" => "object"},
+        requires_approval: true,
+        call: fn _, _ ->
+          send(owner, :refunded)
+          {:ok, "refunded"}
+        end
+      )
+
+    model = %ExAgent.Models.Test{
+      script: [
+        {:tool_calls, [%Part.ToolCall{tool_name: "refund", tool_call_id: "c1", args: %{}}]},
+        "done"
+      ]
+    }
+
+    agent = ExAgent.new(model: model, tools: [refund])
+
+    codec = %{
+      dump: fn model -> {:ok, %{"index" => model.index}} end,
+      load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+    }
+
+    config = %{
+      store: Store.scoped({Store.ETS, __MODULE__}, "workspace-a"),
+      id: "order-42",
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 30_000,
+      definition: %{"id" => "support", "version" => "1"},
+      policy: %{"id" => "support", "version" => "1"},
+      model_ref: %{"id" => "support-model", "version" => "1"},
+      model_codec: codec
+    }
+
+    {:ok, %{status: :paused}} = ExAgent.run(agent, "Refund order 42", continuation: config)
+    refute_received :refunded
+    {:ok, [request]} = Continuation.pending(config.store, "order-42")
+    authorize = fn actor, _operation, _target -> {:ok, actor} end
+
+    {:ok, %{status: :approved, continuation: ref}} =
+      Continuation.decide(config.store, request, :approve, actor: "alice", authorize: authorize)
+
+    {:ok, %ExAgent.Result{status: :succeeded}} =
+      ExAgent.resume(agent, ref, continuation: config)
+
+    assert_received :refunded
+    {:ok, %{record: record}} = Continuation.get(config.store, "order-42")
+    [approval] = Map.values(record["execution"]["progress"]["approvals"])
+    assert approval["decision"]["actor_id"] == "alice"
+  end
+
   defp start(r, n, now) do
     {:ok, %{record: started}} = apply_start(r, n, n, now)
     started

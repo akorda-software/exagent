@@ -24,7 +24,7 @@ defmodule ChatHostWeb.ChatLive.Show do
       {:ok, pid} = Conversations.ensure(Agents.Conversations, socket.assigns.key)
       :ok = Server.attach(pid, self())
       Process.monitor(pid)
-      :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(id, row.owner_id))
+      :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
       {:ok, replay(assign(socket, :server, pid))}
     else
       {:ok, socket}
@@ -184,7 +184,13 @@ defmodule ChatHostWeb.ChatLive.Show do
   end
 
   defp decision(%{"action" => "approve"}, _), do: {:ok, :approve}
-  defp decision(%{"action" => "deny", "message" => text}, _), do: {:ok, {:deny, message: text}}
+
+  defp decision(%{"action" => "deny"} = params, _) do
+    case String.trim(params["message"] || "") do
+      "" -> {:ok, :deny}
+      text -> {:ok, {:deny, message: text}}
+    end
+  end
 
   defp decision(%{"action" => "edit", "args" => json}, request) do
     with true <- :edit in request.decisions,

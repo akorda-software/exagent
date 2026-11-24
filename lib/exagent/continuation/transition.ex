@@ -1,10 +1,10 @@
 defmodule ExAgent.Continuation.Transition do
   @moduledoc false
   alias ExAgent.Continuation.Record
-  alias ExAgent.Continuation.{Approval, Budget, Deferral, Outcome, Frame, Retry}
+  alias ExAgent.Continuation.{Approval, Budget, Deferral, Outcome, Frame, Retry, ToolEvidence}
   alias ExAgent.Tool.JSON
 
-  @operations ~w(create create_cancelled start claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed)
+  @operations ~w(create create_cancelled start claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -539,17 +539,24 @@ defmodule ExAgent.Continuation.Transition do
         {:error, :invalid_transition}
 
       true ->
+        # An expired run closes like `expire`: an open external deferral stays
+        # unconfirmed. Otherwise an open deferral keeps the run in the inbox.
+        e = if expired?(e, now), do: close_deferrals(e), else: e
+
         state =
-          if unresolved?(e),
-            do: "uncertain",
-            else: if(expired?(e, now), do: "expired", else: "ready")
+          cond do
+            unresolved?(e) -> "uncertain"
+            expired?(e, now) -> "expired"
+            Deferral.count(e) > 0 -> "pending"
+            true -> "ready"
+          end
 
         e = put_in(e["progress"], Budget.abandon(e["progress"]))
         {:ok, put_execution(r, release(e, state))}
     end
   end
 
-  defp reduce(r, "reconcile", p, _now) do
+  defp reduce(r, "reconcile", p, now) do
     cond do
       not Record.exact?(p, ~w(effect_id outcome snapshot progress)) ->
         {:error, :invalid_command}
@@ -564,13 +571,12 @@ defmodule ExAgent.Continuation.Transition do
       true ->
         with :ok <- effect_unresolved(r, p["effect_id"]) do
           r = save_outcome(r, p)
-          state = if unresolved?(r["execution"]), do: "uncertain", else: "ready"
-          {:ok, put_in(r, ["execution", "state"], state)}
+          {:ok, put_in(r, ["execution", "state"], settled(r, now))}
         end
     end
   end
 
-  defp reduce(r, "reconcile_model", p, _now) do
+  defp reduce(r, "reconcile_model", p, now) do
     with true <- Record.exact?(p, ~w(effect_id outcome snapshot progress)),
          true <- r["execution"]["state"] in ~w(uncertain ready),
          false <- Retry.retired?(r["execution"], p["effect_id"]),
@@ -591,13 +597,7 @@ defmodule ExAgent.Continuation.Transition do
          true <-
            Record.digest(frame["model_data"]) == {:ok, p["outcome"]["data"]["model_state_hash"]} do
       next = save_outcome(r, p)
-
-      {:ok,
-       put_in(
-         next,
-         ["execution", "state"],
-         if(unresolved?(next["execution"]), do: "uncertain", else: "ready")
-       )}
+      {:ok, put_in(next, ["execution", "state"], settled(next, now))}
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_model_reconciliation}
@@ -635,14 +635,18 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   # A host-supplied result for a deferral: data only, bound to the deferred
-  # outcome by hash. The run is ready once nothing else is open; a deferral a
-  # cancellation left unconfirmed resolves its uncertainty instead.
-  defp reduce(r, "supply_result", p, _now) do
+  # outcome by hash. The payload carries only the deferral and its result, so a
+  # retry replays whatever else the inbox decided since; the reducer puts the
+  # return in the frame. A pending run is ready once nothing else is open; a
+  # deferral a cancellation or expiry left unconfirmed resolves its uncertainty
+  # and the run keeps that close.
+  defp reduce(r, "supply_result", p, now) do
     e = r["execution"]
     effect = e["effects"][p["effect_id"]]
 
-    with true <- Record.exact?(p, ~w(effect_id deferred_hash outcome snapshot progress)),
+    with true <- Record.exact?(p, ~w(effect_id deferred_hash outcome result)),
          true <- e["state"] in ~w(pending uncertain) or {:error, :invalid_transition},
+         true <- not (e["state"] == "pending" and expired?(e, now)) or {:error, :expired},
          true <- Deferral.deferred?(effect) or {:error, :decision_conflict},
          status = if(e["state"] == "pending", do: "deferred", else: "unknown"),
          true <-
@@ -653,16 +657,36 @@ defmodule ExAgent.Continuation.Transition do
            Record.outcome?(p["outcome"]) and Outcome.supplied?(p["outcome"]["data"]) and
              p["outcome"]["data"]["deferred_hash"] === p["deferred_hash"] and
              p["outcome"]["status"] in ~w(succeeded failed denied not_executed),
-         true <- p["snapshot"] === r["snapshot"] and is_map(p["progress"]),
-         true <- Map.delete(p["progress"], "runtime") === Map.delete(e["progress"], "runtime"),
-         :ok <- Frame.validate(p["progress"]["runtime"]) do
-      r = save_outcome(r, p)
-      e = r["execution"]
+         true <-
+           is_binary(p["result"]) and
+             Outcome.hash(p["result"]) == {:ok, p["outcome"]["data"]["result_hash"]},
+         {:ok, [%ExAgent.Message.Request{parts: [%ExAgent.Message.Part.ToolReturn{} = part]}]} <-
+           ExAgent.Message.from_json(p["result"]),
+         intent = effect["intent"],
+         true <-
+           part.tool_call_id === intent["call_id"] and
+             part.tool_name === intent["payload"]["tool_name"] and
+             Atom.to_string(part.status) == p["outcome"]["status"],
+         runtime = e["progress"]["runtime"],
+         run_id = intent["payload"]["run_id"],
+         call_id = part.tool_call_id,
+         %{"outcomes" => outcomes} = node when not is_map_key(outcomes, call_id) <-
+           Frame.node(runtime, run_id),
+         runtime =
+           Frame.put_node(runtime, run_id, put_in(node, ["outcomes", call_id], p["result"])),
+         :ok <- Frame.validate(runtime) do
+      r =
+        save_outcome(r, %{
+          "effect_id" => p["effect_id"],
+          "outcome" => p["outcome"],
+          "snapshot" => r["snapshot"],
+          "progress" => Map.put(e["progress"], "runtime", runtime)
+        })
 
       state =
         cond do
-          e["state"] == "uncertain" -> if(unresolved?(e), do: "uncertain", else: "ready")
-          open?(e) -> "pending"
+          e["state"] == "uncertain" -> settled(r, now)
+          open?(r["execution"]) -> "pending"
           true -> "ready"
         end
 
@@ -811,7 +835,7 @@ defmodule ExAgent.Continuation.Transition do
         "output_consume" ->
           ~w(run_id request_id)
 
-        op when op in ~w(node_suspend node_complete) ->
+        op when op in ~w(node_suspend node_complete node_fail) ->
           ~w(node_id)
 
         "step_output" ->
@@ -1673,6 +1697,29 @@ defmodule ExAgent.Continuation.Transition do
     {:ok, put_root10(r, root)}
   end
 
+  # Only the persisted frame certifies this terminal failure (no error input).
+  # Every effect of the node is confirmed; the fatal is selected afterwards.
+  defp mutate10(r, "node_fail", p, _now) do
+    root = root10(r)
+    node = root["children"][p["node_id"]]
+    true = node["status"] == "running" and node["link"]["kind"] == "step"
+
+    true =
+      Enum.all?(r["execution"]["effects"], fn {_, e} ->
+        e["intent"]["payload"]["run_id"] != p["node_id"] or
+          (e["state"] == "confirmed" and e["outcome"]["status"] != "unknown")
+      end)
+
+    node =
+      node
+      |> Map.put("status", "failed")
+      |> Map.put("error", ToolEvidence.steps_error10(node["frame"]["limits"]["max_steps"]))
+
+    r = put_root10(r, put_in(root, ["children", p["node_id"]], node))
+    true = ToolEvidence.terminal_steps10?(r, node)
+    {:ok, r}
+  end
+
   defp mutate10(r, "node_suspend", p, _now) do
     root = root10(r)
     true = root["frontier"]["state"] == "draining" and root["frontier"]["reason"] == "approval"
@@ -2116,13 +2163,16 @@ defmodule ExAgent.Continuation.Transition do
   defp count10(scope, ids, field, count),
     do: Enum.reduce(ids, scope, fn id, s -> update_in(s, ["nodes", id, field], &(&1 + count)) end)
 
+  # A run a cancel or expire closed takes evidence, never a new attempt.
   defp retry_effect(r, payload, actor, now, operation_id) do
     with false <- expired?(r["execution"], now),
+         nil <- Record.closing(r),
          {:ok, execution} <- Retry.authorize(r, payload, actor, now, operation_id) do
-      state = if Record.unresolved?(execution), do: "uncertain", else: "ready"
-      {:ok, %{r | "execution" => Map.put(execution, "state", state)}}
+      next = %{r | "execution" => execution}
+      {:ok, put_in(next, ["execution", "state"], settled(next, now))}
     else
       true -> {:error, :expired}
+      state when is_binary(state) -> {:error, :invalid_transition}
       {:error, _} = error -> error
     end
   end
@@ -2215,6 +2265,23 @@ defmodule ExAgent.Continuation.Transition do
         {"deny", %{"message" => message}} when map_size(extra) == 1 -> Approval.message?(message)
         _ -> false
       end
+  end
+
+  # Where a run goes once an administrative write leaves nothing unconfirmed:
+  # a run a cancel or expire closed stays closed; an open deferral waits in the
+  # inbox (`supply_result` needs a pending run, and `expire` closes it past the
+  # deadline); with nothing open, a run past its deadline expires as `recover`
+  # does and any other is ready.
+  defp settled(r, now) do
+    e = r["execution"]
+
+    cond do
+      unresolved?(e) -> "uncertain"
+      closing = Record.closing(r) -> closing
+      Deferral.count(e) > 0 -> "pending"
+      expired?(e, now) -> "expired"
+      true -> "ready"
+    end
   end
 
   # Undecided approvals or open deferrals keep a paused run pending.

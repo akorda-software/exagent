@@ -59,9 +59,12 @@ defmodule ExAgent.Fixture.Dispatch do
   defp guarded(kind, %mod{}, live) do
     allow = Fixture.allowed()
 
-    if is_nil(allow) or mod in allow,
-      do: live.(),
-      else: failure(kind, :live_model_denied, :fixture)
+    if is_nil(allow) or mod in allow do
+      live.()
+    else
+      Fixture.denied()
+      failure(kind, :live_model_denied, :fixture)
+    end
   end
 
   defp request(model, messages, settings, p) do
@@ -79,9 +82,14 @@ defmodule ExAgent.Fixture.Dispatch do
         end)
       end)
 
+    # The static binding identifies response-affecting configuration (ReqLLM
+    # endpoint, profile, reasoning, routing) without credentials. Transport
+    # settings (`timeout`) do not change the response and stay out.
+    {:ok, binding} = Model.continuation_binding(model)
+
     %{
       v: 1,
-      model: %{system: Model.system(model), name: Model.model_name(model)},
+      model: %{system: Model.system(model), name: Model.model_name(model), binding: binding},
       messages: messages,
       instructions: Enum.map(p.instructions, &Map.from_struct/1),
       tools: Enum.map(p.function_tools ++ p.output_tools, &Tool.definition/1),
@@ -91,7 +99,7 @@ defmodule ExAgent.Fixture.Dispatch do
         allow_text: p.allow_text_output,
         final_step: p.final_step
       },
-      settings: settings && Map.from_struct(settings)
+      settings: settings && settings |> Map.from_struct() |> Map.delete(:timeout)
     }
     |> Jason.encode!(maps: :strict)
     |> Jason.decode!()
@@ -127,9 +135,7 @@ defmodule ExAgent.Fixture.Dispatch do
           %Part.ToolCall{tool_call_id: nil} ->
             %{
               p
-              | tool_call_id:
-                  "call_" <>
-                    Base.encode16(:crypto.hash(:sha256, fp <> to_string(i)), case: :lower)
+              | tool_call_id: deterministic_id(fp, i)
             }
 
           _ ->
@@ -173,6 +179,13 @@ defmodule ExAgent.Fixture.Dispatch do
       end),
       [{:response, r, m}]
     )
+  end
+
+  # The shape of the run's own random ids (`Run.new_id("call")`), derived from
+  # the request so the next request matches on replay.
+  defp deterministic_id(fp, i) do
+    <<bytes::binary-size(16), _::binary>> = :crypto.hash(:sha256, fp <> to_string(i))
+    "call_" <> Base.url_encode64(bytes, padding: false)
   end
 
   defp failure(:sync, reason, provider),

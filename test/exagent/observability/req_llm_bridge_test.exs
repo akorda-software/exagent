@@ -139,9 +139,9 @@ defmodule ExAgent.Observability.ReqLLMBridgeTest do
       refute Map.has_key?(model_span.attrs, "gen_ai.usage.cost")
       assert model_span.attrs["exagent.usage.normalized_input_tokens"] == 3
 
-      if @surface == :stream,
-        do: assert(model_span.attrs["gen_ai.usage.input_tokens"] == 3),
-        else: refute(Map.has_key?(model_span.attrs, "gen_ai.usage.input_tokens"))
+      # The Chat profile states inclusive input on both surfaces, buffered too.
+      assert model_span.attrs["gen_ai.usage.input_tokens"] == 3
+      assert model_span.attrs["exagent.usage.input_tokens_semantics"] == "inclusive"
 
       if @integrated do
         assert is_binary(model_span.attrs["exagent.req_llm.request_id"])

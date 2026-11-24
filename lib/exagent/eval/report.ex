@@ -55,9 +55,26 @@ defmodule ExAgent.Eval.Report do
             created_at: nil,
             imported: false
 
-  @doc "Project an evaluation report to its versioned JSON representation."
+  @doc """
+  Project an evaluation report to its versioned JSON representation
+  (`"format": "exagent.eval_report"`, `"version": 1`).
+
+  Inputs are not stored: each case is identified by name and a digest of its
+  input, expectation and evaluators. Errors keep only their portable diagnostic.
+  Options: `:output_preview`, the bytes of each output kept (0 to 1024, default
+  1024; `0` omits the field), and `:reasons` (default `true`), which keeps each
+  score's reason up to 2,048 bytes; `false` writes `null`. Judge reasons quote
+  the reviewer's reasoning, so pass `output_preview: 0, reasons: false` for a
+  report without model content.
+  """
   defdelegate to_json(report, opts \\ []), to: ExAgent.Eval.ReportJSON
-  @doc "Load a versioned report, recalculating its summary."
+
+  @doc """
+  Load a versioned report, recalculating its summary. Reading is strict: an
+  unknown key or value is `{:error, :invalid_report}` and another version is
+  `{:error, {:unsupported_report_version, v}}`. It works in a fresh VM, before
+  the application starts.
+  """
   defdelegate from_json(map), to: ExAgent.Eval.ReportJSON
 
   @doc false

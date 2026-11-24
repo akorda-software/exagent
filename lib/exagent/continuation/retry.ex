@@ -55,11 +55,16 @@ defmodule ExAgent.Continuation.Retry do
   # Expose structural bindings once the structural reducer accepts retry_effect.
   def bindings(%{"record_version" => 2}), do: []
 
+  # A run a cancel or expire closed takes evidence, never a new attempt.
   def bindings(record) do
-    for {id, effect} <- record["execution"]["effects"],
-        retryable?(record["execution"], id, effect),
-        {:ok, binding} <- [binding(record, id)],
-        do: binding
+    if Record.closing(record) do
+      []
+    else
+      for {id, effect} <- record["execution"]["effects"],
+          retryable?(record["execution"], id, effect),
+          {:ok, binding} <- [binding(record, id)],
+          do: binding
+    end
   end
 
   defp retryable?(execution, id, effect) do

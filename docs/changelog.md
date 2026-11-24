@@ -25,6 +25,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Capability v2 replaces state callbacks with phase hooks and a model-request
   projection. Migrate custom hooks and handle confirmed tool returns separately
   from failures and uncertain outcomes.
+- ReqLLM usage counts a dimension only with provider evidence. Zero-filled
+  counters are unavailable, and Anthropic never reports reasoning separately.
+  A cost with an unknown billed dimension is partial: `cents` is nil and the
+  known subtotal is kept. This includes OpenAI responses without cache
+  evidence. Profiles declare input semantics, so `gen_ai.usage.input_tokens`
+  is exported. An incomplete adapter terminal emits
+  `[:exagent, :model, :request, :stop]` with its `finish_reason` and tokens.
+  Expect `usage_status: :partial` for sparse reports.
+- Toolset names with the reserved `final_result` prefix raise `ArgumentError`.
 
 ### Stateful runtime, events and workflows
 
@@ -37,6 +46,30 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Composition and Flow are stable APIs. Use `steps:`, tagged callback returns
   and `ExAgent.Coordination.Result`. Preserve compatible callback versions for
   in-flight workflow records.
+- `[:exagent, :run, :exception]` `reason` and `Event.strip_content/1` carry
+  the bounded diagnostic instead of the UI projection. `Event.error_payload/1`
+  and `persistence.error` add `diagnostic`. Match `reason.type`.
+- Server, Session and Jobs states inspect with identifiers and status only, so
+  crash reports omit content. An unknown Server call returns
+  `{:error, :unsupported_request}`.
+- An owner that stops with `{:shutdown, :idle | :superseded | :stopped}` before
+  reading a call returns `{:error, :unavailable}`, and
+  `ExAgent.Conversations.call/4` retries it on a new owner. Idle eviction waits
+  for an empty mailbox. A waiting continuation Server rereads its writer fence
+  and cancels a superseded queue; `send_message`/`steer` can return
+  `{:error, :superseded}`. A Server adopts its own interrupted attempt.
+  `Conversations.stop/3` defaults to `{:shutdown, :stopped}` and emits
+  `:server_request_cancelled` and `:server_stopped` with reason `:stopped`.
+  Match `{:shutdown, :stopped}` in monitors and treat `:unavailable` as not
+  delivered.
+- A step or branch that exhausts `max_steps` is a confirmed `:failed` node.
+  A `:collect` Flow runs the other branches, and rereading returns
+  `{:workflow_failed, error}`. Frame10/11 gain the `node_fail` operation
+  without a new version; 2.x readers reject such records, so do not mix
+  versions during a deploy. Usage limits before IO, a validator `{:fail}` and
+  model errors still leave the step running and the record claimed. A live
+  failed Flow branch returns its own reason. `step_result` adds `output_name`.
+- `Runtime.pending/2` items add `:call_id` and a per-read `:operation_id`.
 
 ### Persistence and host operation
 
@@ -50,6 +83,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - MCP stdio limits inherited environment variables. Configure required
   variables and handle transport-specific uncertainty and JSON-RPC errors.
   Host post-decode retention is bounded; upstream decoding has separate limits.
+- Cancel and expire are final. Reconciling or supplying the effect they left
+  uncertain ends the run `:cancelled` or `:expired`, and `retry_effect/4`
+  returns `:invalid_transition`. A resolved run with an open deferred call is
+  `:pending`. `supply_result/4` past the deadline returns `:expired`, and its
+  retry replays after other inbox decisions. A `:cancel` through a request from
+  an earlier run returns `:stale_request`; authorizer targets come from the
+  record. `list_runs/2` and `prune_page/4` take keyword options and raise
+  `ArgumentError` on invalid options.
 
 ### Generated chat and evaluation
 
@@ -61,6 +102,25 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Fixture recording/replay, CI evaluation and baseline gates use a portable v1
   report. Target and grading entries share the 1,024-entry attempt limit.
   Judge fixture failure exits Mix eval with code 2 regardless of pass threshold.
+- `mix exagent.install` starts `ExAgent.Conversations` after the Repo and
+  before Oban, reads the PubSub server from the Endpoint and refuses an
+  existing `Agents` module without `server_options/1`. The generated
+  `ResumeWorker` retries transient registry, start and restore errors with
+  backoff (20 attempts). An empty denial reason records the default message,
+  and `ChatLive.Show` subscribes to the canonical row ID. Adding Igniter after a
+  first run without it works. Generated apps: move the Conversations child
+  before Oban and port `resume_worker.ex`, `show.ex` and `agents.ex`.
+- The fixture fingerprint includes the model's `continuation_binding/1` and
+  excludes `:timeout`; deterministic tool call IDs have the live shape.
+  Re-record cassettes made with earlier 3.0 candidates. Deterministic failures
+  are recorded and judged by the gate; a run that bypasses its fixture fails
+  with `:fixture_bypassed`. Approval callbacks, compaction summarizers and
+  workflows (`root_options: [fixture: f]`) use the run's fixture, and a
+  fixture failure in a review fails closed. `mix exagent.eval` exits 2 on any
+  guard denial (`ExAgent.Fixture.denials/0`), unreadable or unwritten cassette
+  or nested replay miss. `--baseline` works in a fresh VM,
+  `Report.to_json/2` accepts `reasons: false`, and the reasoning judge
+  tolerates Markdown emphasis, case and a final period.
 
 The candidate has offline runtime and generated-host evidence. Real-provider
 qualification, the timed setup and release are separate gates.

@@ -18,7 +18,22 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
+    # The Conversations child calls Agents.server_options/1; never wire a foreign module.
     defp install(i, repo, opts) do
+      agents = Module.concat(ProjectModule.module_name_prefix(i), Agents)
+
+      case ProjectModule.find_module(i, agents) do
+        {:ok, {i, _source, zipper}} ->
+          if Igniter.Code.Function.move_to_def(zipper, :server_options, 1) == :error,
+            do: Igniter.add_issue(i, "#{inspect(agents)} exists without server_options/1"),
+            else: configure(i, repo, opts)
+
+        {:error, i} ->
+          configure(i, repo, opts)
+      end
+    end
+
+    defp configure(i, repo, opts) do
       app = Application.app_name(i)
       host = ProjectModule.module_name_prefix(i)
       agents = Module.concat(host, Agents)
@@ -27,7 +42,7 @@ if Code.ensure_loaded?(Igniter) do
       bus =
         if opts[:pubsub],
           do: inspect(Module.concat([opts[:pubsub]])),
-          else: "#{inspect(endpoint)}.config(:pubsub_server)"
+          else: "Application.fetch_env!(#{inspect(app)}, #{inspect(endpoint)})[:pubsub_server]"
 
       table = opts[:table] || "exagent_snapshots"
       ExAgent.Store.Postgres.migration_sql(:up, version: 1, table: table)
@@ -62,7 +77,8 @@ if Code.ensure_loaded?(Igniter) do
         {ExAgent.Conversations,
          name: Module.concat(agents, Conversations), server: {agents, :server_options, []}}
 
-      i = Application.add_new_child(i, child, after: [repo, Phoenix.PubSub])
+      # Before Oban: resume jobs may run at boot and until Oban drains on shutdown.
+      i = Application.add_new_child(i, child, after: [repo])
 
       if Deps.has_dep?(i, :oban),
         do: Config.configure_new(i, "config.exs", app, [Oban, :queues, :exagent], 4),
@@ -257,5 +273,11 @@ if Code.ensure_loaded?(Igniter) do
 
       Igniter.copy_template(i, template, path, assigns, on_exists: :skip)
     end
+  end
+else
+  # Defining a module keeps this source in the compile manifest, so adding Igniter
+  # later recompiles it together with the task modules.
+  defmodule ExAgent.Install do
+    @moduledoc false
   end
 end

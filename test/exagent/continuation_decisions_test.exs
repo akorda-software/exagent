@@ -239,6 +239,45 @@ defmodule ExAgent.ContinuationDecisionsTest do
       assert Map.keys(approval["decision"]) |> Enum.sort() == ~w(action actor_id at)
     end
 
+    test "a request selects only its item: a stale cancel is refused and the target is the record's",
+         %{store: store} do
+      owner = self()
+      opts = options(store, Permissions.new!(default: :ask))
+      agent = fn -> agent(owner, [{"charge", %{"amount" => 10}}]) end
+      assert {:ok, %{status: :paused}} = ExAgent.run(agent.(), "one", opts)
+      {:ok, [first]} = Continuation.pending(store, "run")
+      assert {:ok, %{continuation: ref}} = decide(store, first, :approve)
+      assert {:ok, %{status: :succeeded}} = ExAgent.resume(agent.(), ref, opts)
+
+      assert {:ok, %{status: :paused}} = ExAgent.run(agent.(), "two", opts)
+      {:ok, [second]} = Continuation.pending(store, "run")
+      {:ok, %{revision: revision}} = get(store)
+      refute second.run_id == first.run_id
+      test_pid = self()
+
+      seen = [
+        actor: :host,
+        authorize: fn :host, operation, target ->
+          send(test_pid, {:target, operation, target.run_id, target.definition})
+          {:ok, "human"}
+        end
+      ]
+
+      # A request read in the first run never cancels the second.
+      assert {:error, :stale_request} =
+               Continuation.decide(store, %{first | operation_id: "late"}, :cancel, seen)
+
+      refute_received {:target, _, _, _}
+      assert {:ok, %{status: :pending, revision: ^revision}} = get(store)
+
+      # Fields copied into a request do not reach the authorizer.
+      forged = %{second | run_id: first.run_id, definition: %{"id" => "x", "version" => "9"}}
+
+      assert {:ok, %{status: :approved}} = Continuation.decide(store, forged, :approve, seen)
+      assert_received {:target, :approve, run_id, %{"id" => "decisions"}}
+      assert run_id == second.run_id
+    end
+
     test "persisted edited arguments that fail validation on resume fail the run without the call",
          %{store: store} do
       owner = self()

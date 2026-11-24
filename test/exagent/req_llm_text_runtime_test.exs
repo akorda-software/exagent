@@ -333,7 +333,8 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
     assert Enum.all?(model_spans ++ run_spans, &(&1["exagent.usage.quality"] == "normalized"))
     assert Enum.all?(model_spans ++ run_spans, &(&1["exagent.cost.quality"] == "estimated"))
     assert Enum.all?(run_spans, &(&1["exagent.cost.status"] == "known"))
-    assert Enum.all?(model_spans, &(not Map.has_key?(&1, "gen_ai.usage.input_tokens")))
+    # The Chat profile states inclusive input, so the generation input is set.
+    assert Enum.all?(model_spans, &(&1["gen_ai.usage.input_tokens"] == 3))
     refute inspect(records) =~ "synthetic-never-checkpoint-key"
     assert %{export_failed: 0, dropped_invalid: 0} = BoundedProcessor.stats(@processor)
   end

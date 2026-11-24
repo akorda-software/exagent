@@ -11,7 +11,8 @@ a provider, configure the explicit [Chat tools profile](models-and-limits.md).
 
 `ExAgent.Toolset.prefix/2` prepends its literal prefix. `rename/2` takes a map
 from current names to new names. Produced names match `^[A-Za-z_][A-Za-z0-9_-]{0,63}$`.
-Output tools, collisions and the reserved name `final_result` raise `ArgumentError`.
+Output tools, collisions and names starting with the reserved prefix `final_result` raise
+`ArgumentError`, as in `ExAgent.new/1`.
 `filter/2` preserves order and takes names to keep, `{:except, names}`, or a
 predicate on the tool. Explicit unknown names raise. `require_approval/2`
 uses the same selection and defaults to all tools. Renaming preserves review.

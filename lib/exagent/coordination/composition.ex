@@ -40,12 +40,14 @@ defmodule ExAgent.Coordination.Composition do
   @max_steps 255
   @max_binding_bytes 65_536
 
-  @root_options ~w(usage_limits permissions approve estimate_cost deadline max_concurrent_requests permission_floor permission_floors)a
+  @root_options ~w(usage_limits permissions approve estimate_cost deadline max_concurrent_requests permission_floor permission_floors fixture)a
 
   @doc """
   Execute a sequence using a required `:continuation` Writer configuration.
 
-  Optional `:root_options` restrict the shared scope; `:step_options` maps step IDs
+  Optional `:root_options` restrict the shared scope; its `:fixture`, an open
+  `ExAgent.Fixture`, records or replays every step and delegated child (it is
+  never persisted; pass it again to `resume/3`). `:step_options` maps step IDs
   to `ExAgent.run/3` options for that step, checked with the same rules:
   `:deps`, `:model_settings`, `:max_payload_bytes`, `:max_history_bytes`,
   `:on_progress`, `:permissions`, `:approve`, `:estimate_cost`, `:deadline` and
@@ -279,6 +281,11 @@ defmodule ExAgent.Coordination.Composition do
     ExAgent.Options.validate!(root, "root_options", @root_options)
     check!(ExecutionScope.validate_structural_options(root) == :ok, "root_options")
     check!(is_nil(root[:approve]) or is_function(root[:approve], 1), "root_options.approve")
+
+    check!(
+      is_nil(root[:fixture]) or ExAgent.Fixture.valid?(root[:fixture]),
+      "root_options.fixture"
+    )
 
     check!(
       ExAgent.Continuation.Delegation.catalog?(Keyword.get(opts, :delegate_definitions, [])),

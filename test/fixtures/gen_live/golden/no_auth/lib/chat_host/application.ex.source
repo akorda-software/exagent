@@ -10,11 +10,11 @@ defmodule ChatHost.Application do
     children = [
       ChatHostWeb.Telemetry,
       ChatHost.Repo,
+      {ExAgent.Conversations,
+       [name: ChatHost.Agents.Conversations, server: {ChatHost.Agents, :server_options, []}]},
       {Oban, Application.fetch_env!(:chat_host, Oban)},
       {DNSCluster, query: Application.get_env(:chat_host, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: ChatHost.PubSub},
-      {ExAgent.Conversations,
-       [name: ChatHost.Agents.Conversations, server: {ChatHost.Agents, :server_options, []}]},
       # Start a worker by calling: ChatHost.Worker.start_link(arg)
       # {ChatHost.Worker, arg},
       # Start to serve requests, typically the last entry

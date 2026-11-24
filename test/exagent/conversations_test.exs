@@ -15,7 +15,21 @@ defmodule ExAgent.ConversationsTest do
     end
   end
 
+  defmodule EvictedStub do
+    use GenServer
+    def init(:ok), do: {:ok, nil}
+    def handle_info(:evict, state), do: {:stop, {:shutdown, :idle}, state}
+    def handle_call(:ping, _from, state), do: {:reply, :pong, state}
+  end
+
   def options(_key, model), do: [agent: ExAgent.new(model: model), pubsub: :local, store: :ets]
+
+  defp await_mailbox(pid, count) do
+    Enum.find_value(1..400, fn _ ->
+      {:message_queue_len, len} = Process.info(pid, :message_queue_len)
+      if len >= count, do: :ok, else: Process.sleep(5) && nil
+    end)
+  end
 
   defp manager(context, model, overrides \\ []) do
     opts = [name: @name, partitions: 2, server: {__MODULE__, :options, [model]}]
@@ -137,6 +151,85 @@ defmodule ExAgent.ConversationsTest do
 
     assert_receive :model_call
     refute_receive :model_call, 200
+  end
+
+  test "an owner leaving with a request still unread never reports it unconfirmed", context do
+    {:ok, stub} = GenServer.start(EvictedStub, :ok)
+    :ok = :sys.suspend(stub)
+    send(stub, :evict)
+
+    caller =
+      Task.async(fn -> ExAgent.ServerCall.call(stub, :ping, 5_000, :result_unconfirmed) end)
+
+    :ok = await_mailbox(stub, 2)
+    :ok = :sys.resume(stub)
+    assert {:error, :unavailable} = Task.await(caller)
+
+    # The idle timer reads a request that reached the mailbox before it.
+    key = manager(context, %Test{}, idle_timeout: 100)
+    {:ok, pid} = Conversations.ensure(@name, key)
+    emitter = Server.health(pid).emitter_id
+
+    :ok =
+      PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic(elem(key, 1), elem(key, 0)))
+
+    :ok = :sys.suspend(pid)
+    Process.sleep(200)
+    send = &Server.send_message(&1, "kept", request_id: "kept")
+    sender = Task.async(fn -> Conversations.call(@name, key, send) end)
+    :ok = await_mailbox(pid, 2)
+    :ok = :sys.resume(pid)
+    assert {:ok, "kept"} = Task.await(sender)
+
+    assert_receive {:exagent_event,
+                    %Event{type: :run_finished, request_id: "kept", emitter_id: ^emitter}}
+  end
+
+  test "stop reports the work it drops and unread calls retry on a new owner", context do
+    parent = self()
+
+    gate = fn ->
+      send(parent, {:model, self()})
+
+      receive do
+        :release -> "done"
+      end
+    end
+
+    key = manager(context, %Test{script: [gate]})
+    {:ok, pid} = Conversations.ensure(@name, key)
+    mon = Process.monitor(pid)
+
+    :ok =
+      PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic(elem(key, 1), elem(key, 0)))
+
+    chat = Task.async(fn -> Server.chat(pid, "first", request_id: "a") end)
+    assert_receive {:model, _}
+    assert {:ok, "b"} = Server.send_message(pid, "second", request_id: "b")
+    :ok = :sys.suspend(pid)
+    reader = Task.async(fn -> Conversations.call(@name, key, &Server.history/1) end)
+    send = &Server.send_message(&1, "third", request_id: "c")
+    sender = Task.async(fn -> Conversations.call(@name, key, send) end)
+    :ok = await_mailbox(pid, 2)
+    assert :ok = Conversations.stop(@name, key)
+    assert_receive {:DOWN, ^mon, _, _, {:shutdown, :stopped}}
+    assert {:error, :result_unconfirmed} = Task.await(chat)
+
+    for request <- ["a", "b"] do
+      assert_receive {:exagent_event,
+                      %Event{
+                        type: :server_request_cancelled,
+                        request_id: ^request,
+                        payload: %{reason: "stopped"}
+                      }}
+    end
+
+    assert_receive {:exagent_event, %Event{type: :server_stopped, payload: %{reason: :stopped}}}
+    assert is_list(Task.await(reader))
+    assert {:ok, "c"} = Task.await(sender)
+    assert_receive {:model, worker}
+    assert Conversations.whereis(@name, key) not in [nil, pid]
+    send(worker, :release)
   end
 
   test "invalid scope and missing persistence fail before activation", context do

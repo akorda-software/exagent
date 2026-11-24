@@ -9,8 +9,12 @@ and add ExAgent from the candidate checkout. Configure Oban on the same Repo. Ge
 The authenticated routes live under `/chat`. Run the generated tests with
 `mix test` and configure the selected provider before starting a real chat.
 
-The installer accepts `--repo`, `--pubsub` and `--table`. A project without
-a Repo receives an ephemeral ETS store. Generating the chat requires a Repo
+The installer accepts `--repo`, `--pubsub` and `--table`. Without `--pubsub`,
+the generated `Agents.pubsub/0` reads the Endpoint's `:pubsub_server` from the
+application environment at runtime. The installer starts `ExAgent.Conversations`
+right after the Repo, so it is running before Oban executes resume jobs and
+stops only after Oban drains. It refuses an existing `Agents` module that lacks
+`server_options/1`. A project without a Repo receives an ephemeral ETS store. Generating the chat requires a Repo
 and Oban configured for that same database. Select the chat model with
 `--model` and the authenticated scope module with `--scope`.
 For a single-user local app, `--no-auth` generates a fixed actor. Enabling
@@ -27,7 +31,7 @@ suppress further submissions during that wait.
 
 `ChatLive.Show` calls `Chat.get!(scope, id)` to check ownership before
 activating the conversation. On connected mount it attaches to the Server,
-monitors it and subscribes to the scoped topic. It rebuilds the draft from
+monitors it and subscribes to the scoped topic of the canonical row ID. It rebuilds the draft from
 `Server.events_since/2` and refreshes confirmed history and pending requests.
 An expired cursor drops the draft. A Server restart remounts the view.
 
@@ -47,12 +51,16 @@ request from `Server.pending/1`. The generated `Agents.Chat.decide/4` checks
 scope, owner, request identity and Repo. In one Repo transaction it calls
 `Continuation.decide/4` with the host authorizer and enqueues a resume job
 only when the reply contains a continuation. Approve, deny with a message,
-or submit edited arguments if the request offers editing.
+or submit edited arguments if the request offers editing. A denial with an
+empty reason records the default denial message.
 
 `Agents.ResumeWorker` loads the conversation row from the job's ID and uses
 its owner and ID to call `Server.resume/1` through `Conversations.call/4`
 with `create: false`. A busy Server snoozes for five seconds. Completed and
-cancelled records acknowledge duplicate delivery. Other errors cancel the job.
+cancelled records acknowledge duplicate delivery. When the registry is
+unavailable or the conversation cannot start or restore, the job returns the
+error and Oban retries it with backoff, up to 20 attempts. Redelivery is safe
+because a resume never replays an unconfirmed effect. Other errors cancel the job.
 An uncertain external effect requires reconciliation before another attempt.
 
 For standalone runs without a Server, the source checkout includes

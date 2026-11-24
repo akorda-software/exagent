@@ -13,25 +13,24 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
-- **main:** 3.0.0 en desarrollo (commit `829d87a` y siguientes). La última
-  versión publicada es 2.3.0. La candidata 2.4 está integrada en main y
-  archivada en `.exagent-local/releases/2.4.0-candidate-v2.3-base/`.
-- **Base verificada (2026-11-23, `829d87a`):** 2.953 de 2.955 pruebas offline
-  pasan, con 36 exclusiones, en Elixir 1.20.0/OTP 29. Pasan también ExDoc, los
-  enlaces y el aislamiento del paquete. Los dos fallos son el timeout conocido
-  descrito abajo. ChatApp aceptó la candidata 2.4 con 35 escenarios reales de
-  OpenRouter.
-- **Conocido:** `isolated_http_transport_test.exs:130,151` agota su plazo con
-  la carga de la máquina por encima de ~40; pasa aislado. No se ha tocado el
-  guard. En el check de K7.6 también falló el caso de VM nueva «wrapper
-  admission ACK without settlement stays uncertain» de
-  `delegation_runtime_test.exs`; ambos archivos pasaron dos veces aislados.
-  K6 reprodujo la expiración del lease de 1 s en esa fixture y conservó la
-  espera a expiración en la prueba corregida. Ambos archivos pasaron en la
-  suite integrada de la candidata.
-- **Fase actual:** G1/F1.4 integrado. En G2 pasaron la suite offline, gen-live
-  y los cuatro consumidores del TAR. Los avisos de dependencias siguen dando
-  salida 1 en el diagnóstico estricto. G3 y G4 esperan autorización por
+- **main:** candidata 3.0.0, solo commits locales. La última versión publicada
+  es 2.3.0.
+- **Revisión final de la candidata (2026-11-24):** siete revisores independientes
+  (K6, F3, F4, F5/K8/K7.6, F1/F2, K5/K7 y documentación) confirmaron con sondas
+  4 P1 de código más el gate `--baseline`, una docena de P2 y varios P3. Las
+  correcciones de código están unidas; cada sonda pasó a ser una regresión que
+  falla sin la corrección. `bin/check --partitions 9` en
+  `.exagent-local/checks/20261124T155808Z-2870630/`: 2.452 pruebas, 36
+  exclusiones, 0 fallos, con todos los gates (ExDoc, enlaces, identidad del TAR,
+  aislamiento). La documentación y la coherencia de API van en una segunda ola.
+- **Conocido:** `isolated_http_transport_test.exs:130,151` y el caso de VM nueva
+  de `delegation_runtime_test.exs` agotan su plazo con la carga de la máquina
+  por encima de ~30; pasan aislados y en las suites completas con la máquina
+  descargada (`20261124T145127Z-2500065`, `20261124T155808Z-2870630`).
+- **Límite upstream:** ReqLLM 1.31 de serie no conserva si OpenAI informó los
+  tokens de caché, así que su coste sale `partial` (subtotal como cota superior).
+- **Fase actual:** segunda ola de la revisión (documentación y API). Después,
+  repetir G2 sobre las fuentes finales. G3 y G4 esperan autorización por
   separado. La demo K6 C6 sigue pendiente; F3.4 y Gemini (K7.5) pasan a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
@@ -64,6 +63,17 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; medición real en G3. F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
 | G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 y G4 pendientes de autorización. |
+
+### Revisión final de la candidata (2026-11-24)
+
+Evidencia por área (regresiones en los tests citados):
+
+- **K6:** cancel por solicitud ligado al run vigente, cierre cancel/expire definitivo, diferidas tras reconcile en bandeja, replay de supply_result, list_runs/prune_page keyword (C4c–C4g, decisions/structural_admin/inbox).
+- **F3.1–F3.3:** no entrega al parar (idle/superseded/stopped), expulsión con buzón vacío, valla en espera, parada ordenada `:stopped` y adopción del intento propio; regresiones en `conversations_test.exs` y `continuation_server_test.exs`.
+- **F4:** huella v1 con binding, fixture en workflows/approver/compaction, grabación de fallos deterministas, `denials/0` y salida 2, `reasons:`, `from_json` en VM nueva; 12 tests nuevos en `eval_fixture_test.exs`.
+- **K8/F5/K7.6:** max_steps de paso/rama confirmado con node_fail (collect sigue, relectura workflow_failed), motivo vivo de rama en Flow, step_result.output_name, claves de Coordination.Result declaradas y prefijo final_result reservado en Toolset; límites antes del IO, validador {:fail} y fallos de modelo siguen claimed (known-limits).
+- **F1/F2:** estado fuera de los informes de caída, Conversations antes de Oban con reintento transitorio del worker, denegación sin motivo, topic canónico, `Agents` ajeno, Igniter añadido más tarde e identidad por petición en `Runtime.pending`. Las regresiones están en `runtime_test`, `continuation_server_test`, `exagent_install_test` y el consumidor generado (8/8, offline, PostgreSQL 17.4 privado).
+- **K5/K7:** uso ReqLLM con evidencia por dimensión y semántica por perfil, coste `partial` con dimensiones desconocidas, diagnóstico acotado en `[:run, :exception]` y `strip_content/1`, y `:stop` ante terminal incompleto; regresiones en `req_llm_profiles_test` y `event_stream_contract_test`.
 
 ## Orden y dependencias
 

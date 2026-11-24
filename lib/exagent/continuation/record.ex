@@ -838,6 +838,31 @@ defmodule ExAgent.Continuation.Record do
 
   defp receipts?(_, _), do: false
 
+  @doc false
+  # The state a cancel or expire of the current agent run closed it with
+  # ("cancelled" or "expired"), or nil. Resolving the uncertainty such a close
+  # left never makes the run ready again. A 2.x run claimed again after its
+  # cancel is open.
+  def closing(%{"record_version" => 1, "execution" => %{"run_id" => run}} = record) do
+    receipts = for {_, %{"run_id" => ^run} = receipt} <- record["receipts"], do: receipt
+
+    case Enum.filter(receipts, &(&1["operation"] in ~w(cancel expire))) do
+      [] ->
+        nil
+
+      closes ->
+        close = Enum.max_by(closes, & &1["revision"])
+
+        unless Enum.any?(
+                 receipts,
+                 &(&1["operation"] == "claim" and &1["revision"] > close["revision"])
+               ),
+               do: if(close["operation"] == "cancel", do: "cancelled", else: "expired")
+    end
+  end
+
+  def closing(_), do: nil
+
   def unresolved?(e),
     do:
       callback_uncertain?(e) or

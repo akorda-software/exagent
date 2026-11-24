@@ -429,12 +429,12 @@ defmodule ExAgent.ContinuationStoreTest do
     assert :ok = Store.save_agent_snapshot(legacy, snapshot)
     assert {:ok, _} = Store.transition(store, :agent, "later", :absent, create("later"))
 
-    assert {:ok, %{runs: [], cursor: cursor}} = Continuation.list_runs(store, %{limit: 1})
+    assert {:ok, %{runs: [], cursor: cursor}} = Continuation.list_runs(store, limit: 1)
     assert byte_size(cursor) == 4097
     assert :ok = Store.delete_agent_snapshot(legacy, id)
 
     assert {:ok, %{runs: [%{id: "later"}], cursor: nil}} =
-             Continuation.list_runs(store, %{limit: 1, after: cursor})
+             Continuation.list_runs(store, limit: 1, after: cursor)
   end
 
   test "table-owner loss actually loses ETS continuation data", %{store: store, owner: owner} do

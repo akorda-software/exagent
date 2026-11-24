@@ -183,10 +183,17 @@ defmodule ExAgent.ContinuationCleanupTest do
           commit(store, id, current, cleanup("reconcile", payload, index + 1))
         end)
 
-      assert resolved["execution"]["state"] == "ready"
-      closed = commit(store, id, resolved, cleanup("cancel", %{}, 4))
+      # A cancel stays the run's close: resolving its uncertainty ends it.
+      {closed, writes} =
+        if operation == "cancel" do
+          {resolved, 3}
+        else
+          assert resolved["execution"]["state"] == "ready"
+          {commit(store, id, resolved, cleanup("cancel", %{}, 4)), 4}
+        end
+
       assert closed["execution"]["state"] == "cancelled"
-      assert map_size(closed["receipts"]) == map_size(full["receipts"]) + 4
+      assert map_size(closed["receipts"]) == map_size(full["receipts"]) + writes
 
       for effect <- ~w(effect-1 effect-2) do
         assert closed["execution"]["effects"][effect]["intent"] ==

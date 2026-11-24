@@ -116,7 +116,14 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
         end
 
       assert result.usage.accounting["cost"]["quality"] == "estimated"
-      assert_in_delta result.cost_cents, cents, 0.000001
+      assert_in_delta result.usage.accounting["cost"]["subtotal_cents"], cents, 0.000001
+
+      # The second turn's zero input and output is unknown, never zero, so a
+      # run that reached it has only a known subtotal, not an exact cost.
+      if cents > limits.max_budget_cents,
+        do: assert_in_delta(result.cost_cents, cents, 0.000001),
+        else: assert(result.cost_cents == nil and result.cost_status == :unknown)
+
       refute_received {:effect, _}
       refute_received {:http, _, _}
     end

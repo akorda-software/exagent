@@ -32,7 +32,7 @@ defmodule ExAgent.RuntimeCheckpoint do
           do:
             state.checkpoint_error
             |> Event.error_payload()
-            |> Map.take([:type, :operation, :reason, :revision]),
+            |> Map.take([:type, :operation, :reason, :diagnostic, :revision]),
           else: nil
         )
     }

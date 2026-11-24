@@ -40,6 +40,8 @@ defmodule ExAgent.Session do
 
   defmodule State do
     @moduledoc false
+    # Crash reports print callback arguments, including this state, in the stacktrace.
+    @derive {Inspect, only: [:session_id, :namespace, :status, :revision]}
     defstruct session_id: nil,
               event_buffer: nil,
               events: :queue.new(),

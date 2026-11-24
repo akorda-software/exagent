@@ -28,16 +28,22 @@ defmodule ExAgent.Telemetry do
       A confirmed approval pause reports `:paused` and success reports `:succeeded`.
       Duration covers this attempt. Usage and steps include earlier attempts of the run.
     * `[:exagent, :run, :exception]` — measurements: `%{duration}`, metadata:
-      `%{agent, reason}` plus lineage
+      `%{agent, reason}` plus lineage. `reason` is the bounded diagnostic
+      (`%{type: ...}`, plus `provider` and `status` for a request error), never
+      the run error's own strings.
     * `[:exagent, :model, :request, :start | :stop | :exception]` — one start and
       one stop or exception per admitted model request, output retries included.
       Metadata: `%{agent, run_id, root_run_id, model_request_id, step, model,
       provider, stream}`; stop and exception add `usage_status`, `usage_quality`,
       `cost_status` (and `cost_cents` when known); stop adds `finish_reason` and
-      exception adds a bounded `reason` diagnostic. Stop measurements are
-      `%{duration}` plus `:input_tokens`, `:output_tokens`, `:cache_read_tokens`,
-      `:cache_write_tokens` and `:reasoning_tokens` **only** for the dimensions the
-      provider reported: an unreported dimension is absent, never zero.
+      exception adds a bounded `reason` diagnostic. A provider's incomplete
+      terminal (`{:incomplete_response, finish}`, such as `:length`) is a stop
+      with that `finish_reason` and its reported tokens, whichever the model.
+      Stop measurements are `%{duration}` plus `:input_tokens`, `:output_tokens`,
+      `:cache_read_tokens`, `:cache_write_tokens` and `:reasoning_tokens`
+      **only** for the dimensions the provider reported: an unreported dimension
+      is absent, never zero. `ExAgent.Models.ReqLLM` counts a dimension only with
+      evidence (see its "Usage" section).
     * `[:exagent, :tool, :stop]` — `:duration` is in native time units.
       Metadata includes `:agent`, `:run_id`, `:tool_name`, `:tool_call_id`, the
       tool return's `:status`, `:success` (`status == :succeeded`) and

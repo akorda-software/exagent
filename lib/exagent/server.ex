@@ -105,6 +105,8 @@ defmodule ExAgent.Server do
 
   defmodule State do
     @moduledoc false
+    # Crash reports print callback arguments, including this state, in the stacktrace.
+    @derive {Inspect, only: [:agent_id, :namespace, :status, :revision]}
     defstruct agent: nil,
               model: nil,
               history: [],
@@ -171,7 +173,8 @@ defmodule ExAgent.Server do
   invalid or incompatible snapshot returns `{:error, {:restore_failed, reason}}`.
   Set `missing: :error` to return `{:error, :not_found}` for an absent conversation.
   A finite `:idle_timeout` requires a Store. After the last activity, eviction
-  waits for confirmed persistence, empty work and no attached processes.
+  waits for confirmed persistence, empty work, an empty mailbox and no attached
+  processes. `GenServer.stop/2` reports the dropped work as `ExAgent.Conversations.stop/3` does.
   `:hibernate_after` controls OTP hibernation. Both timeouts default to infinity.
 
   Payload admission options are `:max_input_bytes` (1MiB), `:max_pending_bytes`
@@ -246,10 +249,15 @@ defmodule ExAgent.Server do
   Submit a turn and return its request ID after admission.
 
   Options are those of `chat/3` except `:timeout`: admission is answered without
-  Store IO. A missing `:request_id` is generated before sending, so a call that
+  Store IO, except on a continuation Server without `:idle_timeout` that is
+  paused, blocked or reset-required. That one reads its fence first and returns
+  `{:error, :superseded}` (and stops) when another writer advanced the
+  conversation. A missing `:request_id` is generated before sending, so a call that
   exits without a reply returns `{:error, {:delivery_unconfirmed, request_id}}`
-  and the caller can correlate the turn's events. An invalid `:request_id`
-  returns `{:error, :invalid_request_id}` without sending.
+  and the caller can correlate the turn's events. `{:error, :unavailable}` means
+  the request was never read: no process had that pid or name, or the owner
+  stopped before reading it. An invalid `:request_id` returns
+  `{:error, :invalid_request_id}` without sending.
   """
   def send_message(server, prompt, opts \\ []), do: submit(server, :send_message, prompt, opts)
 
@@ -828,7 +836,7 @@ defmodule ExAgent.Server do
 
   def handle_call({:resume, opts}, from, state) do
     with :ok <- approve_admission(state, opts),
-         {:ok, %{"execution" => %{"state" => "ready"}} = record} <- fenced_record(state) do
+         {:ok, %{"execution" => %{"state" => "ready"}} = record, state} <- fenced_record(state) do
       ref = record_reference(record, state.agent_id)
 
       base =
@@ -841,7 +849,7 @@ defmodule ExAgent.Server do
 
       {:noreply, start_run(state, nil, opts, {:call, from}, {ref, base})}
     else
-      {:ok, record} ->
+      {:ok, record, state} ->
         {:reply,
          {:error,
           {:continuation_not_ready,
@@ -962,10 +970,11 @@ defmodule ExAgent.Server do
   def handle_call({:chat, _, _}, _from, %{status: :running} = state),
     do: {:reply, {:error, :busy}, state}
 
-  def handle_call({:chat, _, _}, _from, %{status: status} = state)
+  def handle_call({:chat, _, _} = request, from, %{status: status} = state)
       when status in [:paused, :blocked, :reset_required] do
     case fenced_record(state) do
       {:error, :superseded} -> stop_superseded(state)
+      {:ok, _, %{status: status} = adopted} -> continuation_wait(request, from, status, adopted)
       _ -> {:reply, {:error, :continuation_pending}, state}
     end
   end
@@ -996,28 +1005,37 @@ defmodule ExAgent.Server do
     end
   end
 
-  def handle_call({kind, prompt, opts}, _from, state) when kind in [:send_message, :steer] do
+  def handle_call({kind, prompt, opts}, from, state) when kind in [:send_message, :steer] do
     id = request_id(opts)
     queued_opts = Keyword.put(opts, :request_id, id)
     entry = {prompt, queued_opts}
     bytes = :erlang.external_size(entry)
 
     with :ok <- request_admission(state, entry, opts[:request_id]) do
-      if :queue.len(state.pending) >= state.max_pending or
-           state.pending_bytes + bytes > state.max_pending_bytes do
-        {:reply, {:error, :queue_full}, state}
-      else
-        entry = {detach_prompt(prompt), queued_opts}
+      cond do
+        :queue.len(state.pending) >= state.max_pending or
+            state.pending_bytes + bytes > state.max_pending_bytes ->
+          {:reply, {:error, :queue_full}, state}
 
-        {pending, position} =
-          if kind == :steer,
-            do: {:queue.in_r({entry, bytes}, state.pending), :front},
-            else: {:queue.in({entry, bytes}, state.pending), :back}
+        # Without an idle timer to recheck the fence, a waiting Server reads it
+        # before admitting a turn that could otherwise never start.
+        state.idle_timeout == :infinity and continuation_wait?(state) ->
+          case fenced_record(state) do
+            {:error, :superseded} ->
+              stop_superseded(state)
 
-        state = activity(%{state | pending: pending, pending_bytes: state.pending_bytes + bytes})
-        request = %{run_id: nil, request_id: id}
-        state = broadcast(state, :server_request_queued, request, %{position: position})
-        {:reply, {:ok, id}, state}
+            {:ok, _, %{status: status} = adopted} when status != state.status ->
+              handle_call({kind, prompt, opts}, from, adopted)
+
+            {:ok, _, adopted} ->
+              queue_request(adopted, kind, prompt, queued_opts, bytes, id)
+
+            _ ->
+              queue_request(state, kind, prompt, queued_opts, bytes, id)
+          end
+
+        true ->
+          queue_request(state, kind, prompt, queued_opts, bytes, id)
       end
     else
       {:error, _} = error -> {:reply, error, state}
@@ -1046,7 +1064,7 @@ defmodule ExAgent.Server do
       {:error, :not_found} ->
         {:reply, :ok, %{state | history: [], usage: Usage.sum([])}}
 
-      {:ok, %{"execution" => %{"state" => terminal}} = record}
+      {:ok, %{"execution" => %{"state" => terminal}} = record, state}
       when terminal in ~w(completed denied expired cancelled) ->
         candidate = %{
           state
@@ -1097,7 +1115,7 @@ defmodule ExAgent.Server do
             {:reply, error, state}
         end
 
-      {:ok, record} ->
+      {:ok, record, state} ->
         {:reply, {:error, :continuation_pending}, state_from_record(state, record)}
 
       {:error, _} = error ->
@@ -1124,6 +1142,9 @@ defmodule ExAgent.Server do
   end
 
   def handle_call({:run_progress_ack, _, _}, _from, state), do: {:reply, :stale, state}
+
+  # A function_clause crash would put the private state in the crash report's stacktrace.
+  def handle_call(_request, _from, state), do: {:reply, {:error, :unsupported_request}, state}
 
   @impl true
   def handle_info({:snapshot_fence, token, fence}, %{current: %{owner_token: token}} = state),
@@ -1170,6 +1191,19 @@ defmodule ExAgent.Server do
     remaining = state.idle_timeout - idle_ms(state)
 
     cond do
+      # Queued turns wait for a decision; recheck that this Server still owns them.
+      continuation_wait?(state) and not :queue.is_empty(state.pending) ->
+        case fenced_record(state) do
+          {:error, :superseded} ->
+            {:stop, {:shutdown, :superseded}, cancel_superseded(state)}
+
+          {:ok, _, adopted} ->
+            {:noreply, rearm_idle(drain(adopted))}
+
+          _ ->
+            {:noreply, rearm_idle(state)}
+        end
+
       state.status not in [:idle, :paused] or state.current != nil or
         not :queue.is_empty(state.pending) or map_size(state.attachments) > 0 or
         state.checkpoint_error != nil or state.continuation_checkpoint != nil ->
@@ -1177,6 +1211,10 @@ defmodule ExAgent.Server do
 
       remaining > 0 ->
         {:noreply, schedule_idle(state, remaining)}
+
+      # A request already in the mailbox is activity: read it before deciding.
+      match?({:message_queue_len, n} when n > 0, Process.info(self(), :message_queue_len)) ->
+        {:noreply, schedule_idle(state, 0)}
 
       true ->
         {:stop, {:shutdown, :idle}, stopped(state, :idle)}
@@ -1197,6 +1235,9 @@ defmodule ExAgent.Server do
 
   defp schedule_idle(state, delay),
     do: %{state | idle_timer: :erlang.start_timer(delay, self(), :idle)}
+
+  defp rearm_idle(%{idle_timer: nil} = state), do: schedule_idle(state, state.idle_timeout)
+  defp rearm_idle(state), do: state
 
   defp stopped(state, reason),
     do: broadcast(state, :server_stopped, %{request_id: nil}, %{reason: reason})
@@ -1416,8 +1457,31 @@ defmodule ExAgent.Server do
   defp stop_superseded(state),
     do: {:stop, {:shutdown, :superseded}, {:error, :superseded}, cancel_superseded(state)}
 
-  defp cancel_superseded(state) do
-    payload = Map.put(Event.error_payload(:superseded), :persistence, persistence(state))
+  defp queue_request(state, kind, prompt, queued_opts, bytes, id) do
+    entry = {detach_prompt(prompt), queued_opts}
+
+    {pending, position} =
+      if kind == :steer,
+        do: {:queue.in_r({entry, bytes}, state.pending), :front},
+        else: {:queue.in({entry, bytes}, state.pending), :back}
+
+    state = activity(%{state | pending: pending, pending_bytes: state.pending_bytes + bytes})
+    request = %{run_id: nil, request_id: id}
+    state = broadcast(state, :server_request_queued, request, %{position: position})
+    {:reply, {:ok, id}, state}
+  end
+
+  defp continuation_wait(request, from, status, state)
+       when status not in [:paused, :blocked, :reset_required],
+       do: handle_call(request, from, state)
+
+  defp continuation_wait(_request, _from, _status, state),
+    do: {:reply, {:error, :continuation_pending}, state}
+
+  defp cancel_superseded(state), do: cancel_queue(state, :superseded) |> stopped(:superseded)
+
+  defp cancel_queue(state, reason) do
+    payload = Map.put(Event.error_payload(reason), :persistence, persistence(state))
 
     Enum.reduce(
       :queue.to_list(state.pending),
@@ -1427,15 +1491,56 @@ defmodule ExAgent.Server do
           broadcast(acc, :server_request_cancelled, %{request_id: opts[:request_id]}, payload)
       end
     )
-    |> stopped(:superseded)
   end
 
+  # A host stop (GenServer.stop/2, Conversations.stop/3) reports the work it
+  # drops. The Server's own idle and superseded exits have already done so, and
+  # a crash keeps the previous behavior. No Store IO: a durable continuation
+  # restores exactly as its last confirmed transition left it.
+  @impl true
+  def terminate(reason, state) do
+    if host_stop?(reason) do
+      state =
+        case state.current do
+          nil ->
+            state
+
+          cur ->
+            _ = Task.Supervisor.terminate_child(ExAgent.TaskSupervisor, cur.pid)
+            payload = Map.put(Event.error_payload(:stopped), :persistence, persistence(state))
+            state = broadcast(state, :server_request_cancelled, cur, payload)
+
+            with {:call, from} <- cur.reply_to,
+                 do: GenServer.reply(from, {:error, :result_unconfirmed})
+
+            state
+        end
+
+      state |> cancel_queue(:stopped) |> stopped(:stopped)
+    end
+
+    :ok
+  end
+
+  defp host_stop?({:shutdown, reason}), do: reason not in [:idle, :superseded]
+  defp host_stop?(reason), do: reason in [:normal, :shutdown]
+
+  # The record may only differ from the fence because this Server's own attempt
+  # advanced it and then ended without reporting (a crashed worker or a failed
+  # abort). That attempt's claim is unique, so adopt the stored state.
   defp fenced_record(state) do
     case Store.load_record(state.store, :agent, state.agent_id) do
-      {:ok, record} = ok ->
-        if ExAgent.Continuation.Writer.snapshot_fence(record) == state.snapshot_fence,
-          do: ok,
-          else: {:error, :superseded}
+      {:ok, record} ->
+        cond do
+          ExAgent.Continuation.Writer.snapshot_fence(record) == state.snapshot_fence ->
+            {:ok, record, state}
+
+          own_attempt?(state.continuation_reference, record) ->
+            {:ok, record, state_from_record(state, record)}
+
+          true ->
+            {:error, :superseded}
+        end
 
       {:error, :not_found} when state.snapshot_fence != :absent ->
         {:error, :superseded}
@@ -1444,6 +1549,20 @@ defmodule ExAgent.Server do
         error
     end
   end
+
+  defp own_attempt?(%{record_id: id, run_id: run, attempt_id: attempt}, record)
+       when is_binary(attempt),
+       do:
+         record["record_id"] == id and record["execution"]["run_id"] == run and
+           record["execution"]["attempt_id"] == attempt
+
+  defp own_attempt?(_, _), do: false
+
+  defp continuation_wait?(state),
+    do:
+      state.continuation_config != nil and state.current == nil and
+        state.continuation_checkpoint == nil and
+        state.status in [:paused, :blocked, :reset_required]
 
   # Writer.open registers synchronously before its first Store transition.
   # Until then the attempt's partial result is provisional. A failed resume

@@ -1,5 +1,6 @@
 defmodule <%= @host %>.Agents.ResumeWorker do
-  use Oban.Worker, queue: :exagent, max_attempts: 1
+  # Redelivery is safe: a resume never replays an unconfirmed effect.
+  use Oban.Worker, queue: :exagent, max_attempts: 20
   alias <%= @host %>.{Agents, Chat.Conversation}
   alias <%= @repo %>, as: Repo
 
@@ -12,6 +13,9 @@ defmodule <%= @host %>.Agents.ResumeWorker do
       nil -> {:cancel, :unknown_conversation}
       {:error, :busy} -> {:snooze, 5}
       {:error, {:continuation_not_ready, status}} when status in [:completed, :cancelled] -> :ok
+      # The registry or the conversation process is not available yet: retry with backoff.
+      {:error, :unavailable} = error -> error
+      {:error, {tag, _}} = error when tag in [:start_failed, :restore_failed] -> error
       {:error, reason} -> {:cancel, reason}
     end
   end

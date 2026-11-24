@@ -848,6 +848,7 @@ defmodule ExAgent.Continuation.Frame do
         Enum.all?(root["children"], fn {_, node} ->
           node["status"] == "completed" or OutputResolution.terminal_exhaustion10?(record, node) or
             ToolEvidence.terminal_retention10?(record, node) or
+            ToolEvidence.terminal_steps10?(record, node) or
             (node["status"] == "cancelled" and
                node["error"] === root["frontier"]["fatal"]["error"])
         end) and
@@ -1007,10 +1008,12 @@ defmodule ExAgent.Continuation.Frame do
         cond do
           child["status"] == "failed" ->
             terminal =
-              is_nil(batch) and
-                ((OutputResolution.terminal_exhaustion10?(record, child) and
-                    length(messages) == p["history_index"] + 2) or
-                   ToolEvidence.terminal_retention10?(record, child))
+              (is_nil(batch) and
+                 ((OutputResolution.terminal_exhaustion10?(record, child) and
+                     length(messages) == p["history_index"] + 2) or
+                    ToolEvidence.terminal_retention10?(record, child))) or
+                (ToolEvidence.terminal_steps10?(record, child) and
+                   length(messages) == p["history_index"] + 2)
 
             branch =
               root["frame_version"] == 11 and branch_failure11?(root, id, child) and

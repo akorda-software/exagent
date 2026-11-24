@@ -580,8 +580,12 @@ defmodule ExAgent.FlowRuntimeTest do
         ]
       )
 
-    assert {:error, %ExAgent.RunError{partial: result}} =
-             Flow.run(d, "root", continuation: c.config)
+    # The live reason is the branch's own, as for a Composition step.
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:capability_failed, FatalWrapper, :after_tool_call, %RuntimeError{}},
+              partial: result
+            }} = Flow.run(d, "root", continuation: c.config)
 
     assert result.request_count == 2 and result.tool_calls == 1
     assert Enum.map(result.steps, & &1.status) == [:succeeded, :failed, :not_started]
@@ -596,6 +600,68 @@ defmodule ExAgent.FlowRuntimeTest do
     {:ok, record} = Store.load_record(c.store, :agent, "flow")
     assert record["execution"]["state"] == "failed"
     assert :ok = Record.validate(record, {c.store.namespace, :agent, "flow"})
+  end
+
+  test "a branch without steps left is a confirmed failure that collect keeps and fail_fast closes",
+       c do
+    owner = self()
+    error = ExAgent.Continuation.ToolEvidence.steps_error10(1)
+
+    for policy <- [:collect, :fail_fast] do
+      id = "steps-#{policy}"
+      script = [{:tool_calls, [call("effect", "a")]}, {:tool_calls, [call("effect", "b")]}]
+      exhausted = %{agent(script, [effect(owner, "effect")]) | max_steps: 1}
+
+      d =
+        Flow.new(
+          id: id,
+          version: "1",
+          kind: :parallel,
+          max_concurrency: 1,
+          failure_policy: policy,
+          steps: [branch("A", exhausted), branch("Q", agent(["done"]))]
+        )
+
+      config = %{c.config | id: id}
+      outcome = Flow.run(d, "root", continuation: config)
+      assert_receive {:effect, "effect", _}
+      refute_receive {:effect, _, _}
+      {:ok, record} = Store.load_record(c.store, :agent, id)
+      assert :ok = Record.validate(record, {c.store.namespace, :agent, id})
+
+      case policy do
+        :collect ->
+          assert {:ok, result} = outcome
+          assert record["execution"]["state"] == "completed"
+
+          assert Enum.map(result.steps, &{&1.status, &1.error}) == [
+                   {:failed, error},
+                   {:succeeded, nil}
+                 ]
+
+          assert [
+                   %{"id" => "A", "status" => "failed", "error" => ^error},
+                   %{"status" => "succeeded"}
+                 ] =
+                   result.output
+
+          assert {:ok, ^result} = Flow.resume(d, result.continuation, continuation: config)
+
+        :fail_fast ->
+          assert {:error, %ExAgent.RunError{reason: {:max_steps_exceeded, 1}, partial: result}} =
+                   outcome
+
+          assert record["execution"]["state"] == "failed"
+
+          assert Enum.map(result.steps, &{&1.status, &1.error}) == [
+                   {:failed, error},
+                   {:not_started, nil}
+                 ]
+
+          assert {:error, %ExAgent.RunError{reason: {:workflow_failed, ^error}}} =
+                   Flow.resume(d, result.continuation, continuation: config)
+      end
+    end
   end
 
   test "collect keeps a confirmed failed branch alongside C7 delegated pause and resumes no old effects",

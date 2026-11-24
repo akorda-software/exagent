@@ -101,22 +101,44 @@ with `mix exagent.eval --record --save evals/baseline.json`. In CI run
 `mix exagent.eval --baseline evals/baseline.json --min-pass-rate 0.9 --format junit`.
 The task discovers `evals/**/*_eval.exs`. Select by suite or case name with
 `--suite` and `--only`. Use `--repeat N` to record multiple attempts, and
-`--fixtures DIR` to override `evals/fixtures`. Exit 1 indicates a failed gate,
-and 2 indicates configuration or fixture failure. The pass-rate gate defaults
-to 1.0. Missing judge recordings also exit 2 at a threshold of zero.
-Baseline comparison also rejects point regressions on shared cases
-unless you pass `--no-fail-on-regression`.
+`--fixtures DIR` to override `evals/fixtures`. The pass-rate gate defaults
+to 1.0. Exit 1 indicates a failed gate. Baseline comparison also rejects point
+regressions on shared cases unless you pass `--no-fail-on-regression`.
+Exit 2 indicates a configuration error, a missing, unreadable or unwritten
+cassette, a replay miss, including one inside an approval, output or grading
+review, or a live model request that the replay guard denied, even when an
+evaluator or tool handled the error. These exit 2 at any threshold.
+
+A case that fails deterministically is still recorded, for example when an
+output validator exhausts its retries or a grader cannot read the answer, as
+long as every model request succeeded. On replay, the pass-rate gate decides
+whether such a case is acceptable. A case is not written when a model request
+failed, an attempt or its scoring timed out, or the run made model requests
+that bypassed the fixture. The report marks that case `fixture: :not_written`.
 
 Replay blocks live Model dispatch across the VM, including separately started
 jobs. The default allowlist includes the scripted Test model and Fallback,
 whose children pass through the same guard. For a programmatic suite call
 `ExAgent.Fixture.deny_live_models()` before starting workers and
-`Eval.run(target, cases, fixtures: [dir: dir])`. A function target must forward
-the supplied `fixture:` option. Each case stores its attempts and grading calls
-together. Tools and evaluators actually run, so use deterministic tools. Replay
-checks the model, messages, tool definitions, output configuration and settings.
-A changed request requires a new recording. Replayed token and cost values
-come from the recorded response.
+`Eval.run(target, cases, fixtures: [dir: dir])`. `ExAgent.Fixture.denials/0`
+counts the requests the guard rejected. A function target must forward
+the supplied `fixture:` option. A workflow target passes it as
+`root_options: [fixture: fixture]` to `Composition.run/3`, `Flow.run/3` or
+`resume/3`. Otherwise the recording fails with `:fixture_bypassed`. Delegated
+children, Judge output validators and Advisor use the run's fixture. So do runs
+that an `:approve` callback such as `Judge.approver/1` or a compaction
+summarizer starts with `ExAgent.run/3`. Pass `fixture: nil` there to opt out.
+A custom evaluator that calls a model passes `fixture: outcome.fixture`.
+A replay miss in an approval or output review fails the run instead of being
+escalated or accepted. The first miss of an attempt becomes its error even
+when a tool absorbs it. Each case stores its attempts and grading calls
+together. Tools and evaluators actually run, so use deterministic tools.
+
+Replay checks the model and its static configuration, such as endpoint,
+profile, reasoning effort and provider routing. It also checks the messages,
+instructions, tool definitions, output configuration and every model setting
+except `:timeout`. A changed request requires a new recording. Replayed token
+and cost values come from the recorded response.
 
 Recording with a real model can incur costs. Use `--record-missing` to record
 unmatched requests and prune unused entries. Each attempt allows 1,024 entries
@@ -129,8 +151,10 @@ under `fixtures:` in the suite's `options/0`. Redact before enabling
 Response redaction also applies to the response returned during recording.
 
 Use `--format json` or `Report.to_json(report, output_preview: 0)` to export
-the versioned report. The latter omits output previews. The reader recomputes
-the summary and the report identifies cases by name and digest.
+the versioned report. The latter omits output previews. Grading reasons are
+limited to 2 KiB and can quote the answer. `reasons: false` omits them.
+The reader recomputes the summary and the report identifies cases by name and
+digest. `Report.from_json/1` also reads a baseline before the application starts.
 
 ## Measure quality with evals
 

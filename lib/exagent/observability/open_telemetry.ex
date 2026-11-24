@@ -32,19 +32,25 @@ defmodule ExAgent.Observability.OpenTelemetry do
   `exagent.compaction`, `exagent.checkpoint` and the coordination spans stay
   internal ExAgent spans. `exagent.*` keeps the IDs, `exagent.operation`,
   `exagent.status` (including `paused`), the inclusive run accounting and
-  `exagent.continuation.*`. `gen_ai.response.id` is not set: responses carry
-  no provider response identity.
+  `exagent.continuation.*`. ExAgent responses carry no provider response
+  identity, so this module never sets `gen_ai.response.id`; the attached
+  `ExAgent.Observability.ReqLLM` bridge copies ReqLLM's bounded
+  `gen_ai.response.id` onto the same model span.
 
   `gen_ai.usage.*` appears on model requests only, and only for dimensions the
   request reported (unknown is absent, never zero). Run totals use
   `exagent.usage.*` and are inclusive of descendants; do not sum them with
   generation usage. Costs are estimates in cents from the existing execution
-  ledger, not a second pricing callback or an authoritative bill. Native
-  Anthropic input is cache-exclusive and is normalized only for generation
-  `gen_ai.usage.input_tokens`; OpenAI-compatible built-ins already report an
-  inclusive total. Custom model semantics are unknown: their input remains in
-  `exagent.usage.reported_input_tokens` instead of claiming a GenAI total. Run
-  aggregates retain the existing ledger's provider-native token semantics.
+  ledger, not a second pricing callback or an authoritative bill. A cost with
+  `exagent.cost.availability=partial` has only `exagent.cost.known_subtotal_cents`.
+  `gen_ai.usage.input_tokens` is the inclusive input total, set only when the
+  input semantics are known. `ExAgent.Models.ReqLLM` states them per profile:
+  Chat, OpenRouter and Responses input is inclusive, and Anthropic input is
+  cache-exclusive, normalized here by adding the reported cache read and write
+  counts (absent when either is unreported). `:text_v1` and custom models have
+  unknown semantics: their input remains in `exagent.usage.reported_input_tokens`
+  instead of claiming a GenAI total. Run aggregates retain the existing ledger's
+  provider-native token semantics.
   A durable pause ends its run span with `exagent.status=paused`, without an OTel
   error. Resume creates a new attempt/span under the same run identity. Run usage
   and host request/tool counts are cumulative lifetime snapshots, not attempt

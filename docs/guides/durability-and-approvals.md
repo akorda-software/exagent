@@ -149,6 +149,40 @@ server state. On a click, pass the **same** request to
 The items of one read can be decided in any order; the run becomes ready when
 every item is resolved.
 
+```elixir
+alias ExAgent.{Continuation, Store}
+
+config = %{
+  store: Store.scoped({Store.ETS, :approvals}, "workspace-a"),
+  id: "order-42",
+  durability: :ephemeral,
+  expires_at: nil,
+  lease_ms: 30_000,
+  definition: %{"id" => "support", "version" => "1"},
+  policy: %{"id" => "support", "version" => "1"},
+  model_ref: %{"id" => "support-model", "version" => "1"},
+  model_codec: codec
+}
+
+# A `requires_approval: true` tool pauses the run before it executes.
+{:ok, %{status: :paused}} = ExAgent.run(agent, "Refund order 42", continuation: config)
+{:ok, [request]} = Continuation.pending(config.store, "order-42")
+
+# Return {:ok, actor_id} to record the decision; anything else is unauthorized.
+authorize = fn actor, _operation, _target -> {:ok, actor} end
+
+{:ok, %{status: :approved, continuation: ref}} =
+  Continuation.decide(config.store, request, :approve, actor: "alice", authorize: authorize)
+
+{:ok, %ExAgent.Result{status: :succeeded}} = ExAgent.resume(agent, ref, continuation: config)
+```
+
+The authorizer receives the host's `:actor`, the operation (`:approve`,
+`:edit`, `:deny`, `:cancel`, `:supply_result`, ...) and a target that
+describes the stored run and item (`:run_id`, `:call_id`, `:tool_name`,
+`:original_args`, `:args`, ...). The target is read from the record, never
+from fields of the request, so a policy can trust it.
+
 Every administrative call returns the same reply,
 `%{status, revision, replayed, continuation, pending}`. When the write made the
 current revision ready, `:continuation` is the reference to resume with the
@@ -181,8 +215,12 @@ A request's `:decisions` lists what it accepts:
 | `:deny`, `{:deny, message: text}` | The call returns `:denied` with the message (1 to 4096 bytes; by default "The reviewer denied this tool call.") and the model continues. |
 | `:cancel` | Stops the run, like `decide(store, id, :cancel, opts)`. |
 
-Agent runs accept `[:approve, :edit, :deny]`; Composition and Flow calls accept
-`[:approve, :deny]`. Another decision returns `{:error, :unsupported_decision}`.
+`:cancel` applies to the run, so `:decisions` does not list it and every
+request accepts it while its approval is still in the current run. The
+per-call decisions are `[:approve, :edit, :deny]` for agent runs and
+`[:approve, :deny]` for Composition and Flow calls; the stored record decides,
+whatever a request struct claims. Another decision returns
+`{:error, :unsupported_decision}`.
 An edit must use a tool with the request's name and schema fingerprint
 (`{:error, :tool_mismatch}`) and arguments that pass its validation and the
 run's `max_payload_bytes` (`{:error, {:invalid_args, errors}}`); nothing is
@@ -192,8 +230,12 @@ receives `:edit` instead of `:approve`, with `:original_args` and `:args` in
 its target, so a policy can approve without allowing edits.
 
 A denial is per call. To stop the whole run, use `:cancel`. A request that no
-longer matches the record returns `{:error, :stale_request}`, and one already
-decided `{:error, :decision_conflict}`.
+longer matches the record returns `{:error, :stale_request}`, including a
+`:cancel` through a request read in an earlier run. One from another record
+lifetime returns `{:error, :record_mismatch}` and an item already decided
+`{:error, :decision_conflict}`. A decision past the run's deadline returns
+`{:error, :expired}`, and one on a run that is no longer pending
+`{:error, :invalid_transition}`.
 
 ### Defer a tool call
 
@@ -214,12 +256,22 @@ ExAgent.Continuation.supply_result(store, call, {:succeeded, %{"url" => url}},
 The status is `:succeeded`, `:failed`, `:denied` or `:not_executed`; a
 `:succeeded` value is validated like a tool result. Then resume with the
 reply's `:continuation`. A different result for the same call returns
-`{:error, :decision_conflict}`; repeating the same item replays.
+`{:error, :decision_conflict}`; repeating the same item and result replays
+the original receipt, even after other items of the inbox were decided.
+A result past the run's deadline returns `{:error, :expired}`.
 `Server.supply_result/4` does the same for a Server's continuation.
 
+A deferred call in a batch whose other call ended uncertain is listed by
+`pending/2` once that call is reconciled: the reconcile reply reports
+`:pending` and the supplied result makes the run ready.
+
 The default `kind: :external` means the outside work may have effects:
-cancelling the run leaves it `:uncertain`, and a supplied result still
-confirms it. `kind: :input` only waits for data, so cancelling ends cleanly.
+cancelling or expiring the run leaves it `:uncertain`, and a supplied result
+still confirms it. The run then ends `:cancelled` or `:expired`, with no
+continuation and no effect retry; it never becomes ready again. Past the run's
+deadline, resolving the last uncertainty with nothing left open also ends the
+run `:expired`. `kind: :input`
+only waits for data, so cancelling ends cleanly.
 Without a durable `:continuation`, or in a delegated child, the call is
 `:unknown` and the run fails with `{:deferral_unsupported, name}`. Composition
 and Flow nodes do not support deferrals.
@@ -284,13 +336,16 @@ per-record result and scan again for the current revision.
 ### Find work across runs
 
 Since 3.0.0, an operator authorized for a namespace can call
-`ExAgent.Continuation.list_runs(store, %{status: :pending, limit: 20})` to
+`ExAgent.Continuation.list_runs(store, status: :pending, limit: 20)` to
 discover agent executions waiting for human decisions. Use `:uncertain` to
 find executions awaiting reconciliation. The result is
 `{:ok, %{runs: summaries, cursor: next}}`. Each summary carries the logical
 ID, current status, revision, update time in UTC milliseconds, and the
 number of open approvals and deferred calls (`:pending`). Follow a non-nil cursor by passing
 `after: next` with the same filter, including when the returned list is empty.
+`list_runs/2` and `prune_page/4` take keyword options (`:limit` 1–100, `:after`,
+and `:status` for `list_runs/2`) and raise `ArgumentError` for an unknown key or
+an invalid value.
 Keep cursors in trusted host state because the underlying Store can use a
 physical storage key as its cursor. Pass the complete value back, including
 when it exceeds 4,096 bytes. Applications that accept client-supplied cursors
@@ -319,6 +374,8 @@ The retry decision still checks authorization, expiry and capacity.
 ### Reconcile an effect
 
 After owner loss, recover an expired claim with `ExAgent.Continuation.recover/3`.
+It reports `:uncertain` while an effect is unconfirmed, otherwise `:expired`
+past the run's deadline, `:pending` while a deferred call is open, or `:ready`.
 When `ExAgent.Continuation.get/2` reports `:uncertain`, inspect the unresolved
 effect in `:effects` (`state: :uncertain`). For a tool intent, match its
 effect ID to an authoritative external receipt. Have an authorized
@@ -326,7 +383,9 @@ caller submit that effect ID and the verified outcome, such as
 `%{"status" => "succeeded", "data" => receipt_value}`, to
 `ExAgent.Continuation.reconcile/5`. Leave the effect uncertain while evidence
 is missing. When the reply's status is `:ready`, the host chooses whether to
-resume with its `:continuation`. The model receives
+resume with its `:continuation`. A reply of `:pending` means a deferred call of
+the batch is still open (supply it from `pending/2`), and `:cancelled` or
+`:expired` that cancel, expire or the run's deadline already closed it. The model receives
 the reconciled tool result and can still finish successfully after a tool
 failure. To stop after a confirmed failure, call
 `ExAgent.Continuation.decide(store, id, :cancel, opts)` with the ready revision,

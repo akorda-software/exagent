@@ -330,12 +330,27 @@ defmodule ExAgent.ReqLLMStreamTest do
         %{"prompt_tokens" => 0, "completion_tokens" => 0, "total_tokens" => 0}
       ]
 
-      if usage in unknown do
-        assert result.usage_status == :partial, inspect({surface, usage, result.usage})
-        assert {result.usage.input_tokens, result.usage.output_tokens} == {nil, nil}
-        assert result.usage.accounting["availability"]["input"] == "unavailable"
-      else
-        assert result.usage_status == :complete, inspect({surface, usage, result.usage})
+      # A dimension stock did not see reported is unavailable, never zero.
+      availability = result.usage.accounting["availability"]
+
+      cond do
+        usage in unknown ->
+          assert result.usage_status == :partial, inspect({surface, usage, result.usage})
+          assert {result.usage.input_tokens, result.usage.output_tokens} == {nil, nil}
+          assert availability["input"] == "unavailable"
+
+        usage == %{"prompt_tokens" => 7} ->
+          assert result.usage_status == :partial, inspect({surface, usage, result.usage})
+          assert {result.usage.input_tokens, result.usage.output_tokens} == {14, nil}
+          assert {availability["input"], availability["output"]} == {"available", "unavailable"}
+
+        usage == %{"completion_tokens" => 2} ->
+          assert result.usage_status == :partial, inspect({surface, usage, result.usage})
+          assert {result.usage.input_tokens, result.usage.output_tokens} == {nil, 4}
+          assert {availability["input"], availability["output"]} == {"unavailable", "available"}
+
+        true ->
+          assert result.usage_status == :complete, inspect({surface, usage, result.usage})
       end
 
       if usage == %{"prompt_tokens" => 7, "completion_tokens" => 2, "total_tokens" => 9} do

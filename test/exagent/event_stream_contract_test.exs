@@ -439,6 +439,53 @@ defmodule ExAgent.EventStreamContractTest do
       assert Event.strip_content(Event.new(type: :future_type, seq: 1, payload: %{a: 1})).payload ==
                %{}
 
+      # The UI projection keeps application strings in `reason`; outside the
+      # boundary every error reason, nested or in persistence, is its diagnostic.
+      persistence =
+        ExAgent.ServerPersistence.atomic(1, %ExAgent.CheckpointError{
+          operation: :agent,
+          reason: {:store_failed, @canary},
+          revision: 1,
+          result: :applied
+        })
+
+      failed =
+        %ExAgent.RunError{reason: {:output_validation_failed, @canary}, partial: result}
+        |> Event.error_payload()
+        |> Map.put(:persistence, persistence)
+
+      cancelled =
+        Event.error_payload(%ExAgent.CheckpointError{
+          operation: :abort,
+          reason: @canary,
+          revision: 1,
+          result: {:error, %ExAgent.RunError{reason: {:boom, @canary}, partial: result}}
+        })
+
+      for {type, payload} <- [
+            run_failed: failed,
+            server_request_cancelled: cancelled,
+            run_finished: Map.put(Event.result_payload(result), :persistence, persistence),
+            session_paused: %{persistence: persistence}
+          ] do
+        assert inspect(payload) =~ @canary
+        stripped = Event.strip_content(Event.new(type: type, seq: 1, payload: payload)).payload
+        refute inspect(stripped) =~ @canary, "#{type} leaks a reason"
+        assert Map.keys(stripped) == Map.keys(payload)
+      end
+
+      stripped = Event.strip_content(Event.new(type: :run_failed, seq: 1, payload: failed))
+      assert stripped.payload.reason == %{type: "output_validation_failed"}
+      assert stripped.payload.persistence.error.reason == %{type: "store_failed"}
+
+      stripped =
+        Event.strip_content(
+          Event.new(type: :server_request_cancelled, seq: 1, payload: cancelled)
+        )
+
+      assert stripped.payload.reason == %{type: "operation_failed"}
+      assert stripped.payload.result.error.reason == %{type: "boom"}
+
       assert %{step: 1, tool_name: "t", tool_call_id: "c", status: :succeeded, content: nil} =
                Event.strip_content(
                  Event.new(
@@ -545,6 +592,33 @@ defmodule ExAgent.EventStreamContractTest do
 
       assert [%{agent: ^name, run_id: ^run_id} | _] =
                for({[:exagent, :compaction, :stop], _, md} <- observed, do: md)
+    end
+
+    test "a run exception carries the bounded diagnostic, never the model output" do
+      name = "k5-validator-agent"
+      observe(name)
+      canary = "MODEL-OUTPUT-CANARY-5d1e"
+
+      # A validator that raises on the output, and one returning the output
+      # instead of :ok: both causes embed the model's text.
+      for validator <- [
+            fn output, _ -> {:ok, _} = Jason.decode(output) end,
+            fn output, _ -> output end
+          ] do
+        agent =
+          ExAgent.new(
+            name: name,
+            model: %TestModel{script: ["not json " <> canary]},
+            output_validators: [validator]
+          )
+
+        assert {:error, %ExAgent.RunError{reason: reason}} = ExAgent.run(agent, "go")
+        assert inspect(reason) =~ canary
+
+        [{_, _, metadata}] = for {[:exagent, :run, :exception], _, _} = e <- received(), do: e
+        refute inspect(metadata) =~ canary
+        assert metadata.reason == ExAgent.ErrorProjection.diagnostic(reason)
+      end
     end
 
     test "a failed request reports an exception and unreported usage is absent" do

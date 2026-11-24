@@ -19,6 +19,7 @@ defmodule ExAgent.Coordination.Flow do
 
   For a confirmed failure of selection or merge, `RunError.partial.error_phase`
   is `:select` or `:merge`. Restore preparation failures use `:prepare`.
+  A failed branch returns its own live reason, as a sequence step does.
   A terminal resume reads the phase and portable error from the record.
 
   Selection and merge are pure trusted host callbacks. Put external effects in
@@ -344,14 +345,14 @@ defmodule ExAgent.Coordination.Flow do
       fn operation ->
         result =
           with :ok <- select(d, writer),
-               :ok <- branches(d, root, writer, opts, restored, operation),
+               {:ok, failed} <- branches(d, root, writer, opts, restored, operation),
                :ok <- Writer.flow_checkpoint(writer, "flow_drain", %{}) do
             record = Writer.confirmed_record(writer)
 
             if record["execution"]["state"] == "pending" do
               {:ok, project(d, record, config)}
             else
-              merge(d, writer, config)
+              merge(d, writer, config, failed)
             end
           else
             {:branch_error, id, reason} ->
@@ -422,10 +423,11 @@ defmodule ExAgent.Coordination.Flow do
           end)
       end)
 
-    schedule(queue, %{}, nil, d, root, writer, opts, restored, operation)
+    schedule(queue, %{}, {nil, %{}}, d, root, writer, opts, restored, operation)
   end
 
-  defp schedule(queue, workers, error, d, root, writer, opts, restored, operation) do
+  # `error` stops scheduling; `failed` keeps each settled branch's live reason.
+  defp schedule(queue, workers, {error, failed}, d, root, writer, opts, restored, operation) do
     frame = Writer.confirmed_record(writer)["execution"]["progress"]["runtime"]
 
     stop =
@@ -478,10 +480,10 @@ defmodule ExAgent.Coordination.Flow do
 
     cond do
       queue != [] and not stop and map_size(workers) < d.max_concurrency ->
-        schedule(queue, workers, error, d, root, writer, opts, restored, operation)
+        schedule(queue, workers, {error, failed}, d, root, writer, opts, restored, operation)
 
       map_size(workers) == 0 ->
-        if error, do: {:branch_error, elem(error, 0), elem(error, 1)}, else: :ok
+        if error, do: {:branch_error, elem(error, 0), elem(error, 1)}, else: {:ok, failed}
 
       true ->
         receive do
@@ -491,7 +493,7 @@ defmodule ExAgent.Coordination.Flow do
                 {ref, if(w.pid == pid, do: %{w | result: result}, else: w)}
               end)
 
-            schedule(queue, workers, error, d, root, writer, opts, restored, operation)
+            schedule(queue, workers, {error, failed}, d, root, writer, opts, restored, operation)
 
           {:DOWN, ref, :process, pid, reason} when is_map_key(workers, ref) ->
             %{pid: ^pid, step: id, result: result} = workers[ref]
@@ -515,10 +517,16 @@ defmodule ExAgent.Coordination.Flow do
                   error || {id, :flow_branch_lost}
               end
 
+            failed =
+              case {settled, result, reason} do
+                {:ok, {:error, live}, :normal} -> Map.put(failed, id, live)
+                _ -> failed
+              end
+
             schedule(
               queue,
               Map.delete(workers, ref),
-              error,
+              {error, failed},
               d,
               root,
               writer,
@@ -534,11 +542,11 @@ defmodule ExAgent.Coordination.Flow do
   defp branch_reply({:ok, _result}), do: {:ok, nil}
   defp branch_reply(other), do: other
 
-  defp merge(d, writer, config) do
+  defp merge(d, writer, config, failed) do
     record = Writer.confirmed_record(writer)
 
     if record["execution"]["state"] == "failed" do
-      terminal(d, record, config)
+      terminal(d, record, config, failed)
     else
       outcomes = portable_outcomes(record)
 
@@ -630,19 +638,28 @@ defmodule ExAgent.Coordination.Flow do
   @doc false
   defdelegate project(d, record, config, pending \\ nil), to: ExAgent.Coordination.Result
 
-  defp terminal(d, record, config) do
+  # The branch that selected the fatal (the first in declared order) returns its
+  # live reason, as a Composition step does. Without one in this attempt, the
+  # confirmed error is returned as on reread.
+  defp terminal(d, record, config, failed \\ %{}) do
     result = project(d, record, config)
+    frame = record["execution"]["progress"]["runtime"]
+    fatal = frame["frontier"]["fatal"]
 
-    portable = record["execution"]["progress"]["runtime"]["frontier"]["fatal"]["error"]
+    live =
+      if fatal["run_id"],
+        do: Map.get(failed, ExAgent.Continuation.Frame.branch_id11(frame, fatal["run_id"]))
+
+    reason =
+      case live do
+        nil -> {:workflow_failed, fatal["error"]}
+        %RunError{reason: reason} -> Retention.reason(reason)
+        reason -> Retention.reason(reason)
+      end
 
     if record["execution"]["state"] == "completed",
       do: {:ok, result},
-      else:
-        {:error,
-         %RunError{
-           reason: portable,
-           partial: result
-         }}
+      else: {:error, %RunError{reason: reason, partial: result}}
   end
 
   defp failure(

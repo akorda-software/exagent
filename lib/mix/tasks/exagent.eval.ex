@@ -4,6 +4,12 @@ defmodule Mix.Tasks.Exagent.Eval do
   @moduledoc """
   Discovers evals/**/*_eval.exs. Replay is the default. Use --record or
   --record-missing explicitly to write cassettes. See the testing guide.
+
+  Exit codes: 0 when every gate passes; 1 when the pass rate is below
+  `--min-pass-rate` (default 1.0) or a shared case regressed against
+  `--baseline`; 2 for a configuration error, a missing, unreadable or unwritten
+  cassette, a replay miss (also inside an approval, output or grading review)
+  or a live model request the replay guard denied.
   """
   alias ExAgent.{Eval, Fixture}
   alias ExAgent.Eval.{Fixtures, Report}
@@ -70,6 +76,8 @@ defmodule Mix.Tasks.Exagent.Eval do
     if mode == :replay,
       do: Fixture.deny_live_models(allow: guard || [ExAgent.Models.Test, ExAgent.Models.Fallback])
 
+    denials = Fixture.denials()
+
     try do
       Mix.Task.run("app.start")
       plans = plans(opts, mode)
@@ -90,8 +98,14 @@ defmodule Mix.Tasks.Exagent.Eval do
         baseline && Keyword.get(opts, :fail_on_regression, true) &&
           Report.compare(baseline, report).regressed != []
 
+      denied = Fixture.denials() - denials
+
+      if denied > 0,
+        do:
+          Mix.shell().error("Replay denied #{denied} live model request(s) outside the fixtures")
+
       cond do
-        Enum.any?(report.results, &fixture_error?/1) -> 2
+        denied > 0 or Enum.any?(report.results, &fixture_error?/1) -> 2
         regression || report.summary.pass_rate < min_rate -> 1
         true -> 0
       end
@@ -108,12 +122,29 @@ defmodule Mix.Tasks.Exagent.Eval do
 
   defp fixture_error?(%{fixture: :not_written}), do: true
 
-  defp fixture_error?(%{
-         error: {:model_request_failed, %ExAgent.RequestError{provider: :fixture}}
-       }),
-       do: true
+  defp fixture_error?(%{error: error} = result) do
+    cassette_error?(error) or fixture_failure?(error, 8) or
+      Enum.any?(result.scores, &(&1[:fixture_error] == true))
+  end
 
-  defp fixture_error?(result), do: Enum.any?(result.scores, &(&1[:fixture_error] == true))
+  defp cassette_error?(error) when error in [:fixture_missing, :invalid_fixture], do: true
+
+  defp cassette_error?({reason, _}) when reason in [:unsupported_fixture_version, :fixture_limit],
+    do: true
+
+  defp cassette_error?(_), do: false
+
+  # A fixture failure can be nested: an approval or output review wraps it.
+  defp fixture_failure?(%ExAgent.RequestError{provider: :fixture}, _), do: true
+  defp fixture_failure?(_, 0), do: false
+
+  defp fixture_failure?(term, depth) when is_tuple(term),
+    do: term |> Tuple.to_list() |> Enum.any?(&fixture_failure?(&1, depth - 1))
+
+  defp fixture_failure?(term, depth) when is_list(term),
+    do: Enum.any?(term, &fixture_failure?(&1, depth - 1))
+
+  defp fixture_failure?(_, _), do: false
 
   defp plans(opts, mode) do
     modules =

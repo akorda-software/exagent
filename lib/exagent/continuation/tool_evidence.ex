@@ -288,6 +288,38 @@ defmodule ExAgent.Continuation.ToolEvidence do
     _ -> false
   end
 
+  # Existing portable error grammar for a step that exhausted max_steps.
+  @doc false
+  def steps_error10(max_steps) do
+    %{
+      "code" => "runtime_error",
+      "message" => "Maximum steps exceeded.",
+      "details" => %{"reason" => "max_steps_exceeded", "max_steps" => max_steps},
+      "omitted" => nil
+    }
+  end
+
+  # A step whose last tool batch is consumed and that has no step left fails
+  # identically on every resume, before any Model IO. The persisted frame proves
+  # it, never the run's error. Delegates, output retries and other limits are
+  # outside this certificate.
+  @doc false
+  def terminal_steps10?(record, child) do
+    root = record["execution"]["progress"]["runtime"]
+    frame = child["frame"]
+    batch = root["tool_batches"][key(frame["run_id"], frame["model_request_id"])]
+
+    root["frame_version"] in [10, 11] and root["children"][frame["run_id"]] === child and
+      child["link"]["kind"] == "step" and child["status"] == "failed" and
+      frame["cursor"] == "request" and Record.counter?(frame["run_step"]) and
+      frame["run_step"] >= frame["limits"]["max_steps"] and
+      is_map(batch["consumption"]) and is_nil(batch["resolution"]["error"]) and
+      is_nil(root["output_resolutions"][frame["model_request_id"]]) and
+      child["error"] === steps_error10(frame["limits"]["max_steps"])
+  rescue
+    _ -> false
+  end
+
   defp raw10(call, status, content, error) do
     %{
       "result" =>
@@ -940,7 +972,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
     nodes =
       Enum.flat_map(root["children"], fn {run, child} ->
         if ExAgent.Continuation.OutputResolution.terminal_exhaustion10?(record, child) or
-             terminal_retention10?(record, child) do
+             terminal_retention10?(record, child) or terminal_steps10?(record, child) do
           [
             {{fatal_path10(record, run), -1, -1},
              %{"kind" => "node", "run_id" => run, "error" => child["error"]}}

@@ -125,8 +125,24 @@ defmodule ExAgent.Models.ReqLLM do
 
   Usage is `Usage.accounting` quality `"normalized"`; metrics stock does not
   report stay nil, and a report of zero input and zero output alongside output is
-  unknown, not zero. USD totals are estimates converted once to cents. Strict
-  metric limits reject this contract before IO.
+  unknown, not zero. Stock fills omitted counters with zero, so a dimension is
+  `"available"` only with evidence: stock's `usage_reported` flag where it
+  exists (input and output on every built-in wire, cache read and write on
+  Anthropic), else a positive cache count. Reasoning needs the provider's own
+  detail (Responses `output_tokens_details.reasoning_tokens`, a Chat
+  `completion_tokens_details` count other than the whole completion); Anthropic
+  reports no thinking count, so it is never available there. A zero without
+  evidence is `"unavailable"` and nil.
+
+  The tool profiles state their semantics: Chat, OpenRouter and Responses
+  input includes cached tokens (`"inclusive"`), Anthropic input excludes them
+  (`"exclusive_cache"`), and output includes reasoning. `:text_v1` keeps
+  stock's, unknown when absent. USD totals are estimates converted once to
+  cents. A total computed while a billed dimension is unavailable is a
+  `"partial"` cost (`cents` nil, `subtotal_cents` kept); cache counts are
+  billed unless input is inclusive and the catalogue has no cache rate. A
+  provider-reported charge (OpenRouter `cost`) stays available. Strict metric
+  limits reject this contract before IO.
 
   ## Other options
 
@@ -1755,10 +1771,7 @@ defmodule ExAgent.Models.ReqLLM do
       "reasoning" => items
     }
 
-    usage =
-      Backend.Response.usage(response)
-      |> honest_usage(parts ++ calls)
-      |> ExAgent.Message.Usage.normalized(usage_currency(resolved))
+    usage = usage(response, model, resolved, parts ++ calls)
 
     Message.new_response(parts ++ calls,
       model_name: resolved.id,
@@ -1767,6 +1780,145 @@ defmodule ExAgent.Models.ReqLLM do
       continuation: Continuation.validate!(continuation)
     )
   end
+
+  # Stock fills counters a provider omitted with zero, so a dimension is
+  # available only with evidence: the `usage_reported` flag stock sets
+  # (input and output on every built-in wire, cache read and write on
+  # Anthropic), else a positive cache count, which stock never invents.
+  # Reasoning needs the provider's own detail: stock may infer a Chat count
+  # from reasoning text as the whole completion count, and Anthropic reports
+  # no thinking count. Each 3.0 profile also states its input semantics (cached
+  # tokens included in input except on Anthropic) and that output includes
+  # reasoning. A price computed with an unavailable billed dimension is a
+  # partial subtotal; a provider-reported charge is not computed from them.
+  # Cache counts are billed unless input is inclusive and the catalogue has no
+  # cache rate: then every cached token is already priced as input.
+  @usage_dimensions [
+    input: [:input_tokens, :input],
+    output: [:output_tokens, :output],
+    cache_read: [:cached_tokens, :cached_input],
+    cache_write: [:cache_creation_tokens, :cache_creation],
+    reasoning: [:reasoning_tokens, :reasoning]
+  ]
+
+  defp usage(response, model, resolved, parts) do
+    public =
+      response
+      |> Backend.Response.usage()
+      |> honest_usage(parts)
+      |> reported_usage(model, resolved)
+
+    usage = ExAgent.Message.Usage.normalized(public, usage_currency(resolved))
+    accounting = usage.accounting
+
+    cache =
+      if accounting["input_semantics"] == "inclusive" and not cache_priced?(resolved),
+        do: [],
+        else: ~w(cache_read cache_write)
+
+    reasoning =
+      if accounting["reasoning_semantics"] == "included_in_output", do: [], else: ["reasoning"]
+
+    billed = ~w(input output) ++ cache ++ reasoning
+
+    if provider_cost?(public) or
+         Enum.all?(billed, &(accounting["availability"][&1] == "available")),
+       do: usage,
+       else:
+         ExAgent.Message.Usage.with_cost(
+           usage,
+           ExAgent.Message.Usage.estimated_cost(usage),
+           "req_llm",
+           false
+         )
+  end
+
+  defp reported_usage(public, model, resolved) when is_map(public) do
+    flags = usage_field(public, :usage_reported)
+    flags = if is_map(flags), do: flags, else: %{}
+    output = usage_counter(public, [:output_tokens, :output])
+    anthropic? = model.profile == :anthropic_messages_v1 or resolved.provider == :anthropic
+
+    public =
+      Enum.reduce(@usage_dimensions, public, fn {dimension, keys}, acc ->
+        value = usage_counter(acc, keys)
+
+        reported? =
+          cond do
+            value == nil ->
+              true
+
+            dimension == :reasoning and anthropic? ->
+              false
+
+            is_boolean(usage_field(flags, dimension)) ->
+              usage_field(flags, dimension)
+
+            dimension in [:input, :output] ->
+              true
+
+            dimension == :reasoning and model.profile != :openai_responses_v1 ->
+              value > 0 and value != output
+
+            true ->
+              value > 0
+          end
+
+        if reported?, do: acc, else: Map.drop(acc, keys ++ Enum.map(keys, &Atom.to_string/1))
+      end)
+
+    {includes_cached, reasoning_in_output} =
+      cond do
+        model.profile == :anthropic_messages_v1 -> {false, true}
+        model.profile in @tool_profiles -> {true, true}
+        true -> {nil, nil}
+      end
+
+    public
+    |> put_usage_semantics(:input_includes_cached, includes_cached)
+    |> put_usage_semantics(:add_reasoning_to_cost, if(reasoning_in_output, do: false))
+  end
+
+  defp reported_usage(public, _model, _resolved), do: public
+
+  defp put_usage_semantics(public, _key, nil), do: public
+
+  defp put_usage_semantics(public, key, value) do
+    if usage_field(public, key) == nil, do: Map.put(public, key, value), else: public
+  end
+
+  defp usage_field(map, key), do: Map.get(map, key, Map.get(map, Atom.to_string(key)))
+
+  defp usage_counter(map, keys) do
+    case Enum.find_value(keys, &usage_field(map, &1)) do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> nil
+    end
+  end
+
+  defp cache_priced?(%{pricing: pricing}) when is_map(pricing) do
+    pricing
+    |> usage_field(:components)
+    |> List.wrap()
+    |> Enum.any?(fn
+      %{} = component ->
+        String.starts_with?(to_string(usage_field(component, :id)), "token.cache")
+
+      _ ->
+        false
+    end)
+  end
+
+  defp cache_priced?(_resolved), do: false
+
+  defp provider_cost?(%{} = public) do
+    case usage_field(public, :provider_cost) do
+      %{} = charge -> is_number(usage_field(charge, :cost))
+      _ -> false
+    end
+  end
+
+  defp provider_cost?(_public), do: false
 
   # A report of zero input and zero output alongside output cannot be a real
   # count: stock fills absent metrics with zero for some providers.

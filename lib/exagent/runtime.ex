@@ -72,7 +72,12 @@ defmodule ExAgent.Runtime do
     query(pid, {:info, opts[:events], cursor}, opts)
   end
 
-  @doc "Read a Server's persisted pending items on demand."
+  @doc """
+  Read a Server's persisted pending items on demand. Each item has the
+  conversation `:id`, the held tool call's stable `:call_id`, the fresh
+  per-read `:operation_id` of `ExAgent.Continuation.pending/2`, `:tool`,
+  `:decisions`, `:expires_at` and `:args` under the content policy.
+  """
   @spec pending(pid(), [{:timeout, timeout()} | {:content, content()}]) ::
           {:ok, [map()]} | {:error, term()}
   def pending(pid, opts \\ []) when is_pid(pid) do
@@ -114,6 +119,8 @@ defmodule ExAgent.Runtime do
            Enum.map(items, fn item ->
              %{
                id: item.id,
+               operation_id: item.operation_id,
+               call_id: item.call_id,
                tool: item.tool_name,
                decisions: Map.get(item, :decisions, []),
                expires_at: item.expires_at,

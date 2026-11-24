@@ -2,8 +2,8 @@ defmodule ExAgent.ContinuationDeferralTest do
   # K6 C4: a tool that returns `{:defer, meta}` pauses a durable Frame 3 run
   # until the host supplies its result; the callable never runs again.
   use ExUnit.Case, async: false
-  alias ExAgent.{Continuation, Store, Tool}
-  alias ExAgent.Continuation.{DeferredCall, Record}
+  alias ExAgent.{Continuation, Permissions, Store, Tool}
+  alias ExAgent.Continuation.{ApprovalRequest, DeferredCall, Record}
   alias ExAgent.Message.Part
 
   @namespace "deferrals"
@@ -146,13 +146,131 @@ defmodule ExAgent.ContinuationDeferralTest do
                )
     end
 
-    # The external work may have happened: the supplied result records it.
+    # The external work may have happened: the supplied result records it and
+    # the cancelled run stays cancelled.
     {:ok, [call]} = Continuation.pending(store, "external")
 
-    assert {:ok, %{status: :approved, continuation: %{id: "external"}}} =
+    assert {:ok, %{status: :cancelled, continuation: nil}} =
              supply(store, call, {:succeeded, "rendered"}, agent(owner, :external))
 
+    assert {:ok, %{status: :cancelled, retryable_effects: []}} =
+             Continuation.get(store, "external")
+
+    assert {:ok, []} = Continuation.pending(store, "external")
     assert {:ok, []} = Continuation.pending(store, "input")
+  end
+
+  test "C4e: past the deadline a supply is refused and an expired run stays expired",
+       %{store: store} do
+    owner = self()
+    agent = agent(owner, :external)
+
+    pay =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{
+          script: [
+            {:tool_calls, [%Part.ToolCall{tool_name: "pay", tool_call_id: "pay", args: %{}}]}
+          ]
+        },
+        tools: [side_tool(owner, "pay", {:unknown, :lost})]
+      )
+
+    expires = System.system_time(:millisecond) + 300
+    opts = put_in(options(store), [:continuation, :expires_at], expires)
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "render", opts)
+    assert {:error, _} = ExAgent.run(pay, "pay", put_in(opts, [:continuation, :id], "lost"))
+    Process.sleep(max(expires - System.system_time(:millisecond) + 1, 0))
+    {:ok, [call]} = Continuation.pending(store, "run")
+    {:ok, %{record: record}} = Continuation.get(store, "run")
+
+    assert {:error, :expired} = supply(store, call, {:succeeded, "rendered"}, agent)
+    assert {:ok, %{revision: revision}} = Continuation.get(store, "run")
+    assert revision == record["revision"]
+
+    assert {:ok, %{status: :uncertain}} =
+             Continuation.decide(store, "run", :expire, admin(record, "expire"))
+
+    {:ok, [call]} = Continuation.pending(store, "run")
+
+    assert {:ok, %{status: :expired, continuation: nil}} =
+             supply(store, call, {:succeeded, "rendered"}, agent)
+
+    # Nothing left open: resolving the last uncertainty past the deadline
+    # expires the run instead of offering a continuation that cannot run.
+    {:ok, %{status: :uncertain, effects: effects, record: lost}} = Continuation.get(store, "lost")
+    effect = Enum.find(effects, &(&1.tool_name == "pay"))
+    outcome = %{"status" => "succeeded", "data" => "paid"}
+
+    assert {:ok, %{status: :expired, continuation: nil}} =
+             Continuation.reconcile(store, "lost", effect.effect_id, outcome, admin(lost, "rec"))
+  end
+
+  test "C4f: a deferral beside an unconfirmed call is supplied once that call is reconciled",
+       %{store: store} do
+    owner = self()
+    agent = batch_agent(owner, side_tool(owner, "pay", {:unknown, :lost}))
+    # The active-time budget still applies after a reconcile (see the guide).
+    opts = put_in(options(store), [:continuation, :active_time_limit_ms], nil)
+    assert {:error, _} = ExAgent.run(agent, "go", opts)
+    assert_received {:effect, "render"}
+    assert_received {:effect, "pay"}
+
+    {:ok, %{status: :uncertain, effects: effects, record: record}} =
+      Continuation.get(store, "run")
+
+    pay = Enum.find(effects, &(&1.tool_name == "pay"))
+
+    assert {:ok, %{status: :pending, pending: 1, continuation: nil}} =
+             Continuation.reconcile(
+               store,
+               "run",
+               pay.effect_id,
+               %{"status" => "succeeded", "data" => "paid"},
+               admin(record, "reconcile")
+             )
+
+    assert {:ok, [%DeferredCall{tool_name: "render"} = call]} =
+             Continuation.pending(store, "run")
+
+    assert {:ok, %{status: :approved, continuation: ref}} =
+             supply(store, call, {:succeeded, "rendered"}, agent)
+
+    assert {:ok, %{status: :succeeded, output: "done"}} = ExAgent.resume(agent, ref, opts)
+    refute_received {:effect, _}
+    assert_received {:model, 2, messages}
+
+    assert returns(messages) == %{
+             "render" => {:succeeded, "rendered"},
+             "pay" => {:succeeded, "paid"}
+           }
+  end
+
+  test "C4g: a supply retry replays its receipt after a sibling approval", %{store: store} do
+    owner = self()
+    agent = batch_agent(owner, side_tool(owner, "charge", {:ok, "charged"}))
+    permissions = Permissions.new!(default: :allow, rules: [{"charge", :ask}])
+    opts = [permissions: permissions] ++ options(store)
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "go", opts)
+    {:ok, items} = Continuation.pending(store, "run")
+    call = Enum.find(items, &match?(%DeferredCall{}, &1))
+    request = Enum.find(items, &match?(%ApprovalRequest{}, &1))
+    result = {:succeeded, "rendered"}
+
+    assert {:ok, %{replayed: false, status: :pending, revision: revision}} =
+             supply(store, call, result, agent)
+
+    assert {:ok, %{status: :approved, continuation: ref}} =
+             Continuation.decide(store, request, :approve,
+               actor: :host,
+               authorize: fn :host, :approve, _ -> {:ok, "human"} end
+             )
+
+    # The first supply's reply was lost: the same item replays its receipt.
+    assert {:ok, %{replayed: true, revision: ^revision}} = supply(store, call, result, agent)
+    assert {:ok, %{status: :succeeded}} = ExAgent.resume(agent, ref, opts)
+    assert_received {:effect, "charge"}
+    assert_received {:model, 2, messages}
+    assert returns(messages)["render"] == {:succeeded, "rendered"}
   end
 
   test "C4d: without a continuation a deferral fails the run and the call stays unknown" do
@@ -204,10 +322,59 @@ defmodule ExAgent.ContinuationDeferralTest do
     )
   end
 
+  # A deferring render beside another tool in one batch, run one at a time.
+  defp batch_agent(owner, other) do
+    model = %ExAgent.Models.Test{
+      script: [
+        {:tool_calls,
+         [
+           %Part.ToolCall{tool_name: "render", tool_call_id: "render-call", args: %{}},
+           %Part.ToolCall{tool_name: other.name, tool_call_id: "other-call", args: %{}}
+         ]},
+        fn messages, _ ->
+          send(owner, {:model, 2, messages})
+          "done"
+        end
+      ]
+    }
+
+    render = %{tool(owner, :external) | concurrency: :exclusive}
+    ExAgent.new(model: model, tools: [render, other])
+  end
+
+  defp side_tool(owner, name, outcome) do
+    Tool.new(
+      name: name,
+      parameters_json_schema: %{"type" => "object"},
+      concurrency: :exclusive,
+      call: fn _, _ ->
+        send(owner, {:effect, name})
+        outcome
+      end
+    )
+  end
+
+  defp returns(messages),
+    do:
+      for(
+        %Part.ToolReturn{} = part <- ExAgent.Message.parts(messages),
+        into: %{},
+        do: {part.tool_name, {part.status, part.content}}
+      )
+
   defp supply(store, call, result, agent) do
-    [tool] = agent.tools
+    tool = Enum.find(agent.tools, &(&1.name == call.tool_name))
     Continuation.supply_result(store, call, result, host(tool: tool))
   end
+
+  defp admin(record, operation),
+    do: [
+      record_id: record["record_id"],
+      revision: record["revision"],
+      operation_id: operation,
+      actor: :host,
+      authorize: fn :host, _, _ -> {:ok, "operator"} end
+    ]
 
   defp host(extra \\ []) do
     [

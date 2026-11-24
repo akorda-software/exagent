@@ -318,6 +318,102 @@ defmodule ExAgent.ContinuationServerTest do
     assert_receive {:DOWN, ^mon, :process, ^server, {:shutdown, :superseded}}
   end
 
+  for idle <- [100, :infinity] do
+    @idle idle
+    test "a turn queued behind a superseded pause never waits forever (idle #{idle})",
+         %{store: store} do
+      id = "direct-queue"
+      agent = agent(self())
+
+      server =
+        start_supervised!(
+          {Server,
+           agent: agent,
+           agent_id: id,
+           namespace: "server-c7",
+           store: store,
+           pubsub: :local,
+           idle_timeout: @idle,
+           continuation: config()}
+        )
+
+      mon = Process.monitor(server)
+      :ok = Server.attach(server, self())
+
+      :ok =
+        ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic(id, "server-c7"))
+
+      opts = [permissions: Permissions.new!(default: :ask)]
+      assert {:ok, %{status: :paused}} = Server.chat(server, "first", opts)
+      {:ok, %{record: record}} = Server.continuation(server)
+
+      {:ok, %{continuation: reference}} =
+        ExAgent.Test.Review.server_decide(server, :approve, decision(record))
+
+      config = Map.merge(config(), %{store: Store.scoped(store, "server-c7"), id: id})
+      assert {:ok, _} = ExAgent.resume(agent, reference, [continuation: config] ++ opts)
+
+      if @idle == :infinity do
+        assert {:error, :superseded} = Server.send_message(server, "late", request_id: "late")
+      else
+        # Admission stays Store-free; the idle recheck runs despite the attachment.
+        assert {:ok, "late"} = Server.send_message(server, "late", request_id: "late")
+
+        assert_receive {:exagent_event,
+                        %Event{
+                          type: :server_request_cancelled,
+                          request_id: "late",
+                          payload: %{reason: "superseded"}
+                        }},
+                       1000
+      end
+
+      assert_receive {:DOWN, ^mon, :process, ^server, {:shutdown, :superseded}}, 1000
+      refute_received {:model, 2}
+    end
+  end
+
+  test "the Server adopts its own crashed attempt instead of reporting a supersede", %{
+    store: store
+  } do
+    id = "own-crash"
+    owner = self()
+
+    kill = fn _, _ ->
+      send(owner, :model_begun)
+      server = :persistent_term.get({__MODULE__, :own_crash})
+      Process.exit(:sys.get_state(server).current.pid, :kill)
+      Process.sleep(:infinity)
+    end
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: ExAgent.new(model: %ExAgent.Models.Test{script: [kill]}),
+         agent_id: id,
+         namespace: "server-c7",
+         store: store,
+         continuation: config()}
+      )
+
+    :persistent_term.put({__MODULE__, :own_crash}, server)
+    on_exit(fn -> :persistent_term.erase({__MODULE__, :own_crash}) end)
+    assert {:error, _} = Server.chat(server, "first")
+    assert_received :model_begun
+    {:ok, record} = Store.load_record(Store.scoped(store, "server-c7"), :agent, id)
+    assert record["execution"]["state"] == "claimed"
+
+    assert {:error, :continuation_pending} = Server.chat(server, "again")
+    assert Process.alive?(server)
+    assert %{status: :blocked} = Server.health(server)
+
+    {:ok, snapshot} =
+      ExAgent.Continuation.Record.snapshot(record["snapshot"], {"server-c7", :agent, id})
+
+    {:ok, messages} = ExAgent.Server.Snapshot.messages(snapshot)
+    assert Server.history(server) == messages
+  end
+
   test "an invalid prompt or request ID leaves a durable conversation ready for its first turn",
        %{store: store} do
     id = "prompt-admission"
@@ -828,8 +924,15 @@ defmodule ExAgent.ContinuationServerTest do
     assert_receive {:model, 0}
     assert {:ok, _} = Server.send_message(server, "queued")
     assert {:ok, [request]} = Server.pending(server)
-    assert {:ok, [%{args: :redacted, decisions: decisions}]} = ExAgent.Runtime.pending(server)
+
+    assert {:ok, [%{args: :redacted, decisions: decisions} = item]} =
+             ExAgent.Runtime.pending(server)
+
     assert decisions == request.decisions
+
+    # The conversation id is shared; call_id is stable; operation_id is fresh per read.
+    assert Map.take(item, [:id, :call_id]) == Map.take(request, [:id, :call_id])
+    assert is_binary(item.operation_id) and item.operation_id != request.operation_id
 
     assert {:ok, [%{args: :redaction_failed}]} =
              ExAgent.Runtime.pending(server, content: {:redact, {Map, :fetch!, []}})

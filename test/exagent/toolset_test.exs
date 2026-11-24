@@ -35,11 +35,14 @@ defmodule ExAgent.ToolsetTest do
       assert_raise ArgumentError, ~r/typo/, fn -> op.(tools) end
     end
 
-    for name <- ["b", "final_result", "9bad", "a\n", String.duplicate("x", 65)] do
+    for name <- ["b", "final_result", "final_result_x", "9bad", "a\n", String.duplicate("x", 65)] do
       assert_raise ArgumentError, fn -> Toolset.rename(tools, %{"a" => name}) end
     end
 
     assert_raise ArgumentError, fn -> Toolset.prefix([], "x.") end
+    # The whole output-tool prefix is reserved, as in ExAgent.new/1.
+    assert_raise ArgumentError, ~r/final_result/, fn -> Toolset.prefix(tools, "final_result_") end
+    assert_raise ArgumentError, fn -> Toolset.filter([Tool.new(name: "final_resultx")], []) end
 
     assert_raise ArgumentError, fn ->
       Toolset.filter([Tool.new(name: "out", kind: :output)], [])

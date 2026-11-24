@@ -6,7 +6,7 @@ defmodule ExAgent.Toolset do
   globs apply to the final names. Use `require_approval/2` for a requirement
   that travels with a tool through subsequent transformations.
   """
-  alias ExAgent.Tool
+  alias ExAgent.{Output, Tool}
   alias ExAgent.MCP.Binding
 
   @type selection :: [String.t()] | {:except, [String.t()]} | (Tool.t() -> boolean())
@@ -57,8 +57,7 @@ defmodule ExAgent.Toolset do
   defp inventory!(tools) when is_list(tools) do
     Enum.each(tools, fn
       %Tool{kind: :output, name: name} -> raise ArgumentError, "output tool #{inspect(name)}"
-      %Tool{name: "final_result"} -> raise ArgumentError, "reserved tool name final_result"
-      %Tool{name: name} when is_binary(name) -> :ok
+      %Tool{name: name} when is_binary(name) -> reserved!(name)
       _ -> raise ArgumentError, "expected a named tool"
     end)
 
@@ -111,9 +110,14 @@ defmodule ExAgent.Toolset do
 
   defp validate_name!(_), do: raise(ArgumentError, "expected a tool name string")
 
+  defp reserved!(name) do
+    if Output.reserved?(name),
+      do: raise(ArgumentError, "reserved tool name prefix final_result: #{inspect(name)}")
+  end
+
   defp rename_tool(tool, name) do
     validate_name!(name)
-    if name == "final_result", do: raise(ArgumentError, "reserved tool name final_result")
+    reserved!(name)
     %{tool | name: name, execution_binding: rename_binding(tool, name)}
   end
 

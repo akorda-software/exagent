@@ -1,6 +1,6 @@
 defmodule ExAgent.Eval.Fixtures do
   @moduledoc false
-  alias ExAgent.{Fixture, Options}
+  alias ExAgent.{Fixture, Options, RequestError}
   alias ExAgent.Eval.Report
 
   def path(dir, name) do
@@ -45,32 +45,34 @@ defmodule ExAgent.Eval.Fixtures do
     end
   end
 
-  def finish(report, fixtures) when map_size(fixtures) == 0, do: report
+  def finish(report, fixtures, _opts) when map_size(fixtures) == 0, do: report
 
-  def finish(report, fixtures) do
-    statuses =
-      Map.new(fixtures, fn
-        {name, {:ok, f}} ->
-          if f.mode != :replay and
-               Enum.any?(
-                 report.results,
-                 &(&1.case == name and
-                     (&1.error != nil or Enum.any?(&1.scores, fn score -> score[:error] end)))
-               ),
-             do: Fixture.abort(f)
-
-          {name, {f.mode, Fixture.close(f)}}
-
-        {name, error} ->
-          {name, {:replay, error}}
+  # A deterministic run or grading failure is recorded like any other outcome.
+  # A case is not written when a recorded request failed, an attempt or its
+  # scoring did not finish (aborted by Eval), an entry limit was reached, or a
+  # run admitted model requests that never reached the fixture.
+  def finish(report, fixtures, opts) do
+    results =
+      Enum.map(report.results, fn r ->
+        case fixtures[r.case] do
+          {:ok, f} -> fixture_outcome(r, f)
+          _ -> r
+        end
       end)
 
-    Enum.map(report.results, fn r ->
+    statuses =
+      Map.new(fixtures, fn
+        {name, {:ok, f}} -> {name, {f.mode, Fixture.close(f)}}
+        {name, error} -> {name, {Keyword.get(opts, :mode, :replay), error}}
+      end)
+
+    Enum.map(results, fn r ->
       case statuses[r.case] do
         {mode, {:ok, _}} ->
           %{r | fixture: mode}
 
-        {:replay, _} ->
+        # An unreadable cassette: its attempts already failed with the reason.
+        {:replay, {:error, _}} ->
           %{r | fixture: :replay}
 
         {_, {:error, reason}} ->
@@ -79,4 +81,25 @@ defmodule ExAgent.Eval.Fixtures do
     end)
     |> Report.new()
   end
+
+  defp fixture_outcome(r, f) do
+    %{failure: failure, entries: entries} = Fixture.status(f, r.attempt)
+
+    cond do
+      # The first replay miss explains what followed it in the attempt, also
+      # when a tool, advisor or summarizer absorbed it.
+      failure ->
+        %{r | error: fixture_error(failure), passed: false}
+
+      is_integer(r.requests) and r.requests > entries and (is_nil(r.error) or entries == 0) ->
+        if f.mode != :replay, do: Fixture.abort(f)
+        %{r | error: fixture_error(:fixture_bypassed), passed: false}
+
+      true ->
+        r
+    end
+  end
+
+  defp fixture_error(reason),
+    do: {:model_request_failed, %RequestError{provider: :fixture, reason: reason}}
 end

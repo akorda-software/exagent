@@ -246,8 +246,17 @@ Use `Composition.run/3` and `Composition.resume/3` for sequences, and
 a Flow to either sequence function raises `ArgumentError` before accessing the Store.
 
 Both workflows return `%ExAgent.Coordination.Result{}`. Inspect each declared
-step for its messages, output, omission marker and portable error. A root
+step for its messages, output, omission marker and portable error. As in
+`ExAgent.Result`, a step's `output_name` is the output tool its model chose,
+such as a union branch, and is `nil` for text and native output. A root
 failure during execution identifies the affected step in `error_step_id`.
+A step that runs out of `max_steps` after its last tool batch is confirmed as
+`:failed` with a portable error. A Flow with `:collect` keeps it as a failed
+branch and runs the others. With `:fail_fast`, the Flow fails and resuming
+returns `{:workflow_failed, error}`. In either workflow, the live
+`RunError.reason` of a failed step or branch is that step's own reason, such
+as `{:max_steps_exceeded, 1}`. Other run failures leave the step `:running`
+and the record claimed; see the [known limits](known-limits.md).
 If a Flow fails, inspect `error.partial.error_phase`. A confirmed selector
 failure gives `:select`, and a confirmed merge failure gives `:merge`.
 A failure during branch restore preparation gives `:prepare`. A lost checkpoint acknowledgement

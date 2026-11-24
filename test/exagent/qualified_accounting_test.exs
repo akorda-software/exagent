@@ -299,21 +299,24 @@ defmodule ExAgent.QualifiedAccountingTest do
       assert result.usage.accounting["quality"] == "normalized"
       assert result.usage.accounting["provider_presence"] == "unknown"
       assert result.usage.accounting["version"] == 1
-      # ReqLLM 1.28 keeps a sparse counter; 1.27 dropped the whole sparse map.
+      # A counter the wire omitted is unknown, never zero (stock zero-fills it
+      # and flags it unreported); so is zero input and zero output alongside output.
       expected =
         case wire do
-          %{} -> {Map.get(wire, "prompt_tokens", 0), Map.get(wire, "completion_tokens", 0)}
-          _ -> {0, 0}
+          %{"prompt_tokens" => 0, "completion_tokens" => 0} -> {nil, nil}
+          %{} -> {Map.get(wire, "prompt_tokens"), Map.get(wire, "completion_tokens")}
+          _ -> {nil, nil}
         end
 
-      # Zero input and zero output alongside output is unknown, never zero.
-      if expected == {0, 0} do
-        assert result.usage_status == :partial
-        assert {result.usage.input_tokens, result.usage.output_tokens} == {nil, nil}
-        assert result.usage.accounting["availability"]["input"] == "unavailable"
-      else
+      assert {result.usage.input_tokens, result.usage.output_tokens} == expected
+
+      if expected |> Tuple.to_list() |> Enum.all?(&is_integer/1) do
         assert result.usage_status == :complete
-        assert {result.usage.input_tokens, result.usage.output_tokens} == expected
+      else
+        assert result.usage_status == :partial
+
+        assert result.usage.accounting["availability"]["input"] ==
+                 if(elem(expected, 0), do: "available", else: "unavailable")
       end
     end
   end

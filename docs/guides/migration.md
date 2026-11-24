@@ -260,6 +260,8 @@ Update administrative code:
 | An unknown, duplicate or missing option returned an error tuple | `ArgumentError` before any read or authorization. |
 | A lost reply from an earlier run replayed its receipt | `:conflict` once the next `start` compacted that run's receipts; read `get/2`. |
 | `list_runs/2` entries with `:pending_approvals` | `:pending` (open approvals plus deferred calls). |
+| `list_runs(store, %{status: s, limit: n, after: c})` and `prune_page(store, before, actor, %{limit: n, after: c})`; a bad query returned `{:error, :invalid_scan}` | Keyword options: `list_runs(store, status: s, limit: n, after: c)`, `prune_page(store, before, actor, limit: n, after: c)`; an unknown key or invalid value raises `ArgumentError`. |
+| After a cancel or expire left an external effect uncertain, reconciling it made the run `:ready` again, also past its deadline | The run ends `:cancelled` or `:expired` (`:expired` past its deadline) with no continuation, and `retry_effect/4` returns `:invalid_transition` after a cancel or expire. |
 | Frame10/11 deny, cancel and expire returned `:unsupported_structural_operation` or `:invalid_frame10_transition` | Supported per call and per run; `reconcile`, `reconcile_model` and `retry_effect` return `:unsupported_operation`. |
 | A durable Server conversation ended in `:receipt_limit` after 1024 lifetime receipts | Receipts are bounded per run; the next turn of a 2.3 record at the limit starts. |
 
@@ -311,7 +313,7 @@ history with `foreign_history: :portable`.
 
 Applications can adopt the local manager per conversation using their existing
 Store, namespace and agent ID. Event consumers with exhaustive matching must
-handle `:server_stopped` with reason `:idle` or `:superseded`. When abort
+handle `:server_stopped` with reason `:idle`, `:superseded` or `:stopped`. When abort
 returns a superseded `CheckpointError`, reconcile its retained outcome. Runtime
 inspection clients now receive integer elapsed milliseconds and attachment counts.
 

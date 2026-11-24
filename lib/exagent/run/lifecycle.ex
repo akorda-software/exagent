@@ -179,7 +179,7 @@ defmodule ExAgent.Run.Lifecycle do
           %{duration: duration},
           Map.merge(run_metadata, %{
             attempt_id: error.partial[:attempt_id],
-            reason: ExAgent.ErrorProjection.reason(error.reason)
+            reason: ExAgent.ErrorProjection.diagnostic(error.reason)
           })
         )
     end

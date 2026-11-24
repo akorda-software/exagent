@@ -158,7 +158,9 @@ defmodule ExAgent.Conversations do
 
   @doc """
   Apply one Server operation. The callback may be invoked a second time after
-  non-delivery or a pre-execution writer fence. Keep other effects outside it.
+  non-delivery or a pre-execution writer fence. Non-delivery includes an owner
+  that stopped (idle, superseded or stopped) before reading the request.
+  Keep other effects outside it.
   The timeout option bounds activation and waiting for a superseded owner.
   """
   def call(name, key, fun, opts \\ []) when is_function(fun, 1) do
@@ -196,15 +198,29 @@ defmodule ExAgent.Conversations do
     with {:ok, pid} <- ensure(name, key, opts), do: invoke(fun, pid)
   end
 
+  # Plain GenServer calls (history/1, attach/2) exit when the owner stopped
+  # before reading them; give them the non-delivery reply of ServerCall.
   defp invoke(fun, pid) do
     fun.(pid)
   catch
-    :exit, {:noproc, {GenServer, :call, [^pid | _]}} -> {:error, :unavailable}
-    :exit, :noproc -> {:error, :unavailable}
+    :exit, {_, {GenServer, :call, [^pid | _]}} = reason ->
+      if ExAgent.ServerCall.unread_exit?(reason),
+        do: {:error, :unavailable},
+        else: :erlang.raise(:exit, reason, __STACKTRACE__)
+
+    :exit, :noproc ->
+      {:error, :unavailable}
   end
 
-  @doc "Stop the current owner. Its temporary child is recreated by the next ensure."
-  def stop(name, key, reason \\ :normal) do
+  @doc """
+  Stop the current owner in order. Each queued request and the active turn emit
+  `:server_request_cancelled` with reason `"stopped"`, an active caller receives
+  `{:error, :result_unconfirmed}`, then `:server_stopped` reports `:stopped` and
+  the owner exits with `reason` (default `{:shutdown, :stopped}`). The active
+  worker is terminated: a durable continuation restores as its Store left it.
+  The temporary child is recreated by the next ensure.
+  """
+  def stop(name, key, reason \\ {:shutdown, :stopped}) do
     case whereis(name, key) do
       nil -> {:error, :not_found}
       pid -> GenServer.stop(pid, reason)

@@ -232,6 +232,9 @@ defmodule ExAgent do
       measurements of history and public data, excluding live model/configuration.
     * `:model_settings`    — per-run settings overrides.
     * `:fixture`           — an open `ExAgent.Fixture` shared with descendants.
+      Without this option, a run started synchronously from an `:approve`
+      callback or a compaction summarizer of a run with a fixture uses that
+      fixture; pass `fixture: nil` to opt out.
     * `:stream_text`       — stream model text through the same agent loop.
     * `:tool_call_deltas`  — opt in to `{:tool_call_delta, _}` previews of tool
       arguments in `run_stream/3` and Server events. Previews never enter
@@ -268,7 +271,7 @@ defmodule ExAgent do
   """
   @spec run(t(), prompt(), keyword()) :: {:ok, result()} | {:error, ExAgent.RunError.t()}
   def run(agent, prompt, opts \\ []) do
-    opts = run_options!(opts)
+    opts = opts |> run_options!() |> ExAgent.Fixture.inherit()
     Lifecycle.run(Config.definition!(agent), prompt, opts)
   end
 
@@ -459,7 +462,7 @@ defmodule ExAgent do
   """
   @spec run_stream(t(), prompt(), keyword()) :: Enumerable.t()
   def run_stream(agent, prompt, opts \\ []) do
-    opts = run_options!(opts)
+    opts = opts |> run_options!() |> ExAgent.Fixture.inherit()
     ExAgent.RunStream.new(Config.definition!(agent), prompt, opts)
   end
 

@@ -28,13 +28,19 @@ duration, the elapsed time covers the whole batch and can include slower calls.
 
 Telemetry metadata never carries prompts, messages, tool arguments or results.
 Run events carry the lineage `run_id`, `root_run_id`, `parent_run_id` and
-`attempt_id`, and tool stops carry `run_id` and `tool_call_id`. For per-request
+`attempt_id`, and tool stops carry `run_id` and `tool_call_id`. The `reason` of
+`[:exagent, :run, :exception]` and `[:exagent, :model, :request, :exception]` is
+a bounded diagnostic such as `%{type: "output_validation_failed"}` or
+`%{type: "request_error", provider: "openai", status: 429}`: a reason's own
+strings, which can hold model output, stay in the run error. For per-request
 latency and tokens, attach to `[:exagent, :model, :request, :stop]`: one stop
 (or `:exception`) follows each admitted request, including output retries, and
 its token measurements (`:input_tokens`, `:output_tokens`, `:cache_read_tokens`,
 `:cache_write_tokens`, `:reasoning_tokens`) are present only for the dimensions
 the provider reported. Treat a missing measurement as unknown, never as zero.
-`ExAgent.Telemetry` lists every event.
+A provider's incomplete terminal (`finish_reason` `:length`, `:content_filter`
+and so on) is a stop with its tokens; the run still fails with
+`{:incomplete_response, finish}`. `ExAgent.Telemetry` lists every event.
 
 ## 1. Application setup
 
@@ -127,7 +133,8 @@ After SDK configuration, attach the integrated bridge once at application startu
 ```
 
 It uses ReqLLM's public adapter and mapping. During an ExAgent request it
-adds bounded request/response IDs, model, server address/port, max tokens,
+adds bounded request/response IDs (`gen_ai.response.id` comes only from this
+bridge), model, server address/port, max tokens,
 stream flag and first-chunk time to the existing model span. It does not create
 another generation or overwrite ExAgent status, accounting, cost or content.
 Standalone ReqLLM calls keep their ordinary spans and child callbacks.
@@ -330,12 +337,24 @@ Request spans carry `gen_ai.usage.input_tokens`, `output_tokens`,
 
 - `gen_ai.usage.*` describes model requests; `exagent.usage.*` on a run is its
   inclusive subtree aggregate. Summing both counts work twice.
-- Input/cache/reasoning dimensions follow declared semantics. Unknown input
-  semantics omit the GenAI total and retain the reported value separately.
-- ReqLLM numbers retain normalized quality and unknown provider presence, including
-  at zero. Missing values remain unavailable; output does not add a reasoning subset.
+- Input/cache/reasoning dimensions follow declared semantics. The ReqLLM tool
+  profiles declare them: Chat, OpenRouter and Responses input includes cached
+  tokens; Anthropic input excludes them, and its `gen_ai.usage.input_tokens`
+  adds the reported cache read and write counts (absent if either is unknown).
+  Unknown input semantics (`:text_v1`, custom models) omit the GenAI total and
+  retain the reported value separately.
+- ReqLLM numbers retain normalized quality and unknown provider presence. Stock
+  ReqLLM fills omitted counters with zero, so ExAgent counts a dimension only
+  with evidence: ReqLLM's `usage_reported` flag (input and output everywhere,
+  cache on Anthropic) or a positive cache count. Reasoning needs the provider's
+  detail (Responses `output_tokens_details.reasoning_tokens`); Anthropic reports
+  none. A zero without evidence is unavailable; output does not add a reasoning
+  subset.
 - Estimated cents reuse execution accounting without another pricing call.
   Availability and known-subtotal fields distinguish complete from partial cost.
+  A price computed while a billed dimension is unknown is partial: for example,
+  an OpenAI response without cache evidence has `exagent.cost.known_subtotal_cents`
+  but no `exagent.cost.cents`. A provider-reported charge (OpenRouter) stays complete.
 - Abort or worker loss cannot reconstruct missing usage. Synthesized Server
   failures mark the retained accounting partial/unknown instead of claiming a total.
 

@@ -40,12 +40,15 @@ defmodule ExAgent.StructuralAdminTest do
     {:ok, [one, two]} = Continuation.pending(store, "conversation")
     assert one.decisions == [:approve, :deny]
 
-    assert {:error, :unsupported_decision} =
-             Continuation.decide(store, one, {:approve, args: %{"x" => 1}},
-               actor: :host,
-               authorize: authorize(),
-               tool: Enum.find(F.tools(), &(&1.name == one.tool_name))
-             )
+    # The stored record decides, not decisions copied into a request.
+    for request <- [one, %{one | decisions: [:approve, :edit, :deny]}] do
+      assert {:error, :unsupported_decision} =
+               Continuation.decide(store, request, {:approve, args: %{"x" => 1}},
+                 actor: :host,
+                 authorize: authorize(),
+                 tool: Enum.find(F.tools(), &(&1.name == one.tool_name))
+               )
+    end
 
     assert {:ok, %{status: :pending, pending: 1}} =
              Continuation.decide(store, one, {:deny, message: "Not this one."}, host())

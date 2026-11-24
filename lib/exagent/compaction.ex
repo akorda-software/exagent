@@ -158,6 +158,8 @@ defmodule ExAgent.Compaction.Summary do
 
   `:summarize` may perform external IO. The callback's model requests, tokens and
   costs are not automatically observable or charged to this run by this API.
+  Under an `ExAgent.Fixture`, a run the callback starts with `ExAgent.run/3`
+  records and replays through the calling run's fixture.
   Repeated model requests can invoke it repeatedly; applications must not treat
   compaction as an exactly-once side effect.
 
@@ -488,8 +490,11 @@ defmodule ExAgent.Compaction.Capability do
         Observability.ids(ctx),
         ctx.trace_context,
         fn operation ->
+          # A summarizer that runs a model with ExAgent.run/3 uses this run's fixture.
           result =
-            protected_compact(mod, source, counter_options(mod, opts || [], params), context)
+            ExAgent.Fixture.with_ambient(scope_fixture(ctx), fn ->
+              protected_compact(mod, source, counter_options(mod, opts || [], params), context)
+            end)
 
           Observability.attributes(operation, %{
             "exagent.compaction.changed" => match?({:ok, _}, result),
@@ -527,6 +532,9 @@ defmodule ExAgent.Compaction.Capability do
 
     {:ok, %{req | messages: elem_messages(result, source)}}
   end
+
+  defp scope_fixture(%{execution_scope: %ExAgent.ExecutionScope{fixture: fixture}}), do: fixture
+  defp scope_fixture(_ctx), do: nil
 
   defp elem_messages({:ok, compacted}, _source), do: compacted
   defp elem_messages(_result, source), do: source

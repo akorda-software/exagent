@@ -4,9 +4,31 @@ defmodule ExAgent.Eval.ReportJSON do
   alias ExAgent.Continuation.Record
   @top ~w(format version exagent created_at suite mode evaluators cases results)
   @fields ~w(case attempt fixture run_status continuation_id error duration_ms input_tokens output_tokens requests tool_calls cost_cents known_cost_cents token_coverage scores passed)
+  # The reader maps every key and enumerated value explicitly: a fresh VM has
+  # not necessarily loaded the modules that define these atoms
+  # (String.to_existing_atom/1 would reject a valid report).
+  @result_keys Map.new(@fields, &{&1, String.to_atom(&1)})
+  @score_keys Map.new(~w(name score passed reason error), &{&1, String.to_atom(&1)})
+  @case_keys %{"name" => :name, "digest" => :digest}
+  @evaluator_keys %{"name" => :name, "threshold" => :threshold}
+  @coverage_keys %{"input" => :input, "output" => :output}
+  @coverage_values %{"complete" => :complete, "partial" => :partial, "unknown" => :unknown}
+  @modes %{"live" => :live, "record" => :record, "replay" => :replay}
+  @fixtures %{
+    "replay" => :replay,
+    "record" => :record,
+    "record_missing" => :record_missing,
+    "not_written" => :not_written
+  }
+  @run_statuses Map.new(
+                  ~w(succeeded paused failed running cancelled),
+                  &{&1, String.to_atom(&1)}
+                )
+  @max_reason 2048
   def to_json(report, opts \\ []) do
-    ExAgent.Options.validate!(opts, "Report.to_json", [:output_preview])
+    ExAgent.Options.validate!(opts, "Report.to_json", [:output_preview, :reasons])
     max = Keyword.get(opts, :output_preview, 1024)
+    reasons = Keyword.get(opts, :reasons, true)
 
     ExAgent.Options.check!(
       is_integer(max) and max in 0..1024,
@@ -14,6 +36,8 @@ defmodule ExAgent.Eval.ReportJSON do
       :output_preview,
       "0 to 1024 bytes"
     )
+
+    ExAgent.Options.check!(is_boolean(reasons), "Report.to_json", :reasons, "a boolean")
 
     rows =
       for r <- report.results do
@@ -23,10 +47,12 @@ defmodule ExAgent.Eval.ReportJSON do
           row
           | error: if(report.imported, do: r.error, else: diagnostic(r.error)),
             scores:
-              Enum.map(
-                r.scores,
-                &(&1 |> Map.delete(:fixture_error) |> Map.put_new(:error, false))
-              )
+              Enum.map(r.scores, fn score ->
+                score
+                |> Map.delete(:fixture_error)
+                |> Map.put_new(:error, false)
+                |> Map.update!(:reason, &if(reasons, do: preview(&1, @max_reason)))
+              end)
         }
 
         if max == 0, do: row, else: Map.put(row, :output_preview, preview(r.output, max))
@@ -69,7 +95,7 @@ defmodule ExAgent.Eval.ReportJSON do
     with true <-
            Record.exact?(doc, @top) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
              nullable_text?(doc["created_at"]),
-         true <- doc["mode"] in [nil, "live", "record", "replay"],
+         true <- is_nil(doc["mode"]) or Map.has_key?(@modes, doc["mode"]),
          true <- unique_rows?(doc["evaluators"], &evaluator?/1),
          true <- unique_rows?(doc["cases"], &case?/1),
          true <- is_list(doc["results"]) and Enum.all?(doc["results"], &result?/1) do
@@ -85,11 +111,11 @@ defmodule ExAgent.Eval.ReportJSON do
                doc["mode"] == "record" and
                  Enum.any?(report.results, &(&1.fixture == :record_missing)),
                do: :record_missing,
-               else: atom(doc["mode"])
+               else: value(@modes, doc["mode"])
              ),
            created_at: doc["created_at"],
-           cases: Enum.map(doc["cases"], &keys/1),
-           evaluators: Enum.map(doc["evaluators"], &keys/1)
+           cases: Enum.map(doc["cases"], &keys(&1, @case_keys)),
+           evaluators: Enum.map(doc["evaluators"], &keys(&1, @evaluator_keys))
        }}
     else
       _ -> {:error, :invalid_report}
@@ -98,23 +124,31 @@ defmodule ExAgent.Eval.ReportJSON do
 
   def from_json(_), do: {:error, :invalid_report}
 
-  defp atom(nil), do: nil
-  defp atom(s), do: String.to_existing_atom(s)
-  defp keys(map), do: Map.new(map, fn {k, v} -> {atom(k), v} end)
+  defp value(_values, nil), do: nil
+  defp value(values, s), do: Map.fetch!(values, s)
+  defp keys(map, known), do: Map.new(map, fn {k, v} -> {Map.fetch!(known, k), v} end)
 
   defp decode_result(row) do
-    coverage = Map.new(row["token_coverage"], fn {k, v} -> {atom(k), atom(v)} end)
+    coverage =
+      Map.new(row["token_coverage"], fn {k, v} ->
+        {Map.fetch!(@coverage_keys, k), value(@coverage_values, v)}
+      end)
 
     scores =
-      for s <- row["scores"], do: if(s["error"], do: keys(s), else: keys(Map.delete(s, "error")))
+      for s <- row["scores"],
+          do:
+            if(s["error"],
+              do: keys(s, @score_keys),
+              else: keys(Map.delete(s, "error"), @score_keys)
+            )
 
-    attrs = row |> Map.delete("output_preview") |> keys()
+    attrs = row |> Map.delete("output_preview") |> keys(@result_keys)
 
     struct!(
       Result,
       Map.merge(attrs, %{
-        fixture: atom(row["fixture"]),
-        run_status: atom(row["run_status"]),
+        fixture: value(@fixtures, row["fixture"]),
+        run_status: value(@run_statuses, row["run_status"]),
         output: row["output_preview"],
         scores: scores,
         token_coverage: coverage
@@ -139,8 +173,8 @@ defmodule ExAgent.Eval.ReportJSON do
   defp result?(r) do
     (Record.exact?(r, @fields) or Record.exact?(r, ["output_preview" | @fields])) and
       is_binary(r["case"]) and Record.positive?(r["attempt"]) and is_boolean(r["passed"]) and
-      r["fixture"] in [nil, "replay", "record", "record_missing", "not_written"] and
-      r["run_status"] in [nil, "succeeded", "paused", "failed", "running", "cancelled"] and
+      (is_nil(r["fixture"]) or Map.has_key?(@fixtures, r["fixture"])) and
+      (is_nil(r["run_status"]) or Map.has_key?(@run_statuses, r["run_status"])) and
       nullable_text?(r["continuation_id"]) and
       nullable_text?(r["output_preview"]) and byte_size(r["output_preview"] || "") <= 1024 and
       diagnostic?(r["error"]) and
@@ -153,7 +187,7 @@ defmodule ExAgent.Eval.ReportJSON do
         &(is_nil(r[&1]) or (is_number(r[&1]) and r[&1] >= 0))
       ) and
       Record.exact?(r["token_coverage"], ~w(input output)) and
-      Enum.all?(Map.values(r["token_coverage"]), &(&1 in ~w(complete partial unknown))) and
+      Enum.all?(Map.values(r["token_coverage"]), &Map.has_key?(@coverage_values, &1)) and
       is_list(r["scores"]) and Enum.all?(r["scores"], &score?/1)
   end
 

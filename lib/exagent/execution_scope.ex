@@ -276,7 +276,11 @@ defmodule ExAgent.ExecutionScope do
       if Enum.any?(decisions, fn {action, _} -> action not in [:allow, :ask] end) do
         :deny
       else
-        with {:ok, args} <- resolve_approvals(decisions, tool_call),
+        # A reviewer the callback runs with ExAgent.run/3 uses this run's fixture.
+        with {:ok, args} <-
+               ExAgent.Fixture.with_ambient(scope.fixture, fn ->
+                 resolve_approvals(decisions, tool_call)
+               end),
              :ok <- check_reserved_tools(scope, request_id) do
           if args === tool_call.args, do: :allow, else: {:allow, args}
         end

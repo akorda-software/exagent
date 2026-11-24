@@ -59,10 +59,11 @@ defmodule ExAgent.Eval do
 
   @typedoc "What evaluators receive for one run of one case."
   @type outcome :: %{
-          case: Case.t(),
-          output: term(),
-          result: ExAgent.result() | nil,
-          error: term() | nil
+          required(:case) => Case.t(),
+          required(:output) => term(),
+          required(:result) => ExAgent.result() | nil,
+          required(:error) => term() | nil,
+          optional(:fixture) => ExAgent.Fixture.t()
         }
 
   @type score ::
@@ -78,6 +79,9 @@ defmodule ExAgent.Eval do
   The report retains the text reason, marks the score as an error and assigns zero.
   A score or `:skip` may carry one optional explanation in a pair.
   Nesting that pair inside another pair records a grading error.
+  With `:fixtures`, the outcome carries the case's `:fixture`; an evaluator
+  that calls a model passes it as `fixture:` to `ExAgent.run/3` so its
+  grading requests record and replay with the case.
   The optional `:threshold` defaults to `1.0`. Unknown or duplicate keys
   raise `ArgumentError` when the evaluator is constructed.
   """
@@ -192,7 +196,7 @@ defmodule ExAgent.Eval do
             evaluator_timeout
           )
 
-        ExAgent.Eval.Fixtures.finish(report, fixtures)
+        ExAgent.Eval.Fixtures.finish(report, fixtures, opts[:fixtures] || [])
         |> Report.describe(cases, evaluators, opts[:fixtures])
       end)
     after
@@ -263,9 +267,17 @@ defmodule ExAgent.Eval do
       )
       |> Stream.zip(runs)
       |> Stream.map(fn
-        {{:ok, outcome}, _} -> outcome
-        {{:exit, :timeout}, {c, attempt, _}} -> failed(c, attempt, :timeout, timeout)
-        {{:exit, reason}, {c, attempt, _}} -> failed(c, attempt, {:exit, reason}, nil)
+        {{:ok, outcome}, _} ->
+          outcome
+
+        # An attempt that did not finish cannot be recorded.
+        {{:exit, :timeout}, {c, attempt, handle}} ->
+          abort_recording(handle)
+          failed(c, attempt, :timeout, timeout)
+
+        {{:exit, reason}, {c, attempt, handle}} ->
+          abort_recording(handle)
+          failed(c, attempt, {:exit, reason}, nil)
       end)
 
     if unscored? do
@@ -289,11 +301,20 @@ defmodule ExAgent.Eval do
     )
     |> Stream.zip(outcomes)
     |> Enum.map(fn
-      {{:ok, scores}, outcome} -> result(outcome, scores)
-      {{:exit, reason}, outcome} -> result(outcome, timed_out(evaluators, outcome, reason))
+      {{:ok, scores}, outcome} ->
+        result(outcome, scores)
+
+      {{:exit, reason}, outcome} ->
+        abort_recording({:ok, outcome[:fixture]})
+        result(outcome, timed_out(evaluators, outcome, reason))
     end)
     |> Report.new()
   end
+
+  defp abort_recording({:ok, %ExAgent.Fixture{mode: mode} = f}) when mode != :replay,
+    do: ExAgent.Fixture.abort(f)
+
+  defp abort_recording(_handle), do: :ok
 
   # One run of the target; never raises, exits or throws into the caller.
   defp attempt(target, c, attempt, run_opts, fixture) do
@@ -848,6 +869,8 @@ defmodule ExAgent.Eval do
   the reviewer runs. The step history has the same shape as for `tool_called/2`.
 
   The reviewer reasons before a final `VERDICT: PASS` or `VERDICT: FAIL` line.
+  That last non-empty line may use Markdown emphasis, any letter case and a
+  closing period (`**Verdict: pass.**`); other text on it is not a verdict.
   Set `reasoning: false` for the label-first format.
 
   Options: `:model` and `:criteria` (required), `:model_settings`,

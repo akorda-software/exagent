@@ -115,6 +115,26 @@ del error portable. `truncated` cuenta los restantes. Los registros escritos por
 2.x con `details: nil` conservan su aviso original. Un lector 2.x no puede
 validar el nuevo contenido derivado de `details`.
 
+## Fallos de paso sin certificado en composiciones durables
+
+**Causa:** en Frame10/11 una escritura terminal necesita que el registro pruebe
+la causa; ningún error del run la autoriza. Desde la revisión final de K8 se
+certifican los fallos de tool, la salida agotada, la retención y, además, un paso
+o rama en `request` con su último lote consumido y sin pasos (`max_steps`), que
+fallaría igual en cada reanudación (`node_fail`, `ToolEvidence.terminal_steps10?/2`).
+Los límites de uso antes del IO, un validador `{:fail}` y los fallos de modelo no
+dejan esa prueba en el registro, y un fallo de modelo puede tener un resultado
+desconocido.
+**Tratamiento:** esos fallos siguen como antes. El resultado vivo da
+`status: :failed`, `error_step_id`, `error_phase: :execute` y la causa en
+`RunError.reason`, pero el paso sale `:running` con `error: nil` y el registro
+queda `claimed` hasta que expira el lease. En un Flow con `:collect` cualquiera de
+ellos aborta el Flow. No se repite ningún efecto. Está documentado en
+`guides/coordination.md`.
+**Siguiente acción:** certificar los límites con el ledger persistido y el
+validador con una decisión de salida `failed` (estado persistido nuevo, con su
+lector), y dar a los fallos de modelo una reconciliación explícita (3.x).
+
 ## Ventana anti-reuso de 64 runs
 
 **Causa:** desde K6 un `start` de agente conserva solo el último recibo de cada

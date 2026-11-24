@@ -74,7 +74,8 @@ defmodule ExAgent.Event do
   Events are the application's UI channel, inside its trust boundary, so they
   carry content: prompts, deltas, model responses, tool arguments and results,
   and outputs. `strip_content/1` sets every content field to `nil` before an
-  event leaves for logs or external buses.
+  event leaves for logs or external buses, and replaces each error `reason`
+  with its bounded `diagnostic`.
 
   ## Cursor
 
@@ -307,60 +308,75 @@ defmodule ExAgent.Event do
 
   Content is the `content` column of `payload/2`, plus `output`,
   `output_text`, `new_messages` and `pending_response` of terminal results
-  (also the partial result of an error). Other fields are kept. An unknown
-  type loses its whole payload, so a type added later never leaks content.
+  (also the partial result of an error). Every error `reason`, including the
+  nested outcome error and `persistence.error`, is replaced by its bounded
+  `diagnostic`: the UI projection in `reason` can keep application strings.
+  Other fields are kept. An unknown type loses its whole payload, so a type
+  added later never leaks content.
   """
   @spec strip_content(t()) :: t()
-  def strip_content(%__MODULE__{type: :run_started} = event), do: clear(event, [:prompt])
+  def strip_content(%__MODULE__{} = event) do
+    event = strip(event)
 
-  def strip_content(%__MODULE__{type: type} = event)
-      when type in [:text_delta, :thinking_delta],
-      do: clear(event, [:text])
+    case event.payload do
+      %{persistence: %{error: %{} = error} = persistence} = payload ->
+        %{event | payload: %{payload | persistence: %{persistence | error: strip_cause(error)}}}
 
-  def strip_content(%__MODULE__{type: :approval_requested} = event),
+      _ ->
+        event
+    end
+  end
+
+  defp strip(%__MODULE__{type: :run_started} = event), do: clear(event, [:prompt])
+
+  defp strip(%__MODULE__{type: type} = event)
+       when type in [:text_delta, :thinking_delta],
+       do: clear(event, [:text])
+
+  defp strip(%__MODULE__{type: :approval_requested} = event),
     do: %{event | payload: payload(:approval_requested, event.payload)}
 
-  def strip_content(%__MODULE__{type: :approval_decided} = event),
+  defp strip(%__MODULE__{type: :approval_decided} = event),
     do: %{event | payload: payload(:approval_decided, event.payload)}
 
-  def strip_content(%__MODULE__{type: :deferred_result_supplied} = event),
+  defp strip(%__MODULE__{type: :deferred_result_supplied} = event),
     do: %{event | payload: payload(:deferred_result_supplied, event.payload)}
 
-  def strip_content(%__MODULE__{type: :tool_call_delta} = event), do: clear(event, [:fragment])
+  defp strip(%__MODULE__{type: :tool_call_delta} = event), do: clear(event, [:fragment])
 
-  def strip_content(%__MODULE__{type: :server_stopped, payload: %{reason: reason}} = event)
-      when reason in [:idle, :superseded], do: %{event | payload: %{reason: reason}}
+  defp strip(%__MODULE__{type: :server_stopped, payload: %{reason: reason}} = event)
+       when reason in [:idle, :superseded, :stopped], do: %{event | payload: %{reason: reason}}
 
-  def strip_content(%__MODULE__{type: :model_response} = event), do: clear(event, [:response])
-  def strip_content(%__MODULE__{type: :tool_call_started} = event), do: clear(event, [:args])
-  def strip_content(%__MODULE__{type: :tool_call_finished} = event), do: clear(event, [:content])
+  defp strip(%__MODULE__{type: :model_response} = event), do: clear(event, [:response])
+  defp strip(%__MODULE__{type: :tool_call_started} = event), do: clear(event, [:args])
+  defp strip(%__MODULE__{type: :tool_call_finished} = event), do: clear(event, [:content])
 
-  def strip_content(%__MODULE__{type: type} = event)
-      when type in [:run_finished, :run_paused],
-      do: %{event | payload: strip_result(event.payload)}
+  defp strip(%__MODULE__{type: type} = event)
+       when type in [:run_finished, :run_paused],
+       do: %{event | payload: strip_result(event.payload)}
 
-  def strip_content(%__MODULE__{type: type} = event)
-      when type in [:run_failed, :server_request_cancelled],
-      do: %{event | payload: strip_error(event.payload)}
+  defp strip(%__MODULE__{type: type} = event)
+       when type in [:run_failed, :server_request_cancelled],
+       do: %{event | payload: strip_error(event.payload)}
 
-  def strip_content(%__MODULE__{type: type} = event)
-      when type in [
-             :run_step_started,
-             :run_step_finished,
-             :server_request_queued,
-             :session_started,
-             :session_paused,
-             :session_resumed,
-             :session_done,
-             :session_closed,
-             :participant_joined,
-             :participant_left,
-             :session_turn_changed,
-             :shared_state_updated
-           ],
-      do: event
+  defp strip(%__MODULE__{type: type} = event)
+       when type in [
+              :run_step_started,
+              :run_step_finished,
+              :server_request_queued,
+              :session_started,
+              :session_paused,
+              :session_resumed,
+              :session_done,
+              :session_closed,
+              :participant_joined,
+              :participant_left,
+              :session_turn_changed,
+              :shared_state_updated
+            ],
+       do: event
 
-  def strip_content(%__MODULE__{} = event), do: %{event | payload: %{}}
+  defp strip(%__MODULE__{} = event), do: %{event | payload: %{}}
 
   defp clear(event, keys), do: %{event | payload: put_nil(event.payload, keys)}
 
@@ -373,16 +389,39 @@ defmodule ExAgent.Event do
 
   defp strip_result(payload), do: put_nil(payload, @result_content)
 
-  defp strip_error(%{partial: partial} = payload) when is_map(partial),
-    do: %{payload | partial: strip_result(partial)}
+  defp strip_error(payload) when is_map(payload) do
+    case strip_cause(payload) do
+      %{partial: partial} = payload when is_map(partial) ->
+        %{payload | partial: strip_result(partial)}
 
-  defp strip_error(%{result: %{result: result} = outcome} = payload) when is_map(result),
-    do: %{payload | result: %{outcome | result: strip_result(result)}}
+      %{result: %{result: result} = outcome} = payload when is_map(result) ->
+        %{payload | result: %{outcome | result: strip_result(result)}}
 
-  defp strip_error(%{result: %{error: error} = outcome} = payload) when is_map(error),
-    do: %{payload | result: %{outcome | error: strip_error(error)}}
+      %{result: %{error: error} = outcome} = payload when is_map(error) ->
+        %{payload | result: %{outcome | error: strip_error(error)}}
+
+      payload ->
+        payload
+    end
+  end
 
   defp strip_error(payload), do: payload
+
+  # A payload built without `diagnostic` keeps no cause outside the boundary.
+  defp strip_cause(%{reason: _} = error) do
+    diagnostic =
+      case Map.get(error, :diagnostic) do
+        %{type: type} = diagnostic when is_binary(type) ->
+          Map.take(diagnostic, [:type, :provider, :status])
+
+        _ ->
+          %{type: "operation_failed"}
+      end
+
+    %{error | reason: diagnostic}
+  end
+
+  defp strip_cause(error), do: error
 
   @doc "Recommended PubSub topic for an agent (`\"exagent:agent:<id>\"`)."
   @spec agent_topic(String.t() | nil) :: String.t()
@@ -516,21 +555,39 @@ defmodule ExAgent.Event do
 
   defp valid_result_metadata?(:cost_status, value), do: value in [:known, :unknown]
 
-  @doc "Structural error projection, never a dump of live runtime structs."
+  @doc """
+  Structural error projection, never a dump of live runtime structs.
+
+  `reason` is the UI projection: it keeps safe categories and application
+  strings. `diagnostic` is the bounded export form (`%{type: ...}`, plus
+  `provider` and `status` of a request error) that `strip_content/1` puts in
+  place of `reason`.
+  """
   def error_payload(%ExAgent.CheckpointError{} = error) do
     %{
       type: :checkpoint,
       operation: error.operation,
       reason: reason_payload(error.reason),
+      diagnostic: ExAgent.ErrorProjection.diagnostic(error.reason),
       revision: error.revision,
       result: outcome_payload(error.result)
     }
   end
 
   def error_payload(%{__struct__: ExAgent.RunError, reason: reason, partial: partial}),
-    do: %{type: :run, reason: reason_payload(reason), partial: result_payload(partial)}
+    do: %{
+      type: :run,
+      reason: reason_payload(reason),
+      diagnostic: ExAgent.ErrorProjection.diagnostic(reason),
+      partial: result_payload(partial)
+    }
 
-  def error_payload(reason), do: %{type: :runtime, reason: reason_payload(reason)}
+  def error_payload(reason),
+    do: %{
+      type: :runtime,
+      reason: reason_payload(reason),
+      diagnostic: ExAgent.ErrorProjection.diagnostic(reason)
+    }
 
   defp outcome_payload({:ok, result}) when is_map(result),
     do: %{status: :ok, result: result_payload(result)}

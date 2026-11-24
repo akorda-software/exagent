@@ -1,8 +1,10 @@
 defmodule ExAgent.EvalFixtureTest do
   use ExUnit.Case, async: false
-  alias ExAgent.{Eval, Fixture, RequestError}
+  alias ExAgent.{Eval, Fixture, RequestError, Store, Tool}
+  alias ExAgent.Compaction.Summary
+  alias ExAgent.Coordination.Composition
   alias ExAgent.Eval.{Case, Report}
-  alias ExAgent.Message.Part
+  alias ExAgent.Message.{Part, Request}
   alias ExAgent.Models.Test
 
   @tag :tmp_dir
@@ -268,5 +270,516 @@ defmodule ExAgent.EvalFixtureTest do
     on_exit(fn -> if old, do: System.put_env("CI", old), else: System.delete_env("CI") end)
     System.put_env("CI", "true")
     assert Mix.Tasks.Exagent.Eval.execute(["--record"]) == 2
+  end
+
+  defp mix_eval(args, suite) do
+    Mix.Tasks.Exagent.Eval.execute(args)
+  after
+    :code.delete(suite)
+    :code.purge(suite)
+  end
+
+  defp deny_all do
+    Fixture.deny_live_models(allow: [])
+    on_exit(&Fixture.allow_live_models/0)
+  end
+
+  defp fixture_miss?(
+         {:model_request_failed, %RequestError{provider: :fixture, reason: {:fixture_miss, _}}}
+       ),
+       do: true
+
+  defp fixture_miss?(_), do: false
+
+  defp tool_call(name, id), do: %Part.ToolCall{tool_name: name, tool_call_id: id, args: %{}}
+
+  @tag :tmp_dir
+  test "deterministic run and grading failures are recorded; the pass-rate gate decides replay",
+       %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/failing_eval.exs", """
+      defmodule FailingCasesSuite do
+        use ExAgent.Eval.Suite, name: "failing"
+        def cases, do: for(n <- ~w(good bad ungraded), do: ExAgent.Eval.Case.new(n, n))
+        def evaluators do
+          [ExAgent.Eval.evaluator("grade", fn o ->
+            if o.output == "ungraded", do: {:error, "unparseable grade"}, else: true
+          end)]
+        end
+        def target(_) do
+          fn input, opts ->
+            validators = if input == "bad", do: [fn _, _ -> {:retry, "no"} end], else: []
+            ExAgent.new(model: %ExAgent.Models.Test{label: input}, output_validators: validators, output_retries: 0)
+            |> ExAgent.run(input, opts)
+          end
+        end
+      end
+      """)
+
+      assert mix_eval(~w(--record --allow-ci-record --min-pass-rate 0.3), FailingCasesSuite) == 0
+      assert length(Path.wildcard("evals/fixtures/*.json")) == 3
+      assert mix_eval(~w(--min-pass-rate 0.3), FailingCasesSuite) == 0
+      assert mix_eval([], FailingCasesSuite) == 1
+
+      # record_missing cannot read a cassette: a fixture error, not a gate failure.
+      [path | _] = Path.wildcard("evals/fixtures/*.json")
+      File.write!(path, Jason.encode!(%{Jason.decode!(File.read!(path)) | "version" => 2}))
+
+      assert mix_eval(
+               ~w(--record-missing --allow-ci-record --min-pass-rate 0.0 --save r.json),
+               FailingCasesSuite
+             ) == 2
+
+      assert "not_written" in for(
+               r <- Jason.decode!(File.read!("r.json"))["results"],
+               do: r["fixture"]
+             )
+    end)
+  end
+
+  @tag :tmp_dir
+  test "a live request the replay guard denies fails the run with exit 2 even when absorbed",
+       %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/grader_eval.exs", """
+      defmodule DeniedGraderSuite do
+        use ExAgent.Eval.Suite, name: "grader"
+        def cases, do: [ExAgent.Eval.Case.new("one", "a")]
+        def target(_), do: ExAgent.new(model: %ExAgent.Models.Test{label: "x"})
+        def evaluators do
+          grader = ExAgent.new(model: %ExAgent.Models.Test{label: "PASS"})
+          [ExAgent.Eval.evaluator("grader", fn o ->
+            case ExAgent.run(grader, "grade: " <> o.output) do
+              {:ok, %{output: out}} -> out == "PASS"
+              {:error, _} -> {:error, "grader unavailable"}
+            end
+          end)]
+        end
+      end
+      """)
+
+      assert mix_eval(~w(--record --allow-ci-record), DeniedGraderSuite) == 0
+      deny_all()
+      denials = Fixture.denials()
+      assert mix_eval(~w(--min-pass-rate 0.0), DeniedGraderSuite) == 2
+      assert Fixture.denials() == denials + 1
+    end)
+  end
+
+  @tag :tmp_dir
+  test "a custom model-backed evaluator replays through the outcome fixture", %{tmp_dir: dir} do
+    owner = self()
+    grader = ExAgent.new(model: %Test{script: [fn _, _ -> send(owner, :graded) && "PASS" end]})
+
+    evaluator =
+      Eval.evaluator("grader", fn o ->
+        ExAgent.run!(grader, "grade: " <> o.output, fixture: o.fixture) == "PASS"
+      end)
+
+    for mode <- [:record, :replay] do
+      if mode == :replay, do: deny_all()
+      target = ExAgent.new(model: %Test{label: "x"})
+      opts = [evaluators: [evaluator], fixtures: [dir: dir, mode: mode]]
+
+      assert [%{passed: true, fixture: ^mode}] =
+               Eval.run(target, [Case.new("one", "a")], opts).results
+    end
+
+    assert_received :graded
+    refute_received :graded
+  end
+
+  @tag :tmp_dir
+  test "a target that bypasses the fixture is not written", %{tmp_dir: dir} do
+    agent = ExAgent.new(model: %Test{label: "x"})
+    target = fn input, _opts -> ExAgent.run(agent, input) end
+    report = Eval.run(target, [Case.new("one", "a")], fixtures: [dir: dir, mode: :record])
+
+    assert [
+             %{
+               fixture: :not_written,
+               passed: false,
+               error:
+                 {:model_request_failed,
+                  %RequestError{provider: :fixture, reason: :fixture_bypassed}}
+             }
+           ] = report.results
+
+    assert Path.wildcard(Path.join(dir, "*.json")) == []
+  end
+
+  @tag :tmp_dir
+  test "workflow root_options fixture records and replays every step", %{tmp_dir: dir} do
+    owner = self()
+    start_supervised!({Store.ETS, table: __MODULE__})
+    ref = &%{"id" => &1, "version" => "1"}
+
+    codec = %{
+      dump: fn m -> {:ok, %{"index" => m.index}} end,
+      load: fn m, data -> {:ok, %{m | index: data["index"]}} end
+    }
+
+    steps =
+      for id <- ~w(A B) do
+        model = %Test{script: [fn _, _ -> send(owner, {:step, id}) && "out " <> id end]}
+
+        %{
+          id: id,
+          agent: ExAgent.new(model: model),
+          definition: ref.(id),
+          policy: ref.("policy"),
+          model_ref: ref.("model"),
+          output_ref: ref.("output"),
+          model_codec: codec
+        }
+      end
+
+    definition = Composition.new(id: "wf", version: "1", steps: steps)
+
+    config = fn id ->
+      %{
+        store: Store.scoped({Store.ETS, __MODULE__}, "eval-fixture"),
+        id: id,
+        policy: ref.("policy"),
+        durability: :ephemeral,
+        expires_at: nil,
+        lease_ms: 60_000
+      }
+    end
+
+    path = Path.join(dir, "wf.json")
+    {:ok, f} = Fixture.open(path, mode: :record)
+
+    assert {:ok, recorded} =
+             Composition.run(definition, "go",
+               continuation: config.("rec"),
+               root_options: [fixture: f]
+             )
+
+    assert {:ok, %{recorded: 2}} = Fixture.close(f)
+    assert_received {:step, "A"}
+    assert_received {:step, "B"}
+    deny_all()
+    {:ok, f} = Fixture.open(path)
+
+    assert {:ok, replayed} =
+             Composition.run(definition, "go",
+               continuation: config.("rep"),
+               root_options: [fixture: f]
+             )
+
+    assert replayed.output == recorded.output
+    assert {:ok, %{hits: 2, misses: 0}} = Fixture.close(f)
+    refute_received {:step, _}
+  end
+
+  @tag :tmp_dir
+  test "approver reviews record and replay through the run's fixture and fail closed on a miss",
+       %{tmp_dir: dir} do
+    owner = self()
+    reviewer = %Test{script: [fn _, _ -> send(owner, :reviewed) && "ALLOW fine" end]}
+    approve = ExAgent.Judge.approver(model: reviewer, policy: "Writes are fine.")
+
+    write =
+      Tool.new(
+        name: "write",
+        parameters_json_schema: %{type: "object"},
+        call: fn _, _ -> "ok" end
+      )
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, [tool_call("write", "w1")]}, "done"]},
+        tools: [write]
+      )
+
+    opts = [permissions: ExAgent.Permissions.new!(rules: [{"write", :ask}]), approve: approve]
+    path = Path.join(dir, "approve.json")
+    {:ok, f} = Fixture.open(path, mode: :record)
+    assert {:ok, %{output: "done"}} = ExAgent.run(agent, "go", [fixture: f] ++ opts)
+    assert {:ok, %{recorded: 3}} = Fixture.close(f)
+    assert_received :reviewed
+    deny_all()
+    {:ok, f} = Fixture.open(path)
+    assert {:ok, %{output: "done"}} = ExAgent.run(agent, "go", [fixture: f] ++ opts)
+    assert {:ok, %{hits: 3, misses: 0}} = Fixture.close(f)
+    refute_received :reviewed
+
+    # A changed policy misses: the run fails instead of escalating to a denial.
+    changed = Keyword.put(opts, :approve, ExAgent.Judge.approver(model: reviewer, policy: "No."))
+    {:ok, f} = Fixture.open(path)
+
+    assert {:error, %{reason: {:tool_approval_failed, "write", {:exit, reason}}}} =
+             ExAgent.run(agent, "go", [fixture: f] ++ changed)
+
+    assert fixture_miss?(reason)
+    Fixture.close(f)
+
+    assert {:model_request_failed, %RequestError{provider: :fixture, reason: :live_model_denied}} =
+             catch_exit(approve.(tool_call("write", "w2")))
+
+    refute_received :reviewed
+  end
+
+  @tag :tmp_dir
+  test "a compaction summarizer run replays through the calling run's fixture", %{tmp_dir: dir} do
+    owner = self()
+
+    summarizer =
+      ExAgent.new(model: %Test{script: [fn _, _ -> send(owner, :summarized) && "S" end]})
+
+    compaction =
+      ExAgent.Compaction.capability(Summary,
+        threshold_tokens: 50,
+        keep_recent: 4,
+        summarize: fn old -> ExAgent.run!(summarizer, "summarize #{length(old)}") end
+      )
+
+    agent = ExAgent.new(model: %Test{label: "done"}, capabilities: [compaction])
+    history = for i <- 1..20, do: %Request{parts: [%Part.User{content: "turn #{i} lorem ipsum"}]}
+    path = Path.join(dir, "compaction.json")
+    {:ok, f} = Fixture.open(path, mode: :record)
+
+    assert {:ok, %{output: "done"}} =
+             ExAgent.run(agent, "go", fixture: f, message_history: history)
+
+    assert {:ok, %{recorded: 2}} = Fixture.close(f)
+    assert_received :summarized
+    deny_all()
+    {:ok, f} = Fixture.open(path)
+
+    assert {:ok, %{output: "done"}} =
+             ExAgent.run(agent, "go", fixture: f, message_history: history)
+
+    assert {:ok, %{hits: 2, misses: 0}} = Fixture.close(f)
+    refute_received :summarized
+  end
+
+  @tag :tmp_dir
+  test "fixture review failures are never accepted or absorbed", %{tmp_dir: dir} do
+    reviewed = fn criteria ->
+      validator =
+        ExAgent.Judge.output_validator(
+          model: %Test{label: "PASS"},
+          criteria: criteria,
+          on_error: :accept
+        )
+
+      ExAgent.new(model: %Test{label: "x"}, output_validators: [validator])
+    end
+
+    path = Path.join(dir, "validator.json")
+    {:ok, f} = Fixture.open(path, mode: :record)
+    {:ok, _} = ExAgent.run(reviewed.("a"), "go", fixture: f)
+    {:ok, _} = Fixture.close(f)
+    {:ok, f} = Fixture.open(path)
+
+    assert {:error, %{reason: {:output_validation_failed, {:judge_failed, reason}}}} =
+             ExAgent.run(reviewed.("b"), "go", fixture: f)
+
+    assert fixture_miss?(reason)
+    Fixture.close(f)
+
+    # A tool absorbs its child's miss; the first miss still decides the attempt.
+    helper = ExAgent.new(model: %Test{label: "helped"})
+
+    ask =
+      Tool.new(
+        name: "ask",
+        takes_ctx: true,
+        parameters_json_schema: %{"type" => "object"},
+        call: fn ctx, _ ->
+          _ = ExAgent.run_child(ctx, helper, :persistent_term.get({__MODULE__, :prompt}))
+          {:ok, "noted"}
+        end
+      )
+
+    on_exit(fn -> :persistent_term.erase({__MODULE__, :prompt}) end)
+
+    target =
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, [tool_call("ask", "a1")]}, "done"]},
+        tools: [ask]
+      )
+
+    runs =
+      for {prompt, mode} <- [{"v1", :record}, {"v2", :replay}] do
+        :persistent_term.put({__MODULE__, :prompt}, prompt)
+        Eval.run(target, [Case.new("absorbed", "go")], fixtures: [dir: dir, mode: mode])
+      end
+
+    assert [[%{passed: true}], [%{passed: false, error: error}]] = Enum.map(runs, & &1.results)
+    assert fixture_miss?(error)
+  end
+
+  @tag :tmp_dir
+  test "the fingerprint includes the static model binding and excludes the timeout", %{
+    tmp_dir: dir
+  } do
+    owner = self()
+
+    transport = fn request ->
+      send(owner, :http)
+
+      body = %{
+        "id" => "fx",
+        "model" => "fingerprint-fixture",
+        "choices" => [
+          %{
+            "index" => 0,
+            "message" => %{"role" => "assistant", "content" => "old answer"},
+            "finish_reason" => "stop"
+          }
+        ],
+        "usage" => %{"prompt_tokens" => 1, "completion_tokens" => 1}
+      }
+
+      {request,
+       Req.Response.new(
+         status: 200,
+         headers: [{"content-type", "application/json"}],
+         body: Jason.encode!(body)
+       )}
+    end
+
+    agent = fn model_opts, timeout ->
+      model =
+        [
+          model: %{
+            provider: :openrouter,
+            id: "fingerprint-fixture",
+            capabilities: %{
+              tools: %{enabled: true},
+              reasoning: %{enabled: true, effort: %{supported: true, values: ["low", "high"]}}
+            },
+            extra: %{wire: %{protocol: "openai_chat"}}
+          },
+          api_key: "synthetic",
+          base_url: "https://fixture.invalid/v1",
+          profile: :openrouter_chat_tools_v1,
+          reasoning_mode: :enabled,
+          reasoning_effort: "low",
+          provider_options: [openrouter_provider: %{only: ["anthropic"], allow_fallbacks: false}],
+          http_options: [adapter: ExAgent.Test.ReqTransport.bind(transport)]
+        ]
+        |> Keyword.merge(model_opts)
+        |> ExAgent.Models.ReqLLM.new()
+
+      ExAgent.new(model: model, model_settings: [timeout: timeout])
+    end
+
+    path = Path.join(dir, "binding.json")
+    {:ok, f} = Fixture.open(path, mode: :record)
+    {:ok, _} = ExAgent.run(agent.([], 10_000), "go", fixture: f)
+    {:ok, _} = Fixture.close(f)
+    assert_received :http
+    {:ok, f} = Fixture.open(path)
+    assert {:ok, %{output: "old answer"}} = ExAgent.run(agent.([], 20_000), "go", fixture: f)
+    {:ok, _} = Fixture.close(f)
+
+    for changed <- [
+          [reasoning_effort: "high"],
+          [base_url: "https://other.invalid/v1"],
+          [provider_options: [openrouter_provider: %{only: ["openai"], allow_fallbacks: true}]]
+        ] do
+      {:ok, f} = Fixture.open(path)
+      assert {:error, %{reason: reason}} = ExAgent.run(agent.(changed, 10_000), "go", fixture: f)
+      assert fixture_miss?(reason), inspect(changed)
+      Fixture.close(f)
+    end
+
+    refute_received :http
+  end
+
+  test "the reasoning judge tolerates verdict formatting but not other text" do
+    run = fn reply ->
+      judge = Eval.judge(model: %Test{label: reply}, criteria: "correct")
+
+      report =
+        Eval.run(ExAgent.new(model: %Test{label: "x"}), [Case.new("c", "go")],
+          evaluators: [judge]
+        )
+
+      [%{scores: [score]}] = report.results
+      score
+    end
+
+    for reply <- [
+          "Looks right.\n**VERDICT: PASS**",
+          "Fine.\nVERDICT: PASS.",
+          "Fine.\nVerdict: pass"
+        ],
+        do: assert(%{passed: true} = run.(reply), reply)
+
+    for reply <- ["Fine.\nPass rate is fine", "Fine.\nVERDICT: PASS because it is right"],
+        do: assert(%{error: true} = run.(reply), reply)
+  end
+
+  @tag :tmp_dir
+  test "deterministic tool call ids have the shape of live ids", %{tmp_dir: dir} do
+    noop =
+      Tool.new(name: "noop", parameters_json_schema: %{type: "object"}, call: fn _, _ -> "ok" end)
+
+    agent =
+      ExAgent.new(
+        model: %Test{
+          script: [{:tool_calls, [%Part.ToolCall{tool_name: "noop", args: %{}}]}, "done"]
+        },
+        tools: [noop]
+      )
+
+    {:ok, f} = Fixture.open(Path.join(dir, "ids.json"), mode: :record)
+    {:ok, result} = ExAgent.run(agent, "go", fixture: f)
+    {:ok, _} = Fixture.close(f)
+
+    assert [id] =
+             for(
+               %Part.ToolCall{tool_call_id: id} <- ExAgent.Message.parts(result.messages),
+               do: id
+             )
+
+    assert id =~ ~r/\Acall_[A-Za-z0-9_-]{22}\z/
+  end
+
+  @tag :tmp_dir
+  test "a saved report omits reasons on request and loads in a fresh VM", %{tmp_dir: dir} do
+    note = Eval.evaluator("note", fn _ -> {false, String.duplicate("é", 3000)} end)
+    judge = Eval.judge(model: %Test{label: "fine\nVERDICT: PASS"}, criteria: "correct")
+    target = ExAgent.new(model: %Test{label: "x"})
+
+    report =
+      Eval.run(target, [Case.new("one", "go")],
+        evaluators: [note, judge],
+        fixtures: [dir: dir, mode: :record]
+      )
+
+    {:ok, json} = Report.to_json(report)
+    assert Enum.all?(hd(json["results"])["scores"], &(byte_size(&1["reason"] || "") <= 2048))
+    {:ok, private} = Report.to_json(report, reasons: false)
+    assert Enum.all?(hd(private["results"])["scores"], &is_nil(&1["reason"]))
+    path = Path.join(dir, "baseline.json")
+    File.write!(path, Jason.encode!(json))
+
+    paths =
+      Path.join([Mix.Project.build_path(), "lib", "*", "ebin"])
+      |> Path.wildcard()
+      |> Enum.flat_map(&["-pa", &1])
+
+    script = ~S"""
+    {:ok, r} = File.read!(hd(System.argv())) |> Jason.decode!() |> ExAgent.Eval.Report.from_json()
+    IO.puts("LOADED #{r.summary.runs} #{hd(r.results).fixture}")
+    """
+
+    {output, status} =
+      System.cmd(System.find_executable("elixir"), paths ++ ["-e", script, path],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, output
+    assert output =~ "LOADED 1 record"
   end
 end

@@ -1,7 +1,31 @@
 defmodule ExAgent.Fixture do
   @moduledoc """
-  A per-case model cassette. Open in replay mode by default. Close after the
-  last request to commit an explicit recording and release its process.
+  A per-case model cassette, recorded and replayed at the `ExAgent.Model`
+  dispatch, never on the wire.
+
+  Pass an open fixture to `ExAgent.run/3` or `ExAgent.run_stream/3` as
+  `fixture:`. It belongs to the run's execution scope, so every descendant uses
+  it: `ExAgent.run_child/4` (delegation, `ExAgent.Judge.output_validator/1`,
+  Advisor), workflow steps given `root_options: [fixture: f]`, and the runs that
+  an `:approve` callback or a compaction summarizer starts synchronously with
+  `ExAgent.run/3` while the run executes.
+
+  Each request is matched by a SHA-256 fingerprint of its canonical form: the
+  model's system, name and static `ExAgent.Model.continuation_binding/1` (for
+  ReqLLM: endpoint, profile, reasoning mode and effort, routing), the messages
+  without timestamps, identifiers of the run or usage, the instructions, tool
+  definitions, output configuration and every model setting except `:timeout`.
+  Stream and buffered requests share recordings. Equal fingerprints are
+  consumed in recorded order; different ones in any order.
+
+  `:replay` never calls a model. An unrecorded request fails with
+  `%ExAgent.RequestError{provider: :fixture, reason: {:fixture_miss, %{fingerprint: fp, nearest: pointer}}}`.
+  `:record` calls every model and replaces the file on `close/1`;
+  `:record_missing` calls models only for unmatched requests and drops unused
+  entries. A recording whose request fails is not written.
+
+  Close the fixture after the last request to commit a recording and release
+  its process.
   """
   alias ExAgent.{Message, Options}
   alias ExAgent.Continuation.Record
@@ -9,6 +33,7 @@ defmodule ExAgent.Fixture do
   @limit 32 * 1024 * 1024
   @max_entries 1024
   @guard {__MODULE__, :allowed}
+  @ambient {__MODULE__, :ambient}
   defstruct [
     :pid,
     :mode,
@@ -20,34 +45,135 @@ defmodule ExAgent.Fixture do
   ]
 
   @type t :: %__MODULE__{}
+  @type mode :: :replay | :record | :record_missing
+  @type stats :: %{
+          hits: non_neg_integer(),
+          recorded: non_neg_integer(),
+          misses: non_neg_integer(),
+          pruned: non_neg_integer()
+        }
+
   @doc false
   def valid?(%__MODULE__{pid: pid, mode: mode})
       when is_pid(pid) and mode in [:record, :record_missing, :replay], do: Process.alive?(pid)
 
   def valid?(_), do: false
 
+  @doc """
+  Reject every model dispatch outside a fixture, VM-wide, before any IO.
+
+  A model whose module is not in `:allow` fails with
+  `%ExAgent.RequestError{provider: :fixture, reason: :live_model_denied}`.
+  The default allowlist is `ExAgent.Models.Test` and `ExAgent.Models.Fallback`,
+  whose candidates are checked one by one. Replayed requests never reach the
+  guard. Calling it again replaces the allowlist and keeps the count of
+  `denials/0`. Use it in `test_helper.exs` or before a programmatic replay.
+  """
+  @spec deny_live_models(keyword()) :: :ok
   def deny_live_models(opts \\ []) do
     Options.validate!(opts, "deny_live_models", [:allow])
     allow = Keyword.get(opts, :allow, [ExAgent.Models.Test, ExAgent.Models.Fallback])
 
     Options.check!(
-      is_list(allow) and Enum.all?(allow, &is_atom/1),
+      is_list(allow) and Enum.all?(allow, &is_atom(&1)),
       "deny_live_models",
       :allow,
       "model modules"
     )
 
-    :persistent_term.put(@guard, allow)
+    counter =
+      case :persistent_term.get(@guard, nil) do
+        {_, counter} -> counter
+        nil -> :counters.new(1, [:atomics])
+      end
+
+    :persistent_term.put(@guard, {allow, counter})
   end
 
+  @doc "Remove the guard of `deny_live_models/1` and reset `denials/0`."
+  @spec allow_live_models() :: :ok
   def allow_live_models do
     :persistent_term.erase(@guard)
     :ok
   end
 
-  @doc false
-  def allowed, do: :persistent_term.get(@guard, nil)
+  @doc """
+  The number of model dispatches the guard rejected since
+  `deny_live_models/1` first installed it (`0` without a guard).
+  """
+  @spec denials() :: non_neg_integer()
+  def denials do
+    case :persistent_term.get(@guard, nil) do
+      {_, counter} -> :counters.get(counter, 1)
+      nil -> 0
+    end
+  end
 
+  @doc false
+  def allowed do
+    case :persistent_term.get(@guard, nil) do
+      {allow, _} -> allow
+      nil -> nil
+    end
+  end
+
+  @doc false
+  def denied do
+    with {_, counter} <- :persistent_term.get(@guard, nil), do: :counters.add(counter, 1, 1)
+    :ok
+  end
+
+  # A callback the runtime invokes synchronously (an approval or a compaction
+  # summarizer) inherits the fixture of the calling run for the root runs it
+  # starts with ExAgent.run/3 or run_stream/3.
+  @doc false
+  def with_ambient(nil, fun), do: fun.()
+
+  def with_ambient(%__MODULE__{} = f, fun) do
+    previous = Process.put(@ambient, f)
+
+    try do
+      fun.()
+    after
+      if previous, do: Process.put(@ambient, previous), else: Process.delete(@ambient)
+    end
+  end
+
+  @doc false
+  def inherit(opts) do
+    with false <- Keyword.has_key?(opts, :fixture),
+         %__MODULE__{} = f <- Process.get(@ambient),
+         true <- valid?(f) do
+      Keyword.put(opts, :fixture, f)
+    else
+      _ -> opts
+    end
+  end
+
+  @doc """
+  Open the cassette at `path`.
+
+  Options:
+
+    * `:mode` — `:replay` (default), `:record` or `:record_missing`. Replay and
+      `:record_missing` read the file; `:record` ignores it and replaces it on
+      `close/1`. A missing file is `{:error, :fixture_missing}` in replay.
+    * `:case` — the case name stored in the file and checked on reading
+      (default `Path.basename(path)`). A file of another case is
+      `{:error, :invalid_fixture}`.
+    * `:store_requests` — also store each canonical request, after
+      `:redact_request`, so a miss reports the JSON Pointer where it differs
+      from the nearest recording (default `false`: fingerprints only).
+    * `:redact_request` — `(map -> map)` applied to the canonical request before
+      its fingerprint, when recording and when replaying.
+    * `:redact_response` — `(ExAgent.Message.Response.t() -> ExAgent.Message.Response.t())`
+      applied when recording, before the run sees the response.
+
+  Other errors: `{:unsupported_fixture_version, v}`, `{:fixture_limit, :bytes}`
+  above 32 MiB, `{:fixture_limit, :interactions}` above 1,024 entries per attempt.
+  Unknown options or invalid values raise `ArgumentError`.
+  """
+  @spec open(Path.t(), keyword()) :: {:ok, t()} | {:error, term()}
   def open(path, opts \\ []) do
     Options.validate!(opts, "Fixture.open", [
       :mode,
@@ -87,6 +213,7 @@ defmodule ExAgent.Fixture do
                hits: 0,
                recorded: 0,
                misses: 0,
+               failures: %{},
                failed: false
              }
            end) do
@@ -182,6 +309,26 @@ defmodule ExAgent.Fixture do
   @doc false
   def abort(f), do: Agent.update(f.pid, &%{&1 | failed: true})
 
+  # The first replay failure of an attempt's section and how many entries the
+  # attempt used there, for Eval's report.
+  @doc false
+  def status(f, attempt, section \\ "interactions") do
+    Agent.get(f.pid, fn s ->
+      %{
+        failure: Map.get(s.failures, {attempt, section}),
+        entries: length(get_in(s.used, [attempt, section]) || [])
+      }
+    end)
+  end
+
+  @doc """
+  Release the fixture. A recording mode writes the file atomically, unless a
+  recorded request failed or an entry limit was reached (`{:error, :not_written}`
+  or `{:error, {:fixture_limit, :bytes}}`; the previous file is kept). Returns
+  the counts of replayed (`hits`), newly `recorded` and unmatched (`misses`)
+  requests, and the entries `pruned` by `:record_missing`.
+  """
+  @spec close(t()) :: {:ok, stats()} | {:error, term()}
   def close(f) do
     s = Agent.get(f.pid, & &1)
     Agent.stop(f.pid)
@@ -243,10 +390,12 @@ defmodule ExAgent.Fixture do
 
       case Enum.find_index(entries, &(&1["fingerprint"] == fp)) do
         nil when f.mode == :replay ->
-          {{:error,
+          reason =
             {:fixture_miss,
-             %{fingerprint: fp, nearest: nearest(req, get_in(s.original, path) || [])}}},
-           %{s | misses: s.misses + 1}}
+             %{fingerprint: fp, nearest: nearest(req, get_in(s.original, path) || [])}}
+
+          failures = Map.put_new(s.failures, {f.attempt, f.section}, reason)
+          {{:error, reason}, %{s | misses: s.misses + 1, failures: failures}}
 
         nil ->
           {:record, %{s | misses: s.misses + 1}}

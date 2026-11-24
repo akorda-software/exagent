@@ -32,6 +32,7 @@ defmodule ExAgent.Coordination do
           status: step_status(),
           input: term(),
           output: term(),
+          output_name: String.t() | nil,
           output_omitted: map() | nil,
           error: portable_error() | nil,
           messages: [ExAgent.Message.t()]

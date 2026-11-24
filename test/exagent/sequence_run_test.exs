@@ -2,7 +2,7 @@ defmodule ExAgent.SequenceRunTest do
   use ExUnit.Case, async: false
   alias ExAgent.Coordination.Composition
   alias ExAgent.Continuation.Record, as: ContinuationRecord
-  alias ExAgent.{Continuation, Message, RunError, Store, UsageLimits}
+  alias ExAgent.{Continuation, Message, Output, RunError, Store, UsageLimits}
   alias ExAgent.Message.{Part, Usage}
   require Record
   Record.defrecordp(:span, Record.extract(:span, from_lib: "opentelemetry/include/otel_span.hrl"))
@@ -131,11 +131,15 @@ defmodule ExAgent.SequenceRunTest do
 
     assert Enum.sort(Map.keys(Map.from_struct(result))) ==
              Enum.sort(
-               ~w(status output output_omitted steps run_id root_run_id usage usage_status request_count tool_calls cost_cents cost_status continuation continuation_checkpoint attempt_id error_step_id error_phase)a
+               ~w(status output output_omitted steps run_id root_run_id usage usage_status request_count tool_calls cost_cents cost_status continuation continuation_checkpoint max_checkpoint_bytes continuation_retention historical_uncertainty effect_attempts attempt_id error_step_id error_phase)a
              )
 
     assert Enum.sort(Map.keys(hd(result.steps))) ==
-             Enum.sort(~w(id index run_id status input output output_omitted error messages)a)
+             Enum.sort(
+               ~w(id index run_id status input output output_name output_omitted error messages)a
+             )
+
+    assert Enum.all?(result.steps, &is_nil(&1.output_name))
 
     assert result.request_count == 3 and result.tool_calls == 0
     assert Enum.map(result.steps, & &1.input) == ["initial", "A output", "B output"]
@@ -1002,6 +1006,104 @@ defmodule ExAgent.SequenceRunTest do
     assert record["revision"] == result.continuation.revision
     refute_receive :forbidden_effect
     refute_receive {:io, "C", _}
+  end
+
+  test "a step without steps left is confirmed failed; an unknown model outcome keeps its claim",
+       c do
+    owner = self()
+
+    tool =
+      ExAgent.Tool.new(
+        name: "effect",
+        takes_ctx: false,
+        parameters_json_schema: %{"type" => "object"},
+        call: fn _ ->
+          send(owner, :effect)
+          {:ok, "raw"}
+        end
+      )
+
+    call = &{:tool_calls, [%Part.ToolCall{tool_name: "effect", tool_call_id: &1, args: %{}}]}
+
+    exhausted =
+      ExAgent.new(model: %ExAgent.Models.Test{script: [call.("a"), call.("b")]}, tools: [tool])
+
+    unknown = [call.("a"), fn _, _ -> raise "provider down" end]
+
+    for {id, agent} <- [
+          {"steps", %{exhausted | max_steps: 1}},
+          {"model", ExAgent.new(model: %ExAgent.Models.Test{script: unknown}, tools: [tool])}
+        ] do
+      steps = List.update_at(c.definition.steps, 0, &%{&1 | agent: agent})
+      definition = Composition.new(id: "sequence", version: "1", steps: steps)
+      config = %{c.config | id: id}
+
+      assert {:error, %RunError{reason: reason, partial: result}} =
+               Composition.run(definition, "initial", continuation: config)
+
+      assert_receive :effect
+      refute_receive :effect
+      assert result.error_step_id == "A" and result.error_phase == :execute
+      {:ok, record} = Store.load_record(c.store, :agent, id)
+      assert :ok = ContinuationRecord.validate(record, {"sequence-api", :agent, id})
+      [first | _] = result.steps
+
+      if id == "steps" do
+        assert reason == {:max_steps_exceeded, 1} and first.status == :failed
+        assert first.error == Continuation.ToolEvidence.steps_error10(1)
+        assert record["execution"]["state"] == "failed"
+        restore = Map.put(config, :definition, %{"id" => "sequence", "version" => "1"})
+
+        assert {:error, %RunError{reason: {:workflow_failed, error}}} =
+                 Composition.resume(definition, result.continuation, continuation: restore)
+
+        assert error == first.error
+      else
+        # No terminal write without a certified cause; nothing is replayed.
+        assert {:model_request_failed, _} = reason
+        assert first.status == :running and record["execution"]["state"] == "claimed"
+      end
+    end
+  end
+
+  test "a step's selected output-union branch is projected live and on reread", c do
+    union = [Output.tool(ExAgent.CompositionOutputSuccessFixture.Output, name: "count"), :text]
+
+    steps =
+      Enum.map(c.definition.steps, fn
+        %{id: "C"} = step ->
+          %{
+            step
+            | agent:
+                ExAgent.new(
+                  output: union,
+                  model: %ExAgent.Models.Test{
+                    script: [
+                      {:tool_calls,
+                       [
+                         %Part.ToolCall{
+                           tool_name: "count",
+                           tool_call_id: "c",
+                           args: %{"count" => 2}
+                         }
+                       ]}
+                    ]
+                  }
+                )
+          }
+
+        step ->
+          step
+      end)
+
+    definition = Composition.new(id: "sequence", version: "1", steps: steps)
+    assert {:ok, result} = Composition.run(definition, "initial", continuation: c.config)
+    assert result.output == %{"count" => 2}
+    assert Enum.map(result.steps, & &1.output_name) == [nil, nil, "count"]
+    restore_config = Map.put(c.config, :definition, %{"id" => "sequence", "version" => "1"})
+
+    assert {:ok, ^result} =
+             Composition.resume(definition, result.continuation, continuation: restore_config)
   end
 
   test "omitted final output is an error although the durable cursor is completed", c do

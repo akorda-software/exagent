@@ -75,7 +75,7 @@ Es idempotente: una segunda ejecución no cambia nada. Pasos:
    `Store.scoped({Store.Postgres, MyApp.Repo}, ns)`), `pubsub/0`, `namespace(scope)` y
    `server_options(key)` para F3.
 4. Añade `{ExAgent.Conversations, name: MyApp.Agents.Conversations, server: {MyApp.Agents,
-   :server_options, []}}` en `application.ex`, después del Repo y del PubSub.
+   :server_options, []}}` en `application.ex`, justo después del Repo y antes de Oban. Un `MyApp.Agents` existente sin `server_options/1` es un issue.
 5. Con Oban, añade la cola `exagent: 4`. Sin Oban, avisa de `mix igniter.install oban`.
 6. Sin Repo, configura `store: :ets` y emite un aviso de «efímero».
 
@@ -123,8 +123,9 @@ Requiere el instalador y Oban. `--model` (por defecto el ejemplo de K7), `--scop
   navegador.
 - **Worker.** Resuelve el propietario y el namespace desde su tabla (la referencia no autoriza) y
   ejecuta `Conversations.call(…, &Server.resume(&1, opts), create: false)`. `:busy` → `{:snooze,
-  5}`; registro terminal → `:ok` (entrega duplicada); otro error → `{:cancel, reason}` con
-  `max_attempts: 1`, como en la receta. Tras reiniciar la VM, la siguiente entrega reactiva la
+  5}`; registro terminal → `:ok` (entrega duplicada); `:unavailable`, `{:start_failed, _}` y
+  `{:restore_failed, _}` → `{:error, reason}`, que Oban reintenta con backoff (`max_attempts:
+  20`; la reentrega es segura bajo C7); otro error → `{:cancel, reason}`. Tras reiniciar la VM, la siguiente entrega reactiva la
   conversación desde el Store.
 
 ```elixir

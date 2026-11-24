@@ -2266,19 +2266,12 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, reply, next}
   end
 
-  defp handle10({:failed, _run}, {owner, _}, %{owner: owner, workers: workers} = s)
-       when map_size(workers) == 0 do
-    if Frame.call_fatal_closable10?(s.record) do
-      {reply, next} = write10(s, "finish", %{"elapsed_ms" => elapsed(s)})
-      {:reply, reply, next}
-    else
-      # No error string authorizes a terminal write. Ambiguous effects/control
-      # retain their exact checkpoint for explicit administrative recovery.
-      {:reply, :ok, s}
+  defp handle10({:failed, run}, from, s) do
+    case fail_node10(s, run) do
+      {:ok, next} -> failed10(from, next)
+      {error, next} -> {:reply, error, next}
     end
   end
-
-  defp handle10({:failed, _}, _, s), do: {:reply, :ok, s}
 
   defp handle10({:pause, run, _parts}, _, s) do
     {reply, next} =
@@ -2375,6 +2368,43 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp handle10(_, _, s), do: {:reply, {:error, :unsupported_operation}, s}
+
+  defp failed10({owner, _}, %{owner: owner, workers: workers} = s)
+       when map_size(workers) == 0 do
+    if Frame.call_fatal_closable10?(s.record) do
+      {reply, next} = write10(s, "finish", %{"elapsed_ms" => elapsed(s)})
+      {:reply, reply, next}
+    else
+      # No error string authorizes a terminal write. Ambiguous effects/control
+      # retain their exact checkpoint for explicit administrative recovery.
+      {:reply, :ok, s}
+    end
+  end
+
+  defp failed10(_, s), do: {:reply, :ok, s}
+
+  # A step at its request boundary without steps left fails the same way on
+  # every resume. Only that persisted state is certified; other failures keep
+  # their checkpoint, as above.
+  defp fail_node10(s, run) do
+    root = root10(s)
+    node = root["children"][run.run_id]
+    frame = node["frame"]
+
+    if s.record["execution"]["state"] == "claimed" and is_nil(root["frontier"]["fatal"]) and
+         node["link"]["kind"] == "step" and node["status"] == "running" and
+         frame["cursor"] == "request" and is_integer(frame["run_step"]) and
+         frame["run_step"] >= frame["limits"]["max_steps"] and drained10(s, run.run_id) == :ok do
+      case write10(s, "node_fail", %{"node_id" => run.run_id}) do
+        {:ok, next} -> {:ok, next}
+        # The dry run did not certify the node: nothing was written.
+        {_, ^s} -> {:ok, s}
+        other -> other
+      end
+    else
+      {:ok, s}
+    end
+  end
 
   # Frame10/11 certify every model request of a node against its canonical
   # history and one tools and settings binding shared by all its requests. A

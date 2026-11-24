@@ -94,11 +94,11 @@ defmodule ExAgent.ContinuationApprovalTest do
           nil
 
         cursor ->
-          query = %{
+          query = [
             limit: 1,
             status: :pending,
             after: if(cursor == :first, do: nil, else: cursor)
-          }
+          ]
 
           {:ok, page} = Continuation.list_runs(store, query)
           {page, page.cursor}
@@ -122,14 +122,18 @@ defmodule ExAgent.ContinuationApprovalTest do
     assert Enum.sort(Enum.map(runs, & &1.id)) == ["conversation", "unstarted"]
     assert {:ok, [request]} = Continuation.pending(store, "conversation")
     assert {:ok, _} = Continuation.decide(store, request, :deny, host())
-    assert {:ok, %{runs: []}} = Continuation.list_runs(store, %{status: :pending})
+    assert {:ok, %{runs: []}} = Continuation.list_runs(store, status: :pending)
 
     # A denial resolves the call; the run itself continues.
     assert {:ok, %{runs: [%{id: "conversation", status: :approved, pending: 0}]}} =
-             Continuation.list_runs(store, %{status: :approved})
+             Continuation.list_runs(store, status: :approved)
 
-    for invalid <- [%{status: "pending"}, %{limit: 101}, %{order: :desc}, []] do
-      assert {:error, :invalid_scan} = Continuation.list_runs(store, invalid)
+    invalid = [[status: "pending"], [limit: 101], [after: 1], [order: :desc], %{limit: 1}]
+
+    scans = [&Continuation.list_runs/2, &Continuation.prune_page(&1, 1, "host", &2)]
+
+    for opts <- invalid, scan <- scans do
+      assert_raise ArgumentError, fn -> scan.(store, opts) end
     end
   end
 
