@@ -1501,6 +1501,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
 
 ## 12. Registro de decisiones
 
+### 2026-11-24 — Demo de aprobación completa (K6 C6)
+- **Problema:** `approval_demo` solo aprobaba o denegaba una nota; C6 exige editar, denegar con mensaje y aportar un resultado tras reiniciar, y no había comprobación sin navegador.
+- **Decisión:** un lote guionizado con dos tools `requires_approval` y una diferida `:external`; los formularios y el selftest comparten `ApprovalDemo.Reviews`; la escritura que deja el run listo y su wake-up de Oban van en una transacción. El selftest reinicia VM y PostgreSQL entre las decisiones y el resultado.
+- **Alternativas:** `Phoenix.LiveViewTest` (exige `lazy_html`, con un NIF que se descarga fuera de hex.pm); `curl` (LiveView necesita websocket).
+- **Impacto y migración:** solo la demo (directorio y marcador nuevos). Sin cambios de librería ni de formatos.
+- **Evidencia:** `EXAGENT_DEMO_SELFTEST=1 bash examples/approval_demo/run.sh` (exit 0; una fase fallida da exit 1) y un recorrido por el websocket real del LiveView con reinicios del lanzador.
+
 ### 2026-11-24 — Documentación de la 3.0 (ola 2)
 - **Problema:** README de 681 líneas que duplicaba las guías, textos de 2.x que contradecían la 3.0, jerga interna en docs de usuario y guías con forma de registro de QA.
 - **Decisión:** el README es la entrada breve y el moduledoc de `ExAgent`; las guías enseñan tareas y los moduledocs son la referencia contractual. El contrato de resultado y las reglas de opciones viven en una sola fuente (getting-started). La migración presenta primero 2.x → 3.0. Los estados del registro de Continuation (ciclo de vida) se distinguen de los estados de resultado de una run (`:succeeded | :paused | :failed | :cancelled`).

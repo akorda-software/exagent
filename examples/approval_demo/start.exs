@@ -16,5 +16,15 @@ Mix.install(
 )
 
 Code.require_file("demo.exs", __DIR__)
-ApprovalDemo.start()
-Process.sleep(:infinity)
+
+case System.get_env("EXAGENT_DEMO_SELFTEST") do
+  nil ->
+    ApprovalDemo.start()
+    Process.sleep(:infinity)
+
+  phase ->
+    Logger.configure(level: :warning)
+    Code.require_file("selftest.exs", __DIR__)
+    ApprovalDemo.start()
+    System.halt(ApprovalDemo.SelfTest.run(phase))
+end

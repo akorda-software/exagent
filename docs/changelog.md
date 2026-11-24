@@ -105,6 +105,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   an earlier run returns `:stale_request`; authorizer targets come from the
   record. `list_runs/2` and `prune_page/4` take keyword options and raise
   `ArgumentError` on invalid options.
+- `examples/approval_demo` edits a call's arguments, denies another with a
+  message the scripted model reflects, and supplies a deferred `:external`
+  result after a launcher restart. `EXAGENT_DEMO_SELFTEST=1 bash
+  examples/approval_demo/run.sh` checks the walkthrough without a browser. Use a
+  fresh `EXAGENT_DEMO_DIR`: directories from the earlier demo are refused.
 
 ### Generated chat and evaluation
 

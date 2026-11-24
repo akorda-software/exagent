@@ -1,7 +1,18 @@
 #!/usr/bin/env bash
 set -eu
+if [[ ${EXAGENT_DEMO_SELFTEST:-} == 1 ]]; then
+  # Two launcher runs on a fresh directory: the second restarts the VM and the
+  # database between the decisions and the deferred result.
+  EXAGENT_DEMO_DIR=$(mktemp -d)
+  export EXAGENT_DEMO_DIR
+  trap 'rm -rf "$EXAGENT_DEMO_DIR"' EXIT
+  EXAGENT_DEMO_SELFTEST=pause bash "$0"
+  EXAGENT_DEMO_SELFTEST=resume bash "$0"
+  echo "Self-test passed"
+  exit 0
+fi
 # The same directory resumes the same demo across application and DB restarts.
-dir=${EXAGENT_DEMO_DIR:-"${XDG_STATE_HOME:-$HOME/.local/state}/exagent-approval-demo"}
+dir=${EXAGENT_DEMO_DIR:-"${XDG_STATE_HOME:-$HOME/.local/state}/exagent-approval-demo-3"}
 umask 077
 mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
@@ -9,8 +20,8 @@ socket=$(mktemp -d /tmp/exagent-review.XXXXXXXX)
 trap 'rmdir "$socket"' EXIT
 if [[ ! -e "$dir/db" ]]; then
   initdb -D "$dir/db" -U demo -A trust --no-locale >/dev/null
-  touch "$dir/db/.exagent-approval-demo"
-elif [[ ! -f "$dir/db/.exagent-approval-demo" ]]; then
+  touch "$dir/db/.exagent-approval-demo-3"
+elif [[ ! -f "$dir/db/.exagent-approval-demo-3" ]]; then
   echo "Choose a new EXAGENT_DEMO_DIR or a cluster created by this demo." >&2
   exit 1
 fi

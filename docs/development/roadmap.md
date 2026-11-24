@@ -37,9 +37,17 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   diagnóstico estricto: 38 avisos de compilación de `websockex` y `toml`
   upstream; ExAgent compila limpio. gen-live 8/8 con PostgreSQL 17.4 y limpieza
   confirmada (`.exagent-local/checks/claude-genlive/gen-live-w8ei75cm/`).
+- **Cierre de C6 y dependencias (2026-11-24):** demo de aprobación completa
+  (ver K6). `db_connection` de test sube a 2.10.3 por EEF-CVE-2026-133555 (HIGH)
+  en `mix.lock` y en el lock del esqueleto de gen-live; no es dependencia del
+  paquete, así que los consumidores no la heredan. `mix hex.audit` limpio.
+  `bin/check --partitions 9` en `.exagent-local/checks/20261124T164419Z-3122554/`:
+  2.457 pruebas, 36 exclusiones, 0 fallos, todos los gates; gen-live 8/8
+  (`.exagent-local/checks/claude-final2/`). Desde la matriz de consumidores
+  solo cambiaron documentación, ejemplos y locks de test, no `lib/`.
 - **Fase actual:** revisión final y segunda ola (documentación y API) unidas;
   G2 repetida sobre las fuentes finales. G3 y G4 esperan autorización por
-  separado. La demo K6 C6 sigue pendiente; F3.4 y Gemini (K7.5) pasan a 3.1.
+  separado. F3.4 y Gemini (K7.5) pasan a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -65,7 +73,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K3 Contrato de tools y validación | hecho (C4, aprobación antes del despacho, pasa a 3.1) |
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11 pasan a 3.1) |
-| K6 Aprobación e interrupciones v2 | hecho, cortes C1–C5 (C6, demo de aprobación: pendiente) |
+| K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
@@ -588,10 +596,13 @@ Propuesta: [specs/K6-approvals.md](specs/K6-approvals.md).
   completado antes de que 2.3.0 falle por `:receipt_limit`; 1024 exactos no se
   alcanzan por la reserva de limpieza). La Flow `pending` ya existía.
 
-**Pendiente:** C6, el demo `examples/approval_demo` con edición, deny con
-mensaje y resultado externo tras reiniciar: exige navegador y dependencias
-descargadas, así que no cabe en el gate offline; el demo actual ya usa
-`pending/2` + `decide/4`. F1.4 sustituyó la receta LiveView por el chat generado y su perfil
+**C6. Demo.** `examples/approval_demo` edita los argumentos de una llamada,
+deniega otra con un mensaje que el modelo guionizado refleja y aporta un
+resultado `:external` diferido tras reiniciar VM y PostgreSQL;
+`EXAGENT_DEMO_SELFTEST=1 bash examples/approval_demo/run.sh` lo comprueba sin
+navegador (exit 0) y un recorrido por el websocket real del LiveView confirmó
+los formularios con dos reinicios. Queda fuera del gate offline porque descarga
+dependencias y arranca PostgreSQL. F1.4 sustituyó la receta LiveView por el chat generado y su perfil
 `gen-live` (evidencia en F1). Fuera de alcance (3.x): `notify_model`, editar en Frame10/11,
 diferidas en Composition/Flow, `Tool.new(kind: :external)`, `Tools.ask_user/1`,
 `expires_at` por solicitud, `decide_many` y elicitación MCP.
@@ -806,7 +817,7 @@ plantillas coinciden con main. Recibo en
   ejemplo de hasta diez líneas ejecutado en `documentation_probe.exs`. La
   migración 2.x cubre API, defaults, registros en vuelo y módulos ya generados.
   El changelog agrupa la candidata y conserva el historial publicado. La receta
-  describe las plantillas verificadas por `gen-live`; la demo C6 sigue pendiente.
+  describe las plantillas verificadas por `gen-live`; la demo C6 se cerró después.
   En lane-g1 pasaron las 22 pruebas de documentación y la receta de dispatch.
   `bin/check --partitions 9` pasó con 2.407 pruebas y 36 exclusiones, ExDoc,
   enlaces, identidad del TAR y aislamiento. Recibo del carril en

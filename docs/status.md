@@ -15,11 +15,13 @@ Until the release gates pass, `main` makes no support promise beyond 2.3.0.
 
 - **Candidate contracts and migration:** see the grouped [release notes](changelog.md)
   and [2.x upgrade guide](guides/migration.md#upgrade-from-2x-to-30).
-- **Reviewed base (2026-11-24):** 2,407 offline tests, 36 excluded, with
-  strict docs, links, package identity and isolation checked. The generated
-  Phoenix chat passed six consumer tests with Models.Test and PostgreSQL 17.4.
-  C6 (approval demo) remains pending. See the [roadmap](development/roadmap.md)
-  for G2 verification and the separate G3 and G4 gates.
+- **Reviewed base (2026-11-24):** 2,457 offline tests, 36 excluded, with
+  strict docs, links, package identity and isolation checked, after a final
+  independent review. The package installs and passes its smoke cases in four
+  clean consumer graphs, and the generated Phoenix chat passes eight consumer
+  tests with Models.Test and PostgreSQL 17.4. The approval demo covers editing,
+  denial with a message and a deferred result after restart. See the
+  [roadmap](development/roadmap.md) for the separate G3 and G4 gates.
 - **Latest real acceptance:** the 2.4 candidate passed 35 OpenRouter scenarios
   in the ChatApp consumer on 2026-11-22. Later changes on `main` have not been
   through real acceptance yet.

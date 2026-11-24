@@ -129,7 +129,9 @@ opening a continuation. If this check fails, correct the definition and retry
 with the same ID.
 
 For a local browser walkthrough with LiveView, Oban and PostgreSQL, run
-`bash examples/approval_demo/run.sh` from the checkout. The
+`bash examples/approval_demo/run.sh` from the checkout. It edits one call,
+denies another with a message and supplies a deferred result after a restart.
+The
 [restart walkthrough](https://github.com/akorda-software/exagent/tree/main/examples/approval_demo)
 includes prerequisites and expected results.
 
