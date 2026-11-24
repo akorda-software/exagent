@@ -1,0 +1,168 @@
+defmodule ExAgent.Eval.ReportJSON do
+  @moduledoc false
+  alias ExAgent.Eval.{Report, Result}
+  alias ExAgent.Continuation.Record
+  @top ~w(format version exagent created_at suite mode evaluators cases results)
+  @fields ~w(case attempt fixture run_status continuation_id error duration_ms input_tokens output_tokens requests tool_calls cost_cents known_cost_cents token_coverage scores passed)
+  def to_json(report, opts \\ []) do
+    ExAgent.Options.validate!(opts, "Report.to_json", [:output_preview])
+    max = Keyword.get(opts, :output_preview, 1024)
+
+    ExAgent.Options.check!(
+      is_integer(max) and max in 0..1024,
+      "Report.to_json",
+      :output_preview,
+      "0 to 1024 bytes"
+    )
+
+    rows =
+      for r <- report.results do
+        row = r |> Map.from_struct() |> Map.delete(:output)
+
+        row = %{
+          row
+          | error: if(report.imported, do: r.error, else: diagnostic(r.error)),
+            scores: Enum.map(r.scores, &Map.put_new(&1, :error, false))
+        }
+
+        if max == 0, do: row, else: Map.put(row, :output_preview, preview(r.output, max))
+      end
+
+    doc = %{
+      format: "exagent.eval_report",
+      version: 1,
+      exagent: to_string(Application.spec(:exagent, :vsn)),
+      created_at: report.created_at,
+      suite: report.suite,
+      mode: if(report.mode == :record_missing, do: :record, else: report.mode),
+      evaluators: report.evaluators,
+      cases: report.cases,
+      results: rows
+    }
+
+    with {:ok, json} <- Jason.encode(doc), do: Jason.decode(json)
+  end
+
+  defp diagnostic(nil), do: nil
+
+  defp diagnostic(error), do: ExAgent.ErrorProjection.diagnostic(error)
+  defp preview(nil, _), do: nil
+
+  defp preview(term, max) do
+    str = if is_binary(term), do: term, else: inspect(term, printable_limit: max)
+    bytes = binary_part(str, 0, min(byte_size(str), max))
+
+    case :unicode.characters_to_binary(bytes) do
+      s when is_binary(s) -> s
+      {_, prefix, _} -> prefix
+    end
+  end
+
+  def from_json(%{"format" => "exagent.eval_report", "version" => v}) when v !== 1,
+    do: {:error, {:unsupported_report_version, v}}
+
+  def from_json(%{"format" => "exagent.eval_report", "version" => 1} = doc) do
+    with true <-
+           Record.exact?(doc, @top) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
+             nullable_text?(doc["created_at"]),
+         true <- doc["mode"] in [nil, "live", "record", "replay"],
+         true <- unique_rows?(doc["evaluators"], &evaluator?/1),
+         true <- unique_rows?(doc["cases"], &case?/1),
+         true <- is_list(doc["results"]) and Enum.all?(doc["results"], &result?/1) do
+      report = doc["results"] |> Enum.map(&decode_result/1) |> Report.new()
+
+      {:ok,
+       %{
+         report
+         | suite: doc["suite"],
+           imported: true,
+           mode:
+             if(
+               doc["mode"] == "record" and
+                 Enum.any?(report.results, &(&1.fixture == :record_missing)),
+               do: :record_missing,
+               else: atom(doc["mode"])
+             ),
+           created_at: doc["created_at"],
+           cases: Enum.map(doc["cases"], &keys/1),
+           evaluators: Enum.map(doc["evaluators"], &keys/1)
+       }}
+    else
+      _ -> {:error, :invalid_report}
+    end
+  end
+
+  def from_json(_), do: {:error, :invalid_report}
+
+  defp atom(nil), do: nil
+  defp atom(s), do: String.to_existing_atom(s)
+  defp keys(map), do: Map.new(map, fn {k, v} -> {atom(k), v} end)
+
+  defp decode_result(row) do
+    coverage = Map.new(row["token_coverage"], fn {k, v} -> {atom(k), atom(v)} end)
+
+    scores =
+      for s <- row["scores"], do: if(s["error"], do: keys(s), else: keys(Map.delete(s, "error")))
+
+    attrs = row |> Map.delete("output_preview") |> keys()
+
+    struct!(
+      Result,
+      Map.merge(attrs, %{
+        fixture: atom(row["fixture"]),
+        run_status: atom(row["run_status"]),
+        output: row["output_preview"],
+        scores: scores,
+        token_coverage: coverage
+      })
+    )
+  end
+
+  defp unique_rows?(rows, fun),
+    do: is_list(rows) and Enum.all?(rows, fun) and Enum.uniq_by(rows, & &1["name"]) == rows
+
+  defp evaluator?(m),
+    do: Record.exact?(m, ~w(name threshold)) and is_binary(m["name"]) and rate?(m["threshold"])
+
+  defp case?(m),
+    do:
+      Record.exact?(m, ~w(name digest)) and is_binary(m["name"]) and is_binary(m["digest"]) and
+        Regex.match?(~r/\A[a-f0-9]{64}\z/, m["digest"])
+
+  defp rate?(n), do: is_number(n) and n >= 0 and n <= 1
+  defp nullable_text?(s), do: is_nil(s) or is_binary(s)
+
+  defp result?(r) do
+    (Record.exact?(r, @fields) or Record.exact?(r, ["output_preview" | @fields])) and
+      is_binary(r["case"]) and Record.positive?(r["attempt"]) and is_boolean(r["passed"]) and
+      r["fixture"] in [nil, "replay", "record", "record_missing", "not_written"] and
+      r["run_status"] in [nil, "succeeded", "paused", "failed", "running", "cancelled"] and
+      nullable_text?(r["continuation_id"]) and
+      nullable_text?(r["output_preview"]) and byte_size(r["output_preview"] || "") <= 1024 and
+      diagnostic?(r["error"]) and
+      Enum.all?(
+        ~w(requests tool_calls duration_ms input_tokens output_tokens),
+        &(is_nil(r[&1]) or Record.counter?(r[&1]))
+      ) and
+      Enum.all?(
+        ~w(cost_cents known_cost_cents),
+        &(is_nil(r[&1]) or (is_number(r[&1]) and r[&1] >= 0))
+      ) and
+      Record.exact?(r["token_coverage"], ~w(input output)) and
+      Enum.all?(Map.values(r["token_coverage"]), &(&1 in ~w(complete partial unknown))) and
+      is_list(r["scores"]) and Enum.all?(r["scores"], &score?/1)
+  end
+
+  defp diagnostic?(nil), do: true
+
+  defp diagnostic?(%{"type" => t} = d),
+    do: is_binary(t) and Map.keys(d) -- ~w(type provider status) == []
+
+  defp diagnostic?(_), do: false
+
+  defp score?(s),
+    do:
+      Record.exact?(s, ~w(name score passed reason error)) and is_binary(s["name"]) and
+        (is_nil(s["score"]) or rate?(s["score"])) and s["passed"] in [true, false, nil] and
+        is_boolean(s["error"]) and nullable_text?(s["reason"])
+end

@@ -12,7 +12,7 @@ defmodule ExAgent.Run.Config do
   @definition "ExAgent.new"
   @retention "an integer from 1 to 67108864"
   @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
-                  stream_text tool_call_deltas estimate_cost deadline max_concurrent_requests
+                  fixture stream_text tool_call_deltas estimate_cost deadline max_concurrent_requests
                   on_progress observability trace_context permissions approve continuation)a
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
@@ -22,7 +22,7 @@ defmodule ExAgent.Run.Config do
   # delegated child loaded from a catalog. The workflow or the parent owns the
   # continuation, the input history, streaming and tracing.
   @leaf_options @run_options --
-                  ~w(message_history stream_text observability trace_context continuation)a
+                  ~w(message_history stream_text observability trace_context continuation fixture)a
 
   @doc false
   # Checks a whole definition. new/1 runs it after building the struct; the run
@@ -143,6 +143,7 @@ defmodule ExAgent.Run.Config do
 
     if Keyword.has_key?(run, :model_settings), do: settings!(run[:model_settings])
 
+    optional!(run, label, :fixture, &ExAgent.Fixture.valid?/1, "an open ExAgent.Fixture")
     optional!(run, label, :stream_text, &is_boolean/1, "a boolean")
     optional!(run, label, :tool_call_deltas, &is_boolean/1, "a boolean")
     estimate = &(is_function(&1, 1) or is_function(&1, 2))

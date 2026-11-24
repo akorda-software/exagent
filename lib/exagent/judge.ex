@@ -216,19 +216,42 @@ defmodule ExAgent.Judge do
   # Ask for a one-line verdict; returns the label and the rest of the reply as
   # the reason. A reply in another format is asked again once.
   def verdict(ctx, reviewer, prompt, labels, run_opts \\ []) do
+    {reasoning, run_opts} = Keyword.pop(run_opts, :reasoning, false)
+
+    reminder =
+      if reasoning,
+        do: "\n\nEnd your reply with VERDICT: PASS or VERDICT: FAIL on its own line.",
+        else: format_reminder(labels)
+
     with {:ok, first} <- run_review(ctx, reviewer, prompt, run_opts),
-         {:error, :invalid_verdict} <- parse_review(first, labels),
+         {:error, :invalid_verdict} <- parse_review(first, labels, reasoning),
          reviewer = %{reviewer | model: first.model},
-         {:ok, second} <- run_review(ctx, reviewer, prompt <> format_reminder(labels), run_opts) do
-      parse_review(second, labels)
+         {:ok, second} <- run_review(ctx, reviewer, prompt <> reminder, run_opts) do
+      parse_review(second, labels, reasoning)
     else
       {:error, %ExAgent.RunError{reason: reason}} -> {:error, reason}
       result -> result
     end
   end
 
-  defp parse_review(%{output: output}, labels) when is_binary(output), do: parse(output, labels)
-  defp parse_review(_result, _labels), do: {:error, :invalid_verdict}
+  defp parse_review(%{output: output}, labels, false) when is_binary(output),
+    do: parse(output, labels)
+
+  defp parse_review(%{output: output}, labels, true) when is_binary(output) do
+    {line, reason} = output |> String.trim() |> String.split("\n") |> List.pop_at(-1)
+
+    case String.trim(line) do
+      "VERDICT: " <> label ->
+        if label in labels,
+          do: {:ok, label, reason |> Enum.join("\n") |> String.trim() |> shorten(2048)},
+          else: {:error, :invalid_verdict}
+
+      _ ->
+        {:error, :invalid_verdict}
+    end
+  end
+
+  defp parse_review(_, _, _), do: {:error, :invalid_verdict}
 
   defp format_reminder(labels) do
     "\n\nYour previous reply did not follow the format. Reply with one line " <>

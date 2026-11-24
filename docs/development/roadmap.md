@@ -23,12 +23,19 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   OpenRouter.
 - **Conocido:** `isolated_http_transport_test.exs:130,151` agota su plazo con
   la carga de la máquina por encima de ~40; pasa aislado. No se ha tocado el
-  guard.
-- **Fase actual:** N1, K0, N2, K1, K2, K3, K4, K7 (K7.1–K7.4) y K9 cerradas.
-  K5 y K6 están en curso en carriles aislados, igual que las correcciones de
-  las revisiones independientes de K2 y K4. Salida/`Result` (K7.6) implementada; Gemini (K7.5) pasa a 3.1. Después: F3.2 (valla de un solo escritor), K8
-  y la fase F.
-- **Última verificación (2026-11-24, árbol sin commit con K4 unida):**
+  guard. En el check de K7.6 también falló el caso de VM nueva «wrapper
+  admission ACK without settlement stays uncertain» de
+  `delegation_runtime_test.exs`; ambos archivos pasaron dos veces aislados.
+  La atribución a carga sigue sin confirmar. Repetir en G2 con la máquina
+  descargada.
+- **Fase actual:** N1, N2, K0–K5, K7.1–K7.4, K7.6 y K9 integradas, junto con
+  K8 W1/W2/W4/W5 y F4 E1–E3 y prompt del juez. K6 está en su copia aislada.
+  Después de K6 siguen F3.2 y K8 W3/W6. Gemini (K7.5) pasa a 3.1.
+- **Verificación de F4 en main (2026-11-24):** `bin/check --partitions 9`,
+  2.347 pruebas pasadas, 36 excluidas, incluidos los casos de Flow que
+  fallaron en la copia. ExDoc, enlaces, identidad y aislamiento del paquete
+  pasaron. Logs en `.exagent-local/checks/20261124T105106Z-732171/`.
+- **Verificación anterior de K4 (2026-11-24):**
   `bin/check --partitions 9` en `.exagent-local/checks/20261124T002447Z-900677`:
   2.268 pruebas, 36 exclusiones y 0 fallos. Pasan compilación, sondas,
   documentación, enlaces, paquete y aislamiento. La verificación anterior, sin
@@ -49,7 +56,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1, W2, W4 y W5 implementados; W3 y W6 tras K6 |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | pendiente |
+| F1–F5 Funciones de adopción | F4 E1–E3 y prompt implementados; resto pendiente |
 | G1–G4 Puertas de publicación | pendiente |
 
 ## Orden y dependencias
@@ -652,9 +659,7 @@ escritor y el CAS de snapshot se hacen justo después de K6, antes del resto de 
 - **F3. Conversaciones como procesos.** Obtener o arrancar por clave,
   activación perezosa desde el Store, hibernación por inactividad y registro
   distribuible.
-- **F4. Evals para CI.** Grabar y reproducir runs reales como fixtures,
-  `mix exagent.eval --baseline` con informes persistibles, intervalos pareados
-  y `pass^k`, y un juez calibrado (I:evals-observability 2–5).
+- **F4. Evals para CI.** E1–E3 y prompt implementados: cassette en Model, replay con guard, runner, informe v1 y gate de baseline. Evidencia offline: `test/exagent/eval_fixture_test.exs` y `test/exagent/eval_test.exs`. Quedan estadística pareada, `pass^k`, uso del juez, aviso de modelo compartido y calibración.
 - **F5. Toolsets componibles.** `prefix/2`, `filter/2`, `rename/2` y
   `require_approval/2`, que resuelven los nombres duplicados entre servidores
   MCP (I:pydantic-ai 5).

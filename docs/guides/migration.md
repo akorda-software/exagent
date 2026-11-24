@@ -261,6 +261,13 @@ a confirmed terminal host failure. The live reason is `{:callback_failed, phase,
 Reading a failed Flow returns `{:workflow_failed, portable_error}`. Pass a
 direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
 
+### Evaluation reviewers
+
+Update scripted Eval reviewers to put their reasoning first and finish with
+`VERDICT: PASS` or `VERDICT: FAIL` on its own line. Existing label-first
+reviewers can use `Eval.judge(reasoning: false, ...)`. The output validator
+and approval judge continue to consume label-first replies.
+
 ### Configuration errors raise before IO
 
 ExAgent 3.0 checks configuration in one place. Constructors and the run

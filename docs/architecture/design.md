@@ -1190,7 +1190,7 @@ el texto de consola o CI.
 - Un mapper cuyo input no se confirmó puede volver a ejecutarse. No hay exactly-once para callbacks arbitrarios del host.
 - Jobs pierde todo al reiniciarse, y un registro ausente no dice si el trabajo llegó a ejecutarse. Los IDs no sirven como clave de idempotencia. Entre nodos, la entrega y las consultas pueden competir.
 - Un `:tool_timeout` del agente más corto puede cortar la tool antes de que devuelva el ID, aunque el job se ejecute después.
-- Eval llama a modelos reales y el uso del revisor de `judge` no entra en el informe. `repeat` con una misma clave de continuación produce conflictos; para evitarlos, usa un target función con una clave por intento.
+- Eval admite fixtures por caso, intento y grading. El uso reproducido procede de la grabación. El uso del revisor de `judge` sigue fuera de los totales. `repeat` con una misma clave de continuación produce conflictos; usa un target función con una clave por intento.
 - `tool_called` y `judge` sin `:step` ven en un workflow un historial raíz vacío (ver Candidatos).
 
 ## 10. Contexto y extensiones: memoria, compactación, skills y MCP
@@ -1377,7 +1377,19 @@ Los consumidores pueden conservar los patrones por campo y deben renombrar tools
 el prefijo reservado. Las pruebas de salida y continuación cubren selección, colisión y
 reanudación. La cualificación del proveedor real corresponde a G3.
 
+### 2026-11-24 — Fixtures, informes de CI y veredicto razonado (F4)
+
+Las suites dependían de modelos vivos o de guiones que aceptaban cualquier prompt.
+El despacho de Model casa la huella de la petición canónica, sin acoplar la fixture al wire.
+`exagent.fixture` v1 conserva respuestas y separa intentos y grading; el guard detiene
+modelos vivos. `exagent.eval_report` v1 permite comparar un baseline fuera del proceso.
+El juez de Eval explica y termina con `VERDICT: PASS|FAIL`; los guiones antiguos pueden
+activar `reasoning: false`. Evidencia offline en `test/exagent/eval_fixture_test.exs`.
+
 ### 2026-11-24 — Event v2, stream tipado, telemetría sin contenido y `exagent.gen_ai.v2` (K5)
+
+F4 añade `fixture` a la metadata por petición y `exagent.fixture.mode` al span cuando
+procede. Cada petición indica si se grabó o reprodujo, también en modo mixto.
 
 - **Problema:** el stream solo daba `{:delta, t}` y el resultado, así que una UI no veía tools, pasos ni
   pausas sin `Server.stream/3` o callbacks `deps.on_*_delta`, tres rutas distintas para lo mismo; los Events

@@ -20,6 +20,14 @@ will replace this list before publication.
   with `final_result` before upgrading. Existing single-schema checkpoints keep
   their tool name and fingerprint. Union checkpoints require the new reader.
 
+- **Added** — `ExAgent.Fixture`, the `fixture:` run option and per-case Eval
+  cassettes (`exagent.fixture` v1). The Mix task `exagent.eval` replays named
+  suites with a live-model guard, exports JSON v1 or JUnit, and gates changes
+  against a saved baseline. Replayed usage and cost originate in the recording.
+- **Changed** — `Eval.judge/1` now requests reasoning followed by a final
+  `VERDICT: PASS` or `VERDICT: FAIL` line. Update scripted reviewers or pass
+  `reasoning: false` for the previous prompt and parser.
+
 - **Changed** — `ExAgent.run_stream/3` yields typed `{type, data}` elements
   with explicit keys and ends with exactly one terminal, `{:result, result}`
   (also for a durable pause) or `{:error, %ExAgent.RunError{}}`. Before it:

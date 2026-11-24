@@ -83,6 +83,52 @@ A skipped or excluded case never ran. A selected case that times out fails.
 TestModel covers local execution contracts; it cannot prove a provider's wire
 compatibility, database durability or successful trace ingestion.
 
+## Replay an evaluation suite in CI
+
+Create `evals/support_eval.exs` in your application:
+
+```elixir
+defmodule SupportEval do
+  use ExAgent.Eval.Suite, name: "support"
+  def target(_opts), do: ExAgent.new(model: %ExAgent.Models.Test{label: "refund"})
+  def cases, do: [ExAgent.Eval.Case.new("refund", "Return my order", expected: "refund")]
+  def evaluators, do: [ExAgent.Eval.equals()]
+end
+```
+
+Configure Mix `preferred_envs: ["exagent.eval": :test]`. Create the baseline
+with `mix exagent.eval --record --save evals/baseline.json`. In CI run
+`mix exagent.eval --baseline evals/baseline.json --min-pass-rate 0.9 --format junit`.
+The task discovers `evals/**/*_eval.exs`. Select by suite or case name with
+`--suite` and `--only`. Use `--repeat N` to record multiple attempts, and
+`--fixtures DIR` to override `evals/fixtures`. Exit 1 indicates a failed gate,
+and 2 indicates configuration or fixture failure. The pass-rate gate defaults
+to 1.0. Baseline comparison also rejects point regressions on shared cases
+unless you pass `--no-fail-on-regression`.
+
+Replay blocks live Model dispatch across the VM, including separately started
+jobs. The default allowlist includes the scripted Test model and Fallback,
+whose children pass through the same guard. For a programmatic suite call
+`ExAgent.Fixture.deny_live_models()` before starting workers and
+`Eval.run(target, cases, fixtures: [dir: dir])`. A function target must forward
+the supplied `fixture:` option. Each case stores its attempts and grading calls
+together. Tools and evaluators actually run, so use deterministic tools. Replay
+checks the model, messages, tool definitions, output configuration and settings.
+A changed request requires a new recording. Replayed token and cost values
+come from the recorded response.
+
+Recording with a real model can incur costs. Use `--record-missing` to record
+unmatched requests and prune unused entries. CI requires `--allow-ci-record`
+to record. Use `--live` for an explicitly live run. Requests are omitted from
+disk by default. For real data, supply `redact_request:` and `redact_response:`
+under `fixtures:` in the suite's `options/0`. Redact before enabling
+`store_requests: true`, which allows misses to report a differing JSON Pointer.
+Response redaction also applies to the response returned during recording.
+
+Use `--format json` or `Report.to_json(report, output_preview: 0)` to export
+the versioned report. The latter omits output previews. The reader recomputes
+the summary and the report identifies cases by name and digest.
+
 ## Measure quality with evals
 
 Deterministic tests prove your integration; they cannot tell whether a new

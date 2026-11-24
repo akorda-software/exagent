@@ -231,7 +231,8 @@ defmodule ExAgent.Run.Lifecycle do
         :estimate_cost,
         :deadline,
         :max_concurrent_requests,
-        :permission_floor
+        :permission_floor,
+        :fixture
       ])
       |> Keyword.put(:usage_limits, state.usage_limits)
       |> Keyword.put(:deadline, ExAgent.Continuation.Writer.deadline(opts))

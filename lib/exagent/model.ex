@@ -19,6 +19,7 @@ defmodule ExAgent.ModelRequestParameters do
             output_object: nil,
             idempotency_key: nil,
             instructions: [],
+            fixture: nil,
             tool_call_deltas: false,
             final_step: false,
             deadline: nil
@@ -253,15 +254,15 @@ defmodule ExAgent.Model do
   @spec request(model(), messages, ModelSettings.t() | nil, ModelRequestParameters.t()) ::
           {:ok, Message.Response.t(), model()} | {:error, ExAgent.RequestError.t()}
   def request(%mod{} = model, messages, settings, params) do
-    if ExAgent.Retention.executable?(messages) do
+    ExAgent.Fixture.Dispatch.run(:sync, model, messages, settings, params, fn ->
+      params = %{params | fixture: nil}
+
       case mod.request(model, messages, settings, params) do
         {:ok, %Message.Response{}, %_{}} = result -> result
         {:error, reason} -> {:error, ExAgent.RequestError.wrap(reason)}
         other -> {:error, ExAgent.RequestError.wrap({:invalid_model_result, other})}
       end
-    else
-      {:error, ExAgent.RequestError.wrap(:omitted_payload_history)}
-    end
+    end)
   end
 
   @spec request_stream(model(), messages, ModelSettings.t() | nil, ModelRequestParameters.t()) ::
@@ -273,9 +274,9 @@ defmodule ExAgent.Model do
          fn ->
            Code.ensure_loaded(mod)
 
-           if not ExAgent.Retention.executable?(messages) do
-             [{:error, :omitted_payload_history}]
-           else
+           ExAgent.Fixture.Dispatch.run(:stream, model, messages, settings, params, fn ->
+             params = %{params | fixture: nil}
+
              if function_exported?(mod, :request_stream, 4) do
                case mod.request_stream(model, messages, settings, params) do
                  {:error, _} = error -> [error]
@@ -284,7 +285,7 @@ defmodule ExAgent.Model do
              else
                [{:error, {:unsupported, :streaming}}]
              end
-           end
+           end)
          end}
       end,
       &stream_next/1,

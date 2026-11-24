@@ -1,0 +1,182 @@
+defmodule ExAgent.Fixture.Dispatch do
+  @moduledoc false
+  alias ExAgent.{Fixture, Message, Model, RequestError, Tool}
+  alias ExAgent.Continuation.Record
+  alias ExAgent.Message.Part
+
+  def prepare(nil, _, _, _, _), do: nil
+
+  def prepare(f, model, messages, settings, params) do
+    req = request(model, messages, settings, params)
+    req = if f.redact_request, do: f.redact_request.(req), else: req
+    {:ok, fp} = Record.digest(req)
+
+    case Fixture.lookup(f, req, fp) do
+      :record -> {:record, f, req, fp}
+      {:ok, entry} -> {:replay, entry}
+      {:error, reason} -> {:miss, reason}
+    end
+  rescue
+    _ ->
+      Fixture.abort(f)
+      {:miss, :invalid_fixture_request}
+  end
+
+  def mode(nil), do: nil
+  def mode({:record, _, _, _}), do: :record
+  def mode(_), do: :replay
+
+  def run(kind, model, messages, settings, params, live) do
+    if ExAgent.Retention.executable?(messages) do
+      case params.fixture do
+        %Fixture{} = f ->
+          apply_plan(prepare(f, model, messages, settings, params), kind, model, live)
+
+        plan ->
+          apply_plan(plan, kind, model, live)
+      end
+    else
+      failure(kind, :omitted_payload_history, nil)
+    end
+  end
+
+  defp apply_plan(nil, kind, model, live), do: guarded(kind, model, live)
+  defp apply_plan({:miss, reason}, kind, _, _), do: failure(kind, reason, :fixture)
+
+  defp apply_plan({:replay, entry}, kind, model, _) do
+    {:ok, [response]} = Message.from_json(Jason.encode!([entry["response"]]))
+    deliver(kind, response, model)
+  end
+
+  defp apply_plan({:record, f, req, fp}, kind, model, live) do
+    record(kind, f, req, fp, guarded(kind, model, live))
+  rescue
+    error ->
+      Fixture.abort(f)
+      reraise error, __STACKTRACE__
+  end
+
+  defp guarded(kind, %mod{}, live) do
+    allow = Fixture.allowed()
+
+    if is_nil(allow) or mod in allow,
+      do: live.(),
+      else: failure(kind, :live_model_denied, :fixture)
+  end
+
+  defp request(model, messages, settings, p) do
+    messages =
+      messages
+      |> Message.to_json()
+      |> Jason.decode!()
+      |> Enum.map(fn m ->
+        m
+        |> Map.drop(
+          ~w(timestamp run_id conversation_id usage model_name continuation payload_omitted)
+        )
+        |> Map.update!("parts", fn parts ->
+          Enum.map(parts, &Map.drop(&1, ~w(timestamp payload_omitted)))
+        end)
+      end)
+
+    %{
+      v: 1,
+      model: %{system: Model.system(model), name: Model.model_name(model)},
+      messages: messages,
+      instructions: Enum.map(p.instructions, &Map.from_struct/1),
+      tools: Enum.map(p.function_tools ++ p.output_tools, &Tool.definition/1),
+      output: %{
+        mode: p.output_mode,
+        schema: p.output_object && p.output_object.json_schema,
+        allow_text: p.allow_text_output,
+        final_step: p.final_step
+      },
+      settings: settings && Map.from_struct(settings)
+    }
+    |> Jason.encode!(maps: :strict)
+    |> Jason.decode!()
+  end
+
+  defp record(:stream, f, req, fp, stream) do
+    Stream.flat_map(stream, fn
+      {:response, r, m} ->
+        case record(:sync, f, req, fp, {:ok, r, m}) do
+          {:ok, r, m} when is_function(f.redact_response) -> deliver(:stream, r, m)
+          {:ok, r, m} -> [{:response, r, m}]
+          error -> [error]
+        end
+
+      {:error, _} = error ->
+        Fixture.abort(f)
+        [error]
+
+      _ when is_function(f.redact_response) ->
+        []
+
+      event ->
+        [event]
+    end)
+  end
+
+  defp record(:sync, f, req, fp, {:ok, r, m}) do
+    r = if f.redact_response, do: f.redact_response.(r), else: r
+
+    parts =
+      for {p, i} <- Enum.with_index(r.parts) do
+        case p do
+          %Part.ToolCall{tool_call_id: nil} ->
+            %{
+              p
+              | tool_call_id:
+                  "call_" <>
+                    Base.encode16(:crypto.hash(:sha256, fp <> to_string(i)), case: :lower)
+            }
+
+          _ ->
+            p
+        end
+      end
+
+    with {:ok, json} <- Message.checkpoint_response_json(%{r | parts: parts}),
+         {:ok, [normalized]} <- Message.from_json(json),
+         e = %{"fingerprint" => fp, "response" => hd(Jason.decode!(json))},
+         :ok <-
+           Fixture.save_entry(f, if(f.store_requests, do: Map.put(e, "request", req), else: e)) do
+      {:ok, normalized, m}
+    else
+      {:error, reason} ->
+        Fixture.abort(f)
+        failure(:sync, reason, :fixture)
+    end
+  end
+
+  defp record(:sync, f, _, _, error),
+    do:
+      (
+        Fixture.abort(f)
+        error
+      )
+
+  defp deliver(:sync, r, m), do: {:ok, r, m}
+
+  defp deliver(:stream, r, m) do
+    Stream.concat(
+      Stream.flat_map(r.parts, fn
+        %Part.Text{content: text} ->
+          text |> String.split(~r/(?<=\s)/, trim: true) |> Enum.map(&{:text_delta, &1})
+
+        %Part.Thinking{content: text} ->
+          [{:thinking_delta, text}]
+
+        _ ->
+          []
+      end),
+      [{:response, r, m}]
+    )
+  end
+
+  defp failure(:sync, reason, provider),
+    do: {:error, %RequestError{provider: provider, reason: reason}}
+
+  defp failure(:stream, reason, provider), do: [failure(:sync, reason, provider)]
+end

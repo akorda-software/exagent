@@ -82,14 +82,29 @@ defmodule ExAgent.Run.ModelRequest do
   end
 
   defp observed_model_request(state, messages) do
+    plan =
+      ExAgent.Fixture.Dispatch.prepare(
+        state.execution_scope.fixture,
+        state.model,
+        messages,
+        state.settings,
+        state.params
+      )
+
+    fixture_mode = ExAgent.Fixture.Dispatch.mode(plan)
+
     attrs =
       Observability.ids(state)
       |> Map.merge(Observability.model_attributes(state.observability, state.model))
+      |> Map.put(
+        "exagent.fixture.mode",
+        fixture_mode && to_string(fixture_mode)
+      )
       |> Map.put("exagent.run_step", state.run_step)
       |> Map.put("gen_ai.request.stream", if(state.stream_text, do: true))
 
     operation = Observability.start(state.observability, :model, attrs, state.trace_context)
-    telemetry = request_telemetry_start(state)
+    telemetry = request_telemetry_start(state, fixture_mode)
 
     Observability.within(operation, fn ->
       try do
@@ -110,7 +125,11 @@ defmodule ExAgent.Run.ModelRequest do
               state = %{
                 state
                 | settings: Model.attempt_settings(state.model, state.settings, deadline),
-                  params: %{state.params | deadline: deadline}
+                  params: %{
+                    state.params
+                    | deadline: deadline,
+                      fixture: plan
+                  }
               }
 
               if state.stream_text,
@@ -175,7 +194,7 @@ defmodule ExAgent.Run.ModelRequest do
   # [:exagent, :model, :request, *]: one start and one stop or exception per
   # admitted request, output retries included. Metadata never carries content;
   # token measurements appear only for dimensions the request reported.
-  defp request_telemetry_start(state) do
+  defp request_telemetry_start(state, fixture_mode) do
     metadata = %{
       agent: state.agent.name,
       run_id: state.run_id,
@@ -184,6 +203,7 @@ defmodule ExAgent.Run.ModelRequest do
       step: state.run_step,
       model: model_identity(&Model.model_name/1, state.model),
       provider: model_identity(&Model.system/1, state.model),
+      fixture: fixture_mode,
       stream: state.stream_text,
       telemetry_span_context: Run.new_id("span")
     }

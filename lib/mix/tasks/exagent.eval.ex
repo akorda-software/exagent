@@ -1,0 +1,207 @@
+defmodule Mix.Tasks.Exagent.Eval do
+  use Mix.Task
+  @shortdoc "Replay evaluation suites and apply a baseline or pass-rate gate"
+  @moduledoc """
+  Discovers evals/**/*_eval.exs. Replay is the default. Use --record or
+  --record-missing explicitly to write cassettes. See the testing guide.
+  """
+  alias ExAgent.{Eval, Fixture}
+  alias ExAgent.Eval.{Fixtures, Report}
+
+  @switches [
+    suite: :string,
+    only: :string,
+    repeat: :integer,
+    fixtures: :string,
+    record: :boolean,
+    record_missing: :boolean,
+    live: :boolean,
+    allow_ci_record: :boolean,
+    save: :string,
+    baseline: :string,
+    min_pass_rate: :float,
+    fail_on_regression: :boolean,
+    format: :string
+  ]
+  @impl true
+  def run(args) do
+    case execute(args) do
+      0 -> :ok
+      code -> System.halt(code)
+    end
+  end
+
+  @doc false
+  def execute(args) do
+    opts =
+      OptionParser.parse!(args, strict: @switches)
+      |> case do
+        {opts, []} -> opts
+        _ -> raise ArgumentError, "unexpected positional arguments"
+      end
+
+    modes = Enum.filter([:record, :record_missing, :live], &opts[&1])
+    if length(modes) > 1, do: raise(ArgumentError, "select one execution mode")
+    mode = List.first(modes) || :replay
+
+    if mode in [:record, :record_missing] and System.get_env("CI") == "true" and
+         !opts[:allow_ci_record],
+       do: raise(ArgumentError, "CI recording requires --allow-ci-record")
+
+    if mode == :live, do: Mix.shell().info("LIVE evaluation: provider requests are enabled")
+
+    if mode in [:record, :record_missing],
+      do: Mix.shell().info("Recording fixtures in #{opts[:fixtures] || "evals/fixtures"}")
+
+    format = opts[:format] || "text"
+    if format not in ~w(text json junit), do: raise(ArgumentError, "invalid report format")
+    min_rate = opts[:min_pass_rate] || 1.0
+    unless min_rate >= 0 and min_rate <= 1, do: raise(ArgumentError, "invalid minimum pass rate")
+
+    baseline =
+      if opts[:baseline] do
+        with {:ok, r} <- opts[:baseline] |> File.read!() |> Jason.decode!() |> Report.from_json(),
+             do: r,
+             else: (_ -> raise ArgumentError, "invalid baseline")
+      end
+
+    guard = Fixture.allowed()
+
+    if mode == :replay,
+      do: Fixture.deny_live_models(allow: guard || [ExAgent.Models.Test, ExAgent.Models.Fallback])
+
+    try do
+      Mix.Task.run("app.start")
+      plans = plans(opts, mode)
+      if mode == :replay, do: Enum.each(plans, &preflight/1)
+
+      reports =
+        Enum.map(plans, fn {m, cases, options} ->
+          report = Eval.run(m.target(opts), cases, options)
+          %{report | suite: m.__eval_suite__()}
+        end)
+
+      report = combine(reports)
+      {:ok, json} = Report.to_json(report)
+      if opts[:save], do: File.write!(opts[:save], Jason.encode!(json))
+      print_report(format, report, json)
+
+      regression =
+        baseline && Keyword.get(opts, :fail_on_regression, true) &&
+          Report.compare(baseline, report).regressed != []
+
+      cond do
+        Enum.any?(report.results, &fixture_error?/1) -> 2
+        regression || report.summary.pass_rate < min_rate -> 1
+        true -> 0
+      end
+    after
+      if mode == :replay do
+        if guard, do: Fixture.deny_live_models(allow: guard), else: Fixture.allow_live_models()
+      end
+    end
+  rescue
+    e ->
+      Mix.shell().error(Exception.message(e))
+      2
+  end
+
+  defp fixture_error?(%{fixture: :not_written}), do: true
+
+  defp fixture_error?(%{
+         error: {:model_request_failed, %ExAgent.RequestError{provider: :fixture}}
+       }),
+       do: true
+
+  defp fixture_error?(_), do: false
+
+  defp plans(opts, mode) do
+    modules =
+      for path <- Path.wildcard("evals/**/*_eval.exs"),
+          {m, _} <- Code.compile_file(path),
+          function_exported?(m, :__eval_suite__, 0),
+          opts[:suite] in [nil, m.__eval_suite__()],
+          do: m
+
+    if modules == [], do: raise(ArgumentError, "no matching evaluation suite")
+
+    plans =
+      for m <- modules do
+        cases = Enum.filter(m.cases(), &(opts[:only] in [nil, &1.name]))
+        options = if function_exported?(m, :options, 0), do: m.options(), else: []
+        dir = opts[:fixtures] || options[:fixtures][:dir] || "evals/fixtures"
+        fixture = Keyword.merge(options[:fixtures] || [], dir: dir, mode: mode)
+        options = Keyword.delete(options, :fixtures) |> Keyword.put(:evaluators, m.evaluators())
+        options = if mode == :live, do: options, else: Keyword.put(options, :fixtures, fixture)
+
+        options =
+          if opts[:repeat], do: Keyword.put(options, :repeat, opts[:repeat]), else: options
+
+        {m, cases, options}
+      end
+
+    names = for {_, cases, _} <- plans, c <- cases, do: c.name
+
+    if names == [] or Enum.uniq(names) != names,
+      do: raise(ArgumentError, "select suites with unique matching cases")
+
+    plans
+  end
+
+  defp preflight({_m, cases, options}) do
+    opts = options[:fixtures]
+
+    for c <- cases do
+      path = Fixtures.path(opts[:dir], c.name)
+
+      with {:ok, f} <- Fixture.open(path, case: c.name) do
+        result = Fixture.attempt(f, options[:repeat] || 1)
+        Fixture.close(f)
+
+        unless match?({:ok, _}, result),
+          do: raise(ArgumentError, "missing fixture attempt: #{path}")
+      else
+        _ -> raise ArgumentError, "invalid or missing fixture: #{path}"
+      end
+    end
+  end
+
+  defp combine([report]), do: report
+
+  defp combine([first | _] = reports) do
+    report = reports |> Enum.flat_map(& &1.results) |> Report.new()
+
+    %{
+      report
+      | mode: first.mode,
+        created_at: first.created_at,
+        cases: Enum.flat_map(reports, & &1.cases),
+        evaluators: reports |> Enum.flat_map(& &1.evaluators) |> Enum.uniq_by(& &1.name)
+    }
+  end
+
+  defp print_report("text", report, _json),
+    do: Mix.shell().info("#{report.mode} evaluation\n" <> Report.format(report))
+
+  defp print_report("json", _, json), do: Mix.shell().info(Jason.encode!(json))
+
+  defp print_report("junit", report, _) do
+    cases =
+      Enum.map(report.results, fn r ->
+        failure = if r.passed, do: "", else: "<failure/>"
+
+        name =
+          r.case
+          |> String.replace("&", "&amp;")
+          |> String.replace("\"", "&quot;")
+          |> String.replace("<", "&lt;")
+          |> String.replace(">", "&gt;")
+
+        "<testcase name=\"#{name} ##{r.attempt}\">#{failure}</testcase>"
+      end)
+
+    Mix.shell().info(
+      "<testsuite tests=\"#{report.summary.runs}\" failures=\"#{report.summary.runs - report.summary.passed}\">#{Enum.join(cases)}</testsuite>"
+    )
+  end
+end

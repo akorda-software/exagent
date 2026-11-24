@@ -202,7 +202,12 @@ defmodule ExAgent.EvalTest do
           {["FAIL: wrong"], true, 0},
           {["undecided", "still undecided"], false, 1}
         ] do
-      judge = Eval.judge(model: %TestModel{script: script}, criteria: "Check the answer")
+      judge =
+        Eval.judge(
+          reasoning: false,
+          model: %TestModel{script: script},
+          criteria: "Check the answer"
+        )
 
       report =
         Eval.run(fn _, _ -> {:ok, %{output: "answer"}} end, [Case.new("one", "task")],
@@ -1073,7 +1078,7 @@ defmodule ExAgent.EvalTest do
       script: [
         fn messages, _ ->
           send(owner, {:review, ExAgent.Message.parts(messages)})
-          "PASS"
+          "VERDICT: PASS"
         end
       ]
     }
@@ -1144,7 +1149,7 @@ defmodule ExAgent.EvalTest do
             Enum.filter(Message.parts(messages), &is_struct(&1, Part.User))
 
           send(owner, {:review, prompt})
-          "PASS"
+          "VERDICT: PASS"
         end
       ]
     }
@@ -1212,7 +1217,10 @@ defmodule ExAgent.EvalTest do
             end)
 
           send(owner, {:review, prompt})
-          if prompt =~ "<task>\n#{expected}\n</task>", do: "PASS", else: "FAIL wrong task"
+
+          if prompt =~ "<task>\n#{expected}\n</task>",
+            do: "VERDICT: PASS",
+            else: "wrong task\nVERDICT: FAIL"
         end
       ]
     }
@@ -1246,7 +1254,7 @@ defmodule ExAgent.EvalTest do
       script: [
         fn _, _ ->
           send(owner, :reviewed)
-          "PASS"
+          "VERDICT: PASS"
         end
       ]
     }
@@ -1338,7 +1346,10 @@ defmodule ExAgent.EvalTest do
               end)
 
             send(owner, {:judged, prompt})
-            if prompt =~ "Paris", do: "PASS: " <> long_reason, else: "FAIL: wrong capital"
+
+            if prompt =~ "Paris",
+              do: long_reason <> "\nVERDICT: PASS",
+              else: "wrong capital\nVERDICT: FAIL"
           end,
           10
         )
@@ -1393,7 +1404,7 @@ defmodule ExAgent.EvalTest do
             {:judged, Enum.find_value(parts, &(match?(%Part.User{}, &1) && &1.content))}
           )
 
-          "PASS"
+          "VERDICT: PASS"
         end
       ]
     }
@@ -1428,7 +1439,7 @@ defmodule ExAgent.EvalTest do
             for %Part.User{} = p <- ExAgent.Message.parts(messages), do: p
 
           send(owner, {:review, prompt})
-          "PASS"
+          "VERDICT: PASS"
         end
       ]
     }
@@ -1490,7 +1501,7 @@ defmodule ExAgent.EvalTest do
           for %Part.User{content: prompt} <- ExAgent.Message.parts(messages),
               do: send(owner, {:review, prompt})
 
-          "PASS"
+          "VERDICT: PASS"
         end
       ]
     }
@@ -1530,7 +1541,7 @@ defmodule ExAgent.EvalTest do
           for %Part.User{content: prompt} <- Message.parts(messages),
               do: send(owner, {:review, prompt})
 
-          "PASS"
+          "VERDICT: PASS"
         end
       ]
     }
@@ -2165,7 +2176,7 @@ defmodule ExAgent.EvalTest do
                 %Part.User{content: prompt} <- parts,
                 do: send(owner, {:judged, prompt})
 
-            "PASS"
+            "VERDICT: PASS"
           end
         ]
       }
@@ -2206,7 +2217,7 @@ defmodule ExAgent.EvalTest do
               {:judged, Enum.find_value(parts, &(match?(%Part.User{}, &1) && &1.content))}
             )
 
-            "PASS"
+            "VERDICT: PASS"
           end
         ]
       }

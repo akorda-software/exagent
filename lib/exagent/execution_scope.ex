@@ -21,7 +21,7 @@ defmodule ExAgent.ExecutionScope do
   alias ExAgent.Message.Usage
 
   @enforce_keys [:pid, :token, :run_id, :root_run_id]
-  defstruct [:pid, :token, :run_id, :root_run_id, :parent_run_id, :deadline]
+  defstruct [:pid, :token, :run_id, :root_run_id, :parent_run_id, :deadline, :fixture]
 
   @type t :: %__MODULE__{
           pid: pid(),
@@ -104,6 +104,7 @@ defmodule ExAgent.ExecutionScope do
   @doc false
   def independent_model_options(scope, opts) do
     with :ok <- call(scope.pid, {:check_independent_model, scope.token}) do
+      opts = if scope.fixture, do: Keyword.put(opts, :fixture, scope.fixture), else: opts
       {:ok, Keyword.put(opts, :deadline, minimum(opts[:deadline], scope.deadline))}
     end
   end
@@ -976,6 +977,7 @@ defmodule ExAgent.ExecutionScope do
     %{
       token: token,
       run_id: run_id,
+      fixture: if(parent, do: parent.fixture, else: opts[:fixture]),
       parent_run_id: if(parent, do: parent.run_id),
       root_run_id: if(parent, do: parent.root_run_id, else: run_id),
       owner: owner,
@@ -1008,7 +1010,8 @@ defmodule ExAgent.ExecutionScope do
       run_id: node.run_id,
       root_run_id: node.root_run_id,
       parent_run_id: node.parent_run_id,
-      deadline: node.deadline
+      deadline: node.deadline,
+      fixture: node.fixture
     }
   end
 

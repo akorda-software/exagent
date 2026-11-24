@@ -46,7 +46,50 @@ defmodule ExAgent.Eval.Report do
 
   alias ExAgent.Eval.Result
 
-  defstruct results: [], summary: %{}
+  defstruct results: [],
+            summary: %{},
+            cases: [],
+            evaluators: [],
+            mode: nil,
+            suite: nil,
+            created_at: nil,
+            imported: false
+
+  @doc "Project an evaluation report to its versioned JSON representation."
+  defdelegate to_json(report, opts \\ []), to: ExAgent.Eval.ReportJSON
+  @doc "Load a versioned report, recalculating its summary."
+  defdelegate from_json(map), to: ExAgent.Eval.ReportJSON
+
+  @doc false
+  def describe(report, cases, evaluators, fixtures) do
+    evaluators = Enum.map(evaluators, &Map.take(&1, [:name, :threshold]))
+
+    cases =
+      Enum.map(cases, fn c ->
+        data = [c.input, c.expected, evaluators]
+
+        digest =
+          case Jason.encode(data, maps: :strict) do
+            {:ok, json} ->
+              {:ok, digest} = ExAgent.Continuation.Record.digest(Jason.decode!(json))
+              digest
+
+            _ ->
+              :crypto.hash(:sha256, :erlang.term_to_binary(data, [:deterministic]))
+              |> Base.encode16(case: :lower)
+          end
+
+        %{name: c.name, digest: digest}
+      end)
+
+    %{
+      report
+      | cases: cases,
+        evaluators: evaluators,
+        created_at: DateTime.to_iso8601(DateTime.utc_now()),
+        mode: if(fixtures, do: Keyword.get(fixtures, :mode, :replay), else: :live)
+    }
+  end
 
   @type t :: %__MODULE__{results: [Result.t()], summary: map()}
 
@@ -141,6 +184,10 @@ defmodule ExAgent.Eval.Report do
        }}
     end)
   end
+
+  defp usage_origin(:replay), do: " (recorded usage and cost)"
+  defp usage_origin(:record_missing), do: " (replayed and newly recorded usage)"
+  defp usage_origin(_), do: ""
 
   defp ratio(_, 0), do: 0.0
   defp ratio(n, d), do: n / d
@@ -263,7 +310,7 @@ defmodule ExAgent.Eval.Report do
   Invalid UTF-8 is replaced in the formatted text. Results retain the original values.
   """
   @spec format(t()) :: String.t()
-  def format(%__MODULE__{results: results, summary: s}) do
+  def format(%__MODULE__{results: results, summary: s, mode: mode}) do
     coverage = s.token_coverage
     skipped = s.all_skipped_runs
     paused = s.paused_runs
@@ -285,7 +332,7 @@ defmodule ExAgent.Eval.Report do
         ", " <>
         "p50 #{s.duration_ms.p50 || "-"} ms, p95 #{s.duration_ms.p95 || "-"} ms, " <>
         "#{format_tokens(s.input_tokens, coverage.input)} in / #{format_tokens(s.output_tokens, coverage.output)} out tokens" <>
-        format_cost(s)
+        format_cost(s) <> usage_origin(mode)
 
     evaluators =
       s.evaluators

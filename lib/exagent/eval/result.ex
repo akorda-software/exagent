@@ -29,6 +29,7 @@ defmodule ExAgent.Eval.Result do
   defstruct [
     :case,
     :attempt,
+    :fixture,
     :run_status,
     :continuation_id,
     :output,

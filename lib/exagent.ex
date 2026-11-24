@@ -231,6 +231,7 @@ defmodule ExAgent do
       definition's postdecode retention bounds. Results expose `:retention`
       measurements of history and public data, excluding live model/configuration.
     * `:model_settings`    — per-run settings overrides.
+    * `:fixture`           — an open `ExAgent.Fixture` shared with descendants.
     * `:stream_text`       — stream model text through the same agent loop.
     * `:tool_call_deltas`  — opt in to `{:tool_call_delta, _}` previews of tool
       arguments in `run_stream/3` and Server events. Previews never enter

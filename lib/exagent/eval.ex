@@ -24,8 +24,8 @@ defmodule ExAgent.Eval do
 
   Use it to compare prompts, models or tools before shipping a change
   (`ExAgent.Eval.Report.compare/2` lists the cases that regressed), or in CI with
-  a pass-rate threshold. Runs call the model for real unless the agent uses a
-  test model, so cost is real; `repeat` measures how stable the agent is.
+  a pass-rate threshold. Replay uses recorded model responses and usage. Live
+  runs and explicit recordings can incur provider costs.
 
   ## Targets
 
@@ -106,6 +106,8 @@ defmodule ExAgent.Eval do
       (default `120_000`); when exceeded, every evaluator of that run fails with
       a timeout reason. Scoring time is not part of the run's `duration_ms`.
     * `:repeat` — runs per case (default `1`).
+    * `:fixtures` — per-case cassette options including required `:dir`, optional
+      `:mode` (defaults to `:replay`) and redaction callbacks for `ExAgent.Fixture.open/2`.
     * `:run_opts` — options for every run, merged under each case's own.
 
   Unknown or duplicate suite options raise `ArgumentError` before any target
@@ -141,6 +143,7 @@ defmodule ExAgent.Eval do
       :timeout,
       :evaluator_timeout,
       :repeat,
+      :fixtures,
       :run_opts
     ])
 
@@ -173,7 +176,25 @@ defmodule ExAgent.Eval do
     {:ok, sup} = Task.Supervisor.start_link()
 
     try do
-      execute(sup, target, runs, evaluators, run_opts, concurrency, timeout, evaluator_timeout)
+      ExAgent.Eval.Fixtures.with_cases(cases, opts[:fixtures], fn fixtures ->
+        runs =
+          for {c, i} <- runs, do: {c, i, ExAgent.Eval.Fixtures.for_attempt(fixtures, c.name, i)}
+
+        report =
+          execute(
+            sup,
+            target,
+            runs,
+            evaluators,
+            run_opts,
+            concurrency,
+            timeout,
+            evaluator_timeout
+          )
+
+        ExAgent.Eval.Fixtures.finish(report, fixtures)
+        |> Report.describe(cases, evaluators, opts[:fixtures])
+      end)
     after
       Supervisor.stop(sup)
     end
@@ -226,8 +247,13 @@ defmodule ExAgent.Eval do
       Task.Supervisor.async_stream_nolink(
         sup,
         runs,
-        fn {c, attempt} ->
-          outcome = attempt(target, c, attempt, run_opts)
+        fn {c, attempt, handle} ->
+          outcome =
+            case handle do
+              {:error, reason} -> failed(c, attempt, reason, 0)
+              {:ok, f} -> attempt(target, c, attempt, run_opts, f)
+            end
+
           compact_outcome(outcome, unscored? or not is_nil(outcome.error))
         end,
         max_concurrency: concurrency,
@@ -238,8 +264,8 @@ defmodule ExAgent.Eval do
       |> Stream.zip(runs)
       |> Stream.map(fn
         {{:ok, outcome}, _} -> outcome
-        {{:exit, :timeout}, {c, attempt}} -> failed(c, attempt, :timeout, timeout)
-        {{:exit, reason}, {c, attempt}} -> failed(c, attempt, {:exit, reason}, nil)
+        {{:exit, :timeout}, {c, attempt, _}} -> failed(c, attempt, :timeout, timeout)
+        {{:exit, reason}, {c, attempt, _}} -> failed(c, attempt, {:exit, reason}, nil)
       end)
 
     if unscored? do
@@ -270,8 +296,9 @@ defmodule ExAgent.Eval do
   end
 
   # One run of the target; never raises, exits or throws into the caller.
-  defp attempt(target, c, attempt, run_opts) do
+  defp attempt(target, c, attempt, run_opts, fixture) do
     opts = Keyword.merge(run_opts, c.run_opts)
+    opts = if fixture, do: Keyword.put(opts, :fixture, fixture), else: opts
     started = System.monotonic_time(:millisecond)
 
     {output, result, error} =
@@ -299,6 +326,7 @@ defmodule ExAgent.Eval do
     %{
       case: c,
       attempt: attempt,
+      fixture: fixture,
       output: output,
       # A failed run keeps its partial result for usage, not for evaluators.
       result: result,
@@ -327,6 +355,12 @@ defmodule ExAgent.Eval do
 
   defp score_all(%{error: nil} = outcome, evaluators) do
     view = %{case: outcome.case, output: outcome.output, result: outcome.result, error: nil}
+
+    view =
+      if outcome[:fixture],
+        do: Map.put(view, :fixture, %{outcome.fixture | section: "grading"}),
+        else: view
+
     Enum.map(evaluators, &score(&1, view))
   end
 
@@ -805,6 +839,9 @@ defmodule ExAgent.Eval do
   or duplicate ID or an invalid selected history records a grading error before
   the reviewer runs. The step history has the same shape as for `tool_called/2`.
 
+  The reviewer reasons before a final `VERDICT: PASS` or `VERDICT: FAIL` line.
+  Set `reasoning: false` for the label-first format.
+
   Options: `:model` and `:criteria` (required), `:model_settings`,
   `:max_transcript_bytes` (default `16_000`, at least `1_024`), `:step`, `:name`. The
   reviewer's usage is not included in the report; an unusable reply scores `0`
@@ -814,8 +851,17 @@ defmodule ExAgent.Eval do
   @spec judge(keyword()) :: Evaluator.t()
   def judge(opts) do
     label = "Eval.judge"
-    keys = [:model, :criteria, :model_settings, :max_transcript_bytes, :step, :name]
+    keys = [:model, :criteria, :model_settings, :max_transcript_bytes, :step, :name, :reasoning]
     ExAgent.Options.validate!(opts, label, keys, [:model, :criteria])
+
+    reasoning = Keyword.get(opts, :reasoning, true)
+    ExAgent.Options.check!(is_boolean(reasoning), label, :reasoning, "a boolean")
+
+    format =
+      if reasoning,
+        do:
+          "Explain your reasoning, then end with exactly one line: VERDICT: PASS or VERDICT: FAIL.",
+        else: "Reply with one line: PASS, or FAIL followed by the reason."
 
     {model, settings, criteria} = ExAgent.Judge.reviewer_options!(opts, :criteria, label)
     max_bytes = Keyword.get(opts, :max_transcript_bytes, 16_000)
@@ -833,7 +879,7 @@ defmodule ExAgent.Eval do
         Facts the agent obtained from tool results in the transcript are
         supported, not invented. When key content is given, the answer must
         convey it; extra correct detail is fine unless the criteria forbid it.
-        Reply with one line: PASS, or FAIL followed by the reason.
+        #{format}
         """
       )
 
@@ -858,7 +904,10 @@ defmodule ExAgent.Eval do
           "\n</transcript>" <>
           key <> "\n\nFinal answer:\n<answer>\n#{bounded(text(output), 2 * quarter)}\n</answer>"
 
-      case ExAgent.Judge.verdict(nil, reviewer, prompt, ["PASS", "FAIL"]) do
+      case ExAgent.Judge.verdict(nil, reviewer, prompt, ["PASS", "FAIL"],
+             reasoning: reasoning,
+             fixture: Map.get(outcome, :fixture)
+           ) do
         {:ok, "PASS", reason} -> {true, reason}
         {:ok, "FAIL", reason} -> {false, reason}
         {:error, reason} -> {:error, "reviewer failed: " <> inspect(reason, limit: 5)}
