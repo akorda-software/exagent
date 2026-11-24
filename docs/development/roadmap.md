@@ -98,13 +98,18 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   los dos proveedores lo aceptan. Offline, `bin/check --partitions 9` da 2.460
   pases y 59 exclusiones. Evidencia en
   `.exagent-local/checks/g3-chatapp-20261124T194853Z/`.
-  **Pendiente de G3, sin proveedor de modelo en la ruta crítica:** la medida
-  real de 5 minutos del chat generado (F1.4) y MCP stdio contra servidores reales
-  (K2).
+  **F1.4 con modelo real:** gen-live sobre estas fuentes pasa en 58 s con la
+  caché de dependencias caliente. Un test opt-in recorre el LiveView generado
+  con el codec ReqLLM: streaming, y pausa por aprobación con remontaje,
+  reanudación por Oban, un único efecto y segunda entrega inerte. Pasa 2/2 con
+  Luna (primer turno en 2,6 s) y 2/2 con Haiku (1,6 s). No se mide la descarga en
+  frío ni el tiempo humano. Evidencia en `.exagent-local/checks/g3-genlive/`.
+  **Pendiente de G3:** MCP stdio contra servidores reales (K2). Exige ejecutar
+  servidores de terceros descargados.
 - **Fase actual:** revisión final y segunda ola (documentación y API) unidas;
   G2 repetida sobre las fuentes finales. G3 de proveedores hecha con las APIs
-  directas de OpenAI y Anthropic (perfiles de K7 y ChatApp). Quedan la medida
-  real de F1.4 y MCP stdio con servidores reales (K2). G4 espera autorización.
+  directas de OpenAI y Anthropic (perfiles de K7, ChatApp y chat generado). Queda
+  MCP stdio con servidores reales (K2). G4 espera autorización.
   F3.4 y Gemini (K7.5) pasan a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
@@ -135,8 +140,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6; K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3) (K7.5 Gemini: 3.1) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; medida real de F1.4 pendiente (G3). F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
-| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; quedan la medida real de F1.4 y MCP stdio real (K2). G4 pendiente de autorización. |
+| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
+| G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); queda MCP stdio real (K2). G4 pendiente de autorización. |
 
 ### Revisión final de la candidata (2026-11-24)
 
@@ -835,8 +840,9 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   ACK perdido, límite combinado de cassette, gate Mix del juez y caducidad.
   El índice del TAR distribuye el destino de diseño. Evidencia en el informe
   del carril `lane-g-fixes/REPORT-g-fixes.md`.
-  F1.4 retira las macros y sus perfiles y documenta el chat generado. La medición
-  con proveedor requiere autorización en G3.
+  F1.4 retira las macros y sus perfiles y documenta el chat generado. Medida
+  con modelo real en G3: gen-live en 58 s con caché caliente y el chat generado
+  2/2 con Luna y con Haiku (`.exagent-local/checks/g3-genlive/`).
 - **F2. Depurador en vivo.** Core implementado: estado OTP redactado,
   listado acotado y Runtime v1 con eventos y pendientes en el nodo de origen.
   Evidencia offline en `runtime_test.exs`, `continuation_server_test.exs` y
