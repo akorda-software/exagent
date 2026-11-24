@@ -29,13 +29,14 @@ defmodule ExAgent.Continuation.DeferredCall do
     :deferred_hash,
     :definition
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [:expires_at]
 
   @type t :: %__MODULE__{
           id: String.t(),
           namespace: String.t(),
           record_id: String.t(),
           revision: pos_integer(),
+          expires_at: integer() | nil,
           operation_id: String.t(),
           deferral_id: String.t(),
           run_id: String.t(),

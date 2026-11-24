@@ -7,6 +7,7 @@ defmodule ExAgent.Fixture do
   alias ExAgent.Continuation.Record
   alias ExAgent.Message.Response
   @limit 32 * 1024 * 1024
+  @max_entries 1024
   @guard {__MODULE__, :allowed}
   defstruct [
     :pid,
@@ -149,7 +150,7 @@ defmodule ExAgent.Fixture do
       with true <- Record.exact?(row, ~w(attempt interactions grading)) and row["attempt"] === i,
            true <- is_list(row["interactions"]) and is_list(row["grading"]),
            entries = row["interactions"] ++ row["grading"],
-           true <- length(entries) <= 1024 || {:limit, :interactions},
+           true <- length(entries) <= @max_entries || {:limit, :interactions},
            true <- Enum.all?(entries, &valid_entry?/1) do
         {:cont, {:ok, Map.put(acc, i, Map.delete(row, "attempt"))}}
       else
@@ -253,7 +254,7 @@ defmodule ExAgent.Fixture do
         idx ->
           {entry, rest} = List.pop_at(entries, idx)
           s = %{s | remaining: put_in(s.remaining, path, rest)}
-          {{:ok, entry}, append(%{s | hits: s.hits + 1}, f, entry)}
+          append(%{s | hits: s.hits + 1}, f, entry, {:ok, entry})
       end
     end)
   end
@@ -282,22 +283,25 @@ defmodule ExAgent.Fixture do
   defp diff(_, _, path), do: [path]
   defp index(l), do: l |> Enum.with_index() |> Map.new(fn {v, i} -> {to_string(i), v} end)
 
-  defp append(s, f, e) do
+  defp append(s, f, e, reply) do
     row = Map.get(s.used, f.attempt, empty())
-    %{s | used: Map.put(s.used, f.attempt, Map.update!(row, f.section, &(&1 ++ [e])))}
+
+    if length(row["interactions"]) + length(row["grading"]) >= @max_entries do
+      {{:error, {:fixture_limit, :interactions}}, %{s | failed: true}}
+    else
+      {reply, %{s | used: Map.put(s.used, f.attempt, Map.update!(row, f.section, &(&1 ++ [e])))}}
+    end
   end
 
   @doc false
   def save_entry(f, e) do
     Agent.get_and_update(f.pid, fn s ->
-      count = Map.get(s.used, f.attempt, %{}) |> Map.values() |> Enum.map(&length/1) |> Enum.sum()
-
       bytes = s.bytes + IO.iodata_length(Jason.encode_to_iodata!(e))
 
-      cond do
-        count >= 1024 -> {{:error, {:fixture_limit, :interactions}}, %{s | failed: true}}
-        bytes > @limit -> {{:error, {:fixture_limit, :bytes}}, %{s | failed: true}}
-        true -> {:ok, append(%{s | recorded: s.recorded + 1, bytes: bytes}, f, e)}
+      if bytes > @limit do
+        {{:error, {:fixture_limit, :bytes}}, %{s | failed: true}}
+      else
+        append(%{s | recorded: s.recorded + 1, bytes: bytes}, f, e, :ok)
       end
     end)
   end

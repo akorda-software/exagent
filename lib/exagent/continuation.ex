@@ -173,6 +173,7 @@ defmodule ExAgent.Continuation do
       approvals =
         for {key, approval} <- open_approvals(record) do
           %ApprovalRequest{
+            expires_at: record["execution"]["expires_at"],
             id: id,
             namespace: store.namespace,
             record_id: record["record_id"],
@@ -196,6 +197,7 @@ defmodule ExAgent.Continuation do
           {:ok, hash} = Deferral.hash(effect)
 
           %DeferredCall{
+            expires_at: record["execution"]["expires_at"],
             id: id,
             namespace: store.namespace,
             record_id: record["record_id"],

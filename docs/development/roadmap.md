@@ -62,7 +62,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.3 implementados, F1.4 pendiente en G1. F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
-| G1–G4 Puertas de publicación | pendiente |
+| G1–G4 Puertas de publicación | Seis correcciones de revisión integradas y verificadas. Siguen G1/F1.4 y G2. |
 
 ## Orden y dependencias
 
@@ -738,6 +738,10 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   `.exagent-local/checks/20261124T122457Z-1529990/`. El recibo del
   consumidor generado, contrastado con las fuentes y plantillas integradas,
   está en `.exagent-local/checks/lane-f1/gen-live-b_cfsu7t/report.json`.
+  La revisión de la candidata añade regresiones de DOM al terminar y remontar,
+  ACK perdido, límite combinado de cassette, gate Mix del juez y caducidad.
+  El índice del TAR distribuye el destino de diseño. Evidencia en el informe
+  del carril `lane-g-fixes/REPORT-g-fixes.md`.
   F1.4 (retirada de macros y guía inicial) corresponde a G1. La medición
   con proveedor requiere autorización en G3.
 - **F2. Depurador en vivo.** Core implementado: estado OTP redactado,
@@ -770,6 +774,14 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   `.exagent-local/checks/20261124T113607Z-1101323/` y `recovery/`.
 
 ## Fase G — Puertas de publicación 3.0
+
+Las seis correcciones de la revisión única se verificaron con las regresiones
+del lote y sin segunda revisión independiente. En main, `bin/check --partitions 9`
+pasó completo con 2.407 pruebas y 36 exclusiones, incluido el TAR idéntico y
+su aislamiento (`.exagent-local/checks/20261124T124543Z-1707946/`). El perfil
+gen-live pasó seis pruebas con Models.Test y PostgreSQL 17.4; sus fuentes y
+plantillas coinciden con main. Recibo en
+`.exagent-local/checks/lane-g-fixes/gen-live-w1_s7vj5/report.json`.
 
 - **G1. Documentación.** Un camino feliz de 10 líneas en el README y en
   getting started, guías revisadas contra el código, la guía de migración 2.x →

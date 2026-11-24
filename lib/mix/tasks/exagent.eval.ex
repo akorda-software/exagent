@@ -113,7 +113,7 @@ defmodule Mix.Tasks.Exagent.Eval do
        }),
        do: true
 
-  defp fixture_error?(_), do: false
+  defp fixture_error?(result), do: Enum.any?(result.scores, &(&1[:fixture_error] == true))
 
   defp plans(opts, mode) do
     modules =

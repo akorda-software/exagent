@@ -475,6 +475,9 @@ defmodule ExAgent.Eval do
       {:skip, reason} ->
         %{name: e.name, score: nil, passed: nil, reason: reason}
 
+      {:fixture_error, reason} ->
+        Map.put(grading_error(e, reason), :fixture_error, true)
+
       {:failed, reason} ->
         grading_error(e, reason)
 
@@ -485,6 +488,11 @@ defmodule ExAgent.Eval do
 
   defp grading_error(e, reason),
     do: %{name: e.name, score: 0.0, passed: false, reason: reason, error: true}
+
+  defp normalize(
+         {:error, {:model_request_failed, %ExAgent.RequestError{provider: :fixture}} = reason}
+       ),
+       do: {:fixture_error, "reviewer failed: " <> inspect(reason, limit: 5)}
 
   defp normalize({:error, reason}) when is_binary(reason), do: {:failed, reason}
 
@@ -908,9 +916,17 @@ defmodule ExAgent.Eval do
              reasoning: reasoning,
              fixture: Map.get(outcome, :fixture)
            ) do
-        {:ok, "PASS", reason} -> {true, reason}
-        {:ok, "FAIL", reason} -> {false, reason}
-        {:error, reason} -> {:error, "reviewer failed: " <> inspect(reason, limit: 5)}
+        {:ok, "PASS", reason} ->
+          {true, reason}
+
+        {:ok, "FAIL", reason} ->
+          {false, reason}
+
+        {:error, {:model_request_failed, %ExAgent.RequestError{provider: :fixture}}} = error ->
+          error
+
+        {:error, reason} ->
+          {:error, "reviewer failed: " <> inspect(reason, limit: 5)}
       end
     end)
   end

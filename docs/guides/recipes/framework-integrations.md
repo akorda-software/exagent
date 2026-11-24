@@ -18,7 +18,10 @@ this variant in production requires the host setting
 `config :my_app, :allow_unauthenticated_chat, true`.
 
 The generated code belongs to the application. Review its tool and versioned
-continuation bindings when changing the model or its policy.
+continuation bindings when changing the model or its policy. Render only user
+text and assistant Text parts from history. A lost admission reply carries the
+request ID. Keep it while waiting for a matching conversation event and
+suppress further submissions during that wait.
 
 ## Existing integration recipes
 

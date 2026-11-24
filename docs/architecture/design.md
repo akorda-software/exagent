@@ -666,6 +666,11 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 ## 7. Runtime con estado, eventos y observabilidad
 
+El chat generado proyecta el texto del usuario y las partes Text del asistente
+al montar y al finalizar. Si pierde el ACK de admisión, conserva el request_id
+y bloquea otro envío hasta recibir un evento de esa petición, conversación y
+emisor. Runtime.pending lee la caducidad del registro que aporta cada item.
+
 Conversations activa un Server temporal por clave local. Por defecto hiberna
 tras 15 segundos y para tras 15 minutos de inactividad confirmada en idle o
 paused. Trabajo actual o en cola, checkpoints pendientes y pids adjuntos
@@ -1435,6 +1440,16 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Correcciones de revisión de la candidata F1/F2/F4
+
+La proyección por campo content revelaba partes internas y la pérdida del ACK
+se mostraba como rechazo. Ambos golden y el consumidor PostgreSQL ejercitan la
+proyección y correlación. El límite de cassette se aplica al añadir cualquier
+entrada de un intento, sumando target y grading. Un fallo de fixture del juez
+marca el score en memoria para el gate de CI y conserva el formato portable v1.
+La caducidad procede de la misma revisión que los argumentos redactados.
+Los hosts con código generado incorporan los cambios a su LiveView.
 
 ### 2026-11-24 — Instalador y chat propiedad del host (F1)
 

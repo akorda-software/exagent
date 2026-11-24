@@ -47,7 +47,7 @@ distinguish offline demos from real provider, SQL and backend acceptance.
 |---|---|
 | What is actually supported? | [Support and release status](status.md) |
 | How do the layers fit together? | [Architecture](architecture/overview.md) |
-| Why were these contracts selected? | [Design (current contracts)](architecture/design.md) |
+| Where are the application-facing contracts documented? | [Application manual](guides/index.md) |
 | What changes from 1.x? | [Migration](guides/migration.md) |
 | What changed? | [Changelog](changelog.md) |
 
@@ -63,7 +63,7 @@ las guías anteriores son la entrada habitual. En el checkout, empezar por
 | Objetivo | Documento |
 |---|---|
 | Estado, plan 3.0 y orden de trabajo | [Roadmap](development/roadmap.md) |
-| Contratos vigentes y registro de decisiones | [Diseño](architecture/design.md) |
+| Contratos vigentes y registro de decisiones (checkout y paquete fuente) | [Diseño](architecture/design.md) |
 | Método de ejecución vigente | [Execution flow](development/execution-flow.md) |
 | Rutina local, exclusiones y gates | [Verificación](development/verification.md) |
 | Publicar una versión oficial desde GitHub | [Publicación en Hex](development/releasing.md) |

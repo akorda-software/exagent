@@ -91,6 +91,45 @@ defmodule ExAgent.EvalFixtureTest do
     end
   end
 
+  @tag :tmp_dir
+  test "record_missing bounds recordings and hits across both attempt sections", %{tmp_dir: dir} do
+    path = Path.join(dir, "full.json")
+    agent = ExAgent.new(model: %Test{})
+    {:ok, f} = Fixture.open(path, mode: :record)
+    {:ok, _} = ExAgent.run(agent, "cached", fixture: f)
+    {:ok, _} = Fixture.close(f)
+    doc = Jason.decode!(File.read!(path))
+    [row] = doc["attempts"]
+    [entry] = row["interactions"]
+
+    for n <- [1023, 1024] do
+      original =
+        Jason.encode!(%{
+          doc
+          | "attempts" => [%{row | "interactions" => [], "grading" => List.duplicate(entry, n)}]
+        })
+
+      File.write!(path, original)
+      {:ok, f} = Fixture.open(path, mode: :record_missing)
+      {:ok, _} = ExAgent.run(agent, "new", fixture: f)
+      grading = %{f | section: "grading"}
+      for _ <- 1..1023, do: assert({:ok, _} = Fixture.lookup(grading, %{}, entry["fingerprint"]))
+
+      if n == 1024 do
+        assert {:error, {:fixture_limit, :interactions}} =
+                 Fixture.lookup(grading, %{}, entry["fingerprint"])
+
+        assert {:error, :not_written} = Fixture.close(f)
+        assert File.read!(path) == original
+      else
+        assert {:ok, %{hits: 1023, recorded: 1}} = Fixture.close(f)
+      end
+
+      assert {:ok, reopened} = Fixture.open(path)
+      assert {:ok, _} = Fixture.close(reopened)
+    end
+  end
+
   test "guard rejects a target that discards run options before dispatch" do
     owner = self()
     Fixture.deny_live_models(allow: [])
@@ -191,8 +230,8 @@ defmodule ExAgent.EvalFixtureTest do
       File.write!("evals/example_eval.exs", """
       defmodule ExampleFixtureSuite do
         use ExAgent.Eval.Suite, name: "example"
-        def cases, do: [ExAgent.Eval.Case.new("case","task",expected: Process.get(:expected,"answer"))]
-        def evaluators, do: [ExAgent.Eval.equals()]
+        def cases, do: [ExAgent.Eval.Case.new("case", "task")]
+        def evaluators, do: [ExAgent.Eval.judge(model: %ExAgent.Models.Test{label: Process.get(:verdict, "VERDICT: PASS")}, criteria: "correct")]
         def target(_), do: ExAgent.new(model: %ExAgent.Models.Test{label: "answer"})
       end
       """)
@@ -209,9 +248,18 @@ defmodule ExAgent.EvalFixtureTest do
       assert runner.([]) == 2
       assert runner.(["--record", "--allow-ci-record", "--save", "base.json"]) == 0
       assert runner.(["--baseline", "base.json", "--format", "junit"]) == 0
-      Process.put(:expected, "changed")
+      Process.put(:verdict, "VERDICT: FAIL")
+      assert runner.(["--record", "--allow-ci-record", "--min-pass-rate", "0.0"]) == 0
       assert runner.(["--baseline", "base.json", "--min-pass-rate", "0.0"]) == 1
       assert runner.(["--min-pass-rate", "0.9"]) == 1
+      assert runner.(["--min-pass-rate", "0.0"]) == 0
+      [path] = Path.wildcard("evals/fixtures/*.json")
+      doc = Jason.decode!(File.read!(path))
+      [row] = doc["attempts"]
+      File.write!(path, Jason.encode!(%{doc | "attempts" => [%{row | "grading" => []}]}))
+      assert runner.(["--min-pass-rate", "0.0", "--save", "missing.json"]) == 2
+      assert {:ok, report} = File.read!("missing.json") |> Jason.decode!() |> Report.from_json()
+      assert report.summary.grading_error_runs == 1
     end)
   end
 

@@ -103,7 +103,8 @@ The task discovers `evals/**/*_eval.exs`. Select by suite or case name with
 `--suite` and `--only`. Use `--repeat N` to record multiple attempts, and
 `--fixtures DIR` to override `evals/fixtures`. Exit 1 indicates a failed gate,
 and 2 indicates configuration or fixture failure. The pass-rate gate defaults
-to 1.0. Baseline comparison also rejects point regressions on shared cases
+to 1.0. Missing judge recordings also exit 2 at a threshold of zero.
+Baseline comparison also rejects point regressions on shared cases
 unless you pass `--no-fail-on-regression`.
 
 Replay blocks live Model dispatch across the VM, including separately started
@@ -118,7 +119,9 @@ A changed request requires a new recording. Replayed token and cost values
 come from the recorded response.
 
 Recording with a real model can incur costs. Use `--record-missing` to record
-unmatched requests and prune unused entries. CI requires `--allow-ci-record`
+unmatched requests and prune unused entries. Each attempt allows 1,024 entries
+across target and grading, counting reused and newly recorded responses.
+An overflow preserves the previous file. CI requires `--allow-ci-record`
 to record. Use `--live` for an explicitly live run. Requests are omitted from
 disk by default. For real data, supply `redact_request:` and `redact_response:`
 under `fixtures:` in the suite's `options/0`. Redact before enabling

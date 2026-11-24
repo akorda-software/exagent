@@ -33,7 +33,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
     :definition,
     :decisions
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [:expires_at]
 
   @type decision_kind :: :approve | :edit | :deny
   @type t :: %__MODULE__{
@@ -41,6 +41,7 @@ defmodule ExAgent.Continuation.ApprovalRequest do
           namespace: String.t(),
           record_id: String.t(),
           revision: pos_integer(),
+          expires_at: integer() | nil,
           approval_id: String.t(),
           payload_hash: String.t(),
           operation_id: String.t(),

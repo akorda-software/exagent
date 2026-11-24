@@ -10,7 +10,14 @@ defmodule ChatHostWeb.ChatLive.Show do
 
     socket =
       socket
-      |> assign(scope: scope, key: {row.owner_id, row.id}, draft: "", approvals: [], cursor: nil)
+      |> assign(
+        scope: scope,
+        key: {row.owner_id, row.id},
+        draft: "",
+        approvals: [],
+        cursor: nil,
+        uncertain_id: nil
+      )
       |> stream(:messages, [])
 
     if connected?(socket) do
@@ -60,9 +67,26 @@ defmodule ChatHostWeb.ChatLive.Show do
   defp rows(messages, offset) do
     messages
     |> Enum.with_index(offset)
-    |> Enum.map(fn {m, i} ->
-      text = for %{content: text} <- m.parts, is_binary(text), do: text
-      %{id: i, text: Enum.join(text, " ")}
+    |> Enum.flat_map(fn {message, i} ->
+      visible =
+        case message do
+          %ExAgent.Message.Request{parts: parts} ->
+            Enum.flat_map(parts, fn
+              %ExAgent.Message.Part.User{content: text} when is_binary(text) ->
+                [text]
+
+              %ExAgent.Message.Part.User{content: items} when is_list(items) ->
+                for %{"type" => "text", "text" => text} <- items, is_binary(text), do: text
+
+              _ ->
+                []
+            end)
+
+          %ExAgent.Message.Response{parts: parts} ->
+            for %ExAgent.Message.Part.Text{content: text} <- parts, is_binary(text), do: text
+        end
+
+      if visible == [], do: [], else: [%{id: i, text: Enum.join(visible, " ")}]
     end)
   end
 
@@ -104,6 +128,11 @@ defmodule ChatHostWeb.ChatLive.Show do
       socket = assign(socket, :cursor, Event.cursor(event))
 
       socket =
+        if event.request_id == socket.assigns.uncertain_id,
+          do: assign(socket, :uncertain_id, nil),
+          else: socket
+
+      socket =
         case event do
           %Event{type: :text_delta, payload: %{text: text}} when is_binary(text) ->
             update(socket, :draft, &(&1 <> text))
@@ -125,13 +154,19 @@ defmodule ChatHostWeb.ChatLive.Show do
   end
 
   @impl true
+  def handle_event("send", _, %{assigns: %{uncertain_id: id}} = socket) when is_binary(id),
+    do: {:noreply, socket}
+
   def handle_event("send", %{"prompt" => text}, socket) do
+    socket = clear_flash(socket, :error)
+
     case Conversations.call(
            Agents.Conversations,
            socket.assigns.key,
            &Server.send_message(&1, text, stream_text: true)
          ) do
       {:ok, _} -> {:noreply, socket}
+      {:error, {:delivery_unconfirmed, id}} -> {:noreply, assign(socket, :uncertain_id, id)}
       {:error, _} -> {:noreply, put_flash(socket, :error, "Message could not be admitted")}
     end
   end
@@ -164,9 +199,11 @@ defmodule ChatHostWeb.ChatLive.Show do
     ~H"""
     <main>
       <h1>Chat</h1>
+      <p :if={Phoenix.Flash.get(@flash, :error)} id="admission-error" role="alert">{Phoenix.Flash.get(@flash, :error)}</p>
       <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id}>{row.text}</p></div>
       <p id="draft">{@draft}</p>
-      <form id="prompt" phx-submit="send"><label>Message <input name="prompt" required /></label><button>Send</button></form>
+      <p :if={@uncertain_id} id="admission" role="status">Delivery unconfirmed for {@uncertain_id}. Waiting for confirmation.</p>
+      <form id="prompt" phx-submit="send"><label>Message <input name="prompt" required /></label><button disabled={@uncertain_id != nil}>Send</button></form>
       <form :for={request <- @approvals} id={"review-" <> request.operation_id} phx-submit="decide">
         <h2>Review {request.tool_name}</h2>
         <pre>{Jason.encode!(request.args)}</pre>

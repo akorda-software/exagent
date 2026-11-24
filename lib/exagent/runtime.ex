@@ -116,7 +116,7 @@ defmodule ExAgent.Runtime do
                id: item.id,
                tool: item.tool_name,
                decisions: Map.get(item, :decisions, []),
-               expires_at: Map.get(item, :expires_at),
+               expires_at: item.expires_at,
                args: redact(policy, :args, item.args)
              }
            end)}

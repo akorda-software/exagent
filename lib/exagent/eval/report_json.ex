@@ -22,7 +22,11 @@ defmodule ExAgent.Eval.ReportJSON do
         row = %{
           row
           | error: if(report.imported, do: r.error, else: diagnostic(r.error)),
-            scores: Enum.map(r.scores, &Map.put_new(&1, :error, false))
+            scores:
+              Enum.map(
+                r.scores,
+                &(&1 |> Map.delete(:fixture_error) |> Map.put_new(:error, false))
+              )
         }
 
         if max == 0, do: row, else: Map.put(row, :output_preview, preview(r.output, max))

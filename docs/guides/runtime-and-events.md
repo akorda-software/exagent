@@ -154,7 +154,8 @@ Usage retains its accounting quality. Idle time and attachment count are
 `nil` until the host runtime measures them.
 
 Fetch `ExAgent.Runtime.pending(pid)` for the open detail only; this reads the
-Server's Store. Items contain identifiers and accepted decisions, with
+Server's Store. Each item includes the same execution revision's `expires_at`
+(Unix milliseconds or `nil`), identifiers and accepted decisions, with
 `:redacted` arguments. Only trusted host configuration may set
 `content: {:redact, {module, function, extra_args}}`. The MFA runs on the
 target node and its output is visible to the operator. Exceptions yield

@@ -785,6 +785,28 @@ defmodule ExAgent.ContinuationServerTest do
     GenServer.stop(server)
   end
 
+  test "pending summaries read the expiration of their persisted execution", %{store: store} do
+    for expiry <- [nil, System.system_time(:millisecond) + 60_000] do
+      {:ok, server} =
+        Server.start_link(
+          agent: agent(self()),
+          agent_id: "pending-#{inspect(expiry)}",
+          namespace: "server-c7",
+          store: store,
+          continuation: %{config() | expires_at: expiry}
+        )
+
+      assert {:ok, %{status: :paused}} =
+               Server.chat(server, "hold", permissions: Permissions.new!(default: :ask))
+
+      assert {:ok, %{record: %{"execution" => %{"expires_at" => ^expiry}}}} =
+               Server.continuation(server)
+
+      assert {:ok, [%{expires_at: ^expiry, args: :redacted}]} = ExAgent.Runtime.pending(server)
+      GenServer.stop(server)
+    end
+  end
+
   def mask_args(:args, args) when is_map(args), do: :masked
 
   test "a denial resumes without the effect and then drains the queue", %{store: store} do

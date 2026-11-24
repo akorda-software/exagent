@@ -27,16 +27,61 @@ defmodule <%= @web %>.ChatLiveTest do
   end
 
   test "streams a message to completion", %{conn: conn, scope: scope} do
-    Application.put_env(:<%= @app %>, :chat_model, %Test{label: "Hello world"})
+    alias ExAgent.Message.{Part, Request, Response}
+    response = %Response{parts: [%Part.Thinking{content: "private thought"}, %Part.Text{content: "Hello world"}]}
+    Application.put_env(:<%= @app %>, :chat_model, %Test{script: [response, response]})
     row = Chat.create(scope)
     :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
     {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
-    form(view, "#prompt", prompt: "Hello") |> render_submit()
+    server = Conversations.whereis(Agents.Conversations, {row.owner_id, row.id})
+    seed = %Request{parts: [%Part.System{content: "private instruction"}, %Part.User{content: "Earlier"}]}
+    {:ok, _} = Server.chat(server, "First", message_history: [seed])
+    assert_receive {:exagent_event, %Event{type: :run_finished}}, 5000
+    form(view, "#prompt", prompt: "Visible question") |> render_submit()
     assert_receive {:exagent_event, %Event{type: :text_delta}}, 5000
     assert_receive {:exagent_event, %Event{type: :run_finished}}, 5000
-    assert has_element?(view, "#messages", "Hello world")
-    assert has_element?(view, "#draft:empty")
+    assert_visible = fn view ->
+      assert has_element?(view, "#messages p", "Earlier")
+      assert has_element?(view, "#messages p", "Visible question")
+      assert has_element?(view, "#messages p", "Hello world")
+      assert has_element?(view, "#draft:empty")
+      refute render(view) =~ "private thought"
+      refute render(view) =~ "private instruction"
+    end
+    assert_visible.(view)
+    {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}")
+    assert_visible.(reconnected)
     Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
+  end
+
+  test "reconciles a lost admission reply by request identity", %{conn: conn, scope: scope} do
+    Application.put_env(:<%= @app %>, :chat_model, %Test{label: "Delivered once"})
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+    owner = Conversations.whereis(Agents.Conversations, key)
+    emitter = Server.health(owner).emitter_id
+    :ok = :sys.suspend(owner)
+    id = try do
+      html = form(view, "#prompt", prompt: "Once") |> render_submit()
+      [_, id] = Regex.run(~r/Delivery unconfirmed for (req_[^.]+)\./, html)
+      assert has_element?(view, "#prompt button[disabled]")
+      render_submit(view, "send", %{"prompt" => "Duplicate"})
+      send(view.pid, {:exagent_event, %Event{id: "other-event", occurred_at: DateTime.utc_now(), namespace: row.owner_id, agent_id: row.id, emitter_id: emitter, seq: 1, type: :run_started, request_id: "other"}})
+      assert has_element?(view, "#admission", id)
+      id
+    after
+      :sys.resume(owner)
+    end
+    assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^id}}, 5000
+    refute has_element?(view, "#admission")
+    assert has_element?(view, "#messages p", "Delivered once")
+    refute has_element?(view, "#messages p", "Duplicate")
+    render_submit(view, "send", %{"prompt" => %{"invalid" => "part"}})
+    assert has_element?(view, "#admission-error", "Message could not be admitted")
+    refute has_element?(view, "#admission")
+    :ok = Conversations.stop(Agents.Conversations, key)
   end
 
   for decision <- [:approve, :deny] do

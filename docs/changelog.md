@@ -11,6 +11,17 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- Generated chats display user text and assistant text in history. On a lost
+  admission reply they retain the request ID and wait for a matching event.
+  Hosts that generated the candidate chat earlier should port the updated
+  `ChatLive.Show` handlers, render function and tests to their owned files.
+- Fixture attempts allow 1,024 combined target and grading entries, including
+  reused entries. Exceeding the limit preserves the prior recording. A judge
+  fixture failure exits Mix eval with code 2 at every pass-rate threshold.
+  Portable evaluation reports retain their v1 schema.
+- Pending review items expose the execution's persisted expiration in
+  milliseconds, or `nil` for an execution without expiration.
+
 - **Phoenix chat generator** — Install optional Igniter in the host, run
   `mix exagent.install` and then `mix exagent.gen.live Chat` to generate
   owner-scoped LiveViews, host migrations and an Oban resume worker.
