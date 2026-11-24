@@ -575,6 +575,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `prompt_cache`:
   - OpenRouter: `true` o `[ttl: "5m" | "1h"]` añade `cache_control` al último mensaje system y al último mensaje.
   - OpenAI: `true` (caché automática) o `[key: k]` envía `prompt_cache_key`.
+  - Anthropic: `true` o `[ttl: "5m" | "1h"]` activa las opciones stock `anthropic_prompt_cache` y `anthropic_cache_messages` (y `anthropic_prompt_cache_ttl`): `cache_control` en la última tool, el último bloque de system y el último mensaje. Se fusionan con `provider_options`; la caché gana en sus claves.
   - `new/1` rechaza con `ArgumentError` el resto de providers y las opciones que el provider no admite; la petición repite la comprobación como guard (`{:unsupported | :invalid_option | :unsupported_options, :prompt_cache}`) para structs cambiados después. No forma parte del binding.
 - Errores: siempre `%RequestError{}`.
   - Antes del IO, `provider: :req_llm` con `reason` del vocabulario `{:invalid_option, f}`, `{:unsupported_options, kind}`, `{:unsupported, what}` (`what` incluye `:streaming`, `:profile`, `:request_part`, `:modality` y `:thinking_budget`), `:missing_credentials`, `:invalid_base_url`, `:invalid_tool_arguments`, `{:continuation_mismatch, :target | :routing | :mode}`, `{:stream_limit, :chunks | :chunk_bytes | :response_bytes}` o `{:observability_conflict, :req_llm_bridge}`.
@@ -1501,6 +1502,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — `prompt_cache` de Anthropic con las opciones stock (K7, G3)
+- **Problema:** `prompt_cache` solo admitía OpenRouter y OpenAI. Con Anthropic directo, `new/1` lanzaba `ArgumentError`, el caso 33 de ChatApp no aplicaba y una aplicación con instrucciones largas pagaba el prefijo entero en cada turno. ReqLLM 1.31.0 stock ya trae `anthropic_prompt_cache`, `anthropic_cache_messages` y `anthropic_prompt_cache_ttl`.
+- **Decisión:** en Anthropic, `true` o `[ttl: "5m" | "1h"]` activa esas opciones del provider. Stock pone `cache_control` en la última tool, el último bloque de system y el último mensaje (3 breakpoints de los 4 que admite la API) y añade su cabecera beta. `[key:]`, un `ttl` desconocido o repetido lanzan `ArgumentError`. Las lecturas (`cache_read_input_tokens`) ya se normalizan como `details["cached_tokens"]` exactos. Sigue fuera del binding.
+- **Alternativas:** marcar breakpoints propios reescribiendo el cuerpo (no es stock ni tiene un consumidor que lo pida); `prompt_cache: [breakpoints: ...]` configurable (sin consumidor; el esquema stock cubre el prefijo estable de instrucciones, tools e historial).
+- **Impacto y migración:** aditivo. Lo que lanzaba `ArgumentError` en Anthropic se acepta, y el mensaje del resto de providers cita los tres que admiten caché. Las opciones de la caché se fusionan con `provider_options` y ganan en sus claves. Por debajo del mínimo cacheable del modelo, la API no cachea ni falla: `cached_tokens` queda en 0.
+- **Evidencia:** `req_llm_profiles_test.exs` comprueba el cuerpo enviado (3 `cache_control` con ttl, segunda petición, `true` sin ttl, binding igual y rechazos); `real_providers_test.exs` «prompt cache reads the prefix of an earlier turn» lee caché en un turno posterior con OpenAI y Anthropic directos (suite 25/25); ChatApp 33 con `anthropic:claude-haiku-5-5` marca las tres peticiones y lee 1994 y 2080 tokens en frío. Evidencia en `.exagent-local/checks/prompt-cache-live/`.
 
 ### 2026-11-24 — MCP stdio en `2025-06-18` con `initialize` validado (K2, G3)
 - **Problema:** stdio pedía `2024-11-05` sin validar el `initialize` (un `%{}` bastaba) y HTTP usaba `2025-06-18` con validación. K2 lo dejó así hasta tener evidencia con servidores reales, porque el binding persistido de stdio guarda `"2024-11-05"` y cambiarlo impediría restaurar registros 2.x. `structuredContent`, que el cliente ya lee, es de `2025-06-18`.

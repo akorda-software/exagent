@@ -590,6 +590,54 @@ defmodule ExAgent.ReqLLMProfilesTest do
     end
   end
 
+  test "anthropic: prompt_cache marks the last tool, the system and the newest message" do
+    url =
+      serve(:anthropic_messages_v1, :buffered, [
+        turn(calls: [call(~s({"arguments":{"value":1}}))]),
+        final()
+      ])
+
+    model = model(:anthropic_messages_v1, url, prompt_cache: [ttl: "1h"])
+    agent = ExAgent.new(model: model, instructions: "Stable policy.", tools: [tool()])
+    assert {:ok, %{output: "done"}} = run(agent, :buffered)
+    control = %{"type" => "ephemeral", "ttl" => "1h"}
+
+    assert [{_, first}, {_, second}] = requests()
+    assert length(second["messages"]) == 3
+
+    for body <- [first, second] do
+      assert List.last(body["tools"])["cache_control"] == control
+      # The last system block (after the envelope instruction) carries the mark.
+      assert %{"text" => "Stable policy.", "cache_control" => ^control} =
+               List.last(body["system"])
+
+      assert Enum.count(body["system"], &Map.has_key?(&1, "cache_control")) == 1
+      assert List.last(List.last(body["messages"])["content"])["cache_control"] == control
+      # Stock adds one breakpoint per section, within Anthropic's limit of four.
+      assert length(Regex.scan(~r/"cache_control"/, Jason.encode!(body))) == 3
+    end
+
+    # Only the newest message moves; the earlier prefix is resent unchanged.
+    assert [%{"role" => "user", "content" => "go"} | _] = second["messages"]
+
+    # `true` keeps the default TTL, and caching stays outside the binding.
+    url = serve(:anthropic_messages_v1, :buffered, [final()])
+    cached = model(:anthropic_messages_v1, url, prompt_cache: true)
+    assert {:ok, _} = run(ExAgent.new(model: cached, instructions: "Stable policy."), :buffered)
+    assert [{_, body} | _] = requests()
+    assert [%{"cache_control" => %{"type" => "ephemeral"} = default}] = body["system"]
+    refute Map.has_key?(default, "ttl")
+
+    assert Model.continuation_binding(cached) ==
+             Model.continuation_binding(model(:anthropic_messages_v1, url))
+
+    for cache <- [[key: "tenant"], [ttl: "2h"], [ttl: "1h", ttl: "1h"]] do
+      assert_raise ArgumentError, ~r/:prompt_cache: expected .* for :anthropic/, fn ->
+        model(:anthropic_messages_v1, url, prompt_cache: cache)
+      end
+    end
+  end
+
   test "anthropic: reported cache counts, zero included, are available; thinking never is" do
     observe_requests()
 

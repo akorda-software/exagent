@@ -29,10 +29,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   bindings. Migrate the old profile keys, reasoning options and request
   timeouts. Keep the mandatory tool arguments envelope. Token usage and cost
   preserve missing or partial evidence.
+- `prompt_cache` supports the Anthropic API: `true` or `[ttl: "5m" | "1h"]`
+  enables stock ReqLLM's `anthropic_prompt_cache` and `anthropic_cache_messages`
+  (breakpoints on the last tool, the last system block and the newest message).
+  Cache reads are exact `usage.details["cached_tokens"]`; `[key: _]` raises.
+  The cache options are merged into `provider_options` and win on their keys.
 - `Models.ReqLLM.new/1` validates `:prompt_cache` against the resolved
-  provider. A provider without prompt caching (Anthropic, Google, Groq…) or an
-  option the provider cannot honour (OpenAI `ttl`, OpenRouter `key`, an unknown
-  `ttl`) raises `ArgumentError` at construction instead of returning
+  provider. A provider without prompt caching (Google, Groq…) or an option the
+  provider cannot honour (OpenAI `ttl`, an OpenRouter or Anthropic `key`, an
+  unknown `ttl`) raises `ArgumentError` at construction instead of returning
   `RequestError` `{:unsupported, :prompt_cache}` (or `:invalid_option`,
   `:unsupported_options`) from the first request. The request keeps the check
   for structs changed after `new/1`. Build models in a `try` or validate

@@ -4,7 +4,8 @@ defmodule ExAgent.Models.ReqLLMPromptCache do
   # Prompt caching is a cost optimization: it never changes history, tools or
   # continuation binding. OpenRouter forwards explicit `cache_control`
   # breakpoints (Anthropic/Gemini routes); OpenAI caches automatically and
-  # accepts a stable routing key.
+  # accepts a stable routing key; Anthropic uses stock ReqLLM's breakpoints on
+  # the last tool, the last system block and the newest message.
 
   @ttls ["5m", "1h"]
 
@@ -22,6 +23,17 @@ defmodule ExAgent.Models.ReqLLMPromptCache do
     end
   end
 
+  def resolve!(opts, :anthropic) when is_list(opts) do
+    allowed!(opts, [:ttl])
+    base = [anthropic_prompt_cache: true, anthropic_cache_messages: true]
+
+    case opts[:ttl] do
+      nil -> %{provider_options: base}
+      ttl when ttl in @ttls -> %{provider_options: base ++ [anthropic_prompt_cache_ttl: ttl]}
+      _ -> fail!({:invalid_option, :prompt_cache})
+    end
+  end
+
   def resolve!(opts, :openai) when is_list(opts) do
     allowed!(opts, [:key])
 
@@ -35,17 +47,13 @@ defmodule ExAgent.Models.ReqLLMPromptCache do
   def resolve!(opts, _provider) when is_list(opts), do: fail!({:unsupported, :prompt_cache})
   def resolve!(_, _), do: fail!({:invalid_option, :prompt_cache})
 
-  @doc "Adds the OpenAI cache key to the request's provider options."
-  def put_key(opts, %{key: key}),
-    do:
-      Keyword.update(
-        opts,
-        :provider_options,
-        [prompt_cache_key: key],
-        &Keyword.put(&1, :prompt_cache_key, key)
-      )
+  @doc "Adds the OpenAI cache key or the Anthropic cache options to the provider options."
+  def put_options(opts, %{key: key}), do: merge(opts, prompt_cache_key: key)
+  def put_options(opts, %{provider_options: cache}), do: merge(opts, cache)
+  def put_options(opts, _cache), do: opts
 
-  def put_key(opts, _cache), do: opts
+  defp merge(opts, cache),
+    do: Keyword.update(opts, :provider_options, cache, &Keyword.merge(&1, cache))
 
   @doc """
   Marks the last system message and the newest message, so each request reuses

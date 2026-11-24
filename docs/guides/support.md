@@ -24,7 +24,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Reusable compaction summaries | `Compaction.Summary` with `memo: Compaction.Memo` | In-memory and bounded; a lost memo costs one extra summary. |
 | Native JSON Schema output | `output_mode: :native` on an OpenAI Chat or Responses model | Non-strict remote schema; local Ecto validation remains authoritative. Anthropic and OpenRouter raise at construction: use `:tool`. |
 | Images and documents | `ExAgent.run(agent, [%{type: "text", ...}, %{type: "image", ...}])` | Each modality must be declared by the model; PDFs need a document-capable transport: OpenRouter, Anthropic, Google or OpenAI Responses. |
-| Prompt caching | `Models.ReqLLM.new(prompt_cache: ...)` | OpenRouter `cache_control` breakpoints or an OpenAI cache key; other providers reject it. |
+| Prompt caching | `Models.ReqLLM.new(prompt_cache: ...)` | OpenRouter `cache_control` breakpoints, ReqLLM's Anthropic breakpoints or an OpenAI cache key; other providers reject it. |
 | Retries and fallback models | `Models.Fallback.new(models: [...])` | Retries only failures without output; switching models needs `foreign_history: :portable`. |
 | Final answer at the step limit | `ExAgent.new(on_max_steps: :final)` | The last step cannot call function tools; a call there is not executed. |
 | Deterministic local runs | `model: "test"` or `%Models.Test{script: ...}` | Exercises the agent loop without interpreting prompts or calling a provider. |

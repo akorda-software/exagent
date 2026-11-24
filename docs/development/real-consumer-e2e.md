@@ -24,8 +24,8 @@ en Haiku); cero retries automáticos. `--env-file ../../exAgent/.env` lee solo l
 clave del perfil elegido (archivo 0600) y el log guarda la clave redactada.
 
 Casos que un perfil no puede expresar quedan `not_applicable`, con el rechazo
-real de ExAgent antes de IO, y nunca cuentan como pase: el 08 (JSON nativo) y el
-33 (`prompt_cache`) no aplican a Anthropic.
+real de ExAgent antes de IO, y nunca cuentan como pase: el 08 (JSON nativo) no
+aplica a Anthropic.
 
 ## Suites y presupuesto
 

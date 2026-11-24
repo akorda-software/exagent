@@ -73,9 +73,9 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   17/17 sin OpenRouter (9 OpenAI, 8 Anthropic).
   **ChatApp (35 escenarios) contra las APIs directas:** ola final con una huella
   única. Luna 23/23 smoke, 4/4 skills, 4/4 features y 4/4 complex. Haiku 22/22
-  smoke (08 no aplica: sin salida nativa), 4/4 skills, 3/3 features (33 no
-  aplica: `prompt_cache` no admite `:anthropic`) y complex 4/4 tras corregir el
-  arnés. La migración destapó tres defectos más de la biblioteca, corregidos con
+  smoke (08 no aplica: sin salida nativa), 4/4 skills, 3/3 features (el 33 no
+  aplicaba entonces; pasa 1/1 al añadir `prompt_cache` de Anthropic) y complex
+  4/4 tras corregir el arnés. La migración destapó tres defectos más de la biblioteca, corregidos con
   regresión y caso real:
   - Luna omitía el sobre de tools en llamadas paralelas sin `strict` (0/18 en
     sondas). Ahora Responses envía `strict: true` cuando el schema lo admite.
@@ -126,6 +126,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   stdio con servidores oficiales y OpenRouter. G4 espera autorización. Por
   decisión del titular (2026-11-24), `prompt_cache` de Anthropic y Gemini (K7.5)
   entran en 3.0, y la 3.0 no aplaza lo previsto para 3.1.
+- **`prompt_cache` de Anthropic (2026-11-24, hecho):** `true` o `[ttl:]` activa
+  las opciones stock de ReqLLM (breakpoints en la última tool, el system y el
+  último mensaje). Prueba del cuerpo enviado offline;
+  `real_providers_test.exs` lee caché en un turno posterior con OpenAI y
+  Anthropic directos (25/25); ChatApp 33 con Haiku pasa con lecturas de 1994 y
+  2080 tokens (USD 0,09 reservados). El oráculo de su primer turno acepta ahora
+  «6,95» y «entre 4 y 6»: Haiku dio los datos de la política en formato
+  castellano. Evidencia en `.exagent-local/checks/prompt-cache-live/`;
+  `bin/check --partitions 9` pasa con 2.464 pruebas y 61 exclusiones
+  (`.exagent-local/checks/20261124T213748Z-734091/`).
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -152,7 +162,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K4 Capability v2 | hecho, cortes 1–4 (10–11 y `Memory.capability/2`: pendientes) |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–9 (10–11: pendientes en 3.0) |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6; K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3) (K7.5 Gemini: pendiente en 3.0) |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6; K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic (K7.5 Gemini: pendiente en 3.0) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |

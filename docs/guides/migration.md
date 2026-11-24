@@ -136,7 +136,7 @@ or runs the configuration.
 | `Tool.OutputLimit`, `Tool.RepeatGuard`, `Models.Fallback` and `ModelSettings` accepted maps, streams or unknown fields | Keyword lists with known keys; `ModelSettings.new/1` still accepts a map or a settings struct. |
 | `Eval.run/3` warned about repeated evaluator names and pooled their scores | `ArgumentError`; give each evaluator a distinct `:name`. |
 | `Models.ReqLLM.new/1` accepted any value until the first request | Types and enumerations are checked in `new/1`, offline. |
-| `prompt_cache` on a provider without caching (Anthropic, Google…) returned `{:unsupported, :prompt_cache}` from the first request | `ArgumentError` from `Models.ReqLLM.new/1`, also for an option the provider cannot honour. |
+| `prompt_cache` on a provider without caching (Google, Groq…) returned `{:unsupported, :prompt_cache}` from the first request | `ArgumentError` from `Models.ReqLLM.new/1`, also for an option the provider cannot honour. |
 | `%Compaction.Capability{compactor: Compaction.Summary, opts: opts}` | `Compaction.capability(Compaction.Summary, opts)`; the struct is private. |
 | `MCP.Client.start_link/1` returned `{:invalid_option, key}` for a missing `:command` or a repeated key; stdio accepted `:protocol_version` | `ArgumentError`, also for another transport's key. There is no `:protocol_version` option. |
 | Stdio requested MCP `2024-11-05` and accepted any `initialize` result | It requests `2025-06-18` and accepts `2025-06-18`, `2025-03-26` or `2024-11-05`. A result without a `capabilities` object or a `serverInfo` with string `name` and `version` gives `:invalid_initialize`; another revision gives `:unsupported_protocol_version`. |

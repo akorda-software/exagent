@@ -157,9 +157,13 @@ defmodule ExAgent.Models.ReqLLM do
   OpenRouter routing and attribution, and Responses `:store` only for
   `:text_v1`; anything else rejects. Non-empty provider-option defaults from
   application configuration or model `extra` reject before IO.
-  `:prompt_cache` (OpenRouter `true` or `[ttl: "5m" | "1h"]`, OpenAI `true` or
-  `[key: key]`; any other provider rejects it in `new/1`) is a cost optimization
-  outside the binding.
+  `:prompt_cache` is a cost optimization outside the binding: OpenRouter and
+  Anthropic take `true` or `[ttl: "5m" | "1h"]`, OpenAI `true` or `[key: key]`;
+  any other provider rejects it in `new/1`. OpenRouter marks the last system
+  message and the newest message. Anthropic uses stock ReqLLM's breakpoints on
+  the last tool, the last system block and the newest message, so each request
+  reads the prefix the previous one wrote; cache reads and writes are reported
+  as exact usage.
   """
   @behaviour ExAgent.Model
   alias Elixir.ReqLLM, as: Backend
@@ -343,14 +347,15 @@ defmodule ExAgent.Models.ReqLLM do
     {:req_llm_adapter, _reason} ->
       expectation =
         case provider do
-          :openrouter ->
-            ~s(nil, a boolean or [ttl: "5m" | "1h"] for :openrouter)
+          provider when provider in [:openrouter, :anthropic] ->
+            ~s(nil, a boolean or [ttl: "5m" | "1h"] for #{inspect(provider)})
 
           :openai ->
             "nil, a boolean or [key: a 1..256-byte string] for :openai"
 
           other ->
-            "nil or false for #{inspect(other)} (prompt caching supports :openrouter and :openai)"
+            "nil or false for #{inspect(other)} " <>
+              "(prompt caching supports :openrouter, :openai and :anthropic)"
         end
 
       ExAgent.Options.invalid!(@label, :prompt_cache, expectation)
@@ -727,7 +732,7 @@ defmodule ExAgent.Models.ReqLLM do
       opts =
         model
         |> options!(resolved, settings, params, request_endpoint, definitions, credential)
-        |> PromptCache.put_key(cache)
+        |> PromptCache.put_options(cache)
 
       context =
         messages

@@ -333,12 +333,16 @@ model = ExAgent.Models.ReqLLM.new(
 
 On OpenRouter it marks the last system message and the newest message with a
 `cache_control` breakpoint, which Anthropic and Gemini routes use; `ttl` is
-`"5m"` or `"1h"`. OpenAI caches long prefixes automatically, and
+`"5m"` or `"1h"`. On the Anthropic API, `true` or `[ttl: "5m" | "1h"]` enables
+ReqLLM's own Anthropic caching: breakpoints on the last tool, the last system
+block and the newest message, so the policy, the tool list and the history up to
+the previous turn are read from the cache. A prefix shorter than the model's
+minimum is simply not cached. OpenAI caches long prefixes automatically, and
 `prompt_cache: [key: "tenant:42"]` sends a stable `prompt_cache_key` to improve
 hits. `Models.ReqLLM.new/1` raises `ArgumentError` for another provider or an
-option the provider cannot honour (an OpenAI `ttl`, an OpenRouter `key`). Cache
-reads and writes show
-up in `result.usage.details` when the provider reports them.
+option the provider cannot honour (a `ttl` on OpenAI, a `key` on OpenRouter or
+Anthropic). Cache reads show up as exact `result.usage.details["cached_tokens"]`
+when the provider reports them.
 
 ## Compact long conversations
 

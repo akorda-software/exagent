@@ -296,6 +296,33 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
         assert_native_continuations(result.messages, @spec_data)
       end
 
+      # A stable policy above both providers' minimum cacheable prefix; a later
+      # turn must read cached tokens (OpenAI with a routing key, Anthropic with
+      # stock breakpoints).
+      test "prompt cache reads the prefix of an earlier turn" do
+        cache = if @spec_data.provider == "openai", do: [key: "exagent-live-cache"], else: true
+        model = Models.ReqLLM.new(direct_options(@spec_data) ++ [prompt_cache: cache])
+
+        agent =
+          ExAgent.new(
+            model: model,
+            instructions: cache_policy(),
+            model_settings: [max_tokens: 1024]
+          )
+
+        prompts = ["What is rule 7? Quote it.", "What is rule 42?", "What is rule 99?"]
+
+        {cached, _} =
+          Enum.map_reduce(prompts, [], fn prompt, history ->
+            assert {:ok, result} = ExAgent.run(agent, prompt, message_history: history)
+            %Message.Response{usage: usage} = List.last(responses(result.messages))
+            {usage.details["cached_tokens"] || 0, result.messages}
+          end)
+
+        assert Enum.any?(tl(cached), &(&1 > 0)),
+               "no later turn read the cache: #{inspect(cached)}"
+      end
+
       if spec.native do
         test "native structured output" do
           assert {:ok, %{output: ticket, messages: messages}} =
@@ -379,10 +406,17 @@ defmodule ExAgent.Scenarios.RealProvidersTest do
   # Helpers
   # ---------------------------------------------------------------------------
 
-  defp direct_model(spec) do
-    Models.ReqLLM.new(
-      [model: spec.model, api_key: System.get_env(spec.key), total_timeout: 60_000] ++ spec.opts
-    )
+  defp direct_model(spec), do: Models.ReqLLM.new(direct_options(spec))
+
+  defp direct_options(spec),
+    do: [model: spec.model, api_key: System.get_env(spec.key), total_timeout: 60_000] ++ spec.opts
+
+  defp cache_policy do
+    rules =
+      for n <- 1..120,
+          do: "Rule #{n}: orders in zone #{rem(n * 7, 13)} ship within #{rem(n, 5) + 1} days."
+
+    Enum.join(["You answer questions about this store policy.", "Be concise." | rules], "\n")
   end
 
   defp direct_agent(spec, opts \\ []) do
