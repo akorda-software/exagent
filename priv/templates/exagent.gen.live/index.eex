@@ -1,0 +1,24 @@
+defmodule <%= @web %>.ChatLive.Index do
+  use <%= @web %>, :live_view
+  alias <%= @host %>.Chat
+  @impl true
+  def mount(_, _, socket) do
+    scope = <%= if @auth, do: "socket.assigns.current_scope", else: ":local" %>
+    {:ok, assign(socket, scope: scope, conversations: Chat.list(scope))}
+  end
+  @impl true
+  def handle_event("new", _, socket) do
+    row = Chat.create(socket.assigns.scope)
+    {:noreply, push_navigate(socket, to: ~p"/chat/#{row.id}")}
+  end
+  @impl true
+  def render(assigns) do
+    ~H"""
+    <main>
+      <h1>Conversations</h1>
+      <button phx-click="new">New conversation</button>
+      <p :for={row <- @conversations}><.link navigate={~p"/chat/#{row.id}"}>{row.title}</.link></p>
+    </main>
+    """
+  end
+end

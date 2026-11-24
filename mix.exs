@@ -40,7 +40,7 @@ defmodule ExAgent.MixProject do
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
       files:
-        ~w(lib examples mix.exs README.md usage-rules.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture/overview.md LICENSE .formatter.exs)
+        ~w(lib priv examples mix.exs README.md usage-rules.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture/overview.md LICENSE .formatter.exs)
     ]
   end
 
@@ -53,6 +53,7 @@ defmodule ExAgent.MixProject do
 
   defp deps do
     [
+      {:igniter, "~> 0.8", optional: true, runtime: false},
       {:req_llm, "~> 1.31.0"},
       {:req, "~> 0.7.4"},
       {:finch, "~> 0.24"},

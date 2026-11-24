@@ -1,5 +1,27 @@
 # Phoenix, LiveView and Oban integrations
 
+## Generate a Phoenix chat
+
+In a Phoenix 1.8 application with PostgreSQL, install Igniter in development
+and run `mix igniter.install exagent,oban`. Generate authentication with
+`mix phx.gen.auth Accounts User users --live` if the app needs it. Then run
+`mix exagent.install`, `mix exagent.gen.live Chat` and `mix ecto.migrate`.
+The authenticated routes live under `/chat`. Run the generated tests with
+`mix test` and configure the selected provider before starting a real chat.
+
+The installer accepts `--repo`, `--pubsub` and `--table`. A project without
+a Repo receives an ephemeral ETS store. Generating the chat requires a Repo
+and Oban configured for that same database. Select the chat model with
+`--model` and the authenticated scope module with `--scope`.
+For a single-user local app, `--no-auth` generates a fixed actor. Enabling
+this variant in production requires the host setting
+`config :my_app, :allow_unauthenticated_chat, true`.
+
+The generated code belongs to the application. Review its tool and versioned
+continuation bindings when changing the model or its policy.
+
+## Existing integration recipes
+
 Use the packaged recipes in `examples/continuation_integrations/` to present
 conversation events, persist authenticated approval and wake a resumable run from
 a queue. Phoenix and Oban are application dependencies; ExAgent does not start

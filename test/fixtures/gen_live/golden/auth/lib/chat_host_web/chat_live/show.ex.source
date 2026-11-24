@@ -1,0 +1,183 @@
+defmodule ChatHostWeb.ChatLive.Show do
+  use ChatHostWeb, :live_view
+  alias ChatHost.{Agents, Chat}
+  alias ExAgent.{Conversations, Event, Server}
+
+  @impl true
+  def mount(%{"id" => id}, _, socket) do
+    scope = socket.assigns.current_scope
+    row = Chat.get!(scope, id)
+
+    socket =
+      socket
+      |> assign(scope: scope, key: {row.owner_id, row.id}, draft: "", approvals: [], cursor: nil)
+      |> stream(:messages, [])
+
+    if connected?(socket) do
+      {:ok, pid} = Conversations.ensure(Agents.Conversations, socket.assigns.key)
+      :ok = Server.attach(pid, self())
+      Process.monitor(pid)
+      :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(id, row.owner_id))
+      {:ok, replay(assign(socket, :server, pid))}
+    else
+      {:ok, socket}
+    end
+  end
+
+  defp replay(socket) do
+    pid = socket.assigns.server
+    socket = assign(socket, :emitter, Server.health(pid).emitter_id)
+
+    case Server.events_since(pid, nil) do
+      {:ok, events, cursor} ->
+        draft =
+          Enum.reduce(events, "", fn
+            %Event{type: :text_delta, payload: %{text: text}}, acc when is_binary(text) ->
+              acc <> text
+
+            %Event{type: t}, _ when t in [:run_finished, :run_failed, :run_paused] ->
+              ""
+
+            _, acc ->
+              acc
+          end)
+
+        socket |> assign(cursor: cursor, draft: draft) |> history() |> pending()
+
+      {:error, {:cursor_expired, cursor}} ->
+        socket |> assign(cursor: cursor, draft: "") |> history() |> pending()
+    end
+  end
+
+  defp history(socket) do
+    messages = Server.history(socket.assigns.server)
+
+    socket
+    |> stream(:messages, rows(messages, 0), reset: true)
+    |> assign(:message_count, length(messages))
+  end
+
+  defp rows(messages, offset) do
+    messages
+    |> Enum.with_index(offset)
+    |> Enum.map(fn {m, i} ->
+      text = for %{content: text} <- m.parts, is_binary(text), do: text
+      %{id: i, text: Enum.join(text, " ")}
+    end)
+  end
+
+  defp finished(socket, messages) do
+    # Paused runs, compaction, and a mount racing the final event may overlap the existing stream.
+    with true <- is_list(messages),
+         {:ok, fresh} <- ExAgent.Message.from_json(Jason.encode!(messages)),
+         count = socket.assigns.message_count + length(fresh),
+         true <- count == length(Server.history(socket.assigns.server)) do
+      socket
+      |> stream(:messages, rows(fresh, socket.assigns.message_count))
+      |> assign(:message_count, count)
+    else
+      _ -> history(socket)
+    end
+  end
+
+  defp pending(socket) do
+    case Server.pending(socket.assigns.server) do
+      {:ok, items} ->
+        assign(
+          socket,
+          :approvals,
+          Enum.filter(items, &is_struct(&1, ExAgent.Continuation.ApprovalRequest))
+        )
+
+      {:error, _} ->
+        assign(socket, :approvals, [])
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, _, :process, pid, _}, %{assigns: %{server: pid}} = socket),
+    do: {:noreply, redirect(socket, to: ~p"/chat/#{elem(socket.assigns.key, 1)}")}
+
+  def handle_info({:exagent_event, %Event{} = event}, socket) do
+    if {event.namespace, event.agent_id} == socket.assigns.key and
+         event.emitter_id == socket.assigns.emitter and Event.after?(event, socket.assigns.cursor) do
+      socket = assign(socket, :cursor, Event.cursor(event))
+
+      socket =
+        case event do
+          %Event{type: :text_delta, payload: %{text: text}} when is_binary(text) ->
+            update(socket, :draft, &(&1 <> text))
+
+          %Event{type: :run_finished, payload: %{new_messages: messages}} ->
+            socket |> assign(:draft, "") |> finished(messages) |> pending()
+
+          %Event{type: t} when t in [:run_finished, :run_paused, :run_failed] ->
+            socket |> assign(:draft, "") |> history() |> pending()
+
+          _ ->
+            socket
+        end
+
+      {:noreply, socket}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  @impl true
+  def handle_event("send", %{"prompt" => text}, socket) do
+    case Conversations.call(
+           Agents.Conversations,
+           socket.assigns.key,
+           &Server.send_message(&1, text, stream_text: true)
+         ) do
+      {:ok, _} -> {:noreply, socket}
+      {:error, _} -> {:noreply, put_flash(socket, :error, "Message could not be admitted")}
+    end
+  end
+
+  def handle_event("decide", %{"operation" => op} = params, socket) do
+    with %{} = request <- Enum.find(socket.assigns.approvals, &(&1.operation_id == op)),
+         {:ok, decision} <- decision(params, request),
+         {:ok, _} <- Agents.decide(socket.assigns.scope, socket.assigns.key, request, decision) do
+      {:noreply, pending(socket)}
+    else
+      _ ->
+        {:noreply,
+         socket |> put_flash(:error, "Review the pending request and try again") |> pending()}
+    end
+  end
+
+  defp decision(%{"action" => "approve"}, _), do: {:ok, :approve}
+  defp decision(%{"action" => "deny", "message" => text}, _), do: {:ok, {:deny, message: text}}
+
+  defp decision(%{"action" => "edit", "args" => json}, request) do
+    with true <- :edit in request.decisions,
+         {:ok, args} when is_map(args) <- Jason.decode(json),
+         do: {:ok, {:approve, args: args}}
+  end
+
+  defp decision(_, _), do: :error
+
+  @impl true
+  def render(assigns) do
+    ~H"""
+    <main>
+      <h1>Chat</h1>
+      <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id}>{row.text}</p></div>
+      <p id="draft">{@draft}</p>
+      <form id="prompt" phx-submit="send"><label>Message <input name="prompt" required /></label><button>Send</button></form>
+      <form :for={request <- @approvals} id={"review-" <> request.operation_id} phx-submit="decide">
+        <h2>Review {request.tool_name}</h2>
+        <pre>{Jason.encode!(request.args)}</pre>
+        <input type="hidden" name="operation" value={request.operation_id}/>
+        <label>Reason for denial <input name="message"/></label>
+        <label :if={:edit in request.decisions}>Edited arguments <textarea name="args">{Jason.encode!(request.args)}</textarea></label>
+        <button name="action" value="approve">Approve</button>
+        <button name="action" value="deny">Deny</button>
+        <button :if={:edit in request.decisions} name="action" value="edit">Approve edited arguments</button>
+      </form>
+    </main>
+    """
+  end
+end

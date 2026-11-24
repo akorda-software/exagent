@@ -61,7 +61,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados; resto pendiente |
+| F1–F5 Funciones de adopción | F1.1–F1.3 implementados, F1.4 pendiente en G1. F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
 | G1–G4 Puertas de publicación | pendiente |
 
 ## Orden y dependencias
@@ -726,7 +726,20 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
 - **F1. Instalador Igniter y generador LiveView.** `mix igniter.install
   exagent` y `mix exagent.gen.live`: chat con streaming, aprobación durable,
   worker de Oban y migraciones. **Cierre:** una app nueva funciona en 5
-  minutos.
+  minutos. F1.1–F1.3 aportan la DDL versionada, dos árboles golden y el
+  perfil `gen-live` con Models.Test, Oban manual y PostgreSQL privado.
+  En el carril, el perfil pasó cinco pruebas con PostgreSQL 17.4, verificó
+  la idempotencia y el guard de producción. En el check de nueve particiones
+  fallaron dos golden bajo una ruta oculta. Tras cargar las fixtures
+  explícitamente, la partición afectada pasó sus 178 pruebas. ExDoc, enlaces y
+  aislamiento pasaron por separado. Los TAR difirieron en orden de miembros.
+  En main, `bin/check --partitions 9` pasó completo: 2.405 pruebas, 36
+  exclusiones, TAR idéntico y aislamiento verificado. Evidencia en
+  `.exagent-local/checks/20261124T122457Z-1529990/`. El recibo del
+  consumidor generado, contrastado con las fuentes y plantillas integradas,
+  está en `.exagent-local/checks/lane-f1/gen-live-b_cfsu7t/report.json`.
+  F1.4 (retirada de macros y guía inicial) corresponde a G1. La medición
+  con proveedor requiere autorización en G3.
 - **F2. Depurador en vivo.** Core implementado: estado OTP redactado,
   listado acotado y Runtime v1 con eventos y pendientes en el nodo de origen.
   Evidencia offline en `runtime_test.exs`, `continuation_server_test.exs` y

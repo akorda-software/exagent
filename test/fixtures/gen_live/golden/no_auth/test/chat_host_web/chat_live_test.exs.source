@@ -1,0 +1,101 @@
+defmodule ChatHostWeb.ChatLiveTest do
+  use ChatHostWeb.ConnCase, async: false
+  import Phoenix.LiveViewTest
+  alias ChatHost.{Agents, Chat}
+  alias ExAgent.{Conversations, Event, Models.Test, Server}
+
+  setup do
+    %{scope: :local}
+  end
+
+  setup do
+    model = Application.fetch_env(:chat_host, :chat_model)
+    codec = Application.fetch_env(:chat_host, :chat_codec)
+
+    Application.put_env(:chat_host, :chat_codec, %{
+      dump: fn m -> {:ok, %{"index" => m.index}} end,
+      load: fn m, %{"index" => i} -> {:ok, %{m | index: i}} end
+    })
+
+    on_exit(fn ->
+      for {key, previous} <- [chat_model: model, chat_codec: codec] do
+        case previous do
+          {:ok, value} -> Application.put_env(:chat_host, key, value)
+          :error -> Application.delete_env(:chat_host, key)
+        end
+      end
+    end)
+
+    :ok
+  end
+
+  test "streams a message to completion", %{conn: conn, scope: scope} do
+    Application.put_env(:chat_host, :chat_model, %Test{label: "Hello world"})
+    row = Chat.create(scope)
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+    form(view, "#prompt", prompt: "Hello") |> render_submit()
+    assert_receive {:exagent_event, %Event{type: :text_delta}}, 5000
+    assert_receive {:exagent_event, %Event{type: :run_finished}}, 5000
+    assert has_element?(view, "#messages", "Hello world")
+    assert has_element?(view, "#draft:empty")
+    Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
+  end
+
+  for decision <- [:approve, :deny] do
+    @decision decision
+    test "restores a pending request and records #{@decision}", %{conn: conn, scope: scope} do
+      parent = self()
+
+      call = %ExAgent.Message.Part.ToolCall{
+        tool_name: "review_note",
+        tool_call_id: "call",
+        args: %{"note" => "example"}
+      }
+
+      Application.put_env(:chat_host, :chat_model, %Test{
+        script: [
+          {:tool_calls, [call]},
+          fn messages, _ ->
+            send(parent, {:resumed, messages})
+            "Finished"
+          end
+        ]
+      })
+
+      row = Chat.create(scope)
+      key = {row.owner_id, row.id}
+      :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+      {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+      form(view, "#prompt", prompt: "Review") |> render_submit()
+      assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
+      assert has_element?(view, "h2", "Review review_note")
+      :ok = Conversations.stop(Agents.Conversations, key)
+      {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+      assert has_element?(view, "h2", "Review review_note")
+
+      form(view, "form[id^=review-]", message: "Please revise")
+      |> render_submit(%{"action" => Atom.to_string(@decision)})
+
+      [job] = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
+      assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+      assert_receive {:resumed, messages}
+      if @decision == :deny, do: assert(inspect(messages) =~ "Please revise")
+      owner = Conversations.whereis(Agents.Conversations, key)
+
+      if @decision == :approve do
+        assert_receive {:exagent_event, %Event{type: :tool_call_finished}}
+      end
+
+      assert {:ok, %{status: :completed} = terminal} = Server.continuation(owner)
+      assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+      assert {:ok, ^terminal} = Server.continuation(owner)
+
+      if @decision == :approve,
+        do: refute_receive({:exagent_event, %Event{type: :tool_call_finished}})
+
+      refute_receive {:resumed, _}
+      :ok = Conversations.stop(Agents.Conversations, key)
+    end
+  end
+end

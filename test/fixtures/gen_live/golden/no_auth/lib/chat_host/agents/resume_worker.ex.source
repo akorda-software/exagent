@@ -1,0 +1,27 @@
+defmodule ChatHost.Agents.ResumeWorker do
+  use Oban.Worker, queue: :exagent, max_attempts: 1
+  alias ChatHost.{Agents, Chat.Conversation}
+  alias ChatHost.Repo, as: Repo
+
+  @impl true
+  def perform(%Oban.Job{args: %{"conversation" => id}}) do
+    with %Conversation{} = row <- Repo.get(Conversation, id),
+         {:ok, _} <- resume(row) do
+      :ok
+    else
+      nil -> {:cancel, :unknown_conversation}
+      {:error, :busy} -> {:snooze, 5}
+      {:error, {:continuation_not_ready, status}} when status in [:completed, :cancelled] -> :ok
+      {:error, reason} -> {:cancel, reason}
+    end
+  end
+
+  defp resume(row) do
+    ExAgent.Conversations.call(
+      Agents.Conversations,
+      {row.owner_id, row.id},
+      &ExAgent.Server.resume/1,
+      create: false
+    )
+  end
+end

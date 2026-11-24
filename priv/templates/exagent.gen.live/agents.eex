@@ -1,0 +1,11 @@
+defmodule <%= @host %>.Agents do
+  @moduledoc "Host authority and configuration for ExAgent conversations."
+  def repo, do: <%= @repo %>
+  def pubsub, do: {ExAgent.PubSub.Phoenix, <%= @bus %>}
+  def store(ns), do: ExAgent.Store.scoped(<%= if @repo == "nil", do: ":ets", else: "{ExAgent.Store.Postgres, {#{@repo}, table: #{@table}}}" %>, ns)
+  defp chat, do: Application.fetch_env!(:<%= @app %>, :exagent_chat)
+  def namespace(scope), do: chat().namespace(scope)
+  def server_options({ns, _id}), do: [agent: chat().agent(ns), store: store(ns), pubsub: pubsub(), continuation: chat().continuation()]
+  def decide(scope, key, request, decision), do: chat().decide(scope, key, request, decision)
+  def authorize(scope, operation, target), do: chat().authorize(scope, operation, target)
+end

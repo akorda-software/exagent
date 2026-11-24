@@ -10,6 +10,7 @@ defmodule PackageAcceptance.Isolation do
       Path.join(System.tmp_dir!(), "exagent-package-isolation-#{System.os_time(:nanosecond)}")
 
     File.mkdir!(base)
+    check_optional_tasks!(tar, base)
     host = Path.join(base, "fake-host")
     File.mkdir!(host)
     sentinel = Path.join(host, "sentinel")
@@ -274,6 +275,41 @@ defmodule PackageAcceptance.Isolation do
 
     File.write!(Path.join(base, name <> ".log"), output)
     status
+  end
+
+  defp check_optional_tasks!(tar, base) do
+    {:ok, outer} = :erl_tar.extract(String.to_charlist(tar), [:memory])
+    packed = Map.fetch!(Map.new(outer), ~c"contents.tar.gz")
+    {:ok, contents} = :erl_tar.extract({:binary, packed}, [:compressed, :memory])
+    files = Map.new(contents, fn {path, bytes} -> {to_string(path), bytes} end)
+
+    for name <- ~w(agents agent chat conversation worker index show chat_test worker_test) do
+      assert Map.has_key?(files, "priv/templates/exagent.gen.live/#{name}.eex")
+    end
+
+    consumer = Path.join(base, "without-igniter")
+    File.mkdir!(consumer)
+
+    for task <- ["exagent.install", "exagent.gen.live"] do
+      file = Path.join(base, task <> ".ex")
+      File.write!(file, Map.fetch!(files, "lib/mix/tasks/#{task}.ex"))
+
+      {output, status} =
+        System.cmd("elixir", ["-r", file, "-S", "mix", task],
+          cd: consumer,
+          stderr_to_stdout: true,
+          env: [
+            {"MIX_HOME", base},
+            {"MIX_ARCHIVES", Path.join(base, "empty-archives")},
+            {"MIX_PATH", nil},
+            {"MIX_EXS", nil}
+          ]
+        )
+
+      assert status == 1
+      assert output =~ ~s({:igniter, "~> 0.8", only: [:dev]})
+      assert File.ls!(consumer) == []
+    end
   end
 
   defp inventory(dir), do: Map.new(File.ls!(dir), &{&1, File.read!(Path.join(dir, &1))})

@@ -237,6 +237,17 @@ defmodule ExAgent.Models.ReqLLM do
     build!(struct(__MODULE__, opts))
   end
 
+  @doc """
+  Stateless continuation codec. Credentials and client configuration come from
+  the host's freshly constructed adapter on restore.
+  """
+  def codec do
+    %{
+      dump: fn %__MODULE__{} -> {:ok, %{}} end,
+      load: fn %__MODULE__{} = model, state when state == %{} -> {:ok, model} end
+    }
+  end
+
   @doc false
   # The one-line form of `ExAgent.new/1` reads the provider key per request.
   def environment_credentials(%__MODULE__{api_key: nil, auth_token: nil} = model),

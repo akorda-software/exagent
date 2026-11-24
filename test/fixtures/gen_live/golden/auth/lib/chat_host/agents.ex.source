@@ -1,0 +1,26 @@
+defmodule ChatHost.Agents do
+  @moduledoc "Host authority and configuration for ExAgent conversations."
+  def repo, do: ChatHost.Repo
+  def pubsub, do: {ExAgent.PubSub.Phoenix, ChatHostWeb.Endpoint.config(:pubsub_server)}
+
+  def store(ns),
+    do:
+      ExAgent.Store.scoped(
+        {ExAgent.Store.Postgres, {ChatHost.Repo, table: "exagent_snapshots"}},
+        ns
+      )
+
+  defp chat, do: Application.fetch_env!(:chat_host, :exagent_chat)
+  def namespace(scope), do: chat().namespace(scope)
+
+  def server_options({ns, _id}),
+    do: [
+      agent: chat().agent(ns),
+      store: store(ns),
+      pubsub: pubsub(),
+      continuation: chat().continuation()
+    ]
+
+  def decide(scope, key, request, decision), do: chat().decide(scope, key, request, decision)
+  def authorize(scope, operation, target), do: chat().authorize(scope, operation, target)
+end

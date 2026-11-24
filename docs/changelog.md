@@ -11,6 +11,14 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Phoenix chat generator** — Install optional Igniter in the host, run
+  `mix exagent.install` and then `mix exagent.gen.live Chat` to generate
+  owner-scoped LiveViews, host migrations and an Oban resume worker.
+  Existing applications can adopt individual statements from
+  `ExAgent.Store.Postgres.migration_sql/2` in Ecto migrations.
+  `ExAgent.Models.ReqLLM.codec/0` restores the host-supplied adapter without
+  serializing credentials. Existing Store records require no migration.
+
 - **Local conversations** — Supervise `ExAgent.Conversations` for keyed lazy
   restore, attachment-aware idle eviction and OTP hibernation. Standalone
   Servers can opt in with a Store and finite `:idle_timeout`. Runtime v1 now

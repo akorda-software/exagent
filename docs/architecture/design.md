@@ -886,7 +886,7 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 **Módulos.**
 - `ExAgent.Store`: behaviour y dispatcher. Callbacks de snapshot (`save/load/list/delete_agent_snapshot`, `*_session_snapshot`) y callbacks atómicos opcionales `capabilities/1`, `load_record/2`, `transition/4`, `scan_records/3`, que solo implementan los adaptadores incluidos. Además `normalize/1`, `scoped/2`, `require_continuation/2` y la validación de acuses.
 - `ExAgent.Store.ETS`: un GenServer propietario de una tabla `ordered_set` serializa las mutaciones. Es efímero (`durability: :ephemeral`). Un tid sin propietario solo admite snapshots mediante un CAS limitado.
-- `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
+- `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Las migraciones Ecto del host pueden ejecutar la DDL fija de `migration_sql(:up | :down, version: 1)`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
 - `ExAgent.Continuation`: API administrativa pública (bandeja, consulta, decisiones, recuperación y poda).
 - `Continuation.ApprovalRequest` y `Continuation.DeferredCall`: structs públicos de la bandeja, una aprobación pendiente o una llamada diferida abierta (`Inspect` oculta `:args` y `:meta`).
@@ -1435,6 +1435,16 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Instalador y chat propiedad del host (F1)
+
+Igniter opcional aporta las tareas del paquete y permite repetir la instalación.
+La aplicación controla la identidad del usuario, las rutas, la tabla de propietarios y
+la transacción que registra la decisión y encola la reanudación. El worker
+recupera el propietario desde PostgreSQL. Las plantillas consumen la API pública
+de Conversations y un códec sin estado de ReqLLM. La DDL inicial del Store
+tiene versión estable para que el host controle el rollback. Los registros existentes
+siguen siendo válidos. Evidencia en los golden y el perfil de consumidor `gen-live`.
 
 ### 2026-11-24 — Activación local y ciclo de vida (F3.1, F3.3)
 

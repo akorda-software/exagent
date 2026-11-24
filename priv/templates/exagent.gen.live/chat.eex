@@ -1,0 +1,8 @@
+defmodule <%= @host %>.Chat do
+  import Ecto.Query
+  alias <%= @host %>.{Agents, Chat.Conversation}
+  alias <%= @repo %>, as: Repo
+  def create(scope), do: Repo.insert!(%Conversation{owner_id: Agents.namespace(scope), title: "New conversation"})
+  def list(scope), do: Repo.all(from c in Conversation, where: c.owner_id == ^Agents.namespace(scope), order_by: [desc: c.inserted_at])
+  def get!(scope, id), do: Repo.get_by!(Conversation, id: id, owner_id: Agents.namespace(scope))
+end

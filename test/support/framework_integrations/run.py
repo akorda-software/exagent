@@ -17,7 +17,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-PROFILES = ("liveview", "oban-postgres", "all")
+PROFILES = ("liveview", "oban-postgres", "gen-live", "all")
 VERSIONS = {"phoenix": "1.8.17", "phoenix_live_view": "1.2.15", "phoenix_pubsub": "2.4.1", "oban": "2.24.2", "postgrex": "0.23.0"}
 
 
@@ -63,6 +63,9 @@ def main() -> int:
         return 0
     if not args.base_project or not args.pg_bin:
         parser.error("explicit --base-project and --pg-bin are required")
+    if args.profile == "gen-live":
+        from gen_live import qualify
+        return qualify(args, ROOT)
     base = args.base_project.resolve(strict=True)
     if base == ROOT or ROOT in base.parents or base in ROOT.parents:
         parser.error("base must be an independent physical freeze outside the shared checkout")

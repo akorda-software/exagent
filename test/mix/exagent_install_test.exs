@@ -1,0 +1,167 @@
+defmodule ExAgent.InstallTest do
+  use ExUnit.Case, async: true
+  import Igniter.Test
+
+  @fixtures Path.expand("../fixtures", __DIR__)
+  @skeleton Path.join(@fixtures, "phx_skeleton")
+
+  # Igniter.Test matches globs against absolute paths. Load the virtual files
+  # explicitly so projects inside hidden CI work directories behave identically.
+  defp compose_task(project, task, args) do
+    Enum.reduce(Map.keys(project.assigns.test_files), project, fn path, acc ->
+      Igniter.include_existing_file(acc, path)
+    end)
+    |> Igniter.compose_task(task, args)
+  end
+
+  defp skeleton do
+    for path <- [
+          "mix.exs",
+          "config/config.exs",
+          "lib/chat_host/application.ex",
+          "lib/chat_host/repo.ex",
+          "lib/chat_host_web/router.ex",
+          "lib/chat_host/accounts/scope.ex"
+        ],
+        into: %{} do
+      {path, File.read!(Path.join(@skeleton, path <> ".source"))}
+    end
+  end
+
+  for variant <- [:auth, :no_auth] do
+    @variant variant
+    test "generate #{@variant}, verify contracts and repeat" do
+      opts = if @variant == :auth, do: ["Chat"], else: ["Chat", "--no-auth"]
+      initial = test_project(app_name: :chat_host, files: skeleton())
+      installed = initial |> compose_task("exagent.install", []) |> apply_igniter!()
+      installed |> compose_task("exagent.install", []) |> assert_unchanged()
+      generated = installed |> compose_task("exagent.gen.live", opts) |> apply_igniter!()
+      generated |> compose_task("exagent.gen.live", opts) |> assert_unchanged()
+      root = Path.join([@fixtures, "gen_live/golden", to_string(@variant)])
+
+      files =
+        for {name, text} <- generated.assigns.test_files,
+            initial.assigns.test_files[name] != text,
+            into: %{} do
+          verify_calls!(Code.string_to_quoted!(text))
+          path = Regex.replace(~r{(migrations/)\d+_}, name, "\\1")
+          {path <> ".source", text}
+        end
+
+      assert map_size(files) >= 12
+
+      if System.get_env("EXAGENT_UPDATE_GOLDEN") == "1" do
+        for {name, content} <- files do
+          dest = Path.join(root, name)
+          File.mkdir_p!(Path.dirname(dest))
+          File.write!(dest, content)
+        end
+      end
+
+      expected =
+        for path <- Path.wildcard(root <> "/**/*.source"),
+            into: %{},
+            do: {Path.relative_to(path, root), File.read!(path)}
+
+      assert Map.keys(files) |> Enum.sort() == Enum.sort(Map.keys(expected))
+      for {name, text} <- files, do: assert(text == expected[name], name)
+    end
+  end
+
+  test "without Repo install is ephemeral and live generation refuses" do
+    project =
+      test_project(app_name: :chat_host, files: Map.delete(skeleton(), "lib/chat_host/repo.ex"))
+
+    installed = project |> compose_task("exagent.install", [])
+    assert Enum.any?(installed.warnings, &String.contains?(&1, "ephemeral"))
+
+    installed
+    |> apply_igniter!()
+    |> compose_task("exagent.gen.live", ["Chat"])
+    |> assert_has_issue("Chat requires a PostgreSQL Repo")
+  end
+
+  test "immutable initial migration and identifier validation" do
+    assert ExAgent.Store.Postgres.migration_sql(:up, version: 1) ==
+             [
+               ~s(CREATE TABLE IF NOT EXISTS "exagent_snapshots" \() <>
+                 "key text PRIMARY KEY, data text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())"
+             ]
+
+    assert ExAgent.Store.Postgres.migration_sql(:down, table: "custom", version: 1) == [
+             ~s(DROP TABLE IF EXISTS "custom")
+           ]
+
+    assert_raise ArgumentError, fn ->
+      ExAgent.Store.Postgres.migration_sql(:down, table: "bad.table", version: 1)
+    end
+  end
+
+  test "the authenticated generator refuses an unprotected live session" do
+    router = "lib/chat_host_web/router.ex"
+
+    files =
+      Map.update!(
+        skeleton(),
+        router,
+        &String.replace(&1, ":require_authenticated}", ":mount_current_scope}")
+      )
+
+    project = test_project(app_name: :chat_host, files: files)
+
+    changes =
+      project
+      |> compose_task("exagent.install", [])
+      |> apply_igniter!()
+      |> compose_task("exagent.gen.live", ["Chat"])
+
+    assert {:error, _} = Igniter.Test.apply_igniter(changes)
+  end
+
+  defp verify_calls!(ast) do
+    aliases =
+      for {:alias, _, [{{:., _, [{:__aliases__, _, [:ExAgent]}, :{}]}, _, names}]} <-
+            Macro.prewalker(ast),
+          {:__aliases__, _, [name]} <- names,
+          into: %{},
+          do: {name, Module.concat(ExAgent, name)}
+
+    Macro.prewalk(ast, fn
+      {:|>, _, [left, right]} ->
+        Macro.pipe(left, right, 0)
+
+      {:&, _, [{:/, _, [{{:., _, [module, fun]}, _, []}, arity]}]} ->
+        verify!(aliases, module, fun, arity)
+        nil
+
+      {{:., _, [module, fun]}, _, args} = node when fun != :{} ->
+        verify!(aliases, module, fun, length(args))
+        node
+
+      node ->
+        node
+    end)
+  end
+
+  defp verify!(aliases, {:__aliases__, _, [first | rest]}, fun, arity) do
+    if mod = if(first == :ExAgent, do: ExAgent, else: aliases[first]) do
+      mod = Module.concat([mod | rest])
+
+      assert Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity),
+             inspect({mod, fun, arity})
+
+      {:docs_v1, _, _, _, _, _, docs} = Code.fetch_docs(mod)
+
+      assert Enum.any?(docs, fn
+               {{:function, ^fun, n}, _, _, doc, meta} ->
+                 doc != :hidden and arity in (n - Map.get(meta, :defaults, 0))..n
+
+               _ ->
+                 false
+             end),
+             inspect({mod, fun, arity})
+    end
+  end
+
+  defp verify!(_, _, _, _), do: :ok
+end

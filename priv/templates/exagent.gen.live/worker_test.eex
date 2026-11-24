@@ -1,0 +1,7 @@
+defmodule <%= @host %>.Agents.ResumeWorkerTest do
+  use <%= @host %>.DataCase, async: false
+  alias <%= @host %>.Agents.ResumeWorker
+  test "a job cannot create an unknown conversation" do
+    assert {:cancel, :unknown_conversation} = ResumeWorker.perform(%Oban.Job{args: %{"conversation" => Ecto.UUID.generate()}})
+  end
+end

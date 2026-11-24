@@ -188,14 +188,34 @@ defmodule ExAgent.Store.Postgres do
   """
   @spec migrate(module(), String.t()) :: :ok | {:error, term()}
   def migrate(repo, table \\ @default_table) do
-    table = identifier!(table)
-
-    sql =
-      "CREATE TABLE IF NOT EXISTS #{table} (" <>
-        "key text PRIMARY KEY, data text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())"
+    [sql] = migration_sql(:up, version: 1, table: table)
 
     with {:ok, _} <- repo.query(sql, []) do
       :ok
+    end
+  end
+
+  @doc """
+  PostgreSQL statements for one immutable migration version.
+  Version 1 creates the snapshots table. Its rollback deletes that table and its contents.
+  """
+  @spec migration_sql(:up | :down, keyword()) :: [String.t()]
+  def migration_sql(direction, opts) do
+    opts = Keyword.validate!(opts, [:version, table: @default_table])
+    table = identifier!(opts[:table])
+
+    case {Keyword.fetch!(opts, :version), direction} do
+      {1, :up} ->
+        [
+          "CREATE TABLE IF NOT EXISTS #{table} (" <>
+            "key text PRIMARY KEY, data text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())"
+        ]
+
+      {1, :down} ->
+        ["DROP TABLE IF EXISTS #{table}"]
+
+      _ ->
+        raise ArgumentError, "unsupported Store.Postgres migration"
     end
   end
 

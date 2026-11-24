@@ -1,0 +1,17 @@
+defmodule ChatHost.Repo.Migrations.AddExagent do
+  use Ecto.Migration
+
+  def up,
+    do:
+      Enum.each(
+        ExAgent.Store.Postgres.migration_sql(:up, version: 1, table: "exagent_snapshots"),
+        &execute/1
+      )
+
+  def down,
+    do:
+      Enum.each(
+        ExAgent.Store.Postgres.migration_sql(:down, version: 1, table: "exagent_snapshots"),
+        &execute/1
+      )
+end

@@ -1,0 +1,9 @@
+defmodule ChatHost.Chat.Conversation do
+  use Ecto.Schema
+  @primary_key {:id, :binary_id, autogenerate: true}
+  schema "exagent_chat_conversations" do
+    field(:owner_id, :string)
+    field(:title, :string)
+    timestamps()
+  end
+end

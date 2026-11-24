@@ -1,0 +1,9 @@
+defmodule ChatHost.Agents.ResumeWorkerTest do
+  use ChatHost.DataCase, async: false
+  alias ChatHost.Agents.ResumeWorker
+
+  test "a job cannot create an unknown conversation" do
+    assert {:cancel, :unknown_conversation} =
+             ResumeWorker.perform(%Oban.Job{args: %{"conversation" => Ecto.UUID.generate()}})
+  end
+end

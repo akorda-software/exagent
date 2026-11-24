@@ -1,0 +1,73 @@
+defmodule ChatHost.Agents.Chat do
+  alias ChatHost.{Agents, Chat}
+  alias ChatHost.Repo, as: Repo
+
+  def namespace(%ChatHost.Accounts.Scope{user: %{id: id}}) when is_integer(id) or is_binary(id),
+    do: "user/" <> to_string(id)
+
+  def agent(_namespace) do
+    ExAgent.new(
+      model: Application.get_env(:chat_host, :chat_model, "anthropic:claude-sonnet-5-5"),
+      tools: [tool()]
+    )
+  end
+
+  defp tool do
+    ExAgent.Tool.new(
+      name: "review_note",
+      requires_approval: true,
+      description: "Return a note after approval",
+      parameters_json_schema: %{
+        "type" => "object",
+        "properties" => %{"note" => %{"type" => "string"}},
+        "required" => ["note"]
+      },
+      call: fn _, %{"note" => note} -> {:ok, note} end
+    )
+  end
+
+  def continuation do
+    ref = %{"id" => "chat", "version" => "1"}
+
+    %{
+      durability: :durable,
+      expires_at: nil,
+      lease_ms: 30_000,
+      definition: ref,
+      policy: ref,
+      model_ref: ref,
+      model_codec: Application.get_env(:chat_host, :chat_codec, ExAgent.Models.ReqLLM.codec())
+    }
+  end
+
+  def authorize(scope, _operation, %{id: id}) do
+    conversation = Chat.get!(scope, id)
+    {:ok, conversation.owner_id}
+  end
+
+  def decide(scope, {ns, id}, request, decision) do
+    Repo.transaction(fn ->
+      if Oban.config().repo != Repo, do: Repo.rollback(:oban_repo_mismatch)
+
+      if ns != Agents.namespace(scope) or id != request.id or ns != request.namespace,
+        do: Repo.rollback(:unauthorized)
+
+      Chat.get!(scope, id)
+
+      case ExAgent.Continuation.decide(Agents.store(ns), request, decision,
+             actor: scope,
+             authorize: &Agents.authorize/3,
+             tool: tool()
+           ) do
+        {:ok, reply} ->
+          if reply.continuation,
+            do: Oban.insert!(Agents.ResumeWorker.new(%{"conversation" => id}))
+
+          reply
+
+        {:error, reason} ->
+          Repo.rollback(reason)
+      end
+    end)
+  end
+end

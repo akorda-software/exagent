@@ -1,0 +1,14 @@
+defmodule ChatHost.Repo.Migrations.CreateExagentChatConversations do
+  use Ecto.Migration
+
+  def change do
+    create table(:exagent_chat_conversations, primary_key: false) do
+      add(:id, :uuid, primary_key: true)
+      add(:owner_id, :text, null: false)
+      add(:title, :text, null: false)
+      timestamps()
+    end
+
+    create(index(:exagent_chat_conversations, [:owner_id]))
+  end
+end

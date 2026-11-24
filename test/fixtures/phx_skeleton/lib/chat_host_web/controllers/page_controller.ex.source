@@ -1,0 +1,7 @@
+defmodule ChatHostWeb.PageController do
+  use ChatHostWeb, :controller
+
+  def home(conn, _params) do
+    render(conn, :home)
+  end
+end
