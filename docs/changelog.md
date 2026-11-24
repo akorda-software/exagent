@@ -37,7 +37,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   before any effect. Only `finishReason: STOP` authorizes tools or output, a
   named tool choice is sent as `ANY` with `allowedFunctionNames`, and
   `presence_penalty`/`frequency_penalty` reject (stock drops them). Parallel
-  calls after the first carry stock's placeholder signature. A Google text
+  calls after the first carry stock's placeholder signature. A text or thought
+  signature is bound to a SHA-256 of its content (`content_sha256` in the
+  `gemini_signature` item): edited content is sent unsigned. Thoughts come
+  from stock's reasoning details, one per part buffered and closed by a signed
+  fragment when streamed. `reasoning_effort` accepts only the levels that reach
+  the wire unchanged (`none`, `xhigh` and `max` raise). A Google text
   conversation saved on `:text_v1` reports `{:continuation_mismatch, :target}`
   under the new profile: continue it with `profile: :text_v1` or pass
   `foreign_history: :portable`.

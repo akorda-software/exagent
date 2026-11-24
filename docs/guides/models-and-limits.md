@@ -173,11 +173,17 @@ model = ExAgent.Models.ReqLLM.new(model: "openai:gpt-5.5", api_key: key,
   reasoning rejects.
 - **Gemini.** Thought signatures on thought, text and function-call parts are
   kept in the continuation and replayed byte for byte on their own part; a
-  changed or lost one fails `:invalid_history` before IO. With reasoning on, a
+  changed or lost one fails `:invalid_history` before IO. A text or thought
+  signature is bound to the content it was issued for: if a capability or the
+  host changes that text, the part is sent without its signature (an unsigned
+  thought is not resent). With reasoning on, a
   response whose first function call is unsigned rejects before any effect.
   Gemini signs only the first of parallel calls, and stock sends its
   placeholder signature on the others. `reasoning_effort` becomes
-  `thinkingLevel` on Gemini 3 and a thinking budget on 2.5. Only
+  `thinkingLevel` on Gemini 3 and a thinking budget on 2.5. It accepts only
+  the levels that reach the wire unchanged: those the catalog lists for the
+  model (among `minimal`, `low`, `medium` and `high`), otherwise `low`,
+  `medium` and `high`. `none`, `xhigh` and `max` raise `ArgumentError`. Only
   `finishReason: STOP` authorizes tools or output; a named tool choice is sent
   as `ANY` with `allowedFunctionNames`; penalties reject. Stock removes
   `additionalProperties` from the declared schema, so extra keys are caught

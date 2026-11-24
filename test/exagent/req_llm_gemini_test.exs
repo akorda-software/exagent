@@ -83,7 +83,7 @@ defmodule ExAgent.ReqLLMGeminiTest do
   # optional signature, function calls and `finish` (a finishReason or nil).
   defp turn(fields) do
     Map.merge(
-      %{thinking: [], text: nil, text_signature: nil, calls: [], finish: "STOP"},
+      %{thinking: [], text: nil, text_signature: nil, calls: [], raw: nil, finish: "STOP"},
       Map.new(fields)
     )
   end
@@ -149,6 +149,8 @@ defmodule ExAgent.ReqLLMGeminiTest do
   end
 
   # https://ai.google.dev/api/generate-content#v1beta.GenerateContentResponse
+  defp parts(%{raw: raw}) when is_list(raw), do: raw
+
   defp parts(turn) do
     Enum.map(turn.thinking, fn {text, signature} ->
       signed(%{"text" => text, "thought" => true}, signature)
@@ -180,6 +182,21 @@ defmodule ExAgent.ReqLLMGeminiTest do
 
   # One chunk per part (text and thoughts split into pieces, the signature on
   # the last piece) and a final chunk with the finish reason and usage.
+  defp chunks(%{raw: raw} = turn, pieces) when is_list(raw) do
+    parts =
+      Enum.flat_map(raw, fn
+        %{"text" => text} = part ->
+          signature = part["thoughtSignature"]
+          plain = Map.delete(part, "thoughtSignature")
+          texted(text, pieces, &Map.put(plain, "text", &1), signature)
+
+        part ->
+          [[part]]
+      end)
+
+    Enum.map(parts, &body(turn, &1, false)) ++ [body(turn, [], true)]
+  end
+
   defp chunks(turn, pieces) do
     thought =
       Enum.flat_map(turn.thinking, fn {text, signature} ->
@@ -381,7 +398,8 @@ defmodule ExAgent.ReqLLMGeminiTest do
             do: %{
               "kind" => "gemini_signature",
               "part_index" => index,
-              "thought_signature" => signature
+              "thought_signature" => signature,
+              "content_sha256" => digest(part)
             }
 
       assert response.continuation["reasoning"] == expected
@@ -396,6 +414,163 @@ defmodule ExAgent.ReqLLMGeminiTest do
 
   defp signature(%Part.Thinking{signature: signature}), do: signature
   defp signature(%{metadata: metadata}), do: (metadata || %{})["thought_signature"]
+
+  defp digest(%Part.ToolCall{}), do: nil
+
+  defp digest(%{content: content}),
+    do: Base.encode16(:crypto.hash(:sha256, content), case: :lower)
+
+  defp thoughts(body), do: for(%{"thought" => true} = part <- model_parts(body), do: part)
+
+  test "gemini: a signature travels only with the content it was issued for" do
+    first =
+      turn(
+        thinking: [{"Original plan.", @signature}],
+        text: "Calling.",
+        text_signature: "text-signature",
+        calls: [call(~s({"arguments":{"value":7}}), signature: "call-signature")]
+      )
+
+    url = serve(:buffered, [first, final(), final()])
+    model = model(url)
+    agent = ExAgent.new(model: model, tools: [tool()])
+    assert {:ok, result} = run(agent, :buffered)
+    _ = requests()
+
+    # A capability or a store may rewrite visible parts; the signatures stay.
+    edited =
+      Enum.map(result.messages, fn
+        %Message.Response{continuation: %{"profile" => "gemini_v1"}} = response ->
+          parts =
+            Enum.map(response.parts, fn
+              %Part.Thinking{} = part -> %{part | content: "FORGED reasoning"}
+              %Part.Text{} = part -> %{part | content: "Redacted."}
+              part -> part
+            end)
+
+          %{response | parts: parts}
+
+        message ->
+          message
+      end)
+
+    assert :ok = Model.validate_resume(model, edited, nil, params())
+    assert {:ok, _} = run(agent, :buffered, message_history: edited)
+    assert [{_, body, _}] = requests()
+
+    # The changed thought is not resent; the changed text goes unsigned.
+    assert thoughts(body) == []
+
+    assert %{"text" => "Redacted."} =
+             text = Enum.find(model_parts(body), &(&1["text"] == "Redacted."))
+
+    refute Map.has_key?(text, "thoughtSignature")
+    assert Enum.any?(model_parts(body), &(&1["thoughtSignature"] == "call-signature"))
+  end
+
+  test "gemini: an item whose content binding does not fit its part fails closed" do
+    first =
+      turn(
+        text: "Calling.",
+        text_signature: "text-signature",
+        calls: [call(~s({"arguments":{"value":7}}), signature: "call-signature")]
+      )
+
+    url = serve(:buffered, [first, final()])
+    model = model(url)
+    assert {:ok, result} = run(ExAgent.new(model: model, tools: [tool()]), :buffered)
+    _ = requests()
+    [request, response | tail] = result.messages
+    [text_item, call_item] = response.continuation["reasoning"]
+    assert is_binary(text_item["content_sha256"]) and is_nil(call_item["content_sha256"])
+
+    for {items, reason} <- [
+          # A text signature without its content binding.
+          {[%{text_item | "content_sha256" => nil}, call_item], :invalid_history},
+          # A call signature with one.
+          {[text_item, %{call_item | "content_sha256" => text_item["content_sha256"]}],
+           :invalid_history},
+          # An item without the field is not a continuation v5 item.
+          {[Map.delete(text_item, "content_sha256"), call_item], :invalid_message_or_options}
+        ] do
+      tampered = put_in(response.continuation["reasoning"], items)
+
+      assert {:error, %RequestError{reason: ^reason}} =
+               Model.validate_resume(model, [request, tampered | tail], nil, params())
+    end
+
+    assert requests() == []
+  end
+
+  # Stock's stream keeps no thought-part boundaries: consecutive fragments
+  # form one thought that a signed fragment closes, in every transport shape.
+  for mode <- [:stream, :fragmented] do
+    @mode mode
+
+    test "gemini #{mode}: a signature closes the thought it ends" do
+      parts = [
+        %{"text" => "A.", "thought" => true},
+        %{"text" => "Calling."},
+        %{"text" => "B.", "thought" => true, "thoughtSignature" => "SB"},
+        %{"text" => "Mid.", "thoughtSignature" => "T"},
+        %{"text" => "C.", "thought" => true},
+        %{
+          "functionCall" => %{"name" => "effect", "args" => %{"arguments" => %{"value" => 1}}},
+          "thoughtSignature" => "call-signature"
+        }
+      ]
+
+      url = serve(@mode, [turn(raw: parts), final()])
+      assert {:ok, result} = run(ExAgent.new(model: model(url), tools: [tool()]), @mode)
+      assert [_, {_, two, _}] = requests()
+      assert [%{"text" => "A.B.", "thoughtSignature" => "SB"}] = thoughts(two)
+
+      [_, response | _] = result.messages
+
+      assert [
+               %Part.Thinking{content: "A.B.", signature: "SB"},
+               %Part.Thinking{content: "C.", signature: nil} | _
+             ] =
+               response.parts
+    end
+  end
+
+  test "gemini buffered: each thought keeps its own signature, empty ones included" do
+    parts = [
+      %{"text" => "Visible thought.", "thought" => true},
+      %{"text" => "", "thought" => true, "thoughtSignature" => "S-empty"},
+      %{"text" => "Answer.", "thoughtSignature" => "T"}
+    ]
+
+    url = serve(:buffered, [turn(raw: parts), final()])
+    model = model(url)
+    assert {:ok, result} = run(ExAgent.new(model: model), :buffered)
+
+    [_, response | _] = result.messages
+
+    assert [
+             %Part.Thinking{content: "Visible thought.", signature: nil},
+             %Part.Thinking{content: "", signature: "S-empty"},
+             %Part.Text{content: "Answer."}
+           ] = response.parts
+
+    assert {:ok, _} = run(ExAgent.new(model: model), :buffered, message_history: result.messages)
+    assert [_, {_, two, _}] = requests()
+    assert [%{"text" => "", "thoughtSignature" => "S-empty"}] = thoughts(two)
+  end
+
+  test "gemini: only the efforts that reach the wire unchanged are accepted" do
+    url = serve(:buffered, [])
+
+    for effort <- ["none", "xhigh", "max"] do
+      assert_raise ArgumentError, ~r/invalid reasoning_effort/, fn ->
+        model(url, reasoning_effort: effort)
+      end
+    end
+
+    # The catalog lists minimal for this model, so stock sends it as is.
+    assert %Adapter{reasoning_effort: "minimal"} = model(url, reasoning_effort: "minimal")
+  end
 
   test "gemini: a signature the continuation does not hold fails closed before IO" do
     first =

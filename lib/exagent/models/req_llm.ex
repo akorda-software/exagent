@@ -211,6 +211,9 @@ defmodule ExAgent.Models.ReqLLM do
     :gemini_v1
   ]
   @chat_profiles [:chat_tools_v1, :openrouter_chat_tools_v1]
+  @gemini_levels ["minimal", "low", "medium", "high"]
+  @gemini_efforts ["low", "medium", "high"]
+
   @efforts %{
     "minimal" => :minimal,
     "low" => :low,
@@ -519,6 +522,11 @@ defmodule ExAgent.Models.ReqLLM do
               "#{label(resolved)} (profile :text_v1) sends no reasoning control; " <>
                 "omit reasoning_effort or use a reasoning profile"
 
+      model.profile == :gemini_v1 and effort not in gemini_efforts(resolved) ->
+        raise ArgumentError,
+              "#{label(resolved)}: invalid reasoning_effort #{inspect(effort)}; " <>
+                "expected one of #{inspect(gemini_efforts(resolved))}"
+
       not Map.has_key?(@efforts, effort) or
           (is_list(values) and effort not in effort_values(resolved)) ->
         allowed = if is_list(values), do: effort_values(resolved), else: Map.keys(@efforts)
@@ -530,6 +538,28 @@ defmodule ExAgent.Models.ReqLLM do
       true ->
         :ok
     end
+  end
+
+  # Stock moves other efforts to another thinking level or budget (none ->
+  # minimal, xhigh and max -> high) and a level the model lacks to the closest
+  # one it lists. Only these reach the wire as requested: the catalog's levels
+  # when it lists them, as stock reads them, else the three every model has.
+  defp gemini_efforts(resolved) do
+    extra = resolved.extra || %{}
+
+    listed =
+      (extra["reasoning_options"] || extra[:reasoning_options] || [])
+      |> List.wrap()
+      |> Enum.find_value(fn
+        %{"type" => "effort", "values" => values} when is_list(values) -> values
+        %{type: :effort, values: values} when is_list(values) -> values
+        _ -> nil
+      end)
+
+    if listed,
+      do:
+        Enum.filter(@gemini_levels, &(&1 in Enum.map(listed, fn value -> to_string(value) end))),
+      else: @gemini_efforts
   end
 
   defp label(resolved), do: inspect("#{resolved.provider}:#{resolved.id}")
@@ -764,16 +794,25 @@ defmodule ExAgent.Models.ReqLLM do
         case invoke(model, resolved, context, opts, params.deadline, mode) do
           {:ok, response} ->
             response = %{response | finish_reason: finish_reason(model, response)}
+            streamed? = mode != :buffered
 
             if response.finish_reason in [:stop, :tool_calls] do
-              {:ok, response!(response, resolved, endpoint, model, params.output_mode), model}
+              {:ok, response!(response, resolved, endpoint, model, params.output_mode, streamed?),
+               model}
             else
               {:error,
                %RequestError{
                  provider: resolved.provider,
                  reason: {:incomplete_response, response.finish_reason},
                  partial_response:
-                   partial_response(response, resolved, endpoint, model, params.output_mode)
+                   partial_response(
+                     response,
+                     resolved,
+                     endpoint,
+                     model,
+                     params.output_mode,
+                     streamed?
+                   )
                }}
             end
 
@@ -838,8 +877,8 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp finish_reason(_model, response), do: response.finish_reason
 
-  defp partial_response(response, resolved, endpoint, model, output_mode) do
-    response!(response, resolved, endpoint, model, output_mode)
+  defp partial_response(response, resolved, endpoint, model, output_mode, streamed?) do
+    response!(response, resolved, endpoint, model, output_mode, streamed?)
   rescue
     _ -> nil
   catch
@@ -1634,23 +1673,35 @@ defmodule ExAgent.Models.ReqLLM do
   # Gemini signs text, thought and function-call parts. The continuation's
   # items are the only authority: each names its part, the part's own copy must
   # agree, and with reasoning the first call must be signed, so stock's dummy
-  # signature never stands in for a lost one. Unsigned thoughts are not resent.
+  # signature never stands in for a lost one. A signature only travels with the
+  # text it was issued for: a text or thought whose content changed since the
+  # response (a capability may rewrite parts) goes unsigned, and unsigned
+  # thoughts are not resent.
   defp native_message!(response, continuation, _resolved, %{profile: :gemini_v1} = model) do
     indexed = Enum.with_index(response.parts)
-    signatures = gemini_signatures!(continuation["reasoning"], response.parts)
+    signed = gemini_signatures!(continuation["reasoning"], response.parts)
+    signatures = Map.new(signed, fn {index, {signature, _digest}} -> {index, signature} end)
     first_call_signed!(model, response.parts, signatures, :invalid_history)
     calls = for {%Part.ToolCall{} = call, _} <- indexed, do: call
     tool_codec!(calls, continuation, model)
+    intact = fn part, index -> intact_signature(signed[index], part) end
 
     content =
       for {%Part.Text{} = part, index} <- indexed do
-        Content.text(part.content, part.metadata |> metadata!() |> signed(signatures[index]))
+        Content.text(part.content, part.metadata |> metadata!() |> signed(intact.(part, index)))
       end
 
     thoughts =
-      for {%Part.Thinking{} = part, index} <- indexed, is_binary(signatures[index]) do
-        {part.content, signatures[index]}
-      end
+      Enum.flat_map(indexed, fn
+        {%Part.Thinking{} = part, index} ->
+          case intact.(part, index) do
+            nil -> []
+            signature -> [{part.content, signature}]
+          end
+
+        _ ->
+          []
+      end)
 
     tool_calls =
       for {%Part.ToolCall{} = call, index} <- indexed do
@@ -1756,6 +1807,20 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp gemini_signature(_part), do: nil
 
+  # Text and thought signatures are bound to the content they were issued for;
+  # a function call's arguments are the canonical history, as in every profile.
+  defp gemini_digest(%Part.ToolCall{}), do: nil
+
+  defp gemini_digest(%{content: content}),
+    do: Base.encode16(:crypto.hash(:sha256, content), case: :lower)
+
+  defp intact_signature({signature, nil}, _part), do: signature
+
+  defp intact_signature({signature, digest}, part),
+    do: if(gemini_digest(part) == digest, do: signature)
+
+  defp intact_signature(nil, _part), do: nil
+
   defp gemini_items!(model, parts) do
     items =
       parts
@@ -1770,7 +1835,8 @@ defmodule ExAgent.Models.ReqLLM do
               %{
                 "kind" => "gemini_signature",
                 "part_index" => index,
-                "thought_signature" => signature
+                "thought_signature" => signature,
+                "content_sha256" => gemini_digest(part)
               }
             ]
 
@@ -1789,26 +1855,34 @@ defmodule ExAgent.Models.ReqLLM do
     items
   end
 
-  # Each item names a distinct part, and every part's own signature matches.
+  # Each item names a distinct part of its kind, and every part's own
+  # signature matches. Returns part index => {signature, content digest}.
   defp gemini_signatures!(items, parts) do
-    count = length(parts)
+    parts = List.to_tuple(parts)
 
-    signatures =
+    signed =
       Enum.reduce(items, %{}, fn
-        %{"kind" => "gemini_signature", "part_index" => index, "thought_signature" => signature},
+        %{
+          "kind" => "gemini_signature",
+          "part_index" => index,
+          "thought_signature" => signature,
+          "content_sha256" => digest
+        },
         acc
-        when index < count and not is_map_key(acc, index) ->
-          Map.put(acc, index, signature)
+        when index < tuple_size(parts) and not is_map_key(acc, index) ->
+          call? = match?(%Part.ToolCall{}, elem(parts, index))
+          unless call? == is_nil(digest), do: fail!(:invalid_history)
+          Map.put(acc, index, {signature, digest})
 
         _, _ ->
           fail!(:invalid_history)
       end)
 
-    for {part, index} <- Enum.with_index(parts),
-        gemini_signature(part) != signatures[index],
+    for {part, index} <- parts |> Tuple.to_list() |> Enum.with_index(),
+        gemini_signature(part) != elem(Map.get(signed, index, {nil, nil}), 0),
         do: fail!(:invalid_history)
 
-    signatures
+    signed
   end
 
   # Gemini signs the first function call of a reasoning turn; without it stock
@@ -1970,7 +2044,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   # --- response projection ---------------------------------------------------
 
-  defp response!(response, resolved, endpoint, model, output_mode) do
+  defp response!(response, resolved, endpoint, model, output_mode, streamed?) do
     if output_mode == :native and Backend.Response.refusals(response) != [],
       do: fail!({:unsupported, :refused_output})
 
@@ -1989,7 +2063,10 @@ defmodule ExAgent.Models.ReqLLM do
             Enum.any?(message.content, &(&1.type == :thinking))),
        do: fail!({:unsupported, :anthropic_reasoning_continuation})
 
-    {parts, items} = content!(model, message, output_mode)
+    {parts, items} =
+      if model.profile == :gemini_v1,
+        do: gemini_content!(message, streamed?),
+        else: content!(model, message, output_mode)
 
     calls =
       Enum.map(Backend.Response.tool_calls(response), fn call ->
@@ -2280,60 +2357,6 @@ defmodule ExAgent.Models.ReqLLM do
     {Enum.reverse(parts), thinking ++ Enum.reverse(blocks)}
   end
 
-  # Thought signatures arrive as stock reasoning details: one per thought part,
-  # or one per streamed fragment when stock merges the thought text into a
-  # single part. A signature that cannot be placed rejects.
-  defp content!(%{profile: :gemini_v1}, message, _output_mode) do
-    details =
-      (message.reasoning_details || [])
-      |> Enum.sort_by(& &1.index)
-      |> Enum.map(fn
-        %ReasoningDetails{provider: :google} = detail -> detail
-        _ -> fail!({:unsupported, :response_part})
-      end)
-
-    thinking = Enum.count(message.content, &match?(%Content{type: :thinking}, &1))
-
-    signatures =
-      cond do
-        length(details) == thinking ->
-          Enum.map(details, & &1.signature)
-
-        thinking == 1 ->
-          case for(%{signature: signature} <- details, is_binary(signature), do: signature) do
-            [] -> [nil]
-            [signature] -> [signature]
-            _ -> fail!({:unsupported, :response_part})
-          end
-
-        Enum.all?(details, &is_nil(&1.signature)) ->
-          List.duplicate(nil, thinking)
-
-        true ->
-          fail!({:unsupported, :response_part})
-      end
-
-    {parts, []} =
-      Enum.map_reduce(message.content, signatures, fn
-        %Content{type: :text} = part, rest ->
-          {text_part(part), rest}
-
-        %Content{type: :thinking} = part, [signature | rest] ->
-          {%{thinking_part(part) | signature: signature}, rest}
-
-        %Content{type: :provider_block}, _ ->
-          fail!({:unsupported, :provider_owned_tool})
-
-        _, _ ->
-          fail!({:unsupported, :response_part})
-      end)
-
-    # Gemini emits a turn's thoughts before its answer, and stock replays them
-    # first; its stream accumulator appends merged thinking after the text.
-    {thoughts, rest} = Enum.split_with(parts, &match?(%Part.Thinking{}, &1))
-    {thoughts ++ rest, []}
-  end
-
   defp content!(%{profile: :openai_responses_v1}, message, output_mode) do
     parts =
       Enum.map(message.content, fn
@@ -2407,6 +2430,56 @@ defmodule ExAgent.Models.ReqLLM do
       end)
 
     {parts, []}
+  end
+
+  # Stock's reasoning details are the thoughts: one per thought part when
+  # buffered (empty ones included), one per non-empty fragment when streamed,
+  # each with its own signature. Streaming keeps no part boundaries, so
+  # consecutive fragments form one thought that a signed fragment closes. The
+  # thinking content stock shows must be the same text; other parts keep their
+  # order after the thoughts, which Gemini emits first and stock replays first.
+  defp gemini_content!(message, stream?) do
+    details =
+      (message.reasoning_details || [])
+      |> Enum.sort_by(& &1.index)
+      |> Enum.map(fn
+        %ReasoningDetails{provider: :google, text: text, signature: signature}
+        when is_binary(text) or is_nil(text) ->
+          {text || "", signature}
+
+        _ ->
+          fail!({:unsupported, :response_part})
+      end)
+
+    shown = for %Content{type: :thinking} = part <- message.content, do: part.text || ""
+
+    unless IO.iodata_to_binary(shown) == Enum.map_join(details, &elem(&1, 0)),
+      do: fail!({:unsupported, :response_part})
+
+    thoughts =
+      for {text, signature} <- if(stream?, do: gemini_fragments(details), else: details),
+          text != "" or not is_nil(signature),
+          do: %Part.Thinking{content: text, signature: signature}
+
+    rest =
+      Enum.flat_map(message.content, fn
+        %Content{type: :thinking} -> []
+        %Content{type: :text} = part -> [text_part(part)]
+        %Content{type: :provider_block} -> fail!({:unsupported, :provider_owned_tool})
+        _ -> fail!({:unsupported, :response_part})
+      end)
+
+    {thoughts ++ rest, []}
+  end
+
+  defp gemini_fragments(details) do
+    {thoughts, open} =
+      Enum.reduce(details, {[], nil}, fn {text, signature}, {thoughts, open} ->
+        text = (open || "") <> text
+        if is_nil(signature), do: {thoughts, text}, else: {[{text, signature} | thoughts], nil}
+      end)
+
+    Enum.reverse(if(open, do: [{open, nil} | thoughts], else: thoughts))
   end
 
   defp text_part(%Content{text: text, metadata: metadata}) when is_binary(text) do

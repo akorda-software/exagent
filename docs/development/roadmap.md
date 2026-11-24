@@ -151,6 +151,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `live_qualification`) ya aceptan `google`. `bin/check --partitions 9` pasa
   con 2.492 pruebas y 73 exclusiones
   (`.exagent-local/checks/20261124T220031Z-863383/`).
+  Revisión independiente (una, sin cadena): tres defectos de firma y uno de
+  esfuerzo, reproducidos y corregidos. Las firmas de texto y thought van ligadas
+  a un SHA-256 de su contenido, los thoughts salen de los reasoning details de
+  stock y `reasoning_effort` solo admite niveles que stock no remapea
+  (design §12, «Firmas de Gemini ligadas a su contenido»; 34 pruebas;
+  `bin/check --partitions 9` con 2.509 pruebas y 73 exclusiones,
+  `.exagent-local/checks/20261124T223518Z-1065692/`).
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento

@@ -156,9 +156,16 @@ defmodule ExAgent.Message.Continuation do
   end
 
   def item!(
-        %{"kind" => "gemini_signature", "part_index" => index, "thought_signature" => sig} = item
+        %{
+          "kind" => "gemini_signature",
+          "part_index" => index,
+          "thought_signature" => sig,
+          "content_sha256" => digest
+        } = item
       )
-      when is_integer(index) and index >= 0 and is_binary(sig) and map_size(item) == 3,
+      when is_integer(index) and index >= 0 and is_binary(sig) and
+             (is_nil(digest) or (is_binary(digest) and byte_size(digest) == 64)) and
+             map_size(item) == 4,
       do: item
 
   def item!(_), do: raise(ArgumentError, "invalid reasoning continuation item")
