@@ -255,3 +255,22 @@ necesitan la ventana. F2.2 sigue a K5/K6. F2.3 sale como `exagent_dashboard 0.1`
   hasta F3.1.
 - Publicar `exagent_dashboard` en Hex es un paso aparte que necesita autorización expresa del
   autor, igual que la 3.0.0.
+
+## Entró en 3.0 (2026-11-24)
+
+F2.3 se adelanta a la ventana 3.0 como `exagent_dashboard` 0.1.0 en `dashboard/`, sin publicar.
+Ajustes frente a §2.3, decididos al implementar:
+
+- Depende de `phoenix_live_dashboard ~> 0.9` (y por tanto LiveView 1.x), la versión con la que
+  se prueba, no de `~> 0.8`. El requisito es `[module: ExAgent.Runtime]`, el formato que valida
+  LiveDashboard. El enlace desactivado lleva la URL de la documentación del paquete.
+- El contenido de las pestañas se pinta junto a la barra de navegación, no en sus slots: el
+  componente de la barra no repinta un slot cuando solo cambian las asignaciones de la página.
+- El detalle de un proceso va en el parámetro `entry` de la URL (el pid codificado), que solo se
+  decodifica para el nodo seleccionado; `Runtime` responde `:unavailable` a cualquier proceso que
+  no esté en su índice. El cursor de `list_runs/2` se queda en el servidor, como pide su contrato.
+- Las filas se resumen con `content: false` siempre, en paralelo y con 500 ms por proceso; un
+  proceso que no responde sale como «no reply» con el mailbox leído de la VM. El detalle lee
+  páginas de 256 eventos tras el cursor hasta ponerse al día (como mucho 8 por refresco) y guarda
+  los últimos 50.
+- La pestaña de uso suma las primeras 500 conversaciones del nodo y lo dice si hay más.

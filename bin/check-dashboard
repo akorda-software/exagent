@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Validate the exagent_dashboard package in dashboard/: format, strict
+# compilation and its LiveViewTest suite, against the sibling core.
+# Logs: .exagent-local/checks/dashboard-<timestamp>-<pid>/
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+export EXAGENT_CHECK_ROOT=$root
+if [[ -f "$root/.exagent-local/check-env.sh" ]]; then
+  # This ignored file belongs to the developer, like a local shell profile.
+  source "$root/.exagent-local/check-env.sh"
+fi
+
+unset MIX_EXS MIX_PATH MIX_BUILD_PATH MIX_DEPS_PATH MIX_TEST_PARTITION
+export MIX_ENV=test EXAGENT_OFFLINE=1 MIX_TARGET=host
+cd -- "$root/dashboard"
+
+evidence="$root/.exagent-local/checks/dashboard-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+mkdir -p -- "$evidence"
+printf 'Dashboard validation — logs: %s\n' "$evidence"
+git -C "$root" rev-parse HEAD > "$evidence/commit.txt"
+
+run() {
+  local gate=$1
+  shift
+  printf '\n[%s]\n' "$gate"
+  local status=0
+  "$@" 2>&1 | tee "$evidence/$gate.log" || status=$?
+  printf '%s %s\n' "$gate" "$status" >> "$evidence/exits.txt"
+  if (( status != 0 )); then
+    printf '\nFailed: %s (exit %s). Logs: %s\n' "$gate" "$status" "$evidence" >&2
+    exit "$status"
+  fi
+}
+
+run deps mix deps.get
+run format mix format --check-formatted
+run compile mix compile --warnings-as-errors --force
+run test mix test --warnings-as-errors
+
+printf '\nDashboard validation passed. Logs: %s\n' "$evidence"

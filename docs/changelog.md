@@ -193,6 +193,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   model errors still leave the step running and the record claimed. A live
   failed Flow branch returns its own reason. `step_result` adds `output_name`.
 - `Runtime.pending/2` items add `:call_id` and a per-read `:operation_id`.
+- New companion package `exagent_dashboard` 0.1.0 (in `dashboard/`, not yet
+  published): a read-only Phoenix LiveDashboard page with Conversations,
+  Sessions, Jobs, Continuations and Usage tabs over `ExAgent.Runtime` and
+  `Continuation.list_runs/2`. It shows no content by default
+  (`content: false`) and never counts unknown usage as zero. The core gains no
+  dependency.
 
 ### Persistence and host operation
 

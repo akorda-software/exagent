@@ -22,6 +22,9 @@ Until the release gates pass, `main` makes no support promise beyond 2.3.0.
   tests with Models.Test and PostgreSQL 17.4. The approval demo covers editing,
   denial with a message and a deferred result after restart. See the
   [roadmap](development/roadmap.md) for the separate G3 and G4 gates.
+- **Companion package:** `exagent_dashboard` 0.1.0, a read-only LiveDashboard
+  page in `dashboard/`, passes its six LiveViewTest cases against this core.
+  It is not published.
 - **Latest real acceptance (G3, 2026-11-24):** the ChatApp consumer passed its
   35 scenarios against the OpenAI API with `openai:gpt-6-luna`
   (`:openai_responses_v1`) and 34 against the Anthropic API with

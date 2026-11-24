@@ -1,0 +1,6 @@
+/_build/
+/deps/
+/doc/
+/cover/
+exagent_dashboard-*.tar
+erl_crash.dump

@@ -1,0 +1,518 @@
+defmodule ExAgent.Dashboard.Data do
+  @moduledoc false
+  # What the page reads and how it shows it. Every read goes through the
+  # public ExAgent.Runtime and Continuation APIs, on the process's node.
+
+  alias ExAgent.{Continuation, Runtime}
+
+  @list_limit 10_000
+  @usage_limit 500
+  @info_timeout 500
+  @event_page 256
+  @event_reads 8
+  @kept_events 50
+  @statuses [
+    :pending,
+    :uncertain,
+    :ready,
+    :approved,
+    :claimed,
+    :executing,
+    :completed,
+    :failed,
+    :denied,
+    :expired,
+    :cancelled
+  ]
+
+  ## Options
+
+  def session!(opts) do
+    unless Keyword.keyword?(opts), do: invalid!(:options, "a keyword list", opts)
+    opts = Keyword.validate!(opts, content: false, continuations: nil)
+    %{content: content!(opts[:content]), continuations: continuations!(opts[:continuations])}
+  end
+
+  defp content!(false), do: false
+
+  defp content!({:redact, {m, f, a}} = content) when is_atom(m) and is_atom(f) and is_list(a),
+    do: content
+
+  defp content!(other) do
+    invalid!(
+      :content,
+      "false or {:redact, {module, function, args}}; a function is not accepted " <>
+        "because it is not stable across nodes or code versions",
+      other
+    )
+  end
+
+  defp continuations!(nil), do: nil
+
+  defp continuations!(opts) do
+    unless Keyword.keyword?(opts), do: invalid!(:continuations, "a keyword list", opts)
+    opts = Keyword.validate!(opts, [:scope, :namespaces, limit: 50])
+
+    unless opts[:limit] in 1..100,
+      do: invalid!(:continuations, "a :limit in 1..100", opts[:limit])
+
+    %{scope: mfa!(opts[:scope]), namespaces: mfa!(opts[:namespaces]), limit: opts[:limit]}
+  end
+
+  defp mfa!({m, f, a} = mfa) when is_atom(m) and is_atom(f) and is_list(a), do: mfa
+  defp mfa!(other), do: invalid!(:continuations, ":scope and :namespaces as {m, f, args}", other)
+
+  defp invalid!(key, expected, got) do
+    raise ArgumentError,
+          "ExAgent.Dashboard #{inspect(key)} must be #{expected}, got: #{inspect(got)}"
+  end
+
+  def statuses, do: @statuses
+
+  ## Process tables
+
+  # One table page: entries of `kind` on `node`, searched and sorted by their
+  # index fields, then a content-free summary of each displayed row.
+  def rows(kind, %{search: search, sort_by: sort_by, sort_dir: dir, limit: limit}, node) do
+    case Runtime.list(kind: kind, node: node, limit: @list_limit) do
+      {:ok, entries} ->
+        matched = Enum.filter(entries, &matches?(&1, search))
+
+        page =
+          matched
+          |> Enum.sort_by(&Map.get(&1, sort_by), dir)
+          |> Enum.take(limit)
+          |> summaries()
+          |> Enum.map(&row(kind, &1))
+
+        total =
+          if length(entries) == @list_limit,
+            do: "#{length(matched)}+",
+            else: length(matched)
+
+        {page, total}
+
+      {:error, :unavailable} ->
+        {[], 0}
+    end
+  end
+
+  defp matches?(_entry, nil), do: true
+
+  defp matches?(entry, search),
+    do:
+      String.contains?(show(entry.id), search) or String.contains?(show(entry.namespace), search)
+
+  # Row summaries never carry content: no events and the default policy.
+  defp summaries(entries) do
+    entries
+    |> Task.async_stream(&Runtime.info(&1.pid, timeout: @info_timeout),
+      max_concurrency: 32,
+      timeout: @info_timeout * 2 + 1_000,
+      on_timeout: :kill_task
+    )
+    |> Enum.zip_with(entries, fn
+      {:ok, info}, entry -> {entry, info}
+      {:exit, _}, entry -> {entry, {:error, :timeout}}
+    end)
+  end
+
+  defp row(kind, {entry, info}) do
+    base = %{
+      entry: encode(entry.pid),
+      id: show(entry.id),
+      namespace: show(entry.namespace),
+      started_at: time(entry.started_at)
+    }
+
+    Map.merge(base, columns(kind, info, entry.pid))
+  end
+
+  defp columns(:server, {:ok, info}, _pid) do
+    %{
+      status: show(info.status),
+      queue: info.pending.count,
+      run: (info.current && show(info.current.run_id)) || "",
+      tokens: measure(tokens(info.usage)),
+      cost: cost(info.usage),
+      history: info.history.count,
+      memory: bytes(info.process.memory),
+      mailbox: info.process.message_queue_len
+    }
+  end
+
+  defp columns(:session, {:ok, info}, _pid) do
+    %{
+      status: show(info.status),
+      participants: info.participants,
+      current: show(info.current),
+      revision: show(info.revision),
+      memory: bytes(info.process.memory),
+      mailbox: info.process.message_queue_len
+    }
+  end
+
+  defp columns(:jobs, {:ok, info}, _pid) do
+    %{
+      status: "#{info.running}/#{info.max_running} running",
+      finished: info.finished,
+      memory: bytes(info.process.memory),
+      mailbox: info.process.message_queue_len
+    }
+  end
+
+  # A process that does not answer in time: its mailbox comes from the VM,
+  # which does not wait in that queue.
+  defp columns(_kind, {:error, reason}, pid) do
+    stats = vm_stats(pid)
+
+    %{
+      status: if(reason == :timeout, do: "no reply", else: show(reason)),
+      memory: bytes(stats[:memory]),
+      mailbox: show(stats[:message_queue_len])
+    }
+  end
+
+  defp vm_stats(pid) do
+    case :erpc.call(node(pid), :erlang, :process_info, [pid, [:memory, :message_queue_len]], 500) do
+      stats when is_list(stats) -> Map.new(stats)
+      _ -> %{}
+    end
+  catch
+    _, _ -> %{}
+  end
+
+  ## Detail
+
+  def encode(pid) when is_pid(pid), do: List.to_string(:erlang.pid_to_list(pid))
+
+  # Only a pid of the selected node; Runtime answers :unavailable for any
+  # process that is not an indexed Server, Session or Jobs.
+  def decode(entry, node) when is_binary(entry) and byte_size(entry) <= 64 do
+    pid = :erlang.list_to_pid(String.to_charlist(entry))
+    if node(pid) == node, do: {:ok, pid}, else: :error
+  rescue
+    ArgumentError -> :error
+  end
+
+  def decode(_entry, _node), do: :error
+
+  def detail(entry, node, content) do
+    detail = %{
+      entry: entry,
+      pid: nil,
+      info: nil,
+      error: nil,
+      events: [],
+      cursor: nil,
+      lost: false,
+      pending: nil
+    }
+
+    case decode(entry, node) do
+      {:ok, pid} -> read(%{detail | pid: pid}, content)
+      :error -> %{detail | error: "Not an ExAgent process on this node."}
+    end
+  end
+
+  # Read the summary and every event after the kept cursor, a bounded number
+  # of pages at a time. A cursor the buffer has moved past restarts from the
+  # oldest retained event and marks the gap.
+  def read(%{pid: nil} = detail, _content), do: detail
+
+  def read(detail, content) do
+    case read_events(detail.pid, detail.cursor, content, detail.events, @event_reads) do
+      {:ok, info, events, cursor} ->
+        %{detail | info: info, events: events, cursor: cursor, error: nil}
+
+      {:error, {:cursor_expired, _head}} ->
+        read(%{detail | cursor: nil, events: [], lost: true}, content)
+
+      {:error, reason} ->
+        %{detail | error: error(reason)}
+    end
+  end
+
+  defp read_events(pid, cursor, content, kept, reads) do
+    with {:ok, info} <-
+           Runtime.info(pid, events: @event_page, after: cursor, content: content) do
+      case info do
+        %{events: %{items: items, cursor: next}} ->
+          kept = Enum.take(kept ++ items, -@kept_events)
+
+          if length(items) == @event_page and reads > 1,
+            do: read_events(pid, next, content, kept, reads - 1),
+            else: {:ok, info, kept, next}
+
+        info ->
+          {:ok, info, [], nil}
+      end
+    end
+  end
+
+  def pending(%{pid: pid}, content) when is_pid(pid) do
+    case Runtime.pending(pid, content: content) do
+      {:ok, items} -> {:ok, items}
+      {:error, reason} -> {:error, error(reason)}
+    end
+  end
+
+  defp error(:unavailable), do: "The process is gone or not an ExAgent process."
+  defp error(:timeout), do: "No reply within the timeout."
+  defp error(reason), do: show(reason)
+
+  def fields(%{kind: :server} = info) do
+    [
+      {"Status", show(info.status)},
+      {"Agent", show(info.agent_id)},
+      {"Namespace", show(info.namespace)},
+      {"Emitter", show(info.emitter_id)},
+      {"Current run", show(info.current)},
+      {"Queue", "#{info.pending.count} (#{bytes(info.pending.bytes)})"},
+      {"History",
+       "#{info.history.count} messages (#{bytes(info.history.bytes)}), " <>
+         "last #{show(info.history.last_role)}"},
+      {"Tokens", usage_line(info.usage)},
+      {"Cost", cost(info.usage)},
+      {"Persistence", show(info.persistence)},
+      {"Continuation", show(info.continuation)},
+      {"Idle", if(is_integer(info.idle_ms), do: "#{info.idle_ms} ms", else: "—")},
+      {"Attachments", show(info.attachments)}
+      | process_fields(info.process)
+    ]
+  end
+
+  def fields(%{kind: :session} = info) do
+    [
+      {"Status", show(info.status)},
+      {"Session", show(info.session_id)},
+      {"Namespace", show(info.namespace)},
+      {"Current participant", show(info.current)},
+      {"Participants", show(info.participants)},
+      {"Revision", show(info.revision)},
+      {"Shared state", bytes(info.shared_state.bytes)}
+      | process_fields(info.process)
+    ]
+  end
+
+  def fields(%{kind: :jobs} = info) do
+    [
+      {"Running", "#{info.running} of #{info.max_running}"},
+      {"Finished", show(info.finished)}
+      | process_fields(info.process)
+    ]
+  end
+
+  def fields(_info), do: []
+
+  def job_rows(%{jobs: jobs}) do
+    for job <- jobs do
+      %{
+        id: show(job.id),
+        name: show(job.name),
+        status: show(job.status),
+        started_at: time(job.started_at)
+      }
+    end
+  end
+
+  def job_rows(_info), do: []
+
+  defp process_fields(process) do
+    [
+      {"Memory", bytes(process.memory)},
+      {"Mailbox", show(process.message_queue_len)},
+      {"Reductions", show(process.reductions)}
+    ]
+  end
+
+  def event_row(event) do
+    %{
+      seq: event.seq,
+      type: show(event.type),
+      run_id: show(event.run_id),
+      request_id: show(event.request_id),
+      occurred_at: time(event.occurred_at),
+      payload: short(event.payload)
+    }
+  end
+
+  ## Continuations
+
+  def namespaces(%{namespaces: {m, f, a}}) do
+    case apply(m, f, a) do
+      list when is_list(list) -> {:ok, Enum.map(list, &to_string/1)}
+      other -> {:error, "namespaces returned #{inspect(other)}"}
+    end
+  rescue
+    e -> {:error, "namespaces raised #{inspect(e.__struct__)}"}
+  end
+
+  # One Store page. The cursor stays on the server, unchanged, as
+  # Continuation.list_runs/2 requires.
+  def runs(%{scope: {m, f, a}, limit: limit}, namespace, status, cursor) do
+    opts = [limit: limit, after: cursor] ++ if(status, do: [status: status], else: [])
+
+    case Continuation.list_runs(apply(m, f, [namespace | a]), opts) do
+      {:ok, %{runs: runs, cursor: next}} -> {:ok, Enum.map(runs, &run_row/1), next}
+      {:error, reason} -> {:error, "Store error: #{show(reason)}"}
+    end
+  rescue
+    e -> {:error, "list_runs raised #{inspect(e.__struct__)}"}
+  end
+
+  defp run_row(run) do
+    %{
+      id: show(run.id),
+      status: show(run.status),
+      revision: show(run.revision),
+      updated_at: time(run.updated_at),
+      pending: show(run.pending)
+    }
+  end
+
+  def status(nil), do: nil
+  def status(""), do: nil
+  def status(value), do: Enum.find(@statuses, &(Atom.to_string(&1) == value))
+
+  ## Usage
+
+  # Conversation usage on `node` by namespace. Unknown parts are never zero:
+  # a sum with unknown parts is a lower bound.
+  def usage(node) do
+    case Runtime.list(kind: :server, node: node, limit: @usage_limit) do
+      {:ok, entries} ->
+        rows =
+          entries
+          |> summaries()
+          |> Enum.group_by(fn {entry, _} -> show(entry.namespace) end, fn {_, info} -> info end)
+          |> Enum.map(fn {namespace, infos} -> usage_row(namespace, infos) end)
+          |> Enum.sort_by(& &1.namespace)
+
+        total = %{
+          namespace: "All",
+          count: length(entries),
+          input: Enum.reduce(rows, {:exact, 0}, &add(&2, &1.input)),
+          output: Enum.reduce(rows, {:exact, 0}, &add(&2, &1.output)),
+          cost: Enum.reduce(rows, {:exact, 0}, &add(&2, &1.cost))
+        }
+
+        {:ok, rows, total, length(entries) == @usage_limit}
+
+      {:error, :unavailable} ->
+        {:error, "The node did not answer."}
+    end
+  end
+
+  defp usage_row(namespace, infos) do
+    usages = Enum.map(infos, &usage_of/1)
+
+    %{
+      namespace: namespace,
+      count: length(infos),
+      input: Enum.reduce(usages, {:exact, 0}, &add(&2, dimension(&1, :input))),
+      output: Enum.reduce(usages, {:exact, 0}, &add(&2, dimension(&1, :output))),
+      cost: Enum.reduce(usages, {:exact, 0}, &add(&2, cost_measure(&1)))
+    }
+  end
+
+  # A conversation that did not answer has an unknown usage, never zero.
+  defp usage_of({:ok, %{usage: usage}}), do: usage
+  defp usage_of(_), do: nil
+
+  def show_usage_row(row) do
+    %{
+      namespace: row.namespace,
+      count: row.count,
+      input: measure(row.input),
+      output: measure(row.output),
+      cost: cents(row.cost)
+    }
+  end
+
+  @doc false
+  # A measure is {:exact, n}, {:at_least, n} or :unknown.
+  def dimension(nil, _), do: :unknown
+
+  def dimension(usage, dimension) do
+    value = Map.get(usage, :"#{dimension}_tokens")
+    availability = get_in(usage.accounting || %{}, ["availability", "#{dimension}"])
+
+    cond do
+      not is_integer(value) -> :unknown
+      availability in [nil, "available"] -> {:exact, value}
+      availability == "partial" -> {:at_least, value}
+      true -> :unknown
+    end
+  end
+
+  def tokens(usage), do: add(dimension(usage, :input), dimension(usage, :output))
+
+  def cost_measure(%{accounting: %{"cost" => cost}}) when is_map(cost) do
+    case cost do
+      %{"availability" => "available", "cents" => cents} when is_number(cents) ->
+        {:exact, cents}
+
+      %{"availability" => "partial", "subtotal_cents" => cents} when is_number(cents) ->
+        {:at_least, cents}
+
+      _ ->
+        :unknown
+    end
+  end
+
+  def cost_measure(_), do: :unknown
+
+  def add(:unknown, :unknown), do: :unknown
+  def add({_, a}, :unknown), do: {:at_least, a}
+  def add(:unknown, {_, b}), do: {:at_least, b}
+  def add({:exact, a}, {:exact, b}), do: {:exact, a + b}
+  def add({_, a}, {_, b}), do: {:at_least, a + b}
+
+  def measure(:unknown), do: "—"
+  def measure({:exact, n}), do: Integer.to_string(n)
+  def measure({:at_least, n}), do: "≥ #{n}"
+
+  defp cost(usage), do: cents(cost_measure(usage))
+
+  defp cents(:unknown), do: "—"
+  defp cents({:exact, cents}), do: format_cents(cents)
+  defp cents({:at_least, cents}), do: "≥ " <> format_cents(cents)
+
+  defp format_cents(cents), do: :erlang.float_to_binary(cents / 1, decimals: 4) <> "¢"
+
+  defp usage_line(usage) do
+    "#{measure(dimension(usage, :input))} in, #{measure(dimension(usage, :output))} out"
+  end
+
+  ## Formatting
+
+  def show(nil), do: "—"
+  def show(value) when is_binary(value), do: value
+  def show(value) when is_atom(value) or is_integer(value), do: to_string(value)
+  def show(value), do: short(value)
+
+  defp short(value) do
+    text = inspect(value, limit: 12, printable_limit: 120, width: :infinity)
+    if String.length(text) > 240, do: String.slice(text, 0, 239) <> "…", else: text
+  end
+
+  defp bytes(n) when is_integer(n) and n >= 1_048_576,
+    do: :erlang.float_to_binary(n / 1_048_576, decimals: 1) <> " MiB"
+
+  defp bytes(n) when is_integer(n) and n >= 1_024,
+    do: :erlang.float_to_binary(n / 1_024, decimals: 1) <> " KiB"
+
+  defp bytes(n) when is_integer(n), do: "#{n} B"
+  defp bytes(_), do: "—"
+
+  defp time(ms) when is_integer(ms) do
+    case DateTime.from_unix(ms, :millisecond) do
+      {:ok, at} -> DateTime.to_iso8601(at)
+      _ -> show(ms)
+    end
+  end
+
+  defp time(%DateTime{} = at), do: DateTime.to_iso8601(at)
+  defp time(other), do: show(other)
+end
