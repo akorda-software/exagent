@@ -61,6 +61,13 @@ workers for each subsequent checkpoint and resume.
 
 ## Handle a failed save
 
+ETS and PostgreSQL advertise `snapshot_cas: true` for agent and session
+snapshots. A save creates an absent key, advances the stored revision by one,
+or acknowledges identical bytes. A competing revision returns
+`{:error, :superseded}`. Snapshot mode detects this at save time, after any
+model or tool effects. Restore the winning state and reconcile those effects
+before deciding whether to submit new work.
+
 The operation whose save is unconfirmed returns
 `{:error, %ExAgent.CheckpointError{}}`, while the runtime keeps the new state in
 memory. Until a save is confirmed, every further mutation returns

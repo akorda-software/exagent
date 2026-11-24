@@ -104,6 +104,17 @@ defmodule ExAgent.ServerCheckpointContractTest do
     refute_receive {:exagent_event, %Event{type: :run_finished}}
   end
 
+  test "a snapshot save conflict returns the completed outcome and stops the Server" do
+    store = store({:error, :superseded})
+    server = server(store)
+    monitor = Process.monitor(server)
+
+    assert {:error, %CheckpointError{reason: :superseded, result: {:ok, %{output: "answer"}}}} =
+             Server.chat(server, "go")
+
+    assert_receive {:DOWN, ^monitor, :process, ^server, {:shutdown, :superseded}}
+  end
+
   for failure <- [{:error, :disk_full}, :raise, :exit, :invalid_return] do
     test "save #{inspect(failure)} preserves result and retries only saving" do
       store = store(unquote(Macro.escape(failure)))
@@ -142,7 +153,8 @@ defmodule ExAgent.ServerCheckpointContractTest do
       assert :ok = Server.checkpoint(server)
       assert :ok = Server.checkpoint(server)
       assert %{persistence: %{status: :confirmed, revision: 1}} = Server.health(server)
-      assert length(Agent.get(store, & &1.attempts)) == 2
+      [first, retry] = Agent.get(store, & &1.attempts)
+      assert retry == first
       refute_receive :model_called
     end
   end
@@ -289,6 +301,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
     mode(store, :ok)
     assert :ok = Session.checkpoint(session)
     assert length(Agent.get(store, & &1.attempts)) == before + 2
+    assert Agent.get(store, &List.last(&1.attempts)) == List.last(attempts)
     refute_receive :changed
   end
 

@@ -211,21 +211,29 @@ defmodule ExAgent.StoreTest do
       assert {:error, :not_found} = Store.load_agent_snapshot(@store, unique_id("missing"))
     end
 
-    test "save overwrites a previous snapshot for the same id" do
+    test "snapshot CAS accepts a successor and exact retry and rejects a stale writer" do
       id = unique_id("overwrite")
       on_exit(fn -> Store.delete_agent_snapshot(@store, id) end)
       history = history()
 
-      Store.save_agent_snapshot(@store, Snapshot.new(agent_id: id, history: [], usage: nil))
+      assert %{snapshot_cas: true} = Store.capabilities(@store)
+      first = Snapshot.new(agent_id: id)
+      assert :ok = Store.save_agent_snapshot(@store, first)
 
-      Store.save_agent_snapshot(
-        @store,
+      next =
         Snapshot.new(
           agent_id: id,
+          revision: 1,
           history: history,
           usage: %Usage{input_tokens: 9, output_tokens: 0}
         )
-      )
+
+      assert :ok = Store.save_agent_snapshot(@store, next)
+      assert :ok = Store.save_agent_snapshot(@store, next)
+
+      for stale <- [first, %{first | revision: 1}, %{next | revision: 3}] do
+        assert {:error, :superseded} = Store.save_agent_snapshot(@store, stale)
+      end
 
       assert {:ok, loaded} = Store.load_agent_snapshot(@store, id)
 

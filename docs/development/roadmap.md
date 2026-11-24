@@ -30,7 +30,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   espera a expiración en la prueba corregida. Repetir en G2 sin carga externa.
 - **Fase actual:** N1, N2, K0–K5, K7.1–K7.4, K7.6 y K9 integradas, junto con
   K8 W1/W2/W4/W5 y F4 E1–E3 y prompt del juez. K6 C1–C5 implementados;
-  la demo C6 sigue pendiente. Siguen F3.2 y K8 W3/W6. Gemini (K7.5) pasa a 3.1.
+  la demo C6 sigue pendiente. F3.2 implementado. Sigue K8 W3/W6. Gemini (K7.5) pasa a 3.1.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -60,7 +60,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1, W2, W4 y W5 implementados; W3 y W6 tras K6 |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F4 E1–E3 y prompt implementados; resto pendiente |
+| F1–F5 Funciones de adopción | F3.2 y F4 E1–E3 y prompt implementados; resto pendiente |
 | G1–G4 Puertas de publicación | pendiente |
 
 ## Orden y dependencias
@@ -706,10 +706,14 @@ que más movería la adopción, por orden (I:elixir-ecosystem §2). Propuestas c
 decisiones del coordinador: [F1](specs/F1-installer.md), [F2](specs/F2-dashboard.md),
 [F3](specs/F3-conversations.md), [F4](specs/F4-evals.md) y [F5](specs/F5-toolsets.md).
 
-**Corrección previa (F3.2):** dos Servers con el mismo ID, o un `ExAgent.resume`
-directo, pueden pisar en silencio un turno confirmado (`open` escribe `start`
-sobre la revisión actual con la historia en memoria). La valla de un solo
-escritor y el CAS de snapshot se hacen justo después de K6, antes del resto de F.
+**F3.2 hecho.** Valla al abrir/reanudar y CAS de snapshots en ETS y Postgres.
+Evidencia en `continuation_server_test.exs` (dos escritores, carrera de create,
+cancelación de cola y resume directo), `store_test.exs` y `store/postgres_test.exs`
+(revisión obsoleta e idempotencia). Quedan F3.1, F3.3 y F3.4.
+En main, `bin/check --partitions 9` pasó con 2.375 pruebas y 36 exclusiones,
+incluidos los gates de documentación y paquete
+(`.exagent-local/checks/20261124T111618Z-942430/`). Las siete pruebas del
+adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
 
 - **F1. Instalador Igniter y generador LiveView.** `mix igniter.install
   exagent` y `mix exagent.gen.live`: chat con streaming, aprobación durable,

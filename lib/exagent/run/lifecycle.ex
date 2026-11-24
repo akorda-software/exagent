@@ -67,6 +67,7 @@ defmodule ExAgent.Run.Lifecycle do
          true <- match?(%{id: _, record_id: _, revision: _}, reference),
          true <- reference.id == config.id,
          {:ok, record} <- ExAgent.Store.load_record(config.store, :agent, config.id),
+         :ok <- ExAgent.Continuation.Writer.check_fence(config, record),
          true <-
            record["record_id"] == reference.record_id and record["revision"] == reference.revision,
          true <- record["execution"]["state"] == "ready",
@@ -270,7 +271,7 @@ defmodule ExAgent.Run.Lifecycle do
                 reason -> Run.fail(state, reason)
               end
             after
-              ExAgent.Continuation.Writer.stop(state.continuation)
+              ExAgent.Continuation.Writer.close(state.continuation, opts[:continuation])
             end
           else
             {:error, reason} -> Run.fail(state, reason)

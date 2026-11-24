@@ -262,20 +262,27 @@ defmodule ExAgent.Store.PostgresTest do
         Store.delete_agent_snapshot(@store, b)
       end)
 
-      Store.save_agent_snapshot(@store, Snapshot.new(agent_id: a, history: [], usage: nil))
+      first = Snapshot.new(agent_id: a)
+      assert :ok = Store.save_agent_snapshot(@store, first)
       Store.save_agent_snapshot(@store, Snapshot.new(agent_id: b, history: [], usage: nil))
 
       ids = @store |> Store.list_agent_snapshots() |> Enum.map(& &1.agent_id)
       assert a in ids and b in ids
 
-      Store.save_agent_snapshot(
-        @store,
+      next =
         Snapshot.new(
           agent_id: a,
+          revision: 1,
           history: history(),
           usage: %Usage{input_tokens: 9, output_tokens: 0}
         )
-      )
+
+      assert :ok = Store.save_agent_snapshot(@store, next)
+      assert :ok = Store.save_agent_snapshot(@store, next)
+
+      for stale <- [first, %{first | revision: 1}, %{next | revision: 3}] do
+        assert {:error, :superseded} = Store.save_agent_snapshot(@store, stale)
+      end
 
       assert {:ok, loaded} = Store.load_agent_snapshot(@store, a)
 

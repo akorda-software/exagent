@@ -52,24 +52,24 @@ defmodule ExAgent.RuntimeCheckpoint do
         "exagent.checkpoint.retry" => state.checkpoint_error != nil
       })
 
+    # Session events can advance seq before retry, and snapshot construction
+    # stamps saved_at. Keep the original candidate until the Store confirms it.
+    candidate =
+      Store.protect(fn -> {:ok, state.checkpoint_snapshot || snapshot_fun.(state)} end, :load)
+
     outcome =
       Observability.around(config, :checkpoint, attrs, trace_opts[:trace_context], fn _span ->
-        Store.protect(
-          fn ->
-            snapshot = snapshot_fun.(state)
-
-            case operation do
-              :agent -> Store.save_agent_snapshot(state.store, snapshot)
-              :session -> Store.save_session_snapshot(state.store, snapshot)
-            end
-          end,
-          :save
-        )
+        with {:ok, snapshot} <- candidate do
+          case operation do
+            :agent -> Store.save_agent_snapshot(state.store, snapshot)
+            :session -> Store.save_session_snapshot(state.store, snapshot)
+          end
+        end
       end)
 
     case outcome do
       :ok ->
-        {result, %{state | checkpoint_error: nil}}
+        {result, %{state | checkpoint_error: nil, checkpoint_snapshot: nil}}
 
       {:error, reason} ->
         error = %CheckpointError{
@@ -85,7 +85,13 @@ defmodule ExAgent.RuntimeCheckpoint do
           reason: inspect(ExAgent.ErrorProjection.diagnostic(reason))
         )
 
-        {{:error, error}, %{state | checkpoint_error: error}}
+        snapshot =
+          case candidate do
+            {:ok, value} -> value
+            _ -> nil
+          end
+
+        {{:error, error}, %{state | checkpoint_error: error, checkpoint_snapshot: snapshot}}
     end
   end
 end

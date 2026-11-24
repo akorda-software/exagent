@@ -100,6 +100,14 @@ so submissions have no `:timeout`. Usage limits come from the agent definition.
 
 ## Server states
 
+A continuation-backed Server whose base snapshot has changed returns
+`{:error, :superseded}` before dispatch. A snapshot-only Server discovers a
+conflict at checkpoint and returns a `CheckpointError` with that reason and
+the turn outcome. The active turn emits its terminal event and each queued
+request emits `:server_request_cancelled` with its request ID and reason
+`"superseded"`. Monitor the Server for `{:shutdown, :superseded}`; a fresh
+Server restores the winner.
+
 `Server.health/1` reports one status:
 
 | Status | Meaning | Leaves it |

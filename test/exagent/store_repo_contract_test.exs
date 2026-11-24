@@ -108,10 +108,9 @@ defmodule ExAgent.StoreRepoContractTest do
     assert :ok = Store.save_agent_snapshot(@store, snapshot)
     assert_receive {:repo_query, sql, ["agent:customer-'quoted'", bytes]}
 
-    assert sql ==
-             "INSERT INTO \"synthetic_snapshots\" (key, data) VALUES ($1, $2) " <>
-               "ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = now() " <>
-               "WHERE NOT (\"synthetic_snapshots\".data::jsonb ? 'record_version') RETURNING key"
+    assert sql =~ "WHERE NOT (\"synthetic_snapshots\".data::jsonb ? 'record_version')"
+    assert sql =~ "\"synthetic_snapshots\".data = EXCLUDED.data OR"
+    assert sql =~ "COALESCE((\"synthetic_snapshots\".data::jsonb ->> 'revision')::numeric, 0) + 1"
 
     refute sql =~ "customer"
     raw = Jason.decode!(bytes)

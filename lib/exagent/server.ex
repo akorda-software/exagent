@@ -127,6 +127,8 @@ defmodule ExAgent.Server do
               snapshot_metadata: nil,
               emitter_id: nil,
               revision: 0,
+              snapshot_fence: :absent,
+              checkpoint_snapshot: nil,
               checkpoint_error: nil,
               continuation_config: nil,
               continuation_reference: nil,
@@ -597,6 +599,7 @@ defmodule ExAgent.Server do
          history: restored.history,
          usage: restored.usage,
          revision: restored.revision,
+         snapshot_fence: Map.get(restored, :snapshot_fence, :absent),
          status: Map.get(restored, :status, :idle),
          continuation_config: prepared.continuation,
          continuation_reference: Map.get(restored, :continuation),
@@ -725,8 +728,7 @@ defmodule ExAgent.Server do
 
   def handle_call({:resume, opts}, from, state) do
     with :ok <- approve_admission(state, opts),
-         {:ok, %{"execution" => %{"state" => "ready"}} = record} <-
-           Store.load_record(state.store, :agent, state.agent_id) do
+         {:ok, %{"execution" => %{"state" => "ready"}} = record} <- fenced_record(state) do
       ref = record_reference(record, state.agent_id)
 
       base =
@@ -741,6 +743,9 @@ defmodule ExAgent.Server do
     else
       {:ok, record} ->
         {:reply, {:error, {:continuation_not_ready, record["execution"]["state"]}}, state}
+
+      {:error, :superseded} ->
+        stop_superseded(state)
 
       {:error, _} = error ->
         {:reply, error, state}
@@ -779,7 +784,7 @@ defmodule ExAgent.Server do
 
   def handle_call(:checkpoint, _from, state) do
     {result, state} = RuntimeCheckpoint.retry(state, &snapshot/1)
-    {:reply, result, drain(state)}
+    snapshot_reply(result, drain(state))
   end
 
   def handle_call({:abort_run, id}, from, %{current: %{run_id: id}} = state) when is_binary(id),
@@ -836,7 +841,11 @@ defmodule ExAgent.Server do
     cur = state.current
     _ = Task.Supervisor.terminate_child(ExAgent.TaskSupervisor, cur.pid)
     result = failure(cur, :cancelled, :cancelled)
-    {:reply, :ok, finish(state, result, :server_request_cancelled, :last_progress)}
+    state = finish(state, result, :server_request_cancelled, :last_progress)
+
+    if state.status == :superseded,
+      do: {:stop, {:shutdown, :superseded}, {:error, :superseded}, state},
+      else: {:reply, :ok, state}
   end
 
   # Read/control remain available while the last complete revision is unconfirmed.
@@ -850,9 +859,13 @@ defmodule ExAgent.Server do
   def handle_call({:chat, _, _}, _from, %{status: :running} = state),
     do: {:reply, {:error, :busy}, state}
 
-  def handle_call({kind, _, _}, _from, %{status: status} = state)
-      when kind == :chat and status in [:paused, :blocked, :reset_required],
-      do: {:reply, {:error, :continuation_pending}, state}
+  def handle_call({:chat, _, _}, _from, %{status: status} = state)
+      when status in [:paused, :blocked, :reset_required] do
+    case fenced_record(state) do
+      {:error, :superseded} -> stop_superseded(state)
+      _ -> {:reply, {:error, :continuation_pending}, state}
+    end
+  end
 
   def handle_call({:set_model, _}, _from, %{status: status} = state)
       when status in [:paused, :blocked, :reset_required],
@@ -923,7 +936,10 @@ defmodule ExAgent.Server do
 
   def handle_call(:reset, _from, %{continuation_config: config} = state)
       when not is_nil(config) do
-    case Store.load_record(state.store, :agent, state.agent_id) do
+    case fenced_record(state) do
+      {:error, :superseded} ->
+        stop_superseded(state)
+
       {:error, :not_found} ->
         {:reply, :ok, %{state | history: [], usage: Usage.sum([])}}
 
@@ -989,7 +1005,7 @@ defmodule ExAgent.Server do
   def handle_call(:reset, _from, state) do
     state = %{state | history: [], usage: Usage.sum([])}
     {result, state} = RuntimeCheckpoint.commit(state, :agent, :ok, &snapshot/1)
-    {:reply, result, state}
+    snapshot_reply(result, state)
   end
 
   def handle_call(
@@ -1007,11 +1023,14 @@ defmodule ExAgent.Server do
   def handle_call({:run_progress_ack, _, _}, _from, state), do: {:reply, :stale, state}
 
   @impl true
+  def handle_info({:snapshot_fence, token, fence}, %{current: %{owner_token: token}} = state),
+    do: {:noreply, %{state | snapshot_fence: fence}}
+
   def handle_info({ref, result}, %{current: %{ref: ref}} = state),
-    do: {:noreply, finish(state, result)}
+    do: finish_info(finish(state, result))
 
   def handle_info({:DOWN, ref, :process, _, reason}, %{current: %{ref: ref} = cur} = state),
-    do: {:noreply, finish(state, failure(cur, {:crashed, reason}, :failed), nil, :last_progress)}
+    do: finish_info(finish(state, failure(cur, {:crashed, reason}, :failed), nil, :last_progress))
 
   def handle_info({:run_progress, run_id, progress}, %{current: %{run_id: run_id} = cur} = state)
       when is_map(progress) do
@@ -1039,6 +1058,9 @@ defmodule ExAgent.Server do
   end
 
   def handle_info(_, state), do: {:noreply, state}
+
+  defp finish_info(%{status: :superseded} = state), do: {:stop, {:shutdown, :superseded}, state}
+  defp finish_info(state), do: {:noreply, state}
 
   defp start_run(state, prompt, opts, reply_to, resume \\ nil) do
     prompt = detach_prompt(prompt)
@@ -1078,6 +1100,10 @@ defmodule ExAgent.Server do
       if state.continuation_config do
         config =
           state.continuation_config
+          |> Map.put(:snapshot_fence, state.snapshot_fence)
+          |> Map.put(:on_snapshot_fence, fn fence ->
+            send(parent, {:snapshot_fence, owner_token, fence})
+          end)
           |> Map.put(:snapshot_base_usage, base_usage)
           |> Map.put(:snapshot_metadata, ExAgent.SnapshotData.snapshot_metadata(state))
           |> Map.put(:request_id, id)
@@ -1220,15 +1246,65 @@ defmodule ExAgent.Server do
 
     if match?({:call, _}, cur.reply_to) do
       {:call, from} = cur.reply_to
-      GenServer.reply(from, outcome)
+
+      reply =
+        if status == :superseded and match?({:error, %RunError{}}, outcome),
+          do: {:error, :superseded},
+          else: outcome
+
+      GenServer.reply(from, reply)
     end
 
-    drain(state)
+    if status == :superseded, do: cancel_superseded(state), else: drain(state)
+  end
+
+  defp snapshot_reply({:error, %CheckpointError{reason: :superseded}} = error, state),
+    do: {:stop, {:shutdown, :superseded}, error, cancel_superseded(state)}
+
+  defp snapshot_reply(result, state), do: {:reply, result, state}
+
+  defp stop_superseded(state),
+    do: {:stop, {:shutdown, :superseded}, {:error, :superseded}, cancel_superseded(state)}
+
+  defp cancel_superseded(state) do
+    payload = Map.put(Event.error_payload(:superseded), :persistence, persistence(state))
+
+    Enum.reduce(
+      :queue.to_list(state.pending),
+      %{state | pending: :queue.new(), pending_bytes: 0},
+      fn
+        {{_, opts}, _}, acc ->
+          broadcast(acc, :server_request_cancelled, %{request_id: opts[:request_id]}, payload)
+      end
+    )
+  end
+
+  defp fenced_record(state) do
+    case Store.load_record(state.store, :agent, state.agent_id) do
+      {:ok, record} = ok ->
+        if ExAgent.Continuation.Writer.snapshot_fence(record) == state.snapshot_fence,
+          do: ok,
+          else: {:error, :superseded}
+
+      {:error, :not_found} when state.snapshot_fence != :absent ->
+        {:error, :superseded}
+
+      error ->
+        error
+    end
   end
 
   # Writer.open registers synchronously before its first Store transition.
   # Until then the attempt's partial result is provisional. A failed resume
   # still requires recovery before queued turns can start.
+  defp apply_run_outcome(
+         %{continuation_config: config} = state,
+         {:error, %RunError{reason: :superseded}} = outcome,
+         _
+       )
+       when not is_nil(config),
+       do: {outcome, state, :superseded}
+
   defp apply_run_outcome(
          %{
            continuation_config: config,
@@ -1282,6 +1358,7 @@ defmodule ExAgent.Server do
 
     status =
       cond do
+        match?({:error, %CheckpointError{reason: :superseded}}, outcome) -> :superseded
         state.continuation_checkpoint -> :blocked
         progress[:status] == :paused -> :paused
         state.continuation_config && match?({:error, _}, outcome) -> :blocked
@@ -1432,6 +1509,7 @@ defmodule ExAgent.Server do
          usage: Snapshot.usage_struct(snapshot),
          model: model,
          revision: snapshot.revision,
+         snapshot_fence: ExAgent.Continuation.Writer.snapshot_fence(record),
          status: status,
          continuation: record_reference(record, config.id)
        }}
@@ -1447,6 +1525,7 @@ defmodule ExAgent.Server do
             usage: restored.usage,
             model: restored.model,
             revision: restored.revision,
+            snapshot_fence: restored.snapshot_fence,
             continuation_reference: restored.continuation,
             status: if(state.current, do: :running, else: restored.status)
         }
@@ -1484,6 +1563,7 @@ defmodule ExAgent.Server do
       | status: :idle,
         continuation_reference: nil,
         continuation_abort_run_id: nil,
+        snapshot_fence: :absent,
         continuation_abort_request_id: nil
     }
   end

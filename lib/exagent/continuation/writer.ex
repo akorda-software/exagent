@@ -26,7 +26,7 @@ defmodule ExAgent.Continuation.Writer do
                  lease_ms deadline_at active_time_limit_ms max_checkpoint_bytes
                  rehydrate_tools)a
   # Set by ExAgent.Server for the runs it owns; its `:continuation` option rejects them.
-  @runtime_keys ~w(on_writer request_id snapshot_base_usage snapshot_metadata)a
+  @runtime_keys ~w(on_writer on_snapshot_fence snapshot_fence request_id snapshot_base_usage snapshot_metadata)a
 
   def config(nil), do: {:ok, nil}
 
@@ -89,10 +89,45 @@ defmodule ExAgent.Continuation.Writer do
 
   defp runtime_values?(config) do
     (is_nil(config[:on_writer]) or is_function(config[:on_writer], 1)) and
+      (is_nil(config[:on_snapshot_fence]) or is_function(config[:on_snapshot_fence], 1)) and
+      valid_fence?(config[:snapshot_fence]) and
       (is_nil(config[:request_id]) or Record.text?(config[:request_id])) and
       (is_nil(config[:snapshot_base_usage]) or match?(%Usage{}, config[:snapshot_base_usage])) and
       (is_nil(config[:snapshot_metadata]) or is_map(config[:snapshot_metadata]))
   end
+
+  defp valid_fence?(nil), do: true
+  defp valid_fence?(:absent), do: true
+
+  defp valid_fence?(%{record_id: id, revision: rev}),
+    do: is_binary(id) and is_integer(rev) and rev >= 0
+
+  defp valid_fence?(_), do: false
+
+  def snapshot_fence(nil), do: :absent
+
+  def snapshot_fence(record) do
+    # A pause and final output can share a model step (and snapshot revision).
+    {:ok, digest} = Record.digest(record["snapshot"])
+    %{record_id: record["record_id"], revision: record["snapshot"]["revision"], digest: digest}
+  end
+
+  def check_fence(%{snapshot_fence: expected}, record) do
+    if expected == snapshot_fence(record), do: :ok, else: {:error, :superseded}
+  end
+
+  def check_fence(_, _), do: :ok
+
+  def close(pid, %{on_snapshot_fence: notify}) when is_pid(pid) and is_function(notify, 1) do
+    case call(pid, :snapshot_fence) do
+      %{record_id: _} = fence -> notify.(fence)
+      _ -> :ok
+    end
+
+    stop(pid)
+  end
+
+  def close(pid, _), do: stop(pid)
 
   def bind_deadline(opts) do
     config = opts[:continuation]
@@ -671,7 +706,7 @@ defmodule ExAgent.Continuation.Writer do
     s = %{s | scope: run.execution_scope, nodes: run.continuation_nodes}
 
     {reply, s} =
-      case Store.load_record(s.config.store, :agent, s.config.id) do
+      case fenced_record(s.config) do
         {:error, :not_found} ->
           execution = execution_progress(execution, s.config, 0)
 
@@ -696,17 +731,27 @@ defmodule ExAgent.Continuation.Writer do
       end
 
     {reply, s} = if match?({:ok, _}, reply), do: claim(s), else: {reply, s}
+    {reply, s} = admission_conflict(reply, s)
     {:reply, reply, s}
   end
 
   def handle_call({:open, run, _frame, record}, _, s) do
     {reply, s} =
-      claim(%{s | record: record, scope: run.execution_scope, nodes: run.continuation_nodes})
+      case check_fence(s.config, record) do
+        :ok ->
+          claim(%{s | record: record, scope: run.execution_scope, nodes: run.continuation_nodes})
+
+        error ->
+          {error, s}
+      end
+
+    {reply, s} = admission_conflict(reply, s)
 
     {:reply, reply, s}
   end
 
   def handle_call(:reference, _, s), do: {:reply, ref(s.record, s.config), s}
+  def handle_call(:snapshot_fence, _, s), do: {:reply, snapshot_fence(s.record), s}
   def handle_call(:confirmed_record, _, s), do: {:reply, s.record, s}
 
   def handle_call(:pending, _, s) do
@@ -3067,5 +3112,24 @@ defmodule ExAgent.Continuation.Writer do
   defp id(prefix),
     do: prefix <> "-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
 
+  defp fenced_record(config) do
+    result = Store.load_record(config.store, :agent, config.id)
+
+    case result do
+      {:ok, record} -> with :ok <- check_fence(config, record), do: result
+      {:error, :not_found} -> with :ok <- check_fence(config, nil), do: result
+      error -> error
+    end
+  end
+
+  defp admission_conflict(
+         {:error, {:continuation_checkpoint_failed, reason}},
+         %{config: %{snapshot_fence: _}} = s
+       )
+       when reason in [:conflict, :record_mismatch, :not_found], do: {{:error, :superseded}, s}
+
+  defp admission_conflict(reply, s), do: {reply, s}
+
+  defp ref(nil, _), do: nil
   defp ref(record, config), do: Record.runtime_reference(record, config.id)
 end

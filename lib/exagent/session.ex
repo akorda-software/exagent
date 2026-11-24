@@ -57,6 +57,7 @@ defmodule ExAgent.Session do
               snapshot_metadata: nil,
               emitter_id: nil,
               revision: 0,
+              checkpoint_snapshot: nil,
               checkpoint_error: nil,
               continuation_bindings: %{},
               continuation_state: %{},

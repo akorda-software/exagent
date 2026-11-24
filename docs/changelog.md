@@ -11,6 +11,14 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Security** — A continuation-backed Server checks the record identity and
+  its confirmed conversation snapshot before starting or resuming a turn. A
+  superseded Server cancels queued requests and exits. ETS and PostgreSQL
+  now reject competing snapshot saves with `{:error, :superseded}`. Direct
+  snapshot writers must advance the revision by one or retry the identical
+  snapshot. Custom Stores can implement the same atomic check and advertise
+  `snapshot_cas: true`. Existing stored versions remain readable.
+
 - **Changed** — Approvals and continuation administration (K6). Seven
   changes for a 2.x consumer:
   1. `decide(store, id, :approve | :deny, opts)` is gone: read the run's

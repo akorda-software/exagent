@@ -163,7 +163,11 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def capabilities(table),
-    do: %{continuation: if(record_owner(table), do: :atomic, else: :none), durability: :ephemeral}
+    do: %{
+      snapshot_cas: true,
+      continuation: if(record_owner(table), do: :atomic, else: :none),
+      durability: :ephemeral
+    }
 
   @impl true
   def load_record(table, key) do
@@ -197,7 +201,7 @@ defmodule ExAgent.Store.ETS do
   defp legacy_cas(table, key, bytes, attempts) do
     current = lookup(table, key)
 
-    with :ok <- Storage.legacy_writable(current) do
+    with :ok <- snapshot_writable(current, bytes) do
       changed =
         case {current, bytes} do
           {nil, nil} ->
@@ -225,6 +229,27 @@ defmodule ExAgent.Store.ETS do
          :ets.info(table, :type) == :ordered_set, do: owner, else: nil
   end
 
+  defp snapshot_writable(nil, _), do: :ok
+  defp snapshot_writable(current, nil), do: Storage.legacy_writable(current)
+
+  defp snapshot_writable(current, candidate) do
+    case Jason.decode(current) do
+      {:ok, %{"record_version" => _}} ->
+        {:error, :atomic_record_required}
+
+      {:ok, stored} when is_map(stored) ->
+        previous = Map.get(stored, "revision", 0)
+
+        if current == candidate or
+             (is_integer(previous) and Jason.decode!(candidate)["revision"] == previous + 1),
+           do: :ok,
+           else: {:error, :superseded}
+
+      _ ->
+        {:error, :invalid_snapshot}
+    end
+  end
+
   @impl true
   def scan_records(table, namespace, query) do
     with {:ok, {limit, cursor}} <- Storage.scan_query(query),
@@ -247,7 +272,7 @@ defmodule ExAgent.Store.ETS do
     reply =
       ExAgent.Store.protect(
         fn ->
-          with :ok <- Storage.legacy_writable(lookup(table, key)) do
+          with :ok <- snapshot_writable(lookup(table, key), binary) do
             write(table, key, binary)
             :ok
           end

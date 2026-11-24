@@ -206,12 +206,26 @@ defmodule ExAgent.Store.Postgres do
     sql =
       "INSERT INTO #{table} (key, data) VALUES ($1, $2) " <>
         "ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = now() " <>
-        "WHERE NOT (#{table}.data::jsonb ? 'record_version') RETURNING key"
+        "WHERE NOT (#{table}.data::jsonb ? 'record_version') AND " <>
+        "(#{table}.data = EXCLUDED.data OR " <>
+        "COALESCE((#{table}.data::jsonb ->> 'revision')::numeric, 0) + 1 = " <>
+        "(EXCLUDED.data::jsonb ->> 'revision')::numeric) RETURNING key"
 
     case repo.query(sql, [key, binary]) do
-      {:ok, %{rows: [[^key]]}} -> :ok
-      {:ok, %{rows: []}} -> {:error, :atomic_record_required}
-      {:error, _} = error -> error
+      {:ok, %{rows: [[^key]]}} ->
+        :ok
+
+      {:ok, %{rows: []}} ->
+        case repo.query("SELECT data::jsonb ? 'record_version' FROM #{table} WHERE key = $1", [
+               key
+             ]) do
+          {:ok, %{rows: [[true]]}} -> {:error, :atomic_record_required}
+          {:ok, _} -> {:error, :superseded}
+          error -> error
+        end
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -245,7 +259,8 @@ defmodule ExAgent.Store.Postgres do
   end
 
   @impl true
-  def capabilities(_config), do: %{continuation: :atomic, durability: :durable}
+  def capabilities(_config),
+    do: %{continuation: :atomic, durability: :durable, snapshot_cas: true}
 
   @impl true
   def load_record(config, key) do

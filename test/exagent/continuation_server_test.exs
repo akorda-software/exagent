@@ -180,6 +180,107 @@ defmodule ExAgent.ContinuationServerTest do
     %{store: {Store.ETS, __MODULE__}}
   end
 
+  for admission <- [:after_commit, :racing_create] do
+    @admission admission
+    test "a superseded Server stops before dispatch (#{admission})", %{store: store} do
+      id = "fenced"
+
+      opts = [
+        agent: agent(self()),
+        agent_id: id,
+        namespace: "server-c7",
+        continuation: config(),
+        pubsub: :local
+      ]
+
+      winner = start_supervised!({Server, opts ++ [store: store]})
+
+      other_store =
+        if @admission == :racing_create,
+          do: {BlockingCreateStore, {__MODULE__, self()}},
+          else: store
+
+      other =
+        start_supervised!(
+          Supervisor.child_spec({Server, opts ++ [store: other_store]}, id: :other)
+        )
+
+      mon = Process.monitor(other)
+
+      :ok =
+        ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic(id, "server-c7"))
+
+      waiter =
+        if @admission == :racing_create do
+          task = Task.async(fn -> Server.chat(other, "loser") end)
+          assert_receive {:creating_record, writer}, 2000
+
+          for request <- ["one", "two"],
+              do:
+                assert(
+                  {:ok, ^request} = Server.send_message(other, "queued", request_id: request)
+                )
+
+          {task, writer}
+        end
+
+      assert {:ok, _} = Server.chat(winner, "winner")
+      assert_received {:model, 0}
+      assert_received :effect
+      assert_received {:model, 1}
+      assert {:ok, record} = Server.continuation(winner)
+
+      if waiter do
+        {task, writer} = waiter
+        send(writer, :release_create)
+        assert {:error, :superseded} = Task.await(task)
+
+        for request <- ["one", "two"] do
+          assert_receive {:exagent_event,
+                          %Event{
+                            type: :server_request_cancelled,
+                            request_id: ^request,
+                            payload: %{reason: "superseded"}
+                          }}
+        end
+      else
+        assert {:error, :superseded} = Server.chat(other, "loser")
+      end
+
+      assert_receive {:DOWN, ^mon, :process, ^other, {:shutdown, :superseded}}
+      assert {:ok, ^record} = Server.continuation(winner)
+      refute_received {:model, _}
+      refute_received :effect
+    end
+  end
+
+  test "direct resume supersedes the paused Server", %{store: store} do
+    id = "direct"
+    agent = agent(self())
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: agent, agent_id: id, namespace: "server-c7", store: store, continuation: config()}
+      )
+
+    mon = Process.monitor(server)
+    opts = [permissions: Permissions.new!(default: :ask)]
+    assert {:ok, %{status: :paused}} = Server.chat(server, "first", opts)
+    {:ok, %{record: record}} = Server.continuation(server)
+
+    {:ok, %{continuation: reference}} =
+      ExAgent.Test.Review.server_decide(server, :approve, decision(record))
+
+    config = Map.merge(config(), %{store: Store.scoped(store, "server-c7"), id: id})
+
+    assert {:ok, %{output: "done"}} =
+             ExAgent.resume(agent, reference, [continuation: config] ++ opts)
+
+    assert {:error, :superseded} = Server.chat(server, "stale")
+    assert_receive {:DOWN, ^mon, :process, ^server, {:shutdown, :superseded}}
+  end
+
   test "an invalid prompt or request ID leaves a durable conversation ready for its first turn",
        %{store: store} do
     id = "prompt-admission"

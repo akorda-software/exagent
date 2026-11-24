@@ -855,6 +855,12 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 
 ## 8. Persistencia y continuaciones (C7: aprobación y continuación persistidas)
 
+El Server conserva la identidad del registro, la revisión y el digest del
+snapshot confirmado. El Writer los comprueba antes de abrir o reanudar y el
+CAS protege la ventana hasta la escritura. La administración que solo cambia
+la revisión del registro conserva la valla. En modo snapshot, ETS y Postgres
+comprueban la revisión al guardar tanto Server como Session.
+
 **Responsabilidad.** Persistir snapshots de conversación (Server/Session) y, de forma
 opcional, un registro atómico por ejecución que permite pausar ante una aprobación humana,
 sobrevivir a la muerte del proceso o de la VM y reanudar el cursor confirmado sin repetir
@@ -1414,6 +1420,16 @@ Una entrada por decisión de contrato tomada desde la 3.0, la más reciente
 arriba. Formato: título con fecha, y luego problema, decisión, alternativas
 descartadas, impacto y migración, y evidencia (§2.2), en 5–15 líneas. Las
 decisiones anteriores están en [el archivo v2](../archive/2026-v2-development/design-history.md).
+
+### 2026-11-24 — Valla de escritor por snapshot (F3.2)
+
+Dos Servers podían sustituir una conversación confirmada con historia obsoleta.
+Comparar solo la revisión del registro durante la escritura dejaba el hueco
+anterior a esa lectura. Se comprueba el snapshot de origen y el Server superado
+para, con cancelación individual de su cola. El digest distingue snapshots del
+mismo paso. Los Stores propios pueden declarar CAS de snapshot y los clientes
+deben conservar el candidato exacto para reintentos. Sin migración de datos.
+Evidencia en `continuation_server_test`, `store_test` y `store/postgres_test`.
 
 ### 2026-11-24 — Aprobaciones y administración de continuaciones (K6)
 

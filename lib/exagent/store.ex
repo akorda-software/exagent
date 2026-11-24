@@ -37,6 +37,9 @@ defmodule ExAgent.Store do
 
    The bundled ETS and Postgres adapters validate the serialized candidate
    with their snapshot reader before replacing the stored revision.
+   Stores advertising `snapshot_cas: true` accept an absent key, the immediate
+   successor revision or an exact byte-for-byte retry. A stale or divergent
+   candidate returns `{:error, :superseded}`.
    Save replaces one complete snapshot atomically. Save and delete return
    `:ok` only after backend confirmation. After an error or timeout the change
    may still take effect. Reconcile the stored state before repeating it and
@@ -99,6 +102,7 @@ defmodule ExAgent.Store do
 
   @type record_key :: {String.t(), :agent, String.t()}
   @callback capabilities(term()) :: %{
+              optional(:snapshot_cas) => boolean(),
               continuation: :atomic | :none,
               durability: :ephemeral | :durable
             }
@@ -131,6 +135,9 @@ defmodule ExAgent.Store do
           if Enum.all?([load_record: 2, transition: 4, scan_records: 3], fn {f, a} ->
                function_exported?(mod, f, a)
              end), do: caps, else: %{continuation: :none, durability: :unknown}
+
+        {:ok, %{snapshot_cas: true}} ->
+          %{snapshot_cas: true, continuation: :none, durability: :unknown}
 
         _ ->
           %{continuation: :none, durability: :unknown}

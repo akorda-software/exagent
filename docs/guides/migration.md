@@ -238,6 +238,14 @@ counters, follow [Observability](observability.md). Traces are not a billing led
 
 ## Upgrade from 2.x to 3.0
 
+### Snapshot writers
+
+When replacing a snapshot in ETS or PostgreSQL, increment its stored revision
+by one. Retry an unconfirmed save with the original snapshot, including its
+timestamp. Custom adapters can advertise `snapshot_cas: true` in
+`capabilities/1` once they atomically accept creation, the immediate
+successor, and identical bytes, rejecting other writes with `:superseded`.
+
 Agent run terminals and agent error partials are `%ExAgent.Result{}`. Field patterns
 and bracket reads still work. For map enumeration use `Map.from_struct/1`.
 Export history with `ExAgent.Message.to_json/1` because the live model can hold credentials.

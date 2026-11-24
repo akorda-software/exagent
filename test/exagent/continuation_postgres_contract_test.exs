@@ -223,8 +223,10 @@ defmodule ExAgent.ContinuationPostgresContractTest do
 
     Repo.script([
       {fn sql, _ ->
-         sql =~ "WHERE NOT (\"r4_fixture\".data::jsonb ? 'record_version') RETURNING key"
-       end, {:ok, %{rows: []}}}
+         sql =~ "WHERE NOT (\"r4_fixture\".data::jsonb ? 'record_version') AND" and
+           sql =~ "EXCLUDED.data" and sql =~ "RETURNING key"
+       end, {:ok, %{rows: []}}},
+      step("SELECT data::jsonb ? 'record_version'", [[true]])
     ])
 
     assert {:error, :atomic_record_required} =

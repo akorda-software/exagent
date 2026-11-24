@@ -16,6 +16,7 @@ configuration, results and failure handling.
 | Cancellation | Framework-owned tasks can close; arbitrary callbacks and external effects cannot be rolled back. |
 | Checkpoints | Confirmed data is durable only according to the Store. ETS is ephemeral, and failed saves block mutations until storage retry succeeds. |
 | External effects | Timeouts, owner loss or lost acknowledgement can leave outcomes uncertain. Recovery requires host reconciliation; approval is not universal exactly-once execution. A cancelled external deferral stays uncertain until its result is supplied. |
+| Concurrent snapshot writers | ETS and PostgreSQL detect stale saves after execution. A custom Store without snapshot CAS can overwrite a newer conversation. Keep a single owner for those Stores. |
 | Receipts | A record keeps 1024 receipts per run and, across runs, only the last receipt of the 64 most recent earlier runs: a lost reply from an earlier run returns `:conflict`, and IDs older than that window are not checked for reuse. |
 | Coordination | Trusted definitions and versioned bindings constrain branches. Flow has bounded flat branch/concurrency and journal/result limits. Fail-fast cannot undo sibling effects. A durable step cannot use a capability that rewrites its requests (instructions, compaction, tool search). |
 | MCP | Streamable HTTP requires an application-owned HTTP1-only Finch pool. A local timeout or reconnect cannot establish remote rollback or peer identity. |
