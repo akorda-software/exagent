@@ -46,7 +46,7 @@ For your own Ecto schema and tools, build the agent with
 Use `ExAgent.run_stream/3` for progress and read the typed output from the
 terminal result. When changing the model, gateway or backend version, open a
 fresh run and verify a tool call, a streamed completion and an extraction
-against that combination. The dated [consumer scenarios](https://github.com/akorda-software/exagent/blob/main/docs/development/real-consumer-e2e.md)
+against that combination. The [consumer scenarios](https://github.com/akorda-software/exagent/blob/main/docs/development/real-consumer-e2e.md)
 describe the live observations for their stated versions. ExAgent 3.0 uses ReqLLM 1.31.
 
 ## Resolve a text model
@@ -267,9 +267,9 @@ and the JSON Schema supplied in native output mode. The schema stays in
 the request even after older messages have been summarized. If you set
 `:token_counter`, your function supplies the entire estimate.
 
-`ExAgent.Compaction.Capability` with `ExAgent.Compaction.Summary` replaces older
-messages in the request with a summary once the estimated size exceeds a
-threshold; the canonical history is unchanged. Each request is compacted again
+`ExAgent.Compaction.Summary.capability/1` builds a validated
+`ExAgent.Compaction.Capability` that replaces older messages in the request
+with a summary once the estimated size exceeds a threshold; the canonical history is unchanged. Each request is compacted again
 from that history, so by default every step past the threshold calls your
 summarizer and sends a different prefix. Add an `ExAgent.Compaction.Memo` to
 reuse the previous summary instead:
@@ -281,16 +281,17 @@ children =
     Supervisor.child_spec({ExAgent.Compaction.Memo, name: name, max_entries: 1024}, id: name)
   end
 
-compaction = %ExAgent.Compaction.Capability{
-  compactor: ExAgent.Compaction.Summary,
-  opts: [
+compaction =
+  ExAgent.Compaction.Summary.capability(
     threshold_tokens: 60_000,
     keep_recent: 8,
     summarize: &MyApp.Summaries.spanish/1,
     memo: MyApp.SpanishSummaryV1
-  ]
-}
+  )
 ```
+
+An unknown option, a missing `:summarize` or an invalid value raises
+`ArgumentError` when the capability is built.
 
 An agent with `:instructions` keeps those instructions and the first user
 prompt in one message. On later turns, a summary of subsequent updates
@@ -535,10 +536,11 @@ result.request_count
 # => 1
 ```
 
-Set `:usage_limits` on the agent supplied to `run/3` or `resume/3`.
-A non-nil `:usage_limits` in the call options returns a `RunError` before
-the first model request. For a budget specific to one invocation, pass an
-agent configured with that budget and any limits the host still requires.
+Set `:usage_limits` on the agent supplied to `run/3` or `resume/3`; an invalid
+limit raises `ArgumentError` in `ExAgent.new/1`. `:usage_limits` is not a run
+option, so passing it to `run/3` raises like any unknown key. For a budget
+specific to one invocation, pass an agent configured with that budget and any
+limits the host still requires.
 
 Request and tool counters are host observations. ExAgent checks the whole
 tool-call batch before execution. If the model requests two tools and only
@@ -659,6 +661,52 @@ limits its own loop. The root [`request_limit`](#bound-requests-and-tool-calls)
 caps admitted model requests across the parent and its scoped children, and
 each admission can include several provider attempts with
 [fallback and retries](#retry-and-fall-back-to-another-model).
+
+## Configuration errors and run failures
+
+Configuration that can be checked without running fails early with
+`ArgumentError`. Constructors (`ExAgent.new/1`, `Models.ReqLLM.new/1`,
+`Tool.new/1`, `Compaction.Summary.capability/1`, `MCP.Client.start_link/1` and
+the others) and the call boundary (`run/3`, `run_stream/3`, `resume/3`,
+`resume_stream/3`) accept options only as a keyword list. They reject unknown,
+duplicate and missing required keys and values of the wrong type or range.
+This happens before any model, tool, store or process IO. Messages name the
+keys, never their values:
+
+```text
+run options must be a keyword list
+unknown or duplicate ExAgent.new options: [:output_type]
+missing required Tool.Search options: [:deferred]
+invalid run option :deadline: expected absolute monotonic milliseconds
+```
+
+The run boundary checks the definition again. An agent changed with a map
+update (`%{agent | max_steps: 0}`) raises there too. Fix these errors in code;
+they are never transient.
+
+A `RunError` reports something only known while running, together with the
+progress made so far. Its reasons, grouped by cause:
+
+| Cause | Reasons |
+|---|---|
+| Prompt data | `:invalid_prompt`, `{:invalid_prompt_part, index}` |
+| Limits and budgets | `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, value}`, `:cost_unknown`, `{:accounting_unavailable, dimension, why}`, `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` |
+| Retention | `{:retention_limit_exceeded, %{boundary, bytes, limit}}`, `:omitted_payload_history` |
+| Model and profile | `{:model_request_failed, error}`, `{:unsupported, :tools}`, `{:unsupported, :native_output}`, `:invalid_model_profile`, `{:max_tokens_exceeded, m}`, `{:content_filter, m}`, `{:incomplete_model_response, finish}` |
+| Tools offered in a request | `{:invalid_tool_schema, errors}`, `{:duplicate_tool_name, name}`, `{:invalid_tool_callable, name}`, `{:invalid_tool_control, name, field}`, `:invalid_tool_definition` |
+| Output | `{:invalid_output_schema, errors}`, `:invalid_output_configuration`, `{:output_validation_failed, reason}`, `{:unexpected_model_behavior, detail}` |
+| Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_approval_failed, name, cause}`, `{:tool_hook_failed, name, reason}`, `{:invalid_tool_result, name, reason}` |
+| Persisted continuation | `:invalid_continuation_configuration`, `:continuation_conflict` and store errors |
+| Composition and Flow | `:invalid_execution_scope_options`, `{:invalid_usage_limit, field}`, `:invalid_retention_limits` |
+| Anything else | `{:execution_failed, exception}` |
+
+Tool and output reasons describe the set offered in each request, after
+capability hooks, so they stay runtime errors. Model adapters keep their own
+checks before IO, which report through `:model_request_failed` (for example
+`{:invalid_option, field}` for a struct changed after `new/1`).
+`Composition` and `Flow` do not go through `run/3`; they still report invalid
+scope options, usage limits and retention limits as `RunError`. Reasons are
+bounded to 4 KiB.
 
 ## Separate the timeout boundaries
 

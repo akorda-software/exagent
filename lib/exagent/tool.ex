@@ -80,6 +80,8 @@ defmodule ExAgent.Tool do
   @doc false
   def unconfirmed_error?(%ExAgent.CheckpointError{}), do: true
   def unconfirmed_error?({:delivery_unconfirmed, id}) when is_binary(id), do: true
+  # A bare :delivery_unconfirmed from an application's tool or job is still
+  # an uncertain effect, even though ExAgent's own calls attach the request id.
   def unconfirmed_error?(reason), do: reason in [:result_unconfirmed, :delivery_unconfirmed]
 
   @doc """
@@ -157,10 +159,18 @@ defmodule ExAgent.Tool do
     }
   end
 
-  @doc "Build a tool by hand. Raises `ArgumentError` for invalid execution controls."
+  @doc """
+  Build a tool by hand from a keyword list of its fields. Unknown or duplicate
+  options, a name that is neither nil nor a non-empty string and invalid
+  execution controls raise `ArgumentError`. A tool given to an agent needs a
+  name and a valid parameter schema; those are checked when a request offers it.
+  """
   @spec new(keyword()) :: t()
-  def new(opts) when is_list(opts) do
-    __MODULE__ |> struct!(opts) |> validate_execution!()
+  def new(opts) do
+    tool = ExAgent.Options.struct!(__MODULE__, opts, "Tool")
+    name? = is_nil(tool.name) or (is_binary(tool.name) and tool.name != "")
+    ExAgent.Options.check!(name?, "Tool", :name, "a non-empty string")
+    validate_execution!(tool)
   end
 
   @doc false
@@ -204,17 +214,13 @@ defmodule ExAgent.Tool do
         tool
 
       {:error, :timeout} ->
-        raise ArgumentError,
-              "tool timeout must be a positive integer, got: #{inspect(tool.timeout)}"
+        ExAgent.Options.invalid!("Tool", :timeout, "nil or a positive integer")
 
       {:error, :concurrency} ->
-        raise(
-          ArgumentError,
-          "tool concurrency must be :parallel or :exclusive, got: #{inspect(tool.concurrency)}"
-        )
+        ExAgent.Options.invalid!("Tool", :concurrency, ":parallel or :exclusive")
 
       {:error, :max_retries} ->
-        raise ArgumentError, ":max_retries must be a non-negative integer"
+        ExAgent.Options.invalid!("Tool", :max_retries, "a non-negative integer")
     end
   end
 end

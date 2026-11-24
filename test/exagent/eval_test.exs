@@ -7,7 +7,6 @@ defmodule ExAgent.EvalTest do
   alias ExAgent.Message.Part
   alias ExAgent.Models.Test, as: TestModel
   import ExUnit.CaptureLog, only: [with_log: 1]
-  require Logger
 
   # Answers from the user's text: "capital of X" -> fixed answers.
   defp echo_model do
@@ -110,42 +109,17 @@ defmodule ExAgent.EvalTest do
     end
   end
 
-  test "repeated evaluator names warn once before execution and keep pooled scores" do
+  test "repeated evaluator names are rejected before the target runs" do
     checks = [Eval.matches(~r/yes/), Eval.matches(~r/no/), Eval.contains(), Eval.contains()]
+    target = fn _input, _opts -> flunk("target ran with ambiguous evaluator names") end
 
-    target = fn input, _opts ->
-      Logger.warning("duplicate-name fixture target started")
-      {:ok, %{output: input}}
-    end
+    error =
+      assert_raise ArgumentError, fn ->
+        Eval.run(target, [Case.new("answer", "yes", expected: "yes")], evaluators: checks)
+      end
 
-    {report, log} =
-      with_log(fn ->
-        Eval.run(target, [Case.new("answer", "yes", expected: "yes")],
-          evaluators: checks,
-          repeat: 2
-        )
-      end)
-
-    assert [before_target, _] =
-             String.split(log, "duplicate-name fixture target started", parts: 2)
-
-    assert before_target =~ ~s(["contains", "matches"])
-    assert before_target =~ "distinct :name"
-    assert length(:binary.matches(log, "ExAgent.Eval groups scores")) == 1
-
-    assert report.summary.evaluators["matches"] == %{
-             mean: 0.5,
-             pass_rate: 0.5,
-             scored: 4,
-             errors: 0
-           }
-
-    assert report.summary.evaluators["contains"].pass_rate == 1.0
-    assert report.summary.cases == %{"answer" => 0.0}
-
-    assert Enum.all?(report.results, fn r ->
-             Enum.map(r.scores, & &1.passed) == [true, false, true, true]
-           end)
+    assert error.message =~ ~s(["contains", "matches"])
+    assert error.message =~ "distinct :name"
   end
 
   test "distinct names keep independent rates for two criteria of the same type" do
@@ -183,12 +157,7 @@ defmodule ExAgent.EvalTest do
              report.summary.evaluators["criterion"]
 
     assert Report.format(report) =~ "grading errors 1"
-
-    previous = Map.update!(report, :summary, &Map.delete(&1, :grading_error_runs))
-    assert Report.format(previous) =~ "runs with grading errors: 1"
-
-    old = update_in(previous.summary.evaluators["criterion"], &Map.delete(&1, :errors))
-    refute Report.format(old) =~ "grading errors"
+    assert Report.format(report) =~ "runs with grading errors: 1"
   end
 
   test "an evaluator that wraps an explained score again records a grading error" do
@@ -483,32 +452,6 @@ defmodule ExAgent.EvalTest do
 
     assert [%{error: :failed, continuation_id: nil}] =
              Eval.run(target, [Case.new("case", "?")]).results
-  end
-
-  test "format accepts earlier reports without a recorded run status" do
-    report = Eval.run(fn _, _ -> {:ok, %{output: nil}} end, [Case.new("empty", "?")])
-    assert report.summary.paused_runs == 0
-    assert hd(report.results).run_status == nil
-
-    historical = %{
-      report
-      | results: Enum.map(report.results, &Map.delete(&1, :run_status)),
-        summary: Map.delete(report.summary, :paused_runs)
-    }
-
-    refute Report.format(historical) =~ "Paused"
-    assert Report.format(historical) == Report.format(report)
-  end
-
-  test "format recovers the skipped count from scores in historical reports" do
-    report =
-      Eval.run(fn _, _ -> {:ok, %{output: "ok"}} end, [Case.new("answer", "?")],
-        evaluators: [Eval.equals()]
-      )
-
-    historical = %{report | summary: Map.delete(report.summary, :all_skipped_runs)}
-    assert Report.format(historical) == Report.format(report)
-    assert Report.format(historical) =~ "Runs where every evaluator skipped: 1"
   end
 
   test "repeat, concurrency, custom evaluators, thresholds and skip" do
@@ -1929,21 +1872,6 @@ defmodule ExAgent.EvalTest do
       assert Report.format(unknown) =~ "unknown in / unknown out tokens"
     end
 
-    test "historical reports retain numeric subtotals without claiming complete coverage" do
-      report =
-        Eval.run(fn _, _ -> {:ok, %{output: "ok", usage: %{input_tokens: 0}}} end, [
-          Case.new("legacy", "x")
-        ])
-
-      old = %{
-        report
-        | results: Enum.map(report.results, &Map.delete(&1, :token_coverage)),
-          summary: Map.delete(report.summary, :token_coverage)
-      }
-
-      assert Report.format(old) =~ "0 (partial) in / unknown out tokens"
-    end
-
     test "removing a failed case changes the suite rate while the shared case stays flat" do
       target = fn input, _ -> {:ok, %{output: input}} end
       stable = Case.new("stable", "ok", expected: "ok")
@@ -2287,7 +2215,7 @@ defmodule ExAgent.EvalTest do
           {[expectd: "Paris"], "unknown or duplicate Eval.Case options: [:expectd]"},
           {[expected: nil, expected: "Paris"],
            "unknown or duplicate Eval.Case options: [:expected]"},
-          {[{"expected", "Paris"}], "Eval.Case.new options must be a keyword list"}
+          {[{"expected", "Paris"}], "Eval.Case options must be a keyword list"}
         ] do
       assert_raise ArgumentError, message, fn -> Case.new("capital", "Berlin", options) end
     end

@@ -1,7 +1,7 @@
 # Hoja de ruta: salida a producción de ExAgent
 
 > **Archivado el 2026-09-21.** Plan H1–H6 sustituido por el
-> [roadmap v2](../development/roadmap.md). Conserva evidencia y decisiones de su
+> [roadmap v2](2026-v2-development/roadmap-v2.md). Conserva evidencia y decisiones de su
 > fecha, incluido C7 entonces diferido; no es un mandato activo.
 
 **Plan H1–H6, acordado el 2026-09-16.** Esta página es la fuente única del estado
@@ -13,7 +13,7 @@ a largo plazo. Dragonex y WhoamAI se adaptarán después a ExAgent; sus estructu
 actuales no condicionan esta versión ni bloquean su salida. **C7 queda pospuesto.**
 
 **Aclaración 2026-09-21:** el usuario prioriza su base general para futuras apps y
-solicita integrar ReqLLM. La [dirección recomendada](../development/framework-direction.md) es
+solicita integrar ReqLLM. La [dirección recomendada](2026-v2-development/framework-direction.md) es
 ExAgent propio sobre ReqLLM, aprovechando patrones externos sin adoptar otro runtime.
 La prioridad local pasa a **H3.0**: integrar la frontera de modelos antes de ampliar
 features o cerrar la instrumentación de generación. Implementación pendiente.
@@ -70,7 +70,7 @@ ExAgent a una plataforma ni hacer que el backend afecte indebidamente al agente.
 **Cierre:** resultado extremo a extremo demostrado en un backend de referencia,
 comportamiento de fallos/cleanup registrado y guía utilizable por cualquier
 consumidor. No basta HTTP200 ni el contador de callbacks `exported`.
-Detalle técnico: [aceptación del backend](../development/backend-evaluation.md).
+Detalle técnico: [aceptación del backend](2026-v2-development/backend-evaluation.md).
 
 **Siguiente paso local:** contrastar las rutas/configuraciones disponibles con los
 límites ya reproducidos y seleccionar una prueba finita. El acceso al backend
@@ -85,7 +85,7 @@ sólo bloquea esa aceptación externa, no la investigación/configuración local
 - [ ] Resolver dependencia y toolchain en entorno aislado; usar1.24.0 como referencia
   examinada y registrar la versión/lock efectivamente cualificados.
 - [ ] Implementar un adapter Model común para sync/stream, mensajes, tools, output,
-  opciones, errores y uso, siguiendo las fronteras de [dirección](../development/framework-direction.md).
+  opciones, errores y uso, siguiendo las fronteras de [dirección](2026-v2-development/framework-direction.md).
 - [ ] Resolver uso ausente frente a cero, límites de stream y datos de continuación
   con APIs públicas/extensiones acotadas; documentar cualquier cambio de contrato.
 - [ ] Verificar loop, delegación, permisos, compaction, Server/Session, checkpoints
@@ -187,8 +187,8 @@ se añaden para completar este hito.
 | Fecha | Hito | Trabajo y evidencia | Próximo paso |
 |---|---|---|---|
 | 2026-09-16 | H1 cerrado | Base `7f25b33` inspeccionada; C7 pospuesto y paquete independiente de apps por decisión del usuario. Alcance contrastado;150enlaces/27Markdown, snippets7/7 seed0, ExDoc, formato Mix y preview94archivos verificados. | Empezar H2 por la ruta de transporte; concretar acceso sólo para su fase de backend. |
-| 2026-09-21 | Evaluación estratégica; sin cierre de hito | [Comparativa Jido](../development/jido-comparison.md): Jido2.3.1/AI2.3.0, fuentes versionadas y dos comprobaciones aisladas del contador de cuotas. Solapamiento funcional alto, diferencias en admisión por árbol, persistencia y efectos; sin aceptación integrada de Jido/proveedores. | Decidir con el usuario una prueba finita de adopción Jido/ReqLLM frente a ExAgent enfocado antes de ampliar capacidades. Recomendación pendiente; H1–H6 conservan su estado. |
-| 2026-09-21 | Dirección aclarada; H3.0 priorizado | El usuario solicita ReqLLM y elimina el peso de las apps actuales en la decisión. [Valoración ampliada](../development/framework-direction.md): Jido/LangChain/Nous/Ash AI y frontera ReqLLM1.24.0 inspeccionados; se recomienda ExAgent propio sobre un adapter común. Documentación:171enlaces/29Markdown, formato Mix, ExDoc y diff check correctos. Sin implementación ni aceptación runtime nueva. | Ejecutar H3.0; conservar H2–H6 y C7 diferido. Contratos finales y retirada del transporte propio requieren evidencia. |
+| 2026-09-21 | Evaluación estratégica; sin cierre de hito | [Comparativa Jido](2026-v2-development/jido-comparison.md): Jido2.3.1/AI2.3.0, fuentes versionadas y dos comprobaciones aisladas del contador de cuotas. Solapamiento funcional alto, diferencias en admisión por árbol, persistencia y efectos; sin aceptación integrada de Jido/proveedores. | Decidir con el usuario una prueba finita de adopción Jido/ReqLLM frente a ExAgent enfocado antes de ampliar capacidades. Recomendación pendiente; H1–H6 conservan su estado. |
+| 2026-09-21 | Dirección aclarada; H3.0 priorizado | El usuario solicita ReqLLM y elimina el peso de las apps actuales en la decisión. [Valoración ampliada](2026-v2-development/framework-direction.md): Jido/LangChain/Nous/Ash AI y frontera ReqLLM1.24.0 inspeccionados; se recomienda ExAgent propio sobre un adapter común. Documentación:171enlaces/29Markdown, formato Mix, ExDoc y diff check correctos. Sin implementación ni aceptación runtime nueva. | Ejecutar H3.0; conservar H2–H6 y C7 diferido. Contratos finales y retirada del transporte propio requieren evidencia. |
 
 Verificación documental de H1 (exit0, entorno aislado según la guía):
 

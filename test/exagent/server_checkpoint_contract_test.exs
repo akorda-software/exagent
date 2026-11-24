@@ -125,10 +125,19 @@ defmodule ExAgent.ServerCheckpointContractTest do
 
       assert_receive :model_called
       assert length(Server.history(server)) == 2
-      assert %{persistence: %{status: :unconfirmed}} = Server.health(server)
-      assert {:error, %CheckpointError{}} = Server.chat(server, "do not repeat")
-      assert {:error, %CheckpointError{}} = Server.reset(server)
-      assert {:error, %CheckpointError{}} = Server.send_message(server, "not admitted")
+
+      assert %{
+               persistence: %{
+                 mode: :snapshot,
+                 status: :unconfirmed,
+                 revision: 1,
+                 error: %{type: :checkpoint, operation: :agent, revision: 1}
+               }
+             } = Server.health(server)
+
+      assert {:error, :checkpoint_pending} = Server.chat(server, "do not repeat")
+      assert {:error, :checkpoint_pending} = Server.reset(server)
+      assert {:error, :checkpoint_pending} = Server.send_message(server, "not admitted")
       mode(store, :ok)
       assert :ok = Server.checkpoint(server)
       assert :ok = Server.checkpoint(server)
@@ -275,8 +284,8 @@ defmodule ExAgent.ServerCheckpointContractTest do
     attempts = Agent.get(store, & &1.attempts)
     assert length(attempts) == before + 1
     assert List.last(attempts).current == "b"
-    assert {:error, %CheckpointError{}} = Session.end_turn(session, "b")
-    assert {:error, %CheckpointError{}} = Session.join(session, id: "c")
+    assert {:error, :checkpoint_pending} = Session.end_turn(session, "b")
+    assert {:error, :checkpoint_pending} = Session.join(session, id: "c")
     mode(store, :ok)
     assert :ok = Session.checkpoint(session)
     assert length(Agent.get(store, & &1.attempts)) == before + 2

@@ -326,43 +326,6 @@ defmodule ExAgent.ToolSearchTest do
     end
   end
 
-  test "a shortened result can load a tool from an index retained across an upgrade" do
-    read = %{
-      tool("read_invoice", "Read invoices")
-      | parameters_json_schema: %{properties: %{reference: %{description: "Receipt number"}}}
-    }
-
-    current = Search.new(deferred: [read])
-    [entry] = current.index
-    with_names = Tuple.delete_at(entry, 5)
-    released = Tuple.delete_at(with_names, 4)
-
-    for {index, query, expected} <- [
-          {released, "invoices", [current.tool, read]},
-          {released, "reference", [current.tool]},
-          {with_names, "reference", [current.tool, read]},
-          {with_names, "receipt", [current.tool]}
-        ] do
-      search = %{current | index: [index]}
-
-      messages = [
-        ExAgent.Message.new_response([call("search_tools", "s", %{"query" => query})]),
-        ExAgent.Message.new_request([
-          %Part.ToolReturn{
-            tool_name: "search_tools",
-            tool_call_id: "s",
-            status: :succeeded,
-            content: "shortened"
-          }
-        ])
-      ]
-
-      tools = Search.tools(search)
-      state = %{params: %{function_tools: tools}, agent: %{tools: tools}, messages: messages}
-      assert Search.before_model_request(search, state).params.function_tools == expected
-    end
-  end
-
   test "loaded names retain their order and prefer the first currently offered definition" do
     [read, write, issues, invoice, _] = deferred = catalogue()
     search = Search.new(deferred: deferred)

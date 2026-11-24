@@ -40,7 +40,7 @@ defmodule ExAgent.MixProject do
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url},
       files:
-        ~w(lib examples mix.exs README.md usage-rules.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture docs/development LICENSE .formatter.exs)
+        ~w(lib examples mix.exs README.md usage-rules.md docs/home.md docs/assets docs/site docs/markdown_formatter.exs docs/README.md docs/status.md docs/changelog.md docs/guides docs/architecture/overview.md LICENSE .formatter.exs)
     ]
   end
 
@@ -119,13 +119,13 @@ defmodule ExAgent.MixProject do
         "docs/guides/migration.md",
         "docs/guides/observability.md",
         {"docs/architecture/overview.md", filename: "architecture"},
-        "docs/development/continuation-jobs.md",
-        "docs/development/framework-integrations.md",
-        "docs/development/coordination-recipes.md",
-        "docs/development/external-retrieval.md",
-        "docs/development/mcp-continuation-binding.md",
-        "docs/development/otlp-isolated-transport.md",
-        "docs/development/otlp-collector-transport.md",
+        "docs/guides/recipes/continuation-jobs.md",
+        "docs/guides/recipes/framework-integrations.md",
+        "docs/guides/recipes/coordination-recipes.md",
+        "docs/guides/recipes/external-retrieval.md",
+        "docs/guides/recipes/mcp-continuation-binding.md",
+        "docs/guides/recipes/otlp-isolated-transport.md",
+        "docs/guides/recipes/otlp-collector-transport.md",
         "LICENSE"
       ],
       groups_for_extras: [
@@ -144,13 +144,13 @@ defmodule ExAgent.MixProject do
           "docs/guides/troubleshooting.md"
         ],
         Integrations: [
-          "docs/development/continuation-jobs.md",
-          "docs/development/framework-integrations.md",
-          "docs/development/coordination-recipes.md",
-          "docs/development/external-retrieval.md",
-          "docs/development/mcp-continuation-binding.md",
-          "docs/development/otlp-isolated-transport.md",
-          "docs/development/otlp-collector-transport.md"
+          "docs/guides/recipes/continuation-jobs.md",
+          "docs/guides/recipes/framework-integrations.md",
+          "docs/guides/recipes/coordination-recipes.md",
+          "docs/guides/recipes/external-retrieval.md",
+          "docs/guides/recipes/mcp-continuation-binding.md",
+          "docs/guides/recipes/otlp-isolated-transport.md",
+          "docs/guides/recipes/otlp-collector-transport.md"
         ],
         Reference: [
           "docs/guides/agents.md",
@@ -219,8 +219,6 @@ defmodule ExAgent.MixProject do
         ],
         "Continuation & Recovery": [
           ExAgent.Continuation,
-          ExAgent.Continuation.Record,
-          ExAgent.Continuation.Checkpoint,
           ExAgent.CheckpointError
         ],
         "External Tools (MCP)": [

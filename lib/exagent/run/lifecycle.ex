@@ -1,0 +1,257 @@
+defmodule ExAgent.Run.Lifecycle do
+  @moduledoc false
+  # Run attempt lifecycle behind `ExAgent.run/3` and `ExAgent.resume/3`:
+  # admission, observability span, run telemetry/events, execution scope and
+  # continuation writer opening and closing.
+
+  alias ExAgent.Message.Part
+  alias ExAgent.ExecutionScope
+  alias ExAgent.Retention
+  alias ExAgent.Observability.OpenTelemetry, as: Observability
+  alias ExAgent.Run
+  alias ExAgent.Run.{Loop, Restore, Result}
+
+  def run(agent, prompt, opts) do
+    opts = ExAgent.Continuation.Writer.bind_deadline(opts)
+    {prompt, prompt_check} = prompt_content(prompt)
+    state = Run.init_state(agent, prompt, opts)
+
+    admission =
+      with :ok <- prompt_check,
+           :ok <- Run.retention_input(state),
+           {:ok, _} <- continuation_config(opts),
+           do: :ok
+
+    case admission do
+      :ok ->
+        run_retained(state, opts)
+
+      {:error, reason} ->
+        previous = Keyword.get(opts, :message_history, [])
+
+        previous =
+          if Retention.limit?(state.max_history_bytes) and
+               Retention.bytes(previous) <= state.max_history_bytes, do: previous, else: []
+
+        Run.fail(
+          %{state | messages: previous, first_new_message_index: length(previous), prompt: nil},
+          reason
+        )
+    end
+  end
+
+  defp prompt_content(prompt) do
+    case Part.User.normalize_content(prompt) do
+      {:ok, content} -> {content, :ok}
+      error -> {prompt, error}
+    end
+  end
+
+  # Option keys and static values were checked at the ExAgent boundary; the
+  # continuation map itself is checked by its writer.
+  defp continuation_config(opts), do: ExAgent.Continuation.Writer.config(opts[:continuation])
+
+  def resume(agent, reference, opts) do
+    opts = ExAgent.Continuation.Writer.bind_deadline(opts)
+    state = Run.init_state(agent, nil, opts)
+
+    with {:ok, config} when not is_nil(config) <- continuation_config(opts),
+         true <- match?(%{id: _, record_id: _, revision: _}, reference),
+         true <- reference.id == config.id,
+         {:ok, record} <- ExAgent.Store.load_record(config.store, :agent, config.id),
+         true <-
+           record["record_id"] == reference.record_id and record["revision"] == reference.revision,
+         true <- record["execution"]["state"] == "ready",
+         {:ok, state, frame, floor} <- ExAgent.Continuation.Frame.restore(state, record, config),
+         state = %{state | continuation_frame: frame},
+         {:ok, state} <- Restore.restore_children(state, record, config),
+         :ok <- Restore.continuation_model_preflight(state),
+         :ok <- Run.retention_input(state) do
+      state = %{state | continuation_frame: frame}
+
+      opts =
+        opts |> Keyword.put(:continuation_record, record) |> Keyword.put(:permission_floor, floor)
+
+      run_retained(state, opts)
+    else
+      false -> Run.fail(state, :continuation_conflict)
+      {:error, reason} -> Run.fail(state, reason)
+      _ -> Run.fail(state, :invalid_continuation_configuration)
+    end
+  end
+
+  def run_retained(state, opts) do
+    agent = state.agent
+    config = Observability.configuration(agent.observability, opts)
+    state = %{state | observability: config}
+
+    case Keyword.get(opts, :observability_operation) do
+      %Observability.Operation{} = operation ->
+        Observability.within(operation, fn -> run_observed(state, opts, operation) end)
+
+      _ ->
+        Observability.around(
+          config,
+          :run,
+          Observability.ids(state),
+          opts[:trace_context],
+          fn operation ->
+            run_observed(state, opts, operation)
+          end
+        )
+    end
+  end
+
+  defp run_observed(state, opts, operation) do
+    agent = state.agent
+    prompt = state.prompt
+    state = %{state | trace_context: Observability.context(operation)}
+    Observability.attributes(operation, %{"gen_ai.agent.name" => Observability.label(agent.name)})
+    Observability.content(operation, :input, prompt)
+    run_metadata = %{agent: agent.name, telemetry_span_context: Run.new_id("span")}
+    start = System.monotonic_time()
+
+    ExAgent.Telemetry.execute(
+      [:run, :start],
+      %{system_time: System.system_time()},
+      Map.put(run_metadata, :prompt, prompt)
+    )
+
+    result = Run.protect(state, fn -> execute_scoped(state, opts) end)
+    duration = System.monotonic_time() - start
+
+    case result do
+      {:ok, %{status: :paused} = res} ->
+        Run.emit(
+          %{state | run_step: res.run_step},
+          :run_paused,
+          Map.merge(
+            %{continuation: res.continuation},
+            Map.take(res, [:historical_uncertainty, :attempt_id])
+          )
+        )
+
+        emit_run_stop(run_metadata, res, duration)
+
+      {:ok, %{usage: usage, run_step: steps} = res} ->
+        Run.emit(
+          %{state | run_step: steps},
+          :run_finished,
+          Map.merge(
+            %{
+              output: res.output,
+              usage: usage,
+              steps: steps
+            },
+            Map.take(res, [:historical_uncertainty, :attempt_id])
+          )
+        )
+
+        emit_run_stop(run_metadata, res, duration)
+
+      {:error, %ExAgent.RunError{} = error} ->
+        Run.emit(%{state | run_step: error.partial.run_step}, :run_failed, %{reason: error.reason})
+
+        ExAgent.Telemetry.execute(
+          [:run, :exception],
+          %{duration: duration},
+          Map.put(run_metadata, :reason, ExAgent.ErrorProjection.reason(error.reason))
+        )
+    end
+
+    unless opts[:observability_operation], do: Observability.run_result(operation, result)
+    result
+  end
+
+  defp emit_run_stop(run_metadata, result, duration) do
+    ExAgent.Telemetry.execute(
+      [:run, :stop],
+      %{duration: duration},
+      Map.merge(run_metadata, %{
+        status: result.status,
+        usage: result.usage,
+        steps: result.run_step
+      })
+    )
+  end
+
+  defp execute_scoped(
+         %{
+           continuation: writer,
+           execution_scope: %ExecutionScope{} = scope,
+           parent_run_id: parent
+         } = state,
+         _opts
+       )
+       when is_pid(writer) and not is_nil(parent) do
+    try do
+      state = Result.progress(state)
+      Run.emit(state, :run_started, %{prompt: state.prompt})
+      Run.protect(state, fn -> Loop.prepare_run(state) end)
+    after
+      ExecutionScope.finish_run(scope)
+    end
+  end
+
+  defp execute_scoped(state, opts) do
+    scope_options =
+      opts
+      |> Keyword.take([
+        :permissions,
+        :approve,
+        :estimate_cost,
+        :deadline,
+        :max_concurrent_requests,
+        :permission_floor
+      ])
+      |> Keyword.put(:usage_limits, state.usage_limits)
+      |> Keyword.put(:deadline, ExAgent.Continuation.Writer.deadline(opts))
+
+    opened =
+      case Keyword.get(opts, :parent_context) do
+        nil ->
+          ExecutionScope.start(state.run_id, state.model, scope_options)
+
+        %{execution_scope: %ExecutionScope{} = parent} ->
+          ExecutionScope.join(parent, state.run_id, state.model, scope_options)
+
+        _ ->
+          {:error, :invalid_parent_execution_scope}
+      end
+
+    case opened do
+      {:ok, scope} ->
+        state = %{
+          state
+          | execution_scope: scope,
+            root_run_id: scope.root_run_id,
+            parent_run_id: scope.parent_run_id
+        }
+
+        try do
+          with {:ok, state} <- Restore.restore_scope(state),
+               {:ok, state} <- Restore.open_continuation(state, opts) do
+            try do
+              state = Result.progress(state)
+              Run.emit(state, :run_started, %{prompt: state.prompt})
+
+              case state.continuation_error do
+                nil -> Run.protect(state, fn -> Loop.prepare_run(state) end)
+                reason -> Run.fail(state, reason)
+              end
+            after
+              ExAgent.Continuation.Writer.stop(state.continuation)
+            end
+          else
+            {:error, reason} -> Run.fail(state, reason)
+          end
+        after
+          ExecutionScope.finish_run(scope)
+          if scope.parent_run_id == nil, do: ExecutionScope.stop(scope)
+        end
+
+      {:error, reason} ->
+        Run.fail(state, reason)
+    end
+  end
+end

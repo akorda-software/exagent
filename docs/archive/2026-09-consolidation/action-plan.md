@@ -4,7 +4,7 @@
 > estados «pendiente»/«en curso» de entradas anteriores pertenecen a su fecha.
 > No es el plan activo. Consulta [estado actual](../../status.md),
 > [verificación](../../development/verification.md) y
-> [hoja de ruta](../../development/roadmap.md) para continuar.
+> [hoja de ruta](../2026-v2-development/roadmap-v2.md) para continuar.
 
 Fecha: **2026-09-09**. Estado: **ejecucion iniciada con autorizacion del autor**.
 C0 tiene evidencia local; C2.1 corrige el defecto reproducido de permisos
@@ -13,7 +13,7 @@ C2-C5 estan implementados y verificados offline tras revisiones Astra bajo Orca.
 La unidad neutral de C6 tambien esta implementada y verificada offline; la
 eleccion del backend sigue pendiente de comparacion practica autorizada.
 
-Base: [investigacion](research.md), [principios y contratos](../../architecture/design.md#2-principios)
+Base: [investigacion](research.md), [principios y contratos](../2026-v2-development/design-history.md#2-principios)
 y [estado de ejecucion](roadmap.md). Este documento concreta el orden operativo;
 RESEARCH conserva las fuentes y ROADMAP registra avances, evidencia y limites.
 

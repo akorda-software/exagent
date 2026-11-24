@@ -14,8 +14,8 @@ defmodule ExAgent.Store.ETS do
 
   Even though ETS can hold arbitrary Erlang terms, this implementation
   **round-trips snapshots through JSON** (`Snapshot.serialize/1`), never
-  `term_to_binary`. That enforces two things a future Postgres store will rely
-  on:
+  `term_to_binary`. That enforces two things `ExAgent.Store.Postgres` relies
+  on too:
 
     1. the stored shape is portable (JSON, not opaque binaries), and
     2. non-serializable values (pids, function captures) are refused

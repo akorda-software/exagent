@@ -979,7 +979,7 @@ defmodule ExAgent.FallbackModelTest do
           {%Fallback{models: [primary | :invalid]}, :models},
           {%Fallback{models: [primary], retry_statuses: [503 | :invalid]}, :retry_statuses}
         ] do
-      assert_raise ArgumentError, ~r/invalid fallback model/, fn ->
+      assert_raise ArgumentError, ~r/^invalid Models.Fallback option #{inspect(field)}/, fn ->
         Fallback.new(models: model.models, retry_statuses: model.retry_statuses)
       end
 
@@ -1021,8 +1021,9 @@ defmodule ExAgent.FallbackModelTest do
     assert Agent.get(primary.script, & &1) == [:ok]
     agent = ExAgent.new(model: %Fallback{models: []})
 
-    assert {:error, %RunError{reason: :invalid_execution_scope_options}} =
-             ExAgent.run(agent, "go", max_concurrent_requests: 0)
+    assert_raise ArgumentError, ~r/^invalid run option :max_concurrent_requests/, fn ->
+      ExAgent.run(agent, "go", max_concurrent_requests: 0)
+    end
   end
 
   test "an unusable model returned by a candidate cannot become executable group state" do
@@ -1064,16 +1065,26 @@ defmodule ExAgent.FallbackModelTest do
         ] do
       defaults = Keyword.delete([models: [primary]], key)
 
-      assert_raise ArgumentError, "duplicate Models.Fallback option: #{inspect(key)}", fn ->
+      message = "unknown or duplicate Models.Fallback options: #{inspect([key])}"
+
+      assert_raise ArgumentError, message, fn ->
         Fallback.new(defaults ++ [{key, left}, {key, right}])
       end
     end
 
     opts = [models: [primary, backup], max_retries: 0]
-    assert Fallback.new(Map.new(opts)) == Fallback.new(opts)
-    assert Fallback.new(Stream.map(opts, & &1)) == Fallback.new(opts)
-    error = assert_raise KeyError, fn -> Fallback.new([retry_limit: 0] ++ opts ++ opts) end
-    assert error.key == :retry_limit
+
+    assert_raise ArgumentError, "Models.Fallback options must be a keyword list", fn ->
+      Fallback.new(Map.new(opts))
+    end
+
+    message =
+      "unknown or duplicate Models.Fallback options: [:retry_limit, :models, :max_retries]"
+
+    assert_raise ArgumentError, message, fn ->
+      Fallback.new([retry_limit: 0] ++ opts ++ opts)
+    end
+
     refute_received {:attempt, _, _}
   end
 
@@ -1342,7 +1353,8 @@ defmodule ExAgent.FallbackModelTest do
 
   test "invalid candidate configuration is terminal instead of being skipped" do
     transport = transport(%{})
-    invalid = adapter("model-a", transport, total_timeout: 0)
+    # new/1 rejects this value; an updated struct still reaches the pre-IO guard.
+    invalid = %{adapter("model-a", transport, []) | total_timeout: 0}
     backup = adapter("model-b", transport, [])
     model = fallback([invalid, backup])
     params = %ModelRequestParameters{}

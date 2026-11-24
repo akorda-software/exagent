@@ -320,7 +320,7 @@ ExAgent.run(agent, "follow up", message_history: history)
 
 For persistent job dispatch, an application can use **Oban** with the public
 continuation APIs — see [the runnable job recipe](https://github.com/akorda-software/exagent/blob/main/examples/continuation_job.exs)
-and [its integration guide](docs/development/continuation-jobs.md). A duplicate
+and [its integration guide](docs/guides/recipes/continuation-jobs.md). A duplicate
 job inspects the existing record and resumes only a ready/approved boundary.
 Storing message history alone does not provide mid-run recovery. The application
 owns its queue, database, authenticated decisions and uncertain-effect recovery.
@@ -452,7 +452,7 @@ For persisted workflows, `ExAgent.Coordination.Composition` runs a versioned
 sequence and `ExAgent.Coordination.Flow` runs trusted routing or bounded parallel
 branches with ordered merge and explicit failure policy. Both use the same
 continuation Store, shared limits and human decision contracts. The
-[coordination recipes](docs/development/coordination-recipes.md) demonstrate typed
+[coordination recipes](docs/guides/recipes/coordination-recipes.md) demonstrate typed
 extraction, specialist selection and review before an effect; definitions and
 model codecs remain trusted host code.
 
@@ -466,10 +466,12 @@ Long sessions and cost stay under control, all opt-in:
 alias ExAgent.{Compaction, CostGuard, Permissions, UsageLimits}
 
 # Summarize old turns once the context grows (capability hook).
-compaction = %Compaction.Capability{
-  compactor: Compaction.Summary,
-  opts: [threshold_tokens: 6000, keep_recent: 8, summarize: &MyApp.summarize/1]
-}
+compaction =
+  Compaction.Summary.capability(
+    threshold_tokens: 6000,
+    keep_recent: 8,
+    summarize: &MyApp.summarize/1
+  )
 
 # Per-tool admission control (allow/ask/deny with globs).
 perms = Permissions.new!(rules: [{"*", :deny}, {"read", :allow}, {"bash", :ask}])

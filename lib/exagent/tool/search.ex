@@ -81,16 +81,7 @@ defmodule ExAgent.Tool.Search do
   """
   @spec new(keyword()) :: t()
   def new(opts) do
-    unless Keyword.keyword?(opts),
-      do: raise(ArgumentError, "Tool.Search options must be a keyword list")
-
-    case Keyword.validate(opts, [:deferred, :max_results, :name]) do
-      {:ok, _} ->
-        :ok
-
-      {:error, keys} ->
-        raise ArgumentError, "unknown or duplicate Tool.Search options: #{inspect(keys)}"
-    end
+    ExAgent.Options.validate!(opts, "Tool.Search", [:deferred, :max_results, :name], [:deferred])
 
     deferred = Keyword.get(opts, :deferred)
     max_results = Keyword.get(opts, :max_results, 5)
@@ -261,15 +252,6 @@ defmodule ExAgent.Tool.Search do
   defp deferred?(search, tool), do: MapSet.member?(search.names, tool.name)
 
   @doc false
-  # Keep this while live capabilities built on 2.3.x can span an upgrade.
-  # Older indexes lack one or both sets of argument keywords.
-  def search([entry | _] = index, query, max_results)
-      when tuple_size(entry) in [4, 5] and is_binary(query) do
-    missing = List.duplicate(MapSet.new(), 6 - tuple_size(entry))
-    index = Enum.map(index, fn old -> List.to_tuple(Tuple.to_list(old) ++ missing) end)
-    search(index, query, max_results)
-  end
-
   def search(index, query, max_results) when is_binary(query) do
     exact = query |> String.split(~r/[,\s]+/u, trim: true) |> Map.from_keys(true)
 

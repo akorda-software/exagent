@@ -50,6 +50,7 @@ defmodule ExAgent.Tool.OutputLimit do
   use ExAgent.Capability
 
   alias ExAgent.Message.Part
+  alias ExAgent.Options
   alias ExAgent.Tool.Selection
 
   defstruct max_bytes: 32_768, keep: :head_tail, tools: :all, on_truncate: nil
@@ -67,8 +68,7 @@ defmodule ExAgent.Tool.OutputLimit do
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
-    fields = ExAgent.Options.unique(opts, "Tool.OutputLimit")
-    __MODULE__ |> struct!(fields) |> validate!()
+    __MODULE__ |> Options.struct!(opts, "Tool.OutputLimit") |> validate!()
   end
 
   @impl true
@@ -158,10 +158,24 @@ defmodule ExAgent.Tool.OutputLimit do
   defp valid_suffix(binary), do: binary
 
   defp validate!(%__MODULE__{max_bytes: max, keep: keep, tools: tools, on_truncate: fun} = limit) do
-    unless is_integer(max) and max >= 256 and keep in [:head_tail, :head, :tail] and
-             Selection.valid?(tools) and
-             (is_nil(fun) or is_function(fun, 1)),
-           do: raise(ArgumentError, "invalid ExAgent.Tool.OutputLimit options")
+    label = "Tool.OutputLimit"
+
+    Options.check!(
+      is_integer(max) and max >= 256,
+      label,
+      :max_bytes,
+      "an integer of at least 256"
+    )
+
+    Options.check!(keep in [:head_tail, :head, :tail], label, :keep, ":head_tail, :head or :tail")
+    Options.check!(Selection.valid?(tools), label, :tools, Selection.expectation())
+
+    Options.check!(
+      is_nil(fun) or is_function(fun, 1),
+      label,
+      :on_truncate,
+      "nil or a function of arity 1"
+    )
 
     limit
   end

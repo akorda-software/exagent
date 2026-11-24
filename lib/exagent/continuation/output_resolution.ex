@@ -87,22 +87,6 @@ defmodule ExAgent.Continuation.OutputResolution do
     end
   end
 
-  def addition?(previous, current) do
-    old = Map.get(previous, "output_resolutions", %{})
-
-    case Map.to_list(Map.drop(current["output_resolutions"], Map.keys(old))) do
-      [{request, %{"run_id" => run_id}}] when is_binary(request) and is_binary(run_id) ->
-        child = previous["children"][run_id]
-
-        is_map(child) and child["status"] == "running" and
-          child["frame"]["cursor"] == "response" and
-          child["frame"]["model_request_id"] === request
-
-      _ ->
-        false
-    end
-  end
-
   def evidence?(record, child, messages, models) do
     root = record["execution"]["progress"]["runtime"]
 
@@ -119,9 +103,8 @@ defmodule ExAgent.Continuation.OutputResolution do
     terminal = terminal_exhaustion10?(record, child)
 
     counters =
-      (root["frame_version"] not in [10, 11] and map_size(entries) == 0) or
-        (child["frame"]["output_retries_used"] == retry_count - if(terminal, do: 1, else: 0) and
-           child["frame"]["output_retries_used"] <= child["frame"]["limits"]["output_retries"])
+      child["frame"]["output_retries_used"] == retry_count - if(terminal, do: 1, else: 0) and
+        child["frame"]["output_retries_used"] <= child["frame"]["limits"]["output_retries"]
 
     context?(root, record, child, messages, models) and coverage?(record) and counters and
       Enum.all?(entries, fn {request, entry} ->
@@ -156,21 +139,6 @@ defmodule ExAgent.Continuation.OutputResolution do
       end)
   rescue
     _ -> false
-  end
-
-  def matches?(record, run, request, id, bytes) do
-    entry = get_in(record, ["execution", "progress", "runtime", "output_resolutions", request])
-
-    if is_map(entry) and entry["run_id"] == run do
-      {:ok, [%Message.Request{parts: parts}]} = Message.from_json(entry["parts"])
-
-      Enum.any?(
-        parts,
-        &(&1.tool_call_id == id and Outcome.hash(Outcome.encode(&1)) == Outcome.hash(bytes))
-      )
-    else
-      false
-    end
   end
 
   # Existing portable error grammar; the class comes from the complete output
@@ -243,8 +211,6 @@ defmodule ExAgent.Continuation.OutputResolution do
       end)
   end
 
-  defp context?(_, _, _, _, _), do: true
-
   defp valid?(e, request, child, messages, model, root) do
     frame = child["frame"]
     index = model["intent"]["payload"]["history_index"]
@@ -300,8 +266,6 @@ defmodule ExAgent.Continuation.OutputResolution do
             frame["output_retries_used"] === frame["limits"]["output_retries"]))
   end
 
-  defp supported10?(_, _, _), do: true
-
   defp selected_part?(%Part.ToolReturn{} = part, "succeeded"),
     do:
       part.status == :succeeded and part.content == "ok" and is_nil(part.payload_omitted) and
@@ -354,8 +318,6 @@ defmodule ExAgent.Continuation.OutputResolution do
         position?(e, child, messages, index)
     end
   end
-
-  defp position?(e, child, messages, index, _), do: position?(e, child, messages, index)
 
   defp position?(e, child, messages, index) do
     frame = child["frame"]

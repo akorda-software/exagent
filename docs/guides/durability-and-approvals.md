@@ -40,15 +40,12 @@ return `unique_violation`. Once creation has committed, repeating the call is
 safe. Configure the server with `store: {ExAgent.Store.Postgres, MyApp.Repo}`. See the
 [SQL and migration contract](migration.md).
 
-For a custom backend, implement `ExAgent.Store` and use the ID each snapshot
-callback receives verbatim as its identifier. A scoped store encodes the namespace
-in that ID.
-
-For atomic continuations, return a fresh receipt alongside the record written
-by that transaction. A separate read after commit can pick up another writer's
-revision. On replay, return the original receipt alongside the current record.
-If ExAgent rejects an inconsistent reply, recover the write's outcome with
-the checkpoint token or stored receipt.
+For a custom backend, implement the snapshot callbacks of `ExAgent.Store` and
+use the ID each callback receives verbatim as its identifier. A scoped store
+encodes the namespace in that ID. Atomic continuations need the bundled ETS or
+PostgreSQL adapter: their record reducer, receipts and compare-and-set rules are
+internal. A custom Store reports `continuation: :none`, so continuations refuse
+it before any model or tool call.
 
 Snapshots contain portable history, usage and metadata. The live model, tools,
 credentials and closures come from the trusted template on restart. Strings can
@@ -64,22 +61,60 @@ workers for each subsequent checkpoint and resume.
 
 ## Handle a failed save
 
-An unconfirmed save returns `ExAgent.CheckpointError`, while the runtime retains
-the new state and marks it dirty. Further mutations wait for a confirmed save.
-`Server.checkpoint/1` and `Session.checkpoint/1` retry **storage only**. They do
-not call the model, tool or state-change function again.
+The operation whose save is unconfirmed returns
+`{:error, %ExAgent.CheckpointError{}}`, while the runtime keeps the new state in
+memory. Until a save is confirmed, every further mutation returns
+`{:error, :checkpoint_pending}` and calls no model, tool or change function.
+`Server.checkpoint/2` and `Session.checkpoint/2` retry **storage only**: they
+return `:ok` once the pending revision is saved, or the new
+`{:error, %ExAgent.CheckpointError{}}`. They do not call the model, tool or
+state-change function again.
+
+`health/1` of both processes reports `:persistence` with one shape,
+`%{mode: mode, status: status, revision: revision, error: error}`. `mode` is
+`:disabled` without a Store, `:snapshot` for snapshots and `:atomic` for a
+Server continuation. `status` is `:confirmed` or `:unconfirmed`, and `error`
+is `nil` or a JSON-safe projection of the last failed save. Events with a
+`persistence` payload use the same map.
 
 The bundled ETS and Postgres stores check that their reader accepts the
 serialized candidate before replacing an agent or session checkpoint. A codec
 rejection leaves the previous stored revision available for restart. While
 the session is still alive, correct a failing policy snapshot callback and
-call `Session.checkpoint/1` to save the pending revision. The callback must
+call `Session.checkpoint/2` to save the pending revision. The callback must
 return a positive integer version and portable JSON data. For snapshots
 already overwritten by an older release, recovery requires a readable copy.
 
 Restore accepts absence as a new conversation, but rejects corrupt, future or
 mismatched snapshots. Treat that error as a recovery decision rather than
 silently starting empty.
+
+## Configure an agent continuation
+
+An agent run persists its continuation when it receives `continuation: config`,
+a map with only these keys:
+
+| Key | Value |
+| --- | --- |
+| `:store` | A `Store.scoped/2` descriptor for the bundled ETS or PostgreSQL adapter. |
+| `:id` | The execution ID, a UTF-8 string. |
+| `:durability` | `:ephemeral` or `:durable`, matching the Store's capability. |
+| `:definition`, `:policy`, `:model_ref` | `%{"id" => id, "version" => version}` references of the trusted template. |
+| `:model_codec` | `%{dump: fun/1, load: fun/2}` for the model's portable state. |
+| `:expires_at` | Required; `nil` or a timestamp after which the record expires. |
+| `:lease_ms` | Positive claim lease in milliseconds. |
+| `:deadline_at`, `:active_time_limit_ms` | Optional wall-clock deadline and active-time budget. |
+| `:max_checkpoint_bytes` | Optional record limit, from 1 byte through the default maximum. |
+| `:rehydrate_tools` | Optional `fun/1` that receives a map of the restored tool names to schema hashes and returns the tool list. |
+
+Any other key, a codec map with other keys, or a value of the wrong type
+returns `:invalid_continuation_configuration` before the run reads or writes
+the Store. A Store without atomic continuations, or with another durability,
+returns `:unsupported_store_capability`.
+`ExAgent.Server` builds the configuration of its own runs: its
+`:continuation` start option takes the same map without `:store` and `:id`,
+which come from the Server's `:store` and `:agent_id`. Supplying either key, or
+a key the Server sets for its runs, raises `ArgumentError` for `:continuation`.
 
 ## Use persisted approval
 
@@ -131,7 +166,7 @@ A response that fails this check returns `:invalid_checkpoint_response` before
 its tools can run and leaves the model attempt open for recovery. Raw argument
 strings can still reach the model's corrective retry if their JSON is malformed.
 
-The [job integration recipe](../development/continuation-jobs.md#run-the-example)
+The [job integration recipe](recipes/continuation-jobs.md#run-the-example)
 includes commands for an installed dependency and a source checkout. It runs with
 TestModel and ETS, so it needs no Oban, database or credentials.
 
@@ -142,7 +177,7 @@ The demonstrated sequence is:
 3. Read the pending tool requests using `ExAgent.Continuation.pending_approvals/2`.
 4. Authenticate the actor and persist the exact decision with `decide/4`.
 5. If the reply has a continuation, enqueue a wake-up. With a shared PostgreSQL Repo,
-   commit both writes together as shown in [Queue delivery](../development/framework-integrations.md#queue-delivery).
+   commit both writes together as shown in [Queue delivery](recipes/framework-integrations.md#queue-delivery).
 6. Inspect the same record, then resume its approved cursor with the trusted template.
 
 An approval binds the record lifetime, revision, approval ID and payload hash.
@@ -156,9 +191,6 @@ deliveries already admitted finish before deleting the record.
 `Continuation.prune_page/4` chooses a delete ID unused in the revision it
 reads. If another writer changes the record before deletion, inspect the
 per-record result and scan again for the current revision.
-With a custom atomic Store, a delete acknowledgment containing a record or a
-receipt yields `{:error, :invalid_store_return}` for that row. Check the
-record's current state before counting it as removed.
 
 ## Recover uncertainty explicitly
 

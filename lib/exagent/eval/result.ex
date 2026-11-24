@@ -3,8 +3,8 @@ defmodule ExAgent.Eval.Result do
   One run of one case. `scores` holds `%{name, score, passed, reason}` per
   evaluator (`score` and `passed` are `nil` when it skipped). A grading
   error adds the optional key `error: true` and records zero and a failed
-  check. Use `Map.get(score, :error) == true` to identify these scores in
-  new reports. A failed run keeps
+  check. Use `Map.get(score, :error) == true` to identify these scores.
+  A failed run keeps
   the usage its partial result reports; usage fields are `nil` when there is
   none (a timeout, a raise or a target without a result).
   `token_coverage` qualifies input and output separately as `:complete`,
@@ -23,8 +23,7 @@ defmodule ExAgent.Eval.Result do
   when present as a valid UTF-8 string of 1 to 512 bytes. Other attempts
   record `nil`. Use the ID with the trusted scoped Store and the host's
   approval policy. Resume through the API appropriate for the target.
-  IDs supplied by the host are visible to readers of the result. For older
-  saved reports, use `Map.get(row, :continuation_id)`.
+  IDs supplied by the host are visible to readers of the result.
   """
 
   defstruct [

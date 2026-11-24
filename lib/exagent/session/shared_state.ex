@@ -50,9 +50,11 @@ defmodule ExAgent.Session.SharedState do
   @doc """
   Propose a change to the shared state. The Session applies `change_fn`
   atomically **only if it's this participant's turn**; otherwise it returns
-  `{:error, :not_your_turn}`. Does not advance the turn (use `Session.end_turn/2`
+  `{:error, :not_your_turn}`, or `{:error, :not_a_participant}` for an id
+  outside the roster. Does not advance the turn (use `Session.end_turn/3`
   when the participant is done).
 
+  `{:error, :unavailable}` means no Session process received the call.
   `{:error, :result_unconfirmed}` means the call exited without a reply.
   The Session may already have applied the change. Inspect the current or
   restored state before repeating it. Compare the original version inside

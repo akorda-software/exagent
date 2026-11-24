@@ -140,13 +140,12 @@ the cases that regressed, so a prompt or model change can be gated in CI on a
 pass rate. Evals call real models and cost money; keep them out of the default
 `mix test` run, for example behind a tag.
 
-Use a distinct name for each criterion you want to track. For example,
+Give each evaluator a distinct name. For example,
 `[Eval.matches(~r/Paris/, name: "city"), Eval.matches(~r/France/, name: "country")]`
 reports two pass rates. For the answer `"Paris"`, they are 100% and 0%.
-Omitting both names pools the two scores under `"matches"` and reports 50%.
-The case still fails because one criterion failed. Two calls to
-`Eval.judge/1` with different criteria also need distinct names to produce
-separate metrics.
+Omitting both names repeats `"matches"`, and `Eval.run/3` raises
+`ArgumentError` naming the repeated names before any target runs. Two calls to
+`Eval.judge/1` with different criteria also need distinct names.
 
 `Eval.equals(case_sensitive: false)` and the default `Eval.contains()` use
 Unicode case folding. For example, the expected term `"Straße"` matches
@@ -177,8 +176,9 @@ values. For a regex check, `Eval.matches/2` accepts only `:name`;
 put matching flags on the regex itself.
 
 If a required reviewer option is missing, `Eval.judge/1`,
-`Judge.output_validator/1` and `Judge.approver/1` report its name in
-`KeyError.key`. Their missing-option exceptions omit the configuration.
+`Judge.output_validator/1` and `Judge.approver/1` raise `ArgumentError`
+naming it, for example `missing required Eval.judge options: [:model]`. The
+message omits the configuration.
 
 If CI requires a score for each successful target run, configure at least one
 evaluator and check `report.summary.all_skipped_runs == 0` alongside your
@@ -412,9 +412,8 @@ with 400 input tokens marked unavailable give a suite subtotal of
 `8 (partial) in`. The second result still contains 400 for inspection.
 When all rows have unknown coverage, the numeric subtotal is zero and the
 console shows `unknown`. Formatting a previously saved summary uses the
-subtotals recorded at the time. If you rebuild an older summary from Eval
-rows that predate `token_coverage`, treat a retained count as partial and
-a missing count as unknown.
+subtotals recorded at the time. `Eval.Report` does not read results or
+summaries saved by 2.x, which predate `token_coverage`.
 
 Coverage is evaluated once per run. If the same run combines the eight
 reported tokens and the 400 from the old history, it supplies one partial

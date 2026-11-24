@@ -144,7 +144,7 @@ defmodule ExAgent.Scenarios.MCPHTTPAuthorityTest do
              Server.chat(server, "go")
 
     assert length(effects(ctx.remote)) == 1
-    assert {:error, %CheckpointError{}} = Server.chat(server, "must not replay")
+    assert {:error, :checkpoint_pending} = Server.chat(server, "must not replay")
     Agent.update(store, fn {_, saves} -> {:ok, saves} end)
     assert :ok = Server.checkpoint(server)
     assert :ok = Server.checkpoint(server)

@@ -30,14 +30,14 @@ Each fresh consumer keeps `commands.jsonl`, dependency/build/probe logs,
 cleanup. It is evidence for the stated profile, not a golden count or future gate.
 
 The recipe is experimental and loopback-only. Read
-[`docs/development/otlp-transport.md`](../../../docs/development/otlp-transport.md)
+[`docs/development/otlp-transport.md`](../../../docs/archive/2026-v2-development/otlp-transport.md)
 for public APIs, byte/callback/cleanup limits, warnings and remaining gates.
 # Disposable VM continuation
 
 The new opt-in `run_isolated.py` uses the same tooling arguments as `run.py` and
 adds a physical ExAgent source freeze. It exercises actual Test-model run/tool,
 persisted approval/resume through public codecs, and a shared one-VM admission
-gate. See [the ownership contract](../../../docs/development/otlp-isolated-transport.md).
+gate. See [the ownership contract](../../../docs/guides/recipes/otlp-isolated-transport.md).
 The original `receipt-2026-10-01.json` remains the earlier gRPC experiment.
 The packaged recipe lives under `examples/otlp_transport/`; the new
 `receipt-isolated-2026-10-01.json` records8 cases, C7 pause/resume and3 measured cycles.

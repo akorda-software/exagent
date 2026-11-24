@@ -51,7 +51,6 @@ defmodule ExAgent.Eval do
   alias ExAgent.Message
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Tool.OutputLimit
-  require Logger
 
   # Fields read from the target result by result/2. Output is carried separately.
   @report_fields [:status, :usage, :usage_status, :request_count, :tool_calls, :cost_cents]
@@ -122,9 +121,8 @@ defmodule ExAgent.Eval do
   map metadata and a keyword list of run options. Evaluator names identify metrics in the report.
   Before starting any attempts, Eval checks that each evaluator has a binary
   name, a one-argument function and a numeric threshold from 0 through 1.
-  Invalid evaluator definitions raise `ArgumentError`.
-  Repeated evaluator names pool their scores and log one warning per run.
-  Give each criterion its own `:name` to measure it separately.
+  Invalid evaluator definitions and repeated evaluator names raise
+  `ArgumentError`: give each criterion its own `:name`.
 
   Without evaluators, workers discard unused target history before completed
   cases wait for an earlier case. With evaluators, scoring starts after the
@@ -167,7 +165,7 @@ defmodule ExAgent.Eval do
       do: raise(ArgumentError, "target must be an agent or a function of (input, run_opts)")
 
     if is_struct(target, ExAgent), do: Enum.each(cases, &validate_case_options!(&1, run_opts))
-    warn_duplicate_evaluators(evaluators)
+    unique_evaluators!(evaluators)
     runs = for c <- cases, attempt <- 1..repeat, do: {c, attempt}
 
     # Unlinked tasks: a process the target links to and that crashes must not
@@ -206,28 +204,16 @@ defmodule ExAgent.Eval do
             "invalid run options for case #{inspect(c.name)}: #{Exception.message(e)}"
   end
 
-  defp validate_options!(opts, caller, keys) do
-    unless Keyword.keyword?(opts),
-      do: raise(ArgumentError, "#{caller} options must be a keyword list")
+  defp validate_options!(opts, caller, keys), do: ExAgent.Options.validate!(opts, caller, keys)
 
-    case Keyword.validate(opts, keys) do
-      {:ok, _} ->
-        :ok
-
-      {:error, invalid} ->
-        raise ArgumentError, "unknown or duplicate #{caller} options: #{inspect(invalid)}"
-    end
-  end
-
-  defp warn_duplicate_evaluators(evaluators) do
+  defp unique_evaluators!(evaluators) do
     duplicates =
       for {name, count} <- Enum.frequencies_by(evaluators, & &1.name), count > 1, do: name
 
     if duplicates != [] do
-      Logger.warning(fn ->
-        "ExAgent.Eval groups scores for repeated evaluator names #{inspect(Enum.sort(duplicates))}. " <>
-          "Give each criterion a distinct :name to report it separately."
-      end)
+      raise ArgumentError,
+            "evaluator names must be unique, repeated: #{inspect(Enum.sort(duplicates))}. " <>
+              "Give each criterion a distinct :name"
     end
   end
 
@@ -816,22 +802,16 @@ defmodule ExAgent.Eval do
   """
   @spec judge(keyword()) :: Evaluator.t()
   def judge(opts) do
-    validate_options!(opts, "Eval.judge", [
-      :model,
-      :criteria,
-      :model_settings,
-      :max_transcript_bytes,
-      :step,
-      :name
-    ])
+    label = "Eval.judge"
+    keys = [:model, :criteria, :model_settings, :max_transcript_bytes, :step, :name]
+    ExAgent.Options.validate!(opts, label, keys, [:model, :criteria])
 
-    {model, settings, criteria} = ExAgent.Judge.reviewer_options!(opts, :criteria)
+    {model, settings, criteria} = ExAgent.Judge.reviewer_options!(opts, :criteria, label)
     max_bytes = Keyword.get(opts, :max_transcript_bytes, 16_000)
-    step = step_option!(opts, "Eval.judge")
+    step = step_option!(opts, label)
     transcript_label = if step, do: "Transcript of one workflow step only", else: "Run transcript"
-
-    unless is_integer(max_bytes) and max_bytes >= 1_024,
-      do: raise(ArgumentError, "max_transcript_bytes must be an integer >= 1024")
+    bytes? = is_integer(max_bytes) and max_bytes >= 1_024
+    ExAgent.Options.check!(bytes?, label, :max_transcript_bytes, "an integer of at least 1024")
 
     reviewer =
       ExAgent.new(

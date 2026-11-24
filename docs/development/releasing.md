@@ -1,7 +1,7 @@
 # Publicar ExAgent en Hex
 
 La versión2.0.0 ya está publicada: [release](https://github.com/akorda-software/exagent/releases/tag/v2.0.0),
-[Hex](https://hex.pm/packages/exagent/2.0.0) y [recibo](../orchestration/2026-10-01-v2-codex/RELEASE-PUBLICATION.md).
+[Hex](https://hex.pm/packages/exagent/2.0.0) y [recibo](../archive/orchestration/2026-10-01-v2-codex/RELEASE-PUBLICATION.md).
 Por decisión
 2026-10-04 se trabaja directamente en `main`: commit/push de cambios verificados,
 sin una PR obligatoria. Publicar una release estable en GitHub activa la subida

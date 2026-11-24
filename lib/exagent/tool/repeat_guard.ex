@@ -51,6 +51,7 @@ defmodule ExAgent.Tool.RepeatGuard do
   use ExAgent.Capability
 
   alias ExAgent.Message.{Part, Request, Response}
+  alias ExAgent.Options
   alias ExAgent.Tool.Selection
 
   defstruct warn_at: 3, tools: :all
@@ -63,8 +64,7 @@ defmodule ExAgent.Tool.RepeatGuard do
   @doc "Build a guard. Duplicate options or invalid field values raise `ArgumentError`."
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
-    fields = ExAgent.Options.unique(opts, "Tool.RepeatGuard")
-    __MODULE__ |> struct!(fields) |> validate!()
+    __MODULE__ |> Options.struct!(opts, "Tool.RepeatGuard") |> validate!()
   end
 
   @impl true
@@ -224,9 +224,16 @@ defmodule ExAgent.Tool.RepeatGuard do
   end
 
   defp validate!(%__MODULE__{warn_at: warn_at, tools: tools} = guard) do
-    unless is_integer(warn_at) and warn_at >= 2 and Selection.valid?(tools),
-      do: raise(ArgumentError, "invalid ExAgent.Tool.RepeatGuard options")
+    label = "Tool.RepeatGuard"
 
+    Options.check!(
+      is_integer(warn_at) and warn_at >= 2,
+      label,
+      :warn_at,
+      "an integer of at least 2"
+    )
+
+    Options.check!(Selection.valid?(tools), label, :tools, Selection.expectation())
     guard
   end
 end

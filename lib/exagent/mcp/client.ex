@@ -71,6 +71,7 @@ defmodule ExAgent.MCP.Client do
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
   @default_timeout 5_000
+  @stdio_protocol_version "2024-11-05"
   @default_max_pending 128
   @default_max_frame_bytes 8_388_608
   @stdio_unix_env ~w(HOME LANG LC_ALL LC_CTYPE LOGNAME PATH SHELL TERM TMPDIR USER)c
@@ -152,9 +153,17 @@ defmodule ExAgent.MCP.Client do
       Headers, credentials, Finch names, PIDs and session IDs are never in this
       binding. Missing binding leaves ordinary IO usable but durable execution
       fails before model/tool IO; invalid explicit binding rejects startup.
+
+  Options are checked per transport before anything starts: an unknown option,
+  an option of the other transport (for example `:url` with stdio or `:env`
+  with `:streamable_http`), a duplicate, or a missing `:command` (stdio) or
+  `:url`/`:finch` (HTTP) raises `ArgumentError` naming the keys. Stdio
+  negotiates MCP `2024-11-05`; the protocol version is not an option.
+  Invalid option values are returned as `{:error, reason}` by `start_link/1`.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
+    options!(opts)
     name = Keyword.get(opts, :name)
 
     case GenServer.start_link(__MODULE__, opts, name: name) do
@@ -174,6 +183,36 @@ defmodule ExAgent.MCP.Client do
 
       other ->
         other
+    end
+  end
+
+  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding)a
+  @stdio_options ~w(command args env environment_policy cd)a
+
+  # Each transport accepts its own options; one of the other transport is
+  # rejected like an unknown one, before any process or connection starts.
+  defp options!(opts) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "MCP.Client options must be a keyword list")
+
+    case Keyword.get(opts, :transport) do
+      :streamable_http ->
+        allowed = @common_options ++ HTTP.option_keys()
+        ExAgent.Options.validate!(opts, "MCP.Client (streamable_http)", allowed, [:url, :finch])
+
+      nil ->
+        allowed = @common_options ++ @stdio_options
+        ExAgent.Options.validate!(opts, "MCP.Client (stdio)", allowed, [:command])
+
+      {send_fun, _ref} when is_function(send_fun, 2) ->
+        ExAgent.Options.validate!(opts, "MCP.Client (stdio)", @common_options ++ @stdio_options)
+
+      _ ->
+        ExAgent.Options.invalid!(
+          "MCP.Client",
+          :transport,
+          "nil (stdio), :streamable_http or a {send_fun, ref} test seam"
+        )
     end
   end
 
@@ -408,9 +447,9 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp handshake_params(opts) do
+  defp handshake_params(_opts) do
     %{
-      "protocolVersion" => Keyword.get(opts, :protocol_version, "2024-11-05"),
+      "protocolVersion" => @stdio_protocol_version,
       "capabilities" => %{},
       "clientInfo" => %{"name" => "exagent", "version" => ExAgent.MCP.Protocol.client_version()}
     }

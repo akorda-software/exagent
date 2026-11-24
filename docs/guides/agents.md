@@ -49,7 +49,7 @@ paths below are relative to `docs/guides/`; generated ExDoc pages are flattened.
 | Traces and mixed ReqLLM calls | `ExAgent.Observability.OpenTelemetry`, `ExAgent.Observability.ReqLLM.attach/1` | [Observability](observability.md) |
 | Long-lived tracing cleanup | Supervise `ExAgent.Observability.ReqLLM.Maintenance`; set a finite processor `max_exporter_restarts` when needed | [Observability](observability.md) |
 | ReqLLM metrics | `ReqLLM.attach(metrics: [models: [...]])`; host experimental API/SDK 0.6 and reader | [Observability](observability.md) |
-| Disposable native HTTP/gRPC export | Application-owned VM recipe with finite batch and deadline | [Isolated transport](../development/otlp-isolated-transport.md) |
+| Disposable native HTTP/gRPC export | Application-owned VM recipe with finite batch and deadline | [Isolated transport](recipes/otlp-isolated-transport.md) |
 | Offline verification | `%ExAgent.Models.Test{script: ...}` | [Testing](testing.md) |
 | Unexpected behavior | Sanitized reason + relevant boundary | [Troubleshooting](troubleshooting.md) |
 

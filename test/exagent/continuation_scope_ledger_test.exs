@@ -46,9 +46,6 @@ defmodule ExAgent.ContinuationScopeLedgerTest do
     assert {:ok, %{requests: 1, batches: %{"l" => 1}}} =
              ExAgent.Continuation.ScopeLedger.node_position(encoded, "leaf")
 
-    # A root-only consumer must continue failing closed.
-    assert {:error, :unsupported_continuation_tree} = ExecutionScope.export(root)
-
     owner = self()
 
     {r2, c2, l2, s2, _} =

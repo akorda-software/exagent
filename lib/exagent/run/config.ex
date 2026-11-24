@@ -1,0 +1,180 @@
+defmodule ExAgent.Run.Config do
+  @moduledoc false
+  # Static configuration boundary of agent definitions and run options. Each
+  # check runs before any IO and fails with ArgumentError in the format of
+  # ExAgent.Options. RunError is reserved for operational failures and for facts
+  # only known while running (model profile, tools selected by hooks).
+
+  alias ExAgent.{ModelSettings, Options, Permissions, Retention, Tool, UsageLimits}
+  alias ExAgent.Message.Part
+  alias ExAgent.Observability.OpenTelemetry
+
+  @definition "ExAgent.new"
+  @retention "an integer from 1 to 67108864"
+
+  @doc false
+  # Checks a whole definition. new/1 runs it after building the struct; the run
+  # boundary runs it again because map updates can bypass new/1.
+  def definition!(%ExAgent{} = agent) do
+    check!(is_struct(agent.model), :model, "a model struct or a resolvable model spec")
+    check!(instructions?(agent.instructions), :instructions, "a string or a list of strings")
+    output!(agent.output_type, agent.output_mode)
+    check!(tools?(agent.tools), :tools, "a list of %ExAgent.Tool{} structs")
+    Enum.each(agent.tools, &Tool.validate_execution!/1)
+    check!(is_struct(agent.settings, ModelSettings), :model_settings, "model settings")
+    check!(integer?(agent.output_retries, 0), :output_retries, "a non-negative integer")
+    check!(integer?(agent.tool_timeout, 1), :tool_timeout, "a positive integer")
+    check!(integer?(agent.max_steps, 1), :max_steps, "a positive integer")
+    check!(agent.on_max_steps in [:error, :final], :on_max_steps, ":error or :final")
+    check!(Retention.limit?(agent.max_payload_bytes), :max_payload_bytes, @retention)
+    check!(Retention.limit?(agent.max_history_bytes), :max_history_bytes, @retention)
+    usage_limits!(agent.usage_limits)
+
+    check!(
+      is_list(agent.capabilities) and Enum.all?(agent.capabilities, &capability?/1),
+      :capabilities,
+      "a list of loaded capability modules or capability structs"
+    )
+
+    check!(
+      is_list(agent.output_validators) and Enum.all?(agent.output_validators, &is_function(&1, 2)),
+      :output_validators,
+      "a list of two-argument functions"
+    )
+
+    check!(is_nil(agent.name) or is_binary(agent.name), :name, "nil or a string")
+    check!(observability?(agent.observability), :observability, observability())
+    agent
+  end
+
+  def definition!(_other),
+    do: raise(ArgumentError, "expected an %ExAgent{} agent definition built with ExAgent.new/1")
+
+  @doc false
+  def instructions(nil), do: []
+  def instructions(text) when is_binary(text), do: [%Part.System{content: text}]
+
+  def instructions(list) when is_list(list) do
+    check!(Enum.all?(list, &is_binary/1), :instructions, "a string or a list of strings")
+    Enum.map(list, &%Part.System{content: &1})
+  end
+
+  def instructions(_other),
+    do: Options.invalid!(@definition, :instructions, "a string or a list of strings")
+
+  @doc false
+  # Model settings as given to new/1 or to a run: a keyword list, a map or a
+  # settings struct with the fields of ExAgent.ModelSettings.
+  def settings!(settings), do: ModelSettings.new(settings)
+
+  @doc false
+  def run_options!(opts, label \\ "run", required \\ []) do
+    run = Options.validate!(opts, label, run_option_keys(), required)
+    ExAgent.Message.validate_history_option!(Keyword.get(run, :message_history, []))
+
+    for key <- [:max_payload_bytes, :max_history_bytes],
+        Keyword.has_key?(run, key),
+        do: Options.check!(Retention.limit?(run[key]), label, key, @retention)
+
+    if Keyword.has_key?(run, :model_settings), do: settings!(run[:model_settings])
+
+    optional!(run, label, :stream_text, &is_boolean/1, "a boolean")
+    estimate = &(is_function(&1, 1) or is_function(&1, 2))
+    optional!(run, label, :estimate_cost, estimate, "a function of arity 1 or 2")
+    optional!(run, label, :deadline, &is_integer/1, "absolute monotonic milliseconds")
+    optional!(run, label, :max_concurrent_requests, &integer?(&1, 1), "a positive integer")
+    optional!(run, label, :on_progress, &is_function(&1, 1), "a function of arity 1")
+    optional!(run, label, :permissions, &is_struct(&1, Permissions), "an ExAgent.Permissions")
+    optional!(run, label, :approve, &is_function(&1, 1), "a function of arity 1")
+    optional!(run, label, :observability, &observability?/1, observability())
+    optional!(run, label, :continuation, &is_map/1, "a continuation configuration map")
+
+    if :continuation in required and is_nil(run[:continuation]),
+      do: Options.invalid!(label, :continuation, "a continuation configuration map")
+
+    unless is_nil(run[:approve]) or is_nil(run[:continuation]) do
+      Options.invalid!(
+        label,
+        :approve,
+        "no callback with :continuation, which persists :ask decisions for ExAgent.Continuation.decide/4"
+      )
+    end
+
+    opts
+  end
+
+  @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
+                  stream_text estimate_cost deadline max_concurrent_requests on_progress
+                  observability trace_context permissions approve continuation)a
+  # Internal plumbing of Server, run_child/4 and streams, outside the
+  # documented options.
+  @internal_options ~w(on_event run_id prepend_instructions parent_context
+                       observability_operation)a
+
+  defp run_option_keys, do: @run_options ++ @internal_options
+
+  defp output!(:text, :tool), do: :ok
+
+  defp output!(:text, :native),
+    do:
+      Options.invalid!(
+        @definition,
+        :output_mode,
+        ":tool for text output (:native needs an Ecto schema :output)"
+      )
+
+  defp output!(output, mode) when mode in [:tool, :native] do
+    check!(
+      is_atom(output) and output not in [nil, true, false] and Code.ensure_loaded?(output) and
+        function_exported?(output, :__schema__, 1),
+      :output,
+      ":text or an Ecto schema module"
+    )
+  end
+
+  defp output!(_output, _mode),
+    do: Options.invalid!(@definition, :output_mode, ":tool or :native")
+
+  defp usage_limits!(limits) do
+    case UsageLimits.validate(limits) do
+      :ok ->
+        :ok
+
+      {:error, {:invalid_usage_limit, field}} ->
+        Options.invalid!(
+          @definition,
+          :usage_limits,
+          "a valid #{inspect(field)} in ExAgent.UsageLimits"
+        )
+
+      {:error, _} ->
+        Options.invalid!(@definition, :usage_limits, "nil or an ExAgent.UsageLimits struct")
+    end
+  end
+
+  defp instructions?(list),
+    do:
+      is_list(list) and
+        Enum.all?(list, &match?(%Part.System{content: text} when is_binary(text), &1))
+
+  defp tools?(tools), do: is_list(tools) and Enum.all?(tools, &is_struct(&1, Tool))
+
+  defp capability?(module) when is_atom(module) and module not in [nil, true, false],
+    do: Code.ensure_loaded?(module)
+
+  defp capability?(capability), do: is_struct(capability)
+
+  defp observability?(config), do: config in [nil, false] or is_struct(config, OpenTelemetry)
+  defp observability, do: "nil, false or an ExAgent.Observability.OpenTelemetry configuration"
+
+  defp integer?(value, minimum), do: is_integer(value) and value >= minimum
+
+  defp optional!(opts, label, key, valid?, expectation) do
+    case Keyword.get(opts, key) do
+      nil -> :ok
+      value -> Options.check!(valid?.(value), label, key, expectation)
+    end
+  end
+
+  defp check!(valid?, key, expectation), do: Options.check!(valid?, @definition, key, expectation)
+end

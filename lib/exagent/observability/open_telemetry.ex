@@ -97,22 +97,28 @@ defmodule ExAgent.Observability.OpenTelemetry do
     defstruct [:span, :context, :watcher, :kind]
   end
 
-  @doc "Build an opt-in instrumentation configuration without changing the SDK."
+  @doc """
+  Build an opt-in instrumentation configuration without changing the SDK.
+  Unknown or duplicate options and invalid values raise `ArgumentError`, which
+  names the option without its value.
+  """
   def new(opts \\ []) do
-    config = struct!(__MODULE__, opts)
-
-    unless is_boolean(config.content) and
-             (not config.content or is_function(config.redact, 2)) and
-             (is_nil(config.redact) or is_function(config.redact, 2)) and
-             is_integer(config.max_content_bytes) and config.max_content_bytes in 1..65_536 and
-             is_integer(config.max_content_input_bytes) and
-             config.max_content_input_bytes in 1..1_048_576 and
-             (is_nil(config.tracer) or is_tuple(config.tracer)) do
-      raise ArgumentError, "invalid OpenTelemetry instrumentation options"
-    end
-
+    label = "Observability.OpenTelemetry"
+    config = ExAgent.Options.struct!(__MODULE__, opts, label)
+    check = &ExAgent.Options.check!(&1, label, &2, &3)
+    check.(is_boolean(config.content), :content, "a boolean")
+    redact? = is_nil(config.redact) or is_function(config.redact, 2)
+    check.(redact? and (not config.content or not is_nil(config.redact)), :redact, redact())
+    bytes? = is_integer(config.max_content_bytes) and config.max_content_bytes in 1..65_536
+    check.(bytes?, :max_content_bytes, "an integer from 1 to 65536")
+    input = config.max_content_input_bytes
+    input? = is_integer(input) and input in 1..1_048_576
+    check.(input?, :max_content_input_bytes, "an integer from 1 to 1048576")
+    check.(is_nil(config.tracer) or is_tuple(config.tracer), :tracer, "nil or a native tracer")
     config
   end
+
+  defp redact, do: "a function of arity 2 (required with content: true)"
 
   @doc "Capture a runtime-only span context; baggage and arbitrary context values are excluded."
   def capture_context do

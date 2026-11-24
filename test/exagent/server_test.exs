@@ -137,7 +137,7 @@ defmodule ExAgent.ServerTest do
     end
   end
 
-  test "synchronous controls return an unconfirmed result for a dead Server" do
+  test "synchronous controls report an absent Server as unavailable and a lost reply as unconfirmed" do
     {server, ref} = spawn_monitor(fn -> :ok end)
     assert_receive {:DOWN, ^ref, :process, ^server, :normal}
 
@@ -149,7 +149,27 @@ defmodule ExAgent.ServerTest do
           {:reset, []},
           {:checkpoint, []}
         ] do
-      assert apply(Server, operation, [server | args]) == {:error, :result_unconfirmed}
+      assert apply(Server, operation, [server | args]) == {:error, :unavailable}
+      assert apply(Server, operation, [__MODULE__.Unregistered | args]) == {:error, :unavailable}
+      assert apply(Server, operation, [lost_reply() | args]) == {:error, :result_unconfirmed}
+      assert_receive {:lost_reply, _request}
+    end
+  end
+
+  test "start option values raise in the caller without echoing them" do
+    agent = ExAgent.new(model: %Test{})
+
+    for {opts, key} <- [
+          {[agent: "secret-agent"], :agent},
+          {[agent: agent, agent_id: 42], :agent_id},
+          {[agent: agent, max_pending: -1], :max_pending},
+          {[agent: agent, max_input_bytes: 0], :max_input_bytes},
+          {[agent: agent, metadata: "secret-metadata"], :metadata},
+          {[agent: agent, continuation: %{secret: "value"}], :continuation}
+        ] do
+      error = assert_raise ArgumentError, fn -> Server.start_link(opts) end
+      assert error.message =~ "invalid Server option #{inspect(key)}:"
+      refute error.message =~ "secret"
     end
   end
 
@@ -165,13 +185,30 @@ defmodule ExAgent.ServerTest do
       assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^request_id}}
     end
 
-    test "asynchronous calls return an unconfirmed delivery without the submitted data" do
+    test "asynchronous calls name the request of an unconfirmed delivery without its data" do
       {server, ref} = spawn_monitor(fn -> :ok end)
       assert_receive {:DOWN, ^ref, :process, ^server, :normal}
+      opts = [deps: %{private: "value"}]
 
       for operation <- [:send_message, :steer, :stream] do
-        assert {:error, :delivery_unconfirmed} =
-                 apply(Server, operation, [server, "private prompt", [deps: %{private: "value"}]])
+        assert {:error, :unavailable} = apply(Server, operation, [server, "private prompt", opts])
+
+        assert {:error, {:delivery_unconfirmed, id}} =
+                 apply(Server, operation, [lost_reply(), "private prompt", opts])
+
+        assert_receive {:lost_reply, {^operation, "private prompt", sent}}
+        assert "req_" <> _ = id
+        assert sent[:request_id] == id
+
+        assert {:error, {:delivery_unconfirmed, "mine"}} =
+                 apply(Server, operation, [lost_reply(), "p", [request_id: "mine"]])
+
+        assert_receive {:lost_reply, _}
+
+        assert {:error, :invalid_request_id} =
+                 apply(Server, operation, [lost_reply(), "p", [request_id: <<255>>]])
+
+        refute_received {:lost_reply, _}
       end
     end
   end
@@ -500,5 +537,22 @@ defmodule ExAgent.ServerTest do
     after
       1000 -> flunk("Server did not publish a terminal event")
     end
+  end
+
+  # Receives one call, reports it and exits without replying.
+  defp lost_reply do
+    owner = self()
+
+    spawn(fn ->
+      receive do
+        {:"$gen_call", _from, {:observed, request, _context}} ->
+          send(owner, {:lost_reply, request})
+
+        {:"$gen_call", _from, request} ->
+          send(owner, {:lost_reply, request})
+      end
+
+      exit(:lost)
+    end)
   end
 end

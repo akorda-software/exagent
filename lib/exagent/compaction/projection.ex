@@ -78,23 +78,6 @@ defmodule ExAgent.Compaction.Projection do
 
   defp continuation?(_), do: false
 
-  def partition(messages, keep) do
-    with {:ok, old_indices} <- old_indices(messages, keep) do
-      old = MapSet.new(old_indices)
-
-      {old, retained} =
-        messages
-        |> Enum.with_index()
-        |> Enum.split_with(fn {_message, index} -> MapSet.member?(old, index) end)
-
-      {:ok, Enum.map(old, &elem(&1, 0)), Enum.map(retained, &elem(&1, 0))}
-    end
-  end
-
-  def old_indices(messages, keep) do
-    with {:ok, {_prefix_length, indices}} <- summary_window(messages, keep), do: {:ok, indices}
-  end
-
   # Return the length of the prefix that stays before the summary and the
   # absolute positions it replaces. A single summary cannot span a group that
   # carries both original instructions and conversation without moving facts.

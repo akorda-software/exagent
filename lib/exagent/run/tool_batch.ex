@@ -1,0 +1,506 @@
+defmodule ExAgent.Run.ToolBatch do
+  @moduledoc false
+  # Tool batch dispatch: all-or-nothing admission, parallel/exclusive groups,
+  # owner/producer protocol, progress while in flight, settlement and pause.
+
+  alias ExAgent.Tool
+  alias ExAgent.Message.Request
+  alias ExAgent.ExecutionScope
+  alias ExAgent.Retention
+  alias ExAgent.Observability.OpenTelemetry, as: Observability
+  alias ExAgent.Run
+  alias ExAgent.Run.{Loop, Output, Result, ToolExecution}
+
+  def handle_tool_calls(tool_calls, %Run{} = state) do
+    output_names = MapSet.new(state.params.output_tools, & &1.name)
+
+    case Enum.split_with(tool_calls, &MapSet.member?(output_names, &1.tool_name)) do
+      # The model occasionally emits MORE than one output call in one response.
+      # Only the first is processed; the rest must still get ToolReturns so the
+      # assistant→tool_result pairing stays 1:1 and the history replays cleanly
+      # on the next provider request (OpenAI/Anthropic reject mismatched pairs).
+      {[output_call | extra_output_calls], siblings} ->
+        Output.handle_output_call(output_call, extra_output_calls ++ siblings, state)
+
+      # Derived from the step, not the request flag, so a response recovered
+      # after a crash is guarded too.
+      {[], fn_calls} ->
+        if Loop.final_step?(state) do
+          Run.fail_before_tools(state, fn_calls, {:max_steps_exceeded, state.max_steps})
+        else
+          execute_tool_calls(fn_calls, state)
+        end
+    end
+  end
+
+  defp execute_tool_calls(fn_calls, state) do
+    case check_tool_calls_limit(state, length(fn_calls)) do
+      :ok ->
+        {parts, controls, state} = execute_function_tools(fn_calls, state)
+
+        {parts, checkpoint_error} =
+          ExAgent.Continuation.Writer.settle(state.continuation, state, parts)
+
+        inputs =
+          Enum.zip(parts, controls)
+          |> Enum.map(fn {part, {retry, error}} ->
+            {part.tool_name, part.status, retry, error}
+          end)
+
+        limits = ExAgent.Continuation.ToolEvidence.batch(state)["limits"]
+
+        {retries, error} =
+          ExAgent.Continuation.ToolEvidence.reduce(inputs, state.tool_retries, limits)
+
+        resolution =
+          ExAgent.Continuation.Writer.tool_resolution(
+            state.continuation,
+            state,
+            parts,
+            controls,
+            checkpoint_error
+          )
+
+        resolution_error =
+          case resolution do
+            :ok -> nil
+            {:error, reason} -> reason
+          end
+
+        error = error || checkpoint_error || resolution_error
+
+        state =
+          Enum.reduce(parts, state, fn part, st ->
+            %{st | usage: Result.merge_usage(st.usage, part.usage)}
+          end)
+
+        state = %{
+          state
+          | tool_calls: state.tool_calls + length(fn_calls),
+            tool_retries: retries
+        }
+
+        cond do
+          error ->
+            Run.fail(
+              Run.append_returns(state, Enum.reject(parts, &(&1.status == :pending))),
+              error
+            )
+
+          Enum.any?(parts, &(&1.status == :pending)) ->
+            pause_run(state, parts)
+
+          true ->
+            case consume_tool_batch(state) do
+              :ok ->
+                state = Run.append_returns(%{state | continuation_frame: nil}, parts)
+                Loop.drive(state)
+
+              {:error, reason} ->
+                Run.fail(state, reason)
+            end
+        end
+
+      {:error, reason} ->
+        Run.fail_before_tools(state, fn_calls, reason)
+    end
+  end
+
+  defp check_tool_calls_limit(%{continuation_frame: %{"cursor" => "batch"}} = state, _),
+    do: ExecutionScope.check_reserved_tools(state.execution_scope, state.model_request_id)
+
+  defp check_tool_calls_limit(state, incoming) do
+    if state.continuation,
+      do: ExAgent.Continuation.Writer.batch(state.continuation, state),
+      else: ExecutionScope.admit_tools(state.execution_scope, state.model_request_id, incoming)
+  end
+
+  defp consume_tool_batch(%Run{continuation_version: durable_version} = state)
+       when durable_version in [10, 11],
+       do: ExAgent.Continuation.Writer.consume10(state.continuation, state, "batch_consume")
+
+  defp consume_tool_batch(_), do: :ok
+
+  defp pause_run(state, parts) do
+    state = Result.refresh_scope(state)
+
+    case ExAgent.Continuation.Writer.pause(state.continuation, state, parts) do
+      {:ok, reference} ->
+        reference = Map.put(reference, :attempt_id, state.attempt_id)
+        paused = Result.result(nil, state, :paused) |> Map.put(:continuation, reference)
+        Result.notify_progress(state, paused)
+
+        if is_nil(state.parent_run_id),
+          do: Run.emit(state, :approval_requested, %{continuation: reference})
+
+        {:ok, paused}
+
+      {:error, reason} ->
+        Run.fail(state, reason)
+    end
+  end
+
+  # All admitted outcomes are collected before deciding whether to continue.
+  # A task publishes its successful effect before running fallible after-hooks,
+  # so even a timeout in that hook cannot erase the completed operation.
+  defp execute_function_tools(calls, %Run{} = state) do
+    base_ctx = Run.build_context(state)
+    owner = self()
+    batch_ref = make_ref()
+    state = batch_progress(state, calls, %{})
+    batch_started = System.monotonic_time()
+
+    {producer, monitor} =
+      Process.spawn(
+        fn ->
+          Process.flag(:trap_exit, true)
+
+          if state.continuation_version not in [10, 11],
+            do: ExecutionScope.watch_worker(state.execution_scope)
+
+          results =
+            ExAgent.Continuation.Worker.run(state, :producer, nil, fn ->
+              execute_call =
+                fn call ->
+                  ExAgent.Continuation.Worker.run(state, :tool, call.tool_call_id, fn ->
+                    start = System.monotonic_time()
+
+                    outcome =
+                      try do
+                        watched =
+                          if state.continuation_version in [10, 11],
+                            do: {:ok, nil},
+                            else: ExecutionScope.watch_worker(state.execution_scope)
+
+                        case watched do
+                          {:ok, _guardian} ->
+                            attrs =
+                              Map.put(
+                                Observability.ids(state),
+                                "exagent.tool_call_id",
+                                Observability.label(call.tool_call_id)
+                              )
+
+                            Observability.around(
+                              state.observability,
+                              :tool,
+                              attrs,
+                              state.trace_context,
+                              fn operation ->
+                                ctx = %{
+                                  base_ctx
+                                  | trace_context: Observability.context(operation)
+                                }
+
+                                outcome =
+                                  ToolExecution.run_tool_raw(
+                                    call,
+                                    ctx,
+                                    state,
+                                    owner,
+                                    batch_ref,
+                                    operation
+                                  )
+
+                                {part, _, _} = outcome
+
+                                if part.status == :succeeded,
+                                  do: Observability.content(operation, :output, part.content)
+
+                                outcome
+                              end
+                            )
+
+                          {:error, reason} ->
+                            {ToolExecution.tool_return(
+                               call,
+                               :not_executed,
+                               ToolExecution.reason_msg(reason)
+                             ), false, reason}
+                        end
+                      catch
+                        kind, reason ->
+                          {ToolExecution.interrupted_return(call), false,
+                           {:tool_execution_failed, call.tool_name, {kind, reason}}}
+                      end
+
+                    {Retention.tool_outcome(outcome, state.tool_return_bytes),
+                     System.monotonic_time() - start}
+                  end)
+                end
+
+              try do
+                # Consecutive parallel calls share a concurrent group; an
+                # exclusive tool runs alone, as a barrier between groups.
+                calls
+                |> tool_batch_groups(state)
+                |> Enum.flat_map(fn group ->
+                  run_tool_group(group, execute_call, state, owner, batch_ref)
+                end)
+              catch
+                kind, reason -> Enum.map(calls, &{{:exit, {kind, reason}}, &1})
+              end
+            end)
+
+          send(owner, {:exagent_batch, batch_ref, results})
+        end,
+        [:monitor]
+      )
+
+    watch_batch_owner(owner, producer)
+
+    {results, confirmed, state} =
+      try do
+        {results, confirmed, state, down?} =
+          await_tool_batch(batch_ref, monitor, calls, state, %{})
+
+        if state.continuation_version in [10, 11] do
+          unless down? do
+            receive do
+              {:DOWN, ^monitor, :process, ^producer, _} -> :ok
+            end
+          end
+
+          case ExAgent.Continuation.Writer.drain_node(state.continuation, state.run_id) do
+            :ok -> :ok
+            {:error, reason} -> throw({:exagent_retention, state, reason})
+          end
+        end
+
+        {results, confirmed, state}
+      after
+        Process.unlink(producer)
+        if Process.alive?(producer), do: Process.exit(producer, :kill)
+        Process.demonitor(monitor, [:flush])
+        flush_tool_batch(batch_ref)
+      end
+
+    batch_duration = System.monotonic_time() - batch_started
+
+    {parts, controls} =
+      Enum.reduce(results, {[], []}, fn {task_result, call}, {parts, controls} ->
+        {{part, retry?, error}, duration, duration_measured?} =
+          case task_result do
+            {:ok, {outcome, duration}} ->
+              {outcome, duration, true}
+
+            {:exit, reason} ->
+              part =
+                Map.get(confirmed, call.tool_call_id) ||
+                  case reason do
+                    :timeout ->
+                      ToolExecution.tool_return(
+                        call,
+                        :unknown,
+                        ToolExecution.reason_msg(:timeout)
+                      )
+
+                    _ ->
+                      ToolExecution.interrupted_return(call)
+                  end
+
+              {{part, false, {:tool_execution_failed, call.tool_name, {:exit, reason}}},
+               batch_duration, false}
+          end
+
+        Run.emit(state, :tool_call_finished, %{
+          tool_name: part.tool_name,
+          tool_call_id: part.tool_call_id,
+          success: part.status == :succeeded,
+          status: part.status,
+          duration_measured: duration_measured?,
+          duration_ms: System.convert_time_unit(duration, :native, :millisecond)
+        })
+
+        ExAgent.Telemetry.execute([:tool, :stop], %{duration: duration}, %{
+          tool_name: part.tool_name,
+          agent: state.agent.name,
+          status: part.status,
+          duration_measured: duration_measured?,
+          success: part.status == :succeeded
+        })
+
+        {parts ++ [part], controls ++ [{retry?, error}]}
+      end)
+
+    {parts, controls, state}
+  end
+
+  # Results stay in call order: groups preserve it, and run one after another.
+  defp tool_batch_groups(calls, state) do
+    calls
+    |> Enum.map(fn call ->
+      tool = ToolExecution.find_tool(state, call.tool_name)
+      {{call, tool_timeout(tool, state.tool_timeout)}, exclusive_tool?(tool)}
+    end)
+    |> Enum.chunk_while(
+      [],
+      fn
+        {entry, false}, [{_, false} | _] = group -> {:cont, [{entry, false} | group]}
+        {entry, exclusive}, [] -> {:cont, [{entry, exclusive}]}
+        {entry, exclusive}, group -> {:cont, tool_group(group), [{entry, exclusive}]}
+      end,
+      fn
+        [] -> {:cont, []}
+        group -> {:cont, tool_group(group), []}
+      end
+    )
+  end
+
+  defp tool_group(group), do: group |> Enum.reverse() |> Enum.map(&elem(&1, 0))
+
+  # Observe completed tasks as they arrive. Apply their results in model call
+  # order after the group finishes.
+  defp run_tool_group(entries, execute_call, state, owner, batch_ref) do
+    scope = state.execution_scope
+    max_timeout = entries |> Enum.map(&elem(&1, 1)) |> Enum.max()
+    longest = ExecutionScope.remaining_timeout(scope, max_timeout)
+    publish? = is_function(state.on_progress, 1) and is_nil(state.continuation)
+
+    outcomes =
+      entries
+      |> Task.async_stream(
+        fn {call, timeout} ->
+          # A later wave may have spent part of its deadline waiting for a slot.
+          limit = ExecutionScope.remaining_timeout(scope, timeout)
+          {call.tool_call_id, execute_timed_tool(call, execute_call, limit, longest)}
+        end,
+        ordered: false,
+        zip_input_on_exit: true,
+        timeout: longest,
+        on_timeout: :kill_task
+      )
+      |> Map.new(fn
+        {:ok, {id, {{part, _, _}, _} = result}} ->
+          if publish? and part.status != :pending,
+            do: send(owner, {:exagent_tool_settled, batch_ref, part})
+
+          {id, {:ok, result}}
+
+        {:exit, {{call, timeout}, :killed}} ->
+          reason =
+            if timeout < longest or ExecutionScope.remaining_timeout(scope, timeout) == 0,
+              do: :timeout,
+              else: :killed
+
+          {call.tool_call_id, {:exit, reason}}
+
+        {:exit, {{call, _timeout}, reason}} ->
+          {call.tool_call_id, {:exit, reason}}
+      end)
+
+    Enum.map(entries, fn {call, _timeout} ->
+      {Map.fetch!(outcomes, call.tool_call_id), call}
+    end)
+  end
+
+  # A shorter per-tool limit can stop a task even when it traps exits.
+  defp execute_timed_tool(call, execute_call, limit, longest) when limit < longest do
+    {:ok, timer} = :timer.kill_after(limit)
+
+    try do
+      execute_call.(call)
+    after
+      :timer.cancel(timer)
+    end
+  end
+
+  defp execute_timed_tool(call, execute_call, _limit, _longest), do: execute_call.(call)
+
+  defp tool_timeout(%Tool{timeout: timeout}, _default) when is_integer(timeout) and timeout > 0,
+    do: timeout
+
+  defp tool_timeout(_tool, default), do: default
+
+  defp exclusive_tool?(%Tool{concurrency: :exclusive}), do: true
+  defp exclusive_tool?(_tool), do: false
+
+  defp await_tool_batch(ref, monitor, calls, state, confirmed) do
+    receive do
+      {:exagent_tool_confirmed, ^ref, task, part, _effect_attempt, observed_usage} ->
+        persistence =
+          ExAgent.Continuation.Writer.observed_outcome(
+            state.continuation,
+            state,
+            part,
+            observed_usage
+          )
+
+        {part, persistence} =
+          case persistence do
+            {:omitted, retained, reason} -> {retained, {:error, reason}}
+            other -> {part, other}
+          end
+
+        confirmed = Map.put(confirmed, part.tool_call_id, part)
+        state = batch_progress(state, calls, confirmed)
+        send(task, {ref, :confirmed, part.tool_call_id, part, persistence})
+        await_tool_batch(ref, monitor, calls, state, confirmed)
+
+      {:exagent_tool_settled, ^ref, part} ->
+        case Map.get(confirmed, part.tool_call_id) do
+          ^part ->
+            await_tool_batch(ref, monitor, calls, state, confirmed)
+
+          _ ->
+            confirmed = Map.put(confirmed, part.tool_call_id, part)
+            state = batch_progress(state, calls, confirmed)
+            await_tool_batch(ref, monitor, calls, state, confirmed)
+        end
+
+      {:exagent_batch, ^ref, results} ->
+        {results, confirmed, state, false}
+
+      {:DOWN, ^monitor, :process, _, reason} ->
+        {Enum.map(calls, &{{:exit, reason}, &1}), confirmed, state, true}
+    end
+  end
+
+  defp flush_tool_batch(ref) do
+    receive do
+      {:exagent_tool_confirmed, ^ref, _, _, _, _} -> flush_tool_batch(ref)
+      {:exagent_tool_settled, ^ref, _} -> flush_tool_batch(ref)
+      {:exagent_batch, ^ref, _} -> flush_tool_batch(ref)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp watch_batch_owner(owner, producer) do
+    spawn(fn ->
+      owner_monitor = Process.monitor(owner)
+      producer_monitor = Process.monitor(producer)
+
+      receive do
+        {:DOWN, ^owner_monitor, :process, ^owner, _} -> Process.exit(producer, :kill)
+        {:DOWN, ^producer_monitor, :process, ^producer, _} -> :ok
+      end
+    end)
+  end
+
+  defp batch_progress(state, calls, confirmed) do
+    parts =
+      Enum.map(calls, fn call ->
+        Map.get(confirmed, call.tool_call_id) ||
+          ToolExecution.tool_return(call, :unknown, "Tool batch is still in flight")
+      end)
+
+    captured = Result.refresh_scope(state)
+
+    snapshot = %{
+      captured
+      | tool_calls: state.tool_calls + length(calls),
+        messages:
+          Run.append(state.messages, %Request{
+            parts: parts,
+            run_id: state.run_id,
+            timestamp: DateTime.utc_now()
+          })
+    }
+
+    Result.notify_progress(snapshot, Result.result(nil, snapshot, :running))
+    # Keep only accounting on the waiting owner. Provisional tool resolutions
+    # are a published projection, never appended repeatedly to canonical history.
+    %{state | scope_snapshot: captured.scope_snapshot, usage_status: captured.usage_status}
+  end
+end

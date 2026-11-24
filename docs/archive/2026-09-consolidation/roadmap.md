@@ -2,7 +2,7 @@
 
 > **Archivo cerrado de septiembre de 2026.** Conserva el seguimiento tal como
 > quedó tras la consolidación; contiene checklists y estados de fechas distintas.
-> La [hoja de ruta vigente](../../development/roadmap.md) es la fuente de prioridades.
+> La [hoja de ruta vigente](../2026-v2-development/roadmap-v2.md) es la fuente de prioridades.
 
 > Estado: **1.0 completo**. Las fases 0–6 (núcleo, runtime con estado,
 > persistencia, sesión, coordinación, robustez, producción + ecosistema) están
@@ -19,7 +19,7 @@ no presupone el estado de los consumidores externos ni permite omitir SemVer.
 La finalización histórica de 1.0 no certifica que estos criterios estén cerrados.
 
 La política y criterios completos están en las secciones 2.1–2.3 de
-[`DESIGN.md`](../../architecture/design.md). Este bloque tiene prioridad sobre ampliar funciones
+[`DESIGN.md`](../2026-v2-development/design-history.md). Este bloque tiene prioridad sobre ampliar funciones
 del apartado «Próximo»; no vuelve a abrir indiscriminadamente todo lo entregado.
 
 - [x] Documentar visión, compatibilidad por defecto, justificación de rupturas

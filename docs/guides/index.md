@@ -25,13 +25,13 @@ upgrading an application from 1.x.
 
 | Application need | Recipe |
 |---|---|
-| Persisted approval and queue wake-ups | [Continuation jobs](../development/continuation-jobs.md) |
-| Phoenix, LiveView and Oban | [Framework integrations](../development/framework-integrations.md) |
-| Durable sequences and selected specialists | [Coordination recipes](../development/coordination-recipes.md) |
-| External data supplied through a tool | [Retrieval](../development/external-retrieval.md) |
-| Resuming an approved MCP request | [MCP continuation binding](../development/mcp-continuation-binding.md) |
-| OTLP through a disposable exporter VM | [Isolated exporter](../development/otlp-isolated-transport.md) |
-| OTLP through an application-owned Collector | [Collector route](../development/otlp-collector-transport.md) |
+| Persisted approval and queue wake-ups | [Continuation jobs](recipes/continuation-jobs.md) |
+| Phoenix, LiveView and Oban | [Framework integrations](recipes/framework-integrations.md) |
+| Durable sequences and selected specialists | [Coordination recipes](recipes/coordination-recipes.md) |
+| External data supplied through a tool | [Retrieval](recipes/external-retrieval.md) |
+| Resuming an approved MCP request | [MCP continuation binding](recipes/mcp-continuation-binding.md) |
+| OTLP through a disposable exporter VM | [Isolated exporter](recipes/otlp-isolated-transport.md) |
+| OTLP through an application-owned Collector | [Collector route](recipes/otlp-collector-transport.md) |
 
 ## Find a contract
 

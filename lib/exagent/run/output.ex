@@ -1,0 +1,274 @@
+defmodule ExAgent.Run.Output do
+  @moduledoc false
+  # Output resolution: output configuration, native and output-tool
+  # validation, host output validators and corrective retries.
+
+  alias ExAgent.Tool
+  alias ExAgent.Message.Part
+  alias ExAgent.ExecutionScope
+  alias ExAgent.Observability.OpenTelemetry, as: Observability
+  alias ExAgent.Run
+  alias ExAgent.Run.{Loop, ToolExecution}
+
+  @output_tool_name "final_result"
+
+  # When output is an Ecto schema module, the model is forced to call an output
+  # tool whose args are the schema; we validate those args (retry on failure).
+  # For `:text` there's no output tool and free-text responses are allowed.
+  def output_config(%ExAgent{output_type: :text, output_mode: :tool}),
+    do: {:text, [], true, nil}
+
+  def output_config(%ExAgent{output_type: mod, output_mode: :native})
+      when is_atom(mod) and mod not in [:text, nil] do
+    {:native, [], true, %{json_schema: ExAgent.OutputSchema.json_schema(mod), module: mod}}
+  end
+
+  def output_config(%ExAgent{output_type: mod, output_mode: :tool}) when is_atom(mod) do
+    tool = %Tool{
+      name: @output_tool_name,
+      description: "Return the final answer as structured data.",
+      parameters_json_schema: ExAgent.OutputSchema.json_schema(mod),
+      kind: :output,
+      takes_ctx: false,
+      call: nil
+    }
+
+    {:tool, [tool], false, nil}
+  end
+
+  def output_config(_), do: raise(ArgumentError, "unsupported output mode or output type")
+
+  def prepare_request_output(%Run{params: %{output_mode: :native}} = state) do
+    case state.params do
+      %{output_object: %{json_schema: schema}, output_tools: []} when is_map(schema) ->
+        validator = state.prepared_output || Tool.new(name: @output_tool_name)
+
+        case Tool.prepare(%{validator | parameters_json_schema: schema}) do
+          {:ok, prepared} -> {:ok, %{state | prepared_output: prepared}}
+          {:error, {:invalid_tool_schema, errors}} -> {:error, {:invalid_output_schema, errors}}
+        end
+
+      _ ->
+        {:error, :invalid_output_configuration}
+    end
+  end
+
+  def prepare_request_output(state), do: {:ok, %{state | prepared_output: nil}}
+
+  def actionable_hint(%Run{params: %{output_tools: [_ | _]}}),
+    do: "Please call the #{@output_tool_name} tool to return your answer."
+
+  def actionable_hint(%Run{}), do: "Please respond."
+
+  def finalize_native(text, state) do
+    validation =
+      with {:ok, data} when is_map(data) <- Tool.JSON.decode_unique(text),
+           {:ok, ^data} <- Tool.validate_args(state.prepared_output, data) do
+        ExAgent.OutputSchema.validate(state.agent.output_type, data)
+      else
+        {:error, [_ | _] = errors} ->
+          {:error, errors}
+
+        _ ->
+          {:error, "Return a JSON object matching the output schema, without fences or repair."}
+      end
+
+    case validation do
+      {:ok, data} -> accept_output(data, state)
+      {:error, errors} -> retry_or_fail(state, errors)
+    end
+  end
+
+  # The model returned the structured output: validate it, then finalize. A
+  # `ToolReturn` is appended for the output call (plus stubs for any sibling
+  # function calls) so the message history stays replayable on the next turn.
+  def handle_output_call(
+        %Part.ToolCall{tool_call_id: id} = call,
+        siblings,
+        %Run{agent: %{output_type: mod}} = state
+      )
+      when is_atom(mod) and mod != :text do
+    attributes =
+      Observability.ids(state)
+      |> Map.merge(%{
+        "exagent.tool_call_id" => Observability.label(id),
+        "gen_ai.tool.call.id" => Observability.label(id),
+        "gen_ai.tool.name" => @output_tool_name,
+        "exagent.tool.kind" => "output"
+      })
+
+    validation =
+      Observability.around(
+        state.observability,
+        :tool,
+        attributes,
+        state.trace_context,
+        fn operation ->
+          with {:ok, args} <- ToolExecution.decode_args(call) do
+            Observability.content(operation, :input, args)
+            ExAgent.OutputSchema.validate(mod, args)
+          end
+        end
+      )
+
+    with {:ok, data} <- validation,
+         {:ok, data} <- check_output(data, state) do
+      parts = [
+        %Part.ToolReturn{tool_name: @output_tool_name, content: "ok", tool_call_id: id}
+        | Enum.map(siblings, &stub_return/1)
+      ]
+
+      case ExAgent.Continuation.Writer.output_resolution(
+             state.continuation,
+             state,
+             "succeeded",
+             parts,
+             data
+           ) do
+        :ok -> Run.succeed(data, Run.append_returns(state, parts))
+        {:error, reason} -> Run.fail(state, reason)
+      end
+    else
+      {:error, errors} ->
+        retry = %Part.Retry{
+          content: ToolExecution.reason_msg(errors),
+          tool_name: call.tool_name,
+          tool_call_id: id
+        }
+
+        stubs = Enum.map(siblings, &stub_return/1)
+
+        case ExAgent.Continuation.Writer.output_resolution(
+               state.continuation,
+               state,
+               "retry",
+               [retry | stubs],
+               nil
+             ) do
+          :ok -> retry_or_fail(state, errors, retry, stubs)
+          {:error, reason} -> Run.fail(state, reason)
+        end
+
+      {:fail, reason} ->
+        # Resolve the output call (and its siblings) as rejected rather than
+        # leaving fail/2 to describe it as never executed.
+        state =
+          if state.continuation_version in [10, 11],
+            do: state,
+            else:
+              Run.append_returns(state, [
+                %Part.ToolReturn{
+                  tool_name: @output_tool_name,
+                  content: "Output rejected by a validator.",
+                  tool_call_id: id,
+                  status: :failed
+                }
+                | Enum.map(siblings, &stub_return/1)
+              ])
+
+        Run.fail(state, {:output_validation_failed, reason})
+
+      {:stop, reason} ->
+        Run.fail(state, reason)
+    end
+  end
+
+  defp stub_return(%Part.ToolCall{tool_name: name, tool_call_id: id}),
+    do: %Part.ToolReturn{
+      tool_name: name,
+      content: "Tool not executed - a final result was already processed.",
+      tool_call_id: id,
+      status: :not_executed
+    }
+
+  def finalize_text(text, %Run{} = state), do: accept_output(text, state)
+
+  # Durable compositions (frame 10/11) rebuild a text or native result from the
+  # response and persist no output resolution for it, so a retry or replaced
+  # output could not be recorded; only the output tool path supports validators.
+  defp accept_output(
+         _output,
+         %Run{agent: %{output_validators: [_ | _]}, continuation_version: v} = state
+       )
+       when v in [10, 11],
+       do: Run.fail(state, {:unsupported, :output_validators_without_output_tool})
+
+  defp accept_output(output, state) do
+    case check_output(output, state) do
+      {:ok, output} -> Run.succeed(output, state)
+      {:error, message} -> retry_or_fail(state, message)
+      {:fail, reason} -> Run.fail(state, {:output_validation_failed, reason})
+      {:stop, reason} -> Run.fail(state, reason)
+    end
+  end
+
+  # Host output validators: `{:ok, output}`, `{:error, retry_message}` (the
+  # shape schema errors use, so callers share the retry path), `{:fail, reason}`
+  # or `{:stop, reason}` when the run's deadline, limits or cancellation ended
+  # it while validators ran.
+  defp check_output(output, %Run{agent: %{output_validators: []}}), do: {:ok, output}
+
+  defp check_output(output, %Run{agent: %{output_validators: validators}} = state)
+       when is_list(validators) do
+    ctx = Run.build_context(state)
+
+    result =
+      Enum.reduce_while(validators, {:ok, output}, fn validator, {:ok, output} ->
+        case run_output_validator(validator, output, ctx) do
+          :ok -> {:cont, {:ok, output}}
+          {:ok, replaced} -> {:cont, {:ok, replaced}}
+          {:retry, message} when is_binary(message) -> {:halt, {:error, message}}
+          %ExAgent.ModelRetry{message: message} -> {:halt, {:error, message}}
+          {:error, %ExAgent.ModelRetry{message: message}} -> {:halt, {:error, message}}
+          {:error, reason} -> {:halt, {:fail, reason}}
+          other -> {:halt, {:fail, {:invalid_validator_result, inspect(other, limit: 5)}}}
+        end
+      end)
+
+    case state.execution_scope && ExecutionScope.check(state.execution_scope) do
+      {:error, reason} -> {:stop, reason}
+      _ -> result
+    end
+  end
+
+  defp check_output(output, _state), do: {:ok, output}
+
+  defp run_output_validator(validator, output, ctx) do
+    validator.(output, ctx)
+  rescue
+    error in ExAgent.ModelRetry -> error
+    error -> {:error, {:validator_raised, Exception.message(error)}}
+  catch
+    :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
+    kind, reason -> {:error, {:validator_raised, "#{kind}: " <> inspect(reason, limit: 10)}}
+  end
+
+  def retry_or_fail(%Run{} = state, error) do
+    retry_or_fail(state, error, %Part.Retry{content: ToolExecution.reason_msg(error)}, [])
+  end
+
+  def retry_or_fail(
+        %Run{output_retries_used: used, agent: %{output_retries: max}} = state,
+        error,
+        retry,
+        extra_parts
+      )
+      when used >= max do
+    state = Run.append_returns(state, [retry | extra_parts])
+    Run.fail(state, {:unexpected_model_behavior, {:output_retries_exhausted, error}})
+  end
+
+  def retry_or_fail(%Run{} = state, _error, %Part.Retry{} = retry, extra_parts) do
+    state = %{state | output_retries_used: state.output_retries_used + 1}
+
+    state = Run.append_returns(state, [retry | extra_parts])
+
+    case if(state.continuation_version in [10, 11],
+           do: ExAgent.Continuation.Writer.consume10(state.continuation, state, "output_consume"),
+           else: :ok
+         ) do
+      :ok -> Loop.drive(state)
+      {:error, reason} -> Run.fail(state, reason)
+    end
+  end
+end

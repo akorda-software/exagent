@@ -130,11 +130,14 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     {:ok, session} = Session.start_link(opts)
     {:ok, "worker"} = Session.start(session)
 
-    assert {:error, {:session_continuation_pending, "worker", _}} =
+    assert {:error, :continuation_pending} =
              Session.take_turn(session, "worker", fn _ -> Server.chat(server, "first") end)
 
+    assert %{continuation_blocked: %{participant_id: "worker", reason: :result_not_final}} =
+             Session.health(session)
+
     assert Session.read_state(session) == %{"count" => 0}
-    assert {:error, {:session_continuation_pending, _, _}} = Session.end_turn(session, "worker")
+    assert {:error, :continuation_pending} = Session.end_turn(session, "worker")
     assert_receive {:model, :root, 0}
     assert_receive {:model, :child, 0}
     assert_receive {:effect, "sibling"}
@@ -285,7 +288,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
       ExAgent.new(
         model: child_model,
         tools: [tool(owner, "child-effect")],
-        output_type: output,
+        output: output,
         output_mode: if(output == :text, do: :tool, else: :native)
       )
 

@@ -18,8 +18,6 @@ defmodule ExAgent.RuntimeCheckpoint do
     end
   end
 
-  def blocked(state), do: {:error, state.checkpoint_error}
-
   def health(state) do
     %{
       status:

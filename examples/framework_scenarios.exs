@@ -362,7 +362,7 @@ defmodule ExAgent.FrameworkScenarios do
         Server.chat(server, "apply once", permissions: parent_policy(), estimate_cost: estimator)
 
       before_retry = counts(counter)
-      blocked = match?({:error, %CheckpointError{}}, Server.chat(server, "must not replay"))
+      blocked = match?({:error, :checkpoint_pending}, Server.chat(server, "must not replay"))
       :ok = Server.checkpoint(server)
       :ok = Server.checkpoint(server)
       after_retry = counts(counter)

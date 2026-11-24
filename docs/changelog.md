@@ -11,6 +11,254 @@ validation, error and outcome shapes, telemetry, MCP stdio defaults and some
 persisted bindings and tool fingerprints. Grouped notes and a migration guide
 will replace this list before publication.
 
+- **Changed** — Configuration errors use one boundary. Constructors and the
+  run calls accept options only as a keyword list. Unknown, duplicate and
+  missing required keys raise `ArgumentError` in one format that names the
+  keys, never their values: `unknown or duplicate <label> options: [...]`,
+  `missing required <label> options: [...]` or
+  `invalid <label> option :key: expected ...`. `Tool.new/1`, `Judge`,
+  `Tool.Advisor`, `Memory.tool/2`, `Models.Fallback`, `ModelSettings.new/1` and
+  `Observability.OpenTelemetry.new/1` previously raised `KeyError` for some
+  of these, and several messages changed, for example
+  `duplicate Models.Fallback option: :models`. Match `ArgumentError` rather
+  than the message text.
+
+- **Changed** — `ExAgent.new/1` checks every value it can know without
+  running: the `:output`/`:output_mode` combination, `:max_payload_bytes`
+  and `:max_history_bytes`, `:usage_limits`, capabilities, `:model_settings`
+  and `:observability`. It raises `ArgumentError` where a run used to fail with
+  `{:invalid_usage_limit, field}`, `:invalid_retention_limits` or an output
+  configuration error. `run/3`, `run_stream/3`, `resume/3` and
+  `resume_stream/3` check the definition again, so an agent changed with a map
+  update to an invalid value raises there too. Build definitions with
+  `ExAgent.new/1` and fix the reported option.
+
+- **Changed** — `run/3`, `run_stream/3`, `resume/3` and `resume_stream/3`
+  check option values before any IO. An invalid `:permissions`, `:approve`,
+  `:deadline`, `:max_concurrent_requests`, `:estimate_cost` arity,
+  `:model_settings` or retention override raises `ArgumentError` instead of
+  returning a `RunError` such as `:invalid_execution_scope_options`.
+  `resume/3` without `:continuation` raises instead of returning
+  `:invalid_continuation_configuration`. `RunError` now reports operational
+  and runtime-only facts; the
+  [catalogue](guides/models-and-limits.md#configuration-errors-and-run-failures)
+  lists its reasons.
+
+- **Changed** — Passing `:approve` together with `:continuation` raises
+  `ArgumentError`. The callback was previously ignored, because a persisted
+  continuation pauses every `:ask`. Decide those requests with
+  `ExAgent.Continuation.decide/4`.
+
+- **Removed** — The undocumented `:output_type` alias of `ExAgent.new/1`.
+  Use `:output`; the struct field keeps its name.
+
+- **Removed** — `:usage_limits` as a run option, with the
+  `{:unsupported, {:run_option, :usage_limits}}` reason. It is now an
+  unknown key. Set the limits on the agent passed to `run/3` or `resume/3`.
+
+- **Changed** — `Eval.run/3` raises `ArgumentError` when two evaluators share
+  a name, before any target runs. It previously logged a warning and pooled
+  their scores under one name. Give each criterion a distinct `:name`.
+
+- **Changed** — `Models.ReqLLM.new/1` checks option types and enumerations
+  offline: `:model` is required, credentials are binaries, `:base_url`,
+  `:total_timeout`, profiles, reasoning options, `:prompt_cache`,
+  `:foreign_history`, `:provider_options` and `:http_options` are checked
+  with `ArgumentError`. The checks before each request stay in place for
+  structs updated after `new/1`.
+
+- **Changed** — `Tool.OutputLimit.new/1`, `Tool.RepeatGuard.new/1` and
+  `Models.Fallback.new/1` no longer accept a map or stream of options.
+  Pass a keyword list.
+
+- **Changed** — `ModelSettings.new/1` rejects unknown and duplicate fields
+  and values of the wrong type with `ArgumentError`. `:timeout` accepts a
+  positive integer or `:infinity`; a settings struct is returned unchanged.
+
+- **Changed** — `Coordination.delegation_tool/2` checks the child's run
+  option values and the continuation descriptor when the tool is built,
+  with the same rules as `run/3`.
+
+- **Changed** — `MCP.Client.start_link/1` validates keys per transport. An
+  unknown or repeated key, a key of the other transport or a missing
+  `:command`, `:url` or `:finch` raises `ArgumentError` before any process
+  starts, instead of returning `{:error, {:invalid_option, key}}`. Invalid
+  values still return `{:error, reason}`.
+
+- **Removed** — The undocumented stdio `:protocol_version` option of
+  `MCP.Client` and its continuation binding. Stdio always uses
+  `2024-11-05`, the value previously used by default.
+
+- **Added** — `Compaction.Summary.capability/1` builds a validated
+  compaction capability and raises `ArgumentError` for unknown options, a
+  missing `:summarize` or invalid values. A hand-built
+  `%Compaction.Capability{}` still works without validation.
+
+- **Removed** — Continuation prototype formats that no published release
+  wrote are no longer read or written: runtime Frame 1/2 and 4–9, abort
+  frame 1, and lifetimes left open in Frame 7/8/9. Records written by
+  2.0–2.3 (record 1/2, Frame 3 with its child node frames, Frame 10,
+  Frame 11 and abort frame 2) still restore. A record in a removed format is
+  rejected before any model or tool IO, with `:invalid_continuation_frame`
+  for an agent record and `:invalid_record` for a composition record. Finish,
+  cancel or delete such records with the pre-release build that wrote them.
+
+- **Removed** — Atomic continuation records no longer accept the `:session`
+  kind: `Store.load_record/3`, `Store.transition/5` and
+  `Continuation.Record.key/1` return `{:error, :invalid_record_key}` for it.
+  No release wrote such records. Key continuation records with `:agent`;
+  session snapshots are unchanged.
+
+- **Removed** — `ExAgent.Jobs` no longer serves callers or timers from 2.x.
+  A 3.0 store does not accept the 2.x start, wait and list messages: a 2.x
+  caller sending one receives `{:error, :unsupported_request}`. Remote
+  `list/2` queries are now filtered by the store. Drain running jobs, then
+  upgrade job stores and their clients together; do not hot-load 3.0 into a
+  running store.
+
+- **Removed** — Hot code upgrade from 2.x is not supported for live
+  capabilities: `Tool.Search` no longer reads indexes built by 2.3.x, and
+  `Memory.ETS` and Memory tools no longer accept state or closures created
+  before an upgrade. Restart the node, or rebuild the capabilities with
+  `Tool.Search.new/1` and `Memory.tool/2` and restart the Server.
+
+- **Removed** — `MCP.Protocol.to_tool/3` ignores the non-standard
+  `input_schema` key. A tool without `inputSchema` gets the default empty
+  object schema. MCP servers must send `inputSchema`.
+
+- **Removed** — `Eval.Report` no longer reads results or summaries saved by
+  2.x, whose fields predate `token_coverage`, `known_cost_cents`,
+  `run_status` and the grading error counts. Rerun the evaluation, or format
+  saved 2.x reports with 2.x.
+
+- **Removed** — `Model.resolve/2` no longer handles the `opencode:` and
+  `zai:` shortcuts. Such strings go to `ReqLLM.model/1` like any other
+  provider prefix, and an unknown one returns
+  `{:error, :invalid_model_spec_or_options}`. Pass a model the ReqLLM
+  catalogue knows, or an explicit model map with its endpoint and auth.
+
+- **Removed** — `ExAgent.Models.Test` no longer has the `received` field.
+  Record calls from a script function instead.
+
+- **Changed** — `Server.start_link/1` and `Session.start_link/1` validate
+  option values in the caller and raise `ArgumentError` naming the key,
+  never its value. This covers invalid agents, IDs, namespaces, stores,
+  metadata, limits, observability, PubSub, policies, participants, codecs
+  and continuation settings. `{:error, {:restore_failed, reason}}` is now
+  only returned for Store load, decode and snapshot failures. For example, an
+  invalid participant ID no longer returns `:invalid_participants` inside
+  `restore_failed`. Fix the reported option instead of matching
+  `restore_failed`; under a supervisor the child fails to start with the
+  exception.
+
+- **Changed** — Each Server request function accepts only its own options and
+  raises `ArgumentError` for any other. `chat/3` accepts the shared run
+  options plus `:message_history`, `:timeout` and `:request_id`.
+  `send_message/3`, `steer/3` and `stream/3` accept `:message_history` and
+  `:request_id` but not `:timeout`, because admission does not wait for the
+  run. `resume/2` accepts only `:timeout` beyond the shared options, so it keeps the
+  run's original `request_id`. `:usage_limits` is no longer a Server
+  request option, because every run that received it failed. Set
+  `usage_limits` on the agent and remove options that do not apply.
+  Server requests also validate option values in the caller, like
+  `ExAgent.run/3`: an invalid `:max_concurrent_requests`, `:permissions` or
+  `:approve` raises `ArgumentError` instead of returning a `RunError` with
+  `:invalid_execution_scope_options` or `{:crashed, _}`. A Server started with
+  `:continuation` raises for an `:approve` callback, because it persists
+  `:ask` decisions for `decide/3`; the callback previously crashed the run.
+
+- **Changed** — Server IO controls and Session mutations take a trailing
+  keyword list whose only option is `:timeout`. Server has `abort/2`,
+  `abort_run/3`, `set_model/3`, `reset/2` (5000 ms) and `checkpoint/2`
+  (`:infinity`). Session has `join/3`, `leave/3`, `start/2`, `take_turn/4`,
+  `update_state/4`, `end_turn/3`, `handoff/3`, `pause/2`, `resume/2` and
+  `close/2` (5000 ms), and `checkpoint/2`, `complete_turn/5` and
+  `reconcile_turn/4` (`:infinity`). Calls without options are unchanged.
+  Pass `timeout:` when a slow Store needs a longer wait.
+
+- **Changed** — Calls that end without a reply share one vocabulary across
+  Server, Session, Jobs, `BoundedProcessor.shutdown/2` and
+  `Observability.ReqLLM.Maintenance.stats/0`. `{:error, :unavailable}` means
+  that no process had that pid or name and nothing was sent.
+  `{:error, {:delivery_unconfirmed, request_id}}` means that a submission was
+  sent without an admission reply. `{:error, :result_unconfirmed}` means that
+  the effect may have happened. This changes several replies:
+  - Server submissions now generate their ID before sending and return it in
+    the tuple instead of a bare `:delivery_unconfirmed`.
+  - A dead or unregistered Server or Session returns `:unavailable` instead
+    of `:result_unconfirmed`.
+  - `Server.continuation/1`, `Session.continuation/2`, `Jobs.status/2`,
+    `Jobs.wait/3` and `Jobs.list/1,2` return `:unavailable` instead of
+    exiting.
+  - `Jobs.notify_server/2` returns `{:delivery_unconfirmed, job.id}`.
+  - `BoundedProcessor.shutdown/2` returns `:result_unconfirmed` when a
+    running instance does not reply.
+  - `Maintenance.stats/0` returns `:unavailable` instead of `:not_running`.
+  Repeat an `:unavailable` call as needed. For the other two replies, check
+  the state, events or job with that ID before repeating the call.
+
+- **Changed** — Server and Session report persistence with one shape:
+  `%{mode: :disabled | :snapshot | :atomic, status: :confirmed | :unconfirmed,
+  revision: revision, error: error}`. It appears in `health/1` and in event
+  `persistence` payloads. An atomic Server continuation previously reported
+  `dirty`, `record_revision` and `execution_status`. Without a Store, the
+  former `status: :disabled` is now `mode: :disabled` with `status: :confirmed`.
+  While a save is pending, every mutation returns
+  `{:error, :checkpoint_pending}` in both modes, where snapshot mode
+  previously repeated the `CheckpointError`. The operation whose save failed still
+  returns the `CheckpointError`. `Server.checkpoint/2` returns `:ok` or
+  `{:error, %CheckpointError{}}` and no longer exposes a replay flag.
+  `health/1` no longer reports `continuation_abort_run_id`. Read
+  `persistence.status` and `persistence.mode`, and match
+  `:checkpoint_pending` where you matched a repeated `CheckpointError`.
+
+- **Changed** — Each Session error now has a single meaning.
+  `{:error, :not_a_participant}` is returned for an ID outside the roster,
+  including `leave/3`, which returned `:not_found`, and turns, which returned
+  `:not_your_turn`. `{:error, :not_your_turn}` is reserved for a member who
+  cannot act now. A pending continuation binding returns
+  `{:error, :continuation_pending}` instead of
+  `{:session_continuation_pending, id, reason}`, and
+  `health.continuation_blocked` reports `%{participant_id: id, reason: atom}`.
+  `start/2` on an empty roster returns `{:error, :no_participants}` without
+  events or a checkpoint. A policy with no turn to give at start returns
+  `{:ok, :done}`. Update matches on these errors and use `health/1` for the
+  pending participant.
+
+- **Changed** — `Session.child_spec/1` uses `{:exagent_session, session_id}`
+  as the child ID, generating a missing `:session_id` once, and
+  `restart: :transient`. One supervisor can host several sessions, and a
+  session stopped normally is no longer restarted. Use the new ID with
+  `Supervisor.terminate_child/2` and `restart_child/2`.
+
+- **Changed** — `Jobs.list/1,2` returns `{:ok, jobs}` instead of a bare list.
+  A Jobs store replies `{:error, :unsupported_request}` to an unknown call
+  instead of exiting. Match `{:ok, jobs}`.
+
+- **Changed** — An agent continuation configuration accepts only its
+  documented keys. These are `store`, `id`, `durability`, `definition`,
+  `policy`, `model_ref`, `model_codec`, `expires_at`, `lease_ms`,
+  `deadline_at`, `active_time_limit_ms`, `max_checkpoint_bytes` and
+  `rehydrate_tools`. The model codec must have exactly `dump` and `load`.
+  Other keys or values return `:invalid_continuation_configuration`. The
+  Server's `:continuation` option also rejects `:store`, `:id` and the keys
+  it sets for its own runs, raising `ArgumentError`. Remove extra keys; the
+  Server supplies `store` and `id` from its own options.
+
+- **Changed** — `Continuation.Record` and `Continuation.Checkpoint` are
+  internal and hidden from the documentation, and the checkpoint token is
+  opaque. The Store's atomic
+  callbacks are no longer described as experimental. They are implemented
+  only by the bundled ETS and PostgreSQL adapters, whose reducer is internal.
+  A custom Store should implement the snapshot callbacks. Without
+  `capabilities/1`, it reports `continuation: :none` and continuations refuse
+  it. Do not call these modules directly; use `ExAgent.Continuation`.
+
+- **Changed** — Integration recipes moved from `docs/development/` to
+  `docs/guides/recipes/`, and their HexDocs pages keep their names. The Hex
+  package no longer ships internal development records; it still ships the
+  guides, the architecture overview and the examples.
+
 - **Fixed** — A fresh typed approval request with an edited tool name or
   arguments returns `{:error, :invalid_decision}` before authorization. An
   application could previously display an edited request and still approve
@@ -36,8 +284,8 @@ will replace this list before publication.
   physical keys before reading their values.
 
 - **Added** — `ExAgent.Jobs.list/2` accepts a single `:status` and a
-  non-negative `:limit` for host queries. Local stores return only matching
-  jobs, newest first. Remote stores use the existing list protocol.
+  non-negative `:limit` for host queries. The store returns only matching
+  jobs, newest first, locally and across nodes.
 
 - **Fixed** — A failing model checkpoint codec now returns a capture or
   restore error even if it throws or exits. A failed initial capture leaves
@@ -126,7 +374,7 @@ will replace this list before publication.
   construction for every store. Callers that inspect `CheckpointError.reason`
   receive the checkpoint constructor's `{:exception, %ArgumentError{}}`.
   Correct the policy and retry the pending save
-  with `Session.checkpoint/1`.
+  with `Session.checkpoint/2`.
 
 - **Performance** — Reading an agent snapshot in a continuation record reuses
   the serialized message history after the snapshot codec has validated it.
@@ -193,8 +441,7 @@ will replace this list before publication.
 - **Changed** — The first line of `Eval.Report.format/1` labels target errors
   explicitly and shows the number of attempts with grading errors when
   positive. CI scripts that parse the old `N errors` text can read the
-  summary fields directly. Older reports without score error markers cannot
-  distinguish a grading error from a negative grade.
+  summary fields directly.
 
 - **Fixed** — Eval preserves a complete input or output token count when a
   successful run reports incomplete coverage only for the other direction.
@@ -217,10 +464,8 @@ will replace this list before publication.
 
 - **Fixed** — New Eval reports exclude a run's input or output count from
   the suite subtotal when that dimension has `:unknown` coverage. Individual
-  results retain the original count. Older saved summaries can overstate
-  known tokens. To correct one, recompute each dimension from its rows with
-  complete or partial coverage. Formatting a saved summary uses its stored
-  subtotals.
+  results retain the original count. Formatting a saved summary uses its
+  stored subtotals.
 
 - **Changed** — Hosts can pass `{:partial, cents}` and `:unknown` to
   `UsageLimits.check_before_request/4`. An estimated monetary limit now
@@ -363,12 +608,12 @@ will replace this list before publication.
   JSON conversion, `CheckpointError.reason` now carries the same fixed
   `ArgumentError` as a failing `encode/1` callback. Hosts that matched
   Jason exceptions or thrown terms can handle the checkpoint error and
-  retry saving with `Session.checkpoint/1`. The error's `result` retains
+  retry saving with `Session.checkpoint/2`. The error's `result` retains
   the outcome of the turn.
 
 - **Changed** — With a Store, Server and Session require `:metadata` to
-  encode as a JSON object at startup. An invalid value returns
-  `{:error, {:restore_failed, :invalid_metadata}}` before the first Store
+  encode as a JSON object at startup. An invalid value raises
+  `ArgumentError` for `:metadata` in the caller, before the first Store
   read or turn. Wrap scalar or list metadata in a map and replace values
   such as functions with portable data. Checkpoints use the object captured
   at startup and events retain the original value. If an earlier version
@@ -625,10 +870,6 @@ will replace this list before publication.
 - **Performance** — Tools validate a text result's UTF-8 bytes directly.
   Large strings containing quotes, newlines or control characters no longer
   require an escaped JSON copy during result validation.
-
-- **Fixed** — A live Server can restore a shortened tool search after loading
-  new code with a `Tool.Search` index built on ExAgent 2.3.0. Previously its
-  next chat could fail before reaching the model.
 
 - **Fixed** — A background job could succeed with an encoded result that
   `job_status` could not deliver to the model. Jobs now checks the complete
@@ -957,8 +1198,8 @@ will replace this list before publication.
   accounting now skips the tool with `:not_executed`. A scope closure or deadline
   during approval also produces `:not_executed` with its cause, replacing `:denied`.
 
-- **Changed** — `Server.abort/1`, `abort_run/2`, `set_model/2`, `reset/1` and
-  `checkpoint/1` return `{:error, :result_unconfirmed}` when the call exits
+- **Changed** — `Server.abort/2`, `abort_run/3`, `set_model/3`, `reset/2` and
+  `checkpoint/2` return `{:error, :result_unconfirmed}` when the call exits
   without a reply. Replace a catch for the call exit with a match on this tuple.
   Confirm the original operation before repeating a cancellation or reset.
 
@@ -1114,7 +1355,7 @@ will replace this list before publication.
   indefinitely by default. The turn may still complete or have completed.
 
 - **Changed** — `Server.send_message/3`, `steer/3` and `stream/3` return
-  `{:error, :delivery_unconfirmed}` when the admission call exits. Match that
+  `{:error, {:delivery_unconfirmed, request_id}}` when the admission call exits. Match that
   tuple instead of catching a GenServer exit. The Server may still admit the turn.
 
 - **Fixed** — `Continuation.get/2` leaves `:retryable_effects` empty for
@@ -1284,7 +1525,7 @@ will replace this list before publication.
   returns a range error.
 
 - **Changed** — `Jobs.notify_server/2` sets the Server request ID to the job
-  ID. If the call exits, match `{:error, :delivery_unconfirmed}` in place of
+  ID. If the call exits, match `{:error, {:delivery_unconfirmed, job_id}}` in place of
   `{:error, {:exit, reason}}`. The former exit reason could contain the full
   job output. The Server can still process a notification after a timeout.
   Admission errors such as `{:error, :queue_full}` retain their existing shape.
@@ -1868,7 +2109,7 @@ will replace this list before publication.
   job ID when an acknowledgement is lost. Previously they said
   `"not_started"` and suggested retrying even if the original job then ran.
   Match the new outcome and query `job_status`. Upgrade remote job stores
-  before their clients.
+  and their clients together.
 
 - PostgreSQL continuation scans omit other namespaces' canonical row bodies
   before returning the physical page to the application. Existing cursors,
@@ -2281,7 +2522,7 @@ consumers.
 ## [2.0.0]
 
 Published 2026-10-04 on Hex from tag `v2.0.0` / commit `57c43a7`.
-[Publication receipt](orchestration/2026-10-01-v2-codex/RELEASE-PUBLICATION.md).
+[Publication receipt](archive/orchestration/2026-10-01-v2-codex/RELEASE-PUBLICATION.md).
 Preparation and "no publication" entries below retain their dated scope.
 
 ### Preserve incomplete-response failure causes — 2026-10-04
@@ -2907,7 +3148,7 @@ Preparation and "no publication" entries below retain their dated scope.
 - Owner FULL1845 passes/28 excluded/1410.3s exit0, compile109WA/global format/diff0;
   favorable review40 existing+4 own cases,9+306 identities. Parent checked9 hashes
   and roundtrip copy, reran the same4 corrected probes:4 passes/16.7s/exit0. Owner55
-  cases are25+30. Reports/hashes: [R6 implementation](development/r6-implementation.md).
+  cases are25+30. Reports/hashes: [R6 implementation](archive/2026-v2-development/r6-implementation.md).
   Owner54/55 red→focused4→FULL green and harness failures remain historical. Review
   original3/4 wrong allow-over-ask oracle stays red; separate corrected copy4/4,
   no source fix. Current allow cannot widen original ask.
@@ -2931,7 +3172,7 @@ Historical functional checkpoint and owner matrix, before acceptance:
   observability deadlines, ownership/fencing and exact capacity boundaries. Runtime
   is unchanged from the functional checkpoint; token parsing is tested separately
   from valid CAS capacity. Final verification and independent review status are in
-  [R6 implementation](development/r6-implementation.md).
+  [R6 implementation](archive/2026-v2-development/r6-implementation.md).
   Final integrated FULL:1845 passed/28 excluded,1410.3s,exit0; forced compile109 WA,
   global format/diff pass,306 source identities unchanged. Independent accumulated
   review and parent acceptance remain pending.
@@ -2943,7 +3184,7 @@ Historical functional checkpoint and owner matrix, before acceptance:
   with no historical replay/repricing:6 requests,3 tools,cost58.25 new cases cover
   control order/retry counts, current deny, CAS, late ACK, Store-only tokens, corruption,
   fatal/preparation precedence and abandoned finite budget. Exact verification and
-  remaining matrix are in [R6 implementation](development/r6-implementation.md).
+  remaining matrix are in [R6 implementation](archive/2026-v2-development/r6-implementation.md).
 - No API/persisted-format migration or version bump. Explicit recover and exact
   references remain required. Independent review and acceptance remain pending;
   this does not accept mixed/raw/delegation or general R6.
@@ -2958,7 +3199,7 @@ Historical functional checkpoint and owner matrix, before acceptance:
   Parent checked15 hashes/helper/runner and a roundtrip-verified copy, then reran the
   same7 probes:7 passes/13.2s/exit0, not additional cases. Owner57 cases are43+14.
   Reports/hashes and accepted old-test provenance are in
-  [R6 implementation](development/r6-implementation.md); historical failures remain.
+  [R6 implementation](archive/2026-v2-development/r6-implementation.md); historical failures remain.
 - All-pending certification follows async results; mixed siblings can already have
   effects and fail closed without pause/refund. No atomic batch preadmission promise.
   Current permission deny may yield denied outcomes and continue C without B tools;
@@ -2990,7 +3231,7 @@ Historical owner implementation/verification, before independent acceptance:
 - New43 VM/ACK/CAS/time/corruption/capacity cases; owner FULL1776 passes/28 excluded,
   1098.2s, exit0. Forced compile108 WA, global format and diff pass;303 source paths
   unchanged across FULL. Exact evidence and independent review status are tracked
-  in [R6 implementation](development/r6-implementation.md).
+  in [R6 implementation](archive/2026-v2-development/r6-implementation.md).
   No independent C7/R6 or production acceptance is claimed.
 - Additional owner matrix:14 cases isolate token parsing ±1 from CAS record capacity,
   exercise post-approval refs/policy/schema/current Model binding changes and hold
@@ -3010,7 +3251,7 @@ Historical owner implementation/verification, before independent acceptance:
 - Final owner FULL1733/28 excluded/967.8s exit0; fresh favorable review29(2+10+17)
   +113 focused+3 observability; parent checked6/6 identities and reran the same15
   (2+10+3) probes in12.6s exit0, not15 additional cases. Receipt and report hashes:
-  [R6 implementation](development/r6-implementation.md). This supersedes the historical
+  [R6 implementation](archive/2026-v2-development/r6-implementation.md). This supersedes the historical
   pending-review statements below, preserving P1/P2 reds, harness failures and old10ms
   sampling results. No active multileaf batch/output retry, raw/uncertain, C7 compositions,
   delegation, router/parallel, general R6 or SQL/live/production acceptance. MCP SDK
@@ -3089,7 +3330,7 @@ Historical implementation and fix evidence, before the final receipt:
   focused+5 corrected prior probes+2 new terminal-loss probes passes. Parent checks
   26 source hashes and the single assertion correction, then reruns the same7
   probes,7 passes/3.3s/exit0, not7 additional cases. Historical FULL1651/1652 stays
-  failed. Evidence identities are in [R6 implementation](development/r6-implementation.md).
+  failed. Evidence identities are in [R6 implementation](archive/2026-v2-development/r6-implementation.md).
 
 ### Frame9 durable sequence vertical — bounded offline acceptance
 
@@ -3141,7 +3382,7 @@ Historical implementation and fix evidence, before the final receipt:
   Independent review50 distinct cases (43 focused+3 independent+4 adjacent) found
   no reproducible P1/P2. Parent verified12/12 source hashes and reran the3 intact
   probes,9.3s,exit0, accepting this bounded slice. Evidence identities are in
-  [R6 implementation](development/r6-implementation.md); historical failed gates
+  [R6 implementation](archive/2026-v2-development/r6-implementation.md); historical failed gates
   and the diagnostic remain recorded with their original results.
 
 ### MCP Streamable HTTP — integrated, bounded offline acceptance
@@ -3160,7 +3401,7 @@ Historical implementation and fix evidence, before the final receipt:
   checks and9/9 paths byte-identical to the private delivery. Parent review77 cases
   (8 intact probes+69 adjacent),20.9s exit0, is separate from owner FULL1467/28/508.9s
   and private acceptance121+6+2/parent8. REPORT9b192949 and `parent-review.*` evidence
-  are identified in the [roadmap](development/roadmap.md); this receipt is docs-only.
+  are identified in the [roadmap](archive/2026-v2-development/roadmap-v2.md); this receipt is docs-only.
 - Bounded SDK interoperability accepted2026-09-28: official Python mcp2.2.0,
   stdio2024-11-05 and HTTP2025-06-18 JSON/SSE × session/stateless, localhost text tools
   through real Client/Tool/permissions. Owner5/5 and independent review5/5 are the
@@ -4071,7 +4312,7 @@ Historical implementation and fix evidence, before the final receipt:
   package fixtures, examples and CI before test consolidation. Preserve meaningful
   distinctions between execution modes, runtime owners, codecs and optional SDK
   compilation. Track findings and verification in
-  [the testing audit](development/testing-audit.md).
+  [the testing audit](archive/2026-v2-development/testing-audit.md).
 - Preserve non-null Text/Thinking part IDs in the public message JSON codec, with
   legacy missing-ID reads unchanged and no new null keys. Previous roundtrip
   fixtures used nil IDs and missed this data loss. Snapshot version and the

@@ -58,7 +58,7 @@ defmodule ExAgent.Memory do
   """
 
   alias ExAgent.Memory.Files
-  alias ExAgent.Tool
+  alias ExAgent.{Options, Tool}
 
   @typedoc "A backend and its config, or `:ets` for the default ETS table."
   @type t :: {module(), term()} | :ets
@@ -181,19 +181,16 @@ defmodule ExAgent.Memory do
       :max_files
     ]
 
-    validate_options!(opts, "Memory.tool", keys)
+    label = "Memory.tool"
+    Options.validate!(opts, label, keys, [:scope])
 
     scope = Keyword.fetch!(opts, :scope)
     read_only = Keyword.get(opts, :read_only, false)
     overwrite_on_create = Keyword.get(opts, :overwrite_on_create, true)
-
-    unless is_binary(scope) or is_function(scope, 1),
-      do: raise(ArgumentError, "scope must be a string or a function of the run context")
-
-    unless is_boolean(read_only), do: raise(ArgumentError, "read_only must be a boolean")
-
-    unless is_boolean(overwrite_on_create),
-      do: raise(ArgumentError, "overwrite_on_create must be a boolean")
+    scope? = is_binary(scope) or is_function(scope, 1)
+    Options.check!(scope?, label, :scope, "a string or a function of the run context")
+    Options.check!(is_boolean(read_only), label, :read_only, "a boolean")
+    Options.check!(is_boolean(overwrite_on_create), label, :overwrite_on_create, "a boolean")
 
     policy = %{read_only: read_only, overwrite_on_create: overwrite_on_create}
 
@@ -201,10 +198,7 @@ defmodule ExAgent.Memory do
       Map.new([max_file_bytes: 32_000, max_total_bytes: 128_000, max_files: 100], fn {key,
                                                                                       default} ->
         value = Keyword.get(opts, key, default)
-
-        unless is_integer(value) and value > 0,
-          do: raise(ArgumentError, "#{key} must be a positive integer")
-
+        Options.check!(is_integer(value) and value > 0, label, key, "a positive integer")
         {key, value}
       end)
 
@@ -228,19 +222,6 @@ defmodule ExAgent.Memory do
           end
         end)
     )
-  end
-
-  defp validate_options!(opts, caller, keys) do
-    unless Keyword.keyword?(opts),
-      do: raise(ArgumentError, "#{caller} options must be a keyword list")
-
-    case Keyword.validate(opts, keys) do
-      {:ok, _} ->
-        :ok
-
-      {:error, invalid} ->
-        raise ArgumentError, "unknown or duplicate #{caller} options: #{inspect(invalid)}"
-    end
   end
 
   defp schema(%{read_only: read_only, overwrite_on_create: overwrite_on_create}) do
@@ -455,11 +436,10 @@ defmodule ExAgent.Memory do
   """
   @spec preload(t(), scope(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def preload(memory, scope, opts \\ []) do
-    validate_options!(opts, "Memory.preload", [:max_bytes, :priority_paths])
+    Options.validate!(opts, "Memory.preload", [:max_bytes, :priority_paths])
     max_bytes = Keyword.get(opts, :max_bytes, 8_000)
-
-    unless is_integer(max_bytes) and max_bytes > 0,
-      do: raise(ArgumentError, "max_bytes must be a positive integer")
+    max_bytes? = is_integer(max_bytes) and max_bytes > 0
+    Options.check!(max_bytes?, "Memory.preload", :max_bytes, "a positive integer")
 
     ranks = priority_ranks!(Keyword.get(opts, :priority_paths, []))
 
@@ -469,8 +449,9 @@ defmodule ExAgent.Memory do
   end
 
   defp priority_ranks!(paths) do
-    unless is_list(paths) and not List.improper?(paths),
-      do: raise(ArgumentError, "priority_paths must be a list of memory file paths")
+    expected = "a list of distinct, valid memory file paths"
+    list? = is_list(paths) and not List.improper?(paths)
+    Options.check!(list?, "Memory.preload", :priority_paths, expected)
 
     root = Files.root()
 
@@ -480,7 +461,7 @@ defmodule ExAgent.Memory do
           Map.put(ranks, file, map_size(ranks))
 
         _ ->
-          raise ArgumentError, "priority_paths must contain distinct, valid memory file paths"
+          Options.invalid!("Memory.preload", :priority_paths, expected)
       end
     end)
   end

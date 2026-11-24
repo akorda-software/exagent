@@ -435,12 +435,19 @@ defmodule ExAgent.SkillsTest do
 
     test "the gate runs before user capabilities and the restore after them" do
       skill = Skill.new(name: "a", description: "d", content: "c")
-      agent = ExAgent.new(model: "test", capabilities: [Identity], skills: [skill])
-      assert [Identity, ExAgent.Skills.Restore] = agent.capabilities
+
+      agent =
+        ExAgent.new(model: "test", capabilities: [ExAgent.SkillsTest.Identity], skills: [skill])
+
+      assert [ExAgent.SkillsTest.Identity, ExAgent.Skills.Restore] = agent.capabilities
 
       gated = %{skill | tools: [echo_tool("x")]}
-      agent = ExAgent.new(model: "test", capabilities: [Identity], skills: [gated])
-      assert [%ExAgent.Skills.Gate{}, Identity, ExAgent.Skills.Restore] = agent.capabilities
+
+      agent =
+        ExAgent.new(model: "test", capabilities: [ExAgent.SkillsTest.Identity], skills: [gated])
+
+      assert [%ExAgent.Skills.Gate{}, ExAgent.SkillsTest.Identity, ExAgent.Skills.Restore] =
+               agent.capabilities
     end
 
     test "tool names used by :skills are reserved" do

@@ -65,7 +65,7 @@ defmodule ExAgent.RuntimeCountersTest do
         model: %ExAgent.Models.Test{script: script},
         tools: [tool()],
         capabilities: Keyword.get(opts, :caps, [Change, %Observe{}]),
-        output_type: Keyword.get(opts, :output_type, :text),
+        output: Keyword.get(opts, :output, :text),
         max_steps: Keyword.get(opts, :max_steps, 5),
         usage_limits: Keyword.get(opts, :usage_limits),
         output_retries: 1
@@ -193,7 +193,7 @@ defmodule ExAgent.RuntimeCountersTest do
 
       assert {:error, error} =
                run([invalid, invalid, invalid], unquote(hook), change,
-                 output_type: ExAgent.CompositionOutputSuccessFixture.Output
+                 output: ExAgent.CompositionOutputSuccessFixture.Output
                )
 
       assert inspect(error.reason) =~ "output_retries_exhausted"

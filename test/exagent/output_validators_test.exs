@@ -48,9 +48,8 @@ defmodule ExAgent.OutputValidatorsTest do
           {:model, [{text_key, private_text}]},
           {text_key, [model: model, model_settings: [user: private_text]]}
         ] do
-      error = assert_raise KeyError, fn -> build.(opts) end
-      assert error.key == missing
-      assert is_nil(error.term)
+      error = assert_raise ArgumentError, fn -> build.(opts) end
+      assert error.message =~ ~r/^missing required .+ options: \[#{inspect(missing)}\]$/
       refute Exception.message(error) =~ private_text
     end
   end
@@ -62,9 +61,8 @@ defmodule ExAgent.OutputValidatorsTest do
           {&Judge.approver/1, :policy}
         ],
         invalid <- [" \t\n", "\u3000", <<"private text", 255>>, "", nil] do
-      assert_raise ArgumentError, "#{key} must be a non-blank UTF-8 string", fn ->
-        build.([{:model, %Test{}}, {key, invalid}])
-      end
+      error = assert_raise ArgumentError, fn -> build.([{:model, %Test{}}, {key, invalid}]) end
+      assert error.message =~ "option #{inspect(key)}: expected a non-blank UTF-8 string"
     end
   end
 
@@ -820,7 +818,10 @@ defmodule ExAgent.OutputValidatorsTest do
       end
 
       assert_raise ArgumentError, fn -> ExAgent.Tool.Advisor.new(model: "test", max_uses: 0) end
-      assert_raise KeyError, fn -> ExAgent.Tool.Advisor.new([]) end
+
+      assert_raise ArgumentError, "missing required Advisor options: [:model]", fn ->
+        ExAgent.Tool.Advisor.new([])
+      end
     end
   end
 

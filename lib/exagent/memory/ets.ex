@@ -18,7 +18,7 @@ defmodule ExAgent.Memory.ETS do
   @behaviour ExAgent.Memory
   use GenServer
 
-  # Keep VM-issued versions above the old per-owner counters on live upgrades.
+  # Versions stay above the small integers of the original per-owner counter.
   @version_base 0x1_0000_0000_0000_0000
 
   @doc false
@@ -60,8 +60,6 @@ defmodule ExAgent.Memory.ETS do
   end
 
   @impl GenServer
-  def handle_call(request, from, {table, _legacy_counter}), do: handle_call(request, from, table)
-
   def handle_call({:store, scope, expected, files}, _from, table) do
     current =
       case :ets.lookup(table, scope) do

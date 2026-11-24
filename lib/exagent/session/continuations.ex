@@ -145,12 +145,24 @@ defmodule ExAgent.Session.Continuations do
     end)
   end
 
-  def blocked(state, except \\ nil) do
+  @pending_reasons %{
+    nil => :completion_required,
+    "unavailable" => :unavailable,
+    "identity_changed" => :identity_changed,
+    "result_not_final" => :result_not_final,
+    "changed_during_callback" => :changed_during_callback
+  }
+
+  # Mutations report one reason, like Server; health names the participant.
+  def blocked(state, except \\ nil),
+    do: if(pending(state, except), do: :continuation_pending)
+
+  def pending(state, except \\ nil) do
     Enum.find_value(state.continuation_bindings, fn {id, _} ->
       item = entry(state, id)
 
       if id !== except and (item["pending"] || item["error"]),
-        do: {:session_continuation_pending, id, item["error"] || "completion_required"}
+        do: %{participant_id: id, reason: Map.fetch!(@pending_reasons, item["error"])}
     end)
   end
 

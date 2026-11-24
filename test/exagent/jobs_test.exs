@@ -79,7 +79,7 @@ defmodule ExAgent.JobsTest do
              Jobs.wait(jobs, id, 1_000)
 
     assert %DateTime{} = job.finished_at
-    assert [%Job{id: ^id}] = Jobs.list(jobs)
+    assert {:ok, [%Job{id: ^id}]} = Jobs.list(jobs)
   end
 
   test "list filters retained jobs by status before applying the limit" do
@@ -96,22 +96,22 @@ defmodule ExAgent.JobsTest do
     {:ok, done} = Jobs.start(store, "done", fn -> "ok" end)
     {:ok, %{status: :succeeded}} = Jobs.wait(store, done.id, 1_000)
 
-    all = Jobs.list(store)
+    {:ok, all} = Jobs.list(store)
     assert all == Enum.sort_by(all, & &1.started_at, {:desc, DateTime})
-    assert all == Jobs.list(store, [])
-    assert Jobs.list(store, limit: 1) == Enum.take(all, 1)
-    assert Jobs.list(store, limit: 100) == all
-    assert Jobs.list(store, limit: 0) == []
+    assert {:ok, all} == Jobs.list(store, [])
+    assert Jobs.list(store, limit: 1) == {:ok, Enum.take(all, 1)}
+    assert Jobs.list(store, limit: 100) == {:ok, all}
+    assert Jobs.list(store, limit: 0) == {:ok, []}
 
     for status <- [:running, :succeeded, :failed, :timeout, :cancelled] do
       matching = Enum.filter(all, &(&1.status == status))
       assert matching != []
-      assert Jobs.list(store, status: status) == matching
-      assert Jobs.list(store, status: status, limit: 1) == Enum.take(matching, 1)
+      assert Jobs.list(store, status: status) == {:ok, matching}
+      assert Jobs.list(store, status: status, limit: 1) == {:ok, Enum.take(matching, 1)}
     end
 
     for job <- [first, second], do: Jobs.cancel(store, job.id)
-    assert Jobs.list(store, status: :running) == []
+    assert Jobs.list(store, status: :running) == {:ok, []}
   end
 
   test "list validates options before calling the store, including at limit zero" do
@@ -132,21 +132,17 @@ defmodule ExAgent.JobsTest do
       assert_raise ArgumentError, fn -> Jobs.list(missing, opts) end
     end
 
-    assert {:noproc, _} = catch_exit(Jobs.list(missing, limit: 0))
+    assert {:error, :unavailable} = Jobs.list(missing, limit: 0)
+    assert {:error, :unavailable} = Jobs.status(missing, "job_x")
+    assert {:error, :unavailable} = Jobs.wait(missing, "job_x", 0)
   end
 
-  test "the unfiltered list uses the original store request" do
-    {:ok, store} =
-      Task.start_link(fn ->
-        for _ <- 1..2 do
-          receive do
-            {:"$gen_call", from, :list} -> GenServer.reply(from, [])
-          end
-        end
-      end)
-
-    assert Jobs.list(store) == []
-    assert Jobs.list(store, []) == []
+  test "an unknown request gets an error instead of stopping the store and its jobs" do
+    store = jobs()
+    {:ok, job} = Jobs.start(store, "block", fn -> receive do: (:finish -> :ok) end)
+    assert {:error, :unsupported_request} = GenServer.call(store, :list)
+    assert {:error, :unsupported_request} = GenServer.call(store, {:status, job.id, :extra})
+    assert {:ok, %Job{status: :running}} = Jobs.status(store, job.id)
   end
 
   test "direct start keeps the job ID when submission is delivered without a reply" do
@@ -485,7 +481,7 @@ defmodule ExAgent.JobsTest do
     send(worker_c, :finish)
     assert {:ok, %{status: :succeeded}} = Jobs.wait(jobs, c, 1_000)
     assert {:error, :not_found} = Jobs.status(jobs, a)
-    assert [%{id: ^c}] = Jobs.list(jobs)
+    assert {:ok, [%{id: ^c}]} = Jobs.list(jobs)
   end
 
   test "blocked notifications limit only jobs that request notification" do
@@ -518,7 +514,7 @@ defmodule ExAgent.JobsTest do
 
     assert %{"status" => "not_started"} = refusal = tool.call.(%ExAgent.RunContext{}, %{})
     refute Map.has_key?(refusal, "job_id")
-    assert [%Job{id: ^plain}] = Jobs.list(jobs)
+    assert {:ok, [%Job{id: ^plain}]} = Jobs.list(jobs)
     refute_received :unexpected_work
     refute_received {:delivered, _}
 
@@ -744,7 +740,7 @@ defmodule ExAgent.JobsTest do
     {:ok, %{id: id}} = Jobs.start(jobs, "waiting", fn -> Process.sleep(:infinity) end)
     assert {:error, _} = cancel.call.(%{"job_id" => id, job_id: "other"})
     assert {:error, _} = submit.call.(%ExAgent.RunContext{}, %{"prompt" => "one", prompt: "two"})
-    assert [%Job{id: ^id, status: :running}] = Jobs.list(jobs)
+    assert {:ok, [%Job{id: ^id, status: :running}]} = Jobs.list(jobs)
 
     script = [
       {:tool_calls, [tool_call("research", "start", %{prompt: "work"})]},
@@ -801,7 +797,7 @@ defmodule ExAgent.JobsTest do
     assert_receive :effect, 1_000
     assert_receive {:done, ^id}, 1_000
     assert {:ok, %Job{id: ^id, status: :succeeded, result: "written"}} = Jobs.status(jobs, id)
-    assert [%Job{id: ^id}] = Jobs.list(jobs)
+    assert {:ok, [%Job{id: ^id}]} = Jobs.list(jobs)
     refute_received :effect
   end
 
@@ -895,18 +891,16 @@ defmodule ExAgent.JobsTest do
     refute_received :unexpected
   end
 
-  test "a retained ID is never overwritten and an already queued legacy start is accepted" do
+  test "a retained ID is never overwritten" do
     jobs = jobs()
 
-    assert {:ok, %{id: id}} =
-             GenServer.call(jobs, {:start, "legacy", fn -> "first" end, nil, nil})
-
+    assert {:ok, %{id: id}} = Jobs.start(jobs, "original", fn -> "first" end)
     assert {:ok, %Job{result: "first"}} = Jobs.wait(jobs, id, 1_000)
 
     assert {:error, :busy} =
              GenServer.call(jobs, {:start, id, "other", fn -> "second" end, nil, nil})
 
-    assert {:ok, %Job{name: "legacy", result: "first"}} = Jobs.status(jobs, id)
+    assert {:ok, %Job{name: "original", result: "first"}} = Jobs.status(jobs, id)
   end
 
   test "a background agent checks child run options before submitting the job" do
@@ -962,7 +956,7 @@ defmodule ExAgent.JobsTest do
                returns(result.messages)
 
       refute Map.has_key?(notice, "job_id")
-      assert Jobs.list(jobs) == []
+      assert Jobs.list(jobs) == {:ok, []}
       assert_received :resolved_options
       refute_received :resolved_options
       refute_received :child_request
@@ -1079,9 +1073,21 @@ defmodule ExAgent.JobsTest do
 
   test "an unconfirmed Server notification keeps the job output out of the error" do
     job = %Job{id: "job_1", name: "lookup", status: :succeeded, result: "private receipt"}
+    assert {:error, :unavailable} = Jobs.notify_server(:absent_job_notification_server, job)
+    owner = self()
 
-    assert {:error, :delivery_unconfirmed} =
-             Jobs.notify_server(:absent_job_notification_server, job)
+    server =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", _from, request} -> send(owner, {:received, request})
+        end
+
+        exit(:lost)
+      end)
+
+    assert {:error, {:delivery_unconfirmed, "job_1"}} = Jobs.notify_server(server, job)
+    assert_receive {:received, {:send_message, _notice, opts}}
+    assert opts[:request_id] == "job_1"
   end
 
   test "invalid tools and options are rejected" do
@@ -1120,7 +1126,7 @@ defmodule ExAgent.JobsTest do
                    fn -> Jobs.background(tool, jobs: store) end
     end
 
-    assert Jobs.list(store) == []
+    assert Jobs.list(store) == {:ok, []}
     refute_received :called
   end
 
@@ -1150,7 +1156,7 @@ defmodule ExAgent.JobsTest do
       assert_raise ArgumentError, message, invoke
     end
 
-    assert Jobs.list(store) == []
+    assert Jobs.list(store) == {:ok, []}
     refute_received :unexpected_start
   end
 
@@ -1175,7 +1181,7 @@ defmodule ExAgent.JobsTest do
       assert_raise ArgumentError, "job name must be a valid UTF-8 string", build
     end
 
-    assert Jobs.list(store) == []
+    assert Jobs.list(store) == {:ok, []}
     refute_received :ran
     refute_received :notified
   end
@@ -1219,7 +1225,7 @@ defmodule ExAgent.JobsTest do
     assert %Tool{} = Jobs.background(tool, jobs: store, timeout: 1_000)
     assert [_, %Tool{timeout: timeout}, _] = Jobs.tools(store, max_wait: div(max_wait_ms, 1_000))
     assert timeout <= max_ms
-    assert [%Job{id: ^id, status: :running}] = Jobs.list(store)
+    assert {:ok, [%Job{id: ^id, status: :running}]} = Jobs.list(store)
     refute_received :unexpected_start
     send(worker, :finish)
     assert {:ok, %Job{result: "done"}} = Jobs.wait(store, id, max_wait_ms)

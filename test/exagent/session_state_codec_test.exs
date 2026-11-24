@@ -81,8 +81,9 @@ defmodule ExAgent.SessionStateCodecTest do
   end
 
   test "invalid codecs are refused and failed encoding never silently persists state" do
-    assert {:error, {:restore_failed, :invalid_shared_state_codec}} =
-             Session.start_link(opts("invalid-codec", String))
+    assert_raise ArgumentError, ~r/^invalid Session option :shared_state_codec:/, fn ->
+      Session.start_link(opts("invalid-codec", String))
+    end
 
     id = "bad-codec-#{System.unique_integer([:positive])}"
     {:ok, session} = Session.start_link(opts(id, Broken))
@@ -93,7 +94,7 @@ defmodule ExAgent.SessionStateCodecTest do
     assert {:error, :not_found} =
              Store.load_session_snapshot({ExAgent.Store.ETS, ExAgent.Store.ETS}, id)
 
-    assert {:error, %ExAgent.CheckpointError{}} =
+    assert {:error, :checkpoint_pending} =
              Session.take_turn(session, "a", fn _ -> flunk("unconfirmed state cannot mutate") end)
 
     GenServer.stop(session)

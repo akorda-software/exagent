@@ -82,8 +82,8 @@ defmodule ExAgent.Examples.ContinuationLive do
          {:ok, request_id} <- Server.stream(target.server, target.prompt, target.options) do
       {:noreply, assign(socket, request_id: request_id, text: "", notice: "admitted", deltas: 0)}
     else
-      {:error, :delivery_unconfirmed} ->
-        {:noreply, assign(socket, :notice, "delivery unconfirmed")}
+      {:error, {:delivery_unconfirmed, request_id}} ->
+        {:noreply, assign(socket, request_id: request_id, notice: "delivery unconfirmed")}
 
       _ ->
         {:noreply, assign(socket, :notice, "run rejected")}
@@ -212,7 +212,11 @@ defmodule ExAgent.Examples.ContinuationLive do
       )
       |> assign(
         status: health.status,
-        persistence: if(health.persistence.dirty, do: :checkpoint_pending, else: :confirmed),
+        persistence:
+          if(health.persistence.status == :unconfirmed,
+            do: :checkpoint_pending,
+            else: :confirmed
+          ),
         continuation_status: status,
         history_count: length(history),
         text: host.present_history(history),

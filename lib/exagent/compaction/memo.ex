@@ -32,20 +32,14 @@ defmodule ExAgent.Compaction.Memo do
   Unknown or duplicate options raise `ArgumentError` before the store starts.
   """
   def start_link(opts \\ []) do
-    unless Keyword.keyword?(opts),
-      do: raise(ArgumentError, "Compaction.Memo options must be a keyword list")
+    label = "Compaction.Memo"
 
     {max, agent_opts} =
-      case Keyword.validate(opts, [:name, max_entries: @default_max]) do
-        {:ok, validated} ->
-          Keyword.pop!(validated, :max_entries)
+      opts
+      |> ExAgent.Options.validate!(label, [:name, max_entries: @default_max])
+      |> Keyword.pop!(:max_entries)
 
-        {:error, keys} ->
-          raise ArgumentError, "unknown or duplicate Compaction.Memo options: #{inspect(keys)}"
-      end
-
-    unless is_integer(max) and max > 0,
-      do: raise(ArgumentError, "expected :max_entries to be a positive integer")
+    ExAgent.Options.check!(is_integer(max) and max > 0, label, :max_entries, "a positive integer")
 
     Agent.start_link(fn -> {max, %{}, :queue.new()} end, agent_opts)
   end

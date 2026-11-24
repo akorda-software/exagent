@@ -123,18 +123,48 @@ defmodule ExAgent.ServerRunOptionsTest do
     end
   end
 
-  test "chat reports a misplaced usage limit before model or tool execution" do
-    server = start_supervised!({Server, agent: tool_agent(self())})
+  test "each request function accepts only the options that apply to it" do
+    server = __MODULE__.Unregistered
     limits = %ExAgent.UsageLimits{request_limit: 0}
 
-    assert {:error,
-            %ExAgent.RunError{
-              reason: {:unsupported, {:run_option, :usage_limits}},
-              partial: %{request_count: 0}
-            }} = Server.chat(server, "go", usage_limits: limits)
+    for {request, key} <- [
+          {fn -> Server.chat(server, "go", usage_limits: limits) end, :usage_limits},
+          {fn -> Server.send_message(server, "go", timeout: 1_000) end, :timeout},
+          {fn -> Server.stream(server, "go", timeout: 1_000) end, :timeout},
+          {fn -> Server.resume(server, request_id: "caller") end, :request_id},
+          {fn -> Server.resume(server, message_history: []) end, :message_history},
+          {fn -> Server.abort(server, request_id: "caller") end, :request_id},
+          {fn -> Server.reset(server, timeout: 1, timeout: 2) end, :timeout}
+        ] do
+      assert_raise ArgumentError, ~r/options: \[#{inspect(key)}\]$/, request
+    end
 
-    refute_received :executed
-    assert Process.alive?(server)
+    for request <- [
+          fn -> Server.abort(server, timeout: -1) end,
+          fn -> Server.set_model(server, "test", timeout: nil) end,
+          fn -> Server.checkpoint(server, timeout: 1.5) end
+        ] do
+      assert_raise ArgumentError, ~r/^call timeout/, request
+    end
+
+    assert {:error, :unavailable} = Server.abort(server, timeout: 10)
+    assert {:error, :unavailable} = Server.resume(server, timeout: 10)
+  end
+
+  test "an IO control waits only for its own timeout" do
+    server = start_supervised!({Server, agent: ExAgent.new(model: %Test{})})
+    :ok = :sys.suspend(server)
+
+    try do
+      started = System.monotonic_time(:millisecond)
+      assert {:error, :result_unconfirmed} = Server.reset(server, timeout: 50)
+      assert {:error, :result_unconfirmed} = Server.abort(server, timeout: 50)
+      assert System.monotonic_time(:millisecond) - started < 2_000
+    after
+      :sys.resume(server)
+    end
+
+    assert :ok = Server.reset(server, timeout: :infinity)
   end
 
   test "queued send_message and steer retain per-run options" do
@@ -236,7 +266,7 @@ defmodule ExAgent.ServerRunOptionsTest do
     refute_received :unexpected_model_request
   end
 
-  test "max_concurrent_requests reaches the scope validation boundary" do
+  test "an invalid run value raises in the caller before any model request" do
     parent = self()
 
     model = %Test{
@@ -250,9 +280,15 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     server = start_supervised!({Server, agent: ExAgent.new(model: model)})
 
-    assert {:error, %ExAgent.RunError{reason: :invalid_execution_scope_options}} =
-             Server.chat(server, "go", max_concurrent_requests: 0)
+    for request <- [
+          fn -> Server.chat(server, "go", max_concurrent_requests: 0) end,
+          fn -> Server.send_message(server, "go", stream_text: :yes) end,
+          fn -> Server.resume(server, permissions: :allow) end
+        ] do
+      assert_raise ArgumentError, ~r/^invalid run option :/, request
+    end
 
+    assert Server.health(server).status == :idle
     refute_received :unexpected_model_request
   end
 

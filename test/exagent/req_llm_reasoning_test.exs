@@ -249,9 +249,12 @@ defmodule ExAgent.ReqLLMReasoningTest do
     end
 
     # Qualified tools, invalid reasoning options: the adapter rejects before IO.
+    assert_raise ArgumentError, ~r/^invalid Models.ReqLLM option :reasoning_effort/, fn ->
+      model([], reasoning_effort: :extreme)
+    end
+
     cases = [
       {[reasoning_effort: :medium], {:unsupported, :reasoning_effort}},
-      {[reasoning_effort: :extreme], {:invalid_option, :reasoning_effort}},
       {[reasoning_mode: nil, model: no_reasoning, reasoning_effort: :low],
        {:invalid_option, :reasoning_effort}}
     ]

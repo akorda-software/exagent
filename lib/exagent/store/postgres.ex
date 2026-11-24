@@ -9,8 +9,8 @@ defmodule ExAgent.Store.Postgres do
   rest of exAgent: this module needs `ecto_sql` + `postgrex`, declared as optional
   dependencies that a host app adds when it wants a durable store.
   JSON does not redact secrets present in application data. Ordinary snapshots
-  retain their single-writer contract. Experimental continuation commands use one
-  row transaction and receipts; they do not make external effects transactional.
+  retain their single-writer contract. Continuation commands use one row
+  transaction and receipts; they do not make external effects transactional.
   Real SQL recovery/locking qualification is separate from offline protocol tests.
 
   ## Wiring

@@ -21,6 +21,13 @@ defmodule ExAgent.Continuation.Writer do
   alias ExAgent.Server.Snapshot
   @max_measurement 18_446_744_073_709_551_615
 
+  # Documented agent configuration keys (see the durability guide).
+  @agent_keys ~w(store id durability definition policy model_ref model_codec expires_at
+                 lease_ms deadline_at active_time_limit_ms max_checkpoint_bytes
+                 rehydrate_tools)a
+  # Set by ExAgent.Server for the runs it owns; its `:continuation` option rejects them.
+  @runtime_keys ~w(on_writer request_id snapshot_base_usage snapshot_metadata)a
+
   def config(nil), do: {:ok, nil}
 
   def config(%{kind: :composition} = config) do
@@ -50,7 +57,7 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def config(config) when is_map(config) do
-    with true <- not Map.has_key?(config, :kind),
+    with true <- Enum.all?(Map.keys(config), &(&1 in (@agent_keys ++ @runtime_keys))),
          true <- Enum.all?([:definition, :policy, :model_ref], &Record.reference?(config[&1])),
          true <- Record.text?(config[:id]) and Map.has_key?(config, :expires_at),
          true <-
@@ -61,8 +68,11 @@ defmodule ExAgent.Continuation.Writer do
          true <-
            is_integer(Map.get(config, :max_checkpoint_bytes, Record.max_bytes())) and
              Map.get(config, :max_checkpoint_bytes, Record.max_bytes()) in 1..Record.max_bytes(),
-         %{dump: dump, load: load} <- config[:model_codec],
+         %{dump: dump, load: load} = codec <- config[:model_codec],
+         true <- Record.exact?(codec, [:dump, :load]),
          true <- is_function(dump, 1) and is_function(load, 2),
+         true <- is_nil(config[:rehydrate_tools]) or is_function(config[:rehydrate_tools], 1),
+         true <- runtime_values?(config),
          :ok <- Store.require_continuation(config[:store], config[:durability]) do
       {:ok, config}
     else
@@ -73,13 +83,15 @@ defmodule ExAgent.Continuation.Writer do
 
   def config(_), do: {:error, :invalid_continuation_configuration}
 
-  def run_config(opts) do
-    config = opts[:continuation]
-    deadline = opts[:deadline]
+  @doc false
+  # Keys that ExAgent.Server adds to an agent configuration for its own runs.
+  def runtime_keys, do: @runtime_keys
 
-    if not is_nil(config) and not is_nil(deadline) and not is_integer(deadline),
-      do: {:error, :invalid_execution_scope_options},
-      else: config(config)
+  defp runtime_values?(config) do
+    (is_nil(config[:on_writer]) or is_function(config[:on_writer], 1)) and
+      (is_nil(config[:request_id]) or Record.text?(config[:request_id])) and
+      (is_nil(config[:snapshot_base_usage]) or match?(%Usage{}, config[:snapshot_base_usage])) and
+      (is_nil(config[:snapshot_metadata]) or is_map(config[:snapshot_metadata]))
   end
 
   def bind_deadline(opts) do
@@ -148,7 +160,6 @@ defmodule ExAgent.Continuation.Writer do
   def open(run, %{kind: :composition} = config, record) do
     with {:ok, config} <- config(config),
          {:ok, frame} <- Frame.capture_structural(run, config),
-         frame = structural_lifetime_frame(frame, record),
          :ok <- structural_binding(record, frame, config),
          command = structural_create(run, frame, config),
          {:ok, %{record: projected}} <-
@@ -211,23 +222,6 @@ defmodule ExAgent.Continuation.Writer do
       end
     end
   end
-
-  defp structural_lifetime_frame(frame, %{
-         "execution" => %{"progress" => %{"runtime" => %{"frame_version" => 7}}}
-       }),
-       do: frame |> Map.drop(["tool_batches", "frontier"]) |> Map.put("frame_version", 7)
-
-  defp structural_lifetime_frame(frame, %{
-         "execution" => %{"progress" => %{"runtime" => %{"frame_version" => 8}}}
-       }),
-       do: frame |> Map.delete("frontier") |> Map.put("frame_version", 8)
-
-  defp structural_lifetime_frame(frame, %{
-         "execution" => %{"progress" => %{"runtime" => %{"frame_version" => 9}}}
-       }),
-       do: frame |> Map.delete("frontier") |> Map.put("frame_version", 9)
-
-  defp structural_lifetime_frame(frame, _), do: frame
 
   defp structural_binding(nil, _, config) do
     case Store.load_record(config.store, :agent, config.id) do
@@ -428,9 +422,6 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  def restore_step(pid, root, run, config, options),
-    do: call(pid, {:restore_step, root, run, config, options})
-
   def bind_composition_scope(pid, root), do: call(pid, {:bind_composition_scope, root})
 
   def attempt_deadline(pid), do: call(pid, :attempt_deadline)
@@ -450,8 +441,7 @@ defmodule ExAgent.Continuation.Writer do
         %{"cursor" => "empty"} ->
           {:ok, %{status: :empty}}
 
-        %{"frame_version" => version, "children" => children}
-        when version in [5, 6, 7, 8, 9, 10] ->
+        %{"frame_version" => 10, "children" => children} ->
           {id, child} = Enum.find(children, fn {_, c} -> c["link"]["step_id"] === step_id end)
 
           status =
@@ -529,7 +519,6 @@ defmodule ExAgent.Continuation.Writer do
        delegate_definitions: [],
        workers: %{},
        drain_waiters: [],
-       tool_reserve: nil,
        step_ticket: nil,
        flow_tickets: %{},
        attempt_deadline: nil,
@@ -604,22 +593,6 @@ defmodule ExAgent.Continuation.Writer do
       {:reply, :ok, %{s | scope: root}}
     else
       {:error, _} = error -> {:reply, error, s}
-      _ -> {:reply, {:error, :invalid_composition_restore}, s}
-    end
-  end
-
-  def handle_call({:restore_step, root, run, config, options}, _, s) do
-    with true <- is_nil(s.scope) or s.scope == root,
-         true <- s.nodes == %{},
-         "claimed" <- s.record["execution"]["state"],
-         :ok <- if(is_nil(s.scope), do: register_owner(self(), s.config), else: :ok),
-         {:ok, s} <- restore_tool_capacity(s, run) do
-      run = %{run | continuation: self(), attempt_id: s.record["execution"]["attempt_id"]}
-
-      {:reply, {:ok, run},
-       %{s | scope: root, nodes: %{run.run_id => %{state: run, config: config, options: options}}}}
-    else
-      {:error, reason} -> {:reply, {:error, reason}, s}
       _ -> {:reply, {:error, :invalid_composition_restore}, s}
     end
   end
@@ -723,7 +696,6 @@ defmodule ExAgent.Continuation.Writer do
     {reply, s} =
       claim(%{s | record: record, scope: run.execution_scope, nodes: run.continuation_nodes})
 
-    {reply, s} = if match?({:ok, _}, reply), do: upgrade_root(s), else: {reply, s}
     {:reply, reply, s}
   end
 
@@ -946,7 +918,6 @@ defmodule ExAgent.Continuation.Writer do
              s.record["execution"]["progress"]["runtime"]["binding"]
            ),
          frame = s.record["execution"]["progress"]["runtime"],
-         true <- frame["frame_version"] in [9, 10] or length(definition.steps) == 1,
          index = length(step_nodes(frame)),
          step when not is_nil(step) <-
            Enum.at(
@@ -1083,17 +1054,6 @@ defmodule ExAgent.Continuation.Writer do
       ),
       do: {:reply, {:error, :unsupported_structural_operation}, s}
 
-  def handle_call(
-        {:attach, _, _, _, _, _},
-        _,
-        %{
-          config: %{kind: :composition},
-          record: %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => version}}}}
-        } = s
-      )
-      when version not in [10, 11],
-      do: {:reply, {:error, :unsupported_structural_operation}, s}
-
   def handle_call({:saved, run_id, id}, _, s) do
     {:reply, Frame.outcome(Frame.node(s.record["execution"]["progress"]["runtime"], run_id), id),
      s}
@@ -1116,51 +1076,10 @@ defmodule ExAgent.Continuation.Writer do
       when version in [10, 11],
       do: handle10(request, from, s)
 
-  def handle_call(
-        {:output_resolution, run, decision, parts, output},
-        _,
-        %{config: %{kind: :composition}} = s
-      ) do
-    with {:ok, entry} <- OutputResolution.new(run, decision, parts, output, checkpoint_limit(s)) do
-      runtime = s.record["execution"]["progress"]["runtime"]
-      entries = Map.get(runtime, "output_resolutions", %{})
-
-      runtime =
-        runtime
-        |> Map.put(
-          "frame_version",
-          if(runtime["frame_version"] in [7, 8, 9], do: runtime["frame_version"], else: 6)
-        )
-        |> Map.put("output_resolutions", Map.put(entries, run.model_request_id, entry))
-
-      progress = Map.put(s.record["execution"]["progress"], "runtime", runtime)
-
-      payload =
-        worker(s, %{
-          "node_id" => run.run_id,
-          "snapshot" => s.record["snapshot"],
-          "progress" => progress
-        })
-
-      case command_capacity(s, "output_resolution", payload) do
-        :ok ->
-          {reply, next} = write(s, "output_resolution", payload)
-          {:reply, ok(reply), next}
-
-        error ->
-          {:reply, error, s}
-      end
-    else
-      error -> {:reply, error, s}
-    end
-  end
-
   def handle_call({:output_resolution, _, _, _, _}, _, s), do: {:reply, :ok, s}
 
   def handle_call({:model_begin, run}, _, s) do
-    with :ok <-
-           if(s.config[:kind] == :composition, do: OutputResolution.preflight(run), else: :ok),
-         :ok <- ExecutionScope.admit_request(run.execution_scope, run.model_request_id, run.model),
+    with :ok <- ExecutionScope.admit_request(run.execution_scope, run.model_request_id, run.model),
          {:ok, progress} <- frame_progress(s, run, "request"),
          {:ok, request_data} <-
            RequestData.capture(
@@ -1181,7 +1100,6 @@ defmodule ExAgent.Continuation.Writer do
            }
          },
          {:ok, intent} <- retry_intent(s, id, intent, run.params.idempotency_key),
-         progress = legacy_admission(s, progress),
          {:ok, s} <-
            begin_effect(s, id, intent, %{"snapshot" => snapshot(run, s), "progress" => progress}) do
       {:reply, :ok, s}
@@ -1318,8 +1236,6 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   def handle_call({:observed_outcome, run, part, input}, _, s) do
-    alias ExAgent.Continuation.ToolEvidence
-    runtime = s.record["execution"]["progress"]["runtime"]
     active = Retry.active_id(s.record["execution"], effect_id(run, "tool", part.tool_call_id))
 
     identity =
@@ -1327,22 +1243,8 @@ defmodule ExAgent.Continuation.Writer do
         do: {run.model_request_id, part.tool_call_id},
         else: {run.model_request_id, part.tool_call_id, active}
 
-    if runtime["frame_version"] in [8, 9] do
-      with {:ok, observation, accounting} <-
-             ExecutionScope.observe_tool(run.execution_scope, identity, input),
-           true <- ToolEvidence.observation?(observation) do
-        case handle_call({:tool_outcome, run, part, observation}, nil, s) do
-          {:reply, :ok, next} -> {:reply, accounting, next}
-          other -> other
-        end
-      else
-        {:error, reason} -> {:reply, {:error, reason}, s}
-        _ -> {:reply, {:error, :invalid_tool_accounting}, s}
-      end
-    else
-      ExecutionScope.contribute(run.execution_scope, identity, input)
-      handle_call({:outcome, run, part}, nil, s)
-    end
+    ExecutionScope.contribute(run.execution_scope, identity, input)
+    handle_call({:outcome, run, part}, nil, s)
   end
 
   def handle_call({:outcome, run, part}, _, s) do
@@ -1352,19 +1254,17 @@ defmodule ExAgent.Continuation.Writer do
            run.model_request_id,
            part.tool_call_id
          ) do
-      nil -> handle_call({:tool_outcome, run, part, nil}, nil, s)
+      nil -> handle_call({:tool_outcome, run, part}, nil, s)
       {id, _} -> delegation_outcome(s, run, part, id, "raw")
     end
   end
 
-  def handle_call({:tool_outcome, run, part, observation}, _, s) do
+  def handle_call({:tool_outcome, run, part}, _, s) do
     progress = s.record["execution"]["progress"]
 
     with {:ok, scope} <- Frame.export_scope(s.scope, progress["runtime"]) do
       {:ok, outcome} = Outcome.new(part)
       frame = put_part(progress["runtime"], run.run_id, part) |> Frame.with_scope(scope)
-      frame = put_observation(frame, run, part, observation)
-      frame = accounting_snapshot(frame, run, s)
       progress = Map.put(progress, "runtime", frame)
 
       payload =
@@ -1395,8 +1295,6 @@ defmodule ExAgent.Continuation.Writer do
               s.record["execution"]["progress"]["runtime"]
               |> put_part(run.run_id, omitted)
               |> Frame.with_scope(scope)
-              |> put_observation(run, omitted, observation)
-              |> accounting_snapshot(run, s)
 
             progress = Map.put(s.record["execution"]["progress"], "runtime", frame)
             {:ok, omitted_outcome} = Outcome.new(omitted)
@@ -1430,40 +1328,6 @@ defmodule ExAgent.Continuation.Writer do
             {:reply, error, s}
           end
       end
-    else
-      {:error, reason} -> {:reply, {:error, reason}, s}
-    end
-  end
-
-  def handle_call({:pause, run, parts}, _, %{config: %{kind: :composition}} = s) do
-    with :ok <- pending_composition(s, run, parts),
-         approvals =
-           Enum.reduce(s.pending, Map.get(s.record["execution"]["progress"], "approvals", %{}), fn
-             {id, binding}, acc ->
-               {:ok, approval} =
-                 Approval.new(Map.put(binding, "requested_revision", s.record["revision"] + 1))
-
-               Map.put(acc, id, approval)
-           end) do
-      progress =
-        s.record["execution"]["progress"]
-        |> Map.put("approvals", approvals)
-        |> Budget.refund(elapsed(s))
-
-      {reply, next} =
-        write(
-          s,
-          "pause",
-          worker(s, %{"snapshot" => s.record["snapshot"], "progress" => progress})
-        )
-
-      reply =
-        case reply do
-          {:ok, _} -> {:ok, ref(next.record, next.config)}
-          error -> error
-        end
-
-      {:reply, reply, next}
     else
       {:error, reason} -> {:reply, {:error, reason}, s}
     end
@@ -1557,68 +1421,8 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  def handle_call({:tool_resolution, run, parts, controls, settle_error}, _, s) do
-    alias ExAgent.Continuation.ToolEvidence
-    runtime = s.record["execution"]["progress"]["runtime"]
-
-    cond do
-      runtime["frame_version"] == 9 and settle_error == nil and
-        controls === List.duplicate({false, nil}, length(parts)) and
-          pending_composition(s, run, parts) == :ok ->
-        {:reply, :ok, s}
-
-      runtime["frame_version"] in [8, 9] ->
-        key = ToolEvidence.key(run.run_id, run.model_request_id)
-        batch = runtime["tool_batches"][key]
-
-        calls =
-          Enum.zip(parts, controls)
-          |> Enum.map(fn {part, {retry, error}} ->
-            %{
-              "effect_id" => effect_id(run, "tool", part.tool_call_id),
-              "result_hash" => elem(Outcome.hash(part), 1),
-              "retry" => retry,
-              "error" => ToolEvidence.error(error)
-            }
-          end)
-
-        complete =
-          Enum.all?(calls, fn c ->
-            effect = s.record["execution"]["effects"][c["effect_id"]]
-            effect["state"] == "confirmed" and effect["outcome"]["data"]["phase"] == "final"
-          end)
-
-        if complete do
-          resolution = %{"calls" => calls, "settle_error" => ToolEvidence.error(settle_error)}
-
-          inputs =
-            Enum.zip(parts, controls)
-            |> Enum.map(fn {p, {retry, error}} -> {p.tool_name, p.status, retry, error} end)
-
-          {counts, _} = ToolEvidence.reduce(inputs, run.tool_retries, batch["limits"])
-
-          runtime =
-            runtime
-            |> put_in(["tool_batches", key, "resolution"], resolution)
-            |> put_in(["children", run.run_id, "frame", "tool_retries"], counts)
-
-          payload =
-            worker(s, %{
-              "node_id" => run.run_id,
-              "snapshot" => s.record["snapshot"],
-              "progress" => Map.put(s.record["execution"]["progress"], "runtime", runtime)
-            })
-
-          {reply, next} = write(s, "tool_resolution", payload)
-          {:reply, ok(reply), next}
-        else
-          {:reply, {:error, :execution_uncertain}, s}
-        end
-
-      true ->
-        {:reply, :ok, s}
-    end
-  end
+  # Agent Frame3 keeps no batch resolution; Frame10/11 resolve batches in handle10.
+  def handle_call({:tool_resolution, _, _, _, _}, _, s), do: {:reply, :ok, s}
 
   def handle_call({:finish, run, output}, _, s) do
     with {:ok, progress} <- frame_progress(s, run, "finish") do
@@ -1830,26 +1634,8 @@ defmodule ExAgent.Continuation.Writer do
       with {:ok, _} <- ExAgent.Tool.JSON.encoded_result(output),
            do: {:ok, output |> Jason.encode!() |> Jason.decode!()}
 
-    step? = get_in(progress, ["runtime", "children", run.run_id, "link", "kind"]) == "step"
-    operation = if step?, do: "step_output", else: "node_checkpoint"
-
-    terminal? =
-      step? and
-        map_size(progress["runtime"]["children"]) ==
-          length(progress["runtime"]["binding"]["steps"])
-
-    progress = if terminal?, do: Budget.refund(progress, elapsed(s)), else: progress
+    operation = "node_checkpoint"
     base = put_in(progress, ["runtime", "children", run.run_id, "status"], "completed")
-
-    base =
-      if step?,
-        do:
-          put_in(
-            base,
-            ["runtime", "cursor"],
-            if(terminal?, do: "completed", else: "between_steps")
-          ),
-        else: base
 
     candidate =
       case portable do
@@ -1875,13 +1661,7 @@ defmodule ExAgent.Continuation.Writer do
         {:reply, ok(reply), next}
 
       {:error, reason} ->
-        measured =
-          if step? and progress["runtime"]["frame_version"] in [6, 7, 8, 9] and
-               match?({:ok, _}, portable),
-             do: elem(portable, 1),
-             else: output
-
-        marker = Retention.marker(:checkpoint, Retention.bytes(measured), checkpoint_limit(s))
+        marker = Retention.marker(:checkpoint, Retention.bytes(output), checkpoint_limit(s))
         omitted = put_in(base, ["runtime", "children", run.run_id, "result_omitted"], marker)
         {reply, next} = write(s, operation, %{payload | "progress" => omitted})
         {:reply, if(match?({:ok, _}, reply), do: {:error, reason}, else: reply), next}
@@ -1924,7 +1704,7 @@ defmodule ExAgent.Continuation.Writer do
            Map.merge(s.config, Map.take(step, [:definition, :policy, :model_ref, :model_codec])),
          {:ok, frame} <- Frame.capture(run, config, "request"),
          {:ok, authority} <- ExecutionScope.authority(scope),
-         {:ok, tree} <- ExecutionScope.export_tree(s.scope) do
+         {:ok, _} <- ExecutionScope.export_tree(s.scope) do
       child = %{
         "parent_run_id" => s.scope.run_id,
         "link" => %{
@@ -1944,35 +1724,12 @@ defmodule ExAgent.Continuation.Writer do
         "result_omitted" => nil
       }
 
-      runtime =
-        s.record["execution"]["progress"]["runtime"]
-        |> Map.merge(%{
-          "frame_version" => s.record["execution"]["progress"]["runtime"]["frame_version"],
-          "cursor" => "running",
-          "children" =>
-            Map.put(s.record["execution"]["progress"]["runtime"]["children"], run.run_id, child)
-        })
-        |> update_in(["authority"], &Map.put(&1, run.run_id, Map.delete(authority, "usage")))
-        |> Frame.with_scope(tree)
-
-      progress = Map.put(s.record["execution"]["progress"], "runtime", runtime)
-
       payload =
-        worker(s, %{
+        worker10(s, %{
           "node_id" => run.run_id,
-          "snapshot" => s.record["snapshot"],
-          "progress" => progress
+          "node" => Map.put(child, "error", nil),
+          "authority" => Map.delete(authority, "usage")
         })
-
-      payload =
-        if run.continuation_version in [10, 11],
-          do:
-            worker10(s, %{
-              "node_id" => run.run_id,
-              "node" => Map.put(child, "error", nil),
-              "authority" => Map.delete(authority, "usage")
-            }),
-          else: payload
 
       case command_capacity(s, "step_input", payload) do
         :ok ->
@@ -2048,12 +1805,7 @@ defmodule ExAgent.Continuation.Writer do
               }
             }
 
-            resolved_payload =
-              Map.merge(payload, %{"intent" => intent, "outcome" => outcome})
-              |> update_in(
-                ["progress", "runtime"],
-                &put_observation(&1, run, part, ExAgent.Continuation.ToolEvidence.pre_dispatch())
-              )
+            resolved_payload = Map.merge(payload, %{"intent" => intent, "outcome" => outcome})
 
             case tool_command_capacity(s, "resolve_call", resolved_payload) do
               {:ok, reserved} -> write(reserved, "resolve_call", resolved_payload)
@@ -2148,37 +1900,6 @@ defmodule ExAgent.Continuation.Writer do
           {:error, reason} -> {:error, reason, s}
           {:error, _, _} = error -> error
         end
-    end
-  end
-
-  defp upgrade_root(s) do
-    old = s.record["execution"]["progress"]["runtime"]
-
-    if old["frame_version"] in [1, 2] do
-      {:ok, scope} = ExecutionScope.export_tree(s.scope)
-
-      frame =
-        old
-        |> Map.put("frame_version", 3)
-        |> Map.put("model_binding", nil)
-        |> Map.put_new("children", %{})
-        |> Map.put("scope", scope)
-
-      progress =
-        s.record["execution"]["progress"]
-        |> Map.put("runtime", frame)
-        |> then(&legacy_admission(s, &1))
-
-      {reply, next} =
-        write(
-          s,
-          "checkpoint",
-          worker(s, %{"snapshot" => s.record["snapshot"], "progress" => progress})
-        )
-
-      {if(match?({:ok, _}, reply), do: {:ok, next.record}, else: reply), next}
-    else
-      {{:ok, s.record}, s}
     end
   end
 
@@ -2602,47 +2323,6 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp pending_composition(s, run, parts) do
-    runtime = s.record["execution"]["progress"]["runtime"]
-
-    with true <- s.config.kind == :composition,
-         true <- Frame.active_step_id(runtime) == run.run_id,
-         {:ok, calls} <- Frame.approval_boundary(s.record, s.pending),
-         true <- length(parts) == length(calls),
-         true <-
-           Enum.zip(parts, calls)
-           |> Enum.all?(fn {part, call} ->
-             part.status == :pending and part.tool_call_id == call.tool_call_id and
-               part.tool_name == call.tool_name and
-               is_nil(run.prepared_tools[call.tool_name].delegation)
-           end),
-         true <-
-           Message.to_json(run.messages) ===
-             runtime["children"][run.run_id]["snapshot"]["message_history"],
-         {:ok, scope} <- ExecutionScope.export_tree(s.scope),
-         true <- Frame.with_scope(runtime, scope) === runtime do
-      :ok
-    else
-      _ -> {:error, :unsupported_structural_operation}
-    end
-  rescue
-    _ -> {:error, :unsupported_structural_operation}
-  end
-
-  defp restore_tool_capacity(s, run) do
-    approvals = Map.get(s.record["execution"]["progress"], "approvals", %{})
-    own = Map.filter(approvals, fn {_, a} -> a["run_id"] == run.run_id end)
-
-    if own != %{} and match?({:ok, _}, Frame.approval_boundary(s.record, own)) do
-      # Restore only the in-memory byte reservation. The durable batch and host
-      # counters are already admitted; never call admit_tools again here.
-      with {:ok, capacity} <- reserve_tool_batches(s, s.record),
-           do: {:ok, %{s | tool_reserve: capacity}}
-    else
-      {:ok, s}
-    end
-  end
-
   defp approval_matches?(previous, binding) do
     case Approval.new(Map.put(binding, "requested_revision", previous["requested_revision"])) do
       {:ok, candidate} -> candidate["payload_hash"] === previous["payload_hash"]
@@ -2689,37 +2369,9 @@ defmodule ExAgent.Continuation.Writer do
     with {:ok, progress} <- frame_progress(s, run, cursor) do
       payload = worker(s, %{"snapshot" => snapshot(run, s), "progress" => progress})
 
-      reserve =
-        if progress["runtime"]["frame_version"] in [8, 9] and cursor == "batch" do
-          candidate =
-            command(
-              s.record["record_id"],
-              "node_checkpoint",
-              Map.put(payload, "node_id", run.run_id)
-            )
-
-          with {:ok, %{record: projected}} <-
-                 Transition.apply(
-                   s.record,
-                   {s.config.store.namespace, :agent, s.config.id},
-                   s.record["revision"],
-                   candidate,
-                   System.system_time(:millisecond)
-                 ),
-               do: reserve_tool_batches(s, projected)
-        else
-          {:ok, nil}
-        end
-
-      case reserve do
-        {:ok, capacity} ->
-          case write_node(s, run, "checkpoint", payload) do
-            {{:ok, _}, s} -> {:ok, if(capacity, do: %{s | tool_reserve: capacity}, else: s)}
-            {{:error, reason}, s} -> {:error, reason, s}
-          end
-
-        {:error, reason} ->
-          {:error, reason, s}
+      case write_node(s, run, "checkpoint", payload) do
+        {{:ok, _}, s} -> {:ok, s}
+        {{:error, reason}, s} -> {:error, reason, s}
       end
     else
       {:error, reason} -> {:error, reason, s}
@@ -2741,29 +2393,11 @@ defmodule ExAgent.Continuation.Writer do
       frame = Map.put(frame, "permissions", previous["permissions"])
 
       frame =
-        if runtime["frame_version"] in [7, 8, 9],
-          do: Map.put(frame, "limits", previous["limits"]),
-          else: frame
-
-      frame =
         if cursor == "batch" and previous["model_request_id"] == frame["model_request_id"],
           do: Map.put(frame, "outcomes", previous["outcomes"]),
           else: frame
 
       runtime = Frame.put_node(runtime, run.run_id, frame)
-
-      runtime =
-        if runtime["frame_version"] in [8, 9] and cursor == "batch" do
-          key = ExAgent.Continuation.ToolEvidence.key(run.run_id, run.model_request_id)
-
-          update_in(
-            runtime,
-            ["tool_batches"],
-            &Map.put_new(&1, key, ExAgent.Continuation.ToolEvidence.batch(run))
-          )
-        else
-          runtime
-        end
 
       runtime =
         if run.parent_run_id,
@@ -2782,24 +2416,6 @@ defmodule ExAgent.Continuation.Writer do
       do: :ok,
       else: {:error, :continuation_model_binding_changed}
   end
-
-  defp put_observation(%{"frame_version" => version} = frame, run, part, observation)
-       when version in [8, 9] and is_map(observation) do
-    key = ExAgent.Continuation.ToolEvidence.key(run.run_id, run.model_request_id)
-
-    put_in(
-      frame,
-      ["tool_batches", key, "observations", effect_id(run, "tool", part.tool_call_id)],
-      observation
-    )
-  end
-
-  defp put_observation(frame, _, _, _), do: frame
-
-  defp accounting_snapshot(%{"frame_version" => version} = frame, run, s) when version in [8, 9],
-    do: put_in(frame, ["children", run.run_id, "snapshot"], capture_snapshot(run, s))
-
-  defp accounting_snapshot(frame, _, _), do: frame
 
   defp begin_effect(s, effect_id, intent, frame_payload \\ %{}) do
     payload = worker(s, Map.merge(%{"effect_id" => effect_id, "intent" => intent}, frame_payload))
@@ -2827,24 +2443,6 @@ defmodule ExAgent.Continuation.Writer do
       {{:ok, %{replayed: false}}, s} -> {:ok, s}
       {{:ok, _}, s} -> {:error, :stale_receipt, s}
       {{:error, reason}, s} -> {:error, reason, s}
-    end
-  end
-
-  defp legacy_admission(s, progress) do
-    frame = s.record["execution"]["progress"]["runtime"]
-    request = frame["model_request_id"]
-
-    if frame["frame_version"] == 1 and frame["cursor"] == "request" and is_binary(request) do
-      {:ok, hash} = Record.digest([frame["run_id"], request, "model", request])
-
-      if Map.has_key?(s.record["execution"]["effects"], "model-" <> hash),
-        do: progress,
-        else:
-          Map.put(progress, "legacy_model_admissions", [
-            %{"run_id" => frame["run_id"], "request_id" => request}
-          ])
-    else
-      progress
     end
   end
 
@@ -2930,341 +2528,16 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
+  defp tool_command_capacity(s, operation, payload) do
+    with :ok <- command_capacity(s, operation, payload), do: {:ok, s}
+  end
+
   # Reserve a concrete worst-case minimal outcome command before every owned IO.
   # Each pending tool gets its real IDs and marker. ToolReturn's existing history
   # codec omits contributed Usage: the ledger, not that encoded part, owns it.
   # A 4096-control-byte placeholder dominates actual Usage EFT <=4096 and its JSON
   # expansion in each ledger contribution, aggregate and model-response slot.
-  defp reserve_outcome(
-         s,
-         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => version}}}} =
-           projected,
-         effect_id
-       )
-       when version in [8, 9] do
-    if projected["execution"]["effects"][effect_id]["intent"]["kind"] == "tool",
-      do: reserved_tool_arguments(s, projected, effect_id),
-      else: reserve_legacy_outcome(s, projected, effect_id)
-  end
-
-  defp reserve_outcome(s, projected, effect_id),
-    do: reserve_legacy_outcome(s, projected, effect_id)
-
-  defp reserve_tool_batches(s, projected) do
-    alias ExAgent.Continuation.ToolEvidence
-    usage = ToolEvidence.reservation_usage()
-    data = Usage.to_map(usage)
-    error = ToolEvidence.reservation_error()
-    root = projected["execution"]["progress"]["runtime"]
-
-    {root, effects} =
-      Enum.reduce(root["tool_batches"], {root, projected["execution"]["effects"]}, fn
-        {_, %{"resolution" => resolution}}, acc when not is_nil(resolution) ->
-          acc
-
-        {key, batch}, {frame, effects} ->
-          run = batch["run_id"]
-          request = batch["request_id"]
-          calls = ToolEvidence.calls(projected, batch)
-
-          {frame, effects, controls} =
-            Enum.reduce(calls, {frame, effects, []}, fn call, {frame, effects, controls} ->
-              id = ToolEvidence.effect_id(run, request, call.tool_call_id)
-              existing = effects[id]
-
-              {frame, part} =
-                if Map.has_key?(batch["observations"], id) do
-                  {:ok, [%Message.Request{parts: [part]}]} =
-                    Message.from_json(Frame.node(frame, run)["outcomes"][call.tool_call_id])
-
-                  {frame, part}
-                else
-                  part = %Part.ToolReturn{
-                    tool_name: call.tool_name,
-                    tool_call_id: call.tool_call_id,
-                    status: :validation_error,
-                    content: nil,
-                    payload_omitted:
-                      Retention.marker(:checkpoint, @max_measurement, checkpoint_limit(s))
-                  }
-
-                  ancestors = reserve_ancestors(frame["scope"]["nodes"], run, data)
-
-                  op = %{
-                    "id" => ["tool", request, call.tool_call_id],
-                    "run_id" => run,
-                    "usage" => data,
-                    "terminal_usage" => data,
-                    "complete" => true,
-                    "ancestors" => ancestors
-                  }
-
-                  obs = %{
-                    "origin" => "tool_return",
-                    "presence" => "usage",
-                    "usage" => data,
-                    "application" => %{
-                      "status" => "contributed",
-                      "complete" => true,
-                      "ancestors" => ancestors
-                    }
-                  }
-
-                  frame =
-                    frame
-                    |> put_part(run, part)
-                    |> update_in(["scope", "operations"], &(&1 ++ [op]))
-                    |> put_in(["tool_batches", key, "observations", id], obs)
-
-                  {frame, part}
-                end
-
-              raw_hash = existing && existing["outcome"]["data"]["raw_hash"]
-              {:ok, outcome} = Outcome.new(part, "final", raw_hash)
-
-              intent =
-                if existing,
-                  do: existing["intent"],
-                  else: %{
-                    "kind" => "tool",
-                    "call_id" => call.tool_call_id,
-                    "payload" => %{
-                      "phase" => "dispatch",
-                      "run_id" => run,
-                      "model_request_id" => request,
-                      "tool_name" => call.tool_name,
-                      "args" =>
-                        get_in(projected, [
-                          "execution",
-                          "progress",
-                          "approvals",
-                          "approval-" <>
-                            elem(Record.digest([run, request, "approval", call.tool_call_id]), 1),
-                          "args"
-                        ]) || %{},
-                      "call_hash" => elem(Outcome.call_hash(call), 1),
-                      "schema_hash" => batch["limits"][call.tool_name]["schema_hash"]
-                    }
-                  }
-
-              effects =
-                Map.put(effects, id, %{
-                  "intent" => intent,
-                  "state" => "confirmed",
-                  "outcome" => outcome
-                })
-
-              control = %{
-                "effect_id" => id,
-                "result_hash" => outcome["data"]["result_hash"],
-                "retry" =>
-                  frame["tool_batches"][key]["observations"][id]["application"]["status"] !=
-                    "rejected",
-                "error" => error
-              }
-
-              {frame, effects, controls ++ [control]}
-            end)
-
-          resolution = %{"calls" => controls, "settle_error" => error}
-          batch = %{frame["tool_batches"][key] | "resolution" => resolution}
-          frame = put_in(frame, ["tool_batches", key], batch)
-          fake = put_in(projected, ["execution", "effects"], effects)
-
-          {counts, _} =
-            ToolEvidence.reduce_resolution(
-              batch,
-              calls,
-              fake,
-              Frame.node(frame, run)["tool_retries"]
-            )
-
-          frame = put_in(frame, ["children", run, "frame", "tool_retries"], counts)
-          {frame, effects}
-      end)
-
-    root = Frame.with_scope(root, root["scope"])
-
-    root =
-      update_in(root, ["children"], fn children ->
-        Map.new(children, fn {id, child} ->
-          snapshot_usage =
-            if ToolEvidence.rejected?(root, id),
-              do: Usage.to_map(Usage.partial(usage)),
-              else: data
-
-          {id,
-           if(child["status"] == "completed",
-             do: child,
-             else: put_in(child, ["snapshot", "usage"], snapshot_usage)
-           )}
-        end)
-      end)
-
-    candidate =
-      projected
-      |> put_in(["execution", "effects"], effects)
-      |> put_in(["execution", "progress", "runtime"], root)
-
-    payload =
-      worker(s, %{
-        "node_id" => Frame.active_step_id(root),
-        "snapshot" => candidate["snapshot"],
-        "progress" => candidate["execution"]["progress"]
-      })
-
-    closing = command(projected["record_id"], "tool_resolution", payload)
-
-    # Validate a coherent future current/command pair, not merely a large JSON
-    # object. In the current copy all finals/observations already exist, while
-    # counters still precede the pending resolution. No synthetic effect is saved.
-    control_current =
-      Enum.reduce(projected["execution"]["progress"]["runtime"]["tool_batches"], candidate, fn
-        {key, %{"resolution" => nil, "run_id" => run}}, current ->
-          current
-          |> put_in(["execution", "progress", "runtime", "tool_batches", key, "resolution"], nil)
-          |> put_in(
-            ["execution", "progress", "runtime", "children", run, "frame", "tool_retries"],
-            Frame.node(projected["execution"]["progress"]["runtime"], run)["tool_retries"]
-          )
-
-        _, current ->
-          current
-      end)
-
-    # All retry counters grow in the projection. A non-retry boolean is one
-    # encoded byte larger; charge the exact codec delta for every projected call.
-    calls =
-      Enum.reduce(root["tool_batches"], 0, fn {_, b}, n ->
-        if is_nil(
-             projected["execution"]["progress"]["runtime"]["tool_batches"][
-               ToolEvidence.key(b["run_id"], b["request_id"])
-             ]["resolution"]
-           ), do: n + length(b["resolution"]["calls"]), else: n
-      end)
-
-    token = token(s, projected["revision"], closing)
-
-    token_bytes =
-      Retention.bytes(token) + calls * (Retention.bytes(false) - Retention.bytes(true))
-
-    with {:ok, %{record: committed}} <-
-           Transition.apply(
-             control_current,
-             {s.config.store.namespace, :agent, s.config.id},
-             projected["revision"],
-             closing,
-             System.system_time(:millisecond)
-           ),
-         :ok <-
-           if(token_bytes <= checkpoint_limit(s),
-             do: :ok,
-             else: {:error, Retention.error(:checkpoint, token_bytes, checkpoint_limit(s))}
-           ),
-         :ok <- Retention.check(committed, checkpoint_limit(s), :checkpoint) do
-      # Preserve the original cleanup horizon, not the smaller synthetic-final one.
-      bytes =
-        byte_size(Jason.encode!(committed)) + Record.cleanup_reserve_bytes(projected) +
-          calls * (byte_size(Jason.encode!(false)) - byte_size(Jason.encode!(true)))
-
-      if bytes <= Record.max_bytes() do
-        {_, batch} =
-          Enum.find(projected["execution"]["progress"]["runtime"]["tool_batches"], fn {_, b} ->
-            is_nil(b["resolution"])
-          end)
-
-        {:ok,
-         %{
-           run_id: batch["run_id"],
-           request_id: batch["request_id"],
-           json_room: Record.max_bytes() - bytes,
-           term_room:
-             min(
-               checkpoint_limit(s) - token_bytes,
-               checkpoint_limit(s) - Retention.bytes(committed)
-             ),
-           arguments: argument_sizes(projected, batch["run_id"], batch["request_id"])
-         }}
-      else
-        {:error, :record_limit}
-      end
-    end
-  end
-
-  # The expensive concurrent projection is reserved before Task spawning. During
-  # admission only effective argument growth can differ; result/control space is
-  # already held. Rebase this margin whenever an outcome changes the record.
-  defp reserved_tool_arguments(%{tool_reserve: reserve}, projected, id) when is_map(reserve) do
-    payload = projected["execution"]["effects"][id]["intent"]["payload"]
-
-    if payload["run_id"] == reserve.run_id and payload["model_request_id"] == reserve.request_id do
-      {json, term} =
-        Enum.reduce(
-          argument_sizes(projected, reserve.run_id, reserve.request_id),
-          {0, 0},
-          fn {effect, {j, t}}, {js, ts} ->
-            {before_j, before_t} = Map.get(reserve.arguments, effect, {0, 0})
-            {js + max(j - before_j, 0), ts + max(t - before_t, 0)}
-          end
-        )
-
-      cond do
-        json > reserve.json_room ->
-          {:error, :record_limit}
-
-        term > reserve.term_room ->
-          {:error, Retention.error(:checkpoint, term, reserve.term_room)}
-
-        true ->
-          :ok
-      end
-    else
-      {:error, :invalid_tool_reservation}
-    end
-  end
-
-  defp reserved_tool_arguments(_, _, _), do: {:error, :invalid_tool_reservation}
-
-  defp argument_sizes(record, run, request) do
-    for {id, effect} <- record["execution"]["effects"],
-        effect["intent"]["kind"] == "tool",
-        payload = effect["intent"]["payload"],
-        payload["run_id"] == run and payload["model_request_id"] == request,
-        args = payload["args"] || %{},
-        into: %{},
-        do:
-          {id,
-           {byte_size(Jason.encode!(args)) - byte_size(Jason.encode!(%{})),
-            Retention.bytes(args) - Retention.bytes(%{})}}
-  end
-
-  defp tool_command_capacity(s, operation, payload) do
-    if s.record["execution"]["progress"]["runtime"]["frame_version"] in [8, 9] do
-      command = command(s.record["record_id"], operation, payload)
-
-      with :ok <-
-             Retention.check(
-               token(s, s.record["revision"], command),
-               checkpoint_limit(s),
-               :checkpoint
-             ),
-           {:ok, %{record: projected}} <-
-             Transition.apply(
-               s.record,
-               {s.config.store.namespace, :agent, s.config.id},
-               s.record["revision"],
-               command,
-               System.system_time(:millisecond)
-             ),
-           {:ok, reserve} <- reserve_tool_batches(s, projected) do
-        {:ok, %{s | tool_reserve: reserve}}
-      end
-    else
-      with :ok <- command_capacity(s, operation, payload), do: {:ok, s}
-    end
-  end
-
-  defp reserve_legacy_outcome(s, projected, effect_id) do
+  defp reserve_outcome(s, projected, effect_id) do
     usage =
       Usage.qualify(%Usage{
         input_tokens: 0,
@@ -3310,10 +2583,7 @@ defmodule ExAgent.Continuation.Writer do
       |> Map.put("runtime", frame)
       |> Map.put("outcome_usage_reserve", Usage.to_map(usage))
 
-    snapshot =
-      if projected["record_version"] == 2,
-        do: projected["snapshot"],
-        else: Map.put(projected["snapshot"], "usage", Usage.to_map(usage))
+    snapshot = Map.put(projected["snapshot"], "usage", Usage.to_map(usage))
 
     {snapshot, progress} =
       reserve_model_responses(snapshot, progress, active_effects, usage, s)
@@ -3345,58 +2615,6 @@ defmodule ExAgent.Continuation.Writer do
           "progress" => progress
         }
       )
-
-    payload =
-      if projected["record_version"] == 2 and
-           projected["execution"]["effects"][effect_id]["intent"]["kind"] == "model" do
-        run_id = projected["execution"]["effects"][effect_id]["intent"]["payload"]["run_id"]
-        child = progress["runtime"]["children"][run_id]
-        {:ok, messages} = Message.from_json(child["snapshot"]["message_history"])
-
-        Map.put(
-          payload,
-          "outcome",
-          Outcome.model(List.last(messages), child["frame"]["model_data"], false)
-        )
-      else
-        payload
-      end
-
-    # Frame5 validates tool bytes against the journal even in this capacity-only
-    # projection. Use the concrete reserved parts, not unrelated dummy hashes.
-    {projected, payload} =
-      if projected["record_version"] == 2 do
-        Enum.reduce(active_effects, {projected, payload}, fn
-          {id, %{"state" => "running", "intent" => %{"kind" => "tool"} = intent}},
-          {record, payload} ->
-            node = Frame.node(frame, intent["payload"]["run_id"])
-
-            {:ok, [%Message.Request{parts: [part]}]} =
-              Message.from_json(node["outcomes"][intent["call_id"]])
-
-            {:ok, outcome} = Outcome.new(part)
-
-            if id == effect_id do
-              {record, Map.put(payload, "outcome", outcome)}
-            else
-              effect = %{
-                record["execution"]["effects"][id]
-                | "state" => "confirmed",
-                  "outcome" => outcome
-              }
-
-              record = put_in(record, ["execution", "effects", id], effect)
-              runtime = record["execution"]["progress"]["runtime"]
-              runtime = put_part(runtime, intent["payload"]["run_id"], part)
-              {put_in(record, ["execution", "progress", "runtime"], runtime), payload}
-            end
-
-          _, acc ->
-            acc
-        end)
-      else
-        {projected, payload}
-      end
 
     closing = command(projected["record_id"], "outcome", payload)
 
@@ -3445,32 +2663,26 @@ defmodule ExAgent.Continuation.Writer do
 
   defp reserve_delegations(frame, s) do
     Enum.reduce(Map.get(frame, "children", %{}), frame, fn {id, child}, runtime ->
-      if get_in(child, ["link", "kind"]) == "step" do
-        # Step completion has no parent tool outcome. Its minimal omission and
-        # receipt are covered by the record's existing per-child cleanup reserve.
+      if child["outcome"] && child["outcome"]["data"]["phase"] == "final" do
         runtime
       else
-        if child["outcome"] && child["outcome"]["data"]["phase"] == "final" do
-          runtime
-        else
-          marker = Retention.marker(:checkpoint, @max_measurement, checkpoint_limit(s))
+        marker = Retention.marker(:checkpoint, @max_measurement, checkpoint_limit(s))
 
-          part = %Part.ToolReturn{
-            tool_name: child["call"]["tool_name"],
-            tool_call_id: child["call"]["call_id"],
-            status: :succeeded,
-            content: nil,
-            payload_omitted: marker
-          }
+        part = %Part.ToolReturn{
+          tool_name: child["call"]["tool_name"],
+          tool_call_id: child["call"]["call_id"],
+          status: :succeeded,
+          content: nil,
+          payload_omitted: marker
+        }
 
-          {:ok, outcome} = Outcome.new(part, "final")
+        {:ok, outcome} = Outcome.new(part, "final")
 
-          runtime
-          |> put_part(child["parent_run_id"], part)
-          |> put_in(["children", id, "result_omitted"], marker)
-          |> put_in(["children", id, "parent_result"], Outcome.encode(part))
-          |> put_in(["children", id, "outcome"], outcome)
-        end
+        runtime
+        |> put_part(child["parent_run_id"], part)
+        |> put_in(["children", id, "result_omitted"], marker)
+        |> put_in(["children", id, "parent_result"], Outcome.encode(part))
+        |> put_in(["children", id, "outcome"], outcome)
       end
     end)
   end

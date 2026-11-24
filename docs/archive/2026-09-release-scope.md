@@ -1,7 +1,7 @@
 # Alcance de la próxima major
 
 > **Archivado el 2026-09-21.** Sustituido por el
-> [alcance v2](../development/release-scope.md); la decisión posterior del usuario
+> [alcance v2](2026-v2-development/release-scope.md); la decisión posterior del usuario
 > incluye C7 acotado. Este documento conserva el alcance H1 de su fecha.
 
 **H1 — decisiones acordadas el 2026-09-16.** Base inspeccionada: `7f25b33`,
@@ -25,7 +25,7 @@ nominal1.3.0, checkout inicialmente limpio. El estado de los seis hitos se manti
 5. **ReqLLM solicitado el 2026-09-21.** Integrar un backend principal de modelos,
    manteniendo el contrato de ejecución en ExAgent. Las apps actuales son pruebas
    de concepto; no condicionan la API futura. H3.0 ejecutará la adopción y retirada
-   de duplicación con migración de contratos publicados. Véase [dirección](../development/framework-direction.md).
+   de duplicación con migración de contratos publicados. Véase [dirección](2026-v2-development/framework-direction.md).
 
 ## Capacidades incluidas y frontera que debe aceptarse
 
@@ -43,7 +43,7 @@ nominal1.3.0, checkout inicialmente limpio. El estado de los seis hitos se manti
 
 Estos contratos ya tienen implementación y evidencia local de la primera auditoría;
 «incluido» no certifica todavía todas las integraciones externas. Los puntos P2
-del [informe](../development/testing-audit.md) se contrastan al trabajar en su frontera, no como
+del [informe](2026-v2-development/testing-audit.md) se contrastan al trabajar en su frontera, no como
 otra auditoría general obligatoria. No hay que añadir APIs nuevas para llenar filas.
 
 ## Proveedores, modelos y runtimes

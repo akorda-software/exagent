@@ -531,8 +531,7 @@ defmodule ExAgent.Continuation do
          {:ok, page} <- Store.scan_records(store, query) do
       results =
         Enum.map(page.records, fn record ->
-          [_, kind, id] = record["key"]
-          kind = Enum.find([:agent, :session], &(Atom.to_string(&1) == kind))
+          [_, "agent", id] = record["key"]
 
           command = %{
             "record_id" => record["record_id"],
@@ -542,7 +541,7 @@ defmodule ExAgent.Continuation do
             "payload" => %{"before" => before}
           }
 
-          {record["key"], Store.transition(store, kind, id, record["revision"], command)}
+          {record["key"], Store.transition(store, :agent, id, record["revision"], command)}
         end)
 
       {:ok, %{results: results, cursor: page.cursor}}

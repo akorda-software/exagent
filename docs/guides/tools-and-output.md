@@ -199,8 +199,8 @@ repeating a write, reconcile its effect with the system that owns it.
 
 This ID is available when the submission tool returns a result. If the
 enclosing run kills the tool first, use the run's ordinary uncertain-effect
-recovery. For a job store on another node, upgrade the store before its
-clients. A network interruption can affect delivery and later status queries.
+recovery. For a job store on another node, upgrade the store and its
+clients together. A network interruption can affect delivery and later status queries.
 
 ## Keep tool results and loops in check
 
@@ -232,7 +232,8 @@ guard = ExAgent.Tool.RepeatGuard.new(warn_at: 3, tools: {:except, ["job_status"]
 ExAgent.new(model: model, tools: tools, capabilities: [limit, guard])
 ```
 
-Supply each option once when configuring either capability. Use
+Pass the options of either capability as a keyword list, each key once; a map
+or stream raises `ArgumentError`. Use
 `Keyword.merge/2` to override a default byte limit, repetition threshold or
 tool filter. For example, the following limit applies only to reads.
 
@@ -395,10 +396,8 @@ search result now retains the matched tools' descriptions, so choose a small
 future results. With an already shortened history, search again to load the
 intended tool. Previously loaded tools stay in the conversation.
 
-If a live Server retains a search capability built on 2.3.0 during a code
-upgrade, its index can still restore a shortened search by tool name or
-description. Rebuild the capability with `Search.new/1` to index argument
-keywords and replace its search callback before purging the old module.
+A search capability built by 2.x cannot cross a hot code upgrade: rebuild it
+with `Search.new/1` and restart the Server with the rebuilt agent.
 When trimming history, keep the original call alongside a shortened result
 so discovery can recover its matches.
 
@@ -569,7 +568,9 @@ repetitions. Subsets of mapped enum members use their declared storage values.
 Native JSON Schema uses `output_profile: :chat_json_schema_v1` on the model and
 `output_mode: :native` on the agent. It sends a separate, non-strict schema and
 does not create an output tool. The local changeset remains authoritative;
-there is no automatic fallback to tool mode or JSON repair.
+there is no automatic fallback to tool mode or JSON repair. `ExAgent.new/1`
+raises `ArgumentError` for `output_mode: :native` with text output, or when
+`:output` is neither `:text` nor a loaded Ecto schema module.
 
 When a JSON object violates the schema, retry feedback includes the same
 validation errors as tool arguments, with paths into the original JSON.

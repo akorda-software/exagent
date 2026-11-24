@@ -86,7 +86,7 @@ defmodule ExAgent.Jobs do
 
   use GenServer
 
-  alias ExAgent.{ErrorProjection, Tool}
+  alias ExAgent.{ErrorProjection, ServerCall, Tool}
 
   defmodule Job do
     @moduledoc """
@@ -192,9 +192,12 @@ defmodule ExAgent.Jobs do
     submit(jobs, {:start, new_id(), name, fun, notify, timeout})
   end
 
-  @doc "Current state of a job."
-  @spec status(server(), String.t()) :: {:ok, Job.t()} | {:error, :not_found}
-  def status(jobs, id), do: GenServer.call(jobs, {:status, id})
+  @doc """
+  Current state of a job. Returns `{:error, :unavailable}` if the store does
+  not reply within five seconds: a read has no effect to confirm.
+  """
+  @spec status(server(), String.t()) :: {:ok, Job.t()} | {:error, :not_found | :unavailable}
+  def status(jobs, id), do: ServerCall.call(jobs, {:status, id}, 5_000, :unavailable)
 
   @doc """
   Wait up to `timeout` ms for a job to finish and return its state.
@@ -206,8 +209,10 @@ defmodule ExAgent.Jobs do
   when it observes the loss. The job continues running. If the store resumes
   processing after a local call's deadline (the wait plus five seconds of
   call overhead), that waiter no longer suppresses the completion notification.
+  Returns `{:error, :unavailable}` if the store does not reply within that deadline.
   """
-  @spec wait(server(), String.t(), non_neg_integer()) :: {:ok, Job.t()} | {:error, :not_found}
+  @spec wait(server(), String.t(), non_neg_integer()) ::
+          {:ok, Job.t()} | {:error, :not_found | :unavailable}
   def wait(jobs, id, timeout) when is_integer(timeout) and timeout >= 0 do
     if timeout > @max_wait_ms,
       do: raise(ArgumentError, "wait timeout must be at most #{@max_wait_ms} milliseconds")
@@ -217,11 +222,11 @@ defmodule ExAgent.Jobs do
     case GenServer.whereis(jobs) do
       pid when is_pid(pid) and node(pid) == node() ->
         deadline = System.monotonic_time(:millisecond) + call_timeout
-        GenServer.call(pid, {:wait, id, timeout, deadline}, call_timeout)
+        ServerCall.call(pid, {:wait, id, timeout, deadline}, call_timeout, :unavailable)
 
       server ->
-        # Another VM has its own clock and may run an earlier store version.
-        GenServer.call(server || jobs, {:wait, id, timeout}, call_timeout)
+        # Another VM has its own monotonic clock, so a remote wait has no deadline.
+        ServerCall.call(server || jobs, {:wait, id, timeout, nil}, call_timeout, :unavailable)
     end
   end
 
@@ -231,16 +236,18 @@ defmodule ExAgent.Jobs do
   Returns `{:error, :unavailable}` if the store was observed absent before
   sending, or `{:error, :result_unconfirmed}` if the call exits without a
   reply. The request may have stopped the job. Check `status/2` with the same
-  ID when the store is reachable. Reads such as `status/2` can propagate call
-  exits.
+  ID when the store is reachable.
   """
   @spec cancel(server(), String.t()) ::
           {:ok, Job.t()} | {:error, :not_found | :unavailable | :result_unconfirmed}
-  def cancel(jobs, id), do: call_if_available(jobs, {:cancel, id}, :result_unconfirmed)
+  def cancel(jobs, id), do: ServerCall.call(jobs, {:cancel, id}, 5_000, :result_unconfirmed)
 
-  @doc "Running and retained finished jobs, newest first."
-  @spec list(server()) :: [Job.t()]
-  def list(jobs), do: GenServer.call(jobs, :list)
+  @doc """
+  Running and retained finished jobs, newest first, as `{:ok, jobs}`.
+  Returns `{:error, :unavailable}` if the store does not reply within five seconds.
+  """
+  @spec list(server()) :: {:ok, [Job.t()]} | {:error, :unavailable}
+  def list(jobs), do: list(jobs, [])
 
   @doc """
   List running and retained finished jobs, newest by `started_at` first.
@@ -248,12 +255,11 @@ defmodule ExAgent.Jobs do
   of matching jobs. Both options are optional. Jobs with identical start
   times have no guaranteed relative order.
 
-  Local stores filter before replying. Across nodes the caller filters the
-  ordinary list, so stores running older versions can also serve the query.
+  The store filters before replying, locally and across nodes. The reply
+  follows `list/1`.
   """
-  @spec list(server(), status: Job.status(), limit: non_neg_integer()) :: [Job.t()]
-  def list(jobs, []), do: list(jobs)
-
+  @spec list(server(), status: Job.status(), limit: non_neg_integer()) ::
+          {:ok, [Job.t()]} | {:error, :unavailable}
   def list(jobs, opts) do
     validate_opts!(opts, "Jobs.list", [:status, :limit])
 
@@ -268,16 +274,7 @@ defmodule ExAgent.Jobs do
         raise ArgumentError, "invalid Jobs.list option: #{inspect(key)}"
     end)
 
-    status = opts[:status]
-    limit = opts[:limit]
-
-    case GenServer.whereis(jobs) do
-      pid when is_pid(pid) and node(pid) == node() ->
-        GenServer.call(pid, {:list, status, limit})
-
-      server ->
-        (server || jobs) |> list() |> filter_status(status) |> limit_jobs(limit)
-    end
+    ServerCall.call(jobs, {:list, opts[:status], opts[:limit]}, 5_000, :unavailable)
   end
 
   # ---------------------------------------------------------------------------
@@ -434,7 +431,7 @@ defmodule ExAgent.Jobs do
         takes_ctx: false,
         call:
           Tool.JSON.with_string_keys(fn %{"job_id" => id} ->
-            report(reachable(fn -> status(jobs, id) end), id)
+            report(status(jobs, id), id)
           end)
       ),
       Tool.new(
@@ -455,7 +452,7 @@ defmodule ExAgent.Jobs do
         call:
           Tool.JSON.with_string_keys(fn %{"job_id" => id, "seconds" => seconds} ->
             seconds = seconds |> trunc() |> max(1) |> min(max_wait)
-            report(reachable(fn -> wait(jobs, id, seconds * 1_000) end), id)
+            report(wait(jobs, id, seconds * 1_000), id)
           end)
       ),
       Tool.new(
@@ -479,11 +476,13 @@ defmodule ExAgent.Jobs do
   snapshot from `status/2`, `wait/3` or the completion callback. Resending a
   terminal snapshot can start another turn.
 
-  Admission errors such as `{:error, :queue_full}` are returned directly.
-  If the call exits, including when the Server is unavailable or the reply
-  times out, returns `{:error, :delivery_unconfirmed}`. The Server may still
-  process the message. Check conversation history or observed events before
-  resending it. The finished job remains available under its retention policy.
+  Admission errors such as `{:error, :queue_full}` are returned directly, as
+  are the replies of `ExAgent.Server.send_message/3` without an admission:
+  `{:error, :unavailable}` when no Server process exists, and
+  `{:error, {:delivery_unconfirmed, job.id}}` when the call exits after
+  sending. The Server may then still process the message. Check conversation
+  history or observed events before resending it. The finished job remains
+  available under its retention policy.
   """
   @spec notify_server(GenServer.server(), Job.t()) :: :ok | {:error, term()}
   def notify_server(_server, %Job{status: :running}), do: {:error, :job_running}
@@ -493,8 +492,6 @@ defmodule ExAgent.Jobs do
       {:ok, _id} -> :ok
       {:error, _} = error -> error
     end
-  catch
-    :exit, _ -> {:error, :delivery_unconfirmed}
   end
 
   @doc """
@@ -609,19 +606,7 @@ defmodule ExAgent.Jobs do
   defp new_id, do: "job_" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
 
   defp submit(jobs, {:start, id, _, _, _, _} = request),
-    do: call_if_available(jobs, request, {:delivery_unconfirmed, id})
-
-  defp call_if_available(jobs, request, unconfirmed) do
-    server = GenServer.whereis(jobs)
-
-    # Only report a definite local absence when we have not sent the request.
-    if is_nil(server) or
-         (is_pid(server) and node(server) == node() and not Process.alive?(server)),
-       do: {:error, :unavailable},
-       else: GenServer.call(server, request)
-  catch
-    :exit, _ -> {:error, unconfirmed}
-  end
+    do: ServerCall.call(jobs, request, 5_000, {:delivery_unconfirmed, id})
 
   defp background_call(%Tool{takes_ctx: true, call: call}, ctx, args),
     do: fn -> call.(ctx, args) end
@@ -676,14 +661,6 @@ defmodule ExAgent.Jobs do
       "error" => "Cancellation was not confirmed. Check job_status with this job_id."
     }
 
-  # A stopped or restarting store must not fail the run: the model gets a
-  # result it can act on.
-  defp reachable(fun) do
-    fun.()
-  catch
-    :exit, _reason -> {:error, :unavailable}
-  end
-
   defp put_present(map, _key, nil), do: map
   defp put_present(map, key, value), do: Map.put(map, key, value)
 
@@ -714,7 +691,7 @@ defmodule ExAgent.Jobs do
        sup: sup,
        opts: Map.new(opts),
        jobs: %{},
-       # task ref => {id, task, deadline marker or legacy timer, notify, started_monotonic}
+       # task ref => {id, task, {:deadline, expired_flag}, notify, started_monotonic}
        running: %{},
        notices: %{},
        finished: :queue.new(),
@@ -723,10 +700,6 @@ defmodule ExAgent.Jobs do
   end
 
   @impl true
-  # Allow a pre-upgrade caller or a message already in this mailbox to finish.
-  def handle_call({:start, name, fun, notify, timeout}, from, state),
-    do: handle_call({:start, new_id(), name, fun, notify, timeout}, from, state)
-
   def handle_call({:start, id, name, fun, notify, timeout}, _from, state) do
     if map_size(state.running) >= state.opts.max_running or Map.has_key?(state.jobs, id) or
          (notify != nil and notices_full?(state)) do
@@ -760,9 +733,6 @@ defmodule ExAgent.Jobs do
 
   def handle_call({:status, id}, _from, state), do: {:reply, fetch(state, id), state}
 
-  def handle_call({:wait, id, timeout}, from, state),
-    do: handle_call({:wait, id, timeout, nil}, from, state)
-
   def handle_call({:wait, id, timeout, deadline}, {pid, _} = from, state) do
     timeout =
       if is_integer(deadline) and node(pid) == node() do
@@ -794,8 +764,7 @@ defmodule ExAgent.Jobs do
     end
   end
 
-  def handle_call(:list, from, state), do: handle_call({:list, nil, nil}, from, state)
-  def handle_call({:list, _status, 0}, _from, state), do: {:reply, [], state}
+  def handle_call({:list, _status, 0}, _from, state), do: {:reply, {:ok, []}, state}
 
   def handle_call({:list, status, limit}, _from, state) do
     jobs =
@@ -805,8 +774,12 @@ defmodule ExAgent.Jobs do
       |> Enum.sort_by(& &1.started_at, {:desc, DateTime})
       |> limit_jobs(limit)
 
-    {:reply, jobs, state}
+    {:reply, {:ok, jobs}, state}
   end
+
+  # A request from another release or a direct call must not stop the store
+  # and its running jobs.
+  def handle_call(_request, _from, state), do: {:reply, {:error, :unsupported_request}, state}
 
   defp filter_status(jobs, nil), do: jobs
   defp filter_status(jobs, status), do: Enum.filter(jobs, &(&1.status == status))
@@ -824,12 +797,6 @@ defmodule ExAgent.Jobs do
       when is_map_key(state.running, ref) do
     entry = Map.fetch!(state.running, ref)
     {:noreply, finish_exit(state, ref, entry, reason)}
-  end
-
-  # A timeout scheduled before a code upgrade may still be in the mailbox.
-  def handle_info({:job_timeout, ref}, state) when is_map_key(state.running, ref) do
-    {_id, task, _timer, _notify, _started} = entry = Map.fetch!(state.running, ref)
-    {:noreply, stop(state, ref, entry, task, :timeout, "Timed out.", true)}
   end
 
   def handle_info({:job_notice_down, ref, :process, _pid, _reason}, %{notices: notices} = state)
@@ -861,7 +828,7 @@ defmodule ExAgent.Jobs do
   def handle_info(_message, state), do: {:noreply, state}
 
   defp notices_full?(state) do
-    notifying = map_size(Map.get(state, :notices, %{}))
+    notifying = map_size(state.notices)
 
     reserved =
       Enum.count(state.running, fn {_ref, {_id, _task, _deadline, notify, _started}} ->
@@ -935,8 +902,6 @@ defmodule ExAgent.Jobs do
   defp expired?({_id, _task, {:deadline, mark}, _notify, _started}),
     do: :atomics.get(mark, 1) == 1
 
-  defp expired?(_entry), do: false
-
   defp complete(state, ref, entry, :timeout),
     do: finish(state, ref, entry, :timeout, nil, "Timed out.", true)
 
@@ -962,9 +927,7 @@ defmodule ExAgent.Jobs do
     :throw, _ -> {:error, interrupted_message("throw")}
   end
 
-  defp finish(state, ref, {id, _task, timer, notify, started}, status, text, error, notify?) do
-    if is_reference(timer), do: Process.cancel_timer(timer)
-
+  defp finish(state, ref, {id, _task, _deadline, notify, started}, status, text, error, notify?) do
     job = %{
       Map.fetch!(state.jobs, id)
       | status: status,
@@ -1011,7 +974,7 @@ defmodule ExAgent.Jobs do
     case Task.Supervisor.start_child(state.sup, fn -> notify.(job) end) do
       {:ok, pid} ->
         ref = Process.monitor(pid, tag: :job_notice_down)
-        Map.update(state, :notices, %{ref => true}, &Map.put(&1, ref, true))
+        put_in(state.notices[ref], true)
 
       {:error, _reason} ->
         state
@@ -1026,19 +989,11 @@ defmodule ExAgent.Jobs do
       Process.cancel_timer(timer)
       false
     else
-      reply_waiter({from, timer}, reply) and active?
+      Process.cancel_timer(timer)
+      live? = node(pid) != node() or Process.alive?(pid)
+      GenServer.reply(from, reply)
+      live? and active?
     end
-  end
-
-  # Waiters registered before a code upgrade have no call deadline.
-  defp reply_waiter({from, timer, monitor}, reply),
-    do: reply_waiter({from, timer, monitor, nil}, reply)
-
-  defp reply_waiter({{pid, _} = from, timer}, reply) do
-    Process.cancel_timer(timer)
-    live? = node(pid) != node() or Process.alive?(pid)
-    GenServer.reply(from, reply)
-    live?
   end
 
   defp retain(jobs, finished, capacity) do

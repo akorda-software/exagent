@@ -353,11 +353,8 @@ defmodule ExAgent.StructuralRootPersistenceTest do
     assert {:ok, ^record} = Store.load_record(c.store, :agent, "root")
   end
 
-  test "the same CAS, lease recovery, fencing and data-only checkpoint retry govern the root",
-       c do
-    # Historical root cancellation has its original 9 contract. Format 10
-    # cancellation over a frontier remains guarded until independently proven.
-    assert {:ok, writer, record} = ExAgent.LegacyStructuralFixture.open(c.run, c.config)
+  test "the same CAS, lease recovery and fencing govern the root", c do
+    assert {:ok, writer, record} = Writer.open(c.run, c.config)
     on_exit(fn -> Writer.stop(writer) end)
     key = {c.store.namespace, :agent, "root"}
     recovery = command(record, "recover", %{})
@@ -389,14 +386,5 @@ defmodule ExAgent.StructuralRootPersistenceTest do
                %{claim | "operation_id" => "second-claim"},
                ready["updated_at"]
              )
-
-    assert {:ok, checkpoint} = Checkpoint.new(c.store, :agent, "root", :ephemeral)
-    cancel = command(record, "cancel", %{})
-    assert {{:ok, result}, checkpoint} = Checkpoint.write(checkpoint, 2, cancel)
-    assert result.record["execution"]["state"] == "cancelled"
-    assert result.record["execution"]["owner_id"] == nil
-    assert {{:ok, %{replayed: true, record: same}}, _} = Checkpoint.write(checkpoint, 2, cancel)
-    assert same == result.record
-    assert {:ok, %{record: ^same}} = Continuation.get(c.store, "root")
   end
 end

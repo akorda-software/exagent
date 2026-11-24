@@ -160,38 +160,9 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp reduce_command(%{"record_version" => 2} = r, command, now) do
-    operation = command["operation"]
-
-    stepped? =
-      r["execution"]["progress"]["runtime"]["cursor"] != "empty" and
-        r["execution"]["progress"]["runtime"]["frame_version"] in [5, 6, 7, 8, 9]
-
-    allowed =
-      ~w(claim recover cancel expire delete step_input) ++
-        if(stepped?,
-          do:
-            ~w(step_output output_resolution tool_resolution begin_effect outcome node_checkpoint resolve_call finalize_call) ++
-              if(r["execution"]["progress"]["runtime"]["frame_version"] == 9,
-                do: ~w(pause decide),
-                else: []
-              ),
-          else: []
-        )
-
-    if operation in allowed do
-      result =
-        if operation == "decide",
-          do: decide(r, command["payload"], command["actor_id"], now),
-          else: reduce(r, operation, command["payload"], now)
-
-      with {:ok, next} <- result,
-           :ok <- structural_transition(r, next, operation),
-           do: {:ok, next}
-    else
-      {:error, :unsupported_structural_operation}
-    end
-  end
+  # Composition records have only the published Frame10/11 grammar above.
+  defp reduce_command(%{"record_version" => 2}, _, _),
+    do: {:error, :unsupported_structural_operation}
 
   defp reduce_command(r, %{"operation" => "decide"} = command, now),
     do: decide(r, command["payload"], command["actor_id"], now)
@@ -204,38 +175,6 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce_command(r, command, now),
     do: reduce(r, command["operation"], command["payload"], now)
-
-  defp structural_transition(_, :delete, _), do: :ok
-
-  defp structural_transition(old, new, operation) when operation in ~w(pause decide) do
-    before = old["execution"]["progress"]
-    after_progress = new["execution"]["progress"]
-    added = Map.drop(after_progress["approvals"], Map.keys(Map.get(before, "approvals", %{})))
-
-    if old["snapshot"] === new["snapshot"] and
-         Map.drop(before, ~w(approvals active_budget)) ===
-           Map.drop(after_progress, ~w(approvals active_budget)) and
-         (operation == "decide" or
-            match?({:ok, _}, Frame.approval_boundary(old, added))),
-       do: :ok,
-       else: {:error, :invalid_step_transition}
-  end
-
-  defp structural_transition(old, new, operation)
-       when operation in ~w(claim recover cancel expire),
-       do:
-         if(old["execution"]["progress"]["runtime"] === new["execution"]["progress"]["runtime"],
-           do: :ok,
-           else: {:error, :invalid_step_transition}
-         )
-
-  defp structural_transition(old, new, operation),
-    do:
-      Frame.step_transition(
-        old["execution"]["progress"]["runtime"],
-        new["execution"]["progress"]["runtime"],
-        operation
-      )
 
   defp initial_execution(e, now, terminal? \\ false)
 
@@ -440,47 +379,6 @@ defmodule ExAgent.Continuation.Transition do
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_node_checkpoint}
-    end
-  end
-
-  defp reduce(r, operation, p, now)
-       when operation in ~w(step_input step_output output_resolution tool_resolution) do
-    terminal? = operation == "step_output" and p["progress"]["runtime"]["cursor"] == "completed"
-
-    changed_fields =
-      if terminal?, do: ~w(runtime active_budget), else: ["runtime"]
-
-    with true <- r["record_version"] == 2,
-         :ok <- worker(r, p, ~w(node_id snapshot progress), now),
-         false <- expired?(r["execution"], now),
-         true <- p["snapshot"] === r["snapshot"],
-         true <-
-           Map.drop(r["execution"]["progress"], changed_fields) ===
-             Map.drop(p["progress"], changed_fields),
-         true <- Frame.active_step_id(p["progress"]["runtime"]) === p["node_id"],
-         :ok <- no_running(r),
-         :ok <-
-           Frame.step_transition(
-             r["execution"]["progress"]["runtime"],
-             p["progress"]["runtime"],
-             operation
-           ) do
-      progress =
-        if terminal?,
-          do: Budget.confirm_refund(p["progress"], now),
-          else: p["progress"]
-
-      next = put_in(r, ["execution", "progress"], progress)
-
-      next =
-        if terminal?,
-          do: put_execution(next, release(next["execution"], "completed")),
-          else: next
-
-      {:ok, next}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :invalid_step_transition}
     end
   end
 

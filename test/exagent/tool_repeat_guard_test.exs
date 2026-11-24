@@ -325,16 +325,17 @@ defmodule ExAgent.ToolRepeatGuardTest do
         values <- [[left, right], [right, left]] do
       options = Enum.map(values, &{key, &1})
 
-      assert_raise ArgumentError, "duplicate Tool.RepeatGuard option: #{inspect(key)}", fn ->
-        RepeatGuard.new(options)
-      end
+      message = "unknown or duplicate Tool.RepeatGuard options: #{inspect([key])}"
+      assert_raise ArgumentError, message, fn -> RepeatGuard.new(options) end
     end
 
     options = Keyword.merge([warn_at: 6, tools: ["search"]], warn_at: 2)
     guard = RepeatGuard.new(options)
     assert %{warn_at: 2, tools: ["search"]} = guard
-    assert RepeatGuard.new(Map.new(options)) == guard
-    assert RepeatGuard.new(Stream.map(options, & &1)) == guard
+
+    assert_raise ArgumentError, "Tool.RepeatGuard options must be a keyword list", fn ->
+      RepeatGuard.new(Map.new(options))
+    end
 
     agent =
       ExAgent.new(

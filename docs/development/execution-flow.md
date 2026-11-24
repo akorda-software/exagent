@@ -14,7 +14,7 @@ hace con las pruebas que demuestran el comportamiento acordado.
 **Acordado con el usuario el 2026-10-01:** avanzar por capacidades funcionales,
 con **como máximo una revisión independiente por objetivo**, sin re-review ni
 repetición rutinaria del padre. Esta política sustituye esas cadenas en los
-mandatos anteriores; no cambia contratos, alcance de v2 ni gates de producción.
+mandatos anteriores; no cambia contratos ni gates de producción.
 
 **Decisión2026-10-02:** la rutina habitual antes de commit/push se ejecuta
 localmente con `bin/check`, según [verificación](verification.md). La matriz de
@@ -39,7 +39,7 @@ corregir hallazgos con sus regresiones → registrar resultado → siguiente obj
 
 | Frente | Regla operativa |
 |---|---|
-| Retomar | Leer CURRENT vigente, tablero del roadmap y encargo actual. Abrir sólo el contrato/código necesarios; no releer todos los informes históricos. |
+| Retomar | Leer el estado y el tablero del [roadmap](roadmap.md) y el encargo actual. Abrir sólo el contrato/código necesarios; no releer informes históricos. |
 | Planificar | Elegir una capacidad demostrable y sus dependencias reales. Sin researcher o propuesta nueva por defecto si el contrato está decidido. |
 | Implementar | Un dueño del objetivo, directamente o worker. Puede editar módulos, fixtures y documentación causalmente necesarios dentro del alcance, sin escalar cada archivo. |
 | Encontrar un bug | Reproducir el fallo, corregir su causa y ejecutar la regresión afectada. No reiniciar la auditoría ni ampliar la tarea a features especulativas. |
@@ -75,14 +75,14 @@ corregir hallazgos con sus regresiones → registrar resultado → siguiente obj
 
 ## Memoria y evidencia mínimas
 
-- CURRENT de unas 100 líneas como máximo: objetivo, límites, dueño/sessionID,
-  capacidades aceptadas, pendientes y siguiente acción. Detalle cerrado al historial.
+- El estado del [roadmap](roadmap.md) hace de CURRENT: objetivo, límites, dueño,
+  capacidades aceptadas, pendientes y siguiente acción. Detalle cerrado al archivo.
 - Un encargo corto por objetivo; enlazar decisiones vigentes, no copiar mandatos y
   logs completos. Un informe final con delta, comandos/exits, límites y hashes de
   fuentes runtime/tests afectadas. No exigir nuevos sellos por cambios sólo de prosa.
 - Registrar intención antes de delegar y sessionID después. Esperar notificaciones;
   no polling. Un handoff con procesos activos conserva ownership hasta cierre real.
-- La revisión de candidata R9 cubre integración/distribución y delta aún no revisado;
+- La revisión de la candidata (fase G) cubre integración/distribución y delta aún no revisado;
   no reaudita todas las capacidades aceptadas ni repite reviews de unidades cerradas.
 
 ## Protecciones que no se simplifican
@@ -91,4 +91,4 @@ Preservar WIP, contratos y negativos de seguridad; autoridad/CAS/ACK, incertidum
 cleanup y ausencia de replay. Mantener guards donde no exista evidencia suficiente.
 Usar ReqLLM oficial stock y tooling aislado/offline. SQL, proveedores, infraestructura,
 publicación, commits, cambios globales y consumidores requieren su autorización.
-Un verde offline no certifica producción ni las fronteras externas G2–G6.
+Un verde offline no certifica producción ni la aceptación real (G3).

@@ -73,17 +73,8 @@ defmodule ExAgent.Tool.Advisor do
   @doc "Build the advisor tool. Raises `ArgumentError` for invalid options."
   @spec new(keyword()) :: Tool.t()
   def new(opts) do
-    unless Keyword.keyword?(opts),
-      do: raise(ArgumentError, "Advisor options must be a keyword list")
-
-    case Keyword.validate(opts, @options) do
-      {:ok, _} ->
-        :ok
-
-      {:error, keys} ->
-        raise ArgumentError, "unknown or duplicate Advisor options: #{inspect(keys)}"
-    end
-
+    label = "Advisor"
+    ExAgent.Options.validate!(opts, label, @options, [:model])
     model = Keyword.fetch!(opts, :model)
     name = Keyword.get(opts, :name, "consult_advisor")
     max_uses = Keyword.get(opts, :max_uses, 3)
@@ -92,14 +83,12 @@ defmodule ExAgent.Tool.Advisor do
     instructions = Keyword.get(opts, :instructions, @default_instructions)
     timeout = Keyword.get(opts, :timeout, 120_000)
 
-    unless is_integer(max_uses) and max_uses > 0,
-      do: raise(ArgumentError, "max_uses must be a positive integer")
-
-    unless is_integer(max_bytes) and max_bytes >= 1_024,
-      do: raise(ArgumentError, "max_transcript_bytes must be an integer >= 1024")
-
-    unless is_integer(timeout) and timeout > 0,
-      do: raise(ArgumentError, "timeout must be a positive integer")
+    uses? = is_integer(max_uses) and max_uses > 0
+    ExAgent.Options.check!(uses?, label, :max_uses, "a positive integer")
+    bytes? = is_integer(max_bytes) and max_bytes >= 1_024
+    ExAgent.Options.check!(bytes?, label, :max_transcript_bytes, "an integer of at least 1024")
+    timeout? = is_integer(timeout) and timeout > 0
+    ExAgent.Options.check!(timeout?, label, :timeout, "a positive integer")
 
     agent = ExAgent.new(model: model, instructions: instructions, model_settings: settings)
 

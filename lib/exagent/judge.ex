@@ -85,18 +85,16 @@ defmodule ExAgent.Judge do
   """
   @spec output_validator(keyword()) :: ExAgent.output_validator()
   def output_validator(opts) do
+    label = "Judge.output_validator"
     keys = [:model, :criteria, :model_settings, :max_transcript_bytes, :on_error]
-    validate_options!(opts, "Judge.output_validator", keys)
+    ExAgent.Options.validate!(opts, label, keys, [:model, :criteria])
 
-    {model, settings, criteria} = reviewer_options!(opts, :criteria)
+    {model, settings, criteria} = reviewer_options!(opts, :criteria, label)
     max_bytes = Keyword.get(opts, :max_transcript_bytes, 24_000)
     on_error = Keyword.get(opts, :on_error, :accept)
-
-    unless is_integer(max_bytes) and max_bytes >= 1_024,
-      do: raise(ArgumentError, "max_transcript_bytes must be an integer >= 1024")
-
-    unless on_error in [:accept, :fail],
-      do: raise(ArgumentError, "on_error must be :accept or :fail")
+    bytes? = is_integer(max_bytes) and max_bytes >= 1_024
+    ExAgent.Options.check!(bytes?, label, :max_transcript_bytes, "an integer of at least 1024")
+    ExAgent.Options.check!(on_error in [:accept, :fail], label, :on_error, ":accept or :fail")
 
     reviewer = reviewer(model, settings, @output_instructions)
 
@@ -156,23 +154,17 @@ defmodule ExAgent.Judge do
   """
   @spec approver(keyword()) :: (ExAgent.Message.Part.ToolCall.t() -> :approve | :deny)
   def approver(opts) do
-    validate_options!(opts, "Judge.approver", [
-      :model,
-      :policy,
-      :model_settings,
-      :escalate,
-      :timeout
-    ])
+    label = "Judge.approver"
+    keys = [:model, :policy, :model_settings, :escalate, :timeout]
+    ExAgent.Options.validate!(opts, label, keys, [:model, :policy])
 
-    {model, settings, policy} = reviewer_options!(opts, :policy)
+    {model, settings, policy} = reviewer_options!(opts, :policy, label)
     escalate = Keyword.get(opts, :escalate)
     timeout = Keyword.get(opts, :timeout, 20_000)
-
-    unless is_integer(timeout) and timeout > 0,
-      do: raise(ArgumentError, "timeout must be a positive integer")
-
-    unless is_nil(escalate) or is_function(escalate, 1),
-      do: raise(ArgumentError, "escalate must be a one-argument function")
+    timeout? = is_integer(timeout) and timeout > 0
+    ExAgent.Options.check!(timeout?, label, :timeout, "a positive integer")
+    escalate? = is_nil(escalate) or is_function(escalate, 1)
+    ExAgent.Options.check!(escalate?, label, :escalate, "a function of arity 1")
 
     reviewer = reviewer(model, settings, @approval_instructions)
 
@@ -310,33 +302,16 @@ defmodule ExAgent.Judge do
     if fun.(call) == :approve, do: :approve, else: :deny
   end
 
-  defp validate_options!(opts, caller, keys) do
-    unless Keyword.keyword?(opts),
-      do: raise(ArgumentError, "#{caller} options must be a keyword list")
-
-    case Keyword.validate(opts, keys) do
-      {:ok, _} ->
-        :ok
-
-      {:error, invalid} ->
-        raise ArgumentError, "unknown or duplicate #{caller} options: #{inspect(invalid)}"
-    end
-  end
-
+  # The option list can contain a model credential or a private review policy,
+  # so errors name keys only (ExAgent.Options).
   @doc false
-  def reviewer_options!(opts, text_key) do
-    model = required!(opts, :model)
-    text = required!(opts, text_key)
-
-    unless is_binary(text) and String.valid?(text) and String.trim_leading(text) != "",
-      do: raise(ArgumentError, "#{text_key} must be a non-blank UTF-8 string")
-
-    {model, Keyword.get(opts, :model_settings, []), text}
+  # Options already validated, with `:model` and `text_key` required.
+  def reviewer_options!(opts, text_key, caller) do
+    text = Keyword.fetch!(opts, text_key)
+    text? = is_binary(text) and String.valid?(text) and String.trim_leading(text) != ""
+    ExAgent.Options.check!(text?, caller, text_key, "a non-blank UTF-8 string")
+    {Keyword.fetch!(opts, :model), Keyword.get(opts, :model_settings, []), text}
   end
-
-  # The option list can contain a model credential or a private review policy.
-  defp required!(opts, key),
-    do: Keyword.get_lazy(opts, key, fn -> raise KeyError, key: key end)
 
   defp shorten(text, max) when byte_size(text) <= max, do: text
 

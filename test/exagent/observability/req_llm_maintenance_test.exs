@@ -33,7 +33,7 @@ defmodule ExAgent.Observability.ReqLLMMaintenanceTest do
     assert applications == Application.started_applications()
     assert :ok == stop_supervised(Maintenance)
     refute Process.alive?(worker)
-    assert {:error, :not_running} == Maintenance.stats()
+    assert {:error, :unavailable} == Maintenance.stats()
   end
 
   test "supervision restarts the singleton and stale timer messages cannot trigger scans" do

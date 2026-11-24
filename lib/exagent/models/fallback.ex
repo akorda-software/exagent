@@ -111,27 +111,38 @@ defmodule ExAgent.Models.Fallback do
         }
 
   @doc """
-  Builds a fallback model. Duplicate options and invalid field values raise
-  `ArgumentError`. To override defaults, pass `Keyword.merge(defaults, overrides)`.
+  Builds a fallback model from a keyword list; `:models` is required. Unknown,
+  duplicate or missing options and invalid field values raise `ArgumentError`.
+  To override defaults, pass `Keyword.merge(defaults, overrides)`.
   """
   @spec new(keyword()) :: t()
   def new(opts) do
-    fields = ExAgent.Options.unique(opts, "Models.Fallback")
-    model = struct!(__MODULE__, fields)
+    model = ExAgent.Options.struct!(__MODULE__, opts, "Models.Fallback", [:models])
 
     case validate_tree(model) do
       :ok ->
         model
 
       {:error, {:invalid_option, :models}} ->
-        raise ArgumentError,
-              "invalid fallback model: :models must contain executable model structs. " <>
-                "Resolve catalogue entries with ExAgent.Model.resolve/2"
+        ExAgent.Options.invalid!(
+          "Models.Fallback",
+          :models,
+          "a non-empty list of executable model structs " <>
+            "(resolve catalogue entries with ExAgent.Model.resolve/2)"
+        )
 
-      {:error, reason} ->
-        raise ArgumentError, "invalid fallback model: #{inspect(reason)}"
+      {:error, {:invalid_option, key}} ->
+        ExAgent.Options.invalid!("Models.Fallback", key, fallback_expectation(key))
     end
   end
+
+  defp fallback_expectation(:max_retries), do: "an integer from 0 to 10"
+
+  defp fallback_expectation(:backoff_ms),
+    do: "non-negative integer :backoff_ms and :max_backoff_ms"
+
+  defp fallback_expectation(:retry_statuses), do: "a list of HTTP statuses from 100 to 599"
+  defp fallback_expectation(:retry_transport), do: "a boolean"
 
   @impl true
   def request(model, messages, settings, params) do

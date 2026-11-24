@@ -205,7 +205,9 @@ defmodule ExAgent.SessionTest do
                         namespace: ^namespace,
                         emitter_id: ^emitter,
                         seq: seq,
-                        payload: %{persistence: %{status: :disabled, revision: ^revision}}
+                        payload: %{
+                          persistence: %{mode: :disabled, status: :confirmed, revision: ^revision}
+                        }
                       }}
 
       assert seq == last_seq + 1
@@ -241,7 +243,7 @@ defmodule ExAgent.SessionTest do
         end
 
       assert events == [:participant_left, :session_done]
-      :ok = stop_supervised!(Session)
+      :ok = stop_supervised!({:exagent_session, id})
       restored = start_supervised!({Session, options})
       assert :done = Session.status(restored)
       assert %{persistence: %{status: :confirmed, revision: ^revision}} = Session.health(restored)
@@ -352,6 +354,62 @@ defmodule ExAgent.SessionTest do
     end
   end
 
+  describe "start, child specification and call options" do
+    test "start never reports an error after committing a transition" do
+      {:ok, empty} = Session.start_link(session_id: "empty-start")
+      assert {:error, :no_participants} = Session.start(empty)
+      assert :created = Session.status(empty)
+      assert %{persistence: %{mode: :disabled, revision: 0}} = Session.health(empty)
+
+      {:ok, finished} = Session.start_link(policy: OneTurnPolicy, participants: [p("a"), p("b")])
+      assert {:ok, :done} = Session.start(finished)
+      assert :done = Session.status(finished)
+    end
+
+    test "child_spec identifies each session and restarts it only after a crash" do
+      assert %{id: {:exagent_session, "one"}, restart: :transient} =
+               Session.child_spec(session_id: "one")
+
+      assert %{id: {:exagent_session, id}, start: {Session, :start_link, [opts]}} =
+               Session.child_spec([])
+
+      assert "session_" <> _ = id
+      assert opts[:session_id] == id
+    end
+
+    test "configuration values raise in the caller without echoing them" do
+      for {opts, key} <- [
+            {[policy: "secret-policy"], :policy},
+            {[session_id: 42], :session_id},
+            {[metadata: "secret-metadata"], :metadata},
+            {[participants: [p("a"), p("a")]], :participants}
+          ] do
+        error = assert_raise ArgumentError, fn -> Session.start_link(opts) end
+        assert error.message =~ "invalid Session option #{inspect(key)}:"
+        refute error.message =~ "secret"
+      end
+    end
+
+    test "a mutation waits only for its own timeout" do
+      {:ok, session} = Session.start_link(participants: [p("a")])
+      :ok = :sys.suspend(session)
+
+      try do
+        assert {:error, :result_unconfirmed} = Session.pause(session, timeout: 50)
+
+        assert_raise ArgumentError, ~r/^call timeout/, fn ->
+          Session.pause(session, timeout: -1)
+        end
+
+        assert_raise ArgumentError, ~r/options: \[:wait\]$/, fn ->
+          Session.pause(session, wait: 1)
+        end
+      after
+        :sys.resume(session)
+      end
+    end
+  end
+
   describe "join / leave" do
     test "participants can join a running session and enter the cycle" do
       {:ok, session} =
@@ -365,7 +423,7 @@ defmodule ExAgent.SessionTest do
       assert next == "b"
 
       assert :ok = Session.leave(session, "a")
-      assert {:error, :not_found} = Session.leave(session, "zzz")
+      assert {:error, :not_a_participant} = Session.leave(session, "zzz")
     end
   end
 

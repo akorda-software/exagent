@@ -74,7 +74,7 @@ defmodule PackageAcceptanceTest do
     agent =
       ExAgent.new(
         model: %TestModel{script: [{:tool_calls, [call]}]},
-        output_type: PackageAcceptance.Output
+        output: PackageAcceptance.Output
       )
 
     assert {:ok, %{output: %PackageAcceptance.Output{answer: 5}}} =

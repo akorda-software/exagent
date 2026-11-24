@@ -3,7 +3,7 @@
 Este directorio conserva evidencia y contexto de ejecuciones cerradas. No forma
 parte de la navegación de uso ni del paquete documental vigente. Empieza por
 [el índice actual](../README.md), [estado](../status.md) o
-[roadmap](../development/roadmap.md) para trabajar sobre el presente.
+[roadmap](2026-v2-development/roadmap-v2.md) para trabajar sobre el presente.
 
 ## Consolidación de septiembre de 2026
 

@@ -810,12 +810,6 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     spec = %{"name" => "echo", "inputSchema" => %{"type" => "object"}}
     assert {:ok, stdio} = ExAgent.MCP.Binding.from_options(continuation_binding: identity())
 
-    assert {:ok, changed_protocol} =
-             ExAgent.MCP.Binding.from_options(
-               continuation_binding: identity(),
-               protocol_version: "2025-06-18"
-             )
-
     assert {:ok, http} =
              ExAgent.MCP.Binding.from_options(
                continuation_binding: identity(),
@@ -827,7 +821,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     assert {:ok, hash} = Frame.fingerprint(original)
 
     for changed <- [
-          changed_protocol,
+          Map.put(stdio, "protocol_version", "2025-06-18"),
           http,
           put_in(stdio, ["endpoint", "version"], "2"),
           put_in(stdio, ["principal", "version"], "2")

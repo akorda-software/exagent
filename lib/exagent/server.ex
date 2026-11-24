@@ -6,16 +6,53 @@ defmodule ExAgent.Server do
   its active worker; external effects and detached user processes cannot be undone.
   `chat/3` waits for completion; `send_message/3`, `steer/3` and `stream/3` return
   an admission id for volatile work, not a durable execution acknowledgement.
-  Options for these requests and for `resume/2` must form a keyword list with
+  Each request function accepts only its own options, as a keyword list with
   known, unique keys. Invalid options raise `ArgumentError` before submission.
   A malformed prompt fails admission with `{:error, :invalid_prompt}` or
   `{:error, {:invalid_prompt_part, index}}` before it can occupy a queue slot.
 
+  ## States
+
+  `health/1` reports one of these statuses:
+
+    * `:idle`: no run is active; queued turns start in order.
+    * `:running`: one owned worker executes a run. `chat/3`, `stream/3`,
+      `set_model/3` and `reset/2` return `{:error, :busy}`; `send_message/3`
+      and `steer/3` queue.
+    * `:paused`: a durable continuation waits for `decide/3` and `resume/2`.
+    * `:blocked`: the durable continuation needs recovery because its record is
+      claimed or uncertain, its last save is unconfirmed, or a continuation run
+      failed. `checkpoint/2`, `resume/2` on a ready record and `abort/2` leave it.
+    * `:reset_required`: the restored history ends in an unanswered tool batch.
+      `reset/2` or `abort/2` leaves it.
+
+  In `:paused`, `:blocked` and `:reset_required`, `chat/3`, `stream/3` and
+  `set_model/3` return `{:error, :continuation_pending}` and queued turns wait.
+  `reset/2` returns the same error in `:paused` and `:blocked`.
+
+  ## Persistence
+
   With an opt-in Store, terminal success follows a confirmed checkpoint. A failed
   save returns `ExAgent.CheckpointError`, preserving the execution outcome and
-  new state in memory. Mutations and queue draining then wait for `checkpoint/1`,
-  which retries only saving. Adapter IO is synchronous and must be bounded by the
-  adapter. Recovery restores conversation data, never replays tools or queued work.
+  new state in memory. Until `checkpoint/2` confirms it, every mutation returns
+  `{:error, :checkpoint_pending}` and queued turns wait. `checkpoint/2` retries
+  only saving. Adapter IO is synchronous and must be bounded by the adapter.
+  Recovery restores conversation data, never replays tools or queued work.
+
+  `health/1` and terminal event payloads carry the same `:persistence` map:
+  `%{mode: :disabled | :snapshot | :atomic, status: :confirmed | :unconfirmed,
+  revision: non_neg_integer() | nil, error: map() | nil}`. `revision` belongs to
+  the state held in memory; while `status` is `:unconfirmed`, the Store may hold
+  an earlier one and `error` describes the failed save.
+
+  ## Calls without a reply
+
+  `{:error, :unavailable}` means no process had that pid or name, so nothing was
+  sent. `{:error, {:delivery_unconfirmed, request_id}}` means a submission was
+  sent without an admission reply; the id was generated before sending.
+  `{:error, :result_unconfirmed}` means a request was sent and its effect may
+  have happened. Other exits from the reads `history/1`, `usage/1` and
+  `health/1` propagate.
 
   Events use the agent topic and a sequence local to `emitter_id`. A living owner
   attempts one terminal emission per run; PubSub is not a durable event log.
@@ -23,17 +60,34 @@ defmodule ExAgent.Server do
   use GenServer
   require Logger
   import ExAgent.RuntimeIdentity, only: [generate_id: 1]
-  alias ExAgent.{Event, PubSub, Retention, RunEvent, RunError, RuntimeCheckpoint, Store}
+
+  alias ExAgent.{
+    CheckpointError,
+    Event,
+    PubSub,
+    Retention,
+    RunEvent,
+    RunError,
+    RuntimeCheckpoint,
+    ServerCall,
+    Store
+  }
+
   alias ExAgent.Message.Usage
+  alias ExAgent.Options
   alias ExAgent.Server.Snapshot
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
                     max_input_bytes max_pending_bytes max_history_bytes continuation observability)a
-  @forwarded_request_options ~w(deps usage_limits model_settings stream_text estimate_cost
+  # Usage limits belong to the agent definition; a run cannot replace them.
+  @forwarded_request_options ~w(deps model_settings stream_text estimate_cost
                                 deadline max_concurrent_requests permissions approve)a
-  @request_options @forwarded_request_options ++
-                     ~w(message_history timeout request_id observability trace_context)a
+  @request_base @forwarded_request_options ++ ~w(observability trace_context)a
+  @chat_options @request_base ++ ~w(message_history timeout request_id)a
+  @submit_options @request_base ++ ~w(message_history request_id)a
+  @resume_options @request_base ++ ~w(timeout)a
+  @payload_limits [:max_input_bytes, :max_pending_bytes, :max_history_bytes]
 
   defmodule State do
     @moduledoc false
@@ -63,6 +117,7 @@ defmodule ExAgent.Server do
               continuation_config: nil,
               continuation_reference: nil,
               continuation_checkpoint: nil,
+              continuation_checkpoint_error: nil,
               continuation_abort_run_id: nil,
               continuation_abort_request_id: nil,
               observability: nil
@@ -71,12 +126,16 @@ defmodule ExAgent.Server do
   @doc """
   Start with `:agent` and optional `:agent_id`, `:name`, `:store`, `:pubsub`,
   `:namespace` (trusted application string, nil for legacy), `:metadata`,
-  `:max_pending` (8). Only Store not_found starts a new conversation;
-  invalid/incompatible snapshots or load failures return a controlled error.
-  With a Store, `:metadata` must encode as a JSON object. An invalid value
-  returns `{:error, {:restore_failed, :invalid_metadata}}` before loading.
-  Malformed option lists and unknown or duplicate keys raise `ArgumentError`
-  before starting the process.
+  `:max_pending` (8), `:observability` and `:continuation`.
+
+  Option values are validated before starting the process. A malformed list,
+  an unknown or duplicate key or an invalid value raises `ArgumentError` naming
+  the key, never its value. With a Store, `:metadata` must encode as a JSON
+  object. `:continuation` follows the agent configuration in the durability
+  guide; the Server supplies its `:store` and `:id`.
+
+  Only Store `:not_found` starts a new conversation. A Store load failure or an
+  invalid or incompatible snapshot returns `{:error, {:restore_failed, reason}}`.
 
   Payload admission options are `:max_input_bytes` (1MiB), `:max_pending_bytes`
   and `:max_history_bytes` (8MiB each), integers1..64MiB. Bytes mean uncompressed
@@ -102,9 +161,14 @@ defmodule ExAgent.Server do
           raise ArgumentError, "unknown or duplicate Server options: #{inspect(keys)}"
       end
 
-    GenServer.start_link(__MODULE__, opts, name: name)
+    GenServer.start_link(__MODULE__, prepare!(opts), name: name)
   end
 
+  @doc """
+  Child specification with id `{:exagent_server, agent_id}` (or the `:name`),
+  restarted only after an abnormal exit. A missing `:agent_id` is generated once
+  so that supervisor restarts restore the same conversation.
+  """
   def child_spec(opts) do
     start_opts = ExAgent.RuntimeIdentity.with_child_id(opts, :agent_id, "agent_")
 
@@ -116,9 +180,16 @@ defmodule ExAgent.Server do
   end
 
   @doc """
-  Execute a run. Options include deps, model_settings, stream_text, estimate_cost,
-  permissions and approve. Explicit message_history overrides accumulated context;
-  run_id, on_event, on_progress and instruction management belong to the Server.
+  Execute a run. Options are `:deps`, `:model_settings`, `:stream_text`,
+  `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
+  `:approve`, `:observability`, `:trace_context`, `:message_history`, `:timeout`
+  and `:request_id`. Usage limits come from the agent definition. Explicit message_history
+  overrides accumulated context; run_id, on_event, on_progress and instruction
+  management belong to the Server.
+
+  Invalid option values raise `ArgumentError` in the caller, as in `ExAgent.run/3`.
+  A Server started with `:continuation` persists `:ask` decisions for `decide/3`,
+  so it also rejects an `:approve` callback that way.
 
   `:timeout` bounds the caller's wait. Pass `:infinity` (the default) or an
   integer in `0..4_294_967_295` milliseconds. An invalid wait raises
@@ -127,62 +198,74 @@ defmodule ExAgent.Server do
   The Server may still complete the turn. A supplied `:request_id` lets the
   caller correlate its events after a timeout.
   """
-  def chat(server, prompt, opts \\ []),
-    do:
-      call_unconfirmed(
-        server,
-        {:chat, prompt, request_options!(opts)},
-        ExAgent.CallTimeout.validate!(Keyword.get(opts, :timeout, :infinity)),
-        :result_unconfirmed
-      )
+  def chat(server, prompt, opts \\ []) do
+    opts = request_options!(opts, @chat_options)
+    timeout = ExAgent.CallTimeout.validate!(Keyword.get(opts, :timeout, :infinity))
+    call!(server, {:chat, prompt, opts}, timeout, :result_unconfirmed)
+  end
 
   @doc """
   Submit a turn and return its request ID after admission.
 
-  If the call exits before the caller receives a reply, returns
-  `{:error, :delivery_unconfirmed}`. The Server may still process the request.
-  Supply a `:request_id` to track the turn if its acknowledgement is lost.
+  Options are those of `chat/3` except `:timeout`: admission is answered without
+  Store IO. A missing `:request_id` is generated before sending, so a call that
+  exits without a reply returns `{:error, {:delivery_unconfirmed, request_id}}`
+  and the caller can correlate the turn's events. An invalid `:request_id`
+  returns `{:error, :invalid_request_id}` without sending.
   """
-  def send_message(server, prompt, opts \\ []),
-    do: submit(server, {:send_message, prompt, request_options!(opts)})
+  def send_message(server, prompt, opts \\ []), do: submit(server, :send_message, prompt, opts)
 
   @doc "Submit a turn at the front of the queue, with the same admission reply as `send_message/3`."
-  def steer(server, prompt, opts \\ []),
-    do: submit(server, {:steer, prompt, request_options!(opts)})
+  def steer(server, prompt, opts \\ []), do: submit(server, :steer, prompt, opts)
 
   @doc """
   Run the same agentic loop with provisional text deltas and one complete terminal.
-  The admission reply follows `send_message/3`.
+  The options and admission reply follow `send_message/3`.
   """
-  def stream(server, prompt, opts \\ []),
-    do: submit(server, {:stream, prompt, request_options!(opts)})
+  def stream(server, prompt, opts \\ []), do: submit(server, :stream, prompt, opts)
 
-  defp submit(server, request),
-    do: call_unconfirmed(server, request, 5_000, :delivery_unconfirmed)
+  defp submit(server, kind, prompt, opts) do
+    opts = request_options!(opts, @submit_options)
+    id = request_id(opts)
+
+    if ExAgent.Continuation.Record.text?(id) do
+      request = {kind, prompt, Keyword.put(opts, :request_id, id)}
+      call!(server, request, 5_000, {:delivery_unconfirmed, id})
+    else
+      {:error, :invalid_request_id}
+    end
+  end
 
   @doc """
   Cancel the Server's current work, including a pending durable continuation.
+  `:timeout` (5000 ms) bounds the caller's wait, including Store IO.
   A call that exits without a reply returns `{:error, :result_unconfirmed}`.
   Repeating this call can cancel the next queued run once it starts.
-  Use `abort_run/2` to target a specific active run.
+  Use `abort_run/3` to target a specific active run.
   """
-  def abort(server), do: call_unconfirmed(server, :abort, 5_000, :result_unconfirmed)
+  def abort(server, opts \\ []),
+    do: ServerCall.call(server, :abort, control_timeout!(opts, 5_000), :result_unconfirmed)
 
   @doc """
   Cancel the active run identified by the `run_id` from its `:run_started` event.
   Returns `{:error, :run_not_active}` if that run is no longer active.
-  A call that exits without a reply returns `{:error, :result_unconfirmed}`.
+  Accepts `:timeout` like `abort/2`.
   A resumed continuation uses the same run ID. Cancellation cannot undo tool effects.
   """
-  def abort_run(server, run_id),
-    do: call_unconfirmed(server, {:abort_run, run_id}, 5_000, :result_unconfirmed)
+  def abort_run(server, run_id, opts \\ []) do
+    timeout = control_timeout!(opts, 5_000)
+    ServerCall.call(server, {:abort_run, run_id}, timeout, :result_unconfirmed)
+  end
 
   @doc """
   Replace the model in the running Server. Supply the desired model again after restart.
+  `:timeout` (5000 ms) bounds the caller's wait, including model resolution.
   A call that exits without a reply returns `{:error, :result_unconfirmed}`.
   """
-  def set_model(server, model),
-    do: call_unconfirmed(server, {:set_model, model}, 5_000, :result_unconfirmed)
+  def set_model(server, model, opts \\ []) do
+    timeout = control_timeout!(opts, 5_000)
+    ServerCall.call(server, {:set_model, model}, timeout, :result_unconfirmed)
+  end
 
   def history(server), do: GenServer.call(server, :history)
   def usage(server), do: GenServer.call(server, :usage)
@@ -190,8 +273,12 @@ defmodule ExAgent.Server do
   @doc "Report the server's agent ID, namespace, emitter, queue and persistence status."
   def health(server), do: GenServer.call(server, :health)
 
-  @doc "Query the persisted continuation independently of PubSub delivery."
-  def continuation(server), do: GenServer.call(server, :continuation)
+  @doc """
+  Query the persisted continuation independently of PubSub delivery.
+  Returns `{:error, :unavailable}` if the Server does not reply.
+  """
+  def continuation(server),
+    do: ServerCall.call(server, :continuation, 5_000, :unavailable)
 
   @doc """
   Persist a host-authorized decision without resuming the run.
@@ -200,27 +287,26 @@ defmodule ExAgent.Server do
   Read the stored decision or repeat the same operation to resolve the outcome.
   """
   def decide(server, decision, opts),
-    do: call_unconfirmed(server, {:decide, decision, opts}, :infinity, :result_unconfirmed)
+    do: ServerCall.call(server, {:decide, decision, opts}, :infinity, :result_unconfirmed)
 
   @doc """
   Resume the pending logical run with fresh host deps/options in a new owned worker.
-  If the call exits without a reply, returns `{:error, :result_unconfirmed}`.
-  Check the persisted continuation for the current outcome before resuming again.
+  Options are those of `chat/3` except `:message_history` and `:request_id`:
+  the run keeps its persisted history and request id. `:timeout` defaults to
+  `:infinity`. If the call exits without a reply, returns
+  `{:error, :result_unconfirmed}`. Check the persisted continuation for the
+  current outcome before resuming again.
   """
-  def resume(server, opts \\ []),
-    do:
-      call_unconfirmed(server, {:resume, request_options!(opts)}, :infinity, :result_unconfirmed)
-
-  defp call_unconfirmed(server, request, timeout, error) do
-    GenServer.call(server, request, timeout)
-  catch
-    :exit, _ -> {:error, error}
+  def resume(server, opts \\ []) do
+    opts = request_options!(opts, @resume_options)
+    timeout = ExAgent.CallTimeout.validate!(Keyword.get(opts, :timeout, :infinity))
+    call!(server, {:resume, opts}, timeout, :result_unconfirmed)
   end
 
-  defp request_options!(opts) do
+  defp request_options!(opts, allowed) do
     unless Keyword.keyword?(opts), do: raise(ArgumentError, "run options must be a keyword list")
 
-    case Keyword.validate(opts, @request_options) do
+    case Keyword.validate(opts, allowed) do
       {:ok, _} ->
         :ok
 
@@ -228,57 +314,174 @@ defmodule ExAgent.Server do
         raise ArgumentError, "unknown or duplicate Server request options: #{inspect(invalid)}"
     end
 
-    ExAgent.Message.validate_history_option!(opts[:message_history] || [])
+    # Values follow the run boundary. :timeout and :request_id belong to the
+    # call, and a nil :message_history keeps the accumulated conversation.
+    run = Keyword.drop(opts, [:timeout, :request_id])
+
+    if Keyword.get(run, :message_history, []) == nil,
+      do: ExAgent.run_options!(Keyword.delete(run, :message_history)),
+      else: ExAgent.run_options!(run)
+
     Observability.options(opts)
+  end
+
+  # A continuation Server persists :ask decisions for decide/3, so a callback
+  # is a configuration error of the call, raised in the caller like the others.
+  defp approve_admission(%{continuation_config: config}, opts) when not is_nil(config) do
+    if is_nil(opts[:approve]), do: :ok, else: {:error, :approve_with_continuation}
+  end
+
+  defp approve_admission(_state, _opts), do: :ok
+
+  defp call!(server, request, timeout, unconfirmed) do
+    case ServerCall.call(server, request, timeout, unconfirmed) do
+      {:error, :approve_with_continuation} ->
+        Options.invalid!(
+          "run",
+          :approve,
+          "no callback on a Server with :continuation, which persists :ask decisions for decide/3"
+        )
+
+      reply ->
+        reply
+    end
+  end
+
+  defp control_timeout!(opts, default) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "Server control options must be a keyword list")
+
+    case Keyword.validate(opts, timeout: default) do
+      {:ok, validated} ->
+        ExAgent.CallTimeout.validate!(validated[:timeout])
+
+      {:error, invalid} ->
+        raise ArgumentError, "unknown or duplicate Server control options: #{inspect(invalid)}"
+    end
   end
 
   @doc """
   Clear the conversation history and usage.
+  `:timeout` (5000 ms) bounds the caller's wait, including Store IO.
   A call that exits without a reply returns `{:error, :result_unconfirmed}`.
   Check the history and revision before repeating the reset.
   """
-  def reset(server),
-    do:
-      call_unconfirmed(
-        server,
-        {:observed, :reset, Observability.capture_context()},
-        5_000,
-        :result_unconfirmed
-      )
+  def reset(server, opts \\ []) do
+    request = {:observed, :reset, Observability.capture_context()}
+    ServerCall.call(server, request, control_timeout!(opts, 5_000), :result_unconfirmed)
+  end
 
   @doc """
-  Retry an unconfirmed snapshot only, without repeating execution.
+  Retry an unconfirmed save only, without repeating execution, in both
+  persistence modes. Returns `:ok` once nothing is pending,
+  `{:error, %ExAgent.CheckpointError{}}` if the save fails again and
+  `{:error, :busy}` while a run is active. `:timeout` defaults to `:infinity`.
   A call that exits without a reply returns `{:error, :result_unconfirmed}`.
   """
-  def checkpoint(server),
-    do:
-      call_unconfirmed(
-        server,
-        {:observed, :checkpoint, Observability.capture_context()},
-        :infinity,
-        :result_unconfirmed
-      )
+  def checkpoint(server, opts \\ []) do
+    request = {:observed, :checkpoint, Observability.capture_context()}
+    ServerCall.call(server, request, control_timeout!(opts, :infinity), :result_unconfirmed)
+  end
 
-  @impl true
-  def init(opts) do
-    agent = Keyword.fetch!(opts, :agent)
-    id = Keyword.get(opts, :agent_id) || generate_id("agent_")
-    namespace = Keyword.get(opts, :namespace)
+  # Values are validated in the caller, so configuration errors raise before a
+  # process exists; init only performs Store IO and restore validation.
+  defp prepare!(opts) do
+    agent = opts[:agent]
+    unless match?(%ExAgent{}, agent), do: invalid!(:agent, "must be an %ExAgent{} struct")
+    namespace = opts[:namespace]
+    id = generated_id(opts[:agent_id], "agent_")
+
+    case ExAgent.RuntimeIdentity.validate(namespace, id) do
+      :ok -> :ok
+      {:error, :invalid_namespace} -> invalid!(:namespace, "must be nil or a UTF-8 string")
+      {:error, _} -> invalid!(:agent_id, "must be a UTF-8 string without the reserved prefix")
+    end
+
+    store = scoped_store!(opts[:store], namespace)
     metadata = Keyword.get(opts, :metadata, %{})
+    unless is_map(metadata), do: invalid!(:metadata, "must be a map")
+
+    snapshot_metadata =
+      case ExAgent.SnapshotData.prepare_metadata(store, metadata) do
+        {:ok, prepared} -> prepared
+        {:error, _} -> invalid!(:metadata, "must encode as a JSON object with a Store")
+      end
+
     max_pending = Keyword.get(opts, :max_pending, 8)
 
+    unless is_integer(max_pending) and max_pending >= 0,
+      do: invalid!(:max_pending, "must be a non-negative integer")
+
     limits =
-      Map.new([:max_input_bytes, :max_pending_bytes, :max_history_bytes], fn key ->
-        {key, Keyword.get(opts, key, Map.fetch!(%State{}, key))}
+      Map.new(@payload_limits, fn key ->
+        value = Keyword.get(opts, key, Map.fetch!(%State{}, key))
+
+        unless is_integer(value) and value in 1..67_108_864,
+          do: invalid!(key, "must be an integer in 1..67108864")
+
+        {key, value}
       end)
 
-    with true <- is_binary(id) and is_integer(max_pending) and max_pending >= 0,
-         :ok <- ExAgent.RuntimeIdentity.validate(namespace, id),
-         :ok <- validate_payload_limits(limits),
-         store = Store.scoped(Keyword.get(opts, :store), namespace),
-         {:ok, snapshot_metadata} <- ExAgent.SnapshotData.prepare_metadata(store, metadata),
-         {:ok, continuation_config} <- continuation_config(opts[:continuation], store, id),
-         {:ok, restored} <- load_runtime_state(store, id, continuation_config, agent),
+    observability = Keyword.get(opts, :observability, agent.observability)
+
+    unless observability in [nil, false] or is_struct(observability, Observability),
+      do: invalid!(:observability, "must be nil, false or an observability configuration")
+
+    %{
+      agent: agent,
+      agent_id: id,
+      namespace: namespace,
+      store: store,
+      pubsub: pubsub!(opts[:pubsub]),
+      metadata: metadata,
+      snapshot_metadata: snapshot_metadata,
+      max_pending: max_pending,
+      limits: limits,
+      observability: observability,
+      continuation: continuation!(opts[:continuation], store, id)
+    }
+  end
+
+  defp generated_id(value, prefix) when value in [nil, false], do: generate_id(prefix)
+  defp generated_id(value, _), do: value
+
+  defp scoped_store!(store, namespace) do
+    Store.scoped(store, namespace)
+  rescue
+    FunctionClauseError -> invalid!(:store, "must be nil, :ets, a module or {module, config}")
+  end
+
+  defp pubsub!(pubsub) do
+    PubSub.normalize(pubsub)
+  rescue
+    FunctionClauseError ->
+      invalid!(:pubsub, "must be nil, :none, :local, a module or {module, config}")
+  end
+
+  defp continuation!(nil, _, _), do: nil
+
+  defp continuation!(config, store, id) when is_map(config) and not is_struct(config) do
+    reserved = [:store, :id | ExAgent.Continuation.Writer.runtime_keys()]
+
+    if Enum.any?(reserved, &Map.has_key?(config, &1)),
+      do: invalid!(:continuation, "must not set :store, :id or Server-owned run keys")
+
+    case ExAgent.Continuation.Writer.config(config |> Map.put(:store, store) |> Map.put(:id, id)) do
+      {:ok, config} -> config
+      {:error, reason} -> invalid!(:continuation, "is invalid (#{inspect(reason)})")
+    end
+  end
+
+  defp continuation!(_, _, _), do: invalid!(:continuation, "must be nil or a map")
+
+  defp invalid!(key, expectation),
+    do: raise(ArgumentError, "invalid Server option #{inspect(key)}: #{expectation}")
+
+  @impl true
+  def init(prepared) do
+    %{store: store, agent_id: id, agent: agent, limits: limits} = prepared
+
+    with {:ok, restored} <- load_runtime_state(store, id, prepared.continuation, agent),
          :ok <- size_limit(restored.history, limits.max_history_bytes, :history_too_large),
          :ok <- ExAgent.Retention.check(restored.usage, ExAgent.Retention.usage_bytes(), :usage) do
       {:ok,
@@ -286,27 +489,26 @@ defmodule ExAgent.Server do
          agent: agent,
          model: Map.get(restored, :model, agent.model),
          agent_id: id,
-         namespace: namespace,
+         namespace: prepared.namespace,
          history: restored.history,
          usage: restored.usage,
          revision: restored.revision,
          status: Map.get(restored, :status, :idle),
-         continuation_config: continuation_config,
+         continuation_config: prepared.continuation,
          continuation_reference: Map.get(restored, :continuation),
-         topic: Event.agent_topic(id, namespace),
-         pubsub: PubSub.normalize(Keyword.get(opts, :pubsub)),
+         topic: Event.agent_topic(id, prepared.namespace),
+         pubsub: prepared.pubsub,
          store: store,
-         observability: Keyword.get(opts, :observability, agent.observability),
-         max_pending: max_pending,
+         observability: prepared.observability,
+         max_pending: prepared.max_pending,
          max_input_bytes: limits.max_input_bytes,
          max_pending_bytes: limits.max_pending_bytes,
          max_history_bytes: limits.max_history_bytes,
-         metadata: metadata,
-         snapshot_metadata: snapshot_metadata,
+         metadata: prepared.metadata,
+         snapshot_metadata: prepared.snapshot_metadata,
          emitter_id: generate_id("emitter_")
        }}
     else
-      false -> {:stop, :invalid_max_pending}
       {:error, reason} -> {:stop, {:restore_failed, reason}}
     end
   end
@@ -342,8 +544,7 @@ defmodule ExAgent.Server do
        agent_id: state.agent_id,
        emitter_id: state.emitter_id,
        namespace: state.namespace,
-       continuation: state.continuation_reference,
-       continuation_abort_run_id: state.continuation_abort_run_id
+       continuation: state.continuation_reference
      }, state}
   end
 
@@ -405,21 +606,22 @@ defmodule ExAgent.Server do
       do: {:reply, {:error, :checkpoint_pending}, state}
 
   def handle_call({:resume, opts}, from, state) do
-    case Store.load_record(state.store, :agent, state.agent_id) do
-      {:ok, %{"execution" => %{"state" => "ready"}} = record} ->
-        ref = record_reference(record, state.agent_id)
+    with :ok <- approve_admission(state, opts),
+         {:ok, %{"execution" => %{"state" => "ready"}} = record} <-
+           Store.load_record(state.store, :agent, state.agent_id) do
+      ref = record_reference(record, state.agent_id)
 
-        base =
-          case record["execution"]["progress"]["conversation_usage"] do
-            nil -> Usage.sum([])
-            data -> Usage.from_map!(data)
-          end
+      base =
+        case record["execution"]["progress"]["conversation_usage"] do
+          nil -> Usage.sum([])
+          data -> Usage.from_map!(data)
+        end
 
-        opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
+      opts = Keyword.put(opts, :request_id, record["execution"]["request_id"])
 
-        {:noreply,
-         start_run(state, nil, opts, {:call, from}, opts[:stream_text] == true, {ref, base})}
-
+      {:noreply,
+       start_run(state, nil, opts, {:call, from}, opts[:stream_text] == true, {ref, base})}
+    else
       {:ok, record} ->
         {:reply, {:error, {:continuation_not_ready, record["execution"]["state"]}}, state}
 
@@ -436,22 +638,24 @@ defmodule ExAgent.Server do
 
       token ->
         case ExAgent.Continuation.retry_checkpoint(state.store, token) do
-          {:ok, %{record: record}} = result ->
+          {:ok, %{record: record}} ->
             state =
               state_from_record(
                 %{
                   state
                   | continuation_checkpoint: nil,
+                    continuation_checkpoint_error: nil,
                     continuation_abort_run_id: nil,
                     continuation_abort_request_id: nil
                 },
                 record
               )
 
-            {:reply, result, drain(state)}
+            {:reply, :ok, drain(state)}
 
-          error ->
-            {:reply, error, state}
+          {:error, reason} ->
+            error = checkpoint_error(token, reason)
+            {:reply, {:error, error}, %{state | continuation_checkpoint_error: error}}
         end
     end
   end
@@ -524,7 +728,7 @@ defmodule ExAgent.Server do
       do: {:reply, {:error, :checkpoint_pending}, state}
 
   def handle_call(_mutation, _from, %{checkpoint_error: error} = state) when not is_nil(error),
-    do: {:reply, RuntimeCheckpoint.blocked(state), state}
+    do: {:reply, {:error, :checkpoint_pending}, state}
 
   def handle_call({:chat, _, _}, _from, %{status: :running} = state),
     do: {:reply, {:error, :busy}, state}
@@ -644,15 +848,15 @@ defmodule ExAgent.Server do
                 {:reply, :ok, drain(state_from_record(state, saved))}
 
               {:error, reason} ->
-                error = %ExAgent.CheckpointError{
-                  operation: :agent,
-                  reason: ExAgent.Retention.reason(reason),
-                  result: :ok,
-                  revision: record["revision"] + 1
-                }
+                error = checkpoint_error(token, reason)
 
                 {:reply, {:error, error},
-                 %{state | continuation_checkpoint: token, status: :blocked}}
+                 %{
+                   state
+                   | continuation_checkpoint: token,
+                     continuation_checkpoint_error: error,
+                     status: :blocked
+                 }}
             end
 
           {:error, _} = error ->
@@ -954,12 +1158,14 @@ defmodule ExAgent.Server do
 
     {outcome, state} =
       if state.continuation_config do
+        token = Map.get(progress, :continuation_checkpoint) || state.continuation_checkpoint
+
         {outcome,
          %{
            state
            | continuation_reference: Map.get(progress, :continuation),
-             continuation_checkpoint:
-               Map.get(progress, :continuation_checkpoint) || state.continuation_checkpoint
+             continuation_checkpoint: token,
+             continuation_checkpoint_error: token && run_checkpoint_error(token, outcome)
          }}
       else
         RuntimeCheckpoint.commit(state, :agent, outcome, &snapshot/1,
@@ -1039,22 +1245,51 @@ defmodule ExAgent.Server do
     )
   end
 
-  defp persistence(%{continuation_config: nil} = state), do: RuntimeCheckpoint.health(state)
+  defp persistence(%{continuation_config: nil} = state),
+    do: ExAgent.ServerPersistence.snapshot(state)
 
-  defp persistence(state),
-    do: %{
-      mode: :atomic,
-      dirty: not is_nil(state.continuation_checkpoint),
-      record_revision: state.continuation_reference && state.continuation_reference.revision,
-      execution_status: state.status
+  defp persistence(%{continuation_checkpoint: nil} = state),
+    do:
+      ExAgent.ServerPersistence.atomic(
+        state.continuation_reference && state.continuation_reference.revision,
+        nil
+      )
+
+  defp persistence(state) do
+    error =
+      state.continuation_checkpoint_error ||
+        checkpoint_error(state.continuation_checkpoint, :unconfirmed)
+
+    ExAgent.ServerPersistence.atomic(error.revision, error)
+  end
+
+  # One CheckpointError shape for a pending atomic command, whichever operation
+  # left it: a run, reset/2, abort/2 or a retry from checkpoint/2.
+  defp checkpoint_error(token, reason) do
+    revision =
+      case token["expected_revision"] do
+        "absent" -> 1
+        revision -> revision + 1
+      end
+
+    %CheckpointError{
+      operation: :agent,
+      reason: Retention.reason(reason),
+      result: :ok,
+      revision: revision
     }
+  end
 
-  defp continuation_config(nil, _, _), do: {:ok, nil}
+  defp run_checkpoint_error(
+         token,
+         {:error, %RunError{reason: {:continuation_checkpoint_failed, reason}}}
+       ),
+       do: checkpoint_error(token, reason)
 
-  defp continuation_config(config, store, id) when is_map(config),
-    do: ExAgent.Continuation.Writer.config(config |> Map.put(:store, store) |> Map.put(:id, id))
+  defp run_checkpoint_error(token, {:error, %RunError{reason: reason}}),
+    do: checkpoint_error(token, reason)
 
-  defp continuation_config(_, _, _), do: {:error, :invalid_continuation_configuration}
+  defp run_checkpoint_error(token, _), do: checkpoint_error(token, :unconfirmed)
 
   defp load_runtime_state(store, id, nil, _), do: load_state(store, id)
 
@@ -1286,14 +1521,10 @@ defmodule ExAgent.Server do
           cancel_continuation(state, attempts - 1)
 
         {:error, reason} ->
-          error = %ExAgent.CheckpointError{
-            operation: :agent,
-            reason: ExAgent.Retention.reason(reason),
-            result: :ok,
-            revision: if(revision == :absent, do: 1, else: revision + 1)
-          }
+          error = checkpoint_error(token, reason)
 
-          {{:error, error}, %{state | continuation_checkpoint: token}}
+          {{:error, error},
+           %{state | continuation_checkpoint: token, continuation_checkpoint_error: error}}
       end
     else
       {:error, _} = error -> {error, state}
@@ -1426,12 +1657,6 @@ defmodule ExAgent.Server do
 
   defp request_id(opts), do: Keyword.get(opts, :request_id) || generate_id("req_")
 
-  defp validate_payload_limits(limits) do
-    if Enum.all?(limits, fn {_, value} -> is_integer(value) and value in 1..67_108_864 end),
-      do: :ok,
-      else: {:error, :invalid_payload_limits}
-  end
-
   # Validated multimodal parts are flat maps. Keep their original keys and types in the queue.
   defp detach_prompt(parts) when is_list(parts) do
     Enum.map(parts, fn part ->
@@ -1442,7 +1667,8 @@ defmodule ExAgent.Server do
   defp detach_prompt(prompt), do: Retention.detach_binary(prompt)
 
   defp request_admission(state, {prompt, opts}, supplied_id) do
-    with :ok <- admission(state, prompt, opts),
+    with :ok <- approve_admission(state, opts),
+         :ok <- admission(state, prompt, opts),
          {:ok, _} <- ExAgent.Message.Part.User.normalize_content(prompt) do
       if supplied_id in [nil, false] or ExAgent.Continuation.Record.text?(supplied_id),
         do: :ok,

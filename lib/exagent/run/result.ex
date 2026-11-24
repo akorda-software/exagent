@@ -1,0 +1,172 @@
+defmodule ExAgent.Run.Result do
+  @moduledoc false
+  # Result-shaped projections of a run: the result map (with continuation and
+  # retention measurements), progress snapshots and the scope accounting refresh.
+
+  alias ExAgent.Message.Usage
+  alias ExAgent.ExecutionScope
+  alias ExAgent.Retention
+  alias ExAgent.Run
+
+  def merge_usage(%Usage{} = acc, nil), do: acc
+
+  def merge_usage(%Usage{} = acc, %Usage{} = resp), do: Usage.add(acc, resp)
+
+  def progress(state) do
+    state = refresh_scope(state)
+    if is_function(state.on_progress, 1), do: notify_progress(state, result(nil, state, :running))
+    state
+  end
+
+  def notify_progress(%Run{on_progress: fun}, result) when is_function(fun, 1) do
+    fun.(result)
+  rescue
+    _ -> :ok
+  catch
+    :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
+    _, _ -> :ok
+  end
+
+  def notify_progress(_, _), do: :ok
+
+  def refresh_scope(%Run{execution_scope: %ExecutionScope{} = scope} = state) do
+    case ExecutionScope.snapshot(scope) do
+      {:ok, snapshot} ->
+        %{
+          state
+          | usage: snapshot.usage,
+            usage_status: snapshot.usage_status,
+            scope_snapshot: snapshot
+        }
+
+      _ ->
+        snapshot =
+          case state.scope_snapshot do
+            %{usage: usage} = snapshot ->
+              %{
+                snapshot
+                | usage: Usage.partial(usage),
+                  usage_status: :partial,
+                  cost_cents: nil,
+                  cost_status: :unknown
+              }
+
+            other ->
+              other
+          end
+
+        %{
+          state
+          | usage_status: :partial,
+            usage: Usage.partial(state.usage),
+            scope_snapshot: snapshot
+        }
+    end
+  end
+
+  def refresh_scope(state), do: state
+
+  def result(output, %Run{} = state, status) do
+    new = Enum.drop(state.messages, state.first_new_message_index)
+
+    result = %{
+      output: output,
+      messages: state.messages,
+      new_messages: new,
+      usage: state.usage,
+      run_step: state.run_step,
+      # The (possibly updated) model struct, so stateful models (e.g. the
+      # script-driven Test) can be threaded across runs by the runtime layer.
+      model: state.model,
+      run_id: state.run_id,
+      root_run_id: state.root_run_id || state.run_id,
+      parent_run_id: state.parent_run_id,
+      model_request_id: state.model_request_id,
+      status: status,
+      usage_status: state.usage_status,
+      pending_response: state.pending_response,
+      request_count: state.admitted_requests,
+      tool_calls: state.tool_calls,
+      cost_cents: nil,
+      cost_status: :unknown
+    }
+
+    result
+    |> Map.merge(state.scope_snapshot || %{})
+    |> Map.put(:usage_status, state.usage_status)
+    |> continuation_result(state)
+    |> retention_metrics(state)
+  end
+
+  defp continuation_result(result, %{continuation: nil}), do: result
+
+  defp continuation_result(result, state) do
+    result = Map.put(result, :attempt_id, state.attempt_id)
+
+    result =
+      case ExAgent.Continuation.Writer.reference(state.continuation) do
+        %{} = reference ->
+          Map.put(result, :continuation, Map.put(reference, :attempt_id, state.attempt_id))
+
+        _ ->
+          result
+      end
+
+    case ExAgent.Continuation.Writer.pending(state.continuation) do
+      %{token: token, max_bytes: limit, record_bytes: rb, record_json_bytes: jb} = metadata ->
+        result
+        |> Map.put(:continuation_checkpoint, token)
+        |> Map.put(:max_checkpoint_bytes, limit)
+        |> Map.put(:continuation_retention, %{record_bytes: rb, record_json_bytes: jb})
+        |> Map.put(:effect_attempts, Map.get(metadata, :effect_attempts, %{}))
+        |> then(fn result ->
+          if metadata[:historical_uncertainty],
+            do: Map.put(result, :historical_uncertainty, metadata.historical_uncertainty),
+            else: result
+        end)
+
+      _ ->
+        result
+    end
+  end
+
+  defp retention_metrics(result, state) do
+    data =
+      Map.take(result, [
+        :output,
+        :messages,
+        :new_messages,
+        :pending_response,
+        :usage,
+        :continuation_checkpoint
+      ])
+
+    measurements = %{
+      version: 1,
+      measurement: :erlang_external_term,
+      data_bytes: Retention.bytes(data),
+      history_bytes: Retention.bytes(result.messages),
+      max_history_bytes: state.max_history_bytes,
+      max_payload_bytes: state.max_payload_bytes,
+      control_reserve_bytes: Retention.control_bytes()
+    }
+
+    measurements =
+      if Map.has_key?(result, :continuation_checkpoint) do
+        measurements
+        |> Map.merge(result.continuation_retention)
+        |> Map.merge(%{
+          checkpoint_bytes:
+            if(result.continuation_checkpoint,
+              do: Retention.bytes(result.continuation_checkpoint),
+              else: 0
+            ),
+          max_checkpoint_bytes: result.max_checkpoint_bytes
+        })
+      else
+        measurements
+      end
+
+    result |> Map.delete(:continuation_retention) |> Map.put(:retention, measurements)
+  end
+end

@@ -1026,7 +1026,7 @@ defmodule ExAgent.ReqLLMStreamTest do
       scripted([Map.put(reply([call("{\"arguments\":{}}", "final_result")]), :layout, :empty)])
 
     empty_agent =
-      ExAgent.new(model: model(empty_url), output_type: EmptyOutput, output_mode: :tool)
+      ExAgent.new(model: model(empty_url), output: EmptyOutput, output_mode: :tool)
 
     assert [{:result, %{output: %EmptyOutput{}, request_count: 1}}] =
              ExAgent.run_stream(empty_agent, "go") |> Enum.to_list()
@@ -1056,7 +1056,7 @@ defmodule ExAgent.ReqLLMStreamTest do
           Map.put(reply([call(wire, "final_result")]), :layout, :prefix)
         ])
 
-      agent = ExAgent.new(model: model(url), output_type: TypedOutput, output_mode: :tool)
+      agent = ExAgent.new(model: model(url), output: TypedOutput, output_mode: :tool)
       assert [{:result, result}] = ExAgent.run_stream(agent, "go") |> Enum.to_list()
       assert %TypedOutput{} = result.output
       assert result.output.value == attrs["value"]

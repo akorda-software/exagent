@@ -4,6 +4,28 @@ defmodule ExAgent.ContinuationServerTest do
   alias ExAgent.Continuation.Frame
   alias ExAgent.Message.{Part, Response, Usage}
 
+  # A Test model whose continuation preflight the test can close: a confirmed
+  # runtime error before the continuation writer registers.
+  defmodule GatedModel do
+    @behaviour ExAgent.Model
+    defstruct [:gate, label: nil, script: [], index: 0]
+
+    def model_name(_), do: "test"
+    def system(_), do: "test"
+    def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
+
+    def request(model, messages, settings, params) do
+      inner = struct(ExAgent.Models.Test, Map.take(model, [:label, :script, :index]))
+
+      with {:ok, response, inner} <-
+             ExAgent.Models.Test.request(inner, messages, settings, params),
+           do: {:ok, response, %{model | index: inner.index}}
+    end
+
+    def validate_resume(model, _messages, _settings, _params),
+      do: if(:atomics.get(model.gate, 1) == 0, do: :ok, else: {:error, :model_unavailable})
+  end
+
   defmodule DeferredCommitStore do
     def capabilities(_), do: %{continuation: :atomic, durability: :ephemeral}
     def load_record({table, _}, key), do: Store.ETS.load_record(table, key)
@@ -195,45 +217,88 @@ defmodule ExAgent.ContinuationServerTest do
     refute_received :encoded_snapshot_metadata
   end
 
+  test "agent continuation configuration accepts only documented keys and values", %{
+    store: store
+  } do
+    base = [agent: agent(self()), agent_id: "strict", namespace: "server-c7", store: store]
+
+    for config <- [
+          Map.put(config(), :lease, 60_000),
+          Map.put(config(), :on_writer, fn _ -> :ok end),
+          Map.put(config(), :id, "other"),
+          Map.put(config(), :rehydrate_tools, :not_a_function),
+          Map.update!(config(), :model_codec, &Map.put(&1, :extra, nil))
+        ] do
+      assert_raise ArgumentError, ~r/^invalid Server option :continuation:/, fn ->
+        Server.start_link(Keyword.put(base, :continuation, config))
+      end
+    end
+
+    assert {:ok, server} = Server.start_link(Keyword.put(base, :continuation, config()))
+    GenServer.stop(server)
+  end
+
   test "a confirmed error before writer registration leaves a new conversation idle", %{
     store: store
   } do
-    for {id, opts, reason} <- [
-          {"bad-scope", [max_concurrent_requests: 0], :invalid_execution_scope_options},
-          {"bad-limit", [usage_limits: %ExAgent.UsageLimits{request_limit: 1}],
-           {:unsupported, {:run_option, :usage_limits}}}
+    id = "closed-preflight"
+    gate = closed_gate()
+    :ok = ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic(id, "server-c7"))
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: ExAgent.new(model: %GatedModel{gate: gate, script: ["accepted"]}),
+         agent_id: id,
+         namespace: "server-c7",
+         store: store,
+         pubsub: :local,
+         continuation: config()}
+      )
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: :model_unavailable,
+              partial: %{request_count: 0, tool_calls: 0}
+            }} = Server.chat(server, "rejected")
+
+    assert Server.health(server).status == :idle
+    assert_receive {:exagent_event, %Event{type: :run_failed, payload: failed}}
+    assert failed.persistence == Server.health(server).persistence
+    assert Server.history(server) == []
+    assert {:error, :not_found} = Server.continuation(server)
+    :atomics.put(gate, 1, 0)
+    assert {:ok, %{output: "accepted", request_count: 1}} = Server.chat(server, "valid")
+    assert_receive {:exagent_event, %Event{type: :run_finished, payload: finished}}
+    assert finished.persistence == Server.health(server).persistence
+  end
+
+  test "a continuation Server rejects an approve callback in the caller", %{store: store} do
+    server =
+      start_supervised!(
+        {Server,
+         agent: agent(self()),
+         agent_id: "no-callback",
+         namespace: "server-c7",
+         store: store,
+         continuation: config()}
+      )
+
+    for request <- [
+          fn -> Server.chat(server, "go", approve: fn _ -> :approve end) end,
+          fn -> Server.send_message(server, "go", approve: fn _ -> :approve end) end,
+          fn -> Server.resume(server, approve: fn _ -> :approve end) end
         ] do
-      :ok =
-        ExAgent.PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic(id, "server-c7"))
-
-      server =
-        start_supervised!(
-          {Server,
-           agent: ExAgent.new(model: %ExAgent.Models.Test{script: ["accepted"]}),
-           agent_id: id,
-           namespace: "server-c7",
-           store: store,
-           pubsub: :local,
-           continuation: config()}
-        )
-
-      assert {:error,
-              %ExAgent.RunError{reason: ^reason, partial: %{request_count: 0, tool_calls: 0}}} =
-               Server.chat(server, "rejected", opts)
-
-      assert Server.health(server).status == :idle
-      assert_receive {:exagent_event, %Event{type: :run_failed, payload: failed}}
-      assert failed.persistence == Server.health(server).persistence
-      assert Server.history(server) == []
-      assert {:error, :not_found} = Server.continuation(server)
-      assert {:ok, %{output: "accepted", request_count: 1}} = Server.chat(server, "valid")
-      assert_receive {:exagent_event, %Event{type: :run_finished, payload: finished}}
-      assert finished.persistence == Server.health(server).persistence
+      assert_raise ArgumentError, ~r/^invalid run option :approve: expected no callback/, request
     end
+
+    assert %{status: :idle, pending: 0} = Server.health(server)
+    refute_received {:model, _}
   end
 
   test "a rejected new turn preserves the completed conversation and its record", %{store: store} do
-    agent = ExAgent.new(model: %ExAgent.Models.Test{script: ["first", "second"]})
+    gate = :atomics.new(1, [])
+    agent = ExAgent.new(model: %GatedModel{gate: gate, script: ["first", "second"]})
 
     server =
       start_supervised!(
@@ -250,13 +315,16 @@ defmodule ExAgent.ContinuationServerTest do
     reference = Server.health(server).continuation
     assert {:ok, %{status: :completed} = record} = Server.continuation(server)
 
-    assert {:error, %ExAgent.RunError{reason: :invalid_execution_scope_options}} =
-             Server.chat(server, "rejected", max_concurrent_requests: 0)
+    :atomics.put(gate, 1, 1)
+
+    assert {:error, %ExAgent.RunError{reason: :model_unavailable}} =
+             Server.chat(server, "rejected")
 
     assert %{status: :idle, continuation: ^reference} = Server.health(server)
     assert Server.history(server) == first.messages
     assert Server.usage(server) == usage
     assert {:ok, ^record} = Server.continuation(server)
+    :atomics.put(gate, 1, 0)
     assert {:ok, %{output: "second"} = next} = Server.chat(server, "continue")
     assert next.messages == first.messages ++ next.new_messages
   end
@@ -272,10 +340,12 @@ defmodule ExAgent.ContinuationServerTest do
         Event.agent_topic("conversation", "server-c7")
       )
 
+    gate = :atomics.new(1, [])
+
     server =
       start_supervised!(
         {Server,
-         agent: agent(owner),
+         agent: agent(owner, gate),
          agent_id: "conversation",
          namespace: "server-c7",
          store: store,
@@ -307,14 +377,15 @@ defmodule ExAgent.ContinuationServerTest do
     history = Server.history(server)
     usage = Server.usage(server)
 
-    assert {:error, %ExAgent.RunError{reason: {:unsupported, {:run_option, :usage_limits}}}} =
-             Server.resume(server, usage_limits: %ExAgent.UsageLimits{request_limit: 1})
+    :atomics.put(gate, 1, 1)
+    assert {:error, %ExAgent.RunError{reason: :model_unavailable}} = Server.resume(server, opts)
 
     assert Server.history(server) == history
     assert Server.usage(server) == usage
     assert %{status: :blocked, pending: 1, continuation: ^reference} = Server.health(server)
     assert {:ok, %{status: :approved, record: ^ready}} = Server.continuation(server)
     assert {:error, :continuation_pending} = Server.chat(server, "still waiting")
+    :atomics.put(gate, 1, 0)
 
     assert {:ok, %{status: :succeeded, request_count: 2, tool_calls: 1}} =
              Server.resume(server, opts)
@@ -429,8 +500,18 @@ defmodule ExAgent.ContinuationServerTest do
       assert_receive {:model, 0}
       assert_receive {:model, 1}
       {:ok, %{record: original}} = Server.continuation(server)
-      assert {:error, %ExAgent.CheckpointError{result: :ok}} = Server.reset(server)
-      assert Server.health(server).persistence.dirty
+      pending = original["revision"] + 1
+
+      assert {:error, %ExAgent.CheckpointError{result: :ok, revision: ^pending}} =
+               Server.reset(server)
+
+      assert %{
+               mode: :atomic,
+               status: :unconfirmed,
+               revision: ^pending,
+               error: %{type: :checkpoint, operation: :agent, revision: ^pending}
+             } = Server.health(server).persistence
+
       assert {:error, :checkpoint_pending} = Server.reset(server)
       assert {:error, :checkpoint_pending} = Server.chat(server, "blocked")
       assert {:error, :checkpoint_pending} = Server.send_message(server, "blocked queue")
@@ -439,13 +520,18 @@ defmodule ExAgent.ContinuationServerTest do
       assert {:error, :checkpoint_pending} = Server.decide(server, :cancel, [])
       {:ok, %{record: inspected}} = Server.continuation(server)
       assert inspected["revision"] == original["revision"] + if(mode == :after, do: 1, else: 0)
-      assert {:ok, %{record: saved, replayed: replayed}} = Server.checkpoint(server)
-      assert replayed == (mode == :after)
-      assert saved["revision"] == original["revision"] + 1
+      assert :ok = Server.checkpoint(server)
+      {:ok, %{record: saved}} = Server.continuation(server)
+      # The pending command applies once, whether or not its first attempt committed.
+      assert saved["revision"] == pending
+      assert map_size(saved["receipts"]) == map_size(original["receipts"]) + 1
       assert saved["execution"] == original["execution"]
       assert Server.history(server) == []
       assert Server.health(server).status == :idle
-      refute Server.health(server).persistence.dirty
+
+      assert %{status: :confirmed, revision: ^pending, error: nil} =
+               Server.health(server).persistence
+
       assert :ok = Server.checkpoint(server)
       {:ok, %{record: ^saved}} = Server.continuation(server)
       refute_receive :effect
@@ -806,7 +892,7 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:ok, %{status: :uncertain, record: record}} = Server.continuation(server)
     assert_receive {:exagent_event, %Event{type: :server_request_cancelled, payload: cancelled}}
     assert cancelled.persistence == Server.health(server).persistence
-    assert cancelled.persistence.record_revision == record["revision"]
+    assert cancelled.persistence.revision == record["revision"]
     assert Enum.any?(record["execution"]["effects"], fn {_, e} -> e["state"] == "running" end)
     assert {:error, :continuation_pending} = Server.reset(server)
     assert Server.health(server).status == :blocked
@@ -1120,7 +1206,6 @@ defmodule ExAgent.ContinuationServerTest do
   for operation <- ["create", "start"], failure <- [:before, :after] do
     @barrier_operation operation
     @barrier_failure failure
-    @barrier_replayed failure == :after
     test "abort #{@barrier_operation} barrier #{@barrier_failure} commit retries only its exact data command",
          %{store: {_, table}} do
       operation = @barrier_operation
@@ -1152,11 +1237,12 @@ defmodule ExAgent.ContinuationServerTest do
       on_exit(fn -> if Process.alive?(external), do: Process.exit(external, :kill) end)
       assert {:error, %ExAgent.CheckpointError{result: :ok}} = Server.abort(server)
       assert {:error, %ExAgent.RunError{reason: :aborted}} = Task.await(caller)
-      assert Server.health(server).persistence.dirty
+      assert Server.health(server).persistence.status == :unconfirmed
       assert {:error, :checkpoint_pending} = Server.chat(server, "blocked")
       assert {:error, :checkpoint_pending} = Server.reset(server)
-      assert {:ok, %{replayed: replayed, record: record}} = Server.checkpoint(server)
-      assert replayed == @barrier_replayed
+      assert :ok = Server.checkpoint(server)
+      {:ok, %{record: record}} = Server.continuation(server)
+      assert Server.health(server).persistence.revision == record["revision"]
       assert :ok = Server.checkpoint(server)
       send(external, :commit)
       assert_receive {:deferred_result, ^operation, {:error, _}}, 1_000
@@ -1282,9 +1368,10 @@ defmodule ExAgent.ContinuationServerTest do
       "expires_at" => nil,
       "progress" => %{
         "runtime" => %{
-          "abort_frame_version" => 1,
+          "abort_frame_version" => 2,
           "run_id" => "aborted",
-          "model_data" => %{"index" => 0, "padding" => ""}
+          "model_data" => %{"index" => 0, "padding" => ""},
+          "model_binding" => nil
         }
       }
     }
@@ -1419,8 +1506,13 @@ defmodule ExAgent.ContinuationServerTest do
     assert {:error, %ExAgent.RunError{partial: %{run_id: target}}} = Task.await(caller)
     send(external, :commit)
     assert_receive {:deferred_result, "create", {:ok, _}}, 1_000
-    assert {:error, :record_mismatch} = Server.checkpoint(server)
-    assert Server.health(server).persistence.dirty
+
+    assert {:error, %ExAgent.CheckpointError{reason: :record_mismatch}} =
+             Server.checkpoint(server)
+
+    assert %{status: :unconfirmed, error: %{reason: "record_mismatch"}} =
+             Server.health(server).persistence
+
     assert Server.health(server).status == :blocked
     assert {:error, :checkpoint_pending} = Server.chat(server, "must not skip")
     {:ok, %{record: record}} = Server.continuation(server)
@@ -1468,29 +1560,38 @@ defmodule ExAgent.ContinuationServerTest do
       }
     }
 
-  defp agent(owner) do
+  defp closed_gate do
+    gate = :atomics.new(1, [])
+    :atomics.put(gate, 1, 1)
+    gate
+  end
+
+  defp agent(owner, gate \\ nil) do
     usage = %Usage{input_tokens: 3, output_tokens: 2}
 
-    model = %ExAgent.Models.Test{
-      script: [
-        fn _, _ ->
-          send(owner, {:model, 0})
+    script = [
+      fn _, _ ->
+        send(owner, {:model, 0})
 
-          %Response{
-            parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}],
-            usage: usage
-          }
-        end,
-        fn _, _ ->
-          send(owner, {:model, 1})
-          %Response{parts: [%Part.Text{content: "done"}], usage: usage}
-        end,
-        fn _, _ ->
-          send(owner, {:model, 2})
-          %Response{parts: [%Part.Text{content: "queued"}], usage: usage}
-        end
-      ]
-    }
+        %Response{
+          parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}],
+          usage: usage
+        }
+      end,
+      fn _, _ ->
+        send(owner, {:model, 1})
+        %Response{parts: [%Part.Text{content: "done"}], usage: usage}
+      end,
+      fn _, _ ->
+        send(owner, {:model, 2})
+        %Response{parts: [%Part.Text{content: "queued"}], usage: usage}
+      end
+    ]
+
+    model =
+      if gate,
+        do: %GatedModel{gate: gate, script: script},
+        else: %ExAgent.Models.Test{script: script}
 
     tool =
       Tool.new(

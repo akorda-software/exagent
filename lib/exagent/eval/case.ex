@@ -20,16 +20,7 @@ defmodule ExAgent.Eval.Case do
   """
   @spec new(String.t(), term(), keyword()) :: t()
   def new(name, input, opts \\ []) when is_binary(name) do
-    unless Keyword.keyword?(opts),
-      do: raise(ArgumentError, "Eval.Case.new options must be a keyword list")
-
-    case Keyword.validate(opts, [:expected, :metadata, :run_opts]) do
-      {:ok, _} ->
-        :ok
-
-      {:error, keys} ->
-        raise ArgumentError, "unknown or duplicate Eval.Case options: #{inspect(keys)}"
-    end
+    ExAgent.Options.validate!(opts, "Eval.Case", [:expected, :metadata, :run_opts])
 
     %__MODULE__{
       name: name,

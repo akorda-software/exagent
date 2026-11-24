@@ -13,7 +13,9 @@ without turning uncertainty into permission to repeat work.
 | Output validation fails | Ecto changeset, output mode and remaining request budget. | Fix the output contract or input. Deliver only the successful terminal output. |
 | Server returns `:busy` / `:queue_full` | Active run, pending count and byte bounds via `Server.health/1`. | Apply application backpressure; queue admission is volatile. |
 | An event appears on the wrong screen | `namespace`, `agent_id` and `request_id` in `ExAgent.Event`. | Subscribe to the authenticated conversation's topic and match all three fields. [Receive example](runtime-and-events.md#subscribe-before-asynchronous-admission) |
-| A checkpoint fails | `CheckpointError` and current dirty state. | Retry the exact storage transition, not the prompt or effect. |
+| A checkpoint fails or calls return `:checkpoint_pending` | The `CheckpointError` and `health(...).persistence` with `status: :unconfirmed`. | Call `checkpoint/2` to retry the exact storage transition, not the prompt or effect. |
+| A call returns `:unavailable`, `{:delivery_unconfirmed, id}` or `:result_unconfirmed` | Whether the process existed and the state or job with that ID. | `:unavailable` was not sent and can be repeated; otherwise check the outcome before repeating it. [Vocabulary](runtime-and-events.md#start-a-conversation) |
+| `start_link` raises `ArgumentError` | The option key named in the message. | Fix that option value; `{:restore_failed, reason}` is only a Store load, decode or snapshot failure. |
 | Restore rejects stored data | Snapshot/record version, ID, policy and model/tool bindings. | Follow [migration](migration.md); do not silently replace it with an empty conversation. |
 | A resumed attempt reports uncertainty or an active claim | Current continuation record and external effect evidence. | Recover/reconcile explicitly; do not start a competing fresh run. |
 | MCP times out | Request deadline, pool capacity and remote outcome. | Treat the effect as potentially completed; reconnect never means replay. |

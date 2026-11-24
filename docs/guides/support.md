@@ -76,8 +76,8 @@ attributes for IDs, status and accounting. Exporter callback success and an HTTP
 
 Direct native OTLP HTTP can retain exporter-owned profiles, atoms and active
 sockets after timeout/shutdown. For bounded transport ownership, use the
-[disposable VM](../development/otlp-isolated-transport.md) or
-[Collector](../development/otlp-collector-transport.md) recipe.
+[disposable VM](recipes/otlp-isolated-transport.md) or
+[Collector](recipes/otlp-collector-transport.md) recipe.
 A finite processor restart budget limits recreation but does not repair cleanup.
 See [Observability](observability.md) for authentication, privacy and lifecycle.
 

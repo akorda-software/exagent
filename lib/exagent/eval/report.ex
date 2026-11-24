@@ -17,11 +17,11 @@ defmodule ExAgent.Eval.Report do
   was empty. Counts from partial results of failed attempts contribute on
   the same basis. ExAgent counts tool calls reserved in admitted batches.
 
-  Evaluators with the same name contribute to the same entry in
-  `summary.evaluators`. Each run's `scores` retains the individual results.
+  Each evaluator has one entry in `summary.evaluators` (`ExAgent.Eval.run/3`
+  rejects repeated names). Each run's `scores` retains the individual results.
   The `scored` count is the denominator for both the mean and pass rate.
   Skips contribute nothing. A name with no scores has no summary entry.
-  On new reports each evaluator entry has an `errors` count. It counts
+  Each evaluator entry has an `errors` count. It counts
   grading errors included as zeros in `scored`. When a scoring batch times
   out or exits, each discarded score counts once for its evaluator.
   `summary.grading_error_runs` counts each target attempt with one or more
@@ -97,21 +97,21 @@ defmodule ExAgent.Eval.Report do
     end)
   end
 
-  defp paused?(result), do: is_nil(result.error) and Map.get(result, :run_status) == :paused
+  defp paused?(result), do: is_nil(result.error) and result.run_status == :paused
 
   defp known_tokens(results, dimension, field) do
     for result <- results,
-        run_coverage(result, dimension, field) in [:complete, :partial],
+        run_coverage(result, dimension) in [:complete, :partial],
         reduce: 0 do
       total -> total + (Map.get(result, field) || 0)
     end
   end
 
   defp token_coverage(results) do
-    for {dimension, field} <- [input: :input_tokens, output: :output_tokens], into: %{} do
+    for dimension <- [:input, :output], into: %{} do
       coverage =
         Enum.reduce_while(results, nil, fn result, previous ->
-          current = run_coverage(result, dimension, field)
+          current = run_coverage(result, dimension)
 
           if is_nil(previous) or current == previous,
             do: {:cont, current},
@@ -122,13 +122,7 @@ defmodule ExAgent.Eval.Report do
     end
   end
 
-  defp run_coverage(result, dimension, field) do
-    # Historical results retained the count but not its upstream completeness.
-    case Map.get(result, :token_coverage, %{}) do
-      %{^dimension => coverage} -> coverage
-      _ -> if(is_integer(Map.get(result, field)), do: :partial, else: :unknown)
-    end
-  end
+  defp run_coverage(result, dimension), do: Map.get(result.token_coverage, dimension, :unknown)
 
   defp evaluators(results) do
     results
@@ -174,8 +168,7 @@ defmodule ExAgent.Eval.Report do
 
   defp known_cost(results) do
     Enum.reduce(results, nil, fn result, sum ->
-      # Reports created before known_cost_cents retained only the full cost.
-      cost = Map.get(result, :known_cost_cents) || Map.get(result, :cost_cents)
+      cost = result.known_cost_cents
       if is_number(cost) and cost >= 0, do: (sum || 0) + cost, else: sum
     end)
   end
@@ -271,9 +264,9 @@ defmodule ExAgent.Eval.Report do
   """
   @spec format(t()) :: String.t()
   def format(%__MODULE__{results: results, summary: s}) do
-    coverage = Map.get_lazy(s, :token_coverage, fn -> token_coverage(results) end)
-    skipped = Map.get_lazy(s, :all_skipped_runs, fn -> all_skipped_runs(results) end)
-    paused = Map.get_lazy(s, :paused_runs, fn -> Enum.count(results, &paused?/1) end)
+    coverage = s.token_coverage
+    skipped = s.all_skipped_runs
+    paused = s.paused_runs
 
     pause_lines =
       if paused > 0 do
@@ -288,22 +281,18 @@ defmodule ExAgent.Eval.Report do
 
     header =
       "Eval: #{s.passed}/#{s.runs} passed (#{percent(s.pass_rate)}), target errors: #{s.errors}" <>
-        format_grading_errors(s, results) <>
+        format_grading_errors(s) <>
         ", " <>
         "p50 #{s.duration_ms.p50 || "-"} ms, p95 #{s.duration_ms.p95 || "-"} ms, " <>
         "#{format_tokens(s.input_tokens, coverage.input)} in / #{format_tokens(s.output_tokens, coverage.output)} out tokens" <>
-        format_cost(s, results)
+        format_cost(s)
 
     evaluators =
       s.evaluators
       |> Enum.sort()
       |> Enum.map(fn {name, e} ->
         line = "  #{name}: pass #{percent(e.pass_rate)}, mean #{Float.round(e.mean, 2)}"
-
-        case e do
-          %{errors: count} when count > 0 -> line <> ", grading errors #{count}"
-          _ -> line
-        end
+        if e.errors > 0, do: line <> ", grading errors #{e.errors}", else: line
       end)
 
     failures =
@@ -335,18 +324,10 @@ defmodule ExAgent.Eval.Report do
     |> String.replace_invalid()
   end
 
-  defp format_grading_errors(summary, results) do
-    count =
-      Map.get_lazy(summary, :grading_error_runs, fn ->
-        # Older reports only distinguished grader failures once per-score
-        # error markers and per-evaluator error counts were introduced.
-        if map_size(summary.evaluators) > 0 and
-             Enum.all?(summary.evaluators, fn {_, entry} -> Map.has_key?(entry, :errors) end),
-           do: grading_error_runs(results)
-      end)
+  defp format_grading_errors(%{grading_error_runs: count}) when count > 0,
+    do: ", runs with grading errors: #{count}"
 
-    if is_integer(count) and count > 0, do: ", runs with grading errors: #{count}", else: ""
-  end
+  defp format_grading_errors(_summary), do: ""
 
   defp skipped_evaluation_lines(results) do
     counts =
@@ -376,17 +357,15 @@ defmodule ExAgent.Eval.Report do
     end
   end
 
-  defp format_cost(%{cost_cents: cents}, _) when is_number(cents) do
+  defp format_cost(%{cost_cents: cents}) when is_number(cents) do
     display = if is_float(cents) and cents >= 0.01, do: Float.round(cents, 2), else: cents
     ", #{display} cents"
   end
 
-  defp format_cost(summary, results) do
-    case Map.get_lazy(summary, :known_cost_cents, fn -> known_cost(results) end) do
-      nil -> ""
-      subtotal -> ", known subtotal #{subtotal} cents (partial)"
-    end
-  end
+  defp format_cost(%{known_cost_cents: nil}), do: ""
+
+  defp format_cost(%{known_cost_cents: subtotal}),
+    do: ", known subtotal #{subtotal} cents (partial)"
 
   defp format_tokens(_, :unknown), do: "unknown"
   defp format_tokens(n, :partial), do: "#{n} (partial)"

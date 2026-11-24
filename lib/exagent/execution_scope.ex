@@ -206,12 +206,6 @@ defmodule ExAgent.ExecutionScope do
   def snapshot(scope), do: call(scope.pid, {:snapshot, scope.token})
 
   @doc false
-  def export(scope), do: call(scope.pid, {:export, scope.token})
-
-  @doc false
-  def restore(scope, data), do: call(scope.pid, {:restore, scope.token, data})
-
-  @doc false
   def export_tree(scope), do: call(scope.pid, {:export_tree, scope.token})
 
   @doc false
@@ -722,39 +716,6 @@ defmodule ExAgent.ExecutionScope do
     end
   end
 
-  def handle_call({:export, token}, _, state) do
-    # The first runtime vertical supports one root. Tree restore is added at the
-    # delegation seam, rather than flattening child budgets into a root subtotal.
-    reply =
-      if token == state.root and not state.nodes[token].structural and
-           map_size(state.nodes) == 1 and map_size(state.retry_batches) == 0 do
-        node = state.nodes[token]
-
-        operations =
-          Enum.map(state.operations, fn {id, operation} ->
-            %{
-              "id" => operation_key(id),
-              "usage" => Usage.to_map(priced_usage(operation, token)),
-              "complete" => operation.complete
-            }
-          end)
-
-        {:ok,
-         %{
-           "scope_version" => 1,
-           "run_id" => node.run_id,
-           "requests" => node.requests,
-           "tools" => node.tools,
-           "operations" => operations,
-           "batches" => state.batch_counts
-         }}
-      else
-        {:error, :unsupported_continuation_tree}
-      end
-
-    {:reply, reply, state}
-  end
-
   def handle_call({:export_tree, token}, _, state) do
     reply =
       if token == state.root,
@@ -815,25 +776,6 @@ defmodule ExAgent.ExecutionScope do
       end
     else
       {:reply, {:error, :invalid_scope_checkpoint}, state}
-    end
-  end
-
-  def handle_call({:restore, token, data}, _, state) do
-    with true <- token == state.root and map_size(state.operations) == 0,
-         true <- not state.nodes[token].structural,
-         {:ok, operations, batches} <- restore_ledger(data, state.nodes[token].run_id, token) do
-      node = %{state.nodes[token] | requests: data["requests"], tools: data["tools"]}
-
-      {:reply, :ok,
-       %{
-         state
-         | nodes: %{token => node},
-           operations: operations,
-           batches: MapSet.new(Map.keys(batches)),
-           batch_counts: batches
-       }}
-    else
-      _ -> {:reply, {:error, :invalid_scope_checkpoint}, state}
     end
   end
 
@@ -1002,64 +944,7 @@ defmodule ExAgent.ExecutionScope do
        when version in [10, 11],
        do: structural_candidate(state, owner, token, frame)
 
-  defp composition_candidate(state, owner, token, frame) do
-    with true <- owner == state.owner and token == state.root,
-         {:ok, %{structural: true} = root} <- active_node(state, token),
-         true <- state.operations == %{} and state.tool_receipts == %{},
-         true <- state.batch_counts == %{} and state.retry_batches == %{},
-         true <- MapSet.size(state.batches) == 0,
-         :ok <- ExAgent.Continuation.Frame.validate(frame),
-         true <- frame["frame_version"] in [7, 8, 9] and frame["run_id"] == root.run_id,
-         children = frame["children"],
-         running = for({id, c} <- children, c["status"] == "running", do: id),
-         true <- length(running) <= 1,
-         true <-
-           Enum.sort(Enum.map(state.nodes, fn {_, n} -> n.run_id end)) ==
-             Enum.sort([root.run_id | running]),
-         true <-
-           Enum.all?(state.nodes, fn {_, n} ->
-             n.active and n.requests == 0 and n.tools == 0 and
-               (n.token == token or (not n.structural and n.parent_run_id == root.run_id))
-           end) do
-      nodes =
-        Enum.reduce(children, state.nodes, fn
-          {id, %{"status" => "completed"}}, nodes ->
-            closed_token = make_ref()
-
-            closed = %{
-              root
-              | token: closed_token,
-                run_id: id,
-                parent_run_id: root.run_id,
-                ancestors: [token, closed_token],
-                active: false,
-                structural: false,
-                owner: nil,
-                monitor: nil,
-                guardian: nil,
-                estimator: nil,
-                estimator_model_id: nil,
-                approve: nil,
-                permissions: nil,
-                permission_floor: nil,
-                permission_floors: [],
-                deadline: nil,
-                logical_deadline_at: frame["authority"][id]["deadline_at"]
-            }
-
-            Map.put(nodes, closed_token, closed)
-
-          _, nodes ->
-            nodes
-        end)
-
-      ExAgent.Continuation.ScopeLedger.restore(%{state | nodes: nodes}, frame["scope"])
-    else
-      _ -> {:error, :invalid_scope_checkpoint}
-    end
-  rescue
-    _ -> {:error, :invalid_scope_checkpoint}
-  end
+  defp composition_candidate(_, _, _, _), do: {:error, :invalid_scope_checkpoint}
 
   defp node(owner, run_id, model_id, opts, parent) do
     token = make_ref()
@@ -1340,60 +1225,6 @@ defmodule ExAgent.ExecutionScope do
 
   defp operation_key({:tool_usage, _, {request, call, attempt}}),
     do: ["tool", request, call, attempt]
-
-  defp restore_ledger(data, run_id, token) do
-    alias ExAgent.Continuation.Record
-
-    with true <- Record.exact?(data, ~w(scope_version run_id requests tools operations batches)),
-         true <- data["scope_version"] == 1 and data["run_id"] == run_id,
-         true <- Record.counter?(data["requests"]) and Record.counter?(data["tools"]),
-         true <- is_list(data["operations"]) and is_map(data["batches"]),
-         true <-
-           Enum.all?(data["batches"], fn {id, count} ->
-             Record.text?(id) and Record.counter?(count)
-           end),
-         true <- Enum.sum(Map.values(data["batches"])) == data["tools"] do
-      operations =
-        Enum.map(data["operations"], fn item ->
-          true = Record.exact?(item, ~w(id usage complete)) and is_boolean(item["complete"])
-
-          key =
-            case item["id"] do
-              ["model", id] when is_binary(id) ->
-                id
-
-              ["tool", request, call] when is_binary(request) and is_binary(call) ->
-                {:tool_usage, token, {request, call}}
-            end
-
-          usage = Usage.from_map!(item["usage"])
-          :ok = Usage.validate(usage)
-          :ok = Retention.usage_error(usage)
-
-          {key,
-           %{
-             token: token,
-             ancestors: [token],
-             restored_usage: usage,
-             usage: usage,
-             costs: %{},
-             complete: item["complete"],
-             active: false,
-             finalized: true,
-             terminal_usage: usage,
-             record_result: :ok
-           }}
-        end)
-
-      true = length(operations) == map_size(Map.new(operations))
-      true = Enum.count(operations, fn {key, _} -> is_binary(key) end) == data["requests"]
-      {:ok, Map.new(operations), data["batches"]}
-    else
-      _ -> {:error, :invalid_scope_checkpoint}
-    end
-  rescue
-    _ -> {:error, :invalid_scope_checkpoint}
-  end
 
   defp accounting_check(descriptors, usage, costs, complete?) do
     Enum.reduce_while(descriptors, :ok, fn descriptor, :ok ->

@@ -37,16 +37,14 @@ defmodule ExAgent.MCP.Binding do
   defp target(opts) do
     case opts[:transport] do
       :streamable_http ->
-        with true <- Keyword.get(opts, :protocol_version, "2025-06-18") === "2025-06-18",
-             {:ok, url} <- public_url(opts[:url]) do
+        with {:ok, url} <- public_url(opts[:url]) do
           {:ok, "streamable_http", "2025-06-18", hash(url)}
         else
           _ -> invalid()
         end
 
       _ ->
-        protocol = Keyword.get(opts, :protocol_version, "2024-11-05")
-        if Record.text?(protocol), do: {:ok, "stdio", protocol, nil}, else: invalid()
+        {:ok, "stdio", "2024-11-05", nil}
     end
   end
 

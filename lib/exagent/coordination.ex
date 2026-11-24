@@ -46,8 +46,10 @@ defmodule ExAgent.Coordination do
       `:permissions`, `:approve`, `:deadline`, `:max_concurrent_requests` and
       `:estimate_cost` configure child restrictions/pricing; none override an
       ancestor's policy or limits. Use `:continuation` for the child's durable
-      definition and bindings. Unknown or duplicate options raise `ArgumentError`
-      at construction. Builders only choose the child definition.
+      definition and bindings. Unknown or duplicate options and invalid values
+      (including the child restrictions and the `:continuation` descriptor)
+      raise `ArgumentError` at construction. Builders only choose the child
+      definition.
 
   ## Example
 
@@ -67,20 +69,19 @@ defmodule ExAgent.Coordination do
   """
   @spec delegation_tool(ExAgent.t() | (map(), map() -> ExAgent.t()), keyword()) :: Tool.t()
   def delegation_tool(delegate, opts \\ []) do
-    unless Keyword.keyword?(opts),
-      do: raise(ArgumentError, "delegation_tool options must be a keyword list")
+    label = "delegation_tool"
+    ExAgent.Options.validate!(opts, label, @delegation_opts)
+    delegate? = is_struct(delegate, ExAgent) or is_function(delegate, 2)
 
-    case Keyword.validate(opts, @delegation_opts) do
-      {:ok, _} ->
-        :ok
-
-      {:error, keys} ->
-        raise ArgumentError, "unknown or duplicate delegation_tool options: #{inspect(keys)}"
-    end
+    unless delegate?,
+      do: raise(ArgumentError, "delegation_tool expects an %ExAgent{} or a function of arity 2")
 
     name = opts[:name] || "delegate"
     prompt_arg = opts[:prompt_arg] || "prompt"
+    prompt_arg? = is_binary(prompt_arg) and prompt_arg != ""
+    ExAgent.Options.check!(prompt_arg?, label, :prompt_arg, "a non-empty string")
     child_opts = Keyword.take(opts, @child_opts)
+    ExAgent.Run.Config.run_options!(child_opts, label)
 
     descriptor =
       if opts[:continuation],
@@ -91,6 +92,15 @@ defmodule ExAgent.Coordination do
             child_opts,
             opts[:continuation]
           )
+
+    if descriptor &&
+         not match?({:ok, _}, ExAgent.Continuation.Delegation.descriptor_data(descriptor)) do
+      ExAgent.Options.invalid!(
+        label,
+        :continuation,
+        "a map with :definition, :policy and :model_ref references and a :model_codec"
+      )
+    end
 
     Tool.new(
       name: name,

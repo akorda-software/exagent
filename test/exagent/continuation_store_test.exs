@@ -140,7 +140,7 @@ defmodule ExAgent.ContinuationStoreTest do
     end
   end
 
-  test "session and agent with identical namespace/id use separate native keys and codecs", %{
+  test "atomic records are agent-keyed; a same-ID session snapshot keeps its own key", %{
     store: store
   } do
     {:ok, _} = Store.transition(store, :agent, "conversation", :absent, create())
@@ -154,21 +154,15 @@ defmodule ExAgent.ContinuationStoreTest do
       policy_state: %{"actor" => "a"}
     }
 
-    create = put_in(create(), ["payload", "snapshot"], Record.snapshot_data(snapshot))
+    assert {:error, :invalid_record_key} =
+             Store.transition(store, :session, "conversation", :absent, create())
 
-    assert {:ok, %{record: record}} =
-             Store.transition(store, :session, "conversation", :absent, create)
-
-    assert record["key"] == ["tenant-a", "session", "conversation"]
+    assert {:error, :invalid_record_key} = Store.load_record(store, :session, "conversation")
+    assert :ok = Store.save_session_snapshot(store, snapshot)
+    assert {:ok, %ExAgent.Session.Snapshot{}} = Store.load_session_snapshot(store, "conversation")
 
     assert {:ok, %{runs: [%{id: "conversation", status: :ready}]}} =
              Continuation.list_runs(store)
-
-    assert {:error, :atomic_record_required} = Store.load_session_snapshot(store, "conversation")
-    assert {:error, :atomic_record_required} = Store.save_session_snapshot(store, snapshot)
-
-    assert {:error, :atomic_record_required} =
-             Store.delete_session_snapshot(store, "conversation")
 
     assert {:ok, _} = Store.load_record(store, :agent, "conversation")
   end

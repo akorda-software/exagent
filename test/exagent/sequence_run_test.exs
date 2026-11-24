@@ -124,9 +124,7 @@ defmodule ExAgent.SequenceRunTest do
     restore_config = Map.put(c.config, :definition, %{"id" => "sequence", "version" => "1"})
 
     assert {:ok, inspected} =
-             ExAgent.resume_composition_step(c.definition, result.continuation,
-               continuation: restore_config
-             )
+             Composition.resume(c.definition, result.continuation, continuation: restore_config)
 
     assert inspected == result
     refute_receive {:io, _, _}
@@ -153,51 +151,6 @@ defmodule ExAgent.SequenceRunTest do
     {output, status} = System.cmd(System.find_executable("elixir"), args, stderr_to_stdout: true)
     assert status == 0, output
     assert output =~ "SEQUENCE_API_VM exact completed projection, no callbacks"
-  end
-
-  test "authentic historical Frame8 lifetime stays8 through current Writer completion", _c do
-    store = Store.scoped({Store.ETS, __MODULE__}, "legacy8-sequence")
-    bytes = File.read!("test/fixtures/continuation/frame8-input-sequence.json")
-    key = {"legacy8-sequence", :agent, "legacy8"}
-    {:ok, record} = ContinuationRecord.decode(bytes, key)
-    assert record["execution"]["progress"]["runtime"]["frame_version"] == 8
-    {:ok, physical} = ContinuationRecord.key(key)
-    :ets.insert(__MODULE__, {physical, bytes})
-
-    step = %{
-      id: "A",
-      agent: ExAgent.new(model: %ExAgent.Models.Test{script: ["legacy completed"]}),
-      definition: %{id: "leaf", version: "1"},
-      policy: %{id: "policy", version: "1"},
-      model_ref: %{id: "model", version: "1"},
-      output_ref: %{id: "output", version: "1"},
-      model_codec: %{
-        dump: fn m -> {:ok, %{"index" => m.index}} end,
-        load: fn m, d -> {:ok, %{m | index: d["index"]}} end
-      }
-    }
-
-    {:ok, definition} = Composition.new(id: "legacy8", version: "1", steps: [step])
-
-    config = %{
-      store: store,
-      id: "legacy8",
-      definition: %{"id" => "legacy8", "version" => "1"},
-      policy: %{"id" => "policy", "version" => "1"},
-      durability: :ephemeral,
-      expires_at: nil,
-      lease_ms: 60_000
-    }
-
-    reference = %{id: "legacy8", record_id: record["record_id"], revision: record["revision"]}
-
-    assert {:ok, %{output: "legacy completed"}} =
-             ExAgent.resume_composition_step(definition, reference, continuation: config)
-
-    {:ok, completed} = Store.load_record(store, :agent, "legacy8")
-    assert completed["execution"]["state"] == "completed"
-    assert completed["execution"]["progress"]["runtime"]["frame_version"] == 8
-    assert :ok = ContinuationRecord.validate(completed, key)
   end
 
   test "mapping receives committed portable prefix and failure leaves successors not started",

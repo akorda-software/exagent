@@ -170,11 +170,11 @@ defmodule ExAgent.ContinuationSessionTest do
     {:ok, %{"count" => 1}, "worker"} =
       Session.complete_turn(session, "worker", ref, fn _ -> %{"count" => 1} end)
 
-    assert {:error, {:session_continuation_pending, "worker", "result_not_final"}} =
-             reject_new_run(session)
+    assert {:error, :continuation_pending} = reject_new_run(session)
+    assert {:error, :continuation_pending} = Session.end_turn(session, "worker")
 
-    assert {:error, {:session_continuation_pending, "worker", "result_not_final"}} =
-             Session.end_turn(session, "worker")
+    assert %{continuation_blocked: %{participant_id: "worker", reason: :result_not_final}} =
+             Session.health(session)
 
     {:ok, %{witness: witness_a}} = Session.continuation(session, "worker")
     assert is_map(witness_a)
@@ -185,8 +185,7 @@ defmodule ExAgent.ContinuationSessionTest do
     assert {:error, :invalid_session_continuation_reference} =
              Session.complete_turn(session, "worker", ref, fn _ -> flunk("consumed callback") end)
 
-    assert {:error, {:session_continuation_pending, "worker", "result_not_final"}} =
-             reject_new_run(session)
+    assert {:error, :continuation_pending} = reject_new_run(session)
 
     {:ok, %{witness: witness_b}} = Session.continuation(session, "worker")
     assert witness_b["reference"] == witness_a["reference"]
@@ -203,8 +202,8 @@ defmodule ExAgent.ContinuationSessionTest do
     GenServer.stop(session)
     {:ok, restored} = Session.start_link(ctx.opts)
 
-    assert {:error, {:session_continuation_pending, _, "result_not_final"}} =
-             Session.end_turn(restored, "worker")
+    assert {:error, :continuation_pending} = Session.end_turn(restored, "worker")
+    assert %{continuation_blocked: %{reason: :result_not_final}} = Session.health(restored)
 
     {:ok, %{witness: restored_witness}} = Session.continuation(restored, "worker")
     assert restored_witness == witness_b
@@ -232,7 +231,7 @@ defmodule ExAgent.ContinuationSessionTest do
     assert {:error, %ExAgent.CheckpointError{result: :ok}} =
              Session.reconcile_turn(session, "worker", witness)
 
-    assert {:error, %ExAgent.CheckpointError{}} = Session.end_turn(session, "worker")
+    assert {:error, :checkpoint_pending} = Session.end_turn(session, "worker")
     assert :ok = Session.checkpoint(session)
     assert Session.current(session) == "worker"
     assert Session.read_state(session) == %{"count" => 1}
@@ -271,12 +270,9 @@ defmodule ExAgent.ContinuationSessionTest do
       )
       |> Keyword.put(:participants, roster ++ [Participant.new(id: "p65")])
 
-    assert {:error, {:restore_failed, :invalid_session_continuations}} =
-             Task.async(fn ->
-               Process.flag(:trap_exit, true)
-               Session.start_link(large)
-             end)
-             |> Task.await()
+    assert_raise ArgumentError, ~r/^invalid Session option :continuations:/, fn ->
+      Session.start_link(large)
+    end
   end
 
   test "restore rejects a changed member kind and a binding for an absent member in v2 and v3",
@@ -313,7 +309,7 @@ defmodule ExAgent.ContinuationSessionTest do
     {:ok, session} = Session.start_link(ctx.opts)
     assert {:ok, "worker"} = Session.start(session)
 
-    assert {:error, {:session_continuation_pending, "worker", _}} =
+    assert {:error, :continuation_pending} =
              Session.take_turn(session, "worker", fn _ ->
                Server.chat(ctx.server, "go", permissions: Permissions.new!(default: :ask))
              end)
@@ -326,9 +322,9 @@ defmodule ExAgent.ContinuationSessionTest do
     assert {:error, :invalid_session_reconciliation} =
              Session.reconcile_turn(session, "worker", pending_witness)
 
-    assert {:error, {:session_continuation_pending, _, _}} = Session.end_turn(session, "worker")
-    assert {:error, {:session_continuation_pending, _, _}} = Session.handoff(session, "worker")
-    assert {:error, {:session_continuation_pending, _, _}} = Session.leave(session, "worker")
+    assert {:error, :continuation_pending} = Session.end_turn(session, "worker")
+    assert {:error, :continuation_pending} = Session.handoff(session, "worker")
+    assert {:error, :continuation_pending} = Session.leave(session, "worker")
     assert :ok = Session.pause(session)
     assert Session.status(session) == :paused
     assert :ok = Session.resume(session)
@@ -373,7 +369,7 @@ defmodule ExAgent.ContinuationSessionTest do
              Server.chat(ctx.server, "go", permissions: Permissions.new!(default: :ask))
 
     {:ok, restored} = Session.start_link(ctx.opts)
-    assert {:error, {:session_continuation_pending, _, _}} = Session.end_turn(restored, "worker")
+    assert {:error, :continuation_pending} = Session.end_turn(restored, "worker")
     assert Session.read_state(restored) == %{"count" => 0}
     refute_receive :effect
     GenServer.stop(restored)
@@ -404,7 +400,7 @@ defmodule ExAgent.ContinuationSessionTest do
     send(callback, :release)
     assert {:error, :continuation_changed_during_callback} = Task.await(task)
     assert Session.read_state(session) == %{"count" => 0}
-    assert {:error, {:session_continuation_pending, _, _}} = Session.end_turn(session, "worker")
+    assert {:error, :continuation_pending} = Session.end_turn(session, "worker")
     refute_receive {:calculating, _}
     GenServer.stop(session)
   end
@@ -463,7 +459,7 @@ defmodule ExAgent.ContinuationSessionTest do
 
       assert_receive :calculated
       assert Session.read_state(session) == %{"count" => 1}
-      assert {:error, %ExAgent.CheckpointError{}} = Session.end_turn(session, "worker")
+      assert {:error, :checkpoint_pending} = Session.end_turn(session, "worker")
       assert :ok = Session.checkpoint(session)
       refute_receive :calculated
       GenServer.stop(session)
@@ -507,7 +503,7 @@ defmodule ExAgent.ContinuationSessionTest do
 
     assert {:error, :result_unconfirmed} = Session.complete_turn(session, "worker", ref, change)
     assert_receive {:DOWN, ^monitor, :process, ^session, :killed}
-    assert {:error, :result_unconfirmed} = Session.pause(session)
+    assert {:error, :unavailable} = Session.pause(session)
     assert_receive :calculated
 
     restored = start_supervised!({Session, opts})

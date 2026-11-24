@@ -158,14 +158,8 @@ defmodule ExAgent.Store.PostgresTest do
                  policy_state: %{}
                }
 
-               create =
-                 put_in(
-                   ExAgent.Test.ContinuationFixtures.create("session"),
-                   ["payload", "snapshot"],
-                   ExAgent.Continuation.Record.snapshot_data(snapshot)
-                 )
-
-               {:ok, _} = Store.transition(writer, :session, "session", :absent, create)
+               # A same-namespace session snapshot row is scanned over, never a record.
+               :ok = Store.save_session_snapshot(writer, snapshot)
 
                pages =
                  Stream.unfold(:first, fn
@@ -204,7 +198,7 @@ defmodule ExAgent.Store.PostgresTest do
                assert List.last(pages).cursor == nil
                assert Enum.any?(pages, &(&1.records == [] and is_binary(&1.cursor)))
                keys = for page <- pages, record <- page.records, do: record["key"]
-               assert keys == [[namespace, "agent", "own"], [namespace, "session", "session"]]
+               assert keys == [[namespace, "agent", "own"]]
 
                foreign_bytes =
                  for key <- foreign_keys do

@@ -27,7 +27,7 @@ defmodule ExAgent.ModelSettings do
           top_p: float() | nil,
           presence_penalty: float() | nil,
           frequency_penalty: float() | nil,
-          timeout: pos_integer() | nil,
+          timeout: pos_integer() | :infinity | nil,
           extra: map()
         }
 
@@ -50,16 +50,36 @@ defmodule ExAgent.ModelSettings do
     %{merged | extra: Map.merge(base.extra, overrides.extra)}
   end
 
-  @doc "Build settings from a keyword/enum of options, ignoring nils."
-  @spec new(keyword() | map()) :: t()
-  def new(opts) when is_list(opts) do
-    opts
-    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
-    |> then(fn kw ->
-      {extra, kw} = Keyword.pop_first(kw, :extra, [])
-      struct!(__MODULE__, Keyword.put(kw, :extra, Map.new(extra)))
-    end)
+  @doc """
+  Build settings from a keyword list or map of fields, ignoring nils. A
+  settings struct is returned unchanged. Unknown or duplicate fields and values
+  of the wrong type raise `ArgumentError`.
+  """
+  @spec new(keyword() | map() | t()) :: t()
+  def new(%__MODULE__{} = settings), do: settings
+
+  def new(opts) when is_map(opts) and not is_struct(opts), do: new(Map.to_list(opts))
+
+  def new(opts) do
+    fields = Map.keys(Map.from_struct(%__MODULE__{}))
+    opts = ExAgent.Options.validate!(opts, "model_settings", fields)
+    {extra, kw} = opts |> Enum.reject(fn {_k, v} -> is_nil(v) end) |> Keyword.pop(:extra, [])
+
+    for {key, value} <- kw do
+      {valid?, expected} =
+        case key do
+          :max_tokens -> {is_integer(value) and value > 0, "a positive integer"}
+          :timeout -> {timeout?(value), "a positive integer or :infinity"}
+          _number -> {is_number(value), "a number"}
+        end
+
+      ExAgent.Options.check!(valid?, "model_settings", key, expected)
+    end
+
+    valid_extra? = (is_map(extra) and not is_struct(extra)) or Keyword.keyword?(extra)
+    ExAgent.Options.check!(valid_extra?, "model_settings", :extra, "a map or keyword list")
+    struct!(__MODULE__, Keyword.put(kw, :extra, Map.new(extra)))
   end
 
-  def new(opts) when is_map(opts), do: new(Map.to_list(opts))
+  defp timeout?(value), do: value == :infinity or (is_integer(value) and value > 0)
 end

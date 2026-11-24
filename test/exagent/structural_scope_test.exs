@@ -135,7 +135,7 @@ defmodule ExAgent.StructuralScopeTest do
     assert {:error, :invalid_scope_checkpoint} = ExecutionScope.restore_tree(restored, saved)
   end
 
-  test "structural restore rejects a coherent legacy root operation atomically" do
+  test "structural restore rejects a coherent agent root operation atomically" do
     model = %Leaf{owner: self(), label: "legacy"}
     assert {:ok, legacy} = ExecutionScope.start("sequence", model, [])
     on_exit(fn -> ExecutionScope.stop(legacy) end)
@@ -146,9 +146,6 @@ defmodule ExAgent.StructuralScopeTest do
     assert {:ok, before} = ExecutionScope.snapshot(scope)
     assert {:error, :invalid_scope_checkpoint} = ExecutionScope.restore_tree(scope, data)
     assert {:ok, ^before} = ExecutionScope.snapshot(scope)
-    assert {:ok, local} = ExecutionScope.export(legacy)
-    assert {:error, :invalid_scope_checkpoint} = ExecutionScope.restore(scope, local)
-    assert {:error, :unsupported_continuation_tree} = ExecutionScope.export(scope)
   end
 
   test "current ancestor authority and deadline remain effective for leaves" do

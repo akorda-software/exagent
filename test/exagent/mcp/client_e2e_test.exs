@@ -120,19 +120,25 @@ defmodule ExAgent.MCP.ClientE2ETest do
     env = [{"EXAGENT_MCP_ENV_EXPLICIT", sentinel}]
 
     cases = [
-      {[env: env], {:invalid_option, :command}},
       {[command: missing, args: [:invalid], env: env], {:invalid_option, :args}},
       {[command: missing, cd: :invalid, env: env], {:invalid_option, :cd}},
       {[command: missing, environment_policy: :invalid, env: env],
        {:invalid_option, :environment_policy}},
-      {[command: missing, environment_policy: :inherit, environment_policy: :isolated, env: env],
-       {:invalid_option, :environment_policy}},
-      {[command: missing, env: env, env: []], {:invalid_option, :env}},
       {[command: missing, env: env], {:stdio_spawn_failed, :enoent}}
     ]
 
     log =
       capture_log(fn ->
+        for {opts, message} <- [
+              {[env: env], "missing required MCP.Client (stdio) options: [:command]"},
+              {[command: missing, environment_policy: :inherit, environment_policy: :isolated],
+               "unknown or duplicate MCP.Client (stdio) options: [:environment_policy]"},
+              {[command: missing, env: env, env: []],
+               "unknown or duplicate MCP.Client (stdio) options: [:env]"}
+            ] do
+          assert_raise ArgumentError, message, fn -> Client.start_link(opts) end
+        end
+
         for {opts, reason} <- cases do
           assert {:error, ^reason} = Client.start_link(opts)
           refute inspect(reason) =~ sentinel

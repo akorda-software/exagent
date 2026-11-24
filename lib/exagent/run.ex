@@ -1,0 +1,346 @@
+defmodule ExAgent.Run do
+  @moduledoc false
+  # Per-run state and the transitions every stage shares: construction,
+  # RunEvent emission, history appends under retention, protected execution,
+  # failure with progress (stubs for unresolved calls) and confirmed success.
+
+  alias ExAgent.{ModelSettings, ModelRequestParameters, RunContext}
+  alias ExAgent.Message.{Part, Request, Response}
+  alias ExAgent.Retention
+  alias __MODULE__
+  alias ExAgent.Run.{Result, ToolExecution}
+
+  defstruct agent: nil,
+            model: nil,
+            messages: [],
+            # index into `messages` where this run's new messages begin
+            first_new_message_index: 0,
+            usage: %ExAgent.Message.Usage{input_tokens: 0, output_tokens: 0},
+            deps: nil,
+            settings: nil,
+            params: nil,
+            prompt: nil,
+            output_retries_used: 0,
+            # per-tool-name failure counters (drives the per-tool retry budget)
+            tool_retries: %{},
+            tool_timeout: 30_000,
+            usage_limits: nil,
+            capabilities: [],
+            # transient override of messages sent to the model (set by capabilities)
+            request_messages: nil,
+            run_step: 0,
+            max_steps: 50,
+            max_payload_bytes: 1_048_576,
+            max_history_bytes: 8_388_608,
+            tool_return_bytes: 1_048_576,
+            # optional event sink: (ExAgent.RunEvent.t() -> any()). No-op by
+            # default so one-shot callers that don't pass :on_event pay nothing.
+            on_event: nil,
+            on_progress: nil,
+            run_id: nil,
+            execution_scope: nil,
+            root_run_id: nil,
+            parent_run_id: nil,
+            observability: nil,
+            trace_context: nil,
+            model_request_id: nil,
+            admitted_requests: 0,
+            scope_snapshot: nil,
+            usage_status: :complete,
+            pending_response: nil,
+            continuation: nil,
+            continuation_version: nil,
+            continuation_frame: nil,
+            continuation_nodes: %{},
+            continuation_retry: nil,
+            continuation_error: nil,
+            attempt_id: nil,
+            prepared_tools: %{},
+            prepared_output: nil,
+            # number of tool calls executed so far this run (drives tool_calls_limit)
+            tool_calls: 0,
+            # optional (Usage.t() -> cents()) for max_budget_cents enforcement
+            cost_estimator: nil,
+            # optional ExAgent.Permissions.t() for per-tool admission control
+            permissions: nil,
+            # optional (tool_call -> :approve | :deny) for :ask permissions
+            approve: nil,
+            # when true, the loop consumes the model's stream and emits
+            # :text_delta RunEvents so a UI can render tokens live. Tool
+            # calls emitted mid-stream still feed the agentic loop normally.
+            stream_text: false
+
+  def init_state(agent, prompt, opts) do
+    history = Keyword.get(opts, :message_history, [])
+
+    settings =
+      ModelSettings.merge(
+        agent.settings,
+        ModelSettings.new(Keyword.get(opts, :model_settings, []))
+      )
+
+    # On the first turn of a conversation we prepend the agent's system
+    # instructions into the canonical history (so they survive serialization and
+    # are seen by every subsequent run). When *continuing* an existing
+    # conversation (non-empty history that already carries the instructions),
+    # we only append the new user prompt — no duplicated system messages.
+    prepend_instructions? = history == [] and Keyword.get(opts, :prepend_instructions, true)
+
+    user = %Part.User{content: prompt, timestamp: DateTime.utc_now()}
+
+    first_parts = if prepend_instructions?, do: agent.instructions ++ [user], else: [user]
+
+    run_id = Keyword.get(opts, :run_id) || new_id("run")
+
+    first_request = %Request{
+      parts: first_parts,
+      run_id: run_id,
+      timestamp: DateTime.utc_now()
+    }
+
+    %Run{
+      agent: agent,
+      model: agent.model,
+      messages: history ++ [first_request],
+      first_new_message_index: length(history),
+      deps: Keyword.get(opts, :deps),
+      settings: settings,
+      params: %ModelRequestParameters{},
+      prompt: prompt,
+      tool_timeout: agent.tool_timeout,
+      max_steps: agent.max_steps,
+      max_payload_bytes: Keyword.get(opts, :max_payload_bytes, agent.max_payload_bytes),
+      max_history_bytes: Keyword.get(opts, :max_history_bytes, agent.max_history_bytes),
+      usage_limits: agent.usage_limits,
+      capabilities: agent.capabilities,
+      on_event: Keyword.get(opts, :on_event),
+      on_progress: Keyword.get(opts, :on_progress),
+      run_id: run_id,
+      root_run_id: get_in(opts, [:parent_context, Access.key(:root_run_id)]) || run_id,
+      parent_run_id: get_in(opts, [:parent_context, Access.key(:run_id)]),
+      cost_estimator: Keyword.get(opts, :estimate_cost),
+      permissions: Keyword.get(opts, :permissions),
+      approve: Keyword.get(opts, :approve),
+      stream_text: Keyword.get(opts, :stream_text, false)
+    }
+  end
+
+  def retention_input(state) do
+    cond do
+      not Retention.limit?(state.max_payload_bytes) or
+          not Retention.limit?(state.max_history_bytes) ->
+        {:error, :invalid_retention_limits}
+
+      not Retention.executable?(state.messages) ->
+        {:error, :omitted_payload_history}
+
+      true ->
+        Retention.check(state.messages, state.max_history_bytes, :input)
+    end
+  end
+
+  # Emit a loop event to the optional :on_event sink. No-op when unset, so the
+  # pure one-shot path is unaffected. `state` is read for run_id/step context.
+  def emit(%Run{on_event: nil}, _type, _data), do: :ok
+
+  def emit(%Run{on_event: fun} = state, type, data) when is_function(fun, 1) do
+    data = if state.attempt_id, do: Map.put(data, :attempt_id, state.attempt_id), else: data
+    event = ExAgent.RunEvent.new(type, run_id: state.run_id, step: state.run_step, data: data)
+    fun.(event)
+  rescue
+    # A misbehaving event sink must never break a run.
+    _ -> :ok
+  catch
+    :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
+    _, _ -> :ok
+  end
+
+  def build_context(%Run{
+        deps: deps,
+        model: model,
+        messages: messages,
+        usage: usage,
+        prompt: prompt,
+        run_id: run_id,
+        execution_scope: execution_scope,
+        continuation: continuation,
+        root_run_id: root_run_id,
+        parent_run_id: parent_run_id,
+        observability: observability,
+        trace_context: trace_context,
+        model_request_id: model_request_id,
+        run_step: run_step,
+        tool_retries: retries
+      }) do
+    %RunContext{
+      deps: deps,
+      model: model,
+      prompt: prompt,
+      run_id: run_id,
+      execution_scope: execution_scope,
+      continuation: continuation,
+      root_run_id: root_run_id,
+      parent_run_id: parent_run_id,
+      observability: observability,
+      trace_context: trace_context,
+      model_request_id: model_request_id,
+      run_step: run_step,
+      retries: retries,
+      messages: messages,
+      usage: usage
+    }
+  end
+
+  def put_tool_info(%RunContext{} = ctx, tool_name, tool_call_id, retry, max_retries) do
+    %{
+      ctx
+      | tool_name: tool_name,
+        tool_call_id: tool_call_id,
+        retry: retry,
+        max_retries: max_retries
+    }
+  end
+
+  def append(messages, message), do: messages ++ [message]
+
+  def append_returns(state, parts) do
+    case retain_returns(state, parts) do
+      {:ok, updated} -> updated
+      {:error, reason} -> throw({:exagent_retention, state, reason})
+    end
+  end
+
+  defp retain_returns(state, []), do: {:ok, state}
+
+  defp retain_returns(state, parts) do
+    request =
+      if state.continuation_version in [10, 11],
+        # Frame10 consumes the canonical attested request, including its absent
+        # timestamp/run ID. A fresh live timestamp would change RequestData2's
+        # history relative to the just-acknowledged journal.
+        do: %Request{parts: parts},
+        else: %Request{parts: parts, run_id: state.run_id, timestamp: DateTime.utc_now()}
+
+    updated = %{
+      state
+      | messages: append(state.messages, request)
+    }
+
+    case Retention.check(updated.messages, state.max_history_bytes, :history) do
+      :ok ->
+        {:ok, Result.progress(updated)}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  def protect(state, fun) do
+    fun.()
+  rescue
+    error -> fail(state, {:execution_failed, error})
+  catch
+    :throw, {:exagent_retention, confirmed, reason} -> fail(confirmed, reason)
+    :throw, :exagent_stream_cancelled -> fail(state, :cancelled)
+    kind, reason -> fail(state, {:execution_failed, {kind, reason}})
+  end
+
+  def fail_before_tools(state, calls, reason) do
+    message = ToolExecution.reason_msg(reason)
+    parts = Enum.map(calls, &restored_or_stub(state, &1, message))
+    fail(state, reason, parts)
+  end
+
+  def fail(state, reason) do
+    missing =
+      if state.continuation_version in [10, 11] do
+        # These calls already have immutable attested returns. If retention
+        # prevents appending them, preserve the confirmed history in the error;
+        # do not fabricate contradictory stubs (or overflow again in fail/2).
+        []
+      else
+        state.messages
+        |> Enum.drop(state.first_new_message_index)
+        |> unresolved_calls()
+        |> Enum.map(&restored_or_stub(state, &1, "Run stopped before tool execution"))
+      end
+
+    fail(state, reason, missing)
+  end
+
+  def fail(state, reason, missing) do
+    reason = Retention.reason(reason)
+
+    if state.continuation_version in [10, 11],
+      do: ExAgent.Continuation.Writer.failed(state.continuation, state)
+
+    # Keep the failure and the bounded history if the diagnostic will not fit.
+    state =
+      case retain_returns(state, missing) do
+        {:ok, updated} -> updated
+        {:error, _} -> state
+      end
+
+    state = Result.refresh_scope(state)
+    status = if reason == :cancelled, do: :cancelled, else: :failed
+    partial = Result.result(nil, state, status)
+    Result.notify_progress(state, partial)
+    {:error, %ExAgent.RunError{reason: reason, partial: partial}}
+  end
+
+  defp restored_or_stub(state, call, message) do
+    with %{"cursor" => "batch"} = frame <- state.continuation_frame,
+         %Part.ToolReturn{} = part <- ExAgent.Continuation.Frame.outcome(frame, call.tool_call_id) do
+      part
+    else
+      _ -> ToolExecution.tool_return(call, :not_executed, message)
+    end
+  end
+
+  defp unresolved_calls(messages) do
+    Enum.reduce(messages, [], fn
+      %Response{} = response, pending ->
+        pending ++ Response.tool_calls(response)
+
+      %Request{parts: parts}, pending ->
+        Enum.reduce(parts, pending, fn
+          %Part.ToolReturn{tool_call_id: id}, pending -> resolve_call(pending, id)
+          %Part.Retry{tool_call_id: id}, pending -> resolve_call(pending, id)
+          _, pending -> pending
+        end)
+    end)
+  end
+
+  defp resolve_call(pending, id) do
+    case Enum.split_while(pending, &(&1.tool_call_id != id)) do
+      {before, [_ | after_call]} -> before ++ after_call
+      {before, []} -> before
+    end
+  end
+
+  def succeed(output, state) do
+    case Retention.check(output, state.max_payload_bytes, :output) do
+      {:error, reason} -> fail(state, reason)
+      :ok -> retained_success(output, state)
+    end
+  end
+
+  defp retained_success(output, state) do
+    state = Result.refresh_scope(state)
+
+    case ExAgent.Continuation.Writer.finish(state.continuation, state, output) do
+      :ok -> confirmed_success(output, state)
+      {:error, reason} -> fail(state, reason)
+    end
+  end
+
+  defp confirmed_success(output, state) do
+    result = Result.result(output, state, :succeeded)
+    Result.notify_progress(state, result)
+    emit(state, :run_step_finished, %{step: state.run_step})
+    {:ok, result}
+  end
+
+  def new_id(prefix),
+    do: prefix <> "_" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+end

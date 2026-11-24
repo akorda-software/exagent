@@ -179,8 +179,10 @@ defmodule ExAgent.RuntimeNamespaceTest do
             %{renderer: fn -> :ok end},
             Jason.Fragment.new(fn _ -> throw(:bad_metadata) end)
           ] do
-        assert {:error, {:restore_failed, :invalid_metadata}} =
-                 runtime.start_link([metadata: invalid] ++ opts ++ common)
+        # Configuration fails in the caller without a process or Store IO.
+        assert_raise ArgumentError, ~r/ option :metadata: /, fn ->
+          runtime.start_link([metadata: invalid] ++ opts ++ common)
+        end
       end
 
       assert Agent.get(ctx.journal, & &1.io) == io

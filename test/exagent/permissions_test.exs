@@ -222,13 +222,29 @@ defmodule ExAgent.PermissionsTest do
       assert Agent.get(counter, & &1) == 1
       Agent.update(counter, fn _ -> 0 end)
 
-      for {permissions, approve} <- [
-            {%Permissions{default: :approve}, nil},
-            {%Permissions{rules: [{~r/^delete$/, :approve}]}, nil},
-            {Permissions.new!(default: :ask), :approve},
-            {Permissions.new!(default: :ask), fn -> :approve end}
+      # A callback of the wrong shape is a static run option error.
+      server = start_supervised!({ExAgent.Server, agent: agent})
+
+      for approve <- [:approve, fn -> :approve end],
+          request <- [
+            &ExAgent.run(agent, "go", &1),
+            &ExAgent.Server.chat(server, "go", &1)
           ] do
-        opts = [permissions: permissions, approve: approve]
+        assert_raise ArgumentError,
+                     "invalid run option :approve: expected a function of arity 1",
+                     fn ->
+                       request.(permissions: Permissions.new!(default: :ask), approve: approve)
+                     end
+      end
+
+      assert Agent.get(counter, & &1) == 0
+
+      # A hand-built policy with an unknown action is denied while running.
+      for permissions <- [
+            %Permissions{default: :approve},
+            %Permissions{rules: [{~r/^delete$/, :approve}]}
+          ] do
+        opts = [permissions: permissions]
         assert {:ok, result} = ExAgent.run(agent, "go", opts)
         assert find_return(result.messages, "delete").content =~ "not permitted"
         assert Agent.get(counter, & &1) == 0

@@ -228,19 +228,9 @@ defmodule ExAgent.Frame10GrammarTest do
     refute ToolEvidence.transition?(root, root, "node_checkpoint")
     assert {:error, _} = Frame.node_transition(root, root, "A")
 
-    for version <- [7, 8, 9],
+    # Unpublished prototype versions have no reader.
+    for version <- [1, 2, 4, 5, 6, 7, 8, 9],
         do: assert({:error, _} = Frame.validate(Map.put(root, "frame_version", version)))
-  end
-
-  test "valid legacy execution envelope cannot admit the new internal grammar" do
-    legacy =
-      File.read!(Path.join(__DIR__, "../fixtures/continuation/frame8-input-sequence.json"))
-      |> Jason.decode!()
-
-    assert Record.execution?(legacy["execution"])
-    # Negative version-dispatch test, not a relabeled positive journal fixture.
-    candidate = put_in(legacy["execution"], ["progress", "runtime"], fixture())
-    refute Record.execution?(candidate)
   end
 
   test "child raw is forbidden until the linked child is closed" do

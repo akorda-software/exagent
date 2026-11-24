@@ -95,7 +95,7 @@ stays responsive during long runs.
 
 Configure `pubsub: {ExAgent.PubSub.Phoenix, MyApp.PubSub}` with the registered
 name of your application's bus. Subscribe on connected mount and match the
-authorized conversation and request before displaying deltas. [LiveView events and reconnect](../../docs/development/framework-integrations.md#liveview-events-and-reconnect)
+authorized conversation and request before displaying deltas. [LiveView events and reconnect](../../docs/guides/recipes/framework-integrations.md#liveview-events-and-reconnect)
 
 ## Gotchas
 

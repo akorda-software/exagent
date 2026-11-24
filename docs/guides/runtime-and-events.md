@@ -24,21 +24,38 @@ The application chooses a stable ID and obtains the namespace from authenticated
 application state. Do not derive authority from model text or convert arbitrary
 tenant names to atoms. `chat/3` is synchronous and returns `{:error, :busy}` while
 another run is active.
-Server and Session require known, unique startup option keys. Combine defaults
-with `Keyword.merge(defaults, overrides)` to give overrides precedence.
+Server and Session validate their startup options before starting a process.
+A malformed list, an unknown or duplicate key, or an invalid value raises
+`ArgumentError` naming the key, never its value. Combine defaults with
+`Keyword.merge(defaults, overrides)` to give overrides precedence.
+`{:error, {:restore_failed, reason}}` is reserved for data: a Store load
+failure or a stored snapshot that cannot be restored.
 
 When either runtime uses a Store, pass metadata that encodes as a JSON object,
-such as `metadata: %{team: "support"}`. The runtime encodes it once at
-startup, before reading the Store. A scalar, an array or a value that Jason
-cannot encode returns `{:error, {:restore_failed, :invalid_metadata}}`.
+such as `metadata: %{team: "support"}`. The runtime encodes it once in the
+caller, before starting the process and reading the Store. A scalar, an array
+or a value that Jason cannot encode raises `ArgumentError` for `:metadata`.
 Snapshots use the resulting object, including Server continuation snapshots.
-PubSub events carry the original host value. Storeless runtimes accept event
-metadata without encoding it.
+PubSub events carry the original host value. Storeless runtimes accept any map
+as event metadata without encoding it.
+
+Calls that end without a reply share one vocabulary across Server, Session,
+Jobs, `BoundedProcessor.shutdown/2` and the ReqLLM maintenance child:
+
+| Reply | Meaning |
+| --- | --- |
+| `{:error, :unavailable}` | No process had that pid or name, so nothing was sent. |
+| `{:error, {:delivery_unconfirmed, request_id}}` | An admission was sent without its acknowledgement; the ID was fixed before sending. |
+| `{:error, :result_unconfirmed}` | A request was sent and its effect may have happened. |
+
+Reads with no effect, such as `Jobs.status/2`, report any missing reply as
+`{:error, :unavailable}`.
 
 `chat/3` and `resume/2` return `{:error, :result_unconfirmed}` if the call exits
 without a reply. The turn may still be running or have completed. For `chat/3`, supply and
 keep a `:request_id` to correlate events, and check events or history before
-sending again. For `resume/2`, the request ID comes from the record. Read the record
+sending again. For `resume/2`, the request ID comes from the record, so it
+rejects a `:request_id` option. Read the record
 with `Continuation.get/2` and [recover an expired claim](durability-and-approvals.md#recover-uncertainty-explicitly)
 before deciding whether to resume the same execution.
 
@@ -65,11 +82,45 @@ through 4,294,967,295 milliseconds. Other values raise `ArgumentError` before
 admission. A valid wait can expire while the Server continues the turn.
 Use the supplied request ID to check its events before submitting it again.
 
+Each Server function accepts only the options that apply to it and raises
+`ArgumentError` for any other key before contacting the Server:
+
+| Function | Options besides the run options |
+| --- | --- |
+| `chat/3` | `:timeout` (`:infinity`), `:request_id`, `:message_history` |
+| `send_message/3`, `steer/3`, `stream/3` | `:request_id`, `:message_history` |
+| `resume/2` | `:timeout` (`:infinity`) |
+| `abort/2`, `abort_run/3`, `set_model/3`, `reset/2` | only `:timeout` (5000 ms) |
+| `checkpoint/2` | only `:timeout` (`:infinity`) |
+
+The run options are `:deps`, `:model_settings`, `:stream_text`,
+`:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
+`:approve`, `:observability` and `:trace_context`. Admission does no Store IO,
+so submissions have no `:timeout`. Usage limits come from the agent definition.
+
+## Server states
+
+`Server.health/1` reports one status:
+
+| Status | Meaning | Leaves it |
+| --- | --- | --- |
+| `:idle` | No run is active; queued turns start in order. | a submission |
+| `:running` | One owned worker runs. `chat/3`, `stream/3`, `set_model/3` and `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue. | the run's terminal |
+| `:paused` | A durable continuation waits for a decision. | `decide/3`, then `resume/2`, or `abort/2` |
+| `:blocked` | The durable continuation needs recovery: its record is claimed or uncertain, its save is unconfirmed or a continuation run failed. | `checkpoint/2`, `resume/2` on a ready record, or `abort/2` |
+| `:reset_required` | The restored history ends in an unanswered tool batch. | `reset/2` or `abort/2` |
+
+In `:paused`, `:blocked` and `:reset_required`, `chat/3`, `stream/3` and
+`set_model/3` return `{:error, :continuation_pending}` and queued turns wait;
+`reset/2` returns the same error in `:paused` and `:blocked`. Independently of
+the status, an unconfirmed save makes every mutation return
+`{:error, :checkpoint_pending}` until `checkpoint/2` confirms it.
+
 ## Subscribe before asynchronous admission
 
 The selective `receive` below suits a short-lived caller. In a long-lived GenServer
 or LiveView, subscribe once per topic and consume each event in `handle_info/2`,
-matching its namespace, conversation and request ID. [LiveView events and reconnect](../development/framework-integrations.md#liveview-events-and-reconnect)
+matching its namespace, conversation and request ID. [LiveView events and reconnect](recipes/framework-integrations.md#liveview-events-and-reconnect)
 
 ```elixir
 alias ExAgent.{Event, PubSub, Server}
@@ -108,19 +159,25 @@ at admission. Omit the option or pass `nil` or `false` to generate an ID.
 Different conversations may reuse a request ID. Within one conversation, use
 a distinct ID for each submission you need to track separately.
 
-With continuations enabled, a terminal event's `payload.persistence` reports the
-Server state and record revision at the end of that attempt. By the time you
-read `Server.health/1`, the next queued request may already be running.
+A terminal event's `payload.persistence` and `Server.health/1` share one shape,
+`%{mode: mode, status: status, revision: revision, error: error}`. `mode` is
+`:disabled` without a Store, `:snapshot` with one and `:atomic` with
+continuations. `status` is `:confirmed` or `:unconfirmed`; `revision` belongs
+to the state held in memory, and `error` describes a failed save as
+`%{type: :checkpoint, operation: operation, reason: reason, revision: revision}`.
+The payload reports the end of that attempt. By the time you read
+`Server.health/1`, the next queued request may already be running.
 
 `send_message/3` acknowledges **volatile queue admission**, not completed work.
 The Server admits up to `max_pending` queued requests, then returns
 `{:error, :queue_full}`.
 Server requests reject unknown and duplicate option keys before admission.
 Use `Keyword.merge(defaults, overrides)` when combining request options.
-`send_message/3`, `steer/3` and `stream/3` return `{:error, :delivery_unconfirmed}`
-when the admission call exits without a reply. The turn may still run. Supply
-and keep your own `:request_id` before calling if you need to track it after a
-lost acknowledgement. Check correlated events or confirmed state before resending.
+`send_message/3`, `steer/3` and `stream/3` return
+`{:error, {:delivery_unconfirmed, request_id}}` when the admission call exits
+without a reply. The ID is the one you supplied or the one generated before
+sending, so it matches the turn's events if it runs. Check correlated events or
+confirmed state before resending.
 When a request enters the queue, subscribers receive `:server_request_queued`
 with its `request_id`, a nil `run_id` and `payload.position` (`:back` for
 `send_message/3`, `:front` for `steer/3`). The same `request_id` identifies
@@ -128,7 +185,7 @@ the run when it starts. After reconnecting, read `Server.history/1`,
 `Server.health/1` or confirmed Store data. Queue events have no replay.
 
 For Phoenix, use `{ExAgent.PubSub.Phoenix, MyApp.PubSub}` after your application
-starts that PubSub. [Framework recipes](../development/framework-integrations.md)
+starts that PubSub. [Framework recipes](recipes/framework-integrations.md)
 show the authenticated host boundary for LiveView and Oban.
 
 On a Session topic, filter by `event.participant_id` to follow a particular
@@ -268,8 +325,9 @@ the callback. On `{:error, :queue_full}` the Server refused the turn. The host
 can resend the notification when the queue has room.
 
 On the conversation topic, the notification turn carries the job ID as its
-`request_id`. If `Jobs.notify_server/2` returns `{:error, :delivery_unconfirmed}`,
-the turn may still run. Check observed events or conversation history before
+`request_id`. `Jobs.notify_server/2` returns `{:error, :unavailable}` when no
+Server process exists. If it returns
+`{:error, {:delivery_unconfirmed, job_id}}`, the turn may still run. Check observed events or conversation history before
 resending the notification. Reusing the same ID can start another turn.
 
 Job names appear in status responses and Server notification text. Use a
@@ -296,6 +354,11 @@ reachable. `cancel_job` reports `"unknown"` with that ID and points the
 agent to `job_status`. A repeated cancellation returns the existing result
 if the job has already finished and the store still retains it. A caller
 linked to a failing store can still exit through the link.
+
+`Jobs.status/2`, `Jobs.wait/3` and `Jobs.list/2` return
+`{:error, :unavailable}` instead of exiting when the store does not reply.
+The store answers a request it does not know, such as one from another
+release, with `{:error, :unsupported_request}` instead of stopping its jobs.
 
 If the store takes over five seconds to acknowledge a submission, a tool still
 waiting for the reply returns `"unknown"` with its job ID. With a shorter agent
@@ -339,40 +402,44 @@ that run's deadline, usage limits and cancellation do not apply, and permissions
 see only the start.
 
 For a host dashboard, `ExAgent.Jobs.list(MyApp.Jobs, status: :running, limit: 10)`
-returns up to ten active jobs, newest by start time first. For recent failures,
+returns `{:ok, jobs}` with up to ten active jobs, newest by start time first. For recent failures,
 use `status: :failed`. A local store filters its retained jobs before sending
 the reply, so the dashboard only receives the selected job structs and their
-results. Across nodes, the caller filters the full list for compatibility with
-stores running older releases.
+results. A store on another node filters the same way; run the same release on
+the store and its clients.
 
 ## Cancel and checkpoint
 
 `Server.abort_run(server, run_id)` targets the active run shown in a
 `:run_started` event. If that run has finished or paused, it returns
 `{:error, :run_not_active}`. A resumed continuation keeps its run ID.
-`Server.abort/1` acts on the Server's current work, so repeating it can cancel
+`Server.abort/2` acts on the Server's current work, so repeating it can cancel
 the next queued turn once it starts. Tool effects already performed remain in
 effect. The Server forcibly stops its direct run task and waits for it to
 exit. Owned descendants are cleaned up by their own monitors. A remote
 operation may still complete, and a native call that cannot be interrupted
 can delay local task termination.
 
-With a Store configured, a failed save retains the new state in
-memory and blocks further mutations. Retry `Server.checkpoint/1` to save that
-state, rather than submitting the prompt again.
+With a Store configured, the operation whose save fails returns
+`ExAgent.CheckpointError` and the new state stays in memory. Every later
+mutation returns `{:error, :checkpoint_pending}` in both persistence modes.
+Retry `Server.checkpoint/2` to save that state, rather than submitting the
+prompt again. It returns `:ok` once nothing is pending, or another
+`CheckpointError` if the save fails again.
 
-`abort/1`, `abort_run/2`, `reset/1`, `checkpoint/1` and `set_model/2` return
+`abort/2`, `abort_run/3`, `reset/2`, `checkpoint/2` and `set_model/3` return
+`{:error, :unavailable}` when no Server process exists and
 `{:error, :result_unconfirmed}` when the call exits without a reply.
 
 - For cancellation, check terminal events for the original run ID or inspect its
-  continuation record. Use `abort_run/2` to target the intended run. A
+  continuation record. Use `abort_run/3` to target the intended run. A
   `:run_not_active` reply only establishes that the run is no longer active.
-- Check the history and revision before repeating `reset/1`. A later turn may
+- Check the history and revision before repeating `reset/2`. A later turn may
   already have added new history.
-- Use `checkpoint/1` to retry the pending save on a live Server. After a restart,
+- Use `checkpoint/2` to retry the pending save on a live Server. After a restart,
   inspect the restored history or continuation record.
 - Configure the desired model when restarting. On a live Server, check for
-  intervening changes before repeating `set_model/2`. Replacing a stateful
+  intervening changes before repeating `set_model/3`. Replacing a stateful
   model can reset its progress.
 
 [Durability and approvals](durability-and-approvals.md) explains the difference

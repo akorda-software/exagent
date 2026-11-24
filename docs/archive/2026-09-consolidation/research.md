@@ -2,11 +2,11 @@
 
 > **Investigación histórica, no instrucciones actuales ni contratos nuevos.**
 > Conserva las fuentes y observaciones de su fecha. Las decisiones adoptadas están
-> en [diseño](../../architecture/design.md); los siguientes pasos están en la
-> [hoja de ruta](../../development/roadmap.md).
+> en [diseño](../2026-v2-development/design-history.md); los siguientes pasos están en la
+> [hoja de ruta](../2026-v2-development/roadmap-v2.md).
 
 Fecha de consulta: **2026-09-08**. Estado: **propuesta para discutir, no contrato
-aprobado ni funcionalidad implementada**. Complementa [DESIGN.md](../../architecture/design.md) y
+aprobado ni funcionalidad implementada**. Complementa [DESIGN.md](../2026-v2-development/design-history.md) y
 [ROADMAP.md](roadmap.md); no sustituye sus decisiones vigentes.
 
 Seguimiento 2026-09-09: [ACTION_PLAN, seccion 7](action-plan.md#7-evidencia-c0-y-primera-unidad-2026-09-09)

@@ -112,12 +112,12 @@ defmodule ExAgent.Compaction.Summary do
 
   ## Wiring
 
+  Build the capability with `capability/1`, which validates the options above.
   Supply a trusted, explicitly configured `model` and `summarizer_agent`; ReqLLM
   credentials and tool/stream qualification belong to those instances.
 
-      compaction = %ExAgent.Compaction.Capability{
-        compactor: ExAgent.Compaction.Summary,
-        opts: [
+      compaction =
+        ExAgent.Compaction.Summary.capability(
           threshold_tokens: 6000,
           keep_recent: 8,
           summarize: fn old, deadline ->
@@ -126,16 +126,52 @@ defmodule ExAgent.Compaction.Summary do
               {:error, reason} -> {:error, reason}
             end
           end
-        ]
-      }
+        )
 
       ExAgent.new(model: model, capabilities: [compaction])
+
+  A hand-built `%ExAgent.Compaction.Capability{compactor: ExAgent.Compaction.Summary,
+  opts: opts}` still works but is not validated: invalid options then leave the
+  projection unchanged at run time, without an error.
   """
 
   @behaviour ExAgent.Compaction
 
-  alias ExAgent.Compaction
+  alias ExAgent.{Compaction, Options}
   alias ExAgent.Compaction.Projection
+
+  @options [:threshold_tokens, :keep_recent, :summarize, :token_counter, :memo]
+
+  @doc """
+  Build a validated compaction capability that uses this compactor.
+
+  Takes the options documented above; `:summarize` is required. Unknown,
+  duplicate or missing options and invalid values raise `ArgumentError`.
+  """
+  @spec capability(keyword()) :: ExAgent.Compaction.Capability.t()
+  def capability(opts) do
+    label = "Compaction.Summary"
+    opts = Options.validate!(opts, label, @options, [:summarize])
+    summarize = opts[:summarize]
+    summarize? = is_function(summarize, 1) or is_function(summarize, 2)
+    Options.check!(summarize?, label, :summarize, "a function of arity 1 or 2")
+    threshold = Keyword.get(opts, :threshold_tokens, 4000)
+    threshold? = is_integer(threshold) and threshold >= 0
+    Options.check!(threshold?, label, :threshold_tokens, "a non-negative integer")
+
+    Options.check!(
+      valid_keep_recent?(Keyword.get(opts, :keep_recent, 6)),
+      label,
+      :keep_recent,
+      "a non-negative integer or {:turns, n} with n >= 1"
+    )
+
+    counter? = is_nil(opts[:token_counter]) or is_function(opts[:token_counter], 1)
+    Options.check!(counter?, label, :token_counter, "a function of arity 1")
+    memo = "an ExAgent.Compaction.Memo pid or registered name"
+    Options.check!(valid_memo?(opts[:memo]), label, :memo, memo)
+    struct(ExAgent.Compaction.Capability, compactor: __MODULE__, opts: opts)
+  end
 
   @doc "Compact a history with the configured summarizer. A two-argument summarizer receives `nil` for the deadline."
   @impl true
@@ -356,17 +392,25 @@ defmodule ExAgent.Compaction.Capability do
   A supplied `:token_counter` retains its one-argument interface and owns its
   entire estimate; capture tool definitions and the output schema when needed.
 
-  Add it to an agent's `:capabilities`:
+  Add it to an agent's `:capabilities`. For the built-in compactor, build it
+  with `ExAgent.Compaction.Summary.capability/1`, which validates its options:
 
-      %ExAgent.Compaction.Capability{
-        compactor: ExAgent.Compaction.Summary,
-        opts: [threshold_tokens: 6000, keep_recent: 8, summarize: &my_summarize/1]
-      }
+      ExAgent.Compaction.Summary.capability(
+        threshold_tokens: 6000,
+        keep_recent: 8,
+        summarize: &my_summarize/1
+      )
+
+  A custom compactor uses the struct directly:
+
+      %ExAgent.Compaction.Capability{compactor: MyApp.Compactor, opts: [...]}
   """
 
   use ExAgent.Capability
 
   defstruct [:compactor, :opts]
+
+  @type t :: %__MODULE__{compactor: module(), opts: keyword()}
 
   @impl true
   def before_model_request(%__MODULE__{compactor: mod, opts: opts} = _cap, state) do

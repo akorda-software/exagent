@@ -204,13 +204,16 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
   test "prompt_cache rejects options the provider cannot honour before IO" do
     for {cache, reason} <- [
           {[key: "tenant"], {:unsupported_options, :prompt_cache}},
-          {[ttl: "2h"], {:invalid_option, :prompt_cache}},
-          {:yes, {:invalid_option, :prompt_cache}}
+          {[ttl: "2h"], {:invalid_option, :prompt_cache}}
         ] do
       assert {:error, %ExAgent.RunError{reason: {:model_request_failed, error}}} =
                ExAgent.run(ExAgent.new(model: model(prompt_cache: cache)), "go")
 
       assert error.reason == reason
+    end
+
+    assert_raise ArgumentError, ~r/^invalid Models.ReqLLM option :prompt_cache/, fn ->
+      model(prompt_cache: :yes)
     end
 
     refute_receive {:http, _, _}, 0

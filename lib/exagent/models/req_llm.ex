@@ -153,6 +153,8 @@ defmodule ExAgent.Models.ReqLLM do
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
   alias ExAgent.Models.ReqLLMPromptCache, as: PromptCache
 
+  @label "Models.ReqLLM"
+  @reasoning_efforts [:minimal, :low, :medium, :high, :xhigh]
   @envelope_instruction "All function calls must use one outer JSON object with an \"arguments\" object containing the declared parameters. For a function with no parameters, use {\"arguments\": {}}. Do not send declared parameters at the top level."
 
   @derive {Inspect, except: [:api_key, :auth_token, :http_options]}
@@ -187,8 +189,64 @@ defmodule ExAgent.Models.ReqLLM do
           provider_options: keyword(),
           http_options: keyword()
         }
+  @doc """
+  Build an adapter instance from a keyword list of its fields; `:model` is
+  required. Unknown, duplicate or missing options and values of the wrong type
+  or outside their enumeration raise `ArgumentError`, offline and without
+  reading credentials. Provider qualification (profiles, reasoning, tools and
+  credentials) is still checked before each request.
+  """
   @spec new(keyword()) :: t()
-  def new(opts), do: struct!(__MODULE__, opts)
+  def new(opts) do
+    model = ExAgent.Options.struct!(__MODULE__, opts, @label, [:model])
+    spec? = is_binary(model.model) or is_map(model.model) or is_tuple(model.model)
+    check!(spec?, :model, "a catalogue string or a model spec")
+    check!(nil_or_binary?(model.api_key), :api_key, "nil or a string")
+    check!(nil_or_binary?(model.auth_token), :auth_token, "nil or a string")
+    check!(valid_endpoint?(model.base_url), :base_url, "nil or an http(s) URL without userinfo")
+
+    timeout? =
+      is_nil(model.total_timeout) or (is_integer(model.total_timeout) and model.total_timeout > 0)
+
+    check!(timeout?, :total_timeout, "nil or a positive integer")
+    profiles = [nil, :chat_tools_v1, :openrouter_chat_tools_v1]
+    check!(model.tool_profile in profiles, :tool_profile, enumeration(profiles))
+
+    check!(
+      model.output_profile in [nil, :chat_json_schema_v1],
+      :output_profile,
+      "nil or :chat_json_schema_v1"
+    )
+
+    check!(
+      model.reasoning_mode in [nil, :none, :enabled],
+      :reasoning_mode,
+      "nil, :none or :enabled"
+    )
+
+    efforts = [nil | @reasoning_efforts]
+    check!(model.reasoning_effort in efforts, :reasoning_effort, enumeration(efforts))
+
+    cache? =
+      is_boolean(model.prompt_cache) or is_nil(model.prompt_cache) or
+        Keyword.keyword?(model.prompt_cache)
+
+    check!(cache?, :prompt_cache, "nil, a boolean or a keyword list")
+
+    check!(
+      model.foreign_history in [:reject, :portable],
+      :foreign_history,
+      ":reject or :portable"
+    )
+
+    check!(Keyword.keyword?(model.provider_options), :provider_options, "a keyword list")
+    check!(Keyword.keyword?(model.http_options), :http_options, "a keyword list")
+    model
+  end
+
+  defp check!(valid?, key, expected), do: ExAgent.Options.check!(valid?, @label, key, expected)
+  defp nil_or_binary?(value), do: is_nil(value) or is_binary(value)
+  defp enumeration(values), do: Enum.map_join(values, ", ", &inspect/1)
 
   @impl true
   def model_name(model) do
@@ -589,8 +647,6 @@ defmodule ExAgent.Models.ReqLLM do
     do:
       model.tool_profile in [:chat_tools_v1, :openrouter_chat_tools_v1] and
         chat_tools_model?(resolved, :none, model.tool_profile)
-
-  @reasoning_efforts [:minimal, :low, :medium, :high, :xhigh]
 
   defp validate_reasoning_mode!(%{reasoning_effort: effort, reasoning_mode: mode}, _)
        when not is_nil(effort) and (mode != :enabled or effort not in @reasoning_efforts),

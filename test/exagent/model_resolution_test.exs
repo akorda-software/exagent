@@ -68,8 +68,8 @@ defmodule ExAgent.ModelResolutionTest do
     assert {:ok, %Adapter{}} = Model.resolve({:openai, "gpt-4o", []})
   end
 
-  test "shortcuts never reinterpret endpoint, plan, model or tool qualification" do
-    assert {:error, {:explicit_model_required, :opencode}} = Model.resolve("opencode:slug")
+  test "provider prefixes never reinterpret endpoint, plan, model or tool qualification" do
+    assert {:error, :invalid_model_spec_or_options} = Model.resolve("opencode:slug")
     assert {:ok, stock_zai} = Model.resolve("zai:glm-4.5-air")
     assert Model.system(stock_zai) == "zai"
     assert stock_zai.base_url == nil

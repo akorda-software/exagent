@@ -2,7 +2,7 @@
 
 > **Closed historical run log.** Handles, ownership and instructions below belong
 > to the completed consolidation. Use the current
-> [handoff](../../development/handoff.md) before starting new work; never reuse a
+> [handoff](../2026-v2-development/handoff.md) before starting new work; never reuse a
 > closed handle or treat an archived assignment as active authority.
 
 Updated: 2026-09-10, final local night acceptance completed.

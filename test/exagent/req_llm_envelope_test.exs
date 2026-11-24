@@ -550,7 +550,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     m = model([response([call(wire(%{}), "final_result")])])
 
     assert {:ok, %{output: %EmptyOutput{}}} =
-             ExAgent.run(ExAgent.new(model: m, output_type: EmptyOutput), "go")
+             ExAgent.run(ExAgent.new(model: m, output: EmptyOutput), "go")
 
     for args <- [
           %{"value" => nil, "child" => nil, "rows" => []},
@@ -559,7 +559,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
       m = model([response([call(wire(args), "final_result")])])
 
       assert {:ok, %{output: %TypedOutput{}}} =
-               ExAgent.run(ExAgent.new(model: m, output_type: TypedOutput), "go")
+               ExAgent.run(ExAgent.new(model: m, output: TypedOutput), "go")
     end
 
     m =
@@ -569,7 +569,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
       ])
 
     assert {:ok, %{output: %TypedOutput{value: "ok"}}} =
-             ExAgent.run(ExAgent.new(model: m, output_type: TypedOutput), "go")
+             ExAgent.run(ExAgent.new(model: m, output: TypedOutput), "go")
 
     assert_receive {:request, 1, _, payload}
 
@@ -625,7 +625,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
              ExAgent.run(
                ExAgent.new(
                  model: model([response([call(wire(%{}), "final_result")])]),
-                 output_type: EmptyOutput,
+                 output: EmptyOutput,
                  output_mode: :tool
                ),
                "go"
@@ -668,7 +668,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
                ExAgent.new(
                  model: model([response([effect]), response([call(wire(%{}), "final_result")])]),
                  tools: [tool()],
-                 output_type: EmptyOutput,
+                 output: EmptyOutput,
                  max_steps: 2,
                  on_max_steps: :final
                ),

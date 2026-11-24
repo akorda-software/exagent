@@ -1,0 +1,278 @@
+defmodule ExAgent.Run.DurableToolExecution do
+  @moduledoc false
+  # One tool call in a durable composition (Frame10/11): the persisted phase
+  # machine from preparation through outcome, wrapping and settlement.
+
+  alias ExAgent.Tool
+  alias ExAgent.Message.{Request, Usage}
+  alias ExAgent.ExecutionScope
+  alias ExAgent.Retention
+  alias ExAgent.Observability.OpenTelemetry, as: Observability
+  alias ExAgent.Run
+  alias ExAgent.Run.ToolExecution
+
+  def run_tool10(original, ctx, state, operation) do
+    alias ExAgent.Continuation.Writer
+
+    with {:ok, phase} <- Writer.call10(state.continuation, state, original.tool_call_id) do
+      cond do
+        phase["state"] == "settled" ->
+          decode_outcome10(phase["result"], phase["control"])
+
+        phase["state"] in ["preparing", "wrapping", "blocked"] ->
+          {ToolExecution.tool_return(original, :unknown, "Unconfirmed callback control"), false,
+           :execution_uncertain}
+
+        phase["raw"] ->
+          wrap_tool10(original, ctx, state, phase)
+
+        phase["state"] == "child" ->
+          execute_tool10(original, ctx, state, operation, phase["binding"]["args"])
+
+        phase["state"] in ["prepared", "approval"] ->
+          execute_tool10(original, ctx, state, operation, phase["binding"]["args"])
+
+        phase["state"] == "queued" ->
+          with :ok <-
+                 Writer.phase10(state.continuation, state, original.tool_call_id, "call_prepare"),
+               :ok <- check_callback10(state) do
+            case ToolExecution.before_tool_call(state.capabilities, ctx, original) do
+              {:ok, effective} -> prepare_tool10(original, effective, ctx, state, operation)
+              {:error, error} -> reject_tool10(original, state, "before_hook_error", error)
+            end
+          else
+            {:error, reason} ->
+              {ToolExecution.tool_return(original, :unknown, ToolExecution.reason_msg(reason)),
+               false, reason}
+          end
+      end
+    else
+      {:error, reason} ->
+        {ToolExecution.tool_return(original, :unknown, ToolExecution.reason_msg(reason)), false,
+         reason}
+    end
+  end
+
+  defp prepare_tool10(original, effective, ctx, state, operation) do
+    tool = ToolExecution.find_tool(state, effective.tool_name)
+
+    cond do
+      is_nil(tool) ->
+        reject_tool10(original, state, "unknown_tool", {:unknown_tool, effective.tool_name})
+
+      true ->
+        case Retention.check(effective, state.max_payload_bytes, :hook) do
+          {:error, reason} ->
+            reject_tool10(original, state, "preparation_retention", reason)
+
+          :ok ->
+            case ToolExecution.decode_args(effective) do
+              {:error, reason} ->
+                reject_tool10(original, state, "malformed_args", reason)
+
+              {:ok, args} ->
+                case Tool.validate_args(tool, args) do
+                  {:error, reason} ->
+                    reject_tool10(original, state, "args_validation_error", reason)
+
+                  {:ok, args} ->
+                    with {:ok, args} <- Tool.JSON.normalize(args),
+                         :ok <-
+                           ExAgent.Continuation.Writer.phase10(
+                             state.continuation,
+                             state,
+                             original.tool_call_id,
+                             "call_prepared",
+                             %{"args" => args}
+                           ) do
+                      execute_tool10(original, ctx, state, operation, args)
+                    else
+                      {:error, reason} ->
+                        {ToolExecution.tool_return(
+                           original,
+                           :unknown,
+                           ToolExecution.reason_msg(reason)
+                         ), false, reason}
+                    end
+                end
+            end
+        end
+    end
+  end
+
+  defp reject_tool10(call, state, reason, error) do
+    alias ExAgent.Continuation.{ToolEvidence, Writer}
+
+    with :ok <-
+           Writer.phase10(state.continuation, state, call.tool_call_id, "call_reject", %{
+             "reason" => reason,
+             "error" => ToolEvidence.error(error)
+           }),
+         {:ok, phase} <- Writer.call10(state.continuation, state, call.tool_call_id) do
+      decode_outcome10(phase["result"], phase["control"])
+    else
+      {:error, reason} ->
+        {ToolExecution.tool_return(call, :unknown, ToolExecution.reason_msg(reason)), false,
+         reason}
+    end
+  end
+
+  defp execute_tool10(original, ctx, state, operation, args) do
+    alias ExAgent.Continuation.{ToolEvidence, Writer}
+    tool = ToolExecution.find_tool(state, original.tool_name)
+    call = %{original | args: args}
+
+    ctx =
+      Run.put_tool_info(
+        ctx,
+        call.tool_name,
+        call.tool_call_id,
+        Map.get(state.tool_retries, call.tool_name, 0),
+        ToolExecution.max_retries(tool)
+      )
+
+    permission = Writer.admit(state.continuation, state, call, tool)
+
+    cond do
+      permission == :pending ->
+        {ToolExecution.tool_return(call, :pending, nil), false, nil}
+
+      permission == :deny ->
+        reject_tool10(original, state, "permission_denied", nil)
+
+      permission != :allow ->
+        {ToolExecution.tool_return(call, :unknown, ToolExecution.reason_msg(permission)), false,
+         permission}
+
+      true ->
+        with :ok <- check_callback10(state) do
+          Observability.content(operation, :input, args)
+
+          Run.emit(state, :tool_call_started, %{
+            tool_name: call.tool_name,
+            tool_call_id: call.tool_call_id,
+            args: args
+          })
+
+          outcome =
+            if tool.delegation,
+              do: ToolExecution.delegated_outcome(tool, ctx, state, call),
+              else: ToolExecution.invoke_outcome(tool, ctx, call, args)
+
+          {part, retry, error} = Retention.durable_tool_outcome(outcome, state.tool_return_bytes)
+
+          if part.status == :pending do
+            {part, retry, error}
+          else
+            persisted =
+              if tool.delegation do
+                :ok
+              else
+                with {:ok, observation, accounting} <-
+                       ExecutionScope.observe_tool(
+                         state.execution_scope,
+                         {state.model_request_id, call.tool_call_id},
+                         elem(outcome, 0).usage
+                       ) do
+                  control_error =
+                    if match?({:error, _}, accounting),
+                      do: :invalid_tool_accounting,
+                      else: error
+
+                  data = %{
+                    "result" => ExAgent.Continuation.Outcome.encode(%{part | usage: nil}),
+                    "control" => %{
+                      "retry" => if(match?({:error, _}, accounting), do: false, else: retry),
+                      "error" => ToolEvidence.error(control_error)
+                    }
+                  }
+
+                  data =
+                    cond do
+                      observation["application"]["status"] == "rejected" ->
+                        Map.put(data, "observation", observation)
+
+                      elem(outcome, 0).usage ->
+                        Map.put(data, "usage", Usage.to_map(elem(outcome, 0).usage))
+
+                      true ->
+                        data
+                    end
+
+                  Writer.phase10(state.continuation, state, call.tool_call_id, "outcome", data)
+                end
+              end
+
+            with :ok <- persisted,
+                 {:ok, phase} <- Writer.call10(state.continuation, state, call.tool_call_id) do
+              cond do
+                is_map(phase["raw"]) and phase["raw"]["control"]["retry"] == false and
+                    not is_nil(phase["raw"]["control"]["error"]) ->
+                  decode_outcome10(phase["raw"]["result"], phase["raw"]["control"])
+
+                is_map(phase["raw"]) ->
+                  wrap_tool10(call, ctx, state, phase)
+
+                true ->
+                  {part, false, error || :execution_uncertain}
+              end
+            else
+              {:error, reason} -> {part, false, reason}
+              other -> {part, false, other}
+            end
+          end
+        else
+          {:error, reason} ->
+            {ToolExecution.tool_return(call, :unknown, ToolExecution.reason_msg(reason)), false,
+             reason}
+        end
+    end
+  end
+
+  defp wrap_tool10(call, ctx, state, phase) do
+    alias ExAgent.Continuation.{ToolEvidence, Writer}
+    raw = decode_outcome10(phase["raw"]["result"], phase["raw"]["control"])
+
+    with :ok <- Writer.phase10(state.continuation, state, call.tool_call_id, "call_wrap"),
+         :ok <- check_callback10(state) do
+      {part, retry, error} =
+        case Retention.durable_tool_outcome(raw, state.tool_return_bytes) do
+          {_, _, {:retention_limit_exceeded, _}} = rejected ->
+            rejected
+
+          _ ->
+            raw
+            |> ToolExecution.after_tool_outcome(
+              state.capabilities,
+              ctx,
+              call,
+              ToolExecution.find_tool(state, call.tool_name)
+            )
+            |> Retention.durable_tool_outcome(state.tool_return_bytes)
+        end
+
+      data = %{
+        "result" => ExAgent.Continuation.Outcome.encode(%{part | usage: nil}),
+        "control" => %{"retry" => retry, "error" => ToolEvidence.error(error)}
+      }
+
+      case Writer.phase10(state.continuation, state, call.tool_call_id, "call_settle", data) do
+        :ok -> {part, retry, error}
+        {:error, reason} -> {part, false, reason}
+      end
+    else
+      {:error, reason} -> {elem(raw, 0), false, reason}
+    end
+  end
+
+  defp decode_outcome10(bytes, control) do
+    {:ok, [%Request{parts: [part]}]} = ExAgent.Message.from_json(bytes)
+    {part, control["retry"], control["error"]}
+  end
+
+  def check_callback10(state) do
+    with :ok <- ExecutionScope.check(state.execution_scope),
+         {:ok, deadline} <- ExAgent.Continuation.Writer.attempt_deadline(state.continuation),
+         do: ExAgent.Continuation.CompositionRestore.check_deadline(deadline)
+  end
+end

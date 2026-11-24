@@ -4,7 +4,7 @@ These optional files ship in ExAgent's `examples` directory. The application
 compiles and configures the callback; it owns the SDK, exporter and child process.
 They are not compiled into ExAgent or installed as its default exporter.
 
-Read the [isolated transport guide](../../docs/development/otlp-isolated-transport.md)
+Read the [isolated transport guide](../../docs/guides/recipes/otlp-isolated-transport.md)
 for configuration, process ownership, batch bounds and shutdown behavior.
 
 | File | Purpose |
@@ -27,7 +27,7 @@ closed. A successful callback reports transport success; it does not guarantee
 durable ingestion of every span. Reconcile loss, partial rejection and unknown
 outcomes using operational diagnostics and the destination backend.
 
-The optional [Collector bridge](../../docs/development/otlp-collector-transport.md)
+The optional [Collector bridge](../../docs/guides/recipes/otlp-collector-transport.md)
 requires an application-supplied, checksum-verified official binary. It runs without
 an asynchronous batcher, queue or retries and has a finite lifetime. The recipe
 ships no binary, credential, service or automatic backend configuration.

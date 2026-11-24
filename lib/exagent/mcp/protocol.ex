@@ -165,9 +165,8 @@ defmodule ExAgent.MCP.Protocol do
   server via `call_fun`. The tool's result text is extracted from the MCP
   `content` blocks; an MCP `isError: true` becomes `{:error, _}`.
 
-  `inputSchema` takes precedence over `input_schema` by key presence. Explicit
-  false or invalid values are preserved for the common Tool validation boundary;
-  only an absent schema uses the default object schema.
+  An explicit false or invalid `inputSchema` is preserved for the common Tool
+  validation boundary; only an absent schema uses the default object schema.
 
   The optional third argument is a validated private execution descriptor built
   by Client from trusted host options, never from server tool metadata. Without
@@ -183,12 +182,7 @@ defmodule ExAgent.MCP.Protocol do
   def to_tool(spec, call_fun, execution_binding \\ :unbound) when is_function(call_fun, 2) do
     name = spec["name"]
 
-    schema =
-      Map.get(
-        spec,
-        "inputSchema",
-        Map.get(spec, "input_schema", %{type: "object", properties: %{}})
-      )
+    schema = Map.get(spec, "inputSchema", %{type: "object", properties: %{}})
 
     Tool.new(
       name: name,

@@ -41,6 +41,13 @@ Stdio uses the 2024-11-05 protocol profile. The client answers server `ping`
 requests during initialization and throughout the session. Other server-initiated
 request methods are unsupported over stdio.
 
+Each transport accepts its own options plus the common ones (`:name`,
+`:transport`, `:timeout`, `:max_pending`, `:max_frame_bytes` and
+`:continuation_binding`). An unknown or repeated key, a key of the other
+transport or a missing `:command` (stdio) or `:url`/`:finch` (HTTP) raises
+`ArgumentError` before any process starts. Stdio has no `:protocol_version`
+option.
+
 Set `:timeout` to an integer from 1 to 4,294,967,295 milliseconds for either
 transport. An out-of-range value returns `{:error, {:invalid_option, :timeout}}`
 before the client opens the transport.
@@ -200,7 +207,7 @@ through `continuation_binding:`. These references bind identity; they neither
 authenticate the peer nor persist the credentials. On resume, reconnect the
 trusted client and rediscover the current inventory before validating the call.
 
-Follow the [MCP continuation recipe](../development/mcp-continuation-binding.md)
+Follow the [MCP continuation recipe](recipes/mcp-continuation-binding.md)
 for the complete binding. The client defaults to 128 pending requests and 8 MiB
 frames; configure tighter limits when your application needs them. Use the
 module reference for exact options. Verify your server's protocol and OAuth

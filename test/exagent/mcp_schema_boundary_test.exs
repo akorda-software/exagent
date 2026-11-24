@@ -21,19 +21,17 @@ defmodule ExAgent.MCPSchemaBoundaryTest do
     %{journal: start_supervised!({Agent, fn -> [] end})}
   end
 
-  test "false survives discovery and primary inputSchema takes precedence over its alias", c do
-    for fields <- [
-          %{"inputSchema" => false},
-          %{"input_schema" => false},
-          %{"inputSchema" => false, "input_schema" => %{"type" => "object"}}
-        ] do
-      {client, tool} = discover(fields, c.journal)
-      assert tool.parameters_json_schema === false
-      assert {:ok, result} = run(tool, %{}, c.journal)
-      assert [%Part.ToolReturn{status: :validation_error}] = returns(result)
-      assert events(c.journal) == [:model, :model]
-      close(client)
-    end
+  test "false survives discovery and the non-standard input_schema key is ignored", c do
+    {client, tool} = discover(%{"inputSchema" => false}, c.journal)
+    assert tool.parameters_json_schema === false
+    assert {:ok, result} = run(tool, %{}, c.journal)
+    assert [%Part.ToolReturn{status: :validation_error}] = returns(result)
+    assert events(c.journal) == [:model, :model]
+    close(client)
+
+    {client, tool} = discover(%{"input_schema" => false}, c.journal)
+    assert tool.parameters_json_schema == %{type: "object", properties: %{}}
+    close(client)
   end
 
   test "present nil, invalid and executable schemas reject before model or remote effects", c do
@@ -54,8 +52,6 @@ defmodule ExAgent.MCPSchemaBoundaryTest do
     for fields <-
           [
             %{"inputSchema" => nil},
-            %{"input_schema" => nil},
-            %{"inputSchema" => nil, "input_schema" => %{"type" => "object"}},
             %{"inputSchema" => %{"type" => "not-a-type"}}
           ] ++ Enum.map(unsafe, &%{"inputSchema" => &1}) do
       {client, tool} = discover(fields, c.journal)
@@ -70,19 +66,14 @@ defmodule ExAgent.MCPSchemaBoundaryTest do
     end
   end
 
-  test "object validation, alias selection and absent-only fallback retain positive remote calls",
-       c do
+  test "object validation and absent-only fallback retain positive remote calls", c do
     schema = %{
       "type" => "object",
       "properties" => %{"value" => %{"type" => "integer"}},
       "required" => ["value"]
     }
 
-    for fields <- [
-          %{"inputSchema" => schema},
-          %{"input_schema" => schema},
-          %{"inputSchema" => schema, "input_schema" => false}
-        ] do
+    for fields <- [%{"inputSchema" => schema}] do
       {client, tool} = discover(fields, c.journal)
       assert tool.parameters_json_schema == schema
       assert {:ok, result} = run(tool, %{"value" => 7}, c.journal)

@@ -336,8 +336,8 @@ defmodule ExAgent.Model do
   `ExAgent.Models.ReqLLM`. Catalogue membership does not enable tools or streaming.
   Pass instance credentials and an explicitly qualified profile with `resolve/2`,
   or construct `ExAgent.Models.ReqLLM` directly. No credentials are read from the
-  environment by this resolver. `opencode:` and `zai:` shortcuts require explicit
-  spec/endpoint/auth migration; they never silently choose another provider.
+  environment by this resolver. Provider prefixes are those of the ReqLLM
+  catalogue; there are no ExAgent-specific aliases.
   """
   @spec resolve(model() | String.t() | map() | tuple(), keyword()) ::
           {:ok, model()} | {:error, term()}
@@ -347,16 +347,7 @@ defmodule ExAgent.Model do
   def resolve(%_{}, _), do: {:error, :custom_model_options}
   def resolve("test:" <> rest, []), do: {:ok, %ExAgent.Models.Test{label: rest}}
   def resolve("test", []), do: {:ok, %ExAgent.Models.Test{}}
-  def resolve("opencode:" <> _ = spec, opts), do: resolve_shortcut(spec, opts, :opencode)
-  def resolve("zai:" <> _ = spec, opts), do: resolve_shortcut(spec, opts, :zai)
   def resolve(spec, opts), do: resolve_backend(spec, opts)
-
-  defp resolve_shortcut(spec, opts, provider) do
-    case ReqLLM.model(spec) do
-      {:ok, resolved} -> resolve_backend(resolved, opts)
-      {:error, _} -> {:error, {:explicit_model_required, provider}}
-    end
-  end
 
   defp resolve_backend(spec, opts) do
     with true <- valid_spec_shape?(spec),

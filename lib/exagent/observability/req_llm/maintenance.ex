@@ -49,16 +49,12 @@ defmodule ExAgent.Observability.ReqLLM.Maintenance do
     end
   end
 
-  @doc "Read this worker's counters; returns an error when it is not running."
-  @spec stats() :: stats() | {:error, :not_running | :unavailable}
-  def stats do
-    case Process.whereis(__MODULE__) do
-      nil -> {:error, :not_running}
-      pid -> GenServer.call(pid, :stats)
-    end
-  catch
-    :exit, _ -> {:error, :unavailable}
-  end
+  @doc """
+  Read this worker's counters. Returns `{:error, :unavailable}` when it is not
+  running or does not reply within five seconds.
+  """
+  @spec stats() :: stats() | {:error, :unavailable}
+  def stats, do: ExAgent.ServerCall.call(__MODULE__, :stats, 5_000, :unavailable)
 
   @impl true
   def init(config) do

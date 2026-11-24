@@ -1,7 +1,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Recipe: wrap an agent run in an Oban job in YOUR app.
 # For persisted approval/cursor recovery, use continuation_job.exs and the guide
-# docs/development/continuation-jobs.md. This older example illustrates only
+# docs/guides/recipes/continuation-jobs.md. This older example illustrates only
 # conversation-history persistence; it does not implement that C7 job boundary.
 #
 # This file is documentation, not a runnable worker: it sketches persistent

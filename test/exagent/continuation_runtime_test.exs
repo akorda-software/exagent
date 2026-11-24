@@ -2,6 +2,8 @@ Code.require_file("../../examples/continuation_integrations/job_dispatch.ex", __
 
 defmodule ExAgent.ContinuationRuntimeTest do
   use ExUnit.Case, async: false
+
+  @invalid_deadline "invalid run option :deadline: expected absolute monotonic milliseconds"
   alias ExAgent.{Continuation, Jobs, Permissions, Store, Tool}
   alias ExAgent.Coordination.Composition
   alias ExAgent.Message.{Part, Response}
@@ -423,11 +425,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
     limits = %ExAgent.UsageLimits{request_limit: 0}
 
     for opts <- [[], [continuation: config(store)]] do
-      assert {:error,
-              %ExAgent.RunError{
-                reason: {:unsupported, {:run_option, :usage_limits}},
-                partial: %{request_count: 0}
-              }} = ExAgent.run(agent, "synthetic", Keyword.put(opts, :usage_limits, limits))
+      assert_raise ArgumentError, "unknown or duplicate run options: [:usage_limits]", fn ->
+        ExAgent.run(agent, "synthetic", Keyword.put(opts, :usage_limits, limits))
+      end
 
       assert {:error, :not_found} = Continuation.get(store, "conversation")
       refute_received :model_first
@@ -440,19 +440,20 @@ defmodule ExAgent.ContinuationRuntimeTest do
     opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
 
     assert {:ok, %{status: :paused, continuation: reference}} =
-             ExAgent.run(agent, "synthetic", Keyword.put(opts, :usage_limits, nil))
+             ExAgent.run(agent, "synthetic", opts)
 
     assert_received :model_first
     assert {:ok, %{record: pending}} = Continuation.get(store, "conversation")
     reference = approve(store, pending, reference)
     assert {:ok, ready} = Store.load_record(store, :agent, "conversation")
 
-    assert {:error, %ExAgent.RunError{reason: {:unsupported, {:run_option, :usage_limits}}}} =
-             ExAgent.resume(
-               agent,
-               reference,
-               Keyword.put(opts, :usage_limits, %ExAgent.UsageLimits{tool_calls_limit: 0})
-             )
+    assert_raise ArgumentError, "unknown or duplicate run options: [:usage_limits]", fn ->
+      ExAgent.resume(
+        agent,
+        reference,
+        Keyword.put(opts, :usage_limits, %ExAgent.UsageLimits{tool_calls_limit: 0})
+      )
+    end
 
     assert {:ok, ^ready} = Store.load_record(store, :agent, "conversation")
     refute_received :model_second
@@ -539,6 +540,10 @@ defmodule ExAgent.ContinuationRuntimeTest do
   } do
     agent = agent(self())
 
+    assert_raise ArgumentError, @invalid_deadline, fn ->
+      ExAgent.run(agent, "synthetic", continuation: config(store), deadline: "10")
+    end
+
     for {opts, reason} <- invalid_deadlines(config(store)) do
       assert {:error, %ExAgent.RunError{reason: ^reason, partial: %{request_count: 0}}} =
                ExAgent.run(agent, "synthetic", opts)
@@ -563,6 +568,10 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, %{record: pending}} = Continuation.get(store, "conversation")
     reference = approve(store, pending, reference)
     assert {:ok, ready} = Store.load_record(store, :agent, "conversation")
+
+    assert_raise ArgumentError, @invalid_deadline, fn ->
+      ExAgent.resume(agent, reference, Keyword.put(opts, :deadline, "10"))
+    end
 
     for {invalid, reason} <- invalid_deadlines(config) do
       assert {:error, %ExAgent.RunError{reason: ^reason}} =
@@ -622,9 +631,10 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_received :effect
   end
 
+  # A malformed :deadline is a static run option; a stored deadline that does
+  # not parse is a continuation configuration fact checked by its writer.
   defp invalid_deadlines(config) do
     [
-      {[continuation: config, deadline: "10"], :invalid_execution_scope_options},
       {[
          continuation: %{config | deadline_at: "bad"},
          deadline: System.monotonic_time(:millisecond) + 60_000
@@ -795,44 +805,6 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, ^job} = Jobs.status(jobs, id)
   end
 
-  test "accepted root1 bytes resume without replay and the next checkpoint writes scope2", %{
-    store: store
-  } do
-    # Actual paused bytes emitted by the accepted f394 Frame/Writer in another VM,
-    # not a downcast manufactured from the new frame2 writer.
-    record =
-      File.read!(Path.expand("../fixtures/continuation-root1-f394.json", __DIR__))
-      |> Jason.decode!()
-
-    assert record["execution"]["progress"]["runtime"]["frame_version"] == 1
-    import_record(store, record)
-
-    reference = %{
-      id: "conversation",
-      record_id: record["record_id"],
-      revision: record["revision"]
-    }
-
-    reference = approve(store, record, reference)
-
-    assert {:ok, result} =
-             ExAgent.resume(agent(self()), reference,
-               continuation: config(store),
-               permissions: Permissions.new!(default: :ask)
-             )
-
-    assert result.status == :succeeded
-    assert result.request_count == 2
-    assert result.tool_calls == 1
-    assert_receive :effect
-    assert_receive :model_second
-    refute_receive :model_first
-    refute_receive :effect
-    assert {:ok, %{record: completed}} = Continuation.get(store, "conversation")
-    assert completed["execution"]["progress"]["runtime"]["frame_version"] == 3
-    assert completed["execution"]["progress"]["runtime"]["scope"]["scope_version"] == 2
-  end
-
   test "scope2 graph corruption and root1 downcast reject before host rehydration", %{
     store: store
   } do
@@ -947,8 +919,13 @@ defmodule ExAgent.ContinuationRuntimeTest do
     agent = agent(self())
     opts = [continuation: config(store)]
 
+    for invoke <- [&ExAgent.resume/3, &ExAgent.resume_stream/3] do
+      assert_raise ArgumentError, "missing required run options: [:continuation]", fn ->
+        invoke.(agent, nil, [])
+      end
+    end
+
     for {reference, options, reason} <- [
-          {nil, [], :invalid_continuation_configuration},
           {nil, opts, :continuation_conflict},
           {"conversation", opts, :continuation_conflict},
           {%{id: "conversation", revision: 1}, opts, :continuation_conflict},

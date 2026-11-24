@@ -8,19 +8,30 @@ defmodule ExAgent.Session do
   external effects expecting transactional rollback.
 
   With Store, successful mutation replies follow save confirmation. Checkpoint
-  errors preserve the new state in memory and block further mutations until
-  `checkpoint/1` saves it; the change function is never retried. Restore loads
-  validated conversation data, not processes or arbitrary executable continuations.
-  JSON changes atom keys to strings and does not redact secret content.
+  errors preserve the new state in memory; until `checkpoint/2` saves it, every
+  mutation returns `{:error, :checkpoint_pending}` and no change function runs.
+  Restore loads validated conversation data, not processes or arbitrary
+  executable continuations. JSON changes atom keys to strings and does not
+  redact secret content. `health/1` reports `:persistence` with the same shape
+  as `ExAgent.Server`.
 
-  A mutation call that exits without a reply returns `{:error, :result_unconfirmed}`.
-  Check the state and revision before repeating a mutation. Process links still
+  Errors keep one meaning each: `{:error, :not_a_participant}` for an id outside
+  the roster, `{:error, :not_your_turn}` for a member the policy does not allow
+  to act now, and `{:error, :continuation_pending}` while a bound continuation
+  waits for `complete_turn/5` or `reconcile_turn/4`; `health/1` names it in
+  `:continuation_blocked`.
+
+  Every mutation accepts `:timeout` as its last argument's only option (5000 ms;
+  `:infinity` for `checkpoint/2`, `complete_turn/5` and `reconcile_turn/4`).
+  `{:error, :unavailable}` means no process had that pid or name, so nothing was
+  sent. `{:error, :result_unconfirmed}` means the call was sent and exited without
+  a reply: check the state and revision before repeating it. Process links still
   deliver exit signals to linked callers.
   """
   use GenServer
   require Logger
   import ExAgent.RuntimeIdentity, only: [generate_id: 1]
-  alias ExAgent.{Event, PubSub, RuntimeCheckpoint, Store}
+  alias ExAgent.{Event, PubSub, RuntimeCheckpoint, ServerCall, ServerPersistence, Store}
   alias ExAgent.Session.{Participant, TurnPolicy, Snapshot, Continuations, StateCodec}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
@@ -59,19 +70,22 @@ defmodule ExAgent.Session do
   metadata, optional trusted application `namespace` and Store. Namespace must
   match any `Store.scoped/2` descriptor. Live participant refs are supplied by
   the app within the intended namespace; persisted data never resolves processes.
-  Store errors/incompatible snapshots fail startup rather than starting empty.
-  Malformed option lists and unknown or duplicate keys raise `ArgumentError`
-  before starting the process.
+
+  Option values are validated before starting the process. A malformed list,
+  an unknown or duplicate key or an invalid value raises `ArgumentError` naming
+  the key, never its value. With a Store, participant IDs must be integers or
+  valid UTF-8 strings and metadata must encode as a JSON object.
+  `shared_state_codec: MyCodec` optionally encodes and restores application
+  structs through `ExAgent.Session.StateCodec`, after snapshot validation.
+
+  Store errors and invalid or incompatible snapshots return
+  `{:error, {:restore_failed, reason}}` rather than starting empty.
   On restore, the saved roster determines membership. Startup participants
   supply live refs and metadata for matching IDs of the same kind. An absent
   ID is ignored unless it has a configured continuation binding, which makes
   startup fail with `{:restore_failed, :snapshot_roster_mismatch}`. Add members
-  after restore with `join/2`.
-  With a Store, initial participant IDs must be integers or valid UTF-8 strings.
-  Metadata must then encode as a JSON object. An invalid value returns
-  `{:error, {:restore_failed, :invalid_metadata}}` before loading.
-  `shared_state_codec: MyCodec` optionally encodes and restores application
-  structs through `ExAgent.Session.StateCodec`, after snapshot validation.
+  after restore with `join/3`. A policy that fails to initialize a new session
+  returns its error unwrapped, such as `{:error, {:policy_exception, module}}`.
   """
   def start_link(opts) do
     unless Keyword.keyword?(opts),
@@ -86,56 +100,82 @@ defmodule ExAgent.Session do
           raise ArgumentError, "unknown or duplicate Session options: #{inspect(keys)}"
       end
 
-    GenServer.start_link(__MODULE__, opts, name: name)
+    GenServer.start_link(__MODULE__, prepare!(opts), name: name)
   end
 
+  @doc """
+  Child specification with id `{:exagent_session, session_id}` (or the `:name`),
+  restarted only after an abnormal exit like `ExAgent.Server`. A missing
+  `:session_id` is generated once so that supervisor restarts restore the same
+  session.
+  """
   def child_spec(opts) do
-    super(ExAgent.RuntimeIdentity.with_child_id(opts, :session_id, "session_"))
+    start_opts = ExAgent.RuntimeIdentity.with_child_id(opts, :session_id, "session_")
+    id = if Keyword.keyword?(start_opts), do: start_opts[:session_id] || start_opts[:name]
+
+    %{
+      id: {:exagent_session, id || make_ref()},
+      start: {__MODULE__, :start_link, [start_opts]},
+      restart: :transient
+    }
   end
 
-  @spec join(GenServer.server(), Participant.t() | keyword()) :: :ok | {:error, term()}
-  def join(session, %Participant{} = p), do: call(session, {:join, p})
-  def join(session, opts), do: join(session, Participant.new(opts))
+  @spec join(GenServer.server(), Participant.t() | keyword(), keyword()) ::
+          :ok | {:error, term()}
+  def join(session, participant, opts \\ [])
 
-  @spec leave(GenServer.server(), TurnPolicy.id()) :: :ok | {:error, term()}
-  def leave(session, id), do: call(session, {:leave, id})
+  def join(session, %Participant{} = p, opts), do: call(session, {:join, p}, opts)
+  def join(session, participant, opts), do: join(session, Participant.new(participant), opts)
 
-  @spec start(GenServer.server()) :: {:ok, TurnPolicy.id()} | {:error, term()}
-  def start(session), do: call(session, :start)
+  @spec leave(GenServer.server(), TurnPolicy.id(), keyword()) :: :ok | {:error, term()}
+  def leave(session, id, opts \\ []), do: call(session, {:leave, id}, opts)
+
+  @doc """
+  Start the turn sequence. Returns `{:ok, :done}` when the policy has no turn to
+  give, and `{:error, :no_participants}` without any transition on an empty roster.
+  """
+  @spec start(GenServer.server(), keyword()) :: {:ok, TurnPolicy.id() | :done} | {:error, term()}
+  def start(session, opts \\ []), do: call(session, :start, opts)
 
   def current(session), do: GenServer.call(session, :current)
   def participants(session), do: GenServer.call(session, :participants)
   def status(session), do: GenServer.call(session, :status)
   def read_state(session), do: GenServer.call(session, :read_state)
 
-  @spec take_turn(GenServer.server(), TurnPolicy.id(), (term() -> term())) ::
+  @spec take_turn(GenServer.server(), TurnPolicy.id(), (term() -> term()), keyword()) ::
           {:ok, term(), TurnPolicy.id() | :done} | {:error, term()}
-  def take_turn(session, id, change), do: call(session, {:take_turn, id, change})
+  def take_turn(session, id, change, opts \\ []),
+    do: call(session, {:take_turn, id, change}, opts)
 
-  @spec update_state(GenServer.server(), TurnPolicy.id(), (term() -> term())) ::
+  @spec update_state(GenServer.server(), TurnPolicy.id(), (term() -> term()), keyword()) ::
           {:ok, term()} | {:error, term()}
-  def update_state(session, id, change), do: call(session, {:update_state, id, change})
+  def update_state(session, id, change, opts \\ []),
+    do: call(session, {:update_state, id, change}, opts)
 
-  @spec end_turn(GenServer.server(), TurnPolicy.id()) ::
+  @spec end_turn(GenServer.server(), TurnPolicy.id(), keyword()) ::
           {:ok, TurnPolicy.id() | :done} | {:error, term()}
-  def end_turn(session, id), do: call(session, {:end_turn, id})
+  def end_turn(session, id, opts \\ []), do: call(session, {:end_turn, id}, opts)
 
   @doc "Override the actor while preserving the policy scheduling cursor."
-  @spec handoff(GenServer.server(), TurnPolicy.id()) :: {:ok, TurnPolicy.id()} | {:error, term()}
-  def handoff(session, id), do: call(session, {:handoff, id})
+  @spec handoff(GenServer.server(), TurnPolicy.id(), keyword()) ::
+          {:ok, TurnPolicy.id()} | {:error, term()}
+  def handoff(session, id, opts \\ []), do: call(session, {:handoff, id}, opts)
 
-  @spec pause(GenServer.server()) :: :ok | {:error, term()}
-  def pause(session), do: call(session, :pause)
+  @spec pause(GenServer.server(), keyword()) :: :ok | {:error, term()}
+  def pause(session, opts \\ []), do: call(session, :pause, opts)
 
-  @spec resume(GenServer.server()) :: :ok | {:error, term()}
-  def resume(session), do: call(session, :resume)
+  @spec resume(GenServer.server(), keyword()) :: :ok | {:error, term()}
+  def resume(session, opts \\ []), do: call(session, :resume, opts)
 
-  @spec close(GenServer.server()) :: :ok | {:error, term()}
-  def close(session), do: call(session, :close)
+  @spec close(GenServer.server(), keyword()) :: :ok | {:error, term()}
+  def close(session, opts \\ []), do: call(session, :close, opts)
 
-  @doc "Retry only the unconfirmed save, without invoking a change function."
-  @spec checkpoint(GenServer.server()) :: :ok | {:error, term()}
-  def checkpoint(session), do: call(session, :checkpoint, :infinity)
+  @doc """
+  Retry only the unconfirmed save, without invoking a change function.
+  Returns `:ok` once nothing is pending or `{:error, %ExAgent.CheckpointError{}}`.
+  """
+  @spec checkpoint(GenServer.server(), keyword()) :: :ok | {:error, term()}
+  def checkpoint(session, opts \\ []), do: call(session, :checkpoint, opts, :infinity)
 
   @doc """
   Report the session's identity, status, persistence and continuation state.
@@ -143,83 +183,159 @@ defmodule ExAgent.Session do
   Use `:session_id` and `:namespace` with `ExAgent.Event.session_topic/2`.
   The `:emitter_id` identifies the current process and changes on restart.
   Reading health also checks the session's bound continuations.
+  `:continuation_blocked` is nil or `%{participant_id: id, reason: reason}`,
+  where reason is `:completion_required`, `:unavailable`, `:identity_changed`,
+  `:result_not_final` or `:changed_during_callback`.
   """
   def health(session), do: GenServer.call(session, :health)
 
-  @doc "Query a participant's explicitly bound atomic continuation; no agent execution."
-  def continuation(session, id), do: GenServer.call(session, {:continuation, id})
+  @doc """
+  Query a participant's explicitly bound atomic continuation; no agent execution.
+  Returns `{:error, :unavailable}` if the Session does not reply.
+  """
+  def continuation(session, id),
+    do: ServerCall.call(session, {:continuation, id}, 5_000, :unavailable)
 
   @doc "Complete a bound terminal run once per lifetime/run using pure host state calculation."
-  @spec complete_turn(GenServer.server(), integer() | String.t(), map(), (term() -> term())) ::
-          {:ok, term(), TurnPolicy.id() | :done} | {:error, term()}
-  def complete_turn(session, id, reference, change),
-    do: call(session, {:complete_turn, id, reference, change}, :infinity)
+  @spec complete_turn(
+          GenServer.server(),
+          integer() | String.t(),
+          map(),
+          (term() -> term()),
+          keyword()
+        ) :: {:ok, term(), TurnPolicy.id() | :done} | {:error, term()}
+  def complete_turn(session, id, reference, change, opts \\ []),
+    do: call(session, {:complete_turn, id, reference, change}, opts, :infinity)
 
   @doc "Acknowledge a bound local diagnostic explicitly, without running a callback or advancing the turn."
-  @spec reconcile_turn(GenServer.server(), integer() | String.t(), map()) ::
+  @spec reconcile_turn(GenServer.server(), integer() | String.t(), map(), keyword()) ::
           :ok | {:error, term()}
-  def reconcile_turn(session, id, witness),
-    do: call(session, {:reconcile_turn, id, witness}, :infinity)
+  def reconcile_turn(session, id, witness, opts \\ []),
+    do: call(session, {:reconcile_turn, id, witness}, opts, :infinity)
 
-  defp call(session, command, timeout \\ 5000) do
+  defp call(session, command, opts, default \\ 5_000) do
+    timeout = timeout!(opts, default)
     request = {:observed, command, Observability.capture_context()}
+    ServerCall.call(session, request, timeout, :result_unconfirmed)
+  end
 
-    try do
-      GenServer.call(session, request, timeout)
-    catch
-      :exit, _ -> {:error, :result_unconfirmed}
+  defp timeout!(opts, default) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "Session call options must be a keyword list")
+
+    case Keyword.validate(opts, timeout: default) do
+      {:ok, validated} ->
+        ExAgent.CallTimeout.validate!(validated[:timeout])
+
+      {:error, invalid} ->
+        raise ArgumentError, "unknown or duplicate Session call options: #{inspect(invalid)}"
     end
   end
 
-  @impl true
-  def init(opts) do
-    {mod, policy_opts} = normalize_policy(Keyword.get(opts, :policy, :round_robin))
+  # Values are validated in the caller, so configuration errors raise before a
+  # process exists; init only performs Store IO, restore and policy setup.
+  defp prepare!(opts) do
+    {mod, policy_opts} = policy!(Keyword.get(opts, :policy, :round_robin))
+    namespace = opts[:namespace]
+    id = generated_id(opts[:session_id])
+    bindings = Keyword.get(opts, :continuations, %{})
+
+    case ExAgent.RuntimeIdentity.validate(namespace, id) do
+      :ok -> :ok
+      {:error, :invalid_namespace} -> invalid!(:namespace, "must be nil or a UTF-8 string")
+      {:error, _} -> invalid!(:session_id, "must be a UTF-8 string without the reserved prefix")
+    end
+
+    unless bindings == %{} or ExAgent.Continuation.Record.text?(id),
+      do: invalid!(:session_id, "must be 1..512 bytes with continuations")
+
+    store = scoped_store!(opts[:store], namespace)
     participants = Keyword.get(opts, :participants, [])
-    id = Keyword.get(opts, :session_id) || generate_id("session_")
-    namespace = Keyword.get(opts, :namespace)
 
-    state = %State{
-      session_id: id,
-      namespace: namespace,
-      shared_state: Keyword.get(opts, :shared_state),
-      shared_state_codec: Keyword.get(opts, :shared_state_codec),
-      policy_mod: mod,
-      observability: Keyword.get(opts, :observability),
-      pubsub: PubSub.normalize(Keyword.get(opts, :pubsub)),
-      metadata: Keyword.get(opts, :metadata, %{}),
-      continuation_bindings: Keyword.get(opts, :continuations, %{}),
-      emitter_id: generate_id("emitter_")
+    unless validate_roster(participants, store) == :ok,
+      do: invalid!(:participants, "must be unique participants with storable ids")
+
+    codec = opts[:shared_state_codec]
+
+    unless StateCodec.validate(codec) == :ok,
+      do: invalid!(:shared_state_codec, "must be nil or a loaded StateCodec module")
+
+    observability = opts[:observability]
+
+    unless observability in [nil, false] or is_struct(observability, Observability),
+      do: invalid!(:observability, "must be nil, false or an observability configuration")
+
+    metadata = Keyword.get(opts, :metadata, %{})
+    unless is_map(metadata), do: invalid!(:metadata, "must be a map")
+
+    snapshot_metadata =
+      case ExAgent.SnapshotData.prepare_metadata(store, metadata) do
+        {:ok, prepared} -> prepared
+        {:error, _} -> invalid!(:metadata, "must encode as a JSON object with a Store")
+      end
+
+    members = Map.new(participants, &{&1.id, &1})
+
+    unless Continuations.bindings(bindings, members) == :ok,
+      do: invalid!(:continuations, "must bind roster ids to atomic Store scopes")
+
+    %{
+      policy: {mod, Keyword.put(policy_opts, :participants, participants)},
+      state: %State{
+        session_id: id,
+        namespace: namespace,
+        shared_state: opts[:shared_state],
+        shared_state_codec: codec,
+        participants: members,
+        policy_mod: mod,
+        observability: observability,
+        pubsub: pubsub!(opts[:pubsub]),
+        store: store,
+        topic: Event.session_topic(id, namespace),
+        metadata: metadata,
+        snapshot_metadata: snapshot_metadata,
+        continuation_bindings: bindings,
+        emitter_id: generate_id("emitter_")
+      }
     }
+  end
 
-    with true <-
-           is_binary(id) and
-             (state.continuation_bindings == %{} or ExAgent.Continuation.Record.text?(id)),
-         :ok <- ExAgent.RuntimeIdentity.validate(namespace, id),
-         :ok <- StateCodec.validate(state.shared_state_codec),
-         store = Store.scoped(Keyword.get(opts, :store), namespace),
-         {:ok, snapshot_metadata} <- ExAgent.SnapshotData.prepare_metadata(store, state.metadata),
-         state = %{
-           state
-           | store: store,
-             snapshot_metadata: snapshot_metadata,
-             topic: Event.session_topic(id, namespace)
-         },
-         :ok <- validate_roster(participants, state.store),
-         :ok <-
-           Continuations.bindings(
-             state.continuation_bindings,
-             Map.new(participants, &{&1.id, &1})
-           ),
-         {:ok, state} <-
-           restore(
-             %{state | participants: Map.new(participants, &{&1.id, &1})},
-             Keyword.put(policy_opts, :participants, participants)
-           ),
-         :ok <- validate_actor(state) do
-      {:ok, Continuations.refresh(state)}
-    else
-      false -> {:stop, :invalid_session_id}
-      {:error, reason} -> {:stop, {:restore_failed, reason}}
+  defp generated_id(value) when value in [nil, false], do: generate_id("session_")
+  defp generated_id(value), do: value
+
+  defp policy!(policy) do
+    case normalize_policy(policy) do
+      {mod, opts} when is_atom(mod) and not is_nil(mod) ->
+        if Keyword.keyword?(opts),
+          do: {mod, opts},
+          else: invalid!(:policy, "options must be a keyword list")
+
+      _ ->
+        invalid!(:policy, "must be a built-in policy name, a module or {module, options}")
+    end
+  end
+
+  defp scoped_store!(store, namespace) do
+    Store.scoped(store, namespace)
+  rescue
+    FunctionClauseError -> invalid!(:store, "must be nil, :ets, a module or {module, config}")
+  end
+
+  defp pubsub!(pubsub) do
+    PubSub.normalize(pubsub)
+  rescue
+    FunctionClauseError ->
+      invalid!(:pubsub, "must be nil, :none, :local, a module or {module, config}")
+  end
+
+  defp invalid!(key, expectation),
+    do: raise(ArgumentError, "invalid Session option #{inspect(key)}: #{expectation}")
+
+  @impl true
+  def init(%{state: state, policy: {_mod, policy_opts}}) do
+    case restore(state, policy_opts) do
+      {:ok, state} -> {:ok, Continuations.refresh(state)}
+      {:error, reason} -> {:stop, reason}
     end
   end
 
@@ -243,11 +359,11 @@ defmodule ExAgent.Session do
       {:reply,
        %{
          status: state.status,
-         persistence: RuntimeCheckpoint.health(state),
+         persistence: ServerPersistence.snapshot(state),
          session_id: state.session_id,
          emitter_id: state.emitter_id,
          namespace: state.namespace,
-         continuation_blocked: Continuations.blocked(Continuations.refresh(state))
+         continuation_blocked: Continuations.pending(Continuations.refresh(state))
        }, state}
 
   def handle_call(:checkpoint, _from, state) do
@@ -256,7 +372,7 @@ defmodule ExAgent.Session do
   end
 
   def handle_call(_, _from, %{checkpoint_error: error} = state) when not is_nil(error),
-    do: {:reply, RuntimeCheckpoint.blocked(state), state}
+    do: {:reply, {:error, :checkpoint_pending}, state}
 
   def handle_call(command, _from, state) do
     case checked_transition(state, command) do
@@ -274,7 +390,7 @@ defmodule ExAgent.Session do
                 broadcast(
                   acc,
                   type,
-                  Map.put(payload, :persistence, RuntimeCheckpoint.health(acc))
+                  Map.put(payload, :persistence, ServerPersistence.snapshot(acc))
                 )
               end)
 
@@ -396,16 +512,18 @@ defmodule ExAgent.Session do
           {:ok, :ok, candidate, events}
       end
     else
-      false -> {:error, :not_found}
+      false -> {:error, :not_a_participant}
       {:error, _} = error -> error
     end
   end
 
+  defp transition(%{status: :created, participants: members}, :start)
+       when map_size(members) == 0,
+       do: {:error, :no_participants}
+
   defp transition(%{status: :created} = state, :start) do
     with {:ok, state, events} <- advance(%{state | status: :running}) do
-      result =
-        if state.status == :done, do: {:error, :no_participants}, else: {:ok, state.current}
-
+      result = if state.status == :done, do: {:ok, :done}, else: {:ok, state.current}
       {:ok, result, state, [{:session_started, %{first: state.current}} | events]}
     end
   end
@@ -531,7 +649,7 @@ defmodule ExAgent.Session do
            end) do
       :ok
     else
-      false -> {:error, :not_your_turn}
+      false -> {:error, :not_a_participant}
       {:ok, false} -> {:error, :not_your_turn}
       {:error, _} = error -> error
       _ -> {:error, :invalid_policy_return}
@@ -612,41 +730,52 @@ defmodule ExAgent.Session do
   defp participant_id?(id, _store),
     do: is_integer(id) or (is_binary(id) and String.valid?(id))
 
-  defp restore(%{store: nil} = state, opts), do: initialize_policy(state, opts)
+  defp restore(%{store: nil} = state, opts), do: initialize(state, opts)
 
   defp restore(state, opts) do
     case Store.load_session_snapshot(state.store, state.session_id) do
       {:error, :not_found} ->
-        initialize_policy(state, opts)
+        initialize(state, opts)
 
-      {:error, _} = error ->
-        error
+      {:error, reason} ->
+        {:error, {:restore_failed, reason}}
 
       {:ok, raw} ->
-        with {:ok, snapshot} <- Snapshot.validate(raw, state.session_id),
-             {:ok, participants} <- attach_participants(state, snapshot.participants),
-             :ok <- Snapshot.validate_policy(snapshot, state.policy_mod),
-             :ok <-
-               Continuations.validate_bindings(state, snapshot.continuations, snapshot.version),
-             {:ok, shared_state} <-
-               StateCodec.load(state.shared_state_codec, snapshot.shared_state) do
-          candidate = %{
-            state
-            | shared_state: shared_state,
-              participants: participants,
-              current: snapshot.current,
-              status: snapshot.status,
-              revision: snapshot.revision
-          }
+        with {:error, reason} <- restore_snapshot(state, raw),
+             do: {:error, {:restore_failed, reason}}
+    end
+  end
 
-          with {:ok, policy} <- Snapshot.restore(snapshot, state.policy_mod, context(candidate)),
-               do:
-                 Continuations.restore(
-                   %{candidate | policy_state: policy},
-                   snapshot.continuations,
-                   snapshot.version
-                 )
-        end
+  defp initialize(state, opts) do
+    with {:ok, state} <- initialize_policy(state, opts),
+         :ok <- validate_actor(state),
+         do: {:ok, state}
+  end
+
+  defp restore_snapshot(state, raw) do
+    with {:ok, snapshot} <- Snapshot.validate(raw, state.session_id),
+         {:ok, participants} <- attach_participants(state, snapshot.participants),
+         :ok <- Snapshot.validate_policy(snapshot, state.policy_mod),
+         :ok <- Continuations.validate_bindings(state, snapshot.continuations, snapshot.version),
+         {:ok, shared_state} <- StateCodec.load(state.shared_state_codec, snapshot.shared_state) do
+      candidate = %{
+        state
+        | shared_state: shared_state,
+          participants: participants,
+          current: snapshot.current,
+          status: snapshot.status,
+          revision: snapshot.revision
+      }
+
+      with {:ok, policy} <- Snapshot.restore(snapshot, state.policy_mod, context(candidate)),
+           {:ok, restored} <-
+             Continuations.restore(
+               %{candidate | policy_state: policy},
+               snapshot.continuations,
+               snapshot.version
+             ),
+           :ok <- validate_actor(restored),
+           do: {:ok, restored}
     end
   end
 
@@ -709,4 +838,5 @@ defmodule ExAgent.Session do
 
   defp normalize_policy({mod, opts}) when is_atom(mod), do: {mod, opts}
   defp normalize_policy(mod) when is_atom(mod), do: {mod, []}
+  defp normalize_policy(_), do: :invalid
 end

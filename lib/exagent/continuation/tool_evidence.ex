@@ -490,26 +490,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
     _ -> false
   end
 
-  def valid?(frame) do
-    is_map(frame["tool_batches"]) and
-      Enum.all?(frame["tool_batches"], fn {id, b} ->
-        Record.exact?(b, ~w(run_id request_id limits observations resolution)) and
-          Record.text?(b["run_id"]) and Record.text?(b["request_id"]) and
-          id == key(b["run_id"], b["request_id"]) and
-          is_map(b["limits"]) and map_size(b["limits"]) > 0 and
-          Enum.all?(b["limits"], fn {name, limit} ->
-            Record.text?(name) and Record.exact?(limit, ~w(schema_hash max_retries)) and
-              (is_nil(limit["schema_hash"]) or hash?(limit["schema_hash"])) and
-              Record.counter?(limit["max_retries"])
-          end) and is_map(b["observations"]) and
-          Enum.all?(b["observations"], fn {effect, obs} ->
-            Record.text?(effect) and observation?(obs)
-          end) and
-          resolution?(b["resolution"])
-      end)
-  rescue
-    _ -> false
-  end
+  def valid?(_), do: false
 
   defp hash?(h),
     do: is_binary(h) and byte_size(h) == 64 and String.match?(h, ~r/\A[0-9a-f]{64}\z/)
@@ -636,24 +617,6 @@ defmodule ExAgent.Continuation.ToolEvidence do
       not is_nil(batch["resolution"]) and is_nil(batch["resolution"]["error"])
   end
 
-  defp resolution?(nil), do: true
-
-  defp resolution?(r) do
-    Record.exact?(r, ~w(calls settle_error)) and is_list(r["calls"]) and error?(r["settle_error"]) and
-      Enum.all?(r["calls"], fn c ->
-        Record.exact?(c, ~w(effect_id result_hash retry error)) and Record.text?(c["effect_id"]) and
-          hash?(c["result_hash"]) and is_boolean(c["retry"]) and error?(c["error"])
-      end)
-  end
-
-  def schema(record, run, request, name, fallback) do
-    root = record["execution"]["progress"]["runtime"]
-
-    if root["frame_version"] in [8, 9],
-      do: get_in(root, ["tool_batches", key(run, request), "limits", name, "schema_hash"]),
-      else: fallback
-  end
-
   def calls(
         %{
           "execution" => %{
@@ -671,20 +634,6 @@ defmodule ExAgent.Continuation.ToolEvidence do
     true = model_coverage10?(record)
     true = tool_partition10?(record)
     model_calls10(record, batch)
-  end
-
-  def calls(record, batch) do
-    model =
-      record["execution"]["effects"]
-      |> Map.values()
-      |> Enum.find(fn effect ->
-        effect["intent"]["kind"] == "model" and effect["intent"]["call_id"] == batch["request_id"] and
-          effect["intent"]["payload"]["run_id"] == batch["run_id"]
-      end)
-
-    child = record["execution"]["progress"]["runtime"]["children"][batch["run_id"]]
-    {:ok, messages} = Message.from_json(child["snapshot"]["message_history"])
-    Message.Response.tool_calls(Enum.at(messages, model["intent"]["payload"]["history_index"]))
   end
 
   defp model_calls10(record, batch) do
@@ -794,29 +743,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
     end)
   end
 
-  def pending_receipts(e) do
-    root = e["progress"]["runtime"]
-
-    Enum.reduce(Map.get(root || %{}, "tool_batches", %{}), 0, fn {_, b}, count ->
-      if is_nil(b["resolution"]) do
-        admitted =
-          Enum.find(
-            root["scope"]["batches"],
-            &(&1["run_id"] == b["run_id"] and &1["id"] == b["request_id"])
-          )
-
-        existing =
-          Enum.count(e["effects"], fn {id, effect} ->
-            effect["intent"]["kind"] == "tool" and
-              id == effect_id(b["run_id"], b["request_id"], effect["intent"]["call_id"])
-          end)
-
-        count + 1 + 3 * max(admitted["count"] - existing, 0)
-      else
-        count
-      end
-    end)
-  end
+  # Agent Frame3 and abort frames keep no tool-batch journal.
+  def pending_receipts(_), do: 0
 
   def reservation_usage do
     # Pick the largest escaped binary which fits the actual retained Usage term.
@@ -1034,60 +962,6 @@ defmodule ExAgent.Continuation.ToolEvidence do
       )
       when durable_version in [10, 11], do: evidence10?(record)
 
-  def evidence?(
-        %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => version} = root}}} =
-          record
-      )
-      when version in [8, 9] do
-    batches = root["tool_batches"]
-    expected = MapSet.new(root["scope"]["batches"], &key(&1["run_id"], &1["id"]))
-
-    MapSet.new(Map.keys(batches)) == expected and
-      Enum.all?(root["children"], fn {run, child} ->
-        {:ok, messages} = Message.from_json(child["snapshot"]["message_history"])
-
-        models =
-          record["execution"]["effects"]
-          |> Map.values()
-          |> Enum.filter(
-            &(&1["intent"]["kind"] == "model" and &1["intent"]["payload"]["run_id"] == run)
-          )
-          |> Enum.sort_by(& &1["intent"]["payload"]["step"])
-
-        {counts, valid} =
-          Enum.reduce(models, {%{}, true}, fn model, {counts, valid} ->
-            request = model["intent"]["call_id"]
-
-            case batches[key(run, request)] do
-              nil ->
-                {counts, valid}
-
-              batch ->
-                calls =
-                  Message.Response.tool_calls(
-                    Enum.at(messages, model["intent"]["payload"]["history_index"])
-                  )
-
-                consumed =
-                  child["frame"]["model_request_id"] != request or child["status"] == "completed"
-
-                {next, fatal} = reduce_resolution(batch, calls, record, counts)
-
-                {next,
-                 valid and batch_evidence?(batch, calls, record) and
-                   (not consumed or (not is_nil(batch["resolution"]) and is_nil(fatal)))}
-            end
-          end)
-
-        valid and counts === child["frame"]["tool_retries"] and
-          (not rejected?(root, run) or
-             (not Usage.complete?(Usage.from_map!(child["snapshot"]["usage"])) and
-                is_nil(child["snapshot"]["usage"]["accounting"]["cost"]["cents"])))
-      end)
-  rescue
-    _ -> false
-  end
-
   def evidence?(_), do: true
 
   def rejected?(root, run) do
@@ -1114,20 +988,6 @@ defmodule ExAgent.Continuation.ToolEvidence do
     true = calls(record, batch) === ordered
     true = historical_retries10(record, batch) === counts
     reduce_batch10(batch, ordered, record, root, counts)
-  end
-
-  def reduce_resolution(%{"resolution" => nil}, _, _, counts), do: {counts, nil}
-
-  def reduce_resolution(batch, calls, record, counts) do
-    controls =
-      Enum.zip(calls, batch["resolution"]["calls"])
-      |> Enum.map(fn {call, control} ->
-        effect = record["execution"]["effects"][control["effect_id"]]
-        {call.tool_name, effect["outcome"]["status"], control["retry"], control["error"]}
-      end)
-
-    {next, fatal} = reduce(controls, counts, batch["limits"])
-    {next, fatal || batch["resolution"]["settle_error"]}
   end
 
   defp reduce_batch10(batch, ordered, record, root, counts) do
@@ -1362,54 +1222,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
     _ -> false
   end
 
-  defp batch_evidence?(batch, calls, record) do
-    run = batch["run_id"]
-    request = batch["request_id"]
-    effects = record["execution"]["effects"]
-    root = record["execution"]["progress"]["runtime"]
-    ids = Enum.map(calls, &effect_id(run, request, &1.tool_call_id))
-
-    ops =
-      Enum.filter(
-        root["scope"]["operations"],
-        &(&1["run_id"] == run and match?(["tool", ^request | _], &1["id"]))
-      )
-
-    MapSet.new(Map.keys(batch["limits"])) == MapSet.new(calls, & &1.tool_name) and
-      Enum.all?(batch["observations"], fn {id, obs} ->
-        effect = effects[id]
-        op = Enum.find(ops, &(&1["id"] == ["tool", request, effect["intent"]["call_id"]]))
-
-        id in ids and effect["state"] == "confirmed" and
-          (obs["origin"] != "pre_dispatch" or
-             effect["intent"]["payload"]["phase"] == "pre_dispatch") and
-          (obs["origin"] != "tool_return" or effect["intent"]["payload"]["phase"] == "dispatch") and
-          accounting?(obs, op, run, request, effect["intent"]["call_id"])
-      end) and
-      Enum.all?(ids, fn id ->
-        effects[id]["state"] != "confirmed" or Map.has_key?(batch["observations"], id)
-      end) and
-      Enum.all?(ops, fn op ->
-        ["tool", ^request, call] = op["id"]
-
-        batch["observations"][effect_id(run, request, call)]["application"]["status"] ==
-          "contributed"
-      end) and
-      (is_nil(batch["resolution"]) or
-         (Enum.map(batch["resolution"]["calls"], & &1["effect_id"]) == ids and
-            Enum.all?(batch["resolution"]["calls"], fn c ->
-              effect = effects[c["effect_id"]]
-
-              effect["state"] == "confirmed" and effect["outcome"]["data"]["phase"] == "final" and
-                effect["outcome"]["data"]["result_hash"] == c["result_hash"] and
-                Map.has_key?(batch["observations"], c["effect_id"]) and
-                (batch["observations"][c["effect_id"]]["application"]["status"] != "rejected" or
-                   (c["retry"] == false and not is_nil(c["error"])))
-            end)))
-  end
-
   # Frame10 records availability completeness, rather than inferring it from
-  # integer subtotals. Legacy certificates retain their historical semantics.
+  # integer subtotals.
   defp accounting10?(
          %{"application" => %{"status" => "contributed"} = a, "usage" => usage} = obs,
          op,
@@ -1428,19 +1242,6 @@ defmodule ExAgent.Continuation.ToolEvidence do
         ((obs["presence"] == "nil" and obs["application"] === %{"status" => "none"}) or
            (obs["presence"] == "omitted" and obs["application"]["status"] == "rejected"))
 
-  defp accounting?(
-         %{"application" => %{"status" => "contributed"} = a, "usage" => usage} = obs,
-         op,
-         run,
-         request,
-         call
-       ) do
-    a["complete"] == (is_integer(usage["input_tokens"]) and is_integer(usage["output_tokens"])) and
-      accounting_operation?(obs, op, run, request, call)
-  end
-
-  defp accounting?(_, op, _, _, _), do: is_nil(op)
-
   defp accounting_operation?(
          %{"application" => %{"status" => "contributed"} = a, "usage" => usage},
          op,
@@ -1458,42 +1259,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
     }
   end
 
-  def transition?(%{"frame_version" => durable_version}, _, _) when durable_version in [10, 11],
-    do: false
-
-  def transition?(_, %{"frame_version" => durable_version}, _) when durable_version in [10, 11],
-    do: false
-
-  def transition?(old, new, operation) do
-    if old["frame_version"] in [8, 9] do
-      previous = old["tool_batches"]
-      current = new["tool_batches"]
-      additions = Map.drop(current, Map.keys(previous))
-
-      Enum.all?(previous, fn {key, before} ->
-        after_batch = current[key]
-
-        is_map(after_batch) and
-          Map.drop(before, ~w(observations resolution)) ===
-            Map.drop(after_batch, ~w(observations resolution)) and
-          Map.take(after_batch["observations"], Map.keys(before["observations"])) ===
-            before["observations"] and
-          (before["observations"] === after_batch["observations"] or
-             (operation in ~w(outcome resolve_call) and
-                map_size(after_batch["observations"]) == map_size(before["observations"]) + 1)) and
-          (before["resolution"] === after_batch["resolution"] or
-             (operation == "tool_resolution" and is_nil(before["resolution"]) and
-                not is_nil(after_batch["resolution"])))
-      end) and
-        (additions == %{} or
-           (operation == "node_checkpoint" and map_size(additions) == 1 and
-              Enum.all?(additions, fn {_, b} ->
-                b["observations"] == %{} and is_nil(b["resolution"])
-              end)))
-    else
-      new["frame_version"] not in [8, 9]
-    end
-  rescue
-    _ -> false
-  end
+  # Agent Frame3 trees keep no tool-batch journal; Frame10/11 use their reducer.
+  def transition?(%{"frame_version" => 3}, %{"frame_version" => 3}, _), do: true
+  def transition?(_, _, _), do: false
 end

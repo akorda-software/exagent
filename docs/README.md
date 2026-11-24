@@ -30,13 +30,13 @@ the same sources as the human-facing site.
 
 | Integration | Recipe and boundary |
 |---|---|
-| Queue jobs and human approval | [Persisted continuation jobs](development/continuation-jobs.md) |
-| Phoenix, LiveView and Oban | [Framework integrations](development/framework-integrations.md) |
-| Extraction, specialists and review | [Coordination recipes](development/coordination-recipes.md) |
-| External data as an application tool | [Retrieval](development/external-retrieval.md) |
-| MCP with stable approval identity | [MCP continuation binding](development/mcp-continuation-binding.md) |
-| OTLP with an owned process lifecycle | [Isolated exporter](development/otlp-isolated-transport.md) |
-| OTLP through an owned Collector | [Collector route](development/otlp-collector-transport.md) |
+| Queue jobs and human approval | [Persisted continuation jobs](guides/recipes/continuation-jobs.md) |
+| Phoenix, LiveView and Oban | [Framework integrations](guides/recipes/framework-integrations.md) |
+| Extraction, specialists and review | [Coordination recipes](guides/recipes/coordination-recipes.md) |
+| External data as an application tool | [Retrieval](guides/recipes/external-retrieval.md) |
+| MCP with stable approval identity | [MCP continuation binding](guides/recipes/mcp-continuation-binding.md) |
+| OTLP with an owned process lifecycle | [Isolated exporter](guides/recipes/otlp-isolated-transport.md) |
+| OTLP through an owned Collector | [Collector route](guides/recipes/otlp-collector-transport.md) |
 
 Runnable recipes live in `examples/` in the checkout and package. Their guides
 distinguish offline demos from real provider, SQL and backend acceptance.
@@ -47,9 +47,9 @@ distinguish offline demos from real provider, SQL and backend acceptance.
 |---|---|
 | What is actually supported? | [Support and release status](status.md) |
 | How do the layers fit together? | [Architecture](architecture/overview.md) |
-| Why were these contracts selected? | [Design decisions](architecture/design.md) |
+| Why were these contracts selected? | [Design (current contracts)](architecture/design.md) |
 | What changes from 1.x? | [Migration](guides/migration.md) |
-| What changed in 2.0? | [Changelog](changelog.md) |
+| What changed? | [Changelog](changelog.md) |
 
 The [project README](../README.md) preserves the compact API tour. The ExDoc
 **Modules** tab and search provide function-level reference.
@@ -57,43 +57,37 @@ The [project README](../README.md) preserves the compact API tour. The ExDoc
 ## Mantener ExAgent
 
 Estos documentos describen el trabajo del paquete. Para integrar una aplicación,
-las guías anteriores son la entrada habitual.
+las guías anteriores son la entrada habitual. En el checkout, empezar por
+`AGENTS.md`.
 
 | Objetivo | Documento |
 |---|---|
-| Estado y orden de trabajo R0–R9 | [Roadmap](development/roadmap.md) |
-| Alcance de v2 y oráculos de producción | [Release scope](development/release-scope.md), [Acceptance](development/production-acceptance.md) |
+| Estado, plan 3.0 y orden de trabajo | [Roadmap](development/roadmap.md) |
+| Contratos vigentes y registro de decisiones | [Diseño](architecture/design.md) |
+| Método de ejecución vigente | [Execution flow](development/execution-flow.md) |
 | Rutina local, exclusiones y gates | [Verificación](development/verification.md) |
 | Publicar una versión oficial desde GitHub | [Publicación en Hex](development/releasing.md) |
 | Versiones actuales y actualizaciones compatibles | [Dependencias](development/dependencies.md) |
 | Causa y tratamiento de límites conocidos | [Límites conocidos](development/known-limits.md) |
 | Tooling por proyecto | [Entorno](development/environment.md) |
 | E2E real y límites observados | [Consumidor real](development/real-consumer-e2e.md) |
-| Langfuse/Opik y ownership ExAgent frente a ReqLLM | [Backend evaluation](development/backend-evaluation.md) |
-| Valor y cobertura del testing | [Testing audit](development/testing-audit.md) |
-| Método de ejecución vigente | [Execution flow](development/execution-flow.md) |
-| Persistencia/continuación/composición/MCP | [R4](development/r4-implementation.md), [R5](development/r5-implementation.md), [R6](development/r6-implementation.md), [R7](development/r7-mcp-implementation.md) |
-| Decisiones de backend y dirección | [ReqLLM](development/framework-direction.md), [Jido comparison](development/jido-comparison.md), [OTLP record](development/otlp-transport.md) |
-| Relevo operativo | [Handoff](development/handoff.md) |
-
-En el checkout, comenzar por `AGENTS.md`, `docs/prompts/continue-native.md`
-y el CURRENT enlazado. Leer sólo el contrato necesario para el objetivo. Un
-prompt preparado no activa tareas ni autoriza modificar consumidores o publicar.
+| Auditoría 3.0 e investigación del estado del arte | [Auditoría](archive/2026-11-v3-audit/README.md) |
+| Historial v2: diseño, roadmap, R4–R7, alcance, handoff | [Archivo v2](archive/2026-v2-development/) |
 
 ## Mantener las páginas y la evidencia
 
 - Guías: explicar el contrato actual, sus requisitos y su siguiente paso. Los
   ejemplos locales seleccionados se ejecutan desde el Markdown real.
-- Estado/roadmap: separar comportamiento implementado, evidencia, limitaciones y
+- Roadmap: separar comportamiento implementado, evidencia, limitaciones y
   futuro. Cada cifra tiene fecha y alcance; excluidos no son pases.
-- Arquitectura/changelog: documentar decisiones y cambios observables sin crear
-  contratos alternativos en las guías.
-- Histórico: conservar los resultados fechados y sus errores. Los archivos bajo
-  `docs/archive/` y `docs/orchestration/` son evidencia, no tareas activas.
-  El [catálogo histórico](https://github.com/akorda-software/exagent/tree/main/docs/archive)
-  permanece en el repositorio, fuera de la navegación de uso y del paquete.
+- Diseño y changelog: documentar decisiones y cambios observables sin crear
+  contratos alternativos en las guías. El diseño describe lo vigente; el
+  historial va al archivo.
+- Histórico: los archivos bajo `docs/archive/` son evidencia, no tareas
+  activas. Permanecen en el repositorio, fuera de la navegación de uso y del
+  paquete.
 - Verificación: comprobar ejemplos, ExDoc estricto, enlaces, recursos visuales,
   Markdown/`llms.txt` y el TAR real después de reorganizar páginas.
 
-`AGENTS.md` permanece en la raíz del checkout; `skills/` mantiene su estructura
-de descubrimiento. Los prompts y registros operativos no forman parte del paquete.
+`skills/` mantiene su estructura de descubrimiento. Los prompts y registros
+operativos no forman parte del paquete.

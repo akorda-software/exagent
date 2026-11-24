@@ -39,6 +39,7 @@ defmodule ExAgent.Permissions do
   @type action :: :allow | :ask | :deny
 
   defstruct rules: [], default: :allow
+  @actions [:allow, :ask, :deny]
 
   @type t :: %__MODULE__{
           # compiled {Regex.t(), action()} pairs, in evaluation order
@@ -52,25 +53,26 @@ defmodule ExAgent.Permissions do
   In both allow and deny rules, use the exact tool name when matching a specific
   multibyte character, for example `read_é`.
 
-  Raises `ArgumentError` for unknown options, malformed rules, or actions other
-  than `:allow`, `:ask` and `:deny`.
+  Raises `ArgumentError` for unknown or duplicate options, malformed rules, or
+  actions other than `:allow`, `:ask` and `:deny`. The message names the option,
+  never the rule or action given.
   """
   @spec new!(keyword()) :: t()
   def new!(opts) do
-    unless Keyword.keyword?(opts) do
-      raise ArgumentError, "expected permissions options to be a keyword list"
-    end
+    opts = ExAgent.Options.validate!(opts, "Permissions", [:rules, :default])
+    default = Keyword.get(opts, :default, :allow)
+    ExAgent.Options.check!(default in @actions, "Permissions", :default, ":allow, :ask or :deny")
+    rules = Keyword.get(opts, :rules, [])
 
-    opts = Keyword.validate!(opts, [:rules, :default])
-    default = validate_action!(Keyword.get(opts, :default, :allow))
+    ExAgent.Options.check!(
+      is_list(rules) and
+        Enum.all?(rules, &match?({glob, action} when is_binary(glob) and action in @actions, &1)),
+      "Permissions",
+      :rules,
+      "a list of {glob_string, :allow | :ask | :deny} pairs"
+    )
 
-    rules =
-      case Keyword.get(opts, :rules, []) do
-        rules when is_list(rules) -> Enum.map(rules, &compile_rule!/1)
-        _ -> raise ArgumentError, "expected :rules to be a list of {glob_string, action} pairs"
-      end
-
-    %__MODULE__{rules: rules, default: default}
+    %__MODULE__{rules: Enum.map(rules, &compile_rule/1), default: default}
   end
 
   @doc """
@@ -111,19 +113,7 @@ defmodule ExAgent.Permissions do
 
   def resolve(_action, _tool_call, _approve), do: :deny
 
-  defp validate_action!(action) when action in [:allow, :ask, :deny], do: action
-
-  defp validate_action!(action) do
-    raise ArgumentError,
-          "expected a permission action (:allow, :ask or :deny), got: #{inspect(action)}"
-  end
-
-  defp compile_rule!({glob, action}) when is_binary(glob),
-    do: {compile_glob(glob), validate_action!(action)}
-
-  defp compile_rule!(rule) do
-    raise ArgumentError, "expected a {glob_string, action} permission rule, got: #{inspect(rule)}"
-  end
+  defp compile_rule({glob, action}), do: {compile_glob(glob), action}
 
   defp compile_glob(glob) when is_binary(glob) do
     pattern =

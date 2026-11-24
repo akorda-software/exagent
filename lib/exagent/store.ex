@@ -7,10 +7,17 @@ defmodule ExAgent.Store do
   `ExAgent.Store.Postgres` uses the application's Repo. Its continuation SQL
   protocol requires an application-owned Repo, migrations and durable database lifecycle.
 
-  Atomic continuation operations are experimental, optional and data-only. They
-  require a trusted `scoped/2` descriptor and explicit durability admission.
-  Legacy snapshot operations reject a continuation envelope; legacy lists omit
-  it, preventing an unintegrated runtime from executing its embedded snapshot.
+  Atomic continuation operations are optional and data-only. They require a
+  trusted `scoped/2` descriptor and explicit durability admission. Legacy
+  snapshot operations reject a continuation envelope; legacy lists omit it,
+  preventing an unintegrated runtime from executing its embedded snapshot.
+
+  Only the bundled `ExAgent.Store.ETS` and `ExAgent.Store.Postgres` implement
+  the atomic callbacks (`capabilities/1`, `load_record/2`, `transition/4` and
+  `scan_records/3`). Their record reducer, receipts and compare-and-set rules
+  are internal and may change between releases, so a custom Store should
+  implement the snapshot callbacks only; without `capabilities/1` it reports
+  `continuation: :none` and continuations refuse it.
 
   ## The contract (what a store must do)
 
@@ -90,7 +97,7 @@ defmodule ExAgent.Store do
     scan_records: 3
   ]
 
-  @type record_key :: {String.t(), :agent | :session, String.t()}
+  @type record_key :: {String.t(), :agent, String.t()}
   @callback capabilities(term()) :: %{
               continuation: :atomic | :none,
               durability: :ephemeral | :durable
@@ -193,10 +200,8 @@ defmodule ExAgent.Store do
     end
   end
 
-  defp valid_scanned?(%{"key" => [namespace, kind, id]} = r, namespace) do
-    kind = Enum.find([:agent, :session], &(Atom.to_string(&1) == kind))
-    Record.validate(r, {namespace, kind, id}) == :ok
-  end
+  defp valid_scanned?(%{"key" => [namespace, "agent", id]} = r, namespace),
+    do: Record.validate(r, {namespace, :agent, id}) == :ok
 
   defp valid_scanned?(_, _), do: false
 

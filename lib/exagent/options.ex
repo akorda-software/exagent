@@ -1,14 +1,59 @@
 defmodule ExAgent.Options do
   @moduledoc false
+  # The single configuration boundary of ExAgent constructors and calls.
+  #
+  # Options are a keyword list with known, unique keys and every required key
+  # present. Anything else (a map, a stream, an improper list) is rejected.
+  # Every failure is an `ArgumentError` whose message names the offending keys
+  # and never their values, which can hold credentials or private policies:
+  #
+  #     <label> options must be a keyword list
+  #     unknown or duplicate <label> options: [:a, :b]
+  #     missing required <label> options: [:a]
+  #     invalid <label> option :a: expected <expectation>
 
-  # Keep enumeration lazy so struct! can reject an unknown field immediately.
-  def unique(opts, label) do
-    Stream.transform(opts, %{}, fn
-      {key, _}, seen when is_map_key(seen, key) ->
-        raise ArgumentError, "duplicate #{label} option: #{inspect(key)}"
+  @doc false
+  @spec validate!(term(), String.t(), [atom() | {atom(), term()}], [atom()]) :: keyword()
+  def validate!(opts, label, allowed, required \\ []) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "#{label} options must be a keyword list")
 
-      {key, _} = pair, seen ->
-        {[pair], Map.put(seen, key, true)}
-    end)
+    known = Enum.map(allowed, &key/1)
+    keys = Keyword.keys(opts)
+    unknown = Enum.reject(keys, &(&1 in known))
+
+    case Enum.uniq(unknown ++ (keys -- Enum.uniq(keys))) do
+      [] -> :ok
+      invalid -> raise ArgumentError, "unknown or duplicate #{label} options: #{inspect(invalid)}"
+    end
+
+    case Enum.reject(required, &(&1 in keys)) do
+      [] -> :ok
+      missing -> raise ArgumentError, "missing required #{label} options: #{inspect(missing)}"
+    end
+
+    opts ++ for {key, value} <- allowed, key not in keys, do: {key, value}
   end
+
+  @doc false
+  # Build `module`'s struct from options limited to its fields.
+  @spec struct!(module(), term(), String.t(), [atom()]) :: struct()
+  def struct!(module, opts, label, required \\ []) do
+    fields = module.__struct__() |> Map.from_struct() |> Map.keys()
+    struct(module, validate!(opts, label, fields, required))
+  end
+
+  @doc false
+  @spec check!(as_boolean(term()), String.t(), atom(), String.t()) :: :ok
+  def check!(valid?, label, key, expectation) do
+    if valid?, do: :ok, else: invalid!(label, key, expectation)
+  end
+
+  @doc false
+  @spec invalid!(String.t(), atom(), String.t()) :: no_return()
+  def invalid!(label, key, expectation),
+    do: raise(ArgumentError, "invalid #{label} option #{inspect(key)}: expected #{expectation}")
+
+  defp key({key, _default}), do: key
+  defp key(key), do: key
 end

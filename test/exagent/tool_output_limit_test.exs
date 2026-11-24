@@ -286,21 +286,26 @@ defmodule ExAgent.ToolOutputLimitTest do
     overrides = [max_bytes: 256, tools: ["log"], keep: :head, on_truncate: fn _ -> "saved" end]
 
     for {key, _} = option <- overrides do
-      assert_raise ArgumentError, "duplicate Tool.OutputLimit option: #{inspect(key)}", fn ->
-        OutputLimit.new([option | defaults])
-      end
+      message = "unknown or duplicate Tool.OutputLimit options: #{inspect([key])}"
+      assert_raise ArgumentError, message, fn -> OutputLimit.new([option | defaults]) end
     end
 
     opts = Keyword.merge(defaults, overrides)
     limit = OutputLimit.new(opts)
     assert limit.max_bytes == 256 and limit.tools == ["log"]
-    assert OutputLimit.new(Map.new(opts)) == limit
-    assert OutputLimit.new(Stream.map(opts, & &1)) == limit
   end
 
-  test "an unknown field stops option enumeration immediately" do
-    rest = Stream.map([:unused], fn _ -> flunk("read past the invalid field") end)
-    error = assert_raise KeyError, fn -> OutputLimit.new(Stream.concat([max_byte: 256], rest)) end
-    assert error.key == :max_byte
+  test "options are a keyword list with known keys" do
+    assert_raise ArgumentError,
+                 "unknown or duplicate Tool.OutputLimit options: [:max_byte]",
+                 fn ->
+                   OutputLimit.new(max_byte: 256)
+                 end
+
+    for opts <- [%{max_bytes: 256}, Stream.map([max_bytes: 256], & &1)] do
+      assert_raise ArgumentError, "Tool.OutputLimit options must be a keyword list", fn ->
+        OutputLimit.new(opts)
+      end
+    end
   end
 end

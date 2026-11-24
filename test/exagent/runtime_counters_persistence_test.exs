@@ -82,7 +82,7 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
 
   defp execute(:direct, agent, store, opts) do
     config =
-      Map.merge(refs(), %{
+      Map.merge(Map.delete(refs(), :output_ref), %{
         store: store,
         id: "run",
         durability: :ephemeral,

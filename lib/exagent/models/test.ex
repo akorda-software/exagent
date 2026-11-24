@@ -28,9 +28,7 @@ defmodule ExAgent.Models.Test do
   defstruct label: nil,
             script: [],
             # mutated as we consume the script
-            index: 0,
-            # accumulator for tool-call bookkeeping (set by callers in tests)
-            received: []
+            index: 0
 
   @type script_item ::
           Response.t()
@@ -42,8 +40,7 @@ defmodule ExAgent.Models.Test do
   @type t :: %__MODULE__{
           label: String.t() | nil,
           script: [script_item()],
-          index: non_neg_integer(),
-          received: [term()]
+          index: non_neg_integer()
         }
 
   @impl true
@@ -110,7 +107,7 @@ defmodule ExAgent.Models.Test do
           raise ArgumentError, "ExAgent.Models.Test script exhausted at request #{idx + 1}"
       end
 
-    next = %__MODULE__{m | received: [item | m.received], index: idx + 1}
+    next = %__MODULE__{m | index: idx + 1}
 
     response =
       case item do

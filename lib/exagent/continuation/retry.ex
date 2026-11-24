@@ -335,8 +335,7 @@ defmodule ExAgent.Continuation.Retry do
   end
 
   def authorizations_valid?(record) do
-    [namespace, kind, id] = record["key"]
-    kind = Enum.find([:agent, :session], &(Atom.to_string(&1) == kind))
+    [namespace, "agent", id] = record["key"]
 
     Enum.all?(plans(record["execution"]), fn {original, plan} ->
       binding = %{
@@ -373,7 +372,7 @@ defmodule ExAgent.Continuation.Retry do
         receipt["actor_id"] === plan["actor_id"] and
         receipt["run_id"] === record["execution"]["run_id"] and
         ExAgent.Continuation.Transition.digest(
-          {namespace, kind, id},
+          {namespace, :agent, id},
           plan["authorized_revision"],
           command
         ) == {:ok, receipt["digest"]}

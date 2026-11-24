@@ -413,7 +413,7 @@ defmodule ExAgent.SessionSequenceTest do
   end
 
   defp model_step(expected, :invalid_turn, _) do
-    reason = if expected.status == :paused, do: :paused, else: :not_your_turn
+    reason = if expected.status == :paused, do: :paused, else: :not_a_participant
     {{:error, reason}, expected, 0, 0}
   end
 
@@ -448,8 +448,7 @@ defmodule ExAgent.SessionSequenceTest do
     revision = expected.revision
 
     for command <- [{:join, "blocked"}, :invalid_turn, :close] do
-      assert {:error, %CheckpointError{revision: ^revision}} =
-               invoke(session, store, expected, command, step)
+      assert {:error, :checkpoint_pending} = invoke(session, store, expected, command, step)
 
       assert_state(session, store, expected, {step, :blocked, command})
     end

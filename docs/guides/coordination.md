@@ -9,7 +9,7 @@ restores its policy with the decoded state. Keep callbacks pure. If the codec
 fails or its output cannot be converted to JSON, the session keeps the new
 state in memory and blocks further turns. The checkpoint error reports a
 fixed encoding diagnostic. Its `result` can contain application state.
-After correcting the encoding failure, call `Session.checkpoint/1` to save
+After correcting the encoding failure, call `Session.checkpoint/2` to save
 the pending revision. Restarting before that save restores the last
 confirmed revision. Omitting the codec keeps ordinary JSON shared state.
 
@@ -125,13 +125,17 @@ A human participant takes an application-controlled turn.
 A supervised Session keeps its generated `:session_id` across restarts of
 the same child. A Store can then restore its roster, turn and shared state.
 Supply an explicit `:session_id` to restore it from a newly built supervision
-tree or across VM restarts.
+tree or across VM restarts. `Session.child_spec/1` uses
+`{:exagent_session, session_id}` as the child ID, so one supervisor can host
+several sessions, and `restart: :transient`, so a Session stopped normally is
+not restarted. Pass `{ExAgent.Session, opts}` or override the spec with
+`Supervisor.child_spec/2`.
 
 On restore, the saved roster determines who belongs to the session. The
 `:participants` supplied at startup reattach live refs and metadata to
 saved IDs of the same kind. A member who left stays out, even if the
 supervisor still has that ID in its child specification. Members added
-since startup keep their saved ID and kind. Use `Session.join/2` to add a
+since startup keep their saved ID and kind. Use `Session.join/3` to add a
 member or supply a fresh ref for an existing one.
 
 A kind mismatch or a continuation binding configured for an absent member
@@ -140,9 +144,11 @@ When a bound member has successfully left, remove its binding from the
 startup options before restarting.
 
 With a Store, use integers or valid UTF-8 strings as participant IDs. An
-invalid ID in the initial roster makes `Session.start_link/1` return
-`{:error, {:restore_failed, :invalid_participants}}`. `Session.join/2` rejects
-it with `{:error, :invalid_participants}` before changing the roster. If an
+invalid ID in the initial roster makes `Session.start_link/1` raise
+`ArgumentError` for `:participants` in the caller, like any other invalid
+option value. `{:error, {:restore_failed, reason}}` is reserved for Store load,
+decode and snapshot failures. `Session.join/3` rejects an invalid ID with
+`{:error, :invalid_participants}` before changing the roster. If an
 earlier version left a Session blocked on a checkpoint because of such an
 ID, restore the last confirmed snapshot and use a persistible ID.
 
@@ -154,19 +160,19 @@ For example, `1` and `1.0` identify different participants.
 With the `:supervisor` turn policy, name the supervisor and workers from
 the initial roster. Each worker gets one slot, in the order you specify.
 You can omit observers from the rotation, or use `workers: []` to start
-with the supervisor alone taking turns. Workers added by `Session.join/2`
+with the supervisor alone taking turns. Workers added by `Session.join/3`
 enter at the end of the rotation.
 
 When writing a custom `ExAgent.Session.TurnPolicy`, capture the order you
 need from `opts[:participants]` in `init/1`. Later callbacks receive the
 current roster with live refs and metadata in `context.participants`; that
 list has no guaranteed scheduling order. Use `can_act?/3` only to check
-eligibility. A single `take_turn/3` can check the outgoing actor and then
+eligibility. A single `take_turn/4` can check the outgoing actor and then
 check the incoming actor more than once before the checkpoint. Advance a
 scheduling cursor in the policy state returned by `next_participant/2`.
 
 To observe the first turn of a session configured with `pubsub: :local`,
-subscribe before calling `Session.start/1`. This works with a generated ID.
+subscribe before calling `Session.start/2`. This works with a generated ID.
 
 ```elixir
 %{session_id: id, namespace: namespace} = ExAgent.Session.health(session)
@@ -177,10 +183,13 @@ topic = ExAgent.Event.session_topic(id, namespace)
 When the policy runs out of turns, Session clears the current
 participant, enters `:done` and publishes `:session_done`. Use
 `payload.persistence` to check whether the transition was saved. The process
-stays alive and hosts use `Session.close/1` to move it to `:closed`. Restoring a
+stays alive and hosts use `Session.close/2` to move it to `:closed`. Restoring a
 snapshot loads the saved status without publishing the transition again.
-Starting an empty round-robin session emits `:session_started` with
-`first: nil` followed by `:session_done` and returns `{:error, :no_participants}`.
+`Session.start/2` on an empty roster returns `{:error, :no_participants}` and
+leaves the session in `:created` without events or a checkpoint; join a member
+and start again. When the policy has no turn to give at start, the session
+moves to `:done`, publishes `:session_started` and `:session_done`, and the
+call returns `{:ok, :done}`.
 
 A delayed form submission can arrive when the same participant has the turn
 again. For a versioned draft, start with `%{"version" => 0, "notes" => []}`
@@ -200,8 +209,20 @@ end)
 On `:stale_state`, reload the draft for review. The session keeps the current
 participant's turn.
 
-Session mutations return `{:error, :result_unconfirmed}` when the call exits
-without a reply. The Session may still apply the change. Inspect the current
+Each Session error has one meaning. `{:error, :not_a_participant}` names an ID
+outside the roster, and `{:error, :not_your_turn}` a member the policy does
+not allow to act now. `{:error, :continuation_pending}` means a bound
+continuation still waits for `Session.complete_turn/5` or
+`Session.reconcile_turn/4`; `health.continuation_blocked` reports its
+participant and reason. `{:error, :checkpoint_pending}` means an earlier
+change is not saved yet: call `Session.checkpoint/2` first.
+
+Every mutation takes a trailing keyword list whose only option is `:timeout`,
+5000 ms by default and `:infinity` for `checkpoint/2`, `complete_turn/5` and
+`reconcile_turn/4`. `{:error, :unavailable}` means no process had that pid or
+name, so nothing was sent and the call can be repeated. A mutation returns
+`{:error, :result_unconfirmed}` when the call exits without a reply. The
+Session may still apply the change. Inspect the current
 state and revision, or restore the Session from its Store before inspecting
 them. If the Session dies abnormally, a caller linked to it must trap exits
 to receive the tuple. A callback that calls a mutation on its own Session is
@@ -213,7 +234,7 @@ to determine whether the edit is still needed before resending it.
 
 ## Add durable orchestration
 
-Start from the [coordination recipes](../development/coordination-recipes.md)
+Start from the [coordination recipes](recipes/coordination-recipes.md)
 and runnable `examples/coordination_workflows.exs`. They show versioned trusted
 definitions, input mappings, output bindings and continuation configuration.
 `Composition.run/3` requires a continuation Writer configuration; construction

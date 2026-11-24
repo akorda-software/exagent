@@ -12,8 +12,9 @@ defmodule ExAgent.OutputSchemaContractTest do
     assert %ExAgent{output_type: OptionalOutput, output_mode: :tool} =
              ExAgent.new(model: "test", output: OptionalOutput)
 
-    assert %ExAgent{output_type: OptionalOutput} =
-             ExAgent.new(model: "test", output_type: OptionalOutput)
+    assert_raise ArgumentError, "unknown or duplicate ExAgent.new options: [:output_type]", fn ->
+      ExAgent.new(model: "test", output_type: OptionalOutput)
+    end
 
     assert Enum.sort(Map.keys(Map.from_struct(%ExAgent{}))) ==
              [

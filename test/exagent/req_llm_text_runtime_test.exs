@@ -236,7 +236,7 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
     assert Agent.get(count, & &1) == 1
 
     assert :atomics.get(prices, 1) == 1
-    assert {:error, %CheckpointError{}} = Server.chat(server, "must not repeat", opts)
+    assert {:error, :checkpoint_pending} = Server.chat(server, "must not repeat", opts)
     assert :ok = Server.checkpoint(server)
     assert Agent.get(count, & &1) == 1
 
@@ -398,7 +398,7 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
       ExAgent.new(
         model: parent_model,
         tools: [delegate],
-        output_type: ComposedOutput,
+        output: ComposedOutput,
         capabilities: [Hook],
         observability: ctx.tracing,
         usage_limits: %ExAgent.UsageLimits{
@@ -458,7 +458,7 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
     assert_receive {:logical_hook, "child",
                     %Message.Part.ToolCall{tool_call_id: "child-call", args: %{"n" => 7}}}
 
-    assert {:error, %CheckpointError{}} = Server.chat(server, "blocked", opts)
+    assert {:error, :checkpoint_pending} = Server.chat(server, "blocked", opts)
     assert :ok = Server.checkpoint(server)
     assert :atomics.get(prices, 1) == 7
 

@@ -1,51 +1,50 @@
 # ExAgent Development Guidance
 
-At session start, read design sections 2.1-2.3, the roadmap board and current
-changelog/status headers; then read only the contract/source sections needed for
-the objective. Do not repeat whole-document/history reads at every checkpoint.
-Use `docs/README.md` as the index. Archived plans/prompts are evidence, not tasks.
-The current entry is `docs/prompts/continue-native.md`; the execution policy is
-`docs/development/execution-flow.md` (user decision 2026-10-01): functional objectives,
-at most one independent review, no re-review chain or routine parent reruns.
+At session start, read `docs/architecture/design.md` §2.1–2.3, the status table of
+`docs/development/roadmap.md` and the `[Unreleased]` preface of `docs/changelog.md`;
+then read only the design section and sources the objective needs. Use
+`docs/README.md` as the index. Everything under `docs/archive/` is evidence, not
+tasks; the 3.0 audit and state-of-the-art research are in
+`docs/archive/2026-11-v3-audit/`.
 
-For the v2.0.0 implementation, use `docs/development/release-scope.md` and
-`docs/development/production-acceptance.md` with roadmap R0–R9. The user explicitly
-included persisted approval/continuation (C7) on 2026-09-21, superseding its earlier
-deferral. `docs/prompts/implement-v2.md` is the prepared execution mandate; merely
-reading it does not activate implementation or authorize publication.
-The 2026-09-22 approved replan is design8.22: official stock ReqLLM only, no
-fork/vendor/patch/monkeypatch/private wire parser or Jido runtime. Preserve the
-accepted R1.2 mandatory-envelope gate; do not restart it from a dated prompt.
-Keep unproven guards intact, not another R0/Jido audit. Separate exact host counters
-from qualified normalized/estimated usage; bounded host postdecode retention and
-cleanup remain required without promising upstream hard RAM predecode. C7 remains.
-Reuse a useful implementation context; change models only on user request.
-Native orchestration has no fixed researcher/worker/reviewer chain. Give the owner
-causal edit scope, not per-file permission loops. Dispatched workers do not delegate
-or expand their task merely from reading another prompt.
+Work follows `docs/development/execution-flow.md`: functional objectives, at most
+one independent review per objective, no re-review chains or routine parent reruns.
+Give the owner causal edit scope, not per-file permission loops. Dispatched workers
+do not delegate or expand their task merely from reading another document.
+
+Current phase: the 3.0.0 contract window (roadmap K0–K9), then adoption features
+(F1–F5) and release gates (G1–G4). Breaking changes are allowed in this window when
+they follow design §2.2; group changes to one concept into one unit.
+
+Standing decisions that are not reopened without new evidence:
+
+- Official stock ReqLLM only: no fork, vendor, patch, monkeypatch, private wire
+  parser or Jido runtime. Keep the R1.2 mandatory-envelope gate.
+- Keep guards whose removal is unproven. Separate exact host counters from
+  qualified normalized or estimated usage; unknown is never zero.
+- Persisted approval/continuation (C7) never replays an unconfirmed effect;
+  uncertain outcomes are reconciled explicitly.
+- Bounded host post-decode retention and cleanup remain required; do not promise
+  upstream hard pre-decode RAM limits.
+
+General rules:
 
 - Build a high-quality, provider-extensible Elixir agent framework. Application
   examples motivate general improvements; they must not dictate domain-specific
   behavior in the library.
-- Preserve compatibility when practical. Justified breaking changes are allowed;
-  cosmetic API churn and speculative abstractions are not.
-- For contract changes, document the demonstrated problem, general benefit,
-  alternatives, observable impact, migration, and verification in
-  `docs/architecture/design.md` and `docs/changelog.md`. Follow SemVer for published contracts.
-- Consider schemas, defaults, errors, events, persisted snapshots and lifecycle
-  semantics as contracts, not only function signatures.
-- Prefer one coherent design. Compatibility layers need a concrete consumer or
-  migration need and a retirement criterion; do not add permanent duplicate modes
-  merely to avoid acknowledging a necessary breaking change.
-- Consolidate and test the foundation before expanding features. Once reviewed
-  contracts are stable, prefer additive extensions and planned deprecations.
-- Update `docs/development/roadmap.md` after a unit of work. Distinguish implemented behavior,
-  verification evidence, limitations and future goals.
-- Preserve existing worktree changes. Do not publish to Hex, bump a version,
-  commit, or modify consumer applications without an explicit request.
-- Use `apply_patch` for manual edits. For offline runtime verification use
-  `EXAGENT_OFFLINE=1 MIX_ENV=test mix test`; do not silently run paid-provider
-  tests or assume an offline suite proves real-backend compatibility.
+- Schemas, defaults, errors, events, persisted formats and lifecycle semantics are
+  contracts, not only function signatures. For a contract change, add an entry to
+  the design decision log (§12) and the migration to `docs/changelog.md`.
+- Prefer one coherent design. A compatibility layer needs a concrete consumer or
+  migration need and a retirement criterion.
+- After a unit of work, update its roadmap row and evidence, the affected design
+  section and the changelog. Distinguish implemented behavior, verification
+  evidence, limitations and future goals.
+- Preserve existing worktree changes. Do not publish to Hex, push, tag, commit or
+  modify consumer applications without an explicit request; each is a separate step.
+- Use `apply_patch` for manual edits when the tool exists. Offline verification:
+  `EXAGENT_OFFLINE=1 MIX_ENV=test mix test` or `bin/check`; never silently run
+  paid-provider tests, and do not treat the offline suite as proof of real-backend
+  compatibility.
 - For local tooling, read `docs/development/environment.md`; the shared Hex
-  incident is not permission to modify global configuration. Keep current guides
-  separate from dated records under `docs/archive/`.
+  incident is not permission to modify global configuration.

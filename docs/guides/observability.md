@@ -42,8 +42,8 @@ tracer without a running SDK. Configure the route before starting the SDK.
 This direct HTTP configuration illustrates exporter options. Direct native HTTP
 has an exporter lifecycle limitation: timeouts/shutdown can retain HTTP profiles,
 atoms or active sockets. For bounded ownership use the
-[isolated VM](../development/otlp-isolated-transport.md) or
-[Collector](../development/otlp-collector-transport.md) route.
+[isolated VM](recipes/otlp-isolated-transport.md) or
+[Collector](recipes/otlp-collector-transport.md) route.
 
 ```elixir
 import Config
@@ -381,10 +381,10 @@ end
 
 Compile this module in your application. Set `request_profile: MyApp.OpikProjection`
 in the trusted configuration of the isolated **gRPC** exporter and route its output
-through the [Collector HTTP bridge](../development/otlp-collector-transport.md)
+through the [Collector HTTP bridge](recipes/otlp-collector-transport.md)
 to Opik's endpoint. The direct stock HTTP exporter has no `request_profile` option.
 This projection is for the converter interface described in the
-[isolated transport guide](../development/otlp-isolated-transport.md).
+[isolated transport guide](recipes/otlp-isolated-transport.md).
 The 64-attribute bound rejects excessive expansion instead of silently losing data.
 The model fields populate inference usage; other operations remain general spans.
 No fake arguments or results are added to force a backend type.

@@ -154,7 +154,7 @@ defmodule ExAgent.SessionFSMContractTest do
     session = session(OpenPolicy)
     assert {:ok, _} = Session.start(session)
     assert {:error, :not_a_participant} = Session.handoff(session, "ghost")
-    assert {:error, :not_your_turn} = Session.update_state(session, "ghost", fn _ -> :bad end)
+    assert {:error, :not_a_participant} = Session.update_state(session, "ghost", fn _ -> :bad end)
     assert {:ok, "b"} = Session.handoff(session, "b")
     assert {:ok, %{ok: true}} = Session.update_state(session, "a", fn _ -> %{ok: true} end)
   end

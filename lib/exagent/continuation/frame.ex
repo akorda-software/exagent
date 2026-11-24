@@ -119,71 +119,6 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
-  defp validate_sequence(frame) do
-    with true <-
-           Record.exact?(
-             frame,
-             ~w(frame_version kind cursor run_id binding input scope children output_resolutions tool_batches authority)
-           ),
-         true <- frame["kind"] == "sequence" and Record.text?(frame["run_id"]),
-         :ok <- ExAgent.Coordination.Composition.validate_stored(frame["binding"]),
-         :ok <- ScopeLedger.validate(frame["scope"]),
-         true <- frame["scope"]["root_run_id"] === frame["run_id"],
-         true <- is_map(frame["children"]) and is_map(frame["output_resolutions"]),
-         true <- Authority.valid?(frame) and ToolEvidence.valid?(frame),
-         true <-
-           Enum.all?(frame["tool_batches"], fn {_, batch} ->
-             Map.has_key?(frame["children"], batch["run_id"])
-           end),
-         true <- sequence_prefix?(frame),
-         true <-
-           Enum.sort(Map.keys(frame["scope"]["nodes"])) ===
-             Enum.sort([frame["run_id"] | Map.keys(frame["children"])]),
-         true <-
-           Enum.all?(~w(operations batches retry_batches), fn key ->
-             Enum.all?(frame["scope"][key], &Map.has_key?(frame["children"], &1["run_id"]))
-           end),
-         true <- Enum.all?(frame["children"], fn {id, child} -> valid_step?(id, child, frame) end),
-         true <- output_coverage?(frame),
-         {:ok, normalized} <- JSON.normalize(frame),
-         true <- normalized === frame,
-         true <- byte_size(Jason.encode!(frame)) <= Record.max_bytes() do
-      :ok
-    else
-      _ -> {:error, :invalid_continuation_frame}
-    end
-  rescue
-    _ -> {:error, :invalid_continuation_frame}
-  end
-
-  defp sequence_prefix?(frame) do
-    children = frame["children"] |> Map.values() |> Enum.sort_by(& &1["link"]["index"])
-    count = length(children)
-    total = length(frame["binding"]["steps"])
-    indices = if count == 0, do: [], else: Enum.to_list(0..(count - 1))
-
-    count <= total and Enum.map(children, & &1["link"]["index"]) === indices and
-      Enum.all?(Enum.drop(children, -1), fn child ->
-        child["status"] == "completed" and is_nil(child["result_omitted"])
-      end) and
-      case frame["cursor"] do
-        "empty" ->
-          count == 0 and frame["output_resolutions"] == %{} and frame["tool_batches"] == %{}
-
-        "running" ->
-          count > 0 and List.last(children)["status"] == "running"
-
-        "between_steps" ->
-          count > 0 and count < total and List.last(children)["status"] == "completed"
-
-        "completed" ->
-          count == total and Enum.all?(children, &(&1["status"] == "completed"))
-
-        _ ->
-          false
-      end
-  end
-
   defp output_coverage?(frame) do
     Enum.all?(frame["output_resolutions"], fn {request, entry} ->
       is_map(entry) and Record.text?(request) and entry["request_id"] === request and
@@ -252,107 +187,12 @@ defmodule ExAgent.Continuation.Frame do
     _ -> {:error, :invalid_continuation_frame}
   end
 
-  def validate(%{"frame_version" => 9} = frame), do: validate_sequence(frame)
-
-  def validate(%{"frame_version" => 8} = frame) do
-    if ToolEvidence.valid?(frame),
-      do: validate(frame |> Map.delete("tool_batches") |> Map.put("frame_version", 7)),
-      else: {:error, :invalid_tool_evidence}
-  end
-
-  def validate(%{"frame_version" => 7} = frame) do
-    with true <-
-           Record.exact?(
-             frame,
-             ~w(frame_version kind cursor run_id binding input scope children output_resolutions authority)
-           ),
-         true <- is_map(frame["children"]) and is_map(frame["output_resolutions"]),
-         true <- Authority.valid?(frame),
-         true <- byte_size(Jason.encode!(frame)) <= Record.max_bytes() do
-      legacy = Map.delete(frame, "authority")
-
-      if frame["cursor"] == "empty" do
-        with true <- frame["children"] == %{} and frame["output_resolutions"] == %{},
-             do:
-               validate(
-                 legacy
-                 |> Map.drop(~w(children output_resolutions))
-                 |> Map.put("frame_version", 4)
-               )
-      else
-        if frame["output_resolutions"] == %{},
-          do: validate(legacy |> Map.delete("output_resolutions") |> Map.put("frame_version", 5)),
-          else: validate(Map.put(legacy, "frame_version", 6))
-      end
-    else
-      _ -> {:error, :invalid_composition_authority}
-    end
-  rescue
-    _ -> {:error, :invalid_composition_authority}
-  end
-
-  def validate(%{"frame_version" => 4} = frame) do
-    with true <- Record.exact?(frame, ~w(frame_version kind cursor run_id binding input scope)),
-         true <- frame["kind"] === "sequence" and frame["cursor"] === "empty",
-         true <- Record.text?(frame["run_id"]),
-         :ok <- ExAgent.Coordination.Composition.validate_stored(frame["binding"]),
-         :ok <- ScopeLedger.validate(frame["scope"]),
-         scope = frame["scope"],
-         true <- scope["root_run_id"] === frame["run_id"],
-         true <- Map.keys(scope["nodes"]) === [frame["run_id"]],
-         true <- Enum.all?(~w(operations batches retry_batches), &(scope[&1] === [])),
-         {:ok, normalized} <- JSON.normalize(frame),
-         true <- normalized === frame,
-         {:ok, _} <- JSON.encoded_result(frame),
-         true <- byte_size(Jason.encode!(frame)) <= Record.max_bytes() do
-      :ok
-    else
-      _ -> {:error, :invalid_continuation_frame}
-    end
-  end
-
-  def validate(%{"frame_version" => version} = frame) when version in [5, 6] do
-    with true <-
-           Record.exact?(
-             frame,
-             ~w(frame_version kind cursor run_id binding input scope children) ++
-               if(version == 6, do: ["output_resolutions"], else: [])
-           ),
-         true <-
-           version == 5 or
-             (is_map(frame["output_resolutions"]) and map_size(frame["output_resolutions"]) > 0),
-         true <- frame["kind"] == "sequence" and frame["cursor"] in ~w(running completed),
-         true <- Record.text?(frame["run_id"]),
-         :ok <- ExAgent.Coordination.Composition.validate_stored(frame["binding"]),
-         true <- length(frame["binding"]["steps"]) == 1,
-         :ok <- ScopeLedger.validate(frame["scope"]),
-         true <- frame["scope"]["root_run_id"] === frame["run_id"],
-         true <- is_map(frame["children"]) and map_size(frame["children"]) == 1,
-         true <-
-           Enum.sort(Map.keys(frame["scope"]["nodes"])) ==
-             Enum.sort([frame["run_id"] | Map.keys(frame["children"])]),
-         true <-
-           Enum.all?(~w(operations batches retry_batches), fn key ->
-             Enum.all?(frame["scope"][key], &(&1["run_id"] != frame["run_id"]))
-           end),
-         true <- Enum.all?(frame["children"], fn {id, child} -> valid_step?(id, child, frame) end),
-         {:ok, normalized} <- JSON.normalize(frame),
-         true <- normalized === frame,
-         true <- byte_size(Jason.encode!(frame)) <= Record.max_bytes() do
-      :ok
-    else
-      _ -> {:error, :invalid_continuation_frame}
-    end
-  rescue
-    _ -> {:error, :invalid_continuation_frame}
-  end
-
   def validate(frame) do
     with true <-
            Record.exact?(
              frame,
              fields(frame)
-           ) and frame["frame_version"] in [1, 2, 3],
+           ) and frame["frame_version"] == 3,
          :ok <- scope_version(frame),
          true <- frame["cursor"] in ~w(request response batch finish),
          true <- Record.text?(frame["run_id"]),
@@ -388,7 +228,6 @@ defmodule ExAgent.Continuation.Frame do
       @fields ++
         ["model_binding"] ++ if(Map.has_key?(frame, "children"), do: ["children"], else: [])
 
-  defp fields(%{"frame_version" => 2}), do: @fields ++ ["children"]
   defp fields(_), do: @fields
 
   defp path10?(id, root, seen, depth) do
@@ -724,20 +563,16 @@ defmodule ExAgent.Continuation.Frame do
          do: {:ok, model}
   end
 
-  defp scope_version(%{"frame_version" => 1, "scope" => %{"scope_version" => 1}}),
-    do: :ok
-
   defp scope_version(%{"frame_version" => 3, "scope" => %{"scope_version" => 1}} = frame) do
     if Map.has_key?(frame, "children"), do: {:error, :invalid_continuation_frame}, else: :ok
   end
 
   defp scope_version(%{
-         "frame_version" => version,
+         "frame_version" => 3,
          "scope" => scope,
          "run_id" => run_id,
          "children" => children
-       })
-       when version in [2, 3] do
+       }) do
     with :ok <- ScopeLedger.validate(scope),
          true <- scope["root_run_id"] === run_id and is_map(children),
          true <- Enum.sort(Map.keys(scope["nodes"])) == Enum.sort([run_id | Map.keys(children)]),
@@ -770,7 +605,7 @@ defmodule ExAgent.Continuation.Frame do
       Record.exact?(child["call"], ~w(call_id tool_name args schema_hash call_hash)) and
       Enum.all?(~w(call_id tool_name schema_hash call_hash), &Record.text?(child["call"][&1])) and
       is_map(child["call"]["args"]) and child["frame"]["run_id"] === id and
-      child["frame"]["frame_version"] in [1, 3] and not Map.has_key?(child["frame"], "children") and
+      child["frame"]["frame_version"] === 3 and not Map.has_key?(child["frame"], "children") and
       validate(child["frame"]) == :ok and
       node_scope_matches?(child["frame"]["scope"], scope, id) and
       ((child["status"] == "completed" and child["frame"]["cursor"] == "finish") or
@@ -779,231 +614,11 @@ defmodule ExAgent.Continuation.Frame do
             is_nil(child["result_omitted"]) and is_nil(child["outcome"])))
   end
 
-  defp valid_step?(id, child, root) do
-    index = if root["frame_version"] == 9, do: child["link"]["index"], else: 0
-    step = Enum.at(root["binding"]["steps"], index)
-
-    previous =
-      Enum.find_value(root["children"], fn {_, c} ->
-        if c["link"]["index"] == index - 1, do: c
-      end)
-
-    input = if index == 0, do: root["input"], else: previous["result"]
-
-    Record.exact?(
-      child,
-      ~w(parent_run_id link definition policy model_ref output_ref frame snapshot status result result_omitted)
-    ) and
-      Record.text?(id) and child["parent_run_id"] === root["run_id"] and
-      root["scope"]["nodes"][id]["parent_run_id"] === root["run_id"] and
-      Record.exact?(child["link"], ~w(kind step_id index input)) and
-      child["link"]["kind"] === "step" and child["link"]["index"] === index and
-      child["link"]["step_id"] === step["id"] and
-      (step["input_kind"] == "host" or child["link"]["input"] === input) and
-      Enum.all?(~w(definition policy model_ref output_ref), &(child[&1] === step[&1])) and
-      child["frame"]["frame_version"] === 3 and child["frame"]["run_id"] === id and
-      not Map.has_key?(child["frame"], "children") and validate(child["frame"]) == :ok and
-      node_scope_matches?(child["frame"]["scope"], root["scope"], id) and
-      Retention.marker!(child["result_omitted"]) === child["result_omitted"] and
-      (is_nil(child["result_omitted"]) or is_nil(child["result"])) and
-      ((child["status"] == "running" and root["cursor"] == "running" and is_nil(child["result"]) and
-          (root["frame_version"] != 9 or is_nil(child["result_omitted"]))) or
-         (child["status"] == "completed" and
-            (root["frame_version"] == 9 or root["cursor"] == "completed") and
-            child["frame"]["cursor"] == "finish"))
-  end
-
-  # Immutable definition/input/link boundaries are checked on every mutation,
-  # not just when a self-consistent record is decoded.
-  def step_transition(previous, current, "tool_resolution") do
-    with true <-
-           previous["frame_version"] in [8, 9] and
-             current["frame_version"] == previous["frame_version"],
-         :ok <- validate(current),
-         true <- ToolEvidence.transition?(previous, current, "tool_resolution"),
-         changes =
-           Enum.filter(current["tool_batches"], fn {key, batch} ->
-             batch !== previous["tool_batches"][key]
-           end),
-         [{key, batch}] <- changes,
-         true <-
-           is_nil(previous["tool_batches"][key]["resolution"]) and not is_nil(batch["resolution"]),
-         id = batch["run_id"],
-         expected =
-           previous
-           |> Map.put("tool_batches", current["tool_batches"])
-           |> put_in(
-             ["children", id, "frame", "tool_retries"],
-             current["children"][id]["frame"]["tool_retries"]
-           ),
-         true <- current === expected do
-      :ok
-    else
-      _ -> {:error, :invalid_tool_resolution}
-    end
-  rescue
-    _ -> {:error, :invalid_tool_resolution}
-  end
-
-  def step_transition(previous, current, "output_resolution") do
-    with :ok <- validate(current),
-         true <-
-           (previous["frame_version"] in [5, 6] and current["frame_version"] == 6) or
-             (previous["frame_version"] in [7, 8, 9] and
-                current["frame_version"] == previous["frame_version"]),
-         true <-
-           Map.drop(previous, ~w(frame_version output_resolutions)) ===
-             Map.drop(current, ~w(frame_version output_resolutions)),
-         old = Map.get(previous, "output_resolutions", %{}),
-         new = current["output_resolutions"],
-         true <- map_size(new) == map_size(old) + 1,
-         true <- Map.take(new, Map.keys(old)) === old,
-         true <- OutputResolution.addition?(previous, current) do
-      :ok
-    else
-      _ -> {:error, :invalid_output_resolution}
-    end
-  end
-
-  def step_transition(%{"frame_version" => 9} = previous, current, operation) do
-    with :ok <- validate(current),
-         true <- current["frame_version"] === 9,
-         true <- ToolEvidence.transition?(previous, current, operation),
-         true <-
-           Map.drop(previous, ~w(cursor scope children authority tool_batches)) ===
-             Map.drop(current, ~w(cursor scope children authority tool_batches)),
-         true <- authority_transition?(previous, current, operation),
-         id when is_binary(id) <- active_step_id(current),
-         child = current["children"][id] do
-      if operation == "step_input" do
-        valid =
-          previous["cursor"] in ["empty", "between_steps"] and current["cursor"] == "running" and
-            map_size(current["children"]) == map_size(previous["children"]) + 1 and
-            Map.take(current["children"], Map.keys(previous["children"])) === previous["children"] and
-            child["frame"]["run_step"] == 0 and child["frame"]["cursor"] == "request" and
-            Map.drop(current["scope"], ["nodes"]) === Map.drop(previous["scope"], ["nodes"]) and
-            Map.take(current["scope"]["nodes"], Map.keys(previous["scope"]["nodes"])) ===
-              previous["scope"]["nodes"]
-
-        if valid, do: :ok, else: {:error, :invalid_step_transition}
-      else
-        old = previous["children"][id]
-
-        mutable =
-          if operation == "step_output",
-            do: ~w(frame snapshot status result result_omitted),
-            else: ~w(frame snapshot)
-
-        terminal_cursor =
-          if map_size(current["children"]) == length(current["binding"]["steps"]),
-            do: "completed",
-            else: "between_steps"
-
-        valid =
-          previous["cursor"] == "running" and id === active_step_id(previous) and
-            Map.delete(previous["children"], id) === Map.delete(current["children"], id) and
-            Map.drop(old, mutable) === Map.drop(child, mutable) and old["status"] == "running" and
-            (old["frame"]["run_step"] != 0 or child["frame"]["run_step"] != 0 or
-               child["frame"]["model_data"] === old["frame"]["model_data"]) and
-            if(operation == "step_output",
-              do:
-                current["cursor"] == terminal_cursor and child["status"] == "completed" and
-                  old["frame"]["cursor"] in ~w(response batch) and
-                  Enum.all?(
-                    ~w(model_request_id run_step model_data),
-                    &(child["frame"][&1] === old["frame"][&1])
-                  ),
-              else: current["cursor"] == "running"
-            )
-
-        if valid, do: :ok, else: {:error, :invalid_step_transition}
-      end
-    else
-      _ -> {:error, :invalid_step_transition}
-    end
-  rescue
-    _ -> {:error, :invalid_step_transition}
-  end
-
-  def step_transition(previous, current, operation) do
-    with :ok <- validate(current),
-         true <- ToolEvidence.transition?(previous, current, operation),
-         true <-
-           Map.drop(previous, ~w(frame_version cursor scope children authority tool_batches)) ===
-             Map.drop(current, ~w(frame_version cursor scope children authority tool_batches)),
-         true <- authority_transition?(previous, current, operation),
-         [{id, child}] <- Map.to_list(current["children"]) do
-      case operation do
-        "step_input" ->
-          if ((previous["frame_version"] == 4 and current["frame_version"] == 5) or
-                (previous["frame_version"] in [7, 8] and
-                   current["frame_version"] == previous["frame_version"] and
-                   previous["cursor"] == "empty")) and
-               child["frame"]["run_step"] == 0 and current["scope"]["operations"] == [] and
-               current["cursor"] == "running", do: :ok, else: {:error, :invalid_step_transition}
-
-        _ ->
-          old = previous["children"][id]
-
-          mutable =
-            if operation == "step_output",
-              do: ~w(frame snapshot status result result_omitted),
-              else: ~w(frame snapshot)
-
-          valid =
-            previous["frame_version"] in [5, 6, 7, 8] and
-              current["frame_version"] == previous["frame_version"] and
-              Map.keys(previous["children"]) == [id] and
-              Map.drop(old, mutable) === Map.drop(child, mutable) and old["status"] == "running" and
-              (old["frame"]["run_step"] != 0 or child["frame"]["run_step"] != 0 or
-                 child["frame"]["model_data"] === old["frame"]["model_data"]) and
-              if(operation == "step_output",
-                do:
-                  current["cursor"] == "completed" and
-                    old["frame"]["cursor"] in ~w(response batch) and
-                    child["frame"]["model_request_id"] === old["frame"]["model_request_id"] and
-                    child["frame"]["run_step"] === old["frame"]["run_step"] and
-                    child["frame"]["model_data"] === old["frame"]["model_data"],
-                else: current["cursor"] == previous["cursor"]
-              )
-
-          if valid, do: :ok, else: {:error, :invalid_step_transition}
-      end
-    else
-      _ -> {:error, :invalid_step_transition}
-    end
-  rescue
-    _ -> {:error, :invalid_step_transition}
-  end
-
-  defp authority_transition?(%{"frame_version" => version} = old, current, operation)
-       when version in [7, 8, 9] do
-    original = old["authority"]
-
-    if operation == "step_input" do
-      Map.take(current["authority"], Map.keys(original)) === original
-    else
-      current["authority"] === original and
-        Enum.all?(old["children"], fn {id, child} ->
-          child["frame"]["limits"] === current["children"][id]["frame"]["limits"]
-        end)
-    end
-  end
-
-  defp authority_transition?(_, current, _), do: current["frame_version"] not in [7, 8, 9]
-
   def active_step_id(%{"frame_version" => 10} = frame) do
     frame["children"]
     |> Enum.filter(fn {_, node} -> node["link"]["kind"] == "step" end)
     |> Enum.max_by(fn {_, node} -> node["link"]["index"] end, fn -> nil end)
     |> case do
-      {id, _} -> id
-      nil -> nil
-    end
-  end
-
-  def active_step_id(frame) do
-    case Enum.max_by(frame["children"], fn {_, c} -> c["link"]["index"] end, fn -> nil end) do
       {id, _} -> id
       nil -> nil
     end
@@ -1059,7 +674,7 @@ defmodule ExAgent.Continuation.Frame do
     _ -> {:error, :invalid_step_evidence}
   end
 
-  def structural_evidence(record), do: structural_evidence_legacy(record)
+  def structural_evidence(_), do: {:error, :invalid_step_evidence}
 
   defp call_fatal_frontier11?(record) do
     root = record["execution"]["progress"]["runtime"]
@@ -1601,82 +1216,6 @@ defmodule ExAgent.Continuation.Frame do
          end))
   end
 
-  defp structural_evidence_legacy(record) do
-    root = record["execution"]["progress"]["runtime"]
-
-    with :ok <- graph_evidence(record),
-         true <- structural_approvals?(record),
-         true <- OutputResolution.coverage?(record),
-         true <- ToolEvidence.evidence?(record),
-         true <- root["cursor"] != "completed" or record["execution"]["state"] == "completed",
-         true <-
-           Enum.all?(root["children"], fn {_id, child} ->
-             case Record.snapshot(
-                    child["snapshot"],
-                    {hd(record["key"]), :agent, Enum.at(record["key"], 2)}
-                  ) do
-               {:ok, snapshot} ->
-                 case Snapshot.messages(snapshot) do
-                   {:ok, [%Message.Request{parts: parts, run_id: run_id} | _] = messages} ->
-                     run_id === child["frame"]["run_id"] and
-                       child["frame"]["first_new_message_index"] === 0 and
-                       child["snapshot"]["revision"] === child["frame"]["run_step"] and
-                       step_model_evidence?(record, child, messages) and
-                       Enum.any?(parts, fn
-                         %Message.Part.User{content: content} ->
-                           content === child["link"]["input"]
-
-                         _ ->
-                           false
-                       end)
-
-                   _ ->
-                     false
-                 end
-
-               _ ->
-                 false
-             end
-           end) do
-      :ok
-    else
-      _ -> {:error, :invalid_step_evidence}
-    end
-  rescue
-    _ -> {:error, :invalid_step_evidence}
-  end
-
-  # Global approval validity is deliberately weaker than restore admissibility:
-  # a claimed row with a partially executed approved batch is still a valid journal.
-  defp structural_approvals?(record) do
-    e = record["execution"]
-    root = e["progress"]["runtime"]
-    approvals = Map.get(e["progress"], "approvals", %{})
-
-    Enum.all?(approvals, fn {id, approval} ->
-      approval["requested_revision"] <= record["revision"] and
-        Enum.any?(record["receipts"], fn {_, receipt} ->
-          receipt["operation"] == "pause" and receipt["state"] == "pending" and
-            receipt["revision"] == approval["requested_revision"] and
-            receipt["continuation_id"] == e["continuation_id"] and
-            receipt["run_id"] == e["run_id"]
-        end) and
-        Enum.any?(root["tool_batches"] || %{}, fn {_, batch} ->
-          approval_binding?(record, batch, id, approval)
-        end)
-    end) and
-      (e["state"] != "pending" or
-         Enum.all?(approvals, fn {_, a} -> a["decision"]["action"] != "deny" end)) and
-      (e["state"] not in ~w(pending denied) or
-         match?(
-           {:ok, _},
-           approval_boundary(
-             record,
-             Map.filter(approvals, fn {_, a} -> a["run_id"] == active_step_id(root) end)
-           )
-         ))
-  end
-
   defp approval_binding?(record, batch, id, approval) do
     root = record["execution"]["progress"]["runtime"]
     child = root["children"][batch["run_id"]]
@@ -1691,262 +1230,6 @@ defmodule ExAgent.Continuation.Frame do
       Enum.any?(ToolEvidence.calls(record, batch), fn call ->
         call.tool_call_id == approval["call_id"] and call.tool_name == approval["tool_name"]
       end)
-  end
-
-  # Shared certificate for Writer's post-settle all-pending boundary and restore.
-  # Bindings contain effective post-hook arguments, not the original model args.
-  def approval_boundary(record, bindings) do
-    e = record["execution"]
-    root = e["progress"]["runtime"]
-    id = active_step_id(root)
-    child = root["children"][id]
-    leaf = child["frame"]
-    request = leaf["model_request_id"]
-    batches = Map.filter(root["tool_batches"] || %{}, fn {_, b} -> b["run_id"] == id end)
-
-    with 9 <- root["frame_version"],
-         "running" <- root["cursor"],
-         "running" <- child["status"],
-         "batch" <- leaf["cursor"],
-         1 <- leaf["run_step"],
-         true <- leaf["outcomes"] == %{} and leaf["tool_retries"] == %{},
-         true <- Retry.plans(e) == %{} and not Record.unresolved?(e),
-         [{_, batch}] <- Map.to_list(batches),
-         true <- batch["request_id"] == request,
-         nil <- batch["resolution"],
-         true <- batch["observations"] == %{},
-         true <- not Map.has_key?(root["output_resolutions"], request),
-         true <-
-           Enum.all?(e["effects"], fn {_, effect} ->
-             effect["intent"]["payload"]["run_id"] != id or effect["intent"]["kind"] == "model"
-           end),
-         true <-
-           Enum.all?(root["scope"]["operations"], fn op ->
-             op["run_id"] != id or op["id"] == ["model", request]
-           end),
-         true <- Enum.all?(root["scope"]["retry_batches"], &(&1["run_id"] != id)),
-         calls when calls != [] <- ToolEvidence.calls(record, batch),
-         true <- Enum.all?(calls, &(&1.kind == :function)),
-         true <- length(Enum.uniq_by(calls, & &1.tool_call_id)) == length(calls),
-         true <- leaf["scope"]["batches"] === %{request => length(calls)},
-         true <- is_map(bindings) and map_size(bindings) == length(calls),
-         true <-
-           Enum.all?(calls, fn call ->
-             key = journal_id(id, request, "approval", call.tool_call_id)
-             binding = bindings[key]
-             is_map(binding) and approval_binding?(record, batch, key, binding)
-           end) do
-      {:ok, calls}
-    else
-      _ -> {:error, :unsupported_composition_boundary}
-    end
-  rescue
-    _ -> {:error, :unsupported_composition_boundary}
-  end
-
-  defp step_model_evidence?(record, child, messages) do
-    frame = child["frame"]
-
-    models =
-      record["execution"]["effects"]
-      |> Map.values()
-      |> Enum.filter(
-        &(&1["intent"]["kind"] == "model" and
-            &1["intent"]["payload"]["run_id"] == frame["run_id"])
-      )
-      |> Enum.sort_by(& &1["intent"]["payload"]["step"])
-
-    count = length(models)
-    positions = Enum.map(models, & &1["intent"]["payload"]["step"])
-    expected = if count == 0, do: [], else: Enum.to_list(1..count)
-
-    confirmed =
-      Enum.filter(
-        models,
-        &(&1["state"] == "confirmed" and &1["outcome"]["status"] == "succeeded")
-      )
-
-    response_indices = for {%Message.Response{}, index} <- Enum.with_index(messages), do: index
-
-    frame["run_step"] === count and frame["scope"]["requests"] === count and
-      positions === expected and
-      response_indices === Enum.map(confirmed, & &1["intent"]["payload"]["history_index"]) and
-      Enum.all?(
-        Enum.drop(models, -1),
-        &(&1 in confirmed and &1["outcome"]["data"]["state_available"])
-      ) and
-      step_cursor_evidence?(frame, List.last(models), messages, child["status"]) and
-      OutputResolution.evidence?(record, child, messages, confirmed) and
-      step_batch_evidence?(record, frame, messages, confirmed) and
-      step_tool_evidence?(record, frame, messages, confirmed) and
-      Enum.all?(confirmed, fn effect ->
-        response = Enum.at(messages, effect["intent"]["payload"]["history_index"])
-        data = effect["outcome"]["data"]
-
-        match?(%Message.Response{}, response) and Outcome.model_valid?(data) and
-          Outcome.hash(Message.to_json([response])) == {:ok, data["response_hash"]}
-      end)
-  end
-
-  defp step_batch_evidence?(record, frame, messages, models) do
-    resolutions = Map.get(record["execution"]["progress"]["runtime"], "output_resolutions", %{})
-
-    expected =
-      for model <- models,
-          request = model["intent"]["call_id"],
-          index = model["intent"]["payload"]["history_index"],
-          calls = Message.Response.tool_calls(Enum.at(messages, index)),
-          calls != [],
-          not Map.has_key?(resolutions, request),
-          index < length(messages) - 1 or
-            (request == frame["model_request_id"] and frame["cursor"] == "batch"),
-          into: %{},
-          do: {request, length(calls)}
-
-    frame["scope"]["batches"] === expected
-  end
-
-  defp step_tool_evidence?(record, frame, messages, models) do
-    # Bind results to the request that introduced the call, not just a reusable
-    # provider call ID. Confirmed batch outcomes may precede message history.
-    {_, evidence} =
-      Enum.reduce(Enum.with_index(messages), {nil, %{}}, fn
-        {%Message.Response{} = response, index}, {_, evidence} ->
-          model = Enum.find(models, &(&1["intent"]["payload"]["history_index"] == index))
-          request = model["intent"]["call_id"]
-          {{request, Message.Response.tool_calls(response)}, evidence}
-
-        {%Message.Request{parts: parts}, _}, {batch, evidence} ->
-          evidence =
-            Enum.reduce(parts, evidence, fn
-              %module{tool_call_id: id} = part, acc
-              when module in [Message.Part.ToolReturn, Message.Part.Retry] and not is_nil(id) ->
-                {request, calls} = batch
-                call = Enum.find(calls, &(&1.tool_call_id == part.tool_call_id))
-                true = not is_nil(call)
-                key = {request, part.tool_call_id}
-                false = Map.has_key?(acc, key)
-                Map.put(acc, key, {call, Outcome.encode(part), :history})
-
-              _, acc ->
-                acc
-            end)
-
-          {batch, evidence}
-      end)
-
-    evidence =
-      Enum.reduce(frame["outcomes"], evidence, fn {id, bytes}, acc ->
-        request = frame["model_request_id"]
-        model = Enum.find(models, &(&1["intent"]["call_id"] == request))
-        response = Enum.at(messages, model["intent"]["payload"]["history_index"])
-        call = Enum.find(Message.Response.tool_calls(response), &(&1.tool_call_id == id))
-        true = not is_nil(call)
-        false = Map.has_key?(acc, {request, id})
-        Map.put(acc, {request, id}, {call, bytes, :batch})
-      end)
-
-    matched =
-      Enum.map(evidence, fn {{request, id}, {call, bytes, source}} ->
-        effect_id =
-          Retry.active_id(record["execution"], journal_id(frame["run_id"], request, "tool", id))
-
-        effect = record["execution"]["effects"][effect_id]
-        own = %{frame | "model_request_id" => request, "outcomes" => %{id => bytes}}
-
-        if OutputResolution.matches?(record, frame["run_id"], request, id, bytes) do
-          true = source == :history and is_nil(effect)
-          nil
-        else
-          true = journal_matches?(effect, call, bytes, own, record)
-          true = source == :batch or effect["outcome"]["data"]["phase"] == "final"
-          effect_id
-        end
-      end)
-
-    calls =
-      for model <- models,
-          response = Enum.at(messages, model["intent"]["payload"]["history_index"]),
-          call <- Message.Response.tool_calls(response),
-          into: %{},
-          do:
-            {journal_id(frame["run_id"], model["intent"]["call_id"], "tool", call.tool_call_id),
-             call}
-
-    Enum.all?(record["execution"]["effects"], fn {id, effect} ->
-      intent = effect["intent"]
-
-      if intent["kind"] == "tool" and
-           tool_belongs_to?(record, id, intent, frame["run_id"], models) do
-        call = calls[Retry.canonical_id(record["execution"], id)]
-        payload = intent["payload"]
-
-        not is_nil(call) and payload["tool_name"] === call.tool_name and
-          Outcome.call_hash(call) == {:ok, payload["call_hash"]} and
-          payload["schema_hash"] ===
-            ToolEvidence.schema(
-              record,
-              frame["run_id"],
-              payload["model_request_id"] || request_for_effect(record, id),
-              call.tool_name,
-              frame["selected_tools"][call.tool_name]
-            ) and
-          (effect["state"] != "confirmed" or Retry.retired?(record["execution"], id) or
-             id in matched)
-      else
-        true
-      end
-    end)
-  end
-
-  defp tool_belongs_to?(record, id, intent, run, models) do
-    canonical = Retry.canonical_id(record["execution"], id)
-
-    Enum.any?(models, fn model ->
-      canonical == journal_id(run, model["intent"]["call_id"], "tool", intent["call_id"])
-    end)
-  end
-
-  defp step_cursor_evidence?(frame, nil, messages, status) do
-    frame["cursor"] == "request" and is_nil(frame["model_request_id"]) and
-      status == "running" and length(messages) == 1 and frame["outcomes"] == %{}
-  end
-
-  defp step_cursor_evidence?(frame, effect, messages, status) do
-    intent = effect["intent"]
-    data = effect["outcome"]["data"]
-    succeeded = effect["state"] == "confirmed" and effect["outcome"]["status"] == "succeeded"
-    index = intent["payload"]["history_index"]
-
-    hash =
-      if succeeded and data["state_available"],
-        do: data["model_state_hash"],
-        else: intent["payload"]["request_data"]["model_state_hash"]
-
-    frame["model_request_id"] === intent["call_id"] and
-      Record.digest(frame["model_data"]) == {:ok, hash} and
-      case frame["cursor"] do
-        "request" ->
-          status == "running" and frame["outcomes"] == %{} and
-            not Map.has_key?(frame["scope"]["batches"], frame["model_request_id"]) and
-            ((not succeeded and index === length(messages)) or
-               (succeeded and data["state_available"] == false and index === length(messages) - 1))
-
-        "response" ->
-          succeeded and data["state_available"] and index === length(messages) - 1 and
-            not Map.has_key?(frame["scope"]["batches"], frame["model_request_id"]) and
-            frame["outcomes"] == %{} and status == "running"
-
-        "batch" ->
-          succeeded and data["state_available"] and index === length(messages) - 1 and
-            Message.Response.tool_calls(List.last(messages)) != [] and status == "running" and
-            frame["scope"]["batches"][frame["model_request_id"]] ===
-              length(Message.Response.tool_calls(List.last(messages)))
-
-        "finish" ->
-          succeeded and data["state_available"] and status == "completed" and
-            open_calls(messages) == []
-      end
   end
 
   defp node_scope_matches?(own, scope, id) do
@@ -2053,22 +1336,6 @@ defmodule ExAgent.Continuation.Frame do
       else: {:error, :invalid_composition_node}
   end
 
-  def validate_child_binding(
-        %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 9} = root}}},
-        id
-      ) do
-    if id === active_step_id(root), do: validate(root), else: {:error, :invalid_step_binding}
-  end
-
-  def validate_child_binding(
-        %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => version}}}} = record,
-        id
-      )
-      when version in [5, 6, 7, 8] do
-    root = record["execution"]["progress"]["runtime"]
-    if valid_step?(id, root["children"][id], root), do: :ok, else: {:error, :invalid_step_binding}
-  end
-
   def validate_child_binding(record, id) do
     runtime = record["execution"]["progress"]["runtime"]
     child = runtime["children"][id]
@@ -2161,13 +1428,8 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
-  def restore_scope(scope, %{"scope" => %{"scope_version" => 1} = data}),
-    do: ExecutionScope.restore(scope, data)
-
   def restore_scope(scope, %{"scope" => %{"scope_version" => 2} = data}),
     do: ExecutionScope.restore_tree(scope, data)
-
-  def export_scope(scope, %{"scope" => %{"scope_version" => 1}}), do: ExecutionScope.export(scope)
 
   def export_scope(scope, %{"scope" => %{"scope_version" => 2}}),
     do: ExecutionScope.export_tree(scope)
@@ -2189,7 +1451,7 @@ defmodule ExAgent.Continuation.Frame do
   # record before projecting a leaf; it never changes the persisted record format.
   def restore_composition_node(state, record, config, id) do
     with :ok <- Record.validate(record, {config.store.namespace, :agent, config.id}),
-         %{"frame_version" => version} when version in [7, 8, 9, 10, 11] <-
+         %{"frame_version" => version} when version in [10, 11] <-
            record["execution"]["progress"]["runtime"],
          :ok <- validate_child_data(record, id) do
       restore_node(state, child_record(record, id), config)
@@ -2368,10 +1630,7 @@ defmodule ExAgent.Continuation.Frame do
     ids = MapSet.new([root | Map.keys(children)])
     scope = runtime["scope"]
 
-    operations =
-      if scope["scope_version"] == 1,
-        do: Enum.map(scope["operations"], &Map.put(&1, "run_id", root)),
-        else: scope["operations"]
+    operations = scope["operations"]
 
     requests =
       for op <- operations,
@@ -2403,16 +1662,7 @@ defmodule ExAgent.Continuation.Frame do
                  Enum.any?(models, fn {_, effect} ->
                    effect["intent"]["call_id"] == request and
                      effect["intent"]["payload"]["run_id"] == op["run_id"]
-                 end) or
-                   (runtime["frame_version"] == 1 and
-                      match?(
-                        %{"cursor" => "request", "model_request_id" => ^request},
-                        node(runtime, op["run_id"])
-                      )) or
-                   Enum.any?(
-                     Map.get(record["execution"]["progress"], "legacy_model_admissions", []),
-                     &(&1 === %{"run_id" => op["run_id"], "request_id" => request})
-                   )
+                 end)
 
                ["tool", request, call] ->
                  MapSet.member?(tools, {op["run_id"], request, call})
@@ -2798,14 +2048,7 @@ defmodule ExAgent.Continuation.Frame do
         effect["intent"]["call_id"] === call.tool_call_id and
         payload["tool_name"] === call.tool_name and
         payload["call_hash"] === call_hash and
-        payload["schema_hash"] ===
-          ToolEvidence.schema(
-            record,
-            frame["run_id"],
-            frame["model_request_id"],
-            call.tool_name,
-            frame["selected_tools"][call.tool_name]
-          ) and
+        payload["schema_hash"] === frame["selected_tools"][call.tool_name] and
         part.tool_name === call.tool_name and
         effect["outcome"]["status"] === Atom.to_string(part.status) and
         Outcome.valid?(data) and Outcome.hash(bytes) == {:ok, data["result_hash"]}
@@ -2826,14 +2069,6 @@ defmodule ExAgent.Continuation.Frame do
   end
 
   defp journal_matches?(_, _, _, _, _), do: false
-
-  defp request_for_effect(record, id) do
-    root = record["execution"]["progress"]["runtime"]
-
-    Enum.find_value(Map.get(root, "tool_batches", %{}), fn {_, batch} ->
-      if Map.has_key?(batch["observations"], id), do: batch["request_id"]
-    end)
-  end
 
   defp delegation_matches?(record, frame, call, bytes) do
     runtime = tree_runtime(record)
@@ -2952,7 +2187,7 @@ defmodule ExAgent.Continuation.Frame do
         } = record,
         config
       )
-      when map_size(effects) == 0 and version in [1, 2] do
+      when map_size(effects) == 0 and version == 2 do
     with true <- valid_abort?(frame),
          true <- frame["run_id"] === record["execution"]["run_id"],
          true <-
@@ -3002,11 +2237,9 @@ defmodule ExAgent.Continuation.Frame do
   defp load_model(_, _, _), do: {:error, :model_checkpoint_codec_required}
 
   def valid_abort?(frame) do
-    fields =
-      ~w(abort_frame_version run_id model_data) ++
-        if(frame["abort_frame_version"] == 2, do: ["model_binding"], else: [])
+    fields = ~w(abort_frame_version run_id model_data model_binding)
 
-    frame["abort_frame_version"] in [1, 2] and Record.exact?(frame, fields) and
+    frame["abort_frame_version"] == 2 and Record.exact?(frame, fields) and
       byte_size(Jason.encode!(Map.get(frame, "model_binding"))) <= 4096
   rescue
     _ -> false

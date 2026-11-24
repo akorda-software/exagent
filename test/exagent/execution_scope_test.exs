@@ -324,22 +324,16 @@ defmodule ExAgent.ExecutionScopeTest do
         }
     }
 
+    message = "invalid run option :permissions: expected an ExAgent.Permissions"
+
     for permissions <- [false, %{default: :deny}] do
-      assert {:error,
-              %RunError{
-                reason: :invalid_execution_scope_options,
-                partial: %{request_count: 0}
-              }} = ExAgent.run(child, "go", permissions: permissions)
+      assert_raise ArgumentError, message, fn ->
+        ExAgent.run(child, "go", permissions: permissions)
+      end
 
-      agent = parent(child, ["delegate"], [], permissions: permissions)
-
-      assert {:error,
-              %RunError{
-                reason:
-                  {:tool_execution_failed, "delegate",
-                   %RunError{reason: :invalid_execution_scope_options}},
-                partial: %{request_count: 1}
-              }} = ExAgent.run(agent, "go")
+      assert_raise ArgumentError, String.replace(message, "run", "delegation_tool"), fn ->
+        parent(child, ["delegate"], [], permissions: permissions)
+      end
 
       refute_received :model_requested
       refute_received :effect
@@ -443,13 +437,13 @@ defmodule ExAgent.ExecutionScopeTest do
     model = %Controlled{owner: self()}
     agent = ExAgent.new(model: model, usage_limits: %UsageLimits{max_budget_cents: 10})
 
-    for opts <- [
-          [],
-          [estimate_cost: :invalid]
-        ] do
-      assert {:error, %RunError{}} = ExAgent.run(agent, "go", opts)
-      refute_receive {:model_started, _, _, _}
+    assert {:error, %RunError{}} = ExAgent.run(agent, "go")
+
+    assert_raise ArgumentError, ~r/option :estimate_cost: expected a function/, fn ->
+      ExAgent.run(agent, "go", estimate_cost: :invalid)
     end
+
+    refute_receive {:model_started, _, _, _}
 
     for estimator <- [fn _ -> -1 end, fn _ -> :unknown end, fn _ -> raise "bad estimator" end] do
       assert {:error, %RunError{partial: partial}} =
@@ -663,17 +657,25 @@ defmodule ExAgent.ExecutionScopeTest do
   end
 
   test "native counter and concurrency constraints reject before model invocation" do
-    for {limits, opts} <- [
-          {%UsageLimits{request_limit: -1}, []},
-          {%UsageLimits{tool_calls_limit: 1.5}, []},
-          {%UsageLimits{max_budget_cents: -0.1}, []},
-          {nil, [max_concurrent_requests: 0]},
-          {nil, [deadline: "later"]}
+    model = %Controlled{owner: self()}
+
+    for limits <- [
+          %UsageLimits{request_limit: -1},
+          %UsageLimits{tool_calls_limit: 1.5},
+          %UsageLimits{max_budget_cents: -0.1}
         ] do
-      agent = ExAgent.new(model: %Controlled{owner: self()}, usage_limits: limits)
-      assert {:error, %RunError{}} = ExAgent.run(agent, "go", opts)
-      refute_receive {:model_started, _, _, _}
+      assert_raise ArgumentError, ~r/^invalid ExAgent.new option :usage_limits/, fn ->
+        ExAgent.new(model: model, usage_limits: limits)
+      end
     end
+
+    for opts <- [[max_concurrent_requests: 0], [deadline: "later"]] do
+      assert_raise ArgumentError, ~r/^invalid run option/, fn ->
+        ExAgent.run(ExAgent.new(model: model), "go", opts)
+      end
+    end
+
+    refute_receive {:model_started, _, _, _}
   end
 
   test "fractional cent pricing preserves small operations and uses cents per thousand" do

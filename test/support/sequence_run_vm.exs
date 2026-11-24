@@ -39,10 +39,16 @@ config = %{
   on_writer: fn _ -> raise "no claim" end
 }
 
-reference = %{id: "run", record_id: record["record_id"], revision: record["revision"]}
+reference = %{
+  version: 1,
+  id: "run",
+  record_id: record["record_id"],
+  revision: record["revision"],
+  run_id: record["execution"]["run_id"]
+}
 
 {:ok, projected} =
-  ExAgent.resume_composition_step(definition, reference,
+  Composition.resume(definition, reference,
     continuation: config,
     root_options: [estimate_cost: fn _, _ -> raise "no estimator" end]
   )

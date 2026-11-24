@@ -24,17 +24,8 @@ defmodule ExAgent.Memory.Files do
   def root, do: @root
 
   @doc false
-  @spec run(
-          files(),
-          map(),
-          limits(),
-          boolean() | %{read_only: boolean(), overwrite_on_create: boolean()}
-        ) ::
+  @spec run(files(), map(), limits(), %{read_only: boolean(), overwrite_on_create: boolean()}) ::
           {:read, String.t()} | {:write, files(), String.t()} | {:error, String.t()}
-  # Tools created before the policy included overwrite_on_create pass a boolean.
-  def run(files, args, limits, read_only) when is_boolean(read_only),
-    do: run(files, args, limits, %{read_only: read_only, overwrite_on_create: true})
-
   def run(files, %{"command" => "view"} = args, _limits, _policy), do: view(files, args)
 
   def run(_files, %{"command" => command}, _limits, %{read_only: true}) when is_binary(command),

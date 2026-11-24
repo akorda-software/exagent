@@ -91,7 +91,7 @@ defmodule ExAgent.SessionPersistenceTest do
           Session.TurnPolicy.SupervisorPolicy.init([participants: participants] ++ policy)
         end
 
-        assert {:error, {:restore_failed, {:policy_exception, ArgumentError}}} =
+        assert {:error, {:policy_exception, ArgumentError}} =
                  Session.start_link(Keyword.put(opts, :policy, {:supervisor, policy}))
 
         assert {:error, :not_found} = Store.load_session_snapshot(store, "roster")
@@ -125,7 +125,9 @@ defmodule ExAgent.SessionPersistenceTest do
       {:ok, supervisor} = Supervisor.start_link([{Session, opts}], strategy: :one_for_one)
 
       try do
-        [{Session, first, :worker, _}] = Supervisor.which_children(supervisor)
+        [{{:exagent_session, "session_" <> _} = child, first, :worker, _}] =
+          Supervisor.which_children(supervisor)
+
         assert {:ok, "x"} = Session.start(first)
         assert {:ok, _, "y"} = Session.take_turn(first, "x", fn _ -> {:ok, %{"count" => 1}} end)
         %{session_id: id, emitter_id: first_emitter} = Session.health(first)
@@ -134,8 +136,9 @@ defmodule ExAgent.SessionPersistenceTest do
         assert :ok = Session.join(first, id: "z")
         assert {:ok, saved} = Store.load_session_snapshot(opts[:store], id)
 
-        :ok = Supervisor.terminate_child(supervisor, Session)
-        {:ok, replacement} = Supervisor.restart_child(supervisor, Session)
+        assert child == {:exagent_session, id}
+        :ok = Supervisor.terminate_child(supervisor, child)
+        {:ok, replacement} = Supervisor.restart_child(supervisor, child)
         assert Session.status(replacement) == :running
         assert Session.current(replacement) == "y"
         assert Session.read_state(replacement) == %{"count" => 1}
@@ -224,8 +227,9 @@ defmodule ExAgent.SessionPersistenceTest do
       for invalid_id <- invalid_ids do
         invalid_opts = Keyword.put(opts, :participants, [Participant.new(id: invalid_id)])
 
-        assert {:error, {:restore_failed, :invalid_participants}} =
-                 Session.start_link(invalid_opts)
+        assert_raise ArgumentError, ~r/^invalid Session option :participants:/, fn ->
+          Session.start_link(invalid_opts)
+        end
       end
 
       assert {:error, :not_found} = Store.load_session_snapshot(@ets, id)

@@ -7,6 +7,8 @@ defmodule ExAgent.MemoryTest do
   alias ExAgent.Models.Test, as: TestModel
 
   @limits %{max_file_bytes: 1_000, max_total_bytes: 2_000, max_files: 5}
+  @writable %{read_only: false, overwrite_on_create: true}
+  @read_only %{read_only: true, overwrite_on_create: true}
 
   setup do
     name = :"memory_#{System.unique_integer([:positive])}"
@@ -21,7 +23,7 @@ defmodule ExAgent.MemoryTest do
     tool.call.(%ExAgent.RunContext{deps: %{user: "1"}}, args)
   end
 
-  defp run(files, args), do: Files.run(files, args, @limits, false)
+  defp run(files, args), do: Files.run(files, args, @limits, @writable)
 
   describe "commands" do
     defmodule ConcurrentCreator do
@@ -600,24 +602,24 @@ defmodule ExAgent.MemoryTest do
       files = %{"/memories/log" => "雪"}
       create = fn text -> %{"command" => "create", "path" => path, "file_text" => text} end
       limits = %{max_file_bytes: 2, max_files: 2, max_total_bytes: 5}
-      assert {:write, %{^path => "é"}, _} = Files.run(files, create.("é"), limits, false)
+      assert {:write, %{^path => "é"}, _} = Files.run(files, create.("é"), limits, @writable)
 
       all_exceeded = %{max_file_bytes: 1, max_files: 1, max_total_bytes: 1}
 
       assert {:error, "A memory file may hold at most " <> _} =
-               Files.run(files, create.("é"), all_exceeded, false)
+               Files.run(files, create.("é"), all_exceeded, @writable)
 
       assert {:error, "Memory may hold at most " <> _} =
-               Files.run(files, create.(""), all_exceeded, false)
+               Files.run(files, create.(""), all_exceeded, @writable)
 
       assert {:error, "Memory is full: 5 of 4 bytes." <> _} =
-               Files.run(files, create.("é"), %{limits | max_total_bytes: 4}, false)
+               Files.run(files, create.("é"), %{limits | max_total_bytes: 4}, @writable)
 
       for text <- ["雪", "abc", "é"] do
         overwrite = Map.put(create.(text), "path", "/memories/log")
 
         assert {:write, %{"/memories/log" => ^text}, _} =
-                 Files.run(files, overwrite, all_exceeded, false)
+                 Files.run(files, overwrite, all_exceeded, @writable)
       end
     end
 
@@ -638,7 +640,7 @@ defmodule ExAgent.MemoryTest do
             # Keep temporary binary references visible until the allocation check.
             Process.flag(:min_heap_size, 100_000)
             :erlang.garbage_collect()
-            {:error, reason} = Files.run(files, Map.put(edit, "path", path), caps, false)
+            {:error, reason} = Files.run(files, Map.put(edit, "path", path), caps, @writable)
             {:binary, bins} = Process.info(self(), :binary)
             {reason, for({_, size, _} <- bins, size > byte_size(text), do: size)}
           end)
@@ -661,7 +663,12 @@ defmodule ExAgent.MemoryTest do
                })
 
       assert {:error, "Memory is read-only" <> _} =
-               Files.run(%{}, %{"command" => "delete", "path" => "/memories/a.md"}, @limits, true)
+               Files.run(
+                 %{},
+                 %{"command" => "delete", "path" => "/memories/a.md"},
+                 @limits,
+                 @read_only
+               )
 
       # Even if a call bypasses schema validation, writes are refused.
       assert {:ok, "Error: Memory is read-only" <> _} =
@@ -1034,19 +1041,14 @@ defmodule ExAgent.MemoryTest do
 
     test "a stale backend write cannot replace the first record after an owner restart",
          %{memory: {mod, table}} do
-      # Exercise a live upgrade from the table owner's previous state format.
-      :sys.replace_state(table, fn ^table ->
-        :ets.insert(table, {"s", 1, %{"/memories/legacy" => "old"}})
-        {table, 1}
-      end)
-
-      assert {:ok, before_restart} = mod.store(table, "s", 1, %{"/memories/a" => "before"})
+      assert {:ok, first} = mod.store(table, "s", 0, %{"/memories/first" => "old"})
+      assert {:ok, before_restart} = mod.store(table, "s", first, %{"/memories/a" => "before"})
       stop_supervised!({mod, table})
       start_supervised!({mod, name: table})
       fresh = %{"/memories/a" => "after"}
       assert {:ok, current} = mod.store(table, "s", 0, fresh)
 
-      for stale <- [1, before_restart] do
+      for stale <- [first, before_restart] do
         assert {:error, :conflict} = mod.store(table, "s", stale, %{})
       end
 
@@ -1418,7 +1420,10 @@ defmodule ExAgent.MemoryTest do
     end
 
     test "invalid options raise" do
-      assert_raise KeyError, fn -> Memory.tool(:ets, []) end
+      assert_raise ArgumentError, "missing required Memory.tool options: [:scope]", fn ->
+        Memory.tool(:ets, [])
+      end
+
       assert_raise ArgumentError, fn -> Memory.tool(:ets, scope: :user) end
       assert_raise ArgumentError, fn -> Memory.tool(:ets, scope: "s", max_files: 0) end
       assert_raise ArgumentError, fn -> Memory.tool(:ets, scope: "s", read_only: "no") end

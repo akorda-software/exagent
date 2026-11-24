@@ -32,13 +32,15 @@ defmodule ExAgent.MCP.StreamableHTTP do
   ]
   @reserved ~w(accept content-type content-length host connection transfer-encoding mcp-session-id mcp-protocol-version last-event-id)
 
+  @doc false
+  def option_keys, do: [:url, :finch, :headers | Keyword.keys(@limits)]
+
   def config(opts) do
     url = opts[:url]
     headers = Keyword.get(opts, :headers, [])
     config = Map.new(@limits, fn {key, default} -> {key, Keyword.get(opts, key, default)} end)
 
     with true <- is_binary(url) and byte_size(url) <= 8_192,
-         true <- Keyword.get(opts, :protocol_version, "2025-06-18") == "2025-06-18",
          %URI{scheme: scheme, host: host, userinfo: nil, fragment: nil} <- URI.parse(url),
          true <- scheme in ["http", "https"] and is_binary(host) and host != "",
          true <- is_atom(opts[:finch]) and not is_nil(opts[:finch]),

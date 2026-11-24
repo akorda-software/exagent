@@ -62,17 +62,33 @@ defmodule ExAgent.Skill do
         content: "1. List user-visible changes first..."
       )
 
-  Either `:content` or `:path` is required.
+  `:name` and `:description` are required, and either `:content` or `:path`.
+  Unknown, duplicate or missing options raise `ArgumentError`, which names the
+  invalid option without its value.
   """
   @spec new(keyword()) :: t()
-  def new(opts) when is_list(opts) do
-    skill = struct!(__MODULE__, opts)
+  def new(opts) do
+    skill = ExAgent.Options.struct!(__MODULE__, opts, "Skill", [:name, :description])
 
     case build(skill) do
-      {:ok, skill} -> skill
-      {:error, reason} -> raise ArgumentError, "invalid skill: #{inspect(reason)}"
+      {:ok, skill} ->
+        skill
+
+      {:error, {:invalid_name, _}} ->
+        invalid!(:name, "lowercase letters and digits in hyphen-separated words, up to 64")
+
+      {:error, reason} when reason in [:missing_description, :description_too_long] ->
+        invalid!(:description, "a non-blank UTF-8 string of up to 1024 characters")
+
+      {:error, :missing_content} ->
+        invalid!(:content, "UTF-8 instructions, or a :path to a skill directory")
+
+      {:error, :invalid_tools} ->
+        invalid!(:tools, "a list of %ExAgent.Tool{} structs")
     end
   end
+
+  defp invalid!(key, expected), do: ExAgent.Options.invalid!("Skill", key, expected)
 
   @doc """
   Parse the text of a `SKILL.md` into a skill whose `:content` is its body.

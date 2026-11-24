@@ -2,7 +2,7 @@
 
 > **Relevo histórico de una sesión terminada.** Las órdenes de ejecución y el
 > backlog nocturno de este documento no se reactivan al leerlo. El
-> [relevo vigente](../../development/handoff.md) resume el estado y las restricciones
+> [relevo vigente](../2026-v2-development/handoff.md) resume el estado y las restricciones
 > actuales. Los nombres de archivos antiguos se conservan como parte del registro.
 
 ## Cierre del alcance nocturno local — 2026-09-10

@@ -3,7 +3,7 @@
 Inventario **de la base `69c2747`, antes de las mejoras**. No es un contador vivo.
 Dos lecturas completas independientes por área; los dictámenes se aplican a
 familias concretas, no autorizan borrar archivos. Síntesis y cambios finales en
-[auditoría mantenida](../development/testing-audit.md).
+[auditoría mantenida](2026-v2-development/testing-audit.md).
 
 ## Tests raíz: 70 archivos, 648 casos generados
 

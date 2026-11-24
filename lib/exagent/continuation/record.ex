@@ -1,14 +1,14 @@
 defmodule ExAgent.Continuation.Record do
-  @moduledoc """
-  Experimental, data-only continuation envelope. Existing snapshot codecs remain
-  authoritative for history and qualified usage. No stored value resolves a module,
-  template, credential or callable. Application JSON must already be secret-free.
-
-  Records are bounded to 8 MiB encoded JSON, 256 effect entries and 1024 receipts,
-  reserving minimal cleanup receipts/bytes before admitting further work.
-  Receipts live until the whole terminal record is explicitly deleted; reaching a
-  bound rejects a write rather than evicting idempotency evidence.
-  """
+  @moduledoc false
+  # Data-only continuation envelope. Existing snapshot codecs remain
+  # authoritative for history and qualified usage. No stored value resolves a
+  # module, template, credential or callable. Application JSON must already be
+  # secret-free.
+  #
+  # Records are bounded to 8 MiB encoded JSON, 256 effect entries and 1024
+  # receipts, reserving minimal cleanup receipts/bytes before admitting further
+  # work. Receipts live until the whole terminal record is explicitly deleted;
+  # reaching a bound rejects a write rather than evicting idempotency evidence.
   alias ExAgent.{RuntimeIdentity, Tool.JSON}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
@@ -34,10 +34,11 @@ defmodule ExAgent.Continuation.Record do
     }
   end
 
-  def key({namespace, kind, id}) when kind in [:agent, :session] do
+  # Atomic records are agent-keyed; session snapshots never use this envelope.
+  def key({namespace, :agent, id}) do
     with true <- text?(namespace) and text?(id),
-         {:ok, encoded} <- RuntimeIdentity.key(namespace, kind, id) do
-      {:ok, {kind, encoded}}
+         {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
+      {:ok, {:agent, encoded}}
     else
       _ -> {:error, :invalid_record_key}
     end
@@ -48,13 +49,8 @@ defmodule ExAgent.Continuation.Record do
 
   def snapshot_data(%Snapshot{} = snapshot), do: Jason.decode!(Snapshot.serialize(snapshot))
 
-  def snapshot_data(%SessionSnapshot{} = snapshot),
-    do: Jason.decode!(SessionSnapshot.serialize(snapshot))
-
-  def snapshot(data, {_, kind, id}) when is_map(data) do
-    codec = if kind == :agent, do: Snapshot, else: SessionSnapshot
-
-    with {:ok, snapshot} <- codec.deserialize(Jason.encode!(data)),
+  def snapshot(data, {_, :agent, id}) when is_map(data) do
+    with {:ok, snapshot} <- Snapshot.deserialize(Jason.encode!(data)),
          do: validate_decoded_snapshot(snapshot, id)
   rescue
     _ -> {:error, :invalid_snapshot}
@@ -172,8 +168,7 @@ defmodule ExAgent.Continuation.Record do
   defp structural_consistent?(%{"record_version" => 2} = r),
     do:
       ExAgent.Continuation.StructuralSnapshot.consistent?(r["snapshot"], r["execution"]) and
-        (r["execution"]["progress"]["runtime"]["frame_version"] == 4 or
-           ExAgent.Continuation.Frame.structural_evidence(r) == :ok)
+        ExAgent.Continuation.Frame.structural_evidence(r) == :ok
 
   defp structural_consistent?(_), do: true
 
@@ -716,46 +711,8 @@ defmodule ExAgent.Continuation.Record do
   def execution?(%{"progress" => %{"runtime" => %{"frame_version" => durable_version}}})
       when durable_version in [10, 11], do: false
 
-  def execution?(%{"execution_version" => 2, "kind" => "composition"} = e) do
-    fields = (@execution_fields -- ~w(request_id model_ref)) ++ ["kind"]
-    stepped? = get_in(e, ["progress", "runtime", "frame_version"]) in [5, 6, 7, 8, 9]
-
-    progress_fields =
-      ~w(runtime active_budget) ++
-        if(Map.has_key?(e["progress"] || %{}, "approvals"), do: ["approvals"], else: []) ++
-        if(Map.has_key?(e["progress"] || %{}, "outcome_usage_reserve"),
-          do: ["outcome_usage_reserve"],
-          else: []
-        )
-
-    exact?(e, fields) and Enum.all?(~w(continuation_id run_id), &text?(e[&1])) and
-      Enum.all?(~w(definition policy), &reference?(e[&1])) and
-      e["state"] in if(stepped?,
-        do:
-          if(e["progress"]["runtime"]["frame_version"] == 9,
-            do: ~w(ready claimed pending denied uncertain cancelled expired completed),
-            else: ~w(ready claimed uncertain cancelled expired completed)
-          ),
-        else: ~w(ready claimed cancelled expired)
-      ) and counter?(e["fence"]) and
-      nullable_timestamp?(e["deadline_at"]) and nullable_timestamp?(e["expires_at"]) and
-      exact?(e["progress"], if(stepped?, do: progress_fields, else: ~w(runtime active_budget))) and
-      is_map(e["progress"]["active_budget"]) and Budget.valid?(e["progress"]["active_budget"]) and
-      approvals?(e) and
-      (not Map.has_key?(e["progress"], "approvals") or
-         e["progress"]["runtime"]["frame_version"] == 9) and
-      ExAgent.Continuation.Frame.validate(e["progress"]["runtime"]) == :ok and
-      if(stepped?,
-        do:
-          effects?(e["effects"]) and ExAgent.Continuation.Retry.valid?(e) and tree_slots?(e) and
-            state_consistent?(e),
-        else: e["effects"] === %{}
-      ) and owner_fields?(e) and
-      (e["progress"]["runtime"]["frame_version"] != 9 or
-         e["state"] == "completed" == (e["progress"]["runtime"]["cursor"] == "completed"))
-  rescue
-    _ -> false
-  end
+  # Composition executions have only the published Frame10/11 grammar above.
+  def execution?(%{"execution_version" => 2}), do: false
 
   def execution?(e) when is_map(e) do
     exact?(e, @execution_fields) and e["execution_version"] == 1 and
@@ -938,7 +895,7 @@ defmodule ExAgent.Continuation.Record do
   defp tree_children(e) do
     case get_in(e, ["progress", "runtime"]) do
       %{"frame_version" => version, "children" => children}
-      when version in [2, 3, 5, 6, 7, 8, 9, 10, 11] and is_map(children) ->
+      when version in [3, 10, 11] and is_map(children) ->
         children
 
       _ ->

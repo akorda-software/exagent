@@ -181,6 +181,10 @@ defmodule ExAgent.Observability.BoundedProcessor do
   For a running instance, the caller's wait accepts `:infinity` or an integer
   in `0..4_294_967_295` milliseconds. An invalid wait raises `ArgumentError`
   before sending the shutdown request.
+
+  Returns `{:error, :unavailable}` when no instance is running, so nothing was
+  sent, and `{:error, :result_unconfirmed}` when the call exits without a
+  reply: the instance may have stopped and discarded its spans.
   """
   def shutdown(config, timeout \\ 5000) do
     case handle(config) do
@@ -188,11 +192,8 @@ defmodule ExAgent.Observability.BoundedProcessor do
         {:error, :unavailable}
 
       %{pid: pid} ->
-        try do
-          GenServer.call(pid, :shutdown, ExAgent.CallTimeout.validate!(timeout))
-        catch
-          :exit, _ -> {:error, :unavailable}
-        end
+        timeout = ExAgent.CallTimeout.validate!(timeout)
+        ExAgent.ServerCall.call(pid, :shutdown, timeout, :result_unconfirmed)
     end
   end
 

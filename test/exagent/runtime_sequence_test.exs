@@ -273,7 +273,11 @@ defmodule ExAgent.RuntimeSequenceTest do
         _ -> apply(Server, command, [ctx.server, id, [request_id: id]])
       end
 
-    assert {:error, %CheckpointError{revision: ^revision}} = result
+    assert {:error, :checkpoint_pending} = result
+
+    assert %{status: :unconfirmed, error: %{revision: ^revision}} =
+             Server.health(ctx.server).persistence
+
     {ctx, expected}
   end
 

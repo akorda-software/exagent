@@ -82,7 +82,7 @@ defmodule ExAgent.Continuation.ScopeLedger do
   end
 
   def reconcile_request(data, run_id, request_id, usage, accounting \\ nil) do
-    {tree, legacy?} = as_tree(data)
+    tree = as_tree(data)
 
     with :ok <- validate(tree),
          %{} = operation <-
@@ -116,13 +116,7 @@ defmodule ExAgent.Continuation.ScopeLedger do
           )
         end)
 
-      with :ok <- validate(tree) do
-        if legacy? do
-          node_data(tree, run_id)
-        else
-          {:ok, tree}
-        end
-      end
+      with :ok <- validate(tree), do: {:ok, tree}
     else
       _ -> {:error, :invalid_reconciled_accounting}
     end
@@ -131,7 +125,7 @@ defmodule ExAgent.Continuation.ScopeLedger do
   end
 
   def usage(data, run_id) do
-    {tree, _} = as_tree(data)
+    tree = as_tree(data)
 
     usages =
       for op <- tree["operations"],
@@ -144,32 +138,7 @@ defmodule ExAgent.Continuation.ScopeLedger do
     _ -> {:error, :invalid_scope_checkpoint}
   end
 
-  defp as_tree(%{"scope_version" => 2} = data),
-    do: {Map.put_new(data, "retry_batches", []), false}
-
-  defp as_tree(%{"scope_version" => 1, "run_id" => id} = data) do
-    tree = %{
-      "scope_version" => 2,
-      "root_run_id" => id,
-      "nodes" => %{
-        id => %{"parent_run_id" => nil, "requests" => data["requests"], "tools" => data["tools"]}
-      },
-      "operations" =>
-        Enum.map(data["operations"], fn op ->
-          Map.merge(op, %{
-            "run_id" => id,
-            "terminal_usage" => op["usage"],
-            "ancestors" => %{id => op["usage"]}
-          })
-        end),
-      "batches" =>
-        Enum.map(data["batches"], fn {request, count} ->
-          %{"id" => request, "run_id" => id, "count" => count}
-        end)
-    }
-
-    {Map.put(tree, "retry_batches", []), true}
-  end
+  defp as_tree(%{"scope_version" => 2} = data), do: Map.put_new(data, "retry_batches", [])
 
   defp without_cost(nil), do: nil
   defp without_cost(usage), do: update_in(usage, ["accounting"], &Map.delete(&1, "cost"))

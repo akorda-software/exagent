@@ -208,7 +208,7 @@ effect. Resume revalidates the current definitions and executes the approved
 cursor. Completed steps are data, not replay instructions. After owner loss,
 explicit recovery and effect reconciliation determine what may execute next.
 See [Durability and approvals](durability-and-approvals.md) and
-[Continuation jobs](../development/continuation-jobs.md).
+[Continuation jobs](recipes/continuation-jobs.md).
 
 ## 7. Keep accounting quality and observability ownership
 
@@ -228,3 +228,38 @@ Content remains off unless an explicit redactor is configured.
 
 For metrics, tracking maintenance, transport ownership and callback/ingestion
 counters, follow [Observability](observability.md). Traces are not a billing ledger.
+
+## Upgrade from 2.x to 3.0
+
+### Configuration errors raise before IO
+
+ExAgent 3.0 checks configuration in one place. Constructors and the run
+boundary accept options only as a keyword list with known, unique keys and
+every required key. They also check each value that can be known without
+running. A failure raises `ArgumentError` before any model, tool, store or
+process IO, and the message names keys, never their values. Run the
+application's tests: every error below appears on the first call that builds
+or runs the configuration.
+
+| 2.x | 3.0 |
+|---|---|
+| `ExAgent.new(output_type: Schema)` | `ExAgent.new(output: Schema)`; `:output_type` is an unknown key. |
+| `run(agent, prompt, usage_limits: limits)` returned `{:unsupported, {:run_option, :usage_limits}}` | Set `:usage_limits` on the agent; the run option is an unknown key. |
+| Invalid `permissions`, `deadline`, `max_concurrent_requests` or `estimate_cost` returned `:invalid_execution_scope_options` | `ArgumentError` from `run/3`, `resume/3` and their streams. |
+| Invalid `usage_limits`, retention bytes, output mode or capability in `ExAgent.new/1` failed when the run started | `ArgumentError` from `ExAgent.new/1`. |
+| `:approve` with `:continuation` ignored the callback | `ArgumentError`; decide persisted requests with `ExAgent.Continuation.decide/4`. |
+| `resume/3` without `:continuation` returned `:invalid_continuation_configuration` | `ArgumentError` naming the missing key. |
+| Some constructors raised `KeyError` for a missing or unknown option (`Tool.new/1`, `Judge`, `Advisor`, `Memory.tool/2`, `Models.Fallback`) | `ArgumentError` naming the keys. |
+| `Tool.OutputLimit`, `Tool.RepeatGuard`, `Models.Fallback` and `ModelSettings` accepted maps, streams or unknown fields | Keyword lists with known keys; `ModelSettings.new/1` still accepts a map or a settings struct. |
+| `Eval.run/3` warned about repeated evaluator names and pooled their scores | `ArgumentError`; give each evaluator a distinct `:name`. |
+| `Models.ReqLLM.new/1` accepted any value until the first request | Types and enumerations are checked in `new/1`, offline. |
+| `%Compaction.Capability{compactor: Compaction.Summary, opts: opts}` | `Compaction.Summary.capability(opts)`; the struct form still works but is not validated. |
+| `MCP.Client.start_link/1` returned `{:invalid_option, key}` for a missing `:command` or a repeated key; stdio accepted `:protocol_version` | `ArgumentError`, also for another transport's key. Stdio always uses `2024-11-05`. |
+
+Messages changed to one format, for example
+`unknown or duplicate Models.Fallback options: [:models]` instead of
+`duplicate Models.Fallback option: :models`. Match the exception type, not its
+message. `RunError` now reports only facts known while running; the
+[catalogue](models-and-limits.md#configuration-errors-and-run-failures) lists
+its reasons. A host that turned the replaced `RunError` reasons into a user
+message should validate its configuration at startup instead.
