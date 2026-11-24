@@ -11,7 +11,7 @@
 > [human review queue](docs/guides/durability-and-approvals.md) for persisted
 > agents and workflows. The latest published release is
 > [2.3.0](https://hex.pm/packages/exagent/2.3.0).
-> When upgrading from 1.x, read the [migration guide](docs/guides/migration.md)
+> When upgrading from 2.x or 1.x, read the [migration guide](docs/guides/migration.md)
 > for the runtime, model, event and snapshot changes. See
 > [supported features and limits](docs/guides/support.md) for deployment requirements.
 
@@ -91,7 +91,7 @@ profiles, reasoning, routing, normalized usage and host retention boundaries.
 
 ## Installation
 
-Add the published package to your application:
+For the candidate, use the source checkout below. After 3.0 is published, use:
 
 ```elixir
 def deps do
@@ -115,23 +115,18 @@ config :exagent, :finch_pools, %{:default => [size: 32]}
 
 ## Quick start
 
-From the source checkout, try a human-reviewed workflow with
-`bash examples/approval_demo/run.sh`. Stop the app at the approval prompt,
-restart it, and check the publication count after a duplicate job delivery.
-See the [browser walkthrough](https://github.com/akorda-software/exagent/tree/main/examples/approval_demo) and
-[model configurations by task](docs/guides/models-and-limits.md#choose-by-task).
-
-The fastest way to try ExAgent is with [`Mix.install/2`] (Livebook or a script) —
-using the built-in `ExAgent.Models.Test` model, **no API key needed**:
+From a configured checkout, start `iex -S mix`. This example runs offline.
 
 ```elixir
-Mix.install([
-  {:exagent, "~> 3.0.0"}
-])
-
 agent = ExAgent.new(model: "test", instructions: "Be concise.")
-{:ok, %{output: text}} = ExAgent.run(agent, "Hello!")
+{:ok, result} = ExAgent.run(agent, "Hello!")
+
+%{output: result.output, status: result.status, requests: result.request_count}
+# => %{output: "a test response", status: :succeeded, requests: 1}
 ```
+
+For a Phoenix app with durable approvals, follow the
+[generated chat walkthrough](docs/guides/getting-started.md#generate-a-phoenix-chat).
 
 With a provider key in its environment variable (for example
 `ANTHROPIC_API_KEY`), a catalogue string is enough:

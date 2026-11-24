@@ -14,7 +14,6 @@ defmodule ExAgent.MixProject do
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       # This separate consumer application is exercised by its own runner.
-      test_ignore_filters: [~r"^test/fixtures/framework_integrations/"],
       deps: deps(),
       aliases: aliases(),
       package: package(),

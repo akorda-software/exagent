@@ -13,14 +13,13 @@ supports is described in its versioned documentation and in the
 its order and each unit's state are in the [roadmap](development/roadmap.md).
 Until the release gates pass, `main` makes no support promise beyond 2.3.0.
 
-- **Integrated so far:** the human review queue for persisted runs, run
-  cancellation by ID, stricter option validation, ReqLLM 1.31, JSV 0.28 and
-  IDNA 8. These come from the unpublished 2.4 candidate, and the changelog's
-  `[Unreleased]` section lists them.
-- **Latest local verification (2026-11-23):** 2,953 of 2,955 offline tests
-  pass on Elixir 1.20.0/OTP 29, with 36 excluded. ExDoc, links and package
-  isolation pass. The two failures are a known timeout under heavy machine load;
-  see [verification](development/verification.md).
+- **Candidate contracts and migration:** see the grouped [release notes](changelog.md)
+  and [2.x upgrade guide](guides/migration.md#upgrade-from-2x-to-30).
+- **Reviewed base (2026-11-24):** 2,407 offline tests, 36 excluded, with
+  strict docs, links, package identity and isolation checked. The generated
+  Phoenix chat passed six consumer tests with Models.Test and PostgreSQL 17.4.
+  C6 (approval demo) remains pending. See the [roadmap](development/roadmap.md)
+  for G2 verification and the separate G3 and G4 gates.
 - **Latest real acceptance:** the 2.4 candidate passed 35 OpenRouter scenarios
   in the ChatApp consumer on 2026-11-22. Later changes on `main` have not been
   through real acceptance yet.

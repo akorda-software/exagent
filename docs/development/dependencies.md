@@ -39,9 +39,9 @@ Aplicaciones del repositorio con su propio grafo:
 - `examples/approval_demo/start.exs` pide `phoenix_live_view ~> 1.2.14`, que
   incluye la corrección de autorización
   [GHSA-v4p7-3pm2-wq6c](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-v4p7-3pm2-wq6c).
-- `test/fixtures/framework_integrations/mix.exs` fija versiones exactas
-  (Phoenix 1.8.17, LiveView 1.2.15, PubSub 2.4.1, Oban 2.24.2, Postgrex 0.23.0,
-  lazy_html 0.1.14) y el caso registra las versiones cargadas.
+- El consumidor de `gen-live` congela el grafo de Phoenix y Oban en
+  `test/fixtures/phx_skeleton/mix.lock.source`; comprueba el lock al preparar
+  el proyecto y registra su hash en el informe de ejecución.
 
 ## Política
 

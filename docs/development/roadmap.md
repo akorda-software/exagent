@@ -61,8 +61,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.4 y K7.6 (K7.5 Gemini: 3.1; K7.7 real: G3) |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F1.1–F1.3 implementados, F1.4 pendiente en G1. F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
-| G1–G4 Puertas de publicación | Seis correcciones de revisión integradas y verificadas. Siguen G1/F1.4 y G2. |
+| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; medición real en G3. F2 Runtime v1, F3.1–F3.3, F4 E1–E3 y prompt, y F5 implementados |
+| G1–G4 Puertas de publicación | Seis correcciones de revisión integradas y verificadas. G1/F1.4 cerrado. G2 en verificación de consumidores. |
 
 ## Orden y dependencias
 
@@ -570,10 +570,8 @@ Propuesta: [specs/K6-approvals.md](specs/K6-approvals.md).
 **Pendiente:** C6, el demo `examples/approval_demo` con edición, deny con
 mensaje y resultado externo tras reiniciar: exige navegador y dependencias
 descargadas, así que no cabe en el gate offline; el demo actual ya usa
-`pending/2` + `decide/4`. La receta LiveView (`examples/continuation_integrations`)
-se migró a `Server.pending/1` + `Server.decide/4`, pero su gate
-(`test/support/framework_integrations/run.py`, Phoenix y PostgreSQL) no se ha
-ejecutado. Fuera de alcance (3.x): `notify_model`, editar en Frame10/11,
+`pending/2` + `decide/4`. F1.4 sustituyó la receta LiveView por el chat generado y su perfil
+`gen-live` (evidencia en F1). Fuera de alcance (3.x): `notify_model`, editar en Frame10/11,
 diferidas en Composition/Flow, `Tool.new(kind: :external)`, `Tools.ask_user/1`,
 `expires_at` por solicitud, `decide_many` y elicitación MCP.
 
@@ -742,7 +740,7 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   ACK perdido, límite combinado de cassette, gate Mix del juez y caducidad.
   El índice del TAR distribuye el destino de diseño. Evidencia en el informe
   del carril `lane-g-fixes/REPORT-g-fixes.md`.
-  F1.4 (retirada de macros y guía inicial) corresponde a G1. La medición
+  F1.4 retira las macros y sus perfiles y documenta el chat generado. La medición
   con proveedor requiere autorización en G3.
 - **F2. Depurador en vivo.** Core implementado: estado OTP redactado,
   listado acotado y Runtime v1 con eventos y pendientes en el nodo de origen.
@@ -783,11 +781,25 @@ gen-live pasó seis pruebas con Models.Test y PostgreSQL 17.4; sus fuentes y
 plantillas coinciden con main. Recibo en
 `.exagent-local/checks/lane-g-fixes/gen-live-w1_s7vj5/report.json`.
 
-- **G1. Documentación.** Un camino feliz de 10 líneas en el README y en
-  getting started, guías revisadas contra el código, la guía de migración 2.x →
-  3.0 y el changelog agrupado (no la lista de ~390 entradas actual).
+- **G1. Documentación implementada.** README y getting started comparten un
+  ejemplo de hasta diez líneas ejecutado en `documentation_probe.exs`. La
+  migración 2.x cubre API, defaults, registros en vuelo y módulos ya generados.
+  El changelog agrupa la candidata y conserva el historial publicado. La receta
+  describe las plantillas verificadas por `gen-live`; la demo C6 sigue pendiente.
+  En lane-g1 pasaron las 22 pruebas de documentación y la receta de dispatch.
+  `bin/check --partitions 9` pasó con 2.407 pruebas y 36 exclusiones, ExDoc,
+  enlaces, identidad del TAR y aislamiento. Recibo del carril en
+  `.exagent-local/checks/lane-g1/20261124T125322Z-1773623/exits.txt`.
+  En main se verificaron las mismas 2.407 pruebas, 36 exclusiones y todos los
+  gates hasta aislamiento del TAR (`.exagent-local/checks/20261124T125805Z-1821679/`).
 - **G2. Verificación offline.** `bin/check` completo, el paquete con su TAR
   verificado y las integraciones de framework.
+  El perfil gen-live de estas fuentes pasó sus seis pruebas con Models.Test y
+  PostgreSQL 17.4, incluida la regeneración idéntica y el cierre del clúster
+  (`.exagent-local/checks/g2-framework/gen-live-js9n2p5z/report.json`).
+  Sigue la calificación del TAR en los cuatro grafos de consumidor. La sonda
+  de streaming todavía esperaba el evento 2.x `{:delta, text}`; regresión
+  reproducida en `.exagent-local/checks/g2-framework/consumer-stream-before.log`.
 - **G3. Aceptación real.** ChatApp con proveedores reales y los perfiles de K7.
   Requiere la autorización del usuario porque tiene coste.
 - **G4. Publicación.** `bin/release-check v3.0.0 --prepare`, y luego commit,

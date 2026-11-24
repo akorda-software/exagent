@@ -666,6 +666,10 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 ## 7. Runtime con estado, eventos y observabilidad
 
+La integración Phoenix recomendada es el chat generado, propiedad del host;
+`gen-live` verifica la app y PostgreSQL con Models.Test. Para runs sin Server
+se conserva la receta `job_dispatch.ex`.
+
 El chat generado proyecta el texto del usuario y las partes Text del asistente
 al montar y al finalizar. Si pierde el ACK de admisión, conserva el request_id
 y bloquea otro envío hasta recibir un evento de esa petición, conversación y
@@ -1440,6 +1444,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores.
 
 ## 12. Registro de decisiones
+
+### 2026-11-24 — Retirada de las macros de ejemplo (F1.4/G1)
+
+El chat generado sustituye las macros que exigían callbacks del host y leían
+registros crudos. El perfil de consumidor vigente es `gen-live`. La guía de
+migración cubre las copias ya generadas, el ACK incierto y la proyección al DOM.
+La retirada no cambia el formato persistido ni el despacho de runs sin Server.
 
 ### 2026-11-24 — Correcciones de revisión de la candidata F1/F2/F4
 

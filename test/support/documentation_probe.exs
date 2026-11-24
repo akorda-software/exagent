@@ -98,7 +98,6 @@ defmodule DocumentationProbe do
 
     for {file, heading} <- [
           {"README.md", "## Installation"},
-          {"README.md", "## Quick start"},
           {"docs/guides/getting-started.md", "## Install ExAgent"}
         ] do
       code = block(file, heading).code
@@ -113,6 +112,15 @@ defmodule DocumentationProbe do
   test "welcome and getting-started preserve results and stateful model progress" do
     {"a test response", _, diagnostics} =
       evaluate(block("docs/home.md", "## A small, working beginning"))
+
+    clean!(diagnostics)
+
+    readme = block("README.md", "## Quick start")
+    assert length(String.split(String.trim(readme.code), "\n")) <= 10
+    assert readme.code == block("docs/guides/getting-started.md", "## Run your first agent").code
+
+    {%{output: "a test response", status: :succeeded, requests: 1}, _, diagnostics} =
+      evaluate(readme)
 
     clean!(diagnostics)
 
@@ -830,7 +838,6 @@ defmodule DocumentationProbe do
       {"docs/guides/mcp.md", "## Supply an HTTP pool", 2, "external HTTP: MCP SDK gate"},
       {"docs/guides/getting-started.md", "## Install ExAgent", 1, "deps: package consumer gate"},
       {"docs/guides/getting-started.md", "## Install ExAgent", 2, "Config: host startup gate"},
-      {"README.md", "## Quick start", 1, "Mix.install: package consumer gate"},
       {"README.md", "## Quick start", 2, "stock tuple with explicit auth: resolution TCP gate"},
       {"README.md", "## Layer 2 — snapshots & resume", 2, "Postgres: authorized Repo/DB gate"},
       {"README.md", "## External tools (MCP)", 1, "npx/MCP: separate authorized backend gate"},

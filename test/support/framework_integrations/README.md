@@ -1,13 +1,16 @@
-# Opt-in framework consumer profiles
+# Generated Phoenix chat qualification
 
-Run `python3 -I test/support/framework_integrations/run.py --list` to list
-`liveview`, `oban-postgres`, and `all` without launching processes or making
-network requests. Execution requires an explicit physical core freeze, isolated
-Hex/Rebar archives, native PostgreSQL bin directory and an artifact parent whose
-Unix socket path fits within 90 bytes.
+Run `python3 test/support/framework_integrations/run.py --list` to list the
+profile. To exercise a physical candidate checkout, supply isolated absolute
+`MIX_ARCHIVES` and `MIX_REBAR3` paths and a native PostgreSQL installation.
 
-The complete host callback/wiring, command, authority boundaries and qualified
-limits are in [framework-integrations.md](../../../docs/guides/recipes/framework-integrations.md).
-Both profiles use real framework packages and a fresh private SQL cluster;
-compile/preparation failures and missing observations fail closed. Ordinary
-offline ExAgent tests do not discover the consumer's `test/cases.exs`.
+```sh
+python3 test/support/framework_integrations/run.py --profile gen-live \
+  --base-project "$candidate" --pg-bin "$pg_bin" --artifacts-parent "$artifacts"
+```
+
+The runner prepares locked consumer dependencies, generates twice, checks
+idempotence, compiles and runs the generated tests on private PostgreSQL with
+Models.Test. It also checks the production guard on the local-only variant.
+Inspect command logs, generated file hashes and cleanup in `report.json`.
+Dependency preparation needs package access. No model endpoint is involved.

@@ -5,8 +5,8 @@ the result contract before introducing a provider, streaming or persistence.
 
 ## Install ExAgent
 
-This guide targets **ExAgent 3.0.0**. Published 1.x releases have older contracts.
-Add the published package:
+This guide targets **ExAgent 3.0.0**. Use the source checkout below while 3.0 is in development.
+After publication, use this constraint:
 
 ```elixir
 def deps do
@@ -112,6 +112,30 @@ prompts, source code and serialized results.
 A catalogue entry does not prove that your endpoint complies. Verify a tool
 call, a streamed completion and a typed result against the model you deploy.
 See [Supported features and limits](support.md) for the available combinations.
+
+## Generate a Phoenix chat
+
+Start in a Phoenix 1.8 application with an Ecto PostgreSQL Repo and Oban
+configured on that Repo. Add the candidate path dependency above and
+`{:igniter, "~> 0.8", only: :dev}` to the host. Fetch dependencies. For a new
+authenticated app, generate the scope first. Skip the first command if your
+app already has the Phoenix authentication scope and live session.
+
+```sh
+mix phx.gen.auth Accounts User users --live
+mix exagent.install
+mix exagent.gen.live Chat
+mix ecto.setup
+mix test
+```
+
+Use `mix ecto.migrate` for an existing database. The generated tests use
+`ExAgent.Models.Test`. To run the chat interactively, configure the selected
+model's credentials, start `mix phx.server` and open `/chat` as a signed-in
+user. For local development without accounts, skip auth generation and use
+`mix exagent.gen.live Chat --no-auth`. See the
+[generated modules and queue delivery](recipes/framework-integrations.md).
+The five-minute setup with a real provider awaits G3 measurement.
 
 ## Next steps
 
