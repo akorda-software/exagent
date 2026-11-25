@@ -92,6 +92,7 @@ defmodule ExAgent.Server do
     Store
   }
 
+  alias ExAgent.Continuation.Checkpoint
   alias ExAgent.Message.Usage
   alias ExAgent.Options
   alias ExAgent.Server.Snapshot
@@ -1102,13 +1103,8 @@ defmodule ExAgent.Server do
           }
         }
 
-        token = %{
-          "token_version" => 1,
-          "namespace" => config.store.namespace,
-          "id" => state.agent_id,
-          "expected_revision" => record["revision"],
-          "command" => command
-        }
+        token =
+          Checkpoint.token(config.store.namespace, state.agent_id, record["revision"], command)
 
         limit = Map.get(config, :max_checkpoint_bytes, ExAgent.Continuation.Record.max_bytes())
 
@@ -2000,19 +1996,21 @@ defmodule ExAgent.Server do
   end
 
   defp abort_transition(state, revision, lifetime, operation, payload, attempts) do
-    token = %{
-      "token_version" => 1,
-      "namespace" => state.continuation_config.store.namespace,
-      "id" => state.agent_id,
-      "expected_revision" => if(revision == :absent, do: "absent", else: revision),
-      "command" => %{
-        "record_id" => lifetime,
-        "operation" => operation,
-        "operation_id" => generate_id("abort_"),
-        "actor_id" => "exagent-server",
-        "payload" => payload
-      }
+    command = %{
+      "record_id" => lifetime,
+      "operation" => operation,
+      "operation_id" => generate_id("abort_"),
+      "actor_id" => "exagent-server",
+      "payload" => payload
     }
+
+    token =
+      Checkpoint.token(
+        state.continuation_config.store.namespace,
+        state.agent_id,
+        revision,
+        command
+      )
 
     limit =
       Map.get(

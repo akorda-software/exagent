@@ -988,8 +988,9 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `Continuation.Approval` y `Continuation.Deferral` (internos): binding y decisión v1 de una aprobación; llamadas diferidas abiertas o sin confirmar de un Frame3.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
 - `Continuation.Transition` (interno): reducer cerrado de 48 operaciones con recibos e idempotencia por `operation_id`.
-- `Continuation.Writer` (interno): writer efímero por run, enlazado a la raíz. Serializa las transiciones y proyecta las reservas antes de cada IO.
-- `Continuation.Checkpoint` (interno, `@moduledoc false`; solo lo usa el Writer): comando CAS exacto pendiente de reintento. El token del resultado es opaco.
+- `Continuation.Writer` (interno): writer efímero por run, enlazado a la raíz. Serializa las transiciones y exige el recibo nuevo del intent antes del efecto.
+- `Continuation.OutcomeReservation` (interno): proyecta el intent y su resultado con el reductor y comprueba el espacio para los efectos pendientes.
+- `Continuation.Checkpoint` (interno): conserva el comando CAS exacto pendiente de reintento del Writer y forma el token v1 que también usa Server.
 - `Continuation.Frame` (interno): captura, validación y restauración del cursor (agente Frame3, Composition Frame10, Flow Frame11 y abort frame 2).
 - `Authority`, `Budget`, `ScopeLedger` (internos): autoridad capturada (límites, políticas, concurrencia y deadline) e intersección con la actual; presupuesto activo; ledger2 por ancestro.
 - `ToolEvidence`, `Outcome`, `OutputResolution`, `ModelRecovery`, `Retry`, `Delegation`, `CompositionRestore` (internos): evidencia raw/final, reconciliación, reintentos y restauración de árboles y composiciones.

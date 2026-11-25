@@ -158,6 +158,10 @@ defmodule ExAgent.ContinuationRuntimeTest do
           {:ok, _} = Store.ETS.transition(table, key, revision, command)
           {:error, :ack_lost}
 
+        :replay ->
+          {:ok, _} = Store.ETS.transition(table, key, revision, command)
+          Store.ETS.transition(table, key, revision, command)
+
         :read_after_cancel ->
           {:ok, committed} = Store.ETS.transition(table, key, revision, command)
 
@@ -2224,6 +2228,20 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert error.partial.retention.record_bytes == :erlang.external_size(r)
     assert error.partial.retention.record_json_bytes == byte_size(Jason.encode!(r))
     assert error.partial.retention.checkpoint_bytes == 0
+  end
+
+  test "a replayed begin receipt at the expected revision never authorizes model IO", %{
+    store: store
+  } do
+    fault = start_supervised!({Agent, fn -> {"begin_effect", :replay} end})
+    faulty = Store.scoped({FaultStore, {__MODULE__, fault}}, store.namespace)
+    cfg = config(faulty)
+
+    assert {:error, %{reason: :stale_receipt}} =
+             ExAgent.run(agent(self()), "go", continuation: cfg)
+
+    refute_received :model_first
+    assert {:ok, %{status: :executing}} = Continuation.get(store, cfg.id)
   end
 
   test "a fresh intent receipt paired with a later revision stops model dispatch", %{store: store} do

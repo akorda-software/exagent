@@ -1890,6 +1890,9 @@ defmodule ExAgent.Continuation.Frame do
       else: {:error, :continuation_output_changed}
   end
 
+  def put_outcome(frame, run_id, part),
+    do: put_node(frame, run_id, put_outcome(node(frame, run_id), part))
+
   def put_outcome(frame, part),
     do:
       put_in(

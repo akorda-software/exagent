@@ -11,15 +11,15 @@ defmodule ExAgent.Continuation.Writer do
     Frame,
     Outcome,
     OutputResolution,
+    OutcomeReservation,
     Record,
     Transition,
     Retry,
     RequestData
   }
 
-  alias ExAgent.Message.{Part, Usage}
+  alias ExAgent.Message.Usage
   alias ExAgent.Server.Snapshot
-  @max_measurement 18_446_744_073_709_551_615
 
   # Documented agent configuration keys (see the durability guide).
   @agent_keys ~w(store id durability definition policy model_ref model_codec expires_at
@@ -207,7 +207,7 @@ defmodule ExAgent.Continuation.Writer do
            ),
          :ok <- structural_claim_capacity(record || projected, config),
          true <-
-           Retention.bytes(token(%{config: config}, :absent, command)) <=
+           Retention.bytes(token(config, :absent, command)) <=
              Map.get(config, :max_checkpoint_bytes, Record.max_bytes()),
          {:ok, checkpoint} <- Checkpoint.new(config.store, :agent, config.id, config.durability),
          :ok <- ExecutionScope.mark_durable(run.execution_scope),
@@ -294,7 +294,7 @@ defmodule ExAgent.Continuation.Writer do
       }
     }
 
-    command(id("record"), "create", %{
+    Checkpoint.runtime_command(id("record"), "create", %{
       "snapshot" => ExAgent.Continuation.StructuralSnapshot.new(config.id, frame),
       "execution" => execution
     })
@@ -314,7 +314,7 @@ defmodule ExAgent.Continuation.Writer do
       "active_limit_ms" => config[:active_time_limit_ms]
     }
 
-    claim = command(record["record_id"], "claim", payload)
+    claim = Checkpoint.runtime_command(record["record_id"], "claim", payload)
 
     case Transition.apply(
            record,
@@ -771,7 +771,7 @@ defmodule ExAgent.Continuation.Writer do
     token =
       case s.checkpoint.pending do
         nil -> nil
-        {expected, command} -> token(s, expected, command)
+        {expected, command} -> token(s.config, expected, command)
       end
 
     {:reply, record_metadata(s.record, s.config, token), s}
@@ -1371,7 +1371,7 @@ defmodule ExAgent.Continuation.Writer do
 
     with {:ok, scope} <- Frame.export_scope(s.scope, progress["runtime"]) do
       {:ok, outcome} = Outcome.new(part)
-      frame = put_part(progress["runtime"], run.run_id, part) |> Frame.with_scope(scope)
+      frame = Frame.put_outcome(progress["runtime"], run.run_id, part) |> Frame.with_scope(scope)
       progress = Map.put(progress, "runtime", frame)
 
       payload =
@@ -1391,7 +1391,7 @@ defmodule ExAgent.Continuation.Writer do
         {:error, reason} ->
           bytes = Retention.bytes(part)
 
-          if bytes <= @max_measurement do
+          if bytes <= Retention.max_measurement() do
             omitted = %{
               part
               | content: nil,
@@ -1400,7 +1400,7 @@ defmodule ExAgent.Continuation.Writer do
 
             frame =
               s.record["execution"]["progress"]["runtime"]
-              |> put_part(run.run_id, omitted)
+              |> Frame.put_outcome(run.run_id, omitted)
               |> Frame.with_scope(scope)
 
             progress = Map.put(s.record["execution"]["progress"], "runtime", frame)
@@ -1880,7 +1880,7 @@ defmodule ExAgent.Continuation.Writer do
 
     frame =
       s.record["execution"]["progress"]["runtime"]
-      |> put_part(run.run_id, part)
+      |> Frame.put_outcome(run.run_id, part)
       |> Frame.with_scope(scope)
 
     progress = Map.put(s.record["execution"]["progress"], "runtime", frame)
@@ -1939,7 +1939,8 @@ defmodule ExAgent.Continuation.Writer do
 
               {:ok, outcome} = Outcome.new(retained, "final", data["raw_hash"])
 
-              progress = Map.update!(progress, "runtime", &put_part(&1, run.run_id, retained))
+              progress =
+                Map.update!(progress, "runtime", &Frame.put_outcome(&1, run.run_id, retained))
 
               retained_payload = %{
                 final_payload
@@ -2011,10 +2012,6 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp put_part(runtime, id, part) do
-    Frame.put_node(runtime, id, Frame.put_outcome(Frame.node(runtime, id), part))
-  end
-
   defp delegation_outcome(s, run, part, id, phase) do
     runtime = s.record["execution"]["progress"]["runtime"]
     child = runtime["children"][id]
@@ -2044,7 +2041,7 @@ defmodule ExAgent.Continuation.Writer do
 
         runtime =
           runtime
-          |> put_part(run.run_id, part)
+          |> Frame.put_outcome(run.run_id, part)
           |> put_in(["children", id, "outcome"], outcome)
           |> put_in(["children", id, "parent_result"], Outcome.encode(part))
 
@@ -2674,30 +2671,19 @@ defmodule ExAgent.Continuation.Writer do
 
   defp begin_effect(s, effect_id, intent, frame_payload \\ %{}) do
     payload = worker(s, Map.merge(%{"effect_id" => effect_id, "intent" => intent}, frame_payload))
-    command = command(s.record["record_id"], "begin_effect", payload)
+    command = Checkpoint.runtime_command(s.record["record_id"], "begin_effect", payload)
 
-    preflight =
-      with {:ok, %{record: projected}} <-
-             Transition.apply(
-               s.record,
-               {s.config.store.namespace, :agent, s.config.id},
-               s.record["revision"],
-               command,
-               System.system_time(:millisecond)
-             ),
-           :ok <- reserve_outcome(s, projected, effect_id),
-           do: :ok
+    key = {s.config.store.namespace, :agent, s.config.id}
+    now = System.system_time(:millisecond)
 
-    result =
-      case preflight do
-        :ok -> write_command(s, s.record["revision"], command)
-        {:error, reason} -> {{:error, reason}, s}
+    with :ok <- OutcomeReservation.check(s.record, command, key, checkpoint_limit(s), now) do
+      case write_command(s, s.record["revision"], command) do
+        {{:ok, %{replayed: false}}, s} -> {:ok, s}
+        {{:ok, _}, s} -> {:error, :stale_receipt, s}
+        {{:error, reason}, s} -> {:error, reason, s}
       end
-
-    case result do
-      {{:ok, %{replayed: false}}, s} -> {:ok, s}
-      {{:ok, _}, s} -> {:error, :stale_receipt, s}
-      {{:error, reason}, s} -> {:error, reason, s}
+    else
+      {:error, reason} -> {:error, reason, s}
     end
   end
 
@@ -2751,22 +2737,13 @@ defmodule ExAgent.Continuation.Writer do
   defp write_node(s, _, operation, payload), do: write(s, operation, payload)
 
   defp write(s, expected, operation, payload, lifetime) do
-    write_command(s, expected, command(lifetime, operation, payload))
+    write_command(s, expected, Checkpoint.runtime_command(lifetime, operation, payload))
   end
-
-  defp command(lifetime, operation, payload),
-    do: %{
-      "record_id" => lifetime,
-      "operation" => operation,
-      "operation_id" => id("operation"),
-      "actor_id" => "exagent-runtime",
-      "payload" => payload
-    }
 
   defp write_command(s, expected, command) do
     # A dirty command is bounded before being retained; an oversized future
     # outcome leaves its previously committed intent unresolved, never replayable.
-    if Retention.bytes(token(s, expected, command)) > checkpoint_limit(s) or
+    if Retention.bytes(token(s.config, expected, command)) > checkpoint_limit(s) or
          byte_size(Jason.encode!(command)) > Record.max_bytes() do
       {{:error, :continuation_frame_limit}, s}
     else
@@ -2787,268 +2764,16 @@ defmodule ExAgent.Continuation.Writer do
     with :ok <- command_capacity(s, operation, payload), do: {:ok, s}
   end
 
-  # Reserve a concrete worst-case minimal outcome command before every owned IO.
-  # Each pending tool gets its real IDs and marker. ToolReturn's existing history
-  # codec omits contributed Usage: the ledger, not that encoded part, owns it.
-  # A 4096-control-byte placeholder dominates actual Usage EFT <=4096 and its JSON
-  # expansion in each ledger contribution, aggregate and model-response slot.
-  defp reserve_outcome(s, projected, effect_id) do
-    usage =
-      Usage.qualify(%Usage{
-        input_tokens: 0,
-        output_tokens: 0,
-        details: %{"reservation" => String.duplicate(<<1>>, Retention.usage_bytes())}
-      })
-
-    progress = projected["execution"]["progress"]
-    frame = reserve_delegations(progress["runtime"], s)
-
-    active_effects =
-      Map.reject(projected["execution"]["effects"], fn {id, _} ->
-        Retry.retired?(projected["execution"], id)
-      end)
-
-    {frame, operations} =
-      Enum.reduce(active_effects, {frame, frame["scope"]["operations"]}, fn
-        {id, %{"state" => "running", "intent" => %{"kind" => "tool"} = intent}}, {f, ops} ->
-          part = %Part.ToolReturn{
-            tool_name: intent["payload"]["tool_name"],
-            tool_call_id: intent["call_id"],
-            status: :validation_error,
-            content: nil,
-            usage: usage,
-            payload_omitted: Retention.marker(:checkpoint, @max_measurement, checkpoint_limit(s))
-          }
-
-          op = reserved_tool_usage(f, intent, usage, id)
-
-          {put_part(f, Map.get(intent["payload"], "run_id", f["run_id"]), part), ops ++ [op]}
-
-        _, acc ->
-          acc
-      end)
-
-    operations = reserve_model_usage(operations, active_effects, frame, usage)
-    frame = put_in(frame, ["scope", "operations"], operations)
-    frame = reserve_node_copies(frame, usage)
-    # Model IO needs room for qualified usage even if its response cannot fit;
-    # that case is uncertain rather than replaying a response we did not retain.
-    progress =
-      progress
-      |> Map.put("runtime", frame)
-      |> Map.put("outcome_usage_reserve", Usage.to_map(usage))
-
-    snapshot = Map.put(projected["snapshot"], "usage", Usage.to_map(usage))
-
-    {snapshot, progress} =
-      reserve_model_responses(snapshot, progress, active_effects, usage, s)
-
-    payload =
-      Map.merge(
-        Map.take(projected["execution"], ~w(owner_id attempt_id fence)),
-        %{
-          "effect_id" => effect_id,
-          "outcome" => %{
-            "status" => "validation_error",
-            "data" =>
-              if(projected["execution"]["effects"][effect_id]["intent"]["kind"] == "tool",
-                do: %{
-                  "runtime_outcome_version" => 1,
-                  "phase" => "raw",
-                  "raw_hash" => String.duplicate("f", 64),
-                  "result_hash" => String.duplicate("f", 64)
-                },
-                else: %{
-                  "runtime_model_version" => 1,
-                  "response_hash" => String.duplicate("f", 64),
-                  "model_state_hash" => String.duplicate("f", 64),
-                  "state_available" => true
-                }
-              )
-          },
-          "snapshot" => snapshot,
-          "progress" => progress
-        }
-      )
-
-    closing = command(projected["record_id"], "outcome", payload)
-
-    with :ok <-
-           Retention.check(
-             token(s, projected["revision"], closing),
-             checkpoint_limit(s),
-             :checkpoint
-           ),
-         {:ok, _} <-
-           Transition.apply(
-             projected,
-             {s.config.store.namespace, :agent, s.config.id},
-             projected["revision"],
-             closing,
-             System.system_time(:millisecond)
-           ) do
-      :ok
-    end
-  end
-
-  defp reserved_tool_usage(frame, intent, usage, id) do
-    run_id = Map.get(intent["payload"], "run_id", frame["run_id"])
-    request = Map.get(intent["payload"], "model_request_id", frame["model_request_id"])
-
-    op = %{
-      "id" =>
-        if(intent["payload"]["retry_of"],
-          do: ["tool", request, intent["call_id"], id],
-          else: ["tool", request, intent["call_id"]]
-        ),
-      "usage" => Usage.to_map(usage),
-      "complete" => false
-    }
-
-    if Map.has_key?(frame, "children") do
-      Map.merge(op, %{
-        "run_id" => run_id,
-        "terminal_usage" => Usage.to_map(usage),
-        "ancestors" => reserve_ancestors(frame["scope"]["nodes"], run_id, Usage.to_map(usage))
-      })
-    else
-      op
-    end
-  end
-
-  defp reserve_delegations(frame, s) do
-    Enum.reduce(Map.get(frame, "children", %{}), frame, fn {id, child}, runtime ->
-      if child["outcome"] && child["outcome"]["data"]["phase"] == "final" do
-        runtime
-      else
-        marker = Retention.marker(:checkpoint, @max_measurement, checkpoint_limit(s))
-
-        part = %Part.ToolReturn{
-          tool_name: child["call"]["tool_name"],
-          tool_call_id: child["call"]["call_id"],
-          status: :succeeded,
-          content: nil,
-          payload_omitted: marker
-        }
-
-        {:ok, outcome} = Outcome.new(part, "final")
-
-        runtime
-        |> put_part(child["parent_run_id"], part)
-        |> put_in(["children", id, "result_omitted"], marker)
-        |> put_in(["children", id, "parent_result"], Outcome.encode(part))
-        |> put_in(["children", id, "outcome"], outcome)
-      end
-    end)
-  end
-
-  defp reserve_model_usage(operations, effects, frame, usage) do
-    ids =
-      for {_, %{"state" => "running", "intent" => %{"kind" => "model", "call_id" => id}}} <-
-            effects,
-          into: MapSet.new(),
-          do: id
-
-    Enum.map(operations, fn op ->
-      case op["id"] do
-        ["model", id] ->
-          if MapSet.member?(ids, id) do
-            if Map.has_key?(frame, "children"),
-              do:
-                op
-                |> Map.put("usage", Usage.to_map(usage))
-                |> Map.put("terminal_usage", Usage.to_map(usage))
-                |> Map.update!(
-                  "ancestors",
-                  &Map.new(&1, fn {key, _} -> {key, Usage.to_map(usage)} end)
-                ),
-              else: Map.put(op, "usage", Usage.to_map(usage))
-          else
-            op
-          end
-
-        _ ->
-          op
-      end
-    end)
-  end
-
-  defp reserve_node_copies(%{"children" => _} = frame, usage) do
-    children =
-      Map.new(frame["children"], fn {id, child} ->
-        ops =
-          for op <- frame["scope"]["operations"],
-              op["run_id"] == id,
-              do: %{
-                "id" => op["id"],
-                "usage" => op["ancestors"][id],
-                "complete" => op["complete"]
-              }
-
-        child =
-          if child["status"] == "completed" do
-            child
-          else
-            child
-            |> put_in(["frame", "scope", "operations"], ops)
-            |> put_in(["snapshot", "usage"], Usage.to_map(usage))
-          end
-
-        {id, child}
-      end)
-
-    Map.put(frame, "children", children)
-  end
-
-  defp reserve_node_copies(frame, _), do: frame
-
-  defp reserve_model_responses(snapshot, progress, effects, usage, s) do
-    Enum.reduce(effects, {snapshot, progress}, fn
-      {_, %{"state" => "running", "intent" => %{"kind" => "model", "payload" => intent}}},
-      {snapshot, progress} ->
-        root? = intent["run_id"] == progress["runtime"]["run_id"]
-
-        saved =
-          if root?,
-            do: snapshot,
-            else: progress["runtime"]["children"][intent["run_id"]]["snapshot"]
-
-        {:ok, messages} = Message.from_json(saved["message_history"])
-
-        omitted = %Message.Response{
-          parts: [],
-          usage: usage,
-          payload_omitted: Retention.marker(:checkpoint, @max_measurement, checkpoint_limit(s))
-        }
-
-        saved = Map.put(saved, "message_history", Message.to_json(messages ++ [omitted]))
-
-        if root?,
-          do: {saved, progress},
-          else:
-            {snapshot,
-             put_in(progress, ["runtime", "children", intent["run_id"], "snapshot"], saved)}
-
-      _, acc ->
-        acc
-    end)
-  end
-
-  defp reserve_ancestors(_, nil, _), do: %{}
-
-  defp reserve_ancestors(nodes, id, usage),
-    do: Map.put(reserve_ancestors(nodes, nodes[id]["parent_run_id"], usage), id, usage)
-
   defp outcome_capacity(s, payload) do
     command_capacity(s, "outcome", payload)
   end
 
   defp command_capacity(s, operation, payload) do
-    candidate = command(s.record["record_id"], operation, payload)
+    candidate = Checkpoint.runtime_command(s.record["record_id"], operation, payload)
 
     with :ok <-
            Retention.check(
-             token(s, s.record["revision"], candidate),
+             token(s.config, s.record["revision"], candidate),
              checkpoint_limit(s),
              :checkpoint
            ),
@@ -3113,14 +2838,8 @@ defmodule ExAgent.Continuation.Writer do
 
   defp checkpoint_limit(s), do: Map.get(s.config, :max_checkpoint_bytes, Record.max_bytes())
 
-  defp token(s, expected, command),
-    do: %{
-      "token_version" => 1,
-      "namespace" => s.config.store.namespace,
-      "id" => s.config.id,
-      "expected_revision" => if(expected == :absent, do: "absent", else: expected),
-      "command" => command
-    }
+  defp token(config, expected, command),
+    do: Checkpoint.token(config.store.namespace, config.id, expected, command)
 
   defp snapshot(run, s) do
     if run.parent_run_id, do: s.record["snapshot"], else: capture_snapshot(run, s)

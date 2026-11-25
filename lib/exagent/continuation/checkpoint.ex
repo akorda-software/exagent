@@ -13,6 +13,24 @@ defmodule ExAgent.Continuation.Checkpoint do
   @enforce_keys [:store, :kind, :id]
   defstruct [:store, :kind, :id, :pending, :error]
 
+  def runtime_command(lifetime, operation, payload, nonce \\ :crypto.strong_rand_bytes(16)),
+    do: %{
+      "record_id" => lifetime,
+      "operation" => operation,
+      "operation_id" => "operation-" <> Base.url_encode64(nonce, padding: false),
+      "actor_id" => "exagent-runtime",
+      "payload" => payload
+    }
+
+  def token(namespace, id, expected, command),
+    do: %{
+      "token_version" => 1,
+      "namespace" => namespace,
+      "id" => id,
+      "expected_revision" => if(expected == :absent, do: "absent", else: expected),
+      "command" => command
+    }
+
   def new(store, kind, id, durability) do
     with :ok <- Store.require_continuation(store, durability),
          {:ok, _} <- ExAgent.Continuation.Record.key({store.namespace, kind, id}) do

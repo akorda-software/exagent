@@ -5,6 +5,7 @@ defmodule ExAgent.Retention do
   @usage_bytes 4096
   @control_bytes 65_536
 
+  def max_measurement, do: 18_446_744_073_709_551_615
   def usage_bytes, do: @usage_bytes
   def control_bytes, do: @control_bytes
   def bytes(term), do: :erlang.external_size(term)
