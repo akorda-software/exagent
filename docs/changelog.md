@@ -29,6 +29,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   bindings. Migrate the old profile keys, reasoning options and request
   timeouts. Keep the mandatory tool arguments envelope. Token usage and cost
   preserve missing or partial evidence.
+- `output_mode: :native` (additive) works on `:anthropic_messages_v1` when the
+  catalogue declares `json.schema`. It sends `output_config.format` through
+  stock's `output_config` option, next to the reasoning effort, with a copy of
+  the schema reduced to what constrained decoding accepts; the full schema is
+  still checked locally and a failed check asks the model for a correction. A
+  schema with dynamic or free-form object keys raises in `ExAgent.new/1`.
+  Gemini keeps `:tool` only.
 - Google models resolve to the new `:gemini_v1` profile (Gemini API) with
   tools, streaming and both reasoning modes. Thought signatures on thought,
   text and function-call parts are stored in the continuation and replayed

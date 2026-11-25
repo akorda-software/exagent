@@ -184,7 +184,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K4 Capability v2 | hecho, cortes 1–4, 10–11 y `Memory.capability/2` |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.6 y K7.6b funciones de salida (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida y native en Anthropic (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1), F3.1–F3.4, F4 E1–E3 y prompt, y F5 implementados |
@@ -813,6 +813,12 @@ cambios).
   `{:output_not_persistable, name}`; rama `"kind": "function"` en el descriptor
   v2. Evidencia: `output_function_test.exs` (7 pruebas, 8 sondas; design §12,
   «Funciones de salida (K7.6b)»).
+- **Native en Anthropic (2026-11-25).** `output_config.format` por la opción stock
+  si el catálogo declara `json.schema`, con un schema reducido a lo que expresa
+  la decodificación restringida y validación local completa. Gemini sigue sin
+  native (la operación `:object` de stock reabre los huecos de K7.5). Evidencia:
+  `req_llm_profiles_test.exs` y `req_llm_profile_contract_test.exs` (6 sondas;
+  `bin/check` 2542/73; design §12, «Salida native en Anthropic; Gemini sin native (K7)»).
 
 **Pendiente:**
 - K7.5 Gemini: hecho offline (design §12, «Perfil `:gemini_v1` en 3.0»); falta la

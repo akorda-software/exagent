@@ -189,7 +189,7 @@ defmodule ExAgent do
   defp check_model_profile!(%{model: %ExAgent.Models.ReqLLM{} = model} = agent) do
     native = if agent.output, do: agent.output_mode
 
-    ExAgent.Models.ReqLLM.check_definition!(model, agent.tools != [], native)
+    ExAgent.Models.ReqLLM.check_definition!(model, agent.tools != [], native, agent.output)
   end
 
   defp check_model_profile!(_agent), do: :ok

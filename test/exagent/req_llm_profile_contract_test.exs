@@ -42,6 +42,16 @@ defmodule ExAgent.ReqLLMProfileContractTest do
     def changeset(data, attrs), do: Ecto.Changeset.cast(data, attrs, [:value])
   end
 
+  defmodule Counts do
+    use Ecto.Schema
+    @primary_key false
+    embedded_schema do
+      field(:counts, {:map, :integer})
+    end
+
+    def changeset(data, attrs), do: Ecto.Changeset.cast(data, attrs, [:counts])
+  end
+
   defp tool do
     owner = self()
 
@@ -430,14 +440,31 @@ defmodule ExAgent.ReqLLMProfileContractTest do
              })
   end
 
-  test "Anthropic rejects native output at construction" do
+  test "Anthropic native output needs the catalogue's json.schema and an expressible schema" do
     for model <- ["anthropic:claude-sonnet-4-5", adapter("anthropic:claude-sonnet-4-5")] do
-      assert_raise ArgumentError,
-                   ~r/"anthropic:claude-sonnet-4-5[^"]*" \(profile :anthropic_messages_v1\) does not support output_mode :native; use :tool/,
-                   fn -> ExAgent.new(model: model, output: Answer, output_mode: :native) end
+      assert %ExAgent{} = ExAgent.new(model: model, output: Answer, output_mode: :native)
     end
 
-    assert %ExAgent{} = ExAgent.new(model: "anthropic:claude-sonnet-4-5", output: Answer)
+    # A catalogue entry without json.schema cannot take output_config.format.
+    plain = %{
+      provider: :anthropic,
+      id: "claude-fixture",
+      capabilities: %{tools: %{enabled: true}}
+    }
+
+    assert_raise ArgumentError,
+                 ~r/\(profile :anthropic_messages_v1\) does not support output_mode :native; use :tool/,
+                 fn ->
+                   ExAgent.new(model: adapter(plain), output: Answer, output_mode: :native)
+                 end
+
+    # Dynamic keys have no constrained-decoding form: the definition fails.
+    assert_raise ArgumentError, ~r/cannot express the output schema .*additionalProperties/, fn ->
+      ExAgent.new(model: "anthropic:claude-sonnet-4-5", output: Counts, output_mode: :native)
+    end
+
+    assert %ExAgent{} =
+             ExAgent.new(model: "openai:gpt-4o-mini", output: Counts, output_mode: :native)
   end
 
   test "a C7 run paused with a 2.x binding v1 resumes without mismatch" do

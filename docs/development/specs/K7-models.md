@@ -336,4 +336,12 @@ y estos ajustes:
 - El descriptor de salida pasa a v2 si hay alguna función y marca su rama con
   `"kind" => "function"`. El nombre de cada función llega en `ModelRequestParameters.output_functions`.
 
-`:prompted` y `:native` para Anthropic y Gemini siguen en su propio corte.
+## Entró en 3.0: native en Anthropic, Gemini sin native (2026-11-25)
+
+- Anthropic: `output_config.format` por la opción stock `output_config` si el catálogo declara
+  `json.schema`. El schema del cable es una copia reducida a lo que admite la decodificación
+  restringida; lo que no tiene forma (claves dinámicas, objetos libres) da `ArgumentError` en `new/1`.
+- Gemini: sin native. Stock solo envía `responseJsonSchema` desde la operación `:object`, cuya
+  decodificación une el texto de los thoughts al JSON y lee como stop un prompt bloqueado, los
+  huecos que K7.5 cerró en `:chat`. Gemini usa `:tool`.
+- `:prompted` va en su propio corte.

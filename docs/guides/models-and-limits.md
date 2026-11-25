@@ -12,7 +12,7 @@ qualified for your endpoint.
 | Test a tool, a pause or a restart locally | `ExAgent.new(model: "test")` or a scripted `ExAgent.Models.Test` | Deterministic runtime execution. Use a real endpoint to evaluate prompt quality. |
 | Call tools, stream and return an Ecto struct | `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools, output: YourSchema)` with the provider key in its environment variable | The profile comes from the catalogue. Verify a tool call, a streamed completion and an extraction against your model before production. |
 | Own credentials or the endpoint (multitenant, gateway) | `ExAgent.Models.ReqLLM.new/1` with `api_key:` and, when needed, `base_url:` and an explicit model map | The instance never reads the environment. |
-| Extract native structured output | An OpenAI Chat or Responses model with `output_mode: :native` | The Ecto changeset checks the response locally. Anthropic and OpenRouter use `output_mode: :tool`. |
+| Extract native structured output | An OpenAI Chat or Responses model, or an Anthropic model whose catalogue declares `json.schema`, with `output_mode: :native` | The Ecto changeset checks the response locally. OpenRouter and Gemini use `output_mode: :tool`. |
 
 ### Copy a tested gateway configuration
 
@@ -130,7 +130,7 @@ optional property required and nullable (`anyOf` with `null`) and keep to
 
 What a profile can never do fails in `ExAgent.new/1` with an `ArgumentError`
 naming the model and profile, for example
-`"anthropic:claude-sonnet-5-5" (profile :anthropic_messages_v1) does not support output_mode :native; use :tool`.
+`"google:gemini-3.5-flash-lite" (profile :gemini_v1) does not support output_mode :native; use :tool`.
 Tools on `:text_v1` fail the same way. Checks that depend on a request
 (modality, history, options changed after `new/1`) return
 `%RequestError{reason: {:unsupported, what}}` before IO.

@@ -33,7 +33,7 @@ defmodule ExAgent.Models.ReqLLM do
   | `:chat_tools_v1` | `:openai`, wire `openai_chat` | yes | yes | `:disabled` |
   | `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
   | `:openai_responses_v1` | `:openai`, wire `openai_responses` | yes | yes | both |
-  | `:anthropic_messages_v1` | `:anthropic` | yes | no | both |
+  | `:anthropic_messages_v1` | `:anthropic` | yes | with catalogue `json.schema` | both |
   | `:gemini_v1` | `:google` (Gemini API) | yes | no | both |
   | `:text_v1` | any other provider, or `:openai` without wire | buffered text only | no | `:disabled` |
 
@@ -69,7 +69,12 @@ defmodule ExAgent.Models.ReqLLM do
     (stock would silently drop thinking), and the loop's output retries enforce
     required output. A fixed thinking budget that does not fit `max_tokens`
     rejects with `{:unsupported, :thinking_budget}` instead of stock's silent
-    enlargement.
+    enlargement. Native output, when the catalogue declares `json.schema`,
+    sends `output_config.format` with a copy of the schema reduced to what
+    constrained decoding accepts (closed objects, no numeric or length bounds,
+    `pattern`, `maxItems` or `minItems` above 1); the full schema is still
+    checked locally. Dynamic or free-form object keys, tuples and untyped
+    values cannot be expressed and raise in `ExAgent.new/1`.
   - **OpenAI Responses.** Always `store: false` with
     `include: ["reasoning.encrypted_content"]`; `previous_response_id` is never
     sent. Encrypted reasoning items are replayed from the continuation. Native
@@ -101,7 +106,10 @@ defmodule ExAgent.Models.ReqLLM do
     `allowedFunctionNames` (stock would silently send `AUTO` for any other
     form), and `presence_penalty`/`frequency_penalty` reject (stock drops
     them). Stock removes `additionalProperties` from declared schemas, so the
-    local envelope check is the only guard against extra keys.
+    local envelope check is the only guard against extra keys. There is no
+    native output: stock sends a response schema only from its `:object`
+    operation, whose decoding joins thought text into the JSON and reads a
+    blocked prompt as a stop.
 
   ## Tools, envelope and history
 
@@ -577,7 +585,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   @doc false
   # Static agent checks for `ExAgent.new/1`: what this profile can never do.
-  def check_definition!(%__MODULE__{} = model, tools?, output_mode) do
+  def check_definition!(%__MODULE__{} = model, tools?, output_mode, output \\ nil) do
     model = settle!(model)
     {:ok, resolved} = Backend.model(model.model)
     name = "#{label(resolved)} (profile #{inspect(model.profile)})"
@@ -592,7 +600,22 @@ defmodule ExAgent.Models.ReqLLM do
     if output_mode == :native and not native_supported?(model, resolved),
       do: raise(ArgumentError, "#{name} does not support output_mode :native; use :tool")
 
+    if output_mode == :native and is_atom(output) and output != nil,
+      do: native_schema!(model, ExAgent.OutputSchema.json_schema(output), name)
+
     :ok
+  end
+
+  # A schema the profile's native format can never express fails at definition.
+  defp native_schema!(model, schema, name) do
+    native_format(model.profile, Envelope.schema!(schema))
+  catch
+    {:req_llm_adapter, {:unsupported, {:native_schema, keyword}}} ->
+      raise ArgumentError,
+            "#{name} cannot express the output schema in native output (#{keyword}); use :tool"
+
+    {:req_llm_adapter, _} ->
+      :ok
   end
 
   @impl true
@@ -978,6 +1001,9 @@ defmodule ExAgent.Models.ReqLLM do
   defp native_supported?(%{profile: profile} = model, resolved)
        when profile in [:chat_tools_v1, :openai_responses_v1],
        do: tools_supported?(model, resolved)
+
+  defp native_supported?(%{profile: :anthropic_messages_v1} = model, resolved),
+    do: tools_supported?(model, resolved) and caps(resolved, [:json, :schema]) == true
 
   defp native_supported?(_, _), do: false
 
@@ -1425,13 +1451,7 @@ defmodule ExAgent.Models.ReqLLM do
         schema = Envelope.schema!(params.output_object.json_schema)
         unless is_map(schema), do: fail!({:unsupported, :native_schema_root})
 
-        base ++
-          [
-            response_format: %{
-              type: "json_schema",
-              json_schema: %{name: "final_result", strict: false, schema: schema}
-            }
-          ]
+        base ++ native_format(model.profile, schema)
 
       mode when mode in [:text, :tool] ->
         base
@@ -1440,6 +1460,85 @@ defmodule ExAgent.Models.ReqLLM do
         fail!({:unsupported, :native_output})
     end
   end
+
+  # Anthropic takes the schema as `output_config.format` (stock merges the
+  # reasoning effort into the same map); OpenAI as a non-strict
+  # `response_format`.
+  defp native_format(:anthropic_messages_v1, schema),
+    do: [output_config: %{format: %{type: "json_schema", schema: anthropic_schema!(schema)}}]
+
+  defp native_format(_profile, schema),
+    do: [
+      response_format: %{
+        type: "json_schema",
+        json_schema: %{name: "final_result", strict: false, schema: schema}
+      }
+    ]
+
+  # Anthropic's constrained decoding accepts a subset of JSON Schema and answers
+  # 400 to the rest. Constraints it cannot express leave the wire schema only:
+  # JSV and the changeset still check the answer against the full schema and
+  # ask for a correction. A shape it cannot express fails before IO: dynamic or
+  # free-form object keys, tuples, `anyOf` beside `type` and untyped values.
+  @anthropic_relaxed ~w(minimum maximum exclusiveMinimum exclusiveMaximum multipleOf minLength
+                        maxLength pattern maxItems uniqueItems contains minContains maxContains
+                        minProperties maxProperties not propertyNames if then else
+                        dependentSchemas examples deprecated readOnly writeOnly)
+  @anthropic_formats ~w(date-time time date duration email hostname uri ipv4 ipv6 uuid)
+
+  defp anthropic_schema!(schema) when is_map(schema) do
+    for key <- ~w(prefixItems patternProperties),
+        Map.has_key?(schema, key),
+        do: fail!({:unsupported, {:native_schema, key}})
+
+    schema =
+      schema
+      |> Map.drop(@anthropic_relaxed)
+      |> Map.reject(fn
+        {"format", format} -> format not in @anthropic_formats
+        {"minItems", count} -> count not in [0, 1]
+        _ -> false
+      end)
+      |> Map.new(fn
+        {"properties", properties} when is_map(properties) ->
+          {"properties", Map.new(properties, fn {k, v} -> {k, anthropic_schema!(v)} end)}
+
+        {key, value} when key in ~w(items additionalProperties) and is_map(value) ->
+          {key, anthropic_schema!(value)}
+
+        {key, list} when key in ~w(anyOf allOf oneOf) and is_list(list) ->
+          {if(key == "oneOf", do: "anyOf", else: key), Enum.map(list, &anthropic_schema!/1)}
+
+        pair ->
+          pair
+      end)
+
+    type = List.wrap(schema["type"])
+
+    cond do
+      Map.has_key?(schema, "oneOf") and Map.has_key?(schema, "anyOf") ->
+        fail!({:unsupported, {:native_schema, "oneOf"}})
+
+      Map.has_key?(schema, "anyOf") and
+          (Map.has_key?(schema, "type") or Map.has_key?(schema, "properties")) ->
+        fail!({:unsupported, {:native_schema, "anyOf"}})
+
+      "object" in type and
+          (not is_map(schema["properties"]) or schema["additionalProperties"] not in [nil, false]) ->
+        fail!({:unsupported, {:native_schema, "additionalProperties"}})
+
+      "object" in type ->
+        Map.put(schema, "additionalProperties", false)
+
+      type == [] and not Enum.any?(~w(anyOf allOf enum const), &Map.has_key?(schema, &1)) ->
+        fail!({:unsupported, {:native_schema, "type"}})
+
+      true ->
+        schema
+    end
+  end
+
+  defp anthropic_schema!(_schema), do: fail!({:unsupported, {:native_schema, "type"}})
 
   defp retry_http_options!(model, resolved, params) do
     http = model.http_options |> Keyword.delete(:receive_timeout) |> Keyword.put(:redirect, false)

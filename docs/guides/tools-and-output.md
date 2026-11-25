@@ -644,10 +644,19 @@ output function.
 ## Choose native output deliberately
 
 Native JSON Schema uses `output_mode: :native` on the agent with an OpenAI Chat
-or Responses model; on any other profile `ExAgent.new/1` raises. It sends a
-separate, non-strict schema (`response_format` on Chat, `text.format` on
-Responses) and does not create an output tool. The local changeset remains authoritative;
-there is no automatic fallback to tool mode or JSON repair. `ExAgent.new/1`
+or Responses model, or with an Anthropic model whose catalogue declares
+`json.schema`; on any other profile `ExAgent.new/1` raises. It does not create
+an output tool. OpenAI receives a separate, non-strict schema
+(`response_format` on Chat, `text.format` on Responses). Anthropic receives
+`output_config.format` and constrains its decoding to a reduced copy of the
+schema: every object with properties is closed and the constraints it cannot
+express (numeric bounds, lengths, `pattern`, `maxItems`, `minItems` above 1)
+are left out of that copy. A schema with dynamic map keys or a free-form
+`:map` field has no such form, so `ExAgent.new/1` raises; use `:tool` there.
+Gemini has no native mode: use `:tool`.
+
+The local changeset remains authoritative and checks the full schema; there is
+no automatic fallback to tool mode or JSON repair. `ExAgent.new/1`
 raises `ArgumentError` for `output_mode: :native` with text output, or when
 `:output` is neither `:text` nor a loaded Ecto schema module.
 

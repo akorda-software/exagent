@@ -45,6 +45,25 @@ defmodule ExAgent.ReqLLMProfilesTest do
     def changeset(data, attrs), do: data |> cast(attrs, [:value]) |> validate_required([:value])
   end
 
+  # Bounds Anthropic's constrained decoding cannot express (local only).
+  defmodule Bounded do
+    use Ecto.Schema
+    import Ecto.Changeset
+    @primary_key false
+    embedded_schema do
+      field(:value, :integer)
+      field(:label, :string)
+    end
+
+    def changeset(data, attrs) do
+      data
+      |> cast(attrs, [:value, :label])
+      |> validate_required([:value])
+      |> validate_number(:value, less_than_or_equal_to: 100)
+      |> validate_length(:label, max: 12)
+    end
+  end
+
   # --- fixtures ---------------------------------------------------------------
 
   defp model(profile, url, opts \\ [])
@@ -1029,6 +1048,87 @@ defmodule ExAgent.ReqLLMProfilesTest do
     end
 
     assert Enum.any?(two["input"], &(&1["role"] == "assistant"))
+  end
+
+  test "anthropic: native output sends output_config.format and replays its history" do
+    for mode <- [:buffered, :stream, :fragmented], reasoning <- [:disabled, :enabled] do
+      thinking = if reasoning == :enabled, do: [{"Plan.", "sig-#{mode}"}], else: []
+
+      url =
+        serve(:anthropic_messages_v1, mode, [
+          turn(thinking: thinking, text: ~s({"value":5,"label":"five"})),
+          turn(thinking: thinking, text: ~s({"value":6,"label":"six"}))
+        ])
+
+      model = model(:anthropic_messages_v1, url, reasoning_mode: reasoning)
+      agent = ExAgent.new(model: model, output: Bounded, output_mode: :native)
+
+      assert {:ok, %{output: %Bounded{value: 5, label: "five"}} = first} = run(agent, mode)
+      assert {:ok, history} = first.messages |> Message.to_json() |> Message.from_json()
+
+      assert {:ok, %{output: %Bounded{value: 6}}} = run(agent, mode, message_history: history)
+      assert [{_, one}, {_, two}] = requests()
+
+      for payload <- [one, two] do
+        assert %{"format" => %{"type" => "json_schema", "schema" => schema}} =
+                 payload["output_config"]
+
+        refute Map.has_key?(payload, "tools") or Map.has_key?(payload, "output_format")
+
+        # Bounds leave the wire schema; objects close their properties.
+        assert schema["additionalProperties"] == false
+        assert schema["properties"]["value"] == %{"type" => "integer"}
+
+        assert %{"anyOf" => [%{"type" => "string"}, %{"type" => "null"}]} =
+                 schema["properties"]["label"]
+      end
+
+      # The second request replays the first answer, with its signed thinking.
+      assert [_, %{"role" => "assistant", "content" => content} | _] = two["messages"]
+
+      if reasoning == :enabled,
+        do: assert(Enum.any?(content, &(&1["type"] == "thinking" and &1["signature"] =~ "sig-")))
+    end
+  end
+
+  test "anthropic: the reasoning effort and the native format share output_config" do
+    url = serve(:anthropic_messages_v1, :buffered, [final(~s({"value":5}))])
+
+    model =
+      model(:anthropic_messages_v1, url,
+        model: "anthropic:claude-opus-5-5",
+        reasoning_mode: :enabled,
+        reasoning_effort: "high"
+      )
+
+    agent = ExAgent.new(model: model, output: Bounded, output_mode: :native)
+    assert {:ok, %{output: %Bounded{value: 5}}} = run(agent, :buffered)
+    assert [{_, payload}] = requests()
+
+    assert %{"effort" => "high", "format" => %{"type" => "json_schema"}} =
+             payload["output_config"]
+  end
+
+  test "anthropic: native output keeps the full schema local and asks for a correction" do
+    url =
+      serve(:anthropic_messages_v1, :buffered, [
+        final(~s({"value":500,"label":"big"})),
+        final(~s({"value":50,"label":"fine"}))
+      ])
+
+    agent =
+      ExAgent.new(
+        model: model(:anthropic_messages_v1, url),
+        output: Bounded,
+        output_mode: :native
+      )
+
+    assert {:ok, %{output: %Bounded{value: 50}, messages: messages}} = run(agent, :buffered)
+
+    assert [%Part.Retry{content: retry}] =
+             for(%Message.Request{parts: p} <- messages, %Part.Retry{} = r <- p, do: r)
+
+    assert retry =~ "100"
   end
 
   test "a data URL image is sent inline: Anthropic base64 source, Responses data URL" do

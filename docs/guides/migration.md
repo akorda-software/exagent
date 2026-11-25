@@ -334,11 +334,11 @@ selected from the catalogue instead of requested:
 | 2.x | 3.0 |
 |---|---|
 | `tool_profile: :chat_tools_v1` or `:openrouter_chat_tools_v1` | Remove it (`profile: :auto` selects it from the provider and the declared wire) or pass `profile:`. A profile that contradicts the catalogue raises. |
-| `output_profile: :chat_json_schema_v1` | Remove it: `output_mode: :native` works on `:chat_tools_v1` and `:openai_responses_v1`, and raises in `ExAgent.new/1` on other profiles. |
+| `output_profile: :chat_json_schema_v1` | Remove it: `output_mode: :native` works on `:chat_tools_v1`, `:openai_responses_v1` and `:anthropic_messages_v1` (with catalogue `json.schema`), and raises in `ExAgent.new/1` on other profiles. |
 | `reasoning_mode: :none`, or nil | `:disabled`. When omitted, the mode is resolved from the catalogue (`:enabled` for a model that cannot turn reasoning off) and stored. |
 | `reasoning_effort: :medium` | `reasoning_effort: "medium"`, a string from the catalogue's `effort.values`. |
 | Buffered `total_timeout` nil inherited `config :req_llm` (unbounded by default); stream nil was 60 s | 120,000 ms for both; raise it up to 300,000 or stream. |
-| Anthropic rejected tools, thinking and any history with a response | Tools, streaming and signed thinking replay; `output_mode: :native` raises. |
+| Anthropic rejected tools, thinking and any history with a response | Tools, streaming and signed thinking replay; `output_mode: :native` uses `output_config.format` when the catalogue declares `json.schema`. |
 | `%ModelProfile{}` had `supports_json_object_output`, `supports_thinking` and `default_output_mode`; `output_mode` admitted `:prompted` and `:auto` | Those fields and modes are gone; remove them from custom models. |
 | A text-only or tool-call history without continuation was native on some profiles | Only a text-only response without continuation is accepted everywhere. Tool calls without one (for example from `Models.Test`) need `foreign_history: :portable`. |
 
