@@ -24,7 +24,13 @@ defmodule ExAgent.Run.DurableToolExecution do
            :execution_uncertain}
 
         phase["raw"] ->
-          wrap_tool10(original, ctx, state, phase)
+          call =
+            if phase.reviewed_args, do: %{original | args: phase.reviewed_args}, else: original
+
+          wrap_tool10(call, ctx, state, phase)
+
+        phase.reviewed_args && phase["state"] in ["prepared", "approval"] ->
+          execute_reviewed10(original, ctx, state, operation, phase.reviewed_args)
 
         phase["state"] == "child" ->
           execute_tool10(original, ctx, state, operation, phase["binding"]["args"])
@@ -155,7 +161,21 @@ defmodule ExAgent.Run.DurableToolExecution do
     end
   end
 
-  defp execute_tool10(original, ctx, state, operation, args) do
+  defp execute_reviewed10(original, ctx, state, operation, args) do
+    call = %{original | args: args}
+    tool = ToolExecution.find_tool(state, call.tool_name)
+
+    with :ok <- Retention.check(args, state.max_payload_bytes, :hook),
+         {:ok, _} <- Tool.validate_args(tool, args) do
+      execute_tool10(call, ctx, state, operation, args, :reviewer)
+    else
+      {:error, reason} ->
+        {ToolExecution.tool_return(call, :failed, ToolExecution.reason_msg(reason)), false,
+         reason}
+    end
+  end
+
+  defp execute_tool10(original, ctx, state, operation, args, source \\ :model) do
     alias ExAgent.Continuation.{ToolEvidence, Writer}
     tool = ToolExecution.find_tool(state, original.tool_name)
     call = %{original | args: args}
@@ -188,7 +208,7 @@ defmodule ExAgent.Run.DurableToolExecution do
       true ->
         with :ok <- check_callback10(state) do
           Observability.content(operation, :tool_arguments, args)
-          Run.emit(state, :tool_call_started, %{call: call, args_source: :model})
+          Run.emit(state, :tool_call_started, %{call: call, args_source: source})
 
           outcome =
             if tool.delegation,

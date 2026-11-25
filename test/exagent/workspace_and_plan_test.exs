@@ -614,7 +614,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
     assert {:succeeded, %{"text" => "second"}} = returns(result)["r"]
   end
 
-  test "composition admits workspace calls and rejects plan projection before any model IO" do
+  test "composition admits workspace calls alongside a plan" do
     alias ExAgent.Coordination.Composition
     start_supervised!({Store.ETS, table: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "composition")
@@ -642,22 +642,256 @@ defmodule ExAgent.WorkspaceAndPlanTest do
 
     cfg = Map.drop(base, [:definition, :model_ref, :model_codec])
 
-    assert {:error,
-            %{
-              reason: {:unsupported, :composition_request_projection},
-              partial: %{request_count: 0}
-            }} =
-             Composition.run(builder.([Plan.capability()]), "go",
-               continuation: %{cfg | id: "plan"}
-             )
-
     assert {:ok, %{status: :succeeded, steps: [step]}} =
-             Composition.run(builder.([Workspace.capability()]), "go", continuation: cfg)
+             Composition.run(builder.([Plan.capability(), Workspace.capability()]), "go",
+               continuation: cfg
+             )
 
     assert Enum.any?(
              ExAgent.Message.parts(step.messages),
              &match?(%Part.ToolReturn{tool_call_id: "read", content: %{"text" => "x"}}, &1)
            )
+  end
+
+  defp workflow(engine, base, caps, script) do
+    step = %{
+      id: "leaf",
+      agent: agent(caps, script),
+      definition: base.definition,
+      policy: base.policy,
+      model_ref: base.model_ref,
+      model_codec: base.model_codec,
+      output_ref: %{id: "text", version: "1"}
+    }
+
+    kind = if engine == ExAgent.Coordination.Flow, do: :parallel, else: :sequence
+    engine.new(id: "work", version: "1", kind: kind, steps: [step])
+  end
+
+  for engine <- [ExAgent.Coordination.Composition, ExAgent.Coordination.Flow] do
+    @tag engine: engine
+    test "#{inspect(engine)} preserves the input guard's approved arguments", %{engine: engine} do
+      start_supervised!({Store.ETS, table: __MODULE__})
+      store = Store.scoped({Store.ETS, __MODULE__}, "guarded")
+      base = config(store, "run")
+      plan = Plan.capability()
+      owner = self()
+
+      guard =
+        ExAgent.Guardrail.tool_input("plan_check", fn call ->
+          send(owner, {:checked, call.args})
+          :ok
+        end)
+
+      script = [batch(todos("p", [item("pending")])), "done"]
+      definition = workflow(engine, base, [plan, guard], script)
+
+      opts = [
+        continuation: Map.drop(base, [:definition, :model_ref, :model_codec]),
+        step_options: %{"leaf" => [permissions: Permissions.new!(rules: [{"write_todos", :ask}])]}
+      ]
+
+      assert {:ok, %{status: :paused}} = engine.run(definition, "go", opts)
+      assert {:ok, [request]} = Continuation.pending(store, "run")
+      assert request.decisions == [:approve, :deny]
+      [tool] = Plan.tools(plan)
+      host = [actor: :owner, authorize: fn _, _, _ -> {:ok, "owner"} end, tool: tool]
+
+      assert {:error, :unsupported_decision} =
+               Continuation.decide(store, request, {:approve, args: %{"items" => []}}, host)
+
+      assert {:ok, approved} = Continuation.decide(store, request, :approve, host)
+      assert {:ok, %{status: :succeeded}} = engine.resume(definition, approved.continuation, opts)
+      assert_received {:checked, %{"items" => [%{"status" => "pending"}]}}
+      refute_received {:checked, _}
+    end
+
+    @tag engine: engine
+    test "#{inspect(engine)} never replays an unconfirmed projected request", %{engine: engine} do
+      start_supervised!({Store.ETS, table: __MODULE__})
+      store = Store.scoped({Store.ETS, __MODULE__}, "uncertain")
+      base = config(store, "run")
+      owner = self()
+
+      script = [
+        batch(todos("p", [item("pending")])),
+        fn messages, _ ->
+          send(owner, {:dispatched, reminders(messages)})
+          raise "model acknowledgement lost"
+        end
+      ]
+
+      definition = workflow(engine, base, [Plan.capability()], script)
+
+      opts = [
+        continuation: Map.drop(%{base | lease_ms: 3_000}, [:definition, :model_ref, :model_codec])
+      ]
+
+      assert {:error, %ExAgent.RunError{}} = engine.run(definition, "go", opts)
+      assert_received {:dispatched, [_]}
+      assert {:ok, record} = Store.load_record(store, :agent, "run")
+
+      receive do
+      after
+        max(0, record["execution"]["lease_until"] - System.system_time(:millisecond) + 1) -> :ok
+      end
+
+      admin = [
+        record_id: record["record_id"],
+        revision: record["revision"],
+        operation_id: "recover",
+        actor: :owner,
+        authorize: fn _, _, _ -> {:ok, "owner"} end
+      ]
+
+      assert {:ok, %{status: :uncertain}} = Continuation.recover(store, "run", admin)
+      assert {:ok, %{record: uncertain, retryable_effects: []}} = Continuation.get(store, "run")
+
+      assert {:error, _} =
+               engine.resume(
+                 definition,
+                 ExAgent.SequenceApprovalFixture.reference(uncertain),
+                 opts
+               )
+
+      assert {:ok, ^uncertain} = Store.load_record(store, :agent, "run")
+      refute_received {:dispatched, _}
+    end
+
+    @tag engine: engine
+    test "#{inspect(engine)} binds the approved checklist to each request across two resumes", %{
+      engine: engine
+    } do
+      alias ExAgent.Continuation.Record
+      start_supervised!({Store.ETS, table: __MODULE__})
+      store = Store.scoped({Store.ETS, __MODULE__}, "plan")
+      base = config(store, "review")
+      owner = self()
+      plan = Plan.capability()
+      [tool] = Plan.tools(plan)
+      revised = %{item("in_progress") | "content" => "Reviewed"}
+
+      observe = fn step, answer ->
+        fn messages, _ ->
+          send(owner, {:request, step, messages})
+          answer
+        end
+      end
+
+      script = [
+        observe.(1, batch(todos("write", [item("pending")]))),
+        observe.(2, batch(todos("write", []))),
+        observe.(3, "done")
+      ]
+
+      definition = workflow(engine, base, [plan], script)
+
+      opts = [
+        continuation: Map.drop(base, [:definition, :model_ref, :model_codec]),
+        step_options: %{"leaf" => [permissions: Permissions.new!(rules: [{"write_todos", :ask}])]}
+      ]
+
+      review = [
+        tool: tool,
+        actor: :reviewer,
+        authorize: fn :reviewer, _, _ -> {:ok, "reviewer"} end
+      ]
+
+      assert {:ok, %{status: :paused}} = engine.run(definition, "go", opts)
+      assert_received {:request, 1, initial}
+      assert reminders(initial) == []
+      assert {:ok, [first]} = Continuation.pending(store, "review")
+      assert :edit in first.decisions
+
+      assert {:error, {:invalid_args, _}} =
+               Continuation.decide(
+                 store,
+                 first,
+                 {:approve, args: %{"items" => [revised, revised]}},
+                 review
+               )
+
+      assert {:ok, approved} =
+               Continuation.decide(
+                 store,
+                 first,
+                 {:approve, args: %{"items" => [revised]}},
+                 review
+               )
+
+      assert {:ok, %{status: :paused}} = engine.resume(definition, approved.continuation, opts)
+      assert_received {:request, 2, second}
+      assert [text] = reminders(second)
+      assert Jason.decode!(text) == [revised]
+      assert {:ok, [next]} = Continuation.pending(store, "review")
+      assert {:ok, cleared} = Continuation.decide(store, next, :approve, review)
+      assert {:ok, %{status: :succeeded}} = engine.resume(definition, cleared.continuation, opts)
+      assert_received {:request, 3, last}
+      assert reminders(last) == ["[]"]
+      refute_received {:request, _, _}
+
+      assert {:ok, record} = Store.load_record(store, :agent, "review")
+      key = {store.namespace, :agent, "review"}
+      assert :ok = Record.validate(record, key)
+      effects = record["execution"]["effects"]
+
+      [{_, first_data}, {model_id, second_data}, {_, last_data}] =
+        for(
+          {id, %{"intent" => %{"kind" => "model", "payload" => p}}} <- effects,
+          do: {p["step"], {id, p["request_data"]}}
+        )
+        |> Enum.sort()
+        |> Enum.map(&elem(&1, 1))
+
+      assert first_data["plan_projection"]["source"] == nil
+      source = second_data["plan_projection"]["source"]
+      assert effects[source]["intent"]["payload"]["args"] == %{"items" => [revised]}
+      assert last_data["plan_projection"]["source"] != source
+      assert second_data["messages"] == ExAgent.Message.to_json(second)
+      path = ["execution", "effects", model_id, "intent", "payload", "request_data"]
+
+      assert {:error, _} =
+               Record.validate(
+                 put_in(record, path ++ ["plan_projection", "hash"], String.duplicate("0", 64)),
+                 key
+               )
+
+      assert {:error, _} =
+               Record.validate(
+                 put_in(
+                   record,
+                   ["execution", "effects", source, "intent", "payload", "args"],
+                   first.args
+                 ),
+                 key
+               )
+
+      [node] = Map.values(record["execution"]["progress"]["runtime"]["children"])
+      assert {:ok, canonical} = ExAgent.Message.from_json(node["snapshot"]["message_history"])
+      assert reminders(canonical) == []
+
+      assert Enum.any?(
+               ExAgent.Message.parts(canonical),
+               &match?(%Part.ToolCall{args: %{"items" => [%{"status" => "pending"}]}}, &1)
+             )
+
+      # Recompute the fingerprint after changing the evidence: a valid hash
+      # alone cannot certify a future write, changed reminder, or reordered input.
+      for corrupt <- [
+            put_in(
+              second_data,
+              ["plan_projection", "source"],
+              last_data["plan_projection"]["source"]
+            ),
+            Map.put(second_data, "messages", last_data["messages"]),
+            Map.put(second_data, "messages", ExAgent.Message.to_json(Enum.reverse(second)))
+          ] do
+        {proof, data} = Map.pop!(corrupt, "plan_projection")
+        {:ok, hash} = Record.digest([data, Map.delete(proof, "hash")])
+        changed = put_in(corrupt, ["plan_projection", "hash"], hash)
+        assert {:error, _} = Record.validate(put_in(record, path, changed), key)
+      end
+    end
   end
 
   test "a lost write acknowledgement leaves an uncertain effect and refuses blind resume" do

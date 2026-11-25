@@ -200,7 +200,7 @@ defmodule ExAgent.Continuation do
             tool_name: approval["tool_name"],
             args: approval["args"],
             definition: approval["definition"],
-            decisions: decisions(record)
+            decisions: decisions(record, approval)
           }
         end
 
@@ -496,7 +496,7 @@ defmodule ExAgent.Continuation do
       original_args: approval["args"]
     }
 
-    with :ok <- supported(record, decision) do
+    with :ok <- supported(record, approval, decision) do
       case decision do
         {:approve, nil} ->
           {:ok, :approve, Map.put(base, "decision", "approve"),
@@ -524,10 +524,10 @@ defmodule ExAgent.Continuation do
   end
 
   # What the stored record accepts, whatever the request struct claims.
-  defp supported(record, {:edit, _}),
-    do: if(:edit in decisions(record), do: :ok, else: {:error, :unsupported_decision})
+  defp supported(record, approval, {:edit, _}),
+    do: if(:edit in decisions(record, approval), do: :ok, else: {:error, :unsupported_decision})
 
-  defp supported(_record, _decision), do: :ok
+  defp supported(_record, _approval, _decision), do: :ok
 
   defp edited_args(record, request, fields, args, tool, replay?) do
     with true <- tool.name == fields.tool_name,
@@ -535,7 +535,8 @@ defmodule ExAgent.Continuation do
          true <- replay? or hash == approval_schema(record, request) do
       with {:ok, _} <- Tool.validate_args(tool, args),
            {:ok, args} <- ExAgent.Tool.JSON.normalize(args),
-           :ok <- payload_limit(record, fields.run_id, args) do
+           :ok <- payload_limit(record, fields.run_id, args),
+           :ok <- structural_edit_limit(record, request, args) do
         {:ok, args}
       else
         {:error, errors} -> {:error, {:invalid_args, errors}}
@@ -547,6 +548,21 @@ defmodule ExAgent.Continuation do
 
   defp approval_schema(record, request),
     do: get_in(record, ["execution", "progress", "approvals", request.approval_id, "schema_hash"])
+
+  defp structural_edit_limit(%{"record_version" => 2} = record, request, args) do
+    approval = record["execution"]["progress"]["approvals"][request.approval_id]
+
+    if Frame.valid_plan_edit10?(record, approval, args),
+      do: :ok,
+      else:
+        ExAgent.Tool.JSON.error(
+          "",
+          "plan",
+          "Edited arguments exceed the checklist or payload limits"
+        )
+  end
+
+  defp structural_edit_limit(_, _, _), do: :ok
 
   defp payload_limit(record, run_id, args) do
     limit =
@@ -1125,8 +1141,13 @@ defmodule ExAgent.Continuation do
 
   defp kind(_), do: :agent
 
-  defp decisions(%{"record_version" => 2}), do: [:approve, :deny]
-  defp decisions(_), do: [:approve, :edit, :deny]
+  defp decisions(%{"record_version" => 2} = record, approval) do
+    if Frame.plan_limits10(record, approval),
+      do: [:approve, :edit, :deny],
+      else: [:approve, :deny]
+  end
+
+  defp decisions(_, _), do: [:approve, :edit, :deny]
 
   defp open_approvals(%{"execution" => %{"state" => "pending"} = e}),
     do:

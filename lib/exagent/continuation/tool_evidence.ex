@@ -1358,7 +1358,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
       effect["intent"]["kind"] == "tool" and effect["intent"]["call_id"] == call_id and
       payload["run_id"] == run and payload["model_request_id"] == request and
       payload["phase"] == "dispatch" and
-      Map.take(payload, ~w(tool_name args schema_hash call_hash)) === c["binding"] and
+      Map.take(payload, ~w(tool_name args schema_hash call_hash)) ===
+        Frame.dispatch_binding10(record, run, request, call_id, c["binding"]) and
       if is_nil(c["raw"]) do
         c["state"] in ~w(dispatching blocked) and effect["state"] == "running" and
           is_nil(effect["outcome"]) and is_nil(obs) and ops == []

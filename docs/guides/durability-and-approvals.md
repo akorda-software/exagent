@@ -213,8 +213,9 @@ A request's `:decisions` lists what it accepts:
 
 `:cancel` applies to the run, so `:decisions` does not list it and every
 request accepts it while its approval is still in the current run. The
-per-call decisions are `[:approve, :edit, :deny]` for agent runs and
-`[:approve, :deny]` for Composition and Flow calls; the stored record decides,
+per-call decisions are `[:approve, :edit, :deny]` for agent runs and for a
+Composition or Flow step's Plan checklist when the step has no tool-input
+guardrail. Other workflow approvals offer `[:approve, :deny]`. The stored record decides,
 whatever a request struct claims. Another decision returns
 `{:error, :unsupported_decision}`.
 An edit must use a tool with the request's name and schema fingerprint

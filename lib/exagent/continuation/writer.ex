@@ -358,15 +358,9 @@ defmodule ExAgent.Continuation.Writer do
 
   @doc false
   def check_request_projection(%{continuation_version: version} = run) when version in [10, 11],
-    do: canonical_request_projection(run)
+    do: ExAgent.Continuation.PlanProjection.check_live(run)
 
   def check_request_projection(_), do: :ok
-
-  defp canonical_request_projection(%{request_messages: projected, messages: history})
-       when is_nil(projected) or projected === history, do: :ok
-
-  defp canonical_request_projection(_),
-    do: {:error, {:unsupported, :composition_request_projection}}
 
   def model_done(nil, _), do: :ok
 
@@ -2126,7 +2120,9 @@ defmodule ExAgent.Continuation.Writer do
              Frame.node(root, run.run_id),
              node_config(s, run.run_id),
              root
-           ) do
+           ),
+         {:ok, data} <-
+           ExAgent.Continuation.PlanProjection.capture(data, run, s.record["execution"]) do
       {reply, next} = write10(s, "begin_effect", Map.put(target10(run), "request_data", data))
       {:reply, reply, next}
     else
@@ -2181,7 +2177,8 @@ defmodule ExAgent.Continuation.Writer do
         ExAgent.Continuation.ToolEvidence.key(run.run_id, run.model_request_id)
       ]
 
-    {:reply, {:ok, batch["calls"][id]}, s}
+    reviewed = Frame.reviewed_args10(s.record, run.run_id, run.model_request_id, id)
+    {:reply, {:ok, Map.put(batch["calls"][id], :reviewed_args, reviewed)}, s}
   end
 
   defp handle10({:admit, run, call, tool}, _, s) do
@@ -2224,6 +2221,16 @@ defmodule ExAgent.Continuation.Writer do
              else: write10(s, "call_wait", target10(run, call.tool_call_id))
 
         {:reply, if(reply == :ok, do: :pending, else: reply), next}
+
+      call.args !==
+          Frame.dispatch_binding10(
+            s.record,
+            run.run_id,
+            run.model_request_id,
+            call.tool_call_id,
+            current["binding"]
+          )["args"] ->
+        {:reply, {:error, :approval_mismatch}, s}
 
       true ->
         {reply, next} =
@@ -2439,11 +2446,8 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   # Frame10/11 certify every model request of a node against its canonical
-  # history and one tools and settings binding shared by all its requests. A
-  # capability that projects the messages (instructions/2, compaction, the
-  # final-step notice) or offers other tools or settings than the node's
-  # earlier requests is refused here, before the intent, with a K2 reason
-  # instead of an opaque rejection of the candidate record.
+  # history plus any journal-backed Plan reminder. The node also shares
+  # one tools and settings binding across all its requests.
   defp request_binding10(run, s) do
     frame = Frame.node(root10(s), run.run_id)
 
@@ -2452,7 +2456,7 @@ defmodule ExAgent.Continuation.Writer do
         e["intent"]["kind"] == "model" and e["intent"]["payload"]["run_id"] == run.run_id
       end)
 
-    with :ok <- canonical_request_projection(run) do
+    with :ok <- ExAgent.Continuation.PlanProjection.check_live(run) do
       if earlier? do
         settings = Map.from_struct(run.settings) |> Map.delete(:timeout)
 

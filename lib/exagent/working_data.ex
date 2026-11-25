@@ -46,7 +46,7 @@ defmodule ExAgent.WorkingData do
     if plan || workspace do
       changes = confirmed_changes(record["execution"], run, messages)
 
-      Enum.reduce_while(changes, {:ok, %{}}, fn {pos, name, args}, {:ok, data} ->
+      Enum.reduce_while(changes, {:ok, %{}}, fn {pos, _key, name, args}, {:ok, data} ->
         case restore_change(name, args, plan, workspace, pos, data) do
           {:ok, next} -> {:cont, {:ok, next}}
           _ -> {:halt, {:error, :invalid_scope_checkpoint}}
@@ -55,6 +55,15 @@ defmodule ExAgent.WorkingData do
     else
       {:ok, %{}}
     end
+  end
+
+  # A completed response can contain several writes. The transcript establishes
+  # their order and the confirmed dispatch supplies the reviewer's effective args.
+  def plan_sources(execution, run, messages) do
+    for {{step, _index}, key, "write_todos", %{"items" => items}} <-
+          confirmed_changes(execution, run, messages),
+        into: %{},
+        do: {step, {key, items}}
   end
 
   defp confirmed_changes(execution, run, messages) do
@@ -76,7 +85,7 @@ defmodule ExAgent.WorkingData do
         %{"phase" => "dispatch", "tool_name" => ^name, "args" => args} <- [
           effect["intent"]["payload"]
         ],
-        do: {{step, index}, name, args}
+        do: {{step, index}, key, name, args}
   end
 
   defp succeeded?(effect),

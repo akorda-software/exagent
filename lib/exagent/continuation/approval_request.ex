@@ -10,8 +10,9 @@ defmodule ExAgent.Continuation.ApprovalRequest do
   `:run_id` and `:call_id` identify the call inside the run, `:definition` is
   the `%{"id", "version"}` reference of the agent that requested it and
   `:decisions` lists what this request accepts: `:approve`, `:edit` (approve
-  with replacement arguments) and `:deny`. Composition and Flow calls accept
-  only `[:approve, :deny]`.
+  with replacement arguments) and `:deny`. In Composition and Flow a Plan
+  checklist offers edits when the node has no tool-input guardrail. Other
+  structural calls accept `[:approve, :deny]`.
 
   Ordinary inspection omits `:args`. An authorized review interface can read
   them through `request.args`. Run histories and stored records can also

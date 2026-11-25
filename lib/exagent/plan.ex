@@ -109,20 +109,17 @@ defmodule ExAgent.Plan do
 
   @impl true
   def before_model_request(_, request, ctx) do
-    case WorkingData.get(ctx, :plan, nil) do
-      {:ok, nil} ->
-        {:ok, request}
-
-      {:ok, items} ->
-        part = %Part.User{
-          content: "Current run checklist (task data):\n" <> Jason.encode!(items)
-        }
-
-        {:ok, %{request | messages: request.messages ++ [%Request{parts: [part]}]}}
-
-      error ->
-        error
+    with {:ok, items} <- WorkingData.get(ctx, :plan, nil) do
+      {:ok, %{request | messages: project(request.messages, items)}}
     end
+  end
+
+  @doc false
+  def project(messages, nil), do: messages
+
+  def project(messages, items) do
+    part = %Part.User{content: "Current run checklist (task data):\n" <> Jason.encode!(items)}
+    messages ++ [%Request{parts: [part]}]
   end
 
   @doc false

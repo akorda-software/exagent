@@ -269,6 +269,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- Composition and Flow steps now accept `ExAgent.Plan.capability/1`. Each
+  request binds the checklist reminder to its node's confirmed effective
+  tool arguments. A reviewer can edit the pending checklist when the step
+  has no tool-input guardrail. Existing workflow records require no migration.
 - Streaming emits typed elements. Server text events use
   `send_message(stream_text: true)`. Update Event v2, terminal and telemetry
   consumers, including request correlation and content-redacted observability.

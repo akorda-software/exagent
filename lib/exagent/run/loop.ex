@@ -41,10 +41,6 @@ defmodule ExAgent.Run.Loop do
 
           {:error, {:unsupported, reason}}
 
-        state.continuation_version in [10, 11] and
-            Enum.any?(state.capabilities, &is_struct(&1, ExAgent.Plan)) ->
-          {:error, {:unsupported, :composition_request_projection}}
-
         is_nil(state.continuation) ->
           Capabilities.check_guardrails(state, :input, state.prompt)
 

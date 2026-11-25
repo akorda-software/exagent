@@ -257,9 +257,20 @@ the current plan as a separate final user message, after the tool returns.
 The reminder keeps earlier requests and signed reasoning exchanges intact.
 The canonical history retains the model's original tool call
 and a short acknowledgement. Passing that history into a new run starts a new
-checklist. Plan works with synchronous runs, streams and agent continuations.
-Composition and Flow currently require a canonical request and reject Plan
-before the step's first model request.
+checklist. Plan works with synchronous runs, streams, agent continuations and
+durable Composition and Flow steps. Each workflow node has its own checklist.
+On resume, ExAgent verifies each recorded model request against the history
+prefix and the latest successful `write_todos` dispatch available at that step.
+An approved edit supplies the reminder's items. A denied write keeps the
+previous checklist, and an approved empty list projects `[]`.
+
+For a paused checklist call, inspect `request.decisions`. When it includes
+`:edit`, pass `{:approve, args: %{"items" => items}}` and the offered
+`write_todos` tool to `ExAgent.Continuation.decide/4`. A workflow node with a
+`:tool_input` guardrail offers plain approval or denial, because its guard
+already checked the prepared arguments before the pause. Other hooks that
+change the request messages, including active `ClearToolResults` edits, still
+return `{:unsupported, :composition_request_projection}`.
 
 ### Mounted text files
 

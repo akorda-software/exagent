@@ -7,6 +7,7 @@ defmodule ExAgent.Continuation.Frame do
     Authority,
     Outcome,
     OutputResolution,
+    PlanProjection,
     Record,
     ScopeLedger,
     ToolEvidence,
@@ -934,6 +935,7 @@ defmodule ExAgent.Continuation.Frame do
 
     confirmed = Enum.filter(models, &(&1["state"] == "confirmed"))
     true = OutputResolution.evidence?(record, child, messages, confirmed)
+    true = PlanProjection.verify_node?(models, record["execution"], id, messages)
 
     true =
       Enum.with_index(models)
@@ -973,7 +975,6 @@ defmodule ExAgent.Continuation.Frame do
         Record.exact?(p, ~w(phase run_id step history_index request_data)) and
           ExAgent.Continuation.RequestData.valid10?(data) and
           data["model_ref"] === child["model_ref"] and
-          data["messages"] === Message.to_json(Enum.take(messages, p["history_index"])) and
           ExAgent.Retention.executable?(Enum.take(messages, p["history_index"])) and
           data["tools"] === frame["selected_tools"] and data["settings"] === frame["settings"] and
           data["output_fingerprint"] === frame["output_fingerprint"] and
@@ -1191,6 +1192,56 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
+  # The batch and the approval keep the original prepared binding. Only the
+  # dispatch intent and the callable take the separately approved arguments.
+  def reviewed_args10(record, run, request, id) do
+    if approvals = record["execution"]["progress"]["approvals"] do
+      approval = approvals[journal_id(run, request, "approval", id)]
+      if Approval.edited?(approval), do: Approval.approved_args(approval)
+    end
+  end
+
+  def dispatch_binding10(record, run, request, id, binding) do
+    case reviewed_args10(record, run, request, id) do
+      nil -> binding
+      args -> %{binding | "args" => args}
+    end
+  end
+
+  def plan_limits10(
+        record,
+        %{"tool_name" => "write_todos", "run_id" => run, "call_id" => call} = a
+      ) do
+    Enum.find_value(record["execution"]["progress"]["runtime"]["tool_batches"], fn {_, batch} ->
+      request = batch["request_id"]
+
+      if batch["run_id"] == run and journal_id(run, request, "approval", call) == a["id"] do
+        case request_data10(record, run, request)["plan_projection"]["policy"] do
+          %{"allow_edit" => true} = policy -> policy
+          _ -> nil
+        end
+      end
+    end)
+  end
+
+  def plan_limits10(_, _), do: nil
+
+  def valid_plan_edit10?(record, approval, %{"items" => items} = args) when map_size(args) == 1 do
+    with %{"max_items" => n, "max_bytes" => b} <- plan_limits10(record, approval) do
+      limit =
+        node(record["execution"]["progress"]["runtime"], approval["run_id"])["limits"][
+          "max_payload_bytes"
+        ]
+
+      ExAgent.Plan.valid?(%ExAgent.Plan{max_items: n, max_bytes: b}, items) and
+        is_integer(limit) and Retention.bytes(args) <= limit
+    else
+      _ -> false
+    end
+  end
+
+  def valid_plan_edit10?(_, _, _), do: false
+
   defp authority_node10?(root, id) do
     child = root["children"][id]
     parent = root["authority"][child["parent_run_id"]]
@@ -1223,6 +1274,7 @@ defmodule ExAgent.Continuation.Frame do
 
     Enum.all?(approvals, fn {id, a} ->
       a["requested_revision"] <= record["revision"] and
+        (not Approval.edited?(a) or valid_plan_edit10?(record, a, Approval.approved_args(a))) and
         Enum.any?(record["receipts"], fn {_, receipt} ->
           receipt["operation"] == "pause" and receipt["revision"] == a["requested_revision"]
         end) and
@@ -1481,7 +1533,8 @@ defmodule ExAgent.Continuation.Frame do
     with :ok <- Record.validate(record, {config.store.namespace, :agent, config.id}),
          %{"frame_version" => version} when version in [10, 11] <-
            record["execution"]["progress"]["runtime"],
-         :ok <- validate_child_data(record, id) do
+         :ok <- validate_child_data(record, id),
+         :ok <- PlanProjection.check_restore(state, record, id) do
       restore_node(state, child_record(record, id), config)
     else
       {:error, _} = error -> error

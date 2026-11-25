@@ -397,7 +397,7 @@ projection saved no estimated tokens. Billing uses the separate usage ledger.
 Use `capabilities: [edit, summary]` to summarize only if the edited projection
 still exceeds the summary threshold. Configure `preserve_signed_prefix: true`
 on Summary to retain the same provider boundary. Each strategy has its own
-recent window. Durable Composition and Flow reject a changed request projection
+recent window. Durable Composition and Flow reject a request changed by compaction
 before model IO with `{:unsupported, :composition_request_projection}`.
 
 ### Recovering from a provider context overflow

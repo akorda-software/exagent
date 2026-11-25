@@ -26,6 +26,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   contador externo, judge, replay, pass^k e informe JSON. La simulación del
   usuario por modelo y los perfiles reales quedan fuera de esta evidencia.
 
+- **Plan en Composition y Flow (ola 5).** Implementada la proyección por nodo en Frame10/11. `workspace_and_plan_test.exs` cubre dos pausas, edición y borrado, evidencia alterada y no-replay. `published_continuation_restore_test.exs` cubre lectores 2.x. La compactación activa sigue fuera del contrato estructural.
 - **Ecto opcional (ola 4).** Implementada la salida Ecto opcional con rechazo en la definición si falta la dependencia. Sonda reproducible `elixir test/support/without_ecto.exs` para texto, tools, MCP, Server, Jobs y Frame3. Los mapas JSON Schema como `:output` quedan para evaluación en 3.x.
 - **Revisión de terminal, previews, plan y workspace.** Corregidos los ocho
   hallazgos en `after_run_test.exs`, `output_preview_test.exs` y

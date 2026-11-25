@@ -31,7 +31,8 @@ defmodule ExAgent.Continuation.RequestData do
   end
 
   def valid10?(data) do
-    Record.exact?(data, @fields ++ ["tool_descriptors"]) and
+    Record.exact?(Map.delete(data, "plan_projection"), @fields ++ ["tool_descriptors"]) and
+      ExAgent.Continuation.PlanProjection.valid?(data) and
       data["request_version"] === 2 and Record.reference?(data["model_ref"]) and
       hash?(data["model_state_hash"]) and
       (is_nil(data["output_fingerprint"]) or hash?(data["output_fingerprint"])) and
@@ -85,6 +86,9 @@ defmodule ExAgent.Continuation.RequestData do
          true <-
            root["children"][state.continuation_frame["run_id"]]["frame"] ===
              state.continuation_frame,
+         # A structural Plan proof needs the node's effect journal. Only the
+         # full-record restore certifies it; structural model retries stay closed.
+         false <- Map.has_key?(data, "plan_projection"),
          true <- valid10?(data),
          {:ok, current} <- descriptors(Map.values(state.prepared_tools)),
          true <- current === data["tool_descriptors"] do

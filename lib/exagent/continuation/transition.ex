@@ -146,10 +146,13 @@ defmodule ExAgent.Continuation.Transition do
         reduce(r, "recover", command["payload"], now)
 
       "decide" ->
-        # Frame10/11 decide per call: approve, or deny with an optional message.
-        if Map.has_key?(command["payload"], "args"),
-          do: {:error, :unsupported_operation},
-          else: decide(r, command["payload"], command["actor_id"], now)
+        payload = command["payload"]
+        approval = r["execution"]["progress"]["approvals"][payload["approval_id"]]
+
+        if Map.has_key?(payload, "args") and
+             not Frame.valid_plan_edit10?(r, approval, payload["args"]),
+           do: {:error, :unsupported_operation},
+           else: decide(r, command["payload"], command["actor_id"], now)
 
       operation when operation in ~w(cancel expire) ->
         reduce(r, operation, command["payload"], now)
@@ -1033,11 +1036,20 @@ defmodule ExAgent.Continuation.Transition do
       "kind" => "tool",
       "call_id" => p["call_id"],
       "payload" =>
-        Map.merge(call["binding"], %{
-          "run_id" => p["run_id"],
-          "model_request_id" => p["request_id"],
-          "phase" => "dispatch"
-        })
+        Map.merge(
+          Frame.dispatch_binding10(
+            r,
+            p["run_id"],
+            p["request_id"],
+            p["call_id"],
+            call["binding"]
+          ),
+          %{
+            "run_id" => p["run_id"],
+            "model_request_id" => p["request_id"],
+            "phase" => "dispatch"
+          }
+        )
     }
 
     root =

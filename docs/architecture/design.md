@@ -1071,7 +1071,7 @@ reproduce su recibo. Una solicitud que ya no coincide da `:stale_request` (tambi
 con una solicitud de un run anterior), otro lifetime `:record_mismatch` y un item ya decidido
 `:decision_conflict`; tras la fecha límite, `:expired`, y sobre un run que ya no está pendiente,
 `:invalid_transition`. `decisions` declara las decisiones por llamada que acepta el registro:
-`[:approve, :edit, :deny]` en el agente y `[:approve, :deny]` en Composition/Flow; lo demás,
+`[:approve, :edit, :deny]` en el agente y en una aprobación de Plan estructural sin guardrail de entrada de tool; el resto de llamadas de Composition/Flow ofrece `[:approve, :deny]`. Para decisiones fuera de la lista,
 `:unsupported_decision`, diga lo que diga la solicitud. `:cancel` es del run y no figura ahí. Una edición exige la tool con el nombre y el fingerprint de
 schema de la solicitud (`:tool_mismatch`) y args que pasan su validación, la normalización JSON y
 `max_payload_bytes` (`{:invalid_args, errores}`); args iguales a los del modelo son una aprobación
@@ -1218,7 +1218,7 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 **Límites conocidos.**
 - No hay exactly-once ni rollback de efectos externos. Entre el ACK de `begin_effect` y la API externa puede perderse el fence: ese caso queda incierto.
 - Un run admite 1024 recibos. Entre runs solo se conserva el último recibo de los 64 anteriores más recientes: reutilizar IDs de un run más antiguo no se detecta, y el ACK perdido de una escritura de un run anterior compactado da `:conflict` (se resuelve con `get/2`).
-- Las raíces Composition y Flow no admiten `reconcile`, `reconcile_model` ni `retry_effect` (`:unsupported_operation`), ni ediciones ni diferidas. Se borran en `completed`, `failed`, `cancelled` o `expired`.
+- Las raíces Composition y Flow admiten ediciones del checklist según la política de Plan del nodo. No admiten llamadas diferidas ni `reconcile`, `reconcile_model` o `retry_effect` (`:unsupported_operation`). Se borran en `completed`, `failed`, `cancelled` o `expired`.
 - Tras borrar un registro ya no se garantiza la deduplicación: un job que encuentra `:not_found` arranca un run nuevo.
 - `list_runs` no es un snapshot consistente. Las claves de otros namespaces cuentan para el límite de página.
 - Postgres usa `statement_timeout` y un timeout de transacción de 5 s fijos (`postgres.ex:406,413`). La DDL, los backups y la disponibilidad son responsabilidad de la aplicación.
@@ -1437,6 +1437,8 @@ permisos y continuación.
 - `ExAgent.Memory`: behaviour de backend, `tool/2`, `capability/2`, `preload/3`, `files/2`, `update/3` y `clear/2`. `Memory.Files` y `Memory.Capability` (privados) contienen los comandos puros y la capability.
 - `ExAgent.Plan.capability/1` aporta `write_todos` y un recordatorio por petición.
   La proyección añade una petición de usuario al final del intercambio completo.
+  Frame10/11 verifican el prefijo de cada petición, el último efecto confirmado
+  de ese nodo en orden de respuesta y llamada, y el recordatorio exacto.
   `ExAgent.Workspace.capability/1` monta árboles de texto en rutas de primer
   nivel y aporta seis tools. Las escrituras son exclusivas. `Workspace.Backend`
   define inventario, lectura y escritura condicional. [Contrato público](../guides/memory.md#mounted-text-files).
@@ -1650,6 +1652,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Una fila por turno alteraría pass^k y los pares. Contar tanto la pausa como el resultado reanudado duplicaría peticiones y tools.
 - **Impacto y migración.** Entrada aditiva y campo JSON v1 opcional `turn_count`; los lectores estrictos de terceros deben admitirlo. La trayectoria queda en memoria para el evaluador. Las filas anteriores siguen siendo legibles.
 - **Evidencia.** `eval_scenario_test.exs` cubre aprobación por ID, edición, rechazo, replay con juez, fallos y uso parcial. `examples/conversation_eval.exs` comprueba una escritura real en ETS por intento tras corregir la instrucción.
+
+### 2026-11-25 — Checklist verificable en Composition y Flow
+
+- **Problema.** Frame10/11 exigían igualdad con el historial y rechazaban incluso el primer paso de un agente con Plan. Una aprobación estructural solo podía aceptar o denegar los argumentos preparados.
+- **Decisión.** RequestData2 admite `plan_projection` en cada intento de un nodo con Plan, incluido el primero. El SHA-256 cubre la petición, la política del checklist y el ID del efecto fuente (nulo antes de la primera escritura). El verificador reconstruye el prefijo y el recordatorio desde los argumentos efectivos de despachos confirmados, por nodo, paso y posición en el lote. La aprobación retiene la propuesta original y el intent guarda la edición autorizada. Un guardrail de entrada de tool conserva aprobación simple o denegación para evitar volver a ejecutar un callback sin fase propia en el journal.
+- **Alternativas.** Aceptar un hash de mensajes sin reconstrucción permitiría justificar contenido arbitrario. ClearToolResults depende también de las opciones del compactor, los esquemas anunciados en su punto de la cadena de hooks y el prefijo firmado. El journal de escrituras de Plan no certifica esas entradas.
+- **Impacto y migración.** Opt-in en el mismo Frame10/11 y RequestData2. Sin el campo se exige la igualdad canónica de 2.x. La comparación de política al restaurar precede a los callbacks y efectos del paso. Una petición con compactación activa conserva el rechazo antes de la admisión del modelo.
+- **Evidencia.** `workspace_and_plan_test.exs` ejerce ambos motores con aprobación editada, dos reanudaciones, huellas recalculadas sobre evidencia falsa e incertidumbre de modelo. `published_continuation_restore_test.exs` conserva las fixtures publicadas.
 
 ### 2026-11-25 — Ecto opcional para schemas de salida
 
