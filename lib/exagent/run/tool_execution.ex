@@ -154,8 +154,10 @@ defmodule ExAgent.Run.ToolExecution do
         Observability.content(operation, :tool_arguments, args)
 
         {permission, call, args, source} =
-          case Capabilities.check_tool_input(state, call) do
-            :ok -> admit(call, tool, state)
+          with :ok <- Capabilities.check_tool_input(state, call),
+               :ok <- check_deferral(tool, state) do
+            admit(call, tool, state)
+          else
             error -> {error, call, args, :model}
           end
 
@@ -191,6 +193,9 @@ defmodule ExAgent.Run.ToolExecution do
           {:error, {:tool_approval_failed, _, _} = reason} ->
             {tool_return(call, :not_executed, "The tool approval callback failed."), false,
              reason}
+
+          {:error, {:tool_requires_deferral, _} = reason} ->
+            {not_admitted_return(call), false, reason}
 
           {:error, {kind, _, :tool_input, _} = reason}
           when kind in [:guardrail_tripped, :capability_failed] ->
@@ -401,15 +406,25 @@ defmodule ExAgent.Run.ToolExecution do
   def resolve_delegate(_, descriptor, ctx, args),
     do: ExAgent.Continuation.Delegation.resolve(descriptor, ctx, args)
 
+  def check_deferral(%Tool{requires_deferral: false}, _state), do: :ok
+
+  def check_deferral(%Tool{requires_deferral: true, name: name}, state) do
+    if supports_deferral?(state), do: :ok, else: {:error, {:tool_requires_deferral, name}}
+  end
+
+  defp supports_deferral?(state),
+    do:
+      not is_nil(state.continuation) and state.continuation_version in [nil, 3] and
+        is_nil(state.parent_run_id)
+
   # A deferral waits in the agent run's own durable record. Anywhere else the
   # callable already ran, so the call is unconfirmed and the run fails.
   def deferral({%Part.ToolReturn{status: :deferred} = part, _, _}, call, state) do
-    if state.continuation && state.continuation_version not in [10, 11] &&
-         is_nil(state.parent_run_id),
-       do: {part, false, nil},
-       else:
-         {%{interrupted_return(call) | usage: part.usage}, false,
-          {:deferral_unsupported, call.tool_name}}
+    if supports_deferral?(state),
+      do: {part, false, nil},
+      else:
+        {%{interrupted_return(call) | usage: part.usage}, false,
+         {:deferral_unsupported, call.tool_name}}
   end
 
   def deferral(outcome, _call, _state), do: outcome

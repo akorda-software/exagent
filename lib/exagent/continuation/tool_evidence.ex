@@ -97,6 +97,15 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def error(nil), do: nil
 
+  def error({:tool_requires_deferral, name}) do
+    %{
+      "code" => "tool_requires_deferral",
+      "message" => "The tool requires a compatible continuation.",
+      "details" => %{"tool_name" => name},
+      "omitted" => nil
+    }
+  end
+
   def error({:guardrail_tripped, name, stage, info}) when stage in [:tool_input, :tool_output] do
     %{
       "code" => "guardrail_tripped",
@@ -170,6 +179,10 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def error?(nil), do: true
 
+  def error?(%{"code" => "tool_requires_deferral", "details" => %{"tool_name" => name}} = e) do
+    Record.text?(name) and e === error({:tool_requires_deferral, name})
+  end
+
   def error?(%{"code" => "guardrail_tripped"} = e) do
     case live_error(e) do
       {:guardrail_tripped, name, _, info} = reason ->
@@ -191,6 +204,9 @@ defmodule ExAgent.Continuation.ToolEvidence do
   rescue
     _ -> false
   end
+
+  def live_error(%{"code" => "tool_requires_deferral", "details" => %{"tool_name" => name}}),
+    do: {:tool_requires_deferral, name}
 
   def live_error(%{
         "code" => "guardrail_tripped",
@@ -512,6 +528,12 @@ defmodule ExAgent.Continuation.ToolEvidence do
     _ -> false
   end
 
+  def host_raw10("tool_requires_deferral", call, e) do
+    if e === error({:tool_requires_deferral, call.tool_name}),
+      do: {:ok, raw10(call, :not_executed, e["message"], e)},
+      else: {:error, :invalid_host_source}
+  end
+
   def host_raw10("permission_denied", call, nil),
     do: {:ok, raw10(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted.", nil)}
 
@@ -600,6 +622,9 @@ defmodule ExAgent.Continuation.ToolEvidence do
     descriptor = data["tool_descriptors"][call.tool_name]
 
     case c["source"]["reason"] do
+      "tool_requires_deferral" ->
+        descriptor["requires_deferral"] === true
+
       "unknown_tool" ->
         is_map(data) and is_nil(descriptor)
 
@@ -715,16 +740,21 @@ defmodule ExAgent.Continuation.ToolEvidence do
             return10?(c["raw"]["result"], id, identity) and control10?(c["raw"]["control"]))) and
       (is_nil(c["result"]) or return10?(c["result"], id, identity)) and
       (is_nil(c["control"]) or control10?(c["control"])) and
-      guardrail_controls?(c) and phase10?(c, root, batch)
+      valid_call_controls?(c) and phase10?(c, root, batch)
   end
 
   # A pre-dispatch decision is a host rejection. An effect can attest an
   # output decision only at settlement, after its independent raw receipt.
-  defp guardrail_controls?(c) do
+  defp valid_call_controls?(c) do
     raw = c["raw"]["control"]
     final = c["control"]
 
     cond do
+      "tool_requires_deferral" in [raw["error"]["code"], final["error"]["code"]] ->
+        c["source"]["kind"] == "child" or
+          (c["source"]["reason"] == "tool_requires_deferral" and raw["retry"] === false and
+             final === raw)
+
       raw["error"]["code"] == "guardrail_tripped" ->
         raw["retry"] === false and
           (c["source"]["kind"] == "child" or
@@ -767,7 +797,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
   defp source10?(%{"kind" => "host", "phase" => "unprepared"} = source, _, c, _, _) do
     Record.exact?(source, ~w(kind phase reason tool_name call_hash)) and is_nil(c["binding"]) and
       Record.text?(source["tool_name"]) and hash?(source["call_hash"]) and
-      source["reason"] in ~w(before_hook_error capability_denied guardrail_tripped unknown_tool malformed_args args_validation_error preparation_retention)
+      source["reason"] in ~w(before_hook_error capability_denied guardrail_tripped tool_requires_deferral unknown_tool malformed_args args_validation_error preparation_retention)
   end
 
   defp source10?(%{"kind" => "host", "reason" => reason} = source, _, c, _, _)

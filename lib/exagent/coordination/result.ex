@@ -65,11 +65,11 @@ defmodule ExAgent.Coordination.Result do
     children = if frame, do: frame["children"], else: %{}
 
     # Fail-fast closes unfinished nodes as cancelled. The selected call
-    # certificate identifies the one step that actually tripped its guard.
-    tripped_step =
+    # certificate identifies the step that failed its execution controls.
+    rejected_step =
       case {state, frame["frontier"]["fatal"]} do
-        {"failed",
-         %{"kind" => "call", "run_id" => run, "error" => %{"code" => "guardrail_tripped"}}} ->
+        {"failed", %{"kind" => "call", "run_id" => run, "error" => %{"code" => code}}}
+        when code in ["guardrail_tripped", "tool_requires_deferral"] ->
           ExAgent.Continuation.Frame.branch_id11(frame, run)
 
         _ ->
@@ -105,7 +105,7 @@ defmodule ExAgent.Coordination.Result do
               is_nil(child) -> :not_started
               child["status"] == "completed" -> :succeeded
               child["status"] == "failed" -> :failed
-              step.id == tripped_step -> :failed
+              step.id == rejected_step -> :failed
               child["status"] == "cancelled" -> :cancelled
               child["status"] == "suspended" and state == "pending" -> :paused
               true -> :running

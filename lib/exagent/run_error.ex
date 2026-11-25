@@ -41,6 +41,11 @@ defmodule ExAgent.RunError do
   `{:tool_execution_failed, name, :result_unconfirmed}`. Its tool return has
   status `:unknown`. Reconcile the effect before resuming a durable run.
 
+  A call to a tool with `requires_deferral: true` outside a compatible root
+  continuation fails with `{:tool_requires_deferral, name}` and a
+  `:not_executed` return. An undeclared tool that dynamically defers there
+  has already run and its effect is unconfirmed.
+
   The partial model is a live runtime value and may contain credentials. Use
   the message/snapshot codecs rather than exporting this struct as JSON.
 

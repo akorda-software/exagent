@@ -103,6 +103,7 @@ defmodule ExAgent.MCP.Server.Tools do
          {:ok, effective} <- Tool.validate_args(tool, effective),
          :ok <- Capabilities.check_tool_input(state, %{call | args: effective}),
          :allow <- admit(tool, config, args, effective),
+         :ok <- ToolExecution.check_deferral(tool, state),
          true <- System.monotonic_time(:millisecond) < deadline do
       call = %{call | args: effective}
       Exchange.advance(config.progress)
@@ -141,6 +142,9 @@ defmodule ExAgent.MCP.Server.Tools do
 
       false ->
         {:error, "Tool deadline exceeded."}
+
+      {:error, {:tool_requires_deferral, _}} ->
+        {:ok, content("This tool requires a host continuation. The tool did not run.", true)}
 
       {:error, {:guardrail_tripped, name, _stage, _info}} ->
         {:ok, content("Guardrail #{name} blocked the call. The tool did not run.", true)}

@@ -200,6 +200,7 @@ defmodule ExAgent.MCP.ServerTest do
     tools = [
       tool("ask", effect),
       tool("guard", effect, requires_approval: true),
+      tool("external", effect, requires_deferral: true),
       tool("fail", fn _ -> {:tool_error, "change the value"} end),
       tool("defer", fn _ ->
         send(parent, :deferred)
@@ -218,6 +219,10 @@ defmodule ExAgent.MCP.ServerTest do
       assert msg =~ "approval"
     end
 
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => msg}]}} =
+             call(server, sid, "external")
+
+    assert msg =~ "continuation"
     refute_received :ran
 
     assert %{"result" => %{"isError" => true, "content" => [%{"text" => "change the value"}]}} =

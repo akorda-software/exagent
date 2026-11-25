@@ -19,6 +19,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   autoridad, rechazo previo al efecto y C7, errores HTTP y uso cualificado.
   Pendientes corrección upstream, reevaluación offline y cualificación real.
 - **Exportación de eventos y constructores estrictos (ola 6).** Implementadas la selección explícita de metadata y la validación de claves antes de construir. Evidencia offline en `event_test.exs`, `configuration_boundary_test.exs`, `skills_test.exs` y `published_continuation_restore_test.exs`. Corresponde al host elegir qué valores completos se pueden exportar.
+- **Tools que requieren deferral (ola 6).** Implementada la admisión previa al
+  despacho en agentes, Server, hijos, MCP y hojas de Composition/Flow. Las
+  pruebas de deferral y de workflow contrastan efectos y estado persistido. En
+  la integración Jobs/Oban aplicar el flag cuando el callback que encola
+  devuelve `{:defer, meta}` y necesita que el host aporte el resultado.
+  `Jobs.background/2` devuelve el ID del job y ejecuta la tool envuelta
+  fuera del inbox. Queda pendiente rechazar allí las tools envueltas que
+  requieran deferral, incluso si la llamada que encola tiene continuación.
 
 - **Ventana de contexto del proveedor (ola 5).** Error tipado y recuperación
   opcional de un solo reintento en runs vivos. Fixtures offline de OpenAI,

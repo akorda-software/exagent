@@ -19,6 +19,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   rejection. Treat zero token counts without presence evidence as unknown
   (`nil`) in Bedrock usage. [Profile](guides/models-and-limits.md#amazon-bedrock-converse)
 
+- Set `Tool.new(requires_deferral: true, ...)` when a callback hands work off
+  and needs to return `{:defer, meta}`. Incompatible runs reject the call
+  with `{:tool_requires_deferral, name}` before dispatch. The flag defaults
+  to `false`. It binds the tool in new continuations, so finish pending
+  runs with their original definition before enabling it.
+
 - Provider input-window rejections now carry `RequestError.reason == :context_overflow`.
   Applications matching the generic `:model_request_failed` atom inside
   `RequestError` should handle the new reason. Opt in to one smaller request

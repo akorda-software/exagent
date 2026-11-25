@@ -76,6 +76,38 @@ defmodule ExAgent.FlowRuntimeTest do
 
   for module <- [Composition, Flow] do
     @tag workflow: module
+    test "#{inspect(module)} certifies a declared deferral rejection before tool intent",
+         %{workflow: module} = c do
+      tool = %{effect(self(), "render") | requires_deferral: true}
+      leaf = branch("leaf", agent([{:tool_calls, [call("render", "r")]}], [tool]))
+      kind = if module == Flow, do: :parallel, else: :sequence
+      definition = module.new(kind: kind, id: "deferral", version: "1", steps: [leaf])
+
+      assert {:error,
+              %ExAgent.RunError{reason: {:tool_requires_deferral, "render"}, partial: result}} =
+               module.run(definition, "render", continuation: c.config)
+
+      assert [%{status: :failed}] = result.steps
+
+      assert {:ok, %{effects: effects, status: :failed, record: record}} =
+               Continuation.get(c.store, "flow")
+
+      refute Enum.any?(effects, &(&1.kind == :tool))
+      [batch] = Map.values(record["execution"]["progress"]["runtime"]["tool_batches"])
+
+      assert %{"state" => "settled", "source" => %{"kind" => "host"}, "result" => bytes} =
+               batch["calls"]["r"]
+
+      assert {:ok, [%{parts: [%{status: :not_executed}]}]} = ExAgent.Message.from_json(bytes)
+
+      assert {:error,
+              %ExAgent.RunError{reason: {:workflow_failed, %{"code" => "tool_requires_deferral"}}}} =
+               module.resume(definition, result.continuation, continuation: c.config)
+
+      refute_received {:effect, "render", _}
+    end
+
+    @tag workflow: module
     test "#{inspect(module)} rejects overflow recovery before leaf dispatch",
          %{workflow: module} = c do
       leaf = %{

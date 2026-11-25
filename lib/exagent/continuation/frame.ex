@@ -1143,7 +1143,7 @@ defmodule ExAgent.Continuation.Frame do
           b = c["binding"]
           d = data["tool_descriptors"][b["tool_name"]]
 
-          is_map(d) and d["kind"] == "function" and
+          is_map(d) and d["kind"] == "function" and d["requires_deferral"] != true and
             (c["source"]["kind"] not in ~w(effect child) or
                authorized10?(record, batch["run_id"], batch["request_id"], id, b)) and
             ExAgent.Tool.validate_args(
@@ -2275,6 +2275,7 @@ defmodule ExAgent.Continuation.Frame do
 
       data = if delegation, do: Map.put(data, "delegation", delegation), else: data
       data = if tool.requires_approval, do: Map.put(data, "requires_approval", true), else: data
+      data = if tool.requires_deferral, do: Map.put(data, "requires_deferral", true), else: data
       data = if binding, do: Map.put(data, "execution_binding", binding), else: data
       JSON.normalize(data)
     end

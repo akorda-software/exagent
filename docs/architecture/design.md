@@ -1107,6 +1107,11 @@ los bytes del `ToolReturn`; el reductor lo coloca en el frame, así que un reint
 item reproduce su recibo aunque después se decidieran otros items de la bandeja. Una diferida de un
 lote cuya otra llamada quedó incierta vuelve a la bandeja al reconciliarla: el run queda `pending`. Sin continuación, o en un hijo, la llamada queda `:unknown` y el
 run falla con `{:deferral_unsupported, name}`. Composition y Flow no las admiten.
+Con `requires_deferral: true`, la admisión de la llamada exige una raíz Frame3
+con writer, incluido Server. Un rechazo produce `:not_executed` y
+`{:tool_requires_deferral, name}` antes del intent de despacho. En Frame3 hijo
+queda el recibo `pre_dispatch` y en Frame10/11 la fuente es `host`. La
+incertidumbre de una delegación Frame3 sin terminal confirmado se conserva.
 
 *Estados.* Almacenados: `ready`, `claimed`, `pending`, `uncertain`, `completed`, `denied`,
 `expired` y `cancelled`; `failed` solo existe en Frame10/11. La consulta deriva dos más:
@@ -1655,6 +1660,21 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Una lista de exclusión tendría que anticipar las claves privadas de cada host. Validar solo en el consumidor dejaría que una errata alterase el valor construido.
 - **Impacto y migración.** Declarar los campos necesarios para cada destino y revisar el valor completo de cada campo. Corregir opciones desconocidas o repetidas en origen. El contrato de lectura de históricos C7 y 2.x conserva el formato publicado.
 - **Evidencia.** `event_test.exs` comprueba el JSON exportado, las claves de distinto tipo y los terminales. `configuration_boundary_test.exs` y `skills_test.exs` ejercitan los constructores y `published_continuation_restore_test.exs` restaura las fixtures publicadas.
+
+### 2026-11-25 — Declarar la necesidad de diferir una tool
+
+- **Problema.** Un callback podía encolar trabajo y descubrir al devolver
+  `{:defer, meta}` que su run carecía de bandeja de continuación.
+- **Decisión.** `requires_deferral: true` condiciona la admisión de la llamada.
+  El descriptor persistido incluye el flag solo cuando está activo. Frame10/11
+  certifican el rechazo contra el descriptor ofrecido y los bytes del resultado.
+- **Alternativas.** Rechazar todo el catálogo impediría usar herramientas
+  independientes. Inspeccionar el retorno llega después del efecto.
+- **Impacto y migración.** El valor inicial `false` conserva fingerprints
+  publicados. Activarlo cambia la identidad de la tool. Terminar las
+  continuaciones abiertas con su definición original antes de adoptar el flag.
+- **Evidencia.** `continuation_deferral_test.exs`, `flow_runtime_test.exs` y
+  `mcp/server_test.exs` observan callbacks, recibos y errores mediante las API públicas.
 
 ### 2026-11-25 — Progreso y aprobación en el POST de MCP
 

@@ -249,6 +249,25 @@ when its timeout exceeds the persisted `:tool_timeout`.
 
 ### Confirm a background submission
 
+For a tool whose result arrives through the continuation inbox, declare that
+requirement before handing the work to an external service:
+
+```elixir
+render = ExAgent.Tool.new(
+  name: "render",
+  requires_deferral: true,
+  call: fn _ctx, args ->
+    {:ok, id} = MyApp.RenderQueue.submit(args)
+    {:defer, %{"job_id" => id}}
+  end
+)
+```
+
+The runtime checks this flag when the model calls the tool. A tool that
+returns a job ID as its final result can run without a continuation.
+An MCP server reports a declared rejection as a tool error before invoking
+the callback. [Receiving the result](durability-and-approvals.md#defer-a-tool-call)
+
 `Jobs.background/2` and `Jobs.agent_tool/1` return a status in the tool
 result. On `"running"`, follow the job ID. On `"not_started"`, this
 submission was refused or the local destination was absent before dispatch.

@@ -16,7 +16,7 @@ defmodule ExAgent.ContinuationDeferralTest do
   test "C4a: a deferral pauses, survives a restart and resumes once with the supplied result",
        %{store: store} do
     owner = self()
-    events = Enum.to_list(ExAgent.run_stream(agent(owner, :external), "render", options(store)))
+    events = Enum.to_list(ExAgent.run_stream(declared_agent(owner), "render", options(store)))
     assert {:result, %ExAgent.Result{status: :paused}} = List.last(events)
 
     assert {:tool_call_started, %{args_source: :model}} =
@@ -53,7 +53,10 @@ defmodule ExAgent.ContinuationDeferralTest do
     refute inspect(call) =~ "job-1"
     refute inspect(call) =~ "intro"
 
-    agent = agent(owner, :external)
+    assert {:error, :tool_mismatch} =
+             supply(fresh, call, {:succeeded, "result"}, agent(owner, :external))
+
+    agent = declared_agent(owner)
 
     assert {:ok, %{status: :approved, pending: 0, continuation: ref}} =
              supply(fresh, call, {:succeeded, %{"url" => "https://cdn.test/v.mp4"}}, agent)
@@ -284,6 +287,116 @@ defmodule ExAgent.ContinuationDeferralTest do
 
     assert [%Part.ToolReturn{status: :unknown}] =
              for(%Part.ToolReturn{} = p <- ExAgent.Message.parts(error.partial.messages), do: p)
+  end
+
+  test "declared deferral stops before dispatch in a volatile run and stream" do
+    agent = declared_agent(self())
+
+    assert {:error, %ExAgent.RunError{reason: {:tool_requires_deferral, "render"}} = error} =
+             ExAgent.run(agent, "render")
+
+    assert %{"render" => {:not_executed, _}} = returns(error.partial.messages)
+    refute ExAgent.RunError.unconfirmed_effect?(error)
+    events = Enum.to_list(ExAgent.run_stream(agent, "render"))
+
+    assert {:error, %ExAgent.RunError{reason: {:tool_requires_deferral, "render"}}} =
+             List.last(events)
+
+    refute List.keymember?(events, :tool_call_started, 0)
+    refute_received {:effect, "render"}
+    refute_received {:model, 2, _}
+
+    unused = %{agent | model: %ExAgent.Models.Test{script: ["plain answer"]}}
+    assert {:ok, %{output: "plain answer"}} = ExAgent.run(unused, "answer")
+  end
+
+  test "the flag is a boolean execution control private to the host" do
+    assert_raise ArgumentError, ~r/requires_deferral/, fn -> Tool.new(requires_deferral: nil) end
+    [declared] = declared_agent(self()).tools
+    ordinary = tool(self(), :external)
+    assert Tool.definition(declared) == Tool.definition(ordinary)
+    assert {:ok, ordinary_data} = ExAgent.Continuation.Frame.fingerprint_data(ordinary)
+    refute Map.has_key?(ordinary_data, "requires_deferral")
+
+    assert ExAgent.Continuation.Frame.fingerprint_data(declared) ==
+             {:ok, Map.put(ordinary_data, "requires_deferral", true)}
+  end
+
+  test "a Server checks the running conversation's continuation", %{store: store} do
+    alias ExAgent.Server
+    agent = declared_agent(self())
+    opts = [agent: agent, namespace: @namespace, store: {Store.ETS, __MODULE__}]
+    plain = start_supervised!({Server, [agent_id: "plain"] ++ opts})
+
+    assert {:error, %ExAgent.RunError{reason: {:tool_requires_deferral, "render"}}} =
+             Server.chat(plain, "render")
+
+    refute_received {:effect, "render"}
+
+    config = Map.drop(options(store)[:continuation], [:store, :id])
+
+    durable =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Server, [agent_id: "durable", continuation: config] ++ opts},
+          id: :durable
+        )
+      )
+
+    assert {:ok, %{status: :paused}} = Server.chat(durable, "render")
+    assert {:ok, [%DeferredCall{tool_name: "render"}]} = Server.pending(durable)
+    assert_received {:effect, "render"}
+  end
+
+  test "a delegated child cannot use the parent continuation to defer", %{store: store} do
+    config = options(store)[:continuation]
+    refs = Map.take(config, [:definition, :policy, :model_ref, :model_codec])
+    child = %{declared_agent(self()) | name: "deferring-child"}
+    delegate = ExAgent.Coordination.delegation_tool(child, continuation: refs)
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(handler, [:exagent, :run, :exception], &__MODULE__.child_error/4, self())
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    call = %Part.ToolCall{
+      tool_name: "delegate",
+      tool_call_id: "delegate",
+      args: %{"prompt" => "render"}
+    }
+
+    parent =
+      ExAgent.new(model: %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}, tools: [delegate])
+
+    for {opts, expected} <- [
+          {[], {:tool_execution_failed, "delegate", {:tool_requires_deferral, "render"}}},
+          {options(store), :execution_uncertain}
+        ] do
+      assert {:error, %ExAgent.RunError{reason: ^expected}} = ExAgent.run(parent, "go", opts)
+      assert_received {:child_failed, %{type: "tool_requires_deferral"}}
+      refute_received {:effect, "render"}
+    end
+
+    assert {:ok, %{effects: effects, record: record}} = Continuation.get(store, "run")
+    assert Enum.count(effects, &(&1.kind == :model)) == 2
+
+    assert [%{status: :not_executed, effect_id: id}] =
+             Enum.filter(effects, &(&1.tool_name == "render"))
+
+    assert get_in(record, ["execution", "effects", id, "intent", "payload", "phase"]) ==
+             "pre_dispatch"
+  end
+
+  def child_error(_, _, %{agent: "deferring-child", reason: reason}, owner),
+    do: send(owner, {:child_failed, reason})
+
+  def child_error(_, _, _, _), do: :ok
+
+  defp declared_agent(owner) do
+    agent = agent(owner, :external)
+    [render] = agent.tools
+    %{agent | tools: [%{render | requires_deferral: true}]}
   end
 
   defp agent(owner, kind) do

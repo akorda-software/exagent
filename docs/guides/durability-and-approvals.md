@@ -250,6 +250,14 @@ lifetime returns `{:error, :record_mismatch}` and an item already decided
 
 ### Defer a tool call
 
+Set `requires_deferral: true` on a tool whose callback needs an inbox for
+its result. ExAgent checks the selected tool after validating its arguments
+and before approval, dispatch intent and callback. A root agent or Server
+with a Frame 3 continuation can execute it. A volatile run, a delegated child
+or a Composition/Flow leaf rejects it with `{:tool_requires_deferral, name}`
+and a `:not_executed` return. A Server snapshot store alone is insufficient.
+The same check applies when consuming a stream.
+
 A tool whose work continues outside the run (a render job, a form a person
 fills in) returns `{:defer, meta}` or `{:defer, meta, kind: :input}`. A durable
 agent run pauses; `pending/2` lists the call as a `%DeferredCall{}` with the
@@ -283,9 +291,17 @@ continuation and no effect retry; it never becomes ready again. Past the run's
 deadline, resolving the last uncertainty with nothing left open also ends the
 run `:expired`. `kind: :input`
 only waits for data, so cancelling ends cleanly.
-Without a durable `:continuation`, or in a delegated child, the call is
-`:unknown` and the run fails with `{:deferral_unsupported, name}`. Composition
-and Flow nodes do not support deferrals.
+With the default `requires_deferral: false`, a callback can still defer
+dynamically. If its run cannot accept that return, the effect is already
+unconfirmed and needs reconciliation. A volatile run reports
+`{:deferral_unsupported, name}` and `:unknown`.
+
+A Frame 3 child records a declared rejection as a confirmed `:not_executed`
+receipt with a `pre_dispatch` intent payload. The enclosing delegation can
+still return `:execution_uncertain` because Frame 3 cannot certify a failed
+child terminal. Frame 10/11 workflow leaves persist the rejection as a host
+decision. Reading their failed workflow again yields `{:workflow_failed,
+portable_error}` with the code `"tool_requires_deferral"`.
 
 Call `ExAgent.resume/3` or `ExAgent.resume_stream/3` only when the reply
 contains a continuation reference. With valid configuration, a missing

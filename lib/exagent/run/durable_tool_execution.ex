@@ -99,6 +99,7 @@ defmodule ExAgent.Run.DurableToolExecution do
                              effective
                              | args: args
                            }),
+                         :ok <- ToolExecution.check_deferral(tool, state),
                          :ok <-
                            ExAgent.Continuation.Writer.phase10(
                              state.continuation,
@@ -109,6 +110,9 @@ defmodule ExAgent.Run.DurableToolExecution do
                            ) do
                       execute_tool10(original, ctx, state, operation, args)
                     else
+                      {:error, {:tool_requires_deferral, _} = reason} ->
+                        reject_tool10(original, state, "tool_requires_deferral", reason)
+
                       {:error, {:guardrail_tripped, _, :tool_input, _} = reason} ->
                         reject_tool10(original, state, "guardrail_tripped", reason)
 

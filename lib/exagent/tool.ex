@@ -22,6 +22,12 @@ defmodule ExAgent.Tool do
 
   ## Execution controls
 
+  Set `:requires_deferral` to `true` for a callable that needs to return
+  `{:defer, meta}`. Only a root agent with a compatible continuation can
+  execute it. Other runs reject the call before recording a tool intent or
+  invoking the callable. This flag defaults to `false` and is part of the
+  continuation fingerprint. The provider sees only the ordinary definition.
+
   Calls from one model response run concurrently by default, bounded by the
   agent's `:tool_timeout`. Two optional fields refine that per tool:
 
@@ -110,6 +116,7 @@ defmodule ExAgent.Tool do
             result_schema: nil,
             kind: :function,
             requires_approval: false,
+            requires_deferral: false,
             takes_ctx: true,
             call: nil,
             max_retries: 1,
@@ -126,6 +133,7 @@ defmodule ExAgent.Tool do
           result_schema: map() | nil,
           kind: kind(),
           requires_approval: boolean(),
+          requires_deferral: boolean(),
           takes_ctx: boolean(),
           call: callback() | nil,
           max_retries: non_neg_integer(),
@@ -266,6 +274,9 @@ defmodule ExAgent.Tool do
   def validate_execution(%__MODULE__{requires_approval: flag}) when not is_boolean(flag),
     do: {:error, :requires_approval}
 
+  def validate_execution(%__MODULE__{requires_deferral: flag}) when not is_boolean(flag),
+    do: {:error, :requires_deferral}
+
   def validate_execution(%__MODULE__{timeout: timeout})
       when not is_nil(timeout) and not (is_integer(timeout) and timeout > 0),
       do: {:error, :timeout}
@@ -298,6 +309,9 @@ defmodule ExAgent.Tool do
 
       {:error, :requires_approval} ->
         ExAgent.Options.invalid!("Tool", :requires_approval, "a boolean")
+
+      {:error, :requires_deferral} ->
+        ExAgent.Options.invalid!("Tool", :requires_deferral, "a boolean")
 
       {:error, :concurrency} ->
         ExAgent.Options.invalid!("Tool", :concurrency, ":parallel or :exclusive")
