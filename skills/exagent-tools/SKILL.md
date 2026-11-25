@@ -122,7 +122,9 @@ agent = ExAgent.new(model: chat_model, tools: tools)
 
 A missing client returns `{:error, :unavailable}`. Direct tool calls that lose a
 reply return `{:error, :result_unconfirmed}` or `{:error, {:result_unconfirmed,
-cause}}`. Discovered tools record the outcome as `:unknown`. Reconcile the
+cause}}`. Direct `{:error, {:jsonrpc_error, -32004}}` also records an unknown
+effect when forwarded by a host tool. Invalid stdio/HTTP replies and unknown
+HTTP 5xx responses after upload require reconciliation. Discovered tools record the outcome as `:unknown`. Reconcile the
 remote effect before calling the tool again.
 
 ## Skills loaded on demand (2.1+)

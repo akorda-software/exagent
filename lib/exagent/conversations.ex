@@ -223,7 +223,8 @@ defmodule ExAgent.Conversations do
   @doc """
   Apply one Server operation. The callback may be invoked a second time after
   non-delivery or a pre-execution writer fence. Non-delivery includes an owner
-  that stopped (idle, superseded or stopped) before reading the request.
+  that explicitly discarded the unread request during termination. The exit
+  reason alone cannot establish non-delivery.
   Keep other effects outside it.
   The timeout option bounds activation and waiting for a superseded owner.
   """

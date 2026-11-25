@@ -170,7 +170,7 @@ defmodule ExAgent.MCP.FragmentationSequenceTest do
       Jason.encode!(%{
         "jsonrpc" => "2.0",
         "id" => id,
-        "result" => %{"content" => [%{"text" => text}]}
+        "result" => %{"content" => [%{"type" => "text", "text" => text}]}
       }) <> "\n"
 
   defp notification, do: Jason.encode!(%{"jsonrpc" => "2.0", "method" => "noop"}) <> "\n"

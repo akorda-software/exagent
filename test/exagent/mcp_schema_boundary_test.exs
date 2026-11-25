@@ -131,7 +131,10 @@ defmodule ExAgent.MCPSchemaBoundaryTest do
       if request["id"] != nil do
         send(
           self(),
-          {ref, {:data, Jason.encode!(%{"id" => request["id"], "result" => result}) <> "\n"}}
+          {ref,
+           {:data,
+            Jason.encode!(%{"jsonrpc" => "2.0", "id" => request["id"], "result" => result}) <>
+              "\n"}}
         )
       end
 

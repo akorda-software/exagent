@@ -43,10 +43,13 @@ Jobs, `BoundedProcessor.shutdown/2` and the ReqLLM maintenance child:
 
 | Reply | Meaning |
 | --- | --- |
-| `{:error, :unavailable}` | No process had that pid or name, so nothing was sent. |
+| `{:error, :unavailable}` | The command could not be dispatched, or the owner explicitly discarded it unread. |
 | `{:error, {:delivery_unconfirmed, request_id}}` | An admission was sent without its acknowledgement; the ID was fixed before sending. |
 | `{:error, :result_unconfirmed}` | A request was sent and its effect may have happened. |
 
+For commands, remote PID and name lookups run on the owning node before dispatch, bounded by
+five seconds and the caller’s remaining timeout. A command is sent to the
+resolved PID. Losing the connection after dispatch leaves the result unconfirmed.
 Reads with no effect, such as `Jobs.status/2`, report any missing reply as
 `{:error, :unavailable}`.
 
@@ -91,12 +94,20 @@ deadline passes is read first. A fenced owner emits the same event with
 reason `"stopped"` for the active turn and each queued request, replies
 `{:error, :result_unconfirmed}` to a waiting `chat/3` or `resume/2` caller,
 then emits `:server_stopped` with `:stopped` and exits with
-`{:shutdown, :stopped}`. It does no Store IO: the next owner restores the last
+`{:shutdown, :stopped}` by default, or the caller’s chosen reason. It does no Store IO: the next owner restores the last
 confirmed snapshot or continuation transition, so an interrupted turn is lost
 or, with a continuation, restores blocked.
-A request that an owner stopping with `{:shutdown, :idle | :superseded | :stopped}`
-never read returns `{:error, :unavailable}`, and `ExAgent.Conversations.call/4` retries it
-once on a new owner.
+On termination the owner explicitly acknowledges the calls still unread in
+its mailbox. These return `{:error, :unavailable}` and
+`ExAgent.Conversations.call/4` can retry once on a new owner. If a command
+only observes the owner's death after dispatch, it keeps its unconfirmed
+receipt regardless of the exit reason. For `Server.steer_run/3`, a lost
+handle lookup returns `:unavailable` because no correction was sent.
+
+The generated LiveView keeps an unconfirmed admission ID in the chat URL
+when reconnecting. Send stays disabled and the reference remains visible
+until a matching event confirms admission. If the event is unavailable,
+use the displayed ID to reconcile against the host's records.
 Use `Server.attach(pid, self())` to keep a viewer's conversation active and
 `Server.detach(pid, self())` when the viewer leaves. A viewer's death releases
 its attachment. Each owner admits up to 1024 distinct viewers. Runtime.info

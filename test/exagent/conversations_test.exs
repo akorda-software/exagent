@@ -214,7 +214,7 @@ defmodule ExAgent.ConversationsTest do
     refute_receive :model_call, 200
   end
 
-  test "an owner leaving with a request still unread never reports it unconfirmed", context do
+  test "owner death alone is unconfirmed and idle eviction checks the mailbox", context do
     {:ok, stub} = GenServer.start(EvictedStub, :ok)
     :ok = :sys.suspend(stub)
     send(stub, :evict)
@@ -224,7 +224,7 @@ defmodule ExAgent.ConversationsTest do
 
     :ok = await_mailbox(stub, 2)
     :ok = :sys.resume(stub)
-    assert {:error, :unavailable} = Task.await(caller)
+    assert {:error, :result_unconfirmed} = Task.await(caller)
 
     # The idle timer reads a request that reached the mailbox before it.
     key = manager(context, %Test{}, idle_timeout: 100)
@@ -246,6 +246,76 @@ defmodule ExAgent.ConversationsTest do
                     %Event{type: :run_finished, request_id: "kept", emitter_id: ^emitter}}
   end
 
+  for reason <- [:normal, {:shutdown, :idle}, {:shutdown, :superseded}, :maintenance] do
+    @stop_reason reason
+    @tag capture_log: true
+    test "stop with #{inspect(reason)} acknowledges the active effect and the unread attachment",
+         ctx do
+      observer = self()
+      attempts = :atomics.new(1, [])
+
+      effect =
+        ExAgent.Tool.new(
+          name: "record",
+          takes_ctx: false,
+          call: fn _ ->
+            if :atomics.add_get(attempts, 1, 1) == 1 do
+              send(observer, :recorded)
+
+              receive do
+                :release -> :ok
+              end
+            end
+
+            "done"
+          end
+        )
+
+      part = %ExAgent.Message.Part.ToolCall{tool_name: "record", tool_call_id: "one", args: %{}}
+      model = %Test{script: [{:tool_calls, [part]}, "done"]}
+
+      key =
+        manager(ctx, model,
+          server: fn _ -> [agent: ExAgent.new(model: model, tools: [effect]), store: :ets] end
+        )
+
+      {:ok, owner} = Conversations.ensure(@name, key)
+      monitor = Process.monitor(owner)
+      run = Task.async(fn -> Conversations.call(@name, key, &Server.chat(&1, "record")) end)
+      assert_receive :recorded, 2_000
+
+      :ok = :sys.suspend(owner)
+      attach = Task.async(fn -> Server.attach(owner, self()) end)
+
+      assert Enum.any?(1..400, fn _ ->
+               {:messages, messages} = Process.info(owner, :messages)
+
+               Enum.any?(messages, &match?({:"$gen_call", _, {:attach, _}}, &1)) ||
+                 (
+                   Process.sleep(5)
+                   false
+                 )
+             end)
+
+      assert :ok = Conversations.stop(@name, key, @stop_reason)
+      assert_receive {:DOWN, ^monitor, :process, ^owner, @stop_reason}
+      assert {:error, :result_unconfirmed} = Task.await(run)
+      assert :atomics.get(attempts, 1) == 1
+      assert {:error, :unavailable} = Task.await(attach)
+    end
+  end
+
+  test "losing the steering handle lookup leaves the correction undelivered" do
+    owner =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", _, {:steering_handle, "run", _bytes}} -> exit(:normal)
+        end
+      end)
+
+    assert {:error, :unavailable} = Server.steer_run(owner, "run", "new direction")
+  end
+
   test "stop reports the work it drops and unread calls retry on a new owner", context do
     parent = self()
 
@@ -264,7 +334,11 @@ defmodule ExAgent.ConversationsTest do
     :ok =
       PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic(elem(key, 1), elem(key, 0)))
 
-    chat = Task.async(fn -> Server.chat(pid, "first", request_id: "a") end)
+    # A raw OTP caller observes the explicit active receipt independently of
+    # ServerCall's conservative fallback when the owner dies without replying.
+    chat =
+      Task.async(fn -> GenServer.call(pid, {:chat, "first", [request_id: "a"]}, :infinity) end)
+
     assert_receive {:model, _}
     assert {:ok, "b"} = Server.send_message(pid, "second", request_id: "b")
     :ok = :sys.suspend(pid)

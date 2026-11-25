@@ -440,7 +440,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
          %{phase: phase, status: status, body_started?: started?} = acc,
          {:error, reason} = error
        )
-       when status in 200..299 or status in [500, 502, 503, 504, 520, 524] or
+       when status in 200..299 or (status in 500..599 and status not in [501, 522]) or
               ((started? or phase in [:initialize, :control, :delete]) and
                  (is_nil(status) or (status in 100..199 and status != 101))) do
     cond do

@@ -372,7 +372,8 @@ can also receive its exit signal.
 
 For `call_tool/3`, a known cause of uncertainty is part of the receipt.
 The discovered tool translates the same receipt into an unknown outcome.
-Reconcile the remote effect before another attempt. Neither transport
+A host tool forwarding the direct error code `-32004` also records an unknown
+effect in its continuation. Reconcile the remote effect before another attempt. Neither transport
 automatically repeats an unconfirmed command.
 
 | Observation | Direct tool call | Discovered tool callback |
@@ -389,11 +390,16 @@ The same uncertainty tag covers an unreadable matching JSON-RPC response,
 duplicate keys, interrupted stdio writes, EOF, oversized frames, client
 closure and worker loss. Stdio processes complete matching responses in the
 same chunk before failing the remaining calls. A JSON-RPC rejection exposes
-only the integer code. Discovery and the initial handshake report protocol
+only the integer code. Both transports require a JSON-RPC 2.0 response and
+validate the content block type and fields before projecting the result. A
+malformed reply cannot confirm execution or rejection. Both clients redact
+state, messages and logged events in OTP termination reports. Discovery and the initial handshake report protocol
 errors directly.
 
 In HTTP, losing a reply after upload starts, a 2xx without a usable result,
-and HTTP 500, 502, 503, 504, 520 or 524 can follow tool execution. An explicit
+and intermediary 5xx responses (including unrecognized codes) can follow
+tool execution. HTTP 501 (not implemented) and 522 (connection timeout)
+retain their explicit rejection receipts. An explicit
 connection refusal before the tool body starts returns `{:error, :http_transport_error}`.
 A stale pooled connection can fail after upload starts. A suitable Finch
 `conn_max_idle_time` limits stale checkouts.

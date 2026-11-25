@@ -128,6 +128,33 @@ defmodule ExAgent.MCP.ClientTest do
     ExAgent.new(model: model, tools: tools)
   end
 
+  test "stdio status and crash diagnostics redact partial frames and debug messages" do
+    {client, ref} = controlled_client(max_frame_bytes: 512)
+    Process.unlink(client)
+    marker = "private-stdio-fragment"
+    payload = String.duplicate(marker, 5)
+    frame = :binary.copy("x", 100_000) <> payload
+    fragment = binary_part(frame, byte_size(frame) - byte_size(payload), byte_size(payload))
+    send(client, {ref, {:data, fragment}})
+    assert %{buffer: ^payload} = :sys.get_state(client)
+    assert :binary.referenced_byte_size(:sys.get_state(client).buffer) <= byte_size(payload)
+
+    status = :sys.get_status(client)
+    :ok = :sys.log(client, true)
+    send(client, {ref, {:data, fragment}})
+    log = ExUnit.CaptureLog.capture_log(fn -> GenServer.stop(client, :transport_failure) end)
+    refute inspect(status, limit: :infinity, printable_limit: :infinity) =~ marker
+    assert log =~ "terminating"
+    refute log =~ marker
+
+    assert %{state: :redacted, message: :redacted, log: []} =
+             Client.format_status(%{
+               state: %{http: nil, buffer: fragment},
+               message: {:data, fragment},
+               log: [fragment]
+             })
+  end
+
   describe "generated tool outcomes" do
     test "missing owners are unavailable for direct calls and pinned discovered tools" do
       {client, ref} = controlled_client(name: __MODULE__.MissingOwner)
@@ -643,10 +670,10 @@ defmodule ExAgent.MCP.ClientTest do
       {second, ^ref, second_id, second_entry} = pending_request(client, {:call, "second"})
       assert map_size(:sys.get_state(client).pending) == 2
 
-      send_resp(ref, client, second_id, %{"content" => [%{"text" => "second"}]})
+      send_resp(ref, client, second_id, %{"content" => [%{"type" => "text", "text" => "second"}]})
       assert {:ok, "second"} = Task.await(second)
       assert Map.keys(:sys.get_state(client).pending) == [first_id]
-      send_resp(ref, client, first_id, %{"content" => [%{"text" => "first"}]})
+      send_resp(ref, client, first_id, %{"content" => [%{"type" => "text", "text" => "first"}]})
       assert {:ok, "first"} = Task.await(first)
       assert_clean(client, [first_entry, second_entry])
     end
@@ -670,7 +697,7 @@ defmodule ExAgent.MCP.ClientTest do
 
       send(client, {ref, {:exit_status, 7}})
       send_resp(ref, client, first_id, %{"tools" => []})
-      send_resp(ref, client, second_id, %{"content" => [%{"text" => "late"}]})
+      send_resp(ref, client, second_id, %{"content" => [%{"type" => "text", "text" => "late"}]})
       send(client, {ref, {:data, "partial late data"}})
       assert {:error, :not_ready} = Client.tools(client)
       assert %{ready: false, pending: %{}, buffer: ""} = :sys.get_state(client)
@@ -756,7 +783,7 @@ defmodule ExAgent.MCP.ClientTest do
             Jason.encode!(%{
               "jsonrpc" => "2.0",
               "id" => id,
-              "result" => %{"content" => [%{"text" => "committed"}]}
+              "result" => %{"content" => [%{"type" => "text", "text" => "committed"}]}
             }) <> "\n"
           end)
 
@@ -934,12 +961,23 @@ defmodule ExAgent.MCP.ClientTest do
             send(parent, {:attempted, id})
 
             case name do
-              "error" -> {:error, :unconfirmed}
-              "false" -> false
-              "raise" -> raise "send failure"
-              "throw" -> throw(:send_failure)
-              "exit" -> exit(:send_failure)
-              "ok" -> send_resp(ref, self(), id, %{"content" => [%{"text" => "ok"}]})
+              "error" ->
+                {:error, :unconfirmed}
+
+              "false" ->
+                false
+
+              "raise" ->
+                raise "send failure"
+
+              "throw" ->
+                throw(:send_failure)
+
+              "exit" ->
+                exit(:send_failure)
+
+              "ok" ->
+                send_resp(ref, self(), id, %{"content" => [%{"type" => "text", "text" => "ok"}]})
             end
 
           _ ->

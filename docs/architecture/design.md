@@ -791,8 +791,8 @@ paused. Trabajo actual o en cola, checkpoints pendientes y pids adjuntos
 impiden la parada. Las lecturas no cuentan como actividad. Una petición que ya
 está en el buzón cuando vence el temporizador se lee antes de decidir. Las
 paradas propias (`:idle`, `:superseded`) y la del host (`:stopped`) responden
-antes a toda petición leída, así que una salida con esas razones es no entrega
-y `Conversations.call/4` reintenta. La parada del host emite la cancelación de
+con incertidumbre al turno activo y con un acuse explícito a cada petición
+todavía sin leer. Sin acuse, la muerte tras el despacho deja el resultado incierto. La parada del host emite la cancelación de
 la petición activa y de la cola, y `:server_stopped` con `:stopped`. Runtime v1
 expone el tiempo monotónico transcurrido en milisegundos y el número de adjuntos.
 
@@ -1613,16 +1613,16 @@ permisos y continuación.
   - Revisión (sin opción `:protocol_version`): stdio pide `2025-06-18`, como HTTP. Sin binding acepta la respuesta en `2025-06-18`, `2025-03-26` o `2024-11-05`; HTTP exige `2025-06-18`. Los dos validan el `initialize` (`capabilities` objeto y `serverInfo` con `name` y `version` texto): si no, `:invalid_initialize`; otra revisión, `:unsupported_protocol_version`. Con binding, stdio pide y exige la revisión fijada (`protocol_version:` del binding, `2025-06-18` por defecto; un registro 2.x se restaura con `"2024-11-05"`).
 - `tools/1` sigue `nextCursor` hasta 32 páginas; en HTTP, `max_tools` (256) acota el catálogo total. Errores: `:invalid_tools`, `:discovery_limit` y `:session_invalidated`. Nunca devuelve un catálogo truncado.
 - `Client` es la interfaz pública de ambos transportes. `call_tool/3` realiza IO directo y devuelve texto, contenido multimodal o un error. `reconnect/1` abre una sesión HTTP y `close/1` envía un DELETE acotado si hay sesión.
-- Un PID o nombre ausente devuelve `:unavailable`. Un comando que pierde el acuse devuelve `:result_unconfirmed`, o `{:result_unconfirmed, causa}` con diagnóstico. La tool devuelve `{:unknown, causa}`. El código remoto confirmado `-32004` conserva la forma JSON-RPC directa y la tool lo traduce a `{:unknown, :result_unconfirmed}`. Ningún comando se reenvía automáticamente.
+- Un PID o nombre ausente devuelve `:unavailable`. Un comando que pierde el acuse devuelve `:result_unconfirmed`, o `{:result_unconfirmed, causa}` con diagnóstico. La tool devuelve `{:unknown, causa}`. El código remoto confirmado `-32004` conserva la forma JSON-RPC directa y la tool lo traduce a `{:unknown, :result_unconfirmed}`. Una tool del host que propaga el error directo también deja el efecto incierto. Ningún comando se reenvía automáticamente.
 - Tools generadas:
   - `{:ok, texto}`; `{:tool_error, texto}` si `isError: true` (`:tool_error`, el run sigue); `{:error, {:jsonrpc_error, code}}` ante un error JSON-RPC válido.
 - Taxonomía común stdio/HTTP. Un rechazo JSON-RPC confirmado conserva `{:jsonrpc_error, code}` sin mensaje ni datos del servidor. Una respuesta JSON-RPC ilegible y un resultado de tool ilegible conservan como causas `:invalid_jsonrpc` e `:invalid_tool_result`. Un catálogo ilegible devuelve `:invalid_tools`.
   - `{:unknown, r}` si hubo timeout, cierre, EOF, caída del servidor, del puerto o del cliente, `:session_invalidated`, `:http_worker_down` o `:result_unconfirmed`.
-  - También `{:unknown, r}` si el resultado correlacionado es ilegible, y en HTTP ante un 2xx sin respuesta, un 500/502/503/504/520/524 o un cuerpo enviado sin status final.
+  - También `{:unknown, r}` si el resultado correlacionado es ilegible, y en HTTP ante un 2xx sin respuesta, un 5xx (salvo los rechazos 501 y 522) o un cuerpo enviado sin status final.
 - Resultado a texto:
   - los bloques `text` se concatenan; los no textuales pasan a avisos `[…]` con tipo, MIME, tamaño o URI;
   - con `content: []` se usa `structuredContent` si es un objeto;
-  - si no hay una lista en `content` o `isError` no es booleano, devuelve `:invalid_tool_result`.
+  - si no hay una lista de bloques con tipo y campos válidos en `content` o `isError` no es booleano, devuelve `:invalid_tool_result`.
 - Descriptor persistido en `Tool.execution_binding`, fuera de `definition/1`: `{"binding_version":1, "adapter":"mcp", "endpoint", "principal", "transport", "protocol_version"[, "target_hash"]}`.
   - Las referencias son `{"id","version"}` y no son secretas. En HTTP, `target_hash` es el SHA-256 de la URL pública canónica.
 
@@ -1662,7 +1662,7 @@ permisos y continuación.
   - el IO va fuera del GenServer, con un guardián y un deadline absoluto;
   - solo cuenta el status final (101 se rechaza);
   - un 404 propio da `:session_expired` y uno ajeno `:session_invalidated`.
-- El entorno stdio está aislado por defecto. Las credenciales, la URL literal, command/args/env, el PID y el session-id nunca entran en el descriptor ni en los errores. `format_status` oculta el estado HTTP.
+- El entorno stdio está aislado por defecto. Las credenciales, la URL literal, command/args/env, el PID y el session-id nunca entran en el descriptor ni en los errores. `format_status` oculta estado, mensaje y log del cliente en informes OTP de ambos transportes.
 - Una tool sin binding (`:unbound`) se rechaza en una ejecución persistida con `:tool_continuation_binding_required`, antes de cualquier IO. Si cambian el destino o el principal, el error es `:continuation_tools_changed`.
 
 **Decisiones vigentes.**
@@ -1767,6 +1767,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Incluir un extracto seguiría transfiriendo contenido sin pasar por la tool. Un retorno de tool espontáneo carecería de llamada correlacionada. Usar instrucciones de sistema elevaría los nombres libres de los Jobs a contexto privilegiado.
 - **Impacto y migración.** El codec añade el discriminador `job_notice_v1`. Los lectores existentes se actualizan antes de escribir nuevas entradas. Los textos 2.x conservan su autoría registrada. El evento `run_started` lleva metadatos tipados en `prompt` y la página `:chat` proyecta el aviso como actividad. La reserva durable, su acuse y la reconciliación siguen ligados a la misma fila.
 - **Evidencia.** Jobs volátiles y PostgreSQL, entrega repetida e incierta, ida y vuelta del historial, restauración C7 y chat Phoenix generado. La compatibilidad ante endpoints reales queda fuera de la prueba offline.
+
+### 2026-11-25 — Acuses explícitos durante la parada y en las respuestas MCP
+
+- **Problema.** Una parada elegida por el host con `{:shutdown, :idle}` repetía una tool del chat activo. Un fragmento stdio aparecía en el informe OTP y respuestas malformadas confirmaban efectos.
+- **Decisión.** Fijar el PID antes del despacho, reconocer expresamente las llamadas sin leer y conservar la incertidumbre del turno activo con cualquier motivo de parada. Ambos transportes validan las respuestas y ocultan el diagnóstico privado. Los 5xx desconocidos y el código directo `-32004` dejan el efecto reconciliable.
+- **Alternativas.** El motivo de salida también lo elige el caller. Una lista cerrada de errores de intermediario interpreta códigos nuevos como rechazo. Ninguno constituye evidencia de no ejecución.
+- **Impacto y migración.** Conservar el ID de entrega al reconectar la vista y reenviar solo tras comprobar el resultado. Regenerar o adaptar el chat existente. Las revisiones persistidas y huellas MCP conservan su formato.
+- **Evidencia.** Tests de parada con contador de efectos y buzón suspendido, pares BEAM con partición, caída con frame fragmentado, C7 con ambas vías MCP y remonte de la LiveView generada.
 
 ### 2026-11-25 — Acumular uso con la misma representación publicada
 

@@ -146,14 +146,15 @@ defmodule ExAgent.MCP.Protocol do
       %{"id" => id, "result" => _, "error" => _} when id != nil ->
         {:error_response, id, :invalid_jsonrpc}
 
-      %{"id" => id, "result" => result} when id != nil ->
+      %{"jsonrpc" => "2.0", "id" => id, "result" => result} when id != nil and is_map(result) ->
         {:response, id, result}
 
-      %{"id" => id, "error" => %{"code" => code, "message" => text} = error}
+      %{"jsonrpc" => "2.0", "id" => id, "error" => %{"code" => code, "message" => text} = error}
       when id != nil and is_integer(code) and is_binary(text) ->
         {:error_response, id, error}
 
-      %{"id" => id, "error" => _} when id != nil ->
+      %{"id" => id}
+      when id != nil and (is_map_key(message, "error") or is_map_key(message, "result")) ->
         {:error_response, id, :invalid_jsonrpc}
 
       %{"method" => method, "params" => params} ->
@@ -242,6 +243,28 @@ defmodule ExAgent.MCP.Protocol do
       call: fn args -> call_fun.(name, args) end
     )
   end
+
+  @doc false
+  def project_tool_result(%{"content" => content} = result, image?) when is_list(content) do
+    if Enum.all?(content, &block?/1) do
+      if image?, do: image_result(result), else: result_to_text(result)
+    else
+      {:error, :invalid_tool_result}
+    end
+  end
+
+  def project_tool_result(_, _), do: {:error, :invalid_tool_result}
+
+  defp block?(%{"type" => "text", "text" => text}), do: is_binary(text)
+
+  defp block?(%{"type" => type, "data" => data} = block) when type in ["image", "audio"],
+    do: is_binary(data) and is_binary(block["mimeType"])
+
+  defp block?(%{"type" => "resource", "resource" => %{"uri" => uri} = resource}),
+    do: is_binary(uri) and (is_binary(resource["text"]) or is_binary(resource["blob"]))
+
+  defp block?(%{"type" => "resource_link", "uri" => uri}), do: is_binary(uri)
+  defp block?(_block), do: false
 
   @doc """
   Extract the text of an MCP `tools/call` result.

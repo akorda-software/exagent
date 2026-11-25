@@ -239,6 +239,38 @@ defmodule ExAgent.ConversationsClusterTest do
     assert counts(a) == {6, 3}
   end
 
+  test "remote calls distinguish preflight absence from a partition after dispatch" do
+    {left, left_node} = peer("caller")
+    {right, right_node} = peer("target")
+    connect(left, right, right_node)
+
+    dead = call(right, :erlang, :spawn, [:timer, :sleep, [0]])
+    await(fn -> not call(right, Process, :alive?, [dead]) end)
+
+    for address <- [dead, {:missing_client, right_node}] do
+      assert {:error, :unavailable} =
+               call(left, ExAgent.MCP.Client, :call_tool, [address, "record", %{}])
+    end
+
+    target = call(right, :erlang, :spawn, [:timer, :sleep, [:infinity]])
+    true = call(right, :erlang, :register, [:live_client, target])
+
+    request =
+      Task.async(fn ->
+        call(left, ExAgent.MCP.Client, :call_tool, [{:live_client, right_node}, "record", %{}])
+      end)
+
+    await(fn ->
+      match?(
+        {:messages, [{:"$gen_call", _, {:call_tool, "record", %{}}}]},
+        call(right, Process, :info, [target, :messages])
+      )
+    end)
+
+    true = call(right, :erlang, :disconnect_node, [left_node])
+    assert {:error, :result_unconfirmed} = Task.await(request)
+  end
+
   defp counts(peer),
     do: {call(peer, Cluster, :counted, [:model]), call(peer, Cluster, :counted, [:effect])}
 

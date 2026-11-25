@@ -374,6 +374,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   chat shows a job activity row through the new `:chat` history projection.
   Existing histories and durable delivery receipts restore directly.
 
+- An exit reason alone no longer permits retry after dispatch, including an
+  explicit stop with `:normal` or `{:shutdown, :idle}`. Remote commands pin the
+  owner before dispatch. Losing a steering handle lookup returns `:unavailable`.
+  Update generated chat views to carry the unconfirmed request ID across
+  reconnects and keep Send disabled until admission is confirmed.
+- MCP stdio now requires JSON-RPC 2.0 and the same typed result blocks as
+  HTTP. Fix peers emitting untyped content. Both transports redact OTP crash
+  diagnostics. Treat unrecognized HTTP 5xx responses and a forwarded direct
+  `{:error, {:jsonrpc_error, -32004}}` as unconfirmed effects to reconcile.
+
 - Replace `max_wait: n` in `Jobs.tools/2` and `Jobs.Durable.tools/2` with
   `max_wait_seconds: n`. The model still calls `job_status` and `wait_job`
   with the same schemas. In earlier 3.0 candidates, rename Elixir calls to
@@ -469,8 +479,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Server, Session and Jobs states inspect with identifiers and status only, so
   crash reports omit content. An unknown Server call returns
   `{:error, :unsupported_request}`.
-- An owner that stops with `{:shutdown, :idle | :superseded | :stopped}` before
-  reading a call returns `{:error, :unavailable}`, and
+- An owner explicitly discarding an unread call on shutdown returns
+  `{:error, :unavailable}`, and
   `ExAgent.Conversations.call/4` retries it on a new owner. Idle eviction waits
   for an empty mailbox. A waiting continuation Server rereads its writer fence
   and cancels a superseded queue; `send_message`/`steer` can return

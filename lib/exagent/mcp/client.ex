@@ -410,7 +410,8 @@ defmodule ExAgent.MCP.Client do
   `{:error, {:result_unconfirmed, :session_invalidated}}`.
   Valid JSON-RPC rejections return `{:error, {:jsonrpc_error, code}}` without
   the peer's message or data. This includes `-32004`: the peer explicitly
-  reports an uncertain effect, so a generated tool returns `{:unknown, :result_unconfirmed}`.
+  reports an uncertain effect. A generated tool returns `{:unknown, :result_unconfirmed}`.
+  A host tool forwarding the direct error also records an unknown outcome.
 
   With a name listed in `:image_tools`, an image reply returns
   `{:content, parts}` using the shapes in `ExAgent.Tool.Content`.
@@ -1076,8 +1077,7 @@ defmodule ExAgent.MCP.Client do
 
   defp map_tools_reply({:error, _} = e, _state), do: e
 
-  defp tools_call_reply({:ok, result}, true), do: Protocol.image_result(result)
-  defp tools_call_reply({:ok, result}, false), do: Protocol.result_to_text(result)
+  defp tools_call_reply({:ok, result}, image?), do: Protocol.project_tool_result(result, image?)
   defp tools_call_reply({:error, _} = e, _), do: e
 
   defp unconfirmed_result({:error, reason}, %{http: nil})
@@ -1198,7 +1198,7 @@ defmodule ExAgent.MCP.Client do
         finish_pending(state, id, HTTPMessage.tools(result, state.http.max_tools))
 
       "tools/call" ->
-        finish_pending(state, id, HTTPMessage.tool_result(result))
+        finish_pending(state, id, {:ok, result})
     end
   end
 
@@ -1242,10 +1242,7 @@ defmodule ExAgent.MCP.Client do
     do: Enum.reduce(Map.keys(state.controls), state, &remove_control(&2, &1))
 
   @impl true
-  def format_status(%{state: %{http: http}} = status) when not is_nil(http),
-    do: Map.merge(status, %{state: :redacted, message: :redacted, log: []})
-
-  def format_status(status), do: status
+  def format_status(status), do: ExAgent.Runtime.format_status(status, :redacted)
 
   defp receive_frames(state, chunk) do
     chunk = IO.iodata_to_binary(chunk)

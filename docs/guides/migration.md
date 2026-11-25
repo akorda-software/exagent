@@ -132,7 +132,8 @@ updates. Keep the output guard's progress-only branch in replay and live deliver
 
 that private instructions and reasoning are absent from the DOM after a turn
 and after remount. Handle `{:delivery_unconfirmed, request_id}` in the submit
-handler, retain the ID, disable the button and guard repeated submits until
+handler, keep the ID in the chat URL across reloads and owner changes, display
+it, disable the button and guard repeated submits until
 a matching event arrives from the authorized conversation and emitter. Keep
 ordinary admission errors distinct. Port the lost-reply and duplicate-job
 tests and run them against your own LiveView and worker.
@@ -146,15 +147,19 @@ Replace exit handlers for `Server.attach/2`, `Server.detach/2`, `MCP.Client.tool
 `Conversations.stop/3`. A dispatched command without a reply returns
 `{:error, :result_unconfirmed}`. An activation timeout from `ensure/3` also
 returns this receipt because startup may finish later. `Conversations.call/4`
-returns `:unavailable` if activation never reached its callback.
+returns `:unavailable` if activation never reached its callback. Retry a
+dispatched command only on an explicit unread receipt or a pre-execution
+writer fence. An exit reason cannot establish non-delivery.
 
 For a direct tool call, move matches on causes such as `{:error, :timeout}`
 or `{:error, :invalid_tool_result}` to `{:error, {:result_unconfirmed, cause}}`.
 The generated callback returns `{:unknown, cause}`. Valid JSON-RPC rejections
 keep their existing tuple. A peer that explicitly reports uncertainty with
 `-32004` yields `{:error, {:jsonrpc_error, -32004}}` directly and
-`{:unknown, :result_unconfirmed}` through a generated tool. Reconcile an unconfirmed effect before
-another call. Use `MCP.Client.start_link(transport: :streamable_http, url: url,
+`{:unknown, :result_unconfirmed}` through a generated tool. Forwarding that direct error from a host tool also leaves the
+continuation uncertain. Stdio peers must include `"jsonrpc": "2.0"` and typed
+content blocks. Treat unknown HTTP 5xx responses after upload as uncertain
+and reconcile before another call. Use `MCP.Client.start_link(transport: :streamable_http, url: url,
 finch: pool)` for HTTP. The transport worker's functions are internal.
 
 ### Configure MCP subprocesses

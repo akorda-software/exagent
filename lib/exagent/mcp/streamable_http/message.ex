@@ -104,25 +104,4 @@ defmodule ExAgent.MCP.StreamableHTTP.Message do
         (is_nil(spec["description"]) or is_binary(spec["description"]))
 
   defp tool?(_), do: false
-
-  # Text blocks pass through; other well-formed blocks are accepted and become
-  # explicit notices in `Protocol.result_to_text/1`, never raw payloads.
-  def tool_result(%{"content" => content} = result) when is_list(content) do
-    if Map.get(result, "isError", false) in [true, false] and Enum.all?(content, &block?/1),
-      do: {:ok, result},
-      else: {:error, :invalid_tool_result}
-  end
-
-  def tool_result(_), do: {:error, :invalid_tool_result}
-
-  defp block?(%{"type" => "text", "text" => text}), do: is_binary(text)
-
-  defp block?(%{"type" => type, "data" => data} = block) when type in ["image", "audio"],
-    do: is_binary(data) and is_binary(block["mimeType"])
-
-  defp block?(%{"type" => "resource", "resource" => %{"uri" => uri} = resource}),
-    do: is_binary(uri) and (is_binary(resource["text"]) or is_binary(resource["blob"]))
-
-  defp block?(%{"type" => "resource_link", "uri" => uri}), do: is_binary(uri)
-  defp block?(_block), do: false
 end

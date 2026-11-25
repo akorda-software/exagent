@@ -322,6 +322,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
         {504, {:http_status, 504}, :unknown, :uncertain},
         {520, {:http_status, 520}, :unknown, :uncertain},
         {524, {:http_status, 524}, :unknown, :uncertain},
+        {598, {:http_status, 598}, :unknown, :uncertain},
         {501, {:http_status, 501}, :failed, :claimed},
         {522, {:http_status, 522}, :failed, :claimed},
         {:malformed_json, :invalid_jsonrpc, :unknown, :uncertain},
@@ -539,6 +540,76 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     end
   end
 
+  for {source, reason} <- [
+        wrong_rpc_version: :invalid_jsonrpc,
+        malformed_text_block: :invalid_tool_result
+      ] do
+    test "a stdio #{source} cannot confirm a remote effect", ctx do
+      client = stdio_client(unquote(source))
+      {:ok, [tool]} = Client.tools(client)
+
+      assert {:error,
+              %ExAgent.RunError{
+                reason: {:tool_execution_failed, "echo", unquote(reason)},
+                partial: partial
+              }} =
+               ExAgent.run(agent(tool), "go", Keyword.delete(opts(ctx.store), :permissions))
+
+      assert_tool_outcome(ctx.store, partial, :unknown, :uncertain)
+      assert_received :effect_recorded
+      refute_received :effect_recorded
+      assert :ok = Client.close(client)
+    end
+  end
+
+  test "host tool forwarding an MCP uncertainty code leaves a reconcilable effect", ctx do
+    client = stdio_client(:unconfirmed_effect)
+
+    tool =
+      ExAgent.Tool.new(
+        name: "direct",
+        takes_ctx: false,
+        call: fn args -> Client.call_tool(client, "echo", args) end
+      )
+
+    definition = agent(tool)
+    # Losing the effect consumes its active-time reservation. This fixture
+    # tests a host resume after reconciliation with no active-time limit.
+    run_opts = [continuation: %{opts(ctx.store)[:continuation] | active_time_limit_ms: nil}]
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:tool_execution_failed, "direct", {:jsonrpc_error, -32004}},
+              partial: partial
+            }} =
+             ExAgent.run(definition, "go", run_opts)
+
+    record = assert_tool_outcome(ctx.store, partial, :unknown, :uncertain)
+    assert_received :effect_recorded
+    refute_received :effect_recorded
+    refute_received :model_second
+
+    [{effect_id, _}] =
+      Enum.filter(record["execution"]["effects"], fn {_, effect} ->
+        effect["intent"]["kind"] == "tool"
+      end)
+
+    receipt = %{"status" => "succeeded", "data" => "recorded"}
+
+    assert {:ok, %{status: :ready, continuation: ref}} =
+             Continuation.reconcile(ctx.store, "conversation", effect_id, receipt,
+               record_id: record["record_id"],
+               revision: record["revision"],
+               operation_id: "verified",
+               actor: :host,
+               authorize: fn :host, :reconcile, _ -> {:ok, "operator"} end
+             )
+
+    assert {:ok, %{output: "done"}} = ExAgent.resume(definition, ref, run_opts)
+    refute_received :effect_recorded
+    assert :ok = Client.close(client)
+  end
+
   defp stdio_client(source) do
     owner = self()
     ref = make_ref()
@@ -557,6 +628,25 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
         %{"method" => "tools/call"} when source == :rejected_request ->
           false
+
+        %{"method" => "tools/call", "id" => id} when source == :malformed_text_block ->
+          send(owner, :effect_recorded)
+          stdio_result(ref, id, %{"content" => [%{"type" => "text", "text" => 123}]})
+
+        %{"method" => "tools/call", "id" => id} when source == :wrong_rpc_version ->
+          send(owner, :effect_recorded)
+          line = Jason.encode!(%{"jsonrpc" => "0.0", "id" => id, "error" => @stdio_rejection})
+          send(self(), {ref, {:data, line <> "\n"}})
+
+        %{"method" => "tools/call", "id" => id} when source == :unconfirmed_effect ->
+          send(owner, :effect_recorded)
+
+          send(
+            self(),
+            {ref,
+             {:data,
+              stdio_reply_line(id, %{"error" => %{"code" => -32004, "message" => "unconfirmed"}})}}
+          )
 
         %{"method" => "tools/call", "id" => id} when source == :malformed_result ->
           send(owner, :effect_recorded)
@@ -853,7 +943,9 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
           send(
             self(),
             {transport_ref,
-             {:data, Jason.encode!(%{"id" => request["id"], "result" => result}) <> "\n"}}
+             {:data,
+              Jason.encode!(%{"jsonrpc" => "2.0", "id" => request["id"], "result" => result}) <>
+                "\n"}}
           )
     end
 
@@ -913,6 +1005,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
         {ref,
          {:data,
           Jason.encode!(%{
+            "jsonrpc" => "2.0",
             "id" => request["id"],
             "result" => ExAgent.Test.MCPInitialize.result(%{"protocolVersion" => "2024-11-05"})
           }) <> "\n"}}

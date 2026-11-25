@@ -193,7 +193,9 @@ defmodule ExAgent.MCP.ClientE2ETest do
 
     send(
       client,
-      {port, {:data, Jason.encode!(%{"id" => id, "result" => %{"tools" => []}}) <> "\n"}}
+      {port,
+       {:data,
+        Jason.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => %{"tools" => []}}) <> "\n"}}
     )
 
     assert {:error, :not_ready} = Client.tools(client)
@@ -259,7 +261,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
     for line in sys.stdin:
         req = json.loads(line)
         if req.get("method") == "initialize":
-            print(json.dumps({"id": req["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "f", "version": "1"}}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "f", "version": "1"}}}), flush=True)
     """
 
     [command: System.find_executable("python3"), args: ["-u", "-c", script], timeout: 10_000]

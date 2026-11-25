@@ -8,7 +8,7 @@ defmodule ChatHostWeb.ChatLive.Show do
                    is_binary(event.run_id) and event.run_id == event.root_run_id
 
   @impl true
-  def mount(%{"id" => id}, _, socket) do
+  def mount(%{"id" => id} = params, _, socket) do
     scope = socket.assigns.current_scope
     row = Chat.get!(scope, id)
 
@@ -20,7 +20,7 @@ defmodule ChatHostWeb.ChatLive.Show do
         draft: "",
         approvals: [],
         cursor: nil,
-        uncertain_id: nil,
+        uncertain_id: request_ref(params["unconfirmed"]),
         before: nil,
         history_revision: nil,
         message_count: 0,
@@ -49,6 +49,25 @@ defmodule ChatHostWeb.ChatLive.Show do
     else
       {:ok, socket}
     end
+  end
+
+  # Live patches mirror the receipt in the URL. Only mount restores it and
+  # only a matching Server event clears it on the current socket.
+  @impl true
+  def handle_params(_params, _uri, socket), do: {:noreply, socket}
+
+  # The generated form uses Server-generated opaque request IDs.
+  defp request_ref("req_" <> suffix = id) when byte_size(suffix) == 16 do
+    if Regex.match?(~r/\A[0-9a-f]{16}\z/, suffix), do: id
+  end
+
+  defp request_ref(_), do: nil
+
+  defp chat_path(socket, nil), do: ~p"/chat/#{elem(socket.assigns.key, 1)}"
+  defp chat_path(socket, id), do: ~p"/chat/#{elem(socket.assigns.key, 1)}?#{[unconfirmed: id]}"
+
+  defp track_delivery(socket, id) do
+    socket |> assign(:uncertain_id, id) |> push_patch(to: chat_path(socket, id), replace: true)
   end
 
   defp history(socket, mode) do
@@ -165,7 +184,7 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   @impl true
   def handle_info({:DOWN, _, :process, pid, _}, %{assigns: %{server: pid}} = socket),
-    do: {:noreply, redirect(socket, to: ~p"/chat/#{elem(socket.assigns.key, 1)}")}
+    do: {:noreply, redirect(socket, to: chat_path(socket, socket.assigns.uncertain_id))}
 
   def handle_info({:exagent_event, %Event{} = event}, socket) do
     if {event.namespace, event.agent_id} == socket.assigns.key and
@@ -173,8 +192,8 @@ defmodule ChatHostWeb.ChatLive.Show do
       socket = assign(socket, :cursor, Event.cursor(event))
 
       socket =
-        if event.request_id == socket.assigns.uncertain_id,
-          do: assign(socket, :uncertain_id, nil),
+        if socket.assigns.uncertain_id && event.request_id == socket.assigns.uncertain_id,
+          do: track_delivery(socket, nil),
           else: socket
 
       socket =
@@ -222,7 +241,7 @@ defmodule ChatHostWeb.ChatLive.Show do
            &Server.send_message(&1, text, stream_text: true)
          ) do
       {:ok, _} -> {:noreply, socket}
-      {:error, {:delivery_unconfirmed, id}} -> {:noreply, assign(socket, :uncertain_id, id)}
+      {:error, {:delivery_unconfirmed, id}} -> {:noreply, track_delivery(socket, id)}
       {:error, _} -> {:noreply, put_flash(socket, :error, "Message could not be admitted")}
     end
   end

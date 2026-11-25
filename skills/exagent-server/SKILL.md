@@ -97,6 +97,11 @@ Configure `pubsub: {ExAgent.PubSub.Phoenix, MyApp.PubSub}` with the registered
 name of your application's bus. Subscribe on connected mount and match the
 authorized conversation and request before displaying deltas. [LiveView events and reconnect](../../docs/guides/recipes/framework-integrations.md#liveview-events-and-reconnect)
 
+Keep an unconfirmed admission ID across reconnects. Display it and disable
+submission until a matching event or host reconciliation confirms delivery.
+A stopped process can certify unread requests. Its exit reason alone cannot
+authorize replay after dispatch.
+
 ## Gotchas
 
 - **Without `pubsub: :local` (or a Phoenix adapter) you get no events** — the

@@ -47,8 +47,8 @@ defmodule ExAgent.Server do
 
   ## Calls without a reply
 
-  `{:error, :unavailable}` means no process had that pid or name, so nothing was
-  sent. `{:error, {:delivery_unconfirmed, request_id}}` means a submission was
+  `{:error, :unavailable}` means dispatch could not reach an owner or the
+  stopping owner explicitly acknowledged that it discarded the request unread. `{:error, {:delivery_unconfirmed, request_id}}` means a submission was
   sent without an admission reply; the id was generated before sending.
   `{:error, :result_unconfirmed}` means a request was sent and its effect may
   have happened. Reads return `{:ok, value}` or `{:error, :unavailable}` on
@@ -156,6 +156,7 @@ defmodule ExAgent.Server do
               continuation_abort_request_id: nil,
               # a cluster registry kept another owner while a run was active
               superseded_by: nil,
+              stopped?: false,
               observability: nil,
               # bounded replay buffer of published events (nil when disabled)
               event_buffer: nil,
@@ -294,7 +295,7 @@ defmodule ExAgent.Server do
   def steer_run(server, run_id, text) when is_binary(text) do
     request = {:steering_handle, run_id, Retention.bytes(text)}
 
-    with {:ok, handle} <- ServerCall.conversation(server, request, :infinity, :result_unconfirmed),
+    with {:ok, handle} <- ServerCall.read(server, request, :infinity),
          do: ExAgent.Steering.correct(handle, text)
   end
 
@@ -321,7 +322,7 @@ defmodule ExAgent.Server do
   """
   def abort(server, opts \\ []),
     do:
-      ServerCall.conversation(
+      ServerCall.call(
         server,
         {:activity, :abort},
         control_timeout!(opts, 5_000),
@@ -337,7 +338,7 @@ defmodule ExAgent.Server do
   def abort_run(server, run_id, opts \\ []) do
     timeout = control_timeout!(opts, 5_000)
 
-    ServerCall.conversation(
+    ServerCall.call(
       server,
       {:activity, {:abort_run, run_id}},
       timeout,
@@ -353,7 +354,7 @@ defmodule ExAgent.Server do
   def set_model(server, model, opts \\ []) do
     timeout = control_timeout!(opts, 5_000)
 
-    ServerCall.conversation(
+    ServerCall.call(
       server,
       {:activity, {:set_model, model}},
       timeout,
@@ -403,12 +404,12 @@ defmodule ExAgent.Server do
   @spec attach(GenServer.server(), pid()) ::
           :ok | {:error, :too_many_attachments | :unavailable | :result_unconfirmed}
   def attach(server, pid) when is_pid(pid),
-    do: ServerCall.conversation(server, {:attach, pid}, 5_000, :result_unconfirmed)
+    do: ServerCall.call(server, {:attach, pid}, 5_000, :result_unconfirmed)
 
   @doc "Remove a process attachment. Repeated detachments are harmless."
   @spec detach(GenServer.server(), pid()) :: :ok | {:error, :unavailable | :result_unconfirmed}
   def detach(server, pid) when is_pid(pid),
-    do: ServerCall.conversation(server, {:detach, pid}, 5_000, :result_unconfirmed)
+    do: ServerCall.call(server, {:detach, pid}, 5_000, :result_unconfirmed)
 
   @doc "Report the server's agent ID, namespace, emitter, queue and persistence status."
   @spec health(GenServer.server(), keyword()) :: {:ok, map()} | {:error, :unavailable}
@@ -472,7 +473,7 @@ defmodule ExAgent.Server do
   def decide(server, target, decision, opts) do
     ExAgent.Continuation.decide_options!(target, decision, opts)
 
-    ServerCall.conversation(
+    ServerCall.call(
       server,
       {:activity, {:decide, target, decision, opts}},
       :infinity,
@@ -491,7 +492,7 @@ defmodule ExAgent.Server do
   def supply_result(server, call, supplied, opts) do
     ExAgent.Continuation.supply_options!(opts)
 
-    ServerCall.conversation(
+    ServerCall.call(
       server,
       {:activity, {:supply_result, call, supplied, opts}},
       :infinity,
@@ -544,7 +545,7 @@ defmodule ExAgent.Server do
   defp approve_admission(_state, _opts), do: :ok
 
   defp call!(server, request, timeout, unconfirmed) do
-    case ServerCall.conversation(server, request, timeout, unconfirmed) do
+    case ServerCall.call(server, request, timeout, unconfirmed) do
       {:error, :approve_with_continuation} ->
         Options.invalid!(
           "run",
@@ -581,7 +582,7 @@ defmodule ExAgent.Server do
   """
   def reset(server, opts \\ []) do
     request = {:observed, :reset, Observability.capture_context()}
-    ServerCall.conversation(server, request, control_timeout!(opts, 5_000), :result_unconfirmed)
+    ServerCall.call(server, request, control_timeout!(opts, 5_000), :result_unconfirmed)
   end
 
   @doc """
@@ -594,7 +595,7 @@ defmodule ExAgent.Server do
   def checkpoint(server, opts \\ []) do
     request = {:observed, :checkpoint, Observability.capture_context()}
 
-    ServerCall.conversation(
+    ServerCall.call(
       server,
       request,
       control_timeout!(opts, :infinity),
@@ -1411,7 +1412,8 @@ defmodule ExAgent.Server do
   defp rearm_idle(state), do: state
 
   defp stopped(state, reason),
-    do: broadcast(state, :server_stopped, %{request_id: nil}, %{reason: reason})
+    do:
+      broadcast(%{state | stopped?: true}, :server_stopped, %{request_id: nil}, %{reason: reason})
 
   defp finish_info(state) do
     if superseded?(state),
@@ -1683,37 +1685,46 @@ defmodule ExAgent.Server do
     )
   end
 
-  # A host stop (GenServer.stop/2, Conversations.stop/3) reports the work it
-  # drops. The Server's own idle and superseded exits have already done so, and
-  # a crash keeps the previous behavior. No Store IO: a durable continuation
-  # restores exactly as its last confirmed transition left it.
+  # A caller may choose the same exit reason as an internal idle or fenced
+  # stop. Only the owner can acknowledge which work it actually read.
   @impl true
-  def terminate(reason, state) do
-    if host_stop?(reason) do
+  def terminate(_reason, state) do
+    unless state.stopped? do
       state =
-        case state.current do
-          nil ->
-            state
+        if cur = state.current do
+          with {:call, from} <- cur.reply_to,
+               do: GenServer.reply(from, {:error, :result_unconfirmed})
 
-          cur ->
-            _ = Task.Supervisor.terminate_child(ExAgent.TaskSupervisor, cur.pid)
-            payload = Map.put(Event.error_payload(:stopped), :persistence, persistence(state))
-            state = broadcast(state, :server_request_cancelled, cur, payload)
-
-            with {:call, from} <- cur.reply_to,
-                 do: GenServer.reply(from, {:error, :result_unconfirmed})
-
-            state
+          _ = Task.Supervisor.terminate_child(ExAgent.TaskSupervisor, cur.pid)
+          payload = Map.put(Event.error_payload(:stopped), :persistence, persistence(state))
+          broadcast(state, :server_request_cancelled, cur, payload)
+        else
+          state
         end
 
       state |> cancel_queue(:stopped) |> stopped(:stopped)
     end
 
-    :ok
+    # A marker bounds the drain even when new callers keep arriving. Later
+    # calls only observe death and therefore remain unconfirmed.
+    marker = make_ref()
+    send(self(), marker)
+    reject_unread(marker)
   end
 
-  defp host_stop?({:shutdown, reason}), do: reason not in [:idle, :superseded]
-  defp host_stop?(reason), do: reason in [:normal, :shutdown]
+  defp reject_unread(marker) do
+    receive do
+      ^marker ->
+        :ok
+
+      {:"$gen_call", {pid, _} = from, _request} when is_pid(pid) ->
+        GenServer.reply(from, {:exagent_unread, self()})
+        reject_unread(marker)
+
+      _ ->
+        reject_unread(marker)
+    end
+  end
 
   # The record may only differ from the fence because this Server's own attempt
   # advanced it and then ended without reporting (a crashed worker or a failed
