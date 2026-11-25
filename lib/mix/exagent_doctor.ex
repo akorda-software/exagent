@@ -262,7 +262,7 @@ defmodule ExAgent.Mix.Doctor do
           row(
             "store.postgres",
             :unverified,
-            "Run --check-store on the running host for a single read from the configured table."
+            "Run --check-store on the running host to check the configured snapshot and header columns."
           )
 
         reachable.status != :ok ->
@@ -315,14 +315,10 @@ defmodule ExAgent.Mix.Doctor do
   defp valid_postgres_config?(_), do: false
 
   defp postgres_read(config) do
-    id = "exagent-doctor-" <> Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
-
-    case Store.Postgres.load_agent_snapshot(config, id) do
-      {:error, :not_found} ->
-        row("store.postgres", :ok, "Retain the configured Repo and Store migration.")
-
-      _ ->
-        failed_read()
+    if Store.Postgres.snapshot_schema_readable?(config) do
+      row("store.postgres", :ok, "Retain the configured Repo and Store migrations.")
+    else
+      failed_read()
     end
   catch
     _, _ -> failed_read()
@@ -333,7 +329,7 @@ defmodule ExAgent.Mix.Doctor do
       row(
         "store.postgres",
         :missing,
-        "Check Repo connectivity, permissions and the configured Store table migration."
+        "Check Repo connectivity and read permissions. Apply Store migrations through version 2 (snapshot headers) to the configured table."
       )
 
   defp repo_checks([], _, store) do

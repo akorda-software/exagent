@@ -199,15 +199,19 @@ defmodule ExAgent.Server do
   `:hibernate_after` controls OTP hibernation. Both timeouts default to infinity.
 
   Payload admission options are `:max_input_bytes` (1MiB), `:max_pending_bytes`
-  and `:max_history_bytes` (8MiB each), integers1..64MiB. Bytes mean uncompressed
-  Erlang external term size, including opts/deps/callback representation, not
-  JSON, referenced resources or live RAM. Input/history errors reject before
-  admission; pending count/bytes return `:queue_full`. Queued work rechecks input
-  and history when dequeued; health exposes charged pending bytes.
+  and `:max_history_bytes` (8MiB each), all integers from 1 byte to 64MiB.
+  Sizes use uncompressed Erlang external term format (ETF), including option,
+  dependency and callback terms where measured. Queued work rechecks input
+  and history when dequeued. Pending count or bytes can return `:queue_full`.
+  Health exposes charged pending bytes.
 
-  History limits gate admission/restore, not output retention of the current run.
-  Canonical history is never silently truncated. Application-created terms and
-  mailbox traffic already exist before these checks. Caller timeout is not cancel.
+  The owner checks existing or supplied history at admission and restore.
+  The run uses the smaller of the Server and agent history limits. A
+  `RunError` with `{:retention_limit_exceeded, details}` reports `boundary: :input`
+  when the initial run history, including the new prompt, exceeds the cap.
+  It reports `boundary: :history` when retaining new messages would exceed it.
+  Canonical history is never silently truncated. These checks apply to
+  already materialized terms. Caller timeout does not cancel work.
   """
   def start_link(opts) do
     unless Keyword.keyword?(opts),

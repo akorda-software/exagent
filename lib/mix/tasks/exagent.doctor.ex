@@ -12,8 +12,10 @@ defmodule Mix.Tasks.Exagent.Doctor do
   call `Mix.Tasks.Exagent.Doctor.run(["--json"])` in an already running Mix application.
   Declare per-host targets under `config :my_app, :exagent_doctor`, using the same
   `:store` descriptor, `:conversations` supervisor name and `:mcp_finch` child
-  options as the application. An optional `--check-store` reads a single synthetic
-  key through an already running PostgreSQL Store. See the troubleshooting guide.
+  options as the application. Compile the host before running the CLI.
+  An optional `--check-store` checks the snapshot and header columns through
+  an already running PostgreSQL Repo. The read returns zero rows.
+  See the troubleshooting guide.
 
   A missing required check exits nonzero. Optional packages and unverified
   runtime checks are informational. JSON reports have schema version 1.
@@ -34,6 +36,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
       do: Mix.raise("Use --model MODEL, --profile PROFILE, --json or --check-store.")
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")
+    Mix.Task.run("loadpaths", ["--no-deps-check", "--no-archives-check"])
     host = Application.get_env(app, :exagent_doctor, [])
 
     unless Keyword.keyword?(host) and

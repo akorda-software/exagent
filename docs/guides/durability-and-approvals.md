@@ -55,9 +55,11 @@ Valid continuation records belong to the continuation inventory.
 
 ### Browse conversation headers
 
-Use the namespace from the authorized host scope. Each item contains the
-logical agent ID, snapshot revision and UTC store update time. Load the body
-only when a reader opens that conversation.
+Use the namespace from the authorized host scope. This API lists standalone
+agent snapshots. Servers with `:continuation` write C7 records, so their
+conversations are absent even when the run has completed. Each header contains
+the logical agent ID, snapshot revision and UTC store update time. Load the
+body when a reader opens the conversation.
 
 ```elixir
 alias ExAgent.Store
@@ -81,10 +83,16 @@ The supervised ETS owner updates a private ordered index when it accepts a
 snapshot mutation. Write through the Store API. PostgreSQL maintains its
 projection on the same database row, including writes from the older SQL
 adapter. Its page query selects only the key, revision and timestamp, with one
-lookahead row. Sessions and continuation envelopes have their own APIs. The
-full inventory and point reads still decode the snapshot and verify its ID.
+lookahead row. Full snapshot inventories and point reads decode the snapshot
+and verify its ID.
 Apply [schema migration 2](migration.md#postgresql-snapshot-headers) before
 using the page API on an existing table.
+
+For chats with continuations, list the host's conversation rows filtered by the
+authorized namespace. Store the chat ID and listing fields such as the title
+on that row. Check ownership again on open and restore the Server with that
+namespace and ID. The [generated Phoenix chat](recipes/framework-integrations.md#generate-a-phoenix-chat)
+uses this pattern. Use `Continuation.list_runs/2` for an operator's run listing.
 
 With eight snapshots each containing a 512 × 512 grayscale PNG, requesting
 two headers transferred 201 bytes of PostgreSQL result fields, including the

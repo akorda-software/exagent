@@ -30,6 +30,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   las versiones de fila pendientes de reclamación. Las lápidas de Jobs retienen
   una clave por ID para mantener el cierre tras un retroceso de reloj.
   [Medidas y reproducción](../guides/observability.md#postgresql-load-measurements).
+- **Ensayo Phoenix multiempresa (ola 10).** Doctor resuelve el Repo compilado
+  en frío y comprueba la proyección v2 en el Repo activo. Los Jobs identifican
+  la tabla C7 ausente. Las guías cubren inventario del host, restauración de
+  destinos desalojados, límites ETF, montaje MCP y métricas por intento. Las
+  regresiones de Doctor, Jobs y cabeceras se verificaron con PostgreSQL 17.4
+  privado. El listado de chats C7 y la reactivación quedan en el host.
 
 - **Ensayo de adopción (ola 9).** Corregidos el diagnóstico del códec y el
   terminal JSON de salida Ecto. Guías y skills cubren admisión, reanudación,

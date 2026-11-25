@@ -160,10 +160,17 @@ standalone ReqLLM calls. Use one bridge to avoid duplicated generations.
 
 For `[:exagent, :run, :start]` and `[:exagent, :job, :start]`, convert
 `measurements.system_time` to UTC with `DateTime.from_unix!(value, :native)`.
-Stop durations use the monotonic clock in native units. A job's duration
-runs from admission until the store processes completion. It includes task
+Stop durations use the monotonic clock in native units. The `:exagent` job
+events are for volatile `ExAgent.Jobs`. Their duration runs from admission
+until the store processes completion. It includes task
 startup, synchronous start handlers and time a terminal message spends in
 the store's mailbox.
+
+Measure durable worker attempts with `[:oban, :job, :stop]` and
+`[:oban, :job, :exception]`. Convert `measurements.duration` with
+`System.convert_time_unit(value, :native, :millisecond)`. An attempt can
+snooze or deliver a notice for an already finished job. Read the confirmed
+job outcome and notice state with `ExAgent.Jobs.Durable.status/2`.
 
 A Telemetry collector can key its active attempts by
 `metadata.telemetry_span_context`. Insert it on run start and remove it on
@@ -620,10 +627,18 @@ Verify cancellation, pause/resume and checkpoint retry when your application use
 them. A successful HTTP response alone cannot establish how a backend retained
 or displayed every span.
 
-The packaged local example needs no provider or cloud credentials:
+The local example exports traces in memory using TestModel. From the
+ExAgent checkout, run
 
 ```bash
 EXAGENT_OFFLINE=1 MIX_ENV=test mix run examples/observability.exs
+```
+
+From a consumer with the Hex dependency and the optional
+`:opentelemetry_api` and `:opentelemetry` dependencies, run
+
+```bash
+EXAGENT_OFFLINE=1 MIX_ENV=test mix run deps/exagent/examples/observability.exs
 ```
 
 Its optional `--bench` measures synthetic framework instrumentation overhead,

@@ -22,9 +22,15 @@ this variant in production requires the host setting
 `config :my_app, :allow_unauthenticated_chat, true`.
 
 The generated code belongs to the application. Review its tool and versioned
-continuation bindings when changing the model or its policy. Use the bounded visible-text projection for the transcript. A lost admission reply carries the
-request ID. Keep it while waiting for a matching conversation event and
-suppress further submissions during that wait.
+continuation bindings when changing the model or its policy. A lost admission
+reply carries the request ID. Keep it while waiting for a matching conversation
+event and suppress further submissions during that wait.
+
+For the chat list, `MyApp.Chat.list(scope)` reads the host's conversation rows
+for the authenticated owner. These include chats with continuations and
+newly created chats. `MyApp.Chat.get!(scope, id)` checks ownership again on open.
+[Snapshot headers](../durability-and-approvals.md#browse-conversation-headers)
+cover chats persisted in snapshot mode.
 
 ## LiveView events and reconnect
 

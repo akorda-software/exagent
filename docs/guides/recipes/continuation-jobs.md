@@ -2,11 +2,14 @@
 
 ## Durable background agents and tools with Oban
 
-Add `{:oban, "~> 2.24"}` and the PostgreSQL driver to your host. Start Oban
-on your Repo with the worker's queue enabled. In a release migration, apply
-the normal Oban migrations, `ExAgent.Store.Postgres.migrate(MyApp.Repo)` and
-`execute(ExAgent.Jobs.Durable.migration_sql())`. The admission table and C7
-Store use the Repo's default schema. Use a fixed PostgreSQL Repo on every node,
+Add `{:oban, "~> 2.24"}`, `:ecto_sql` and `:postgrex` to your host. Start
+Oban on your Repo with the worker's queue enabled. Apply the Oban migrations
+and `execute(ExAgent.Jobs.Durable.migration_sql())` for `exagent_jobs`.
+Install Store.Postgres schema version 1 on `exagent_snapshots` for C7.
+Both tables use the Repo's default schema. If chats use `saas_snapshots`,
+migrate both `saas_snapshots` and `exagent_snapshots`. Apply version 2 to
+tables used for header pages or Doctor's `--check-store`.
+Use a fixed PostgreSQL Repo on every node,
 with Oban's normal persisted engine in production and `testing: :manual` in tests.
 Keep the Repo and Oban prefix stable. A cached handle returns `{:error, :unavailable}`
 when a new delivery would use a replacement instance on another Repo or prefix.
@@ -52,8 +55,8 @@ Use C7 decisions for approval. A resolver that supplies an `:approve` callback
 leaves the job `:blocked` with its start reservation available for a corrected wake.
 The queue runs buffered agents. Live streams, workflow definitions, anonymous
 background functions and caller-owned execution scopes are outside this API.
-The resolver and optional `server(namespace, job_id)` lookup must be pure:
-deliveries can resolve more than once. Keep the old version available until
+Keep the resolver and optional `server(namespace, job_id)` lookup pure.
+Deliveries can call them more than once. Keep the old version available until
 its last job settles. Workers derive a dedicated C7 namespace from the worker
 module name and authenticated host namespace. Keep both stable across deploys.
 
@@ -89,6 +92,8 @@ stays spent after recovery. The default lease is 60 seconds.
   `job_status` and `wait_job` to a model scoped to the same host namespace.
   Successful jobs retain at most 64 KiB of result text in the C7 finish
   checkpoint. For standalone tools, inspect the tool status inside the result.
+  A missing C7 table gives `{:error, :missing_exagent_snapshots_table}`.
+  Apply the Store migration on the Oban Repo, then wake the same admitted ID.
 * For `:pending`, use `Continuation.pending(Durable.store(jobs), id)` and the
   usual authorized decision or deferred-result API. Enqueue `Durable.wake(jobs, id)`
   in the same host transaction as the decision. Each wake reads C7 before
@@ -104,13 +109,13 @@ stays spent after recovery. The default lease is 60 seconds.
   also requires inspection. Stop the original worker and verify the outcome,
   then use `retire_start/2` after its lease. This closes the original admission.
 * Implement `server/2` to return a stable Server address for the host
-  conversation, or nil to disable notification. A successful notice admits a
-  volatile Server turn with the job ID as request ID. Its `Part.JobNotice`
+  conversation, or nil to disable notification. Server admits the notice as a
+  turn with the job ID as request ID. Its `Part.JobNotice`
   contains that ID, the terminal status and the durable definition ID as
   `tool_name`. Bind `Durable.tools(jobs)` from the same namespace to the
-  receiving agent so it can read the result. An explicit refusal, such
-  as an input-size limit, restores `"pending"`. Correct the cause and wake the
-  same ID if queue retries have stopped. A lost ACK or interrupted sender leaves
+  receiving agent so it can read the result. A confirmed refusal restores
+  `"pending"`. Correct the cause and wake the same ID if queue retries have
+  stopped. A lost ACK or interrupted sender leaves
   notification `"unconfirmed"` or `"sending"`. Inspect Server history and
   stop the sender before `reconcile_notice/3` with `:admitted` or `:abandon`.
   Neither operation dispatches another turn.
@@ -121,6 +126,32 @@ stays spent after recovery. The default lease is 60 seconds.
   Status then returns `:not_found`, and a new submission of the ID returns `:expired`.
   Schedule cleanup for your retained IDs and wake jobs after operational
   failures such as exhausting Oban attempts.
+
+For conversations managed by `Conversations`, return the address even when the
+owner has been evicted. This worker sends report jobs for an authorized
+namespace to its existing `reports` conversation.
+
+```elixir
+@impl ExAgent.Jobs.Durable
+def server(namespace, _id) do
+  ExAgent.Conversations.via(MyApp.Chats, {namespace, "reports"})
+end
+```
+
+While the owner is absent, delivery returns `{:error, :unavailable}`. The job
+can already be `:succeeded` with notification `"pending"`. To deliver a
+pending notice for that job before the next visit, restore the conversation
+from trusted state and wake the same ID.
+
+```elixir
+with {:ok, %{status: :succeeded, notification: "pending"}} <- Durable.status(jobs, id),
+     {:ok, _pid} <- ExAgent.Conversations.ensure(MyApp.Chats, {namespace, "reports"}, create: false) do
+  Durable.wake(jobs, id)
+end
+```
+
+The next successful admission records notification `"admitted"` without
+rerunning completed work.
 
 ## Queue-independent example
 

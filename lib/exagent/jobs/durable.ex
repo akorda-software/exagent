@@ -12,7 +12,9 @@ if Code.ensure_loaded?(Oban) do
 
     Use a dedicated PostgreSQL Repo configuration shared by Oban and C7. Apply
     `migration_sql/0`, the Oban migrations and the Store.Postgres migrations in
-    a host release migration. Submit or wake inside a host transaction and run
+    a host release migration. Jobs use `exagent_snapshots` for C7 records.
+    Install that table in the Repo's default schema even if conversations use
+    a custom table. Submit or wake inside a host transaction and run
     the worker after commit. Delivery inside a transaction on the worker's Repo
     returns `{:error, {:unsupported, :transactional_delivery}}` before effects.
     See the continuation jobs guide for recovery.
@@ -29,6 +31,12 @@ if Code.ensure_loaded?(Oban) do
     @type definition_ref :: %{required(String.t()) => String.t()}
     @callback resolve(String.t(), definition_ref()) ::
                 {:ok, ExAgent.t(), map(), keyword()} | {:error, term()}
+
+    @doc """
+    Look up a stable Server address without activating an owner.
+    Return nil to disable notification. If the owner is absent, keep returning
+    its address and let the host restore it before waking the same job.
+    """
     @callback server(String.t(), String.t()) :: GenServer.server() | nil
     @optional_callbacks server: 2
 
@@ -129,7 +137,7 @@ if Code.ensure_loaded?(Oban) do
       }
     end
 
-    @doc "Scoped C7 Store for the host's authorized decisions and reconciliation."
+    @doc "Scoped C7 Store on `exagent_snapshots` for authorized decisions and reconciliation."
     @spec store(t()) :: Store.scoped()
     def store(h), do: Store.scoped({Store.Postgres, h.repo}, h.scope)
 
@@ -266,7 +274,11 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    @doc "Read the authoritative state, bounded result text and Server notice receipt."
+    @doc """
+    Read the authoritative state, bounded result text and Server notice receipt.
+    Returns `{:error, :missing_exagent_snapshots_table}` when the configured Repo
+    cannot find the C7 table. Install the Store.Postgres migrations on that Repo.
+    """
     @spec status(t(), String.t()) :: {:ok, map()} | {:error, term()}
     def status(h, id) do
       with {:ok, _} <- expiry(id),
@@ -372,6 +384,9 @@ if Code.ensure_loaded?(Oban) do
 
         {:error, :not_found} ->
           {:ok, absent_status(row), nil}
+
+        {:error, %{__struct__: Postgrex.Error, postgres: %{code: :undefined_table}}} ->
+          {:error, :missing_exagent_snapshots_table}
 
         {:error, _} ->
           {:error, :unavailable}

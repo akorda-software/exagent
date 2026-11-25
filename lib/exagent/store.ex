@@ -355,7 +355,9 @@ defmodule ExAgent.Store do
     do: protect(fn -> Scope.list(store, nil) end, :load)
 
   @doc """
-  Page agent IDs, revisions and store update times without reading histories.
+  Page standalone agent snapshot IDs, revisions and store update times.
+  The page omits session snapshots and continuation records, including those
+  written by a Server configured with `:continuation`.
   Use `%{limit: 1..100, after: cursor}`; the default limit is 50. Pass the opaque
   cursor back to the same store and namespace until it is nil. Rows follow
   physical key order. Changes between pages are visible.

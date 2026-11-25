@@ -73,6 +73,34 @@ the listener, TLS and authentication. Missing credentials return 401. The
 default Origin allowlist is empty. An absent Origin is accepted after
 authentication, and a present Origin must match an allowed origin exactly.
 
+In Phoenix, move the endpoint's `Plug.Parsers` into the router pipelines
+for routes that need it. Keep the MCP route authenticated. The upstream
+authentication plug verifies credentials and sets `:verified_principal_id`.
+
+```elixir
+pipeline :authenticated do
+  plug MyAppWeb.AuthenticatePrincipal
+end
+
+pipeline :json_body do
+  plug Plug.Parsers, parsers: [:json], json_decoder: Jason
+end
+
+scope "/api", MyAppWeb do
+  pipe_through [:authenticated, :json_body]
+  post "/conversations/:id/turns", ConversationController, :create
+end
+
+scope "/" do
+  pipe_through :authenticated
+  forward "/mcp", MyApp.MCPEndpoint
+end
+```
+
+The MCP Plug reads the raw body to enforce its byte limit and reject
+duplicate JSON keys. An earlier body parser can consume it and cause a
+JSON-RPC parse error (`-32700`).
+
 - The server negotiates revision `2025-06-18` through `initialize`. Clients
   send the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version`
   on subsequent requests. Send `notifications/initialized` before listing or

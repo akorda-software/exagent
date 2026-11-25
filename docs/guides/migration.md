@@ -57,6 +57,11 @@ positive signed 64-bit integer before asking for the receipt.
   `Durable.wait_job/3` to `Durable.status/2` and `Durable.wait/3`. Keep the
   millisecond timeout in direct Elixir calls and the `seconds` argument to the
   model's `wait_job` tool.
+- Durable Jobs use the Oban Repo's `exagent_snapshots` table for C7. Migrate
+  it even when conversations use a custom table. Handle
+  `{:error, :missing_exagent_snapshots_table}` from job reads and delivery.
+  Once the table is available again, wake the same ID.
+  [Oban recipe](recipes/continuation-jobs.md#durable-background-agents-and-tools-with-oban)
 - Read `measurements.delay_ms` in handlers for `[:exagent, :model, :retry]`.
   The numeric value is already milliseconds. Error counters classify public
   run failures such as `tool_requires_deferral` under their own reason. Include
@@ -158,6 +163,12 @@ excludes record envelopes and reports an unreadable header as a read error.
 Applying version 2 again is safe. Rolling it back removes the derived objects
 and disables header reads. Snapshot and continuation operations use version 1.
 
+After migrating, run `Mix.Tasks.Exagent.Doctor.run(["--json", "--check-store"])`
+in the running Mix application with the same table configured. It checks
+column read access, including the version 2 projection. Then verify a
+scoped page with `Store.list_agent_headers(store, %{limit: 1})` before exposing
+the listing. Use the host conversation inventory for continuation-backed chats.
+
 ### Runtime reads
 
 Change callers of `Store.list_agent_snapshots/1` to enumerate the snapshots
@@ -200,10 +211,11 @@ The host owns the files the generator writes. If you generated the chat with a
 3.0 pre-release, compare `ChatLive.Show` and its tests with fresh output from
 the same auth variant in a disposable host. Use paged `:chat` reads for mount,
 earlier messages and root terminals, including `:server_request_cancelled`.
-Clear the draft and progress on root cancellation. Render `{:job_notice, notice}`
-as activity. Use `output_guarded?` for progress-only rendering in replay and
-live delivery, including all structured output. Reload the current window
-after `:cursor_expired`, which can also follow a confirmed snapshot retry.
+Clear the draft and progress on root cancellation. Render
+`{:job_notice, %ExAgent.Message.Part.JobNotice{}}` as activity. Use
+`output_guarded?` for progress-only rendering in replay and live delivery,
+including all structured output. Reload the current window after
+`:cursor_expired`, which can also follow a confirmed snapshot retry.
 
 When preserving snapshots in a custom Store, round-trip the optional
 `output_guarded` field as part of the snapshot. Older snapshots and

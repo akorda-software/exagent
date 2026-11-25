@@ -861,6 +861,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   Una clave desconocida o duplicada, o un valor inválido, lanza `ArgumentError` en el llamante antes de crear
   el proceso; el mensaje nombra la clave y nunca el valor.
   Límites de bytes: enteros entre 1 y 64MiB, medidos con `:erlang.external_size`.
+  El run recibe el menor límite de historia entre Server y agente. La historia
+  inicial con el prompt usa la frontera `:input`. La retención de nuevos
+  mensajes usa `:history` en `:retention_limit_exceeded`.
   Con Store, `metadata` debe ser un objeto JSON. Solo `not_found` del Store abre una conversación nueva;
   `{:error, {:restore_failed, r}}` queda para fallos al cargar, decodificar o validar lo guardado.
   `continuation` es la configuración de agente sin `:store` ni `:id` (los pone el Server).
@@ -1105,6 +1108,11 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
 
 - `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén y namespace. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. La página sin ámbito recorre dos rangos de ese índice a los lados del prefijo reservado. Cada lectura trae como máximo el límite más una cabecera.
+  La página cubre snapshots independientes. El host mantiene el inventario de
+  chats con C7 por ámbito, como hace el generador Phoenix con su tabla de chats.
+- Doctor carga las rutas de módulos compilados del host y deja sus aplicaciones
+  paradas. Con el Repo ya activo, `--check-store` comprueba lectura de las
+  columnas de snapshots y cabeceras en una consulta que devuelve cero filas.
 - El borrado de snapshots en PostgreSQL valida el cuerpo de texto bajo bloqueo
   y condiciona el DELETE a ese mismo cuerpo. Las consultas que leen, comparan
   o borran el cuerpo se ejecutan sin log ni telemetría de Ecto.
@@ -1451,6 +1459,13 @@ El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
 reactivación inserta una entrega en el Repo y prefijo del handle con la unicidad
 Oban desactivada. El menor plazo de C7 y del ID gobierna la espera. La poda
 borra el contenido y conserva la clave retirada para impedir su reutilización.
+La tabla C7 de Jobs es `exagent_snapshots` en el esquema por defecto del Repo.
+Si PostgreSQL confirma que falta, la lectura y el worker devuelven
+`:missing_exagent_snapshots_table`. El host puede migrar y despertar el mismo
+ID. El lookup de destino es puro. Un dueño desalojado deja el aviso pendiente.
+El host decide cuándo restaurar el dueño existente y despertar la entrega.
+Oban mide cada intento. `Durable.status/2` confirma el estado del trabajo y
+el de su aviso por separado.
 
 *Jobs.* `start_link(name:, max_running: 8, max_finished: 256, max_result_bytes: 65_536 (≥256), timeout: 900_000)`.
 El host supervisa un proceso por ámbito y fija sus tools de envío y consulta a ese proceso.
@@ -1731,7 +1746,7 @@ permisos y continuación.
 - El catálogo de skills va en la descripción de `load_skill` y no en `:instructions`: se cachea con las tools y no queda fijado en el primer turno. `Skills.Gate.instructions/2` añade una línea constante que apunta a `load_skill`: sin ella, una instrucción del agente que contiene el uso de tools pesaba más que la descripción.
 - `Restore` repone el texto que recibió el agente, aunque el fichero haya cambiado después.
 - MCP tiene cliente propio y no usa ExMCP ni Jido.MCP, para conservar los plazos, la incertidumbre y la integración con continuaciones.
-- El servidor `ExAgent.MCP.Server` procesa mensajes JSON-RPC decodificados y es dueño de sesiones y tareas. El Plug opcional añade autenticación por petición, validación de Origin, cabeceras de sesión y límites del cuerpo. Expone el catálogo estático por `tools/list` y `tools/call`, con schemas de objeto y el actor en `ctx.deps`. Un agente exportado ejecuta un run de una sola vez con sus límites de uso y el plazo de la llamada.
+- El servidor `ExAgent.MCP.Server` procesa mensajes JSON-RPC decodificados y es dueño de sesiones y tareas. El Plug opcional añade autenticación por petición, validación de Origin, cabeceras de sesión y límites del cuerpo. Lee el cuerpo crudo antes de los parsers del host para comprobar los límites y las claves duplicadas. Expone el catálogo estático por `tools/list` y `tools/call`, con schemas de objeto y el actor en `ctx.deps`. Un agente exportado ejecuta un run de una sola vez con sus límites de uso y el plazo de la llamada.
 - El proceso de Plug envía SSE cuando la llamada necesita progreso o elicitación. Un contador atómico por petición con token evita acumular eventos en el buzón y oculta su contenido. La elicitación requiere la opción del host y la capacidad del cliente. Una respuesta autenticada consume una decisión pendiente de su sesión. Los catálogos opcionales de recursos y prompts sirven texto estático con los mismos límites de páginas y de bytes.
 - Streamable HTTP es opt-in sobre un Finch de la app: sin redirects, reintentos de POST, GET espontáneo ni reanudación SSE.
 - Los bloques MCP no textuales se convierten en avisos, ni en payloads ni en rechazos, porque el efecto remoto ya ocurrió.
@@ -1792,6 +1807,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** La condición de exclusión aplicada después del recorrido del índice mantiene el coste proporcional a los ámbitos ajenos. Añadir el ámbito al lado de borrado del join conservó los dos escaneos en la sonda. Copiar únicamente en el comando `view` dejaba el problema en `Memory.files/2`.
 - **Impacto y migración.** Se reutilizan las tablas e índices actuales y se conservan los cursores, cuotas, acuses y formatos persistidos.
 - **Evidencia.** Tres regresiones de PostgreSQL real acotan bloques tocados y bytes referenciados. La sonda carga Conversations con C7 y admisión idempotente, Jobs con Oban, ResultStore, Memory y 40.065 cabeceras. [Medidas antes y después](../guides/observability.md#postgresql-load-measurements).
+
+### 2026-11-25 — Doctor y despliegue de conversaciones y Jobs en Phoenix
+
+- **Problema.** El ensayo Phoenix con PostgreSQL obtuvo un falso negativo de Repo en una VM fría y un falso positivo de Store sobre la tabla v1. Un Job admitido con una tabla de chat personalizada devolvió un error genérico. Los chats C7 faltaban del listado de snapshots y la entrega a un dueño desalojado quedaba pendiente.
+- **Decisión.** Cargar las rutas compiladas y comprobar los campos v2 con una lectura sin filas en el Repo activo. Mantener una tabla C7 fija por Repo para Jobs y nombrarla en el error de tabla ausente. Documentar el inventario de chats del host y la reactivación explícita de un destino existente.
+- **Alternativas.** Un selector de tabla tendría que ligar la misma elección al alta, al worker y a todas las lecturas de recuperación para evitar que diverjan. Unir cabeceras y sobres exigiría una proyección distinta y mezclaría chats con otros runs. Reactivar en el lookup de avisos trasladaría al worker la política de ciclo de vida del host.
+- **Impacto y migración.** Doctor exige poder leer la proyección v2 para confirmar `--check-store`. Aplicar la migración en cada tabla que se verifique. Ante `:missing_exagent_snapshots_table`, migrar el Repo de Oban y usar `Durable.wake/2` con el ID admitido. El host conserva sus propios cursores e identidad de chat. Los registros y recibos conservan su formato.
+- **Evidencia.** `exagent_doctor_test.exs` verifica la CLI compilada y el cambio de v1 a v2. `durable_jobs_test.exs` admite un Job con tabla de chat propia, instala la tabla C7 y entrega una sola vez. PostgreSQL 17.4 privado.
 
 ### 2026-11-25 — Ventana de admisión y correlación de turnos en cola
 

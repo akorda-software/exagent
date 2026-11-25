@@ -564,6 +564,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- Doctor loads compiled consumer modules without starting the host. On a
+  running host, `--check-store` checks PostgreSQL snapshot and header columns
+  in one query that returns zero rows. Apply Store schema version 2 before
+  requiring this check to pass. [Migration](guides/migration.md#postgresql-snapshot-headers)
+- Durable job reads and delivery report `:missing_exagent_snapshots_table`
+  when the Oban Repo cannot find the C7 table. Migrate `exagent_snapshots`
+  even if the host uses another table for conversations. Wake the same job
+  ID after repair. [Oban recipe](guides/recipes/continuation-jobs.md#durable-background-agents-and-tools-with-oban)
+- Snapshot headers cover standalone agent snapshots. Use the host
+  conversation inventory for chats with continuations and restore an
+  evicted destination before waking its pending job notice.
+
 - PostgreSQL snapshot deletion compares the exact body validated under lock
   and suppresses Ecto query logging and telemetry. Snapshots with escaped NUL
   data can be deleted. Unscoped header pages seek on both sides of the reserved

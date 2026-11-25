@@ -1,13 +1,13 @@
 defmodule ExAgent.DoctorTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Conversations, Jobs, Mix.Doctor, Server, Store}
+  alias ExAgent.{Conversations, Jobs, Mix.Doctor, Server, Store, TestRepo}
 
   defmodule FixtureRepo do
     def query(sql, params, log: false, telemetry_event: nil), do: query(sql, params)
 
-    def query(sql, [key]) do
+    def query(sql, params) do
       {observer, response} = Agent.get(__MODULE__, & &1)
-      send(observer, {:query, sql, key})
+      send(observer, {:query, sql, params})
       response
     end
   end
@@ -29,8 +29,16 @@ defmodule ExAgent.DoctorTest do
     refute Jason.encode!(report) =~ private
   end
 
-  test "consumer CLI emits standalone JSON, without starting apps or exposing environment or arguments" do
-    {out, 0} = cli(["--model", "openai:gpt-4o", "--json"])
+  @tag :tmp_dir
+  test "compiled consumer CLI emits standalone JSON without starting apps or exposing credentials",
+       %{tmp_dir: consumer} do
+    fixture = Path.expand("../support/doctor_consumer", __DIR__)
+    File.cp_r!(fixture, consumer)
+    source = Path.join(consumer, "lib/doctor_consumer.ex")
+    File.rename!(source <> "s", source)
+
+    assert {_, 0} = mix(["compile", "--no-deps-check", "--no-listeners"], consumer)
+    {out, 0} = mix(["exagent.doctor", "--model", "openai:gpt-4o", "--json"], consumer)
     refute out =~ "private-test-value"
     %{"schema_version" => 1, "status" => "ok", "checks" => checks} = Jason.decode!(out)
     rows = Map.new(checks, &{&1["id"], &1})
@@ -48,7 +56,11 @@ defmodule ExAgent.DoctorTest do
     assert rows["model.credentials"]["status"] == "ok"
     assert rows["req_llm.finch.configuration"]["status"] == "ok"
     assert rows["req_llm.finch.runtime"]["status"] == "unverified"
-    assert rows["store.ets"]["status"] == "unverified"
+
+    assert %{"status" => "unverified", "details" => %{"module" => "DoctorConsumer.Repo"}} =
+             rows["repo.process"]
+
+    assert rows["store.postgres"]["status"] == "unverified"
 
     for pkg <- ~w(ecto plug telemetry_metrics opentelemetry_api opentelemetry igniter) do
       assert %{"required" => false} = rows["dependency." <> pkg]
@@ -56,23 +68,39 @@ defmodule ExAgent.DoctorTest do
 
     assert Enum.all?(checks, &(is_binary(&1["action"]) and &1["action"] != ""))
 
-    {out, status} = cli(["--model", "openai:gpt-4o", "--profile", "private-test-value", "--json"])
+    {out, status} =
+      mix(
+        [
+          "exagent.doctor",
+          "--model",
+          "openai:gpt-4o",
+          "--profile",
+          "private-test-value",
+          "--json"
+        ],
+        consumer
+      )
+
     assert status != 0
     refute out =~ "private-test-value"
     [json | _stderr] = String.split(out, "\n")
     assert %{"status" => "missing"} = Jason.decode!(json)
   end
 
-  defp cli(args) do
+  defp mix(args, consumer) do
     build = Path.expand(Mix.Project.build_path())
-    fixture = Path.expand("../support/doctor_consumer", __DIR__)
 
     System.cmd(
       System.find_executable("elixir"),
-      ["-pa", Path.join(build, "lib/*/ebin"), "-S", "mix", "exagent.doctor" | args],
-      cd: fixture,
+      ["-pa", Path.join(build, "lib/*/ebin"), "-S", "mix" | args],
+      cd: consumer,
       stderr_to_stdout: true,
-      env: [{"OPENAI_API_KEY", "private-test-value"}, {"ERL_FLAGS", "+S 2:2"}]
+      env: [
+        {"MIX_BUILD_PATH", nil},
+        {"EXAGENT_DOCTOR_TEST_PROJECT", File.cwd!()},
+        {"OPENAI_API_KEY", "private-test-value"},
+        {"ERL_FLAGS", "+S 2:2"}
+      ]
     )
   end
 
@@ -103,7 +131,7 @@ defmodule ExAgent.DoctorTest do
     assert check(missing, "runtime.conversations").status == :missing
   end
 
-  test "SQL reachability requires an explicit single read using the configured Store table" do
+  test "SQL Store readiness requires an explicit, private schema read of the configured table" do
     observer = self()
     pid = start_supervised!({Agent, fn -> {observer, {:ok, %{rows: []}}} end})
     # Register this fixture like a SQL Repo supervised under its module name.
@@ -117,8 +145,9 @@ defmodule ExAgent.DoctorTest do
     assert check(Doctor.report(:doctor_consumer, [check_store: true] ++ opts), "store.postgres").status ==
              :ok
 
-    assert_received {:query, ~s(SELECT data FROM "custom_snapshots" WHERE key = $1),
-                     "agent:exagent-doctor-" <> _}
+    assert_received {:query,
+                     ~s(SELECT key, data, updated_at, snapshot_revision FROM "custom_snapshots" LIMIT 0),
+                     []}
 
     refute_received {:query, _, _}
 
@@ -126,6 +155,32 @@ defmodule ExAgent.DoctorTest do
     failure = Doctor.report(:doctor_consumer, [check_store: true] ++ opts)
     assert check(failure, "store.postgres").status == :missing
     refute Jason.encode!(failure) =~ "private-test-value"
+  end
+
+  @tag :postgres
+  test "check-store fails on a v1 table and passes after the v2 migration" do
+    table = "doctor_snapshots_#{System.unique_integer([:positive])}"
+    opts = [store: {Store.Postgres, {TestRepo, table: table}}, check_store: true]
+    [create] = Store.Postgres.migration_sql(:up, version: 1, table: table)
+    TestRepo.query!(create)
+
+    on_exit(fn ->
+      for version <- [2, 1],
+          sql <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: TestRepo.query!(sql)
+    end)
+
+    before = Doctor.report(:doctor_consumer, opts)
+    assert before.status == :missing
+    assert %{status: :missing, action: action} = check(before, "store.postgres")
+    assert action =~ "version 2"
+
+    for sql <- Store.Postgres.migration_sql(:up, version: 2, table: table),
+        do: TestRepo.query!(sql)
+
+    migrated = Doctor.report(:doctor_consumer, opts)
+    assert migrated.status == :ok
+    assert check(migrated, "store.postgres").status == :ok
   end
 
   test "mixed MCP pools and incompatible profiles fail the static check" do

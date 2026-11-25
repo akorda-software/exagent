@@ -1,7 +1,7 @@
 defmodule ExAgent.DurableJobsTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Jobs.Durable, Permissions, Server, TestRepo, Tool}
+  alias ExAgent.{Continuation, Jobs.Durable, Permissions, Server, Store, TestRepo, Tool}
   alias ExAgent.Message.Part.ToolCall
   @prefix "exagent_oban_test"
   @oban __MODULE__.Oban
@@ -560,6 +560,37 @@ defmodule ExAgent.DurableJobsTest do
 
       assert {:error, :not_found} = Durable.status(c.h, id)
       assert %{success: 0, cancelled: 0} = drain()
+    end
+
+    test "a custom conversation table does not replace the durable Jobs C7 table", c do
+      schema = "jobs_store_test_#{System.unique_integer([:positive])}"
+      TestRepo.query!("CREATE SCHEMA #{schema}")
+      on_exit(fn -> TestRepo.query!("DROP SCHEMA #{schema} CASCADE") end)
+
+      stop_supervised!(@oban)
+      opts = Keyword.take(TestRepo.config(), [:hostname, :port, :database, :username, :password])
+      start_supervised!({OtherRepo, Keyword.put(opts, :parameters, search_path: schema)})
+      oban_opts = Keyword.merge(c.oban_opts, repo: OtherRepo, notifier: Oban.Notifiers.Isolated)
+      start_supervised!({Oban, oban_opts}, id: @oban)
+      assert :ok = Store.Postgres.migrate(OtherRepo, "saas_snapshots")
+      OtherRepo.query!(Durable.migration_sql())
+
+      h = Durable.new(Worker, c.ns, oban: @oban)
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(h, id, @ref, "work")
+      assert {:error, :missing_exagent_snapshots_table} = Durable.status(h, id)
+      assert {:error, :missing_exagent_snapshots_table} = perform(c, id)
+      assert %{failure: 1} = drain()
+      refute_received :resolved
+      refute_received :effect
+
+      assert :ok = Store.Postgres.migrate(OtherRepo)
+      assert {:ok, %{status: :queued}} = Durable.status(h, id)
+      assert {:ok, ^id} = Durable.wake(h, id)
+      assert %{success: 1} = drain()
+      assert {:ok, %{status: :succeeded, notification: "admitted"}} = Durable.status(h, id)
+      assert_received :effect
+      refute_received :effect
     end
 
     test "admissions and C7 reads and writes keep payloads out of Ecto query events", c do

@@ -228,6 +228,14 @@ defmodule ExAgent.Store.Postgres do
   end
 
   # ----- schema -------------------------------------------------------------
+  @doc false
+  @spec snapshot_schema_readable?(module() | {module(), keyword()}) :: boolean()
+  def snapshot_schema_readable?(config) do
+    {repo, table} = conf(config)
+    sql = "SELECT key, data, updated_at, snapshot_revision FROM #{table} LIMIT 0"
+    match?({:ok, %{rows: []}}, private_query(repo, sql, []))
+  end
+
   @doc """
   Install the snapshot table and its derived header projection. Version 2
   computes headers for existing rows and builds an index under a table lock.

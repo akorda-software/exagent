@@ -33,12 +33,14 @@ scoped descriptor as the run. For MCP pass the actual Finch child options.
 The task checks the declared HTTP protocols and looks for the local process.
 The model transport also gets the stock ReqLLM Finch checks when available.
 
-The CLI leaves the host stopped. In an existing `iex -S mix` session, run
+The CLI loads the compiled host modules and leaves the host stopped.
+In an existing `iex -S mix` session, run
 `Mix.Tasks.Exagent.Doctor.run(["--json"])` to see local Server and Jobs
 owners, the Conversations registry, the ETS table owner and registered SQL
-Repos. No conversation or job is created. For PostgreSQL, add `"--check-store"`
-to read one random snapshot key from the selected table through the running
-Repo. This checks read access. It does not run migrations or test writes.
+Repos. For PostgreSQL, add `"--check-store"` to verify read access to the
+snapshot and header columns through the running Repo. The query returns zero
+rows. A v1 table fails this check until you apply
+[schema migration 2](migration.md#postgresql-snapshot-headers).
 No model requests are made. Credential checks inspect environment presence.
 
 For CI, compile the consumer first and run `mix exagent.doctor --json`.
