@@ -89,6 +89,10 @@ defmodule ExAgent.MCP.Server.Catalog do
       :resources
     )
 
+    uri = Retention.detach_binary(uri)
+    name = Retention.detach_binary(name)
+    mime = Retention.detach_binary(mime)
+    text = Retention.detach_binary(text)
     spec = %{"name" => name, "uri" => uri, "mimeType" => mime}
     {uri, spec, %{"contents" => [%{"uri" => uri, "mimeType" => mime, "text" => text}]}}
   end
@@ -104,12 +108,17 @@ defmodule ExAgent.MCP.Server.Catalog do
         %{role: role, text: text} = msg
         when role in ["user", "assistant"] and map_size(msg) == 2 ->
           check!(text?(text), :prompts)
-          %{"role" => role, "content" => %{"type" => "text", "text" => text}}
+
+          %{
+            "role" => Retention.detach_binary(role),
+            "content" => %{"type" => "text", "text" => Retention.detach_binary(text)}
+          }
 
         _ ->
           invalid!(:prompts)
       end)
 
+    name = Retention.detach_binary(name)
     {name, %{"name" => name}, %{"messages" => messages}}
   end
 

@@ -5,14 +5,22 @@ defmodule ExAgent.MCP.Server.Tools do
   alias ExAgent.MCP.Server.Exchange
   alias ExAgent.Run.{Capabilities, ToolExecution}
 
-  def prepare!(tools) when is_list(tools) do
+  def prepare!(tools, permissions) when is_list(tools) do
     entries = Enum.map(tools, &entry!/1)
-    by_name = Map.new(entries, &{&1.tool.name, &1})
+
+    by_name =
+      Map.new(entries, fn entry ->
+        tool = entry.tool
+        action = Permissions.decide(permissions, tool.name)
+        action = if action == :allow and tool.requires_approval, do: :ask, else: action
+        {tool.name, Map.put(entry, :permission, action)}
+      end)
+
     check!(map_size(by_name) == length(entries))
     {by_name, Enum.map(entries, & &1.spec)}
   end
 
-  def prepare!(_), do: invalid_tools!()
+  def prepare!(_, _), do: invalid_tools!()
 
   defp entry!(%Tool{} = tool) do
     check!(is_binary(tool.name) and tool.name != "" and String.valid?(tool.name))
@@ -100,7 +108,7 @@ defmodule ExAgent.MCP.Server.Tools do
          {:ok, call} <- Capabilities.before_tool_call(config.capabilities, ctx, call),
          :ok <- Retention.check(call, limit, :hook),
          {:ok, effective} <- ToolExecution.decode_args(call),
-         {:ok, effective} <- Tool.validate_args(tool, effective),
+         {:ok, effective} <- validate(tool, effective, call.args !== args, config),
          :ok <- Capabilities.check_tool_input(state, %{call | args: effective}),
          :allow <- admit(tool, config, args, effective),
          :ok <- ToolExecution.check_deferral(tool, state),
@@ -149,31 +157,50 @@ defmodule ExAgent.MCP.Server.Tools do
       {:error, {:guardrail_tripped, name, _stage, _info}} ->
         {:ok, content("Guardrail #{name} blocked the call. The tool did not run.", true)}
 
-      {:error, errors} when is_list(errors) ->
-        {:ok, content(ToolExecution.reason_msg(errors), true)}
-
       _ ->
         {:error, "Tool preparation failed."}
     end
   end
 
+  defp validate(tool, args, rewritten?, config) do
+    case Tool.validate_args(tool, args) do
+      {:error, errors} ->
+        ExAgent.Telemetry.execute([:mcp, :validation_error], %{count: 1}, %{rewritten: rewritten?})
+
+        if config.on_validation_error, do: observe(config.on_validation_error, tool.name, errors)
+
+        message =
+          if rewritten?,
+            do: "Tool arguments were rejected after preparation.",
+            else: ToolExecution.reason_msg(errors)
+
+        {:deny, message}
+
+      ok ->
+        ok
+    end
+  end
+
+  defp observe(callback, name, errors) do
+    callback.(name, errors)
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
   defp admit(tool, config, original, effective) do
-    case Permissions.decide(config.permissions, tool.name) do
-      :deny ->
-        :deny
-
-      :allow when not tool.requires_approval ->
-        :allow
-
-      _ when is_function(config.approval, 3) ->
+    case config.approval do
+      ask when is_function(ask, 3) ->
         # Hooks may add credentials or change the operation. Never send new
         # host-owned values to a client, or ask it to sign stale arguments.
-        if Tool.JSON.normalize(effective) === {:ok, original},
-          do: config.approval.(tool.name, original, config.max_payload_bytes),
+        # Direct decoded-message transports must also have supplied wire keys.
+        if effective === original and Tool.JSON.normalize(original) === {:ok, original},
+          do: ask.(tool.name, original, config.max_payload_bytes),
           else: {:deny, "Human approval unavailable for rewritten arguments."}
 
-      _ ->
-        config.approval
+      decision ->
+        decision
     end
   end
 

@@ -9,7 +9,7 @@ defmodule ExAgent.Eval.ReportJSON do
   # The reader maps every key and enumerated value explicitly: a fresh VM has
   # not necessarily loaded the modules that define these atoms
   # (String.to_existing_atom/1 would reject a valid report).
-  @result_keys Map.new(["turn_count" | @fields], &{&1, String.to_atom(&1)})
+  @result_keys Map.new(["incomplete_turn", "turn_count" | @fields], &{&1, String.to_atom(&1)})
   @score_keys Map.new(~w(name score passed reason error), &{&1, String.to_atom(&1)})
   @case_keys %{"name" => :name, "digest" => :digest}
   @evaluator_keys %{"name" => :name, "threshold" => :threshold}
@@ -28,7 +28,14 @@ defmodule ExAgent.Eval.ReportJSON do
                 )
   @max_reason 2048
   def to_json(report, opts \\ []) do
-    ExAgent.Options.validate!(opts, "Report.to_json", [:output_preview, :reasons])
+    ExAgent.Options.validate!(opts, "Report.to_json", [:output_preview, :reasons, :version])
+
+    version =
+      Keyword.get_lazy(opts, :version, fn ->
+        if Enum.any?(report.results, & &1.turn_count), do: 2, else: 1
+      end)
+
+    ExAgent.Options.check!(version in [1, 2], "Report.to_json", :version, "1 or 2")
     max = Keyword.get(opts, :output_preview, 1024)
     reasons = Keyword.get(opts, :reasons, true)
 
@@ -44,7 +51,16 @@ defmodule ExAgent.Eval.ReportJSON do
     rows =
       for r <- report.results do
         row = r |> Map.from_struct() |> Map.delete(:output)
-        row = if is_nil(r.turn_count), do: Map.delete(row, :turn_count), else: row
+
+        row =
+          if version == 1 and r.incomplete_turn,
+            do: %{row | requests: nil, tool_calls: nil},
+            else: row
+
+        row =
+          if version == 1 or is_nil(r.turn_count),
+            do: Map.drop(row, [:turn_count, :incomplete_turn]),
+            else: row
 
         row = %{
           row
@@ -63,7 +79,7 @@ defmodule ExAgent.Eval.ReportJSON do
 
     doc = %{
       format: "exagent.eval_report",
-      version: 1,
+      version: version,
       exagent: to_string(Application.spec(:exagent, :vsn)),
       created_at: report.created_at,
       suite: report.suite,
@@ -96,17 +112,17 @@ defmodule ExAgent.Eval.ReportJSON do
     end
   end
 
-  def from_json(%{"format" => "exagent.eval_report", "version" => v}) when v !== 1,
+  def from_json(%{"format" => "exagent.eval_report", "version" => v}) when v not in [1, 2],
     do: {:error, {:unsupported_report_version, v}}
 
-  def from_json(%{"format" => "exagent.eval_report", "version" => 1} = doc) do
+  def from_json(%{"format" => "exagent.eval_report", "version" => version} = doc) do
     with true <-
            Record.exact?(doc, @top) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
              nullable_text?(doc["created_at"]),
          true <- is_nil(doc["mode"]) or Map.has_key?(@modes, doc["mode"]),
          true <- unique_rows?(doc["evaluators"], &evaluator?/1),
          true <- unique_rows?(doc["cases"], &case?/1),
-         true <- is_list(doc["results"]) and Enum.all?(doc["results"], &result?/1),
+         true <- is_list(doc["results"]) and Enum.all?(doc["results"], &result?(&1, version)),
          true <- is_list(doc["warnings"]) and Enum.all?(doc["warnings"], &warning?/1) do
       report = doc["results"] |> Enum.map(&decode_result/1) |> Report.new()
       warnings = for w <- doc["warnings"], do: {:judge_same_model, w["evaluator"]}
@@ -194,9 +210,8 @@ defmodule ExAgent.Eval.ReportJSON do
   defp rate?(n), do: is_number(n) and n >= 0 and n <= 1
   defp nullable_text?(s), do: is_nil(s) or is_binary(s)
 
-  defp result?(r) do
-    is_map(r) and Record.exact?(Map.drop(r, ["output_preview", "turn_count"]), @fields) and
-      (not Map.has_key?(r, "turn_count") or Record.positive?(r["turn_count"])) and
+  defp result?(r, version) do
+    is_map(r) and row_fields?(Map.delete(r, "output_preview"), version) and
       is_binary(r["case"]) and Record.positive?(r["attempt"]) and is_boolean(r["passed"]) and
       (is_nil(r["fixture"]) or Map.has_key?(@fixtures, r["fixture"])) and
       (is_nil(r["run_status"]) or Map.has_key?(@run_statuses, r["run_status"])) and
@@ -214,6 +229,18 @@ defmodule ExAgent.Eval.ReportJSON do
       coverage?(r["token_coverage"]) and (is_nil(r["grading"]) or grading?(r["grading"])) and
       is_list(r["scores"]) and Enum.all?(r["scores"], &score?/1)
   end
+
+  defp row_fields?(%{"turn_count" => turns, "incomplete_turn" => incomplete} = row, 2),
+    do:
+      Record.positive?(turns) and is_boolean(incomplete) and
+        (not incomplete or not is_nil(row["error"])) and
+        Record.exact?(Map.drop(row, ["turn_count", "incomplete_turn"]), @fields)
+
+  # Accept turn counts emitted by the pre-release v1 writer.
+  defp row_fields?(%{"turn_count" => turns} = row, 1),
+    do: Record.positive?(turns) and Record.exact?(Map.delete(row, "turn_count"), @fields)
+
+  defp row_fields?(row, _version), do: Record.exact?(row, @fields)
 
   defp coverage?(c),
     do:

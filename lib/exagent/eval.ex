@@ -245,6 +245,7 @@ defmodule ExAgent.Eval do
     # Unlinked tasks: a process the target links to and that crashes must not
     # take the caller down with it.
     {:ok, sup} = Task.Supervisor.start_link()
+    checkpoints = :ets.new(:scenario_counts, [:set, :public])
 
     try do
       ExAgent.Eval.Fixtures.with_cases(cases, opts[:fixtures], fn fixtures ->
@@ -254,6 +255,7 @@ defmodule ExAgent.Eval do
         report =
           execute(
             sup,
+            checkpoints,
             target,
             runs,
             evaluators,
@@ -269,6 +271,7 @@ defmodule ExAgent.Eval do
       end)
     after
       Supervisor.stop(sup)
+      :ets.delete(checkpoints)
     end
   end
 
@@ -470,7 +473,17 @@ defmodule ExAgent.Eval do
     end
   end
 
-  defp execute(sup, target, runs, evaluators, run_opts, concurrency, timeout, evaluator_timeout) do
+  defp execute(
+         sup,
+         checkpoints,
+         target,
+         runs,
+         evaluators,
+         run_opts,
+         concurrency,
+         timeout,
+         evaluator_timeout
+       ) do
     unscored? = evaluators == []
 
     # Runs first, each bounded by :timeout; scoring after, with its own bound,
@@ -483,7 +496,7 @@ defmodule ExAgent.Eval do
           outcome =
             case handle do
               {:error, reason} -> failed(c, attempt, reason, 0)
-              {:ok, f} -> attempt(target, c, attempt, run_opts, f)
+              {:ok, f} -> attempt(target, c, attempt, run_opts, f, checkpoints)
             end
 
           compact_outcome(outcome, unscored? or not is_nil(outcome.error))
@@ -507,6 +520,7 @@ defmodule ExAgent.Eval do
           abort_recording(handle)
           failed(c, attempt, {:exit, reason}, nil)
       end)
+      |> Stream.map(&with_scenario_counts(&1, checkpoints))
 
     if unscored? do
       outcomes |> Enum.map(&result(&1, [])) |> Report.new()
@@ -545,19 +559,18 @@ defmodule ExAgent.Eval do
   defp abort_recording(_handle), do: :ok
 
   # One run of the target; never raises, exits or throws into the caller.
-  defp attempt(target, c, attempt, run_opts, fixture) do
+  defp attempt(target, c, attempt, run_opts, fixture, checkpoints) do
     opts = Keyword.merge(run_opts, c.run_opts)
     opts = if fixture, do: Keyword.put(opts, :fixture, fixture), else: opts
     started = System.monotonic_time(:millisecond)
 
     {output, result, error, extra} =
       try do
-        case call(target, c.input, opts) do
+        case call(target, c.input, opts, {checkpoints, {c.name, attempt}}) do
           {:scenario, turns, result, error} when is_struct(c.input, Scenario) ->
             output = if is_nil(error), do: result.output
 
-            {output, result, error,
-             %{trajectory: turns, turn_count: length(turns), counts: Accounting.scenario(turns)}}
+            {output, result, error, %{trajectory: turns}}
 
           {:ok, %{output: output} = result} ->
             {output, result, nil, %{}}
@@ -648,7 +661,16 @@ defmodule ExAgent.Eval do
     }
 
     counts = outcome[:counts] || Accounting.counts(result, outcome.error)
-    struct!(Result, fields |> Map.merge(counts) |> Map.put(:turn_count, outcome[:turn_count]))
+
+    struct!(
+      Result,
+      fields
+      |> Map.merge(counts)
+      |> Map.merge(%{
+        turn_count: outcome[:turn_count],
+        incomplete_turn: outcome[:incomplete_turn] == true
+      })
+    )
   end
 
   defp count(value) when is_integer(value) and value >= 0, do: value
@@ -660,11 +682,37 @@ defmodule ExAgent.Eval do
 
   defp run_status(_), do: nil
 
-  defp call(%ExAgent{} = agent, %Scenario{} = scenario, opts),
-    do: Scenario.run(agent, scenario, opts)
+  defp call(%ExAgent{} = agent, %Scenario{} = scenario, opts, {table, key}) do
+    # The suite owns this single numeric checkpoint per attempt. A killed
+    # worker loses its trajectory but the suite can still report closed turns.
+    :ets.insert(table, {key, 0, false, nil})
 
-  defp call(%ExAgent{} = agent, input, opts), do: ExAgent.run(agent, input, opts)
-  defp call(fun, input, opts), do: fun.(input, opts)
+    Scenario.run(agent, scenario, opts, fn
+      :started ->
+        turns = :ets.lookup_element(table, key, 2)
+        :ets.update_element(table, key, [{2, turns + 1}, {3, true}])
+
+      turn ->
+        totals = Accounting.add_turn(turn, :ets.lookup_element(table, key, 4))
+        :ets.update_element(table, key, [{3, false}, {4, totals}])
+    end)
+  end
+
+  defp call(%ExAgent{} = agent, input, opts, _), do: ExAgent.run(agent, input, opts)
+  defp call(fun, input, opts, _), do: fun.(input, opts)
+
+  defp with_scenario_counts(outcome, table) do
+    case :ets.take(table, {outcome.case.name, outcome.attempt}) do
+      [{_, turns, interrupted?, totals}] when turns > 0 ->
+        counts =
+          if interrupted? and totals != nil, do: Accounting.interrupted(totals), else: totals
+
+        Map.merge(outcome, %{turn_count: turns, counts: counts, incomplete_turn: interrupted?})
+
+      _ ->
+        outcome
+    end
+  end
 
   # `{score, grading}`: the grading an evaluator reported, unknown for one
   # that uses a model and reported none, `nil` otherwise.

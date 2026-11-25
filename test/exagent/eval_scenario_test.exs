@@ -6,6 +6,26 @@ defmodule ExAgent.EvalScenarioTest do
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test
 
+  defmodule PauseBarrier do
+    def capabilities(_), do: Store.ETS.capabilities(Store.ETS)
+    def load_record(_, key), do: Store.ETS.load_record(Store.ETS, key)
+    def scan_records(_, ns, query), do: Store.ETS.scan_records(Store.ETS, ns, query)
+
+    def transition(owner, {_, _, id} = key, revision, command) do
+      reply = Store.ETS.transition(Store.ETS, key, revision, command)
+
+      if command["operation"] == "pause" do
+        send(owner, {:pause_committed, self(), id})
+
+        receive do
+          :release -> :ok
+        end
+      end
+
+      reply
+    end
+  end
+
   setup do
     store = Store.scoped(:ets, "eval-scenario")
     effects = :ets.new(:effects, [:public, :duplicate_bag])
@@ -194,6 +214,83 @@ defmodule ExAgent.EvalScenarioTest do
 
     assert {failed.turn_count, failed.requests, failed.input_tokens, failed.output_tokens} ==
              {3, 3, 2, 5}
+  end
+
+  test "a reviewer cannot redirect a scripted decision to a later pause of the same run", ctx do
+    agent =
+      ExAgent.new(
+        model: %Test{
+          script: [
+            {:tool_calls, [call("first")]},
+            {:tool_calls, [call("second")]},
+            "done"
+          ]
+        },
+        tools: [ctx.tool]
+      )
+
+    barrier = Store.scoped({PauseBarrier, self()}, ctx.config.store.namespace)
+    scenario = Scenario.new([{"start", [{:approve, "write"}]}], reviewer: ctx.reviewer)
+    attempt = Task.async(fn -> row(agent, scenario, %{ctx.config | store: barrier}) end)
+    assert_receive {:pause_committed, writer, id}, 3000
+    {:ok, [first]} = Continuation.pending(ctx.config.store, id)
+    assert first.call_id == "first"
+
+    {:ok, %{continuation: ready}} =
+      Continuation.decide(ctx.config.store, first, :approve, ctx.reviewer)
+
+    assert {:ok, %{status: :paused}} =
+             ExAgent.resume(agent, ready, continuation: Map.put(ctx.config, :id, id))
+
+    send(writer, :release)
+    assert Task.await(attempt).error == {:scenario, :approval_missing}
+    assert {:ok, [%{call_id: "second"}]} = Continuation.pending(ctx.config.store, id)
+    assert :ets.info(ctx.effects, :size) == 1
+  end
+
+  test "a timeout in a later turn keeps the finished turn's qualified subtotals" do
+    parent = self()
+
+    wait = fn _, _ ->
+      send(parent, :second_turn)
+      Process.sleep(:infinity)
+    end
+
+    agent = ExAgent.new(model: %Test{script: ["done", wait]})
+    report = Eval.run(agent, [Case.new("timeout", Scenario.new(["one", "two"]))], timeout: 500)
+    assert_received :second_turn
+    assert [row] = report.results
+    assert row.error == :timeout
+    assert row.turn_count == 2
+    assert {row.input_tokens, row.output_tokens, row.requests, row.tool_calls} == {1, 1, 1, 0}
+    assert row.token_coverage == %{input: :partial, output: :partial}
+    assert report.summary.request_coverage == :partial
+    assert report.summary.tool_call_coverage == :partial
+    assert row.cost_cents == nil
+    assert {:ok, json} = Report.to_json(report)
+    assert {:ok, imported} = Report.from_json(json)
+    assert imported.summary == report.summary
+
+    assert {:ok, %{"results" => [%{"requests" => nil, "tool_calls" => nil}]}} =
+             Report.to_json(report, version: 1)
+  end
+
+  test "conversation reports version the extended row and keep v1 available to strict readers" do
+    report = Eval.run(ExAgent.new(model: "test"), [Case.new("script", Scenario.new(["hi"]))])
+
+    assert {:ok, %{"version" => 2, "results" => [%{"turn_count" => 1}]} = extended} =
+             Report.to_json(report)
+
+    assert {:ok, %{"version" => 1, "results" => [legacy]} = doc} =
+             Report.to_json(report, version: 1)
+
+    refute Map.has_key?(legacy, "turn_count")
+    assert {:ok, _} = Report.from_json(doc)
+
+    assert {:ok, %{results: [%{turn_count: 1, incomplete_turn: false}]}} =
+             Report.from_json(%{doc | "results" => [Map.put(legacy, "turn_count", 1)]})
+
+    assert {:error, :invalid_report} = Report.from_json(%{extended | "version" => 1})
   end
 
   test "authorization, invalid edits and duplicate resume never dispatch an extra effect", ctx do

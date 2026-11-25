@@ -12,6 +12,9 @@ The report shows the adapter's protocol, tool, streaming and native-output
 support alongside stock catalogue declarations. The adapter requires a final tool
 call with an `arguments` object. Only a separate qualification of your
 endpoint can establish that it preserves the envelope.
+An ID absent from the local catalogue gives an `unverified` model profile.
+Doctor skips the stock resolver's unverified-ID fallback, whose warning can
+include the supplied argument.
 
 ExAgent accepts per-run Stores and application-chosen supervisor names. To
 inspect a particular installation, share its descriptors with the task in

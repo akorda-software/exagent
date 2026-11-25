@@ -140,12 +140,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   per-session cancellation.
   Adoption is opt-in. See [Publish tools and agents](guides/mcp.md#publish-tools-and-agents).
 
-- MCP HTTP consumers must read the response Content-Type. Admitted tool calls
-  now return JSON-RPC on a POST SSE stream. Clients can supply a progress token
+- MCP HTTP consumers must read the response Content-Type. Ordinary calls return
+  JSON. Progress and negotiated tool approvals use a POST SSE stream. Clients can supply a progress token
   for content-free milestones. Hosts may explicitly delegate live tool approval
   to an authenticated MCP client with `elicitation: true` and publish static
   text `:resources` and `:prompts`. Approvals default to disabled. No stored
   data migration is required.
+
+- MCP approval binds the exact validated map, including nested key types.
+  A schema failure after a hook rewrite yields a generic client diagnostic.
+  Use the server's `:on_validation_error` callback for private host evidence.
+  Static catalogues detach their strings and advertise an empty template list
+  when resources are configured.
 
 - Agents accept an optional local `:rate_limiter` name. A host-supervised
   `ExAgent.RateLimiter` shares RPM, TPM, concurrency and 429/503 cooldowns
@@ -433,6 +439,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   To opt in, configure a worker, apply the admission/Oban/C7 migrations and
   retain job IDs until expiry. Existing volatile Jobs need no migration.
 
+- A duplicate PostgreSQL result reference can be handled inside a host
+  transaction without losing earlier writes. Doctor marks unlisted model IDs
+  unverified and avoids their stock fallback warning.
+
 - `ExAgent.Tool.ResultStore.Postgres` keeps offloaded tool text readable after
   an application restart. To opt in, add the version 1 result table migration
   (also available through `mix exagent.install --result-store`), configure the
@@ -496,9 +506,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - `ExAgent.Eval.Scenario.new/2` accepts bounded conversations with scripted
   prompts and C7 approve, edit, deny and resume actions. Each repeat scores
   one complete conversation. Tool checks and judges use the trajectory and
-  report usage counts each logical turn once. Version 1 JSON adds the optional
-  `turn_count` key to conversation rows. Readers that enforce exact keys
-  should accept this positive integer before importing a scenario report.
+  report usage counts each logical turn once. Decisions bind to the observed
+  pause and retain the batch identities until resume. An interruption retains
+  finished turns' subtotals with partial coverage. Conversation rows use JSON
+  v2 for `turn_count` and `incomplete_turn`. Export with `version: 1` for a
+  strict v1 reader. This omits turn metadata and interrupted host counters.
   Existing single-input cases and saved baselines need no migration.
 
 - Optional Igniter tasks install conversation infrastructure and generate a

@@ -1375,6 +1375,9 @@ y modelo del anterior. Las decisiones del guion pasan por el revisor y el Store
 C7 del host, con identidad nueva por turno. La trayectoria conserva los
 mensajes nuevos y la contabilidad cualificada de cada turno para los evaluadores.
 El informe agrega cada resultado acumulado de reanudación una sola vez.
+La selección se fija al lote de la revisión observada. El supervisor conserva
+subtotales de los turnos cerrados si se interrumpe el siguiente. El informe
+de conversación usa JSON v2 y permite proyección estricta a v1.
 `Case.new(name, input, expected:, metadata:, run_opts:)`. `evaluator(name, fun/1, threshold: 1.0, model:)`
 recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fixture`) y devuelve `true | false | 0..1 | :skip`,
 `{valor, razón}`, `{:error, texto}` o, con el uso de su modelo, `{valor, razón, uso}` y
@@ -1464,6 +1467,11 @@ unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unkno
 - `tool_called` y `judge` sin `:step` ven en un workflow un historial raíz vacío (ver Candidatos).
 
 ## 10. Contexto y extensiones: memoria, compactación, skills y MCP
+
+El POST de tools usa JSON salvo cuando se pide progreso o la política requiere
+elicitación negociada. La aprobación coteja el mapa validado con igualdad exacta.
+Una validación fallida tras una reescritura conserva el diagnóstico privado en
+el callback del host y solo exporta un contador y el indicador de reescritura.
 
 Al componer tools MCP, el binding v1 conserva `remote_name` (1–128 bytes UTF-8)
 si difiere del nombre local. Los renombrados sucesivos mantienen la identidad
@@ -1619,7 +1627,7 @@ permisos y continuación.
 - `Restore` repone el texto que recibió el agente, aunque el fichero haya cambiado después.
 - MCP tiene cliente propio y no usa ExMCP ni Jido.MCP, para conservar los plazos, la incertidumbre y la integración con continuaciones.
 - El servidor `ExAgent.MCP.Server` procesa mensajes JSON-RPC decodificados y es dueño de sesiones y tareas. El Plug opcional añade autenticación por petición, validación de Origin, cabeceras de sesión y límites del cuerpo. Expone el catálogo estático por `tools/list` y `tools/call`, con schemas de objeto y el actor en `ctx.deps`. Un agente exportado ejecuta un run de una sola vez con sus límites de uso y el plazo de la llamada.
-- Un POST admitido de tool entrega SSE en el proceso de Plug. Un contador atómico por petición con token evita acumular eventos en el buzón y oculta su contenido. La elicitación requiere la opción del host y la capacidad del cliente. Una respuesta autenticada consume una decisión pendiente de su sesión. Los catálogos opcionales de recursos y prompts sirven texto estático con los mismos límites de páginas y de bytes.
+- El proceso de Plug envía SSE cuando la llamada necesita progreso o elicitación. Un contador atómico por petición con token evita acumular eventos en el buzón y oculta su contenido. La elicitación requiere la opción del host y la capacidad del cliente. Una respuesta autenticada consume una decisión pendiente de su sesión. Los catálogos opcionales de recursos y prompts sirven texto estático con los mismos límites de páginas y de bytes.
 - Streamable HTTP es opt-in sobre un Finch de la app: sin redirects, reintentos de POST, GET espontáneo ni reanudación SSE.
 - Los bloques MCP no textuales se convierten en avisos, ni en payloads ni en rechazos, porque el efecto remoto ya ocurrió.
 - El binding usa referencias explícitas del host y no hashes de credenciales: permite rotarlas sin cambiar la huella y sin persistir secretos.
@@ -1742,6 +1750,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Rechazar ambos keywords descartaría esquemas que JSV ya sabe evaluar. Serializar primero todo el esquema desplazaría el coste antes de la comprobación. Repetir un hook al despachar una edición introduciría otro efecto sin fase de confirmación.
 - **Impacto y migración.** Enviar decimales de precisión arbitraria como cadenas, cerrar los objetos para optar a strict y usar modo tool para resultados de mapa estructurales. Presentar las decisiones permitidas por la revisión persistida. Una política de Plan distinta de la registrada en la candidata previa requiere su definición original. Se conserva el formato 2.x y el sobre R1.2.
 - **Evidencia.** `json_schema_output_test.exs`, `output_preview_test.exs`, `prompted_output_test.exs`, `workspace_and_plan_test.exs` y `req_llm_profiles_test.exs` reproducen los límites en local. Las fixtures publicadas cubren restauración y el gate R1.2 cubre el sobre. La aceptación por proveedores reales sigue pendiente.
+
+### 2026-11-25 — Fronteras de aprobación, contabilidad y diagnóstico de la ola 5
+
+- **Problema.** Un hook podía exponer valores privados o cambiar claves después de presentar su equivalente JSON. Un resultado ordinario de 70 kB excedía la línea SSE. Eval podía decidir otra pausa, perder turnos ya medidos o emitir filas incompatibles bajo la versión publicada. Doctor exponía IDs ausentes y un duplicado SQL invalidaba la transacción del host.
+- **Decisión.** Exigir identidad exacta de argumentos en MCP, proyectar errores privados y reservar SSE para llamadas que lo necesitan. Desacoplar los binarios de catálogos y contestar al listado de plantillas estáticas. Eval conserva el lote y sus identidades hasta reanudar y guarda contadores fuera de la tarea interrumpible. Un rechazo lógico SQL previo a modificar filas vuelve como dato. Doctor consulta el catálogo local.
+- **Alternativas.** Normalizar claves cambia las cláusulas ejecutables. Aumentar el límite de línea debilita un guard de transporte. Extender v1 con claves nuevas impide usar su lector estricto. Releer selectores después de cada decisión permite sustituir el lote.
+- **Impacto y migración.** El cliente HTTP lee Content-Type. El host puede recoger diagnósticos con `:on_validation_error`. Los informes de conversación usan v2. Para un lector v1, `Report.to_json(report, version: 1)` omite los campos de turno y los contadores parciales de peticiones y tools. El lector admite también filas de la prepublicación con `turn_count`. Los registros C7 conservan sus versiones.
+- **Evidencia.** Pruebas de privacidad y tipos, catálogo y loopback MCP, carrera sincronizada sobre ETS, timeout multi-turno, lectura estricta y transacción PostgreSQL local. Doctor se comprueba en una VM activa y en una consumidora fría.
 
 ### 2026-11-25 — Progreso y aprobación en el POST de MCP
 

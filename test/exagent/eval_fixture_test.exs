@@ -276,7 +276,7 @@ defmodule ExAgent.EvalFixtureTest do
     assert loaded.results == replay.results
     assert loaded.summary == replay.summary
     assert {:error, _} = Report.from_json(Map.put(json, "summary", %{}))
-    assert {:error, {:unsupported_report_version, 2}} = Report.from_json(%{json | "version" => 2})
+    assert {:error, {:unsupported_report_version, 3}} = Report.from_json(%{json | "version" => 3})
   end
 
   @tag :tmp_dir

@@ -120,8 +120,10 @@ defmodule ExAgent.MCP.ServerPlugTest do
 
     response = send_req(config, "POST", msg, headers)
 
-    assert ["text/event-stream" <> _] = get_resp_header(response, "content-type")
-    assert [%{"result" => %{"structuredContent" => %{"actor" => "Alice"}}}] = messages(response)
+    assert ["application/json" <> _] = get_resp_header(response, "content-type")
+
+    assert %{"result" => %{"structuredContent" => %{"actor" => "Alice"}}} =
+             Jason.decode!(response.resp_body)
 
     assert %{status: 204, resp_body: ""} = send_req(config, "DELETE", "", headers)
     assert send_req(config, "GET", "", headers).status == 404
@@ -253,6 +255,9 @@ defmodule ExAgent.MCP.ServerPlugTest do
       assert ExAgent.RunError.unconfirmed_effect?(error)
       assert {:ok, json} = Client.call_tool(client, "echo", %{"text" => "á\n🙂"})
       assert Jason.decode!(json) == %{"text" => "á\n🙂", "actor" => "local"}
+      document = String.duplicate("a", 70_000)
+      assert {:ok, large} = Client.call_tool(client, "echo", %{"text" => document})
+      assert Jason.decode!(large)["text"] == document
     after
       assert :ok = Client.close(client)
     end

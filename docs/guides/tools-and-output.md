@@ -591,6 +591,11 @@ or evicted, the reader returns the same recoverable “Result expired” error a
 ETS. A database error reports “Result store unavailable”. Neither read calls the
 producing tool again.
 
+A duplicate reference returns `{:error, :unavailable}` and preserves the
+original value. A host transaction that handles this rejection can commit
+its other writes. If quota trimming fails after insertion, the adapter
+rolls back the write.
+
 Schedule `Postgres.cleanup_expired(MyApp.Repo, 100)` periodically. Each call
 removes up to the requested number of expired rows across scopes, including
 scopes that have stopped writing. TTL also covers writes left behind before a

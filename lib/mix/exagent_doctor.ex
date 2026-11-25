@@ -38,7 +38,7 @@ defmodule ExAgent.Mix.Doctor do
   defp model_checks(spec, profile) do
     opts = if profile in [nil, "auto", :auto], do: [], else: [profile: profile_atom(profile)]
 
-    case Model.resolve(spec, opts) do
+    case resolve_catalogue(spec, opts) do
       {:ok, %Models.Test{}} ->
         [
           row("model.profile", :ok, "Run the scripted model locally.", %{
@@ -76,11 +76,45 @@ defmodule ExAgent.Mix.Doctor do
           )
         ]
 
+      :unlisted ->
+        [
+          row(
+            "model.profile",
+            :unverified,
+            "Qualify this model separately or select an entry in the local catalogue."
+          )
+        ]
+
       _ ->
         invalid_profile()
     end
   rescue
     _ -> invalid_profile()
+  end
+
+  defp resolve_catalogue("test", []), do: Model.resolve("test")
+  defp resolve_catalogue("test:" <> _ = spec, []), do: Model.resolve(spec)
+  defp resolve_catalogue("test:" <> _, _), do: :invalid
+  defp resolve_catalogue("test", _), do: :invalid
+
+  defp resolve_catalogue({provider, id, []}, opts) when is_atom(provider) and is_binary(id),
+    do: lookup({provider, id}, opts)
+
+  defp resolve_catalogue({provider, [{key, id}]}, opts)
+       when is_atom(provider) and key in [:id, :model] and is_binary(id),
+       do: lookup({provider, id}, opts)
+
+  # Explicit host descriptors do not invoke the stock string-ID fallback.
+  defp resolve_catalogue(spec, opts) when is_map(spec), do: Model.resolve(spec, opts)
+  defp resolve_catalogue(spec, opts) when is_binary(spec), do: lookup(spec, opts)
+  defp resolve_catalogue(_, _), do: :invalid
+
+  defp lookup(spec, opts) do
+    case LLMDB.model(spec) do
+      {:ok, model} -> Model.resolve(model, opts)
+      {:error, :not_found} -> :unlisted
+      _ -> :invalid
+    end
   end
 
   defp profile_atom(profile) when is_binary(profile) do

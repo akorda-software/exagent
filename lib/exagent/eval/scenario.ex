@@ -115,32 +115,37 @@ defmodule ExAgent.Eval.Scenario do
   end
 
   @doc false
-  def run(agent, scenario, opts) do
-    play(scenario.turns, agent, opts, scenario.reviewer, [], nil)
+  def run(agent, scenario, opts, checkpoint) do
+    play(scenario.turns, agent, opts, scenario.reviewer, [], nil, checkpoint)
   end
 
-  defp play([], _agent, _opts, _reviewer, turns, result),
+  defp play([], _agent, _opts, _reviewer, turns, result, _checkpoint),
     do: {:scenario, Enum.reverse(turns), result, nil}
 
-  defp play([_ | _], _agent, _opts, _reviewer, turns, %{status: :paused} = result),
+  defp play([_ | _], _agent, _opts, _reviewer, turns, %{status: :paused} = result, _checkpoint),
     do: {:scenario, Enum.reverse(turns), result, {:scenario, :pending_turn}}
 
-  defp play([{prompt, actions} | rest], agent, opts, reviewer, turns, previous) do
+  defp play([{prompt, actions} | rest], agent, opts, reviewer, turns, previous, checkpoint) do
     run_opts = turn_options(opts, previous)
+    checkpoint.(:started)
 
     case ExAgent.run(agent, prompt, run_opts) do
       {:ok, result} ->
         {result, performed, error} = review(actions, agent, result, run_opts, reviewer, nil, [])
-        turns = [turn(prompt, result, performed, error) | turns]
+        turn = turn(prompt, result, performed, error)
+        checkpoint.(turn)
+        turns = [turn | turns]
 
         if error do
           {:scenario, Enum.reverse(turns), result, error}
         else
-          play(rest, %{agent | model: result.model}, opts, reviewer, turns, result)
+          play(rest, %{agent | model: result.model}, opts, reviewer, turns, result, checkpoint)
         end
 
       {:error, %ExAgent.RunError{reason: reason, partial: partial}} ->
-        turns = [turn(prompt, partial, [], reason) | turns]
+        turn = turn(prompt, partial, [], reason)
+        checkpoint.(turn)
+        turns = [turn | turns]
         {:scenario, Enum.reverse(turns), partial, reason}
     end
   end
@@ -157,11 +162,12 @@ defmodule ExAgent.Eval.Scenario do
   end
 
   defp review([], _, result, _, _, nil, actions), do: {result, Enum.reverse(actions), nil}
+  defp review([], _, result, _, _, {_, nil}, actions), do: {result, Enum.reverse(actions), nil}
 
   defp review([], _, result, _, _, _ready, actions),
     do: {result, Enum.reverse(actions), {:scenario, :resume_required}}
 
-  defp review([:resume | rest], agent, result, opts, reviewer, %{} = ready, actions) do
+  defp review([:resume | rest], agent, result, opts, reviewer, {_, %{} = ready}, actions) do
     case ExAgent.resume(agent, ready, Keyword.delete(opts, :message_history)) do
       {:ok, resumed} ->
         review(rest, agent, resumed, opts, reviewer, nil, [:resume | actions])
@@ -177,14 +183,22 @@ defmodule ExAgent.Eval.Scenario do
   defp review([:resume | _], _, result, _, _, _, actions),
     do: {result, Enum.reverse(actions), {:scenario, :not_ready}}
 
-  defp review([action | rest], agent, %{status: :paused} = result, opts, reviewer, _, actions) do
+  defp review([action | rest], agent, %{status: :paused} = result, opts, reviewer, batch, actions) do
     selector = elem(action, 1)
     config = opts[:continuation]
 
-    with {:ok, items} <- Continuation.pending(config.store, config.id),
+    with {:ok, items} <- pending_batch(batch, config, result.continuation.revision),
          {:ok, request} <- select(items, result, selector),
          {:ok, reply} <- decide(config.store, request, action, agent.tools, reviewer) do
-      review(rest, agent, result, opts, reviewer, reply.continuation, [action | actions])
+      review(
+        rest,
+        agent,
+        result,
+        opts,
+        reviewer,
+        {List.delete(items, request), reply.continuation},
+        [action | actions]
+      )
     else
       {:error, reason} -> {result, Enum.reverse(actions), reason}
     end
@@ -192,6 +206,16 @@ defmodule ExAgent.Eval.Scenario do
 
   defp review([_ | _], _, result, _, _, _, actions),
     do: {result, Enum.reverse(actions), {:scenario, :not_paused}}
+
+  # Sibling decisions may advance the revision. Keep the initially observed
+  # request identities and let decide/4 fence each submission at the Store.
+  defp pending_batch(nil, config, revision) do
+    with {:ok, items} <- Continuation.pending(config.store, config.id) do
+      {:ok, Enum.filter(items, &(&1.revision == revision))}
+    end
+  end
+
+  defp pending_batch({items, _ready}, _, _), do: {:ok, items}
 
   defp select(items, result, selector) do
     matches =

@@ -77,8 +77,9 @@ authentication, and a present Origin must match an allowed origin exactly.
   send the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version`
   on subsequent requests. Send `notifications/initialized` before listing or
   calling tools. POST accepts one JSON-RPC message. Include both
-  `application/json` and `text/event-stream` in Accept. An admitted
-  `tools/call` opens a chunked SSE response. Each `message` event carries one
+  `application/json` and `text/event-stream` in Accept. An ordinary
+  `tools/call` returns JSON. A progress token or a call requiring a negotiated
+  approval form opens a chunked SSE response. Each `message` event carries one
   JSON-RPC envelope, including the final response with the caller's ID.
   Initialization, discovery and pre-admission errors return JSON. Notifications
   and accepted elicitation replies receive an empty 202. GET returns 405 for an active session or a request
@@ -163,7 +164,13 @@ with the same session and credentials. Only action `accept` with
 `content.approve` equal to JSON `true` authorizes one invocation. A decline,
 cancellation, error, missing capability or rewritten arguments denies it.
 Argument rewrites may contain host-only data, so the server withholds those
-values. Each approval occupies a call slot and shares the call deadline.
+values. Approval requires exact equality of the validated arguments, including
+nested key and number types. A schema error after a rewrite returns a generic
+message. To collect the full diagnostic privately, pass
+`on_validation_error: &MyApp.ToolAudit.validation_error/2` at server startup.
+This callback runs in the worker and can see host data. The telemetry event
+`[:exagent, :mcp, :validation_error]` carries only `count` and `rewritten`.
+Each approval occupies a call slot and shares the call deadline.
 This applies to the exported tool itself. The agent's inner permissions
 remain under its own run policy. For reviews that must survive a restart,
 use a host-owned continuation. The stock ExAgent MCP client handles SSE
@@ -184,6 +191,8 @@ Every authorized session on this catalogue can read their complete contents.
 
 Nonempty catalogues advertise `resources` or `prompts` during initialization.
 `resources/list` and `prompts/list` paginate like tool discovery.
+`resources/templates/list` returns an empty list on a server advertising resources.
+The catalogue detaches text fields from larger backing binaries at startup.
 `resources/read` matches an exact registered URI and returns text with
 `:mime_type` (default `text/plain`). The URI never triggers filesystem or
 network access. `prompts/get` takes the registered name and returns ordered

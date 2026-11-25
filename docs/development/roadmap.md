@@ -40,6 +40,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   El histórico durable de valores finales aceptados queda en el host.
 - **Revisión del runtime vivo (ola 6).** Frame3 conserva el claim al rechazar admisión. Frame10/11 ligan la causa al nodo, intento y propietario. La opción de overflow se comprueba en la admisión durable. Los tests offline de contexto, continuación y Flow verifican uso de Gemini/Fallback, diagnóstico de stream, steering y cierre de paso. Pendiente la cualificación de overflow ante proveedores reales.
 - **Revisión de JSON Schema y Plan (ola 6).** Corregidos los siete hallazgos en validación completa/parcial, presupuesto de salida, cualificación Responses y preflight o aprobación de Frame10/11. Evidencia offline en `json_schema_output_test.exs`, `output_preview_test.exs`, `prompted_output_test.exs`, `workspace_and_plan_test.exs`, `req_llm_profiles_test.exs` y fixtures 2.x. La cualificación de endpoints reales sigue pendiente.
+- **Revisión de MCP, Eval, ResultStore y doctor (ola 6).** Corregidos diez hallazgos,
+  incluida la carrera de revisores reproducida con una barrera tras el commit de pausa.
+  Evidencia en `server_exchange_test.exs`, `server_plug_test.exs`, `eval_scenario_test.exs`,
+  `tool_result_postgres_test.exs` y `exagent_doctor_test.exs`. Verificación por loopback,
+  Store ETS y PostgreSQL local. Los perfiles reales siguen pendientes de cualificación.
 
 - **Ventana de contexto del proveedor (ola 5).** Error tipado y recuperación
   opcional de un solo reintento en runs vivos. Fixtures offline de OpenAI,

@@ -239,6 +239,9 @@ the actor and authorization callback on the scenario and pass the C7 config
 without an ID in `:run_opts`. Each user turn opens its own scoped record. The
 test host controls the store's lifetime. A script can end at an unresolved
 pause. After the last approval makes a record ready, include `:resume`.
+The first decision reads the exact paused revision. Later decisions use
+the identities from that batch until the script resumes. If another reviewer
+has already advanced to another pause, the selector fails.
 
 `outcome.trajectory` gives custom evaluators each turn's new messages, actions,
 qualified accounting, tool reservations, runtime effect attempts and final
@@ -246,8 +249,14 @@ status. Check an actual write by looking up the turn's `run_id` in a test
 counter or table. The built-in tool evaluator and judge see messages across
 the script. Reports count resumed usage once and expose the number of user
 turns attempted. One repeat, one timeout and one paired comparison observation
-each cover an entire conversation. A timeout can discard the in-flight
-trajectory. Replay runs tools and authorization against fresh records.
+each cover an entire conversation. A timeout during a turn preserves finished
+turns' subtotals and marks the row `incomplete_turn`. Token, request and tool
+coverage reflect the missing turn. The total cost is unknown. Replay runs tools
+and authorization against fresh records.
+
+Conversation reports default to JSON v2. To exchange one with a v1 reader,
+use `ExAgent.Eval.Report.to_json(report, version: 1)`. This projection omits
+turn metadata and uses null for interrupted request and tool-call counts.
 
 Run the reference case with `EXAGENT_OFFLINE=1 MIX_ENV=test mix run
 examples/conversation_eval.exs`. It checks the corrected title, the authorized

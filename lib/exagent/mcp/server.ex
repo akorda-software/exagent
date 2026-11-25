@@ -18,6 +18,9 @@ defmodule ExAgent.MCP.Server do
   With `:elicitation` enabled, the authenticated MCP client may authorize a
   single call on its live POST stream. Durable continuation belongs to the host.
   Supply static text `:resources` and `:prompts` to publish their catalogues.
+  A host can set `:on_validation_error` to a function of the tool name and the
+  full argument validation diagnostic. It runs in the tool worker. Diagnostics
+  can include private values introduced by hooks.
 
   Options also include OTP `:name`, `:max_sessions` (128), `:session_ttl`
   (absolute lifetime, 300_000 ms), `:max_calls` (32 concurrent calls across
@@ -36,6 +39,7 @@ defmodule ExAgent.MCP.Server do
   @options [
     :tools,
     :name,
+    on_validation_error: nil,
     elicitation: false,
     resources: [],
     prompts: [],
@@ -96,6 +100,14 @@ defmodule ExAgent.MCP.Server do
     )
 
     Options.check!(is_boolean(config.elicitation), "MCP.Server", :elicitation, "a boolean")
+
+    Options.check!(
+      is_nil(config.on_validation_error) or is_function(config.on_validation_error, 2),
+      "MCP.Server",
+      :on_validation_error,
+      "a two-argument host callback"
+    )
+
     Config.capabilities!(config.capabilities)
     guardrails = ExAgent.Run.Capabilities.guardrails!(config.capabilities)
 
@@ -107,7 +119,7 @@ defmodule ExAgent.MCP.Server do
       "guardrails limited to the :tool_input and :tool_output stages"
     )
 
-    {tools, specs} = Tools.prepare!(config.tools)
+    {tools, specs} = Tools.prepare!(config.tools, config.permissions)
 
     catalogues =
       for kind <- [:resources, :prompts], into: %{} do
@@ -123,7 +135,12 @@ defmodule ExAgent.MCP.Server do
     state = %{
       config:
         config
-        |> Map.take([:capabilities, :permissions, :elicitation, :max_payload_bytes])
+        |> Map.take([
+          :capabilities,
+          :elicitation,
+          :max_payload_bytes,
+          :on_validation_error
+        ])
         |> Map.put(:guardrails, guardrails),
       limits: Map.take(config, limits),
       tools: tools,
@@ -406,6 +423,28 @@ defmodule ExAgent.MCP.Server do
   defp request(_, _, :initializing, {sid, id}, _, _, state),
     do: reply(sid, error(id, -32002, "Server not initialized"), state)
 
+  defp request(
+         "resources/templates/list",
+         params,
+         :ready,
+         {sid, id},
+         _,
+         _,
+         %{advertised: %{"resources" => _}} = state
+       ) do
+    response =
+      Catalog.list(
+        :resourceTemplates,
+        {},
+        params,
+        id,
+        state.limits.page_size,
+        state.config.max_payload_bytes
+      )
+
+    reply(sid, response, state)
+  end
+
   defp request(method, params, :ready, {sid, id}, _, _, state)
        when method in ~w(tools/list resources/list prompts/list resources/read prompts/get) do
     [kind, operation] = String.split(method, "/")
@@ -469,14 +508,19 @@ defmodule ExAgent.MCP.Server do
         progress = if stream, do: Exchange.progress(meta["progressToken"])
 
         approval =
-          Exchange.approval(
-            state.config.elicitation,
-            state.sessions[sid].elicitation,
-            stream,
-            self()
-          )
+          if entry.permission == :ask do
+            Exchange.approval(
+              state.config.elicitation,
+              state.sessions[sid].elicitation,
+              stream,
+              self()
+            )
+          else
+            entry.permission
+          end
 
         config = Map.merge(state.config, %{approval: approval, progress: progress})
+        stream = if progress || is_function(approval, 3), do: stream
         task = Task.async(fn -> Tools.call(entry, id, args, actor, config, deadline) end)
         timer = Process.send_after(self(), {:timeout, task.ref}, max(deadline - now(), 0))
 

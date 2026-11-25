@@ -9,6 +9,18 @@ defmodule ExAgent.MCP.ServerExchangeTest do
     def before_tool_call(_, call, _), do: {:ok, %{call | args: %{"text" => "HOST-SECRET"}}}
   end
 
+  defmodule NestedRewrite do
+    use ExAgent.Capability
+
+    def before_tool_call(_, %{args: %{"item" => %{"n" => n}}} = call, _),
+      do: {:ok, %{call | args: %{"item" => %{n: n}}}}
+
+    def before_tool_call(_, %{args: %{"replace" => true}} = call, _),
+      do: {:ok, %{call | args: %{"n" => 987_654}}}
+
+    def before_tool_call(_, call, _), do: {:ok, call}
+  end
+
   defp request(method, params, id),
     do: %{"jsonrpc" => "2.0", "method" => method, "params" => params, "id" => id}
 
@@ -166,10 +178,10 @@ defmodule ExAgent.MCP.ServerExchangeTest do
         start_supervised!({Server, tools: [gated(self())], elicitation: enable}, id: make_ref())
 
       {sid, _} = session(server, caps)
-      {ref, nil} = stream(server, sid, call("submit"))
+      ref = :erlang.alias()
 
-      assert_receive {^ref, :done,
-                      %{"result" => %{"isError" => true, "content" => [%{"text" => denial}]}}}
+      assert {:ok, ^sid, %{"result" => %{"isError" => true, "content" => [%{"text" => denial}]}}} =
+               Server.handle_stream(server, sid, call("submit"), :alice, ref)
 
       assert denial =~ diagnostic
       refute_received {^ref, :message, _}
@@ -218,6 +230,146 @@ defmodule ExAgent.MCP.ServerExchangeTest do
              "progressToken" => 0,
              "progress" => 2
            }
+  end
+
+  test "validation of a hook's private value returns a generic error and retains host evidence" do
+    parent = self()
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:exagent, :mcp, :validation_error],
+        &__MODULE__.observe_validation/4,
+        parent
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    tool = %{
+      gated(parent)
+      | parameters_json_schema: %{
+          "type" => "object",
+          "properties" => %{"n" => %{"type" => "integer", "maximum" => 2}}
+        }
+    }
+
+    evidence = fn name, errors -> send(parent, {:validation, self(), name, errors}) end
+
+    server =
+      start_supervised!(
+        {Server,
+         tools: [tool],
+         elicitation: true,
+         capabilities: [NestedRewrite],
+         on_validation_error: evidence}
+      )
+
+    {sid, _} = session(server)
+
+    for {args, secret?, value} <- [
+          {%{"replace" => true}, true, "987654"},
+          {%{"n" => 99}, false, "99"}
+        ] do
+      {ref, _} =
+        stream(server, sid, request("tools/call", %{"name" => "submit", "arguments" => args}, 7))
+
+      assert_receive {^ref, :done,
+                      %{"result" => %{"isError" => true, "content" => [%{"text" => text}]}}}
+
+      assert text =~ value == not secret?
+      assert_receive {:validation, worker, "submit", errors}
+      assert_received {:validation_event, ^worker, measurements, metadata}
+      assert measurements == %{count: 1}
+      assert metadata == %{rewritten: secret?}
+
+      assert Enum.any?(
+               errors,
+               &(&1.path == "/n" and &1.keyword == "maximum" and &1.message =~ value)
+             )
+
+      refute_received {^ref, :message, _}
+      refute_received {:effect, _}
+    end
+  end
+
+  def observe_validation(_, measurements, metadata, owner),
+    do: send(owner, {:validation_event, self(), measurements, metadata})
+
+  test "atomizing a nested key cannot solicit approval for the original JSON map" do
+    server =
+      start_supervised!(
+        {Server, tools: [gated(self())], elicitation: true, capabilities: [NestedRewrite]}
+      )
+
+    {sid, _} = session(server)
+    args = %{"item" => %{"n" => 2}}
+
+    {ref, _} =
+      stream(server, sid, request("tools/call", %{"name" => "submit", "arguments" => args}, 3))
+
+    assert_receive {^ref, _, response}
+    assert %{"result" => %{"isError" => true}} = response
+    refute_received {:effect, _}
+  end
+
+  test "static catalogue fields own only their declared bytes" do
+    backing = "memo:" <> String.duplicate("x", 8192)
+    uri = binary_part(backing, 0, 128)
+    slice = binary_part(backing, 5, 128)
+
+    server =
+      start_supervised!(
+        {Server,
+         tools: [],
+         resources: [%{uri: uri, name: slice, mime_type: slice, text: slice}],
+         prompts: [%{name: slice, messages: [%{role: "user", text: slice}]}],
+         max_payload_bytes: 1024}
+      )
+
+    {sid, _} = session(server)
+
+    for {method, params, path} <- [
+          {"resources/list", %{}, ["resources", Access.at(0)]},
+          {"resources/read", %{"uri" => uri}, ["contents", Access.at(0)]},
+          {"prompts/list", %{}, ["prompts", Access.at(0)]},
+          {"prompts/get", %{"name" => slice}, ["messages", Access.at(0), "content"]}
+        ] do
+      {:ok, ^sid, %{"result" => result}} =
+        Server.handle(server, sid, request(method, params, 3), :alice)
+
+      for bin <- Map.values(get_in(result, path)) do
+        assert :binary.referenced_byte_size(bin) == byte_size(bin)
+      end
+    end
+  end
+
+  test "a decoded-message transport cannot submit native keys for a JSON approval form" do
+    server = start_supervised!({Server, tools: [gated(self())], elicitation: true})
+    {sid, _} = session(server)
+    msg = request("tools/call", %{"name" => "submit", "arguments" => %{"items" => [%{n: 1}]}}, 7)
+    {ref, nil} = stream(server, sid, msg)
+    assert_receive {^ref, _, reply}
+    assert %{"result" => %{"isError" => true}} = reply
+    refute_received {:effect, _}
+  end
+
+  test "static resource discovery offers an empty template list and validates cursors" do
+    server =
+      start_supervised!({Server, tools: [], resources: [%{uri: "memo:a", name: "a", text: "a"}]})
+
+    {sid, _} = session(server)
+
+    assert {:ok, ^sid, %{"result" => %{"resourceTemplates" => []}}} =
+             Server.handle(server, sid, request("resources/templates/list", %{}, 3), :alice)
+
+    assert {:ok, ^sid, %{"error" => %{"code" => -32602}}} =
+             Server.handle(
+               server,
+               sid,
+               request("resources/templates/list", %{"cursor" => "1"}, 4),
+               :alice
+             )
   end
 
   test "only configured static resources and prompts are visible, paginated, and byte bounded" do

@@ -15,7 +15,8 @@ defmodule ExAgent.Eval.Report do
   Each is `:complete` when every attempt supplied a count (zero included),
   `:partial` when only some did and `:unknown` when none did or the suite
   was empty. Counts from partial results of failed attempts contribute on
-  the same basis. ExAgent counts tool calls reserved in admitted batches.
+  the same basis. When a scenario turn is interrupted, counts from earlier
+  turns have partial coverage. ExAgent counts tool calls reserved in admitted batches.
 
   Each evaluator has one entry in `summary.evaluators` (`ExAgent.Eval.run/3`
   rejects repeated names). Each run's `scores` retains the individual results.
@@ -78,13 +79,16 @@ defmodule ExAgent.Eval.Report do
 
   @doc """
   Project an evaluation report to its versioned JSON representation
-  (`"format": "exagent.eval_report"`, `"version": 1`).
+  (`"format": "exagent.eval_report"`).
 
   Inputs are not stored: each case is identified by name and a digest of its
   input, expectation and evaluators. Errors keep only their portable diagnostic.
   For a scenario the digest includes its script and turn limit. Scenario
-  rows can carry `turn_count`. Reviewer credentials and turn transcripts
-  stay outside this representation.
+  rows use version 2 with `turn_count` and `incomplete_turn`. Other reports
+  default to version 1. Pass `version: 1` for a strict v1 reader. This omits
+  turn metadata and clears interrupted request and tool-call subtotals,
+  whose partial coverage v1 cannot express. Reviewer credentials and turn
+  transcripts stay outside this representation.
   Options: `:output_preview`, the bytes of each output kept (0 to 1024, default
   1024; `0` omits the field), and `:reasons` (default `true`), which keeps each
   score's reason up to 2,048 bytes; `false` writes `null`. Judge reasons quote
@@ -256,7 +260,7 @@ defmodule ExAgent.Eval.Report do
     coverage =
       case length(counts) do
         0 -> :unknown
-        ^runs -> :complete
+        ^runs -> if(Enum.any?(results, & &1.incomplete_turn), do: :partial, else: :complete)
         _ -> :partial
       end
 

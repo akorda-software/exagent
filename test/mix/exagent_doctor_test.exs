@@ -12,6 +12,21 @@ defmodule ExAgent.DoctorTest do
 
   defp check(report, id), do: Enum.find(report.checks, &(&1.id == id))
 
+  test "an unlisted model stays unverified without echoing the argument in a running VM" do
+    private = "unlisted-private-test-id"
+
+    stderr =
+      ExUnit.CaptureIO.capture_io(:stderr, fn ->
+        report = Doctor.report(:exagent, model: "openai:" <> private)
+        send(self(), {:unlisted, report})
+      end)
+
+    refute stderr =~ private
+    assert_received {:unlisted, report}
+    assert check(report, "model.profile").status == :unverified
+    refute Jason.encode!(report) =~ private
+  end
+
   test "consumer CLI emits standalone JSON, without starting apps or exposing environment or arguments" do
     {out, 0} = cli(["--model", "openai:gpt-4o", "--json"])
     refute out =~ "private-test-value"

@@ -30,9 +30,10 @@ defmodule ExAgent.Eval.Accounting do
   end
 
   @doc false
-  def scenario(turns) do
-    parts = Enum.map(turns, &from_counts(&1.accounting))
-    totals = combine(parts)
+  def add_turn(turn, previous) do
+    totals = from_counts(turn.accounting)
+    totals = if previous, do: combine([from_counts(previous), totals]), else: totals
+    previous_calls = if previous, do: previous.tool_calls, else: 0
 
     %{
       input_tokens: if(totals.token_coverage.input != :unknown, do: totals.input_tokens),
@@ -40,12 +41,21 @@ defmodule ExAgent.Eval.Accounting do
       token_coverage: totals.token_coverage,
       requests: if(totals.request_coverage == :complete, do: totals.requests),
       tool_calls:
-        if(Enum.all?(turns, &is_integer(&1.tool_calls)),
-          do: Enum.sum(Enum.map(turns, & &1.tool_calls))
+        if(is_integer(previous_calls) and is_integer(turn.tool_calls),
+          do: previous_calls + turn.tool_calls
         ),
       cost_cents: totals.cost_cents,
       known_cost_cents: totals.known_cost_cents
     }
+  end
+
+  def interrupted(counts) do
+    counts
+    |> Map.put(:cost_cents, nil)
+    |> Map.update!(
+      :token_coverage,
+      &Map.new(&1, fn {k, v} -> {k, if(v == :unknown, do: :unknown, else: :partial)} end)
+    )
   end
 
   @doc false

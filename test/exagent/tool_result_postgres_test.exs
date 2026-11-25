@@ -61,6 +61,19 @@ defmodule ExAgent.ToolResultPostgresTest do
              )
   end
 
+  test "handling a duplicate result lets the enclosing transaction commit", %{scope: scope} do
+    store = Postgres.new(@repo, scope: scope)
+
+    assert {:ok, :handled} =
+             @repo.transact(fn ->
+               :ok = Postgres.put(store, "run", "ref", "original")
+               assert {:error, :unavailable} = Postgres.put(store, "run", "ref", "replacement")
+               {:ok, :handled}
+             end)
+
+    assert {:ok, "original"} = Postgres.fetch(store, "run", "ref")
+  end
+
   test "expiry uses database time, gives a correctable reader error and sweep bounds abandoned scopes",
        %{scope: scope} do
     # The sweep is Repo-wide. Exercise it against isolated rows, even when
@@ -104,11 +117,11 @@ defmodule ExAgent.ToolResultPostgresTest do
   } do
     a = Postgres.new(@repo, scope: scope)
 
-    assert {:error, _} =
+    assert {:ok, :handled} =
              @repo.transact(fn ->
                @repo.query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", [])
                assert {:error, :unavailable} = Postgres.put(a, "run", "ref", "text")
-               {:error, :done}
+               {:ok, :handled}
              end)
 
     assert {:error, :expired} = Postgres.fetch(a, "run", "ref")

@@ -11,8 +11,9 @@ if Code.ensure_loaded?(Plug.Conn) do
     authorization. Return a stable principal identifier as the actor. All
     operations, including cancellation and deletion, authenticate independently.
 
-    Admitted tool calls stream JSON-RPC over SSE on POST. Discovery and
-    initialization return JSON. Notifications and approval replies receive 202. GET returns
+    Tool calls return JSON or stream JSON-RPC over SSE on POST when progress
+    or form elicitation is needed. Discovery and initialization return JSON.
+    Notifications and approval replies receive 202. GET returns
     405 for an active session or a request without a session ID. An unknown
     or other-principal session receives 404. Streams are ephemeral.
     DELETE closes the current session and stops its active calls.

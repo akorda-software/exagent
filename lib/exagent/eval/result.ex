@@ -22,6 +22,8 @@ defmodule ExAgent.Eval.Result do
   A scripted conversation adds `turn_count`, the number of user turns
   attempted. Its counts cover the entire conversation. Resuming a turn
   replaces its paused accounting with the cumulative result.
+  If an attempt exits during a turn, `incomplete_turn` is true and the
+  available counts cover previously finished turns. The total cost is unknown.
 
   `continuation_id` is the logical ID returned by a successful paused target,
   when present as a valid UTF-8 string of 1 to 512 bytes. Other attempts
@@ -56,6 +58,7 @@ defmodule ExAgent.Eval.Result do
     :cost_cents,
     :known_cost_cents,
     :grading,
+    incomplete_turn: false,
     token_coverage: %{},
     scores: [],
     passed: false

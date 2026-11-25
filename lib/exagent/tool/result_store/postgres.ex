@@ -130,6 +130,10 @@ if Code.ensure_loaded?(Ecto) do
              {:ok, _} <- trim(store) do
           {:ok, :ok}
         else
+          # These statements completed without modifying result rows. Report
+          # admission failure outside transact/2 so a host can handle it.
+          {:ok, %{num_rows: 0}} -> {:ok, :rejected}
+          {:ok, %{rows: [[isolation, _]]}} when isolation != "read committed" -> {:ok, :rejected}
           _ -> {:error, :unavailable}
         end
       end
