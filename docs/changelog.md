@@ -756,6 +756,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- `ExAgent.Eval.Online` samples acknowledged run, Server, Session and C7
+  terminals with existing evaluators. The scoped queue bounds admission and
+  deduplicates by run and evaluator version. Judge usage has its own budget
+  and qualified counters. Opt in to authorized text explicitly. Results
+  emit content-free telemetry and can export correlated
+  `gen_ai.evaluation.result` OTLP logs. `Jobs.Durable` can run grading from
+  the captured sample. [Online evaluation recipe](guides/testing.md#sample-confirmed-terminals)
+
 - A cassette's `:redact_response` callback receives citations with inherited
   excerpts and ranges cleared. Return citations with any safe excerpts and
   valid ranges you want to record. Re-record existing cassettes that may

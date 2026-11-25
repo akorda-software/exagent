@@ -523,6 +523,13 @@ defmodule DocumentationProbe do
     clean!(diagnostics)
   end
 
+  test "testing guide samples a ready terminal and observes its score" do
+    {{"pass", 1.0}, _, diagnostics} =
+      evaluate(block("docs/guides/testing.md", "## Sample confirmed terminals"))
+
+    clean!(diagnostics)
+  end
+
   test "testing guide requires a successful return for the selected order" do
     {completed, _, diagnostics} =
       evaluate(block("docs/guides/testing.md", "### Check that a tool completed"))

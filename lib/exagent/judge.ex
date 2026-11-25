@@ -245,6 +245,7 @@ defmodule ExAgent.Judge do
   # order, for the usage they report.
   def review(ctx, reviewer, prompt, labels, run_opts \\ []) do
     {reasoning, run_opts} = Keyword.pop(run_opts, :reasoning, false)
+    {retry_format?, run_opts} = Keyword.pop(run_opts, :retry_format, true)
 
     reminder =
       if reasoning,
@@ -254,7 +255,7 @@ defmodule ExAgent.Judge do
     case reviewed(ctx, reviewer, prompt, run_opts) do
       {{:ok, first}, runs} ->
         case parse_review(first, labels, reasoning) do
-          {:error, :invalid_verdict} ->
+          {:error, :invalid_verdict} when retry_format? ->
             reviewer = %{reviewer | model: first.model}
 
             case reviewed(ctx, reviewer, prompt <> reminder, run_opts) do

@@ -592,7 +592,121 @@ that agreed on 9 of 10 labels does not look as reliable as one that agreed on
 or label each attempt of a live run. Keep the labels you tuned the criteria on
 apart from the ones you calibrate on.
 
+## Sample confirmed terminals
+
+Use `ExAgent.Eval.Online` to grade an outcome your application already
+received. Supervise one queue per trusted scope and evaluator version. Resolve
+its local handle at startup and again after a restart. The default sample
+rate is 1%. The queue includes the active sample in its capacity. An offer
+returns immediately with its admission decision. A full queue returns
+`{:error, :full}`. Keep the original terminal as the response to the caller.
+
+This offline example grades a terminal with a deterministic evaluator and reads
+the result event. The host configures 100% sampling for this example.
+
+```elixir
+alias ExAgent.Eval
+alias ExAgent.Eval.Online
+
+owner = self()
+event = [:exagent, :eval, :online, :result]
+handler = make_ref()
+
+:ok = :telemetry.attach(handler, event, fn _, _, metadata, pid ->
+  send(pid, {handler, metadata})
+end, owner)
+
+evaluator = Eval.evaluator("finished", &(&1.result.status == :succeeded))
+{:ok, pid} = Online.start_link(
+  scope: "support", evaluator: evaluator, version: "1", sample_rate: 1.0
+)
+
+try do
+  agent = ExAgent.new(model: %ExAgent.Models.Test{label: "Ready"})
+  {:ok, result} = terminal = ExAgent.run(agent, "Start")
+  queue = Online.handle(pid)
+  {:ok, :enqueued} = Online.offer(queue, {:run, terminal})
+  {:ok, :duplicate} = Online.offer(queue, {:run, terminal})
+
+  receive do
+    {^handler, %{run_id: id, label: label, score: score}} when id == result.run_id ->
+      {label, score}
+  after
+    2_000 -> raise "evaluation did not finish"
+  end
+after
+  :telemetry.detach(handler)
+  GenServer.stop(pid)
+end
+# => {"pass", 1.0}
+```
+
+Use the acknowledgement from the layer that owns the outcome.
+
+| Layer | Offer |
+|---|---|
+| Run | `{:run, terminal}` after `ExAgent.run/3`. Convert a stream's `{:result, result}` to `{:ok, result}`. |
+| Server | `{:server, terminal}` after a confirmed chat reply, or `{:server, event}` from a scoped terminal event with confirmed persistence. |
+| Session | `{:session, reply, terminal}` after `take_turn/4` confirms the host's turn. For `complete_turn/5`, pass `{:continuation, reference}` in place of the terminal. |
+| C7 | Set `store: scoped_store` on the queue and pass `{:continuation, reference}`. The worker reads the exact ID, run and revision and requires a terminal with settled effects. |
+
+An unconfirmed write, a pause or a lost reply does not authorize grading.
+After a successful snapshot checkpoint retry, the host can offer the original
+terminal held in `CheckpointError.result`. The C7 worker never invokes resume.
+It emits `[:exagent, :eval, :online, :discard]` if it cannot confirm a receipt.
+
+For a text evaluator or `Eval.judge/1`, set `content: true` and pass
+`content: %{input: approved_task, output: approved_answer}` to `offer/3`.
+Supply only text that the host has approved for this evaluator. The optional
+`:expected` and `:transcript` fields also require explicit authorization.
+The built-in judge skips when there is no approved output. Its single reviewer
+attempt has its own deadline and output-token limit. A grading error has a
+fixed error label and no numeric score. The event's `grading` field reports
+judge usage with coverage and quality. Unknown quantities are nil. Cost is
+an estimate. A fallback adapter can make multiple provider attempts within
+the reviewer's single admitted request and deadline.
+
+`Eval.tool_called/2` can grade the declared tool names, opaque call references
+and statuses in `:tools`. Pass `tools: {:complete, events}` for a complete set
+of the run's `:tool_call_finished` Events. Pass `:partial` when events were
+missed. An exact count needs sufficient evidence. The C7 journal supplies
+confirmed effects as partial evidence. Argument predicates and workflow steps
+are available in the offline evaluator.
+
+To export the event as an OTLP log, configure the queue's `:otel` callback.
+It receives an OTLP/HTTP JSON request body containing `gen_ai.evaluation.result`.
+For example, post it to the host's Collector logs endpoint with
+`Req.post(url, json: request, retry: false, receive_timeout: 1_000)`.
+The body includes the captured trace and span IDs when available. Pass
+`trace_context: OpenTelemetry.capture_context()` from the evaluated operation
+if the consumer runs in a different process. For a provider completion ID
+the host has authorized for export, pass `:response_id`. The result contains
+the evaluator and version, score or error, safe tool evidence and grading usage.
+[GenAI event specification](https://github.com/open-telemetry/semantic-conventions-genai/blob/371eb36a5258cfef7d80328755d5ef65251c2145/docs/gen-ai/gen-ai-events.md#event-gen_aievaluationresult)
+
+### Deliver grading with Jobs.Durable
+
+Use the existing [Durable Jobs migrations](recipes/continuation-jobs.md) and
+a dedicated Oban worker. In its `resolve/2`, match the exact evaluator name
+and version and return
+`Online.Durable.resolve(namespace, reference, evaluator, policy, scoring_opts)`.
+Supply the same scoring configuration as the queue. Enable `content: true`
+on both sides if the worker may review approved text.
+
+Start the queue with `delivery: {:durable, jobs, expires_at_ms}`. Keep this
+absolute Unix millisecond expiry fixed for the evaluator version across
+restarts. Start a new version for a new expiry. The worker grades only the
+portable sample. The confirmed job result is the source for export.
+Admission allows one outstanding Oban job per worker and namespace, including
+after a restart of the local queue. Use PostgreSQL's default READ COMMITTED
+isolation. A full job queue emits an evaluation
+discard with reason `:full`.
+Local pending samples can be lost at restart. To recover an already admitted
+sample, offer the same receipt again. The first admission supplies the text
+and trace correlation. A durable result can be exported again
+after restart with the same event ID, which downstream consumers can deduplicate.
+
 See [Supported features and limits](support.md) for the supported configurations.
 
 API: `ExAgent.Models.Test`, `ExAgent.RunError`, `ExAgent.Eval`,
-`ExAgent.Eval.Report`, `ExAgent.Fixture`.
+`ExAgent.Eval.Report`, `ExAgent.Eval.Online`, `ExAgent.Fixture`.

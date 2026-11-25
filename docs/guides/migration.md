@@ -459,6 +459,13 @@ Update scripted Eval reviewers to put their reasoning first and finish with
 reviewers can use `Eval.judge(reasoning: false, ...)`. The output validator
 and approval judge continue to consume label-first replies.
 
+Online sampling is opt-in. To add it, offer the target's acknowledged
+terminal to `ExAgent.Eval.Online` with a trusted scope and evaluator version.
+Move evaluation off the terminal path if a callback currently grades inline.
+For text grading, explicitly authorize each text field you pass. Existing
+offline evaluation suites can continue to use the same evaluators.
+[Online evaluation](testing.md#sample-confirmed-terminals)
+
 ### Configuration errors raise before IO
 
 ExAgent 3.0 checks configuration in one place. Constructors and the run

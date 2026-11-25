@@ -23,6 +23,14 @@ if Code.ensure_loaded?(Oban) do
 
     @now "floor(extract(epoch from clock_timestamp()) * 1000)::bigint"
 
+    # Serialize bounded admissions for a dedicated worker and namespace across
+    # collector restarts. The lock lasts through insertion of the Oban wake.
+    def lock_scope(h) do
+      with {:ok, _} <-
+             query(h, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [h.scope]),
+           do: :ok
+    end
+
     def insert(h, id, spec, expires) do
       sql = """
       INSERT INTO exagent_jobs (scope, id, token, spec, expires_at)

@@ -24,6 +24,7 @@ if Code.ensure_loaded?(Oban) do
     alias ExAgent.Continuation.{Record, Writer}
     alias ExAgent.Jobs.Durable.Storage
     alias ExAgent.Message.Part.JobNotice
+    import Ecto.Query, only: [from: 2]
 
     @enforce_keys [:namespace, :scope, :worker, :oban, :repo, :prefix]
     defstruct @enforce_keys
@@ -156,9 +157,13 @@ if Code.ensure_loaded?(Oban) do
       )
 
       expiry = System.system_time(:millisecond) + ttl_ms
+      stable_id(:crypto.strong_rand_bytes(16), expiry)
+    end
 
+    @doc false
+    def stable_id(<<nonce::binary-size(16)>>, expiry) do
       "job_" <>
-        Base.url_encode64(<<expiry::64, :crypto.strong_rand_bytes(16)::binary>>, padding: false)
+        Base.url_encode64(<<expiry::64, nonce::binary>>, padding: false)
     end
 
     @doc """
@@ -172,7 +177,13 @@ if Code.ensure_loaded?(Oban) do
     """
     @spec start(t(), String.t(), definition_ref(), String.t(), keyword()) ::
             {:ok, String.t()} | {:error, term()}
-    def start(h, id, ref, prompt, opts \\ []) do
+    def start(h, id, ref, prompt, opts \\ []), do: start_job(h, id, ref, prompt, opts, :unbounded)
+
+    @doc false
+    def start_bounded(h, id, ref, prompt, opts),
+      do: start_job(h, id, ref, prompt, opts, :one_outstanding)
+
+    defp start_job(h, id, ref, prompt, opts, admission) do
       opts =
         Options.validate!(opts, "Jobs.Durable.start",
           request_limit: 50,
@@ -214,15 +225,38 @@ if Code.ensure_loaded?(Oban) do
 
       with {:ok, expires} <- expiry(id), :ok <- Storage.fixed_repo(h) do
         h.repo.transact(fn ->
-          case Storage.insert(h, id, spec, expires) do
-            {:ok, :existing} -> {:ok, id}
-            {:ok, :new} -> enqueue(h, id)
-            error -> error
+          with :ok <- serialize_admission(h, admission) do
+            case Storage.insert(h, id, spec, expires) do
+              {:ok, :existing} -> {:ok, id}
+              {:ok, :new} -> with :ok <- check_room(h, admission), do: enqueue(h, id)
+              error -> error
+            end
           end
         end)
       end
     rescue
       DBConnection.ConnectionError -> {:error, {:delivery_unconfirmed, id}}
+    end
+
+    defp serialize_admission(_h, :unbounded), do: :ok
+    defp serialize_admission(h, :one_outstanding), do: Storage.lock_scope(h)
+
+    defp check_room(_h, :unbounded), do: :ok
+
+    defp check_room(h, :one_outstanding) do
+      worker = Oban.Worker.to_string(h.worker)
+      active = Enum.map(Oban.Job.unique_states(:incomplete), &Atom.to_string/1)
+
+      query =
+        from(job in Oban.Job,
+          where:
+            job.worker == ^worker and job.state in ^active and
+              fragment("?->>'namespace' = ?", job.args, ^h.namespace)
+        )
+
+      if h.repo.exists?(query, prefix: h.prefix, log: false, telemetry_event: nil),
+        do: {:error, :full},
+        else: :ok
     end
 
     defp expiry("job_" <> encoded) when byte_size(encoded) == 32 do

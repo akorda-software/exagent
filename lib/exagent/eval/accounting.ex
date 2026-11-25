@@ -93,6 +93,21 @@ defmodule ExAgent.Eval.Accounting do
   def grading(_), do: :error
 
   @doc false
+  def quality(%ExAgent.Result{usage: usage}), do: quality(usage)
+  def quality(%ExAgent.RunError{partial: partial}), do: quality(partial)
+  def quality(%Usage{} = usage), do: Usage.qualify(usage).accounting["quality"]
+
+  def quality(items) when is_list(items) do
+    case Enum.uniq(Enum.map(items, &quality/1)) do
+      [] -> "unknown"
+      [quality] -> quality
+      _ -> "mixed"
+    end
+  end
+
+  def quality(_), do: "unknown"
+
+  @doc false
   # The grading of an evaluator that uses a model but reported nothing.
   def unknown do
     %{

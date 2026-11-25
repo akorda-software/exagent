@@ -68,6 +68,14 @@ defmodule ExAgent.Telemetry do
       `status` on stop)
     * `[:exagent, :judge, :verdict]` — `ExAgent.Judge`; measurements: `%{count: 1}`,
       metadata: `%{kind, verdict}`
+    * `[:exagent, :eval, :online, :result]` — measurements: `%{count, duration, system_time}`.
+      Metadata contains the scoped evaluation ID, run, evaluator and version,
+      a score and label or a bounded error, qualified grading usage and safe
+      tool identities. The optional trace contains only IDs and sampling flags.
+    * `[:exagent, :eval, :online, :discard]` — measurements: `%{count: 1}`.
+      Metadata identifies the scope, run, source, evaluator and version.
+      `:unconfirmed_terminal` means a C7 receipt could not be verified.
+      `:full` means the background job queue still holds an earlier evaluation.
     * `[:exagent, :memory, :command]` — `ExAgent.Memory.tool/2` and the preload of
       `ExAgent.Memory.capability/2` (`command: :preload`); measurements:
       `%{count: 1}`, metadata: `%{command, status}` (no scope or content)

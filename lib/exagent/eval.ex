@@ -435,12 +435,13 @@ defmodule ExAgent.Eval do
     end
   end
 
-  defp valid_evaluator?(%Evaluator{name: name, fun: fun, threshold: threshold}) do
+  @doc false
+  def valid_evaluator?(%Evaluator{name: name, fun: fun, threshold: threshold}) do
     is_binary(name) and is_function(fun, 1) and
       is_number(threshold) and threshold >= 0 and threshold <= 1
   end
 
-  defp valid_evaluator?(_), do: false
+  def valid_evaluator?(_), do: false
 
   defp validate_cases!([], _position), do: :ok
 
@@ -716,10 +717,13 @@ defmodule ExAgent.Eval do
 
   # `{score, grading}`: the grading an evaluator reported, unknown for one
   # that uses a model and reported none, `nil` otherwise.
+  @doc false
+  def score_observation(%Evaluator{} = evaluator, outcome), do: score(evaluator, outcome)
+
   defp score(%Evaluator{} = e, outcome) do
     {normalized, grading} =
       try do
-        outcome |> e.fun.() |> split_usage()
+        split_usage(e.fun.(outcome), outcome)
       rescue
         error -> {{:failed, "evaluator raised: " <> Exception.message(error)}, nil}
       catch
@@ -744,14 +748,22 @@ defmodule ExAgent.Eval do
     {score, grading || unreported(e, score)}
   end
 
-  defp split_usage({value, reason, usage}) do
+  defp split_usage({value, reason, usage}, outcome) do
     case Accounting.grading(usage) do
-      {:ok, grading} -> {normalize({value, reason}), grading}
-      :error -> {{:failed, "invalid evaluator usage: " <> inspect(usage, limit: 5)}, nil}
+      {:ok, grading} ->
+        grading =
+          if grading && Map.has_key?(outcome, :online),
+            do: Map.put(grading, :quality, Accounting.quality(usage)),
+            else: grading
+
+        {normalize({value, reason}), grading}
+
+      :error ->
+        {{:failed, "invalid evaluator usage: " <> inspect(usage, limit: 5)}, nil}
     end
   end
 
-  defp split_usage(value), do: {normalize(value), nil}
+  defp split_usage(value, _outcome), do: {normalize(value), nil}
 
   defp unreported(%Evaluator{model: nil}, _score), do: nil
   defp unreported(_evaluator, %{score: nil}), do: nil
@@ -821,8 +833,12 @@ defmodule ExAgent.Eval do
   def equals(opts \\ []) do
     validate_text_options!(opts, "Eval.equals", [:name, :trim, :case_sensitive])
 
-    evaluator(Keyword.get(opts, :name, "equals"), fn %{case: c, output: output} ->
-      if expected?(c), do: equal_output?(output, c.expected, opts), else: :skip
+    evaluator(Keyword.get(opts, :name, "equals"), fn
+      %{online: _, output: nil} ->
+        :skip
+
+      %{case: c, output: output} ->
+        if expected?(c), do: equal_output?(output, c.expected, opts), else: :skip
     end)
   end
 
@@ -851,19 +867,23 @@ defmodule ExAgent.Eval do
 
     evaluator(
       Keyword.get(opts, :name, "contains"),
-      fn %{case: c, output: output} ->
-        expected = List.wrap(c.expected)
+      fn
+        %{online: _, output: nil} ->
+          :skip
 
-        cond do
-          not expected?(c) ->
-            :skip
+        %{case: c, output: output} ->
+          expected = List.wrap(c.expected)
 
-          not Enum.all?(expected, &(is_binary(&1) or is_number(&1))) ->
-            {:error, "expected must be text, a number or a list of them"}
+          cond do
+            not expected?(c) ->
+              :skip
 
-          true ->
-            contains_score(output, expected, opts)
-        end
+            not Enum.all?(expected, &(is_binary(&1) or is_number(&1))) ->
+              {:error, "expected must be text, a number or a list of them"}
+
+            true ->
+              contains_score(output, expected, opts)
+          end
       end,
       Keyword.take(opts, [:threshold])
     )
@@ -906,8 +926,9 @@ defmodule ExAgent.Eval do
   def matches(%Regex{} = regex, opts \\ []) do
     validate_options!(opts, "Eval.matches", [:name])
 
-    evaluator(Keyword.get(opts, :name, "matches"), fn %{output: output} ->
-      is_binary(output) and Regex.match?(regex, output)
+    evaluator(Keyword.get(opts, :name, "matches"), fn
+      %{online: _, output: nil} -> :skip
+      %{output: output} -> is_binary(output) and Regex.match?(regex, output)
     end)
   end
 
@@ -966,23 +987,47 @@ defmodule ExAgent.Eval do
          ],
        do: raise(ArgumentError, "Eval.tool_called :status must be a ToolReturn status")
 
-    evaluator(Keyword.get(opts, :name, "tool_called:" <> name), fn outcome ->
-      messages = tool_history!(outcome, step)
-      {count, reason} = count_calls(messages, name, args_filter, status)
+    evaluator(Keyword.get(opts, :name, "tool_called:" <> name), fn
+      %{online: %{tools: tools, tools_complete: complete?}} ->
+        observed_calls(tools, complete?, name, times, args_filter, status, step)
 
-      if Enum.any?(messages, &response_parts_omitted?/1) do
-        reason = "Observed #{count} matching calls. Model response parts were omitted."
+      outcome ->
+        messages = tool_history!(outcome, step)
+        {count, reason} = count_calls(messages, name, args_filter, status)
 
-        cond do
-          is_nil(times) and count > 0 -> {true, reason}
-          is_integer(times) and count > times -> {false, reason}
-          true -> {:error, reason}
+        if Enum.any?(messages, &response_parts_omitted?/1) do
+          reason = "Observed #{count} matching calls. Model response parts were omitted."
+          partial_call_count(count, times, reason)
+        else
+          {call_count_matches?(count, times), reason}
         end
-      else
-        {if(is_nil(times), do: count > 0, else: count == times), reason}
-      end
     end)
   end
+
+  defp observed_calls(_tools, _complete?, _name, _times, filter, _status, step)
+       when not is_nil(filter) or not is_nil(step),
+       do: {:error, "online tool observations do not include arguments or workflow steps"}
+
+  defp observed_calls(tools, complete?, name, times, nil, status, nil) do
+    count =
+      Enum.count(tools, fn tool ->
+        tool["tool"] == name and (is_nil(status) or tool["status"] == Atom.to_string(status))
+      end)
+
+    if complete?,
+      do: call_count_matches?(count, times),
+      else: partial_call_count(count, times, "Tool observations are incomplete.")
+  end
+
+  defp call_count_matches?(count, nil), do: count > 0
+  defp call_count_matches?(count, times), do: count == times
+
+  defp partial_call_count(count, nil, reason) when count > 0, do: {true, reason}
+
+  defp partial_call_count(count, times, reason) when is_integer(times) and count > times,
+    do: {false, reason}
+
+  defp partial_call_count(_, _, reason), do: {:error, reason}
 
   defp tool_history!(%{trajectory: turns}, nil), do: Enum.flat_map(turns, & &1.messages)
 
@@ -1176,54 +1221,82 @@ defmodule ExAgent.Eval do
 
     name = Keyword.get(opts, :name, "judge")
 
-    evaluator(name, fn %{case: c, output: output} = outcome ->
-      transcript = judge_transcript!(outcome, step, max_bytes)
+    evaluator(name, fn
+      %{online: _, output: nil} ->
+        :skip
 
-      # Every part is bounded, so one large field cannot crowd out the rest.
-      quarter = div(max_bytes, 4)
+      %{case: c, output: output} = outcome ->
+        transcript = judge_transcript!(outcome, step, max_bytes)
 
-      key =
-        if expected?(c),
-          do:
-            "\n\nKey content:\n<key_content>\n#{bounded(text(c.expected), quarter)}\n</key_content>",
-          else: ""
+        # Every part is bounded, so one large field cannot crowd out the rest.
+        quarter = div(max_bytes, 4)
 
-      task =
-        case c.input do
-          %Scenario{turns: [{prompt, _} | _]} -> prompt
-          input -> ExAgent.Message.Transcript.user_text(input)
+        key =
+          if expected?(c),
+            do:
+              "\n\nKey content:\n<key_content>\n#{bounded(text(c.expected), quarter)}\n</key_content>",
+            else: ""
+
+        task =
+          case c.input do
+            %Scenario{turns: [{prompt, _} | _]} -> prompt
+            input -> ExAgent.Message.Transcript.user_text(input)
+          end
+          |> bounded(quarter)
+
+        prompt =
+          "Criteria:\n#{criteria}\n\nTask:\n<task>\n#{task}\n</task>" <>
+            "\n\n#{transcript_label} (may be shortened):\n<transcript>\n" <>
+            transcript <>
+            "\n</transcript>" <>
+            key <> "\n\nFinal answer:\n<answer>\n#{bounded(text(output), 2 * quarter)}\n</answer>"
+
+        {verdict, runs} =
+          review_answer(reviewer, prompt, reasoning, outcome)
+
+        case verdict do
+          {:ok, "PASS", reason} ->
+            {true, reason, runs}
+
+          {:ok, "FAIL", reason} ->
+            {false, reason, runs}
+
+          {:error, {:model_request_failed, %ExAgent.RequestError{provider: :fixture}} = reason} ->
+            {:error, reason, runs}
+
+          {:error, reason} ->
+            {:error, "reviewer failed: " <> inspect(reason, limit: 5), runs}
         end
-        |> bounded(quarter)
-
-      prompt =
-        "Criteria:\n#{criteria}\n\nTask:\n<task>\n#{task}\n</task>" <>
-          "\n\n#{transcript_label} (may be shortened):\n<transcript>\n" <>
-          transcript <>
-          "\n</transcript>" <>
-          key <> "\n\nFinal answer:\n<answer>\n#{bounded(text(output), 2 * quarter)}\n</answer>"
-
-      {verdict, runs} =
-        ExAgent.Judge.review(nil, reviewer, prompt, ["PASS", "FAIL"],
-          reasoning: reasoning,
-          fixture: Map.get(outcome, :fixture)
-        )
-
-      case verdict do
-        {:ok, "PASS", reason} ->
-          {true, reason, runs}
-
-        {:ok, "FAIL", reason} ->
-          {false, reason, runs}
-
-        {:error, {:model_request_failed, %ExAgent.RequestError{provider: :fixture}} = reason} ->
-          {:error, reason, runs}
-
-        {:error, reason} ->
-          {:error, "reviewer failed: " <> inspect(reason, limit: 5), runs}
-      end
     end)
     |> Map.put(:model, reviewer.model)
   end
+
+  defp review_answer(reviewer, prompt, reasoning, %{online: %{budget: budget}}) do
+    settings = reviewer.model_settings
+    max_tokens = min(settings.max_tokens || budget.max_tokens, budget.max_tokens)
+    reviewer = %{reviewer | usage_limits: %ExAgent.UsageLimits{request_limit: 1}}
+
+    ExAgent.Judge.review(nil, reviewer, prompt, ["PASS", "FAIL"],
+      reasoning: reasoning,
+      retry_format: false,
+      model_settings: %{max_tokens: max_tokens},
+      deadline: budget.deadline,
+      observability: false
+    )
+  end
+
+  defp review_answer(reviewer, prompt, reasoning, outcome),
+    do:
+      ExAgent.Judge.review(nil, reviewer, prompt, ["PASS", "FAIL"],
+        reasoning: reasoning,
+        fixture: Map.get(outcome, :fixture)
+      )
+
+  defp judge_transcript!(%{online: %{transcript: transcript}}, nil, max_bytes),
+    do: bounded(transcript || "[No authorized transcript.]", max_bytes)
+
+  defp judge_transcript!(%{online: _}, _step, _max_bytes),
+    do: raise(ArgumentError, "online evaluations do not include workflow steps")
 
   defp judge_transcript!(%{trajectory: turns}, nil, max_bytes),
     do: turns |> Enum.flat_map(& &1.messages) |> Message.Transcript.render(max_bytes)

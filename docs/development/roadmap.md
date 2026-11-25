@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Evaluación muestreada (ola 12, punto 8).** `Eval.Online` admite
+  terminales confirmados de run, Server, Session y C7. La cola limita
+  admisión y deduplica por ámbito, run y versión. Exporta telemetría y
+  un LogRecord OTLP correlacionado. `eval_online_test.exs` comprueba
+  saturación, privacidad, juez, acuses y HTTP por loopback.
+  `eval_online_durable_test.exs` verifica admisión y entrega sobre
+  PostgreSQL 17.4 local. La cola en memoria puede perder pendientes
+  al reiniciar. Pendiente la cualificación con un Collector real.
 - **Entrega por demanda en el chat (ola 12, punto 2).** El Server coalesce
   avisos por lector y lee por cursor con límite de eventos y bytes. Con
   4.096 deltas y ocho eventos retenidos, el buzón detenido pasó de 4.101

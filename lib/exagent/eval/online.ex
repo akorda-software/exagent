@@ -1,0 +1,426 @@
+defmodule ExAgent.Eval.Online do
+  @moduledoc """
+  Sample already confirmed terminals with an existing `ExAgent.Eval` evaluator.
+
+  Start a supervised queue for one trusted scope and evaluator version. Obtain
+  its local handle once, then use `offer/3` after the runtime acknowledgement.
+  A queue admits samples without calling its owner or a Store. The evaluator
+  runs in a separate task and receives a bounded view. For C7 receipts the worker
+  first checks the exact final record by reading it. Evaluation never runs the
+  target or dispatches its tools.
+
+  The default is content-free. Even with `content: true` the evaluator only
+  receives text explicitly authorized in an offer. Tool evidence carries the
+  declared name, opaque call reference and status. Results and errors export
+  without text, arguments, tool results or evaluator explanations.
+
+  A custom evaluator receives the usual case and output fields. Its result
+  view contains `:run_id` and `:status`, with scope and source in the case's
+  metadata. It can receive failed or cancelled runs and graded text is optional.
+  """
+  use GenServer
+
+  alias ExAgent.{Eval, Event, Options, Result, RunError, Store}
+  alias ExAgent.Continuation.Record
+  alias ExAgent.Eval.Online.{Durable, Export, Sample, Scoring}
+
+  @idle_poll_ms 1_000
+  @label "Eval.Online"
+  @scoring_options [
+    content: false,
+    max_content_bytes: 16_384,
+    timeout_ms: 5_000,
+    judge_max_tokens: 512
+  ]
+
+  @enforce_keys [
+    :owner,
+    :table,
+    :scope,
+    :evaluator,
+    :version,
+    :threshold,
+    :capacity,
+    :content,
+    :max_content_bytes,
+    :continuations
+  ]
+  defstruct @enforce_keys
+  @opaque handle :: %__MODULE__{}
+
+  @type outcome :: {:ok, Result.t()} | {:error, RunError.t() | term()}
+  @type terminal ::
+          {:run, outcome()}
+          | {:server, outcome() | Event.t()}
+          | {:session, {:ok, term(), term()}, outcome() | {:continuation, map()}}
+          | {:continuation, map()}
+
+  @doc """
+  Start a queue. Required options are `:scope` (a trusted identifier or nil),
+  `:evaluator` and `:version` (change it whenever evaluator behavior changes).
+
+  * `:sample_rate` defaults to `0.01`. Use `1.0` for every run in the scope.
+  * `:capacity` defaults to 64, including the active sample.
+  * `:seen_capacity` defaults to 4096 remembered keys after completion.
+  * `:timeout_ms` defaults to 5000 per evaluation. The built-in judge gets
+    one reviewer attempt and a `:judge_max_tokens` output limit (512 by default).
+  * `:content` defaults to false. Authorized text has a combined
+    `:max_content_bytes` limit (16384 by default).
+  * `:store` is the scoped Store to use for C7 receipts.
+  * `:delivery` defaults to `:memory`. For Jobs use
+    `{:durable, jobs, expires_at_ms}` with a fixed absolute Unix millisecond
+    expiry for this version. See `ExAgent.Eval.Online.Durable`.
+  * `:otel` optionally receives an OTLP/HTTP JSON logs request with
+    the named evaluation event. The callback runs in a background task.
+
+  `:name` accepts the same registrations as a GenServer. Use non-secret
+  identifiers for the scope, evaluator and version.
+  """
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts) do
+    opts =
+      Options.validate!(
+        opts,
+        @label,
+        @scoring_options ++
+          [
+            :scope,
+            :evaluator,
+            :version,
+            :name,
+            sample_rate: 0.01,
+            capacity: 64,
+            seen_capacity: 4096,
+            store: nil,
+            delivery: :memory,
+            otel: nil
+          ],
+        [:scope, :evaluator, :version]
+      )
+
+    validate_options!(opts)
+    GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
+  end
+
+  @doc "Return a handle for fast local admission. Resolve it again after restarting the queue."
+  @spec handle(GenServer.server()) :: handle()
+  def handle(queue), do: GenServer.call(queue, :handle)
+
+  @doc """
+  Offer a confirmed result to this queue. Do this after the target returns,
+  from a Server terminal event consumer, or after receiving a Session turn
+  acknowledgement. For Session, the host pairs its run result with the
+  acknowledgement of that turn. An exact C7 reference is checked in the worker.
+
+  Returns `{:ok, :enqueued | :not_sampled | :duplicate}` or `{:error, reason}`.
+  `:full` means this sample was shed. `:unconfirmed_terminal` means the input
+  was a pause, provisional failure or missing acknowledgement. A later C7
+  read can discard an enqueued sample when its receipt cannot be confirmed.
+
+  * `:content` optionally supplies a map of authorized UTF-8
+    `:input`, `:output`, `:expected` and `:transcript` strings.
+  * `:tools` optionally supplies `{:complete | :partial, observations}`.
+    Pass each `:tool_call_finished` Event or terminal `[:exagent, :tool, :stop]`
+    observation of the run once. A repeated provider ID can be a new call.
+    Only the first 64 observations are retained. Use `:complete` for a
+    complete capture. When omitted, C7 journal evidence is partial.
+  * `:trace_context` defaults to the caller's OTel span context. Pass a context
+    captured in the evaluated operation when enqueueing across a process boundary.
+    `:response_id` can carry an explicitly authorized provider completion ID.
+
+  Call from the trusted host. For typed results without an intrinsic scope, the
+  host must bind the receipt and optional tool telemetry to the queue's scope.
+  """
+  @spec offer(handle(), terminal(), keyword()) ::
+          {:ok, :enqueued | :not_sampled | :duplicate} | {:error, atom()}
+  def offer(%__MODULE__{} = queue, terminal, opts \\ []) do
+    opts =
+      Options.validate!(opts, "Eval.Online.offer", [
+        :content,
+        :tools,
+        :trace_context,
+        :response_id
+      ])
+
+    with {:ok, sample, receipt} <- Sample.terminal(terminal, queue.scope),
+         :ok <- continuation_store(queue, receipt),
+         {seed, key} <- identity(queue, sample["run_id"]),
+         :ok <- eligible(queue, seed, key),
+         {:ok, sample} <- Sample.build(sample, queue.scope, opts, queue) do
+      enqueue(queue, key, seed, sample, receipt)
+    end
+  end
+
+  defp continuation_store(%{continuations: false}, {_id, _record, _revision}),
+    do: {:error, :no_continuation_store}
+
+  defp continuation_store(_, _), do: :ok
+
+  defp identity(queue, run_id) do
+    seed =
+      :crypto.hash(
+        :sha256,
+        :erlang.term_to_binary({queue.scope, run_id, queue.evaluator, queue.version})
+      )
+
+    {seed, "eval_" <> Base.url_encode64(seed, padding: false)}
+  end
+
+  defp eligible(queue, <<value::32, _::binary>>, key) do
+    cond do
+      value >= queue.threshold -> {:ok, :not_sampled}
+      :ets.member(queue.table, {:key, key}) -> {:ok, :duplicate}
+      true -> :ok
+    end
+  rescue
+    ArgumentError -> {:error, :unavailable}
+  end
+
+  # The key, slot and work item enter the table atomically. Producers never
+  # put a sample in the GenServer mailbox and cannot leak a partial reservation
+  # if they die. The owner holds the slot until grading and export finish.
+  defp enqueue(queue, key, seed, sample, receipt) do
+    %{table: table, capacity: capacity} = queue
+    order = System.unique_integer([:positive, :monotonic])
+    start = :erlang.phash2(key, capacity)
+
+    Enum.reduce_while(0..(capacity - 1), {:error, :full}, fn offset, _acc ->
+      slot = rem(start + offset, capacity)
+
+      if :ets.insert_new(table, [
+           {{:slot, slot}, key},
+           {{:key, key}, :pending},
+           {{:work, order}, {slot, key, seed, sample, receipt}}
+         ]) do
+        if :ets.insert_new(table, {{:wake, 0}, true}), do: send(queue.owner, :work)
+        {:halt, {:ok, :enqueued}}
+      else
+        if :ets.member(table, {:key, key}),
+          do: {:halt, {:ok, :duplicate}},
+          else: {:cont, {:error, :full}}
+      end
+    end)
+  rescue
+    ArgumentError -> {:error, :unavailable}
+  end
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    table = :ets.new(__MODULE__, [:ordered_set, :public, write_concurrency: true])
+
+    handle = %__MODULE__{
+      owner: self(),
+      table: table,
+      scope: detach(opts[:scope]),
+      evaluator: :binary.copy(opts[:evaluator].name),
+      version: :binary.copy(opts[:version]),
+      threshold: trunc(opts[:sample_rate] * 4_294_967_296),
+      capacity: opts[:capacity],
+      content: opts[:content],
+      max_content_bytes: opts[:max_content_bytes],
+      continuations: opts[:store] != nil
+    }
+
+    poll()
+    {:ok, %{handle: handle, opts: opts, active: nil, seen: :queue.new(), seen_count: 0}}
+  end
+
+  @impl true
+  def format_status(status), do: Map.put(status, :state, %{online_evaluation_queue: true})
+
+  @impl true
+  def handle_call(:handle, _from, state), do: {:reply, state.handle, state}
+
+  @impl true
+  def handle_info(:work, state) do
+    :ets.delete(state.handle.table, {:wake, 0})
+    {:noreply, dispatch(state)}
+  end
+
+  # Recover an insertion whose producer died before delivering the wake-up.
+  def handle_info(:poll, state) do
+    poll()
+    {:noreply, dispatch(state)}
+  end
+
+  def handle_info({ref, disposition}, %{active: {%Task{ref: ref}, slot, key}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish(state, slot, key, disposition)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{active: {%Task{ref: ref}, slot, key}} = state),
+    do: {:noreply, finish(state, slot, key, :remember)}
+
+  def handle_info(_, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_, %{active: {%Task{} = task, _, _}}), do: Task.shutdown(task, :brutal_kill)
+  def terminate(_, _), do: :ok
+
+  defp poll, do: Process.send_after(self(), :poll, @idle_poll_ms)
+
+  defp dispatch(%{active: nil, handle: %{table: table}, opts: opts} = state) do
+    case :ets.next(table, {:work, 0}) do
+      {:work, _} = order ->
+        [{^order, {slot, key, seed, sample, receipt}}] = :ets.take(table, order)
+        task = Task.async(fn -> process_sample(sample, receipt, key, seed, opts) end)
+        %{state | active: {task, slot, key}}
+
+      _ ->
+        state
+    end
+  end
+
+  defp dispatch(state), do: state
+
+  defp finish(state, slot, key, disposition) do
+    table = state.handle.table
+
+    state =
+      if disposition == :release do
+        :ets.delete(table, {:key, key})
+        state
+      else
+        :ets.insert(table, {{:key, key}, :seen})
+        remember(state, key)
+      end
+
+    :ets.delete(table, {:slot, slot})
+    dispatch(%{state | active: nil})
+  end
+
+  defp remember(%{seen_count: count} = state, key) do
+    seen = :queue.in(key, state.seen)
+
+    if count == state.opts[:seen_capacity] do
+      {{:value, old}, seen} = :queue.out(seen)
+      :ets.delete(state.handle.table, {:key, old})
+      %{state | seen: seen}
+    else
+      %{state | seen: seen, seen_count: count + 1}
+    end
+  end
+
+  defp process_sample(sample, receipt, key, seed, opts) do
+    evaluator = opts[:evaluator]
+    version = opts[:version]
+
+    case confirm(sample, receipt, opts) do
+      {:ok, confirmed} ->
+        start = System.monotonic_time()
+
+        case score(confirmed, seed, evaluator, opts) do
+          {:discard, reason} ->
+            discard(confirmed, evaluator, version, reason, opts[:timeout_ms])
+
+          {terminal, grade} ->
+            duration = System.monotonic_time() - start
+
+            Scoring.timed(
+              fn ->
+                Export.result(terminal, evaluator, version, key, grade, duration, opts[:otel])
+              end,
+              opts[:timeout_ms]
+            )
+
+            :remember
+        end
+
+      {:error, reason} ->
+        discard(sample, evaluator, version, reason, opts[:timeout_ms])
+    end
+  end
+
+  defp discard(sample, evaluator, version, reason, timeout) do
+    Scoring.timed(fn -> Export.discard(sample, evaluator, version, reason) end, timeout)
+    :release
+  end
+
+  defp confirm(sample, nil, _opts), do: {:ok, sample}
+
+  defp confirm(sample, receipt, opts) do
+    case Scoring.timed(fn -> Sample.confirm(sample, receipt, opts[:store]) end, opts[:timeout_ms]) do
+      {:ok, result} -> result
+      {:exit, _} -> {:error, :unconfirmed_terminal}
+    end
+  end
+
+  defp score(sample, seed, evaluator, opts) do
+    case opts[:delivery] do
+      :memory -> {sample, Scoring.evaluate(sample, evaluator, opts)}
+      {:durable, jobs, expires_at_ms} -> Durable.evaluate(jobs, expires_at_ms, seed, sample, opts)
+    end
+  end
+
+  @doc false
+  def scoring_options, do: @scoring_options
+
+  @doc false
+  def validate_scoring_options!(opts, label) do
+    Options.check!(is_boolean(opts[:content]), label, :content, "a boolean")
+    range!(opts, :timeout_ms, 1..30_000, label)
+    range!(opts, :max_content_bytes, 1..65_536, label)
+    range!(opts, :judge_max_tokens, 1..4096, label)
+  end
+
+  defp validate_options!(opts) do
+    validate_scoring_options!(opts, @label)
+    scope = opts[:scope]
+
+    Options.check!(
+      is_nil(scope) or Record.text?(scope),
+      @label,
+      :scope,
+      "nil or a bounded identifier"
+    )
+
+    Options.check!(
+      Eval.valid_evaluator?(opts[:evaluator]) and Record.text?(opts[:evaluator].name),
+      @label,
+      :evaluator,
+      "an Eval evaluator with a bounded name"
+    )
+
+    Options.check!(Record.text?(opts[:version]), @label, :version, "a bounded identifier")
+    range!(opts, :capacity, 1..256, @label)
+    range!(opts, :seen_capacity, 1..65_536, @label)
+
+    rate = opts[:sample_rate]
+
+    Options.check!(
+      is_number(rate) and rate >= 0 and rate <= 1,
+      @label,
+      :sample_rate,
+      "a number from 0 to 1"
+    )
+
+    Options.check!(
+      is_nil(opts[:otel]) or is_function(opts[:otel], 1),
+      @label,
+      :otel,
+      "nil or a one-argument exporter"
+    )
+
+    Options.check!(
+      is_nil(opts[:store]) or match?(%Store.Scope{namespace: ^scope}, opts[:store]),
+      @label,
+      :store,
+      "a Store scoped to the queue's namespace"
+    )
+
+    Durable.validate_delivery!(opts[:delivery], scope)
+  end
+
+  defp range!(opts, key, range, label),
+    do:
+      Options.check!(
+        opts[key] in range,
+        label,
+        key,
+        "an integer from #{range.first} to #{range.last}"
+      )
+
+  defp detach(nil), do: nil
+  defp detach(id), do: :binary.copy(id)
+end

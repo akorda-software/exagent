@@ -1,0 +1,504 @@
+defmodule ExAgent.EvalOnlineTest do
+  use ExUnit.Case, async: true
+
+  alias ExAgent.{CheckpointError, Eval, Event, Message, Permissions, RequestError, Server}
+  alias ExAgent.{Session, Store, Tool}
+  alias ExAgent.Eval.Online
+  alias ExAgent.Message.{Part, Usage}
+  alias ExAgent.Models.Test
+  alias ExAgent.Session.Participant
+  alias ExAgent.Test.NativeOTLPReceiver, as: Receiver
+
+  @result [:exagent, :eval, :online, :result]
+  @discard [:exagent, :eval, :online, :discard]
+
+  defmodule Reviewer do
+    @behaviour ExAgent.Model
+    defstruct [:owner, :reply]
+    @impl true
+    def model_name(_), do: "online-test-reviewer"
+    @impl true
+    def system(_), do: "test"
+    @impl true
+    def profile(_), do: %ExAgent.ModelProfile{}
+
+    @impl true
+    def request(model, messages, settings, _) do
+      send(model.owner, {:review, self(), List.last(messages).parts, settings.max_tokens})
+
+      case model.reply do
+        :down ->
+          {:error, %RequestError{provider: :test, reason: "reviewer-private-diagnostic"}}
+
+        :wait ->
+          receive do
+            :release_review -> {:ok, answer("VERDICT: PASS"), model}
+          end
+
+        text ->
+          {:ok, answer(text), model}
+      end
+    end
+
+    defp answer(text) do
+      Message.new_response([%Part.Text{content: text}],
+        finish_reason: :stop,
+        usage: Usage.normalized(%{input_tokens: 9, output_tokens: nil, total_cost: 0.01})
+      )
+    end
+  end
+
+  defmodule FailingSnapshot do
+    def load_agent_snapshot(table, key), do: Store.ETS.load_agent_snapshot(table, key)
+    def save_agent_snapshot(_, _), do: {:error, :save_failed}
+  end
+
+  setup do
+    owner = self()
+    scope = "online-#{System.unique_integer([:positive])}"
+    handler = {__MODULE__, scope}
+
+    :ok =
+      :telemetry.attach_many(handler, [@result, @discard], &__MODULE__.deliver/4, {scope, owner})
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    %{scope: scope}
+  end
+
+  def deliver(event, _, %{scope: scope} = result, {scope, owner}),
+    do: send(owner, {List.last(event), result})
+
+  def deliver(_, _, _, _), do: :ok
+
+  test "a suspended queue admits a bounded number of concurrent offers and remembers duplicates",
+       %{scope: scope} do
+    evaluator = Eval.evaluator("closure", &(&1.result.status == :succeeded))
+    {pid, queue} = queue(scope, evaluator, capacity: 2)
+    :sys.suspend(pid)
+
+    receipts =
+      try do
+        outcomes = Enum.map(1..8, fn _ -> run() end)
+        [first | _] = outcomes
+
+        duplicate =
+          1..16
+          |> Task.async_stream(fn _ -> Online.offer(queue, {:run, first}) end)
+          |> Enum.frequencies()
+
+        assert duplicate == %{{:ok, {:ok, :enqueued}} => 1, {:ok, {:ok, :duplicate}} => 15}
+
+        replies =
+          outcomes
+          |> Task.async_stream(&Online.offer(queue, {:run, &1}))
+          |> Enum.map(fn {:ok, result} -> result end)
+
+        assert Enum.frequencies(replies) == %{
+                 {:ok, :duplicate} => 1,
+                 {:ok, :enqueued} => 1,
+                 {:error, :full} => 6
+               }
+
+        assert {:messages, mailbox} = Process.info(pid, :messages)
+        assert Enum.count(mailbox, &(&1 == :work)) == 1
+        outcomes
+      after
+        :sys.resume(pid)
+      end
+
+    assert_receive {:result, %{label: "pass", grading: nil, id: first}}
+    assert_receive {:result, %{label: "pass", id: second}}
+    refute first == second
+    assert {:ok, :duplicate} = Online.offer(queue, {:run, hd(receipts)})
+    refute_receive {:result, _}
+  end
+
+  test "an active evaluation counts against capacity and does not hold the target", %{
+    scope: scope
+  } do
+    owner = self()
+
+    evaluator =
+      Eval.evaluator("wait", fn _ ->
+        send(owner, {:grading, self()})
+
+        receive do
+          :finish_grading -> true
+        end
+      end)
+
+    {_, queue} = queue(scope, evaluator, capacity: 1)
+    assert {:ok, :enqueued} = Online.offer(queue, {:run, run()})
+    assert_receive {:grading, grader}
+
+    assert {:ok, %ExAgent.Result{status: :succeeded, output: "target-private-answer"}} =
+             next = run()
+
+    assert {:error, :full} = Online.offer(queue, {:run, next})
+    send(grader, :finish_grading)
+    assert_receive {:result, %{label: "pass"}}
+  end
+
+  test "sampling is explicit and the evaluator identity includes scope and version", %{
+    scope: scope
+  } do
+    evaluator = Eval.evaluator("status", fn _ -> true end)
+    outcome = run()
+    {_, disabled} = queue(scope, evaluator, sample_rate: 0.0)
+    assert {:ok, :not_sampled} = Online.offer(disabled, {:run, outcome})
+    {_, one} = queue(scope, evaluator)
+    {_, two} = queue(scope, evaluator, version: "2")
+    assert {:ok, :enqueued} = Online.offer(one, {:run, outcome})
+    assert {:ok, :enqueued} = Online.offer(two, {:run, outcome})
+    assert_receive {:result, %{evaluator_version: "1", id: one_id}}
+    assert_receive {:result, %{evaluator_version: "2", id: two_id}}
+    refute one_id == two_id
+
+    owner = self()
+
+    {_, other} =
+      queue("other-" <> scope, evaluator, otel: fn logs -> send(owner, {:other, logs}) end)
+
+    assert {:ok, :enqueued} = Online.offer(other, {:run, outcome})
+    assert_receive {:other, logs}
+    other_id = logs |> record() |> attributes() |> Map.fetch!("exagent.evaluation.id")
+    refute other_id == %{"stringValue" => one_id}
+  end
+
+  test "default content never reaches the reviewer or exports", %{scope: scope} do
+    owner = self()
+
+    {_, queue} =
+      queue(scope, judge("VERDICT: PASS"), otel: fn log -> send(owner, {:otel, log}) end)
+
+    assert {:ok, :enqueued} =
+             Online.offer(queue, {:run, run()},
+               content: %{
+                 input: "private-input",
+                 output: "private-output",
+                 transcript: "private-tool"
+               }
+             )
+
+    assert_receive {:result, %{score: nil, label: "skip", error: nil, grading: nil} = result}
+    assert_receive {:otel, logs}
+    refute_receive {:review, _, _, _}
+    refute inspect(result) =~ "private-"
+    refute Jason.encode!(logs) =~ "private-"
+  end
+
+  test "judge receives only authorized text and keeps its budget and usage separate", %{
+    scope: scope
+  } do
+    evaluator = judge("reason-private-details\nVERDICT: PASS")
+    {_, queue} = queue(scope, evaluator, content: true, judge_max_tokens: 64)
+    assert {:ok, target} = outcome = run()
+
+    assert {:ok, :enqueued} =
+             Online.offer(queue, {:run, outcome},
+               content: %{output: "allowed-answer", input: "allowed-task"}
+             )
+
+    assert_receive {:review, _, parts, 64}
+    assert %Part.User{content: prompt} = List.last(parts)
+    assert prompt =~ "allowed-answer"
+    assert prompt =~ "allowed-task"
+    refute prompt =~ "target-private"
+
+    assert_receive {:result,
+                    %{
+                      score: 1.0,
+                      label: "pass",
+                      error: nil,
+                      grading: %{
+                        "input_tokens" => 9,
+                        "output_tokens" => nil,
+                        "input_coverage" => "complete",
+                        "output_coverage" => "unknown",
+                        "requests" => 1,
+                        "request_coverage" => "complete",
+                        "quality" => "normalized"
+                      }
+                    } = result}
+
+    assert target.request_count == 1
+    refute inspect(result) =~ "reason-private"
+    refute inspect(result) =~ "allowed-answer"
+    refute_receive {:review, _, _, _}
+  end
+
+  test "a down judge and invalid verdict are grading failures without another model request", %{
+    scope: scope
+  } do
+    for reply <- [:down, "not a verdict"] do
+      {_, queue} = queue(scope, judge(reply), content: true)
+      assert {:ok, target} = outcome = run()
+
+      assert {:ok, :enqueued} =
+               Online.offer(queue, {:run, outcome}, content: %{output: "approved"})
+
+      assert_receive {:review, _, _, _}
+
+      assert_receive {:result,
+                      %{score: nil, error: "evaluator_failed", grading: grading} = result}
+
+      assert grading["requests"] == 1
+      assert target.status == :succeeded
+      refute inspect(result) =~ "reviewer-private-diagnostic"
+      refute_receive {:review, _, _, _}
+    end
+  end
+
+  test "a blocked judge times out with unknown usage and the slot is released", %{scope: scope} do
+    {_, queue} = queue(scope, judge(:wait), capacity: 1, content: true, timeout_ms: 200)
+    assert {:ok, :enqueued} = Online.offer(queue, {:run, run()}, content: %{output: "ok"})
+    assert_receive {:review, reviewer, _, _}
+    monitor = Process.monitor(reviewer)
+
+    assert_receive {:result,
+                    %{
+                      error: "timeout",
+                      grading: %{"requests" => nil, "request_coverage" => "unknown"}
+                    }},
+                   1_000
+
+    assert_receive {:DOWN, ^monitor, :process, ^reviewer, _}
+    assert {:ok, :enqueued} = offer_until_idle(queue, {:run, run()})
+    assert_receive {:result, %{label: "skip"}}
+  end
+
+  test "exports a correlated OTLP log and safe tool identity from a real Server terminal", %{
+    scope: scope
+  } do
+    {:ok, receiver} = Receiver.start_link()
+    url = "http://127.0.0.1:#{Receiver.port(receiver)}/v1/logs"
+    evaluator = Eval.tool_called("lookup", times: 1, status: :succeeded)
+
+    {_, queue} =
+      queue(scope, evaluator, otel: fn logs -> Req.post!(url, json: logs, retry: false) end)
+
+    server = start_supervised!({Server, agent: tool_agent(self()), namespace: scope})
+
+    assert {:ok, %ExAgent.Result{run_id: run_id, output: "target-private-answer"}} =
+             Server.chat(server, "target-private-task")
+
+    assert_receive :target_effect
+    assert {:ok, %{items: events}} = Server.events_since(server, nil)
+    assert %Event{} = terminal = Enum.find(events, &(&1.type == :run_finished))
+    evidence = Enum.filter(events, &(&1.type == :tool_call_finished))
+    assert [%{payload: %{tool: "lookup", call_ref: call_ref}}] = evidence
+
+    span = :otel_tracer.from_remote_span(257, 127, 1)
+    token = :otel_ctx.attach(:otel_tracer.set_current_span(%{}, span))
+
+    try do
+      assert {:ok, :enqueued} =
+               Online.offer(queue, {:server, terminal}, tools: {:complete, evidence})
+    after
+      :otel_ctx.detach(token)
+    end
+
+    assert_receive {:result,
+                    %{
+                      run_id: ^run_id,
+                      score: 1.0,
+                      tools: [%{"tool" => "lookup", "call_ref" => ^call_ref}]
+                    } = result}
+
+    assert_receive {:native_otlp_request, ^receiver, handler,
+                    %{method: :POST, path: "/v1/logs", body: body}},
+                   2_000
+
+    Receiver.reply(handler, 200, "{}")
+
+    log = body |> Jason.decode!() |> record()
+    assert log["eventName"] == "gen_ai.evaluation.result"
+    assert log["traceId"] == Base.encode16(<<257::128>>, case: :lower)
+    assert log["spanId"] == Base.encode16(<<127::64>>, case: :lower)
+    assert log["flags"] == 1
+    assert attributes(log)["gen_ai.evaluation.score.value"] == %{"doubleValue" => 1.0}
+    assert attributes(log)["gen_ai.evaluation.name"] == %{"stringValue" => "tool_called:lookup"}
+    assert body =~ call_ref
+    refute body =~ "provider-private-id"
+    refute body =~ "target-private"
+    refute inspect(result) =~ "target-private"
+    refute_receive :target_effect
+  end
+
+  test "rejects a Server checkpoint failure and accepts a confirmed stream terminal", %{
+    scope: scope
+  } do
+    {_, queue} = queue(scope, Eval.evaluator("finished", &(&1.result.status == :succeeded)))
+
+    server =
+      start_supervised!(
+        {Server, agent: target(), namespace: scope, store: {FailingSnapshot, ExAgent.Store.ETS}}
+      )
+
+    assert {:error, %CheckpointError{}} = error = Server.chat(server, "private")
+    assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, error})
+    assert {:ok, %{items: events}} = Server.events_since(server, nil)
+    terminal = Enum.find(events, &(&1.type == :run_failed))
+    assert terminal.payload.persistence.status == :unconfirmed
+    assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, terminal})
+
+    assert {:error, :scope_mismatch} =
+             Online.offer(queue, {:server, %{terminal | namespace: "other"}})
+
+    assert {:result, result} = target() |> ExAgent.run_stream("private") |> Enum.at(-1)
+    assert {:ok, :enqueued} = Online.offer(queue, {:run, {:ok, result}})
+    assert_receive {:result, %{run_id: id, label: "pass"}} when id == result.run_id
+  end
+
+  test "waits for exact C7 evidence and an acknowledged Session turn without replay", %{
+    scope: scope
+  } do
+    store = Store.scoped({Store.ETS, Store.ETS}, scope)
+    {_, queue} = queue(scope, Eval.tool_called("lookup"), store: store)
+    permissions = Permissions.new!(default: :ask)
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: tool_agent(self()),
+         agent_id: "conversation",
+         namespace: scope,
+         store: store,
+         continuation: continuation()}
+      )
+
+    session =
+      start_supervised!(
+        {Session,
+         namespace: scope,
+         store: store,
+         participants: [Participant.new(id: "worker", kind: :agent, ref: server)],
+         continuations: %{"worker" => %{store: store, id: "conversation"}}}
+      )
+
+    assert {:ok, "worker"} = Session.start(session)
+
+    assert {:ok, %{status: :paused, continuation: ref}} =
+             pause =
+             Server.chat(server, "target-private-task", permissions: permissions)
+
+    assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, pause})
+    assert {:ok, :enqueued} = Online.offer(queue, {:continuation, ref})
+    assert_receive {:discard, %{reason: :unconfirmed_terminal}}
+    refute_receive :target_effect, 20
+
+    {:ok, %{record: record}} = Server.continuation(server)
+    [{id, approval}] = Map.to_list(record["execution"]["progress"]["approvals"])
+
+    assert {:ok, _} =
+             ExAgent.Test.Review.server_decide(server, :approve,
+               record_id: record["record_id"],
+               revision: record["revision"],
+               operation_id: "allow",
+               approval_id: id,
+               payload_hash: approval["payload_hash"],
+               actor: :host,
+               authorize: fn :host, :approve, _ -> {:ok, "host"} end
+             )
+
+    assert {:ok, %{status: :succeeded, continuation: final_ref}} =
+             Server.resume(server, permissions: permissions)
+
+    assert_receive :target_effect
+    assert {:ok, %{reference: witness}} = Session.continuation(session, "worker")
+
+    assert {:error, :unconfirmed_terminal} =
+             Online.offer(
+               queue,
+               {:session, {:error, :result_unconfirmed}, {:continuation, witness}}
+             )
+
+    assert {:ok, _, _} =
+             reply =
+             Session.complete_turn(session, "worker", witness, fn _ -> %{"done" => true} end)
+
+    assert {:ok, :enqueued} = Online.offer(queue, {:session, reply, {:continuation, witness}})
+
+    assert_receive {:result,
+                    %{
+                      label: "pass",
+                      source: "session",
+                      tools_complete: false,
+                      tools: [%{"tool" => "lookup"}]
+                    }}
+
+    assert {:ok, :duplicate} = Online.offer(queue, {:continuation, final_ref})
+    refute_receive :target_effect
+  end
+
+  defp target, do: ExAgent.new(model: %Test{label: "target-private-answer"})
+  defp run, do: ExAgent.run(target(), "target-private-task")
+
+  defp judge(reply) do
+    Eval.judge(model: %Reviewer{owner: self(), reply: reply}, criteria: "criterion")
+  end
+
+  defp queue(scope, evaluator, opts \\ []) do
+    opts =
+      Keyword.merge([scope: scope, evaluator: evaluator, version: "1", sample_rate: 1.0], opts)
+
+    pid = start_supervised!({Online, opts}, id: make_ref())
+    {pid, Online.handle(pid)}
+  end
+
+  defp tool_agent(owner) do
+    tool =
+      Tool.new(
+        name: "lookup",
+        parameters_json_schema: %{"type" => "object"},
+        takes_ctx: false,
+        call: fn _ ->
+          send(owner, :target_effect)
+          "target-private-tool-result"
+        end
+      )
+
+    call = %Part.ToolCall{
+      tool_name: "lookup",
+      tool_call_id: "provider-private-id",
+      args: %{"value" => "target-private-args"}
+    }
+
+    ExAgent.new(
+      model: %Test{script: [{:tool_calls, [call]}, "target-private-answer"]},
+      tools: [tool]
+    )
+  end
+
+  defp continuation do
+    %{
+      durability: :ephemeral,
+      lease_ms: 60_000,
+      expires_at: nil,
+      definition: %{"id" => "agent", "version" => "1"},
+      policy: %{"id" => "policy", "version" => "1"},
+      model_ref: %{"id" => "model", "version" => "1"},
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => n} -> {:ok, %{model | index: n}} end
+      }
+    }
+  end
+
+  defp offer_until_idle(queue, terminal, attempts \\ 20)
+  defp offer_until_idle(_, _, 0), do: {:error, :full}
+
+  defp offer_until_idle(queue, terminal, attempts) do
+    case Online.offer(queue, terminal) do
+      {:error, :full} ->
+        Process.sleep(5)
+        offer_until_idle(queue, terminal, attempts - 1)
+
+      other ->
+        other
+    end
+  end
+
+  defp record(%{"resourceLogs" => [%{"scopeLogs" => [%{"logRecords" => [log]}]}]}), do: log
+  defp attributes(log), do: Map.new(log["attributes"], &{&1["key"], &1["value"]})
+end

@@ -1601,6 +1601,27 @@ los scores con etiquetas humanas por caso o por `{caso, intento}` y devuelve `{:
 tn, fn, tpr, tnr, balanced_accuracy, tpr_interval, tnr_interval, abstained, grading_errors,
 unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unknown_labels, _}}`.
 
+*Evaluación muestreada.* `Eval.Online` recibe un terminal confirmado del host.
+Run y Server ofrecen el resultado. Session añade el acuse de su turno. Para
+C7, el worker coteja ID, run y revisión con el Store del ámbito y exige
+un cierre sin efectos abiertos. La evaluación solo lee ese registro.
+La admisión local reserva una plaza y la clave de deduplicación en una
+operación ETS. La capacidad incluye la tarea activa. Los recibos recientes
+forman una ventana acotada. La identidad reúne ámbito, run, evaluador y versión.
+El evaluador recibe un estado terminal y observaciones de tool con nombre
+declarado y `call_ref`. El texto se toma solo de los campos autorizados por el
+host. El juez tiene plazo, un intento y límite de salida propios. Sus
+contadores se publican en `grading` con cobertura y calidad.
+
+Opcionalmente `Jobs.Durable` admite el dato observado con una identidad
+derivada de la misma clave y de la caducidad fija de la versión. El evaluador
+se resuelve en el worker del host. Una transacción limita la entrega a un
+job abierto por worker y ámbito, también tras reiniciar la cola.
+El resultado confirmado alimenta
+`[:exagent, :eval, :online, :result]` y el LogRecord OTLP
+`gen_ai.evaluation.result`. La correlación conserva solo IDs del span.
+La reapertura de la cola puede volver a exportar el mismo ID de evento.
+
 **Invariantes y guards.**
 - El uso del hijo se registra una sola vez, en el ledger de los ancestros. La tool delegada no devuelve uso. Motivo: evitar la doble suma.
 - Las opciones del hijo solo pueden restringir. `run_child` fija la ascendencia después de aplicar las opciones y un builder no puede sustituir el ámbito. Motivo: un delegado no puede ampliar la autoridad de sus ancestros.
@@ -1870,6 +1891,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Evaluación de terminales de producción
+
+- **Problema.** `Eval.run/3` vuelve a ejecutar el objetivo. Un evaluador en `after_run` ocupa el plazo de observación del terminal.
+- **Decisión.** Admitir el acuse del host en una cola acotada por ámbito y versión. El worker coteja el cierre de C7, evalúa evidencia proyectada y emite un resultado sin texto.
+- **Alternativas.** Un hook del loop observa intentos antes del acuse de Server y Session. Un cast por terminal acumula mensajes si se detiene el dueño. Una plaza ETS y una clave atómicas limitan la admisión.
+- **Impacto y migración.** Integración optativa. El host ofrece resultados de su ruta de confirmación. La autorización de texto se da por oferta. Con Jobs, la caducidad de admisión forma parte de la configuración versionada.
+- **Evidencia.** `eval_online_test.exs` prueba los cuatro orígenes, saturación, presupuesto y exportación OTLP/HTTP por loopback. `eval_online_durable_test.exs` prueba recuperación sin otro intento de juez sobre PostgreSQL 17.4. La receta se ejecuta desde el Markdown.
 
 ### 2026-11-25 — Entrega por demanda y recuperación del chat
 

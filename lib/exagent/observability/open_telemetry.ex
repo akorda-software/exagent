@@ -191,6 +191,45 @@ defmodule ExAgent.Observability.OpenTelemetry do
     end
   end
 
+  @doc false
+  # A terminal can be evaluated after its span closed or in another VM.
+  # Only the portable IDs cross that boundary, without a tracer or baggage.
+  def trace_identifiers(%Context{native: native}) do
+    safely(:context, nil, fn ->
+      span = :otel_tracer.current_span_ctx(native)
+
+      if :otel_span.is_valid(span) do
+        hex = :otel_span.hex_span_ctx(span)
+
+        %{
+          "trace_id" => hex.otel_trace_id,
+          "span_id" => hex.otel_span_id,
+          "flags" => if(hex.otel_trace_flags == "01", do: 1, else: 0)
+        }
+      end
+    end)
+  end
+
+  def trace_identifiers(_), do: nil
+
+  @doc false
+  def valid_trace_identifiers?(nil), do: true
+
+  def valid_trace_identifiers?(%{"trace_id" => trace, "span_id" => span, "flags" => flags} = ids) do
+    map_size(ids) == 3 and flags in [0, 1] and valid_hex_id?(trace, 16) and valid_hex_id?(span, 8)
+  end
+
+  def valid_trace_identifiers?(_), do: false
+
+  defp valid_hex_id?(hex, size) when is_binary(hex) and byte_size(hex) == 2 * size do
+    case Base.decode16(hex, case: :lower) do
+      {:ok, bytes} -> :binary.decode_unsigned(bytes) > 0
+      :error -> false
+    end
+  end
+
+  defp valid_hex_id?(_, _), do: false
+
   @doc "Run a function under a captured context, restoring the caller even on exceptions."
   def with_context(nil, fun), do: fun.()
 
