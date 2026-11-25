@@ -67,6 +67,10 @@ defmodule ExAgent.MixProject do
       {:idna, "~> 8.0", optional: true},
       {:ecto, "~> 3.14 and >= 3.14.3"},
       {:telemetry, "~> 1.0"},
+      # Optional host integrations: the MCP server Plug and Telemetry.Metrics
+      # definitions compile only when the application brings these packages.
+      {:plug, "~> 1.18", optional: true},
+      {:telemetry_metrics, "~> 1.1", optional: true},
       # Instrumentation is opt-in; the application owns its SDK and exporter.
       {:opentelemetry_api, "~> 1.5", optional: true},
       # Keep the optional compile-order edge when a host supplies the SDK.

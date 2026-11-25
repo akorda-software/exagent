@@ -7,7 +7,7 @@ publicación anteriores están en el
 
 ## Conjunto actual
 
-Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 45
+Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 48
 paquetes Hex, sin dependencias Git o de path ni overrides.
 
 | Paquete | Requisito | Lock | Alcance | Motivo del mínimo publicado |
@@ -21,6 +21,8 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | idna | `~> 8.0`, opcional | 8.0.0 | transitiva vía JSV | CVE-2026-117678. JSV acepta versiones anteriores; el requisito opcional fija la resolución del consumidor cuando IDNA está en el grafo. |
 | ecto | `~> 3.14 and >= 3.14.3` | 3.14.3 | runtime | Excluye las versiones afectadas por GHSA-cxjx-vmm2-qr8r. |
 | telemetry | `~> 1.0` | 1.4.3 | runtime | — |
+| plug | `~> 1.18`, opcional | 1.20.4 | host | Servidor MCP como Plug (Streamable HTTP); sólo compila si la aplicación trae Plug. |
+| telemetry_metrics | `~> 1.1`, opcional | 1.2.0 | host | Definiciones de `ExAgent.Telemetry.metrics/0`; sólo compila si la aplicación lo trae. |
 | opentelemetry_api | `~> 1.5`, opcional | 1.5.0 | host | Instrumentación opt-in. |
 | opentelemetry | `~> 1.7`, opcional, `runtime: false` | 1.7.0 | host | Orden de compilación cuando el host aporta el SDK. |
 | opentelemetry_api_experimental | `~> 0.6.0`, opcional, `runtime: false` | 0.6.0 | host | Adapter de métricas con las aridades públicas 0.6. |
