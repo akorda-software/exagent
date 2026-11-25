@@ -24,11 +24,17 @@ defmodule ExAgent.Run.Steering do
         %Part.User{content: text, timestamp: now}
       end
 
-    history = state.messages ++ [%Request{run_id: state.run_id, timestamp: now, parts: parts}]
+    updated =
+      Run.append_message(state, %Request{run_id: state.run_id, timestamp: now, parts: parts})
 
     with :ok <- check_inputs(state, batch),
-         :ok <- Retention.check(history, state.max_history_bytes, :history) do
-      state = %{state | messages: history}
+         :ok <-
+           Retention.check_bytes(
+             Retention.history_bytes(updated.messages),
+             state.max_history_bytes,
+             :history
+           ) do
+      state = updated
 
       Run.protect(state, fn ->
         state = Result.progress(state)

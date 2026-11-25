@@ -61,12 +61,7 @@ defmodule ExAgent.ModelProfile do
 
   defp images_required?(messages, params) do
     Enum.any?(params.function_tools, &match?(%ExAgent.Tool{result_mode: :multimodal}, &1)) or
-      Enum.any?(messages, fn msg ->
-        Enum.any?(
-          msg.parts,
-          &match?(%ExAgent.Message.Part.ToolReturn{content: %ExAgent.Tool.Content{}}, &1)
-        )
-      end)
+      ExAgent.Retention.image_returns?(messages)
   end
 
   defp supports_images?(%__MODULE__{} = profile), do: profile.supports_image_tool_results == true

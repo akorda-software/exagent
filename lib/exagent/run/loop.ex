@@ -49,8 +49,13 @@ defmodule ExAgent.Run.Loop do
       end
 
     case admission do
-      :ok -> state |> prepare_inventory() |> advance()
-      {:error, reason} -> Run.fail(state, reason)
+      :ok ->
+        Retention.with_history_cache(state.messages, fn ->
+          state |> prepare_inventory() |> advance()
+        end)
+
+      {:error, reason} ->
+        Run.fail(state, reason)
     end
   end
 

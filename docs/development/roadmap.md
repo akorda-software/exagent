@@ -44,6 +44,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `server_history_page_test.exs`, `conversations_cluster_test.exs`, la prueba
   de dos lectores del chat generado y la VM sin Ecto. Los hosts deben aplicar
   el filtro de linaje a las vistas que ya generaron.
+  Seguimiento en `incremental_totals_test.exs`: sumas por ancestro, precios
+  idénticos al fold histórico, seis fixtures C7 y controles de recorridos.
+  A 50/200/800 pasos, unas 25k reducciones por paso. Persisten el coste de
+  materializar la lista pública y el de las sumas sensibles al orden.
+  [Medidas offline y límites](../guides/observability.md#offline-load-measurements).
+
 - **Tools en Bedrock Converse (ola 6).** Evaluación offline cerrada con rechazo
   del perfil en ReqLLM 1.31.0. `req_llm_bedrock_test.exs` verifica SigV4, ida
   y vuelta individual con Claude 3 Haiku, pérdida de sobre, identidad y

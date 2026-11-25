@@ -11,6 +11,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Long runs now index settled usage, history size, image presence and omitted
+  payloads. Context-free live tools can avoid copying the conversation. The
+  ledger preserves historical floating-point prices and C7 receipt encoding.
+  [50, 200 and 800-step measurements](guides/observability.md#offline-load-measurements)
+
 - Long runs release earlier step frames and model cursors after use. Settled
   requests keep their priced usage per ancestor, and synchronous tool batches
   skip progress projections when there is no sink. [Offline load measurements](guides/observability.md#offline-load-measurements)

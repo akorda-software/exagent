@@ -4,6 +4,7 @@ defmodule ExAgent.Retention do
 
   @usage_bytes 4096
   @control_bytes 65_536
+  @history_cache {__MODULE__, :history_cache}
 
   def max_measurement, do: 18_446_744_073_709_551_615
   def usage_bytes, do: @usage_bytes
@@ -13,7 +14,10 @@ defmodule ExAgent.Retention do
   def limit?(n), do: is_integer(n) and n > 0 and n <= 67_108_864
 
   def check(value, limit, boundary) do
-    size = bytes(value)
+    check_bytes(bytes(value), limit, boundary)
+  end
+
+  def check_bytes(size, limit, boundary) do
     if size <= limit, do: :ok, else: {:error, error(boundary, size, limit)}
   end
 
@@ -29,6 +33,13 @@ defmodule ExAgent.Retention do
   def content_omitted?(marker), do: not is_nil(marker)
 
   def executable?(messages) do
+    case Process.get(@history_cache) do
+      {^messages, _, _, ok} when is_boolean(ok) -> ok
+      _ -> scan_executable?(messages)
+    end
+  end
+
+  defp scan_executable?(messages) do
     Enum.all?(messages, fn message ->
       is_nil(Map.get(message, :payload_omitted)) and
         not omitted_usage?(Map.get(message, :usage)) and
@@ -41,6 +52,77 @@ defmodule ExAgent.Retention do
 
   defp omitted_usage?(%Usage{payload_omitted: marker}), do: not is_nil(marker)
   defp omitted_usage?(_), do: false
+
+  # The cache is local to this attempt's process. Every lookup compares the
+  # actual immutable list, so hooks, recovery, nested runs and direct Model
+  # callers cannot reuse a verdict for different content.
+  def with_history_cache(messages, fun) do
+    previous = Process.put(@history_cache, history_entry(messages))
+
+    try do
+      fun.()
+    after
+      if previous, do: Process.put(@history_cache, previous), else: Process.delete(@history_cache)
+    end
+  end
+
+  def history_bytes(messages) do
+    case Process.get(@history_cache) do
+      {^messages, size, _, _} -> size
+      _ -> bytes(messages)
+    end
+  end
+
+  def image_returns?(messages) do
+    case Process.get(@history_cache) do
+      {^messages, _, images, _} -> images
+      _ -> scan_images?(messages)
+    end
+  end
+
+  def append_message(messages, message) do
+    appended = messages ++ [message]
+
+    case Process.get(@history_cache) do
+      nil ->
+        :ok
+
+      {^messages, size, images, ok} ->
+        executable =
+          case ok do
+            true -> safe_executable([message])
+            other -> other
+          end
+
+        Process.put(
+          @history_cache,
+          {appended, appended_bytes(size, message), images or scan_images?([message]), executable}
+        )
+
+      _ ->
+        Process.put(@history_cache, history_entry(appended))
+    end
+
+    appended
+  end
+
+  defp history_entry(messages) do
+    {messages, bytes(messages), scan_images?(messages), safe_executable(messages)}
+  end
+
+  # Adapters can return malformed parts. Preserve any exception at the
+  # original executable-history boundary, not while indexing a response.
+  defp safe_executable(messages) do
+    scan_executable?(messages)
+  rescue
+    _ -> :unchecked
+  end
+
+  defp scan_images?(messages) do
+    Enum.any?(messages, fn msg ->
+      Enum.any?(msg.parts, &match?(%Part.ToolReturn{content: %ExAgent.Tool.Content{}}, &1))
+    end)
+  end
 
   # A rejected response has no executable calls/continuation. Its usage is
   # accounted independently; never preserve the oversized original in an error.
@@ -286,19 +368,32 @@ defmodule ExAgent.Retention do
   # 8 MiB bound. Keep a stable 64 KiB durable ceiling; actual batch/tree capacity
   # is still checked before dispatch, independently of this retention ceiling.
   def durable_slots(messages, response, run_id, history_limit, payload_limit),
-    do: slots(messages, response, run_id, history_limit, min(payload_limit, 65_536))
+    do: slots(messages, response, run_id, history_limit, slot_limit(10, payload_limit))
+
+  def slot_limit(version, limit) when version in [10, 11], do: min(limit, 65_536)
+  def slot_limit(_, limit), do: limit
 
   # Each call owns a deterministic serialized slot, independent of completion
   # order. The outer Request/list overhead is charged before admitting effects.
   def slots(messages, response, run_id, history_limit, payload_limit) do
+    size = appended_bytes(bytes(messages), response)
+    slots_for_size(size, response, run_id, history_limit, payload_limit)
+  end
+
+  # A proper non-empty list of message structs shares one ETF version byte,
+  # LIST_EXT header and NIL_EXT tail. An element has no nested version byte.
+  def appended_bytes(2, message), do: bytes([message])
+  def appended_bytes(size, message), do: size + bytes(message) - 1
+
+  def slots_for_size(response_history_bytes, response, run_id, history_limit, payload_limit) do
     calls = Response.tool_calls(response)
-    base = messages ++ [response]
     request = %Request{parts: [], run_id: run_id, timestamp: DateTime.utc_now()}
 
     if calls == [] do
-      with :ok <- check(base, history_limit, :history), do: {:ok, payload_limit}
+      with :ok <- check_bytes(response_history_bytes, history_limit, :history),
+           do: {:ok, payload_limit}
     else
-      base_bytes = bytes(base ++ [request])
+      base_bytes = appended_bytes(response_history_bytes, request)
       call_count = length(calls)
       history_slot = div(history_limit - base_bytes, call_count)
 

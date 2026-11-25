@@ -542,21 +542,13 @@ defmodule ExAgent.Run.ModelRequest do
   # which after-model hooks cannot turn into a tool batch or foreign thinking):
   # history, after-model hooks, checkpoint and the next stage of the loop.
   defp accepted(state, response, accounting, source) do
-    confirmed_messages = state.messages
+    prefix = state
 
     with {:ok, response} <- identify_calls(response),
          :ok <- Retention.check(response, state.max_payload_bytes, :response),
-         {:ok, slot} <-
-           response_slots(
-             state,
-             state.messages,
-             response,
-             state.run_id,
-             state.max_history_bytes,
-             state.max_payload_bytes
-           ) do
-      state = %{state | tool_return_bytes: slot}
-      state = %{state | messages: Run.append(state.messages, response)}
+         appended = Run.append_message(state, response),
+         {:ok, slot} <- response_slots(appended, response) do
+      state = %{appended | tool_return_bytes: slot}
       state = Result.progress(state)
 
       case accounting do
@@ -571,7 +563,7 @@ defmodule ExAgent.Run.ModelRequest do
                        Run.build_context(state),
                        source == :supplied
                      ),
-                   do: effective_response(transformed, response, state)
+                   do: effective_response(transformed, response, state, prefix)
 
             case effective do
               {:ok, effective, transformed} ->
@@ -597,7 +589,7 @@ defmodule ExAgent.Run.ModelRequest do
                           Run.fail(
                             %{
                               transformed
-                              | messages: confirmed_messages,
+                              | messages: prefix.messages,
                                 pending_response: pending
                             },
                             reason
@@ -633,34 +625,38 @@ defmodule ExAgent.Run.ModelRequest do
 
   # The hooks control the parts, never the provider's reported bill, finish
   # reason or identity; the effective response is bounded again.
-  defp effective_response(original, original, confirmed), do: {:ok, original, confirmed}
+  defp effective_response(original, original, confirmed, _prefix), do: {:ok, original, confirmed}
 
-  defp effective_response(%Response{} = response, original, confirmed) do
+  defp effective_response(%Response{} = response, original, confirmed, prefix) do
     with {:ok, response} <- identify_calls(response),
          response = %{response | usage: original.usage, finish_reason: original.finish_reason},
-         messages = List.replace_at(confirmed.messages, -1, response),
-         :ok <- Retention.check(messages, confirmed.max_history_bytes, :hook),
-         :ok <- Retention.check(response, confirmed.max_payload_bytes, :response),
-         {:ok, slot} <-
-           response_slots(
-             confirmed,
-             Enum.drop(messages, -1),
-             response,
-             confirmed.run_id,
+         appended = Run.append_message(prefix, response),
+         updated = %{confirmed | messages: appended.messages},
+         :ok <-
+           Retention.check_bytes(
+             Retention.history_bytes(updated.messages),
              confirmed.max_history_bytes,
-             confirmed.max_payload_bytes
-           ) do
-      {:ok, response, Result.progress(%{confirmed | messages: messages, tool_return_bytes: slot})}
+             :hook
+           ),
+         :ok <- Retention.check(response, confirmed.max_payload_bytes, :response),
+         {:ok, slot} <- response_slots(updated, response) do
+      {:ok, response, Result.progress(%{updated | tool_return_bytes: slot})}
     else
       {:error, {:retention_limit_exceeded, _}} = error -> error
       _ -> {:error, :invalid_model_response_transform}
     end
   end
 
-  defp response_slots(state, messages, response, run_id, history_limit, payload_limit) do
-    if state.continuation_version in [10, 11],
-      do: Retention.durable_slots(messages, response, run_id, history_limit, payload_limit),
-      else: Retention.slots(messages, response, run_id, history_limit, payload_limit)
+  defp response_slots(state, response) do
+    payload_limit = Retention.slot_limit(state.continuation_version, state.max_payload_bytes)
+
+    Retention.slots_for_size(
+      Retention.history_bytes(state.messages),
+      response,
+      state.run_id,
+      state.max_history_bytes,
+      payload_limit
+    )
   end
 
   def request_failed(

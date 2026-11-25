@@ -151,7 +151,7 @@ defmodule ExAgent.Run.Result do
       measurement: :erlang_external_term,
       data_bytes:
         Retention.bytes(if(result.plan, do: Map.put(data, :plan, result.plan), else: data)),
-      history_bytes: Retention.bytes(result.messages),
+      history_bytes: Retention.history_bytes(result.messages),
       max_history_bytes: state.max_history_bytes,
       max_payload_bytes: state.max_payload_bytes,
       control_reserve_bytes: Retention.control_bytes()

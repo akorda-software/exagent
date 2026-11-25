@@ -157,7 +157,9 @@ La visión pública de capas y responsabilidades está en
 
 Cada paso devuelve al driver el estado para la siguiente iteración después de
 cerrar su petición y sus protecciones. El ledger conserva por operación cerrada
-el recibo de contabilidad y el uso de cada ancestro. El lote proyecta progreso
+el recibo de contabilidad y el uso de cada ancestro. Mantiene un acumulado por
+ancestro y añade las peticiones aún abiertas al consultar. El índice de
+retención liga sus medidas al historial inmutable del intento. El lote proyecta progreso
 solo si hay un consumidor. El coste de los recorridos del historial y del ledger
 se mide con la [sonda de carga](../guides/observability.md#offline-load-measurements).
 
@@ -1710,6 +1712,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Acumular uso con la misma representación publicada
+
+- **Problema.** En 800 pasos, cada consulta del ledger volvía a valorar operaciones ya cerradas. Las comprobaciones del historial también recorrían prefijos confirmados.
+- **Decisión.** Mantener por ancestro el uso cerrado y los IDs abiertos. Para importes no negativos, probar exactitud sobre una rejilla binaria común. Si la suma supera la precisión garantizada, reproducir el subtotal en el orden histórico, con una entrada de caché por proceso y revisión. La omisión y la identidad por la izquierda preservan el fold completo. La restauración reconstruye los índices desde las operaciones validadas.
+- **Alternativas.** Decimal, suma compensada o redondeo a céntimos pueden producir un resultado distinto del fold IEEE publicado. La lista cronológica sigue siendo necesaria para modelos y hooks.
+- **Impacto y migración.** Optimización interna. La serialización C7 y los importes públicos mantienen su representación y no requieren migración.
+- **Evidencia.** Igualdad de bytes en 200 peticiones con precios exactos, decimales, magnitudes mixtas y cero con signo, y restauración de seis ledgers 2.3. El índice de historial se contrasta con el tamaño ETF completo. Sonda offline en 50, 200 y 800 pasos.
 
 ### 2026-11-25 — Liberación de estado por paso y petición
 

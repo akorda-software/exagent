@@ -23,25 +23,34 @@ raised the text run to 122 µs and 17.5k reductions. Handler IO adds its own cos
 | ETS / Frame3 | 1,000 snapshot save/load pairs at concurrency 32 took 27 µs per pair. 32 full pause/decide/resume cycles at concurrency eight took 17.8 ms per cycle. The table retained 1,032 records with 1.44 MB of JSON. Store lifetime and host cleanup determine how many independent records accumulate. |
 | 1,000 MCP sessions | At capacity the next initialize returned `:capacity`. The owner used 230 kB plus 43 kB of referenced binaries. After closing all sessions and collecting garbage it used 2.8 kB with zero referenced binary bytes. |
 
-The long-run fixture starts with 128 × 8 KiB messages, rotates a private
-64 KiB model cursor each request and runs 200 tools across 201 steps.
-At step 201, history occupied 2.25 MB. With the same probe before and after
-the driver and ledger changes, the run stack fell from 6,295 to 96 words,
-run process memory from 6.67 to 0.37 MB, run-referenced binaries from
-14.98 to 2.00 MB, and ledger-referenced binaries from 13.05 MB to 7.2 kB.
-The ledger heap grew to 0.97 MB including settled per-ancestor usage.
-Wall time fell from 2.38 to 0.89 s and VM reductions from 505M to 302M.
-A separate eight-tool batch with unobserved progress and 512 prior messages
-went from 4.23 to 3.28 ms after skipping unused result projections.
+The `long` scenario starts with 128 × 8 KiB messages, rotates a private
+64 KiB model cursor on each request and returns 4 KiB from a tool on every
+step except the last. These are medians of three warmed runs per version on
+the same host, alternating the baseline (`9d569f1`) and the incremental ledger.
+
+| Model steps | Baseline µs/step | Incremental µs/step | Baseline VM reductions/step | Incremental VM reductions/step |
+|---:|---:|---:|---:|---:|
+| 50 | 1,633 | 586 | 384,277 | 25,088 |
+| 200 | 4,386 | 569 | 1,494,460 | 24,995 |
+| 800 | 16,568 | 589 | 5,931,965 | 24,584 |
+
+An earlier 201-step measurement found a 96-word run stack, 2.00 MB of
+run-referenced binaries and 7.2 kB of ledger-referenced binaries after
+releasing past model cursors. The canonical history then occupied 2.25 MB.
 
 Times under concurrency are batch wall time divided by completed units.
 Process samples follow a full GC and count distinct backing binaries per
 process. Binaries can be shared between processes. VM samples are point
-measurements. Ledger snapshots still fold the admitted operations, and chronological
-history appends and size checks still traverse the list. Repeating these over
-many steps can cost quadratic CPU. Use `:max_steps` and `:max_history_bytes`
-when sizing workloads. Provider decoding, transport buffers and exporter IO
-require measurements with the application's actual configuration.
+measurements. Each ancestor accumulates closed usage and adds its outstanding
+requests when read. If the historical floating-point rounding matters, the
+ledger re-sums the scalar price in the original map order. Omission markers
+and special identity reports can require the full ordered fold. C7 exports
+still enumerate receipts. The model and context-taking tools receive ordinary
+chronological lists: appending to such a list copies its spine, and sending it
+to another BEAM process copies its terms. The measured per-step reductions
+were flat across these sizes; applications processing the whole history each
+turn can still do quadratic work. Use `:max_steps` and `:max_history_bytes`
+when sizing workloads.
 
 ## LiveDashboard and Telemetry.Metrics reporters
 

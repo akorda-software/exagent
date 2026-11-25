@@ -423,7 +423,8 @@ defmodule ExAgent.Run.Capabilities do
   defp check_request(next, current, inventory) do
     with :ok <- read_only(next, current, ModelRequest.read_only()) do
       cond do
-        not (is_list(next.messages) and Enum.all?(next.messages, &message?/1)) ->
+        next.messages !== current.messages and
+            not (is_list(next.messages) and Enum.all?(next.messages, &message?/1)) ->
           {:error, {:invalid_field, :messages}}
 
         not is_list(next.tools) ->

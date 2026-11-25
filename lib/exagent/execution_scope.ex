@@ -1,4 +1,5 @@
 defmodule ExAgent.ExecutionScope do
+  alias ExAgent.ExecutionScope.Totals
   @moduledoc false
   use GenServer
 
@@ -355,6 +356,7 @@ defmodule ExAgent.ExecutionScope do
        root: node.token,
        nodes: %{node.token => node},
        operations: %{},
+       revision: make_ref(),
        tool_receipts: %{},
        batches: MapSet.new(),
        batch_counts: %{},
@@ -501,11 +503,13 @@ defmodule ExAgent.ExecutionScope do
         active: true
       }
 
-      state = put_in(state.operations[id], operation)
+      state = put_operation(state, id, operation)
 
       state =
         Enum.reduce(node.ancestors, state, fn ancestor, state ->
-          update_in(state.nodes[ancestor].requests, &(&1 + 1))
+          update_in(state.nodes[ancestor], fn node ->
+            %{node | requests: node.requests + 1, open: MapSet.put(node.open, id)}
+          end)
         end)
 
       {:reply, :ok, state}
@@ -520,7 +524,7 @@ defmodule ExAgent.ExecutionScope do
       with {:ok, node} <- active_node(state, token),
            %{token: ^token, kind: :model, active: true} <- Map.get(state.operations, id) do
         # This request has reserved a slot but cannot have reported usage yet.
-        resource_check(%{state | operations: Map.delete(state.operations, id)}, node)
+        resource_check(state, node, id)
       else
         {:error, _} = error -> error
         _ -> {:error, :unknown_operation}
@@ -644,7 +648,7 @@ defmodule ExAgent.ExecutionScope do
             record_result: result
         }
 
-        {:reply, result, put_in(state.operations[id], operation)}
+        {:reply, result, put_operation(state, id, operation)}
 
       _ ->
         {:reply, {:error, :unknown_operation}, state}
@@ -653,7 +657,7 @@ defmodule ExAgent.ExecutionScope do
 
   def handle_call({:finish_request, token, id}, _, state) do
     case Map.get(state.operations, id) do
-      %{token: ^token, finalized: true, active: false} ->
+      %{token: ^token, finalized: true, active: false, priced_usages: _} ->
         {:reply, :ok, state}
 
       %{token: ^token} = operation ->
@@ -667,7 +671,7 @@ defmodule ExAgent.ExecutionScope do
         closed =
           operation |> Map.drop([:model, :descriptors, :costs]) |> Map.put(:priced_usages, prices)
 
-        {:reply, :ok, put_in(state.operations[id], closed)}
+        {:reply, :ok, settle_operation(state, id, closed)}
 
       _ ->
         {:reply, {:error, :unknown_operation}, state}
@@ -696,7 +700,13 @@ defmodule ExAgent.ExecutionScope do
         active: false
       }
 
-      {:reply, :ok, put_in(state.operations[key], operation)}
+      # A legacy tool contribution can replace its previous report.
+      state =
+        if Map.has_key?(state.operations, key),
+          do: state |> put_operation(key, operation) |> rebuild_totals(),
+          else: settle_operation(state, key, operation)
+
+      {:reply, :ok, state}
     else
       {:error, _} = error -> {:reply, error, state}
       _ -> {:reply, {:error, :execution_scope_closed}, state}
@@ -749,12 +759,18 @@ defmodule ExAgent.ExecutionScope do
               observation
             end
 
-          candidate = if operation, do: put_in(state.operations[key], operation), else: state
+          candidate = if operation, do: settle_operation(state, key, operation), else: state
 
           with true <- ToolEvidence.observation?(observation),
                {:ok, _} <- ExAgent.Continuation.ScopeLedger.export(candidate, &priced_usage/2) do
             result = if error, do: {:error, error}, else: :ok
             next = put_in(candidate.tool_receipts[key], {fingerprint, observation, result})
+
+            next =
+              if error,
+                do: Enum.reduce(node.ancestors, next, &put_in(&2.nodes[&1].rejected, true)),
+                else: next
+
             {:reply, {:ok, observation, result}, next}
           else
             _ -> {:reply, {:error, :invalid_tool_accounting}, state}
@@ -770,13 +786,8 @@ defmodule ExAgent.ExecutionScope do
     if Map.has_key?(state.nodes, token) do
       total = totals(state, token)
 
-      rejected =
-        Enum.any?(state.tool_receipts, fn {{:tool_usage, own, _}, {_, _, result}} ->
-          token in state.nodes[own].ancestors and match?({:error, _}, result)
-        end)
-
       total =
-        if rejected,
+        if state.nodes[token].rejected,
           do: %{
             total
             | usage: Usage.partial(total.usage),
@@ -838,7 +849,7 @@ defmodule ExAgent.ExecutionScope do
 
   def handle_call({:restore_composition_tree, token, frame}, {owner, _}, state) do
     case composition_candidate(state, owner, token, frame) do
-      {:ok, candidate} -> {:reply, :ok, candidate}
+      {:ok, candidate} -> {:reply, :ok, rebuild_totals(candidate)}
       _ -> {:reply, {:error, :invalid_scope_checkpoint}, state}
     end
   end
@@ -847,7 +858,7 @@ defmodule ExAgent.ExecutionScope do
     if token == state.root and map_size(state.operations) == 0 and
          map_size(state.batch_counts) == 0 do
       case ExAgent.Continuation.ScopeLedger.restore(state, data) do
-        {:ok, restored} -> {:reply, :ok, restored}
+        {:ok, restored} -> {:reply, :ok, rebuild_totals(restored)}
         error -> {:reply, error, state}
       end
     else
@@ -1037,6 +1048,9 @@ defmodule ExAgent.ExecutionScope do
     %{
       token: token,
       run_id: run_id,
+      settled: %Totals{},
+      open: MapSet.new(),
+      rejected: false,
       fixture: if(parent, do: parent.fixture, else: opts[:fixture]),
       rate_limiter: (parent && parent.rate_limiter) || opts[:rate_limiter],
       parent_run_id: if(parent, do: parent.run_id),
@@ -1122,9 +1136,9 @@ defmodule ExAgent.ExecutionScope do
   defp executable_node(%{structural: true}), do: {:error, :structural_scope_effect}
   defp executable_node(_), do: :ok
 
-  defp resource_check(state, node) do
+  defp resource_check(state, node, exclude \\ nil) do
     check_ancestors(state, node, fn ancestor ->
-      total = totals(state, ancestor.token)
+      total = totals(state, ancestor.token, exclude)
 
       with :ok <- Retention.usage_error(total.usage),
            :ok <- UsageLimits.check_accounting(ancestor.limits, total.usage) do
@@ -1146,26 +1160,87 @@ defmodule ExAgent.ExecutionScope do
     node = state.nodes[token]
 
     check_ancestors(state, node, fn ancestor ->
-      active =
-        Enum.count(state.operations, fn {_, operation} ->
-          operation.active and ancestor.token in operation.ancestors
-        end)
-
-      if ancestor.max_concurrent && active >= ancestor.max_concurrent,
-        do: {:error, {:concurrency_limit_exceeded, ancestor.max_concurrent}},
-        else: :ok
+      if ancestor.max_concurrent &&
+           Enum.count(ancestor.open, &state.operations[&1].active) >= ancestor.max_concurrent,
+         do: {:error, {:concurrency_limit_exceeded, ancestor.max_concurrent}},
+         else: :ok
     end)
   end
 
-  defp totals(state, token) do
-    operations =
-      for {_, operation} <- state.operations, token in operation.ancestors, do: operation
+  defp put_operation(state, id, operation) do
+    %{state | operations: Map.put(state.operations, id, operation), revision: make_ref()}
+  end
 
-    usage = operations |> Enum.map(&priced_usage(&1, token)) |> Usage.sum()
-    {usage, _} = Retention.usage(usage)
-    known? = Enum.all?(operations, & &1.complete) and Usage.complete?(usage)
-    cost = Usage.estimated_cost(usage)
+  defp settle_operation(state, id, operation) do
+    state |> put_operation(id, operation) |> index_settled(id, operation)
+  end
+
+  defp index_settled(state, id, operation) do
+    Enum.reduce(operation.ancestors, state, fn ancestor, acc ->
+      update_in(acc.nodes[ancestor], fn node ->
+        sum = Totals.add(node.settled, priced_usage(operation, ancestor), operation.complete)
+        %{node | settled: sum, open: MapSet.delete(node.open, id)}
+      end)
+    end)
+  end
+
+  defp rebuild_totals(state) do
+    nodes =
+      Map.new(state.nodes, fn {id, node} ->
+        {id, %{node | settled: %Totals{}, open: MapSet.new()}}
+      end)
+
+    Enum.reduce(state.operations, %{state | nodes: nodes, revision: make_ref()}, fn
+      {id, %{kind: :model, model: _} = op}, acc ->
+        Enum.reduce(
+          op.ancestors,
+          acc,
+          &update_in(&2.nodes[&1].open, fn ids -> MapSet.put(ids, id) end)
+        )
+
+      {id, op}, acc ->
+        index_settled(acc, id, op)
+    end)
+  end
+
+  defp totals(state, token, exclude \\ nil) do
     node = state.nodes[token]
+
+    sum =
+      Enum.reduce(node.open, node.settled, fn id, acc ->
+        if id == exclude do
+          acc
+        else
+          op = Map.fetch!(state.operations, id)
+          Totals.add(acc, priced_usage(op, token), op.complete)
+        end
+      end)
+
+    {usage, complete} =
+      case sum do
+        :ordered ->
+          ordered_fold(state, token, exclude, :usage)
+
+        %Totals{units: :ordered, count: n} when n > 1 ->
+          cents = ordered_fold(state, token, exclude, :cost)
+          cost = sum.usage.accounting["cost"]
+
+          corrected = %{
+            cost
+            | "subtotal_cents" => cents,
+              "cents" => if(cost["availability"] == "available", do: cents)
+          }
+
+          usage = sum.usage
+          {put_in(usage.accounting["cost"], corrected), sum.complete}
+
+        %Totals{} ->
+          {sum.usage || Usage.sum([]), sum.complete}
+      end
+
+    {usage, _} = Retention.usage(usage)
+    known? = complete and Usage.complete?(usage)
+    cost = Usage.estimated_cost(usage)
 
     %{
       usage: usage,
@@ -1177,6 +1252,46 @@ defmodule ExAgent.ExecutionScope do
       root_run_id: node.root_run_id,
       parent_run_id: node.parent_run_id
     }
+  end
+
+  # Keep one value per scope process, with no references to operations or
+  # models. A reserved request uses the same physical deletion as the old
+  # fold, including the HAMT to small-map boundary at 32 remaining keys.
+  defp ordered_fold(state, token, exclude, field) do
+    key = {state.revision, token, exclude, field}
+
+    case Process.get({__MODULE__, :ordered_totals}) do
+      {^key, value} ->
+        value
+
+      _ ->
+        ops = if exclude, do: Map.delete(state.operations, exclude), else: state.operations
+        value = fold_operations(ops, token, field)
+
+        Process.put({__MODULE__, :ordered_totals}, {key, value})
+        value
+    end
+  end
+
+  defp fold_operations(ops, token, :usage) do
+    own = for {_, op} <- ops, token in op.ancestors, do: op
+    {Usage.sum(Enum.map(own, &priced_usage(&1, token))), Enum.all?(own, & &1.complete)}
+  end
+
+  defp fold_operations(ops, token, :cost) do
+    Enum.reduce(ops, :first, fn {_, op}, acc ->
+      if token in op.ancestors do
+        value = (priced_usage(op, token) |> Usage.qualify()).accounting["cost"]["subtotal_cents"]
+
+        cond do
+          acc == :first -> value
+          is_nil(acc) and is_nil(value) -> nil
+          true -> (acc || 0) + (value || 0)
+        end
+      else
+        acc
+      end
+    end)
   end
 
   defp estimate(descriptors, model, usage, report) do
@@ -1363,12 +1478,10 @@ defmodule ExAgent.ExecutionScope do
         if node.guardian, do: send(node.guardian, :finished)
         state = put_in(state.nodes[token].active, false)
 
-        operations =
-          Map.new(state.operations, fn {id, operation} ->
-            {id, if(operation.token == token, do: %{operation | active: false}, else: operation)}
-          end)
-
-        %{state | operations: operations}
+        Enum.reduce(node.open, state, fn id, acc ->
+          op = acc.operations[id]
+          if op.token == token, do: put_operation(acc, id, %{op | active: false}), else: acc
+        end)
     end
   end
 

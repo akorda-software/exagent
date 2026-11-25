@@ -284,7 +284,9 @@ defmodule ExAgent.Run do
     }
   end
 
-  def append(messages, message), do: messages ++ [message]
+  defdelegate append(messages, message), to: Retention, as: :append_message
+
+  def append_message(state, message), do: %{state | messages: append(state.messages, message)}
 
   def append_returns(state, parts) do
     case retain_returns(state, parts) do
@@ -304,12 +306,13 @@ defmodule ExAgent.Run do
         do: %Request{parts: parts},
         else: %Request{parts: parts, run_id: state.run_id, timestamp: DateTime.utc_now()}
 
-    updated = %{
-      state
-      | messages: append(state.messages, request)
-    }
+    updated = append_message(state, request)
 
-    case Retention.check(updated.messages, state.max_history_bytes, :history) do
+    case Retention.check_bytes(
+           Retention.history_bytes(updated.messages),
+           state.max_history_bytes,
+           :history
+         ) do
       :ok ->
         {:ok, Result.progress(updated)}
 

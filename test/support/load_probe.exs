@@ -217,8 +217,12 @@ defmodule ExAgent.LoadProbe do
   end
 
   defp long do
-    steps = 201
+    warmup = ExAgent.new(model: %LongModel{steps: 3}, tools: [tool()])
+    {:ok, %{tool_calls: 2}} = ExAgent.run(warmup, "warmup")
+    Enum.each([50, 200, 800], &long/1)
+  end
 
+  defp long(steps) do
     history =
       for i <- 1..128,
           do:
@@ -231,11 +235,13 @@ defmodule ExAgent.LoadProbe do
         model: %LongModel{steps: steps},
         max_steps: steps,
         tools: [tool()],
-        capabilities: [%Sample{steps: [1, 51, 101, 201]}]
+        capabilities: [%Sample{steps: [1, steps]}]
       )
 
-    cost("long_run", 1, fn ->
-      {:ok, %{output: "done", request_count: ^steps, tool_calls: 200}} =
+    tools = steps - 1
+
+    cost("long_run_#{steps}", steps, fn ->
+      {:ok, %{output: "done", request_count: ^steps, tool_calls: ^tools}} =
         ExAgent.run(agent, "go", message_history: history)
 
       :ok

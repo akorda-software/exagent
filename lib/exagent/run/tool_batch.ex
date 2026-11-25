@@ -170,11 +170,13 @@ defmodule ExAgent.Run.ToolBatch do
     owner = self()
     batch_ref = make_ref()
     state = batch_progress(state, calls, %{})
+    {worker_state, base_ctx} = worker_input(state, base_ctx, calls)
     batch_started = System.monotonic_time()
 
     {producer, monitor} =
       Process.spawn(
         fn ->
+          state = worker_state
           Process.flag(:trap_exit, true)
 
           if state.continuation_version not in [10, 11],
@@ -342,11 +344,40 @@ defmodule ExAgent.Run.ToolBatch do
           success: part.status == :succeeded
         })
 
-        {parts ++ [part], controls ++ [{retry?, error}]}
+        {[part | parts], [{retry?, error} | controls]}
       end)
 
-    {parts, controls, state}
+    {Enum.reverse(parts), Enum.reverse(controls), state}
   end
+
+  # The live worker reads request history only through the context of a tool
+  # or tool hook. Keep the owner's canonical list and its model projection
+  # out of the producer and Task.async_stream closures. Durable workers use
+  # the complete state for their attested checkpoints.
+  defp worker_input(%{continuation: nil} = state, ctx, calls) do
+    needs_context =
+      not is_nil(state.execution_scope.fixture) or
+        Enum.any?(calls, fn call ->
+          match?(%Tool{takes_ctx: true}, ToolExecution.find_tool(state, call.tool_name))
+        end) or
+        Enum.any?(state.capabilities, fn cap ->
+          mod = ExAgent.Run.Capabilities.impl(cap)
+
+          not Code.ensure_loaded?(mod) or function_exported?(mod, :before_tool_call, 3) or
+            function_exported?(mod, :after_tool_call, 4)
+        end)
+
+    worker = %{
+      state
+      | messages: [],
+        model_request: nil,
+        request_messages: nil
+    }
+
+    {worker, if(needs_context, do: ctx, else: %{ctx | messages: []})}
+  end
+
+  defp worker_input(state, ctx, _calls), do: {state, ctx}
 
   # A task stopped before the owner recorded its dispatch never started the
   # effect (K3 C4); afterwards it may have. Durable frames classify by their
@@ -584,15 +615,12 @@ defmodule ExAgent.Run.ToolBatch do
           ToolExecution.tool_return(call, :unknown, "Tool batch is still in flight")
       end)
 
+    request = %Request{parts: parts, run_id: state.run_id, timestamp: DateTime.utc_now()}
+    # A provisional snapshot must not evict the owner's canonical history index.
     snapshot = %{
       state
       | tool_calls: state.tool_calls + length(calls),
-        messages:
-          Run.append(state.messages, %Request{
-            parts: parts,
-            run_id: state.run_id,
-            timestamp: DateTime.utc_now()
-          })
+        messages: state.messages ++ [request]
     }
 
     Result.notify_progress(snapshot, Result.result(nil, snapshot, :running))
