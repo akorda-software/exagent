@@ -15,6 +15,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `:cancelled` yields `{:incomplete_response, finish}` before after-model hooks,
   tool execution or history writes. Available usage still counts. Qualify
   explicit responses from custom adapters, Test scripts and C7 reconciliation.
+  Capability `skip` and `recover` replies require `finish_reason: :stop`.
   Re-record cassettes with missing finishes. Existing snapshots and C7
   journals still read historical replies.
   [Migration](guides/migration.md#emit-explicit-model-finishes)
@@ -24,6 +25,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   notice. MCP uses `isError: true`. Background jobs check the job result
   independently of the submission receipt. New C7 bindings include the schema
   and earlier definitions still restore. [Migration](guides/migration.md#enforce-tool-result-schemas)
+
+- Composition and Flow withhold unchecked tool results on failures before
+  schema validation. The effect receipt remains confirmed. C7 recovery
+  applies output limits and ResultStore offload to checked raw results without
+  repeating the effect or host callbacks. Domain errors still pass through
+  hooks and guardrails when their text matches an internal notice.
+  Reconciliation receipts bind the normalized proposal. Exact retries replay
+  the receipt and changes return `:operation_conflict`.
+  [Migration](guides/migration.md#enforce-tool-result-schemas)
 
 - Volatile `:handoffs` catalogs generate a transfer tool per destination.
   The specialist takes over when the tool batch settles and supplies the
@@ -441,6 +451,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   page, the bounded root draft, pending approvals and any unresolved admission
   receipt. The chat projection includes Jobs activity. Existing host views
   can adopt the same loop. [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
+
+- A retained root terminal from the same conversation owner and request can
+  unlock the generated chat after its admission receipt expires. Port the
+  terminal matching and expired-receipt recovery to previously generated hosts.
+  [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
 
 - Terminal events and the `:visible_text` and `:chat` history projections use
   declared Jason encoders for accepted structured values, including embedded

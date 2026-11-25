@@ -15,6 +15,12 @@ defmodule ExAgent.Run.ToolExecution do
   @not_admitted_notice "The tool call was stopped before it ran."
   @edit_notice "The reviewer's arguments were rejected."
 
+  # A raw schema-bound success with no portable result becomes a confirmed
+  # error with no content. The callable's domain errors always carry text.
+  defguardp unportable_result?(part)
+            when part.status == :tool_error and is_nil(part.content) and
+                   is_nil(part.payload_omitted)
+
   def run_tool_raw(
         original,
         ctx,
@@ -36,9 +42,18 @@ defmodule ExAgent.Run.ToolExecution do
         {part, false, nil}
 
       {:raw, part} ->
-        # A previous attempt may have run the hooks. Check the saved value
-        # without replaying them or the confirmed effect.
-        validate_outcome({part, false, nil}, find_tool(state, original.tool_name))
+        tool = find_tool(state, original.tool_name)
+
+        # A previous attempt may have entered any result hook. Reapply only
+        # the retention projection, without the host's truncation callback.
+        limits =
+          for %Tool.OutputLimit{} = cap <- state.capabilities, do: %{cap | on_truncate: nil}
+
+        {part, false, nil}
+        |> Retention.tool_outcome(state.tool_return_bytes)
+        |> validate_outcome(tool)
+        |> project_result(limits, ctx, original, tool, :preview)
+        |> Retention.tool_outcome(state.tool_return_bytes)
 
       # A host-supplied result of a deferred call: its after-hook runs once,
       # on the first attempt after the supply, before the call is finalized.
@@ -545,7 +560,7 @@ defmodule ExAgent.Run.ToolExecution do
          {:invalid_tool_result, tool.name, reason}}
 
       {:error, _} ->
-        {%{tool_return(call, :tool_error, Tool.Result.schema_error()) | usage: usage}, false, nil}
+        {%{tool_return(call, :tool_error, nil) | usage: usage}, false, nil}
     end
   end
 
@@ -579,15 +594,32 @@ defmodule ExAgent.Run.ToolExecution do
     end
   end
 
-  def after_tool_outcome({part, retry?, error} = outcome, state, ctx, call, tool, _projection) do
-    if part.status == :tool_error and not is_nil(tool.result_schema) and
-         Tool.Result.rejection_notice?(part.content) do
-      outcome
-    else
-      case run_result_hooks(state.capabilities, ctx, call, part, tool) do
-        {:ok, updated} -> check_tool_output({updated, retry?, error}, state)
-        {:error, reason} -> {part, false, if(retry?, do: reason, else: error || reason)}
-      end
+  def after_tool_outcome(
+        {%Part.ToolReturn{status: :succeeded} = part, false, error},
+        _state,
+        _ctx,
+        _call,
+        %Tool{result_schema: schema} = tool,
+        _projection
+      )
+      when not is_nil(schema) and not is_nil(error),
+      do: {withhold_unchecked(part, tool), false, error}
+
+  def after_tool_outcome(
+        {part, retry?, error},
+        _state,
+        _ctx,
+        _call,
+        %Tool{result_schema: schema},
+        _projection
+      )
+      when not is_nil(schema) and unportable_result?(part),
+      do: {schema_rejection(part), retry?, error}
+
+  def after_tool_outcome({part, retry?, error}, state, ctx, call, tool, _projection) do
+    case run_result_hooks(state.capabilities, ctx, call, part, tool) do
+      {:ok, updated} -> check_tool_output({updated, retry?, error}, state)
+      {:error, reason} -> {part, false, if(retry?, do: reason, else: error || reason)}
     end
   end
 
@@ -605,13 +637,14 @@ defmodule ExAgent.Run.ToolExecution do
   defp check_tool_output(outcome, _state), do: outcome
 
   defp project_result(
-         {%Part.ToolReturn{status: :succeeded} = part, false, nil},
+         {%Part.ToolReturn{status: status, payload_omitted: nil} = part, false, nil},
          limits,
          ctx,
          call,
          tool,
          :preview
-       ) do
+       )
+       when status in [:succeeded, :tool_error] do
     case run_result_hooks(limits, ctx, call, part, tool) do
       {:ok, preview} -> {preview, false, nil}
       {:error, reason} -> {withhold_unchecked(part, tool), false, reason}
@@ -630,17 +663,28 @@ defmodule ExAgent.Run.ToolExecution do
         {%{part | content: data}, false, nil}
 
       {:error, _} ->
-        {%{part | status: :tool_error, content: Tool.Result.schema_error()}, false, nil}
+        {schema_rejection(part), false, nil}
     end
   end
+
+  defp validate_outcome({part, false, nil}, %Tool{result_schema: schema})
+       when not is_nil(schema) and unportable_result?(part),
+       do: {schema_rejection(part), false, nil}
 
   defp validate_outcome({part, false, error}, tool) when not is_nil(error),
     do: {withhold_unchecked(part, tool), false, error}
 
   defp validate_outcome(outcome, _tool), do: outcome
 
+  defp schema_rejection(part),
+    do: %{part | status: :tool_error, content: Tool.Result.schema_error()}
+
   # The owner can attest the effect while its result hooks are still in flight.
   # Provisional snapshots and interrupted checks withhold unchecked values.
+  def withhold_unchecked(part, %Tool{result_schema: schema})
+      when not is_nil(schema) and unportable_result?(part),
+      do: schema_rejection(part)
+
   def withhold_unchecked(
         %Part.ToolReturn{status: :succeeded, payload_omitted: nil} = part,
         %Tool{result_schema: schema}

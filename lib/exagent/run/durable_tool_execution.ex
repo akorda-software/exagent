@@ -275,20 +275,12 @@ defmodule ExAgent.Run.DurableToolExecution do
 
             with :ok <- persisted,
                  {:ok, phase} <- Writer.call10(state.continuation, state, call.tool_call_id) do
-              cond do
-                is_map(phase["raw"]) and phase["raw"]["control"]["retry"] == false and
-                    not is_nil(phase["raw"]["control"]["error"]) ->
-                  decode_outcome10(phase["raw"]["result"], phase["raw"]["control"])
-
-                is_map(phase["raw"]) ->
-                  wrap_tool10(call, ctx, state, phase)
-
-                true ->
-                  {part, false, error || :execution_uncertain}
-              end
+              if is_map(phase["raw"]),
+                do: wrap_tool10(call, ctx, state, phase),
+                else: fail_unwrapped(part, tool, error || :execution_uncertain)
             else
-              {:error, reason} -> {part, false, reason}
-              other -> {part, false, other}
+              {:error, reason} -> fail_unwrapped(part, tool, reason)
+              other -> fail_unwrapped(part, tool, other)
             end
           end
         else
@@ -300,24 +292,27 @@ defmodule ExAgent.Run.DurableToolExecution do
   end
 
   defp wrap_tool10(call, ctx, state, phase) do
+    tool = ToolExecution.find_tool(state, call.tool_name)
+
+    case decode_outcome10(phase["raw"]["result"], phase["raw"]["control"]) do
+      {part, false, error} when not is_nil(error) -> fail_unwrapped(part, tool, error)
+      raw -> wrap_result10(call, ctx, state, tool, raw)
+    end
+  end
+
+  defp wrap_result10(call, ctx, state, tool, raw) do
     alias ExAgent.Continuation.{ToolEvidence, Writer}
-    raw = decode_outcome10(phase["raw"]["result"], phase["raw"]["control"])
 
     with :ok <- Writer.phase10(state.continuation, state, call.tool_call_id, "call_wrap"),
          :ok <- check_callback10(state) do
       {part, retry, error} =
         case Retention.durable_tool_outcome(raw, state.tool_return_bytes) do
-          {_, _, {:retention_limit_exceeded, _}} = rejected ->
-            rejected
+          {part, _, {:retention_limit_exceeded, _} = reason} ->
+            fail_unwrapped(part, tool, reason)
 
           _ ->
             raw
-            |> ToolExecution.after_tool_outcome(
-              state,
-              ctx,
-              call,
-              ToolExecution.find_tool(state, call.tool_name)
-            )
+            |> ToolExecution.after_tool_outcome(state, ctx, call, tool)
             |> Retention.durable_tool_outcome(state.tool_return_bytes)
         end
 
@@ -331,9 +326,12 @@ defmodule ExAgent.Run.DurableToolExecution do
         {:error, reason} -> {part, false, reason}
       end
     else
-      {:error, reason} -> {elem(raw, 0), false, reason}
+      {:error, reason} -> fail_unwrapped(elem(raw, 0), tool, reason)
     end
   end
+
+  defp fail_unwrapped(part, tool, reason),
+    do: {ToolExecution.withhold_unchecked(part, tool), false, reason}
 
   defp decode_outcome10(bytes, control) do
     {:ok, [%Request{parts: [part]}]} = ExAgent.Message.from_json(bytes)

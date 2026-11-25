@@ -502,7 +502,11 @@ effect ID to an authoritative external receipt. Have an authorized
 caller submit that effect ID and the verified outcome, such as
 `%{"status" => "succeeded", "data" => receipt_value}`, to
 `ExAgent.Continuation.reconcile/5`. Leave the effect uncertain while evidence
-is missing. When the reply's status is `:ready`, the host chooses whether to
+is missing. Retry with the same operation ID, expected revision and normalized
+outcome to reproduce the stored receipt. A different proposal returns
+`{:error, :operation_conflict}`, including when both values fail the same
+schema. The error carries no proposed value. When the reply's status is
+`:ready`, the host chooses whether to
 resume with its `:continuation`. A reply of `:pending` means a deferred call of
 the batch is still open (supply it from `pending/2`), and `:cancelled` or
 `:expired` that cancel, expire or the run's deadline already closed it. The model receives

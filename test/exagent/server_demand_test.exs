@@ -1,7 +1,7 @@
 defmodule ExAgent.ServerDemandTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Event, Jobs, Message, Models.Test, PubSub, Runtime, Server}
+  alias ExAgent.{Event, Jobs, Message, Models.Test, PubSub, Runtime, Server, Store}
   alias ExAgent.Message.Part
 
   test "one notice survives 4,096 deltas and the terminal in a stalled reader's mailbox" do
@@ -106,6 +106,135 @@ defmodule ExAgent.ServerDemandTest do
     refute_received {:exagent_events_ready, ^server, _}
   end
 
+  test "a late reader gets every retained delta and terminal from its own namespace" do
+    chunks = for n <- 1..78, do: "[#{n}]"
+    text = Enum.join(chunks)
+    response = Message.new_response([%Part.Text{content: text}], finish_reason: :stop)
+    script = Test.stream(Enum.map(chunks, &{:text_delta, &1}), {:finish, response})
+
+    left = server(%Test{script: [script]}, [namespace: "left", agent_id: "same"], :left)
+    right = server(%Test{label: "other answer"}, [namespace: "right", agent_id: "same"], :right)
+    assert :ok = Server.attach(left, self(), delivery: :demand)
+    assert {:ok, %{event_cursor: start}} = Server.history_page(left)
+    assert {:ok, %{event_cursor: foreign}} = Server.history_page(right)
+
+    assert {:ok, %{output: "other answer"}} =
+             Server.chat(right, "Other prompt", stream_text: true)
+
+    refute_received {:exagent_events_ready, _, _}
+    assert {:ok, %{output: ^text}} = Server.chat(left, "Own prompt", stream_text: true)
+    assert {:ok, %{event_cursor: head}} = Server.history_page(left)
+    assert {:error, {:cursor_expired, ^head}} = Server.events_since(left, foreign)
+    assert [{:exagent_events_ready, ^left, _}] = notices(left)
+
+    assert_receive {:exagent_events_ready, ^left, notice}
+    assert {:ok, %{items: first, cursor: next}} = Server.events_since(left, start, ack: notice)
+    refute next == head
+    assert_receive {:exagent_events_ready, ^left, next_notice}
+
+    assert {:ok, %{items: rest, cursor: ^head}} =
+             Server.events_since(left, next, ack: next_notice)
+
+    events = first ++ rest
+    assert Enum.all?(events, &(&1.namespace == "left" and &1.agent_id == "same"))
+    assert chunks == for(%Event{type: :text_delta, payload: %{text: chunk}} <- events, do: chunk)
+    assert %Event{type: :run_finished, payload: %{output: ^text}} = List.last(events)
+    refute_received {:exagent_events_ready, _, _}
+  end
+
+  test "a replacement owner restores history, rejects old cursors and rearms demand for new turns" do
+    start_supervised!({Store.ETS, name: __MODULE__})
+    scope = Store.scoped({Store.ETS, __MODULE__}, "restart")
+    opts = [agent_id: "thread", namespace: "restart", store: scope]
+    original = server(%Test{label: "Before restart"}, opts, :original)
+    assert :ok = Server.attach(original, self(), delivery: :demand)
+    assert {:ok, _} = Server.chat(original, "First")
+    assert {:ok, %{event_cursor: old_cursor}} = Server.history_page(original)
+    assert_receive {:exagent_events_ready, ^original, old_notice}
+    stop_supervised!(:original)
+
+    restarted = server(%Test{label: "After restart"}, opts, :restarted)
+    assert :ok = Server.attach(restarted, self(), delivery: :demand)
+
+    assert {:ok, %{items: ["First", "Before restart"], draft: nil, event_cursor: cursor}} =
+             Server.history_page(restarted, projection: :chat, include_draft: true)
+
+    assert {:error, {:cursor_expired, ^cursor}} =
+             Server.events_since(restarted, old_cursor, ack: old_notice)
+
+    assert {:ok, _} = Server.chat(restarted, "Second", stream_text: true)
+    assert_receive {:exagent_events_ready, ^restarted, notice}
+    assert {:ok, %{items: events}} = Server.events_since(restarted, cursor, ack: notice)
+    assert %Event{type: :run_finished, payload: %{output: "After restart"}} = List.last(events)
+
+    assert {:ok, %{items: ["First", "Before restart", "Second", "After restart"]}} =
+             Server.history_page(restarted, projection: :chat)
+  end
+
+  test "after a gap a guarded demand reader sees only the accepted replacement" do
+    owner = self()
+
+    validator = fn "hidden candidate", _ctx ->
+      send(owner, {:validating, self()})
+
+      receive do
+        :accept -> {:ok, "Accepted replacement"}
+      after
+        5_000 -> {:error, :test_validator_not_released}
+      end
+    end
+
+    response =
+      Message.new_response([%Part.Text{content: "hidden candidate"}], finish_reason: :stop)
+
+    script = Test.stream([text_delta: "hidden candidate"], {:finish, response})
+    agent = ExAgent.new(model: %Test{script: [script]}, output_validators: [validator])
+    server = start_supervised!({Server, agent: agent, event_buffer: [max_events: 1]})
+    assert :ok = Server.attach(server, self(), delivery: :demand)
+    assert {:ok, %{event_cursor: start}} = Server.history_page(server)
+    turn = Task.async(fn -> Server.chat(server, "Request", stream_text: true) end)
+    assert_receive {:validating, worker}, 3_000
+    assert_receive {:exagent_events_ready, ^server, notice}
+    assert {:error, {:cursor_expired, head}} = Server.events_since(server, start, ack: notice)
+
+    assert {:ok, %{draft: nil, items: [], output_guarded?: true, event_cursor: ^head}} =
+             Server.history_page(server, projection: :chat, include_draft: true)
+
+    send(worker, :accept)
+    assert {:ok, %{output: "Accepted replacement"}} = Task.await(turn)
+
+    assert {:ok, %{draft: nil, items: ["Request", "Accepted replacement"]}} =
+             Server.history_page(server, projection: :chat, include_draft: true)
+  end
+
+  test "a matching root terminal can remain readable after its keyed receipt expires" do
+    agent_id = "expired-admission"
+    server = server(%Test{label: "Confirmed"}, agent_id: agent_id, pubsub: :local)
+    :ok = PubSub.subscribe(PubSub.normalize(:local), Event.agent_topic(agent_id))
+    assert :ok = Server.attach(server, self(), delivery: :demand)
+    assert {:ok, %{event_cursor: cursor, emitter_id: emitter}} = Server.history_page(server)
+    {expires, nonce} = key = Server.new_admission_key(1_000)
+    request_id = "req_" <> nonce
+
+    assert {:ok, %{request_id: ^request_id, run_id: run}} =
+             Server.send_message(server, "Turn", request_id: request_id, idempotency_key: key)
+
+    assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^run}}, 5_000
+    assert_receive {:exagent_events_ready, ^server, notice}
+    Process.sleep(max(expires - System.system_time(:millisecond) + 2, 0))
+    assert {:error, :idempotency_expired} = Server.receipt(server, key)
+    assert {:ok, %{items: events}} = Server.events_since(server, cursor, ack: notice)
+
+    assert %Event{
+             type: :run_finished,
+             request_id: ^request_id,
+             run_id: ^run,
+             root_run_id: ^run,
+             parent_run_id: nil,
+             emitter_id: ^emitter
+           } = List.last(events)
+  end
+
   test "an event too large for the requested batch is never silently consumed" do
     server = server(%Test{})
     assert :ok = Server.attach(server, self(), delivery: :demand)
@@ -198,7 +327,7 @@ defmodule ExAgent.ServerDemandTest do
     for {:exagent_events_ready, ^server, _} = notice <- messages, do: notice
   end
 
-  defp server(model, opts \\ []) do
-    start_supervised!({Server, [agent: ExAgent.new(model: model)] ++ opts})
+  defp server(model, opts \\ [], id \\ Server) do
+    start_supervised!({Server, [agent: ExAgent.new(model: model)] ++ opts}, id: id)
   end
 end

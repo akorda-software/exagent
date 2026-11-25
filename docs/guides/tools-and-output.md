@@ -146,6 +146,14 @@ A mismatch sends a fixed `:tool_error` with no payload or JSV diagnostic.
 The run continues and a continuation keeps the effect confirmed. The host
 can call `Tool.validate_result/2` directly to inspect validation diagnostics.
 An invalid schema definition fails before dispatch with `:invalid_tool_schema`.
+Domain errors pass through result hooks and tool-output guardrails even when
+their messages match an internal notice. If a durable workflow fails before
+validation, the journal keeps the effect receipt and progress withholds the
+unchecked value.
+
+When a continuation recovers a confirmed raw result, it checks the saved
+value against the schema and applies `OutputLimit`, including ResultStore
+offload. Recovery skips the host's result hooks and `on_truncate` callback.
 
 ## Return an image to the model
 
@@ -385,8 +393,9 @@ end
 - **Answering for the model.** `before_model_request/3` may return
   `{:skip, response}` (a cache, a canned reply) and
   `on_model_request_error/4` `{:recover, response}` (a fallback answer). The
-  response must be a final answer: text parts only, a `nil` or `:stop` finish
-  reason and no `:continuation`. A skip makes no request and reports an
+  response must contain text parts only, `finish_reason: :stop` and
+  `continuation: nil`. A missing finish fails the capability with
+  `{:invalid_field, :finish_reason}`. A skip makes no request and reports an
   explicit zero usage; a recovered request keeps the usage it recorded and its
   accounting checks, and the run reports `usage_status: :partial`. Both then
   run `after_model_request/4`, which cannot add tool calls or thinking to

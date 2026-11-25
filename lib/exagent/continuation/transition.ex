@@ -567,6 +567,44 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
+  # The command binds the normalized proposal and its projected result. The
+  # Store derives the frame at commit so the command stays stable on replay.
+  defp reduce(r, "reconcile", %{"proposal_hash" => hash} = p, now) do
+    e = r["execution"]
+    outcome = p["outcome"]
+
+    with true <-
+           Record.exact?(p, ~w(effect_id outcome result proposal_hash)) and Outcome.hash?(hash),
+         true <- e["state"] == "uncertain" or {:error, :invalid_transition},
+         :ok <- effect_unresolved(r, p["effect_id"]),
+         %{"intent" => %{"kind" => "tool", "call_id" => call_id, "payload" => intent}} <-
+           e["effects"][p["effect_id"]],
+         true <- Record.outcome?(outcome) and outcome["status"] not in ~w(unknown deferred),
+         {:ok, [%ExAgent.Message.Request{parts: [%ExAgent.Message.Part.ToolReturn{} = part]}]} <-
+           ExAgent.Message.from_json(p["result"]),
+         true <- part.tool_call_id === call_id and part.tool_name === intent["tool_name"],
+         true <- Outcome.new(part, "final") == {:ok, outcome},
+         runtime = e["progress"]["runtime"],
+         run_id = Map.get(intent, "run_id", runtime["run_id"]),
+         runtime = Frame.put_outcome(runtime, run_id, part),
+         :ok <- Frame.validate(runtime) do
+      save_reconciliation(
+        r,
+        %{
+          "effect_id" => p["effect_id"],
+          "outcome" => outcome,
+          "snapshot" => r["snapshot"],
+          "progress" => Map.put(e["progress"], "runtime", runtime)
+        },
+        now
+      )
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_command}
+    end
+  end
+
+  # Legacy Store commands include the computed frame and snapshot.
   defp reduce(r, "reconcile", p, now) do
     cond do
       not Record.exact?(p, ~w(effect_id outcome snapshot progress)) ->
@@ -581,8 +619,7 @@ defmodule ExAgent.Continuation.Transition do
 
       true ->
         with :ok <- effect_unresolved(r, p["effect_id"]) do
-          r = save_outcome(r, p)
-          {:ok, put_in(r, ["execution", "state"], settled(r, now))}
+          save_reconciliation(r, p, now)
         end
     end
   end
@@ -2406,6 +2443,11 @@ defmodule ExAgent.Continuation.Transition do
     if Retry.active_uncertain?(execution, id, execution["effects"][id]),
       do: :ok,
       else: {:error, :invalid_effect}
+  end
+
+  defp save_reconciliation(r, p, now) do
+    r = save_outcome(r, p)
+    {:ok, put_in(r, ["execution", "state"], settled(r, now))}
   end
 
   defp save_outcome(r, p) do

@@ -5,8 +5,8 @@ defmodule ExAgent.JobsTest do
   alias ExAgent.Jobs
   alias ExAgent.Jobs.Job
   alias ExAgent.Message
-  alias ExAgent.Message.{Part, Request}
-  alias ExAgent.Models.Test
+  alias ExAgent.Message.{Part, Request, Usage}
+  alias ExAgent.Models.{Fallback, Test}
   alias ExAgent.Tool
 
   defp jobs(opts \\ []), do: start_supervised!({Jobs, opts}, id: make_ref())
@@ -782,6 +782,47 @@ defmodule ExAgent.JobsTest do
     assert %{"job_id" => ^id, "status" => "cancelled"} = stopped.content
     assert checked.content == stopped.content
     assert :counters.get(counter, 1) == 1
+  end
+
+  test "a child job reports an incomplete terminal and keeps its usage without retrying" do
+    owner = self()
+    jobs = jobs()
+    tool = Tool.new(name: "effect", takes_ctx: false, call: fn _ -> send(owner, :effect) end)
+    call = tool_call(tool.name, "effect", %{})
+
+    response =
+      Message.new_response([call],
+        finish_reason: :cancelled,
+        usage: %Usage{input_tokens: 7, output_tokens: nil}
+      )
+
+    primary = %Test{script: [response]}
+    backup = %Test{script: [fn -> send(owner, :fallback_request) end]}
+    child = ExAgent.new(model: Fallback.new(models: [primary, backup]), tools: [tool])
+
+    launch =
+      Jobs.agent_tool(
+        jobs: jobs,
+        name: "run_child_job",
+        description: "Runs the child agent.",
+        agent: child,
+        run_opts: [on_progress: &send(owner, {:job_progress, &1})]
+      )
+
+    model = %Test{
+      script: [{:tool_calls, [tool_call(launch.name, "start", %{"prompt" => "Go"})]}, "Admitted"]
+    }
+
+    assert {:ok, result} = ExAgent.run(ExAgent.new(model: model, tools: [launch]), "Go")
+    assert [%Part.ToolReturn{content: %{"job_id" => id}}] = returns(result.messages)
+    assert {:ok, %Job{status: :failed, error: error, result: nil}} = Jobs.wait(jobs, id, 2_000)
+    assert error =~ "incomplete_response"
+    assert_received {:job_progress, %{status: :failed, pending_response: pending, usage: usage}}
+    assert pending.finish_reason == :cancelled
+    assert %Usage{input_tokens: 7, output_tokens: nil} = usage
+    assert usage.accounting["availability"]["output"] == "unavailable"
+    refute_received :effect
+    refute_received :fallback_request
   end
 
   test "a late start keeps the ID shown to the model and sends one completion" do

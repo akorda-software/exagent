@@ -1,7 +1,7 @@
 defmodule ExAgent.ToolResultSchemaTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Continuation, Coordination, Jobs, Message, Server, Store, Tool}
+  alias ExAgent.{Continuation, Coordination, Guardrail, Jobs, Message, Server, Store, Tool}
   alias ExAgent.Continuation.{Approval, Frame, Record}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.{Part, Usage}
@@ -18,6 +18,7 @@ defmodule ExAgent.ToolResultSchemaTest do
   @private "do-not-send-callback-data"
   @invalid %{"text" => %{"private-key" => @private}}
   @notice "The tool completed, but its result did not match its schema. Do not repeat the operation."
+  @withheld "The tool completed, but its result was withheld. Do not repeat the operation."
 
   defmodule Transform do
     use ExAgent.Capability
@@ -27,6 +28,16 @@ defmodule ExAgent.ToolResultSchemaTest do
       do: {:ok, %{part | content: cap.apply.(part.content)}}
 
     def after_tool_call(_, part, _, _), do: {:ok, part}
+  end
+
+  defmodule ObserveResult do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    def after_tool_call(cap, part, _, _) do
+      send(cap.owner, {:result_hook, part.status, part.content})
+      {:ok, part}
+    end
   end
 
   test "direct validation checks the encoded JSON, reuses exact schemas and leaves definitions public" do
@@ -139,6 +150,39 @@ defmodule ExAgent.ToolResultSchemaTest do
     assert_raise ArgumentError, ~r/result_schema/, fn ->
       Tool.new(result_mode: :multimodal, result_schema: true)
     end
+  end
+
+  test "domain errors that match internal notices still reach result hooks and output guardrails" do
+    guard =
+      Guardrail.tool_output("reject-domain-failure", fn
+        %Part.ToolReturn{status: :tool_error} -> {:tripwire, "domain-error"}
+        _ -> :ok
+      end)
+
+    for message <- [@notice, @withheld] do
+      agent = agent(tool(self(), {:tool_error, message}), [%ObserveResult{owner: self()}, guard])
+
+      assert {:error,
+              %{
+                reason:
+                  {:guardrail_tripped, "reject-domain-failure", :tool_output, "domain-error"}
+              }} =
+               ExAgent.run(agent, "go")
+
+      assert_received :effect
+      assert_received {:result_hook, :tool_error, ^message}
+      refute_received {:model, _}
+    end
+  end
+
+  test "an unportable success is withheld before result hooks and becomes a fixed schema error" do
+    guard = Guardrail.tool_output("reject-domain-failure", fn _ -> {:tripwire, "unexpected"} end)
+    agent = agent(tool(self(), {:ok, self()}), [%ObserveResult{owner: self()}, guard])
+
+    assert {:ok, result} = ExAgent.run(agent, "go")
+    assert_rejected(result.messages)
+    assert_received :effect
+    refute_received {:result_hook, _, _}
   end
 
   test "Jobs validates the business result in the worker and returns the submission receipt" do
@@ -265,36 +309,66 @@ defmodule ExAgent.ToolResultSchemaTest do
 
   test "C7 can recover a raw confirmed value after owner loss without repeating the hook or effect" do
     store = store()
-    owner = self()
-    tool = tool(owner, @invalid)
-    config = %{config(store) | lease_ms: 600}
-
-    block = %Transform{
-      apply: fn _ ->
-        send(owner, :hook_entered)
-
-        receive do
-          :release -> %{"text" => "too late"}
-        end
-      end
-    }
-
-    agent = agent(tool, [block])
-    {pid, ref} = spawn_monitor(fn -> ExAgent.run(agent, "go", continuation: config) end)
-    assert_receive :effect
-    assert_receive :hook_entered
-    assert {:ok, %{record: raw, effects: effects}} = Continuation.get(store, "run")
-    assert Enum.any?(effects, &match?(%{kind: :tool, phase: :raw, state: :confirmed}, &1))
-    Process.exit(pid, :kill)
-    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
-    Process.sleep(max(raw["execution"]["lease_until"] - System.system_time(:millisecond) + 1, 0))
-
-    assert {:ok, %{continuation: resume}} =
-             Continuation.recover(store, "run", admin(raw, "recover"))
+    config = %{config(store) | lease_ms: 1_000}
+    agent = agent(tool(self(), @invalid), [blocking_result_hook(self())])
+    resume = recover_raw_result(agent, config, store)
 
     assert {:ok, result} = ExAgent.resume(agent, resume, continuation: config)
     assert_rejected(result.messages)
     assert_confirmed(store, "run")
+    refute_received :hook_entered
+    refute_received :effect
+  end
+
+  test "C7 recovery projects a checked raw result to a bounded reference without replaying hooks" do
+    owner = self()
+    store = store()
+    config = %{config(store) | lease_ms: 1_000}
+    cache = start_supervised!(Tool.ResultStore.ETS)
+    value = %{"text" => String.duplicate("long valid value", 60)}
+    offload = OutputLimit.new(max_bytes: 256, offload: {Tool.ResultStore.ETS, cache})
+
+    agent = agent(tool(owner, value), [offload, blocking_result_hook(owner)])
+    resume = recover_raw_result(agent, config, store)
+
+    assert {:ok, result} = ExAgent.resume(agent, resume, continuation: config)
+    assert_confirmed(store, "run", :succeeded)
+    refute_received :effect
+    refute_received :hook_entered
+    assert_received {:model, history}
+    assert [%Part.ToolReturn{status: :succeeded, content: preview}] = returns(history)
+    assert is_binary(preview) and byte_size(preview) <= 256
+    assert [%Part.ToolReturn{content: ^preview}] = returns(result.messages)
+
+    assert {:ok, json} =
+             Tool.ResultStore.ETS.fetch(cache, result.run_id, OutputLimit.reference(preview))
+
+    assert Jason.decode!(json) == value
+  end
+
+  test "C7 recovery shortens a checked raw result without calling the host's truncation callback" do
+    owner = self()
+    store = store()
+    config = %{config(store) | lease_ms: 1_000}
+    value = %{"text" => String.duplicate("long valid value", 60)}
+
+    limit =
+      OutputLimit.new(
+        max_bytes: 256,
+        on_truncate: fn _ ->
+          send(owner, :truncate_hook)
+          "Host hint"
+        end
+      )
+
+    agent = agent(tool(owner, value), [limit, blocking_result_hook(owner)])
+    resume = recover_raw_result(agent, config, store)
+
+    assert {:ok, result} = ExAgent.resume(agent, resume, continuation: config)
+    assert [%Part.ToolReturn{status: :succeeded, content: preview}] = returns(result.messages)
+    assert is_binary(preview) and byte_size(preview) <= 256
+    assert preview =~ "bytes omitted"
+    refute_received :truncate_hook
     refute_received :hook_entered
     refute_received :effect
   end
@@ -358,7 +432,7 @@ defmodule ExAgent.ToolResultSchemaTest do
     refute_received :effect
   end
 
-  test "C7 checks a host-confirmed reconciliation of a new tool intent" do
+  test "C7 binds a schema-rejected reconciliation receipt to its normalized proposal" do
     store = store()
     config = config(store)
     agent = agent(tool(self(), {:unknown, :lost_reply}))
@@ -370,23 +444,65 @@ defmodule ExAgent.ToolResultSchemaTest do
 
     effect = Enum.find(effects, &(&1.kind == :tool))
     proposal = %{"status" => "succeeded", "data" => @invalid}
+    opts = [diagnostics: true] ++ admin(record, "reconcile")
 
-    assert {:ok, %{continuation: ref}} =
-             Continuation.reconcile(
-               store,
-               "run",
-               effect.effect_id,
-               proposal,
-               admin(record, "reconcile")
-             )
+    assert {:ok, %{continuation: ref, revision: revision, replayed: false, record: stored}} =
+             Continuation.reconcile(store, "run", effect.effect_id, proposal, opts)
+
+    refute Record.canonical(stored) |> elem(1) =~ @private
+
+    normalized_equivalent = %{proposal | "data" => %{text: @invalid["text"]}}
+
+    assert {:ok, %{continuation: ^ref, revision: ^revision, replayed: true}} =
+             Continuation.reconcile(store, "run", effect.effect_id, normalized_equivalent, opts)
+
+    changed = put_in(proposal, ["data", "text", "private-key"], "another rejected value")
+
+    assert {:error, :operation_conflict} =
+             Continuation.reconcile(store, "run", effect.effect_id, changed, opts)
 
     assert {:ok, result} = ExAgent.resume(agent, ref, continuation: config)
     assert_rejected(result.messages)
     assert_confirmed(store, "run")
     refute_received :effect
+
+    assert {:ok, %{continuation: nil, revision: ^revision, replayed: true, status: :completed}} =
+             Continuation.reconcile(store, "run", effect.effect_id, proposal, opts)
   end
 
   for {workflow, options} <- [{Composition, []}, {Flow, [kind: :parallel]}] do
+    test "#{inspect(workflow)} withholds an unchecked raw value when accounting fails" do
+      store = store()
+      owner = self()
+      usage = %Usage{input_tokens: -1, output_tokens: nil}
+      agent = agent(tool(owner, {:ok, @invalid, usage}), [%ObserveResult{owner: owner}])
+      workflow = unquote(workflow)
+      step = Map.merge(descriptors("step"), %{id: "step", agent: agent, output_ref: ref("out")})
+      definition = workflow.new([id: "workflow", version: "1", steps: [step]] ++ unquote(options))
+      config = config(store) |> Map.drop([:definition, :model_ref, :model_codec])
+
+      progress = fn
+        %{status: :failed, messages: messages} -> send(owner, {:failed_progress, messages})
+        _ -> :ok
+      end
+
+      assert {:error, _} =
+               workflow.run(definition, "go",
+                 continuation: config,
+                 step_options: %{"step" => [on_progress: progress]}
+               )
+
+      assert_received :effect
+      refute_received :effect
+      refute_received {:result_hook, _, _}
+      refute_received {:model, _}
+      assert {:ok, %{effects: effects}} = Continuation.get(store, "run")
+      assert [%{phase: :raw, state: :confirmed}] = Enum.filter(effects, &(&1.kind == :tool))
+      assert_received {:failed_progress, messages}
+      assert [%Part.ToolReturn{status: :tool_error, content: @withheld}] = returns(messages)
+      refute Message.to_json(messages) =~ @private
+    end
+
     test "#{inspect(workflow)} settles a schema rejection against the original receipt" do
       store = store()
       workflow = unquote(workflow)
@@ -419,6 +535,35 @@ defmodule ExAgent.ToolResultSchemaTest do
       assert_received :effect
       refute_received :effect
     end
+  end
+
+  defp blocking_result_hook(owner) do
+    %Transform{
+      apply: fn _ ->
+        send(owner, :hook_entered)
+
+        receive do
+          :release -> %{"text" => "too late"}
+        end
+      end
+    }
+  end
+
+  defp recover_raw_result(agent, config, store) do
+    {pid, ref} = spawn_monitor(fn -> ExAgent.run(agent, "go", continuation: config) end)
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    assert_receive :effect, config.lease_ms
+    assert_receive :hook_entered, config.lease_ms
+    assert {:ok, %{record: raw, effects: effects}} = Continuation.get(store, "run")
+    assert Enum.any?(effects, &match?(%{kind: :tool, phase: :raw, state: :confirmed}, &1))
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, config.lease_ms
+    Process.sleep(max(raw["execution"]["lease_until"] - System.system_time(:millisecond) + 1, 0))
+
+    assert {:ok, %{continuation: resume}} =
+             Continuation.recover(store, "run", admin(raw, "recover"))
+
+    resume
   end
 
   defp tool(owner, value, schema \\ @schema) do

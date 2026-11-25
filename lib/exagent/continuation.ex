@@ -796,7 +796,11 @@ defmodule ExAgent.Continuation do
   `"denied"`, `"failed"` or `"not_executed"`. `"tool_error"` confirms a domain
   failure the model sees, like a tool's `{:tool_error, message}`. A supplied
   success is checked against the result schema bound to a new tool intent.
-  A mismatch is recorded as a confirmed `"tool_error"`. An effect a
+  A mismatch is recorded as a confirmed `"tool_error"`. The operation receipt
+  binds the normalized proposal, including one rejected by the schema. A retry
+  with the same binding replays the receipt while the effect is retained. A
+  changed proposal under the same operation ID returns `{:error, :operation_conflict}`.
+  A rejected value is never included in that error or stored as the result. An effect a
   cancellation left unconfirmed, including an external deferral, is reconciled
   the same way. Returns an `t:admin_reply/0`: `:ready` once nothing is
   unconfirmed, `:pending` while a deferred call of the batch is still open,
@@ -812,6 +816,7 @@ defmodule ExAgent.Continuation do
            false <- Retry.retired?(record["execution"], effect_id),
            true <- Record.outcome?(outcome) and outcome["status"] != "unknown",
            {:ok, value} <- ExAgent.Tool.JSON.normalize(outcome["data"]),
+           {:ok, proposal_hash} <- Record.digest(%{outcome | "data" => value}),
            status when not is_nil(status) <-
              Enum.find(
                [:succeeded, :tool_error, :validation_error, :denied, :failed, :not_executed],
@@ -825,21 +830,14 @@ defmodule ExAgent.Continuation do
         }
 
         part = reconcile_tool_result(part, intent["result_schema"])
-        progress = record["execution"]["progress"]
-        runtime = progress["runtime"]
-        run_id = Map.get(intent, "run_id", runtime["run_id"])
-
-        frame =
-          Frame.put_node(runtime, run_id, Frame.put_outcome(Frame.node(runtime, run_id), part))
-
         {:ok, stored_outcome} = Outcome.new(part, "final")
 
         {:ok,
          %{
            "effect_id" => effect_id,
            "outcome" => stored_outcome,
-           "snapshot" => record["snapshot"],
-           "progress" => Map.put(progress, "runtime", frame)
+           "result" => Outcome.encode(part),
+           "proposal_hash" => proposal_hash
          }}
       else
         _ -> {:error, :invalid_reconciliation}

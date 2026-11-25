@@ -1,8 +1,20 @@
 defmodule ExAgent.DurableJobsTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Jobs.Durable, Permissions, Server, Store, TestRepo, Tool}
+  alias ExAgent.{
+    Continuation,
+    Jobs.Durable,
+    Message,
+    Permissions,
+    RunError,
+    Server,
+    Store,
+    TestRepo,
+    Tool
+  }
+
   alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.Message.Usage
   @prefix "exagent_oban_test"
   @oban __MODULE__.Oban
   @ref %{"id" => "extract", "version" => "1"}
@@ -14,6 +26,17 @@ defmodule ExAgent.DurableJobsTest do
 
   defmodule OtherRepo do
     use Ecto.Repo, otp_app: :exagent, adapter: Ecto.Adapters.Postgres
+  end
+
+  defmodule ObserveRun do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    @impl true
+    def after_run(cap, terminal) do
+      send(cap.owner, {:job_terminal, terminal})
+      :ok
+    end
   end
 
   defmodule Worker do
@@ -47,18 +70,31 @@ defmodule ExAgent.DurableJobsTest do
         )
 
       script =
-        if mode == :hold_model do
-          [
-            fn _, _ ->
-              send(owner, :model_effect)
-              receive(do: (:release_model -> "done"))
-            end
-          ]
-        else
-          [{:tool_calls, [call]}, "done"]
+        case mode do
+          :hold_model ->
+            [
+              fn _, _ ->
+                send(owner, :model_effect)
+                receive(do: (:release_model -> "done"))
+              end
+            ]
+
+          :incomplete_terminal ->
+            usage = %Usage{input_tokens: 7, output_tokens: nil}
+            [Message.new_response([call], finish_reason: :cancelled, usage: usage)]
+
+          _ ->
+            [{:tool_calls, [call]}, "done"]
         end
 
-      agent = ExAgent.new(model: %ExAgent.Models.Test{script: script}, tools: [tool])
+      capabilities = if mode == :incomplete_terminal, do: [%ObserveRun{owner: owner}], else: []
+
+      agent =
+        ExAgent.new(
+          model: %ExAgent.Models.Test{script: script},
+          tools: [tool],
+          capabilities: capabilities
+        )
 
       codec = %{
         dump: fn m -> {:ok, %{"index" => m.index}} end,
@@ -357,6 +393,34 @@ defmodule ExAgent.DurableJobsTest do
                get_in(state.record, ~w(execution progress active_budget))
 
       refute_received :model_effect
+    end
+
+    test "an incomplete model terminal leaves a recoverable intent and no tool effects", c do
+      mode(c, :incomplete_terminal)
+      id = Durable.new_id()
+
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "Run", lease_ms: 1_500)
+      delivery = drain()
+      assert delivery.success + delivery.snoozed == 1
+
+      assert_received {:job_terminal,
+                       %RunError{
+                         reason: {:incomplete_response, :cancelled},
+                         partial: %{status: :failed, pending_response: pending, usage: usage}
+                       }}
+
+      assert pending.finish_reason == :cancelled
+      assert %Usage{input_tokens: 7, output_tokens: nil} = usage
+      assert usage.accounting["availability"]["output"] == "unavailable"
+      assert {:ok, %{status: :recovery_required, result: nil}} = Durable.wait(c.h, id, 3_000)
+
+      assert {:ok, %{record: record, effects: [%{kind: :model, phase: :intent, state: :running}]}} =
+               Continuation.get(Durable.store(c.h), id)
+
+      assert {:ok, [%Message.Request{}]} =
+               Message.from_json(record["snapshot"]["message_history"])
+
+      refute_received :effect
     end
 
     test "an approved delivery resumes the same budget and effects", c do

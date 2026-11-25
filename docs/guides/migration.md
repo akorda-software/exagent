@@ -307,13 +307,14 @@ accepted finals across restarts.
 
 Assert that private instructions and reasoning are absent from the DOM after a turn
 and after remount. Handle `{:delivery_unconfirmed, request_id}` in the submit
-handler, keep the ID in the chat URL across reloads and owner changes, display
-it, disable the button and guard repeated submits until
-the scoped receipt confirms admission. Query it on the related events,
-after cursor expiry and on remount. For a Jobs notice use its notification key
-to recover the same admission receipt. Keep ordinary admission errors distinct.
-Port the lost-reply and duplicate-job
-tests and run them against your own LiveView and worker.
+handler. Preserve the key in the chat URL and block repeated submits until the
+scoped receipt or the retained root terminal confirms admission. Match the
+terminal to the owner emitter, conversation and request ID. Check the receipt
+on a related event, after cursor expiry and on remount. If the receipt expired,
+read the owner's retained events for the matching terminal. Keep the form
+blocked if confirmation is unavailable. For a Jobs notice use its notification
+key to recover the same admission receipt. Port the lost-reply, expired-receipt
+and duplicate-job tests to your LiveView and worker.
 
 ### Handle process and MCP acknowledgements
 
@@ -417,6 +418,20 @@ the offered definition available while approvals or deferrals remain open.
 Earlier bindings restore under the old fingerprint. New results use the live
 schema, and replays use the recorded final return. Use
 `result_mode: :multimodal` with a nil schema for typed image output.
+
+Recovery of a raw confirmation applies the configured output limits and
+offload. Budget for the same bounded preview the model sees on a live run.
+Recovery skips `after_tool_call/4` and `on_truncate` host callbacks.
+On a failed workflow, read the journal for the effect receipt when progress
+withholds a result that still awaited schema validation.
+
+New `Continuation.reconcile/5` receipts bind the normalized proposal and the
+projected result. Reuse the original revision, operation ID and outcome for an
+exact retry. A receipt already written by an earlier version still loads.
+If replay returns `:operation_conflict`, inspect the existing receipt and
+effect with `Continuation.get/2`. Authorizers that read `target.payload`
+now receive `result` and `proposal_hash` instead of a computed snapshot
+and progress.
 
 ### Tool admission and inspection
 

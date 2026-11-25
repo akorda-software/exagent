@@ -482,6 +482,54 @@ defmodule <%= @web %>.ChatLiveTest do
     end
   end
 
+  test "the retained root terminal confirms an expired admission for stalled and remounted readers", %{conn: conn, scope: scope} do
+    Application.put_env(:<%= @app %>, :chat_model, %Test{label: "Delivered answer"})
+    row = Chat.create(scope)
+    conversation = {row.owner_id, row.id}
+    {:ok, server} = Conversations.ensure(Agents.Conversations, conversation)
+    {:ok, %{event_cursor: start, emitter_id: emitter}} = Server.history_page(server)
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {expires, nonce} = key = Server.new_admission_key(2000)
+    id = "req_" <> nonce
+    url = ~p"/chat/#{row.id}?#{[unconfirmed: nonce, expires: expires]}"
+    {:ok, view, _} = live(conn, url)
+    assert has_element?(view, "#admission", id)
+    :ok = :sys.suspend(view.pid)
+
+    try do
+      assert {:ok, %{request_id: ^id, run_id: run}} =
+        Server.send_message(server, "Delivered question", idempotency_key: key, request_id: id, stream_text: true)
+
+      assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^id, run_id: ^run}}, 5000
+      Process.sleep(max(expires - System.system_time(:millisecond) + 3, 0))
+      assert {:error, :idempotency_expired} = Server.receipt(server, key)
+      assert {:ok, %{items: events}} = Server.events_since(server, start)
+      assert Enum.any?(events, &match?(%Event{type: :run_finished, emitter_id: ^emitter,
+        request_id: ^id, run_id: ^run, root_run_id: ^run, parent_run_id: nil}, &1))
+
+      :ok = :sys.resume(view.pid)
+      assert_patch(view, ~p"/chat/#{row.id}", 2000)
+      {:ok, remounted, _} = live(conn, url)
+      assert_patch(remounted, ~p"/chat/#{row.id}", 2000)
+
+      for reader <- [view, remounted] do
+        assert has_element?(reader, "#messages p", "Delivered answer")
+        refute has_element?(reader, "#admission")
+        refute has_element?(reader, "#prompt button[disabled]")
+        render_submit(reader, "send", %{"prompt" => "Duplicate", "submission" => nonce})
+      end
+
+      {_, other_nonce} = Server.new_admission_key()
+      {:ok, unrelated, _} = live(conn, ~p"/chat/#{row.id}?#{[unconfirmed: other_nonce, expires: expires]}")
+      assert has_element?(unrelated, "#admission", "req_" <> other_nonce)
+      assert has_element?(unrelated, "#prompt button[disabled]")
+      assert {:ok, %{items: ["Delivered question", "Delivered answer"]}} = Server.history_page(server, projection: :chat)
+    after
+      if Process.alive?(view.pid), do: :sys.resume(view.pid)
+      Conversations.stop(Agents.Conversations, conversation)
+    end
+  end
+
   test "an unconfirmed URL must contain a representable admission key", %{conn: conn, scope: scope} do
     Application.put_env(:<%= @app %>, :chat_model, %Test{})
     row = Chat.create(scope)

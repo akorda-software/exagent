@@ -105,8 +105,10 @@ handle lookup returns `:unavailable` because no correction was sent.
 
 The generated LiveView keeps an unconfirmed admission ID in the chat URL
 when reconnecting. Send stays disabled and the reference remains visible
-until a matching event confirms admission. If the event is unavailable,
-use the displayed ID to reconcile against the host's records.
+until the scoped receipt or a matching root terminal confirms admission.
+The view can use a terminal retained by the owner after the receipt expires.
+It matches the owner emitter, conversation and request ID. When neither
+source confirms the admission, use the displayed ID to reconcile it.
 Use `Server.attach(pid, self())` to keep a viewer's conversation active and
 `Server.detach(pid, self())` when the viewer leaves. A viewer's death releases
 its attachment. Each owner admits up to 1024 distinct viewers. Runtime.info

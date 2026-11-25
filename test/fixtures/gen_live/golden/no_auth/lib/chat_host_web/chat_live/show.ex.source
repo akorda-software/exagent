@@ -44,7 +44,7 @@ defmodule ChatHostWeb.ChatLive.Show do
         {:ok, pid} ->
           Process.monitor(pid)
           socket = socket |> assign(:server, pid) |> history(:mount)
-          # A receipt may trigger a URL patch, which must follow mount.
+          # Confirmation may trigger a URL patch, which must follow mount.
           if uncertain_id, do: send(self(), :reconcile_admission)
           {:ok, socket}
 
@@ -82,7 +82,11 @@ defmodule ChatHostWeb.ChatLive.Show do
     do: ~p"/chat/#{elem(socket.assigns.key, 1)}?#{[unconfirmed: nonce, expires: expires]}"
 
   defp track_delivery(socket, nil),
-    do: socket |> next_submission() |> push_patch(to: chat_path(socket, nil), replace: true)
+    do:
+      socket
+      |> clear_flash(:error)
+      |> next_submission()
+      |> push_patch(to: chat_path(socket, nil), replace: true)
 
   defp track_delivery(socket, {_, nonce} = key) do
     socket
@@ -217,6 +221,8 @@ defmodule ChatHostWeb.ChatLive.Show do
   defp apply_events(%{assigns: %{emitter: nil}} = socket, _events), do: history(socket, :latest)
 
   defp apply_events(socket, events) do
+    socket = if admission_terminal?(socket, events), do: track_delivery(socket, nil), else: socket
+
     if Enum.any?(events, &(root_event?(&1) and &1.type in @terminal_events)) do
       history(socket, :latest)
     else
@@ -268,17 +274,57 @@ defmodule ChatHostWeb.ChatLive.Show do
   defp append_delta(_, _, _), do: :omitted
 
   defp reconcile_admission(
-         %{assigns: %{server: pid, emitter: emitter, uncertain_id: id, admission_key: key}} =
-           socket
+         %{assigns: %{server: pid, emitter: emitter, uncertain_id: id}} = socket
        )
        when is_pid(pid) and is_binary(emitter) and is_binary(id) do
-    case Server.receipt(pid, key) do
-      {:ok, _} -> track_delivery(socket, nil)
+    case admission_evidence(socket) do
+      :ok -> track_delivery(socket, nil)
       {:error, _} -> socket
     end
   end
 
   defp reconcile_admission(socket), do: socket
+
+  defp admission_evidence(%{assigns: %{server: pid, admission_key: key}} = socket) do
+    case Server.receipt(pid, key) do
+      {:ok, _} ->
+        :ok
+
+      {:error, :idempotency_expired} = expired ->
+        with {:ok, %{items: events}} <- Server.events_since(pid, nil),
+             true <- admission_terminal?(socket, events) do
+          :ok
+        else
+          _ -> expired
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp admission_terminal?(
+         %{assigns: %{key: {namespace, agent_id}, emitter: emitter, uncertain_id: id}},
+         events
+       )
+       when is_binary(emitter) and is_binary(id) do
+    Enum.any?(events, fn
+      %Event{
+        emitter_id: ^emitter,
+        namespace: ^namespace,
+        agent_id: ^agent_id,
+        request_id: ^id,
+        type: type
+      } = event
+      when root_event?(event) ->
+        type in @terminal_events
+
+      _ ->
+        false
+    end)
+  end
+
+  defp admission_terminal?(_, _), do: false
 
   @impl true
   def handle_event("older", _, %{assigns: %{before: nil}} = socket), do: {:noreply, socket}
@@ -336,8 +382,8 @@ defmodule ChatHostWeb.ChatLive.Show do
     do: {:noreply, unavailable(socket)}
 
   def handle_event("check-admission", _, socket) do
-    case Server.receipt(socket.assigns.server, socket.assigns.admission_key) do
-      {:ok, _} ->
+    case admission_evidence(socket) do
+      :ok ->
         {:noreply, socket |> track_delivery(nil) |> history(:latest)}
 
       {:error, :idempotency_expired} ->

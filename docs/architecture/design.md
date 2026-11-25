@@ -251,7 +251,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` (única
   razón de cancelación: stream parado, `Server.abort/1`, `abort_run/2`),
   `{:model_request_failed, %RequestError{}}` (siempre el struct, §6),
-  `{:incomplete_response, finish}` (`finish` ∈ `:length|:content_filter|:unknown|:incomplete|:error`,
+  `{:incomplete_response, finish}` (`finish` ∈ `:length|:content_filter|:cancelled|:error|:incomplete|:unknown|nil`,
   de cualquier modelo; la respuesta en `pending_response`),
   `{:output_retries_exhausted, e}`, `{:tool_retries_exhausted, name, e}`,
   `{:output_validation_failed, r}`, `{:tool_execution_failed, name, r}`,
@@ -325,12 +325,17 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   automático — la app es dueña de la idempotencia.
 - Cada llamada de una respuesta completa recibe exactamente un `ToolReturn`
   (stubs `:not_executed`) — pareo call/result que exigen los proveedores.
-- Solo `:stop` y `:tool_calls` admiten una respuesta nueva. `:length`,
-  `:content_filter`, `:cancelled`, `:error`, `:unknown`, `:incomplete` y `nil`
-  terminan el run con `{:incomplete_response, f}`. Un valor ajeno se expresa
-  como `:unknown`. El fallo precede los hooks de respuesta y recuperación,
-  las tools y el historial. El ledger cuenta el uso disponible con su cobertura.
-  Tiene prioridad sobre `:deadline_exceeded`.
+- La admisión de una respuesta nueva depende de su `finish_reason`.
+
+  | Finish | Resultado |
+  |---|---|
+  | `:stop`, `:tool_calls` | Admite la respuesta para validar la salida y las tools. |
+  | `:length`, `:content_filter`, `:cancelled`, `:error`, `:incomplete`, `:unknown`, `nil` | Falla con `{:incomplete_response, finish}`. |
+  | Cualquier otro valor | Falla con `{:incomplete_response, :unknown}`. |
+
+  El fallo precede los hooks de respuesta y recuperación, las tools y el
+  historial. El ledger cuenta el uso disponible con su cobertura. El fallo
+  tiene prioridad sobre `:deadline_exceeded`.
   Si supera `max_payload_bytes`, conserva la razón y `pending_response` lleva solo
   finish, uso y `payload_omitted`, como el `RequestError` de un adapter. En streaming,
   la cota del texto acumulado actúa antes del terminal: `{:retention_limit_exceeded,
@@ -342,6 +347,8 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   se aplican a la llamada efectiva; prefijo canónico intacto tras hooks.
 - Evidencia del efecto confirmada (ACK al dueño) antes de `after_tool_call`:
   un hook que falla no borra el outcome.
+  Los errores previos a la validación omiten el valor pendiente de esquema
+  del progreso y del resultado de Composition y Flow. El diario conserva el acuse.
 - Slot de modelo liberado antes de hooks/tools; concurrencia fail-fast sin cola.
 - Uso reconciliado por identidad de operación (snapshot acumulado por petición,
   sin doble suma de hijos); cero explícito ≠ ausente; coste desconocido ≠ 0.
@@ -427,6 +434,12 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - `validate_args/2 :: {:ok, args_originales} | {:error, [%{path: pointer, keyword, message}]}`.
   - `validate_result/2` comprueba JSON portable o contenido multimodal declarado. Si hay esquema, JSV comprueba la representación JSON con claves únicas. El helper devuelve el término original.
   - El runtime valida el retorno de negocio tras los hooks y antes de `OutputLimit`. Publica el JSON comprobado o su vista previa. Un rechazo produce `:tool_error` con un aviso fijo y con el uso declarado. El modelo recibe el aviso y el efecto queda confirmado.
+  - El retorno interno sin valor portable se distingue del error de dominio
+    por el origen del retorno crudo. Un `{:tool_error, msg}` sigue por
+    hooks y guardrails aunque el texto coincida con un aviso interno.
+  - Frame3 comprueba el valor crudo confirmado que sigue en el diario al
+    recuperar y aplica `OutputLimit` y `ResultStore`. La recuperación
+    omite los hooks del host, incluido `on_truncate`.
 - *Retorno del callback* (`t:Tool.result/0`, cerrado; normaliza `Tool.Result`, compartido con Jobs):
   - `v`, `{:ok, v}` y `{:ok, v, %Usage{}}` dan `:succeeded`, y el usage se suma al run.
   - `{:tool_error, msg}` y `{:tool_error, msg, %Usage{}}` dan `:tool_error`: el modelo ve `msg` como error (`is_error` en ReqLLM), el run sigue, no gasta `max_retries` y reinicia la cuenta. Es un efecto confirmado y no se re-ejecuta al reanudar.
@@ -465,7 +478,18 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - `after_model_request(cap, response, req, ctx) :: {:ok, response} | {:error, r}`: solo cambian `parts` (Text, Thinking o ToolCall con binarios); `usage`, `finish_reason` y el resto son de lectura. `req` es la petición enviada.
   - `on_model_request_error(cap, reason, req, ctx) :: {:error, reason} | {:recover, response}`: corre con la petición fallida ya cerrada (span y telemetría registran su propio fallo), solo ante `{:model_request_failed, _}`; devolver otra razón es un fallo del hook. Las razones de guard (plazo, límites, contabilidad, retención, cancelación, finish incompleto) no llegan.
   - `before_tool_call(cap, call, ctx) :: {:ok, call} | {:skip, {:deny, msg}} | {:error, r}`, en la tarea de la tool, con los argumentos originales aunque no cumplan el schema; solo cambia `args`. Un deny deja la call `:denied` con `msg` (`Approval.message?`: 1–4096 bytes UTF-8), sin consultar `Permissions`, el aprobador ni la continuación y sin ejecutar nada; los frames 10/11 lo registran como `call_reject` con razón `"capability_denied"` (fuente host sin preparar, el mensaje como `error` del payload y como contenido del return). En 10/11 los hooks corren una vez, al preparar: `call_prepared` persiste los argumentos efectivos, y una call `prepared` o `approval` reanudada se ejecuta con ellos sin repetir los hooks (una decisión del diario no se recalcula). Un run de agente (frame 3) no persiste los argumentos efectivos y repite los hooks al reanudar. Para detener una call ya preparada se rechaza su aprobación.
-  - Respuestas aportadas (`skip`, `recover`): cortan la cadena de su fase. Se validan como respuesta final del modelo: solo `Text` y `Thinking` (un lote de tools exige una petición admitida), `finish_reason` `nil` o `:stop`, sin `continuation` y `model_name` binario o nil; si no, `{:invalid_field, campo}` o `:invalid_return`. El uso es del runtime: el skip lleva `Usage.sum([])` (cero explícito, elemento neutro de la suma), no admite petición ni emite telemetría o span de modelo y no cuenta en `request_count`; el recover lleva `usage: nil` y la petición fallida conserva el uso registrado (`:partial`). Después siguen el camino de una respuesta del modelo: `after_model_request`, historia, salida y elemento `:model_response`, sin deltas. En un run durable dan `{:unsupported, {:capability_skip | :capability_recover, :continuation}}`.
+  - `skip` y `recover` cortan la cadena de su fase. Exigen una respuesta con
+    partes `Text`, `finish_reason: :stop`, `continuation: nil` y
+    `model_name` binario o nil. Un finish nil devuelve
+    `{:invalid_field, :finish_reason}` en el fallo del hook. Los otros
+    campos inválidos devuelven `{:invalid_field, campo}` y un valor
+    que no es una respuesta devuelve `:invalid_return`.
+    El skip lleva `Usage.sum([])` (cero explícito) y omite la admisión,
+    el conteo, la telemetría y el span de petición. El recover lleva
+    `usage: nil` y conserva el uso de la petición fallida (`:partial`).
+    Ambos pasan por `after_model_request`, historia y validación de salida
+    y emiten `:model_response` sin deltas. En un run durable dan
+    `{:unsupported, {:capability_skip | :capability_recover, :continuation}}`.
   - `after_tool_call(cap, return, call, ctx) :: {:ok, return} | {:error, r}`, tras confirmar el outcome. Solo cambia `content` de un return `:succeeded`, `:tool_error` o `:validation_error`. Con esquema se valida el resultado de la cadena.
   - Errores: `{:error, r}`, una excepción, un throw, un exit o un retorno inválido dan `{:capability_failed, mod, hook, r}` con `r` ∈ la razón devuelta, la excepción, `{kind, valor}`, `:invalid_return`, `{:read_only, campo}`, `{:invalid_field, campo}` o `{:unknown_tool, n}`. Antes del modelo no hay IO; antes de la tool la call queda `:not_executed` con un aviso fijo y el run falla tras el lote; después de la tool se conserva el efecto. La cancelación del stream atraviesa los hooks.
   - Guard 2.x: `use ExAgent.Capability` lanza `CompileError` si el módulo define `before_tool_execute/3`, `after_tool_execute/4` o las aridades 2 de los hooks de modelo; `new/1` y la frontera del run lanzan `ArgumentError` si un módulo las exporta.
@@ -821,8 +845,10 @@ estructurada, un guardrail de salida o un validador activa
 `output_guarded?`. La vista muestra progreso hasta el éxito y después
 presenta el valor aceptado. La cancelación del run raíz limpia el borrador,
 el progreso y refresca la vista. Si pierde el ACK de admisión, el chat conserva
-la clave en la URL y bloquea otro envío hasta confirmar el recibo. Consulta el
-recibo al detectar un evento correlacionado, al reconstruir y al remontar. Abre
+la clave en la URL y bloquea otro envío hasta confirmar el turno. El recibo
+identifica la admisión. Un terminal raíz retenido del mismo emisor, ámbito
+y solicitud también la confirma. Ante una caducidad al reconstruir o remontar,
+el chat busca ese terminal en el buffer del dueño. Abre
 el dueño desde el ámbito y el ID canónico de la fila autorizada. Denegar sin
 motivo registra el mensaje por defecto. El instalador arranca
 Conversations justo después del Repo, antes de Oban, y rechaza un módulo
@@ -1242,7 +1268,7 @@ referencia completa; si falta algún campo devuelve `:continuation_conflict` ant
 | `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable; tras la fecha límite, `:expired` | `admin_reply` |
 | `retry_checkpoint(store, token)` | Reaplica exactamente la transición de datos fallida | igual que `Store.transition` |
 | `recover(store, id, opts)` | Revoca un claim con el lease vencido; vencido el plazo cierra las diferidas como `expire` | intents sin resolver → `uncertain`; si no → `expired`, `pending` (diferida abierta) o `ready` |
-| `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `validation_error`, `denied`, `failed`, `not_executed`) | `admin_reply` |
+| `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `tool_error`, `validation_error`, `denied`, `failed`, `not_executed`) | `admin_reply` |
 | `reconcile_model(store, id, effect_id, %{response, model_data}, opts + agent/continuation)` | Respuesta efectiva tras los hooks y estado portable; sin IO de modelo | ídem |
 | `retry_effect(store, id, binding, opts + accept_duplicate_risk: true, idempotency_key)` | Autoriza un intento nuevo enlazado; no ejecuta | ídem |
 | `acknowledge_history(store, id, opts + evidence_hash, allow_evidence_deletion: true)` | Permite borrar más tarde la incertidumbre histórica; no la resuelve | ídem |
@@ -1265,6 +1291,10 @@ En `decide/4` la operación es el segundo argumento del autorizador. El target d
 elimina `:payload`. La identidad de aprobación y su hash se conservan en la solicitud de `pending/2`.
 Las operaciones administrativas de
 recuperación que documentan `:payload` también reciben la propuesta en ese campo.
+En `reconcile/5` reciben el hash de la propuesta normalizada y el resultado
+proyectado. El Store calcula el frame en el CAS. Un reintento exacto conserva
+su recibo mientras el efecto siga retenido. Una propuesta distinta con el
+mismo ID devuelve `:operation_conflict`, que carece de datos de la propuesta.
 
 *Bandeja.* Las solicitudes de una misma lectura de `pending/2` se deciden en cualquier orden: cada
 una liga `record_id`, `approval_id` y `payload_hash` (o la diferida y su `deferred_hash`), no la
@@ -1921,6 +1951,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Acuses y proyecciones verificadas tras el QA de la ola 12
+
+- **Problema.** Un fallo de contabilidad de Composition o Flow exponía un retorno anterior al esquema. Frame3 recuperaba valores sin aplicar `OutputLimit`. Dos propuestas rechazadas compartían recibo. Un texto de dominio podía saltarse los guards. El chat quedaba bloqueado cuando vencía el recibo aunque conservaba el terminal.
+- **Decisión.** Reservar el valor sin comprobar al proyectar fallos. Reutilizar `OutputLimit` al recuperar. Ligar el recibo a la propuesta normalizada y a su resultado. Distinguir el rechazo interno por su origen. Aceptar el terminal raíz retenido del mismo emisor, conversación y solicitud para resolver el chat.
+- **Alternativas.** Reejecutar hooks en recuperación arriesga repetir efectos del host. Una huella del aviso fija solo la salida proyectada. La historia del chat no aporta identidad de solicitud.
+- **Impacto y migración.** Los registros publicados conservan su formato. Actualizar los hosts que copiaron el generador y pasar `finish_reason: :stop` en `skip` y `recover`. Un intento de reproducir un antiguo recibo de reconciliación sin el hash de la propuesta puede devolver `:operation_conflict`.
+- **Evidencia.** Regresiones de esquema, demanda y Jobs en `tool_result_schema_test.exs`, `server_demand_test.exs`, `jobs_test.exs` y `durable_jobs_test.exs`. El arnés `gen-live` comprueba la vista generada en PostgreSQL privado.
 
 ### 2026-11-25 — Evaluación de terminales de producción
 
