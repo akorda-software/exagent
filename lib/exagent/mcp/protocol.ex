@@ -287,7 +287,7 @@ defmodule ExAgent.MCP.Protocol do
         end)
 
       case Tool.Content.validate(%Tool.Content{parts: parts}) do
-        {:ok, _} -> {:content, parts}
+        {:ok, _} -> {:content, Enum.map(parts, &detach_part/1)}
         _ -> {:error, :invalid_tool_result}
       end
     else
@@ -297,12 +297,18 @@ defmodule ExAgent.MCP.Protocol do
 
   def image_result(other), do: result_to_text(other)
 
+  # The parser can return slices of the entire JSON-RPC message. Detach only
+  # the fields that passed the content size and format checks.
+  defp detach_part(part) do
+    Map.new(part, fn {key, value} -> {key, ExAgent.Retention.detach_binary(value)} end)
+  end
+
   defp extract_text(%{"content" => [], "structuredContent" => structured})
        when is_map(structured),
        do: Jason.encode!(structured)
 
   defp extract_text(%{"content" => content}) when is_list(content),
-    do: Enum.map_join(content, &block_text/1)
+    do: content |> Enum.map_join(&block_text/1) |> ExAgent.Retention.detach_binary()
 
   defp block_text(%{"type" => "text", "text" => text}) when is_binary(text), do: text
 

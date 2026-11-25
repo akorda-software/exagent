@@ -110,6 +110,14 @@ fails with `{:tool_execution_failed, name, :missing_tool_stub}`. Use `%{}`
 to test that a run executes no tools. The identity is the offered name. A
 context-aware stub can distinguish callers with `ctx.agent_name`.
 
+For `Output.function("quote", schema, fun)`, register a substitute under
+`"quote"`. It receives the value accepted by the output validators and
+optionally the run context, in that order. For example, use
+`%{"quote" => fn output, _ctx -> {:ok, output} end}`. The substitute follows
+the output function's success, retry and error contract. A missing entry
+fails before the application function runs. A plain schema output has no
+callback and needs no substitute.
+
 For volatile delegation, register a test delegation callback, for example
 `%{"delegate" => ExAgent.Coordination.delegation_tool(test_child).call}`,
 and add substitutes for the child's tools. Children started with

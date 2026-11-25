@@ -23,6 +23,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   image results in memory as well as on disk. Match `:invalid_json` and
   `:invalid_history` when reading histories. Retained strings own their bytes.
 
+- Fallback now enforces its full capability intersection in direct requests,
+  replay and continuation preflight. A capability change can leave an approved
+  batch ready for a compatible model group even when its static binding still
+  matches. Strict fixtures require a substitute for each invoked output
+  function under its offered name. Supply a callback accepting the validated
+  output and optionally the context. Multimodal tool results require a PNG,
+  JPEG or WebP signature matching the declared MIME type. Replace mislabeled
+  data in tools and fixtures. MCP detaches retained image data and captions
+  from the response body.
+
 - Amazon Bedrock stays on buffered `:text_v1` after offline Claude 3 Haiku
   Converse qualification. Defining tools now explains the loss of envelope
   and tool identity evidence. Streaming tools and C7 tool approvals are

@@ -4,7 +4,8 @@ defmodule ExAgent.Tool.Content do
 
   Return `{:content, parts}`. Each part is a string-keyed map with either
   `"type" => "text"` and UTF-8 `"text"`, or `"type" => "image"`,
-  `"media_type"` (PNG, JPEG or WebP) and padded base64 `"data"`.
+  `"media_type"` (PNG, JPEG or WebP) and padded base64 `"data"` with the
+  corresponding image signature.
   At least one image is required. The content struct must fit within 1 MiB
   measured as an Erlang external term before base64 decoding. The run's
   reservation for the entire return also applies. Guardrails and result hooks
@@ -33,9 +34,19 @@ defmodule ExAgent.Tool.Content do
   defp valid_part?(%{"type" => "image", "media_type" => mime, "data" => data} = p),
     do:
       map_size(p) == 3 and mime in ~w(image/png image/jpeg image/webp) and
-        is_binary(data) and data != "" and match?({:ok, _}, Base.decode64(data))
+        is_binary(data) and matches_media_type?(mime, Base.decode64(data))
 
   defp valid_part?(_), do: false
+
+  defp matches_media_type?("image/png", {:ok, <<137, "PNG", 13, 10, 26, 10, _::binary>>}),
+    do: true
+
+  defp matches_media_type?("image/jpeg", {:ok, <<255, 216, 255, _::binary>>}), do: true
+
+  defp matches_media_type?("image/webp", {:ok, <<"RIFF", _size::32, "WEBP", _::binary>>}),
+    do: true
+
+  defp matches_media_type?(_, _), do: false
 
   @doc false
   def preview(%__MODULE__{parts: parts}) do

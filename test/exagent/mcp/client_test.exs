@@ -193,20 +193,42 @@ defmodule ExAgent.MCP.ClientTest do
       end
     end
 
+    test "projected image and caption release the discarded JSON-RPC metadata" do
+      {client, ref} = controlled_client(image_tools: ["camera"])
+      {task, ^ref, id, _} = pending_request(client, {:call, "camera"})
+      caption = String.duplicate("caption ", 20)
+      data = ExAgent.Test.Image.png_base64()
+
+      send_resp(ref, client, id, %{
+        "content" => [
+          %{"type" => "image", "mimeType" => "image/png", "data" => data},
+          %{"type" => "text", "text" => caption}
+        ],
+        "_meta" => %{"padding" => String.duplicate("x", 2_000_000)}
+      })
+
+      assert {:content, [%{"data" => image}, %{"text" => text}]} = Task.await(task)
+      assert {image, text} == {data, caption}
+
+      for value <- [image, text],
+          do: assert(:binary.referenced_byte_size(value) == byte_size(value))
+    end
+
     @tag :tool_images
     test "opted-in MCP ImageContent reaches the model as a typed result" do
+      data = ExAgent.Test.Image.png_base64()
       {client, ref} = controlled_client(image_tools: ["receipt"])
       agent = discovered_agent(client)
       run = Task.async(fn -> ExAgent.run(agent, "issue a receipt") end)
       assert_receive {:outbound, ^client, ^ref, %{"method" => "tools/call", "id" => id}}, 1_000
 
       send_resp(ref, client, id, %{
-        "content" => [%{"type" => "image", "mimeType" => "image/png", "data" => "AQI="}]
+        "content" => [%{"type" => "image", "mimeType" => "image/png", "data" => data}]
       })
 
       assert {:ok, result} = Task.await(run)
 
-      assert %Tool.Content{parts: [%{"data" => "AQI=", "media_type" => "image/png"}]} =
+      assert %Tool.Content{parts: [%{"data" => ^data, "media_type" => "image/png"}]} =
                Enum.find(
                  ExAgent.Message.parts(result.messages),
                  &is_struct(&1, ExAgent.Message.Part.ToolReturn)

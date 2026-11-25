@@ -4,7 +4,7 @@ defmodule ExAgent.ToolImageResultTest do
   alias ExAgent.Message.Part
   alias ExAgent.Tool.{Content, OutputLimit}
 
-  @data Base.encode64("private image sentinel")
+  @data ExAgent.Test.Image.png_base64()
   @parts [
     %{"type" => "text", "text" => "camera"},
     %{"type" => "image", "media_type" => "image/png", "data" => @data}
@@ -20,7 +20,13 @@ defmodule ExAgent.ToolImageResultTest do
          %{
            part
            | content: %Content{
-               parts: [%{"type" => "image", "media_type" => "image/png", "data" => "AQI="}]
+               parts: [
+                 %{
+                   "type" => "image",
+                   "media_type" => "image/png",
+                   "data" => ExAgent.Test.Image.png_base64()
+                 }
+               ]
              }
          }}
   end
@@ -34,6 +40,38 @@ defmodule ExAgent.ToolImageResultTest do
 
   defp result_part(messages),
     do: Enum.find(Message.parts(messages), &is_struct(&1, Part.ToolReturn))
+
+  test "tool and MCP image results require bytes bearing the declared format signature" do
+    signatures = [
+      {"image/png", <<137, "PNG", 13, 10, 26, 10>>},
+      {"image/jpeg", <<255, 216, 255>>},
+      {"image/webp", <<"RIFF", 4::little-32, "WEBP">>}
+    ]
+
+    tool = Tool.new(result_mode: :multimodal)
+
+    for {mime, signature} <- signatures,
+        bytes <- [
+          signature,
+          "plain text",
+          <<"RIFF", 4::little-32, "WAVE">>,
+          binary_part(signature, 0, byte_size(signature) - 1)
+          | for({other, bytes} <- signatures, other != mime, do: bytes)
+        ] do
+      part = %{"type" => "image", "data" => Base.encode64(bytes), "media_type" => mime}
+      mcp_part = Map.put(Map.delete(part, "media_type"), "mimeType", mime)
+      mcp = ExAgent.MCP.Protocol.image_result(%{"content" => [mcp_part]})
+      validated = Tool.validate_result(tool, %Content{parts: [part]})
+
+      if bytes == signature do
+        assert {:ok, %Content{parts: [^part]}} = validated
+        assert {:content, [^part]} = mcp
+      else
+        assert {:error, [%{keyword: "content"}]} = validated
+        assert {:error, :invalid_tool_result} = mcp
+      end
+    end
+  end
 
   test "only the tagged result becomes media after persistence" do
     for {value, content, tag} <- [
@@ -129,7 +167,7 @@ defmodule ExAgent.ToolImageResultTest do
   end
 
   test "hard retention omits a result before hooks and soft limits keep image bytes out of text stores" do
-    data = @data <> String.duplicate("A", 8_000)
+    data = Base.decode64!(@data) <> String.duplicate("A", 8_000)
     parts = [Map.put(List.last(@parts), "data", Base.encode64(data))]
     value = {:content, parts}
     cache = start_supervised!(Tool.ResultStore.ETS)
@@ -147,7 +185,7 @@ defmodule ExAgent.ToolImageResultTest do
   end
 
   test "a retained base64 slice releases its parent allocation" do
-    source = String.duplicate("QUJD", 8192)
+    source = Base.encode64(Base.decode64!(@data) <> String.duplicate("A", 32_768))
     slice = binary_part(source, 0, 256)
     content = %Content{parts: [Map.put(List.last(@parts), "data", slice)]}
     part = %Part.ToolReturn{content: content, tool_name: "t", tool_call_id: "c"}

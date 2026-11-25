@@ -1137,7 +1137,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
         end
       )
 
-    data = Base.encode64(@secret)
+    data = Base.encode64(Base.decode64!(ExAgent.Test.Image.png_base64()) <> @secret)
     parts = [%{"type" => "image", "data" => data, "media_type" => "image/png"}]
 
     tool =

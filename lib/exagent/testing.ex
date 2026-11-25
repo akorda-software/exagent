@@ -6,13 +6,18 @@ defmodule ExAgent.Testing do
   alias ExAgent.Continuation.Record
   @policy_id "exagent.strict_tools"
 
-  @type tool_stubs :: %{optional(String.t()) => Tool.callback() | :delegate}
+  @type output_stub ::
+          (term() -> ExAgent.Output.function_result())
+          | (term(), ExAgent.RunContext.t() -> ExAgent.Output.function_result())
+  @type tool_stubs :: %{optional(String.t()) => Tool.callback() | output_stub() | :delegate}
 
   @doc """
   Return a strict view of an open cassette. Each admitted tool name must have
   a substitute accepting the validated arguments, or the context and arguments.
   Substitutes use the normal tool return contract. An empty map rejects all
-  admitted calls. Recording and replay both honor the map.
+  admitted calls. Output function substitutes take the validated output and
+  optionally its context, and use the output function return contract.
+  Recording and replay both honor the map.
 
   For a durable delegation descriptor, use `:delegate` to run its journaled
   child under the same fixture and test bindings. For a volatile delegation,
@@ -47,20 +52,30 @@ defmodule ExAgent.Testing do
   # delegation has a different journal shape and requires a real child node.
   @doc false
   def admit(%Fixture{tool_stubs: stubs}, tool, durable?) when is_map(stubs) do
-    case Map.fetch(stubs, tool.name) do
-      :error ->
-        {:error, {:tool_execution_failed, tool.name, :missing_tool_stub}}
-
-      {:ok, stub} ->
-        delegation? = durable? and not is_nil(tool.delegation)
-
-        if (delegation? and stub == :delegate) or (not delegation? and is_function(stub)),
-          do: :ok,
-          else: {:error, {:tool_execution_failed, tool.name, :invalid_delegate_stub}}
-    end
+    with {:ok, _} <- fetch_stub(stubs, tool.name, durable? and not is_nil(tool.delegation)),
+         do: :ok
   end
 
   def admit(_, _, _), do: :ok
+
+  defp fetch_stub(stubs, name, delegation?) do
+    case Map.fetch(stubs, name) do
+      {:ok, :delegate} when delegation? -> {:ok, :delegate}
+      {:ok, stub} when not delegation? and is_function(stub) -> {:ok, stub}
+      {:ok, _} -> {:error, {:tool_execution_failed, name, :invalid_delegate_stub}}
+      :error -> {:error, {:tool_execution_failed, name, :missing_tool_stub}}
+    end
+  end
+
+  @doc false
+  def output_function(%Fixture{tool_stubs: stubs}, name, _) when is_map(stubs) do
+    case fetch_stub(stubs, name, false) do
+      {:ok, fun} when is_function(fun, 1) -> {:ok, fn output, _ctx -> fun.(output) end}
+      result -> result
+    end
+  end
+
+  def output_function(_, _, fun), do: {:ok, fun}
 
   @doc false
   def callable(%Fixture{tool_stubs: stubs}, tool) when is_map(stubs) do

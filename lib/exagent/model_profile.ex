@@ -34,4 +34,43 @@ defmodule ExAgent.ModelProfile do
           supports_json_schema_output: boolean(),
           accounting_quality: accounting_quality()
         }
+
+  @doc false
+  def check_request(%__MODULE__{supports_json_schema_output: supported}, _, %{
+        output_mode: :native
+      })
+      when supported != true, do: {:error, {:unsupported, :native_output}}
+
+  def check_request(%__MODULE__{supports_tools: false}, _, params)
+      when params.function_tools != [] or params.output_tools != [],
+      do: {:error, {:unsupported, :tools}}
+
+  def check_request(%__MODULE__{supports_tools: supported} = profile, messages, params)
+      when is_boolean(supported), do: check_images(profile, messages, params)
+
+  def check_request(_, _, _), do: {:error, :invalid_model_profile}
+
+  @doc false
+  def check_images(%__MODULE__{supports_image_tool_results: true}, _, _), do: :ok
+
+  def check_images(model_or_profile, messages, params) do
+    if images_required?(messages, params) and not supports_images?(model_or_profile),
+      do: {:error, {:unsupported, :image_tool_results}},
+      else: :ok
+  end
+
+  defp images_required?(messages, params) do
+    Enum.any?(params.function_tools, &match?(%ExAgent.Tool{result_mode: :multimodal}, &1)) or
+      Enum.any?(messages, fn msg ->
+        Enum.any?(
+          msg.parts,
+          &match?(%ExAgent.Message.Part.ToolReturn{content: %ExAgent.Tool.Content{}}, &1)
+        )
+      end)
+  end
+
+  defp supports_images?(%__MODULE__{} = profile), do: profile.supports_image_tool_results == true
+
+  defp supports_images?(model),
+    do: match?(%__MODULE__{supports_image_tool_results: true}, ExAgent.Model.profile(model))
 end

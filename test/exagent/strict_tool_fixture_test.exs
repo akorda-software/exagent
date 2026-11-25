@@ -45,6 +45,59 @@ defmodule ExAgent.StrictToolFixtureTest do
 
   defp returns(result), do: for(%Part.ToolReturn{} = p <- Message.parts(result.messages), do: p)
 
+  test "strict recording and replay substitute the named output function after validators", ctx do
+    output =
+      ExAgent.Output.function("quote", %{"type" => "object"}, fn _, _ ->
+        :atomics.add(ctx.effects, 1, 1)
+        {:ok, "live"}
+      end)
+
+    call = %Part.ToolCall{tool_name: "quote", tool_call_id: "q", args: %{}}
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, [call]}]},
+        output: output,
+        output_validators: [fn _, _ -> {:ok, %{"accepted" => true}} end]
+      )
+
+    for {mode, stubs, expected} <- [
+          {:record, %{}, :missing_tool_stub},
+          {:replay, %{}, :missing_tool_stub},
+          {:replay, %{"quote" => :delegate}, :invalid_delegate_stub},
+          {:replay, %{"quote" => fn %{"accepted" => true} -> {:ok, "one"} end}, "one"},
+          {:replay,
+           %{
+             "quote" => fn %{"accepted" => true}, %ExAgent.RunContext{} ->
+               {:ok, "two"}
+             end
+           }, "two"}
+        ] do
+      {:ok, f} = Fixture.open(ctx.path, mode: mode, tool_stubs: stubs)
+
+      result =
+        if mode == :record do
+          ExAgent.run(agent, "go", fixture: f)
+        else
+          case agent |> ExAgent.run_stream("go", fixture: f) |> Enum.at(-1) do
+            {:result, value} -> {:ok, value}
+            {:error, _} = error -> error
+          end
+        end
+
+      assert {:ok, _} = Fixture.close(f)
+      assert :atomics.get(ctx.effects, 1) == 0
+
+      case expected do
+        value when is_binary(value) ->
+          assert {:ok, %{output: ^value, output_name: "quote"}} = result
+
+        reason ->
+          assert {:error, %{reason: {:tool_execution_failed, "quote", ^reason}}} = result
+      end
+    end
+  end
+
   test "record and streamed replay dispatch edited arguments only to the registered callback",
        ctx do
     parent = self()

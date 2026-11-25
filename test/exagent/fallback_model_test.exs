@@ -1068,6 +1068,26 @@ defmodule ExAgent.FallbackModelTest do
     end
   end
 
+  test "a replacement that drops tools prevents dispatch to the next leaf" do
+    params = %ModelRequestParameters{function_tools: [Tool.new(name: "write")]}
+
+    for mode <- [:buffered, :stream] do
+      plain = Scripted.new("plain", [:ok])
+      first = Scripted.new("primary", [%{status(503) | model: plain}])
+      group = fallback([first, Scripted.new("backup", [:ok])], max_retries: 0)
+
+      assert {:error,
+              %RequestError{
+                provider: :fallback,
+                reason: {:unsupported, :tools},
+                model: %{models: [^plain, _]}
+              }} = request_error(mode, group, params)
+
+      assert_received {:attempt, "primary", _}
+      refute_received {:attempt, _, _}
+    end
+  end
+
   test "construction rejects duplicate candidate and retry options" do
     primary = Scripted.new("primary", [])
     backup = Scripted.new("backup", [])

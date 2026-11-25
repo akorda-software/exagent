@@ -307,6 +307,13 @@ defmodule ExAgent.Run.Output do
   defp output_function(%{function: nil}, output, _state), do: {:ok, output}
 
   defp output_function(%{function: fun, name: name}, output, state) do
+    case ExAgent.Testing.output_function(state.execution_scope.fixture, name, fun) do
+      {:ok, callback} -> apply_output_function(callback, name, output, state)
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp apply_output_function(fun, name, output, state) do
     result =
       case call_output_function(fun, output, Run.build_context(state)) do
         {:ok, value} ->

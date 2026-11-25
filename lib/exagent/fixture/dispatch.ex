@@ -4,10 +4,24 @@ defmodule ExAgent.Fixture.Dispatch do
   alias ExAgent.Continuation.Record
   alias ExAgent.Fixture.ResultReferences
   alias ExAgent.Message.Part
+  alias ExAgent.Models.Fallback
 
   def prepare(nil, _, _, _, _), do: nil
 
+  # A direct replay can answer without entering the Fallback adapter. Check
+  # the current group before consuming a cassette entry with the same binding.
+  def prepare(f, %Fallback{} = group, messages, settings, params) do
+    case Fallback.validate_request(group, messages, params) do
+      :ok -> lookup(f, group, messages, settings, params)
+      {:error, reason} -> {:invalid_request, Fallback.own_error(reason)}
+    end
+  end
+
   def prepare(f, model, messages, settings, params) do
+    lookup(f, model, messages, settings, params)
+  end
+
+  defp lookup(f, model, messages, settings, params) do
     req = request(model, messages, settings, params)
     {messages, refs} = ResultReferences.request(req["messages"])
     req = %{req | "messages" => messages}
@@ -58,6 +72,8 @@ defmodule ExAgent.Fixture.Dispatch do
   end
 
   defp apply_plan(nil, kind, model, live), do: guarded(kind, model, live)
+  defp apply_plan({:invalid_request, error}, :sync, _, _), do: {:error, error}
+  defp apply_plan({:invalid_request, error}, :stream, _, _), do: [{:error, error}]
   defp apply_plan({:miss, reason}, kind, _, _), do: failure(kind, reason, :fixture)
 
   defp apply_plan({:replay, entry}, kind, model, _) do

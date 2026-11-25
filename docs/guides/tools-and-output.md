@@ -144,11 +144,14 @@ ExAgent.Tool.new(
 )
 ```
 
-Use PNG, JPEG or WebP and padded base64. Include at least one image. An
+Use PNG, JPEG or WebP and padded base64. The decoded bytes must carry the
+signature of the declared MIME type. Include at least one image. An
 ordinary list or map returned with `{:ok, value}` still travels as JSON text.
 The tagged content must fit within 1 MiB as an Erlang external term, including
 base64 expansion and part overhead. ExAgent checks this before decoding any
 image. The run's payload and history reservations also cover the whole return.
+For an opted-in MCP tool, the client detaches the accepted image and caption
+from the JSON-RPC body so keeping them lets discarded metadata be collected.
 
 `Guardrail.tool_output/2` receives a `ToolReturn` whose `content` is
 `%ExAgent.Tool.Content{parts: parts}` while media is retained. A trip withholds

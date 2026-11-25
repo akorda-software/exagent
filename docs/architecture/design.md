@@ -374,6 +374,10 @@ Una tool con `result_mode: :multimodal` puede devolver `{:content, parts}`.
 El historial conserva su tipo, la reserva acota el resultado antes de confirmar
 el efecto y el modelo recibe imágenes en el resultado de la llamada original.
 Las proyecciones de eventos, trazas y transcripciones llevan el número de imágenes.
+Tras comprobar el tamaño y el base64, se contrasta la firma PNG, JPEG o WebP
+con el MIME declarado. MCP separa las cadenas retenidas del cuerpo recibido.
+En fixtures estrictas, el nombre de la función de salida resuelve su sustituto
+después de los validadores de salida.
 
 El inventario se compone con `ExAgent.Toolset` al construir el agente. Las reglas
 casan con los nombres finales. `requires_approval: true` exige al menos una revisión
@@ -654,6 +658,10 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - Un coste calculado con una dimensión facturable `unavailable` es `partial` (`cents` nil, `subtotal_cents` conservado); sin ninguna dimensión facturable `available` es `unavailable` (stock tasaría a cero lo no informado). La cache no se factura si el input es inclusivo y el catálogo no tiene tarifa de cache. Un cargo informado por el proveedor (OpenRouter `cost`) sigue `available`.
 
 *Models.Fallback.*
+- Antes de elegir candidato se exigen las capacidades de todas las hojas para
+  la petición. El control incluye la API directa, las imágenes del historial
+  y el lote restaurado antes de reclamarlo. Un cambio de perfil puede
+  rechazarse incluso si el binding persistido sigue coincidiendo.
 - `new/1` (`:models` obligatoria, solo keyword list) valida el árbol y la unicidad de claves, y lanza ArgumentError si falla. Defaults: `max_retries` 2 (0..10), `backoff_ms` 500, `max_backoff_ms` 8000, `retry_statuses` [408, 429, 500, 502, 503, 504, 529] y `retry_transport` false. Un grupo inválido en un run devuelve `{:model_request_failed, %RequestError{provider: :fallback, reason: {:invalid_option, f}}}` con cero peticiones.
 - Plan: hasta `max_retries+1` intentos por candidato y después el siguiente.
 - Solo reintenta un `RequestError` sin `partial_response` cuyo status esté en `retry_statuses`. Con `retry_transport: true` reintenta también los fallos de transporte y `{:timeout, :total}`.
@@ -1819,6 +1827,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** `durable_jobs_test.exs` comprueba rollback, entrega real,
   pérdida de worker/acuse, rechazo, poda y plazos con PostgreSQL 17.4 local y
   Oban manual. `mcp/server_test.exs` observa el rechazo antes del callback.
+
+### 2026-11-25 — Capacidades de Fallback, sustitución de salida y contenido de imagen
+
+- **Problema.** Una hoja compatible ocultaba la pérdida de capacidades de otra y permitía ejecutar un lote aprobado antes del fallo. El replay estricto podía llamar a la función de salida real. Un resultado MCP conservaba el binario completo mediante el base64 y admitía texto etiquetado como PNG.
+- **Decisión.** El preflight y el despacho de Fallback exigen el perfil común antes de seleccionar la hoja. C7 contrasta también el binding de todas las hojas antes del claim. Las funciones de salida se sustituyen por nombre tras los validadores. El resultado tipado comprueba la firma de los bytes y MCP desliga las cadenas aceptadas del cuerpo JSON.
+- **Alternativas.** Validar solo la hoja seleccionada permite efectos que impiden continuar con el grupo. Cambiar el binding persistido no cubriría el despacho directo. Descodificar los píxeles ampliaría el coste y la superficie del lector.
+- **Impacto y migración.** Configurar hojas compatibles, registrar los sustitutos de salida e identificar correctamente las imágenes. Los registros 2.x conservan su lector y el binding existente.
+- **Evidencia.** Tests offline de Fallback directo, reanudación sin cambio del registro, replay, firmas cruzadas y tamaño del binario referenciado mediante MCP. Cualificación de endpoints reales pendiente.
 
 ### 2026-11-25 — Rechazo del perfil Bedrock Converse con tools
 

@@ -759,10 +759,16 @@ Fallback returns the first mismatch.
 
 For persisted continuations, each candidate must implement
 `c:ExAgent.Model.validate_resume/4`, including candidates in nested fallbacks.
-Fallback checks that the callbacks exist before opening or claiming the record.
-It runs validation in candidate order and stops at the first acceptance or
-terminal error. Unused backups are checked for callback presence only. Ordinary
-fallbacks can still use adapters without this callback.
+Before opening or claiming the record, Fallback checks callback presence and
+the capabilities of the whole group. Every leaf must support the offered tools,
+native output when requested, and any image tool results offered or already
+in history. Direct buffered and streaming requests enforce the same profile.
+On resume, an unchanged static binding still requires these checks. For
+example, adding a text-only Bedrock backup prevents an approved tool batch
+from executing and leaves the approval ready for a compatible group.
+History selection then runs candidate preflights in order and stops at the
+first acceptance or terminal error. Ordinary fallbacks can use adapters
+without a continuation preflight callback.
 
 ## Share a provider quota across runs
 

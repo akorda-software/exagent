@@ -3,7 +3,7 @@ defmodule ExAgent.Run.Loop do
   # Step driver: prepares tools and request parameters, advances steps under
   # limits and capability hooks, and dispatches each model response.
 
-  alias ExAgent.{Model, ModelRequestParameters, Tool}
+  alias ExAgent.{Model, ModelProfile, ModelRequestParameters, Tool}
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
@@ -283,7 +283,12 @@ defmodule ExAgent.Run.Loop do
     Run.protect(state, fn ->
       with {:ok, state} <- prepare_request_tools(state),
            {:ok, state} <- Output.prepare_request_output(state),
-           :ok <- check_image_requirements(state) do
+           :ok <-
+             ModelProfile.check_images(
+               state.model,
+               state.request_messages || state.messages,
+               state.params
+             ) do
         ModelRequest.accept_skipped(%{state | model_request: sent_request(state)}, skipped)
       else
         {:error, reason} -> Run.fail(state, reason)
@@ -370,35 +375,11 @@ defmodule ExAgent.Run.Loop do
       when v in [10, 11], do: {:error, {:unsupported, :composition_json_output_without_tool}}
 
   def check_model_requirements(state) do
-    tools? = state.params.function_tools != [] or state.params.output_tools != []
-    native? = state.params.output_mode == :native
-
-    case Model.profile(state.model) do
-      %ExAgent.ModelProfile{supports_json_schema_output: supported}
-      when native? and supported != true ->
-        {:error, {:unsupported, :native_output}}
-
-      %ExAgent.ModelProfile{supports_tools: false} when tools? ->
-        {:error, {:unsupported, :tools}}
-
-      %ExAgent.ModelProfile{supports_tools: supported} = profile when is_boolean(supported) ->
-        check_image_requirements(state, profile)
-
-      _ ->
-        {:error, :invalid_model_profile}
-    end
-  end
-
-  defp check_image_requirements(state, profile \\ nil) do
-    images? =
-      Enum.any?(state.params.function_tools, &(&1.result_mode == :multimodal)) or
-        Enum.any?(state.request_messages || state.messages, fn msg ->
-          Enum.any?(msg.parts, &match?(%Part.ToolReturn{content: %ExAgent.Tool.Content{}}, &1))
-        end)
-
-    if images? and (profile || Model.profile(state.model)).supports_image_tool_results != true,
-      do: {:error, {:unsupported, :image_tool_results}},
-      else: :ok
+    ModelProfile.check_request(
+      Model.profile(state.model),
+      state.request_messages || state.messages,
+      state.params
+    )
   end
 
   defp check_usage_limits(state), do: ExecutionScope.check_request(state.execution_scope)

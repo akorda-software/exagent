@@ -20,7 +20,15 @@ defmodule ExAgent.ToolResultRestoreTest do
       store: store
     } do
       cache = start_supervised!(ETS)
-      parts = [%{"type" => "image", "media_type" => "image/png", "data" => "AQI="}]
+
+      parts = [
+        %{
+          "type" => "image",
+          "media_type" => "image/png",
+          "data" => ExAgent.Test.Image.png_base64()
+        }
+      ]
+
       config = [value: {:content, parts}, result_mode: :multimodal]
       {agent, opts} = definition(engine, cache, store, config)
       assert {:ok, %{status: :paused}} = engine.run(agent, "go", opts)
@@ -45,7 +53,12 @@ defmodule ExAgent.ToolResultRestoreTest do
       store: store
     } do
       cache = start_supervised!(ETS)
-      data = Base.encode64(String.duplicate("durable image", 64))
+
+      data =
+        Base.encode64(
+          Base.decode64!(ExAgent.Test.Image.png_base64()) <> String.duplicate("durable image", 64)
+        )
+
       parts = [%{"type" => "image", "media_type" => "image/png", "data" => data}]
 
       {agent, opts} =

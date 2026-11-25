@@ -78,7 +78,8 @@ defmodule ExAgent.Models.Fallback do
   skipped candidates after a dispatched request failed, Fallback returns that
   provider error. If every candidate was skipped, it returns the first
   mismatch. Malformed history and other
-  configuration errors remain terminal. The profile is the intersection of the models' profiles.
+  configuration errors remain terminal. The required capabilities must be present
+  in every leaf before dispatch or continuation selection, including unused backups.
   `model_name/1` and `system/1` report the first model. A two-argument
   `estimate_cost` callback receives this fallback struct and the usage.
   To budget across candidates with different prices, pass the highest input
@@ -151,7 +152,7 @@ defmodule ExAgent.Models.Fallback do
 
   @impl true
   def request(model, messages, settings, params) do
-    case validate_tree(model) do
+    case validate_request(model, messages, params) do
       :ok -> public_result(run_group(model, messages, settings, params))
       {:error, reason} -> {:error, own_error(reason)}
     end
@@ -198,7 +199,7 @@ defmodule ExAgent.Models.Fallback do
 
   @impl true
   def request_stream(model, messages, settings, params) do
-    case validate_tree(model) do
+    case validate_request(model, messages, params) do
       :ok -> group_stream(model, messages, settings, params, :public)
       {:error, reason} -> {:error, own_error(reason)}
     end
@@ -226,11 +227,21 @@ defmodule ExAgent.Models.Fallback do
 
   @impl true
   def validate_resume(%__MODULE__{} = model, messages, settings, params) do
-    with :ok <- validate_tree(model) do
+    with :ok <- validate_request(model, messages, params) do
       if preflight_tree?(model),
         do: project_error(select(model, messages, settings, params, nil), {model, false}),
         else: {:error, :model_continuation_preflight_required}
     end
+  end
+
+  @doc false
+  def validate_request(model, messages, params) do
+    with :ok <- validate_tree(model), do: check_capabilities(model, messages, params)
+  end
+
+  defp check_capabilities(model, messages, params) do
+    with {:error, reason} <- ModelProfile.check_request(profile(model), messages, params),
+         do: {:error, own_error(reason)}
   end
 
   defp preflight_tree?(%__MODULE__{models: [_ | _] = models}),
@@ -434,7 +445,8 @@ defmodule ExAgent.Models.Fallback do
              true <- retryable?(reason, model),
              {[{next, _} | _] = plan, delay} <-
                next_attempt(rest, index, retry, model, reason, deadline),
-             true <- fits_deadline?(delay, deadline) do
+             true <- fits_deadline?(delay, deadline),
+             :ok <- check_updated_capabilities(reason, current, messages, params) do
           wait_started = System.monotonic_time()
 
           ExAgent.Telemetry.execute(
@@ -450,11 +462,22 @@ defmodule ExAgent.Models.Fallback do
               attempt(plan, current, messages, settings, later_attempt(params), fun, nil, error),
             else: project_error(error, current)
         else
-          :invalid_model -> terminal_error(error, current)
-          _ -> project_error(error, current)
+          {:error, %RequestError{}} = rejected ->
+            terminal_error(undispatched_error(rejected, previous_usage(error)), current)
+
+          :invalid_model ->
+            terminal_error(error, current)
+
+          _ ->
+            project_error(error, current)
         end
     end
   end
+
+  defp check_updated_capabilities(%RequestError{model: %_{}}, {group, _}, messages, params),
+    do: check_capabilities(group, messages, params)
+
+  defp check_updated_capabilities(_, _, _, _), do: :ok
 
   # A nested group with no dispatched error lets its parent retain an earlier one.
   defp later_attempt(%{rate_admission: nil} = params), do: params

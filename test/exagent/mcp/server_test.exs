@@ -59,9 +59,11 @@ defmodule ExAgent.MCP.ServerTest do
 
   @tag :tool_images
   test "exports text and ImageContent in order" do
+    data = ExAgent.Test.Image.png_base64()
+
     parts = [
       %{"type" => "text", "text" => "label"},
-      %{"type" => "image", "media_type" => "image/png", "data" => "AQI="}
+      %{"type" => "image", "media_type" => "image/png", "data" => data}
     ]
 
     server =
@@ -71,7 +73,7 @@ defmodule ExAgent.MCP.ServerTest do
              call(server, ready(server), "image")
 
     assert caption == hd(parts)
-    assert image == %{"type" => "image", "mimeType" => "image/png", "data" => "AQI="}
+    assert image == %{"type" => "image", "mimeType" => "image/png", "data" => data}
   end
 
   test "tool guardrails block before the effect or withhold a confirmed result" do

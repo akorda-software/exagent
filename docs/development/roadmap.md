@@ -32,6 +32,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   de Jobs cubren rollback, reinicio y cambio de Repo, unicidad, telemetría,
   plazo C7, rechazo del Server y validación del resolver. La poda conserva
   el ID frente a retrocesos del reloj. El host conserva y protege esas marcas.
+- **Revisión de imágenes, replay y Bedrock (ola 7).** Corregidos el preflight y
+  el despacho directo de grupos mixtos, la sustitución de funciones de salida,
+  la retención MCP y la comprobación MIME por firma. Evidencia offline en
+  `fallback_capabilities_test.exs`, `strict_tool_fixture_test.exs`,
+  `mcp/client_test.exs` y `tool_image_result_test.exs`. El rechazo C7 conserva
+  la revisión aprobada. La cualificación ante proveedores reales sigue pendiente.
 
 - **Tools en Bedrock Converse (ola 6).** Evaluación offline cerrada con rechazo
   del perfil en ReqLLM 1.31.0. `req_llm_bedrock_test.exs` verifica SigV4, ida
