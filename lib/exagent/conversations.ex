@@ -226,6 +226,9 @@ defmodule ExAgent.Conversations do
   that explicitly discarded the unread request during termination. The exit
   reason alone cannot establish non-delivery.
   Keep other effects outside it.
+  To submit a keyed turn, mint its `Server.new_admission_key/1` before building
+  the callback and capture it in the closure. The callback and any caller retry
+  then identify the same logical turn.
   The timeout option bounds activation and waiting for a superseded owner.
   """
   def call(name, key, fun, opts \\ []) when is_function(fun, 1) do

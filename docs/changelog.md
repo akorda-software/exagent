@@ -384,6 +384,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   diagnostics. Treat unrecognized HTTP 5xx responses and a forwarded direct
   `{:error, {:jsonrpc_error, -32004}}` as unconfirmed effects to reconcile.
 
+- Opt into a turn admission receipt with `idempotency_key:` on Server chat,
+  send and steer. A keyed chat returns the reserved run ID before completion.
+  Preserve the key and input across retries or query `Server.receipt/2`.
+  Finished Jobs notifications reuse their key. C7 Servers persist the scoped
+  intent in the existing Store before dispatch. [Migration](guides/migration.md#recover-a-turn-admission)
+
 - Replace `max_wait: n` in `Jobs.tools/2` and `Jobs.Durable.tools/2` with
   `max_wait_seconds: n`. The model still calls `job_status` and `wait_job`
   with the same schemas. In earlier 3.0 candidates, rename Elixir calls to

@@ -1,0 +1,246 @@
+defmodule ExAgent.Server.Admission do
+  @moduledoc false
+  alias ExAgent.{Options, Store}
+  alias ExAgent.Continuation.Record
+
+  @day 86_400_000
+  @max_entries 256
+  def blank, do: %{"version" => 1, "floor" => 0, "entries" => %{}}
+
+  def new_key(ttl) do
+    Options.check!(
+      is_integer(ttl) and ttl in 1..4_294_967_295,
+      "Server",
+      :ttl_ms,
+      "1..4294967295 milliseconds"
+    )
+
+    {System.system_time(:millisecond) + ttl,
+     Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)}
+  end
+
+  def job_key(identity, timestamp) do
+    {:ok, digest} = Record.digest(identity)
+    {timestamp + @day, "job:" <> digest}
+  end
+
+  def request_id(key), do: "req_" <> key_id(key)
+
+  # The key must remain recognizable across VM and library upgrades.
+  defp key_id({expires, id}),
+    do: :crypto.hash(:sha256, <<expires::64, id::binary>>) |> Base.encode16(case: :lower)
+
+  def limit!(limit) do
+    Options.check!(
+      is_integer(limit) and limit in 1..@max_entries,
+      "Server",
+      :max_admission_receipts,
+      "1..256 receipts"
+    )
+
+    limit
+  end
+
+  def validate_key!({expires, id}) do
+    Options.check!(
+      Record.timestamp?(expires) and Record.text?(id),
+      "Server",
+      :idempotency_key,
+      "an {expiry_in_utc_milliseconds, client_id} pair"
+    )
+  end
+
+  def validate_key!(_),
+    do:
+      Options.invalid!(
+        "Server",
+        :idempotency_key,
+        "an {expiry_in_utc_milliseconds, client_id} pair"
+      )
+
+  def fingerprint(kind, prompt, opts) do
+    input =
+      opts
+      |> Keyword.drop([:request_id, :idempotency_key, :timeout, :trace_context, :observability])
+      |> Enum.sort()
+
+    hash({1, kind, prompt, input})
+  end
+
+  defp hash(input) do
+    :crypto.hash(:sha256, :erlang.term_to_binary(input, [:deterministic, {:minor_version, 2}]))
+    |> Base.encode16(case: :lower)
+  end
+
+  def lookup(state, key), do: access(state, key, :lookup)
+
+  def claim(state, opts) do
+    {digest, run_id} = Keyword.fetch!(opts, :admission_intent)
+
+    row = %{
+      "fingerprint" => digest,
+      "run_id" => run_id,
+      "request_id" => :binary.copy(opts[:request_id])
+    }
+
+    access(state, opts[:idempotency_key], {:claim, row, state.max_admission_receipts})
+  end
+
+  def receipt(row), do: %{run_id: row["run_id"], request_id: row["request_id"], status: :admitted}
+
+  defp access(%{continuation_config: nil} = state, {expires, _} = key, action) do
+    {reply, journal} =
+      apply_action(
+        state.admissions,
+        {expires, key_id(key)},
+        action,
+        System.system_time(:millisecond)
+      )
+
+    {reply, %{state | admissions: journal}}
+  end
+
+  defp access(state, {expires, _} = key, action) do
+    %Store.Scope{store: {mod, config}, namespace: namespace} = state.store
+
+    if function_exported?(mod, :turn_admission, 4) do
+      stored =
+        Store.protect(
+          fn ->
+            mod.turn_admission(
+              config,
+              {namespace, state.agent_id},
+              {expires, key_id(key)},
+              action
+            )
+          end,
+          :load
+        )
+
+      {store_reply(stored, action, expires), state}
+    else
+      {{:error, {:unsupported, :turn_admission}}, state}
+    end
+  end
+
+  defp store_reply({:ok, {status, row}} = reply, action, expires) do
+    if valid_reply?(status, row, action, expires), do: reply, else: unknown(action)
+  end
+
+  defp store_reply({:error, reason} = error, _, _)
+       when reason in [
+              :not_found,
+              :idempotency_expired,
+              :idempotency_conflict,
+              :receipt_limit,
+              :invalid_record
+            ],
+       do: error
+
+  defp store_reply(_, action, _), do: unknown(action)
+  defp unknown(:lookup), do: {:error, :unavailable}
+  defp unknown(_), do: {:error, :result_unconfirmed}
+
+  defp valid_reply?(:existing, row, :lookup, expires),
+    do: valid_row?(row) and row["expires"] == expires
+
+  defp valid_reply?(status, row, {:claim, candidate, _}, expires)
+       when status in [:existing, :new] do
+    valid_row?(row) and row["expires"] == expires and
+      row["fingerprint"] == candidate["fingerprint"] and
+      (status == :existing or row === Map.put(candidate, "expires", expires))
+  end
+
+  defp valid_reply?(_, _, _, _), do: false
+
+  # The floor survives reclamation even when a host clock moves backwards.
+  # Only the fresh claimant receives authority to dispatch the reserved run.
+  def apply_action(journal, {expires, key}, action, now) do
+    floor = max(now, journal["floor"])
+
+    cond do
+      not (Record.timestamp?(expires) and digest?(key) and valid_action?(action)) ->
+        {{:error, :invalid_command}, journal}
+
+      expires <= floor ->
+        {{:error, :idempotency_expired}, journal}
+
+      true ->
+        case {journal["entries"][key], action} do
+          {nil, :lookup} ->
+            {{:error, :not_found}, journal}
+
+          {row, :lookup} ->
+            {{:ok, {:existing, row}}, journal}
+
+          {nil, {:claim, candidate, limit}} ->
+            insert(journal, floor, key, expires, candidate, limit)
+
+          {%{"fingerprint" => fp} = row, {:claim, %{"fingerprint" => fp}, _}} ->
+            {{:ok, {:existing, row}}, journal}
+
+          _ ->
+            {{:error, :idempotency_conflict}, journal}
+        end
+    end
+  end
+
+  def apply_action(journal, _, _, _), do: {{:error, :invalid_command}, journal}
+
+  defp valid_action?(:lookup), do: true
+
+  defp valid_action?({:claim, %{} = candidate, limit}) when limit in 1..@max_entries,
+    do: map_size(candidate) == 3 and valid_row?(Map.put(candidate, "expires", 0))
+
+  defp valid_action?(_), do: false
+
+  defp insert(journal, floor, key, expires, candidate, limit) do
+    live = Map.reject(journal["entries"], fn {_, r} -> r["expires"] <= floor end)
+
+    if map_size(live) < limit do
+      row = Map.put(candidate, "expires", expires)
+      {{:ok, {:new, row}}, %{journal | "floor" => floor, "entries" => Map.put(live, key, row)}}
+    else
+      {{:error, :receipt_limit}, journal}
+    end
+  end
+
+  def encode(journal, scope), do: Jason.encode!(Map.put(journal, "conversation", scope))
+
+  def decode(bytes, scope) when is_binary(bytes) and byte_size(bytes) <= 1_048_576 do
+    with {:ok, ordered} <- ExAgent.Tool.JSON.decode_ordered(bytes),
+         {:ok,
+          %{"conversation" => ^scope, "version" => 1, "floor" => floor, "entries" => entries} =
+            journal} <- ExAgent.Tool.JSON.unique_value(ordered),
+         true <-
+           map_size(journal) == 4 and Record.timestamp?(floor) and is_map(entries) and
+             map_size(entries) <= @max_entries,
+         true <-
+           Enum.all?(entries, fn {key, row} ->
+             digest?(key) and valid_row?(row) and row["expires"] > floor
+           end) do
+      {:ok, Map.delete(journal, "conversation")}
+    else
+      _ -> {:error, :invalid_record}
+    end
+  end
+
+  def decode(_, _), do: {:error, :invalid_record}
+
+  defp valid_row?(
+         %{
+           "fingerprint" => fingerprint,
+           "run_id" => run,
+           "request_id" => request,
+           "expires" => expires
+         } = row
+       ),
+       do:
+         map_size(row) == 4 and digest?(fingerprint) and Record.text?(run) and
+           Record.text?(request) and Record.timestamp?(expires)
+
+  defp valid_row?(_), do: false
+
+  defp digest?(value),
+    do: is_binary(value) and byte_size(value) == 64 and String.match?(value, ~r/\A[0-9a-f]{64}\z/)
+end

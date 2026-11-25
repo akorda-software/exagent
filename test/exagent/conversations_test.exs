@@ -316,6 +316,34 @@ defmodule ExAgent.ConversationsTest do
     assert {:error, :unavailable} = Server.steer_run(owner, "run", "new direction")
   end
 
+  test "a keyed submission keeps its identity through the non-delivery retry", context do
+    parent = self()
+
+    key =
+      manager(context, %Test{
+        script: [
+          fn ->
+            send(parent, :executed)
+            "done"
+          end
+        ]
+      })
+
+    {:ok, first} = Conversations.ensure(@name, key)
+    admission = Server.new_admission_key()
+
+    submit = fn pid ->
+      if pid == first, do: GenServer.stop(pid)
+      Server.send_message(pid, "once", idempotency_key: admission)
+    end
+
+    assert {:ok, %{status: :admitted}} = ack = Conversations.call(@name, key, submit)
+    assert_receive :executed
+    assert Conversations.call(@name, key, submit) == ack
+    assert Conversations.call(@name, key, &Server.receipt(&1, admission)) == ack
+    refute_received :executed
+  end
+
   test "stop reports the work it drops and unread calls retry on a new owner", context do
     parent = self()
 

@@ -17,6 +17,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   Evidencia en `test_model_stream_test.exs`, `steering_test.exs`, el LiveView
   generado y `examples/stream_failure.exs`. Los timeouts son simulados.
 - **Avisos de Jobs (ola 8).** Aviso tipado del host y consulta del resultado por ámbito, tanto en memoria como con Oban. El chat distingue la actividad. Evidencia en `jobs_test.exs`, `durable_jobs_test.exs` con PostgreSQL, `continuation_server_test.exs`, fixtures 2.x y la prueba generada de LiveView. La entrega incierta requiere reconciliación del host.
+- **Admisión idempotente (ola 8).** Implementadas la clave de cliente con caducidad,
+  la huella de entrada y la consulta del run reservado en Server, Conversations
+  y avisos Jobs. Evidencia en `server_admission_test.exs`, `jobs_test.exs`,
+  `durable_jobs_test.exs` y `conversations_test.exs`. Un recibo sin ejecución
+  C7 tras caída del dueño exige conciliación.
 
 - **Rendimiento bajo carga (ola 7).** Pila constante entre pasos, liberación del
   modelo privado al cerrar la petición y progreso bajo demanda. Cuatro regresiones

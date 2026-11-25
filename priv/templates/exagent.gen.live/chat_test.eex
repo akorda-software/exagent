@@ -291,6 +291,7 @@ defmodule <%= @web %>.ChatLiveTest do
       html = form(view, "#prompt", prompt: "Once") |> render_submit()
       [_, id] = Regex.run(~r/Delivery unconfirmed for (req_[^.]+)\./, html)
       assert has_element?(view, "#prompt button[disabled]")
+      assert has_element?(view, "button[phx-click=check-admission]")
       render_submit(view, "send", %{"prompt" => "Duplicate"})
       send(view.pid, {:exagent_event, %Event{id: "other-event", occurred_at: DateTime.utc_now(), namespace: row.owner_id, agent_id: row.id, emitter_id: emitter, seq: 1, type: :run_started, request_id: "other"}})
       assert has_element?(view, "#admission", id)
@@ -302,6 +303,10 @@ defmodule <%= @web %>.ChatLiveTest do
     refute has_element?(view, "#admission")
     assert has_element?(view, "#messages p", "Delivered once")
     refute has_element?(view, "#messages p", "Duplicate")
+    old_nonce = String.replace_prefix(id, "req_", "")
+    assert_received {:exagent_event, %Event{type: :run_started, request_id: ^id}}
+    render_submit(view, "send", %{"prompt" => "Once", "submission" => old_nonce})
+    refute_receive {:exagent_event, %Event{type: :run_started, request_id: ^id}}, 100
     render_submit(view, "send", %{"prompt" => %{"invalid" => "part"}})
     assert has_element?(view, "#admission-error", "Message could not be admitted")
     refute has_element?(view, "#admission")
@@ -318,9 +323,9 @@ defmodule <%= @web %>.ChatLiveTest do
 
     try do
       html = form(view, "#prompt", prompt: "Once") |> render_submit()
-      [_, id] = Regex.run(~r/Delivery unconfirmed for (req_[0-9a-f]+)\./, html)
-      path = ~p"/chat/#{row.id}?#{[unconfirmed: id]}"
-      assert_patch(view, path)
+      [_, id] = Regex.run(~r/Delivery unconfirmed for (req_[A-Za-z0-9_-]+)\./, html)
+      path = assert_patch(view)
+      assert path =~ "unconfirmed=" <> String.replace_prefix(id, "req_", "")
       Process.exit(owner, :kill)
       assert_redirect(view, path)
       {:ok, remounted, _} = live(conn, path)

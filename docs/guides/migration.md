@@ -14,6 +14,18 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. Once 3.0 writes newer bindings or decision
 formats, keep those records on a compatible reader.
 
+### Recover a turn admission
+
+Keep using `request_id:` for correlation and unkeyed `Server.chat/3` to await
+the result. To recover an uncertain submission, persist a client admission key
+alongside its input and opt into receipt replies. Existing snapshots and C7
+records are readable. Include the new `admission:` rows of the existing table
+in PostgreSQL backup and restore. A custom atomic Store without turn admission
+support returns `{:error, {:unsupported, :turn_admission}}`. Jobs callers can
+query the destination receipt before reconciling an uncertain notice. Hand-built
+Jobs snapshots with no finish timestamp retain their previous unkeyed delivery.
+[Runtime contract and example](runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply)
+
 ### Job queries, retry measurements and Mix arguments
 
 - In `Jobs.tools/2` replace `max_wait: 30` with `max_wait_seconds: 30`. For

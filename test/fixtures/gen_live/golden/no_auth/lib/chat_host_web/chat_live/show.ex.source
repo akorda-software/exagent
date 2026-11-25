@@ -11,6 +11,7 @@ defmodule ChatHostWeb.ChatLive.Show do
   def mount(%{"id" => id} = params, _, socket) do
     scope = :local
     row = Chat.get!(scope, id)
+    {uncertain_id, admission_key} = restore_admission(params)
 
     socket =
       socket
@@ -20,7 +21,8 @@ defmodule ChatHostWeb.ChatLive.Show do
         draft: "",
         approvals: [],
         cursor: nil,
-        uncertain_id: request_ref(params["unconfirmed"]),
+        uncertain_id: uncertain_id,
+        admission_key: admission_key,
         before: nil,
         history_revision: nil,
         message_count: 0,
@@ -51,23 +53,35 @@ defmodule ChatHostWeb.ChatLive.Show do
     end
   end
 
-  # Live patches mirror the receipt in the URL. Only mount restores it and
-  # only a matching Server event clears it on the current socket.
+  # Live patches mirror an unconfirmed admission key in the URL. Only mount
+  # restores it; only its receipt or a matching Server event clears it.
   @impl true
   def handle_params(_params, _uri, socket), do: {:noreply, socket}
 
-  # The generated form uses Server-generated opaque request IDs.
-  defp request_ref("req_" <> suffix = id) when byte_size(suffix) == 16 do
-    if Regex.match?(~r/\A[0-9a-f]{16}\z/, suffix), do: id
+  defp restore_admission(%{"unconfirmed" => nonce, "expires" => expires})
+       when is_binary(nonce) and is_binary(expires) do
+    with true <- Regex.match?(~r/\A[A-Za-z0-9_-]{22}\z/, nonce),
+         {ms, ""} when ms > 0 <- Integer.parse(expires) do
+      {"req_" <> nonce, {ms, nonce}}
+    else
+      _ -> {nil, Server.new_admission_key()}
+    end
   end
 
-  defp request_ref(_), do: nil
+  defp restore_admission(_), do: {nil, Server.new_admission_key()}
 
   defp chat_path(socket, nil), do: ~p"/chat/#{elem(socket.assigns.key, 1)}"
-  defp chat_path(socket, id), do: ~p"/chat/#{elem(socket.assigns.key, 1)}?#{[unconfirmed: id]}"
 
-  defp track_delivery(socket, id) do
-    socket |> assign(:uncertain_id, id) |> push_patch(to: chat_path(socket, id), replace: true)
+  defp chat_path(socket, {expires, nonce}),
+    do: ~p"/chat/#{elem(socket.assigns.key, 1)}?#{[unconfirmed: nonce, expires: expires]}"
+
+  defp track_delivery(socket, nil),
+    do: socket |> next_submission() |> push_patch(to: chat_path(socket, nil), replace: true)
+
+  defp track_delivery(socket, {_, nonce} = key) do
+    socket
+    |> assign(:uncertain_id, "req_" <> nonce)
+    |> push_patch(to: chat_path(socket, key), replace: true)
   end
 
   defp history(socket, mode) do
@@ -184,7 +198,11 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   @impl true
   def handle_info({:DOWN, _, :process, pid, _}, %{assigns: %{server: pid}} = socket),
-    do: {:noreply, redirect(socket, to: chat_path(socket, socket.assigns.uncertain_id))}
+    do:
+      {:noreply,
+       redirect(socket,
+         to: chat_path(socket, socket.assigns.uncertain_id && socket.assigns.admission_key)
+       )}
 
   def handle_info({:exagent_event, %Event{} = event}, socket) do
     if {event.namespace, event.agent_id} == socket.assigns.key and
@@ -192,9 +210,10 @@ defmodule ChatHostWeb.ChatLive.Show do
       socket = assign(socket, :cursor, Event.cursor(event))
 
       socket =
-        if socket.assigns.uncertain_id && event.request_id == socket.assigns.uncertain_id,
-          do: track_delivery(socket, nil),
-          else: socket
+        if is_binary(socket.assigns.uncertain_id) and
+             event.request_id == socket.assigns.uncertain_id,
+           do: track_delivery(socket, nil),
+           else: socket
 
       socket =
         case event do
@@ -232,17 +251,65 @@ defmodule ChatHostWeb.ChatLive.Show do
   def handle_event("send", _, %{assigns: %{uncertain_id: id}} = socket) when is_binary(id),
     do: {:noreply, socket}
 
-  def handle_event("send", %{"prompt" => text}, socket) do
+  def handle_event(
+        "send",
+        %{"submission" => nonce, "prompt" => text},
+        %{assigns: %{admission_key: {_, nonce} = key}} = socket
+      ) do
     socket = clear_flash(socket, :error)
+    id = "req_" <> nonce
 
     case Conversations.call(
            Agents.Conversations,
            socket.assigns.key,
-           &Server.send_message(&1, text, stream_text: true)
+           &Server.send_message(&1, text, stream_text: true, request_id: id, idempotency_key: key)
          ) do
-      {:ok, _} -> {:noreply, socket}
-      {:error, {:delivery_unconfirmed, id}} -> {:noreply, track_delivery(socket, id)}
-      {:error, _} -> {:noreply, put_flash(socket, :error, "Message could not be admitted")}
+      {:ok, _} ->
+        {:noreply, next_submission(socket)}
+
+      {:error, {:delivery_unconfirmed, ^id}} ->
+        {:noreply, track_delivery(socket, key)}
+
+      {:error, :result_unconfirmed} ->
+        {:noreply, track_delivery(socket, key)}
+
+      {:error, :idempotency_expired} ->
+        {:noreply,
+         socket
+         |> track_delivery(key)
+         |> put_flash(
+           :error,
+           "Admission key expired. Review the conversation before sending another message."
+         )}
+
+      {:error, _} ->
+        {:noreply, put_flash(socket, :error, "Message could not be admitted")}
+    end
+  end
+
+  def handle_event("send", %{"submission" => _stale}, socket), do: {:noreply, socket}
+
+  def handle_event("send", _, socket),
+    do: {:noreply, put_flash(socket, :error, "Message could not be admitted")}
+
+  def handle_event("check-admission", _, %{assigns: %{uncertain_id: nil}} = socket),
+    do: {:noreply, socket}
+
+  def handle_event("check-admission", _, socket) do
+    case Server.receipt(socket.assigns.server, socket.assigns.admission_key) do
+      {:ok, _} ->
+        {:noreply, socket |> track_delivery(nil) |> history(:latest)}
+
+      {:error, :idempotency_expired} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "Admission key expired. Review the conversation before sending another message."
+         )}
+
+      {:error, _} ->
+        {:noreply, put_flash(socket, :error, "Admission still unconfirmed. Check again.")}
     end
   end
 
@@ -275,6 +342,9 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   defp decision(_, _), do: :error
 
+  defp next_submission(socket),
+    do: assign(socket, uncertain_id: nil, admission_key: Server.new_admission_key())
+
   @impl true
   def render(assigns) do
     ~H"""
@@ -286,7 +356,8 @@ defmodule ChatHostWeb.ChatLive.Show do
       <p :if={@guarded? and @busy?} id="progress" role="status">Working…</p>
       <p id="draft">{@draft}</p>
       <p :if={@uncertain_id} id="admission" role="status">Delivery unconfirmed for {@uncertain_id}. Waiting for confirmation.</p>
-      <form id="prompt" phx-submit="send"><label>Message <input name="prompt" required /></label><button disabled={@uncertain_id != nil or @emitter == nil}>Send</button></form>
+      <button :if={@uncertain_id} phx-click="check-admission">Check admission</button>
+      <form id="prompt" phx-submit="send"><input type="hidden" name="submission" value={elem(@admission_key, 1)}/><label>Message <input name="prompt" required /></label><button disabled={@uncertain_id != nil or @emitter == nil}>Send</button></form>
       <form :for={request <- @approvals} id={"review-" <> request.operation_id} phx-submit="decide">
         <h2>Review {request.tool_name}</h2>
         <pre>{Jason.encode!(request.args)}</pre>

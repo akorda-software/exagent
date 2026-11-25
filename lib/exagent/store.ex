@@ -101,6 +101,7 @@ defmodule ExAgent.Store do
     capabilities: 1,
     load_record: 2,
     transition: 4,
+    turn_admission: 4,
     scan_records: 3
   ]
 
@@ -111,6 +112,10 @@ defmodule ExAgent.Store do
               durability: :ephemeral | :durable
             }
   @callback load_record(term(), record_key()) :: {:ok, map()} | {:error, term()}
+
+  @doc false
+  @callback turn_admission(term(), {String.t(), String.t()}, {integer(), binary()}, term()) ::
+              {:ok, {:new | :existing, map()}} | {:error, term()}
 
   @doc """
   Apply an atomic continuation command. A fresh commit with a receipt returns

@@ -30,7 +30,7 @@ defmodule ExAgent.Store.ETS do
 
   @behaviour ExAgent.Store
 
-  alias ExAgent.Server.Snapshot
+  alias ExAgent.Server.{Admission, Snapshot}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, Storage, Transition}
 
@@ -177,6 +177,13 @@ defmodule ExAgent.Store.ETS do
   end
 
   @impl true
+  def turn_admission(table, {namespace, id}, key, action) do
+    with {:ok, encoded} <- ExAgent.RuntimeIdentity.key(namespace, :agent, id) do
+      GenServer.call(table, {:turn_admission, {:admission, encoded}, key, action})
+    end
+  end
+
+  @impl true
   def transition(table, key, expected, command) do
     case record_owner(table) do
       nil -> {:error, :unsupported_store_capability}
@@ -267,6 +274,28 @@ defmodule ExAgent.Store.ETS do
   end
 
   @impl true
+  def handle_call({:turn_admission, {:admission, scope} = physical, key, action}, _from, table) do
+    stored =
+      case :ets.lookup(table, physical) do
+        [] -> {:ok, Admission.blank()}
+        [{^physical, bytes}] -> Admission.decode(bytes, scope)
+        _ -> {:error, :invalid_record}
+      end
+
+    reply =
+      with {:ok, journal} <- stored do
+        {reply, next} =
+          Admission.apply_action(journal, key, action, System.system_time(:millisecond))
+
+        if match?({:ok, {:new, _}}, reply),
+          do: write(table, physical, Admission.encode(next, scope))
+
+        reply
+      end
+
+    {:reply, reply, table}
+  end
+
   def handle_call({:legacy, key, binary}, _from, table) do
     reply =
       ExAgent.Store.protect(
@@ -326,7 +355,11 @@ defmodule ExAgent.Store.ETS do
   defp scan(table, {_, id} = key, left, acc, _last, prefix) do
     next = :ets.next(table, key)
     last = Storage.physical(key)
-    row = if prefix && String.starts_with?(id, prefix), do: :ets.lookup(table, key), else: []
+
+    row =
+      if (elem(key, 0) != :admission and prefix) && String.starts_with?(id, prefix),
+        do: :ets.lookup(table, key),
+        else: []
 
     case row do
       [{_, binary}] -> scan(table, next, left - 1, [{last, binary} | acc], last, prefix)

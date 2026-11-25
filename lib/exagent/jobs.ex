@@ -516,8 +516,9 @@ defmodule ExAgent.Jobs do
   returns `:ok`. Subscribers can match the turn's `request_id` to `job.id` on
   the conversation topic. A supplied job with status `:running` returns
   `{:error, :job_running}` before contacting the Server. Use a fresh terminal
-  snapshot from `status/2`, `wait/3` or the completion callback. Resending a
-  terminal snapshot can start another turn.
+  snapshot from `status/2`, `wait/3` or the completion callback. Its stable
+  notification key expires one day after completion. Use `notification_key/1`
+  with `ExAgent.Server.receipt/2` after a lost acknowledgement.
 
   Admission errors such as `{:error, :queue_full}` are returned directly, as
   are the replies of `ExAgent.Server.send_message/3` without an admission:
@@ -528,15 +529,29 @@ defmodule ExAgent.Jobs do
   available under its retention policy.
   """
   @spec notify_server(GenServer.server(), Job.t()) :: :ok | {:error, term()}
-  def notify_server(_server, %Job{status: :running}), do: {:error, :job_running}
-
   def notify_server(server, %Job{} = job) do
-    deliver_notice(server, job_notice(job))
+    notify_server(server, job, notification_key(job))
   end
 
+  @doc "The admission key for a finished Jobs snapshot. Hand-built jobs without a finish timestamp have no default key."
+  @spec notification_key(Job.t()) :: ExAgent.Server.admission_key() | nil
+  def notification_key(%Job{id: id, finished_at: %DateTime{} = at}),
+    do: ExAgent.Server.Admission.job_key(id, DateTime.to_unix(at, :millisecond))
+
+  def notification_key(%Job{}), do: nil
+
   @doc false
-  def deliver_notice(server, %JobNotice{} = notice) do
-    case ExAgent.Server.send_message(server, notice, request_id: notice.job_id) do
+  def notify_server(_server, %Job{status: :running}, _key), do: {:error, :job_running}
+  def notify_server(server, %Job{} = job, key), do: deliver_notice(server, job_notice(job), key)
+
+  @doc false
+  def deliver_notice(server, %JobNotice{} = notice, key \\ nil) do
+    opts =
+      if key,
+        do: [request_id: notice.job_id, idempotency_key: key],
+        else: [request_id: notice.job_id]
+
+    case ExAgent.Server.send_message(server, notice, opts) do
       {:ok, _id} -> :ok
       {:error, _} = error -> error
     end

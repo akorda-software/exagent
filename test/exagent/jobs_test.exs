@@ -1106,6 +1106,17 @@ defmodule ExAgent.JobsTest do
     assert {:ok, %{items: [nil, "received"]}} =
              ExAgent.Server.history_page(server, projection: :visible_text)
 
+    assert {:ok, %{request_id: ^id}} =
+             ExAgent.Server.receipt(server, Jobs.notification_key(finished))
+
+    assert :ok = Jobs.notify_server(server, finished)
+
+    # The notice carries no result, so a changed result is the same notice.
+    assert :ok = Jobs.notify_server(server, %{finished | result: "changed"})
+
+    assert {:error, :idempotency_conflict} =
+             Jobs.notify_server(server, %{finished | status: :failed})
+
     assert {:error, :job_running} = Jobs.notify_server(server, running)
     assert ExAgent.Server.history(server) == {:ok, history}
     refute_received {:exagent_event, %ExAgent.Event{type: :run_finished, request_id: ^id}}

@@ -857,6 +857,12 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - Rechazos previos a la admisión: `:invalid_prompt`, `{:invalid_prompt_part, i}`, `:invalid_request_id`
     (UTF-8 de 1–512 bytes; `nil` o `false` generan uno), `{:input_too_large | :history_too_large, %{bytes, limit}}`.
   - Al desencolar se revalidan entrada e historia: un fallo produce un terminal `:run_failed` sin request al modelo.
+  - Con `idempotency_key: {caducidad_utc_ms, id_cliente}`, los tres envíos devuelven
+    el recibo de admisión con `run_id` reservado y `request_id`. `Server.receipt/2`
+    lo consulta por conversación. Repetir la misma operación y entrada devuelve
+    el recibo existente. Los errores `:idempotency_conflict`, `:idempotency_expired`
+    y `:receipt_limit` conservan los efectos previos. Solo el ganador del alta
+    puede encolar o iniciar ese run.
 - *Server: controles.* `abort/2` cancela el trabajo actual (con continuación, también la pendiente) y
   `abort_run/3` solo el `run_id` activo (`:run_not_active`). También `set_model/3`, `reset/2`, `checkpoint/2`
   (reintenta solo el guardado: `:ok | {:error, %CheckpointError{}} | {:error, :busy}`), `pending/1`,
@@ -1775,6 +1781,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** El motivo de salida también lo elige el caller. Una lista cerrada de errores de intermediario interpreta códigos nuevos como rechazo. Ninguno constituye evidencia de no ejecución.
 - **Impacto y migración.** Conservar el ID de entrega al reconectar la vista y reenviar solo tras comprobar el resultado. Regenerar o adaptar el chat existente. Las revisiones persistidas y huellas MCP conservan su formato.
 - **Evidencia.** Tests de parada con contador de efectos y buzón suspendido, pares BEAM con partición, caída con frame fragmentado, C7 con ambas vías MCP y remonte de la LiveView generada.
+
+### 2026-11-25 — Recibo de admisión de un turno
+
+- **Problema.** Tras perder el acuse, repetir un chat con el mismo `request_id` abría un segundo run.
+- **Decisión.** La clave del cliente incluye una caducidad inmutable. Por conversación se reserva atómicamente su huella y un único `run_id`. El Server comprueba la reserva antes del despacho y al desencolar utiliza el mismo ID. Bajo C7, una fila separada de la misma tabla permite admitir avisos durante una ejecución sin cambiar la revisión de su writer.
+- **Alternativas.** Hacer único `request_id` cambiaría un contrato de correlación existente. Borrar por antigüedad una clave arbitraria permitiría repetirla. El vencimiento absoluto y una marca de reloj persistida permiten reclamar espacio sin perder la exclusión.
+- **Impacto y migración.** API optativa. Fuera de C7 la garantía dura la vida del proceso. Los avisos Jobs con identidad temporal usan la clave por defecto. Se conserva el formato C7 de 2.x. Un alta confirmada cuyo worker no llegó a ejecutar requiere conciliación.
+- **Evidencia.** `server_admission_test.exs` cubre concurrencia, acuse perdido del Store y del Server, clave caducada, ámbito, límite y reinicio con ETS y PostgreSQL. Jobs y Conversations prueban el mismo contrato en sus puntos de entrada.
 
 ### 2026-11-25 — Acumular uso con la misma representación publicada
 

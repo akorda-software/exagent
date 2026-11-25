@@ -209,6 +209,9 @@ defmodule ExAgent.DurableJobsTest do
                         }
                       ]}
 
+      server = Agent.get(__MODULE__.Host, &get_in(&1, [c.ns, :server]))
+      assert {:ok, notice_key} = Durable.notification_key(c.h, id)
+      assert {:ok, %{request_id: ^id}} = Server.receipt(server, notice_key)
       {:ok, ^id} = Durable.wake(c.h, id)
       assert %{success: 1} = drain()
       refute_received :resolved
@@ -408,7 +411,7 @@ defmodule ExAgent.DurableJobsTest do
       receiver =
         spawn(fn ->
           receive do
-            {:"$gen_call", _, {:send_message, notice, opts}} ->
+            {:"$gen_call", _, {:keyed, :send_message, notice, opts}} ->
               send(owner, {:notice_sent, notice, opts})
           end
         end)
@@ -426,6 +429,7 @@ defmodule ExAgent.DurableJobsTest do
                       %ExAgent.Message.Part.JobNotice{job_id: ^id, status: :cancelled}, opts}
 
       assert opts[:request_id] == id
+      assert {:ok, opts[:idempotency_key]} == Durable.notification_key(c.h, id)
 
       assert {:ok, %{status: :cancelled, notification: "unconfirmed"}} =
                Durable.status(c.h, id)

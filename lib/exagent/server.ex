@@ -6,6 +6,9 @@ defmodule ExAgent.Server do
   its active worker; external effects and detached user processes cannot be undone.
   `chat/3` waits for completion; `send_message/3` and `steer/3` return an
   admission id for volatile work, not a durable execution acknowledgement.
+  All three accept `:idempotency_key` to return an immediate admission receipt
+  from a bounded window (`:max_admission_receipts`, default 64, range 1..256).
+  Use `receipt/2` to check that key after losing the acknowledgement.
   Each request function accepts only its own options, as a keyword list with
   known, unique keys. Invalid options raise `ArgumentError` before submission.
   A malformed prompt fails admission with `{:error, :invalid_prompt}` or
@@ -96,19 +99,19 @@ defmodule ExAgent.Server do
   alias ExAgent.Message.Usage
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.Options
-  alias ExAgent.Server.{HistoryPage, Snapshot}
+  alias ExAgent.Server.{Admission, HistoryPage, Snapshot}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
                     max_input_bytes max_pending_bytes max_history_bytes continuation observability
-                    event_buffer idle_timeout hibernate_after missing)a
+                    event_buffer idle_timeout hibernate_after missing max_admission_receipts)a
   # Usage limits belong to the agent definition; a run cannot replace them.
   @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas child_events
                                 estimate_cost deadline max_concurrent_requests permissions
                                 approve)a
   @request_base @forwarded_request_options ++ ~w(observability trace_context)a
-  @chat_options @request_base ++ ~w(message_history timeout request_id)a
-  @submit_options @request_base ++ ~w(message_history request_id)a
+  @chat_options @request_base ++ ~w(message_history timeout request_id idempotency_key)a
+  @submit_options @request_base ++ ~w(message_history request_id idempotency_key)a
   @resume_options @request_base ++ ~w(timeout)a
   @payload_limits [:max_input_bytes, :max_pending_bytes, :max_history_bytes]
 
@@ -131,6 +134,8 @@ defmodule ExAgent.Server do
               attachments: %{},
               pending: :queue.new(),
               max_pending: 8,
+              max_admission_receipts: 64,
+              admissions: Admission.blank(),
               pending_bytes: 0,
               max_input_bytes: 1_048_576,
               max_pending_bytes: 8_388_608,
@@ -257,11 +262,36 @@ defmodule ExAgent.Server do
   If the call exits without a reply, returns `{:error, :result_unconfirmed}`.
   The Server may still complete the turn. A supplied `:request_id` lets the
   caller correlate its events after a timeout.
+
+  With an explicit `:idempotency_key`, returns the admission receipt immediately.
+  A retry with the same input returns the same receipt. See `receipt/2`.
   """
   def chat(server, prompt, opts \\ []) do
     opts = request_options!(opts, @chat_options)
     timeout = ExAgent.CallTimeout.validate!(Keyword.get(opts, :timeout, :infinity))
-    call!(server, {:chat, prompt, opts}, timeout, :result_unconfirmed)
+    call!(server, turn_request(:chat, prompt, opts), timeout, :result_unconfirmed)
+  end
+
+  @typedoc "Immutable expiry in UTC milliseconds and a UTF-8 client ID of 1..512 bytes."
+  @type admission_key :: {non_neg_integer(), String.t()}
+  @type admission_receipt :: %{run_id: String.t(), request_id: String.t(), status: :admitted}
+
+  @doc "Mint a key before sending a logical turn. The default retry window is one day."
+  @spec new_admission_key(pos_integer()) :: admission_key()
+  def new_admission_key(ttl_ms \\ 86_400_000), do: Admission.new_key(ttl_ms)
+
+  @doc """
+  Read the admission intent within this conversation. A receipt confirms the run ID
+  reserved for execution. The run may still be queued or require reconciliation.
+  An expired key returns `{:error, :idempotency_expired}`; reconcile the original turn.
+  C7 Servers retain receipts in the scoped atomic Store. Other Servers retain them
+  for the lifetime of the process, including when snapshot persistence is enabled.
+  """
+  @spec receipt(GenServer.server(), admission_key()) ::
+          {:ok, admission_receipt()} | {:error, term()}
+  def receipt(server, key) do
+    Admission.validate_key!(key)
+    read(server, {:receipt, key}, [])
   end
 
   @doc """
@@ -277,6 +307,8 @@ defmodule ExAgent.Server do
   the request was never read: no process had that pid or name, or the owner
   stopped before reading it. An invalid `:request_id` returns
   `{:error, :invalid_request_id}` without sending.
+  With `:idempotency_key`, a continuation Server claims its Store receipt
+  before admission. The reply contains the reserved run and request IDs.
   """
   def send_message(server, prompt, opts \\ []), do: submit(server, :send_message, prompt, opts)
 
@@ -306,11 +338,17 @@ defmodule ExAgent.Server do
     id = request_id(opts)
 
     if ExAgent.Continuation.Record.text?(id) do
-      request = {kind, prompt, Keyword.put(opts, :request_id, id)}
+      request = turn_request(kind, prompt, Keyword.put(opts, :request_id, id))
       call!(server, request, 5_000, {:delivery_unconfirmed, id})
     else
       {:error, :invalid_request_id}
     end
+  end
+
+  defp turn_request(kind, prompt, opts) do
+    if Keyword.has_key?(opts, :idempotency_key),
+      do: {:keyed, kind, prompt, opts},
+      else: {kind, prompt, opts}
   end
 
   @doc """
@@ -527,7 +565,10 @@ defmodule ExAgent.Server do
 
     # Values follow the run boundary. :timeout and :request_id belong to the
     # call, and a nil :message_history keeps the accumulated conversation.
-    run = Keyword.drop(opts, [:timeout, :request_id])
+    if Keyword.has_key?(opts, :idempotency_key),
+      do: Admission.validate_key!(opts[:idempotency_key])
+
+    run = Keyword.drop(opts, [:timeout, :request_id, :idempotency_key])
 
     if Keyword.get(run, :message_history, []) == nil,
       do: ExAgent.run_options!(Keyword.delete(run, :message_history)),
@@ -666,6 +707,7 @@ defmodule ExAgent.Server do
       metadata: metadata,
       snapshot_metadata: snapshot_metadata,
       max_pending: max_pending,
+      max_admission_receipts: Admission.limit!(Keyword.get(opts, :max_admission_receipts, 64)),
       limits: limits,
       observability: observability,
       event_buffer: event_buffer,
@@ -745,6 +787,7 @@ defmodule ExAgent.Server do
          idle_timeout: prepared.idle_timeout,
          observability: prepared.observability,
          max_pending: prepared.max_pending,
+         max_admission_receipts: prepared.max_admission_receipts,
          max_input_bytes: limits.max_input_bytes,
          max_pending_bytes: limits.max_pending_bytes,
          max_history_bytes: limits.max_history_bytes,
@@ -847,6 +890,43 @@ defmodule ExAgent.Server do
 
   def handle_call(:history, _from, state), do: {:reply, {:ok, state.history}, state}
   def handle_call(:usage, _from, state), do: {:reply, {:ok, state.usage}, state}
+
+  def handle_call({:receipt, key}, _from, state) do
+    case Admission.lookup(state, key) do
+      {{:ok, {:existing, row}}, state} -> {:reply, {:ok, Admission.receipt(row)}, state}
+      {error, state} -> {:reply, error, state}
+    end
+  end
+
+  # Check for a retry before busy, checkpoint and queue gates. A positive
+  # result never authorizes dispatch. Fresh claims below recheck atomically.
+  def handle_call({:keyed, kind, prompt, opts}, from, state) do
+    with :ok <- valid_request_id(opts[:request_id]),
+         :ok <- size_limit({prompt, opts}, state.max_input_bytes, :input_too_large) do
+      digest = Admission.fingerprint(kind, prompt, opts)
+
+      case Admission.lookup(state, opts[:idempotency_key]) do
+        {{:ok, {:existing, %{"fingerprint" => ^digest} = row}}, state} ->
+          {:reply, {:ok, Admission.receipt(row)}, state}
+
+        {{:ok, {:existing, _}}, state} ->
+          {:reply, {:error, :idempotency_conflict}, state}
+
+        {{:error, :not_found}, state} ->
+          opts =
+            opts
+            |> Keyword.put(:request_id, request_id(opts))
+            |> Keyword.put(:admission_intent, {digest, generate_id("run_")})
+
+          handle_call({kind, prompt, opts}, from, state)
+
+        {error, state} ->
+          {:reply, error, state}
+      end
+    else
+      error -> {:reply, error, state}
+    end
+  end
 
   def handle_call(
         {:continuation_writer, run_id, token, writer},
@@ -1133,8 +1213,17 @@ defmodule ExAgent.Server do
 
   def handle_call({:chat, prompt, opts}, from, state) do
     case request_admission(state, {prompt, opts}, opts[:request_id]) do
-      :ok -> {:noreply, start_run(state, prompt, opts, {:call, from})}
-      {:error, _} = error -> {:reply, error, state}
+      :ok ->
+        reserve_turn(state, opts, fn state, receipt ->
+          if receipt do
+            {:reply, {:ok, receipt}, start_run(state, prompt, opts, :event)}
+          else
+            {:noreply, start_run(state, prompt, opts, {:call, from})}
+          end
+        end)
+
+      {:error, _} = error ->
+        {:reply, error, state}
     end
   end
 
@@ -1142,8 +1231,10 @@ defmodule ExAgent.Server do
       when kind in [:send_message, :steer] do
     case request_admission(state, {prompt, opts}, opts[:request_id]) do
       :ok ->
-        state = start_run(state, prompt, opts, :event)
-        {:reply, {:ok, state.current.request_id}, state}
+        reserve_turn(state, opts, fn state, receipt ->
+          state = start_run(state, prompt, opts, :event)
+          {:reply, {:ok, receipt || state.current.request_id}, state}
+        end)
 
       {:error, _} = error ->
         {:reply, error, state}
@@ -1430,7 +1521,7 @@ defmodule ExAgent.Server do
 
     {reference, run_id, base_usage} =
       case resume do
-        nil -> {nil, generate_id("run_"), state.usage}
+        nil -> {nil, reserved_run_id(opts), state.usage}
         {reference, base_usage} -> {reference, reference.run_id, base_usage}
       end
 
@@ -1650,6 +1741,31 @@ defmodule ExAgent.Server do
     do: {:stop, {:shutdown, :superseded}, {:error, :superseded}, cancel_superseded(state)}
 
   defp queue_request(state, kind, prompt, queued_opts, bytes, id) do
+    reserve_turn(state, queued_opts, fn state, receipt ->
+      enqueue(state, kind, prompt, queued_opts, bytes, id, receipt)
+    end)
+  end
+
+  defp reserve_turn(state, opts, dispatch) do
+    if opts[:admission_intent] do
+      case Admission.claim(state, opts) do
+        {{:ok, {:new, row}}, state} -> dispatch.(state, Admission.receipt(row))
+        {{:ok, {:existing, row}}, state} -> {:reply, {:ok, Admission.receipt(row)}, state}
+        {error, state} -> {:reply, error, state}
+      end
+    else
+      dispatch.(state, nil)
+    end
+  end
+
+  defp reserved_run_id(opts) do
+    case opts[:admission_intent] do
+      {_, run_id} -> run_id
+      nil -> generate_id("run_")
+    end
+  end
+
+  defp enqueue(state, kind, prompt, queued_opts, bytes, id, receipt) do
     entry = {detach_prompt(prompt), queued_opts}
 
     {pending, position} =
@@ -1660,7 +1776,7 @@ defmodule ExAgent.Server do
     state = activity(%{state | pending: pending, pending_bytes: state.pending_bytes + bytes})
     request = %{run_id: nil, request_id: id}
     state = broadcast(state, :server_request_queued, request, %{position: position})
-    {:reply, {:ok, id}, state}
+    {:reply, {:ok, receipt || id}, state}
   end
 
   defp continuation_wait(request, from, status, state)
@@ -2401,7 +2517,12 @@ defmodule ExAgent.Server do
     end
   end
 
-  defp request_id(opts), do: Keyword.get(opts, :request_id) || generate_id("req_")
+  defp request_id(opts) do
+    opts[:request_id] ||
+      if opts[:idempotency_key],
+        do: Admission.request_id(opts[:idempotency_key]),
+        else: generate_id("req_")
+  end
 
   # Validated multimodal parts are flat maps. Keep their original keys and types in the queue.
   defp detach_prompt(parts) when is_list(parts) do
@@ -2422,10 +2543,14 @@ defmodule ExAgent.Server do
     with :ok <- approve_admission(state, opts),
          :ok <- admission(state, prompt, opts),
          {:ok, _} <- validate_prompt(prompt) do
-      if supplied_id in [nil, false] or ExAgent.Continuation.Record.text?(supplied_id),
-        do: :ok,
-        else: {:error, :invalid_request_id}
+      valid_request_id(supplied_id)
     end
+  end
+
+  defp valid_request_id(id) do
+    if id in [nil, false] or ExAgent.Continuation.Record.text?(id),
+      do: :ok,
+      else: {:error, :invalid_request_id}
   end
 
   defp admission(state, prompt, opts) do

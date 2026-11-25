@@ -226,6 +226,14 @@ if Code.ensure_loaded?(Oban) do
 
     defp expiry(_), do: {:error, :invalid_record_key}
 
+    @doc "Return the scoped Server admission key for checking a durable job notification."
+    @spec notification_key(t(), String.t()) ::
+            {:ok, ExAgent.Server.admission_key()} | {:error, term()}
+    def notification_key(h, id) do
+      with {:ok, expires} <- expiry(id),
+           do: {:ok, ExAgent.Server.Admission.job_key([h.scope, id], expires)}
+    end
+
     @doc "Enqueue a fresh read of an admitted job, e.g. after approval or recovery."
     @spec wake(t(), String.t()) :: {:ok, String.t()} | {:error, term()}
     def wake(h, id) do
@@ -557,11 +565,17 @@ if Code.ensure_loaded?(Oban) do
               status: status
             }
 
-            case Jobs.deliver_notice(server, notice) do
+            {:ok, key} = notification_key(h, row.id)
+
+            case Jobs.deliver_notice(server, notice, key) do
               :ok ->
                 with {:ok, _} <- Storage.notice(h, row, "sending", "admitted"), do: :ok
 
               {:error, {:delivery_unconfirmed, _}} ->
+                with {:ok, _} <- Storage.notice(h, row, "sending", "unconfirmed"), do: :ok
+
+              {:error, reason}
+              when reason in [:result_unconfirmed, :idempotency_expired, :idempotency_conflict] ->
                 with {:ok, _} <- Storage.notice(h, row, "sending", "unconfirmed"), do: :ok
 
               {:error, reason} ->

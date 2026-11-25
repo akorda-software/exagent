@@ -41,7 +41,7 @@ defmodule ExAgent.Store.Postgres do
 
   @behaviour ExAgent.Store
 
-  alias ExAgent.Server.Snapshot
+  alias ExAgent.Server.{Admission, Snapshot}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, Storage, Transition}
   alias ExAgent.RuntimeIdentity
@@ -283,6 +283,60 @@ defmodule ExAgent.Store.Postgres do
         [[binary]] -> Storage.record(binary, key)
         [] -> {:error, :not_found}
       end
+    end
+  end
+
+  @impl true
+  def turn_admission(config, {namespace, id}, key, action) do
+    {repo, table} = conf(config)
+
+    with {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
+      admission_row(repo, table, "admission:" <> encoded, key, action)
+    end
+  end
+
+  defp admission_row(repo, table, "admission:" <> scope = physical, key, :lookup) do
+    sql =
+      "SELECT (SELECT data FROM #{table} WHERE key = $1), floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
+
+    with {:ok, %{rows: [[bytes, now]]}} <- private_query(repo, sql, [physical]),
+         {:ok, journal} <-
+           if(is_nil(bytes), do: {:ok, Admission.blank()}, else: Admission.decode(bytes, scope)) do
+      {reply, _} = Admission.apply_action(journal, key, :lookup, now)
+      reply
+    end
+  end
+
+  defp admission_row(repo, table, "admission:" <> scope = physical, key, action) do
+    # Only a committed, fresh admission authorizes the Server to dispatch.
+    if repo.in_transaction?() do
+      {:error, {:unsupported, :transactional_delivery}}
+    else
+      transaction(repo, fn ->
+        with {:ok, _} <-
+               private_query(
+                 repo,
+                 "INSERT INTO #{table} (key, data) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+                 [physical, Admission.encode(Admission.blank(), scope)]
+               ),
+             {:ok, bytes} when is_binary(bytes) <- locked_row(repo, table, physical),
+             {:ok, journal} <- Admission.decode(bytes, scope),
+             {:ok, now} <- clock(repo) do
+          case Admission.apply_action(journal, key, action, now) do
+            {{:ok, {:new, _}} = reply, next} ->
+              with {:ok, %{rows: [[^physical]]}} <-
+                     private_query(
+                       repo,
+                       "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key",
+                       [physical, Admission.encode(next, scope)]
+                     ),
+                   do: reply
+
+            {reply, _} ->
+              reply
+          end
+        end
+      end)
     end
   end
 

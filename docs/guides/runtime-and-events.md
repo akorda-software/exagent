@@ -329,6 +329,57 @@ at admission. Omit the option or pass `nil` or `false` to generate an ID.
 Different conversations may reuse a request ID. Within one conversation, use
 a distinct ID for each submission you need to track separately.
 
+### Recover a turn admission after losing the reply
+
+Mint one key per logical turn and save it with the input before sending. The key
+is a pair of an immutable UTC expiry in milliseconds and a client ID of 1–512
+UTF-8 bytes. `Server.new_admission_key/1` supplies a random ID and defaults to
+one day. Every retry must reuse **both** values.
+
+```elixir
+key = ExAgent.Server.new_admission_key(60_000)
+submit = fn pid -> ExAgent.Server.chat(pid, "Summarize the incident", idempotency_key: key) end
+{:ok, receipt} = ExAgent.Conversations.call(manager, conversation, submit)
+{:ok, ^receipt} = ExAgent.Conversations.call(manager, conversation, submit)
+{:ok, ^receipt} = ExAgent.Conversations.call(manager, conversation, &ExAgent.Server.receipt(&1, key))
+```
+
+With `idempotency_key:`, `chat/3`, `send_message/3` and `steer/3` acknowledge
+admission with `{:ok, %{status: :admitted, run_id: run, request_id: request}}`.
+A keyed chat returns before completion. Follow the run ID in events or in the
+C7 execution. Queued submissions already have their reserved run ID. The
+fingerprint covers the operation, exact supplied prompt and explicit run options
+in key order. Timeout, tracing, observability, request ID and the admission key
+are excluded. Use stable input terms across retries. Rebuilding a closure or
+using a new pid in `:deps` can change the fingerprint.
+
+Within the same namespace and agent ID, a changed fingerprint returns
+`{:error, :idempotency_conflict}`. A fresh key with no admission returns
+`{:error, :not_found}` from `receipt/2`. A lookup and a still-pending submission
+can race. Resubmit only with the original key and input. Once the expiry
+passes, even a first submission returns `{:error, :idempotency_expired}`.
+Reconcile with the application's evidence before issuing a new key.
+`:max_admission_receipts` bounds entries per conversation (default 64, range
+1–256). New keys return `{:error, :receipt_limit}` when every slot is live.
+Successful new admissions reclaim expired entries and advance a clock watermark.
+
+Without a continuation, receipts live in the Server process, including when a
+snapshot Store saves history. A replacement process has a fresh window. With
+C7, ETS or PostgreSQL claims the scoped intent before queueing or starting the
+worker. Only the fresh claimant may dispatch that run ID. Loss of the owner
+after this commit can leave an admitted turn with no C7 execution, including
+queued turns. Restart and receipt lookup never execute that intent. Check
+the C7 run, events or external evidence to reconcile execution. ETS requires
+its table owner to survive. PostgreSQL uses one bounded `admission:` row in the
+existing snapshots table per conversation. Keep it through the retry window,
+including conversation resets and administrative cleanup.
+
+Use `Jobs.notification_key(job)` for a finished in-memory job or
+`{:ok, key} = Jobs.Durable.notification_key(handle, job_id)` for a durable
+notice. Query the **destination** Server. This confirms admission of the
+notice, independently of the job's execution. Generated chat forms keep a
+submission nonce until admission and can check a missing acknowledgement.
+
 A terminal event's `payload.persistence` and the `:persistence` field of a successful health read share one shape,
 `%{mode: mode, status: status, revision: revision, error: error}`. `mode` is
 `:disabled` without a Store, `:snapshot` with one and `:atomic` with
@@ -694,7 +745,7 @@ discards its return value. A job with `:notify` reserves a notification slot at
 admission, so a start can return `{:error, :busy}` while notification slots are
 full. On `{:error, :queue_full}` the Server refused the turn; resend when it has
 room. On `{:error, {:delivery_unconfirmed, job_id}}` the turn may still run, so
-check events or history before resending.
+query `Server.receipt(server, Jobs.notification_key(job))` within the retry window.
 
 A submission that returns `"unknown"` keeps its job ID: the job can still start
 after the call timed out, so check `job_status` or the host's business record

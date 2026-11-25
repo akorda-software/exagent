@@ -78,6 +78,7 @@ defmodule ExAgent.Continuation.Storage do
   def physical({kind, id}), do: Atom.to_string(kind) <> ":" <> id
   def physical_parts("agent:" <> id), do: {:agent, id}
   def physical_parts("session:" <> id), do: {:session, id}
+  def physical_parts("admission:" <> id), do: {:admission, id}
   def physical_parts(_), do: nil
 
   def page(rows, namespace, cursor) do
