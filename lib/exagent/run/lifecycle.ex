@@ -237,7 +237,7 @@ defmodule ExAgent.Run.Lifecycle do
       Map.merge(run_metadata, %{
         attempt_id: result[:attempt_id],
         status: result.status,
-        usage: result.usage,
+        usage: ExAgent.Message.Usage.for_export(result.usage),
         steps: result.run_step
       })
     )

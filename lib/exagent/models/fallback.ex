@@ -40,7 +40,7 @@ defmodule ExAgent.Models.Fallback do
   immediately. A streaming request is retried only when its first event is a
   retryable error; once output has been emitted the stream is committed.
   A buffered result that violates `c:ExAgent.Model.request/4` ends the request
-  with a `RequestError` whose reason is `{:invalid_model_result, result}` before
+  with a `RequestError` whose reason is `:invalid_model_result` before
   the response or candidate state is used. Fallback's own failures use
   `provider: :fallback`.
 
@@ -173,7 +173,7 @@ defmodule ExAgent.Models.Fallback do
         {:ok, %Response{} = response, %_{} = updated} ->
           if validate_candidate(updated) == :ok,
             do: {:ok, updated, response},
-            else: {:error, own_error({:invalid_model_result, result})}
+            else: {:error, own_error(:invalid_model_result)}
 
         {:error, _} = error ->
           error
@@ -184,8 +184,8 @@ defmodule ExAgent.Models.Fallback do
         :expired when is_struct(child, __MODULE__) ->
           :expired
 
-        other ->
-          {:error, own_error({:invalid_model_result, other})}
+        _ ->
+          {:error, own_error(:invalid_model_result)}
       end
     end)
     |> case do
@@ -722,10 +722,10 @@ defmodule ExAgent.Models.Fallback do
   defp next_stream({:failed, error}), do: {[error], :done}
   defp next_stream(:done), do: {:halt, :done}
 
-  defp wrap({:response, response, child} = event, {model, _}, index, previous) do
+  defp wrap({:response, response, child}, {model, _}, index, previous) do
     if validate_candidate(child) == :ok,
       do: {:response, response_coverage(response, previous), put_model(model, index, child)},
-      else: {:error, own_error({:invalid_stream_event, event})}
+      else: {:error, own_error(:invalid_stream_event)}
   end
 
   defp wrap({:error, _} = error, current, index, previous) do

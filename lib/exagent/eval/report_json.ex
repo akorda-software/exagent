@@ -98,11 +98,12 @@ defmodule ExAgent.Eval.ReportJSON do
   end
 
   defp portable_map(doc) do
-    with {:ok, json} <- Jason.encode(doc),
-         {:ok, map} <- Jason.decode(json) do
+    with {:ok, json} <- Jason.encode(doc, maps: :strict),
+         {:ok, map} <- Jason.decode(json),
+         true <- valid_document?(map, map["version"]) do
       {:ok, map}
     else
-      {:error, _} -> {:error, :invalid_report}
+      _ -> {:error, :invalid_report}
     end
   catch
     _, _ -> {:error, :invalid_report}
@@ -127,14 +128,7 @@ defmodule ExAgent.Eval.ReportJSON do
     do: {:error, {:unsupported_report_version, v}}
 
   def from_map(%{"format" => "exagent.eval_report", "version" => version} = doc) do
-    with true <-
-           Record.exact?(doc, @top) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
-             nullable_text?(doc["created_at"]),
-         true <- is_nil(doc["mode"]) or Map.has_key?(@modes, doc["mode"]),
-         true <- unique_rows?(doc["evaluators"], &evaluator?/1),
-         true <- unique_rows?(doc["cases"], &case?/1),
-         true <- is_list(doc["results"]) and Enum.all?(doc["results"], &result?(&1, version)),
-         true <- is_list(doc["warnings"]) and Enum.all?(doc["warnings"], &warning?/1) do
+    if valid_document?(doc, version) do
       report = doc["results"] |> Enum.map(&decode_result/1) |> Report.new()
       warnings = for w <- doc["warnings"], do: {:judge_same_model, w["evaluator"]}
       report = put_in(report.summary.warnings, warnings)
@@ -156,11 +150,20 @@ defmodule ExAgent.Eval.ReportJSON do
            evaluators: Enum.map(doc["evaluators"], &keys(&1, @evaluator_keys))
        }}
     else
-      _ -> {:error, :invalid_report}
+      {:error, :invalid_report}
     end
   end
 
   def from_map(_), do: {:error, :invalid_report}
+
+  defp valid_document?(doc, version) do
+    Record.exact?(doc, @top) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
+      nullable_text?(doc["created_at"]) and
+      (is_nil(doc["mode"]) or Map.has_key?(@modes, doc["mode"])) and
+      unique_rows?(doc["evaluators"], &evaluator?/1) and unique_rows?(doc["cases"], &case?/1) and
+      is_list(doc["results"]) and Enum.all?(doc["results"], &result?(&1, version)) and
+      is_list(doc["warnings"]) and Enum.all?(doc["warnings"], &warning?/1)
+  end
 
   defp value(_values, nil), do: nil
   defp value(values, s), do: Map.fetch!(values, s)

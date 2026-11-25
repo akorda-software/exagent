@@ -868,7 +868,7 @@ defmodule ExAgent.Server do
            persistence: ExAgent.Runtime.hide_causes(persistence(state)),
            continuation: state.continuation_reference,
            current: current,
-           usage: %{state.usage | details: Usage.canonical_details(state.usage)},
+           usage: Usage.for_export(state.usage),
            pending: %{count: :queue.len(state.pending), bytes: state.pending_bytes},
            history: %{
              count: length(state.history),

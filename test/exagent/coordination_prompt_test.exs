@@ -105,8 +105,14 @@ defmodule ExAgent.CoordinationPromptTest do
         tools: [Coordination.delegation_tool(builder, prompt_arg: prompt_arg)],
         model: %ExAgent.Models.Test{
           script: [
-            {:tool_calls,
-             [%Part.ToolCall{tool_name: "delegate", args: args, tool_call_id: "delegate-1"}]},
+            # Exercise malformed adapter input directly, including argument
+            # names that the public message constructor rejects.
+            %Message.Response{
+              usage: %Message.Usage{input_tokens: 1, output_tokens: 1},
+              parts: [
+                %Part.ToolCall{tool_name: "delegate", args: args, tool_call_id: "delegate-1"}
+              ]
+            },
             fn messages, _ ->
               %Part.ToolReturn{content: value} =
                 messages |> Message.parts() |> Enum.find(&match?(%Part.ToolReturn{}, &1))

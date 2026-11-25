@@ -208,8 +208,8 @@ defmodule ExAgent.ResultVocabularyTest do
 
       cases = [
         {{:error, :busy}, [], :busy},
-        {:not_a_result, [], {:invalid_model_result, :not_a_result}},
-        {{:ok, "text", nil}, [], {:invalid_model_result, {:ok, "text", nil}}},
+        {:not_a_result, [], :invalid_model_result},
+        {{:ok, String.duplicate("private", 10_000), nil}, [], :invalid_model_result},
         {{:error, :busy}, [stream_text: true], {:unsupported, :streaming}}
       ]
 

@@ -751,7 +751,7 @@ defmodule ExAgent.FallbackModelTest do
             %RunError{
               reason:
                 {:model_request_failed,
-                 %RequestError{provider: nil, reason: {:invalid_model_result, ^malformed}}},
+                 %RequestError{provider: nil, reason: :invalid_model_result}},
               partial: %{model: ^group, request_count: 1}
             }} = Server.chat(server, "first")
 
@@ -1054,7 +1054,7 @@ defmodule ExAgent.FallbackModelTest do
         ] do
       script = {:raw, if(mode == :stream, do: [result], else: result)}
 
-      assert {:error, %RequestError{provider: :fallback, reason: {^category, ^result}}} =
+      assert {:error, %RequestError{provider: :fallback, reason: ^category}} =
                request_error(mode, fallback([Scripted.new("bad-success", [script])]), params)
 
       assert_received {:attempt, "bad-success", _}

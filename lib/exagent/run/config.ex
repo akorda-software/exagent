@@ -175,7 +175,7 @@ defmodule ExAgent.Run.Config do
   # Also accepts the plumbing of Server, run_child/4 and streams, which public
   # callers cannot pass (a parent context would bypass run_child/4's guard).
   def internal_run_options!(opts, label \\ "run", required \\ []),
-    do: validate_run!(opts, label, required, @run_options ++ @internal_options)
+    do: validate_run!(opts, label, required, @run_options ++ @internal_options, :native)
 
   @doc false
   def leaf_options, do: @leaf_options
@@ -189,9 +189,11 @@ defmodule ExAgent.Run.Config do
     ArgumentError -> false
   end
 
-  defp validate_run!(opts, label, required, keys) do
+  defp validate_run!(opts, label, required, keys, history_mode \\ :portable) do
     run = Options.validate!(opts, label, keys, required)
-    ExAgent.Message.validate_history_option!(Keyword.get(run, :message_history, []))
+    # Public callers supply portable history. Runtime-owned conversations also
+    # carry native counters, which can exceed a JSON decoder's integer limit.
+    ExAgent.Message.validate_history_option!(Keyword.get(run, :message_history, []), history_mode)
 
     for key <- [:max_payload_bytes, :max_history_bytes],
         Keyword.has_key?(run, key),

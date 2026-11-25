@@ -16,13 +16,25 @@ defmodule ExAgent.StoreTest do
     def load_agent_snapshot({_list, load}, key), do: load.(key)
   end
 
+  test "an untagged inventory cannot return another namespace's snapshot in its error" do
+    {:ok, key} = RuntimeIdentity.key("another-tenant", :agent, "private")
+    row = Snapshot.new(agent_id: key, metadata: %{notes: String.duplicate("private", 64_000)})
+    adapter = {CustomListing, {fn -> [row] end, fn _ -> flunk("unexpected point read") end}}
+
+    for store <- [adapter, Store.scoped(adapter, "tenant")] do
+      reason = Store.list_agent_snapshots(store)
+      assert :erlang.external_size(reason) < 64
+      assert reason == {:error, :invalid_store_return}
+    end
+  end
+
   test "custom inventory requires a confirmed list and propagates scoped point-read failures" do
     {:ok, key} = RuntimeIdentity.key("team", :agent, "id")
     snapshot = Snapshot.new(agent_id: key)
     load = fn ^key -> {:error, :unavailable} end
 
     for {reply, expected} <- [
-          {[], {:error, {:invalid_store_return, []}}},
+          {[], {:error, :invalid_store_return}},
           {{:ok, nil}, {:error, :invalid_store_return}},
           {{:ok, [:broken]}, {:error, :invalid_snapshot}},
           {{:error, :offline}, {:error, :offline}},
@@ -212,7 +224,7 @@ defmodule ExAgent.StoreTest do
       assert {:ok, _} = load.(store, id)
 
       for {reply, expected} <- [
-            {{:ok, "OK"}, {:error, {:invalid_store_return, {:ok, "OK"}}}},
+            {{:ok, "OK"}, {:error, :invalid_store_return}},
             {{:error, :unavailable}, {:error, :unavailable}}
           ] do
         assert delete.({DeleteProxy, fn ^kind, ^id -> reply end}, id) == expected

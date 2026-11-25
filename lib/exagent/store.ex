@@ -416,7 +416,7 @@ defmodule ExAgent.Store do
       :ok when operation == :save -> :ok
       {:ok, _} = result when operation == :load -> result
       {:error, _} = error -> error
-      other -> {:error, {:invalid_store_return, other}}
+      _ -> {:error, :invalid_store_return}
     end
   rescue
     exception -> {:error, {:exception, exception}}

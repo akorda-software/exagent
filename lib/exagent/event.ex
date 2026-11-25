@@ -390,7 +390,8 @@ defmodule ExAgent.Event do
   Each event type exports only its defined fields, for atom or string payload
   keys. Terminal and partial usage keep only qualified counters and known
   numeric detail dimensions. An unknown type loses its whole payload.
-  Envelope metadata defaults to an
+  Participant IDs export as numbers or UTF-8 strings. Other values become
+  `nil`. The timestamp exports in UTC. Envelope metadata defaults to an
   empty map for every type. Pass `metadata_keys: [:region, "release"]` to
   export those top-level keys. Atom and string keys match exactly, and each
   selected value is exported in full.
@@ -407,12 +408,25 @@ defmodule ExAgent.Event do
       "a list of atom or string keys"
     )
 
-    %{
-      event
-      | payload: ExAgent.Event.Export.payload(event.type, event.payload),
-        metadata: Map.take(event.metadata, keys)
-    }
+    # A caller can construct an Event struct without going through new/1.
+    event
+    |> Map.take(@fields)
+    |> Map.put(:participant_id, ExAgent.Event.Export.participant_id(event.participant_id))
+    |> Map.update!(:occurred_at, &export_timestamp/1)
+    |> Map.put(:payload, ExAgent.Event.Export.payload(event.type, event.payload))
+    |> Map.put(:metadata, Map.take(event.metadata, keys))
+    |> Map.to_list()
+    |> new()
   end
+
+  # Preserve the instant and fractional precision, without carrying private
+  # zone labels or extra fields of a host-built DateTime out of the process.
+  defp export_timestamp(%DateTime{} = time) do
+    {:ok, utc, 0} = time |> DateTime.to_iso8601(:extended, 0) |> DateTime.from_iso8601()
+    utc
+  end
+
+  defp export_timestamp(_), do: raise(ArgumentError, "expected a DateTime event timestamp")
 
   defp metadata_keys?([]), do: true
   defp metadata_keys?([key | rest]) when is_atom(key) or is_binary(key), do: metadata_keys?(rest)

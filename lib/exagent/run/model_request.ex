@@ -458,8 +458,8 @@ defmodule ExAgent.Run.ModelRequest do
       {:error, reason} ->
         request_failed(state, reason)
 
-      other ->
-        request_failed(state, {:invalid_model_result, other})
+      _ ->
+        request_failed(state, :invalid_model_result)
     end
   rescue
     error -> request_failed(state, error)

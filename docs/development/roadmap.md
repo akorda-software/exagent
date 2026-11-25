@@ -28,6 +28,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   errores, CAS y migración en PostgreSQL 17.4. Con ocho historiales con imágenes,
   dos cabeceras transfirieron 201 bytes de campos SQL frente a 2.811.064 del
   inventario íntegro. La coherencia entre páginas sigue la visibilidad de cada lectura.
+- **Revisión de la API pública (ola 8).** Corregidos los diez hallazgos de
+  exportación, inventario, historial, lecturas SQL, Eval y generadores.
+  `public_values_test.exs` y `store_test.exs` comprueban la retención en
+  las tres salidas privadas. `durable_jobs_test.exs` cubre los bloqueos
+  independientes del recibo y C7 en PostgreSQL. Compatibilidad publicada
+  cubierta por `published_continuation_restore_test.exs`.
 
 - **Rendimiento bajo carga (ola 7).** Pila constante entre pasos, liberación del
   modelo privado al cerrar la petición y progreso bajo demanda. Cuatro regresiones

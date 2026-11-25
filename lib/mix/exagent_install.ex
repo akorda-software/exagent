@@ -17,11 +17,18 @@ if Code.ensure_loaded?(Igniter) do
       opts = options!(i)
       {i, repos} = Ecto.list_repos(i)
 
-      if length(repos) > 1 and !opts[:repo] do
-        Igniter.add_issue(i, "Select a PostgreSQL Repo with --repo")
-      else
-        repo = if opts[:repo], do: Module.concat([opts[:repo]]), else: List.first(repos)
-        install(i, repo, opts)
+      cond do
+        repo_name = opts[:repo] ->
+          case Enum.find(repos, &(inspect(&1) == String.replace_prefix(repo_name, "Elixir.", ""))) do
+            nil -> Igniter.add_issue(i, "Unknown Ecto Repo: #{repo_name}")
+            repo -> install(i, repo, opts)
+          end
+
+        length(repos) > 1 ->
+          Igniter.add_issue(i, "Select a PostgreSQL Repo with --repo")
+
+        true ->
+          install(i, List.first(repos), opts)
       end
     end
 

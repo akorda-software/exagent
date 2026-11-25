@@ -581,8 +581,8 @@ defmodule ExAgent.Eval do
           {:error, reason} ->
             {nil, nil, reason || :error, %{}}
 
-          other ->
-            {nil, nil, {:invalid_target_result, other}, %{}}
+          _ ->
+            {nil, nil, :invalid_target_result, %{}}
         end
       rescue
         error -> {nil, nil, {:raised, Exception.message(error)}, %{}}

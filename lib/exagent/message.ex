@@ -459,13 +459,10 @@ defmodule ExAgent.Message do
   end
 
   defp portable_message!(message) do
-    if valid_message?(message) and match?({:ok, [_]}, from_json(to_json([message]))) do
-      message
-    else
-      raise ArgumentError
-    end
-  catch
-    _, _ -> raise ArgumentError, "expected a portable message with parts for its role"
+    unless valid_history?([message]),
+      do: raise(ArgumentError, "expected a portable message with parts for its role")
+
+    message
   end
 
   @doc "Flatten a message history into its constituent parts (mostly for tests)."
@@ -489,18 +486,24 @@ defmodule ExAgent.Message do
   @doc "Serialize a message history to a JSON binary for persistence."
   @spec to_json([t()]) :: String.t()
   def to_json(messages) when is_list(messages) do
-    Jason.encode!(Enum.map(messages, &to_encodable/1))
+    json = encode_history(messages)
+
+    # A custom Jason encoder (including a nested Fragment) can emit arbitrary
+    # JSON bytes even when the map encoder enforces unique keys.
+    unless ExAgent.Tool.JSON.unique_encoded?(json),
+      do: raise(ArgumentError, "expected readable history JSON with unique object keys")
+
+    json
   end
+
+  defp encode_history(messages),
+    do: Jason.encode!(Enum.map(messages, &to_encodable/1), maps: :strict)
 
   @doc false
   def checkpoint_response_json(%Response{} = response) do
-    with true <- Enum.all?(Response.tool_calls(response), &portable_tool_args?/1),
-         json = to_json([response]),
-         true <- ExAgent.Tool.JSON.unique_encoded?(json) do
-      {:ok, json}
-    else
-      false -> {:error, :invalid_checkpoint_response}
-    end
+    if valid_message?(response),
+      do: {:ok, to_json([response])},
+      else: {:error, :invalid_checkpoint_response}
   rescue
     _ in [Jason.EncodeError, ArgumentError, Protocol.UndefinedError] ->
       {:error, :invalid_checkpoint_response}
@@ -518,14 +521,22 @@ defmodule ExAgent.Message do
   Older histories without a marker can omit `status`. That legacy form loads
   as `:succeeded`, and `to_json/1` writes the status explicitly.
   Malformed bytes return `{:error, :invalid_json}`. A decoded value outside
-  the history format returns `{:error, :invalid_history}`.
+  the history format or an object with duplicate keys returns `{:error, :invalid_history}`.
   """
   @spec from_json(term()) :: {:ok, [t()]} | {:error, :invalid_json | :invalid_history}
   def from_json(binary) when is_binary(binary) do
-    case Jason.decode(binary, strings: :copy) do
-      {:ok, list} when is_list(list) -> decode_history(list)
-      {:ok, _} -> {:error, :invalid_history}
-      {:error, _} -> {:error, :invalid_json}
+    case Jason.decode(binary, strings: :copy, objects: :ordered_objects) do
+      {:ok, list} when is_list(list) ->
+        case ExAgent.Tool.JSON.unique_value(list) do
+          {:ok, objects} -> decode_history(objects)
+          {:error, _} -> {:error, :invalid_history}
+        end
+
+      {:ok, _} ->
+        {:error, :invalid_history}
+
+      {:error, _} ->
+        {:error, :invalid_json}
     end
   end
 
@@ -534,7 +545,7 @@ defmodule ExAgent.Message do
   defp decode_history(list) do
     messages = Enum.map(list, &from_encodable/1)
 
-    if valid_history?(messages),
+    if list_of?(messages, &valid_message?/1),
       do: {:ok, messages},
       else: {:error, :invalid_history}
   rescue
@@ -542,11 +553,25 @@ defmodule ExAgent.Message do
   end
 
   @doc false
-  def valid_history?(messages), do: list_of?(messages, &valid_message?/1)
+  def valid_history?(messages) do
+    # Host structs can contain arbitrary terms, including custom JSON encoders.
+    # Check both the native fields and the representation a checkpoint will read.
+    list_of?(messages, fn msg ->
+      valid_message?(msg) and match?({:ok, [_]}, from_json(encode_history([msg])))
+    end)
+  catch
+    _, _ -> false
+  end
 
   @doc false
-  def validate_history_option!(history) do
-    unless valid_history?(history) do
+  def validate_history_option!(history, mode \\ :portable) do
+    valid? =
+      case mode do
+        :portable -> valid_history?(history)
+        :native -> list_of?(history, &valid_message?/1)
+      end
+
+    unless valid? do
       raise ArgumentError,
             ":message_history must be a list of ExAgent.Message structs; " <>
               "decode persisted history with ExAgent.Message.from_json/1"
@@ -556,27 +581,61 @@ defmodule ExAgent.Message do
   defp list_of?(list, predicate),
     do: is_list(list) and not List.improper?(list) and Enum.all?(list, predicate)
 
-  defp valid_message?(%Request{parts: parts}), do: list_of?(parts, &request_part?/1)
+  defp valid_message?(%Request{} = r),
+    do:
+      optional_text?(r.instructions) and optional_text?(r.run_id) and
+        optional_text?(r.conversation_id) and timestamp?(r.timestamp) and
+        list_of?(r.parts, &request_part?/1)
 
-  defp valid_message?(%Response{parts: parts, usage: usage}),
-    do: (is_nil(usage) or is_struct(usage, Usage)) and list_of?(parts, &response_part?/1)
+  defp valid_message?(%Response{} = r),
+    do:
+      optional_text?(r.model_name) and is_atom(r.finish_reason) and timestamp?(r.timestamp) and
+        (is_nil(r.usage) or Usage.validate(r.usage) == :ok) and
+        list_of?(r.parts, &response_part?/1)
 
   defp valid_message?(_), do: false
 
   defp request_part?(%Part.JobNotice{} = part), do: Part.JobNotice.valid?(part)
 
-  defp request_part?(%Part.ToolReturn{
-         content: %ExAgent.Tool.Content{} = content,
-         status: status
-       }),
-       do: status == :succeeded and match?({:ok, _}, ExAgent.Tool.Content.validate(content))
+  @history_statuses ~w(succeeded tool_error validation_error denied failed unknown not_executed)a
+  defp request_part?(%Part.ToolReturn{} = p),
+    do:
+      text?(p.tool_name) and optional_text?(p.tool_call_id) and p.status in @history_statuses and
+        valid_result?(p.content, p.status)
 
-  defp request_part?(%mod{}) when mod in [Part.System, Part.User, Part.ToolReturn, Part.Retry],
-    do: true
+  defp request_part?(%Part.Retry{} = p),
+    do:
+      text_or_objects?(p.content) and optional_text?(p.tool_name) and
+        optional_text?(p.tool_call_id)
+
+  defp request_part?(%Part.System{} = p),
+    do: text_or_objects?(p.content) and optional_text?(p.dynamic_ref)
+
+  # A persisted Composition step can carry any portable JSON input here,
+  # including null. New live prompts use User.normalize_content/1 separately.
+  defp request_part?(%Part.User{} = p), do: timestamp?(p.timestamp)
 
   defp request_part?(_), do: false
-  defp response_part?(%mod{}) when mod in [Part.Text, Part.Thinking, Part.ToolCall], do: true
+  defp response_part?(%Part.Text{} = p), do: text?(p.content) and optional_text?(p.id)
+
+  defp response_part?(%Part.Thinking{} = p),
+    do: text?(p.content) and optional_text?(p.id) and optional_text?(p.signature)
+
+  defp response_part?(%Part.ToolCall{} = p),
+    do:
+      text?(p.tool_name) and optional_text?(p.tool_call_id) and is_atom(p.kind) and
+        portable_tool_args?(p)
+
   defp response_part?(_), do: false
+
+  defp valid_result?(%ExAgent.Tool.Content{} = content, status),
+    do: status == :succeeded and match?({:ok, _}, ExAgent.Tool.Content.validate(content))
+
+  defp valid_result?(_, _), do: true
+  defp text?(value), do: is_binary(value) and String.valid?(value)
+  defp optional_text?(value), do: is_nil(value) or text?(value)
+  defp text_or_objects?(value), do: text?(value) or list_of?(value, &is_non_struct_map/1)
+  defp timestamp?(value), do: is_nil(value) or is_struct(value, DateTime)
 
   defp to_encodable(%Request{parts: parts} = r) do
     request = %{
@@ -757,7 +816,7 @@ defmodule ExAgent.Message do
   defp from_encodable(%{"__type__" => "text"} = p),
     do: %Part.Text{
       content: p["content"],
-      id: if(is_binary(p["id"]), do: p["id"]),
+      id: p["id"],
       metadata: read_metadata(p)
     }
 
@@ -766,7 +825,7 @@ defmodule ExAgent.Message do
       content: p["content"],
       signature: p["signature"],
       metadata: read_metadata(p),
-      id: if(is_binary(p["id"]), do: p["id"])
+      id: p["id"]
     }
 
   defp from_encodable(%{"__type__" => "tool_call"} = p),
@@ -816,16 +875,11 @@ defmodule ExAgent.Message do
     end
   end
 
-  defp tool_return_status("succeeded"), do: :succeeded
-  defp tool_return_status("tool_error"), do: :tool_error
-  defp tool_return_status("validation_error"), do: :validation_error
-  defp tool_return_status("denied"), do: :denied
-  defp tool_return_status("failed"), do: :failed
-  defp tool_return_status("unknown"), do: :unknown
-  defp tool_return_status("not_executed"), do: :not_executed
+  for status <- @history_statuses do
+    defp tool_return_status(unquote(Atom.to_string(status))), do: unquote(status)
+  end
 
-  defp tool_return_status(other),
-    do: raise(ArgumentError, "invalid tool return status: #{inspect(other)}")
+  defp tool_return_status(_), do: raise(ArgumentError, "invalid tool return status")
 
   # Retain the kind when decoding historical 2.x tool calls in a fresh VM.
   defp decode_tool_kind("unapproved"), do: :unapproved

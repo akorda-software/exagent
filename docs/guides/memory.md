@@ -166,7 +166,7 @@ version on every successful write, including writes of identical files. Version
 `0` represents an absent scope with an empty file map. If you manually seeded
 PostgreSQL rows with version `0`, assign them fresh versions from the backend's
 sequence before reading them through `Memory`. `Memory.update/3` reports an
-invalid write reply as `{:error, {:invalid_memory_backend_result, reply}}`.
+invalid write reply as `{:error, :invalid_memory_backend_result}`.
 When either backend callback throws, host functions return
 `{:error, {:memory_backend_throw, term}}`. The tool gives the model the
 usual unavailable message on a read and stops on an unconfirmed write.

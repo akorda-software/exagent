@@ -36,8 +36,8 @@ Un consumidor genérico (Eval, una UI, una cola) necesita hoy varias ramas para 
 | Error de modelo en un run | `{:model_request_failed, %RequestError{} \| term}` | `{:model_request_failed, %RequestError{}}` siempre |
 | Rechazo explícito de la ventana de entrada | fallo HTTP genérico | `{:model_request_failed, %RequestError{reason: :context_overflow}}` |
 | `Model.request/4`, `request_stream/4` (dispatch) | `{:error, term}` del adapter tal cual | `{:error, %RequestError{}}`; una razón suelta se envuelve con `provider: nil` |
-| Streaming no implementado, stream sin terminal, evento inválido | `{:unsupported, :streaming}`, `:incomplete_stream`, `{:invalid_stream_event, e}` | mismas razones dentro de `%RequestError{provider: nil}` |
-| Resultado fuera de contrato | `{:invalid_model_result, v}` | `%RequestError{reason: {:invalid_model_result, v}}` |
+| Streaming no implementado, stream sin terminal, evento inválido | `{:unsupported, :streaming}`, `:incomplete_stream`, `{:invalid_stream_event, e}` | el evento inválido da `:invalid_stream_event` dentro de `%RequestError{provider: nil}` |
+| Resultado fuera de contrato | `{:invalid_model_result, v}` | `%RequestError{reason: :invalid_model_result}` |
 | Excepción / throw / exit del adapter | la excepción o `{kind, r}` | `%RequestError{reason: excepción \| {kind, r}}` (`provider: :test` en `Models.Test`) |
 | Identidad del modelo al admitir | `{:model_request_failed, :invalid_model_identity}` | `{:model_request_failed, %RequestError{reason: :invalid_model_identity}}` |
 | Fallback mal formado | `{:model_request_failed, {:invalid_option, f}}` | `{:model_request_failed, %RequestError{provider: :fallback, reason: {:invalid_option, f}}}` |

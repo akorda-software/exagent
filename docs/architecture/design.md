@@ -591,10 +591,10 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 *Behaviour.*
 - `request/4 :: {:ok, Response, model} | {:error, term}`. El modelo devuelto es el estado: Test lo avanza y ReqLLM lo devuelve sin cambios.
-- El dispatch (`Model.request/4`, `request_stream/4`) y el run devuelven todo fallo como `%RequestError{}`: el del adapter tal cual; una razón suelta, un resultado fuera de contrato (`{:invalid_model_result, v}`) y los fallos propios del dispatch se envuelven con `provider: nil` (`provider: :test` en Test, `:fallback` en Fallback). El run y `request_stream/4` envuelven también una excepción o `{kind, r}` del adapter; `Model.request/4` la deja propagarse.
+- El dispatch (`Model.request/4`, `request_stream/4`) y el run devuelven todo fallo como `%RequestError{}`: el del adapter tal cual; una razón suelta, un resultado fuera de contrato (`:invalid_model_result`) y los fallos propios del dispatch se envuelven con `provider: nil` (`provider: :test` en Test, `:fallback` en Fallback). El run y `request_stream/4` envuelven también una excepción o `{kind, r}` del adapter; `Model.request/4` la deja propagarse.
 - Una respuesta terminal con `finish_reason` incompleto termina el run con `{:incomplete_response, f}` (§4), igual que el `RequestError{reason: {:incomplete_response, f}}` de un adapter.
 - `request_stream/4` es opcional y devuelve `Enumerable | {:error, _}`. Eventos: `{:text_delta, bin}`, `{:thinking_delta, bin}`, `{:usage, %Usage{}}` (snapshot acumulado que sustituye al anterior, no un delta) y `{:tool_call_delta, %{index, name | nil, fragment}}`, este último solo con `params.tool_call_deltas`. Siempre hay exactamente un terminal: `{:response, resp, model}` o `{:error, r}`.
-- El dispatch del stream normaliza los casos anómalos dentro de `RequestError`: un evento ajeno da `{:invalid_stream_event, e}`, un final sin terminal da `:incomplete_stream` y la falta de callback da `{:unsupported, :streaming}`. Un halt cierra la fuente.
+- El dispatch del stream normaliza los casos anómalos dentro de `RequestError`: un evento ajeno da `:invalid_stream_event`, un final sin terminal da `:incomplete_stream` y la falta de callback da `{:unsupported, :streaming}`. Un halt cierra la fuente.
 - `model_name/1` y `system/1` son obligatorias, locales y rápidas. Si fallan al abrir el ámbito, el run devuelve `{:model_request_failed, %RequestError{reason: :invalid_model_identity}}` sin contar ninguna petición.
 - Callbacks opcionales:
   - `profile/1`: si falta, se usa `%ModelProfile{}` (todo false, `accounting_quality: :unknown`).
@@ -674,7 +674,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Espera: `max(backoff con jitter, Retry-After)`. Si supera `max_backoff_ms` o el plazo, salta al siguiente candidato.
 - Preflight: `validate_resume/4` se llama al llegar a cada candidato y tras adoptar un estado nuevo. Solo `{:continuation_mismatch, :target | :routing | :mode}` sin status, transporte ni parcial salta al candidato. Cualquier otro error es terminal, también dentro de un grupo anidado.
 - Streaming: solo reintenta si el primer evento es un error; a partir de ahí el stream queda comprometido.
-- Estado: adopta el `RequestError.model` válido de cada candidato, y el error del grupo lleva el grupo actualizado o nil. Un éxito malformado da `RequestError{provider: :fallback, reason: {:invalid_model_result, r}}`.
+- Estado: adopta el `RequestError.model` válido de cada candidato, y el error del grupo lleva el grupo actualizado o nil. Un éxito malformado da `RequestError{provider: :fallback, reason: :invalid_model_result}`.
 - Uso: si un intento despachado anterior falló sin informar de uso, el uso de la respuesta (o del parcial) se marca `partial`.
 - `profile` es la intersección de los perfiles, y `normalized` contamina al grupo. `model_name/1` y `system/1` informan del primer candidato.
 - Emite `[:exagent, :model, :retry]` (`%{attempt, delay_ms}`; `%{model, status, fallback}`) antes de la espera.
@@ -1399,7 +1399,7 @@ un registro ausente; la creación exige también la valla `:absent`. La salida
 acotada se confirma con el terminal C7. El envío al Server tiene su propia
 
 reserva, porque un acuse perdido puede ocultar un turno ya admitido. `Durable.status/2` y
-`Durable.wait/3` consultan el estado confirmado. La espera directa usa milisegundos.
+`Durable.wait/3` consultan el estado confirmado. La espera incluye la cola del pool y las consultas del recibo y C7 en un solo plazo en milisegundos.
 
 reserva, porque un acuse perdido puede ocultar un turno ya admitido.
 El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
@@ -1574,7 +1574,7 @@ permisos y continuación.
   - Un fallo de `load` no es fatal: la instrucción dice que la memoria no se pudo cargar y la telemetría da `command: :preload, status: :unavailable`.
 - API del host:
   - `update/3` puede ejecutar el callback varias veces y exige un mapa plano válido (`:invalid_memory_files`).
-  - Errores: `{:memory_backend_throw | _exit | _raised, _}`, `{:invalid_memory_backend_result, r}`, `:invalid_memory_record` y `:invalid_memory_scope`.
+  - Errores: `{:memory_backend_throw | _exit | _raised, _}`, `:invalid_memory_backend_result`, `:invalid_memory_record` y `:invalid_memory_scope`.
 - Telemetría `[:exagent, :memory, :command]` con `%{count: 1}` y `%{command, status ∈ :ok|:rejected|:busy|:unavailable}`, sin ámbito ni contenido. El preload de `capability/2` la emite con `command: :preload` y `status ∈ :ok|:unavailable`.
 - Formato en Postgres: `scope` (PK), `version bigint` (secuencia `<tabla>_version_seq`), `data` (JSON en texto) y `updated_at`. La tabla es `exagent_memory` o `{Repo, table: nombre}`, de hasta 48 caracteres `[A-Za-z0-9_]`. Todas las consultas con datos desactivan el log y la telemetría de consulta de Ecto.
 
@@ -1798,6 +1798,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Un límite aplicado después de la lectura no reduce la transferencia. Una fecha como cursor puede saltar una conversación actualizada entre dos páginas. El inventario completo conserva la verificación de integridad.
 - **Impacto y migración.** Aplicar la migración SQL v2 bajo bloqueo. Conserva los bytes y la fecha de las filas existentes. El timestamp indica la actualización del Store. Los stores sin la lectura opcional devuelven un error de capacidad.
 - **Evidencia.** `store/headers_test.exs` contrasta ámbitos y mutaciones en ETS y PostgreSQL, migra filas anteriores y mide memoria y campos SQL con imágenes. [Medidas y límites](../guides/durability-and-approvals.md#browse-conversation-headers).
+
+### 2026-11-25 — Validación y privacidad de contratos públicos
+
+- **Problema.** Una etiqueta de uso, un inventario ajeno y un ID compuesto llegaron íntegros a observadores. Un historial manual completó un turno que el Server no podía guardar. Una lectura SQL bloqueada excedió una espera de 10 ms.
+- **Decisión.** Proyectar el uso y los IDs al exportar, cerrar las etiquetas de operación y omitir respuestas malformadas en errores de adaptador. Validar campos y unicidad de claves antes del despacho y al leer. El informe Eval comparte el esquema entre escritor y lector. Igniter comprueba el Repo y la aridad antes de generar. Cada lectura de Jobs abre una conexión con el plazo absoluto común para el recibo y C7.
+- **Alternativas.** Truncar el texto de errores todavía expone contenido. Validar solo en el checkpoint deja ejecutar el modelo. Un timeout independiente por consulta permite exceder el total, y el plazo de checkout por sí solo deja fuera la cola del pool.
+- **Impacto y migración.** Adoptar motivos atómicos al recibir respuestas malformadas, corregir tipos y claves ambiguas del historial y usar IDs escalares para correlación exportada. Al agotar la espera se devuelve la última lectura confirmada o `{:error, :timeout}`. Para una única lectura usar `status/2`. Se conservan formatos publicados 2.x.
+- **Evidencia.** Regresiones en `public_values_test.exs`, `store_test.exs`, `exagent_install_test.exs` y `durable_jobs_test.exs`. PostgreSQL mantiene bloqueada cada una de las dos tablas hasta que regresa el solicitante. Restauración en `published_continuation_restore_test.exs`.
 
 ### 2026-11-25 — Acumular uso con la misma representación publicada
 

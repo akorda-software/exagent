@@ -142,12 +142,13 @@ defmodule ExAgent.Event.Export do
   defp field(key, value) when key in [:duration_measured, :transient] and is_boolean(value),
     do: value
 
-  defp field(key, value) when key in [:first, :participant_id] and is_number(value), do: value
+  defp field(key, value) when key in [:first, :participant_id], do: participant_id(value)
 
   for {key, labels} <- [
         reason: ~w(context_overflow idle superseded stopped)a,
         mode: ~w(disabled snapshot atomic)a,
         type: ~w(checkpoint runtime run)a,
+        operation: [:agent, :session],
         position: ~w(front back)a,
         args_source: ~w(model reviewer)a,
         outcome: ~w(continued retry paused succeeded failed)a,
@@ -166,15 +167,17 @@ defmodule ExAgent.Event.Export do
     defp field(unquote(key), value) when value in unquote(values), do: value
   end
 
-  defp field(:operation, value) when is_atom(value) or is_binary(value), do: value
-
-  defp field(key, value) when key in ~w(first participant_id name tool_name id run_id root_run_id
+  defp field(key, value) when key in ~w(name tool_name id run_id root_run_id
         parent_run_id model_request_id attempt_id correction_id tool_call_id part_id
         call_id approval_id deferral_id record_id)a and is_binary(value) do
     if String.valid?(value), do: value
   end
 
   defp field(_, _), do: nil
+
+  def participant_id(value) when is_number(value), do: value
+  def participant_id(value) when is_binary(value), do: if(String.valid?(value), do: value)
+  def participant_id(_), do: nil
 
   defp error(map, extra \\ []) do
     fields =

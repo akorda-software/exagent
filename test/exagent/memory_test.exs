@@ -25,6 +25,25 @@ defmodule ExAgent.MemoryTest do
 
   defp run(files, args), do: Files.run(files, args, @limits, @writable)
 
+  defmodule InvalidReply do
+    def load({reply, _}, _scope), do: reply
+    def store({_, reply}, _scope, _expected, _files), do: reply
+  end
+
+  test "malformed memory replies discard file contents on reads and writes" do
+    files = %{"/memories/foreign" => String.duplicate("private", 16_384)}
+
+    assert {:error, :invalid_memory_backend_result} =
+             Memory.files({InvalidReply, {files, nil}}, "tenant")
+
+    backend = {InvalidReply, {{:ok, 0, %{}}, files}}
+
+    assert {:error, :invalid_memory_backend_result} =
+             Memory.update(backend, "tenant", fn _ -> {:ok, files} end)
+
+    assert {:error, :invalid_update_result} = Memory.update(backend, "tenant", fn _ -> files end)
+  end
+
   describe "commands" do
     defmodule ConcurrentCreator do
       defdelegate load(table, scope), to: Memory.ETS

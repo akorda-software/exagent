@@ -92,7 +92,7 @@ defmodule ExAgent.ContinuationStoreTest do
     scope = Store.scoped({MalformedStore, ready()}, "tenant-b")
     assert {:error, :invalid_record} = Store.load_record(scope, :agent, "conversation")
 
-    assert {:error, {:invalid_store_return, :ok}} =
+    assert {:error, :invalid_store_return} =
              Store.transition(scope, :agent, "conversation", 1, claim())
 
     assert {:error, :invalid_store_return} = Store.scan_records(scope)

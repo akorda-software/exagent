@@ -283,7 +283,12 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    @doc "Poll until completion, an operator boundary or the monotonic wait deadline (milliseconds)."
+    @doc """
+    Poll committed state until completion, an operator boundary or the wait deadline in milliseconds.
+    The budget covers the connection pool, receipt and continuation reads. At the deadline,
+    return the last confirmed state, or `{:error, :timeout}` if no read completed in time.
+    A zero budget skips SQL. Use `status/2` to perform one read.
+    """
     @spec wait(t(), String.t(), non_neg_integer()) :: {:ok, map()} | {:error, term()}
     def wait(h, id, ms) do
       Options.check!(
@@ -293,22 +298,47 @@ if Code.ensure_loaded?(Oban) do
         "0 to 4294962295 milliseconds"
       )
 
-      poll(h, id, System.monotonic_time(:millisecond) + ms)
+      deadline = System.monotonic_time(:millisecond) + ms
+
+      with {:ok, _} <- expiry(id), :ok <- Storage.fixed_repo(h) do
+        poll(h, id, deadline, {:error, :timeout})
+      end
     end
 
-    defp poll(h, id, deadline) do
-      result = status(h, id)
+    defp poll(h, id, deadline, last) do
       remaining = deadline - System.monotonic_time(:millisecond)
 
-      if match?(
-           {:ok, %{status: s}} when s in [:queued, :starting, :running, :ready, :approved],
-           result
-         ) and remaining > 0 do
-        Process.sleep(min(remaining, 200))
-        poll(h, id, deadline)
+      if remaining > 0 do
+        # One checkout deadline covers both the receipt and C7 query. The owner
+        # also bounds time in the pool queue, before a connection is checked out.
+        reader = Task.async(fn -> read_committed(h, id, deadline) end)
+        reply = Task.yield(reader, max(deadline - System.monotonic_time(:millisecond), 0))
+        if is_nil(reply), do: Task.shutdown(reader, :brutal_kill)
+        remaining = deadline - System.monotonic_time(:millisecond)
+
+        case reply do
+          {:ok, {:ok, %{status: status}} = result}
+          when remaining > 0 and status in [:queued, :starting, :running, :ready, :approved] ->
+            Process.sleep(min(remaining, 200))
+            poll(h, id, deadline, result)
+
+          {:ok, result} when remaining > 0 ->
+            result
+
+          _ ->
+            last
+        end
       else
-        result
+        last
       end
+    end
+
+    defp read_committed(h, id, deadline) do
+      h.repo.checkout(fn -> status(h, id) end, deadline: deadline)
+    rescue
+      _ -> {:error, :unavailable}
+    catch
+      :exit, _ -> {:error, :unavailable}
     end
 
     @doc "Build tenant-scoped job_status and wait_job tools. `:max_wait_seconds` caps one model wait (default 60)."

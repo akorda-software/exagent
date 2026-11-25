@@ -730,7 +730,7 @@ defmodule ExAgent.EvalTest do
     assert {:raised, "exploded"} = boom.error
     assert slow.error == :timeout
     assert error.error == :nope
-    assert {:invalid_target_result, :what} = odd.error
+    assert :invalid_target_result = odd.error
 
     assert [%{name: "raises", score: +0.0, passed: false, reason: "evaluator raised: eval bug"}] =
              ok.scores

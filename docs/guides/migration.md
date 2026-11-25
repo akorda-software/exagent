@@ -82,6 +82,25 @@ Write a report with `{:ok, map} = ExAgent.Eval.Report.to_map(report)` and
 decoded map to `ExAgent.Eval.Report.from_map/1`. Existing baseline files
 use the same representation.
 
+Use UTF-8 binaries for text and thinking parts and a confirmed tool-return
+status in manual histories. Each object key must have one JSON spelling.
+Replace maps containing both `:size` and `"size"` before admission. The
+history reader also checks repeated keys in persisted JSON.
+
+Run-stop telemetry exposes qualified accounting and known numeric usage
+details. Keep custom usage labels in the application's result. Export a
+numeric or UTF-8 participant ID to correlate Session events externally.
+Composite IDs export as `nil`. Checkpoint operations export as `agent` or
+`session`. Report writers return `{:error, :invalid_report}` when the
+selected schema rejects the projected fields.
+
+Match malformed replies by reason atom: `:invalid_store_return`,
+`:invalid_memory_backend_result`, `:invalid_update_result`,
+`:invalid_target_result`, `:invalid_model_result` or `:invalid_stream_event`.
+The last two appear inside `RequestError`. For generated Phoenix projects,
+pass a discovered Ecto Repo to `--repo` and exactly one positional `Chat`
+to `mix exagent.gen.live`.
+
 ### Declare Ecto when using schemas
 
 3.0 makes Ecto optional. If you use Ecto schemas for agent output or rely on

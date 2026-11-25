@@ -139,6 +139,17 @@ defmodule ExAgent.Message.Usage do
   def canonical_details(usage), do: additive_details(usage.details)
 
   @doc false
+  def for_export(%__MODULE__{} = usage) do
+    %__MODULE__{
+      input_tokens: usage.input_tokens,
+      output_tokens: usage.output_tokens,
+      details: canonical_details(usage),
+      accounting: usage.accounting,
+      payload_omitted: usage.payload_omitted
+    }
+  end
+
+  @doc false
   # Token measurements of one request: only the dimensions whose availability
   # is "available". A dimension that was not reported is absent, never zero.
   def available_measurements(%__MODULE__{} = usage) do

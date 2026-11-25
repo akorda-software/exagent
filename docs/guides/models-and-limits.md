@@ -719,7 +719,7 @@ for the next turn.
 
 For a buffered success, a candidate must return a `Message.Response` and a
 model struct. A malformed return ends the request with
-`{:invalid_model_result, result}` before ExAgent uses the response or state.
+`:invalid_model_result` before ExAgent uses the response or state.
 Retry policies apply to eligible provider errors.
 
 During a run, a two-argument `estimate_cost` callback receives the
@@ -1028,9 +1028,9 @@ checks before IO, which report through `:model_request_failed` (for example
 
 Every model failure is `{:model_request_failed, %ExAgent.RequestError{}}`. A
 custom model may return its own `RequestError` or a bare reason; a bare
-reason, a result outside the callback contract (`{:invalid_model_result,
-value}`), an exception and the stream dispatch failures (`{:unsupported,
-:streaming}`, `:incomplete_stream`, `{:invalid_stream_event, event}`) keep their
+reason, a result outside the callback contract (`:invalid_model_result`),
+an exception and the stream dispatch failures (`{:unsupported,
+:streaming}`, `:incomplete_stream`, `:invalid_stream_event`) keep their
 reason inside a `RequestError` with `provider: nil`. `Models.Test` uses
 `provider: :test` and Fallback's own failures `provider: :fallback`. A
 persisted run checks the model's `validate_resume/4` before resuming and

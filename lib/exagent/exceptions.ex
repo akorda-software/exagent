@@ -17,8 +17,8 @@ defmodule ExAgent.RequestError do
   its contract (`:invalid_model_continuation_preflight`). A reason a custom model
   returns outside this struct (`{:error, :busy}`), an exception it raises and
   the dispatcher's own failures (`{:unsupported, :streaming}`,
-  `:incomplete_stream`, `{:invalid_stream_event, event}`,
-  `{:invalid_model_result, value}`, `:invalid_model_identity`) arrive wrapped
+  `:incomplete_stream`, `:invalid_stream_event`,
+  `:invalid_model_result`, `:invalid_model_identity`) arrive wrapped
   with `provider: nil`; Fallback's own failures use `provider: :fallback`. A
   continuation history that belongs to another target, routing or mode is
   `reason: {:continuation_mismatch, :target | :routing | :mode}`.

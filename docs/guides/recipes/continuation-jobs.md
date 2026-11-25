@@ -81,7 +81,11 @@ budget. An unconfirmed attempt can consume its whole reservation. Its budget
 stays spent after recovery. The default lease is 60 seconds.
 
 * `Durable.status/2` reads confirmed state. `Durable.wait/3` polls for up to the
-  supplied milliseconds. `Durable.tools(jobs, max_wait_seconds: 60)` exposes
+  supplied milliseconds, including connection checkout and both SQL reads.
+  At expiry it returns the last state read within budget or `{:error, :timeout}`
+  if no read completed. A zero budget skips SQL. Waits use a separate
+  connection to read committed admissions. Use `status/2` for a single read.
+  `Durable.tools(jobs, max_wait_seconds: 60)` exposes
   `job_status` and `wait_job` to a model scoped to the same host namespace.
   Successful jobs retain at most 64 KiB of result text in the C7 finish
   checkpoint. For standalone tools, inspect the tool status inside the result.

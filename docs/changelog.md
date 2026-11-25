@@ -20,6 +20,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   dies, the ledger releases its callbacks and open model cursors and keeps the
   observed usage and ancestor prices available for snapshots and C7 export.
 
+- Run-stop telemetry retains qualified availability, cost and known numeric
+  detail counters. Composite Session participant IDs export as null and
+  only `agent` and `session` checkpoint operation labels are exported.
+  Match malformed Store, Memory and model replies by reason atom.
+- Manual histories now reject unreadable fields and colliding JSON keys
+  before model dispatch. Report exports validate their advertised version.
+  The installer verifies an explicit Repo and the Live generator requires
+  exactly one positional argument. [Migration](guides/migration.md#validate-public-values-and-export-events)
+- Durable job waits include SQL and pool checkout in their millisecond
+  budget. They return the last confirmed state or `{:error, :timeout}` if no
+  read completed. Replace zero-budget reads with `Durable.status/2`.
+
 - Long runs now index settled usage, history size, image presence and omitted
   payloads. Context-free live tools can avoid copying the conversation. The
   ledger preserves historical floating-point prices and C7 receipt encoding.

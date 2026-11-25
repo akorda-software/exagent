@@ -162,6 +162,25 @@ defmodule ExAgent.DurableJobsTest do
       %{h: h, ns: ns, oban_opts: oban_opts}
     end
 
+    test "waiting expires while the receipt or C7 table remains locked", c do
+      id = Durable.new_id()
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "input")
+
+      for table <- ["exagent_jobs", "exagent_snapshots"] do
+        # The lock stays held until the waiter returns. A query ignoring its
+        # budget cannot produce a confirmed answer while it is held.
+        assert {:ok, :released} =
+                 TestRepo.transact(fn ->
+                   TestRepo.query!("LOCK TABLE #{table} IN ACCESS EXCLUSIVE MODE")
+                   waiter = Task.async(fn -> Durable.wait(c.h, id, 40) end)
+                   assert Task.await(waiter, 2_000) == {:error, :timeout}
+                   {:ok, :released}
+                 end)
+      end
+
+      assert {:ok, %{status: :queued}} = Durable.status(c.h, id)
+    end
+
     test "concurrent starts, restart, terminal ACK replay and Server notice", c do
       id = Durable.new_id()
 
@@ -176,7 +195,8 @@ defmodule ExAgent.DurableJobsTest do
       assert {:error, :conflict} =
                Durable.start(c.h, id, @ref, "private", active_time_limit_ms: 100)
 
-      assert {:ok, %{status: :queued}} = Durable.wait(c.h, id, 0)
+      assert {:error, :timeout} = Durable.wait(c.h, id, 0)
+      assert {:ok, %{status: :queued}} = Durable.status(c.h, id)
 
       assert [[%{"namespace" => _, "job_id" => ^id} = args]] =
                TestRepo.query!(

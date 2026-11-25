@@ -20,6 +20,22 @@ if Code.ensure_loaded?(Igniter) do
       }
 
     @impl true
+    def parse_argv(argv) do
+      args = super(argv)
+      # Igniter retains all flags but only the first declared positional value.
+      grouped = Igniter.Util.Info.args_for_group(argv, :exagent)
+
+      if length(grouped) - length(args.argv_flags) != 1,
+        do:
+          raise(
+            ArgumentError,
+            "Expected exactly one positional argument: mix exagent.gen.live Chat"
+          )
+
+      args
+    end
+
+    @impl true
     def igniter(igniter), do: ExAgent.Install.generate(igniter)
   end
 else

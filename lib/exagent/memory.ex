@@ -486,7 +486,7 @@ defmodule ExAgent.Memory do
   end
 
   defp host_result({:error, _} = error), do: error
-  defp host_result(other), do: {:error, {:invalid_update_result, other}}
+  defp host_result(_), do: {:error, :invalid_update_result}
 
   @doc """
   Render a scope's memory as text to put in the agent's instructions, so the
@@ -660,8 +660,8 @@ defmodule ExAgent.Memory do
         {:error, _} = error ->
           error
 
-        other ->
-          {:error, {:invalid_memory_backend_result, other}}
+        _ ->
+          {:error, :invalid_memory_backend_result}
       end
     end
   rescue
@@ -676,7 +676,7 @@ defmodule ExAgent.Memory do
       {:ok, 0} when files == %{} -> {:ok, 0}
       {:ok, next} when is_integer(next) and next > 0 and next != expected -> {:ok, next}
       {:error, _} = error -> error
-      other -> {:error, {:invalid_memory_backend_result, other}}
+      _ -> {:error, :invalid_memory_backend_result}
     end
   rescue
     error -> {:error, {:memory_backend_raised, Exception.message(error)}}

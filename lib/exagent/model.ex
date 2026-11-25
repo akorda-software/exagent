@@ -81,7 +81,7 @@ defmodule ExAgent.Model do
 
   The dispatch functions return every failure as `%ExAgent.RequestError{}`. An
   implementation may return its own `RequestError` or a bare reason; a bare
-  reason, a result outside the callback contract (`{:invalid_model_result, value}`)
+  reason, a result outside the callback contract (`:invalid_model_result`)
   and the dispatcher's own stream failures are wrapped with `provider: nil`.
   A terminal response whose `finish_reason` is `:length`, `:content_filter`,
   `:unknown`, `:incomplete` or `:error` ends the run with
@@ -284,7 +284,7 @@ defmodule ExAgent.Model do
       case mod.request(model, messages, settings, params) do
         {:ok, %Message.Response{}, %_{}} = result -> result
         {:error, reason} -> {:error, ExAgent.RequestError.wrap(reason)}
-        other -> {:error, ExAgent.RequestError.wrap({:invalid_model_result, other})}
+        _ -> {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
       end
     end)
   end
@@ -310,8 +310,13 @@ defmodule ExAgent.Model do
 
              if function_exported?(mod, :request_stream, 4) do
                case mod.request_stream(model, messages, settings, params) do
-                 {:error, _} = error -> [error]
-                 stream -> stream
+                 {:error, _} = error ->
+                   [error]
+
+                 stream ->
+                   if Enumerable.impl_for(stream),
+                     do: stream,
+                     else: [{:error, :invalid_model_result}]
                end
              else
                [{:error, {:unsupported, :streaming}}]
@@ -354,8 +359,8 @@ defmodule ExAgent.Model do
           {:error, reason} ->
             {[stream_error(reason)], {:done, continuation}}
 
-          other ->
-            {[stream_error({:invalid_stream_event, other})], {:done, continuation}}
+          _ ->
+            {[stream_error(:invalid_stream_event)], {:done, continuation}}
         end
 
       {status, _} when status in [:done, :halted] ->

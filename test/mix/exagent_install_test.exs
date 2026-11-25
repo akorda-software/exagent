@@ -97,6 +97,23 @@ defmodule ExAgent.InstallTest do
     end
   end
 
+  test "generation consumes exactly one positional argument alongside Igniter and task switches" do
+    task = Mix.Tasks.Exagent.Gen.Live
+    assert %{positional: %{Chat: "Chat"}} = task.parse_argv(~w(--yes Chat --model provider:name))
+
+    assert_raise ArgumentError, fn ->
+      task.parse_argv(~w(--yes Chat --model provider:name Wrong))
+    end
+  end
+
+  test "an explicit Repo must exist before the installer writes host files" do
+    project = test_project(app_name: :chat_host, files: skeleton())
+    rejected = compose_task(project, "exagent.install", ~w(--repo ChatHost.TypoRepo))
+    assert_has_issue(rejected, "Unknown Ecto Repo: ChatHost.TypoRepo")
+    refute Igniter.exists?(rejected, "lib/chat_host/agents.ex")
+    assert %{issues: []} = compose_task(project, "exagent.install", ~w(--repo ChatHost.Repo))
+  end
+
   test "without Repo install is ephemeral and live generation refuses" do
     project =
       test_project(app_name: :chat_host, files: Map.delete(skeleton(), "lib/chat_host/repo.ex"))
