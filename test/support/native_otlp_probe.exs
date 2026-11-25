@@ -605,7 +605,7 @@ defmodule ExAgent.Test.NativeOTLPProbe do
     assert request.headers["x-synthetic-auth"] == @header
     assert request.headers["user-agent"] == "OTel-OTLP-Exporter-erlang/1.11.0"
 
-    for sentinel <- [@header, @prompt, @argument, @output, @dependency, @model] do
+    for sentinel <- [@header, @prompt, @argument, @output, @dependency, @model, "synthetic-call"] do
       refute request.body =~ sentinel
     end
 
@@ -632,8 +632,9 @@ defmodule ExAgent.Test.NativeOTLPProbe do
     assert attributes(run)["exagent.usage.request_count"] == 2
     assert attributes(run)["exagent.usage.tool_calls"] == 1
     refute Map.has_key?(attributes(run), "gen_ai.usage.input_tokens")
-    assert attributes(tool)["exagent.tool_call_id"] == "synthetic-call"
-    assert attributes(tool)["gen_ai.tool.call.id"] == "synthetic-call"
+    reference = ExAgent.Tool.Identity.call_ref(run_id, "synthetic-call")
+    assert attributes(tool)["exagent.call_ref"] == reference
+    assert attributes(tool)["gen_ai.tool.call.id"] == reference
     # Pinned semconv span names and kinds survive the native protobuf export.
     assert "invoke_agent" <> _ = run.name
     assert tool.name == "execute_tool record_effect"

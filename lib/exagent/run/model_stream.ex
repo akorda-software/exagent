@@ -10,6 +10,7 @@ defmodule ExAgent.Run.ModelStream do
   alias ExAgent.Retention
   alias ExAgent.Run
   alias ExAgent.Run.{ModelRequest, OutputPreview, Result}
+  alias ExAgent.Tool.Identity
 
   def drive_stream(model, messages, settings, params, state) do
     preview = OutputPreview.new(state)
@@ -59,8 +60,8 @@ defmodule ExAgent.Run.ModelStream do
         {:tool_call_delta, %{index: index, fragment: fragment} = delta}, acc
         when is_integer(index) and is_binary(fragment) ->
           if state.tool_call_deltas and byte_size(fragment) <= 65_536 do
-            name = if is_binary(delta[:name]), do: delta.name
-            Run.emit(state, :tool_call_delta, %{index: index, name: name, fragment: fragment})
+            tool = if is_binary(delta[:name]), do: preview_tool(delta.name, params)
+            Run.emit(state, :tool_call_delta, %{index: index, tool: tool, fragment: fragment})
           end
 
           {:cont,
@@ -122,6 +123,14 @@ defmodule ExAgent.Run.ModelStream do
       %{} = acc -> ModelRequest.request_failed(stream_partial(state, acc), :incomplete_stream)
       terminal -> terminal
     end
+  end
+
+  defp preview_tool(name, params) do
+    declared =
+      Enum.find(params.function_tools, &(&1.name == name)) ||
+        Enum.find(params.output_tools, &(&1.name == name))
+
+    Identity.name(declared)
   end
 
   defp stream_chunk(state, acc, chunk) do

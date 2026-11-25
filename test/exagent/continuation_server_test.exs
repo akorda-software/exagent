@@ -703,6 +703,7 @@ defmodule ExAgent.ContinuationServerTest do
     {:ok, %{status: :paused}} =
       Server.chat(server, "first", permissions: Permissions.new!(default: :ask))
 
+    assert {:ok, [%{call_ref: reference}]} = ExAgent.Runtime.pending(server)
     assert_receive {:model, 0}
     GenServer.stop(server)
     broken = put_in(config(), [:model_codec, :load], fn _, _ -> exit(:codec_unavailable) end)
@@ -715,6 +716,8 @@ defmodule ExAgent.ContinuationServerTest do
     {:ok, restored} = Server.start_link(opts)
     assert read_ok!(Server.health(restored)).status == :paused
     assert {:ok, %{record: r}} = Server.continuation(restored)
+    assert {:ok, [%{call_ref: ^reference}]} = ExAgent.Runtime.pending(restored)
+    assert {:ok, [%{call_id: "call"}]} = Server.pending(restored)
     refute_receive {:model, _}
     refute_receive :effect
     assert {:ok, _} = ExAgent.Test.Review.server_decide(restored, :approve, decision(r))
@@ -1001,9 +1004,18 @@ defmodule ExAgent.ContinuationServerTest do
 
     assert decisions == request.decisions
 
-    # The conversation id is shared; call_id is stable; operation_id is fresh per read.
-    assert Map.take(item, [:id, :call_id]) == Map.take(request, [:id, :call_id])
+    # The observation reference correlates with the event and survives reads.
+    assert item.id == request.id
+    assert item.call_ref != request.call_id
+    reference = item.call_ref
     assert is_binary(item.operation_id) and item.operation_id != request.operation_id
+    assert {:ok, [%{call_ref: ^reference}]} = ExAgent.Runtime.pending(server)
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :approval_requested,
+                      payload: %{pending: [%{call_ref: ^reference}]}
+                    }}
 
     assert {:ok, [%{args: :redaction_failed}]} =
              ExAgent.Runtime.pending(server, content: {:redact, {Map, :fetch!, []}})
@@ -1030,6 +1042,7 @@ defmodule ExAgent.ContinuationServerTest do
 
     assert_receive {:exagent_event, %Event{type: :approval_decided, payload: payload}}
     assert payload.action == :deny and payload.approval_id == request.approval_id
+    assert payload.call_ref == item.call_ref and payload.tool == "effect"
     refute inspect(payload) =~ message
 
     assert {:ok, %{status: :succeeded, output: "done"}} = Server.resume(server, opts)

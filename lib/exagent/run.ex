@@ -177,10 +177,19 @@ defmodule ExAgent.Run do
         parent_run_id: state.parent_run_id,
         attempt_id: state.attempt_id,
         step: state.run_step,
-        data: data
+        data: event_data(type, data, state)
       )
     )
   end
+
+  defp event_data(:tool_call_started, %{call: call} = data, state) do
+    Map.merge(data, %{
+      tool: ExAgent.Tool.Identity.name(state.prepared_tools[call.tool_name]),
+      call_ref: ExAgent.Tool.Identity.call_ref(state.run_id, call.tool_call_id)
+    })
+  end
+
+  defp event_data(_, data, _state), do: data
 
   @doc false
   # Hands one event to a sink, from any process of the run (tool data and
@@ -266,12 +275,22 @@ defmodule ExAgent.Run do
   end
 
   # A call keeps one emission counter across its hooks and its tool function.
-  def put_tool_info(%RunContext{} = ctx, tool_name, tool_call_id, retry, max_retries) do
+  def put_tool_info(%RunContext{} = ctx, tool_name, tool_call_id, retry, max_retries, tool) do
     events =
       case ctx.events do
-        %{call: ^tool_call_id} = events -> events
-        %{} = events -> Map.merge(events, %{call: tool_call_id, emitted: :atomics.new(1, [])})
-        nil -> nil
+        %{call: ^tool_call_id} = events ->
+          events
+
+        %{} = events ->
+          Map.merge(events, %{
+            call: tool_call_id,
+            tool: ExAgent.Tool.Identity.name(tool),
+            call_ref: ExAgent.Tool.Identity.call_ref(ctx.run_id, tool_call_id),
+            emitted: :atomics.new(1, [])
+          })
+
+        nil ->
+          nil
       end
 
     %{

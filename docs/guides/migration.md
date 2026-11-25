@@ -546,6 +546,8 @@ end)
 | `:on_event` in a delegation or composition leaf | Removed; observe the root run's stream or Server events. |
 | Event `version: 1` | `version: 2` with `run_id`, `root_run_id` and `parent_run_id` in the envelope. |
 | `:tool_call_finished` `payload.success` | `payload.status == :succeeded`. |
+| Preview `name` and Event `tool_name` | `tool` shows a declared name or `"unknown_tool"`. A preview fragment without a name has `tool: nil`. |
+| Tool Event `tool_call_id` or approval `call_id` | Correlate events and `Runtime.pending/2` with the run-scoped `call_ref`. Fetch the original request with `Server.pending/2` or `Continuation.pending/2` for decisions. |
 | `:approval_requested` `payload.attempt_id` | `payload.continuation.attempt_id`. |
 | `:run_finished` `payload.messages` and `payload.steps` | `payload.new_messages` and `payload.run_step`; read the conversation with `Server.history/1`. |
 | `:run_step_finished` only on success | Once per step, with `outcome` `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`. |
@@ -555,6 +557,14 @@ Events keep carrying content for your UI. Call `ExAgent.Event.strip_content/1`
 before sending one to logs or an external bus. It clears envelope metadata by
 default. If the destination needs a host field, pass its exact atom or string
 key, for example `ExAgent.Event.strip_content(event, metadata_keys: ["release"])`.
+When exporting recorded events that predate the projected `tool` and
+`call_ref` fields, their legacy names and IDs disappear from the export.
+Trusted message parts, history and continuation records retain the original
+provider IDs.
+
+For the dashboard companion package, put redactors and inventory callbacks in
+a named entry under `config :exagent_dashboard, :pages` on the server.
+Reference it with `{ExAgent.Dashboard, config: :operations}` in the router.
 
 ### Telemetry and traces without content
 
@@ -563,11 +573,12 @@ key, for example `ExAgent.Event.strip_content(event, metadata_keys: ["release"])
 | `[:exagent, :run, :start]` metadata `prompt` | Removed; take the prompt from your application or from `:run_started` events. |
 | Run events without lineage | `run_id`, `root_run_id`, `parent_run_id` and `attempt_id` on start, stop and exception. |
 | Atom keys such as `:cached_tokens` in run-stop `metadata.usage.details` | Match string keys such as `"cached_tokens"`. The enclosing metadata and usage fields still use atoms. |
-| `[:exagent, :tool, :stop]` without run or call IDs | Adds `run_id` and `tool_call_id`. |
+| `[:exagent, :tool, :stop]` without run or call IDs | Adds `run_id` and `call_ref`. An undeclared tool has `tool_name: "unknown_tool"`. |
 | `[:exagent, :compaction, :stop]` without the agent | Adds `agent`. |
 | No per-request event | `[:exagent, :model, :request, :start \| :stop \| :exception]`; token measurements appear only when reported. |
 | OTel profile `exagent.gen_ai.v1` (revision `b5d8440`) | `exagent.gen_ai.v2`, revision `371eb36a5258cfef7d80328755d5ef65251c2145` in `exagent.gen_ai.revision`. |
 | Spans `exagent.run`, `exagent.model`, `exagent.tool` | `invoke_agent {agent}`, `chat {model}`, `execute_tool {tool}`. |
+| Raw provider tool call IDs in span attributes | `gen_ai.tool.call.id` and `exagent.call_ref` contain the same opaque reference as tool events. |
 | `exagent.usage.reasoning_tokens` on requests | `gen_ai.usage.reasoning.output_tokens`. |
 | Redactor fields `:input` and `:output`, returning a binary | `:system_instructions`, `:input_messages`, `:output_messages`, `:tool_arguments`, `:tool_result`, returning data in the semconv message schema. |
 | Attributes `exagent.content.input` and `exagent.content.output` | `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. |

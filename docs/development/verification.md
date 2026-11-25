@@ -53,7 +53,8 @@ Fases, en orden: `whitespace`, `staged-whitespace`, `format` (sin escribir),
 - **Dashboard.** `bin/check-dashboard --no-deps-get` usa la ruta al core local y
   comprueba formato, compilación estricta y LiveViewTest con el grafo de
   dependencias del paquete hermano. Deja su recibo en
-  `.exagent-local/checks/dashboard-*`.
+  `.exagent-local/checks/dashboard-*`. La etapa de tests exige `test.done`
+  tras volver de Mix. Una salida cero prematura falla con código 70.
 - **Particiones:** cada copia tiene proyecto, deps, build y temporales propios
   con las mismas fuentes, incluidos los cambios sin commit. `package-reference`
   construye un TAR desde la primera copia y `package-match` lo compara byte a

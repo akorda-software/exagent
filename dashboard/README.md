@@ -9,7 +9,8 @@ page for [ExAgent](https://hexdocs.pm/exagent) 3.0.
   marks gaps when the buffer advances.
 - Pending approvals and deferred calls on demand, with redacted arguments by
   default.
-- Qualified usage and estimated cost. An entirely unknown value displays
+- Qualified usage and estimated cost. Token totals show the sources included,
+  with mixed provenance when they differ. An entirely unknown value displays
   as `—`. A known subtotal with missing parts displays as a lower bound (`≥`).
 - Optional pages of saved conversation headers and continuation runs scoped to
   authorized namespaces. The Continuations tab marks outcomes that are still
@@ -36,22 +37,28 @@ Phoenix LiveView 1.x.
 
 ## Usage
 
-Add the page to your existing `live_dashboard` route. Configure each Store
-inventory your operators may browse:
+Add the page to your existing `live_dashboard` route. To enable a Store
+inventory, reference a named server configuration.
 
 ```elixir
 live_dashboard "/dashboard",
-  additional_pages: [
-    exagent:
-      {ExAgent.Dashboard,
-       conversations: [
-         scope: {MyApp.Agents, :store, []},
-         namespaces: {MyApp.Agents, :namespaces, []}
-       ],
-       continuations: [
-         scope: {MyApp.Agents, :store, []},
-         namespaces: {MyApp.Agents, :namespaces, []}
-       ]}
+  additional_pages: [exagent: {ExAgent.Dashboard, config: :operations}]
+```
+
+Define the matching entry in the host's server configuration. The signed
+browser session receives the entry name.
+
+```elixir
+config :exagent_dashboard, :pages,
+  operations: [
+    conversations: [
+      scope: {MyApp.Agents, :store, []},
+      namespaces: {MyApp.Agents, :namespaces, []}
+    ],
+    continuations: [
+      scope: {MyApp.Agents, :store, []},
+      namespaces: {MyApp.Agents, :namespaces, []}
+    ]
   ]
 ```
 
@@ -65,7 +72,7 @@ Metrics page, add `metrics: ExAgent.Telemetry` to the route with the
 > The page shows process state that end users must not see. Mount the
 > dashboard only behind operator authentication, in the router pipeline.
 
-### Options
+### Server configuration
 
 - `:content` - `false` (the default) or `{:redact, {module, function, args}}`,
   applied to pending arguments. A trusted host redactor runs on the process's
@@ -78,22 +85,25 @@ Metrics page, add `metrics: ExAgent.Telemetry` to the route with the
 - `:continuations` enables Continuations through
   `ExAgent.Continuation.list_runs/2`.
 
-Each inventory takes these options. Its queries run on the dashboard node
-against the Store resolved by the host callback.
+Each inventory takes these options. Its callbacks and queries run in a
+bounded task on the dashboard node.
 
   - `:scope` - `{module, function, args}`, called as
     `apply(module, function, [namespace | args])`. Return an
     `ExAgent.Store.Scope` for that namespace.
   - `:namespaces` - `{module, function, args}` returning the namespaces the
-    operator may list.
+    operator may list. The callback runs on each read. Revoking the selected
+    namespace clears its rows and cursors.
   - `:limit` - entries per page, 1..100 (default 50). The LiveView keeps the
-    cursor for the selected scope.
+    cursor for the resolved Store and namespace. A change starts a new first page.
 
 ## Limits
 
 - A table lists up to 10,000 processes per kind and node, then sorts and
   searches by id, namespace and start time. Only the rows on screen are
   summarized, at most 500 ms each.
+- Each refresh shares a one-second deadline. Summaries that miss the deadline
+  are unknown for that refresh.
 - The Usage tab labels totals as a sample when the node has more than 500
   live conversations.
 - The page refreshes with LiveDashboard's refresher and needs no PubSub.
@@ -108,4 +118,5 @@ The checkout tests the dashboard against the sibling core:
 ```
 
 `./bin/check` runs the same format, strict compilation and offline LiveView
-tests using the prepared dashboard dependencies.
+tests using the prepared dashboard dependencies. The test step requires a
+completion receipt from Mix.

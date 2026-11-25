@@ -7,19 +7,25 @@ defmodule ExAgent.Dashboard do
   headers or continuation runs by namespace.
 
       live_dashboard "/dashboard",
-        additional_pages: [
-          exagent:
-            {ExAgent.Dashboard,
-             conversations: [
-               scope: {MyApp.Agents, :store, []},
-               namespaces: {MyApp.Agents, :namespaces, []}
-             ]}
+        additional_pages: [exagent: {ExAgent.Dashboard, config: :operations}]
+
+  Configure the named page on the server:
+
+      config :exagent_dashboard, :pages,
+        operations: [
+          conversations: [
+            scope: {MyApp.Agents, :store, []},
+            namespaces: {MyApp.Agents, :namespaces, []}
+          ]
         ]
 
   Mount the dashboard behind operator authentication: the page shows process
   state that the host would not show to its end users.
 
-  ## Options
+  ## Server configuration
+
+  The browser session contains only the configuration name. Without a name,
+  the page uses the default options.
 
     * `:content` - `false` (the default) or `{:redact, {module, function, args}}`,
       for pending approval and deferred-call arguments. The trusted redactor
@@ -31,7 +37,7 @@ defmodule ExAgent.Dashboard do
         `apply(module, function, [namespace | args])`; returns the
         `ExAgent.Store.Scope` for the selected namespace.
       * `:namespaces` - `{module, function, args}` returning the namespaces the
-        operator may list.
+        operator may list. It runs before every Store read.
       * `:limit` - entries per page, 1..100 (default 50).
 
   The inventories use `ExAgent.Store.list_agent_headers/2` and
@@ -58,7 +64,8 @@ defmodule ExAgent.Dashboard do
   def mount(_params, session, socket) do
     {:ok,
      assign(socket,
-       session: session,
+       config: Data.config!(session),
+       deadline: Data.deadline(),
        nav: "conversations",
        detail: nil,
        inventory: nil,
@@ -69,10 +76,10 @@ defmodule ExAgent.Dashboard do
   @impl true
   def handle_params(params, _url, socket) do
     nav =
-      if params["nav"] in tabs(socket.assigns.session), do: params["nav"], else: "conversations"
+      if params["nav"] in tabs(socket.assigns.config), do: params["nav"], else: "conversations"
 
     socket
-    |> assign(nav: nav)
+    |> assign(nav: nav, deadline: Data.deadline())
     |> select(params["entry"])
     |> load_tab()
     |> then(&{:noreply, &1})
@@ -81,10 +88,12 @@ defmodule ExAgent.Dashboard do
   @impl true
   def handle_refresh(socket) do
     %{detail: detail} = socket.assigns
+    deadline = Data.deadline()
 
-    socket = if detail, do: assign(socket, detail: Data.read(detail)), else: socket
+    socket = assign(socket, deadline: deadline)
+    socket = if detail, do: assign(socket, detail: Data.read(detail, deadline)), else: socket
 
-    {:noreply, refresh_tab(socket)}
+    {:noreply, load_tab(socket)}
   end
 
   @impl true
@@ -104,8 +113,8 @@ defmodule ExAgent.Dashboard do
         _params,
         %{assigns: %{detail: %{info: %{kind: :server}}}} = socket
       ) do
-    %{detail: detail, session: session} = socket.assigns
-    {:noreply, assign(socket, detail: %{detail | pending: Data.pending(detail, session.content)})}
+    %{detail: detail, config: config} = socket.assigns
+    {:noreply, assign(socket, detail: %{detail | pending: Data.pending(detail, config.content)})}
   end
 
   def handle_event(
@@ -113,104 +122,63 @@ defmodule ExAgent.Dashboard do
         params,
         %{assigns: %{nav: nav, inventory: %{nav: nav} = inventory}} = socket
       ) do
-    namespace = if params["namespace"] in inventory.namespaces, do: params["namespace"]
     status = if nav == "continuations", do: Data.status(params["status"])
-    inventory = %{inventory | namespace: namespace, status: status}
-    {:noreply, socket |> assign(inventory: inventory) |> read_inventory(nil)}
+
+    {:noreply,
+     socket
+     |> assign(inventory: %{inventory | status: status}, deadline: Data.deadline())
+     |> read_inventory(params["namespace"], nil)}
   end
 
   def handle_event(
         "exagent_inventory_next",
         _params,
-        %{assigns: %{nav: nav, inventory: %{nav: nav, next: next}}} = socket
+        %{assigns: %{nav: nav, inventory: %{nav: nav, namespace: namespace, next: next}}} = socket
       )
-      when is_binary(next),
-      do: {:noreply, read_inventory(socket, next)}
+      when not is_nil(next),
+      do:
+        {:noreply, socket |> assign(deadline: Data.deadline()) |> read_inventory(namespace, next)}
 
   def handle_event(
         "exagent_inventory_first",
         _params,
-        %{assigns: %{nav: nav, inventory: %{nav: nav}}} = socket
+        %{assigns: %{nav: nav, inventory: %{nav: nav, namespace: namespace}}} = socket
       ),
-      do: {:noreply, read_inventory(socket, nil)}
+      do:
+        {:noreply, socket |> assign(deadline: Data.deadline()) |> read_inventory(namespace, nil)}
 
   def handle_event(_event, _params, socket), do: {:noreply, socket}
 
-  defp tabs(session) do
-    @runtime_tabs ++ for {nav, kind} <- @store_tabs, session[kind], do: nav
+  defp tabs(config) do
+    @runtime_tabs ++ for {nav, kind} <- @store_tabs, config[kind], do: nav
   end
 
   defp select(socket, nil), do: assign(socket, detail: nil)
   defp select(%{assigns: %{detail: %{entry: entry}}} = socket, entry), do: socket
 
   defp select(socket, entry) do
-    assign(socket, detail: Data.detail(entry, socket.assigns.page.node))
+    %{page: page, deadline: deadline} = socket.assigns
+    assign(socket, detail: Data.detail(entry, page.node, deadline))
   end
 
-  defp load_tab(%{assigns: %{nav: "usage"}} = socket),
-    do: assign(socket, usage: Data.usage(socket.assigns.page.node))
+  defp load_tab(%{assigns: %{nav: "usage", page: page, deadline: deadline}} = socket),
+    do: assign(socket, usage: Data.usage(page.node, deadline))
 
-  defp load_tab(%{assigns: %{nav: nav, inventory: %{nav: nav}}} = socket), do: socket
+  defp load_tab(%{assigns: %{nav: nav, inventory: %{nav: nav} = inventory}} = socket) do
+    namespace = inventory.namespace || if(inventory.error, do: :first)
+    read_inventory(socket, namespace, inventory.after)
+  end
 
   defp load_tab(%{assigns: %{nav: nav}} = socket) when is_map_key(@store_tabs, nav),
-    do: load_inventory(socket)
+    do: socket |> assign(inventory: %{nav: nav, status: nil}) |> read_inventory(:first, nil)
 
   defp load_tab(socket), do: socket
 
-  defp load_inventory(socket) do
-    %{nav: nav, session: session} = socket.assigns
-
-    inventory = %{
-      nav: nav,
-      namespaces: [],
-      namespace: nil,
-      status: nil,
-      after: nil,
-      rows: [],
-      next: nil,
-      error: nil
-    }
-
-    case Data.namespaces(session[@store_tabs[nav]]) do
-      {:ok, namespaces} ->
-        socket
-        |> assign(
-          inventory: %{inventory | namespaces: namespaces, namespace: List.first(namespaces)}
-        )
-        |> read_inventory(nil)
-
-      {:error, message} ->
-        assign(socket, inventory: %{inventory | error: message})
-    end
-  end
-
-  defp refresh_tab(
-         %{assigns: %{nav: nav, inventory: %{nav: nav, namespaces: [], error: error}}} = socket
-       )
-       when is_binary(error),
-       do: load_inventory(socket)
-
-  defp refresh_tab(%{assigns: %{nav: nav, inventory: %{nav: nav, after: cursor}}} = socket),
-    do: read_inventory(socket, cursor)
-
-  defp refresh_tab(%{assigns: %{nav: "usage"}} = socket), do: load_tab(socket)
-  defp refresh_tab(socket), do: socket
-
-  defp read_inventory(%{assigns: %{inventory: %{namespace: nil} = inventory}} = socket, _cursor),
-    do: assign(socket, inventory: %{inventory | after: nil, rows: [], next: nil, error: nil})
-
-  defp read_inventory(socket, cursor) do
-    %{inventory: inventory, session: session} = socket.assigns
-    %{nav: nav, namespace: namespace, status: status} = inventory
-    kind = @store_tabs[nav]
-
-    inventory =
-      case Data.inventory(kind, session[kind], namespace, status, cursor) do
-        {:ok, rows, next} -> %{inventory | after: cursor, rows: rows, next: next, error: nil}
-        {:error, message} -> %{inventory | after: cursor, rows: [], next: nil, error: message}
-      end
-
-    assign(socket, inventory: inventory)
+  defp read_inventory(socket, namespace, cursor) do
+    %{inventory: inventory, config: config, deadline: deadline} = socket.assigns
+    kind = @store_tabs[inventory.nav]
+    page = Data.inventory(kind, config[kind], namespace, inventory.status, cursor, deadline)
+    assign(socket, inventory: Map.merge(inventory, page))
   end
 
   # Tab content renders beside the nav bar, not in its slots: the nav bar is a
@@ -221,10 +189,10 @@ defmodule ExAgent.Dashboard do
     ~H"""
     <.live_nav_bar id="exagent-nav" page={@page}>
       <:item name="conversations" label="Live conversations"></:item>
-      <:item :if={@session.conversations} name="saved" label="Saved conversations"></:item>
+      <:item :if={@config.conversations} name="saved" label="Saved conversations"></:item>
       <:item name="sessions" label="Sessions"></:item>
       <:item name="jobs" label="Jobs"></:item>
-      <:item :if={@session.continuations} name="continuations" label="Continuations"></:item>
+      <:item :if={@config.continuations} name="continuations" label="Continuations"></:item>
       <:item name="usage" label="Usage"></:item>
     </.live_nav_bar>
     <div :if={@nav == "conversations"} id="exagent-tab-conversations">
@@ -234,7 +202,7 @@ defmodule ExAgent.Dashboard do
         page={@page}
         title="Live conversations"
         rows_name="conversations"
-        row_fetcher={&Data.rows(:server, &1, &2)}
+        row_fetcher={fn params, node -> Data.rows(:server, params, node, @deadline) end}
         row_attrs={&row_attrs/1}
         default_sort_by={:started_at}
       >
@@ -258,7 +226,7 @@ defmodule ExAgent.Dashboard do
         page={@page}
         title="Sessions"
         rows_name="sessions"
-        row_fetcher={&Data.rows(:session, &1, &2)}
+        row_fetcher={fn params, node -> Data.rows(:session, params, node, @deadline) end}
         row_attrs={&row_attrs/1}
         default_sort_by={:started_at}
       >
@@ -280,7 +248,7 @@ defmodule ExAgent.Dashboard do
         page={@page}
         title="Jobs"
         rows_name="job supervisors"
-        row_fetcher={&Data.rows(:jobs, &1, &2)}
+        row_fetcher={fn params, node -> Data.rows(:jobs, params, node, @deadline) end}
         row_attrs={&row_attrs/1}
         default_sort_by={:started_at}
       >
@@ -404,7 +372,7 @@ defmodule ExAgent.Dashboard do
         for item <- elem(@pending, 1) do
           %{
             tool: Data.show(item.tool),
-            call_id: Data.show(item.call_id),
+            call_ref: Data.show(item.call_ref),
             decisions: Data.show(item.decisions),
             expires_at: Data.show(item.expires_at),
             args: Data.show(item.args)
@@ -413,7 +381,7 @@ defmodule ExAgent.Dashboard do
       }
       columns={[
         tool: "Tool",
-        call_id: "Call",
+        call_ref: "Call reference",
         decisions: "Decisions",
         expires_at: "Expires",
         args: "Arguments"
@@ -440,6 +408,7 @@ defmodule ExAgent.Dashboard do
           id={"#{@id}-namespace"}
           class="custom-select custom-select-sm mr-3"
         >
+          <option :if={is_nil(@inventory.namespace)} value="">Select a namespace</option>
           {Phoenix.HTML.Form.options_for_select(@inventory.namespaces, @inventory.namespace)}
         </select>
         <%= if @inventory.nav == "continuations" do %>
@@ -496,7 +465,7 @@ defmodule ExAgent.Dashboard do
     <div id="exagent-usage">
       <.card_title
         title="Conversation usage"
-        hint="Unknown usage is shown as — and never counted as zero; a sum with unknown parts is a lower bound (≥). Cost is an estimate."
+        hint="Unknown usage appears as —. A sum with unknown parts is a lower bound (≥). Cost is an estimate."
       />
       <p :if={@capped?}>This sample covers 500 live conversations on the selected node.</p>
       <.simple_table
@@ -506,6 +475,7 @@ defmodule ExAgent.Dashboard do
           count: "Conversations",
           input: "Input tokens",
           output: "Output tokens",
+          provenance: "Token provenance",
           cost: "Cost"
         ]}
       />

@@ -192,12 +192,10 @@ defmodule ExAgent.Run.Output do
 
     attributes =
       Observability.ids(state)
-      |> Map.merge(%{
-        "exagent.tool_call_id" => Observability.label(id),
-        "gen_ai.tool.call.id" => Observability.label(id),
-        "gen_ai.tool.name" => call.tool_name,
-        "exagent.tool.kind" => "output"
-      })
+      |> Map.merge(
+        Observability.tool_attributes(ExAgent.Tool.Identity.call_ref(state.run_id, id), branch)
+      )
+      |> Map.put("exagent.tool.kind", "output")
 
     validation =
       Observability.around(

@@ -19,13 +19,15 @@ defmodule ExAgent.ContinuationDeferralTest do
     events = Enum.to_list(ExAgent.run_stream(declared_agent(owner), "render", options(store)))
     assert {:result, %ExAgent.Result{status: :paused}} = List.last(events)
 
-    assert {:tool_call_started, %{args_source: :model}} =
+    assert {:tool_call_started, %{args_source: :model, call_ref: reference}} =
              List.keyfind(events, :tool_call_started, 0)
 
-    assert {:tool_call_finished, %{return: %{status: :deferred, content: nil}}} =
+    assert {:tool_call_finished,
+            %{return: %{status: :deferred, content: nil}, call_ref: ^reference}} =
              List.keyfind(events, :tool_call_finished, 0)
 
-    assert {:approval_requested, %{pending: [%{kind: :deferred, call_id: "render-call"}]}} =
+    assert {:approval_requested,
+            %{pending: [%{kind: :deferred, call_ref: ^reference, tool: "render"}]}} =
              List.keyfind(events, :approval_requested, 0)
 
     assert_received {:effect, "render"}
@@ -344,8 +346,31 @@ defmodule ExAgent.ContinuationDeferralTest do
       )
 
     assert {:ok, %{status: :paused}} = Server.chat(durable, "render")
-    assert {:ok, [%DeferredCall{tool_name: "render"}]} = Server.pending(durable)
+
+    assert {:ok, [%DeferredCall{tool_name: "render", call_id: "render-call"} = call]} =
+             Server.pending(durable)
+
+    assert {:ok, [%{tool: "render", call_ref: reference}]} = ExAgent.Runtime.pending(durable)
+    refute reference == call.call_id
     assert_received {:effect, "render"}
+
+    assert {:ok, %{status: :approved}} =
+             Server.supply_result(
+               durable,
+               call,
+               {:succeeded, "result"},
+               host(tool: hd(agent.tools))
+             )
+
+    assert {:ok, %{items: events}} = Server.events_since(durable, nil)
+
+    assert [%{call_ref: ^reference, tool: "render", status: :succeeded}] =
+             for(
+               %ExAgent.Event{type: :deferred_result_supplied, payload: payload} <- events,
+               do: payload
+             )
+
+    refute_received {:effect, "render"}
   end
 
   test "a delegated child cannot use the parent continuation to defer", %{store: store} do

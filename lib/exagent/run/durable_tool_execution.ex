@@ -190,7 +190,8 @@ defmodule ExAgent.Run.DurableToolExecution do
         call.tool_name,
         call.tool_call_id,
         Map.get(state.tool_retries, call.tool_name, 0),
-        ToolExecution.max_retries(tool)
+        ToolExecution.max_retries(tool),
+        tool
       )
 
     permission = Writer.admit(state.continuation, state, call, tool)

@@ -98,7 +98,7 @@ defmodule ExAgent.MCP.Server.Tools do
       events: %{sink: Exchange.sink(config.progress), attempt_id: nil}
     }
 
-    ctx = ExAgent.Run.put_tool_info(ctx, tool.name, call.tool_call_id, 0, tool.max_retries)
+    ctx = ExAgent.Run.put_tool_info(ctx, tool.name, call.tool_call_id, 0, tool.max_retries, tool)
 
     limit = config.max_payload_bytes
     # Guardrails run against a run-less state: no event sink or execution scope.

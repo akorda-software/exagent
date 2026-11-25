@@ -28,23 +28,36 @@ defmodule ExAgent.Runtime do
         }
   @type content :: false | {:redact, {module(), atom(), list()}}
 
-  @doc "List local processes, optionally filtering by kind, namespace or node (limit 1–10,000, default 500)."
+  @doc """
+  List processes, optionally filtering by kind, namespace or node.
+
+  The limit is 1–10,000 (default 500). The read uses a 1,000 ms timeout
+  unless the caller supplies `:timeout`. A timed-out node is unavailable.
+  """
   @spec list([
           {:kind, kind() | [kind()]}
           | {:limit, 1..10_000}
           | {:node, node()}
           | {:namespace, term()}
+          | {:timeout, timeout()}
         ]) :: {:ok, [entry()]} | {:error, :unavailable}
   def list(opts \\ []) do
     opts =
-      Options.validate!(opts, "Runtime.list", [:namespace, kind: @kinds, node: node(), limit: 500])
+      Options.validate!(opts, "Runtime.list", [
+        :namespace,
+        kind: @kinds,
+        node: node(),
+        limit: 500,
+        timeout: 1_000
+      ])
 
     kinds = if is_list(opts[:kind]), do: opts[:kind], else: [opts[:kind]]
     check!(Enum.all?(kinds, &(&1 in @kinds)), :kind)
     check!(is_atom(opts[:node]), :node)
     check!(opts[:limit] in 1..10_000, :limit)
+    check_timeout!(opts[:timeout])
 
-    case dispatch(opts[:node], :local_list, [kinds, opts], 1_000) do
+    case dispatch(opts[:node], :local_list, [kinds, opts], opts[:timeout]) do
       {:error, :timeout} -> {:error, :unavailable}
       result -> result
     end
@@ -74,9 +87,10 @@ defmodule ExAgent.Runtime do
 
   @doc """
   Read a Server's persisted pending items on demand. Each item has the
-  conversation `:id`, the held tool call's stable `:call_id`, the fresh
+  conversation `:id`, the held tool call's opaque, run-scoped `:call_ref`, the fresh
   per-read `:operation_id` of `ExAgent.Continuation.pending/2`, `:tool`,
   `:decisions`, `:expires_at` and `:args` under the content policy.
+  To act on an item, read the trusted request with `ExAgent.Server.pending/2`.
   """
   @spec pending(pid(), [{:timeout, timeout()} | {:content, content()}]) ::
           {:ok, [map()]} | {:error, term()}
@@ -93,9 +107,12 @@ defmodule ExAgent.Runtime do
     end
 
     timeout = opts[:timeout]
-    check!(timeout == :infinity or timeout in 0..4_294_967_295, :timeout)
+    check_timeout!(timeout)
     dispatch(node(pid), :local_query, [pid, operation, opts[:content], timeout], timeout)
   end
+
+  defp check_timeout!(timeout),
+    do: check!(timeout == :infinity or timeout in 0..4_294_967_295, :timeout)
 
   defp check!(valid, key), do: Options.check!(valid, "Runtime", key, "supported query value")
 
@@ -120,7 +137,7 @@ defmodule ExAgent.Runtime do
              %{
                id: item.id,
                operation_id: item.operation_id,
-               call_id: item.call_id,
+               call_ref: ExAgent.Tool.Identity.call_ref(item.run_id, item.call_id),
                tool: item.tool_name,
                decisions: Map.get(item, :decisions, []),
                expires_at: item.expires_at,
@@ -189,7 +206,7 @@ defmodule ExAgent.Runtime do
 
       cond do
         v === original -> {k, v}
-        is_nil(v) -> {k, redact(policy, k, original)}
+        is_nil(v) and ExAgent.Event.Export.content_field?(k) -> {k, redact(policy, k, original)}
         is_map(v) and is_map(original) -> {k, transform(v, original, policy)}
         true -> {k, v}
       end

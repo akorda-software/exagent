@@ -1042,12 +1042,14 @@ defmodule ExAgent.Server do
       with :ok <- own_item(state, call),
            do: ExAgent.Continuation.supply_result(state.store, call, supplied, internal)
 
-    administered(state, result, opts, fn _record ->
+    administered(state, result, opts, fn record ->
+      intent = record["execution"]["effects"][call.deferral_id]["intent"]
+
       {:deferred_result_supplied,
        %{
          deferral_id: call.deferral_id,
-         call_id: call.call_id,
-         tool_name: call.tool_name,
+         call_ref: ExAgent.Tool.Identity.call_ref(intent["payload"]["run_id"], intent["call_id"]),
+         tool: intent["payload"]["tool_name"],
          status: elem(supplied, 0)
        }}
     end)
@@ -2452,7 +2454,7 @@ defmodule ExAgent.Server do
   end
 
   defp decided_payload(_record, :run, decision),
-    do: %{action: decision, approval_id: nil, call_id: nil, tool_name: nil}
+    do: %{action: decision, approval_id: nil, call_ref: nil, tool: nil}
 
   defp decided_payload(record, request, decision) do
     stored = get_in(record, ["execution", "progress", "approvals", request.approval_id])
@@ -2468,8 +2470,8 @@ defmodule ExAgent.Server do
     %{
       action: action,
       approval_id: request.approval_id,
-      call_id: request.call_id,
-      tool_name: request.tool_name
+      call_ref: ExAgent.Tool.Identity.call_ref(stored["run_id"], stored["call_id"]),
+      tool: stored["tool_name"]
     }
   end
 

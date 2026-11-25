@@ -126,7 +126,7 @@ defmodule ExAgent.TestModelStreamTest do
     events =
       Enum.to_list(ExAgent.run_stream(agent, "go", fixture: fixture, tool_call_deltas: true))
 
-    assert for({:tool_call_delta, d} <- events, do: {d.name, d.fragment}) == [
+    assert for({:tool_call_delta, d} <- events, do: {d.tool, d.fragment}) == [
              {"write", "{"},
              {nil, ~s("key":)}
            ]

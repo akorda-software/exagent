@@ -191,11 +191,31 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
   end
 
   test "a pending Frame 3 batch denies one call with a message and completes", c do
-    {root, _config, opts} = Fixture.pending_agent(self(), c.store)
+    {root, config, opts} = Fixture.pending_agent(self(), c.store)
     {:ok, requests} = Continuation.pending(c.store, "agent")
     assert Enum.all?(requests, &(&1.decisions == [:approve, :edit, :deny]))
     a = Enum.find(requests, &(&1.tool_name == "effect-a"))
     b = Enum.find(requests, &(&1.tool_name == "effect-b"))
+    {:ok, original} = Store.load_record(c.store, :agent, "agent")
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: root,
+         agent_id: "agent",
+         namespace: Fixture.namespace(),
+         store: c.store,
+         continuation: Map.drop(config, [:store, :id])}
+      )
+
+    assert {:ok, items} = ExAgent.Runtime.pending(server)
+    assert Enum.map(items, & &1.tool) |> Enum.sort() == ["effect-a", "effect-b"]
+    assert Enum.all?(items, &ExAgent.Tool.Identity.call_ref?(&1.call_ref))
+    refute inspect(items) =~ a.call_id
+    refute inspect(items) =~ b.call_id
+    assert {:ok, ^original} = Store.load_record(c.store, :agent, "agent")
+    stop_supervised!({:exagent_server, "agent"})
+
     assert {:ok, %{pending: 1}} = decide(c.store, a, {:deny, message: "Not this one."})
     assert {:ok, %{status: :approved, continuation: ref}} = decide(c.store, b, :approve)
 

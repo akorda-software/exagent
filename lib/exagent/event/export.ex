@@ -13,16 +13,15 @@ defmodule ExAgent.Event.Export do
     context_compacted: [:step, :reason, :estimated_tokens_saved],
     text_delta: [:step, :text],
     thinking_delta: [:step, :text],
-    tool_call_delta: [:step, :index, :name, :fragment],
+    tool_call_delta: [:step, :index, :tool, :fragment],
     output_partial: [:step, :output],
     model_response: [:step, :response],
-    tool_call_started: ~w(step tool_name tool_call_id args args_source)a,
-    tool_call_finished:
-      ~w(step tool_name tool_call_id status content duration_ms duration_measured)a,
-    tool_data: ~w(step tool_call_id tool_name part_id name data transient)a,
+    tool_call_started: ~w(step tool call_ref args args_source)a,
+    tool_call_finished: ~w(step tool call_ref status content duration_ms duration_measured)a,
+    tool_data: ~w(step call_ref tool part_id name data transient)a,
     approval_requested: [:continuation, :pending],
-    approval_decided: ~w(action approval_id call_id tool_name continuation)a,
-    deferred_result_supplied: ~w(deferral_id call_id tool_name status continuation)a,
+    approval_decided: ~w(action approval_id call_ref tool continuation)a,
+    deferred_result_supplied: ~w(deferral_id call_ref tool status continuation)a,
     server_request_queued: [:position],
     server_stopped: [:reason],
     session_started: [:first, :persistence],
@@ -39,6 +38,9 @@ defmodule ExAgent.Event.Export do
              usage_status run_step root_run_id parent_run_id model_request_id attempt_id
              request_count tool_calls cost_cents cost_status retention continuation)a
   @content ~w(prompt text fragment output response args content data output_text new_messages pending_response citations)a
+  @content_keys @content ++ Enum.map(@content, &Atom.to_string/1)
+
+  def content_field?(key), do: key in @content_keys
 
   def payload(type, map) when type in [:run_finished, :run_paused],
     do: project(map, [:persistence | @result])
@@ -120,7 +122,7 @@ defmodule ExAgent.Event.Export do
     if not List.improper?(items) do
       for item <- items,
           is_non_struct_map(item),
-          do: project(item, ~w(kind id run_id call_id tool_name)a)
+          do: project(item, ~w(kind id run_id call_ref tool)a)
     end
   end
 
@@ -168,9 +170,11 @@ defmodule ExAgent.Event.Export do
     defp field(unquote(key), value) when value in unquote(values), do: value
   end
 
-  defp field(key, value) when key in ~w(name tool_name id run_id root_run_id
-        parent_run_id model_request_id attempt_id correction_id tool_call_id part_id
-        call_id approval_id deferral_id record_id)a and is_binary(value) do
+  defp field(:call_ref, value), do: if(ExAgent.Tool.Identity.call_ref?(value), do: value)
+
+  defp field(key, value) when key in ~w(name tool id run_id root_run_id
+        parent_run_id model_request_id attempt_id correction_id part_id
+        approval_id deferral_id record_id)a and is_binary(value) do
     if String.valid?(value), do: value
   end
 

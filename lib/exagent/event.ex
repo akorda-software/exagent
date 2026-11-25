@@ -86,6 +86,11 @@ defmodule ExAgent.Event do
   event leaves for logs or external buses, empties the envelope metadata and
   replaces each error `reason` with its bounded `diagnostic`.
 
+  Tool observations carry `:tool`, a declared name or `"unknown_tool"`, and
+  `:call_ref`, an opaque reference to the call in its run. A preview without a
+  name has `tool: nil`. Raw model names and provider call IDs can occur inside
+  content fields such as `:response` and `:new_messages`.
+
   ## Cursor
 
   `cursor/1` is `"emitter_id:seq"` when an emitter is present. `ExAgent.Server.events_since/2` replays the
@@ -284,15 +289,15 @@ defmodule ExAgent.Event do
   | `:guardrail_tripped` | `step name stage` | — |
   | `:context_compacted` | `step reason estimated_tokens_saved` | — |
   | `:text_delta`, `:thinking_delta` | `step text` | `text` |
-  | `:tool_call_delta` | `step index name fragment` | `fragment` |
+  | `:tool_call_delta` | `step index tool fragment` | `fragment` |
   | `:output_partial` | `step output` | `output` |
   | `:model_response` | `step response` (`ExAgent.Message.to_json/1` of the effective response) | `response` |
-  | `:tool_call_started` | `step tool_name tool_call_id args args_source` | `args` |
-  | `:tool_call_finished` | `step tool_name tool_call_id status content duration_ms duration_measured` | `content` |
-  | `:tool_data` | `step tool_call_id tool_name part_id name data transient` | `data` |
+  | `:tool_call_started` | `step tool call_ref args args_source` | `args` |
+  | `:tool_call_finished` | `step tool call_ref status content duration_ms duration_measured` | `content` |
+  | `:tool_data` | `step call_ref tool part_id name data transient` | `data` |
   | `:approval_requested` | `continuation pending` (item identifiers) | — |
-  | `:approval_decided` | `action approval_id call_id tool_name continuation` | — |
-  | `:deferred_result_supplied` | `deferral_id call_id tool_name status continuation` | — |
+  | `:approval_decided` | `action approval_id call_ref tool continuation` | — |
+  | `:deferred_result_supplied` | `deferral_id call_ref tool status continuation` | — |
   | `:run_step_finished` | `step outcome` | — |
 
   The stream's `:run_started` data has no `prompt`; the Server adds the prompt
@@ -324,7 +329,7 @@ defmodule ExAgent.Event do
   def payload(type, data) when type in [:text_delta, :thinking_delta],
     do: Map.take(data, [:step, :text])
 
-  def payload(:tool_call_delta, data), do: Map.take(data, [:step, :index, :name, :fragment])
+  def payload(:tool_call_delta, data), do: Map.take(data, [:step, :index, :tool, :fragment])
 
   def payload(:output_partial, %{step: step, output: output}) do
     %{step: step, output: preview_value(output)}
@@ -334,29 +339,29 @@ defmodule ExAgent.Event do
     do: %{step: data[:step], response: response_value(response)}
 
   def payload(:tool_call_started, %{call: call} = data) do
-    %{
+    data
+    |> Map.take([:tool, :call_ref])
+    |> Map.merge(%{
       step: data[:step],
-      tool_name: call.tool_name,
-      tool_call_id: call.tool_call_id,
       args: json_value(call.args),
       args_source: Map.get(data, :args_source, :model)
-    }
+    })
   end
 
   def payload(:tool_call_finished, %{return: part} = data) do
-    %{
+    data
+    |> Map.take([:tool, :call_ref])
+    |> Map.merge(%{
       step: data[:step],
-      tool_name: part.tool_name,
-      tool_call_id: part.tool_call_id,
       status: part.status,
       content: json_value(ExAgent.Tool.Content.preview(part.content)),
       duration_ms: data[:duration_ms],
       duration_measured: data[:duration_measured]
-    }
+    })
   end
 
   def payload(:tool_data, data),
-    do: Map.take(data, [:step, :tool_call_id, :tool_name, :part_id, :name, :data, :transient])
+    do: Map.take(data, [:step, :call_ref, :tool, :part_id, :name, :data, :transient])
 
   def payload(:approval_requested, data),
     do: %{
@@ -364,20 +369,20 @@ defmodule ExAgent.Event do
       pending:
         Enum.map(
           Map.get(data, :pending, []),
-          &Map.take(&1, [:kind, :id, :run_id, :call_id, :tool_name])
+          &Map.take(&1, [:kind, :id, :run_id, :call_ref, :tool])
         )
     }
 
   def payload(:approval_decided, data),
     do:
       data
-      |> Map.take([:action, :approval_id, :call_id, :tool_name])
+      |> Map.take([:action, :approval_id, :call_ref, :tool])
       |> Map.put(:continuation, continuation_reference(data[:continuation]))
 
   def payload(:deferred_result_supplied, data),
     do:
       data
-      |> Map.take([:deferral_id, :call_id, :tool_name, :status])
+      |> Map.take([:deferral_id, :call_ref, :tool, :status])
       |> Map.put(:continuation, continuation_reference(data[:continuation]))
 
   def payload(:run_step_finished, data), do: Map.take(data, [:step, :outcome])
@@ -392,7 +397,8 @@ defmodule ExAgent.Event do
   nested outcome error and `persistence.error`, is replaced by its bounded
   `diagnostic`: the UI projection in `reason` can keep application strings.
   Each event type exports only its defined fields, for atom or string payload
-  keys. Terminal and partial usage keep only qualified counters and known
+  keys. Tool fields from older events lacking the projected `:tool` and
+  `:call_ref` are omitted. Terminal and partial usage keep only qualified counters and known
   numeric detail dimensions. An unknown type loses its whole payload.
   Participant IDs export as numbers or UTF-8 strings. Other values become
   `nil`. The timestamp exports in UTC. Envelope metadata defaults to an

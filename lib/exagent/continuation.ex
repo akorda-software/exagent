@@ -244,19 +244,22 @@ defmodule ExAgent.Continuation do
             kind: :approval,
             id: key,
             run_id: a["run_id"],
-            call_id: a["call_id"],
-            tool_name: a["tool_name"]
+            call_ref: ExAgent.Tool.Identity.call_ref(a["run_id"], a["call_id"]),
+            tool: a["tool_name"]
           }
 
     deferrals =
-      for {key, effect} <- open_deferrals(record),
-          do: %{
-            kind: :deferred,
-            id: key,
-            run_id: effect["intent"]["payload"]["run_id"],
-            call_id: effect["intent"]["call_id"],
-            tool_name: effect["intent"]["payload"]["tool_name"]
-          }
+      for {key, %{"intent" => intent}} <- open_deferrals(record) do
+        run_id = intent["payload"]["run_id"]
+
+        %{
+          kind: :deferred,
+          id: key,
+          run_id: run_id,
+          call_ref: ExAgent.Tool.Identity.call_ref(run_id, intent["call_id"]),
+          tool: intent["payload"]["tool_name"]
+        }
+      end
 
     approvals ++ deferrals
   end

@@ -18,21 +18,10 @@ defmodule ExAgent.DashboardTest.Router do
     live_dashboard("/dashboard",
       additional_pages: [
         exagent: ExAgent.Dashboard,
-        exagent_runs:
-          {ExAgent.Dashboard,
-           continuations: [
-             scope: {ExAgent.DashboardTest.Continuations, :scope, []},
-             namespaces: {ExAgent.DashboardTest.Continuations, :namespaces, []},
-             limit: 2
-           ]},
-        exagent_saved:
-          {ExAgent.Dashboard,
-           content: {:redact, {ExAgent.DashboardTest.Redactor, :redact, []}},
-           conversations: [
-             scope: {ExAgent.DashboardTest.HeaderStore, :scope, []},
-             namespaces: {ExAgent.DashboardTest.HeaderStore, :namespaces, []},
-             limit: 2
-           ]}
+        exagent_runs: {ExAgent.Dashboard, config: :runs},
+        exagent_saved: {ExAgent.Dashboard, config: :saved},
+        exagent_scoped: {ExAgent.Dashboard, config: :scoped},
+        exagent_raising: {ExAgent.Dashboard, config: :raising_redactor}
       ]
     )
   end
@@ -56,8 +45,19 @@ end
 
 defmodule ExAgent.DashboardTest.Redactor do
   @moduledoc false
-  def redact(:args, _), do: "approved-for-display"
-  def redact(_class, value), do: value
+  def redact(:args, _args, "synthetic-redactor-option"), do: "approved-for-display"
+  def raise_on_args(:args, args), do: raise("private formatter diagnostic: #{inspect(args)}")
+end
+
+defmodule ExAgent.DashboardTest.Inventory do
+  @moduledoc false
+
+  def namespaces, do: Application.fetch_env!(:exagent_dashboard, :test_namespaces)
+
+  def scope(namespace) do
+    table = Application.fetch_env!(:exagent_dashboard, :test_store)
+    ExAgent.Store.scoped({ExAgent.Store.ETS, table}, namespace)
+  end
 end
 
 defmodule ExAgent.DashboardTest.Endpoint do

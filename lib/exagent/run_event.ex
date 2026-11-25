@@ -63,7 +63,7 @@ defmodule ExAgent.RunEvent do
   def element(%__MODULE__{type: :tool_call_delta, step: step, data: data}),
     do:
       {:tool_call_delta,
-       %{step: step, index: data.index, name: data.name, fragment: data.fragment}}
+       %{step: step, index: data.index, tool: data.tool, fragment: data.fragment}}
 
   def element(%__MODULE__{type: :model_response, step: step, data: %{response: response}}),
     do: {:model_response, %{step: step, response: response}}
@@ -75,16 +75,15 @@ defmodule ExAgent.RunEvent do
     do: {:context_compacted, Map.put(data, :step, step)}
 
   def element(%__MODULE__{type: :tool_call_started, step: step, data: data}),
-    do: {:tool_call_started, %{step: step, call: data.call, args_source: data.args_source}}
+    do:
+      {:tool_call_started,
+       data |> Map.take([:call, :args_source, :tool, :call_ref]) |> Map.put(:step, step)}
 
   def element(%__MODULE__{type: :tool_call_finished, step: step, data: data}) do
     {:tool_call_finished,
-     %{
-       step: step,
-       return: data.return,
-       duration_ms: data.duration_ms,
-       duration_measured: data.duration_measured
-     }}
+     data
+     |> Map.take([:return, :duration_ms, :duration_measured, :tool, :call_ref])
+     |> Map.put(:step, step)}
   end
 
   def element(%__MODULE__{type: :approval_requested, data: data}),

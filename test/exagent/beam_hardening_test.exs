@@ -160,7 +160,11 @@ defmodule ExAgent.BeamHardeningTest do
 
       started = System.monotonic_time(:millisecond)
 
-      assert {:error, %{reason: {:tool_execution_failed, "work", {:exit, :timeout}}}} =
+      assert {:error,
+              %{
+                reason: {:tool_execution_failed, "work", {:exit, :timeout}},
+                partial: %{run_id: run_id}
+              }} =
                ExAgent.Server.chat(server, "go",
                  deadline: started + 300,
                  permissions: permissions
@@ -174,10 +178,11 @@ defmodule ExAgent.BeamHardeningTest do
             {"slow", :unknown, false}
           ] do
         success? = status == :succeeded
+        reference = ExAgent.Tool.Identity.call_ref(run_id, id)
 
         assert_received {:metric, %{duration: duration},
                          %{
-                           tool_call_id: ^id,
+                           call_ref: ^reference,
                            status: ^status,
                            success: ^success?,
                            duration_measured: ^measured?
@@ -189,7 +194,7 @@ defmodule ExAgent.BeamHardeningTest do
                            type: :tool_call_finished,
                            payload:
                              %{
-                               tool_call_id: ^id,
+                               call_ref: ^reference,
                                status: ^status,
                                duration_ms: ms,
                                duration_measured: ^measured?

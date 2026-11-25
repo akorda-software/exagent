@@ -5,21 +5,35 @@ defmodule ExAgent.DashboardTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
-  alias ExAgent.{Dashboard, Guardrail, Jobs, Message, Permissions, Server, Session, Store, Tool}
+  alias ExAgent.{
+    Dashboard,
+    Guardrail,
+    Jobs,
+    Message,
+    Permissions,
+    Runtime,
+    Server,
+    Session,
+    Store,
+    Tool
+  }
+
+  alias ExAgent.Dashboard.Data
   alias ExAgent.Message.{Part, Request, Response, Usage}
   alias ExAgent.Models.Test
   alias ExAgent.Server.Snapshot
-  alias ExAgent.DashboardTest.Continuations
+  alias ExAgent.DashboardTest.{Continuations, Inventory}
 
   @endpoint ExAgent.DashboardTest.Endpoint
   @secret "secret-7f3a91"
+  @provider_id "synthetic-private-provider-call"
 
   defmodule Model do
     @moduledoc false
     # Answers with the secret; a prompt starting with "hold" calls a tool
     # whose arguments carry it.
     @behaviour ExAgent.Model
-    defstruct usage: %Usage{input_tokens: 3, output_tokens: 2}
+    defstruct usage: %Usage{input_tokens: 3, output_tokens: 2}, call_id: "c1"
 
     @impl true
     def model_name(_), do: "dashboard"
@@ -40,7 +54,11 @@ defmodule ExAgent.DashboardTest do
       parts =
         if String.starts_with?(prompt, "hold"),
           do: [
-            %Part.ToolCall{tool_name: "effect", tool_call_id: "c1", args: %{"card" => secret()}}
+            %Part.ToolCall{
+              tool_name: "effect",
+              tool_call_id: model.call_id,
+              args: %{"card" => secret()}
+            }
           ],
           else: [%Part.Text{content: "answer " <> secret()}]
 
@@ -57,6 +75,7 @@ defmodule ExAgent.DashboardTest do
 
   defp server(id, opts, model \\ %Model{}) do
     {call, opts} = Keyword.pop(opts, :tool_call, fn _, _ -> {:ok, "saved " <> @secret} end)
+    {namespace, opts} = Keyword.pop(opts, :namespace, "dash")
 
     tool =
       Tool.new(
@@ -69,7 +88,7 @@ defmodule ExAgent.DashboardTest do
       [
         agent: ExAgent.new(model: model, tools: [tool]),
         agent_id: id,
-        namespace: "dash",
+        namespace: namespace,
         metadata: %{"card" => @secret}
       ] ++ opts
 
@@ -126,7 +145,7 @@ defmodule ExAgent.DashboardTest do
 
     {:ok, view, _} = live(conn, "/dashboard/exagent?nav=usage")
     total = view |> element("#exagent-usage tbody tr", "All") |> render()
-    assert length(Regex.scan(~r/<td>\s*—\s*<\/td>/, total)) == 3
+    assert length(Regex.scan(~r/<td>\s*—\s*<\/td>/, total)) == 4
 
     known = server("known", [])
     assert {:ok, _} = Server.chat(known, "hello")
@@ -139,6 +158,59 @@ defmodule ExAgent.DashboardTest do
     total = view |> element("#exagent-usage tbody tr", "All") |> render()
     assert total =~ "≥ 3" and total =~ "≥ 2"
     refute total =~ ~r/>\s*3\s*</
+  end
+
+  test "usage shows mixed token provenance with complete counts", %{conn: conn} do
+    for {id, usage} <- [
+          {"normalized", Usage.normalized(%{input_tokens: 7, output_tokens: 3})},
+          {"reported", %Usage{input_tokens: 7, output_tokens: 3}}
+        ] do
+      server = server(id, [], %Model{usage: usage})
+      assert {:ok, _} = Server.chat(server, "check accounting")
+    end
+
+    {:ok, view, _html} = live(conn, "/dashboard/exagent?nav=usage")
+
+    for label <- ["dash", "All"] do
+      row = element(view, "#exagent-usage tbody tr", label)
+      assert render(row) =~ ~r/<td>14<\/td>\s*<td>6<\/td>/
+      assert render(row) =~ "Mixed (normalized / req_llm, reported / model)"
+    end
+  end
+
+  test "usage refresh has one deadline across a capped sample of stalled and healthy owners" do
+    agent = ExAgent.new(model: %Model{})
+
+    for i <- 1..501 do
+      start_supervised!({Server, agent: agent, agent_id: "sample-#{i}", namespace: "sample"},
+        id: i
+      )
+    end
+
+    {:ok, [%{pid: healthy} | stalled]} = Runtime.list(kind: :server, limit: 501)
+    assert {:ok, _} = Server.chat(healthy, "check usage")
+    Enum.each(stalled, &:sys.suspend(&1.pid))
+
+    try do
+      {elapsed, {:ok, rows, total, true}} = :timer.tc(fn -> Data.usage(node()) end)
+
+      assert elapsed < 2_500_000
+
+      assert [%{namespace: "sample", count: 500, input: {:at_least, 3}, output: {:at_least, 2}}] =
+               rows
+
+      assert %{
+               namespace: "Sample",
+               count: 500,
+               input: {:at_least, 3},
+               output: {:at_least, 2},
+               cost: :unknown
+             } = total
+
+      assert total.provenance == MapSet.new([{"reported", "model"}])
+    after
+      Enum.each(stalled, &:sys.resume(&1.pid))
+    end
   end
 
   test "sessions and jobs have their tables and details; a stuck process shows no reply",
@@ -182,17 +254,24 @@ defmodule ExAgent.DashboardTest do
 
   test "with content: false no message, argument or metadata text reaches the HTML", %{conn: conn} do
     store = {Store.ETS, Continuations.table()}
-    server = server("held", store: store, continuation: continuation())
+
+    server =
+      server("held", [store: store, continuation: continuation()], %Model{call_id: @provider_id})
+
     assert {:ok, _} = Server.chat(server, "hello " <> @secret)
     ask = Permissions.new!(default: :ask)
     assert {:ok, %{status: :paused}} = Server.chat(server, "hold " <> @secret, permissions: ask)
 
     view = open(conn, "exagent", server)
+    assert {:ok, [%{call_ref: reference}]} = Runtime.pending(server)
+    assert render(element(view, "#exagent-events")) =~ reference
     view |> element("#exagent-pending button") |> render_click()
+    assert has_element?(view, "#exagent-pending td", reference)
     html = render(view)
     assert html =~ "effect" and html =~ "redacted"
     assert html =~ "run_finished"
     refute html =~ @secret
+    refute html =~ @provider_id
 
     assert :ok = stop_supervised("held")
     view |> element("#exagent-pending button") |> render_click()
@@ -201,20 +280,57 @@ defmodule ExAgent.DashboardTest do
     assert has_element?(view, "#exagent-detail-error", "The process is unavailable.")
     refute has_element?(view, "#exagent-pending")
 
-    # The redaction policy is an MFA; a function is refused at init.
-    assert_raise ArgumentError, ~r/not stable across nodes/, fn ->
+    assert_raise ArgumentError, ~r/server_configuration_name/, fn ->
       Dashboard.init(content: {:redact, fn _, v -> v end})
     end
 
     assert_raise ArgumentError, fn -> Dashboard.init(continuations: [scope: fn -> nil end]) end
   end
 
+  test "the signed Home session contains only references to the dashboard configuration", %{
+    conn: conn
+  } do
+    html = conn |> get("/dashboard/home") |> html_response(200)
+    assert [_, token] = Regex.run(~r/data-phx-session="([^"]+)"/, html)
+
+    assert {:ok, %{session: %{"pages" => pages}}} =
+             Phoenix.LiveView.Static.verify_token(@endpoint, token)
+
+    assert Keyword.fetch!(pages, :exagent_saved) == {Dashboard, %{config: :saved}}
+    assert Keyword.fetch!(pages, :exagent_scoped) == {Dashboard, %{config: :scoped}}
+    refute inspect(pages) =~ "synthetic-redactor-option"
+    refute inspect(pages) =~ "ExAgent.DashboardTest.Redactor"
+  end
+
+  test "a pending approval with a failing redactor exposes no formatter diagnostic", %{conn: conn} do
+    store = Continuations.scope("dash")
+    held = server("redactor-failure", store: store, continuation: continuation())
+
+    assert {:ok, %{status: :paused}} =
+             Server.chat(held, "hold", permissions: Permissions.new!(default: :ask))
+
+    view = open(conn, "exagent_raising", held)
+    view |> element("#exagent-pending button") |> render_click()
+    assert has_element?(view, "#exagent-pending td", "redaction_failed")
+    refute render(view) =~ @secret
+    refute render(view) =~ "private formatter diagnostic"
+  end
+
   test "an approval redactor cannot publish candidate text, metadata or typed job notices",
        %{conn: conn} do
     candidate = "rejected-stream-candidate"
+    undeclared = "rejected-preview-tool-name"
     guard = Guardrail.output("deny-candidate", fn _ -> {:tripwire, nil} end)
     response = %Response{parts: [%Part.Text{content: candidate}]}
-    script = Test.stream([{:text_delta, candidate}], {:finish, response})
+
+    script =
+      Test.stream(
+        [
+          {:tool_call_delta, %{index: 0, name: undeclared, fragment: "{}"}},
+          {:text_delta, candidate}
+        ],
+        {:finish, response}
+      )
 
     server =
       start_supervised!(
@@ -238,6 +354,7 @@ defmodule ExAgent.DashboardTest do
     assert {:ok, receipt} =
              Server.chat(server, notice,
                stream_text: true,
+               tool_call_deltas: true,
                request_id: job_id,
                idempotency_key: key
              )
@@ -251,6 +368,7 @@ defmodule ExAgent.DashboardTest do
     assert {:ok, ^receipt} =
              Server.chat(server, notice,
                stream_text: true,
+               tool_call_deltas: true,
                request_id: job_id,
                idempotency_key: key
              )
@@ -263,8 +381,10 @@ defmodule ExAgent.DashboardTest do
     view = open(conn, "exagent_saved", server)
     html = view |> element("#exagent-detail") |> render()
     assert html =~ "text_delta" and html =~ "run_failed" and html =~ job_id
+    assert html =~ "tool_call_delta" and html =~ "unknown_tool"
     assert length(String.split(html, "run_started")) == 2
     refute html =~ candidate or html =~ @secret or html =~ "private-notice-tool"
+    refute html =~ undeclared
 
     store = {Store.ETS, Continuations.table()}
     held = server("redacted-approval", store: store, continuation: continuation())
@@ -414,6 +534,158 @@ defmodule ExAgent.DashboardTest do
     assert length(ids(view)) == 2
     view |> form("#exagent-runs-filter", %{namespace: "other", status: ""}) |> render_change()
     assert ids(view) == []
+  end
+
+  describe "inventory authorization and cursor scope" do
+    setup do
+      put_inventory_env(Continuations.table(), ["dash", "other"])
+
+      on_exit(fn ->
+        Application.delete_env(:exagent_dashboard, :test_store)
+        Application.delete_env(:exagent_dashboard, :test_namespaces)
+      end)
+
+      :ok
+    end
+
+    test "refresh clears rows and both cursors when the selected namespace is revoked", %{
+      conn: conn
+    } do
+      runs_table = __MODULE__.Runs
+      start_supervised!({Store.ETS, name: runs_table}, id: runs_table)
+
+      for {nav, dom, table} <- [
+            {"saved", "exagent-saved", Continuations.table()},
+            {"continuations", "exagent-runs", runs_table}
+          ] do
+        put_inventory_env(table, ["dash", "other"])
+        for id <- ~w(owned-a owned-b owned-c), do: save_inventory(nav, "dash", "#{nav}-#{id}")
+        other_id = "#{nav}-other-namespace"
+        save_inventory(nav, "other", other_id)
+
+        {:ok, view, _} = open_inventory(conn, nav)
+        view |> element("##{dom}-next") |> render_click()
+        assert has_element?(view, "##{dom}-first")
+        assert has_element?(view, "##{dom}-next")
+        assert has_element?(view, "##{dom} tbody td", ~r/owned-/)
+
+        put_inventory_env(table, ["other"])
+        send(view.pid, :refresh)
+        assert_inventory_cleared(view, dom)
+
+        params =
+          if nav == "saved", do: %{namespace: "other"}, else: %{namespace: "other", status: ""}
+
+        view |> form("##{dom}-filter", params) |> render_change()
+
+        # The continuation limit counts physical rows before the namespace filter.
+        for _ <- 1..3,
+            nav == "continuations",
+            not has_element?(view, "##{dom} tbody td", other_id) do
+          view |> element("##{dom}-next") |> render_click()
+        end
+
+        assert has_element?(view, "##{dom} tbody td", other_id),
+               render(element(view, "##{dom}"))
+      end
+    end
+
+    test "paging and filter cannot read a revoked namespace or accept browser cursors", %{
+      conn: conn
+    } do
+      for {nav, dom} <- [{"saved", "exagent-saved"}, {"continuations", "exagent-runs"}] do
+        for id <- ~w(owned-a owned-b), do: save_inventory(nav, "dash", "#{nav}-#{id}")
+        save_inventory(nav, "other", "#{nav}-foreign-row")
+        put_inventory_env(Continuations.table(), ["dash"])
+
+        {:ok, view, _} =
+          live(conn, "/dashboard/exagent_scoped?nav=#{nav}&namespace=other&after=fabricated")
+
+        assert has_element?(view, "##{dom} tbody td", ~r/owned-/)
+        refute has_element?(view, "##{dom} tbody td", "foreign-row")
+
+        render_change(view, "exagent_inventory_filter", %{
+          "namespace" => "other",
+          "after" => "fabricated"
+        })
+
+        assert_inventory_cleared(view, dom)
+
+        render_change(view, "exagent_inventory_filter", %{"namespace" => "dash"})
+        assert has_element?(view, "##{dom}-next")
+        put_inventory_env(Continuations.table(), ["other"])
+
+        render_click(view, "exagent_inventory_next", %{"after" => "fabricated"})
+        assert_inventory_cleared(view, dom)
+      end
+    end
+
+    test "the next page starts at the beginning of a replacement Store", %{conn: conn} do
+      replacement = __MODULE__.Replacement
+      start_supervised!({Store.ETS, name: replacement}, id: replacement)
+
+      for {nav, dom} <- [{"saved", "exagent-saved"}, {"continuations", "exagent-runs"}] do
+        [before_cursor, first_original, second_original, after_cursor] = ordered_ids(nav)
+        put_inventory_env(Continuations.table(), ["dash"])
+        save_inventory(nav, "dash", first_original)
+        save_inventory(nav, "dash", second_original)
+
+        {:ok, view, _} = open_inventory(conn, nav)
+        assert_first_cell(view, dom, first_original)
+        assert has_element?(view, "##{dom}-next")
+
+        put_inventory_env(replacement, ["dash"])
+        save_inventory(nav, "dash", before_cursor)
+        save_inventory(nav, "dash", after_cursor)
+        view |> element("##{dom}-next") |> render_click()
+
+        assert_first_cell(view, dom, before_cursor)
+        refute has_element?(view, "##{dom}-first")
+        view |> element("##{dom}-next") |> render_click()
+        assert_first_cell(view, dom, after_cursor)
+      end
+    end
+  end
+
+  defp put_inventory_env(table, namespaces) do
+    Application.put_env(:exagent_dashboard, :test_store, table)
+    Application.put_env(:exagent_dashboard, :test_namespaces, namespaces)
+  end
+
+  defp open_inventory(conn, nav), do: live(conn, "/dashboard/exagent_scoped?nav=#{nav}")
+
+  defp assert_inventory_cleared(view, dom) do
+    refute has_element?(view, "##{dom} tbody td")
+    refute has_element?(view, "##{dom}-first")
+    refute has_element?(view, "##{dom}-next")
+  end
+
+  defp assert_first_cell(view, dom, id) do
+    assert has_element?(view, "##{dom} tbody td:first-child", ~r/\A#{Regex.escape(id)}\z/)
+  end
+
+  defp ordered_ids(nav) do
+    Enum.sort_by(for(suffix <- ~w(a m y z), do: "#{nav}-#{suffix}"), fn id ->
+      {:ok, key} = ExAgent.RuntimeIdentity.key("dash", :agent, id)
+      key
+    end)
+  end
+
+  defp save_inventory("saved", namespace, id) do
+    snapshot = Snapshot.new(agent_id: id, history: [], revision: 1)
+    assert :ok = Store.save_agent_snapshot(Inventory.scope(namespace), snapshot)
+  end
+
+  defp save_inventory("continuations", namespace, id) do
+    owner =
+      server(id,
+        namespace: namespace,
+        store: Inventory.scope(namespace),
+        continuation: continuation()
+      )
+
+    assert {:ok, %{status: :paused}} =
+             Server.chat(owner, "hold", permissions: Permissions.new!(default: :ask))
   end
 
   defp next(view) do

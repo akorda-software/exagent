@@ -1046,7 +1046,7 @@ defmodule ExAgent.CoreContractTest do
     assert_receive {:opt_in, true}
 
     assert [
-             %{index: 0, name: "final_result", fragment: ""},
+             %{index: 0, tool: "unknown_tool", fragment: ""},
              %{fragment: ~s({"text":"Ho)},
              %{fragment: ~s(la"})}
            ] = for({:tool_call_delta, preview} <- elements, do: preview)

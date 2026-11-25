@@ -185,7 +185,10 @@ duration, the elapsed time covers the whole batch and can include slower calls.
 
 Telemetry metadata never carries prompts, messages, tool arguments or results.
 Run events carry the lineage `run_id`, `root_run_id`, `parent_run_id` and
-`attempt_id`, and tool stops carry `run_id` and `tool_call_id`. The `reason` of
+`attempt_id`, and tool stops carry `run_id` and the opaque `call_ref`.
+Events, Runtime pending items and the OTel attributes `gen_ai.tool.call.id`
+and `exagent.call_ref` use that same reference. Telemetry's `tool_name` is
+the declared name or `"unknown_tool"`. The `reason` of
 `[:exagent, :run, :exception]` and `[:exagent, :model, :request, :exception]` is
 a bounded diagnostic such as `%{type: "output_validation_failed"}` or
 `%{type: "request_error", provider: "openai", status: 429}`: a reason's own

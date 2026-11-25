@@ -50,7 +50,8 @@ defmodule ExAgent.Run.ToolExecution do
                 call.tool_name,
                 call.tool_call_id,
                 Map.get(state.tool_retries, call.tool_name, 0),
-                max_retries(tool)
+                max_retries(tool),
+                tool
               )
 
             {part, false, nil}
@@ -81,13 +82,16 @@ defmodule ExAgent.Run.ToolExecution do
   defp guardrail_stopped?(state), do: :atomics.get(state.tool_guardrail_stop, 1) == 1
 
   defp prepare_unsaved_tool(original, ctx, state, owner, batch_ref, operation) do
+    tool = find_tool(state, original.tool_name)
+
     ctx =
       Run.put_tool_info(
         ctx,
         original.tool_name,
         original.tool_call_id,
         Map.get(state.tool_retries, original.tool_name, 0),
-        max_retries(state, find_tool(state, original.tool_name))
+        max_retries(state, tool),
+        tool
       )
 
     case Capabilities.before_tool_call(state.capabilities, ctx, original) do
@@ -107,23 +111,14 @@ defmodule ExAgent.Run.ToolExecution do
   defp execute_effective_call(call, ctx, state, owner, batch_ref, operation, transformed?) do
     tool = find_tool(state, call.tool_name)
 
-    Observability.attributes(operation, %{
-      "gen_ai.tool.call.id" => Observability.label(call.tool_call_id)
-    })
-
-    if tool,
-      do:
-        Observability.attributes(operation, %{
-          "gen_ai.tool.name" => Observability.label(tool.name)
-        })
-
     ctx =
       Run.put_tool_info(
         ctx,
         call.tool_name,
         call.tool_call_id,
         Map.get(state.tool_retries, call.tool_name, 0),
-        max_retries(state, tool)
+        max_retries(state, tool),
+        tool
       )
 
     args =

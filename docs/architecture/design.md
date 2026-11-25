@@ -268,13 +268,13 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   terminal `{:result, result}` (succeeded o paused) o `{:error, %RunError{}}`.
   Antes: `run_started` (`run_id root_run_id parent_run_id attempt_id`),
   `run_step_started` (`step`), `text_delta`/`thinking_delta` (`step text`,
-  provisionales, de todas las peticiones), `tool_call_delta` (`step index name
+  provisionales, de todas las peticiones), `tool_call_delta` (`step index tool
   fragment`, solo con `tool_call_deltas: true`; nunca entra en historia),
   `model_response` (`step response`, la efectiva tras los hooks after),
-  `tool_call_started` (`step call`, validada y autorizada), `tool_call_finished`
-  (`step return duration_ms duration_measured`, una por llamada ejecutada; la que
+  `tool_call_started` (`step tool call_ref call`, validada y autorizada), `tool_call_finished`
+  (`step tool call_ref return duration_ms duration_measured`, una por llamada ejecutada; la que
   espera aprobación termina en el intento que la ejecuta), `tool_data` (`step
-  tool_call_id tool_name part_id name data transient`, de `RunContext.emit/4`),
+  call_ref tool part_id name data transient`, de `RunContext.emit/4`),
   `approval_requested`
   (`continuation`, solo raíz) y `run_step_finished` (`step outcome`, con outcome
   `:continued|:retry|:succeeded|:paused|:failed`): todo paso iniciado termina una
@@ -311,7 +311,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   incluidos), con `agent run_id root_run_id model_request_id step model provider
   stream`, contabilidad (`usage_status usage_quality cost_status`) y medidas de
   tokens solo para las dimensiones informadas (desconocido = ausente, nunca 0);
-  `[:exagent, :tool, :stop]` con `run_id, tool_call_id, status, success,
+  `[:exagent, :tool, :stop]` con `run_id, call_ref, status, success,
   duration_measured`. Un contexto por intento; al reanudar se renueva.
 - RunEvents (`:on_event`, puente interno de Server/stream, desde el run y sus
   tareas de tool): un tipo por elemento del stream más los terminales internos
@@ -485,8 +485,8 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - `Judge.output_validator(model:, criteria:, model_settings:, max_transcript_bytes: 24_000, on_error: :accept|:fail)`.
   - `Judge.approver(model:, policy:, model_settings:, escalate: fn call -> :approve|:deny, timeout: 20_000)`.
 - *Eventos y telemetría.*
-  - En el stream, `:tool_call_started` lleva la `call` validada y autorizada, y `:tool_call_finished` el `return`, `duration_ms` y `duration_measured`. En el Event (`Event.payload/2`), `tool_name`, `tool_call_id` y `args`; y `tool_name`, `tool_call_id`, `status`, `content`, `duration_ms` y `duration_measured`.
-  - `[:exagent, :tool, :stop]`: `duration` en unidades nativas; metadatos `agent`, `run_id`, `tool_name`, `tool_call_id`, `status`, `success` y `duration_measured`.
+  - En el stream, `:tool_call_started` lleva la `call` validada y autorizada, y `:tool_call_finished` el `return`, `duration_ms` y `duration_measured`. Ambos llevan `tool` y `call_ref`. En el Event, `Event.payload/2` proyecta `args` de la llamada y `status` y `content` del resultado.
+  - `[:exagent, :tool, :stop]` mide `duration` en unidades nativas y lleva `agent`, `run_id`, `tool_name`, `call_ref`, `status`, `success` y `duration_measured`.
   - `[:exagent, :judge, :verdict]`: `%{count: 1}`, con `kind` (`:output` o `:approval`) y `verdict`.
   - Vista previa opt-in: `{:tool_call_delta, %{step, index, name, fragment}}` con la opción de run `tool_call_deltas: true`. No entra en el historial.
 - *Formatos persistidos.*
@@ -778,6 +778,14 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 El sobre Event v2 valida tipos, correlación y posición al construir. Un evento sin emisor tiene cursor `nil`. El exportador selecciona los campos del tipo tanto en memoria como tras decodificar JSON. En diagnósticos, persistencia y resultados parciales aplica el esquema anidado. El uso exportado por Event y Runtime.info conserva las dimensiones numéricas conocidas y su disponibilidad.
 
+El nombre `tool` en eventos sale de la declaración de la petición o del
+binding admitido en C7. Una llamada sin declaración se observa como
+`"unknown_tool"` y un fragmento sin nombre como `nil`. `call_ref` resume
+el par de ID de run e ID de llamada y se deriva en cada origen, también al
+restaurar. Eventos, Runtime, telemetría y OTel comparten esa referencia.
+El exportador de eventos antiguos descarta las claves de Tool sin procedencia.
+El proveedor, los mensajes y los registros de C7 conservan los IDs originales.
+
 `Server.steer_run/3` dirige una corrección al run raíz observado. El buzón
 volátil acepta hasta ocho textos de 16 KiB, incluidos los que están en
 aplicación. El dueño toma un lote FIFO al comenzar un paso nuevo, tras cerrar
@@ -811,9 +819,9 @@ Conversations justo después del Repo, antes de Oban, y rechaza un módulo
 error, y Oban reintenta con backoff hasta 20 veces, si el registro no está
 disponible o la conversación no arranca o no se restaura; la reentrega es
 segura porque C7 nunca repite un efecto sin confirmar. Runtime.pending lee la
-caducidad del registro que aporta cada item; cada item lleva el id de la
-conversación, el `call_id` estable de la llamada retenida y un `operation_id`
-nuevo en cada lectura, como `Continuation.pending/2`.
+caducidad del registro que aporta cada item. Cada item lleva el ID de la
+conversación, el `call_ref` estable y un `operation_id` nuevo por lectura.
+`Continuation.pending/2` entrega el objetivo de decisión con su ID original.
 
 Conversations activa un Server temporal por clave local. Por defecto hiberna
 tras 15 segundos y para tras 15 minutos de inactividad confirmada en idle o
@@ -849,12 +857,16 @@ Las páginas de eventos reutilizan el buffer acotado; Session lo activa bajo dem
 en el arranque. Las claves nuevas de los mapas v1 son aditivas.
 
 La página de LiveDashboard usa la exportación tipada sin contenido para los
-eventos y reserva el redactor del host para los argumentos de pendientes. Toma
-los IDs de petición de la envoltura y presenta los estados `:executing` y
-`:uncertain` del Store con su significado operativo. El inventario de procesos
-vivos usa `Runtime.list/1`. La pestaña opcional de conversaciones guardadas usa
-`Store.list_agent_headers/2` con el ámbito elegido por el host y retiene el
-cursor en la LiveView. Solo lee ID lógico, revisión y fecha del Store.
+eventos y reserva el redactor del host para los argumentos de pendientes.
+La sesión firmada lleva el nombre con el que la LiveView resuelve sus opciones
+en el servidor. El inventario de procesos vivos usa `Runtime.list/1` y las
+pestañas de Store revalidan la autorización antes de cada lectura. Al revocar
+un namespace se limpian sus filas y cursores. Cada cursor queda ligado al
+Store resuelto y al namespace. Conversaciones guardadas lee solo el ID lógico,
+la revisión y la fecha con `Store.list_agent_headers/2`. Continuaciones muestra
+los estados `:executing` y `:uncertain` del Store. El refresco comparte un
+plazo monotónico de un segundo y marca los resúmenes pendientes como
+desconocidos. Los totales de tokens conservan la calidad por fuente.
 
 **Responsabilidad.** Dar dueño supervisado a una conversación (`Server`) y a una
 coordinación entre participantes (`Session`), con admisión acotada, checkpoint
@@ -1031,7 +1043,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     tokens solo aparecen si el proveedor las informó. Un terminal incompleto del proveedor
     (`{:incomplete_response, f}`) es `:stop` con `finish_reason` y sus tokens, con cualquier modelo.
   - `[:exagent, :compaction, :stop]` (`agent run_id step compactor status error`).
-  - `[:exagent, :tool, :stop]` (`run_id tool_call_id status success duration_measured`), `[:exagent, :model, :retry]` (Fallback),
+  - `[:exagent, :tool, :stop]` (`run_id call_ref status success duration_measured`), `[:exagent, :model, :retry]` (Fallback),
   - `[:exagent, :rate_limiter, :wait | :reject | :cooldown]` (clave configurada y espera conocida en milisegundos),
     `[:exagent, :job, :start|:stop]`, `[:exagent, :judge, :verdict]` y `[:exagent, :memory, :command]`.
   - `[:exagent, :observability, :processor|:failure|:content_dropped]`.
@@ -1846,6 +1858,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Una segunda validación en el constructor duplicaría las reglas del ledger. Completar el mapa con defaults ocultaría la evidencia que falta.
 - **Impacto y migración.** Los manejadores que comparaban el texto anterior pueden capturar `ArgumentError` por clase. El ledger usa `:invalid_model_usage` y el historial admite la misma representación.
 - **Evidencia.** `custom_usage_contract_test.exs` comprueba contadores, campos requeridos, disponibilidad y coste. La guía ejecuta un mapa v1 con subtotal.
+
+### 2026-11-25 — Identidad de tools y lecturas del dashboard
+
+- **Problema.** Un stream rechazado filtraba texto en el nombre de una tool y los pendientes mostraban IDs del proveedor. La sesión firmada incluía argumentos del redactor. La revisión reprodujo además acceso revocado, cursores cruzados, ocho segundos para un refresco, una salida prematura de ExUnit tratada como éxito y pérdida de procedencia de tokens.
+- **Decisión.** Proyectar `tool` en origen y derivar `call_ref` del run y de la llamada. La LiveView resuelve una configuración nombrada en el servidor, revalida el namespace en cada lectura y vincula el cursor a su Store y namespace. Un plazo compartido limita el refresco. La vista de uso etiqueta las fuentes y el gate exige un recibo de Mix.
+- **Alternativas.** Filtrar en el dashboard deja expuestos otros consumidores y el salto de nodo. El hash de un ID sin ámbito correlacionaría llamadas de distintos runs. Cambiar el ID del proveedor en los mensajes exigiría migrar la identidad usada por el proveedor, C7 y la evidencia persistida.
+- **Impacto y migración.** Las observaciones exponen `tool` y `call_ref` según el tipo. Los eventos antiguos pierden sus campos ambiguos al exportarse. Los procedimientos de aprobación conservan sus objetos y registros. Los hosts pasan `config: :nombre` desde el router y mantienen los callbacks en `:exagent_dashboard, :pages`.
+- **Evidencia.** Regresiones offline de exportación, telemetría, OTel, restauración de 2.3, sesión firmada, revocación, cambio de Store, una muestra con 501 dueños y salida prematura de Mix. La prueba distribuida usa dos nodos locales.
 
 ### 2026-11-25 — Dashboard frente a los contratos de la candidata 3.0
 

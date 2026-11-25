@@ -914,7 +914,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
         observability: tracing
       )
 
-    assert {:ok, %{output: %Output{answer: "done"}, request_count: 2}} =
+    assert {:ok, %{output: %Output{answer: "done"}, request_count: 2, run_id: run_id}} =
              ExAgent.run(agent, "answer")
 
     spans = collect(5)
@@ -922,7 +922,9 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     tools = kind(spans, :tool)
     assert length(tools) == 2
     assert Enum.all?(tools, &(&1.parent_id == run.id))
-    first = Enum.find(tools, &(&1.attrs["exagent.tool_call_id"] == "out-1"))
+    reference = ExAgent.Tool.Identity.call_ref(run_id, "out-1")
+    first = Enum.find(tools, &(&1.attrs["exagent.call_ref"] == reference))
+    assert first.attrs["gen_ai.tool.call.id"] == reference
     assert first.attrs["exagent.status"] == "failed"
     second_request = Enum.find(kind(spans, :model), &(&1.attrs["exagent.run_step"] == 2))
     assert first.end_time <= second_request.start_time
@@ -1066,7 +1068,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
   @fixture "test/fixtures/otel/exagent_gen_ai_v2.json" |> File.read!() |> Jason.decode!()
 
-  defp lookup_agent(observability, secret \\ "q") do
+  defp lookup_agent(observability, secret \\ "q", call_id \\ "c1") do
     lookup =
       Tool.new(
         name: "lookup",
@@ -1079,7 +1081,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       name: "planner",
       instructions: "be #{secret}",
       model: %TestModel{
-        script: [{:tool_calls, [call("lookup", "c1", %{"q" => secret})]}, "answer #{secret}"]
+        script: [{:tool_calls, [call("lookup", call_id, %{"q" => secret})]}, "answer #{secret}"]
       },
       tools: [lookup],
       observability: observability
@@ -1088,9 +1090,18 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
   test "gen_ai v2 spans match the pinned semconv fixture without content", %{tracing: tracing} do
     revision = @fixture["semconv"]["revision"]
-    server = start_supervised!({Server, agent: lookup_agent(tracing), agent_id: "conv-1"})
-    assert {:ok, %{output: "answer q"}} = Server.chat(server, "find q", stream_text: true)
+    private_id = "synthetic-provider-call-value"
+
+    server =
+      start_supervised!(
+        {Server, agent: lookup_agent(tracing, "q", private_id), agent_id: "conv-1"}
+      )
+
+    assert {:ok, %{output: "answer q", run_id: run_id}} =
+             Server.chat(server, "find q", stream_text: true)
+
     spans = collect(4)
+    refute inspect(spans) =~ private_id
 
     for span <- spans do
       assert span.attrs["exagent.profile"] == @fixture["profile"]
@@ -1116,7 +1127,14 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert [%{name: "invoke_agent planner"}] = kind(spans, :run)
     assert Enum.map(kind(spans, :model), & &1.name) == ["chat test", "chat test"]
 
-    assert [%{name: "execute_tool lookup", attrs: %{"gen_ai.tool.call.id" => "c1"}}] =
+    reference = ExAgent.Tool.Identity.call_ref(run_id, private_id)
+
+    assert [
+             %{
+               name: "execute_tool lookup",
+               attrs: %{"gen_ai.tool.call.id" => ^reference, "exagent.call_ref" => ^reference}
+             }
+           ] =
              kind(spans, :tool)
 
     assert hd(kind(spans, :run)).attrs["gen_ai.conversation.id"] == "conv-1"

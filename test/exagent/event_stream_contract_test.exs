@@ -7,6 +7,7 @@ defmodule ExAgent.EventStreamContractTest do
   alias ExAgent.{Event, PubSub, Server, Tool}
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.Models.Test, as: TestModel
+  alias ExAgent.Tool.Identity
 
   defmodule FailingModel do
     @behaviour ExAgent.Model
@@ -22,14 +23,16 @@ defmodule ExAgent.EventStreamContractTest do
     defstruct [:owner, :final]
     def model_name(_), do: "tool-preview"
     def system(_), do: "test"
+    def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
     def request(_, _, _, _), do: {:error, :stream_only}
 
     def request_stream(model, _, _, params) do
       send(model.owner, {:opt_in, params.tool_call_deltas})
 
       [
-        {:tool_call_delta, %{index: 0, name: "final_result", fragment: ""}},
+        {:tool_call_delta, %{index: 0, name: "declared_preview", fragment: ""}},
         {:tool_call_delta, %{index: 0, name: nil, fragment: ~s({"text":"Ho)}},
+        {:tool_call_delta, %{index: 1, name: "untrusted-preview-name", fragment: "{}"}},
         {:tool_call_delta, %{index: 0, name: nil, fragment: :malformed}},
         {:response, model.final, %TestModel{}}
       ]
@@ -209,14 +212,19 @@ defmodule ExAgent.EventStreamContractTest do
         usage: %Usage{input_tokens: 1, output_tokens: 1}
       }
 
-      agent = ExAgent.new(model: %PreviewSource{owner: self(), final: final})
+      agent =
+        ExAgent.new(
+          model: %PreviewSource{owner: self(), final: final},
+          tools: [tool("declared_preview", self())]
+        )
 
       elements = agent |> ExAgent.run_stream("go", tool_call_deltas: true) |> Enum.to_list()
       assert_receive {:opt_in, true}
 
       assert [
-               %{step: 1, index: 0, name: "final_result", fragment: ""},
-               %{name: nil, fragment: ~s({"text":"Ho)}
+               %{step: 1, index: 0, tool: "declared_preview", fragment: ""},
+               %{tool: nil, fragment: ~s({"text":"Ho)},
+               %{index: 1, tool: "unknown_tool", fragment: "{}"}
              ] = for({:tool_call_delta, data} <- elements, do: data)
 
       elements = agent |> ExAgent.run_stream("go") |> Enum.to_list()
@@ -348,7 +356,14 @@ defmodule ExAgent.EventStreamContractTest do
     @canary "CANARY-7f3a"
 
     test "review events expose identifiers and exclude decision and deferral content" do
-      item = %{kind: :deferred, id: "d", run_id: "r", call_id: "c", tool_name: "tool"}
+      item = %{
+        kind: :deferred,
+        id: "d",
+        run_id: "r",
+        call_ref: Identity.call_ref("r", "c"),
+        tool: "tool"
+      }
+
       private = %{args: @canary, message: @canary, meta: @canary, result: @canary}
 
       for {type, data, expected} <- [
@@ -368,6 +383,7 @@ defmodule ExAgent.EventStreamContractTest do
     end
 
     test "strip_content clears every content field of the catalog and keeps the rest" do
+      reference = Identity.call_ref("r", "c")
       part = %Part.ToolReturn{tool_name: "t", tool_call_id: "c", content: @canary}
       tool_call = %Part.ToolCall{tool_name: "t", tool_call_id: "c", args: %{"q" => @canary}}
 
@@ -396,21 +412,29 @@ defmodule ExAgent.EventStreamContractTest do
         {:text_delta, Event.payload(:text_delta, %{step: 1, text: @canary})},
         {:thinking_delta, Event.payload(:thinking_delta, %{step: 1, text: @canary})},
         {:tool_call_delta,
-         Event.payload(:tool_call_delta, %{step: 1, index: 0, name: "t", fragment: @canary})},
+         Event.payload(:tool_call_delta, %{step: 1, index: 0, tool: "t", fragment: @canary})},
         {:model_response, Event.payload(:model_response, %{step: 1, response: response})},
-        {:tool_call_started, Event.payload(:tool_call_started, %{step: 1, call: tool_call})},
+        {:tool_call_started,
+         Event.payload(:tool_call_started, %{
+           step: 1,
+           call: tool_call,
+           tool: "t",
+           call_ref: reference
+         })},
         {:tool_call_finished,
          Event.payload(:tool_call_finished, %{
            step: 1,
            return: part,
+           tool: "t",
+           call_ref: reference,
            duration_ms: 2,
            duration_measured: true
          })},
         {:tool_data,
          Event.payload(:tool_data, %{
            step: 1,
-           tool_call_id: "c",
-           tool_name: "t",
+           call_ref: reference,
+           tool: "t",
            part_id: "p",
            name: "progress",
            data: %{"note" => @canary},
@@ -497,7 +521,7 @@ defmodule ExAgent.EventStreamContractTest do
       assert stripped.payload.reason == %{type: "operation_failed"}
       assert stripped.payload.result.error.reason == %{type: "boom"}
 
-      assert %{step: 1, tool_name: "t", tool_call_id: "c", status: :succeeded, content: nil} =
+      assert %{step: 1, tool: "t", call_ref: ^reference, status: :succeeded, content: nil} =
                Event.strip_content(
                  Event.new(
                    type: :tool_call_finished,
@@ -598,11 +622,50 @@ defmodule ExAgent.EventStreamContractTest do
 
       refute Map.has_key?(run_start, :prompt)
 
-      assert [%{run_id: ^run_id, tool_call_id: "c1", tool_name: "echo"}] =
+      assert [%{run_id: ^run_id, call_ref: reference, tool_name: "echo"}] =
                for({[:exagent, :tool, :stop], _, md} <- observed, do: md)
+
+      assert reference == Identity.call_ref(run_id, "c1")
 
       assert [%{agent: ^name, run_id: ^run_id} | _] =
                for({[:exagent, :compaction, :stop], _, md} <- observed, do: md)
+    end
+
+    test "completion events, Runtime and telemetry report undeclared tools with a fixed marker" do
+      agent_name = "untrusted-tool-observation"
+      observe(agent_name)
+      private_name = "model-controlled-tool-name"
+      private_id = "model-controlled-call-id"
+
+      model = %TestModel{
+        script: [{:tool_calls, [call(private_name, private_id), call("echo", "known")]}, "done"]
+      }
+
+      agent = ExAgent.new(name: agent_name, model: model, tools: [tool("echo", self())])
+      pid = start_supervised!({Server, agent: agent})
+      assert {:ok, %{run_id: run_id}} = Server.chat(pid, "go")
+
+      assert {:ok, %{items: raw}} = Server.events_since(pid, nil)
+      assert {:ok, %{events: %{items: exported}}} = ExAgent.Runtime.info(pid, events: 40)
+
+      for events <- [raw, exported] do
+        finished = for %Event{type: :tool_call_finished, payload: payload} <- events, do: payload
+
+        assert [%{tool: "unknown_tool", call_ref: unknown}, %{tool: "echo", call_ref: known}] =
+                 Enum.sort_by(finished, &(&1.tool == "echo"))
+
+        assert unknown == Identity.call_ref(run_id, private_id)
+        assert known == Identity.call_ref(run_id, "known")
+        refute Enum.any?(finished, &Map.has_key?(&1, :tool_name))
+        refute Enum.any?(finished, &Map.has_key?(&1, :tool_call_id))
+      end
+
+      refute Jason.encode!(exported) =~ private_name
+      refute Jason.encode!(exported) =~ private_id
+      stops = for {[:exagent, :tool, :stop], _, metadata} <- received(), do: metadata
+      assert Enum.any?(stops, &match?(%{tool_name: "unknown_tool", call_ref: _}, &1))
+      refute inspect(stops) =~ private_name
+      refute inspect(stops) =~ private_id
     end
 
     test "a run exception carries the bounded diagnostic, never the model output" do

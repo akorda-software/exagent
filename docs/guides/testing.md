@@ -75,7 +75,8 @@ events = Enum.to_list(ExAgent.run_stream(agent, "Start"))
 To finish, pass `{:finish, ExAgent.Message.new_response(parts, finish_reason: :stop)}`.
 The response supplies the authoritative text or tool calls. For tool arguments,
 use `{:tool_call_delta, %{index: 0, name: "lookup", fragment: "{"}}` followed
-by fragments with the same index. Request raw previews with `tool_call_deltas: true`.
+by fragments with the same index. Request previews with `tool_call_deltas: true`.
+The stream's `tool` field gives the declared name or the fixed `"unknown_tool"` marker.
 Completed fields of structured output can also produce `:output_partial`.
 Only a terminal tool call can reach an application tool or its fixture substitute.
 

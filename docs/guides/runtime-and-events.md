@@ -241,8 +241,8 @@ IDs can also be queried directly.
 for %{pid: pid} <- rows, do: ExAgent.Runtime.info(pid, events: 10)
 ```
 
-Listing defaults to 500 rows (maximum 10,000). Detail reads are in-memory,
-with a one-second timeout. Use the returned event cursor as `:after` for the
+Listing defaults to 500 rows (maximum 10,000). Listings and in-memory detail
+reads default to a one-second `:timeout`. Use the returned event cursor as `:after` for the
 next page (at most 256 events). On `{:error, {:cursor_expired, head}}`, mark
 the gap and restart the view. Sessions support the same bounded `:event_buffer`
 options as Servers and default to disabled. Jobs may set `:namespace` at startup.
@@ -251,21 +251,28 @@ Usage retains its accounting quality. Idle time and attachment count are
 
 Fetch `ExAgent.Runtime.pending(pid)` for the open detail only; this reads the
 Server's Store. Each item includes the same execution revision's `expires_at`
-(Unix milliseconds or `nil`), the conversation `:id`, the held call's stable
-`:call_id`, a fresh per-read `:operation_id` and accepted decisions, with
+(Unix milliseconds or `nil`), the conversation `:id`, the held call's opaque
+`:call_ref`, a fresh per-read `:operation_id` and accepted decisions, with
 `:redacted` arguments. Only trusted host configuration may set
 `content: {:redact, {module, function, extra_args}}`. The MFA runs on the
 target node and its output is visible to the operator. Exceptions yield
 `:redaction_failed`. Never accept a callback from a dashboard request.
+Load the original decision target from the trusted `Server.pending/2` or
+`Continuation.pending/2` API.
 
 The separate `exagent_dashboard` package mounts these queries as a Phoenix
 LiveDashboard page with `additional_pages: [exagent: ExAgent.Dashboard]`.
 Mount it behind operator authentication. The read-only page follows the
 content-free event projection by cursor and fetches pending items on demand.
-Its `:content` option applies to pending arguments. Configure `:conversations`
-to page through saved headers and `:continuations` to browse continuation
-states that can require reconciliation. Each inventory takes host callbacks
-for its authorized namespaces and corresponding Store scopes.
+Pass `{ExAgent.Dashboard, config: :operations}` to select an entry under
+`config :exagent_dashboard, :pages` on the server. The browser session gets
+the entry name. Its `:content` option applies to pending arguments.
+Enable `:conversations` for saved headers or `:continuations` for outcomes
+that can require reconciliation. Each inventory checks its configured
+namespace callback on every read and resets pagination when the resolved
+Store or namespace changes. Refreshes share a one-second read budget. The
+Usage tab shows the provenance of included tokens and marks missing usage
+as unknown.
 
 OTP status and formatted crash state summarize private values. Server, Session
 and Jobs states inspect as `#ExAgent.Server.State<...>` with identifiers and
@@ -537,14 +544,21 @@ by `ExAgent.Event.payload/2`: `:run_started` (with the prompt),
 `:run_step_started`, `:text_delta` and `:thinking_delta` (only with
 `stream_text: true`, and buffered for replay even without `:pubsub`), `:tool_call_delta` (only with `tool_call_deltas: true`),
 `:output_partial` (a provisional structured output), `:model_response`,
-`:tool_call_started` (`tool_name`, `tool_call_id`, `args`, `args_source`),
-`:tool_call_finished` (`status`, `content`, `duration_ms`), `:tool_data`
+`:tool_call_started` (`tool`, `call_ref`, `args`, `args_source`),
+`:tool_call_finished` (`tool`, `call_ref`, `status`, `content`, `duration_ms`), `:tool_data`
 (transient data is published but not buffered),
 `:approval_requested` and `:run_step_finished` (`step`, `outcome`), then one
 terminal: `:run_finished`, `:run_paused` or `:run_failed`. A terminal result
 carries `new_messages`, never the whole history: read it with
 `Server.history/1`. Publishing is synchronous: the run waits while the Server
 broadcasts each event.
+
+Tool observations use the declared name in `tool` and the fixed
+`"unknown_tool"` marker for an undeclared name. A preview fragment without
+a name has `tool: nil`. Match `call_ref` across tool events, pending items
+and observability for the same run. It is stable across a persisted resume.
+Use trusted message parts and continuation APIs for the original provider
+identifiers.
 
 Events carry content (prompts, deltas, responses, tool arguments and results,
 outputs and citations) because they serve your own UI. Within this boundary,
@@ -644,12 +658,12 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:run_step_started` | `step` |
 | `:steering_applied` | `step`, `correction_id` |
 | `:text_delta`, `:thinking_delta` | `step`, `text` |
-| `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
+| `:tool_call_delta` | `step`, `index`, `tool`, `fragment` (only with `tool_call_deltas: true`) |
 | `:output_partial` | `step`, `output` (a provisional string-keyed map or Ecto struct) |
 | `:model_response` | `step`, `response` (the accepted response) |
-| `:tool_call_started` | `step`, `call` (validated and authorized), `args_source` (`:model` or `:reviewer`) |
-| `:tool_call_finished` | `step`, `return`, `duration_ms`, `duration_measured` |
-| `:tool_data` | `step`, `tool_call_id`, `tool_name`, `part_id`, `name`, `data`, `transient` |
+| `:tool_call_started` | `step`, `tool`, `call_ref`, `call` (validated and authorized), `args_source` (`:model` or `:reviewer`) |
+| `:tool_call_finished` | `step`, `tool`, `call_ref`, `return`, `duration_ms`, `duration_measured` |
+| `:tool_data` | `step`, `call_ref`, `tool`, `part_id`, `name`, `data`, `transient` |
 | `:approval_requested` | `continuation`, `pending` (item identifiers) |
 | `:run_step_finished` | `step`, `outcome`: `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed` |
 | `{:child, lineage, element}` | a child's element, with `child_events: :all` |

@@ -423,7 +423,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; MCP stdio en `2025-06-18` con `initialize` validado y servidores oficiales reales, G3) |
 | K3 Contrato de tools y validación | hecho, C4 incluido (admisión con plazo propio antes del despacho) |
 | K4 Capability v2 | hecho, cortes 1–4, 10–11 y `Memory.capability/2` |
-| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal y previews estructuradas |
+| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal, previews estructuradas e identidad de tools proyectada en origen (ola 11) |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
 | Reserva previa al efecto C7 (ola 4) | Hecho. `continuation_outcome_reservation_test.exs` comprueba el límite de bytes, efectos simultáneos, incertidumbre y el token v1. |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
@@ -894,7 +894,7 @@ Propuesta: [specs/K4-K5-capability-events.md](specs/K4-K5-capability-events.md)
   `external_size` y `Server.events_since/2` con `{:cursor_expired, actual}`.
   Session usa el mismo sobre.
 - **Telemetría:** sin `prompt`; linaje en `[:exagent, :run, *]`; `run_id` y
-  `tool_call_id` en `[:tool, :stop]`; `[:exagent, :model, :request, *]` con
+  `call_ref` en `[:tool, :stop]`; `[:exagent, :model, :request, *]` con
   tokens solo si se informaron; `agent` en `[:compaction, :stop]`.
 - **OTel `exagent.gen_ai.v2`:** semconv fijada al commit
   `371eb36a5258cfef7d80328755d5ef65251c2145` (2026-11-05), spans
@@ -1208,6 +1208,16 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   La etapa registra formato, compilación estricta y tests en
   `.exagent-local/checks/dashboard-*`. El job `dashboard` de CI verifica el
   paquete por separado.
+  La ola 11 corrige los siete hallazgos de revisión. La sesión firmada lleva
+  una referencia a la configuración, se revalida el namespace y se liga el
+  cursor al Store resuelto. El refresco usa un plazo compartido de un segundo
+  y conserva la procedencia de tokens. `dashboard_test.exs` cubre la revocación,
+  el cambio de Store, la privacidad y la muestra de 501 dueños.
+  `dashboard_data_test.exs` verifica la pérdida del nodo y la retención
+  de eventos. `dashboard_check_test.exs` exige el recibo de ExUnit.
+  `event_stream_contract_test.exs`, `open_telemetry_test.exs` y
+  `published_continuation_restore_test.exs` cubren referencias de observación
+  y registros de 2.3 restaurados. Evidencia offline, publicación pendiente.
   En main con F5, `bin/check --partitions 9` pasó con 2.391 pruebas y 36
   exclusiones; ExDoc, enlaces, identidad y aislamiento del TAR pasaron en
   `.exagent-local/checks/20261124T114507Z-1184620/`.

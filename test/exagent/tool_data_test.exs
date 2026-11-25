@@ -36,6 +36,10 @@ defmodule ExAgent.ToolDataTest do
       end
 
       stream = elements(agent("progress", progress))
+
+      assert {:tool_call_started, %{call_ref: reference}} =
+               List.keyfind(stream, :tool_call_started, 0)
+
       data = for {:tool_data, data} <- stream, do: data
 
       assert [
@@ -45,7 +49,7 @@ defmodule ExAgent.ToolDataTest do
              ] = data
 
       assert length(rows) == 254
-      assert Enum.all?(data, &match?(%{step: 1, tool_call_id: "c1", tool_name: "progress"}, &1))
+      assert Enum.all?(data, &match?(%{step: 1, call_ref: ^reference, tool: "progress"}, &1))
       assert rows |> Enum.map(& &1.part_id) |> Enum.uniq() |> length() == 254
 
       assert_received {:results, results}

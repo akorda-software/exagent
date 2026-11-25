@@ -32,7 +32,7 @@ defmodule ExAgent.EventTest do
           run_id: "run_abc",
           request_id: "req_1",
           agent_id: "agent_dm",
-          payload: %{tool_name: "roll_dice", status: :succeeded}
+          payload: %{tool: "roll_dice", status: :succeeded}
         )
 
       assert event.seq == 7
@@ -40,11 +40,40 @@ defmodule ExAgent.EventTest do
       assert event.run_id == "run_abc"
       assert event.request_id == "req_1"
       assert event.agent_id == "agent_dm"
-      assert event.payload.tool_name == "roll_dice"
+      assert event.payload.tool == "roll_dice"
     end
   end
 
   describe "strip_content" do
+    test "legacy tool names and provider IDs are omitted from memory and decoded event payloads" do
+      private = "legacy-private-model-value"
+      identity = %{tool_name: private, tool_call_id: private, call_id: private}
+
+      for {type, payload} <- [
+            {:tool_call_delta, %{name: private, fragment: private}},
+            {:tool_call_started, Map.put(identity, :args, private)},
+            {:tool_call_finished, Map.put(identity, :content, private)},
+            {:tool_data, Map.put(identity, :data, private)},
+            {:approval_requested, %{pending: [Map.merge(identity, %{kind: :approval, id: "a"})]}},
+            {:approval_decided, identity},
+            {:deferred_result_supplied, identity}
+          ],
+          fields <- [payload, Jason.decode!(Jason.encode!(payload))] do
+        event = Event.new(type: type, seq: 1, payload: fields)
+        refute Jason.encode!(Event.strip_content(event)) =~ private
+      end
+    end
+
+    test "recent tool references survive decoded payloads and repeated exports" do
+      reference = ExAgent.Tool.Identity.call_ref("run-1", "provider-id")
+      refute reference == ExAgent.Tool.Identity.call_ref("run-2", "provider-id")
+      wire = %{"call_ref" => reference, "tool" => "declared-tool", "args" => "private"}
+      event = Event.new(type: :tool_call_started, seq: 1, payload: wire)
+      stripped = Event.strip_content(event)
+      assert stripped.payload == %{wire | "args" => nil}
+      assert Event.strip_content(stripped) == stripped
+    end
+
     test "metadata is opt-in on ordinary, unknown and terminal events" do
       private = "private-event-canary"
       metadata = %{"region" => private, "release" => "v3", region: "eu", notes: %{text: private}}

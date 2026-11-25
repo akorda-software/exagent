@@ -372,7 +372,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   reads and writes. Count commands with `[:exagent, :memory, :command]`,
   which exposes only the command and status.
 - Tools stream application data with `ExAgent.RunContext.emit/4` (additive):
-  `{:tool_data, %{step, tool_call_id, tool_name, part_id, name, data,
+  `{:tool_data, %{step, call_ref, tool, part_id, name, data,
   transient}}` in `run_stream/3` and as an `ExAgent.Event` (content `data`).
   `data` is a JSON object of at most 64 KiB, `id:` reconciles a UI part and
   `transient: true` keeps it out of a Server's replay buffer. Up to 256
@@ -584,13 +584,24 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   on the immediate failure now sees a `:validation_error` with
   `{:unknown_tool, name}` first, and `{:tool_retries_exhausted, name, _}` on a
   repeated call.
-- `Runtime.pending/2` items add `:call_id` and a per-read `:operation_id`.
+- Tool observation uses declared names and opaque, run-scoped references.
+  **Migration:** match `:tool` instead of `:name` on tool previews and
+  `:tool_name` on tool Event payloads, and `:call_ref` instead of
+  `:tool_call_id` or `:call_id`. Older JSON exports omit the legacy tool
+  fields. `Runtime.pending/2` reports `:call_ref` and a fresh per-read
+  `:operation_id`. Telemetry tool stops use `:call_ref`. OTel puts that same
+  reference in `gen_ai.tool.call.id` and `exagent.call_ref`. Use the trusted
+  `Server.pending/2` or `Continuation.pending/2` request for decisions.
+  Stored records and trusted model messages keep their original provider IDs.
 - The read-only `exagent_dashboard` 0.1.0 companion package in `dashboard/`
-  follows the 3.0 Runtime event projection. Existing `:content` redactors now
-  apply only to pending arguments. Set `:conversations` with scoped Store
-  callbacks to browse saved conversation headers by cursor. Continuations
-  indicate unconfirmed outcomes and records that require reconciliation.
-  Prepare dashboard dependencies for the new offline `bin/check` stage.
+  follows the 3.0 Runtime event projection. Move configured redactors and
+  inventory callbacks to a named entry under `config :exagent_dashboard, :pages`
+  and pass `config: :name` in the router. Authorization is refreshed for each
+  Store read, and cursors belong to the resolved Store and namespace.
+  Continuations indicate outcomes that require reconciliation. Each refresh
+  has a one-second read budget, and Usage shows mixed token provenance.
+  Prepare dashboard dependencies for the offline `bin/check` stage, which
+  requires an ExUnit completion receipt.
 
 ### Persistence and host operation
 

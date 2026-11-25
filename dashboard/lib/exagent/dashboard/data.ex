@@ -7,6 +7,7 @@ defmodule ExAgent.Dashboard.Data do
 
   @list_limit 10_000
   @usage_limit 500
+  @refresh_timeout 1_000
   @info_timeout 500
   @event_page 256
   @event_reads 8
@@ -27,8 +28,26 @@ defmodule ExAgent.Dashboard.Data do
 
   ## Options
 
-  def session!(opts) do
-    unless Keyword.keyword?(opts), do: invalid!(:options, "a keyword list")
+  def session!([]), do: %{config: nil}
+
+  def session!(config: name) when is_atom(name) and not is_nil(name), do: %{config: name}
+  def session!(_), do: invalid!(:options, "[] or [config: :server_configuration_name]")
+
+  def config!(%{config: nil}), do: config_options!([])
+
+  def config!(%{config: name}) do
+    pages = Application.get_env(:exagent_dashboard, :pages, [])
+
+    with true <- Keyword.keyword?(pages),
+         {:ok, opts} <- Keyword.fetch(pages, name) do
+      config_options!(opts)
+    else
+      _ -> invalid!(:config, "a name from the server's :exagent_dashboard, :pages configuration")
+    end
+  end
+
+  defp config_options!(opts) do
+    unless Keyword.keyword?(opts), do: invalid!(:config, "a keyword list")
     opts = Keyword.validate!(opts, content: false, conversations: nil, continuations: nil)
 
     %{
@@ -76,12 +95,42 @@ defmodule ExAgent.Dashboard.Data do
 
   def statuses, do: @statuses
 
+  def deadline, do: System.monotonic_time(:millisecond) + @refresh_timeout
+
+  defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
+
+  defp list(opts, deadline) do
+    case remaining(deadline) do
+      0 -> {:error, :unavailable}
+      timeout -> Runtime.list([{:timeout, timeout} | opts])
+    end
+  end
+
+  defp read_before(deadline, read, fallback) do
+    if remaining(deadline) == 0 do
+      fallback
+    else
+      task = Task.async(read)
+
+      case Task.yield(task, remaining(deadline)) do
+        {:ok, result} ->
+          if remaining(deadline) > 0, do: result, else: fallback
+
+        _ ->
+          Task.shutdown(task, :brutal_kill)
+          fallback
+      end
+    end
+  end
+
   ## Process tables
 
   # One table page: entries of `kind` on `node`, searched and sorted by their
   # index fields, then a content-free summary of each displayed row.
-  def rows(kind, %{search: search, sort_by: sort_by, sort_dir: dir, limit: limit}, node) do
-    case Runtime.list(kind: kind, node: node, limit: @list_limit) do
+  def rows(kind, params, node, deadline \\ deadline()) do
+    %{search: search, sort_by: sort_by, sort_dir: dir, limit: limit} = params
+
+    case list([kind: kind, node: node, limit: @list_limit], deadline) do
       {:ok, entries} ->
         matched = Enum.filter(entries, &matches?(&1, search))
 
@@ -89,7 +138,7 @@ defmodule ExAgent.Dashboard.Data do
           matched
           |> Enum.sort_by(&Map.get(&1, sort_by), dir)
           |> Enum.take(limit)
-          |> summaries()
+          |> summaries(deadline, &table_summary/2)
           |> Enum.map(&row(kind, &1))
 
         total =
@@ -110,18 +159,57 @@ defmodule ExAgent.Dashboard.Data do
     do:
       String.contains?(show(entry.id), search) or String.contains?(show(entry.namespace), search)
 
-  # Row summaries never carry content: no events and the default policy.
-  defp summaries(entries) do
-    entries
-    |> Task.async_stream(&Runtime.info(&1.pid, timeout: @info_timeout),
-      max_concurrency: 32,
-      timeout: @info_timeout * 2 + 1_000,
-      on_timeout: :kill_task
-    )
-    |> Enum.zip_with(entries, fn
-      {:ok, info}, entry -> {entry, info}
-      {:exit, _}, entry -> {entry, {:error, :timeout}}
-    end)
+  # Every task receives the remaining time of the same refresh. Consume
+  # replies as they arrive so one stalled owner cannot hide healthy peers.
+  defp summaries(entries, deadline, read) do
+    results =
+      entries
+      |> Task.async_stream(fn entry -> {entry.pid, read.(entry.pid, deadline)} end,
+        max_concurrency: 32,
+        ordered: false,
+        timeout: remaining(deadline),
+        on_timeout: :kill_task
+      )
+      |> Enum.reduce_while(%{}, fn reply, results ->
+        case {reply, remaining(deadline)} do
+          {_, 0} -> {:halt, results}
+          {{:ok, {pid, info}}, _} -> {:cont, Map.put(results, pid, info)}
+          _ -> {:cont, results}
+        end
+      end)
+
+    Enum.map(entries, fn entry -> {entry, Map.get(results, entry.pid, {:error, :timeout})} end)
+  end
+
+  defp summary(pid, deadline) do
+    case min(@info_timeout, remaining(deadline)) do
+      0 -> {:error, :timeout}
+      timeout -> Runtime.info(pid, timeout: timeout)
+    end
+  end
+
+  defp table_summary(pid, deadline) do
+    with {:error, reason} <- summary(pid, deadline) do
+      {:error, reason, vm_stats(pid, deadline)}
+    end
+  end
+
+  defp vm_stats(pid, deadline) do
+    with timeout when timeout > 0 <- min(@info_timeout, remaining(deadline)),
+         stats when is_list(stats) <-
+           :erpc.call(
+             node(pid),
+             :erlang,
+             :process_info,
+             [pid, [:memory, :message_queue_len]],
+             timeout
+           ) do
+      Map.new(stats)
+    else
+      _ -> %{}
+    end
+  catch
+    _, _ -> %{}
   end
 
   defp row(kind, {entry, info}) do
@@ -132,10 +220,10 @@ defmodule ExAgent.Dashboard.Data do
       started_at: time(entry.started_at)
     }
 
-    Map.merge(base, columns(kind, info, entry.pid))
+    Map.merge(base, columns(kind, info))
   end
 
-  defp columns(:server, {:ok, info}, _pid) do
+  defp columns(:server, {:ok, info}) do
     %{
       status: show(info.status),
       queue: info.pending.count,
@@ -148,7 +236,7 @@ defmodule ExAgent.Dashboard.Data do
     }
   end
 
-  defp columns(:session, {:ok, info}, _pid) do
+  defp columns(:session, {:ok, info}) do
     %{
       status: show(info.status),
       participants: info.participants,
@@ -159,7 +247,7 @@ defmodule ExAgent.Dashboard.Data do
     }
   end
 
-  defp columns(:jobs, {:ok, info}, _pid) do
+  defp columns(:jobs, {:ok, info}) do
     %{
       status: "#{info.running}/#{info.max_running} running",
       finished: info.finished,
@@ -170,23 +258,14 @@ defmodule ExAgent.Dashboard.Data do
 
   # A process that does not answer in time: its mailbox comes from the VM,
   # which does not wait in that queue.
-  defp columns(_kind, {:error, reason}, pid) do
-    stats = vm_stats(pid)
+  defp columns(kind, {:error, reason}), do: columns(kind, {:error, reason, %{}})
 
+  defp columns(_kind, {:error, reason, stats}) do
     %{
       status: if(reason == :timeout, do: "no reply", else: show(reason)),
       memory: bytes(stats[:memory]),
       mailbox: show(stats[:message_queue_len])
     }
-  end
-
-  defp vm_stats(pid) do
-    case :erpc.call(node(pid), :erlang, :process_info, [pid, [:memory, :message_queue_len]], 500) do
-      stats when is_list(stats) -> Map.new(stats)
-      _ -> %{}
-    end
-  catch
-    _, _ -> %{}
   end
 
   ## Detail
@@ -204,7 +283,7 @@ defmodule ExAgent.Dashboard.Data do
 
   def decode(_entry, _node), do: :error
 
-  def detail(entry, node) do
+  def detail(entry, node, deadline \\ deadline()) do
     detail = %{
       entry: entry,
       pid: nil,
@@ -217,20 +296,30 @@ defmodule ExAgent.Dashboard.Data do
     }
 
     case decode(entry, node) do
-      {:ok, pid} -> read(%{detail | pid: pid})
+      {:ok, pid} -> read(%{detail | pid: pid}, deadline)
       :error -> %{detail | error: "Not an ExAgent process on this node."}
     end
   end
 
-  def read(%{pid: nil} = detail), do: detail
-  def read(detail), do: read_events(detail, @event_reads)
+  def read(detail, deadline \\ deadline())
+  def read(%{pid: nil} = detail, _deadline), do: detail
+  def read(detail, deadline), do: read_events(detail, @event_reads, deadline)
 
   # Runtime applies the typed, content-free projection on the owner's node.
   # Both paging and recovery from an expired cursor share one read budget.
-  defp read_events(detail, 0), do: detail
+  defp read_events(detail, 0, _deadline), do: detail
 
-  defp read_events(detail, reads) do
-    case Runtime.info(detail.pid, events: @event_page, after: detail.cursor, content: false) do
+  defp read_events(detail, reads, deadline) do
+    reply =
+      case min(@info_timeout, remaining(deadline)) do
+        0 ->
+          {:error, :timeout}
+
+        timeout ->
+          Runtime.info(detail.pid, events: @event_page, after: detail.cursor, timeout: timeout)
+      end
+
+    case reply do
       {:ok, %{events: %{items: items, cursor: next}} = info} ->
         events = Enum.take(detail.events ++ items, -@kept_events)
 
@@ -242,13 +331,15 @@ defmodule ExAgent.Dashboard.Data do
             error: nil
         }
 
-        if length(items) == @event_page, do: read_events(detail, reads - 1), else: detail
+        if length(items) == @event_page,
+          do: read_events(detail, reads - 1, deadline),
+          else: detail
 
       {:ok, info} ->
         %{detail | info: info, events: [], cursor: nil, error: nil}
 
       {:error, {:cursor_expired, _head}} ->
-        read_events(%{detail | cursor: nil, events: [], lost: true}, reads - 1)
+        read_events(%{detail | cursor: nil, events: [], lost: true}, reads - 1, deadline)
 
       {:error, reason} ->
         %{detail | info: nil, pending: nil, error: process_error(reason)}
@@ -345,7 +436,7 @@ defmodule ExAgent.Dashboard.Data do
 
   ## Scoped Store inventories
 
-  def namespaces(%{namespaces: {m, f, a}}) do
+  defp namespaces(%{namespaces: {m, f, a}}) do
     case apply(m, f, a) do
       list when is_list(list) -> {:ok, Enum.map(list, &to_string/1)}
       _ -> {:error, "Could not read the configured namespaces."}
@@ -354,18 +445,51 @@ defmodule ExAgent.Dashboard.Data do
     _, _ -> {:error, "Could not read the configured namespaces."}
   end
 
-  # Each opaque cursor stays on the LiveView and goes back to the same source.
-  def inventory(kind, %{scope: {m, f, a}, limit: limit}, namespace, status, cursor) do
+  # Authorize the selection on every read. A cursor is usable only with the
+  # same resolved Store and namespace; both are server-side state.
+  def inventory(kind, config, requested, status, cursor, deadline) do
+    empty = %{namespace: nil, namespaces: [], after: nil, rows: [], next: nil, error: nil}
+
+    read = fn ->
+      case namespaces(config) do
+        {:ok, namespaces} ->
+          namespace = if requested == :first, do: List.first(namespaces), else: requested
+          page = %{empty | namespaces: namespaces}
+
+          if namespace in namespaces do
+            inventory_scope(kind, config, %{page | namespace: namespace}, status, cursor)
+          else
+            page
+          end
+
+        {:error, message} ->
+          %{empty | error: message}
+      end
+    end
+
+    read_before(deadline, read, %{empty | error: "The Store page did not answer in time."})
+  end
+
+  defp inventory_scope(kind, %{scope: {m, f, a}, limit: limit}, page, status, cursor) do
+    namespace = page.namespace
+
     with %Store.Scope{namespace: ^namespace} = scope <- apply(m, f, [namespace | a]),
-         {:ok, _, _} = page <- inventory_page(kind, scope, limit, status, cursor) do
-      page
+         after_key = cursor_for(scope, cursor),
+         {:ok, rows, next} <- inventory_page(kind, scope, limit, status, after_key) do
+      %{page | after: bind_cursor(scope, after_key), rows: rows, next: bind_cursor(scope, next)}
     else
-      {:error, reason} -> {:error, store_error(reason)}
-      _ -> {:error, "Could not resolve a Store scoped to this namespace."}
+      {:error, reason} -> %{page | error: store_error(reason)}
+      _ -> %{page | error: "Could not resolve a Store scoped to this namespace."}
     end
   catch
-    _, _ -> {:error, "Could not read the selected Store page."}
+    _, _ -> %{page | error: "Could not read the selected Store page."}
   end
+
+  defp cursor_for(scope, {scope, key}), do: key
+  defp cursor_for(_, _), do: nil
+
+  defp bind_cursor(_scope, nil), do: nil
+  defp bind_cursor(scope, key), do: {scope, key}
 
   defp inventory_page(:conversations, scope, limit, _status, cursor) do
     with {:ok, %{items: headers, cursor: next}} <-
@@ -415,15 +539,15 @@ defmodule ExAgent.Dashboard.Data do
 
   # Conversation usage on `node` by namespace. Unknown parts are never zero:
   # a sum with unknown parts is a lower bound.
-  def usage(node) do
-    case Runtime.list(kind: :server, node: node, limit: @usage_limit + 1) do
+  def usage(node, deadline \\ deadline()) do
+    case list([kind: :server, node: node, limit: @usage_limit + 1], deadline) do
       {:ok, entries} ->
         {entries, rest} = Enum.split(entries, @usage_limit)
         capped? = rest != []
 
         rows =
           entries
-          |> summaries()
+          |> summaries(deadline, &summary/2)
           |> Enum.group_by(fn {entry, _} -> show(entry.namespace) end, fn {_, info} -> info end)
           |> Enum.map(fn {namespace, infos} -> usage_row(namespace, infos) end)
           |> Enum.sort_by(& &1.namespace)
@@ -433,7 +557,8 @@ defmodule ExAgent.Dashboard.Data do
           count: length(entries),
           input: sum(rows, & &1.input),
           output: sum(rows, & &1.output),
-          cost: sum(rows, & &1.cost)
+          cost: sum(rows, & &1.cost),
+          provenance: Enum.reduce(rows, MapSet.new(), &MapSet.union(&2, &1.provenance))
         }
 
         {:ok, rows, total, capped?}
@@ -451,7 +576,8 @@ defmodule ExAgent.Dashboard.Data do
       count: length(infos),
       input: sum(usages, &dimension(&1, :input)),
       output: sum(usages, &dimension(&1, :output)),
-      cost: sum(usages, &cost_measure/1)
+      cost: sum(usages, &cost_measure/1),
+      provenance: provenance(usages)
     }
   end
 
@@ -470,8 +596,29 @@ defmodule ExAgent.Dashboard.Data do
       count: row.count,
       input: measure(row.input),
       output: measure(row.output),
-      cost: cents(row.cost)
+      cost: cents(row.cost),
+      provenance: show_provenance(row.provenance)
     }
+  end
+
+  defp provenance(usages) do
+    for %{accounting: %{"source" => source, "quality" => quality}} = usage <- usages,
+        dimension(usage, :input) != :unknown or dimension(usage, :output) != :unknown,
+        into: MapSet.new(),
+        do: {quality, source}
+  end
+
+  defp show_provenance(provenance) do
+    case Enum.sort(provenance) do
+      [] ->
+        "—"
+
+      [{quality, source}] ->
+        "#{String.capitalize(quality)} (#{source})"
+
+      sources ->
+        "Mixed (#{Enum.map_join(sources, ", ", fn {quality, source} -> "#{quality} / #{source}" end)})"
+    end
   end
 
   @doc false

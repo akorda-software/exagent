@@ -4,6 +4,7 @@ defmodule ExAgent.Run.ToolBatch do
   # owner/producer protocol, progress while in flight, settlement and pause.
 
   alias ExAgent.Tool
+  alias ExAgent.Tool.Identity
   alias ExAgent.Message.Request
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
@@ -198,11 +199,13 @@ defmodule ExAgent.Run.ToolBatch do
 
                         case watched do
                           {:ok, _guardian} ->
+                            reference = Identity.call_ref(state.run_id, call.tool_call_id)
+                            tool = ToolExecution.find_tool(state, call.tool_name)
+
                             attrs =
-                              Map.put(
+                              Map.merge(
                                 Observability.ids(state),
-                                "exagent.tool_call_id",
-                                Observability.label(call.tool_call_id)
+                                Observability.tool_attributes(reference, tool)
                               )
 
                             Observability.around(
@@ -322,9 +325,14 @@ defmodule ExAgent.Run.ToolBatch do
           end
 
         # A call waiting for approval finishes in the attempt that executes it.
+        tool = Identity.name(ToolExecution.find_tool(state, call.tool_name))
+        reference = Identity.call_ref(state.run_id, call.tool_call_id)
+
         if part.status != :pending,
           do:
             Run.emit(state, :tool_call_finished, %{
+              tool: tool,
+              call_ref: reference,
               return: %{
                 part
                 | content:
@@ -335,8 +343,8 @@ defmodule ExAgent.Run.ToolBatch do
             })
 
         ExAgent.Telemetry.execute([:tool, :stop], %{duration: duration}, %{
-          tool_name: part.tool_name,
-          tool_call_id: part.tool_call_id,
+          tool_name: tool,
+          call_ref: reference,
           run_id: state.run_id,
           agent: state.agent.name,
           status: part.status,

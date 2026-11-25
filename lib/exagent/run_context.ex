@@ -93,7 +93,7 @@ defmodule ExAgent.RunContext do
   Emits application data from a tool call to the run's stream.
 
   Call it from a tool (or a `before_tool_call/3` hook) with the tool's
-  context. The element `{:tool_data, %{step, tool_call_id, tool_name,
+  context. The element `{:tool_data, %{step, call_ref, tool,
   part_id, name, data, transient}}` reaches `ExAgent.run_stream/3` and, as an
   `ExAgent.Event`, a Server's subscribers. `name` is a label of 1 to 128
   bytes of UTF-8 and `data` a JSON object (atom keys become strings) of at
@@ -145,8 +145,8 @@ defmodule ExAgent.RunContext do
               attempt_id: events.attempt_id,
               step: ctx.run_step,
               data: %{
-                tool_call_id: id,
-                tool_name: ctx.tool_name,
+                call_ref: events.call_ref,
+                tool: events.tool,
                 part_id: part_id || ExAgent.Run.new_id("data"),
                 name: name,
                 data: data,

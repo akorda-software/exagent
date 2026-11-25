@@ -12,6 +12,39 @@ if config_env() == :test do
     render_errors: [formats: [html: ExAgent.DashboardTest.ErrorHTML], layout: false],
     server: false
 
+  config :exagent_dashboard, :pages,
+    runs: [
+      continuations: [
+        scope: {ExAgent.DashboardTest.Continuations, :scope, []},
+        namespaces: {ExAgent.DashboardTest.Continuations, :namespaces, []},
+        limit: 2
+      ]
+    ],
+    saved: [
+      content:
+        {:redact, {ExAgent.DashboardTest.Redactor, :redact, ["synthetic-redactor-option"]}},
+      conversations: [
+        scope: {ExAgent.DashboardTest.HeaderStore, :scope, []},
+        namespaces: {ExAgent.DashboardTest.HeaderStore, :namespaces, []},
+        limit: 2
+      ]
+    ],
+    scoped: [
+      conversations: [
+        scope: {ExAgent.DashboardTest.Inventory, :scope, []},
+        namespaces: {ExAgent.DashboardTest.Inventory, :namespaces, []},
+        limit: 1
+      ],
+      continuations: [
+        scope: {ExAgent.DashboardTest.Inventory, :scope, []},
+        namespaces: {ExAgent.DashboardTest.Inventory, :namespaces, []},
+        limit: 1
+      ]
+    ],
+    raising_redactor: [
+      content: {:redact, {ExAgent.DashboardTest.Redactor, :raise_on_args, []}}
+    ]
+
   # LiveDashboard's own table forms have no id.
   config :phoenix_live_view, :test_warnings, missing_form_id: :ignore
   config :logger, level: :warning

@@ -511,12 +511,12 @@ defmodule ExAgent do
   | `:run_step_started` | `step` |
   | `:steering_applied` | `step`, `correction_id` (the caller's receipt) |
   | `:text_delta`, `:thinking_delta` | `step`, `text` (provisional, every request) |
-  | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
+  | `:tool_call_delta` | `step`, `index`, `tool`, `fragment` (only with `tool_call_deltas: true`) |
   | `:output_partial` | `step`, `output` (provisional string-keyed map or Ecto struct with completed fields) |
   | `:model_response` | `step`, `response` (the accepted `%ExAgent.Message.Response{}`) |
-  | `:tool_call_started` | `step`, `call` (the validated, authorized `%Part.ToolCall{}`), `args_source` (`:model` or `:reviewer`) |
-  | `:tool_call_finished` | `step`, `return` (`%Part.ToolReturn{}`), `duration_ms`, `duration_measured` |
-  | `:tool_data` | `step`, `tool_call_id`, `tool_name`, `part_id`, `name`, `data`, `transient` (from `ExAgent.RunContext.emit/4`) |
+  | `:tool_call_started` | `step`, `tool`, `call_ref`, `call` (the validated, authorized `%Part.ToolCall{}`), `args_source` (`:model` or `:reviewer`) |
+  | `:tool_call_finished` | `step`, `tool`, `call_ref`, `return` (`%Part.ToolReturn{}`), `duration_ms`, `duration_measured` |
+  | `:tool_data` | `step`, `call_ref`, `tool`, `part_id`, `name`, `data`, `transient` (from `ExAgent.RunContext.emit/4`) |
   | `:guardrail_tripped` | `step`, `name`, `stage` (the terminal is `{:error, %ExAgent.RunError{}}`) |
   | `:context_compacted` | `step`, `reason: :context_overflow`, `estimated_tokens_saved` |
   | `:approval_requested` | `continuation`, `pending` (identifiers of approvals and deferred calls) |

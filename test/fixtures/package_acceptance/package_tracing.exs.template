@@ -167,7 +167,7 @@ defmodule PackageAcceptance.Tracing do
           assert Enum.all?(spans, &(byte_size(&1.trace_id) == 16 and byte_size(&1.span_id) == 8))
           Enum.map(spans, fn span ->
             attrs = Map.new(span.attributes, fn %{key: key, value: %{value: {type, value}}} ->
-              if key in ["exagent.operation", "exagent.run_id", "exagent.model_request_id", "exagent.tool_call_id"],
+              if key in ["exagent.operation", "exagent.run_id", "exagent.model_request_id", "exagent.call_ref"],
                 do: assert(type == :string_value)
               if key == "exagent.checkpoint.revision", do: assert(type == :int_value)
               {key, value}
@@ -224,7 +224,11 @@ defmodule PackageAcceptance.Tracing do
           "checkpoint" -> assert span.name == "exagent.checkpoint"
         end
         if span.id != root.id, do: assert(span.parent == root.id)
-        if span.attrs["exagent.operation"] == "tool", do: assert(span.attrs["exagent.tool_call_id"] == "typed-add")
+        if span.attrs["exagent.operation"] == "tool" do
+          reference = span.attrs["exagent.call_ref"]
+          assert is_binary(reference) and reference != "typed-add"
+          assert span.attrs["gen_ai.tool.call.id"] == reference
+        end
         if span.attrs["exagent.operation"] == "checkpoint" do
           assert span.attrs["exagent.checkpoint.operation"] == "agent"
           assert span.attrs["exagent.checkpoint.revision"] === 1
