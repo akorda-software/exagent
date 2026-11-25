@@ -97,6 +97,15 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def error(nil), do: nil
 
+  def error({:guardrail_tripped, name, stage, info}) when stage in [:tool_input, :tool_output] do
+    %{
+      "code" => "guardrail_tripped",
+      "message" => "Tool guardrail tripped.",
+      "details" => %{"name" => name, "stage" => Atom.to_string(stage), "info" => info},
+      "omitted" => nil
+    }
+  end
+
   def error(reason) do
     code =
       case reason do
@@ -161,6 +170,17 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def error?(nil), do: true
 
+  def error?(%{"code" => "guardrail_tripped"} = e) do
+    case live_error(e) do
+      {:guardrail_tripped, name, _, info} = reason ->
+        ExAgent.Guardrail.identifier?(name) and
+          (is_nil(info) or ExAgent.Guardrail.identifier?(info)) and e === error(reason)
+
+      _ ->
+        false
+    end
+  end
+
   def error?(e) do
     Record.exact?(e, ~w(code message details omitted)) and
       e["code"] in ~w(tool_hook_failed tool_execution_failed invalid_tool_result retention_limit_exceeded checkpoint_failed runtime_error) and
@@ -171,6 +191,17 @@ defmodule ExAgent.Continuation.ToolEvidence do
   rescue
     _ -> false
   end
+
+  def live_error(%{
+        "code" => "guardrail_tripped",
+        "details" => %{"name" => name, "stage" => stage, "info" => info}
+      })
+      when stage in ["tool_input", "tool_output"],
+      do:
+        {:guardrail_tripped, name, if(stage == "tool_input", do: :tool_input, else: :tool_output),
+         info}
+
+  def live_error(other), do: other
 
   # Version10 only: persisted portable errors deliberately determine the raw
   # bytes. The future producer must use this same projection, not reason_msg/1.
@@ -452,6 +483,16 @@ defmodule ExAgent.Continuation.ToolEvidence do
       else: {:error, :invalid_host_source}
   end
 
+  def host_raw10(
+        "guardrail_tripped",
+        call,
+        %{"code" => "guardrail_tripped", "details" => %{"stage" => "tool_input"}} = e
+      ) do
+    if error?(e),
+      do: {:ok, raw10(call, :not_executed, e["message"], e)},
+      else: {:error, :invalid_host_source}
+  end
+
   def host_raw10(reason, call, error)
       when reason in ~w(before_hook_error unknown_tool malformed_args args_validation_error preparation_retention admission_error) do
     retry = reason in ~w(unknown_tool malformed_args args_validation_error)
@@ -524,7 +565,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
       "unknown_tool" ->
         is_map(data) and is_nil(descriptor)
 
-      reason when reason in ~w(malformed_args args_validation_error) ->
+      reason when reason in ~w(malformed_args args_validation_error guardrail_tripped) ->
         # The fenced preparing -> rejected transition attests the observed failure
         # AFTER before-hooks. Original args prove identity, not effective args.
         # Unprepared calls deliberately have no effective binding to replay.
@@ -636,7 +677,29 @@ defmodule ExAgent.Continuation.ToolEvidence do
             return10?(c["raw"]["result"], id, identity) and control10?(c["raw"]["control"]))) and
       (is_nil(c["result"]) or return10?(c["result"], id, identity)) and
       (is_nil(c["control"]) or control10?(c["control"])) and
-      phase10?(c, root, batch)
+      guardrail_controls?(c) and phase10?(c, root, batch)
+  end
+
+  # A pre-dispatch decision is a host rejection. An effect can attest an
+  # output decision only at settlement, after its independent raw receipt.
+  defp guardrail_controls?(c) do
+    raw = c["raw"]["control"]
+    final = c["control"]
+
+    cond do
+      raw["error"]["code"] == "guardrail_tripped" ->
+        raw["retry"] === false and
+          (c["source"]["kind"] == "child" or
+             (c["source"]["reason"] == "guardrail_tripped" and
+                raw["error"]["details"]["stage"] == "tool_input" and final === raw))
+
+      final["error"]["code"] == "guardrail_tripped" ->
+        c["source"]["kind"] in ["effect", "child"] and c["state"] == "settled" and
+          final["retry"] === false and final["error"]["details"]["stage"] == "tool_output"
+
+      true ->
+        true
+    end
   end
 
   defp binding10?(binding, batch) do
@@ -666,7 +729,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
   defp source10?(%{"kind" => "host", "phase" => "unprepared"} = source, _, c, _, _) do
     Record.exact?(source, ~w(kind phase reason tool_name call_hash)) and is_nil(c["binding"]) and
       Record.text?(source["tool_name"]) and hash?(source["call_hash"]) and
-      source["reason"] in ~w(before_hook_error capability_denied unknown_tool malformed_args args_validation_error preparation_retention)
+      source["reason"] in ~w(before_hook_error capability_denied guardrail_tripped unknown_tool malformed_args args_validation_error preparation_retention)
   end
 
   defp source10?(%{"kind" => "host", "reason" => reason} = source, _, c, _, _)

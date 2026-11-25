@@ -34,6 +34,7 @@ defmodule ExAgent.Continuation.Delegation do
     with {:ok, _} <- descriptor_data(descriptor),
          %ExAgent{} = agent <- agent(descriptor.delegate, context, args),
          %ExAgent{} <- ExAgent.Run.Config.capability_package!(agent),
+         :ok <- guardrail_boundary(agent, :agent_continuation_delegate),
          prompt when is_binary(prompt) <- argument(args, descriptor.prompt_arg) do
       {:ok, agent, prompt, descriptor.options, descriptor.config}
     else
@@ -79,6 +80,7 @@ defmodule ExAgent.Continuation.Delegation do
          {:ok, %ExAgent{} = agent, opts, %{model_codec: codec} = codecs} <-
            entry.load.(context, args),
          %ExAgent{} <- ExAgent.Run.Config.capability_package!(agent),
+         :ok <- guardrail_boundary(agent, :composition),
          true <- Record.exact?(codecs, [:model_codec]),
          true <-
            Record.exact?(codec, [:dump, :load]) and is_function(codec.dump, 1) and
@@ -97,6 +99,12 @@ defmodule ExAgent.Continuation.Delegation do
     _ -> {:error, :invalid_delegation_definition}
   catch
     _, _ -> {:error, :invalid_delegation_definition}
+  end
+
+  defp guardrail_boundary(agent, boundary) do
+    agent.capabilities
+    |> ExAgent.Run.Capabilities.guardrails!()
+    |> ExAgent.Run.Capabilities.durable_guardrails(boundary)
   end
 
   # A loaded child takes the run/3 options of a durable leaf, under the same rules.

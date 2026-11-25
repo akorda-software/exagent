@@ -7,6 +7,10 @@ defmodule ExAgent.RunError do
   Incomplete model output is in `partial.pending_response`, never executable
   conversation history. Preserving progress does not make replay idempotent.
 
+  A guardrail decision has the reason `{:guardrail_tripped, name, stage, info}`.
+  `name` identifies the policy and `info` is its optional bounded code.
+  A malfunctioning check returns `{:capability_failed, ExAgent.Guardrail, stage, reason}`.
+
   After a failed model request, use `partial.model` for the live model state.
   The `RequestError` in `reason` carries the diagnostic with its `model` field nil.
 

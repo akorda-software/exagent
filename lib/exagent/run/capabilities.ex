@@ -143,6 +143,77 @@ defmodule ExAgent.Run.Capabilities do
       else: :skip
   end
 
+  @doc false
+  def guardrails!(caps) do
+    Enum.flat_map(caps, fn cap ->
+      case definition_call(cap, :guardrails, [cap]) do
+        :skip ->
+          []
+
+        {:ok, rules} when is_list(rules) ->
+          if not List.improper?(rules) and Enum.all?(rules, &ExAgent.Guardrail.valid?/1),
+            do: rules,
+            else: invalid_package!(:guardrails)
+
+        _ ->
+          invalid_package!(:guardrails)
+      end
+    end)
+  end
+
+  @doc false
+  def durable_guardrails(rules, boundary) do
+    allowed =
+      case boundary do
+        :agent_continuation -> [:input]
+        :composition -> [:tool_input, :tool_output]
+        :agent_continuation_delegate -> []
+      end
+
+    case Enum.find(rules, &(&1.stage not in allowed)) do
+      nil -> :ok
+      rule -> {:error, {:unsupported, {:guardrail, rule.stage, boundary}}}
+    end
+  end
+
+  @doc false
+  def check_guardrails(state, stage, value) do
+    Enum.reduce_while(state.guardrails, :ok, fn
+      %{stage: ^stage, name: name, check: check}, :ok ->
+        case call(check, value) do
+          {:ok, :ok} ->
+            case ExAgent.ExecutionScope.check(state.execution_scope) do
+              :ok -> {:cont, :ok}
+              error -> {:halt, error}
+            end
+
+          {:ok, {:tripwire, info}} when is_binary(info) or is_nil(info) ->
+            if is_nil(info) or ExAgent.Guardrail.identifier?(info) do
+              data = %{name: name, stage: stage}
+
+              if state.tool_guardrail_stop, do: :atomics.put(state.tool_guardrail_stop, 1, 1)
+
+              ExAgent.Telemetry.execute(
+                [:guardrail, :tripped],
+                %{count: 1},
+                Map.merge(data, Map.take(state, [:run_id, :root_run_id, :attempt_id]))
+              )
+
+              ExAgent.Run.emit(state, :guardrail_tripped, data)
+              {:halt, {:error, {:guardrail_tripped, name, stage, info}}}
+            else
+              {:halt, failed(ExAgent.Guardrail, stage, :invalid_return)}
+            end
+
+          other ->
+            {:halt, failed(ExAgent.Guardrail, stage, failure(other))}
+        end
+
+      _, :ok ->
+        {:cont, :ok}
+    end)
+  end
+
   # -------------------------------------------------------------------------
   # Run attempt
   # -------------------------------------------------------------------------

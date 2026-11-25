@@ -51,6 +51,8 @@ defmodule ExAgent.Telemetry do
       When the worker returns its elapsed time, `:duration_measured` is true.
       If it exits without reporting a duration, the value covers the whole tool
       batch, including other calls, and `:duration_measured` is false.
+    * `[:exagent, :guardrail, :tripped]` counts a policy decision with
+      `%{count: 1}` and metadata `name, stage, run_id, root_run_id, attempt_id`.
     * `[:exagent, :model, :retry]` — emitted by `ExAgent.Models.Fallback` before a retry or
       fallback; measurements: `%{attempt, delay}`, metadata: `%{model, status, fallback}`
     * `[:exagent, :job, :start]` and `[:exagent, :job, :stop]` — `ExAgent.Jobs`;

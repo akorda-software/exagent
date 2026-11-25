@@ -54,7 +54,7 @@ defmodule ExAgent.Run.ToolExecution do
               )
 
             {part, false, nil}
-            |> after_tool_outcome(state.capabilities, ctx, call, tool)
+            |> after_tool_outcome(state, ctx, call, tool)
             |> Retention.tool_outcome(state.tool_return_bytes)
 
           nil ->
@@ -70,6 +70,17 @@ defmodule ExAgent.Run.ToolExecution do
   end
 
   defp run_unsaved_tool(original, ctx, state, owner, batch_ref, operation) do
+    if guardrail_stopped?(state) do
+      {not_admitted_return(original), false, nil}
+    else
+      prepare_unsaved_tool(original, ctx, state, owner, batch_ref, operation)
+    end
+  end
+
+  defp guardrail_stopped?(%{tool_guardrail_stop: nil}), do: false
+  defp guardrail_stopped?(state), do: :atomics.get(state.tool_guardrail_stop, 1) == 1
+
+  defp prepare_unsaved_tool(original, ctx, state, owner, batch_ref, operation) do
     ctx =
       Run.put_tool_info(
         ctx,
@@ -142,7 +153,11 @@ defmodule ExAgent.Run.ToolExecution do
         call = %{call | args: args}
         Observability.content(operation, :tool_arguments, args)
 
-        {permission, call, args, source} = admit(call, tool, state)
+        {permission, call, args, source} =
+          case Capabilities.check_guardrails(state, :tool_input, call) do
+            :ok -> admit(call, tool, state)
+            error -> {error, call, args, :model}
+          end
 
         {permission, ctx, effect_attempt} =
           case permission do
@@ -150,7 +165,15 @@ defmodule ExAgent.Run.ToolExecution do
             other -> {other, ctx, nil}
           end
 
+        permission =
+          if permission == :allow and guardrail_stopped?(state),
+            do: :guardrail_stopped,
+            else: permission
+
         case permission do
+          :guardrail_stopped ->
+            {not_admitted_return(call), false, nil}
+
           :pending ->
             {tool_return(call, :pending, nil), false, nil}
 
@@ -163,6 +186,10 @@ defmodule ExAgent.Run.ToolExecution do
           {:error, {:tool_approval_failed, _, _} = reason} ->
             {tool_return(call, :not_executed, "The tool approval callback failed."), false,
              reason}
+
+          {:error, {kind, _, :tool_input, _} = reason}
+          when kind in [:guardrail_tripped, :capability_failed] ->
+            {not_admitted_return(call), false, reason}
 
           {:error, reason} ->
             {tool_return(call, :not_executed, reason_msg(reason)), false, reason}
@@ -210,7 +237,7 @@ defmodule ExAgent.Run.ToolExecution do
 
                 true ->
                   outcome
-                  |> after_tool_outcome(state.capabilities, ctx, call, tool)
+                  |> after_tool_outcome(state, ctx, call, tool)
                   |> Retention.tool_outcome(state.tool_return_bytes)
               end
             end
@@ -230,8 +257,18 @@ defmodule ExAgent.Run.ToolExecution do
     case ExecutionScope.authorize(state.execution_scope, tool, call, state.model_request_id) do
       {:allow, edited} ->
         case revalidate(call, tool, edited, state) do
-          {:ok, args} -> {:allow, %{call | args: args}, args, :reviewer}
-          {:error, reason} -> {{:error, reason}, call, call.args, :reviewer}
+          {:ok, args} ->
+            edited = %{call | args: args}
+
+            decision =
+              if args === call.args,
+                do: :ok,
+                else: Capabilities.check_guardrails(state, :tool_input, edited)
+
+            {if(decision == :ok, do: :allow, else: decision), edited, args, :reviewer}
+
+          {:error, reason} ->
+            {{:error, reason}, call, call.args, :reviewer}
         end
 
       {:deny, message} ->
@@ -440,11 +477,26 @@ defmodule ExAgent.Run.ToolExecution do
 
   # The confirmed outcome stays the effect of record: a failing hook keeps it
   # and fails the run after the batch (the tool's own cause takes precedence).
-  def after_tool_outcome({part, retry?, error} = outcome, caps, ctx, call, tool) do
-    case Capabilities.after_tool_call(caps, ctx, call, part, &Tool.validate_result(tool, &1)) do
-      {:ok, ^part} -> outcome
-      {:ok, updated} -> {%{part | content: updated.content}, retry?, error}
-      {:error, reason} -> {part, false, error || reason}
+  def after_tool_outcome({part, retry?, error}, state, ctx, call, tool) do
+    case Capabilities.after_tool_call(
+           state.capabilities,
+           ctx,
+           call,
+           part,
+           &Tool.validate_result(tool, &1)
+         ) do
+      {:ok, updated} ->
+        if is_nil(error) or retry? do
+          case Capabilities.check_guardrails(state, :tool_output, updated) do
+            :ok -> {updated, retry?, error}
+            {:error, reason} -> {updated, false, reason}
+          end
+        else
+          {updated, retry?, error}
+        end
+
+      {:error, reason} ->
+        {part, false, error || reason}
     end
   end
 

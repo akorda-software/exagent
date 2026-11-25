@@ -155,6 +155,17 @@ defmodule ExAgent.Run.ToolBatch do
   # A task publishes its successful effect before running fallible after-hooks,
   # so even a timeout in that hook cannot erase the completed operation.
   defp execute_function_tools(calls, %Run{} = state) do
+    # A live tool batch can contain queued calls or several exclusive groups.
+    # Fence new work on a trip while already dispatched calls settle. Durable
+    # compositions have their own persisted fatal frontier at admission.
+    state =
+      if is_nil(state.continuation) and
+           Enum.any?(state.guardrails, &(&1.stage in [:tool_input, :tool_output])) do
+        %{state | tool_guardrail_stop: :atomics.new(1, [])}
+      else
+        state
+      end
+
     base_ctx = Run.build_context(state)
     owner = self()
     batch_ref = make_ref()

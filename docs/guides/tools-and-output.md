@@ -349,6 +349,71 @@ ExAgent.new(model: model, instructions: ["Be brief.", fn ctx -> "User: #{ctx.dep
 The text is recorded in a persisted request, never in the history. Durable
 Composition and Flow steps reject instruction functions.
 
+## Stop a run with a guardrail
+
+Register decision functions in the agent's capability list. This example
+rejects a payment above the host's limit before asking for approval.
+
+```elixir
+alias ExAgent.{Guardrail, Tool}
+
+pay = Tool.new(
+  name: "pay",
+  takes_ctx: false,
+  parameters_json_schema: %{
+    "type" => "object",
+    "properties" => %{"amount" => %{"type" => "integer"}},
+    "required" => ["amount"]
+  },
+  call: fn _ -> {:ok, "paid"} end
+)
+
+limit = Guardrail.tool_input("payment_limit", fn
+  %{tool_name: "pay", args: %{"amount" => n}} when n > 100 -> {:tripwire, "above_limit"}
+  _ -> :ok
+end)
+
+call = %ExAgent.Message.Part.ToolCall{tool_name: "pay", tool_call_id: "p1", args: %{"amount" => 120}}
+model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}
+agent = ExAgent.new(model: model, tools: [pay], capabilities: [limit])
+
+{:error, %ExAgent.RunError{reason: {:guardrail_tripped, "payment_limit", :tool_input, "above_limit"}}} =
+  ExAgent.run(agent, "Pay the invoice")
+```
+
+| Constructor | Value passed to the check | When it runs |
+|---|---|---|
+| `Guardrail.input/2` | New user's normalized text or multipart content | Once per logical run, before the first model request. An input trip spends zero model requests. |
+| `Guardrail.output/2` | Final text, struct or output-function value | After schema checks, output validators and the output function have accepted the candidate. A trip fails delivery without a retry. |
+| `Guardrail.tool_input/2` | Function `ToolCall` with decoded arguments | After all preparation hooks and schema checks, before permissions, approval and dispatch. Changed arguments from a live reviewer are checked again. |
+| `Guardrail.tool_output/2` | Confirmed `ToolReturn` | After the tool and its after-hooks, before another model request. The effect stays confirmed. |
+
+Each stage runs in declaration order, including rules returned by a capability's
+`guardrails/1` callback. The first decision other than `:ok` stops that chain.
+A check can allow or trip. An explicit `{:error, reason}`, exception, throw,
+exit or invalid result fails with `{:capability_failed, ExAgent.Guardrail,
+stage, reason}`. Returning replacement content or approval is invalid.
+Use a static name and `nil` or a diagnostic code for tripwire info. Names and
+codes accept 1–64 ASCII letters, digits, dots, underscores and hyphens.
+
+A stream emits `{:guardrail_tripped, %{step: step, name: name, stage: stage}}`
+and ends with `{:error, %ExAgent.RunError{}}`. The corresponding Event v2
+payload and `[:exagent, :guardrail, :tripped]` telemetry omit input, output and
+the diagnostic code. Stream previews, history, and confirmed tool returns
+remain visible to trusted consumers. Publish the accepted terminal result when
+output requires screening before display. Already-dispatched parallel calls
+can complete. A trip suppresses subsequent model requests.
+
+With an agent continuation (Frame3), a root input check runs before opening
+the record. A resume continues the same input. The format has no failed-run
+certificate or tool-batch control journal. It refuses output and tool policies
+before opening the record. Frame3 delegated agents refuse all four stages.
+Composition and Flow support both tool stages through the call journal.
+Input and final output decisions have no durable step certificate there.
+Unsupported policies return `{:unsupported, {:guardrail, stage, boundary}}`,
+where the boundary is `:agent_continuation`, `:agent_continuation_delegate`
+or `:composition`. Version durable policy bindings when changing a check.
+
 ## Keep tool results and loops in check
 
 A tool result stays in the conversation and is sent again on every later step.

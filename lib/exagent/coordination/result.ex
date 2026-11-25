@@ -64,6 +64,18 @@ defmodule ExAgent.Coordination.Result do
     frame = if record, do: record["execution"]["progress"]["runtime"]
     children = if frame, do: frame["children"], else: %{}
 
+    # Fail-fast closes unfinished nodes as cancelled. The selected call
+    # certificate identifies the one step that actually tripped its guard.
+    tripped_step =
+      case {state, frame["frontier"]["fatal"]} do
+        {"failed",
+         %{"kind" => "call", "run_id" => run, "error" => %{"code" => "guardrail_tripped"}}} ->
+          ExAgent.Continuation.Frame.branch_id11(frame, run)
+
+        _ ->
+          nil
+      end
+
     steps =
       Enum.with_index(definition.steps, fn step, index ->
         found =
@@ -93,6 +105,7 @@ defmodule ExAgent.Coordination.Result do
               is_nil(child) -> :not_started
               child["status"] == "completed" -> :succeeded
               child["status"] == "failed" -> :failed
+              step.id == tripped_step -> :failed
               child["status"] == "cancelled" -> :cancelled
               child["status"] == "suspended" and state == "pending" -> :paused
               true -> :running

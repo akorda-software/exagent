@@ -26,6 +26,8 @@ defmodule ExAgent.Run do
             tool_timeout: 30_000,
             usage_limits: nil,
             capabilities: [],
+            guardrails: [],
+            tool_guardrail_stop: nil,
             # transient override of messages sent to the model (set by capabilities)
             request_messages: nil,
             # prepared function tools of the agent, in inventory order
@@ -128,6 +130,7 @@ defmodule ExAgent.Run do
       max_history_bytes: Keyword.get(opts, :max_history_bytes, agent.max_history_bytes),
       usage_limits: agent.usage_limits,
       capabilities: agent.capabilities,
+      guardrails: ExAgent.Run.Capabilities.guardrails!(agent.capabilities),
       on_event: Keyword.get(opts, :on_event),
       on_progress: Keyword.get(opts, :on_progress),
       run_id: run_id,

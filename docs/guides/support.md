@@ -18,6 +18,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Background tools and sub-agents | `ExAgent.Jobs` with `background/2`, `agent_tool/1`, `tools/2` | Volatile; jobs run outside the starting run's deadline, limits and cancellation. |
 | Large tool catalogues on demand | `Tool.Search` capability with `deferred:` tools | Keyword search, not semantic; hiding a tool is not a permission. |
 | Final answer checks and reviewers | `output_validators:`, `ExAgent.Judge` | Retries share `:output_retries`; an approver's own usage is not added to the run. |
+| Blocking guardrails | `ExAgent.Guardrail` via `:capabilities` | Live runs support input, validated output and both function-tool stages. Agent continuations support root input. Composition and Flow support both tool stages. [Guardrails](tools-and-output.md#stop-a-run-with-a-guardrail) |
 | Consulting a stronger model | `ExAgent.Tool.Advisor` | Text transcript only; the advisor has no tools. |
 | Measuring agent quality | `ExAgent.Eval` with `Eval.Report.compare/2` and `Eval.calibration/3` | Real model calls unless replayed from fixtures; a reviewer model can be wrong, so calibrate it against labels. Its usage is in `grading`, apart from the target's. |
 | Long-term memory | `ExAgent.Memory.tool/2`, `preload/3`; ETS or Postgres backends | Small text files per host-chosen scope; no semantic search; edits are not undone when a run fails. |

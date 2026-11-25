@@ -203,7 +203,10 @@ defmodule ExAgent.Run.Restore do
         {:ok, state}
 
       config ->
-        with {:ok, outputs} <- continuation_model_preflight_with_outputs(state),
+        with :ok <-
+               ExAgent.Run.Capabilities.durable_guardrails(state.guardrails, :agent_continuation),
+             :ok <- check_new_input(state),
+             {:ok, outputs} <- continuation_model_preflight_with_outputs(state),
              :ok <- check_restored_final_step(state),
              {:ok, prepared} <- Loop.prepare_agent_tools(state.agent.tools, outputs),
              tools = Enum.map(state.agent.tools, &Map.fetch!(prepared, &1.name)),
@@ -234,6 +237,13 @@ defmodule ExAgent.Run.Restore do
       do: {:error, {:max_steps_exceeded, state.max_steps}},
       else: :ok
   end
+
+  # An agent record exists only after its initial input passed. A resume
+  # continues that logical run and carries no new user input.
+  defp check_new_input(%{continuation_frame: nil} = state),
+    do: ExAgent.Run.Capabilities.check_guardrails(state, :input, state.prompt)
+
+  defp check_new_input(_state), do: :ok
 
   def continuation_model_preflight(state) do
     with {:ok, _} <- continuation_model_preflight_with_outputs(state), do: :ok

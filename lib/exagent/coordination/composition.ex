@@ -323,7 +323,14 @@ defmodule ExAgent.Coordination.Composition do
       end
     end)
 
-    :ok
+    Enum.reduce_while(definition.steps, :ok, fn step, :ok ->
+      rules = ExAgent.Run.Capabilities.guardrails!(step.agent.capabilities)
+
+      case ExAgent.Run.Capabilities.durable_guardrails(rules, :composition) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
   end
 
   defp check!(true, _path), do: :ok

@@ -89,6 +89,11 @@ defmodule ExAgent.Run.DurableToolExecution do
                   {:ok, args} ->
                     with {:ok, args} <- Tool.JSON.normalize(args),
                          :ok <-
+                           ExAgent.Run.Capabilities.check_guardrails(state, :tool_input, %{
+                             effective
+                             | args: args
+                           }),
+                         :ok <-
                            ExAgent.Continuation.Writer.phase10(
                              state.continuation,
                              state,
@@ -98,6 +103,12 @@ defmodule ExAgent.Run.DurableToolExecution do
                            ) do
                       execute_tool10(original, ctx, state, operation, args)
                     else
+                      {:error, {:guardrail_tripped, _, :tool_input, _} = reason} ->
+                        reject_tool10(original, state, "guardrail_tripped", reason)
+
+                      {:error, {:capability_failed, _, :tool_input, _} = reason} ->
+                        reject_tool10(original, state, "before_hook_error", reason)
+
                       {:error, reason} ->
                         {ToolExecution.tool_return(
                            original,
@@ -131,7 +142,12 @@ defmodule ExAgent.Run.DurableToolExecution do
              "error" => ToolEvidence.rejection_error(reason, error)
            }),
          {:ok, phase} <- Writer.call10(state.continuation, state, call.tool_call_id) do
-      decode_outcome10(phase["result"], phase["control"])
+      {part, retry, persisted} = decode_outcome10(phase["result"], phase["control"])
+
+      case error do
+        {:capability_failed, _, :tool_input, _} -> {part, false, error}
+        _ -> {part, retry, persisted}
+      end
     else
       {:error, reason} ->
         {ToolExecution.tool_return(call, :unknown, ToolExecution.reason_msg(reason)), false,
@@ -265,7 +281,7 @@ defmodule ExAgent.Run.DurableToolExecution do
           _ ->
             raw
             |> ToolExecution.after_tool_outcome(
-              state.capabilities,
+              state,
               ctx,
               call,
               ToolExecution.find_tool(state, call.tool_name)
@@ -289,7 +305,7 @@ defmodule ExAgent.Run.DurableToolExecution do
 
   defp decode_outcome10(bytes, control) do
     {:ok, [%Request{parts: [part]}]} = ExAgent.Message.from_json(bytes)
-    {part, control["retry"], control["error"]}
+    {part, control["retry"], ExAgent.Continuation.ToolEvidence.live_error(control["error"])}
   end
 
   def check_callback10(state) do

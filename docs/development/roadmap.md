@@ -188,6 +188,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Guardrails de entrada, salida y tools | Hecho. `guardrail_test.exs` y restauración publicada prueban el contrato síncrono, stream, delegación y los subconjuntos durables de Frame3/10/11. Sin modo especulativo. |
 | N1 Documentación normalizada | hecho |
 | K0 Retirada de legado | hecho |
 | N2 Higiene del código | hecho |

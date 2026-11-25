@@ -31,6 +31,16 @@ defmodule ExAgent.Run.Loop do
   end
 
   def prepare_run(state) do
+    case if(is_nil(state.continuation),
+           do: Capabilities.check_guardrails(state, :input, state.prompt),
+           else: :ok
+         ) do
+      :ok -> prepare_inventory(state)
+      {:error, reason} -> Run.fail(state, reason)
+    end
+  end
+
+  defp prepare_inventory(state) do
     {mode, outputs, allow_text, object} = Output.output_config(state.agent)
 
     case prepare_agent_tools(state.agent.tools, outputs) do

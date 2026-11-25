@@ -244,6 +244,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   `{:output_validation_failed, r}`, `{:tool_execution_failed, name, r}`,
   `{:tool_approval_failed, name, cause}`, `{:tool_admission_timeout, name}`,
   `{:capability_failed, mod, hook, r}`,
+  `{:guardrail_tripped, name, stage, info}`,
   `{:invalid_tool_result, name, r}`, `{:retention_limit_exceeded, %{boundary, bytes, limit}}`,
   `:omitted_payload_history`, `{:execution_failed, e}` y los errores de configuración
   que solo se conocen al ejecutar: prompt (`:invalid_prompt`, `{:invalid_prompt_part, i}`),
@@ -460,6 +461,13 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - El callback recibe el mapa original. Las tools integradas normalizan a claves string con `with_string_keys`. Motivo: compatibilidad con callbacks del host.
 - El conjunto ejecutable es el ofrecido en cada petición, ya preparado tras los hooks. El inventario completo no autoriza una tool omitida. Motivo: Search y la selección por capability no deben abrir autoridad.
 - `before_tool_call` no puede cambiar la identidad de la call (id, nombre, kind, metadata): intentarlo es `{:capability_failed, mod, :before_tool_call, {:read_only, campo}}`. Los argumentos efectivos se revalidan y la autoridad (Permissions, ancestros, `:approve` o la continuación) decide sobre la call efectiva tras todos los hooks. Si se rechazan, el modelo ve un aviso fijo.
+- Las capabilities aportan decisiones puras con `guardrails/1`. Cada etapa
+  mantiene el orden de declaración. El guardrail de entrada precede al modelo,
+  el de salida recibe el valor final y los de tool comprueban los argumentos
+  efectivos y el retorno confirmado tras los hooks. Se comprueban también las
+  ediciones del aprobador vivo. El primer tripwire corta la cadena y produce
+  un evento v2 y telemetría con nombre y etapa. El código de diagnóstico solo
+  se conserva en el error. Las llamadas ya despachadas conservan su resultado.
 - `after_tool_call` solo puede cambiar `content`, que se revalida como JSON. El outcome bruto se confirma antes del hook. Motivo: un fallo del hook no borra un efecto ya ocurrido.
 - Política fuera de la cadena: `ModelRequest.tools ⊆ inventory` (los mismos structs) o `{:unknown_tool, n}` antes del IO; límites, plazo, concurrencia y retención al admitir y antes del despacho. Motivo: un hook no puede abrir autoridad ni presupuesto.
 - No hay replay automático: una excepción, timeout o exit da `:unknown` y el run falla. `{:retry, msg}`/`ModelRetry` sirve solo para un rechazo corregible antes del efecto; `{:tool_error, msg}` es un resultado confirmado.
@@ -1547,6 +1555,36 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Guardrails bloqueantes en las fronteras del run
+
+- **Problema.** Un validador puede reintentar o sustituir la salida. Una
+  denegación de tool vuelve al modelo. Ninguno permite detener el run con un
+  motivo de política tipado sobre el valor efectivo en las cuatro etapas.
+- **Decisión.** `Guardrail.input/2`, `output/2`, `tool_input/2` y
+  `tool_output/2` devuelven capabilities. Un paquete puede declarar varias
+  reglas con `guardrails/1`. Los checks reciben únicamente el valor y deciden
+  con `:ok`, `{:tripwire, info}` o un fallo de capability. Nombre y código
+  opcional de hasta 64 bytes ASCII. El tripwire falla sin consumir reintentos.
+  Event v2 y telemetría omiten el código y el contenido evaluado.
+- **Alternativas.** La entrada especulativa podría consumir una petición que
+  luego se cancela. Los hooks mutables pueden cambiar argumentos y contenido
+  después de un check intercalado. La comprobación bloqueante tras cada cadena
+  evita los dos problemas. Los deltas del stream siguen siendo provisionales.
+- **Impacto y migración.** Aditivo. Frame3 admite entrada raíz antes de crear
+  el registro. Carece de terminal fallido y de controles de lote que distingan
+  un resultado confirmado de un resultado confirmado pero bloqueado. Los
+  demás stages y los guardrails de hijos Frame3 dan `{:unsupported, ...}`.
+  En Frame10/11, `call_reject` atestigua la entrada de tool antes del efecto,
+  y `call_settle` la salida después del efecto. Se conserva la versión y se
+  añade el código portable `guardrail_tripped`. La proyección del paso causante
+  usa la llamada fatal confirmada. Los stages de entrada y salida del agente
+  no tienen certificado K8 y se rechazan antes de abrir el workflow. Los
+  lectores antiguos rechazan los registros con el nuevo código.
+- **Evidencia.** `guardrail_test.exs` cubre el orden, los efectos, las
+  ediciones del aprobador, errores, proyecciones, stream, delegación, Frame3,
+  Composition y Flow. `published_continuation_restore_test.exs` comprueba los
+  registros publicados.
 
 ### 2026-11-25 — Corrección de tool desconocida en workflows durables (K8)
 - **Problema:** una tool no ofrecida daba una corrección en un run normal y terminaba el run al primer intento en Composition y Flow durables (frame 10/11), porque el lote persistía y validaba un presupuesto 0 para nombres sin descriptor. El mismo agente se comportaba distinto según dónde corría.

@@ -11,6 +11,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Add blocking `ExAgent.Guardrail` capabilities for user input, validated
+  output, effective tool arguments and confirmed tool results. A trip returns
+  `{:guardrail_tripped, name, stage, info}` and emits a content-free Event v2
+  element and telemetry. An agent continuation supports root input. Composition
+  and Flow confirm tool tripwires using their existing journal. Older readers
+  cannot read records containing the new portable error code.
+
 - Constructors and call boundaries validate known, unique options before IO.
   Invalid configuration raises `ArgumentError`. Operational failures retain
   their cause and partial result in `RunError`. Agent terminals use `ExAgent.Result`.

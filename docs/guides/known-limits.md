@@ -14,6 +14,7 @@ configuration, results and failure handling.
 | Usage and cost | Tokens retain normalized/reported quality and cost is estimated. Unknown is not zero. A retrospective threshold cannot bound an invoice for work already in flight. |
 | Memory | Host retention limits act after stock decoding. Upstream queues/materialization and caller-retained history have their own allocations. |
 | Streaming | Deltas are provisional. Every enumeration starts work; a suspended continuation remains caller-owned until resumed or halted. |
+| Guardrails | Output checks govern final delivery. Trusted stream previews and histories can contain rejected content. An output trip cannot undo confirmed effects. Frame3 supports root input only. Composition and Flow support tool stages, whose rejection or settlement can certify a failed step. |
 | Cancellation | Framework-owned tasks can close; arbitrary callbacks and external effects cannot be rolled back. |
 | Checkpoints | Confirmed data is durable only according to the Store. ETS is ephemeral, and failed saves block mutations until storage retry succeeds. |
 | External effects | Timeouts, owner loss or lost acknowledgement can leave outcomes uncertain. Recovery requires host reconciliation; approval is not universal exactly-once execution. A cancelled external deferral stays uncertain until its result is supplied. |

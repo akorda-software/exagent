@@ -202,7 +202,8 @@ defmodule ExAgent.Run.Output do
 
     with {:ok, data} <- validation,
          {:ok, data} <- check_output(data, state),
-         {:ok, data} <- output_function(branch, data, state) do
+         {:ok, data} <- output_function(branch, data, state),
+         :ok <- guard_output(data, state) do
       parts = [
         %Part.ToolReturn{tool_name: call.tool_name, content: "ok", tool_call_id: id}
         | Enum.map(siblings, &stub_return/1)
@@ -247,6 +248,9 @@ defmodule ExAgent.Run.Output do
 
       {:reject, reason} ->
         reject(state, call, siblings, "the output function", reason)
+
+      {:guard_failed, reason} ->
+        reject(state, call, siblings, "a guardrail", reason)
 
       {:stop, reason} ->
         Run.fail(state, reason)
@@ -341,10 +345,27 @@ defmodule ExAgent.Run.Output do
 
   defp accept_output(output, state) do
     case check_output(output, state) do
-      {:ok, output} -> Run.succeed(output, state)
-      {:error, message} -> retry_or_fail(state, message)
-      {:fail, reason} -> Run.fail(state, {:output_validation_failed, reason})
-      {:stop, reason} -> Run.fail(state, reason)
+      {:ok, output} ->
+        case guard_output(output, state) do
+          :ok -> Run.succeed(output, state)
+          {:guard_failed, reason} -> Run.fail(state, reason)
+        end
+
+      {:error, message} ->
+        retry_or_fail(state, message)
+
+      {:fail, reason} ->
+        Run.fail(state, {:output_validation_failed, reason})
+
+      {:stop, reason} ->
+        Run.fail(state, reason)
+    end
+  end
+
+  defp guard_output(output, state) do
+    case ExAgent.Run.Capabilities.check_guardrails(state, :output, output) do
+      :ok -> :ok
+      {:error, reason} -> {:guard_failed, reason}
     end
   end
 

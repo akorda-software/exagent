@@ -11,6 +11,10 @@ defmodule ExAgent.Capability do
 
   ## Package
 
+    * `guardrails(cap)` — a list of `ExAgent.Guardrail` values, in policy
+      order. Like inventory, this declaration must be pure and stable. The
+      runtime checks the effective value outside the mutable hook chain.
+
     * `tools(cap)` — function tools the capability contributes. `ExAgent.new/1`
       resolves them once into the agent's inventory, after the agent's own
       `:tools` and in capability order. An identical tool is kept once; another
@@ -138,6 +142,7 @@ defmodule ExAgent.Capability do
   @type t :: module() | struct()
 
   @callback tools(cap :: t()) :: [Tool.t()]
+  @callback guardrails(cap :: t()) :: [ExAgent.Guardrail.t()]
   @callback settings(cap :: t()) :: keyword()
   @callback instructions(cap :: t(), RunContext.t()) :: nil | String.t() | [String.t()]
   @callback before_model_request(cap :: t(), ModelRequest.t(), RunContext.t()) ::
@@ -152,6 +157,7 @@ defmodule ExAgent.Capability do
               {:ok, Part.ToolReturn.t()} | {:error, term()}
 
   @optional_callbacks tools: 1,
+                      guardrails: 1,
                       settings: 1,
                       instructions: 2,
                       before_model_request: 3,

@@ -46,6 +46,13 @@ defmodule ExAgent.RunEvent do
   def element(%__MODULE__{type: :run_step_started, step: step}),
     do: {:run_step_started, %{step: step}}
 
+  def element(%__MODULE__{
+        type: :guardrail_tripped,
+        step: step,
+        data: %{name: name, stage: stage}
+      }),
+      do: {:guardrail_tripped, %{name: name, stage: stage, step: step}}
+
   def element(%__MODULE__{type: type, step: step, data: %{text: text}})
       when type in [:text_delta, :thinking_delta],
       do: {type, %{step: step, text: text}}

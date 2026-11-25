@@ -152,6 +152,7 @@ defmodule ExAgent do
     opts = ExAgent.Skills.expand(opts)
     capabilities = Keyword.get(opts, :capabilities, [])
     Config.capabilities!(capabilities)
+    ExAgent.Run.Capabilities.guardrails!(capabilities)
 
     model =
       case Keyword.fetch!(opts, :model) do
@@ -483,6 +484,7 @@ defmodule ExAgent do
   | `:tool_call_started` | `step`, `call` (the validated, authorized `%Part.ToolCall{}`), `args_source` (`:model` or `:reviewer`) |
   | `:tool_call_finished` | `step`, `return` (`%Part.ToolReturn{}`), `duration_ms`, `duration_measured` |
   | `:tool_data` | `step`, `tool_call_id`, `tool_name`, `part_id`, `name`, `data`, `transient` (from `ExAgent.RunContext.emit/4`) |
+  | `:guardrail_tripped` | `step`, `name`, `stage` (the terminal is `{:error, %ExAgent.RunError{}}`) |
   | `:approval_requested` | `continuation`, `pending` (identifiers of approvals and deferred calls) |
   | `:run_step_finished` | `step`, `outcome` (`:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`) |
   | `{:child, lineage, element}` | a child's element with its `run_id`, `parent_run_id` and `root_run_id` (only with `child_events: :all`) |

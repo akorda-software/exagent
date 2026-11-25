@@ -43,6 +43,7 @@ defmodule ExAgent.Event do
       :tool_call_delta · :model_response · :tool_call_started
       :tool_call_finished · :tool_data · :approval_requested
       :run_step_finished · :run_finished · :run_paused · :run_failed
+      :guardrail_tripped
 
   With `child_events: :all`, the elements of a child started with
   `ExAgent.run_child/4` arrive as Events of the same types whose
@@ -229,6 +230,7 @@ defmodule ExAgent.Event do
   |---|---|---|
   | `:run_started` | `run_id root_run_id parent_run_id attempt_id prompt` | `prompt` |
   | `:run_step_started` | `step` | — |
+  | `:guardrail_tripped` | `step name stage` | — |
   | `:text_delta`, `:thinking_delta` | `step text` | `text` |
   | `:tool_call_delta` | `step index name fragment` | `fragment` |
   | `:model_response` | `step response` (`ExAgent.Message.to_json/1` of the effective response) | `response` |
@@ -252,6 +254,8 @@ defmodule ExAgent.Event do
   end
 
   def payload(:run_step_started, data), do: Map.take(data, [:step])
+
+  def payload(:guardrail_tripped, data), do: Map.take(data, [:name, :stage, :step])
 
   def payload(type, data) when type in [:text_delta, :thinking_delta],
     do: Map.take(data, [:step, :text])
@@ -343,6 +347,9 @@ defmodule ExAgent.Event do
 
   defp strip(%__MODULE__{type: :approval_requested} = event),
     do: %{event | payload: payload(:approval_requested, event.payload)}
+
+  defp strip(%__MODULE__{type: :guardrail_tripped} = event),
+    do: %{event | payload: payload(:guardrail_tripped, event.payload)}
 
   defp strip(%__MODULE__{type: :approval_decided} = event),
     do: %{event | payload: payload(:approval_decided, event.payload)}

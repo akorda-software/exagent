@@ -809,6 +809,7 @@ progress made so far. Its reasons, grouped by cause:
 | Output | `{:invalid_output_schema, errors}`, `:invalid_output_configuration`, `{:output_validation_failed, reason}`, `{:output_retries_exhausted, error}` |
 | Tool execution | `{:tool_execution_failed, name, reason}`, `{:tool_retries_exhausted, name, error}`, `{:tool_approval_failed, name, cause}`, `{:tool_admission_timeout, name}`, `{:invalid_tool_result, name, reason}` |
 | Capabilities | `{:capability_failed, module, hook, reason}`; see `ExAgent.Capability` |
+| Guardrail decision | `{:guardrail_tripped, name, stage, info}`; see `ExAgent.Guardrail` |
 | Persisted continuation | `:invalid_continuation_configuration`, `:continuation_conflict`, `:model_continuation_preflight_required` (a model without `validate_resume/4`), `:invalid_model_continuation_preflight` (the callback raised or returned outside its contract) and store errors |
 | Composition and Flow | Invalid workflow options raise `ArgumentError`. Invalid delegate loader results give `:invalid_delegation_definition`. |
 | Anything else | `{:execution_failed, exception}` |
