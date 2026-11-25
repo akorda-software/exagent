@@ -13,6 +13,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Ensayo de adopción (ola 9).** Corregidos el diagnóstico del códec y el
+  terminal JSON de salida Ecto. Guías y skills cubren admisión, reanudación,
+  Jobs por ámbito y memoria. Evidencia en `server_history_page_test.exs`,
+  `event_test.exs`, `continuation_server_test.exs` y el harness con
+  `documentation_probe.exs` y `examples/supervised_approval.exs`. El ejemplo
+  reactiva el dueño con ETS y TestModel locales.
+
 - **Guiones de streaming (ola 8, punto 7).** Implementado `Models.Test.stream/2`.
   Evidencia en `test_model_stream_test.exs`, `steering_test.exs`, el LiveView
   generado y `examples/stream_failure.exs`. Los timeouts son simulados.

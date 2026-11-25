@@ -5,11 +5,10 @@ defmodule ExAgent.Jobs do
   A long tool call normally blocks the run until it returns, and is killed by the
   tool timeout. With `ExAgent.Jobs`, the tool returns a job ID as soon as the
   store acknowledges the start. The model can keep working, or talking to the user, and
-  later read the result with `job_status`/`wait_job`. Inside an `ExAgent.Server`
-  the finished job can also send its result to the conversation as a new message,
-  which starts a new turn.
+  later read the result with `job_status` or `wait_job`. A finished job can
+  submit a host `ExAgent.Message.Part.JobNotice` to start a new Server turn.
 
-  Start a job store in your supervision tree:
+  Supervise a distinct Jobs process for each application scope:
 
       children = [{ExAgent.Jobs, name: MyApp.Jobs}]
 
@@ -27,8 +26,9 @@ defmodule ExAgent.Jobs do
 
       ExAgent.new(model: model, tools: [research, crawl | ExAgent.Jobs.tools(MyApp.Jobs)])
 
-  `tools/2` returns `job_status`, `wait_job` and `cancel_job` for the model.
-  Job failure details reach the model through the query tools.
+  `tools/2` binds `job_status`, `wait_job` and `cancel_job` to the supplied
+  Jobs process. Use the notice's job ID to read the result or failure details
+  from that process.
   Unexpected interruptions report the category and ask the reader to check
   for effects before repeating the work. A background agent's run failure
   contributes a diagnostic category and, for provider errors, its provider
@@ -306,8 +306,9 @@ defmodule ExAgent.Jobs do
   Turn a tool into one that runs in the background.
 
   The tool name must be valid UTF-8 when building the wrapper.
-  The callback must take two arguments with `takes_ctx: true` and one with
-  `takes_ctx: false`. An invalid callback or flag raises `ArgumentError`.
+  Set `takes_ctx` on `ExAgent.Tool.new/1`. With `true` the callback takes
+  context and arguments. With `false` it takes only the arguments. An
+  invalid callback or flag raises `ArgumentError`.
   The returned tool keeps the name and argument schema; its description says
   that it returns a job id. Options: `:jobs` (required), `:timeout` (defaults to
   the tool's own `timeout`, then to the store's) and `:notify`, a

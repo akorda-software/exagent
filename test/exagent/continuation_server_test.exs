@@ -469,6 +469,16 @@ defmodule ExAgent.ContinuationServerTest do
       end
     end
 
+    for key <- [:dump, :load] do
+      config = update_in(config().model_codec, &Map.delete(&1, key))
+
+      assert_raise ArgumentError,
+                   "invalid Server option :continuation: :model_codec is missing #{inspect(key)}",
+                   fn ->
+                     Server.start_link(Keyword.put(base, :continuation, config))
+                   end
+    end
+
     assert {:ok, server} = Server.start_link(Keyword.put(base, :continuation, config()))
     GenServer.stop(server)
   end

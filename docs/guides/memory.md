@@ -42,6 +42,37 @@ You can also install the tool through `Memory.capability/2`. With the default
 `view` puts the note in a tool return in the conversation history. Each view
 spends a tool call, and the model needs another request to use the result.
 
+Script a memory read with `Models.Test` and check the tool return.
+
+```elixir
+alias ExAgent.{Memory, Models.Test}
+alias ExAgent.Message.Part.{ToolCall, ToolReturn}
+
+scope = "delivery-test-#{System.unique_integer([:positive])}"
+{:ok, _} =
+  Memory.update(:ets, scope, fn _files ->
+    {:ok, %{"/memories/delivery.md" => "Delivery moved to Friday."}}
+  end)
+
+memory = Memory.tool(:ets, scope: scope, read_only: true)
+read = %ToolCall{
+  tool_name: "memory",
+  tool_call_id: "delivery-note",
+  args: %{"command" => "view", "path" => "/memories/delivery.md"}
+}
+
+model = %Test{script: [{:tool_calls, [read]}, "I'll check on Friday."]}
+agent = ExAgent.new(model: model, tools: [memory])
+{:ok, %{status: :succeeded, new_messages: messages}} = ExAgent.run(agent, "Read the delivery note.")
+
+[note] = for message <- messages,
+  %ToolReturn{tool_name: "memory", status: :succeeded, content: content} <- message.parts,
+  do: content
+
+true = note =~ "Delivery moved to Friday."
+:ok = Memory.clear(:ets, scope)
+```
+
 ## Start with the memory already loaded
 
 If the host trusts **every writer of a scope to supply system instructions**,

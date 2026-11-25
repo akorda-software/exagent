@@ -109,6 +109,57 @@ defmodule DocumentationProbe do
     end
   end
 
+  test "runtime and tool references in the guides and skills resolve to exports" do
+    guides =
+      ~w(usage-rules.md docs/guides/runtime-and-events.md docs/guides/durability-and-approvals.md
+         docs/guides/tools-and-output.md docs/guides/memory.md)
+      |> Enum.map(&Path.join(@root, &1))
+
+    skills = Path.wildcard(Path.join(@root, "skills/*/SKILL.md"))
+
+    qualified =
+      ~r/`(ExAgent(?:\.[A-Z]\w*)*|AgentSupervisor|Server|Conversations|Jobs(?:\.Durable)?|Memory|Tool)\.([a-z_]\w*[!?]?)\/(\d+)`/
+
+    for file <- guides ++ skills do
+      source = File.read!(file)
+
+      for [reference, name, function, arity] <- Regex.scan(qualified, source) do
+        module =
+          if String.starts_with?(name, "ExAgent"),
+            do: Module.concat([name]),
+            else: Module.concat(ExAgent, name)
+
+        assert_exported!(module, function, arity, file, reference)
+      end
+
+      if Path.basename(Path.dirname(file)) == "exagent-server" do
+        for [reference, function, arity] <- Regex.scan(~r/`([a-z_]\w*[!?]?)\/(\d+)`/, source) do
+          assert_exported!(ExAgent.Server, function, arity, file, reference)
+        end
+      end
+    end
+  end
+
+  test "run-agent skill names actual model settings" do
+    file = "skills/exagent-run-agent/SKILL.md"
+
+    row =
+      @root
+      |> Path.join(file)
+      |> File.stream!()
+      |> Enum.find(&String.starts_with?(&1, "| `:model_settings` |"))
+
+    assert row, "#{file} needs a model settings row"
+
+    keys = Regex.scan(~r/\b([a-z_]\w*):(?=[`,\s\]])/, row, capture: :all_but_first)
+    fields = %ExAgent.ModelSettings{} |> Map.from_struct() |> Map.keys() |> Enum.map(&to_string/1)
+    assert keys != [], "#{file} needs a model settings example"
+
+    for [key] <- keys do
+      assert key in fields, "#{file} cites unknown model setting #{key}"
+    end
+  end
+
   test "welcome and getting-started preserve results and stateful model progress" do
     {"a test response", _, diagnostics} =
       evaluate(block("docs/home.md", "## A small, working beginning"))
@@ -241,6 +292,7 @@ defmodule DocumentationProbe do
         )
 
       clean!(diagnostics)
+      assert_received {:exagent_event, %ExAgent.Event{type: :text_delta}}
     after
       ExAgent.AgentSupervisor.stop_agent(server)
     end
@@ -256,6 +308,23 @@ defmodule DocumentationProbe do
       end)
 
     assert printed == "Hello from Elixir"
+  end
+
+  test "runtime guide builds background and query tools for one Jobs process" do
+    {agent, bindings, diagnostics} =
+      evaluate(block("docs/guides/runtime-and-events.md", "## Run work in the background"),
+        namespace: "support",
+        conversation_id: "ticket-42",
+        research_agent: ExAgent.new(model: "test"),
+        model: "test"
+      )
+
+    assert %{id: MyApp.SupportJobs, start: {ExAgent.Jobs, :start_link, [options]}} =
+             Keyword.fetch!(bindings, :jobs_child)
+
+    assert options == [name: MyApp.SupportJobs, namespace: "support"]
+    assert Enum.map(agent.tools, & &1.name) == ~w(research crawl job_status wait_job cancel_job)
+    clean!(diagnostics)
   end
 
   test "checkpoint guide confirms data under the documented namespace" do
@@ -365,6 +434,14 @@ defmodule DocumentationProbe do
       assert_received {:looked_up, ^allowed}
       refute_received {:looked_up, _}
     end
+  end
+
+  test "memory guide scripts a view and checks its tool return" do
+    {:ok, bindings, diagnostics} =
+      evaluate(block("docs/guides/memory.md", "## Give an agent memory", 2))
+
+    assert Keyword.fetch!(bindings, :note) =~ "Delivery moved to Friday."
+    clean!(diagnostics)
   end
 
   test "a reviewed memory edit detects changed files when the form is saved" do
@@ -735,6 +812,15 @@ defmodule DocumentationProbe do
              )
 
     IO.puts("SYNTAX ONLY #{deps.file}:#{deps.line}: list-fragment prolog; package graph gate")
+  end
+
+  defp assert_exported!(module, name, arity, file, reference) do
+    Code.ensure_loaded!(module)
+
+    assert Enum.any?(module.__info__(:functions), fn {function, count} ->
+             Atom.to_string(function) == name and Integer.to_string(count) == arity
+           end),
+           "#{Path.relative_to(file, @root)} cites an undefined function #{reference}"
   end
 
   defp block(file, heading, ordinal \\ 1) do

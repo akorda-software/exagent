@@ -243,10 +243,10 @@ defmodule ExAgent.Server do
   @doc """
   Execute a run. Options are `:deps`, `:model_settings`, `:stream_text`,
   `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
-  `:approve`, `:observability`, `:trace_context`, `:message_history`, `:timeout`
-  and `:request_id`. Usage limits come from the agent definition. Explicit message_history
-  overrides accumulated context; run_id, on_event, on_progress and instruction
-  management belong to the Server.
+  `:approve`, `:observability`, `:trace_context`, `:message_history`, `:timeout`,
+  `:request_id` and `:idempotency_key`. Usage limits come from the agent definition.
+  Explicit `:message_history` overrides accumulated context. The Server owns
+  the run ID, event and progress callbacks, and instruction management.
 
   Jobs start a host turn with an explicit `ExAgent.Message.Part.JobNotice`.
   Ordinary text and multimodal prompts are user input. The Server never infers
@@ -263,8 +263,9 @@ defmodule ExAgent.Server do
   The Server may still complete the turn. A supplied `:request_id` lets the
   caller correlate its events after a timeout.
 
-  With an explicit `:idempotency_key`, returns the admission receipt immediately.
-  A retry with the same input returns the same receipt. See `receipt/2`.
+  With an explicit `:idempotency_key`, returns the admission receipt before
+  waiting for completion. A continuation Server claims it in the scoped Store.
+  A retry with the same key and input returns the same receipt. See `receipt/2`.
   """
   def chat(server, prompt, opts \\ []) do
     opts = request_options!(opts, @chat_options)
@@ -302,20 +303,22 @@ defmodule ExAgent.Server do
   end
 
   @doc """
-  Submit a turn and return its request ID after admission.
+  Submit a turn and acknowledge admission before waiting for completion.
 
-  Options are those of `chat/3` except `:timeout`: admission is answered without
-  Store IO, except on a continuation Server without `:idle_timeout` that is
-  paused, blocked or reset-required. That one reads its fence first and returns
-  `{:error, :superseded}` (and stops) when another writer advanced the
-  conversation. A missing `:request_id` is generated before sending, so a call that
+  Accepts the options of `chat/3` except `:timeout`. The reply contains the request
+  ID, or with `:idempotency_key`, the admission receipt with the reserved run and
+  request IDs. A continuation Server claims the keyed receipt in the scoped Store
+  before admission. With an infinite `:idle_timeout`, a paused, blocked or
+  reset-required continuation Server reads its fence before admitting a queued
+  turn. It stops and returns `{:error, :superseded}` if another writer advanced
+  the conversation.
+
+  A missing `:request_id` is generated before sending, so a call that
   exits without a reply returns `{:error, {:delivery_unconfirmed, request_id}}`
   and the caller can correlate the turn's events. `{:error, :unavailable}` means
   the request was never read: no process had that pid or name, or the owner
   stopped before reading it. An invalid `:request_id` returns
   `{:error, :invalid_request_id}` without sending.
-  With `:idempotency_key`, a continuation Server claims its Store receipt
-  before admission. The reply contains the reserved run and request IDs.
   """
   def send_message(server, prompt, opts \\ []), do: submit(server, :send_message, prompt, opts)
 
@@ -547,11 +550,14 @@ defmodule ExAgent.Server do
 
   @doc """
   Resume the pending logical run with fresh host deps/options in a new owned worker.
-  Options are those of `chat/3` except `:message_history` and `:request_id`:
-  the run keeps its persisted history and request id. `:timeout` defaults to
-  `:infinity`. If the call exits without a reply, returns
-  `{:error, :result_unconfirmed}`. Check the persisted continuation for the
-  current outcome before resuming again.
+  Options are `:deps`, `:model_settings`, `:stream_text`, `:tool_call_deltas`,
+  `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`,
+  `:permissions`, `:observability`, `:trace_context` and `:timeout` (`:infinity`
+  by default). Use `decide/4` for approval. The run keeps its persisted
+  history and request ID. New admissions use `:idempotency_key`.
+
+  If the call exits without a reply, returns `{:error, :result_unconfirmed}`.
+  Check the persisted continuation for the current outcome before resuming again.
   """
   def resume(server, opts \\ []) do
     opts = request_options!(opts, @resume_options)
@@ -748,11 +754,21 @@ defmodule ExAgent.Server do
 
     case ExAgent.Continuation.Writer.config(config |> Map.put(:store, store) |> Map.put(:id, id)) do
       {:ok, config} -> config
-      {:error, reason} -> invalid!(:continuation, "is invalid (#{inspect(reason)})")
+      {:error, reason} -> invalid!(:continuation, continuation_expectation(config, reason))
     end
   end
 
   defp continuation!(_, _, _), do: invalid!(:continuation, "must be nil or a map")
+
+  defp continuation_expectation(%{model_codec: codec}, :invalid_continuation_configuration)
+       when is_non_struct_map(codec) and not is_map_key(codec, :dump),
+       do: ":model_codec is missing :dump"
+
+  defp continuation_expectation(%{model_codec: codec}, :invalid_continuation_configuration)
+       when is_non_struct_map(codec) and not is_map_key(codec, :load),
+       do: ":model_codec is missing :load"
+
+  defp continuation_expectation(_, reason), do: "is invalid (#{inspect(reason)})"
 
   defp invalid!(key, expectation),
     do: raise(ArgumentError, "invalid Server option #{inspect(key)}: #{expectation}")

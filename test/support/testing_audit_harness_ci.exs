@@ -25,6 +25,7 @@ commands =
       {"c0", "mix",
        ["run", "test/support/consolidation_probe.exs", "--json", Path.join(evidence, "c0.json")]},
       {"docs", "elixir", ["-pa", beam <> "/*/ebin", "test/support/documentation_probe.exs"]},
+      {"supervised_approval", "mix", ["run", "examples/supervised_approval.exs"]},
       {"r3", "elixir",
        [
          "-pa",

@@ -464,13 +464,15 @@ defmodule ExAgent.Event do
 
   It keeps `new_messages` (the run's own messages) and drops the whole history
   and the live model: read the conversation with `ExAgent.Server.history/1`.
-  If encoding the output fails, `:output` is `%{serialization_error: true}` and
-  `:output_text` is `nil`. Each message, pending response or usage field that
-  fails conversion is `nil`. The original result remains available to the caller.
+  Accepted Ecto output uses its custom Jason encoder or the Ecto embedded dump.
+  The embedded dump projection uses the run's payload byte limit. If projection
+  fails, `:output` is `%{serialization_error: true}` and `:output_text` is `nil`.
+  Each message, pending response or usage field that fails conversion is `nil`.
+  The original result remains available to the caller.
   """
   def result_payload(result) when is_map(result) do
     output = Map.get(result, :output)
-    projected = json_value(output)
+    projected = result_output_value(output, result)
 
     %{
       output: projected,
@@ -651,6 +653,26 @@ defmodule ExAgent.Event do
     _, _ -> nil
   end
 
+  defp result_output_value(output, %{status: :succeeded} = result) do
+    case ExAgent.OutputSchema.Adapter.dump(output) do
+      ^output ->
+        json_value(output)
+
+      dumped ->
+        limit = get_in(result, [Access.key(:retention), Access.key(:max_payload_bytes)])
+        limit = if ExAgent.Retention.limit?(limit), do: limit, else: %ExAgent{}.max_payload_bytes
+
+        case bounded_json(dumped, limit) do
+          {:ok, value} -> value
+          _ -> %{serialization_error: true}
+        end
+    end
+  catch
+    _, _ -> %{serialization_error: true}
+  end
+
+  defp result_output_value(output, _), do: json_value(output)
+
   defp preview_value(output) do
     output |> ExAgent.OutputSchema.Adapter.preview_dump() |> json_value()
   catch
@@ -660,19 +682,24 @@ defmodule ExAgent.Event do
   @doc false
   def preview_payload(step, output, limit) do
     value = ExAgent.OutputSchema.Adapter.preview_dump(output)
-    # A compact Decimal can expand by its exponent in Jason's normal notation.
-    # Reserve that space before encoding, including across nested fields.
-    decimal_budget(value, limit)
 
-    with {:ok, json} <- Jason.encode(%{step: step, output: value}),
-         true <- byte_size(json) <= limit,
-         {:ok, %{"output" => published}} <- Jason.decode(json, strings: :copy) do
+    with {:ok, %{"output" => published}} <- bounded_json(%{step: step, output: value}, limit) do
       {:ok, %{step: step, output: published}}
     else
       _ -> :omit
     end
   catch
     _, _ -> :omit
+  end
+
+  defp bounded_json(value, limit) do
+    # Reserve space for Decimal expansion in Jason's normal notation.
+    decimal_budget(value, limit)
+
+    with {:ok, encoded} <- Jason.encode_to_iodata(value),
+         true <- IO.iodata_length(encoded) <= limit do
+      encoded |> IO.iodata_to_binary() |> Jason.decode(strings: :copy)
+    end
   end
 
   defp decimal_budget(%{__struct__: Decimal, exp: exp}, left) when abs(exp) > left,

@@ -377,6 +377,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- `:run_finished` projects an accepted Ecto value to JSON. Read the object from
+  `payload.output`. A schema's custom Jason encoder still applies. The default
+  Ecto dump observes the run's payload byte limit. `Server.chat/3` returns the
+  original value. `Event.strip_content/2` clears the projected value.
+- When a Server's `:model_codec` map omits `:dump` or `:load`, its startup
+  `ArgumentError` names the missing field. Handle the exception by class or
+  update checks for the generic continuation error text.
+- The offline `examples/supervised_approval.exs` script restores a supervised
+  conversation, recovers its admission receipt and resumes the reserved run.
+  The documentation gate checks runtime API references and model setting names.
+
 - Job completions start a Server turn with `Message.Part.JobNotice` containing
   `job_id`, terminal `status` and `tool_name`. Bind `Jobs.tools/2` or
   `Jobs.Durable.tools/2` to the originating scope so the model can fetch

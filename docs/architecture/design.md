@@ -846,10 +846,11 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   `continuation` es la configuración de agente sin `:store` ni `:id` (los pone el Server).
   `child_spec/1` fija `agent_id` en la
   especificación (`restart: :transient`), así que un reinicio OTP conserva la identidad y genera `emitter_id` nuevo.
-- *Server: peticiones.* Base `deps model_settings stream_text tool_call_deltas estimate_cost deadline
+- *Server: peticiones.* Base `deps model_settings stream_text tool_call_deltas child_events estimate_cost deadline
   max_concurrent_requests permissions approve observability trace_context`. `chat/3` añade
-  `message_history timeout request_id`; `send_message/3` y `steer/3`, `message_history request_id`;
-  `resume/2`, `timeout`. Una opción que no corresponde a la función lanza `ArgumentError` en el llamante.
+  `message_history timeout request_id idempotency_key`. `send_message/3` y `steer/3` añaden
+  `message_history request_id idempotency_key`. `resume/2` acepta la base y `timeout`.
+  C7 usa `decide/4` para la aprobación. Una opción ajena a la función lanza `ArgumentError` en el llamante.
   - `chat/3` espera el turno (`:timeout`, `:infinity` por defecto). Devuelve `{:error, :busy}` si hay un run activo.
   - `send_message/3` y `steer/3` (frente de la cola) devuelven `{:ok, request_id}` al admitir. Superados
     `max_pending` o `max_pending_bytes` → `:queue_full`. `Server.stream/3` se retiró en 3.0: el texto
@@ -860,6 +861,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - Con `idempotency_key: {caducidad_utc_ms, id_cliente}`, los tres envíos devuelven
     el recibo de admisión con `run_id` reservado y `request_id`. `Server.receipt/2`
     lo consulta por conversación. Repetir la misma operación y entrada devuelve
+
     el recibo existente. Solo el ganador del alta puede encolar o iniciar el run.
     Los eventos de encolado y cancelación de un turno con clave proyectan el ID
     reservado en `run_id` y `root_run_id`.
@@ -870,6 +872,11 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     escritos se leen con su caducidad original. Un alta y una observación de
     `:idempotency_expired` avanzan la marca de reloj y podan recibos expirados
     de forma atómica. Un retroceso del reloj conserva el vencimiento observado.
+
+    el recibo existente. Los errores `:idempotency_conflict`, `:idempotency_expired`
+    y `:receipt_limit` conservan los efectos previos. C7 reclama el recibo en el
+    Store del ámbito. Solo el ganador del alta puede encolar o iniciar ese run.
+
 - *Server: controles.* `abort/2` cancela el trabajo actual (con continuación, también la pendiente) y
   `abort_run/3` solo el `run_id` activo (`:run_not_active`). También `set_model/3`, `reset/2`, `checkpoint/2`
   (reintenta solo el guardado: `:ok | {:error, %CheckpointError{}} | {:error, :busy}`), `pending/1`,
@@ -934,9 +941,11 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `:session`: `session_started session_paused session_resumed session_done session_closed participant_joined
     participant_left session_turn_changed shared_state_updated`.
 
-  Los terminales llevan `Event.result_payload/1` o `error_payload/1` (proyecciones JSON; si el encoder falla,
-  `output` es `%{serialization_error: true}`) y `payload.persistence`. `result_payload/1` conserva
-  `new_messages` y no lleva `messages` ni `steps`: la historia se lee con `history/1`.
+  Los terminales llevan `Event.result_payload/1` o `error_payload/1` y `payload.persistence`.
+  Una salida Ecto aceptada usa el encoder Jason del esquema o su dump embebido.
+  El dump se proyecta con el límite de bytes del payload. Un fallo de proyección deja
+  `%{serialization_error: true}` en `output`. `result_payload/1` conserva `new_messages`.
+  La historia completa se lee con `history/1`.
   - Contenido: los Events viven dentro de la frontera de confianza de la aplicación y llevan contenido
     completo (prompt, deltas, respuestas, args, resultados y outputs). `Event.strip_content/1` lo pone a
     `nil` según la columna de contenido del catálogo, una cláusula por tipo; un tipo desconocido pierde
@@ -1109,6 +1118,8 @@ reservadas y el `:continuation` del Server rechaza además `store` e `id`. Compo
 `kind: :composition`, `composition` y `on_writer`, y también rechazan claves desconocidas. `require_continuation` exige la capacidad
 `:atomic` y exactamente la durabilidad pedida. Si no, devuelve `:unsupported_store_capability`
 antes de cualquier efecto.
+Al configurar Server, el `ArgumentError` de `:continuation` identifica `:dump`
+o `:load` si falta en el mapa `:model_codec`. El diagnóstico usa solo los nombres de las claves.
 
 *Resultado del run.* `status: :paused` no es final. `continuation` es la referencia
 `%{version: 1, id, record_id, revision, run_id, attempt_id}`; `attempt_id` cambia en cada claim.
@@ -1415,6 +1426,8 @@ Oban desactivada. El menor plazo de C7 y del ID gobierna la espera. La poda
 borra el contenido y conserva la clave retirada para impedir su reutilización.
 
 *Jobs.* `start_link(name:, max_running: 8, max_finished: 256, max_result_bytes: 65_536 (≥256), timeout: 900_000)`.
+El host supervisa un proceso por ámbito y fija sus tools de envío y consulta a ese proceso.
+Para un dueño activo de Conversations, el destino del aviso es `Conversations.via/2`.
 `start(jobs, name, fun/0, notify: fn job -> _ end, timeout:)` devuelve `{:ok, Job}` o
 `{:error, :busy | :unavailable | {:delivery_unconfirmed, id}}`. `status/2` y `wait/3` devuelven
 `{:ok, Job}` o `{:error, :not_found | :unavailable}`, y `wait/3` acepta hasta 4 294 962 295 ms. `cancel/2` devuelve
@@ -1744,6 +1757,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Un límite por cantidad sigue permitiendo retener un slot durante años. Confiar en el prefijo de la clave para ampliar la ventana permitiría que un cliente se hiciera pasar por Jobs. Guardar la marca solo al admitir dejaba sin persistir vencimientos observados.
 - **Impacto y migración.** Generar claves nuevas con `Server.new_admission_key/1` o la función de Jobs, y manejar `:idempotency_expiry_out_of_range` al construirlas manualmente. Los recibos guardados restauran con su formato anterior, y los consumidores pueden correlacionar turnos en cola por el run del recibo. La plantilla valida la caducidad antes de restaurar una clave desde la URL.
 - **Evidencia.** Regresiones de Server y PostgreSQL 17.4 privado con carreras de admisión, reinicio del propietario y poda confirmada. El chat generado vuelve a consultar el recibo desde la URL. Los avisos restaurados pasan por los encoders stock de Anthropic, Gemini, OpenAI Responses y OpenRouter con respuestas offline.
+
+### 2026-11-25 — Salida Ecto en eventos y diagnóstico del códec de Server
+
+- **Problema.** `chat/3` devolvía el struct aceptado. Sin encoder propio, el terminal solo publicaba un fallo de serialización. Un `:model_codec` incompleto producía un diagnóstico genérico.
+- **Decisión.** Usar `OutputSchema.Adapter.dump/1` para la salida aceptada, como en el historial. Acotar los bytes del nuevo JSON antes de materializarlo. Nombrar la clave del códec ausente con un mensaje fijo de `ArgumentError`.
+- **Alternativas.** Pedir un encoder por aplicación duplicaría la política de proyección del historial. Generalizar el error del Writer a una tupla afectaría las APIs directas y Jobs.
+- **Impacto y migración.** Leer el objeto de `payload.output` en `:run_finished`. La redacción de eventos sigue limpiando ese campo. Si se parseaba el texto del error de arranque, reconocer el nuevo mensaje o manejar la excepción por su clase. Se conserva el sobre v2 y el formato de C7.
+- **Evidencia.** `server_history_page_test.exs` contrasta el struct, la página y JSON en ambas vías de exportación. `event_test.exs` cubre el límite. `continuation_server_test.exs` verifica los dos diagnósticos. El harness ejecuta las guías y `examples/supervised_approval.exs` offline.
 
 ### 2026-11-25 — Valor aceptado en la vista pública del Server
 

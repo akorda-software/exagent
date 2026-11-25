@@ -155,7 +155,7 @@ and the [offline queue example](../../examples/continuation_job.exs).
 | `:instructions` | `[]` | string, `fn ctx -> ... end` or a list of them; strings → system parts. |
 | `:tools` | `[]` | `[ExAgent.Tool.t()]`, usually `MyApp.Tools.tools()`. |
 | `:output` | `:text` | an Ecto schema module for structured output. |
-| `:model_settings` | `%{}` | `[max_tokens:, temperature:, cache:, ...]`. |
+| `:model_settings` | `%ExAgent.ModelSettings{}` | `max_tokens:`, `temperature:`, `top_p:`. [Configure prompt caching per provider](../../docs/guides/models-and-limits.md#cache-stable-prompt-prefixes). |
 | `:output_retries` | `1` | retries on output-validation failure. |
 | `:max_steps` | `50` | cap on model⇄tool iterations. |
 | `:tool_timeout` | `30_000` | ms per tool call. |

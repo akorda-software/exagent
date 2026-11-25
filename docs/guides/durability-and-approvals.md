@@ -173,6 +173,8 @@ returns `:unsupported_store_capability`.
 `:continuation` start option takes the same map without `:store` and `:id`,
 which come from the Server's `:store` and `:agent_id`. Supplying either key, or
 a key the Server sets for its runs, raises `ArgumentError` for `:continuation`.
+A `:model_codec` map missing `:dump` or `:load` names the missing key in that
+error.
 
 If a limit, deadline or provider quota refuses the first request of a claimed
 agent, inspect `RunError.reason` and `error.partial.continuation`. The record
@@ -186,6 +188,12 @@ branch for the current attempt can certify its admission refusal. The
 Writer also checks the step cursor, earlier effects and worker drain.
 
 ## Use persisted approval
+
+Run `EXAGENT_OFFLINE=1 MIX_ENV=test mix run examples/supervised_approval.exs`
+from the checkout. The example builds a Test model codec, submits a keyed
+turn, and reactivates the conversation before reading the receipt and review
+inbox. It approves the call, resumes the reserved run and prints both IDs.
+[Example source](https://github.com/akorda-software/exagent/blob/main/examples/supervised_approval.exs)
 
 A tool marked with `requires_approval: true` pauses for review even when
 the run's permissions allow its name. A deny still prevents dispatch. Restore

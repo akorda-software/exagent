@@ -4,7 +4,7 @@ description: >
   Use this skill when the user wants a long-lived, stateful, conversation-aware
   agent with the `exagent` Hex package (Layer 1): starting a supervised
   `ExAgent.Server` via `AgentSupervisor.start_agent/1`, preserving history and
-  usage across turns with `chat/3`/`send_message/3`/`stream/3`/`steer/2`/`abort/1`,
+  usage across turns with `chat/3`, `send_message/3`, `steer/3` and `abort/1`,
   subscribing to `ExAgent.Event` envelopes over `ExAgent.PubSub`, or handling
   backpressure (`:busy` / `:queue_full`). Triggers: agente stateful, agente con
   memoria, supervised agent, ExAgent.Server, chat send_message, events pubsub,
@@ -64,7 +64,7 @@ waiting for a terminal event. If the wait expires, check `Server.history/1` and
 `Server.health/1` before resubmitting because a tool may already have acted.
 [Subscribe before asynchronous admission](../../docs/guides/runtime-and-events.md#subscribe-before-asynchronous-admission)
 
-## `start_agent/1` / `start_link/1` options
+## `AgentSupervisor.start_agent/1` / `Server.start_link/1` options
 
 | key | default | notes |
 |---|---|---|
@@ -76,8 +76,11 @@ waiting for a terminal event. If the wait expires, check `Server.history/1` and
 | `:max_pending` | `8` | max queued async requests before `:queue_full`. |
 | `:metadata` | `%{}` | free-form map attached to every emitted event. |
 
-`chat/3`, `send_message/3`, `stream/3`, `steer/2` forward run options
+`chat/3`, `send_message/3` and `steer/3` forward run options
 (`:deps`, `:model_settings`, …) to `ExAgent.run/3`.
+With `idempotency_key:`, the reply is an admission receipt with reserved run
+and request IDs. C7 claims it in the scoped Store before returning it.
+[Recover an admission receipt](../../docs/guides/runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply)
 
 ## Concurrency model & backpressure
 
@@ -85,9 +88,8 @@ Runs execute in a **supervised task** (`ExAgent.TaskSupervisor`), so the GenServ
 stays responsive during long runs.
 
 - `chat/3` — synchronous; **refuses to start if busy** → `{:error, :busy}`.
-- `send_message/3` / `steer/2` — **enqueue** up to `max_pending`, then `{:error, :queue_full}`.
-- `stream/3` — async text streaming; `{:error, :busy}` if a run is in flight.
-- `steer/2` — places a high-priority follow-up at the **front** of the queue; it
+- `send_message/3` and `steer/3` enqueue up to `max_pending`, then return `{:error, :queue_full}`.
+- `steer/3` places a high-priority follow-up at the **front** of the queue. It
   does **not** mutate an HTTP request already in flight.
 - `abort/1` — cancels the in-flight run and emits `:server_request_cancelled`.
 
@@ -104,21 +106,20 @@ authorize replay after dispatch.
 
 ## Gotchas
 
-- **Without `pubsub: :local` (or a Phoenix adapter) you get no events** — the
-  default `PubSub.None` is a no-op. Async `send_message/3`/`stream/3` still *work*
-  but you'll never observe the result event.
+- Enable `pubsub: :local` or the Phoenix adapter to receive events from
+  `send_message/3`. The default `PubSub.None` is a no-op.
 - `chat/3` blocks the caller with **`:infinity` timeout** by default — fine for a
   GenServer-to-GenServer call, risky from a request handler; pass `timeout: ms` or
   use `send_message/3` + events.
 - History/usage/stateful-model are kept **in memory** in the Server process. To
   survive crashes/restarts, add `store:` (see `exagent-store`).
 - After a crash, the supervisor restarts the Server with a new PID. Address it
-  through its registered `:name`. Calling `start_agent/1` again with only the
+  through its registered `:name`. Calling `AgentSupervisor.start_agent/1` again with only the
   same `:agent_id` can create a second writer. [Register the conversation](../../docs/guides/runtime-and-events.md#start-a-conversation)
 - The Server **threads the updated model struct** between runs — so a scripted
   `%ExAgent.Models.Test{script: [...]}` advances through the script across chats.
-- `stream/3` runs the same agent loop as `chat/3`, including tools.
-  Its `:text_delta` events are provisional until the terminal event arrives.
+- `send_message/3` with `stream_text: true` publishes provisional `:text_delta`
+  events until the terminal arrives.
 
 ## Validation
 

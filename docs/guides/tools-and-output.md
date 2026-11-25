@@ -877,6 +877,11 @@ derives the schema and validates the result with the changeset. Invalid output
 can trigger corrective requests within the same run budget. Deliver the value
 from the **successful final result**, not a provisional delta.
 
+`Server.chat/3` returns the accepted struct. A `:run_finished` event carries
+its JSON projection in `payload.output`. The projection uses the schema's
+Jason encoder if defined and the Ecto embedded dump by default.
+[Event content and export](runtime-and-events.md#event-envelope-content-and-replay)
+
 For an invalid embedded field, the retry includes a path such as
 `["items", 1, "name"]`. This tells the model to correct the name on the
 second item. The error also carries the changeset's validation message.

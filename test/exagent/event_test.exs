@@ -103,6 +103,19 @@ defmodule ExAgent.EventTest do
   end
 
   describe "serialization" do
+    test "an expanded Ecto projection fits the run's JSON payload limit" do
+      output = %ExAgent.Test.DefaultOutput{name: String.duplicate("\n", 300), count: 1}
+      limit = 512
+      assert ExAgent.Retention.bytes(output) < limit
+
+      assert %{output: %{serialization_error: true}, output_kind: :structured, output_text: nil} =
+               Event.result_payload(%{
+                 output: output,
+                 status: :succeeded,
+                 retention: %{max_payload_bytes: limit}
+               })
+    end
+
     test "result fields fail independently when a JSON encoder exits" do
       fragment = Jason.Fragment.new(fn _ -> exit(:encoder_unavailable) end)
 

@@ -22,8 +22,8 @@ events. A one-shot `ExAgent.run/3` remains useful inside scripts and jobs.
 
 The application chooses a stable ID and obtains the namespace from authenticated
 application state. Do not derive authority from model text or convert arbitrary
-tenant names to atoms. `chat/3` is synchronous and returns `{:error, :busy}` while
-another run is active.
+tenant names to atoms. An unkeyed `chat/3` waits for the result. A fresh chat
+returns `{:error, :busy}` while another run is active.
 Server and Session validate their startup options before starting a process.
 A malformed list, an unknown or duplicate key, or an invalid value raises
 `ArgumentError` naming the key, never its value.
@@ -56,9 +56,8 @@ Reads with no effect, such as `Jobs.status/2`, report any missing reply as
 `chat/3` and `resume/2` return `{:error, :result_unconfirmed}` if the call exits
 without a reply. The turn may still be running or have completed. For `chat/3`, supply and
 keep a `:request_id` to correlate events, and check events or history before
-sending again. For `resume/2`, the request ID comes from the record, so it
-rejects a `:request_id` option. Read the record
-with `Continuation.get/2` and [recover an expired claim](durability-and-approvals.md#recover-uncertainty-explicitly)
+sending again. `Server.resume/2` uses the request ID from the record. Check the
+continuation with `Continuation.get/2` and [recover an expired claim](durability-and-approvals.md#recover-uncertainty-explicitly)
 before deciding whether to resume the same execution.
 
 For lazy local activation, supervise a named conversation manager and use a key
@@ -163,16 +162,24 @@ Each Server function accepts only the options that apply to it and raises
 
 | Function | Options besides the run options |
 | --- | --- |
-| `chat/3` | `:timeout` (`:infinity`), `:request_id`, `:message_history` |
-| `send_message/3`, `steer/3` | `:request_id`, `:message_history` |
+| `chat/3` | `:timeout` (`:infinity`), `:request_id`, `:message_history`, `:idempotency_key` |
+| `send_message/3`, `steer/3` | `:request_id`, `:message_history`, `:idempotency_key` |
 | `resume/2` | `:timeout` (`:infinity`) |
 | `abort/2`, `abort_run/3`, `set_model/3`, `reset/2` | only `:timeout` (5000 ms) |
 | `checkpoint/2` | only `:timeout` (`:infinity`) |
 
 The run options are `:deps`, `:model_settings`, `:stream_text`,
-`:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
-`:approve`, `:observability` and `:trace_context`. Admission does no Store IO,
-so submissions have no `:timeout`. Usage limits come from the agent definition.
+`:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`,
+`:max_concurrent_requests`, `:permissions`, `:approve`, `:observability` and
+`:trace_context`. Usage limits come from the agent definition. C7 records
+approval through `Server.decide/4` and rejects an `:approve` callback.
+
+Keyed submissions reply with the admission receipt before the turn finishes.
+A C7 Server claims the receipt in its scoped Store before returning it.
+An unkeyed asynchronous submission can also read the C7 fence while paused,
+blocked or reset-required if `:idle_timeout` is infinite. `send_message/3`
+and `steer/3` accept no `:timeout`. Resume uses the persisted history and
+rejects `:message_history`, `:request_id` and `:idempotency_key`.
 
 ## Read a conversation window
 
@@ -301,7 +308,7 @@ conversation_id = "docs-conversation"
 topic = Event.agent_topic(conversation_id, namespace)
 
 with :ok <- PubSub.subscribe(pubsub, topic),
-     {:ok, request_id} <- Server.send_message(server, "Continue asynchronously.") do
+     {:ok, request_id} <- Server.send_message(server, "Continue asynchronously.", stream_text: true) do
   receive do
     {:exagent_event, %Event{namespace: ^namespace, agent_id: ^conversation_id,
       request_id: ^request_id, type: type, payload: payload}}
@@ -399,7 +406,7 @@ to the state held in memory, and `error` describes a failed save as
 The payload reports the end of that attempt. By the time you read
 `Server.health/1`, the next queued request may already be running.
 
-`send_message/3` acknowledges **volatile queue admission**, not completed work.
+`send_message/3` acknowledges queue admission. Queued work lives in the Server.
 The Server admits up to `max_pending` queued requests, then returns
 `{:error, :queue_full}`.
 Server requests reject unknown and duplicate option keys before admission.
@@ -428,12 +435,14 @@ Lifecycle events leave this field `nil`, including `:session_started`,
 whose payload names the first participant. When exporting events to JSON,
 use integer or UTF-8 string IDs to preserve their identity across runtimes.
 
-For a terminal result, `payload.output_text` contains displayable text when
-the original output was a UTF-8 string. If a host value cannot be encoded,
-the event carries `%{serialization_error: true}` in `payload.output` and
-`nil` in `payload.output_text`. A failed conversion of history, pending
-response or usage leaves that field `nil`. The caller of `Server.chat/3`
-receives the original result, and `payload.persistence` describes the checkpoint.
+For a successful terminal, read displayable strings from `payload.output_text`
+and structured values from `payload.output`. Accepted Ecto output becomes
+JSON using its custom Jason encoder or, by default, its Ecto embedded dump.
+The embedded dump uses the run's payload byte limit.
+`Server.chat/3` still returns the struct. A failed projection leaves
+`%{serialization_error: true}` in `payload.output` and `nil` in `payload.output_text`.
+A failed conversion of history, pending response or usage leaves that field `nil`.
+`payload.persistence` describes the checkpoint.
 
 If event broadcasting fails, the Server or Session logs a warning and
 continues. If the bus restarted, subscribe again and refresh the authorized
@@ -527,8 +536,9 @@ carries `new_messages`, never the whole history: read it with
 broadcasts each event.
 
 Events carry content (prompts, deltas, responses, tool arguments and results,
-outputs) because they serve your own UI. Before an event leaves your trust
-boundary for logs or an external bus, pass it through
+outputs) because they serve your own UI. Within this boundary,
+`Jason.encode!/1` serializes the event with its projected payload.
+Before sending an event to logs or an external bus, pass it through
 `ExAgent.Event.strip_content/1`, which sets every content field to `nil` and
 empties the payload of an unknown type. An error's `reason` (in `:run_failed`,
 `:server_request_cancelled`, a nested outcome and `persistence.error`) is the UI
@@ -715,39 +725,57 @@ A long tool call blocks the run and is killed by its timeout. `ExAgent.Jobs`
 runs it as a supervised background job. Once the store acknowledges the
 start, the model receives a job ID and can keep working or answer the user.
 
+Supervise a distinct Jobs process per application scope. Use the same process
+for submissions and queries. This example uses the process for the authorized
+support scope. Give each scope its own child ID and process name.
+
 ```elixir
+alias ExAgent.{Conversations, Jobs, Tool}
 require Logger
 
-children = [{ExAgent.Jobs, name: MyApp.Jobs}, ...]
+key = {namespace, conversation_id}
+jobs = MyApp.SupportJobs
+jobs_child = Supervisor.child_spec({Jobs, name: jobs, namespace: namespace}, id: jobs)
 
 research =
-  ExAgent.Jobs.agent_tool(
-    jobs: MyApp.Jobs,
+  Jobs.agent_tool(
+    jobs: jobs,
     name: "research",
     description: "Research a topic in depth. Takes minutes.",
     agent: research_agent,
     notify: fn job, _ctx ->
-      with {:error, reason} <- ExAgent.Jobs.notify_server(MyApp.Chat, job) do
+      destination = Conversations.via(MyApp.Chats, key)
+
+      with {:error, reason} <- Jobs.notify_server(destination, job) do
         category = if is_atom(reason), do: reason, else: :admission_error
         Logger.warning("Notification for job #{job.id} returned #{category}")
       end
     end
   )
 
-crawl = ExAgent.Jobs.background(crawl_tool, jobs: MyApp.Jobs)
+crawl_tool = Tool.new(
+  name: "crawl",
+  parameters_json_schema: %{type: "object"},
+  takes_ctx: true,
+  call: fn ctx, args -> ctx.deps.crawl.(args) end
+)
 
-agent = ExAgent.new(model: model, tools: [research, crawl | ExAgent.Jobs.tools(MyApp.Jobs)])
+crawl = Jobs.background(crawl_tool, jobs: jobs)
+agent = ExAgent.new(model: model, tools: [research, crawl | Jobs.tools(jobs, max_wait_seconds: 15)])
 ```
 
-`Jobs.background/2` wraps a tool; set `takes_ctx: true` when its callback
-receives the run context. `Jobs.tools/2` adds `job_status`, `wait_job` and
-`cancel_job` for the model. Set `max_wait_seconds: 15` to cap each model wait
-at 15 seconds. Host calls to `Jobs.wait/3` take milliseconds. With `notify_server/2`, a finished job starts a new
-turn through the ordinary Server queue with the job ID as its `request_id`.
-The model receives a `%ExAgent.Message.Part.JobNotice{job_id: id, status: status, tool_name: name}`.
-It can call `job_status` or `wait_job` on the originating Jobs store to read the retained result
-or diagnostic. Bind these tools to the same application scope as the conversation. A live
-`wait_job` caller that receives the result first suppresses the notification.
+Set `takes_ctx: true` on `Tool.new/1` for a callback that takes context and
+arguments. Pass the tool to `Jobs.background/2`. `Jobs.tools/2` adds
+`job_status`, `wait_job` and `cancel_job`. The example caps each model wait at
+15 seconds. Host calls to `Jobs.wait/3` take milliseconds.
+
+`Conversations.via/2` addresses the active owner. Use `Conversations.ensure/2`
+first if delivery should reactivate an evicted conversation. `Jobs.notify_server/2`
+submits a turn with the job ID as its `request_id`. The run receives a
+`%ExAgent.Message.Part.JobNotice{job_id: id, status: status, tool_name: name}`.
+The model can call `job_status` with `%{"job_id" => id}` to fetch the retained
+result or diagnostic from the scoped Jobs process. A live `wait_job` caller
+that receives the result first suppresses the notification.
 Omit `:notify` to deliver results only by querying the job.
 
 Keep the `:notify` callback short and handle delivery errors inside it: Jobs
@@ -768,7 +796,7 @@ Jobs are volatile and bounded (`:max_running`, `:max_finished`,
 run that started it: that run's deadline, usage limits and cancellation do not
 apply. Permissions control submission and model queries independently. A query
 returns job output as ordinary untrusted tool data. For a
-dashboard, `ExAgent.Jobs.list(MyApp.Jobs, status: :running, limit: 10)` returns
+dashboard, `Jobs.list(jobs, status: :running, limit: 10)` returns
 `{:ok, jobs}` with up to ten active jobs, newest first, or `{:error, :unavailable}`. `ExAgent.Jobs` documents every return
 value, the timeout and result-encoding rules, and failure texts.
 

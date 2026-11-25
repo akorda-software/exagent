@@ -1,6 +1,6 @@
 defmodule ExAgent.ServerHistoryPageTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Guardrail, Message, Models.Test, Server, Session}
+  alias ExAgent.{Event, Guardrail, Message, Models.Test, Server, Session}
 
   test "all process reads tolerate an absent or suspended owner and validate timeout" do
     {:ok, server} = Server.start_link(agent: ExAgent.new(model: %Test{}))
@@ -255,7 +255,7 @@ defmodule ExAgent.ServerHistoryPageTest do
     server
   end
 
-  test "guarded pages encode the accepted Ecto output and apply the page byte limit" do
+  test "guarded pages and events project the accepted Ecto output" do
     alias ExAgent.Test.DefaultOutput
     guard = Guardrail.output("accept", fn _ -> :ok end)
     final = %DefaultOutput{name: String.duplicate("accepted", 20), count: 1}
@@ -276,7 +276,19 @@ defmodule ExAgent.ServerHistoryPageTest do
              Server.history_page(server, projection: :visible_text)
 
     assert is_binary(text)
-    assert Jason.decode!(text) == %{"name" => final.name, "count" => 1}
+    projected = %{"name" => final.name, "count" => 1}
+    assert Jason.decode!(text) == projected
+
+    assert {:ok, %{items: events}} = Server.events_since(server, nil)
+    assert [finished] = Enum.filter(events, &(&1.type == :run_finished))
+
+    assert %{output: ^projected, output_kind: :structured, output_text: nil} = finished.payload
+
+    assert %{"type" => "run_finished", "payload" => %{"output" => ^projected}} =
+             finished |> Jason.encode!() |> Jason.decode!()
+
+    assert %{"payload" => %{"output" => nil}} =
+             finished |> Event.strip_content() |> Jason.encode!() |> Jason.decode!()
 
     assert {:ok, %{items: [:omitted]}} =
              Server.history_page(server, projection: :visible_text, max_bytes: 64)
