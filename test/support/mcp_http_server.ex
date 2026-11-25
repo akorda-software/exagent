@@ -203,6 +203,15 @@ defmodule ExAgent.Test.MCPHTTPServer do
 
   defp respond(_socket, :disconnect), do: :ok
 
+  # Run a real Plug request on the connection worker. The listener stays
+  # available for the authenticated second POST of an elicitation exchange.
+  defp respond(socket, {:plug, fun}) do
+    case fun.(socket) do
+      :chunked -> :gen_tcp.send(socket, "0\r\n\r\n")
+      response -> respond(socket, response)
+    end
+  end
+
   defp respond(socket, {:stream, chunks, tail}) do
     :ok =
       :gen_tcp.send(

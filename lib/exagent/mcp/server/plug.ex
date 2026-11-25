@@ -11,16 +11,17 @@ if Code.ensure_loaded?(Plug.Conn) do
     authorization. Return a stable principal identifier as the actor. All
     operations, including cancellation and deletion, authenticate independently.
 
-    POST serves JSON responses. Notifications receive an empty 202. GET returns
+    Admitted tool calls stream JSON-RPC over SSE on POST. Discovery and
+    initialization return JSON. Notifications and approval replies receive 202. GET returns
     405 for an active session or a request without a session ID. An unknown
-    or other-principal session receives 404. This profile has no SSE,
-    server-initiated requests or resumable stream.
+    or other-principal session receives 404. Streams are ephemeral.
     DELETE closes the current session and stops its active calls.
     """
     @behaviour Plug
     import Plug.Conn
     alias ExAgent.{Options, Retention}
     alias ExAgent.MCP.{Protocol, Server}
+    alias ExAgent.MCP.Server.Exchange
 
     @impl true
     def init(opts) do
@@ -129,24 +130,7 @@ if Code.ensure_loaded?(Plug.Conn) do
            true <- byte_size(body) <= config.max_body_bytes,
            {:ok, ordered} <- Jason.decode(body, objects: :ordered_objects),
            {:ok, msg} <- Protocol.unique_objects(ordered) do
-        case Server.handle(config.server, sid, msg, actor) do
-          {:ok, next_sid, response} ->
-            conn = put_resp_header(conn, "mcp-protocol-version", Protocol.http_protocol_version())
-
-            conn =
-              if is_nil(sid) and next_sid,
-                do: put_resp_header(conn, "mcp-session-id", next_sid),
-                else: conn
-
-            case response do
-              nil -> send_resp(conn, 202, "")
-              %{"id" => nil, "error" => _} -> json(conn, 400, response)
-              _ -> json(conn, 200, response)
-            end
-
-          {:error, reason} ->
-            session_error(conn, reason)
-        end
+        dispatch(conn, config.server, sid, msg, actor)
       else
         {:error, status} when is_integer(status) ->
           send_resp(conn, status, "")
@@ -181,6 +165,125 @@ if Code.ensure_loaded?(Plug.Conn) do
 
     defp serve(conn, _, _, _), do: method_not_allowed(conn)
 
+    defp dispatch(conn, server, sid, %{"method" => "tools/call", "id" => id} = msg, actor) do
+      # Monitor the exact server instance. The alias drops late traffic if
+      # the socket closes or this Plug invocation returns.
+      owner = GenServer.whereis(server)
+
+      if owner do
+        stream = :erlang.monitor(:process, owner, [{:alias, :demonitor}])
+
+        try do
+          case Server.handle_stream(owner, sid, msg, actor, stream) do
+            {:stream, progress} ->
+              conn =
+                conn
+                |> version_header()
+                |> put_resp_content_type("text/event-stream")
+                |> send_chunked(200)
+
+              case write_progress(conn, progress, -1) do
+                {:ok, conn, last} -> stream(conn, stream, id, progress, last)
+                {:error, _} -> conn
+              end
+
+            other ->
+              respond(conn, sid, other)
+          end
+        after
+          Process.demonitor(stream, [:flush])
+          flush_stream(stream)
+        end
+      else
+        send_resp(conn, 503, "")
+      end
+    end
+
+    defp dispatch(conn, server, sid, msg, actor),
+      do: respond(conn, sid, Server.handle(server, sid, msg, actor))
+
+    defp respond(conn, sid, {:ok, next_sid, response}) do
+      conn = version_header(conn)
+
+      conn =
+        if is_nil(sid) and next_sid,
+          do: put_resp_header(conn, "mcp-session-id", next_sid),
+          else: conn
+
+      case response do
+        nil -> send_resp(conn, 202, "")
+        %{"id" => nil, "error" => _} -> json(conn, 400, response)
+        _ -> json(conn, 200, response)
+      end
+    end
+
+    defp respond(conn, _, {:error, reason}), do: session_error(conn, reason)
+
+    defp version_header(conn),
+      do: put_resp_header(conn, "mcp-protocol-version", Protocol.http_protocol_version())
+
+    defp stream(conn, ref, id, progress, last) do
+      receive do
+        {^ref, :message, msg} ->
+          case event(conn, msg) do
+            {:ok, conn} -> stream(conn, ref, id, progress, last)
+            {:error, _} -> conn
+          end
+
+        {^ref, :done, nil} ->
+          conn
+
+        {^ref, :done, response} ->
+          with {:ok, conn, _} <- write_progress(conn, progress, last),
+               {:ok, conn} <- event(conn, response),
+               do: conn,
+               else: (_ -> conn)
+
+        {:DOWN, ^ref, :process, _, _} ->
+          case event(
+                 conn,
+                 Server.error(
+                   id,
+                   Protocol.unconfirmed_effect_code(),
+                   "Server stopped. Outcome unconfirmed."
+                 )
+               ) do
+            {:ok, conn} -> conn
+            _ -> conn
+          end
+      after
+        if(progress, do: 250, else: :infinity) ->
+          case write_progress(conn, progress, last) do
+            {:ok, conn, count} -> stream(conn, ref, id, progress, count)
+            {:error, _} -> conn
+          end
+      end
+    end
+
+    defp flush_stream(ref) do
+      receive do
+        {^ref, _, _} -> flush_stream(ref)
+      after
+        0 -> :ok
+      end
+    end
+
+    defp write_progress(conn, nil, last), do: {:ok, conn, last}
+
+    defp write_progress(conn, progress, last) do
+      count = Exchange.count(progress)
+
+      if count > last do
+        with {:ok, conn} <- event(conn, Exchange.notification(progress, count)),
+             do: {:ok, conn, count}
+      else
+        {:ok, conn, last}
+      end
+    end
+
+    defp event(conn, msg),
+      do: chunk(conn, ["event: message\ndata: ", Jason.encode!(msg, maps: :strict), "\n\n"])
+
     defp method_not_allowed(conn),
       do: conn |> put_resp_header("allow", "POST, DELETE") |> send_resp(405, "")
 
@@ -189,7 +292,14 @@ if Code.ensure_loaded?(Plug.Conn) do
         conn
         |> get_req_header("accept")
         |> Enum.flat_map(&String.split(&1, ","))
-        |> Enum.map(&media_type/1)
+        |> Enum.flat_map(fn value ->
+          with {:ok, type, sub, params} <- Plug.Conn.Utils.media_type(String.trim(value)),
+               {q, ""} when q > 0 and q <= 1 <- Float.parse(Map.get(params, "q", "1")) do
+            [type <> "/" <> sub]
+          else
+            _ -> []
+          end
+        end)
 
       case get_req_header(conn, "content-type") do
         [value] ->

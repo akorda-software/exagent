@@ -41,7 +41,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Conversation checkpoints | `Store.ETS` or `Store.Postgres` | ETS is ephemeral. PostgreSQL requires the application's Repo and database lifecycle. |
 | Persisted approval | `Continuation`, a scoped Store, bindings and an authorizer | Approved boundaries can resume; uncertain external effects need explicit reconciliation. |
 | MCP tools | stdio or Streamable HTTP | HTTP requires an application-owned HTTP1-only Finch pool. |
-| Publish tools and agents | `ExAgent.MCP.Server`, optional `ExAgent.MCP.Server.Plug` | Revision 2025-06-18, JSON POST, principal-bound sessions, per-session call rate, byte-bounded discovery, structured results, cancellation and explicit unconfirmed effects. [MCP](mcp.md#publish-tools-and-agents) |
+| Publish tools and agents | `ExAgent.MCP.Server`, optional `ExAgent.MCP.Server.Plug` | Revision 2025-06-18, JSON and SSE on POST, content-free progress, opt-in client approvals, static resources and prompts, principal-bound sessions, quotas, cancellation and explicit unconfirmed effects. [MCP](mcp.md#publish-tools-and-agents) |
 | Traces | Native OpenTelemetry instrumentation and the optional ReqLLM bridge | The host owns SDK/exporter; content is off by default. |
 | Framework metrics | `ExAgent.Telemetry.metrics/0` with the optional `:telemetry_metrics` dependency | Counts and latency summaries for LiveDashboard and reporters, with bounded tags. |
 | Terminal observers | Capability `after_run/2` | Receives a result or run error per closed attempt, including durable pauses. Each observer has a separate process and a 250 ms budget. |

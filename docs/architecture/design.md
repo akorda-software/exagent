@@ -1559,6 +1559,7 @@ permisos y continuación.
 - `Restore` repone el texto que recibió el agente, aunque el fichero haya cambiado después.
 - MCP tiene cliente propio y no usa ExMCP ni Jido.MCP, para conservar los plazos, la incertidumbre y la integración con continuaciones.
 - El servidor `ExAgent.MCP.Server` procesa mensajes JSON-RPC decodificados y es dueño de sesiones y tareas. El Plug opcional añade autenticación por petición, validación de Origin, cabeceras de sesión y límites del cuerpo. Expone el catálogo estático por `tools/list` y `tools/call`, con schemas de objeto y el actor en `ctx.deps`. Un agente exportado ejecuta un run de una sola vez con sus límites de uso y el plazo de la llamada.
+- Un POST admitido de tool entrega SSE en el proceso de Plug. Un contador atómico por petición con token evita acumular eventos en el buzón y oculta su contenido. La elicitación requiere la opción del host y la capacidad del cliente. Una respuesta autenticada consume una decisión pendiente de su sesión. Los catálogos opcionales de recursos y prompts sirven texto estático con los mismos límites de páginas y de bytes.
 - Streamable HTTP es opt-in sobre un Finch de la app: sin redirects, reintentos de POST, GET espontáneo ni reanudación SSE.
 - Los bloques MCP no textuales se convierten en avisos, ni en payloads ni en rechazos, porque el efecto remoto ya ocurrió.
 - El binding usa referencias explícitas del host y no hashes de credenciales: permite rotarlas sin cambiar la huella y sin persistir secretos.
@@ -1602,6 +1603,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Progreso y aprobación en el POST de MCP
+
+- **Problema.** Una tool larga solo respondía al terminar y el endpoint rechazaba toda revisión humana.
+- **Decisión.** El POST de llamada admitida usa SSE con progreso numérico y respuesta final. El host puede delegar aprobación al humano del cliente con una decisión por desafío, actor y sesión. La petición original conserva el plazo, la cuota y el trabajador. Recursos y prompts se publican con texto estático declarado por el host.
+- **Alternativas.** Un GET persistente requeriría determinar qué conexión recibe cada decisión. Un callback de lectura o una raíz de filesystem añadirían autoridad y ejecución variable al catálogo.
+- **Impacto y migración.** Los consumidores HTTP deben leer el tipo de respuesta. El núcleo síncrono conserva su respuesta directa. La elicitación requiere activación explícita. Las decisiones viven hasta el cierre de la llamada, sin reanudación durable.
+- **Evidencia.** `server_exchange_test.exs` y `server_plug_test.exs` cubren aislamiento, cancelación, plazos, progreso y límites. El cliente Python oficial verifica el POST de aprobación durante la llamada, el resultado SSE y ambos catálogos por loopback.
 
 ### 2026-11-25 — Ecto opcional para schemas de salida
 

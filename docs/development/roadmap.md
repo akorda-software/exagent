@@ -218,7 +218,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | Guardrails de entrada, salida y tools | Hecho. `guardrail_test.exs` y restauración publicada prueban el contrato síncrono, stream, delegación y los subconjuntos durables de Frame3/10/11. Sin modo especulativo. |
 | Resultados por referencia y edición de contexto | Implementados. ETS por run con TTL y cuotas, lectura/grep, Frame3/10/11 y limpieza previa a Summary con ahorro estimado. Evidencia offline en `tool_result_store_test`, `tool_result_restore_test` y `compaction_test`. Pendiente: recuperación ante overflow de proveedor. |
 | N1 Documentación normalizada | hecho |
-| Servidor MCP (ola 3) | Implementado: tools y agentes por JSON/Plug, sesiones ligadas al actor, cancelación, plazos y límites. Pruebas de núcleo/Plug, cliente ExAgent y cliente Python oficial 2.2.0 por loopback y compilación sin Plug. Pendientes: elicitación y SSE de servidor. |
+| Servidor MCP (olas 3 y 5) | Implementados tools y agentes por POST/SSE, progreso numérico, aprobación opt-in ligada al actor y la sesión, recursos y prompts estáticos. Evidencia en `server_exchange_test.exs`, `server_plug_test.exs` y sonda Python oficial 2.2.0 con aprobación y lectura por loopback. Sesiones locales sin reanudación del stream. |
 | K0 Retirada de legado | hecho |
 | N2 Higiene del código | hecho |
 | K1 Frontera de configuración | hecho (callbacks de streaming en `deps` retirados en K5) |
@@ -792,7 +792,7 @@ los formularios con dos reinicios. Queda fuera del gate offline porque descarga
 dependencias y arranca PostgreSQL. F1.4 sustituyó la receta LiveView por el chat generado y su perfil
 `gen-live` (evidencia en F1). Fuera de alcance (3.x): `notify_model`, editar en Frame10/11,
 diferidas en Composition/Flow, `Tool.new(kind: :external)`, `Tools.ask_user/1`,
-`expires_at` por solicitud, `decide_many` y elicitación MCP.
+`expires_at` por solicitud, `decide_many` y aprobación MCP durable. La ola 5 implementa elicitación durante una llamada viva.
 
 **Evidencia:** `continuation_decisions_test.exs` (C3a: manipular
 `decision.args` sin y con digest falla antes de IO, bytes intactos; C3b: lote

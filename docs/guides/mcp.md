@@ -66,8 +66,12 @@ authentication, and a present Origin must match an allowed origin exactly.
 - The server negotiates revision `2025-06-18` through `initialize`. Clients
   send the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version`
   on subsequent requests. Send `notifications/initialized` before listing or
-  calling tools. POST accepts one JSON-RPC message and returns JSON or an empty
-  202 for notifications. GET returns 405 for an active session or a request
+  calling tools. POST accepts one JSON-RPC message. Include both
+  `application/json` and `text/event-stream` in Accept. An admitted
+  `tools/call` opens a chunked SSE response. Each `message` event carries one
+  JSON-RPC envelope, including the final response with the caller's ID.
+  Initialization, discovery and pre-admission errors return JSON. Notifications
+  and accepted elicitation replies receive an empty 202. GET returns 405 for an active session or a request
   without a session ID. A presented unknown or other-actor ID receives 404.
   DELETE stops the session's calls.
 - Sessions expire after `:session_ttl` milliseconds from creation. The default
@@ -93,16 +97,18 @@ authentication, and a present Origin must match an allowed origin exactly.
   for soft truncation. A preview that no longer satisfies the output schema
   produces an error.
 - `{:tool_error, text}`, a model retry, invalid tool arguments, a hook denial
-  or a required human approval return `isError: true`. An unknown tool or
+  or a missing human approval return `isError: true`. An unknown tool or
   malformed `tools/call` uses JSON-RPC `-32602`. A failed result hook,
   withheld confirmed result or result schema mismatch returns `-32603`.
   ExAgent reserves `-32004` for an unconfirmed outcome, including deferral,
   a tool reporting uncertainty, worker loss, or a deadline after admission.
-  Session expiry completes each in-flight request with its ID and this code.
+  A deadline or session expiry while waiting for elicitation ends the call
+  before invocation with `-32603`.
   Reconcile possible external effects before issuing another request.
 - `:max_calls` (32) bounds in-flight workers. An exclusive tool runs alone.
   Each session also admits up to `:max_calls_per_minute` (default 120) per
-  fixed 60-second window. Only admitted workers consume this quota. A new
+  fixed 60-second window. Admitted tool workers and successful resource or
+  prompt reads consume this quota. A new
   session has a fresh quota. For limits across sessions or replicas, enforce
   the actor's quota in the host Plug. Saturation of either limit returns
   `-32000` immediately. The shorter of the server
@@ -115,10 +121,65 @@ authentication, and a present Origin must match an allowed origin exactly.
   A result with its own Jason encoder uses that encoder. A plain Ecto
   schema uses its embedded JSON field dump.
 - Send `notifications/cancelled` with the original `requestId` to stop
-  the matching worker. Cancellation acknowledges both HTTP calls without a
-  JSON-RPC result. Disconnect alone leaves the call running until its deadline.
-  Session state is local and ephemeral. SSE, elicitation and durable resumption
-  are outside this profile. The byte limits bound host retention after decoding.
+  the matching worker. Its POST stream ends without a final result, and the
+  cancellation POST receives 202. Disconnect alone leaves the call running
+  until its deadline. Session state is local and ephemeral. The byte limits
+  bound host retention after decoding.
+
+### Progress during a call
+
+Send a string or integer in `params._meta.progressToken` to receive
+`notifications/progress` on that call's POST stream. The count advances when
+the tool starts execution, an exported agent starts a model step, or a tool
+calls `ExAgent.RunContext.emit/4`. Only the token and count cross the wire.
+For example, after finishing a unit of work a tool can call
+`ExAgent.RunContext.emit(ctx, "item_processed", %{})`. The stream samples a
+counter every 250 ms and before returning the result, so one notification may
+cover several milestones. A tool blocked on I/O may have no new milestones.
+
+### Ask the client's user to approve a tool
+
+Set `elicitation: true` on the supervised server **only when the authenticated
+client is trusted to act as the human approver**. The server accepts the decision
+from that client. It cannot independently verify that a human saw the form.
+Both `:ask` and `Tool.requires_approval` use this option after argument
+validation and tool-input guardrails. A `:deny` rule always denies.
+
+The client must advertise form elicitation at initialization. While the
+original POST is open, the server sends `elicitation/create` with a fresh
+request ID, the tool name, caller-supplied arguments and a required boolean
+field named `approve`. The client posts the JSON-RPC response separately
+with the same session and credentials. Only action `accept` with
+`content.approve` equal to JSON `true` authorizes one invocation. A decline,
+cancellation, error, missing capability or rewritten arguments denies it.
+Argument rewrites may contain host-only data, so the server withholds those
+values. Each approval occupies a call slot and shares the call deadline.
+This applies to the exported tool itself. The agent's inner permissions
+remain under its own run policy. For reviews that must survive a restart,
+use a host-owned continuation. The stock ExAgent MCP client handles SSE
+results and leaves remote human approval disabled.
+
+### Publish static resources and prompts
+
+Configure read-only text resources and ready-to-use prompts on the same server.
+Every authorized session on this catalogue can read their complete contents.
+
+```elixir
+{:ok, server} = ExAgent.MCP.Server.start_link(
+  tools: [],
+  resources: [%{uri: "memo:checklist", name: "Checklist", text: "Confirm scope."}],
+  prompts: [%{name: "review", messages: [%{role: "user", text: "Review the checklist."}]}]
+)
+```
+
+Nonempty catalogues advertise `resources` or `prompts` during initialization.
+`resources/list` and `prompts/list` paginate like tool discovery.
+`resources/read` matches an exact registered URI and returns text with
+`:mime_type` (default `text/plain`). The URI never triggers filesystem or
+network access. `prompts/get` takes the registered name and returns ordered
+user/assistant text messages. It accepts absent or empty arguments. The
+server checks each descriptor and read result against the configured byte
+limit at startup and includes the actual request ID in the final size check.
 
 Other transports can pass decoded JSON directly to `Server.handle/4` and
 end sessions with `Server.close/3`. JSON framing and HTTP behavior follow

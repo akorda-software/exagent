@@ -35,7 +35,8 @@ To exercise the reverse direction, use a previously verified SDK venv from
 this harness and the repository's compiled test dependencies. Both commands
 run offline. The first uses the real Python client, an ephemeral loopback
 listener and the server Plug. It verifies version negotiation, ping, schemas,
-a Unicode structured result, the protocol header and DELETE. The second
+live progress, approval over a second POST, a Unicode structured SSE result,
+resource and prompt reads, the protocol header and DELETE. The second
 compiles the server sources in a fresh VM with Plug removed from its code path.
 
 ```bash

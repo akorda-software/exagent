@@ -15,7 +15,9 @@ defmodule ExAgent.MCP.Server do
   tool stages and `:permissions` for name-based admission. A tool-input tripwire
   returns `isError` without running the tool; a tool-output tripwire withholds a
   confirmed result behind a JSON-RPC error. Input and output guardrails raise. The authenticated actor becomes `RunContext.deps`.
-  MCP has no human approver or durable continuation on this endpoint.
+  With `:elicitation` enabled, the authenticated MCP client may authorize a
+  single call on its live POST stream. Durable continuation belongs to the host.
+  Supply static text `:resources` and `:prompts` to publish their catalogues.
 
   Options also include OTP `:name`, `:max_sessions` (128), `:session_ttl`
   (absolute lifetime, 300_000 ms), `:max_calls` (32 concurrent calls across
@@ -27,12 +29,16 @@ defmodule ExAgent.MCP.Server do
   use GenServer
 
   alias ExAgent.{Options, Permissions, Retention, Tool, UsageLimits}
-  alias ExAgent.MCP.{Protocol, Server.Tools}
+  alias ExAgent.MCP.Protocol
+  alias ExAgent.MCP.Server.{Catalog, Exchange, Tools}
   alias ExAgent.Run.Config
 
   @options [
     :tools,
     :name,
+    elicitation: false,
+    resources: [],
+    prompts: [],
     capabilities: [],
     permissions: %Permissions{},
     max_sessions: 128,
@@ -89,6 +95,7 @@ defmodule ExAgent.MCP.Server do
       "an ExAgent.Permissions struct"
     )
 
+    Options.check!(is_boolean(config.elicitation), "MCP.Server", :elicitation, "a boolean")
     Config.capabilities!(config.capabilities)
     guardrails = ExAgent.Run.Capabilities.guardrails!(config.capabilities)
 
@@ -101,26 +108,32 @@ defmodule ExAgent.MCP.Server do
     )
 
     {tools, specs} = Tools.prepare!(config.tools)
-    size = length(specs)
 
-    Enum.with_index(specs, 1)
-    |> Enum.each(fn {spec, next} ->
-      Options.check!(
-        Retention.bytes(success(0, page([spec], next, size))) <= config.max_payload_bytes,
-        "MCP.Server",
-        :max_payload_bytes,
-        "a budget large enough for each tool descriptor in a discovery page"
-      )
-    end)
+    catalogues =
+      for kind <- [:resources, :prompts], into: %{} do
+        {kind, Catalog.new!(kind, config[kind], config.max_payload_bytes)}
+      end
+
+    advertised =
+      for {kind, {_, values}} <- catalogues,
+          map_size(values) > 0,
+          into: %{"tools" => %{}},
+          do: {Atom.to_string(kind), %{}}
 
     state = %{
       config:
         config
-        |> Map.take([:capabilities, :permissions, :max_payload_bytes])
+        |> Map.take([:capabilities, :permissions, :elicitation, :max_payload_bytes])
         |> Map.put(:guardrails, guardrails),
       limits: Map.take(config, limits),
       tools: tools,
-      specs: List.to_tuple(specs),
+      catalogues:
+        Map.put(
+          catalogues,
+          :tools,
+          {Catalog.pages!(:tools, specs, config.max_payload_bytes), %{}}
+        ),
+      advertised: advertised,
       sessions: %{},
       pending: %{}
     }
@@ -135,7 +148,11 @@ defmodule ExAgent.MCP.Server do
   """
   @spec handle(GenServer.server(), session(), term(), term()) :: reply()
   def handle(server, session, message, actor),
-    do: GenServer.call(server, {:message, session, actor, message}, :infinity)
+    do: GenServer.call(server, {:message, session, actor, message, nil}, :infinity)
+
+  @doc false
+  def handle_stream(server, session, message, actor, stream),
+    do: GenServer.call(server, {:message, session, actor, message, stream}, :infinity)
 
   @doc "Close a principal's session, stopping any active calls."
   @spec close(GenServer.server(), binary(), term()) ::
@@ -200,11 +217,22 @@ defmodule ExAgent.MCP.Server do
   end
 
   defp run_agent(ctx, agent, prompt, permissions) do
-    case ExAgent.run(agent, prompt,
-           deps: ctx.deps,
-           deadline: ctx.deadline,
-           permissions: permissions
-         ) do
+    opts = [
+      deps: ctx.deps,
+      deadline: ctx.deadline,
+      permissions: permissions
+    ]
+
+    result =
+      case ctx.events do
+        %{sink: sink} when is_function(sink, 1) ->
+          ExAgent.run_internal(agent, prompt, ExAgent.Fixture.inherit([on_event: sink] ++ opts))
+
+        _ ->
+          ExAgent.run(agent, prompt, opts)
+      end
+
+    case result do
       {:ok, %{status: :succeeded, output: output}} ->
         {:ok, ExAgent.OutputSchema.Adapter.dump(output)}
 
@@ -245,10 +273,21 @@ defmodule ExAgent.MCP.Server do
     end
   end
 
-  def handle_call({:message, sid, actor, msg}, from, state) do
+  def handle_call({:elicit, msg}, {pid, _} = from, state) do
+    case Enum.find(state.pending, fn {_, p} -> p.task.pid == pid end) do
+      {ref, %{approval: nil, stream: stream}} when is_reference(stream) ->
+        send(stream, {stream, :message, msg})
+        {:noreply, put_in(state.pending[ref].approval, {msg["id"], from})}
+
+      _ ->
+        {:reply, {:deny, "Approval unavailable."}, state}
+    end
+  end
+
+  def handle_call({:message, sid, actor, msg, stream}, from, state) do
     with {:ok, phase} <- session(state, sid, actor),
          :ok <- Retention.check(msg, state.config.max_payload_bytes, :input) do
-      dispatch(msg, phase, sid, actor, from, state)
+      dispatch(msg, phase, sid, actor, {from, stream}, state)
     else
       {:error, {:retention_limit_exceeded, _}} ->
         reply(sid, error(nil, -32600, "Request too large"), state)
@@ -296,6 +335,19 @@ defmodule ExAgent.MCP.Server do
     end
   end
 
+  defp dispatch(%{"jsonrpc" => "2.0", "id" => id} = msg, :ready, sid, _, _, state)
+       when is_binary(id) and not is_map_key(msg, "method") and
+              (is_map_key(msg, "result") or is_map_key(msg, "error")) do
+    case Enum.find(state.pending, fn {_, p} -> p.sid == sid and match?({^id, _}, p.approval) end) do
+      {ref, %{approval: {_, waiter}}} ->
+        GenServer.reply(waiter, Exchange.decision(msg))
+        reply(sid, nil, put_in(state.pending[ref].approval, nil))
+
+      nil ->
+        reply(sid, error(nil, -32600, "Unknown approval request"), state)
+    end
+  end
+
   defp dispatch(_, _, sid, _, _, state),
     do: reply(sid, error(nil, -32600, "Invalid Request"), state)
 
@@ -316,6 +368,7 @@ defmodule ExAgent.MCP.Server do
         session = %{
           actor: actor,
           phase: :initializing,
+          elicitation: Exchange.form?(params["capabilities"]["elicitation"]),
           expires: start + ttl,
           timer: timer,
           window_end: start + 60_000,
@@ -324,7 +377,7 @@ defmodule ExAgent.MCP.Server do
 
         result = %{
           "protocolVersion" => Protocol.http_protocol_version(),
-          "capabilities" => %{"tools" => %{}},
+          "capabilities" => state.advertised,
           "serverInfo" => %{"name" => "ExAgent", "version" => Protocol.client_version()}
         }
 
@@ -340,23 +393,53 @@ defmodule ExAgent.MCP.Server do
   defp request(_, _, :initializing, {sid, id}, _, _, state),
     do: reply(sid, error(id, -32002, "Server not initialized"), state)
 
-  defp request("tools/list", params, :ready, {sid, id}, _, _, state) do
-    size = tuple_size(state.specs)
+  defp request(method, params, :ready, {sid, id}, _, _, state)
+       when method in ~w(tools/list resources/list prompts/list resources/read prompts/get) do
+    [kind, operation] = String.split(method, "/")
 
-    case offset(Map.fetch(params, "cursor"), size) do
-      {:ok, n} ->
-        reply(sid, discovery_page(state, id, n, size), state)
+    cond do
+      not Map.has_key?(state.advertised, kind) ->
+        reply(sid, error(id, -32601, "Method not found"), state)
 
-      :error ->
-        reply(sid, error(id, -32602, "Invalid cursor"), state)
+      operation != "list" and rate_limited?(state, sid) ->
+        reply(sid, error(id, -32000, "Session call rate exceeded"), state)
+
+      true ->
+        kind = String.to_existing_atom(kind)
+        {specs, values} = state.catalogues[kind]
+        limit = state.config.max_payload_bytes
+
+        response =
+          if operation == "list",
+            do: Catalog.list(kind, specs, params, id, state.limits.page_size, limit),
+            else: Catalog.fetch(kind, values, params, id, limit)
+
+        state =
+          if operation != "list" and Map.has_key?(response, "result"),
+            do: update_in(state.sessions[sid], &charge_call/1),
+            else: state
+
+        reply(sid, response, state)
     end
   end
 
-  defp request("tools/call", %{"name" => name} = params, :ready, {sid, id}, actor, from, state) do
+  defp request(
+         "tools/call",
+         %{"name" => name} = params,
+         :ready,
+         {sid, id},
+         actor,
+         {from, stream},
+         state
+       ) do
     args = Map.get(params, "arguments", %{})
     entry = state.tools[name]
+    meta = Map.get(params, "_meta", %{})
 
     cond do
+      not Exchange.valid_token?(meta, state.config.max_payload_bytes) ->
+        reply(sid, error(id, -32602, "Invalid progress token"), state)
+
       is_nil(entry) or not is_map(args) ->
         reply(sid, error(id, -32602, "Unknown tool or invalid arguments"), state)
 
@@ -370,7 +453,17 @@ defmodule ExAgent.MCP.Server do
         state = update_in(state.sessions[sid], &charge_call/1)
         timeout = min(entry.tool.timeout || state.limits.timeout, state.limits.timeout)
         deadline = min(now() + timeout, state.sessions[sid].expires)
-        config = state.config
+        progress = if stream, do: Exchange.progress(meta["progressToken"])
+
+        approval =
+          Exchange.approval(
+            state.config.elicitation,
+            state.sessions[sid].elicitation,
+            stream,
+            self()
+          )
+
+        config = Map.merge(state.config, %{approval: approval, progress: progress})
         task = Task.async(fn -> Tools.call(entry, id, args, actor, config, deadline) end)
         timer = Process.send_after(self(), {:timeout, task.ref}, max(deadline - now(), 0))
 
@@ -379,12 +472,15 @@ defmodule ExAgent.MCP.Server do
           id: id,
           task: task,
           from: from,
+          stream: stream,
+          approval: nil,
           timer: timer,
           deadline: deadline,
           exclusive: entry.tool.concurrency == :exclusive
         }
 
-        {:noreply, put_in(state.pending[task.ref], pending)}
+        state = put_in(state.pending[task.ref], pending)
+        if stream, do: {:reply, {:stream, progress}, state}, else: {:noreply, state}
     end
   end
 
@@ -393,35 +489,6 @@ defmodule ExAgent.MCP.Server do
 
   defp request(_, _, _, {sid, id}, _, _, state),
     do: reply(sid, error(id, -32601, "Method not found"), state)
-
-  defp discovery_page(state, id, offset, size) do
-    limit = state.config.max_payload_bytes
-    stop = min(size, offset + state.limits.page_size)
-
-    {tools, next, _bytes} =
-      Enum.reduce_while(offset..(stop - 1)//1, {[], offset, 0}, fn i, {acc, _, bytes} = prev ->
-        spec = elem(state.specs, i)
-        single = success(id, page([spec], i + 1, size))
-
-        if Retention.bytes(single) + bytes <= limit do
-          # A nested term omits the standalone external-term version byte.
-          {:cont, {[spec | acc], i + 1, bytes + Retention.bytes(spec) - 1}}
-        else
-          {:halt, prev}
-        end
-      end)
-
-    response = success(id, page(Enum.reverse(tools), next, size))
-
-    if (next > offset or size == 0) and Retention.bytes(response) <= limit,
-      do: response,
-      else: error(id, -32602, "Request ID exceeds discovery page budget")
-  end
-
-  defp page(tools, next, size) when next < size,
-    do: %{"tools" => tools, "nextCursor" => Integer.to_string(next)}
-
-  defp page(tools, _, _), do: %{"tools" => tools}
 
   defp rate_limited?(state, sid) do
     session = state.sessions[sid]
@@ -435,17 +502,6 @@ defmodule ExAgent.MCP.Server do
       do: %{session | calls: 1, window_end: start + 60_000},
       else: %{session | calls: session.calls + 1}
   end
-
-  defp offset(:error, _), do: {:ok, 0}
-
-  defp offset({:ok, cursor}, size) when is_binary(cursor) and byte_size(cursor) <= 12 do
-    case Integer.parse(cursor) do
-      {n, ""} when n > 0 and n < size -> {:ok, n}
-      _ -> :error
-    end
-  end
-
-  defp offset(_, _), do: :error
 
   defp notification("notifications/initialized", params, :initializing, sid, state)
        when is_map(params),
@@ -530,9 +586,16 @@ defmodule ExAgent.MCP.Server do
   defp finish(state, ref, response) do
     {p, pending} = Map.pop(state.pending, ref)
     Process.cancel_timer(p.timer)
-    GenServer.reply(p.from, {:ok, p.sid, response})
+
+    if p.stream,
+      do: send(p.stream, {p.stream, :done, response}),
+      else: GenServer.reply(p.from, {:ok, p.sid, response})
+
     %{state | pending: pending}
   end
+
+  defp timeout_error(%{approval: {_, _}} = p),
+    do: error(p.id, -32603, "Approval expired before execution.")
 
   defp timeout_error(p), do: uncertain(p.id, "Tool deadline exceeded. Outcome unconfirmed.")
   defp uncertain(id, message), do: error(id, Protocol.unconfirmed_effect_code(), message)

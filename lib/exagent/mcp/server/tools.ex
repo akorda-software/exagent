@@ -2,6 +2,7 @@ defmodule ExAgent.MCP.Server.Tools do
   @moduledoc false
   alias ExAgent.{Options, Permissions, Retention, RunContext, Tool}
   alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.MCP.Server.Exchange
   alias ExAgent.Run.{Capabilities, ToolExecution}
 
   def prepare!(tools) when is_list(tools) do
@@ -86,10 +87,10 @@ defmodule ExAgent.MCP.Server.Tools do
     ctx = %RunContext{
       deps: actor,
       deadline: deadline,
-      tool_name: tool.name,
-      tool_call_id: call.tool_call_id,
-      max_retries: tool.max_retries
+      events: %{sink: Exchange.sink(config.progress), attempt_id: nil}
     }
+
+    ctx = ExAgent.Run.put_tool_info(ctx, tool.name, call.tool_call_id, 0, tool.max_retries)
 
     limit = config.max_payload_bytes
     # Guardrails run against a run-less state: no event sink or execution scope.
@@ -101,9 +102,10 @@ defmodule ExAgent.MCP.Server.Tools do
          {:ok, effective} <- ToolExecution.decode_args(call),
          {:ok, effective} <- Tool.validate_args(tool, effective),
          :ok <- Capabilities.check_tool_input(state, %{call | args: effective}),
-         :allow <- admit(tool, config.permissions),
+         :allow <- admit(tool, config, args, effective),
          true <- System.monotonic_time(:millisecond) < deadline do
       call = %{call | args: effective}
+      Exchange.advance(config.progress)
       outcome = ToolExecution.invoke_outcome(tool, ctx, call, effective)
 
       case Retention.tool_outcome(outcome, limit) do
@@ -151,10 +153,23 @@ defmodule ExAgent.MCP.Server.Tools do
     end
   end
 
-  defp admit(tool, permissions) do
-    case Permissions.decide(permissions, tool.name) do
-      :allow when tool.requires_approval -> :ask
-      other -> other
+  defp admit(tool, config, original, effective) do
+    case Permissions.decide(config.permissions, tool.name) do
+      :deny ->
+        :deny
+
+      :allow when not tool.requires_approval ->
+        :allow
+
+      _ when is_function(config.approval, 3) ->
+        # Hooks may add credentials or change the operation. Never send new
+        # host-owned values to a client, or ask it to sign stale arguments.
+        if Tool.JSON.normalize(effective) === {:ok, original},
+          do: config.approval.(tool.name, original, config.max_payload_bytes),
+          else: {:deny, "Human approval unavailable for rewritten arguments."}
+
+      _ ->
+        config.approval
     end
   end
 

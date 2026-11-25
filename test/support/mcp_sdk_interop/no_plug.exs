@@ -7,6 +7,8 @@ paths = Path.wildcard(Path.join(lib, "*/ebin")) -- [Path.join(lib, "plug/ebin")]
 Code.prepend_paths(paths)
 false = Code.ensure_loaded?(Plug.Conn)
 Code.compiler_options(ignore_module_conflict: true)
+[{ExAgent.MCP.Server.Catalog, _}] = Code.compile_file("lib/exagent/mcp/server/catalog.ex")
+[{ExAgent.MCP.Server.Exchange, _}] = Code.compile_file("lib/exagent/mcp/server/exchange.ex")
 [{ExAgent.MCP.Server.Tools, _}] = Code.compile_file("lib/exagent/mcp/server/tools.ex")
 [{ExAgent.MCP.Server, _}] = Code.compile_file("lib/exagent/mcp/server.ex")
 [] = Code.compile_file("lib/exagent/mcp/server/plug.ex")

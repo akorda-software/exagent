@@ -78,6 +78,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   per-session cancellation.
   Adoption is opt-in. See [Publish tools and agents](guides/mcp.md#publish-tools-and-agents).
 
+- MCP HTTP consumers must read the response Content-Type. Admitted tool calls
+  now return JSON-RPC on a POST SSE stream. Clients can supply a progress token
+  for content-free milestones. Hosts may explicitly delegate live tool approval
+  to an authenticated MCP client with `elicitation: true` and publish static
+  text `:resources` and `:prompts`. Approvals default to disabled. No stored
+  data migration is required.
+
 - Agents accept an optional local `:rate_limiter` name. A host-supervised
   `ExAgent.RateLimiter` shares RPM, TPM, concurrency and 429/503 cooldowns
   across runs, stream dispatches, Fallback leaves and delegated agents.

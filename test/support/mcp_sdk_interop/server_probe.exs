@@ -4,7 +4,16 @@ defmodule ExAgent.MCP.ServerSDKProbe do
   alias ExAgent.Test.{MCPHTTPServer, MCPServerEndpoint}
 
   test "official Python SDK client uses the ExAgent server" do
-    server = start_supervised!({Server, tools: [MCPServerEndpoint.echo()]})
+    echo = %{MCPServerEndpoint.echo() | requires_approval: true}
+
+    server =
+      start_supervised!(
+        {Server,
+         tools: [echo],
+         elicitation: true,
+         resources: [%{name: "Note", uri: "memo:note", text: "offline"}],
+         prompts: [%{name: "review", messages: [%{role: "user", text: "Review."}]}]}
+      )
 
     peer =
       start_supervised!(

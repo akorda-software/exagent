@@ -77,6 +77,7 @@ defmodule ExAgent.MCP.ServerPlugTest do
     for {key, value, expected} <- [
           {"content-type", "text/plain", 415},
           {"accept", "text/html", 406},
+          {"accept", "application/json, text/event-stream;q=0", 406},
           {"mcp-protocol-version", "other", 400}
         ] do
       assert send_req(config, "POST", @init, List.keystore(@headers, key, 0, {key, value})).status ==
@@ -119,12 +120,104 @@ defmodule ExAgent.MCP.ServerPlugTest do
 
     response = send_req(config, "POST", msg, headers)
 
-    assert %{"result" => %{"structuredContent" => %{"actor" => "Alice"}}} =
-             Jason.decode!(response.resp_body)
+    assert ["text/event-stream" <> _] = get_resp_header(response, "content-type")
+    assert [%{"result" => %{"structuredContent" => %{"actor" => "Alice"}}}] = messages(response)
 
     assert %{status: 204, resp_body: ""} = send_req(config, "DELETE", "", headers)
     assert send_req(config, "GET", "", headers).status == 404
     assert send_req(config, "POST", msg, headers).status == 404
+  end
+
+  defp messages(conn) do
+    for "event: message\ndata: " <> json <- String.split(conn.resp_body, "\n\n", trim: true),
+        do: Jason.decode!(json)
+  end
+
+  defmodule ChunkObserver do
+    defdelegate send_chunked(state, status, headers), to: Plug.Adapters.Test.Conn
+    defdelegate read_req_body(state, opts), to: Plug.Adapters.Test.Conn
+
+    def chunk(state, data) do
+      "event: message\ndata: " <> json = IO.iodata_to_binary(data)
+      send(state.observer, {:chunk, Jason.decode!(json)})
+      Plug.Adapters.Test.Conn.chunk(state, data)
+    end
+  end
+
+  test "a running tool emits coalesced content-free progress before cancellation" do
+    parent = self()
+
+    slow =
+      ExAgent.Tool.new(
+        name: "wait",
+        call: fn ctx, _ ->
+          send(parent, {:running, self()})
+
+          receive do
+            :advance ->
+              :ok = ExAgent.RunContext.emit(ctx, "PRIVATE-LABEL", %{"secret" => "PRIVATE-DATA"})
+          end
+
+          Process.sleep(:infinity)
+        end
+      )
+
+    server = start_supervised!({Server, tools: [slow]}, id: :slow)
+    config = Server.Plug.init(server: server, authorize: fn _ -> {:ok, :alice} end)
+    [sid] = get_resp_header(send_req(config, "POST", @init), "mcp-session-id")
+    headers = [{"mcp-session-id", sid} | @headers]
+
+    send_req(
+      config,
+      "POST",
+      %{"jsonrpc" => "2.0", "method" => "notifications/initialized"},
+      headers
+    )
+
+    msg = %{
+      "jsonrpc" => "2.0",
+      "method" => "tools/call",
+      "id" => 9,
+      "params" => %{"name" => "wait", "_meta" => %{"progressToken" => "p"}}
+    }
+
+    task =
+      Task.async(fn ->
+        conn = Plug.Test.conn("POST", "/mcp", Jason.encode!(msg))
+        {_, state} = conn.adapter
+
+        Server.Plug.call(
+          %{
+            conn
+            | req_headers: headers,
+              adapter: {ChunkObserver, Map.put(state, :observer, parent)}
+          },
+          config
+        )
+      end)
+
+    assert_receive {:running, worker}, 2000
+    assert_receive {:chunk, _}, 2000
+    send(worker, :advance)
+    # Observe the count of invocation + emit while the tool is still blocked.
+    assert_receive {:chunk,
+                    %{
+                      "method" => "notifications/progress",
+                      "params" => %{"progress" => 2, "progressToken" => "p"}
+                    }},
+                   2000
+
+    cancel = %{
+      "jsonrpc" => "2.0",
+      "method" => "notifications/cancelled",
+      "params" => %{"requestId" => 9}
+    }
+
+    assert send_req(config, "POST", cancel, headers).status == 202
+    response = Task.await(task)
+    refute response.resp_body =~ "PRIVATE"
+    assert Enum.all?(messages(response), &(&1["method"] == "notifications/progress"))
+    refute Process.alive?(worker)
   end
 
   test "stock ExAgent HTTP client discovers, calls and closes the server over loopback", %{
