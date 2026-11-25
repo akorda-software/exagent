@@ -20,6 +20,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Rejected tool calls expose fixed notices in the portable view.
   [Migration](guides/migration.md#conversation-lifecycle)
 
+- Add opt-in `ExAgent.Sandbox` tools for isolated execution, scoped reads
+  and typed captures. The host selects the adapter, policy and scope. Code
+  execution and Jobs submission require review. C7 uses the same operation
+  ID and requires reconciliation after an uncertain execution. The local
+  Docker reference and memory fixture retain bounded, volatile results.
+  [Migration](guides/migration.md#opt-in-to-isolated-code-execution)
+
 - New model replies require `:stop` or `:tool_calls`. A missing finish or
   `:cancelled` yields `{:incomplete_response, finish}` before after-model hooks,
   tool execution or history writes. Available usage still counts. Qualify

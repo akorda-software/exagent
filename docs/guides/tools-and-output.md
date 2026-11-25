@@ -197,6 +197,122 @@ its pixels. ExAgent events, text transcripts and OpenTelemetry use the notice
 even for images kept in history. The host's actual run result and C7 record
 contain the accepted media. See [qualified transports](models-and-limits.md#image-results-from-tools).
 
+## Run code in an isolated sandbox
+
+`ExAgent.Sandbox` generates ordinary tools over an adapter selected by your
+application. Supervise the adapter and bind its handle to an authenticated
+scope. For Docker, choose an installed Linux image with
+`/usr/local/bin/python3` and no declared volumes.
+
+```elixir
+# In the host supervisor's children
+{ExAgent.Sandbox.Docker, name: MyApp.Executor, image: "python:3.13-alpine"}
+
+# After authenticating the scope and selecting a resolved ExAgent model
+sandbox = ExAgent.Sandbox.new(
+  backend: {ExAgent.Sandbox.Docker, MyApp.Executor},
+  scope: authenticated_scope,
+  identity: %{"id" => "python-executor", "version" => "1"},
+  mounts: [{"/srv/project/dataset.txt", "/inputs/dataset"}],
+  limits: [time_ms: 10_000, output_bytes: 16_384]
+)
+
+agent = ExAgent.new(model: model, tools: ExAgent.Sandbox.tools(sandbox, model: model))
+```
+
+The host selects every mount and resource limit. The model supplies only the
+program or an operation ID. `sandbox_execute` requires approval even under
+an allow rule. A deny rule still blocks execution. `sandbox_read` returns
+bounded UTF-8 text. `sandbox_capture` is included when the supplied model
+profile accepts image tool results. The Docker runner takes a PNG written
+by the program to `/tmp/capture.png`. Captures travel as `ExAgent.Tool.Content`
+and use the ordinary run retention limits. Grant both query tools only to
+agents allowed to send that scope's data to their model.
+
+A confirmation carries `operation_id`, `status`, `exit_code` and
+`truncated`. An exited program reports its exit code even when nonzero.
+Confirmed wall-time and output stops report `"timed_out"` or
+`"output_limit"` with a null exit code. Use `sandbox_read` for the bounded
+merged stdout and stderr. The local adapter defaults retain up to 64
+completed operations for ten minutes. The host can retire a completed
+operation with `ExAgent.Sandbox.destroy/2`.
+
+### Run longer programs with Jobs
+
+Pass `jobs: project_jobs` to `Sandbox.tools/2` to add `sandbox_start`.
+Supervise a Jobs process for this same scope. Add `ExAgent.Jobs.tools(project_jobs)`
+to let the model check status. Submission requires approval and returns
+`"submitted"` with an `operation_id`. Pass that ID as `job_id` to
+`job_status` or `wait_job`. Once the job finishes, use the same
+`operation_id` with `sandbox_read` or `sandbox_capture`. The Job keeps
+the small execution receipt. The sandbox adapter keeps the output.
+Cancellation can end the Job while the adapter finishes or stops the
+container under its own time limit.
+
+Run the [sandbox example](https://github.com/akorda-software/exagent/blob/main/examples/sandbox.exs)
+with `EXAGENT_OFFLINE=1 mix run examples/sandbox.exs`. Pass `--docker`
+to exercise the same program with an installed image and local daemon.
+`EXAGENT_SANDBOX_IMAGE` and `EXAGENT_SANDBOX_SOCKET` select the example's
+image and socket. The default in-memory adapter returns a fixture through a
+trusted host function.
+
+The local qualification suite is tagged `:docker`. Run it explicitly with
+`EXAGENT_OFFLINE=1 MIX_ENV=test mix test --include docker test/exagent/sandbox_docker_test.exs`.
+
+### Reconcile a lost result
+
+A C7 tool intent uses the same ID as the backend operation. For
+`sandbox_start`, C7 confirms only submission to Jobs. Check the original
+Job ID for admission or consult the backend for evidence of execution.
+The binding covers the host's executor identity and version, scope, mounts
+and limits. Advance the identity version if the adapter's image, target or
+trusted configuration changes.
+
+An uncertain operation is unavailable to `Continuation.retry_effect/4`.
+For an uncertain `sandbox_execute` in a Frame 3 run, obtain its
+`effect_id` from `Continuation.get/2` and look up
+`Sandbox.read(sandbox, effect_id)` in the original scope. Remove the
+`"text"` field from a confirmed result to obtain the receipt for
+`Continuation.reconcile/5`. The receipt must carry that same ID. For
+`sandbox_start`, use a verified admission to attest the original
+`"submitted"` receipt. If the record is missing, keep the effect uncertain.
+The local receipt store and Jobs are volatile. Durable Jobs can use
+`Jobs.Durable.tool/4` with `sandbox_execute` and a host-owned C7 Store.
+Composition and Flow stop on uncertain tool effects under their existing
+workflow rules.
+
+### Isolation and threat model
+
+The model-authored program, stdout, stderr and capture are untrusted. ExAgent
+checks arguments, permissions, approval, scope, result shape and retained
+bytes. A custom `ExAgent.Sandbox.Backend` runs the program in its own
+isolated environment and reserves each operation before dispatch.
+
+Docker runs the program under a non-root UID with dropped capabilities,
+`no-new-privileges`, `--network none`, a read-only root and explicit
+read-only binds. Docker cgroups limit CPU rate, combined memory and swap,
+and processes. Scratch space is a sized tmpfs. The guest runner limits wall
+time and output. A separate host byte cap and deadline cover the Docker CLI
+including diagnostics. Container logs are disabled. The runner uses a
+fixed regular-file capture path and checks its byte length. The tool checks
+the image signature before returning media.
+[Docker run options](https://docs.docker.com/reference/cli/docker/container/run/)
+[Docker resource constraints](https://docs.docker.com/engine/containers/resource_constraints/)
+
+Use a trusted local Docker daemon, image, kernel and host filesystem.
+Docker shares the host kernel. Mount only curated inputs without host
+sockets, devices or secrets. Read-only inputs can still be printed. The
+Docker socket stays on the host and access to it is privileged. The host
+owns deployment-level isolation and aggregate limits across adapters.
+
+The Docker adapter removes each container on exit. On lost CLI
+acknowledgement it attempts cleanup and returns uncertainty. If the daemon
+or VM dies, operators can inspect residual containers by the
+`io.exagent.sandbox.operation` label and clean the adapter's private
+`exagent-sandbox-*` temporary directories. Tool identity and default trace
+exports carry no program, transcript, image or mount path. Authorize access
+to history, approval data and any explicitly exported content separately.
+
 ## Decide what a failure means
 
 Arguments are validated **before invocation**. A tool returns one of the forms

@@ -180,6 +180,11 @@ defmodule ExAgent.Jobs do
   `{:error, :busy}` when no job slot is free or when this job needs a notification
   slot and all of those slots are occupied.
 
+  A caller may supply an opaque `:id` of 1 to 128 visible ASCII bytes to
+  correlate submission and execution. A retained ID returns
+  `{:error, :job_id_in_use}` without starting work. An absent ID after eviction
+  or restart is not evidence for resubmission.
+
   The name must be valid UTF-8. An invalid byte sequence raises `ArgumentError`
   before submission. When the name is a slice of a larger binary, the admitted
   job retains only the bytes of its name. The job function can retain anything
@@ -200,17 +205,31 @@ defmodule ExAgent.Jobs do
   delay task exit.
   """
   @spec start(server(), String.t(), (-> term()), keyword()) ::
-          {:ok, Job.t()} | {:error, :busy | :unavailable | {:delivery_unconfirmed, String.t()}}
+          {:ok, Job.t()}
+          | {:error, :busy | :unavailable | :job_id_in_use | {:delivery_unconfirmed, String.t()}}
   def start(jobs, name, fun, opts \\ []) when is_binary(name) and is_function(fun, 0) do
-    validate_opts!(opts, "Jobs.start", [:notify, :timeout])
+    validate_opts!(opts, "Jobs.start", [:id, :notify, :timeout])
     notify = Keyword.get(opts, :notify)
     timeout = checked_timeout!(Keyword.get(opts, :timeout))
+
+    {command, id} =
+      case Keyword.fetch(opts, :id) do
+        {:ok, id} -> {:start_with_id, id}
+        :error -> {:start, new_id()}
+      end
+
+    ExAgent.Options.check!(
+      is_binary(id) and byte_size(id) in 1..128 and Regex.match?(~r/\A[\x21-\x7e]+\z/, id),
+      "Jobs.start",
+      :id,
+      "1..128 visible ASCII bytes"
+    )
 
     unless is_nil(notify) or is_function(notify, 1),
       do: raise(ArgumentError, "notify must be a one-argument function")
 
     validate_name!(name)
-    submit(jobs, {:start, new_id(), name, fun, notify, timeout})
+    submit(jobs, {command, detach(id), name, fun, notify, timeout})
   end
 
   @doc """
@@ -662,8 +681,9 @@ defmodule ExAgent.Jobs do
 
   defp new_id, do: "job_" <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
 
-  defp submit(jobs, {:start, id, _, _, _, _} = request),
-    do: ServerCall.call(jobs, request, 5_000, {:delivery_unconfirmed, id})
+  defp submit(jobs, {command, id, _, _, _, _} = request)
+       when command in [:start, :start_with_id],
+       do: ServerCall.call(jobs, request, 5_000, {:delivery_unconfirmed, id})
 
   defp prepare_background_result!(%Tool{result_schema: nil} = tool), do: tool
 
@@ -801,6 +821,12 @@ defmodule ExAgent.Jobs do
         process: ExAgent.Runtime.process_stats()
       }}, state}
   end
+
+  def handle_call({:start_with_id, id, _, _, _, _}, _from, state) when is_map_key(state.jobs, id),
+    do: {:reply, {:error, :job_id_in_use}, state}
+
+  def handle_call({:start_with_id, id, name, fun, notify, timeout}, from, state),
+    do: handle_call({:start, id, name, fun, notify, timeout}, from, state)
 
   def handle_call({:start, id, name, fun, notify, timeout}, _from, state) do
     if map_size(state.running) >= state.opts.max_running or Map.has_key?(state.jobs, id) or

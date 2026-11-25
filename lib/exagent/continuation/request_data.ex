@@ -76,7 +76,7 @@ defmodule ExAgent.Continuation.RequestData do
             (is_map(d["result_schema"]) or is_boolean(d["result_schema"])))) and
       (not Map.has_key?(d, "delegation") or delegation?(d["delegation"])) and
       (not Map.has_key?(d, "execution_binding") or
-         ExAgent.MCP.Binding.valid?(d["execution_binding"]))
+         Tool.valid_execution_binding?(d["execution_binding"]))
   end
 
   defp delegation?(d) do

@@ -385,6 +385,28 @@ defmodule ExAgent.ReqLLMGeminiTest do
              ]
     end
 
+    @tag :sandbox_capture
+    test "gemini #{mode}: a scoped sandbox capture uses functionResponse inline data" do
+      id = "tool-" <> String.duplicate("a", 64)
+      args = Jason.encode!(%{"arguments" => %{"operation_id" => id}})
+      capture = call(args, name: "sandbox_capture", signature: "s")
+      url = serve(@mode, [turn(calls: [capture]), final()])
+      model = model(url)
+      {tool, ^id} = ExAgent.Test.Image.sandbox_capture!(model)
+
+      assert {:ok, %{output: "done", tool_calls: 1}} =
+               run(ExAgent.new(model: model, tools: [tool]), @mode)
+
+      assert [_, {_, body, _}] = requests()
+      data = ExAgent.Test.Image.png_base64()
+      assert %{"parts" => [%{"functionResponse" => result}]} = List.last(body["contents"])
+      assert result["name"] == "sandbox_capture"
+
+      assert result["parts"] == [
+               %{"inline_data" => %{"mime_type" => "image/png", "data" => data}}
+             ]
+    end
+
     @tag :tool_images
     test "gemini 2.5 #{mode}: refuses an image-producing tool before a request" do
       url = serve(@mode, [])

@@ -404,6 +404,22 @@ El inventario se compone con `ExAgent.Toolset` al construir el agente. Las regla
 casan con los nombres finales. `requires_approval: true` exige al menos una revisión
 positiva, incluso sin política o con un glob allow. Un deny sigue vetando el efecto.
 
+`ExAgent.Sandbox` genera tools ordinarias de ejecución y consulta para un
+ámbito autenticado. El host fija los montajes de solo lectura, la red
+cerrada y las cuotas. `Sandbox.Backend` reserva, ejecuta, lee, captura y
+destruye por ámbito e ID. El adaptador aplica el aislamiento. ExAgent
+valida permisos, aprobación, esquema de resultado y retención. La captura
+usa `Tool.Content` cuando el perfil declara imágenes dentro de resultados.
+Las identidades de tools y los bindings C7 excluyen el contenido.
+
+El ID del intento C7 es el de la operación. `sandbox_start` también lo usa
+como ID de Jobs y confirma la admisión. El adaptador entrega el acuse de
+ejecución y conserva texto o una imagen por separado. Frame 3 exige
+conciliar el mismo ID para certificar un efecto incierto. Las operaciones
+de ejecución y admisión no ofrecen un segundo intento. El adaptador local
+retiene resultados en memoria con caducidad y límite de registros.
+[Guía de aislamiento](../guides/tools-and-output.md#run-code-in-an-isolated-sandbox)
+
 **Responsabilidad.** Definir las herramientas que el modelo puede invocar (esquema JSON, validación
 local de argumentos y resultados, controles de ejecución) y la salida final tipada (Ecto, modos
 tool/native, reintentos correctivos y validadores del host). Sobre los hooks de capabilities ofrece
@@ -2018,6 +2034,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
   pérdidas del dueño y del acuse, encadenamiento y reconciliación.
   `postgres_segments_test.exs` cubre Jobs con aprobación del sucesor en
   PostgreSQL 17.4. `handoff_test.exs` reproduce los dos hallazgos de QA.
+
+### 2026-11-25 — Ejecución aislada optativa (ola 13)
+
+- **Problema.** Workspace ofrece almacenamiento. Las tools que evaluaban
+  código mediante un callback ejecutaban en el host y carecían de un
+  acuse consultable por ámbito.
+- **Decisión.** Usar un backend pequeño con una operación por llamada. Las
+  tools heredan aprobación, validación y retención. El adaptador Docker
+  instala límites en el contenedor y el runner. El mismo ID liga los
+  acuses de C7, Sandbox y, cuando se usa, Jobs.
+- **Alternativas.** Evaluación en la BEAM deja el código en el dominio del
+  host. Workspace y el almacenamiento de resultados carecen de una
+  frontera de ejecución.
+- **Impacto y migración.** API aditiva. La aplicación elige el adaptador y
+  versiona sus políticas e identidad. Los intentos Frame 3 de ejecución y
+  admisión añaden la marca `reconcile_only`. Se conserva el formato de
+  registros publicados. La conciliación exitosa coteja el ID de operación.
+- **Evidencia.** Pruebas de aprobación, retención, Jobs, ámbito y acuse
+  perdido. Docker local verifica las restricciones y la limpieza. Las
+  fixtures HTTP de Responses, Messages y Gemini 3 prueban capturas
+  sin credenciales de proveedor.
 
 ### 2026-11-25 — Evaluación de terminales de producción
 

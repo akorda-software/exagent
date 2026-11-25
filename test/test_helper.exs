@@ -31,7 +31,8 @@ pg_ready =
 #   * :postgres — auto-skip when no DB
 #   * :integration — real-provider calls (opt in with --include integration)
 #   * :mcp_e2e — real stdio MCP server spawn (auto-skip when python3 is absent)
-exclude = [:integration]
+#   * :docker — local sandbox runtime (opt in with --include docker)
+exclude = [:integration, :docker]
 exclude = if pg_ready, do: exclude, else: [:postgres | exclude]
 
 exclude =

@@ -21,6 +21,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `postgres_segments_test.exs` cubre Jobs en PostgreSQL 17.4 segmentado.
   `handoff_test.exs` cubre los dos hallazgos de QA. Los workflows y el
   chat persistido de Session conservan su rechazo.
+- **Ejecución aislada (ola 13, punto 5).** `Sandbox` genera tools aprobables
+  y devuelve una referencia por ámbito. C7, Jobs y el adaptador comparten
+  ID. `sandbox_test.exs` prueba la conciliación sin repetir. El gate
+  `:docker` verifica Docker 29.8.2 local, cgroup v2, red cerrada, límites,
+  capturas y eliminación de contenedores. El ejemplo se ejecuta con memoria
+  y Docker. Las fixtures stock cubren Responses, Messages y Gemini 3+.
+  La retención local es volátil y Docker comparte el kernel del host.
+  [Guía](../guides/tools-and-output.md#run-code-in-an-isolated-sandbox)
 
 - **Evaluación muestreada (ola 12, punto 8).** `Eval.Online` admite
   terminales confirmados de run, Server, Session y C7. La cola limita

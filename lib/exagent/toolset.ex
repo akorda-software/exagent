@@ -124,6 +124,12 @@ defmodule ExAgent.Toolset do
   defp rename_binding(%{execution_binding: binding}, _) when binding in [nil, :unbound],
     do: binding
 
+  defp rename_binding(%{execution_binding: %{"adapter" => "sandbox"} = binding}, _) do
+    if Tool.valid_execution_binding?(binding),
+      do: binding,
+      else: raise(ArgumentError, "invalid Sandbox binding")
+  end
+
   defp rename_binding(%{execution_binding: %{"adapter" => "mcp"} = binding, name: old}, name) do
     remote = Map.get(binding, "remote_name", old)
 

@@ -2324,7 +2324,7 @@ defmodule ExAgent.Continuation.Frame do
   defp execution_binding(:unbound), do: {:error, :tool_continuation_binding_required}
 
   defp execution_binding(data) do
-    if ExAgent.MCP.Binding.valid?(data),
+    if Tool.valid_execution_binding?(data),
       do: {:ok, data},
       else: {:error, :invalid_tool_continuation_binding}
   end

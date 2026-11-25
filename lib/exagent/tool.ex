@@ -22,7 +22,7 @@ defmodule ExAgent.Tool do
 
   `execution_binding` is private, data-only adapter identity used by persisted
   continuation fingerprints, never by `definition/1`. Local tools retain `nil`.
-  MCP creates a validated descriptor or marks missing host identity `:unbound`;
+  MCP and Sandbox create validated descriptors. MCP marks missing host identity `:unbound`;
   the latter supports ordinary calls and rejects persisted execution before IO.
   Do not strip this field or put credentials in it to make a tool resumable.
 
@@ -171,6 +171,12 @@ defmodule ExAgent.Tool do
   # A bare :delivery_unconfirmed from an application's tool or job is still
   # an uncertain effect, even though ExAgent's own calls attach the request id.
   def unconfirmed_error?(reason), do: reason in [:result_unconfirmed, :delivery_unconfirmed]
+
+  @doc false
+  def valid_execution_binding?(%{"adapter" => "sandbox"} = data),
+    do: ExAgent.Sandbox.Binding.valid?(data)
+
+  def valid_execution_binding?(data), do: ExAgent.MCP.Binding.valid?(data)
 
   @doc """
   Prepare a tool's input and result JSON Schema validators before requesting the model.

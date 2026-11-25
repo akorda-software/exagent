@@ -816,6 +816,7 @@ defmodule ExAgent.Continuation do
            false <- Retry.retired?(record["execution"], effect_id),
            true <- Record.outcome?(outcome) and outcome["status"] != "unknown",
            {:ok, value} <- ExAgent.Tool.JSON.normalize(outcome["data"]),
+           true <- matches_effect_receipt?(intent, effect_id, outcome["status"], value),
            {:ok, proposal_hash} <- Record.digest(%{outcome | "data" => value}),
            status when not is_nil(status) <-
              Enum.find(
@@ -844,6 +845,11 @@ defmodule ExAgent.Continuation do
       end
     end)
   end
+
+  defp matches_effect_receipt?(%{"reconcile_only" => true}, id, "succeeded", value),
+    do: match?(%{"operation_id" => ^id}, value)
+
+  defp matches_effect_receipt?(_, _, _, _), do: true
 
   defp reconcile_tool_result(%{status: :succeeded} = part, schema) when not is_nil(schema) do
     case Tool.validate_result(%Tool{result_schema: schema}, part.content) do

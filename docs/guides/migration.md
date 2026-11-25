@@ -411,6 +411,21 @@ update permission globs and capability selectors. Keep the original inventory
 for pending runs: changing a name, review flag or MCP mapping invalidates its
 fingerprint. Old descriptors remain readable.
 
+### Opt in to isolated code execution
+
+When adopting sandboxing, replace a code-evaluation callback with
+`Sandbox.tools/2` on a host-provided adapter. Bind the trusted scope and
+versioned executor identity at agent construction. Select read-only mounts
+and quotas, and supervise one Jobs process per scope to expose background
+submission. Review `sandbox_execute` and `sandbox_start` through the
+ordinary approval flow.
+
+Retain the original effect ID for reconciliation. A missing local receipt
+can follow eviction or restart. An uncertain sandbox execution needs host
+evidence before it can be closed. Deploy earlier approved definitions with
+their original bindings, or close them before replacing the tool.
+[Sandbox guide](tools-and-output.md#run-code-in-an-isolated-sandbox)
+
 ### Enforce tool result schemas
 
 Check callbacks and result hooks for each existing `result_schema`. Return

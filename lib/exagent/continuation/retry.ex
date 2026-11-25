@@ -69,8 +69,11 @@ defmodule ExAgent.Continuation.Retry do
 
   defp retryable?(execution, id, effect) do
     execution["state"] == "uncertain" and active_uncertain?(execution, id, effect) and
+      not reconcile_only?(effect) and
       (effect["intent"]["kind"] != "model" or request_available?(execution, effect))
   end
+
+  defp reconcile_only?(effect), do: effect["intent"]["payload"]["reconcile_only"] === true
 
   def command_payload(record, binding, key, operation_id, accepted?) do
     with {:ok, binding} <- ExAgent.Tool.JSON.normalize(binding),
@@ -82,6 +85,7 @@ defmodule ExAgent.Continuation.Retry do
          {:ok, node, request} <- location(record["execution"], binding["effect_id"]),
          true <- node == binding["node_id"],
          effect = record["execution"]["effects"][binding["effect_id"]],
+         false <- reconcile_only?(effect),
          true <- Record.digest(effect["intent"]) == {:ok, binding["intent_hash"]},
          true <-
            is_nil(effect["intent"]["payload"]["idempotency_key"]) or
@@ -171,6 +175,7 @@ defmodule ExAgent.Continuation.Retry do
           Record.timestamp?(plan["at"]) and
           key?(plan["idempotency_key"]) and
           location(execution, id) == {:ok, plan["node_id"], plan["request_id"]} and
+          not reconcile_only?(effect) and
           effect["intent"]["kind"] == plan["kind"] and
           Record.digest(effect["intent"]) == {:ok, plan["intent_hash"]} and
           (is_nil(effect["intent"]["payload"]["idempotency_key"]) or

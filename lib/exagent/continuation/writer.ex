@@ -1353,6 +1353,11 @@ defmodule ExAgent.Continuation.Writer do
             do: put_in(intent, ["payload", "handoff_target"], target),
             else: intent
 
+        intent =
+          if ExAgent.Sandbox.Binding.effect?(tool.execution_binding),
+            do: put_in(intent, ["payload", "reconcile_only"], true),
+            else: intent
+
         # Reconciliation has no live tool definition. The intent carries the
         # declared schema of the success value the host may later attest.
         intent =
@@ -2093,7 +2098,7 @@ defmodule ExAgent.Continuation.Writer do
         end
 
       plan ->
-        with true <- tool.takes_ctx,
+        with :ok <- tool_retry_allowed(tool),
              {:ok, intent} <- retry_intent(s, id, intent, plan["idempotency_key"]),
              original_usage_id =
                if(Retry.incoming(s.record["execution"], plan["original_effect_id"]),
@@ -2111,12 +2116,17 @@ defmodule ExAgent.Continuation.Writer do
                }) do
           {:ok, next, plan["idempotency_key"]}
         else
-          false -> {:error, :retry_tool_context_required, s}
           {:error, reason} -> {:error, reason, s}
           {:error, _, _} = error -> error
         end
     end
   end
+
+  defp tool_retry_allowed(%{takes_ctx: true, execution_binding: binding}) do
+    if ExAgent.Sandbox.Binding.effect?(binding), do: {:error, :invalid_effect_retry}, else: :ok
+  end
+
+  defp tool_retry_allowed(_), do: {:error, :retry_tool_context_required}
 
   defp delegation_outcome(s, run, part, id, phase) do
     runtime = s.record["execution"]["progress"]["runtime"]

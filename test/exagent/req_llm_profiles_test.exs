@@ -540,6 +540,40 @@ defmodule ExAgent.ReqLLMProfilesTest do
       assert_image_output(@profile, body, data)
     end
 
+    @tag :sandbox_capture
+    test "#{profile} #{mode}: a scoped sandbox capture uses the stock image result route" do
+      id = "tool-" <> String.duplicate("a", 64)
+      args = Jason.encode!(%{"arguments" => %{"operation_id" => id}})
+      capture = %{call(args) | name: "sandbox_capture"}
+      url = serve(@profile, @mode, [turn(calls: [capture]), final()])
+      model = model(@profile, url)
+      {tool, ^id} = ExAgent.Test.Image.sandbox_capture!(model)
+
+      assert {:ok, %{output: "done", tool_calls: 1}} =
+               run(ExAgent.new(model: model, tools: [tool]), @mode)
+
+      assert [_, {_, body}] = requests()
+      data = ExAgent.Test.Image.png_base64()
+
+      if @profile == :openai_responses_v1 do
+        assert [%{"call_id" => "call_1", "output" => [image]}] =
+                 Enum.filter(body["input"], &(&1["type"] == "function_call_output"))
+
+        assert image == %{
+                 "type" => "input_image",
+                 "image_url" => "data:image/png;base64," <> data
+               }
+      else
+        assert %{"content" => [%{"tool_use_id" => "call_1", "content" => [image]}]} =
+                 List.last(body["messages"])
+
+        assert image == %{
+                 "type" => "image",
+                 "source" => %{"type" => "base64", "media_type" => "image/png", "data" => data}
+               }
+      end
+    end
+
     test "#{profile} #{mode}: invalid or non-object envelopes never execute a tool" do
       # A buffered Messages body carries `input` as parsed JSON, so truncation
       # only exists on the streamed wire.
