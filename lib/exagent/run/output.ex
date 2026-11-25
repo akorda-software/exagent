@@ -8,7 +8,7 @@ defmodule ExAgent.Run.Output do
   alias ExAgent.ExecutionScope
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Loop, ToolExecution}
+  alias ExAgent.Run.ToolExecution
 
   @output_tool_name "final_result"
   @prompted_instruction "Respond only with a JSON object that matches this JSON Schema, " <>
@@ -463,7 +463,7 @@ defmodule ExAgent.Run.Output do
          ) do
       :ok ->
         Run.finish_step(state, :retry)
-        Loop.drive(state)
+        {:next_step, state}
 
       {:error, reason} ->
         Run.fail(state, reason)

@@ -1,5 +1,48 @@
 # Optional OpenTelemetry observability
 
+## Offline load measurements
+
+From a source checkout with dependencies built, run the following on an idle host.
+The probe prints JSON lines and accepts scenario names such as `long` or `servers`.
+
+```sh
+EXAGENT_OFFLINE=1 MIX_ENV=test ERL_FLAGS="+S 4:4" mix run test/support/load_probe.exs
+```
+
+On an Intel Core Ultra 9 275HX, Elixir 1.20 / OTP 29, four BEAM schedulers,
+the warmed text run took **117 µs** against **1.09 µs** for the fixture alone.
+One 4 KiB tool result and two model calls took **379 µs** against **1.95 µs**
+for the two direct calls. Those runs used about 17.1k and 42.1k VM reductions.
+Four Telemetry callbacks and five internal run events incrementing counters
+raised the text run to 122 µs and 17.5k reductions. Handler IO adds its own cost.
+
+| Workload | Measurement on this host |
+|---|---|
+| 100 / 1,000 concurrent Server chats | All chats waited inside their model at the same barrier. VM memory rose by 9.1 / 81.0 MB over the respective pre-start baselines, including callers, servers and workers. |
+| 100 slow streams | At a 50 ms stall on the first delta, the largest consumer mailbox had 0 waiting messages. All drained 32 deltas with 1 ms sleeps. With 512 prior messages and eight tool calls, a separate progress sink saw 16 snapshots, the largest 820 kB in external-term representation. Backpressure bounds deliveries in flight, while a single snapshot can still carry full history. |
+| ETS / Frame3 | 1,000 snapshot save/load pairs at concurrency 32 took 27 µs per pair. 32 full pause/decide/resume cycles at concurrency eight took 17.8 ms per cycle. The table retained 1,032 records with 1.44 MB of JSON. Store lifetime and host cleanup determine how many independent records accumulate. |
+| 1,000 MCP sessions | At capacity the next initialize returned `:capacity`. The owner used 230 kB plus 43 kB of referenced binaries. After closing all sessions and collecting garbage it used 2.8 kB with zero referenced binary bytes. |
+
+The long-run fixture starts with 128 × 8 KiB messages, rotates a private
+64 KiB model cursor each request and runs 200 tools across 201 steps.
+At step 201, history occupied 2.25 MB. With the same probe before and after
+the driver and ledger changes, the run stack fell from 6,295 to 96 words,
+run process memory from 6.67 to 0.37 MB, run-referenced binaries from
+14.98 to 2.00 MB, and ledger-referenced binaries from 13.05 MB to 7.2 kB.
+The ledger heap grew to 0.97 MB including settled per-ancestor usage.
+Wall time fell from 2.38 to 0.89 s and VM reductions from 505M to 302M.
+A separate eight-tool batch with unobserved progress and 512 prior messages
+went from 4.23 to 3.28 ms after skipping unused result projections.
+
+Times under concurrency are batch wall time divided by completed units.
+Process samples follow a full GC and count distinct backing binaries per
+process. Binaries can be shared between processes. VM samples are point
+measurements. Ledger snapshots still fold the admitted operations, and chronological
+history appends and size checks still traverse the list. Repeating these over
+many steps can cost quadratic CPU. Use `:max_steps` and `:max_history_bytes`
+when sizing workloads. Provider decoding, transport buffers and exporter IO
+require measurements with the application's actual configuration.
+
 ## LiveDashboard and Telemetry.Metrics reporters
 
 Add `{:telemetry_metrics, "~> 1.1"}` to the application dependencies when

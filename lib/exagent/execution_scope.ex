@@ -653,11 +653,21 @@ defmodule ExAgent.ExecutionScope do
 
   def handle_call({:finish_request, token, id}, _, state) do
     case Map.get(state.operations, id) do
+      %{token: ^token, finalized: true, active: false} ->
+        {:reply, :ok, state}
+
       %{token: ^token} = operation ->
         usage = if operation.finalized, do: operation.usage, else: Usage.partial(operation.usage)
+        operation = %{operation | active: false, finalized: true, usage: usage}
+        # The same immutable per-ancestor evidence used on restore. Keep the
+        # terminal receipt for duplicate reports, release the live model/cursor
+        # and pricing callbacks, and price each ancestor only once.
+        prices = Map.new(operation.ancestors, &{&1, priced_usage(operation, &1)})
 
-        {:reply, :ok,
-         put_in(state.operations[id], %{operation | active: false, finalized: true, usage: usage})}
+        closed =
+          operation |> Map.drop([:model, :descriptors, :costs]) |> Map.put(:priced_usages, prices)
+
+        {:reply, :ok, put_in(state.operations[id], closed)}
 
       _ ->
         {:reply, {:error, :unknown_operation}, state}
@@ -1272,7 +1282,7 @@ defmodule ExAgent.ExecutionScope do
 
   defp priced_usage(%{restored_usage: usage}, _token), do: usage
 
-  defp priced_usage(%{restored_usages: usages}, token), do: Map.fetch!(usages, token)
+  defp priced_usage(%{priced_usages: usages}, token), do: Map.fetch!(usages, token)
 
   defp priced_usage(operation, token) do
     descriptor = Enum.find(Map.get(operation, :descriptors, []), &(&1.token == token))

@@ -155,6 +155,12 @@ La visión pública de capas y responsabilidades está en
 
 ## 4. Núcleo del run loop
 
+Cada paso devuelve al driver el estado para la siguiente iteración después de
+cerrar su petición y sus protecciones. El ledger conserva por operación cerrada
+el recibo de contabilidad y el uso de cada ancestro. El lote proyecta progreso
+solo si hay un consumidor. El coste de los recorridos del historial y del ledger
+se mide con la [sonda de carga](../guides/observability.md#offline-load-measurements).
+
 **Responsabilidad.** Ejecutar una definición de agente contra un prompt: pasos
 modelo ⇄ tools hasta un output validado, una pausa confirmada o un error con
 progreso. Es la única ruta para `run/3`, `stream_text`, `run_stream/3`, Server y
@@ -1671,6 +1677,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Liberación de estado por paso y petición
+
+- **Problema.** En el paso 201 quedaban 6.295 palabras de pila y 13,05 MB de binarios referenciados por el ledger, incluidos cursores pasados del modelo. Cada confirmación del lote también calculaba el progreso aunque nadie lo leyera.
+- **Decisión.** Devolver el siguiente paso al driver, materializar al cierre el uso ya valorado de cada ancestro y construir el progreso del lote cuando hay sink. Se conserva la evidencia para duplicados y exportación.
+- **Alternativas.** Cambiar el orden interno del historial exigiría materializar listas para modelos y hooks. Acumular los totales por inserción cambiaría el orden de suma de importes de coma flotante.
+- **Impacto y migración.** Cambio interno sin migración de datos ni de API.
+- **Evidencia.** `run_load_test.exs` comprueba las dos rutas al siguiente paso, los binarios del ledger y el número de proyecciones. La sonda incluye runs largos, carga concurrente, consumidores lentos y Frame3 con ETS.
 
 ### 2026-11-25 — Rechazo del perfil Bedrock Converse con tools
 

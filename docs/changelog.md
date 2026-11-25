@@ -11,6 +11,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Long runs release earlier step frames and model cursors after use. Settled
+  requests keep their priced usage per ancestor, and synchronous tool batches
+  skip progress projections when there is no sink. [Offline load measurements](guides/observability.md#offline-load-measurements)
+
 - Amazon Bedrock stays on buffered `:text_v1` after offline Claude 3 Haiku
   Converse qualification. Defining tools now explains the loss of envelope
   and tool identity evidence. Streaming tools and C7 tool approvals are

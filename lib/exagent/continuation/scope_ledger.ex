@@ -323,7 +323,7 @@ defmodule ExAgent.Continuation.ScopeLedger do
            ancestors: node.ancestors,
            usage: decode_usage(item["usage"]),
            terminal_usage: decode_usage(item["terminal_usage"]),
-           restored_usages: usages,
+           priced_usages: usages,
            costs: %{},
            complete: item["complete"],
            active: false,

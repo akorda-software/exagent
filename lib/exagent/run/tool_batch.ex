@@ -99,7 +99,7 @@ defmodule ExAgent.Run.ToolBatch do
               :ok ->
                 state = Run.append_returns(%{state | continuation_frame: nil}, parts)
                 Run.finish_step(state, :continued)
-                Loop.drive(state)
+                {:next_step, state}
 
               {:error, reason} ->
                 Run.fail(state, reason)
@@ -569,16 +569,23 @@ defmodule ExAgent.Run.ToolBatch do
   end
 
   defp batch_progress(state, calls, confirmed) do
+    captured = Result.refresh_scope(state)
+    if captured.on_progress, do: publish_batch_progress(captured, calls, confirmed)
+
+    # Keep only accounting on the waiting owner. Provisional tool resolutions
+    # are a published projection, never appended repeatedly to canonical history.
+    %{state | scope_snapshot: captured.scope_snapshot, usage_status: captured.usage_status}
+  end
+
+  defp publish_batch_progress(state, calls, confirmed) do
     parts =
       Enum.map(calls, fn call ->
         Map.get(confirmed, call.tool_call_id) ||
           ToolExecution.tool_return(call, :unknown, "Tool batch is still in flight")
       end)
 
-    captured = Result.refresh_scope(state)
-
     snapshot = %{
-      captured
+      state
       | tool_calls: state.tool_calls + length(calls),
         messages:
           Run.append(state.messages, %Request{
@@ -589,8 +596,5 @@ defmodule ExAgent.Run.ToolBatch do
     }
 
     Result.notify_progress(snapshot, Result.result(nil, snapshot, :running))
-    # Keep only accounting on the waiting owner. Provisional tool resolutions
-    # are a published projection, never appended repeatedly to canonical history.
-    %{state | scope_snapshot: captured.scope_snapshot, usage_status: captured.usage_status}
   end
 end

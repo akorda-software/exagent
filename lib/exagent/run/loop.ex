@@ -49,7 +49,7 @@ defmodule ExAgent.Run.Loop do
       end
 
     case admission do
-      :ok -> prepare_inventory(state)
+      :ok -> state |> prepare_inventory() |> advance()
       {:error, reason} -> Run.fail(state, reason)
     end
   end
@@ -98,7 +98,7 @@ defmodule ExAgent.Run.Loop do
             end
 
           _ ->
-            drive(state)
+            {:next_step, state}
         end
 
       {:error, reason} ->
@@ -124,10 +124,15 @@ defmodule ExAgent.Run.Loop do
     end
   end
 
-  def drive(%Run{run_step: step, max_steps: max} = state) when step >= max,
+  # Return from the request's try/after and protection frames before the next
+  # step. Otherwise each frame roots its previous model, projection and history.
+  defp advance({:next_step, state}), do: state |> drive() |> advance()
+  defp advance(terminal), do: terminal
+
+  defp drive(%Run{run_step: step, max_steps: max} = state) when step >= max,
     do: Run.reject_request(state, {:max_steps_exceeded, max})
 
-  def drive(%Run{} = state) do
+  defp drive(%Run{} = state) do
     state = Result.refresh_scope(state)
 
     Run.protect(state, fn ->

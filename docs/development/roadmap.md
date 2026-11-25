@@ -13,6 +13,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Rendimiento bajo carga (ola 7).** Pila constante entre pasos, liberación del
+  modelo privado al cerrar la petición y progreso bajo demanda. Cuatro regresiones
+  en `run_load_test.exs` y siete escenarios en `test/support/load_probe.exs`.
+  Los totales del ledger y las listas cronológicas aún requieren recorridos
+  repetidos. [Medidas offline y límites](../guides/observability.md#offline-load-measurements).
+
 - **Tools en Bedrock Converse (ola 6).** Evaluación offline cerrada con rechazo
   del perfil en ReqLLM 1.31.0. `req_llm_bedrock_test.exs` verifica SigV4, ida
   y vuelta individual con Claude 3 Haiku, pérdida de sobre, identidad y
