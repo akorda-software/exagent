@@ -68,6 +68,9 @@ defmodule ExAgent.RunEvent do
   def element(%__MODULE__{type: :output_partial, step: step, data: %{output: output}}),
     do: {:output_partial, %{step: step, output: output}}
 
+  def element(%__MODULE__{type: :context_compacted, step: step, data: data}),
+    do: {:context_compacted, Map.put(data, :step, step)}
+
   def element(%__MODULE__{type: :tool_call_started, step: step, data: data}),
     do: {:tool_call_started, %{step: step, call: data.call, args_source: data.args_source}}
 

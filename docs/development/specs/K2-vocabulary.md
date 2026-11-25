@@ -34,6 +34,7 @@ Un consumidor genérico (Eval, una UI, una cola) necesita hoy varias ramas para 
 |---|---|---|
 | Truncado / filtrado / fin desconocido (cualquier modelo) | ver §1 | `RunError.reason = {:incomplete_response, finish}`; respuesta en `partial.pending_response`, nunca en `messages`; sin hooks after-model ni tools |
 | Error de modelo en un run | `{:model_request_failed, %RequestError{} \| term}` | `{:model_request_failed, %RequestError{}}` siempre |
+| Rechazo explícito de la ventana de entrada | fallo HTTP genérico | `{:model_request_failed, %RequestError{reason: :context_overflow}}` |
 | `Model.request/4`, `request_stream/4` (dispatch) | `{:error, term}` del adapter tal cual | `{:error, %RequestError{}}`; una razón suelta se envuelve con `provider: nil` |
 | Streaming no implementado, stream sin terminal, evento inválido | `{:unsupported, :streaming}`, `:incomplete_stream`, `{:invalid_stream_event, e}` | mismas razones dentro de `%RequestError{provider: nil}` |
 | Resultado fuera de contrato | `{:invalid_model_result, v}` | `%RequestError{reason: {:invalid_model_result, v}}` |

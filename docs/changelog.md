@@ -11,6 +11,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Provider input-window rejections now carry `RequestError.reason == :context_overflow`.
+  Applications matching the generic `:model_request_failed` atom inside
+  `RequestError` should handle the new reason. Opt in to one smaller request
+  per live run with `context_overflow: {compactor, options}`. The retry gets
+  a separate usage entry and quota admission. Stream consumers can observe
+  `:context_compacted`. Durable agents reject the option before dispatch.
+
 - **Breaking (3.0)** — Ecto is now optional. Applications using Ecto
   output schemas or importing Ecto through ExAgent must declare
   `{:ecto, "~> 3.14 and >= 3.14.3"}` in their own dependencies and recompile

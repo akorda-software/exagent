@@ -75,6 +75,27 @@ defmodule ExAgent.FlowRuntimeTest do
   end
 
   for module <- [Composition, Flow] do
+    @tag workflow: module
+    test "#{inspect(module)} rejects overflow recovery before leaf dispatch",
+         %{workflow: module} = c do
+      leaf = %{
+        agent(["unexpected"])
+        | context_overflow: {ExAgent.Compaction.ClearToolResults, []}
+      }
+
+      kind = if module == Flow, do: :parallel, else: :sequence
+
+      workflow =
+        module.new(kind: kind, id: "overflow", version: "1", steps: [branch("leaf", leaf)])
+
+      assert {:error,
+              %{
+                reason: {:unsupported, :composition_request_projection},
+                partial: %{request_count: 0}
+              }} =
+               module.run(workflow, "go", continuation: c.config)
+    end
+
     @tag workflow: module, tmp_dir: true
     test "#{inspect(module)} persists bounded ordered validation feedback and verifies it on restore",
          %{workflow: module} = c do

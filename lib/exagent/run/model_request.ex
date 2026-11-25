@@ -121,13 +121,60 @@ defmodule ExAgent.Run.ModelRequest do
         {:stream_response, %Response{} = response, model, snapshot, _complete?} ->
           accept_response(%{state | scope_snapshot: snapshot}, response, model, accounting)
 
-        {:request_failed, state, reason, accounting} ->
-          request_error(state, reason, accounting)
+        {:request_failed, failed,
+         {:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}} = reason,
+         accounting}
+        when not is_nil(state.agent.context_overflow) ->
+          # Discard the dispatch-local deadline/settings, fixture plan and rate
+          # permit. Preserve the failure's model state, ledger and diagnostics.
+          failed = %{failed | settings: state.settings, params: state.params}
+          recover_overflow(Result.refresh_scope(failed), reason, accounting)
+
+        {:request_failed, failed, reason, accounting} ->
+          request_error(failed, reason, accounting)
 
         {:error, %ExAgent.RunError{}} = error ->
           error
       end
     end)
+  end
+
+  defp recover_overflow(%{overflow_retry_used: true} = state, reason, _),
+    do: Run.fail(state, reason)
+
+  defp recover_overflow(state, _, {:error, limit}), do: Run.fail(state, limit)
+
+  defp recover_overflow(state, reason, :ok) do
+    {module, opts} = state.agent.context_overflow
+    policy = %ExAgent.Compaction.Capability{compactor: module, opts: opts}
+
+    with :ok <- ExecutionScope.check_request(state.execution_scope),
+         :ok <- ExAgent.RunStream.check_cancellation(),
+         :ok <- Loop.check_model_requirements(state),
+         {request, saved} when saved > 0 <-
+           ExAgent.Compaction.Capability.project(
+             policy,
+             Loop.sent_request(state),
+             Run.build_context(state),
+             :context_overflow
+           ),
+         :ok <- Retention.check(request.messages, state.max_history_bytes, :projection) do
+      Run.emit(state, :context_compacted, %{
+        reason: :context_overflow,
+        estimated_tokens_saved: saved
+      })
+
+      request_model(%{
+        state
+        | overflow_retry_used: true,
+          request_messages: request.messages,
+          model_request: request,
+          pending_response: nil
+      })
+    else
+      {:error, limit} -> Run.fail(state, limit)
+      {_request, 0} -> Run.fail(state, reason)
+    end
   end
 
   # Error hooks run after the failed request is closed, as after-model hooks
@@ -669,15 +716,16 @@ defmodule ExAgent.Run.ModelRequest do
   # The accounting result is the one an accepted response would get: it
   # decides only when a capability recovers the request.
   defp fail_model_request(state, reason, usage \\ nil, usage_error \\ nil) do
-    # A provider terminal reports the whole request's usage, as a custom model's
-    # incomplete finish does; any other failure leaves its usage partial.
+    # A terminal report can settle individual dimensions even on an explicit
+    # rejection. The ledger preserves absent dimensions and partial coverage.
     complete? =
       usage != nil and
-        match?(
-          %ExAgent.RequestError{reason: {:incomplete_response, finish}}
-          when finish in @incomplete,
-          reason
-        )
+        (reason.reason == :context_overflow or
+           match?(
+             %ExAgent.RequestError{reason: {:incomplete_response, finish}}
+             when finish in @incomplete,
+             reason
+           ))
 
     accounting =
       ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, complete?)

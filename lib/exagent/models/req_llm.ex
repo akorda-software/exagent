@@ -2074,6 +2074,7 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp safe_error(error, provider) do
     status = if is_map(error), do: Map.get(error, :status)
+    {reason, partial} = ExAgent.Models.ReqLLM.ContextOverflow.classify(error, provider)
 
     %RequestError{
       provider: provider,
@@ -2082,7 +2083,8 @@ defmodule ExAgent.Models.ReqLLM do
         if(is_integer(status),
           do: ExAgent.Models.RetryAfter.from_error(error, provider, status)
         ),
-      reason: :model_request_failed,
+      reason: reason,
+      partial_response: partial,
       transport: transport(error)
     }
   end

@@ -17,6 +17,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Tool output limits and repeated calls | `Tool.OutputLimit`, `Tool.RepeatGuard` capabilities | Results over `:max_payload_bytes` (1 MiB by default) still fail; repeated-call notes never block. |
 | Large tool results by reference | `Tool.OutputLimit.new(offload: {Tool.ResultStore.ETS, server})` | The originating run can page or search retained results. Replay binds reader calls to that run's references. ETS applies shared byte, entry and TTL limits. |
 | Context editing | `Compaction.ClearToolResults`, optionally followed by `Compaction.Summary` | Request-only markers preserve references. Set `preserve_signed_prefix: true` on Summary for the same provider boundary. |
+| Provider context overflow | `ExAgent.new/1` option `:context_overflow` | One separately admitted retry per live run. [Configuration and stream/durable limits](models-and-limits.md#recovering-from-a-provider-context-overflow) |
 | Background tools and sub-agents | `ExAgent.Jobs` with `background/2`, `agent_tool/1`, `tools/2` | Volatile; jobs run outside the starting run's deadline, limits and cancellation. |
 | Large tool catalogues on demand | `Tool.Search` capability with `deferred:` tools | Keyword search, not semantic; hiding a tool is not a permission. |
 | Final answer checks and reviewers | `output_validators:`, `ExAgent.Judge` | Retries share `:output_retries`; an approver's own usage is not added to the run. |

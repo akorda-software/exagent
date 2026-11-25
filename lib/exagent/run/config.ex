@@ -64,6 +64,17 @@ defmodule ExAgent.Run.Config do
     capability_package!(agent)
 
     check!(
+      is_nil(agent.context_overflow) or match?({_, _}, agent.context_overflow),
+      :context_overflow,
+      "nil or a {compactor, options} tuple"
+    )
+
+    if agent.context_overflow do
+      {module, opts} = agent.context_overflow
+      ExAgent.Compaction.capability(module, opts)
+    end
+
+    check!(
       is_list(agent.output_validators) and Enum.all?(agent.output_validators, &is_function(&1, 2)),
       :output_validators,
       "a list of two-argument functions"

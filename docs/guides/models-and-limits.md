@@ -400,6 +400,60 @@ on Summary to retain the same provider boundary. Each strategy has its own
 recent window. Durable Composition and Flow reject a changed request projection
 before model IO with `{:unsupported, :composition_request_projection}`.
 
+### Recovering from a provider context overflow
+
+A provider can reject a request that passed the local size estimate. Match
+`{:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}}`
+in the run error. The ReqLLM adapter recognizes the explicit context-length
+code and qualified Anthropic, Gemini and OpenRouter input-window errors.
+An unrelated invalid argument or an incomplete output has its own failure path.
+
+Supply a compactor specifically for this rejection to permit one extra model
+request per live run. This example clears eligible tool results, including
+the most recent one. The original results remain available in history.
+
+```elixir
+agent = ExAgent.new(
+  model: %ExAgent.Models.Test{},
+  context_overflow: {ExAgent.Compaction.ClearToolResults, [threshold_tokens: 0, keep_recent: 0]}
+)
+```
+
+For long text conversations, pass `{ExAgent.Compaction.Summary, opts}` with a
+trusted `:summarize` callback, `threshold_tokens: 0` and a short recent window.
+Set `preserve_signed_prefix: true` when using provider reasoning signatures.
+The retry works from the request already shaped by capabilities. It retains
+tool selection, guardrail decisions and the actual user turn, including
+subsequent plan or final-step reminders. If the active user request cannot
+be identified, or the projection saves zero estimated tokens, the original
+error ends the run. A second overflow also ends the run. An enabled policy
+handles this error directly, ahead of capability model-error recovery.
+
+The retry stays in the same step. It acquires a new request ID, a scope
+admission and a rate reservation for the smaller projection. Usage reports
+on the rejected request contribute their available dimensions. Missing
+dimensions and costs remain unknown. Strict budgets can therefore stop
+recovery. Input and completed tool checks run once. The successful retry goes
+through the usual response, tool and output checks. Later steps start from
+canonical history and retain the run-wide limit of one recovery.
+
+Fallback applies its configured per-candidate policy first. With the default
+statuses, an HTTP 400 reaches the compactor immediately. If the group is
+configured to route HTTP 400, another candidate can answer before compaction.
+The smaller request uses the group's ordinary candidate selection.
+
+In streaming, the first text, thinking or tool-argument fragment commits that
+request. A subsequent rejection preserves its partial output and ends the run.
+A successful reprojection emits `:context_compacted` with the step,
+`reason: :context_overflow` and estimated tokens saved. Every compaction
+attempt emits `[:exagent, :compaction, :stop]` with its status and reason.
+
+Frame3 rejects the configured policy with `{:unsupported, :context_overflow_recovery}`.
+Composition and Flow return `{:unsupported, :composition_request_projection}`.
+The durable leaf rejects the policy before its first model or tool dispatch.
+
+### Estimating and summarizing context
+
 The default estimate includes message content, advertised tool definitions
 and the JSON Schema supplied in native output mode. The schema stays in
 the request even after older messages have been summarized. If you set

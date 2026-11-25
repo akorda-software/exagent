@@ -12,6 +12,8 @@ defmodule ExAgent.RunError do
   A malfunctioning check returns `{:capability_failed, ExAgent.Guardrail, stage, reason}`.
 
   After a failed model request, use `partial.model` for the live model state.
+  A provider input-window rejection has reason
+  `{:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}}`.
   The `RequestError` in `reason` carries the diagnostic with its `model` field nil.
 
   A local quota refusal gives `{:rate_limited, key, wait}`. The wait is

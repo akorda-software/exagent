@@ -26,6 +26,7 @@ defmodule ExAgent do
             max_history_bytes: 8_388_608,
             usage_limits: nil,
             rate_limiter: nil,
+            context_overflow: nil,
             capabilities: [],
             output_validators: [],
             name: nil,
@@ -53,6 +54,7 @@ defmodule ExAgent do
           max_history_bytes: pos_integer(),
           usage_limits: ExAgent.UsageLimits.t() | nil,
           rate_limiter: atom() | nil,
+          context_overflow: {module(), keyword()} | nil,
           capabilities: [module() | struct()],
           output_validators: [output_validator()],
           name: String.t() | nil,
@@ -64,7 +66,7 @@ defmodule ExAgent do
   @agent_options ~w(model instructions output output_mode tools model_settings
                     output_retries tool_timeout max_steps on_max_steps max_payload_bytes
                     max_history_bytes usage_limits capabilities output_validators name
-                    observability skills rate_limiter)a
+                    observability skills rate_limiter context_overflow)a
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
@@ -112,6 +114,11 @@ defmodule ExAgent do
 
   `:rate_limiter` names a host-supervised local `ExAgent.RateLimiter` shared
   across runs and inherited by delegated agents.
+
+  `:context_overflow` accepts `{compactor, options}` for one recovery projection
+  per live run after a provider rejects its input size. The default is `nil`.
+  For example, use `{ExAgent.Compaction.ClearToolResults, [threshold_tokens: 0,
+  keep_recent: 0]}`. See `ExAgent.Compaction` for the projection contract.
 
   Retention defaults are `max_payload_bytes: 1_048_576` and
   `max_history_bytes: 8_388_608`, configurable from 1 byte through 64 MiB. They measure
@@ -187,6 +194,7 @@ defmodule ExAgent do
       max_history_bytes: Keyword.get(opts, :max_history_bytes, defaults.max_history_bytes),
       usage_limits: Keyword.get(opts, :usage_limits),
       rate_limiter: opts[:rate_limiter],
+      context_overflow: opts[:context_overflow],
       capabilities: capabilities,
       output_validators: Keyword.get(opts, :output_validators, []),
       name: Keyword.get(opts, :name),
@@ -493,6 +501,7 @@ defmodule ExAgent do
   | `:tool_call_finished` | `step`, `return` (`%Part.ToolReturn{}`), `duration_ms`, `duration_measured` |
   | `:tool_data` | `step`, `tool_call_id`, `tool_name`, `part_id`, `name`, `data`, `transient` (from `ExAgent.RunContext.emit/4`) |
   | `:guardrail_tripped` | `step`, `name`, `stage` (the terminal is `{:error, %ExAgent.RunError{}}`) |
+  | `:context_compacted` | `step`, `reason: :context_overflow`, `estimated_tokens_saved` |
   | `:approval_requested` | `continuation`, `pending` (identifiers of approvals and deferred calls) |
   | `:run_step_finished` | `step`, `outcome` (`:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`) |
   | `{:child, lineage, element}` | a child's element with its `run_id`, `parent_run_id` and `root_run_id` (only with `child_events: :all`) |

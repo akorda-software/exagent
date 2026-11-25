@@ -38,7 +38,8 @@ defmodule ExAgent.Compaction do
   A compaction error never fails the run: the request keeps the incoming
   projection. Every attempt emits `[:exagent, :compaction, :stop]` with
   measurements `%{duration, input_messages, output_messages, estimated_tokens_saved}` (`duration` in
-  native units) and metadata `%{run_id, step, compactor, status, error}`, where
+  native units) and metadata `%{run_id, step, compactor, reason, status, error}`, where
+  `reason` is `:before_model_request` or `:context_overflow`,
   `status` is `:compacted`, `:no_change` or `:error` and `error` is a projected
   class such as `%{type: "invalid_summary"}` (`nil` otherwise). The metadata
   never contains messages or summaries. Stream cancellation is propagated.
@@ -487,7 +488,13 @@ defmodule ExAgent.Compaction.Capability do
   @type t :: %__MODULE__{compactor: module(), opts: keyword()}
 
   @impl true
-  def before_model_request(%__MODULE__{compactor: mod, opts: opts}, req, ctx) do
+  def before_model_request(%__MODULE__{} = capability, req, ctx) do
+    {request, _saving} = project(capability, req, ctx, :before_model_request)
+    {:ok, request}
+  end
+
+  @doc false
+  def project(%__MODULE__{compactor: mod, opts: opts}, req, ctx, reason) do
     source = req.messages
     start = System.monotonic_time()
 
@@ -512,13 +519,23 @@ defmodule ExAgent.Compaction.Capability do
           # A summarizer that runs a model with ExAgent.run/3 uses this run's fixture.
           result =
             ExAgent.Fixture.with_ambient(scope_fixture(ctx), fn ->
-              protected_compact(mod, source, counter_options(mod, opts || [], params), context)
+              with {:ok, editable, tail} <- editable_messages(source, ctx.run_id, reason),
+                   {:ok, projected} <-
+                     protected_compact(
+                       mod,
+                       editable,
+                       counter_options(mod, opts || [], params),
+                       context
+                     ) do
+                {:ok, projected ++ tail}
+              end
             end)
 
           saving = estimated_saving(result, source)
 
           Observability.attributes(operation, %{
             "exagent.compaction.changed" => match?({:ok, _}, result),
+            "exagent.compaction.reason" => Atom.to_string(reason),
             "exagent.compaction.estimated_tokens_saved" => saving,
             "exagent.compaction.input_messages" => length(source),
             "exagent.compaction.output_messages" => length(elem_messages(result, source))
@@ -551,12 +568,13 @@ defmodule ExAgent.Compaction.Capability do
         run_id: ctx.run_id,
         step: req.step,
         compactor: mod,
+        reason: reason,
         status: status,
         error: error
       }
     )
 
-    {:ok, %{req | messages: messages}}
+    {%{req | messages: messages}, saving}
   end
 
   defp scope_fixture(%{execution_scope: %ExAgent.ExecutionScope{fixture: fixture}}), do: fixture
@@ -564,6 +582,36 @@ defmodule ExAgent.Compaction.Capability do
 
   defp elem_messages({:ok, compacted}, _source), do: compacted
   defp elem_messages(_result, source), do: source
+
+  # A retry sees the final sent projection, including any Plan reminder or
+  # final-step notice. Pin from the first subsequent user message so Summary
+  # keeps the actual user turn. A hook may have removed its identifying run ID.
+  defp editable_messages(messages, run_id, :context_overflow) do
+    case Enum.split_while(messages, &(not (Map.get(&1, :run_id) == run_id and user?(&1)))) do
+      {_prefix, []} ->
+        {:no_change}
+
+      {prefix, [active | rest]} ->
+        {exchange, tail} = Enum.split_while(rest, &(not user?(&1)))
+        # Earlier bytes may be bound by a provider response in the tail. Only
+        # detach trailing user notices that cannot carry such a dependency.
+        if Enum.all?(tail, &user_notice?/1),
+          do: {:ok, prefix ++ [active | exchange], tail},
+          else: {:no_change}
+    end
+  end
+
+  defp editable_messages(messages, _, _), do: {:ok, messages, []}
+
+  defp user_notice?(%ExAgent.Message.Request{parts: parts}),
+    do: Enum.all?(parts, &is_struct(&1, ExAgent.Message.Part.User))
+
+  defp user_notice?(_), do: false
+
+  defp user?(%ExAgent.Message.Request{parts: parts}),
+    do: Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.User))
+
+  defp user?(_), do: false
 
   defp estimated_saving({:ok, compacted}, source),
     do: max(0, Estimate.messages(source) - Estimate.messages(compacted))

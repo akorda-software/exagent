@@ -7,6 +7,10 @@ defmodule ExAgent.RequestError do
   `{:error, %ExAgent.RunError{reason: {:model_request_failed, %ExAgent.RequestError{}}}}`.
   `ExAgent.run!/3` raises that `ExAgent.RunError`.
 
+  `reason: :context_overflow` means the provider explicitly rejected the
+  request because the context exceeded its window. Custom adapters can return
+  this reason and attach available usage in `partial_response`.
+
   Inside a run, every model failure has this shape, also one reported by the
   continuation preflight `validate_resume/4` of a persisted run, except a
   missing callback (`:model_continuation_preflight_required`) or one that broke

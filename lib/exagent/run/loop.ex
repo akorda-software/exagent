@@ -33,6 +33,14 @@ defmodule ExAgent.Run.Loop do
   def prepare_run(state) do
     admission =
       cond do
+        state.continuation && state.agent.context_overflow ->
+          reason =
+            if state.continuation_version in [10, 11],
+              do: :composition_request_projection,
+              else: :context_overflow_recovery
+
+          {:error, {:unsupported, reason}}
+
         state.continuation_version in [10, 11] and
             Enum.any?(state.capabilities, &is_struct(&1, ExAgent.Plan)) ->
           {:error, {:unsupported, :composition_request_projection}}

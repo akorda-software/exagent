@@ -26,7 +26,8 @@ defmodule ExAgent.Run.ModelStream do
       preview: preview,
       scope_snapshot: state.scope_snapshot,
       bytes: 0,
-      chunks: 0
+      chunks: 0,
+      tool_fragment?: false
     }
 
     outcome =
@@ -62,7 +63,8 @@ defmodule ExAgent.Run.ModelStream do
             Run.emit(state, :tool_call_delta, %{index: index, name: name, fragment: fragment})
           end
 
-          {:cont, %{acc | preview: OutputPreview.tool(acc.preview, delta, state)}}
+          {:cont,
+           %{acc | preview: OutputPreview.tool(acc.preview, delta, state), tool_fragment?: true}}
 
         {:tool_call_delta, _}, acc ->
           {:cont, %{acc | preview: nil}}
@@ -102,7 +104,18 @@ defmodule ExAgent.Run.ModelStream do
           {:halt, terminal}
 
         {:error, reason}, acc ->
-          {:halt, ModelRequest.request_failed(stream_partial(state, acc), reason)}
+          failure = ModelRequest.request_failed(stream_partial(state, acc), reason)
+
+          case failure do
+            {:request_failed, failed,
+             {:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}} = error, _}
+            when not is_nil(state.agent.context_overflow) and
+                   (acc.chunks > 0 or acc.tool_fragment?) ->
+              {:halt, Run.fail(failed, error)}
+
+            _ ->
+              {:halt, failure}
+          end
       end)
 
     case outcome do

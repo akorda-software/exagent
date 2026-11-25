@@ -13,6 +13,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Ventana de contexto del proveedor (ola 5).** Error tipado y recuperación
+  opcional de un solo reintento en runs vivos. Fixtures offline de OpenAI,
+  Anthropic, Gemini y OpenRouter y pruebas de cuota, contabilidad, guardrails y
+  streaming en `context_overflow_test.exs`. Frame3/10/11 rechazan la opción
+  antes del despacho. Pendiente la cualificación con proveedores reales.
+
 - **Ecto opcional (ola 4).** Implementada la salida Ecto opcional con rechazo en la definición si falta la dependencia. Sonda reproducible `elixir test/support/without_ecto.exs` para texto, tools, MCP, Server, Jobs y Frame3. Los mapas JSON Schema como `:output` quedan para evaluación en 3.x.
 - **Revisión de terminal, previews, plan y workspace.** Corregidos los ocho
   hallazgos en `after_run_test.exs`, `output_preview_test.exs` y

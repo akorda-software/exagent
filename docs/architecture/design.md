@@ -1521,6 +1521,11 @@ permisos y continuación.
 - Las cuotas se comprueban antes de ensamblar el binario editado.
 - Rutas: NFC, ≤255 bytes, profundidad ≤8, sin nombres ocultos, `..`, caracteres de control o invisibles ni `<>"\`. Un fichero no puede ser directorio. `str_replace` exige una coincidencia única, contando solapes.
 - La compactación nunca toca `messages`; la historia sigue siendo append-only.
+- Un rechazo explícito de ventana tiene `RequestError.reason == :context_overflow`.
+  La opción `:context_overflow` aplica un compactador al contexto enviado y permite
+  una petición adicional por run vivo con admisión propia. La primera proyección
+  ya incluye los hooks. El reintento conserva la selección de tools y los
+  controles de respuesta y salida. Véase [el contrato](../guides/models-and-limits.md#recovering-from-a-provider-context-overflow).
 - Los compactadores propios y Summary pasan por `Projection.validate`. El
   editor construye exclusivamente sustituciones de contenido sobre grupos
   validados y conserva los demás campos y el orden. La validación general comprueba:
@@ -1611,6 +1616,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Un GET persistente requeriría determinar qué conexión recibe cada decisión. Un callback de lectura o una raíz de filesystem añadirían autoridad y ejecución variable al catálogo.
 - **Impacto y migración.** Los consumidores HTTP deben leer el tipo de respuesta. El núcleo síncrono conserva su respuesta directa. La elicitación requiere activación explícita. Las decisiones viven hasta el cierre de la llamada, sin reanudación durable.
 - **Evidencia.** `server_exchange_test.exs` y `server_plug_test.exs` cubren aislamiento, cancelación, plazos, progreso y límites. El cliente Python oficial verifica el POST de aprobación durante la llamada, el resultado SSE y ambos catálogos por loopback.
+
+### 2026-11-25 — Recuperación de ventana de contexto
+
+- **Problema.** Un rechazo de entrada por longitud terminaba como fallo HTTP genérico aun cuando un resultado de tool ya confirmado se podía abreviar.
+- **Decisión.** Tipar el rechazo, respetar primero la política de Fallback y ofrecer una reproyección con ahorro estimado positivo por run vivo. Cada despacho tiene cuota y contabilidad propias. El primer fragmento de contenido compromete el stream.
+- **Alternativas.** Reiniciar el paso ejecutaría otra vez hooks con efectos. Reescribir la historia perdería el resultado original. Frame3 registra el intento de modelo y su respuesta confirmada, pero carece de transición atómica entre rechazo y reproyección. Frame10/11 exigen proyección canónica. Los tres rechazan la opción antes del despacho.
+- **Impacto y migración.** Clasificar `:context_overflow` dentro del error estructurado. El reintento requiere `context_overflow: {compactador, opciones}`. Event v2 añade `:context_compacted`. Las continuaciones conservan su formato.
+- **Evidencia.** `context_overflow_test.exs` atraviesa ReqLLM stock con fixtures HTTP de cuatro proveedores, observa los dos despachos y comprueba uso parcial, cuota y efecto único. `flow_runtime_test.exs` prueba el rechazo en ambos workflows. Sin cualificación de proveedor real.
 
 ### 2026-11-25 — Ecto opcional para schemas de salida
 

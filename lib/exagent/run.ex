@@ -56,6 +56,7 @@ defmodule ExAgent.Run do
             trace_context: nil,
             model_request_id: nil,
             admitted_requests: 0,
+            overflow_retry_used: false,
             scope_snapshot: nil,
             usage_status: :complete,
             pending_response: nil,

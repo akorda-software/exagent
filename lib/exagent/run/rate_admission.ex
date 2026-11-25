@@ -135,6 +135,7 @@ defmodule ExAgent.Run.RateAdmission do
 
     total =
       case {error.reason, error.partial_response} do
+        {:context_overflow, %Response{usage: usage}} -> tokens(usage)
         {{:incomplete_response, _}, %Response{usage: usage}} -> tokens(usage)
         _ -> nil
       end

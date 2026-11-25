@@ -7,7 +7,9 @@ defmodule ExAgent.OutputSchemaContractTest do
 
   test "original schema API and default tool mode are preserved with explicit native selection" do
     assert OutputSchema.__info__(:functions) == [json_schema: 1, validate: 2]
-    assert %ExAgent{output: :text, observability: nil} = ExAgent.new(model: "test")
+
+    assert %ExAgent{output: :text, observability: nil, context_overflow: nil} =
+             ExAgent.new(model: "test")
 
     assert %ExAgent{output: OptionalOutput, output_mode: :tool} =
              ExAgent.new(model: "test", output: OptionalOutput)
@@ -19,6 +21,7 @@ defmodule ExAgent.OutputSchemaContractTest do
     assert Enum.sort(Map.keys(Map.from_struct(%ExAgent{}))) ==
              [
                :capabilities,
+               :context_overflow,
                :instructions,
                :max_history_bytes,
                :max_payload_bytes,
