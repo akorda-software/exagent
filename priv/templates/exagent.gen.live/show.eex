@@ -3,6 +3,9 @@ defmodule <%= @web %>.ChatLive.Show do
   alias <%= @host %>.{Agents, Chat}
   alias ExAgent.{Conversations, Event, Server}
 
+  defguardp root_event?(event) when is_nil(event.parent_run_id) and
+    is_binary(event.run_id) and event.run_id == event.root_run_id
+
   @impl true
   def mount(%{"id" => id}, _, socket) do
     scope = <%= if @auth, do: "socket.assigns.current_scope", else: ":local" %>
@@ -71,6 +74,7 @@ defmodule <%= @web %>.ChatLive.Show do
       {:ok, %{items: events}} ->
         events |> Enum.take_while(&(not Event.after?(&1, page.event_cursor)))
         |> Enum.reduce(socket, fn
+          event, acc when not root_event?(event) -> acc
           %Event{type: :text_delta, payload: %{text: text}}, acc when is_binary(text) -> update(acc, :draft, &(&1 <> text))
           %Event{type: t}, acc when t in [:run_started, :run_finished, :run_failed, :run_paused] -> assign(acc, :draft, "")
           _, acc -> acc
@@ -96,6 +100,7 @@ defmodule <%= @web %>.ChatLive.Show do
       socket = assign(socket, :cursor, Event.cursor(event))
       socket = if event.request_id == socket.assigns.uncertain_id, do: assign(socket, :uncertain_id, nil), else: socket
       socket = case event do
+        event when not root_event?(event) -> socket
         %Event{type: :run_started} -> assign(socket, busy?: true, draft: "")
         %Event{type: :text_delta} when socket.assigns.guarded? -> assign(socket, :busy?, true)
         %Event{type: :text_delta, payload: %{text: text}} when is_binary(text) -> update(socket, :draft, &(&1 <> text))

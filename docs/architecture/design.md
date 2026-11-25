@@ -754,6 +754,10 @@ La integración Phoenix recomendada es el chat generado, propiedad del host;
 se conserva la receta `job_dispatch.ex`.
 
 El chat generado usa `history_page/2` al montar, avanzar y pedir filas anteriores.
+Historial y replay guardan porciones de binario desacopladas del original. El
+borrador solo incorpora deltas con ID de run igual al de raíz y sin padre. El
+valor estructurado aceptado se codifica con el adaptador de salida y cuenta por
+sus bytes JSON en la caché.
 La revisión local cambia al reemplazar el prefijo, reiniciar o resetear. Con
 guardrail de salida, la vista muestra progreso y el valor final aceptado; la
 respuesta cruda puede diferir tras los validadores. Si pierde el ACK de admisión, conserva el request_id
@@ -1835,6 +1839,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Validar solo la hoja seleccionada permite efectos que impiden continuar con el grupo. Cambiar el binding persistido no cubriría el despacho directo. Descodificar los píxeles ampliaría el coste y la superficie del lector.
 - **Impacto y migración.** Configurar hojas compatibles, registrar los sustitutos de salida e identificar correctamente las imágenes. Los registros 2.x conservan su lector y el binding existente.
 - **Evidencia.** Tests offline de Fallback directo, reanudación sin cambio del registro, replay, firmas cruzadas y tamaño del binario referenciado mediante MCP. Cualificación de endpoints reales pendiente.
+
+### 2026-11-25 — Retención y linaje de las lecturas de conversación
+
+- **Problema.** Una porción de 96 bytes retenía un respaldo de 16 KiB en páginas y replay. Un hijo con guard podía aparecer en el borrador de su raíz y un resultado Ecto aceptado desaparecía de la página. Una lectura de un propietario remoto suspendido lanzaba `ArgumentError`.
+- **Decisión.** Desacoplar los binarios al integrar mensajes y eventos admitidos. Filtrar el borrador y sus transiciones por linaje raíz en vivo y al remontar. Codificar el valor aceptado tras `OutputSchema.Adapter.dump/1` y comprobar el tamaño antes de materializar su JSON. Usar el monitor existente para distinguir una caída confirmada de un plazo vencido.
+- **Alternativas.** Copiar en cada lectura repetiría el coste y dejaría al propietario reteniendo el respaldo. Descartar eventos hijos en origen quitaría información a otros consumidores.
+- **Impacto y migración.** Trasladar el filtro de linaje a las vistas ya generadas. Se conservan cursores, presupuestos, formatos persistidos y eventos de hijos.
+- **Evidencia.** Pruebas de referencias binarias y JSON en `server_history_page_test.exs`, lectura entre dos nodos en `conversations_cluster_test.exs` y prueba de dos lectores HTML con guard de hijo en el chat generado.
 
 ### 2026-11-25 — Rechazo del perfil Bedrock Converse con tools
 

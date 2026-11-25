@@ -1,6 +1,6 @@
 defmodule ExAgent.Server.HistoryPage do
   @moduledoc false
-  alias ExAgent.{Message, Options}
+  alias ExAgent.{Message, Options, Retention}
   alias ExAgent.Message.Part
 
   # The tuple shares message terms with the canonical list. Rebuild on writer
@@ -71,6 +71,9 @@ defmodule ExAgent.Server.HistoryPage do
         state
 
       List.starts_with?(messages, state.history) ->
+        appended = Enum.drop(messages, tuple_size(state.history_index.messages))
+        messages = state.history ++ Retention.detach_slices(appended)
+
         %{
           state
           | history: messages,
@@ -78,6 +81,7 @@ defmodule ExAgent.Server.HistoryPage do
         }
 
       true ->
+        messages = Retention.detach_slices(messages)
         %{state | history: messages, history_index: new(messages)}
     end
   end
@@ -87,7 +91,9 @@ defmodule ExAgent.Server.HistoryPage do
   def accept(%{output_guarded?: true} = state, {:ok, %{status: :succeeded, output: output}}) do
     index = state.history_index
     pos = tuple_size(index.messages) - 1
-    text = if is_binary(output), do: output, else: structured_text(output)
+
+    text =
+      if is_binary(output), do: output, else: structured_text(output, state.max_history_bytes)
 
     if pos >= 0 and is_binary(text) and byte_size(text) <= state.max_history_bytes do
       old_bytes =
@@ -111,9 +117,11 @@ defmodule ExAgent.Server.HistoryPage do
 
   def accept(state, _), do: state
 
-  defp structured_text(output) do
-    case Jason.encode(output) do
-      {:ok, text} -> text
+  defp structured_text(output, limit) do
+    with {:ok, encoded} <- Jason.encode_to_iodata(ExAgent.OutputSchema.Adapter.dump(output)),
+         true <- IO.iodata_length(encoded) <= limit do
+      IO.iodata_to_binary(encoded)
+    else
       _ -> nil
     end
   catch

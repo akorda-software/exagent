@@ -168,6 +168,8 @@ so submissions have no `:timeout`. Usage limits come from the agent definition.
 Server and Session queries accept `timeout:` (5000 ms by default). Match
 `{:ok, value}` on success. Owner loss and timeout return `{:error, :unavailable}`.
 Continuation queries also report their Store or configuration errors.
+A read through `Conversations.call/4` returns the same timeout result when a
+cluster registry locates the owner on another node.
 
 ```elixir
 {:ok, page} = ExAgent.Server.history_page(server, projection: :visible_text, limit: 40)
@@ -181,6 +183,12 @@ A page is chronological. Use `start` to index rows. The default `:messages`
 projection returns canonical message terms. `:visible_text` returns strings,
 `nil` for hidden positions and `:omitted` for a single oversized item. The
 `:max_bytes` budget measures uncompressed external-term bytes of the items list.
+Binary slices in history and buffered events are detached before retention, so
+local pages and replay readers can keep a slice without pinning its source
+buffer. For guarded structured output, the visible row contains the JSON
+encoding of the accepted value. Ecto schemas use their configured encoder or
+the schema's embedded dump. A final exceeding the owner's `max_history_bytes`
+is absent from its accepted-output cache.
 A stale cursor returns `{:error, :cursor_expired}`. Read the latest window and
 replace displayed rows. If an increment starts beyond your previous total,
 it covers only the newest bounded window and likewise replaces the display.

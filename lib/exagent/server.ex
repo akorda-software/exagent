@@ -710,6 +710,7 @@ defmodule ExAgent.Server do
       :ok = ExAgent.Runtime.Index.register(:server, prepared.namespace, id)
 
       guards = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
+      history = Retention.detach_slices(restored.history)
 
       {:ok,
        %State{
@@ -717,8 +718,8 @@ defmodule ExAgent.Server do
          model: Map.get(restored, :model, agent.model),
          agent_id: id,
          namespace: prepared.namespace,
-         history: restored.history,
-         history_index: HistoryPage.new(restored.history),
+         history: history,
+         history_index: HistoryPage.new(history),
          guarded_history?: guards != [],
          output_guarded?: Enum.any?(guards, &(&1.stage == :output)),
          usage: restored.usage,

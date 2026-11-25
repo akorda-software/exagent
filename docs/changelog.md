@@ -577,6 +577,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Encode or decode JSON at the file boundary. The previous spellings remain
   available to existing baseline readers and writers.
 
+- The generated chat accepts draft updates only from the root run, including
+  on reconnect. Apply the lineage filter in `ChatLive.Show` to existing
+  generated views. Guarded history pages encode accepted Ecto values as JSON.
+  Local history pages and replay buffers detach binary slices. A timed-out
+  read through a remote conversation owner returns `{:error, :unavailable}`.
+
 - Use `Fixture.open(path, tool_stubs: stubs)` or
   `ExAgent.Testing.with_tool_stubs(fixture, stubs)` to require per-run substitutes
   during recording and replay. Missing admitted tools fail before dispatch.

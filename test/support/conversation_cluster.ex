@@ -179,6 +179,8 @@ defmodule ExAgent.Test.ConversationCluster do
     |> Enum.uniq()
   end
 
+  def read_health(pid), do: Server.health(pid, timeout: 1)
+
   @doc "A chat through Conversations.call/4."
   def chat(name, key, prompt),
     do: Conversations.call(name, key, &Server.chat(&1, prompt), timeout: 10_000)

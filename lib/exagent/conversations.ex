@@ -234,7 +234,12 @@ defmodule ExAgent.Conversations do
       try do
         case invoke(fun, pid) do
           {:error, :unavailable} = unavailable ->
-            if whereis(name, key) == pid, do: unavailable, else: retry(name, key, fun, opts)
+            receive do
+              {:DOWN, ^ref, :process, ^pid, reason} when reason != :noconnection ->
+                retry(name, key, fun, opts)
+            after
+              0 -> unavailable
+            end
 
           {:error, reason} = error
           when reason == :superseded or

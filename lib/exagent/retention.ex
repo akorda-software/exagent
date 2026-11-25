@@ -72,17 +72,13 @@ defmodule ExAgent.Retention do
     end
   end
 
-  defp detach_content(%{content: content} = part) when is_binary(content),
-    do: %{part | content: detach_binary(content)}
+  defp detach_content(%{content: content} = part), do: %{part | content: detach_slices(content)}
 
-  defp detach_content(%{content: %ExAgent.Tool.Content{parts: parts} = media} = part) do
-    detached = detach_content(%{content: parts})
-    %{part | content: %{media | parts: detached.content}}
-  end
+  def detach_slices(value) when is_binary(value), do: detach_binary(value)
 
-  defp detach_content(%{content: content} = part) do
-    copies = collect_slices(content, %{})
-    if map_size(copies) == 0, do: part, else: %{part | content: replace_slices(content, copies)}
+  def detach_slices(value) do
+    copies = collect_slices(value, %{})
+    if map_size(copies) == 0, do: value, else: replace_slices(value, copies)
   end
 
   # Copy equal slices once per result. Rebuild a container only if the result
@@ -90,7 +86,10 @@ defmodule ExAgent.Retention do
   defp collect_slices([head | tail], copies),
     do: collect_slices(tail, collect_slices(head, copies))
 
-  defp collect_slices(map, copies) when is_map(map) and not is_struct(map) do
+  defp collect_slices(tuple, copies) when is_tuple(tuple),
+    do: collect_slices(Tuple.to_list(tuple), copies)
+
+  defp collect_slices(map, copies) when is_map(map) do
     :maps.fold(
       fn key, value, acc -> collect_slices(value, collect_slices(key, acc)) end,
       copies,
@@ -109,8 +108,11 @@ defmodule ExAgent.Retention do
   defp replace_slices([head | tail], copies),
     do: [replace_slices(head, copies) | replace_slices(tail, copies)]
 
-  defp replace_slices(map, copies) when is_map(map) and not is_struct(map) do
-    Map.new(map, fn {key, value} ->
+  defp replace_slices(tuple, copies) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> replace_slices(copies) |> List.to_tuple()
+
+  defp replace_slices(map, copies) when is_map(map) do
+    Map.new(:maps.to_list(map), fn {key, value} ->
       {replace_slices(key, copies), replace_slices(value, copies)}
     end)
   end

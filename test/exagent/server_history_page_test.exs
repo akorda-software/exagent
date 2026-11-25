@@ -141,6 +141,95 @@ defmodule ExAgent.ServerHistoryPageTest do
     assert "first" in items
   end
 
+  test "local history pages release the backing binary of raw and visible rows" do
+    server = sliced_response_server()
+    {:ok, %{items: [message] = raw}} = Server.history_page(server, limit: 1, max_bytes: 4096)
+    [part] = message.parts
+    assert :binary.referenced_byte_size(part.content) == 96
+    assert :erlang.external_size(raw) <= 4096
+
+    {:ok, %{items: [text] = visible}} =
+      Server.history_page(server, limit: 1, max_bytes: 128, projection: :visible_text)
+
+    assert text == part.content
+    assert :binary.referenced_byte_size(text) == 96
+    assert :erlang.external_size(visible) <= 128
+  end
+
+  test "the replay buffer retains only the delta slice it charges" do
+    server = sliced_response_server()
+    {:ok, %{items: events}} = Server.events_since(server, nil)
+    [delta] = for %{type: :text_delta, payload: %{text: text}} <- events, do: text
+    assert byte_size(delta) == 96
+    assert :binary.referenced_byte_size(delta) == byte_size(delta)
+    :erlang.garbage_collect(server)
+    {:binary, retained} = Process.info(server, :binary)
+    refute Enum.any?(retained, fn {_, size, _} -> size == 16_384 end)
+  end
+
+  defp sliced_response_server do
+    model = %Test{
+      script: [
+        fn ->
+          slice = binary_part(:binary.copy("a", 16_384), 800, 96)
+          assert :binary.referenced_byte_size(slice) == 16_384
+          Message.new_response([%Message.Part.Text{content: slice}])
+        end
+      ]
+    }
+
+    {:ok, server} =
+      Server.start_link(
+        agent: ExAgent.new(model: model),
+        event_buffer: [max_bytes: 8192],
+        max_history_bytes: 8192
+      )
+
+    {:ok, _} = Server.chat(server, "sample", stream_text: true)
+    server
+  end
+
+  test "guarded pages encode the accepted Ecto output and apply the page byte limit" do
+    alias ExAgent.Test.DefaultOutput
+    guard = Guardrail.output("accept", fn _ -> :ok end)
+    final = %DefaultOutput{name: String.duplicate("accepted", 20), count: 1}
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [~s({"name":"candidate","count":1})]},
+        output: DefaultOutput,
+        output_mode: :prompted,
+        capabilities: [guard],
+        output_validators: [fn _, _ -> {:ok, final} end]
+      )
+
+    {:ok, server} = Server.start_link(agent: agent)
+    assert {:ok, %{output: ^final}} = Server.chat(server, "prompt")
+
+    assert {:ok, %{items: ["prompt", text]}} =
+             Server.history_page(server, projection: :visible_text)
+
+    assert is_binary(text)
+    assert Jason.decode!(text) == %{"name" => final.name, "count" => 1}
+
+    assert {:ok, %{items: [:omitted]}} =
+             Server.history_page(server, projection: :visible_text, max_bytes: 64)
+
+    # The validated value can be much larger than the model response in history.
+    large = %{final | name: String.duplicate("x", 8192)}
+
+    {:ok, small_cache} =
+      Server.start_link(
+        agent: %{agent | output_validators: [fn _, _ -> {:ok, large} end]},
+        max_history_bytes: 4096
+      )
+
+    assert {:ok, %{output: ^large}} = Server.chat(small_cache, "prompt")
+
+    assert {:ok, %{items: ["prompt", nil]}} =
+             Server.history_page(small_cache, projection: :visible_text)
+  end
+
   defp seed(n, prefix \\ "row"),
     do: for(i <- 1..n, do: Message.new_request([%Message.Part.User{content: "#{prefix} #{i}"}]))
 end

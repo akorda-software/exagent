@@ -39,6 +39,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `mcp/client_test.exs` y `tool_image_result_test.exs`. El rechazo C7 conserva
   la revisión aprobada. La cualificación ante proveedores reales sigue pendiente.
 
+- **Lecturas y chat, revisión de ola 6 (puntos 3–6).** Corregidos respaldo de
+  binarios, borrador de raíz, plazo remoto y proyección Ecto. Evidencia en
+  `server_history_page_test.exs`, `conversations_cluster_test.exs`, la prueba
+  de dos lectores del chat generado y la VM sin Ecto. Los hosts deben aplicar
+  el filtro de linaje a las vistas que ya generaron.
 - **Tools en Bedrock Converse (ola 6).** Evaluación offline cerrada con rechazo
   del perfil en ReqLLM 1.31.0. `req_llm_bedrock_test.exs` verifica SigV4, ida
   y vuelta individual con Claude 3 Haiku, pérdida de sobre, identidad y

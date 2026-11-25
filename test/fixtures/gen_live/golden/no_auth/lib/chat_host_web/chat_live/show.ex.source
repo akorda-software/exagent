@@ -3,6 +3,10 @@ defmodule ChatHostWeb.ChatLive.Show do
   alias ChatHost.{Agents, Chat}
   alias ExAgent.{Conversations, Event, Server}
 
+  defguardp root_event?(event)
+            when is_nil(event.parent_run_id) and
+                   is_binary(event.run_id) and event.run_id == event.root_run_id
+
   @impl true
   def mount(%{"id" => id}, _, socket) do
     scope = :local
@@ -108,6 +112,9 @@ defmodule ChatHostWeb.ChatLive.Show do
         events
         |> Enum.take_while(&(not Event.after?(&1, page.event_cursor)))
         |> Enum.reduce(socket, fn
+          event, acc when not root_event?(event) ->
+            acc
+
           %Event{type: :text_delta, payload: %{text: text}}, acc when is_binary(text) ->
             update(acc, :draft, &(&1 <> text))
 
@@ -159,6 +166,9 @@ defmodule ChatHostWeb.ChatLive.Show do
 
       socket =
         case event do
+          event when not root_event?(event) ->
+            socket
+
           %Event{type: :run_started} ->
             assign(socket, busy?: true, draft: "")
 

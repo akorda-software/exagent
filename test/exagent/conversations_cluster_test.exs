@@ -122,6 +122,37 @@ defmodule ExAgent.ConversationsClusterTest do
   end
 
   @tag :distributed
+  test "a timed out read of a remote owner returns unavailable" do
+    {a, a_node} = peer("read_owner")
+    {b, b_node} = peer("reader")
+    connect(a, b, b_node)
+    store = {Cluster.RemoteStore, {a_node, Store.ETS}}
+
+    for p <- [a, b] do
+      {:ok, _} = call(p, Application, :ensure_all_started, [:exagent])
+      {:ok, _} = call(p, Cluster, :start_conversations, [@name, store, [registry: :global]])
+    end
+
+    {:ok, owner} = call(a, Conversations, :ensure, [@name, @key])
+    :ok = call(a, :global, :sync, [])
+    assert {:ok, ^owner} = call(b, Conversations, :ensure, [@name, @key])
+    :ok = call(a, :sys, :suspend, [owner])
+
+    try do
+      assert {:error, :unavailable} =
+               call(b, Conversations, :call, [@name, @key, &Cluster.read_health/1])
+
+      {:messages, messages} = call(a, Process, :info, [owner, :messages])
+      assert Enum.count(messages, &match?({:"$gen_call", _, :health}, &1)) == 1
+    after
+      :ok = call(a, :sys, :resume, [owner])
+    end
+
+    assert {:ok, %{status: :idle}} =
+             call(b, Conversations, :call, [@name, @key, &Server.health/1])
+  end
+
+  @tag :distributed
   test "a partition gives each side an owner; the Store confirms one turn at a time and the heal keeps one" do
     {s, s_node} = peer("s", [~c"-hidden"])
     {a, a_node} = peer("a")

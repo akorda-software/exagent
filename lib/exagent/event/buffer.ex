@@ -28,18 +28,26 @@ defmodule ExAgent.Event.Buffer do
   def push(%{event_buffer: limits} = state, event) do
     bytes = :erlang.external_size(event)
 
-    %{
-      state
-      | events: :queue.in({event, bytes}, state.events),
-        event_count: state.event_count + 1,
-        event_bytes: state.event_bytes + bytes
-    }
-    |> trim_events(limits)
+    if bytes > limits.max_bytes do
+      %{state | events: :queue.new(), event_count: 0, event_bytes: 0, event_floor: event.seq}
+    else
+      # Store one owned binary per event. Projected JSON fields may be slices
+      # of another encoding, even when canonical history already owns its text.
+      encoded = :erlang.term_to_binary(event)
+
+      %{
+        state
+        | events: :queue.in({event.seq, encoded, bytes}, state.events),
+          event_count: state.event_count + 1,
+          event_bytes: state.event_bytes + bytes
+      }
+      |> trim_events(limits)
+    end
   end
 
   defp trim_events(state, %{max_events: max_events, max_bytes: max_bytes} = limits) do
     if state.event_count > max_events or state.event_bytes > max_bytes do
-      {{:value, {event, bytes}}, events} = :queue.out(state.events)
+      {{:value, {seq, _, bytes}}, events} = :queue.out(state.events)
 
       trim_events(
         %{
@@ -47,7 +55,7 @@ defmodule ExAgent.Event.Buffer do
           | events: events,
             event_count: state.event_count - 1,
             event_bytes: state.event_bytes - bytes,
-            event_floor: event.seq
+            event_floor: seq
         },
         limits
       )
@@ -79,12 +87,13 @@ defmodule ExAgent.Event.Buffer do
       state.events
       |> Stream.unfold(fn queue ->
         case :queue.out(queue) do
-          {{:value, {event, _}}, rest} -> {event, rest}
+          {{:value, entry}, rest} -> {entry, rest}
           {:empty, _} -> nil
         end
       end)
-      |> Stream.drop_while(&(&1.seq <= seq))
+      |> Stream.drop_while(fn {event_seq, _, _} -> event_seq <= seq end)
       |> Enum.take(limit)
+      |> Enum.map(fn {_, encoded, _} -> :erlang.binary_to_term(encoded) end)
 
     cursor =
       case List.last(items) do

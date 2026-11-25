@@ -173,6 +173,115 @@ defmodule ChatHostWeb.ChatLiveTest do
     Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
   end
 
+  defmodule DelegatingChat do
+    defdelegate namespace(scope), to: ChatHost.Agents.Chat
+    def continuation, do: nil
+    def agent(_), do: Application.fetch_env!(:chat_host, :test_agent)
+  end
+
+  test "only root deltas appear in live and remounted drafts", %{conn: conn, scope: scope} do
+    parent = self()
+
+    guard =
+      ExAgent.Guardrail.output("child_review", fn _ ->
+        send(parent, {:child_review, self()})
+
+        receive do
+          :reject -> {:tripwire, "blocked"}
+        after
+          5000 -> {:error, :timeout}
+        end
+      end)
+
+    child = ExAgent.new(model: %Test{label: "PRIVATE_CHILD"}, capabilities: [guard])
+
+    tool =
+      ExAgent.Tool.new(
+        name: "delegate",
+        parameters_json_schema: %{"type" => "object", "properties" => %{}},
+        call: fn ctx, _ ->
+          {:error, %ExAgent.RunError{reason: {:guardrail_tripped, "child_review", :output, _}}} =
+            ExAgent.run_child(ctx, child, "Child task")
+
+          send(parent, :child_rejected)
+          {:ok, "Child output withheld"}
+        end
+      )
+
+    call = %ExAgent.Message.Part.ToolCall{tool_name: "delegate", tool_call_id: "call", args: %{}}
+
+    validator = fn output, _ ->
+      send(parent, {:root_review, self()})
+
+      receive do
+        :accept -> {:ok, output}
+      after
+        5000 -> {:error, :timeout}
+      end
+    end
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [{:tool_calls, [call]}, "ROOT_ANSWER"]},
+        tools: [tool],
+        output_validators: [validator]
+      )
+
+    previous = Application.fetch_env!(:chat_host, :exagent_chat)
+    Application.put_env(:chat_host, :test_agent, agent)
+    Application.put_env(:chat_host, :exagent_chat, DelegatingChat)
+
+    on_exit(fn ->
+      Application.put_env(:chat_host, :exagent_chat, previous)
+      Application.delete_env(:chat_host, :test_agent)
+    end)
+
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, live_view, _} = live(conn, ~p"/chat/#{row.id}")
+    owner = Conversations.whereis(Agents.Conversations, key)
+    {:ok, _} = Server.send_message(owner, "Delegate", stream_text: true, child_events: :all)
+    assert_receive {:child_review, reviewer}, 5000
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :text_delta,
+                      parent_run_id: root,
+                      root_run_id: root,
+                      payload: %{text: "PRIVATE_CHILD"}
+                    }}
+                   when is_binary(root),
+                   5000
+
+    {:ok, remounted, html} = live(conn, ~p"/chat/#{row.id}")
+    refute html =~ "PRIVATE_CHILD"
+    refute render(live_view) =~ "PRIVATE_CHILD"
+    send(reviewer, :reject)
+
+    assert_receive :child_rejected, 5000
+    assert_receive {:root_review, validator}, 5000
+
+    assert_receive {:exagent_event,
+                    %Event{type: :text_delta, run_id: ^root, payload: %{text: "ROOT_ANSWER"}}},
+                   5000
+
+    for view <- [live_view, remounted] do
+      assert has_element?(view, "#draft", "ROOT_ANSWER")
+      refute render(view) =~ "PRIVATE_CHILD"
+    end
+
+    send(validator, :accept)
+    assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^root}}, 5000
+
+    for view <- [live_view, remounted] do
+      assert has_element?(view, "#messages p", "ROOT_ANSWER")
+      refute render(view) =~ "PRIVATE_CHILD"
+    end
+
+    :ok = Conversations.stop(Agents.Conversations, key)
+  end
+
   test "loads earlier messages on demand and replaces a same-length history", %{
     conn: conn,
     scope: scope

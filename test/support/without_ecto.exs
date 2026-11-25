@@ -81,6 +81,12 @@ defmodule WithoutEctoProbe do
     tool = %ToolCall{tool_name: "final_result", args: %{value: 7}, tool_call_id: "m"}
     agent = ExAgent.new(model: %Test{script: [{:tool_calls, [tool]}]}, output: schema)
     assert {:ok, %{output: ^expected}} = ExAgent.run(agent, "value")
+    guarded = %{agent | capabilities: [ExAgent.Guardrail.output("accept", fn _ -> :ok end)]}
+    {:ok, server} = Server.start_link(agent: guarded)
+    assert {:ok, %{output: ^expected}} = Server.chat(server, "value")
+    assert {:ok, %{items: items}} = Server.history_page(server, projection: :visible_text)
+    assert Jason.decode!(List.last(items)) == expected
+    GenServer.stop(server)
     mcp(agent, %{"structuredContent" => expected})
     native = ExAgent.new(model: %Native{}, output: schema, output_mode: :native)
     assert {:ok, %{output: ^expected}} = ExAgent.run(native, "value")
