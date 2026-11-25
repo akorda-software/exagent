@@ -64,20 +64,16 @@ defmodule ExAgent.Server do
   (`Event.payload/2`); pass `stream_text: true` for `:text_delta` and
   `tool_call_deltas: true` for `:tool_call_delta`, and `child_events: :all` for
   the elements of children started with `ExAgent.run_child/4`, published with
-  the child's lineage. Each event goes to the
-  `:pubsub` (none by default) and to the event buffer, so without `:pubsub`
-  the deltas are read by polling `events_since/2`; `attach/2` keeps the Server
-  alive but delivers no events. With `event_buffer: false` and no `:pubsub`, no
-  event leaves the Server and the deltas are discarded. Delivery is synchronous:
-  the run waits while the Server publishes each event. A living owner attempts
-  one terminal emission per run; PubSub is not a durable event log.
+  the child's lineage. UI readers use `attach/3` with `delivery: :demand` and
+  acknowledge each notice with a bounded `events_since/3` read. Each attached
+  reader has at most one pending notice. Read `history_page/2` and check
+  `receipt/2` for any unconfirmed submission when a cursor expires.
 
-  The Server keeps the last events in a bounded buffer (`:event_buffer`) for
-  `events_since/2`. To reconnect, subscribe, call `events_since(server,
-  last_cursor)` and discard live events for which `Event.after?(event,
-  cursor)` is false. A cursor of another `emitter_id` (the Server restarted) or
-  older than the buffer is expired: read `history/1` again; persisted state is
-  never lost.
+  Each event is published synchronously to the optional `:pubsub` and kept
+  in the bounded event buffer. PubSub sends full events without a per-reader
+  bound and is intended for hosts that control how they consume them. It also
+  carries transient tool data, which is excluded from replay and demand reads.
+  With `event_buffer: false` and no `:pubsub`, events are discarded.
   """
   use GenServer
   require Logger
@@ -99,7 +95,8 @@ defmodule ExAgent.Server do
   alias ExAgent.Message.Usage
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.Options
-  alias ExAgent.Server.{Admission, HistoryPage, Snapshot}
+  alias ExAgent.Event.Buffer
+  alias ExAgent.Server.{Admission, Draft, HistoryPage, Snapshot}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
@@ -133,6 +130,8 @@ defmodule ExAgent.Server do
               idle_timeout: :infinity,
               idle_timer: nil,
               attachments: %{},
+              event_waiters: MapSet.new(),
+              event_notices: %{},
               pending: :queue.new(),
               max_pending: 8,
               max_admission_receipts: 64,
@@ -446,6 +445,12 @@ defmodule ExAgent.Server do
   row and expire old cursors.
   The `:chat` projection also returns `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
   for host activity. The page reports the owner, event cursor and status at the same instant.
+  With `include_draft: true`, it also returns `:draft` and `:draft_limit` for
+  rebuilding a streaming view at that cursor. The draft contains the active
+  root run's text deltas, including those evicted from the event buffer. It is
+  `nil` outside an active run, with guarded output or with replay disabled. The
+  separate byte limit is 1 MiB. The value becomes `:omitted` if the draft exceeds
+  that limit.
   """
   @spec history_page(GenServer.server(), keyword()) ::
           {:ok, map()} | {:error, :unavailable | :cursor_expired}
@@ -458,13 +463,35 @@ defmodule ExAgent.Server do
   @spec usage(GenServer.server(), keyword()) :: {:ok, Usage.t()} | {:error, :unavailable}
   def usage(server, opts \\ []), do: read(server, :usage, opts)
 
-  @doc "Keep this Server active while the attached process lives (up to 1024 distinct pids)."
-  @spec attach(GenServer.server(), pid()) ::
-          :ok | {:error, :too_many_attachments | :unavailable | :result_unconfirmed}
-  def attach(server, pid) when is_pid(pid),
-    do: ServerCall.call(server, {:attach, pid}, 5_000, :result_unconfirmed)
+  @doc """
+  Keep this Server active while the attached process lives (up to 1024 distinct pids).
 
-  @doc "Remove a process attachment. Repeated detachments are harmless."
+  With `delivery: :demand`, the process receives
+  `{:exagent_events_ready, server_pid, notice}` when there is activity to read.
+  The notice is a reference. Pass it as `ack:` to `events_since/3` after receiving
+  it. The Server waits for that acknowledgement before sending another notice to
+  the reader. Demand requires an enabled event buffer.
+
+  Attach before reading the initial history page so later events can wake the
+  reader. Repeated attachments are idempotent. Use `detach/2` to stop receiving
+  notices before the reader exits.
+  """
+  @spec attach(GenServer.server(), pid(), keyword()) ::
+          :ok
+          | {:error,
+             :event_buffer_disabled | :too_many_attachments | :unavailable | :result_unconfirmed}
+  def attach(server, pid, opts \\ []) when is_pid(pid) do
+    label = "Server.attach"
+    [delivery: delivery] = Options.validate!(opts, label, delivery: :none)
+    Options.check!(delivery in [:none, :demand], label, :delivery, ":none or :demand")
+    request = if delivery == :demand, do: {:attach, pid, :demand}, else: {:attach, pid}
+    ServerCall.call(server, request, 5_000, :result_unconfirmed)
+  end
+
+  @doc """
+  Remove a process attachment and its demand subscription. Repeated detachments
+  are harmless. A notice already sent can still be in the reader's mailbox.
+  """
   @spec detach(GenServer.server(), pid()) :: :ok | {:error, :unavailable | :result_unconfirmed}
   def detach(server, pid) when is_pid(pid),
     do: ServerCall.call(server, {:detach, pid}, 5_000, :result_unconfirmed)
@@ -476,19 +503,48 @@ defmodule ExAgent.Server do
   @doc """
   Replay the buffered events published after `cursor` (`ExAgent.Event.cursor/1`).
 
-  Returns `{:ok, %{items: events, cursor: cursor}}` with the events in `seq` order and the
-  cursor of the last event published, so a consumer that has seen `cursor`
-  misses nothing between them. A `nil` cursor returns every buffered event.
+  Returns `{:ok, %{items: events, cursor: cursor}}` with events in `seq` order.
+  An empty page advances to the emitter's head. A `nil` cursor starts at the
+  oldest retained event. The default read returns all remaining buffered events.
+
+  Pass `limit:` (1..65536 events) and `max_bytes:` (64..67108870 bytes) to
+  bound a batch. The byte limit covers the uncompressed ETF items list. When
+  the first event cannot fit, the read returns `{:error, {:event_too_large, bytes}}`
+  with the minimum required size. Retry with a larger limit or rebuild from history.
+
+  For a demand attachment, use `ack: notice` after receiving the ready message.
+  The default batch then holds up to 64 events and 262144 bytes. The Server
+  sends another notice when the read leaves events behind or new events arrive.
+  A gap or size error consumes the notice and rearms future activity. Rebuild
+  immediately or poll again with revised limits until reaching the head.
+  Only the matching reader and outstanding notice rearm delivery, so retries
+  and ordinary polling cannot acknowledge a different notice.
+
   A cursor of another emitter (the Server restarted), one ahead of the Server
   or one older than the buffer returns `{:error, {:cursor_expired, current}}`
-  with the current cursor: read `history/1` again. Returns `{:error,
-  :unavailable}` if the Server does not reply within `:timeout` (5000 ms by default). A malformed cursor
-  raises `ArgumentError` in the caller.
+  with the current cursor. Rebuild with `history_page/2` and resume from the
+  page's `:event_cursor`. Returns `{:error, :unavailable}` if the Server does not
+  reply within `:timeout` (5000 ms by default). A malformed cursor raises
+  `ArgumentError` in the caller.
   """
   @spec events_since(GenServer.server(), Event.cursor() | nil, keyword()) ::
           {:ok, %{items: [Event.t()], cursor: Event.cursor()}}
-          | {:error, {:cursor_expired, Event.cursor()} | :unavailable}
+          | {:error,
+             {:cursor_expired, Event.cursor()} | {:event_too_large, pos_integer()} | :unavailable}
   def events_since(server, cursor, opts \\ []) do
+    label = "Server.events_since"
+    opts = Options.validate!(opts, label, [:limit, :max_bytes, :ack, timeout: 5_000])
+    ack = opts[:ack]
+
+    for {key, range} <- [limit: 1..65_536, max_bytes: 64..67_108_870],
+        Keyword.has_key?(opts, key) do
+      value = opts[key]
+      Options.check!(is_integer(value) and value in range, label, key, inspect(range))
+    end
+
+    if Keyword.has_key?(opts, :ack),
+      do: Options.check!(is_reference(ack), label, :ack, "a notice reference")
+
     parsed =
       case cursor do
         nil -> nil
@@ -496,7 +552,11 @@ defmodule ExAgent.Server do
       end
 
     if parsed == :error, do: raise(ArgumentError, "invalid event cursor")
-    read(server, {:events_since, parsed}, opts)
+
+    limit = opts[:limit] || if(ack, do: 64)
+    max_bytes = opts[:max_bytes] || if(ack, do: 262_144)
+    timeout = ExAgent.CallTimeout.validate!(opts[:timeout])
+    ServerCall.read(server, {:events_since, parsed, limit, max_bytes, ack}, timeout)
   end
 
   @doc """
@@ -714,7 +774,7 @@ defmodule ExAgent.Server do
       end)
 
     observability = Keyword.get(opts, :observability, agent.observability)
-    event_buffer = ExAgent.Event.Buffer.options!(Keyword.get(opts, :event_buffer, []), "Server")
+    event_buffer = Buffer.options!(Keyword.get(opts, :event_buffer, []), "Server")
 
     unless observability in [nil, false] or is_struct(observability, Observability),
       do: invalid!(:observability, "must be nil, false or an observability configuration")
@@ -848,17 +908,25 @@ defmodule ExAgent.Server do
   def handle_call({:activity, command}, from, state),
     do: handle_call(command, from, activity(state))
 
-  def handle_call({:attach, pid}, _from, state) do
+  def handle_call({:attach, pid}, from, state) when is_pid(pid),
+    do: handle_call({:attach, pid, :none}, from, state)
+
+  def handle_call({:attach, _pid, :demand}, _from, %{event_buffer: nil} = state),
+    do: {:reply, {:error, :event_buffer_disabled}, state}
+
+  def handle_call({:attach, pid, delivery}, _from, state)
+      when is_pid(pid) and delivery in [:none, :demand] do
     cond do
       Map.has_key?(state.attachments, pid) ->
-        {:reply, :ok, state}
+        {:reply, :ok, attach_reader(state, pid, delivery)}
 
       map_size(state.attachments) >= 1024 ->
         {:reply, {:error, :too_many_attachments}, state}
 
       true ->
         attachments = Map.put(state.attachments, pid, Process.monitor(pid))
-        {:reply, :ok, activity(%{state | attachments: attachments})}
+        state = activity(%{state | attachments: attachments})
+        {:reply, :ok, attach_reader(state, pid, delivery)}
     end
   end
 
@@ -869,13 +937,13 @@ defmodule ExAgent.Server do
 
       {ref, attachments} ->
         Process.demonitor(ref, [:flush])
-        {:reply, :ok, activity(%{state | attachments: attachments})}
+        {:reply, :ok, drop_attachment(state, pid, attachments)}
     end
   end
 
   def handle_call({:runtime_info, limit, cursor}, _from, state) do
     reply =
-      with {:ok, events} <- ExAgent.Event.Buffer.page(state, cursor, limit) do
+      with {:ok, events} <- Buffer.page(state, cursor, limit) do
         current =
           if cur = state.current do
             %{
@@ -993,8 +1061,10 @@ defmodule ExAgent.Server do
       }}, state}
   end
 
-  def handle_call({:events_since, cursor}, _from, state),
-    do: {:reply, events_since_reply(state, cursor), state}
+  def handle_call({:events_since, cursor, limit, max_bytes, ack}, {pid, _}, state) do
+    reply = Buffer.page(state, cursor, limit || state.event_count, max_bytes)
+    {:reply, reply, acknowledge_events(state, pid, ack, reply)}
+  end
 
   def handle_call(:checkpoint, _from, %{current: current} = state) when not is_nil(current),
     do: {:reply, {:error, :busy}, state}
@@ -1481,7 +1551,7 @@ defmodule ExAgent.Server do
 
   def handle_info({:DOWN, ref, :process, pid, _}, %{attachments: attachments} = state)
       when :erlang.map_get(pid, attachments) == ref do
-    {:noreply, activity(%{state | attachments: Map.delete(attachments, pid)})}
+    {:noreply, drop_attachment(state, pid, Map.delete(attachments, pid))}
   end
 
   def handle_info({:timeout, ref, :idle}, %{idle_timer: ref} = state) do
@@ -1670,6 +1740,7 @@ defmodule ExAgent.Server do
           request_id: id,
           run_id: run_id,
           progress: partial,
+          draft: %Draft{},
           base_usage: base_usage,
           observation: operation,
           observability: config
@@ -2522,11 +2593,76 @@ defmodule ExAgent.Server do
       {:error, _} -> Logger.warning("exagent pubsub broadcast failed")
     end
 
-    ExAgent.Event.Buffer.push(%{state | seq: seq}, event)
+    %{state | seq: seq}
+    |> remember_draft(event)
+    |> Buffer.push(event)
+    |> notify_readers()
   end
 
-  defp events_since_reply(state, cursor) do
-    ExAgent.Event.Buffer.page(state, cursor, state.event_count)
+  defp remember_draft(
+         %{output_guarded?: false, event_buffer: buffer, current: %{run_id: id} = current} = state,
+         %Event{
+           type: :text_delta,
+           run_id: id,
+           root_run_id: id,
+           parent_run_id: nil,
+           payload: %{text: text}
+         }
+       )
+       when not is_nil(buffer) and is_binary(text) do
+    %{state | current: %{current | draft: Draft.append(current.draft, text)}}
+  end
+
+  defp remember_draft(state, _event), do: state
+
+  defp attach_reader(state, pid, :demand) do
+    if MapSet.member?(state.event_waiters, pid) or Map.has_key?(state.event_notices, pid),
+      do: state,
+      else: arm_reader(state, pid, state.seq > 0)
+  end
+
+  defp attach_reader(state, _pid, :none), do: state
+
+  defp drop_attachment(state, pid, attachments) do
+    activity(%{
+      state
+      | attachments: attachments,
+        event_waiters: MapSet.delete(state.event_waiters, pid),
+        event_notices: Map.delete(state.event_notices, pid)
+    })
+  end
+
+  defp acknowledge_events(%{event_notices: notices} = state, pid, ack, reply) do
+    case notices do
+      %{^pid => ^ack} ->
+        more? =
+          case reply do
+            {:ok, %{cursor: cursor}} -> cursor != Buffer.head(state)
+            _ -> false
+          end
+
+        arm_reader(%{state | event_notices: Map.delete(notices, pid)}, pid, more?)
+
+      _ ->
+        state
+    end
+  end
+
+  defp arm_reader(state, pid, true),
+    do: %{state | event_notices: notify_reader(pid, state.event_notices)}
+
+  defp arm_reader(state, pid, false),
+    do: %{state | event_waiters: MapSet.put(state.event_waiters, pid)}
+
+  defp notify_readers(state) do
+    notices = Enum.reduce(state.event_waiters, state.event_notices, &notify_reader/2)
+    %{state | event_waiters: MapSet.new(), event_notices: notices}
+  end
+
+  defp notify_reader(pid, notices) do
+    ref = make_ref()
+    send(pid, {:exagent_events_ready, self(), ref})
+    Map.put(notices, pid, ref)
   end
 
   @impl true

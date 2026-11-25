@@ -313,9 +313,9 @@ the status, an unconfirmed save makes every mutation return
 
 ## Subscribe before asynchronous admission
 
-The selective `receive` below suits a short-lived caller. In a long-lived GenServer
-or LiveView, subscribe once per topic and consume each event in `handle_info/2`,
-matching its namespace, conversation and request ID. [LiveView events and reconnect](recipes/framework-integrations.md#liveview-events-and-reconnect)
+The selective `receive` below suits a short-lived caller on the topic bus.
+Use a demand attachment for a long-lived GenServer or LiveView so a burst
+leaves one ready notice per reader. [Demand reads](#read-conversation-events-on-demand)
 
 ```elixir
 alias ExAgent.{Event, PubSub, Server}
@@ -596,36 +596,60 @@ spans use their own documented fields and omit free-form event metadata.
 The Server keeps its latest events in a bounded buffer, set with the start
 option `event_buffer: [max_events: 1024, max_bytes: 524_288]` (the default;
 bytes are the Erlang external size of each event) or `event_buffer: false`.
-A Server without `:pubsub` still buffers its events, `:text_delta` included, so
-`events_since/2` returns them; only `event_buffer: false` drops them.
-To reconnect, subscribe first, then replay what you missed and drop live
-events the replay already covered:
+A Server without `:pubsub` still buffers its events, including `:text_delta`,
+unless buffering is disabled.
+
+`events_since/3` reads in `seq` order and returns the cursor for the next
+read. A `nil` cursor starts at the oldest retained event. When combining replay
+with direct PubSub, subscribe before reading and use `Event.after?/2` to
+discard duplicates. The topic bus has no mailbox bound for its listeners.
+
+### Read conversation events on demand
+
+After authorizing the conversation, attach to its Server before taking the
+initial history snapshot. The calling reader consumes the notice and passes
+its reference as `ack:`. This example reads one page from a Test model.
 
 ```elixir
-alias ExAgent.{Event, Server}
+alias ExAgent.Server
 
-handle = fn last_cursor ->
-  case Server.events_since(server, last_cursor) do
-    {:ok, %{items: events, cursor: cursor}} ->
-      {:replayed, Enum.map(events, & &1.type), cursor}
+agent = ExAgent.new(model: %ExAgent.Models.Test{label: "Ready"})
+{:ok, server} = Server.start_link(agent: agent)
+:ok = Server.attach(server, self(), delivery: :demand)
+{:ok, page} = Server.history_page(server, projection: :chat, include_draft: true)
+{:ok, _request_id} = Server.send_message(server, "Start", stream_text: true)
 
-    {:error, {:cursor_expired, cursor}} ->
-      with {:ok, page} <- Server.history_page(server), do: {:reload, page, cursor}
-
-    {:error, :unavailable} = error ->
-      error
-  end
+receive do
+  {:exagent_events_ready, ^server, notice} ->
+    Server.events_since(server, page.event_cursor, ack: notice, limit: 64, max_bytes: 262_144)
+after
+  2000 -> {:error, :event_not_observed}
 end
-
-# A live event is new when Event.after?(event, cursor) is true.
 ```
 
-`events_since/2` returns the buffered events after the cursor, in `seq`
-order, and the cursor of the last published event. `nil` replays the whole
-buffer. A cursor of another `emitter_id` (the Server restarted), one older than
-the buffer or one ahead of the Server is expired: reload the persisted state,
-which is never lost, and continue from the returned cursor. Session has no
-event buffer.
+In a LiveView or GenServer, save the returned cursor and process one batch per
+notice. The Server sends another if buffered events are still waiting or new
+activity arrives. The default demand batch holds 64 events and up to 256 KiB
+of uncompressed ETF items. An event that cannot fit even in an empty batch
+returns `{:error, {:event_too_large, required_bytes}}`. Poll immediately with
+a larger limit or take a new snapshot. Use `Server.detach/2` when switching
+conversations, and match notices against the current owner's PID.
+
+A cursor from another owner, ahead of the head or behind the retention floor
+returns `{:error, {:cursor_expired, current}}`. Read
+`Server.history_page(server, projection: :chat, include_draft: true)` and
+continue from that page's `event_cursor`. The snapshot includes the active
+unguarded root draft up to 1 MiB, even when some deltas have expired. The
+draft is provisional and becomes `:omitted` if it exceeds the limit. A terminal can be
+recovered as visible history and owner status. Individual event envelopes are
+available only while buffered.
+
+Query `Server.pending/1` for current approval requests and `Server.receipt/2`
+with any unresolved admission key. For a Jobs notification, obtain the key
+from `Jobs.notification_key/1` or `Jobs.Durable.notification_key/2`. The
+`:chat` page projects its `JobNotice` as activity. A missing receipt leaves
+admission unresolved. An acknowledged receipt proves admission, which can
+precede execution or completion.
 
 ## Stream a one-shot run
 

@@ -4,6 +4,7 @@ defmodule ChatHostWeb.ChatLive.Show do
   alias ExAgent.{Conversations, Event, Server}
 
   @max_admission_expiry 9_223_372_036_854_775_807
+  @terminal_events [:run_finished, :run_paused, :run_failed, :server_request_cancelled]
 
   defguardp root_event?(event)
             when is_nil(event.parent_run_id) and
@@ -20,7 +21,9 @@ defmodule ChatHostWeb.ChatLive.Show do
       |> assign(
         scope: scope,
         key: {row.owner_id, row.id},
+        server: nil,
         draft: "",
+        draft_limit: 0,
         approvals: [],
         cursor: nil,
         uncertain_id: uncertain_id,
@@ -35,14 +38,15 @@ defmodule ChatHostWeb.ChatLive.Show do
       |> stream(:messages, [])
 
     if connected?(socket) do
-      :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
-
       case Conversations.call(Agents.Conversations, socket.assigns.key, fn pid ->
-             with :ok <- Server.attach(pid, self()), do: {:ok, pid}
+             with :ok <- Server.attach(pid, self(), delivery: :demand), do: {:ok, pid}
            end) do
         {:ok, pid} ->
           Process.monitor(pid)
-          {:ok, socket |> assign(:server, pid) |> history(:mount) |> pending()}
+          socket = socket |> assign(:server, pid) |> history(:mount)
+          # A receipt may trigger a URL patch, which must follow mount.
+          if uncertain_id, do: send(self(), :reconcile_admission)
+          {:ok, socket}
 
         {:error, :result_unconfirmed} ->
           {:ok, put_flash(socket, :error, "Attachment unconfirmed. Reload to reconnect.")}
@@ -56,7 +60,7 @@ defmodule ChatHostWeb.ChatLive.Show do
   end
 
   # Live patches mirror an unconfirmed admission key in the URL. Only mount
-  # restores it; only its receipt or a matching Server event clears it.
+  # restores it, and confirmation clears it.
   @impl true
   def handle_params(_params, _uri, socket), do: {:noreply, socket}
 
@@ -89,15 +93,32 @@ defmodule ChatHostWeb.ChatLive.Show do
   defp history(socket, mode) do
     opts =
       case mode do
-        :older -> [before: socket.assigns.before]
-        :latest -> [since: {socket.assigns.history_revision, socket.assigns.message_count}]
-        _ -> []
+        :older ->
+          [before: socket.assigns.before]
+
+        :latest when is_reference(socket.assigns.history_revision) ->
+          [since: {socket.assigns.history_revision, socket.assigns.message_count}]
+
+        _ ->
+          []
       end
 
-    case Server.history_page(socket.assigns.server, [projection: :chat] ++ opts) do
-      {:ok, page} -> apply_page(socket, page, mode)
-      {:error, :cursor_expired} -> history(socket, :reload)
-      {:error, :unavailable} -> unavailable(socket)
+    case Server.history_page(
+           socket.assigns.server,
+           [projection: :chat, include_draft: mode != :older] ++ opts
+         ) do
+      {:ok, page} when mode == :older ->
+        apply_page(socket, page, :older)
+
+      {:ok, page} ->
+        socket = socket |> apply_page(page, mode) |> pending()
+        if mode == :mount, do: socket, else: reconcile_admission(socket)
+
+      {:error, :cursor_expired} ->
+        history(socket, :reload)
+
+      {:error, :unavailable} ->
+        unavailable(socket)
     end
   end
 
@@ -105,7 +126,7 @@ defmodule ChatHostWeb.ChatLive.Show do
     socket |> stream(:messages, Enum.reverse(rows(page)), at: 0) |> assign(:before, page.before)
   end
 
-  defp apply_page(socket, page, mode) do
+  defp apply_page(socket, page, _mode) do
     count = socket.assigns.message_count
     reset? = socket.assigns.history_revision != page.revision or page.start > count
 
@@ -116,21 +137,16 @@ defmodule ChatHostWeb.ChatLive.Show do
         stream(socket, :messages, Enum.filter(rows(page), &(&1.id >= count)))
       end
 
-    socket =
-      assign(socket,
-        history_revision: page.revision,
-        message_count: page.total,
-        emitter: page.emitter_id,
-        guarded?: page.output_guarded?
-      )
-
-    if mode == :mount do
-      socket
-      |> assign(cursor: page.event_cursor, busy?: page.status == :running)
-      |> replay_draft(page)
-    else
-      socket
-    end
+    assign(socket,
+      history_revision: page.revision,
+      message_count: page.total,
+      emitter: page.emitter_id,
+      guarded?: page.output_guarded?,
+      busy?: page.status == :running,
+      cursor: page.event_cursor,
+      draft: page.draft || "",
+      draft_limit: page.draft_limit
+    )
   end
 
   defp rows(page) do
@@ -152,42 +168,11 @@ defmodule ChatHostWeb.ChatLive.Show do
     end
   end
 
-  # The history page tells us whether candidate text can appear in the draft.
-  defp replay_draft(socket, %{output_guarded?: false, status: :running} = page) do
-    case Server.events_since(socket.assigns.server, nil) do
-      {:ok, %{items: events}} ->
-        events
-        |> Enum.take_while(&(not Event.after?(&1, page.event_cursor)))
-        |> Enum.reduce(socket, fn
-          event, acc when not root_event?(event) ->
-            acc
-
-          %Event{type: :text_delta, payload: %{text: text}}, acc when is_binary(text) ->
-            update(acc, :draft, &(&1 <> text))
-
-          %Event{type: t}, acc
-          when t in [
-                 :run_started,
-                 :run_finished,
-                 :run_failed,
-                 :run_paused,
-                 :server_request_cancelled
-               ] ->
-            assign(acc, :draft, "")
-
-          _, acc ->
-            acc
-        end)
-
-      _ ->
-        socket
-    end
+  defp unavailable(socket) do
+    socket
+    |> assign(emitter: nil, draft: "", busy?: false)
+    |> put_flash(:error, "Conversation unavailable. Reload to reconnect.")
   end
-
-  defp replay_draft(socket, _), do: socket
-
-  defp unavailable(socket),
-    do: put_flash(socket, :error, "Conversation unavailable. Reload to reconnect.")
 
   defp pending(socket) do
     case Server.pending(socket.assigns.server) do
@@ -211,45 +196,89 @@ defmodule ChatHostWeb.ChatLive.Show do
          to: chat_path(socket, socket.assigns.uncertain_id && socket.assigns.admission_key)
        )}
 
-  def handle_info({:exagent_event, %Event{} = event}, socket) do
-    if {event.namespace, event.agent_id} == socket.assigns.key and
-         event.emitter_id == socket.assigns.emitter and Event.after?(event, socket.assigns.cursor) do
-      socket = assign(socket, :cursor, Event.cursor(event))
+  def handle_info(:reconcile_admission, socket), do: {:noreply, reconcile_admission(socket)}
 
-      socket =
-        if is_binary(socket.assigns.uncertain_id) and
-             event.request_id == socket.assigns.uncertain_id,
-           do: track_delivery(socket, nil),
-           else: socket
+  def handle_info({:exagent_events_ready, pid, notice}, %{assigns: %{server: pid}} = socket)
+      when is_pid(pid) and is_reference(notice) do
+    case Server.events_since(pid, socket.assigns.cursor, ack: notice) do
+      {:ok, %{items: events, cursor: cursor}} ->
+        {:noreply, apply_events(assign(socket, :cursor, cursor), events)}
 
-      socket =
-        case event do
-          event when not root_event?(event) ->
-            socket
+      {:error, {reason, _}} when reason in [:cursor_expired, :event_too_large] ->
+        {:noreply, history(socket, :latest)}
 
-          %Event{type: :run_started} ->
-            assign(socket, busy?: true, draft: "")
-
-          %Event{type: :text_delta, payload: %{text: text}}
-          when socket.assigns.guarded? == false and is_binary(text) ->
-            update(socket, :draft, &(&1 <> text))
-
-          %Event{type: :text_delta} ->
-            assign(socket, :busy?, true)
-
-          %Event{type: t}
-          when t in [:run_finished, :run_paused, :run_failed, :server_request_cancelled] ->
-            socket |> assign(draft: "", busy?: false) |> history(:latest) |> pending()
-
-          _ ->
-            socket
-        end
-
-      {:noreply, socket}
-    else
-      {:noreply, socket}
+      {:error, :unavailable} ->
+        {:noreply, unavailable(socket)}
     end
   end
+
+  def handle_info({:exagent_events_ready, _, _}, socket), do: {:noreply, socket}
+
+  defp apply_events(%{assigns: %{emitter: nil}} = socket, _events), do: history(socket, :latest)
+
+  defp apply_events(socket, events) do
+    if Enum.any?(events, &(root_event?(&1) and &1.type in @terminal_events)) do
+      history(socket, :latest)
+    else
+      socket =
+        if socket.assigns.uncertain_id &&
+             Enum.any?(events, &(&1.request_id == socket.assigns.uncertain_id)),
+           do: reconcile_admission(socket),
+           else: socket
+
+      apply_deltas(socket, events)
+    end
+  end
+
+  defp apply_deltas(socket, events) do
+    %{draft: draft, busy?: busy?, guarded?: guarded?, draft_limit: limit} = socket.assigns
+    draft = if is_binary(draft), do: {[draft], byte_size(draft)}, else: :omitted
+
+    {draft, busy?} =
+      Enum.reduce(events, {draft, busy?}, fn
+        event, acc when not root_event?(event) ->
+          acc
+
+        %Event{type: :run_started}, _ ->
+          {{[], 0}, true}
+
+        %Event{type: :text_delta, payload: %{text: text}}, {draft, _}
+        when not guarded? and is_binary(text) ->
+          {append_delta(draft, text, limit), true}
+
+        %Event{type: :text_delta}, {draft, _} ->
+          {draft, true}
+
+        _, acc ->
+          acc
+      end)
+
+    draft =
+      case draft do
+        :omitted -> :omitted
+        {reversed, _} -> IO.iodata_to_binary(Enum.reverse(reversed))
+      end
+
+    assign(socket, draft: draft, busy?: busy?)
+  end
+
+  defp append_delta({reversed, bytes}, text, limit) when bytes + byte_size(text) <= limit,
+    do: {[text | reversed], bytes + byte_size(text)}
+
+  defp append_delta(_, _, _), do: :omitted
+
+  defp reconcile_admission(
+         %{assigns: %{server: pid, emitter: emitter, uncertain_id: id, admission_key: key}} =
+           socket
+       )
+       when is_pid(pid) and is_binary(emitter) and is_binary(id) do
+    case Server.receipt(pid, key) do
+      {:ok, _} -> track_delivery(socket, nil)
+      {:error, _} -> socket
+    end
+  end
+
+  defp reconcile_admission(socket), do: socket
 
   @impl true
   def handle_event("older", _, %{assigns: %{before: nil}} = socket), do: {:noreply, socket}
@@ -302,6 +331,9 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   def handle_event("check-admission", _, %{assigns: %{uncertain_id: nil}} = socket),
     do: {:noreply, socket}
+
+  def handle_event("check-admission", _, %{assigns: %{server: nil}} = socket),
+    do: {:noreply, unavailable(socket)}
 
   def handle_event("check-admission", _, socket) do
     case Server.receipt(socket.assigns.server, socket.assigns.admission_key) do
@@ -362,7 +394,7 @@ defmodule ChatHostWeb.ChatLive.Show do
       <button :if={@before} id="older" phx-click="older">Load earlier messages</button>
       <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id} data-kind={row.kind}><strong :if={row.kind == :activity}>Activity · </strong>{row.text}</p></div>
       <p :if={@guarded? and @busy?} id="progress" role="status">Working…</p>
-      <p id="draft">{@draft}</p>
+      <p id="draft">{if @draft == :omitted, do: "Draft exceeds the display limit", else: @draft}</p>
       <p :if={@uncertain_id} id="admission" role="status">Delivery unconfirmed for {@uncertain_id}. Waiting for confirmation.</p>
       <button :if={@uncertain_id} phx-click="check-admission">Check admission</button>
       <form id="prompt" phx-submit="send"><input type="hidden" name="submission" value={elem(@admission_key, 1)}/><label>Message <input name="prompt" required /></label><button disabled={@uncertain_id != nil or @emitter == nil}>Send</button></form>

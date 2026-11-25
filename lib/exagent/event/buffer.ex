@@ -64,43 +64,55 @@ defmodule ExAgent.Event.Buffer do
     end
   end
 
-  def page(state, cursor, limit) do
-    head = state.emitter_id <> ":" <> Integer.to_string(state.seq)
+  def head(state), do: state.emitter_id <> ":" <> Integer.to_string(state.seq)
+
+  def page(state, cursor, limit, max_bytes \\ nil) do
+    head = head(state)
+    # Version, LIST_EXT header and NIL_EXT tail cost seven bytes in total.
+    remaining = if max_bytes, do: max_bytes - 7, else: state.event_bytes
 
     case cursor do
       nil ->
-        read(state, 0, limit, head)
+        read(state, 0, limit, remaining, head)
 
       {:ok, emitter, seq}
       when emitter == state.emitter_id and seq >= state.event_floor and seq <= state.seq ->
-        read(state, seq, limit, head)
+        read(state, seq, limit, remaining, head)
 
       _ ->
         {:error, {:cursor_expired, head}}
     end
   end
 
-  defp read(_state, _seq, 0, head), do: {:ok, %{items: [], cursor: head}}
+  defp read(state, seq, limit, remaining, head) do
+    case collect(state.events, seq, limit, remaining, []) do
+      {:ok, []} ->
+        {:ok, %{items: [], cursor: head}}
 
-  defp read(state, seq, limit, head) do
-    items =
-      state.events
-      |> Stream.unfold(fn queue ->
-        case :queue.out(queue) do
-          {{:value, entry}, rest} -> {entry, rest}
-          {:empty, _} -> nil
-        end
-      end)
-      |> Stream.drop_while(fn {event_seq, _, _} -> event_seq <= seq end)
-      |> Enum.take(limit)
-      |> Enum.map(fn {_, encoded, _} -> :erlang.binary_to_term(encoded) end)
+      {:ok, [last | _] = items} ->
+        {:ok, %{items: Enum.reverse(items), cursor: ExAgent.Event.cursor(last)}}
 
-    cursor =
-      case List.last(items) do
-        nil -> head
-        event -> ExAgent.Event.cursor(event)
-      end
+      error ->
+        error
+    end
+  end
 
-    {:ok, %{items: items, cursor: cursor}}
+  defp collect(_queue, _seq, 0, _remaining, acc), do: {:ok, acc}
+
+  defp collect(queue, seq, limit, remaining, acc) do
+    case :queue.out(queue) do
+      {{:value, {event_seq, _, _}}, rest} when event_seq <= seq ->
+        collect(rest, seq, limit, remaining, acc)
+
+      {{:value, {_, encoded, bytes}}, rest} when bytes - 1 <= remaining ->
+        event = :erlang.binary_to_term(encoded)
+        collect(rest, seq, limit - 1, remaining - (bytes - 1), [event | acc])
+
+      {{:value, {_, _, bytes}}, _rest} when acc == [] ->
+        {:error, {:event_too_large, bytes + 6}}
+
+      _ ->
+        {:ok, acc}
+    end
   end
 end

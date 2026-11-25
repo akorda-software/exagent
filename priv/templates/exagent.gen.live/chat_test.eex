@@ -44,10 +44,10 @@ defmodule <%= @web %>.ChatLiveTest do
     assert :ok = ExAgent.Jobs.notify_server(server, job)
     assert_receive {:exagent_event, %Event{type: :run_finished, request_id: "job_chat"}}, 5000
     assert_visible = fn view ->
+      assert eventually(fn -> has_element?(view, "#messages [data-kind='activity']", "Background job search (job_chat) succeeded") end)
       assert has_element?(view, "#messages p", "Earlier")
       assert has_element?(view, "#messages p", "Visible question")
       assert has_element?(view, "#messages p", "Hello world")
-      assert has_element?(view, "#messages [data-kind='activity']", "Background job search (job_chat) succeeded")
       refute render(view) =~ "private job result"
       assert has_element?(view, "#draft:empty")
       refute render(view) =~ "private thought"
@@ -57,6 +57,92 @@ defmodule <%= @web %>.ChatLiveTest do
     {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}")
     assert_visible.(reconnected)
     Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
+  end
+
+  test "slow readers recover an expired cursor, the full draft and confirmed turns", %{conn: conn, scope: scope} do
+    alias ExAgent.Message.Part
+    parent = self()
+    text = String.duplicate("burst-", 4095) <> "tail"
+    wait = fn ->
+      send(parent, {:burst_ready, self()})
+      receive do
+        :finish -> :ok
+      after
+        5000 -> raise "test did not release the stream"
+      end
+    end
+    response = ExAgent.Message.new_response([%Part.Text{content: text}], finish_reason: :stop)
+    request = Test.stream(List.duplicate({:text_delta, "burst-"}, 4095) ++ [text_delta: "tail", await: wait], {:finish, response})
+    use_test_agent(ExAgent.new(model: %Test{script: [request, "Job complete"]}))
+
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    admission = {expires, nonce} = Server.new_admission_key()
+    query = [unconfirmed: nonce, expires: expires]
+    path = ~p"/chat/#{row.id}"
+    {:ok, stalled, _} = live(conn, ~p"/chat/#{row.id}?#{query}")
+    assert has_element?(stalled, "#admission", "req_" <> nonce)
+    {:ok, active, _} = live(conn, path)
+    owner = Conversations.whereis(Agents.Conversations, key)
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    :ok = :sys.suspend(stalled.pid)
+    :ok = :sys.suspend(active.pid)
+
+    try do
+      {:ok, %{request_id: request_id}} = Server.send_message(owner, "Burst", idempotency_key: admission, stream_text: true)
+      assert_receive {:burst_ready, worker}, 5000
+      for reader <- [stalled, active] do
+        assert [one_notice] = event_messages(reader.pid)
+        assert {:exagent_events_ready, ^owner, _} = one_notice
+      end
+      {:ok, remount, _} = live(conn, path)
+      assert has_element?(remount, "#draft", text)
+
+      :ok = :sys.resume(active.pid)
+      assert eventually(fn -> has_element?(active, "#draft", text) end)
+      send(worker, :finish)
+      assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^request_id}}, 5000
+      job = %ExAgent.Jobs.Job{id: "gap_job", status: :succeeded, name: "search", result: "private job details", finished_at: DateTime.utc_now()}
+      assert :ok = ExAgent.Jobs.notify_server(owner, job)
+      assert_receive {:exagent_event, %Event{type: :run_finished, request_id: "gap_job", run_id: job_run}}, 5000
+      assert {:ok, %{run_id: ^job_run, status: :admitted}} = Server.receipt(owner, ExAgent.Jobs.notification_key(job))
+      assert [{:exagent_events_ready, ^owner, _}] = event_messages(stalled.pid)
+
+      :ok = :sys.resume(stalled.pid)
+      assert_patch(stalled, path, 2000)
+      {:ok, finished, _} = live(conn, path)
+      for reader <- [active, stalled, remount, finished] do
+        assert eventually(fn -> has_element?(reader, "#messages [data-kind='activity']", "Background job search (gap_job) succeeded") end)
+        assert has_element?(reader, "#messages p", text)
+        refute render(reader) =~ "private job details"
+        refute has_element?(reader, "#admission")
+        assert has_element?(reader, "#draft:empty")
+      end
+    after
+      for reader <- [stalled, active], Process.alive?(reader.pid), do: :sys.resume(reader.pid)
+      Conversations.stop(Agents.Conversations, key)
+    end
+  end
+
+  defp event_messages(pid) do
+    {:messages, messages} = Process.info(pid, :messages)
+    Enum.filter(messages, fn
+      {:exagent_events_ready, _, _} -> true
+      {:exagent_event, _} -> true
+      _ -> false
+    end)
+  end
+
+  # The topic observer and each LiveView process advance independently.
+  defp eventually(check, attempts \\ 200)
+  defp eventually(check, 0), do: check.()
+  defp eventually(check, attempts) do
+    if check.() do
+      true
+    else
+      Process.sleep(10)
+      eventually(check, attempts - 1)
+    end
   end
 
   test "a timed-out stream clears its draft in the live and reconnected chat", %{conn: conn, scope: scope} do
@@ -78,12 +164,12 @@ defmodule <%= @web %>.ChatLiveTest do
     form(view, "#prompt", prompt: "Start") |> render_submit()
     assert_receive {:draft_ready, worker}, 5000
     assert_receive {:exagent_event, %Event{type: :text_delta, run_id: id, payload: %{text: "ished"}}}, 5000
-    assert has_element?(view, "#draft", "unfinished")
+    assert eventually(fn -> has_element?(view, "#draft", "unfinished") end)
     send(worker, :finish)
     assert_receive {:exagent_event, %Event{type: :run_failed, run_id: ^id}}, 5000
     {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}")
     for chat <- [view, reconnected] do
-      assert has_element?(chat, "#draft:empty")
+      assert eventually(fn -> has_element?(chat, "#draft:empty") end)
       refute has_element?(chat, "#messages p", "unfinished")
     end
     Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
@@ -112,18 +198,18 @@ defmodule <%= @web %>.ChatLiveTest do
       assert_receive :cancel_draft_ready, 5000
       assert_receive {:exagent_event, %Event{type: :text_delta, run_id: run_id}}, 5000
       if @guarded_cancellation do
-        assert has_element?(view, "#progress")
+        assert eventually(fn -> has_element?(view, "#progress") end)
       else
-        assert has_element?(view, "#draft", "cancelled draft")
+        assert eventually(fn -> has_element?(view, "#draft", "cancelled draft") end)
       end
       server = Conversations.whereis(Agents.Conversations, {row.owner_id, row.id})
       assert :ok = Server.abort(server)
       assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run_id, root_run_id: ^run_id, parent_run_id: nil}}, 5000
       {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}")
       for chat <- [view, reconnected] do
+        assert eventually(fn -> has_element?(chat, "#messages p", "Stop while streaming") end)
         assert has_element?(chat, "#draft:empty")
         refute has_element?(chat, "#progress")
-        assert has_element?(chat, "#messages p", "Stop while streaming")
         refute has_element?(chat, "#messages p", "cancelled draft")
       end
       Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
@@ -213,14 +299,14 @@ defmodule <%= @web %>.ChatLiveTest do
         assert_receive {:exagent_event, %Event{type: :text_delta, payload: %{text: ^candidate}}}, 5000
         {:ok, remount, _} = live(conn, ~p"/chat/#{row.id}")
         for reader <- [view, remount] do
-          assert has_element?(reader, "#progress")
+          assert eventually(fn -> has_element?(reader, "#progress") end)
           refute render(reader) =~ "PRIVATE_"
         end
         send(worker, decision)
         assert_receive {:exagent_event, %Event{type: ^terminal}}, 5000
         {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}")
         for reader <- [view, remount, reconnected] do
-          refute has_element?(reader, "#progress")
+          assert eventually(fn -> not has_element?(reader, "#progress") end)
           assert has_element?(reader, "#messages p", "Accepted final")
           refute render(reader) =~ "PRIVATE_"
         end
@@ -285,13 +371,13 @@ defmodule <%= @web %>.ChatLiveTest do
     assert_receive {:exagent_event, %Event{type: :text_delta, run_id: ^root,
       payload: %{text: "ROOT_ANSWER"}}}, 5000
     for view <- [live_view, remounted] do
-      assert has_element?(view, "#draft", "ROOT_ANSWER")
+      assert eventually(fn -> has_element?(view, "#draft", "ROOT_ANSWER") end)
       refute render(view) =~ "PRIVATE_CHILD"
     end
     send(worker, :finish)
     assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^root}}, 5000
     for view <- [live_view, remounted] do
-      assert has_element?(view, "#messages p", "ROOT_ANSWER")
+      assert eventually(fn -> has_element?(view, "#messages p", "ROOT_ANSWER") end)
       refute render(view) =~ "PRIVATE_CHILD"
     end
     :ok = Conversations.stop(Agents.Conversations, key)
@@ -314,7 +400,7 @@ defmodule <%= @web %>.ChatLiveTest do
     refute has_element?(view, "#older")
     replacement = for _ <- history, do: ExAgent.Message.new_request([%ExAgent.Message.Part.User{content: "new row"}])
     {:ok, _} = Server.chat(server, "replacement", message_history: replacement)
-    assert has_element?(view, "#messages p", "replacement")
+    assert eventually(fn -> has_element?(view, "#messages p", "replacement") end)
     refute render(view) =~ "old row"
     Conversations.stop(Agents.Conversations, key)
   end
@@ -326,7 +412,6 @@ defmodule <%= @web %>.ChatLiveTest do
     :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
     {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
     owner = Conversations.whereis(Agents.Conversations, key)
-    {:ok, %{emitter_id: emitter}} = Server.health(owner)
     :ok = :sys.suspend(owner)
     {id, path} = try do
       html = form(view, "#prompt", prompt: "Once") |> render_submit()
@@ -335,15 +420,16 @@ defmodule <%= @web %>.ChatLiveTest do
       assert has_element?(view, "#prompt button[disabled]")
       assert has_element?(view, "button[phx-click=check-admission]")
       render_submit(view, "send", %{"prompt" => "Duplicate"})
-      send(view.pid, {:exagent_event, %Event{id: "other-event", occurred_at: DateTime.utc_now(), namespace: row.owner_id, agent_id: row.id, emitter_id: emitter, seq: 1, type: :run_started, request_id: "other"}})
+      send(view.pid, {:exagent_events_ready, self(), make_ref()})
       assert has_element?(view, "#admission", id)
       {id, path}
     after
       :sys.resume(owner)
     end
     assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^id}}, 5000
+    assert_patch(view, ~p"/chat/#{row.id}", 2000)
     refute has_element?(view, "#admission")
-    assert has_element?(view, "#messages p", "Delivered once")
+    assert eventually(fn -> has_element?(view, "#messages p", "Delivered once") end)
     refute has_element?(view, "#messages p", "Duplicate")
     old_nonce = String.replace_prefix(id, "req_", "")
     assert_received {:exagent_event, %Event{type: :run_started, request_id: ^id}}
@@ -355,14 +441,10 @@ defmodule <%= @web %>.ChatLiveTest do
 
     :ok = Conversations.stop(Agents.Conversations, key)
     {:ok, remounted, _} = live(conn, path)
-    assert has_element?(remounted, "#admission", id)
-    assert has_element?(remounted, "#prompt button[disabled]")
-    render_submit(remounted, "send", %{"prompt" => "Once", "submission" => old_nonce})
-    assert has_element?(remounted, "#admission", id)
-    element(remounted, "button[phx-click=check-admission]") |> render_click()
-    assert_patch(remounted, ~p"/chat/#{row.id}")
+    assert_patch(remounted, ~p"/chat/#{row.id}", 2000)
     refute has_element?(remounted, "#admission")
     refute has_element?(remounted, "#prompt button[disabled]")
+    render_submit(remounted, "send", %{"prompt" => "Once", "submission" => old_nonce})
     assert has_element?(remounted, "#messages p", "Delivered once")
     refute_receive {:exagent_event, %Event{type: :run_started, request_id: ^id}}, 100
     :ok = Conversations.stop(Agents.Conversations, key)
@@ -419,7 +501,7 @@ defmodule <%= @web %>.ChatLiveTest do
       {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
       form(view, "#prompt", prompt: "Review") |> render_submit()
       assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
-      assert has_element?(view, "h2", "Review review_note")
+      assert eventually(fn -> has_element?(view, "h2", "Review review_note") end)
       :ok = Conversations.stop(Agents.Conversations, key)
       {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
       assert has_element?(view, "h2", "Review review_note")
@@ -447,11 +529,11 @@ defmodule <%= @web %>.ChatLiveTest do
     row = Chat.create(scope)
     key = {row.owner_id, row.id}
     :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
-    # Ecto.UUID accepts any letter case; the view must still follow the canonical topic.
+    # Ecto.UUID accepts any letter case. The view opens the canonical conversation.
     {:ok, view, _} = live(conn, ~p"/chat/#{String.upcase(row.id)}")
     form(view, "#prompt", prompt: "Review") |> render_submit()
     assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
-    assert has_element?(view, "h2", "Review review_note")
+    assert eventually(fn -> has_element?(view, "h2", "Review review_note") end)
     form(view, "form[id^=review-]", message: "") |> render_submit(%{"action" => "approve"})
     [job] = Oban.Testing.all_enqueued(repo: <%= @repo %>, worker: Agents.ResumeWorker)
     :ok = Supervisor.terminate_child(<%= @host %>.Supervisor, Agents.Conversations)

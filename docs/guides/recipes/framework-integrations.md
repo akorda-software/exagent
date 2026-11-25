@@ -23,8 +23,8 @@ this variant in production requires the host setting
 
 The generated code belongs to the application. Review its tool and versioned
 continuation bindings when changing the model or its policy. A lost admission
-reply carries the request ID. Keep it while waiting for a matching conversation
-event and suppress further submissions during that wait.
+reply carries the request ID. Keep the original admission key and suppress
+further submissions until its receipt is confirmed.
 
 For the chat list, `MyApp.Chat.list(scope)` reads the host's conversation rows
 for the authenticated owner. These include chats with continuations and
@@ -36,10 +36,12 @@ cover chats persisted in snapshot mode.
 
 `ChatLive.Show` calls `Chat.get!(scope, id)` to check ownership before
 activating the conversation. On connected mount it attaches to the Server,
-subscribes to the scoped topic and loads the newest 40 positions with a 64 KiB
-items budget. The page carries an event cursor and history revision from that
-same owner. Root terminals, including `:server_request_cancelled`, clear the
-draft and progress and fetch changes since the previous head. The **Load earlier
+using `delivery: :demand`, and loads the newest 40 positions with a 64 KiB
+items budget. An attached reader gets one pending `:exagent_events_ready`
+notice and acknowledges it with a bounded `Server.events_since/3` read. The
+page carries an event cursor and history revision from the same owner. On a
+root terminal, including `:server_request_cancelled`, the view refreshes from
+history and shows the current draft and progress. The **Load earlier
 messages** button prepends older rows. A replacement reloads the latest window
 even if the message count stays the same. A Server restart remounts the view.
 
@@ -49,30 +51,36 @@ On a local 2,002-message idle conversation, eight concurrent readers made
 to 55/79 µs. These are process reads on one host, excluding browser rendering
 and transport. Reproduce with `mix run test/support/history_remount_probe.exs`.
 
-When `page.output_guarded?` is false, the chat can display and replay provisional
-text from the root run. It requires a matching run and root ID and an absent parent ID.
-Delegated runs can publish their own candidates via `child_events: :all`.
-Connected and remounted readers skip those events when updating the draft.
+When `page.output_guarded?` is false, the chat displays provisional text from
+the root run. It requires a matching run and root ID and an absent parent ID.
+`include_draft: true` provides the current draft at the history page's cursor.
+This recovers deltas that fell out of the event buffer before the reader
+resumed. The 1 MiB draft limit applies during live delivery and recovery.
 Structured output, an output guardrail or any output validator sets the flag
 for the whole root run. Both readers see progress during validation
-and retries, then see the accepted value on success. On reconnect, use the
-flag from the mounted page before replaying any deltas. A remount against the
+and retries, then see the accepted value on success. A remount against the
 same owner can display cached finals. After an owner restart, protected
 assistant rows without acceptance evidence are hidden. The
 generated durable configuration supports root input guards. For output guards
 configure a live Server with `continuation: nil` in the host's bindings.
 
-The LiveView filters events by namespace, conversation, emitter and cursor.
+The LiveView reads only from the PID of the authorized conversation.
 If admission returns `{:error, {:delivery_unconfirmed, id}}`, it displays
-the ID, disables Send and guards the submit handler. A matching event or a
-confirmed receipt clears that state. The URL carries the nonce and expiry
-for receipt lookup after remount. A missing acknowledgement is insufficient
-evidence to resend.
-On completion or remount, read `Server.history_page/2` with `projection: :chat`.
+the ID, disables Send and guards the submit handler. The URL carries the nonce
+and expiry. The view checks its receipt on a matching event, on remount and
+when recovering an expired event cursor. A missing acknowledgement is
+insufficient evidence to resend.
+On completion, a replay gap or remount, read `Server.history_page/2` with
+`projection: :chat` and refresh pending approvals.
 Render `{:job_notice, notice}` as host activity with the job ID, status and name.
 Tool results, reasoning, provider metadata and raw messages
 stay out of the transcript DOM. The authorized review card separately shows
 the proposed tool arguments.
+
+With a stopped local reader, 4,096 synthetic deltas and an eight-event buffer,
+the topic bus left 4,101 messages in its mailbox and demand delivery left one.
+The offline `server_demand_test.exs` regression checks the complete root draft
+before completion and the retained terminal and transcript afterwards.
 
 ## Queue delivery
 

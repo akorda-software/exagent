@@ -4,6 +4,7 @@ if Code.ensure_loaded?(Igniter) do
     @shortdoc "Generate a host-owned Phoenix chat"
     @moduledoc """
     Generate the host-owned Phoenix chat after running `mix exagent.install`.
+    The LiveView reads conversation events in bounded batches from its Server.
 
         mix exagent.gen.live Chat
 

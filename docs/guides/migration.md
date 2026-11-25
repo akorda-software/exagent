@@ -236,13 +236,19 @@ jobs can keep using `job_dispatch.ex`. See [Framework integrations](recipes/fram
 
 The host owns the files the generator writes. If you generated the chat with a
 3.0 pre-release, compare `ChatLive.Show` and its tests with fresh output from
-the same auth variant in a disposable host. Use paged `:chat` reads for mount,
-earlier messages and root terminals, including `:server_request_cancelled`.
-Clear the draft and progress on root cancellation. Render
+the same auth variant in a disposable host. Change the connected mount from
+`PubSub.subscribe/2` and `Server.attach/2` to
+`Server.attach(pid, self(), delivery: :demand)`. Replace the per-event handler
+with a handler for `{:exagent_events_ready, pid, notice}`. Read
+`Server.events_since(pid, cursor, ack: notice)` once per notice.
+Use paged `:chat` reads for mount, earlier messages and root terminals,
+including `:server_request_cancelled`. Render
 `{:job_notice, %ExAgent.Message.Part.JobNotice{}}` as activity. Use
 `output_guarded?` for progress-only rendering in replay and live delivery,
-including all structured output. Reload the current window after
-`:cursor_expired`, which can also follow a confirmed snapshot retry.
+including all structured output. On event cursor expiry or an oversized
+event, rebuild with `Server.history_page(pid, projection: :chat, include_draft: true)`
+and continue from the page's event cursor. The snapshot covers the active draft
+and the history available to the view. [Demand reads](runtime-and-events.md#read-conversation-events-on-demand)
 
 When preserving snapshots in a custom Store, round-trip the optional
 `output_guarded` field as part of the snapshot. Older snapshots and
@@ -255,8 +261,10 @@ Assert that private instructions and reasoning are absent from the DOM after a t
 and after remount. Handle `{:delivery_unconfirmed, request_id}` in the submit
 handler, keep the ID in the chat URL across reloads and owner changes, display
 it, disable the button and guard repeated submits until
-a matching event arrives from the authorized conversation and emitter. Keep
-ordinary admission errors distinct. Port the lost-reply and duplicate-job
+the scoped receipt confirms admission. Query it on the related events,
+after cursor expiry and on remount. For a Jobs notice use its notification key
+to recover the same admission receipt. Keep ordinary admission errors distinct.
+Port the lost-reply and duplicate-job
 tests and run them against your own LiveView and worker.
 
 ### Handle process and MCP acknowledgements

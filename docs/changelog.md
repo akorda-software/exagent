@@ -406,6 +406,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- The generated LiveView reads Server events on demand. One ready notice per
+  attached reader replaces per-event messages in the chat mailbox. Batches
+  support event and ETF byte limits. On a gap the view reloads its history
+  page, the bounded root draft, pending approvals and any unresolved admission
+  receipt. The chat projection includes Jobs activity. Existing host views
+  can adopt the same loop. [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
+
 - Terminal events and the `:visible_text` and `:chat` history projections use
   declared Jason encoders for accepted structured values, including embedded
   structs. The Ecto embedded dump is the fallback. Both paths use the run's

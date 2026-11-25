@@ -432,6 +432,18 @@ defmodule DocumentationProbe do
     assert printed == "Hello from Elixir"
   end
 
+  test "runtime guide reads a bounded conversation batch on demand" do
+    {{:ok, %{items: [%ExAgent.Event{type: :run_started} | _] = items}}, bindings, diagnostics} =
+      evaluate(
+        block("docs/guides/runtime-and-events.md", "### Read conversation events on demand")
+      )
+
+    GenServer.stop(Keyword.fetch!(bindings, :server))
+    clean!(diagnostics)
+    assert length(items) <= 64
+    assert :erlang.external_size(items) <= 262_144
+  end
+
   test "runtime guide builds background and query tools for one Jobs process" do
     {agent, bindings, diagnostics} =
       evaluate(block("docs/guides/runtime-and-events.md", "## Run work in the background"),

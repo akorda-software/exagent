@@ -1,7 +1,9 @@
 defmodule ExAgent.Server.HistoryPage do
   @moduledoc false
   alias ExAgent.{Message, Options, Retention}
+  alias ExAgent.Event.Buffer
   alias ExAgent.Message.Part
+  alias ExAgent.Server.Draft
 
   # The tuple shares message terms with the canonical list. Rebuild on writer
   # transitions so a reader only visits its own window.
@@ -17,6 +19,7 @@ defmodule ExAgent.Server.HistoryPage do
         before: nil,
         since: nil,
         projection: :messages,
+        include_draft: false,
         timeout: 5_000
       )
 
@@ -35,6 +38,8 @@ defmodule ExAgent.Server.HistoryPage do
       :projection,
       ":messages, :visible_text or :chat"
     )
+
+    Options.check!(is_boolean(opts[:include_draft]), label, :include_draft, "a boolean")
 
     for key <- [:before, :since] do
       cursor = opts[key]
@@ -171,20 +176,40 @@ defmodule ExAgent.Server.HistoryPage do
             []
           )
 
-        {:ok,
-         %{
-           items: items,
-           start: start,
-           total: count,
-           revision: index.revision,
-           before: if(start > 0, do: {index.revision, start}),
-           head: {index.revision, count},
-           status: state.status,
-           output_guarded?: state.output_guarded?,
-           event_cursor: state.emitter_id <> ":" <> Integer.to_string(state.seq),
-           emitter_id: state.emitter_id
-         }}
+        page = %{
+          items: items,
+          start: start,
+          total: count,
+          revision: index.revision,
+          before: if(start > 0, do: {index.revision, start}),
+          head: {index.revision, count},
+          status: state.status,
+          output_guarded?: state.output_guarded?,
+          event_cursor: Buffer.head(state),
+          emitter_id: state.emitter_id
+        }
+
+        {:ok, if(opts.include_draft, do: include_draft(page, state), else: page)}
     end
+  end
+
+  defp include_draft(page, state) do
+    draft =
+      case state do
+        %{
+          output_guarded?: false,
+          status: :running,
+          event_buffer: buffer,
+          current: %{draft: draft}
+        }
+        when not is_nil(buffer) ->
+          Draft.read(draft)
+
+        _ ->
+          nil
+      end
+
+    Map.merge(page, %{draft: draft, draft_limit: Draft.max_bytes()})
   end
 
   defp collect(_, pos, limit, _, _, acc) when pos == 0 or limit == 0, do: {acc, pos}

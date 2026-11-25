@@ -13,6 +13,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Entrega por demanda en el chat (ola 12, punto 2).** El Server coalesce
+  avisos por lector y lee por cursor con límite de eventos y bytes. Con
+  4.096 deltas y ocho eventos retenidos, el buzón detenido pasó de 4.101
+  mensajes a uno. `server_demand_test.exs` y `gen-live` comprueban el
+  borrador raíz, el final visible y la recuperación de un aviso de Jobs con
+  su recibo. La entrega cubre el buffer volátil y la historia autorizada.
 - **Migración 2.3 a 3.0 (ola 11).** El ensayo anterior pasó 9/9 con
   la aplicación migrada y restauró registros publicados. La guía cubre el
   autorizador C7, los contadores de fin de run, la lectura SQL antes y

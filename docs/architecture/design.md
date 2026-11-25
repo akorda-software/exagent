@@ -800,9 +800,10 @@ La integración Phoenix recomendada es el chat generado, propiedad del host;
 `gen-live` verifica la app y PostgreSQL con Models.Test. Para runs sin Server
 se conserva la receta `job_dispatch.ex`.
 
-El chat generado usa `history_page/2` al montar, avanzar y pedir filas anteriores.
-Historial y replay guardan porciones de binario desacopladas del original. El
-borrador solo incorpora deltas con ID de run igual al de raíz y sin padre. El
+El chat generado se adjunta al dueño con `delivery: :demand`. Lee
+`history_page/2` al montar, ante un hueco o un terminal, y al pedir filas
+anteriores. Historial, replay y borrador desacoplan las porciones binarias.
+El borrador solo incorpora deltas con ID de run igual al de raíz y sin padre. El
 valor estructurado aceptado usa la proyección JSON de los terminales, con el
 límite de payload del run y de la caché del dueño. Si falla, la fila queda oculta.
 La revisión local cambia al reemplazar el prefijo, reiniciar, resetear o
@@ -810,10 +811,11 @@ publicar una fila al confirmar un snapshot antes fallido. Toda salida
 estructurada, un guardrail de salida o un validador activa
 `output_guarded?`. La vista muestra progreso hasta el éxito y después
 presenta el valor aceptado. La cancelación del run raíz limpia el borrador,
-el progreso y refresca la vista. Si pierde el ACK de admisión, conserva el request_id
-y bloquea otro envío hasta recibir un evento de esa petición, conversación y
-emisor. Se suscribe al topic del id canónico de la fila, no al parámetro de la
-URL. Denegar sin motivo registra el mensaje por defecto. El instalador arranca
+el progreso y refresca la vista. Si pierde el ACK de admisión, el chat conserva
+la clave en la URL y bloquea otro envío hasta confirmar el recibo. Consulta el
+recibo al detectar un evento correlacionado, al reconstruir y al remontar. Abre
+el dueño desde el ámbito y el ID canónico de la fila autorizada. Denegar sin
+motivo registra el mensaje por defecto. El instalador arranca
 Conversations justo después del Repo, antes de Oban, y rechaza un módulo
 `Agents` ajeno sin `server_options/1`. El worker de reanudación devuelve el
 error, y Oban reintenta con backoff hasta 20 veces, si el registro no está
@@ -1014,11 +1016,20 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     del sobre en todos los tipos. `metadata_keys:` permite seleccionar claves exactas de primer
     nivel (átomos o strings) e incluye el valor entero de cada clave. `Runtime.info/2` aplica
     esa proyección por defecto y ofrece un redactor explícito propio.
-  - Backlog: `Event.cursor/1` (`"emitter_id:seq"`) y `Event.after?/2`. El Server guarda los últimos eventos
+  - Backlog. `Event.cursor/1` (`"emitter_id:seq"`) y `Event.after?/2`. El Server guarda los últimos eventos
     en `event_buffer` (por cuenta y por `external_size`; un evento mayor que `max_bytes` no se guarda) y
-    `events_since/2` devuelve `{:ok, %{items: events, cursor: cursor}}` sin hueco frente a los vivos, o
+    `events_since/3` devuelve `{:ok, %{items: events, cursor: cursor}}`, o
     `{:error, {:cursor_expired, actual}}` si el cursor es de otro emisor, adelantado o más viejo que el
     buffer. La entrega al buffer y a PubSub es síncrona dentro del callback del Server.
+  - Demanda. `Server.attach/3` admite `delivery: :demand` con buffer activo.
+    El dueño monitoriza al lector y envía un solo `{:exagent_events_ready, pid, ref}`
+    pendiente. Al leer con `ack: ref`, solo ese lector rearma el aviso. El
+    lote admite `limit:` y `max_bytes:`, por defecto 64 eventos y 256 KiB ETF en
+    demanda. Un evento que no cabe en un lote vacío informa su tamaño sin
+    avanzar el cursor. El hueco se recupera con `history_page/2`, `pending/1`
+    y el recibo de admisión si corresponde. El cursor de la página incluye
+    un borrador raíz optativo en curso de hasta 1 MiB, mientras vive el dueño
+    y permite texto provisional. Las partes `JobNotice` se leen en `:chat`.
 - *Topics.* Con namespace nil: `"exagent:agent:<id>"` y `"exagent:session:<id>"`. Con namespace:
   `"exagent:<kind>:exagent.scope.v1:" <> b64url(JSON [ns, kind, id])`. Construirlos con `Event.agent_topic/2` y `session_topic/2`.
 - *PubSub.* El behaviour exige `broadcast/3` y `subscribe/2`; `unsubscribe/2` es opcional. Un fallo del callback
@@ -1098,7 +1109,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - `request_id` del host (1–512 bytes) para correlacionar eventos tras perder un acuse. El mismo formato sirve al registro de continuación.
 - Identidad `{namespace, kind, id}` codificada en la clave de Store y en el topic: dos tenants con el mismo ID colisionaban.
 - `emitter_id` cambia en cada encarnación y `seq` es local a él; el cursor de `events_since/2` solo cubre el buffer de esa encarnación, no es un log durable.
-- Backpressure síncrono en stream y Events (K5): el run espera a su consumidor. Un buffer asíncrono habría desacoplado la latencia a cambio de memoria sin cota o de perder deltas.
+- El stream one-shot y la publicación del Server son síncronos (K5). La
+  entrega por demanda del Server deja un aviso por lector y comparte el mismo buffer.
 - Session persiste un checkpoint por transición completa; un cambio de turno nombra a quien recibe el turno y `shared_state_updated` a quien escribe.
 - En Session, las políticas integradas comparan IDs con igualdad exacta (como claves de mapa) y validan los roles al iniciarse con la misma regla que al restaurar.
 - La metadata se proyecta a JSON una sola vez al arrancar con Store: así no se confirman snapshots que el reinicio rechazaría.
@@ -1112,7 +1124,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - El replay de eventos se limita al buffer acotado de la encarnación del Server (`events_since/2`); Session no tiene buffer ni log durable (3.x). No hay replay de la cola ni una API para listar o cancelar una petición encolada concreta.
 - La evidencia de salida aceptada es local y acotada. La vista protegida oculta los candidatos del historial importado, restaurado o cuya evidencia ya se ha descartado.
 - Un Store síncrono puede agotar la espera de los controles (`:timeout`, 5 s por defecto) mientras la operación termina.
-- Las cotas de bytes se miden tras materializar el término del llamante; no protegen el buzón.
+- Las cotas de bytes se miden tras materializar el término del llamante.
+  La cota de avisos de demanda cubre ese canal. PubSub directo puede acumular
+  eventos completos en el buzón de sus lectores.
 - `seq` y `emitter_id` no autentican ni ordenan entre reinicios.
 - Telemetry y OTel no exportan `namespace`.
 - El HTTP nativo del exporter retiene perfiles y sockets (hay receta de VM aislada); `partial_success` se ignora.
@@ -1842,6 +1856,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Entrega por demanda y recuperación del chat
+
+- **Problema.** Un lector PubSub detenido acumuló 4.101 mensajes con 4.096 deltas, aunque el buffer retenía ocho eventos.
+- **Decisión.** Gestionar los avisos y los lotes en el dueño del cursor. Recuperar un hueco con historial, borrador raíz, bandeja y recibo.
+- **Alternativas.** Acotar solo el buffer deja intacto el buzón del lector. Coalescer después de recibir del bus desplaza la cola. Cambiar el behaviour PubSub afecta a consumidores por topic, Session, Jobs y datos transitorios.
+- **Impacto y migración.** El chat generado usa `attach/3` y `events_since/3`. Los hosts que ya lo generaron migran su `ChatLive.Show`. La adjunción sin demanda y las integraciones de PubSub conservan su contrato. Los formatos persistidos se leen tal cual.
+- **Evidencia.** `server_demand_test.exs` somete un lector a la misma ráfaga con un aviso pendiente. El arnés `gen-live` comprueba borrador activo, terminal, aviso de Jobs y consulta del recibo después de caducar el cursor.
 
 ### 2026-11-25 — Privacidad de informes Eval en la CLI
 
