@@ -28,7 +28,8 @@ defmodule ExAgent.MCP.Protocol do
 
   # Stdio requests the HTTP revision. An unbound client accepts a server's answer
   # with any revision whose tool surface it implements; a bound client pins one.
-  @stdio_protocol_versions ["2025-06-18", "2025-03-26", "2024-11-05"]
+  @http_protocol_version "2025-06-18"
+  @stdio_protocol_versions [@http_protocol_version, "2025-03-26", "2024-11-05"]
 
   @doc false
   def stdio_protocol_version, do: hd(@stdio_protocol_versions)
@@ -37,21 +38,33 @@ defmodule ExAgent.MCP.Protocol do
   def stdio_protocol_versions, do: @stdio_protocol_versions
 
   @doc false
+  def http_protocol_version, do: @http_protocol_version
+
+  @doc false
+  def initialize_params?(params), do: match?({:ok, _}, handshake(params, "clientInfo"))
+
+  @doc false
   # Shared `initialize` result check: `:invalid_initialize` for a malformed
   # result, `:unsupported_protocol_version` for a well-formed one in another revision.
-  def initialize_result(
-        %{
-          "protocolVersion" => version,
-          "capabilities" => caps,
-          "serverInfo" => %{"name" => name, "version" => server_version}
-        },
-        accepted
-      )
-      when is_binary(version) and is_map(caps) and is_binary(name) and is_binary(server_version) do
-    if version in accepted, do: {:ok, version}, else: {:error, :unsupported_protocol_version}
+  def initialize_result(params, accepted) do
+    with {:ok, version} <- handshake(params, "serverInfo") do
+      if version in accepted, do: {:ok, version}, else: {:error, :unsupported_protocol_version}
+    end
   end
 
-  def initialize_result(_, _), do: {:error, :invalid_initialize}
+  defp handshake(%{"protocolVersion" => version, "capabilities" => caps} = params, key)
+       when is_binary(version) and is_map(caps) do
+    case params[key] do
+      %{"name" => name, "version" => peer_version}
+      when is_binary(name) and is_binary(peer_version) ->
+        {:ok, version}
+
+      _ ->
+        {:error, :invalid_initialize}
+    end
+  end
+
+  defp handshake(_, _), do: {:error, :invalid_initialize}
 
   @doc "Encode a JSON-RPC request (with an `id`) as a newline-terminated binary."
   @spec encode_request(term(), String.t(), map()) :: iodata()

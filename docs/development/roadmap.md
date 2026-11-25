@@ -190,6 +190,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 |---|---|
 | Guardrails de entrada, salida y tools | Hecho. `guardrail_test.exs` y restauración publicada prueban el contrato síncrono, stream, delegación y los subconjuntos durables de Frame3/10/11. Sin modo especulativo. |
 | N1 Documentación normalizada | hecho |
+| Servidor MCP (ola 3) | Implementado: tools y agentes por JSON/Plug, sesiones ligadas al actor, cancelación, plazos y límites. Pruebas de núcleo/Plug, cliente ExAgent y cliente Python oficial 2.2.0 por loopback y compilación sin Plug. Pendientes: elicitación y SSE de servidor. |
 | K0 Retirada de legado | hecho |
 | N2 Higiene del código | hecho |
 | K1 Frontera de configuración | hecho (callbacks de streaming en `deps` retirados en K5) |
@@ -1054,8 +1055,6 @@ Ordenado por valor estimado; ninguno necesita romper contratos.
 - Resultados grandes por referencia con vista previa, y edición del contexto
   antes de resumir (I:harnesses 2, 4).
 - Limitador global por proveedor (RPM/TPM, `Retry-After`) (I:elixir-ecosystem 7).
-- Servidor MCP con un Plug Streamable HTTP para exponer `deftool` y agentes
-  (I:elixir-ecosystem 6; reabre un no-goal).
 - Guardrails con tripwire en entrada, salida y tools; depende de K4.
 - Catálogo declarativo de subagentes y dirigir el trabajo en curso
   (I:harnesses 6–7).

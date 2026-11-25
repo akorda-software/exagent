@@ -4,6 +4,110 @@
 exposes them as `ExAgent.Tool` values. Use those tools through the ordinary agent
 loop to retain local validation, permissions and scoped accounting.
 
+## Publish tools and agents
+
+Supervise one `ExAgent.MCP.Server` per catalogue. The following child
+specification exports a function tool and a deterministic agent.
+
+```elixir
+alias ExAgent.{Tool, UsageLimits}
+alias ExAgent.MCP.Server
+
+schema = %{type: "object", properties: %{text: %{type: "string"}}, required: ["text"]}
+echo = Tool.new(
+  name: "echo",
+  description: "Return the supplied text.",
+  parameters_json_schema: schema,
+  result_schema: schema,
+  call: fn _ctx, args -> Map.take(args, ["text"]) end
+)
+
+agent = ExAgent.new(model: %ExAgent.Models.Test{label: "Hello"},
+                    usage_limits: %UsageLimits{request_limit: 2})
+chat = Server.agent_tool(agent, name: "chat", timeout: 5_000)
+children = [{Server, name: MyApp.MCP, tools: [echo, chat]}]
+{:ok, supervisor} = Supervisor.start_link(children, strategy: :one_for_one)
+```
+
+Mount the optional Plug at a dedicated path before any body parser. In this
+example an upstream authentication plug assigns a verified principal ID.
+Return the same stable ID for each request from that principal. The tool and
+the exported agent receive it in `ctx.deps`.
+
+```elixir
+defmodule MyApp.MCPEndpoint do
+  def init(_opts) do
+    ExAgent.MCP.Server.Plug.init(
+      server: MyApp.MCP,
+      origins: ["https://app.example"],
+      max_body_bytes: 1_048_576,
+      authorize: fn conn ->
+        case conn.assigns[:verified_principal_id] do
+          id when is_binary(id) and id != "" -> {:ok, id}
+          _ -> {:error, :unauthenticated}
+        end
+      end
+    )
+  end
+
+  defdelegate call(conn, opts), to: ExAgent.MCP.Server.Plug
+end
+```
+
+In a Plug router, use `forward "/mcp", to: MyApp.MCPEndpoint`. The host owns
+the listener, TLS and authentication. Missing credentials return 401. The
+default Origin allowlist is empty. An absent Origin is accepted after
+authentication, and a present Origin must match an allowed origin exactly.
+
+- The server negotiates revision `2025-06-18` through `initialize`. Clients
+  send the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version`
+  on subsequent requests. Send `notifications/initialized` before listing or
+  calling tools. POST accepts one JSON-RPC message and returns JSON or an empty
+  202 for notifications. GET returns 405. DELETE stops the session's calls.
+- Sessions expire after `:session_ttl` milliseconds from creation. The default
+  is five minutes and `:max_sessions` is 128. Unknown, expired and other-actor
+  sessions return 404. A saturated session table returns 503. Pin all requests
+  for a session to the same server process.
+- The static list paginates in registration order. `:page_size` defaults to
+  64. A successful tool with `:result_schema` emits a validated JSON
+  object in `structuredContent` and its JSON encoding as text. Schema-free
+  tools emit text. `before_tool_call` runs before JSV validates the effective
+  arguments and `:permissions` authorizes the call. The server runs result
+  hooks after checking retention and validates the resulting output again.
+  `ExAgent.Guardrail.tool_input/2` and `tool_output/2` capabilities apply too:
+  an input tripwire answers `isError` without running the tool, and an output
+  tripwire withholds a confirmed result behind a JSON-RPC error (the effect is
+  not undone). Input and output guardrails raise at start, since an endpoint has
+  no model prompt or final output.
+  Configure `capabilities: [ExAgent.Tool.OutputLimit.new(max_bytes: 16_000)]`
+  for soft truncation. A preview that no longer satisfies the output schema
+  produces an error.
+- `{:tool_error, text}`, a model retry, invalid tool arguments, a hook denial
+  or a required human approval return `isError: true`. An unknown tool or
+  malformed `tools/call` uses JSON-RPC `-32602`. Deferral, invalid output,
+  hard retention and unconfirmed execution use a bounded `-32603` diagnostic.
+  A deferring callable has already run. Reconcile possible external effects
+  before issuing a new request.
+- `:max_calls` (32) bounds in-flight workers. An exclusive tool runs alone.
+  Saturation returns `-32000` without queueing. The shorter of the server
+  timeout, tool timeout and remaining session lifetime bounds each call.
+  An agent also enforces its usage limits, with a default ceiling of eight
+  model requests when its definition has no finite request limit.
+  `Server.agent_tool/2` accepts `:permissions` for the agent's inner tools.
+  For a structured agent, pass a schema describing its final JSON output,
+  such as `result_schema: ExAgent.OutputSchema.json_schema(Report)`.
+  A result with its own Jason encoder uses that encoder. A plain Ecto
+  schema uses its embedded JSON field dump.
+- Send `notifications/cancelled` with the original `requestId` to stop
+  the matching worker. Cancellation acknowledges both HTTP calls without a
+  JSON-RPC result. Disconnect alone leaves the call running until its deadline.
+  Session state is local and ephemeral. SSE, elicitation and durable resumption
+  are outside this profile. The byte limits bound host retention after decoding.
+
+Other transports can pass decoded JSON directly to `Server.handle/4` and
+end sessions with `Server.close/3`. JSON framing and HTTP behavior follow
+the [MCP Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).
+
 ## Combine servers
 
 ```elixir

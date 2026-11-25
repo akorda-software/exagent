@@ -107,6 +107,7 @@ defmodule ExAgent.Tool do
   defstruct name: nil,
             description: nil,
             parameters_json_schema: %{},
+            result_schema: nil,
             kind: :function,
             requires_approval: false,
             takes_ctx: true,
@@ -122,6 +123,7 @@ defmodule ExAgent.Tool do
           name: String.t(),
           description: String.t() | nil,
           parameters_json_schema: map() | boolean(),
+          result_schema: map() | nil,
           kind: kind(),
           requires_approval: boolean(),
           takes_ctx: boolean(),
@@ -226,6 +228,8 @@ defmodule ExAgent.Tool do
   options, a name that is neither nil nor a non-empty string and invalid
   execution controls raise `ArgumentError`. A tool given to an agent needs a
   name and a valid parameter schema; those are checked when a request offers it.
+  Set `:result_schema` to an object schema to publish and validate structured
+  results when exporting this tool with `ExAgent.MCP.Server`.
   """
   @spec new(keyword()) :: t()
   def new(opts) do

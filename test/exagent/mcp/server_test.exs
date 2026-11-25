@@ -1,0 +1,384 @@
+defmodule ExAgent.MCP.ServerTest do
+  use ExUnit.Case, async: true
+  alias ExAgent.MCP.{Protocol, Server}
+  alias ExAgent.{Permissions, Tool, UsageLimits}
+
+  defmodule Prepare do
+    use ExAgent.Capability
+    @impl true
+    def before_tool_call(_, call, ctx) do
+      case call.args do
+        %{"rewrite" => value} -> {:ok, %{call | args: %{"text" => value}}}
+        %{"blocked" => true} -> {:skip, {:deny, "Denied for #{ctx.deps}"}}
+        _ -> {:ok, call}
+      end
+    end
+  end
+
+  @schema %{
+    "type" => "object",
+    "properties" => %{"text" => %{"type" => "string"}},
+    "required" => ["text"]
+  }
+  @init %{
+    "protocolVersion" => "2025-11-25",
+    "clientInfo" => %{"name" => "test", "version" => "1"},
+    "capabilities" => %{}
+  }
+  defp req(method, params \\ %{}, id \\ 1),
+    do: %{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params}
+
+  defp note(method, params \\ %{}), do: req(method, params) |> Map.delete("id")
+
+  defp handle(server, sid, message, actor \\ "alice"),
+    do: Server.handle(server, sid, message, actor)
+
+  defp ready(server) do
+    {:ok, sid, %{"result" => _}} = handle(server, nil, req("initialize", @init))
+    {:ok, ^sid, nil} = handle(server, sid, note("notifications/initialized"))
+    sid
+  end
+
+  defp server(opts), do: start_supervised!({Server, Keyword.put_new(opts, :tools, [])})
+
+  defp call(server, sid, name, args \\ %{}, id \\ 9) do
+    {:ok, ^sid, response} =
+      handle(server, sid, req("tools/call", %{"name" => name, "arguments" => args}, id))
+
+    response
+  end
+
+  defp tool(name, fun, opts \\ []),
+    do: Tool.new([name: name, takes_ctx: false, call: fun] ++ opts)
+
+  test "tool guardrails block before the effect or withhold a confirmed result" do
+    parent = self()
+
+    guard =
+      ExAgent.Guardrail.tool_input("no_secrets", fn call ->
+        if call.args["text"] == "secret", do: {:tripwire, "pii"}, else: :ok
+      end)
+
+    leak =
+      ExAgent.Guardrail.tool_output("no_leak", fn part ->
+        if part.content == "LEAK", do: {:tripwire, nil}, else: :ok
+      end)
+
+    echo =
+      tool(
+        "echo",
+        fn %{"text" => text} ->
+          send(parent, {:effect, text})
+          if text == "leak", do: "LEAK", else: text
+        end,
+        parameters_json_schema: @schema
+      )
+
+    server = server(tools: [echo], capabilities: [guard, leak, Prepare])
+    sid = ready(server)
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => blocked}]}} =
+             call(server, sid, "echo", %{"rewrite" => "secret"})
+
+    assert blocked =~ "no_secrets"
+    refute_received {:effect, _}
+
+    assert %{"error" => %{"code" => -32603, "message" => withheld}} =
+             call(server, sid, "echo", %{"text" => "leak"}, 10)
+
+    assert withheld =~ "no_leak"
+    assert_received {:effect, "leak"}
+
+    assert %{"result" => %{"isError" => false}} = call(server, sid, "echo", %{"text" => "ok"}, 11)
+
+    input = ExAgent.Guardrail.input("prompt", fn _ -> :ok end)
+
+    assert_raise ArgumentError, ~r/tool_input/, fn ->
+      Server.start_link(tools: [], capabilities: [input])
+    end
+  end
+
+  test "negotiates the supported revision, requires initialized, bounds and binds sessions" do
+    server = server(max_sessions: 1)
+
+    assert {:ok, nil, %{"error" => %{"code" => -32602}}} =
+             handle(server, nil, req("initialize", Map.delete(@init, "capabilities")))
+
+    assert {:ok, nil, %{"error" => %{"code" => -32600}}} = handle(server, nil, [])
+    assert {:error, :session_required} = handle(server, nil, req("tools/list"))
+
+    assert {:ok, sid, %{"id" => "hello", "result" => result}} =
+             handle(server, nil, req("initialize", @init, "hello"))
+
+    assert {:ok, "2025-06-18"} = Protocol.initialize_result(result, ["2025-06-18"])
+    assert %{"tools" => %{}} == result["capabilities"]
+    assert {:error, :capacity} = handle(server, nil, req("initialize", @init))
+    assert {:error, :unknown_session} = handle(server, sid, req("ping"), "bob")
+    assert {:ok, ^sid, %{"error" => %{"code" => -32002}}} = handle(server, sid, req("tools/list"))
+    assert {:ok, ^sid, %{"result" => %{}}} = handle(server, sid, req("ping"))
+    assert {:ok, ^sid, nil} = handle(server, sid, note("notifications/initialized"))
+    assert {:ok, ^sid, %{"result" => %{"tools" => []}}} = handle(server, sid, req("tools/list"))
+    assert {:ok, ^sid, %{"error" => %{"code" => -32601}}} = handle(server, sid, req("unknown"))
+    assert {:error, :unknown_session} = Server.close(server, sid, "bob")
+    assert :ok = Server.close(server, sid, "alice")
+    assert {:error, :unknown_session} = handle(server, sid, req("ping"))
+    assert sid != ready(server)
+  end
+
+  test "paginates, validates transformed arguments and structured results, and threads the actor" do
+    parent = self()
+
+    echo =
+      Tool.new(
+        name: "echo",
+        parameters_json_schema: @schema,
+        result_schema: @schema,
+        call: fn ctx, args ->
+          send(parent, {:effect, ctx.deps, args})
+          args
+        end
+      )
+
+    bad = tool("bad", fn _ -> %{"text" => 10} end, result_schema: @schema)
+    server = server(tools: [echo, bad], capabilities: [Prepare], page_size: 1)
+    sid = ready(server)
+
+    assert {:ok, ^sid,
+            %{
+              "result" => %{
+                "tools" => [%{"inputSchema" => @schema, "outputSchema" => @schema}],
+                "nextCursor" => cursor
+              }
+            }} = handle(server, sid, req("tools/list"))
+
+    assert {:ok, ^sid, %{"result" => %{"tools" => [%{"name" => "bad"}]} = last}} =
+             handle(server, sid, req("tools/list", %{"cursor" => cursor}))
+
+    refute Map.has_key?(last, "nextCursor")
+
+    assert {:ok, ^sid, %{"error" => %{"code" => -32602}}} =
+             handle(server, sid, req("tools/list", %{"cursor" => "bad"}))
+
+    assert %{
+             "result" => %{
+               "structuredContent" => %{"text" => "ok"},
+               "isError" => false,
+               "content" => [%{"text" => json}]
+             }
+           } = call(server, sid, "echo", %{"rewrite" => "ok"})
+
+    assert Jason.decode!(json) == %{"text" => "ok"}
+    assert_received {:effect, "alice", %{"text" => "ok"}}
+    assert %{"result" => %{"isError" => true}} = call(server, sid, "echo", %{"rewrite" => 42})
+
+    assert %{"result" => %{"content" => [%{"text" => "Denied for alice"}]}} =
+             call(server, sid, "echo", %{"blocked" => true})
+
+    refute_received {:effect, _, _}
+    assert %{"error" => %{"code" => -32603}} = call(server, sid, "bad")
+  end
+
+  test "correctable, protocol, approval, deferred and uncertain outcomes stay distinct" do
+    parent = self()
+
+    effect = fn _ ->
+      send(parent, :ran)
+      "allowed"
+    end
+
+    tools = [
+      tool("ask", effect),
+      tool("guard", effect, requires_approval: true),
+      tool("fail", fn _ -> {:tool_error, "change the value"} end),
+      tool("defer", fn _ ->
+        send(parent, :deferred)
+        {:defer, %{}}
+      end),
+      tool("unknown", fn _ -> {:unknown, "private cause"} end)
+    ]
+
+    server = server(tools: tools, permissions: Permissions.new!(rules: [{"ask", :ask}]))
+    sid = ready(server)
+
+    for name <- ["ask", "guard"] do
+      assert %{"result" => %{"isError" => true, "content" => [%{"text" => msg}]}} =
+               call(server, sid, name)
+
+      assert msg =~ "approval"
+    end
+
+    refute_received :ran
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => "change the value"}]}} =
+             call(server, sid, "fail")
+
+    assert %{"error" => %{"code" => -32602}} = call(server, sid, "absent")
+    assert %{"error" => %{"code" => -32603, "message" => msg}} = call(server, sid, "defer")
+    assert msg =~ "Deferred"
+    assert_received :deferred
+    assert %{"error" => %{"code" => -32603, "message" => msg}} = call(server, sid, "unknown")
+    refute msg =~ "private cause"
+  end
+
+  test "checks hard retention before an output hook and applies its soft limit" do
+    parent = self()
+
+    limit =
+      Tool.OutputLimit.new(
+        max_bytes: 256,
+        on_truncate: fn _ ->
+          send(parent, :truncated)
+          nil
+        end
+      )
+
+    server =
+      server(
+        tools: [tool("read", fn %{"n" => n} -> String.duplicate("x", n) end)],
+        capabilities: [limit],
+        max_payload_bytes: 1800
+      )
+
+    sid = ready(server)
+
+    assert %{"result" => %{"content" => [%{"text" => text}]}} =
+             call(server, sid, "read", %{"n" => 800})
+
+    assert byte_size(text) <= 256
+    assert_received :truncated
+    assert %{"error" => %{"code" => -32603}} = call(server, sid, "read", %{"n" => 3000})
+    refute_received :truncated
+  end
+
+  test "agent tool returns one-shot output and preserves a zero request budget" do
+    parent = self()
+
+    model = %ExAgent.Models.Test{
+      script: [
+        fn _, _ ->
+          send(parent, :model)
+          "answer"
+        end
+      ]
+    }
+
+    agent = ExAgent.new(model: model)
+    blocked = ExAgent.new(model: model, usage_limits: %UsageLimits{request_limit: 0})
+
+    server =
+      server(
+        tools: [
+          Server.agent_tool(agent, name: "chat"),
+          Server.agent_tool(blocked, name: "blocked")
+        ]
+      )
+
+    sid = ready(server)
+
+    assert %{"result" => %{"content" => [%{"text" => "answer"}]}} =
+             call(server, sid, "chat", %{"prompt" => "hello"})
+
+    assert_received :model
+
+    assert %{"error" => %{"code" => -32603, "message" => "Execution stopped at its usage limit."}} =
+             call(server, sid, "blocked", %{"prompt" => "hello"})
+
+    refute_received :model
+  end
+
+  test "exports a structured agent's embedded schema without a Jason encoder" do
+    alias ExAgent.Test.WeatherReport
+    args = %{"city" => "Madrid", "temp_c" => 22}
+
+    output = %ExAgent.Message.Part.ToolCall{
+      tool_name: "final_result",
+      args: args,
+      tool_call_id: "answer"
+    }
+
+    model = %ExAgent.Models.Test{script: [{:tool_calls, [output]}]}
+    agent = ExAgent.new(model: model, output: WeatherReport)
+
+    tool =
+      Server.agent_tool(agent,
+        name: "weather",
+        result_schema: ExAgent.OutputSchema.json_schema(WeatherReport)
+      )
+
+    server = server(tools: [tool])
+
+    assert %{"result" => %{"structuredContent" => %{"city" => "Madrid", "temp_c" => 22.0}}} =
+             call(server, ready(server), "weather", %{"prompt" => "report"})
+  end
+
+  test "cancel stops only its session's agent; timeout also terminates blocked model code" do
+    parent = self()
+
+    agent =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{
+          script: [
+            fn _, _ ->
+              send(parent, {:worker, self()})
+              Process.sleep(:infinity)
+            end
+          ]
+        }
+      )
+
+    server =
+      server(
+        tools: [
+          Server.agent_tool(agent, name: "wait"),
+          Server.agent_tool(agent, name: "deadline", timeout: 250)
+        ],
+        max_calls: 1
+      )
+
+    sid = ready(server)
+    other = ready(server)
+    task = Task.async(fn -> call(server, sid, "wait", %{"prompt" => "test"}, "w") end)
+    assert_receive {:worker, pid}, 2000
+    ref = Process.monitor(pid)
+
+    assert {:ok, ^other, nil} =
+             handle(server, other, note("notifications/cancelled", %{"requestId" => "w"}))
+
+    assert Process.alive?(pid)
+    assert %{"error" => %{"code" => -32000}} = call(server, other, "wait", %{"prompt" => "test"})
+
+    assert %{"error" => %{"code" => -32600}} =
+             call(server, sid, "wait", %{"prompt" => "test"}, "w")
+
+    assert {:ok, ^sid, nil} =
+             handle(server, sid, note("notifications/cancelled", %{"requestId" => "w"}))
+
+    assert nil == Task.await(task)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2000
+    next = Task.async(fn -> call(server, sid, "deadline", %{"prompt" => "test"}) end)
+    assert_receive {:worker, pid}, 2000
+    ref = Process.monitor(pid)
+    assert %{"error" => %{"message" => message}} = Task.await(next)
+    assert message =~ "deadline"
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2000
+  end
+
+  test "absolute session expiry releases capacity" do
+    server = server(session_ttl: 100, max_sessions: 1)
+    sid = ready(server)
+    Process.sleep(150)
+    assert {:error, :unknown_session} = handle(server, sid, req("ping"))
+    assert ready(server) != sid
+  end
+
+  test "invalid construction fails before a process starts" do
+    for opts <- [
+          [tools: [], max_calls: 0],
+          [tools: [], unknown: 1],
+          [tools: [:bad]],
+          [tools: [tool("bad", fn _ -> nil end, result_schema: %{type: "array"})]]
+        ] do
+      assert_raise ArgumentError, fn -> Server.start_link(opts) end
+    end
+  end
+end

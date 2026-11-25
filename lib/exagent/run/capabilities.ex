@@ -181,6 +181,9 @@ defmodule ExAgent.Run.Capabilities do
     Enum.reduce_while(state.guardrails, :ok, fn
       %{stage: ^stage, name: name, check: check}, :ok ->
         case call(check, value) do
+          {:ok, :ok} when is_nil(state.execution_scope) ->
+            {:cont, :ok}
+
           {:ok, :ok} ->
             case ExAgent.ExecutionScope.check(state.execution_scope) do
               :ok -> {:cont, :ok}

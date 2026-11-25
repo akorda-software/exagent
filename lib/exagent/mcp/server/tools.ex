@@ -1,0 +1,188 @@
+defmodule ExAgent.MCP.Server.Tools do
+  @moduledoc false
+  alias ExAgent.{Options, Permissions, Retention, RunContext, Tool}
+  alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.Run.{Capabilities, ToolExecution}
+
+  def prepare!(tools) when is_list(tools) do
+    entries = Enum.map(tools, &entry!/1)
+    by_name = Map.new(entries, &{&1.tool.name, &1})
+    check!(map_size(by_name) == length(entries))
+    {by_name, Enum.map(entries, & &1.spec)}
+  end
+
+  def prepare!(_), do: invalid_tools!()
+
+  defp entry!(%Tool{} = tool) do
+    check!(is_binary(tool.name) and tool.name != "" and String.valid?(tool.name))
+
+    check!(
+      is_nil(tool.description) or
+        (is_binary(tool.description) and String.valid?(tool.description))
+    )
+
+    check!(tool.kind == :function and Tool.validate_invocation(tool) == :ok)
+    {input, validator} = object_schema!(tool.parameters_json_schema, :input)
+    tool = %{tool | parameters_json_schema: input, prepared_validator: {input, validator}}
+    spec = %{"name" => tool.name, "inputSchema" => input}
+    spec = if tool.description, do: Map.put(spec, "description", tool.description), else: spec
+
+    case tool.result_schema do
+      nil ->
+        %{tool: tool, spec: spec, output: nil}
+
+      schema ->
+        {output, validator} = object_schema!(schema, :output)
+        %{tool: tool, spec: Map.put(spec, "outputSchema", output), output: validator}
+    end
+  end
+
+  defp entry!(_), do: invalid_tools!()
+
+  defp object_schema!(schema, kind) do
+    with {:ok, normalized} when is_map(normalized) <- Tool.JSON.normalize(schema),
+         # MCP requires an object root. Tool arguments already have that constraint.
+         normalized =
+           if(kind == :input, do: Map.put_new(normalized, "type", "object"), else: normalized),
+         %{"type" => "object"} <- normalized,
+         {:ok, validator} <- Tool.Validator.prepare(normalized) do
+      {normalized, validator}
+    else
+      _ -> invalid_tools!()
+    end
+  end
+
+  defp check!(ok), do: unless(ok, do: invalid_tools!())
+
+  defp invalid_tools! do
+    Options.invalid!(
+      "MCP.Server",
+      :tools,
+      "unique named callable function tools with MCP object schemas"
+    )
+  end
+
+  def call(entry, id, args, actor, config, deadline) do
+    case execute(entry, id, args, actor, config, deadline) do
+      {:ok, result} ->
+        case Retention.check(result, config.max_payload_bytes, :output) do
+          :ok -> {:ok, result}
+          {:error, _} -> {:error, "MCP tool result exceeds the output limit."}
+        end
+
+      error ->
+        error
+    end
+  rescue
+    _ -> {:error, "Tool did not complete. Outcome unconfirmed."}
+  catch
+    _, _ -> {:error, "Tool did not complete. Outcome unconfirmed."}
+  end
+
+  defp execute(entry, id, args, actor, config, deadline) do
+    tool = entry.tool
+    call = %ToolCall{tool_name: tool.name, tool_call_id: to_string(id), args: args}
+
+    ctx = %RunContext{
+      deps: actor,
+      deadline: deadline,
+      tool_name: tool.name,
+      tool_call_id: call.tool_call_id,
+      max_retries: tool.max_retries
+    }
+
+    limit = config.max_payload_bytes
+    # Guardrails run against a run-less state: no event sink or execution scope.
+    state = %ExAgent.Run{capabilities: config.capabilities, guardrails: config.guardrails}
+
+    with :ok <- Retention.check(call, limit, :input),
+         {:ok, call} <- Capabilities.before_tool_call(config.capabilities, ctx, call),
+         :ok <- Retention.check(call, limit, :hook),
+         {:ok, effective} <- ToolExecution.decode_args(call),
+         {:ok, effective} <- Tool.validate_args(tool, effective),
+         :ok <- Capabilities.check_guardrails(state, :tool_input, %{call | args: effective}),
+         :allow <- admit(tool, config.permissions),
+         true <- System.monotonic_time(:millisecond) < deadline do
+      call = %{call | args: effective}
+      outcome = ToolExecution.invoke_outcome(tool, ctx, call, effective)
+
+      case Retention.tool_outcome(outcome, limit) do
+        {_, _, {:tool_execution_failed, _, {:usage_limit_exceeded, _, _}}} ->
+          {:error, "Execution stopped at its usage limit."}
+
+        {%{status: :deferred}, _, _} ->
+          {:error, "Deferred tool result requires a host continuation. Outcome unconfirmed."}
+
+        {%{payload_omitted: nil, status: status}, _, _} = retained
+        when status in [:succeeded, :tool_error, :validation_error] ->
+          retained
+          |> ToolExecution.after_tool_outcome(state, ctx, call, tool)
+          |> Retention.tool_outcome(limit)
+          |> result(entry.output)
+
+        _ ->
+          {:error, "Tool did not produce a usable result. Do not replay automatically."}
+      end
+    else
+      {:deny, message} ->
+        {:ok, content(message, true)}
+
+      :ask ->
+        {:ok,
+         content("Human approval required. This MCP server cannot authorize the call.", true)}
+
+      :deny ->
+        {:ok, content("Tool call denied.", true)}
+
+      false ->
+        {:error, "Tool deadline exceeded."}
+
+      {:error, {:guardrail_tripped, name, _stage, _info}} ->
+        {:ok, content("Guardrail #{name} blocked the call. The tool did not run.", true)}
+
+      {:error, errors} when is_list(errors) ->
+        {:ok, content(ToolExecution.reason_msg(errors), true)}
+
+      _ ->
+        {:error, "Tool preparation failed."}
+    end
+  end
+
+  defp admit(tool, permissions) do
+    case Permissions.decide(permissions, tool.name) do
+      :allow when tool.requires_approval -> :ask
+      other -> other
+    end
+  end
+
+  defp result({%{payload_omitted: nil, status: :succeeded, content: value}, _, nil}, nil),
+    do: {:ok, content(as_text(value), false)}
+
+  defp result({%{payload_omitted: nil, status: :succeeded, content: value}, _, nil}, validator) do
+    json = Jason.encode!(value, maps: :strict)
+
+    with {:ok, obj} when is_map(obj) <- Jason.decode(json),
+         {:ok, _} <- Tool.Validator.validate(obj, validator) do
+      {:ok, Map.put(content(json, false), "structuredContent", obj)}
+    else
+      _ -> {:error, "Tool result does not match its output schema."}
+    end
+  end
+
+  defp result({_, _, {:guardrail_tripped, name, :tool_output, _}}, _),
+    do: {:error, "Guardrail #{name} withheld a confirmed tool result. Do not replay."}
+
+  # A retry carries the caller-facing diagnostic as its reason; a hook failure
+  # instead carries a framework reason and must remain fatal.
+  defp result({%{payload_omitted: nil, status: status, content: value}, _, reason}, _)
+       when status in [:tool_error, :validation_error] and (is_nil(reason) or is_binary(reason)),
+       do: {:ok, content(as_text(value), true)}
+
+  defp result(_, _), do: {:error, "Tool result could not be retained or finalized."}
+
+  defp as_text(text) when is_binary(text), do: text
+  defp as_text(value), do: Jason.encode!(value, maps: :strict)
+
+  defp content(text, error?),
+    do: %{"content" => [%{"type" => "text", "text" => text}], "isError" => error?}
+end

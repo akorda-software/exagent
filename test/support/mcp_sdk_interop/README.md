@@ -31,6 +31,19 @@ skips, profile substitutions or fallback peers.
 
 ## Profiles
 
+To exercise the reverse direction, use a previously verified SDK venv from
+this harness and the repository's compiled test dependencies. Both commands
+run offline. The first uses the real Python client, an ephemeral loopback
+listener and the server Plug. It verifies version negotiation, ping, schemas,
+a Unicode structured result, the protocol header and DELETE. The second
+compiles the server sources in a fresh VM with Plug removed from its code path.
+
+```bash
+EXAGENT_OFFLINE=1 MIX_ENV=test MCP_SDK_PYTHON=/absolute/path/to/venv/bin/python \
+  mix test --warnings-as-errors test/support/mcp_sdk_interop/server_probe.exs
+elixir test/support/mcp_sdk_interop/no_plug.exs
+```
+
 | Selector | MCP revision | Transport | Session |
 | --- | --- | --- | --- |
 | `stdio` | `2025-06-18` | SDK stdio | No HTTP session |

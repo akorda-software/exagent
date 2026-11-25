@@ -1512,6 +1512,7 @@ permisos y continuación.
 - El catálogo de skills va en la descripción de `load_skill` y no en `:instructions`: se cachea con las tools y no queda fijado en el primer turno. `Skills.Gate.instructions/2` añade una línea constante que apunta a `load_skill`: sin ella, una instrucción del agente que contiene el uso de tools pesaba más que la descripción.
 - `Restore` repone el texto que recibió el agente, aunque el fichero haya cambiado después.
 - MCP tiene cliente propio y no usa ExMCP ni Jido.MCP, para conservar los plazos, la incertidumbre y la integración con continuaciones.
+- El servidor `ExAgent.MCP.Server` procesa mensajes JSON-RPC decodificados y es dueño de sesiones y tareas. El Plug opcional añade autenticación por petición, validación de Origin, cabeceras de sesión y límites del cuerpo. Expone el catálogo estático por `tools/list` y `tools/call`, con schemas de objeto y el actor en `ctx.deps`. Un agente exportado ejecuta un run de una sola vez con sus límites de uso y el plazo de la llamada.
 - Streamable HTTP es opt-in sobre un Finch de la app: sin redirects, reintentos de POST, GET espontáneo ni reanudación SSE.
 - Los bloques MCP no textuales se convierten en avisos, ni en payloads ni en rechazos, porque el efecto remoto ya ocurrió.
 - El binding usa referencias explícitas del host y no hashes de credenciales: permite rotarlas sin cambiar la huella y sin persistir secretos.
@@ -1526,7 +1527,7 @@ permisos y continuación.
 - El coste del resumidor no se imputa al run, y la llamada puede repetirse.
 - El texto que repone `Restore` no cuenta para el umbral.
 - Los proveedores que firman el razonamiento pueden rechazar un prefijo compactado.
-- MCP no cualifica OAuth/TLS, la reanudación SSE, `notifications/cancelled`, la versión 2025-11-25, sampling, roots ni peticiones del servidor distintas de `ping`.
+- El cliente MCP no cualifica OAuth/TLS, la reanudación SSE, `notifications/cancelled`, la versión 2025-11-25, sampling, roots ni peticiones del servidor distintas de `ping`. El servidor sí acepta cancelación de la petición en su sesión. Sus sesiones son locales y efímeras.
 - Los límites de bytes no acotan el buzón BEAM.
 - HTTP/2 no se detecta: falla con `:http_transport_error`.
 - El filtro de entorno stdio no es atómico.
@@ -1548,7 +1549,7 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Sin replay implícito de efectos:** reanudar nunca vuelve a ejecutar una tool
   cuyo resultado no está confirmado.
 - **Sin fork ni parche de ReqLLM** (principio 6).
-- **Servidor MCP, A2A y distribución entre nodos:** fuera del núcleo actual; el
+- **A2A y distribución entre nodos:** fuera del núcleo actual; el
   [roadmap](../development/roadmap.md) los evalúa como funciones posteriores. De
   la distribución, 3.0 solo trae el registro de Conversations en el clúster
   (F3.4): sin colocación por hash, recuperación automática tras la caída de un
@@ -1585,6 +1586,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   ediciones del aprobador, errores, proyecciones, stream, delegación, Frame3,
   Composition y Flow. `published_continuation_restore_test.exs` comprueba los
   registros publicados.
+
+### 2026-11-25 — Exponer tools y agentes por MCP
+
+- **Problema.** El cliente podía consumir tools MCP, pero otro cliente no podía descubrir ni invocar una tool de ExAgent con sus validadores y permisos.
+- **Decisión.** Reabrir el no-goal de servidor solo para tools de función y agentes one-shot. Un GenServer supervisado posee sesiones ligadas a un actor y tareas cancelables. El transporte HTTP usa Plug opcional y JSON. La negociación comparte el validador de handshake del cliente. Las tools comparten JSV, hooks, guardrails de tool, normalización y retención con el run; los guardrails de entrada y salida del agente se rechazan al arrancar porque el endpoint no tiene prompt ni salida final. El schema de salida opcional de publicación se valida después de los hooks. Un resultado diferido termina con error de resultado no confirmado. Una aprobación pendiente impide el despacho.
+- **Alternativas.** Una llamada directa al callable omitiría las garantías de tool. Un servidor HTTP incluido duplicaría la infraestructura de Plug del host. SSE y elicitación requerirían nuevas conversaciones bidireccionales y una política de aprobación.
+- **Impacto y migración.** Superficie aditiva y optativa. El host monta el Plug y autentica cada operación. Un cliente que recibe un resultado incierto debe reconciliar el efecto; el servidor nunca lo reintenta. No hay cambio de formato persistido.
+- **Evidencia.** `server_test.exs` y `server_plug_test.exs` cubren la revisión, schemas, hooks, permisos, retención, cancelación, aislamiento y el cliente HTTP ExAgent. `test/support/mcp_sdk_interop/server_probe.exs` ejercita el cliente Python oficial en loopback; `no_plug.exs` compila e inicia el núcleo sin Plug.
 
 ### 2026-11-25 — Corrección de tool desconocida en workflows durables (K8)
 - **Problema:** una tool no ofrecida daba una corrección en un run normal y terminaba el run al primer intento en Composition y Flow durables (frame 10/11), porque el lote persistía y validaba un presupuesto 0 para nombres sin descriptor. El mismo agente se comportaba distinto según dónde corría.

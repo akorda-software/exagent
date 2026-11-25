@@ -18,6 +18,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   and Flow confirm tool tripwires using their existing journal. Older readers
   cannot read records containing the new portable error code.
 
+- Publish function tools and one-shot agents with `ExAgent.MCP.Server` and the
+  optional Streamable HTTP Plug. The server negotiates revision 2025-06-18,
+  validates structured results declared with `Tool.result_schema`, applies
+  tool hooks, tool guardrails, permissions and retention, and supports
+  per-session cancellation.
+  Adoption is opt-in. See [Publish tools and agents](guides/mcp.md#publish-tools-and-agents).
+
 - Constructors and call boundaries validate known, unique options before IO.
   Invalid configuration raises `ArgumentError`. Operational failures retain
   their cause and partial result in `RunError`. Agent terminals use `ExAgent.Result`.

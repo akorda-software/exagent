@@ -1,0 +1,462 @@
+defmodule ExAgent.MCP.Server do
+  @moduledoc """
+  A host-owned MCP tools server for revision `2025-06-18`.
+
+  Supervise one server per static catalogue. Transports pass decoded JSON to
+  `handle/4`. Each successful initialization creates a principal-bound session.
+  Calls execute in linked workers so another request can ping, cancel or delete
+  a session while a tool runs. Losing an HTTP connection does not replay or
+  cancel a call. Restarting the server discards its sessions.
+
+  Export `ExAgent.Tool` function tools with `:tools`. Set a tool's
+  `:result_schema` to publish an object schema and return validated
+  `structuredContent` alongside JSON text. Supply `:capabilities` for before-
+  and after-tool hooks (including `ExAgent.Tool.OutputLimit`), `ExAgent.Guardrail`
+  tool stages and `:permissions` for name-based admission. A tool-input tripwire
+  returns `isError` without running the tool; a tool-output tripwire withholds a
+  confirmed result behind a JSON-RPC error. Input and output guardrails raise. The authenticated actor becomes `RunContext.deps`.
+  MCP has no human approver or durable continuation on this endpoint.
+
+  Options also include OTP `:name`, `:max_sessions` (128), `:session_ttl`
+  (absolute lifetime, 300_000 ms), `:max_calls` (32 concurrent calls across
+  sessions), `:timeout` (30_000 ms, shortened by a tool timeout),
+  `:page_size` (64 tools) and `:max_payload_bytes` (1 MiB post-decode).
+  Saturation rejects immediately. An exclusive tool requires an idle server.
+  """
+  use GenServer
+
+  alias ExAgent.{Options, Permissions, Retention, Tool, UsageLimits}
+  alias ExAgent.MCP.{Protocol, Server.Tools}
+  alias ExAgent.Run.Config
+
+  @options [
+    :tools,
+    :name,
+    capabilities: [],
+    permissions: %Permissions{},
+    max_sessions: 128,
+    session_ttl: 300_000,
+    max_calls: 32,
+    timeout: 30_000,
+    page_size: 64,
+    max_payload_bytes: 1_048_576
+  ]
+
+  @type session :: binary() | nil
+  @type reply ::
+          {:ok, session(), map() | nil}
+          | {:error, :session_required | :unknown_session | :capacity}
+
+  @doc "Start the session and call owner. Invalid options raise before the process starts."
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts) do
+    opts = Options.validate!(opts, "MCP.Server", @options, [:tools])
+    config = Map.new(opts)
+
+    for key <- [:max_sessions, :session_ttl, :max_calls, :timeout, :page_size] do
+      n = Map.fetch!(config, key)
+
+      Options.check!(
+        is_integer(n) and n in 1..4_294_967_295,
+        "MCP.Server",
+        key,
+        "an integer from 1 to 4294967295"
+      )
+    end
+
+    Options.check!(
+      Retention.limit?(config.max_payload_bytes),
+      "MCP.Server",
+      :max_payload_bytes,
+      "an integer from 1 to 67108864"
+    )
+
+    Options.check!(
+      is_struct(config.permissions, Permissions),
+      "MCP.Server",
+      :permissions,
+      "an ExAgent.Permissions struct"
+    )
+
+    Config.capabilities!(config.capabilities)
+    guardrails = ExAgent.Run.Capabilities.guardrails!(config.capabilities)
+
+    # An endpoint has no model input or final output: only tool stages apply.
+    Options.check!(
+      Enum.all?(guardrails, &(&1.stage in [:tool_input, :tool_output])),
+      "MCP.Server",
+      :capabilities,
+      "guardrails limited to the :tool_input and :tool_output stages"
+    )
+
+    {tools, specs} = Tools.prepare!(config.tools)
+
+    state = %{
+      config:
+        config
+        |> Map.take([:capabilities, :permissions, :max_payload_bytes])
+        |> Map.put(:guardrails, guardrails),
+      limits: Map.take(config, [:max_sessions, :session_ttl, :max_calls, :timeout, :page_size]),
+      tools: tools,
+      specs: List.to_tuple(specs),
+      sessions: %{},
+      pending: %{}
+    }
+
+    GenServer.start_link(__MODULE__, state, Keyword.take(opts, [:name]))
+  end
+
+  @doc """
+  Handle one decoded message. Pass `nil` for the first session ID and use the
+  returned ID on subsequent calls. A nil response acknowledges a notification
+  or a cancelled request. Supply the authenticated principal on every call.
+  """
+  @spec handle(GenServer.server(), session(), term(), term()) :: reply()
+  def handle(server, session, message, actor),
+    do: GenServer.call(server, {:message, session, actor, message}, :infinity)
+
+  @doc "Close a principal's session, stopping any active calls."
+  @spec close(GenServer.server(), binary(), term()) ::
+          :ok | {:error, :unknown_session | :session_required}
+  def close(server, session, actor), do: GenServer.call(server, {:close, session, actor})
+
+  @doc """
+  Export a one-shot agent as a function tool accepting a string `prompt`.
+  Its configured usage limits apply. An agent without a finite request limit
+  receives a limit of eight model requests. `:timeout` bounds the entire call.
+  `:permissions` applies to the agent's own tools. Supply `:result_schema`
+  for an object output. The run receives the authenticated actor in its deps.
+  """
+  @spec agent_tool(ExAgent.t(), keyword()) :: Tool.t()
+  def agent_tool(agent, opts) do
+    opts =
+      Options.validate!(
+        opts,
+        "MCP.Server.agent_tool",
+        [:name, :description, :result_schema, :permissions, timeout: 30_000],
+        [:name]
+      )
+
+    Config.definition!(agent)
+    limits = agent.usage_limits || %UsageLimits{}
+    agent = %{agent | usage_limits: %{limits | request_limit: limits.request_limit || 8}}
+    permissions = Keyword.get(opts, :permissions, %Permissions{})
+
+    Options.check!(
+      is_struct(permissions, Permissions),
+      "MCP.Server.agent_tool",
+      :permissions,
+      "an ExAgent.Permissions struct"
+    )
+
+    Tool.new(
+      Keyword.take(opts, [:name, :description, :result_schema, :timeout]) ++
+        [
+          parameters_json_schema: %{
+            type: "object",
+            properties: %{prompt: %{type: "string"}},
+            required: ["prompt"],
+            additionalProperties: false
+          },
+          call: fn ctx, %{"prompt" => prompt} ->
+            run_agent(ctx, agent, prompt, permissions)
+          end
+        ]
+    )
+  end
+
+  # An exported tool can also appear in a local agent's inventory. In that
+  # case the parent scope owns accounting, approval and durable admission.
+  defp run_agent(%{execution_scope: %ExAgent.ExecutionScope{}} = ctx, agent, prompt, permissions) do
+    case ExAgent.run_child(ctx, agent, prompt, permissions: permissions) do
+      {:ok, %{output: output}} -> {:ok, output}
+      {:error, _} = failure -> failure
+    end
+  end
+
+  defp run_agent(ctx, agent, prompt, permissions) do
+    case ExAgent.run(agent, prompt,
+           deps: ctx.deps,
+           deadline: ctx.deadline,
+           permissions: permissions
+         ) do
+      {:ok, %{status: :succeeded, output: %mod{} = output}} ->
+        # Use an embedded schema's JSON field dump when it has no custom encoder.
+        if function_exported?(mod, :__schema__, 1) and
+             Jason.Encoder.impl_for(output) == Jason.Encoder.Any,
+           do: {:ok, Ecto.embedded_dump(output, :json)},
+           else: {:ok, output}
+
+      {:ok, %{status: :succeeded, output: output}} ->
+        {:ok, output}
+
+      {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, _, _} = reason}} ->
+        {:error, reason}
+
+      {:error, _} ->
+        {:unknown, :result_unconfirmed}
+    end
+  end
+
+  @impl true
+  def init(state) do
+    Process.flag(:trap_exit, true)
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_call({:close, sid, actor}, _, state) do
+    case session(state, sid, actor) do
+      {:ok, :new} -> {:reply, {:error, :session_required}, state}
+      {:ok, _} -> {:reply, :ok, drop_session(state, sid)}
+      error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call({:message, sid, actor, msg}, from, state) do
+    with {:ok, phase} <- session(state, sid, actor),
+         :ok <- Retention.check(msg, state.config.max_payload_bytes, :input) do
+      dispatch(msg, phase, sid, actor, from, state)
+    else
+      {:error, {:retention_limit_exceeded, _}} ->
+        reply(sid, error(nil, -32600, "Request too large"), state)
+
+      error ->
+        {:reply, error, state}
+    end
+  end
+
+  defp session(_, nil, _), do: {:ok, :new}
+
+  defp session(state, sid, actor) do
+    case state.sessions[sid] do
+      %{actor: ^actor, phase: phase, expires: expires} ->
+        if now() < expires, do: {:ok, phase}, else: {:error, :unknown_session}
+
+      _ ->
+        {:error, :unknown_session}
+    end
+  end
+
+  defp dispatch(%{"jsonrpc" => "2.0", "method" => method} = msg, phase, sid, actor, from, state)
+       when is_binary(method) and not is_map_key(msg, "result") and not is_map_key(msg, "error") do
+    params = Map.get(msg, "params", %{})
+    id = msg["id"]
+
+    cond do
+      Map.has_key?(msg, "id") and not (is_integer(id) or is_binary(id)) ->
+        reply(sid, error(nil, -32600, "Invalid request ID"), state)
+
+      phase == :new and method != "initialize" ->
+        {:reply, {:error, :session_required}, state}
+
+      is_nil(id) ->
+        notification(method, params, phase, sid, state)
+
+      not is_map(params) ->
+        reply(sid, error(id, -32602, "Invalid params"), state)
+
+      pending?(state, sid, id) ->
+        reply(sid, error(id, -32600, "Request ID in use"), state)
+
+      true ->
+        request(method, params, phase, {sid, id}, actor, from, state)
+    end
+  end
+
+  defp dispatch(_, _, sid, _, _, state),
+    do: reply(sid, error(nil, -32600, "Invalid Request"), state)
+
+  defp request("initialize", params, :new, {nil, id}, actor, _, state) do
+    cond do
+      not Protocol.initialize_params?(params) ->
+        reply(nil, error(id, -32602, "Invalid initialize params"), state)
+
+      map_size(state.sessions) >= state.limits.max_sessions ->
+        {:reply, {:error, :capacity}, state}
+
+      true ->
+        sid = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+        ttl = state.limits.session_ttl
+        timer = Process.send_after(self(), {:expire, sid}, ttl)
+        session = %{actor: actor, phase: :initializing, expires: now() + ttl, timer: timer}
+
+        result = %{
+          "protocolVersion" => Protocol.http_protocol_version(),
+          "capabilities" => %{"tools" => %{}},
+          "serverInfo" => %{"name" => "ExAgent", "version" => Protocol.client_version()}
+        }
+
+        reply(sid, success(id, result), put_in(state.sessions[sid], session))
+    end
+  end
+
+  defp request("ping", _, _, {sid, id}, _, _, state), do: reply(sid, success(id, %{}), state)
+
+  defp request("initialize", _, _, {sid, id}, _, _, state),
+    do: reply(sid, error(id, -32600, "Session already initialized"), state)
+
+  defp request(_, _, :initializing, {sid, id}, _, _, state),
+    do: reply(sid, error(id, -32002, "Server not initialized"), state)
+
+  defp request("tools/list", params, :ready, {sid, id}, _, _, state) do
+    size = tuple_size(state.specs)
+
+    case offset(Map.fetch(params, "cursor"), size) do
+      {:ok, n} ->
+        count = min(state.limits.page_size, size - n)
+        tools = for i <- n..(n + count - 1)//1, do: elem(state.specs, i)
+        page = %{"tools" => tools}
+
+        page =
+          if n + count < size,
+            do: Map.put(page, "nextCursor", Integer.to_string(n + count)),
+            else: page
+
+        reply(sid, success(id, page), state)
+
+      :error ->
+        reply(sid, error(id, -32602, "Invalid cursor"), state)
+    end
+  end
+
+  defp request("tools/call", %{"name" => name} = params, :ready, {sid, id}, actor, from, state) do
+    args = Map.get(params, "arguments", %{})
+    entry = state.tools[name]
+
+    cond do
+      is_nil(entry) or not is_map(args) ->
+        reply(sid, error(id, -32602, "Unknown tool or invalid arguments"), state)
+
+      busy?(state, entry.tool) ->
+        reply(sid, error(id, -32000, "Server busy"), state)
+
+      true ->
+        timeout = min(entry.tool.timeout || state.limits.timeout, state.limits.timeout)
+        deadline = min(now() + timeout, state.sessions[sid].expires)
+        config = state.config
+        task = Task.async(fn -> Tools.call(entry, id, args, actor, config, deadline) end)
+        timer = Process.send_after(self(), {:timeout, task.ref}, max(deadline - now(), 0))
+
+        pending = %{
+          sid: sid,
+          id: id,
+          task: task,
+          from: from,
+          timer: timer,
+          deadline: deadline,
+          exclusive: entry.tool.concurrency == :exclusive
+        }
+
+        {:noreply, put_in(state.pending[task.ref], pending)}
+    end
+  end
+
+  defp request("tools/call", _, _, {sid, id}, _, _, state),
+    do: reply(sid, error(id, -32602, "Invalid tool call"), state)
+
+  defp request(_, _, _, {sid, id}, _, _, state),
+    do: reply(sid, error(id, -32601, "Method not found"), state)
+
+  defp offset(:error, _), do: {:ok, 0}
+
+  defp offset({:ok, cursor}, size) when is_binary(cursor) and byte_size(cursor) <= 12 do
+    case Integer.parse(cursor) do
+      {n, ""} when n > 0 and n < size -> {:ok, n}
+      _ -> :error
+    end
+  end
+
+  defp offset(_, _), do: :error
+
+  defp notification("notifications/initialized", params, :initializing, sid, state)
+       when is_map(params),
+       do: reply(sid, nil, put_in(state.sessions[sid].phase, :ready))
+
+  defp notification("notifications/cancelled", %{"requestId" => id}, :ready, sid, state) do
+    case pending?(state, sid, id) do
+      nil -> reply(sid, nil, state)
+      {ref, _} -> reply(sid, nil, stop_call(state, ref, nil))
+    end
+  end
+
+  defp notification(_, _, _, sid, state), do: reply(sid, nil, state)
+
+  defp pending?(state, sid, id),
+    do: Enum.find(state.pending, fn {_, p} -> p.sid == sid and p.id === id end)
+
+  defp busy?(state, tool),
+    do:
+      map_size(state.pending) >= state.limits.max_calls or
+        (tool.concurrency == :exclusive and map_size(state.pending) > 0) or
+        Enum.any?(state.pending, fn {_, p} -> p.exclusive end)
+
+  @impl true
+  def handle_info({ref, result}, state) when is_reference(ref) do
+    case state.pending[ref] do
+      nil ->
+        {:noreply, state}
+
+      p ->
+        Process.demonitor(ref, [:flush])
+
+        response =
+          case result do
+            {:ok, value} -> success(p.id, value)
+            {:error, message} -> error(p.id, -32603, message)
+          end
+
+        {:noreply,
+         finish(state, ref, if(now() < p.deadline, do: response, else: timeout_error(p)))}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, state) when is_map_key(state.pending, ref) do
+    {:noreply,
+     finish(
+       state,
+       ref,
+       error(state.pending[ref].id, -32603, "Tool worker stopped. Outcome unconfirmed.")
+     )}
+  end
+
+  def handle_info({:timeout, ref}, state) when is_map_key(state.pending, ref),
+    do: {:noreply, stop_call(state, ref, timeout_error(state.pending[ref]))}
+
+  def handle_info({:expire, sid}, state), do: {:noreply, drop_session(state, sid)}
+  def handle_info(_, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_, state),
+    do: Enum.each(state.pending, fn {_, p} -> Task.shutdown(p.task, :brutal_kill) end)
+
+  defp drop_session(state, sid) do
+    {session, sessions} = Map.pop(state.sessions, sid)
+    if session, do: Process.cancel_timer(session.timer)
+
+    Enum.reduce(state.pending, %{state | sessions: sessions}, fn
+      {ref, %{sid: ^sid}}, acc -> stop_call(acc, ref, nil)
+      _, acc -> acc
+    end)
+  end
+
+  defp stop_call(state, ref, response) do
+    Task.shutdown(state.pending[ref].task, :brutal_kill)
+    finish(state, ref, response)
+  end
+
+  defp finish(state, ref, response) do
+    {p, pending} = Map.pop(state.pending, ref)
+    Process.cancel_timer(p.timer)
+    GenServer.reply(p.from, {:ok, p.sid, response})
+    %{state | pending: pending}
+  end
+
+  defp timeout_error(p), do: error(p.id, -32603, "Tool deadline exceeded. Outcome unconfirmed.")
+  defp now, do: System.monotonic_time(:millisecond)
+  defp reply(sid, response, state), do: {:reply, {:ok, sid, response}, state}
+  defp success(id, result), do: %{"jsonrpc" => "2.0", "id" => id, "result" => result}
+  @doc false
+  def error(id, code, message),
+    do: %{"jsonrpc" => "2.0", "id" => id, "error" => %{"code" => code, "message" => message}}
+end
