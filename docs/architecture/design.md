@@ -364,6 +364,11 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 
 ## 5. Herramientas, salida estructurada y revisores
 
+Una tool con `result_mode: :multimodal` puede devolver `{:content, parts}`.
+El historial conserva su tipo, la reserva acota el resultado antes de confirmar
+el efecto y el modelo recibe imágenes en el resultado de la llamada original.
+Las proyecciones de eventos, trazas y transcripciones llevan el número de imágenes.
+
 El inventario se compone con `ExAgent.Toolset` al construir el agente. Las reglas
 casan con los nombres finales. `requires_approval: true` exige al menos una revisión
 positiva, incluso sin política o con un glob allow. Un deny sigue vetando el efecto.
@@ -1675,6 +1680,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   continuaciones abiertas con su definición original antes de adoptar el flag.
 - **Evidencia.** `continuation_deferral_test.exs`, `flow_runtime_test.exs` y
   `mcp/server_test.exs` observan callbacks, recibos y errores mediante las API públicas.
+
+### 2026-11-25 — Imágenes en el resultado de una herramienta
+
+- **Problema.** El codec convertía cualquier resultado en texto, incluso una captura que el siguiente turno necesitaba examinar.
+- **Decisión.** Declaración en la tool y capacidad independiente por perfil. Un retorno etiquetado contiene partes de texto e imagen inline validadas y acotadas. ReqLLM stock codifica los bloques en el resultado original. El servidor MCP exporta ImageContent y el cliente elige por nombre. ResultStore conserva su contrato UTF-8 y el límite blando sustituye el resultado grande por un aviso.
+- **Alternativas.** Inferir imágenes de mapas JSON cambiaría datos de aplicaciones. Añadir un turno de usuario perdería la asociación con la llamada y alteraría su procedencia.
+- **Impacto y migración.** El historial añade `tool_return_content_v1` y solo la tool multimodal añade `result_mode` a su huella C7. Al desplegar, actualizar lectores antes de activar productores. Los formatos de 2.x y sus huellas ordinarias siguen siendo legibles. Un futuro perfil de Bedrock requiere su propia cualificación antes de activar la capacidad.
+- **Evidencia.** Fixtures HTTP de dos turnos para OpenAI Responses, Anthropic Messages y Gemini, JSON y SSE, límite de retención, eventos, guardrails, MCP y restauración Frame3/10/11 con un solo efecto. Pendiente aceptación en servicios reales.
 
 ### 2026-11-25 — Progreso y aprobación en el POST de MCP
 

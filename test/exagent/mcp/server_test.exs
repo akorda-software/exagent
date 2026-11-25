@@ -57,6 +57,23 @@ defmodule ExAgent.MCP.ServerTest do
   defp tool(name, fun, opts \\ []),
     do: Tool.new([name: name, takes_ctx: false, call: fun] ++ opts)
 
+  @tag :tool_images
+  test "exports text and ImageContent in order" do
+    parts = [
+      %{"type" => "text", "text" => "label"},
+      %{"type" => "image", "media_type" => "image/png", "data" => "AQI="}
+    ]
+
+    server =
+      server(tools: [tool("image", fn _ -> {:content, parts} end, result_mode: :multimodal)])
+
+    assert %{"result" => %{"isError" => false, "content" => [caption, image]}} =
+             call(server, ready(server), "image")
+
+    assert caption == hd(parts)
+    assert image == %{"type" => "image", "mimeType" => "image/png", "data" => "AQI="}
+  end
+
   test "tool guardrails block before the effect or withhold a confirmed result" do
     parent = self()
 

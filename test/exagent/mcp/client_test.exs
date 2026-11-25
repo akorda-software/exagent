@@ -129,6 +129,26 @@ defmodule ExAgent.MCP.ClientTest do
   end
 
   describe "generated tool outcomes" do
+    @tag :tool_images
+    test "opted-in MCP ImageContent reaches the model as a typed result" do
+      {client, ref} = controlled_client(image_tools: ["receipt"])
+      agent = discovered_agent(client)
+      run = Task.async(fn -> ExAgent.run(agent, "issue a receipt") end)
+      assert_receive {:outbound, ^client, ^ref, %{"method" => "tools/call", "id" => id}}, 1_000
+
+      send_resp(ref, client, id, %{
+        "content" => [%{"type" => "image", "mimeType" => "image/png", "data" => "AQI="}]
+      })
+
+      assert {:ok, result} = Task.await(run)
+
+      assert %Tool.Content{parts: [%{"data" => "AQI=", "media_type" => "image/png"}]} =
+               Enum.find(
+                 ExAgent.Message.parts(result.messages),
+                 &is_struct(&1, ExAgent.Message.Part.ToolReturn)
+               ).content
+    end
+
     test "an isError reply reaches the model as a tool error and the run continues" do
       {client, ref} = controlled_client()
       agent = discovered_agent(client)

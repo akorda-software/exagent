@@ -68,6 +68,7 @@ defmodule ExAgent.Tool do
   | Return | Status | The model sees | The run |
   |---|---|---|---|
   | `value`, `{:ok, value}`, `{:ok, value, %Usage{}}` | `:succeeded` | the value | continues; usage is added; the tool's retry count resets |
+  | `{:content, parts}`, `{:content, parts, %Usage{}}` | `:succeeded` | text and inline images | requires `result_mode: :multimodal`; see `ExAgent.Tool.Content` |
   | `{:tool_error, message}`, `{:tool_error, message, %Usage{}}` | `:tool_error` | `message`, as an error | continues; uses no `max_retries`; the retry count resets |
   | `{:retry, message}`, `raise ExAgent.ModelRetry` | `:validation_error` | `message`, as an error | continues while `max_retries` consecutive retries remain |
   | `{:error, reason}` | `:failed` | the fixed notice "The tool failed." | fails with `{:tool_execution_failed, name, reason}` |
@@ -100,6 +101,8 @@ defmodule ExAgent.Tool do
           value()
           | {:ok, value()}
           | {:ok, value(), ExAgent.Message.Usage.t()}
+          | {:content, [map()]}
+          | {:content, [map()], ExAgent.Message.Usage.t()}
           | {:tool_error, String.t()}
           | {:tool_error, String.t(), ExAgent.Message.Usage.t()}
           | {:retry, String.t()}
@@ -114,6 +117,7 @@ defmodule ExAgent.Tool do
             description: nil,
             parameters_json_schema: %{},
             result_schema: nil,
+            result_mode: :json,
             kind: :function,
             requires_approval: false,
             requires_deferral: false,
@@ -131,6 +135,7 @@ defmodule ExAgent.Tool do
           description: String.t() | nil,
           parameters_json_schema: map() | boolean(),
           result_schema: map() | nil,
+          result_mode: :json | :multimodal,
           kind: kind(),
           requires_approval: boolean(),
           requires_deferral: boolean(),
@@ -217,6 +222,12 @@ defmodule ExAgent.Tool do
   This does not impose a result schema or retry an already executed callable.
   """
   @spec validate_result(t(), term()) :: {:ok, term()} | {:error, [validation_error()]}
+  def validate_result(%__MODULE__{result_mode: :multimodal}, %ExAgent.Tool.Content{} = content),
+    do: ExAgent.Tool.Content.validate(content)
+
+  def validate_result(%__MODULE__{}, %ExAgent.Tool.Content{}),
+    do: ExAgent.Tool.JSON.error("", "content", "Tool must declare result_mode: :multimodal")
+
   def validate_result(%__MODULE__{}, result) do
     ExAgent.Tool.JSON.encoded_result(result)
   end
@@ -267,6 +278,12 @@ defmodule ExAgent.Tool do
   def validate_callable(tool), do: {:error, {:invalid_tool_callable, tool.name}}
 
   @doc false
+  def validate_execution(%__MODULE__{result_mode: :multimodal, result_schema: schema})
+      when not is_nil(schema), do: {:error, :result_schema}
+
+  def validate_execution(%__MODULE__{result_mode: mode}) when mode not in [:json, :multimodal],
+    do: {:error, :result_mode}
+
   def validate_execution(%__MODULE__{kind: kind})
       when kind not in [:function, :output, :external],
       do: {:error, :kind}
@@ -299,6 +316,12 @@ defmodule ExAgent.Tool do
 
       {:error, :timeout} ->
         ExAgent.Options.invalid!("Tool", :timeout, "nil or a positive integer")
+
+      {:error, :result_mode} ->
+        ExAgent.Options.invalid!("Tool", :result_mode, ":json or :multimodal")
+
+      {:error, :result_schema} ->
+        ExAgent.Options.invalid!("Tool", :result_schema, "nil with multimodal tool results")
 
       {:error, :kind} ->
         ExAgent.Options.invalid!(

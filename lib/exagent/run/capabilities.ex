@@ -591,9 +591,17 @@ defmodule ExAgent.Run.Capabilities do
 
   defp content_change(next, current, validate) do
     cond do
-      next.content === current.content -> :ok
-      current.status not in @content_statuses -> {:error, {:read_only, :content}}
-      true -> with {:ok, _} <- validate.(next.content), do: :ok
+      next.content === current.content ->
+        :ok
+
+      current.status not in @content_statuses ->
+        {:error, {:read_only, :content}}
+
+      current.status != :succeeded and is_struct(next.content, ExAgent.Tool.Content) ->
+        {:error, {:invalid_field, :content}}
+
+      true ->
+        with {:ok, _} <- validate.(next.content), do: :ok
     end
   end
 

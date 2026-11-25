@@ -22,6 +22,11 @@ defmodule ExAgent.Tool.Result do
   @spec normalize(term()) :: normalized()
   def normalize({:ok, value, %Usage{} = usage}), do: {:ok, value, usage}
   def normalize({:ok, value}), do: {:ok, value, nil}
+  def normalize({:content, parts}), do: {:ok, %ExAgent.Tool.Content{parts: parts}, nil}
+
+  def normalize({:content, parts, %Usage{} = usage}),
+    do: {:ok, %ExAgent.Tool.Content{parts: parts}, usage}
+
   def normalize({:tool_error, message}), do: tool_error(message, nil)
   def normalize({:tool_error, message, %Usage{} = usage}), do: tool_error(message, usage)
   def normalize({:retry, message}), do: if(text?(message), do: {:retry, message}, else: @invalid)

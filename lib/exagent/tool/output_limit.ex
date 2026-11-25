@@ -18,6 +18,9 @@ defmodule ExAgent.Tool.OutputLimit do
   reply) is shortened the same way. Results within the limit, fatal failures
   and retries are left unchanged.
 
+  An oversized `ExAgent.Tool.Content` becomes an omission notice with its image
+  count. The UTF-8 ResultStore and `:on_truncate` handle text and JSON only.
+
       ExAgent.new(model: model, tools: tools, capabilities: [ExAgent.Tool.OutputLimit.new(max_bytes: 16_000)])
 
   Options (struct fields):
@@ -145,14 +148,15 @@ defmodule ExAgent.Tool.OutputLimit do
   def offload_retained(outcome, _, _, _), do: outcome
 
   defp transform(limit, part, name, ctx) do
-    with true <-
-           part.status in [:succeeded, :tool_error] and
-             Selection.member?(limit.tools, name) and
-             (is_nil(limit.offload) or name not in ["read_result", "grep_result"]),
-         {:ok, text} <- oversized_text(part.content, limit.max_bytes) do
-      %{part | content: preview(text, part, limit, ctx)}
+    if part.status in [:succeeded, :tool_error] and Selection.member?(limit.tools, name) and
+         (is_nil(limit.offload) or name not in ["read_result", "grep_result"]) do
+      case oversized_text(part.content, limit.max_bytes) do
+        {:ok, text} -> %{part | content: preview(text, part, limit, ctx)}
+        :omit_images -> %{part | content: ExAgent.Tool.Content.preview(part.content)}
+        :skip -> part
+      end
     else
-      _ -> part
+      part
     end
   end
 
@@ -238,6 +242,9 @@ defmodule ExAgent.Tool.OutputLimit do
   defp oversized_text(content, max) when is_binary(content) do
     if byte_size(content) > max and String.valid?(content), do: {:ok, content}, else: :skip
   end
+
+  defp oversized_text(%ExAgent.Tool.Content{} = content, max),
+    do: if(ExAgent.Retention.bytes(content) > max, do: :omit_images, else: :skip)
 
   defp oversized_text(content, max) do
     with {:ok, data} <- Jason.encode_to_iodata(content),

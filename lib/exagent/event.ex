@@ -291,7 +291,7 @@ defmodule ExAgent.Event do
       tool_name: part.tool_name,
       tool_call_id: part.tool_call_id,
       status: part.status,
-      content: json_value(part.content),
+      content: json_value(ExAgent.Tool.Content.preview(part.content)),
       duration_ms: data[:duration_ms],
       duration_measured: data[:duration_measured]
     }
@@ -647,7 +647,25 @@ defmodule ExAgent.Event do
   defp reason_payload(reason), do: ExAgent.ErrorProjection.reason(reason)
 
   defp messages_value(messages) do
-    messages |> ExAgent.Message.to_json() |> Jason.decode!()
+    messages
+    |> Enum.map(fn
+      %ExAgent.Message.Request{} = request ->
+        parts =
+          Enum.map(request.parts, fn
+            %ExAgent.Message.Part.ToolReturn{} = part ->
+              %{part | content: ExAgent.Tool.Content.preview(part.content)}
+
+            part ->
+              part
+          end)
+
+        %{request | parts: parts}
+
+      other ->
+        other
+    end)
+    |> ExAgent.Message.to_json()
+    |> Jason.decode!()
   catch
     _, _ -> nil
   end

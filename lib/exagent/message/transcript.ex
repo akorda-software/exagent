@@ -208,6 +208,7 @@ defmodule ExAgent.Message.Transcript do
 
   @doc false
   def text(value) when is_binary(value), do: value
+  def text(%ExAgent.Tool.Content{} = content), do: ExAgent.Tool.Content.preview(content)
 
   def text(value) do
     Jason.encode!(value)

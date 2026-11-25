@@ -2277,6 +2277,12 @@ defmodule ExAgent.Continuation.Frame do
       data = if tool.requires_approval, do: Map.put(data, "requires_approval", true), else: data
       data = if tool.requires_deferral, do: Map.put(data, "requires_deferral", true), else: data
       data = if binding, do: Map.put(data, "execution_binding", binding), else: data
+
+      data =
+        if tool.result_mode == :multimodal,
+          do: Map.put(data, "result_mode", "multimodal"),
+          else: data
+
       JSON.normalize(data)
     end
   end

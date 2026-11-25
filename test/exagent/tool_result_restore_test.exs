@@ -13,6 +13,60 @@ defmodule ExAgent.ToolResultRestoreTest do
   end
 
   for {module, version} <- [{ExAgent, 3}, {Composition, 10}, {Flow, 11}] do
+    @tag :tool_images
+    @tag engine: module
+    test "Frame#{version} restores typed images and never repeats the source", %{
+      engine: engine,
+      store: store
+    } do
+      cache = start_supervised!(ETS)
+      parts = [%{"type" => "image", "media_type" => "image/png", "data" => "AQI="}]
+      config = [value: {:content, parts}, result_mode: :multimodal]
+      {agent, opts} = definition(engine, cache, store, config)
+      assert {:ok, %{status: :paused}} = engine.run(agent, "go", opts)
+      assert_received :source_call
+      assert_received {:reference, nil, %Part.ToolReturn{content: %Tool.Content{parts: ^parts}}}
+      assert {:ok, record} = Store.load_record(store, :agent, "run")
+      [approval] = Map.keys(record["execution"]["progress"]["approvals"])
+      assert {:ok, %{record: approved}} = SequenceApprovalFixture.decide(store, record, approval)
+      {fresh, opts} = definition(engine, cache, store, config)
+
+      assert {:ok, %{status: :succeeded}} =
+               engine.resume(fresh, SequenceApprovalFixture.reference(approved), opts)
+
+      assert_received {:restored_image, %Tool.Content{parts: ^parts}}
+      refute_received :source_call
+    end
+
+    @tag :tool_images
+    @tag engine: module
+    test "Frame#{version} confirms the omission notice when a text store is configured", %{
+      engine: engine,
+      store: store
+    } do
+      cache = start_supervised!(ETS)
+      data = Base.encode64(String.duplicate("durable image", 64))
+      parts = [%{"type" => "image", "media_type" => "image/png", "data" => data}]
+
+      {agent, opts} =
+        definition(engine, cache, store, value: {:content, parts}, result_mode: :multimodal)
+
+      assert {:ok, %{status: :paused}} = engine.run(agent, "go", opts)
+      assert_received {:reference, nil, %Part.ToolReturn{content: notice} = part}
+      assert notice =~ "1 image"
+      assert :sys.get_state(cache).count == 0
+      assert {:ok, record} = Store.load_record(store, :agent, "run")
+      refute Jason.encode!(record) =~ data
+      assert {:ok, hash} = ExAgent.Continuation.Outcome.hash(part)
+
+      assert Enum.any?(record["execution"]["effects"], fn {_, effect} ->
+               match?(
+                 %{"raw_hash" => ^hash, "result_hash" => ^hash},
+                 get_in(effect, ["outcome", "data"])
+               )
+             end)
+    end
+
     @tag engine: module, frame: version
     test "Frame#{version} preserves the reference across resume with empty storage", %{
       engine: engine,
@@ -112,6 +166,7 @@ defmodule ExAgent.ToolResultRestoreTest do
     source =
       Tool.new(
         name: "logs",
+        result_mode: Keyword.get(opts, :result_mode, :json),
         parameters_json_schema: %{"type" => "object"},
         call: fn _, _ ->
           send(owner, :source_call)
@@ -128,13 +183,22 @@ defmodule ExAgent.ToolResultRestoreTest do
           ref = OutputLimit.reference(preview)
           send(owner, {:reference, ref, part})
 
-          args = Map.put(Keyword.get(opts, :read_args, %{}), "ref", ref)
+          args =
+            Map.put(Keyword.get(opts, :read_args, %{}), "ref", ref || String.duplicate("0", 32))
 
           {:tool_calls,
            [%Part.ToolCall{tool_name: "read_result", tool_call_id: "read", args: args}]}
         end,
         fn messages, _ ->
           %Part.ToolReturn{status: status, content: text} = List.last(Message.parts(messages))
+
+          if opts[:result_mode] == :multimodal do
+            source =
+              Enum.find(Message.parts(messages), &match?(%Part.ToolReturn{tool_name: "logs"}, &1))
+
+            send(owner, {:restored_image, source.content})
+          end
+
           send(owner, {:answer, status, text})
           "done"
         end

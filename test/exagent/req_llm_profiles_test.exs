@@ -474,6 +474,27 @@ defmodule ExAgent.ReqLLMProfilesTest do
     @profile profile
     @mode mode
 
+    @tag :tool_images
+    test "#{profile} #{mode}: a screenshot is nested in the matching tool output" do
+      url = serve(@profile, @mode, [turn(calls: [call(~s({"arguments":{}}))]), final()])
+
+      data =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+
+      parts = [
+        %{"type" => "text", "text" => "screen"},
+        %{"type" => "image", "media_type" => "image/png", "data" => data}
+      ]
+
+      tool = %{tool(@empty) | result_mode: :multimodal, call: fn _, _ -> {:content, parts} end}
+
+      assert {:ok, %{output: "done", tool_calls: 1}} =
+               run(ExAgent.new(model: model(@profile, url), tools: [tool]), @mode)
+
+      assert [_, {_, body}] = requests()
+      assert_image_output(@profile, body, data)
+    end
+
     test "#{profile} #{mode}: invalid or non-object envelopes never execute a tool" do
       # A buffered Messages body carries `input` as parsed JSON, so truncation
       # only exists on the streamed wire.
@@ -913,6 +934,34 @@ defmodule ExAgent.ReqLLMProfilesTest do
   # --- K7.4 OpenAI Responses ---------------------------------------------------
 
   @encrypted "gAAAAABpZ2VuY3J5cHRlZC1yZWFzb25pbmc+/=="
+
+  defp assert_image_output(:openai_responses_v1, body, data) do
+    assert [%{"call_id" => "call_1", "output" => [caption, image]}] =
+             Enum.filter(body["input"], &(&1["type"] == "function_call_output"))
+
+    assert caption == %{"type" => "input_text", "text" => "screen"}
+    assert image == %{"type" => "input_image", "image_url" => "data:image/png;base64," <> data}
+  end
+
+  defp assert_image_output(:anthropic_messages_v1, body, data) do
+    assert %{
+             "role" => "user",
+             "content" => [
+               %{
+                 "type" => "tool_result",
+                 "tool_use_id" => "call_1",
+                 "content" => [caption, image]
+               }
+             ]
+           } = List.last(body["messages"])
+
+    assert caption == %{"type" => "text", "text" => "screen"}
+
+    assert image == %{
+             "type" => "image",
+             "source" => %{"type" => "base64", "media_type" => "image/png", "data" => data}
+           }
+  end
 
   for mode <- @modes do
     @mode mode

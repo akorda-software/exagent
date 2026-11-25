@@ -6,6 +6,7 @@ configuration, results and failure handling.
 
 | Boundary | What to account for |
 |---|---|
+| Image tool results | Inline PNG, JPEG and WebP only. The 1 MiB typed-content ceiling includes base64 and metadata. A tighter run reservation can omit the complete payload. Soft truncation drops media without a ResultStore reference. JSON-only background jobs and externally supplied deferral results exclude this return. [Transport matrix](models-and-limits.md#image-results-from-tools) |
 | Live steering | Eight outstanding text corrections per live run, at most 16 KiB each. Waiters need a process independent of the run and stream consumer. Pending corrections expire at termination. C7 and its workflow leaves exclude live steering. |
 | Installation diagnostics | A fresh Mix VM sees configuration and the local catalogue. Runtime owners must be inspected in the running host. The endpoint's tool argument envelope and credential validity require separate qualification. |
 | Provider capabilities | A catalogue model ID does not certify Chat tools, streaming or native JSON output. Declare the actual compatible profile and verify your endpoint. |

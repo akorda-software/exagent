@@ -55,6 +55,7 @@ defmodule ExAgent.Continuation.RequestData do
       Record.exact?(
         d,
         ~w(definition kind takes_ctx max_retries) ++
+          if(Map.has_key?(d, "result_mode"), do: ["result_mode"], else: []) ++
           if(Map.has_key?(d, "requires_approval"), do: ["requires_approval"], else: []) ++
           if(Map.has_key?(d, "requires_deferral"), do: ["requires_deferral"], else: []) ++
           if(Map.has_key?(d, "delegation"), do: ["delegation"], else: []) ++
@@ -62,6 +63,7 @@ defmodule ExAgent.Continuation.RequestData do
       ) and
       d["kind"] in ~w(function output external unapproved) and is_boolean(d["takes_ctx"]) and
       Record.counter?(d["max_retries"]) and
+      Map.get(d, "result_mode", "multimodal") === "multimodal" and
       Map.get(d, "requires_approval", true) === true and
       Map.get(d, "requires_deferral", true) === true and
       Record.exact?(d["definition"], ~w(name description parameters)) and

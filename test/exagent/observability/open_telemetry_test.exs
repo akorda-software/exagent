@@ -1122,6 +1122,38 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     refute Enum.any?(spans, &Map.has_key?(&1.attrs, "exagent.usage.reasoning_tokens"))
   end
 
+  @tag :tool_images
+  test "opt-in tool and model spans receive image notices before redaction", %{tracer: tracer} do
+    owner = self()
+
+    tracing =
+      OpenTelemetry.new(
+        tracer: tracer,
+        content: true,
+        redact: fn field, value ->
+          send(owner, {:redacting_image, field, value})
+          {:ok, value}
+        end
+      )
+
+    data = Base.encode64(@secret)
+    parts = [%{"type" => "image", "data" => data, "media_type" => "image/png"}]
+
+    tool =
+      Tool.new(name: "camera", result_mode: :multimodal, call: fn _, _ -> {:content, parts} end)
+
+    model = %TestModel{script: [{:tool_calls, [call("camera", "c", %{})]}, "done"]}
+    agent = ExAgent.new(model: model, tools: [tool], observability: tracing)
+    assert {:ok, _} = ExAgent.run(agent, "go")
+    assert_received {:redacting_image, :tool_result, notice}
+    assert notice =~ "1 image"
+
+    assert_received {:redacting_image, :input_messages,
+                     [_, _, %{"role" => "tool", "parts" => [%{"response" => ^notice}]}]}
+
+    refute :erlang.term_to_binary(collect(4)) =~ data
+  end
+
   test "opt-in content exports redacted semconv messages and drops a field entirely", %{
     tracer: tracer
   } do

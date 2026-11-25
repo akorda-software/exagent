@@ -23,6 +23,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
           reasoning_effort: String.t() | nil,
           catalogue_reasoning?: boolean(),
           tool_profile?: boolean(),
+          image_tool_results?: boolean(),
           input_modalities: [atom()]
         }
 
@@ -58,6 +59,16 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
         %Part.User{content: content} ->
           %BackendMessage{role: :user, content: user_content!(content, target)}
+
+        %Part.ToolReturn{status: :succeeded, content: %ExAgent.Tool.Content{} = content} = part ->
+          unless target.image_tool_results?, do: fail!({:unsupported, :image_tool_results})
+
+          unless match?({:ok, _}, ExAgent.Tool.Content.validate(content)),
+            do: fail!(:invalid_history)
+
+          Backend.Context.tool_result(part.tool_call_id, part.tool_name, %Backend.ToolResult{
+            content: user_content!(content.parts, target)
+          })
 
         %Part.ToolReturn{} = part ->
           tool_result(part.tool_call_id, part.tool_name, part.content, part.status != :succeeded)

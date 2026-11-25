@@ -15,6 +15,24 @@ qualified for your endpoint.
 | Extract native structured output | An OpenAI Chat or Responses model, or an Anthropic model whose catalogue declares `json.schema`, with `output_mode: :native` | JSV checks the response locally. Ecto modules also apply their changeset. OpenRouter and Gemini use tool or prompted output. |
 | Extract a JSON map or Ecto struct on a text model | `output_mode: :prompted` | The schema travels as a request instruction. Local validation checks the JSON answer and asks for corrections. |
 
+### Image results from tools
+
+`Model.profile(model).supports_image_tool_results` declares support for inline
+images returned by a function call. Fallback requires every candidate to
+support them. Offering a multimodal tool or replaying typed image results on
+an unsupported model fails before dispatch with `{:unsupported, :image_tool_results}`.
+The model must also advertise tools and image input.
+
+| ReqLLM profile | Wire on the next model request |
+|---|---|
+| OpenAI Responses | The matching `function_call_output.output` contains `input_text` and `input_image` with a data URL. [OpenAI function calling](https://developers.openai.com/api/docs/guides/function-calling) |
+| Anthropic Messages | `tool_result.content` contains text and a base64 image source under the original tool use ID. [Claude tool results](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) |
+| Gemini generateContent, Gemini 3 and later | `functionResponse.response.content` joins captions and `functionResponse.parts` contains the images in order. Stock uses the proto names `inline_data` and `mime_type`. [Google multimodal function responses](https://docs.cloud.google.com/vertex-ai/generative-ai/docs/multimodal/function-calling#multimodal) · [ProtoJSON field names](https://protobuf.dev/programming-guides/json/#field-names) |
+
+Offline HTTP fixtures verify both model turns for buffered, streamed and
+fragmented SSE responses. Other profiles default to unsupported. Qualification
+against a live image-producing tool remains pending.
+
 ### Copy a tested gateway configuration
 
 This constructor reaches a model through OpenRouter's OpenAI Chat endpoint with

@@ -122,16 +122,55 @@ permissions and approval checks in ExAgent before registering the tool.
 A failure after the body starts can follow an external effect. Check its
 outcome before retrying. [LangChain.Function](https://hexdocs.pm/langchain/0.15.8/LangChain.Function.html)
 
+## Return an image to the model
+
+Declare `result_mode: :multimodal` on a function tool that can return images.
+For example, this tool supplies a one-pixel PNG together with a caption.
+
+```elixir
+pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+
+ExAgent.Tool.new(
+  name: "sample_image",
+  description: "Show a sample white pixel.",
+  parameters_json_schema: %{"type" => "object", "properties" => %{}},
+  result_mode: :multimodal,
+  call: fn _ctx, _args ->
+    {:content, [
+      %{"type" => "text", "text" => "White calibration pixel"},
+      %{"type" => "image", "media_type" => "image/png", "data" => pixel}
+    ]}
+  end
+)
+```
+
+Use PNG, JPEG or WebP and padded base64. Include at least one image. An
+ordinary list or map returned with `{:ok, value}` still travels as JSON text.
+The tagged content must fit within 1 MiB as an Erlang external term, including
+base64 expansion and part overhead. ExAgent checks this before decoding any
+image. The run's payload and history reservations also cover the whole return.
+
+`Guardrail.tool_output/2` receives a `ToolReturn` whose `content` is
+`%ExAgent.Tool.Content{parts: parts}` while media is retained. A trip withholds
+the next model request. As with JSON, this hook sees the effective output after
+the result hooks. `Tool.OutputLimit` replaces a multimodal value over its
+`:max_bytes` with an image-count notice. It skips the text ResultStore and
+`:on_truncate` for that value. Return a smaller image when the model needs
+its pixels. ExAgent events, text transcripts and OpenTelemetry use the notice
+even for images kept in history. The host's actual run result and C7 record
+contain the accepted media. See [qualified transports](models-and-limits.md#image-results-from-tools).
+
 ## Decide what a failure means
 
 Arguments are validated **before invocation**. A tool returns one of the forms
 of `t:ExAgent.Tool.result/0`. The contract is closed: any other shape fails the
-run instead of reaching the model as a success. Successful values must be
-JSON-portable.
+run instead of reaching the model as a success. Ordinary success values must
+be JSON-portable.
 
 | Return | Status | What the model sees | Effect on the run |
 |---|---|---|---|
 | `value`, `{:ok, value}`, `{:ok, value, %Usage{}}` | `:succeeded` | the value | continues; usage is added |
+| `{:content, parts}`, `{:content, parts, %Usage{}}` | `:succeeded` | text and inline images | continues on a model supporting image tool results |
 | `{:tool_error, message}`, `{:tool_error, message, %Usage{}}` | `:tool_error` | `message`, marked as an error | continues; spends no `max_retries` |
 | `{:retry, message}`, `raise ExAgent.ModelRetry` | `:validation_error` | `message`, marked as an error | continues while the tool's `max_retries` lasts |
 | `{:error, reason}` | `:failed` | "The tool failed." | fails with `{:tool_execution_failed, name, reason}` |

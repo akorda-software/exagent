@@ -692,7 +692,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
         [{"user", user_parts(content)}]
 
       %Part.ToolReturn{tool_call_id: id, content: value} ->
-        [{"tool", [tool_response_part(id, value)]}]
+        [{"tool", [tool_response_part(id, ExAgent.Tool.Content.preview(value))]}]
 
       %Part.Retry{tool_call_id: id, content: value} when is_binary(id) ->
         [{"tool", [tool_response_part(id, value)]}]

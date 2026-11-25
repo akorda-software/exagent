@@ -27,6 +27,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `Jobs.background/2` devuelve el ID del job y ejecuta la tool envuelta
   fuera del inbox. Queda pendiente rechazar allí las tools envueltas que
   requieran deferral, incluso si la llamada que encola tiene continuación.
+- **Imágenes en resultados de tools (ola 6).** Retorno tipado, límite previo y capacidad por perfil, MCP y restauración probados offline. `req_llm_profiles_test.exs` y `req_llm_gemini_test.exs` inspeccionan el cuerpo HTTP del segundo turno en tres modos. `tool_image_result_test.exs` y `tool_result_restore_test.exs` cubren guardrails, proyecciones y no-replay de Frame3/10/11. Pendientes los endpoints reales y la cualificación independiente de nuevos perfiles.
 
 - **Ventana de contexto del proveedor (ola 5).** Error tipado y recuperación
   opcional de un solo reintento en runs vivos. Fixtures offline de OpenAI,

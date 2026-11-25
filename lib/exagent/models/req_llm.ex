@@ -652,16 +652,18 @@ defmodule ExAgent.Models.ReqLLM do
 
   @impl true
   def profile(model) do
-    {tools, native} =
+    {tools, native, images} =
       with {:ok, resolved} <- Backend.model(model.model),
            model = settle!(model) do
-        {tools_supported?(model, resolved), native_supported?(model, resolved)}
+        {tools_supported?(model, resolved), native_supported?(model, resolved),
+         image_results?(model, resolved)}
       else
-        _ -> {false, false}
+        _ -> {false, false, false}
       end
 
     %ModelProfile{
       supports_tools: tools,
+      supports_image_tool_results: images,
       supports_json_schema_output: native,
       accounting_quality: :normalized
     }
@@ -889,6 +891,7 @@ defmodule ExAgent.Models.ReqLLM do
       reasoning_effort: model.reasoning_effort,
       catalogue_reasoning?: reasoning?(resolved),
       tool_profile?: model.profile in @tool_profiles,
+      image_tool_results?: image_results?(model, resolved),
       input_modalities: (resolved.modalities || %{})[:input] || []
     }
   end
@@ -1033,6 +1036,24 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   defp tools_supported?(_, _), do: false
+
+  defp image_results?(model, resolved) do
+    tools_supported?(model, resolved) and :image in ((resolved.modalities || %{})[:input] || []) and
+      case {resolved.provider, model.profile} do
+        {:openai, :openai_responses_v1} ->
+          true
+
+        {:anthropic, :anthropic_messages_v1} ->
+          true
+
+        {:google, :gemini_v1} ->
+          name = resolved.provider_model_id || resolved.model || resolved.id
+          Regex.match?(~r/^gemini-(?:[3-9]|[1-9][0-9]+)(?:[.-]|$)/, name)
+
+        _ ->
+          false
+      end
+  end
 
   defp native_supported?(%{profile: profile} = model, resolved)
        when profile in [:chat_tools_v1, :openai_responses_v1],
@@ -1315,6 +1336,10 @@ defmodule ExAgent.Models.ReqLLM do
 
   defp options!(model, resolved, settings, params, endpoint, definitions, credential) do
     unless settings.extra == %{}, do: fail!({:unsupported_options, :extra})
+
+    if Enum.any?(params.function_tools, &match?(%ExAgent.Tool{result_mode: :multimodal}, &1)) and
+         not image_results?(model, resolved),
+       do: fail!({:unsupported, :image_tool_results})
 
     if params.function_tools ++ params.output_tools != [] and
          not tools_supported?(model, resolved),

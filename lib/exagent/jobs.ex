@@ -323,6 +323,9 @@ defmodule ExAgent.Jobs do
   def background(%Tool{concurrency: :exclusive}, _opts),
     do: raise(ArgumentError, "exclusive tools cannot run in the background")
 
+  def background(%Tool{result_mode: :multimodal}, _opts),
+    do: raise(ArgumentError, "background tools require result_mode: :json")
+
   def background(%Tool{kind: :function, delegation: nil} = tool, opts) do
     validate_opts!(opts, "Jobs.background", [:jobs, :notify, :timeout])
     jobs = Keyword.fetch!(opts, :jobs)
@@ -1062,6 +1065,10 @@ defmodule ExAgent.Jobs do
   end
 
   # The same closed result contract as a tool (`ExAgent.Tool.result/0`).
+  defp normalize({:ok, %ExAgent.Tool.Content{}, _usage}),
+    do:
+      {:error, interrupted_message("multimodal tool results are unsupported in background jobs")}
+
   defp normalize({:ok, value, _usage}), do: {:ok, value}
   defp normalize({:tool_error, message, _usage}), do: {:error, error_message(message)}
   defp normalize({:retry, message}), do: {:error, error_message(message)}

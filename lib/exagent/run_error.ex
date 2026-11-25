@@ -11,6 +11,9 @@ defmodule ExAgent.RunError do
   `name` identifies the policy and `info` is its optional bounded code.
   A malfunctioning check returns `{:capability_failed, ExAgent.Guardrail, stage, reason}`.
 
+  Offering an image-producing tool or replaying one of its image results on an
+  unsupported model fails before dispatch with `{:unsupported, :image_tool_results}`.
+
   A durable composition, flow or delegate that offers native map output or a
   map union permitting text fails before requesting the model with
   `{:unsupported, :composition_json_output_without_tool}`. Use a map output

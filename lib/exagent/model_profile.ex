@@ -9,6 +9,7 @@ defmodule ExAgent.ModelProfile do
   `c:ExAgent.Model.request_stream/4` callback, not a flag.
 
   - `supports_tools` — function tools and tool-based structured output.
+  - `supports_image_tool_results` — inline images inside a tool response.
   - `supports_json_schema_output` — `output_mode: :native`. It does not disable
     Ecto output through a tool.
   - `accounting_quality` — the usage contract for preflight. `:exact` is an
@@ -17,10 +18,11 @@ defmodule ExAgent.ModelProfile do
     `:unknown` permits the operation and checks the actual report before later
     effects. None of them promises provider presence or available pricing.
 
-  `ExAgent.Models.Fallback` intersects the three fields over its candidates.
+  `ExAgent.Models.Fallback` intersects capabilities over its candidates.
   """
 
   defstruct supports_tools: false,
+            supports_image_tool_results: false,
             supports_json_schema_output: false,
             accounting_quality: :unknown
 
@@ -28,6 +30,7 @@ defmodule ExAgent.ModelProfile do
 
   @type t :: %__MODULE__{
           supports_tools: boolean(),
+          supports_image_tool_results: boolean(),
           supports_json_schema_output: boolean(),
           accounting_quality: accounting_quality()
         }

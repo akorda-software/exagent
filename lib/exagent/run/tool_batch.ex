@@ -227,7 +227,12 @@ defmodule ExAgent.Run.ToolBatch do
                                 {part, _, _} = outcome
 
                                 if part.status == :succeeded,
-                                  do: Observability.content(operation, :tool_result, part.content)
+                                  do:
+                                    Observability.content(
+                                      operation,
+                                      :tool_result,
+                                      ExAgent.Tool.Content.preview(part.content)
+                                    )
 
                                 outcome
                               end
@@ -318,7 +323,11 @@ defmodule ExAgent.Run.ToolBatch do
         if part.status != :pending,
           do:
             Run.emit(state, :tool_call_finished, %{
-              return: if(part.status == :deferred, do: %{part | content: nil}, else: part),
+              return: %{
+                part
+                | content:
+                    if(part.status != :deferred, do: ExAgent.Tool.Content.preview(part.content))
+              },
               duration_measured: duration_measured?,
               duration_ms: System.convert_time_unit(duration, :native, :millisecond)
             })

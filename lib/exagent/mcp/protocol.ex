@@ -18,7 +18,11 @@ defmodule ExAgent.MCP.Protocol do
           | :ignore
 
   @typep tool_reply ::
-           {:ok, String.t()} | {:tool_error, String.t()} | {:error, term()} | {:unknown, term()}
+           {:ok, String.t()}
+           | {:content, [map()]}
+           | {:tool_error, String.t()}
+           | {:error, term()}
+           | {:unknown, term()}
 
   @version Mix.Project.config()[:version]
 
@@ -242,7 +246,7 @@ defmodule ExAgent.MCP.Protocol do
   @doc """
   Extract the text of an MCP `tools/call` result.
 
-  Text blocks are concatenated. ExAgent tool results are text, so other blocks
+  Text blocks are concatenated. In this text projection, other blocks
   become explicit notices instead of raw payloads: images and audio name their
   MIME type and size, embedded text resources contribute their text, binary
   resources and resource links are named by URI. An empty content list with
@@ -265,6 +269,33 @@ defmodule ExAgent.MCP.Protocol do
   end
 
   def result_to_text(_), do: {:error, :invalid_tool_result}
+
+  @doc false
+  def image_result(%{"content" => blocks} = result) when is_list(blocks) do
+    if Map.get(result, "isError", false) === false and
+         Enum.any?(blocks, &match?(%{"type" => "image"}, &1)) do
+      parts =
+        Enum.map(blocks, fn
+          %{"type" => "image", "mimeType" => mime, "data" => data} ->
+            %{"type" => "image", "media_type" => mime, "data" => data}
+
+          %{"type" => "text", "text" => text} ->
+            %{"type" => "text", "text" => text}
+
+          _ ->
+            :unsupported
+        end)
+
+      case Tool.Content.validate(%Tool.Content{parts: parts}) do
+        {:ok, _} -> {:content, parts}
+        _ -> {:error, :invalid_tool_result}
+      end
+    else
+      result_to_text(result)
+    end
+  end
+
+  def image_result(other), do: result_to_text(other)
 
   defp extract_text(%{"content" => [], "structuredContent" => structured})
        when is_map(structured),

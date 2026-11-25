@@ -4,6 +4,16 @@
 exposes them as `ExAgent.Tool` values. Use those tools through the ordinary agent
 loop to retain local validation, permissions and scoped accounting.
 
+Exporting a function with `result_mode: :multimodal` maps its image parts to
+MCP ImageContent (`type`, `mimeType`, base64 `data`). On the client, set
+`image_tools: ["sample_image"]` at startup to import the named tools with
+typed image results over either transport. A successful image reply from
+`Client.call_tool/3` for those names returns `{:content, parts}`. Other names
+keep their existing text projection. Mixed image and unsupported content or
+invalid image data on an opted-in tool makes a discovered call unconfirmed.
+Exported multimodal tools omit the object-only `:result_schema`.
+[MCP tool results](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)
+
 ## Publish tools and agents
 
 Supervise one `ExAgent.MCP.Server` per catalogue. The following child
@@ -283,10 +293,10 @@ name points to a replacement client or HTTP reconnects between pages,
 page from the peer. Start discovery again on the ready client. If an HTTP
 session expired and the client is still `:not_ready`, call `reconnect/1` first.
 
-Tool results reach the model as text. Images, audio, binary resources and
-resource links in a result become short notices with their type, size or URI,
-so a screenshot does not fill the context with base64 data; embedded text
-resources keep their text.
+By default, tool results reach the model as text. Images, audio, binary
+resources and resource links become short notices with their type, size or
+URI. Embedded text resources keep their text. The `:image_tools` option
+preserves successful text and image blocks for the named tools.
 ExAgent applies this conversion even to blocks marked `annotations.audience: ["user"]`,
 so keep UI-only data out of the tool result or filter it at the server or bridge.
 

@@ -327,6 +327,46 @@ defmodule ExAgent.ReqLLMGeminiTest do
   for mode <- @modes do
     @mode mode
 
+    @tag :tool_images
+    test "gemini #{mode}: the functionResponse owns the image and its caption" do
+      url = serve(@mode, [turn(calls: [call(~s({"arguments":{}}), signature: "s")]), final()])
+
+      data =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+
+      parts = [
+        %{"type" => "text", "text" => "screen"},
+        %{"type" => "image", "media_type" => "image/png", "data" => data}
+      ]
+
+      tool = %{tool(@empty) | result_mode: :multimodal, call: fn _, _ -> {:content, parts} end}
+
+      assert {:ok, %{output: "done", tool_calls: 1}} =
+               run(ExAgent.new(model: model(url), tools: [tool]), @mode)
+
+      assert [_, {_, body, _}] = requests()
+
+      assert %{"role" => "user", "parts" => [%{"functionResponse" => result}]} =
+               List.last(body["contents"])
+
+      assert result["name"] == "effect"
+      assert result["response"] == %{"content" => "screen"}
+
+      assert result["parts"] == [
+               %{"inline_data" => %{"mime_type" => "image/png", "data" => data}}
+             ]
+    end
+
+    @tag :tool_images
+    test "gemini 2.5 #{mode}: refuses an image-producing tool before a request" do
+      url = serve(@mode, [])
+      tool = %{tool(@empty) | result_mode: :multimodal}
+      agent = ExAgent.new(model: model(url, model: "google:gemini-2.5-flash-lite"), tools: [tool])
+      assert {:error, %{reason: {:unsupported, :image_tool_results}}} = run(agent, @mode)
+      assert [] = requests()
+      refute_received {:effect, _, _}
+    end
+
     test "gemini #{mode}: invalid or non-object envelopes never execute a tool" do
       url = serve(@mode, Enum.map(@invalid, &turn(calls: [call(&1, signature: "s")])))
       agent = ExAgent.new(model: model(url), tools: [tool(@empty)])

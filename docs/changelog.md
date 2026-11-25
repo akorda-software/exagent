@@ -25,6 +25,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   to `false`. It binds the tool in new continuations, so finish pending
   runs with their original definition before enabling it.
 
+- Function tools can declare `result_mode: :multimodal` and return
+  `{:content, parts}` to send inline images to OpenAI Responses, Anthropic
+  Messages and Gemini 3+. Unsupported models reject this before dispatch.
+  Upgrade history and C7 readers before enabling these tools. New results use
+  the history part tag `tool_return_content_v1` and multimodal tools bind
+  their result mode in durable fingerprints. Existing JSON histories and
+  published 2.x records retain their previous encoding. [Tool example](guides/tools-and-output.md#return-an-image-to-the-model)
+
 - Provider input-window rejections now carry `RequestError.reason == :context_overflow`.
   Applications matching the generic `:model_request_failed` atom inside
   `RequestError` should handle the new reason. Opt in to one smaller request

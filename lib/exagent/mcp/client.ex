@@ -98,6 +98,7 @@ defmodule ExAgent.MCP.Client do
             workers: %{},
             controls: %{},
             execution_binding: :unbound,
+            image_tools: MapSet.new(),
             # Negotiated MCP revision once initialize succeeds.
             protocol_version: nil,
             closing: false
@@ -130,6 +131,8 @@ defmodule ExAgent.MCP.Client do
     * `:control_timeout` — Streamable HTTP timeout in ms for control messages and
       session deletion (default `1000`). Accepts the same range as `:timeout`.
     * `:max_pending` — maximum concurrent pending requests (default `128`).
+    * `:image_tools` — names of tools whose successful MCP ImageContent should
+      reach the model. Discovery declares them multimodal. Defaults to `[]`.
     * `:max_frame_bytes` — maximum bytes in a newline-delimited incoming frame,
       excluding its newline (default `8388608`, 8 MiB). Also bounds partial frames.
       Both limits must be positive integers.
@@ -205,7 +208,7 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding)a
+  @common_options ~w(name transport timeout max_pending max_frame_bytes continuation_binding image_tools)a
   @stdio_options ~w(command args env environment_policy cd)a
 
   # Each transport accepts its own options; one of the other transport is
@@ -238,6 +241,16 @@ defmodule ExAgent.MCP.Client do
   # Option values, checked in the caller like the keys. init/1 repeats the same
   # checks for a process started without start_link/1.
   defp values!(opts) do
+    names = Keyword.get(opts, :image_tools, [])
+
+    ExAgent.Options.check!(
+      is_list(names) and not List.improper?(names) and
+        Enum.all?(names, &(is_binary(&1) and &1 != "")),
+      "MCP.Client",
+      :image_tools,
+      "a list of tool names"
+    )
+
     result =
       with {:ok, _} <- request_timeout(opts),
            {:ok, _} <- positive_option(opts, :max_pending, @default_max_pending),
@@ -305,7 +318,7 @@ defmodule ExAgent.MCP.Client do
 
   @doc """
   List the server's tools as `ExAgent.Tool`s. Each tool's `call` forwards a
-  `tools/call` to the server and returns its text result. A JSON-RPC error
+  `tools/call` to the server and returns text or the opted-in image result. A JSON-RPC error
   returns `{:error, {:jsonrpc_error, code}}` from the generated callback,
   except ExAgent's unconfirmed-effect code `-32004`, which returns
   `{:unknown, :result_unconfirmed}`.
@@ -385,9 +398,12 @@ defmodule ExAgent.MCP.Client do
   `{:error, :invalid_jsonrpc}`; unreadable `tools/call` content returns
   `{:error, :invalid_tool_result}`. A generated tool treats an unreadable
   matching result as unconfirmed because the tool may have executed.
+
+  With a name listed in `:image_tools`, an image reply returns
+  `{:content, parts}` using the shapes in `ExAgent.Tool.Content`.
   """
   @spec call_tool(GenServer.server(), String.t(), map()) ::
-          {:ok, String.t()} | {:tool_error, String.t()} | {:error, term()}
+          {:ok, String.t()} | {:content, [map()]} | {:tool_error, String.t()} | {:error, term()}
   def call_tool(client, name, arguments) do
     case call_tool_request(client, name, arguments) do
       {:error, {:response_unconfirmed, reason}} -> {:error, reason}
@@ -447,6 +463,7 @@ defmodule ExAgent.MCP.Client do
           {:ok,
            %__MODULE__{
              http: config,
+             image_tools: MapSet.new(Keyword.get(opts, :image_tools, [])),
              execution_binding: binding,
              parent: parent_pid(),
              timeout: timeout,
@@ -466,6 +483,7 @@ defmodule ExAgent.MCP.Client do
     with {:ok, ref, send_fun} <- stdio_transport(opts) do
       state = %__MODULE__{
         transport_ref: ref,
+        image_tools: MapSet.new(Keyword.get(opts, :image_tools, [])),
         execution_binding: binding,
         parent: parent_pid(),
         send_fun: send_fun,
@@ -866,7 +884,14 @@ defmodule ExAgent.MCP.Client do
       id = state.id
       monitor = Process.monitor(elem(from, 0))
       timer = :erlang.start_timer(state.timeout, self(), {:request_timeout, id})
-      pending = %{from: from, method: method, monitor: monitor, timer: timer}
+
+      pending = %{
+        from: from,
+        method: method,
+        monitor: monitor,
+        timer: timer,
+        image?: image_request?(state, method, params)
+      }
 
       state = %{
         state
@@ -987,7 +1012,7 @@ defmodule ExAgent.MCP.Client do
         Process.demonitor(monitor, [:flush])
 
         unless reply == :no_reply do
-          GenServer.reply(from, map_reply(method, reply, state))
+          GenServer.reply(from, map_reply(method, reply, state, request.image?))
         end
 
         state = %{state | pending: pending, monitors: Map.delete(state.monitors, monitor)}
@@ -1006,10 +1031,15 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp map_reply(method, reply, state) do
+  defp image_request?(state, "tools/call", %{"name" => name}),
+    do: MapSet.member?(state.image_tools, name)
+
+  defp image_request?(_, _, _), do: false
+
+  defp map_reply(method, reply, state, image?) do
     case method do
       "tools/list" -> map_tools_reply(reply, state)
-      "tools/call" -> reply |> tools_call_reply() |> unconfirmed_result(state)
+      "tools/call" -> reply |> tools_call_reply(image?) |> unconfirmed_result(state)
       _ -> reply
     end
   rescue
@@ -1040,8 +1070,9 @@ defmodule ExAgent.MCP.Client do
 
   defp map_tools_reply({:error, _} = e, _state), do: e
 
-  defp tools_call_reply({:ok, result}), do: Protocol.result_to_text(result)
-  defp tools_call_reply({:error, _} = e), do: e
+  defp tools_call_reply({:ok, result}, true), do: Protocol.image_result(result)
+  defp tools_call_reply({:ok, result}, false), do: Protocol.result_to_text(result)
+  defp tools_call_reply({:error, _} = e, _), do: e
 
   defp unconfirmed_result({:error, reason}, %{http: nil})
        when reason in [:invalid_jsonrpc, :duplicate_json_key],
@@ -1056,11 +1087,16 @@ defmodule ExAgent.MCP.Client do
     client = self()
 
     Enum.map(tools, fn spec ->
-      Protocol.to_tool(
-        spec,
-        &call_discovered_tool(client, &1, &2),
-        state.execution_binding
-      )
+      tool =
+        Protocol.to_tool(
+          spec,
+          &call_discovered_tool(client, &1, &2),
+          state.execution_binding
+        )
+
+      if MapSet.member?(state.image_tools, tool.name),
+        do: %{tool | result_mode: :multimodal},
+        else: tool
     end)
   end
 
@@ -1125,6 +1161,7 @@ defmodule ExAgent.MCP.Client do
       pending = %{
         from: from,
         method: method,
+        image?: image_request?(state, method, params),
         timer: timer,
         monitor: monitor,
         worker: worker,

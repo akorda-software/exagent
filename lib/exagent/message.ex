@@ -515,6 +515,11 @@ defmodule ExAgent.Message do
   defp to_encodable(%Part.User{content: c, timestamp: ts}),
     do: %{"__type__" => "user", "content" => c} |> maybe_put_ts(ts)
 
+  defp to_encodable(%Part.ToolReturn{content: %ExAgent.Tool.Content{parts: parts}} = part) do
+    ordinary = to_encodable(%{part | content: parts})
+    Map.put(ordinary, "__type__", "tool_return_content_v1")
+  end
+
   defp to_encodable(
          %Part.ToolReturn{tool_name: n, content: c, tool_call_id: id, status: status} = part
        ) do
@@ -597,6 +602,16 @@ defmodule ExAgent.Message do
 
   defp from_encodable(%{"__type__" => "user"} = p),
     do: %Part.User{content: p["content"], timestamp: parse_ts(p["timestamp"])}
+
+  defp from_encodable(%{"__type__" => "tool_return_content_v1"} = p) do
+    content = %ExAgent.Tool.Content{parts: p["content"]}
+
+    unless p["status"] == "succeeded" and match?({:ok, _}, ExAgent.Tool.Content.validate(content)),
+      do: raise(ArgumentError, "invalid multimodal tool return")
+
+    part = from_encodable(%{p | "__type__" => "tool_return"})
+    %{part | content: content}
+  end
 
   defp from_encodable(%{"__type__" => type} = p)
        when type in ["tool_return", "tool_return_omitted_v1"] do

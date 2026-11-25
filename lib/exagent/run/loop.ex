@@ -277,7 +277,8 @@ defmodule ExAgent.Run.Loop do
 
     Run.protect(state, fn ->
       with {:ok, state} <- prepare_request_tools(state),
-           {:ok, state} <- Output.prepare_request_output(state) do
+           {:ok, state} <- Output.prepare_request_output(state),
+           :ok <- check_image_requirements(state) do
         ModelRequest.accept_skipped(%{state | model_request: sent_request(state)}, skipped)
       else
         {:error, reason} -> Run.fail(state, reason)
@@ -375,12 +376,24 @@ defmodule ExAgent.Run.Loop do
       %ExAgent.ModelProfile{supports_tools: false} when tools? ->
         {:error, {:unsupported, :tools}}
 
-      %ExAgent.ModelProfile{supports_tools: supported} when is_boolean(supported) ->
-        :ok
+      %ExAgent.ModelProfile{supports_tools: supported} = profile when is_boolean(supported) ->
+        check_image_requirements(state, profile)
 
       _ ->
         {:error, :invalid_model_profile}
     end
+  end
+
+  defp check_image_requirements(state, profile \\ nil) do
+    images? =
+      Enum.any?(state.params.function_tools, &(&1.result_mode == :multimodal)) or
+        Enum.any?(state.request_messages || state.messages, fn msg ->
+          Enum.any?(msg.parts, &match?(%Part.ToolReturn{content: %ExAgent.Tool.Content{}}, &1))
+        end)
+
+    if images? and (profile || Model.profile(state.model)).supports_image_tool_results != true,
+      do: {:error, {:unsupported, :image_tool_results}},
+      else: :ok
   end
 
   defp check_usage_limits(state), do: ExecutionScope.check_request(state.execution_scope)

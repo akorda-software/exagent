@@ -177,6 +177,23 @@ defmodule ExAgent.MCP.Server.Tools do
     end
   end
 
+  defp result(
+         {%{payload_omitted: nil, status: :succeeded, content: %Tool.Content{parts: parts}}, _,
+          nil},
+         nil
+       ) do
+    blocks =
+      Enum.map(parts, fn
+        %{"type" => "image", "media_type" => mime, "data" => data} ->
+          %{"type" => "image", "mimeType" => mime, "data" => data}
+
+        text ->
+          text
+      end)
+
+    {:ok, %{"content" => blocks, "isError" => false}}
+  end
+
   defp result({%{payload_omitted: nil, status: :succeeded, content: value}, _, nil}, nil),
     do: {:ok, content(as_text(value), false)}
 

@@ -75,6 +75,11 @@ defmodule ExAgent.Retention do
   defp detach_content(%{content: content} = part) when is_binary(content),
     do: %{part | content: detach_binary(content)}
 
+  defp detach_content(%{content: %ExAgent.Tool.Content{parts: parts} = media} = part) do
+    detached = detach_content(%{content: parts})
+    %{part | content: %{media | parts: detached.content}}
+  end
+
   defp detach_content(%{content: content} = part) do
     copies = collect_slices(content, %{})
     if map_size(copies) == 0, do: part, else: %{part | content: replace_slices(content, copies)}
