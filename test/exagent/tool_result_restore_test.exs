@@ -5,6 +5,7 @@ defmodule ExAgent.ToolResultRestoreTest do
   alias ExAgent.Message.Part
   alias ExAgent.Tool.OutputLimit
   alias ExAgent.Tool.ResultStore.ETS
+  alias ExAgent.Tool.ResultStore.Postgres
 
   setup do
     start_supervised!({Store.ETS, table: __MODULE__})
@@ -50,6 +51,59 @@ defmodule ExAgent.ToolResultRestoreTest do
       assert_received {:answer, :tool_error, "Result expired." <> _}
       refute_received :source_call
     end
+
+    @tag :postgres
+    @tag engine: module
+    test "Frame#{version} reads PostgreSQL from a fresh resumer without repeating the source", %{
+      engine: engine,
+      store: store
+    } do
+      repo = ExAgent.TestRepo
+      Enum.each(Postgres.migration_sql(:up, version: 1), &repo.query!(&1, []))
+      scope = "resume-#{Base.encode16(:crypto.strong_rand_bytes(12))}"
+
+      on_exit(fn ->
+        repo.query!("DELETE FROM exagent_tool_results WHERE scope = $1", [
+          :crypto.hash(:sha256, scope)
+        ])
+      end)
+
+      build = fn ->
+        handle = Postgres.new(repo, scope: scope)
+        cap = OutputLimit.new(max_bytes: 256, offload: {Postgres, handle})
+
+        definition(engine, nil, store,
+          capabilities: [cap],
+          read_args: %{"offset" => 800, "limit" => 17}
+        )
+      end
+
+      {agent, opts} = build.()
+
+      assert {:ok, %{status: :paused}} =
+               Task.async(fn -> engine.run(agent, "go", opts) end) |> Task.await()
+
+      assert_received :source_call
+      assert_received {:reference, ref, _}
+      assert {:ok, record} = Store.load_record(store, :agent, "run")
+      assert Jason.encode!(record) =~ ref
+      refute Jason.encode!(record) =~ "ONLY_IN_THE_STORE"
+      [approval] = Map.keys(record["execution"]["progress"]["approvals"])
+      assert {:ok, %{record: approved}} = SequenceApprovalFixture.decide(store, record, approval)
+
+      {restored, opts} = build.()
+
+      assert {:ok, %{status: :succeeded}} =
+               Task.async(fn ->
+                 engine.resume(restored, SequenceApprovalFixture.reference(approved), opts)
+               end)
+               |> Task.await()
+
+      assert_received {:answer, :succeeded,
+                       %{"text" => "ONLY_IN_THE_STORE", "next_offset" => 817}}
+
+      refute_received :source_call
+    end
   end
 
   defp definition(engine, cache, store, opts \\ []) do
@@ -74,8 +128,10 @@ defmodule ExAgent.ToolResultRestoreTest do
           ref = OutputLimit.reference(preview)
           send(owner, {:reference, ref, part})
 
+          args = Map.put(Keyword.get(opts, :read_args, %{}), "ref", ref)
+
           {:tool_calls,
-           [%Part.ToolCall{tool_name: "read_result", tool_call_id: "read", args: %{"ref" => ref}}]}
+           [%Part.ToolCall{tool_name: "read_result", tool_call_id: "read", args: args}]}
         end,
         fn messages, _ ->
           %Part.ToolReturn{status: status, content: text} = List.last(Message.parts(messages))

@@ -19,6 +19,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   streaming en `context_overflow_test.exs`. Frame3/10/11 rechazan la opción
   antes del despacho. Pendiente la cualificación con proveedores reales.
 
+- **Resultados de tools en PostgreSQL (ola 5).** Implementados el adaptador por ámbito, la migración optativa y el mantenimiento por lotes. `tool_result_postgres_test.exs` y `tool_result_restore_test.exs` ejercitan cuotas concurrentes y recuperación Frame3/10/11 con PostgreSQL 17.4 local. La instalación del Repo, el barrido de caducados y la política de backups corresponden al host.
 - **Ecto opcional (ola 4).** Implementada la salida Ecto opcional con rechazo en la definición si falta la dependencia. Sonda reproducible `elixir test/support/without_ecto.exs` para texto, tools, MCP, Server, Jobs y Frame3. Los mapas JSON Schema como `:output` quedan para evaluación en 3.x.
 - **Revisión de terminal, previews, plan y workspace.** Corregidos los ocho
   hallazgos en `after_run_test.exs`, `output_preview_test.exs` y
@@ -370,7 +371,6 @@ continuación, con el check de la sección Estado.
 en un run durable, rechaza con `RunError` en lugar de descartar (A1). Los
 callbacks de streaming en `deps` se retiraron en K5.
 
-
 - Un solo helper de opciones: lista keyword y `ArgumentError` que nombra la
   clave sin su valor. Hoy conviven `Keyword.validate`, `Options.unique` y
   `struct!` (A2).
@@ -452,7 +452,6 @@ protocolo stdio pasó a `2025-06-18` con `initialize` validado tras la evidencia
 servidores reales (G3, design §12). La rama fallida de un
 Flow proyectada como `"running"` y el `ArgumentError` para opciones de workflow
 pasan a K8.
-
 
 - **Terminal incompleto único:** `{:incomplete_response, finish}`, con la
   respuesta en `pending_response`, para ReqLLM y para los modelos propios (A1).
@@ -655,7 +654,6 @@ fallos, con compilación, formato, sondas, docs, enlaces y paquete en verde.
 miembros y modos), y `package-isolation`, ejecutado a mano, pasa.
 
 **Diseño de partida:**
-
 
 - **Una capability como paquete:** callbacks opcionales para tools,
   instrucciones y settings. Hooks por fases (`before_*`, `after_*`,
@@ -951,7 +949,6 @@ sondas; `bin/check --partitions 9`: 2565 pruebas, 73 exclusiones, todos los paso
 
 Evidencia: los tests de contrato de Server, Session, Jobs y continuación, con
 el check de la sección Estado.
-
 
 - `Session.child_spec/1` con un id por `session_id` y la misma estrategia de
   reinicio que Server (A4).

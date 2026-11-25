@@ -6,6 +6,27 @@ defmodule ExAgent.ToolResultStoreTest do
   alias ExAgent.Tool.{OutputLimit, ResultStore}
   alias ExAgent.Tool.ResultStore.ETS
 
+  test "Postgres validates host options and cleanup limits before SQL" do
+    alias ExAgent.Tool.ResultStore.Postgres
+
+    for opts <- [
+          [],
+          [scope: ""],
+          [scope: "a", extra: 1],
+          [scope: "a", scope: "b"],
+          [scope: "a", max_entries: 0],
+          [scope: "a", max_bytes: -1],
+          [scope: "a", ttl_ms: 4_294_967_296]
+        ] do
+      assert_raise ArgumentError, fn -> Postgres.new(ExAgent.TestRepo, opts) end
+    end
+
+    assert_raise ArgumentError, fn -> Postgres.new(Map, scope: "a") end
+    assert_raise ArgumentError, fn -> Postgres.cleanup_expired(ExAgent.TestRepo, 1001) end
+    handle = Postgres.new(ExAgent.TestRepo, scope: "a")
+    assert_raise ArgumentError, fn -> Postgres.delete_run(handle, "r", 0) end
+  end
+
   test "stream offers readers with offload and returns a bounded structured-result preview" do
     store = start_supervised!(ETS)
     value = %{"text" => String.duplicate("ñ", 1000)}

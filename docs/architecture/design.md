@@ -444,6 +444,10 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
     ordinaria: historia, hooks y recibos raw/final comparten la vista previa.
     Los hijos y las respuestas ya suministradas tienen fuentes de evidencia
     propias. ETS aísla por run y aplica cuotas FIFO globales y TTL monotónico.
+    `ResultStore.Postgres` aísla por ámbito del host, run y referencia. Serializa
+    la admisión por ámbito en READ COMMITTED. La lectura comprueba el vencimiento
+    con el reloj SQL. El host programa la limpieza de caducados y puede borrar
+    por lotes los resultados de un run confirmado huérfano.
   - `RepeatGuard.new(warn_at: 3 ≥2, tools:)`.
   - `Search.new(deferred:, max_results: 5 (1..50), name: "search_tools")`; su `tools/1` aporta `search_tools` y las diferidas al inventario. La búsqueda devuelve `%{"tools" => [%{"name","description"}], "message"}`.
   - `Advisor.new(model:, name: "consult_advisor", description:, instructions:, max_uses: 3, max_transcript_bytes: 32_000, model_settings:, timeout: 120_000)` devuelve un `%Tool{}` con un timeout 5 s mayor.
@@ -1624,6 +1628,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Reiniciar el paso ejecutaría otra vez hooks con efectos. Reescribir la historia perdería el resultado original. Frame3 registra el intento de modelo y su respuesta confirmada, pero carece de transición atómica entre rechazo y reproyección. Frame10/11 exigen proyección canónica. Los tres rechazan la opción antes del despacho.
 - **Impacto y migración.** Clasificar `:context_overflow` dentro del error estructurado. El reintento requiere `context_overflow: {compactador, opciones}`. Event v2 añade `:context_compacted`. Las continuaciones conservan su formato.
 - **Evidencia.** `context_overflow_test.exs` atraviesa ReqLLM stock con fixtures HTTP de cuatro proveedores, observa los dos despachos y comprueba uso parcial, cuota y efecto único. `flow_runtime_test.exs` prueba el rechazo en ambos workflows. Sin cualificación de proveedor real.
+
+### 2026-11-25 — Resultados de tools recuperables desde PostgreSQL
+
+- **Problema.** Al reiniciar el dueño de ETS podía sobrevivir la referencia en C7 y perderse el contenido antes de su TTL.
+- **Decisión.** Adaptador opcional sobre el Repo del host, con clave derivada de ámbito, run y referencia. Un bloqueo transaccional por ámbito protege la cuota concurrente y la expulsión FIFO. La fila contiene el texto en `bytea` para admitir el carácter nulo.
+- **Alternativas.** Incluir el contenido en el diario duplicaría datos privados y ampliaría la retención de C7. El TTL permite recoger huérfanos incluso cuando el host no conserva el registro que los originó.
+- **Impacto y migración.** Migración SQL versión 1 optativa y barrido periódico a cargo del host. No cambia el formato de la referencia. La lectura de un resultado carga su contenido completo.
+- **Evidencia.** `tool_result_postgres_test.exs` contrasta aislamiento, carreras, caducidad y limpieza por lotes. `tool_result_restore_test.exs` reanuda Frame3/10/11 en procesos nuevos y cuenta las llamadas a la tool.
 
 ### 2026-11-25 — Ecto opcional para schemas de salida
 

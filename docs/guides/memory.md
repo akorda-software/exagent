@@ -330,4 +330,8 @@ For offloaded tool returns, mount the same store passed to `Tool.OutputLimit` as
 `{"/results", Workspace.results(store), :read_only}`. Read a known reference
 at `/results/<ref>` within its originating run and within the file-size limit.
 The store owns expiry. Its contract provides lookup by reference only.
+Use the PostgreSQL result handle with the same host scope after a restart to
+read the original run's live references from the mount.
+[PostgreSQL result storage](tools-and-output.md#keep-references-readable-after-an-application-restart)
+
 Custom backends implement `ExAgent.Workspace.Backend`.

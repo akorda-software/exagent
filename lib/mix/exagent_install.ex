@@ -65,6 +65,25 @@ if Code.ensure_loaded?(Igniter) do
         end
 
       i =
+        cond do
+          !opts[:result_store] ->
+            i
+
+          is_nil(repo) ->
+            Igniter.add_issue(i, "--result-store requires a PostgreSQL Repo")
+
+          true ->
+            Ecto.gen_migration(i, repo, "add_exagent_tool_results",
+              on_exists: :skip,
+              timestamp: migration_timestamp(i, repo),
+              body: """
+              def up, do: Enum.each(ExAgent.Tool.ResultStore.Postgres.migration_sql(:up, version: 1), &execute/1)
+              def down, do: Enum.each(ExAgent.Tool.ResultStore.Postgres.migration_sql(:down, version: 1), &execute/1)
+              """
+            )
+        end
+
+      i =
         template(i, "agents", "lib/#{app}/agents.ex",
           host: inspect(host),
           app: app,

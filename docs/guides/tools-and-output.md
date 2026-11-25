@@ -496,6 +496,52 @@ host-supplied deferrals keep their source records. Filter sensitive data
 inside the producing callable before storage. A host may implement
 `ExAgent.Tool.ResultStore` to choose a different storage lifetime.
 
+### Keep references readable after an application restart
+
+Add `:ecto_sql` and `:postgrex` to the host and use its PostgreSQL Repo. With
+Igniter, run `mix exagent.install --result-store`, review the generated migration
+and run `mix ecto.migrate`. For a manual Ecto migration, use the same versioned SQL.
+
+```elixir
+defmodule MyApp.Repo.Migrations.AddExagentToolResults do
+  use Ecto.Migration
+  alias ExAgent.Tool.ResultStore.Postgres
+
+  def up, do: Enum.each(Postgres.migration_sql(:up, version: 1), &execute/1)
+  def down, do: Enum.each(Postgres.migration_sql(:down, version: 1), &execute/1)
+end
+```
+
+The migration creates `exagent_tool_results` with a unique scope/run/reference
+key and an expiry index. Rolling it down deletes the stored content. Build the
+handle from a trusted tenant or application ID and reconstruct it with the same
+scope when resuming on another process or node.
+
+```elixir
+alias ExAgent.Tool.{OutputLimit, ResultStore.Postgres}
+
+handle = Postgres.new(MyApp.Repo, scope: "tenant-42", max_bytes: 8_388_608,
+  max_entries: 256, ttl_ms: 300_000)
+limit = OutputLimit.new(max_bytes: 16_000, offload: {Postgres, handle})
+ExAgent.new(model: %ExAgent.Models.Test{}, capabilities: [limit])
+```
+
+Writers for the same scope share the byte and entry budgets across runs. Give
+them identical limits. Admission uses a transaction at READ COMMITTED and
+evicts the oldest writes first. Expiry uses the database clock. Once expired
+or evicted, the reader returns the same recoverable “Result expired” error as
+ETS. A database error reports “Result store unavailable”. Neither read calls the
+producing tool again.
+
+Schedule `Postgres.cleanup_expired(MyApp.Repo, 100)` periodically. Each call
+removes up to the requested number of expired rows across scopes, including
+scopes that have stopped writing. TTL also covers writes left behind before a
+continuation checkpoint. When the host knows a run is abandoned and its writers
+have stopped, `Postgres.delete_run(handle, run_id, 100)` can reclaim it early.
+Both return `{:ok, deleted_count}` or `{:error, :unavailable}` and accept batch
+sizes from 1 to 1000. Cleanup skips locked rows, which a later sweep can reclaim.
+Size the sweep frequency and batch for the host's write rate.
+
 ### Host-managed truncation
 
 `ExAgent.Tool.OutputLimit` shortens large successful results to their beginning

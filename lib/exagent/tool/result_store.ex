@@ -6,7 +6,8 @@ defmodule ExAgent.Tool.ResultStore do
   The runtime supplies the run ID and a fresh random reference on each write.
   Implementations must key reads by **both**, enforce bounded retention,
   detach slices, and return `{:error, :expired}` for missing or foreign keys.
-  The supplied ETS implementation is ephemeral. References are ordinary text
+  The supplied ETS implementation is ephemeral. The optional PostgreSQL
+  implementation retains results across application restarts. References are ordinary text
   in history and can outlive a store. Treat stored results as private tool data.
   """
 

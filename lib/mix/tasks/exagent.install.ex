@@ -7,7 +7,7 @@ if Code.ensure_loaded?(Igniter) do
       do: %Igniter.Mix.Task.Info{
         group: :exagent,
         positional: [],
-        schema: [repo: :string, pubsub: :string, table: :string]
+        schema: [repo: :string, pubsub: :string, table: :string, result_store: :boolean]
       }
 
     @impl true

@@ -340,6 +340,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- `ExAgent.Tool.ResultStore.Postgres` keeps offloaded tool text readable after
+  an application restart. To opt in, add the version 1 result table migration
+  (also available through `mix exagent.install --result-store`), configure the
+  same Repo and scope on every resumer, and schedule expired-row cleanup.
+  Existing continuation records and references require no conversion. ETS-only
+  results stay in their original instance until eviction or expiry.
 - ExAgent no longer starts `ExAgent.Finch` or reads `:exagent, :finch_pools`.
   If your application used that name, supervise its Finch pool and pass the
   name to your HTTP callers, including the MCP client's `:finch` option.

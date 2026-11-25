@@ -22,6 +22,7 @@ assert {:ok, _, %{compile_warnings: [], runtime_warnings: []}} =
          Kernel.ParallelCompiler.compile(Path.wildcard("lib/**/*.ex"), return_diagnostics: true)
 
 refute Code.ensure_loaded?(ExAgent.OutputSchema.EctoAdapter)
+refute Code.ensure_loaded?(ExAgent.Tool.ResultStore.Postgres)
 
 defmodule WithoutEctoProbe do
   import ExUnit.Assertions

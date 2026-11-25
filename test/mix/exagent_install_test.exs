@@ -97,6 +97,26 @@ defmodule ExAgent.InstallTest do
     end
   end
 
+  test "--result-store adds a separate, repeatable migration to an installed host" do
+    initial = test_project(app_name: :chat_host, files: skeleton())
+    installed = initial |> compose_task("exagent.install", []) |> apply_igniter!()
+
+    result_store =
+      installed |> compose_task("exagent.install", ["--result-store"]) |> apply_igniter!()
+
+    files = result_store.assigns.test_files
+
+    [migration] =
+      for {path, body} <- files,
+          String.ends_with?(path, "_add_exagent_tool_results.exs"),
+          do: body
+
+    verify_calls!(Code.string_to_quoted!(migration))
+    assert migration =~ "ResultStore.Postgres.migration_sql(:up, version: 1)"
+    assert migration =~ "ResultStore.Postgres.migration_sql(:down, version: 1)"
+    result_store |> compose_task("exagent.install", ["--result-store"]) |> assert_unchanged()
+  end
+
   test "the authenticated generator refuses an unprotected live session" do
     router = "lib/chat_host_web/router.ex"
 
