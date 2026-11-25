@@ -34,30 +34,31 @@ defmodule ExAgent.Store.ETS do
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, Storage, Transition}
 
-  @default_table __MODULE__
-
   # ---------------------------------------------------------------------------
   # GenServer (owns the table)
   # ---------------------------------------------------------------------------
 
-  @doc false
+  @doc """
+  Start a linked owner and its snapshot table. The only option, `:name`,
+  names both the local process and table, and defaults to this module.
+  Supervise each instance as `{ExAgent.Store.ETS, name: MyApp.Snapshots}`.
+  """
+  @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
-    table = Keyword.get(opts, :table, @default_table)
+    table = ExAgent.Options.ets_name!(opts, __MODULE__)
     GenServer.start_link(__MODULE__, table, name: table)
   end
 
-  @doc false
+  @doc "Build a child specification with ID `{ExAgent.Store.ETS, name}`."
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
-    %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, type: :worker}
+    name = ExAgent.Options.ets_name!(opts, __MODULE__)
+    %{id: {__MODULE__, name}, start: {__MODULE__, :start_link, [opts]}, type: :worker}
   end
 
   @impl true
   def init(table) do
-    # Create the table if it doesn't already exist (e.g. across app restarts).
-    if :ets.whereis(table) == :undefined do
-      :ets.new(table, [:ordered_set, :public, :named_table])
-    end
-
+    :ets.new(table, [:ordered_set, :public, :named_table])
     {:ok, table}
   end
 
@@ -86,43 +87,41 @@ defmodule ExAgent.Store.ETS do
   end
 
   @impl true
-  def list_agent_snapshots(table), do: select_agent_snapshots(table, [])
+  def list_agent_snapshots(table), do: list_agent_snapshots(table, :all)
 
   @doc false
-  def list_unscoped_agent_snapshots(table) do
+  def list_agent_snapshots(table, namespace) do
+    # Match the physical key independently of the row arity so that malformed
+    # objects in the requested inventory also reach the reader.
+    physical = {:element, 1, :"$_"}
+    key = {:element, 2, physical}
+    guards = [{:==, {:tuple_size, physical}, 2}, {:==, {:element, 1, physical}, :agent}]
+
+    rows = :ets.select(table, [{:_, guards ++ inventory_guards(namespace, key), [:"$_"]}])
+
+    ExAgent.Store.Inventory.collect(rows, fn
+      {{:agent, key}, bytes} -> ExAgent.Store.Inventory.decode(key, bytes, namespace)
+      _ -> {:error, :invalid_snapshot}
+    end)
+  rescue
+    ArgumentError -> {:error, :unavailable}
+  end
+
+  defp inventory_guards(:all, _key), do: []
+
+  defp inventory_guards(nil, key) do
     prefix = ExAgent.RuntimeIdentity.reserved_prefix()
     size = byte_size(prefix)
-    key = :"$1"
 
     unreserved =
       {:orelse, {:<, {:byte_size, key}, size}, {:"=/=", {:binary_part, key, 0, size}, prefix}}
 
-    select_agent_snapshots(table, [{:is_binary, key}, unreserved])
+    [{:orelse, {:not, {:is_binary, key}}, unreserved}]
   end
 
-  defp select_agent_snapshots(table, guards) do
-    :ets.select(table, [{{{:agent, :"$1"}, :"$2"}, guards, [[:"$1", :"$2"]]}])
-    |> Enum.flat_map(fn [id, binary] ->
-      case Storage.snapshot(binary, :agent, id) do
-        {:ok, %Snapshot{} = snap} -> [snap]
-        {:error, _} -> []
-      end
-    end)
-  end
-
-  @doc false
-  def scoped_agent_keys(table, namespace) do
+  defp inventory_guards(namespace, key) do
     prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace)
-    size = byte_size(prefix)
-    key = :"$1"
-
-    guards = [
-      {:is_binary, key},
-      {:>=, {:byte_size, key}, size},
-      {:"=:=", {:binary_part, key, 0, size}, prefix}
-    ]
-
-    :ets.select(table, [{{{:agent, key}, :_}, guards, [key]}])
+    [{:"=:=", {:binary_part, key, 0, byte_size(prefix)}, prefix}]
   end
 
   @impl true

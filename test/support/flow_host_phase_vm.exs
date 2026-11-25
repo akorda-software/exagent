@@ -4,7 +4,7 @@ alias ExAgent.Coordination.Flow
 alias ExAgent.DelegationRuntimeFixture, as: F
 [path, effects, phase, mode] = System.argv()
 {:ok, _} = Application.ensure_all_started(:exagent)
-{:ok, _} = Store.ETS.start_link(table: :flow_host_phase_vm)
+{:ok, _} = Store.ETS.start_link(name: :flow_host_phase_vm)
 store = Store.scoped({F.Journal, %{table: :flow_host_phase_vm, path: path}}, "flow-host-vm")
 config = Map.merge(F.config(store), %{id: "flow", lease_ms: 800, active_time_limit_ms: 5000})
 

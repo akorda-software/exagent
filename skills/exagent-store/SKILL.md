@@ -116,7 +116,10 @@ end
 ```
 
 Complete the adapter with `list_agent_snapshots/1` and `delete_agent_snapshot/2`
-against the same stored snapshots. Implement the optional session callbacks if
+against the same stored snapshots. Return `{:ok, snapshots}` after verifying each
+snapshot against its physical key. Return `{:error, reason}` on query or decoding
+failure. Only a successful empty inventory returns `{:ok, []}`.
+Implement the optional session callbacks if
 the adapter will store sessions. The installed package includes a complete
 example at `deps/exagent/lib/exagent/store/ets.ex`. [Store behaviour](../../lib/exagent/store.ex)
 

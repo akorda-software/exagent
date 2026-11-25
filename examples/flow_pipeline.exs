@@ -6,7 +6,7 @@ defmodule ExAgent.Examples.FlowPipeline do
   alias ExAgent.Message.Part.ToolCall
 
   def execute(tracing, context) do
-    {:ok, snapshots} = Store.ETS.start_link(table: __MODULE__.Snapshots)
+    {:ok, snapshots} = Store.ETS.start_link(name: __MODULE__.Snapshots)
     {:ok, counts} = Agent.start_link(fn -> %{requests: 0, effects: 0} end)
 
     try do

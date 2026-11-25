@@ -74,7 +74,7 @@ defmodule ExAgent.SessionPersistenceTest do
   describe "rehydrate across a restart (ETS)" do
     test "a supervisor roster must be restorable before the first turn" do
       Process.flag(:trap_exit, true)
-      start_supervised!({Store.ETS, table: __MODULE__})
+      start_supervised!({Store.ETS, name: __MODULE__})
       store = {Store.ETS, __MODULE__}
       participants = Enum.map(["s", "w", "observer"], &Participant.new(id: &1))
       opts = [session_id: "roster", store: store, participants: participants]
@@ -114,7 +114,7 @@ defmodule ExAgent.SessionPersistenceTest do
     end
 
     test "restarting the same child specification restores its generated ID and latest roster" do
-      start_supervised!({Store.ETS, table: __MODULE__})
+      start_supervised!({Store.ETS, name: __MODULE__})
       survivor = Participant.new(id: "y", kind: :agent, ref: self(), metadata: %{label: "host"})
 
       opts = [

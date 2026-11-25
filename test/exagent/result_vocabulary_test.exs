@@ -72,7 +72,7 @@ defmodule ExAgent.ResultVocabularyTest do
   defp ref(id), do: %{"id" => id, "version" => "1"}
 
   defp store do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     Store.scoped({Store.ETS, __MODULE__}, "k2")
   end
 

@@ -21,16 +21,23 @@ defmodule ExAgent.Memory.ETS do
   # Versions stay above the small integers of the original per-owner counter.
   @version_base 0x1_0000_0000_0000_0000
 
-  @doc false
+  @doc """
+  Start a linked owner and its memory table. The only option, `:name`,
+  names both the local process and table, and defaults to this module.
+  """
+  @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
-    name = Keyword.get(opts, :name, __MODULE__)
+    name = ExAgent.Options.ets_name!(opts, __MODULE__)
     GenServer.start_link(__MODULE__, name, name: name)
   end
 
-  @doc false
+  @doc "Build a child specification with ID `{ExAgent.Memory.ETS, name}`."
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
+    name = ExAgent.Options.ets_name!(opts, __MODULE__)
+
     %{
-      id: {__MODULE__, Keyword.get(opts, :name, __MODULE__)},
+      id: {__MODULE__, name},
       start: {__MODULE__, :start_link, [opts]},
       type: :worker
     }

@@ -24,7 +24,7 @@ defmodule ExAgent.Examples.CoordinationWorkflows do
   def run do
     Application.put_env(:req_llm, :load_dotenv, false)
     {:ok, _} = Application.ensure_all_started(:exagent)
-    {:ok, owner} = Store.ETS.start_link(table: __MODULE__)
+    {:ok, owner} = Store.ETS.start_link(name: __MODULE__)
     counts = :atomics.new(7, signed: false)
     store = Store.scoped({Store.ETS, __MODULE__}, "coordination-recipes")
 

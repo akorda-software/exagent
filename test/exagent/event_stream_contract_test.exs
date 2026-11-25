@@ -661,7 +661,7 @@ defmodule ExAgent.EventStreamContractTest do
 
   describe "cut 9: one persistence shape" do
     test "health and terminal payloads share the persistence keys in every mode" do
-      start_supervised!({ExAgent.Store.ETS, table: __MODULE__})
+      start_supervised!({ExAgent.Store.ETS, name: __MODULE__})
       store = {ExAgent.Store.ETS, __MODULE__}
       agent = ExAgent.new(model: %TestModel{label: "ok"})
 

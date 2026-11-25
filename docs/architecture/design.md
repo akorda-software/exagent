@@ -1031,6 +1031,12 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `ExAgent.Store.ETS`: un GenServer propietario de una tabla `ordered_set` serializa las mutaciones. Es efímero (`durability: :ephemeral`). Un tid sin propietario solo admite snapshots mediante un CAS limitado.
 - `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Las migraciones Ecto del host pueden ejecutar la DDL fija de `migration_sql(:up | :down, version: 1)`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
+- El inventario de snapshots devuelve `{:ok, snapshots} | {:error, motivo}`. ETS
+  y PostgreSQL seleccionan el ámbito antes de leer los datos y comprueban el ID
+  físico antes de devolver el lógico. Un registro de continuación válido se
+  excluye. Un fallo de lectura impide confirmar el inventario.
+- `Store.ETS` y `Memory.ETS` aceptan `:name` para proceso y tabla local. El ID
+  de supervisión es `{módulo, nombre}` y el nombre por defecto es el módulo.
 - `ExAgent.Continuation`: API administrativa pública (bandeja, consulta, decisiones, recuperación y poda).
 - `Continuation.ApprovalRequest` y `Continuation.DeferredCall`: structs públicos de la bandeja, una aprobación pendiente o una llamada diferida abierta (`Inspect` oculta `:args` y `:meta`).
 - `Continuation.Approval` y `Continuation.Deferral` (internos): binding y decisión v1 de una aprobación; llamadas diferidas abiertas o sin confirmar de un Frame3.
@@ -1710,6 +1716,22 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Aceptar la última aparición permite sobrescribir por accidente el modo de evaluación o la autenticación del chat.
 - **Impacto y migración.** Pasar cada opción una vez, incluida su negación. Eval devuelve el código de configuración 2. Invocar el generador con `mix exagent.gen.live Chat`.
 - **Evidencia.** `eval_fixture_test.exs` compara con una suite reproducible y `exagent_install_test.exs` comprueba ambas tasks Igniter y la ayuda.
+
+### 2026-11-25 — Inventario confirmado de snapshots
+
+- **Problema.** Un Repo caído y una fila ETS ilegible daban el mismo listado vacío que un almacén sin snapshots. El listado ETS lanzaba una excepción si desaparecía la tabla.
+- **Decisión.** El callback y la fachada devuelven `{:ok, [snapshot]} | {:error, motivo}`. El listado completo exige verificar cada fila del ámbito. Los registros de continuación válidos siguen perteneciendo a su propia API.
+- **Alternativas.** Mantener la lista sin etiquetar obligaría a lanzar excepciones o dejar al consumidor sin forma de distinguir una lectura fallida.
+- **Impacto y migración.** Adaptar el callback de almacenes propios y desenvolver la lista en consumidores. Los IDs y los formatos de snapshot y continuación conservan su codificación.
+- **Evidencia.** `store_test.exs`, `store_repo_contract_test.exs` y `runtime_namespace_test.exs` cubren ausencia, corrupción, fallos de backend, identidad y aislamiento entre ámbitos.
+
+### 2026-11-25 — Identidad de propietarios ETS supervisados
+
+- **Problema.** Store ignoraba `:name` y asignaba un mismo ID a dos hijos con tablas distintas. Memory aceptaba el nombre y producía IDs distintos, pero ambos propietarios ignoraban opciones desconocidas.
+- **Decisión.** Documentar `start_link/1`, aceptar solo `:name` como átomo registrable y usar `{módulo, nombre}` como ID del hijo. Cada proceso crea y posee su tabla.
+- **Alternativas.** Sobrescribir cada ID en el supervisor deja sin resolver el nombre ignorado. Mantener dos opciones para el mismo nombre introduce ambigüedad.
+- **Impacto y migración.** Sustituir `table:` por `name:` al arrancar Store ETS y actualizar referencias explícitas al ID del hijo. Memory conserva sus nombres e IDs.
+- **Evidencia.** `store_test.exs` inicia dos hijos por adaptador en un supervisor y verifica el registro, el propietario de la tabla y el rechazo de opciones y nombres inválidos.
 
 ### 2026-11-25 — Rechazo del perfil Bedrock Converse con tools
 

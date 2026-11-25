@@ -1173,7 +1173,7 @@ defmodule ExAgent.MemoryTest do
       end
 
       journal = :"memory_journal_#{System.unique_integer([:positive])}"
-      start_supervised!({ExAgent.Store.ETS, table: journal})
+      start_supervised!({ExAgent.Store.ETS, name: journal})
       store = ExAgent.Store.scoped({ExAgent.Store.ETS, journal}, "memory")
       parent = self()
       sentinel = "synthetic-private-memory-backend-detail"

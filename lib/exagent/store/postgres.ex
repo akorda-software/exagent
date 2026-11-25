@@ -85,56 +85,40 @@ defmodule ExAgent.Store.Postgres do
   end
 
   @impl true
-  def list_agent_snapshots(config) do
-    {repo, table} = conf(config)
-    query_agent_snapshots(repo, "SELECT key, data FROM #{table} WHERE key LIKE 'agent:%'", [])
-  end
+  def list_agent_snapshots(config), do: list_agent_snapshots(config, :all)
 
   @doc false
-  def list_unscoped_agent_snapshots(config) do
+  def list_agent_snapshots(config, namespace) do
     {repo, table} = conf(config)
-    prefix = Storage.physical({:agent, RuntimeIdentity.reserved_prefix()})
+    {predicate, params} = inventory_filter(namespace)
+    sql = "SELECT key, data FROM #{table} WHERE " <> predicate
 
-    sql = """
-    SELECT key, data FROM #{table}
-    WHERE key LIKE 'agent:%' AND left(key, length($1)) COLLATE "C" <> $1
-    """
-
-    query_agent_snapshots(repo, sql, [prefix])
-  end
-
-  defp query_agent_snapshots(repo, sql, params) do
-    case repo.query(sql, params) do
-      {:ok, %{rows: rows}} ->
-        Enum.flat_map(rows, fn ["agent:" <> id, binary] ->
-          case Storage.snapshot(binary, :agent, id) do
-            {:ok, %Snapshot{} = s} -> [s]
-            {:error, _} -> []
-          end
-        end)
-
-      {:error, _} ->
-        []
-    end
-  end
-
-  @doc false
-  def list_scoped_agent_snapshots(config, namespace) do
-    {repo, table} = conf(config)
-    prefix = Storage.physical({:agent, RuntimeIdentity.namespace_prefix(namespace)})
-    sql = ~s|SELECT key, data FROM #{table} WHERE left(key, length($1)) COLLATE "C" = $1|
-
-    case repo.query(sql, [prefix]) do
-      {:ok, %{rows: rows}} ->
-        for ["agent:" <> key, bytes] <- rows,
-            {:ok, {^namespace, :agent, id}} <- [RuntimeIdentity.decode(key)],
-            {:ok, snapshot} <- [Storage.snapshot(bytes, :agent, key)] do
-          %{snapshot | agent_id: id}
+    ExAgent.Store.protect(
+      fn ->
+        with {:ok, %{rows: rows}} <- repo.query(sql, params) do
+          ExAgent.Store.Inventory.collect(rows, fn
+            ["agent:" <> key, bytes] -> ExAgent.Store.Inventory.decode(key, bytes, namespace)
+            _ -> {:error, :invalid_snapshot}
+          end)
+        else
+          {:error, _} = error -> error
+          _ -> {:error, :invalid_store_return}
         end
+      end,
+      :load
+    )
+  end
 
-      {:error, _} ->
-        []
-    end
+  defp inventory_filter(:all), do: {"key LIKE 'agent:%'", []}
+
+  defp inventory_filter(nil) do
+    prefix = Storage.physical({:agent, RuntimeIdentity.reserved_prefix()})
+    {~s|key LIKE 'agent:%' AND left(key, length($1)) COLLATE "C" <> $1|, [prefix]}
+  end
+
+  defp inventory_filter(namespace) do
+    prefix = Storage.physical({:agent, RuntimeIdentity.namespace_prefix(namespace)})
+    {~s|left(key, length($1)) COLLATE "C" = $1|, [prefix]}
   end
 
   @impl true

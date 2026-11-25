@@ -206,7 +206,7 @@ defmodule ExAgent.FallbackModelTest do
   end
 
   test "persisted fallback rejects unsafe candidates before opening a record" do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "fallback")
 
     config = %{

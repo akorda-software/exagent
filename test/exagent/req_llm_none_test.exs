@@ -452,7 +452,7 @@ defmodule ExAgent.ReqLLMNoneTest do
   end
 
   defp continuation do
-    start_supervised!({ExAgent.Store.ETS, table: __MODULE__})
+    start_supervised!({ExAgent.Store.ETS, name: __MODULE__})
     store = ExAgent.Store.scoped({ExAgent.Store.ETS, __MODULE__}, "none")
     owner = self()
 

@@ -40,15 +40,17 @@ defmodule ExAgent.RuntimeNamespaceTest do
 
     def list_agent_snapshots(pid) do
       Agent.get(pid, & &1.data)
-      |> Enum.flat_map(fn
-        {{:agent, _}, bytes} ->
-          case Snapshot.deserialize(bytes) do
-            {:ok, snap} -> [snap]
-            _ -> []
+      |> Enum.reduce_while({:ok, []}, fn
+        {{:agent, key}, bytes}, {:ok, acc} ->
+          with {:ok, snap} <- Snapshot.deserialize(bytes),
+               {:ok, snap} <- Snapshot.validate(snap, key) do
+            {:cont, {:ok, [snap | acc]}}
+          else
+            {:error, _} = error -> {:halt, error}
           end
 
-        _ ->
-          []
+        _, result ->
+          {:cont, result}
       end)
     end
 
@@ -230,8 +232,8 @@ defmodule ExAgent.RuntimeNamespaceTest do
       assert {:ok, snap} = Store.load_agent_snapshot(Store.scoped(ctx.store, ns), id)
       assert snap.agent_id == id
 
-      assert [^id] =
-               Enum.map(Store.list_agent_snapshots(Store.scoped(ctx.store, ns)), & &1.agent_id)
+      assert {:ok, [%Snapshot{agent_id: ^id}]} =
+               Store.list_agent_snapshots(Store.scoped(ctx.store, ns))
     end
 
     events = Agent.get(ctx.journal, & &1.events)
@@ -315,11 +317,10 @@ defmodule ExAgent.RuntimeNamespaceTest do
     end
 
     assert map_size(Agent.get(ctx.journal, & &1.data)) == length(pairs)
-    assert Store.list_agent_snapshots(ctx.store) == []
+    assert {:ok, []} = Store.list_agent_snapshots(ctx.store)
 
-    assert Enum.sort(
-             Enum.map(Store.list_agent_snapshots(Store.scoped(ctx.store, "a")), & &1.agent_id)
-           ) == ["", "b:c"]
+    assert {:ok, snapshots} = Store.list_agent_snapshots(Store.scoped(ctx.store, "a"))
+    assert Enum.sort(Enum.map(snapshots, & &1.agent_id)) == ["", "b:c"]
 
     assert :ok = Store.delete_agent_snapshot(Store.scoped(ctx.store, "a:b"), "c")
     assert {:ok, _} = Store.load_agent_snapshot(Store.scoped(ctx.store, "a"), "b:c")
@@ -387,7 +388,8 @@ defmodule ExAgent.RuntimeNamespaceTest do
     assert {:error, :snapshot_id_mismatch} =
              Store.load_agent_snapshot(Store.scoped(ctx.store, "A"), "same")
 
-    assert Store.list_agent_snapshots(Store.scoped(ctx.store, "A")) == []
+    assert {:error, :snapshot_id_mismatch} =
+             Store.list_agent_snapshots(Store.scoped(ctx.store, "A"))
 
     assert {:ok, %Snapshot{agent_id: "same"}} =
              Store.load_agent_snapshot(Store.scoped(ctx.store, "B"), "same")
@@ -397,7 +399,7 @@ defmodule ExAgent.RuntimeNamespaceTest do
     on_exit(fn -> Store.delete_agent_snapshot(scoped, "same") end)
     assert :ok = Store.save_agent_snapshot(scoped, Snapshot.new(agent_id: "same"))
     assert {:ok, %Snapshot{agent_id: "same"}} = Store.load_agent_snapshot(scoped, "same")
-    assert [%Snapshot{agent_id: "same"}] = Store.list_agent_snapshots(scoped)
+    assert {:ok, [%Snapshot{agent_id: "same"}]} = Store.list_agent_snapshots(scoped)
     assert_raise ArgumentError, fn -> String.to_existing_atom(ns) end
   end
 

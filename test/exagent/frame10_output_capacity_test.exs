@@ -6,7 +6,7 @@ defmodule ExAgent.Frame10OutputCapacityTest do
   alias ExAgent.Frame10OutputCapacityFixture, as: C
 
   setup do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     :ok
   end
 

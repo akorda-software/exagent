@@ -485,7 +485,7 @@ defmodule ExAgent.EvalFixtureTest do
   @tag :tmp_dir
   test "workflow root_options fixture records and replays every step", %{tmp_dir: dir} do
     owner = self()
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     ref = &%{"id" => &1, "version" => "1"}
 
     codec = %{

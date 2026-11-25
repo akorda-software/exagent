@@ -6,7 +6,7 @@ defmodule ExAgent.StructuralInstructions028Test do
   alias ExAgent.Coordination.{Composition, Flow}
 
   setup do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     {:ok, store: Store.scoped({Store.ETS, __MODULE__}, "instructions028")}
   end
 

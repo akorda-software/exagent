@@ -9,7 +9,7 @@ defmodule ExAgent.ContinuationDeferralTest do
   @namespace "deferrals"
 
   setup do
-    start_supervised!(Supervisor.child_spec({Store.ETS, table: __MODULE__}, id: :first))
+    start_supervised!(Supervisor.child_spec({Store.ETS, name: __MODULE__}, id: :first))
     %{store: Store.scoped({Store.ETS, __MODULE__}, @namespace)}
   end
 
@@ -35,7 +35,7 @@ defmodule ExAgent.ContinuationDeferralTest do
     assert %{tool_name: "render", phase: :deferred, state: :confirmed, status: :deferred} = effect
 
     # Same bytes in a new table and Store process; new tool closures.
-    start_supervised!(Supervisor.child_spec({Store.ETS, table: :c4a_restart}, id: :second))
+    start_supervised!(Supervisor.child_spec({Store.ETS, name: :c4a_restart}, id: :second))
     fresh = Store.scoped({Store.ETS, :c4a_restart}, @namespace)
     copy!(__MODULE__, :c4a_restart)
 

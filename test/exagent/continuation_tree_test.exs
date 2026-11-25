@@ -31,7 +31,7 @@ defmodule ExAgent.ContinuationTreeTest do
   end
 
   setup do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "tree")}
   end
 

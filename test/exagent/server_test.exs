@@ -8,7 +8,7 @@ defmodule ExAgent.ServerTest do
   describe "chat/3 — stateful conversation" do
     test "a failure to encode terminal output preserves the confirmed chat and next turn" do
       alias ExAgent.Store
-      start_supervised!({Store.ETS, table: __MODULE__})
+      start_supervised!({Store.ETS, name: __MODULE__})
       store = {Store.ETS, __MODULE__}
 
       for {label, kind, output} <- [

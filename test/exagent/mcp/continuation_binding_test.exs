@@ -22,7 +22,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
       {Finch, name: __MODULE__.Pool, pools: %{default: [protocols: [:http1], size: 4]}}
     )
 
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     %{first: first, second: second, store: Store.scoped({Store.ETS, __MODULE__}, "mcp-binding")}
   end
 

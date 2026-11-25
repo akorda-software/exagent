@@ -55,7 +55,7 @@ defmodule ExAgent.ContinuationPostgresContractTest do
   test "unscoped listing sends the physical reserved prefix as a query parameter" do
     prefix = "agent:" <> RuntimeIdentity.reserved_prefix()
     Repo.script([step(~s(FROM "legacy_read"), [])])
-    assert [] = Store.list_agent_snapshots({Store.Postgres, {Repo, table: "legacy_read"}})
+    assert {:ok, []} = Store.list_agent_snapshots({Store.Postgres, {Repo, table: "legacy_read"}})
     assert_received {:sql, sql, [^prefix]}
     assert sql =~ ~s|left(key, length($1)) COLLATE "C" <> $1|
     refute sql =~ prefix

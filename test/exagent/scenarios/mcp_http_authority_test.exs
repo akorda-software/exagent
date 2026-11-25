@@ -38,7 +38,7 @@ defmodule ExAgent.Scenarios.MCPHTTPAuthorityTest do
       Agent.get_and_update(pid, fn {mode, saves} -> {mode, {mode, [snapshot | saves]}} end)
     end
 
-    def list_agent_snapshots(_), do: []
+    def list_agent_snapshots(_), do: {:ok, []}
     def delete_agent_snapshot(_, _), do: :ok
     def load_session_snapshot(_, _), do: {:error, :not_found}
     def save_session_snapshot(_, _), do: {:error, :unsupported}

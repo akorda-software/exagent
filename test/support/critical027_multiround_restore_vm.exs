@@ -58,7 +58,7 @@ defmodule ExAgent.Critical027MultiroundRestoreVM do
   def execute([input, output]) do
     Application.put_env(:req_llm, :load_dotenv, false)
     {:ok, _} = Application.ensure_all_started(:exagent)
-    {:ok, owner} = Store.ETS.start_link(table: __MODULE__)
+    {:ok, owner} = Store.ETS.start_link(name: __MODULE__)
     store = Store.scoped({Store.ETS, __MODULE__}, "critical027-c7")
     key = {store.namespace, :agent, "flow"}
     record = input |> File.read!() |> Jason.decode!()

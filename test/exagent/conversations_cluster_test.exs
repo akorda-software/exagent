@@ -12,7 +12,7 @@ defmodule ExAgent.ConversationsClusterTest do
   @key {"cluster", "chat"}
 
   setup do
-    start_supervised!({Store.ETS, table: __MODULE__.Table})
+    start_supervised!({Store.ETS, name: __MODULE__.Table})
     :ok = Cluster.setup_node()
 
     %{

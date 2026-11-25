@@ -45,6 +45,14 @@ return `unique_violation`. Once creation has committed, repeating the call is
 safe. Configure the server with `store: {ExAgent.Store.Postgres, MyApp.Repo}`. See the
 [SQL and migration contract](migration.md).
 
+To supervise a separate ETS inventory, add `{ExAgent.Store.ETS, name: MyApp.Snapshots}`
+to your children and use `{ExAgent.Store.ETS, MyApp.Snapshots}` as the Store.
+Call `ExAgent.Store.list_agent_snapshots(store)` with the resolved Store tuple
+or a scoped descriptor. It returns `{:ok, snapshots}` with logical IDs for the
+requested namespace. An empty successful list confirms that it has no agent
+snapshots. A backend failure or unreadable snapshot returns `{:error, reason}`.
+Valid continuation records belong to the continuation inventory.
+
 For a custom backend, implement the snapshot callbacks of `ExAgent.Store` and
 use the ID each callback receives verbatim as its identifier. A scoped store
 encodes the namespace in that ID. Atomic continuations need the bundled ETS or

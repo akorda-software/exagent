@@ -555,7 +555,7 @@ defmodule ExAgent.ContextOverflowTest do
   end
 
   test "Frame3 rejects automatic overflow recovery before creating a model intent" do
-    start_supervised!({ExAgent.Store.ETS, table: __MODULE__})
+    start_supervised!({ExAgent.Store.ETS, name: __MODULE__})
     store = ExAgent.Store.scoped({ExAgent.Store.ETS, __MODULE__}, "overflow")
     ref = %{"id" => "fixture", "version" => "1"}
 

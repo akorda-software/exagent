@@ -11,6 +11,68 @@ defmodule ExAgent.StoreTest do
     defdelegate load_agent_snapshot(table, key), to: Store.ETS
   end
 
+  defmodule CustomListing do
+    def list_agent_snapshots({list, _load}), do: list.()
+    def load_agent_snapshot({_list, load}, key), do: load.(key)
+  end
+
+  test "custom inventory requires a confirmed list and propagates scoped point-read failures" do
+    {:ok, key} = RuntimeIdentity.key("team", :agent, "id")
+    snapshot = Snapshot.new(agent_id: key)
+    load = fn ^key -> {:error, :unavailable} end
+
+    for {reply, expected} <- [
+          {[], {:error, {:invalid_store_return, []}}},
+          {{:ok, nil}, {:error, :invalid_store_return}},
+          {{:ok, [:broken]}, {:error, :invalid_snapshot}},
+          {{:error, :offline}, {:error, :offline}},
+          {{:ok, [snapshot]}, {:error, :unavailable}}
+        ] do
+      store = Store.scoped({CustomListing, {fn -> reply end, load}}, "team")
+      assert Store.list_agent_snapshots(store) == expected
+    end
+  end
+
+  test "each named ETS child registers its own process and owns its table" do
+    for adapter <- [Store.ETS, ExAgent.Memory.ETS] do
+      for name <- [__MODULE__.First, __MODULE__.Second] do
+        pid = start_supervised!({adapter, name: name})
+        assert Process.whereis(name) == pid
+        assert :ets.info(name, :owner) == pid
+        assert adapter.child_spec(name: name).id == {adapter, name}
+      end
+
+      for name <- [__MODULE__.First, __MODULE__.Second], do: stop_supervised!({adapter, name})
+    end
+  end
+
+  test "both ETS owners reject malformed, unknown and duplicate options and invalid names" do
+    for adapter <- [Store.ETS, ExAgent.Memory.ETS],
+        options <- [
+          %{},
+          [table: :former],
+          [name: :a, name: :b],
+          [name: nil],
+          [name: :undefined],
+          [name: "invalid"],
+          [name: {:global, :a}]
+        ],
+        fun <- [&adapter.start_link/1, &adapter.child_spec/1] do
+      assert_raise ArgumentError, fn -> fun.(options) end
+    end
+  end
+
+  test "ETS owners refuse names whose table already belongs to another process" do
+    name = __MODULE__.ExistingTable
+    :ets.new(name, [:named_table])
+
+    for adapter <- [Store.ETS, ExAgent.Memory.ETS] do
+      assert {:error, _} = start_supervised({adapter, name: name})
+      assert :ets.info(name, :owner) == self()
+      assert Process.whereis(name) == nil
+    end
+  end
+
   test "public unscoped ETS listings retain short IDs and every visible bag object" do
     ids = ["", "a", "exagent.scope.v1", "exagent.scope.v2:x"]
     {:ok, scoped_id} = RuntimeIdentity.key("other", :agent, "a")
@@ -26,12 +88,15 @@ defmodule ExAgent.StoreTest do
       second = {{:agent, "a"}, Snapshot.serialize(Snapshot.new(agent_id: "a", revision: 2))}
       :ets.insert(table, [second, second, {{:agent, "broken"}, "{"}, {{:session, "skip"}, "{}"}])
 
-      visible = Store.list_agent_snapshots({Store.ETS, table})
-      assert visible == Store.list_agent_snapshots({LegacyListing, table})
+      assert {:error, :invalid_snapshot} = Store.list_agent_snapshots({Store.ETS, table})
+      :ets.delete(table, {:agent, "broken"})
+      assert {:ok, visible} = Store.list_agent_snapshots({Store.ETS, table})
+      assert {:ok, ^visible} = Store.list_agent_snapshots({LegacyListing, table})
       assert MapSet.new(visible, & &1.agent_id) == MapSet.new(ids)
       expected_count = Map.fetch!(%{ordered_set: 1, set: 1, bag: 2, duplicate_bag: 3}, type)
       assert Enum.count(visible, &(&1.agent_id == "a")) == expected_count
-      assert Enum.any?(Store.ETS.list_agent_snapshots(table), &(&1.agent_id == scoped_id))
+      assert {:ok, all} = Store.ETS.list_agent_snapshots(table)
+      assert Enum.any?(all, &(&1.agent_id == scoped_id))
     end
   end
 
@@ -46,12 +111,17 @@ defmodule ExAgent.StoreTest do
       {{:agent, "exagent.scope.v1:!"}, :bad_bytes}
     ])
 
-    assert [%Snapshot{agent_id: "visible"}] = Store.list_agent_snapshots(store)
+    assert {:ok, [%Snapshot{agent_id: "visible"}]} = Store.list_agent_snapshots(store)
 
     :ets.insert(table, {{:agent, "visible"}, :bad_bytes})
-    assert_raise ArgumentError, fn -> Store.list_agent_snapshots(store) end
+    assert {:error, :invalid_snapshot} = Store.list_agent_snapshots(store)
     :ets.delete(table)
-    assert_raise ArgumentError, fn -> Store.list_agent_snapshots(store) end
+
+    for target <- [store, Store.scoped(store, "team")] do
+      assert {:error, :unavailable} = Store.list_agent_snapshots(target)
+    end
+
+    assert {:error, :unavailable} = Store.ETS.list_agent_snapshots(table)
   end
 
   test "scoped ETS listings select physical agent keys before reading row data" do
@@ -66,9 +136,7 @@ defmodule ExAgent.StoreTest do
       for namespace <- ["a", "ab", "abc", "é\"\\"] do
         scoped = Store.scoped({Store.ETS, table}, namespace)
         oracle = Store.scoped({LegacyListing, table}, namespace)
-        {:ok, key} = RuntimeIdentity.key(namespace, :agent, "")
-        assert Store.ETS.scoped_agent_keys(table, namespace) == [key]
-        assert [%Snapshot{agent_id: ""}] = selected = Store.list_agent_snapshots(scoped)
+        assert {:ok, [%Snapshot{agent_id: ""}]} = selected = Store.list_agent_snapshots(scoped)
         assert Store.list_agent_snapshots(oracle) == selected
       end
 
@@ -77,7 +145,8 @@ defmodule ExAgent.StoreTest do
         :ets.insert(table, {{:agent, key}, "invalid JSON"})
 
         for mod <- [Store.ETS, LegacyListing] do
-          assert Store.list_agent_snapshots(Store.scoped({mod, table}, "a")) == []
+          assert {:error, :invalid_snapshot} =
+                   Store.list_agent_snapshots(Store.scoped({mod, table}, "a"))
         end
       end
     end
@@ -95,14 +164,19 @@ defmodule ExAgent.StoreTest do
 
     :ets.insert(table, [
       {{:agent, foreign}, :corrupt_value},
-      {{:agent, mismatched}, bytes},
       {{:agent, prefix <> "!"}, bytes},
       {{:agent, session}, bytes},
       {{:session, session}, bytes},
       {{:agent, "legacy"}, :corrupt_value}
     ])
 
-    assert [%Snapshot{agent_id: "kept"}] = Store.list_agent_snapshots(scoped)
+    assert {:ok, [%Snapshot{agent_id: "kept"}]} = Store.list_agent_snapshots(scoped)
+    :ets.insert(table, {{:agent, mismatched}, bytes})
+    assert {:error, :snapshot_id_mismatch} = Store.list_agent_snapshots(scoped)
+    :ets.insert(table, {{:agent, mismatched}, "{}", :unexpected_column})
+    assert {:error, :invalid_snapshot} = Store.list_agent_snapshots(scoped)
+    :ets.insert(table, {{:agent, mismatched}, ~s({"record_version":1})})
+    assert {:error, :invalid_record} = Store.list_agent_snapshots(scoped)
   end
 
   # The app starts ExAgent.Store.ETS owning the public table named
@@ -264,7 +338,8 @@ defmodule ExAgent.StoreTest do
       Store.save_agent_snapshot(@store, Snapshot.new(agent_id: a, history: [], usage: nil))
       Store.save_agent_snapshot(@store, Snapshot.new(agent_id: b, history: [], usage: nil))
 
-      ids = @store |> Store.list_agent_snapshots() |> Enum.map(& &1.agent_id)
+      assert {:ok, snapshots} = Store.list_agent_snapshots(@store)
+      ids = Enum.map(snapshots, & &1.agent_id)
       assert a in ids and b in ids
 
       # Deleting one doesn't touch the other.

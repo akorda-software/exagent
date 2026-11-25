@@ -5,7 +5,7 @@ alias ExAgent.Store
 [path] = System.argv()
 %{"record" => record, "result" => expected} = Jason.decode!(File.read!(path))
 {:ok, _} = Application.ensure_all_started(:exagent)
-{:ok, _} = Store.ETS.start_link(table: :sequence_api_vm)
+{:ok, _} = Store.ETS.start_link(name: :sequence_api_vm)
 store = Store.scoped({Store.ETS, :sequence_api_vm}, "sequence-api")
 key = {"sequence-api", :agent, "run"}
 {:ok, physical} = Record.key(key)

@@ -446,6 +446,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- **Breaking** — `Store.list_agent_snapshots/1` and its adapter callback now
+  return `{:ok, snapshots} | {:error, reason}`. Unwrap the list before
+  enumerating, and propagate query or decoding failures in custom adapters.
+  ETS and PostgreSQL exclude valid continuation records and report corrupt
+  rows in the requested inventory.
+- **Breaking** — Replace `Store.ETS.start_link(table: name)` and
+  `{Store.ETS, table: name}` in supervision trees with the `:name` option.
+  The child ID is now `{Store.ETS, name}`. Both Store and Memory ETS owners
+  validate startup options and register locally under their table name.
+  [Migration guide](guides/migration.md#runtime-reads)
+
 - Added optional Oban-backed `ExAgent.Jobs.Durable` for versioned agents and
   standalone tools. PostgreSQL commits admission and the wake together. Each
   delivery reads the same Frame3 run. A confirmed finish retains bounded output,

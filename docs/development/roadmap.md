@@ -18,6 +18,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   en `run_load_test.exs` y siete escenarios en `test/support/load_probe.exs`.
   Los totales del ledger y las listas cronológicas aún requieren recorridos
   repetidos. [Medidas offline y límites](../guides/observability.md#offline-load-measurements).
+- **Inventario de snapshots e instancias ETS (ola 7).** Implementados el listado
+  etiquetado por ámbito y los propietarios ETS con nombre e ID de hijo por instancia.
+  `store_test.exs`, `store_repo_contract_test.exs` y `runtime_namespace_test.exs`
+  cubren corrupción, ausencia, fallos de lectura y supervisión. Las siete pruebas
+  de `store/postgres_test.exs` pasaron sobre PostgreSQL 17.4 local, incluidos
+  aplicación del filtro y fallo de tabla ausente. Restauración de 2.x en
+  `published_continuation_restore_test.exs`.
 
 - **Tools en Bedrock Converse (ola 6).** Evaluación offline cerrada con rechazo
   del perfil en ReqLLM 1.31.0. `req_llm_bedrock_test.exs` verifica SigV4, ida

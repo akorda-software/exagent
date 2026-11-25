@@ -50,7 +50,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Skills | `ExAgent.new(skills: ExAgent.Skills.from_dir!(dir))` | Agent Skills `SKILL.md` subset; trusted host content; scripts are never executed. |
 | Stateful conversations | `AgentSupervisor` and `Server` | Queue admission is volatile; the application handles backpressure. |
 | Shared-state coordination | `Session`, `Composition`, `Flow` | Trusted host definitions, explicit ownership and bounded branches. |
-| Conversation checkpoints | `Store.ETS` or `Store.Postgres` | ETS is ephemeral. PostgreSQL requires the application's Repo and database lifecycle. |
+| Conversation checkpoints | `Store.ETS` or `Store.Postgres` | Tagged snapshot inventories report backend and decoding errors. ETS is ephemeral. PostgreSQL requires the application's Repo and database lifecycle. |
 | Persisted approval | `Continuation`, a scoped Store, bindings and an authorizer | Approved boundaries can resume; uncertain external effects need explicit reconciliation. |
 | MCP tools | stdio or Streamable HTTP | HTTP requires an application-owned HTTP1-only Finch pool. |
 | Publish tools and agents | `ExAgent.MCP.Server`, optional `ExAgent.MCP.Server.Plug` | Revision 2025-06-18, JSON and SSE on POST, content-free progress, opt-in client approvals, static resources and prompts, principal-bound sessions, quotas, cancellation and explicit unconfirmed effects. [MCP](mcp.md#publish-tools-and-agents) |

@@ -472,7 +472,7 @@ defmodule ExAgent.ReqLLMProfileContractTest do
 
   test "a C7 run paused with a 2.x binding v1 resumes without mismatch" do
     table = :"#{__MODULE__}.Store"
-    start_supervised!({ExAgent.Store.ETS, table: table})
+    start_supervised!({ExAgent.Store.ETS, name: table})
     store = ExAgent.Store.scoped({ExAgent.Store.ETS, table}, "contract")
 
     config = %{
@@ -552,7 +552,7 @@ defmodule ExAgent.ReqLLMProfileContractTest do
   # The continuation preflight, like each request, sends prompted output as text.
   test "a C7 run with prompted output resumes through the adapter's preflight" do
     table = :"#{__MODULE__}.Prompted"
-    start_supervised!({ExAgent.Store.ETS, table: table})
+    start_supervised!({ExAgent.Store.ETS, name: table})
     store = ExAgent.Store.scoped({ExAgent.Store.ETS, table}, "contract")
 
     config = %{

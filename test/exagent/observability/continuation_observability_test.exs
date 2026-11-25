@@ -59,7 +59,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
     {:ok, provider} = :otel_tracer_provider_sup.start(@provider, resource, config)
     on_exit(fn -> :supervisor.terminate_child(:otel_tracer_provider_sup, provider) end)
     tracer = :otel_tracer_provider.get_tracer(@provider, :exagent, "1", :undefined)
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     %{tracing: OTel.new(tracer: tracer), store: Store.scoped({Store.ETS, __MODULE__}, "otel-c7")}
   end
 

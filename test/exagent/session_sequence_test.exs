@@ -34,7 +34,7 @@ defmodule ExAgent.SessionSequenceTest do
 
     def save_agent_snapshot(_, _), do: {:error, :unused}
     def load_agent_snapshot(_, _), do: {:error, :not_found}
-    def list_agent_snapshots(_), do: []
+    def list_agent_snapshots(_), do: {:ok, []}
     def delete_agent_snapshot(_, _), do: :ok
   end
 

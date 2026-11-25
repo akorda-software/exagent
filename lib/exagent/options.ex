@@ -56,4 +56,19 @@ defmodule ExAgent.Options do
 
   defp key({key, _default}), do: key
   defp key(key), do: key
+
+  @doc false
+  def ets_name!(opts, module) do
+    label = inspect(module)
+    [name: name] = validate!(opts, label, name: module)
+
+    check!(
+      is_atom(name) and name not in [nil, false, true, :undefined],
+      label,
+      :name,
+      "a local registered name"
+    )
+
+    name
+  end
 end

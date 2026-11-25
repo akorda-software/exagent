@@ -71,7 +71,7 @@ defmodule ExAgent.SequenceIntentDispatchTest do
   end
 
   setup do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     control = start_supervised!({Agent, fn -> nil end})
     owner = self()
 

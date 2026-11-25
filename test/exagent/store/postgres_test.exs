@@ -45,28 +45,27 @@ defmodule ExAgent.Store.PostgresTest do
                  :ok = Store.Postgres.save_agent_snapshot({@repo, table: table}, snap)
                end
 
-               @repo.query!(
-                 "INSERT INTO #{table} (key, data) VALUES ('session:a', '{}'), ('agent:broken', '{'), ('agent:swapped', $1)",
-                 [Snapshot.serialize(Snapshot.new(agent_id: "different"))]
-               )
+               @repo.query!("INSERT INTO #{table} (key, data) VALUES ('session:a', '{}')")
 
-               result = Store.list_agent_snapshots(reader)
+               assert {:ok, result} = Store.list_agent_snapshots(reader)
                assert Enum.sort(Enum.map(result, & &1.agent_id)) == Enum.sort(visible)
                assert_received :scan_query
                refute_received :scan_query
 
-               for id <- visible ++ ["broken", "swapped"] do
+               for id <- visible do
                  key = "agent:" <> id
                  assert_received {:scan_row, ^key, _}
                end
 
                refute_received {:scan_row, _, _}
-               raw = Store.Postgres.list_agent_snapshots({@repo, table: table})
+               assert {:ok, raw} = Store.Postgres.list_agent_snapshots({@repo, table: table})
                assert Enum.sort(Enum.map(raw, & &1.agent_id)) == Enum.sort(visible ++ reserved)
+               @repo.query!("INSERT INTO #{table} (key, data) VALUES ('agent:broken', '{')")
+               assert {:error, :invalid_snapshot} = Store.list_agent_snapshots(reader)
                :done
              end)
 
-    assert Store.list_agent_snapshots(reader) == []
+    assert {:error, %Postgrex.Error{}} = Store.list_agent_snapshots(reader)
   end
 
   test "a scoped snapshot list reads its rows once and checks their stored IDs" do
@@ -94,13 +93,19 @@ defmodule ExAgent.Store.PostgresTest do
                {:ok, own} = ExAgent.RuntimeIdentity.key(namespace, :agent, "one")
                {:ok, bad} = ExAgent.RuntimeIdentity.key(namespace, :agent, "wrong")
 
+               assert {:ok, [%Snapshot{agent_id: "one", metadata: %{"owner" => ^namespace}}]} =
+                        Store.list_agent_snapshots(reader)
+
+               assert_received :scan_query
+               assert_received {:scan_row, "agent:" <> ^own, _}
+               refute_received {:scan_row, _, _}
+
                @repo.query!(
                  "INSERT INTO #{table} (key, data) SELECT $1, data FROM #{table} WHERE key = $2",
                  ["agent:" <> bad, "agent:" <> own]
                )
 
-               assert [%Snapshot{agent_id: "one", metadata: %{"owner" => ^namespace}}] =
-                        Store.list_agent_snapshots(reader)
+               assert {:error, :snapshot_id_mismatch} = Store.list_agent_snapshots(reader)
 
                assert_received :scan_query
                refute_received :scan_query
@@ -267,7 +272,8 @@ defmodule ExAgent.Store.PostgresTest do
       assert :ok = Store.save_agent_snapshot(@store, first)
       Store.save_agent_snapshot(@store, Snapshot.new(agent_id: b, history: [], usage: nil))
 
-      ids = @store |> Store.list_agent_snapshots() |> Enum.map(& &1.agent_id)
+      assert {:ok, snapshots} = Store.list_agent_snapshots(@store)
+      ids = Enum.map(snapshots, & &1.agent_id)
       assert a in ids and b in ids
 
       next =

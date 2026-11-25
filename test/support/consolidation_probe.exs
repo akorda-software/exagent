@@ -21,7 +21,7 @@ defmodule ExAgent.ConsolidationProbe.FailingStore do
   @impl true
   def load_agent_snapshot(_, _), do: {:error, :not_found}
   @impl true
-  def list_agent_snapshots(_), do: []
+  def list_agent_snapshots(_), do: {:ok, []}
   @impl true
   def delete_agent_snapshot(_, _), do: :ok
 end

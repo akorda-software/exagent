@@ -10,7 +10,7 @@ defmodule ExAgent.ContinuationDecisionsTest do
   @namespace "decisions"
 
   setup do
-    start_supervised!(Supervisor.child_spec({Store.ETS, table: __MODULE__}, id: :first))
+    start_supervised!(Supervisor.child_spec({Store.ETS, name: __MODULE__}, id: :first))
     %{store: Store.scoped({Store.ETS, __MODULE__}, @namespace)}
   end
 
@@ -103,7 +103,7 @@ defmodule ExAgent.ContinuationDecisionsTest do
 
       # Same bytes, a new table and Store process, new tool closures.
       bytes = raw()
-      start_supervised!(Supervisor.child_spec({Store.ETS, table: :c3b_restart}, id: :second))
+      start_supervised!(Supervisor.child_spec({Store.ETS, name: :c3b_restart}, id: :second))
       fresh = Store.scoped({Store.ETS, :c3b_restart}, @namespace)
       insert!(:c3b_restart, bytes)
 

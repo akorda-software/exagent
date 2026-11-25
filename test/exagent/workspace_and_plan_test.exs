@@ -522,7 +522,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
     }
 
   test "approval pauses before a durable write and resume restores the confirmed effective plan" do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "workspace")
     scope = "durable-work"
     on_exit(fn -> Memory.clear(:ets, scope) end)
@@ -582,7 +582,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
   end
 
   test "scratch files are reconstructed from confirmed writes and unique edits after a pause" do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "scratch")
 
     script = [
@@ -616,7 +616,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
 
   test "composition admits workspace calls alongside a plan" do
     alias ExAgent.Coordination.Composition
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "composition")
     base = config(store, "work")
 
@@ -691,7 +691,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
     test "#{inspect(engine)} dispatches only the checklist accepted by its preparation hook", %{
       engine: engine
     } do
-      start_supervised!({Store.ETS, table: __MODULE__})
+      start_supervised!({Store.ETS, name: __MODULE__})
       store = Store.scoped({Store.ETS, __MODULE__}, "prepared")
       base = config(store, "run")
       plan = Plan.capability()
@@ -740,7 +740,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
 
     @tag engine: engine
     test "#{inspect(engine)} preserves the input guard's approved arguments", %{engine: engine} do
-      start_supervised!({Store.ETS, table: __MODULE__})
+      start_supervised!({Store.ETS, name: __MODULE__})
       store = Store.scoped({Store.ETS, __MODULE__}, "guarded")
       base = config(store, "run")
       plan = Plan.capability()
@@ -777,7 +777,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
 
     @tag engine: engine
     test "#{inspect(engine)} never replays an unconfirmed projected request", %{engine: engine} do
-      start_supervised!({Store.ETS, table: __MODULE__})
+      start_supervised!({Store.ETS, name: __MODULE__})
       store = Store.scoped({Store.ETS, __MODULE__}, "uncertain")
       base = config(store, "run")
       owner = self()
@@ -832,7 +832,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
       engine: engine
     } do
       alias ExAgent.Continuation.Record
-      start_supervised!({Store.ETS, table: __MODULE__})
+      start_supervised!({Store.ETS, name: __MODULE__})
       store = Store.scoped({Store.ETS, __MODULE__}, "plan")
       base = config(store, "review")
       owner = self()
@@ -964,7 +964,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
   end
 
   test "a lost write acknowledgement leaves an uncertain effect and refuses blind resume" do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "workspace")
 
     cap =

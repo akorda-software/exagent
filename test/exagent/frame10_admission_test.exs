@@ -5,7 +5,7 @@ defmodule ExAgent.Frame10AdmissionTest do
   alias ExAgent.Continuation.{Frame, Record, RequestData, ToolEvidence}
 
   setup do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "admission10")}
   end
 

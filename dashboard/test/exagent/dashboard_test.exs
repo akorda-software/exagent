@@ -49,7 +49,7 @@ defmodule ExAgent.DashboardTest do
   end
 
   setup do
-    start_supervised!({Store.ETS, table: Continuations.table()})
+    start_supervised!({Store.ETS, name: Continuations.table()})
     %{conn: build_conn()}
   end
 

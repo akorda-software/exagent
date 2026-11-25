@@ -242,7 +242,7 @@ defmodule ExAgent.FlowApprovalDrainTest do
   end
 
   setup do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     control = start_supervised!({Agent, fn -> %{} end}, id: :journal_control)
     store = Store.scoped({Journal, %{table: __MODULE__, control: control}}, "flow-approval-drain")
 

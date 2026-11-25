@@ -71,8 +71,12 @@ defmodule ExAgent.Store do
   @callback load_agent_snapshot(config :: term(), agent_id :: String.t()) ::
               {:ok, agent_snapshot()} | {:error, :not_found | term()}
 
-  @doc "List every persisted agent snapshot."
-  @callback list_agent_snapshots(config :: term()) :: [agent_snapshot()]
+  @doc """
+  List all agent snapshots with their physical IDs. Verify each snapshot against
+  its storage key. Return `{:ok, []}` for a successful empty inventory and
+  `{:error, reason}` when a row or the backend cannot be read.
+  """
+  @callback list_agent_snapshots(config :: term()) :: {:ok, [agent_snapshot()]} | {:error, term()}
 
   @doc "Delete an agent snapshot by `agent_id`."
   @callback delete_agent_snapshot(config :: term(), agent_id :: String.t()) ::
@@ -278,7 +282,7 @@ defmodule ExAgent.Store do
 
   Existing snapshot callbacks receive versioned encoded IDs. Loads verify the
   exact stored ID before restoring its logical value; no legacy fallback occurs.
-  Lists omit other namespaces and invalid entries. Direct backend calls bypass
+  Lists omit other namespaces and report unreadable snapshots in scope. Direct backend calls bypass
   this dispatch boundary. This provides neither distributed claims nor access
   control against the application itself.
   """
@@ -314,20 +318,17 @@ defmodule ExAgent.Store do
          do: protect(fn -> mod.load_agent_snapshot(config, agent_id) end, :load)
   end
 
-  @doc "List agent snapshots via the resolved tuple."
-  @spec list_agent_snapshots(t()) :: [Snapshot.t()]
-  def list_agent_snapshots(%Scope{} = scope), do: Scope.list(scope)
+  @doc """
+  List all agent snapshots in the requested namespace (or all unscoped snapshots
+  for a plain tuple). A successful empty inventory returns `{:ok, []}`.
+  An unreadable backend or snapshot returns `{:error, reason}`.
+  """
+  @spec list_agent_snapshots(t()) :: {:ok, [Snapshot.t()]} | {:error, term()}
+  def list_agent_snapshots(%Scope{store: store, namespace: namespace}),
+    do: protect(fn -> Scope.list(store, namespace) end, :load)
 
-  def list_agent_snapshots({mod, config}) do
-    snapshots =
-      case mod do
-        ExAgent.Store.ETS -> ExAgent.Store.ETS.list_unscoped_agent_snapshots(config)
-        ExAgent.Store.Postgres -> ExAgent.Store.Postgres.list_unscoped_agent_snapshots(config)
-        _ -> mod.list_agent_snapshots(config)
-      end
-
-    Enum.reject(snapshots, &RuntimeIdentity.reserved?(&1.agent_id))
-  end
+  def list_agent_snapshots({_mod, _config} = store),
+    do: protect(fn -> Scope.list(store, nil) end, :load)
 
   @doc "Delete an agent snapshot via the resolved tuple."
   @spec delete_agent_snapshot(t(), String.t()) :: :ok | {:error, term()}

@@ -6,7 +6,7 @@ alias ExAgent.FlowRuntimeFixture, as: F
 [path, effects, mode] = System.argv()
 record = Jason.decode!(File.read!(path))
 {:ok, _} = Application.ensure_all_started(:exagent)
-{:ok, _} = Store.ETS.start_link(table: :flow_runtime_vm)
+{:ok, _} = Store.ETS.start_link(name: :flow_runtime_vm)
 JournalFixture.import(:flow_runtime_vm, record)
 
 store =

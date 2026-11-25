@@ -20,7 +20,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
     def save_session_snapshot(config, snapshot), do: save(config, :session, snapshot)
     def load_agent_snapshot(config, id), do: load(config, :agent, id)
     def load_session_snapshot(config, id), do: load(config, :session, id)
-    def list_agent_snapshots(_), do: []
+    def list_agent_snapshots(_), do: {:ok, []}
     def delete_agent_snapshot(_, _), do: :ok
 
     defp load(config, kind, id) do

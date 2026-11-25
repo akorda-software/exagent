@@ -147,7 +147,7 @@ defmodule LangfuseAcceptance.Scenario do
   end
 
   defp approval(tracing, context) do
-    {:ok, owner} = Store.ETS.start_link(table: :langfuse_acceptance_approval)
+    {:ok, owner} = Store.ETS.start_link(name: :langfuse_acceptance_approval)
     store = Store.scoped({Store.ETS, :langfuse_acceptance_approval}, "a10-approval")
     counts = :atomics.new(4, [])
 

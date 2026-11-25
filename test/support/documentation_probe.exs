@@ -515,7 +515,7 @@ defmodule DocumentationProbe do
 
     agent = ExAgent.new(model: model, tools: [tool])
 
-    start_supervised!({ExAgent.Store.ETS, table: __MODULE__.MigrationStore})
+    start_supervised!({ExAgent.Store.ETS, name: __MODULE__.MigrationStore})
 
     store = ExAgent.Store.scoped({ExAgent.Store.ETS, __MODULE__.MigrationStore}, "docs")
 

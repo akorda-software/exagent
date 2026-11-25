@@ -25,6 +25,25 @@ defmodule ExAgent.StoreRepoContractTest do
 
   @store {Store.Postgres, {Repo, table: "synthetic_snapshots"}}
 
+  test "snapshot inventory distinguishes emptiness, corrupt rows and a failed query" do
+    for namespace <- [nil, "team"] do
+      store = Store.scoped(@store, namespace)
+      {:ok, key} = ExAgent.RuntimeIdentity.key(namespace, :agent, "id")
+      bytes = Snapshot.serialize(Snapshot.new(agent_id: key))
+      row = ["agent:" <> key, bytes]
+
+      for {reply, expected} <- [
+            {{:ok, %{rows: []}}, {:ok, []}},
+            {{:ok, %{rows: [row, ["agent:" <> key, "{"]]}}, {:error, :invalid_snapshot}},
+            {{:error, :unavailable}, {:error, :unavailable}}
+          ] do
+        Process.put({Repo, :reply}, reply)
+        assert Store.list_agent_snapshots(store) == expected
+        assert Store.Postgres.list_agent_snapshots(Repo) == expected
+      end
+    end
+  end
+
   test "Postgres rejects unreadable snapshot bytes before issuing SQL" do
     agent = Snapshot.new(agent_id: "candidate")
 

@@ -2,6 +2,7 @@ defmodule ExAgent.Store.Scope do
   @moduledoc false
   alias ExAgent.{RuntimeIdentity, Store}
   alias ExAgent.Server.Snapshot
+  alias ExAgent.Store.Inventory
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
 
   @enforce_keys [:store, :namespace]
@@ -36,35 +37,28 @@ defmodule ExAgent.Store.Scope do
     end
   end
 
-  def list(%__MODULE__{store: {Store.Postgres, config}, namespace: namespace})
-      when is_binary(namespace),
-      do: Store.Postgres.list_scoped_agent_snapshots(config, namespace)
+  def list({mod, config}, namespace)
+      when mod in [Store.Postgres, Store.ETS],
+      do: mod.list_agent_snapshots(config, namespace)
 
-  def list(%__MODULE__{store: {Store.ETS, table}, namespace: namespace} = scope)
-      when is_binary(namespace) do
-    table
-    |> Store.ETS.scoped_agent_keys(namespace)
-    |> Enum.uniq()
-    |> Enum.flat_map(&load_listed(scope, &1))
-  end
-
-  def list(%__MODULE__{store: {mod, config}} = scope) do
-    mod.list_agent_snapshots(config)
-    |> Enum.flat_map(fn
-      %Snapshot{agent_id: key} -> load_listed(scope, key)
-      _ -> []
-    end)
-    |> Enum.uniq_by(& &1.agent_id)
-  end
-
-  defp load_listed(%__MODULE__{namespace: namespace} = scope, key) do
-    with {:ok, {^namespace, :agent, id}} <- RuntimeIdentity.decode(key),
-         {:ok, validated} <- load(scope, :agent, id) do
-      [validated]
-    else
-      _ -> []
+  def list({mod, config} = store, namespace) do
+    with {:ok, rows} <- Store.protect(fn -> mod.list_agent_snapshots(config) end, :load) do
+      Inventory.collect(rows, &load_listed(store, namespace, &1))
     end
   end
+
+  defp load_listed(store, namespace, %Snapshot{agent_id: key} = row) do
+    with {:ok, id} <- Inventory.logical_id(namespace, key),
+         {:ok, validated} <- Snapshot.validate(row, key) do
+      if is_nil(namespace) do
+        {:ok, validated}
+      else
+        load(%__MODULE__{store: store, namespace: namespace}, :agent, id)
+      end
+    end
+  end
+
+  defp load_listed(_store, _namespace, _), do: {:error, :invalid_snapshot}
 
   defp contract(:agent),
     do: {:agent_id, Snapshot, :save_agent_snapshot, :load_agent_snapshot, :delete_agent_snapshot}

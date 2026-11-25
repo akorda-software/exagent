@@ -19,7 +19,7 @@ defmodule ExAgent.Scenarios.StoreAndArgsSafetyTest do
     @tag :capture_log
     test "losing the Store logs a warning and keeps the server running" do
       id = "ckpt-log-#{:erlang.unique_integer([:positive])}"
-      start_supervised!({Store.ETS, table: __MODULE__})
+      start_supervised!({Store.ETS, name: __MODULE__})
 
       logs =
         capture_log(fn ->
@@ -30,7 +30,7 @@ defmodule ExAgent.Scenarios.StoreAndArgsSafetyTest do
               store: {Store.ETS, __MODULE__}
             )
 
-          stop_supervised!(Store.ETS)
+          stop_supervised!({Store.ETS, __MODULE__})
           assert {:error, %ExAgent.CheckpointError{result: {:ok, _}}} = Server.chat(server, "go")
           # The server is still alive and usable.
           assert {:ok, %{status: :idle}} = Server.health(server)

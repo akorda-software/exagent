@@ -5,7 +5,8 @@ defmodule ExAgent.PublishedContinuationFixture do
   # `generate_k6/1` (agent, receipts) with this file copied into a v2.3.0 tag
   # checkout (`MIX_ENV=test mix run -e
   # 'ExAgent.PublishedContinuationFixture.generate("out")'`); the restore test
-  # rebuilds the same definitions at HEAD.
+  # rebuilds the same definitions at HEAD. Only the 2.3.0 checkout runs the
+  # generators below, which deliberately start Store.ETS with its 2.x :table option.
 
   alias ExAgent.{Coordination, Permissions, Server, Store, Tool}
   alias ExAgent.Coordination.{Composition, Flow}

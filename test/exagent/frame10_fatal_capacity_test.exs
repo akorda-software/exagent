@@ -7,7 +7,7 @@ defmodule ExAgent.Frame10FatalCapacityTest do
   alias Message.Part
 
   setup do
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     :ok
   end
 

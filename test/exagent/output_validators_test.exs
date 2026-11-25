@@ -188,7 +188,7 @@ defmodule ExAgent.OutputValidatorsTest do
     end
 
     test "durable compositions reject validators on text output instead of losing them" do
-      start_supervised!({ExAgent.Store.ETS, table: __MODULE__})
+      start_supervised!({ExAgent.Store.ETS, name: __MODULE__})
       store = ExAgent.Store.scoped({ExAgent.Store.ETS, __MODULE__}, "validators")
       upper = fn output, _ctx -> {:ok, String.upcase(output)} end
 

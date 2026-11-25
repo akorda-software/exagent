@@ -183,7 +183,7 @@ defmodule ExAgent.SessionStateCodecTest do
     assert {:error, {:restore_failed, :snapshot_policy_mismatch}} = Session.start_link(settings)
     refute_receive :decoded, 0
 
-    start_supervised!({ExAgent.Store.ETS, table: __MODULE__})
+    start_supervised!({ExAgent.Store.ETS, name: __MODULE__})
     scope = Store.scoped({ExAgent.Store.ETS, __MODULE__}, "codec")
 
     prior =

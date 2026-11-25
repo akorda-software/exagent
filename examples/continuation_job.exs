@@ -10,7 +10,7 @@ defmodule ExAgent.Examples.ContinuationJob.Demo do
   alias ExAgent.Message.Part
 
   def run do
-    {:ok, snapshots} = Store.ETS.start_link(table: __MODULE__.Snapshots)
+    {:ok, snapshots} = Store.ETS.start_link(name: __MODULE__.Snapshots)
     {:ok, counter} = Agent.start_link(fn -> %{requests: 0, effects: 0} end)
 
     try do

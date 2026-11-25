@@ -379,7 +379,7 @@ defmodule ExAgent.ContinuationRecordTest do
     duplicate =
       String.replace(escaped, ~S("probe_\u006bey":1), ~S("probe_key":1,"probe_\u006bey":1))
 
-    start_supervised!({Store.ETS, table: __MODULE__})
+    start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "tenant-a")
     {:ok, physical} = Record.key(key())
     true = :ets.insert(__MODULE__, {physical, duplicate})

@@ -41,6 +41,21 @@ referenced by pending continuations. Text agents and JSON tools can omit Ecto.
 
 ### Runtime reads
 
+Change callers of `Store.list_agent_snapshots/1` to enumerate the snapshots
+inside `{:ok, snapshots}`. Present an empty inventory only for `{:ok, []}`.
+Handle `{:error, reason}` separately, including invalid snapshot data and
+backend failures. Update custom Store list callbacks to return the same tagged
+result and verify each stored snapshot against its physical key.
+
+When starting `Store.ETS`, replace `table: MyApp.Snapshots` with
+`name: MyApp.Snapshots`. Pass the same atom in `{Store.ETS, MyApp.Snapshots}`
+when configuring the Store. For supervisor operations such as
+`Supervisor.terminate_child/2`, change the Store child ID from `Store.ETS` to
+`{Store.ETS, MyApp.Snapshots}` (or `{Store.ETS, Store.ETS}` for the default).
+`Memory.ETS` already used `:name` and the tuple child ID. Both adapters now
+reject unknown or duplicate startup options. Existing snapshot bytes can be
+read directly.
+
 Unwrap `{:ok, value}` from Server history, usage and health, and Session current,
 participants, status, read_state and health (including `SharedState.read/1`).
 Replace `{:ok, events, cursor}` with `{:ok, %{items: events, cursor: cursor}}`

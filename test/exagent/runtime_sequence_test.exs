@@ -37,7 +37,7 @@ defmodule ExAgent.RuntimeSequenceTest do
 
     def save_session_snapshot(_, _), do: {:error, :unused}
     def load_session_snapshot(_, _), do: {:error, :not_found}
-    def list_agent_snapshots(_), do: []
+    def list_agent_snapshots(_), do: {:ok, []}
     def delete_agent_snapshot(_, _), do: :ok
     def subscribe(_, _), do: :ok
 

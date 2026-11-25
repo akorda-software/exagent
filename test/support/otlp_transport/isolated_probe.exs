@@ -378,7 +378,7 @@ defmodule OTLPTransportProbe.IsolatedProbe do
     assert wait(fn -> match?(%{status: :ready}, BoundedProcessor.stats(@processor)) end)
     tracer = :otel_tracer_provider.get_tracer(@provider, :exagent, "isolated-c7", :undefined)
     tracing = OpenTelemetry.new(tracer: tracer)
-    {:ok, store_owner} = ExAgent.Store.ETS.start_link(table: :otlp_isolated_c7_store)
+    {:ok, store_owner} = ExAgent.Store.ETS.start_link(name: :otlp_isolated_c7_store)
     store = ExAgent.Store.scoped({ExAgent.Store.ETS, :otlp_isolated_c7_store}, "isolated-c7")
 
     options = [

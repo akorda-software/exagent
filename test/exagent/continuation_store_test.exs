@@ -45,7 +45,7 @@ defmodule ExAgent.ContinuationStoreTest do
   end
 
   setup do
-    owner = start_supervised!({Store.ETS, table: __MODULE__})
+    owner = start_supervised!({Store.ETS, name: __MODULE__})
     store = Store.scoped({Store.ETS, __MODULE__}, "tenant-a")
     %{store: store, owner: owner}
   end
@@ -223,7 +223,7 @@ defmodule ExAgent.ContinuationStoreTest do
     assert {:error, :atomic_record_required} = Store.save_agent_snapshot(store, snapshot)
     assert {:error, :atomic_record_required} = Store.delete_agent_snapshot(store, "conversation")
     assert {:error, :atomic_record_required} = Store.load_agent_snapshot(store, "conversation")
-    assert Store.list_agent_snapshots(store) == []
+    assert Store.list_agent_snapshots(store) == {:ok, []}
     assert {:ok, current} = Store.load_record(store, :agent, "conversation")
     assert {:ok, restored} = Record.snapshot(current["snapshot"], key())
     assert restored.revision == 7

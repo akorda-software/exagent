@@ -218,7 +218,7 @@ defmodule ExAgent.SessionTest do
 
     test "the last participant leaving publishes session_done on its saved revision" do
       table = __MODULE__.DoneSnapshots
-      start_supervised!({Store.ETS, table: table})
+      start_supervised!({Store.ETS, name: table})
       store = {Store.ETS, table}
       id = "stored-session-events"
       :ok = PubSub.subscribe(PubSub.normalize(:local), Event.session_topic(id))
@@ -256,7 +256,7 @@ defmodule ExAgent.SessionTest do
 
     test "emits session lifecycle + turn + state events on the session topic" do
       table = __MODULE__.EventSnapshots
-      start_supervised!({Store.ETS, table: table})
+      start_supervised!({Store.ETS, name: table})
       id = "session-events-#{System.unique_integer([:positive])}"
       :ok = PubSub.subscribe({PubSub.Local, []}, Event.session_topic(id))
 
