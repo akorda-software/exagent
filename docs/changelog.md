@@ -490,6 +490,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   To opt in, configure a worker, apply the admission/Oban/C7 migrations and
   retain job IDs until expiry. Existing volatile Jobs need no migration.
 
+- Drain durable job workers outside host Repo transactions. Submissions and
+  wakes still participate in the caller's transaction. Internal deliveries
+  override worker uniqueness, bind the configured Repo and prefix, and observe
+  the earlier C7 deadline. A repeated submission can recover its committed
+  receipt during an Oban restart. Correct a refused Server notice or invalid
+  resolver and wake the same ID. Reconcile an ambiguous Server ACK separately.
+  Jobs and C7 suppress payload-bearing Ecto query telemetry and logs. Upgrade
+  all workers before pruning. Existing tables support the compact retirement
+  marker without DDL. IDs already deleted by an earlier preview have no marker.
+  Wake retained IDs whose first delivery or approval wake an earlier preview's
+  Oban uniqueness policy suppressed.
+
 - A duplicate PostgreSQL result reference can be handled inside a host
   transaction without losing earlier writes. Doctor marks unlisted model IDs
   unverified and avoids their stock fallback warning.

@@ -206,6 +206,38 @@ defmodule ExAgent.MCP.ServerTest do
     assert %{"error" => %{"code" => -32603}} = call(server, sid, "bad")
   end
 
+  test "a tool requiring a continuation is refused before asking the MCP operator" do
+    alias ExAgent.MCP.Server.Tools
+    owner = self()
+    tool = tool("external", fn _ -> send(owner, :ran) end, requires_deferral: true)
+    {entries, _} = Tools.prepare!([tool], Permissions.new!(default: :ask))
+
+    config = %{
+      max_payload_bytes: 65_536,
+      guardrails: [],
+      capabilities: [],
+      progress: nil,
+      approval: fn _, _, _ ->
+        send(owner, :asked)
+        :allow
+      end
+    }
+
+    assert {:ok, %{"isError" => true, "content" => [%{"text" => text}]}} =
+             Tools.call(
+               entries[tool.name],
+               1,
+               %{},
+               :operator,
+               config,
+               System.monotonic_time(:millisecond) + 1000
+             )
+
+    assert text =~ "continuation"
+    refute_received :asked
+    refute_received :ran
+  end
+
   test "correctable, protocol, approval, deferred and uncertain outcomes stay distinct" do
     parent = self()
 

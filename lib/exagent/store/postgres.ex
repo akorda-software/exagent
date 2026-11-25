@@ -48,6 +48,10 @@ defmodule ExAgent.Store.Postgres do
 
   @default_table "exagent_snapshots"
 
+  defp private_query(repo, sql, params) do
+    repo.query(sql, params, log: false, telemetry_event: nil)
+  end
+
   defp conf(repo) when is_atom(repo), do: {repo, identifier!(@default_table)}
 
   defp conf({repo, []}) when is_atom(repo), do: conf(repo)
@@ -77,7 +81,7 @@ defmodule ExAgent.Store.Postgres do
   def load_agent_snapshot(config, agent_id) do
     {repo, table} = conf(config)
 
-    case repo.query("SELECT data FROM #{table} WHERE key = $1", [agent_key(agent_id)]) do
+    case private_query(repo, "SELECT data FROM #{table} WHERE key = $1", [agent_key(agent_id)]) do
       {:ok, %{rows: [[binary | _] | _]}} -> Storage.snapshot(binary, :agent, agent_id)
       {:ok, %{rows: []}} -> {:error, :not_found}
       {:error, _} = e -> e
@@ -95,7 +99,7 @@ defmodule ExAgent.Store.Postgres do
 
     ExAgent.Store.protect(
       fn ->
-        with {:ok, %{rows: rows}} <- repo.query(sql, params) do
+        with {:ok, %{rows: rows}} <- private_query(repo, sql, params) do
           ExAgent.Store.Inventory.collect(rows, fn
             ["agent:" <> key, bytes] -> ExAgent.Store.Inventory.decode(key, bytes, namespace)
             _ -> {:error, :invalid_snapshot}
@@ -141,7 +145,7 @@ defmodule ExAgent.Store.Postgres do
   def load_session_snapshot(config, session_id) do
     {repo, table} = conf(config)
 
-    case repo.query("SELECT data FROM #{table} WHERE key = $1", [session_key(session_id)]) do
+    case private_query(repo, "SELECT data FROM #{table} WHERE key = $1", [session_key(session_id)]) do
       {:ok, %{rows: [[binary | _] | _]}} ->
         Storage.snapshot(binary, :session, session_id)
 
@@ -215,7 +219,7 @@ defmodule ExAgent.Store.Postgres do
         "COALESCE((#{table}.data::jsonb ->> 'revision')::numeric, 0) + 1 = " <>
         "(EXCLUDED.data::jsonb ->> 'revision')::numeric) RETURNING key"
 
-    case repo.query(sql, [key, binary]) do
+    case private_query(repo, sql, [key, binary]) do
       {:ok, %{rows: [[^key]]}} ->
         :ok
 
@@ -272,7 +276,9 @@ defmodule ExAgent.Store.Postgres do
 
     with {:ok, physical} <- Record.key(key),
          {:ok, %{rows: rows}} <-
-           repo.query("SELECT data FROM #{table} WHERE key = $1", [Storage.physical(physical)]) do
+           private_query(repo, "SELECT data FROM #{table} WHERE key = $1", [
+             Storage.physical(physical)
+           ]) do
       case rows do
         [[binary]] -> Storage.record(binary, key)
         [] -> {:error, :not_found}
@@ -316,7 +322,8 @@ defmodule ExAgent.Store.Postgres do
         true ->
           with {:ok, binary} <- Record.encode(result.record, key),
                {:ok, %{rows: [[^physical]]}} <-
-                 repo.query(
+                 private_query(
+                   repo,
                    "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key",
                    [physical, binary]
                  ) do
@@ -332,7 +339,8 @@ defmodule ExAgent.Store.Postgres do
   defp insert_record(repo, table, physical, key, expected, command, result) do
     with {:ok, binary} <- Record.encode(result.record, key),
          {:ok, %{rows: rows}} <-
-           repo.query(
+           private_query(
+             repo,
              "INSERT INTO #{table} (key, data) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING RETURNING key",
              [physical, binary]
            ) do
@@ -345,7 +353,8 @@ defmodule ExAgent.Store.Postgres do
                {:ok, refreshed} <- Transition.apply(nil, key, expected, command, now),
                {:ok, bytes} <- Record.encode(refreshed.record, key),
                {:ok, %{rows: [[^physical]]}} <-
-                 repo.query(
+                 private_query(
+                   repo,
                    "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key",
                    [physical, bytes]
                  ) do
@@ -386,7 +395,7 @@ defmodule ExAgent.Store.Postgres do
          :ok <- ExAgent.RuntimeIdentity.validate(namespace, ""),
          prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace),
          {:ok, %{rows: rows}} <-
-           repo.query(sql, [
+           private_query(repo, sql, [
              after_key || "",
              limit,
              prefix && Storage.physical({:agent, prefix}),
@@ -403,7 +412,7 @@ defmodule ExAgent.Store.Postgres do
   end
 
   defp locked_row(repo, table, key) do
-    case repo.query("SELECT data FROM #{table} WHERE key = $1 FOR UPDATE", [key]) do
+    case private_query(repo, "SELECT data FROM #{table} WHERE key = $1 FOR UPDATE", [key]) do
       {:ok, %{rows: [[binary]]}} -> {:ok, binary}
       {:ok, %{rows: []}} -> {:ok, nil}
       {:error, _} = error -> error

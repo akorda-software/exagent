@@ -152,7 +152,11 @@ ExAgent checks the names and schemas of the agent's declared tools before
 opening a continuation. If this check fails, correct the definition and retry
 with the same ID.
 
-For versioned agents and standalone tools that survive a restart, use the
+For versioned agents and standalone tools that survive a restart, commit the
+approval and queue wake in the same host Repo transaction, then let the worker
+deliver after commit. A persisted deadline can expire an approval before the
+job ID expires. MCP rejects a tool that requires a deferral inbox before it
+asks the operator for approval. See the
 [durable Oban job API](recipes/continuation-jobs.md#durable-background-agents-and-tools-with-oban).
 
 For a local browser walkthrough with LiveView, Oban and PostgreSQL, run

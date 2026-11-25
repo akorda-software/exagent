@@ -12,7 +12,10 @@ if Code.ensure_loaded?(Oban) do
 
     Use a dedicated PostgreSQL Repo configuration shared by Oban and C7. Apply
     `migration_sql/0`, the Oban migrations and the Store.Postgres migrations in
-    a host release migration. See the continuation jobs guide for recovery.
+    a host release migration. Submit or wake inside a host transaction and run
+    the worker after commit. Delivery inside a transaction on the worker's Repo
+    returns `{:error, {:unsupported, :transactional_delivery}}` before effects.
+    See the continuation jobs guide for recovery.
     """
 
     alias ExAgent.{Continuation, Jobs, Options, Store}
@@ -20,7 +23,7 @@ if Code.ensure_loaded?(Oban) do
     alias ExAgent.Jobs.Durable.Storage
     alias ExAgent.Jobs.Job
 
-    @enforce_keys [:namespace, :scope, :worker, :oban, :repo]
+    @enforce_keys [:namespace, :scope, :worker, :oban, :repo, :prefix]
     defstruct @enforce_keys
     @type t :: %__MODULE__{}
     @type definition_ref :: %{required(String.t()) => String.t()}
@@ -87,6 +90,10 @@ if Code.ensure_loaded?(Oban) do
     def new(worker, namespace, opts \\ []) do
       opts = Options.validate!(opts, "Jobs.Durable", oban: Oban)
 
+      bind(worker, namespace, Oban.config(opts[:oban]))
+    end
+
+    defp bind(worker, namespace, conf) do
       Options.check!(
         Record.text?(namespace) and not String.contains?(namespace, <<0>>),
         "Jobs.Durable",
@@ -96,13 +103,11 @@ if Code.ensure_loaded?(Oban) do
 
       Options.check!(
         is_atom(worker) and Code.ensure_loaded?(worker) and
-          function_exported?(worker, :resolve, 2) and function_exported?(worker, :new, 1),
+          function_exported?(worker, :resolve, 2) and function_exported?(worker, :new, 2),
         "Jobs.Durable",
         :worker,
         "a durable worker module"
       )
-
-      conf = Oban.config(opts[:oban])
 
       Options.check!(
         conf.repo.__adapter__() == Ecto.Adapters.Postgres and
@@ -117,8 +122,9 @@ if Code.ensure_loaded?(Oban) do
       %__MODULE__{
         worker: worker,
         namespace: namespace,
-        oban: opts[:oban],
+        oban: conf.name,
         repo: conf.repo,
+        prefix: conf.prefix,
         scope: "exagent-jobs-" <> digest
       }
     end
@@ -153,6 +159,8 @@ if Code.ensure_loaded?(Oban) do
     definition, prompt or budget returns `{:error, :conflict}`. Options are
     `:request_limit` (default 50), `:active_time_limit_ms` (default nil) and
     `:lease_ms` (default 60000). The job can only tighten the agent's limits.
+    A committed receipt remains readable during an Oban restart. A new delivery
+    requires the handle's configured Repo and prefix or returns `{:error, :unavailable}`.
     """
     @spec start(t(), String.t(), definition_ref(), String.t(), keyword()) ::
             {:ok, String.t()} | {:error, term()}
@@ -196,7 +204,7 @@ if Code.ensure_loaded?(Oban) do
         "lease_ms" => opts[:lease_ms]
       }
 
-      with {:ok, expires} <- expiry(id), :ok <- queue_available(h) do
+      with {:ok, expires} <- expiry(id), :ok <- Storage.fixed_repo(h) do
         h.repo.transact(fn ->
           case Storage.insert(h, id, spec, expires) do
             {:ok, :existing} -> {:ok, id}
@@ -218,32 +226,35 @@ if Code.ensure_loaded?(Oban) do
 
     defp expiry(_), do: {:error, :invalid_record_key}
 
-    # Inline execution inside the admission transaction cannot see the committed
-    # row from the independent C7 writer process. Exercise delivery with manual queues.
-    defp queue_available(h) do
-      if Oban.Config.get_engine(Oban.config(h.oban)) == Oban.Engines.Inline,
-        do: {:error, {:unsupported, :inline_delivery}},
-        else: :ok
-    end
-
     @doc "Enqueue a fresh read of an admitted job, e.g. after approval or recovery."
     @spec wake(t(), String.t()) :: {:ok, String.t()} | {:error, term()}
     def wake(h, id) do
-      with {:ok, _} <- expiry(id),
-           {:ok, row} <- Storage.read(h, id),
-           :ok <- queue_available(h) do
+      with {:ok, _} <- expiry(id), :ok <- Storage.fixed_repo(h) do
         h.repo.transact(fn ->
-          with {:ok, _} <- Storage.clear_hold(h, row), do: enqueue(h, id)
+          with {:ok, row} <- Storage.read(h, id, :lock),
+               {:ok, _} <- Storage.clear_hold(h, row),
+               do: enqueue(h, id)
         end)
       end
     end
 
     defp enqueue(h, id) do
-      changeset = h.worker.new(%{"namespace" => h.namespace, "job_id" => id})
+      # Use precisely the configuration checked here. Oban.insert(name, ...)
+      # would look up the name again after a possible supervisor replacement.
+      with {_, %{repo: repo, prefix: prefix, get_dynamic_repo: nil} = conf}
+           when repo == h.repo and prefix == h.prefix <- Oban.Registry.lookup(h.oban) do
+        if Oban.Config.get_engine(conf) == Oban.Engines.Inline do
+          {:error, {:unsupported, :inline_delivery}}
+        else
+          changeset = h.worker.new(%{"namespace" => h.namespace, "job_id" => id}, unique: false)
 
-      case Oban.insert(h.oban, changeset) do
-        {:ok, _} -> {:ok, id}
-        {:error, _} -> {:error, :unavailable}
+          case Oban.Engine.insert_job(conf, changeset, []) do
+            {:ok, %Oban.Job{conflict?: false}} -> {:ok, id}
+            _ -> {:error, :unavailable}
+          end
+        end
+      else
+        _ -> {:error, :unavailable}
       end
     end
 
@@ -359,23 +370,41 @@ if Code.ensure_loaded?(Oban) do
       if e["lease_until"] <= row.now, do: :recovery_required, else: :running
     end
 
-    defp public_status(s, row, _)
-         when s in [:pending, :approved, :ready] and row.expires <= row.now, do: :expiry_due
+    defp public_status(s, row, execution) when s in [:pending, :approved, :ready] do
+      cond do
+        expires_at(row, execution) <= row.now ->
+          :expiry_due
 
-    defp public_status(s, _, %{"progress" => %{"active_budget" => %{"remaining_ms" => 0}}})
-         when s in [:ready, :approved], do: :recovery_required
+        s != :pending and get_in(execution, ~w(progress active_budget remaining_ms)) == 0 ->
+          :recovery_required
+
+        true ->
+          s
+      end
+    end
 
     defp public_status(s, _, _), do: s
 
+    defp expires_at(row, execution) do
+      min(
+        row.expires,
+        min(execution["expires_at"] || row.expires, execution["deadline_at"] || row.expires)
+      )
+    end
+
     @doc false
     def perform(worker, %Oban.Job{conf: conf, args: %{"namespace" => namespace, "job_id" => id}}) do
-      h = new(worker, namespace, oban: conf.name)
+      h = bind(worker, namespace, conf)
 
       with {:ok, _} <- expiry(id),
+           false <- h.repo.in_transaction?(),
            {:ok, row} <- Storage.read(h, id),
            {:ok, status, record} <- inspect_run(h, row) do
         deliver(h, row, status, record)
       else
+        true ->
+          {:error, {:unsupported, :transactional_delivery}}
+
         {:error, reason} when reason in [:not_found, :invalid_record_key, :record_mismatch] ->
           {:cancel, reason}
 
@@ -421,8 +450,10 @@ if Code.ensure_loaded?(Oban) do
     defp deliver(_h, _row, status, _) when status in [:starting, :running], do: {:snooze, 5}
     defp deliver(_h, _row, status, _) when status in [:recovery_required, :blocked], do: :ok
 
-    defp deliver(_h, row, :pending, _),
-      do: {:snooze, min(86_400, max(1, div(row.expires - row.now + 999, 1000)))}
+    defp deliver(_h, row, :pending, record) do
+      remaining = expires_at(row, record["execution"]) - row.now
+      {:snooze, min(86_400, max(1, div(remaining + 999, 1000)))}
+    end
 
     defp deliver(h, row, :expiry_due, record) do
       case Continuation.decide(store(h), row.id, :expire,
@@ -457,6 +488,7 @@ if Code.ensure_loaded?(Oban) do
                  ])
              ),
            true <- ExAgent.Run.Config.leaf_options?(opts),
+           :ok <- ExAgent.Continuation.Delegation.check_agent_overflow(agent),
            {:ok, config} <-
              Writer.config(
                Map.merge(binding, %{
@@ -470,14 +502,17 @@ if Code.ensure_loaded?(Oban) do
                  job_result: true
                })
              ) do
+        opts = ExAgent.Run.Config.run_options!(Keyword.put(opts, :continuation, config))
+        agent = ExAgent.Run.Config.definition!(agent)
         limits = agent.usage_limits || %ExAgent.UsageLimits{}
         limit = min(limits.request_limit || row.spec["request_limit"], row.spec["request_limit"])
 
-        {:ok, %{agent | usage_limits: %{limits | request_limit: limit}},
-         Keyword.put(opts, :continuation, config)}
+        {:ok, %{agent | usage_limits: %{limits | request_limit: limit}}, opts}
       else
         _ -> {:error, :invalid_continuation_configuration}
       end
+    rescue
+      ArgumentError -> {:error, :invalid_continuation_configuration}
     end
 
     # Always re-read after runtime errors, including an ACK lost after a terminal CAS.
@@ -528,12 +563,12 @@ if Code.ensure_loaded?(Oban) do
               :ok ->
                 with {:ok, _} <- Storage.notice(h, row, "sending", "admitted"), do: :ok
 
-              {:error, reason} when reason in [:queue_full, :unavailable] ->
+              {:error, {:delivery_unconfirmed, _}} ->
+                with {:ok, _} <- Storage.notice(h, row, "sending", "unconfirmed"), do: :ok
+
+              {:error, reason} ->
                 with {:ok, _} <- Storage.notice(h, row, "sending", "pending"),
                      do: {:error, reason}
-
-              {:error, _} ->
-                with {:ok, _} <- Storage.notice(h, row, "sending", "unconfirmed"), do: :ok
             end
 
           {:ok, 0} ->
@@ -586,7 +621,8 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc """
-    Remove one expired admission after the execution has settled. C7 history
+    Erase one expired admission after the execution has settled, retaining its
+    scoped ID as a tombstone against clock rollback and stale submissions. C7 history
     follows its own pruning policy. An outstanding notice or uncertain effect
     preserves the receipt. A stale wake-up cannot recreate an admission.
     """
@@ -597,7 +633,7 @@ if Code.ensure_loaded?(Oban) do
            {:ok, status, _} <- inspect_run(h, row) do
         if status in [:expired, :succeeded, :failed, :denied, :cancelled] and
              row.notice in ["disabled", "admitted", "abandoned"] and row.expires <= row.now,
-           do: Storage.delete_expired(h, row),
+           do: Storage.prune_expired(h, row),
            else: {:error, :active_or_retained}
       end
     end

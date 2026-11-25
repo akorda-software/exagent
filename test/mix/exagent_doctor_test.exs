@@ -3,6 +3,8 @@ defmodule ExAgent.DoctorTest do
   alias ExAgent.{Conversations, Jobs, Mix.Doctor, Server, Store}
 
   defmodule FixtureRepo do
+    def query(sql, params, log: false, telemetry_event: nil), do: query(sql, params)
+
     def query(sql, [key]) do
       {observer, response} = Agent.get(__MODULE__, & &1)
       send(observer, {:query, sql, key})

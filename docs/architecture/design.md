@@ -1366,8 +1366,15 @@ transacción en el Repo PostgreSQL. La ejecución tiene ID, caducidad y presupue
 propios. Cada entrega lee el recibo y C7. Solo una reserva SQL puede iniciar
 un registro ausente; la creación exige también la valla `:absent`. La salida
 acotada se confirma con el terminal C7. El envío al Server tiene su propia
+
 reserva, porque un acuse perdido puede ocultar un turno ya admitido. `Durable.status/2` y
 `Durable.wait/3` consultan el estado confirmado. La espera directa usa milisegundos.
+
+reserva, porque un acuse perdido puede ocultar un turno ya admitido.
+El worker se ejecuta fuera de transacciones externas. Cada alta nueva y cada
+reactivación inserta una entrega en el Repo y prefijo del handle con la unicidad
+Oban desactivada. El menor plazo de C7 y del ID gobierna la espera. La poda
+borra el contenido y conserva la clave retirada para impedir su reutilización.
 
 *Jobs.* `start_link(name:, max_running: 8, max_finished: 256, max_result_bytes: 65_536 (≥256), timeout: 900_000)`.
 `start(jobs, name, fun/0, notify: fn job -> _ end, timeout:)` devuelve `{:ok, Job}` o
@@ -1787,6 +1794,31 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Capturar cualquier `:noproc` como ausencia permite reenviar después de que un propietario vivo reciba el comando y termine con ese motivo. Un catálogo de causas en cada consumidor pierde distinciones como fallo de transporte antes o después de iniciar el envío.
 - **Impacto y migración.** Sustituir manejadores de exit, `:client_not_running` y ausencia en stop por `:unavailable`. Para MCP, extraer la causa de la tupla y reconciliar antes de emitir otra llamada. Usar las opciones HTTP de `Client.start_link/1`. La firma de las tools y los registros 2.x se conservan.
 - **Evidencia.** `conversations_test.exs` suspende el propietario y cuenta invocaciones. Los tests MCP contrastan muerte antes y después del envío, códigos confirmados, stdio y HTTP por loopback, con estados durables de incertidumbre. La prueba generada verifica el aviso de montaje y el botón deshabilitado.
+
+### 2026-11-25 — Entrega, caducidad y retirada de IDs de Jobs durables
+
+- **Problema.** Un rollback tras avisar al Server permitió repetir el turno. La
+  unicidad Oban absorbía entregas de IDs distintos y reactivaciones. Ecto exponía
+  contenido en consultas de Jobs y C7. Un reinicio podía cambiar el Repo entre la
+  reserva y la inserción. La espera podía superar el plazo efectivo de aprobación.
+- **Decisión.** El worker rehúsa efectos en transacciones externas. El alta consulta
+  su recibo incluso con Oban parado y las inserciones usan la configuración
+  verificada del Repo y prefijo, con unicidad desactivada. C7 y el recibo
+  arbitran las entregas concurrentes. Las consultas con contenido suprimen log y
+  telemetría. La espera usa el menor plazo. Un rechazo explícito del Server
+  permite reintentar y una opción incompatible bloquea antes de gastar el arranque.
+  MCP verifica el requisito de bandeja antes de solicitar aprobación.
+- **Alternativas.** Exigir que el reloj PostgreSQL jamás retroceda tras podar
+  deja una vía para readmitir el ID. Se conserva una fila por clave retirada,
+  con el payload y el token vacíos, en la PK existente. Una tabla adicional
+  requeriría coordinar exclusiones entre tablas y una migración.
+- **Impacto y migración.** El host ejecuta el worker tras commit y conserva las
+  filas retiradas. El estado público de un ID podado sigue siendo `:not_found`.
+  Actualizar todos los workers antes de podar. No se pueden reconstruir marcas
+  para las filas eliminadas en previews anteriores sin un registro del host.
+- **Evidencia.** `durable_jobs_test.exs` comprueba rollback, entrega real,
+  pérdida de worker/acuse, rechazo, poda y plazos con PostgreSQL 17.4 local y
+  Oban manual. `mcp/server_test.exs` observa el rechazo antes del callback.
 
 ### 2026-11-25 — Rechazo del perfil Bedrock Converse con tools
 

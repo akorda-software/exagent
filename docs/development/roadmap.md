@@ -27,6 +27,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `published_continuation_restore_test.exs`.
 - **Valores públicos (ola 7).** Implementadas las invariantes de ModelSettings, Message y Server.Snapshot, las causas cerradas del lector de historial y las conversiones de mapas Eval. Event y Runtime.info proyectan el uso cualificado y descartan extensiones de payload en los campos anidados. Evidencia offline en `public_values_test.exs`, `event_stream_contract_test.exs` y `published_continuation_restore_test.exs`.
 - **Acuses de procesos y MCP (ola 7).** Implementados en Server, Conversations y MCP.Client. Las pruebas offline distinguen PID/nombre ausente, montaje suspendido y pérdida de acuse tras despacho, con llamada directa, tool y C7. La plantilla informa al visor y conserva el envío deshabilitado. Verificación de HTTP por loopback y restauración 2.x. La reconciliación remota requiere evidencia del host.
+- **Revisión de Jobs durables y deferral (ola 7).** Corregidos los nueve
+  hallazgos reproducidos en PostgreSQL 17.4 privado y MCP offline. Las pruebas
+  de Jobs cubren rollback, reinicio y cambio de Repo, unicidad, telemetría,
+  plazo C7, rechazo del Server y validación del resolver. La poda conserva
+  el ID frente a retrocesos del reloj. El host conserva y protege esas marcas.
 
 - **Tools en Bedrock Converse (ola 6).** Evaluación offline cerrada con rechazo
   del perfil en ReqLLM 1.31.0. `req_llm_bedrock_test.exs` verifica SigV4, ida

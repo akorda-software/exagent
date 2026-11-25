@@ -10,6 +10,8 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     def script(steps), do: Process.put({__MODULE__, :steps}, steps)
     def remaining, do: Process.get({__MODULE__, :steps}, [])
 
+    def query(sql, params, log: false, telemetry_event: nil), do: query(sql, params)
+
     def query(sql, params) do
       send(self(), {:sql, sql, params})
       [{match, result} | rest] = remaining()

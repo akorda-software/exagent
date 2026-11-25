@@ -12,8 +12,16 @@ defmodule ExAgent.DurableJobsTest do
     def up, do: Oban.Migration.up(prefix: "exagent_oban_test")
   end
 
+  defmodule OtherRepo do
+    use Ecto.Repo, otp_app: :exagent, adapter: Ecto.Adapters.Postgres
+  end
+
   defmodule Worker do
-    use ExAgent.Jobs.Durable, queue: :exagent_durable_test, max_attempts: 5
+    use ExAgent.Jobs.Durable,
+      queue: :exagent_durable_test,
+      max_attempts: 5,
+      unique: [period: 60]
+
     @impl ExAgent.Jobs.Durable
     def resolve(ns, ref) do
       %{owner: owner, mode: mode} = Agent.get(ExAgent.DurableJobsTest.Host, &Map.fetch!(&1, ns))
@@ -32,27 +40,57 @@ defmodule ExAgent.DurableJobsTest do
           end
         )
 
-      agent =
-        ExAgent.new(
-          model: %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "done"]},
-          tools: [tool]
-        )
+      script =
+        if mode == :hold_model do
+          [
+            fn _, _ ->
+              send(owner, :model_effect)
+              receive(do: (:release_model -> "done"))
+            end
+          ]
+        else
+          [{:tool_calls, [call]}, "done"]
+        end
+
+      agent = ExAgent.new(model: %ExAgent.Models.Test{script: script}, tools: [tool])
 
       codec = %{
         dump: fn m -> {:ok, %{"index" => m.index}} end,
         load: fn m, %{"index" => n} -> {:ok, %{m | index: n}} end
       }
 
-      opts = if mode == :approve, do: [permissions: Permissions.new!(default: :ask)], else: []
+      opts =
+        case mode do
+          :approve ->
+            [permissions: Permissions.new!(default: :ask)]
 
-      if mode == :tool,
-        do: Durable.tool(ref, tool, ref),
+          :deadline ->
+            [
+              permissions: Permissions.new!(default: :ask),
+              deadline: System.monotonic_time(:millisecond) + 1_500
+            ]
+
+          :callback ->
+            [approve: fn _ -> :approve end]
+
+          _ ->
+            []
+        end
+
+      if mode in [:tool, :callback],
+        do: Durable.tool(ref, tool, ref, opts),
         else:
           {:ok, agent, %{definition: ref, policy: ref, model_ref: ref, model_codec: codec}, opts}
     end
 
     @impl ExAgent.Jobs.Durable
     def server(ns, _id), do: Agent.get(ExAgent.DurableJobsTest.Host, &Map.fetch!(&1, ns).server)
+  end
+
+  defmodule WorkerUniqueByModule do
+    use ExAgent.Jobs.Durable, queue: :exagent_durable_test, unique: [fields: [:worker]]
+    @impl ExAgent.Jobs.Durable
+    defdelegate resolve(ns, ref), to: ExAgent.DurableJobsTest.Worker
   end
 
   test "IDs carry a fixed deadline and reject invalid TTLs before IO" do
@@ -117,13 +155,7 @@ defmodule ExAgent.DurableJobsTest do
           ns
         ])
 
-        rows =
-          TestRepo.query!("DELETE FROM exagent_jobs WHERE scope = $1 RETURNING id", [h.scope]).rows
-
-        for [id] <- rows do
-          {:ok, key} = ExAgent.RuntimeIdentity.key(h.scope, :agent, id)
-          TestRepo.query!("DELETE FROM exagent_snapshots WHERE key = $1", ["agent:" <> key])
-        end
+        clean_receipts(h)
       end)
 
       %{h: h, ns: ns, oban_opts: oban_opts}
@@ -154,6 +186,10 @@ defmodule ExAgent.DurableJobsTest do
       assert map_size(args) == 2
 
       stop_supervised!(@oban)
+      assert {:ok, ^id} = Durable.start(c.h, id, @ref, "private")
+      unavailable = Durable.new_id()
+      assert {:error, :unavailable} = Durable.start(c.h, unavailable, @ref, "new")
+      assert {:error, :not_found} = Durable.status(c.h, unavailable)
       start_supervised!({Oban, c.oban_opts}, id: @oban)
       waiter = Task.async(fn -> Durable.wait(c.h, id, 10_000) end)
       assert %{success: 1} = drain()
@@ -240,11 +276,52 @@ defmodule ExAgent.DurableJobsTest do
       refute_received :effect
     end
 
+    test "worker loss during the model request preserves one intent and spends its active reservation",
+         c do
+      mode(c, :hold_model)
+      id = Durable.new_id()
+
+      {:ok, ^id} =
+        Durable.start(c.h, id, @ref, "work", lease_ms: 700, active_time_limit_ms: 20_000)
+
+      {pid, monitor} = spawn_monitor(fn -> perform(c, id) end)
+      assert_receive :model_effect, 2_000
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+      store = Durable.store(c.h)
+      {:ok, run} = Continuation.get(store, id)
+
+      Process.sleep(
+        max(0, run.record["execution"]["lease_until"] - System.system_time(:millisecond) + 5)
+      )
+
+      assert :ok = perform(c, id)
+
+      assert {:ok, %{status: :uncertain}} =
+               Continuation.recover(store, id,
+                 record_id: run.record_id,
+                 revision: run.revision,
+                 operation_id: "model-worker-loss",
+                 actor: :host,
+                 authorize: fn _, _, _ -> {:ok, "operator"} end
+               )
+
+      assert :ok = perform(c, id)
+      assert {:ok, %{status: :recovery_required}} = Durable.status(c.h, id)
+      {:ok, state} = Continuation.get(store, id)
+      assert [%{kind: :model}] = state.effects
+
+      assert %{"limit_ms" => 20_000, "remaining_ms" => 0, "reserved_ms" => nil} =
+               get_in(state.record, ~w(execution progress active_budget))
+
+      refute_received :model_effect
+    end
+
     test "an approved delivery resumes the same budget and effects", c do
       mode(c, :approve)
       id = Durable.new_id()
       assert {:ok, ^id} = Durable.start(c.h, id, @ref, "review", active_time_limit_ms: 15_000)
-      drain()
+      assert %{snoozed: 1} = drain()
       assert {:ok, %{status: :pending}} = Durable.status(c.h, id)
       refute_received :effect
       store = Durable.store(c.h)
@@ -259,7 +336,7 @@ defmodule ExAgent.DurableJobsTest do
                )
 
       {:ok, ^id} = Durable.wake(c.h, id)
-      drain()
+      assert %{success: 1} = drain()
       assert {:ok, %{status: :succeeded, result: "done"}} = Durable.status(c.h, id)
       assert_receive :effect
       refute_received :effect
@@ -370,8 +447,204 @@ defmodule ExAgent.DurableJobsTest do
       assert {:error, :not_found} = Durable.status(c.h, id)
       assert %{success: 0} = drain()
     end
+
+    test "each distinct admission receives an executable first delivery", c do
+      h = Durable.new(WorkerUniqueByModule, c.ns, oban: @oban)
+      on_exit(fn -> clean_receipts(h) end)
+
+      for _ <- 1..2 do
+        id = Durable.new_id()
+        assert {:ok, ^id} = Durable.start(h, id, @ref, "work")
+      end
+
+      assert %{success: 2} = drain()
+      assert_received :effect
+      assert_received :effect
+    end
+
+    test "a drain inside an outer transaction cannot run a tool or admit a Server notice", c do
+      id = Durable.new_id()
+      {:ok, ^id} = Durable.start(c.h, id, @ref, "work")
+      server = Agent.get(__MODULE__.Host, &get_in(&1, [c.ns, :server]))
+      Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :server], __MODULE__.Absent))
+
+      assert {:error, :rollback} =
+               TestRepo.transact(fn ->
+                 assert {:error, {:unsupported, :transactional_delivery}} = perform(c, id)
+                 assert %{failure: 1} = drain()
+                 {:error, :rollback}
+               end)
+
+      assert {:ok, %{status: :queued}} = Durable.status(c.h, id)
+      refute_received :resolved
+      assert {:error, :unavailable} = perform(c, id)
+      assert_receive :effect
+      Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :server], server))
+
+      assert {:error, :rollback} =
+               TestRepo.transact(fn ->
+                 assert %{failure: 1} = drain()
+                 {:error, :rollback}
+               end)
+
+      refute_received :notified
+      assert %{success: 1} = drain()
+      assert_receive :notified
+      assert :ok = perform(c, id)
+      refute_received :effect
+      refute_received :notified
+    end
+
+    test "a handle cannot enqueue through a replacement instance on another Repo", c do
+      stop_supervised!(@oban)
+      opts = Keyword.take(TestRepo.config(), [:hostname, :port, :database, :username, :password])
+      start_supervised!({OtherRepo, opts})
+      start_supervised!({Oban, Keyword.put(c.oban_opts, :repo, OtherRepo)}, id: @oban)
+      id = Durable.new_id()
+
+      assert {:error, :rollback} =
+               TestRepo.transact(fn ->
+                 assert {:error, :unavailable} = Durable.start(c.h, id, @ref, "work")
+                 {:error, :rollback}
+               end)
+
+      assert {:error, :not_found} = Durable.status(c.h, id)
+      assert %{success: 0, cancelled: 0} = drain()
+    end
+
+    test "admissions and C7 reads and writes keep payloads out of Ecto query events", c do
+      marker = "synthetic-private-job-prompt"
+      tag = make_ref()
+      event = TestRepo.config()[:telemetry_prefix] ++ [:query]
+      :ok = :telemetry.attach(tag, event, &__MODULE__.observe_query/4, {self(), marker})
+      on_exit(fn -> :telemetry.detach(tag) end)
+      TestRepo.query!("SELECT $1::text", [marker], log: false)
+      assert_received :observed_payload
+      id = Durable.new_id()
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          {:ok, ^id} = Durable.start(c.h, id, @ref, marker)
+          assert %{success: 1} = drain()
+          assert {:ok, %{status: :succeeded}} = Durable.status(c.h, id)
+        end)
+
+      refute log =~ marker
+      refute_received :observed_payload
+    end
+
+    test "pending delivery observes the earlier C7 deadline for both status and wake-up", c do
+      mode(c, :deadline)
+      id = Durable.new_id()
+      {:ok, ^id} = Durable.start(c.h, id, @ref, "review")
+      assert {:snooze, seconds} = perform(c, id)
+      assert seconds in 1..2
+      store = Durable.store(c.h)
+      {:ok, run} = Continuation.get(store, id)
+      {:ok, [item]} = Continuation.pending(store, id)
+
+      Process.sleep(
+        max(0, run.record["execution"]["deadline_at"] - System.system_time(:millisecond) + 5)
+      )
+
+      assert {:error, :expired} =
+               Continuation.decide(store, item, :approve,
+                 actor: :host,
+                 authorize: fn _, _, _ -> {:ok, "host"} end
+               )
+
+      assert {:ok, %{status: :expiry_due}} = Durable.status(c.h, id)
+      assert {:snooze, 1} = perform(c, id)
+      assert {:ok, %{status: :expired}} = Durable.status(c.h, id)
+      refute_received :effect
+    end
+
+    test "a Server admission refusal leaves the notice available after correcting the limit", c do
+      server = Agent.get(__MODULE__.Host, &get_in(&1, [c.ns, :server]))
+
+      small =
+        start_supervised!(
+          {Server, agent: ExAgent.new(model: %ExAgent.Models.Test{}), max_input_bytes: 128},
+          id: :small
+        )
+
+      Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :server], small))
+      id = Durable.new_id()
+      {:ok, ^id} = Durable.start(c.h, id, @ref, "work")
+      assert {:error, _} = perform(c, id)
+      assert {:ok, %{status: :succeeded, notification: "pending"}} = Durable.status(c.h, id)
+      assert_received :effect
+      Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :server], server))
+      assert :ok = perform(c, id)
+      assert_receive :notified
+      assert {:ok, %{notification: "admitted"}} = Durable.status(c.h, id)
+      refute_received :effect
+    end
+
+    test "an incompatible approval callback holds the admission until its resolver is repaired",
+         c do
+      mode(c, :callback)
+      id = Durable.new_id()
+      {:ok, ^id} = Durable.start(c.h, id, @ref, "{}")
+      assert %{success: 1} = drain()
+      assert {:ok, %{status: :blocked}} = Durable.status(c.h, id)
+      assert {:error, :not_found} = Continuation.get(Durable.store(c.h), id)
+      mode(c, :tool)
+      {:ok, ^id} = Durable.wake(c.h, id)
+      assert %{success: 1} = drain()
+      assert_received :effect
+      refute_received :effect
+    end
+
+    test "pruning erases content and excludes the ID even while its embedded expiry is in the future",
+         c do
+      id = Durable.new_id()
+      {:ok, ^id} = Durable.start(c.h, id, @ref, "private")
+      # Expire the receipt in isolation to simulate a pruning clock ahead of the current clock.
+      TestRepo.query!("UPDATE exagent_jobs SET expires_at = 0 WHERE scope=$1 AND id=$2", [
+        c.h.scope,
+        id
+      ])
+
+      assert %{success: 1} = drain()
+      assert {:ok, 1} = Durable.prune(c.h, id)
+      assert {:error, :not_found} = Durable.status(c.h, id)
+      assert {:error, :expired} = Durable.start(c.h, id, @ref, "private")
+
+      assert [[0]] =
+               TestRepo.query!(
+                 "SELECT octet_length(spec) FROM exagent_jobs WHERE scope=$1 AND id=$2",
+                 [c.h.scope, id]
+               ).rows
+
+      assert %{success: 0} = drain()
+      refute_received :effect
+    end
   end
 
+  def observe_query(_, _, meta, {owner, marker}) do
+    if :binary.match(:erlang.term_to_binary({meta.params, meta.result}), marker) != :nomatch,
+      do: send(owner, :observed_payload)
+  end
+
+  defp perform(c, id),
+    do:
+      Worker.perform(%Oban.Job{
+        conf: Oban.config(@oban),
+        args: %{"namespace" => c.ns, "job_id" => id}
+      })
+
   defp mode(c, value), do: Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :mode], value))
+
+  defp clean_receipts(h) do
+    rows =
+      TestRepo.query!("DELETE FROM exagent_jobs WHERE scope = $1 RETURNING id", [h.scope]).rows
+
+    for [id] <- rows do
+      {:ok, key} = ExAgent.RuntimeIdentity.key(h.scope, :agent, id)
+      TestRepo.query!("DELETE FROM exagent_snapshots WHERE key = $1", ["agent:" <> key])
+    end
+  end
+
   defp drain, do: Oban.drain_queue(@oban, queue: :exagent_durable_test)
 end

@@ -48,10 +48,11 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    def read(h, id) do
+    def read(h, id, lock \\ nil) do
       sql = """
       SELECT token, spec, phase, notice, expires_at, #{@now}, starting_until, held_revision
-      FROM exagent_jobs WHERE scope = $1 AND id = $2
+      FROM exagent_jobs WHERE scope = $1 AND id = $2 AND phase <> 'pruned'
+      #{if lock == :lock, do: "FOR UPDATE"}
       """
 
       case query(h, sql, [h.scope, id]) do
@@ -109,11 +110,14 @@ if Code.ensure_loaded?(Oban) do
       update(h, row, "notice = $4", "notice = $5", [after_state, before])
     end
 
-    def delete_expired(h, row) do
-      sql =
-        "DELETE FROM exagent_jobs WHERE scope = $1 AND id = $2 AND token = $3 AND expires_at <= #{@now}"
-
-      with {:ok, %{num_rows: n}} <- query(h, sql, [h.scope, row.id, row.token]), do: {:ok, n}
+    def prune_expired(h, row) do
+      update(
+        h,
+        row,
+        "phase = 'pruned', spec = ''::bytea, token = '', starting_until = NULL, held_revision = NULL, notice = ''",
+        "expires_at <= #{@now}",
+        []
+      )
     end
 
     defp update(h, row, assignment, condition, args) do
@@ -125,12 +129,18 @@ if Code.ensure_loaded?(Oban) do
     end
 
     defp query(h, sql, args) do
-      case h.repo.query(sql, args, log: false) do
-        {:ok, _} = ok -> ok
-        {:error, _} -> {:error, :unavailable}
+      with :ok <- fixed_repo(h) do
+        case h.repo.query(sql, args, log: false, telemetry_event: nil) do
+          {:ok, _} = ok -> ok
+          {:error, _} -> {:error, :unavailable}
+        end
       end
     rescue
       DBConnection.ConnectionError -> {:error, :unavailable}
+    end
+
+    def fixed_repo(h) do
+      if h.repo.get_dynamic_repo() == h.repo, do: :ok, else: {:error, :unavailable}
     end
   end
 end

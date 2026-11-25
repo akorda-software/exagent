@@ -6,6 +6,8 @@ defmodule ExAgent.StoreRepoContractTest do
   # Script only the Repo result; the real Postgres adapter constructs SQL, keys
   # and JSON before reaching this boundary. Each test owns its process dictionary.
   defmodule Repo do
+    def query(sql, params, log: false, telemetry_event: nil), do: query(sql, params)
+
     def query(sql, params) do
       send(self(), {:repo_query, sql, params})
 

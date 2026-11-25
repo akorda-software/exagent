@@ -8,6 +8,8 @@ the normal Oban migrations, `ExAgent.Store.Postgres.migrate(MyApp.Repo)` and
 `execute(ExAgent.Jobs.Durable.migration_sql())`. The admission table and C7
 Store use the Repo's default schema. Use a fixed PostgreSQL Repo on every node,
 with Oban's normal persisted engine in production and `testing: :manual` in tests.
+Keep the Repo and Oban prefix stable. A cached handle returns `{:error, :unavailable}`
+when a new delivery would use a replacement instance on another Repo or prefix.
 
 ```elixir
 defmodule MyApp.MeasureWorker do
@@ -46,6 +48,8 @@ For an ordinary agent, the resolver returns
 These are the same trusted policy/model references and codec used by Frame3.
 The optional binding keys are `:rehydrate_tools` and `:max_checkpoint_bytes`.
 Run options are durable leaf options, including dependencies and permissions.
+Use C7 decisions for approval. A resolver that supplies an `:approve` callback
+leaves the job `:blocked` with its start reservation available for a corrected wake.
 The queue runs buffered agents. Live streams, workflow definitions, anonymous
 background functions and caller-owned execution scopes are outside this API.
 The resolver and optional `server(namespace, job_id)` lookup must be pure:
@@ -58,6 +62,16 @@ deduplicate concurrent submissions and retries, including after an ambiguous
 database reply. A changed prompt, version or budget conflicts. `start/5`
 also participates in an enclosing Repo transaction. It persists prompt text
 in the admission table; the Oban payload contains only the namespace and ID.
+Repeating a committed admission reads the existing receipt during an Oban
+restart. A new ID needs a running queue instance. Internal inserts disable
+Oban uniqueness for both starts and wakes. The receipt and C7 guard execution.
+Run workers and manual queue drains outside host transactions. Delivery inside
+a Repo transaction returns `{:error, {:unsupported, :transactional_delivery}}`
+before resolving the worker or sending a notice. Rollback of an enclosing
+transaction still removes its new admissions and wakes.
+The SQL adapters suppress Ecto query events and logging for receipt and snapshot
+payloads, including query results. Other host SQL and database logging use
+the host's own configuration.
 Apply the same access, logging and backup policies as for C7 history.
 
 Each job owns its request budget (50 by default), tightened by the agent's
@@ -74,7 +88,9 @@ stays spent after recovery. The default lease is 60 seconds.
 * For `:pending`, use `Continuation.pending(Durable.store(jobs), id)` and the
   usual authorized decision or deferred-result API. Enqueue `Durable.wake(jobs, id)`
   in the same host transaction as the decision. Each wake reads C7 before
-  work. A pending wake otherwise snoozes for up to a day or until expiry.
+  work. A pending wake otherwise snoozes for at most a day, shortened to the
+  earlier of the C7 deadline and ID expiry (rounded up to whole seconds).
+  At that boundary status becomes `:expiry_due` until a delivery records expiry.
 * For `:blocked`, inspect the deployed resolver, run configuration and budget,
   correct the cause, then wake the same ID. A fresh wake clears the hold and
   C7 rechecks its limits. For `:recovery_required`, inspect C7. Recover an
@@ -85,14 +101,17 @@ stays spent after recovery. The default lease is 60 seconds.
   then use `retire_start/2` after its lease. This closes the original admission.
 * Implement `server/2` to return a stable Server address for the host
   conversation, or nil to disable notification. A successful notice admits a
-  volatile Server turn with the job ID as request ID. A definitively unavailable
-  or full Server can be retried. A lost ACK or interrupted sender leaves
+  volatile Server turn with the job ID as request ID. An explicit refusal, such
+  as an input-size limit, restores `"pending"`. Correct the cause and wake the
+  same ID if queue retries have stopped. A lost ACK or interrupted sender leaves
   notification `"unconfirmed"` or `"sending"`. Inspect Server history and
   stop the sender before `reconcile_notice/3` with `:admitted` or `:abandon`.
   Neither operation dispatches another turn.
 * Use `prune/2` after the ID expires and the terminal notice settles, then
   apply normal C7 terminal pruning. Keep both receipts while recovery is open.
-  An already queued delivery whose admission was pruned cannot recreate it.
+  Pruning clears admission content and retains one compact row per retired
+  scoped ID. Keep those rows to prevent re-admission after database clock rollback.
+  Status then returns `:not_found`, and a new submission of the ID returns `:expired`.
   Schedule cleanup for your retained IDs and wake jobs after operational
   failures such as exhausting Oban attempts.
 

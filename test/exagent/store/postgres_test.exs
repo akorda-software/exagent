@@ -14,10 +14,10 @@ defmodule ExAgent.Store.PostgresTest do
   @store {ExAgent.Store.Postgres, @repo}
 
   defmodule ScanRepo do
-    def query(sql, params) do
+    def query(sql, params, opts) do
       send(self(), :scan_query)
 
-      with {:ok, result} <- ExAgent.TestRepo.query(sql, params) do
+      with {:ok, result} <- ExAgent.TestRepo.query(sql, params, opts) do
         for [key, data] <- result.rows do
           send(self(), {:scan_row, key, if(is_binary(data), do: byte_size(data), else: 0)})
         end

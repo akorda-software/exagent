@@ -110,8 +110,8 @@ defmodule ExAgent.MCP.Server.Tools do
          {:ok, effective} <- ToolExecution.decode_args(call),
          {:ok, effective} <- validate(tool, effective, call.args !== args, config),
          :ok <- Capabilities.check_tool_input(state, %{call | args: effective}),
-         :allow <- admit(tool, config, args, effective),
          :ok <- ToolExecution.check_deferral(tool, state),
+         :allow <- admit(tool, config, args, effective),
          true <- System.monotonic_time(:millisecond) < deadline do
       call = %{call | args: effective}
       Exchange.advance(config.progress)
