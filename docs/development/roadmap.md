@@ -187,7 +187,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1), F3.1–F3.4, F4 E1–E3 y prompt, y F5 implementados |
+| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1), F3.1–F3.4, F4 E1–E4 y prompt, y F5 implementados |
 | G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). G4 pendiente de autorización. |
 
 ### Revisión final de la candidata (2026-11-24)
@@ -970,7 +970,7 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   En main, `bin/check --partitions 9` pasó con 2.400 pruebas y 36 exclusiones.
   Pasaron ExDoc, enlaces, comparación byte a byte del TAR y aislamiento del
   paquete (`.exagent-local/checks/20261124T120146Z-1337631/`). Sigue F1.
-- **F4. Evals para CI.** E1–E3 y prompt implementados: cassette en Model, replay con guard, runner, informe v1 y gate de baseline. Evidencia offline: `test/exagent/eval_fixture_test.exs` y `test/exagent/eval_test.exs`. Quedan estadística pareada, `pass^k`, uso del juez, aviso de modelo compartido y calibración.
+- **F4. Evals para CI.** E1–E4 y prompt implementados: cassette en Model, replay con guard, runner, informe v1, gate de baseline y estadística pareada `beta_paired_v1` con `pass^k` (E4, 2026-11-25: el gate falla por `verdict` o regresión significativa; 7 sondas; `bin/check` 2556/73; design §12, «Estadística pareada y pass^k en Eval (F4 E4)»). Evidencia offline: `test/exagent/eval_fixture_test.exs`, `test/exagent/eval_test.exs` y `test/exagent/eval_statistics_test.exs`. Quedan uso del juez, aviso de modelo compartido y calibración.
 - **F5. Toolsets componibles.** `prefix/2`, `filter/2`, `rename/2` y
   `require_approval/2`, que resuelven los nombres duplicados entre servidores
   MCP (I:pydantic-ai 5). Implementado el suelo de aprobación y la identidad

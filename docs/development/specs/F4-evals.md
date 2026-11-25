@@ -296,3 +296,16 @@ cassette y simulación multiturno.
 - El uso reproducido se marca con su modo; nunca pasa por medido (desconocido ≠ cero).
 - Se aceptan las demás recomendaciones (emparejado estricto, redacción explícita sin heurística,
   juez con razonamiento solo en `Judge` en 3.0).
+
+## Entró en 3.0: E4 (2026-11-25)
+
+El titular pidió adelantar a 3.0 lo previsto para 3.1. E4 sigue §2.6 y §2.7 con estos ajustes:
+
+- La estadística se calcula sobre `report.results`, no sobre `summary`: un baseline leído con
+  `from_json/1` da el mismo juicio.
+- `significant_regressions` lleva `{name, before, after, probability}`; la probabilidad es exacta
+  (fracciones enteras) y se convierte a float al final.
+- `summary.reliability` es `%{k => %{pass_at_k, pass_hat_k}}` para `k` de 1 al menor número de
+  intentos de un caso.
+- El gate de `mix exagent.eval --baseline` falla con `verdict == :regressed` o alguna regresión
+  significativa; ya no con cualquier bajada puntual.

@@ -102,8 +102,11 @@ with `mix exagent.eval --record --save evals/baseline.json`. In CI run
 The task discovers `evals/**/*_eval.exs`; `--suite` and `--only` select suites
 and cases, `--repeat N` records several attempts and `--fixtures DIR` overrides
 `evals/fixtures`. Exit 1 means a failed gate: a pass rate below the threshold
-(1.0 by default) or a regression on a shared case unless you pass
-`--no-fail-on-regression`. Exit 2 means a configuration error, a missing or
+(1.0 by default) or, against the baseline, a comparison whose `verdict` is
+`:regressed` or that lists a `significant_regressions` entry, unless you pass
+`--no-fail-on-regression`. A single attempt that turns from pass to fail is not
+significant on its own, so record `--repeat 3` or more for a regression gate
+that can trip on one case. Exit 2 means a configuration error, a missing or
 unwritable cassette, a replay miss or a live request the replay guard denied, at
 any threshold.
 
@@ -308,6 +311,39 @@ assert is_number(delta) and delta >= 0.0
 The type check matters because Elixir evaluates `nil >= 0.0` as `true`. One case
 can regress while another improves by the same amount; to require every shared
 case to hold its pass rate, also assert `comparison.regressed == []`.
+
+### Tell a regression from noise
+
+`regressed` lists every drop, and with few attempts most drops are noise.
+`compare/2` also judges the change (`method: "beta_paired_v1"`). For each
+shared case, the passes `c` in `n` attempts give the posterior
+`Beta(1 + c, 1 + n - c)` in each report:
+
+- `pass_rate_delta_interval` is the 95% interval of the mean change over the
+  shared cases, and `verdict` reads it: `:regressed` when the whole interval
+  is below zero, `:improved` when it is above, `:inconclusive` otherwise and
+  `:no_common_cases` without shared names.
+- `significant_regressions` lists `{name, before, after, probability}` for each
+  case whose candidate is worse with probability at least 0.95, computed
+  exactly. One pass that becomes a failure with one attempt each gives 5/6;
+  three passes that become three failures give 69/70.
+- `changed_cases` names shared cases whose input, expectation or evaluators
+  changed: their comparison no longer measures the same thing.
+
+```elixir
+comparison = ExAgent.Eval.Report.compare(baseline, candidate)
+assert comparison.verdict != :regressed
+assert comparison.significant_regressions == []
+```
+
+A failed run is a failed attempt. The interval treats cases as independent and
+speaks about this fixed suite, not about every task your users will bring.
+
+With `repeat: n`, `report.summary.reliability[k]` holds the mean over cases of
+`pass_at_k` (at least one of `k` attempts passes) and `pass_hat_k` (all `k`
+pass, pass^k) for `k` from 1 to `n`. An agent at 90% per attempt can have a
+much lower pass^3: assert on `pass_hat_k` when every attempt must succeed.
+`ExAgent.Eval.Report.format/1` prints both at the largest `k`.
 
 See [Supported features and limits](support.md) for the supported configurations.
 

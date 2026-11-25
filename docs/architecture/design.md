@@ -1295,10 +1295,14 @@ recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fi
 `known_cost_cents`. `Report.summary` incluye `runs`, `passed`, `pass_rate`, `errors`,
 `grading_error_runs`, `all_skipped_runs`, `paused_runs`, `evaluators` (`scored`, `errors`,
 `mean`, `pass_rate`), `cases`, `duration_ms` (p50/p95/max), los tokens y su cobertura,
-`requests`/`request_coverage`, `tool_calls`/`tool_call_coverage`, `cost_cents` y
-`known_cost_cents`. `Report.compare/2` devuelve `regressed`, `improved`, `added`, `removed`,
-`pass_rate_delta`, `common_case_count` y `common_case_pass_rate_delta`. `Report.format/1` produce
-el texto de consola o CI.
+`requests`/`request_coverage`, `tool_calls`/`tool_call_coverage`, `cost_cents`,
+`known_cost_cents` y `reliability` (`%{k => %{pass_at_k, pass_hat_k}}`, media por caso para
+`k` de 1 al menor número de intentos). `Report.compare/2` devuelve `regressed`, `improved`,
+`added`, `removed`, `pass_rate_delta`, `common_case_count` y `common_case_pass_rate_delta`
+(cambios puntuales) y el juicio `beta_paired_v1`: `pass_rate_delta_interval`, `verdict`,
+`significant_regressions`, `changed_cases` y `method`. `Report.format/1` produce el texto de
+consola o CI. `mix exagent.eval --baseline` falla con un `verdict` `:regressed` o una regresión
+significativa, no con una bajada puntual.
 
 **Invariantes y guards.**
 - El uso del hijo se registra una sola vez, en el ledger de los ancestros. La tool delegada no devuelve uso. Motivo: evitar la doble suma.
@@ -1345,6 +1349,7 @@ el texto de consola o CI.
 - La selección de historial por paso (`:step`) pertenece a cada criterio, no al target. Motivo: no alterar la evidencia de los demás criterios.
 - Eval conserva `cost_cents` como total y `known_cost_cents` como subtotal tasado, sin volver a estimar.
 - `compare/2` recupera los aciertos enteros para que dos medias iguales den exactamente 0.
+- La estadística de `compare/2` es determinista: posterior `Beta(1 + c, 1 + n − c)` por caso, intervalo normal de la suma de diferencias de casos independientes y `P(p_cand < p_base)` exacta con fracciones enteras; un error cuenta como fallo. Sin muestreo ni dependencias.
 - Un run pausado se cuenta en `paused_runs` y la política de aprobación decide si pasa; Eval guarda su `continuation_id`.
 
 **Límites conocidos.**
@@ -1531,6 +1536,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Estadística pareada y pass^k en Eval (F4 E4)
+- **Problema:** `compare/2` y el gate de `mix exagent.eval --baseline` trataban cualquier bajada puntual como regresión: con un intento por caso, el ruido del modelo hacía fallar CI. `repeat` solo promediaba y no había `pass^k`.
+- **Decisión:** método `beta_paired_v1` sobre los resultados (no sobre `summary`), así un informe de `from_json/1` da el mismo juicio. Por caso común, posterior `Beta(1 + c, 1 + n − c)`; `pass_rate_delta_interval` es el intervalo del 95 % de la media de las diferencias de medias posteriores (aproximación normal, casos independientes, recortado a [−1, 1]); `verdict` es `:regressed` si el intervalo queda bajo cero, `:improved` si queda sobre cero, `:no_common_cases` sin casos comunes y `:inconclusive` en otro caso. `significant_regressions` lista `{name, before, after, probability}` con `P(p_cand < p_base) ≥ 0.95`, calculada exacta con fracciones enteras (forma cerrada de Evan Miller con una recurrencia por término). `changed_cases` nombra los casos comunes con distinto digest. `summary.reliability` da `pass_at_k` y `pass_hat_k` (τ-bench) medios por caso para `k` de 1 al menor número de intentos. Un run fallido es un intento fallido. El gate de baseline falla con `verdict` `:regressed` o alguna regresión significativa; `regressed`/`improved` siguen siendo cambios puntuales.
+- **Alternativas:** IC t o CLT sobre tasas (falla en 0/1 con n pequeño); bootstrap o Monte Carlo (no deterministas sin semilla); seguir con el gate puntual (el problema de partida); un gate por un único caso con un umbral configurable (sin consumidor; `--min-pass-rate` cubre el nivel absoluto).
+- **Impacto y migración:** `compare/2` y `summary` ganan claves (mapas aditivos en memoria; el formato `exagent.eval_report` v1 no cambia, porque `summary` se recalcula al leer). Cambia el gate de `mix exagent.eval`, nuevo en 3.0: un 1→0 con un intento ya no da salida 1 por sí solo; la guía recomienda `--repeat 3` o más para un gate sensible a un caso. `format/1` añade una línea de fiabilidad con más de un intento.
+- **Evidencia:** `eval_statistics_test.exs`: 5/6, 69/70 y 1/6 exactos; 1→0 con n = 1 es `:inconclusive` con el intervalo exacto; 20 casos 5/5→0/5 dan `:regressed` y lo inverso `:improved`; un único caso 3/3→0/3 entre 30 estables se nombra significativo con un `verdict` inconcluso; `changed_cases`; tabla de `pass_at_k`/`pass_hat_k` con un error como fallo. `eval_fixture_test.exs`: el runner sale con 1 ante 5/5→0/5 y con 0 ante 1/1→0/1. Siete sondas (un término de más, gate puntual, sin la varianza del candidato, fórmulas cruzadas, sin `changed_cases`, veredicto por la media y error como acierto) hacen fallar sus pruebas. `bin/check --partitions 9`: 2556 pruebas, 73 exclusiones, todos los pasos en verde.
 
 ### 2026-11-25 — Salida prompted (K7)
 - **Problema:** un struct Ecto exigía tools (`:tool`) o decodificación restringida (`:native`). Gemini no tiene native en 3.0, OpenRouter tampoco, y `:text_v1` no tiene ni tools ni native: esos modelos no podían devolver salida estructurada. K7 dejaba `:prompted` para 3.x.

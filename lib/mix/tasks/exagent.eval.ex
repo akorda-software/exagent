@@ -6,8 +6,10 @@ defmodule Mix.Tasks.Exagent.Eval do
   --record-missing explicitly to write cassettes. See the testing guide.
 
   Exit codes: 0 when every gate passes; 1 when the pass rate is below
-  `--min-pass-rate` (default 1.0) or a shared case regressed against
-  `--baseline`; 2 for a configuration error, a missing, unreadable or unwritten
+  `--min-pass-rate` (default 1.0) or, against `--baseline`, the comparison's
+  `verdict` is `:regressed` or a shared case regressed significantly (see
+  `ExAgent.Eval.Report.compare/2`; `--no-fail-on-regression` disables this
+  gate); 2 for a configuration error, a missing, unreadable or unwritten
   cassette, a replay miss (also inside an approval, output or grading review)
   or a live model request the replay guard denied.
   """
@@ -96,7 +98,7 @@ defmodule Mix.Tasks.Exagent.Eval do
 
       regression =
         baseline && Keyword.get(opts, :fail_on_regression, true) &&
-          Report.compare(baseline, report).regressed != []
+          regressed?(Report.compare(baseline, report))
 
       denied = Fixture.denials() - denials
 
@@ -235,4 +237,8 @@ defmodule Mix.Tasks.Exagent.Eval do
       "<testsuite tests=\"#{report.summary.runs}\" failures=\"#{report.summary.runs - report.summary.passed}\">#{Enum.join(cases)}</testsuite>"
     )
   end
+
+  # A point drop is noise until the paired comparison supports it.
+  defp regressed?(comparison),
+    do: comparison.verdict == :regressed or comparison.significant_regressions != []
 end

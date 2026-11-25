@@ -777,7 +777,8 @@ defmodule ExAgent.EvalTest do
     for {repeat, cents} <- [{1, 0.002}, {2, 0.004}] do
       report = Eval.run(agent, cases, repeat: repeat, run_opts: [estimate_cost: price])
       assert report.summary.cost_cents == cents
-      assert String.ends_with?(Report.format(report), ", #{cents} cents")
+      [header | _] = String.split(Report.format(report), "\n")
+      assert String.ends_with?(header, ", #{cents} cents")
     end
 
     for {cost, display} <- [{9_007_199_254_740_993, "9007199254740993"}, {12.345, "12.35"}] do

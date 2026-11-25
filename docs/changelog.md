@@ -295,6 +295,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   or nested replay miss. `--baseline` works in a fresh VM,
   `Report.to_json/2` accepts `reasons: false`, and the reasoning judge
   tolerates Markdown emphasis, case and a final period.
+- `Eval.Report.compare/2` judges a change with paired Beta statistics
+  (`method: "beta_paired_v1"`): `pass_rate_delta_interval`, `verdict`
+  (`:improved`, `:regressed`, `:inconclusive` or `:no_common_cases`),
+  `significant_regressions` (exact `P(p_candidate < p_base) >= 0.95`) and
+  `changed_cases`. `regressed` and `improved` keep listing point changes.
+  `summary.reliability` adds `pass_at_k` and `pass_hat_k` (pass^k) for each
+  `k` up to the attempts per case. The `mix exagent.eval --baseline` gate now
+  fails on a `:regressed` verdict or a significant regression, not on any
+  point drop: a single attempt that turns from pass to fail no longer exits 1
+  by itself, so record `--repeat 3` or more for a gate that can trip on one case.
 
 ## [2.3.0]
 

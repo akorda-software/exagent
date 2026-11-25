@@ -248,16 +248,20 @@ defmodule ExAgent.EvalFixtureTest do
       end
 
       assert runner.([]) == 2
-      assert runner.(["--record", "--allow-ci-record", "--save", "base.json"]) == 0
-      assert runner.(["--baseline", "base.json", "--format", "junit"]) == 0
+      assert runner.(["--record", "--allow-ci-record", "--save", "once.json"]) == 0
+      five = ["--repeat", "5"]
+      assert runner.(["--record", "--allow-ci-record", "--save", "base.json"] ++ five) == 0
+      assert runner.(["--baseline", "base.json", "--format", "junit"] ++ five) == 0
       Process.put(:verdict, "VERDICT: FAIL")
-      assert runner.(["--record", "--allow-ci-record", "--min-pass-rate", "0.0"]) == 0
-      assert runner.(["--baseline", "base.json", "--min-pass-rate", "0.0"]) == 1
+      assert runner.(["--record", "--allow-ci-record", "--min-pass-rate", "0.0"] ++ five) == 0
+      # 5/5 to 0/5 is a significant regression; 1/1 to 0/1 is not.
+      assert runner.(["--baseline", "base.json", "--min-pass-rate", "0.0"] ++ five) == 1
+      assert runner.(["--baseline", "once.json", "--min-pass-rate", "0.0"]) == 0
       assert runner.(["--min-pass-rate", "0.9"]) == 1
       assert runner.(["--min-pass-rate", "0.0"]) == 0
       [path] = Path.wildcard("evals/fixtures/*.json")
       doc = Jason.decode!(File.read!(path))
-      [row] = doc["attempts"]
+      [row | _] = doc["attempts"]
       File.write!(path, Jason.encode!(%{doc | "attempts" => [%{row | "grading" => []}]}))
       assert runner.(["--min-pass-rate", "0.0", "--save", "missing.json"]) == 2
       assert {:ok, report} = File.read!("missing.json") |> Jason.decode!() |> Report.from_json()

@@ -34,6 +34,14 @@ defmodule ExAgent.Eval.Report do
   `summary.paused_runs` counts attempts that returned successfully with status
   `:paused`. Their evaluators can score whether the pause was expected.
 
+  `summary.reliability` maps each `k` from 1 to the fewest attempts of any
+  case (`:repeat` for `ExAgent.Eval.run/3`) to the mean over cases of
+  `pass_at_k`, the chance that at least one of `k` attempts passes
+  (`1 - C(n - c, k) / C(n, k)`), and `pass_hat_k` (pass^k), the chance that
+  all `k` pass (`C(c, k) / C(n, k)`), for a case with `c` passes in `n`
+  attempts. A failed run counts as a failed attempt. It is empty for an
+  empty suite.
+
   `summary.token_coverage` qualifies the input and output subtotals separately.
   `:complete` means every run supplied that dimension, `:partial` means only
   a subtotal is known, and `:unknown` means no count was available.
@@ -44,7 +52,7 @@ defmodule ExAgent.Eval.Report do
   individual coverage was unknown.
   """
 
-  alias ExAgent.Eval.Result
+  alias ExAgent.Eval.{Result, Statistics}
 
   defstruct results: [],
             summary: %{},
@@ -128,6 +136,7 @@ defmodule ExAgent.Eval.Report do
       grading_error_runs: grading_error_runs(results),
       all_skipped_runs: all_skipped_runs(results),
       paused_runs: Enum.count(results, &paused?/1),
+      reliability: Statistics.reliability(Statistics.counts(results)),
       evaluators: evaluators(results),
       cases:
         results
@@ -257,6 +266,24 @@ defmodule ExAgent.Eval.Report do
   the final division, so equal averages give an exact zero.
   It is nil when `common_case_count` is zero. Keep the input, expectations and
   evaluators for each name comparable across experiments.
+
+  `regressed` and `improved` list point changes, which noise alone produces.
+  The judgement is `verdict` (`method: "beta_paired_v1"`). Each shared case
+  with `c` passes in `n` attempts has the posterior
+  `Beta(1 + c, 1 + n - c)` in each report. `pass_rate_delta_interval` is the
+  95% interval `{low, high}` of the mean change in those posterior means over
+  the shared cases (normal approximation of a sum of independent cases;
+  `nil` without shared cases). `verdict` is `:regressed` when `high < 0`,
+  `:improved` when `low > 0`, `:no_common_cases` without shared cases and
+  `:inconclusive` otherwise. `significant_regressions` lists, as
+  `{name, before, after, probability}`, the shared cases whose candidate is
+  worse with posterior probability `P(p_candidate < p_base) >= 0.95`,
+  computed exactly: a single pass that becomes a failure with one attempt
+  each gives 5/6 and is not significant. A failed run counts as a failed
+  attempt. `changed_cases` names the shared cases whose digest (input,
+  expectation and evaluators) differs between the reports: they are compared,
+  but they no longer measure the same thing. The inference is about this
+  fixed suite, not about the population of tasks it samples.
   """
   @spec compare(t(), t()) :: %{
           regressed: [{String.t(), float(), float()}],
@@ -265,15 +292,29 @@ defmodule ExAgent.Eval.Report do
           removed: [String.t()],
           pass_rate_delta: float(),
           common_case_count: non_neg_integer(),
-          common_case_pass_rate_delta: float() | nil
+          common_case_pass_rate_delta: float() | nil,
+          pass_rate_delta_interval: {float(), float()} | nil,
+          verdict: :improved | :regressed | :inconclusive | :no_common_cases,
+          significant_regressions: [{String.t(), float(), float(), float()}],
+          changed_cases: [String.t()],
+          method: String.t()
         }
-  def compare(%__MODULE__{summary: base}, %__MODULE__{summary: candidate}) do
+  def compare(%__MODULE__{summary: base} = before, %__MODULE__{summary: candidate} = later) do
     shared =
       for {name, before_rate} <- base.cases,
           Map.has_key?(candidate.cases, name),
           do: {name, before_rate, Map.fetch!(candidate.cases, name)}
 
     count = length(shared)
+    base_counts = Statistics.counts(before.results)
+    candidate_counts = Statistics.counts(later.results)
+
+    pairs =
+      for {name, b, a} <- shared,
+          Map.has_key?(base_counts, name) and Map.has_key?(candidate_counts, name),
+          do: {name, b, a, Map.fetch!(base_counts, name), Map.fetch!(candidate_counts, name)}
+
+    interval = pairs |> Enum.map(fn {_, _, _, b, c} -> {b, c} end) |> Statistics.delta_interval()
 
     %{
       regressed: shared |> Enum.filter(fn {_, b, a} -> a < b end) |> Enum.sort(),
@@ -282,8 +323,38 @@ defmodule ExAgent.Eval.Report do
       removed: Enum.sort(Map.keys(base.cases) -- Map.keys(candidate.cases)),
       pass_rate_delta: candidate.pass_rate - base.pass_rate,
       common_case_count: count,
-      common_case_pass_rate_delta: common_delta(shared, count, base, candidate)
+      common_case_pass_rate_delta: common_delta(shared, count, base, candidate),
+      pass_rate_delta_interval: interval,
+      verdict: verdict(interval),
+      significant_regressions: significant_regressions(pairs),
+      changed_cases: changed_cases(before.cases, later.cases, shared),
+      method: "beta_paired_v1"
     }
+  end
+
+  defp verdict(nil), do: :no_common_cases
+  defp verdict({_low, high}) when high < 0, do: :regressed
+  defp verdict({low, _high}) when low > 0, do: :improved
+  defp verdict(_interval), do: :inconclusive
+
+  defp significant_regressions(pairs) do
+    for {name, b, a, base, candidate} <- Enum.sort(pairs),
+        {num, den} = probability = Statistics.regression_probability(base, candidate),
+        Statistics.significant?(probability),
+        do: {name, b, a, num / den}
+  end
+
+  defp changed_cases(before, later, shared) do
+    digests = Map.new(before, &{&1.name, &1.digest})
+    names = MapSet.new(shared, &elem(&1, 0))
+
+    changed =
+      for %{name: name, digest: digest} <- later,
+          MapSet.member?(names, name),
+          Map.has_key?(digests, name) and Map.fetch!(digests, name) != digest,
+          do: name
+
+    Enum.sort(changed)
   end
 
   defp common_delta([], 0, _base, _candidate), do: nil
@@ -379,6 +450,7 @@ defmodule ExAgent.Eval.Report do
 
     Enum.join(
       [header] ++
+        reliability_lines(s) ++
         pause_lines ++
         if(skipped > 0, do: ["Runs where every evaluator skipped: #{skipped}"], else: []) ++
         skipped_evaluation_lines(results) ++
@@ -387,6 +459,15 @@ defmodule ExAgent.Eval.Report do
     )
     |> String.replace_invalid()
   end
+
+  # pass@k and pass^k at the largest k, once a case has several attempts.
+  defp reliability_lines(%{reliability: reliability}) when map_size(reliability) > 1 do
+    k = reliability |> Map.keys() |> Enum.max()
+    %{pass_at_k: at, pass_hat_k: hat} = Map.fetch!(reliability, k)
+    ["Reliability over #{k} attempts: pass@#{k} #{percent(at)}, pass^#{k} #{percent(hat)}"]
+  end
+
+  defp reliability_lines(_summary), do: []
 
   defp format_grading_errors(%{grading_error_runs: count}) when count > 0,
     do: ", runs with grading errors: #{count}"
