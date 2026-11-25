@@ -47,6 +47,82 @@ defmodule ExAgent.Store.Scope do
     end
   end
 
+  def headers({mod, config} = store, namespace, query) do
+    with {:ok, {limit, cursor}} <- ExAgent.Continuation.Storage.scan_query(query),
+         {:ok, after_key} <- decode_cursor(cursor, store, namespace),
+         true <- Code.ensure_loaded?(mod) and function_exported?(mod, :list_agent_headers, 4),
+         {:ok, rows} <-
+           Store.protect(
+             fn -> mod.list_agent_headers(config, namespace, after_key, limit + 1) end,
+             :load
+           ) do
+      header_page(rows, limit, after_key, store, namespace)
+    else
+      false -> {:error, :unsupported_store_capability}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp header_page(rows, limit, after_key, store, namespace)
+       when is_list(rows) and length(rows) <= limit + 1 do
+    {current, rest} = Enum.split(rows, limit)
+
+    with true <- ordered_headers?(rows, after_key),
+         {:ok, items} <- Inventory.collect(current, &logical_header(&1, namespace)) do
+      cursor =
+        if rest != [] do
+          id = List.last(current).agent_id
+          Base.url_encode64(cursor_digest(store, namespace, id) <> id, padding: false)
+        end
+
+      {:ok, %{items: items, cursor: cursor}}
+    else
+      false -> {:error, :invalid_store_return}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp header_page(_, _, _, _, _), do: {:error, :invalid_store_return}
+
+  defp ordered_headers?([], _), do: true
+
+  defp ordered_headers?([%{agent_id: id} | rest], previous)
+       when is_binary(id) and (is_nil(previous) or id > previous),
+       do: ordered_headers?(rest, id)
+
+  defp ordered_headers?(_, _), do: false
+
+  defp logical_header(%{agent_id: key, revision: revision, updated_at: %DateTime{} = date}, ns)
+       when is_integer(revision) and revision >= 0 do
+    with {:ok, id} <- Inventory.logical_id(ns, key),
+         true <- String.valid?(id) do
+      {:ok, %{agent_id: id, revision: revision, updated_at: date}}
+    else
+      _ -> {:error, :invalid_store_return}
+    end
+  end
+
+  defp logical_header(_, _), do: {:error, :invalid_store_return}
+
+  defp decode_cursor(nil, _, _), do: {:ok, nil}
+
+  defp decode_cursor(cursor, store, namespace) do
+    with {:ok, <<digest::binary-size(32), id::binary>>} <-
+           Base.url_decode64(cursor, padding: false),
+         true <- digest == cursor_digest(store, namespace, id) do
+      {:ok, id}
+    else
+      _ -> {:error, :invalid_scan}
+    end
+  end
+
+  defp cursor_digest(store, namespace, id),
+    do:
+      :crypto.hash(
+        :sha256,
+        :erlang.term_to_binary({:agent_headers_v1, store, namespace, id}, [:deterministic])
+      )
+
   defp load_listed(store, namespace, %Snapshot{agent_id: key} = row) do
     with {:ok, id} <- Inventory.logical_id(namespace, key),
          {:ok, validated} <- Snapshot.validate(row, key) do

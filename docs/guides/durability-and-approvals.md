@@ -53,6 +53,49 @@ requested namespace. An empty successful list confirms that it has no agent
 snapshots. A backend failure or unreadable snapshot returns `{:error, reason}`.
 Valid continuation records belong to the continuation inventory.
 
+### Browse conversation headers
+
+Use the namespace from the authorized host scope. Each item contains the
+logical agent ID, snapshot revision and UTC store update time. Load the body
+only when a reader opens that conversation.
+
+```elixir
+alias ExAgent.Store
+store = Store.scoped(:ets, "docs-workspace")
+{:ok, %{items: headers, cursor: cursor}} = Store.list_agent_headers(store, %{limit: 20})
+if cursor, do: Store.list_agent_headers(store, %{limit: 20, after: cursor})
+for %{agent_id: id} <- Enum.take(headers, 1), do: Store.load_agent_snapshot(store, id)
+```
+
+Keep each opaque cursor with the same store descriptor and namespace. The
+default page size is 50, with an allowed range of 1–100. A nil cursor ends the
+scan. It seeks by physical ID in ascending byte order, so deleting the boundary
+row still allows the next page. A scan across requests sees concurrent updates
+and can miss a new ID inserted before the cursor. A cursor grants no access.
+On `{:error, reason}`, report the failed read. A malformed cursor or limit
+returns `:invalid_scan`. Custom adapters may implement the optional
+`list_agent_headers/4` callback. Unmanaged ETS tables and adapters without it
+return `:unsupported_store_capability`.
+
+The supervised ETS owner updates a private ordered index when it accepts a
+snapshot mutation. Write through the Store API. PostgreSQL maintains its
+projection on the same database row, including writes from the older SQL
+adapter. Its page query selects only the key, revision and timestamp, with one
+lookahead row. Sessions and continuation envelopes have their own APIs. The
+full inventory and point reads still decode the snapshot and verify its ID.
+Apply [schema migration 2](migration.md#postgresql-snapshot-headers) before
+using the page API on an existing table.
+
+With eight snapshots each containing a 512 × 512 grayscale PNG, requesting
+two headers transferred 201 bytes of PostgreSQL result fields, including the
+lookahead, compared with 2,811,064 bytes for the full inventory. The fresh
+reader retained 4,352 bytes versus 2,839,584 on PostgreSQL and 6,112 versus
+2,839,472 on ETS. These figures count process memory plus distinct referenced
+off-heap binaries after GC with the result live. They exclude database and ETS
+storage, peak memory and transport framing. Reproduce with
+`EXAGENT_HEADER_PROBE=1 mix test test/exagent/store/headers_test.exs` and the
+test Repo connected to a local PostgreSQL database.
+
 For a custom backend, implement the snapshot callbacks of `ExAgent.Store` and
 use the ID each callback receives verbatim as its identifier. A scoped store
 encodes the namespace in that ID. Atomic continuations need the bundled ETS or

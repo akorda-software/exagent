@@ -520,6 +520,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- Browse scoped conversation metadata with `Store.list_agent_headers/2`.
+  Supervised ETS and PostgreSQL return bounded pages of IDs, revisions and
+  update times without loading histories. Existing custom stores may implement
+  the optional callback. Apply PostgreSQL schema migration 2 before using the
+  page API. It indexes existing rows and preserves the full integrity inventory.
+  [Migration](guides/migration.md#postgresql-snapshot-headers)
+
 - **Breaking** — `Store.list_agent_snapshots/1` and its adapter callback now
   return `{:ok, snapshots} | {:error, reason}`. Unwrap the list before
   enumerating, and propagate query or decoding failures in custom adapters.

@@ -78,6 +78,22 @@ defmodule ExAgent.Store do
   """
   @callback list_agent_snapshots(config :: term()) :: {:ok, [agent_snapshot()]} | {:error, term()}
 
+  @type agent_header :: %{
+          agent_id: String.t(),
+          revision: non_neg_integer(),
+          updated_at: DateTime.t()
+        }
+  @type header_page :: %{items: [agent_header()], cursor: binary() | nil}
+
+  @doc """
+  Optional body-free read. Return at most `count` agent headers from the requested
+  namespace in ascending **physical ID byte order**, strictly after the supplied
+  physical ID (nil starts the scan). Include the physical ID in each header.
+  Omit continuations and internal records. Return a tagged backend error on failure.
+  """
+  @callback list_agent_headers(term(), String.t() | nil, String.t() | nil, pos_integer()) ::
+              {:ok, [agent_header()]} | {:error, term()}
+
   @doc "Delete an agent snapshot by `agent_id`."
   @callback delete_agent_snapshot(config :: term(), agent_id :: String.t()) ::
               :ok | {:error, term()}
@@ -95,6 +111,7 @@ defmodule ExAgent.Store do
               :ok | {:error, term()}
 
   @optional_callbacks [
+    list_agent_headers: 4,
     save_session_snapshot: 2,
     load_session_snapshot: 2,
     delete_session_snapshot: 2,
@@ -334,6 +351,24 @@ defmodule ExAgent.Store do
 
   def list_agent_snapshots({_mod, _config} = store),
     do: protect(fn -> Scope.list(store, nil) end, :load)
+
+  @doc """
+  Page agent IDs, revisions and store update times without reading histories.
+  Use `%{limit: 1..100, after: cursor}`; the default limit is 50. Pass the opaque
+  cursor back to the same store and namespace until it is nil. Rows follow
+  physical key order. Changes between pages are visible.
+
+  Returns `{:ok, %{items: headers, cursor: cursor_or_nil}}` or `{:error, reason}`.
+  A store without this optional read returns `:unsupported_store_capability`.
+  Use `list_agent_snapshots/1` for a full integrity check.
+  """
+  @spec list_agent_headers(t(), map()) :: {:ok, header_page()} | {:error, term()}
+  def list_agent_headers(store, query \\ %{})
+
+  def list_agent_headers(%Scope{store: store, namespace: namespace}, query),
+    do: Scope.headers(store, namespace, query)
+
+  def list_agent_headers({_mod, _config} = store, query), do: Scope.headers(store, nil, query)
 
   @doc "Delete an agent snapshot via the resolved tuple."
   @spec delete_agent_snapshot(t(), String.t()) :: :ok | {:error, term()}

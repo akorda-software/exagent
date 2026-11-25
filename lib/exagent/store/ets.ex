@@ -59,7 +59,8 @@ defmodule ExAgent.Store.ETS do
   @impl true
   def init(table) do
     :ets.new(table, [:ordered_set, :public, :named_table])
-    {:ok, table}
+    headers = :ets.new(:agent_headers, [:ordered_set, :private])
+    {:ok, {table, headers}}
   end
 
   # ---------------------------------------------------------------------------
@@ -69,7 +70,7 @@ defmodule ExAgent.Store.ETS do
   @impl true
   def save_agent_snapshot(table, %Snapshot{} = snap) do
     with {:ok, binary} <- Storage.encode_snapshot(snap),
-         do: legacy_write(table, {:agent, snap.agent_id}, binary)
+         do: legacy_write(table, {:agent, snap.agent_id}, binary, snap.revision)
   end
 
   @impl true
@@ -122,6 +123,24 @@ defmodule ExAgent.Store.ETS do
   defp inventory_guards(namespace, key) do
     prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace)
     [{:"=:=", {:binary_part, key, 0, byte_size(prefix)}, prefix}]
+  end
+
+  @impl true
+  def list_agent_headers(table, namespace, after_key, count) when count in 1..101 do
+    case :ets.info(table, :owner) do
+      :undefined ->
+        {:error, :unavailable}
+
+      _ ->
+        case record_owner(table) do
+          nil -> {:error, :unsupported_store_capability}
+          owner -> GenServer.call(owner, {:headers, namespace, after_key, count})
+        end
+    end
+  rescue
+    ArgumentError -> {:error, :unavailable}
+  catch
+    :exit, _ -> {:error, :unavailable}
   end
 
   @impl true
@@ -195,10 +214,10 @@ defmodule ExAgent.Store.ETS do
   # do not gain atomic continuation capabilities without our serialized owner.
   # Compare-and-swap preserves their snapshot API without a check/write gap that
   # could overwrite a record inserted through a different configuration.
-  defp legacy_write(table, key, bytes) do
+  defp legacy_write(table, key, bytes, revision \\ nil) do
     case record_owner(table) do
       nil -> legacy_cas(table, key, bytes, 20)
-      owner -> GenServer.call(owner, {:legacy, key, bytes})
+      owner -> GenServer.call(owner, {:legacy, key, bytes, revision})
     end
   end
 
@@ -274,7 +293,11 @@ defmodule ExAgent.Store.ETS do
   end
 
   @impl true
-  def handle_call({:turn_admission, {:admission, scope} = physical, key, action}, _from, table) do
+  def handle_call(
+        {:turn_admission, {:admission, scope} = physical, key, action},
+        _from,
+        {table, _headers} = state
+      ) do
     stored =
       case :ets.lookup(table, physical) do
         [] -> {:ok, Admission.blank()}
@@ -293,25 +316,32 @@ defmodule ExAgent.Store.ETS do
         reply
       end
 
-    {:reply, reply, table}
+    {:reply, reply, state}
   end
 
-  def handle_call({:legacy, key, binary}, _from, table) do
+  def handle_call({:headers, namespace, after_key, count}, _from, {_table, headers} = state) do
+    # Numbers sort before binary IDs, including the empty ID.
+    rows = read_headers(headers, namespace, {namespace, after_key || 0}, count)
+    {:reply, {:ok, rows}, state}
+  end
+
+  def handle_call({:legacy, key, binary, revision}, _from, {table, headers} = state) do
     reply =
       ExAgent.Store.protect(
         fn ->
           with :ok <- snapshot_writable(lookup(table, key), binary) do
             write(table, key, binary)
+            update_header(headers, key, revision)
             :ok
           end
         end,
         :save
       )
 
-    {:reply, reply, table}
+    {:reply, reply, state}
   end
 
-  def handle_call({:transition, key, expected, command}, _from, table) do
+  def handle_call({:transition, key, expected, command}, _from, {table, _headers} = state) do
     reply =
       ExAgent.Store.protect(
         fn ->
@@ -333,7 +363,40 @@ defmodule ExAgent.Store.ETS do
         :load
       )
 
-    {:reply, reply, table}
+    {:reply, reply, state}
+  end
+
+  defp update_header(headers, {:agent, key}, revision) do
+    case ExAgent.RuntimeIdentity.decode(key) do
+      {:ok, {namespace, :agent, _}} ->
+        put_header(headers, {namespace, key}, revision)
+
+      _ ->
+        unless ExAgent.RuntimeIdentity.reserved?(key),
+          do: put_header(headers, {nil, key}, revision)
+    end
+  end
+
+  defp update_header(_, {:session, _}, _), do: :ok
+
+  defp put_header(headers, key, nil), do: :ets.delete(headers, key)
+
+  defp put_header(headers, key, revision),
+    do: :ets.insert(headers, {key, revision, DateTime.utc_now()})
+
+  defp read_headers(_, _, _, 0), do: []
+
+  defp read_headers(headers, namespace, previous, count) do
+    case :ets.next_lookup(headers, previous) do
+      {{^namespace, id} = key, [{_, revision, date}]} ->
+        [
+          %{agent_id: id, revision: revision, updated_at: date}
+          | read_headers(headers, namespace, key, count - 1)
+        ]
+
+      _ ->
+        []
+    end
   end
 
   defp encode_result(%{record: nil}, _), do: {:ok, nil}

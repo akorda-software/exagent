@@ -90,6 +90,32 @@ ExAgent to provide Ecto to your application, declare
 recompile ExAgent. This includes agents exported through MCP and schemas
 referenced by pending continuations. Text agents and JSON tools can omit Ecto.
 
+### PostgreSQL snapshot headers
+
+Apply Store schema version 2 to each selected snapshots table before enabling
+`Store.list_agent_headers/2`. Rerun `mix exagent.install` and migrate, or add a
+locked migration for the same table and Repo search path used for version 1.
+
+```elixir
+def up do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 2), &execute/1)
+end
+
+def down do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 2), &execute/1)
+end
+```
+
+For a custom table pass `table: "my_snapshots"` in both calls. The single-task
+`Store.Postgres.migrate/2` helper installs both versions. Version 2 builds a
+stored generated revision column and a partial B-tree over physical keys. Allow
+time and disk space for a locked table rewrite and index build. Existing
+snapshot bytes, revision values and database timestamps stay intact. The
+projection uses revision zero for an old snapshot with no revision field,
+excludes record envelopes and reports an unreadable header as a read error.
+Applying version 2 again is safe. Rolling it back removes the derived objects
+and disables header reads. Snapshot and continuation operations use version 1.
+
 ### Runtime reads
 
 Change callers of `Store.list_agent_snapshots/1` to enumerate the snapshots

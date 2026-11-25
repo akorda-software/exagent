@@ -1067,6 +1067,7 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `ExAgent.Store.ETS`: un GenServer propietario de una tabla `ordered_set` serializa las mutaciones. Es efímero (`durability: :ephemeral`). Un tid sin propietario solo admite snapshots mediante un CAS limitado.
 - `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Las migraciones Ecto del host pueden ejecutar la DDL fija de `migration_sql(:up | :down, version: 1)`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
+- `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén y namespace. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. Cada lectura trae como máximo el límite más una cabecera.
 - El inventario de snapshots devuelve `{:ok, snapshots} | {:error, motivo}`. ETS
   y PostgreSQL seleccionan el ámbito antes de leer los datos y comprueban el ID
   físico antes de devolver el lógico. Un registro de continuación válido se
@@ -1789,6 +1790,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Hacer único `request_id` cambiaría un contrato de correlación existente. Borrar por antigüedad una clave arbitraria permitiría repetirla. El vencimiento absoluto y una marca de reloj persistida permiten reclamar espacio sin perder la exclusión.
 - **Impacto y migración.** API optativa. Fuera de C7 la garantía dura la vida del proceso. Los avisos Jobs con identidad temporal usan la clave por defecto. Se conserva el formato C7 de 2.x. Un alta confirmada cuyo worker no llegó a ejecutar requiere conciliación.
 - **Evidencia.** `server_admission_test.exs` cubre concurrencia, acuse perdido del Store y del Server, clave caducada, ámbito, límite y reinicio con ETS y PostgreSQL. Jobs y Conversations prueban el mismo contrato en sus puntos de entrada.
+
+### 2026-11-25 — Páginas de metadatos de conversación
+
+- **Problema.** Abrir el inventario exigía transferir y decodificar todos los historiales del ámbito, incluso sus imágenes.
+- **Decisión.** Callback opcional para cabeceras con avance por clave física. Scope valida orden, límite y cursor, y devuelve IDs lógicos. El índice del propietario ETS y la columna generada SQL se actualizan al escribir. Los registros C7 se excluyen.
+- **Alternativas.** Un límite aplicado después de la lectura no reduce la transferencia. Una fecha como cursor puede saltar una conversación actualizada entre dos páginas. El inventario completo conserva la verificación de integridad.
+- **Impacto y migración.** Aplicar la migración SQL v2 bajo bloqueo. Conserva los bytes y la fecha de las filas existentes. El timestamp indica la actualización del Store. Los stores sin la lectura opcional devuelven un error de capacidad.
+- **Evidencia.** `store/headers_test.exs` contrasta ámbitos y mutaciones en ETS y PostgreSQL, migra filas anteriores y mide memoria y campos SQL con imágenes. [Medidas y límites](../guides/durability-and-approvals.md#browse-conversation-headers).
 
 ### 2026-11-25 — Acumular uso con la misma representación publicada
 

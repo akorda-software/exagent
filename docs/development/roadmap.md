@@ -22,6 +22,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   y avisos Jobs. Evidencia en `server_admission_test.exs`, `jobs_test.exs`,
   `durable_jobs_test.exs` y `conversations_test.exs`. Un recibo sin ejecución
   C7 tras caída del dueño exige conciliación.
+- **Listado de conversaciones por metadatos (ola 8).** Implementado en Store, Scope,
+  ETS supervisado y PostgreSQL. La migración SQL v2 proyecta filas anteriores
+  sin alterar sus cuerpos. `store/headers_test.exs` cubre aislamiento, cursor,
+  errores, CAS y migración en PostgreSQL 17.4. Con ocho historiales con imágenes,
+  dos cabeceras transfirieron 201 bytes de campos SQL frente a 2.811.064 del
+  inventario íntegro. La coherencia entre páginas sigue la visibilidad de cada lectura.
 
 - **Rendimiento bajo carga (ola 7).** Pila constante entre pasos, liberación del
   modelo privado al cerrar la petición y progreso bajo demanda. Cuatro regresiones

@@ -126,6 +126,51 @@ defmodule ExAgent.Store.Postgres do
   end
 
   @impl true
+  def list_agent_headers(config, namespace, after_key, count) when count in 1..101 do
+    {repo, table} = conf(config)
+    prefix = agent_key(RuntimeIdentity.namespace_prefix(namespace) || "")
+    # The physical prefix is ASCII. Its byte successor bounds the whole range
+    # under C collation, including encoded namespaces with LIKE metacharacters.
+    upper = binary_part(prefix, 0, byte_size(prefix) - 1) <> <<:binary.last(prefix) + 1>>
+
+    {op, lower} =
+      if is_nil(after_key) or agent_key(after_key) < prefix,
+        do: {">=", prefix},
+        else: {">", agent_key(after_key)}
+
+    {filter, params} =
+      if is_nil(namespace) do
+        {~s|AND left(key, length($4)) COLLATE "C" <> $4|,
+         [lower, upper, count, agent_key(RuntimeIdentity.reserved_prefix())]}
+      else
+        {"", [lower, upper, count]}
+      end
+
+    sql = """
+    SELECT key, snapshot_revision, updated_at FROM #{table}
+    WHERE snapshot_revision IS NOT NULL AND key COLLATE "C" #{op} $1
+      AND key COLLATE "C" < $2 #{filter}
+    ORDER BY key COLLATE "C" LIMIT $3
+    """
+
+    with {:ok, %{rows: rows}} <- private_query(repo, sql, params) do
+      ExAgent.Store.Inventory.collect(rows, fn
+        ["agent:" <> key, revision, %DateTime{} = date] when is_binary(revision) ->
+          case Integer.parse(revision) do
+            {n, ""} when n >= 0 -> {:ok, %{agent_id: key, revision: n, updated_at: date}}
+            _ -> {:error, :invalid_snapshot}
+          end
+
+        _ ->
+          {:error, :invalid_store_return}
+      end)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_store_return}
+    end
+  end
+
+  @impl true
   def delete_agent_snapshot(config, agent_id) do
     {repo, table} = conf(config)
 
@@ -166,8 +211,8 @@ defmodule ExAgent.Store.Postgres do
 
   # ----- schema -------------------------------------------------------------
   @doc """
-  Create the snapshots table with columns `key` (primary key), `data` (JSON
-  text) and `updated_at`.
+  Install the snapshot table and its derived header projection. Version 2
+  computes headers for existing rows and builds an index under a table lock.
 
   Call this from a versioned Ecto migration with migration locking enabled, or
   from a single release task before starting the replicas. If several nodes
@@ -176,16 +221,21 @@ defmodule ExAgent.Store.Postgres do
   """
   @spec migrate(module(), String.t()) :: :ok | {:error, term()}
   def migrate(repo, table \\ @default_table) do
-    [sql] = migration_sql(:up, version: 1, table: table)
+    statements = for v <- [1, 2], sql <- migration_sql(:up, version: v, table: table), do: sql
 
-    with {:ok, _} <- repo.query(sql, []) do
-      :ok
-    end
+    Enum.reduce_while(statements, :ok, fn sql, :ok ->
+      case repo.query(sql, []) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
   end
 
   @doc """
   PostgreSQL statements for one immutable migration version.
   Version 1 creates the snapshots table. Its rollback deletes that table and its contents.
+  Version 2 adds a generated revision and a partial index. Its rollback removes
+  only those derived objects and their table-specific helper.
   """
   @spec migration_sql(:up | :down, keyword()) :: [String.t()]
   def migration_sql(direction, opts) do
@@ -202,8 +252,61 @@ defmodule ExAgent.Store.Postgres do
       {1, :down} ->
         ["DROP TABLE IF EXISTS #{table}"]
 
+      {2, direction} when direction in [:up, :down] ->
+        header_migration(direction, table)
+
       _ ->
         raise ArgumentError, "unsupported Store.Postgres migration"
+    end
+  end
+
+  defp header_migration(direction, table) do
+    # Keep derived SQL identifiers within 63 bytes even for a maximal table name.
+    suffix = :crypto.hash(:sha256, table) |> Base.encode16(case: :lower) |> binary_part(0, 32)
+    function = "exagent_revision_v2_" <> suffix
+    index = "exagent_headers_v2_" <> suffix
+
+    case direction do
+      :up ->
+        [
+          "CREATE OR REPLACE FUNCTION #{function}(k text, body text) RETURNS text " <>
+            ~S"""
+            LANGUAGE plpgsql IMMUTABLE STRICT AS $fn$
+            DECLARE snapshot json; rev json;
+            BEGIN
+              IF left(k, 6) COLLATE "C" <> 'agent:' THEN RETURN NULL; END IF;
+              -- PostgreSQL JSON field access rejects an escaped NUL anywhere in a
+              -- valid document. Mask that escape in this projection's scratch copy;
+              -- pairs of escaped backslashes (e.g. a literal ID) are preserved.
+              IF strpos(body, $u$\u0000$u$) > 0 THEN
+                body := regexp_replace(body, $re$(?<!\\)((?:\\\\)*)\\u0000$re$, $rep$\1\\u0001$rep$, 'g');
+              END IF;
+              snapshot := body::json;
+              IF snapshot->'record_version' IS NOT NULL THEN RETURN NULL; END IF;
+              IF (snapshot->>'agent_id') COLLATE "C" IS DISTINCT FROM substr(k, 7) THEN RETURN '-1'; END IF;
+              rev := snapshot->'revision';
+              IF rev IS NULL THEN RETURN '0'; END IF;
+              IF json_typeof(rev) = 'number' AND rev::text ~ '^(0|[1-9][0-9]*)$' THEN RETURN rev::text; END IF;
+              RETURN '-1';
+            EXCEPTION WHEN data_exception THEN RETURN '-1';
+            END;
+            $fn$
+            """,
+          """
+          ALTER TABLE #{table} ADD COLUMN IF NOT EXISTS snapshot_revision text
+          GENERATED ALWAYS AS (#{function}(key, data)) STORED
+          """,
+          """
+          CREATE INDEX IF NOT EXISTS #{index} ON #{table} (key COLLATE "C")
+          WHERE snapshot_revision IS NOT NULL
+          """
+        ]
+
+      :down ->
+        [
+          "ALTER TABLE #{table} DROP COLUMN IF EXISTS snapshot_revision",
+          "DROP FUNCTION IF EXISTS #{function}(text, text)"
+        ]
     end
   end
 

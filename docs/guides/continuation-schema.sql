@@ -1,6 +1,8 @@
 -- Application-owned migration template. Never executed by ExAgent startup.
 -- Use the same selected table for snapshots and atomic record envelopes.
 -- Existing installations with this schema need no second authoritative table.
+-- For paginated snapshot headers, also apply Store.Postgres.migration_sql(:up,
+-- version: 2) to this table. That migration derives headers for existing rows.
 -- Configure a bare SQL identifier via {Repo, table: "exagent_snapshots"}; manage
 -- schema/search_path and connection permissions in the application's Repo.
 CREATE TABLE IF NOT EXISTS "exagent_snapshots" (

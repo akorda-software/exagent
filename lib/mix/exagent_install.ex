@@ -56,12 +56,22 @@ if Code.ensure_loaded?(Igniter) do
 
       i =
         if repo do
-          Ecto.gen_migration(i, repo, "add_exagent",
+          i =
+            Ecto.gen_migration(i, repo, "add_exagent",
+              on_exists: :skip,
+              timestamp: migration_timestamp(i, repo),
+              body: """
+              def up, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 1, table: #{inspect(table)}), &execute/1)
+              def down, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 1, table: #{inspect(table)}), &execute/1)
+              """
+            )
+
+          Ecto.gen_migration(i, repo, "add_exagent_snapshot_headers",
             on_exists: :skip,
             timestamp: migration_timestamp(i, repo),
             body: """
-            def up, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 1, table: #{inspect(table)}), &execute/1)
-            def down, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 1, table: #{inspect(table)}), &execute/1)
+            def up, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 2, table: #{inspect(table)}), &execute/1)
+            def down, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 2, table: #{inspect(table)}), &execute/1)
             """
           )
         else
