@@ -39,6 +39,32 @@ Stdio now inherits a small OS environment. Pass required variables through
 requiring their former environment. Version the endpoint reference if launch
 semantics change. See [MCP](mcp.md).
 
+### Move Finch pools to their owners
+
+3.0 removes the registered `ExAgent.Finch` pool and its `:exagent, :finch_pools`
+setting. Applications using the default provider transport or an existing
+host-owned MCP pool need no change.
+
+If your application sent requests through `ExAgent.Finch`, add a Finch child
+to its supervision tree before the clients. Move the former pool options into
+that child's `:pools` and update callers to use its registered name. For MCP
+Streamable HTTP, use HTTP/1-only pools and pass the name as `:finch`.
+
+```elixir
+{Finch, name: MyApp.MCPFinch, pools: %{default: [protocols: [:http1], size: 32]}}
+```
+
+```elixir
+ExAgent.MCP.Client.start_link(transport: :streamable_http, url: url, finch: MyApp.MCPFinch)
+```
+
+To tune the provider transport, configure the pool that ReqLLM supervises
+in the application's configuration.
+
+```elixir
+config :req_llm, :finch, pools: %{default: [protocols: [:http1], size: 32]}
+```
+
 ### Tools and runtime inspection
 
 Replace `kind: :unapproved` with `kind: :function, requires_approval: true`.

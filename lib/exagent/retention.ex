@@ -4,7 +4,6 @@ defmodule ExAgent.Retention do
 
   @usage_bytes 4096
   @control_bytes 65_536
-  @boundaries ~w(response tool_return usage history input projection hook output error stream checkpoint)
 
   def usage_bytes, do: @usage_bytes
   def control_bytes, do: @control_bytes
@@ -23,14 +22,7 @@ defmodule ExAgent.Retention do
   def marker(boundary, size, limit),
     do: %{"version" => 1, "boundary" => to_string(boundary), "bytes" => size, "limit" => limit}
 
-  def marker!(nil), do: nil
-
-  def marker!(%{"version" => 1, "boundary" => b, "bytes" => n, "limit" => l} = m)
-      when map_size(m) == 4 and b in @boundaries and is_integer(n) and n >= 0 and
-             is_integer(l) and l >= 0,
-      do: m
-
-  def marker!(_), do: raise(ArgumentError, "invalid payload omission marker")
+  defdelegate marker!(marker), to: ExAgent.Retention.Marker, as: :validate!
 
   def content_omitted?(%{"boundary" => "usage"}), do: false
   def content_omitted?(marker), do: not is_nil(marker)

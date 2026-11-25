@@ -5,10 +5,10 @@ defmodule ExAgent.BeamHardeningTest do
   alias ExAgent.{Tool}
   alias ExAgent.Message.Part
 
-  describe "ExAgent.Finch is supervised" do
-    test "the dedicated Finch pool is started" do
-      assert is_pid(Process.whereis(ExAgent.Finch))
-    end
+  test "application startup leaves HTTP pooling to the transports" do
+    assert is_pid(Process.whereis(ExAgent.Supervisor))
+    refute Process.whereis(ExAgent.Finch)
+    assert is_pid(Process.whereis(ReqLLM.Application.finch_name()))
   end
 
   describe "parallel tool execution" do

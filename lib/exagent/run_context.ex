@@ -9,6 +9,8 @@ defmodule ExAgent.RunContext do
   expected shape with `@spec` in your tools.
 
   `execution_scope` is an opaque, ephemeral handle for `ExAgent.run_child/4`.
+  Pass the tool's context to that function so the child shares its ancestors'
+  limits and accounting.
   Run/parent/root identities and `model_request_id` correlate work without
   treating model request counts as local loop steps. Never serialize the handle.
   `agent_name` is the running agent's `:name` (`nil` when unnamed).
@@ -48,11 +50,14 @@ defmodule ExAgent.RunContext do
             metadata: %{},
             events: nil
 
+  @typedoc "Ephemeral handle used by the runtime when a tool starts a child run."
+  @opaque execution_scope :: ExAgent.ExecutionScope.t()
+
   @type t :: %__MODULE__{
           deps: term(),
           agent_name: String.t() | nil,
           run_id: String.t() | nil,
-          execution_scope: ExAgent.ExecutionScope.t() | nil,
+          execution_scope: execution_scope() | nil,
           deadline: integer() | nil,
           root_run_id: String.t() | nil,
           parent_run_id: String.t() | nil,

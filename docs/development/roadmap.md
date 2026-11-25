@@ -195,6 +195,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 4 · Contabilidad, Finch y ExDoc | Hecho. El xref de Run, RunContext y Server.Snapshot apunta a `message/usage.ex`. JSON y defaults conservan desconocido y cero. Arranque y HTTP local de ReqLLM y MCP verificados sin `ExAgent.Finch`. `ExecutionScope` queda interno en ExDoc. |
 | Guardrails de entrada, salida y tools | Hecho. `guardrail_test.exs` y restauración publicada prueban el contrato síncrono, stream, delegación y los subconjuntos durables de Frame3/10/11. Sin modo especulativo. |
 | Resultados por referencia y edición de contexto | Implementados. ETS por run con TTL y cuotas, lectura/grep, Frame3/10/11 y limpieza previa a Summary con ahorro estimado. Evidencia offline en `tool_result_store_test`, `tool_result_restore_test` y `compaction_test`. Pendiente: recuperación ante overflow de proveedor. |
 | N1 Documentación normalizada | hecho |

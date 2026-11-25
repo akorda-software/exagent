@@ -7,7 +7,6 @@ defmodule ExAgent.Application do
     # The supervisor tree owns the long-lived infrastructure every layer of
     # ExAgent relies on:
     #
-    #   * `ExAgent.Finch`           — shared HTTP pool for providers (existing).
     #   * `ExAgent.PubSub.Registry` — duplicate-key Registry backing
     #                                 `ExAgent.PubSub.Local` (cheap; always on).
     #   * `ExAgent.TaskSupervisor`  — runs agent runs so a Server keeps answering
@@ -20,12 +19,6 @@ defmodule ExAgent.Application do
     #                                 (dev/test persistence; survives agent
     #                                 crashes).
     children = [
-      {Finch,
-       name: ExAgent.Finch,
-       pools:
-         Application.get_env(:exagent, :finch_pools, %{
-           :default => [size: 32, pool_max_idle_time: 15_000]
-         })},
       {Registry, keys: :duplicate, name: ExAgent.PubSub.Registry},
       {Registry,
        keys: :duplicate, name: ExAgent.Runtime.Registry, partitions: System.schedulers_online()},

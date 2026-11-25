@@ -173,7 +173,6 @@ defmodule ExAgent.MixProject do
           ExAgent.Compaction,
           ExAgent.Compaction.Summary,
           ExAgent.Compaction.Memo,
-          ExAgent.Compaction.Capability,
           ExAgent.Permissions,
           ExAgent.Judge,
           ExAgent.CostGuard
@@ -232,7 +231,7 @@ defmodule ExAgent.MixProject do
           ExAgent.MCP.Protocol,
           ExAgent.MCP.StreamableHTTP
         ],
-        Messages: [ExAgent.Message],
+        Messages: [ExAgent.Message, ExAgent.Message.Usage],
         "Tools & Output": [
           ExAgent.Tool,
           ExAgent.Toolset,

@@ -211,6 +211,50 @@ defmodule ExAgent.QualifiedAccountingTest do
     end
   end
 
+  test "run defaults start at zero and an unspecified snapshot preserves unknown usage" do
+    alias ExAgent.Server.Snapshot
+
+    zero = %Usage{input_tokens: 0, output_tokens: 0}
+    assert %ExAgent.Run{}.usage == zero
+    assert ExAgent.RunContext.new().usage == zero
+
+    default = %Snapshot{agent_id: "default"}
+    assert default.usage == Snapshot.new(agent_id: "default").usage
+
+    for {snapshot, tokens, availability} <- [
+          {default, nil, "unavailable"},
+          {Snapshot.new(agent_id: "zero", usage: zero), 0, "available"}
+        ] do
+      usage = Jason.decode!(Snapshot.serialize(snapshot))["usage"]
+      assert usage["input_tokens"] === tokens
+      assert usage["output_tokens"] === tokens
+      assert usage["accounting"]["availability"]["input"] == availability
+      assert usage["accounting"]["availability"]["output"] == availability
+    end
+  end
+
+  test "snapshot and history readers reject the same malformed usage omission marker" do
+    alias ExAgent.Server.Snapshot
+
+    marker = %{"version" => 1, "boundary" => "usage", "bytes" => 8, "limit" => 4}
+    usage = %{Usage.qualify(nil) | payload_omitted: marker}
+    snapshot = Snapshot.new(agent_id: "omitted", usage: usage)
+    response = Message.new_response([], usage: usage)
+    history = Message.to_json([response])
+    assert {:ok, [^response]} = Message.from_json(history)
+    [encoded_response] = Jason.decode!(history)
+
+    for bad <- [Map.put(marker, "extra", 1), %{marker | "boundary" => "other"}] do
+      invalid = put_in(snapshot.usage["payload_omitted"], bad)
+      assert {:error, :invalid_usage} = invalid |> Snapshot.serialize() |> Snapshot.deserialize()
+
+      altered = put_in(encoded_response["usage"]["payload_omitted"], bad)
+
+      assert {:error, {:invalid_message, "invalid payload omission marker"}} =
+               Message.from_json(Jason.encode!([altered]))
+    end
+  end
+
   test "version3 snapshot rejects missing corrupt future accounting and v2 preserves unknown values" do
     alias ExAgent.Server.Snapshot
     usage = Usage.normalized(%{input_tokens: 2, output_tokens: 3, total_cost: 0.001})

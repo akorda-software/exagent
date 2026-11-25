@@ -13,7 +13,7 @@ defmodule ExAgent.Server.Snapshot do
   defstruct version: 4,
             agent_id: nil,
             message_history: nil,
-            usage: SnapshotData.usage_map(nil),
+            usage: Message.Usage.to_map(nil),
             metadata: %{},
             provider_state: nil,
             saved_at: nil,

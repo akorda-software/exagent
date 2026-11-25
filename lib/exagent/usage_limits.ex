@@ -1,8 +1,8 @@
 defmodule ExAgent.UsageLimits do
   @moduledoc """
   Execution-tree safety net: each run's limits also constrain its framework
-  descendants. Admission is serialized by `ExAgent.ExecutionScope`; these
-  functions provide the pure checks. Token and cost thresholds are checked
+  descendants. The runtime serializes admission across the tree and uses
+  these functions to check limits. Token and cost thresholds are checked
   again just before dispatch. A request that stops at this check still counts
   as admitted. The thresholds are retrospective, so already dispatched
   requests can exceed them.

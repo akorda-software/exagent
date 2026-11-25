@@ -281,6 +281,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- ExAgent no longer starts `ExAgent.Finch` or reads `:exagent, :finch_pools`.
+  If your application used that name, supervise its Finch pool and pass the
+  name to your HTTP callers, including the MCP client's `:finch` option.
+  Configure the provider pool under `:req_llm, :finch`.
 - The typed pending inbox supports per-call approval, denial with a message,
   argument editing and deferred results. Use held requests and the host
   authorizer. A decision and its wake-up can share a Repo transaction.

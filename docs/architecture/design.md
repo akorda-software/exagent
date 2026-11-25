@@ -172,7 +172,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   `Run.Restore` (reanudación de un agente y su árbol) y `Run.Composition` (pasos y restauración de
   Composition/Flow).
 - `ExAgent.RunError` — excepción del fallo operacional `%RunError{reason, partial}`; `ExAgent.RequestError`, `ExAgent.ModelRetry` y `ExAgent.RunPaused` (exceptions.ex).
-- `ExAgent.Message` (+ `Part.*`, `Usage`, `to_json/1`, `from_json/1`) — historia canónica y codec; `Message.Transcript` (interno) — transcripción acotada para revisores.
+- `ExAgent.Message` (+ `Part.*`, `to_json/1`, `from_json/1`) — historia canónica y codec. `Message.Usage` define la contabilidad en un archivo independiente del codec. Ambos validan el marcador de omisión con `Retention.Marker` (interno). `Message.Transcript` (interno) genera la transcripción acotada para revisores.
 - `ExAgent.UsageLimits` + `ExAgent.CostGuard` — umbrales puros y estimador de coste plano.
 - `ExAgent.ExecutionScope` — ledger/admisión del árbol (GenServer efímero, opaco).
 - `ExAgent.Permissions` — reglas glob allow/ask/deny, última coincidencia gana.
@@ -1583,6 +1583,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — El dueño del transporte supervisa su pool Finch
+
+- **Problema.** Cada nodo arrancaba `ExAgent.Finch`. ReqLLM supervisa su propio Finch y MCP usa el nombre que recibe del host. Solo la prueba de arranque consumía el nombre de ExAgent.
+- **Decisión.** Retirar el hijo y la configuración `:exagent, :finch_pools`. Finch sigue siendo una dependencia directa del transporte MCP.
+- **Alternativas.** Mantener el hijo duplicaría recursos. Compartir el pool de ReqLLM con MCP acoplaría transportes con configuraciones independientes de HTTP y concurrencia.
+- **Impacto y migración.** Los consumidores directos supervisan su pool y pasan su nombre a MCP y a sus otros clientes. El pool del proveedor se ajusta con `:req_llm, :finch`. La retirada solo afecta al arranque y la configuración.
+- **Evidencia.** `beam_hardening_test.exs` comprueba el arranque, `req_llm_none_test.exs` ejercita peticiones locales con y sin streaming y `mcp/streamable_http_test.exs` negocia la sesión HTTP/1 con el pool del host.
 
 ### 2026-11-25 — Métricas del runtime, observación de intentos y previews estructuradas
 
