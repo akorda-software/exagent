@@ -1223,11 +1223,13 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `Continuation.ApprovalRequest` y `Continuation.DeferredCall`: structs públicos de la bandeja, una aprobación pendiente o una llamada diferida abierta (`Inspect` oculta `:args` y `:meta`).
 - `Continuation.Approval` y `Continuation.Deferral` (internos): binding y decisión v1 de una aprobación; llamadas diferidas abiertas o sin confirmar de un Frame3.
 - `Continuation.Record` (interno, `@moduledoc false`): envelope, validación, límites, JSON canónico v1 y digest.
-- `Continuation.Transition` (interno): reducer cerrado de 48 operaciones con recibos e idempotencia por `operation_id`.
+- `Continuation.Transition` (interno): reductor cerrado con recibos e idempotencia por `operation_id`.
 - `Continuation.Writer` (interno): writer efímero por run, enlazado a la raíz. Serializa las transiciones y exige el recibo nuevo del intent antes del efecto.
 - `Continuation.OutcomeReservation` (interno): proyecta el intent y su resultado con el reductor y comprueba el espacio para los efectos pendientes.
 - `Continuation.Checkpoint` (interno): conserva el comando CAS exacto pendiente de reintento del Writer y forma el token v1 que también usa Server.
 - `Continuation.Frame` (interno): captura, validación y restauración del cursor (agente Frame3, Composition Frame10, Flow Frame11 y abort frame 2).
+- `Continuation.HandoffCatalog` y `HandoffJournal` ligan la definición,
+  la frontera entre agentes y los resultados confirmados del lote en Frame3.
 - `Authority`, `Budget`, `ScopeLedger` (internos): autoridad capturada (límites, políticas, concurrencia y deadline) e intersección con la actual; presupuesto activo; ledger2 por ancestro.
 - `ToolEvidence`, `Outcome`, `OutputResolution`, `ModelRecovery`, `Retry`, `Delegation`, `CompositionRestore` (internos): evidencia raw/final, reconciliación, reintentos y restauración de árboles y composiciones.
 - `ExAgent.Retention` (interno): cotas de bytes y marcador de omisión `version: 1`.
@@ -1249,6 +1251,15 @@ reservadas y el `:continuation` del Server rechaza además `store` e `id`. Compo
 antes de cualquier efecto.
 Al configurar Server, el `ArgumentError` de `:continuation` identifica `:dump`
 o `:load` si falta en el mapa `:model_codec`. El diagnóstico usa solo los nombres de las claves.
+
+*Traspaso de agente.* El CAS `handoff` exige el lote cerrado y la valla del
+dueño. Verifica el terminal del modelo y los resultados de las llamadas.
+Conserva la instantánea canónica y anota destino, huella, argumentos
+autorizados y frontera del historial. El nuevo cursor espera la primera
+petición del sucesor. La vista portable acotada y el modelo del origen
+quedan en el mismo registro. La reanudación compara el catálogo y verifica
+la evidencia antes de reclamar. Las aprobaciones, la autoridad y el ledger
+mantienen los identificadores del run.
 
 *Resultado del run.* `status: :paused` no es final. `continuation` es la referencia
 `%{version: 1, id, record_id, revision, run_id, attempt_id}`; `attempt_id` cambia en cada claim.
@@ -1508,11 +1519,13 @@ conserva su identificador, plazo, políticas y ledger. Los límites del
 destino añaden restricciones al mismo ledger. El especialista recibe una
 vista acotada de texto y, por opt-in de la entrada y capacidad del modelo,
 imágenes del último input y del lote. La vista omite firmas, razonamiento
-y argumentos de tools. El host conserva el historial nativo. `run/3`,
+y argumentos de tools. Los diagnósticos se convierten en avisos por estado.
+El host conserva el historial nativo. `run/3`,
 stream y Server producen la salida del especialista. En `Session.chat/4`,
 el destino debe coincidir con una definición del roster volátil y pasar
 la política de turnos. Los eventos específicos llevan solo identidad.
-C7 rechaza el catálogo antes de emitir una petición del agente afectado.
+Los runs C7 de agente y los Jobs durables usan la transición persistida de
+§8. Composition, Flow y el chat persistido de Session rechazan el catálogo.
 
 *Delegación.* `delegation_tool(delegate, opts)`; `delegate` es `%ExAgent{}` o un builder
 `(ctx, args -> %ExAgent{})`. Opciones: `:name` (`"delegate"`), `:description`, `:max_retries`
@@ -1982,6 +1995,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Impacto y migración.** Corregir los tipos incompatibles antes de habilitar segmentos. Los valores JSON y formatos publicados conservan su lectura.
 - **Evidencia.** PostgreSQL 17.4 prueba tipos incorrectos con FK válida, NUL escapado, escritor rival y restauración de C7 publicado.
 
+### 2026-11-25 — Persistir traspasos en C7
+
+- **Problema.** Frame3 podía guardar un lote con efectos confirmados.
+  Faltaba un cursor que identificara al sucesor. QA reprodujo diagnósticos
+  de argumentos en la vista y una salida estructurada que aceptaba dos
+  transferencias en su lote.
+- **Decisión.** El CAS `handoff` liga catálogo, destino, argumentos
+  autorizados y los resultados del lote. Guarda la vista portable y deja
+  un cursor de petición en el sucesor. Comprueba el lote completo antes
+  de priorizar la salida. Proyecta avisos fijos para errores de tools.
+- **Alternativas.** Repetir el modelo de origen perdería la decisión
+  confirmada. Un Frame nuevo duplicaría lectores y transiciones. El
+  campo opcional, validado por Frame3, basta para conservar la frontera.
+- **Impacto y migración.** Se leen los registros anteriores. Los lectores
+  de un catálogo con C7 deben entender el nuevo campo. El mismo códec
+  atiende a los modelos de origen y destino. La versión del host liga la
+  semántica de callbacks y configuración opaca. Se conservan los rechazos
+  donde falta una frontera durable.
+  [Migración](../guides/migration.md#conversation-lifecycle).
+- **Evidencia.** `continuation_handoff_test.exs` cubre catálogos, revisión,
+  pérdidas del dueño y del acuse, encadenamiento y reconciliación.
+  `postgres_segments_test.exs` cubre Jobs con aprobación del sucesor en
+  PostgreSQL 17.4. `handoff_test.exs` reproduce los dos hallazgos de QA.
+
 ### 2026-11-25 — Evaluación de terminales de producción
 
 - **Problema.** `Eval.run/3` vuelve a ejecutar el objetivo. Un evaluador en `after_run` ocupa el plazo de observación del terminal.
@@ -2013,8 +2050,8 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Acciones de tools](https://adk.dev/tools-custom/#controlling-agent-flow)
 - **Impacto y migración.** Opción aditiva, eventos y campo terminal
   `handoff_target`. C7 requiere una transición persistida ligada a destino,
-  argumentos autorizados y resultados confirmados. Hasta entonces devuelve
-  `{:unsupported, :continuation_handoff}`. Se conservan los formatos
+  argumentos autorizados y resultados confirmados. En esta ola devolvía
+  `{:unsupported, :continuation_handoff}`. Se conservaron los formatos
   publicados. Detalle en la [migración](../guides/migration.md#conversation-lifecycle).
 - **Evidencia.** `handoff_test.exs` cubre decisiones, efectos inciertos,
   límites, imágenes, stock ReqLLM por HTTP local y superficies públicas.

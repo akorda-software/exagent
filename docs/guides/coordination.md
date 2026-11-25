@@ -38,8 +38,9 @@ Run the complete script with
 `EXAGENT_OFFLINE=1 MIX_ENV=test mix run examples/model_handoff.exs`.
 
 One transfer may be requested per batch. Competing transfers fail with
-`:multiple_handoffs` before any call in the batch runs. If the model also
-chooses a structured output tool, the normal output-tool precedence applies.
+`:multiple_handoffs` before any call in the batch runs, including an output
+function. When a batch contains one transfer and a structured output call,
+the normal output-tool precedence applies.
 A transfer starts only after the batch settles without a fatal error. The
 specialist makes the next model request and its answer becomes the run's
 output. `result.handoff_target` identifies the last destination. The root
@@ -50,7 +51,9 @@ still apply.
 
 The specialist sees its own instructions and a text view of recent conversation
 and tool results. The view omits tool arguments, provider IDs, hidden reasoning
-and signatures. A reviewer can replace the transfer note via an approval edit.
+and signatures. Rejected calls produce a fixed status notice in this view,
+without the argument diagnostics or paths. A reviewer can replace the
+transfer note via an approval edit.
 `:max_history_bytes` on the destination bounds the handoff payload, including any
 attachments, with a 64 KiB default. The current run's retention limits also apply.
 `share_images: true` grants the destination access to images on the latest
@@ -75,10 +78,31 @@ becomes the current participant and answers as part of the same run. Read the
 `:session_turn_changed` event with `via: :model_handoff`, and call `end_turn/3`
 when the participant is ready to advance the policy.
 
-C7 rejects a handoff catalog with `{:unsupported, :continuation_handoff}`.
-A durable implementation needs a confirmed transition binding the destination,
-approved arguments and settled batch evidence before any successor request.
-Use a volatile run for model-directed transfer.
+### Resume a persisted transfer
+
+Root agent continuations, Server and Jobs.Durable accept handoff catalogs.
+Use the same agent definition and a `:model_codec` that handles each model
+in its catalog. A handoff checkpoint binds the destination's fingerprint,
+the effective arguments and the settled batch. The successor starts after
+that checkpoint is acknowledged. If the acknowledgement is lost, use
+`Continuation.retry_checkpoint/2` and recover the expired claim as usual.
+The cursor resumes at the successor, including when it has an approval in
+the inbox. The stream event is emitted on the attempt that observes the new
+commit. Use the stored continuation when recovering after owner loss.
+
+For an edit, pass `tool: Handoff.tool(destination)` to
+`Continuation.decide/4`. Provide the original catalog on resume. A
+changed catalog yields `:continuation_handoff_catalog_changed` before
+claiming the record. Version the continuation definition when changing
+opaque settings such as callback captures. The executable example above
+also demonstrates a C7 approval edit and resume.
+
+Composition, Flow and persisted Session chat still reject model-directed
+transfer. A root catalog cannot contain a durable delegation, use custom
+tool rehydration or give a destination an input guardrail. C7 also excludes
+context overflow recovery. Unconfirmed effects and result hooks can block
+the batch.
+[Recovery and limits](durability-and-approvals.md#recover-a-persisted-handoff)
 
 ## Delegate inside the parent's scope
 

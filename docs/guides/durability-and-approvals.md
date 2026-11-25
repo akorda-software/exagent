@@ -202,6 +202,23 @@ For a workflow step, only the sequence owner or the registered live Flow
 branch for the current attempt can certify its admission refusal. The
 Writer also checks the step cursor, earlier effects and worker drain.
 
+### Recover a persisted handoff
+
+A catalog-enabled Frame 3 keeps the authorized transfer and its batch
+evidence under the same run identity. Recover an expired owner and then
+resume the same run. If the handoff transition committed, the next cursor
+belongs to the destination. If the original batch is still awaiting review
+or reconciliation, resolve its pending or uncertain calls first. An
+interrupted result hook in a transfer batch can fail with
+`:continuation_handoff_control_unconfirmed`. The record keeps the confirmed
+raw effect and the recovery path never calls that tool or hook again.
+
+The origin and each destination use the run's trusted model codec, with
+their own model templates. Keep those templates and the catalog available
+for active records. On a resumed Server, later turns still start from the
+origin's saved model state. The optional segmented PostgreSQL store uses the
+same transition and receipt. [Handoff setup](coordination.md#let-a-model-hand-off-the-turn)
+
 ## Use persisted approval
 
 Run `EXAGENT_OFFLINE=1 MIX_ENV=test mix run examples/supervised_approval.exs`

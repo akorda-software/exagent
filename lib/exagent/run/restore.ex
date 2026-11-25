@@ -7,7 +7,7 @@ defmodule ExAgent.Run.Restore do
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
-  alias ExAgent.Run.{Loop, Output}
+  alias ExAgent.Run.{Handoff, Loop, Output}
 
   def validate_model_reconciliation(%ExAgent{} = agent, record, config) when is_map(config) do
     initial = Run.init_state(agent, nil, [])
@@ -53,6 +53,7 @@ defmodule ExAgent.Run.Restore do
              state.execution_scope,
              state.continuation_frame
            ),
+         :ok <- restore_handoff_limits(state),
          :ok <- check_restored_batch(state),
          :ok <-
            Enum.reduce_while(nodes, :ok, fn {_, node}, :ok ->
@@ -63,6 +64,15 @@ defmodule ExAgent.Run.Restore do
            end) do
       {:ok, %{state | continuation_nodes: nodes}}
     end
+  end
+
+  defp restore_handoff_limits(state) do
+    Enum.reduce_while(state.handoff_usage_limits, :ok, fn limits, :ok ->
+      case ExecutionScope.restrict_usage(state.execution_scope, limits) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
   end
 
   defp check_restored_batch(%{continuation_frame: %{"cursor" => "batch"}} = state),
@@ -212,6 +222,7 @@ defmodule ExAgent.Run.Restore do
         with :ok <-
                ExAgent.Run.Capabilities.durable_guardrails(state.guardrails, :agent_continuation),
              :ok <- check_new_input(state),
+             {:ok, state} <- Handoff.prepare_history(state),
              {:ok, outputs} <- continuation_model_preflight_with_outputs(state),
              :ok <- check_restored_final_step(state),
              {:ok, prepared} <- Loop.prepare_agent_tools(state.agent.tools, outputs),
@@ -257,17 +268,21 @@ defmodule ExAgent.Run.Restore do
   end
 
   defp continuation_model_preflight_with_outputs(state, preflight \\ &model_preflight/4) do
-    with :ok <- ExAgent.Run.Handoff.check_durable(state.agent),
-         do: preflight_outputs(state, preflight)
+    if state.handoff_journal do
+      preflight_outputs(state, preflight)
+    else
+      with :ok <- Handoff.check_durable(state.agent), do: preflight_outputs(state, preflight)
+    end
   end
 
   defp preflight_outputs(state, preflight) do
     {mode, outputs, allow_text, object} = Output.output_config(state.agent)
 
     tools =
-      if state.continuation_frame && state.run_step > 0,
-        do: Map.values(state.prepared_tools),
-        else: state.agent.tools
+      if state.continuation_frame && state.run_step > 0 &&
+           not (state.handoff_journal != nil and is_nil(state.model_request_id)),
+         do: Map.values(state.prepared_tools),
+         else: state.agent.tools ++ ExAgent.Handoff.tools(state.agent.handoffs)
 
     params = %ModelRequestParameters{
       function_tools: tools,

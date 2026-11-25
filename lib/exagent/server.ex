@@ -2216,7 +2216,7 @@ defmodule ExAgent.Server do
              {config.store.namespace, :agent, config.id}
            ),
          {:ok, messages} <- Snapshot.messages(snapshot),
-         {:ok, model} <- ExAgent.Continuation.Frame.model_from_record(agent.model, record, config) do
+         {:ok, model} <- ExAgent.Continuation.Frame.model_from_record(agent, record, config) do
       status =
         case record["execution"]["state"] do
           state when state in ~w(pending ready) ->
@@ -2679,7 +2679,10 @@ defmodule ExAgent.Server do
   end
 
   defp continuation_definition(_agent, nil), do: :ok
-  defp continuation_definition(agent, _config), do: ExAgent.Run.Handoff.check_durable(agent)
+
+  defp continuation_definition(agent, config) do
+    with {:ok, _} <- ExAgent.Continuation.HandoffCatalog.bind(agent, config), do: :ok
+  end
 
   defp request_id(opts) do
     opts[:request_id] ||

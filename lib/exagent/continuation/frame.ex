@@ -5,6 +5,8 @@ defmodule ExAgent.Continuation.Frame do
   alias ExAgent.Continuation.{
     Approval,
     Authority,
+    HandoffCatalog,
+    HandoffJournal,
     Outcome,
     OutputResolution,
     PlanProjection,
@@ -36,7 +38,7 @@ defmodule ExAgent.Continuation.Frame do
         "model_binding" => binding,
         "cursor" => cursor,
         "run_id" => state.run_id,
-        "first_new_message_index" => state.first_new_message_index,
+        "first_new_message_index" => ExAgent.Run.Handoff.origin_index(state),
         "run_step" => state.run_step,
         "model_request_id" => state.model_request_id,
         "tool_retries" => state.tool_retries,
@@ -51,6 +53,8 @@ defmodule ExAgent.Continuation.Frame do
         "outcomes" => %{},
         "output_fingerprint" => if(state.run_step == 0, do: nil, else: output_hash)
       }
+
+      frame = HandoffJournal.put(frame, state.handoff_journal)
 
       if state.parent_run_id do
         with :ok <- validate(frame), do: {:ok, frame}
@@ -198,6 +202,7 @@ defmodule ExAgent.Continuation.Frame do
              fields(frame)
            ) and frame["frame_version"] == 3,
          :ok <- scope_version(frame),
+         true <- HandoffJournal.valid?(frame),
          true <- frame["cursor"] in ~w(request response batch finish),
          true <- Record.text?(frame["run_id"]),
          true <-
@@ -229,8 +234,7 @@ defmodule ExAgent.Continuation.Frame do
 
   defp fields(%{"frame_version" => 3} = frame),
     do:
-      @fields ++
-        ["model_binding"] ++ if(Map.has_key?(frame, "children"), do: ["children"], else: [])
+      @fields ++ ["model_binding"] ++ Enum.filter(~w(children handoff), &Map.has_key?(frame, &1))
 
   defp fields(_), do: @fields
 
@@ -560,7 +564,7 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
-  defp load_bound_model(template, frame, config) do
+  def load_bound_model(template, frame, config) do
     with :ok <- validate_binding(frame, template),
          {:ok, model} <- load_model(template, frame["model_data"], config),
          :ok <- validate_binding(frame, model),
@@ -1562,8 +1566,18 @@ defmodule ExAgent.Continuation.Frame do
          :ok <- executable(messages),
          :ok <- restore_position(record, frame, messages),
          :ok <- validate_current_call_ids(frame, messages),
+         state = %{
+           state
+           | messages: messages,
+             run_id: frame["run_id"],
+             root_run_id: frame["run_id"],
+             first_new_message_index: frame["first_new_message_index"]
+         },
+         {:ok, state} <- HandoffJournal.restore(state, frame, record, config),
          {:ok, model} <- load_bound_model(state.agent.model, frame, config),
-         {:ok, tools} <- restore_tools(state.agent.tools, frame["selected_tools"], config),
+         :ok <- HandoffJournal.check_model(state, model),
+         declared = state.agent.tools ++ ExAgent.Handoff.tools(state.agent.handoffs),
+         {:ok, tools} <- restore_tools(declared, frame["selected_tools"], config),
          {:ok, working_data} <-
            ExAgent.WorkingData.restore(state.capabilities, record, frame["run_id"], messages),
          {:ok, permission_floor} <- restore_permissions(frame["permissions"]),
@@ -1595,10 +1609,6 @@ defmodule ExAgent.Continuation.Frame do
       state = %{
         state
         | model: model,
-          messages: messages,
-          run_id: frame["run_id"],
-          root_run_id: frame["run_id"],
-          first_new_message_index: frame["first_new_message_index"],
           restored_working_data: working_data,
           run_step: frame["run_step"],
           model_request_id: frame["model_request_id"],
@@ -2348,18 +2358,25 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
-  def model_from_record(
-        template,
-        %{
-          "execution" => %{
-            "state" => "cancelled",
-            "effects" => effects,
-            "progress" => %{"runtime" => %{"abort_frame_version" => version} = frame}
-          }
-        } = record,
-        config
-      )
-      when map_size(effects) == 0 and version == 2 do
+  def model_from_record(%ExAgent{model: template} = agent, record, config),
+    do: restore_record_model(template, record, config, agent)
+
+  def model_from_record(template, record, config),
+    do: restore_record_model(template, record, config, nil)
+
+  defp restore_record_model(
+         template,
+         %{
+           "execution" => %{
+             "state" => "cancelled",
+             "effects" => effects,
+             "progress" => %{"runtime" => %{"abort_frame_version" => version} = frame}
+           }
+         } = record,
+         config,
+         _agent
+       )
+       when map_size(effects) == 0 and version == 2 do
     with true <- valid_abort?(frame),
          true <- frame["run_id"] === record["execution"]["run_id"],
          true <-
@@ -2377,17 +2394,21 @@ defmodule ExAgent.Continuation.Frame do
     _ -> {:error, :invalid_abort_frame}
   end
 
-  def model_from_record(template, record, config) do
+  defp restore_record_model(template, record, config, agent) do
     frame = record["execution"]["progress"]["runtime"]
 
     with :ok <- validate(frame),
          :ok <- graph_evidence(record),
+         :ok <- HandoffJournal.check_server_catalog(agent, config, frame),
          true <-
            Enum.all?(
              [:definition, :policy, :model_ref],
              &(config[&1] == record["execution"][Atom.to_string(&1)])
            ),
-         {:ok, model} <- load_bound_model(template, frame, config) do
+         source = frame["handoff"]["origin_model"] || frame,
+         {:ok, model} <- load_bound_model(template, source, config),
+         :ok <-
+           if(frame["handoff"], do: HandoffCatalog.validate_model(template, model), else: :ok) do
       {:ok, model}
     else
       false -> {:error, :continuation_definition_changed}

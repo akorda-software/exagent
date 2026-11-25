@@ -13,6 +13,15 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Traspaso persistido (ola 13).** Frame3 confirma catálogo, destino,
+  argumentos y evidencia del lote en el mismo CAS. Siguen el mismo run
+  la aprobación en Server y Jobs, el ledger y las imágenes autorizadas.
+  `continuation_handoff_test.exs` verifica pérdida de dueño y acuse,
+  reconciliación explícita y rechazo de catálogos cambiados.
+  `postgres_segments_test.exs` cubre Jobs en PostgreSQL 17.4 segmentado.
+  `handoff_test.exs` cubre los dos hallazgos de QA. Los workflows y el
+  chat persistido de Session conservan su rechazo.
+
 - **Evaluación muestreada (ola 12, punto 8).** `Eval.Online` admite
   terminales confirmados de run, Server, Session y C7. La cola limita
   admisión y deduplica por ámbito, run y versión. Exporta telemetría y
@@ -27,8 +36,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `handoff_test.exs` comprueba cierre de lote, permisos, plazo, ledger,
   imágenes, contexto firmado por HTTP local, stream, Server y Session.
   `examples/model_handoff.exs` ejecuta una transferencia sin proveedor real.
-  C7 rechaza la configuración. Pendiente una transición persistida que
-  ligue destino, argumentos aprobados y evidencia confirmada del lote.
+  La persistencia del traspaso entró en la ola 13.
 - **Segmentos PostgreSQL (ola 12, punto 6).** El DDL v3 y `segments: true`
   activan escrituras incrementales para C7, Jobs y snapshots de Server y
   Session. En 42.000 transiciones con PostgreSQL 17.4, el tamaño físico pasó

@@ -2,13 +2,14 @@ defmodule ExAgent.Run.Handoff do
   @moduledoc false
 
   alias ExAgent.{ExecutionScope, Handoff, Model, ModelProfile, Retention, Run}
+  alias ExAgent.Continuation.{HandoffJournal, Writer}
   alias ExAgent.Message.{Part, Request, Response, Transcript}
-  alias ExAgent.Run.{Capabilities, Config}
+  alias ExAgent.Run.{Capabilities, Config, Loop}
   alias ExAgent.Tool.{Content, Identity}
 
   # The current model and its hooks see only this phase's history. Keep the
   # confirmed prefix for the host, with no duplicate synthetic seed in Result.
-  defstruct [:prefix, :origin_index, :history_limit, :origin_model]
+  defstruct [:prefix, :origin_index, :history_limit, :origin_model, :origin_agent]
 
   def check_durable(%ExAgent{handoffs: [_ | _]}),
     do: {:error, {:unsupported, :continuation_handoff}}
@@ -65,6 +66,8 @@ defmodule ExAgent.Run.Handoff do
   # A fresh turn starts on the configured agent. When opting into handoffs,
   # send older turns as text so another provider's signed replies never get
   # replayed on that agent. The original history is still returned to the host.
+  def prepare_history(%{handoff_history: %__MODULE__{}} = state), do: {:ok, state}
+
   def prepare_history(
         %{agent: %{handoffs: catalog}, on_handoff: route, first_new_message_index: count} = state
       )
@@ -87,7 +90,13 @@ defmodule ExAgent.Run.Handoff do
     {:next_step, state}
   end
 
-  def continue(state, {id, note, call_id}, returns) do
+  def continue(state, {id, args, call_id}, returns) when is_map(args),
+    do: transfer(state, id, args["note"] || "", call_id, returns)
+
+  def continue(state, {id, note, call_id}, returns),
+    do: transfer(state, id, note, call_id, returns)
+
+  defp transfer(state, id, note, call_id, returns) do
     target = Enum.find(state.agent.handoffs, &(&1.id == id))
 
     data = %{
@@ -101,9 +110,10 @@ defmodule ExAgent.Run.Handoff do
          :ok <- ExAgent.RunStream.check_cancellation(),
          :ok <- ExecutionScope.check_request(state.execution_scope),
          {:ok, next, guards} <- successor(state, target, note, returns),
-         :ok <- ExecutionScope.restrict_usage(next.execution_scope, next.usage_limits),
+         :ok <- ExecutionScope.restrict_usage(next.execution_scope, target.agent.usage_limits),
          :ok <- ExecutionScope.check_request(next.execution_scope),
-         :ok <- authorize_host(state, target, data) do
+         :ok <- authorize_host(state, target, data),
+         {:ok, next} <- commit(state, next, target, call_id) do
       Run.finish_step(state, :continued)
       Run.emit(state, :run_handoff, data)
 
@@ -115,6 +125,17 @@ defmodule ExAgent.Run.Handoff do
       {:error, reason} -> Run.fail(state, reason)
     end
   end
+
+  defp commit(%{continuation: nil}, next, _target, _call), do: {:ok, next}
+
+  defp commit(state, next, target, call) do
+    target = HandoffJournal.target(state, Handoff.tool_name(target))
+
+    with {:ok, journal} <- Writer.handoff(state.continuation, next, target, call),
+         do: {:ok, %{next | handoff_journal: journal}}
+  end
+
+  defp supported(%{handoff_journal: %{}, continuation: pid}) when is_pid(pid), do: :ok
 
   defp supported(%{continuation: nil, execution_scope: scope}) do
     if ExecutionScope.durable?(scope),
@@ -135,69 +156,99 @@ defmodule ExAgent.Run.Handoff do
     do: state.on_handoff.(target, Map.put(data, :run_id, state.run_id))
 
   defp successor(state, target, note, returns) do
-    agent = Config.definition!(target.agent)
-    guards = Capabilities.guardrails!(agent.capabilities)
+    {next, guards} = activate(state, target)
     prefix = messages(state)
     presentation = presentation(state, prefix)
     presentation = %{presentation | origin_model: presentation.origin_model || state.model}
-    limit = min(remaining(presentation), min(state.max_history_bytes, agent.max_history_bytes))
-    payload = min(state.max_payload_bytes, agent.max_payload_bytes)
-    view_limit = min(target.max_history_bytes, min(payload, max(0, div(limit, 2))))
-    view = view(state, target, agent.model, note, returns, view_limit)
-    seed = seed(agent, view, state.run_id)
+
+    limit =
+      min(remaining(presentation), min(state.max_history_bytes, next.agent.max_history_bytes))
+
+    view_limit = min(target.max_history_bytes, min(next.max_payload_bytes, div(limit, 2)))
+    view = view(state, target, next.model, note, returns, view_limit)
+    seed = seed(next.agent, view, state.run_id)
 
     with :ok <- Retention.check([seed], limit, :projection),
          :ok <- Retention.check(view, view_limit, :projection) do
-      # All output validators still apply. The active agent supplies the schema
-      # and runs its own validators before the previous phases' policies.
-      max_steps = min(state.max_steps, state.run_step + agent.max_steps)
-
-      on_max_steps =
-        if max_steps == state.max_steps and state.agent.on_max_steps == :final,
-          do: :final,
-          else: agent.on_max_steps
-
-      agent = %{
-        agent
-        | output_validators: agent.output_validators ++ state.agent.output_validators,
-          on_max_steps: on_max_steps
-      }
-
-      next = %{
-        state
-        | agent: agent,
-          model: agent.model,
-          prompt: view,
-          settings: agent.model_settings,
-          base_settings: agent.model_settings,
-          usage_limits: agent.usage_limits,
-          tool_timeout: agent.tool_timeout,
-          max_steps: max_steps,
-          max_payload_bytes: payload,
-          capabilities: agent.capabilities,
-          capability_instructions: nil,
-          guardrails: state.guardrails ++ guards,
-          tool_guardrail_stop: nil,
-          model_request: nil,
-          model_request_id: nil,
-          request_messages: nil,
-          prepared_output: nil,
-          pending_response: nil,
-          output_name: nil,
-          output_retries_used: 0,
-          tool_retries: %{},
-          handoff_target: target.id
-      }
-
-      {:ok, set_history(next, presentation, limit, [seed]), guards}
+      {:ok, set_history(%{next | prompt: view}, presentation, limit, [seed]), guards}
     end
+  end
+
+  # Also used to reconstruct the phase policies from sealed transfers. The
+  # active agent runs its output validators before previous phases' policies.
+  def activate(state, target) do
+    agent = Config.definition!(target.agent)
+    guards = Capabilities.guardrails!(agent.capabilities)
+    max_steps = min(state.max_steps, state.run_step + agent.max_steps)
+
+    on_max_steps =
+      if max_steps == state.max_steps and state.agent.on_max_steps == :final,
+        do: :final,
+        else: agent.on_max_steps
+
+    agent = %{
+      agent
+      | output_validators: agent.output_validators ++ state.agent.output_validators,
+        on_max_steps: on_max_steps
+    }
+
+    next = %{
+      state
+      | agent: agent,
+        model: agent.model,
+        settings: agent.model_settings,
+        base_settings: agent.model_settings,
+        tool_timeout: agent.tool_timeout,
+        max_steps: max_steps,
+        max_payload_bytes: min(state.max_payload_bytes, agent.max_payload_bytes),
+        capabilities: agent.capabilities,
+        capability_instructions: nil,
+        guardrails: state.guardrails ++ guards,
+        tool_guardrail_stop: nil,
+        model_request: nil,
+        model_request_id: nil,
+        request_messages: nil,
+        prepared_tools: %{},
+        prepared_output: nil,
+        params: Loop.parameters(agent, []),
+        pending_response: nil,
+        output_name: nil,
+        output_retries_used: 0,
+        tool_retries: %{},
+        handoff_target: target.id
+    }
+
+    next =
+      if state.handoff_journal do
+        %{
+          next
+          | handoff_catalog: state.handoff_catalog.targets[target.id],
+            handoff_usage_limits: state.handoff_usage_limits ++ List.wrap(agent.usage_limits)
+        }
+      else
+        %{next | usage_limits: agent.usage_limits}
+      end
+
+    {next, guards}
+  end
+
+  def restore_history(source, next, model, index, phase_limit) do
+    {prefix, tail} = Enum.split(source.messages, index)
+    presentation = %{presentation(source, prefix) | origin_model: model}
+    limit = min(remaining(presentation), min(next.agent.max_history_bytes, phase_limit))
+    view = next.handoff_journal["view"]
+    messages = [seed(next.agent, view, source.run_id) | tail]
+
+    with :ok <- Retention.check(messages, limit, :projection),
+         do: {:ok, set_history(%{next | prompt: view}, presentation, limit, messages)}
   end
 
   defp presentation(%{handoff_history: nil} = state, prefix) do
     %__MODULE__{
       prefix: prefix,
       origin_index: state.first_new_message_index,
-      history_limit: state.max_history_bytes
+      history_limit: state.max_history_bytes,
+      origin_agent: state.agent
     }
   end
 
@@ -234,6 +285,9 @@ defmodule ExAgent.Run.Handoff do
 
   def model(%{handoff_history: %{origin_model: %_{} = model}}), do: model
   def model(state), do: state.model
+
+  def agent(%{handoff_history: %{origin_agent: %ExAgent{} = agent}}), do: agent
+  def agent(state), do: state.agent
 
   # Hook projections can change the destination model. Check the actual model
   # before sending any attachments handed over to this phase.
@@ -285,10 +339,29 @@ defmodule ExAgent.Run.Handoff do
     |> String.byte_slice(0, limit)
   end
 
+  defp transcript_part(%Part.ToolReturn{status: status} = part)
+       when status not in [nil, :succeeded] do
+    notice =
+      case status do
+        :validation_error -> "The tool arguments were rejected."
+        :denied -> "The call was denied."
+        :not_executed -> "The call did not run."
+        :unknown -> "The call outcome is unknown."
+        :deferred -> "The call is waiting for a result."
+        :pending -> "The call is waiting for approval."
+        _ -> "The call returned an error."
+      end
+
+    %{part | content: notice}
+  end
+
   defp transcript_part(%Part.ToolReturn{content: %Content{parts: parts} = value} = part) do
     text = for %{"type" => "text", "text" => text} <- parts, do: text
     %{part | content: Enum.join(text ++ [Content.preview(value)], "\n")}
   end
+
+  defp transcript_part(%Part.Retry{} = part),
+    do: %{part | content: "The model was asked to correct its response."}
 
   defp transcript_part(part), do: part
 

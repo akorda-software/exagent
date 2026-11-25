@@ -918,8 +918,18 @@ source. Authorize each generated `transfer_to_<id>` tool with your existing
 permissions. Stream and Server consumers can handle `:run_handoff` and read
 `handoff_target` from the terminal. Catalog-enabled agents send a bounded
 text view of previous turns on new requests. The original messages remain
-available to the host. Keep catalogs off agents used with C7, which returns
-`{:unsupported, :continuation_handoff}`.
+available to the host.
+
+Root C7 agent runs, Server and durable Jobs can now persist these transfers.
+Give their continuation codec support for every destination model. Keep
+the saved catalog available until its runs finish. If a pending run used
+no catalog, resume it with its original definition before enabling one
+for a new run. A mismatch returns `:continuation_handoff_catalog_changed`.
+Update the host definition version for changes to opaque settings and
+callbacks. Pass `Handoff.tool(destination)` when editing an approval.
+Existing records still restore. Upgrade all readers before enabling
+catalogs for C7. Records with handoff metadata require this version of the
+Frame 3 reader. [Persisted handoffs](coordination.md#resume-a-persisted-transfer)
 
 ## Older upgrades
 

@@ -181,6 +181,7 @@ defmodule ExAgent.Continuation.Record do
          true <- record["updated_at"] >= record["created_at"],
          {:ok, _} <- execution_snapshot(record["snapshot"], key, record["execution"]),
          true <- execution?(record["execution"]),
+         true <- handoff_frame?(record["execution"]["progress"]["runtime"]),
          true <- structural_consistent?(record),
          true <- receipts?(record["receipts"], record["revision"]),
          true <-
@@ -197,6 +198,9 @@ defmodule ExAgent.Continuation.Record do
   end
 
   defp validate_and_encode(_, _), do: {:error, :invalid_record}
+
+  defp handoff_frame?(%{"handoff" => _} = frame), do: Frame.validate(frame) == :ok
+  defp handoff_frame?(_), do: true
 
   defp record_version?(%{"record_version" => 1, "execution" => %{"execution_version" => 1}}),
     do: true

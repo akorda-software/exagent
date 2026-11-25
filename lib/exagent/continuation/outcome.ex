@@ -82,12 +82,34 @@ defmodule ExAgent.Continuation.Outcome do
   end
 
   def valid?(%{"runtime_outcome_version" => 1} = data) do
-    Record.exact?(data, ~w(runtime_outcome_version phase raw_hash result_hash)) and
+    fields = ~w(runtime_outcome_version phase raw_hash result_hash)
+    fields = if Map.has_key?(data, "control"), do: ["control" | fields], else: fields
+
+    Record.exact?(data, fields) and
       data["phase"] in ~w(raw final) and hash?(data["raw_hash"]) and hash?(data["result_hash"]) and
-      (data["phase"] == "final" or data["raw_hash"] === data["result_hash"])
+      (data["phase"] == "final" or data["raw_hash"] === data["result_hash"]) and
+      control_valid?(data)
   end
 
   def valid?(_), do: false
+
+  def with_control(outcome, nil), do: outcome
+
+  def with_control(outcome, {retry, error}),
+    do:
+      put_in(outcome, ~w(data control), %{
+        "retry" => retry,
+        "fatal" => not retry and not is_nil(error)
+      })
+
+  defp control_valid?(%{"control" => control, "phase" => "final"}) do
+    Record.exact?(control, ~w(retry fatal)) and
+      is_boolean(control["retry"]) and is_boolean(control["fatal"]) and
+      not (control["retry"] and control["fatal"])
+  end
+
+  defp control_valid?(data), do: not Map.has_key?(data, "control")
+
   def hash?(value), do: is_binary(value) and Regex.match?(~r/\A[0-9a-f]{64}\z/, value)
 
   @max_meta_bytes 65_536

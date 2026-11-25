@@ -104,26 +104,31 @@ defmodule ExAgent.Handoff do
   def tool_name(%__MODULE__{id: id}), do: "transfer_to_" <> id
 
   @doc false
-  def tools(entries) do
-    Enum.map(entries, fn entry ->
-      Tool.new(
-        name: tool_name(entry),
-        description:
-          "Hand the current turn to a specialist who answers the user. " <> entry.description,
-        takes_ctx: false,
-        call: fn _args -> %{"requested" => true} end,
-        parameters_json_schema: %{
-          "type" => "object",
-          "properties" => %{
-            "note" => %{
-              "type" => "string",
-              "description" => "Optional context for the specialist.",
-              "maxLength" => 1_000
-            }
-          },
-          "additionalProperties" => false
-        }
-      )
-    end)
+  def tools(entries), do: Enum.map(entries, &tool/1)
+
+  @doc """
+  Return the tool offered for this destination. Pass it as `:tool` to
+  `ExAgent.Continuation.decide/4` when editing a handoff's arguments.
+  """
+  @spec tool(t()) :: Tool.t()
+  def tool(%__MODULE__{} = entry) do
+    Tool.new(
+      name: tool_name(entry),
+      description:
+        "Hand the current turn to a specialist who answers the user. " <> entry.description,
+      takes_ctx: false,
+      call: fn _args -> %{"requested" => true} end,
+      parameters_json_schema: %{
+        "type" => "object",
+        "properties" => %{
+          "note" => %{
+            "type" => "string",
+            "description" => "Optional context for the specialist.",
+            "maxLength" => 1_000
+          }
+        },
+        "additionalProperties" => false
+      }
+    )
   end
 end

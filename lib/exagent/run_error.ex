@@ -31,10 +31,16 @@ defmodule ExAgent.RunError do
   before Store IO. A rejected correction batch at a volatile request boundary
   retains the guardrail or retention reason and the preceding history.
 
-  A handoff catalog in a persisted execution returns
-  `{:unsupported, :continuation_handoff}`. A volatile model response with
-  more than one selected transfer call fails with `:multiple_handoffs`
-  before dispatching its batch. If a successor request still carries images
+  A model response with more than one selected transfer call fails with
+  `:multiple_handoffs` before dispatching its batch. A persisted agent run
+  rejects a changed catalog with `:continuation_handoff_catalog_changed`.
+  `:invalid_continuation_handoff` reports that the journal could not certify
+  a transfer. `:continuation_handoff_batch_failed` denotes a saved fatal tool
+  control. `:continuation_handoff_control_unconfirmed` denotes a raw result
+  whose hook completion could not be verified. Composition, Flow, delegated
+  continuations and persisted Session chat return
+  `{:unsupported, :continuation_handoff}` for model-directed handoffs.
+  If a successor request still carries images
   after a hook chooses a model without image input support, it fails with
   `{:unsupported, :handoff_image_input}` before requesting that model.
   A volatile Session that refuses a transfer reports `{:handoff_refused, reason}`.

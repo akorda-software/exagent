@@ -1,10 +1,21 @@
 defmodule ExAgent.Continuation.Transition do
   @moduledoc false
   alias ExAgent.Continuation.Record
-  alias ExAgent.Continuation.{Approval, Budget, Deferral, Outcome, Frame, Retry, ToolEvidence}
+
+  alias ExAgent.Continuation.{
+    Approval,
+    Budget,
+    Deferral,
+    Outcome,
+    Frame,
+    HandoffJournal,
+    Retry,
+    ToolEvidence
+  }
+
   alias ExAgent.Tool.JSON
 
-  @operations ~w(create create_cancelled start claim release_claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed)
+  @operations ~w(create create_cancelled start claim release_claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -124,6 +135,7 @@ defmodule ExAgent.Continuation.Transition do
         with {:ok, changed} <- reduce_command(current, c, now),
              :ok <- budget_not_regressed(current, changed, c["operation"]),
              :ok <- approvals_not_regressed(current, changed, c["operation"]),
+             :ok <- HandoffJournal.preserve(current, changed, c["operation"]),
              :ok <- snapshot_not_regressed(current, changed) do
           if changed == :delete,
             do: {:ok, %{record: nil, receipt: nil, replayed: false}},
@@ -210,6 +222,7 @@ defmodule ExAgent.Continuation.Transition do
 
     cond do
       not Record.exact?(e, fields) or not Record.execution?(execution) or
+        not HandoffJournal.initial?(e["progress"]["runtime"]) or
         (e["progress"]["runtime"]["frame_version"] in [10, 11] and
            (terminal? or e["progress"]["runtime"]["cursor"] != "empty" or
               e["progress"]["runtime"]["frontier"] != %{
@@ -358,6 +371,17 @@ defmodule ExAgent.Continuation.Transition do
        r |> Map.put("snapshot", p["snapshot"]) |> put_in(["execution", "progress"], p["progress"])}
     else
       false -> {:error, :invalid_command}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp reduce(r, "handoff", p, now) do
+    with :ok <- worker(r, p, ~w(frame snapshot target call_id view), now),
+         :ok <- no_running(r),
+         false <- open?(r["execution"]) or expired?(r["execution"], now) do
+      HandoffJournal.consume(r, p["frame"], p["snapshot"], p["target"], p["call_id"], p["view"])
+    else
+      true -> {:error, :invalid_continuation_handoff}
       {:error, _} = error -> error
     end
   end

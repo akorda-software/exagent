@@ -68,6 +68,9 @@ defmodule ExAgent.Run do
             continuation_nodes: %{},
             continuation_retry: nil,
             continuation_error: nil,
+            handoff_catalog: nil,
+            handoff_journal: nil,
+            handoff_usage_limits: [],
             handoff_history: nil,
             handoff_target: nil,
             on_handoff: nil,
@@ -404,6 +407,9 @@ defmodule ExAgent.Run do
          %Part.ToolReturn{} = part <- ExAgent.Continuation.Frame.outcome(frame, call.tool_call_id) do
       case ExAgent.Continuation.Writer.saved(state.continuation, state.run_id, call.tool_call_id) do
         %Part.ToolReturn{} = settled ->
+          settled
+
+        {:settled, settled, _, _} ->
           settled
 
         _ ->

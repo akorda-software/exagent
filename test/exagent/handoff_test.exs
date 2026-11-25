@@ -526,6 +526,36 @@ defmodule ExAgent.HandoffTest do
     [_, %{json: source_again}] = MCPHTTPServer.journal(origin)
     assert Jason.encode!(source_again) =~ "Specialist HTTP answer"
     refute Jason.encode!(source_again) =~ "signed-fixture"
+
+    :ok = MCPHTTPServer.handler(origin, fn _ -> json(first) end)
+    start_supervised!({Store.ETS, name: __MODULE__})
+    store = Store.scoped({Store.ETS, __MODULE__}, "handoff-http")
+    config = continuation(store)
+    permissions = Permissions.new!(rules: [{@transfer, :ask}])
+
+    assert {:ok, %{status: :paused}} =
+             ExAgent.run(router, "An approved question",
+               continuation: config,
+               permissions: permissions
+             )
+
+    assert {:ok, [approval]} = ExAgent.Continuation.pending(store, config.id)
+
+    assert {:ok, %{continuation: reference}} =
+             ExAgent.Continuation.decide(store, approval, :approve,
+               actor: "reviewer",
+               authorize: fn actor, :approve, _ -> {:ok, actor} end
+             )
+
+    assert {:ok, %{output: "Specialist HTTP answer", messages: history}} =
+             ExAgent.resume(router, reference, continuation: config, permissions: permissions)
+
+    assert Message.to_json(history) =~ "signed-fixture"
+    assert length(MCPHTTPServer.journal(origin)) == 3
+    [_, %{json: recovered_wire}] = MCPHTTPServer.journal(successor)
+    wire = Jason.encode!(recovered_wire)
+    assert wire =~ "An approved question"
+    refute wire =~ "signed-fixture"
   end
 
   test "Session transfers its volatile actor before the specialist starts" do
@@ -607,7 +637,7 @@ defmodule ExAgent.HandoffTest do
     refute_received {:target_request, _, _}
   end
 
-  test "C7 rejects a catalog with a typed failure before model IO or creating a record" do
+  test "C7 rejects handoffs in structural workflows and Session chat before effects" do
     owner = self()
     specialist = target(owner)
 
@@ -626,27 +656,6 @@ defmodule ExAgent.HandoffTest do
     config = continuation(store)
     reason = {:unsupported, :continuation_handoff}
 
-    assert {:error, %{reason: ^reason}} = ExAgent.run(root, "go", continuation: config)
-
-    assert [{:error, %{reason: ^reason}}] =
-             ExAgent.run_stream(root, "go", continuation: config) |> Enum.to_list()
-
-    assert {:error, %{reason: ^reason}} =
-             ExAgent.resume(root, %{id: config.id, record_id: "missing", revision: 1},
-               continuation: config
-             )
-
-    assert {:error, :not_found} = Store.load_record(store, :agent, config.id)
-
-    assert {:error, ^reason} =
-             Server.start_link(
-               agent: root,
-               agent_id: config.id,
-               namespace: "handoff-test",
-               store: store,
-               continuation: Map.drop(config, [:store, :id])
-             )
-
     for {module, fixture} <- [{Composition, :sequence}, {Flow, :flow}] do
       {definition, opts} = apply(ExAgent.PublishedContinuationFixture, fixture, [owner, store])
       definition = %{definition | steps: Enum.map(definition.steps, &%{&1 | agent: root})}
@@ -658,8 +667,66 @@ defmodule ExAgent.HandoffTest do
     assert {:ok, "router"} = Session.start(session)
     assert {:error, ^reason} = Session.chat(session, "router", "go", continuation: config)
 
+    assert {:error, :not_found} = Store.load_record(store, :agent, config.id)
     refute_received :source_io
     refute_received {:target_request, _, _}
+  end
+
+  test "ambiguous handoffs reject the whole batch before the output function or an ordinary tool" do
+    owner = self()
+    specialist = target(owner)
+
+    output =
+      ExAgent.Output.function("finish", %{"type" => "object"}, fn _, _ ->
+        send(owner, :output_ran)
+        {:ok, "structured"}
+      end)
+
+    sibling = Tool.new(name: "sibling", call: fn _, _ -> send(owner, :tool_ran) end)
+
+    calls = [
+      transfer(),
+      call("finish", "output", %{}),
+      call("transfer_to_other", "other", %{}),
+      call("sibling", "sibling", %{})
+    ]
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{script: [batch(calls)]},
+        handoffs: [entry(specialist), entry(specialist, id: "other")],
+        tools: [sibling],
+        output: output
+      )
+
+    assert {:error, %{reason: :multiple_handoffs, partial: %{tool_calls: 0}}} =
+             ExAgent.run(agent, "route")
+
+    refute_received :output_ran
+    refute_received :tool_ran
+    refute_received {:target_request, _, _}
+  end
+
+  test "the specialist sees a fixed notice instead of the rejected argument and its path" do
+    owner = self()
+    private = "private-field-in-tool-args"
+
+    lookup =
+      Tool.new(
+        name: "lookup",
+        parameters_json_schema: %{"type" => "object", "additionalProperties" => false},
+        call: fn _, _ -> send(owner, :lookup_called) end
+      )
+
+    calls = [call("lookup", "lookup-1", %{private => true}), transfer()]
+    agent = source(target(owner), tools: [lookup], script: [batch(calls)])
+
+    assert {:ok, %{output: "Specialist answer", messages: messages}} = ExAgent.run(agent, "route")
+    assert Message.to_json(messages) =~ private
+    refute_received :lookup_called
+    assert_receive {:target_request, [%Request{parts: [%Part.User{content: view}]}], _}
+    assert view =~ "The tool arguments were rejected."
+    refute view =~ private
   end
 
   test "validates destination ids, configurations and collision-free inventory" do

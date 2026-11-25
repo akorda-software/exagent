@@ -9,6 +9,7 @@ defmodule ExAgent.Continuation.Writer do
     Budget,
     Checkpoint,
     Frame,
+    HandoffJournal,
     Outcome,
     OutputResolution,
     OutcomeReservation,
@@ -448,15 +449,21 @@ defmodule ExAgent.Continuation.Writer do
   def tool_resolution(pid, run, parts, controls, settle_error),
     do: call(pid, {:tool_resolution, run, parts, controls, settle_error})
 
-  def settle(nil, _, parts), do: {parts, nil}
+  def settle(nil, _, parts, _), do: {parts, nil}
 
-  def settle(pid, state, parts) do
-    case call(pid, {:settle, state, parts}) do
+  def settle(pid, state, parts, controls) do
+    case call(pid, {:settle, state, parts, controls}) do
       {:ok, retained} -> {retained, nil}
       {:settled, retained, reason} -> {retained, reason}
       {:error, reason} -> {parts, reason}
     end
   end
+
+  def handoff_args(pid, run, call, target),
+    do: call(pid, {:handoff_args, run, call, target})
+
+  def handoff(pid, next, target, call),
+    do: call(pid, {:handoff, next, target, call})
 
   def reference(pid), do: call(pid, :reference)
   def confirmed_record(pid), do: call(pid, :confirmed_record)
@@ -1188,7 +1195,7 @@ defmodule ExAgent.Continuation.Writer do
              "phase" => "model_dispatch",
              "run_id" => run.run_id,
              "step" => run.run_step,
-             "history_index" => length(run.messages),
+             "history_index" => length(ExAgent.Run.Handoff.messages(run)),
              "request_data" => request_data
            }
          },
@@ -1340,6 +1347,11 @@ defmodule ExAgent.Continuation.Writer do
           intent
           |> put_in(["payload", "call_hash"], original_hash)
           |> put_in(["payload", "phase"], "dispatch")
+
+        intent =
+          if target = HandoffJournal.target(run, tool.name),
+            do: put_in(intent, ["payload", "handoff_target"], target),
+            else: intent
 
         # Reconciliation has no live tool definition. The intent carries the
         # declared schema of the success value the host may later attest.
@@ -1543,14 +1555,16 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  def handle_call({:settle, run, parts}, _, s) do
+  def handle_call({:settle, run, parts, controls}, _, s) do
     result =
-      Enum.reduce_while(parts, {:ok, s, %{}, nil}, fn
-        %{status: status}, acc when status in [:pending, :deferred] ->
+      Enum.reduce_while(Enum.zip(parts, controls), {:ok, s, %{}, nil}, fn
+        {%{status: status}, _}, acc when status in [:pending, :deferred] ->
           {:cont, acc}
 
-        part, {:ok, current, replacements, error} ->
-          case settle_part(current, run, part) do
+        {part, control}, {:ok, current, replacements, error} ->
+          control = if run.handoff_journal, do: control
+
+          case settle_part(current, run, part, control) do
             {:ok, next} ->
               {:cont, {:ok, next, replacements, error}}
 
@@ -1571,6 +1585,45 @@ defmodule ExAgent.Continuation.Writer do
       {:error, reason, s, replacements} ->
         {:reply, {:settled, Enum.map(parts, &Map.get(replacements, &1.tool_call_id, &1)), reason},
          s}
+    end
+  end
+
+  def handle_call({:handoff_args, run, call, target}, {owner, _}, %{owner: owner} = s),
+    do: {:reply, HandoffJournal.args(s.record, run, call, target), s}
+
+  def handle_call({:handoff, run, target, call}, {owner, _}, %{owner: owner} = s) do
+    previous = s.record["execution"]["progress"]["runtime"]
+
+    with true <- is_nil(run.parent_run_id),
+         {:ok, frame} <- Frame.capture(run, s.config, "request"),
+         {:ok, view} <- ExAgent.Tool.JSON.normalize(run.prompt),
+         payload =
+           worker(s, %{
+             "frame" => %{frame | "permissions" => previous["permissions"]},
+             "snapshot" => snapshot(run, s),
+             "target" => target,
+             "call_id" => call,
+             "view" => view
+           }),
+         :ok <- command_capacity(s, "handoff", payload) do
+      {reply, next} = write(s, "handoff", payload)
+
+      reply =
+        case reply do
+          {:ok, %{replayed: false}} ->
+            {:ok, get_in(next.record, ~w(execution progress runtime handoff))}
+
+          {:ok, _} ->
+            {:error, :stale_receipt}
+
+          error ->
+            error
+        end
+
+      {:reply, reply, next}
+    else
+      {:error, _} = error -> {:reply, error, s}
+      _ -> {:reply, {:error, :invalid_continuation_handoff}, s}
     end
   end
 
@@ -1826,11 +1879,11 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp settle_part(%{record: %{"execution" => %{"state" => state}}} = s, _, _)
+  defp settle_part(%{record: %{"execution" => %{"state" => state}}} = s, _, _, _)
        when state != "claimed",
        do: {:error, :execution_not_claimed, s}
 
-  defp settle_part(s, run, part) do
+  defp settle_part(s, run, part, control) do
     case Frame.child_for(
            s.record["execution"]["progress"]["runtime"],
            run.run_id,
@@ -1838,7 +1891,7 @@ defmodule ExAgent.Continuation.Writer do
            part.tool_call_id
          ) do
       nil ->
-        settle_tool_part(s, run, part)
+        settle_tool_part(s, run, part, control)
 
       {id, _} ->
         case delegation_outcome(s, run, part, id, "final") do
@@ -1921,7 +1974,7 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp settle_tool_part(s, run, part) do
+  defp settle_tool_part(s, run, part, control) do
     effect_id = Retry.active_id(s.record["execution"], effect_id(run, "tool", part.tool_call_id))
     previous = s.record["execution"]["effects"][effect_id]
 
@@ -1951,6 +2004,7 @@ defmodule ExAgent.Continuation.Writer do
             call = original_call(run, part.tool_call_id)
             {:ok, call_hash} = Outcome.call_hash(call)
             {:ok, outcome} = Outcome.new(part, "final")
+            outcome = Outcome.with_control(outcome, control)
 
             intent = %{
               "kind" => "tool",
@@ -1973,6 +2027,7 @@ defmodule ExAgent.Continuation.Writer do
 
         %{"state" => "confirmed", "outcome" => %{"data" => %{"phase" => "raw"} = data}} ->
           {:ok, outcome} = Outcome.new(part, "final", data["raw_hash"])
+          outcome = Outcome.with_control(outcome, control)
           final_payload = Map.put(payload, "outcome", outcome)
 
           case tool_command_capacity(s, "finalize_call", final_payload) do
@@ -1988,6 +2043,7 @@ defmodule ExAgent.Continuation.Writer do
               }
 
               {:ok, outcome} = Outcome.new(retained, "final", data["raw_hash"])
+              outcome = Outcome.with_control(outcome, if(control, do: {false, reason}))
 
               progress =
                 Map.update!(progress, "runtime", &Frame.put_outcome(&1, run.run_id, retained))
@@ -2316,7 +2372,7 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, reply, next}
   end
 
-  defp handle10({:settle, _, parts}, _, s), do: {:reply, {:ok, parts}, s}
+  defp handle10({:settle, _, parts, _}, _, s), do: {:reply, {:ok, parts}, s}
 
   defp handle10({:tool_resolution, run, parts, _, error}, _, s) do
     cond do
@@ -2492,9 +2548,11 @@ defmodule ExAgent.Continuation.Writer do
   defp failed10(_, s), do: {:reply, :ok, s}
 
   defp stub_admission_error(run, tool) do
-    case ExAgent.Testing.admit(run.execution_scope.fixture, tool, true) do
-      :ok -> nil
-      error -> error
+    unless HandoffJournal.target(run, tool.name) do
+      case ExAgent.Testing.admit(run.execution_scope.fixture, tool, true) do
+        :ok -> nil
+        error -> error
+      end
     end
   end
 
@@ -2672,6 +2730,9 @@ defmodule ExAgent.Continuation.Writer do
           data["phase"] == "raw" ->
             {:raw, part}
 
+          control = data["control"] ->
+            {:settled, part, control["retry"], control["fatal"]}
+
           true ->
             part
         end
@@ -2777,7 +2838,8 @@ defmodule ExAgent.Continuation.Writer do
         do: previous["selected_tools"],
         else: %{}
 
-    with {:ok, frame} <-
+    with :ok <- HandoffJournal.check_model(run, run.model),
+         {:ok, frame} <-
            Frame.capture(
              run,
              node_config(s, run.run_id),
@@ -2951,7 +3013,7 @@ defmodule ExAgent.Continuation.Writer do
     {:ok, previous} = Message.from_json(saved["message_history"])
     response = List.last(run.messages)
     omitted = Retention.omit_response(response, checkpoint_limit(s), :checkpoint)
-    captured = capture_snapshot(%{run | messages: previous ++ [omitted]}, s)
+    captured = capture_snapshot(%{run | messages: previous ++ [omitted], handoff_history: nil}, s)
 
     {snapshot, progress} =
       if run.parent_run_id,
@@ -3009,7 +3071,7 @@ defmodule ExAgent.Continuation.Writer do
 
     Snapshot.new(
       agent_id: s.config.id,
-      history: run.messages,
+      history: ExAgent.Run.Handoff.messages(run),
       usage: usage,
       revision: Map.get(progress, "snapshot_revision_base", 0) + run.run_step,
       metadata: Map.get(s.config, :snapshot_metadata, %{}),

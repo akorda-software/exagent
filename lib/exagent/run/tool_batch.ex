@@ -7,11 +7,18 @@ defmodule ExAgent.Run.ToolBatch do
   alias ExAgent.Tool.Identity
   alias ExAgent.Message.Request
   alias ExAgent.ExecutionScope
+  alias ExAgent.Continuation.{HandoffJournal, Writer}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
   alias ExAgent.Run.{Handoff, Loop, Output, Result, ToolExecution}
 
   def handle_tool_calls(tool_calls, %Run{} = state) do
+    if Handoff.conflict?(state, tool_calls),
+      do: Run.fail_before_tools(state, tool_calls, :multiple_handoffs),
+      else: dispatch_tool_calls(tool_calls, state)
+  end
+
+  defp dispatch_tool_calls(tool_calls, state) do
     output_names = MapSet.new(state.params.output_tools, & &1.name)
 
     case Enum.split_with(tool_calls, &MapSet.member?(output_names, &1.tool_name)) do
@@ -25,16 +32,9 @@ defmodule ExAgent.Run.ToolBatch do
       # Derived from the step, not the request flag, so a response recovered
       # after a crash is guarded too.
       {[], fn_calls} ->
-        cond do
-          Loop.final_step?(state) ->
-            Run.fail_before_tools(state, fn_calls, {:max_steps_exceeded, state.max_steps})
-
-          Handoff.conflict?(state, fn_calls) ->
-            Run.fail_before_tools(state, fn_calls, :multiple_handoffs)
-
-          true ->
-            execute_tool_calls(fn_calls, state)
-        end
+        if Loop.final_step?(state),
+          do: Run.fail_before_tools(state, fn_calls, {:max_steps_exceeded, state.max_steps}),
+          else: execute_tool_calls(fn_calls, state)
     end
   end
 
@@ -44,7 +44,7 @@ defmodule ExAgent.Run.ToolBatch do
         {parts, controls, transfer, state} = execute_function_tools(fn_calls, state)
 
         {parts, checkpoint_error} =
-          ExAgent.Continuation.Writer.settle(state.continuation, state, parts)
+          Writer.settle(state.continuation, state, parts, controls)
 
         inputs =
           Enum.zip(parts, controls)
@@ -100,11 +100,11 @@ defmodule ExAgent.Run.ToolBatch do
             pause_run(state, parts)
 
           true ->
-            case consume_tool_batch(state) do
-              :ok ->
-                state = Run.append_returns(%{state | continuation_frame: nil}, parts)
-                Run.protect(state, fn -> Handoff.continue(state, transfer, parts) end)
-
+            with {:ok, transfer} <- recover_transfer(state, parts, transfer),
+                 :ok <- consume_tool_batch(state) do
+              state = Run.append_returns(%{state | continuation_frame: nil}, parts)
+              Run.protect(state, fn -> Handoff.continue(state, transfer, parts) end)
+            else
               {:error, reason} ->
                 Run.fail(state, reason)
             end
@@ -112,6 +112,29 @@ defmodule ExAgent.Run.ToolBatch do
 
       {:error, reason} ->
         Run.fail_before_tools(state, fn_calls, reason)
+    end
+  end
+
+  defp recover_transfer(%{handoff_journal: nil}, _parts, transfer), do: {:ok, transfer}
+
+  defp recover_transfer(state, parts, _volatile_transfer) do
+    candidate =
+      Enum.find_value(parts, fn
+        %{status: :succeeded, payload_omitted: nil} = part ->
+          if target = HandoffJournal.target(state, part.tool_name), do: {part, target}
+
+        _ ->
+          nil
+      end)
+
+    case candidate do
+      nil ->
+        {:ok, nil}
+
+      {part, target} ->
+        with {:ok, args} <-
+               Writer.handoff_args(state.continuation, state, part.tool_call_id, target),
+             do: {:ok, {target["to"], args, part.tool_call_id}}
     end
   end
 

@@ -5,6 +5,7 @@ defmodule ExAgent.Run.Lifecycle do
   # continuation writer opening and closing.
 
   alias ExAgent.Message.Part
+  alias ExAgent.Continuation.HandoffJournal
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
@@ -21,11 +22,11 @@ defmodule ExAgent.Run.Lifecycle do
            :ok <- Run.retention_input(state),
            :ok <- steering_supported(opts),
            :ok <- durable_definition(agent, opts),
-           {:ok, _} <- continuation_config(opts),
-           do: :ok
+           {:ok, config} <- continuation_config(opts),
+           do: HandoffJournal.prepare(state, config)
 
     case admission do
-      :ok -> run_retained(state, opts, observer, admitted)
+      {:ok, state} -> run_retained(state, opts, observer, admitted)
       {:error, reason} -> rejected(state, opts, reason)
     end
   end
@@ -63,8 +64,7 @@ defmodule ExAgent.Run.Lifecycle do
 
   defp durable_definition(agent, opts) do
     if opts[:continuation] do
-      with :ok <- Handoff.check_durable(agent),
-           do: ExAgent.Continuation.Delegation.check_agent_overflow(agent)
+      ExAgent.Continuation.Delegation.check_agent_overflow(agent)
     else
       :ok
     end
@@ -123,7 +123,7 @@ defmodule ExAgent.Run.Lifecycle do
     if admitted,
       do: admitted.(Result.result(nil, state, :running) |> Map.put(:attempt_id, state.attempt_id))
 
-    agent = state.agent
+    agent = Handoff.agent(state)
     config = Observability.configuration(agent.observability, opts)
     state = %{state | observability: config}
 
@@ -277,13 +277,13 @@ defmodule ExAgent.Run.Lifecycle do
         :fixture
       ])
       |> Keyword.put(:usage_limits, state.usage_limits)
-      |> Keyword.put(:rate_limiter, state.agent.rate_limiter)
+      |> Keyword.put(:rate_limiter, Handoff.agent(state).rate_limiter)
       |> Keyword.put(:deadline, ExAgent.Continuation.Writer.deadline(opts))
 
     opened =
       case Keyword.get(opts, :parent_context) do
         nil ->
-          ExecutionScope.start(state.run_id, state.model, scope_options)
+          ExecutionScope.start(state.run_id, Handoff.model(state), scope_options)
 
         %{execution_scope: %ExecutionScope{} = parent} ->
           ExecutionScope.join(parent, state.run_id, state.model, scope_options)

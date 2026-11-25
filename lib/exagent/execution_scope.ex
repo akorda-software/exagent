@@ -454,11 +454,15 @@ defmodule ExAgent.ExecutionScope do
   def handle_call({:request_check, token}, _, state),
     do: {:reply, admission_check(state, token), state}
 
-  def handle_call({:restrict_usage, token, limits}, {owner, _}, %{durable: false} = state) do
+  def handle_call({:restrict_usage, token, limits}, {owner, _}, state) do
     case active_node(state, token) do
       {:ok, %{owner: ^owner} = node} ->
-        limits = Enum.uniq([limits | node[:handoff_limits] || []])
-        {:reply, :ok, put_in(state.nodes[token][:handoff_limits], limits)}
+        if state.durable and (node.structural or not is_nil(node.parent_run_id)) do
+          {:reply, {:error, {:unsupported, :continuation_handoff}}, state}
+        else
+          limits = Enum.uniq([limits | node[:handoff_limits] || []])
+          {:reply, :ok, put_in(state.nodes[token][:handoff_limits], limits)}
+        end
 
       {:error, _} = error ->
         {:reply, error, state}
@@ -467,9 +471,6 @@ defmodule ExAgent.ExecutionScope do
         {:reply, {:error, :invalid_execution_scope}, state}
     end
   end
-
-  def handle_call({:restrict_usage, _, _}, _, state),
-    do: {:reply, {:error, {:unsupported, :continuation_handoff}}, state}
 
   def handle_call({:check_independent_model, token}, _, state) do
     reply =

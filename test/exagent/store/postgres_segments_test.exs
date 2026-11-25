@@ -3,6 +3,7 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
 
   alias ExAgent.{
     Continuation,
+    Handoff,
     Jobs.Durable,
     Message,
     RuntimeIdentity,
@@ -14,6 +15,7 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
 
   alias ExAgent.Continuation.{ScopeLedger, Storage}
   alias ExAgent.Message.{Part, Usage}
+  alias ExAgent.Models.Test, as: TestModel
   alias ExAgent.PublishedContinuationFixture, as: Published
   alias ExAgent.Server.Snapshot
   alias ExAgent.Test.ContinuationFixtures, as: Fixture
@@ -76,6 +78,68 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     use ExAgent.Jobs.Durable, queue: :pg_segments, segments: true
 
     @impl ExAgent.Jobs.Durable
+    def resolve(_, %{"id" => "handoff"} = ref) do
+      observer = Process.whereis(ExAgent.Store.PostgresSegmentsTest.Observer)
+      target_call = %Part.ToolCall{tool_name: "approved", tool_call_id: "job-target", args: %{}}
+
+      tool =
+        Tool.new(
+          name: "approved",
+          requires_approval: true,
+          call: fn _, _ ->
+            send(observer, :approved_job_effect)
+            "confirmed"
+          end
+        )
+
+      target =
+        ExAgent.new(
+          model: %TestModel{
+            script: [
+              fn _, _ ->
+                send(observer, :job_target_request)
+                {:tool_calls, [target_call]}
+              end,
+              "specialist completed the job"
+            ]
+          },
+          tools: [tool]
+        )
+
+      route =
+        Handoff.new(id: "job_target", description: "Complete the durable job", agent: target)
+
+      transfer = %Part.ToolCall{
+        tool_name: "transfer_to_job_target",
+        tool_call_id: "job-transfer",
+        args: %{"note" => "carry this"}
+      }
+
+      root =
+        ExAgent.new(
+          model: %TestModel{
+            script: [
+              fn _, _ ->
+                send(observer, :job_source_request)
+                {:tool_calls, [transfer]}
+              end
+            ]
+          },
+          handoffs: [route]
+        )
+
+      {:ok, root,
+       %{
+         definition: ref,
+         policy: ref,
+         model_ref: ref,
+         model_codec: %{
+           dump: fn model -> {:ok, %{"index" => model.index}} end,
+           load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+         }
+       }, []}
+    end
+
     def resolve(_, ref) do
       tool =
         Tool.new(
@@ -417,28 +481,7 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
   end
 
   test "a job whose final CAS committed before losing the acknowledgment runs its tool once", c do
-    Process.register(self(), @observer)
-    schema = "exagent_" <> c.table <> "_jobs"
-    sql("CREATE SCHEMA #{schema}")
-    on_exit(fn -> sql("DROP SCHEMA #{schema} CASCADE") end)
-
-    start_supervised!(
-      {LostFinishRepo,
-       hostname: "127.0.0.1",
-       port: String.to_integer(System.get_env("EXAGENT_PG_PORT", "55433")),
-       username: "postgres",
-       database: "exagent_test",
-       log: false,
-       parameters: [search_path: schema]}
-    )
-
-    assert :ok = Store.Postgres.migrate(LostFinishRepo)
-    for stmt <- Store.Postgres.migration_sql(:up, version: 3), do: LostFinishRepo.query!(stmt)
-    LostFinishRepo.query!(Durable.migration_sql())
-    assert :ok = Ecto.Migrator.up(LostFinishRepo, 1, Migration, prefix: schema, log: false)
-    oban = __MODULE__.Oban
-    start_supervised!({Oban, name: oban, repo: LostFinishRepo, prefix: schema, testing: :manual})
-    jobs = Durable.new(Worker, "tenant", oban: oban)
+    {jobs, oban} = segmented_jobs(c)
     id = Durable.new_id()
     definition = %{"id" => "tool", "version" => "1"}
     prompt = Jason.encode!(%{"payload" => String.duplicate("receipt 😃", 800)})
@@ -495,6 +538,87 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
 
     _ = Worker.perform(delivery)
     refute_received :job_effect_ran
+  end
+
+  test "a segmented Job resumes the specialist approval with the same handoff and result", c do
+    {jobs, oban} = segmented_jobs(c)
+    store = Durable.store(jobs)
+    id = Durable.new_id()
+    definition = %{"id" => "handoff", "version" => "1"}
+
+    assert {:ok, ^id} =
+             Durable.start(jobs, id, definition, String.duplicate("route the job ", 400))
+
+    delivery = %Oban.Job{
+      conf: Oban.config(oban),
+      args: %{"namespace" => "tenant", "job_id" => id}
+    }
+
+    assert {:snooze, _} = Worker.perform(delivery)
+    assert_received :job_source_request
+    assert_received :job_target_request
+    refute_received :approved_job_effect
+    assert {:ok, %{status: :pending}} = Durable.status(jobs, id)
+    assert {:ok, record} = Store.load_record(store, :agent, id)
+
+    assert %{"transfers" => [%{"to" => "job_target", "args" => %{"note" => "carry this"}}]} =
+             journal =
+             get_in(record, ~w(execution progress runtime handoff))
+
+    assert [[[_ | _]]] =
+             LostFinishRepo.query!(
+               "SELECT segment_refs FROM exagent_snapshots WHERE key = $1",
+               [key(store.namespace, :agent, id)]
+             ).rows
+
+    assert {:ok, [%{tool_name: "approved"} = approval]} = Continuation.pending(store, id)
+
+    assert {:ok, _} =
+             Continuation.decide(store, approval, :approve,
+               actor: "reviewer",
+               authorize: fn actor, :approve, _ -> {:ok, actor} end
+             )
+
+    assert :ok = Worker.perform(delivery)
+    assert :ok = Worker.perform(delivery)
+    assert_received :approved_job_effect
+    assert_received {:lost_finish_ack, _}
+    refute_received :approved_job_effect
+    refute_received :job_source_request
+    refute_received :job_target_request
+
+    assert {:ok, %{status: :succeeded, result: "specialist completed the job"}} =
+             Durable.status(jobs, id)
+
+    assert {:ok, completed} = Store.load_record(store, :agent, id)
+    assert completed["execution"]["run_id"] === record["execution"]["run_id"]
+    assert get_in(completed, ~w(execution progress runtime handoff)) === journal
+    assert 1 == Enum.count(completed["receipts"], fn {_, r} -> r["operation"] == "handoff" end)
+  end
+
+  defp segmented_jobs(c) do
+    Process.register(self(), @observer)
+    schema = "exagent_" <> c.table <> "_jobs"
+    sql("CREATE SCHEMA #{schema}")
+    on_exit(fn -> sql("DROP SCHEMA #{schema} CASCADE") end)
+
+    start_supervised!(
+      {LostFinishRepo,
+       hostname: "127.0.0.1",
+       port: String.to_integer(System.get_env("EXAGENT_PG_PORT", "55433")),
+       username: "postgres",
+       database: "exagent_test",
+       log: false,
+       parameters: [search_path: schema]}
+    )
+
+    assert :ok = Store.Postgres.migrate(LostFinishRepo)
+    for stmt <- Store.Postgres.migration_sql(:up, version: 3), do: LostFinishRepo.query!(stmt)
+    LostFinishRepo.query!(Durable.migration_sql())
+    assert :ok = Ecto.Migrator.up(LostFinishRepo, 1, Migration, prefix: schema, log: false)
+    oban = __MODULE__.Oban
+    start_supervised!({Oban, name: oban, repo: LostFinishRepo, prefix: schema, testing: :manual})
+    {Durable.new(Worker, "tenant", oban: oban), oban}
   end
 
   defp await_lock(pid, deadline) do

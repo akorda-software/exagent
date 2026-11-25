@@ -41,19 +41,34 @@ defmodule ExAgent.Run.ToolExecution do
       %Part.ToolReturn{} = part ->
         {part, false, nil}
 
+      {:settled, part, retry, fatal} ->
+        reason = if fatal, do: :continuation_handoff_batch_failed
+        {part, retry, reason}
+
       {:raw, part} ->
+        # A previous attempt may have entered any result hook. Check the saved
+        # value without replaying hooks or the confirmed effect, then reapply
+        # only the retention projection, without the host's truncation callback.
         tool = find_tool(state, original.tool_name)
 
-        # A previous attempt may have entered any result hook. Reapply only
-        # the retention projection, without the host's truncation callback.
-        limits =
-          for %Tool.OutputLimit{} = cap <- state.capabilities, do: %{cap | on_truncate: nil}
+        if ExAgent.Continuation.HandoffJournal.transfer_batch?(state) and
+             Enum.any?(
+               state.capabilities,
+               &function_exported?(Capabilities.impl(&1), :after_tool_call, 4)
+             ) do
+          {withhold_unchecked(part, tool), false, :continuation_handoff_control_unconfirmed}
+        else
+          retry = state.handoff_journal != nil and part.status == :validation_error
 
-        {part, false, nil}
-        |> Retention.tool_outcome(state.tool_return_bytes)
-        |> validate_outcome(tool)
-        |> project_result(limits, ctx, original, tool, :preview)
-        |> Retention.tool_outcome(state.tool_return_bytes)
+          limits =
+            for %Tool.OutputLimit{} = cap <- state.capabilities, do: %{cap | on_truncate: nil}
+
+          {part, retry, nil}
+          |> Retention.tool_outcome(state.tool_return_bytes)
+          |> validate_outcome(tool)
+          |> project_result(limits, ctx, original, tool, :preview)
+          |> Retention.tool_outcome(state.tool_return_bytes)
+        end
 
       # A host-supplied result of a deferred call: its after-hook runs once,
       # on the first attempt after the supply, before the call is finalized.

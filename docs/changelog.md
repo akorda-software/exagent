@@ -11,6 +11,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Root agent continuations, Server and durable Jobs can resume a
+  model-directed handoff. A Frame 3 transition binds the catalog,
+  destination, authorized arguments and settled batch. Changing the
+  catalog rejects resume with `:continuation_handoff_catalog_changed`.
+  `Handoff.tool/1` supplies the tool definition for approval edits.
+  Competing transfers reject the whole batch before structured output.
+  Rejected tool calls expose fixed notices in the portable view.
+  [Migration](guides/migration.md#conversation-lifecycle)
+
 - New model replies require `:stop` or `:tool_calls`. A missing finish or
   `:cancelled` yields `{:incomplete_response, finish}` before after-model hooks,
   tool execution or history writes. Available usage still counts. Qualify
@@ -41,8 +50,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   ledger. The specialist receives bounded portable history and explicitly
   authorized images on models that support image input. `Result.handoff_target`
   and `:run_handoff` expose destination identity. `Session.chat/4` also
-  checks the roster and turn policy. C7 rejects the catalog with
-  `{:unsupported, :continuation_handoff}`. [Handoff guide](guides/coordination.md#let-a-model-hand-off-the-turn)
+  checks the roster and turn policy. [Handoff guide](guides/coordination.md#let-a-model-hand-off-the-turn)
 
 - `Message.new_response/2` names the invalid `Usage` field, for example
   `:usage.accounting.source` for a missing source. Rescue `ArgumentError`

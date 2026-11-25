@@ -34,7 +34,7 @@ defmodule ExAgent.Run.Loop do
   def prepare_run(state) do
     admission =
       cond do
-        state.continuation && state.agent.handoffs != [] ->
+        state.continuation && state.agent.handoffs != [] && is_nil(state.handoff_journal) ->
           {:error, {:unsupported, :continuation_handoff}}
 
         state.continuation && state.agent.context_overflow ->
@@ -72,19 +72,13 @@ defmodule ExAgent.Run.Loop do
         selected? = state.continuation_frame && state.run_step > 0
         tools = if selected?, do: state.prepared_tools, else: all
 
-        params = %ModelRequestParameters{
-          function_tools:
-            if(selected?,
-              do: Map.values(tools),
-              else: Enum.map(declared, &Map.fetch!(all, &1.name))
-            ),
-          output_tools: outputs,
-          output_functions: Output.output_functions(state.agent),
-          json_output_tools: Output.json_output_tools(state.agent),
-          output_mode: mode,
-          output_object: object,
-          allow_text_output: allow_text,
-          instructions: ExAgent.Run.Config.static_instructions(state.agent.instructions)
+        params = %{
+          parameters(state.agent, mode, outputs, allow_text, object)
+          | function_tools:
+              if(selected?,
+                do: Map.values(tools),
+                else: Enum.map(declared, &Map.fetch!(all, &1.name))
+              )
         }
 
         state = %{
@@ -114,6 +108,23 @@ defmodule ExAgent.Run.Loop do
       {:error, reason} ->
         Run.fail(state, reason)
     end
+  end
+
+  def parameters(agent, tools) do
+    {mode, outputs, allow_text, object} = Output.output_config(agent)
+    %{parameters(agent, mode, outputs, allow_text, object) | function_tools: tools}
+  end
+
+  defp parameters(agent, mode, outputs, allow_text, object) do
+    %ModelRequestParameters{
+      output_tools: outputs,
+      output_functions: Output.output_functions(agent),
+      json_output_tools: Output.json_output_tools(agent),
+      output_mode: mode,
+      output_object: object,
+      allow_text_output: allow_text,
+      instructions: ExAgent.Run.Config.static_instructions(agent.instructions)
+    }
   end
 
   defp prepare_model_retry(state, retry) do
