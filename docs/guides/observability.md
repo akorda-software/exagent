@@ -59,6 +59,70 @@ were flat across these sizes; applications processing the whole history each
 turn can still do quadratic work. Use `:max_steps` and `:max_history_bytes`
 when sizing workloads.
 
+## PostgreSQL load measurements
+
+The checkout's PostgreSQL probe runs scripted models with synthetic data and
+prints JSON lines, including the executed `EXPLAIN (ANALYZE, BUFFERS)` plans.
+These samples used PostgreSQL 17.4 on loopback with 128 MiB of shared buffers,
+fsync enabled and the temporary data directory on tmpfs. The host was an Intel
+Core Ultra 9 275HX with Elixir 1.20, OTP 29 and four BEAM schedulers.
+
+| Workload | Observed |
+|---|---|
+| 1,000 Conversations, 32 callers, pool of 16 | Three waves of keyed 4 KiB turns, each retried with the same key and taken through pause, approve and resume. The C7 adapter's p95 rose from 24.0 to 34.4 to 43.6 ms over 14 transitions per turn. At wave three, p95 for admission-store operations was 6.7 ms. Sampled peaks were 25 pool waiters, two PostgreSQL lock waiters and a 61 ms transaction. |
+| Conversation storage after one, two and three waves | The same 1,000 C7 rows held 30, 49 and 68 MB of logical JSON. The largest journal grew from 427 to 1,007 bytes and the journals held 1,000, 2,000 and 3,000 live receipts. Total relation size including indexes, TOAST and superseded row versions was 197, 649 and 1,293 MB. After wave three, the median owner used 55 kB of process memory and referenced 109 kB of backing binaries. |
+| 100 durable Jobs, 16 workers, pool of eight | 3,978 admissions/s and 104 completions with confirmed Server notice admission/s. Repeating submission retained one Oban row per ID. After retiring one lost start, pruning reduced 102 Oban rows to zero and 101 receipts with 425 kB of specs to 101 tombstones with zero spec bytes. The 100 C7 job records have their own lifecycle. |
+| ResultStore, 32 callers, pool of 16 | 1,000 independent scopes completed about 9,140 put/fetch pairs/s. One shared scope kept 64 results and processed 1,174 puts/s with up to 15 sampled advisory lock waiters. A subsequent expiry sweep removed all 1,064 results in batches of at most 37. |
+| Memory, 16 callers, pool of eight | 100 independent scopes each held about 96 KiB of JSON and completed 3,304 update/read pairs/s. On one shared scope, 92 edits committed and eight exhausted their CAS retries. |
+
+For the first wave of 1,000 conversations at concurrency 32, pools of 8, 16
+and 32 produced 55.6, 52.5 and 54.7 turns/s. Peak checkout queues were 33,
+16 and zero and checkpoint p95 was 34.7, 26.8 and 25.2 ms, respectively.
+The probe samples `pg_stat_activity`, `pg_locks` and DBConnection checkout
+queues about every 10 ms with a separate connection. Short waits can fall
+between samples. Checkpoint latency includes pool checkout, validation and
+commit. Backing binaries can be shared, so per-owner counts do not sum to VM
+memory. PostgreSQL vacuum can make dead space available for reuse. Track the
+physical relation alongside live payload bytes when sizing storage.
+
+| Change | Before → after on this host |
+|---|---|
+| Unscoped pages seek around the reserved key range | A 50-item page among 40,065 rows discarded 40,000 scoped rows before the change. Execution touched 19,917 → 23 shared blocks and took 18.94 → 0.06 ms. The first and deep scoped pages each touched 25 blocks. |
+| Result eviction looks up victim IDs by primary key | With 1,065 results and one victim, the delete's target access went from scanning 1,065 rows to fetching one. The statement touched 73 → 43 shared blocks and took 0.202 → 0.105 ms. Ranking the writing scope still used a sequential scan on this fixture. |
+| Memory decodes notes into owned binaries | A retained 128-byte note referenced a 98,476-byte buffer before and 128 bytes after. A read still fetches and decodes the scope's complete file tree. |
+
+From the source checkout, pick a free high port and point `pg_bin` at your
+PostgreSQL binaries. The probe creates a fresh schema per invocation. Run the
+same probe against each revision for a before/after comparison.
+
+```sh
+(
+  set -eu
+  pg_bin=/path/to/postgres/bin
+  pg_dir=$(mktemp -d)
+  pg_port=55434
+  cleanup_pg() {
+    "$pg_bin/pg_ctl" -D "$pg_dir/data" -m fast -w stop >/dev/null 2>&1 || :
+    rm -rf -- "$pg_dir"
+  }
+  trap cleanup_pg EXIT
+  "$pg_bin/initdb" -D "$pg_dir/data" --auth=trust -U postgres
+  "$pg_bin/pg_ctl" -D "$pg_dir/data" -l "$pg_dir/postgres.log" \
+    -o "-p $pg_port -k '' -c listen_addresses=127.0.0.1" -w start
+  "$pg_bin/createdb" -h 127.0.0.1 -p "$pg_port" -U postgres exagent_test
+
+  export EXAGENT_OFFLINE=1 MIX_ENV=test EXAGENT_PG_PORT=$pg_port ERL_FLAGS="+S 4:4"
+  mix run test/support/postgres_load_probe.exs --size 100 --concurrency 16 --pool 8
+  mix run test/support/postgres_load_probe.exs --size 1000 --concurrency 32 --pool 16 conversations
+  mix run test/support/postgres_load_probe.exs --size 1000 --concurrency 32 --pool 16 results
+)
+```
+
+Use `--headers` to change the default 40,000 scoped fixtures and `--turns`
+to change the default three conversation waves. With no scenario names the
+probe runs all five. Jobs and ResultStore age disposable rows to exercise
+cleanup. Jobs tombstones keep the retired ID fenced across clock rollback.
+
 ## LiveDashboard and Telemetry.Metrics reporters
 
 Add `{:telemetry_metrics, "~> 1.1"}` to the application dependencies when

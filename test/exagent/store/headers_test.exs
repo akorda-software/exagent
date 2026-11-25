@@ -9,6 +9,13 @@ defmodule ExAgent.Store.HeadersTest do
     # Count actual field payloads returned by PostgreSQL. The timestamptz binary
     # field is eight bytes. Transport framing and client allocations are separate.
     def query(sql, params, opts) do
+      if Process.get(:explain_header) do
+        %{rows: [[[%{"Plan" => plan}]]]} =
+          TestRepo.query!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " <> sql, params, opts)
+
+        Process.put(:header_plan, plan)
+      end
+
       with {:ok, result} <- TestRepo.query(sql, params, opts) do
         bytes =
           for row <- result.rows, field <- row, reduce: 0 do
@@ -300,6 +307,51 @@ defmodule ExAgent.Store.HeadersTest do
 
     assert {:error, :unavailable} =
              Store.list_agent_headers({HeaderAdapter, {:error, :unavailable}})
+  end
+
+  @tag :postgres
+  test "an unscoped cursor crosses the reserved key range with bounded database reads" do
+    {Store.Postgres, {TestRepo, table: table}} = writer = store(:postgres)
+    before = "exagent.scope.v1"
+    after_gap = before <> ";"
+
+    for id <- [before, after_gap, "z", "zz"] do
+      assert :ok = Store.save_agent_snapshot(writer, Snapshot.new(agent_id: id, revision: 7))
+    end
+
+    hidden =
+      for i <- 1..4096 do
+        {:ok, key} = RuntimeIdentity.key("crowded", :agent, Integer.to_string(i))
+        key
+      end
+
+    TestRepo.query!(
+      """
+      INSERT INTO #{table} (key, data)
+      SELECT 'agent:' || key, json_build_object('agent_id', key, 'revision', 7)::text
+      FROM unnest($1::text[]) AS keys(key)
+      """,
+      [hidden],
+      log: false
+    )
+
+    TestRepo.query!("ANALYZE #{table}")
+    reader = probe_store(writer)
+
+    assert {:ok, %{items: [%{agent_id: ^before}], cursor: cursor}} =
+             Store.list_agent_headers(reader, %{limit: 1})
+
+    Process.put(:explain_header, true)
+
+    assert {:ok, %{items: [%{agent_id: ^after_gap}, %{agent_id: "z"}], cursor: next}} =
+             Store.list_agent_headers(reader, %{after: cursor, limit: 2})
+
+    Process.delete(:explain_header)
+    plan = Process.delete(:header_plan)
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] <= 32
+
+    assert {:ok, %{items: [%{agent_id: "zz"}], cursor: nil}} =
+             Store.list_agent_headers(reader, %{after: next})
   end
 
   @tag :postgres

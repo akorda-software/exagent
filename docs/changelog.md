@@ -569,6 +569,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   data can be deleted. Unscoped header pages seek on both sides of the reserved
   key range using the existing v2 index.
 
+- PostgreSQL header pages skip the reserved namespace key range for unscoped
+  reads. ResultStore quota eviction looks up victim IDs by primary key, and
+  decoded Memory notes own their string bytes. These changes use the existing
+  schema. [PostgreSQL load measurements](guides/observability.md#postgresql-load-measurements)
+
 - Browse scoped conversation metadata with `Store.list_agent_headers/2`.
   Supervised ETS and PostgreSQL return bounded pages of IDs, revisions and
   update times without loading histories. Existing custom stores may implement

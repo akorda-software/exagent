@@ -150,6 +150,8 @@ if Code.ensure_loaded?(Ecto) do
 
     # Rank only metadata. PostgreSQL can read a bytea's octet length without
     # fetching its TOASTed contents. Expired entries never displace live ones.
+    # Use the victim IDs as primary-key lookups. A DELETE ... USING ranked
+    # can plan a hash join that scans the entire target table on every put.
     defp trim(store) do
       sql = """
       WITH ranked AS (
@@ -158,8 +160,10 @@ if Code.ensure_loaded?(Ecto) do
         FROM exagent_tool_results WHERE scope = $1
         WINDOW newest AS (ORDER BY (expires_at <= statement_timestamp()), id DESC)
       )
-      DELETE FROM exagent_tool_results t USING ranked r
-      WHERE t.id = r.id AND (r.expired OR r.entries > $2::bigint OR r.bytes > $3::bigint)
+      DELETE FROM exagent_tool_results
+      WHERE id = ANY (ARRAY(
+        SELECT id FROM ranked WHERE expired OR entries > $2::bigint OR bytes > $3::bigint
+      ))
       """
 
       query(store.repo, sql, [store.scope, store.max_entries, store.max_bytes])

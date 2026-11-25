@@ -135,31 +135,7 @@ defmodule ExAgent.Store.Postgres do
         do: {">=", prefix},
         else: {">", agent_key(after_key)}
 
-    range = """
-    SELECT key COLLATE "C" AS key, snapshot_revision, updated_at FROM #{table}
-    WHERE snapshot_revision IS NOT NULL AND key COLLATE "C" #{op} $1
-      AND key COLLATE "C" < $2
-    """
-
-    params = [lower, prefix_upper(prefix), count]
-    order = "ORDER BY key LIMIT $3"
-
-    {sql, params} =
-      if is_nil(namespace) do
-        reserved = agent_key(RuntimeIdentity.reserved_prefix())
-
-        # Each branch can stop at the index bound or its own page limit.
-        sql = """
-        (#{range} AND key COLLATE "C" < $4 #{order})
-        UNION ALL
-        (#{range} AND key COLLATE "C" >= $5 #{order})
-        #{order}
-        """
-
-        {sql, params ++ [reserved, prefix_upper(reserved)]}
-      else
-        {range <> order, params}
-      end
+    {sql, params} = header_query(table, namespace, op, lower, prefix_upper(prefix), count)
 
     with {:ok, %{rows: rows}} <- private_query(repo, sql, params) do
       ExAgent.Store.Inventory.collect(rows, fn
@@ -178,8 +154,37 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  # Physical prefixes are ASCII. Their byte successors bound each range under
-  # C collation, including encoded namespaces with LIKE metacharacters.
+  defp header_query(table, nil, op, lower, upper, count) do
+    reserved = agent_key(RuntimeIdentity.reserved_prefix())
+
+    # Two disjoint index ranges skip the entire reserved namespace prefix.
+    # Bound each input so the final merge never accumulates a whole range.
+    before_scope = header_scan(table, op, "$4")
+    after_scope = header_scan(table, op, "$2", ~s|AND key COLLATE "C" >= $5|)
+
+    sql = """
+    SELECT key, snapshot_revision, updated_at
+    FROM ((#{before_scope}) UNION ALL (#{after_scope})) AS headers
+    ORDER BY key COLLATE "C" LIMIT $3
+    """
+
+    {sql, [lower, upper, count, reserved, prefix_upper(reserved)]}
+  end
+
+  defp header_query(table, _namespace, op, lower, upper, count),
+    do: {header_scan(table, op, "$2"), [lower, upper, count]}
+
+  defp header_scan(table, op, upper, filter \\ "") do
+    """
+    SELECT key, snapshot_revision, updated_at FROM #{table}
+    WHERE snapshot_revision IS NOT NULL AND key COLLATE "C" #{op} $1
+      AND key COLLATE "C" < #{upper} #{filter}
+    ORDER BY key COLLATE "C" LIMIT $3
+    """
+  end
+
+  # The physical prefix is ASCII. Its byte successor bounds the whole range
+  # under C collation, including encoded namespaces with LIKE metacharacters.
   defp prefix_upper(prefix),
     do: binary_part(prefix, 0, byte_size(prefix) - 1) <> <<:binary.last(prefix) + 1>>
 

@@ -71,7 +71,8 @@ defmodule ExAgent.Memory.Postgres do
   end
 
   defp decode(version, data) do
-    case Jason.decode(data) do
+    # A caller can keep one note after dropping the rest of the scope.
+    case Jason.decode(data, strings: :copy) do
       {:ok, files} when is_map(files) -> {:ok, version, files}
       _ -> {:error, :invalid_memory_record}
     end

@@ -71,6 +71,16 @@ defmodule ExAgent.MemoryPostgresTest do
   def observe(event, measurements, metadata, owner),
     do: send(owner, {event, measurements, metadata})
 
+  test "reading one note does not retain the entire scope's JSON buffer", %{scope: scope} do
+    note = String.duplicate("n", 128)
+    files = %{"/memories/note" => note, "/memories/archive" => String.duplicate("a", 96 * 1024)}
+    assert {:ok, ^files} = Memory.update(@memory, scope, fn _ -> {:ok, files} end)
+
+    assert {:ok, %{"/memories/note" => retained}} = Memory.files(@memory, scope)
+    assert retained == note
+    assert :binary.referenced_byte_size(retained) == byte_size(note)
+  end
+
   test "compare-and-swap, delete and versions that are never reused", %{scope: scope} do
     assert {:ok, 0, %{}} = Postgres.load(@repo, scope)
     assert {:ok, 0} = Postgres.store(@repo, scope, 0, %{})

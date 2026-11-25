@@ -468,9 +468,11 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
     Los hijos y las respuestas ya suministradas tienen fuentes de evidencia
     propias. ETS aísla por run y aplica cuotas FIFO globales y TTL monotónico.
     `ResultStore.Postgres` aísla por ámbito del host, run y referencia. Serializa
-    la admisión por ámbito en READ COMMITTED. La lectura comprueba el vencimiento
-    con el reloj SQL. El host programa la limpieza de caducados y puede borrar
-    por lotes los resultados de un run confirmado huérfano.
+    la admisión por ámbito en READ COMMITTED. La cuota clasifica los resultados
+    de ese ámbito y selecciona los IDs que se borran por clave primaria. La
+    lectura comprueba el vencimiento con el reloj SQL. El host programa la
+    limpieza de caducados y puede borrar por lotes los resultados de un run
+    confirmado huérfano.
   - `RepeatGuard.new(warn_at: 3 ≥2, tools:)`.
   - `Search.new(deferred:, max_results: 5 (1..50), name: "search_tools")`; su `tools/1` aporta `search_tools` y las diferidas al inventario. La búsqueda devuelve `%{"tools" => [%{"name","description"}], "message"}`.
   - `Advisor.new(model:, name: "consult_advisor", description:, instructions:, max_uses: 3, max_transcript_bytes: 32_000, model_settings:, timeout: 120_000)` devuelve un `%Tool{}` con un timeout 5 s mayor.
@@ -1101,10 +1103,14 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `ExAgent.Store.ETS`: un GenServer propietario de una tabla `ordered_set` serializa las mutaciones. Es efímero (`durability: :ephemeral`). Un tid sin propietario solo admite snapshots mediante un CAS limitado.
 - `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Las migraciones Ecto del host pueden ejecutar la DDL fija de `migration_sql(:up | :down, version: 1)`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
+
 - `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén y namespace. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. La página sin ámbito recorre dos rangos de ese índice a los lados del prefijo reservado. Cada lectura trae como máximo el límite más una cabecera.
 - El borrado de snapshots en PostgreSQL valida el cuerpo de texto bajo bloqueo
   y condiciona el DELETE a ese mismo cuerpo. Las consultas que leen, comparan
   o borran el cuerpo se ejecutan sin log ni telemetría de Ecto.
+
+- `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén y namespace. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. La consulta sin namespace combina dos rangos acotados del índice y salta el prefijo reservado. Cada lectura trae como máximo el límite más una cabecera.
+
 - El inventario de snapshots devuelve `{:ok, snapshots} | {:error, motivo}`. ETS
   y PostgreSQL seleccionan el ámbito antes de leer los datos y comprueban el ID
   físico antes de devolver el lógico. Un registro de continuación válido se
@@ -1617,7 +1623,7 @@ permisos y continuación.
   - `update/3` puede ejecutar el callback varias veces y exige un mapa plano válido (`:invalid_memory_files`).
   - Errores: `{:memory_backend_throw | _exit | _raised, _}`, `:invalid_memory_backend_result`, `:invalid_memory_record` y `:invalid_memory_scope`.
 - Telemetría `[:exagent, :memory, :command]` con `%{count: 1}` y `%{command, status ∈ :ok|:rejected|:busy|:unavailable}`, sin ámbito ni contenido. El preload de `capability/2` la emite con `command: :preload` y `status ∈ :ok|:unavailable`.
-- Formato en Postgres: `scope` (PK), `version bigint` (secuencia `<tabla>_version_seq`), `data` (JSON en texto) y `updated_at`. La tabla es `exagent_memory` o `{Repo, table: nombre}`, de hasta 48 caracteres `[A-Za-z0-9_]`. Todas las consultas con datos desactivan el log y la telemetría de consulta de Ecto.
+- Formato en Postgres: `scope` (PK), `version bigint` (secuencia `<tabla>_version_seq`), `data` (JSON en texto) y `updated_at`. La tabla es `exagent_memory` o `{Repo, table: nombre}`, de hasta 48 caracteres `[A-Za-z0-9_]`. Todas las consultas con datos desactivan el log y la telemetría de consulta de Ecto. La lectura materializa el árbol del ámbito y desacopla cada ruta y texto del búfer JSON.
 
 *Compactación.*
 - `ClearToolResults` edita solo el contenido de retornos antiguos en la
@@ -1778,6 +1784,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Una parte nueva cambiaría los codecs de roles y la reproducción de herramientas. Copiar mensajes completos del proveedor multiplicaría adjuntos, datos privados y formatos persistidos.
 - **Impacto y migración.** Leer las citas del modelo en `Message.Response` y las del valor aceptado con `Result.citations/1`. El campo JSON opcional admite historiales anteriores sin migración de Store. `Event.strip_content/1` elimina identificadores, títulos, extractos y rangos del payload exportado.
 - **Evidencia.** Fixtures HTTP y SSE de Responses, Gemini y la pérdida de citas en Anthropic Messages stock 1.31. Pruebas de rangos UTF-8, reescrituras, redacción, snapshots, C7 sin repetición de efectos y PDF e imágenes sin copias adicionales. La cualificación real queda pendiente por perfil.
+
+### 2026-11-25 — Cabeceras, poda de resultados y retención de notas en PostgreSQL
+
+- **Problema.** La página sin namespace descartaba las cabeceras de todos los ámbitos dentro del prefijo reservado. La poda de resultados podía escanear la tabla completa en ambos lados del borrado. Una nota de 128 bytes retenía el JSON completo de su ámbito.
+- **Decisión.** Acotar las dos porciones del índice de cabeceras con colación C y fusionarlas. Calcular la cuota por ámbito y borrar las víctimas por sus claves primarias. Decodificar cada cadena de memoria en almacenamiento propio.
+- **Alternativas.** La condición de exclusión aplicada después del recorrido del índice mantiene el coste proporcional a los ámbitos ajenos. Añadir el ámbito al lado de borrado del join conservó los dos escaneos en la sonda. Copiar únicamente en el comando `view` dejaba el problema en `Memory.files/2`.
+- **Impacto y migración.** Se reutilizan las tablas e índices actuales y se conservan los cursores, cuotas, acuses y formatos persistidos.
+- **Evidencia.** Tres regresiones de PostgreSQL real acotan bloques tocados y bytes referenciados. La sonda carga Conversations con C7 y admisión idempotente, Jobs con Oban, ResultStore, Memory y 40.065 cabeceras. [Medidas antes y después](../guides/observability.md#postgresql-load-measurements).
 
 ### 2026-11-25 — Ventana de admisión y correlación de turnos en cola
 

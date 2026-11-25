@@ -20,6 +20,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   1.31. `citation_test.exs` verifica límites, transformaciones, exportación
   sin contenido, snapshots y aprobación C7 con imagen y efecto confirmado.
   Pendientes la retención upstream de Anthropic y la cualificación real.
+- **Carga y memoria en PostgreSQL (ola 10).** La página sin ámbito salta el
+  prefijo reservado, la poda de resultados busca las víctimas por clave primaria
+  y las notas de Memory poseen sus binarios. En PostgreSQL 17.4, la página de
+  50 cabeceras entre 40.065 filas pasó de 19.917 a 23 bloques, la poda con
+  1.065 resultados de 73 a 43, y una nota de 128 bytes de 98.476 a 128 bytes
+  referenciados. Se midieron 1.000 Conversations, 42.000 transiciones C7,
+  admisión con reintento, avisos Oban y poda. El tamaño físico de C7 incluye
+  las versiones de fila pendientes de reclamación. Las lápidas de Jobs retienen
+  una clave por ID para mantener el cierre tras un retroceso de reloj.
+  [Medidas y reproducción](../guides/observability.md#postgresql-load-measurements).
 
 - **Ensayo de adopción (ola 9).** Corregidos el diagnóstico del códec y el
   terminal JSON de salida Ecto. Guías y skills cubren admisión, reanudación,
