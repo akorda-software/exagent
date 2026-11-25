@@ -909,7 +909,7 @@ defmodule ExAgent.MemoryTest do
 
   describe "scopes and backends" do
     defmodule UnavailableRepo do
-      def query(_sql, params) do
+      def query(_sql, params, log: false, telemetry_event: nil) do
         send(self(), {:memory_query, params})
         {:error, :unavailable}
       end

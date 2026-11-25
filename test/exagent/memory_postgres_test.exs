@@ -23,6 +23,54 @@ defmodule ExAgent.MemoryPostgresTest do
     {:ok, scope: scope}
   end
 
+  test "tool reads and writes are private to Ecto observers while commands remain countable", %{
+    scope: scope
+  } do
+    query = @repo.config()[:telemetry_prefix] ++ [:query]
+    command = [:exagent, :memory, :command]
+    handler = {__MODULE__, make_ref()}
+    :ok = :telemetry.attach_many(handler, [query, command], &__MODULE__.observe/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    path = "/memories/private"
+    note = "private-note-sentinel"
+    tool = Memory.tool(@memory, scope: scope)
+    ctx = %ExAgent.RunContext{}
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        @repo.query!("SELECT 'memory-observer-control'")
+
+        assert {:ok, _} =
+                 tool.call.(ctx, %{"command" => "create", "path" => path, "file_text" => note})
+
+        assert {:ok, contents} = tool.call.(ctx, %{"command" => "view", "path" => path})
+        assert contents =~ note
+
+        assert {:ok, _} =
+                 tool.call.(ctx, %{"command" => "create", "path" => path, "file_text" => note})
+
+        assert {:ok, _} = tool.call.(ctx, %{"command" => "delete", "path" => path})
+        assert {:ok, 0} = Postgres.store(@repo, scope, 0, %{})
+      end)
+
+    assert log =~ "memory-observer-control"
+    refute log =~ note
+    refute log =~ scope
+    refute log =~ "exagent_memory"
+    assert_received {^query, _, %{result: {:ok, %{rows: [["memory-observer-control"]]}}}}
+    refute_received {^query, _, _}
+
+    for name <- [:create, :view, :create, :delete] do
+      assert_received {^command, measurements, metadata}
+      assert measurements == %{count: 1}
+      assert metadata == %{command: name, status: :ok}
+    end
+  end
+
+  def observe(event, measurements, metadata, owner),
+    do: send(owner, {event, measurements, metadata})
+
   test "compare-and-swap, delete and versions that are never reused", %{scope: scope} do
     assert {:ok, 0, %{}} = Postgres.load(@repo, scope)
     assert {:ok, 0} = Postgres.store(@repo, scope, 0, %{})
@@ -64,15 +112,19 @@ defmodule ExAgent.MemoryPostgresTest do
     results =
       Task.async_stream(["first", "second"], fn text ->
         args = %{"command" => "create", "path" => "/memories/name", "file_text" => text}
-        {:ok, reply} = tool.call.(%ExAgent.RunContext{}, args)
-        {text, reply}
+        {text, tool.call.(%ExAgent.RunContext{}, args)}
       end)
       |> Enum.to_list()
 
-    assert [winner] = for({:ok, {text, "File created successfully" <> _}} <- results, do: text)
+    assert [winner] =
+             for({:ok, {text, {:ok, "File created successfully" <> _}}} <- results, do: text)
 
     assert [_] =
-             for({:ok, {text, "Error: /memories/name already exists." <> _}} <- results, do: text)
+             for(
+               {:ok, {text, {:tool_error, "Error: /memories/name already exists." <> _}}} <-
+                 results,
+               do: text
+             )
 
     assert {:ok, %{"/memories/name" => ^winner}} = Memory.files(@memory, scope)
   end

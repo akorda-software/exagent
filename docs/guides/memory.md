@@ -37,11 +37,17 @@ non-overlapping occurrences, it reports their count and first ten locations.
 Overlapping matches are also ambiguous. For example, `---` can start in two
 places in `----`. The tool keeps the file intact and asks for a longer excerpt.
 
+You can also install the tool through `Memory.capability/2`. With the default
+`preload: false`, the first request carries the tool definition. A successful
+`view` puts the note in a tool return in the conversation history. Each view
+spends a tool call, and the model needs another request to use the result.
+
 ## Start with the memory already loaded
 
-Viewing memory costs one or two model round trips per session. To skip them,
-use the capability instead of the bare tool. It contributes the same tool and
-renders the scope into the instructions at the start of every run:
+If the host trusts **every writer of a scope to supply system instructions**,
+it can opt into preloading those files at the start of each run. A read-only
+tool only restricts writes through that tool. Check who can populate the
+scope through other agents, application code and imports.
 
 ```elixir
 memory = ExAgent.Memory.capability(:ets,
@@ -52,10 +58,9 @@ memory = ExAgent.Memory.capability(:ets,
 agent = ExAgent.new(model: model, instructions: base_instructions, capabilities: [memory])
 ```
 
-It takes every option of `Memory.tool/2`, plus `:preload`: `true` (the
-default), `false` for the tool alone, or the options of `Memory.preload/3`
-below. Do not also list the memory tool in `:tools`. Another tool with the
-same name raises `ArgumentError`.
+The capability takes every option of `Memory.tool/2`. Set `preload: true`
+for the usual rendering budget, or pass a keyword list to enable preloading
+with the options of `Memory.preload/3` below. Register the tool only once.
 
 The text is rendered again for each run attempt and never enters the
 history. Each `ExAgent.Server` turn therefore starts with the edits of the
@@ -122,6 +127,11 @@ Then build the tool in your application.
 ```elixir
 tool = ExAgent.Memory.tool({ExAgent.Memory.Postgres, MyApp.Repo}, scope: "team:7")
 ```
+
+Reads and writes suppress Ecto query events and query logs, which can carry
+scope identifiers, note parameters and returned files. For command counts,
+subscribe to `[:exagent, :memory, :command]`. Its measurements contain
+`count: 1`, and its metadata contains only the command name and status.
 
 Each edit is atomic. If another writer changes the scope before the edit is
 stored, the command retries against the latest files. Two agents can still

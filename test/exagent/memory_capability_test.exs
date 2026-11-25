@@ -1,9 +1,8 @@
 defmodule ExAgent.MemoryCapabilityTest do
-  # K4: Memory.capability/2 contributes the memory tool and renders the scope
-  # as instructions once per run attempt, never into the history.
   use ExUnit.Case, async: true
 
-  alias ExAgent.Memory
+  alias ExAgent.{Continuation, Memory, Message, Store}
+  alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.{Part, Request}
   alias ExAgent.Models.Test, as: TestModel
 
@@ -17,6 +16,134 @@ defmodule ExAgent.MemoryCapabilityTest do
 
   defp seed(memory, files),
     do: {:ok, _} = Memory.update(memory, "user:1", fn _ -> {:ok, files} end)
+
+  for mode <- [:sync, :stream, :durable, Composition, Flow] do
+    @tag mode: mode
+    test "the default exposes notes only as an accounted tool return in #{mode}", %{
+      memory: memory,
+      mode: mode
+    } do
+      note = "note from another turn"
+      path = "/memories/diet.md"
+      seed(memory, %{path => note})
+      owner = self()
+
+      call = %Part.ToolCall{
+        tool_name: "memory",
+        tool_call_id: "lookup",
+        args: %{"command" => "view", "path" => path}
+      }
+
+      model = %TestModel{
+        script:
+          for answer <- [{:tool_calls, [call]}, "ok"] do
+            fn messages, _ ->
+              send(owner, {:model_parts, Message.parts(messages)})
+              answer
+            end
+          end
+      }
+
+      agent =
+        ExAgent.new(model: model, capabilities: [Memory.capability(memory, scope: "user:1")])
+
+      assert {:ok, result} = run_with_memory(mode, agent)
+
+      assert_received {:model_parts, [%Part.User{content: "hi"}]}
+
+      assert_received {:model_parts,
+                       [
+                         %Part.User{},
+                         ^call,
+                         %Part.ToolReturn{tool_call_id: "lookup", content: text}
+                       ]}
+
+      assert text =~ note
+      assert %{status: :succeeded, tool_calls: 1, request_count: 2} = result
+    end
+  end
+
+  defp run_with_memory(:sync, agent), do: ExAgent.run(agent, "hi")
+
+  defp run_with_memory(:stream, agent) do
+    assert {:result, result} =
+             ExAgent.run_stream(agent, "hi", stream_text: true) |> Enum.to_list() |> List.last()
+
+    {:ok, result}
+  end
+
+  defp run_with_memory(:durable, agent),
+    do: ExAgent.run(agent, "hi", continuation: continuation("current", "2"))
+
+  defp run_with_memory(workflow, agent) when workflow in [Composition, Flow] do
+    config = continuation("workflow", "2")
+
+    step =
+      config
+      |> Map.take([:definition, :policy, :model_ref, :model_codec])
+      |> Map.merge(%{id: "notes", agent: agent, output_ref: %{"id" => "text", "version" => "1"}})
+
+    opts = [id: "lookup", version: "1", steps: [step]]
+    opts = if workflow == Flow, do: Keyword.put(opts, :kind, :parallel), else: opts
+
+    workflow.run(workflow.new(opts), "hi",
+      continuation: Map.drop(config, [:definition, :model_ref, :model_codec])
+    )
+  end
+
+  defp continuation(id, version) do
+    start_supervised!({Store.ETS, name: __MODULE__})
+
+    %{
+      id: id,
+      store: Store.scoped({Store.ETS, __MODULE__}, "memory-upgrade"),
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: %{"id" => "memory", "version" => version},
+      policy: %{"id" => "policy", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: ExAgent.PublishedContinuationFixture.codec()
+    }
+  end
+
+  test "the previous definition resumes a pre-upgrade approval with its original preload and tool",
+       %{memory: memory} do
+    config = continuation("legacy", "1")
+    # Frame3 captured with the omitted preload option before the default changed.
+    record =
+      File.read!(Path.expand("../fixtures/memory-preload-v3-dev.json", __DIR__))
+      |> Jason.decode!()
+
+    ExAgent.DelegationRuntimeFixture.import(__MODULE__, record)
+
+    {:ok, _} =
+      Memory.update(memory, "user", fn _ ->
+        {:ok, %{"/memories/n" => "updated between attempts"}}
+      end)
+
+    trusted = Memory.capability(memory, scope: "user", preload: true)
+
+    agent =
+      ExAgent.new(model: observing(["already confirmed", "restored"]), capabilities: [trusted])
+
+    assert {:ok, [request]} = Continuation.pending(config.store, config.id)
+
+    assert {:ok, %{continuation: ref}} =
+             Continuation.decide(config.store, request, :approve,
+               actor: "host",
+               authorize: fn a, _, _ -> {:ok, a} end
+             )
+
+    assert {:ok, %{output: "restored", tool_calls: 1, request_count: 2}} =
+             ExAgent.resume(agent, ref,
+               continuation: config,
+               permissions: ExAgent.Permissions.new!(default: :ask)
+             )
+
+    assert_received {:request, [preload], ["memory"]}
+    assert preload =~ "updated between attempts"
+  end
 
   # A model that reports the system parts and offered tools of every request.
   defp observing(answers) do
@@ -79,7 +206,11 @@ defmodule ExAgent.MemoryCapabilityTest do
     seed(memory, %{"/memories/diet.md" => "vegetarian"})
 
     agent =
-      ExAgent.new(model: observing(["one"]), instructions: "Base.", capabilities: [cap(memory)])
+      ExAgent.new(
+        model: observing(["one"]),
+        instructions: "Base.",
+        capabilities: [cap(memory, preload: true)]
+      )
 
     assert {:ok, first} = ExAgent.run(agent, "hi", deps: %{user: "1"})
     assert_received {:request, ["Base.", preload], ["memory"]}
@@ -115,7 +246,7 @@ defmodule ExAgent.MemoryCapabilityTest do
   end
 
   test "a scope that cannot be resolved fails the run before any request", %{memory: memory} do
-    agent = ExAgent.new(model: observing(["never"]), capabilities: [cap(memory)])
+    agent = ExAgent.new(model: observing(["never"]), capabilities: [cap(memory, preload: true)])
 
     assert {:error,
             %ExAgent.RunError{
@@ -148,7 +279,11 @@ defmodule ExAgent.MemoryCapabilityTest do
 
     on_exit(fn -> :telemetry.detach("memory-cap-#{inspect(ref)}") end)
 
-    agent = ExAgent.new(model: observing(["fine"]), capabilities: [cap({Unavailable, nil})])
+    agent =
+      ExAgent.new(
+        model: observing(["fine"]),
+        capabilities: [cap({Unavailable, nil}, preload: true)]
+      )
 
     assert {:ok, %{output: "fine"}} = ExAgent.run(agent, "hi", deps: %{user: "1"})
     assert_received {:request, [notice], ["memory"]}
@@ -158,5 +293,5 @@ defmodule ExAgent.MemoryCapabilityTest do
 
   def forward(_event, _measurements, meta, {owner, ref}), do: send(owner, {ref, meta})
 
-  defp cap(memory, opts \\ []), do: Memory.capability(memory, [scope: scope()] ++ opts)
+  defp cap(memory, opts), do: Memory.capability(memory, [scope: scope()] ++ opts)
 end

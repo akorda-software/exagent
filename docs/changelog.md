@@ -312,16 +312,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Capability v2 replaces state callbacks with phase hooks and a model-request
   projection. Migrate custom hooks and handle confirmed tool returns separately
   from failures and uncertain outcomes.
-- `ExAgent.Memory.capability/2` (additive) contributes the memory tool and, by
-  default, renders the scope into the instructions of every run attempt, so each
-  `Server` turn sees the edits of earlier turns; the text never enters the
-  history. It takes the `tool/2` options plus `:preload` (`true`, `false` or the
-  `preload/3` options), validated at construction. A scope that cannot be
-  resolved fails with `{:capability_failed, ExAgent.Memory.Capability,
-  :instructions, {:throw, reason}}`; a backend load failure degrades to a notice
-  and `[:exagent, :memory, :command]` reports `command: :preload`. To migrate a
-  preload concatenated into `:instructions`, move the tool from `:tools` to the
-  capability.
+- `Memory.capability/2` now serves editable notes through the memory tool by
+  default. A `view` spends a tool call and returns the note as tool data.
+  Enable `preload: true` or pass preload options only for scopes trusted
+  to supply system instructions. For pending preview continuations, pin the
+  former default with `preload: true` in their versioned host definitions.
+  [Migration](guides/migration.md#capability-v2-phase-hooks-and-a-package)
+- `Memory.Postgres` disables Ecto query logging and query telemetry on scope
+  reads and writes. Count commands with `[:exagent, :memory, :command]`,
+  which exposes only the command and status.
 - Tools stream application data with `ExAgent.RunContext.emit/4` (additive):
   `{:tool_data, %{step, tool_call_id, tool_name, part_id, name, data,
   transient}}` in `run_stream/3` and as an `ExAgent.Event` (content `data`).

@@ -1553,14 +1553,14 @@ permisos y continuación.
   - `{:unknown, :memory_write_unconfirmed}`: cualquier otro fallo de `store`, incluidos throw, exit y raise. Para el run.
   - `{:error, {:memory_scope_failed, kind}}` o `{:error, {:invalid_memory_scope, kind}}`: estado `:failed`, antes de cualquier IO.
 - `preload(memory, scope, max_bytes: 8_000, priority_paths: [])` → `{:ok, texto}` dentro de `<memory>`. Incluye ficheros completos (primero los prioritarios, después por ruta) hasta el primero que no cabe; luego solo lista rutas. Escapa `</file` y `</memory`.
-- `capability(memory, opts)`: las opciones de `tool/2` más `:preload` (`true` por defecto, `false` o las opciones de `preload/3`), validadas al construir. `tools/1` aporta la misma tool que `tool/2`. Con preload, `instructions/2` resuelve el ámbito con el `ctx` del run y renderiza la memoria una vez por intento, con el encabezado «loaded at the start of this turn» y nunca en la historia.
+- `capability(memory, opts)` aporta la misma tool que `tool/2`. Por defecto, `preload: false` deja la lectura al comando `view`, cuyo retorno queda en la historia y consume una llamada de tool. Con `preload: true` o las opciones de `preload/3`, `instructions/2` resuelve el ámbito y renderiza las notas como instrucciones de sistema una vez por intento. Solo el host puede habilitarlo para escritores de confianza.
   - Un ámbito irresoluble para el run antes de la primera petición: `{:capability_failed, ExAgent.Memory.Capability, :instructions, {:throw, {:memory_scope_failed | :invalid_memory_scope, kind}}}`.
   - Un fallo de `load` no es fatal: la instrucción dice que la memoria no se pudo cargar y la telemetría da `command: :preload, status: :unavailable`.
 - API del host:
   - `update/3` puede ejecutar el callback varias veces y exige un mapa plano válido (`:invalid_memory_files`).
   - Errores: `{:memory_backend_throw | _exit | _raised, _}`, `{:invalid_memory_backend_result, r}`, `:invalid_memory_record` y `:invalid_memory_scope`.
 - Telemetría `[:exagent, :memory, :command]` con `%{count: 1}` y `%{command, status ∈ :ok|:rejected|:busy|:unavailable}`, sin ámbito ni contenido. El preload de `capability/2` la emite con `command: :preload` y `status ∈ :ok|:unavailable`.
-- Formato en Postgres: `scope` (PK), `version bigint` (secuencia `<tabla>_version_seq`), `data` (JSON en texto) y `updated_at`. La tabla es `exagent_memory` o `{Repo, table: nombre}`, de hasta 48 caracteres `[A-Za-z0-9_]`.
+- Formato en Postgres: `scope` (PK), `version bigint` (secuencia `<tabla>_version_seq`), `data` (JSON en texto) y `updated_at`. La tabla es `exagent_memory` o `{Repo, table: nombre}`, de hasta 48 caracteres `[A-Za-z0-9_]`. Todas las consultas con datos desactivan el log y la telemetría de consulta de Ecto.
 
 *Compactación.*
 - `ClearToolResults` edita solo el contenido de retornos antiguos en la
@@ -1661,7 +1661,7 @@ permisos y continuación.
 - El backend se reduce a `load`/`store` de un registro versionado. Así el rename y el borrado de directorios son atómicos, y no hay que ampliar `Store`, cuyos registros tienen semántica de continuación.
 - Los errores corregibles de memoria vuelven al modelo como texto `Error:`; solo la escritura sin acuse detiene el run.
 - `overwrite_on_create` se configura en la tool y no por llamada, para que el modelo no pueda omitir la condición.
-- `preload` es opt-in en `tool/2` y por defecto en `capability/2`, con presupuesto y `priority_paths`, para ahorrar vueltas de `view`. Solo conviene con escritores de confianza. La capability lo renderiza en cada intento como instrucción y no en `:instructions`, así que cada run (y cada turno de un `Server`) ve las ediciones anteriores.
+- La precarga explícita en `capability/2` permite ahorrar vueltas de `view` en ámbitos de confianza. El presupuesto y las rutas prioritarias acotan el texto que llega al modelo en cada intento.
 - La compactación es una capability sobre la proyección, no una reescritura de la historia: así se mantienen el append-only, los snapshots y las continuaciones.
 - `{:turns, n}` es opt-in y el entero sigue siendo el valor por defecto, para no aumentar el tamaño de las peticiones actuales.
 - El memo pertenece al host, es acotado y volátil. Si falla, se resume como sin memo.
@@ -1721,6 +1721,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Cambiar los mensajes alteraría el contexto del siguiente turno y los registros C7. Reejecutar un callback al restaurar podría repetir un efecto o producir otro valor.
 - **Impacto y migración.** Las vistas existentes deben respetar `output_guarded?` tanto al recibir eventos como al reconstruir el borrador. Los asistentes históricos sin evidencia de aceptación quedan ocultos en esas vistas. El host puede conservar el valor aceptado para una transcripción permanente.
 - **Evidencia.** Participante Session, reintentos y restauración en `server_history_page_test.exs` y `output_function_test.exs`. El chat generado contrasta dos lectores con los deltas brutos y con el HTML tras reconectar, con y sin autenticación.
+
+### 2026-11-25 — Privacidad SQL y procedencia de las notas de memoria
+
+- **Problema.** Ecto entregaba parámetros y resultados con el árbol de notas a los observadores de consultas. Una nota editable llegaba como `Part.System` al siguiente turno aunque el host solo hubiese habilitado memoria.
+- **Decisión.** Desactivar ambos canales de consulta de Ecto para los datos de memoria. Por defecto la capability aporta la tool y `view` entrega una `Part.ToolReturn` sujeta a los permisos y límites del run. La precarga requiere `true` o una lista de opciones explícita.
+- **Alternativas.** Escapar el texto, etiquetarlo o truncarlo conserva el rol de sistema. Un nuevo tipo de parte exigiría adaptar los proveedores y el codec. La lectura ordinaria ya conserva la procedencia.
+- **Impacto y migración.** Un agente puede necesitar otra petición al modelo. Fijar la política anterior en la versión del host que restaura C7 y adoptar el cambio con otra versión. La política de instrucciones pertenece a esa definición. La huella de la tool y los registros publicados siguen siendo válidos. Medir operaciones mediante el evento de Memory.
+- **Evidencia.** `memory_postgres_test.exs` observa el log y los eventos de un Repo real durante lecturas y escrituras. `memory_capability_test.exs` verifica roles y contadores en sync, stream y Frame3/10/11, y reanuda una aprobación capturada con el default anterior. `published_continuation_restore_test.exs` ejercita los registros 2.3.
 
 ### 2026-11-25 — Acumular uso con la misma representación publicada
 

@@ -285,7 +285,7 @@ or runs the configuration.
 | `Models.ReqLLM.new/1` accepted any value until the first request | Types and enumerations are checked in `new/1`, offline. |
 | `prompt_cache` on a provider without caching (Google, Groq…) returned `{:unsupported, :prompt_cache}` from the first request | `ArgumentError` from `Models.ReqLLM.new/1`, also for an option the provider cannot honour. |
 | `%Compaction.Capability{compactor: Compaction.Summary, opts: opts}` | `Compaction.capability(Compaction.Summary, opts)`; the struct is private. |
-| `Memory.preload/3` concatenated into `:instructions` stayed fixed at the first `Server` turn | Optional: `capabilities: [Memory.capability(memory, scope: scope)]` renders it again for each run; remove the memory tool from `:tools`. |
+| `Memory.preload/3` concatenated into `:instructions` stayed fixed at the first `Server` turn | For a host-trusted scope, `Memory.capability(memory, scope: scope, preload: true)` renders it again for each run. Remove the memory tool from `:tools` when installing the capability. |
 | `MCP.Client.start_link/1` returned `{:invalid_option, key}` for a missing `:command` or a repeated key; stdio accepted `:protocol_version` | `ArgumentError`, also for another transport's key. There is no `:protocol_version` option. |
 | Stdio requested MCP `2024-11-05` and accepted any `initialize` result | It requests `2025-06-18` and accepts `2025-06-18`, `2025-03-26` or `2024-11-05`. A result without a `capabilities` object or a `serverInfo` with string `name` and `version` gives `:invalid_initialize`; another revision gives `:unsupported_protocol_version`. |
 | A 2.x record with bound MCP stdio tools restored with `continuation_binding: %{endpoint: e, principal: p}` | Add `protocol_version: "2024-11-05"` to that binding. Without it the client binds `2025-06-18`, the tool fingerprint differs and the record does not restore. New bindings use the default. |
@@ -304,6 +304,23 @@ the default table. A custom table takes exactly one option, as in
 check that it is set before constructing this tuple.
 
 ### Capability v2: phase hooks and a package
+
+The 3.0 preview initially preloaded editable notes into system instructions.
+`Memory.capability/2` now defaults to tool reads. Allow for a tool call per
+`view` and a follow-up model request. To preload a scope whose writers can
+supply instructions, set `preload: true` or pass the desired preload options.
+
+Before upgrading a host with pending C7 runs, pin the policy in the factory
+for each active definition version. Use `preload: true` where the old preview
+omitted the option, keep any explicit budget and priority paths, and retain
+`false` for tool-only definitions. Restore each record with that version.
+Use a new definition version for runs adopting a different policy. C7 binds
+the tool schema and the host definition reference. The schema fingerprint
+alone cannot recover a host's preload policy. Published 2.x definitions using
+`Memory.tool/2` or manually composed instructions can keep that configuration.
+
+`Memory.Postgres` disables Ecto query logging and query telemetry for reads
+and writes. Move command counters to `[:exagent, :memory, :command]`.
 
 Capabilities keep the `:capabilities` option but have a new shape. Every
 callback is optional, hooks receive an `ExAgent.ModelRequest` or the part

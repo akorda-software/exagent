@@ -16,6 +16,10 @@ defmodule ExAgent.Memory.Postgres do
   `{ExAgent.Memory.Postgres, {MyApp.Repo, table: "agent_memory"}}` (at most 48
   characters, letters, digits and underscores) and create it with
   `migrate(MyApp.Repo, "agent_memory")`.
+
+  Reads and writes disable Ecto query logging and query telemetry because
+  parameters and results can contain the scope and its files. Count tool
+  operations with `[:exagent, :memory, :command]`.
   """
 
   @behaviour ExAgent.Memory
@@ -59,7 +63,7 @@ defmodule ExAgent.Memory.Postgres do
   def load(config, scope) do
     {repo, table, _} = conf(config)
 
-    case repo.query("SELECT version, data FROM #{table} WHERE scope = $1", [scope]) do
+    case private_query(repo, "SELECT version, data FROM #{table} WHERE scope = $1", [scope]) do
       {:ok, %{rows: []}} -> {:ok, 0, %{}}
       {:ok, %{rows: [[version, data]]}} -> decode(version, data)
       {:error, _} = error -> error
@@ -103,12 +107,15 @@ defmodule ExAgent.Memory.Postgres do
            [scope, expected, Jason.encode!(files)]}
       end
 
-    case repo.query(sql, params) do
+    case private_query(repo, sql, params) do
       {:ok, %{rows: [[version]]}} -> {:ok, version}
       {:ok, %{rows: []}} -> {:error, :conflict}
       {:error, _} = error -> error
     end
   end
+
+  defp private_query(repo, sql, params),
+    do: repo.query(sql, params, log: false, telemetry_event: nil)
 
   defp conf(repo) when is_atom(repo), do: Tuple.insert_at(names!(@default_table), 0, repo)
 

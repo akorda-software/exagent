@@ -16,8 +16,9 @@ defmodule ExAgent.Memory do
       agent = ExAgent.new(model: model, tools: [tool])
       ExAgent.run(agent, "Plan my week", deps: %{user_id: "42"})
 
-  `capability/2` packages the same tool with a preload that renders the
-  scope into the instructions of every run, so the agent starts with its notes:
+  `capability/2` contributes the same tool. By default the model reads notes
+  through a tool call. Pass `preload: true` only for a scope whose writers the
+  host trusts to supply system instructions.
 
       agent = ExAgent.new(model: model, capabilities: [ExAgent.Memory.capability(memory, scope: scope)])
 
@@ -193,8 +194,8 @@ defmodule ExAgent.Memory do
   end
 
   @doc """
-  Build a capability that gives the agent the memory tool and, by default,
-  starts every run with the scope's memory already loaded.
+  Build a capability that gives the agent the memory tool. A `view` returns
+  notes as tool data and counts against the run's tool-call budget.
 
       memory_cap =
         ExAgent.Memory.capability(:ets,
@@ -206,10 +207,10 @@ defmodule ExAgent.Memory do
 
   It accepts every option of `tool/2` plus `:preload`:
 
-    * `true` (default) — preload with the defaults of `preload/3`;
-    * a keyword list — the options of `preload/3` (`:max_bytes`,
-      `:priority_paths`);
-    * `false` — contribute only the tool.
+    * `false` (default) — contribute only the tool;
+    * `true` — render trusted notes as system instructions with the defaults of `preload/3`;
+    * a keyword list — opt into those instructions with the options of
+      `preload/3` (`:max_bytes`, `:priority_paths`).
 
   The tool joins the agent's inventory like any capability tool. The preload
   is the capability's `c:ExAgent.Capability.instructions/2`: it resolves the
@@ -232,7 +233,7 @@ defmodule ExAgent.Memory do
     memory = normalize!(memory)
     label = "Memory.capability"
     Options.validate!(opts, label, [:preload | @tool_keys], [:scope])
-    {preload, tool_opts} = Keyword.pop(opts, :preload, true)
+    {preload, tool_opts} = Keyword.pop(opts, :preload, false)
 
     preload =
       case preload do
