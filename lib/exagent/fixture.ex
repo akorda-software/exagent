@@ -323,8 +323,9 @@ defmodule ExAgent.Fixture do
 
   @doc """
   Release the fixture. A recording mode writes the file atomically, unless a
-  recorded request failed or an entry limit was reached (`{:error, :not_written}`
-  or `{:error, {:fixture_limit, :bytes}}`; the previous file is kept). Returns
+  recorded request failed (also when a capability recovered the run) or an
+  entry limit was reached (`{:error, :not_written}` or
+  `{:error, {:fixture_limit, :bytes}}`; the previous file is kept). Returns
   the counts of replayed (`hits`), newly `recorded` and unmatched (`misses`)
   requests, and the entries `pruned` by `:record_missing`.
   """

@@ -158,6 +158,19 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   (design §12, «Firmas de Gemini ligadas a su contenido»; 34 pruebas;
   `bin/check --partitions 9` con 2.509 pruebas y 73 exclusiones,
   `.exagent-local/checks/20261124T223518Z-1065692/`).
+- **Gemini real (K7.5/G3, 2026-11-25):** `google:gemini-3.5-flash-lite` con
+  `:gemini_v1` y reasoning `low` pasa la puerta de perfil 12/12 (texto, tools y
+  Ecto en sync, `stream_text` y stream; Ecto vacío; longitud) con 15 admisiones.
+  Con `--reasoning-effort medium`, 4/4 y evidencia de reenvío de firmas en
+  `tools_sync`, `tools_stream_text` y `tools_stream`: Gemini devolvió firmas y
+  aceptó la segunda petición. Dos intentos previos de esa ola pararon en su
+  primera petición con 503 y 429 del proveedor (concurrencia 1, sin reintentos;
+  directorios nuevos, oráculos sin cambiar). `real_providers_test.exs` con
+  `google`: 10/12 en paralelo (un 503 y un 429); repetidos en serie, la salida
+  por tool pasa y la caché implícita no se observó (0, 0 y 0 tokens cacheados
+  en tres turnos sobre un prefijo de unas 1.500 palabras; stock lee
+  `cachedContentTokenCount`, así que es comportamiento del proveedor, en
+  known-limits). Evidencia en `.exagent-local/checks/g3-gemini-20261125T095803Z/`.
 - **Verificación conjunta de K6 y F4 en main (2026-11-24):**
   `bin/check --partitions 9` pasó con 2.371 pruebas y 36 exclusiones.
   ExDoc estricto, enlaces, comparación byte a byte del TAR y aislamiento
@@ -184,7 +197,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K4 Capability v2 | hecho, cortes 1–4, 10–11 y `Memory.capability/2` |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
 | K8 Workflows | W1–W6 implementados; `unknown_tool` con una corrección en 10/11 (punto 7) |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1), F3.1–F3.4, F4 E1–E5 y F5 implementados |
@@ -829,9 +842,8 @@ cambios).
   §12, «Salida prompted (K7)»).
 
 **Pendiente:**
-- K7.5 Gemini: hecho offline (design §12, «Perfil `:gemini_v1` en 3.0»); falta la
-  cualificación real con `GOOGLE_API_KEY` (`--providers google` y
-  `--model google:gemini-3.5-flash-lite`).
+- K7.5 Gemini: hecho offline (design §12, «Perfil `:gemini_v1` en 3.0») y
+  cualificado contra la Gemini API el 2026-11-25 (ver «Gemini real» arriba).
 - K7.7 cualificación real por perfil: `:openai_responses_v1` y
   `:anthropic_messages_v1` cualificados contra sus APIs, con reenvío de
   reasoning, getting started validado con OpenAI y Anthropic, y ChatApp entero

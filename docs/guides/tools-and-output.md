@@ -313,6 +313,11 @@ end
   authority. `before_tool_call/3` may instead return
   `{:skip, {:deny, message}}` (1 to 4096 bytes): the call is `:denied` with
   that message, no approver or permission is consulted and nothing runs.
+  An agent run that resumes after an approval runs the hooks again. A durable
+  Composition or Flow records the effective arguments when it prepares the
+  call, so a resumed call that was already prepared or awaiting approval runs
+  with those arguments and its hooks do not run again; to stop it, reject the
+  approval.
   `after_tool_call/4` may change only the content of a
   `:succeeded`, `:tool_error` or `:validation_error` return, after the effect
   is confirmed.
