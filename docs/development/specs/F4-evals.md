@@ -297,7 +297,7 @@ cassette y simulación multiturno.
 - Se aceptan las demás recomendaciones (emparejado estricto, redacción explícita sin heurística,
   juez con razonamiento solo en `Judge` en 3.0).
 
-## Entró en 3.0: E4 (2026-11-25)
+## Entró en 3.0: E4 y E5 (2026-11-25)
 
 El titular pidió adelantar a 3.0 lo previsto para 3.1. E4 sigue §2.6 y §2.7 con estos ajustes:
 
@@ -309,3 +309,20 @@ El titular pidió adelantar a 3.0 lo previsto para 3.1. E4 sigue §2.6 y §2.7 c
   intentos de un caso.
 - El gate de `mix exagent.eval --baseline` falla con `verdict == :regressed` o alguna regresión
   significativa; ya no con cualquier bajada puntual.
+
+E5 sigue §2.8 con estos ajustes:
+
+- El evaluador devuelve `{score, reason, uso}` o `{:error, reason, uso}`; `uso` admite
+  `%ExAgent.Result{}`, `%RunError{}` (su parcial), `%Message.Usage{}` o una lista. `Result.grading`
+  y `summary.grading` tienen la forma `input_tokens`, `output_tokens`, `token_coverage`,
+  `requests`, `request_coverage`, `cost_cents` y `known_cost_cents`, o `nil` sin uso de
+  calificación.
+- `Eval.evaluator/3` gana `:model`. Un evaluador con modelo que no reporta, lanza o agota el
+  plazo deja su parte desconocida; uno sin modelo que no reporta cuenta como sin uso.
+- En lugar de `observability_operation: "eval.grade"` (opción interna que lleva una operación
+  del Server), el agente revisor se llama `"exagent.eval.judge"`: telemetría y spans lo separan.
+- `calibration/3` sin opciones (ninguna tenía consumidor). Las etiquetas valen por caso o por
+  `{caso, intento}`, porque cada intento vivo tiene su salida. Añade `unscored` y `method:
+  "beta_uniform_v1"`; los intervalos son de colas iguales sobre la CDF exacta de Beta con enteros.
+- `summary.warnings` y `grading` se persisten en el informe v1 (`warnings` en la raíz y `grading`
+  por fila, ambos obligatorios en el formato nuevo de 3.0).

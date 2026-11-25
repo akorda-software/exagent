@@ -305,6 +305,21 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fails on a `:regressed` verdict or a significant regression, not on any
   point drop: a single attempt that turns from pass to fail no longer exits 1
   by itself, so record `--repeat 3` or more for a gate that can trip on one case.
+- Grading usage is in the report (additive in memory): an evaluator may return
+  `{score, reason, usage}` or `{:error, reason, usage}` with an
+  `%ExAgent.Result{}`, `%ExAgent.RunError{}`, `%ExAgent.Message.Usage{}` or a
+  list of them, and `Eval.judge/1` reports every review. `Result.grading` and
+  `summary.grading` keep it apart from the target's totals, with coverage, and
+  unknown is never zero. `Eval.evaluator/3` takes `:model`, so a model grader
+  that reports nothing, raises or times out leaves its grading unknown. The
+  Eval reviewer runs as the agent `"exagent.eval.judge"` in telemetry and
+  traces. `summary.warnings` names each grader that uses the target agent's
+  model as `{:judge_same_model, evaluator}`. `Eval.calibration/3` compares an
+  evaluator with human labels by case or attempt: confusion matrix, `tpr`,
+  `tnr`, balanced accuracy, 95% Beta intervals (`method: "beta_uniform_v1"`)
+  and the disagreements. The `exagent.eval_report` v1 format now requires
+  `grading` in every result row and `warnings` at the top level: regenerate
+  reports saved by 3.0 pre-releases.
 
 ## [2.3.0]
 

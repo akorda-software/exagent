@@ -345,6 +345,55 @@ pass, pass^k) for `k` from 1 to `n`. An agent at 90% per attempt can have a
 much lower pass^3: assert on `pass_hat_k` when every attempt must succeed.
 `ExAgent.Eval.Report.format/1` prints both at the largest `k`.
 
+### Count and trust the judge
+
+A reviewer model costs tokens too. `Eval.judge/1` reports its reviews, so each
+attempt's `grading` and `report.summary.grading` hold the grading usage apart
+from the target's: tokens and requests with their coverage, `cost_cents` when
+every review was priced and `known_cost_cents` for what was. `:unknown`
+coverage means the count is missing, never zero. A custom evaluator that calls
+a model returns its run as a third element and declares the model:
+
+```elixir
+faithful =
+  Eval.evaluator(
+    "faithful",
+    fn outcome ->
+      case ExAgent.run(grader, "Is this answer supported? #{outcome.output}",
+             fixture: outcome[:fixture]
+           ) do
+        {:ok, result} -> {result.output =~ "yes", nil, result}
+        {:error, error} -> {:error, "grader failed", error}
+      end
+    end,
+    model: grader.model
+  )
+```
+
+With `:model`, a grade without usage, an exception or a timeout leaves that
+attempt's grading unknown. `report.summary.warnings` holds
+`{:judge_same_model, name}` when a grader uses the target agent's model:
+models tend to favour their own answers, so grade with another model when
+you can.
+
+Before a judge gates CI, measure it against people. Label the outputs a report
+graded, by case or by `{case, attempt}` (`true` when it should pass), and
+compare:
+
+```elixir
+{:ok, c} = Eval.calibration(report, "judge", %{"refund" => true, "rude" => false})
+c.tpr          # passes it gave to good answers
+c.tnr          # failures it gave to bad ones
+c.tpr_interval # 95% interval of tpr
+c.disagreements
+```
+
+Each rate carries the 95% interval of `Beta(1 + hits, 1 + misses)`, so a judge
+that agreed on 9 of 10 labels does not look as reliable as one that agreed on
+90 of 100. Label outputs that stay fixed: record the suite with `:fixtures`,
+or label each attempt of a live run. Keep the labels you tuned the criteria on
+apart from the ones you calibrate on.
+
 See [Supported features and limits](support.md) for the supported configurations.
 
 API: `ExAgent.Models.Test`, `ExAgent.RunError`, `ExAgent.Eval`,

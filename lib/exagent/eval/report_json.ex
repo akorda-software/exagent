@@ -2,8 +2,10 @@ defmodule ExAgent.Eval.ReportJSON do
   @moduledoc false
   alias ExAgent.Eval.{Report, Result}
   alias ExAgent.Continuation.Record
-  @top ~w(format version exagent created_at suite mode evaluators cases results)
-  @fields ~w(case attempt fixture run_status continuation_id error duration_ms input_tokens output_tokens requests tool_calls cost_cents known_cost_cents token_coverage scores passed)
+  @top ~w(format version exagent created_at suite mode evaluators cases results warnings)
+  @fields ~w(case attempt fixture run_status continuation_id error duration_ms input_tokens output_tokens requests tool_calls cost_cents known_cost_cents token_coverage grading scores passed)
+  @grading ~w(input_tokens output_tokens token_coverage requests request_coverage cost_cents known_cost_cents)
+  @grading_keys Map.new(@grading, &{&1, String.to_atom(&1)})
   # The reader maps every key and enumerated value explicitly: a fresh VM has
   # not necessarily loaded the modules that define these atoms
   # (String.to_existing_atom/1 would reject a valid report).
@@ -67,7 +69,12 @@ defmodule ExAgent.Eval.ReportJSON do
       mode: if(report.mode == :record_missing, do: :record, else: report.mode),
       evaluators: report.evaluators,
       cases: report.cases,
-      results: rows
+      results: rows,
+      warnings:
+        for(
+          {:judge_same_model, name} <- Map.get(report.summary, :warnings, []),
+          do: %{type: "judge_same_model", evaluator: name}
+        )
     }
 
     with {:ok, json} <- Jason.encode(doc), do: Jason.decode(json)
@@ -98,8 +105,11 @@ defmodule ExAgent.Eval.ReportJSON do
          true <- is_nil(doc["mode"]) or Map.has_key?(@modes, doc["mode"]),
          true <- unique_rows?(doc["evaluators"], &evaluator?/1),
          true <- unique_rows?(doc["cases"], &case?/1),
-         true <- is_list(doc["results"]) and Enum.all?(doc["results"], &result?/1) do
+         true <- is_list(doc["results"]) and Enum.all?(doc["results"], &result?/1),
+         true <- is_list(doc["warnings"]) and Enum.all?(doc["warnings"], &warning?/1) do
       report = doc["results"] |> Enum.map(&decode_result/1) |> Report.new()
+      warnings = for w <- doc["warnings"], do: {:judge_same_model, w["evaluator"]}
+      report = put_in(report.summary.warnings, warnings)
 
       {:ok,
        %{
@@ -129,10 +139,7 @@ defmodule ExAgent.Eval.ReportJSON do
   defp keys(map, known), do: Map.new(map, fn {k, v} -> {Map.fetch!(known, k), v} end)
 
   defp decode_result(row) do
-    coverage =
-      Map.new(row["token_coverage"], fn {k, v} ->
-        {Map.fetch!(@coverage_keys, k), value(@coverage_values, v)}
-      end)
+    coverage = decode_coverage(row["token_coverage"])
 
     scores =
       for s <- row["scores"],
@@ -151,10 +158,26 @@ defmodule ExAgent.Eval.ReportJSON do
         run_status: value(@run_statuses, row["run_status"]),
         output: row["output_preview"],
         scores: scores,
-        token_coverage: coverage
+        token_coverage: coverage,
+        grading: decode_grading(row["grading"])
       })
     )
   end
+
+  defp decode_grading(nil), do: nil
+
+  defp decode_grading(grading) do
+    grading
+    |> keys(@grading_keys)
+    |> Map.update!(:token_coverage, &decode_coverage/1)
+    |> Map.update!(:request_coverage, &value(@coverage_values, &1))
+  end
+
+  defp decode_coverage(coverage),
+    do:
+      Map.new(coverage, fn {k, v} ->
+        {Map.fetch!(@coverage_keys, k), value(@coverage_values, v)}
+      end)
 
   defp unique_rows?(rows, fun),
     do: is_list(rows) and Enum.all?(rows, fun) and Enum.uniq_by(rows, & &1["name"]) == rows
@@ -186,10 +209,29 @@ defmodule ExAgent.Eval.ReportJSON do
         ~w(cost_cents known_cost_cents),
         &(is_nil(r[&1]) or (is_number(r[&1]) and r[&1] >= 0))
       ) and
-      Record.exact?(r["token_coverage"], ~w(input output)) and
-      Enum.all?(Map.values(r["token_coverage"]), &Map.has_key?(@coverage_values, &1)) and
+      coverage?(r["token_coverage"]) and (is_nil(r["grading"]) or grading?(r["grading"])) and
       is_list(r["scores"]) and Enum.all?(r["scores"], &score?/1)
   end
+
+  defp coverage?(c),
+    do:
+      Record.exact?(c, ~w(input output)) and
+        Enum.all?(Map.values(c), &Map.has_key?(@coverage_values, &1))
+
+  defp grading?(g) do
+    Record.exact?(g, @grading) and coverage?(g["token_coverage"]) and
+      Map.has_key?(@coverage_values, g["request_coverage"]) and
+      Enum.all?(~w(input_tokens output_tokens requests), &Record.counter?(g[&1])) and
+      Enum.all?(
+        ~w(cost_cents known_cost_cents),
+        &(is_nil(g[&1]) or (is_number(g[&1]) and g[&1] >= 0))
+      )
+  end
+
+  defp warning?(w),
+    do:
+      Record.exact?(w, ~w(type evaluator)) and w["type"] == "judge_same_model" and
+        is_binary(w["evaluator"])
 
   defp diagnostic?(nil), do: true
 

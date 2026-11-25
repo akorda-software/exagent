@@ -24,6 +24,15 @@ defmodule ExAgent.Eval.Result do
   record `nil`. Use the ID with the trusted scoped Store and the host's
   approval policy. Resume through the API appropriate for the target.
   IDs supplied by the host are visible to readers of the result.
+
+  `grading` is the usage of the attempt's grading models, summed over its
+  evaluators, or `nil` when no evaluator reported usage or grades with a
+  model: `input_tokens`, `output_tokens` and `requests` are known subtotals
+  qualified by `token_coverage` (`%{input, output}`) and `request_coverage`,
+  each `:complete`, `:partial` or `:unknown`; `cost_cents` is `nil` unless
+  every part reported a cost, and `known_cost_cents` sums the known costs. An
+  evaluator built with `:model` that reports no usage, raises or times out
+  leaves its part unknown, never zero. See `ExAgent.Eval.evaluator/3`.
   """
 
   defstruct [
@@ -41,6 +50,7 @@ defmodule ExAgent.Eval.Result do
     :tool_calls,
     :cost_cents,
     :known_cost_cents,
+    :grading,
     token_coverage: %{},
     scores: [],
     passed: false

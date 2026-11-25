@@ -19,7 +19,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Large tool catalogues on demand | `Tool.Search` capability with `deferred:` tools | Keyword search, not semantic; hiding a tool is not a permission. |
 | Final answer checks and reviewers | `output_validators:`, `ExAgent.Judge` | Retries share `:output_retries`; an approver's own usage is not added to the run. |
 | Consulting a stronger model | `ExAgent.Tool.Advisor` | Text transcript only; the advisor has no tools. |
-| Measuring agent quality | `ExAgent.Eval` with `Eval.Report.compare/2` | Real model calls; a reviewer model can be wrong and its usage is not in the report. |
+| Measuring agent quality | `ExAgent.Eval` with `Eval.Report.compare/2` and `Eval.calibration/3` | Real model calls unless replayed from fixtures; a reviewer model can be wrong, so calibrate it against labels. Its usage is in `grading`, apart from the target's. |
 | Long-term memory | `ExAgent.Memory.tool/2`, `preload/3`; ETS or Postgres backends | Small text files per host-chosen scope; no semantic search; edits are not undone when a run fails. |
 | Reusable compaction summaries | `Compaction.Summary` with `memo: Compaction.Memo` | In-memory and bounded; a lost memo costs one extra summary. |
 | Native JSON Schema output | `output_mode: :native` on an OpenAI Chat or Responses model, or an Anthropic model whose catalogue declares `json.schema` | Non-strict remote schema on OpenAI; Anthropic constrains decoding with a reduced copy of the schema. Local Ecto validation remains authoritative. OpenRouter and Gemini raise at construction: use `:tool` or `:prompted`. |

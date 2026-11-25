@@ -1284,25 +1284,34 @@ con `job_id` y `name` en los metadatos.
 *Eval.* `run(target, cases, evaluators:, concurrency: 4, timeout: 120_000, evaluator_timeout: 120_000, repeat: 1, run_opts:)`
 devuelve un `Report`; una configuración inválida, incluidos nombres de evaluador repetidos, lanza `ArgumentError` antes de ejecutar nada.
 El target es `%ExAgent{}` o `fn input, run_opts -> {:ok, result} | {:error, reason} end`.
-`Case.new(name, input, expected:, metadata:, run_opts:)`. `evaluator(name, fun/1, threshold: 1.0)`
+`Case.new(name, input, expected:, metadata:, run_opts:)`. `evaluator(name, fun/1, threshold: 1.0, model:)`
 recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fixture`) y devuelve `true | false | 0..1 | :skip`,
-`{valor, razón}` o `{:error, texto}`. Evaluadores incluidos: `equals/1`, `contains/1`,
+`{valor, razón}`, `{:error, texto}` o, con el uso de su modelo, `{valor, razón, uso}` y
+`{:error, texto, uso}` (`uso`: `%ExAgent.Result{}`, `%RunError{}`, `%Message.Usage{}` o una lista).
+`:model` declara el modelo con el que califica. Evaluadores incluidos: `equals/1`, `contains/1`,
 `matches/2`, `tool_called/2` (`:times`, `:args`, `:status`, `:step`) y `judge/1` (`:model`,
 `:criteria`, `:model_settings`, `:max_transcript_bytes` ≥1024 con 16 000 por defecto, `:step`,
 `:name`). `Result` tiene `case`, `attempt`, `run_status`, `continuation_id`, `output`, `error`,
 `scores` (`%{name, score, passed, reason}` y `error: true` opcional), `passed`, `duration_ms`,
-`input_tokens`, `output_tokens`, `token_coverage`, `requests`, `tool_calls`, `cost_cents` y
-`known_cost_cents`. `Report.summary` incluye `runs`, `passed`, `pass_rate`, `errors`,
+`input_tokens`, `output_tokens`, `token_coverage`, `requests`, `tool_calls`, `cost_cents`,
+`known_cost_cents` y `grading` (uso de los modelos de calificación del intento: `input_tokens`,
+`output_tokens`, `token_coverage`, `requests`, `request_coverage`, `cost_cents` y
+`known_cost_cents`, o `nil`). `Report.summary` incluye `runs`, `passed`, `pass_rate`, `errors`,
 `grading_error_runs`, `all_skipped_runs`, `paused_runs`, `evaluators` (`scored`, `errors`,
 `mean`, `pass_rate`), `cases`, `duration_ms` (p50/p95/max), los tokens y su cobertura,
 `requests`/`request_coverage`, `tool_calls`/`tool_call_coverage`, `cost_cents`,
-`known_cost_cents` y `reliability` (`%{k => %{pass_at_k, pass_hat_k}}`, media por caso para
-`k` de 1 al menor número de intentos). `Report.compare/2` devuelve `regressed`, `improved`,
+`known_cost_cents`, `reliability` (`%{k => %{pass_at_k, pass_hat_k}}`, media por caso para
+`k` de 1 al menor número de intentos), `grading` (la suma de los `grading`, o `nil`) y `warnings`
+(`{:judge_same_model, evaluador}` si el modelo del evaluador tiene el `{system, name}` del
+modelo de un target `%ExAgent{}`, o de cualquier modelo de su `Fallback`). `Report.compare/2` devuelve `regressed`, `improved`,
 `added`, `removed`, `pass_rate_delta`, `common_case_count` y `common_case_pass_rate_delta`
 (cambios puntuales) y el juicio `beta_paired_v1`: `pass_rate_delta_interval`, `verdict`,
 `significant_regressions`, `changed_cases` y `method`. `Report.format/1` produce el texto de
 consola o CI. `mix exagent.eval --baseline` falla con un `verdict` `:regressed` o una regresión
-significativa, no con una bajada puntual.
+significativa, no con una bajada puntual. `Eval.calibration(report, evaluador, etiquetas)` cruza
+los scores con etiquetas humanas por caso o por `{caso, intento}` y devuelve `{:ok, %{n, tp, fp,
+tn, fn, tpr, tnr, balanced_accuracy, tpr_interval, tnr_interval, abstained, grading_errors,
+unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unknown_labels, _}}`.
 
 **Invariantes y guards.**
 - El uso del hijo se registra una sola vez, en el ledger de los ancestros. La tool delegada no devuelve uso. Motivo: evitar la doble suma.
@@ -1333,6 +1342,7 @@ significativa, no con una bajada puntual.
 - `mix exagent.eval` sale con 2 ante cassette ausente, ilegible o no escrita, miss anidado o rechazos del guard (`Fixture.denials/0`); con 1 solo por el gate. El informe acota cada `reason` a 2 KiB (`reasons: false` lo omite) y `from_json/1` lee con tablas explícitas, sin átomos previos.
 - En `tool_called`, si se omitieron partes de la respuesta, la cuenta es una cota inferior y un resultado indecidible es un error de calificación. `:status` empareja las llamadas por ID dentro del lote y cada parte de usuario cierra el lote.
 - Una cobertura desconocida no equivale a cero. Tokens, peticiones y llamadas a herramientas llevan cobertura propia.
+- El uso del grading va en `grading`, fuera de los totales del target. Un evaluador con `:model` que no reporta uso, lanza o agota `:evaluator_timeout` deja su parte desconocida; uno sin `:model` que no reporta nada cuenta como sin uso. `judge/1` reporta cada revisión, también el recordatorio de formato y la fallida, y su agente se llama `"exagent.eval.judge"` en telemetría y trazas.
 
 **Decisiones vigentes.**
 - No hay DSL de grafos, Flow anidado, scheduler distribuido ni Model supervisor ficticio. Motivo: bastan tres formas acotadas y verificables.
@@ -1351,13 +1361,14 @@ significativa, no con una bajada puntual.
 - `compare/2` recupera los aciertos enteros para que dos medias iguales den exactamente 0.
 - La estadística de `compare/2` es determinista: posterior `Beta(1 + c, 1 + n − c)` por caso, intervalo normal de la suma de diferencias de casos independientes y `P(p_cand < p_base)` exacta con fracciones enteras; un error cuenta como fallo. Sin muestreo ni dependencias.
 - Un run pausado se cuenta en `paused_runs` y la política de aprobación decide si pasa; Eval guarda su `continuation_id`.
+- La calibración es post hoc sobre un informe (`beta_uniform_v1`): un pase es la clase positiva y cada tasa lleva el intervalo de colas iguales del 95 % de `Beta(1 + aciertos, 1 + fallos)`, por bisección sobre su CDF exacta. Las etiquetas valen por salida: con runs vivos, por intento; con fixtures, la salida reproducida es la etiquetada.
 
 **Límites conocidos.**
 - Composition y Flow son experimentales y solo aceptan combinaciones acotadas: 32 ramas, un único nivel, 255 nodos, profundidad 16 y 256 efectos. Las cotas por rama no garantizan que todo quepa en el journal de 8 MiB.
 - Un mapper cuyo input no se confirmó puede volver a ejecutarse. No hay exactly-once para callbacks arbitrarios del host.
 - Jobs pierde todo al reiniciarse, y un registro ausente no dice si el trabajo llegó a ejecutarse. Los IDs no sirven como clave de idempotencia. Entre nodos, la entrega y las consultas pueden competir.
 - Un `:tool_timeout` del agente más corto puede cortar la tool antes de que devuelva el ID, aunque el job se ejecute después.
-- Eval admite fixtures por caso, intento y grading. El uso reproducido procede de la grabación. El uso del revisor de `judge` sigue fuera de los totales. La fixture ambiente de `:approve` y `summarize` solo alcanza runs síncronas del mismo proceso; un evaluador propio que llama a un modelo debe pasar `fixture: outcome.fixture`. `repeat` con una misma clave de continuación produce conflictos; usa un target función con una clave por intento.
+- Eval admite fixtures por caso, intento y grading. El uso reproducido procede de la grabación. `grading` solo suma lo que reportan los evaluadores: uno propio que llama a un modelo sin `:model` ni devolver su uso queda fuera. El aviso `judge_same_model` compara `{system, name}` y no detecta la misma familia con otro nombre ni un target función. La fixture ambiente de `:approve` y `summarize` solo alcanza runs síncronas del mismo proceso; un evaluador propio que llama a un modelo debe pasar `fixture: outcome.fixture`. `repeat` con una misma clave de continuación produce conflictos; usa un target función con una clave por intento.
 - `tool_called` y `judge` sin `:step` ven en un workflow un historial raíz vacío (ver Candidatos).
 
 ## 10. Contexto y extensiones: memoria, compactación, skills y MCP
@@ -1536,6 +1547,13 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Uso del juez, aviso de modelo compartido y calibración (F4 E5)
+- **Problema:** el informe no contaba el uso de `judge/1` (el revisor podía costar tanto como el target), no avisaba cuando el juez calificaba con el modelo del target, y no había forma de medir cuánto se acerca el juez a un humano.
+- **Decisión:** un evaluador puede devolver un tercer elemento con su uso (`%ExAgent.Result{}`, `%RunError{}` con su parcial, `%Message.Usage{}` o una lista); `judge/1` devuelve las runs del revisor (`Judge.review/5`, interno). `Result.grading` y `summary.grading` suman con la misma regla que el target: un recuento solo suma con cobertura `:complete` o `:partial`, `cost_cents` solo existe si todas las partes lo tienen y `known_cost_cents` suma lo conocido; `nil` cuando no hubo uso de calificación. `Eval.evaluator/3` gana `:model`: un evaluador con modelo que no reporta, lanza o agota el plazo deja su parte `:unknown`. `summary.warnings` añade `{:judge_same_model, evaluador}` comparando `{system, name}` (todos los modelos de un `Fallback`). `Eval.calibration/3` devuelve la matriz de confusión con `tpr`, `tnr`, `balanced_accuracy` e intervalos `Beta(1 + aciertos, 1 + fallos)` del 95 % (método `beta_uniform_v1`, CDF exacta para parámetros enteros), con etiquetas por caso o por intento y la lista de desacuerdos. El agente revisor de Eval se llama `"exagent.eval.judge"` para separarlo en telemetría y trazas.
+- **Alternativas:** sumar el grading a los totales del target (mezclaría el coste del sistema medido con el de medirlo); `observability_operation: "eval.grade"` (es una opción interna que transporta una operación del Server, no una etiqueta pública; el nombre del agente ya separa los spans); tratar como desconocido todo evaluador que no reporta (cada `contains/1` dejaría el grading parcial para siempre); intervalos de Wilson o normales (Beta coincide con E4 y es exacto con enteros); `calibration/4` con opciones (ninguna tiene consumidor; se puede añadir sin romper).
+- **Impacto y migración:** aditivo en memoria (`Result.grading`, `summary.grading`, `summary.warnings`, `Evaluator.model`). El formato `exagent.eval_report` v1, nuevo en 3.0, exige ahora `grading` en cada fila (objeto o `null`) y `warnings` en la raíz: un informe guardado por una candidata anterior de 3.0 se vuelve a generar. Los evaluadores que devolvían un trío por error ahora lo ven como uso o como error de calificación.
+- **Evidencia:** `eval_judge_test.exs`: el juez con recordatorio de formato da 2 peticiones y 2/2 tokens en `grading`, fuera de los tokens del target; evaluadores deterministas dan `grading: nil`; un `Usage` tasado, un evaluador con `:model` que no reporta y un `RunError` sin parcial dan tokens 5/2 `:partial`, peticiones `:unknown`, `cost_cents` nil y `known_cost_cents` 1.0; un revisor sin uso da tokens `:unknown`; un juez que agota el plazo da un grading desconocido; un uso inválido es error de calificación; aviso con el mismo modelo y con un `Fallback` que lo contiene, sin aviso con otro modelo o con un target función; el JSON conserva grading y avisos y rechaza claves extra; calibración con 7 casos (matriz 1/1/1/1, una abstención, un error, un no puntuado, desacuerdos con razón) e intervalos contra las CDF cerradas de Beta(2, 2) y Beta(3, 1); una etiqueta por intento prevalece; evaluador o etiquetas desconocidas y etiquetas inválidas. Nueve sondas (evaluador con modelo sin uso como ninguno, cobertura sin parcial, coste nulo como cero, solo la última revisión, solo el primer modelo del `Fallback`, `fp`/`fn` cruzados, Beta sin prior, JSON sin grading y etiqueta de caso por encima de la de intento) hacen fallar sus pruebas. `bin/check --partitions 9`: 2561 pruebas, 73 exclusiones, todos los pasos en verde.
 
 ### 2026-11-25 — Estadística pareada y pass^k en Eval (F4 E4)
 - **Problema:** `compare/2` y el gate de `mix exagent.eval --baseline` trataban cualquier bajada puntual como regresión: con un intento por caso, el ruido del modelo hacía fallar CI. `repeat` solo promediaba y no había `pass^k`.

@@ -42,6 +42,19 @@ defmodule ExAgent.Eval.Report do
   attempts. A failed run counts as a failed attempt. It is empty for an
   empty suite.
 
+  `summary.grading` sums the usage of the grading models (`ExAgent.Eval.judge/1` and
+  evaluators built with `:model`) over every attempt, in the shape of
+  `ExAgent.Eval.Result` `grading`: known `input_tokens`, `output_tokens` and
+  `requests` qualified by `token_coverage` and `request_coverage`,
+  `cost_cents` (`nil` unless every graded attempt reported one) and
+  `known_cost_cents`. It is `nil` when no attempt has grading usage, and it
+  is not part of the target's totals above.
+
+  `summary.warnings` lists `{:judge_same_model, evaluator}` for each
+  evaluator whose model has the `{system, name}` of the `%ExAgent{}`
+  target's model (any model of an `ExAgent.Models.Fallback`). A function
+  target gets no warnings.
+
   `summary.token_coverage` qualifies the input and output subtotals separately.
   `:complete` means every run supplied that dimension, `:partial` means only
   a subtotal is known, and `:unknown` means no count was available.
@@ -52,7 +65,7 @@ defmodule ExAgent.Eval.Report do
   individual coverage was unknown.
   """
 
-  alias ExAgent.Eval.{Result, Statistics}
+  alias ExAgent.Eval.{Accounting, Result, Statistics}
 
   defstruct results: [],
             summary: %{},
@@ -156,7 +169,9 @@ defmodule ExAgent.Eval.Report do
         if(results != [] and Enum.all?(results, &is_number(&1.cost_cents)),
           do: sum(results, :cost_cents),
           else: nil
-        )
+        ),
+      grading: Accounting.combine(for %{grading: %{} = grading} <- results, do: grading),
+      warnings: []
     }
   end
 
@@ -450,6 +465,8 @@ defmodule ExAgent.Eval.Report do
 
     Enum.join(
       [header] ++
+        grading_lines(s, mode) ++
+        warning_lines(s) ++
         reliability_lines(s) ++
         pause_lines ++
         if(skipped > 0, do: ["Runs where every evaluator skipped: #{skipped}"], else: []) ++
@@ -458,6 +475,30 @@ defmodule ExAgent.Eval.Report do
       "\n"
     )
     |> String.replace_invalid()
+  end
+
+  defp grading_lines(%{grading: nil}, _mode), do: []
+
+  defp grading_lines(%{grading: g}, mode) do
+    requests =
+      case g.request_coverage do
+        :unknown -> "unknown"
+        :partial -> "#{g.requests} (partial)"
+        :complete -> Integer.to_string(g.requests)
+      end
+
+    [
+      "Grading: #{format_tokens(g.input_tokens, g.token_coverage.input)} in / " <>
+        "#{format_tokens(g.output_tokens, g.token_coverage.output)} out tokens, " <>
+        "#{requests} requests" <> format_cost(g) <> usage_origin(mode)
+    ]
+  end
+
+  defp warning_lines(%{warnings: warnings}) do
+    for {:judge_same_model, name} <- warnings do
+      "Warning: evaluator #{inspect(name)} grades with the target's model, " <>
+        "which tends to favour its own answers"
+    end
   end
 
   # pass@k and pass^k at the largest k, once a case has several attempts.

@@ -237,7 +237,13 @@ defmodule ExAgent.Judge do
   @doc false
   # Ask for a one-line verdict; returns the label and the rest of the reply as
   # the reason. A reply in another format is asked again once.
-  def verdict(ctx, reviewer, prompt, labels, run_opts \\ []) do
+  def verdict(ctx, reviewer, prompt, labels, run_opts \\ []),
+    do: ctx |> review(reviewer, prompt, labels, run_opts) |> elem(0)
+
+  @doc false
+  # `{verdict, runs}`: the verdict and each review's result or `RunError`, in
+  # order, for the usage they report.
+  def review(ctx, reviewer, prompt, labels, run_opts \\ []) do
     {reasoning, run_opts} = Keyword.pop(run_opts, :reasoning, false)
 
     reminder =
@@ -245,14 +251,31 @@ defmodule ExAgent.Judge do
         do: "\n\nEnd your reply with VERDICT: PASS or VERDICT: FAIL on its own line.",
         else: format_reminder(labels)
 
-    with {:ok, first} <- run_review(ctx, reviewer, prompt, run_opts),
-         {:error, :invalid_verdict} <- parse_review(first, labels, reasoning),
-         reviewer = %{reviewer | model: first.model},
-         {:ok, second} <- run_review(ctx, reviewer, prompt <> reminder, run_opts) do
-      parse_review(second, labels, reasoning)
-    else
-      {:error, %ExAgent.RunError{reason: reason}} -> {:error, reason}
-      result -> result
+    case reviewed(ctx, reviewer, prompt, run_opts) do
+      {{:ok, first}, runs} ->
+        case parse_review(first, labels, reasoning) do
+          {:error, :invalid_verdict} ->
+            reviewer = %{reviewer | model: first.model}
+
+            case reviewed(ctx, reviewer, prompt <> reminder, run_opts) do
+              {{:ok, second}, more} -> {parse_review(second, labels, reasoning), runs ++ more}
+              {error, more} -> {error, runs ++ more}
+            end
+
+          verdict ->
+            {verdict, runs}
+        end
+
+      {error, runs} ->
+        {error, runs}
+    end
+  end
+
+  defp reviewed(ctx, reviewer, prompt, run_opts) do
+    case run_review(ctx, reviewer, prompt, run_opts) do
+      {:ok, result} -> {{:ok, result}, [result]}
+      {:error, %ExAgent.RunError{reason: reason} = error} -> {{:error, reason}, [error]}
+      {:error, reason} -> {{:error, reason}, []}
     end
   end
 

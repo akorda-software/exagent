@@ -45,9 +45,21 @@ defmodule ExAgent.Eval do
   `matches/2`, `tool_called/2` and `judge/1`. A case whose run fails, raises or
   times out gets no scores and does not pass; an evaluator that raises scores
   `0`.
+
+  ## Grading usage
+
+  An evaluator that calls a model reports what it spent as a third element:
+  `{score, reason, usage}` or `{:error, reason, usage}`, where `usage` is the
+  `%ExAgent.Result{}` of a grading run, its `%ExAgent.RunError{}`, an
+  `%ExAgent.Message.Usage{}` or a list of them. The report keeps it apart
+  from the target's usage, in `Result.grading` and `summary.grading`.
+  `judge/1` reports its reviewer's runs. Build a model-calling evaluator with
+  `evaluator/3`'s `:model` option, so that a score without usage, an
+  exception or a timeout leaves its grading unknown instead of none.
+  `calibration/3` measures an evaluator against human labels.
   """
 
-  alias ExAgent.Eval.{Case, Evaluator, Report, Result}
+  alias ExAgent.Eval.{Accounting, Case, Evaluator, Report, Result}
   alias ExAgent.Message
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Tool.OutputLimit
@@ -66,12 +78,21 @@ defmodule ExAgent.Eval do
           optional(:fixture) => ExAgent.Fixture.t()
         }
 
+  @typedoc "What a grading run reports: see the moduledoc's Grading usage."
+  @type usage ::
+          ExAgent.Result.t()
+          | ExAgent.RunError.t()
+          | ExAgent.Message.Usage.t()
+          | [ExAgent.Result.t() | ExAgent.RunError.t() | ExAgent.Message.Usage.t()]
+
   @type score ::
           boolean()
           | number()
           | :skip
           | {boolean() | number() | :skip, String.t() | nil}
+          | {boolean() | number() | :skip, String.t() | nil, usage()}
           | {:error, String.t()}
+          | {:error, String.t(), usage()}
 
   @doc """
   Build an evaluator from a name and a function of `t:outcome/0`.
@@ -81,14 +102,49 @@ defmodule ExAgent.Eval do
   Nesting that pair inside another pair records a grading error.
   With `:fixtures`, the outcome carries the case's `:fixture`; an evaluator
   that calls a model passes it as `fixture:` to `ExAgent.run/3` so its
-  grading requests record and replay with the case.
-  The optional `:threshold` defaults to `1.0`. Unknown or duplicate keys
-  raise `ArgumentError` when the evaluator is constructed.
+  grading requests record and replay with the case, and returns the run's
+  result as the third element so the report counts its usage:
+
+      Eval.evaluator("faithful", fn outcome ->
+        case ExAgent.run(grader, prompt(outcome), fixture: outcome[:fixture]) do
+          {:ok, result} -> {result.output == "yes", nil, result}
+          {:error, error} -> {:error, "grader failed", error}
+        end
+      end, model: grader.model)
+
+  A third element that is not a usage (see `t:usage/0`) records a grading
+  error.
+
+  Options: `:threshold` (default `1.0`) and `:model`, the model the
+  evaluator grades with, in any form `ExAgent.new/1` accepts. With `:model`,
+  a score without usage, an exception or a timeout leaves the attempt's
+  grading unknown instead of none, and the report warns when it is the
+  target's model (`summary.warnings`). Unknown or duplicate keys and a model
+  that does not resolve raise `ArgumentError` when the evaluator is
+  constructed.
   """
   @spec evaluator(String.t(), (outcome() -> score()), keyword()) :: Evaluator.t()
   def evaluator(name, fun, opts \\ []) when is_binary(name) and is_function(fun, 1) do
-    validate_options!(opts, "Eval.evaluator", [:threshold])
-    evaluator = %Evaluator{name: name, fun: fun, threshold: Keyword.get(opts, :threshold, 1.0)}
+    validate_options!(opts, "Eval.evaluator", [:threshold, :model])
+
+    model =
+      case Keyword.fetch(opts, :model) do
+        :error ->
+          nil
+
+        {:ok, spec} ->
+          case ExAgent.Model.resolve(spec) do
+            {:ok, model} -> model
+            {:error, _} -> ExAgent.Options.invalid!("Eval.evaluator", :model, "a model")
+          end
+      end
+
+    evaluator = %Evaluator{
+      name: name,
+      fun: fun,
+      threshold: Keyword.get(opts, :threshold, 1.0),
+      model: model
+    }
 
     unless valid_evaluator?(evaluator),
       do: raise(ArgumentError, "threshold must be a number between 0 and 1")
@@ -198,9 +254,170 @@ defmodule ExAgent.Eval do
 
         ExAgent.Eval.Fixtures.finish(report, fixtures, opts[:fixtures] || [])
         |> Report.describe(cases, evaluators, opts[:fixtures])
+        |> put_warnings(target, evaluators)
       end)
     after
       Supervisor.stop(sup)
+    end
+  end
+
+  # A grader on the target's own model favours that model's answers.
+  defp put_warnings(report, %ExAgent{model: model}, evaluators) do
+    target = identities(model)
+
+    warnings =
+      for %Evaluator{model: grader, name: name} <- evaluators,
+          grader != nil,
+          not MapSet.disjoint?(target, identities(grader)),
+          do: {:judge_same_model, name}
+
+    put_in(report.summary.warnings, warnings)
+  end
+
+  defp put_warnings(report, _target, _evaluators), do: report
+
+  defp identities(%ExAgent.Models.Fallback{models: models}),
+    do: models |> Enum.map(&identities/1) |> Enum.reduce(MapSet.new(), &MapSet.union/2)
+
+  defp identities(model) do
+    MapSet.new([{ExAgent.Model.system(model), ExAgent.Model.model_name(model)}])
+  rescue
+    _ -> MapSet.new()
+  end
+
+  @doc """
+  Compare an evaluator's verdicts in `report` with human labels, to measure
+  how far its grading can be trusted.
+
+  `labels` maps a case name, or `{case_name, attempt}`, to `true` when the
+  output should pass and `false` when it should fail. A case name labels
+  every attempt of that case and an attempt key overrides it. Label the
+  outputs that the report graded: live attempts each have their own output,
+  so label attempts, or record the suite with `:fixtures` and label the
+  replayed outputs.
+
+  Returns `{:ok, calibration}` for the labeled attempts, where a pass is the
+  positive class:
+
+    * `tp`, `fp`, `tn`, `fn` and their sum `n` — the attempts the evaluator
+      passed or failed.
+    * `tpr` (`tp / (tp + fn)`), `tnr` (`tn / (tn + fp)`) and
+      `balanced_accuracy`, their mean; each is `nil` without labels on its side.
+    * `tpr_interval` and `tnr_interval` — the 95% equal-tailed interval
+      `{low, high}` of the posterior `Beta(1 + hits, 1 + misses)` of each
+      rate (`method: "beta_uniform_v1"`), or `nil`.
+    * `abstained` (the evaluator skipped), `grading_errors` (its score is a
+      grading error) and `unscored` (no score: the target run failed).
+    * `disagreements` — `%{case, attempt, label, passed, reason}` for each
+      attempt where the evaluator and the label differ, by case and attempt.
+
+  Returns `{:error, {:unknown_evaluator, name}}` when the report has no
+  definition or score for `evaluator`, and `{:error, {:unknown_labels, keys}}`
+  when labels name cases or attempts that are not in the report. Labels that
+  are not booleans keyed by a case name or `{name, attempt}` raise
+  `ArgumentError`. Calibrate on labels the criteria were not tuned on, with
+  a few dozen labels on each side before trusting the intervals.
+  """
+  @spec calibration(
+          Report.t(),
+          String.t(),
+          %{optional(String.t() | {String.t(), pos_integer()}) => boolean()}
+        ) :: {:ok, map()} | {:error, term()}
+  def calibration(%Report{results: results} = report, evaluator, labels)
+      when is_binary(evaluator) and is_map(labels) do
+    unless Enum.all?(labels, &label?/1) do
+      raise ArgumentError,
+            "labels must map a case name or {case name, attempt} to true or false"
+    end
+
+    defined = for %{name: name} <- report.evaluators, do: name
+    scored = for r <- results, %{name: name} <- r.scores, do: name
+    names = MapSet.new(results, & &1.case)
+    attempts = MapSet.new(results, &{&1.case, &1.attempt})
+
+    unknown =
+      for {key, _} <- labels,
+          not MapSet.member?(if(is_binary(key), do: names, else: attempts), key),
+          do: key
+
+    cond do
+      evaluator not in defined and evaluator not in scored ->
+        {:error, {:unknown_evaluator, evaluator}}
+
+      unknown != [] ->
+        {:error, {:unknown_labels, Enum.sort(unknown)}}
+
+      true ->
+        {:ok, calibrate(results, evaluator, labels)}
+    end
+  end
+
+  defp label?({key, value}) when is_boolean(value),
+    do: is_binary(key) or match?({name, n} when is_binary(name) and is_integer(n) and n > 0, key)
+
+  defp label?(_entry), do: false
+
+  defp calibrate(results, evaluator, labels) do
+    initial = %{tp: 0, fp: 0, tn: 0, fn: 0, abstained: 0, grading_errors: 0, unscored: 0}
+
+    {counts, disagreements} =
+      results
+      |> Enum.sort_by(&{&1.case, &1.attempt})
+      |> Enum.reduce({initial, []}, fn r, acc ->
+        case Map.get(labels, {r.case, r.attempt}, Map.get(labels, r.case)) do
+          nil -> acc
+          label -> tally(acc, r, label, Enum.find(r.scores, &(&1.name == evaluator)))
+        end
+      end)
+
+    %{tp: tp, fp: fp, tn: tn, fn: fneg} = counts
+    tpr = if tp + fneg > 0, do: tp / (tp + fneg)
+    tnr = if tn + fp > 0, do: tn / (tn + fp)
+
+    Map.merge(counts, %{
+      n: tp + fp + tn + fneg,
+      tpr: tpr,
+      tnr: tnr,
+      balanced_accuracy: if(tpr && tnr, do: (tpr + tnr) / 2),
+      tpr_interval: if(tpr, do: ExAgent.Eval.Statistics.beta_interval(tp, fneg)),
+      tnr_interval: if(tnr, do: ExAgent.Eval.Statistics.beta_interval(tn, fp)),
+      disagreements: Enum.reverse(disagreements),
+      method: "beta_uniform_v1"
+    })
+  end
+
+  defp tally({counts, list}, _result, _label, nil),
+    do: {Map.update!(counts, :unscored, &(&1 + 1)), list}
+
+  defp tally({counts, list}, _result, _label, %{error: true}),
+    do: {Map.update!(counts, :grading_errors, &(&1 + 1)), list}
+
+  defp tally({counts, list}, _result, _label, %{passed: nil}),
+    do: {Map.update!(counts, :abstained, &(&1 + 1)), list}
+
+  defp tally({counts, list}, result, label, %{passed: passed} = score) do
+    key =
+      case {label, passed} do
+        {true, true} -> :tp
+        {false, true} -> :fp
+        {false, false} -> :tn
+        {true, false} -> :fn
+      end
+
+    counts = Map.update!(counts, key, &(&1 + 1))
+
+    if label == passed do
+      {counts, list}
+    else
+      disagreement = %{
+        case: result.case,
+        attempt: result.attempt,
+        label: label,
+        passed: passed,
+        reason: score.reason
+      }
+
+      {counts, [disagreement | list]}
     end
   end
 
@@ -391,17 +608,14 @@ defmodule ExAgent.Eval do
 
   defp timed_out(evaluators, _outcome, reason) do
     why = if reason == :timeout, do: "evaluators timed out", else: "evaluators exited"
-    Enum.map(evaluators, &grading_error(&1, why))
+    for e <- evaluators, error = grading_error(e, why), do: {error, unreported(e, error)}
   end
 
-  defp result(outcome, scores) do
+  defp result(outcome, scored) do
     result = if is_map(outcome.result), do: outcome.result, else: %{}
-    usage = Map.get(result, :usage)
-    usage = if is_map(usage), do: usage, else: %{}
-    partial_counts? = all_counts_partial?(outcome.error, result)
-    cost = nonnegative_cost(Map.get(result, :cost_cents))
+    scores = Enum.map(scored, &elem(&1, 0))
 
-    %Result{
+    fields = %{
       case: outcome.case.name,
       attempt: outcome.attempt,
       run_status: run_status(result),
@@ -411,31 +625,15 @@ defmodule ExAgent.Eval do
       scores: scores,
       passed: is_nil(outcome.error) and Enum.all?(scores, &(&1.passed != false)),
       duration_ms: outcome.duration_ms,
-      input_tokens: count(Map.get(usage, :input_tokens)),
-      output_tokens: count(Map.get(usage, :output_tokens)),
-      token_coverage: %{
-        input: token_coverage(usage, :input_tokens, "input", partial_counts?),
-        output: token_coverage(usage, :output_tokens, "output", partial_counts?)
-      },
-      requests: count(Map.get(result, :request_count)),
       tool_calls: count(Map.get(result, :tool_calls)),
-      cost_cents: cost,
-      known_cost_cents: cost || partial_cost(usage)
+      grading: scored |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1) |> Accounting.combine()
     }
+
+    struct!(Result, Map.merge(Accounting.counts(result, outcome.error), fields))
   end
 
   defp count(value) when is_integer(value) and value >= 0, do: value
   defp count(_), do: nil
-
-  defp nonnegative_cost(value) when is_number(value) and value >= 0, do: value
-  defp nonnegative_cost(_), do: nil
-
-  defp partial_cost(%{
-         accounting: %{"cost" => %{"availability" => "partial", "subtotal_cents" => n}}
-       }),
-       do: nonnegative_cost(n)
-
-  defp partial_cost(_), do: nil
 
   defp run_status(%{status: status})
        when status in [:succeeded, :paused, :failed, :cancelled, :running],
@@ -443,69 +641,51 @@ defmodule ExAgent.Eval do
 
   defp run_status(_), do: nil
 
-  # On success the missing direction can account for the overall partial
-  # status. Its peer still has the coverage recorded in the ledger.
-  defp all_counts_partial?(nil, %{
-         status: status,
-         usage: %{
-           accounting: %{
-             "version" => 1,
-             "availability" => %{"input" => input, "output" => output}
-           }
-         }
-       })
-       when status == :succeeded and
-              ((input == "available" and output in ["partial", "unavailable"]) or
-                 (output == "available" and input in ["partial", "unavailable"])),
-       do: false
-
-  defp all_counts_partial?(_, result), do: Map.get(result, :usage_status) == :partial
-
-  defp token_coverage(usage, field, dimension, partial_counts?) do
-    with %{^field => n} when is_integer(n) and n >= 0 <- usage do
-      availability =
-        case usage do
-          %{accounting: %{"availability" => %{^dimension => status}}} -> status
-          _ -> nil
-        end
-
-      cond do
-        availability == "unavailable" -> :unknown
-        partial_counts? or availability == "partial" -> :partial
-        true -> :complete
-      end
-    else
-      _ -> :unknown
-    end
-  end
-
   defp call(%ExAgent{} = agent, input, opts), do: ExAgent.run(agent, input, opts)
   defp call(fun, input, opts), do: fun.(input, opts)
 
+  # `{score, grading}`: the grading an evaluator reported, unknown for one
+  # that uses a model and reported none, `nil` otherwise.
   defp score(%Evaluator{} = e, outcome) do
-    normalized =
+    {normalized, grading} =
       try do
-        normalize(e.fun.(outcome))
+        outcome |> e.fun.() |> split_usage()
       rescue
-        error -> {:failed, "evaluator raised: " <> Exception.message(error)}
+        error -> {{:failed, "evaluator raised: " <> Exception.message(error)}, nil}
       catch
-        kind, reason -> {:failed, "evaluator #{kind}: " <> inspect(reason, limit: 5)}
+        kind, reason -> {{:failed, "evaluator #{kind}: " <> inspect(reason, limit: 5)}, nil}
       end
 
-    case normalized do
-      {:skip, reason} ->
-        %{name: e.name, score: nil, passed: nil, reason: reason}
+    score =
+      case normalized do
+        {:skip, reason} ->
+          %{name: e.name, score: nil, passed: nil, reason: reason}
 
-      {:fixture_error, reason} ->
-        Map.put(grading_error(e, reason), :fixture_error, true)
+        {:fixture_error, reason} ->
+          Map.put(grading_error(e, reason), :fixture_error, true)
 
-      {:failed, reason} ->
-        grading_error(e, reason)
+        {:failed, reason} ->
+          grading_error(e, reason)
 
-      {value, reason} ->
-        %{name: e.name, score: value, passed: value >= e.threshold, reason: reason}
+        {value, reason} ->
+          %{name: e.name, score: value, passed: value >= e.threshold, reason: reason}
+      end
+
+    {score, grading || unreported(e, score)}
+  end
+
+  defp split_usage({value, reason, usage}) do
+    case Accounting.grading(usage) do
+      {:ok, grading} -> {normalize({value, reason}), grading}
+      :error -> {{:failed, "invalid evaluator usage: " <> inspect(usage, limit: 5)}, nil}
     end
   end
+
+  defp split_usage(value), do: {normalize(value), nil}
+
+  defp unreported(%Evaluator{model: nil}, _score), do: nil
+  defp unreported(_evaluator, %{score: nil}), do: nil
+  defp unreported(_evaluator, _score), do: Accounting.unknown()
 
   defp grading_error(e, reason),
     do: %{name: e.name, score: 0.0, passed: false, reason: reason, error: true}
@@ -874,9 +1054,13 @@ defmodule ExAgent.Eval do
   Set `reasoning: false` for the label-first format.
 
   Options: `:model` and `:criteria` (required), `:model_settings`,
-  `:max_transcript_bytes` (default `16_000`, at least `1_024`), `:step`, `:name`. The
-  reviewer's usage is not included in the report; an unusable reply scores `0`
-  with the error as reason.
+  `:max_transcript_bytes` (default `16_000`, at least `1_024`), `:step`, `:name`.
+  An unusable reply scores `0` with the error as reason. The reviewer's runs,
+  including a format reminder or a failed review, count in the attempt's
+  `grading`, not in the target's usage. Their agent is named
+  `"exagent.eval.judge"`, so telemetry and traces tell grading apart from the
+  target. A reviewer on the target's model gives a `{:judge_same_model, name}`
+  warning: a model tends to favour its own answers.
   Unknown or duplicate options raise `ArgumentError` before the reviewer is built.
   """
   @spec judge(keyword()) :: Evaluator.t()
@@ -905,6 +1089,7 @@ defmodule ExAgent.Eval do
       ExAgent.new(
         model: model,
         model_settings: settings,
+        name: "exagent.eval.judge",
         instructions: """
         You grade an AI agent's final answer to a task against the criteria.
         Facts the agent obtained from tool results in the transcript are
@@ -914,7 +1099,9 @@ defmodule ExAgent.Eval do
         """
       )
 
-    evaluator(Keyword.get(opts, :name, "judge"), fn %{case: c, output: output} = outcome ->
+    name = Keyword.get(opts, :name, "judge")
+
+    evaluator(name, fn %{case: c, output: output} = outcome ->
       transcript = judge_transcript!(outcome, step, max_bytes)
 
       # Every part is bounded, so one large field cannot crowd out the rest.
@@ -935,23 +1122,27 @@ defmodule ExAgent.Eval do
           "\n</transcript>" <>
           key <> "\n\nFinal answer:\n<answer>\n#{bounded(text(output), 2 * quarter)}\n</answer>"
 
-      case ExAgent.Judge.verdict(nil, reviewer, prompt, ["PASS", "FAIL"],
-             reasoning: reasoning,
-             fixture: Map.get(outcome, :fixture)
-           ) do
+      {verdict, runs} =
+        ExAgent.Judge.review(nil, reviewer, prompt, ["PASS", "FAIL"],
+          reasoning: reasoning,
+          fixture: Map.get(outcome, :fixture)
+        )
+
+      case verdict do
         {:ok, "PASS", reason} ->
-          {true, reason}
+          {true, reason, runs}
 
         {:ok, "FAIL", reason} ->
-          {false, reason}
+          {false, reason, runs}
 
-        {:error, {:model_request_failed, %ExAgent.RequestError{provider: :fixture}}} = error ->
-          error
+        {:error, {:model_request_failed, %ExAgent.RequestError{provider: :fixture}} = reason} ->
+          {:error, reason, runs}
 
         {:error, reason} ->
-          {:error, "reviewer failed: " <> inspect(reason, limit: 5)}
+          {:error, "reviewer failed: " <> inspect(reason, limit: 5), runs}
       end
     end)
+    |> Map.put(:model, reviewer.model)
   end
 
   defp judge_transcript!(%{result: %{steps: _}}, nil, _),

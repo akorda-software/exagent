@@ -85,6 +85,48 @@ defmodule ExAgent.Eval.Statistics do
     end)
   end
 
+  @doc false
+  # The 95% equal-tailed interval of the posterior Beta(1 + hits, 1 + misses),
+  # by bisection on its exact CDF (method "beta_uniform_v1").
+  def beta_interval(hits, misses) do
+    a = 1 + hits
+    b = 1 + misses
+    {beta_quantile(a, b, 0.025), beta_quantile(a, b, 0.975)}
+  end
+
+  defp beta_quantile(a, b, p), do: bisect(a, b, p, 0.0, 1.0)
+
+  defp bisect(a, b, p, low, high) do
+    mid = (low + high) / 2
+
+    cond do
+      mid <= low or mid >= high -> mid
+      beta_cdf(a, b, mid) < p -> bisect(a, b, p, mid, high)
+      true -> bisect(a, b, p, low, mid)
+    end
+  end
+
+  # For integer a, b >= 1, I_x(a, b) = P(Binomial(a + b - 1, x) >= a); the
+  # terms are summed from logarithms so that no power underflows early.
+  defp beta_cdf(a, b, x) do
+    m = a + b - 1
+    log_x = :math.log(x)
+    log_rest = :math.log(1 - x)
+
+    {sum, _} =
+      Enum.reduce(0..m, {0.0, 0.0}, fn j, {sum, log_choose} ->
+        sum =
+          if j >= a,
+            do: sum + :math.exp(log_choose + j * log_x + (m - j) * log_rest),
+            else: sum
+
+        next = if j < m, do: log_choose + :math.log(m - j) - :math.log(j + 1), else: log_choose
+        {sum, next}
+      end)
+
+    sum
+  end
+
   defp binomial(n, k) when k < 0 or k > n, do: 0
 
   defp binomial(n, k) do
