@@ -282,9 +282,16 @@ defmodule ExAgent.Model do
       params = %{params | fixture: nil}
 
       case mod.request(model, messages, settings, params) do
-        {:ok, %Message.Response{}, %_{}} = result -> result
-        {:error, reason} -> {:error, ExAgent.RequestError.wrap(reason)}
-        _ -> {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
+        {:ok, %Message.Response{} = response, %_{}} = result ->
+          if Message.Response.valid_citations?(response),
+            do: result,
+            else: {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
+
+        {:error, reason} ->
+          {:error, ExAgent.RequestError.wrap(reason)}
+
+        _ ->
+          {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
       end
     end)
   end
@@ -353,8 +360,13 @@ defmodule ExAgent.Model do
           {:tool_call_delta, %{index: i, fragment: f}} when is_integer(i) and is_binary(f) ->
             {[event], {:next, continuation}}
 
-          {:response, %Message.Response{}, %_{}} ->
-            {[event], {:done, continuation}}
+          {:response, %Message.Response{} = response, %_{}} ->
+            terminal =
+              if Message.Response.valid_citations?(response),
+                do: event,
+                else: stream_error(:invalid_model_result)
+
+            {[terminal], {:done, continuation}}
 
           {:error, reason} ->
             {[stream_error(reason)], {:done, continuation}}

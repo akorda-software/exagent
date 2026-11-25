@@ -375,6 +375,72 @@ Google or OpenAI on `:openai_responses_v1` (an `input_file` part). Stock OpenAI
 Chat and the OpenAI `:text_v1` profile accept only images. Base64 content counts towards
 `max_history_bytes`, so raise it for large files.
 
+## Read citations from a response
+
+Use `ExAgent.Result.citations/1` when displaying an accepted answer. A citation
+contains a source kind and reference, with a title, source range and excerpt
+when available. The reference is a URL, an attachment ID or a document ID or
+index. The application resolves those references. Use the answer range to
+locate the cited span with `binary_part/3` on the accepted output.
+
+This example uses a local model fixture and a document on page two.
+
+```elixir
+alias ExAgent.Message.{Citation, Part}
+
+citation =
+  Citation.new(:document, "2026-report",
+    quote: "42 units",
+    source_range: %Citation.Range{unit: :page, start: 2, end: 3},
+    answer_range: %Citation.Range{unit: :byte, start: 0, end: 10}
+  )
+
+response =
+  ExAgent.Message.new_response([%Part.Text{content: "The report states 42."}],
+    citations: [citation]
+  )
+
+agent = ExAgent.new(model: %ExAgent.Models.Test{script: [response]})
+{:ok, result} = ExAgent.run(agent, "What does the report say?")
+[%Citation{answer_range: %Citation.Range{start: first, end: last}}] =
+  ExAgent.Result.citations(result)
+
+binary_part(result.output, first, last - first)
+# => "The report"
+```
+
+Ranges are half-open. Answer offsets are zero-based UTF-8 bytes. A source
+range retains the provider's coordinates, such as one-based pages. A source
+quotation can be shorter than the source range. Capped excerpts keep a valid
+UTF-8 prefix. A response retains up to 32 citations and 16 KiB of citation
+array JSON. Source references have a 2,048-byte limit, titles 256 bytes and
+excerpts 1,024 bytes. Oversized identifiers are omitted whole. Citation data
+counts towards the normal response and history limits.
+
+`ExAgent.Message.Response.citations/1` reads citations against the response's
+own concatenated text. History, snapshots and C7 retain that response, including
+its citations. A hook that changes the response text clears its answer ranges.
+If an output validator or function produces a different result, the accepted
+projection keeps source references and clears answer ranges. Structured and
+named output-tool results also clear the ranges. Citation metadata travels
+through history as references and excerpts, without copying file or image
+parts into responses or including citation metadata in the next model request.
+
+Stock ReqLLM Responses exposes URL and file annotations. An answer range is
+available when the indicated URL is present in the reported span in the
+normalized answer. The file citation exposes the attachment ID. Gemini
+grounding exposes web sources, with an answer range where a leading-part
+segment matches the normalized answer exactly. Anthropic Messages document
+locations can be projected from normalized source metadata. Stock 1.31 drops
+the native Messages citation blocks and citation deltas in the offline
+fixtures. [Profile evidence and qualification status](support.md#citation-profiles)
+
+Trusted history pages with the default `:messages` projection and trusted
+event payloads carry citations. The `:model_response` event describes the
+response. A `:run_finished` event's optional `payload.citations` describes the
+accepted output. Treat excerpts, file IDs, titles and URLs as application
+content and use `ExAgent.Event.strip_content/1` for export outside that boundary.
+
 ## Cache stable prompt prefixes
 
 `prompt_cache` lowers the cost of long instructions and growing tool histories

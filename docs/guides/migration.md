@@ -14,6 +14,16 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. Once 3.0 writes newer bindings or decision
 formats, keep those records on a compatible reader.
 
+### Read typed citations
+
+Use `ExAgent.Message.Response.citations/1` instead of provider citation keys
+in text-part metadata for the supported citation profiles. Use
+`ExAgent.Result.citations/1` or the optional `payload.citations` of
+`:run_finished` when highlighting accepted output. Source references can be
+present with a nil answer range. Histories without the optional `citations`
+array restore with an empty list. Preserve the optional field in custom history
+consumers and use `ExAgent.Event.strip_content/1` for exports. [Citation contract](models-and-limits.md#read-citations-from-a-response)
+
 ### Recover a turn admission
 
 Keep using `request_id:` for correlation and unkeyed `Server.chat/3` to await

@@ -204,7 +204,7 @@ defmodule ExAgent.Models.ReqLLM do
   alias Backend.Message, as: BackendMessage
   alias Backend.Message.ContentPart, as: Content
   alias Backend.Message.ReasoningDetails
-  alias ExAgent.Models.ReqLLM.HistoryCodec
+  alias ExAgent.Models.ReqLLM.{Citations, HistoryCodec}
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
   alias ExAgent.Models.ReqLLMPromptCache, as: PromptCache
 
@@ -1727,14 +1727,19 @@ defmodule ExAgent.Models.ReqLLM do
       model_name: resolved.id,
       finish_reason: response.finish_reason,
       usage: usage,
-      continuation: Continuation.validate!(continuation)
+      continuation: Continuation.validate!(continuation),
+      citations: Citations.project(model.profile, response, parts)
     )
   end
 
   # Stock keeps a raw copy of a Gemini turn with native call ids, replayed only
   # with server-side tools; this profile replays from its own items instead.
   defp message_metadata(%{profile: :gemini_v1}, message),
-    do: Map.delete(message.metadata || %{}, "google_tool_history")
+    do: Citations.drop_metadata(Map.delete(message.metadata || %{}, "google_tool_history"))
+
+  defp message_metadata(%{profile: profile}, message)
+       when profile in [:anthropic_messages_v1, :openai_responses_v1],
+       do: Citations.drop_metadata(message.metadata)
 
   defp message_metadata(_model, message), do: message.metadata
 
@@ -1925,7 +1930,7 @@ defmodule ExAgent.Models.ReqLLM do
       Enum.reduce(message.content, {[], []}, fn part, {parts, blocks} ->
         case part do
           %Content{type: :text} = part ->
-            {[text_part(part) | parts], blocks}
+            {[text_part(part, true) | parts], blocks}
 
           %Content{type: :thinking} = part ->
             {[thinking_part(part) | parts], blocks}
@@ -1984,7 +1989,7 @@ defmodule ExAgent.Models.ReqLLM do
           %Part.Text{content: Jason.encode!(object)}
 
         %Content{type: :text} = part ->
-          text_part(part)
+          text_part(part, true)
 
         %Content{type: :thinking} = part ->
           thinking_part(part)
@@ -2084,7 +2089,7 @@ defmodule ExAgent.Models.ReqLLM do
     rest =
       Enum.flat_map(message.content, fn
         %Content{type: :thinking} -> []
-        %Content{type: :text} = part -> [text_part(part)]
+        %Content{type: :text} = part -> [text_part(part, true)]
         %Content{type: :provider_block} -> fail!({:unsupported, :provider_owned_tool})
         _ -> fail!({:unsupported, :response_part})
       end)
@@ -2102,12 +2107,16 @@ defmodule ExAgent.Models.ReqLLM do
     Enum.reverse(if(open, do: [{open, nil} | thoughts], else: thoughts))
   end
 
-  defp text_part(%Content{text: text, metadata: metadata}) when is_binary(text) do
+  defp text_part(part, extract_citations? \\ false)
+
+  defp text_part(%Content{text: text, metadata: metadata}, extract_citations?)
+       when is_binary(text) do
+    metadata = if extract_citations?, do: Citations.drop_metadata(metadata), else: metadata
     metadata = Continuation.metadata!(metadata)
     %Part.Text{content: text, id: metadata["id"], metadata: Map.delete(metadata, "id")}
   end
 
-  defp text_part(_), do: fail!({:unsupported, :response_part})
+  defp text_part(_, _), do: fail!({:unsupported, :response_part})
 
   defp thinking_part(%Content{text: text, metadata: metadata}) do
     metadata = Continuation.metadata!(metadata)

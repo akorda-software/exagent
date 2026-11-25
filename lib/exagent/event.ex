@@ -387,7 +387,7 @@ defmodule ExAgent.Event do
   the application's trust boundary.
 
   Content is the `content` column of `payload/2`, plus `output`,
-  `output_text`, `new_messages` and `pending_response` of terminal results
+  `output_text`, `new_messages`, `pending_response` and `citations` of terminal results
   (also the partial result of an error). Every error `reason`, including the
   nested outcome error and `persistence.error`, is replaced by its bounded
   `diagnostic`: the UI projection in `reason` can keep application strings.
@@ -468,6 +468,8 @@ defmodule ExAgent.Event do
   The embedded dump projection uses the run's payload byte limit. If projection
   fails, `:output` is `%{serialization_error: true}` and `:output_text` is `nil`.
   Each message, pending response or usage field that fails conversion is `nil`.
+  The optional `citations` array follows `ExAgent.Result.citations/1` for the
+  accepted output. Its source data belongs inside the application's trust boundary.
   The original result remains available to the caller.
   """
   def result_payload(result) when is_map(result) do
@@ -489,7 +491,13 @@ defmodule ExAgent.Event do
     |> Map.merge(result_metadata(result))
     |> continuation_payload(result)
     |> retention_payload(result)
+    |> citation_payload(ExAgent.Result.citations(result))
   end
+
+  defp citation_payload(payload, []), do: payload
+
+  defp citation_payload(payload, citations),
+    do: Map.put(payload, :citations, json_value(citations))
 
   defp retention_payload(payload, %{
          retention: %{version: 1, measurement: :erlang_external_term} = retention

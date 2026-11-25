@@ -601,6 +601,16 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - `validate_resume/4`: preflight sin IO, obligatorio para una continuación persistida (si falta, `:model_continuation_preflight_required`). El run lo llama al reanudar y antes de cada petición; su fallo tiene la forma de una petición, `{:model_request_failed, %RequestError{}}` (también un Fallback con todos los candidatos en mismatch o un grupo inválido). Solo la falta del callback y `:invalid_model_continuation_preflight` (lanzó o salió del contrato) son razones propias. `Continuation.reconcile_model/5` devuelve la razón del callback tal cual.
   - `continuation_binding/1`: JSON de ≤4096 B sin credenciales; si falta, `{:ok, nil}`. Sus errores se normalizan a `:invalid_model_continuation_binding` o `:model_continuation_binding_too_large`.
 - Reglas de la respuesta: los IDs de tool call son strings UTF-8 de 1..512 B, distintos entre sí (con `nil`, ExAgent genera uno). La respuesta debe ser JSON-portable si se persiste. `Model.request` rechaza un historial con payload omitido (`:omitted_payload_history`).
+- `Message.Response.citations/1` devuelve citas tipadas con referencia HTTP(S),
+  ID de adjunto o ID/índice de documento. Cada rango de respuesta usa bytes
+  UTF-8 sobre el texto concatenado. Los rangos de fuente conservan las
+  coordenadas del proveedor. Segmentos de salida reescritos pierden el anclaje.
+  `Result.citations/1` comprueba la igualdad del texto aceptado y la vía de
+  salida. El códec comparte el campo opcional entre historial, snapshots y C7.
+  Las proyecciones de eventos clasifican las citas como contenido. Se conservan
+  como máximo 32 citas y 16 KiB de JSON por respuesta, con topes de 2048 B por
+  referencia, 256 B por título y 1024 B por extracto. Los adjuntos siguen en
+  su parte de origen.
 - El core rechaza las tools sin `supports_tools: true` y el output native sin `supports_json_schema_output: true`. Un límite strict con `accounting_quality: :normalized` rechaza antes del IO.
 - Campos de `ModelRequestParameters`:
   - `function_tools`: la lista ejecutable efectiva.
@@ -1760,6 +1770,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Citas tipadas para respuestas de modelos
+
+- **Problema.** Los consumidores necesitaban inspeccionar metadata del proveedor y podían aplicar al resultado aceptado un rango del texto anterior.
+- **Decisión.** Proyectar los canales públicos de ReqLLM stock a `Message.Citation` con referencias y rangos acotados. Verificar el enlace de Responses o el segmento de Gemini antes de anclarlo. Conservar el rango de fuente cuando cambia el texto visible. La evidencia de R1.2 y el registro C7 se validan en sus fronteras actuales.
+- **Alternativas.** Una parte nueva cambiaría los codecs de roles y la reproducción de herramientas. Copiar mensajes completos del proveedor multiplicaría adjuntos, datos privados y formatos persistidos.
+- **Impacto y migración.** Leer las citas del modelo en `Message.Response` y las del valor aceptado con `Result.citations/1`. El campo JSON opcional admite historiales anteriores sin migración de Store. `Event.strip_content/1` elimina identificadores, títulos, extractos y rangos del payload exportado.
+- **Evidencia.** Fixtures HTTP y SSE de Responses, Gemini y la pérdida de citas en Anthropic Messages stock 1.31. Pruebas de rangos UTF-8, reescrituras, redacción, snapshots, C7 sin repetición de efectos y PDF e imágenes sin copias adicionales. La cualificación real queda pendiente por perfil.
 
 ### 2026-11-25 — Ventana de admisión y correlación de turnos en cola
 

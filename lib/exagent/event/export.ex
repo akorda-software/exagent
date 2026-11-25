@@ -35,10 +35,10 @@ defmodule ExAgent.Event.Export do
     session_turn_changed: [:participant_id, :via, :persistence],
     shared_state_updated: [:participant_id, :persistence]
   }
-  @result ~w(output output_kind output_text new_messages pending_response usage run_id status
+  @result ~w(output output_kind output_text new_messages pending_response citations usage run_id status
              usage_status run_step root_run_id parent_run_id model_request_id attempt_id
              request_count tool_calls cost_cents cost_status retention continuation)a
-  @content ~w(prompt text fragment output response args content data output_text new_messages pending_response)a
+  @content ~w(prompt text fragment output response args content data output_text new_messages pending_response citations)a
 
   def payload(type, map) when type in [:run_finished, :run_paused],
     do: project(map, [:persistence | @result])

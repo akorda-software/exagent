@@ -4,6 +4,8 @@ defmodule ExAgent.Result do
   selected branch in `output_name`. With `ExAgent.Plan`, `plan` contains the
   current run's checklist. The live model can contain credentials.
   """
+  alias ExAgent.Message.{Citation, Response}
+
   @enforce_keys [:status, :output, :messages, :new_messages, :usage, :run_id, :root_run_id]
   defstruct @enforce_keys ++
               [
@@ -64,6 +66,36 @@ defmodule ExAgent.Result do
   def from_terminal(%{status: status} = fields)
       when status in [:succeeded, :paused, :failed, :cancelled],
       do: struct!(__MODULE__, fields)
+
+  @doc """
+  Citations from the last model response of a successful run.
+
+  Only unchanged text output keeps answer ranges. Transformed and structured
+  output keep the source references and source ranges. For the model's original
+  spans, read the response in `new_messages` with `Response.citations/1`.
+  """
+  @spec citations(t()) :: [Citation.t()]
+  def citations(%{status: :succeeded, new_messages: messages, output: output} = result)
+      when is_list(messages) do
+    last_response =
+      Enum.reduce(messages, nil, fn
+        %Response{} = response, _ -> response
+        _, last -> last
+      end)
+
+    case last_response do
+      %Response{citations: [_ | _] = citations} = response ->
+        if is_binary(output) and is_nil(Map.get(result, :output_name)) and
+             Response.tool_calls(response) == [] and Response.text(response) === output,
+           do: citations,
+           else: Citation.unanchor(citations)
+
+      _ ->
+        []
+    end
+  end
+
+  def citations(_), do: []
 
   # Existing runtime consumers use bracket reads on both progress maps and results.
   @doc false

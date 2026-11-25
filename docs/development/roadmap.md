@@ -13,6 +13,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Citas de documentos (ola 10, punto 8).** Implementadas las citas tipadas
+  de la respuesta y la proyección del resultado aceptado. Las fixtures en
+  `req_llm_citations_test.exs` comprueban Responses y Gemini en HTTP y SSE,
+  y documentan la pérdida de citas de Anthropic Messages en ReqLLM stock
+  1.31. `citation_test.exs` verifica límites, transformaciones, exportación
+  sin contenido, snapshots y aprobación C7 con imagen y efecto confirmado.
+  Pendientes la retención upstream de Anthropic y la cualificación real.
+
 - **Ensayo de adopción (ola 9).** Corregidos el diagnóstico del códec y el
   terminal JSON de salida Ecto. Guías y skills cubren admisión, reanudación,
   Jobs por ámbito y memoria. Evidencia en `server_history_page_test.exs`,

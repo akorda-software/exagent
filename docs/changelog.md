@@ -18,6 +18,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `partial_response`, matching a stock transport timeout. Scripts that need
   a partial response can supply it on the `RequestError`.
 
+- `Message.Response.citations/1` and `Result.citations/1` expose bounded URL,
+  document and attachment references with source excerpts and verified answer
+  ranges when available. The optional history field passes through snapshots
+  and C7, and terminal event export strips citation content. Histories without
+  citations load with an empty list. Use the typed accessors in place of
+  provider citation keys in text-part metadata. [Migration](guides/migration.md#read-typed-citations)
+
 - `Models.Test.stream/2` scripts a model request with exact deltas, tool argument
   previews, cumulative usage and a terminal response or typed error. Existing
   scripts need no migration. [Streaming failure example](guides/testing.md#script-a-streaming-failure)

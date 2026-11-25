@@ -16,7 +16,7 @@ defmodule ExAgent.Message do
   JSON for persistence or for talking to providers.
   """
 
-  alias ExAgent.Message.Usage
+  alias ExAgent.Message.{Citation, Usage}
   alias ExAgent.Retention.Marker
 
   # ---------------------------------------------------------------------------
@@ -331,7 +331,8 @@ defmodule ExAgent.Message do
       :finish_reason,
       :timestamp,
       :continuation,
-      :payload_omitted
+      :payload_omitted,
+      citations: []
     ]
 
     @type part :: Part.Text.t() | Part.ToolCall.t() | Part.Thinking.t()
@@ -341,7 +342,8 @@ defmodule ExAgent.Message do
             model_name: String.t() | nil,
             finish_reason: atom() | nil,
             continuation: map() | nil,
-            timestamp: DateTime.t() | nil
+            timestamp: DateTime.t() | nil,
+            citations: [Citation.t()]
           }
 
     @doc "Concatenate all `TextPart` contents of the response."
@@ -350,6 +352,25 @@ defmodule ExAgent.Message do
       parts
       |> Enum.filter(&match?(%Part.Text{}, &1))
       |> Enum.map_join(& &1.content)
+    end
+
+    @doc "Citations of the model's original answer, in retained order."
+    @spec citations(t()) :: [Citation.t()]
+    def citations(%__MODULE__{citations: citations}), do: citations
+
+    @doc false
+    def valid_citations?(%__MODULE__{citations: []}), do: true
+
+    def valid_citations?(%__MODULE__{citations: citations} = response),
+      do: Citation.valid_list?(citations, text(response))
+
+    @doc false
+    def replace_parts(%__MODULE__{} = response, parts) do
+      updated = %{response | parts: parts}
+
+      if response.citations == [] or text(response) === text(updated),
+        do: updated,
+        else: %{updated | citations: Citation.unanchor(response.citations)}
     end
 
     @doc "All `ToolCall` parts in order."
@@ -407,16 +428,18 @@ defmodule ExAgent.Message do
     |> portable_message!()
   end
 
-  @doc "Build a response with optional usage, model name, finish reason, continuation and timestamp."
+  @doc "Build a response with optional usage, model name, finish reason, continuation, timestamp and citations."
   @spec new_response([Response.part()], keyword()) :: Response.t()
   def new_response(parts, opts \\ []) do
-    ExAgent.Options.validate!(opts, "Message.new_response", [
-      :usage,
-      :model_name,
-      :finish_reason,
-      :continuation,
-      :timestamp
-    ])
+    opts =
+      ExAgent.Options.validate!(opts, "Message.new_response", [
+        :usage,
+        :model_name,
+        :finish_reason,
+        :continuation,
+        :timestamp,
+        citations: []
+      ])
 
     optional_text!(opts, :model_name, "Message.new_response")
     usage = opts[:usage]
@@ -434,7 +457,8 @@ defmodule ExAgent.Message do
       model_name: Keyword.get(opts, :model_name),
       finish_reason: Keyword.get(opts, :finish_reason),
       continuation: Keyword.get(opts, :continuation),
-      timestamp: timestamp!(opts)
+      timestamp: timestamp!(opts),
+      citations: opts[:citations]
     }
     |> portable_message!()
   end
@@ -520,6 +544,7 @@ defmodule ExAgent.Message do
   A tool return with an omission marker must include its explicit `status`.
   Older histories without a marker can omit `status`. That legacy form loads
   as `:succeeded`, and `to_json/1` writes the status explicitly.
+  Responses without a `citations` field load with an empty citation list.
   Malformed bytes return `{:error, :invalid_json}`. A decoded value outside
   the history format or an object with duplicate keys returns `{:error, :invalid_history}`.
   """
@@ -591,7 +616,7 @@ defmodule ExAgent.Message do
     do:
       optional_text?(r.model_name) and is_atom(r.finish_reason) and timestamp?(r.timestamp) and
         (is_nil(r.usage) or Usage.validate(r.usage) == :ok) and
-        list_of?(r.parts, &response_part?/1)
+        list_of?(r.parts, &response_part?/1) and Response.valid_citations?(r)
 
   defp valid_message?(_), do: false
 
@@ -661,6 +686,7 @@ defmodule ExAgent.Message do
     |> maybe_put_ts(r.timestamp)
     |> put_continuation(r.continuation)
     |> put_omission(r.payload_omitted)
+    |> put_citations(r)
   end
 
   defp to_encodable(nil), do: nil
@@ -749,7 +775,8 @@ defmodule ExAgent.Message do
       finish_reason: parse_atom(r["finish_reason"]),
       continuation: ExAgent.Message.Continuation.validate!(r["continuation"]),
       payload_omitted: Marker.validate!(r["payload_omitted"]),
-      timestamp: parse_ts(r["timestamp"])
+      timestamp: parse_ts(r["timestamp"]),
+      citations: Citation.decode!(Map.get(r, "citations", []))
     }
   end
 
@@ -859,6 +886,13 @@ defmodule ExAgent.Message do
 
   defp put_continuation(map, data),
     do: Map.put(map, "continuation", ExAgent.Message.Continuation.validate!(data))
+
+  defp put_citations(map, %Response{citations: []}), do: map
+
+  defp put_citations(map, %Response{} = response) do
+    unless Response.valid_citations?(response), do: raise(ArgumentError, "invalid citations")
+    Map.put(map, "citations", response.citations)
+  end
 
   defp maybe_put_ts(map, %DateTime{} = ts), do: Map.put(map, "timestamp", DateTime.to_iso8601(ts))
   defp maybe_put_ts(map, _), do: map

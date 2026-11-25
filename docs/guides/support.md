@@ -45,6 +45,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Structured output schemas | Pass an object schema map for a string-keyed map result. Declare `{:ecto, "~> 3.14 and >= 3.14.3"}` for Ecto struct results | Map output requires object data and at most 64 KiB of schema per branch. Both support tool unions, output functions, partial previews and durable schema identity. [JSON map output](tools-and-output.md#return-a-json-object-without-ecto) |
 | Prompted JSON output | `output_mode: :prompted` on any model, including `:text_v1` | The schema travels in a request instruction. JSV validates the answer and Ecto modules additionally apply their changeset. Durable composition steps refuse the instruction projection. |
 | Images and documents | `ExAgent.run(agent, [%{type: "text", ...}, %{type: "image", ...}])` | Each modality must be declared by the model; PDFs need a document-capable transport: OpenRouter, Anthropic, Google or OpenAI Responses. |
+| Response citations | `Message.Response.citations/1`, `Result.citations/1` | Bounded source references, excerpts and verifiable ranges. [Citation profiles](#citation-profiles) |
 | Prompt caching | `Models.ReqLLM.new(prompt_cache: ...)` | OpenRouter `cache_control` breakpoints, ReqLLM's Anthropic breakpoints or an OpenAI cache key; other providers reject it. |
 | Retries and fallback models | `Models.Fallback.new(models: [...])` | Retries only failures without output; switching models needs `foreign_history: :portable`. |
 | Shared provider quotas | Host-supervised `ExAgent.RateLimiter` and agent `:rate_limiter` | FIFO RPM, estimated TPM, concurrency and provider cooldowns per node and configured key. [Configuration](models-and-limits.md#share-a-provider-quota-across-runs) |
@@ -70,6 +71,17 @@ provider follows the contract. Verify your exact model, endpoint, routing and
 options before relying on tools, streaming or native output in production.
 Unrepresented reasoning, modality or provider-block combinations reject
 explicitly instead of silently falling back.
+
+## Citation profiles
+
+| Profile | Offline citation evidence | Qualification |
+|---|---|---|
+| `:openai_responses_v1` | Buffered and streamed `url_citation` and `file_citation`. URL ranges require a matching link or literal in the reported span. File citations retain the attachment ID. | Offline, pending live qualification |
+| `:gemini_v1` | Buffered and streamed grounding web sources. Stock's retained grounding segment can supply a checked range in the leading part. | Offline, pending live qualification |
+| `:anthropic_messages_v1` | The normalized-source fixture retains document index, page, character or block coordinates, and excerpt. The native Messages fixtures demonstrate stock 1.31's loss of document citations in both modes. | Offline, pending live qualification and upstream citation retention |
+
+These fixtures cover response shapes and the local codec. Read the typed
+citations in [Read citations from a response](models-and-limits.md#read-citations-from-a-response).
 
 ## Accounting and effects
 

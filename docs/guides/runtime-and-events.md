@@ -544,8 +544,10 @@ carries `new_messages`, never the whole history: read it with
 broadcasts each event.
 
 Events carry content (prompts, deltas, responses, tool arguments and results,
-outputs) because they serve your own UI. Within this boundary,
+outputs and citations) because they serve your own UI. Within this boundary,
 `Jason.encode!/1` serializes the event with its projected payload.
+`:run_finished` provides an optional `payload.citations` array for the
+accepted output. [Citation ranges](models-and-limits.md#read-citations-from-a-response)
 Before sending an event to logs or an external bus, pass it through
 `ExAgent.Event.strip_content/1`, which sets every content field to `nil` and
 empties the payload of an unknown type. An error's `reason` (in `:run_failed`,

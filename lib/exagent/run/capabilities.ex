@@ -404,6 +404,9 @@ defmodule ExAgent.Run.Capabilities do
       not is_nil(response.continuation) ->
         {:error, {:invalid_field, :continuation}}
 
+      not Response.valid_citations?(response) ->
+        {:error, {:invalid_field, :citations}}
+
       not (is_nil(response.timestamp) or is_struct(response.timestamp, DateTime)) ->
         {:error, {:invalid_field, :timestamp}}
 
@@ -485,7 +488,7 @@ defmodule ExAgent.Run.Capabilities do
 
           with :ok <- read_only(next, current, fields),
                true <- is_list(next.parts) and Enum.all?(next.parts, part?) do
-            {:cont, {:ok, %{current | parts: next.parts}}}
+            {:cont, {:ok, Response.replace_parts(current, next.parts)}}
           else
             false -> {:halt, failed(cap, :after_model_request, {:invalid_field, :parts})}
             {:error, reason} -> {:halt, failed(cap, :after_model_request, reason)}

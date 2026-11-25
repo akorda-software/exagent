@@ -274,6 +274,13 @@ defmodule DocumentationProbe do
     clean!(diagnostics)
   end
 
+  test "model guide reads a verified citation range from the accepted answer" do
+    {"The report", _, diagnostics} =
+      evaluate(block("docs/guides/models-and-limits.md", "## Read citations from a response"))
+
+    clean!(diagnostics)
+  end
+
   test "runtime guide subscribes before admission and consumes a terminal stream once" do
     {%{first: "a test response", second: "a test response"}, bindings, diagnostics} =
       evaluate(block("docs/guides/runtime-and-events.md", "## Start a conversation"))
