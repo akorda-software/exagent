@@ -61,6 +61,7 @@ defmodule ExAgent.Compaction.Projection do
 
   defp part_pending(%Part.System{}, pending, :request), do: {:ok, pending}
   defp part_pending(%Part.User{}, pending, :request), do: {:ok, pending}
+  defp part_pending(%Part.JobNotice{}, pending, :request), do: {:ok, pending}
   defp part_pending(%Part.Text{}, pending, :response), do: {:ok, pending}
   defp part_pending(%Part.Thinking{}, pending, :response), do: {:ok, pending}
   defp part_pending(_, _, _), do: {:error, :invalid_message_part}
@@ -286,6 +287,8 @@ defmodule ExAgent.Compaction.Projection do
     |> Enum.find(&user_message?/1)
   end
 
-  defp user_message?(%Request{parts: parts}), do: Enum.any?(parts, &match?(%Part.User{}, &1))
+  defp user_message?(%Request{parts: parts}),
+    do: Enum.any?(parts, &Part.turn_input?/1)
+
   defp user_message?(_), do: false
 end

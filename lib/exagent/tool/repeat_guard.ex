@@ -190,7 +190,7 @@ defmodule ExAgent.Tool.RepeatGuard do
   end
 
   defp user_request?(%Request{parts: parts}) when is_list(parts),
-    do: Enum.any?(parts, &match?(%Part.User{}, &1))
+    do: Enum.any?(parts, &Part.turn_input?/1)
 
   defp user_request?(_message), do: false
 

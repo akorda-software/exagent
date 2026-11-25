@@ -182,7 +182,8 @@ ExAgent.Server.history_page(server, projection: :visible_text, since: page.head)
 A page is chronological. Use `start` to index rows. The default `:messages`
 projection returns canonical message terms. `:visible_text` returns strings,
 `nil` for hidden positions and `:omitted` for a single oversized item. The
-`:max_bytes` budget measures uncompressed external-term bytes of the items list.
+`:chat` projection also includes `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
+for job activity. The `:max_bytes` budget measures uncompressed external-term bytes of the items list.
 Binary slices in history and buffered events are detached before retention, so
 local pages and replay readers can keep a slice without pinning its source
 buffer. Check `page.output_guarded?` before rendering a live or replayed delta.
@@ -669,9 +670,11 @@ agent = ExAgent.new(model: model, tools: [research, crawl | ExAgent.Jobs.tools(M
 `Jobs.background/2` wraps a tool; set `takes_ctx: true` when its callback
 receives the run context. `Jobs.tools/2` adds `job_status`, `wait_job` and
 `cancel_job` for the model. Set `max_wait_seconds: 15` to cap each model wait
-at 15 seconds. Host calls to `Jobs.wait/3` take milliseconds. With `notify_server/2`, a finished job sends its
-result to the Server conversation as a runtime message, which starts a new turn
-through the ordinary queue with the job ID as its `request_id`. A live
+at 15 seconds. Host calls to `Jobs.wait/3` take milliseconds. With `notify_server/2`, a finished job starts a new
+turn through the ordinary Server queue with the job ID as its `request_id`.
+The model receives a `%ExAgent.Message.Part.JobNotice{job_id: id, status: status, tool_name: name}`.
+It can call `job_status` or `wait_job` on the originating Jobs store to read the retained result
+or diagnostic. Bind these tools to the same application scope as the conversation. A live
 `wait_job` caller that receives the result first suppresses the notification.
 Omit `:notify` to deliver results only by querying the job.
 
@@ -691,8 +694,8 @@ with the child's store and execution ID.
 Jobs are volatile and bounded (`:max_running`, `:max_finished`,
 `:max_result_bytes`, `:timeout`) and are lost on restart. A job runs outside the
 run that started it: that run's deadline, usage limits and cancellation do not
-apply, and permissions see only the start. Job output reaches the model as a
-user message marked as data; treat it as untrusted, like any tool result. For a
+apply. Permissions control submission and model queries independently. A query
+returns job output as ordinary untrusted tool data. For a
 dashboard, `ExAgent.Jobs.list(MyApp.Jobs, status: :running, limit: 10)` returns
 `{:ok, jobs}` with up to ten active jobs, newest first, or `{:error, :unavailable}`. `ExAgent.Jobs` documents every return
 value, the timeout and result-encoding rules, and failure texts.

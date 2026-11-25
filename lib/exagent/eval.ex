@@ -1050,7 +1050,7 @@ defmodule ExAgent.Eval do
                 do: {count + 1, remaining},
                 else: {count, remaining}
 
-            %Part.User{}, {count, _pending} ->
+            %kind{}, {count, _pending} when kind in [Part.User, Part.JobNotice] ->
               {count, %{}}
 
             _, acc ->

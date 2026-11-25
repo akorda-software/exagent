@@ -103,6 +103,9 @@ defmodule ExAgent.Message.Transcript do
   defp entries(%Request{parts: parts}, {count, pending}) when is_list(parts) do
     {lines, pending} =
       Enum.flat_map_reduce(parts, pending, fn
+        %Part.JobNotice{} = notice, _ ->
+          {[{:job_notice, notice}], %{}}
+
         %Part.User{content: content}, _ ->
           {[{:user, content}], %{}}
 
@@ -154,6 +157,7 @@ defmodule ExAgent.Message.Transcript do
 
   defp render_entry(line) when is_binary(line), do: line
   defp render_entry({:user, content}), do: "User: " <> bound(user_text(content), @entry_bytes)
+  defp render_entry({:job_notice, notice}), do: bound(Part.JobNotice.text(notice), @entry_bytes)
   defp render_entry({:assistant, content}), do: "Assistant: " <> bound(content, @entry_bytes)
   defp render_entry({:return, part, number}), do: tool_return(part, number)
 

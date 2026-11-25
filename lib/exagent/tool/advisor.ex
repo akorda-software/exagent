@@ -202,7 +202,7 @@ defmodule ExAgent.Tool.Advisor do
     |> Enum.reverse()
     |> Enum.take_while(fn
       %Request{parts: parts} when is_list(parts) ->
-        not Enum.any?(parts, &match?(%Part.User{}, &1))
+        not Enum.any?(parts, &Part.turn_input?/1)
 
       _ ->
         true

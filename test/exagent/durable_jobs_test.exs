@@ -131,7 +131,8 @@ defmodule ExAgent.DurableJobsTest do
              ExAgent.new(
                model: %ExAgent.Models.Test{
                  script: [
-                   fn _, _ ->
+                   fn messages, _ ->
+                     send(owner, {:notice, List.last(messages).parts})
                      send(owner, :notified)
                      "ack"
                    end
@@ -198,6 +199,16 @@ defmodule ExAgent.DurableJobsTest do
       assert_receive :notified
       assert_receive :resolved
       assert {:ok, %{notification: "admitted"}} = Durable.status(c.h, id)
+
+      assert_receive {:notice,
+                      [
+                        %ExAgent.Message.Part.JobNotice{
+                          job_id: ^id,
+                          status: :succeeded,
+                          tool_name: "extract"
+                        }
+                      ]}
+
       {:ok, ^id} = Durable.wake(c.h, id)
       assert %{success: 1} = drain()
       refute_received :resolved
@@ -208,6 +219,8 @@ defmodule ExAgent.DurableJobsTest do
       assert %{"result" => "done"} = wait.call.(%{"job_id" => id, "seconds" => 1})
       other = Durable.new(Worker, "another-tenant", oban: @oban)
       assert {:error, :not_found} = Durable.status(other, id)
+      [other_status | _] = Durable.tools(other)
+      assert %{"error" => "not_found"} = other_status.call.(%{"job_id" => id})
     end
 
     test "an unconfirmed external effect requires C7 reconciliation and never reruns", c do
@@ -395,22 +408,35 @@ defmodule ExAgent.DurableJobsTest do
       receiver =
         spawn(fn ->
           receive do
-            {:"$gen_call", _, _msg} -> send(owner, :notice_sent)
+            {:"$gen_call", _, {:send_message, notice, opts}} ->
+              send(owner, {:notice_sent, notice, opts})
           end
         end)
 
-      Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :server], receiver))
+      original =
+        Agent.get_and_update(
+          __MODULE__.Host,
+          &get_and_update_in(&1, [c.ns, :server], fn previous -> {previous, receiver} end)
+        )
+
       {:ok, ^id} = Durable.wake(c.h, id)
       drain()
-      assert_receive :notice_sent
+
+      assert_receive {:notice_sent,
+                      %ExAgent.Message.Part.JobNotice{job_id: ^id, status: :cancelled}, opts}
+
+      assert opts[:request_id] == id
 
       assert {:ok, %{status: :cancelled, notification: "unconfirmed"}} =
                Durable.status(c.h, id)
 
+      # A fresh, available target makes an accidental resend observable.
+      Agent.update(__MODULE__.Host, &put_in(&1, [c.ns, :server], original))
       {:ok, ^id} = Durable.wake(c.h, id)
       assert %{success: 1} = drain()
       assert :ok = Durable.reconcile_notice(c.h, id, :admitted)
       assert {:error, :conflict} = Durable.reconcile_notice(c.h, id, :abandon)
+      refute_receive :notified, 50
       refute_received :effect
     end
 

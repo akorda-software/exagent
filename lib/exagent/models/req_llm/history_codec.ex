@@ -57,6 +57,15 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
         %Part.System{content: text} ->
           %BackendMessage{role: :system, content: text_content!(text)}
 
+        %Part.JobNotice{} = notice ->
+          # Providers need a turn input. Keep job metadata out of privileged
+          # instructions and identify the host even on profiles that omit name.
+          %BackendMessage{
+            role: :user,
+            name: "exagent_host",
+            content: [Content.text(Part.JobNotice.text(notice))]
+          }
+
         %Part.User{content: content} ->
           %BackendMessage{role: :user, content: user_content!(content, target)}
 

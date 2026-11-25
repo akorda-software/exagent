@@ -91,7 +91,7 @@ defmodule ExAgent.Compaction.ClearToolResults do
   defp edit_message(%Request{} = msg, keep, tools, ids) do
     mixed =
       msg.instructions != nil or
-        Enum.any?(msg.parts, &(match?(%Part.User{}, &1) or match?(%Part.System{}, &1)))
+        Enum.any?(msg.parts, &(Part.turn_input?(&1) or match?(%Part.System{}, &1)))
 
     {parts, left} =
       msg.parts

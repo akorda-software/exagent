@@ -21,7 +21,7 @@ if Code.ensure_loaded?(Oban) do
     alias ExAgent.{Continuation, Jobs, Options, Store}
     alias ExAgent.Continuation.{Record, Writer}
     alias ExAgent.Jobs.Durable.Storage
-    alias ExAgent.Jobs.Job
+    alias ExAgent.Message.Part.JobNotice
 
     @enforce_keys [:namespace, :scope, :worker, :oban, :repo, :prefix]
     defstruct @enforce_keys
@@ -468,7 +468,7 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    defp deliver(h, row, status, record), do: notify(h, row, status, record)
+    defp deliver(h, row, status, _record), do: notify(h, row, status)
 
     defp resolve(h, row) do
       ref = row.spec["definition"]
@@ -542,7 +542,7 @@ if Code.ensure_loaded?(Oban) do
       with {:ok, _} <- Storage.hold(h, row, (record && record["revision"]) || 0), do: :ok
     end
 
-    defp notify(h, %{notice: "pending"} = row, status, record) do
+    defp notify(h, %{notice: "pending"} = row, status) do
       server =
         if function_exported?(h.worker, :server, 2), do: h.worker.server(h.namespace, row.id)
 
@@ -551,15 +551,13 @@ if Code.ensure_loaded?(Oban) do
       else
         case Storage.notice(h, row, "pending", "sending") do
           {:ok, 1} ->
-            job = %Job{
-              id: row.id,
-              name: row.spec["definition"]["id"],
-              status: notice_status(status),
-              result: get_in(record, ["execution", "progress", "job_result"]),
-              error: if(status != :succeeded, do: Atom.to_string(status))
+            notice = %JobNotice{
+              job_id: row.id,
+              tool_name: row.spec["definition"]["id"],
+              status: status
             }
 
-            case Jobs.notify_server(server, job) do
+            case Jobs.deliver_notice(server, notice) do
               :ok ->
                 with {:ok, _} <- Storage.notice(h, row, "sending", "admitted"), do: :ok
 
@@ -580,10 +578,7 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    defp notify(_, _, _, _), do: :ok
-    defp notice_status(:expired), do: :timeout
-    defp notice_status(s) when s in [:succeeded, :cancelled], do: s
-    defp notice_status(_), do: :failed
+    defp notify(_, _, _), do: :ok
 
     @doc """
     Record the host's verified notice outcome after the old sender has stopped.

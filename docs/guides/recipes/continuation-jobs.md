@@ -101,7 +101,10 @@ stays spent after recovery. The default lease is 60 seconds.
   then use `retire_start/2` after its lease. This closes the original admission.
 * Implement `server/2` to return a stable Server address for the host
   conversation, or nil to disable notification. A successful notice admits a
-  volatile Server turn with the job ID as request ID. An explicit refusal, such
+  volatile Server turn with the job ID as request ID. Its `Part.JobNotice`
+  contains that ID, the terminal status and the durable definition ID as
+  `tool_name`. Bind `Durable.tools(jobs)` from the same namespace to the
+  receiving agent so it can read the result. An explicit refusal, such
   as an input-size limit, restores `"pending"`. Correct the cause and wake the
   same ID if queue retries have stopped. A lost ACK or interrupted sender leaves
   notification `"unconfirmed"` or `"sending"`. Inspect Server history and

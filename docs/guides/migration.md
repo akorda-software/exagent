@@ -104,6 +104,13 @@ and continuation domain errors separately. Persisted records require no rewrite.
 
 ### Phoenix chat and job integrations
 
+Match `ExAgent.Message.Part.JobNotice` in custom model adapters and history
+consumers. Read its `job_id`, `status` and `tool_name`. Supply `Jobs.tools/2`
+or `Jobs.Durable.tools/2` for the originating scope to retrieve retained
+results. `Jobs.notification/1` formats metadata only. Older tagged user
+messages restore as user text because their origin cannot be inferred from
+their contents. Upgrade readers before storing the new `job_notice_v1` part.
+
 Hosts that copied the earlier LiveView or Oban macros can migrate their
 authorization and presentation logic to the generated chat and resume worker.
 Keep pending decisions on their original scoped Store and bindings. Standalone
@@ -111,12 +118,18 @@ jobs can keep using `job_dispatch.ex`. See [Framework integrations](recipes/fram
 
 The host owns the files the generator writes. If you generated the chat with a
 3.0 pre-release, compare your `ChatLive.Show` and its tests with fresh output
+
 from the same auth variant in a disposable host. Port the paged `:visible_text` reads on mount, older-page requests and terminal
 updates. Use the page's `output_guarded?` flag for progress-only rendering in replay
 and live delivery. It covers validators and output functions as well as output
 guardrails. Keep the same output policy when reopening a conversation. Hosts
 that need accepted finals across owner restarts can persist `result.output`
 on success. Assert
+
+from the same auth variant in a disposable host. Port the paged `:chat` reads and
+render `{:job_notice, notice}` as activity on mount, older-page requests and terminal
+updates. Keep the output guard's progress-only branch in replay and live delivery. Assert
+
 that private instructions and reasoning are absent from the DOM after a turn
 and after remount. Handle `{:delivery_unconfirmed, request_id}` in the submit
 handler, retain the ID, disable the button and guard repeated submits until

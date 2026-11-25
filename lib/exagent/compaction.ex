@@ -629,7 +629,7 @@ defmodule ExAgent.Compaction.Capability do
   defp user_notice?(_), do: false
 
   defp user?(%ExAgent.Message.Request{parts: parts}),
-    do: Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.User))
+    do: Enum.any?(parts, &ExAgent.Message.Part.turn_input?/1)
 
   defp user?(_), do: false
 

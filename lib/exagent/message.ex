@@ -25,6 +25,10 @@ defmodule ExAgent.Message do
   defmodule Part do
     @moduledoc "Request & response part structs."
 
+    @doc false
+    def turn_input?(part),
+      do: is_struct(part, __MODULE__.User) or is_struct(part, __MODULE__.JobNotice)
+
     defmodule System do
       @moduledoc "A system / instruction prompt part."
       @derive [Jason.Encoder]
@@ -119,6 +123,43 @@ defmodule ExAgent.Message do
       defp valid_part?(_), do: false
 
       defp base64?(data), do: data != "" and match?({:ok, _}, Base.decode64(data))
+    end
+
+    defmodule JobNotice do
+      @moduledoc """
+      Host notification of a terminal background job. The tool name is the
+      registered name (the definition ID for durable jobs). Read the result
+      with the query tools bound to the job's store or durable namespace.
+      """
+      @derive Jason.Encoder
+      @enforce_keys [:job_id, :status, :tool_name]
+      defstruct [:job_id, :status, :tool_name]
+
+      @statuses ~w(succeeded failed cancelled timeout expired denied)a
+      @type t :: %__MODULE__{
+              job_id: String.t(),
+              status: :succeeded | :failed | :cancelled | :timeout | :expired | :denied,
+              tool_name: String.t()
+            }
+
+      @doc false
+      def valid?(%__MODULE__{job_id: id, status: status, tool_name: name} = part) do
+        map_size(part) == 4 and ExAgent.Continuation.Record.text?(id) and
+          status in @statuses and is_binary(name) and String.valid?(name)
+      end
+
+      @doc false
+      def decode_status(status), do: Enum.find(@statuses, &(Atom.to_string(&1) == status))
+
+      @doc false
+      def metadata(%__MODULE__{} = notice), do: Map.take(notice, [:job_id, :status, :tool_name])
+
+      @doc "The host's model-facing description, with metadata encoded as JSON."
+      @spec text(t()) :: String.t()
+      def text(%__MODULE__{} = notice) do
+        "ExAgent host job notice. Read the result with job_status or wait_job.\n" <>
+          Jason.encode!(notice)
+      end
     end
 
     defmodule ToolReturn do
@@ -264,7 +305,12 @@ defmodule ExAgent.Message do
     @enforce_keys [:parts]
     defstruct [:parts, :instructions, :run_id, :conversation_id, :timestamp]
 
-    @type part :: Part.System.t() | Part.User.t() | Part.ToolReturn.t() | Part.Retry.t()
+    @type part ::
+            Part.System.t()
+            | Part.User.t()
+            | Part.JobNotice.t()
+            | Part.ToolReturn.t()
+            | Part.Retry.t()
     @type t :: %__MODULE__{
             parts: [part()],
             instructions: String.t() | nil,
@@ -517,6 +563,8 @@ defmodule ExAgent.Message do
 
   defp valid_message?(_), do: false
 
+  defp request_part?(%Part.JobNotice{} = part), do: Part.JobNotice.valid?(part)
+
   defp request_part?(%Part.ToolReturn{
          content: %ExAgent.Tool.Content{} = content,
          status: status
@@ -562,6 +610,9 @@ defmodule ExAgent.Message do
 
   defp to_encodable(%Part.System{content: c, dynamic_ref: d}),
     do: %{"__type__" => "system", "content" => c, "dynamic_ref" => d}
+
+  defp to_encodable(%Part.JobNotice{} = part),
+    do: Map.put(Part.JobNotice.metadata(part), :__type__, "job_notice_v1")
 
   defp to_encodable(%Part.User{content: c, timestamp: ts}),
     do: %{"__type__" => "user", "content" => c} |> maybe_put_ts(ts)
@@ -650,6 +701,17 @@ defmodule ExAgent.Message do
 
   defp from_encodable(%{"__type__" => "system"} = p),
     do: %Part.System{content: p["content"], dynamic_ref: p["dynamic_ref"]}
+
+  defp from_encodable(
+         %{"__type__" => "job_notice_v1", "job_id" => id, "status" => status, "tool_name" => name} =
+           p
+       )
+       when map_size(p) == 4,
+       do: %Part.JobNotice{
+         job_id: id,
+         status: Part.JobNotice.decode_status(status),
+         tool_name: name
+       }
 
   defp from_encodable(%{"__type__" => "user"} = p),
     do: %Part.User{content: p["content"], timestamp: parse_ts(p["timestamp"])}

@@ -59,7 +59,9 @@ The LiveView filters events by namespace, conversation, emitter and cursor.
 If admission returns `{:error, {:delivery_unconfirmed, id}}`, it displays
 the ID, disables Send and guards the submit handler until a matching event
 arrives. A missing acknowledgement is insufficient evidence to resend.
-On completion or remount, read `Server.history_page/2` with `projection: :visible_text`. Tool results, reasoning, metadata and raw messages
+On completion or remount, read `Server.history_page/2` with `projection: :chat`.
+Render `{:job_notice, notice}` as host activity with the job ID, status and name.
+Tool results, reasoning, provider metadata and raw messages
 stay out of the transcript DOM. The authorized review card separately shows
 the proposed tool arguments.
 

@@ -666,6 +666,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
 
   @doc false
   # The run prompt as input messages.
+  def prompt_messages(%Part.JobNotice{} = notice), do: request_messages([notice])
   def prompt_messages(prompt), do: [%{"role" => "user", "parts" => user_parts(prompt)}]
 
   defp output_messages(output) when is_binary(output),
@@ -688,6 +689,9 @@ defmodule ExAgent.Observability.OpenTelemetry do
   defp request_messages(parts) do
     parts
     |> Enum.flat_map(fn
+      %Part.JobNotice{} = notice ->
+        [{"host", [text_part(Part.JobNotice.text(notice))]}]
+
       %Part.User{content: content} ->
         [{"user", user_parts(content)}]
 

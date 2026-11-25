@@ -365,6 +365,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- Job completions start a Server turn with `Message.Part.JobNotice` containing
+  `job_id`, terminal `status` and `tool_name`. Bind `Jobs.tools/2` or
+  `Jobs.Durable.tools/2` to the originating scope so the model can fetch
+  results and diagnostics. Replace parsing of `Jobs.notification/1` and
+  tagged user messages with typed matching. In a Server `:run_started` event,
+  the notice prompt is a map with `"type" => "job_notice"`. The generated
+  chat shows a job activity row through the new `:chat` history projection.
+  Existing histories and durable delivery receipts restore directly.
+
 - Replace `max_wait: n` in `Jobs.tools/2` and `Jobs.Durable.tools/2` with
   `max_wait_seconds: n`. The model still calls `job_status` and `wait_job`
   with the same schemas. In earlier 3.0 candidates, rename Elixir calls to

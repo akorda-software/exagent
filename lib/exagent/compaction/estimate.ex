@@ -87,6 +87,8 @@ defmodule ExAgent.Compaction.Estimate do
   defp part(%Part.ToolCall{tool_name: name, args: args, tool_call_id: id}),
     do: 4 + value(name) + value(args) + value(id)
 
+  defp part(%Part.JobNotice{} = notice), do: 4 + value(Part.JobNotice.text(notice))
+
   defp part(%Part.ToolReturn{tool_name: name, content: content, tool_call_id: id}),
     do: 4 + value(name) + value(content) + value(id)
 

@@ -59,7 +59,7 @@ defmodule ChatHostWeb.ChatLive.Show do
         _ -> []
       end
 
-    case Server.history_page(socket.assigns.server, [projection: :visible_text] ++ opts) do
+    case Server.history_page(socket.assigns.server, [projection: :chat] ++ opts) do
       {:ok, page} -> apply_page(socket, page, mode)
       {:error, :cursor_expired} -> history(socket, :reload)
       {:error, :unavailable} -> unavailable(socket)
@@ -100,7 +100,20 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   defp rows(page) do
     for {item, i} <- Enum.with_index(page.items, page.start), item != nil do
-      %{id: i, text: if(item == :omitted, do: "Message exceeds the display limit", else: item)}
+      case item do
+        {:job_notice, notice} ->
+          %{
+            id: i,
+            kind: :activity,
+            text: "Background job #{notice.tool_name} (#{notice.job_id}) #{notice.status}"
+          }
+
+        :omitted ->
+          %{id: i, kind: :message, text: "Message exceeds the display limit"}
+
+        text ->
+          %{id: i, kind: :message, text: text}
+      end
     end
   end
 
@@ -250,7 +263,7 @@ defmodule ChatHostWeb.ChatLive.Show do
       <h1>Chat</h1>
       <p :if={Phoenix.Flash.get(@flash, :error)} id="admission-error" role="alert">{Phoenix.Flash.get(@flash, :error)}</p>
       <button :if={@before} id="older" phx-click="older">Load earlier messages</button>
-      <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id}>{row.text}</p></div>
+      <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id} data-kind={row.kind}><strong :if={row.kind == :activity}>Activity · </strong>{row.text}</p></div>
       <p :if={@guarded? and @busy?} id="progress" role="status">Working…</p>
       <p id="draft">{@draft}</p>
       <p :if={@uncertain_id} id="admission" role="status">Delivery unconfirmed for {@uncertain_id}. Waiting for confirmation.</p>

@@ -148,7 +148,12 @@ defmodule ExAgent.Run.Lifecycle do
     agent = state.agent
     state = %{state | trace_context: Observability.context(operation)}
     Observability.attributes(operation, Observability.agent_attributes(agent.name))
-    Observability.content(operation, :input_messages, Observability.prompt_messages(state.prompt))
+
+    Observability.content(
+      operation,
+      :input_messages,
+      Observability.prompt_messages(opts[:job_notice] || state.prompt)
+    )
 
     run_metadata = %{
       agent: agent.name,
@@ -299,7 +304,7 @@ defmodule ExAgent.Run.Lifecycle do
             try do
               ExAgent.Steering.with_mailbox(state, opts[:on_steering], fn state ->
                 state = Result.progress(state)
-                Run.emit(state, :run_started, %{prompt: state.prompt})
+                Run.emit(state, :run_started, %{prompt: opts[:job_notice] || state.prompt})
 
                 case state.continuation_error do
                   nil -> Run.protect(state, fn -> Loop.prepare_run(state) end)

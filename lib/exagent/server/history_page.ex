@@ -30,10 +30,10 @@ defmodule ExAgent.Server.HistoryPage do
     )
 
     Options.check!(
-      opts[:projection] in [:messages, :visible_text],
+      opts[:projection] in [:messages, :visible_text, :chat],
       label,
       :projection,
-      ":messages or :visible_text"
+      ":messages, :visible_text or :chat"
     )
 
     for key <- [:before, :since] do
@@ -194,16 +194,31 @@ defmodule ExAgent.Server.HistoryPage do
 
   defp project(state, pos, :messages), do: elem(state.history_index.messages, pos)
 
-  defp project(state, pos, :visible_text) do
+  defp project(state, pos, projection) do
     message = elem(state.history_index.messages, pos)
 
     case :gb_trees.lookup(pos, state.history_index.accepted) do
       {:value, final} -> final
-      :none -> visible(message, state.output_guarded?)
+      :none -> visible(message, state.output_guarded?, projection)
     end
   end
 
-  defp visible(%Message.Request{parts: parts}, _) do
+  defp visible(%Message.Request{parts: parts}, _, :chat) do
+    case Enum.find(parts, &is_struct(&1, Part.JobNotice)) do
+      nil -> visible_request(parts)
+      notice -> {:job_notice, notice}
+    end
+  end
+
+  defp visible(%Message.Request{parts: parts}, _, _), do: visible_request(parts)
+
+  defp visible(%Message.Response{parts: parts}, false, _) do
+    join(for %Part.Text{content: text} <- parts, is_binary(text), do: text)
+  end
+
+  defp visible(_, _, _), do: nil
+
+  defp visible_request(parts) do
     parts
     |> Enum.flat_map(fn
       %Part.User{content: text} when is_binary(text) ->
@@ -218,11 +233,6 @@ defmodule ExAgent.Server.HistoryPage do
     |> join()
   end
 
-  defp visible(%Message.Response{parts: parts}, false) do
-    join(for %Part.Text{content: text} <- parts, is_binary(text), do: text)
-  end
-
-  defp visible(_, _), do: nil
   defp join([]), do: nil
   defp join(texts), do: Enum.join(texts, " ")
 end

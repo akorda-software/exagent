@@ -208,7 +208,7 @@ defmodule ExAgent.Tool.Search do
           %type{tool_call_id: id}, pending when type in [Part.ToolReturn, Part.Retry] ->
             {[], Map.delete(pending, id)}
 
-          %Part.User{}, _pending ->
+          %type{}, _pending when type in [Part.User, Part.JobNotice] ->
             {[], %{}}
 
           _part, pending ->

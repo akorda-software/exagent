@@ -693,6 +693,37 @@ defmodule ExAgent.ContinuationServerTest do
     GenServer.stop(restored)
   end
 
+  test "a host notice survives C7 restart and resumes its approval once", %{store: store} do
+    opts = [
+      agent: agent(self()),
+      agent_id: "notice-conversation",
+      namespace: "server-c7",
+      store: store,
+      continuation: config()
+    ]
+
+    {:ok, server} = Server.start_link(opts)
+    notice = %Part.JobNotice{job_id: "job_1", status: :succeeded, tool_name: "lookup"}
+    run_opts = [permissions: Permissions.new!(default: :ask)]
+
+    assert {:ok, %{status: :paused}} =
+             Server.chat(server, notice, [request_id: notice.job_id] ++ run_opts)
+
+    assert_receive {:model, 0}
+    GenServer.stop(server)
+    {:ok, restored} = Server.start_link(opts)
+    {:ok, %{record: r}} = Server.continuation(restored)
+    assert r["execution"]["request_id"] == notice.job_id
+    assert {:ok, _} = ExAgent.Test.Review.server_decide(restored, :approve, decision(r))
+    assert {:ok, %{status: :succeeded, messages: history}} = Server.resume(restored, run_opts)
+    assert [^notice | _] = ExAgent.Message.parts(history)
+    assert_receive :effect
+    assert_receive {:model, 1}
+    refute_received {:model, 0}
+    refute_received :effect
+    GenServer.stop(restored)
+  end
+
   test "terminal atomic reset keeps execution evidence and restores empty conversation", %{
     store: store
   } do

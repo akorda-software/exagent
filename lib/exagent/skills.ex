@@ -336,7 +336,9 @@ defmodule ExAgent.Skills do
   defp collect_load_result(%Part.Retry{tool_call_id: id}, {found, pending}),
     do: {found, Map.delete(pending, id)}
 
-  defp collect_load_result(%Part.User{}, {found, _pending}), do: {found, %{}}
+  defp collect_load_result(%kind{}, {found, _pending}) when kind in [Part.User, Part.JobNotice],
+    do: {found, %{}}
+
   defp collect_load_result(_part, acc), do: acc
 
   defp load_tool(skills, max_bytes) do

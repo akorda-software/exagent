@@ -292,10 +292,16 @@ defmodule ExAgent.Event do
   | `:run_step_finished` | `step outcome` | — |
 
   The stream's `:run_started` data has no `prompt`; the Server adds the prompt
-  of the run it starts. A value that cannot be projected to JSON becomes
+  of the run it starts. For job activity this is a map with type
+  `"job_notice"`, job ID, terminal status and tool name. A value that cannot be projected to JSON becomes
   `%{serialization_error: true}`.
   """
   @spec payload(atom(), map()) :: map()
+  def payload(:run_started, %{prompt: %ExAgent.Message.Part.JobNotice{} = notice} = data) do
+    prompt = notice |> ExAgent.Message.Part.JobNotice.metadata() |> Map.put(:type, "job_notice")
+    payload(:run_started, %{data | prompt: prompt})
+  end
+
   def payload(:run_started, data) do
     data
     |> Map.take([:run_id, :root_run_id, :parent_run_id, :attempt_id])

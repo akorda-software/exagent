@@ -105,10 +105,10 @@ defmodule ExAgent.Run do
     # we only append the new user prompt — no duplicated system messages.
     prepend_instructions? = history == [] and Keyword.get(opts, :prepend_instructions, true)
 
-    user = %Part.User{content: prompt, timestamp: DateTime.utc_now()}
+    input = opts[:job_notice] || %Part.User{content: prompt, timestamp: DateTime.utc_now()}
 
     static = ExAgent.Run.Config.static_instructions(agent.instructions)
-    first_parts = if prepend_instructions?, do: static ++ [user], else: [user]
+    first_parts = if prepend_instructions?, do: static ++ [input], else: [input]
 
     run_id = Keyword.get(opts, :run_id) || new_id("run")
 

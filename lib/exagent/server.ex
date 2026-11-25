@@ -94,6 +94,7 @@ defmodule ExAgent.Server do
 
   alias ExAgent.Continuation.Checkpoint
   alias ExAgent.Message.Usage
+  alias ExAgent.Message.Part.JobNotice
   alias ExAgent.Options
   alias ExAgent.Server.{HistoryPage, Snapshot}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
@@ -241,6 +242,10 @@ defmodule ExAgent.Server do
   overrides accumulated context; run_id, on_event, on_progress and instruction
   management belong to the Server.
 
+  Jobs start a host turn with an explicit `ExAgent.Message.Part.JobNotice`.
+  Ordinary text and multimodal prompts are user input. The Server never infers
+  host activity from the contents of a prompt.
+
   Invalid option values raise `ArgumentError` in the caller, as in `ExAgent.run/3`.
   A Server started with `:continuation` persists `:ask` decisions for `decide/4`,
   so it also rejects an `:approve` callback that way.
@@ -380,7 +385,8 @@ defmodule ExAgent.Server do
   and suppress provisional text from both live and replayed events. The owner remembers
   these values up to `:max_history_bytes` in UTF-8 bytes, evicting oldest first.
   After restart, historical assistant text without acceptance evidence is hidden.
-  The page also reports the owner, event cursor and status at the same instant.
+  The `:chat` projection also returns `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
+  for host activity. The page reports the owner, event cursor and status at the same instant.
   """
   @spec history_page(GenServer.server(), keyword()) ::
           {:ok, map()} | {:error, :unavailable | :cursor_expired}
@@ -1498,9 +1504,20 @@ defmodule ExAgent.Server do
              }}
 
           :ok ->
-            if reference,
-              do: ExAgent.resume_internal(agent, reference, run_opts),
-              else: ExAgent.run_internal(agent, prompt, run_opts)
+            cond do
+              reference ->
+                ExAgent.resume_internal(agent, reference, run_opts)
+
+              is_struct(prompt, JobNotice) ->
+                ExAgent.run_internal(
+                  agent,
+                  JobNotice.text(prompt),
+                  Keyword.put(run_opts, :job_notice, prompt)
+                )
+
+              true ->
+                ExAgent.run_internal(agent, prompt, run_opts)
+            end
         end
       end)
 
@@ -2382,12 +2399,18 @@ defmodule ExAgent.Server do
     end)
   end
 
+  defp detach_prompt(%JobNotice{} = notice), do: Retention.detach_slices(notice)
   defp detach_prompt(prompt), do: Retention.detach_binary(prompt)
+
+  defp validate_prompt(%JobNotice{} = notice),
+    do: if(JobNotice.valid?(notice), do: {:ok, notice}, else: {:error, :invalid_prompt})
+
+  defp validate_prompt(prompt), do: ExAgent.Message.Part.User.normalize_content(prompt)
 
   defp request_admission(state, {prompt, opts}, supplied_id) do
     with :ok <- approve_admission(state, opts),
          :ok <- admission(state, prompt, opts),
-         {:ok, _} <- ExAgent.Message.Part.User.normalize_content(prompt) do
+         {:ok, _} <- validate_prompt(prompt) do
       if supplied_id in [nil, false] or ExAgent.Continuation.Record.text?(supplied_id),
         do: :ok,
         else: {:error, :invalid_request_id}

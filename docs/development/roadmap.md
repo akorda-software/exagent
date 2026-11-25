@@ -16,6 +16,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 - **Guiones de streaming (ola 8, punto 7).** Implementado `Models.Test.stream/2`.
   Evidencia en `test_model_stream_test.exs`, `steering_test.exs`, el LiveView
   generado y `examples/stream_failure.exs`. Los timeouts son simulados.
+- **Avisos de Jobs (ola 8).** Aviso tipado del host y consulta del resultado por ámbito, tanto en memoria como con Oban. El chat distingue la actividad. Evidencia en `jobs_test.exs`, `durable_jobs_test.exs` con PostgreSQL, `continuation_server_test.exs`, fixtures 2.x y la prueba generada de LiveView. La entrega incierta requiere reconciliación del host.
+
 - **Rendimiento bajo carga (ola 7).** Pila constante entre pasos, liberación del
   modelo privado al cerrar la petición y progreso bajo demanda. Cuatro regresiones
   en `run_load_test.exs` y siete escenarios en `test/support/load_probe.exs`.

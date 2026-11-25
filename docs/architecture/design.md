@@ -1500,7 +1500,7 @@ unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unkno
 - Jobs es volátil y está separado del loop y del Server. Motivo: persistirlo exigiría un contrato de reanudación de efectos que no existe.
 - Un agente en segundo plano que pausa termina el job como `:failed` y remite a su continuación. Motivo: un estado `:paused` sugeriría que Jobs puede reanudarlo.
 - Las opciones de `agent_tool` usan la validación de `ExAgent.run/3`: las estáticas al construir y las dinámicas antes del alta.
-- El aviso es un mensaje de usuario marcado como del runtime, con la salida entre `<job_output>` escapados. Sigue siendo contenido no confiable.
+- El host inicia el turno con `Part.JobNotice` (ID, estado terminal y nombre de la tool o definición). El resultado y el diagnóstico se leen con las tools ligadas al almacén y ámbito. El acuse de Oban se sigue vinculando al ID.
 - La selección de historial por paso (`:step`) pertenece a cada criterio, no al target. Motivo: no alterar la evidencia de los demás criterios.
 - Eval conserva `cost_cents` como total y `known_cost_cents` como subtotal tasado, sin volver a estimar.
 - `compare/2` recupera los aciertos enteros para que dos medias iguales den exactamente 0.
@@ -1759,6 +1759,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Recalcular todo el ledger al cerrar un hijo recorrería operaciones ajenas. Descartar sus recibos impediría exportar el uso de una petición interrumpida.
 - **Impacto y migración.** Corrección interna. El consumidor conserva el mismo formato C7 y puede leer el uso conocido del hijo tras su muerte.
 - **Evidencia.** `run_retention_lifecycle_test.exs` mide bytes referenciados tras GC y contrasta el uso con el fold de la exportación. `incremental_totals_test.exs` verifica los precios históricos y seis fixtures publicados.
+
+### 2026-11-25 — Procedencia del aviso terminal de Jobs
+
+- **Problema.** Un resultado con texto arbitrario se insertaba en el historial como `Part.User`. Las etiquetas escapadas impedían distinguir con certeza una intervención de usuario de un aviso anterior.
+- **Decisión.** Conservar solo el ID, el nombre y el estado observado en `Part.JobNotice`. Para conocer el resultado, el modelo invoca `job_status` o `wait_job` del ámbito de origen. Esto permite aplicar permisos de lectura y la política de retención al consultar. ReqLLM representa el aviso como entrada de turno con el nombre `exagent_host` y una descripción fija que identifica al host incluso si el perfil omite el nombre.
+- **Alternativas.** Incluir un extracto seguiría transfiriendo contenido sin pasar por la tool. Un retorno de tool espontáneo carecería de llamada correlacionada. Usar instrucciones de sistema elevaría los nombres libres de los Jobs a contexto privilegiado.
+- **Impacto y migración.** El codec añade el discriminador `job_notice_v1`. Los lectores existentes se actualizan antes de escribir nuevas entradas. Los textos 2.x conservan su autoría registrada. El evento `run_started` lleva metadatos tipados en `prompt` y la página `:chat` proyecta el aviso como actividad. La reserva durable, su acuse y la reconciliación siguen ligados a la misma fila.
+- **Evidencia.** Jobs volátiles y PostgreSQL, entrega repetida e incierta, ida y vuelta del historial, restauración C7 y chat Phoenix generado. La compatibilidad ante endpoints reales queda fuera de la prueba offline.
 
 ### 2026-11-25 — Acumular uso con la misma representación publicada
 

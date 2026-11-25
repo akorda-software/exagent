@@ -19,7 +19,7 @@ defmodule ExAgent.Run.Config do
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
   @internal_options ~w(on_event run_id prepend_instructions parent_context
-                       observability_operation)a
+                       observability_operation job_notice)a
   # The run/3 options of a durable leaf: a Composition or Flow step and a
   # delegated child loaded from a catalog. The workflow or the parent owns the
   # continuation, the input history, streaming and tracing.
