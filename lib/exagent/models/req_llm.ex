@@ -200,6 +200,7 @@ defmodule ExAgent.Models.ReqLLM do
   alias Backend.Message, as: BackendMessage
   alias Backend.Message.ContentPart, as: Content
   alias Backend.Message.ReasoningDetails
+  alias ExAgent.Models.ReqLLM.HistoryCodec
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
   alias ExAgent.Models.ReqLLMPromptCache, as: PromptCache
 
@@ -233,7 +234,6 @@ defmodule ExAgent.Models.ReqLLM do
   }
   @max_total_timeout 300_000
   @options ~w(model profile api_key auth_token base_url reasoning_mode reasoning_effort total_timeout foreign_history prompt_cache provider_options http_options)a
-  @envelope_instruction "All function calls must use one outer JSON object with an \"arguments\" object containing the declared parameters. For a function with no parameters, use {\"arguments\": {}}. Do not send declared parameters at the top level."
 
   @derive {Inspect, except: [:api_key, :auth_token, :http_options]}
   defstruct [
@@ -808,7 +808,11 @@ defmodule ExAgent.Models.ReqLLM do
 
       context =
         messages
-        |> context!(resolved, endpoint, model, definitions)
+        |> HistoryCodec.context!(
+          history_target(model, resolved, endpoint),
+          model.foreign_history,
+          definitions
+        )
         |> PromptCache.put_breakpoints(cache)
 
       if mode == :preflight do
@@ -860,6 +864,22 @@ defmodule ExAgent.Models.ReqLLM do
   catch
     {:req_llm_adapter, %RequestError{} = error} -> {:error, error}
     {:req_llm_adapter, reason} -> {:error, %RequestError{provider: :req_llm, reason: reason}}
+  end
+
+  # Use the history endpoint, which can differ from the request URL on 2.x Chat.
+  defp history_target(model, resolved, endpoint) do
+    %{
+      profile: model.profile,
+      provider: resolved.provider,
+      model: resolved.id,
+      endpoint: endpoint,
+      routing: routing_identity(model),
+      reasoning_mode: model.reasoning_mode,
+      reasoning_effort: model.reasoning_effort,
+      catalogue_reasoning?: reasoning?(resolved),
+      tool_profile?: model.profile in @tool_profiles,
+      input_modalities: (resolved.modalities || %{})[:input] || []
+    }
   end
 
   # The Chat and text profiles keep the 2.x history endpoint (`base_url` or the
@@ -1563,589 +1583,6 @@ defmodule ExAgent.Models.ReqLLM do
   defp auth_options({:api_key, key}), do: [api_key: key]
   defp auth_options({:auth_token, token}), do: [auth_mode: :oauth, access_token: token]
 
-  # --- history projection ----------------------------------------------------
-
-  defp context!(messages, resolved, endpoint, model, definitions) do
-    unless ExAgent.Retention.executable?(messages), do: fail!(:omitted_payload_history)
-    msgs = Enum.flat_map(messages, &message!(&1, resolved, endpoint, model))
-
-    # Wire guidance belongs to this qualified transport profile. Keep the
-    # caller's canonical history and logical tool arguments unchanged; the
-    # mandatory envelope and local validators remain authoritative.
-    msgs =
-      if map_size(definitions) > 0,
-        do: [Backend.Context.system(@envelope_instruction) | msgs],
-        else: msgs
-
-    case Backend.Context.normalize(msgs) do
-      {:ok, context} -> context
-      {:error, _} -> fail!(:invalid_history)
-    end
-  end
-
-  defp message!(%Message.Request{} = request, resolved, _, model) do
-    prefix =
-      if is_binary(request.instructions),
-        do: [%BackendMessage{role: :system, content: [Content.text(request.instructions)]}],
-        else: []
-
-    prefix ++
-      Enum.map(request.parts, fn
-        %Part.System{content: text} ->
-          %BackendMessage{role: :system, content: text_content!(text)}
-
-        %Part.User{content: content} ->
-          %BackendMessage{role: :user, content: user_content!(content, resolved, model.profile)}
-
-        %Part.ToolReturn{} = part ->
-          tool_result(part.tool_call_id, part.tool_name, part.content, part.status != :succeeded)
-
-        %Part.Retry{tool_call_id: id} = part when is_binary(id) ->
-          tool_result(id, part.tool_name, part.content, true)
-
-        %Part.Retry{content: content} ->
-          %BackendMessage{role: :user, content: [Content.text(stringify(content))]}
-
-        _ ->
-          fail!({:unsupported, :request_part})
-      end)
-  end
-
-  # One rule for every profile: a response is native when its continuation is
-  # valid and identifies this instance. Anything else is foreign, including a
-  # response without continuation, except plain text without one, which loses
-  # nothing. Tool-call history is encoded by the envelope rule alone, never
-  # revalidated against the current schemas.
-  defp message!(%Message.Response{} = response, resolved, endpoint, model) do
-    continuation = Continuation.validate!(response.continuation)
-
-    case classify(continuation, response, resolved, endpoint, model) do
-      :native ->
-        native_message!(response, continuation, resolved, model)
-
-      :lossless ->
-        portable_message!(response, nil, model)
-
-      _ when model.foreign_history == :portable ->
-        portable_message!(response, continuation, model)
-
-      class ->
-        fail!({:continuation_mismatch, class})
-    end
-  end
-
-  defp message!(_, _, _, _), do: fail!(:invalid_history)
-
-  defp classify(nil, response, _resolved, _endpoint, _model) do
-    if Enum.all?(response.parts, &match?(%Part.Text{}, &1)), do: :lossless, else: :target
-  end
-
-  defp classify(continuation, _response, resolved, endpoint, model) do
-    identity = Continuation.identity(continuation)
-
-    cond do
-      identity["profile"] != to_string(model.profile) or
-        identity["provider"] != to_string(resolved.provider) or
-        identity["model"] != resolved.id or identity["endpoint"] != endpoint ->
-        :target
-
-      identity["routing"] != routing_identity(model) ->
-        :routing
-
-      (identity["reasoning_mode"] != :unbound and
-         identity["reasoning_mode"] != to_string(model.reasoning_mode)) or
-        (identity["reasoning_effort"] != :unbound and
-           identity["reasoning_effort"] != model.reasoning_effort) or
-          (is_boolean(identity["legacy_reasoning"]) and
-             identity["legacy_reasoning"] != reasoning?(resolved)) ->
-        :mode
-
-      true ->
-        :native
-    end
-  end
-
-  # Another model's response, sent as plain text and tool calls. Its reasoning,
-  # signatures and provider metadata only make sense to the model that made it.
-  defp portable_message!(response, continuation, model) do
-    {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
-
-    if calls != [] do
-      unless model.profile in @tool_profiles, do: fail!({:unsupported, :request_part})
-
-      unless is_nil(continuation) or
-               continuation["arguments_codec"] == Envelope.codec(),
-             do: fail!({:unsupported, :tool_history_codec})
-    end
-
-    content =
-      Enum.flat_map(parts, fn
-        %Part.Text{content: text} -> [Content.text(text)]
-        %Part.Thinking{} -> []
-        _ -> fail!({:unsupported, :request_part})
-      end)
-
-    tool_calls =
-      Enum.map(calls, fn call ->
-        # A response without continuation (Test or a custom model) carries
-        # logical arguments without the codec marker; they are wrapped once.
-        arguments =
-          if is_nil(continuation), do: portable_arguments!(call), else: Envelope.encode!(call)
-
-        backend_call!(call, arguments, %{})
-      end)
-
-    content = if content == [] and tool_calls == [], do: [Content.text("")], else: content
-    [%BackendMessage{role: :assistant, content: content, tool_calls: tool_calls}]
-  end
-
-  defp portable_arguments!(call) do
-    case ExAgent.Tool.JSON.normalize(call.args) do
-      {:ok, args} when is_map(args) -> Jason.encode!(%{"arguments" => args})
-      _ -> fail!(:invalid_tool_history)
-    end
-  end
-
-  defp tool_codec!([], _continuation, _model), do: :ok
-
-  defp tool_codec!(_calls, continuation, model) do
-    unless model.profile in @tool_profiles, do: fail!({:unsupported, :request_part})
-
-    unless continuation["arguments_codec"] == Envelope.codec(),
-      do: fail!({:unsupported, :tool_history_codec})
-  end
-
-  defp backend_call!(call, arguments, metadata) do
-    unless is_binary(call.tool_call_id) and call.tool_call_id != "",
-      do: fail!(:missing_tool_call_id)
-
-    Backend.ToolCall.new(call.tool_call_id, call.tool_name, arguments)
-    |> Backend.ToolCall.put_metadata(metadata)
-  end
-
-  # Anthropic and Responses replay provider reasoning from the continuation, the
-  # only authority for signatures and encrypted payloads; visible thinking parts
-  # are not resent.
-  defp native_message!(response, continuation, _resolved, %{profile: profile} = model)
-       when profile in [:anthropic_messages_v1, :openai_responses_v1] do
-    {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
-    tool_codec!(calls, continuation, model)
-
-    content =
-      Enum.flat_map(parts, fn
-        %Part.Text{} = part ->
-          [Content.text(part.content, part.metadata |> metadata!() |> put_if(:id, part.id))]
-
-        %Part.Thinking{} ->
-          []
-
-        _ ->
-          fail!({:unsupported, :request_part})
-      end)
-
-    tool_calls =
-      Enum.map(calls, &backend_call!(&1, Envelope.encode!(&1), metadata!(&1.metadata)))
-
-    # Without `store`, an item lacking encrypted content names nothing the
-    # provider can resolve; it is kept in history but not resent.
-    items =
-      Enum.reject(continuation["reasoning"], fn item ->
-        item["kind"] == "responses_reasoning" and is_nil(item["encrypted_content"])
-      end)
-
-    # Stateless Responses: no response id may become `previous_response_id`.
-    metadata =
-      continuation
-      |> reasoning_metadata()
-      |> metadata!()
-      |> Map.delete(:response_id)
-
-    [
-      %BackendMessage{
-        role: :assistant,
-        content: content,
-        tool_calls: tool_calls,
-        metadata: metadata,
-        reasoning_details:
-          items
-          |> Enum.with_index()
-          |> Enum.map(fn {item, index} -> reasoning_detail(item, index) end)
-      }
-    ]
-  end
-
-  # Gemini signs text, thought and function-call parts. The continuation's
-  # items are the only authority: each names its part, the part's own copy must
-  # agree, and with reasoning the first call must be signed, so stock's dummy
-  # signature never stands in for a lost one. A signature only travels with the
-  # text it was issued for: a text or thought whose content changed since the
-  # response (a capability may rewrite parts) goes unsigned, and unsigned
-  # thoughts are not resent.
-  defp native_message!(response, continuation, _resolved, %{profile: :gemini_v1} = model) do
-    indexed = Enum.with_index(response.parts)
-    signed = gemini_signatures!(continuation["reasoning"], response.parts)
-    signatures = Map.new(signed, fn {index, {signature, _digest}} -> {index, signature} end)
-    first_call_signed!(model, response.parts, signatures, :invalid_history)
-    calls = for {%Part.ToolCall{} = call, _} <- indexed, do: call
-    tool_codec!(calls, continuation, model)
-    intact = fn part, index -> intact_signature(signed[index], part) end
-
-    content =
-      for {%Part.Text{} = part, index} <- indexed do
-        Content.text(part.content, part.metadata |> metadata!() |> signed(intact.(part, index)))
-      end
-
-    thoughts =
-      Enum.flat_map(indexed, fn
-        {%Part.Thinking{} = part, index} ->
-          case intact.(part, index) do
-            nil -> []
-            signature -> [{part.content, signature}]
-          end
-
-        _ ->
-          []
-      end)
-
-    tool_calls =
-      for {%Part.ToolCall{} = call, index} <- indexed do
-        backend_call!(
-          call,
-          Envelope.encode!(call),
-          call.metadata |> metadata!() |> signed(signatures[index])
-        )
-      end
-
-    for {part, _} <- indexed,
-        not match?(%Part.Text{}, part) and not match?(%Part.Thinking{}, part) and
-          not match?(%Part.ToolCall{}, part),
-        do: fail!({:unsupported, :request_part})
-
-    [
-      %BackendMessage{
-        role: :assistant,
-        content: content,
-        tool_calls: tool_calls,
-        metadata: metadata!(continuation["message_metadata"]),
-        reasoning_details:
-          thoughts
-          |> Enum.with_index()
-          |> Enum.map(fn {{text, signature}, index} ->
-            %ReasoningDetails{
-              text: text,
-              signature: signature,
-              encrypted?: true,
-              provider: :google,
-              format: "google-gemini-v1",
-              index: index,
-              provider_data: %{"thought" => true}
-            }
-          end)
-      }
-    ]
-  end
-
-  defp native_message!(response, continuation, resolved, model) do
-    {parts, calls} = Enum.split_with(response.parts, &(not match?(%Part.ToolCall{}, &1)))
-    chat? = model.profile in @chat_profiles
-    reasoning? = model.reasoning_mode == :enabled
-
-    if chat? and not reasoning? and continuation["reasoning_details"] != [],
-      do: fail!({:unsupported, :request_part})
-
-    tool_codec!(calls, continuation, model)
-
-    content =
-      Enum.map(parts, fn
-        %Part.Text{} = part ->
-          Content.text(part.content, part.metadata |> metadata!() |> put_if(:id, part.id))
-
-        %Part.Thinking{} = part ->
-          if chat? and not reasoning?, do: fail!({:unsupported, :request_part})
-
-          Content.thinking(
-            part.content,
-            part.metadata
-            |> metadata!()
-            |> put_if(:id, part.id)
-            |> put_if(:signature, part.signature)
-          )
-
-        _ ->
-          fail!({:unsupported, :request_part})
-      end)
-
-    tool_calls =
-      Enum.map(calls, &backend_call!(&1, Envelope.encode!(&1), metadata!(&1.metadata)))
-
-    [
-      %BackendMessage{
-        role: :assistant,
-        content: content,
-        tool_calls: tool_calls,
-        metadata: metadata!(continuation["message_metadata"]),
-        reasoning_details: Enum.map(continuation["reasoning_details"], &reasoning!(&1, resolved))
-      }
-    ]
-  end
-
-  defp reasoning_metadata(continuation), do: continuation["message_metadata"]
-
-  # Stock keeps a raw copy of a Gemini turn with native call ids, replayed only
-  # with server-side tools; this profile replays from its own items instead.
-  defp message_metadata(%{profile: :gemini_v1}, message),
-    do: Map.delete(message.metadata || %{}, "google_tool_history")
-
-  defp message_metadata(_model, message), do: message.metadata
-
-  defp signed(metadata, nil), do: Map.delete(metadata, :thought_signature)
-  defp signed(metadata, signature), do: Map.put(metadata, :thought_signature, signature)
-
-  defp gemini_signature(%Part.Text{metadata: metadata}),
-    do: (metadata || %{})["thought_signature"]
-
-  defp gemini_signature(%Part.Thinking{signature: signature}), do: signature
-
-  defp gemini_signature(%Part.ToolCall{metadata: metadata}),
-    do: (metadata || %{})["thought_signature"]
-
-  defp gemini_signature(_part), do: nil
-
-  # Text and thought signatures are bound to the content they were issued for;
-  # a function call's arguments are the canonical history, as in every profile.
-  defp gemini_digest(%Part.ToolCall{}), do: nil
-
-  defp gemini_digest(%{content: content}),
-    do: Base.encode16(:crypto.hash(:sha256, content), case: :lower)
-
-  defp intact_signature({signature, nil}, _part), do: signature
-
-  defp intact_signature({signature, digest}, part),
-    do: if(gemini_digest(part) == digest, do: signature)
-
-  defp intact_signature(nil, _part), do: nil
-
-  defp gemini_items!(model, parts) do
-    items =
-      parts
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {part, index} ->
-        case gemini_signature(part) do
-          nil ->
-            []
-
-          signature when is_binary(signature) and signature != "" ->
-            [
-              %{
-                "kind" => "gemini_signature",
-                "part_index" => index,
-                "thought_signature" => signature,
-                "content_sha256" => gemini_digest(part)
-              }
-            ]
-
-          _ ->
-            fail!({:unsupported, :response_part})
-        end
-      end)
-
-    first_call_signed!(
-      model,
-      parts,
-      Map.new(items, &{&1["part_index"], &1["thought_signature"]}),
-      {:unsupported, :response_part}
-    )
-
-    items
-  end
-
-  # Each item names a distinct part of its kind, and every part's own
-  # signature matches. Returns part index => {signature, content digest}.
-  defp gemini_signatures!(items, parts) do
-    parts = List.to_tuple(parts)
-
-    signed =
-      Enum.reduce(items, %{}, fn
-        %{
-          "kind" => "gemini_signature",
-          "part_index" => index,
-          "thought_signature" => signature,
-          "content_sha256" => digest
-        },
-        acc
-        when index < tuple_size(parts) and not is_map_key(acc, index) ->
-          call? = match?(%Part.ToolCall{}, elem(parts, index))
-          unless call? == is_nil(digest), do: fail!(:invalid_history)
-          Map.put(acc, index, {signature, digest})
-
-        _, _ ->
-          fail!(:invalid_history)
-      end)
-
-    for {part, index} <- parts |> Tuple.to_list() |> Enum.with_index(),
-        gemini_signature(part) != elem(Map.get(signed, index, {nil, nil}), 0),
-        do: fail!(:invalid_history)
-
-    signed
-  end
-
-  # Gemini signs the first function call of a reasoning turn; without it stock
-  # would send its validator-skipping dummy.
-  defp first_call_signed!(%{reasoning_mode: :enabled}, parts, signatures, reason) do
-    case Enum.find_index(parts, &match?(%Part.ToolCall{}, &1)) do
-      nil -> :ok
-      index -> unless is_binary(signatures[index]), do: fail!(reason)
-    end
-  end
-
-  defp first_call_signed!(_model, _parts, _signatures, _reason), do: :ok
-
-  defp reasoning_detail(%{"kind" => "anthropic_thinking"} = item, index) do
-    %ReasoningDetails{
-      text: item["text"],
-      signature: item["signature"],
-      encrypted?: item["signature"] != nil,
-      provider: :anthropic,
-      format: "anthropic-thinking-v1",
-      index: index,
-      provider_data: %{"type" => "thinking"}
-    }
-  end
-
-  defp reasoning_detail(%{"kind" => "anthropic_redacted", "data" => data}, index) do
-    %ReasoningDetails{
-      text: nil,
-      signature: nil,
-      encrypted?: true,
-      provider: :anthropic,
-      format: "anthropic-thinking-v1",
-      index: index,
-      provider_data: %{"type" => "redacted_thinking", "data" => data}
-    }
-  end
-
-  defp reasoning_detail(%{"kind" => "responses_reasoning"} = item, index) do
-    %ReasoningDetails{
-      text: nil,
-      signature: item["encrypted_content"],
-      encrypted?: item["encrypted_content"] != nil,
-      provider: :openai,
-      format: "openai-responses-v1",
-      index: index,
-      provider_data: %{"id" => item["id"], "type" => "reasoning", "summary" => item["summary"]}
-    }
-  end
-
-  defp reasoning_detail(_item, _index), do: fail!({:unsupported, :request_part})
-
-  defp text_content!(text) when is_binary(text), do: [Content.text(text)]
-  defp text_content!(_), do: fail!({:unsupported, :request_part})
-  defp user_content!(text, _, _) when is_binary(text), do: [Content.text(text)]
-
-  defp user_content!(parts, resolved, profile) when is_list(parts) do
-    Enum.map(parts, fn part ->
-      part = Continuation.metadata!(part)
-
-      case part do
-        %{"type" => "text", "text" => text} when is_binary(text) and map_size(part) == 2 ->
-          Content.text(text)
-
-        %{"type" => "image_url", "url" => url} when is_binary(url) and map_size(part) == 2 ->
-          image_allowed!(resolved)
-
-          case URI.parse(url).scheme do
-            scheme when scheme in ["http", "https"] -> Content.image_url(url)
-            "data" -> data_image!(url)
-            _ -> fail!(:invalid_image_url)
-          end
-
-        %{"type" => "image", "data" => data, "media_type" => media}
-        when is_binary(data) and is_binary(media) and map_size(part) == 3 ->
-          image_allowed!(resolved)
-
-          case Base.decode64(data) do
-            {:ok, bytes} -> Content.image(bytes, media)
-            :error -> fail!(:invalid_image_data)
-          end
-
-        %{"type" => "file", "data" => data, "media_type" => media} = file
-        when is_binary(data) and is_binary(media) ->
-          {filename, rest} = Map.pop(file, "filename", "document.pdf")
-
-          unless map_size(rest) == 3 and is_binary(filename),
-            do: fail!({:unsupported, :request_part})
-
-          document_allowed!(resolved, profile, media)
-
-          case Base.decode64(data) do
-            {:ok, bytes} -> Content.file(bytes, filename, media)
-            :error -> fail!(:invalid_file_data)
-          end
-
-        _ ->
-          fail!({:unsupported, :request_part})
-      end
-    end)
-  end
-
-  defp user_content!(_, _, _), do: fail!({:unsupported, :request_part})
-
-  # Stock sends an `image_url` as a URL source, and Anthropic rejects `data:` URLs
-  # there (HTTP 400). Inline bytes take each provider's native form instead
-  # (OpenAI Chat and Responses send the same data URL back).
-  defp data_image!("data:" <> rest) do
-    with [meta, payload] <- String.split(rest, ",", parts: 2),
-         [media | params] <- String.split(meta, ";"),
-         true <- String.starts_with?(media, "image/") and List.last(params) == "base64",
-         {:ok, bytes} <- Base.decode64(payload, ignore: :whitespace, padding: false) do
-      Content.image(bytes, media)
-    else
-      _ -> fail!(:invalid_image_url)
-    end
-  end
-
-  defp data_image!(_url), do: fail!(:invalid_image_url)
-
-  # Transports whose stock ReqLLM encoding sends documents: OpenRouter, Anthropic,
-  # Google and OpenAI Responses (`input_file`). OpenAI Chat and most
-  # OpenAI-compatible transports accept only image attachments.
-  @document_providers [:openrouter, :anthropic, :google]
-
-  defp document_allowed!(resolved, profile, media) do
-    unless media == "application/pdf" and document_transport?(resolved.provider, profile) and
-             :pdf in ((resolved.modalities || %{})[:input] || []),
-           do: fail!({:unsupported, :modality})
-  end
-
-  defp document_transport?(:openai, profile), do: profile == :openai_responses_v1
-  defp document_transport?(provider, _profile), do: provider in @document_providers
-
-  defp image_allowed!(resolved) do
-    unless :image in ((resolved.modalities || %{})[:input] || []),
-      do: fail!({:unsupported, :modality})
-  end
-
-  defp tool_result(id, name, content, error?) do
-    %BackendMessage{
-      role: :tool,
-      tool_call_id: id,
-      name: name,
-      content: [Content.text(stringify(content))],
-      metadata: %{is_error: error?}
-    }
-  end
-
-  defp stringify(text) when is_binary(text), do: text
-
-  defp stringify(data) do
-    encoded = Jason.encode!(data)
-
-    case String.trim_leading(encoded) do
-      <<?", _::binary>> -> Jason.decode!(encoded)
-      _ -> encoded
-    end
-  end
-
   # --- response projection ---------------------------------------------------
 
   defp response!(response, resolved, endpoint, model, output_mode, streamed?) do
@@ -2195,7 +1632,7 @@ defmodule ExAgent.Models.ReqLLM do
 
     items =
       if model.profile == :gemini_v1,
-        do: gemini_items!(model, parts ++ calls),
+        do: HistoryCodec.gemini_items!(parts ++ calls, model.reasoning_mode),
         else: items
 
     continuation = %{
@@ -2222,6 +1659,13 @@ defmodule ExAgent.Models.ReqLLM do
       continuation: Continuation.validate!(continuation)
     )
   end
+
+  # Stock keeps a raw copy of a Gemini turn with native call ids, replayed only
+  # with server-side tools; this profile replays from its own items instead.
+  defp message_metadata(%{profile: :gemini_v1}, message),
+    do: Map.delete(message.metadata || %{}, "google_tool_history")
+
+  defp message_metadata(_model, message), do: message.metadata
 
   # Stock fills counters a provider omitted with zero, so a dimension is
   # available only with evidence: the `usage_reported` flag stock sets
@@ -2624,41 +2068,6 @@ defmodule ExAgent.Models.ReqLLM do
       "provider_data" => Continuation.metadata!(detail.provider_data)
     }
   end
-
-  defp reasoning!(data, resolved) do
-    provider =
-      Enum.find(
-        [nil, resolved.provider, :openai, :anthropic, :google, :openrouter, :unknown],
-        fn value -> if(value, do: to_string(value)) == data["provider"] end
-      )
-
-    if data["provider"] && is_nil(provider), do: fail!(:invalid_reasoning_provider)
-
-    %ReasoningDetails{
-      text: data["text"],
-      signature: data["signature"],
-      encrypted?: data["encrypted"],
-      provider: provider,
-      format: data["format"],
-      index: data["index"],
-      provider_data: data["provider_data"]
-    }
-  end
-
-  @metadata_keys ~w(response_id signature thought_signature id encrypted? redacted data is_error phase)a
-  defp metadata!(data) do
-    data = Continuation.metadata!(data)
-
-    Enum.reduce(@metadata_keys, data, fn key, acc ->
-      case Map.pop(acc, Atom.to_string(key)) do
-        {nil, _} -> acc
-        {value, rest} -> Map.put(rest, key, value)
-      end
-    end)
-  end
-
-  defp put_if(map, _, nil), do: map
-  defp put_if(map, key, value), do: Map.put(map, key, value)
 
   defp safe_error(%Backend.Error.API.Timeout{kind: :total}, provider),
     do: %RequestError{provider: provider, reason: {:timeout, :total}}

@@ -534,6 +534,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `ExAgent.ModelRequestParameters`: el contrato de cada petición (tools, output, `final_step`, `deadline`, `idempotency_key`, `tool_call_deltas`).
 - `ExAgent.ModelProfile`: las capacidades declaradas que el core negocia.
 - `ExAgent.Models.ReqLLM`: el único adapter general, sobre `generate_text/3` y `stream_text/3`+`process_stream/2` públicos.
+- `Models.ReqLLM.HistoryCodec` (privado) proyecta el historial v1–v5 a `ReqLLM.Context` antes del IO. La lectura y la escritura comparten la comprobación de firmas Gemini.
 - `Models.ReqLLMEnvelope` (privado): el sobre `{"arguments": …}`, el subset de schema y el codec `exagent.arguments/1`.
 - `Models.ReqLLMBuffered` y `Models.ReqLLMStream` (privados): guardian+worker que poseen el IO y aplican los plazos y los límites.
 - `Models.ReqLLMPromptCache` y `Models.RetryAfter` (privados): `prompt_cache` y el parseo de `Retry-After`.

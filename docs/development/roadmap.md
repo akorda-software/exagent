@@ -803,6 +803,8 @@ la lista de ficheros de los metadatos de Hex en tmpfs.
 
 ### K7. Modelos multiproveedor — hecho, K7.1–K7.6 (2026-11-24) y K7.6b (2026-11-25)
 
+- **Auditoría, ola 4.** `ReqLLM.HistoryCodec` reconstruye el contexto stock desde historiales v1–v5. `req_llm_history_codec_test.exs` comprueba sin transporte identidad de endpoint, firmas y sobre R1.2.
+
 Propuesta: [specs/K7-models.md](specs/K7-models.md), con las decisiones del
 coordinador (credenciales del entorno solo en la forma de una línea, reasoning
 resuelto y explícito, Gemini solo si pasa sus fixtures, límites del stream sin
