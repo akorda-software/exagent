@@ -128,7 +128,7 @@ defmodule ExAgent.Compaction.Projection do
   # Return the length of the prefix that stays before the summary and the
   # absolute positions it replaces. A single summary cannot span a group that
   # carries both original instructions and conversation without moving facts.
-  def summary_window(messages, keep, preserve_signed_prefix \\ false) do
+  def summary_window(messages, keep, preserve_signed_prefix \\ false, pin_user_run \\ nil) do
     with {:ok, groups} <- groups(messages) do
       count = length(messages)
       newest_first = Enum.reverse(groups)
@@ -144,7 +144,11 @@ defmodule ExAgent.Compaction.Projection do
           start = stop - length(group)
 
           cond do
-            not user_seen? and Enum.any?(group, &user_message?/1) ->
+            Enum.any?(
+              group,
+              &(user_message?(&1) and
+                    (not user_seen? or (pin_user_run != nil and &1.run_id == pin_user_run)))
+            ) ->
               {:cont, {start, true, indices}}
 
             Enum.any?(group, &instructions?/1) ->

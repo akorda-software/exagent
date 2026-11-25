@@ -8,6 +8,16 @@ defmodule ExAgent.ContinuationRuntimeTest do
   alias ExAgent.Coordination.Composition
   alias ExAgent.Message.{Part, Response}
 
+  defmodule RequestEffect do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    def before_model_request(cap, request, _) do
+      send(cap.owner, :request_hook)
+      {:ok, request}
+    end
+  end
+
   defmodule EffectiveArgs do
     use ExAgent.Capability
     defstruct [:args, :call_id]
@@ -844,32 +854,30 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_received :effect
   end
 
-  test "a refusal before Frame3's first intent releases its claim and resumes once quota is available",
+  test "a refusal before Frame3's first intent cannot replay host preparation",
        %{store: store} do
     name = __MODULE__.FirstRequestQuota
     start_supervised!({ExAgent.RateLimiter, name: name, limits: %{"test" => [tpm: 1]}})
-    agent = %{agent(self()) | rate_limiter: name}
+    agent = %{agent(self()) | rate_limiter: name, capabilities: [%RequestEffect{owner: self()}]}
     opts = [continuation: config(store)]
 
     assert {:error, %{reason: {:rate_limited, "test", :infinity}, partial: partial}} =
              ExAgent.run(agent, "save", opts)
 
     assert partial.request_count == 0
-    assert {:ok, %{status: :ready, record: record}} = Continuation.get(store, "conversation")
+    assert_received :request_hook
+    assert {:ok, %{status: :claimed, record: record}} = Continuation.get(store, "conversation")
     assert record["revision"] == partial.continuation.revision
     assert record["execution"]["effects"] == %{}
-    assert record["execution"]["owner_id"] == nil
-    assert record["execution"]["progress"]["active_budget"]["reserved_ms"] == nil
     refute_received :model_first
     :ok = stop_supervised(name)
     start_supervised!({ExAgent.RateLimiter, name: name, limits: %{"test" => [tpm: 100_000]}})
 
-    assert {:ok, %{status: :succeeded, output: "done"}} =
+    assert {:error, %{reason: :continuation_conflict}} =
              ExAgent.resume(agent, partial.continuation, opts)
 
-    assert_received :model_first
+    refute_received :request_hook
     refute_received :model_first
-    assert_received :effect
     refute_received :effect
   end
 

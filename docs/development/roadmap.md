@@ -38,6 +38,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `server_history_page_test.exs`, HTML de ambos estados del guardrail en el
   host Phoenix generado y `history_remount_probe.exs` con ocho lectores.
   El histórico durable de valores finales aceptados queda en el host.
+- **Revisión del runtime vivo (ola 6).** Frame3 conserva el claim al rechazar admisión. Frame10/11 ligan la causa al nodo, intento y propietario. La opción de overflow se comprueba en la admisión durable. Los tests offline de contexto, continuación y Flow verifican uso de Gemini/Fallback, diagnóstico de stream, steering y cierre de paso. Pendiente la cualificación de overflow ante proveedores reales.
 
 - **Ventana de contexto del proveedor (ola 5).** Error tipado y recuperación
   opcional de un solo reintento en runs vivos. Fixtures offline de OpenAI,

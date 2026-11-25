@@ -74,6 +74,70 @@ defmodule ExAgent.FlowRuntimeTest do
     }
   end
 
+  test "admission refusals carry the leaf's current attempt to the writer" do
+    owner = self()
+
+    writer =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", from, message} ->
+            send(owner, {:refusal, message})
+            GenServer.reply(from, :ok)
+        end
+      end)
+
+    leaf = %{
+      continuation: writer,
+      continuation_version: 11,
+      attempt_id: "attempt",
+      run_id: "node"
+    }
+
+    assert :ok = ExAgent.Continuation.Writer.reject_request(leaf, :deadline_exceeded)
+    assert_received {:refusal, {:reject_request, "attempt", "node", :deadline_exceeded}}
+  end
+
+  test "only the registered active owner can certify admission for its node and attempt" do
+    alias ExAgent.Continuation.Writer
+    attempt = "current"
+    link = fn step -> %{"link" => %{"kind" => "step", "step_id" => step}} end
+    children = %{"a" => link.("A"), "b" => link.("B")}
+    worker = %{pid: self(), done: false, down: false}
+    key = {attempt, "branch:A", nil, nil, :branch}
+
+    for version <- [10, 11] do
+      frame = %{"frame_version" => version, "children" => children}
+      nodes = Map.new(children, fn {id, _} -> {id, %{state: %{attempt_id: attempt}}} end)
+
+      state = %{
+        record: %{
+          "execution" => %{
+            "state" => "claimed",
+            "attempt_id" => attempt,
+            "progress" => %{"runtime" => frame}
+          }
+        },
+        checkpoint: %{pending: nil},
+        nodes: nodes,
+        owner: self(),
+        workers: %{key => worker}
+      }
+
+      other = Process.whereis(:init)
+      invalid = [{"a", "stale", self()}, {"a", attempt, other}, {"absent", attempt, self()}]
+      invalid = if version == 11, do: [{"b", attempt, self()} | invalid], else: invalid
+
+      for {id, token, pid} <- invalid do
+        assert {:reply, {:error, :invalid_continuation_worker}, ^state} =
+                 Writer.handle_call(
+                   {:reject_request, token, id, :deadline_exceeded},
+                   {pid, make_ref()},
+                   state
+                 )
+      end
+    end
+  end
+
   for module <- [Composition, Flow] do
     @tag workflow: module
     test "#{inspect(module)} certifies a declared deferral rejection before tool intent",
@@ -117,8 +181,23 @@ defmodule ExAgent.FlowRuntimeTest do
 
       kind = if module == Flow, do: :parallel, else: :sequence
 
+      owner = self()
+
+      first =
+        agent([
+          fn ->
+            send(owner, :first_dispatch)
+            "done"
+          end
+        ])
+
       workflow =
-        module.new(kind: kind, id: "overflow", version: "1", steps: [branch("leaf", leaf)])
+        module.new(
+          kind: kind,
+          id: "overflow",
+          version: "1",
+          steps: [branch("first", first), branch("leaf", leaf)]
+        )
 
       assert {:error,
               %{
@@ -126,6 +205,9 @@ defmodule ExAgent.FlowRuntimeTest do
                 partial: %{request_count: 0}
               }} =
                module.run(workflow, "go", continuation: c.config)
+
+      refute_received :first_dispatch
+      assert {:error, :not_found} = Continuation.get(c.store, "flow")
     end
 
     @tag workflow: module, tmp_dir: true

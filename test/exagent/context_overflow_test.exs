@@ -48,7 +48,8 @@ defmodule ExAgent.ContextOverflowTest do
                "code" => 400,
                "type" => "invalid_request_error",
                "status" => "INVALID_ARGUMENT",
-               "message" => "invalid max_tokens"
+               "message" =>
+                 "Invalid schema: 'input token count exceeds the maximum number of tokens' is not a field."
              }, :model_request_failed}
           ] do
         server =
@@ -115,6 +116,9 @@ defmodule ExAgent.ContextOverflowTest do
              model: next
            }}
 
+        callback when is_function(callback, 1) ->
+          {:ok, callback.(messages), next}
+
         response ->
           {:ok, response, next}
       end
@@ -127,7 +131,16 @@ defmodule ExAgent.ContextOverflowTest do
 
           [
             event,
-            {:error, %RequestError{provider: :test, status: 400, reason: :context_overflow}}
+            {:error,
+             %RequestError{
+               provider: :test,
+               status: 400,
+               reason: :context_overflow,
+               partial_response: %Response{
+                 parts: [],
+                 usage: %Usage{input_tokens: 3, output_tokens: nil}
+               }
+             }}
           ]
 
         _ ->
@@ -155,6 +168,166 @@ defmodule ExAgent.ContextOverflowTest do
     }
 
   defp agent(items, opts), do: ExAgent.new([model: %Script{owner: self(), items: items}] ++ opts)
+
+  test "Gemini rejection settles the reported total and qualifies sparse dimensions" do
+    detail = %{
+      "status" => "INVALID_ARGUMENT",
+      "message" => "The input token count (40) exceeds the maximum number of tokens allowed (18)."
+    }
+
+    classify = fn report ->
+      {:context_overflow, partial} =
+        ReqLLM.ContextOverflow.classify(
+          %{status: 400, response_body: Map.put(detail, "usageMetadata", report)},
+          :google
+        )
+
+      partial.usage
+    end
+
+    counts = %{
+      "promptTokenCount" => 11,
+      "candidatesTokenCount" => 7,
+      "thoughtsTokenCount" => 3,
+      "cachedContentTokenCount" => 4,
+      "totalTokenCount" => 21
+    }
+
+    report = classify.(counts)
+
+    assert %{input_tokens: 11, output_tokens: 10, reasoning_tokens: 3, cache_read_tokens: 4} ==
+             Usage.available_measurements(report)
+
+    sparse = classify.(Map.take(counts, ["candidatesTokenCount", "totalTokenCount"]))
+    assert sparse.output_tokens == 7 and sparse.input_tokens == nil
+    assert sparse.accounting["availability"]["output"] == "partial"
+    assert Usage.available_measurements(sparse) == %{}
+
+    start_supervised!(
+      {ExAgent.RateLimiter,
+       name: __MODULE__,
+       clock: fn -> 0 end,
+       limits: %{"fixture" => [tpm: 1000, default_output_tokens: 1]}}
+    )
+
+    assert {:error, %{partial: %{request_count: 1}}} =
+             ExAgent.run(agent([{:error, sparse}], rate_limiter: __MODULE__), "now")
+
+    deadline = System.monotonic_time(:millisecond) + 1000
+
+    assert {:error, {:rate_limited, "fixture", 60_000}} =
+             ExAgent.RateLimiter.reserve(__MODULE__, {"fixture", "script"}, 980, 0, deadline)
+
+    assert {:ok, permit} =
+             ExAgent.RateLimiter.reserve(__MODULE__, {"fixture", "script"}, 979, 0, deadline)
+
+    ExAgent.RateLimiter.finish(permit, :unused)
+  end
+
+  test "nested fallback routes usage-only rejections and accounts every leaf once" do
+    primary = agent([{:error, %Usage{input_tokens: 17, output_tokens: nil}}], []).model
+    next = agent([{:error, %Usage{input_tokens: 4, output_tokens: 0}}], []).model
+    backup = agent([answer()], []).model
+    group = fn models -> Fallback.new(models: models, retry_statuses: [400], max_retries: 0) end
+
+    for stream <- [false, true] do
+      model = group.([group.([primary, next]), backup])
+
+      assert {:ok, %{output: "done", request_count: 1, usage: usage, usage_status: :partial}} =
+               ExAgent.run(ExAgent.new(model: model), "go", stream_text: stream)
+
+      assert {usage.input_tokens, usage.output_tokens} == {26, 2}
+      assert usage.accounting["availability"]["input"] == "available"
+      assert usage.accounting["availability"]["output"] == "partial"
+    end
+  end
+
+  test "a refused backup keeps the preceding leaf's bill" do
+    start_supervised!({ExAgent.RateLimiter, name: __MODULE__, limits: %{"test" => [tpm: 1]}})
+    primary = agent([{:error, %Usage{input_tokens: 17, output_tokens: nil}}], []).model
+
+    group =
+      Fallback.new(
+        models: [primary, %ExAgent.Models.Test{label: "backup"}],
+        max_retries: 0,
+        retry_statuses: [400]
+      )
+
+    for stream <- [false, true] do
+      assert {:error, %{reason: {:rate_limited, "test", :infinity}, partial: partial}} =
+               ExAgent.run(ExAgent.new(model: group, rate_limiter: __MODULE__), "go",
+                 stream_text: stream
+               )
+
+      assert partial.request_count == 1
+      assert {partial.usage.input_tokens, partial.usage.output_tokens} == {17, nil}
+    end
+  end
+
+  test "a steered run clears a subsequent tool result while preserving its signed prefix" do
+    owner = self()
+    handle_opts = [on_steering: fn h -> send(owner, {:handle, h}) end]
+
+    read =
+      Tool.new(
+        name: "read",
+        parameters_json_schema: %{"type" => "object"},
+        call: fn _, _ -> String.duplicate("data ", 500) end
+      )
+
+    call = fn id ->
+      %Response{
+        parts: [%Part.ToolCall{tool_name: "read", tool_call_id: id, args: %{}}],
+        finish_reason: :tool_calls
+      }
+    end
+
+    first = fn _ ->
+      send(owner, {:first, self()})
+
+      receive do
+        :release ->
+          response = call.("a")
+
+          %{
+            response
+            | parts: [%Part.Thinking{content: "reason", signature: "signature"} | response.parts]
+          }
+      end
+    end
+
+    agent =
+      agent([first, call.("b"), {:error, nil}, answer()],
+        tools: [read],
+        context_overflow: policy()
+      )
+
+    run = Task.async(fn -> ExAgent.run(agent, "go", handle_opts) end)
+    assert_receive {:handle, handle}, 5000
+    assert_receive {:first, pid}, 5000
+    correction = Task.async(fn -> ExAgent.Steering.correct(handle, "narrow the search") end)
+    await_correction(handle.pid, System.monotonic_time(:millisecond) + 5000)
+    send(pid, :release)
+    assert {:ok, %{step: 2}} = Task.await(correction)
+    assert {:ok, %{request_count: 4, output: "done"}} = Task.await(run)
+    assert_receive {:sent, 3, retry}
+
+    assert for(%Part.User{content: text} <- Message.parts(retry), do: text) == [
+             "go",
+             "narrow the search"
+           ]
+
+    assert for(%Part.ToolReturn{content: text} <- Message.parts(retry), do: text) ==
+             [String.duplicate("data ", 500), "[Earlier tool result cleared]"]
+  end
+
+  defp await_correction(pid, deadline) do
+    if :sys.get_state(pid).pending == [] do
+      assert System.monotonic_time(:millisecond) < deadline
+      Process.sleep(1)
+      await_correction(pid, deadline)
+    end
+  end
 
   for stream <- [false, true] do
     @tag stream: stream
@@ -325,8 +498,14 @@ defmodule ExAgent.ContextOverflowTest do
       assert {:error,
               %{
                 reason: {:model_request_failed, %RequestError{reason: :context_overflow}},
-                partial: %{request_count: 1}
+                partial: %{request_count: 1, pending_response: pending}
               }} = List.last(events)
+
+      assert pending.usage.input_tokens == 3
+      if type == :text_delta, do: assert([%Part.Text{content: "first"}] = pending.parts)
+
+      if type == :thinking_delta,
+        do: assert(Enum.any?(pending.parts, &match?(%Part.Thinking{content: "thought"}, &1)))
     end
   end
 
@@ -397,7 +576,18 @@ defmodule ExAgent.ContextOverflowTest do
              ExAgent.run(agent([answer()], context_overflow: policy()), "go", continuation: cfg)
 
     refute_received {:sent, _, _}
-    assert {:ok, record} = ExAgent.Store.load_record(store, :agent, "root")
-    assert record["execution"]["effects"] == %{}
+    assert {:error, :not_found} = ExAgent.Store.load_record(store, :agent, "root")
+    child = agent([answer()], context_overflow: policy())
+
+    delegate =
+      ExAgent.Coordination.delegation_tool(child,
+        continuation: Map.take(cfg, [:definition, :policy, :model_ref, :model_codec])
+      )
+
+    assert {:error, %{reason: {:unsupported, :context_overflow_recovery}}} =
+             ExAgent.run(agent([answer()], tools: [delegate]), "go", continuation: cfg)
+
+    refute_received {:sent, _, _}
+    assert {:error, :not_found} = ExAgent.Store.load_record(store, :agent, "root")
   end
 end

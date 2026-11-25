@@ -450,10 +450,11 @@ agent = ExAgent.new(
 
 For long text conversations, pass `{ExAgent.Compaction.Summary, opts}` with a
 trusted `:summarize` callback, `threshold_tokens: 0` and a short recent window.
-Set `preserve_signed_prefix: true` when using provider reasoning signatures.
 The retry works from the request already shaped by capabilities. It retains
-tool selection, guardrail decisions and the actual user turn, including
-subsequent plan or final-step reminders. If the active user request cannot
+tool selection, guardrail decisions, signed prefixes, the active prompt and
+accepted steering batches. Later unsigned tool results remain eligible for
+editing. The retry also preserves trailing plan and final-step reminders.
+If the active user request cannot
 be identified, or the projection saves zero estimated tokens, the original
 error ends the run. A second overflow also ends the run. An enabled policy
 handles this error directly, ahead of capability model-error recovery.
@@ -469,7 +470,12 @@ canonical history and retain the run-wide limit of one recovery.
 Fallback applies its configured per-candidate policy first. With the default
 statuses, an HTTP 400 reaches the compactor immediately. If the group is
 configured to route HTTP 400, another candidate can answer before compaction.
-The smaller request uses the group's ordinary candidate selection.
+A rejection carrying only usage is eligible for that route. Its reported
+dimensions contribute to the group total once. Gemini output includes
+reported candidate and thinking tokens, with cache reads recorded separately.
+An explicit provider total can settle the rejected leaf's TPM reservation
+even when individual dimensions are missing. The smaller request uses the
+group's ordinary candidate selection.
 
 In streaming, the first text, thinking or tool-argument fragment commits that
 request. A subsequent rejection preserves its partial output and ends the run.
@@ -479,7 +485,9 @@ attempt emits `[:exagent, :compaction, :stop]` with its status and reason.
 
 Frame3 rejects the configured policy with `{:unsupported, :context_overflow_recovery}`.
 Composition and Flow return `{:unsupported, :composition_request_projection}`.
-The durable leaf rejects the policy before its first model or tool dispatch.
+The root checks every declared step before opening or claiming the workflow,
+including unselected branches. A dynamically loaded delegate is checked as
+soon as its definition becomes available.
 
 ### Estimating and summarizing context
 

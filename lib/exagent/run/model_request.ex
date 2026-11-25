@@ -665,12 +665,21 @@ defmodule ExAgent.Run.ModelRequest do
 
   def request_failed(
         %{params: %{rate_admission: gate}} = state,
-        %ExAgent.RequestError{provider: :rate_limiter, reason: reason, model: model}
+        %ExAgent.RequestError{provider: :rate_limiter, reason: reason, model: model} = error
       )
       when not is_nil(gate) do
-    if is_struct(model),
-      do: Run.fail(%{state | model: model}, reason),
-      else: Run.fail(state, reason)
+    # A later Fallback candidate can be denied after an earlier leaf reported usage.
+    if match?(%Response{usage: %Usage{}}, error.partial_response) do
+      ExecutionScope.record_usage(
+        state.execution_scope,
+        state.model_request_id,
+        error.partial_response.usage,
+        true
+      )
+    end
+
+    state = if is_struct(model), do: %{state | model: model}, else: state
+    Run.fail(state, reason)
   end
 
   def request_failed(state, %ExAgent.RequestError{} = reason) do
@@ -687,7 +696,12 @@ defmodule ExAgent.Run.ModelRequest do
 
     case reason.partial_response do
       %Response{} = raw ->
-        # The adapter's partial response replaces the provisional request snapshot.
+        # A terminal bill can arrive without echoing the delivered stream.
+        raw =
+          if raw.parts == [] and raw.payload_omitted == nil and state.pending_response,
+            do: %{raw | parts: state.pending_response.parts},
+            else: raw
+
         {bounded_usage, usage_error} = Retention.usage(raw.usage)
 
         response =

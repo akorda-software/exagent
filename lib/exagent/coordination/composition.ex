@@ -66,7 +66,8 @@ defmodule ExAgent.Coordination.Composition do
   def run(definition, input, opts \\ [])
 
   def run(%__MODULE__{} = definition, input, opts) do
-    with identity = binding(definition),
+    with :ok <- check_overflow(definition),
+         identity = binding(definition),
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]) do
       root_opts = Keyword.get(opts, :root_options, [])
@@ -117,7 +118,8 @@ defmodule ExAgent.Coordination.Composition do
   def resume(definition, reference, opts \\ [])
 
   def resume(%__MODULE__{} = definition, reference, opts) do
-    with identity = binding(definition),
+    with :ok <- check_overflow(definition),
+         identity = binding(definition),
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]),
          bound =
@@ -329,6 +331,16 @@ defmodule ExAgent.Coordination.Composition do
       end
     end)
   end
+
+  # Scan declarations before binding: binding can evaluate capability packages.
+  @doc false
+  def check_overflow(%{steps: steps}) when is_list(steps) do
+    if Enum.any?(steps, &match?(%{agent: %ExAgent{context_overflow: p}} when not is_nil(p), &1)),
+      do: {:error, {:unsupported, :composition_request_projection}},
+      else: :ok
+  end
+
+  def check_overflow(_), do: :ok
 
   defp check!(true, _path), do: :ok
   defp check!(false, path), do: raise(ArgumentError, "invalid workflow #{path}")

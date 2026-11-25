@@ -397,6 +397,10 @@ An invalid value gives `:invalid_prompt`, excess bytes give
 `:queue_full`, each in an error tuple. An interrupted application can return
 `:result_unconfirmed`. Check events and history before resubmitting.
 
+Overflow recovery keeps accepted corrections in the projected history across
+subsequent tool rounds. A terminal usage report after streamed content
+preserves the bounded text and thinking in `RunError.partial.pending_response`.
+
 Direct runs and streams can pass `on_steering: fn handle -> send(ui, {:steering, handle}) end`.
 Call `ExAgent.Steering.correct(handle, text)` from an independent process.
 Keep enumerating the stream while awaiting the receipt. In delegation, each

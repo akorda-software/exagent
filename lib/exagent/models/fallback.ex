@@ -28,7 +28,9 @@ defmodule ExAgent.Models.Fallback do
   failures that returned no output are retried or fall back:
 
     * `ExAgent.RequestError` with an HTTP status in `:retry_statuses` (default
-      408, 429, 500, 502, 503, 504 and 529) and no partial response;
+      408, 429, 500, 502, 503, 504 and 529), with no partial response or
+      a report carrying only usage. Reported counters are accumulated across
+      dispatched attempts;
     * with `retry_transport: true`, also connection failures, a timeout
       waiting for the first stream event, and total timeouts. The provider may already
       have processed (and billed) such a request, so this is opt-in.
@@ -186,8 +188,8 @@ defmodule ExAgent.Models.Fallback do
       end
     end)
     |> case do
-      {:ok, index, child, response, {current, _}, partial?} ->
-        {:ok, response_coverage(response, partial?), put_model(current, index, child)}
+      {:ok, index, child, response, {current, _}, previous} ->
+        {:ok, response_coverage(response, previous), put_model(current, index, child)}
 
       error ->
         error
@@ -391,7 +393,7 @@ defmodule ExAgent.Models.Fallback do
 
       {:error, _} = error ->
         if fits_deadline?(0, params.deadline),
-          do: terminal_error(error, current),
+          do: terminal_error(undispatched_error(error, previous_usage(last_error)), current),
           else: expired_attempt(last_error, current)
     end
   end
@@ -417,15 +419,15 @@ defmodule ExAgent.Models.Fallback do
         expired_attempt(last_error, current)
 
       {:ok, child, result} ->
-        {:ok, index, child, result, current, last_error != nil}
+        {:ok, index, child, result, current, previous_usage(last_error)}
 
       {:terminal_error, reason} ->
-        error = error_coverage({:error, reason}, last_error != nil)
+        error = error_coverage({:error, reason}, previous_usage(last_error))
         {_, updated} = adopt_error(current, index, error)
         terminal_error(error, updated)
 
       {:error, reason} = error ->
-        error = error_coverage(error, last_error != nil)
+        error = error_coverage(error, previous_usage(last_error))
         {update, current} = adopt_error(current, index, error)
 
         with :ok <- update,
@@ -499,6 +501,22 @@ defmodule ExAgent.Models.Fallback do
        when is_integer(status),
        do: status in model.retry_statuses
 
+  defp retryable?(
+         %RequestError{
+           partial_response: %Response{
+             parts: [],
+             payload_omitted: nil,
+             continuation: nil,
+             finish_reason: nil,
+             usage: %Usage{} = usage
+           },
+           status: status
+         },
+         model
+       )
+       when is_integer(status),
+       do: status in model.retry_statuses and Usage.validate(usage) == :ok
+
   defp retryable?(%RequestError{partial_response: nil, status: nil} = error, model),
     do: model.retry_transport and (error.transport != nil or error.reason == {:timeout, :total})
 
@@ -550,19 +568,55 @@ defmodule ExAgent.Models.Fallback do
 
   defp public_result(result), do: result
 
-  defp response_coverage(%Response{} = response, partial?),
-    do: %{response | usage: usage_coverage(response.usage, partial?)}
+  defp previous_usage(nil), do: nil
+
+  defp previous_usage(
+         {:error, %RequestError{partial_response: %Response{usage: %Usage{} = usage}}}
+       ),
+       do: usage
+
+  defp previous_usage(_), do: :unknown
+
+  defp response_coverage(%Response{} = response, previous),
+    do: %{response | usage: usage_coverage(response.usage, previous)}
+
+  defp undispatched_error({:error, reason}, %Usage{} = previous) do
+    reason = RequestError.wrap(reason)
+    {:error, %{reason | partial_response: %Response{parts: [], usage: previous}}}
+  end
+
+  defp undispatched_error(error, _), do: error
+
+  defp error_coverage(
+         {:error, %RequestError{provider: :rate_limiter, partial_response: nil}} = error,
+         previous
+       ),
+       do: undispatched_error(error, previous)
 
   defp error_coverage(
          {:error, %RequestError{partial_response: %Response{} = response} = reason},
-         true
+         previous
        ),
-       do: {:error, %{reason | partial_response: response_coverage(response, true)}}
+       do: {:error, %{reason | partial_response: response_coverage(response, previous)}}
+
+  defp error_coverage(
+         {:error, %RequestError{partial_response: nil} = reason},
+         %Usage{} = previous
+       ),
+       do:
+         {:error,
+          %{reason | partial_response: %Response{parts: [], usage: Usage.partial(previous)}}}
 
   defp error_coverage(error, _), do: error
 
-  defp usage_coverage(%Usage{} = usage, true) do
+  defp usage_coverage(%Usage{} = usage, :unknown) do
     if Usage.validate(usage) == :ok, do: Usage.partial(usage), else: usage
+  end
+
+  defp usage_coverage(nil, %Usage{} = previous), do: Usage.partial(previous)
+
+  defp usage_coverage(%Usage{} = usage, %Usage{} = previous) do
+    if Usage.validate(usage) == :ok, do: Usage.add(previous, usage), else: usage
   end
 
   defp usage_coverage(usage, _), do: usage
@@ -621,21 +675,21 @@ defmodule ExAgent.Models.Fallback do
       end
     end)
     |> case do
-      {:ok, index, _child, {event, continuation}, current, partial?} ->
-        {:first, index, event, continuation, current, partial?}
+      {:ok, index, _child, {event, continuation}, current, previous} ->
+        {:first, index, event, continuation, current, previous}
 
       error ->
         {:failed, error}
     end
   end
 
-  defp next_stream({:first, index, event, continuation, current, partial?}),
-    do: {[wrap(event, current, index, partial?)], {:open, index, continuation, current, partial?}}
+  defp next_stream({:first, index, event, continuation, current, previous}),
+    do: {[wrap(event, current, index, previous)], {:open, index, continuation, current, previous}}
 
-  defp next_stream({:open, index, continuation, current, partial?}) do
+  defp next_stream({:open, index, continuation, current, previous}) do
     case continuation.({:cont, nil}) do
       {:suspended, event, continuation} ->
-        {[wrap(event, current, index, partial?)], {:open, index, continuation, current, partial?}}
+        {[wrap(event, current, index, previous)], {:open, index, continuation, current, previous}}
 
       _ ->
         {:halt, :done}
@@ -645,21 +699,21 @@ defmodule ExAgent.Models.Fallback do
   defp next_stream({:failed, error}), do: {[error], :done}
   defp next_stream(:done), do: {:halt, :done}
 
-  defp wrap({:response, response, child} = event, {model, _}, index, partial?) do
+  defp wrap({:response, response, child} = event, {model, _}, index, previous) do
     if validate_candidate(child) == :ok,
-      do: {:response, response_coverage(response, partial?), put_model(model, index, child)},
+      do: {:response, response_coverage(response, previous), put_model(model, index, child)},
       else: {:error, own_error({:invalid_stream_event, event})}
   end
 
-  defp wrap({:error, _} = error, current, index, partial?) do
+  defp wrap({:error, _} = error, current, index, previous) do
     {_, updated} = adopt_error(current, index, error)
-    project_error(error_coverage(error, partial?), updated)
+    project_error(error_coverage(error, previous), updated)
   end
 
-  defp wrap({:usage, usage}, _current, _index, partial?),
-    do: {:usage, usage_coverage(usage, partial?)}
+  defp wrap({:usage, usage}, _current, _index, previous),
+    do: {:usage, usage_coverage(usage, previous)}
 
-  defp wrap(event, _current, _index, _partial?), do: event
+  defp wrap(event, _current, _index, _previous), do: event
 
   defp close_stream({:first, _, _, continuation, _, _}), do: halt(continuation)
   defp close_stream({:open, _, continuation, _, _}), do: halt(continuation)

@@ -30,9 +30,28 @@ defmodule ExAgent.Continuation.Delegation do
 
   def descriptor_data(_), do: {:error, :invalid_delegation_descriptor}
 
+  # Frame3 resolves static durable delegates directly. A builder can be
+  # checked only after its parent supplies the call arguments.
+  def check_agent_overflow(%ExAgent{context_overflow: policy}) when not is_nil(policy),
+    do: {:error, {:unsupported, :context_overflow_recovery}}
+
+  def check_agent_overflow(%ExAgent{tools: tools}) do
+    Enum.reduce_while(tools, :ok, fn
+      %{delegation: %__MODULE__{delegate: %ExAgent{} = child}}, :ok ->
+        case check_agent_overflow(child) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+
+      _, :ok ->
+        {:cont, :ok}
+    end)
+  end
+
   def resolve(%__MODULE__{} = descriptor, context, args) do
     with {:ok, _} <- descriptor_data(descriptor),
          %ExAgent{} = agent <- agent(descriptor.delegate, context, args),
+         :ok <- check_agent_overflow(agent),
          %ExAgent{} <- ExAgent.Run.Config.capability_package!(agent),
          :ok <- guardrail_boundary(agent, :agent_continuation_delegate),
          prompt when is_binary(prompt) <- argument(args, descriptor.prompt_arg) do
@@ -79,6 +98,7 @@ defmodule ExAgent.Continuation.Delegation do
          true <- catalog?([entry]),
          {:ok, %ExAgent{} = agent, opts, %{model_codec: codec} = codecs} <-
            entry.load.(context, args),
+         :ok <- check_loaded_projection(agent),
          %ExAgent{} <- ExAgent.Run.Config.capability_package!(agent),
          :ok <- guardrail_boundary(agent, :composition),
          true <- Record.exact?(codecs, [:model_codec]),
@@ -100,6 +120,9 @@ defmodule ExAgent.Continuation.Delegation do
   catch
     _, _ -> {:error, :invalid_delegation_definition}
   end
+
+  defp check_loaded_projection(%ExAgent{context_overflow: nil}), do: :ok
+  defp check_loaded_projection(_), do: {:error, {:unsupported, :composition_request_projection}}
 
   defp guardrail_boundary(agent, boundary) do
     agent.capabilities

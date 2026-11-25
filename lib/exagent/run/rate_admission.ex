@@ -135,15 +135,51 @@ defmodule ExAgent.Run.RateAdmission do
 
     total =
       case {error.reason, error.partial_response} do
-        {:context_overflow, %Response{usage: usage}} -> tokens(usage)
-        {{:incomplete_response, _}, %Response{usage: usage}} -> tokens(usage)
-        _ -> nil
+        {:context_overflow, %Response{usage: usage}} ->
+          rejection_tokens(usage)
+
+        {{:incomplete_response, _}, %Response{usage: usage}} ->
+          tokens(usage)
+
+        _ ->
+          nil
       end
 
     RateLimiter.finish(permit, {total, hint})
   end
 
   defp settle(_, _), do: :ok
+
+  defp rejection_tokens(%Usage{accounting: %{"source" => "req_llm"}} = usage) do
+    if Usage.validate(usage) == :ok do
+      case Usage.detail(usage, "total_tokens") do
+        total when is_integer(total) and total >= 0 ->
+          total
+
+        _ ->
+          rejection_dimensions(
+            usage.accounting["input_semantics"],
+            Usage.available_measurements(usage)
+          )
+      end
+    end
+  end
+
+  defp rejection_tokens(usage), do: tokens(usage)
+
+  defp rejection_dimensions("exclusive_cache", %{
+         input_tokens: input,
+         output_tokens: output,
+         cache_read_tokens: read,
+         cache_write_tokens: write
+       }) do
+    input + output + read + write
+  end
+
+  defp rejection_dimensions("inclusive", %{input_tokens: input, output_tokens: output}),
+    do: input + output
+
+  defp rejection_dimensions(_, _), do: nil
 
   defp tokens(%Usage{} = usage) do
     with :ok <- Usage.validate(usage),

@@ -123,14 +123,16 @@ returns `:unsupported_store_capability`.
 which come from the Server's `:store` and `:agent_id`. Supplying either key, or
 a key the Server sets for its runs, raises `ArgumentError` for `:continuation`.
 
-If request admission refuses a usage limit, deadline or provider quota before
-an agent's first intent, the writer can release the untouched claim by CAS.
-Inspect the returned `RunError.reason` and `error.partial.continuation`.
-For a `:ready` record, pass that reference to `ExAgent.resume/3` when
-admission can succeed, for example after the provider quota replenishes.
-Persisted limits still bound the resumed run. A passed logical deadline
-or expiry closes the record as `:expired`. A checkpoint or effect recorded
-after the claim requires the ordinary recovery procedure.
+If a limit, deadline or provider quota refuses the first request of a claimed
+agent, inspect `RunError.reason` and `error.partial.continuation`. The record
+stays claimed even with an empty effects journal. Instructions, model
+preflight, capability hooks and host codecs can already have run. Reconcile
+their effects before explicitly recovering the expired lease and deciding
+whether to resume.
+
+For a workflow step, only the sequence owner or the registered live Flow
+branch for the current attempt can certify its admission refusal. The
+Writer also checks the step cursor, earlier effects and worker drain.
 
 ## Use persisted approval
 

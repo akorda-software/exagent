@@ -406,8 +406,8 @@ defmodule ExAgent.Continuation.Writer do
 
   # Only call from a request gate that refused before begin_effect.
   def reject_request(%{continuation: pid} = run, reason)
-      when is_pid(pid) and (run.continuation_version in [10, 11] or is_nil(run.parent_run_id)),
-      do: call(pid, {:reject_request, run.run_id, reason})
+      when is_pid(pid) and run.continuation_version in [10, 11],
+      do: call(pid, {:reject_request, run.attempt_id, run.run_id, reason})
 
   def reject_request(_, _), do: :ok
   def child(pid, run, call), do: call(pid, {:child, run, call})
@@ -999,7 +999,7 @@ defmodule ExAgent.Continuation.Writer do
   def handle_call(
         {:step_descriptor, definition, step_id},
         {owner, _},
-        %{config: %{kind: :composition}} = s
+        %{config: %{kind: :composition}, owner: owner} = s
       ) do
     with nil <- s.checkpoint.pending,
          nil <- s.step_ticket,
@@ -1168,11 +1168,6 @@ defmodule ExAgent.Continuation.Writer do
       do: handle10(request, from, s)
 
   def handle_call({:output_resolution, _, _, _, _}, _, s), do: {:reply, :ok, s}
-
-  def handle_call({:reject_request, run_id, reason}, {owner, _}, %{owner: owner} = s) do
-    {reply, next} = release_unused_claim(s, run_id, reason)
-    {:reply, reply, next}
-  end
 
   def handle_call({:model_begin, run}, _, s) do
     with :ok <- admit_request(run),
@@ -2348,9 +2343,24 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, reply, next}
   end
 
-  defp handle10({:reject_request, run_id, reason}, _, s) do
-    {reply, next} = reject_request10(s, run_id, reason)
-    {:reply, reply, next}
+  defp handle10({:reject_request, attempt, run_id, reason}, {owner, _}, s) do
+    case root10(s)["children"][run_id]["link"] do
+      %{"kind" => "delegate"} ->
+        # A delegated refusal has never certified a failed workflow step.
+        {:reply, :ok, s}
+
+      %{"kind" => "step", "step_id" => step} ->
+        if match?(%{state: %{attempt_id: ^attempt}}, s.nodes[run_id]) and
+             admission_owner?(s, attempt, step, owner) do
+          {reply, next} = reject_request10(s, run_id, reason)
+          {:reply, reply, next}
+        else
+          {:reply, {:error, :invalid_continuation_worker}, s}
+        end
+
+      _ ->
+        {:reply, {:error, :invalid_continuation_worker}, s}
+    end
   end
 
   defp handle10(:failed, from, s), do: failed10(from, s)
@@ -2479,14 +2489,16 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp release_unused_claim(s, run_id, reason) do
-    if run_id == s.record["execution"]["run_id"] and
-         not is_nil(ToolEvidence.admission_cause(reason)) and Transition.unused_claim?(s.record) do
-      {reply, next} = write(s, "release_claim", worker(s, %{}))
-      {ok(reply), next}
-    else
-      {:ok, s}
-    end
+  defp admission_owner?(s, attempt, step, owner) do
+    attempt === s.record["execution"]["attempt_id"] and
+      case root10(s)["frame_version"] do
+        10 ->
+          owner == s.owner
+
+        11 ->
+          identity = {attempt, "branch:" <> step, nil, nil, :branch}
+          match?(%{pid: ^owner, done: false, down: false}, s.workers[identity])
+      end
   end
 
   defp reject_request10(s, run_id, reason) do

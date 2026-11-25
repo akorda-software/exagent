@@ -35,6 +35,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   their result mode in durable fingerprints. Existing JSON histories and
   published 2.x records retain their previous encoding. [Tool example](guides/tools-and-output.md#return-an-image-to-the-model)
 
+- Window errors use the same provider evidence in buffered and streamed
+  requests. Fallback counts usage-only rejections when another leaf answers.
+  Gemini rejection reports retain reasoning, cache reads and reported totals.
+  Live recovery preserves accepted steering through later tool rounds.
+  Durable admission rejects the policy before opening or claiming the workflow.
+
 - Provider input-window rejections now carry `RequestError.reason == :context_overflow`.
   Applications matching the generic `:model_request_failed` atom inside
   `RequestError` should handle the new reason. Opt in to one smaller request
@@ -332,9 +338,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   refuses its usage limit, step deadline or provider quota before an intent
   and the branch has drained. Collect can run the remaining branches. Read
   the portable reason from the step's `error["details"]["reason"]` on run
-  and resume. Existing records need no conversion. An agent continuation
-  refused before its first intent releases an untouched claim. Resume a
-  ready record with the reference in the error's partial result.
+  and resume. The Writer binds the refusal to the node, attempt and live
+  owner. An agent continuation refused before its first model intent stays
+  claimed. Reconcile host callbacks before explicitly recovering its lease.
+  Existing records need no conversion.
 
 - Streaming emits typed elements. Server text events use
   `send_message(stream_text: true)`. Update Event v2, terminal and telemetry

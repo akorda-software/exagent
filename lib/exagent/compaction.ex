@@ -292,7 +292,12 @@ defmodule ExAgent.Compaction.Summary do
 
       true ->
         with {:ok, {_, old_indices} = window} <-
-               Projection.summary_window(messages, keep, opts[:preserve_signed_prefix]) do
+               Projection.summary_window(
+                 messages,
+                 keep,
+                 opts[:preserve_signed_prefix],
+                 Map.get(ctx, :pin_user_run)
+               ) do
           estimate = counter.(messages)
 
           cond do
@@ -509,6 +514,11 @@ defmodule ExAgent.Compaction.Capability do
 
     context = %{deadline: ctx.deadline, params: params, run_id: ctx.run_id, step: req.step}
 
+    context =
+      if reason == :context_overflow and mod == ExAgent.Compaction.Summary,
+        do: Map.put(context, :pin_user_run, ctx.run_id),
+        else: context
+
     observed =
       Observability.around(
         ctx.observability,
@@ -519,7 +529,7 @@ defmodule ExAgent.Compaction.Capability do
           # A summarizer that runs a model with ExAgent.run/3 uses this run's fixture.
           result =
             ExAgent.Fixture.with_ambient(scope_fixture(ctx), fn ->
-              with {:ok, editable, tail} <- editable_messages(source, ctx.run_id, reason),
+              with {:ok, prefix, editable, tail} <- editable_messages(req, ctx.run_id, reason),
                    {:ok, projected} <-
                      protected_compact(
                        mod,
@@ -527,7 +537,10 @@ defmodule ExAgent.Compaction.Capability do
                        counter_options(mod, opts || [], params),
                        context
                      ) do
-                {:ok, projected ++ tail}
+                if reason != :context_overflow or
+                     active_users(editable, ctx.run_id) === active_users(projected, ctx.run_id),
+                   do: {:ok, prefix ++ projected ++ tail},
+                   else: {:no_change}
               end
             end)
 
@@ -584,24 +597,31 @@ defmodule ExAgent.Compaction.Capability do
   defp elem_messages(_result, source), do: source
 
   # A retry sees the final sent projection, including any Plan reminder or
-  # final-step notice. Pin from the first subsequent user message so Summary
-  # keeps the actual user turn. A hook may have removed its identifying run ID.
-  defp editable_messages(messages, run_id, :context_overflow) do
-    case Enum.split_while(messages, &(not (Map.get(&1, :run_id) == run_id and user?(&1)))) do
-      {_prefix, []} ->
-        {:no_change}
+  # final-step notice. Same-run user messages are canonical steering batches.
+  # A projection-only user notice can be detached only at the very end.
+  defp editable_messages(req, run_id, :context_overflow) do
+    projected = active_users(req.messages, run_id)
 
-      {prefix, [active | rest]} ->
-        {exchange, tail} = Enum.split_while(rest, &(not user?(&1)))
-        # Earlier bytes may be bound by a provider response in the tail. Only
-        # detach trailing user notices that cannot carry such a dependency.
-        if Enum.all?(tail, &user_notice?/1),
-          do: {:ok, prefix ++ [active | exchange], tail},
-          else: {:no_change}
+    with [first | _] <- projected,
+         true <-
+           Enum.map(projected, & &1.timestamp) ===
+             Enum.map(active_users(req.history, run_id), & &1.timestamp),
+         {prefix, [_ | rest]} = Enum.split_while(req.messages, &(&1 !== first)),
+         {exchange, tail} = Enum.split_while(rest, &(not user?(&1) or &1.run_id == run_id)),
+         true <- Enum.all?(tail, &user_notice?/1),
+         {:ok, groups} <- Projection.groups(prefix ++ [first | exchange]) do
+      {editable, signed} = groups |> Enum.reverse() |> Projection.unsigned_suffix()
+
+      {:ok, signed |> Enum.reverse() |> List.flatten(),
+       editable |> Enum.reverse() |> List.flatten(), tail}
+    else
+      _ -> {:no_change}
     end
   end
 
-  defp editable_messages(messages, _, _), do: {:ok, messages, []}
+  defp editable_messages(req, _, _), do: {:ok, [], req.messages, []}
+
+  defp active_users(messages, id), do: Enum.filter(messages, &(user?(&1) and &1.run_id == id))
 
   defp user_notice?(%ExAgent.Message.Request{parts: parts}),
     do: Enum.all?(parts, &is_struct(&1, ExAgent.Message.Part.User))

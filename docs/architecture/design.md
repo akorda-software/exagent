@@ -1574,6 +1574,7 @@ permisos y continuación.
 - Las cuotas se comprueban antes de ensamblar el binario editado.
 - Rutas: NFC, ≤255 bytes, profundidad ≤8, sin nombres ocultos, `..`, caracteres de control o invisibles ni `<>"\`. Un fichero no puede ser directorio. `str_replace` exige una coincidencia única, contando solapes.
 - La compactación nunca toca `messages`; la historia sigue siendo append-only.
+- En recuperación por overflow se conservan el prefijo firmado, los mensajes de usuario de este run y los avisos finales. Los retornos posteriores a una corrección se pueden editar en la proyección.
 - Un rechazo explícito de ventana tiene `RequestError.reason == :context_overflow`.
   La opción `:context_overflow` aplica un compactador al contexto enviado y permite
   una petición adicional por run vivo con admisión propia. La primera proyección
@@ -1724,6 +1725,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** El número de mensajes no detecta reemplazos del mismo tamaño. Ocultar solo los deltas deja expuestas respuestas intermedias y valores previos al validador.
 - **Impacto y migración.** Adaptar patrones de lectura, replay y vistas generadas. La evidencia de salida aceptada vive en el propietario y caduca al reiniciarlo; no hay cambio de snapshot.
 - **Evidencia.** `server_history_page_test.exs`, pruebas de HTML del chat generado y `history_remount_probe.exs` cubren desaparición, plazo, paginación y remonte.
+
+### 2026-11-25 — Rechazo de admisión tras callbacks y contabilidad del desbordamiento
+
+- **Problema.** Un hook previo a cuota se ejecutaba dos veces al liberar Frame3. Un segundo paso incompatible podía dejar efectos en el primero. El rechazo de ventana perdía uso de Gemini, bloqueaba Fallback y podía ocultar texto entregado.
+- **Decisión.** Mantener el claim de Frame3 para recuperación explícita. El Writer de Frame10/11 exige el intento vigente y el propietario del nodo para certificar un rechazo. Comprobar las hojas declaradas antes de reclamar. Clasificar con el código o patrón del proveedor y conservar el uso por intento.
+- **Alternativas.** El journal vacío tampoco acredita pureza de instrucciones, codecs, preflight del modelo u observadores. Persistir el resultado de cada callback requeriría un nuevo protocolo de preparación.
+- **Impacto y migración.** Ante `:claimed`, reconciliar la preparación del host antes de recuperar el lease. Los registros 2.x y los terminales de workflows conservan sus formatos.
+- **Evidencia.** `continuation_runtime_test.exs`, `flow_runtime_test.exs` y `context_overflow_test.exs` cubren la negativa antes de IO, identidad del propietario, uso disperso, cuota, streaming y steering. Verificación offline.
 
 ### 2026-11-25 — Progreso y aprobación en el POST de MCP
 

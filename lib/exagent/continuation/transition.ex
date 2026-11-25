@@ -346,23 +346,9 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp reduce(r, "release_claim", p, now) do
-    e = r["execution"]
-
-    with :ok <- worker(r, p, [], now),
-         true <- unused_claim?(r) do
-      # The latest revision is the claim itself. Charge the time up to this
-      # Store commit, including a delayed or retried acknowledgement.
-      progress =
-        e["progress"] |> Budget.refund(now - r["updated_at"], now) |> Budget.confirm_refund(now)
-
-      state = if expired?(e, now), do: "expired", else: "ready"
-      {:ok, put_execution(r, release(%{e | "progress" => progress}, state))}
-    else
-      false -> {:error, :invalid_transition}
-      error -> error
-    end
-  end
+  # A Frame3 claim cannot prove that pre-admission host callbacks were effect-free.
+  # Recognize earlier receipts, but never create a fresh release from this command.
+  defp reduce(_, "release_claim", _, _), do: {:error, :invalid_transition}
 
   defp reduce(r, "checkpoint", p, now) do
     with :ok <- worker(r, p, ~w(snapshot progress), now),
@@ -772,23 +758,6 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp reduce(_, _, _, _), do: {:error, :invalid_transition}
-
-  # Returning the original request to ready is safe only before its first
-  # effect. A claim followed by any checkpoint cannot use this shortcut.
-  @doc false
-  def unused_claim?(r) do
-    e = r["execution"]
-    frame = e["progress"]["runtime"]
-
-    frame["frame_version"] == 3 and frame["run_id"] == e["run_id"] and
-      frame["run_step"] === 0 and frame["cursor"] == "request" and
-      is_nil(frame["model_request_id"]) and frame["children"] == %{} and
-      frame["outcomes"] == %{} and e["effects"] == %{} and
-      Enum.any?(r["receipts"], fn {_, receipt} ->
-        receipt["revision"] == r["revision"] and receipt["operation"] == "claim" and
-          receipt["attempt_id"] == e["attempt_id"]
-      end) and Frame.validate(frame) == :ok and Frame.graph_evidence(r) == :ok
-  end
 
   # An open external deferral may still take effect: closing its run leaves the
   # effect unconfirmed. An input deferral only waited for a datum.

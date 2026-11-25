@@ -20,6 +20,7 @@ defmodule ExAgent.Run.Lifecycle do
       with :ok <- prompt_check,
            :ok <- Run.retention_input(state),
            :ok <- steering_supported(opts),
+           :ok <- durable_overflow(agent, opts),
            {:ok, _} <- continuation_config(opts),
            do: :ok
 
@@ -60,6 +61,12 @@ defmodule ExAgent.Run.Lifecycle do
   # continuation map itself is checked by its writer.
   defp continuation_config(opts), do: ExAgent.Continuation.Writer.config(opts[:continuation])
 
+  defp durable_overflow(agent, opts) do
+    if opts[:continuation],
+      do: ExAgent.Continuation.Delegation.check_agent_overflow(agent),
+      else: :ok
+  end
+
   defp steering_supported(opts) do
     if opts[:on_steering] && opts[:continuation],
       do: {:error, {:unsupported, :continuation_steering}},
@@ -77,6 +84,7 @@ defmodule ExAgent.Run.Lifecycle do
     state = Run.init_state(agent, nil, opts)
 
     with :ok <- steering_supported(opts),
+         :ok <- durable_overflow(agent, opts),
          {:ok, config} when not is_nil(config) <- continuation_config(opts),
          true <- match?(%{id: _, record_id: _, revision: _}, reference),
          true <- reference.id == config.id,
