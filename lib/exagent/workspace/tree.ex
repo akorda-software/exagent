@@ -47,7 +47,12 @@ defmodule ExAgent.Workspace.Tree do
              Map.keys(files),
              &(String.starts_with?(path, &1 <> "/") or String.starts_with?(&1, path <> "/"))
            ) do
-      updated = Map.put(files, path, text)
+      updated =
+        Map.put(
+          files,
+          ExAgent.Retention.detach_binary(path),
+          ExAgent.Retention.detach_binary(text)
+        )
 
       with {:ok, _} <- entries(updated, "", limits) do
         if byte_size(text) <= limits.file_bytes and

@@ -451,7 +451,11 @@ Each request samples the first fragment, then every 16 fragments or 1 KiB of
 new JSON, and flushes pending data before the model response. It emits up to
 32 distinct updates (consecutive duplicates are suppressed). Processing stops
 at 4,096 fragments or the smaller of 64 KiB and `:max_payload_bytes`. The
-same byte limit applies to each cast struct. A provider that delivers a whole
+same byte limit applies to each cast struct and to the complete JSON event
+payload, including its step. An oversized projection suppresses that sample.
+Required virtual fields advertised by the output schema participate in the
+partial cast. For plain Ecto structs the JSON projection includes changed
+virtual values. A provider that delivers a whole
 call can yield a single preview. An adapter without argument fragments can
 yield none. The Server event projects the struct to JSON and
 `Event.strip_content/1` clears its `:output`.

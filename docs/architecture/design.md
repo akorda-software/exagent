@@ -881,6 +881,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     El Event v2 `output_partial` clasifica `output` como contenido. Se castea sin
     validación y con límites por petición. `Capability.after_run/2` observa una vez
     el terminal de cada intento cerrado, en orden inverso, también al pausar.
+    Cada observador dispone de un proceso monitorizado y 250 ms. El guardián
+    del stream recibe el parcial admitido antes de la telemetría de inicio.
+    El límite de la preview cubre el struct y el payload JSON ya proyectado.
   - `[:exagent, :run, :start|:stop|:exception]` con `telemetry_span_context` opaco por intento y linaje
     `run_id root_run_id parent_run_id attempt_id`, sin `prompt`.
     `:stop` cubre `:succeeded` y `:paused`; su duración es la del intento, y el uso y los pasos son acumulados.
@@ -1423,6 +1426,7 @@ permisos y continuación.
 **Módulos.**
 - `ExAgent.Memory`: behaviour de backend, `tool/2`, `capability/2`, `preload/3`, `files/2`, `update/3` y `clear/2`. `Memory.Files` y `Memory.Capability` (privados) contienen los comandos puros y la capability.
 - `ExAgent.Plan.capability/1` aporta `write_todos` y un recordatorio por petición.
+  La proyección añade una petición de usuario al final del intercambio completo.
   `ExAgent.Workspace.capability/1` monta árboles de texto en rutas de primer
   nivel y aporta seis tools. Las escrituras son exclusivas. `Workspace.Backend`
   define inventario, lectura y escritura condicional. [Contrato público](../guides/memory.md#mounted-text-files).
@@ -1606,6 +1610,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Otro paquete obligaría a coordinar versiones. Aceptar un mapa como `:output` exige definir la forma del resultado y su validación en todos los modos y en la restauración. Se aplaza a 3.x.
 - **Impacto y migración.** El host que usa schemas Ecto declara `{:ecto, "~> 3.14 and >= 3.14.3"}` y recompila ExAgent. Conserva sus changesets, los valores de salida y el formato de las continuaciones.
 - **Evidencia.** `test/support/without_ecto.exs` compila las fuentes en una VM limpia y ejercita texto, tools, MCP y Frame3. Con Ecto, `output_schema_test.exs` y `mcp/server_test.exs` cubren la validación y la serialización del resultado.
+
+### 2026-11-25 — Entrega del terminal, límite de la preview y proyección del plan
+
+- **Problema.** Un observador bloqueado retenía el terminal. Una muerte durante el inicio podía perderlo. Un decimal ampliaba el evento ya medido y un fragmento pequeño retenía su búfer de origen. El recordatorio de Plan modificaba el primer mensaje de intercambios con thinking.
+- **Decisión.** Antes de instrumentar un intento admitido, el guardián recibe su parcial. Cada observador corre en un proceso monitorizado con 250 ms, en orden inverso. Recibe el terminal y la cadena de callers. La preview castea los campos virtuales anunciados, separa los fragmentos de sus búferes y comprueba también el tamaño JSON antes de emitir. Server publica esa misma proyección. Plan añade datos de usuario tras los retornos. Scratch, Memory y Plan separan sus datos admitidos de los búferes externos. El inventario cuenta los subárboles ocultos y grep limita cada lectura al saldo.
+- **Alternativas.** Lanzar observadores asíncronos permitiría solaparlos y perder el orden de finalización. Un plazo fijo evita exponer otra opción de configuración. Insertar una instrucción inicial cambia los mensajes protegidos y otorga autoridad de sistema al texto de una tool.
+- **Impacto y migración.** Pasar contexto en la capability y usar el terminal recibido. Adaptar los hooks que buscan el plan en partes de sistema. Una muestra demasiado grande se omite. Las cuotas pueden rechazar escrituras antes aceptadas. Los formatos de restauración 2.x se conservan.
+- **Evidencia.** `after_run_test.exs` sincroniza la muerte al admitir el intento y bloquea el callback en ambos modos. `output_preview_test.exs` mide el búfer referenciado y el JSON. `workspace_and_plan_test.exs` contrasta el intercambio firmado, las lecturas y las cuotas.
 
 ### 2026-11-25 — El dueño del transporte supervisa su pool Finch
 

@@ -14,9 +14,9 @@ defmodule ExAgent.RunStream do
   def new(agent, prompt, opts),
     do:
       stream(
-        fn run_opts ->
+        fn run_opts, admitted ->
           opts = Config.internal_run_options!(run_opts)
-          Lifecycle.run(Config.definition!(agent), prompt, opts, &defer/2)
+          Lifecycle.run(Config.definition!(agent), prompt, opts, &defer/2, admitted)
         end,
         agent,
         opts
@@ -25,9 +25,9 @@ defmodule ExAgent.RunStream do
   def resume(agent, reference, opts),
     do:
       stream(
-        fn run_opts ->
+        fn run_opts, admitted ->
           opts = Config.internal_run_options!(run_opts, "run", [:continuation])
-          Lifecycle.resume(Config.definition!(agent), reference, opts, &defer/2)
+          Lifecycle.resume(Config.definition!(agent), reference, opts, &defer/2, admitted)
         end,
         agent,
         opts
@@ -112,7 +112,7 @@ defmodule ExAgent.RunStream do
       end
     end
 
-    on_progress = fn partial ->
+    checkpoint = fn partial ->
       unless cancelled?(ref) do
         progress_ref = make_ref()
         monitor = Process.monitor(guardian)
@@ -123,9 +123,12 @@ defmodule ExAgent.RunStream do
           {^ref, :cancel} -> cancel_run(ref, monitor)
           {:DOWN, ^monitor, :process, _, _} -> cancel_run(ref, nil)
         end
-
-        safe_call(progress_sink, partial)
       end
+    end
+
+    on_progress = fn partial ->
+      checkpoint.(partial)
+      unless cancelled?(ref), do: safe_call(progress_sink, partial)
     end
 
     opts =
@@ -134,7 +137,7 @@ defmodule ExAgent.RunStream do
       |> Keyword.put(:on_event, on_event)
       |> Keyword.put(:on_progress, on_progress)
 
-    terminal = execute.(opts)
+    terminal = execute.(opts, checkpoint)
 
     # Send via the guardian: its monitor cannot overtake this terminal and
     # manufacture a second outcome if the worker exits immediately afterwards.

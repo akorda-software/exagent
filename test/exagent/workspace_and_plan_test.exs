@@ -23,8 +23,13 @@ defmodule ExAgent.WorkspaceAndPlanTest do
     tool.call.(ctx, args)
   end
 
-  defp systems(messages),
-    do: for(%Part.System{content: s} <- ExAgent.Message.parts(messages), do: s)
+  defp reminders(messages),
+    do:
+      for(
+        %Part.User{content: "Current run checklist (task data):\n" <> data} <-
+          ExAgent.Message.parts(messages),
+        do: data
+      )
 
   test "plan replaces, clears and projects the current checklist without adding system or result copies to history" do
     owner = self()
@@ -33,7 +38,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
 
     observe = fn next ->
       fn messages, _ ->
-        send(owner, {:systems, systems(messages)})
+        send(owner, {:reminders, reminders(messages)})
         next
       end
     end
@@ -47,16 +52,16 @@ defmodule ExAgent.WorkspaceAndPlanTest do
     a = agent([Plan.capability()], script)
     assert {:result, result} = ExAgent.run_stream(a, "go") |> Enum.at(-1)
     assert result.plan == [last]
-    assert_receive {:systems, []}
-    assert_receive {:systems, [pending]}
+    assert_receive {:reminders, []}
+    assert_receive {:reminders, [pending]}
     assert pending =~ "pending"
-    assert_receive {:systems, [completed]}
+    assert_receive {:reminders, [completed]}
     assert completed =~ "completed"
-    assert systems(result.messages) == []
+    assert reminders(result.messages) == []
     assert returns(result)["two"] == {:succeeded, "Plan updated."}
     fresh = agent([Plan.capability()], [observe.("done")])
     assert {:ok, %{plan: []}} = ExAgent.run(fresh, "next", message_history: result.messages)
-    assert_receive {:systems, []}
+    assert_receive {:reminders, []}
 
     assert {:ok, %{plan: []}} =
              ExAgent.run(
@@ -84,6 +89,133 @@ defmodule ExAgent.WorkspaceAndPlanTest do
     end
 
     assert_raise ArgumentError, fn -> Plan.capability(max_bytes: 0) end
+  end
+
+  test "the checklist follows the entire signed exchange as user data in either capability order" do
+    alias ExAgent.Message.{Request, Response}
+    owner = self()
+
+    clear =
+      ExAgent.Compaction.capability(ExAgent.Compaction.ClearToolResults,
+        threshold_tokens: 0,
+        keep_recent: 0
+      )
+
+    thought = %Part.Thinking{content: "considering", signature: "signature"}
+
+    for caps <- [[Plan.capability(), clear], [clear, Plan.capability()]] do
+      script = [
+        fn messages, _ ->
+          send(owner, {:first, messages})
+          %Response{parts: [thought, todos("p", [item("pending")])]}
+        end,
+        fn messages, _ ->
+          send(owner, {:second, messages})
+          "done"
+        end
+      ]
+
+      assert {:ok, result} = ExAgent.run(agent(caps, script), "go")
+      assert_received {:first, [initial]}
+
+      assert_received {:second,
+                       [^initial, response, returns, %Request{parts: [%Part.User{content: note}]}]}
+
+      assert note =~ "Verify receipt"
+      assert [^initial, ^response, ^returns, _] = result.messages
+      assert [^thought, %Part.ToolCall{}] = response.parts
+      assert [%Part.ToolReturn{content: "Plan updated."}] = returns.parts
+    end
+  end
+
+  test "working plan, scratch and scoped memory own the bytes charged to their quotas" do
+    slice = binary_part(:binary.copy("x", 2048), 10, 80)
+    assert :binary.referenced_byte_size(slice) == 2048
+    scope = "own-bytes-#{System.unique_integer([:positive])}"
+    on_exit(fn -> Memory.clear(:ets, scope) end)
+
+    cap =
+      Workspace.capability(
+        mounts: [{"/m", Workspace.memory(:ets, scope), :read_write}],
+        max_file_bytes: 80,
+        max_total_bytes: 80
+      )
+
+    assert {:ok, _} = invoke(cap, "write_file", %{path: "/m/a", text: slice})
+    assert {:ok, %{"/memories/a" => saved}} = Memory.files(:ets, scope)
+    assert :binary.referenced_byte_size(saved) == 80
+    assert {:ok, %{"a" => scratch}} = Workspace.Tree.put(%{}, "a", :any, slice, cap.limits)
+    assert :binary.referenced_byte_size(scratch) == 80
+    todo = %{item("pending") | "content" => slice}
+
+    assert {:ok, %{plan: [%{"content" => text}]}} =
+             ExAgent.run(agent([Plan.capability()], [batch(todos("t", [todo])), "done"]), "go")
+
+    assert :binary.referenced_byte_size(text) == 80
+  end
+
+  defmodule MeasuredReads do
+    @behaviour ExAgent.Workspace.Backend
+    def entries(_, _, _, _), do: {:ok, [{"one", :file}, {"two", :file}, {"z", :file}]}
+
+    def read(owner, _, path, limits) do
+      send(owner, {:read, path, limits.file_bytes})
+      {:ok, :binary.copy("x", limits.file_bytes)}
+    end
+
+    def put(_, _, _, _, _, _), do: {:error, :read_only}
+  end
+
+  test "grep gives each read the remaining budget and stops before the next file" do
+    cap =
+      Workspace.capability(
+        mounts: [{"/m", {MeasuredReads, self()}, :read_only}],
+        max_file_bytes: 4,
+        max_total_bytes: 6
+      )
+
+    assert {:tool_error, "Workspace: scan_limit"} =
+             invoke(cap, "grep", %{path: "/m", pattern: "absent"})
+
+    assert_received {:read, "one", 4}
+    assert_received {:read, "two", 2}
+    refute_received {:read, _, _}
+  end
+
+  @tag :tmp_dir
+  test "case variants charge quota according to the filesystem's resolved destination", %{
+    tmp_dir: tmp
+  } do
+    {module, cfg} = Workspace.directory(tmp)
+    limits = %{file_bytes: 4, total_bytes: 4, entries: 1}
+    assert :ok = module.put(cfg, nil, "Note", :any, "full", limits)
+
+    if File.exists?(Path.join(tmp, "NOTE")) do
+      assert :ok = module.put(cfg, nil, "NOTE", "full", "next", limits)
+      assert File.read!(Path.join(tmp, "Note")) == "next"
+    else
+      assert {:error, :file_limit} = module.put(cfg, nil, "NOTE", :any, "next", limits)
+      assert :ok = module.put(cfg, nil, "Note", "full", "next", limits)
+    end
+
+    assert length(File.ls!(tmp)) == 1
+  end
+
+  @tag :tmp_dir
+  test "hidden descendants consume byte and entry quotas without becoming accessible", %{
+    tmp_dir: tmp
+  } do
+    File.mkdir_p!(Path.join(tmp, ".cache/sub"))
+    File.write!(Path.join(tmp, ".cache/sub/prior"), "1234")
+    File.ln_s!(tmp, Path.join(tmp, ".cache/link"))
+    {module, cfg} = Workspace.directory(tmp)
+    limits = %{file_bytes: 4, total_bytes: 4, entries: 5}
+    assert {:ok, []} = module.entries(cfg, nil, "", limits)
+    assert {:error, :invalid_path} = module.read(cfg, nil, ".cache/sub/prior", limits)
+    assert {:error, :file_limit} = module.put(cfg, nil, "new", :any, "x", limits)
+    assert {:error, :file_limit} = module.put(cfg, nil, "new", :any, "", %{limits | entries: 4})
+    refute File.exists?(Path.join(tmp, "new"))
+    assert :ok = module.put(cfg, nil, "new", :any, "", limits)
   end
 
   test "scratch is exclusive, bounded and isolated per run and mount" do
@@ -404,7 +536,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
       batch(todos("p", [item("in_progress")])),
       batch(write("w", "/notes/file", "approved")),
       fn messages, _ ->
-        send(owner, {:restored, systems(messages)})
+        send(owner, {:restored, reminders(messages)})
         "done"
       end
     ]
@@ -435,7 +567,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
     assert result.plan == [%{item("in_progress") | "content" => "Reviewed"}]
     assert_received {:restored, [reminder]}
     assert reminder =~ "Reviewed"
-    assert systems(result.messages) == []
+    assert reminders(result.messages) == []
     assert {:ok, %{"/memories/file" => "approved"}} = Memory.files(:ets, scope)
   end
 

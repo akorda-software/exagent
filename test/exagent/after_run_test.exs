@@ -24,10 +24,24 @@ defmodule ExAgent.AfterRunTest do
       send(cap.owner, {:observed, cap.name, terminal})
 
       case cap.failure do
-        :raise -> raise "private observer message"
-        :throw -> throw("private observer message")
-        :exit -> exit("private observer message")
-        nil -> {:error, :ignored}
+        :raise ->
+          raise "private observer message"
+
+        :throw ->
+          throw("private observer message")
+
+        :exit ->
+          exit("private observer message")
+
+        :wait ->
+          send(cap.owner, {:waiting, self(), Process.get(:"$callers"), Process.get(:private_key)})
+
+          receive do
+            :release -> :ok
+          end
+
+        nil ->
+          {:error, :ignored}
       end
     end
   end
@@ -39,6 +53,66 @@ defmodule ExAgent.AfterRunTest do
 
   def telemetry(_, _, %{agent: "observer-order"}, owner), do: send(owner, :closed)
   def telemetry(_, _, _, _), do: :ok
+
+  test "blocked observers release both terminals and allow the next capability to run" do
+    for mode <- [:sync, :stream] do
+      agent = ExAgent.new(model: "test", capabilities: [observer(:last), observer(:first, :wait)])
+
+      task =
+        Task.async(fn ->
+          Process.put(:private_key, :private)
+
+          case mode do
+            :sync -> ExAgent.run(agent, "go")
+            :stream -> Enum.at(ExAgent.run_stream(agent, "go"), -1)
+          end
+        end)
+
+      assert_receive {:waiting, pid, [owner | _], nil}, 2000
+      assert owner == task.pid
+      refute pid == owner
+      monitor = Process.monitor(pid)
+      assert {tag, %Result{} = result} = Task.await(task, 1500)
+      assert tag in [:ok, :result]
+      assert_receive {:DOWN, ^monitor, :process, ^pid, _}
+      assert_received {:observed, :last, ^result}
+    end
+  end
+
+  def hold_admission(_, _, %{agent: "admission-crash", run_id: id}, owner) do
+    send(owner, {:admitted, self(), id})
+
+    receive do
+      :release -> :ok
+    end
+  end
+
+  def hold_admission(_, _, _, _), do: :ok
+
+  test "worker loss during run start delivers a failed terminal before any public progress" do
+    id = make_ref()
+    :ok = :telemetry.attach(id, [:exagent, :run, :start], &__MODULE__.hold_admission/4, self())
+    on_exit(fn -> :telemetry.detach(id) end)
+    owner = self()
+    agent = ExAgent.new(name: "admission-crash", model: "test", capabilities: [observer(:leaf)])
+
+    task =
+      Task.async(fn ->
+        ExAgent.run_stream(agent, "go", on_progress: fn _ -> send(owner, :progress) end)
+        |> Enum.to_list()
+      end)
+
+    assert_receive {:admitted, worker, run_id}, 2000
+    Process.exit(worker, :kill)
+
+    assert [{:error, %RunError{reason: {:worker_exit, :killed}, partial: partial} = terminal}] =
+             Task.await(task)
+
+    assert %{run_id: ^run_id, status: :failed, usage_status: :partial, request_count: 0} = partial
+    assert_received {:observed, :leaf, ^terminal}
+    refute_received {:observed, _, _}
+    refute_received :progress
+  end
 
   test "after_run sees the actual terminal after stop, in reverse order, and isolates failures" do
     id = make_ref()

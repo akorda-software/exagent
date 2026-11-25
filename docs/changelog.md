@@ -17,6 +17,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   ExAgent. Text agents, JSON tools, MCP and text continuations can omit Ecto.
   Structured output keeps its changeset validation in every mode.
 
+- Terminal observers run in monitored processes with 250 ms per callback.
+  Pass host context through the capability. A stream worker lost during
+  run-start telemetry now yields the admitted attempt's error terminal.
+  Structured previews include advertised virtual fields and must fit the
+  JSON event budget after conversion.
+- Plan now appends its reminder as a user message after tool returns.
+  Update hooks that previously searched system instructions for the checklist.
+  Workspace counts hidden directory contents against quotas and limits each
+  grep read to the remaining budget. Stored slices own their charged bytes.
+
 - A live Server with guardrails advances conversation history on successful
   turns. Read failed-turn evidence from `RunError.partial`. Tool input guards
   receive nested JSON string keys for hook and reviewer edits. A failed

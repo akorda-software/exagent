@@ -643,10 +643,41 @@ defmodule ExAgent.Event do
   end
 
   defp preview_value(output) do
-    output |> ExAgent.OutputSchema.Adapter.dump() |> json_value()
+    output |> ExAgent.OutputSchema.Adapter.preview_dump() |> json_value()
   catch
     _, _ -> %{serialization_error: true}
   end
+
+  @doc false
+  def preview_payload(step, output, limit) do
+    value = ExAgent.OutputSchema.Adapter.preview_dump(output)
+    # A compact Decimal can expand by its exponent in Jason's normal notation.
+    # Reserve that space before encoding, including across nested fields.
+    decimal_budget(value, limit)
+
+    with {:ok, json} <- Jason.encode(%{step: step, output: value}),
+         true <- byte_size(json) <= limit,
+         {:ok, %{"output" => published}} <- Jason.decode(json, strings: :copy) do
+      {:ok, %{step: step, output: published}}
+    else
+      _ -> :omit
+    end
+  catch
+    _, _ -> :omit
+  end
+
+  defp decimal_budget(%{__struct__: Decimal, exp: exp}, left) when abs(exp) > left,
+    do: throw(:omit)
+
+  defp decimal_budget(%{__struct__: Decimal, exp: exp}, left), do: left - abs(exp)
+
+  defp decimal_budget(map, left) when is_map(map),
+    do: :maps.fold(fn _, value, budget -> decimal_budget(value, budget) end, left, map)
+
+  defp decimal_budget(list, left) when is_list(list),
+    do: Enum.reduce(list, left, &decimal_budget/2)
+
+  defp decimal_budget(_, left), do: left
 
   defp json_value(value) do
     ExAgent.SnapshotData.json(value)

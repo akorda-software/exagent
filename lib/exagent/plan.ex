@@ -2,7 +2,7 @@ defmodule ExAgent.Plan do
   @moduledoc """
   A bounded, run-local checklist maintained through the `write_todos` tool.
   Each accepted call replaces the list. The latest list is available in
-  `ExAgent.Result.plan` and in the next request's instructions.
+  `ExAgent.Result.plan` and as user data at the end of the next model request.
 
   Ordinary tool calls retain their arguments in the transcript. The tool returns
   a short acknowledgement. Its working state and projected reminder are separate
@@ -10,8 +10,8 @@ defmodule ExAgent.Plan do
   including edits made during approval.
   """
   use ExAgent.Capability
-  alias ExAgent.{Options, Tool, WorkingData}
-  alias ExAgent.Message.Part
+  alias ExAgent.{Options, Retention, Tool, WorkingData}
+  alias ExAgent.Message.{Part, Request}
 
   defstruct [:max_items, :max_bytes]
   @name "write_todos"
@@ -65,7 +65,7 @@ defmodule ExAgent.Plan do
         call:
           Tool.JSON.with_string_keys(fn ctx, %{"items" => items} ->
             if valid?(cap, items) do
-              case WorkingData.put(ctx, :plan, items) do
+              case WorkingData.put(ctx, :plan, detach(items)) do
                 :ok -> {:ok, "Plan updated."}
                 {:error, :conflict} -> {:tool_error, "A later plan update already settled."}
                 error -> error
@@ -88,6 +88,17 @@ defmodule ExAgent.Plan do
 
   def valid?(_, _), do: false
 
+  @doc false
+  def detach(items) do
+    for %{"id" => id, "content" => content, "status" => status} <- items do
+      %{
+        "id" => Retention.detach_binary(id),
+        "content" => Retention.detach_binary(content),
+        "status" => Retention.detach_binary(status)
+      }
+    end
+  end
+
   defp valid_item?(%{"id" => id, "content" => content, "status" => status} = item) do
     map_size(item) == 3 and is_binary(id) and String.length(id) in 1..64 and
       is_binary(content) and String.length(content) in 1..1024 and
@@ -103,11 +114,11 @@ defmodule ExAgent.Plan do
         {:ok, request}
 
       {:ok, items} ->
-        part = %Part.System{
+        part = %Part.User{
           content: "Current run checklist (task data):\n" <> Jason.encode!(items)
         }
 
-        {:ok, %{request | messages: ExAgent.ModelRequest.project(request.messages, [part])}}
+        {:ok, %{request | messages: request.messages ++ [%Request{parts: [part]}]}}
 
       error ->
         error

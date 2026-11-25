@@ -9,6 +9,7 @@ defmodule ExAgent.Run.OutputPreview do
   defstruct [
     :mode,
     :schema,
+    :properties,
     :index,
     :name,
     :codec,
@@ -30,18 +31,22 @@ defmodule ExAgent.Run.OutputPreview do
 
     case params.output_mode do
       :tool ->
-        offered = MapSet.new(params.output_tools, & &1.name)
+        offered = Map.new(params.output_tools, &{&1.name, &1.parameters_json_schema})
 
         branches =
           for b <- Output.branches!(agent.output),
-              b.name in offered,
+              is_map_key(offered, b.name),
               into: %{},
-              do: {b.name, b.module}
+              do: {b.name, {b.module, properties(offered[b.name])}}
 
         if map_size(branches) > 0, do: %{preview | branches: branches}
 
       mode when mode in [:native, :prompted] ->
-        %{preview | schema: agent.output}
+        %{
+          preview
+          | schema: agent.output,
+            properties: properties(params.output_object.json_schema)
+        }
     end
   end
 
@@ -54,7 +59,17 @@ defmodule ExAgent.Run.OutputPreview do
   # branch and index. Interleaved function calls must never supply fields.
   def tool(%{mode: :tool, index: nil} = p, %{index: i, name: name} = delta, state)
       when is_integer(i) and i >= 0 and is_map_key(p.branches, name) do
-    p = %{p | schema: p.branches[name], index: i, name: name, codec: delta[:arguments_codec]}
+    {module, props} = p.branches[name]
+
+    p = %{
+      p
+      | schema: module,
+        properties: props,
+        index: i,
+        name: Retention.detach_binary(name),
+        codec: delta[:arguments_codec]
+    }
+
     append(p, delta.fragment, state)
   end
 
@@ -71,7 +86,12 @@ defmodule ExAgent.Run.OutputPreview do
     bytes = p.bytes + byte_size(chunk)
 
     if bytes <= p.limit and p.fragments < 4096 do
-      p = %{p | chunks: [chunk | p.chunks], bytes: bytes, fragments: p.fragments + 1}
+      p = %{
+        p
+        | chunks: [Retention.detach_binary(chunk) | p.chunks],
+          bytes: bytes,
+          fragments: p.fragments + 1
+      }
 
       if p.fragments == 1 or rem(p.fragments, 16) == 0 or bytes - p.sampled >= 1024,
         do: sample(p, state),
@@ -89,14 +109,20 @@ defmodule ExAgent.Run.OutputPreview do
     p = %{p | sampled: p.bytes, chunks: [bytes]}
 
     with {:ok, attrs} <- members(bytes, p),
-         {:ok, output} <- Adapter.implementation!().cast_partial(p.schema, attrs),
-         true <- output !== p.last and Retention.bytes(output) <= p.limit do
-      Run.emit(state, :output_partial, %{output: output})
+         {:ok, output} <- Adapter.implementation!().cast_partial(p.schema, p.properties, attrs),
+         true <- output !== p.last and Retention.bytes(output) <= p.limit,
+         {:ok, payload} <- ExAgent.Event.preview_payload(state.run_step, output, p.limit) do
+      Run.emit(state, :output_partial, %{output: output, payload: payload})
       ExAgent.Telemetry.execute([:output, :partial], %{count: 1}, %{mode: p.mode})
       if p.emitted + 1 < 32, do: %{p | last: output, emitted: p.emitted + 1}
     else
       _ -> p
     end
+  end
+
+  defp properties(schema) do
+    {:ok, json} = ExAgent.Tool.JSON.normalize(schema)
+    Map.fetch!(json, "properties")
   end
 
   defp object_input(bytes, %{codec: :arguments_envelope}) do
@@ -123,6 +149,7 @@ defmodule ExAgent.Run.OutputPreview do
       with "{" <> _ = object <- object_input(bytes, preview) do
         decoders = %{
           null: nil,
+          string: &Retention.detach_binary/1,
           object_start: fn parent -> {parent == :root, %{}} end,
           object_push: fn key, value, {root?, map} ->
             if Map.has_key?(map, key), do: throw(:duplicate)

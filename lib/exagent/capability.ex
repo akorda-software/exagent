@@ -39,9 +39,14 @@ defmodule ExAgent.Capability do
     * `after_run(cap, terminal)` — observes the final `ExAgent.Result` or
       `ExAgent.RunError` after an admitted attempt closes, in reverse order.
       This includes a confirmed pause and each admitted resume. A delegated
-      run invokes its own capabilities. Return values are ignored. Exceptions,
-      throws and exits are logged without their payload and later observers
-      still run. The stream consumer invokes observers after worker cleanup
+      run invokes its own capabilities. Each callback runs in a fresh monitored
+      process with a 250 ms timeout. Its `$callers` chain starts with the
+      terminal owner. Pass other context in the capability or terminal.
+      Returns are ignored. Timeouts, exceptions, throws and exits log a
+      content-free warning and later observers still run. For slow work
+      (database writes, HTTP), hand the terminal to a process you own, such
+      as a `GenServer.cast/2` or a `Task.Supervisor` child, and return. The stream consumer
+      starts the observers after worker cleanup
       and before yielding its terminal, including a guardian-reported worker
       failure. Abandoning a stream without consuming its terminal skips them.
 

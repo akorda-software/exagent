@@ -156,11 +156,21 @@ defmodule ExAgent.Workspace.Directory do
   end
 
   defp read_bytes(io, limit) do
-    case :file.read(io, limit + 1) do
-      :eof -> {:ok, ""}
-      {:ok, data} when byte_size(data) > limit -> {:error, :file_limit}
-      {:ok, data} -> if String.valid?(data), do: {:ok, data}, else: {:error, :not_file}
-      error -> fs(error)
+    case :file.read(io, limit) do
+      :eof ->
+        {:ok, ""}
+
+      {:ok, data} ->
+        with {:ok, info} <- fs(:file.read_file_info(io, time: :posix)) do
+          cond do
+            File.Stat.from_record(info).size > limit -> {:error, :file_limit}
+            String.valid?(data) -> {:ok, data}
+            true -> {:error, :not_file}
+          end
+        end
+
+      error ->
+        fs(error)
     end
   end
 
@@ -189,9 +199,15 @@ defmodule ExAgent.Workspace.Directory do
         Enum.reduce_while(names, {:ok, %{acc | count: count}}, fn name, {:ok, acc} ->
           name = IO.chardata_to_string(name)
           file = Path.join(path, name)
-          child = if relative == "", do: name, else: relative <> "/" <> name
 
-          case visit(file, name, child, acc, limit) do
+          child =
+            cond do
+              relative == :hidden or not Workspace.valid_name?(name) -> :hidden
+              relative == "" -> name
+              true -> relative <> "/" <> name
+            end
+
+          case visit(file, child, acc, limit) do
             {:ok, _} = ok -> {:cont, ok}
             error -> {:halt, error}
           end
@@ -200,12 +216,15 @@ defmodule ExAgent.Workspace.Directory do
     end
   end
 
-  defp visit(file, name, child, acc, limit) do
+  defp visit(file, child, acc, limit) do
     with {:ok, stat} <- fs(File.lstat(file, time: :posix)) do
       acc = if stat.type == :regular, do: %{acc | bytes: acc.bytes + stat.size}, else: acc
 
       cond do
-        not Workspace.valid_name?(name) ->
+        child == :hidden and stat.type == :directory ->
+          scan(file, :hidden, acc, limit)
+
+        child == :hidden ->
           {:ok, acc}
 
         not Workspace.valid_name?(child) ->

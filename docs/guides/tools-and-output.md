@@ -326,11 +326,18 @@ end
   capability order. A durable pause has `status: :paused`. An admitted resume
   invokes observers again with the new attempt's terminal. A stale reference
   rejected before admission invokes none. Delegation and workflow steps invoke
-  the leaf agent's own observers. In a lazy stream the consumer invokes them
-  after worker cleanup, just before returning the terminal. Return values are
-  ignored. An exception, throw or exit logs the module and failure kind and
-  the remaining observers still run. The terminal already records the outcome
-  of the attempt. An observer that writes externally owns its delivery guarantees.
+  the leaf agent's own observers. In a lazy stream the consumer starts them
+  after worker cleanup, including when the worker died during run-start telemetry.
+  Each callback gets a fresh monitored process and up to 250 ms. Its
+  `:"$callers"` list starts with the terminal owner and continues with that
+  owner's callers. Pass dependencies and trace handles explicitly in the
+  capability. The observer starts with a fresh process dictionary and receives
+  the terminal as its second argument. On timeout ExAgent kills the observer.
+  A timeout, exception, throw or exit logs the module and failure category,
+  then the next observer runs. Return values have no effect on the terminal.
+  An observer that writes externally owns its delivery guarantees. For slow
+  work (database writes, HTTP), hand the terminal to a process you own, such
+  as a `GenServer.cast/2` or a `Task.Supervisor` child, and return.
 - **Order.** `before_*` hooks run in list order; `after_*` and
   `on_model_request_error/4` in reverse, so the first capability wraps the
   others.

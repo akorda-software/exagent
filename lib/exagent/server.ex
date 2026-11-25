@@ -1191,7 +1191,7 @@ defmodule ExAgent.Server do
         data =
           if type == :run_started, do: Map.put(data, :prompt, inner.data[:prompt]), else: data
 
-        {:noreply, broadcast(state, type, cur, Event.payload(type, data), lineage)}
+        {:noreply, broadcast(state, type, cur, event_payload(inner, type, data), lineage)}
 
       nil ->
         {:noreply, state}
@@ -1213,7 +1213,7 @@ defmodule ExAgent.Server do
           if type == :run_started, do: Map.put(data, :prompt, event.data[:prompt]), else: data
 
         lineage = Map.take(event, [:run_id, :root_run_id, :parent_run_id])
-        {:noreply, broadcast(state, type, cur, Event.payload(type, data), lineage)}
+        {:noreply, broadcast(state, type, cur, event_payload(event, type, data), lineage)}
     end
   end
 
@@ -2157,6 +2157,15 @@ defmodule ExAgent.Server do
   end
 
   # Server runs are roots: without a RunEvent's lineage, the run is its own root.
+  defp event_payload(
+         %RunEvent{type: :output_partial, data: %{payload: payload}},
+         :output_partial,
+         _
+       ),
+       do: payload
+
+  defp event_payload(_, type, data), do: Event.payload(type, data)
+
   defp broadcast(state, type, cur, payload, lineage \\ nil) do
     seq = state.seq + 1
     run_id = cur[:run_id]

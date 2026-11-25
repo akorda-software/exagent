@@ -5,24 +5,70 @@ if Code.ensure_loaded?(Ecto) do
 
     def dump(output), do: Ecto.embedded_dump(output, :json)
 
-    def cast_partial(module, attrs) do
-      changeset = partial_changeset(struct(module), attrs)
+    # Only fields offered to the model (`props`, the normalized JSON schema
+    # properties) are cast, virtuals included; no validators run.
+    def cast_partial(module, props, attrs) do
+      changeset = partial_changeset(struct(module), attrs, props)
 
       if changeset.valid? and
-           Enum.any?(module.__schema__(:fields), &Map.has_key?(attrs, Atom.to_string(&1))),
+           Enum.any?(Map.keys(attrs), &Map.has_key?(props, &1)),
          do: {:ok, Changeset.apply_changes(changeset)}
     catch
       _, _ -> nil
     end
 
-    defp partial_changeset(%module{} = source, attrs) do
+    defp partial_changeset(%module{} = source, attrs, props) do
       embeds = module.__schema__(:embeds)
-      scalars = module.__schema__(:fields) -- embeds
+
+      virtuals =
+        Enum.filter(module.__schema__(:virtual_fields), &Map.has_key?(props, Atom.to_string(&1)))
+
+      scalars = (module.__schema__(:fields) -- embeds) ++ virtuals
 
       Enum.reduce(embeds, Changeset.cast(source, attrs, scalars), fn field, changeset ->
-        Changeset.cast_embed(changeset, field, with: &partial_changeset/2)
+        children = embed_properties(props[Atom.to_string(field)])
+        Changeset.cast_embed(changeset, field, with: &partial_changeset(&1, &2, children))
       end)
     end
+
+    defp embed_properties(%{"anyOf" => [schema | _]}), do: embed_properties(schema)
+    defp embed_properties(%{"items" => schema}), do: embed_properties(schema)
+    defp embed_properties(%{"properties" => props}), do: props
+    defp embed_properties(_), do: %{}
+
+    # embedded_dump omits virtuals. Only fields offered to the model are cast,
+    # so a changed virtual is model data. Host-only defaults stay private.
+    def preview_dump(output), do: add_virtual_changes(output, dump(output))
+
+    defp add_virtual_changes(%module{} = output, dumped) do
+      defaults = struct(module)
+
+      dumped =
+        Enum.reduce(module.__schema__(:virtual_fields), dumped, fn field, acc ->
+          if Map.fetch!(output, field) !== Map.fetch!(defaults, field) do
+            {:ok, value} =
+              Ecto.Type.embedded_dump(
+                module.__schema__(:virtual_type, field),
+                Map.fetch!(output, field),
+                :json
+              )
+
+            Map.put(acc, field, value)
+          else
+            acc
+          end
+        end)
+
+      Enum.reduce(module.__schema__(:embeds), dumped, fn field, acc ->
+        key = module.__schema__(:field_source, field)
+        Map.update!(acc, key, &add_virtual_changes(Map.fetch!(output, field), &1))
+      end)
+    end
+
+    defp add_virtual_changes(values, dumped) when is_list(values),
+      do: Enum.zip_with(values, dumped, &add_virtual_changes/2)
+
+    defp add_virtual_changes(nil, dumped), do: dumped
 
     def json_schema(mod) do
       changeset = apply_changeset(struct(mod), %{})

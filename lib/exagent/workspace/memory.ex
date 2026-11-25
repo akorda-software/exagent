@@ -32,8 +32,8 @@ defmodule ExAgent.Workspace.Memory do
     with {:ok, scope} <- Memory.resolve_scope(selector, ctx) do
       Memory.transact(memory, scope, fn files ->
         with true <- map_size(files) <= limits.entries,
-             {:ok, _} <- Tree.put(relative(files), path, expected, text, limits) do
-          {:write, Map.put(files, "/memories/" <> path, text), "Written."}
+             {:ok, updated} <- Tree.put(relative(files), path, expected, text, limits) do
+          {:write, Map.put(files, "/memories/" <> path, Map.fetch!(updated, path)), "Written."}
         else
           false -> {:reject, :scan_limit}
           {:error, reason} -> {:reject, reason}

@@ -83,7 +83,9 @@ defmodule ExAgent.WorkingData do
     do: effect["state"] == "confirmed" and effect["outcome"]["status"] == "succeeded"
 
   defp restore_change("write_todos", %{"items" => items}, %Plan{} = cap, _, pos, data) do
-    if Plan.valid?(cap, items), do: {:ok, Map.put(data, :plan, {pos, items})}, else: :error
+    if Plan.valid?(cap, items),
+      do: {:ok, Map.put(data, :plan, {pos, Plan.detach(items)})},
+      else: :error
   end
 
   defp restore_change(name, args, _, %Workspace{} = cap, pos, data)

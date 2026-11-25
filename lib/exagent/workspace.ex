@@ -372,24 +372,30 @@ defmodule ExAgent.Workspace do
     end
   end
 
-  defp search("grep", entries, _, pattern, backend, cap) do
+  defp search("grep", entries, _, pattern, {module, handle, ctx, limits}, cap) do
     files = for {path, :file} <- entries, do: path
 
-    Enum.reduce_while(files, {:ok, [], 0}, fn path, {:ok, hits, used} ->
-      case read(backend, path) do
-        {:ok, text} when used + byte_size(text) <= cap.limits.total_bytes ->
-          hits = if String.contains?(text, pattern), do: [path | hits], else: hits
+    Enum.reduce_while(files, {:ok, [], limits.total_bytes}, fn
+      _, {:ok, _, 0} ->
+        {:halt, {:error, :scan_limit}}
 
-          if length(hits) > cap.max_results,
-            do: {:halt, {:ok, hits}},
-            else: {:cont, {:ok, hits, used + byte_size(text)}}
+      path, {:ok, hits, remaining} ->
+        bounded = %{limits | file_bytes: min(limits.file_bytes, remaining)}
 
-        {:ok, _} ->
-          {:halt, {:error, :scan_limit}}
+        case read({module, handle, ctx, bounded}, path) do
+          {:ok, text} ->
+            hits = if String.contains?(text, pattern), do: [path | hits], else: hits
 
-        error ->
-          {:halt, error}
-      end
+            if length(hits) > cap.max_results,
+              do: {:halt, {:ok, hits}},
+              else: {:cont, {:ok, hits, remaining - byte_size(text)}}
+
+          {:error, :file_limit} when remaining < limits.file_bytes ->
+            {:halt, {:error, :scan_limit}}
+
+          error ->
+            {:halt, error}
+        end
     end)
     |> case do
       {:ok, hits, _} -> {:ok, Enum.reverse(hits)}

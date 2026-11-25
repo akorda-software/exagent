@@ -9,23 +9,58 @@ defmodule ExAgent.Run.Capabilities do
   alias ExAgent.{ModelRequest, ModelSettings, Options, Tool}
   alias ExAgent.Message.{Part, Request, Response, Usage}
   require Logger
+  @observer_timeout 250
 
   def after_run(capabilities, {_status, terminal} = result) do
     for cap <- Enum.reverse(capabilities) do
       mod = impl(cap)
 
       if function_exported?(mod, :after_run, 2) do
-        try do
-          mod.after_run(cap, terminal)
-        catch
-          kind, _reason ->
-            Logger.warning("ExAgent after_run observer #{inspect(mod)} failed (#{kind})")
-        end
+        observe(mod, cap, terminal)
       end
     end
 
     result
   end
+
+  defp observe(mod, cap, terminal) do
+    callers = [self() | Process.get(:"$callers", [])]
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        # Bound the observer's lifetime even if its terminal owner disappears.
+        {:ok, timer} = :timer.kill_after(@observer_timeout)
+        Process.put(:"$callers", callers)
+
+        try do
+          mod.after_run(cap, terminal)
+        catch
+          kind, _ -> exit({:observer_failed, kind})
+        after
+          :timer.cancel(timer)
+        end
+      end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, :normal} ->
+        :ok
+
+      {:DOWN, ^ref, :process, ^pid, {:observer_failed, kind}}
+      when kind in [:error, :throw, :exit] ->
+        observer_warning(mod, kind)
+
+      {:DOWN, ^ref, :process, ^pid, _} ->
+        observer_warning(mod, :terminated)
+    after
+      @observer_timeout ->
+        Process.exit(pid, :kill)
+        Process.demonitor(ref, [:flush])
+        observer_warning(mod, :timeout)
+    end
+  end
+
+  defp observer_warning(mod, kind),
+    do: Logger.warning("ExAgent after_run observer #{inspect(mod)} failed (#{kind})")
 
   @definition "ExAgent.new"
   @content_statuses [:succeeded, :tool_error, :validation_error]

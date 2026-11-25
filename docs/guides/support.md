@@ -44,7 +44,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Publish tools and agents | `ExAgent.MCP.Server`, optional `ExAgent.MCP.Server.Plug` | Revision 2025-06-18, JSON POST, principal-bound sessions, per-session call rate, byte-bounded discovery, structured results, cancellation and explicit unconfirmed effects. [MCP](mcp.md#publish-tools-and-agents) |
 | Traces | Native OpenTelemetry instrumentation and the optional ReqLLM bridge | The host owns SDK/exporter; content is off by default. |
 | Framework metrics | `ExAgent.Telemetry.metrics/0` with the optional `:telemetry_metrics` dependency | Counts and latency summaries for LiveDashboard and reporters, with bounded tags. |
-| Terminal observers | Capability `after_run/2` | Receives a result or run error per closed attempt, including durable pauses. |
+| Terminal observers | Capability `after_run/2` | Receives a result or run error per closed attempt, including durable pauses. Each observer has a separate process and a 250 ms budget. |
 | Structured stream previews | `{:output_partial, %{step: step, output: struct}}` | Sampled before validation. Only the final result is authoritative. |
 | Metrics | Opt-in ReqLLM bridge with experimental API/SDK 0.6 and a reader | Fixed instruments and bounded model labels; metric destination is separate from trace ingestion. |
 

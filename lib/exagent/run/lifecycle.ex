@@ -11,7 +11,7 @@ defmodule ExAgent.Run.Lifecycle do
   alias ExAgent.Run
   alias ExAgent.Run.{Loop, Restore, Result}
 
-  def run(agent, prompt, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2) do
+  def run(agent, prompt, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2, admitted \\ nil) do
     opts = ExAgent.Continuation.Writer.bind_deadline(opts)
     {prompt, prompt_check} = prompt_content(prompt)
     state = Run.init_state(agent, prompt, opts)
@@ -23,7 +23,7 @@ defmodule ExAgent.Run.Lifecycle do
            do: :ok
 
     case admission do
-      :ok -> run_retained(state, opts, observer)
+      :ok -> run_retained(state, opts, observer, admitted)
       {:error, reason} -> rejected(state, opts, reason)
     end
   end
@@ -59,7 +59,13 @@ defmodule ExAgent.Run.Lifecycle do
   # continuation map itself is checked by its writer.
   defp continuation_config(opts), do: ExAgent.Continuation.Writer.config(opts[:continuation])
 
-  def resume(agent, reference, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2) do
+  def resume(
+        agent,
+        reference,
+        opts,
+        observer \\ &ExAgent.Run.Capabilities.after_run/2,
+        admitted \\ nil
+      ) do
     opts = ExAgent.Continuation.Writer.bind_deadline(opts)
     state = Run.init_state(agent, nil, opts)
 
@@ -81,7 +87,7 @@ defmodule ExAgent.Run.Lifecycle do
       opts =
         opts |> Keyword.put(:continuation_record, record) |> Keyword.put(:permission_floor, floor)
 
-      run_retained(state, opts, observer)
+      run_retained(state, opts, observer, admitted)
     else
       false -> Run.fail(state, :continuation_conflict)
       {:error, reason} -> Run.fail(state, reason)
@@ -89,7 +95,15 @@ defmodule ExAgent.Run.Lifecycle do
     end
   end
 
-  def run_retained(state, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2) do
+  def run_retained(
+        state,
+        opts,
+        observer \\ &ExAgent.Run.Capabilities.after_run/2,
+        admitted \\ nil
+      ) do
+    if admitted,
+      do: admitted.(Result.result(nil, state, :running) |> Map.put(:attempt_id, state.attempt_id))
+
     agent = state.agent
     config = Observability.configuration(agent.observability, opts)
     state = %{state | observability: config}

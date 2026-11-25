@@ -253,7 +253,9 @@ agent = ExAgent.new(model: model, capabilities: [Plan.capability(), workspace])
 list clears it. The statuses are `pending`, `in_progress` and `completed`. The
 default limits are 32 items and 8192 JSON-encoded bytes. Set `:max_items` and
 `:max_bytes` to adjust them. A request gets one bounded reminder containing
-the current plan. The canonical history retains the model's original tool call
+the current plan as a separate final user message, after the tool returns.
+The reminder keeps earlier requests and signed reasoning exchanges intact.
+The canonical history retains the model's original tool call
 and a short acknowledgement. Passing that history into a new run starts a new
 checklist. Plan works with synchronous runs, streams and agent continuations.
 Composition and Flow currently require a canonical request and reject Plan
@@ -277,7 +279,10 @@ Use single slashes and omit trailing slashes, dot segments and hidden names.
 Listings and searches return `paths` and `truncated`. Narrow the directory
 or pattern when truncated. A scan above `:max_entries` fails explicitly.
 Defaults are 128 scanned entries, 32 results, 32 KiB per file and 128 KiB
-per mount and grep scan. Configure `:max_entries`, `:max_results`,
+per mount and grep scan. Before reading each file, grep limits the backend
+read to the remaining bytes. A further file after exhaustion returns
+`:scan_limit`. Directory quotas include hidden subtrees and unlisted entries.
+Configure `:max_entries`, `:max_results`,
 `:max_file_bytes` and `:max_total_bytes` on the capability. Memory loads
 the backend's existing scope before applying workspace bounds.
 
@@ -313,6 +318,12 @@ inspect the destination and remove any stale lock directory or temporary file
 before the next write. Directory scans cap the number of entries examined;
 the underlying directory listing materializes one directory's names before
 checking its count. Scratch and Memory create implicit directories.
+
+The directory backend uses the filesystem's resolved destination and its size
+when accounting for a replacement under the write lock. Names inherit the
+filesystem's case rules. Testing covered case-sensitive POSIX filesystems.
+On case-insensitive mounts, spellings can alias a file. A host policy that
+requires distinct names must enforce that requirement when selecting a mount.
 
 For offloaded tool returns, mount the same store passed to `Tool.OutputLimit` as
 `{"/results", Workspace.results(store), :read_only}`. Read a known reference

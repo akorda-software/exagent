@@ -335,7 +335,8 @@ Both transports report the same protocol failure with the same reason:
 
 | Failure | Direct call, discovery or handshake | Generated tool |
 |---|---|---|
-| Valid JSON-RPC error | `{:error, {:jsonrpc_error, code}}` | failed, `{:jsonrpc_error, code}` |
+| Unconfirmed tool effect (`-32004`) | `{:error, {:jsonrpc_error, -32004}}` | `{:unknown, :result_unconfirmed}` |
+| Other valid JSON-RPC errors | `{:error, {:jsonrpc_error, code}}` | failed, `{:jsonrpc_error, code}` |
 | Unreadable JSON-RPC reply | `{:error, :invalid_jsonrpc}` | `{:unknown, :invalid_jsonrpc}` |
 | Unreadable `tools/call` content | `{:error, :invalid_tool_result}` | `{:unknown, :invalid_tool_result}` |
 | Unreadable catalogue | `{:error, :invalid_tools}` | not applicable |

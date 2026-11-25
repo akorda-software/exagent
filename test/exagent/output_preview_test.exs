@@ -48,6 +48,96 @@ defmodule ExAgent.OutputPreviewTest do
     def request_stream(m, _, _, _), do: m.deltas ++ [{:response, %Response{parts: [m.final]}, m}]
   end
 
+  defmodule Draft do
+    use Ecto.Schema
+    @primary_key false
+    embedded_schema do
+      field(:note, :string, virtual: true)
+      field(:private, :string, virtual: true)
+    end
+
+    def changeset(source, attrs) do
+      source |> Ecto.Changeset.cast(attrs, [:note]) |> Ecto.Changeset.validate_required([:note])
+    end
+  end
+
+  defmodule Quote do
+    use Ecto.Schema
+    @primary_key false
+    embedded_schema do
+      field(:amount, :decimal)
+    end
+  end
+
+  test "a retained argument fragment owns its budgeted bytes" do
+    alias ExAgent.Run.OutputPreview
+    slice = binary_part(:binary.copy("x", 2048), 80, 80)
+
+    p =
+      OutputPreview.new(%{
+        on_event: self(),
+        params: %{
+          output_mode: :tool,
+          output_tools: [
+            %{
+              name: "final_result",
+              parameters_json_schema: ExAgent.OutputSchema.json_schema(Draft)
+            }
+          ]
+        },
+        agent: %{output: Draft},
+        max_payload_bytes: 512
+      })
+
+    p = OutputPreview.tool(p, %{index: 1, name: "final_result", fragment: "{"}, %ExAgent.Run{})
+    p = OutputPreview.tool(p, %{index: 1, fragment: slice}, %ExAgent.Run{})
+    assert p.bytes == 81
+    assert :binary.referenced_byte_size(hd(p.chunks)) == 80
+  end
+
+  test "an advertised virtual field can produce the only change in a draft" do
+    bytes = ~s({"note":"hello","private":"unadvertised"})
+    model = %Source{deltas: [{:text_delta, bytes}], final: text(bytes)}
+
+    events =
+      ExAgent.new(model: model, output: Draft, output_mode: :native)
+      |> ExAgent.run_stream("go")
+      |> Enum.to_list()
+
+    assert [%Draft{note: "hello", private: nil} = draft] = previews(events)
+
+    assert %{output: %{"note" => "hello"} = fields} =
+             Event.payload(:output_partial, %{step: 1, output: draft})
+
+    refute Map.has_key?(fields, "private")
+    assert {:result, %{output: ^draft}} = List.last(events)
+  end
+
+  test "the published JSON must also fit the preview budget, including decimal expansion" do
+    alias ExAgent.Run.OutputPreview
+    owner = self()
+    state = %ExAgent.Run{on_event: &send(owner, {:event, &1})}
+
+    p =
+      OutputPreview.new(%{
+        on_event: self(),
+        params: %{
+          output_mode: :native,
+          output_object: %{json_schema: ExAgent.OutputSchema.json_schema(Quote)}
+        },
+        agent: %{output: Quote},
+        max_payload_bytes: 512
+      })
+
+    _ = OutputPreview.text(p, ~s({"amount":"1e600"}), state)
+    refute_received {:event, _}
+    _ = OutputPreview.text(p, ~s({"amount":"1e80"}), state)
+    assert_received {:event, event}
+    {:output_partial, data} = ExAgent.RunEvent.element(event)
+    assert event.data.payload == Event.payload(:output_partial, data)
+    assert byte_size(Jason.encode!(event.data.payload)) <= 512
+  end
+
   defp raw(i, name, fragment), do: {:tool_call_delta, %{index: i, name: name, fragment: fragment}}
   defp text(json), do: %Part.Text{content: json}
   defp call(attrs), do: %Part.ToolCall{tool_call_id: "o", tool_name: "final_result", args: attrs}

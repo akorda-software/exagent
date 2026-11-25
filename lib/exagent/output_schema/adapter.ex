@@ -30,6 +30,20 @@ defmodule ExAgent.OutputSchema.Adapter do
 
   def dump(output), do: output
 
+  @doc false
+  # Partial-output events also publish changed virtual fields offered to the model.
+  def preview_dump(%mod{} = output) do
+    with true <- function_exported?(mod, :__schema__, 1),
+         Jason.Encoder.Any <- Jason.Encoder.impl_for(output),
+         {:module, adapter} <- Code.ensure_loaded(EctoAdapter) do
+      adapter.preview_dump(output)
+    else
+      _ -> output
+    end
+  end
+
+  def preview_dump(output), do: output
+
   def implementation! do
     case Code.ensure_loaded(EctoAdapter) do
       {:module, adapter} ->
