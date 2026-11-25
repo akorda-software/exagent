@@ -73,6 +73,10 @@ defmodule ExAgent.Retention do
     end
   end
 
+  # Admission measures the candidate without making it the retained history.
+  def appended_history_bytes(messages, message),
+    do: appended_bytes(history_bytes(messages), message)
+
   def image_returns?(messages) do
     case Process.get(@history_cache) do
       {^messages, _, images, _} -> images
@@ -271,6 +275,13 @@ defmodule ExAgent.Retention do
   end
 
   def usage(_), do: {Usage.qualify(nil), :invalid_model_usage}
+
+  # Own the bytes once, when an external report enters the ledger. Internal
+  # pricing and totals can then reuse its details without walking them again.
+  def retain_usage(report) do
+    {bounded, error} = usage(report)
+    {detach_slices(bounded), error}
+  end
 
   defp bounded_usage(usage) do
     size = bytes(usage)

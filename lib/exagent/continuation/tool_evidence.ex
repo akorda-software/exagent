@@ -55,7 +55,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def observe(input) do
     with :ok <- Usage.validate(input),
-         {retained, error} <- Retention.usage(Usage.qualify(input)),
+         {retained, error} <- Retention.retain_usage(Usage.qualify(input)),
          {:ok, data} <- JSON.normalize(Usage.to_map(retained)),
          {:ok, _} <- JSON.encoded_result(data),
          {normalized, normalized_error} <- Retention.usage(Usage.from_map!(data)),

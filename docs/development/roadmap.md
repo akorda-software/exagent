@@ -21,6 +21,19 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   en `run_load_test.exs` y siete escenarios en `test/support/load_probe.exs`.
   Los totales del ledger y las listas cronológicas aún requieren recorridos
   repetidos. [Medidas offline y límites](../guides/observability.md#offline-load-measurements).
+- **Rendimiento bajo carga (olas 7–8).** Pila constante, progreso bajo demanda
+  y totales incrementales por ancestro. `incremental_totals_test.exs` contrasta
+  los precios con el fold histórico y seis fixtures C7. Los precios sensibles
+  al orden y las exportaciones aún recorren operaciones. La lista cronológica
+  pública también requiere materializar su prefijo.
+  `run_retention_lifecycle_test.exs` acota los bytes del hook rechazado, de
+  los recibos y de los hijos cerrados, incluido el uso parcial tras muerte.
+  Sonda `load_probe.exs long`, 50/200/800 pasos, medianas de tres pares
+  alternados sobre el mismo host compartido: antes 896/971/1017 µs y
+  28,0k/27,7k/27,4k reducciones por paso, después 869/859/838 µs y
+  28,3k/28,2k/27,7k. En ambas versiones, 105 palabras de pila y
+  1790/7190/28790 bytes de binarios referenciados por el ledger en el paso final.
+  [Medidas offline y límites](../guides/observability.md#offline-load-measurements).
 - **Inventario de snapshots e instancias ETS (ola 7).** Implementados el listado
   etiquetado por ámbito y los propietarios ETS con nombre e ID de hijo por instancia.
   `store_test.exs`, `store_repo_contract_test.exs` y `runtime_namespace_test.exs`
@@ -47,11 +60,6 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `server_history_page_test.exs`, `conversations_cluster_test.exs`, la prueba
   de dos lectores del chat generado y la VM sin Ecto. Los hosts deben aplicar
   el filtro de linaje a las vistas que ya generaron.
-  Seguimiento en `incremental_totals_test.exs`: sumas por ancestro, precios
-  idénticos al fold histórico, seis fixtures C7 y controles de recorridos.
-  A 50/200/800 pasos, unas 25k reducciones por paso. Persisten el coste de
-  materializar la lista pública y el de las sumas sensibles al orden.
-  [Medidas offline y límites](../guides/observability.md#offline-load-measurements).
 
 - **Tools en Bedrock Converse (ola 6).** Evaluación offline cerrada con rechazo
   del perfil en ReqLLM 1.31.0. `req_llm_bedrock_test.exs` verifica SigV4, ida

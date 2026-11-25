@@ -142,7 +142,7 @@ defmodule ExAgent.ExecutionScope do
 
   @doc "Replaces the cumulative usage snapshot of one model request."
   def record_usage(scope, id, usage, complete? \\ false) do
-    {usage, retention_error} = Retention.usage(usage)
+    {usage, retention_error} = Retention.retain_usage(usage)
 
     with :ok <- validate_usage(usage),
          {:ok, model, descriptors, previous, previous_costs} <-
@@ -202,7 +202,7 @@ defmodule ExAgent.ExecutionScope do
 
   @doc "Accounts legacy tool-contributed usage once, without inventing its model's price."
   def contribute(scope, id, %Usage{} = usage) do
-    {usage, error} = Retention.usage(usage)
+    {usage, error} = Retention.retain_usage(usage)
     result = call(scope.pid, {:contribute, scope.token, id, usage})
     if error, do: {:error, error}, else: result
   end
@@ -661,17 +661,7 @@ defmodule ExAgent.ExecutionScope do
         {:reply, :ok, state}
 
       %{token: ^token} = operation ->
-        usage = if operation.finalized, do: operation.usage, else: Usage.partial(operation.usage)
-        operation = %{operation | active: false, finalized: true, usage: usage}
-        # The same immutable per-ancestor evidence used on restore. Keep the
-        # terminal receipt for duplicate reports, release the live model/cursor
-        # and pricing callbacks, and price each ancestor only once.
-        prices = Map.new(operation.ancestors, &{&1, priced_usage(operation, &1)})
-
-        closed =
-          operation |> Map.drop([:model, :descriptors, :costs]) |> Map.put(:priced_usages, prices)
-
-        {:reply, :ok, settle_operation(state, id, closed)}
+        {:reply, :ok, close_request(state, id, operation)}
 
       _ ->
         {:reply, {:error, :unknown_operation}, state}
@@ -1466,22 +1456,50 @@ defmodule ExAgent.ExecutionScope do
   defp cost_source(nil, usage), do: Usage.qualify(usage).accounting["cost"]["source"]
   defp cost_source(_, _), do: "estimator"
 
+  defp close_request(state, id, operation) do
+    usage = if operation.finalized, do: operation.usage, else: Usage.partial(operation.usage)
+    operation = %{operation | active: false, finalized: true, usage: usage}
+    prices = Map.new(operation.ancestors, &{&1, priced_usage(operation, &1)})
+
+    # The terminal receipt and each ancestor's quote survive the live cursor.
+    closed =
+      operation |> Map.drop([:model, :descriptors, :costs]) |> Map.put(:priced_usages, prices)
+
+    settle_operation(state, id, closed)
+  end
+
   defp close_node(state, token) do
     case Map.get(state.nodes, token) do
-      nil ->
-        state
-
-      node ->
+      %{active: true} = node ->
         Process.demonitor(node.monitor, [:flush])
         if table = node[:working_table], do: :ets.delete(table)
-        state = update_in(state.nodes[token], &Map.delete(&1, :working_table))
         if node.guardian, do: send(node.guardian, :finished)
-        state = put_in(state.nodes[token].active, false)
 
-        Enum.reduce(node.open, state, fn id, acc ->
-          op = acc.operations[id]
-          if op.token == token, do: put_operation(acc, id, %{op | active: false}), else: acc
+        closed = %{
+          node
+          | active: false,
+            estimator: nil,
+            estimator_model_id: nil,
+            approve: nil,
+            permissions: nil,
+            permission_floor: nil,
+            permission_floors: [],
+            fixture: nil,
+            rate_limiter: nil,
+            owner: nil,
+            monitor: nil,
+            guardian: nil
+        }
+
+        state = put_in(state.nodes[token], Map.delete(closed, :working_table))
+
+        Enum.reduce(node.open, state, fn id, state ->
+          operation = Map.fetch!(state.operations, id)
+          if operation.token == token, do: close_request(state, id, operation), else: state
         end)
+
+      _ ->
+        state
     end
   end
 

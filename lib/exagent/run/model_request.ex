@@ -546,8 +546,9 @@ defmodule ExAgent.Run.ModelRequest do
 
     with {:ok, response} <- identify_calls(response),
          :ok <- Retention.check(response, state.max_payload_bytes, :response),
-         appended = Run.append_message(state, response),
-         {:ok, slot} <- response_slots(appended, response) do
+         size = Retention.appended_history_bytes(state.messages, response),
+         {:ok, slot} <- response_slots(state, response, size) do
+      appended = Run.append_message(state, response)
       state = %{appended | tool_return_bytes: slot}
       state = Result.progress(state)
 
@@ -630,16 +631,11 @@ defmodule ExAgent.Run.ModelRequest do
   defp effective_response(%Response{} = response, original, confirmed, prefix) do
     with {:ok, response} <- identify_calls(response),
          response = %{response | usage: original.usage, finish_reason: original.finish_reason},
-         appended = Run.append_message(prefix, response),
-         updated = %{confirmed | messages: appended.messages},
-         :ok <-
-           Retention.check_bytes(
-             Retention.history_bytes(updated.messages),
-             confirmed.max_history_bytes,
-             :hook
-           ),
+         size = Retention.appended_history_bytes(prefix.messages, response),
+         :ok <- Retention.check_bytes(size, confirmed.max_history_bytes, :hook),
          :ok <- Retention.check(response, confirmed.max_payload_bytes, :response),
-         {:ok, slot} <- response_slots(updated, response) do
+         {:ok, slot} <- response_slots(confirmed, response, size) do
+      updated = %{confirmed | messages: Run.append(prefix.messages, response)}
       {:ok, response, Result.progress(%{updated | tool_return_bytes: slot})}
     else
       {:error, {:retention_limit_exceeded, _}} = error -> error
@@ -647,11 +643,11 @@ defmodule ExAgent.Run.ModelRequest do
     end
   end
 
-  defp response_slots(state, response) do
+  defp response_slots(state, response, size) do
     payload_limit = Retention.slot_limit(state.continuation_version, state.max_payload_bytes)
 
     Retention.slots_for_size(
-      Retention.history_bytes(state.messages),
+      size,
       response,
       state.run_id,
       state.max_history_bytes,

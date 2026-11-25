@@ -38,6 +38,13 @@ An earlier 201-step measurement found a 96-word run stack, 2.00 MB of
 run-referenced binaries and 7.2 kB of ledger-referenced binaries after
 releasing past model cursors. The canonical history then occupied 2.25 MB.
 
+Retention tests also sample the run while its terminal progress callback waits
+and the ledger while its root remains alive. A rejected 256 KiB hook replacement
+leaves under 16 KiB of referenced binaries in the run. Three terminal reports
+with slices of separate 512 KiB buffers leave under 12 KiB in the ledger.
+A killed child retains its reported token counts and partial price subtotal
+for export, and releases its model cursor.
+
 Times under concurrency are batch wall time divided by completed units.
 Process samples follow a full GC and count distinct backing binaries per
 process. Binaries can be shared between processes. VM samples are point

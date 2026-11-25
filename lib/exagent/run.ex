@@ -306,18 +306,13 @@ defmodule ExAgent.Run do
         do: %Request{parts: parts},
         else: %Request{parts: parts, run_id: state.run_id, timestamp: DateTime.utc_now()}
 
-    updated = append_message(state, request)
-
-    case Retention.check_bytes(
-           Retention.history_bytes(updated.messages),
-           state.max_history_bytes,
-           :history
-         ) do
-      :ok ->
-        {:ok, Result.progress(updated)}
-
-      {:error, _} = error ->
-        error
+    with :ok <-
+           Retention.check_bytes(
+             Retention.appended_history_bytes(state.messages, request),
+             state.max_history_bytes,
+             :history
+           ) do
+      {:ok, Result.progress(append_message(state, request))}
     end
   end
 

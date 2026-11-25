@@ -75,6 +75,8 @@ Host request/tool counters count admissions. Token values have declared
 normalized or reported quality; cost is an estimate in cents. Missing usage or
 price is unknown rather than zero. A limit checked after a response is not an
 invoice ceiling for work already in flight. Parent totals include their children.
+If a child owner dies during a request, the ledger keeps the observations
+received so far and reports partial coverage for that request.
 
 A timeout, cancellation, lost storage acknowledgement or process death cannot
 prove an external effect did not happen. Checkpoint retry saves the same state;

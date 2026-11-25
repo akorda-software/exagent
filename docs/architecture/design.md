@@ -159,7 +159,11 @@ Cada paso devuelve al driver el estado para la siguiente iteración después de
 cerrar su petición y sus protecciones. El ledger conserva por operación cerrada
 el recibo de contabilidad y el uso de cada ancestro. Mantiene un acumulado por
 ancestro y añade las peticiones aún abiertas al consultar. El índice de
-retención liga sus medidas al historial inmutable del intento. El lote proyecta progreso
+retención incorpora cada respuesta tras comprobar sus límites y reservar espacio para
+los retornos de tools. El recibo y los precios conservan porciones de binario con
+respaldo propio. Cuando termina un nodo, incluso si muere su dueño, el ledger
+liquida sus peticiones abiertas con la evidencia disponible y libera sus callbacks.
+El lote proyecta progreso
 solo si hay un consumidor. El coste de los recorridos del historial y del ledger
 se mide con la [sonda de carga](../guides/observability.md#offline-load-measurements).
 
@@ -1747,6 +1751,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Impacto y migración.** API aditiva. Los scripts existentes conservan su formato.
 - **Evidencia.** Pruebas offline de fallback, parciales, contabilidad, steering,
   aborto de Server y limpieza del borrador en el LiveView generado.
+
+### 2026-11-25 — Retención del historial y cierre del ledger delegado
+
+- **Problema.** Un progreso terminal bloqueado conservaba una transformación de hook rechazada. Un recibo pequeño podía fijar un búfer de varios MiB, y los hijos cerrados conservaban cursores, IDs abiertos o callbacks hasta el cierre de la raíz.
+- **Decisión.** Comprobar el candidato y la reserva de tools antes de actualizar el índice de historial. Desacoplar las porciones al recibir o restaurar uso. Compartir la liquidación entre el fin de petición y el cierre de su nodo, conservando los precios de cada ancestro y la cobertura parcial.
+- **Alternativas.** Recalcular todo el ledger al cerrar un hijo recorrería operaciones ajenas. Descartar sus recibos impediría exportar el uso de una petición interrumpida.
+- **Impacto y migración.** Corrección interna. El consumidor conserva el mismo formato C7 y puede leer el uso conocido del hijo tras su muerte.
+- **Evidencia.** `run_retention_lifecycle_test.exs` mide bytes referenciados tras GC y contrasta el uso con el fold de la exportación. `incremental_totals_test.exs` verifica los precios históricos y seis fixtures publicados.
 
 ### 2026-11-25 — Acumular uso con la misma representación publicada
 

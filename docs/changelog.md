@@ -15,6 +15,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   previews, cumulative usage and a terminal response or typed error. Existing
   scripts need no migration. [Streaming failure example](guides/testing.md#script-a-streaming-failure)
 
+- Rejected response hooks release their candidate before terminal progress.
+  Usage receipts own their binary slices. When a delegated run ends or its owner
+  dies, the ledger releases its callbacks and open model cursors and keeps the
+  observed usage and ancestor prices available for snapshots and C7 export.
+
 - Long runs now index settled usage, history size, image presence and omitted
   payloads. Context-free live tools can avoid copying the conversation. The
   ledger preserves historical floating-point prices and C7 receipt encoding.

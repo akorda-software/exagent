@@ -29,7 +29,7 @@ defmodule ExAgent.Continuation.ScopeLedger do
            batch_counts: %{},
            retry_batches: %{}
          },
-         {:ok, _} <- restore(state, data) do
+         {:ok, _} <- decode(state, data) do
       :ok
     else
       _ -> {:error, :invalid_scope_checkpoint}
@@ -228,12 +228,18 @@ defmodule ExAgent.Continuation.ScopeLedger do
 
     # Use the same integrity checks for emission and import; no executable state
     # escapes the process and partial model operations stay qualified as partial.
-    with {:ok, _} <- restore(state, data), do: {:ok, data}
+    with {:ok, _} <- decode(state, data), do: {:ok, data}
   rescue
     _ -> {:error, :invalid_scope_checkpoint}
   end
 
   def restore(state, data) do
+    with {:ok, restored} <- decode(state, data) do
+      {:ok, update_in(restored.operations, &Retention.detach_slices/1)}
+    end
+  end
+
+  defp decode(state, data) do
     data = if is_map(data), do: Map.put_new(data, "retry_batches", []), else: data
 
     with true <-
