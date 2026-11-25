@@ -66,6 +66,68 @@ budgets, cancellation, failed checkpoint and duplicate approval/job wake-ups.
 A failed final result must not accidentally make the application repeat a
 completed tool. Verify that checkpoint retry only repeats storage.
 
+## Replay with tool substitutes
+
+A model cassette can request a real application tool. Supply `:tool_stubs` to
+`Fixture.open/2` to require a test callback for every admitted tool name in
+the run tree. Use the same map when recording and replaying so that the next
+model request contains the expected tool result.
+
+```elixir
+alias ExAgent.{Fixture, Message, Models, Tool}
+
+counter = :atomics.new(1, [])
+write = Tool.new(name: "write", takes_ctx: false, call: fn _ ->
+  :atomics.add(counter, 1, 1)
+  "live"
+end)
+call = %Message.Part.ToolCall{tool_name: "write", tool_call_id: "w1", args: %{}}
+agent = ExAgent.new(model: %Models.Test{script: [{:tool_calls, [call]}, "done"]}, tools: [write])
+stubs = %{"write" => fn ctx, _args -> {:ok, "saved " <> ctx.tool_call_id} end}
+path = Path.join(System.tmp_dir!(), "write-#{System.unique_integer([:positive])}.json")
+
+try do
+  for mode <- [:record, :replay] do
+    {:ok, f} = Fixture.open(path, mode: mode, tool_stubs: stubs)
+    try do
+      "done" = ExAgent.run!(agent, "Save it", fixture: f)
+    after
+      {:ok, _stats} = Fixture.close(f)
+    end
+  end
+  0 = :atomics.get(counter, 1)
+after
+  File.rm(path)
+end
+```
+
+For an existing cassette handle, `ExAgent.Testing.with_tool_stubs(f, stubs)`
+returns a strict view for one run. Views share the cassette cursor. Each
+callback takes validated arguments or `(context, args)` and returns a normal
+tool result. Permission denials, invalid arguments and required approvals
+follow the application's usual path. A permitted call absent from the map
+fails with `{:tool_execution_failed, name, :missing_tool_stub}`. Use `%{}`
+to test that a run executes no tools. The identity is the offered name. A
+context-aware stub can distinguish callers with `ctx.agent_name`.
+
+For volatile delegation, register a test delegation callback, for example
+`%{"delegate" => ExAgent.Coordination.delegation_tool(test_child).call}`,
+and add substitutes for the child's tools. Children started with
+`ExAgent.run_child/4` inherit the parent's fixture. With durable delegation,
+bind the descriptor and its loader to the test child and register
+`"delegate" => :delegate` so C7 can journal its real child node.
+`:delegate` on an ordinary callable, or a callback on a durable descriptor,
+fails admission with `:invalid_delegate_stub`. Capability hooks, approval
+callbacks, output validators, delegate loaders and evaluators execute host code.
+
+Give each durable test its own Store namespace, continuation ID, definition
+and versioned test policy. Pass the strict fixture on both the initial run
+and resume, under `:root_options` for Composition and Flow. C7 derives its
+persisted root policy from the host policy and stub inventory. An omitted or
+changed inventory fails the binding check on resume. Version the host policy
+when callback behavior changes. Supply the original test policy each time.
+The persisted policy ID `exagent.strict_tools` belongs to the framework.
+
 ## Test the external boundary separately
 
 | Your application uses | Verify |
@@ -114,7 +176,9 @@ Replay answers each model request from the recorded cassette and blocks live
 model dispatch across the VM. It checks the model, its static configuration,
 the messages, instructions, tool definitions, output configuration and model
 settings except `:timeout`, so a changed request needs a new recording. Tools
-and evaluators actually run, so keep them deterministic. A case is recorded
+run their application callbacks by default. Put `tool_stubs: stubs` under
+`:fixtures` in the suite options for strict recording and replay. Keep the
+substitutes and evaluators deterministic. A case is recorded
 when every model request succeeded, even if it fails deterministically; the
 pass-rate gate then decides on replay.
 

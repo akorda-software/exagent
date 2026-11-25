@@ -205,6 +205,10 @@ defmodule ExAgent.Run.DurableToolExecution do
       permission == :reviewer_denied ->
         reject_tool10(original, state, "reviewer_denied", nil)
 
+      match?({:error, {:tool_execution_failed, _, _}}, permission) ->
+        {:error, reason} = permission
+        reject_tool10(original, state, "admission_error", reason)
+
       permission != :allow ->
         {ToolExecution.tool_return(call, :unknown, ToolExecution.reason_msg(permission)), false,
          permission}

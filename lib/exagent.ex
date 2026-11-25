@@ -283,6 +283,7 @@ defmodule ExAgent do
       measurements of history and public data, excluding live model/configuration.
     * `:model_settings`    — per-run settings overrides.
     * `:fixture`           — an open `ExAgent.Fixture` shared with descendants.
+      Configure `:tool_stubs` on the fixture to require test substitutes.
       Without this option, a run started synchronously from an `:approve`
       callback or a compaction summarizer of a run with a fixture uses that
       fixture; pass `fixture: nil` to opt out.

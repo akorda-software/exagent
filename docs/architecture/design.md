@@ -1426,6 +1426,7 @@ unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unkno
 - En workflows, `judge` y `tool_called` exigen `:step`. Su ausencia falla la calificación antes de invocar al revisor.
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
+- `Fixture.open/2` con `:tool_stubs` vincula callbacks por nombre al árbol de ejecución. Se eligen tras validar argumentos y permisos, antes del intent. Una delegación durable exige `:delegate` y ejecuta el hijo del binding de prueba. La política raíz C7 incluye la huella del inventario y de la referencia de política del host. En la reanudación se vuelve a suministrar la fixture.
 - `mix exagent.eval` sale con 2 ante cassette ausente, ilegible o no escrita, miss anidado o rechazos del guard (`Fixture.denials/0`); con 1 solo por el gate. El informe acota cada `reason` a 2 KiB (`reasons: false` lo omite) y `from_json/1` lee con tablas explícitas, sin átomos previos.
 - En `tool_called`, si se omitieron partes de la respuesta, la cuenta es una cota inferior y un resultado indecidible es un error de calificación. `:status` empareja las llamadas por ID dentro del lote y cada parte de usuario cierra el lote.
 - Una cobertura desconocida no equivale a cero. Tokens, peticiones y llamadas a herramientas llevan cobertura propia.
@@ -1704,6 +1705,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** La unicidad de Oban desaparece al podar su tabla. Frame10 conserva resultados, pero la reconciliación individual de herramientas y modelos corresponde a Frame3. Serializar callbacks fijaría código y credenciales dentro del mensaje.
 - **Impacto y migración.** Integración aditiva. El host instala Oban, aplica las migraciones y conserva worker, versiones y namespace. El instalador general sigue siendo optativo respecto de la cola. Se mantienen los lectores de registros previos.
 - **Evidencia.** `durable_jobs_test.exs` usa PostgreSQL y Oban manual para concurrencia, reinicio, muerte durante una tool, reconciliación, presupuesto, resultado, acuse del Server, aislamiento y poda. `without_ecto.exs` compila sin Oban ni Ecto.
+
+### 2026-11-25 — Sustitutos estrictos de tools por ejecución
+
+- **Problema.** Reproducir una petición de modelo desde cassette podía invocar la tool de producción.
+- **Decisión.** Una fixture estricta exige un sustituto por nombre admitido después de los controles de entrada y autorización. El scope transmite el inventario a hijos y workflows. C7 admite el intent con el mismo protocolo y reserva el ID de política `exagent.strict_tools` para impedir un cambio accidental a ejecución viva.
+- **Alternativas.** Reescribir la respuesta del modelo eludiría los controles de tools. Un registro global mezclaría pruebas concurrentes. Un resultado simulado en lugar de un hijo durable eliminaría la evidencia del hijo.
+- **Impacto y migración.** Opción explícita. Para usarla, el host aporta callbacks de prueba, Store aislado y política versionada propia. Las cassettes y los registros publicados conservan sus formatos.
+- **Evidencia.** `strict_tool_fixture_test.exs` comprueba por contador el aislamiento en record/replay, stream, aprobación/reanudación, delegación y hojas de Composition/Flow.
 
 ### 2026-11-25 — Progreso y aprobación en el POST de MCP
 

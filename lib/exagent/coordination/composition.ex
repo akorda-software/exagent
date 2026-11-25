@@ -70,7 +70,7 @@ defmodule ExAgent.Coordination.Composition do
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]) do
       root_opts = Keyword.get(opts, :root_options, [])
-      bound = Writer.bind_deadline(Keyword.put(root_opts, :continuation, config))
+      bound = Writer.bind_run_options(Keyword.put(root_opts, :continuation, config))
       config = bound[:continuation]
       # A claim's lease/budget bounds this attempt, not durable root authority.
       # Writer checks those bounds before/after mapping and at every effect CAS.
@@ -121,7 +121,7 @@ defmodule ExAgent.Coordination.Composition do
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]),
          bound =
-           Writer.bind_deadline(
+           Writer.bind_run_options(
              Keyword.put(Keyword.get(opts, :root_options, []), :continuation, config)
            ),
          config = bound[:continuation],

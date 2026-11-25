@@ -460,6 +460,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- Use `Fixture.open(path, tool_stubs: stubs)` or
+  `ExAgent.Testing.with_tool_stubs(fixture, stubs)` to require per-run substitutes
+  during recording and replay. Missing admitted tools fail before dispatch.
+  Existing cassettes keep their format and default execution. Use an isolated
+  test Store and versioned test bindings for C7. Reapply the fixture on resume.
+  The derived root policy ID `exagent.strict_tools` is reserved.
+
 - `ExAgent.Eval.Scenario.new/2` accepts bounded conversations with scripted
   prompts and C7 approve, edit, deny and resume actions. Each repeat scores
   one complete conversation. Tool checks and judges use the trajectory and

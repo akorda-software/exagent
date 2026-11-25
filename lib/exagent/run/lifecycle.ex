@@ -12,7 +12,7 @@ defmodule ExAgent.Run.Lifecycle do
   alias ExAgent.Run.{Loop, Restore, Result}
 
   def run(agent, prompt, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2, admitted \\ nil) do
-    opts = ExAgent.Continuation.Writer.bind_deadline(opts)
+    opts = ExAgent.Continuation.Writer.bind_run_options(opts)
     {prompt, prompt_check} = prompt_content(prompt)
     state = Run.init_state(agent, prompt, opts)
 
@@ -73,7 +73,7 @@ defmodule ExAgent.Run.Lifecycle do
         observer \\ &ExAgent.Run.Capabilities.after_run/2,
         admitted \\ nil
       ) do
-    opts = ExAgent.Continuation.Writer.bind_deadline(opts)
+    opts = ExAgent.Continuation.Writer.bind_run_options(opts)
     state = Run.init_state(agent, nil, opts)
 
     with :ok <- steering_supported(opts),

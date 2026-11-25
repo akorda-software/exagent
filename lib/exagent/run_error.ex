@@ -49,6 +49,10 @@ defmodule ExAgent.RunError do
   `:not_executed` return. An undeclared tool that dynamically defers there
   has already run and its effect is unconfirmed.
 
+  Strict fixture admission returns `{:tool_execution_failed, name, :missing_tool_stub}`
+  when an authorized callable has no substitute, or `:invalid_delegate_stub` in
+  the third position for a mismatched durable delegation binding.
+
   The partial model is a live runtime value and may contain credentials. Use
   the message/snapshot codecs rather than exporting this struct as JSON.
 

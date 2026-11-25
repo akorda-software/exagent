@@ -40,6 +40,7 @@ defmodule ExAgent.Fixture do
     :redact_request,
     :redact_response,
     :store_requests,
+    :tool_stubs,
     attempt: 1,
     section: "interactions"
   ]
@@ -54,8 +55,9 @@ defmodule ExAgent.Fixture do
         }
 
   @doc false
-  def valid?(%__MODULE__{pid: pid, mode: mode})
-      when is_pid(pid) and mode in [:record, :record_missing, :replay], do: Process.alive?(pid)
+  def valid?(%__MODULE__{pid: pid, mode: mode, tool_stubs: stubs})
+      when is_pid(pid) and mode in [:record, :record_missing, :replay],
+      do: Process.alive?(pid) and (is_nil(stubs) or ExAgent.Testing.valid?(stubs))
 
   def valid?(_), do: false
 
@@ -161,6 +163,8 @@ defmodule ExAgent.Fixture do
     * `:case` — the case name stored in the file and checked on reading
       (default `Path.basename(path)`). A file of another case is
       `{:error, :invalid_fixture}`.
+    * `:tool_stubs` — opt in to strict tool dispatch for this fixture using a
+      map of tool names to test callbacks. See `ExAgent.Testing.with_tool_stubs/2`.
     * `:store_requests` — also store each canonical request, after
       `:redact_request`, so a miss reports the JSON Pointer where it differs
       from the nearest recording (default `false`: fingerprints only).
@@ -180,10 +184,14 @@ defmodule ExAgent.Fixture do
       :redact_request,
       :redact_response,
       :store_requests,
+      :tool_stubs,
       :case
     ])
 
     mode = Keyword.get(opts, :mode, :replay)
+
+    if Keyword.has_key?(opts, :tool_stubs),
+      do: ExAgent.Testing.validate!(opts[:tool_stubs], "Fixture.open")
 
     Options.check!(
       mode in [:record, :replay, :record_missing],
@@ -222,6 +230,7 @@ defmodule ExAgent.Fixture do
          pid: pid,
          mode: mode,
          store_requests: store,
+         tool_stubs: opts[:tool_stubs],
          redact_request: opts[:redact_request],
          redact_response: opts[:redact_response]
        }}

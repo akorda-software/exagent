@@ -106,6 +106,16 @@ defmodule ExAgent.Continuation.ToolEvidence do
     }
   end
 
+  def error({:tool_execution_failed, name, reason})
+      when reason in [:missing_tool_stub, :invalid_delegate_stub] do
+    %{
+      "code" => "tool_execution_failed",
+      "message" => "Strict fixture tool admission failed.",
+      "details" => %{"tool_name" => name, "reason" => Atom.to_string(reason)},
+      "omitted" => nil
+    }
+  end
+
   def error({:guardrail_tripped, name, stage, info}) when stage in [:tool_input, :tool_output] do
     %{
       "code" => "guardrail_tripped",
@@ -216,6 +226,15 @@ defmodule ExAgent.Continuation.ToolEvidence do
       do:
         {:guardrail_tripped, name, if(stage == "tool_input", do: :tool_input, else: :tool_output),
          info}
+
+  def live_error(%{
+        "code" => "tool_execution_failed",
+        "details" => %{"reason" => reason, "tool_name" => name}
+      })
+      when reason in ["missing_tool_stub", "invalid_delegate_stub"] and is_binary(name),
+      do:
+        {:tool_execution_failed, name,
+         if(reason == "missing_tool_stub", do: :missing_tool_stub, else: :invalid_delegate_stub)}
 
   def live_error(other), do: other
 
@@ -536,6 +555,22 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   def host_raw10("permission_denied", call, nil),
     do: {:ok, raw10(call, :denied, "Tool #{inspect(call.tool_name)} is not permitted.", nil)}
+
+  def host_raw10(
+        "admission_error",
+        %{tool_name: name} = call,
+        %{"details" => %{"tool_name" => name}} = e
+      ) do
+    case live_error(e) do
+      {:tool_execution_failed, ^name, _} = reason ->
+        if e === error(reason),
+          do: {:ok, raw10(call, :not_executed, e["message"], e)},
+          else: {:error, :invalid_host_source}
+
+      _ ->
+        {:error, :invalid_host_source}
+    end
+  end
 
   def host_raw10("capability_denied", call, message) do
     if ExAgent.Continuation.Approval.message?(message),

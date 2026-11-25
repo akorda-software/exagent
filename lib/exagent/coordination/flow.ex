@@ -175,7 +175,7 @@ defmodule ExAgent.Coordination.Flow do
          :ok <- Composition.run_options(definition, opts),
          {:ok, config} <- Composition.run_config(definition, identity, opts[:continuation]),
          root_opts = Keyword.get(opts, :root_options, []),
-         bound = Writer.bind_deadline(Keyword.put(root_opts, :continuation, config)),
+         bound = Writer.bind_run_options(Keyword.put(root_opts, :continuation, config)),
          config = bound[:continuation],
          {:ok, root} <-
            ExecutionScope.start_structural(new_id(), logical_options(root_opts, config)) do
@@ -216,7 +216,7 @@ defmodule ExAgent.Coordination.Flow do
          :ok <- Composition.run_options(definition, opts),
          {:ok, config} <- Composition.run_config(definition, identity, opts[:continuation]),
          bound =
-           Writer.bind_deadline(Keyword.put(opts[:root_options] || [], :continuation, config)),
+           Writer.bind_run_options(Keyword.put(opts[:root_options] || [], :continuation, config)),
          config = bound[:continuation],
          {:ok, record, config} <-
            CompositionRestore.flow_preflight(definition, reference, config, opts) do

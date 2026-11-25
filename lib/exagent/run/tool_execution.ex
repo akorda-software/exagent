@@ -264,28 +264,11 @@ defmodule ExAgent.Run.ToolExecution do
   # against the tool before execution; the durable writer then compares its
   # canonical bytes with the stored decision before journaling the intent.
   defp admit(call, tool, %Run{continuation: nil} = state) do
-    case ExecutionScope.authorize(state.execution_scope, tool, call, state.model_request_id) do
-      {:allow, edited} ->
-        case revalidate(call, tool, edited, state) do
-          {:ok, args} ->
-            edited = %{call | args: args}
-
-            decision =
-              if args === call.args,
-                do: :ok,
-                else: Capabilities.check_tool_input(state, edited)
-
-            {if(decision == :ok, do: :allow, else: decision), edited, args, :reviewer}
-
-          {:error, reason} ->
-            {{:error, reason}, call, call.args, :reviewer}
-        end
-
-      {:deny, message} ->
-        {{:denied, message}, call, call.args, :model}
-
-      other ->
-        {other, call, call.args, :model}
+    with {:allow, effective, args, source} <- authorize_live(call, tool, state) do
+      case ExAgent.Testing.admit(state.execution_scope.fixture, tool, false) do
+        :ok -> {:allow, effective, args, source}
+        error -> {error, effective, args, source}
+      end
     end
   end
 
@@ -305,6 +288,32 @@ defmodule ExAgent.Run.ToolExecution do
         else
           {:error, reason} -> {{:error, reason}, call, call.args, :reviewer}
         end
+
+      other ->
+        {other, call, call.args, :model}
+    end
+  end
+
+  defp authorize_live(call, tool, state) do
+    case ExecutionScope.authorize(state.execution_scope, tool, call, state.model_request_id) do
+      {:allow, edited} ->
+        case revalidate(call, tool, edited, state) do
+          {:ok, args} ->
+            edited = %{call | args: args}
+
+            decision =
+              if args === call.args,
+                do: :ok,
+                else: Capabilities.check_tool_input(state, edited)
+
+            {if(decision == :ok, do: :allow, else: decision), edited, args, :reviewer}
+
+          {:error, reason} ->
+            {{:error, reason}, call, call.args, :reviewer}
+        end
+
+      {:deny, message} ->
+        {{:denied, message}, call, call.args, :model}
 
       other ->
         {other, call, call.args, :model}
@@ -374,6 +383,10 @@ defmodule ExAgent.Run.ToolExecution do
           {:error, reason} ->
             {interrupted_return(call), false, {:invalid_tool_result, tool.name, reason}}
         end
+
+      {:error, %ExAgent.RunError{reason: {:tool_execution_failed, _, cause} = reason}}
+      when cause in [:missing_tool_stub, :invalid_delegate_stub] ->
+        {fatal_return(call, :failed), false, reason}
 
       {:error, reason} ->
         {fatal_return(call, :failed), false, reason}
@@ -571,6 +584,8 @@ defmodule ExAgent.Run.ToolExecution do
   end
 
   defp invoke(tool, ctx, args) do
+    fixture = ctx.execution_scope && ctx.execution_scope.fixture
+    tool = ExAgent.Testing.callable(fixture, tool)
     res = if tool.takes_ctx, do: tool.call.(ctx, args), else: tool.call.(args)
     Tool.Result.normalize(res)
   rescue

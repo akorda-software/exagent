@@ -15,7 +15,7 @@ defmodule ExAgent.Eval.Fixtures do
     Options.validate!(
       opts,
       "Eval fixtures",
-      [:dir, :mode, :store_requests, :redact_request, :redact_response],
+      [:dir, :mode, :store_requests, :redact_request, :redact_response, :tool_stubs],
       [:dir]
     )
 

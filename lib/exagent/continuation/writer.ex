@@ -131,9 +131,16 @@ defmodule ExAgent.Continuation.Writer do
 
   def close(pid, _), do: stop(pid)
 
-  def bind_deadline(opts) do
-    config = opts[:continuation]
+  def bind_run_options(opts) do
+    if config = opts[:continuation] do
+      config = ExAgent.Testing.bind_policy(config, opts[:fixture])
+      bind_deadline(Keyword.put(opts, :continuation, config), config)
+    else
+      opts
+    end
+  end
 
+  defp bind_deadline(opts, config) do
     if is_map(config) and is_integer(opts[:deadline]) and
          Record.nullable_timestamp?(Map.get(config, :deadline_at)) do
       utc =
@@ -1294,6 +1301,9 @@ defmodule ExAgent.Continuation.Writer do
       not edited_matches?(previous, edited) ->
         {:reply, {:error, :approval_payload_changed}, s}
 
+      error = stub_admission_error(run, tool) ->
+        {:reply, error, s}
+
       not is_nil(tool.delegation) ->
         args = effective_args(previous, args)
 
@@ -2267,9 +2277,19 @@ defmodule ExAgent.Continuation.Writer do
             else: {:ok, s}
 
         {reply, next} =
-          if reply == :ok and is_nil(tool.delegation),
-            do: write10(next, "begin_effect", target10(run, call.tool_call_id)),
-            else: {reply, next}
+          cond do
+            reply != :ok ->
+              {reply, next}
+
+            error = stub_admission_error(run, tool) ->
+              {error, next}
+
+            is_nil(tool.delegation) ->
+              write10(next, "begin_effect", target10(run, call.tool_call_id))
+
+            true ->
+              {:ok, next}
+          end
 
         {:reply, if(reply == :ok, do: :allow, else: reply), next}
     end
@@ -2444,6 +2464,13 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp failed10(_, s), do: {:reply, :ok, s}
+
+  defp stub_admission_error(run, tool) do
+    case ExAgent.Testing.admit(run.execution_scope.fixture, tool, true) do
+      :ok -> nil
+      error -> error
+    end
+  end
 
   defp admit_request(run) do
     case ExecutionScope.admit_request(run.execution_scope, run.model_request_id, run.model) do
