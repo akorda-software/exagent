@@ -11,6 +11,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- `Models.Test.stream/2` scripts a model request with exact deltas, tool argument
+  previews, cumulative usage and a terminal response or typed error. Existing
+  scripts need no migration. [Streaming failure example](guides/testing.md#script-a-streaming-failure)
+
 - Long runs now index settled usage, history size, image presence and omitted
   payloads. Context-free live tools can avoid copying the conversation. The
   ledger preserves historical floating-point prices and C7 receipt encoding.

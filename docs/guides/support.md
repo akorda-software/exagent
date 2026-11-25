@@ -48,7 +48,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Retries and fallback models | `Models.Fallback.new(models: [...])` | Retries only failures without output; switching models needs `foreign_history: :portable`. |
 | Shared provider quotas | Host-supervised `ExAgent.RateLimiter` and agent `:rate_limiter` | FIFO RPM, estimated TPM, concurrency and provider cooldowns per node and configured key. [Configuration](models-and-limits.md#share-a-provider-quota-across-runs) |
 | Final answer at the step limit | `ExAgent.new(on_max_steps: :final)` | The last step cannot call function tools; a call there is not executed. |
-| Deterministic local runs | `model: "test"` or `%Models.Test{script: ...}` | Exercises the agent loop without interpreting prompts or calling a provider. |
+| Deterministic local runs | `model: "test"` or `%Models.Test{script: ...}` | Script exact chunks, cumulative usage, tools and typed failures with `Models.Test.stream/2`. [Testing guide](testing.md#script-a-streaming-failure) |
 | Skills | `ExAgent.new(skills: ExAgent.Skills.from_dir!(dir))` | Agent Skills `SKILL.md` subset; trusted host content; scripts are never executed. |
 | Stateful conversations | `AgentSupervisor` and `Server` | Queue admission is volatile; the application handles backpressure. |
 | Shared-state coordination | `Session`, `Composition`, `Flow` | Trusted host definitions, explicit ownership and bounded branches. |

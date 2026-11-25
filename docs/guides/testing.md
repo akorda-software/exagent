@@ -54,6 +54,42 @@ agent = ExAgent.new(model: model, tools: [tool])
 # => %{status: :failed, requests: 2, effects: 1}
 ```
 
+## Script a streaming failure
+
+Use `ExAgent.Models.Test.stream/2` for a single request in `script:`. Give it
+an ordered list of previews and a terminal. An empty list places the terminal
+before the first delta. Each string is delivered as one chunk, including spaces.
+
+```elixir
+alias ExAgent.{Message.Response, Models.Test, RequestError, RunError}
+
+timeout = %RequestError{provider: :test, reason: :timeout, transport: :timeout}
+item = Test.stream([text_delta: "half", usage: :unknown], {:error, timeout})
+agent = ExAgent.new(model: %Test{script: [item]})
+events = Enum.to_list(ExAgent.run_stream(agent, "Start"))
+{:error, %RunError{partial: partial}} = List.last(events)
+"half" = Response.text(partial.pending_response)
+%{output: nil, usage_status: :partial, usage: %{output_tokens: nil}} = partial
+```
+
+To finish, pass `{:finish, ExAgent.Message.new_response(parts, finish_reason: :stop)}`.
+The response supplies the authoritative text or tool calls. For tool arguments,
+use `{:tool_call_delta, %{index: 0, name: "lookup", fragment: "{"}}` followed
+by fragments with the same index. Request raw previews with `tool_call_deltas: true`.
+Completed fields of structured output can also produce `:output_partial`.
+Only a terminal tool call can reach an application tool or its fixture substitute.
+
+Pass `{:usage, %ExAgent.Message.Usage{input_tokens: 8, output_tokens: nil}}` for
+a cumulative snapshot. A terminal carrying its own usage supersedes earlier
+snapshots. In a buffered request only the terminal is delivered.
+To inspect a live draft before an error or to cancel at a precise boundary,
+put `{:await, fun}` after the relevant chunk. Have the zero-argument callback
+notify the test process and wait for an explicit reply with a finite timeout.
+
+Run `MIX_ENV=test mix run examples/stream_failure.exs` to compare fallback
+before and after text delivery. Failed recordings still leave the previous
+cassette intact. Use the in-memory script directly to repeat those failures.
+
 ## Make effects observable
 
 Inject a dependency that records tool invocations or sends a message to the test

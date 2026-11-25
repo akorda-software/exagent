@@ -65,6 +65,51 @@ defmodule ChatHostWeb.ChatLiveTest do
     Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
   end
 
+  test "a timed-out stream clears its draft in the live and reconnected chat", %{
+    conn: conn,
+    scope: scope
+  } do
+    parent = self()
+
+    wait = fn ->
+      send(parent, {:draft_ready, self()})
+
+      receive do
+        :finish -> :ok
+      after
+        5000 -> raise "draft was never inspected"
+      end
+    end
+
+    timeout = %ExAgent.RequestError{provider: :test, reason: :timeout, transport: :timeout}
+
+    request =
+      Test.stream([text_delta: "unfin", text_delta: "ished", await: wait], {:error, timeout})
+
+    Application.put_env(:chat_host, :chat_model, %Test{script: [request]})
+    row = Chat.create(scope)
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+    form(view, "#prompt", prompt: "Start") |> render_submit()
+    assert_receive {:draft_ready, worker}, 5000
+
+    assert_receive {:exagent_event,
+                    %Event{type: :text_delta, run_id: id, payload: %{text: "ished"}}},
+                   5000
+
+    assert has_element?(view, "#draft", "unfinished")
+    send(worker, :finish)
+    assert_receive {:exagent_event, %Event{type: :run_failed, run_id: ^id}}, 5000
+    {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}")
+
+    for chat <- [view, reconnected] do
+      assert has_element?(chat, "#draft:empty")
+      refute has_element?(chat, "#messages p", "unfinished")
+    end
+
+    Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
+  end
+
   test "an unacknowledged attachment shows a warning and leaves sending disabled", %{
     conn: conn,
     scope: scope

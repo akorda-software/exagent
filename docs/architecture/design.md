@@ -679,7 +679,12 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 *Models.Test.*
 - `%Test{}` responde un texto genérico y `label:` un texto fijo.
 - `script:` acepta Response, string, `{:tool_calls, calls}` o una fn de aridad 0/1/2. Un script no vacío y agotado da error en vez de inventar una respuesta.
-- En stream emite deltas por palabra (sin fragmentos vacíos) y un terminal. Cada respuesta informa de uso 1/1.
+- El texto simple emite deltas por palabra y uso 1/1. `Test.stream(eventos, terminal)`
+  define las fronteras exactas de texto, pensamiento, argumentos y uso acumulado.
+  Un `:await` sincroniza el consumidor con ese punto de enumeración. El terminal
+  aporta una Response o un RequestError tipado y avanza el índice incluso al fallar.
+  En modo síncrono solo se entrega el terminal. El último uso se hereda si el terminal
+  carece de él. `:unknown` conserva los contadores nil.
 - Su `profile` solo declara `supports_tools: true`, sin native. `validate_resume/4` siempre devuelve `:ok` y no tiene binding.
 
 *Observabilidad.*
@@ -1729,6 +1734,19 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Escapar el texto, etiquetarlo o truncarlo conserva el rol de sistema. Un nuevo tipo de parte exigiría adaptar los proveedores y el codec. La lectura ordinaria ya conserva la procedencia.
 - **Impacto y migración.** Un agente puede necesitar otra petición al modelo. Fijar la política anterior en la versión del host que restaura C7 y adoptar el cambio con otra versión. La política de instrucciones pertenece a esa definición. La huella de la tool y los registros publicados siguen siendo válidos. Medir operaciones mediante el evento de Memory.
 - **Evidencia.** `memory_postgres_test.exs` observa el log y los eventos de un Repo real durante lecturas y escrituras. `memory_capability_test.exs` verifica roles y contadores en sync, stream y Frame3/10/11, y reanuda una aprobación capturada con el default anterior. `published_continuation_restore_test.exs` ejercita los registros 2.3.
+
+### 2026-11-25 — Fallos de streaming reproducibles en el modelo de prueba
+
+- **Problema.** El consumidor podía simular respuestas completas, pero carecía de
+  control sobre el punto donde fallaba un stream o se interrumpía una tool.
+- **Decisión.** Una entrada de `script` reúne eventos normalizados y un terminal
+  explícito. Las previas se entregan bajo demanda. Solo la respuesta final
+  autoriza el despacho de tools. El error conserva el estado vivo para el retry.
+- **Alternativas.** Grabar fallos requería versionar el cassette. Reconstruir
+  llamadas desde fragmentos duplicaría el trabajo del adaptador de producción.
+- **Impacto y migración.** API aditiva. Los scripts existentes conservan su formato.
+- **Evidencia.** Pruebas offline de fallback, parciales, contabilidad, steering,
+  aborto de Server y limpieza del borrador en el LiveView generado.
 
 ### 2026-11-25 — Acumular uso con la misma representación publicada
 

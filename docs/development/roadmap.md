@@ -13,6 +13,9 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Guiones de streaming (ola 8, punto 7).** Implementado `Models.Test.stream/2`.
+  Evidencia en `test_model_stream_test.exs`, `steering_test.exs`, el LiveView
+  generado y `examples/stream_failure.exs`. Los timeouts son simulados.
 - **Rendimiento bajo carga (ola 7).** Pila constante entre pasos, liberación del
   modelo privado al cerrar la petición y progreso bajo demanda. Cuatro regresiones
   en `run_load_test.exs` y siete escenarios en `test/support/load_probe.exs`.

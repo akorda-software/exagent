@@ -127,9 +127,18 @@ defmodule ExAgent.SteeringTest do
   test "stream supplies corrections together to compaction before Plan and emits both receipts" do
     owner = self()
 
+    call = %Part.ToolCall{tool_name: "write_todos", tool_call_id: "p", args: %{"items" => []}}
+
     plan =
-      {:tool_calls,
-       [%Part.ToolCall{tool_name: "write_todos", tool_call_id: "p", args: %{"items" => []}}]}
+      Test.stream(
+        [
+          tool_call_delta: %{index: 0, name: "write_todos", fragment: ~s({"items":)},
+          await: fn -> gate(owner, :model, :ok) end,
+          tool_call_delta: %{index: 0, fragment: "[]}"},
+          usage: %Message.Usage{input_tokens: 1, output_tokens: 1}
+        ],
+        {:finish, Message.new_response([call], finish_reason: :tool_calls)}
+      )
 
     compaction =
       Compaction.capability(Compaction.Summary,
@@ -142,7 +151,7 @@ defmodule ExAgent.SteeringTest do
       ExAgent.new(
         model:
           model([
-            fn _, _ -> gate(owner, :model, plan) end,
+            plan,
             fn messages, _ ->
               send(owner, {:projection, users(messages)})
               "done"
@@ -151,7 +160,11 @@ defmodule ExAgent.SteeringTest do
         capabilities: [compaction, Plan.capability()]
       )
 
-    run = Task.async(fn -> Enum.to_list(ExAgent.run_stream(agent, "go", opts(owner))) end)
+    run =
+      Task.async(fn ->
+        Enum.to_list(ExAgent.run_stream(agent, "go", [tool_call_deltas: true] ++ opts(owner)))
+      end)
+
     assert_receive {:handle, handle}, 5000
     assert_receive {:model, worker}, 5000
     a = enqueue(handle, "amend A", 1)
@@ -160,6 +173,7 @@ defmodule ExAgent.SteeringTest do
     assert {:ok, a} = Task.await(a)
     assert {:ok, b} = Task.await(b)
     elements = Task.await(run)
+    assert for({:tool_call_delta, d} <- elements, do: d.fragment) == [~s({"items":), "[]}"]
     assert for({:steering_applied, data} <- elements, do: data) == [a, b]
     assert {:result, result} = List.last(elements)
     assert users(result.messages) == ["go", "amend A", "amend B"]
@@ -353,15 +367,24 @@ defmodule ExAgent.SteeringTest do
 
   test "an aborted Server run releases waiters and a dead handle cannot reach its successor" do
     owner = self()
-    agent = ExAgent.new(model: model([fn _, _ -> gate(owner, :model, "done") end]))
+
+    request =
+      Test.stream(
+        [text_delta: "draft", await: fn -> gate(owner, :model, :ok) end],
+        {:finish, Message.new_response([%Part.Text{content: "done"}])}
+      )
+
+    agent = ExAgent.new(model: model([request]))
     server = start_supervised!({Server, agent: agent})
-    {:ok, _} = Server.send_message(server, "first")
+    {:ok, _} = Server.send_message(server, "first", stream_text: true)
     assert_receive {:model, _}, 5000
     old = :sys.get_state(server).current.steering
+    assert {:ok, %{items: events}} = Server.events_since(server, nil)
+    assert Enum.any?(events, &match?(%Event{type: :text_delta, payload: %{text: "draft"}}, &1))
     waiter = enqueue(old, "dropped", 1)
     assert :ok = Server.abort_run(server, old.run_id)
     assert {:error, :run_not_active} = Task.await(waiter)
-    {:ok, _} = Server.send_message(server, "second")
+    {:ok, _} = Server.send_message(server, "second", stream_text: true)
     assert_receive {:model, worker}, 5000
     assert {:error, :run_not_active} = Server.steer_run(server, old.run_id, "late")
     assert {:error, :run_not_active} = Steering.correct(old, "late")
