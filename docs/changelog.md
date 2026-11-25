@@ -35,7 +35,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   the schema reduced to what constrained decoding accepts; the full schema is
   still checked locally and a failed check asks the model for a correction. A
   schema with dynamic or free-form object keys raises in `ExAgent.new/1`.
-  Gemini keeps `:tool` only.
+  Gemini has no native mode.
+- `output_mode: :prompted` (additive) returns a single Ecto schema without
+  tools or native support, also on Gemini, OpenRouter and `:text_v1`. Each
+  request carries a System instruction with the schema in canonical JSON;
+  history never keeps it. Models receive a text request
+  (`ModelRequestParameters.output_mode` stays `:text | :tool | :native`). The
+  whole answer, or one Markdown fence around it, must be the JSON object; other
+  text, schema and changeset errors ask for a correction within
+  `:output_retries`. Durable composition steps refuse it with
+  `{:unsupported, :composition_request_projection}`. Native-mode
+  `ArgumentError`s now end with `use :tool or :prompted`.
 - Google models resolve to the new `:gemini_v1` profile (Gemini API) with
   tools, streaming and both reasoning modes. Thought signatures on thought,
   text and function-call parts are stored in the continuation and replayed

@@ -41,7 +41,7 @@ defmodule ExAgent do
           model: Model.model(),
           instructions: [Part.System.t() | instruction()],
           output: output_type(),
-          output_mode: :tool | :native,
+          output_mode: :tool | :native | :prompted,
           tools: [Tool.t()],
           model_settings: ModelSettings.t(),
           output_retries: non_neg_integer(),
@@ -77,7 +77,12 @@ defmodule ExAgent do
 
   Ecto output defaults to `output_mode: :tool`. Explicit `:native` sends a
   separate JSON schema to a model declaring native support; the actual changeset
-  still validates the final object. There is no automatic fallback between modes.
+  still validates the final object. Explicit `:prompted` needs neither tools
+  nor native support: each request carries an instruction with the schema, the
+  model answers in text, and that text (or one Markdown fence around it) must
+  be the JSON object, which the schema and changeset validate. The instruction
+  enters only the request, never the history. `:native` and `:prompted` take a
+  single Ecto schema module. There is no automatic fallback between modes.
 
   Valid tool schemas are prepared once on the reusable definition. Invalid
   schemas still fail as operational `RunError`s when running the agent; each

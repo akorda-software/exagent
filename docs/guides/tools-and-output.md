@@ -638,8 +638,8 @@ composition or delegation, the value must be exact JSON (string keys, no
 structs or other atoms), or the run fails with `{:output_not_persistable,
 "quote"}`. The continuation records which branches are functions; resuming
 with a plain output in place of a function, or the reverse, fails with
-`:continuation_output_changed`. Native mode takes a schema module, not an
-output function.
+`:continuation_output_changed`. Native and prompted modes take a schema module,
+not an output function.
 
 ## Choose native output deliberately
 
@@ -653,7 +653,7 @@ schema: every object with properties is closed and the constraints it cannot
 express (numeric bounds, lengths, `pattern`, `maxItems`, `minItems` above 1)
 are left out of that copy. A schema with dynamic map keys or a free-form
 `:map` field has no such form, so `ExAgent.new/1` raises; use `:tool` there.
-Gemini has no native mode: use `:tool`.
+Gemini has no native mode: use `:tool` or `:prompted`.
 
 The local changeset remains authoritative and checks the full schema; there is
 no automatic fallback to tool mode or JSON repair. `ExAgent.new/1`
@@ -671,6 +671,38 @@ Corrective retries spend the same request budget as tool mode. Stock Chat may
 discard a wire refusal beside otherwise valid JSON; ExAgent validates the
 exposed response, not the original wire representation. Verify native output
 against the deployed model before relying on it.
+
+## Ask for JSON in text with `:prompted`
+
+`output_mode: :prompted` needs neither tools nor native support, so it also
+works on Gemini, OpenRouter and the `:text_v1` profile:
+
+```elixir
+agent =
+  ExAgent.new(
+    model: "google:gemini-3.5-flash-lite",
+    output: MyApp.Invoice,
+    output_mode: :prompted
+  )
+
+{:ok, %ExAgent.Result{output: %MyApp.Invoice{}}} = ExAgent.run(agent, ticket)
+```
+
+Each request carries a System instruction with the output schema in
+canonical JSON, after the agent's instruction functions and capability
+instructions. The instruction enters only the request: `Result.messages`
+and later conversations never contain it. The model receives a text request
+(`output_mode: :text` in its `ModelRequestParameters`). Its whole answer, or
+one Markdown fence around it, must be the JSON object. Text around the object
+is not repaired and receives a correction, like a schema or changeset error.
+Corrections share `:output_retries`, and `:output_validators` run as in the
+other modes.
+
+Nothing constrains the model's decoding, so prefer `:native` or `:tool` where
+the model supports them. A continuation records the mode, so resuming with
+another mode fails with `:continuation_output_changed`. A durable composition
+step refuses the request-only instruction with
+`{:unsupported, :composition_request_projection}`.
 
 API: `ExAgent.Tools`, `ExAgent.Tool`, `ExAgent.Output`,
 `ExAgent.OutputSchema`,

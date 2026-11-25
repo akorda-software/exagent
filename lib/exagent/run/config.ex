@@ -195,15 +195,15 @@ defmodule ExAgent.Run.Config do
 
   defp output!(_output, :tool), do: :ok
 
-  defp output!(:text, :native),
+  defp output!(:text, mode) when mode in [:native, :prompted],
     do:
       Options.invalid!(
         @definition,
         :output_mode,
-        ":tool for text output (:native needs an Ecto schema :output)"
+        ":tool for text output (#{inspect(mode)} needs an Ecto schema :output)"
       )
 
-  defp output!(output, mode) when mode == :native do
+  defp output!(output, mode) when mode in [:native, :prompted] do
     check!(
       is_atom(output) and output not in [nil, true, false] and Code.ensure_loaded?(output) and
         function_exported?(output, :__schema__, 1),
@@ -213,7 +213,7 @@ defmodule ExAgent.Run.Config do
   end
 
   defp output!(_output, _mode),
-    do: Options.invalid!(@definition, :output_mode, ":tool or :native")
+    do: Options.invalid!(@definition, :output_mode, ":tool, :native or :prompted")
 
   defp usage_limits!(limits) do
     case UsageLimits.validate(limits) do

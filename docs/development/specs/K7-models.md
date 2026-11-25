@@ -343,5 +343,17 @@ y estos ajustes:
   restringida; lo que no tiene forma (claves dinámicas, objetos libres) da `ArgumentError` en `new/1`.
 - Gemini: sin native. Stock solo envía `responseJsonSchema` desde la operación `:object`, cuya
   decodificación une el texto de los thoughts al JSON y lee como stop un prompt bloqueado, los
-  huecos que K7.5 cerró en `:chat`. Gemini usa `:tool`.
+  huecos que K7.5 cerró en `:chat`. Gemini usa `:tool` o `:prompted`.
 - `:prompted` va en su propio corte.
+
+## Entró en 3.0: salida `:prompted` (2026-11-25)
+
+Como preveía §2.4, viaja como `:text`, con instrucciones y validación local:
+
+- `output_mode: :prompted` con un único módulo Ecto. El modo y el esquema quedan en los parámetros
+  del run y en el descriptor C7; el modelo recibe `output_mode: :text` sin `output_object`.
+- La instrucción es un `Part.System` de la proyección, tras las instrucciones de función y de
+  capabilities, con el esquema en JSON canónico. No entra en el historial.
+- Se acepta la respuesta entera o un único fence Markdown; el texto alrededor pide corrección.
+  Después, JSV y el changeset.
+- Las composiciones durables la rechazan con `{:unsupported, :composition_request_projection}`.

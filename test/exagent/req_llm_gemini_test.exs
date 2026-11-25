@@ -809,6 +809,22 @@ defmodule ExAgent.ReqLLMGeminiTest do
     assert response.continuation["reasoning"] == []
   end
 
+  # Gemini has no native output; prompted output keeps the thoughts out of the JSON.
+  test "gemini: prompted output asks for the schema in text, also on :text_v1" do
+    cases = [{[], :buffered}, {[], :stream}, {[], :fragmented}, {[profile: :text_v1], :buffered}]
+
+    for {opts, mode} <- cases do
+      url = serve(mode, [turn(thinking: [{"Weighing {it}.", nil}], text: ~s({"value":5}))])
+      agent = ExAgent.new(model: model(url, opts), output: Answer, output_mode: :prompted)
+
+      assert {:ok, %{output: %Answer{value: 5}}} = run(agent, mode)
+      assert [{_, payload, _}] = requests()
+      refute Map.has_key?(payload, "tools")
+      refute Map.has_key?(payload["generationConfig"] || %{}, "responseSchema")
+      assert inspect(payload["systemInstruction"]) =~ "matches this JSON Schema"
+    end
+  end
+
   test "gemini: a :text_v1 Google conversation continues on :text_v1 or as portable" do
     url = serve(:buffered, [turn(text: "first"), final(), final()])
     text = model(url, profile: :text_v1)

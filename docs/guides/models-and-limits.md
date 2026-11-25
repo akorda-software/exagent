@@ -12,7 +12,8 @@ qualified for your endpoint.
 | Test a tool, a pause or a restart locally | `ExAgent.new(model: "test")` or a scripted `ExAgent.Models.Test` | Deterministic runtime execution. Use a real endpoint to evaluate prompt quality. |
 | Call tools, stream and return an Ecto struct | `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools, output: YourSchema)` with the provider key in its environment variable | The profile comes from the catalogue. Verify a tool call, a streamed completion and an extraction against your model before production. |
 | Own credentials or the endpoint (multitenant, gateway) | `ExAgent.Models.ReqLLM.new/1` with `api_key:` and, when needed, `base_url:` and an explicit model map | The instance never reads the environment. |
-| Extract native structured output | An OpenAI Chat or Responses model, or an Anthropic model whose catalogue declares `json.schema`, with `output_mode: :native` | The Ecto changeset checks the response locally. OpenRouter and Gemini use `output_mode: :tool`. |
+| Extract native structured output | An OpenAI Chat or Responses model, or an Anthropic model whose catalogue declares `json.schema`, with `output_mode: :native` | The Ecto changeset checks the response locally. OpenRouter and Gemini use `output_mode: :tool` or `:prompted`. |
+| Extract an Ecto struct without tools or native support | `output_mode: :prompted` on any model | The schema travels as a request instruction and the model answers in text; the changeset checks it and asks for corrections. |
 
 ### Copy a tested gateway configuration
 
@@ -110,14 +111,16 @@ instance stores the result. An explicit `profile:` must equal that result or be
 | `:chat_tools_v1` | `:openai` with wire `openai_chat` | yes | yes | `:disabled` |
 | `:openrouter_chat_tools_v1` | `:openrouter` | yes | no | both |
 | `:openai_responses_v1` | `:openai` with wire `openai_responses` | yes | yes | both |
-| `:anthropic_messages_v1` | `:anthropic` | yes | no | both |
+| `:anthropic_messages_v1` | `:anthropic` | yes | with catalogue `json.schema` | both |
 | `:gemini_v1` | `:google` (Gemini API) | yes | no | both |
 | `:text_v1` | any other provider, or `:openai` without a wire | buffered text only | no | catalogue default |
 
 ReqLLM itself declares the Responses wire for the OpenAI IDs it routes there
 (o-series, `gpt-4o`, `gpt-4.1`, `gpt-5` and later); the profile follows the
 endpoint stock will call. Google models resolve to `:gemini_v1`;
-`profile: :text_v1` keeps the 2.x buffered text path. Tools also need `tools.enabled` in the
+`profile: :text_v1` keeps the 2.x buffered text path. `output_mode: :prompted`
+needs no column: every profile, `:text_v1` included, receives it as a text
+request whose instructions carry the schema. Tools also need `tools.enabled` in the
 catalogue. Tools are sent with `strict: false`, except on
 `:openai_responses_v1` when OpenAI strict mode would not change the schema:
 every property of every object is required and no other keys are allowed. Under
@@ -130,7 +133,7 @@ optional property required and nullable (`anyOf` with `null`) and keep to
 
 What a profile can never do fails in `ExAgent.new/1` with an `ArgumentError`
 naming the model and profile, for example
-`"google:gemini-3.5-flash-lite" (profile :gemini_v1) does not support output_mode :native; use :tool`.
+`"google:gemini-3.5-flash-lite" (profile :gemini_v1) does not support output_mode :native; use :tool or :prompted`.
 Tools on `:text_v1` fail the same way. Checks that depend on a request
 (modality, history, options changed after `new/1`) return
 `%RequestError{reason: {:unsupported, what}}` before IO.

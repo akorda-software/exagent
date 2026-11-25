@@ -184,7 +184,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K4 Capability v2 | hecho, cortes 1–4, 10–11 y `Memory.capability/2` |
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
-| K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida y native en Anthropic (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
+| K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
 | K8 Workflows | W1–W6 implementados |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1), F3.1–F3.4, F4 E1–E3 y prompt, y F5 implementados |
@@ -819,6 +819,14 @@ cambios).
   native (la operación `:object` de stock reabre los huecos de K7.5). Evidencia:
   `req_llm_profiles_test.exs` y `req_llm_profile_contract_test.exs` (6 sondas;
   `bin/check` 2542/73; design §12, «Salida native en Anthropic; Gemini sin native (K7)»).
+- **Salida `:prompted` (2026-11-25).** Un módulo Ecto sin tools ni native: el
+  esquema viaja en una instrucción de la proyección y el modelo recibe una
+  petición `:text`; el texto entero o un único fence es el objeto, validado con
+  JSV y el changeset. Sirve en Gemini, OpenRouter y `:text_v1`; las composiciones
+  durables lo rechazan. Evidencia: `prompted_output_test.exs`, pruebas de cable en
+  Anthropic y Gemini y un resume C7 por el preflight del adapter (7 sondas;
+  `bin/check` 2550/73; design
+  §12, «Salida prompted (K7)»).
 
 **Pendiente:**
 - K7.5 Gemini: hecho offline (design §12, «Perfil `:gemini_v1` en 3.0»); falta la

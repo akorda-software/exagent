@@ -1091,6 +1091,21 @@ defmodule ExAgent.ReqLLMProfilesTest do
     end
   end
 
+  test "anthropic: prompted output is a text request with the schema in the system prompt" do
+    for mode <- @modes do
+      url =
+        serve(:anthropic_messages_v1, mode, [final("```json\n" <> ~s({"value":5}) <> "\n```")])
+
+      model = model(:anthropic_messages_v1, url)
+      agent = ExAgent.new(model: model, output: Answer, output_mode: :prompted)
+
+      assert {:ok, %{output: %Answer{value: 5}}} = run(agent, mode)
+      assert [{_, payload}] = requests()
+      refute Map.has_key?(payload, "tools") or Map.has_key?(payload, "output_config")
+      assert inspect(payload["system"]) =~ "matches this JSON Schema"
+    end
+  end
+
   test "anthropic: the reasoning effort and the native format share output_config" do
     url = serve(:anthropic_messages_v1, :buffered, [final(~s({"value":5}))])
 

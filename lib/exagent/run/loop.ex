@@ -158,13 +158,15 @@ defmodule ExAgent.Run.Loop do
 
   # The agent's instruction functions, then capability instructions, are
   # evaluated once per attempt, before its first fresh request, and enter only
-  # the projection.
+  # the projection, followed by the schema instruction of `:prompted` output.
   defp attempt_instructions(%Run{capability_instructions: nil} = state) do
     ctx = Run.build_context(state)
 
     with {:ok, own} <- Capabilities.agent_instructions(state.agent.instructions, ctx),
-         {:ok, parts} <- Capabilities.instructions(state.capabilities, ctx),
-         do: {:ok, %{state | capability_instructions: own ++ parts}}
+         {:ok, parts} <- Capabilities.instructions(state.capabilities, ctx) do
+      output = Output.prompted_instructions(state)
+      {:ok, %{state | capability_instructions: own ++ parts ++ output}}
+    end
   end
 
   defp attempt_instructions(state), do: {:ok, state}
@@ -361,6 +363,9 @@ defmodule ExAgent.Run.Loop do
 
       state.params.output_mode == :native ->
         Output.finalize_native(text, state)
+
+      state.params.output_mode == :prompted ->
+        Output.finalize_prompted(text, state)
 
       state.params.allow_text_output and text != "" ->
         Output.finalize_text(text, state)

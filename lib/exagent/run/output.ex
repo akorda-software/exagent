@@ -11,6 +11,10 @@ defmodule ExAgent.Run.Output do
   alias ExAgent.Run.{Loop, ToolExecution}
 
   @output_tool_name "final_result"
+  @prompted_instruction "Respond only with a JSON object that matches this JSON Schema, " <>
+                          "with no text or Markdown fences before or after it:\n\n"
+  @prompted_retry "Respond only with a JSON object that matches the JSON Schema in the " <>
+                    "instructions, with no text before or after it."
 
   # When output is an Ecto schema module, the model is forced to call an output
   # tool whose args are the schema; we validate those args (retry on failure).
@@ -18,9 +22,11 @@ defmodule ExAgent.Run.Output do
   def output_config(%ExAgent{output: :text, output_mode: :tool}),
     do: {:text, [], true, nil}
 
-  def output_config(%ExAgent{output: mod, output_mode: :native})
-      when is_atom(mod) and mod not in [:text, nil] do
-    {:native, [], true, %{json_schema: ExAgent.OutputSchema.json_schema(mod), module: mod}}
+  # `:native` and `:prompted` carry the schema as the output object; the
+  # continuation's output descriptor records the mode and the schema.
+  def output_config(%ExAgent{output: mod, output_mode: mode})
+      when mode in [:native, :prompted] and is_atom(mod) and mod not in [:text, nil] do
+    {mode, [], true, %{json_schema: ExAgent.OutputSchema.json_schema(mod), module: mod}}
   end
 
   def output_config(%ExAgent{output: output, output_mode: :tool}) do
@@ -49,9 +55,11 @@ defmodule ExAgent.Run.Output do
 
   def output_functions(_), do: []
 
-  # Both typed modes prepare the same JSV validator from the advertised schema,
-  # so `:tool` and `:native` apply one pre-check before the Ecto changeset.
-  def prepare_request_output(%Run{params: %{output_mode: :native}} = state) do
+  # The typed modes prepare the same JSV validator from the advertised schema,
+  # so `:tool`, `:native` and `:prompted` apply one pre-check before the Ecto
+  # changeset.
+  def prepare_request_output(%Run{params: %{output_mode: mode}} = state)
+      when mode in [:native, :prompted] do
     case state.params do
       %{output_object: %{json_schema: schema}, output_tools: []} when is_map(schema) ->
         prepare_output_validator(state, schema)
@@ -98,17 +106,36 @@ defmodule ExAgent.Run.Output do
 
   def actionable_hint(%Run{}), do: "Please respond."
 
-  def finalize_native(text, state) do
+  def finalize_native(text, state),
+    do:
+      finalize_object(
+        text,
+        "Return a JSON object matching the output schema, without fences or repair.",
+        state
+      )
+
+  # Prompted output is plain text: the whole answer, or one Markdown fence
+  # around it, is the JSON object. Text around the object is not repaired.
+  def finalize_prompted(text, state) do
+    text = String.trim(text)
+
+    text =
+      case Regex.run(~r/\A```(?:json)?[ \t]*\r?\n(.*)\r?\n[ \t]*```\z/si, text) do
+        [_, inner] -> inner
+        nil -> text
+      end
+
+    finalize_object(text, @prompted_retry, state)
+  end
+
+  defp finalize_object(text, invalid, state) do
     validation =
       with {:ok, data} when is_map(data) <- Tool.JSON.decode_unique(text),
            {:ok, ^data} <- Tool.validate_args(state.prepared_output, data) do
         ExAgent.OutputSchema.validate(state.agent.output, data)
       else
-        {:error, [_ | _] = errors} ->
-          {:error, errors}
-
-        _ ->
-          {:error, "Return a JSON object matching the output schema, without fences or repair."}
+        {:error, [_ | _] = errors} -> {:error, errors}
+        _ -> {:error, invalid}
       end
 
     case validation do
@@ -116,6 +143,22 @@ defmodule ExAgent.Run.Output do
       {:error, errors} -> retry_or_fail(state, errors)
     end
   end
+
+  # The request-only instruction of `:prompted` output: the schema in
+  # canonical JSON, so the same schema is the same instruction byte for byte.
+  def prompted_instructions(%Run{params: %{output_mode: :prompted, output_object: object}}) do
+    {:ok, schema} = ExAgent.Continuation.Record.canonical(object.json_schema)
+    [%Part.System{content: @prompted_instruction <> schema}]
+  end
+
+  def prompted_instructions(%Run{}), do: []
+
+  # Models receive `:prompted` output as a text request: its schema reaches
+  # them only through the instruction.
+  def model_params(%{output_mode: :prompted} = params),
+    do: %{params | output_mode: :text, output_object: nil}
+
+  def model_params(params), do: params
 
   # The model returned the structured output: validate it, then finalize. A
   # `ToolReturn` is appended for the output call (plus stubs for any sibling

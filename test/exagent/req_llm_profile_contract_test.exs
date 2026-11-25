@@ -99,6 +99,9 @@ defmodule ExAgent.ReqLLMProfileContractTest do
         :text ->
           completion(%{"role" => "assistant", "content" => "continued"}, "stop", request)
 
+        {:text, content} ->
+          completion(%{"role" => "assistant", "content" => content}, "stop", request)
+
         {:call, args} ->
           completion(
             %{
@@ -544,6 +547,57 @@ defmodule ExAgent.ReqLLMProfileContractTest do
 
     assert_receive {:effect, "call_1", %{"value" => 7}}
     refute_receive {:effect, _, _}, 0
+  end
+
+  # The continuation preflight, like each request, sends prompted output as text.
+  test "a C7 run with prompted output resumes through the adapter's preflight" do
+    table = :"#{__MODULE__}.Prompted"
+    start_supervised!({ExAgent.Store.ETS, table: table})
+    store = ExAgent.Store.scoped({ExAgent.Store.ETS, table}, "contract")
+
+    config = %{
+      store: store,
+      id: "prompted",
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 60_000,
+      definition: %{"id" => "contract", "version" => "1"},
+      policy: %{"id" => "policy", "version" => "1"},
+      model_ref: %{"id" => "contract-model", "version" => "1"},
+      model_codec: %{dump: fn _ -> {:ok, %{}} end, load: fn model, %{} -> {:ok, model} end}
+    }
+
+    url = chat_server([{:call, %{"value" => 7}}, {:text, ~s({"value":8})}])
+
+    agent =
+      ExAgent.new(
+        model: adapter(@chat, base_url: url),
+        tools: [tool()],
+        output: Answer,
+        output_mode: :prompted
+      )
+
+    opts = [continuation: config, permissions: ExAgent.Permissions.new!(default: :ask)]
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent, "go", opts)
+    {:ok, [request]} = Continuation.pending(store, "prompted")
+
+    {:ok, %{revision: revision}} =
+      Continuation.decide(store, request, :approve,
+        actor: :host,
+        authorize: fn :host, _, _ -> {:ok, "operator"} end
+      )
+
+    reference = %{paused.continuation | revision: revision}
+
+    assert {:ok, %{status: :succeeded, output: %Answer{value: 8}}} =
+             ExAgent.resume(agent, reference, opts)
+
+    assert [{_, one, _}, {_, two, _}] = wires()
+
+    for payload <- [one, two] do
+      refute Map.has_key?(payload, "response_format")
+      assert inspect(payload["messages"]) =~ "matches this JSON Schema"
+    end
   end
 
   test "the one-line form reads the provider key per request and never stores it" do

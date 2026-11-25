@@ -41,7 +41,8 @@ defmodule ExAgent.Models.ReqLLM do
   `openai_responses` for the OpenAI ids it routes to Responses (o-series,
   `gpt-4o`, `gpt-4.1`, `gpt-5`), so the profile follows the endpoint stock will
   call. Google models resolve to `:gemini_v1`; `profile: :text_v1` keeps the 2.x
-  buffered text path.
+  buffered text path. An agent's `output_mode: :prompted` reaches every profile,
+  `:text_v1` included, as a text request whose instructions carry the schema.
   Tools also need `tools.enabled` in the catalogue; OpenAI Chat additionally
   rejects a catalogue `tools.strict`. Tools are sent with `strict: false`, except
   on `:openai_responses_v1` when the envelope schema stays the same under
@@ -598,7 +599,11 @@ defmodule ExAgent.Models.ReqLLM do
         )
 
     if output_mode == :native and not native_supported?(model, resolved),
-      do: raise(ArgumentError, "#{name} does not support output_mode :native; use :tool")
+      do:
+        raise(
+          ArgumentError,
+          "#{name} does not support output_mode :native; use :tool or :prompted"
+        )
 
     if output_mode == :native and is_atom(output) and output != nil,
       do: native_schema!(model, ExAgent.OutputSchema.json_schema(output), name)
@@ -612,7 +617,7 @@ defmodule ExAgent.Models.ReqLLM do
   catch
     {:req_llm_adapter, {:unsupported, {:native_schema, keyword}}} ->
       raise ArgumentError,
-            "#{name} cannot express the output schema in native output (#{keyword}); use :tool"
+            "#{name} cannot express the output schema in native output (#{keyword}); use :tool or :prompted"
 
     {:req_llm_adapter, _} ->
       :ok

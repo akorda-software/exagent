@@ -9,7 +9,7 @@ defmodule ExAgent.Run.ModelRequest do
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Capabilities, Loop, ModelStream, Result}
+  alias ExAgent.Run.{Capabilities, Loop, ModelStream, Output, Result}
 
   # Terminal responses that are not a usable answer. The run ends with
   # {:incomplete_response, finish} before after-model hooks, history or tools.
@@ -124,7 +124,7 @@ defmodule ExAgent.Run.ModelRequest do
         state.model,
         messages,
         state.settings,
-        state.params
+        Output.model_params(state.params)
       )
 
     fixture_mode = ExAgent.Fixture.Dispatch.mode(plan)
@@ -174,7 +174,7 @@ defmodule ExAgent.Run.ModelRequest do
                     state.model,
                     messages,
                     state.settings,
-                    state.params,
+                    Output.model_params(state.params),
                     state
                   ),
                 else: request_sync(state, messages)
@@ -346,7 +346,12 @@ defmodule ExAgent.Run.ModelRequest do
   end
 
   defp request_sync(state, messages) do
-    case Model.request(state.model, messages, state.settings, state.params) do
+    case Model.request(
+           state.model,
+           messages,
+           state.settings,
+           Output.model_params(state.params)
+         ) do
       {:ok, %Response{} = response, %_{} = model} ->
         bounded_model_response(state, response, model)
 

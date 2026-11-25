@@ -39,6 +39,10 @@ defmodule ExAgent.ModelRequestParameters do
   `output_functions` names the `output_tools` whose accepted value goes through
   an `ExAgent.Output.function/4`. A model offers them like any output tool;
   the continuation's output descriptor records them.
+
+  A model never receives an agent's `output_mode: :prompted`: the request
+  arrives as `:text` without `output_object`, and the schema travels as an
+  instruction in the messages.
   """
   @type t :: %__MODULE__{
           function_tools: [Tool.t()],

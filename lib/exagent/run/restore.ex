@@ -280,7 +280,7 @@ defmodule ExAgent.Run.Restore do
              state.model,
              state.request_messages || state.messages,
              state.settings,
-             params
+             Output.model_params(params)
            ) do
         :ok -> {:ok, outputs}
         {:error, _} = error -> error
@@ -298,7 +298,7 @@ defmodule ExAgent.Run.Restore do
   @doc false
   def model_preflight(model, messages, settings, params) do
     with :ok <- Model.validate_for_run(model),
-         :ok <- Model.validate_resume(model, messages, settings, params) do
+         :ok <- Model.validate_resume(model, messages, settings, Output.model_params(params)) do
       :ok
     else
       {:error, reason}

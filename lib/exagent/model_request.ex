@@ -50,9 +50,13 @@ defmodule ExAgent.ModelRequest do
     final_step: false
   ]
 
-  @typedoc "Structured output of the request: its mode, output tools and native schema."
+  @typedoc """
+  Structured output of the request: its mode, output tools and schema. With
+  `:prompted` the schema instruction is already in `:messages`, and the model
+  receives the request as `:text`.
+  """
   @type output :: %{
-          mode: :tool | :native,
+          mode: :text | :tool | :native | :prompted,
           tools: [Tool.t()],
           object: ExAgent.ModelRequestParameters.output_object() | nil
         }

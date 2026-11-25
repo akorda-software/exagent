@@ -339,7 +339,7 @@ selected from the catalogue instead of requested:
 | `reasoning_effort: :medium` | `reasoning_effort: "medium"`, a string from the catalogue's `effort.values`. |
 | Buffered `total_timeout` nil inherited `config :req_llm` (unbounded by default); stream nil was 60 s | 120,000 ms for both; raise it up to 300,000 or stream. |
 | Anthropic rejected tools, thinking and any history with a response | Tools, streaming and signed thinking replay; `output_mode: :native` uses `output_config.format` when the catalogue declares `json.schema`. |
-| `%ModelProfile{}` had `supports_json_object_output`, `supports_thinking` and `default_output_mode`; `output_mode` admitted `:prompted` and `:auto` | Those fields and modes are gone; remove them from custom models. |
+| `%ModelProfile{}` had `supports_json_object_output`, `supports_thinking` and `default_output_mode`; `output_mode` admitted `:prompted` and `:auto` | Those fields and modes are gone; remove them from custom models. The agent option `output_mode: :prompted` is new in 3.0 and reaches models as `:text`. |
 | A text-only or tool-call history without continuation was native on some profiles | Only a text-only response without continuation is accepted everywhere. Tool calls without one (for example from `Models.Test`) need `foreign_history: :portable`. |
 
 Each new response stores continuation version 5 and each persisted run binding
