@@ -768,6 +768,41 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, %{status: :completed}} = Continuation.get(store, "conversation")
   end
 
+  test "a resumed run waits before journaling the next model intent", %{store: store} do
+    owner = self()
+    clock = :atomics.new(1, [])
+    name = __MODULE__.Quota
+
+    start_supervised!(
+      {ExAgent.RateLimiter,
+       name: name, limits: %{"test" => [rpm: 1]}, clock: fn -> :atomics.get(clock, 1) end}
+    )
+
+    ref = :telemetry_test.attach_event_handlers(self(), [[:exagent, :rate_limiter, :wait]])
+    agent = %{agent(owner) | rate_limiter: name}
+    opts = [continuation: config(store), permissions: Permissions.new!(default: :ask)]
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent, "synthetic", opts)
+    assert {:ok, %{record: record}} = Continuation.get(store, "conversation")
+    reference = approve(store, record, paused.continuation)
+    :atomics.put(clock, 1, 59_000)
+    resumed = Task.async(fn -> ExAgent.resume(agent, reference, opts) end)
+    assert_receive {[:exagent, :rate_limiter, :wait], ^ref, _, %{key: "test"}}
+    assert_receive :effect
+    refute_received :model_second
+    assert {:ok, %{record: waiting}} = Continuation.get(store, "conversation")
+    refute Jason.encode!(waiting) =~ inspect(name)
+
+    assert [confirmed] =
+             for({_, e} <- waiting["execution"]["effects"], e["intent"]["kind"] == "model", do: e)
+
+    assert confirmed["outcome"]
+    :atomics.put(clock, 1, 60_000)
+    send(name, :tick)
+    assert {:ok, %{request_count: 2, output: "done"}} = Task.await(resumed)
+    assert_receive :model_second
+    refute_received :effect
+  end
+
   test "an unscored eval identifies the attempt that paused for approval", %{store: store} do
     alias ExAgent.Eval
     agent = agent(self())

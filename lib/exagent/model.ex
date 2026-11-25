@@ -21,6 +21,7 @@ defmodule ExAgent.ModelRequestParameters do
             idempotency_key: nil,
             instructions: [],
             fixture: nil,
+            rate_admission: nil,
             tool_call_deltas: false,
             final_step: false,
             deadline: nil
@@ -263,6 +264,13 @@ defmodule ExAgent.Model do
 
   @spec request(model(), messages, ModelSettings.t() | nil, ModelRequestParameters.t()) ::
           {:ok, Message.Response.t(), model()} | {:error, ExAgent.RequestError.t()}
+  def request(%mod{} = model, messages, settings, %{rate_admission: gate} = params)
+      when not is_nil(gate) and mod != ExAgent.Models.Fallback do
+    ExAgent.Run.RateAdmission.sync(model, settings, gate, fn settings ->
+      request(model, messages, settings, %{params | rate_admission: nil})
+    end)
+  end
+
   def request(%mod{} = model, messages, settings, params) do
     ExAgent.Fixture.Dispatch.run(:sync, model, messages, settings, params, fn ->
       params = %{params | fixture: nil}
@@ -277,6 +285,13 @@ defmodule ExAgent.Model do
 
   @spec request_stream(model(), messages, ModelSettings.t() | nil, ModelRequestParameters.t()) ::
           Enumerable.t()
+  def request_stream(%mod{} = model, messages, settings, %{rate_admission: gate} = params)
+      when not is_nil(gate) and mod != ExAgent.Models.Fallback do
+    ExAgent.Run.RateAdmission.stream(model, settings, gate, fn settings ->
+      request_stream(model, messages, settings, %{params | rate_admission: nil})
+    end)
+  end
+
   def request_stream(%mod{} = model, messages, settings, params) do
     Stream.resource(
       fn ->

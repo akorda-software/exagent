@@ -141,7 +141,11 @@ defmodule ExAgent.Tool.Advisor do
   defp consult(%{execution_scope: %ExAgent.ExecutionScope{} = scope}, agent, prompt, opts) do
     case ExAgent.ExecutionScope.independent_model_options(scope, opts) do
       {:ok, opts} ->
-        consult_independently(agent, prompt, opts)
+        consult_independently(
+          %{agent | rate_limiter: scope.rate_limiter || agent.rate_limiter},
+          prompt,
+          opts
+        )
 
       {:error, reason} ->
         unavailable(reason)

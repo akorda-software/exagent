@@ -206,6 +206,7 @@ defmodule ExAgent.Run.ToolExecution do
             outcome = deferral(outcome, call, state)
             observed_usage = elem(outcome, 0).usage
             outcome = retained(call, outcome, state)
+            outcome = offload_callable(outcome, tool, state, ctx)
             {part, _, _} = outcome
 
             if part.status == :pending do
@@ -408,6 +409,13 @@ defmodule ExAgent.Run.ToolExecution do
   end
 
   def deferral(outcome, _call, _state), do: outcome
+
+  # A delegation's source is the child's independently journaled terminal.
+  # Its parent preview runs in the ordinary wrapping phase.
+  def offload_callable(outcome, %Tool{delegation: nil}, state, ctx),
+    do: Tool.OutputLimit.offload_retained(outcome, state.capabilities, ctx)
+
+  def offload_callable(outcome, _tool, _state, _ctx), do: outcome
 
   # Retention applies to the deferral metadata as to any return; metadata the
   # limit omits cannot be resumed, so the unconfirmed call fails the run.

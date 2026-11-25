@@ -13,6 +13,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Cuota local por proveedor (ola 3).** Implementada la admisión opcional
+  RPM/TPM/concurrencia y el cooldown compartido, también por hoja de Fallback.
+  Evidencia offline en `rate_limiter_test.exs`, `req_llm_gemini_test.exs` y
+  `continuation_runtime_test.exs`. La coordinación entre nodos queda fuera.
+
 - **main:** candidata 3.0.0, solo commits locales. La última versión publicada
   es 2.3.0.
 - **Revisión final de la candidata (2026-11-24):** siete revisores independientes
@@ -189,6 +194,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | Unidad | Estado |
 |---|---|
 | Guardrails de entrada, salida y tools | Hecho. `guardrail_test.exs` y restauración publicada prueban el contrato síncrono, stream, delegación y los subconjuntos durables de Frame3/10/11. Sin modo especulativo. |
+| Resultados por referencia y edición de contexto | Implementados. ETS por run con TTL y cuotas, lectura/grep, Frame3/10/11 y limpieza previa a Summary con ahorro estimado. Evidencia offline en `tool_result_store_test`, `tool_result_restore_test` y `compaction_test`. Pendiente: recuperación ante overflow de proveedor. |
 | N1 Documentación normalizada | hecho |
 | Servidor MCP (ola 3) | Implementado: tools y agentes por JSON/Plug, sesiones ligadas al actor, cancelación, plazos y límites. Pruebas de núcleo/Plug, cliente ExAgent y cliente Python oficial 2.2.0 por loopback y compilación sin Plug. Pendientes: elicitación y SSE de servidor. |
 | K0 Retirada de legado | hecho |

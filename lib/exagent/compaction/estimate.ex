@@ -47,6 +47,8 @@ defmodule ExAgent.Compaction.Estimate do
 
   defp part(%{content: content}), do: 4 + value(content)
 
+  def content(term), do: value(term)
+
   defp value(nil), do: 0
   defp value(binary) when is_binary(binary), do: div(byte_size(binary) + 3, 4)
 

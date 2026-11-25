@@ -21,7 +21,16 @@ defmodule ExAgent.ExecutionScope do
   alias ExAgent.Message.Usage
 
   @enforce_keys [:pid, :token, :run_id, :root_run_id]
-  defstruct [:pid, :token, :run_id, :root_run_id, :parent_run_id, :deadline, :fixture]
+  defstruct [
+    :pid,
+    :token,
+    :run_id,
+    :root_run_id,
+    :parent_run_id,
+    :deadline,
+    :fixture,
+    :rate_limiter
+  ]
 
   @type t :: %__MODULE__{
           pid: pid(),
@@ -994,6 +1003,7 @@ defmodule ExAgent.ExecutionScope do
       token: token,
       run_id: run_id,
       fixture: if(parent, do: parent.fixture, else: opts[:fixture]),
+      rate_limiter: (parent && parent.rate_limiter) || opts[:rate_limiter],
       parent_run_id: if(parent, do: parent.run_id),
       root_run_id: if(parent, do: parent.root_run_id, else: run_id),
       owner: owner,
@@ -1027,7 +1037,8 @@ defmodule ExAgent.ExecutionScope do
       root_run_id: node.root_run_id,
       parent_run_id: node.parent_run_id,
       deadline: node.deadline,
-      fixture: node.fixture
+      fixture: node.fixture,
+      rate_limiter: node.rate_limiter
     }
   end
 

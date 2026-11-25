@@ -25,6 +25,24 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   per-session cancellation.
   Adoption is opt-in. See [Publish tools and agents](guides/mcp.md#publish-tools-and-agents).
 
+- Agents accept an optional local `:rate_limiter` name. A host-supervised
+  `ExAgent.RateLimiter` shares RPM, TPM, concurrency and 429/503 cooldowns
+  across runs, stream dispatches, Fallback leaves and delegated agents.
+  Admission can return `{:rate_limited, key, wait}` or `:rate_limiter_unavailable`.
+  Google quota errors also expose a bounded, typed RetryInfo delay. Existing
+  definitions and persisted continuations require no migration.
+
+- `Tool.OutputLimit.new(offload: {module, handle})` stores large callable results
+  by run and contributes `read_result` and `grep_result`. The included
+  `Tool.ResultStore.ETS` enforces byte, entry and TTL limits. Durable records
+  carry a preview and reference for ordinary callables. Existing truncation
+  and published continuation formats require no migration.
+- `Compaction.ClearToolResults` replaces older tool content in a request while
+  preserving recent, pinned and signed exchanges. A following Summary can set
+  `preserve_signed_prefix: true`. Compaction telemetry adds
+  `estimated_tokens_saved`. Both editing and signed-prefix pinning in Summary
+  are opt-in.
+
 - Constructors and call boundaries validate known, unique options before IO.
   Invalid configuration raises `ArgumentError`. Operational failures retain
   their cause and partial result in `RunError`. Agent terminals use `ExAgent.Result`.

@@ -111,6 +111,71 @@ defmodule ExAgent.ReqLLMGeminiTest do
   defp run(agent, mode, opts \\ []),
     do: ExAgent.run(agent, "go", Keyword.put(opts, :stream_text, mode != :buffered))
 
+  test "Google RetryInfo on a quota error sets the shared cooldown without exporting the body" do
+    key = "google"
+    clock = :atomics.new(1, [])
+    owner = self()
+
+    start_supervised!(
+      {ExAgent.RateLimiter,
+       name: __MODULE__,
+       limits: %{key => [concurrency: 1]},
+       clock: fn -> :atomics.get(clock, 1) end}
+    )
+
+    handler = fn _ ->
+      send(owner, :quota_wire)
+
+      body = %{
+        "error" => %{
+          "code" => 429,
+          "message" => "private fixture message",
+          "details" => [
+            %{"@type" => "type.googleapis.com/google.rpc.RetryInfo", "retryDelay" => "30.000001s"}
+          ]
+        }
+      }
+
+      if :atomics.get(clock, 1) == 0 do
+        {429, [{"content-type", "application/json"}], Jason.encode!(body)}
+      else
+        {503, [{"content-type", "application/json"}, {"retry-after", "5"}],
+         Jason.encode!(%{"error" => %{"code" => 503, "message" => "busy"}})}
+      end
+    end
+
+    server = start_supervised!({MCPHTTPServer, owner: owner, handler: handler})
+    url = String.replace_suffix(MCPHTTPServer.url(server), "/mcp", "")
+    agent = ExAgent.new(model: model(url), rate_limiter: __MODULE__)
+
+    assert {:error,
+            %{
+              reason:
+                {:model_request_failed, %RequestError{status: 429, retry_after_ms: 30_001} = e}
+            }} = ExAgent.run(agent, "go")
+
+    refute inspect(e) =~ "private fixture"
+    assert_receive :quota_wire
+
+    assert {:error, %{reason: {:rate_limited, ^key, 30_001}, partial: %{request_count: 0}}} =
+             ExAgent.run(agent, "go", deadline: System.monotonic_time(:millisecond) + 5000)
+
+    refute_received :quota_wire
+
+    :atomics.put(clock, 1, 30_001)
+
+    assert {:error,
+            %{reason: {:model_request_failed, %RequestError{status: 503, retry_after_ms: 5000}}}} =
+             ExAgent.run(agent, "go", stream_text: true)
+
+    assert_receive :quota_wire
+
+    assert {:error, %{reason: {:rate_limited, ^key, 5000}, partial: %{request_count: 0}}} =
+             ExAgent.run(agent, "go", deadline: System.monotonic_time(:millisecond) + 1000)
+
+    refute_received :quota_wire
+  end
+
   defp render(:buffered, turn),
     do: {200, [{"content-type", "application/json"}], Jason.encode!(body(turn, parts(turn)))}
 

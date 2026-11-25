@@ -15,6 +15,8 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Reasoning with tools | `reasoning_mode: :enabled` on Anthropic, OpenAI Responses, OpenRouter or Gemini | Signed or encrypted reasoning is replayed unchanged; with Anthropic or OpenRouter thinking, tool choice is `auto`. `:disabled` does not promise zero thinking. |
 | Tool timeouts and exclusive tools | `ExAgent.Tool` fields `timeout` and `concurrency` | Exclusive calls run alone; results keep call order. |
 | Tool output limits and repeated calls | `Tool.OutputLimit`, `Tool.RepeatGuard` capabilities | Results over `:max_payload_bytes` (1 MiB by default) still fail; repeated-call notes never block. |
+| Large tool results by reference | `Tool.OutputLimit.new(offload: {Tool.ResultStore.ETS, server})` | The originating run can page or search retained results. ETS applies shared byte, entry and TTL limits. |
+| Context editing | `Compaction.ClearToolResults`, optionally followed by `Compaction.Summary` | Request-only markers preserve references. Set `preserve_signed_prefix: true` on Summary for the same provider boundary. |
 | Background tools and sub-agents | `ExAgent.Jobs` with `background/2`, `agent_tool/1`, `tools/2` | Volatile; jobs run outside the starting run's deadline, limits and cancellation. |
 | Large tool catalogues on demand | `Tool.Search` capability with `deferred:` tools | Keyword search, not semantic; hiding a tool is not a permission. |
 | Final answer checks and reviewers | `output_validators:`, `ExAgent.Judge` | Retries share `:output_retries`; an approver's own usage is not added to the run. |
@@ -28,6 +30,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Images and documents | `ExAgent.run(agent, [%{type: "text", ...}, %{type: "image", ...}])` | Each modality must be declared by the model; PDFs need a document-capable transport: OpenRouter, Anthropic, Google or OpenAI Responses. |
 | Prompt caching | `Models.ReqLLM.new(prompt_cache: ...)` | OpenRouter `cache_control` breakpoints, ReqLLM's Anthropic breakpoints or an OpenAI cache key; other providers reject it. |
 | Retries and fallback models | `Models.Fallback.new(models: [...])` | Retries only failures without output; switching models needs `foreign_history: :portable`. |
+| Shared provider quotas | Host-supervised `ExAgent.RateLimiter` and agent `:rate_limiter` | FIFO RPM, estimated TPM, concurrency and provider cooldowns per node and configured key. [Configuration](models-and-limits.md#share-a-provider-quota-across-runs) |
 | Final answer at the step limit | `ExAgent.new(on_max_steps: :final)` | The last step cannot call function tools; a call there is not executed. |
 | Deterministic local runs | `model: "test"` or `%Models.Test{script: ...}` | Exercises the agent loop without interpreting prompts or calling a provider. |
 | Skills | `ExAgent.new(skills: ExAgent.Skills.from_dir!(dir))` | Agent Skills `SKILL.md` subset; trusted host content; scripts are never executed. |

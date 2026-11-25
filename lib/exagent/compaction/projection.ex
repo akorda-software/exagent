@@ -78,13 +78,46 @@ defmodule ExAgent.Compaction.Projection do
 
   defp continuation?(_), do: false
 
+  # Split newest-first groups at the last response that may bind earlier
+  # context. Unknown continuations are opaque and pin the whole prefix.
+  def unsigned_suffix(newest_first) do
+    Enum.split_while(newest_first, fn group -> not Enum.any?(group, &protected_response?/1) end)
+  end
+
+  defp protected_response?(%Response{continuation: continuation, parts: parts}) do
+    protected_continuation?(continuation) or
+      Enum.any?(parts, fn
+        %Part.Thinking{} -> true
+        %{metadata: meta} when is_map(meta) -> map_size(Map.drop(meta, ["arguments_codec"])) > 0
+        _ -> false
+      end)
+  end
+
+  defp protected_response?(_), do: false
+  defp protected_continuation?(nil), do: false
+
+  defp protected_continuation?(%{
+         "version" => 5,
+         "reasoning_mode" => "disabled",
+         "reasoning" => [],
+         "reasoning_details" => [],
+         "message_metadata" => meta
+       })
+       when meta == %{}, do: false
+
+  defp protected_continuation?(_), do: true
+
   # Return the length of the prefix that stays before the summary and the
   # absolute positions it replaces. A single summary cannot span a group that
   # carries both original instructions and conversation without moving facts.
-  def summary_window(messages, keep) do
+  def summary_window(messages, keep, preserve_signed_prefix \\ false) do
     with {:ok, groups} <- groups(messages) do
       count = length(messages)
       newest_first = Enum.reverse(groups)
+
+      newest_first =
+        if preserve_signed_prefix, do: elem(unsigned_suffix(newest_first), 0), else: newest_first
+
       recent_start = recent_start(newest_first, count, keep)
 
       {prefix_length, user_seen?, old} =

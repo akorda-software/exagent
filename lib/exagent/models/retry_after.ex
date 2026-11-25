@@ -27,6 +27,57 @@ defmodule ExAgent.Models.RetryAfter do
 
   def from_headers(_), do: nil
 
+  def from_error(error, provider, status) do
+    header = from_headers(Map.get(error, :headers))
+
+    body =
+      if provider in [:google, :google_vertex] and status in [429, 503],
+        do: retry_info(Map.get(error, :response_body))
+
+    case {header, body} do
+      {h, b} when is_integer(h) and is_integer(b) -> max(h, b)
+      _ -> header || body
+    end
+  end
+
+  # Stock can retain either decoded JSON or the original error bytes. Inspect
+  # only Google's typed detail, bounding both decoding and the detail scan.
+  defp retry_info(body) when is_binary(body) and byte_size(body) <= 16_384 do
+    case Jason.decode(body) do
+      {:ok, decoded} when is_map(decoded) -> retry_info(decoded)
+      _ -> nil
+    end
+  end
+
+  defp retry_info(%{"error" => %{"details" => details}}) when is_list(details) do
+    details
+    |> Enum.take(32)
+    |> Enum.find_value(fn
+      %{"@type" => "type.googleapis.com/google.rpc.RetryInfo", "retryDelay" => delay}
+      when is_binary(delay) and byte_size(delay) <= 24 ->
+        duration(delay)
+
+      _ ->
+        nil
+    end)
+  end
+
+  defp retry_info(_), do: nil
+
+  defp duration(value) do
+    case Regex.run(~r/\A([0-9]{1,12})(?:\.([0-9]{1,9}))?s\z/, value, capture: :all_but_first) do
+      [s] ->
+        String.to_integer(s) * 1000
+
+      [s, f] ->
+        String.to_integer(s) * 1000 +
+          div(String.to_integer(String.pad_trailing(f, 9, "0")) + 999_999, 1_000_000)
+
+      _ ->
+        nil
+    end
+  end
+
   defp parse(value) do
     if Regex.match?(~r/\A[0-9]+\z/, value) do
       case String.trim_leading(value, "0") do

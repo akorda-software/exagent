@@ -235,6 +235,7 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Razones principales: `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, v}`
   (`:request_limit|:total_tokens|:input_tokens|:output_tokens|:budget_cents|:tool_calls`),
   `:cost_unknown`, `{:accounting_unavailable, dim, :unreported|:missing}`,
+  `{:rate_limited, clave, espera}`, `:rate_limiter_unavailable` (§6),
   `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` (única
   razón de cancelación: stream parado, `Server.abort/1`, `abort_run/2`),
   `{:model_request_failed, %RequestError{}}` (siempre el struct, §6),
@@ -438,6 +439,11 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - Solo los campos escribibles pasan de un hook al siguiente: una clave añadida al struct se descarta.
 - *Constructores opt-in.* Todos pasan por `ExAgent.Options`: keyword list, claves conocidas, únicas y obligatorias, y valores comprobados con `ArgumentError`.
   - `OutputLimit.new(max_bytes: 32_768 ≥256, keep: :head_tail|:head|:tail, tools:, on_truncate: fn info -> hint | nil)`.
+    Con `offload: {module, handle}` aporta `read_result` y `grep_result`. Tras
+    validar y reservar el retorno, lo reduce antes del ACK de una callable
+    ordinaria: historia, hooks y recibos raw/final comparten la vista previa.
+    Los hijos y las respuestas ya suministradas tienen fuentes de evidencia
+    propias. ETS aísla por run y aplica cuotas FIFO globales y TTL monotónico.
   - `RepeatGuard.new(warn_at: 3 ≥2, tools:)`.
   - `Search.new(deferred:, max_results: 5 (1..50), name: "search_tools")`; su `tools/1` aporta `search_tools` y las diferidas al inventario. La búsqueda devuelve `%{"tools" => [%{"name","description"}], "message"}`.
   - `Advisor.new(model:, name: "consult_advisor", description:, instructions:, max_uses: 3, max_transcript_bytes: 32_000, model_settings:, timeout: 120_000)` devuelve un `%Tool{}` con un timeout 5 s mayor.
@@ -533,6 +539,12 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - `Models.ReqLLMPromptCache` y `Models.RetryAfter` (privados): `prompt_cache` y el parseo de `Retry-After`.
 - `Message.Continuation` (privado): valida los datos de continuación persistidos en `Response.continuation`.
 - `ExAgent.Models.Fallback`: reintentos y respaldo expuestos como un único Model.
+- `ExAgent.RateLimiter`: admisión FIFO local al nodo, compartida por nombre
+  desde la definición. La primera hoja reserva antes de contar la petición o
+  escribir el intent durable. En el despacho se comprueba la reserva del scope.
+  Cada intento posterior del Fallback reserva por su propia clave. La ventana
+  móvil cuenta RPM y TPM por despacho, la concurrencia se libera al terminal,
+  halt o caída y el uso desconocido conserva la reserva de tokens.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 - `ExAgent.Observability.ReqLLM` (+ `.Metrics` y `.Maintenance`): el bridge OTel integrado.
 
@@ -864,6 +876,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     (`{:incomplete_response, f}`) es `:stop` con `finish_reason` y sus tokens, con cualquier modelo.
   - `[:exagent, :compaction, :stop]` (`agent run_id step compactor status error`).
   - `[:exagent, :tool, :stop]` (`run_id tool_call_id status success duration_measured`), `[:exagent, :model, :retry]` (Fallback),
+  - `[:exagent, :rate_limiter, :wait | :reject | :cooldown]` (clave configurada y espera conocida en milisegundos),
     `[:exagent, :job, :start|:stop]`, `[:exagent, :judge, :verdict]` y `[:exagent, :memory, :command]`.
   - `[:exagent, :observability, :processor|:failure|:content_dropped]`.
   - `system_time` es Unix nativo; `duration` es monotónica nativa.
@@ -1423,6 +1436,11 @@ permisos y continuación.
 - Formato en Postgres: `scope` (PK), `version bigint` (secuencia `<tabla>_version_seq`), `data` (JSON en texto) y `updated_at`. La tabla es `exagent_memory` o `{Repo, table: nombre}`, de hasta 48 caracteres `[A-Za-z0-9_]`.
 
 *Compactación.*
+- `ClearToolResults` edita solo el contenido de retornos antiguos en la
+  proyección. Conserva los N últimos, tools o IDs fijados, la referencia y
+  el prefijo hasta el último grupo firmado u opaco. `Summary` puede compartir
+  esa frontera con `preserve_signed_prefix: true`. El evento y el span añaden
+  el ahorro estimado en tokens (`estimated_tokens_saved`).
 - `compact(messages, opts, ctx) :: {:ok, msgs} | {:no_change} | {:error, t}`, con `ctx = %{deadline, params, run_id, step}`; `validate(opts) :: :ok | {:error, t}` opcional.
 - `Compaction.capability(compactor, opts)` exige un módulo cargado con `compact/3` y una keyword list, llama a `validate/1` si existe (Summary: `:summarize` obligatoria y opciones conocidas) y lanza `ArgumentError`. Actúa en `before_model_request` y solo escribe `req.messages`, partiendo de la proyección entrante (la de una capability anterior o la historia).
   - Un error, `{:no_change}` o una proyección inválida dejan la proyección entrante intacta; el run sigue.
@@ -1477,7 +1495,9 @@ permisos y continuación.
 - Las cuotas se comprueban antes de ensamblar el binario editado.
 - Rutas: NFC, ≤255 bytes, profundidad ≤8, sin nombres ocultos, `..`, caracteres de control o invisibles ni `<>"\`. Un fichero no puede ser directorio. `str_replace` exige una coincidencia única, contando solapes.
 - La compactación nunca toca `messages`; la historia sigue siendo append-only.
-- Toda salida pasa `Projection.validate`, también la de un compactador propio. Comprueba:
+- Los compactadores propios y Summary pasan por `Projection.validate`. El
+  editor construye exclusivamente sustituciones de contenido sobre grupos
+  validados y conserva los demás campos y el orden. La validación general comprueba:
   - instrucciones idénticas y la misma última petición de usuario;
   - grupos de tools completos y en orden;
   - JSON codificable.
@@ -1594,6 +1614,22 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Una llamada directa al callable omitiría las garantías de tool. Un servidor HTTP incluido duplicaría la infraestructura de Plug del host. SSE y elicitación requerirían nuevas conversaciones bidireccionales y una política de aprobación.
 - **Impacto y migración.** Superficie aditiva y optativa. El host monta el Plug y autentica cada operación. Un cliente que recibe un resultado incierto debe reconciliar el efecto; el servidor nunca lo reintenta. No hay cambio de formato persistido.
 - **Evidencia.** `server_test.exs` y `server_plug_test.exs` cubren la revisión, schemas, hooks, permisos, retención, cancelación, aislamiento y el cliente HTTP ExAgent. `test/support/mcp_sdk_interop/server_probe.exs` ejercita el cliente Python oficial en loopback; `no_plug.exs` compila e inicia el núcleo sin Plug.
+
+### 2026-11-25 — Cuota compartida por proveedor antes del IO
+
+- **Problema.** El presupuesto de un árbol no protege una cuenta compartida por conversaciones, jobs o ramas independientes. Gemini puede señalar la espera de un 429 en `google.rpc.RetryInfo`.
+- **Decisión.** El host supervisa un GenServer nombrado que serializa reservas, cola FIFO acotada, ventana móvil de un minuto y cooldown por proveedor o por modelo. La definición del agente lo vincula al scope y sus descendientes. Fallback preselecciona una hoja compatible y consume su ruta una sola vez. Las cuotas se aplican a los intentos físicos y la contabilidad lógica del grupo conserva su significado.
+- **Alternativas.** Contadores ETS independientes no hacen atómica la decisión conjunta sobre RPM, TPM y concurrencia. Un limitador por run no agrega cuota entre conversaciones. La coordinación distribuida necesitaría una política propia de disponibilidad y particiones.
+- **Impacto y migración.** Opt-in sin cambios en los registros. La espera inicial precede al intent. Rechazo y proceso ausente se distinguen en RunError. Las reservas se reconcilian con uso completo, y una reserva ya concedida puede terminar mientras empieza un cooldown. El estado se pierde al reiniciar el proceso.
+- **Evidencia.** Reloj manual, carreras de runs, muerte de propietarios, Fallback anidado, sync/stream, delegación, reanudación y 429 de Gemini por HTTP loopback. Sin cualificación en vivo adicional.
+
+### 2026-11-25 — Resultados grandes por referencia y edición de contexto
+
+- **Problema.** Un log recortado era irrecuperable sin infraestructura del host. Resumir lecturas antiguas exige otra llamada aunque un marcador sea suficiente.
+- **Decisión.** Referencia aleatoria de 128 bits y autoridad por run. El almacén se configura en OutputLimit. En una callable ordinaria se aplica tras la reserva y antes de certificar su resultado. Las lecturas paginan bytes UTF-8 o buscan literales con cursor. ClearToolResults edita solo la proyección y mide el ahorro con Estimate.
+- **Alternativas.** Compartir por conversación o raíz ampliaba el acceso de hijos y turnos. Guardar el cuerpo en el checkpoint anulaba la cuota de ETS. Grep admite literales y un subconjunto de regex (hasta 16 alternativas literales) sin ejecutar PCRE del modelo. Encadenar las capabilities existentes permite aplicar Summary solo si aún se supera el presupuesto.
+- **Impacto y migración.** Opt-in; sin cambio de frame ni de defaults. Los hooks posteriores de una callable descargada reciben la vista previa. Raw y final siguen certificados por los verificadores existentes. Un resultado suministrado externamente o un terminal de hijo conserva su propio origen persistido. Una referencia sin contenido devuelve una respuesta corregible. Frame10/11 mantienen el rechazo de proyecciones de petición modificadas.
+- **Evidencia.** Tests de alcance, cuotas, expiración, rangos y búsqueda; pausa y restauración en Frame3, Composition y Flow con un almacén vacío; proyección, prefijos firmados y telemetría en `compaction_test.exs`. Recuperar automáticamente un overflow del proveedor queda pendiente de clasificación y contabilidad.
 
 ### 2026-11-25 — Corrección de tool desconocida en workflows durables (K8)
 - **Problema:** una tool no ofrecida daba una corrección en un run normal y terminaba el run al primer intento en Composition y Flow durables (frame 10/11), porque el lote persistía y validaba un presupuesto 0 para nombres sin descriptor. El mismo agente se comportaba distinto según dónde corría.

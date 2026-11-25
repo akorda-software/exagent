@@ -298,6 +298,30 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     refute inspect(spans) =~ @secret
   end
 
+  test "failed compaction reports its span outcome and zero estimated savings", %{
+    tracing: tracing
+  } do
+    summary =
+      ExAgent.Compaction.capability(ExAgent.Compaction.Summary,
+        threshold_tokens: 0,
+        keep_recent: 0,
+        summarize: fn _ -> {:error, :invalid_summary} end
+      )
+
+    agent = ExAgent.new(model: %TestModel{}, observability: tracing, capabilities: [summary])
+
+    history = [
+      ExAgent.Message.new_request([%Part.User{content: "old turn"}]),
+      ExAgent.Message.new_response([%Part.Text{content: "old response"}])
+    ]
+
+    assert {:ok, _} = ExAgent.run(agent, "active", message_history: history)
+    [compaction] = kind(collect(3), :compaction)
+    assert compaction.attrs["exagent.compaction.estimated_tokens_saved"] == 0
+    assert compaction.attrs["exagent.status"] == "failed"
+    assert compaction.attrs["error.type"] == "invalid_summary"
+  end
+
   test "configuration defaults omit content; opt-in redacts before attributes and fails closed",
        %{tracer: tracer} do
     for redactor <- [

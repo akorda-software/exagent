@@ -76,6 +76,7 @@ defmodule ExAgent.RunStream do
 
   defp run(guardian, ref, start, execute, opts) do
     await_release(guardian, ref, start)
+    Process.put({__MODULE__, :active}, ref)
     event_sink = Keyword.get(opts, :on_event)
     progress_sink = Keyword.get(opts, :on_progress)
 
@@ -153,6 +154,23 @@ defmodule ExAgent.RunStream do
   end
 
   defp cancelled?(ref), do: Process.get({__MODULE__, ref}) == :cancelled
+
+  @doc false
+  def check_cancellation do
+    case Process.get({__MODULE__, :active}) do
+      nil ->
+        :ok
+
+      ref ->
+        receive do
+          {^ref, :cancel} ->
+            Process.put({__MODULE__, ref}, :cancelled)
+            {:error, :cancelled}
+        after
+          0 -> if cancelled?(ref), do: {:error, :cancelled}, else: :ok
+        end
+    end
+  end
 
   # Every later emission or progress of this process is a no-op.
   defp cancel_run(ref, monitor) do

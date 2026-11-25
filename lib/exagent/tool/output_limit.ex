@@ -27,6 +27,12 @@ defmodule ExAgent.Tool.OutputLimit do
     * `:keep` — `:head_tail` (default), `:head` or `:tail`.
     * `:tools` — `:all` (default), a list of names to limit, or
       `{:except, names}` to limit every tool whose name is outside that list.
+    * `:offload` — optional `{ExAgent.Tool.ResultStore.ETS, server}` or
+      another `ExAgent.Tool.ResultStore` implementation. Adds `read_result`
+      and `grep_result` to the inventory. Only the originating run may read
+      a reference. The preview begins with the reference and full byte size.
+      If storage fails, the preview says so. Readers enforce their own limits.
+      Choose either this option or `:on_truncate`.
     * `:on_truncate` — optional `fn info -> String.t() | nil end`, called with
       `%{tool_name, tool_call_id, content, bytes}` holding the full result, before
       it is shortened. Use it to keep the full output elsewhere; a returned string
@@ -49,20 +55,28 @@ defmodule ExAgent.Tool.OutputLimit do
   during `:on_truncate`, and a persisted continuation's effect record can hold
   the full result. Filter sensitive data before returning it from the tool and
   keep `:on_truncate` fast.
+
+  With offload, the ordinary callable's retained return becomes a preview
+  before the runtime confirms its outcome. Later hooks see that preview and
+  raw/final durable evidence binds the same model-visible return. A delegated
+  child's terminal output and an externally supplied result have their own
+  persistence contracts: offload shortens the parent return but cannot remove
+  those independently recorded sources.
   """
 
   use ExAgent.Capability
 
   alias ExAgent.Message.Part
   alias ExAgent.Options
-  alias ExAgent.Tool.Selection
+  alias ExAgent.Tool.{ResultStore, Selection}
 
-  defstruct max_bytes: 32_768, keep: :head_tail, tools: :all, on_truncate: nil
+  defstruct max_bytes: 32_768, keep: :head_tail, tools: :all, on_truncate: nil, offload: nil
 
   @type t :: %__MODULE__{
           max_bytes: pos_integer(),
           keep: :head_tail | :head | :tail,
           tools: :all | [String.t()] | {:except, [String.t()]},
+          offload: ResultStore.t() | nil,
           on_truncate: (map() -> String.t() | nil) | nil
         }
 
@@ -76,17 +90,82 @@ defmodule ExAgent.Tool.OutputLimit do
   end
 
   @impl true
-  def after_tool_call(%__MODULE__{} = limit, %Part.ToolReturn{} = part, call, _ctx) do
-    validate!(limit)
+  def tools(%__MODULE__{offload: nil}), do: []
+  def tools(%__MODULE__{} = limit), do: ResultStore.Tools.build(validate!(limit).offload)
 
+  @impl true
+  def after_tool_call(%__MODULE__{} = limit, %Part.ToolReturn{} = part, call, ctx) do
+    validate!(limit)
+    {:ok, transform(limit, part, call.tool_name, ctx)}
+  end
+
+  @doc false
+  def offload_retained(
+        {%Part.ToolReturn{payload_omitted: nil} = part, false, nil} = outcome,
+        caps,
+        ctx
+      )
+      when part.status in [:succeeded, :tool_error] do
+    selected =
+      Enum.reduce(caps, nil, fn
+        %__MODULE__{offload: store} = cap, current when not is_nil(store) ->
+          if Selection.member?(cap.tools, part.tool_name) and
+               (is_nil(current) or cap.max_bytes < current.max_bytes), do: cap, else: current
+
+        _, current ->
+          current
+      end)
+
+    case selected do
+      nil -> outcome
+      limit -> {transform(limit, part, part.tool_name, ctx), false, nil}
+    end
+  end
+
+  def offload_retained(outcome, _, _), do: outcome
+
+  defp transform(limit, part, name, ctx) do
     with true <-
            part.status in [:succeeded, :tool_error] and
-             Selection.member?(limit.tools, call.tool_name),
+             Selection.member?(limit.tools, name) and
+             (is_nil(limit.offload) or name not in ["read_result", "grep_result"]),
          {:ok, text} <- oversized_text(part.content, limit.max_bytes) do
-      hint = hint(limit, part, byte_size(text))
-      {:ok, %{part | content: shorten(text, limit, hint)}}
+      %{part | content: preview(text, part, limit, ctx)}
     else
-      _ -> {:ok, part}
+      _ -> part
+    end
+  end
+
+  defp preview(text, part, %{offload: nil} = limit, _ctx),
+    do: shorten(text, limit, hint(limit, part, byte_size(text)))
+
+  defp preview(text, _part, limit, ctx) do
+    case ResultStore.write(limit.offload, ctx.run_id, text) do
+      {:ok, ref} ->
+        header = "[exagent-result #{ref} #{byte_size(text)} bytes]\n"
+        header <> shorten(text, %{limit | max_bytes: limit.max_bytes - byte_size(header)})
+
+      {:error, _} ->
+        shorten(text, limit, "Full result unavailable.")
+    end
+  end
+
+  @doc false
+  def reference_header(<<"[exagent-result ", _::binary>> = text) do
+    case Regex.run(~r/\A\[exagent-result [0-9a-f]{32} [0-9]{1,20} bytes\]\n/, text) do
+      [header] -> header
+      nil -> ""
+    end
+  end
+
+  def reference_header(_), do: ""
+
+  @doc "Extract the opaque reference from an offloaded result preview, or return nil."
+  @spec reference(term()) :: String.t() | nil
+  def reference(text) do
+    case reference_header(text) do
+      <<"[exagent-result ", ref::binary-size(32), _::binary>> -> :binary.copy(ref)
+      "" -> nil
     end
   end
 
@@ -173,6 +252,13 @@ defmodule ExAgent.Tool.OutputLimit do
 
     Options.check!(keep in [:head_tail, :head, :tail], label, :keep, ":head_tail, :head or :tail")
     Options.check!(Selection.valid?(tools), label, :tools, Selection.expectation())
+
+    Options.check!(
+      is_nil(limit.offload) or (ResultStore.valid?(limit.offload) and is_nil(fun)),
+      label,
+      :offload,
+      "a ResultStore {module, handle} used without :on_truncate"
+    )
 
     Options.check!(
       is_nil(fun) or is_function(fun, 1),

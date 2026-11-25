@@ -1083,7 +1083,7 @@ defmodule ExAgent.Continuation.Writer do
              else: root10(s)["cursor"] in ["empty", "between_steps"]
            ),
          {:ok, run, options} <- restrict_node10(s, s.scope.run_id, run, options),
-         {:ok, scope} <- ExecutionScope.join_for(s.scope, run.run_id, run.model, options, owner) do
+         {:ok, scope} <- join_run(s.scope, run, options, owner) do
       case attach_step(
              %{s | flow_tickets: Map.delete(s.flow_tickets, ticket)},
              run,
@@ -1594,7 +1594,7 @@ defmodule ExAgent.Continuation.Writer do
 
   def handle_call({:attach, parent, run, call, config, options}, {owner, _}, s) do
     with {:ok, scope} <-
-           ExecutionScope.join_for(parent.execution_scope, run.run_id, run.model, options, owner),
+           join_run(parent.execution_scope, run, options, owner),
          run = %{
            run
            | execution_scope: scope,
@@ -2321,7 +2321,7 @@ defmodule ExAgent.Continuation.Writer do
   defp handle10({:attach, parent, run, call, config, options}, {owner, _}, s) do
     with {:ok, run, options} <- restrict_node10(s, parent.run_id, run, options),
          {:ok, scope} <-
-           ExecutionScope.join_for(parent.execution_scope, run.run_id, run.model, options, owner),
+           join_run(parent.execution_scope, run, options, owner),
          run = %{
            run
            | execution_scope: scope,
@@ -2470,6 +2470,11 @@ defmodule ExAgent.Continuation.Writer do
       {:ok, _} = captured ->
         captured
     end
+  end
+
+  defp join_run(parent, run, options, owner) do
+    options = Keyword.put(options, :rate_limiter, run.agent.rate_limiter)
+    ExecutionScope.join_for(parent, run.run_id, run.model, options, owner)
   end
 
   defp restrict_node10(s, parent_id, run, options) do

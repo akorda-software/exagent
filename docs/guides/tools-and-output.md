@@ -396,6 +396,11 @@ stage, reason}`. Returning replacement content or approval is invalid.
 Use a static name and `nil` or a diagnostic code for tripwire info. Names and
 codes accept 1–64 ASCII letters, digits, dots, underscores and hyphens.
 
+A `tool_output` check sees what the model would see. With
+`Tool.OutputLimit.new(offload: ...)` that is the preview and reference, and each
+later `read_result` or `grep_result` page passes the same check as its own tool
+return.
+
 A stream emits `{:guardrail_tripped, %{step: step, name: name, stage: stage}}`
 and ends with `{:error, %ExAgent.RunError{}}`. The corresponding Event v2
 payload and `[:exagent, :guardrail, :tripped]` telemetry omit input, output and
@@ -417,6 +422,48 @@ or `:composition`. Version durable policy bindings when changing a check.
 ## Keep tool results and loops in check
 
 A tool result stays in the conversation and is sent again on every later step.
+`ExAgent.Tool.OutputLimit` can keep the full UTF-8 text (or JSON encoding) in a
+run-scoped store and send a preview with the reference and original byte count.
+For example, this agent offers the two reader tools along with its application tools.
+
+```elixir
+alias ExAgent.Tool.{OutputLimit, ResultStore}
+
+{:ok, cache} = ResultStore.ETS.start_link(max_bytes: 8_388_608, max_entries: 256, ttl_ms: 300_000)
+limit = OutputLimit.new(max_bytes: 16_000, offload: {ResultStore.ETS, cache})
+agent = ExAgent.new(model: %ExAgent.Models.Test{}, capabilities: [limit])
+["read_result", "grep_result"] = Enum.map(agent.tools, & &1.name)
+```
+
+Supervise one named cache to share its total byte and entry budgets across runs.
+Every lookup uses the executing run ID. Sibling runs, children and subsequent
+turns started as new runs cannot retrieve another run's data. A resumed run
+can use its reference while the entry is live. Expiry, FIFO eviction and ETS
+owner restart all produce the same recoverable `:tool_error` as a foreign ref.
+The model can request the source again when appropriate. If a write fails or
+exceeds the store's budget, the preview says the full result is unavailable.
+
+* `read_result(ref, offset, limit)` returns `text` and `next_offset` (null at
+  EOF). Offsets count bytes starting at zero. Each page ends on a UTF-8
+  boundary and contains at most 4096 bytes. Use the returned cursor to continue.
+* `grep_result(ref, pattern, offset, limit, mode)` searches a literal UTF-8 string
+  of 1–256 bytes. Each call examines at most 65,536 starting byte positions
+  and returns up to 64 non-overlapping match offsets. Continue with
+  `next_offset` even when the current page has no matches. Optional `mode: "regex"`
+  supports up to 16 nonempty literal alternatives, for example `WARN|ERROR`.
+  It chooses the longest match at the first matching offset. Other regex
+  operators return a correctable tool error.
+
+Both tools use ordinary model-tool permissions and enforce their own page limits.
+For ordinary callables the reservation applies to the original result first.
+Offload then produces the raw return used by progress, after-hooks and
+continuation evidence. Independently journaled delegated outputs and
+host-supplied deferrals keep their source records. Filter sensitive data
+inside the producing callable before storage. A host may implement
+`ExAgent.Tool.ResultStore` to choose a different storage lifetime.
+
+### Host-managed truncation
+
 `ExAgent.Tool.OutputLimit` shortens large successful results to their beginning
 and end, with a notice of how much was omitted. To let the model recover the
 rest, register a host tool such as `read_output` in `tools` and return a fresh,

@@ -2671,7 +2671,7 @@ defmodule ExAgent.Models.ReqLLM do
       status: status,
       retry_after_ms:
         if(is_integer(status),
-          do: ExAgent.Models.RetryAfter.from_headers(Map.get(error, :headers))
+          do: ExAgent.Models.RetryAfter.from_error(error, provider, status)
         ),
       reason: :model_request_failed,
       transport: transport(error)

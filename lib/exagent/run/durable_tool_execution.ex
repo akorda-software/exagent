@@ -197,7 +197,10 @@ defmodule ExAgent.Run.DurableToolExecution do
 
           outcome = ToolExecution.deferral(outcome, call, state)
 
-          {part, retry, error} = Retention.durable_tool_outcome(outcome, state.tool_return_bytes)
+          {part, retry, error} =
+            outcome
+            |> Retention.durable_tool_outcome(state.tool_return_bytes)
+            |> ToolExecution.offload_callable(tool, state, ctx)
 
           if part.status == :pending do
             {part, retry, error}

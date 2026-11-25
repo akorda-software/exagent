@@ -368,6 +368,38 @@ when the provider reports them.
 
 ## Compact long conversations
 
+Clear older tool results locally before paying for a summary. The editor keeps
+the call, status and pairing in the request and replaces just the result
+content with a short marker. Offloaded results retain their reference and byte
+count. The canonical history still contains each original model-visible return.
+
+```elixir
+alias ExAgent.Compaction
+
+edit = Compaction.capability(Compaction.ClearToolResults,
+  threshold_tokens: 12_000,
+  keep_recent: 3,
+  exclude_tools: ["decisions"],
+  keep_call_ids: ["baseline"]
+)
+
+agent = ExAgent.new(model: %ExAgent.Models.Test{}, capabilities: [edit])
+{:ok, %{status: :succeeded}} = ExAgent.run(agent, "Start")
+```
+
+The trailing window counts successful and tool-error returns, including
+individual calls in a parallel batch. The editor pins the complete prefix
+through the last exchange with thinking, signatures or opaque continuation
+data. The `[:exagent, :compaction, :stop]` event reports
+`estimated_tokens_saved` using the built-in estimator. A zero means that the
+projection saved no estimated tokens. Billing uses the separate usage ledger.
+
+Use `capabilities: [edit, summary]` to summarize only if the edited projection
+still exceeds the summary threshold. Configure `preserve_signed_prefix: true`
+on Summary to retain the same provider boundary. Each strategy has its own
+recent window. Durable Composition and Flow reject a changed request projection
+before model IO with `{:unsupported, :composition_request_projection}`.
+
 The default estimate includes message content, advertised tool definitions
 and the JSON Schema supplied in native output mode. The schema stays in
 the request even after older messages have been summarized. If you set
@@ -635,6 +667,63 @@ It runs validation in candidate order and stops at the first acceptance or
 terminal error. Unused backups are checked for callback presence only. Ordinary
 fallbacks can still use adapters without this callback.
 
+## Share a provider quota across runs
+
+Add a named limiter to the host application's supervision tree. Point each
+agent sharing an upstream quota at that name. For an offline example:
+
+```elixir
+children = [
+  {ExAgent.RateLimiter,
+   name: MyApp.ModelQuota,
+   limits: %{"test" => [rpm: 60, tpm: 100_000, concurrency: 4]}}
+]
+{:ok, _supervisor} = Supervisor.start_link(children, strategy: :one_for_one)
+
+agent = ExAgent.new(model: "test", rate_limiter: MyApp.ModelQuota,
+                    model_settings: [max_tokens: 512])
+{:ok, result} = ExAgent.run(agent, "Hello")
+```
+
+Use the string returned by `Model.system/1` as the provider key. For separate
+per-model quotas, use `{provider, model_name}` pairs for that provider.
+The constructor rejects mixing the two granularities for the same provider.
+Unconfigured keys pass through. Delegated runs inherit the parent's limiter.
+Separate root agents, Jobs, Conversations, Eval targets and workflow branches
+share capacity when their definitions reference the same name.
+
+RPM and TPM cover a rolling minute from dispatch. Expirations round up to
+whole seconds. TPM reserves the estimated input (messages, advertised tools
+and native output schema) plus `max_tokens`. The input heuristic uses roughly
+four encoded bytes per token. If the request has no output cap, the limiter
+uses the key's `:default_output_tokens` estimate (4096 by default). A complete
+terminal input/output report replaces that reservation in either direction.
+Missing or partial usage leaves it charged until expiry. Quota estimates are
+independent of the run's usage and cost ledger.
+
+Attempts queue FIFO per key. A 429 or 503 carrying a delay postpones new
+admissions for the key. On Google, the adapter also reads a typed
+`google.rpc.RetryInfo.retryDelay` from the bounded error details and uses the
+longer hint when both it and `Retry-After` are valid. Fallback observes the
+selected leaf's quota for every retry and backup. It waits for the first
+compatible candidate in selection order. A quota refusal ends selection.
+Earlier attempts already dispatched remain accounted for. The run ledger
+counts the Fallback group as one logical request.
+
+When a wait cannot fit the run deadline, `RunError.reason` is
+`{:rate_limited, key, wait_ms}`. An occupied slot with no known release time
+gives `:unknown` when its wait expires. A request larger than the entire TPM
+budget gives `:infinity`. A full queue gives `:queue_full`; the
+`:max_queue` child option defaults to 1024 waiting callers per key. A
+configured limiter that is down gives `:rate_limiter_unavailable`. Refusing
+the first attempt leaves the admitted request count and cost unchanged.
+
+The limiter monitors waiting callers and active leases so cancellation frees
+capacity. A durable run writes its model intent after the initial quota
+reservation. Resume uses the host's current limiter. A limiter restart resets
+quota history and cooldowns. Other nodes, direct SDK calls and other processes
+that bypass this limiter consume upstream quota independently.
+
 ## Bound requests and tool calls
 
 ```elixir
@@ -802,6 +891,7 @@ progress made so far. Its reasons, grouped by cause:
 |---|---|
 | Prompt data | `:invalid_prompt`, `{:invalid_prompt_part, index}` |
 | Limits and budgets | `{:max_steps_exceeded, n}`, `{:usage_limit_exceeded, which, value}`, `:cost_unknown`, `{:accounting_unavailable, dimension, why}`, `:deadline_exceeded`, `{:concurrency_limit_exceeded, n}`, `:cancelled` |
+| Shared provider quota | `{:rate_limited, key, milliseconds_or_cause}`, `:rate_limiter_unavailable` |
 | Retention | `{:retention_limit_exceeded, %{boundary, bytes, limit}}`, `:omitted_payload_history` |
 | Model and profile | `{:model_request_failed, %RequestError{}}`, `{:incomplete_response, finish}`, `{:unsupported, :tools}`, `{:unsupported, :native_output}`, `:invalid_model_profile` |
 | Model response | `:duplicate_tool_call_id`, `:invalid_tool_call_id`, `:invalid_model_usage`, `:invalid_model_response_transform` (an `after_model_request` result whose calls or size cannot be accepted) |

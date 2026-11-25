@@ -236,6 +236,7 @@ defmodule ExAgent.Run.Lifecycle do
         :fixture
       ])
       |> Keyword.put(:usage_limits, state.usage_limits)
+      |> Keyword.put(:rate_limiter, state.agent.rate_limiter)
       |> Keyword.put(:deadline, ExAgent.Continuation.Writer.deadline(opts))
 
     opened =

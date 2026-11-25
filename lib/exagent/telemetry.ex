@@ -55,6 +55,9 @@ defmodule ExAgent.Telemetry do
       `%{count: 1}` and metadata `name, stage, run_id, root_run_id, attempt_id`.
     * `[:exagent, :model, :retry]` — emitted by `ExAgent.Models.Fallback` before a retry or
       fallback; measurements: `%{attempt, delay}`, metadata: `%{model, status, fallback}`
+    * `[:exagent, :rate_limiter, :wait | :reject | :cooldown]` — queued attempt,
+      refused attempt or received provider cooldown. Measurements include `count: 1`
+      and `wait_ms` when known. Metadata contains the configured quota `:key`.
     * `[:exagent, :job, :start]` and `[:exagent, :job, :stop]` — `ExAgent.Jobs`;
       measurements: `%{system_time}` / `%{duration}`, metadata: `%{job_id, name}` (and
       `status` on stop)

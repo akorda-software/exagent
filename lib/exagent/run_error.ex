@@ -14,6 +14,12 @@ defmodule ExAgent.RunError do
   After a failed model request, use `partial.model` for the live model state.
   The `RequestError` in `reason` carries the diagnostic with its `model` field nil.
 
+  A local quota refusal gives `{:rate_limited, key, wait}`. The wait is
+  milliseconds, `:unknown` for occupied capacity, `:infinity` for an
+  estimate larger than the per-minute budget, or `:queue_full`. A configured
+  limiter that is down gives `:rate_limiter_unavailable`. Refusal before the
+  first dispatch adds no model request or cost.
+
   The partial model is a live runtime value and may contain credentials. Use
   the message/snapshot codecs rather than exporting this struct as JSON.
 

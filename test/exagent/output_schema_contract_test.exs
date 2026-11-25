@@ -32,6 +32,7 @@ defmodule ExAgent.OutputSchemaContractTest do
                :output_mode,
                :output_retries,
                :output_validators,
+               :rate_limiter,
                :tool_timeout,
                :tools,
                :usage_limits

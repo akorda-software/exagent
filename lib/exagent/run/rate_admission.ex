@@ -1,0 +1,142 @@
+defmodule ExAgent.Run.RateAdmission do
+  @moduledoc false
+  alias ExAgent.{ExecutionScope, Model, RateLimiter, RequestError}
+  alias ExAgent.Compaction.Estimate
+  alias ExAgent.Message.{Response, Usage}
+  alias ExAgent.Models.Fallback
+
+  # Reserve the first actual leaf before the scope ledger and durable intent.
+  # Fallback consumes the selected path once, then reserves every later leaf.
+  def prepare(_, _, nil), do: {:ok, nil}
+
+  def prepare(state, id, name) do
+    messages = state.request_messages || state.messages
+    scope = state.execution_scope
+    params = ExAgent.Run.Output.model_params(%{state.params | deadline: scope.deadline})
+
+    gate = %{
+      name: name,
+      scope: scope,
+      id: id,
+      input: Estimate.messages(messages) + Estimate.request_parameters(params),
+      output: state.settings.max_tokens,
+      permit: nil,
+      path: nil
+    }
+
+    with {:ok, leaf, path} <- first(state.model, messages, state.settings, params, scope.deadline),
+         {:ok, permit} <- reserve(gate, leaf) do
+      case ExAgent.RunStream.check_cancellation() do
+        :ok ->
+          {:ok, %{gate | path: path, permit: permit}}
+
+        error ->
+          RateLimiter.finish(permit, :unused)
+          error
+      end
+    end
+  end
+
+  defp first(%Fallback{} = model, messages, settings, params, deadline) do
+    case Fallback.first_candidate(model, messages, settings, params, deadline) do
+      :expired -> {:error, :deadline_exceeded}
+      {:error, reason} -> {:error, {:model_request_failed, RequestError.wrap(reason)}}
+      selected -> selected
+    end
+  end
+
+  defp first(model, _, _, _, _), do: {:ok, model, []}
+
+  defp reserve(gate, model) do
+    identity = {Model.system(model), Model.model_name(model)}
+    RateLimiter.reserve(gate.name, identity, gate.input, gate.output, gate.scope.deadline)
+  catch
+    _, _ -> {:error, {:model_request_failed, RequestError.wrap(:invalid_model_identity)}}
+  end
+
+  def discard(nil), do: :ok
+  def discard(gate), do: RateLimiter.finish(gate.permit, :unused)
+
+  defp start_attempt(model, gate) do
+    reservation = if gate.path == [], do: {:ok, gate.permit}, else: reserve(gate, model)
+
+    with {:ok, permit} <- reservation do
+      check =
+        with :ok <- ExAgent.RunStream.check_cancellation(),
+             do: ExecutionScope.check_reserved_request(gate.scope, gate.id)
+
+      case check do
+        :ok ->
+          with :ok <- RateLimiter.dispatch(permit), do: {:ok, permit}
+
+        error ->
+          RateLimiter.finish(permit, :unused)
+          error
+      end
+    end
+  end
+
+  def sync(model, settings, gate, dispatch) do
+    case start_attempt(model, gate) do
+      {:ok, permit} ->
+        try do
+          result = dispatch.(Model.attempt_settings(model, settings, gate.scope.deadline))
+          settle(permit, result)
+          result
+        after
+          RateLimiter.finish(permit, :unknown)
+        end
+
+      {:error, reason} ->
+        {:error, RequestError.wrap(reason, :rate_limiter)}
+    end
+  end
+
+  def stream(model, settings, gate, dispatch) do
+    Stream.flat_map([:open], fn _ ->
+      case start_attempt(model, gate) do
+        {:ok, permit} ->
+          dispatch.(Model.attempt_settings(model, settings, gate.scope.deadline))
+          |> Stream.transform(
+            fn -> permit end,
+            fn event, permit ->
+              settle(permit, event)
+              {[event], permit}
+            end,
+            fn permit -> RateLimiter.finish(permit, :unknown) end
+          )
+
+        {:error, reason} ->
+          [{:error, RequestError.wrap(reason, :rate_limiter)}]
+      end
+    end)
+  end
+
+  defp settle(permit, {ok, %Response{usage: usage}, _}) when ok in [:ok, :response],
+    do: RateLimiter.finish(permit, {tokens(usage), nil})
+
+  defp settle(permit, {:error, %RequestError{status: status, retry_after_ms: ms} = error}) do
+    hint = if status in [429, 503] and is_integer(ms) and ms >= 0, do: ms
+
+    total =
+      case {error.reason, error.partial_response} do
+        {{:incomplete_response, _}, %Response{usage: usage}} -> tokens(usage)
+        _ -> nil
+      end
+
+    RateLimiter.finish(permit, {total, hint})
+  end
+
+  defp settle(_, _), do: :ok
+
+  defp tokens(%Usage{} = usage) do
+    with :ok <- Usage.validate(usage),
+         %{input_tokens: input, output_tokens: output} <- Usage.available_measurements(usage) do
+      input + output
+    else
+      _ -> nil
+    end
+  end
+
+  defp tokens(_), do: nil
+end

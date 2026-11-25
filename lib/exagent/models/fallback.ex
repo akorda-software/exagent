@@ -159,7 +159,7 @@ defmodule ExAgent.Models.Fallback do
   def own_error(reason), do: RequestError.wrap(reason, :fallback)
 
   defp run_group(model, messages, settings, params) do
-    attempt(model, messages, settings, params, fn child, settings ->
+    attempt(model, messages, settings, params, fn child, settings, params ->
       result =
         case child do
           %__MODULE__{} -> run_group(child, messages, settings, params)
@@ -260,8 +260,25 @@ defmodule ExAgent.Models.Fallback do
   # Selection for a nested group is also used by ordinary requests, where leaf
   # adapters may have no continuation callback.
   defp select(model, messages, settings, params, deadline) do
-    Enum.reduce_while(model.models, nil, fn child, skipped ->
-      case candidate_preflight(child, messages, settings, params, deadline) do
+    case first_candidate(model, messages, settings, params, deadline) do
+      {:ok, _, _} -> :ok
+      result -> result
+    end
+  end
+
+  @doc false
+  def first_candidate(model, messages, settings, params, deadline) do
+    model.models
+    |> Enum.with_index()
+    |> Enum.reduce_while(nil, fn {child, index}, skipped ->
+      result =
+        if is_struct(child, __MODULE__),
+          do: first_candidate(child, messages, settings, params, deadline),
+          else: candidate_preflight(child, messages, settings, params, deadline)
+
+      case skip_mismatch(result) do
+        :ok -> {:halt, {:ok, child, [index]}}
+        {:ok, leaf, path} -> {:halt, {:ok, leaf, [index | path]}}
         {:skip, error} -> {:cont, skipped || error}
         result -> {:halt, result}
       end
@@ -277,25 +294,32 @@ defmodule ExAgent.Models.Fallback do
         true -> :ok
       end
 
-    case result do
-      {:error,
-       %RequestError{
-         reason: {:continuation_mismatch, kind},
-         status: nil,
-         transport: nil,
-         partial_response: nil
-       }} = error
-      when kind in [:target, :routing, :mode] ->
-        {:skip, error}
-
-      result ->
-        result
-    end
+    skip_mismatch(result)
   end
 
+  defp skip_mismatch(
+         {:error,
+          %RequestError{
+            reason: {:continuation_mismatch, kind},
+            status: nil,
+            transport: nil,
+            partial_response: nil
+          }} = error
+       )
+       when kind in [:target, :routing, :mode], do: {:skip, error}
+
+  defp skip_mismatch(result), do: result
+
   defp attempt(model, messages, settings, params, fun) do
+    first =
+      case params.rate_admission do
+        %{path: [index | _]} -> index
+        _ -> 0
+      end
+
     plan =
       for {_, index} <- Enum.with_index(model.models),
+          index >= first,
           retry <- 0..model.max_retries,
           do: {index, retry}
 
@@ -320,10 +344,26 @@ defmodule ExAgent.Models.Fallback do
        ) do
     child = Enum.at(model.models, index)
 
-    preflight =
-      if retry == 0 or match?({:error, %RequestError{model: %_{}}}, last_error),
-        do: candidate_preflight(child, messages, settings, params, params.deadline),
-        else: :ok
+    {preflight, child_params} =
+      case params.rate_admission do
+        %{path: [^index | path]} = gate ->
+          {:ok, %{params | rate_admission: %{gate | path: path}}}
+
+        _ ->
+          result =
+            if retry == 0 or match?({:error, %RequestError{model: %_{}}}, last_error),
+              do:
+                candidate_preflight(
+                  child,
+                  messages,
+                  settings,
+                  %{params | rate_admission: nil},
+                  params.deadline
+                ),
+              else: :ok
+
+          {result, params}
+      end
 
     case preflight do
       :expired ->
@@ -336,7 +376,17 @@ defmodule ExAgent.Models.Fallback do
         attempt(rest, current, messages, settings, params, fun, skipped || error, last_error)
 
       :ok ->
-        execute_attempt(index, retry, rest, current, messages, settings, params, fun, last_error)
+        execute_attempt(
+          index,
+          retry,
+          rest,
+          current,
+          messages,
+          settings,
+          child_params,
+          fun,
+          last_error
+        )
 
       {:error, _} = error ->
         if fits_deadline?(0, params.deadline),
@@ -359,7 +409,9 @@ defmodule ExAgent.Models.Fallback do
     child = Enum.at(model.models, index)
     deadline = params.deadline
 
-    case dispatch(child, settings, deadline, fun) do
+    case dispatch(child, settings, deadline, fn child, settings ->
+           fun.(child, settings, params)
+         end) do
       :expired ->
         expired_attempt(last_error, current)
 
@@ -391,7 +443,8 @@ defmodule ExAgent.Models.Fallback do
           wait_for_retry(delay, wait_started)
 
           if fits_deadline?(0, deadline),
-            do: attempt(plan, current, messages, settings, params, fun, nil, error),
+            do:
+              attempt(plan, current, messages, settings, later_attempt(params), fun, nil, error),
             else: project_error(error, current)
         else
           :invalid_model -> terminal_error(error, current)
@@ -401,6 +454,11 @@ defmodule ExAgent.Models.Fallback do
   end
 
   # A nested group with no dispatched error lets its parent retain an earlier one.
+  defp later_attempt(%{rate_admission: nil} = params), do: params
+
+  defp later_attempt(%{rate_admission: gate} = params),
+    do: %{params | rate_admission: %{gate | path: nil, permit: nil}}
+
   defp expired_attempt(nil, _current), do: :expired
   defp expired_attempt(last_error, current), do: project_error(last_error, current)
 
@@ -542,7 +600,7 @@ defmodule ExAgent.Models.Fallback do
     do: Model.request_stream(child, messages, settings, params)
 
   defp open_stream(model, messages, settings, params) do
-    attempt(model, messages, settings, params, fn child, settings ->
+    attempt(model, messages, settings, params, fn child, settings, params ->
       stream = stream_child(child, messages, settings, params)
 
       case Enumerable.reduce(stream, {:cont, nil}, fn event, _ -> {:suspend, event} end) do

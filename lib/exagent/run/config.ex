@@ -55,6 +55,12 @@ defmodule ExAgent.Run.Config do
     check!(Retention.limit?(agent.max_history_bytes), :max_history_bytes, @retention)
     usage_limits!(agent.usage_limits)
 
+    check!(
+      is_nil(agent.rate_limiter) or ExAgent.RateLimiter.name?(agent.rate_limiter),
+      :rate_limiter,
+      "nil or a local registered limiter name"
+    )
+
     capability_package!(agent)
 
     check!(

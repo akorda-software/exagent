@@ -86,7 +86,12 @@ defmodule ExAgent.Run.Restore do
             else: joined[node.state.parent_run_id].state
 
         with {:ok, scope} <-
-               ExecutionScope.join(parent.execution_scope, id, node.state.model, node.options) do
+               ExecutionScope.join(
+                 parent.execution_scope,
+                 id,
+                 node.state.model,
+                 Keyword.put(node.options, :rate_limiter, node.state.agent.rate_limiter)
+               ) do
           node = %{node | state: %{node.state | execution_scope: scope}}
           join_restored_nodes(root, Map.delete(pending, id), Map.put(joined, id, node))
         end

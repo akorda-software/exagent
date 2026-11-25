@@ -799,6 +799,138 @@ defmodule ExAgent.CompactionTest do
     end
   end
 
+  describe "ClearToolResults" do
+    alias ExAgent.Compaction.ClearToolResults
+    alias ExAgent.Tool.OutputLimit
+
+    test "clears only older unpinned results, preserving recoverable references and history" do
+      ref = String.duplicate("c", 32)
+      large = String.duplicate("content", 1000)
+      preview = "[exagent-result #{ref} 7000 bytes]\n" <> large
+      [response, returns] = exchange("pin-tool", large)
+
+      excluded = [
+        %{response | parts: [%{hd(response.parts) | tool_name: "audit"}]},
+        %{returns | parts: [%{hd(returns.parts) | tool_name: "audit"}]}
+      ]
+
+      # The same call id may occur in another model response.
+      source =
+        [msg("active")] ++
+          exchange("same", preview) ++
+          exchange("pin", large) ++
+          excluded ++ exchange("same", large)
+
+      cap =
+        Compaction.capability(ClearToolResults,
+          threshold_tokens: 0,
+          keep_recent: 1,
+          keep_call_ids: ["pin"],
+          exclude_tools: ["audit"]
+        )
+
+      id = make_ref()
+
+      :telemetry.attach(
+        id,
+        [:exagent, :compaction, :stop],
+        fn _, measures, meta, owner ->
+          if self() == owner, do: send(owner, {:saving, measures, meta})
+        end,
+        self()
+      )
+
+      on_exit(fn -> :telemetry.detach(id) end)
+      {:ok, updated} = hook(cap, req(source))
+      assert updated.history === source
+      [_, _, first | rest] = updated.messages
+      [part] = first.parts
+      assert OutputLimit.reference(part.content) == ref
+      refute part.content =~ "content"
+      assert rest === Enum.drop(source, 3)
+      saved = Compaction.estimate_tokens(source) - Compaction.estimate_tokens(updated.messages)
+      assert saved > 1000
+      assert_received {:saving, %{estimated_tokens_saved: ^saved}, %{status: :compacted}}
+      assert {:ok, ^updated} = hook(cap, updated)
+      assert_received {:saving, %{estimated_tokens_saved: 0}, %{status: :no_change}}
+    end
+
+    test "pins signed prefixes (thinking, Gemini metadata and Responses continuation) and mixed user requests" do
+      large = String.duplicate("old", 500)
+      [call, result] = exchange("signed", large)
+      [tool] = call.parts
+
+      protected = [
+        %{call | parts: [%Part.Thinking{content: "reason", signature: "anthropic"}, tool]},
+        %{call | parts: [%{tool | metadata: %{"thought_signature" => "gemini"}}]},
+        %{call | continuation: %{"reasoning" => [%{"encrypted_content" => "responses"}]}}
+      ]
+
+      [last_call, mixed] = exchange("mixed", large)
+      mixed = %{mixed | parts: mixed.parts ++ [%Part.User{content: "active"}]}
+
+      for signed <- protected do
+        prefix = [msg("original")] ++ exchange("older", large) ++ [signed, result]
+        source = prefix ++ exchange("unsigned", large) ++ [last_call, mixed]
+        cap = Compaction.capability(ClearToolResults, threshold_tokens: 0, keep_recent: 0)
+        {:ok, updated} = hook(cap, req(source))
+        assert Enum.take(updated.messages, length(prefix)) === prefix
+        assert Enum.take(updated.messages, -2) === [last_call, mixed]
+
+        assert Enum.at(updated.messages, -3).parts |> hd() |> Map.fetch!(:content) ==
+                 "[Earlier tool result cleared]"
+
+        {:ok, summarized} =
+          hook(capability(keep_recent: 0, preserve_signed_prefix: true), updated)
+
+        assert Enum.take(summarized.messages, length(prefix)) === prefix
+        assert Enum.any?(summarized.messages, &summary?/1)
+      end
+    end
+
+    test "preceding edit relieves the Summary threshold, or feeds smaller exchanges to the summarizer" do
+      large = String.duplicate("older", 1000)
+      source = [msg("old")] ++ exchange("old", large) ++ [msg("active")]
+      edit = Compaction.capability(ClearToolResults, threshold_tokens: 500, keep_recent: 0)
+      {:ok, edited} = hook(edit, req(source))
+      assert {:ok, ^edited} = hook(capability(threshold_tokens: 500), edited)
+      owner = self()
+
+      summarize = fn old ->
+        send(owner, {:summary_input, old})
+        "summary"
+      end
+
+      {:ok, summarized} = hook(capability(threshold_tokens: 0, summarize: summarize), edited)
+      assert summarized.history === source
+      assert_received {:summary_input, input}
+
+      assert [%Part.ToolReturn{content: "[Earlier tool result cleared]"}] =
+               for(%Part.ToolReturn{} = part <- ExAgent.Message.parts(input), do: part)
+
+      assert Enum.any?(summarized.messages, &summary?/1)
+    end
+
+    test "accounts for request schema overhead and validates edit options" do
+      source = [msg("active")] ++ exchange("eligible", String.duplicate("abc", 80))
+      input = req(source)
+      cap = Compaction.capability(ClearToolResults, threshold_tokens: 500, keep_recent: 0)
+      assert {:ok, ^input} = hook(cap, input)
+      tool = ExAgent.Tool.new(name: "schema", description: String.duplicate("x", 4000))
+      assert {:ok, updated} = hook(cap, %{input | tools: [tool]})
+      assert updated.messages != source
+
+      for opts <- [
+            [keep_recent: -1],
+            [keep_call_ids: :all],
+            [exclude_tools: [1]],
+            [threshold_tokens: nil]
+          ] do
+        assert_raise ArgumentError, fn -> Compaction.capability(ClearToolResults, opts) end
+      end
+    end
+  end
+
   defp msg(text), do: %Request{parts: [%Part.User{content: text}]}
   defp text(text), do: %Response{parts: [%Part.Text{content: text}]}
 

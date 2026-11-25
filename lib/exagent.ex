@@ -25,6 +25,7 @@ defmodule ExAgent do
             max_payload_bytes: 1_048_576,
             max_history_bytes: 8_388_608,
             usage_limits: nil,
+            rate_limiter: nil,
             capabilities: [],
             output_validators: [],
             name: nil,
@@ -51,6 +52,7 @@ defmodule ExAgent do
           max_payload_bytes: pos_integer(),
           max_history_bytes: pos_integer(),
           usage_limits: ExAgent.UsageLimits.t() | nil,
+          rate_limiter: atom() | nil,
           capabilities: [module() | struct()],
           output_validators: [output_validator()],
           name: String.t() | nil,
@@ -62,7 +64,7 @@ defmodule ExAgent do
   @agent_options ~w(model instructions output output_mode tools model_settings
                     output_retries tool_timeout max_steps on_max_steps max_payload_bytes
                     max_history_bytes usage_limits capabilities output_validators name
-                    observability skills)a
+                    observability skills rate_limiter)a
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
@@ -106,6 +108,9 @@ defmodule ExAgent do
   30_000.
   `:max_steps` must be a positive integer (default 50). `:output_retries`
   must be a non-negative integer (default 1). Use zero to disable output retries.
+
+  `:rate_limiter` names a host-supervised local `ExAgent.RateLimiter` shared
+  across runs and inherited by delegated agents.
 
   Retention defaults are `max_payload_bytes: 1_048_576` and
   `max_history_bytes: 8_388_608`, configurable from 1 byte through 64 MiB. They measure
@@ -180,6 +185,7 @@ defmodule ExAgent do
       max_payload_bytes: Keyword.get(opts, :max_payload_bytes, defaults.max_payload_bytes),
       max_history_bytes: Keyword.get(opts, :max_history_bytes, defaults.max_history_bytes),
       usage_limits: Keyword.get(opts, :usage_limits),
+      rate_limiter: opts[:rate_limiter],
       capabilities: capabilities,
       output_validators: Keyword.get(opts, :output_validators, []),
       name: Keyword.get(opts, :name),

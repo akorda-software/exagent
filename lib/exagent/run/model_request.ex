@@ -9,7 +9,7 @@ defmodule ExAgent.Run.ModelRequest do
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Capabilities, Loop, ModelStream, Output, Result}
+  alias ExAgent.Run.{Capabilities, Loop, ModelStream, Output, RateAdmission, Result}
 
   # Terminal responses that are not a usable answer. The run ends with
   # {:incomplete_response, finish} before after-model hooks, history or tools.
@@ -24,6 +24,35 @@ defmodule ExAgent.Run.ModelRequest do
         do: state.continuation_retry["plan"]["new_request_id"],
         else: Run.new_id("model_request")
 
+    fixture = state.execution_scope.fixture
+    name = state.execution_scope.rate_limiter || state.agent.rate_limiter
+
+    plan =
+      if name && fixture && fixture.mode == :record_missing,
+        do: fixture_plan(state),
+        else: :deferred
+
+    replay =
+      (fixture && fixture.mode == :replay) || match?({:replay, _}, plan) ||
+        match?({:miss, _}, plan)
+
+    case RateAdmission.prepare(state, id, if(replay, do: nil, else: name)) do
+      {:ok, gate} ->
+        try do
+          admit(state, id, {gate, plan})
+        after
+          RateAdmission.discard(gate)
+        end
+
+      {:error, reason} ->
+        if fixture && fixture.mode in [:record, :record_missing],
+          do: ExAgent.Fixture.abort(fixture)
+
+        Run.fail(state, reason)
+    end
+  end
+
+  defp admit(state, id, dispatch) do
     admission =
       if state.continuation,
         do: :ok,
@@ -40,7 +69,10 @@ defmodule ExAgent.Run.ModelRequest do
         try do
           case ExAgent.Continuation.Writer.model_begin(state.continuation, state) do
             :ok ->
-              perform_model_request(%{state | continuation_retry: nil, continuation_frame: nil})
+              perform_model_request(
+                %{state | continuation_retry: nil, continuation_frame: nil},
+                dispatch
+              )
 
             {:error, reason} ->
               Run.fail(state, reason)
@@ -54,11 +86,12 @@ defmodule ExAgent.Run.ModelRequest do
     end
   end
 
-  defp perform_model_request(state) do
+  defp perform_model_request(state, {gate, plan}) do
     Run.protect(state, fn ->
       messages = state.request_messages || state.messages
 
-      {response, accounting} = observed_model_request(state, messages)
+      {response, accounting} = observed_model_request(state, messages, gate, plan)
+      RateAdmission.discard(gate)
 
       case response do
         {:ok, %Response{finish_reason: finish} = response, model}
@@ -117,15 +150,18 @@ defmodule ExAgent.Run.ModelRequest do
     accepted(Result.refresh_scope(state), response, :ok, :supplied)
   end
 
-  defp observed_model_request(state, messages) do
-    plan =
-      ExAgent.Fixture.Dispatch.prepare(
-        state.execution_scope.fixture,
-        state.model,
-        messages,
-        state.settings,
-        Output.model_params(state.params)
-      )
+  defp fixture_plan(state) do
+    ExAgent.Fixture.Dispatch.prepare(
+      state.execution_scope.fixture,
+      state.model,
+      state.request_messages || state.messages,
+      state.settings,
+      Output.model_params(state.params)
+    )
+  end
+
+  defp observed_model_request(state, messages, gate, prepared_plan) do
+    plan = if prepared_plan == :deferred, do: fixture_plan(state), else: prepared_plan
 
     fixture_mode = ExAgent.Fixture.Dispatch.mode(plan)
 
@@ -164,7 +200,8 @@ defmodule ExAgent.Run.ModelRequest do
                   params: %{
                     state.params
                     | deadline: deadline,
-                      fixture: plan
+                      fixture: plan,
+                      rate_admission: gate
                   }
               }
 
@@ -563,9 +600,26 @@ defmodule ExAgent.Run.ModelRequest do
       else: Retention.slots(messages, response, run_id, history_limit, payload_limit)
   end
 
+  def request_failed(
+        %{params: %{rate_admission: gate}} = state,
+        %ExAgent.RequestError{provider: :rate_limiter, reason: reason, model: model}
+      )
+      when not is_nil(gate) do
+    if is_struct(model),
+      do: Run.fail(%{state | model: model}, reason),
+      else: Run.fail(state, reason)
+  end
+
   def request_failed(state, %ExAgent.RequestError{} = reason) do
     model = if is_struct(reason.model), do: reason.model, else: state.model
-    state = %{state | model: model, usage_status: :partial}
+
+    state = %{
+      state
+      | model: model,
+        usage_status: :partial,
+        params: %{state.params | rate_admission: nil}
+    }
+
     reason = %{reason | model: nil}
 
     case reason.partial_response do

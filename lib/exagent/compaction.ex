@@ -37,7 +37,7 @@ defmodule ExAgent.Compaction do
 
   A compaction error never fails the run: the request keeps the incoming
   projection. Every attempt emits `[:exagent, :compaction, :stop]` with
-  measurements `%{duration, input_messages, output_messages}` (`duration` in
+  measurements `%{duration, input_messages, output_messages, estimated_tokens_saved}` (`duration` in
   native units) and metadata `%{run_id, step, compactor, status, error}`, where
   `status` is `:compacted`, `:no_change` or `:error` and `error` is a projected
   class such as `%{type: "invalid_summary"}` (`nil` otherwise). The metadata
@@ -155,6 +155,9 @@ defmodule ExAgent.Compaction.Summary do
       `ExAgent.Compaction.estimate_tokens/1`.
     * `:memo` — an `ExAgent.Compaction.Memo` process (pid or registered name).
       Recommended for long conversations; see "Reusing summaries".
+    * `:preserve_signed_prefix` — when true, summarize only groups after the
+      last provider-protected exchange, using the same boundary as
+      `ExAgent.Compaction.ClearToolResults`. Defaults to false.
 
   `:summarize` may perform external IO. The callback's model requests, tokens and
   costs are not automatically observable or charged to this run by this API.
@@ -217,7 +220,14 @@ defmodule ExAgent.Compaction.Summary do
   alias ExAgent.{Compaction, Options}
   alias ExAgent.Compaction.Projection
 
-  @options [:threshold_tokens, :keep_recent, :summarize, :token_counter, :memo]
+  @options [
+    :threshold_tokens,
+    :keep_recent,
+    :summarize,
+    :token_counter,
+    :memo,
+    :preserve_signed_prefix
+  ]
 
   @doc """
   Check the options documented above; `:summarize` is required. Unknown,
@@ -243,6 +253,14 @@ defmodule ExAgent.Compaction.Summary do
 
     counter? = is_nil(opts[:token_counter]) or is_function(opts[:token_counter], 1)
     Options.check!(counter?, label, :token_counter, "a function of arity 1")
+
+    Options.check!(
+      is_boolean(Keyword.get(opts, :preserve_signed_prefix, false)),
+      label,
+      :preserve_signed_prefix,
+      "a boolean"
+    )
+
     memo = "an ExAgent.Compaction.Memo pid or registered name"
     Options.check!(valid_memo?(opts[:memo]), label, :memo, memo)
     :ok
@@ -272,7 +290,8 @@ defmodule ExAgent.Compaction.Summary do
         {:error, :invalid_compaction_options}
 
       true ->
-        with {:ok, {_, old_indices} = window} <- Projection.summary_window(messages, keep) do
+        with {:ok, {_, old_indices} = window} <-
+               Projection.summary_window(messages, keep, opts[:preserve_signed_prefix]) do
           estimate = counter.(messages)
 
           cond do
@@ -483,7 +502,7 @@ defmodule ExAgent.Compaction.Capability do
 
     context = %{deadline: ctx.deadline, params: params, run_id: ctx.run_id, step: req.step}
 
-    result =
+    observed =
       Observability.around(
         ctx.observability,
         :compaction,
@@ -496,21 +515,27 @@ defmodule ExAgent.Compaction.Capability do
               protected_compact(mod, source, counter_options(mod, opts || [], params), context)
             end)
 
+          saving = estimated_saving(result, source)
+
           Observability.attributes(operation, %{
             "exagent.compaction.changed" => match?({:ok, _}, result),
+            "exagent.compaction.estimated_tokens_saved" => saving,
             "exagent.compaction.input_messages" => length(source),
             "exagent.compaction.output_messages" => length(elem_messages(result, source))
           })
 
-          result
+          case result do
+            {:ok, compacted} -> {:ok, compacted, saving}
+            other -> other
+          end
         end
       )
 
-    {status, error} =
-      case result do
-        {:ok, _} -> {:compacted, nil}
-        {:no_change} -> {:no_change, nil}
-        {:error, reason} -> {:error, ExAgent.ErrorProjection.diagnostic(reason)}
+    {status, error, messages, saving} =
+      case observed do
+        {:ok, compacted, saving} -> {:compacted, nil, compacted, saving}
+        {:no_change} -> {:no_change, nil, source, 0}
+        {:error, reason} -> {:error, ExAgent.ErrorProjection.diagnostic(reason), source, 0}
       end
 
     ExAgent.Telemetry.execute(
@@ -518,7 +543,8 @@ defmodule ExAgent.Compaction.Capability do
       %{
         duration: System.monotonic_time() - start,
         input_messages: length(source),
-        output_messages: length(elem_messages(result, source))
+        output_messages: length(messages),
+        estimated_tokens_saved: saving
       },
       %{
         agent: ctx.agent_name,
@@ -530,7 +556,7 @@ defmodule ExAgent.Compaction.Capability do
       }
     )
 
-    {:ok, %{req | messages: elem_messages(result, source)}}
+    {:ok, %{req | messages: messages}}
   end
 
   defp scope_fixture(%{execution_scope: %ExAgent.ExecutionScope{fixture: fixture}}), do: fixture
@@ -538,6 +564,11 @@ defmodule ExAgent.Compaction.Capability do
 
   defp elem_messages({:ok, compacted}, _source), do: compacted
   defp elem_messages(_result, source), do: source
+
+  defp estimated_saving({:ok, compacted}, source),
+    do: max(0, Estimate.messages(source) - Estimate.messages(compacted))
+
+  defp estimated_saving(_, _), do: 0
 
   # Every output, also a custom compactor's, must be a valid projection of
   # its input; an identical result is no change.
@@ -561,6 +592,17 @@ defmodule ExAgent.Compaction.Capability do
   # Summary validates every candidate projection it returns (memo hits too).
   defp valid_output(ExAgent.Compaction.Summary, _source, compacted) when is_list(compacted),
     do: :ok
+
+  # This built-in constructs its projection from complete source groups and
+  # changes only eligible ToolReturn.content fields. Custom compactors still
+  # have to match retained tool groups exactly.
+  defp valid_output(ExAgent.Compaction.ClearToolResults, _source, compacted)
+       when is_list(compacted) do
+    case Jason.encode_to_iodata(compacted, maps: :strict) do
+      {:ok, _} -> :ok
+      _ -> {:error, :invalid_compaction_projection}
+    end
+  end
 
   defp valid_output(_mod, source, compacted) when is_list(compacted),
     do: Projection.validate(source, compacted)
