@@ -755,14 +755,14 @@ defmodule ExAgent.Continuation.Frame do
     root = record["execution"]["progress"]["runtime"]
     fatal = root["flow"]["failures"][branch]
 
-    is_map(fatal) and fatal10?(fatal, root) and branch_drained11?(record, branch)
+    is_map(fatal) and fatal10?(fatal, root) and branch_drained?(record, branch)
   end
 
   @doc false
-  def branch_drained11?(record, branch) do
+  def branch_drained?(record, branch) do
     root = record["execution"]["progress"]["runtime"]
 
-    root["frame_version"] == 11 and
+    root["frame_version"] in [10, 11] and
       Enum.all?(record["execution"]["effects"], fn {_, e} ->
         branch_id11(root, e["intent"]["payload"]["run_id"]) != branch or
           (e["state"] == "confirmed" and e["outcome"]["status"] != "unknown")
@@ -850,7 +850,7 @@ defmodule ExAgent.Continuation.Frame do
         Enum.all?(root["children"], fn {_, node} ->
           node["status"] == "completed" or OutputResolution.terminal_exhaustion10?(record, node) or
             ToolEvidence.terminal_retention10?(record, node) or
-            ToolEvidence.terminal_steps10?(record, node) or
+            ToolEvidence.terminal_admission10?(record, node) or
             (node["status"] == "cancelled" and
                node["error"] === root["frontier"]["fatal"]["error"])
         end) and
@@ -992,7 +992,8 @@ defmodule ExAgent.Continuation.Frame do
     case List.last(models) do
       nil ->
         length(messages) == 1 and frame["cursor"] == "request" and frame["outcomes"] == %{} and
-          child["status"] in ~w(running suspended cancelled)
+          (child["status"] in ~w(running suspended cancelled) or
+             ToolEvidence.terminal_admission10?(record, child))
 
       model ->
         p = model["intent"]["payload"]
@@ -1014,7 +1015,7 @@ defmodule ExAgent.Continuation.Frame do
                  ((OutputResolution.terminal_exhaustion10?(record, child) and
                      length(messages) == p["history_index"] + 2) or
                     ToolEvidence.terminal_retention10?(record, child))) or
-                (ToolEvidence.terminal_steps10?(record, child) and
+                (ToolEvidence.terminal_admission10?(record, child) and
                    length(messages) == p["history_index"] + 2)
 
             branch =

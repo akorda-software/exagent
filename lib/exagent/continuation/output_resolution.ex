@@ -2,7 +2,7 @@ defmodule ExAgent.Continuation.OutputResolution do
   @moduledoc false
   alias ExAgent.{Message, Retention, Tool}
   alias ExAgent.Message.Part
-  alias ExAgent.Continuation.{Frame, Outcome, Record}
+  alias ExAgent.Continuation.{Frame, Outcome, Record, ToolEvidence}
 
   @fields ~w(output_resolution_version run_id request_id descriptor call_id decision parts parts_hash result result_omitted)
 
@@ -138,7 +138,7 @@ defmodule ExAgent.Continuation.OutputResolution do
     context?(root, record, child, messages, models) and coverage?(record) and counters and
       Enum.all?(entries, fn {request, entry} ->
         model = Enum.find(models, &(&1["intent"]["call_id"] == request))
-        is_map(model) and valid?(entry, request, child, messages, model, root)
+        is_map(model) and valid?(entry, request, child, messages, model, record)
       end)
   rescue
     _ -> false
@@ -240,7 +240,8 @@ defmodule ExAgent.Continuation.OutputResolution do
       end)
   end
 
-  defp valid?(e, request, child, messages, model, root) do
+  defp valid?(e, request, child, messages, model, record) do
+    root = record["execution"]["progress"]["runtime"]
     frame = child["frame"]
     index = model["intent"]["payload"]["history_index"]
     response = Enum.at(messages, index)
@@ -271,7 +272,7 @@ defmodule ExAgent.Continuation.OutputResolution do
          true <- is_nil(e["result_omitted"]) or is_nil(e["result"]),
          true <- e["decision"] != "retry" or (is_nil(e["result"]) and is_nil(e["result_omitted"])),
          true <- supported10?(e, child, root),
-         true <- position?(e, child, messages, index, root) do
+         true <- position?(e, child, messages, index, record) do
       true
     else
       _ -> false
@@ -308,8 +309,8 @@ defmodule ExAgent.Continuation.OutputResolution do
       status: :not_executed
     }
 
-  defp position?(e, child, messages, index, %{"frame_version" => durable_version} = root)
-       when durable_version in [10, 11] do
+  defp position?(e, child, messages, index, record) do
+    root = record["execution"]["progress"]["runtime"]
     frame = child["frame"]
     current = frame["model_request_id"] == e["request_id"]
 
@@ -317,8 +318,9 @@ defmodule ExAgent.Continuation.OutputResolution do
       child["status"] in ~w(running suspended cancelled) and index == length(messages) - 1 ->
         current and frame["cursor"] == "response"
 
-      child["status"] in ~w(running suspended cancelled) and current and e["decision"] == "retry" ->
-        frame["cursor"] == "request" and length(messages) == index + 2 and
+      current and e["decision"] == "retry" and frame["cursor"] == "request" ->
+        (child["status"] in ~w(running suspended cancelled) or
+           ToolEvidence.terminal_admission10?(record, child)) and length(messages) == index + 2 and
           frame["output_retries_used"] > 0 and
           match?(%Message.Request{}, Enum.at(messages, index + 1)) and
           Outcome.hash(Message.to_json([Enum.at(messages, index + 1)])) == {:ok, e["parts_hash"]}

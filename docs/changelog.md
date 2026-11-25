@@ -286,6 +286,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   request binds the checklist reminder to its node's confirmed effective
   tool arguments. A reviewer can edit the pending checklist when the step
   has no tool-input guardrail. Existing workflow records require no migration.
+
+- Composition and Flow persist a failed step when model request admission
+  refuses its usage limit, step deadline or provider quota before an intent
+  and the branch has drained. Collect can run the remaining branches. Read
+  the portable reason from the step's `error["details"]["reason"]` on run
+  and resume. Existing records need no conversion. An agent continuation
+  refused before its first intent releases an untouched claim. Resume a
+  ready record with the reference in the error's partial result.
+
 - Streaming emits typed elements. Server text events use
   `send_message(stream_text: true)`. Update Event v2, terminal and telemetry
   consumers, including request correlation and content-redacted observability.

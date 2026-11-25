@@ -13,6 +13,7 @@ defmodule ExAgent.Continuation.Writer do
     OutputResolution,
     OutcomeReservation,
     Record,
+    ToolEvidence,
     Transition,
     Retry,
     RequestData
@@ -389,8 +390,14 @@ defmodule ExAgent.Continuation.Writer do
   def pause(pid, state, parts), do: call(pid, {:pause, state, parts})
   def finish(nil, _, _), do: :ok
   def finish(pid, state, output), do: call(pid, {:finish, state, output})
-  def failed(nil, _), do: :ok
-  def failed(pid, state), do: call(pid, {:failed, state})
+  def failed(pid), do: call(pid, :failed)
+
+  # Only call from a request gate that refused before begin_effect.
+  def reject_request(%{continuation: pid} = run, reason)
+      when is_pid(pid) and (run.continuation_version in [10, 11] or is_nil(run.parent_run_id)),
+      do: call(pid, {:reject_request, run.run_id, reason})
+
+  def reject_request(_, _), do: :ok
   def child(pid, run, call), do: call(pid, {:child, run, call})
 
   def attach(pid, parent, run, call, config, options),
@@ -903,7 +910,7 @@ defmodule ExAgent.Continuation.Writer do
           is_nil(node) and id in root["flow"]["selected"] and
             root["frontier"]["state"] == "draining" and
             root["frontier"]["reason"] == "approval" and
-              Frame.branch_drained11?(s.record, id) ->
+              Frame.branch_drained?(s.record, id) ->
             # This selected worker reached DOWN without attaching a node or
             # admitting an effect. Its branch remains not_started for resume.
             {:ok, s}
@@ -911,7 +918,7 @@ defmodule ExAgent.Continuation.Writer do
           Frame.branch_closable11?(s.record, id) ->
             write10(s, "flow_branch_done", %{"branch_id" => id})
 
-          root["frontier"]["reason"] == "fatal" and Frame.branch_drained11?(s.record, id) ->
+          root["frontier"]["reason"] == "fatal" and Frame.branch_drained?(s.record, id) ->
             # A sibling need not invent its own fatal. Keep its exact raw/source;
             # the root owner will close only after every branch DOWN and the
             # global original-record certificate proves all effects are known.
@@ -1150,8 +1157,13 @@ defmodule ExAgent.Continuation.Writer do
 
   def handle_call({:output_resolution, _, _, _, _}, _, s), do: {:reply, :ok, s}
 
+  def handle_call({:reject_request, run_id, reason}, {owner, _}, %{owner: owner} = s) do
+    {reply, next} = release_unused_claim(s, run_id, reason)
+    {:reply, reply, next}
+  end
+
   def handle_call({:model_begin, run}, _, s) do
-    with :ok <- ExecutionScope.admit_request(run.execution_scope, run.model_request_id, run.model),
+    with :ok <- admit_request(run),
          {:ok, progress} <- frame_progress(s, run, "request"),
          {:ok, request_data} <-
            RequestData.capture(
@@ -1176,6 +1188,7 @@ defmodule ExAgent.Continuation.Writer do
            begin_effect(s, id, intent, %{"snapshot" => snapshot(run, s), "progress" => progress}) do
       {:reply, :ok, s}
     else
+      {:request_refused, _} = refusal -> {:reply, refusal, s}
       {:error, reason} -> {:reply, {:error, reason}, s}
       {:error, reason, s} -> {:reply, {:error, reason}, s}
     end
@@ -2112,7 +2125,7 @@ defmodule ExAgent.Continuation.Writer do
   defp handle10({:model_begin, run}, _, s) do
     with :ok <- OutputResolution.preflight(run),
          :ok <- request_binding10(run, s),
-         :ok <- ExecutionScope.admit_request(run.execution_scope, run.model_request_id, run.model),
+         :ok <- admit_request(run),
          root = root10(s),
          {:ok, data} <-
            RequestData.capture(
@@ -2305,12 +2318,12 @@ defmodule ExAgent.Continuation.Writer do
     {:reply, reply, next}
   end
 
-  defp handle10({:failed, run}, from, s) do
-    case fail_node10(s, run) do
-      {:ok, next} -> failed10(from, next)
-      {error, next} -> {:reply, error, next}
-    end
+  defp handle10({:reject_request, run_id, reason}, _, s) do
+    {reply, next} = reject_request10(s, run_id, reason)
+    {:reply, reply, next}
   end
+
+  defp handle10(:failed, from, s), do: failed10(from, s)
 
   defp handle10({:pause, run, _parts}, _, s) do
     {reply, next} =
@@ -2422,24 +2435,50 @@ defmodule ExAgent.Continuation.Writer do
 
   defp failed10(_, s), do: {:reply, :ok, s}
 
-  # A step at its request boundary without steps left fails the same way on
-  # every resume. Only that persisted state is certified; other failures keep
-  # their checkpoint, as above.
-  defp fail_node10(s, run) do
+  defp admit_request(run) do
+    case ExecutionScope.admit_request(run.execution_scope, run.model_request_id, run.model) do
+      :ok -> :ok
+      {:error, reason} -> {:request_refused, reason}
+    end
+  end
+
+  defp release_unused_claim(s, run_id, reason) do
+    if run_id == s.record["execution"]["run_id"] and
+         not is_nil(ToolEvidence.admission_cause(reason)) and Transition.unused_claim?(s.record) do
+      {reply, next} = write(s, "release_claim", worker(s, %{}))
+      {ok(reply), next}
+    else
+      {:ok, s}
+    end
+  end
+
+  defp reject_request10(s, run_id, reason) do
     root = root10(s)
-    node = root["children"][run.run_id]
+    node = root["children"][run_id]
     frame = node["frame"]
 
-    if s.record["execution"]["state"] == "claimed" and is_nil(root["frontier"]["fatal"]) and
-         node["link"]["kind"] == "step" and node["status"] == "running" and
-         frame["cursor"] == "request" and is_integer(frame["run_step"]) and
-         frame["run_step"] >= frame["limits"]["max_steps"] and drained10(s, run.run_id) == :ok do
-      case write10(s, "node_fail", %{"node_id" => run.run_id}) do
-        {:ok, next} -> {:ok, next}
-        # The dry run did not certify the node: nothing was written.
-        {_, ^s} -> {:ok, s}
-        other -> other
+    payload =
+      cond do
+        reason === {:max_steps_exceeded, frame["limits"]["max_steps"]} ->
+          %{"node_id" => run_id}
+
+        cause = ToolEvidence.admission_cause(reason) ->
+          %{"node_id" => run_id, "admission" => cause}
+
+        true ->
+          nil
       end
+
+    if not is_nil(payload) and is_nil(root["frontier"]["fatal"]) and
+         node["link"]["kind"] == "step" and
+         node["status"] == "running" and frame["cursor"] == "request" and
+         drained10(s, run_id) == :ok do
+      payload =
+        if root["frame_version"] == 10 and s.workers == %{},
+          do: Map.put(payload, "elapsed_ms", elapsed(s)),
+          else: payload
+
+      write10(s, "node_fail", payload)
     else
       {:ok, s}
     end

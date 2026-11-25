@@ -332,26 +332,64 @@ defmodule ExAgent.Continuation.ToolEvidence do
     }
   end
 
-  # A step whose last tool batch is consumed and that has no step left fails
-  # identically on every resume, before any Model IO. The persisted frame proves
-  # it, never the run's error. Delegates, output retries and other limits are
-  # outside this certificate.
-  @doc false
-  def terminal_steps10?(record, child) do
-    root = record["execution"]["progress"]["runtime"]
-    frame = child["frame"]
-    batch = root["tool_batches"][key(frame["run_id"], frame["model_request_id"])]
+  # Only the request admission gates produce these attestations. Omit ledger
+  # values, quota keys and wait times. The portable vocabulary is finite.
+  @usage_dimensions ~w(request_limit input_tokens output_tokens total_tokens budget_cents)a
+  def admission_cause({:usage_limit_exceeded, dimension, _}) when dimension in @usage_dimensions,
+    do: %{"reason" => "usage_limit_exceeded", "limit" => Atom.to_string(dimension)}
 
-    root["frame_version"] in [10, 11] and root["children"][frame["run_id"]] === child and
-      child["link"]["kind"] == "step" and child["status"] == "failed" and
-      frame["cursor"] == "request" and Record.counter?(frame["run_step"]) and
-      frame["run_step"] >= frame["limits"]["max_steps"] and
-      is_map(batch["consumption"]) and is_nil(batch["resolution"]["error"]) and
-      is_nil(root["output_resolutions"][frame["model_request_id"]]) and
-      child["error"] === steps_error10(frame["limits"]["max_steps"])
+  def admission_cause({:rate_limited, _, _}), do: %{"reason" => "rate_limited"}
+  def admission_cause(:deadline_exceeded), do: %{"reason" => "deadline_exceeded"}
+  def admission_cause(_), do: nil
+
+  @admission_causes Enum.map(@usage_dimensions, fn dim ->
+                      %{"reason" => "usage_limit_exceeded", "limit" => Atom.to_string(dim)}
+                    end) ++ [%{"reason" => "rate_limited"}, %{"reason" => "deadline_exceeded"}]
+
+  def admission_error(cause) when cause in @admission_causes do
+    %{
+      "code" => "runtime_error",
+      "message" => "Model request admission refused.",
+      "details" => cause,
+      "omitted" => nil
+    }
+  end
+
+  # An initial request or a consumed prior tool batch / output retry is a
+  # request boundary. A running intent also has cursor "request", so the
+  # cursor alone is never permission to close the step.
+  @doc false
+  def terminal_admission10?(
+        record,
+        %{
+          "status" => "failed",
+          "link" => %{"kind" => "step", "step_id" => step},
+          "frame" => %{"cursor" => "request"} = frame,
+          "error" => error
+        } = child
+      ) do
+    root = record["execution"]["progress"]["runtime"]
+    request = frame["model_request_id"]
+    batch = root["tool_batches"][key(frame["run_id"], request)]
+    output = root["output_resolutions"][request]
+    limit = frame["limits"]["max_steps"]
+
+    boundary =
+      (frame["run_step"] === 0 and is_nil(request)) or
+        (is_map(batch["consumption"]) and is_nil(batch["resolution"]["error"]) and is_nil(output)) or
+        (is_nil(batch) and output["decision"] == "retry")
+
+    refused =
+      (frame["run_step"] >= limit and error === steps_error10(limit)) or
+        (error["details"] in @admission_causes and error === admission_error(error["details"]))
+
+    root["children"][frame["run_id"]] === child and Record.counter?(frame["run_step"]) and
+      boundary and refused and Frame.branch_drained?(record, step)
   rescue
     _ -> false
   end
+
+  def terminal_admission10?(_, _), do: false
 
   defp raw10(call, status, content, error) do
     %{
@@ -1059,7 +1097,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
     nodes =
       Enum.flat_map(root["children"], fn {run, child} ->
         if ExAgent.Continuation.OutputResolution.terminal_exhaustion10?(record, child) or
-             terminal_retention10?(record, child) or terminal_steps10?(record, child) do
+             terminal_retention10?(record, child) or terminal_admission10?(record, child) do
           [
             {{fatal_path10(record, run), -1, -1},
              %{"kind" => "node", "run_id" => run, "error" => child["error"]}}

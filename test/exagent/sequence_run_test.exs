@@ -1066,6 +1066,44 @@ defmodule ExAgent.SequenceRunTest do
     end
   end
 
+  for mode <- [:before, :after] do
+    test "retrying #{mode}-commit admission failure closes the sequence with one CAS", c do
+      fault = start_supervised!({Agent, fn -> {"node_fail", unquote(mode)} end})
+      store = Store.scoped({FaultStore, %{table: __MODULE__, fault: fault}}, "sequence-api")
+      config = %{c.config | store: store}
+
+      steps =
+        List.update_at(
+          c.definition.steps,
+          0,
+          &put_in(&1.agent.usage_limits, %UsageLimits{request_limit: 0})
+        )
+
+      d = Composition.new(id: "sequence", version: "1", steps: steps)
+
+      assert {:error, %RunError{partial: partial}} =
+               Composition.run(d, "input", continuation: config)
+
+      assert partial.error_phase == :checkpoint
+      assert [%{status: :running} | _] = partial.steps
+      token = partial.continuation_checkpoint
+      assert token["command"]["operation"] == "node_fail"
+      assert {:ok, %{record: record}} = Continuation.retry_checkpoint(store, token)
+      assert record["execution"]["state"] == "failed"
+
+      assert {:ok, %{record: ^record, replayed: true}} =
+               Continuation.retry_checkpoint(store, token)
+
+      ref = %{partial.continuation | revision: record["revision"]}
+
+      assert {:error, %RunError{reason: {:workflow_failed, error}}} =
+               Composition.resume(d, ref, continuation: config)
+
+      assert error["details"] == %{"reason" => "usage_limit_exceeded", "limit" => "request_limit"}
+      refute_received {:io, _, _}
+    end
+  end
+
   test "a step's selected output-union branch is projected live and on reread", c do
     union = [Output.tool(ExAgent.CompositionOutputSuccessFixture.Output, name: "count"), :text]
 

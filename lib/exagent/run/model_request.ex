@@ -61,7 +61,7 @@ defmodule ExAgent.Run.ModelRequest do
         if fixture && fixture.mode in [:record, :record_missing],
           do: ExAgent.Fixture.abort(fixture)
 
-        Run.fail(state, reason)
+        Run.reject_request(state, reason)
     end
   end
 
@@ -73,22 +73,25 @@ defmodule ExAgent.Run.ModelRequest do
 
     case admission do
       :ok ->
-        state = %{
+        admitted = %{
           state
           | model_request_id: id,
             admitted_requests: state.admitted_requests + 1
         }
 
         try do
-          case ExAgent.Continuation.Writer.model_begin(state.continuation, state) do
+          case ExAgent.Continuation.Writer.model_begin(state.continuation, admitted) do
             :ok ->
               perform_model_request(
-                %{state | continuation_retry: nil, continuation_frame: nil},
+                %{admitted | continuation_retry: nil, continuation_frame: nil},
                 dispatch
               )
 
+            {:request_refused, reason} ->
+              Run.reject_request(state, reason)
+
             {:error, reason} ->
-              Run.fail(state, reason)
+              Run.fail(admitted, reason)
           end
         after
           ExecutionScope.finish_request(state.execution_scope, id)

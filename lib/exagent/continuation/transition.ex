@@ -4,7 +4,7 @@ defmodule ExAgent.Continuation.Transition do
   alias ExAgent.Continuation.{Approval, Budget, Deferral, Outcome, Frame, Retry, ToolEvidence}
   alias ExAgent.Tool.JSON
 
-  @operations ~w(create create_cancelled start claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed)
+  @operations ~w(create create_cancelled start claim release_claim checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -343,6 +343,24 @@ defmodule ExAgent.Continuation.Transition do
              )
            )}
         end
+    end
+  end
+
+  defp reduce(r, "release_claim", p, now) do
+    e = r["execution"]
+
+    with :ok <- worker(r, p, [], now),
+         true <- unused_claim?(r) do
+      # The latest revision is the claim itself. Charge the time up to this
+      # Store commit, including a delayed or retried acknowledgement.
+      progress =
+        e["progress"] |> Budget.refund(now - r["updated_at"], now) |> Budget.confirm_refund(now)
+
+      state = if expired?(e, now), do: "expired", else: "ready"
+      {:ok, put_execution(r, release(%{e | "progress" => progress}, state))}
+    else
+      false -> {:error, :invalid_transition}
+      error -> error
     end
   end
 
@@ -755,6 +773,23 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce(_, _, _, _), do: {:error, :invalid_transition}
 
+  # Returning the original request to ready is safe only before its first
+  # effect. A claim followed by any checkpoint cannot use this shortcut.
+  @doc false
+  def unused_claim?(r) do
+    e = r["execution"]
+    frame = e["progress"]["runtime"]
+
+    frame["frame_version"] == 3 and frame["run_id"] == e["run_id"] and
+      frame["run_step"] === 0 and frame["cursor"] == "request" and
+      is_nil(frame["model_request_id"]) and frame["children"] == %{} and
+      frame["outcomes"] == %{} and e["effects"] == %{} and
+      Enum.any?(r["receipts"], fn {_, receipt} ->
+        receipt["revision"] == r["revision"] and receipt["operation"] == "claim" and
+          receipt["attempt_id"] == e["attempt_id"]
+      end) and Frame.validate(frame) == :ok and Frame.graph_evidence(r) == :ok
+  end
+
   # An open external deferral may still take effect: closing its run leaves the
   # effect unconfirmed. An input deferral only waited for a datum.
   defp close_deferrals(e) do
@@ -838,7 +873,11 @@ defmodule ExAgent.Continuation.Transition do
         "output_consume" ->
           ~w(run_id request_id)
 
-        op when op in ~w(node_suspend node_complete node_fail) ->
+        "node_fail" ->
+          optional = if version == 10, do: ~w(admission elapsed_ms), else: ~w(admission)
+          ~w(node_id) ++ Enum.filter(optional, &Map.has_key?(p, &1))
+
+        op when op in ~w(node_suspend node_complete) ->
           ~w(node_id)
 
         "step_output" ->
@@ -867,11 +906,13 @@ defmodule ExAgent.Continuation.Transition do
              operation in ~w(outcome call_settle output_resolution finish flow_branch_done),
          true <- operation == "frontier_open" or root["frontier"]["state"] != "quiescent",
          {:ok, next} <- mutate10(r, operation, p, now) do
-      {:ok,
-       if(root["frame_version"] == 11,
-         do: close_call_fatal11(next),
-         else: close_call_fatal10(next)
-       )}
+      next = if version == 11, do: close_call_fatal11(next), else: close_call_fatal10(next)
+
+      # A sequence has a single step owner. Its drain and failure can commit in
+      # this same CAS so that retrying a lost ACK yields the terminal record.
+      if operation == "node_fail" and Map.has_key?(p, "elapsed_ms"),
+        do: mutate10(next, "finish", p, now),
+        else: {:ok, next}
     else
       {:fields, false} -> {:error, :unsupported_operation}
       {:error, _} = error -> error
@@ -1711,26 +1752,26 @@ defmodule ExAgent.Continuation.Transition do
     {:ok, put_root10(r, root)}
   end
 
-  # Only the persisted frame certifies this terminal failure (no error input).
-  # Every effect of the node is confirmed; the fatal is selected afterwards.
+  # A gated refusal is a trusted observation, like a host control. The
+  # certificate independently checks the persisted position and effects.
   defp mutate10(r, "node_fail", p, _now) do
     root = root10(r)
     node = root["children"][p["node_id"]]
     true = node["status"] == "running" and node["link"]["kind"] == "step"
 
-    true =
-      Enum.all?(r["execution"]["effects"], fn {_, e} ->
-        e["intent"]["payload"]["run_id"] != p["node_id"] or
-          (e["state"] == "confirmed" and e["outcome"]["status"] != "unknown")
-      end)
+    error =
+      case Map.fetch(p, "admission") do
+        {:ok, cause} -> ToolEvidence.admission_error(cause)
+        :error -> ToolEvidence.steps_error10(node["frame"]["limits"]["max_steps"])
+      end
 
     node =
       node
       |> Map.put("status", "failed")
-      |> Map.put("error", ToolEvidence.steps_error10(node["frame"]["limits"]["max_steps"]))
+      |> Map.put("error", error)
 
     r = put_root10(r, put_in(root, ["children", p["node_id"]], node))
-    true = ToolEvidence.terminal_steps10?(r, node)
+    true = ToolEvidence.terminal_admission10?(r, node)
     {:ok, r}
   end
 
@@ -2318,13 +2359,15 @@ defmodule ExAgent.Continuation.Transition do
 
   defp budget_not_regressed(_, :delete, _), do: :ok
 
-  defp budget_not_regressed(old, new, "step_output") do
-    operation = if new["execution"]["state"] == "completed", do: "finish", else: "node_checkpoint"
+  defp budget_not_regressed(old, new, op) when op in ~w(step_output node_fail) do
+    operation =
+      if new["execution"]["state"] in ~w(completed failed), do: "finish", else: "node_checkpoint"
+
     budget_not_regressed(old, new, operation)
   end
 
   defp budget_not_regressed(old, new, operation)
-       when operation in ~w(flow_merge flow_host_failed),
+       when operation in ~w(flow_merge flow_host_failed release_claim),
        do: budget_not_regressed(old, new, "finish")
 
   defp budget_not_regressed(old, new, operation) do

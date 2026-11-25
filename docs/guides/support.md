@@ -79,6 +79,8 @@ external systems have their own resource and cancellation contracts.
 
 Flow permits at most 32 branches/concurrent workers, separate 64 KiB branch/merge
 JSON bounds and an 8 MiB journal. Fail-fast cannot undo a sibling's completed effect.
+Collect continues eligible siblings after a confirmed pre-dispatch refusal
+for usage, step deadline, provider quota or maximum steps.
 See [Coordination](coordination.md) for construction and failure policy.
 
 ## Observability transport

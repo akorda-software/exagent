@@ -125,7 +125,7 @@ defmodule ExAgent.Run.Loop do
   end
 
   def drive(%Run{run_step: step, max_steps: max} = state) when step >= max,
-    do: Run.fail(state, {:max_steps_exceeded, max})
+    do: Run.reject_request(state, {:max_steps_exceeded, max})
 
   def drive(%Run{} = state) do
     state = Result.refresh_scope(state)
@@ -146,7 +146,7 @@ defmodule ExAgent.Run.Loop do
           Run.protect(state, fn -> ExAgent.Run.Steering.prepare(state, &prepare_step/1) end)
 
         {:error, reason} ->
-          Run.fail(state, reason)
+          Run.reject_request(state, reason)
       end
     end)
   end

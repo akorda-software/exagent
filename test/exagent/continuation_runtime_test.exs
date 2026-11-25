@@ -844,6 +844,61 @@ defmodule ExAgent.ContinuationRuntimeTest do
     refute_received :effect
   end
 
+  test "a refusal before Frame3's first intent releases its claim and resumes once quota is available",
+       %{store: store} do
+    name = __MODULE__.FirstRequestQuota
+    start_supervised!({ExAgent.RateLimiter, name: name, limits: %{"test" => [tpm: 1]}})
+    agent = %{agent(self()) | rate_limiter: name}
+    opts = [continuation: config(store)]
+
+    assert {:error, %{reason: {:rate_limited, "test", :infinity}, partial: partial}} =
+             ExAgent.run(agent, "save", opts)
+
+    assert partial.request_count == 0
+    assert {:ok, %{status: :ready, record: record}} = Continuation.get(store, "conversation")
+    assert record["revision"] == partial.continuation.revision
+    assert record["execution"]["effects"] == %{}
+    assert record["execution"]["owner_id"] == nil
+    assert record["execution"]["progress"]["active_budget"]["reserved_ms"] == nil
+    refute_received :model_first
+    :ok = stop_supervised(name)
+    start_supervised!({ExAgent.RateLimiter, name: name, limits: %{"test" => [tpm: 100_000]}})
+
+    assert {:ok, %{status: :succeeded, output: "done"}} =
+             ExAgent.resume(agent, partial.continuation, opts)
+
+    assert_received :model_first
+    refute_received :model_first
+    assert_received :effect
+    refute_received :effect
+  end
+
+  test "an agent with an earlier effect cannot rewind to its initial request", %{store: store} do
+    agent = %{agent(self()) | usage_limits: %ExAgent.UsageLimits{request_limit: 1}}
+
+    assert {:error, %{reason: {:usage_limit_exceeded, :request_limit, 1}}} =
+             ExAgent.run(agent, "save", continuation: config(store))
+
+    assert_received :model_first
+    assert_received :effect
+    refute_received :model_second
+    assert {:ok, %{status: :claimed, record: record}} = Continuation.get(store, "conversation")
+    execution = record["execution"]
+    payload = Map.take(execution, ~w(owner_id attempt_id fence))
+
+    command =
+      ExAgent.Continuation.Checkpoint.runtime_command(
+        record["record_id"],
+        "release_claim",
+        payload
+      )
+
+    assert {:error, :invalid_transition} =
+             Store.transition(store, :agent, "conversation", record["revision"], command)
+
+    assert {:ok, ^record} = Store.load_record(store, :agent, "conversation")
+  end
+
   test "an unscored eval identifies the attempt that paused for approval", %{store: store} do
     alias ExAgent.Eval
     agent = agent(self())

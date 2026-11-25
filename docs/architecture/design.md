@@ -1387,7 +1387,7 @@ unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unkno
 - La pausa solo se publica tras el ACK y el DOWN de todos los workers. Una aprobación abre un drenaje común: no arranca ramas en cola y termina las ya admitidas.
 - Los outcomes de Flow siguen el orden de la definición. Cada rama envía una confirmación de tamaño fijo etiquetada con el PID del Writer. Motivo: no copiar resultados grandes ni consumir mensajes ajenos del buzón del llamante.
 - `fail_fast` deja de admitir ramas tras el primer fatal confirmado y drena las admitidas. No deshace los efectos de las hermanas. `:collect` puede terminar en `:succeeded` con ramas fallidas.
-- Un fallo terminal de nodo solo se escribe con un certificado del propio registro: fatal de tool, salida agotada, retención, o un paso en `request` con su último lote consumido y `run_step >= max_steps` (`node_fail`, error portable fijo `runtime_error` con `details.reason = "max_steps_exceeded"`). Los demás fallos del run (límites antes del IO, validador `{:fail}`, modelo) dejan el paso `running` y el registro `claimed`. Motivo: ningún texto de error autoriza una escritura terminal ni un replay.
+- Un rechazo de admisión del modelo por uso, plazo de paso o cuota, o el agotamiento de pasos, puede cerrar un paso adjunto por `node_fail`. El CAS certifica la posición inicial o el consumo del lote o reintento anterior, los efectos confirmados y los controles de la rama. Un fatal de tool, salida agotada o retención tiene su propio certificado. Un intento de modelo abierto o un efecto incierto exige recuperación explícita.
 - Un workflow completado con scope v2 calcula sus totales sumando las vistas por operación del ancestro raíz. En otro estado, la proyección parcial es conservadora.
 - Jobs asigna el ID en el cliente antes de enviar. `not_started` solo indica un rechazo confirmado o una ausencia local observada antes del envío. Si no hay confirmación, la respuesta es `unknown` con el ID. Motivo: un alta tardía no se repite a ciegas.
 - Un job vive fuera del run: no hereda su plazo, sus límites ni su cancelación, y su uso no se suma. Permisos y continuaciones solo ven el alta.
@@ -1688,6 +1688,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Interrumpir una petición o una tanda de tools arriesga perder una respuesta o separar un efecto de su resultado. Un índice global por ID daría acceso fuera del Server o del handle entregado al host.
 - **Impacto y migración.** API aditiva. Para corregir el trabajo en marcha usar `steer_run/3`. Para un turno nuevo con prioridad usar `steer/3`. C7 rechaza la corrección volátil porque su acuse y su posición requerirían una operación journalada.
 - **Evidencia.** `test/exagent/steering_test.exs` bloquea modelo, tool y guardrail para verificar los dos lados de la frontera de aplicación, los límites y la limpieza al terminar.
+
+### 2026-11-25 — Cierre de pasos por rechazo de admisión
+
+- **Problema.** Un paso sin presupuesto antes del intento de modelo podía conservar el claim e impedir que un Flow con `:collect` terminara otras ramas.
+- **Decisión.** El punto de admisión atestigua la causa. El Writer comprueba el drenaje y el Store certifica el cursor, los efectos de la rama y el vocabulario en el CAS. Una secuencia drenada confirma también el fallo terminal en ese CAS. Flow conserva el drenaje de los workers y sus políticas existentes.
+- **Alternativas.** Clasificar cualquier `RunError` por su texto confundiría el rechazo con un fallo después del envío. Reintentar la cuota al restaurar ejecutaría una rama que el host ya vio fallar.
+- **Impacto y migración.** Frame10/11 usan el campo de error existente. `details.reason` admite `usage_limit_exceeded` (con `limit`), `deadline_exceeded`, `rate_limited` y el previo `max_steps_exceeded`. Frame3 permite devolver a `ready` un claim intacto sin intentos ni hijos, o a `expired` tras su plazo lógico. Se conserva la autoridad original y el coste temporal del claim. Los registros publicados siguen siendo legibles.
+- **Evidencia.** `flow_runtime_test.exs`, `sequence_run_test.exs`, `continuation_runtime_test.exs` y `published_continuation_restore_test.exs` cubren el cierre, la relectura, el ACK perdido, la negativa con un intento abierto y la reanudación del agente.
 
 ### 2026-11-25 — Ecto opcional para schemas de salida
 

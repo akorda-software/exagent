@@ -333,6 +333,13 @@ defmodule ExAgent.Run do
     fail(state, reason, parts)
   end
 
+  def reject_request(state, reason) do
+    case ExAgent.Continuation.Writer.reject_request(state, reason) do
+      :ok -> fail(state, reason)
+      {:error, checkpoint_reason} -> fail(state, checkpoint_reason)
+    end
+  end
+
   def fail(state, reason) do
     missing =
       if state.continuation_version in [10, 11] do
@@ -354,7 +361,7 @@ defmodule ExAgent.Run do
     reason = Retention.reason(reason)
 
     if state.continuation_version in [10, 11],
-      do: ExAgent.Continuation.Writer.failed(state.continuation, state)
+      do: ExAgent.Continuation.Writer.failed(state.continuation)
 
     # Keep the failure and the bounded history if the diagnostic will not fit.
     state =

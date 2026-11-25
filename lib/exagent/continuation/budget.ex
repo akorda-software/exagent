@@ -54,14 +54,14 @@ defmodule ExAgent.Continuation.Budget do
     end
   end
 
-  def refund(progress, elapsed) do
+  def refund(progress, elapsed, now \\ System.system_time(:millisecond)) do
     case progress["active_budget"] do
       %{"reserved_ms" => reserved} = b when is_integer(reserved) ->
         Map.put(progress, "active_budget", %{
           b
           | "remaining_ms" => max(reserved - elapsed, 0),
             "reserved_ms" => nil,
-            "refund_at" => System.system_time(:millisecond)
+            "refund_at" => now
         })
 
       _ ->

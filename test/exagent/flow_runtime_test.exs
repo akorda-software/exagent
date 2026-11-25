@@ -685,6 +685,237 @@ defmodule ExAgent.FlowRuntimeTest do
     end
   end
 
+  for mode <- [:sequence, :fail_fast, :collect], cause <- [:usage, :deadline, :quota] do
+    @tag mode: mode, cause: cause
+    test "#{mode} persists a #{cause} refusal before dispatch and reads it without replay",
+         %{mode: mode, cause: cause} = c do
+      owner = self()
+      blocked = agent([fn -> send(owner, :refused_model_ran) end])
+
+      {blocked, options, live, details} =
+        case cause do
+          :usage ->
+            {%{blocked | usage_limits: %ExAgent.UsageLimits{request_limit: 0}}, [],
+             {:usage_limit_exceeded, :request_limit, 0},
+             %{"reason" => "usage_limit_exceeded", "limit" => "request_limit"}}
+
+          :deadline ->
+            deadline = System.monotonic_time(:millisecond) + 1_000
+
+            wait = fn
+              %{status: :running, run_step: 1} ->
+                Process.sleep(max(0, deadline - System.monotonic_time(:millisecond)))
+
+              _ ->
+                :ok
+            end
+
+            {blocked, [deadline: deadline, on_progress: wait], :deadline_exceeded,
+             %{"reason" => "deadline_exceeded"}}
+
+          :quota ->
+            name = __MODULE__.Quota
+            start_supervised!({ExAgent.RateLimiter, name: name, limits: %{"test" => [tpm: 1]}})
+
+            {%{blocked | rate_limiter: name}, [], {:rate_limited, "test", :infinity},
+             %{"reason" => "rate_limited"}}
+        end
+
+      sibling =
+        agent([
+          fn ->
+            send(owner, :sibling_ran)
+            "done"
+          end
+        ])
+
+      steps = [branch("A", blocked), branch("B", sibling)]
+
+      {module, opts} =
+        if mode == :sequence,
+          do: {Composition, []},
+          else: {Flow, [kind: :parallel, failure_policy: mode, max_concurrency: 1]}
+
+      d = module.new([id: "admission", version: "1", steps: steps] ++ opts)
+      outcome = module.run(d, "root", continuation: c.config, step_options: %{"A" => options})
+
+      result =
+        case mode do
+          :collect ->
+            assert {:ok, result} = outcome
+            assert [_, %{status: :succeeded, output: "done"}] = result.steps
+            assert_receive :sibling_ran
+            result
+
+          _ ->
+            assert {:error, %ExAgent.RunError{reason: ^live, partial: result}} = outcome
+            assert [_, %{status: :not_started}] = result.steps
+            result
+        end
+
+      assert [%{status: :failed, error: %{"details" => ^details} = error} | _] = result.steps
+      assert {:ok, record} = Store.load_record(c.store, :agent, "flow")
+      assert :ok = Record.validate(record, {c.store.namespace, :agent, "flow"})
+      assert map_size(record["execution"]["effects"]) == if(mode == :collect, do: 1, else: 0)
+
+      reread = module.resume(d, result.continuation, continuation: c.config)
+
+      if mode == :collect do
+        assert {:ok, ^result} = reread
+      else
+        assert {:error, %ExAgent.RunError{reason: {:workflow_failed, ^error}, partial: ^result}} =
+                 reread
+      end
+
+      refute_received :refused_model_ran
+      refute_received :sibling_ran
+    end
+  end
+
+  test "collect can refuse the next request after a consumed output retry", c do
+    reply = {:tool_calls, [call("final_result", "bad", %{"count" => -1})]}
+
+    blocked =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{script: [reply]},
+        output: ExAgent.ContinuationNativeFixture.CountOutput,
+        usage_limits: %ExAgent.UsageLimits{request_limit: 1}
+      )
+
+    d =
+      Flow.new(
+        id: "retry",
+        version: "1",
+        kind: :parallel,
+        failure_policy: :collect,
+        steps: [branch("A", blocked), branch("B", agent(["done"]))]
+      )
+
+    assert {:ok, result} = Flow.run(d, "input", continuation: c.config)
+
+    assert [
+             %{status: :failed, error: %{"details" => %{"reason" => "usage_limit_exceeded"}}},
+             %{status: :succeeded}
+           ] = result.steps
+
+    assert result.request_count == 2
+    assert {:ok, ^result} = Flow.resume(d, result.continuation, continuation: c.config)
+  end
+
+  test "collect confirms one refusal while its parallel sibling still owns a model intent", c do
+    owner = self()
+    refused = %{agent(["unexpected"]) | usage_limits: %ExAgent.UsageLimits{request_limit: 0}}
+
+    sibling =
+      agent([
+        fn ->
+          send(owner, {:inside_sibling, self()})
+
+          receive do
+            :finish -> "done"
+          end
+        end
+      ])
+
+    wait = fn
+      %{status: :running, run_step: 0} ->
+        send(owner, {:before_admission, self()})
+
+        receive do
+          :admit -> :ok
+        end
+
+      %{status: :failed} ->
+        send(owner, :refused)
+
+      _ ->
+        :ok
+    end
+
+    d =
+      Flow.new(
+        id: "parallel",
+        version: "1",
+        kind: :parallel,
+        max_concurrency: 2,
+        failure_policy: :collect,
+        steps: [branch("A", refused), branch("B", sibling)]
+      )
+
+    task =
+      Task.async(fn ->
+        Flow.run(d, "input", continuation: c.config, step_options: %{"A" => [on_progress: wait]})
+      end)
+
+    assert_receive {:before_admission, a}, 5000
+    assert_receive {:inside_sibling, b}, 5000
+    send(a, :admit)
+    assert_receive :refused, 5000
+    assert {:ok, record} = Store.load_record(c.store, :agent, "flow")
+    assert Record.unresolved?(record["execution"])
+
+    assert %{"A" => %{"kind" => "node"}} =
+             record["execution"]["progress"]["runtime"]["flow"]["failures"]
+
+    send(b, :finish)
+    assert {:ok, result} = Task.await(task)
+    assert [%{status: :failed}, %{status: :succeeded, output: "done"}] = result.steps
+    assert {:ok, ^result} = Flow.resume(d, result.continuation, continuation: c.config)
+  end
+
+  test "a request cursor with a dispatched model cannot certify an admission refusal", c do
+    owner = self()
+
+    model =
+      agent([
+        fn ->
+          send(owner, {:inside_model, self()})
+
+          receive do
+            :finish -> raise "unconfirmed outcome"
+          end
+        end
+      ])
+
+    d =
+      Flow.new(
+        id: "uncertain",
+        version: "1",
+        kind: :parallel,
+        failure_policy: :collect,
+        steps: [branch("A", model)]
+      )
+
+    task = Task.async(fn -> Flow.run(d, "input", continuation: c.config) end)
+    assert_receive {:inside_model, pid}, 5000
+    assert {:ok, record} = Store.load_record(c.store, :agent, "flow")
+    execution = record["execution"]
+    root = execution["progress"]["runtime"]
+    [{id, node}] = Map.to_list(root["children"])
+    assert node["frame"]["cursor"] == "request"
+
+    payload =
+      execution
+      |> Map.take(~w(owner_id attempt_id fence))
+      |> Map.merge(%{
+        "node_id" => id,
+        "admission" => %{"reason" => "rate_limited"},
+        "epoch" => root["frontier"]["epoch"]
+      })
+
+    command =
+      ExAgent.Continuation.Checkpoint.runtime_command(record["record_id"], "node_fail", payload)
+
+    assert {:error, :invalid_frame10_transition} =
+             Store.transition(c.store, :agent, "flow", record["revision"], command)
+
+    send(pid, :finish)
+    assert {:error, %ExAgent.RunError{partial: result}} = Task.await(task)
+    assert [%{status: :running, error: nil}] = result.steps
+    assert {:ok, ^record} = Store.load_record(c.store, :agent, "flow")
+    assert Record.unresolved?(execution)
+  end
+
   test "collect keeps a confirmed failed branch alongside C7 delegated pause and resumes no old effects",
        c do
     owner = self()

@@ -31,6 +31,12 @@ defmodule ExAgent.RunError do
   limiter that is down gives `:rate_limiter_unavailable`. Refusal before the
   first dispatch adds no model request or cost.
 
+  For a workflow step refused before its next intent, the step's portable
+  error records the usage, deadline, quota or maximum-step reason. Rereading
+  a failed workflow returns `{:workflow_failed, portable_error}`. An agent
+  refused before its first intent can return a ready continuation reference
+  in `partial.continuation`.
+
   A workspace backend which cannot acknowledge a write returns
   `{:tool_execution_failed, name, :result_unconfirmed}`. Its tool return has
   status `:unknown`. Reconcile the effect before resuming a durable run.

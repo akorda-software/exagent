@@ -250,13 +250,22 @@ step for its messages, output, omission marker and portable error. As in
 `ExAgent.Result`, a step's `output_name` is the output tool its model chose,
 such as a union branch, and is `nil` for text and native output. A root
 failure during execution identifies the affected step in `error_step_id`.
-A step that runs out of `max_steps` after its last tool batch is confirmed as
-`:failed` with a portable error. A Flow with `:collect` keeps it as a failed
-branch and runs the others. With `:fail_fast`, the Flow fails and resuming
-returns `{:workflow_failed, error}`. In either workflow, the live
-`RunError.reason` of a failed step or branch is that step's own reason, such
-as `{:max_steps_exceeded, 1}`. Other run failures leave the step `:running`
-and the record claimed; see the [known limits](known-limits.md).
+An attached step can fail before its first model request or after a confirmed
+tool batch or output retry. If request admission refuses a usage limit, the
+step deadline or provider quota, the workflow records `:failed` once every
+effect of that branch is known. Exhausting `max_steps` at that request
+boundary also closes the step. A `:collect` Flow keeps the failure in its
+ordered outcomes and continues other eligible branches. A sequence or
+`:fail_fast` Flow stops. Its live `RunError.reason` carries the original
+reason, such as `{:usage_limit_exceeded, :request_limit, 0}`. Resuming returns
+`{:workflow_failed, error}` with the same error stored on the failed step.
+
+Read `step.error["details"]["reason"]` for `"usage_limit_exceeded"`,
+`"deadline_exceeded"`, `"rate_limited"` or `"max_steps_exceeded"`. Usage
+refusals include the limit name in `"limit"`. The live error carries the
+quota key and wait estimate. A model intent whose outcome is unknown still
+requires explicit recovery, even when the caller saw a timeout.
+
 If a Flow fails, inspect `error.partial.error_phase`. A confirmed selector
 failure gives `:select`, and a confirmed merge failure gives `:merge`.
 A failure during branch restore preparation gives `:prepare`. A lost checkpoint acknowledgement
