@@ -104,7 +104,8 @@ defmodule ExAgent.Skills do
     * `:tools` — map of skill name to its gated `ExAgent.Tool`s.
   """
   @spec from_dir(Path.t(), keyword()) :: {:ok, [Skill.t()]} | {:error, term()}
-  def from_dir(root, opts \\ []) when is_list(opts) do
+  def from_dir(root, opts \\ []) do
+    ExAgent.Options.validate!(opts, "Skills.from_dir", [:tools])
     root = Path.expand(root)
     tools = Map.new(Keyword.get(opts, :tools, %{}))
 
@@ -194,12 +195,8 @@ defmodule ExAgent.Skills do
   """
   @spec tools([Skill.t()], keyword()) :: [Tool.t()]
   def tools(skills, opts \\ []) when is_list(skills) do
-    max_bytes =
-      case opts do
-        [] -> @max_file_bytes
-        [max_file_bytes: n] -> n
-        _ -> raise ArgumentError, "Skills.tools options must be [] or [max_file_bytes: n]"
-      end
+    opts = ExAgent.Options.validate!(opts, "Skills.tools", max_file_bytes: @max_file_bytes)
+    max_bytes = opts[:max_file_bytes]
 
     unless is_integer(max_bytes) and max_bytes > 0,
       do: raise(ArgumentError, ":max_file_bytes must be a positive integer")

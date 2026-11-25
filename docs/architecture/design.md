@@ -884,7 +884,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     `nil` según la columna de contenido del catálogo, una cláusula por tipo; un tipo desconocido pierde
     todo el payload. `error_payload/1` lleva `reason` (proyección de UI, conserva strings) y `diagnostic`
     (`ErrorProjection.diagnostic/1`); `strip_content/1` sustituye cada `reason` de error (raíz, outcome
-    anidado y `persistence.error`) por su `diagnostic`.
+    anidado y `persistence.error`) por su `diagnostic`. La proyección vacía la metadata libre
+    del sobre en todos los tipos. `metadata_keys:` permite seleccionar claves exactas de primer
+    nivel (átomos o strings) e incluye el valor entero de cada clave. `Runtime.info/2` aplica
+    esa proyección por defecto y ofrece un redactor explícito propio.
   - Backlog: `Event.cursor/1` (`"emitter_id:seq"`) y `Event.after?/2`. El Server guarda los últimos eventos
     en `event_buffer` (por cuenta y por `external_size`; un evento mayor que `max_bytes` no se guarda) y
     `events_since/2` devuelve `{:ok, events, cursor}` sin hueco frente a los vivos, o
@@ -1644,6 +1647,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Limitar a una tool declarada no impide dos llamadas al mismo nombre. Un parser privado requeriría una segunda implementación del wire.
 - **Impacto y migración.** Los hosts deben admitir el motivo de longitud y métricas nil. El binding de texto conserva su valor nil. La habilitación de tools requiere resolver estas pérdidas upstream y probar región, ruta y modelo en C7.
 - **Evidencia.** `req_llm_bedrock_test.exs` ejercita solicitudes SigV4 con credenciales ficticias, una ida y vuelta de tool, las colisiones, los motivos terminales y los rechazos. Evaluación offline, pendiente de cualificación real.
+
+### 2026-11-25 — Metadatos de exportación y claves de construcción explícitas
+
+- **Problema.** Un evento proyectado para un bus externo incluía la metadata libre del host. Una respuesta construida con `finish_reasn: :stop` perdía el motivo de fin y varios constructores aceptaban claves repetidas.
+- **Decisión.** Vaciar la metadata del sobre al exportar, también en eventos futuros y terminales. El host puede seleccionar claves exactas con `:metadata_keys`. Validar las opciones de mensajes, participantes, eventos, contextos de run, snapshots de Server y construcción de skills con `Options.validate!/4`.
+- **Alternativas.** Una lista de exclusión tendría que anticipar las claves privadas de cada host. Validar solo en el consumidor dejaría que una errata alterase el valor construido.
+- **Impacto y migración.** Declarar los campos necesarios para cada destino y revisar el valor completo de cada campo. Corregir opciones desconocidas o repetidas en origen. El contrato de lectura de históricos C7 y 2.x conserva el formato publicado.
+- **Evidencia.** `event_test.exs` comprueba el JSON exportado, las claves de distinto tipo y los terminales. `configuration_boundary_test.exs` y `skills_test.exs` ejercitan los constructores y `published_continuation_restore_test.exs` restaura las fixtures publicadas.
 
 ### 2026-11-25 — Progreso y aprobación en el POST de MCP
 

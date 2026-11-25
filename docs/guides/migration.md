@@ -175,6 +175,7 @@ or runs the configuration.
 | `:approve` with `:continuation` ignored the callback | `ArgumentError`; decide persisted requests with `ExAgent.Continuation.decide/4`. |
 | `resume/3` without `:continuation` returned `:invalid_continuation_configuration` | `ArgumentError` naming the missing key. |
 | Some constructors raised `KeyError` for a missing or unknown option (`Tool.new/1`, `Judge`, `Advisor`, `Memory.tool/2`, `Models.Fallback`) | `ArgumentError` naming the keys. |
+| Message, participant, event, run context, Server snapshot and skill constructors could ignore a misspelling or choose one repeated key | Supply known keyword options once. For example, use `Message.new_response(parts, finish_reason: :stop)`. Skill directory loaders take `:tools` and derive the path from the directory argument. |
 | `Tool.OutputLimit`, `Tool.RepeatGuard`, `Models.Fallback` and `ModelSettings` accepted maps, streams or unknown fields | Keyword lists with known keys; `ModelSettings.new/1` still accepts a map or a settings struct. |
 | `Eval.run/3` warned about repeated evaluator names and pooled their scores | `ArgumentError`; give each evaluator a distinct `:name`. |
 | `Models.ReqLLM.new/1` accepted any value until the first request | Types and enumerations are checked in `new/1`, offline. |
@@ -272,7 +273,9 @@ end)
 | Queue and run events had no replay | `Server.events_since(server, cursor)` from a bounded `event_buffer`; `{:error, {:cursor_expired, current}}` means reload state. |
 
 Events keep carrying content for your UI. Call `ExAgent.Event.strip_content/1`
-before sending one to logs or an external bus.
+before sending one to logs or an external bus. It clears envelope metadata by
+default. If the destination needs a host field, pass its exact atom or string
+key, for example `ExAgent.Event.strip_content(event, metadata_keys: ["release"])`.
 
 ### Telemetry and traces without content
 

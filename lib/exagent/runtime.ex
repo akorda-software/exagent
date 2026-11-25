@@ -156,7 +156,11 @@ defmodule ExAgent.Runtime do
             do: stripped.payload,
             else: transform(stripped.payload, event.payload, policy)
 
-        metadata = if policy == false, do: %{}, else: redact(policy, :metadata, event.metadata)
+        metadata =
+          if policy == false,
+            do: stripped.metadata,
+            else: redact(policy, :metadata, event.metadata)
+
         %{stripped | payload: hide_causes(payload), metadata: metadata}
       end)
     )

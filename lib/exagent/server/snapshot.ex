@@ -21,7 +21,23 @@ defmodule ExAgent.Server.Snapshot do
 
   @type t :: %__MODULE__{}
 
+  @doc "Build a checkpoint from an agent ID and the current conversation data."
+  @spec new(keyword()) :: t()
   def new(opts) do
+    ExAgent.Options.validate!(
+      opts,
+      "Server.Snapshot",
+      [
+        :agent_id,
+        :history,
+        :usage,
+        :metadata,
+        :provider_state,
+        :revision
+      ],
+      [:agent_id]
+    )
+
     %__MODULE__{
       agent_id: Keyword.fetch!(opts, :agent_id),
       message_history: Message.to_json(Keyword.get(opts, :history, [])),

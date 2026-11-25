@@ -79,8 +79,8 @@ defmodule ExAgent.Event do
   Events are the application's UI channel, inside its trust boundary, so they
   carry content: prompts, deltas, model responses, tool arguments and results,
   and outputs. `strip_content/1` sets every content field to `nil` before an
-  event leaves for logs or external buses, and replaces each error `reason`
-  with its bounded `diagnostic`.
+  event leaves for logs or external buses, empties the envelope metadata and
+  replaces each error `reason` with its bounded `diagnostic`.
 
   ## Cursor
 
@@ -91,26 +91,26 @@ defmodule ExAgent.Event do
   again, which is never lost.
   """
 
-  @derive {Jason.Encoder,
-           only: [
-             :version,
-             :emitter_id,
-             :namespace,
-             :id,
-             :seq,
-             :type,
-             :source,
-             :occurred_at,
-             :run_id,
-             :parent_run_id,
-             :root_run_id,
-             :request_id,
-             :agent_id,
-             :session_id,
-             :participant_id,
-             :payload,
-             :metadata
-           ]}
+  @fields [
+    :version,
+    :emitter_id,
+    :namespace,
+    :id,
+    :seq,
+    :type,
+    :source,
+    :occurred_at,
+    :run_id,
+    :parent_run_id,
+    :root_run_id,
+    :request_id,
+    :agent_id,
+    :session_id,
+    :participant_id,
+    :payload,
+    :metadata
+  ]
+  @derive {Jason.Encoder, only: @fields}
 
   @enforce_keys [:id, :seq, :type, :occurred_at]
   defstruct version: 2,
@@ -160,14 +160,12 @@ defmodule ExAgent.Event do
   sensible defaults. `payload`/`metadata` default to empty maps.
   """
   @spec new(keyword()) :: t()
-  def new(opts) when is_list(opts) do
+  def new(opts) do
     opts =
       opts
+      |> ExAgent.Options.validate!("Event", @fields, [:type, :seq])
       |> Keyword.put_new_lazy(:id, &generate_id/0)
       |> Keyword.put_new_lazy(:occurred_at, &DateTime.utc_now/0)
-      |> Keyword.put_new(:version, 2)
-      |> Keyword.put_new(:payload, %{})
-      |> Keyword.put_new(:metadata, %{})
 
     struct!(__MODULE__, opts)
   end
@@ -335,12 +333,24 @@ defmodule ExAgent.Event do
   (also the partial result of an error). Every error `reason`, including the
   nested outcome error and `persistence.error`, is replaced by its bounded
   `diagnostic`: the UI projection in `reason` can keep application strings.
-  Other fields are kept. An unknown type loses its whole payload, so a type
-  added later never leaks content.
+  An unknown type loses its whole payload. Envelope metadata defaults to an
+  empty map for every type. Pass `metadata_keys: [:region, "release"]` to
+  export those top-level keys. Atom and string keys match exactly, and each
+  selected value is exported in full.
   """
-  @spec strip_content(t()) :: t()
-  def strip_content(%__MODULE__{} = event) do
-    event = strip(event)
+  @spec strip_content(t(), [{:metadata_keys, [atom() | String.t()]}]) :: t()
+  def strip_content(%__MODULE__{} = event, opts \\ []) do
+    opts = ExAgent.Options.validate!(opts, "Event.strip_content", metadata_keys: [])
+    keys = opts[:metadata_keys]
+
+    ExAgent.Options.check!(
+      metadata_keys?(keys),
+      "Event.strip_content",
+      :metadata_keys,
+      "a list of atom or string keys"
+    )
+
+    event = strip(%{event | metadata: Map.take(event.metadata, keys)})
 
     case event.payload do
       %{persistence: %{error: %{} = error} = persistence} = payload ->
@@ -350,6 +360,10 @@ defmodule ExAgent.Event do
         event
     end
   end
+
+  defp metadata_keys?([]), do: true
+  defp metadata_keys?([key | rest]) when is_atom(key) or is_binary(key), do: metadata_keys?(rest)
+  defp metadata_keys?(_), do: false
 
   defp strip(%__MODULE__{type: :run_started} = event), do: clear(event, [:prompt])
 

@@ -96,7 +96,9 @@ defmodule ExAgent.Skill do
   Options: `:path` and `:tools` are copied into the skill.
   """
   @spec parse(String.t(), keyword()) :: {:ok, t()} | {:error, term()}
-  def parse(text, opts \\ []) when is_binary(text) and is_list(opts) do
+  def parse(text, opts \\ []) when is_binary(text) do
+    ExAgent.Options.validate!(opts, "Skill.parse", [:path, :tools])
+
     with {:ok, yaml, body} <- Frontmatter.split(text),
          {:ok, frontmatter} <- Frontmatter.parse(yaml) do
       skill = %__MODULE__{
@@ -123,7 +125,8 @@ defmodule ExAgent.Skill do
   time the model loads the skill. Option `:tools` attaches gated tools.
   """
   @spec from_dir(Path.t(), keyword()) :: {:ok, t()} | {:error, term()}
-  def from_dir(dir, opts \\ []) when is_list(opts) do
+  def from_dir(dir, opts \\ []) do
+    ExAgent.Options.validate!(opts, "Skill.from_dir", [:tools])
     dir = Path.expand(dir)
 
     with {:ok, text} <- File.read(Path.join(dir, @file_name)),

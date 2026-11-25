@@ -86,7 +86,7 @@ defmodule ExAgent.RunContext do
   @doc "Build a fresh context for a run."
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
-    struct!(__MODULE__, opts)
+    ExAgent.Options.struct!(__MODULE__, opts, "RunContext")
   end
 
   @doc """

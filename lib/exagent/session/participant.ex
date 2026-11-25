@@ -26,14 +26,15 @@ defmodule ExAgent.Session.Participant do
 
   @doc "Build a participant from opts (`:id` required, `:kind` defaults to `:human`)."
   @spec new(keyword()) :: t()
-  def new(opts) when is_list(opts) do
-    id = Keyword.fetch!(opts, :id)
+  def new(opts) do
+    opts =
+      ExAgent.Options.validate!(
+        opts,
+        "Session.Participant",
+        [:id, :ref, :metadata, kind: :human],
+        [:id]
+      )
 
-    %__MODULE__{
-      id: id,
-      kind: Keyword.get(opts, :kind, :human),
-      ref: Keyword.get(opts, :ref),
-      metadata: Keyword.get(opts, :metadata, %{})
-    }
+    struct!(__MODULE__, opts)
   end
 end

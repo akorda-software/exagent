@@ -44,6 +44,52 @@ defmodule ExAgent.EventTest do
     end
   end
 
+  describe "strip_content" do
+    test "metadata is opt-in on ordinary, unknown and terminal events" do
+      private = "private-event-canary"
+      metadata = %{"region" => private, "release" => "v3", region: "eu", notes: %{text: private}}
+      error = Event.error_payload(private)
+
+      for {type, payload, expected} <- [
+            {:text_delta, %{step: 1, text: private}, %{step: 1, text: nil}},
+            {:future_type, %{text: private}, %{}},
+            {:run_finished, %{output: private}, %{output: nil}},
+            {:run_failed, error, %{error | reason: error.diagnostic}}
+          ] do
+        event = Event.new(type: type, seq: 1, metadata: metadata, payload: payload)
+        assert Event.strip_content(event) == %{event | metadata: %{}, payload: expected}
+
+        export = Event.strip_content(event, metadata_keys: [:region, "release", :missing])
+
+        assert export == %{
+                 event
+                 | metadata: %{"release" => "v3", region: "eu"},
+                   payload: expected
+               }
+
+        refute Jason.encode!(export) =~ private
+      end
+    end
+
+    test "invalid export options name the key" do
+      event = Event.new(type: :future_type, seq: 0)
+
+      for keys <- [:all, "region", [[:nested]], [:region | :tail]] do
+        assert_raise ArgumentError, ~r/option :metadata_keys/, fn ->
+          Event.strip_content(event, metadata_keys: keys)
+        end
+      end
+
+      assert_raise ArgumentError, ~r/\[:metadata_keys\]/, fn ->
+        Event.strip_content(event, metadata_keys: [], metadata_keys: [:region])
+      end
+
+      assert_raise ArgumentError, ~r/\[:metadata\]/, fn ->
+        Event.strip_content(event, metadata: [:region])
+      end
+    end
+  end
+
   describe "topics" do
     test "agent_topic/1" do
       assert Event.agent_topic("dm") == "exagent:agent:dm"

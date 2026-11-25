@@ -18,6 +18,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   y vuelta individual con Claude 3 Haiku, pérdida de sobre, identidad y
   autoridad, rechazo previo al efecto y C7, errores HTTP y uso cualificado.
   Pendientes corrección upstream, reevaluación offline y cualificación real.
+- **Exportación de eventos y constructores estrictos (ola 6).** Implementadas la selección explícita de metadata y la validación de claves antes de construir. Evidencia offline en `event_test.exs`, `configuration_boundary_test.exs`, `skills_test.exs` y `published_continuation_restore_test.exs`. Corresponde al host elegir qué valores completos se pueden exportar.
 
 - **Ventana de contexto del proveedor (ola 5).** Error tipado y recuperación
   opcional de un solo reintento en runs vivos. Fixtures offline de OpenAI,

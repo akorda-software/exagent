@@ -341,18 +341,17 @@ defmodule ExAgent.SkillsTest do
     test "rejects ambiguous or malformed limits when building the tools" do
       sentinel = "private option value"
 
-      for options <- [
-            [max_files_bytes: 64],
-            [max_file_bytes: 65, max_file_bytes: 64],
-            [{"max_file_bytes", sentinel}],
-            %{max_file_bytes: 64},
-            [max_file_bytes: 64, other: sentinel]
+      for {options, message} <- [
+            {[max_files_bytes: 64],
+             "unknown or duplicate Skills.tools options: [:max_files_bytes]"},
+            {[max_file_bytes: 65, max_file_bytes: 64],
+             "unknown or duplicate Skills.tools options: [:max_file_bytes]"},
+            {[{"max_file_bytes", sentinel}], "Skills.tools options must be a keyword list"},
+            {%{max_file_bytes: 64}, "Skills.tools options must be a keyword list"},
+            {[max_file_bytes: 64, other: sentinel],
+             "unknown or duplicate Skills.tools options: [:other]"}
           ] do
-        assert_raise ArgumentError,
-                     "Skills.tools options must be [] or [max_file_bytes: n]",
-                     fn ->
-                       Skills.tools([], options)
-                     end
+        assert_raise ArgumentError, message, fn -> Skills.tools([], options) end
       end
 
       for invalid <- [0, -1, "64"] do

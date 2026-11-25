@@ -290,6 +290,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- `Event.strip_content/1` now returns empty envelope metadata for every event
+  type. Migrate external consumers that need trusted host fields to
+  `Event.strip_content(event, metadata_keys: [:region, "release"])`. Keys match
+  exactly and each selected value travels in full.
+- Message, participant, event, run context, Server snapshot and skill builders
+  now reject unknown and repeated keyword options with an `ArgumentError`
+  naming the keys. Correct misspellings such as `:finish_reasn`, supply each
+  option once, and pass a keyword list to `RunContext.new/1`.
+  Existing conversation histories and checkpoints require no conversion.
+
 - Composition and Flow steps now accept `ExAgent.Plan.capability/1`. Each
   request binds the checklist reminder to its node's confirmed effective
   tool arguments. A reviewer can edit the pending checklist when the step

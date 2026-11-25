@@ -417,6 +417,22 @@ empties the payload of an unknown type. An error's `reason` (in `:run_failed`,
 projection and can keep application strings, so `strip_content/1` replaces it
 with the error's bounded `diagnostic` (`%{type: ...}`).
 
+The export also clears the free-form envelope `metadata` on every event.
+If a consumer needs host fields, select their exact top-level keys. Each
+selected value travels in full, including nested values.
+
+```elixir
+alias ExAgent.Event
+
+event = Event.new(type: :run_started, seq: 0, metadata: %{"release" => "v3", private: "draft"})
+true = Event.strip_content(event).metadata == %{}
+true = Event.strip_content(event, metadata_keys: ["release"]).metadata == %{"release" => "v3"}
+```
+
+`Runtime.info/2` uses the default projection. Its explicit content redactor can
+transform metadata for a trusted operator. Framework telemetry and default OTel
+spans use their own documented fields and omit free-form event metadata.
+
 The Server keeps its latest events in a bounded buffer, set with the start
 option `event_buffer: [max_events: 1024, max_bytes: 524_288]` (the default;
 bytes are the Erlang external size of each event) or `event_buffer: false`.

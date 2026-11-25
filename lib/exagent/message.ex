@@ -337,9 +337,16 @@ defmodule ExAgent.Message do
 
   @type t :: Request.t() | Response.t()
 
-  @doc "Build a request from a list of parts."
+  @doc "Build a request with optional instructions, run ID, conversation ID and timestamp."
   @spec new_request([Request.part()], keyword()) :: Request.t()
   def new_request(parts, opts \\ []) do
+    ExAgent.Options.validate!(opts, "Message.new_request", [
+      :instructions,
+      :run_id,
+      :conversation_id,
+      :timestamp
+    ])
+
     %Request{
       parts: parts,
       instructions: Keyword.get(opts, :instructions),
@@ -349,9 +356,17 @@ defmodule ExAgent.Message do
     }
   end
 
-  @doc "Build a response from a list of parts."
+  @doc "Build a response with optional usage, model name, finish reason, continuation and timestamp."
   @spec new_response([Response.part()], keyword()) :: Response.t()
   def new_response(parts, opts \\ []) do
+    ExAgent.Options.validate!(opts, "Message.new_response", [
+      :usage,
+      :model_name,
+      :finish_reason,
+      :continuation,
+      :timestamp
+    ])
+
     %Response{
       parts: parts,
       usage:

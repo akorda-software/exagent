@@ -154,6 +154,28 @@ defmodule ExAgent.ConfigurationBoundaryTest do
     refute_received :model_called
   end
 
+  test "public data constructors reject unknown and repeated keys before consuming values" do
+    for {build, base, valid_key, typo} <- [
+          {&ExAgent.Message.new_request([], &1), [], :instructions, :instruction},
+          {&ExAgent.Message.new_response([], &1), [], :finish_reason, :finish_reasn},
+          {&ExAgent.Session.Participant.new/1, [id: "p"], :kind, :knd},
+          {&ExAgent.Event.new/1, [type: :run_started, seq: 1], :id, :event_id},
+          {&ExAgent.RunContext.new/1, [], :agent_name, :agent_nam},
+          {&ExAgent.Server.Snapshot.new/1, [agent_id: "a"], :history, :histroy},
+          {&Skill.parse("", &1), [], :path, :paths},
+          {&Skill.from_dir("absent", &1), [], :tools, :path},
+          {&ExAgent.Skills.from_dir("absent", &1), [], :tools, :tool}
+        ] do
+      raises(inspect(typo), fn -> build.(base ++ [{typo, @secret}]) end)
+
+      raises(inspect(valid_key), fn ->
+        build.(base ++ [{valid_key, @secret}, {valid_key, @secret}])
+      end)
+
+      raises("options must be a keyword list", fn -> build.(%{value: @secret}) end)
+    end
+  end
+
   test "MCP clients accept only the options of their transport and spawn nothing otherwise" do
     Process.flag(:trap_exit, true)
 
