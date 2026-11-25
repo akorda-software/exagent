@@ -24,6 +24,19 @@ in PostgreSQL backup and restore. A custom atomic Store without turn admission
 support returns `{:error, {:unsupported, :turn_admission}}`. Jobs callers can
 query the destination receipt before reconciling an uncertain notice. Hand-built
 Jobs snapshots with no finish timestamp retain their previous unkeyed delivery.
+
+Generate new client keys with `Server.new_admission_key/1`. Hand-built keys
+more than 4,381,367,295 milliseconds ahead of the admission clock return
+`{:error, :idempotency_expiry_out_of_range}` when creating a receipt. Use a
+shorter expiry for new submissions and keep the original key for retries.
+C7 uses the Store clock. A custom Store that implements turn admission must
+commit the watermark and pruning before confirming expiry. Existing receipt
+journals restore with their recorded expiries.
+
+Follow `run_id` on the queued and cancellation events of keyed turns, using
+the run ID from the admission receipt. When porting the generated chat's
+remount behavior, preserve both URL parameters and validate the expiry as a
+positive signed 64-bit integer before asking for the receipt.
 [Runtime contract and example](runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply)
 
 ### Job queries, retry measurements and Mix arguments

@@ -16,11 +16,15 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 - **Guiones de streaming (ola 8, punto 7).** Implementado `Models.Test.stream/2`.
   Evidencia en `test_model_stream_test.exs`, `steering_test.exs`, el LiveView
   generado y `examples/stream_failure.exs`. Los timeouts son simulados.
-- **Avisos de Jobs (ola 8).** Aviso tipado del host y consulta del resultado por ámbito, tanto en memoria como con Oban. El chat distingue la actividad. Evidencia en `jobs_test.exs`, `durable_jobs_test.exs` con PostgreSQL, `continuation_server_test.exs`, fixtures 2.x y la prueba generada de LiveView. La entrega incierta requiere reconciliación del host.
-- **Admisión idempotente (ola 8).** Implementadas la clave de cliente con caducidad,
+- **Avisos de Jobs (olas 8–9).** Aviso tipado del host y consulta del resultado por ámbito, tanto en memoria como con Oban. El chat distingue la actividad. Evidencia en `jobs_test.exs`, `durable_jobs_test.exs` con PostgreSQL, `continuation_server_test.exs`, fixtures 2.x y la prueba generada de LiveView. Los perfiles offline de Anthropic, Gemini, OpenAI Responses y OpenRouter comprueban la restauración JSON y el rol en la petición stock. La entrega incierta requiere reconciliación del host.
+- **Admisión idempotente (olas 8–9).** Implementadas la clave de cliente con caducidad,
   la huella de entrada y la consulta del run reservado en Server, Conversations
-  y avisos Jobs. Evidencia en `server_admission_test.exs`, `jobs_test.exs`,
-  `durable_jobs_test.exs` y `conversations_test.exs`. Un recibo sin ejecución
+  y avisos Jobs. El alta limita la caducidad, una consulta vencida confirma la
+  poda y la marca de reloj, y los eventos de cola muestran el run reservado.
+  `server_admission_test.exs` verifica la admisión en ETS por identificador de
+  tabla y en PostgreSQL 17.4 privado, incluida la concurrencia y el reinicio.
+  El arnés `gen-live` comprueba la consulta del recibo tras remontar desde la
+  URL con un nuevo Server. Un recibo sin ejecución
   C7 tras caída del dueño exige conciliación.
 - **Listado de conversaciones por metadatos (ola 8).** Implementado en Store, Scope,
   ETS supervisado y PostgreSQL. La migración SQL v2 proyecta filas anteriores

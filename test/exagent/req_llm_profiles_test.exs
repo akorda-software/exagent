@@ -468,6 +468,51 @@ defmodule ExAgent.ReqLLMProfilesTest do
     end
   end
 
+  for {profile, list_key} <- [
+        {:anthropic_messages_v1, "messages"},
+        {:openai_responses_v1, "input"}
+      ] do
+    @profile profile
+    @list_key list_key
+    @tag :job_notice
+    test "#{profile}: a restored job notice stays an unprivileged turn input" do
+      notice = %Part.JobNotice{
+        job_id: "job_fixture",
+        tool_name: ~s(lookup "résumé"),
+        status: :failed
+      }
+
+      text = Part.JobNotice.text(notice)
+      url = serve(@profile, :buffered, [final("Observed"), final("Continued")])
+      agent = ExAgent.new(model: model(@profile, url))
+      server = start_supervised!({ExAgent.Server, agent: agent})
+
+      assert {:ok, %{output: "Observed", messages: messages}} =
+               ExAgent.Server.chat(server, notice)
+
+      assert {:ok, [%Message.Request{parts: [^notice]}, %Message.Response{}] = restored} =
+               messages |> Message.to_json() |> Message.from_json()
+
+      assert {:ok, %{output: "Continued"}} =
+               ExAgent.run(agent, "Carry on", message_history: restored)
+
+      assert [{_, first}, {_, replay}] = requests()
+
+      content =
+        if @profile == :anthropic_messages_v1,
+          do: text,
+          else: [%{"type" => "input_text", "text" => text}]
+
+      wire = %{"role" => "user", "content" => content}
+      assert first[@list_key] == [wire]
+      assert [^wire, %{"role" => "assistant"}, %{"role" => "user"}] = replay[@list_key]
+      refute first["system"]
+      refute replay["system"]
+      refute first["instructions"]
+      refute replay["instructions"]
+    end
+  end
+
   # --- R1.2 per profile (K7.3a, K7.4a) ----------------------------------------
 
   for profile <- @profiles, mode <- @modes do

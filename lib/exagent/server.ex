@@ -272,18 +272,25 @@ defmodule ExAgent.Server do
     call!(server, turn_request(:chat, prompt, opts), timeout, :result_unconfirmed)
   end
 
-  @typedoc "Immutable expiry in UTC milliseconds and a UTF-8 client ID of 1..512 bytes."
+  @typedoc "Immutable UTC expiry in milliseconds (0..9223372036854775807) and a UTF-8 client ID of 1..512 bytes."
   @type admission_key :: {non_neg_integer(), String.t()}
   @type admission_receipt :: %{run_id: String.t(), request_id: String.t(), status: :admitted}
 
-  @doc "Mint a key before sending a logical turn. The default retry window is one day."
+  @doc """
+  Mint a key before sending a logical turn. The default retry window is one day.
+  The TTL is in `1..4_294_967_295` milliseconds. A new receipt requires an expiry
+  at most `4_381_367_295` milliseconds ahead of the admission clock (the Store
+  clock for C7). A later expiry returns `{:error, :idempotency_expiry_out_of_range}`.
+  """
   @spec new_admission_key(pos_integer()) :: admission_key()
   def new_admission_key(ttl_ms \\ 86_400_000), do: Admission.new_key(ttl_ms)
 
   @doc """
   Read the admission intent within this conversation. A receipt confirms the run ID
   reserved for execution. The run may still be queued or require reconciliation.
-  An expired key returns `{:error, :idempotency_expired}`; reconcile the original turn.
+  Before returning `{:error, :idempotency_expired}`, admission records the clock
+  watermark and prunes expired receipts. Reconcile the original turn before
+  submitting it with a new key.
   C7 Servers retain receipts in the scoped atomic Store. Other Servers retain them
   for the lifetime of the process, including when snapshot persistence is enabled.
   """
@@ -1521,7 +1528,7 @@ defmodule ExAgent.Server do
 
     {reference, run_id, base_usage} =
       case resume do
-        nil -> {nil, reserved_run_id(opts), state.usage}
+        nil -> {nil, reserved_run_id(opts) || generate_id("run_"), state.usage}
         {reference, base_usage} -> {reference, reference.run_id, base_usage}
       end
 
@@ -1761,7 +1768,7 @@ defmodule ExAgent.Server do
   defp reserved_run_id(opts) do
     case opts[:admission_intent] do
       {_, run_id} -> run_id
-      nil -> generate_id("run_")
+      nil -> nil
     end
   end
 
@@ -1774,7 +1781,7 @@ defmodule ExAgent.Server do
         else: {:queue.in({entry, bytes}, state.pending), :back}
 
     state = activity(%{state | pending: pending, pending_bytes: state.pending_bytes + bytes})
-    request = %{run_id: nil, request_id: id}
+    request = %{run_id: reserved_run_id(queued_opts), request_id: id}
     state = broadcast(state, :server_request_queued, request, %{position: position})
     {:reply, {:ok, receipt || id}, state}
   end
@@ -1796,7 +1803,8 @@ defmodule ExAgent.Server do
       %{state | pending: :queue.new(), pending_bytes: 0},
       fn
         {{_, opts}, _}, acc ->
-          broadcast(acc, :server_request_cancelled, %{request_id: opts[:request_id]}, payload)
+          request = %{run_id: reserved_run_id(opts), request_id: opts[:request_id]}
+          broadcast(acc, :server_request_cancelled, request, payload)
       end
     )
   end

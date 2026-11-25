@@ -302,6 +302,34 @@ defmodule ExAgent.ReqLLMGeminiTest do
   defp model_parts(body, role \\ "model"),
     do: for(%{"role" => ^role, "parts" => parts} <- body["contents"], part <- parts, do: part)
 
+  @tag :job_notice
+  test "gemini: a restored job notice stays an unprivileged turn input" do
+    notice = %Part.JobNotice{
+      job_id: "job_fixture",
+      tool_name: ~s(lookup "résumé"),
+      status: :failed
+    }
+
+    text = Part.JobNotice.text(notice)
+    url = serve(:buffered, [final("Observed"), final("Continued")])
+    agent = ExAgent.new(model: model(url))
+    server = start_supervised!({ExAgent.Server, agent: agent})
+    assert {:ok, %{output: "Observed", messages: messages}} = ExAgent.Server.chat(server, notice)
+
+    assert {:ok, [%Message.Request{parts: [^notice]}, %Message.Response{}] = restored} =
+             messages |> Message.to_json() |> Message.from_json()
+
+    assert {:ok, %{output: "Continued"}} =
+             ExAgent.run(agent, "Carry on", message_history: restored)
+
+    assert [{_, first, _}, {_, replay, _}] = requests()
+    wire = %{"role" => "user", "parts" => [%{"text" => text}]}
+    assert first["contents"] == [wire]
+    assert [^wire, %{"role" => "model"}, %{"role" => "user"}] = replay["contents"]
+    refute first["systemInstruction"]
+    refute replay["systemInstruction"]
+  end
+
   defp params(tools \\ [tool()]), do: %ModelRequestParameters{function_tools: tools}
 
   defp observe_requests do

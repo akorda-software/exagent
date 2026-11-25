@@ -57,8 +57,10 @@ configure a live Server with `continuation: nil` in the host's bindings.
 
 The LiveView filters events by namespace, conversation, emitter and cursor.
 If admission returns `{:error, {:delivery_unconfirmed, id}}`, it displays
-the ID, disables Send and guards the submit handler until a matching event
-arrives. A missing acknowledgement is insufficient evidence to resend.
+the ID, disables Send and guards the submit handler. A matching event or a
+confirmed receipt clears that state. The URL carries the nonce and expiry
+for receipt lookup after remount. A missing acknowledgement is insufficient
+evidence to resend.
 On completion or remount, read `Server.history_page/2` with `projection: :chat`.
 Render `{:job_notice, notice}` as host activity with the job ID, status and name.
 Tool results, reasoning, provider metadata and raw messages

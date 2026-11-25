@@ -4,12 +4,15 @@ defmodule ExAgent.Server.Admission do
   alias ExAgent.Continuation.Record
 
   @day 86_400_000
+  @max_key_ttl 4_294_967_295
+  # Durable Jobs notices expire a day after the expiry minted by new_id/1.
+  @max_horizon @max_key_ttl + @day
   @max_entries 256
   def blank, do: %{"version" => 1, "floor" => 0, "entries" => %{}}
 
   def new_key(ttl) do
     Options.check!(
-      is_integer(ttl) and ttl in 1..4_294_967_295,
+      is_integer(ttl) and ttl in 1..@max_key_ttl,
       "Server",
       :ttl_ms,
       "1..4294967295 milliseconds"
@@ -131,6 +134,7 @@ defmodule ExAgent.Server.Admission do
        when reason in [
               :not_found,
               :idempotency_expired,
+              :idempotency_expiry_out_of_range,
               :idempotency_conflict,
               :receipt_limit,
               :invalid_record
@@ -163,7 +167,7 @@ defmodule ExAgent.Server.Admission do
         {{:error, :invalid_command}, journal}
 
       expires <= floor ->
-        {{:error, :idempotency_expired}, journal}
+        {{:error, :idempotency_expired}, prune(journal, floor)}
 
       true ->
         case {journal["entries"][key], action} do
@@ -172,6 +176,9 @@ defmodule ExAgent.Server.Admission do
 
           {row, :lookup} ->
             {{:ok, {:existing, row}}, journal}
+
+          {nil, {:claim, _, _}} when expires > now + @max_horizon ->
+            {{:error, :idempotency_expiry_out_of_range}, journal}
 
           {nil, {:claim, candidate, limit}} ->
             insert(journal, floor, key, expires, candidate, limit)
@@ -195,14 +202,22 @@ defmodule ExAgent.Server.Admission do
   defp valid_action?(_), do: false
 
   defp insert(journal, floor, key, expires, candidate, limit) do
-    live = Map.reject(journal["entries"], fn {_, r} -> r["expires"] <= floor end)
+    pruned = prune(journal, floor)
+    live = pruned["entries"]
 
     if map_size(live) < limit do
       row = Map.put(candidate, "expires", expires)
-      {{:ok, {:new, row}}, %{journal | "floor" => floor, "entries" => Map.put(live, key, row)}}
+      {{:ok, {:new, row}}, %{pruned | "entries" => Map.put(live, key, row)}}
     else
       {{:error, :receipt_limit}, journal}
     end
+  end
+
+  defp prune(%{"floor" => floor} = journal, floor), do: journal
+
+  defp prune(journal, floor) do
+    live = Map.reject(journal["entries"], fn {_, row} -> row["expires"] <= floor end)
+    %{journal | "floor" => floor, "entries" => live}
   end
 
   def encode(journal, scope), do: Jason.encode!(Map.put(journal, "conversation", scope))

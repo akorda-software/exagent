@@ -398,7 +398,10 @@ defmodule ChatHostWeb.ChatLiveTest do
     Conversations.stop(Agents.Conversations, key)
   end
 
-  test "reconciles a lost admission reply by request identity", %{conn: conn, scope: scope} do
+  test "reconciles a lost admission reply by event and by receipt after remount", %{
+    conn: conn,
+    scope: scope
+  } do
     Application.put_env(:chat_host, :chat_model, %Test{label: "Delivered once"})
     row = Chat.create(scope)
     key = {row.owner_id, row.id}
@@ -408,10 +411,11 @@ defmodule ChatHostWeb.ChatLiveTest do
     {:ok, %{emitter_id: emitter}} = Server.health(owner)
     :ok = :sys.suspend(owner)
 
-    id =
+    {id, path} =
       try do
         html = form(view, "#prompt", prompt: "Once") |> render_submit()
         [_, id] = Regex.run(~r/Delivery unconfirmed for (req_[^.]+)\./, html)
+        path = assert_patch(view)
         assert has_element?(view, "#prompt button[disabled]")
         assert has_element?(view, "button[phx-click=check-admission]")
         render_submit(view, "send", %{"prompt" => "Duplicate"})
@@ -432,7 +436,7 @@ defmodule ChatHostWeb.ChatLiveTest do
         )
 
         assert has_element?(view, "#admission", id)
-        id
+        {id, path}
       after
         :sys.resume(owner)
       end
@@ -448,6 +452,19 @@ defmodule ChatHostWeb.ChatLiveTest do
     render_submit(view, "send", %{"prompt" => %{"invalid" => "part"}})
     assert has_element?(view, "#admission-error", "Message could not be admitted")
     refute has_element?(view, "#admission")
+
+    :ok = Conversations.stop(Agents.Conversations, key)
+    {:ok, remounted, _} = live(conn, path)
+    assert has_element?(remounted, "#admission", id)
+    assert has_element?(remounted, "#prompt button[disabled]")
+    render_submit(remounted, "send", %{"prompt" => "Once", "submission" => old_nonce})
+    assert has_element?(remounted, "#admission", id)
+    element(remounted, "button[phx-click=check-admission]") |> render_click()
+    assert_patch(remounted, ~p"/chat/#{row.id}")
+    refute has_element?(remounted, "#admission")
+    refute has_element?(remounted, "#prompt button[disabled]")
+    assert has_element?(remounted, "#messages p", "Delivered once")
+    refute_receive {:exagent_event, %Event{type: :run_started, request_id: ^id}}, 100
     :ok = Conversations.stop(Agents.Conversations, key)
   end
 
@@ -479,6 +496,20 @@ defmodule ChatHostWeb.ChatLiveTest do
       if Process.alive?(owner), do: :sys.resume(owner)
       Conversations.stop(Agents.Conversations, key)
     end
+  end
+
+  test "an unconfirmed URL must contain a representable admission key", %{
+    conn: conn,
+    scope: scope
+  } do
+    Application.put_env(:chat_host, :chat_model, %Test{})
+    row = Chat.create(scope)
+    {_, nonce} = Server.new_admission_key()
+    query = [unconfirmed: nonce, expires: "9223372036854775808"]
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}?#{query}")
+    refute has_element?(view, "#admission")
+    refute has_element?(view, "#prompt button[disabled]")
+    :ok = Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
   end
 
   for {decision, reason, label} <- [

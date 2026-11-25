@@ -402,6 +402,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Finished Jobs notifications reuse their key. C7 Servers persist the scoped
   intent in the existing Store before dispatch. [Migration](guides/migration.md#recover-a-turn-admission)
 
+- New receipts require an expiry at most 4,381,367,295 ms ahead of the admission
+  clock. Handle `:idempotency_expiry_out_of_range` for hand-built keys. Expiry
+  responses commit the clock watermark and prune expired entries. Keyed queue
+  and cancellation events carry the reserved run ID. A supervised ETS table
+  identifier supports keyed C7 admission, and generated chats validate the key's
+  timestamp when restoring it from the URL. [Migration](guides/migration.md#recover-a-turn-admission)
+
 - Replace `max_wait: n` in `Jobs.tools/2` and `Jobs.Durable.tools/2` with
   `max_wait_seconds: n`. The model still calls `job_status` and `wait_job`
   with the same schemas. In earlier 3.0 candidates, rename Elixir calls to

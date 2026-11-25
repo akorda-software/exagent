@@ -197,8 +197,14 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def turn_admission(table, {namespace, id}, key, action) do
-    with {:ok, encoded} <- ExAgent.RuntimeIdentity.key(namespace, :agent, id) do
-      GenServer.call(table, {:turn_admission, {:admission, encoded}, key, action})
+    case record_owner(table) do
+      nil ->
+        {:error, :unsupported_store_capability}
+
+      owner ->
+        with {:ok, encoded} <- ExAgent.RuntimeIdentity.key(namespace, :agent, id) do
+          GenServer.call(owner, {:turn_admission, {:admission, encoded}, key, action})
+        end
     end
   end
 
@@ -310,8 +316,7 @@ defmodule ExAgent.Store.ETS do
         {reply, next} =
           Admission.apply_action(journal, key, action, System.system_time(:millisecond))
 
-        if match?({:ok, {:new, _}}, reply),
-          do: write(table, physical, Admission.encode(next, scope))
+        if next != journal, do: write(table, physical, Admission.encode(next, scope))
 
         reply
       end

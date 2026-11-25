@@ -347,7 +347,8 @@ submit = fn pid -> ExAgent.Server.chat(pid, "Summarize the incident", idempotenc
 With `idempotency_key:`, `chat/3`, `send_message/3` and `steer/3` acknowledge
 admission with `{:ok, %{status: :admitted, run_id: run, request_id: request}}`.
 A keyed chat returns before completion. Follow the run ID in events or in the
-C7 execution. Queued submissions already have their reserved run ID. The
+C7 execution. Queued and cancelled keyed turns carry the reserved run ID in
+`run_id` and `root_run_id`, including cancellation before dispatch. The
 fingerprint covers the operation, exact supplied prompt and explicit run options
 in key order. Timeout, tracing, observability, request ID and the admission key
 are excluded. Use stable input terms across retries. Rebuilding a closure or
@@ -361,7 +362,12 @@ passes, even a first submission returns `{:error, :idempotency_expired}`.
 Reconcile with the application's evidence before issuing a new key.
 `:max_admission_receipts` bounds entries per conversation (default 64, range
 1–256). New keys return `{:error, :receipt_limit}` when every slot is live.
-Successful new admissions reclaim expired entries and advance a clock watermark.
+The expiry for a new receipt can be at most 4,381,367,295 milliseconds ahead of
+the admission clock. C7 uses the Store clock. A later expiry returns
+`{:error, :idempotency_expiry_out_of_range}`. Existing receipts keep their
+recorded expiry. Successful new admissions and explicit expiry responses
+atomically advance the clock watermark and reclaim expired entries. The
+watermark also applies if the clock moves backwards.
 
 Without a continuation, receipts live in the Server process, including when a
 snapshot Store saves history. A replacement process has a fresh window. With
@@ -376,9 +382,13 @@ including conversation resets and administrative cleanup.
 
 Use `Jobs.notification_key(job)` for a finished in-memory job or
 `{:ok, key} = Jobs.Durable.notification_key(handle, job_id)` for a durable
-notice. Query the **destination** Server. This confirms admission of the
-notice, independently of the job's execution. Generated chat forms keep a
-submission nonce until admission and can check a missing acknowledgement.
+notice. The respective expiries are one day after completion or one day after
+the durable job ID expires. The horizon includes the longest lifetime minted
+by `Jobs.Durable.new_id/1` plus that extra day. Query the **destination** Server.
+This confirms admission of the notice independently of the job's execution.
+Generated chat forms keep a
+submission nonce and expiry in the URL while delivery is unconfirmed and can
+check the original receipt after remount.
 
 A terminal event's `payload.persistence` and the `:persistence` field of a successful health read share one shape,
 `%{mode: mode, status: status, revision: revision, error: error}`. `mode` is

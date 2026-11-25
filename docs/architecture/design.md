@@ -860,9 +860,16 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - Con `idempotency_key: {caducidad_utc_ms, id_cliente}`, los tres envíos devuelven
     el recibo de admisión con `run_id` reservado y `request_id`. `Server.receipt/2`
     lo consulta por conversación. Repetir la misma operación y entrada devuelve
-    el recibo existente. Los errores `:idempotency_conflict`, `:idempotency_expired`
-    y `:receipt_limit` conservan los efectos previos. Solo el ganador del alta
-    puede encolar o iniciar ese run.
+    el recibo existente. Solo el ganador del alta puede encolar o iniciar el run.
+    Los eventos de encolado y cancelación de un turno con clave proyectan el ID
+    reservado en `run_id` y `root_run_id`.
+  - Un alta nueva admite caducidades hasta 4.381.367.295 ms por delante del
+    reloj de admisión (el del Store si hay C7). Una caducidad posterior devuelve
+    `:idempotency_expiry_out_of_range`. El máximo cubre el día adicional al
+    vencimiento del ID durable que usa el aviso de Jobs. Los recibos vigentes ya
+    escritos se leen con su caducidad original. Un alta y una observación de
+    `:idempotency_expired` avanzan la marca de reloj y podan recibos expirados
+    de forma atómica. Un retroceso del reloj conserva el vencimiento observado.
 - *Server: controles.* `abort/2` cancela el trabajo actual (con continuación, también la pendiente) y
   `abort_run/3` solo el `run_id` activo (`:run_not_active`). También `set_model/3`, `reset/2`, `checkpoint/2`
   (reintenta solo el guardado: `:ok | {:error, %CheckpointError{}} | {:error, :busy}`), `pending/1`,
@@ -1729,6 +1736,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Ventana de admisión y correlación de turnos en cola
+
+- **Problema.** Una caducidad a diez años agotaba un slot. Una clave vencida en una consulta podía admitirse tras un retroceso del reloj. Los eventos del turno en cola perdían su run reservado y la admisión C7 fallaba con el identificador de una tabla ETS supervisada.
+- **Decisión.** Aplicar a las altas el máximo de `new_admission_key/1` más un día, medido con el reloj de admisión. Confirmar conjuntamente la marca de reloj y la poda antes de responder que una clave venció. Mostrar el run reservado en los eventos de cola y resolver el propietario de ETS como en `transition/4`.
+- **Alternativas.** Un límite por cantidad sigue permitiendo retener un slot durante años. Confiar en el prefijo de la clave para ampliar la ventana permitiría que un cliente se hiciera pasar por Jobs. Guardar la marca solo al admitir dejaba sin persistir vencimientos observados.
+- **Impacto y migración.** Generar claves nuevas con `Server.new_admission_key/1` o la función de Jobs, y manejar `:idempotency_expiry_out_of_range` al construirlas manualmente. Los recibos guardados restauran con su formato anterior, y los consumidores pueden correlacionar turnos en cola por el run del recibo. La plantilla valida la caducidad antes de restaurar una clave desde la URL.
+- **Evidencia.** Regresiones de Server y PostgreSQL 17.4 privado con carreras de admisión, reinicio del propietario y poda confirmada. El chat generado vuelve a consultar el recibo desde la URL. Los avisos restaurados pasan por los encoders stock de Anthropic, Gemini, OpenAI Responses y OpenRouter con respuestas offline.
 
 ### 2026-11-25 — Valor aceptado en la vista pública del Server
 

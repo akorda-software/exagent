@@ -405,41 +405,62 @@ defmodule ExAgent.Store.Postgres do
     with {:ok, %{rows: [[bytes, now]]}} <- private_query(repo, sql, [physical]),
          {:ok, journal} <-
            if(is_nil(bytes), do: {:ok, Admission.blank()}, else: Admission.decode(bytes, scope)) do
-      {reply, _} = Admission.apply_action(journal, key, :lookup, now)
-      reply
+      case Admission.apply_action(journal, key, :lookup, now) do
+        {reply, ^journal} -> reply
+        {_, _} -> update_admission(repo, table, physical, key, :lookup, now)
+      end
     end
   end
 
-  defp admission_row(repo, table, "admission:" <> scope = physical, key, action) do
-    # Only a committed, fresh admission authorizes the Server to dispatch.
+  defp admission_row(repo, table, physical, key, action),
+    do: update_admission(repo, table, physical, key, action, 0)
+
+  defp update_admission(repo, table, "admission:" <> scope = physical, key, action, observed_at) do
+    # A new receipt or a higher expiry floor must survive the reply.
     if repo.in_transaction?() do
       {:error, {:unsupported, :transactional_delivery}}
     else
-      transaction(repo, fn ->
-        with {:ok, _} <-
-               private_query(
-                 repo,
-                 "INSERT INTO #{table} (key, data) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
-                 [physical, Admission.encode(Admission.blank(), scope)]
-               ),
-             {:ok, bytes} when is_binary(bytes) <- locked_row(repo, table, physical),
-             {:ok, journal} <- Admission.decode(bytes, scope),
-             {:ok, now} <- clock(repo) do
-          case Admission.apply_action(journal, key, action, now) do
-            {{:ok, {:new, _}} = reply, next} ->
-              with {:ok, %{rows: [[^physical]]}} <-
-                     private_query(
-                       repo,
-                       "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key",
-                       [physical, Admission.encode(next, scope)]
-                     ),
-                   do: reply
+      result =
+        transaction(repo, fn ->
+          with {:ok, _} <-
+                 private_query(
+                   repo,
+                   "INSERT INTO #{table} (key, data) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+                   [physical, Admission.encode(Admission.blank(), scope)]
+                 ),
+               {:ok, bytes} <- locked_row(repo, table, physical),
+               {:ok, journal} <- Admission.decode(bytes, scope),
+               {:ok, now} <- clock(repo) do
+            # Keep the time observed by the initial lookup if the clock moved
+            # backwards while acquiring the lock.
+            case Admission.apply_action(journal, key, action, max(now, observed_at)) do
+              {{:error, _} = error, ^journal} ->
+                error
 
-            {reply, _} ->
-              reply
+              {reply, ^journal} ->
+                {:ok, reply}
+
+              {reply, next} ->
+                write_admission(repo, table, physical, Admission.encode(next, scope), reply)
+            end
           end
-        end
-      end)
+        end)
+
+      case result do
+        {:ok, reply} -> reply
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  defp write_admission(repo, table, physical, bytes, reply) do
+    sql =
+      "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key"
+
+    case private_query(repo, sql, [physical, bytes]) do
+      {:ok, %{rows: [[^physical]]}} -> {:ok, reply}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_store_return}
     end
   end
 

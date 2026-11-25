@@ -119,6 +119,90 @@ defmodule ExAgent.ServerAdmissionTest do
              Admission.apply_action(second, {10, a}, claim, 1)
   end
 
+  test "observing expiry of an unseen key prunes the journal and prevents admission after clock rollback" do
+    unseen = {10, String.duplicate("a", 64)}
+    stored = {9, String.duplicate("b", 64)}
+    live = {12, String.duplicate("c", 64)}
+    row = %{"fingerprint" => String.duplicate("d", 64), "request_id" => "r", "run_id" => "run"}
+    claim = {:claim, row, 2}
+    {{:ok, {:new, _}}, journal} = Admission.apply_action(Admission.blank(), stored, claim, 1)
+    {{:ok, {:new, _}}, journal} = Admission.apply_action(journal, live, claim, 1)
+
+    assert {{:error, :idempotency_expired}, %{"floor" => 11, "entries" => entries} = next} =
+             Admission.apply_action(journal, unseen, :lookup, 11)
+
+    assert Map.keys(entries) == [elem(live, 1)]
+
+    assert {{:error, :idempotency_expired}, ^next} =
+             Admission.apply_action(next, unseen, claim, 8)
+
+    assert {{:error, :idempotency_expired}, ^next} =
+             Admission.apply_action(next, stored, :lookup, 8)
+  end
+
+  test "a key beyond the admission horizon does not occupy a receipt slot" do
+    opts =
+      opts(self()) ++ [max_admission_receipts: 1, continuation: config(:ephemeral), store: :ets]
+
+    too_far = {System.system_time(:millisecond) + 10 * 365 * 86_400_000, "far-future"}
+    {:ok, first} = Server.start_link(opts)
+
+    assert {:error, :idempotency_expiry_out_of_range} =
+             Server.send_message(first, "bad expiry", idempotency_key: too_far)
+
+    assert {:error, :not_found} = Server.receipt(first, too_far)
+    :ok = GenServer.stop(first)
+    refute_received {:effect, _}
+
+    server = start_supervised!({Server, opts})
+
+    assert {:ok, %{status: :admitted}} =
+             Server.send_message(server, "new turn", idempotency_key: Server.new_admission_key())
+  end
+
+  test "a durable Jobs key fits the horizon and live receipts survive a rewind beyond the ceiling" do
+    now = System.system_time(:millisecond)
+    expires = now + 4_294_967_295
+    {notice_expires, _} = ExAgent.Server.Admission.job_key(["test", "job"], expires)
+    notice = {notice_expires, String.duplicate("a", 64)}
+    another = {notice_expires, String.duplicate("b", 64)}
+    row = %{"fingerprint" => String.duplicate("c", 64), "request_id" => "r", "run_id" => "run"}
+    claim = {:claim, row, 2}
+
+    assert {{:ok, {:new, original}}, journal} =
+             Admission.apply_action(Admission.blank(), notice, claim, now)
+
+    assert {{:ok, {:existing, ^original}}, ^journal} =
+             Admission.apply_action(journal, notice, claim, now - 1)
+
+    assert {{:error, :idempotency_expiry_out_of_range}, ^journal} =
+             Admission.apply_action(journal, another, claim, now - 1)
+  end
+
+  test "an ETS table identifier uses its supervised owner for keyed C7 admission" do
+    owner = __MODULE__.Receipts
+    start_supervised!({Store.ETS, name: owner})
+    table = :ets.whereis(owner)
+    assert Store.ETS.capabilities(table).continuation == :atomic
+
+    opts = opts(self())
+    model = %ExAgent.Models.Test{label: "done"}
+    opts = Keyword.put(opts, :agent, ExAgent.new(model: model))
+
+    server =
+      start_supervised!(
+        {Server, opts ++ [continuation: config(:ephemeral), store: {Store.ETS, table}]}
+      )
+
+    assert {:ok, %{status: :succeeded}} = Server.chat(server, "ordinary turn")
+    key = Server.new_admission_key()
+
+    assert {:ok, %{status: :admitted}} =
+             receipt = Server.chat(server, "keyed turn", idempotency_key: key)
+
+    assert Server.receipt(server, key) == receipt
+  end
+
   test "commit without an ACK preserves intent before any C7 or model dispatch" do
     opts = opts(self()) ++ [continuation: config(:ephemeral), store: {LostCommitAck, Store.ETS}]
     key = Server.new_admission_key()
@@ -159,6 +243,51 @@ defmodule ExAgent.ServerAdmissionTest do
     assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^run}}, 2_000
     assert steer.() == receipt
     refute_received {:effect, _}
+  end
+
+  test "queue and cancellation events carry the keyed run even when request IDs are shared" do
+    opts = opts(self())
+
+    :ok =
+      PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(opts[:agent_id], opts[:namespace]))
+
+    server = start_supervised!({Server, opts})
+    assert {:ok, _} = Server.send_message(server, "hold")
+    assert_receive {:effect, _}, 2_000
+
+    request = "reused"
+    key = Server.new_admission_key()
+
+    assert {:ok, %{run_id: run, request_id: ^request}} =
+             Server.steer(server, "keyed", request_id: request, idempotency_key: key)
+
+    assert {:ok, ^request} = Server.send_message(server, "unkeyed", request_id: request)
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_queued,
+                      request_id: ^request,
+                      run_id: ^run,
+                      root_run_id: ^run
+                    }}
+
+    assert_receive {:exagent_event,
+                    %Event{type: :server_request_queued, request_id: ^request, run_id: nil}}
+
+    :ok = GenServer.stop(server)
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      request_id: ^request,
+                      run_id: ^run,
+                      root_run_id: ^run
+                    }}
+
+    assert_receive {:exagent_event,
+                    %Event{type: :server_request_cancelled, request_id: ^request, run_id: nil}}
+
+    refute_received {:exagent_event, %Event{type: :run_started, run_id: ^run}}
   end
 
   test "a misplaced journal fails closed and differently scoped keys are independent" do
@@ -224,6 +353,45 @@ defmodule ExAgent.ServerAdmissionTest do
       refute_received {:effect, _}
       GenServer.stop(restored)
     end
+  end
+
+  @tag :postgres
+  test "Postgres commits the expiry watermark and pruning before answering a lookup" do
+    opts =
+      opts(self()) ++ [continuation: config(:durable), store: {Store.Postgres, ExAgent.TestRepo}]
+
+    {:ok, scope} = ExAgent.RuntimeIdentity.key(opts[:namespace], :agent, opts[:agent_id])
+    physical = "admission:" <> scope
+    expired = {10, "not-previously-admitted"}
+    old = String.duplicate("a", 64)
+    live = String.duplicate("b", 64)
+    row = %{"fingerprint" => old, "request_id" => "request", "run_id" => "run"}
+    claim = {:claim, row, 2}
+    stale_expiry = 9
+    live_expiry = System.system_time(:millisecond) + 86_400_000
+
+    {{:ok, {:new, _}}, seeded} =
+      Admission.apply_action(Admission.blank(), {stale_expiry, old}, claim, 1)
+
+    seeded = put_in(seeded, ["entries", live], Map.put(row, "expires", live_expiry))
+
+    assert {:ok, _} =
+             ExAgent.TestRepo.query(
+               "INSERT INTO exagent_snapshots (key, data) VALUES ($1, $2)",
+               [physical, Admission.encode(seeded, scope)]
+             )
+
+    server = start_supervised!({Server, opts})
+    assert {:error, :idempotency_expired} = Server.receipt(server, expired)
+
+    assert {:ok, %{rows: [[bytes]]}} =
+             ExAgent.TestRepo.query("SELECT data FROM exagent_snapshots WHERE key = $1", [
+               physical
+             ])
+
+    assert {:ok, %{"floor" => floor, "entries" => entries}} = Admission.decode(bytes, scope)
+    assert floor >= elem(expired, 0)
+    assert Map.keys(entries) == [live]
   end
 
   test "a fresh memory-only Server has its own window and invalid keys fail before IO" do

@@ -1,6 +1,7 @@
 defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
   use ExUnit.Case, async: true
   alias ExAgent.{Message, Model, ModelSettings, ModelRequestParameters, Tool}
+  alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
 
   defp model(
@@ -199,6 +200,32 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
     end
 
     assert Message.from_json(Message.to_json(result.messages)) == {:ok, result.messages}
+  end
+
+  @tag :job_notice
+  test "OpenRouter: a restored job notice keeps its host name and user role" do
+    notice = %Part.JobNotice{
+      job_id: "job_fixture",
+      tool_name: ~s(lookup "résumé"),
+      status: :failed
+    }
+
+    agent = ExAgent.new(model: model(fixture_text: "Observed"))
+    server = start_supervised!({ExAgent.Server, agent: agent})
+    :ok = ExAgent.Test.ReqTransport.allow(server)
+    assert {:ok, %{output: "Observed", messages: messages}} = ExAgent.Server.chat(server, notice)
+
+    assert {:ok, [%Message.Request{parts: [^notice]}, %Message.Response{}] = restored} =
+             messages |> Message.to_json() |> Message.from_json()
+
+    assert {:ok, %{output: "Observed"}} =
+             ExAgent.run(agent, "Carry on", message_history: restored)
+
+    assert_receive {:http, 0, first}
+    assert_receive {:http, 1, replay}
+    wire = %{"role" => "user", "name" => "exagent_host", "content" => Part.JobNotice.text(notice)}
+    assert first["messages"] == [wire]
+    assert [^wire, %{"role" => "assistant"}, %{"role" => "user"}] = replay["messages"]
   end
 
   test "prompt_cache marks the system prefix and the newest message on every request" do

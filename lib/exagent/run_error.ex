@@ -7,9 +7,9 @@ defmodule ExAgent.RunError do
   Incomplete model output is in `partial.pending_response`, never executable
   conversation history. Preserving progress does not make replay idempotent.
 
-  A keyed Server turn can return `:idempotency_conflict`, `:idempotency_expired`
-  or `:receipt_limit` directly at admission. The caller can query the original
-  intent with `ExAgent.Server.receipt/2`.
+  A keyed Server turn can return `:idempotency_conflict`, `:idempotency_expired`,
+  `:idempotency_expiry_out_of_range` or `:receipt_limit` directly at admission.
+  The caller can query the original intent with `ExAgent.Server.receipt/2`.
 
   A guardrail decision has the reason `{:guardrail_tripped, name, stage, info}`.
   `name` identifies the policy and `info` is its optional bounded code.

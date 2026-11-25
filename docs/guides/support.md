@@ -9,7 +9,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 
 | Capability | Configuration | Boundary |
 |---|---|---|
-| Retry a conversation turn | `idempotency_key:` on Server submissions and `Server.receipt/2` | Per-conversation receipt window. C7 persists admission intent before dispatch. [Receipt example](runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply) |
+| Retry a conversation turn | `idempotency_key:` on Server submissions and `Server.receipt/2` | Per-conversation receipt window with a bounded expiry. C7 persists admission intent before dispatch and confirms expiry before responding. [Receipt example](runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply) |
 | Offline capacity measurements | Run `test/support/load_probe.exs` in the source checkout | Server, stream, long runs, Frame3, ETS, MCP and event sinks. [Load measurements](observability.md#offline-load-measurements) |
 | Portable public values | Model settings, messages, snapshots, event export and Eval report maps | Run admission and the history reader validate message fields and unique JSON keys. Telemetry exports qualified usage, and report writers validate the selected schema. [Migration](migration.md#validate-public-values-and-export-events) |
 | Image results from function tools | `result_mode: :multimodal`, return `{:content, parts}` | OpenAI Responses, Anthropic Messages and Gemini 3+ with image input. [Tool example](tools-and-output.md#return-an-image-to-the-model) |

@@ -3,6 +3,8 @@ defmodule <%= @web %>.ChatLive.Show do
   alias <%= @host %>.{Agents, Chat}
   alias ExAgent.{Conversations, Event, Server}
 
+  @max_admission_expiry 9_223_372_036_854_775_807
+
   defguardp root_event?(event) when is_nil(event.parent_run_id) and
     is_binary(event.run_id) and event.run_id == event.root_run_id
 
@@ -34,9 +36,10 @@ defmodule <%= @web %>.ChatLive.Show do
   @impl true
   def handle_params(_params, _uri, socket), do: {:noreply, socket}
 
-  defp restore_admission(%{"unconfirmed" => nonce, "expires" => expires}) when is_binary(nonce) and is_binary(expires) do
+  defp restore_admission(%{"unconfirmed" => nonce, "expires" => expires})
+       when is_binary(nonce) and is_binary(expires) and byte_size(expires) <= 19 do
     with true <- Regex.match?(~r/\A[A-Za-z0-9_-]{22}\z/, nonce),
-         {ms, ""} when ms > 0 <- Integer.parse(expires) do
+         {ms, ""} when ms in 1..@max_admission_expiry <- Integer.parse(expires) do
       {"req_" <> nonce, {ms, nonce}}
     else
       _ -> {nil, Server.new_admission_key()}

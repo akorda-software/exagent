@@ -130,6 +130,8 @@ defmodule ExAgent.Store do
             }
   @callback load_record(term(), record_key()) :: {:ok, map()} | {:error, term()}
 
+  # Apply against the Store clock. Commit journal changes atomically with the
+  # outcome, including the expiry watermark and pruning on :idempotency_expired.
   @doc false
   @callback turn_admission(term(), {String.t(), String.t()}, {integer(), binary()}, term()) ::
               {:ok, {:new | :existing, map()}} | {:error, term()}
