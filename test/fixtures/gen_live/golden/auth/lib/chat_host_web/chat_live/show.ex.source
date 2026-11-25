@@ -16,93 +16,115 @@ defmodule ChatHostWeb.ChatLive.Show do
         draft: "",
         approvals: [],
         cursor: nil,
-        uncertain_id: nil
+        uncertain_id: nil,
+        before: nil,
+        history_revision: nil,
+        message_count: 0,
+        emitter: nil,
+        guarded?: true,
+        busy?: false
       )
       |> stream(:messages, [])
 
     if connected?(socket) do
-      {:ok, pid} = Conversations.ensure(Agents.Conversations, socket.assigns.key)
-      :ok = Server.attach(pid, self())
-      Process.monitor(pid)
       :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
-      {:ok, replay(assign(socket, :server, pid))}
+
+      case Conversations.call(Agents.Conversations, socket.assigns.key, fn pid ->
+             with :ok <- Server.attach(pid, self()), do: {:ok, pid}
+           end) do
+        {:ok, pid} ->
+          Process.monitor(pid)
+          {:ok, socket |> assign(:server, pid) |> history(:mount) |> pending()}
+
+        {:error, _} ->
+          {:ok, unavailable(socket)}
+      end
     else
       {:ok, socket}
     end
   end
 
-  defp replay(socket) do
-    pid = socket.assigns.server
-    socket = assign(socket, :emitter, Server.health(pid).emitter_id)
+  defp history(socket, mode) do
+    opts =
+      case mode do
+        :older -> [before: socket.assigns.before]
+        :latest -> [since: {socket.assigns.history_revision, socket.assigns.message_count}]
+        _ -> []
+      end
 
-    case Server.events_since(pid, nil) do
-      {:ok, events, cursor} ->
-        draft =
-          Enum.reduce(events, "", fn
-            %Event{type: :text_delta, payload: %{text: text}}, acc when is_binary(text) ->
-              acc <> text
-
-            %Event{type: t}, _ when t in [:run_finished, :run_failed, :run_paused] ->
-              ""
-
-            _, acc ->
-              acc
-          end)
-
-        socket |> assign(cursor: cursor, draft: draft) |> history() |> pending()
-
-      {:error, {:cursor_expired, cursor}} ->
-        socket |> assign(cursor: cursor, draft: "") |> history() |> pending()
+    case Server.history_page(socket.assigns.server, [projection: :visible_text] ++ opts) do
+      {:ok, page} -> apply_page(socket, page, mode)
+      {:error, :cursor_expired} -> history(socket, :reload)
+      {:error, :unavailable} -> unavailable(socket)
     end
   end
 
-  defp history(socket) do
-    messages = Server.history(socket.assigns.server)
-
-    socket
-    |> stream(:messages, rows(messages, 0), reset: true)
-    |> assign(:message_count, length(messages))
+  defp apply_page(socket, page, :older) do
+    socket |> stream(:messages, Enum.reverse(rows(page)), at: 0) |> assign(:before, page.before)
   end
 
-  defp rows(messages, offset) do
-    messages
-    |> Enum.with_index(offset)
-    |> Enum.flat_map(fn {message, i} ->
-      visible =
-        case message do
-          %ExAgent.Message.Request{parts: parts} ->
-            Enum.flat_map(parts, fn
-              %ExAgent.Message.Part.User{content: text} when is_binary(text) ->
-                [text]
+  defp apply_page(socket, page, mode) do
+    count = socket.assigns.message_count
+    reset? = socket.assigns.history_revision != page.revision or page.start > count
 
-              %ExAgent.Message.Part.User{content: items} when is_list(items) ->
-                for %{"type" => "text", "text" => text} <- items, is_binary(text), do: text
+    socket =
+      if reset? do
+        socket |> stream(:messages, rows(page), reset: true) |> assign(:before, page.before)
+      else
+        stream(socket, :messages, Enum.filter(rows(page), &(&1.id >= count)))
+      end
 
-              _ ->
-                []
-            end)
+    socket =
+      assign(socket,
+        history_revision: page.revision,
+        message_count: page.total,
+        emitter: page.emitter_id,
+        guarded?: page.output_guarded?
+      )
 
-          %ExAgent.Message.Response{parts: parts} ->
-            for %ExAgent.Message.Part.Text{content: text} <- parts, is_binary(text), do: text
-        end
-
-      if visible == [], do: [], else: [%{id: i, text: Enum.join(visible, " ")}]
-    end)
-  end
-
-  defp finished(socket, messages) do
-    # Paused runs, compaction, and a mount racing the final event may overlap the existing stream.
-    with true <- is_list(messages),
-         {:ok, fresh} <- ExAgent.Message.from_json(Jason.encode!(messages)),
-         count = socket.assigns.message_count + length(fresh),
-         true <- count == length(Server.history(socket.assigns.server)) do
+    if mode == :mount do
       socket
-      |> stream(:messages, rows(fresh, socket.assigns.message_count))
-      |> assign(:message_count, count)
+      |> assign(cursor: page.event_cursor, busy?: page.status == :running)
+      |> replay_draft(page)
     else
-      _ -> history(socket)
+      socket
     end
   end
+
+  defp rows(page) do
+    for {item, i} <- Enum.with_index(page.items, page.start), item != nil do
+      %{id: i, text: if(item == :omitted, do: "Message exceeds the display limit", else: item)}
+    end
+  end
+
+  # Guarded mounts use the atomic page/status cursor, including when the
+  # replay buffer contains a rejected or still-unvalidated candidate.
+  defp replay_draft(socket, %{output_guarded?: false, status: :running} = page) do
+    case Server.events_since(socket.assigns.server, nil) do
+      {:ok, %{items: events}} ->
+        events
+        |> Enum.take_while(&(not Event.after?(&1, page.event_cursor)))
+        |> Enum.reduce(socket, fn
+          %Event{type: :text_delta, payload: %{text: text}}, acc when is_binary(text) ->
+            update(acc, :draft, &(&1 <> text))
+
+          %Event{type: t}, acc
+          when t in [:run_started, :run_finished, :run_failed, :run_paused] ->
+            assign(acc, :draft, "")
+
+          _, acc ->
+            acc
+        end)
+
+      _ ->
+        socket
+    end
+  end
+
+  defp replay_draft(socket, _), do: socket
+
+  defp unavailable(socket),
+    do: put_flash(socket, :error, "Conversation unavailable. Reload to reconnect.")
 
   defp pending(socket) do
     case Server.pending(socket.assigns.server) do
@@ -134,14 +156,17 @@ defmodule ChatHostWeb.ChatLive.Show do
 
       socket =
         case event do
+          %Event{type: :run_started} ->
+            assign(socket, busy?: true, draft: "")
+
+          %Event{type: :text_delta} when socket.assigns.guarded? ->
+            assign(socket, :busy?, true)
+
           %Event{type: :text_delta, payload: %{text: text}} when is_binary(text) ->
             update(socket, :draft, &(&1 <> text))
 
-          %Event{type: :run_finished, payload: %{new_messages: messages}} ->
-            socket |> assign(:draft, "") |> finished(messages) |> pending()
-
           %Event{type: t} when t in [:run_finished, :run_paused, :run_failed] ->
-            socket |> assign(:draft, "") |> history() |> pending()
+            socket |> assign(draft: "", busy?: false) |> history(:latest) |> pending()
 
           _ ->
             socket
@@ -154,6 +179,9 @@ defmodule ChatHostWeb.ChatLive.Show do
   end
 
   @impl true
+  def handle_event("older", _, %{assigns: %{before: nil}} = socket), do: {:noreply, socket}
+  def handle_event("older", _, socket), do: {:noreply, history(socket, :older)}
+
   def handle_event("send", _, %{assigns: %{uncertain_id: id}} = socket) when is_binary(id),
     do: {:noreply, socket}
 
@@ -206,10 +234,12 @@ defmodule ChatHostWeb.ChatLive.Show do
     <main>
       <h1>Chat</h1>
       <p :if={Phoenix.Flash.get(@flash, :error)} id="admission-error" role="alert">{Phoenix.Flash.get(@flash, :error)}</p>
+      <button :if={@before} id="older" phx-click="older">Load earlier messages</button>
       <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id}>{row.text}</p></div>
+      <p :if={@guarded? and @busy?} id="progress" role="status">Working…</p>
       <p id="draft">{@draft}</p>
       <p :if={@uncertain_id} id="admission" role="status">Delivery unconfirmed for {@uncertain_id}. Waiting for confirmation.</p>
-      <form id="prompt" phx-submit="send"><label>Message <input name="prompt" required /></label><button disabled={@uncertain_id != nil}>Send</button></form>
+      <form id="prompt" phx-submit="send"><label>Message <input name="prompt" required /></label><button disabled={@uncertain_id != nil or @emitter == nil}>Send</button></form>
       <form :for={request <- @approvals} id={"review-" <> request.operation_id} phx-submit="decide">
         <h2>Review {request.tool_name}</h2>
         <pre>{Jason.encode!(request.args)}</pre>

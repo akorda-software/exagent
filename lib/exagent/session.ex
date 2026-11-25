@@ -21,6 +21,9 @@ defmodule ExAgent.Session do
   waits for `complete_turn/5` or `reconcile_turn/4`; `health/1` names it in
   `:continuation_blocked`.
 
+  Reads return `{:ok, value}` or `{:error, :unavailable}` on owner loss or
+  timeout (default 5000 ms). Continuation queries also preserve Store errors.
+
   Every mutation accepts `:timeout` as its last argument's only option (5000 ms;
   `:infinity` for `checkpoint/2`, `complete_turn/5` and `reconcile_turn/4`).
   `{:error, :unavailable}` means no process had that pid or name, so nothing was
@@ -145,10 +148,22 @@ defmodule ExAgent.Session do
   @spec start(GenServer.server(), keyword()) :: {:ok, TurnPolicy.id() | :done} | {:error, term()}
   def start(session, opts \\ []), do: call(session, :start, opts)
 
-  def current(session), do: GenServer.call(session, :current)
-  def participants(session), do: GenServer.call(session, :participants)
-  def status(session), do: GenServer.call(session, :status)
-  def read_state(session), do: GenServer.call(session, :read_state)
+  @doc "Read the current participant ID, or nil if there is no current turn."
+  @spec current(GenServer.server(), keyword()) :: {:ok, term()} | {:error, :unavailable}
+  def current(session, opts \\ []), do: read(session, :current, opts)
+
+  @doc "Read the roster of participants."
+  @spec participants(GenServer.server(), keyword()) ::
+          {:ok, [Participant.t()]} | {:error, :unavailable}
+  def participants(session, opts \\ []), do: read(session, :participants, opts)
+
+  @doc "Read the current lifecycle status."
+  @spec status(GenServer.server(), keyword()) :: {:ok, atom()} | {:error, :unavailable}
+  def status(session, opts \\ []), do: read(session, :status, opts)
+
+  @doc "Read the current shared state."
+  @spec read_state(GenServer.server(), keyword()) :: {:ok, term()} | {:error, :unavailable}
+  def read_state(session, opts \\ []), do: read(session, :read_state, opts)
 
   @spec take_turn(GenServer.server(), TurnPolicy.id(), (term() -> term()), keyword()) ::
           {:ok, term(), TurnPolicy.id() | :done} | {:error, term()}
@@ -204,14 +219,16 @@ defmodule ExAgent.Session do
   where reason is `:completion_required`, `:unavailable`, `:identity_changed`,
   `:result_not_final` or `:changed_during_callback`.
   """
-  def health(session), do: GenServer.call(session, :health)
+  @spec health(GenServer.server(), keyword()) :: {:ok, map()} | {:error, :unavailable}
+  def health(session, opts \\ []), do: read(session, :health, opts)
 
   @doc """
   Query a participant's explicitly bound atomic continuation; no agent execution.
   Returns `{:error, :unavailable}` if the Session does not reply.
   """
-  def continuation(session, id),
-    do: ServerCall.call(session, {:continuation, id}, 5_000, :unavailable)
+  @spec continuation(GenServer.server(), TurnPolicy.id(), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def continuation(session, id, opts \\ []), do: read(session, {:continuation, id}, opts)
 
   @doc "Complete a bound terminal run once per lifetime/run using pure host state calculation."
   @spec complete_turn(
@@ -235,6 +252,9 @@ defmodule ExAgent.Session do
     request = {:observed, command, Observability.capture_context()}
     ServerCall.call(session, request, timeout, :result_unconfirmed)
   end
+
+  defp read(session, request, opts),
+    do: ServerCall.read(session, request, timeout!(opts, 5_000))
 
   defp timeout!(opts, default) do
     unless Keyword.keyword?(opts),
@@ -366,7 +386,7 @@ defmodule ExAgent.Session do
   def handle_call({:observed, command, context}, from, state),
     do: Observability.with_context(context, fn -> handle_call(command, from, state) end)
 
-  def handle_call(:read_state, _from, state), do: {:reply, state.shared_state, state}
+  def handle_call(:read_state, _from, state), do: {:reply, {:ok, state.shared_state}, state}
 
   def handle_call({:runtime_info, limit, cursor}, _from, state) do
     reply =
@@ -390,12 +410,12 @@ defmodule ExAgent.Session do
     {:reply, reply, state}
   end
 
-  def handle_call(:current, _from, state), do: {:reply, state.current, state}
+  def handle_call(:current, _from, state), do: {:reply, {:ok, state.current}, state}
 
   def handle_call(:participants, _from, state),
-    do: {:reply, Map.values(state.participants), state}
+    do: {:reply, {:ok, Map.values(state.participants)}, state}
 
-  def handle_call(:status, _from, state), do: {:reply, state.status, state}
+  def handle_call(:status, _from, state), do: {:reply, {:ok, state.status}, state}
 
   def handle_call({:continuation, id}, _from, state),
     do: {:reply, Continuations.query(state, id), state}
@@ -403,14 +423,15 @@ defmodule ExAgent.Session do
   def handle_call(:health, _from, state),
     do:
       {:reply,
-       %{
-         status: state.status,
-         persistence: ServerPersistence.snapshot(state),
-         session_id: state.session_id,
-         emitter_id: state.emitter_id,
-         namespace: state.namespace,
-         continuation_blocked: Continuations.pending(Continuations.refresh(state))
-       }, state}
+       {:ok,
+        %{
+          status: state.status,
+          persistence: ServerPersistence.snapshot(state),
+          session_id: state.session_id,
+          emitter_id: state.emitter_id,
+          namespace: state.namespace,
+          continuation_blocked: Continuations.pending(Continuations.refresh(state))
+        }}, state}
 
   def handle_call(:checkpoint, _from, state) do
     {reply, state} = RuntimeCheckpoint.retry(state, &Snapshot.new/1)

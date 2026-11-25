@@ -1,5 +1,6 @@
 defmodule ExAgent.SessionFSMContractTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.Session
   alias ExAgent.Session.{Participant, Snapshot, TurnPolicy}
 
@@ -68,11 +69,11 @@ defmodule ExAgent.SessionFSMContractTest do
       assert {:ok, "a"} = Session.start(session)
       assert :ok = Session.pause(session)
       assert :ok = Session.leave(session, "a")
-      assert Session.current(session) == nil
-      assert Session.status(session) == :paused
+      assert Session.current(session) == {:ok, nil}
+      assert Session.status(session) == {:ok, :paused}
       assert {:error, :paused} = Session.end_turn(session, "b")
       assert :ok = Session.resume(session)
-      assert Session.current(session) == "b"
+      assert Session.current(session) == {:ok, "b"}
       assert {:ok, "c"} = Session.end_turn(session, "b")
     end
 
@@ -80,7 +81,7 @@ defmodule ExAgent.SessionFSMContractTest do
       session = session(unquote(policy))
       assert {:ok, "a"} = Session.start(session)
       for id <- ["a", "b", "c", "a"], do: assert({:ok, _} = Session.end_turn(session, id))
-      assert Session.current(session) == "b"
+      assert Session.current(session) == {:ok, "b"}
       assert :ok = Session.leave(session, "a")
       assert {:ok, "c"} = Session.end_turn(session, "b")
     end
@@ -124,7 +125,7 @@ defmodule ExAgent.SessionFSMContractTest do
     for id <- ["s", "a", "s", "b", "s", "c", "s", "a", "s"],
         do: assert({:ok, _} = Session.end_turn(session, id))
 
-    assert Session.current(session) == "b"
+    assert Session.current(session) == {:ok, "b"}
     assert :ok = Session.leave(session, "a")
     assert {:ok, "s"} = Session.end_turn(session, "b")
     assert {:ok, "c"} = Session.end_turn(session, "s")
@@ -135,7 +136,7 @@ defmodule ExAgent.SessionFSMContractTest do
     assert :ok = Session.join(session, id: "b", ref: :old)
     assert :ok = Session.join(session, id: "b", ref: :new, metadata: %{color: "blue"})
     assert :sys.get_state(session).policy_state.joins == 1
-    assert Enum.find(Session.participants(session), &(&1.id == "b")).ref == :new
+    assert Enum.find(read_ok!(Session.participants(session)), &(&1.id == "b")).ref == :new
     assert {:error, :participant_kind_mismatch} = Session.join(session, id: "b", kind: :agent)
     assert :ok = Session.leave(session, "b")
     assert :sys.get_state(session).policy_state.ids == ["a"]
@@ -164,9 +165,9 @@ defmodule ExAgent.SessionFSMContractTest do
     assert {:ok, "a"} = Session.start(session)
     assert :ok = Session.pause(session)
     assert :ok = Session.leave(session, "a")
-    assert Session.status(session) == :paused
+    assert Session.status(session) == {:ok, :paused}
     assert :ok = Session.resume(session)
-    assert Session.status(session) == :done
+    assert Session.status(session) == {:ok, :done}
     assert {:error, {:not_running, :done}} = Session.join(session, id: "new")
     assert :ok = Session.close(session)
     assert {:error, {:not_running, :closed}} = Session.join(session, id: "new")
@@ -218,7 +219,7 @@ defmodule ExAgent.SessionFSMContractTest do
     assert {:ok, "a"} = Session.start(first)
     GenServer.stop(first)
     {:ok, second} = Session.start_link(opts)
-    assert Session.current(second) == "a"
+    assert Session.current(second) == {:ok, "a"}
     assert {:ok, "a"} = Session.end_turn(second, "a")
     GenServer.stop(second)
     ExAgent.Store.delete_session_snapshot({ExAgent.Store.ETS, ExAgent.Store.ETS}, id)
@@ -241,11 +242,11 @@ defmodule ExAgent.SessionFSMContractTest do
     assert {:ok, first} = Session.start_link(opts)
     assert {:ok, "s"} = Session.start(first)
     assert {:ok, "observer"} = Session.handoff(first, "observer")
-    assert %{persistence: %{status: :confirmed}} = Session.health(first)
+    assert {:ok, %{persistence: %{status: :confirmed}}} = Session.health(first)
     GenServer.stop(first)
 
     assert {:ok, restored} = Session.start_link(opts)
-    assert Session.current(restored) == "observer"
+    assert Session.current(restored) == {:ok, "observer"}
     assert {:ok, "a"} = Session.end_turn(restored, "observer")
     GenServer.stop(restored)
   end

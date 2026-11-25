@@ -10,6 +10,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Capability | Configuration | Boundary |
 |---|---|---|
 | Image results from function tools | `result_mode: :multimodal`, return `{:content, parts}` | OpenAI Responses, Anthropic Messages and Gemini 3+ with image input. [Tool example](tools-and-output.md#return-an-image-to-the-model) |
+| Runtime reads and chat history | Server and Session queries with `timeout:`, `Server.history_page/2` and generated LiveView | Revision-aware bounded pages. Output-guarded live chat shows accepted finals. [Phoenix integration](recipes/framework-integrations.md#liveview-events-and-reconnect) |
 | Correct a live run | `Server.steer_run/3` or `:on_steering` and `Steering.correct/2` | FIFO at a fresh model step. Volatile roots and explicitly addressed children. [Runtime guide](runtime-and-events.md#correct-a-live-run) |
 | Installation diagnostics | `mix exagent.doctor --model provider:model --json` | Local catalogue and current VM. Live endpoint behavior stays unverified. [Troubleshooting](troubleshooting.md#inspect-an-installation) |
 | Executable approval tutorial | Open `examples/durable_approval.livemd` from the source checkout | CI runs its scripted review, resume and duplicate delivery. The ETS record lasts for the life of its table owner. [Durability](durability-and-approvals.md) |

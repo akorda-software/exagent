@@ -1,5 +1,6 @@
 defmodule ExAgent.ServerRunOptionsTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{Event, Message, Models.Test, Permissions, PubSub, Server, Tool}
   alias ExAgent.Message.Part
@@ -30,7 +31,7 @@ defmodule ExAgent.ServerRunOptionsTest do
       :sys.resume(server)
     end
 
-    assert [] = Server.history(server)
+    assert {:ok, []} = Server.history(server)
     refute_received :called
     assert {:ok, %{output: "ok"}} = Server.chat(server, "valid", timeout: 4_294_967_295)
     assert_received :called
@@ -46,7 +47,7 @@ defmodule ExAgent.ServerRunOptionsTest do
       Server.chat(server, "invalid", message_history: raw)
     end
 
-    assert Server.history(server) == first.messages
+    assert Server.history(server) == {:ok, first.messages}
     assert {:ok, next} = Server.chat(server, "continue", message_history: nil)
     assert next.output == "second"
     assert next.messages == first.messages ++ next.new_messages
@@ -190,7 +191,7 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     assert {:ok, first} = Server.send_message(server, "block")
     assert_receive {:blocked, worker}, 1000
-    before = Map.take(Server.health(server), [:pending, :pending_bytes])
+    before = Map.take(read_ok!(Server.health(server)), [:pending, :pending_bytes])
 
     assert_raise ArgumentError, "run options must be a keyword list", fn ->
       Server.send_message(server, "invalid", [{"deadline", 0}])
@@ -213,7 +214,7 @@ defmodule ExAgent.ServerRunOptionsTest do
 
     assert {:error, {:invalid_prompt_part, 0}} = Server.steer(server, [%{type: :video}])
     assert before == %{pending: 0, pending_bytes: 0}
-    assert Map.take(Server.health(server), [:pending, :pending_bytes]) == before
+    assert Map.take(read_ok!(Server.health(server)), [:pending, :pending_bytes]) == before
     assert {:ok, queued} = Server.send_message(server, "queued", permissions: deny)
     assert {:ok, steered} = Server.steer(server, "steered", permissions: deny)
     send(worker, :go)
@@ -227,7 +228,7 @@ defmodule ExAgent.ServerRunOptionsTest do
     assert finished == [first, steered, queued]
 
     prompts =
-      for %Message.Request{parts: parts} <- Server.history(server),
+      for %Message.Request{parts: parts} <- read_ok!(Server.history(server)),
           %Part.User{content: prompt} <- parts,
           do: prompt
 
@@ -235,7 +236,7 @@ defmodule ExAgent.ServerRunOptionsTest do
     refute_received :executed
 
     returns =
-      for %Message.Request{parts: parts} <- Server.history(server),
+      for %Message.Request{parts: parts} <- read_ok!(Server.history(server)),
           %Part.ToolReturn{} = part <- parts,
           do: part.content
 
@@ -286,7 +287,7 @@ defmodule ExAgent.ServerRunOptionsTest do
       assert_raise ArgumentError, ~r/^invalid run option :/, request
     end
 
-    assert Server.health(server).status == :idle
+    assert read_ok!(Server.health(server)).status == :idle
     refute_received :unexpected_model_request
   end
 
@@ -342,7 +343,7 @@ defmodule ExAgent.ServerRunOptionsTest do
                    end
     end
 
-    assert Server.history(server) == []
+    assert Server.history(server) == {:ok, []}
     assert {:ok, first} = Server.chat(server, "first")
     assert %Message.Request{parts: [%Part.System{}, %Part.User{}]} = hd(first.messages)
     assert_receive {:exagent_event, %Event{type: :run_started, run_id: id}}

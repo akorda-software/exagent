@@ -244,7 +244,7 @@ defmodule ExAgent.FrameworkScenarios do
 
       {:ok, result} = Server.chat(server, "read", definition.opts ++ [estimate_cost: estimator])
       observed = counts(counter)
-      %{persistence: persistence} = Server.health(server)
+      {:ok, %{persistence: persistence}} = Server.health(server)
       {:ok, snapshot} = Store.ETS.load_agent_snapshot(table, id)
       {:ok, saved_history} = ExAgent.Server.Snapshot.messages(snapshot)
       raw_history = Jason.decode!(snapshot.message_history)
@@ -254,7 +254,7 @@ defmodule ExAgent.FrameworkScenarios do
             do: call
 
       [%Part.ToolCall{args: saved_answer, tool_call_id: saved_call_id}] = final_calls
-      history = Server.history(server)
+      {:ok, history} = Server.history(server)
       stop(server)
 
       {:ok, restored} =
@@ -262,7 +262,8 @@ defmodule ExAgent.FrameworkScenarios do
 
       restored_exact =
         try do
-          Server.history(restored) == history and Server.usage(restored) == result.usage and
+          Server.history(restored) == {:ok, history} and
+            Server.usage(restored) == {:ok, result.usage} and
             counts(counter) == observed
         after
           stop(restored)
@@ -365,7 +366,7 @@ defmodule ExAgent.FrameworkScenarios do
       :ok = Server.checkpoint(server)
       :ok = Server.checkpoint(server)
       after_retry = counts(counter)
-      history = Server.history(server)
+      {:ok, history} = Server.history(server)
       stop(server)
 
       # A trusted fresh model template is supplied explicitly: restore reloads
@@ -389,8 +390,8 @@ defmodule ExAgent.FrameworkScenarios do
             Enum.flat_map(0..(child_reports - 1), &[{&1, 3, 2}, {&1, 3, 2}])
 
         snapshot = %{
-          history_preserved: Server.history(restored) == history,
-          usage_preserved: Server.usage(restored) == partial.usage,
+          history_preserved: Server.history(restored) == {:ok, history},
+          usage_preserved: Server.usage(restored) == {:ok, partial.usage},
           observed: counts(counter),
           receipt: :ets.lookup(receipt, "operation-1"),
           saves: :atomics.get(saves, 1)

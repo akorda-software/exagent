@@ -44,7 +44,7 @@ defmodule ExAgent.SessionColdRestoreTest do
     assert :code.is_loaded(ColdSessionPolicy) == false
 
     assert {:ok, session} = start(ColdSessionPolicy)
-    assert Session.current(session) == "a"
+    assert Session.current(session) == {:ok, "a"}
     assert :code.is_loaded(ColdSessionPolicy) != false
     GenServer.stop(session)
     refute_received :unexpected_save

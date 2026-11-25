@@ -2,6 +2,7 @@ Code.require_file("../../../examples/flow_pipeline.exs", __DIR__)
 
 defmodule ExAgent.Observability.OpenTelemetryTest do
   use ExUnit.Case, async: false
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   require Record
   Record.defrecordp(:span, Record.extract(:span, from_lib: "opentelemetry/include/otel_span.hrl"))
 
@@ -461,7 +462,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       assert checkpoint.end_time <= run.end_time
     end
 
-    assert Server.health(server).status == :idle
+    assert read_ok!(Server.health(server)).status == :idle
     assert clean_process_context?(server)
     assert {:ok, snapshot} = ExAgent.Store.load_agent_snapshot(ExAgent.Store.normalize(:ets), id)
     refute inspect(snapshot) =~ "OpenTelemetry"
@@ -568,8 +569,8 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert Map.delete(first, :saved_at) == Map.delete(second, :saved_at)
     assert %DateTime{} = first.saved_at
     assert %DateTime{} = second.saved_at
-    assert Server.history(server) == result.messages
-    assert Server.usage(server) == result.usage
+    assert Server.history(server) == {:ok, result.messages}
+    assert Server.usage(server) == {:ok, result.usage}
     refute_receive :checkpoint_model_called
     spans = collect(2)
     [retry] = kind(spans, :checkpoint)

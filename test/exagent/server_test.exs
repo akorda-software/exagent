@@ -1,6 +1,7 @@
 defmodule ExAgent.ServerTest do
   # Each case owns its Server; shared supervisors/Registry only provide services.
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{Event, Models.Test, PubSub, Server}
 
@@ -60,11 +61,11 @@ defmodule ExAgent.ServerTest do
       assert {:ok, %{output: "hello"}} = Server.chat(server, "msg one")
       assert {:ok, %{output: "world"}} = Server.chat(server, "msg two")
 
-      history = Server.history(server)
+      {:ok, history} = Server.history(server)
       # req(instructions+user) · resp · req(user) · resp
       assert length(history) == 4
 
-      usage = Server.usage(server)
+      {:ok, usage} = Server.usage(server)
       assert usage.input_tokens > 0 and usage.output_tokens > 0
     end
 
@@ -75,7 +76,7 @@ defmodule ExAgent.ServerTest do
       Server.chat(server, "first")
       Server.chat(server, "second")
 
-      [%ExAgent.Message.Request{} = first_req | rest] = Server.history(server)
+      [%ExAgent.Message.Request{} = first_req | rest] = read_ok!(Server.history(server))
 
       # First request carries the system instruction.
       assert Enum.any?(first_req.parts, &match?(%ExAgent.Message.Part.System{}, &1))
@@ -121,7 +122,7 @@ defmodule ExAgent.ServerTest do
 
       assert_receive {:model_waiting, worker}, 1000
       assert {:error, :result_unconfirmed} = Task.await(caller)
-      assert %{status: :running} = Server.health(server)
+      assert {:ok, %{status: :running}} = Server.health(server)
       send(worker, :release_model)
 
       assert_receive {:exagent_event,
@@ -132,7 +133,7 @@ defmodule ExAgent.ServerTest do
                       }},
                      1000
 
-      assert %{status: :idle} = Server.health(server)
+      assert {:ok, %{status: :idle}} = Server.health(server)
       refute_received {:exagent_event, %Event{type: :run_finished, request_id: ^request_id}}
     end
   end
@@ -223,7 +224,7 @@ defmodule ExAgent.ServerTest do
                  Server.send_message(server, "invalid", request_id: id)
       end
 
-      assert Server.history(server) == []
+      assert Server.history(server) == {:ok, []}
       refute_received {:exagent_event, _}
 
       for id <- [String.duplicate("é", 256), "注文-7", nil, false] do
@@ -278,7 +279,7 @@ defmodule ExAgent.ServerTest do
                      500
 
       # The server must be idle again immediately.
-      assert %{status: :idle} = Server.health(server)
+      assert {:ok, %{status: :idle}} = Server.health(server)
     end
   end
 
@@ -346,7 +347,7 @@ defmodule ExAgent.ServerTest do
       assert ["hold", saved_text, [%{"type" => "text", "text" => saved_part}]] =
                for(
                  %ExAgent.Message.Part.User{content: content} <-
-                   ExAgent.Message.parts(Server.history(server)),
+                   ExAgent.Message.parts(read_ok!(Server.history(server))),
                  do: content
                )
 
@@ -398,7 +399,7 @@ defmodule ExAgent.ServerTest do
       assert {:error, :invalid_request_id} =
                Server.steer(server, "invalid", request_id: make_ref())
 
-      assert %{pending: 0, pending_bytes: 0} = Server.health(server)
+      assert {:ok, %{pending: 0, pending_bytes: 0}} = Server.health(server)
 
       assert {:ok, rear_id} = Server.send_message(server, "rear-2")
       assert {:ok, front_id} = Server.steer(server, "front")
@@ -423,7 +424,7 @@ defmodule ExAgent.ServerTest do
       assert rear_seq < front_seq
       refute_received {:exagent_event, %Event{type: :server_request_queued}}
 
-      health = Server.health(server)
+      {:ok, health} = Server.health(server)
       assert health.pending == 2
       assert is_binary(front_id)
       send(worker, :release_model)
@@ -505,7 +506,7 @@ defmodule ExAgent.ServerTest do
 
     test "health/1 reports status and pending depth" do
       {:ok, server} = start_server(model: %Test{label: "x"})
-      assert %{status: :idle, pending: 0} = Server.health(server)
+      assert {:ok, %{status: :idle, pending: 0}} = Server.health(server)
     end
   end
 
@@ -544,7 +545,7 @@ defmodule ExAgent.ServerTest do
   end
 
   defp buffered_until_finished(server, request_id, attempts \\ 200) do
-    {:ok, events, _cursor} = Server.events_since(server, nil)
+    {:ok, %{items: events, cursor: _cursor}} = Server.events_since(server, nil)
 
     cond do
       Enum.any?(events, &match?(%Event{type: :run_finished, request_id: ^request_id}, &1)) ->

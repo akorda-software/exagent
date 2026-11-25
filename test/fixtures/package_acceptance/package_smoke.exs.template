@@ -107,19 +107,19 @@ defmodule PackageAcceptance.Scenario do
 
     try do
       assert {:ok, %{output: "persisted answer"} = result} = ExAgent.Server.chat(server, "persist once")
-      assert %{persistence: %{status: :confirmed, revision: 1}} = ExAgent.Server.health(server)
+      assert {:ok, %{persistence: %{status: :confirmed, revision: 1}}} = ExAgent.Server.health(server)
       assert :ok = ExAgent.Server.checkpoint(server)
       assert {:ok, snapshot} = ExAgent.Store.ETS.load_agent_snapshot(ExAgent.Store.ETS, id)
       assert snapshot.revision == 1
-      history = ExAgent.Server.history(server)
+      {:ok, history} = ExAgent.Server.history(server)
       GenServer.stop(server)
       {:ok, restored} = ExAgent.Server.start_link(agent: agent, agent_id: id, store: :ets)
 
       try do
-        assert ExAgent.Server.history(restored) == history
+        assert ExAgent.Server.history(restored) == {:ok, history}
 
-        assert %{persistence: %{status: :confirmed, revision: 1}} =
-                  ExAgent.Server.health(restored)
+        assert {:ok, %{persistence: %{status: :confirmed, revision: 1}}} =
+                 ExAgent.Server.health(restored)
         result
       after
         GenServer.stop(restored)

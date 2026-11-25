@@ -246,7 +246,9 @@ defmodule ExAgent.Test.ConversationCluster do
 
   @doc "The user prompts of a Server's history, in order."
   def prompts(server) do
-    for %ExAgent.Message.Request{parts: parts} <- Server.history(server),
+    {:ok, messages} = Server.history(server)
+
+    for %ExAgent.Message.Request{parts: parts} <- messages,
         %ExAgent.Message.Part.User{content: content} <- parts,
         do: content
   end

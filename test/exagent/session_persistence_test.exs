@@ -7,6 +7,7 @@ defmodule ExAgent.SessionPersistenceTest do
   """
 
   use ExUnit.Case, async: false
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{Session, Store}
   alias ExAgent.Session.{Participant, Snapshot}
@@ -103,7 +104,7 @@ defmodule ExAgent.SessionPersistenceTest do
       assert :ok = Session.join(first, id: "new")
       assert {:ok, "w"} = Session.end_turn(first, "s")
       assert :ok = Session.leave(first, "w")
-      assert Session.current(first) == "s"
+      assert Session.current(first) == {:ok, "s"}
       GenServer.stop(first)
 
       # The saved roster and rotation own the next turn after restart.
@@ -130,7 +131,7 @@ defmodule ExAgent.SessionPersistenceTest do
 
         assert {:ok, "x"} = Session.start(first)
         assert {:ok, _, "y"} = Session.take_turn(first, "x", fn _ -> {:ok, %{"count" => 1}} end)
-        %{session_id: id, emitter_id: first_emitter} = Session.health(first)
+        {:ok, %{session_id: id, emitter_id: first_emitter}} = Session.health(first)
         assert "session_" <> _ = id
         assert :ok = Session.leave(first, "x")
         assert :ok = Session.join(first, id: "z")
@@ -139,14 +140,14 @@ defmodule ExAgent.SessionPersistenceTest do
         assert child == {:exagent_session, id}
         :ok = Supervisor.terminate_child(supervisor, child)
         {:ok, replacement} = Supervisor.restart_child(supervisor, child)
-        assert Session.status(replacement) == :running
-        assert Session.current(replacement) == "y"
-        assert Session.read_state(replacement) == %{"count" => 1}
-        assert %{session_id: ^id, emitter_id: next_emitter} = Session.health(replacement)
+        assert Session.status(replacement) == {:ok, :running}
+        assert Session.current(replacement) == {:ok, "y"}
+        assert Session.read_state(replacement) == {:ok, %{"count" => 1}}
+        assert {:ok, %{session_id: ^id, emitter_id: next_emitter}} = Session.health(replacement)
         refute next_emitter == first_emitter
 
         assert [^survivor, %Participant{id: "z", kind: :human, ref: nil}] =
-                 Enum.sort_by(Session.participants(replacement), & &1.id)
+                 Enum.sort_by(read_ok!(Session.participants(replacement)), & &1.id)
 
         assert {:ok, ^saved} = Store.load_session_snapshot(opts[:store], id)
         assert {:ok, "z"} = Session.end_turn(replacement, "y")
@@ -184,16 +185,16 @@ defmodule ExAgent.SessionPersistenceTest do
         )
 
       # shared_state restored (atom keys → strings via JSON; x's log survived).
-      assert Session.read_state(b)["log"] == ["x"]
+      assert read_ok!(Session.read_state(b))["log"] == ["x"]
       # Turn position restored: it's y's turn now.
-      assert Session.current(b) == "y"
-      assert Session.status(b) == :running
+      assert Session.current(b) == {:ok, "y"}
+      assert Session.status(b) == {:ok, :running}
 
       # It keeps playing from where it left off.
       assert {:ok, _, "x"} =
                Session.take_turn(b, "y", fn s -> {:ok, %{s | "log" => ["y" | s["log"]]}} end)
 
-      assert Session.read_state(b)["log"] == ["y", "x"]
+      assert read_ok!(Session.read_state(b))["log"] == ["y", "x"]
 
       GenServer.stop(b)
     end
@@ -211,7 +212,7 @@ defmodule ExAgent.SessionPersistenceTest do
           store: :ets
         )
 
-      assert Session.read_state(session).log == []
+      assert read_ok!(Session.read_state(session)).log == []
       assert {:ok, "a"} = Session.start(session)
 
       GenServer.stop(session)
@@ -244,8 +245,8 @@ defmodule ExAgent.SessionPersistenceTest do
         assert {:error, :invalid_participants} = Session.join(session, id: invalid_id)
       end
 
-      assert [%Participant{id: 10}] = Session.participants(session)
-      assert %{persistence: %{status: :confirmed, revision: 1}} = Session.health(session)
+      assert {:ok, [%Participant{id: 10}]} = Session.participants(session)
+      assert {:ok, %{persistence: %{status: :confirmed, revision: 1}}} = Session.health(session)
       assert :ok = Session.checkpoint(session)
       assert {:ok, ^snapshot} = Store.load_session_snapshot(@ets, id)
 
@@ -254,7 +255,7 @@ defmodule ExAgent.SessionPersistenceTest do
       GenServer.stop(session)
 
       {:ok, restored} = Session.start_link(opts)
-      assert Session.current(restored) == "edición"
+      assert Session.current(restored) == {:ok, "edición"}
       assert {:ok, 10} = Session.end_turn(restored, "edición")
       GenServer.stop(restored)
 
@@ -294,7 +295,7 @@ defmodule ExAgent.SessionPersistenceTest do
           store: :ets
         )
 
-      [p] = Session.participants(b)
+      {:ok, [p]} = Session.participants(b)
       assert p.id == "p"
       assert p.ref == new_ref
 

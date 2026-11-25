@@ -1,5 +1,6 @@
 defmodule ExAgent.ReqLLMEnvelopeTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, Tool}
   alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
@@ -971,7 +972,7 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
     bytes = ExAgent.Server.Snapshot.serialize(snapshot)
     assert bytes =~ "exagent.arguments/1"
     refute bytes =~ "synthetic"
-    history = Server.history(server)
+    {:ok, history} = Server.history(server)
     assert :ok = stop_supervised(:envelope_server)
 
     restored =
@@ -981,13 +982,13 @@ defmodule ExAgent.ReqLLMEnvelopeTest do
 
     :ok = ExAgent.Test.ReqTransport.allow(restored)
 
-    assert Server.history(restored) == history
+    assert Server.history(restored) == {:ok, history}
     assert {:ok, second} = Server.chat(restored, "second")
     assert second.request_count == 1
     assert {:ok, third} = Server.chat(restored, "third")
     assert third.request_count == 1
     assert_receive {:compacted, _}
     refute_receive {:effect, _, _, _}, 0
-    assert Enum.take(Server.history(restored), length(history)) == history
+    assert Enum.take(read_ok!(Server.history(restored)), length(history)) == history
   end
 end

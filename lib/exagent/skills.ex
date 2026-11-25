@@ -241,7 +241,7 @@ defmodule ExAgent.Skills do
   its most recent load.
 
   Useful to show which skills a conversation used, for example
-  `ExAgent.Skills.loaded(ExAgent.Server.history(server))`.
+  `{:ok, messages} = ExAgent.Server.history(server)` and `ExAgent.Skills.loaded(messages)`.
   """
   @spec loaded([ExAgent.Message.t()]) :: [String.t()]
   def loaded(messages) when is_list(messages) do

@@ -736,8 +736,10 @@ La integración Phoenix recomendada es el chat generado, propiedad del host;
 `gen-live` verifica la app y PostgreSQL con Models.Test. Para runs sin Server
 se conserva la receta `job_dispatch.ex`.
 
-El chat generado proyecta el texto del usuario y las partes Text del asistente
-al montar y al finalizar. Si pierde el ACK de admisión, conserva el request_id
+El chat generado usa `history_page/2` al montar, avanzar y pedir filas anteriores.
+La revisión local cambia al reemplazar el prefijo, reiniciar o resetear. Con
+guardrail de salida, la vista muestra progreso y el valor final aceptado; la
+respuesta cruda puede diferir tras los validadores. Si pierde el ACK de admisión, conserva el request_id
 y bloquea otro envío hasta recibir un evento de esa petición, conversación y
 emisor. Se suscribe al topic del id canónico de la fila, no al parámetro de la
 URL. Denegar sin motivo registra el mensaje por defecto. El instalador arranca
@@ -829,8 +831,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   `resume/2` (requieren `continuation:`; `:continuation_not_configured`, `{:continuation_not_ready, state}`).
   Los controles de IO aceptan solo `:timeout` (5 s; `:infinity` en `checkpoint/2`); `resume/2` nunca
   sobrescribe el `request_id` del run.
-  Lecturas: `history/1`, `usage/1` y `health/1` (`status pending pending_bytes persistence agent_id
-  emitter_id namespace continuation …`) propagan exits; `continuation/1` devuelve `:unavailable`.
+  Las lecturas de Server y Session devuelven `{:ok, valor}` y aceptan `timeout:`
+  (5 s). Ausencia, caída o plazo devuelven `{:error, :unavailable}`. Las consultas
+  de continuación y cursor mantienen los errores de dominio.
 - *Server: estados.* `:idle → :running → :idle | :paused | :blocked`; `:reset_required` solo tras restaurar
   un batch abierto. Con `:paused`, `:blocked` o `:reset_required`, `chat` y `set_model` devuelven
   `{:error, :continuation_pending}` y la cola no avanza; `reset` también en `:paused` y `:blocked`.
@@ -895,7 +898,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     esa proyección por defecto y ofrece un redactor explícito propio.
   - Backlog: `Event.cursor/1` (`"emitter_id:seq"`) y `Event.after?/2`. El Server guarda los últimos eventos
     en `event_buffer` (por cuenta y por `external_size`; un evento mayor que `max_bytes` no se guarda) y
-    `events_since/2` devuelve `{:ok, events, cursor}` sin hueco frente a los vivos, o
+    `events_since/2` devuelve `{:ok, %{items: events, cursor: cursor}}` sin hueco frente a los vivos, o
     `{:error, {:cursor_expired, actual}}` si el cursor es de otro emisor, adelantado o más viejo que el
     buffer. La entrega al buffer y a PubSub es síncrona dentro del callback del Server.
 - *Topics.* Con namespace nil: `"exagent:agent:<id>"` y `"exagent:session:<id>"`. Con namespace:
@@ -987,7 +990,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 
 **Límites conocidos.**
 - El replay de eventos se limita al buffer acotado de la encarnación del Server (`events_since/2`); Session no tiene buffer ni log durable (3.x). No hay replay de la cola ni una API para listar o cancelar una petición encolada concreta.
-- Las lecturas (`history`, `health`, `read_state`…) propagan exits (5 s).
+- La evidencia de salida aceptada de un Server vivo es local y acotada. Tras restaurar un snapshot, la vista con guardrail oculta respuestas históricas sin esa evidencia.
 - Un Store síncrono puede agotar la espera de los controles (`:timeout`, 5 s por defecto) mientras la operación termina.
 - Las cotas de bytes se miden tras materializar el término del llamante; no protegen el buzón.
 - `seq` y `emitter_id` no autentican ni ordenan entre reinicios.
@@ -1713,6 +1716,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Reescribir la respuesta del modelo eludiría los controles de tools. Un registro global mezclaría pruebas concurrentes. Un resultado simulado en lugar de un hijo durable eliminaría la evidencia del hijo.
 - **Impacto y migración.** Opción explícita. Para usarla, el host aporta callbacks de prueba, Store aislado y política versionada propia. Las cassettes y los registros publicados conservan sus formatos.
 - **Evidencia.** `strict_tool_fixture_test.exs` comprueba por contador el aislamiento en record/replay, stream, aprobación/reanudación, delegación y hojas de Composition/Flow.
+
+### 2026-11-25 — Lecturas de runtime y transcript paginado con salida aceptada
+
+- **Problema.** Un lector podía salir por `:noproc`; el chat copiaba toda la historia y exponía candidatos antes de la revisión.
+- **Decisión.** Resultado etiquetado y plazo en las lecturas de Server y Session. Ventanas por posición y bytes con revisión del prefijo y cursor de eventos atómico. El chat usa una proyección que muestra solo salidas finales aceptadas cuando hay un guardrail de salida.
+- **Alternativas.** El número de mensajes no detecta reemplazos del mismo tamaño. Ocultar solo los deltas deja expuestas respuestas intermedias y valores previos al validador.
+- **Impacto y migración.** Adaptar patrones de lectura, replay y vistas generadas. La evidencia de salida aceptada vive en el propietario y caduca al reiniciarlo; no hay cambio de snapshot.
+- **Evidencia.** `server_history_page_test.exs`, pruebas de HTML del chat generado y `history_remount_probe.exs` cubren desaparición, plazo, paginación y remonte.
 
 ### 2026-11-25 — Progreso y aprobación en el POST de MCP
 

@@ -48,6 +48,10 @@ defmodule ExAgent.InstallTest do
           {path <> ".source", text}
         end
 
+      show = Map.fetch!(files, "lib/chat_host_web/chat_live/show.ex.source")
+      assert show =~ "Server.history_page("
+      refute show =~ "Server.history("
+      refute show =~ "new_messages:"
       assert map_size(files) >= 12
 
       if System.get_env("EXAGENT_UPDATE_GOLDEN") == "1" do

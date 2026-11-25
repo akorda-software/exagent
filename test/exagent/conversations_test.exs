@@ -1,5 +1,6 @@
 defmodule ExAgent.ConversationsTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.{Conversations, Event, PubSub, Runtime, Server}
   alias ExAgent.Models.Test
   @name __MODULE__.Chats
@@ -49,13 +50,13 @@ defmodule ExAgent.ConversationsTest do
     assert [ok: {:ok, pid}] = owners
     assert pid == GenServer.whereis(Conversations.via(@name, key))
     assert {:ok, _} = Server.chat(pid, "first")
-    history = Server.history(pid)
+    {:ok, history} = Server.history(pid)
     ref = Process.monitor(pid)
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^ref, _, _, :killed}
     assert Conversations.whereis(@name, key) == nil
     assert {:ok, restored} = Conversations.ensure(@name, key, create: false)
-    assert Server.history(restored) == history
+    assert Server.history(restored) == {:ok, history}
     ref = Process.monitor(restored)
 
     :ok =
@@ -83,7 +84,7 @@ defmodule ExAgent.ConversationsTest do
 
     Task.await(poller)
     assert {:ok, next} = Conversations.ensure(@name, key)
-    assert Server.history(next) == history
+    assert Server.history(next) == {:ok, history}
     assert :ok = Conversations.stop(@name, key)
     assert {:error, :not_found} = Conversations.stop(@name, key)
   end
@@ -135,7 +136,7 @@ defmodule ExAgent.ConversationsTest do
 
     {:ok, first} = Conversations.ensure(@name, key)
 
-    assert [] ==
+    assert {:ok, []} ==
              Conversations.call(@name, key, fn pid ->
                send(owner, {:invoked, pid})
                if pid == first, do: GenServer.stop(pid)
@@ -168,7 +169,7 @@ defmodule ExAgent.ConversationsTest do
     # The idle timer reads a request that reached the mailbox before it.
     key = manager(context, %Test{}, idle_timeout: 100)
     {:ok, pid} = Conversations.ensure(@name, key)
-    emitter = Server.health(pid).emitter_id
+    emitter = read_ok!(Server.health(pid)).emitter_id
 
     :ok =
       PubSub.subscribe({ExAgent.PubSub.Local, []}, Event.agent_topic(elem(key, 1), elem(key, 0)))
@@ -225,7 +226,8 @@ defmodule ExAgent.ConversationsTest do
     end
 
     assert_receive {:exagent_event, %Event{type: :server_stopped, payload: %{reason: :stopped}}}
-    assert is_list(Task.await(reader))
+    assert {:ok, history} = Task.await(reader)
+    assert is_list(history)
     assert {:ok, "c"} = Task.await(sender)
     assert_receive {:model, worker}
     assert Conversations.whereis(@name, key) not in [nil, pid]

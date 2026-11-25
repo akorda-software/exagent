@@ -291,7 +291,7 @@ defmodule DocumentationProbe do
     session = Keyword.fetch!(bindings, :session)
 
     try do
-      assert %{notes: ["Draft ready"]} = ExAgent.Session.read_state(session)
+      assert {:ok, %{notes: ["Draft ready"]}} = ExAgent.Session.read_state(session)
       clean!(diagnostics)
     after
       GenServer.stop(session)
@@ -472,7 +472,10 @@ defmodule DocumentationProbe do
                    1000
 
     assert {:error, :run_not_active} = cancel.(run_id)
-    assert %{pending: 0, pending_bytes: 0, namespace: ^namespace} = ExAgent.Server.health(server)
+
+    assert {:ok, %{pending: 0, pending_bytes: 0, namespace: ^namespace}} =
+             ExAgent.Server.health(server)
+
     GenServer.stop(server)
 
     :ok =

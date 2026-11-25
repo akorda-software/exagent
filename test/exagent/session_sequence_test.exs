@@ -1,5 +1,6 @@
 defmodule ExAgent.SessionSequenceTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   @moduletag :capture_log
 
   alias ExAgent.{CheckpointError, Session}
@@ -92,15 +93,15 @@ defmodule ExAgent.SessionSequenceTest do
                %{"changed" => true}
              end)
 
-    assert Session.health(session).persistence.status == :unconfirmed
+    assert read_ok!(Session.health(session)).persistence.status == :unconfirmed
     assert %{bytes: ^first, attempts: [^first], changes: 1} = Agent.get(store, & &1)
     :atomics.put(version, 1, 1)
     assert :ok = Session.checkpoint(session)
-    assert %{status: :confirmed, revision: 2} = Session.health(session).persistence
+    assert %{status: :confirmed, revision: 2} = read_ok!(Session.health(session)).persistence
     assert %{attempts: [^first, _], changes: 1} = Agent.get(store, & &1)
     GenServer.stop(session)
     restored = start_supervised!({Session, opts})
-    assert Session.read_state(restored) == %{"changed" => true}
+    assert Session.read_state(restored) == {:ok, %{"changed" => true}}
   end
 
   for seed <- [8_013, 28_042, 61_009] do
@@ -184,9 +185,9 @@ defmodule ExAgent.SessionSequenceTest do
         {Session, session_id: "codec-sequence", policy: CodecPolicy, store: {ByteStore, store}}
       )
 
-    assert Session.current(session) == "a"
+    assert Session.current(session) == {:ok, "a"}
     assert :ok = Session.pause(session)
-    assert %{persistence: %{revision: 5, status: :confirmed}} = Session.health(session)
+    assert {:ok, %{persistence: %{revision: 5, status: :confirmed}}} = Session.health(session)
     assert length(Agent.get(store, & &1.attempts)) == 1
   end
 
@@ -229,8 +230,8 @@ defmodule ExAgent.SessionSequenceTest do
         {Session, session_id: "codec-sequence", policy: CodecPolicy, store: {ByteStore, store}}
       )
 
-    assert Session.read_state(session) == %{"n" => 12}
-    assert Session.current(session) == "a"
+    assert Session.read_state(session) == {:ok, %{"n" => 12}}
+    assert Session.current(session) == {:ok, "a"}
     assert :ok = Session.checkpoint(session)
     assert Agent.get(store, & &1.bytes) == bytes
     assert Agent.get(store, & &1.attempts) == []
@@ -504,12 +505,12 @@ defmodule ExAgent.SessionSequenceTest do
 
   defp assert_state(session, store, expected, trace \\ :final) do
     label = inspect(trace)
-    assert Session.status(session) == expected.status, label
-    assert Session.current(session) == expected.actor, label
-    assert Session.read_state(session) == %{"n" => expected.n}, label
-    roster = Map.new(Session.participants(session), &{&1.id, {&1.ref, &1.metadata}})
+    assert Session.status(session) == {:ok, expected.status}, label
+    assert Session.current(session) == {:ok, expected.actor}, label
+    assert Session.read_state(session) == {:ok, %{"n" => expected.n}}, label
+    roster = Map.new(read_ok!(Session.participants(session)), &{&1.id, {&1.ref, &1.metadata}})
     assert roster == expected.roster, label
-    health = Session.health(session).persistence
+    health = read_ok!(Session.health(session)).persistence
     assert health.revision == expected.revision, label
     assert health.status == if(expected.dirty, do: :unconfirmed, else: :confirmed), label
     observed = Agent.get(store, & &1)

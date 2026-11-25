@@ -1,5 +1,6 @@
 defmodule ExAgent.ServerPayloadLimitsTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.{Event, Message, Server}
   alias ExAgent.Models.Test
 
@@ -48,19 +49,19 @@ defmodule ExAgent.ServerPayloadLimitsTest do
     # This is a readiness barrier, not a 100ms latency contract under async load.
     assert_receive {:ready, _}, 1000
     assert {:ok, "queued"} = Server.send_message(server, "queued", opts)
-    assert %{pending: 1, pending_bytes: ^bytes} = Server.health(server)
+    assert {:ok, %{pending: 1, pending_bytes: ^bytes}} = Server.health(server)
     assert {:error, :queue_full} = Server.steer(server, "queued", opts)
     assert :ok = Server.abort(server)
     assert_receive {:ready, worker}
-    assert %{pending: 0, pending_bytes: 0} = Server.health(server)
+    assert {:ok, %{pending: 0, pending_bytes: 0}} = Server.health(server)
     send(worker, :release)
     terminal("queued")
-    assert %{pending: 0, pending_bytes: 0, status: :idle} = Server.health(server)
+    assert {:ok, %{pending: 0, pending_bytes: 0, status: :idle}} = Server.health(server)
     short = server(%Test{script: [blocked(owner)]}, max_pending_bytes: bytes - 1)
     assert {:ok, _} = Server.send_message(short, "first")
     assert_receive {:ready, _}
     assert {:error, :queue_full} = Server.send_message(short, "queued", opts)
-    assert %{pending_bytes: 0} = Server.health(short)
+    assert {:ok, %{pending_bytes: 0}} = Server.health(short)
     assert :ok = Server.abort(short)
   end
 
@@ -87,12 +88,12 @@ defmodule ExAgent.ServerPayloadLimitsTest do
                deadline: System.monotonic_time(:millisecond) - 1
              )
 
-    assert Server.health(server).pending_bytes > 0
+    assert read_ok!(Server.health(server)).pending_bytes > 0
     send(worker, :release)
     event = terminal("expired")
     assert event.type == :run_failed
     refute_receive :unexpected_io, 20
-    assert %{pending_bytes: 0, pending: 0, status: :idle} = Server.health(server)
+    assert {:ok, %{pending_bytes: 0, pending: 0, status: :idle}} = Server.health(server)
   end
 
   test "history threshold is exact and current input is checked again before queued IO" do
@@ -124,7 +125,7 @@ defmodule ExAgent.ServerPayloadLimitsTest do
     # R3.4 now includes the current prompt/instructions in H. Exact prior history
     # is admitted by Server, but cannot be enlarged; it stays intact on failure.
     assert %Event{type: :run_failed} = terminal("first")
-    assert Server.history(exact) == history
+    assert Server.history(exact) == {:ok, history}
     refute_receive {:ready, _}, 20
 
     growing = server(model, max_history_bytes: 10_000)
@@ -143,9 +144,9 @@ defmodule ExAgent.ServerPayloadLimitsTest do
     send(worker, :release)
     assert %Event{type: :run_failed} = terminal("second")
     refute_receive :unexpected_io, 20
-    assert %{pending_bytes: 0} = Server.health(growing)
-    assert :erlang.external_size(Server.history(growing)) <= 10_000
-    assert length(Server.history(growing)) == 3
+    assert {:ok, %{pending_bytes: 0}} = Server.health(growing)
+    assert :erlang.external_size(read_ok!(Server.history(growing))) <= 10_000
+    assert length(read_ok!(Server.history(growing))) == 3
     below = server(%Test{}, max_history_bytes: bytes - 1)
 
     assert {:error, {:history_too_large, %{bytes: ^bytes}}} =

@@ -1,5 +1,6 @@
 defmodule ExAgent.Store.PostgresTest do
   use ExUnit.Case, async: false
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   # The repo is started once in test_helper.exs; the whole module is skipped
   # (:postgres excluded) when Postgres isn't available.
@@ -330,7 +331,7 @@ defmodule ExAgent.Store.PostgresTest do
 
       assert {:ok, _} = ExAgent.Server.chat(name, "turn one")
       assert {:ok, _} = ExAgent.Server.chat(name, "turn two")
-      assert length(ExAgent.Server.history(name)) == 4
+      assert length(read_ok!(ExAgent.Server.history(name))) == 4
 
       monitor = Process.monitor(pid)
       Process.exit(pid, :kill)
@@ -338,7 +339,7 @@ defmodule ExAgent.Store.PostgresTest do
       assert wait_for_restart(name, pid)
 
       assert Process.whereis(name) != pid
-      assert length(ExAgent.Server.history(name)) == 4
+      assert length(read_ok!(ExAgent.Server.history(name))) == 4
     end
   end
 
@@ -370,7 +371,7 @@ defmodule ExAgent.Store.PostgresTest do
 
   defp restart_ready?(name) do
     try do
-      %{status: _} = ExAgent.Server.health(name)
+      {:ok, %{status: _}} = ExAgent.Server.health(name)
       true
     rescue
       _ -> false

@@ -51,8 +51,8 @@ defmodule ExAgent.Server do
   sent. `{:error, {:delivery_unconfirmed, request_id}}` means a submission was
   sent without an admission reply; the id was generated before sending.
   `{:error, :result_unconfirmed}` means a request was sent and its effect may
-  have happened. Other exits from the reads `history/1`, `usage/1` and
-  `health/1` propagate.
+  have happened. Reads return `{:ok, value}` or `{:error, :unavailable}` on
+  loss of the owner or timeout (default 5000 ms). Cursor and Store errors retain their reasons.
 
   ## Events
 
@@ -95,7 +95,7 @@ defmodule ExAgent.Server do
   alias ExAgent.Continuation.Checkpoint
   alias ExAgent.Message.Usage
   alias ExAgent.Options
-  alias ExAgent.Server.Snapshot
+  alias ExAgent.Server.{HistoryPage, Snapshot}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
   @start_options ~w(agent agent_id name store pubsub namespace metadata max_pending
@@ -118,7 +118,9 @@ defmodule ExAgent.Server do
     defstruct agent: nil,
               model: nil,
               history: [],
+              history_index: nil,
               guarded_history?: false,
+              output_guarded?: false,
               usage: Usage.sum([]),
               status: :idle,
               current: nil,
@@ -342,8 +344,40 @@ defmodule ExAgent.Server do
     ServerCall.call(server, {:activity, {:set_model, model}}, timeout, :result_unconfirmed)
   end
 
-  def history(server), do: GenServer.call(server, :history)
-  def usage(server), do: GenServer.call(server, :usage)
+  @doc "Read history from the Server with an optional caller timeout."
+  @spec history(GenServer.server(), keyword()) ::
+          {:ok, [ExAgent.Message.t()]} | {:error, :unavailable}
+  def history(server, opts \\ []), do: read(server, :history, opts)
+
+  @doc """
+  Read the newest window, or the window ending just before a returned `:before`
+  cursor. Supply the last page’s `:head` as `:since` to fetch just the newest
+  changes within the window. If its start exceeds the old count, reload the
+  window. Items are chronological. `:start` is the first zero-based offset,
+  `:total` the current count and `:revision` stays valid across appends. Reset,
+  replacement or owner restart expires previous cursors with `{:error, :cursor_expired}`.
+
+  `:limit` defaults to 40 (1..1024) and `:max_bytes` to 65536 (64..67108864).
+  The byte limit covers the uncompressed ETF items list. An item too large
+  for an empty page becomes `:omitted` at its original position.
+
+  `:projection` defaults to `:messages`. With `:visible_text` each item is
+  display text, nil (hidden) or `:omitted`. For an output-guarded agent only
+  successful final output is eligible as assistant text. The owner remembers
+  these values up to `:max_history_bytes` in UTF-8 bytes, evicting oldest first.
+  After restart, historical assistant text without acceptance evidence is hidden.
+  The page also reports the owner, event cursor and status at the same instant.
+  """
+  @spec history_page(GenServer.server(), keyword()) ::
+          {:ok, map()} | {:error, :unavailable | :cursor_expired}
+  def history_page(server, opts \\ []) do
+    {timeout, options} = HistoryPage.options!(opts)
+    ServerCall.read(server, {:history_page, options}, timeout)
+  end
+
+  @doc "Read usage from the Server with an optional caller timeout."
+  @spec usage(GenServer.server(), keyword()) :: {:ok, Usage.t()} | {:error, :unavailable}
+  def usage(server, opts \\ []), do: read(server, :usage, opts)
 
   @doc "Keep this Server active while the attached process lives (up to 1024 distinct pids)."
   def attach(server, pid) when is_pid(pid), do: GenServer.call(server, {:attach, pid})
@@ -352,24 +386,25 @@ defmodule ExAgent.Server do
   def detach(server, pid) when is_pid(pid), do: GenServer.call(server, {:detach, pid})
 
   @doc "Report the server's agent ID, namespace, emitter, queue and persistence status."
-  def health(server), do: GenServer.call(server, :health)
+  @spec health(GenServer.server(), keyword()) :: {:ok, map()} | {:error, :unavailable}
+  def health(server, opts \\ []), do: read(server, :health, opts)
 
   @doc """
   Replay the buffered events published after `cursor` (`ExAgent.Event.cursor/1`).
 
-  Returns `{:ok, events, cursor}` with the events in `seq` order and the
+  Returns `{:ok, %{items: events, cursor: cursor}}` with the events in `seq` order and the
   cursor of the last event published, so a consumer that has seen `cursor`
   misses nothing between them. A `nil` cursor returns every buffered event.
   A cursor of another emitter (the Server restarted), one ahead of the Server
   or one older than the buffer returns `{:error, {:cursor_expired, current}}`
   with the current cursor: read `history/1` again. Returns `{:error,
-  :unavailable}` if the Server does not reply in 5 seconds. A malformed cursor
+  :unavailable}` if the Server does not reply within `:timeout` (5000 ms by default). A malformed cursor
   raises `ArgumentError` in the caller.
   """
-  @spec events_since(GenServer.server(), Event.cursor() | nil) ::
-          {:ok, [Event.t()], Event.cursor()}
+  @spec events_since(GenServer.server(), Event.cursor() | nil, keyword()) ::
+          {:ok, %{items: [Event.t()], cursor: Event.cursor()}}
           | {:error, {:cursor_expired, Event.cursor()} | :unavailable}
-  def events_since(server, cursor) do
+  def events_since(server, cursor, opts \\ []) do
     parsed =
       case cursor do
         nil -> nil
@@ -377,15 +412,15 @@ defmodule ExAgent.Server do
       end
 
     if parsed == :error, do: raise(ArgumentError, "invalid event cursor")
-    ServerCall.call(server, {:events_since, parsed}, 5_000, :unavailable)
+    read(server, {:events_since, parsed}, opts)
   end
 
   @doc """
   Query the persisted continuation independently of PubSub delivery.
   Returns `{:error, :unavailable}` if the Server does not reply.
   """
-  def continuation(server),
-    do: ServerCall.call(server, :continuation, 5_000, :unavailable)
+  @spec continuation(GenServer.server(), keyword()) :: {:ok, map()} | {:error, term()}
+  def continuation(server, opts \\ []), do: read(server, :continuation, opts)
 
   @doc """
   Read the review inbox of the Server's continuation: the
@@ -393,7 +428,8 @@ defmodule ExAgent.Server do
   items of `ExAgent.Continuation.pending/2`, read from one revision.
   Returns `{:error, :unavailable}` if the Server does not reply.
   """
-  def pending(server), do: ServerCall.call(server, :pending, 5_000, :unavailable)
+  @spec pending(GenServer.server(), keyword()) :: {:ok, list()} | {:error, term()}
+  def pending(server, opts \\ []), do: read(server, :pending, opts)
 
   @doc """
   Persist a host-authorized decision without resuming the run.
@@ -495,6 +531,9 @@ defmodule ExAgent.Server do
         reply
     end
   end
+
+  defp read(server, request, opts),
+    do: ServerCall.read(server, request, control_timeout!(opts, 5_000))
 
   defp control_timeout!(opts, default) do
     unless Keyword.keyword?(opts),
@@ -647,6 +686,8 @@ defmodule ExAgent.Server do
          :ok <- ExAgent.Retention.check(restored.usage, ExAgent.Retention.usage_bytes(), :usage) do
       :ok = ExAgent.Runtime.Index.register(:server, prepared.namespace, id)
 
+      guards = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
+
       {:ok,
        %State{
          agent: agent,
@@ -654,7 +695,9 @@ defmodule ExAgent.Server do
          agent_id: id,
          namespace: prepared.namespace,
          history: restored.history,
-         guarded_history?: ExAgent.Run.Capabilities.guardrails!(agent.capabilities) != [],
+         history_index: HistoryPage.new(restored.history),
+         guarded_history?: guards != [],
+         output_guarded?: Enum.any?(guards, &(&1.stage == :output)),
          usage: restored.usage,
          revision: restored.revision,
          snapshot_fence: Map.get(restored, :snapshot_fence, :absent),
@@ -764,8 +807,11 @@ defmodule ExAgent.Server do
     {:reply, reply, state}
   end
 
-  def handle_call(:history, _from, state), do: {:reply, state.history, state}
-  def handle_call(:usage, _from, state), do: {:reply, state.usage, state}
+  def handle_call({:history_page, opts}, _from, state),
+    do: {:reply, HistoryPage.read(state, opts), state}
+
+  def handle_call(:history, _from, state), do: {:reply, {:ok, state.history}, state}
+  def handle_call(:usage, _from, state), do: {:reply, {:ok, state.usage}, state}
 
   def handle_call(
         {:continuation_writer, run_id, token, writer},
@@ -782,16 +828,17 @@ defmodule ExAgent.Server do
 
   def handle_call(:health, _from, state) do
     {:reply,
-     %{
-       status: state.status,
-       pending: :queue.len(state.pending),
-       pending_bytes: state.pending_bytes,
-       persistence: persistence(state),
-       agent_id: state.agent_id,
-       emitter_id: state.emitter_id,
-       namespace: state.namespace,
-       continuation: state.continuation_reference
-     }, state}
+     {:ok,
+      %{
+        status: state.status,
+        pending: :queue.len(state.pending),
+        pending_bytes: state.pending_bytes,
+        persistence: persistence(state),
+        agent_id: state.agent_id,
+        emitter_id: state.emitter_id,
+        namespace: state.namespace,
+        continuation: state.continuation_reference
+      }}, state}
   end
 
   def handle_call({:events_since, cursor}, _from, state),
@@ -1125,7 +1172,8 @@ defmodule ExAgent.Server do
         stop_superseded(state)
 
       {:error, :not_found} ->
-        {:reply, :ok, %{state | history: [], usage: Usage.sum([])}}
+        {:reply, :ok,
+         %{state | history: [], history_index: HistoryPage.new([]), usage: Usage.sum([])}}
 
       {:ok, %{"execution" => %{"state" => terminal}} = record, state}
       when terminal in ~w(completed denied expired cancelled) ->
@@ -1155,7 +1203,8 @@ defmodule ExAgent.Server do
           :ok ->
             case ExAgent.Continuation.retry_checkpoint(state.store, token) do
               {:ok, %{record: saved}} ->
-                {:reply, :ok, drain(state_from_record(state, saved))}
+                {:reply, :ok,
+                 drain(state_from_record(%{state | history_index: HistoryPage.new([])}, saved))}
 
               {:error, reason} ->
                 error = checkpoint_error(token, reason)
@@ -1182,7 +1231,7 @@ defmodule ExAgent.Server do
   end
 
   def handle_call(:reset, _from, state) do
-    state = %{state | history: [], usage: Usage.sum([])}
+    state = %{state | history: [], history_index: HistoryPage.new([]), usage: Usage.sum([])}
     {result, state} = RuntimeCheckpoint.commit(state, :agent, :ok, &snapshot/1)
     snapshot_reply(result, state)
   end
@@ -1515,6 +1564,7 @@ defmodule ExAgent.Server do
       end
 
     {outcome, state, status} = apply_run_outcome(state, outcome, observation_source)
+    state = HistoryPage.accept(state, outcome)
     state = activity(reconcile.(%{state | current: nil, status: status}))
 
     Observability.run_result(cur.observation, outcome, observation_source)
@@ -1741,10 +1791,11 @@ defmodule ExAgent.Server do
       )
       |> ExAgent.Retention.usage()
 
+    state = HistoryPage.update(state, reusable_history(state, progress, outcome))
+
     state = %{
       state
-      | history: reusable_history(state, progress, outcome),
-        model: Map.get(progress, :model, state.model),
+      | model: Map.get(progress, :model, state.model),
         usage: usage
     }
 
@@ -1900,10 +1951,11 @@ defmodule ExAgent.Server do
   defp state_from_record(state, record) do
     case restore_record(record, state.continuation_config, state.agent) do
       {:ok, restored} ->
+        state = HistoryPage.update(state, restored.history)
+
         %{
           state
-          | history: restored.history,
-            usage: restored.usage,
+          | usage: restored.usage,
             model: restored.model,
             revision: restored.revision,
             snapshot_fence: restored.snapshot_fence,
@@ -2250,9 +2302,7 @@ defmodule ExAgent.Server do
   end
 
   defp events_since_reply(state, cursor) do
-    with {:ok, page} <- ExAgent.Event.Buffer.page(state, cursor, state.event_count) do
-      {:ok, page.items, page.cursor}
-    end
+    ExAgent.Event.Buffer.page(state, cursor, state.event_count)
   end
 
   @impl true

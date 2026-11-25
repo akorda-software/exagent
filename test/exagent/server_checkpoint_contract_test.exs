@@ -1,5 +1,6 @@
 defmodule ExAgent.ServerCheckpointContractTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   @moduletag :capture_log
   alias ExAgent.{CheckpointError, Event, Message, PubSub, RunError, Server, Session, Store, Tool}
   alias ExAgent.Models.Test
@@ -169,7 +170,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
                Server.chat(server, "go")
 
       assert_receive :model_called
-      assert length(Server.history(server)) == 2
+      assert length(read_ok!(Server.history(server))) == 2
 
       assert %{
                persistence: %{
@@ -178,7 +179,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
                  revision: 1,
                  error: %{type: :checkpoint, operation: :agent, revision: 1}
                }
-             } = Server.health(server)
+             } = read_ok!(Server.health(server))
 
       assert {:error, :checkpoint_pending} = Server.chat(server, "do not repeat")
       assert {:error, :checkpoint_pending} = Server.reset(server)
@@ -186,7 +187,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
       mode(store, :ok)
       assert :ok = Server.checkpoint(server)
       assert :ok = Server.checkpoint(server)
-      assert %{persistence: %{status: :confirmed, revision: 1}} = Server.health(server)
+      assert {:ok, %{persistence: %{status: :confirmed, revision: 1}}} = Server.health(server)
       [first, retry] = Agent.get(store, & &1.attempts)
       assert retry == first
       refute_receive :model_called
@@ -219,7 +220,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
     assert_receive {:exagent_event, %Event{type: :run_failed, request_id: ^first}}
 
     assert %{status: :idle, pending: 1, persistence: %{status: :unconfirmed}} =
-             Server.health(server)
+             read_ok!(Server.health(server))
 
     mode(store, :ok)
     assert :ok = Server.checkpoint(server)
@@ -229,7 +230,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
       refute_receive {:exagent_event, %Event{type: ^type, request_id: ^first}}
     end
 
-    assert length(Server.history(server)) == 4
+    assert length(read_ok!(Server.history(server))) == 4
   end
 
   test "tool progress survives model failure, checkpoint and restart" do
@@ -262,16 +263,21 @@ defmodule ExAgent.ServerCheckpointContractTest do
 
     assert {:error, %RunError{partial: partial}} = Server.chat(server, "record")
     assert_receive :effect
-    assert Enum.any?(Message.parts(Server.history(server)), &match?(%Part.ToolReturn{}, &1))
-    assert Server.usage(server).input_tokens == partial.usage.input_tokens
+
+    assert Enum.any?(
+             Message.parts(read_ok!(Server.history(server))),
+             &match?(%Part.ToolReturn{}, &1)
+           )
+
+    assert read_ok!(Server.usage(server)).input_tokens == partial.usage.input_tokens
     assert :sys.get_state(server).model == partial.model
     GenServer.stop(server)
 
     {:ok, restored} =
       Server.start_link([agent: ExAgent.new(model: %Test{}), agent_id: id] ++ opts(store))
 
-    assert Server.history(restored) == partial.messages
-    assert Server.usage(restored).input_tokens > 0
+    assert Server.history(restored) == {:ok, partial.messages}
+    assert read_ok!(Server.usage(restored)).input_tokens > 0
     GenServer.stop(restored)
     refute_receive :effect
   end
@@ -295,7 +301,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
     assert payload.output == "complete"
     assert payload.usage["details"]["cached_tokens"] == 2
     refute Map.has_key?(payload, :model)
-    assert Server.usage(server).details["cached_tokens"] == 2
+    assert read_ok!(Server.usage(server)).details["cached_tokens"] == 2
     [snapshot] = Agent.get(store, & &1.attempts)
     assert snapshot.usage["details"]["cached_tokens"] == 2
     assert is_binary(Jason.encode!(payload))
@@ -325,8 +331,8 @@ defmodule ExAgent.ServerCheckpointContractTest do
              end)
 
     assert_receive :changed
-    assert Session.current(session) == "b"
-    assert Session.read_state(session) == %{"n" => 1}
+    assert Session.current(session) == {:ok, "b"}
+    assert Session.read_state(session) == {:ok, %{"n" => 1}}
     attempts = Agent.get(store, & &1.attempts)
     assert length(attempts) == before + 1
     assert List.last(attempts).current == "b"
@@ -451,7 +457,7 @@ defmodule ExAgent.ServerCheckpointContractTest do
         unquote(if winner == :completion, do: :run_finished, else: :server_request_cancelled)
 
       assert_receive {:exagent_event, %Event{type: ^expected, request_id: ^request_id}}
-      assert %{status: :idle} = Server.health(server)
+      assert {:ok, %{status: :idle}} = Server.health(server)
 
       for type <- [:run_finished, :run_failed, :server_request_cancelled] do
         refute_receive {:exagent_event, %Event{type: ^type, request_id: ^request_id}}
@@ -603,12 +609,12 @@ defmodule ExAgent.ServerCheckpointContractTest do
     assert {:error, %CheckpointError{result: {:ok, "observer"}}} =
              Session.handoff(first, "observer")
 
-    assert Session.current(first) == "observer"
+    assert Session.current(first) == {:ok, "observer"}
     mode(store, :ok)
     assert :ok = Session.checkpoint(first)
     GenServer.stop(first)
     assert {:ok, restored} = Session.start_link(options)
-    assert Session.current(restored) == "observer"
+    assert Session.current(restored) == {:ok, "observer"}
     assert {:ok, "a"} = Session.end_turn(restored, "observer")
     GenServer.stop(restored)
   end

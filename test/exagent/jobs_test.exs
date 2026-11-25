@@ -1072,7 +1072,7 @@ defmodule ExAgent.JobsTest do
     assert_receive {:ready, worker}
     assert {:ok, ^running} = Jobs.wait(store, id, 0)
     assert {:error, :job_running} = Jobs.notify_server(server, running)
-    assert ExAgent.Server.history(server) == []
+    assert ExAgent.Server.history(server) == {:ok, []}
     progress = Jobs.notification(running)
     assert progress =~ "is running."
     refute progress =~ "Error"
@@ -1082,13 +1082,13 @@ defmodule ExAgent.JobsTest do
     assert {:ok, %Job{status: :succeeded} = finished} = Jobs.wait(store, id, 1_000)
     assert :ok = Jobs.notify_server(server, finished)
     assert_receive {:exagent_event, %ExAgent.Event{type: :run_finished, request_id: ^id}}, 2_000
-    history = ExAgent.Server.history(server)
+    {:ok, history} = ExAgent.Server.history(server)
     notices = for %Part.User{content: text} <- Message.parts(history), do: text
     assert [notice] = notices
     assert notice =~ "<job_output>\nreceipt\n</job_output>"
 
     assert {:error, :job_running} = Jobs.notify_server(server, running)
-    assert ExAgent.Server.history(server) == history
+    assert ExAgent.Server.history(server) == {:ok, history}
     refute_received {:exagent_event, %ExAgent.Event{type: :run_finished, request_id: ^id}}
   end
 

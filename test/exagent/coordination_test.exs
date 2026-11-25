@@ -229,9 +229,9 @@ defmodule ExAgent.CoordinationTest do
 
     test "transfers control to the target, skipping the normal order", %{session: session} do
       # Round-robin starts at "a"; hand off directly to "c".
-      assert Session.current(session) == "a"
+      assert Session.current(session) == {:ok, "a"}
       assert {:ok, "c"} = Session.handoff(session, "c")
-      assert Session.current(session) == "c"
+      assert Session.current(session) == {:ok, "c"}
 
       # "b" is NOT current now (we handed control to "c"), so it can't act yet.
       assert {:error, :not_your_turn} =

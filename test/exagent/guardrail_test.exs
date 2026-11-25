@@ -71,10 +71,10 @@ defmodule ExAgent.GuardrailTest do
     assert {:ok, %{messages: accepted}} = Server.chat(server, "accepted")
     assert {:error, %RunError{partial: p}} = Server.chat(server, "draft")
     assert [%Request{parts: [%Part.User{content: "draft"}]}] = p.new_messages
-    assert Server.history(server) == accepted
+    assert Server.history(server) == {:ok, accepted}
     assert :ok = stop_supervised(:chat)
     restored = start_supervised!({Server, opts}, id: :chat)
-    assert Server.history(restored) == accepted
+    assert Server.history(restored) == {:ok, accepted}
     assert {:ok, %{messages: continued}} = Server.chat(restored, "continue")
     assert Enum.take(continued, length(accepted)) == accepted
     assert length(continued) == length(accepted) + 2
@@ -455,7 +455,7 @@ defmodule ExAgent.GuardrailTest do
 
     server = start_supervised!({ExAgent.Server, agent: parent})
     assert {:error, %RunError{}} = ExAgent.Server.chat(server, "ask")
-    assert ExAgent.Server.history(server) == []
+    assert ExAgent.Server.history(server) == {:ok, []}
   end
 
   defp refs,

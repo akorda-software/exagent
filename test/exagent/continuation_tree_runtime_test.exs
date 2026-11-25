@@ -1,5 +1,6 @@
 defmodule ExAgent.ContinuationTreeRuntimeTest do
   use ExUnit.Case, async: false
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{
     Continuation,
@@ -80,7 +81,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
                     %Event{type: :run_paused, request_id: ^request_id, run_id: run_id}},
                    2_000
 
-    assert Server.health(server).status == :paused
+    assert read_ok!(Server.health(server)).status == :paused
     {:ok, %{status: :pending, record: record}} = Server.continuation(server)
     assert map_size(record["execution"]["progress"]["runtime"]["children"]) == 1
     assert_receive {:effect, "sibling"}
@@ -88,7 +89,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     refute_receive {:exagent_event, %Event{type: :run_finished}}
     assert {:error, :continuation_pending} = Server.reset(server)
     assert {:ok, _} = Server.send_message(server, "queued")
-    assert Server.health(server).pending == 1
+    assert read_ok!(Server.health(server)).pending == 1
     {:ok, _} = ExAgent.Test.Review.server_decide(server, :approve, decision(record))
 
     assert {:ok, %{status: :succeeded, run_id: ^run_id, request_count: 4, tool_calls: 3}} =
@@ -108,8 +109,8 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     assert_receive {:exagent_event, %Event{type: :run_finished, payload: %{output: "queued"}}},
                    2_000
 
-    assert Server.health(server).status == :idle
-    assert Server.usage(server).input_tokens == 5
+    assert read_ok!(Server.health(server)).status == :idle
+    assert read_ok!(Server.usage(server)).input_tokens == 5
     refute_receive {:effect, _}
   end
 
@@ -134,9 +135,9 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
              Session.take_turn(session, "worker", fn _ -> Server.chat(server, "first") end)
 
     assert %{continuation_blocked: %{participant_id: "worker", reason: :result_not_final}} =
-             Session.health(session)
+             read_ok!(Session.health(session))
 
-    assert Session.read_state(session) == %{"count" => 0}
+    assert Session.read_state(session) == {:ok, %{"count" => 0}}
     assert {:error, :continuation_pending} = Session.end_turn(session, "worker")
     assert_receive {:model, :root, 0}
     assert_receive {:model, :child, 0}
@@ -146,7 +147,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     {:ok, server} = Server.start_link(server_options(store, self()))
     {:ok, session} = Session.start_link(opts)
     assert {:ok, %{status: :pending}} = Session.continuation(session, "worker")
-    assert Server.health(server).status == :paused
+    assert read_ok!(Server.health(server)).status == :paused
     refute_receive {:model, _, _}
     refute_receive {:effect, _}
     assert :ok = Session.pause(session)
@@ -172,7 +173,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
                flunk("duplicate turn")
              end)
 
-    assert Session.read_state(session) == %{"count" => 1}
+    assert Session.read_state(session) == {:ok, %{"count" => 1}}
     refute_receive {:effect, _}
     GenServer.stop(session)
     GenServer.stop(server)
@@ -245,15 +246,15 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
         |> Keyword.put(:authorize, fn :host, _, _ -> {:ok, "human"} end)
 
       assert {:ok, _} = ExAgent.Test.Review.server_decide(server, action, command)
-      assert Server.health(server).status == :reset_required
-      assert Server.health(server).pending == 1
+      assert read_ok!(Server.health(server)).status == :reset_required
+      assert read_ok!(Server.health(server)).pending == 1
       assert {:error, :continuation_pending} = Server.chat(server, "blocked")
       refute_receive {:effect, "child-effect"}
       refute_receive {:model, :root, 1}
       GenServer.stop(server)
       {:ok, server} = Server.start_link(opts)
-      assert Server.health(server).status == :reset_required
-      assert Server.health(server).pending == 0
+      assert read_ok!(Server.health(server)).status == :reset_required
+      assert read_ok!(Server.health(server)).pending == 0
       assert :ok = Server.reset(server)
       assert {:ok, %{output: "root done"}} = Server.chat(server, "new explicit run")
       assert_receive {:model, :root, 1}

@@ -1,5 +1,6 @@
 defmodule ExAgent.ContinuationSessionTest do
   use ExUnit.Case, async: false
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.{Permissions, Server, Session, Store, Tool}
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Session.Participant
@@ -122,10 +123,10 @@ defmodule ExAgent.ContinuationSessionTest do
     {:ok, %{reference: ref}} = Session.continuation(session, "worker")
     {:ok, _, _} = Session.complete_turn(session, "worker", ref, fn _ -> %{"count" => 1} end)
     assert {:error, :continuation_binding_retained} = Session.leave(session, "worker")
-    assert [%Participant{id: "worker"}] = Session.participants(session)
+    assert {:ok, [%Participant{id: "worker"}]} = Session.participants(session)
     GenServer.stop(session)
     {:ok, restored} = Session.start_link(ctx.opts)
-    assert Session.read_state(restored) == %{"count" => 1}
+    assert Session.read_state(restored) == {:ok, %{"count" => 1}}
 
     assert {:error, :invalid_session_continuation_reference} =
              Session.complete_turn(restored, "worker", ref, fn _ ->
@@ -141,7 +142,7 @@ defmodule ExAgent.ContinuationSessionTest do
 
     assert {:error, :not_found} = Server.continuation(ctx.server)
     assert :ok = Session.leave(restored, "worker")
-    assert Session.participants(restored) == []
+    assert Session.participants(restored) == {:ok, []}
     {:ok, snapshot} = Store.load_session_snapshot(ctx.store, "session")
     assert snapshot.continuations == []
     GenServer.stop(restored)
@@ -153,8 +154,8 @@ defmodule ExAgent.ContinuationSessionTest do
         |> Keyword.put(:continuations, %{})
       )
 
-    assert Session.read_state(empty) == %{"count" => 1}
-    assert Session.participants(empty) == []
+    assert Session.read_state(empty) == {:ok, %{"count" => 1}}
+    assert Session.participants(empty) == {:ok, []}
     refute_receive :effect
     GenServer.stop(empty)
   end
@@ -174,13 +175,13 @@ defmodule ExAgent.ContinuationSessionTest do
     assert {:error, :continuation_pending} = Session.end_turn(session, "worker")
 
     assert %{continuation_blocked: %{participant_id: "worker", reason: :result_not_final}} =
-             Session.health(session)
+             read_ok!(Session.health(session))
 
     {:ok, %{witness: witness_a}} = Session.continuation(session, "worker")
     assert is_map(witness_a)
     assert :ok = Session.reconcile_turn(session, "worker", witness_a)
-    assert Session.read_state(session) == %{"count" => 1}
-    assert Session.current(session) == "worker"
+    assert Session.read_state(session) == {:ok, %{"count" => 1}}
+    assert Session.current(session) == {:ok, "worker"}
 
     assert {:error, :invalid_session_continuation_reference} =
              Session.complete_turn(session, "worker", ref, fn _ -> flunk("consumed callback") end)
@@ -203,13 +204,13 @@ defmodule ExAgent.ContinuationSessionTest do
     {:ok, restored} = Session.start_link(ctx.opts)
 
     assert {:error, :continuation_pending} = Session.end_turn(restored, "worker")
-    assert %{continuation_blocked: %{reason: :result_not_final}} = Session.health(restored)
+    assert {:ok, %{continuation_blocked: %{reason: :result_not_final}}} = Session.health(restored)
 
     {:ok, %{witness: restored_witness}} = Session.continuation(restored, "worker")
     assert restored_witness == witness_b
     assert :ok = Session.reconcile_turn(restored, "worker", restored_witness)
-    assert Session.current(restored) == "worker"
-    assert Session.read_state(restored) == %{"count" => 1}
+    assert Session.current(restored) == {:ok, "worker"}
+    assert Session.read_state(restored) == {:ok, %{"count" => 1}}
     refute_receive :effect
     GenServer.stop(restored)
   end
@@ -233,8 +234,8 @@ defmodule ExAgent.ContinuationSessionTest do
 
     assert {:error, :checkpoint_pending} = Session.end_turn(session, "worker")
     assert :ok = Session.checkpoint(session)
-    assert Session.current(session) == "worker"
-    assert Session.read_state(session) == %{"count" => 1}
+    assert Session.current(session) == {:ok, "worker"}
+    assert Session.read_state(session) == {:ok, %{"count" => 1}}
     GenServer.stop(session)
     {:ok, restored} = Session.start_link(opts)
 
@@ -314,8 +315,8 @@ defmodule ExAgent.ContinuationSessionTest do
                Server.chat(ctx.server, "go", permissions: Permissions.new!(default: :ask))
              end)
 
-    assert Session.read_state(session) == %{"count" => 0}
-    assert Session.current(session) == "worker"
+    assert Session.read_state(session) == {:ok, %{"count" => 0}}
+    assert Session.current(session) == {:ok, "worker"}
     assert {:ok, %{status: :pending}} = Session.continuation(session, "worker")
     {:ok, %{witness: pending_witness}} = Session.continuation(session, "worker")
 
@@ -326,7 +327,7 @@ defmodule ExAgent.ContinuationSessionTest do
     assert {:error, :continuation_pending} = Session.handoff(session, "worker")
     assert {:error, :continuation_pending} = Session.leave(session, "worker")
     assert :ok = Session.pause(session)
-    assert Session.status(session) == :paused
+    assert Session.status(session) == {:ok, :paused}
     assert :ok = Session.resume(session)
     approve(ctx.server)
     assert_receive :effect
@@ -342,7 +343,7 @@ defmodule ExAgent.ContinuationSessionTest do
     assert length(snapshot.continuations) == 1
     GenServer.stop(session)
     {:ok, restored} = Session.start_link(ctx.opts)
-    assert Session.read_state(restored) == %{"count" => 1}
+    assert Session.read_state(restored) == {:ok, %{"count" => 1}}
     assert :ok = Server.reset(ctx.server)
     {:ok, %{reference: reset_ref}} = Session.continuation(restored, "worker")
     assert reset_ref["revision"] > ref["revision"]
@@ -370,7 +371,7 @@ defmodule ExAgent.ContinuationSessionTest do
 
     {:ok, restored} = Session.start_link(ctx.opts)
     assert {:error, :continuation_pending} = Session.end_turn(restored, "worker")
-    assert Session.read_state(restored) == %{"count" => 0}
+    assert Session.read_state(restored) == {:ok, %{"count" => 0}}
     refute_receive :effect
     GenServer.stop(restored)
   end
@@ -399,7 +400,7 @@ defmodule ExAgent.ContinuationSessionTest do
     assert :ok = Server.reset(ctx.server)
     send(callback, :release)
     assert {:error, :continuation_changed_during_callback} = Task.await(task)
-    assert Session.read_state(session) == %{"count" => 0}
+    assert Session.read_state(session) == {:ok, %{"count" => 0}}
     assert {:error, :continuation_pending} = Session.end_turn(session, "worker")
     refute_receive {:calculating, _}
     GenServer.stop(session)
@@ -429,7 +430,7 @@ defmodule ExAgent.ContinuationSessionTest do
     end
 
     refute_receive :bad_callback
-    assert Session.read_state(session) == %{"count" => 0}
+    assert Session.read_state(session) == {:ok, %{"count" => 0}}
     GenServer.stop(session)
   end
 
@@ -458,13 +459,13 @@ defmodule ExAgent.ContinuationSessionTest do
                end)
 
       assert_receive :calculated
-      assert Session.read_state(session) == %{"count" => 1}
+      assert Session.read_state(session) == {:ok, %{"count" => 1}}
       assert {:error, :checkpoint_pending} = Session.end_turn(session, "worker")
       assert :ok = Session.checkpoint(session)
       refute_receive :calculated
       GenServer.stop(session)
       {:ok, restored} = Session.start_link(opts)
-      assert Session.read_state(restored) == %{"count" => 1}
+      assert Session.read_state(restored) == {:ok, %{"count" => 1}}
 
       assert {:error, :invalid_session_continuation_reference} =
                Session.complete_turn(restored, "worker", ref, fn _ ->
@@ -490,7 +491,7 @@ defmodule ExAgent.ContinuationSessionTest do
     assert {:ok, _} = Server.chat(ctx.server, "go")
     assert_receive :effect
     assert {:ok, %{reference: ref}} = Session.continuation(session, "worker")
-    revision = Session.health(session).persistence.revision + 1
+    revision = read_ok!(Session.health(session)).persistence.revision + 1
 
     owner = self()
 
@@ -507,8 +508,11 @@ defmodule ExAgent.ContinuationSessionTest do
     assert_receive :calculated
 
     restored = start_supervised!({Session, opts})
-    assert %{persistence: %{status: :confirmed, revision: ^revision}} = Session.health(restored)
-    assert Session.read_state(restored) == %{"count" => 1}
+
+    assert {:ok, %{persistence: %{status: :confirmed, revision: ^revision}}} =
+             Session.health(restored)
+
+    assert Session.read_state(restored) == {:ok, %{"count" => 1}}
 
     assert {:error, :invalid_session_continuation_reference} =
              Session.complete_turn(restored, "worker", ref, change)
@@ -579,7 +583,7 @@ defmodule ExAgent.ContinuationSessionTest do
       refute ExAgent.Message.to_json(messages) =~ private
       assert {:ok, %{shared_state: ^expected}} = Store.load_session_snapshot(ctx.store, id)
       assert :ok = Session.checkpoint(session)
-      assert Session.read_state(session) == expected
+      assert Session.read_state(session) == {:ok, expected}
       assert_receive :state_changed
       refute_received :state_changed
 

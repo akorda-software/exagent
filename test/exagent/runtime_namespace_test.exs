@@ -1,5 +1,6 @@
 defmodule ExAgent.RuntimeNamespaceTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.{Event, Message, PubSub, Server, Session, Store}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Participant
@@ -208,7 +209,7 @@ defmodule ExAgent.RuntimeNamespaceTest do
       if runtime == Server, do: assert_received({:request, "metadata", "go", _})
       GenServer.stop(pid)
       assert {:ok, restored} = runtime.start_link(opts ++ common)
-      assert runtime.health(restored).persistence.revision == 1
+      assert {:ok, %{persistence: %{revision: 1}}} = runtime.health(restored)
       GenServer.stop(restored)
     end
   end
@@ -221,11 +222,11 @@ defmodule ExAgent.RuntimeNamespaceTest do
       server = server(ctx, id, ns, %Model{label: label})
       assert {:ok, %{output: output}} = Server.chat(server, label)
       assert output == "#{label}:#{label}"
-      history = Server.history(server)
+      {:ok, history} = Server.history(server)
       GenServer.stop(server)
       restored = server(ctx, id, ns, %Model{label: "replacement"})
-      assert Server.history(restored) == history
-      assert Server.health(restored).namespace == ns
+      assert Server.history(restored) == {:ok, history}
+      assert read_ok!(Server.health(restored)).namespace == ns
       assert {:ok, snap} = Store.load_agent_snapshot(Store.scoped(ctx.store, ns), id)
       assert snap.agent_id == id
 
@@ -267,10 +268,13 @@ defmodule ExAgent.RuntimeNamespaceTest do
       assert {:ok, "human"} = Session.handoff(session, "human")
       GenServer.stop(session)
       restored = session(ctx, id, ns, roster)
-      assert Session.read_state(restored) == %{"value" => ns}
-      bot = Enum.find(Session.participants(restored), &(&1.id == "bot"))
+      assert Session.read_state(restored) == {:ok, %{"value" => ns}}
+      bot = Enum.find(read_ok!(Session.participants(restored)), &(&1.id == "bot"))
       assert bot.ref == server
-      assert Server.health(bot.ref).namespace == Session.health(restored).namespace
+
+      assert read_ok!(Server.health(bot.ref)).namespace ==
+               read_ok!(Session.health(restored)).namespace
+
       assert {:ok, %{output: output}} = Server.chat(bot.ref, "trusted")
       assert output == "#{ns}:trusted"
     end
@@ -415,7 +419,7 @@ defmodule ExAgent.RuntimeNamespaceTest do
         assert {:ok, _} = Server.send_message(pid, "last")
         assert {:ok, _} = Server.steer(pid, "priority")
         assert {:error, :queue_full} = Server.send_message(pid, "rejected")
-        assert %{pending: 2, status: :running} = Server.health(pid)
+        assert {:ok, %{pending: 2, status: :running}} = Server.health(pid)
         worker
       end
 
@@ -431,8 +435,8 @@ defmodule ExAgent.RuntimeNamespaceTest do
     for _ <- 1..48, do: assert_receive({:terminal, _, _}, 1000)
 
     for {ns, pid} <- servers do
-      assert %{pending: 0, status: :idle} = Server.health(pid)
-      parts = Message.parts(Server.history(pid))
+      assert {:ok, %{pending: 0, status: :idle}} = Server.health(pid)
+      parts = Message.parts(read_ok!(Server.history(pid)))
       outputs = for %Message.Part.Text{content: text} <- parts, do: text
       assert outputs == ["#{ns}:first", "#{ns}:priority", "#{ns}:last"]
     end

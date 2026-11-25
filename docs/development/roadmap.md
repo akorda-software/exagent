@@ -33,6 +33,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `durable_jobs_test.exs` cubre PostgreSQL y Oban manual con fallos de entrega,
   recuperación C7 y reinicio del supervisor. La autenticación del operador y
   la planificación de poda quedan en el host.
+- **Lecturas y chat Phoenix (ola 6).** Contrato etiquetado, páginas con revisión,
+  proyección de salida aceptada y carga bajo demanda. Evidencia offline en
+  `server_history_page_test.exs`, HTML de ambos estados del guardrail en el
+  host Phoenix generado y `history_remount_probe.exs` con ocho lectores.
+  El histórico durable de valores finales aceptados queda en el host.
 
 - **Ventana de contexto del proveedor (ola 5).** Error tipado y recuperación
   opcional de un solo reintento en runs vivos. Fixtures offline de OpenAI,

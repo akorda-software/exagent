@@ -1,5 +1,6 @@
 defmodule ExAgent.RetentionContractTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.{Message, RequestError, RunError, Server, Tool}
   alias ExAgent.Message.{Part, Request, Response, Usage}
 
@@ -172,7 +173,10 @@ defmodule ExAgent.RetentionContractTest do
     assert {:ok, %{status: :succeeded}} = Server.chat(server, "read")
 
     assert [%Part.ToolReturn{content: slice}] =
-             Enum.filter(Message.parts(Server.history(server)), &is_struct(&1, Part.ToolReturn))
+             Enum.filter(
+               Message.parts(read_ok!(Server.history(server))),
+               &is_struct(&1, Part.ToolReturn)
+             )
 
     assert slice == String.duplicate("é", 100)
     assert :binary.referenced_byte_size(slice) == byte_size(slice)
@@ -192,7 +196,10 @@ defmodule ExAgent.RetentionContractTest do
     assert {:ok, %{status: :succeeded, request_count: 2}} = Server.chat(server, "read")
 
     assert [%Part.ToolReturn{content: %{rows: [row]}}] =
-             Enum.filter(Message.parts(Server.history(server)), &is_struct(&1, Part.ToolReturn))
+             Enum.filter(
+               Message.parts(read_ok!(Server.history(server))),
+               &is_struct(&1, Part.ToolReturn)
+             )
 
     [{key, values}] = Map.to_list(row)
     assert key == String.duplicate("a", 160)
@@ -413,7 +420,7 @@ defmodule ExAgent.RetentionContractTest do
     {:ok, server} = Server.start_link(agent: a, max_history_bytes: 16_384)
     on_exit(fn -> if Process.alive?(server), do: GenServer.stop(server) end)
     assert {:error, %RunError{partial: p}} = Server.chat(server, "go")
-    assert size(Server.history(server)) <= 16_384
+    assert size(read_ok!(Server.history(server))) <= 16_384
     assert returns(p) |> hd() |> Map.fetch!(:status) == :succeeded
     assert count(j, :effect) == 1
     assert count(j, :request) == 1
@@ -756,7 +763,7 @@ defmodule ExAgent.RetentionContractTest do
              Server.chat(server, "go")
 
     assert p.pending_response == r
-    refute Enum.any?(Server.history(server), &is_struct(&1, Response))
+    refute Enum.any?(read_ok!(Server.history(server)), &is_struct(&1, Response))
     assert count(j, :effect) == 0
     assert count(j, :request) == 1
   end
@@ -844,7 +851,7 @@ defmodule ExAgent.RetentionContractTest do
 
     assert bytes > limit
     assert size(payload) <= 16 * (2 * 16_384 + 8192 + 65_536)
-    assert size(Server.history(server)) <= 16_384
+    assert size(read_ok!(Server.history(server))) <= 16_384
 
     assert {:ok, snapshot} =
              ExAgent.Store.load_agent_snapshot({ExAgent.Store.ETS, table}, "bounded")
@@ -949,8 +956,8 @@ defmodule ExAgent.RetentionContractTest do
              Server.chat(server, "two")
 
     assert p.output == "last"
-    assert size(Server.usage(server)) <= 4096
-    assert Server.usage(server).payload_omitted
+    assert size(read_ok!(Server.usage(server))) <= 4096
+    assert read_ok!(Server.usage(server)).payload_omitted
     assert {:error, {:retention_limit_exceeded, _}} = Server.chat(server, "again")
     assert count(j, :request) == 4
     assert count(j, :effect) == 1

@@ -258,7 +258,7 @@ defmodule ExAgent.Conversations do
     with {:ok, pid} <- ensure(name, key, opts), do: invoke(fun, pid)
   end
 
-  # Plain GenServer calls (history/1, attach/2) exit when the owner stopped
+  # Plain GenServer calls (such as attach/2) exit when the owner stopped
   # before reading them; give them the non-delivery reply of ServerCall.
   defp invoke(fun, pid) do
     fun.(pid)

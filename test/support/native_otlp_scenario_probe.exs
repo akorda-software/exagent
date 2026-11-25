@@ -360,7 +360,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
           )
         end)
 
-      assert Server.health(server).pending == 1
+      assert {:ok, %{pending: 1}} = Server.health(server)
       assert trace_id(first_caller) != trace_id(second_caller)
       assert :ok = Server.abort(server)
       assert_receive {:DOWN, ^monitor, :process, ^worker, _}, 2000
@@ -388,7 +388,7 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
       assert partial.cost_status == :unknown
       assert partial.cost_cents == nil
       assert partial.usage["accounting"]["cost"]["subtotal_cents"] == before_abort.cost_cents
-      assert Server.health(server).status == :idle
+      assert {:ok, %{status: :idle}} = Server.health(server)
       assert clean_server_context?(server)
       GenServer.stop(server)
 

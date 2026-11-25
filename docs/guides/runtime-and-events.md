@@ -159,6 +159,28 @@ The run options are `:deps`, `:model_settings`, `:stream_text`,
 `:approve`, `:observability` and `:trace_context`. Admission does no Store IO,
 so submissions have no `:timeout`. Usage limits come from the agent definition.
 
+## Read a conversation window
+
+Server and Session queries accept `timeout:` (5000 ms by default). Match
+`{:ok, value}` on success. Owner loss and timeout return `{:error, :unavailable}`.
+Continuation queries also report their Store or configuration errors.
+
+```elixir
+{:ok, page} = ExAgent.Server.history_page(server, projection: :visible_text, limit: 40)
+if page.before do
+  ExAgent.Server.history_page(server, projection: :visible_text, before: page.before)
+end
+ExAgent.Server.history_page(server, projection: :visible_text, since: page.head)
+```
+
+A page is chronological. Use `start` to index rows. The default `:messages`
+projection returns canonical message terms. `:visible_text` returns strings,
+`nil` for hidden positions and `:omitted` for a single oversized item. The
+`:max_bytes` budget measures uncompressed external-term bytes of the items list.
+A stale cursor returns `{:error, :cursor_expired}`. Read the latest window and
+replace displayed rows. If an increment starts beyond your previous total,
+it covers only the newest bounded window and likewise replaces the display.
+
 ## Server states
 
 ### Inspect running processes
@@ -276,7 +298,7 @@ at admission. Omit the option or pass `nil` or `false` to generate an ID.
 Different conversations may reuse a request ID. Within one conversation, use
 a distinct ID for each submission you need to track separately.
 
-A terminal event's `payload.persistence` and `Server.health/1` share one shape,
+A terminal event's `payload.persistence` and the `:persistence` field of a successful health read share one shape,
 `%{mode: mode, status: status, revision: revision, error: error}`. `mode` is
 `:disabled` without a Store, `:snapshot` with one and `:atomic` with
 continuations. `status` is `:confirmed` or `:unconfirmed`; `revision` belongs
@@ -446,11 +468,14 @@ alias ExAgent.{Event, Server}
 
 handle = fn last_cursor ->
   case Server.events_since(server, last_cursor) do
-    {:ok, events, cursor} ->
+    {:ok, %{items: events, cursor: cursor}} ->
       {:replayed, Enum.map(events, & &1.type), cursor}
 
     {:error, {:cursor_expired, cursor}} ->
-      {:reload, Server.history(server), cursor}
+      with {:ok, page} <- Server.history_page(server), do: {:reload, page, cursor}
+
+    {:error, :unavailable} = error ->
+      error
   end
 end
 

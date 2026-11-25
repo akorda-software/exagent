@@ -44,7 +44,7 @@ defmodule ExAgent.Test.Review do
   end
 
   def server_decide(server, decision, opts) do
-    health = ExAgent.Server.health(server)
+    {:ok, health} = ExAgent.Server.health(server)
     {:ok, %{record: record}} = ExAgent.Server.continuation(server)
     request = build(record, health.agent_id, health.namespace, opts)
 

@@ -176,7 +176,7 @@ To observe the first turn of a session configured with `pubsub: :local`,
 subscribe before calling `Session.start/2`. This works with a generated ID.
 
 ```elixir
-%{session_id: id, namespace: namespace} = ExAgent.Session.health(session)
+{:ok, %{session_id: id, namespace: namespace}} = ExAgent.Session.health(session)
 topic = ExAgent.Event.session_topic(id, namespace)
 :ok = ExAgent.PubSub.subscribe(ExAgent.PubSub.normalize(:local), topic)
 ```

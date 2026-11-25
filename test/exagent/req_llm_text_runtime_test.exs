@@ -1,5 +1,6 @@
 defmodule ExAgent.ReqLLMTextRuntimeTest do
   use ExUnit.Case, async: false
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   @moduletag :capture_log
   alias ExAgent.{Server, Session, Store, Message, CheckpointError}
   alias ExAgent.Observability.{OpenTelemetry, BoundedProcessor}
@@ -252,7 +253,7 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
                {:ok, %{s | "outputs" => s["outputs"] ++ [second.output]}}
              end)
 
-    history = Server.history(server)
+    {:ok, history} = Server.history(server)
     assert length(history) == 4
 
     assert Enum.all?(
@@ -271,11 +272,11 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
     :ok = ExAgent.Test.ReqTransport.allow(restored)
 
     resumed_session = start_session(restored, sid, store, ctx.tracing, :restored_session)
-    assert Server.history(restored) == history
+    assert Server.history(restored) == {:ok, history}
     assert :atomics.get(prices, 1) == 2
-    assert Session.read_state(resumed_session) == %{"outputs" => ["one", "two"]}
-    assert Session.current(resumed_session) == "worker"
-    assert [%{ref: ^restored}] = Session.participants(resumed_session)
+    assert Session.read_state(resumed_session) == {:ok, %{"outputs" => ["one", "two"]}}
+    assert Session.current(resumed_session) == {:ok, "worker"}
+    assert {:ok, [%{ref: ^restored}]} = Session.participants(resumed_session)
     assert {:ok, third} = Server.chat(restored, "third", opts)
     assert third.output == "three"
 
@@ -292,9 +293,9 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
 
     assert Agent.get(count, & &1) == 3
     assert :atomics.get(prices, 1) == 3
-    assert Server.usage(restored).input_tokens == 9
-    assert Server.usage(restored).output_tokens == 6
-    assert Server.usage(restored).accounting["cost"]["cents"] == 1.5
+    assert read_ok!(Server.usage(restored)).input_tokens == 9
+    assert read_ok!(Server.usage(restored)).output_tokens == 6
+    assert read_ok!(Server.usage(restored)).accounting["cost"]["cents"] == 1.5
     refute_receive {:backend_start, _}, 0
     refute_receive {:hook, _, _}, 0
     assert_receive {:compacted, _}
@@ -309,9 +310,9 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
       if i == 2, do: assert(Jason.encode!(body["messages"]) =~ "SYNTHETIC SUMMARY")
     end
 
-    assert Enum.take(Server.history(restored), 4) == history
-    refute Message.to_json(Server.history(restored)) =~ "SYNTHETIC SUMMARY"
-    assert %{persistence: %{status: :confirmed, revision: 3}} = Server.health(restored)
+    assert Enum.take(read_ok!(Server.history(restored)), 4) == history
+    refute Message.to_json(read_ok!(Server.history(restored))) =~ "SYNTHETIC SUMMARY"
+    assert {:ok, %{persistence: %{status: :confirmed, revision: 3}}} = Server.health(restored)
 
     :ok = BoundedProcessor.force_flush(@processor)
 
@@ -468,7 +469,7 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
                {:ok, %{state | "outputs" => [first.output.value]}}
              end)
 
-    history = Server.history(server)
+    {:ok, history} = Server.history(server)
     assert {:ok, ^history} = Message.from_json(Message.to_json(history))
     assert {:ok, snapshot} = Store.load_agent_snapshot(store, aid)
     assert snapshot.version == 4
@@ -482,18 +483,18 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
       )
 
     resumed = start_session(restored, sid, store, ctx.tracing, :composed_session_restored)
-    assert Server.history(restored) == history
-    assert Server.usage(restored).input_tokens == 15
+    assert Server.history(restored) == {:ok, history}
+    assert read_ok!(Server.usage(restored)).input_tokens == 15
     assert :atomics.get(prices, 1) == 7
-    assert Session.read_state(resumed) == %{"outputs" => ["accepted"]}
-    assert [%{ref: ^restored}] = Session.participants(resumed)
+    assert Session.read_state(resumed) == {:ok, %{"outputs" => ["accepted"]}}
+    assert {:ok, [%{ref: ^restored}]} = Session.participants(resumed)
     assert {:ok, second} = Server.chat(restored, "new-turn", opts)
     assert {second.request_count, second.tool_calls} == {1, 0}
     assert :atomics.get(prices, 1) == 8
     assert_receive {:priced_lane, :parent}
     refute_receive {:priced_lane, _}, 0
-    assert Server.usage(restored).input_tokens == 18
-    assert Server.usage(restored).accounting["cost"]["cents"] == 3.0
+    assert read_ok!(Server.usage(restored)).input_tokens == 18
+    assert read_ok!(Server.usage(restored)).accounting["cost"]["cents"] == 3.0
     refute_receive {:composed_effect, _, _, _}, 0
 
     for i <- 0..3 do
@@ -606,7 +607,7 @@ defmodule ExAgent.ReqLLMTextRuntimeTest do
     assert payload.usage["accounting"]["cost"]["availability"] == "unavailable"
     assert payload.cost_status == :unknown
     assert payload.cost_cents == nil
-    assert Server.usage(server).accounting["cost"]["cents"] == nil
+    assert read_ok!(Server.usage(server)).accounting["cost"]["cents"] == nil
     assert_receive {:denied_child, child_result}
     assert {child_result.request_count, child_result.tool_calls} == {2, 1}
 

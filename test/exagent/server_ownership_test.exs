@@ -65,12 +65,12 @@ defmodule ExAgent.ServerOwnershipTest do
 
       if unquote(outcome == :complete) do
         assert_receive {:exagent_event, %Event{type: :run_finished, request_id: ^request_id}}
-        assert %{status: :idle} = Server.health(server)
+        assert {:ok, %{status: :idle}} = Server.health(server)
       end
 
       if unquote(outcome == :crash) do
         assert_receive {:exagent_event, %Event{type: :run_failed, request_id: ^request_id}}
-        assert %{status: :idle} = Server.health(server)
+        assert {:ok, %{status: :idle}} = Server.health(server)
       end
     end
   end
@@ -202,7 +202,7 @@ defmodule ExAgent.ServerOwnershipTest do
                     {:error, %ExAgent.RunError{reason: :cancelled, partial: %{run_id: run_id}}}}
 
     assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run_id}}
-    assert %{status: :idle} = Server.health(server)
+    assert {:ok, %{status: :idle}} = Server.health(server)
     assert :ok = Server.abort(server)
     assert :ok = Server.set_model(server, %Test{label: "new"})
     assert {:ok, %{output: "new"}} = Server.chat(server, "again")

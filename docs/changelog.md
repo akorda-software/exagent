@@ -316,6 +316,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   option once, and pass a keyword list to `RunContext.new/1`.
   Existing conversation histories and checkpoints require no conversion.
 
+- Server and Session reads return `{:ok, value}` and accept `timeout:`.
+  Handle `{:error, :unavailable}` on owner loss or timeout. Event replay now
+  returns `{:ok, %{items: events, cursor: cursor}}`. Use `Server.history_page/2`
+  for recent and earlier byte-bounded history. Update host-owned generated
+  chats to page by revision and render accepted finals under an output guard.
+  See [runtime migration](guides/migration.md#runtime-reads).
+
 - Composition and Flow steps now accept `ExAgent.Plan.capability/1`. Each
   request binds the checklist reminder to its node's confirmed effective
   tool arguments. A reviewer can edit the pending checklist when the step

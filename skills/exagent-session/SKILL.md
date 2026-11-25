@@ -75,8 +75,9 @@ The host app runs the agent and records its reply as the change (the agent itsel
 doesn't know about the Session unless you wire a `SharedState` handle):
 
 ```elixir
-current = Session.current(game)
-%{ref: server} = Enum.find(Session.participants(game), &(&1.id == current))
+{:ok, current} = Session.current(game)
+{:ok, roster} = Session.participants(game)
+%{ref: server} = Enum.find(roster, &(&1.id == current))
 {:ok, %{output: action}} = ExAgent.Server.chat(server, "what do you do this turn?")
 
 {:ok, _world, _next} =

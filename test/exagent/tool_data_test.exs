@@ -169,7 +169,7 @@ defmodule ExAgent.ToolDataTest do
       server =
         start_supervised!({Server, agent: delegating(child), pubsub: :local}, id: make_ref())
 
-      health = Server.health(server)
+      {:ok, health} = Server.health(server)
 
       :ok =
         PubSub.subscribe(
@@ -179,7 +179,7 @@ defmodule ExAgent.ToolDataTest do
 
       assert {:ok, %{run_id: root}} = Server.chat(server, "go", child_events: :all)
       live = receive_events([])
-      assert {:ok, buffered, _} = Server.events_since(server, nil)
+      assert {:ok, %{items: buffered, cursor: _}} = Server.events_since(server, nil)
 
       names = fn events -> for %Event{type: :tool_data, payload: p} <- events, do: p.name end
       assert names.(live) == ["kept", "live"]

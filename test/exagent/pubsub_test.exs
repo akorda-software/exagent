@@ -99,7 +99,7 @@ defmodule ExAgent.PubSubTest do
       )
 
     assert {:ok, %{output: "done", messages: history}} = ExAgent.Server.chat(server, "save")
-    assert ExAgent.Server.history(server) == history
+    assert ExAgent.Server.history(server) == {:ok, history}
     assert :counters.get(effects, 1) == 1
   end
 

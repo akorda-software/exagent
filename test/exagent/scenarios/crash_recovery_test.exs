@@ -17,6 +17,7 @@ defmodule ExAgent.Scenarios.CrashRecoveryTest do
   """
 
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.Message
   alias ExAgent.Message.{Part, Usage}
@@ -127,7 +128,7 @@ defmodule ExAgent.Scenarios.CrashRecoveryTest do
 
       assert {:ok, _} = Server.chat(name, "first")
       assert {:ok, _} = Server.chat(name, "second")
-      assert length(Server.history(name)) == 4
+      assert length(read_ok!(Server.history(name))) == 4
 
       # Reset checkpoints an EMPTY snapshot.
       assert :ok = Server.reset(name)
@@ -138,8 +139,8 @@ defmodule ExAgent.Scenarios.CrashRecoveryTest do
       assert wait_for_restart(name, pid)
 
       # Rehydrated state is empty (reset won), not the 4-message conversation.
-      assert Server.history(name) == []
-      assert Server.usage(name).input_tokens == 0
+      assert Server.history(name) == {:ok, []}
+      assert read_ok!(Server.usage(name)).input_tokens == 0
     end
   end
 
@@ -159,7 +160,7 @@ defmodule ExAgent.Scenarios.CrashRecoveryTest do
                   "one",
                   "two",
                   fn ->
-                    Server.health(name)
+                    read_ok!(Server.health(name))
                     send(owner, {:crash_barrier, self()})
                     receive do: (:release -> "slow")
                   end
@@ -180,9 +181,9 @@ defmodule ExAgent.Scenarios.CrashRecoveryTest do
       # Two completed turns → checkpointed (history = 4).
       assert {:ok, _} = Server.chat(name, "first")
       assert {:ok, _} = Server.chat(name, "second")
-      assert length(Server.history(name)) == 4
-      history = Server.history(name)
-      usage = Server.usage(name)
+      assert length(read_ok!(Server.history(name))) == 4
+      {:ok, history} = Server.history(name)
+      {:ok, usage} = Server.usage(name)
 
       # Start a slow async run, kill the server while it is in flight.
       {:ok, _} = Server.send_message(name, "slow")
@@ -196,8 +197,8 @@ defmodule ExAgent.Scenarios.CrashRecoveryTest do
 
       # The in-flight run never checkpointed, so history is the last completed
       # turn (4 messages), not 5+ with a half-written partial.
-      assert Server.history(name) == history
-      assert Server.usage(name) == usage
+      assert Server.history(name) == {:ok, history}
+      assert Server.usage(name) == {:ok, usage}
     end
   end
 
@@ -273,7 +274,7 @@ defmodule ExAgent.Scenarios.CrashRecoveryTest do
 
   defp restart_ready?(name) do
     try do
-      %{status: _} = Server.health(name)
+      {:ok, %{status: _}} = Server.health(name)
       true
     rescue
       _ -> false

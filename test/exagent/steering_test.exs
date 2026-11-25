@@ -56,12 +56,15 @@ defmodule ExAgent.SteeringTest do
     server = start_supervised!({Server, agent: ExAgent.new(model: model(script), tools: [tool])})
     turn = Task.async(fn -> Server.chat(server, "begin") end)
     assert_receive {:tool, worker}, 5000
-    {:ok, [%Event{type: :run_started, run_id: id} | _], _} = Server.events_since(server, nil)
+
+    {:ok, %{items: [%Event{type: :run_started, run_id: id} | _], cursor: _}} =
+      Server.events_since(server, nil)
+
     handle = :sys.get_state(server).current.steering
     a = collect(handle, fn -> Server.steer_run(server, id, "first") end, 1)
     b = collect(handle, fn -> Server.steer_run(server, id, "second") end, 2)
     assert {:error, :run_not_active} = Server.steer_run(server, "stale", "late")
-    assert %{pending: 0} = Server.health(server)
+    assert {:ok, %{pending: 0}} = Server.health(server)
     send(worker, :release)
 
     assert {:ok, a} = Task.await(a)
@@ -79,9 +82,9 @@ defmodule ExAgent.SteeringTest do
            ] = Message.parts(messages)
 
     assert Enum.drop(result.messages, -1) == messages
-    assert Server.history(server) == result.new_messages
+    assert Server.history(server) == {:ok, result.new_messages}
     assert {:error, :run_not_active} = Server.steer_run(server, id, "late")
-    {:ok, events, _} = Server.events_since(server, nil)
+    {:ok, %{items: events, cursor: _}} = Server.events_since(server, nil)
     corrected = Enum.filter(events, &(&1.type == :steering_applied))
     assert Enum.map(corrected, & &1.payload) == [a, b]
     assert Enum.all?(corrected, &(&1.version == 2 and &1.run_id == id and &1.source == :run))

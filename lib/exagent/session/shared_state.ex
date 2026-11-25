@@ -44,8 +44,8 @@ defmodule ExAgent.Session.SharedState do
     do: %__MODULE__{session: session, participant_id: participant_id}
 
   @doc "Read the current shared state (read-only; anyone may read)."
-  @spec read(t()) :: term()
-  def read(%__MODULE__{session: session}), do: Session.read_state(session)
+  @spec read(t(), keyword()) :: {:ok, term()} | {:error, :unavailable}
+  def read(%__MODULE__{session: session}, opts \\ []), do: Session.read_state(session, opts)
 
   @doc """
   Propose a change to the shared state. The Session applies `change_fn`

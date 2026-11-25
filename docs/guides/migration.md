@@ -22,6 +22,15 @@ ExAgent to provide Ecto to your application, declare
 recompile ExAgent. This includes agents exported through MCP and schemas
 referenced by pending continuations. Text agents and JSON tools can omit Ecto.
 
+### Runtime reads
+
+Unwrap `{:ok, value}` from Server history, usage and health, and Session current,
+participants, status, read_state and health (including `SharedState.read/1`).
+Replace `{:ok, events, cursor}` with `{:ok, %{items: events, cursor: cursor}}`
+for `Server.events_since/2`. All queries accept `timeout:` and return
+`{:error, :unavailable}` if the owner disappears or times out. Handle cursor
+and continuation domain errors separately. Persisted records require no rewrite.
+
 ### Phoenix chat and job integrations
 
 Hosts that copied the earlier LiveView or Oban macros can migrate their
@@ -31,8 +40,8 @@ jobs can keep using `job_dispatch.ex`. See [Framework integrations](recipes/fram
 
 The host owns the files the generator writes. If you generated the chat with a
 3.0 pre-release, compare your `ChatLive.Show` and its tests with fresh output
-from the same auth variant in a disposable host. Port the field projection for
-both `Server.history/1` and `:run_finished` updates, including the fallback to confirmed history. Assert
+from the same auth variant in a disposable host. Port the paged `:visible_text` reads on mount, older-page requests and terminal
+updates. Keep the output guard's progress-only branch in replay and live delivery. Assert
 that private instructions and reasoning are absent from the DOM after a turn
 and after remount. Handle `{:delivery_unconfirmed, request_id}` in the submit
 handler, retain the ID, disable the button and guard repeated submits until

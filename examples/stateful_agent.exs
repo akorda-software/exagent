@@ -67,7 +67,8 @@ IO.puts("\n=== accumulated usage ===")
 IO.inspect(Server.usage(pid), label: "usage")
 
 IO.puts("\n=== history length (req/resp per turn) ===")
-IO.inspect(length(Server.history(pid)), label: "messages")
+{:ok, history} = Server.history(pid)
+IO.inspect(length(history), label: "messages")
 
 # Async dispatch: returns immediately, result arrives as a :run_finished event.
 IO.puts("\n=== send_message (async) ===")

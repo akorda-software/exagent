@@ -33,7 +33,7 @@ defmodule ExAgent.Scenarios.StoreAndArgsSafetyTest do
           stop_supervised!(Store.ETS)
           assert {:error, %ExAgent.CheckpointError{result: {:ok, _}}} = Server.chat(server, "go")
           # The server is still alive and usable.
-          assert %{status: :idle} = Server.health(server)
+          assert {:ok, %{status: :idle}} = Server.health(server)
 
           GenServer.stop(server)
         end)

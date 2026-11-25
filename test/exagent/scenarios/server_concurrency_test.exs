@@ -10,6 +10,7 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
   """
 
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{Event, Message, Models.Test, PubSub, RunEvent, Server}
   alias ExAgent.Message.{Part, Usage}
@@ -35,7 +36,7 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
       blocked = fn label ->
         fn ->
           # Same-producer call acknowledges all preceding core events/progress.
-          Server.health(name)
+          read_ok!(Server.health(name))
           send(owner, {:run_waiting, label, self()})
           receive do: (:release -> "answer-" <> label)
         end
@@ -60,7 +61,7 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
       discard_events()
 
       inject_stale(server, old)
-      assert Server.health(server).status == :idle
+      assert read_ok!(Server.health(server)).status == :idle
       assert observed_state(server) == baseline
       refute_received {:exagent_event, _}
 
@@ -70,7 +71,7 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
       refute current.run_id == old.run_id
       discard_events()
       inject_stale(server, old)
-      assert Server.health(server).status == :running
+      assert read_ok!(Server.health(server)).status == :running
       assert :sys.get_state(server).current == current
       assert observed_state(server) == baseline
       refute_received {:exagent_event, _}
@@ -88,13 +89,16 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
                       }},
                      1000
 
-      assert Server.health(server).status == :idle
+      assert read_ok!(Server.health(server)).status == :idle
       assert :sys.get_state(server).model.index == 2
 
       assert %Usage{input_tokens: 2, output_tokens: 2, accounting: %{"quality" => "reported"}} =
-               Server.usage(server)
+               read_ok!(Server.usage(server))
 
-      assert Enum.map(Message.parts(Server.history(server)), &{&1.__struct__, &1.content}) ==
+      assert Enum.map(
+               Message.parts(read_ok!(Server.history(server))),
+               &{&1.__struct__, &1.content}
+             ) ==
                [
                  {Part.User, "a"},
                  {Part.Text, "answer-a"},
@@ -102,7 +106,7 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
                  {Part.Text, "answer-b"}
                ]
 
-      refute Message.to_json(Server.history(server)) =~ "STALE_SENTINEL"
+      refute Message.to_json(read_ok!(Server.history(server))) =~ "STALE_SENTINEL"
 
       for type <- [:run_finished, :run_failed, :server_request_cancelled] do
         refute_received {:exagent_event, %Event{type: ^type}}
@@ -118,7 +122,7 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
       # Run to completion, then abort (task is gone by now).
       assert {:ok, _} = Server.chat(server, "go")
       assert :ok = Server.abort(server)
-      assert %{status: :idle} = Server.health(server)
+      assert {:ok, %{status: :idle}} = Server.health(server)
     end
   end
 
@@ -133,7 +137,7 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
 
       # The backend always errors; the run must still complete normally.
       assert {:ok, %{output: "ok"}} = Server.chat(server, "go")
-      assert %{status: :idle} = Server.health(server)
+      assert {:ok, %{status: :idle}} = Server.health(server)
     end
   end
 
@@ -156,7 +160,9 @@ defmodule ExAgent.Scenarios.ServerConcurrencyTest do
   end
 
   defp observed_state(server),
-    do: {Server.history(server), Server.usage(server), :sys.get_state(server).model}
+    do:
+      {read_ok!(Server.history(server)), read_ok!(Server.usage(server)),
+       :sys.get_state(server).model}
 
   defp inject_stale(server, old) do
     poisoned =

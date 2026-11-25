@@ -22,8 +22,7 @@ this variant in production requires the host setting
 `config :my_app, :allow_unauthenticated_chat, true`.
 
 The generated code belongs to the application. Review its tool and versioned
-continuation bindings when changing the model or its policy. Render only user
-text and assistant Text parts from history. A lost admission reply carries the
+continuation bindings when changing the model or its policy. Use the bounded visible-text projection for the transcript. A lost admission reply carries the
 request ID. Keep it while waiting for a matching conversation event and
 suppress further submissions during that wait.
 
@@ -31,16 +30,30 @@ suppress further submissions during that wait.
 
 `ChatLive.Show` calls `Chat.get!(scope, id)` to check ownership before
 activating the conversation. On connected mount it attaches to the Server,
-monitors it and subscribes to the scoped topic of the canonical row ID. It rebuilds the draft from
-`Server.events_since/2` and refreshes confirmed history and pending requests.
-An expired cursor drops the draft. A Server restart remounts the view.
+subscribes to the scoped topic and loads the newest 40 positions with a 64 KiB
+items budget. The page carries an event cursor and history revision from that
+same owner. Terminals fetch changes since the previous head. The **Load earlier
+messages** button prepends older rows. A replacement reloads the latest window
+even if the message count stays the same. A Server restart remounts the view.
+
+On a local 2,002-message idle conversation, eight concurrent readers made
+160 reads per path. The content replies per remount fell from 1,897,222 to
+20,511 uncompressed ETF bytes. Median and p95 read times fell from 1,618/3,302 µs
+to 55/79 µs. These are process reads on one host, excluding browser rendering
+and transport. Reproduce with `mix run test/support/history_remount_probe.exs`.
+
+Without an output guard the chat can replay provisional text during an active
+run. With an output guard it shows progress until a successful terminal and
+renders the accepted value, including validator transformations. This also
+applies on reconnect while the event buffer contains candidate text. The
+generated durable configuration supports root input guards. For output guards
+configure a live Server with `continuation: nil` in the host's bindings.
 
 The LiveView filters events by namespace, conversation, emitter and cursor.
 If admission returns `{:error, {:delivery_unconfirmed, id}}`, it displays
 the ID, disables Send and guards the submit handler until a matching event
 arrives. A missing acknowledgement is insufficient evidence to resend.
-On completion or remount, project only user text and assistant Text parts
-into the message list. Tool results, reasoning, metadata and raw messages
+On completion or remount, read `Server.history_page/2` with `projection: :visible_text`. Tool results, reasoning, metadata and raw messages
 stay out of the transcript DOM. The authorized review card separately shows
 the proposed tool arguments.
 

@@ -1,5 +1,6 @@
 defmodule ExAgent.SkillsTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{Server, Skill, Skills, Tool}
   alias ExAgent.Message.{Part, Request}
@@ -793,7 +794,10 @@ defmodule ExAgent.SkillsTest do
 
       assert {:ok, %{output: "shipped"}} = Server.chat(b, "ship")
       assert_receive {:request, ["load_skill", "deploy_now"], _}
-      assert [%Part.ToolReturn{status: :succeeded}] = returns(Server.history(b), "deploy_now")
+
+      assert [%Part.ToolReturn{status: :succeeded}] =
+               returns(read_ok!(Server.history(b)), "deploy_now")
+
       GenServer.stop(b)
     end
   end

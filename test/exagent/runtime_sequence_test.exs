@@ -1,5 +1,6 @@
 defmodule ExAgent.RuntimeSequenceTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   @moduletag :capture_log
 
   alias ExAgent.{CheckpointError, Message, RunError, Server, Tool}
@@ -69,7 +70,7 @@ defmodule ExAgent.RuntimeSequenceTest do
           %{owner: owner, server: server} = Agent.get(model.journal, & &1)
           # The sync loop has already sent its tool-progress subtotal. A call
           # from the same producer establishes receipt before abort/worker DOWN.
-          Server.health(server)
+          read_ok!(Server.health(server))
           send(owner, {:ready, id, self()})
 
           receive do
@@ -147,11 +148,19 @@ defmodule ExAgent.RuntimeSequenceTest do
     assert :ok = Server.checkpoint(restored)
 
     assert %{status: :idle, pending: 0, persistence: %{revision: 1, status: :confirmed}} =
-             Server.health(restored)
+             read_ok!(Server.health(restored))
 
-    assert history(Server.history(restored)) == completed_history([{"confirmed", :complete}])
-    assert_usage(Server.usage(restored), [{"confirmed", :complete}], "restored")
-    assert_response_usage(Server.history(restored), [{"confirmed", :complete}], "restored")
+    assert history(read_ok!(Server.history(restored))) ==
+             completed_history([{"confirmed", :complete}])
+
+    assert_usage(read_ok!(Server.usage(restored)), [{"confirmed", :complete}], "restored")
+
+    assert_response_usage(
+      read_ok!(Server.history(restored)),
+      [{"confirmed", :complete}],
+      "restored"
+    )
+
     after_restore = Agent.get(ctx.journal, & &1)
     assert after_restore.bytes == before.bytes
     assert_snapshot_json(after_restore.bytes, [{"confirmed", :complete}], ctx.id, "restored")
@@ -268,7 +277,7 @@ defmodule ExAgent.RuntimeSequenceTest do
     assert {:error, :checkpoint_pending} = result
 
     assert %{status: :unconfirmed, error: %{revision: ^revision}} =
-             Server.health(ctx.server).persistence
+             read_ok!(Server.health(ctx.server)).persistence
 
     {ctx, expected}
   end
@@ -419,7 +428,7 @@ defmodule ExAgent.RuntimeSequenceTest do
   end
 
   defp assert_state(ctx, expected, trace \\ :final) do
-    health = Server.health(ctx.server)
+    {:ok, health} = Server.health(ctx.server)
     label = inspect(trace)
     assert health.status == if(expected.active, do: :running, else: :idle), label
     assert health.pending == length(expected.queue), label
@@ -428,9 +437,11 @@ defmodule ExAgent.RuntimeSequenceTest do
     assert health.persistence.status == if(expected.dirty, do: :unconfirmed, else: :confirmed),
            label
 
-    assert history(Server.history(ctx.server)) == completed_history(expected.completed), label
-    assert_response_usage(Server.history(ctx.server), expected.completed, label)
-    assert_usage(Server.usage(ctx.server), expected.completed, label)
+    assert history(read_ok!(Server.history(ctx.server))) == completed_history(expected.completed),
+           label
+
+    assert_response_usage(read_ok!(Server.history(ctx.server)), expected.completed, label)
+    assert_usage(read_ok!(Server.usage(ctx.server)), expected.completed, label)
 
     observed = Agent.get(ctx.journal, & &1)
     assert observed.effects == expected.started, label

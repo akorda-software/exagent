@@ -67,6 +67,126 @@ defmodule ChatHostWeb.ChatLiveTest do
     Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
   end
 
+  defmodule GuardedChat do
+    alias ChatHost.Agents.Chat
+    defdelegate namespace(scope), to: Chat
+    def continuation, do: nil
+
+    def agent(ns) do
+      base = Chat.agent(ns)
+
+      validator = fn
+        "model candidate", _ -> {:ok, "Accepted final"}
+        other, _ -> {:ok, other}
+      end
+
+      %{
+        base
+        | capabilities: [Application.fetch_env!(:chat_host, :test_guard)],
+          output_validators: [validator]
+      }
+    end
+  end
+
+  test "rejected stream stays out of live and reconnected HTML", %{conn: conn, scope: scope} do
+    parent = self()
+
+    guard =
+      ExAgent.Guardrail.output("review", fn
+        "PRIVATE_CANDIDATE" ->
+          send(parent, {:checking, self()})
+
+          receive do
+            :reject -> {:tripwire, "blocked"}
+          after
+            5000 -> {:error, :timeout}
+          end
+
+        _ ->
+          :ok
+      end)
+
+    previous = Application.fetch_env!(:chat_host, :exagent_chat)
+    Application.put_env(:chat_host, :test_guard, guard)
+    Application.put_env(:chat_host, :exagent_chat, GuardedChat)
+
+    on_exit(fn ->
+      Application.put_env(:chat_host, :exagent_chat, previous)
+      Application.delete_env(:chat_host, :test_guard)
+    end)
+
+    Application.put_env(:chat_host, :chat_model, %Test{
+      script: ["model candidate", "PRIVATE_CANDIDATE"]
+    })
+
+    row = Chat.create(scope)
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+    form(view, "#prompt", prompt: "First turn") |> render_submit()
+    assert_receive {:exagent_event, %Event{type: :run_finished}}, 5000
+    assert has_element?(view, "#messages p", "Accepted final")
+    refute render(view) =~ "model candidate"
+
+    form(view, "#prompt", prompt: "Next turn") |> render_submit()
+    assert_receive {:checking, worker}, 5000
+
+    assert_receive {:exagent_event,
+                    %Event{type: :text_delta, payload: %{text: "PRIVATE_CANDIDATE"}}},
+                   5000
+
+    assert has_element?(view, "#progress")
+    refute render(view) =~ "PRIVATE_CANDIDATE"
+    {:ok, remount, html} = live(conn, ~p"/chat/#{row.id}")
+    assert html =~ "Accepted final"
+    refute html =~ "PRIVATE_CANDIDATE"
+    refute html =~ "model candidate"
+    assert has_element?(remount, "#progress")
+    send(worker, :reject)
+    assert_receive {:exagent_event, %Event{type: :run_failed}}, 5000
+
+    for socket <- [view, remount] do
+      refute has_element?(socket, "#progress")
+      refute render(socket) =~ "PRIVATE_CANDIDATE"
+    end
+
+    {:ok, _, html} = live(conn, ~p"/chat/#{row.id}")
+    refute html =~ "PRIVATE_CANDIDATE"
+    Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
+  end
+
+  test "loads earlier messages on demand and replaces a same-length history", %{
+    conn: conn,
+    scope: scope
+  } do
+    Application.put_env(:chat_host, :chat_model, %Test{label: "Done"})
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    {:ok, server} = Conversations.ensure(Agents.Conversations, key)
+
+    history =
+      for i <- 1..48,
+          do: ExAgent.Message.new_request([%ExAgent.Message.Part.User{content: "old row #{i}."}])
+
+    {:ok, _} = Server.chat(server, "first", message_history: history)
+    {:ok, view, html} = live(conn, ~p"/chat/#{row.id}")
+    refute html =~ "old row 1."
+    assert html =~ "old row 48."
+    html = element(view, "#older") |> render_click()
+    {first, _} = :binary.match(html, "old row 1.")
+    {last, _} = :binary.match(html, "old row 48.")
+    assert first < last
+    refute has_element?(view, "#older")
+
+    replacement =
+      for _ <- history,
+          do: ExAgent.Message.new_request([%ExAgent.Message.Part.User{content: "new row"}])
+
+    {:ok, _} = Server.chat(server, "replacement", message_history: replacement)
+    assert has_element?(view, "#messages p", "replacement")
+    refute render(view) =~ "old row"
+    Conversations.stop(Agents.Conversations, key)
+  end
+
   test "reconciles a lost admission reply by request identity", %{conn: conn, scope: scope} do
     Application.put_env(:chat_host, :chat_model, %Test{label: "Delivered once"})
     row = Chat.create(scope)
@@ -74,7 +194,7 @@ defmodule ChatHostWeb.ChatLiveTest do
     :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
     {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
     owner = Conversations.whereis(Agents.Conversations, key)
-    emitter = Server.health(owner).emitter_id
+    {:ok, %{emitter_id: emitter}} = Server.health(owner)
     :ok = :sys.suspend(owner)
 
     id =

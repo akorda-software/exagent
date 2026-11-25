@@ -2,6 +2,7 @@ defmodule ExAgent.EventStreamContractTest do
   # K5: typed run stream (cut 5), Event v2 and backlog (cut 6), telemetry without
   # content (cut 7) and one persistence shape (cut 9).
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{Event, PubSub, Server, Tool}
   alias ExAgent.Message.{Part, Response, Usage}
@@ -244,7 +245,7 @@ defmodule ExAgent.EventStreamContractTest do
 
     defp start_server(agent, opts \\ []) do
       server = start_supervised!({Server, [agent: agent, pubsub: :local] ++ opts}, id: make_ref())
-      health = Server.health(server)
+      {:ok, health} = Server.health(server)
       topic = Event.agent_topic(health.agent_id, health.namespace)
       :ok = PubSub.subscribe({ExAgent.PubSub.Local, []}, topic)
       server
@@ -268,18 +269,18 @@ defmodule ExAgent.EventStreamContractTest do
       live = live_events()
 
       assert Enum.map(live, & &1.seq) == Enum.to_list(1..length(live))
-      assert {:ok, ^live, current} = Server.events_since(server, nil)
+      assert {:ok, %{items: ^live, cursor: current}} = Server.events_since(server, nil)
       assert current == Event.cursor(List.last(live))
 
       for k <- 0..length(live) do
-        cursor = Server.health(server).emitter_id <> ":" <> Integer.to_string(k)
-        assert {:ok, replay, ^current} = Server.events_since(server, cursor)
+        cursor = read_ok!(Server.health(server)).emitter_id <> ":" <> Integer.to_string(k)
+        assert {:ok, %{items: replay, cursor: ^current}} = Server.events_since(server, cursor)
         assert replay == Enum.drop(live, k)
         assert Enum.all?(replay, &Event.after?(&1, cursor))
         refute Enum.any?(Enum.take(live, k), &Event.after?(&1, cursor))
       end
 
-      for stale <- ["emitter_restarted:1", Server.health(server).emitter_id <> ":999"] do
+      for stale <- ["emitter_restarted:1", read_ok!(Server.health(server)).emitter_id <> ":999"] do
         assert {:error, {:cursor_expired, ^current}} = Server.events_since(server, stale)
       end
 
@@ -319,10 +320,10 @@ defmodule ExAgent.EventStreamContractTest do
       assert {:ok, _} = Server.chat(server, "go")
       live = live_events()
       n = length(live)
-      assert {:ok, last_three, current} = Server.events_since(server, nil)
+      assert {:ok, %{items: last_three, cursor: current}} = Server.events_since(server, nil)
       assert last_three == Enum.drop(live, n - 3)
 
-      assert {:ok, ^last_three, ^current} =
+      assert {:ok, %{items: ^last_three, cursor: ^current}} =
                Server.events_since(server, Event.cursor(Enum.at(live, n - 4)))
 
       assert {:error, {:cursor_expired, ^current}} =
@@ -331,8 +332,8 @@ defmodule ExAgent.EventStreamContractTest do
       disabled = start_server(agent, event_buffer: false)
       assert {:ok, _} = Server.chat(disabled, "go")
       live = live_events()
-      assert {:ok, [], current} = Server.events_since(disabled, nil)
-      assert {:ok, [], ^current} = Server.events_since(disabled, current)
+      assert {:ok, %{items: [], cursor: current}} = Server.events_since(disabled, nil)
+      assert {:ok, %{items: [], cursor: ^current}} = Server.events_since(disabled, current)
 
       assert {:error, {:cursor_expired, ^current}} =
                Server.events_since(disabled, Event.cursor(hd(live)))
@@ -691,7 +692,7 @@ defmodule ExAgent.EventStreamContractTest do
         server = start_server(agent, [agent_id: "k5-#{mode}"] ++ opts)
         assert {:ok, _} = Server.chat(server, "go")
         [terminal] = for %Event{type: :run_finished} = e <- live_events(), do: e
-        health = Server.health(server).persistence
+        health = read_ok!(Server.health(server)).persistence
         assert Map.keys(health) |> Enum.sort() == [:error, :mode, :revision, :status]
         assert terminal.payload.persistence == health
         assert %{mode: ^mode, status: :confirmed, error: nil} = health

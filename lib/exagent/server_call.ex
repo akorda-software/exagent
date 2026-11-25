@@ -19,6 +19,16 @@ defmodule ExAgent.ServerCall do
   # Every other exit, including `:nodedown` and timeouts, stays unconfirmed.
   @unread [:idle, :superseded, :stopped]
 
+  # Registry can disappear before GenServer.call even monitors a pid. Its
+  # :via resolver raises ArgumentError when its lookup tables are absent.
+  def read({:via, Registry, _} = server, request, timeout) do
+    call(server, request, timeout, :unavailable)
+  rescue
+    ArgumentError -> {:error, :unavailable}
+  end
+
+  def read(server, request, timeout), do: call(server, request, timeout, :unavailable)
+
   def call(server, request, timeout, unconfirmed) do
     GenServer.call(server, request, timeout)
   catch

@@ -162,7 +162,7 @@ human_turn = fn action, damage ->
 end
 
 print_world = fn ->
-  w = Session.read_state(game)
+  {:ok, w} = Session.read_state(game)
   IO.puts("  world: goblin_hp=#{w.goblin_hp}, scene=#{inspect(w.scene)}")
 end
 
@@ -176,7 +176,7 @@ rounds = [
 ]
 
 for {who, turn} <- rounds do
-  current = Session.current(game)
+  {:ok, current} = Session.current(game)
   IO.puts("[#{who}] (turn was #{current})")
   turn.()
   print_world.()

@@ -2,6 +2,7 @@ defmodule ExAgent.ConversationsClusterTest do
   # F3.4: Conversations owned through a cluster registry. The Store arbitrates
   # two owners of one conversation; :global keeps one when a partition heals.
   use ExUnit.Case, async: false
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{Conversations, Event, Server, Store}
   alias ExAgent.Test.ConversationCluster, as: Cluster
@@ -94,7 +95,7 @@ defmodule ExAgent.ConversationsClusterTest do
       %{owner: owner, monitor: monitor} = ctx
       :ok = Cluster.close_gate()
       :ok = Cluster.async_chat(@name, @key, "one")
-      await(fn -> Server.health(owner).status == :running end)
+      await(fn -> read_ok!(Server.health(owner)).status == :running end)
       assert {:ok, "q1"} = Server.send_message(owner, "queued", request_id: "q1")
 
       send(owner, {:exagent_conversation_superseded, self()})
@@ -213,7 +214,7 @@ defmodule ExAgent.ConversationsClusterTest do
   defp running(peer) do
     with pid when is_pid(pid) <- call(peer, Conversations, :whereis, [@name, @key]),
          true <- node(pid) == call(peer, Kernel, :node, []),
-         %{status: :running} <- call(peer, Server, :health, [pid]),
+         {:ok, %{status: :running}} <- call(peer, Server, :health, [pid]),
          do: pid,
          else: (_ -> nil)
   end

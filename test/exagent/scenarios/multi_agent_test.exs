@@ -65,11 +65,11 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
 
       # Drive turn a, then b. Each chat passes a SharedState handle as deps.
       drive(game, "a", a)
-      assert Session.current(game) == "b"
+      assert Session.current(game) == {:ok, "b"}
       drive(game, "b", b)
 
       # Both contributions landed, in turn order (b's is newest, prepended).
-      state = Session.read_state(game)
+      {:ok, state} = Session.read_state(game)
       assert state.transcript == [{"b", "from-b"}, {"a", "from-a"}]
     end
 
@@ -178,11 +178,11 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
 
       # Sequence: triage → billing → triage.
       drive(game, "triage", triage)
-      assert Session.current(game) == "billing"
+      assert Session.current(game) == {:ok, "billing"}
       drive(game, "billing", billing)
-      assert Session.current(game) == "triage"
+      assert Session.current(game) == {:ok, "triage"}
 
-      state = Session.read_state(game)
+      {:ok, state} = Session.read_state(game)
       assert {"triage", "triaging"} in state.transcript
       assert state.resolved == 1
     end
@@ -223,7 +223,7 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
           ]
         )
 
-      %{session_id: id, namespace: namespace, emitter_id: emitter} = Session.health(game)
+      {:ok, %{session_id: id, namespace: namespace, emitter_id: emitter}} = Session.health(game)
       :ok = PubSub.subscribe({PubSub.Local, []}, Event.session_topic(id, namespace))
       {:ok, "a"} = Session.start(game)
 
@@ -234,7 +234,7 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
 
       # Hand off directly to the human, skipping "b".
       assert {:ok, "human"} = Session.handoff(game, "human")
-      assert Session.current(game) == "human"
+      assert Session.current(game) == {:ok, "human"}
 
       assert_receive {:exagent_event,
                       %Event{

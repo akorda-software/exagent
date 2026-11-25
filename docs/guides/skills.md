@@ -66,7 +66,7 @@ conversation:
 - in snapshots and continuations.
 
 `ExAgent.Skills.loaded/1` lists the skills a conversation has loaded. For a
-LiveView, call `ExAgent.Skills.loaded(ExAgent.Server.history(server))` after a
+LiveView, call `{:ok, messages} = ExAgent.Server.history(server)` followed by `ExAgent.Skills.loaded(messages)` after a
 turn, or watch tool events whose tool name is `load_skill`.
 
 `ExAgent.Skill.from_dir/1` checks that the instructions in `SKILL.md` are UTF-8

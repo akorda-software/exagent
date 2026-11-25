@@ -51,9 +51,9 @@ start standalone with `ExAgent.Server.start_link/1` (same opts).
 {:ok, %{output: _}} = ExAgent.Server.chat(dm, "I enter the tavern.")
 {:ok, %{output: _}} = ExAgent.Server.chat(dm, "I pick the lock.")   # sees prior turn
 
-ExAgent.Server.health(dm)
-ExAgent.Server.usage(dm)       # accumulated %Usage{}
-ExAgent.Server.history(dm)     # [ExAgent.Message.t()]
+{:ok, health} = ExAgent.Server.health(dm)
+{:ok, usage} = ExAgent.Server.usage(dm)
+{:ok, messages} = ExAgent.Server.history(dm)
 ```
 
 ### 3. Observe an asynchronous turn

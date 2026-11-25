@@ -47,11 +47,14 @@ IO.puts("first to act: #{first}")
 # A tiny driver: for each participant, run its agent server once and record its
 # reply as a shared-state change. Four turns (two per agent).
 Enum.each(1..4, fn _ ->
-  current = Session.current(session)
-  %{ref: server} = Enum.find(Session.participants(session), &(&1.id == current))
+  {:ok, current} = Session.current(session)
+  {:ok, participants} = Session.participants(session)
+  %{ref: server} = Enum.find(participants, &(&1.id == current))
+
+  {:ok, %{actions: actions}} = Session.read_state(session)
 
   prompt =
-    case Session.read_state(session).actions do
+    case actions do
       [] -> "You take the first turn. What do you do?"
       [{who, action} | _] -> "#{who} did #{action}. What do you do this turn?"
     end
@@ -67,9 +70,10 @@ Enum.each(1..4, fn _ ->
 end)
 
 IO.puts("\n=== final shared state ===")
-final = Session.read_state(session)
+{:ok, final} = Session.read_state(session)
 IO.inspect(final, label: "world")
 
 IO.puts("\n=== closing ===")
 :ok = Session.close(session)
-IO.puts("status: #{Session.status(session)}")
+{:ok, status} = Session.status(session)
+IO.puts("status: #{status}")

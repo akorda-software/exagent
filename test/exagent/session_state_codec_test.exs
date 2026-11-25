@@ -1,5 +1,6 @@
 defmodule ExAgent.SessionStateCodecTest do
   use ExUnit.Case, async: false
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.{Session, Store}
   alias ExAgent.Session.Participant
 
@@ -71,8 +72,8 @@ defmodule ExAgent.SessionStateCodecTest do
     assert raw.shared_state == %{"count" => 1}
     refute ExAgent.Session.Snapshot.serialize(raw) =~ "Codec"
     {:ok, second} = Session.start_link(opts(id, Codec))
-    assert Session.read_state(second) == %State{count: 1}
-    assert Session.current(second) == "b"
+    assert Session.read_state(second) == {:ok, %State{count: 1}}
+    assert Session.current(second) == {:ok, "b"}
 
     assert {:ok, %State{count: 2}, "a"} =
              Session.take_turn(second, "b", fn s -> {:ok, %{s | count: s.count + 1}} end)
@@ -88,8 +89,8 @@ defmodule ExAgent.SessionStateCodecTest do
     id = "bad-codec-#{System.unique_integer([:positive])}"
     {:ok, session} = Session.start_link(opts(id, Broken))
     assert {:error, %ExAgent.CheckpointError{}} = Session.start(session)
-    assert Session.read_state(session) == %State{}
-    assert Session.health(session).persistence.status == :unconfirmed
+    assert Session.read_state(session) == {:ok, %State{}}
+    assert read_ok!(Session.health(session)).persistence.status == :unconfirmed
 
     assert {:error, :not_found} =
              Store.load_session_snapshot({ExAgent.Store.ETS, ExAgent.Store.ETS}, id)
@@ -138,10 +139,10 @@ defmodule ExAgent.SessionStateCodecTest do
 
       assert {:exception, %ArgumentError{message: "shared state codec failed to encode"}} = reason
       assert_received :changed
-      assert Session.read_state(session) == candidate
+      assert Session.read_state(session) == {:ok, candidate}
 
       assert %{persistence: %{status: :unconfirmed, revision: 2, error: diagnostic}} =
-               Session.health(session)
+               read_ok!(Session.health(session))
 
       refute inspect(diagnostic) =~ "codec-private-value"
 
@@ -153,9 +154,9 @@ defmodule ExAgent.SessionStateCodecTest do
       GenServer.stop(session)
 
       {:ok, restored} = Session.start_link(options)
-      assert Session.read_state(restored) == %State{count: 0}
-      assert Session.current(restored) == "a"
-      assert %{persistence: %{status: :confirmed, revision: 1}} = Session.health(restored)
+      assert Session.read_state(restored) == {:ok, %State{count: 0}}
+      assert Session.current(restored) == {:ok, "a"}
+      assert {:ok, %{persistence: %{status: :confirmed, revision: 1}}} = Session.health(restored)
       GenServer.stop(restored)
     end
   end

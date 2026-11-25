@@ -1,5 +1,6 @@
 defmodule ExAgent.RuntimeTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
   alias ExAgent.{AgentSupervisor, Jobs, Runtime, Server, Session}
   alias ExAgent.Models.Test
   @secret "private-runtime-canary"
@@ -75,7 +76,7 @@ defmodule ExAgent.RuntimeTest do
     send(worker, :release)
     assert {:ok, _} = Task.await(task)
     assert {:ok, info} = Runtime.info(server, events: 256)
-    assert info.usage == Server.usage(server)
+    assert info.usage == read_ok!(Server.usage(server))
     assert %{count: 2, last_role: :response} = info.history
     assert is_integer(info.idle_ms) and info.idle_ms >= 0
     assert info.attachments == 0

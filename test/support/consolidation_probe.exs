@@ -298,8 +298,8 @@ defmodule ExAgent.ConsolidationProbe do
       try do
         first = Server.chat(server, "record")
         second = Server.chat(server, "explicit caller retry")
-        history = Server.history(server)
-        usage = Server.usage(server)
+        {:ok, history} = Server.history(server)
+        {:ok, usage} = Server.usage(server)
 
         %{
           completed_effect_visible_in_history:
@@ -327,7 +327,7 @@ defmodule ExAgent.ConsolidationProbe do
       {result, log} =
         ExUnit.CaptureLog.with_log(fn ->
           result = Server.chat(server, "hello")
-          Server.health(server)
+          {:ok, _} = Server.health(server)
           result
         end)
 

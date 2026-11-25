@@ -15,6 +15,7 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
   """
 
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{Event, Models.Test, PubSub, Server}
 
@@ -24,18 +25,18 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
 
       assert {:ok, %{output: "a"}} = Server.chat(server, "one")
       assert {:ok, %{output: "b"}} = Server.chat(server, "two")
-      assert length(Server.history(server)) == 4
-      usage = Server.usage(server)
+      assert length(read_ok!(Server.history(server))) == 4
+      {:ok, usage} = Server.usage(server)
       assert usage.input_tokens >= 2
       assert usage.output_tokens >= 2
 
       assert :ok = Server.reset(server)
-      assert Server.history(server) == []
-      assert %{input_tokens: 0, output_tokens: 0} = Server.usage(server)
+      assert Server.history(server) == {:ok, []}
+      assert {:ok, %{input_tokens: 0, output_tokens: 0}} = Server.usage(server)
 
       # Still alive and useful after reset.
       assert {:ok, %{output: "c"}} = Server.chat(server, "fresh")
-      assert length(Server.history(server)) == 2
+      assert length(read_ok!(Server.history(server))) == 2
     end
   end
 
@@ -82,7 +83,7 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
       # 2. While busy, enqueue a rear item then a steer (front) item.
       {:ok, rear} = Server.send_message(server, "rear")
       {:ok, front} = Server.steer(server, "front")
-      assert Server.health(server).pending == 2
+      assert read_ok!(Server.health(server)).pending == 2
       send(worker, :release_queue)
 
       # A common receive pattern preserves arrival order; pinned ids would skip
@@ -105,7 +106,7 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
         end
 
       assert requested == ["slow", "front", "rear"]
-      assert Server.health(server).pending == 0
+      assert read_ok!(Server.health(server)).pending == 0
     end
   end
 
@@ -129,7 +130,7 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
       wait_for_status(server, :running)
 
       assert :ok = Server.abort(server)
-      assert %{status: :idle} = Server.health(server)
+      assert {:ok, %{status: :idle}} = Server.health(server)
     end
   end
 
@@ -148,8 +149,8 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
       assert_receive {:exagent_event, %Event{type: :run_finished}}, 200
 
       # The streamed request + response are now part of history & usage.
-      assert length(Server.history(server)) == 2
-      assert Server.usage(server).output_tokens > 0
+      assert length(read_ok!(Server.history(server))) == 2
+      assert read_ok!(Server.usage(server)).output_tokens > 0
     end
   end
 
@@ -304,7 +305,7 @@ defmodule ExAgent.Scenarios.StatefulRuntimeTest do
       tries <= 0 ->
         flunk("server never reached #{inspect(status)}")
 
-      Server.health(server).status == status ->
+      read_ok!(Server.health(server)).status == status ->
         :ok
 
       true ->

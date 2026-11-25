@@ -1,5 +1,6 @@
 defmodule ExAgent.SessionTest do
   use ExUnit.Case, async: true
+  import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
   alias ExAgent.{Event, PubSub, Store}
   alias ExAgent.Session
@@ -39,8 +40,8 @@ defmodule ExAgent.SessionTest do
       assert state.log == ["dm"]
 
       # Now it's the bot's turn; it sees the DM's change.
-      assert Session.current(session) == "bot"
-      assert Session.read_state(session).log == ["dm"]
+      assert Session.current(session) == {:ok, "bot"}
+      assert read_ok!(Session.read_state(session)).log == ["dm"]
 
       assert {:ok, _state, "player"} =
                Session.take_turn(session, "bot", fn s -> {:ok, %{s | log: ["bot" | s.log]}} end)
@@ -51,8 +52,8 @@ defmodule ExAgent.SessionTest do
                end)
 
       # Wrapped around to the DM; the whole history is preserved.
-      assert Session.current(session) == "dm"
-      assert Session.read_state(session).log == ["player", "bot", "dm"]
+      assert Session.current(session) == {:ok, "dm"}
+      assert read_ok!(Session.read_state(session)).log == ["player", "bot", "dm"]
     end
 
     test "only the current participant may act" do
@@ -69,7 +70,7 @@ defmodule ExAgent.SessionTest do
                Session.take_turn(session, "b", fn s -> {:ok, %{s | n: s.n + 1}} end)
 
       # State is untouched by the rejected turn.
-      assert Session.read_state(session).n == 0
+      assert read_ok!(Session.read_state(session)).n == 0
     end
   end
 
@@ -117,14 +118,14 @@ defmodule ExAgent.SessionTest do
                Session.update_state(session, 1.0, fn _ -> flunk("unexpected participant") end)
 
       assert :ok = Session.leave(session, 1.0)
-      assert Session.current(session) === 1
+      assert read_ok!(Session.current(session)) === 1
       assert {:ok, "x"} = Session.end_turn(session, 1)
       assert :ok = Session.join(session, id: 1.0)
       assert :ok = Session.leave(session, 1.0)
-      assert Session.current(session) === "x"
+      assert read_ok!(Session.current(session)) === "x"
 
       if policy == :supervisor, do: assert({:ok, 1} = Session.end_turn(session, "x"))
-      assert {:ok, "z"} = Session.end_turn(session, Session.current(session))
+      assert {:ok, "z"} = Session.end_turn(session, read_ok!(Session.current(session)))
       GenServer.stop(session)
     end
   end
@@ -141,11 +142,11 @@ defmodule ExAgent.SessionTest do
       {:ok, _} = Session.start(session)
 
       assert :ok = Session.pause(session)
-      assert Session.status(session) == :paused
+      assert Session.status(session) == {:ok, :paused}
       assert {:error, :paused} = Session.take_turn(session, "a", fn s -> {:ok, s} end)
 
       assert :ok = Session.resume(session)
-      assert Session.status(session) == :running
+      assert Session.status(session) == {:ok, :running}
       assert {:ok, _state, "b"} = Session.take_turn(session, "a", fn s -> {:ok, s} end)
     end
   end
@@ -192,10 +193,10 @@ defmodule ExAgent.SessionTest do
                       %Event{type: :session_turn_changed, seq: last_seq, emitter_id: emitter}}
 
       assert {:ok, :done} = Session.end_turn(session, "reviewer")
-      assert :done = Session.status(session)
-      assert nil == Session.current(session)
+      assert :done = read_ok!(Session.status(session))
+      assert nil == read_ok!(Session.current(session))
       assert Process.alive?(session)
-      assert %{persistence: %{revision: revision}} = Session.health(session)
+      assert {:ok, %{persistence: %{revision: revision}}} = Session.health(session)
 
       assert_receive {:exagent_event,
                       %Event{
@@ -245,8 +246,11 @@ defmodule ExAgent.SessionTest do
       assert events == [:participant_left, :session_done]
       :ok = stop_supervised!({:exagent_session, id})
       restored = start_supervised!({Session, options})
-      assert :done = Session.status(restored)
-      assert %{persistence: %{status: :confirmed, revision: ^revision}} = Session.health(restored)
+      assert :done = read_ok!(Session.status(restored))
+
+      assert {:ok, %{persistence: %{status: :confirmed, revision: ^revision}}} =
+               Session.health(restored)
+
       refute_receive {:exagent_event, %Event{session_id: ^id}}
     end
 
@@ -269,7 +273,7 @@ defmodule ExAgent.SessionTest do
 
       assert {:ok, 7} = Session.start(session)
       assert :ok = Session.join(session, id: "joined", kind: :human)
-      assert "joined" in Enum.map(Session.participants(session), & &1.id)
+      assert "joined" in Enum.map(read_ok!(Session.participants(session)), & &1.id)
       assert {:ok, %{n: 1}, "7"} = Session.take_turn(session, 7, fn s -> %{s | n: 1} end)
       assert {:ok, "joined"} = Session.handoff(session, "joined")
       assert :ok = Session.leave(session, "joined")
@@ -304,7 +308,7 @@ defmodule ExAgent.SessionTest do
       json = Jason.decode!(Jason.encode!(events))
       assert Enum.map(json, &Map.fetch!(&1, "participant_id")) === actors
       assert Enum.map(events, & &1.seq) == Enum.to_list(1..9)
-      emitter = Session.health(session).emitter_id
+      emitter = read_ok!(Session.health(session)).emitter_id
       assert Enum.all?(events, &(&1.emitter_id == emitter and &1.source == :session))
       assert Enum.map(events, & &1.payload.persistence.revision) == [1, 1, 2, 3, 3, 4, 5, 5, 6]
       refute_received {:exagent_event, %Event{session_id: ^id}}
@@ -325,14 +329,14 @@ defmodule ExAgent.SessionTest do
       handle = SharedState.new(session, "dm")
 
       # Read is always allowed.
-      assert SharedState.read(handle).hp == 10
+      assert read_ok!(SharedState.read(handle)).hp == 10
 
       # Propose applies because it's the DM's turn.
       assert {:ok, state} =
                SharedState.propose_change(handle, fn s -> {:ok, %{s | hp: s.hp - 3}} end)
 
       assert state.hp == 7
-      assert Session.read_state(session).hp == 7
+      assert read_ok!(Session.read_state(session)).hp == 7
     end
 
     test "a propose from a non-current participant is rejected" do
@@ -350,7 +354,7 @@ defmodule ExAgent.SessionTest do
       assert {:error, :not_your_turn} =
                SharedState.propose_change(handle, fn s -> {:ok, %{s | x: 1}} end)
 
-      assert Session.read_state(session).x == 0
+      assert read_ok!(Session.read_state(session)).x == 0
     end
   end
 
@@ -358,12 +362,12 @@ defmodule ExAgent.SessionTest do
     test "start never reports an error after committing a transition" do
       {:ok, empty} = Session.start_link(session_id: "empty-start")
       assert {:error, :no_participants} = Session.start(empty)
-      assert :created = Session.status(empty)
-      assert %{persistence: %{mode: :disabled, revision: 0}} = Session.health(empty)
+      assert :created = read_ok!(Session.status(empty))
+      assert {:ok, %{persistence: %{mode: :disabled, revision: 0}}} = Session.health(empty)
 
       {:ok, finished} = Session.start_link(policy: OneTurnPolicy, participants: [p("a"), p("b")])
       assert {:ok, :done} = Session.start(finished)
-      assert :done = Session.status(finished)
+      assert :done = read_ok!(Session.status(finished))
     end
 
     test "child_spec identifies each session and restarts it only after a crash" do

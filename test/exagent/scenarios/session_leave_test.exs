@@ -27,8 +27,8 @@ defmodule ExAgent.Scenarios.SessionLeaveTest do
 
       # "b" leaves mid-turn. Without the fix this deadlocks.
       assert :ok = Session.leave(session, "b")
-      assert Session.current(session) == "c"
-      assert Session.status(session) == :running
+      assert Session.current(session) == {:ok, "c"}
+      assert Session.status(session) == {:ok, :running}
 
       assert {:ok, _, "a"} =
                Session.take_turn(session, "c", fn s -> {:ok, %{s | log: ["c" | s.log]}} end)
@@ -48,7 +48,7 @@ defmodule ExAgent.Scenarios.SessionLeaveTest do
       assert {:ok, _, "wizard"} = Session.take_turn(session, "rogue", fn s -> {:ok, s} end)
 
       assert :ok = Session.leave(session, "wizard")
-      assert Session.current(session) == "fighter"
+      assert Session.current(session) == {:ok, "fighter"}
 
       assert {:ok, _, "rogue"} = Session.take_turn(session, "fighter", fn s -> {:ok, s} end)
     end
@@ -66,8 +66,8 @@ defmodule ExAgent.Scenarios.SessionLeaveTest do
       assert {:ok, "dm"} = Session.start(session)
 
       assert :ok = Session.leave(session, "dm")
-      assert Session.current(session) == "rogue"
-      assert Session.status(session) == :running
+      assert Session.current(session) == {:ok, "rogue"}
+      assert Session.status(session) == {:ok, :running}
 
       # Only workers remain in the cycle now.
       assert {:ok, _, "wizard"} = Session.take_turn(session, "rogue", fn s -> {:ok, s} end)
@@ -87,7 +87,7 @@ defmodule ExAgent.Scenarios.SessionLeaveTest do
       assert {:ok, _, "rogue"} = Session.take_turn(session, "dm", fn s -> {:ok, s} end)
 
       assert :ok = Session.leave(session, "rogue")
-      assert Session.current(session) == "dm"
+      assert Session.current(session) == {:ok, "dm"}
 
       # The following worker pick must not skip "wizard".
       assert {:ok, _, "wizard"} = Session.take_turn(session, "dm", fn s -> {:ok, s} end)
@@ -102,8 +102,8 @@ defmodule ExAgent.Scenarios.SessionLeaveTest do
       assert {:ok, "solo"} = Session.start(session)
 
       assert :ok = Session.leave(session, "solo")
-      assert Session.status(session) == :done
-      assert Session.current(session) == nil
+      assert Session.status(session) == {:ok, :done}
+      assert Session.current(session) == {:ok, nil}
 
       assert {:error, {:not_running, :done}} =
                Session.take_turn(session, "solo", fn s -> {:ok, s} end)
@@ -121,8 +121,8 @@ defmodule ExAgent.Scenarios.SessionLeaveTest do
 
       assert {:ok, "a"} = Session.start(session)
       assert :ok = Session.leave(session, "c")
-      assert Session.current(session) == "a"
-      assert Session.status(session) == :running
+      assert Session.current(session) == {:ok, "a"}
+      assert Session.status(session) == {:ok, :running}
 
       # Next after a is now b (c removed); no one skipped.
       assert {:ok, _, "b"} = Session.take_turn(session, "a", fn s -> {:ok, s} end)
