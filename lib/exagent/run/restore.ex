@@ -22,6 +22,7 @@ defmodule ExAgent.Run.Restore do
          params = %ModelRequestParameters{
            function_tools: Map.values(state.prepared_tools),
            output_tools: outputs,
+           output_functions: Output.output_functions(state.agent),
            output_mode: mode,
            output_object: object,
            allow_text_output: allow_text,
@@ -249,6 +250,7 @@ defmodule ExAgent.Run.Restore do
     params = %ModelRequestParameters{
       function_tools: tools,
       output_tools: outputs,
+      output_functions: Output.output_functions(state.agent),
       output_mode: mode,
       output_object: object,
       allow_text_output: allow_text,

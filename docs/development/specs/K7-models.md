@@ -318,3 +318,22 @@ por perfil.
 4. **Límites del stream:** se mantienen 4096 tokens y chunks en 3.0, y se suben en 3.x con medidas reales.
 5. **Historias `Test` con tool calls:** se acepta que la regla única de respuestas sin continuación las rompa. La guía de migración indica `foreign_history: :portable`.
 6. **Orden y prueba real:** K7 va después de K1 (helper de opciones) y de K3 (validación en la ruta de reintento). La prueba real (K7.7) es parte de G3 y necesita autorización del autor.
+
+## Entró en 3.0: funciones de salida (2026-11-25)
+
+El titular pidió adelantar a 3.0 todo lo previsto para 3.1. K7.6b se implementó con la API de §2.5
+y estos ajustes:
+
+- `Output.function(name, schema, fun, opts \\ [])`: el cuarto argumento solo admite `:description`.
+  El nombre es libre también con una sola salida, porque la función nombra su propia tool.
+- Orden: JSV, changeset, `:output_validators` y después la función, una sola vez. Si un validador
+  reemplaza la salida, la función recibe el reemplazo.
+- Los fallos son `{:output_function_failed, name, r}`: `r` es `{:raised, msg}` para una excepción y
+  `{:invalid_result, _}` para un retorno inesperado.
+- La regla «con C7 el valor debe ser JSON» se aplica a todo run con continuación (C7, frames 10/11 y
+  delegación durable) y exige JSON exacto: claves string, sin structs ni más átomos que `true`,
+  `false` y `nil`.
+- El descriptor de salida pasa a v2 si hay alguna función y marca su rama con
+  `"kind" => "function"`. El nombre de cada función llega en `ModelRequestParameters.output_functions`.
+
+`:prompted` y `:native` para Anthropic y Gemini siguen en su propio corte.

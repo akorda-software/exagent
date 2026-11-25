@@ -91,6 +91,20 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   for mandatory review. Toolsets compose names, selectors and approval floors.
   Reserve the `final_result` prefix for typed output, including unions;
   Toolset names with that prefix raise `ArgumentError`.
+- `ExAgent.Output.function(name, schema, fun, opts \\ [])` (additive) is an
+  output function: the model fills `schema` through the output tool `name`, and
+  `fun.(struct, ctx)` runs once, after `:output_validators`, to produce
+  `Result.output`. `{:retry, message}` or a raised `ExAgent.ModelRetry` counts
+  toward `:output_retries`; `{:error, reason}`, an exception or another return
+  fails with `{:output_function_failed, name, reason}`. With a continuation or
+  in a durable composition the value must be exact JSON, or the run fails with
+  `{:output_not_persistable, name}`. Tool mode only. A crash before the result
+  is persisted calls the function again, so it must be pure or idempotent.
+  `ExAgent.ModelRequestParameters` adds `output_functions` (default `[]`).
+  Persisted format: an output function forces the named output descriptor
+  (version 2) and marks its branch `"kind": "function"`; descriptors without
+  functions are unchanged, and resuming with a function swapped for a plain
+  output (or the reverse) fails with `:continuation_output_changed`.
 - Capability v2 replaces state callbacks with phase hooks and a model-request
   projection. Migrate custom hooks and handle confirmed tool returns separately
   from failures and uncertain outcomes.

@@ -14,6 +14,7 @@ defmodule ExAgent.ModelRequestParameters do
 
   defstruct function_tools: [],
             output_tools: [],
+            output_functions: [],
             output_mode: :text,
             allow_text_output: true,
             output_object: nil,
@@ -34,10 +35,15 @@ defmodule ExAgent.ModelRequestParameters do
   (`System.monotonic_time(:millisecond)`), or `nil` without one. It is set for
   each request so a model that makes several attempts (for example
   `ExAgent.Models.Fallback`) can bound them together; it is never persisted.
+
+  `output_functions` names the `output_tools` whose accepted value goes through
+  an `ExAgent.Output.function/4`. A model offers them like any output tool;
+  the continuation's output descriptor records them.
   """
   @type t :: %__MODULE__{
           function_tools: [Tool.t()],
           output_tools: [Tool.t()],
+          output_functions: [String.t()],
           output_mode: output_mode(),
           allow_text_output: boolean(),
           output_object: output_object() | nil,

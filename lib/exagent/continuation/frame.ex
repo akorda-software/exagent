@@ -1817,31 +1817,39 @@ defmodule ExAgent.Continuation.Frame do
 
   # Legacy single-output fingerprints are part of published checkpoints.
   # Unions persist ordered branch identities without persisting Elixir modules.
-  def output_descriptor(%{
-        output_mode: :tool,
-        output_tools: [_ | _] = tools,
-        allow_text_output: text
-      })
-      when length(tools) > 1 or text do
-    with {:ok, hashes} <- inventory(tools) do
-      {:ok,
-       %{
-         "version" => 2,
-         "mode" => "tool",
-         "allow_text" => text,
-         "outputs" =>
-           Enum.map(tools, fn tool ->
-             %{
-               "kind" => "tool",
-               "name" => tool.name,
-               "fingerprint" => Map.fetch!(hashes, tool.name)
-             }
-           end)
-       }}
+  # Unions, text and output functions use the named descriptor; an output
+  # function's branch is "function", so swapping it for a plain output of the
+  # same schema changes the fingerprint.
+  def output_descriptor(
+        %{output_mode: :tool, output_tools: [_ | _] = tools, allow_text_output: text} = params
+      ) do
+    functions = Map.get(params, :output_functions, [])
+
+    if length(tools) > 1 or text == true or functions != [] do
+      with {:ok, hashes} <- inventory(tools) do
+        {:ok,
+         %{
+           "version" => 2,
+           "mode" => "tool",
+           "allow_text" => text,
+           "outputs" =>
+             Enum.map(tools, fn tool ->
+               %{
+                 "kind" => if(tool.name in functions, do: "function", else: "tool"),
+                 "name" => tool.name,
+                 "fingerprint" => Map.fetch!(hashes, tool.name)
+               }
+             end)
+         }}
+      end
+    else
+      legacy_output_descriptor(params)
     end
   end
 
-  def output_descriptor(params),
+  def output_descriptor(params), do: legacy_output_descriptor(params)
+
+  defp legacy_output_descriptor(params),
     do:
       JSON.normalize(%{
         "mode" => Atom.to_string(params.output_mode),

@@ -43,6 +43,12 @@ defmodule ExAgent.Run.Output do
 
   def output_config(_), do: raise(ArgumentError, "unsupported output mode or output type")
 
+  # The output tools whose accepted value goes through an output function.
+  def output_functions(%ExAgent{output: output, output_mode: :tool}) when output != :text,
+    do: ExAgent.Output.functions!(output)
+
+  def output_functions(_), do: []
+
   # Both typed modes prepare the same JSV validator from the advertised schema,
   # so `:tool` and `:native` apply one pre-check before the Ecto changeset.
   def prepare_request_output(%Run{params: %{output_mode: :native}} = state) do
@@ -152,7 +158,8 @@ defmodule ExAgent.Run.Output do
       )
 
     with {:ok, data} <- validation,
-         {:ok, data} <- check_output(data, state) do
+         {:ok, data} <- check_output(data, state),
+         {:ok, data} <- output_function(branch, data, state) do
       parts = [
         %Part.ToolReturn{tool_name: call.tool_name, content: "ok", tool_call_id: id}
         | Enum.map(siblings, &stub_return/1)
@@ -193,27 +200,80 @@ defmodule ExAgent.Run.Output do
         end
 
       {:fail, reason} ->
-        # Resolve the output call (and its siblings) as rejected rather than
-        # leaving fail/2 to describe it as never executed.
-        state =
-          if state.continuation_version in [10, 11],
-            do: state,
-            else:
-              Run.append_returns(state, [
-                %Part.ToolReturn{
-                  tool_name: call.tool_name,
-                  content: "Output rejected by a validator.",
-                  tool_call_id: id,
-                  status: :failed
-                }
-                | Enum.map(siblings, &stub_return/1)
-              ])
+        reject(state, call, siblings, "a validator", {:output_validation_failed, reason})
 
-        Run.fail(state, {:output_validation_failed, reason})
+      {:reject, reason} ->
+        reject(state, call, siblings, "the output function", reason)
 
       {:stop, reason} ->
         Run.fail(state, reason)
     end
+  end
+
+  # Resolve the output call (and its siblings) as rejected rather than leaving
+  # fail/2 to describe it as never executed.
+  defp reject(state, %Part.ToolCall{} = call, siblings, by, reason) do
+    state =
+      if state.continuation_version in [10, 11],
+        do: state,
+        else:
+          Run.append_returns(state, [
+            %Part.ToolReturn{
+              tool_name: call.tool_name,
+              content: "Output rejected by #{by}.",
+              tool_call_id: call.tool_call_id,
+              status: :failed
+            }
+            | Enum.map(siblings, &stub_return/1)
+          ])
+
+    Run.fail(state, reason)
+  end
+
+  # An output function runs once, on the output the validators accepted. Its
+  # value must be exact JSON when a continuation persists it. Returns
+  # `{:ok, value}`, `{:error, retry_message}` for the retry path, `{:reject,
+  # reason}` or `{:stop, reason}`.
+  defp output_function(%{function: nil}, output, _state), do: {:ok, output}
+
+  defp output_function(%{function: fun, name: name}, output, state) do
+    result =
+      case call_output_function(fun, output, Run.build_context(state)) do
+        {:ok, value} ->
+          if is_nil(state.continuation) or Tool.JSON.normalize(value) === {:ok, value},
+            do: {:ok, value},
+            else: {:reject, {:output_not_persistable, name}}
+
+        {:retry, message} when is_binary(message) ->
+          {:error, message}
+
+        {__MODULE__, :raised_retry, message} ->
+          {:error, message}
+
+        {:error, reason} ->
+          {:reject, {:output_function_failed, name, reason}}
+
+        {__MODULE__, :raised, message} ->
+          {:reject, {:output_function_failed, name, {:raised, message}}}
+
+        other ->
+          {:reject, {:output_function_failed, name, {:invalid_result, inspect(other, limit: 5)}}}
+      end
+
+    case state.execution_scope && ExecutionScope.check(state.execution_scope) do
+      {:error, reason} -> {:stop, reason}
+      _ -> result
+    end
+  end
+
+  defp call_output_function(fun, output, ctx) do
+    fun.(output, ctx)
+  rescue
+    error in ExAgent.ModelRetry -> {__MODULE__, :raised_retry, error.message}
+    error -> {__MODULE__, :raised, Exception.message(error)}
+  catch
+    :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
+    kind, reason -> {__MODULE__, :raised, "#{kind}: " <> inspect(reason, limit: 10)}
   end
 
   defp stub_return(%Part.ToolCall{tool_name: name, tool_call_id: id}),

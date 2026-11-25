@@ -71,6 +71,10 @@ defmodule ExAgent do
   Options must be a keyword list with known, unique keys. Pass `:permissions`
   in the options for each run.
 
+  `:output` is `:text`, an Ecto schema module, an `ExAgent.Output` spec
+  (`ExAgent.Output.tool/2` or the output function `ExAgent.Output.function/4`)
+  or a list of them with at most one `:text`.
+
   Ecto output defaults to `output_mode: :tool`. Explicit `:native` sends a
   separate JSON schema to a model declaring native support; the actual changeset
   still validates the final object. There is no automatic fallback between modes.

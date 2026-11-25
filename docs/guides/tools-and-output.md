@@ -605,6 +605,42 @@ output: %MyApp.Refund{}}` to consume a refund. Text has a binary output and a ni
 branch name. Omit `:text` to require a structured branch. A single schema still
 uses `final_result`. Use tool mode for unions.
 
+## Turn the output into a value
+
+`ExAgent.Output.function(name, schema, fun)` keeps the schema the model fills
+and makes the run's output what `fun.(struct, ctx)` returns:
+
+```elixir
+price = fn %MyApp.Order{} = order, ctx ->
+  case MyApp.Prices.quote(order, ctx.deps.catalog) do
+    {:ok, total} -> {:ok, %{"sku" => order.sku, "total_cents" => total}}
+    {:error, :unknown_sku} -> {:retry, "That SKU does not exist; pick one from the catalog."}
+  end
+end
+
+agent = ExAgent.new(model: model, output: ExAgent.Output.function("quote", MyApp.Order, price))
+{:ok, %ExAgent.Result{output: %{"total_cents" => _}, output_name: "quote"}} = ExAgent.run(agent, prompt)
+```
+
+The model sees a `quote` tool with the `MyApp.Order` schema. The run calls the
+function once, after the schema and the `:output_validators` accepted the
+struct, so a validator that replaces the output hands the replacement to the
+function. `{:retry, message}` (or `raise ExAgent.ModelRetry`) asks the model
+again and spends `:output_retries`. `{:error, reason}`, an exception or another
+return fails the run with `{:output_function_failed, "quote", reason}`.
+
+A function may also be one branch of a union, such as
+`[MyApp.Invoice, ExAgent.Output.function("quote", MyApp.Order, price), :text]`,
+and its name is free also for a single output. The function must be pure or
+idempotent: a crash before the run persists its result calls it again, so put
+effects in tools with approval. With a continuation, or inside a durable
+composition or delegation, the value must be exact JSON (string keys, no
+structs or other atoms), or the run fails with `{:output_not_persistable,
+"quote"}`. The continuation records which branches are functions; resuming
+with a plain output in place of a function, or the reverse, fails with
+`:continuation_output_changed`. Native mode takes a schema module, not an
+output function.
+
 ## Choose native output deliberately
 
 Native JSON Schema uses `output_mode: :native` on the agent with an OpenAI Chat
@@ -627,6 +663,6 @@ discard a wire refusal beside otherwise valid JSON; ExAgent validates the
 exposed response, not the original wire representation. Verify native output
 against the deployed model before relying on it.
 
-API: `ExAgent.Tools`, `ExAgent.Tool`,
+API: `ExAgent.Tools`, `ExAgent.Tool`, `ExAgent.Output`,
 `ExAgent.OutputSchema`,
 `ExAgent.ModelRetry`.
