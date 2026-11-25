@@ -20,6 +20,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   antes del despacho. Pendiente la cualificación con proveedores reales.
 
 - **Resultados de tools en PostgreSQL (ola 5).** Implementados el adaptador por ámbito, la migración optativa y el mantenimiento por lotes. `tool_result_postgres_test.exs` y `tool_result_restore_test.exs` ejercitan cuotas concurrentes y recuperación Frame3/10/11 con PostgreSQL 17.4 local. La instalación del Repo, el barrido de caducados y la política de backups corresponden al host.
+- **Conversaciones de evaluación (ola 5).** Implementados turnos guionizados,
+  límite previo a IO y revisión/reanudación C7 por intento. Evidencia offline
+  en `eval_scenario_test.exs` y `examples/conversation_eval.exs` con ETS,
+  contador externo, judge, replay, pass^k e informe JSON. La simulación del
+  usuario por modelo y los perfiles reales quedan fuera de esta evidencia.
+
 - **Ecto opcional (ola 4).** Implementada la salida Ecto opcional con rechazo en la definición si falta la dependencia. Sonda reproducible `elixir test/support/without_ecto.exs` para texto, tools, MCP, Server, Jobs y Frame3. Los mapas JSON Schema como `:output` quedan para evaluación en 3.x.
 - **Revisión de terminal, previews, plan y workspace.** Corregidos los ocho
   hallazgos en `after_run_test.exs`, `output_preview_test.exs` y

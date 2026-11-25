@@ -9,7 +9,7 @@ defmodule ExAgent.Eval.ReportJSON do
   # The reader maps every key and enumerated value explicitly: a fresh VM has
   # not necessarily loaded the modules that define these atoms
   # (String.to_existing_atom/1 would reject a valid report).
-  @result_keys Map.new(@fields, &{&1, String.to_atom(&1)})
+  @result_keys Map.new(["turn_count" | @fields], &{&1, String.to_atom(&1)})
   @score_keys Map.new(~w(name score passed reason error), &{&1, String.to_atom(&1)})
   @case_keys %{"name" => :name, "digest" => :digest}
   @evaluator_keys %{"name" => :name, "threshold" => :threshold}
@@ -44,6 +44,7 @@ defmodule ExAgent.Eval.ReportJSON do
     rows =
       for r <- report.results do
         row = r |> Map.from_struct() |> Map.delete(:output)
+        row = if is_nil(r.turn_count), do: Map.delete(row, :turn_count), else: row
 
         row = %{
           row
@@ -194,7 +195,8 @@ defmodule ExAgent.Eval.ReportJSON do
   defp nullable_text?(s), do: is_nil(s) or is_binary(s)
 
   defp result?(r) do
-    (Record.exact?(r, @fields) or Record.exact?(r, ["output_preview" | @fields])) and
+    is_map(r) and Record.exact?(Map.drop(r, ["output_preview", "turn_count"]), @fields) and
+      (not Map.has_key?(r, "turn_count") or Record.positive?(r["turn_count"])) and
       is_binary(r["case"]) and Record.positive?(r["attempt"]) and is_boolean(r["passed"]) and
       (is_nil(r["fixture"]) or Map.has_key?(@fixtures, r["fixture"])) and
       (is_nil(r["run_status"]) or Map.has_key?(@run_statuses, r["run_status"])) and

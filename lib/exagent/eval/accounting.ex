@@ -30,6 +30,25 @@ defmodule ExAgent.Eval.Accounting do
   end
 
   @doc false
+  def scenario(turns) do
+    parts = Enum.map(turns, &from_counts(&1.accounting))
+    totals = combine(parts)
+
+    %{
+      input_tokens: if(totals.token_coverage.input != :unknown, do: totals.input_tokens),
+      output_tokens: if(totals.token_coverage.output != :unknown, do: totals.output_tokens),
+      token_coverage: totals.token_coverage,
+      requests: if(totals.request_coverage == :complete, do: totals.requests),
+      tool_calls:
+        if(Enum.all?(turns, &is_integer(&1.tool_calls)),
+          do: Enum.sum(Enum.map(turns, & &1.tool_calls))
+        ),
+      cost_cents: totals.cost_cents,
+      known_cost_cents: totals.known_cost_cents
+    }
+  end
+
+  @doc false
   # Grading that an evaluator reports: an `ExAgent.Result`, an
   # `ExAgent.RunError` (its partial result), an `ExAgent.Message.Usage` or a
   # list of them. `{:ok, nil}` for an empty list.

@@ -1328,6 +1328,12 @@ con `job_id` y `name` en los metadatos.
 *Eval.* `run(target, cases, evaluators:, concurrency: 4, timeout: 120_000, evaluator_timeout: 120_000, repeat: 1, run_opts:)`
 devuelve un `Report`; una configuración inválida, incluidos nombres de evaluador repetidos, lanza `ArgumentError` antes de ejecutar nada.
 El target es `%ExAgent{}` o `fn input, run_opts -> {:ok, result} | {:error, reason} end`.
+Con un agente, `Eval.Scenario.new(turns, max_turns: 16, reviewer: ...)` como
+entrada representa una conversación por intento. Cada turno recibe historial
+y modelo del anterior. Las decisiones del guion pasan por el revisor y el Store
+C7 del host, con identidad nueva por turno. La trayectoria conserva los
+mensajes nuevos y la contabilidad cualificada de cada turno para los evaluadores.
+El informe agrega cada resultado acumulado de reanudación una sola vez.
 `Case.new(name, input, expected:, metadata:, run_opts:)`. `evaluator(name, fun/1, threshold: 1.0, model:)`
 recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fixture`) y devuelve `true | false | 0..1 | :skip`,
 `{valor, razón}`, `{:error, texto}` o, con el uso de su modelo, `{valor, razón, uso}` y
@@ -1636,6 +1642,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Incluir el contenido en el diario duplicaría datos privados y ampliaría la retención de C7. El TTL permite recoger huérfanos incluso cuando el host no conserva el registro que los originó.
 - **Impacto y migración.** Migración SQL versión 1 optativa y barrido periódico a cargo del host. No cambia el formato de la referencia. La lectura de un resultado carga su contenido completo.
 - **Evidencia.** `tool_result_postgres_test.exs` contrasta aislamiento, carreras, caducidad y limpieza por lotes. `tool_result_restore_test.exs` reanuda Frame3/10/11 en procesos nuevos y cuenta las llamadas a la tool.
+
+### 2026-11-25 — Conversaciones guionizadas en Eval
+
+- **Problema.** Evaluar una corrección seguida de aprobación exigía implementar historial, decisiones, reanudación y medición en un target propio.
+- **Decisión.** Un escenario finito constituye un intento. El límite se valida antes de abrir el Store. Cada turno conserva su modelo e historial y obtiene un ID C7 nuevo. El guion solo reanuda con la referencia lista entregada por una decisión autorizada.
+- **Alternativas.** Una fila por turno alteraría pass^k y los pares. Contar tanto la pausa como el resultado reanudado duplicaría peticiones y tools.
+- **Impacto y migración.** Entrada aditiva y campo JSON v1 opcional `turn_count`; los lectores estrictos de terceros deben admitirlo. La trayectoria queda en memoria para el evaluador. Las filas anteriores siguen siendo legibles.
+- **Evidencia.** `eval_scenario_test.exs` cubre aprobación por ID, edición, rechazo, replay con juez, fallos y uso parcial. `examples/conversation_eval.exs` comprueba una escritura real en ETS por intento tras corregir la instrucción.
 
 ### 2026-11-25 — Ecto opcional para schemas de salida
 

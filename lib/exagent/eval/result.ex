@@ -19,6 +19,10 @@ defmodule ExAgent.Eval.Result do
   report success as `:succeeded`. Absent or unrecognized statuses give `nil`.
   An evaluator can pass a run whose status is `:paused`.
 
+  A scripted conversation adds `turn_count`, the number of user turns
+  attempted. Its counts cover the entire conversation. Resuming a turn
+  replaces its paused accounting with the cumulative result.
+
   `continuation_id` is the logical ID returned by a successful paused target,
   when present as a valid UTF-8 string of 1 to 512 bytes. Other attempts
   record `nil`. Use the ID with the trusted scoped Store and the host's
@@ -38,6 +42,7 @@ defmodule ExAgent.Eval.Result do
   defstruct [
     :case,
     :attempt,
+    :turn_count,
     :fixture,
     :run_status,
     :continuation_id,

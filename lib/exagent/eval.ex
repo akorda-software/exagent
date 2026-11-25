@@ -33,6 +33,11 @@ defmodule ExAgent.Eval do
   `fn input, run_opts -> ExAgent.run(...) end` returning `{:ok, result}` or
   `{:error, reason}`, for agents that need per-case setup.
 
+  For a multi-turn agent target, use an `ExAgent.Eval.Scenario` as the case
+  input. One attempt covers the whole script under the same timeout. The
+  final turn provides `:result` and `:output`. Evaluators can inspect each
+  turn in `:trajectory`, and `tool_called/2` counts calls across the script.
+
   ## Evaluators
 
   An evaluator has a name and a function of the case's outcome (`t:outcome/0`)
@@ -59,7 +64,7 @@ defmodule ExAgent.Eval do
   `calibration/3` measures an evaluator against human labels.
   """
 
-  alias ExAgent.Eval.{Accounting, Case, Evaluator, Report, Result}
+  alias ExAgent.Eval.{Accounting, Case, Evaluator, Report, Result, Scenario}
   alias ExAgent.Message
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Tool.OutputLimit
@@ -75,7 +80,8 @@ defmodule ExAgent.Eval do
           required(:output) => term(),
           required(:result) => ExAgent.result() | nil,
           required(:error) => term() | nil,
-          optional(:fixture) => ExAgent.Fixture.t()
+          optional(:fixture) => ExAgent.Fixture.t(),
+          optional(:trajectory) => [map()]
         }
 
   @typedoc "What a grading run reports: see the moduledoc's Grading usage."
@@ -228,6 +234,10 @@ defmodule ExAgent.Eval do
       do: raise(ArgumentError, "target must be an agent or a function of (input, run_opts)")
 
     if is_struct(target, ExAgent), do: Enum.each(cases, &validate_case_options!(&1, run_opts))
+
+    for %Case{input: %Scenario{} = scenario} = c <- cases,
+        do: Scenario.validate!(scenario, target, Keyword.merge(run_opts, c.run_opts))
+
     unique_evaluators!(evaluators)
     runs = for c <- cases, attempt <- 1..repeat, do: {c, attempt}
 
@@ -505,7 +515,7 @@ defmodule ExAgent.Eval do
   end
 
   defp compact_outcome(%{result: result} = outcome, true) when is_map(result),
-    do: %{outcome | result: Map.take(result, @report_fields)}
+    do: outcome |> Map.put(:result, Map.take(result, @report_fields)) |> Map.delete(:trajectory)
 
   defp compact_outcome(outcome, _unscored?), do: outcome
 
@@ -539,26 +549,32 @@ defmodule ExAgent.Eval do
     opts = if fixture, do: Keyword.put(opts, :fixture, fixture), else: opts
     started = System.monotonic_time(:millisecond)
 
-    {output, result, error} =
+    {output, result, error, extra} =
       try do
         case call(target, c.input, opts) do
+          {:scenario, turns, result, error} when is_struct(c.input, Scenario) ->
+            output = if is_nil(error), do: result.output
+
+            {output, result, error,
+             %{trajectory: turns, turn_count: length(turns), counts: Accounting.scenario(turns)}}
+
           {:ok, %{output: output} = result} ->
-            {output, result, nil}
+            {output, result, nil, %{}}
 
           {:error, %ExAgent.RunError{reason: reason, partial: partial}} ->
-            {nil, partial, reason || :error}
+            {nil, partial, reason || :error, %{}}
 
           {:error, reason} ->
-            {nil, nil, reason || :error}
+            {nil, nil, reason || :error, %{}}
 
           other ->
-            {nil, nil, {:invalid_target_result, other}}
+            {nil, nil, {:invalid_target_result, other}, %{}}
         end
       rescue
-        error -> {nil, nil, {:raised, Exception.message(error)}}
+        error -> {nil, nil, {:raised, Exception.message(error)}, %{}}
       catch
-        :exit, reason -> {nil, nil, {:exit, reason}}
-        :throw, value -> {nil, nil, {:throw, value}}
+        :exit, reason -> {nil, nil, {:exit, reason}, %{}}
+        :throw, value -> {nil, nil, {:throw, value}, %{}}
       end
 
     %{
@@ -572,6 +588,7 @@ defmodule ExAgent.Eval do
       error: error,
       duration_ms: System.monotonic_time(:millisecond) - started
     }
+    |> Map.merge(extra)
   end
 
   defp paused_continuation_id(%{status: :paused, continuation: %{id: id}}, nil) do
@@ -592,7 +609,7 @@ defmodule ExAgent.Eval do
     }
 
   defp score_all(%{error: nil} = outcome, evaluators) do
-    view = %{case: outcome.case, output: outcome.output, result: outcome.result, error: nil}
+    view = Map.take(outcome, [:case, :output, :result, :error, :trajectory])
 
     view =
       if outcome[:fixture],
@@ -629,7 +646,8 @@ defmodule ExAgent.Eval do
       grading: scored |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1) |> Accounting.combine()
     }
 
-    struct!(Result, Map.merge(Accounting.counts(result, outcome.error), fields))
+    counts = outcome[:counts] || Accounting.counts(result, outcome.error)
+    struct!(Result, fields |> Map.merge(counts) |> Map.put(:turn_count, outcome[:turn_count]))
   end
 
   defp count(value) when is_integer(value) and value >= 0, do: value
@@ -640,6 +658,9 @@ defmodule ExAgent.Eval do
        do: status
 
   defp run_status(_), do: nil
+
+  defp call(%ExAgent{} = agent, %Scenario{} = scenario, opts),
+    do: Scenario.run(agent, scenario, opts)
 
   defp call(%ExAgent{} = agent, input, opts), do: ExAgent.run(agent, input, opts)
   defp call(fun, input, opts), do: fun.(input, opts)
@@ -864,6 +885,7 @@ defmodule ExAgent.Eval do
   When a model response has omitted parts, visible matches give a lower bound.
   They can establish presence or disprove an exact count they already exceed.
   An undecidable count records a grading error at every threshold.
+  A scenario supplies the new messages of every scripted turn, in order.
   """
   @spec tool_called(String.t(), keyword()) :: Evaluator.t()
   def tool_called(name, opts \\ []) when is_binary(name) do
@@ -912,6 +934,8 @@ defmodule ExAgent.Eval do
       end
     end)
   end
+
+  defp tool_history!(%{trajectory: turns}, nil), do: Enum.flat_map(turns, & &1.messages)
 
   defp tool_history!(%{result: %{steps: _}}, nil),
     do: raise(ArgumentError, "tool_called requires :step for a workflow")
@@ -1041,6 +1065,8 @@ defmodule ExAgent.Eval do
   reviewer is told that the target supplied no transcript. If provided,
   `:messages` must be a list of ExAgent messages. In imported histories,
   a notice identifies model response parts omitted by the runtime.
+  For scenarios the first prompt describes the task and the transcript covers
+  every scripted turn, including subsequent corrections.
 
   Workflow results require `:step`. Pass `step: "id"` to review the overall answer using only that direct step's
   retained transcript. The task and expected answer still come from the case.
@@ -1113,7 +1139,12 @@ defmodule ExAgent.Eval do
             "\n\nKey content:\n<key_content>\n#{bounded(text(c.expected), quarter)}\n</key_content>",
           else: ""
 
-      task = c.input |> ExAgent.Message.Transcript.user_text() |> bounded(quarter)
+      task =
+        case c.input do
+          %Scenario{turns: [{prompt, _} | _]} -> prompt
+          input -> ExAgent.Message.Transcript.user_text(input)
+        end
+        |> bounded(quarter)
 
       prompt =
         "Criteria:\n#{criteria}\n\nTask:\n<task>\n#{task}\n</task>" <>
@@ -1144,6 +1175,9 @@ defmodule ExAgent.Eval do
     end)
     |> Map.put(:model, reviewer.model)
   end
+
+  defp judge_transcript!(%{trajectory: turns}, nil, max_bytes),
+    do: turns |> Enum.flat_map(& &1.messages) |> Message.Transcript.render(max_bytes)
 
   defp judge_transcript!(%{result: %{steps: _}}, nil, _),
     do: raise(ArgumentError, "judge requires :step for a workflow")

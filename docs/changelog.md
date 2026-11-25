@@ -385,6 +385,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- `ExAgent.Eval.Scenario.new/2` accepts bounded conversations with scripted
+  prompts and C7 approve, edit, deny and resume actions. Each repeat scores
+  one complete conversation. Tool checks and judges use the trajectory and
+  report usage counts each logical turn once. Version 1 JSON adds the optional
+  `turn_count` key to conversation rows. Readers that enforce exact keys
+  should accept this positive integer before importing a scenario report.
+  Existing single-input cases and saved baselines need no migration.
+
 - Optional Igniter tasks install conversation infrastructure and generate a
   host-owned Phoenix chat with Oban resume delivery. The generated LiveView
   filters transcript fields and holds uncertain admission IDs. Port both fixes

@@ -82,6 +82,9 @@ defmodule ExAgent.Eval.Report do
 
   Inputs are not stored: each case is identified by name and a digest of its
   input, expectation and evaluators. Errors keep only their portable diagnostic.
+  For a scenario the digest includes its script and turn limit. Scenario
+  rows can carry `turn_count`. Reviewer credentials and turn transcripts
+  stay outside this representation.
   Options: `:output_preview`, the bytes of each output kept (0 to 1024, default
   1024; `0` omits the field), and `:reasons` (default `true`), which keeps each
   score's reason up to 2,048 bytes; `false` writes `null`. Judge reasons quote
@@ -104,7 +107,13 @@ defmodule ExAgent.Eval.Report do
 
     cases =
       Enum.map(cases, fn c ->
-        data = [c.input, c.expected, evaluators]
+        input =
+          case c.input do
+            %ExAgent.Eval.Scenario{} = s -> {:scenario, s.max_turns, s.turns}
+            input -> input
+          end
+
+        data = [input, c.expected, evaluators]
 
         digest =
           case Jason.encode(data, maps: :strict) do

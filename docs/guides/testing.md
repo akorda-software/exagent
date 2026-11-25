@@ -142,6 +142,56 @@ application starts.
 
 ## Measure quality with evals
 
+### Script a conversation
+
+Pass an `Eval.Scenario` as the input to an agent case. This example checks that
+a correction reaches the second request and that the agent answers it.
+
+```elixir
+alias ExAgent.Eval
+alias ExAgent.Message.Part.User
+
+model = %ExAgent.Models.Test{script: [
+  "I will use red.",
+  fn messages, _ ->
+    ["Use red.", "Correction: use blue."] =
+      for %User{content: text} <- ExAgent.Message.parts(messages), do: text
+    "blue"
+  end
+]}
+script = Eval.Scenario.new(["Use red.", "Correction: use blue."], max_turns: 2)
+entry = Eval.Case.new("correct the color", script, expected: "blue")
+report = Eval.run(ExAgent.new(model: model), [entry], evaluators: [Eval.equals()], repeat: 3)
+true = report.summary.reliability[3].pass_hat_k == 1.0
+```
+
+A turn can also be `{prompt, actions}`. For example,
+`{"Correction: publish Blue.", [{:approve, "publish"}, :resume]}` first runs
+the prompt, approves the pending root call, then resumes from the decision's
+ready reference. Use `{:deny, name}` to deny one call or
+`{:edit, name, replacement_args}` to approve validated replacement arguments.
+If two calls have the same name, select one with `{name, call_id}`. Configure
+the actor and authorization callback on the scenario and pass the C7 config
+without an ID in `:run_opts`. Each user turn opens its own scoped record. The
+test host controls the store's lifetime. A script can end at an unresolved
+pause. After the last approval makes a record ready, include `:resume`.
+
+`outcome.trajectory` gives custom evaluators each turn's new messages, actions,
+qualified accounting, tool reservations, runtime effect attempts and final
+status. Check an actual write by looking up the turn's `run_id` in a test
+counter or table. The built-in tool evaluator and judge see messages across
+the script. Reports count resumed usage once and expose the number of user
+turns attempted. One repeat, one timeout and one paired comparison observation
+each cover an entire conversation. A timeout can discard the in-flight
+trajectory. Replay runs tools and authorization against fresh records.
+
+Run the reference case with `EXAGENT_OFFLINE=1 MIX_ENV=test mix run
+examples/conversation_eval.exs`. It checks the corrected title, the authorized
+tool call, the completed ETS continuation and a single observed write per
+attempt.
+
+### Score a set of cases
+
 Deterministic tests prove your integration; they cannot tell whether a new
 prompt, model or tool makes the agent answer better. `ExAgent.Eval` runs the
 agent on a set of cases with a real model, scores each run and summarizes pass

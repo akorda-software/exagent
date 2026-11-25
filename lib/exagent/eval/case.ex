@@ -16,6 +16,7 @@ defmodule ExAgent.Eval.Case do
   `:metadata` (any map, for custom evaluators) and `:run_opts` (merged into the
   run options for this case, for example `deps:`). Unknown or duplicate
   options raise `ArgumentError`. An agent target takes an `ExAgent` prompt.
+  Pass an `ExAgent.Eval.Scenario` for a scripted conversation.
   A function target defines its own input type.
   """
   @spec new(String.t(), term(), keyword()) :: t()
