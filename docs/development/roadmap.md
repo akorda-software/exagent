@@ -13,6 +13,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Tools en Bedrock Converse (ola 6).** Evaluación offline cerrada con rechazo
+  del perfil en ReqLLM 1.31.0. `req_llm_bedrock_test.exs` verifica SigV4, ida
+  y vuelta individual con Claude 3 Haiku, pérdida de sobre, identidad y
+  autoridad, rechazo previo al efecto y C7, errores HTTP y uso cualificado.
+  Pendientes corrección upstream, reevaluación offline y cualificación real.
+
 - **Ventana de contexto del proveedor (ola 5).** Error tipado y recuperación
   opcional de un solo reintento en runs vivos. Fixtures offline de OpenAI,
   Anthropic, Gemini y OpenRouter y pruebas de cuota, contabilidad, guardrails y

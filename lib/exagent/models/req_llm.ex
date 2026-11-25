@@ -37,6 +37,10 @@ defmodule ExAgent.Models.ReqLLM do
   | `:gemini_v1` | `:google` (Gemini API) | yes | no | both |
   | `:text_v1` | any other provider, or `:openai` without wire | buffered text only | no | `:disabled` |
 
+  Amazon Bedrock resolves to `:text_v1`. On the Converse route, stock ReqLLM
+  1.31.0 can merge distinct tool calls and discard their execution ownership.
+  ExAgent rejects Bedrock tools at definition time.
+
   The wire is the one `ReqLLM.model/1` declares: stock itself declares
   `openai_responses` for the OpenAI ids it routes to Responses (o-series,
   `gpt-4o`, `gpt-4.1`, `gpt-5`), so the profile follows the endpoint stock will
@@ -590,6 +594,12 @@ defmodule ExAgent.Models.ReqLLM do
     model = settle!(model)
     {:ok, resolved} = Backend.model(model.model)
     name = "#{label(resolved)} (profile #{inspect(model.profile)})"
+
+    if tools? and resolved.provider == :amazon_bedrock do
+      raise ArgumentError,
+            "#{name} does not support tools: stock ReqLLM loses Bedrock Converse " <>
+              "argument envelope and tool identity evidence"
+    end
 
     if tools? and not tools_supported?(model, resolved),
       do:
@@ -1786,7 +1796,8 @@ defmodule ExAgent.Models.ReqLLM do
               usage_field(flags, dimension)
 
             dimension in [:input, :output] ->
-              true
+              # Converse fills omitted counters with zero and supplies no presence flag.
+              resolved.provider != :amazon_bedrock or value > 0
 
             dimension == :reasoning and model.profile != :openai_responses_v1 ->
               value > 0 and value != output

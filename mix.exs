@@ -54,6 +54,8 @@ defmodule ExAgent.MixProject do
     [
       {:igniter, "~> 0.8", optional: true, runtime: false},
       {:req_llm, "~> 1.31.0"},
+      # Sign the offline Bedrock qualification requests with ReqLLM's IAM backend.
+      {:ex_aws_auth, "~> 1.6", only: :test, optional: true},
       {:req, "~> 0.7.4"},
       {:finch, "~> 0.24"},
       # Decoder floors protect library consumers too; dependency lockfiles do

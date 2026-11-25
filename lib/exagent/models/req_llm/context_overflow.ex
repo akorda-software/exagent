@@ -10,6 +10,8 @@ defmodule ExAgent.Models.ReqLLM.ContextOverflow do
 
     if Map.get(error, :kind) == :context_length_exceeded or
          Map.get(error, :provider_code) == "context_length_exceeded" or
+         (provider == :amazon_bedrock and status == 400 and
+            body["message"] == "Input is too long for requested model.") or
          rejection?(provider, detail) do
       {:context_overflow, reported_usage(body, detail)}
     else

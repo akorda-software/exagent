@@ -182,6 +182,53 @@ planifican cada caso: construyen el agente y no envían nada.
 que al menos un caso de tools reenvíe reasoning reproducible (cifrado en
 Responses, firmado en Anthropic) aceptado por el proveedor.
 
+### Bedrock Converse con Claude (pendiente)
+
+Primero ejecutar `EXAGENT_OFFLINE=1 MIX_ENV=test mix test test/exagent/req_llm_bedrock_test.exs`.
+Con ReqLLM 1.31.0, verde significa que se reprodujeron la pérdida de evidencia
+y el rechazo de ExAgent. Para reabrir el perfil, verificar que una versión
+oficial conserva los dos IDs, el sobre y la propiedad de cada llamada y
+replantear esas expectativas antes de incorporar Bedrock al runner G3.
+
+Con autorización de gasto y un modelo habilitado en la cuenta, la siguiente
+sonda de AWS CLI v2 y `jq` comprueba la ruta regional con dos solicitudes
+SigV4 y un resultado sintético. Preparar `AWS_REGION`, `BEDROCK_MODEL_ID`,
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` y, para credenciales temporales,
+`AWS_SESSION_TOKEN`. Los fixtures usan `us-west-2` y
+`anthropic.claude-3-haiku-20240307-v1:0`. Si la cuenta exige otro modelo o
+un perfil de inferencia, registrar el ID efectivo como candidato distinto.
+
+```bash
+(
+  set -eu
+  export AWS_MAX_ATTEMPTS=1 AWS_PAGER=""
+  messages='[{"role":"user","content":[{"text":"Call echo once and then report its result."}]}]'
+  tools='{"tools":[{"toolSpec":{"name":"echo","description":"Synthetic echo","inputSchema":{"json":{"type":"object","properties":{"arguments":{"type":"object"}},"required":["arguments"],"additionalProperties":false}}}}]}'
+  converse() {
+    aws bedrock-runtime converse --region "$AWS_REGION" --model-id "$BEDROCK_MODEL_ID" \
+      --messages "$1" --tool-config "$2" --inference-config '{"maxTokens":128}' --output json
+  }
+  first=$(converse "$messages" "$(jq -c '.toolChoice={tool:{name:"echo"}}' <<< "$tools")")
+  call=$(jq -ce 'select(.stopReason=="tool_use") | [.output.message.content[].toolUse // empty]
+    | select(length==1) | .[0] | select(.name=="echo" and .type==null and
+      (.toolUseId|type=="string" and length>0) and (.input|keys==["arguments"]) and
+      (.input.arguments|type=="object"))' <<< "$first")
+  next=$(jq -cn --argjson m "$messages" --argjson r "$first" --argjson c "$call" \
+    '$m+[$r.output.message,{role:"user",content:[{toolResult:{toolUseId:$c.toolUseId,content:[{text:"ok"}]}}]}]')
+  converse "$next" "$tools" | jq -e 'select(.stopReason=="end_turn") | {stopReason,usage}'
+)
+```
+
+La sonda acredita acceso y wire del servicio. Para aceptar el adaptador se
+necesita además el mismo recorrido por ExAgent con uso cualificado y errores
+tipados, y aprobación C7 reanudada en proceso nuevo: una ejecución de la tool
+con idénticos región, ruta y modelo efectivo, cero ejecuciones al cambiar cada
+campo por separado. La admisión de streaming exige el mismo oráculo sobre
+ConverseStream, incluidos fragmentos truncados y bloques de servidor.
+[Converse](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html) ·
+[ConverseStream](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html) ·
+[Error de longitud de Bedrock](https://repost.aws/knowledge-center/bedrock-validation-exception-errors)
+
 **MCP.** `test/support/mcp_sdk_interop/run.py --profile all` cruza el cliente con
 el SDK oficial de Python 2.2.0 (stdio y cuatro perfiles HTTP, peers sintéticos en
 localhost). `test/support/mcp_real_servers/run.py --run --python <python3>`

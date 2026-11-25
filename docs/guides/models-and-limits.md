@@ -138,6 +138,17 @@ Tools on `:text_v1` fail the same way. Checks that depend on a request
 (modality, history, options changed after `new/1`) return
 `%RequestError{reason: {:unsupported, what}}` before IO.
 
+### Amazon Bedrock Converse
+
+Bedrock resolves to `:text_v1`. ExAgent rejects function and output tools at
+agent construction. The offline candidate was Claude 3 Haiku on the regional
+`/model/{modelId}/converse` route, using stock ReqLLM 1.31.0 and SigV4. A single
+enveloped request and result kept their ID. Two calls with distinct IDs and
+identical arguments became one call. A duplicated `arguments` key became a
+valid-looking envelope, and the `server_tool_use` marker disappeared from both
+buffered responses and stream chunks. This prevents safe local execution and
+durable approval. Live qualification is pending. [AWS tool use block](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ToolUseBlock.html)
+
 ## Choose the reasoning mode
 
 `reasoning_mode` is `:disabled` or `:enabled` and is always stored explicitly.

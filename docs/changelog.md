@@ -11,6 +11,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Amazon Bedrock stays on buffered `:text_v1` after offline Claude 3 Haiku
+  Converse qualification. Defining tools now explains the loss of envelope
+  and tool identity evidence. Streaming tools and C7 tool approvals are
+  unavailable. Live qualification is pending. When migrating error handlers,
+  match `:context_overflow` for Bedrock's specific HTTP 400 input-length
+  rejection. Treat zero token counts without presence evidence as unknown
+  (`nil`) in Bedrock usage. [Profile](guides/models-and-limits.md#amazon-bedrock-converse)
+
 - Provider input-window rejections now carry `RequestError.reason == :context_overflow`.
   Applications matching the generic `:model_request_failed` atom inside
   `RequestError` should handle the new reason. Opt in to one smaller request
