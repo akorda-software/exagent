@@ -321,8 +321,9 @@ checking its count. Scratch and Memory create implicit directories.
 
 The directory backend uses the filesystem's resolved destination and its size
 when accounting for a replacement under the write lock. Names inherit the
-filesystem's case rules. Testing covered case-sensitive POSIX filesystems.
-On case-insensitive mounts, spellings can alias a file. A host policy that
+filesystem's case rules. Testing covers case-sensitive POSIX filesystems and,
+with `bin/check-casefold`, a Linux casefold tmpfs. On case-insensitive mounts,
+spellings alias one file and count against the quota once. A host policy that
 requires distinct names must enforce that requirement when selecting a mount.
 
 For offloaded tool returns, mount the same store passed to `Tool.OutputLimit` as

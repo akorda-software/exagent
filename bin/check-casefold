@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Runs the workspace suite on a case-insensitive filesystem without privileges:
+# a private user+mount namespace mounts a casefold tmpfs over ./tmp (where
+# ExUnit's @tag :tmp_dir creates directories). Nothing is formatted and the
+# mount disappears with the namespace. Requires Linux >= 6.13 (tmpfs casefold)
+# and unprivileged user namespaces.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd -- "$root"
+mkdir -p tmp
+export EXAGENT_CHECK_ROOT=$root
+# shellcheck disable=SC1091
+source .exagent-local/check-env.sh 2>/dev/null || true
+exec unshare -rm bash -c '
+  set -euo pipefail
+  mount -t tmpfs -o casefold tmpfs tmp
+  chattr +F tmp
+  echo probe > tmp/CaseProbe
+  test -f tmp/caseprobe || { echo "casefold mount is not case-insensitive" >&2; exit 1; }
+  rm tmp/CaseProbe
+  EXAGENT_OFFLINE=1 MIX_ENV=test mix test test/exagent/workspace_and_plan_test.exs "$@"
+' bash "$@"
