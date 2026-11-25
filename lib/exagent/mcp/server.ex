@@ -205,15 +205,8 @@ defmodule ExAgent.MCP.Server do
            deadline: ctx.deadline,
            permissions: permissions
          ) do
-      {:ok, %{status: :succeeded, output: %mod{} = output}} ->
-        # Use an embedded schema's JSON field dump when it has no custom encoder.
-        if function_exported?(mod, :__schema__, 1) and
-             Jason.Encoder.impl_for(output) == Jason.Encoder.Any,
-           do: {:ok, Ecto.embedded_dump(output, :json)},
-           else: {:ok, output}
-
       {:ok, %{status: :succeeded, output: output}} ->
-        {:ok, output}
+        {:ok, ExAgent.OutputSchema.Adapter.dump(output)}
 
       {:error, %ExAgent.RunError{reason: {:usage_limit_exceeded, _, _} = reason}} ->
         {:error, reason}

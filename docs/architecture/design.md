@@ -377,7 +377,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - `ExAgent.Tool`: struct de definición y helpers `new/1`, `prepare/1`, `validate_args/2`, `validate_result/2` y `definition/1`.
 - `ExAgent.Tools`: `use` más las macros `deftool` (con ctx como primer argumento) y `tool_plain`. Genera `tools/0`, `tool/1` y `__exagent_tool_names__/0`.
 - `ExAgent.Schema`: traduce el AST de un typespec a un fragmento JSON Schema. Solo lo usa `Tools`.
-- `ExAgent.OutputSchema`: deriva el JSON Schema de un módulo Ecto (`json_schema/1`) y valida con su changeset (`validate/2`).
+- `ExAgent.OutputSchema`: con Ecto presente al compilar deriva el JSON Schema de un módulo (`json_schema/1`), valida con su changeset (`validate/2`), castea previews y serializa structs sin encoder propio para MCP y eventos. Sin Ecto, la definición de una rama con schema falla con `ArgumentError` antes del IO.
 - `ExAgent.Capability` (behaviour v2, todos los callbacks opcionales) y `ExAgent.ModelRequest` (struct público de la petición). El runtime de fases es `ExAgent.Run.Capabilities` (privado): inventario, settings, guard 2.x y las cadenas `before_*` en orden de lista y `after_*`/`on_*_error` en orden inverso.
 - Capabilities (structs): `Tool.OutputLimit`, `Tool.RepeatGuard` y `Tool.Search`. `Tool.Advisor` es otra cosa: una fábrica de `%Tool{}`. No dependen de `ExAgent.Run` (tampoco Skills, Memory ni Compaction; lo comprueba `capability_v2_test.exs`).
 - `ExAgent.Judge`: `output_validator/1` y `approver/1`.
@@ -1598,6 +1598,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Ecto opcional para schemas de salida
+
+- **Problema.** El núcleo de texto instalaba Ecto y la expansión de structs de Ecto impedía compilar sin sus BEAM. La auditoría contó 102 BEAM (2,1 MiB) en su copia.
+- **Decisión.** Compilar el soporte de schemas cuando el consumidor aporta Ecto. La frontera de definición detecta una petición de salida Ecto antes de ejecutar el modelo. Los schemas JSON de las tools siguen usando JSV.
+- **Alternativas.** Otro paquete obligaría a coordinar versiones. Aceptar un mapa como `:output` exige definir la forma del resultado y su validación en todos los modos y en la restauración. Se aplaza a 3.x.
+- **Impacto y migración.** El host que usa schemas Ecto declara `{:ecto, "~> 3.14 and >= 3.14.3"}` y recompila ExAgent. Conserva sus changesets, los valores de salida y el formato de las continuaciones.
+- **Evidencia.** `test/support/without_ecto.exs` compila las fuentes en una VM limpia y ejercita texto, tools, MCP y Frame3. Con Ecto, `output_schema_test.exs` y `mcp/server_test.exs` cubren la validación y la serialización del resultado.
 
 ### 2026-11-25 — El dueño del transporte supervisa su pool Finch
 

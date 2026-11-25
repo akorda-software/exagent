@@ -8,7 +8,7 @@ defmodule PackageAcceptance.MixProject do
   def application, do: [extra_applications: [:logger]]
 
   defp deps do
-    base = [{:exagent, path: "vendor/exagent"}]
+    base = [{:exagent, path: "vendor/exagent"}, {:ecto, "~> 3.14 and >= 3.14.3"}]
     api = [{:opentelemetry_api, "~> 1.5.0"}]
     sdk = [{:opentelemetry, "~> 1.7.0"}]
     exporter = [{:opentelemetry_exporter, "~> 1.11.0", runtime: false}]

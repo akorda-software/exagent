@@ -19,7 +19,7 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | jason | `~> 1.4` | 1.4.5 | runtime | — |
 | jsv | `~> 0.28.0` | 0.28.0 | runtime | Incluye la corrección GHSA-cvmg-hgv6-jqcp y admite IDNA 8. |
 | idna | `~> 8.0`, opcional | 8.0.0 | transitiva vía JSV | CVE-2026-117678. JSV acepta versiones anteriores; el requisito opcional fija la resolución del consumidor cuando IDNA está en el grafo. |
-| ecto | `~> 3.14 and >= 3.14.3` | 3.14.3 | runtime | Excluye las versiones afectadas por GHSA-cxjx-vmm2-qr8r. |
+| ecto | `~> 3.14 and >= 3.14.3`, opcional | 3.14.3 | host | Reflexión, changesets y serialización de schemas de salida. Excluye las versiones afectadas por GHSA-cxjx-vmm2-qr8r. |
 | telemetry | `~> 1.0` | 1.4.3 | runtime | — |
 | plug | `~> 1.18`, opcional | 1.20.4 | host | Servidor MCP como Plug (Streamable HTTP); sólo compila si la aplicación trae Plug. |
 | telemetry_metrics | `~> 1.1`, opcional | 1.2.0 | host | Definiciones de `ExAgent.Telemetry.metrics/0`; sólo compila si la aplicación lo trae. |
@@ -35,6 +35,13 @@ Transitivas relevantes: llm_db 2026.11.4 (catálogo empaquetado, exigido por
 ReqLLM 1.31), zoi 0.19.0, nimble_options 1.2.0, splode 0.3.3, toml 0.7.0,
 websockex 0.5.1, gproc 1.2.0 (vía grpcbox 0.18.0, sólo con el exporter de test)
 y tls_certificate_check 1.36.0.
+
+Con las dependencias de test ya compiladas, ejecuta desde la raíz
+`elixir test/support/without_ecto.exs`. En una VM nueva, la sonda compila
+`lib/` sin los BEAM de ExAgent, Ecto, Ecto SQL ni Postgrex en el code path.
+Ejercita texto, Server, Jobs, una tool JSON, el servidor MCP y una aprobación
+Frame3 con Models.Test, y comprueba el rechazo de salidas Ecto antes del IO.
+La suite Mix ordinaria conserva Ecto para probar los changesets.
 
 Aplicaciones del repositorio con su propio grafo:
 

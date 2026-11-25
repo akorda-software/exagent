@@ -658,6 +658,13 @@ the tools themselves.
 
 ## Return an Ecto struct
 
+Add `{:ecto, "~> 3.14 and >= 3.14.3"}` to your application's dependencies
+before compiling ExAgent. Each structured `:output` branch takes an Ecto
+schema module. The changeset decides whether the model's final value is
+valid in tool, prompted and native modes. A plain JSON Schema map is accepted
+for tool arguments and results but cannot serve as an agent's `:output`.
+Text output and JSON tools work without Ecto.
+
 ```elixir
 defmodule DocumentationDistance do
   use Ecto.Schema

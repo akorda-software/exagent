@@ -11,6 +11,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- **Breaking (3.0)** — Ecto is now optional. Applications using Ecto
+  output schemas or importing Ecto through ExAgent must declare
+  `{:ecto, "~> 3.14 and >= 3.14.3"}` in their own dependencies and recompile
+  ExAgent. Text agents, JSON tools, MCP and text continuations can omit Ecto.
+  Structured output keeps its changeset validation in every mode.
+
 - A live Server with guardrails advances conversation history on successful
   turns. Read failed-turn evidence from `RunError.partial`. Tool input guards
   receive nested JSON string keys for hook and reviewer edits. A failed

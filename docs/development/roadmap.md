@@ -13,6 +13,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Ecto opcional (ola 4).** Implementada la salida Ecto opcional con rechazo en la definición si falta la dependencia. Sonda reproducible `elixir test/support/without_ecto.exs` para texto, tools, MCP, Server, Jobs y Frame3. Los mapas JSON Schema como `:output` quedan para evaluación en 3.x.
+
 - **Identidad de workflow (ola 4).** Frame y StructuralSnapshot validan la identidad persistida con `Coordination.WorkflowBinding`. `workflow_binding_test.exs` contrasta las huellas y los errores con las fixtures 2.3.0 de secuencia y flujo.
 - **Revisión de guardrails y servidor MCP.** Correcciones implementadas en
   historial reutilizable, ACK, política de argumentos, hooks, incertidumbre,

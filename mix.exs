@@ -65,7 +65,7 @@ defmodule ExAgent.MixProject do
       # JSV also accepts older IDNA versions. Constrain consumer resolution
       # while IDNA is present in the dependency graph (CVE-2026-117678).
       {:idna, "~> 8.0", optional: true},
-      {:ecto, "~> 3.14 and >= 3.14.3"},
+      {:ecto, "~> 3.14 and >= 3.14.3", optional: true},
       {:telemetry, "~> 1.0"},
       # Optional host integrations: the MCP server Plug and Telemetry.Metrics
       # definitions compile only when the application brings these packages.
@@ -80,9 +80,7 @@ defmodule ExAgent.MixProject do
       # Exercise native OTLP locally without adding an exporter to consumers.
       {:opentelemetry_exporter, "~> 1.11.0", only: :test, runtime: false},
       # Only for ExAgent.Store.Postgres tests (the TestRepo needs the adapter).
-      # ExAgent.Store.Postgres itself only calls Ecto.Repo.query/3 (from :ecto,
-      # already a dependency); a host app that wants a durable store brings its
-      # own ecto_sql + postgrex for its repo.
+      # The host provides its Repo with ecto_sql and postgrex.
       {:ecto_sql, "~> 3.12", only: :test},
       {:postgrex, "~> 0.23.0", only: :test},
       {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}

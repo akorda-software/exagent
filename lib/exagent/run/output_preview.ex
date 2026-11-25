@@ -2,8 +2,8 @@ defmodule ExAgent.Run.OutputPreview do
   @moduledoc false
   # Parses application JSON from normalized model events. Nothing here feeds
   # the model response, validators, tool execution, history or journal.
-  alias Ecto.Changeset
   alias ExAgent.{Output, Retention, Run}
+  alias ExAgent.OutputSchema.Adapter
 
   @max_bytes 65_536
   defstruct [
@@ -89,7 +89,7 @@ defmodule ExAgent.Run.OutputPreview do
     p = %{p | sampled: p.bytes, chunks: [bytes]}
 
     with {:ok, attrs} <- members(bytes, p),
-         {:ok, output} <- cast_partial(p.schema, attrs),
+         {:ok, output} <- Adapter.implementation!().cast_partial(p.schema, attrs),
          true <- output !== p.last and Retention.bytes(output) <= p.limit do
       Run.emit(state, :output_partial, %{output: output})
       ExAgent.Telemetry.execute([:output, :partial], %{count: 1}, %{mode: p.mode})
@@ -97,25 +97,6 @@ defmodule ExAgent.Run.OutputPreview do
     else
       _ -> p
     end
-  end
-
-  defp cast_partial(module, attrs) do
-    changeset = partial_changeset(struct(module), attrs)
-
-    if changeset.valid? and
-         Enum.any?(module.__schema__(:fields), &Map.has_key?(attrs, Atom.to_string(&1))),
-       do: {:ok, Changeset.apply_changes(changeset)}
-  catch
-    _, _ -> nil
-  end
-
-  defp partial_changeset(%module{} = source, attrs) do
-    embeds = module.__schema__(:embeds)
-    scalars = module.__schema__(:fields) -- embeds
-
-    Enum.reduce(embeds, Changeset.cast(source, attrs, scalars), fn field, changeset ->
-      Changeset.cast_embed(changeset, field, with: &partial_changeset/2)
-    end)
   end
 
   defp object_input(bytes, %{codec: :arguments_envelope}) do

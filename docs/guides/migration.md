@@ -14,6 +14,14 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. Once 3.0 writes newer bindings or decision
 formats, keep those records on a compatible reader.
 
+### Declare Ecto when using schemas
+
+3.0 makes Ecto optional. If you use Ecto schemas for agent output or rely on
+ExAgent to provide Ecto to your application, declare
+`{:ecto, "~> 3.14 and >= 3.14.3"}` in your application's `mix.exs` and
+recompile ExAgent. This includes agents exported through MCP and schemas
+referenced by pending continuations. Text agents and JSON tools can omit Ecto.
+
 ### Phoenix chat and job integrations
 
 Hosts that copied the earlier LiveView or Oban macros can migrate their

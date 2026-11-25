@@ -209,14 +209,8 @@ defmodule ExAgent.Run.Config do
         ":tool for text output (#{inspect(mode)} needs an Ecto schema :output)"
       )
 
-  defp output!(output, mode) when mode in [:native, :prompted] do
-    check!(
-      is_atom(output) and output not in [nil, true, false] and Code.ensure_loaded?(output) and
-        function_exported?(output, :__schema__, 1),
-      :output,
-      ":text or an Ecto schema module"
-    )
-  end
+  defp output!(output, mode) when mode in [:native, :prompted],
+    do: ExAgent.OutputSchema.Adapter.validate_module!(output)
 
   defp output!(_output, _mode),
     do: Options.invalid!(@definition, :output_mode, ":tool, :native or :prompted")

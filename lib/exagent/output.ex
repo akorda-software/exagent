@@ -98,9 +98,7 @@ defmodule ExAgent.Output do
             mod -> %__MODULE__{module: mod}
           end
 
-        unless is_atom(spec.module) and Code.ensure_loaded?(spec.module) and
-                 function_exported?(spec.module, :__schema__, 1),
-               do: invalid!(":text or an Ecto schema module")
+        ExAgent.OutputSchema.Adapter.validate_module!(spec.module)
 
         unless is_nil(spec.description) or is_binary(spec.description),
           do: invalid!("a string tool description")

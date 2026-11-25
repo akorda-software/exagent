@@ -642,16 +642,11 @@ defmodule ExAgent.Event do
     _, _ -> nil
   end
 
-  defp preview_value(%module{} = output) do
-    if function_exported?(module, :__schema__, 1) and
-         Jason.Encoder.impl_for(output) == Jason.Encoder.Any,
-       do: output |> Ecto.embedded_dump(:json) |> json_value(),
-       else: json_value(output)
+  defp preview_value(output) do
+    output |> ExAgent.OutputSchema.Adapter.dump() |> json_value()
   catch
     _, _ -> %{serialization_error: true}
   end
-
-  defp preview_value(output), do: json_value(output)
 
   defp json_value(value) do
     ExAgent.SnapshotData.json(value)

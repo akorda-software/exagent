@@ -52,6 +52,9 @@ credentials. In Phoenix, `mix exagent.install` and `mix exagent.gen.live Chat`
 
 ## Tools and typed output
 
+For the `MyApp.Forecast` output schema below, add
+`{:ecto, "~> 3.14 and >= 3.14.3"}` to your application's dependencies.
+
 ```elixir
 defmodule MyApp.Weather do
   use ExAgent.Tools
