@@ -6,18 +6,24 @@ if Code.ensure_loaded?(Oban) do
     # admission receipt outlives both Oban retries and a Server process.
     def migration_sql do
       """
-      CREATE TABLE IF NOT EXISTS exagent_jobs (
-        scope text NOT NULL,
-        id text NOT NULL,
-        token text NOT NULL,
-        spec bytea NOT NULL,
-        expires_at bigint NOT NULL,
-        phase text NOT NULL DEFAULT 'queued',
-        starting_until bigint,
-        held_revision bigint,
-        notice text NOT NULL DEFAULT 'pending',
-        PRIMARY KEY (scope, id)
-      )
+      DO $jobs$
+      BEGIN
+        CREATE TABLE IF NOT EXISTS exagent_jobs (
+          scope text NOT NULL,
+          id text NOT NULL,
+          token text NOT NULL,
+          spec bytea NOT NULL,
+          expires_at bigint NOT NULL,
+          phase text NOT NULL DEFAULT 'queued',
+          starting_until bigint,
+          held_revision bigint,
+          notice text NOT NULL DEFAULT 'pending',
+          PRIMARY KEY (scope, id)
+        );
+        ALTER TABLE exagent_jobs ADD COLUMN IF NOT EXISTS result_export text
+          CHECK (result_export IN ('sending', 'dispatched'));
+      END;
+      $jobs$
       """
     end
 
@@ -116,6 +122,16 @@ if Code.ensure_loaded?(Oban) do
 
     def notice(h, row, before, after_state) do
       update(h, row, "notice = $4", "notice = $5", [after_state, before])
+    end
+
+    def mark_result_export(h, id, before, after_state) do
+      sql = """
+      UPDATE exagent_jobs SET result_export = $4
+      WHERE scope = $1 AND id = $2 AND phase <> 'pruned' AND result_export IS NOT DISTINCT FROM $3
+      """
+
+      with {:ok, %{num_rows: n}} <- query(h, sql, [h.scope, id, before, after_state]),
+           do: {:ok, n}
     end
 
     def prune_expired(h, row) do

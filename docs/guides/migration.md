@@ -236,6 +236,12 @@ to `exagent_snapshots` and pass `segments: true` to
 the same Store descriptor and run
 `Mix.Tasks.Exagent.Doctor.run(["--json", "--check-store"])`.
 
+Doctor checks `segment_parent text`, `segment_refs bigint[]`,
+`segment_digest bytea` and the validated cascading foreign key to the
+parent. The version 3 migration rejects preexisting segment columns with
+other types. Correct an incompatible layout in a host migration before
+enabling fragmented writes.
+
 Coordinate the switch across replicas before enabling writes. The segmented
 Store reads earlier inline rows and can convert each row on its next
 successful write. Include the complete table in backup and restore.
@@ -465,6 +471,10 @@ timestamp. Custom adapters can advertise `snapshot_cas: true` in
 `capabilities/1` once they atomically accept creation, the immediate
 successor, and identical bytes, rejecting other writes with `:superseded`.
 
+PostgreSQL compares inline and fragmented snapshots with the same portable
+JSON reader under the row lock. Snapshots carrying escaped NUL data can be
+advanced without rewriting the existing rows ahead of time.
+
 A tool returning `nil` now stores JSON `null` in the history. 2.x stored the
 text `"nil"` for both a missing value and that literal string; the loader keeps
 those strings because their original value cannot be inferred. When upgrading
@@ -520,6 +530,16 @@ Move evaluation off the terminal path if a callback currently grades inline.
 For text grading, explicitly authorize each text field you pass. Existing
 offline evaluation suites can continue to use the same evaluators.
 [Online evaluation](testing.md#sample-confirmed-terminals)
+
+### Durable evaluation exports
+
+For an existing `exagent_jobs` table, run
+`execute(ExAgent.Jobs.Durable.migration_sql())` in a new host migration.
+Upgrade all collectors for the same worker and evaluator version together.
+Existing jobs and grades remain readable. A result from a candidate that
+already exported its grade can have an empty marker. When reoffering such a
+result during upgrade, deduplicate at the receiver by evaluation ID.
+[Durable evaluation](testing.md#deliver-grading-with-jobs-durable)
 
 ### Configuration errors raise before IO
 

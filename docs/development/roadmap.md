@@ -18,9 +18,10 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   admisión y deduplica por ámbito, run y versión. Exporta telemetría y
   un LogRecord OTLP correlacionado. `eval_online_test.exs` comprueba
   saturación, privacidad, juez, acuses y HTTP por loopback.
-  `eval_online_durable_test.exs` verifica admisión y entrega sobre
-  PostgreSQL 17.4 local. La cola en memoria puede perder pendientes
-  al reiniciar. Pendiente la cualificación con un Collector real.
+  En PostgreSQL 17.4, `eval_online_durable_test.exs` verifica la migración
+  de admisiones previas y una reserva de exportación por ID aun tras
+  reinicios, dos colas o un fallo del callback. Una interrupción puede
+  dejar el envío incompleto. Pendiente la cualificación con un Collector real.
 - **Traspaso solicitado por el modelo (ola 12, punto 7).** El catálogo
   declara destinos y el especialista responde dentro del mismo run volátil.
   `handoff_test.exs` comprueba cierre de lote, permisos, plazo, ledger,
@@ -34,6 +35,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   de 1.341 a 418 MB y el WAL de 1.501 a 587 MB. El p95 de la tercera ola fue
   43,6 y 46,5 ms. Las pruebas con PostgreSQL verifican lectura 2.x, ledger
   cualificado, CAS concurrente, poda por ámbito y Jobs con acuse perdido.
+  Las regresiones de QA verifican rechazo de tipos v3 incompatibles y
+  sucesores con NUL escapado bajo bloqueo en ambos layouts.
   [Mediciones y límites](../guides/observability.md#optional-segmented-store).
 
 - **Entrega por demanda en el chat (ola 12, punto 2).** El Server coalesce

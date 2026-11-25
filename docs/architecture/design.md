@@ -1205,8 +1205,8 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - Doctor carga las rutas de módulos compilados del host y deja sus aplicaciones
   paradas. Con el Repo ya activo, `--check-store` comprueba lectura de las
   columnas de snapshots y cabeceras en una consulta que devuelve cero filas.
-  Con `segments: true` comprueba también las columnas de segmentos y la
-  referencia al padre con borrado en cascada.
+  Con `segments: true` verifica en `pg_attribute` las tres columnas y sus
+  tipos. Exige la referencia validada al padre con borrado en cascada.
 - El borrado de snapshots en PostgreSQL valida el cuerpo de texto bajo bloqueo
   y condiciona el DELETE a ese mismo cuerpo. Las consultas que leen, comparan
   o borran el cuerpo se ejecutan sin log ni telemetría de Ecto.
@@ -1447,6 +1447,9 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
   Un escritor resuelve los segmentos después de bloquear el padre, con la
   revisión ganadora ya visible. El reducer recibe el mismo JSON y comprueba
   el ledger, el coste cualificado y los recibos con los códecs vigentes.
+  La migración v3 comprueba los tipos de columnas preexistentes bajo
+  bloqueo de tabla. Para snapshots inline y segmentados, el mismo lector
+  JSON coteja la revisión bajo bloqueo de fila y admite NUL escapado.
 - Writer efímero enlazado a la raíz que desaparece mientras espera al humano — el callback `ask` bloqueado no sobrevive a una VM nueva.
 - `decide` solo persiste datos; reanudar es otro paso (`resume` o un job) — permite encolar en la misma transacción SQL que la decisión.
 - Bandeja `pending/2` + `decide(request)`/`supply_result(call)`, con binding por item y no por revisión — evita que cada consumidor reconstruya la identidad desde el JSON persistido y permite decidir un lote leído una vez.
@@ -1678,7 +1681,10 @@ job abierto por worker y ámbito, también tras reiniciar la cola.
 El resultado confirmado alimenta
 `[:exagent, :eval, :online, :result]` y el LogRecord OTLP
 `gen_ai.evaluation.result`. La correlación conserva solo IDs del span.
-La reapertura de la cola puede volver a exportar el mismo ID de evento.
+La fila del job confirma una sola reserva de exportación por ID estable.
+La cola que la obtiene emite ambas señales y confirma el despacho local.
+Un fallo intermedio puede dejar una reserva sin despacho completo.
+Una nueva oferta conserva esa reserva y evita repetir el envío.
 
 **Invariantes y guards.**
 - El uso del hijo se registra una sola vez, en el ledger de los ancestros. La tool delegada no devuelve uso. Motivo: evitar la doble suma.
@@ -1959,6 +1965,22 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Reejecutar hooks en recuperación arriesga repetir efectos del host. Una huella del aviso fija solo la salida proyectada. La historia del chat no aporta identidad de solicitud.
 - **Impacto y migración.** Los registros publicados conservan su formato. Actualizar los hosts que copiaron el generador y pasar `finish_reason: :stop` en `skip` y `recover`. Un intento de reproducir un antiguo recibo de reconciliación sin el hash de la propuesta puede devolver `:operation_conflict`.
 - **Evidencia.** Regresiones de esquema, demanda y Jobs en `tool_result_schema_test.exs`, `server_demand_test.exs`, `jobs_test.exs` y `durable_jobs_test.exs`. El arnés `gen-live` comprueba la vista generada en PostgreSQL privado.
+
+### 2026-11-25 — Exportación de evaluaciones durables (QA ola 12)
+
+- **Problema.** Reofertar un job confirmado tras reiniciar duplicaba telemetría y OTLP con el mismo ID.
+- **Decisión.** Reservar el despacho en la fila de admisión y confirmarlo tras la emisión local. Conservar la reserva si se pierde el acuse.
+- **Alternativas.** Una marca tras la emisión deja una ventana de duplicación. Deduplicar en el receptor exige un consumidor idempotente para cada señal.
+- **Impacto y migración.** Reejecutar el DDL de Jobs para agregar `result_export`. La reserva permite un solo intento de despacho. El host confirma la aceptación en el Collector. Los jobs previos conservan sus datos.
+- **Evidencia.** `eval_online_durable_test.exs` comprueba la actualización de filas existentes, dos reinicios, competencia de colas y el fallo del callback tras la reserva.
+
+### 2026-11-25 — Tipos de segmentos y revisiones inline (QA ola 12)
+
+- **Problema.** Doctor aceptaba columnas v3 incompatibles. El CAS inline rechazaba NUL escapado al convertir a `jsonb`.
+- **Decisión.** Leer tipos en `pg_attribute` desde Doctor y la migración v3. Unificar la comparación de snapshots con el lector portable bajo bloqueo.
+- **Alternativas.** Convertir columnas automáticamente requeriría decidir cómo conservar sus datos. La proyección SQL de cabeceras exige v2, mientras el CAS también admite tablas v1.
+- **Impacto y migración.** Corregir los tipos incompatibles antes de habilitar segmentos. Los valores JSON y formatos publicados conservan su lectura.
+- **Evidencia.** PostgreSQL 17.4 prueba tipos incorrectos con FK válida, NUL escapado, escritor rival y restauración de C7 publicado.
 
 ### 2026-11-25 — Evaluación de terminales de producción
 

@@ -322,7 +322,7 @@ defmodule ExAgent.Mix.Doctor do
   defp failed_read(layout) do
     migration =
       if layout == :segments,
-        do: "version 3 (fragmented snapshots and cascade)",
+        do: "version 3 (segment column types and cascade)",
         else: "version 2 (snapshot headers)"
 
     row(

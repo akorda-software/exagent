@@ -199,12 +199,71 @@ defmodule ExAgent.DoctorTest do
     assert %{status: :missing, action: action} = check_store.()
     assert action =~ "version 3"
 
-    for stmt <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+    for _ <- 1..2,
+        stmt <- Store.Postgres.migration_sql(:up, version: 3, table: table),
         do: TestRepo.query!(stmt)
 
     assert %{status: :ok} = check_store.()
     TestRepo.query!("ALTER TABLE #{table} DROP CONSTRAINT #{table}_segment_parent_fkey")
     assert %{status: :missing} = check_store.()
+  end
+
+  @tag :postgres
+  test "check-store rejects mistyped segment columns even with a validated cascade" do
+    table = "doctor_segment_types_#{System.unique_integer([:positive])}"
+    :ok = Store.Postgres.migrate(TestRepo, table)
+
+    on_exit(fn ->
+      for version <- [2, 1],
+          stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: TestRepo.query!(stmt)
+    end)
+
+    TestRepo.query!("""
+    ALTER TABLE #{table}
+      ADD COLUMN segment_parent text REFERENCES #{table}(key) ON DELETE CASCADE,
+      ADD COLUMN segment_refs text,
+      ADD COLUMN segment_digest bytea
+    """)
+
+    config = {TestRepo, table: table, segments: true}
+    opts = [store: {Store.Postgres, config}, check_store: true]
+    assert %{status: :missing} = check(Doctor.report(:doctor_consumer, opts), "store.postgres")
+  end
+
+  @tag :postgres
+  test "migration 3 rejects wrong preexisting segment types before changing the table" do
+    for {column, wrong_type} <- [
+          {"segment_parent", "character varying"},
+          {"segment_refs", "text"},
+          {"segment_digest", "text"}
+        ] do
+      table = "doctor_partial_segments_#{System.unique_integer([:positive])}"
+      :ok = Store.Postgres.migrate(TestRepo, table)
+
+      on_exit(fn ->
+        for version <- [2, 1],
+            stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+            do: TestRepo.query!(stmt)
+      end)
+
+      TestRepo.query!("ALTER TABLE #{table} ADD COLUMN #{column} #{wrong_type}")
+      [install_columns | _] = Store.Postgres.migration_sql(:up, version: 3, table: table)
+
+      assert {:error, %Postgrex.Error{postgres: %{code: :datatype_mismatch, message: message}}} =
+               TestRepo.query(install_columns, [], log: false)
+
+      assert message =~ "Store migration 3"
+
+      assert [[^column, ^wrong_type]] =
+               TestRepo.query!(
+                 """
+                 SELECT attname::text, atttypid::regtype::text FROM pg_catalog.pg_attribute
+                 WHERE attrelid = $1::text::regclass AND attname LIKE 'segment_%'
+                 """,
+                 [table]
+               ).rows
+    end
   end
 
   test "mixed MCP pools and incompatible profiles fail the static check" do

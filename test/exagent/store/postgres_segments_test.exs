@@ -226,6 +226,69 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     assert {:ok, ^cleared} = Store.load_agent_snapshot(Store.scoped(c.inline, "a"), "chat")
   end
 
+  test "snapshot CAS accepts escaped NUL data in inline and fragmented snapshots", c do
+    migrate(c, :up)
+
+    first =
+      Snapshot.new(
+        agent_id: "chat",
+        metadata: %{"escaped" => <<0>>, "body" => String.duplicate("ñ", 2_000)}
+      )
+
+    successor = Snapshot.new(agent_id: "chat", revision: 1, metadata: %{"escaped" => <<0>>})
+
+    for {layout, namespace} <- [{c.segmented, "segmented"}, {c.inline, "inline"}] do
+      store = Store.scoped(layout, namespace)
+      assert :ok = Store.save_agent_snapshot(store, first)
+      assert {:ok, ^first} = Store.load_agent_snapshot(store, "chat")
+
+      parts = fragments(c, key(namespace, :agent, "chat"))
+      assert parts != [] == (layout == c.segmented)
+
+      assert :ok = Store.save_agent_snapshot(store, successor)
+      assert :ok = Store.save_agent_snapshot(store, successor)
+      assert {:error, :superseded} = Store.save_agent_snapshot(store, first)
+      assert {:ok, ^successor} = Store.load_agent_snapshot(store, "chat")
+    end
+  end
+
+  test "an inline snapshot CAS sees the winner after waiting for the row lock", c do
+    old = Snapshot.new(agent_id: "chat", metadata: %{"escaped" => <<0>>})
+    newest = %{old | revision: 1, metadata: %{"value" => "winner"}}
+    stale = %{newest | metadata: %{"value" => "loser"}}
+    caller = self()
+
+    assert :ok = Store.save_agent_snapshot(c.inline, old)
+
+    winner =
+      Task.async(fn ->
+        TestRepo.transaction(fn ->
+          assert :ok = Store.save_agent_snapshot(c.inline, newest)
+          send(caller, :snapshot_written)
+          receive do: (:commit -> :ok)
+        end)
+      end)
+
+    assert_receive :snapshot_written, 2_000
+
+    loser =
+      Task.async(fn ->
+        TestRepo.checkout(fn ->
+          [[backend]] = sql("SELECT pg_backend_pid()").rows
+          send(caller, {:backend, backend})
+          Store.save_agent_snapshot(c.inline, stale)
+        end)
+      end)
+
+    assert_receive {:backend, backend}
+    await_lock(backend, System.monotonic_time(:millisecond) + 2_000)
+    assert {:ok, ^old} = Store.load_agent_snapshot(c.inline, "chat")
+    send(winner.pid, :commit)
+    assert {:ok, :ok} = Task.await(winner)
+    assert {:error, :superseded} = Task.await(loser)
+    assert {:ok, ^newest} = Store.load_agent_snapshot(c.inline, "chat")
+  end
+
   test "a session snapshot uses the same CAS and rejects a missing fragment", c do
     migrate(c, :up)
 

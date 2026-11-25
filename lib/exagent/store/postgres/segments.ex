@@ -16,19 +16,29 @@ defmodule ExAgent.Store.Postgres.Segments do
 
   def migration_sql(:up, table) do
     suffix = :crypto.hash(:sha256, table) |> Base.encode16(case: :lower) |> binary_part(0, 32)
+    types = segment_types_sql("'#{table}'::regclass")
 
     [
       """
-      ALTER TABLE #{table}
-        ADD COLUMN IF NOT EXISTS segment_parent text REFERENCES #{table}(key) ON DELETE CASCADE,
-        ADD COLUMN IF NOT EXISTS segment_refs bigint[],
-        ADD COLUMN IF NOT EXISTS segment_digest bytea CHECK (
-          (segment_refs IS NULL AND segment_digest IS NULL
-            AND (segment_parent IS NOT NULL OR NOT (#{manifest_sql("data")})))
-          OR
-          (segment_parent IS NULL AND segment_refs IS NOT NULL AND cardinality(segment_refs) > 0
-            AND segment_digest IS NOT NULL AND octet_length(segment_digest) = 32 AND #{manifest_sql("data")})
-        )
+      DO $segments$
+      BEGIN
+        LOCK TABLE #{table} IN ACCESS EXCLUSIVE MODE;
+        IF EXISTS (SELECT 1 FROM (#{types}) AS col WHERE col.actual <> col.expected) THEN
+          RAISE EXCEPTION 'Store migration 3 requires segment_parent text, segment_refs bigint[] and segment_digest bytea'
+            USING ERRCODE = 'datatype_mismatch';
+        END IF;
+        ALTER TABLE #{table}
+          ADD COLUMN IF NOT EXISTS segment_parent text REFERENCES #{table}(key) ON DELETE CASCADE,
+          ADD COLUMN IF NOT EXISTS segment_refs bigint[],
+          ADD COLUMN IF NOT EXISTS segment_digest bytea CHECK (
+            (segment_refs IS NULL AND segment_digest IS NULL
+              AND (segment_parent IS NOT NULL OR NOT (#{manifest_sql("data")})))
+            OR
+            (segment_parent IS NULL AND segment_refs IS NOT NULL AND cardinality(segment_refs) > 0
+              AND segment_digest IS NOT NULL AND octet_length(segment_digest) = 32 AND #{manifest_sql("data")})
+          );
+      END;
+      $segments$
       """,
       """
       CREATE INDEX IF NOT EXISTS exagent_segment_parents_v3_#{suffix}
@@ -64,9 +74,12 @@ defmodule ExAgent.Store.Postgres.Segments do
 
   def schema_readable?(repo, table) do
     sql = "SELECT segment_parent, segment_refs, segment_digest FROM #{table} LIMIT 0"
+    types = segment_types_sql("$1::text::regclass")
 
-    cascade = """
-    SELECT EXISTS (
+    schema = """
+    SELECT NOT EXISTS (
+      SELECT 1 FROM (#{types}) AS col WHERE col.actual IS DISTINCT FROM col.expected
+    ) AND EXISTS (
       SELECT 1 FROM pg_catalog.pg_constraint AS fk
       JOIN pg_catalog.pg_attribute AS col
         ON col.attrelid = fk.conrelid AND fk.conkey = ARRAY[col.attnum]
@@ -79,7 +92,20 @@ defmodule ExAgent.Store.Postgres.Segments do
     """
 
     match?({:ok, %{rows: []}}, query(repo, sql, [])) and
-      match?({:ok, %{rows: [[true]]}}, query(repo, cascade, [table]))
+      match?({:ok, %{rows: [[true]]}}, query(repo, schema, [table]))
+  end
+
+  defp segment_types_sql(relation) do
+    """
+    SELECT col.atttypid AS actual, types.type AS expected
+    FROM (VALUES
+      ('segment_parent'::name, 'pg_catalog.text'::regtype),
+      ('segment_refs'::name, 'pg_catalog.int8[]'::regtype),
+      ('segment_digest'::name, 'pg_catalog.bytea'::regtype)
+    ) AS types(name, type)
+    LEFT JOIN pg_catalog.pg_attribute AS col ON col.attname = types.name
+      AND col.attrelid = #{relation} AND col.attnum > 0 AND NOT col.attisdropped
+    """
   end
 
   def projection(table, root) do

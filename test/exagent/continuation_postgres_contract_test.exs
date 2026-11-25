@@ -220,22 +220,19 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     refute_receive :commit
   end
 
-  test "legacy mutation protects record in SQL write or locked transaction" do
+  test "legacy writes and deletes protect an atomic record under the row lock" do
     {:ok, bytes} = Record.encode(ready(), key())
 
-    Repo.script([
-      {fn sql, _ ->
-         sql =~ "WHERE NOT (\"r4_fixture\".data::jsonb ? 'record_version') AND" and
-           sql =~ "EXCLUDED.data" and sql =~ "RETURNING key"
-       end, {:ok, %{rows: []}}},
-      step("SELECT data::jsonb ? 'record_version'", [[true]])
-    ])
+    Repo.script([step("SET LOCAL", []), step("FOR UPDATE", [[bytes]])])
 
     assert {:error, :atomic_record_required} =
              Store.save_agent_snapshot(
                store(),
                ExAgent.Server.Snapshot.new(agent_id: "conversation")
              )
+
+    assert_receive {:rolled_back, :atomic_record_required}
+    refute_receive {:sql, "UPDATE" <> _, _}
 
     Repo.script([step("SET LOCAL", []), step("FOR UPDATE", [[bytes]])])
 

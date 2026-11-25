@@ -53,7 +53,7 @@ defmodule ExAgent.EvalOnlineDurableTest do
       start: {Agent, :start_link, [fn -> %{namespace => evaluator} end, [name: __MODULE__.Host]]}
     })
 
-    start_supervised!({Oban, name: @oban, repo: TestRepo, prefix: @prefix, testing: :manual})
+    start_oban()
     jobs = Durable.new(Worker, namespace, oban: @oban)
 
     handler = {__MODULE__, namespace}
@@ -82,21 +82,16 @@ defmodule ExAgent.EvalOnlineDurableTest do
 
   def deliver(_, _, _, _), do: :ok
 
-  test "restarts with an admitted job, deduplicates starts and publishes its confirmed grade",
+  test "restarts with an admitted job and exports the confirmed grade once across restarts",
        ctx do
-    expires = System.system_time(:millisecond) + 15_000
     store = Store.scoped({Store.Postgres, TestRepo}, ctx.namespace)
+    owner = self()
 
-    opts = [
-      scope: ctx.namespace,
-      evaluator: ctx.evaluator,
-      version: "v1",
-      sample_rate: 1.0,
-      capacity: 1,
-      content: true,
-      store: store,
-      delivery: {:durable, ctx.jobs, expires}
-    ]
+    opts =
+      Keyword.merge(options(ctx),
+        store: store,
+        otel: fn body -> send(owner, {:otlp, log_id(body)}) end
+      )
 
     agent = ExAgent.new(model: %Test{label: "private-target-output"})
 
@@ -124,13 +119,16 @@ defmodule ExAgent.EvalOnlineDurableTest do
     refute_receive {:result, _}, 20
 
     stop_supervised!(:first)
+    stop_supervised!(:oban)
+    start_oban()
     queue = start_supervised!({Online, opts}, id: :second) |> Online.handle()
     assert {:ok, :enqueued} = Online.offer(queue, {:run, ExAgent.run(agent, "other-run")})
     assert_receive {:discard, %{reason: :full}}, 1_000
     assert [[^args]] = admitted(ctx.namespace)
 
     stop_supervised!(:second)
-    queue = start_supervised!({Online, opts}, id: :recovered) |> Online.handle()
+    recovered = start_supervised!({Online, opts}, id: :recovered)
+    queue = Online.handle(recovered)
 
     assert {:ok, :enqueued} =
              Online.offer(queue, terminal, content: %{output: "later-offer-must-not-replace"})
@@ -146,6 +144,7 @@ defmodule ExAgent.EvalOnlineDurableTest do
 
     assert_receive {:result,
                     %{
+                      id: evaluation_id,
                       source: "continuation",
                       run_id: ^run_id,
                       score: 1.0,
@@ -154,13 +153,140 @@ defmodule ExAgent.EvalOnlineDurableTest do
                     }},
                    3_000
 
+    assert_receive {:otlp, ^evaluation_id}
     assert {:ok, %{status: :succeeded}} = Durable.status(ctx.jobs, job)
     assert [[^args]] = admitted(ctx.namespace)
+
+    await_seen(recovered)
+    stop_supervised!(:recovered)
+    stop_supervised!(:oban)
+    start_oban()
+    restarted = start_supervised!({Online, opts}, id: :restarted)
+    assert {:ok, :enqueued} = Online.offer(Online.handle(restarted), terminal, content: approved)
+    await_seen(restarted)
+
+    refute_received {:result, _}
+    refute_received {:otlp, _}
+    assert [[^args]] = admitted(ctx.namespace)
+    assert export_state(ctx.jobs, job) == "dispatched"
 
     assert {:ok, ^job} = Durable.wake(ctx.jobs, job)
     assert %{success: 1} = Oban.drain_queue(@oban, queue: :exagent_eval_test)
     refute_receive {:reviewed, _}
     refute_receive {:result, _}
+  end
+
+  test "another collector cannot replay an export in progress or after its callback dies", ctx do
+    owner = self()
+
+    opts =
+      Keyword.put(options(ctx), :otel, fn body ->
+        send(owner, {:exporting, self(), log_id(body)})
+        receive do: (:finish -> :ok)
+      end)
+
+    agent = ExAgent.new(model: %Test{label: "confirmed"})
+    terminal = {:run, ExAgent.run(agent, "task")}
+    first = start_supervised!({Online, opts}, id: :first)
+
+    assert {:ok, :enqueued} =
+             Online.offer(Online.handle(first), terminal, content: %{output: "ok"})
+
+    assert [[%{"job_id" => job} = args]] = admitted(ctx.namespace)
+    assert %{success: 1} = Oban.drain_queue(@oban, queue: :exagent_eval_test)
+    assert_receive {:reviewed, _}, 2_000
+    assert_receive {:result, %{id: id, score: 1.0}}, 3_000
+    assert_receive {:exporting, exporter, ^id}
+
+    concurrent = start_supervised!({Online, opts}, id: :concurrent)
+    assert {:ok, :enqueued} = Online.offer(Online.handle(concurrent), terminal)
+    await_seen(concurrent)
+    refute_received {:result, _}
+    refute_received {:exporting, _, _}
+
+    Process.exit(exporter, :kill)
+    assert_receive {:discard, %{reason: :delivery_unconfirmed}}, 2_000
+    assert export_state(ctx.jobs, job) == "sending"
+    stop_supervised!(:first)
+    stop_supervised!(:concurrent)
+
+    restarted = start_supervised!({Online, opts}, id: :restarted)
+    assert {:ok, :enqueued} = Online.offer(Online.handle(restarted), terminal)
+    await_seen(restarted)
+    assert [[^args]] = admitted(ctx.namespace)
+    refute_received {:reviewed, _}
+    refute_received {:result, _}
+    refute_received {:exporting, _, _}
+  end
+
+  test "the jobs migration installs the export marker on an existing admission", ctx do
+    id = Durable.new_id()
+    definition = %{"id" => "judge", "version" => "v1"}
+
+    assert {:ok, :done} =
+             TestRepo.transaction(fn ->
+               TestRepo.query!("""
+               CREATE TEMP TABLE exagent_jobs (LIKE public.exagent_jobs INCLUDING ALL)
+               ON COMMIT DROP
+               """)
+
+               TestRepo.query!("SET LOCAL search_path TO pg_temp, public")
+               TestRepo.query!("ALTER TABLE exagent_jobs DROP COLUMN result_export")
+               assert {:ok, ^id} = Durable.start(ctx.jobs, id, definition, "legacy prompt")
+               assert {:ok, %{status: :queued} = original} = Durable.status(ctx.jobs, id)
+
+               for _ <- 1..2, do: TestRepo.query!(Durable.migration_sql())
+
+               assert {:ok, ^original} = Durable.status(ctx.jobs, id)
+               assert export_state(ctx.jobs, id) == nil
+               assert {:ok, ^id} = Durable.start(ctx.jobs, id, definition, "legacy prompt")
+               :done
+             end)
+  end
+
+  defp start_oban do
+    start_supervised!({Oban, name: @oban, repo: TestRepo, prefix: @prefix, testing: :manual},
+      id: :oban
+    )
+  end
+
+  defp options(ctx) do
+    [
+      scope: ctx.namespace,
+      evaluator: ctx.evaluator,
+      version: "v1",
+      sample_rate: 1.0,
+      capacity: 1,
+      content: true,
+      delivery: {:durable, ctx.jobs, System.system_time(:millisecond) + 15_000}
+    ]
+  end
+
+  defp log_id(%{"resourceLogs" => [%{"scopeLogs" => [%{"logRecords" => [log]}]}]}) do
+    Enum.find_value(log["attributes"], fn
+      %{"key" => "exagent.evaluation.id", "value" => %{"stringValue" => id}} -> id
+      _ -> nil
+    end)
+  end
+
+  defp await_seen(pid), do: await_seen(pid, System.monotonic_time(:millisecond) + 2_000)
+
+  defp await_seen(pid, deadline) do
+    unless :sys.get_state(pid).seen_count == 1 do
+      assert System.monotonic_time(:millisecond) < deadline
+      Process.sleep(10)
+      await_seen(pid, deadline)
+    end
+  end
+
+  defp export_state(jobs, id) do
+    assert [[state]] =
+             TestRepo.query!("SELECT result_export FROM exagent_jobs WHERE scope=$1 AND id=$2", [
+               jobs.scope,
+               id
+             ]).rows
+
+    state
   end
 
   defp source_config(store) do

@@ -159,7 +159,11 @@ if Code.ensure_loaded?(Oban) do
       Store.scoped({Store.Postgres, config}, h.scope)
     end
 
-    @doc "Idempotent SQL for the host's admission table."
+    @doc """
+    Idempotent SQL for the host's admission table. Before enabling durable
+    online evaluation on an existing installation, run it in a host migration
+    to add the result export marker to existing job rows.
+    """
     @spec migration_sql() :: String.t()
     defdelegate migration_sql(), to: Storage
 
@@ -343,6 +347,31 @@ if Code.ensure_loaded?(Oban) do
            result: get_in(record, ["execution", "progress", "job_result"]),
            notification: row.notice
          }}
+      end
+    end
+
+    @doc false
+    def export_result_once(h, id, export) do
+      if h.repo.in_transaction?() do
+        {:error, {:unsupported, :transactional_delivery}}
+      else
+        # Only the collector that receives the committed claim may emit either
+        # signal. Keep it if the callback dies or confirmation is lost.
+        case Storage.mark_result_export(h, id, nil, "sending") do
+          {:ok, 1} ->
+            with :ok <- export.(),
+                 {:ok, 1} <- Storage.mark_result_export(h, id, "sending", "dispatched") do
+              :ok
+            else
+              _ -> {:error, :delivery_unconfirmed}
+            end
+
+          {:ok, 0} ->
+            :ok
+
+          {:error, _} = error ->
+            error
+        end
       end
     end
 

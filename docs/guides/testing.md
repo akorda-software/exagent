@@ -686,8 +686,10 @@ the evaluator and version, score or error, safe tool evidence and grading usage.
 
 ### Deliver grading with Jobs.Durable
 
-Use the existing [Durable Jobs migrations](recipes/continuation-jobs.md) and
-a dedicated Oban worker. In its `resolve/2`, match the exact evaluator name
+Use the [Durable Jobs migrations](recipes/continuation-jobs.md) and a dedicated
+Oban worker. Run `Jobs.Durable.migration_sql/0` in a new host migration if
+the admission table already exists. This adds the export marker to existing
+job rows. In the worker's `resolve/2`, match the exact evaluator name
 and version and return
 `Online.Durable.resolve(namespace, reference, evaluator, policy, scoring_opts)`.
 Supply the same scoring configuration as the queue. Enable `content: true`
@@ -695,16 +697,27 @@ on both sides if the worker may review approved text.
 
 Start the queue with `delivery: {:durable, jobs, expires_at_ms}`. Keep this
 absolute Unix millisecond expiry fixed for the evaluator version across
-restarts. Start a new version for a new expiry. The worker grades only the
-portable sample. The confirmed job result is the source for export.
+restarts. Keep the Repo and worker identity fixed too. Start a new version
+for a new expiry. The worker grades the portable sample. The confirmed job
+result is the source for export.
 Admission allows one outstanding Oban job per worker and namespace, including
 after a restart of the local queue. Use PostgreSQL's default READ COMMITTED
-isolation. A full job queue emits an evaluation
-discard with reason `:full`.
+isolation. A full job queue emits an evaluation discard with reason `:full`.
+
 Local pending samples can be lost at restart. To recover an already admitted
 sample, offer the same receipt again. The first admission supplies the text
-and trace correlation. A durable result can be exported again
-after restart with the same event ID, which downstream consumers can deduplicate.
+and trace correlation. The export uses a stable evaluation ID in telemetry
+and the OTLP attribute `exagent.evaluation.id`. A committed claim in the job
+row gives one queue permission to emit both signals. Later offers skip the
+export even across restarts or competing queues.
+
+The job records `result_export = 'dispatched'` after telemetry and the optional
+OTLP callback finish successfully. Return `{:error, reason}` from the callback
+if it cannot confirm dispatch. A failure or interruption can leave the job in
+`sending` with telemetry or OTLP incomplete. The durable claim prevents
+automatic replay. The host's exporter owns Collector acceptance. Failures
+before a settled grade or during export emit an online discard with reason
+`:job_failed` or `:delivery_unconfirmed`.
 
 See [Supported features and limits](support.md) for the supported configurations.
 

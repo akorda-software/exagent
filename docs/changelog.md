@@ -664,6 +664,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   checks the schema for the configured layout.
   [Migration](guides/migration.md#optional-postgresql-segments)
 
+- Doctor checks the exact types of the three v3 segment columns and their
+  validated cascading foreign key. Migration 3 rejects wrong preexisting
+  segment types. Correct such a schema before enabling segments.
+  [Migration](guides/migration.md#optional-postgresql-segments)
+- PostgreSQL uses one locked snapshot revision check for inline and
+  fragmented rows. Snapshots with escaped NUL now accept their immediate
+  successor in either layout. Existing rows need no rewrite.
+
 - Doctor loads compiled consumer modules without starting the host. On a
   running host, `--check-store` checks PostgreSQL snapshot and header columns
   in one query that returns zero rows. Apply Store schema version 2 before
@@ -801,6 +809,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   emit content-free telemetry and can export correlated
   `gen_ai.evaluation.result` OTLP logs. `Jobs.Durable` can run grading from
   the captured sample. [Online evaluation recipe](guides/testing.md#sample-confirmed-terminals)
+
+- Durable `Eval.Online` reserves telemetry and OTLP dispatch once per job,
+  including after restart. Reapply `Jobs.Durable.migration_sql/0` in a host
+  migration to add the dispatch marker. An interrupted dispatch leaves its
+  reservation in place. An unsettled job or unconfirmed dispatch reports a
+  discard. [Migration](guides/migration.md#durable-evaluation-exports)
 
 - A cassette's `:redact_response` callback receives citations with inherited
   excerpts and ranges cleared. Return citations with any safe excerpts and

@@ -8,6 +8,8 @@ defmodule ExAgent.StoreRepoContractTest do
   defmodule Repo do
     def query(sql, params, log: false, telemetry_event: nil), do: query(sql, params)
 
+    def query("SET LOCAL statement_timeout = '5000ms'", []), do: {:ok, %{rows: []}}
+
     def query(sql, params) do
       send(self(), {:repo_query, sql, params})
 
@@ -23,6 +25,14 @@ defmodule ExAgent.StoreRepoContractTest do
         reply -> reply
       end
     end
+
+    def transaction(fun, _opts) do
+      {:ok, fun.()}
+    catch
+      {__MODULE__, :rollback, reason} -> {:error, reason}
+    end
+
+    def rollback(reason), do: throw({__MODULE__, :rollback, reason})
   end
 
   @store {Store.Postgres, {Repo, table: "synthetic_snapshots"}}
@@ -101,6 +111,8 @@ defmodule ExAgent.StoreRepoContractTest do
           {{Repo, table: "archive"}, "archive", "archive"}
         ] do
       assert :ok = Store.save_agent_snapshot({Store.Postgres, config}, snapshot)
+      assert_received {:repo_query, lock, ["agent:routing"]}
+      assert lock == ~s(SELECT data FROM "#{snapshots}" WHERE key = $1 FOR UPDATE)
       assert_received {:repo_query, insert, ["agent:routing", _]}
       assert String.starts_with?(insert, ~s(INSERT INTO "#{snapshots}" ))
 
@@ -127,11 +139,15 @@ defmodule ExAgent.StoreRepoContractTest do
       )
 
     assert :ok = Store.save_agent_snapshot(@store, snapshot)
-    assert_receive {:repo_query, sql, ["agent:customer-'quoted'", bytes]}
+    key = "agent:customer-'quoted'"
+    assert_receive {:repo_query, lock, [^key]}
+    assert lock == ~s(SELECT data FROM "synthetic_snapshots" WHERE key = $1 FOR UPDATE)
 
-    assert sql =~ "WHERE NOT (\"synthetic_snapshots\".data::jsonb ? 'record_version')"
-    assert sql =~ "\"synthetic_snapshots\".data = EXCLUDED.data OR"
-    assert sql =~ "COALESCE((\"synthetic_snapshots\".data::jsonb ->> 'revision')::numeric, 0) + 1"
+    assert_receive {:repo_query, sql, [^key, bytes]}
+
+    assert sql ==
+             ~s|INSERT INTO "synthetic_snapshots" (key, data) VALUES ($1, $2) | <>
+               "ON CONFLICT (key) DO NOTHING RETURNING key"
 
     refute sql =~ "customer"
     raw = Jason.decode!(bytes)

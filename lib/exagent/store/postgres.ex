@@ -271,8 +271,9 @@ defmodule ExAgent.Store.Postgres do
   Version 1 creates the snapshots table. Its rollback deletes that table and its contents.
   Version 2 adds a generated revision and a partial index. Its rollback removes
   only those derived objects and their table-specific helper.
-  Version 3 adds the optional fragmented layout. Its rollback requires a table
-  with no fragmented documents.
+  Version 3 adds the optional fragmented layout and rejects existing segment
+  columns with incompatible types. Its rollback requires a table with no
+  fragmented documents.
   """
   @spec migration_sql(:up | :down, keyword()) :: [String.t()]
   def migration_sql(direction, opts) do
@@ -353,17 +354,18 @@ defmodule ExAgent.Store.Postgres do
   defp agent_key(id), do: "agent:" <> to_string(id)
   defp session_key(id), do: "session:" <> to_string(id)
 
-  defp save_snapshot({repo, table, false}, kind, id, _revision, binary),
-    do: save_legacy(repo, table, Storage.physical({kind, id}), binary)
-
-  defp save_snapshot({repo, _, true} = db, kind, id, revision, binary) do
+  defp save_snapshot({repo, _, segments?} = db, kind, id, revision, binary) do
     physical = Storage.physical({kind, id})
 
     transaction(repo, fn ->
       with {:ok, {current, refs}} <- lock_snapshot(db, physical, binary),
-           :ok <- snapshot_successor(current, binary, kind, id, revision),
-           :ok <- replace_document(db, physical, refs, binary, {:snapshot, id, revision}) do
-        {:ok, :ok}
+           :ok <- snapshot_successor(current, binary, kind, id, revision) do
+        if is_nil(current) and not segments? do
+          {:ok, :ok}
+        else
+          with :ok <- replace_document(db, physical, refs, binary, {:snapshot, id, revision}),
+               do: {:ok, :ok}
+        end
       end
     end)
     |> case do
@@ -388,39 +390,19 @@ defmodule ExAgent.Store.Postgres do
   end
 
   defp snapshot_successor(nil, _, _, _, _), do: :ok
-  defp snapshot_successor(bytes, bytes, _, _, _), do: :ok
 
-  defp snapshot_successor(current, _bytes, kind, id, revision) do
-    with {:ok, snapshot} <- Storage.snapshot(current, kind, id) do
-      if snapshot.revision + 1 === revision, do: :ok, else: {:error, :superseded}
-    end
-  end
+  defp snapshot_successor(current, bytes, kind, id, revision) do
+    cond do
+      Segments.manifest?(current) ->
+        with :ok <- Storage.legacy_writable(current), do: {:error, :superseded}
 
-  defp save_legacy(repo, table, key, binary) do
-    sql =
-      "INSERT INTO #{table} (key, data) VALUES ($1, $2) " <>
-        "ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = now() " <>
-        "WHERE NOT (#{table}.data::jsonb ? 'record_version') AND " <>
-        "NOT (#{Segments.manifest_sql("#{table}.data")}) AND " <>
-        "(#{table}.data = EXCLUDED.data OR " <>
-        "COALESCE((#{table}.data::jsonb ->> 'revision')::numeric, 0) + 1 = " <>
-        "(EXCLUDED.data::jsonb ->> 'revision')::numeric) RETURNING key"
-
-    case private_query(repo, sql, [key, binary]) do
-      {:ok, %{rows: [[^key]]}} ->
+      current === bytes ->
         :ok
 
-      {:ok, %{rows: []}} ->
-        case repo.query("SELECT data::jsonb ? 'record_version' FROM #{table} WHERE key = $1", [
-               key
-             ]) do
-          {:ok, %{rows: [[true]]}} -> {:error, :atomic_record_required}
-          {:ok, _} -> {:error, :superseded}
-          error -> error
+      true ->
+        with {:ok, snapshot} <- Storage.snapshot(current, kind, id) do
+          if snapshot.revision + 1 === revision, do: :ok, else: {:error, :superseded}
         end
-
-      {:error, _} = error ->
-        error
     end
   end
 

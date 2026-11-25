@@ -23,6 +23,9 @@ defmodule ExAgent.Eval.Online do
   alias ExAgent.{Eval, Event, Options, Result, RunError, Store}
   alias ExAgent.Continuation.Record
   alias ExAgent.Eval.Online.{Durable, Export, Sample, Scoring}
+  alias ExAgent.Jobs.Durable, as: DurableJobs
+
+  @compile {:no_warn_undefined, DurableJobs}
 
   @idle_poll_ms 1_000
   @label "Eval.Online"
@@ -69,9 +72,11 @@ defmodule ExAgent.Eval.Online do
   * `:store` is the scoped Store to use for C7 receipts.
   * `:delivery` defaults to `:memory`. For Jobs use
     `{:durable, jobs, expires_at_ms}` with a fixed absolute Unix millisecond
-    expiry for this version. See `ExAgent.Eval.Online.Durable`.
+    expiry for this version. Apply `ExAgent.Jobs.Durable.migration_sql/0`
+    to install the export marker for durable grades. See `ExAgent.Eval.Online.Durable`.
   * `:otel` optionally receives an OTLP/HTTP JSON logs request with
     the named evaluation event. The callback runs in a background task.
+    With durable delivery, return `{:error, reason}` for unconfirmed dispatch.
 
   `:name` accepts the same registrations as a GenServer. Use non-secret
   identifiers for the scope, evaluator and version.
@@ -314,23 +319,28 @@ defmodule ExAgent.Eval.Online do
           {:discard, reason} ->
             discard(confirmed, evaluator, version, reason, opts[:timeout_ms])
 
-          {terminal, grade} ->
+          {terminal, grade, delivery} ->
             duration = System.monotonic_time() - start
 
-            Scoring.timed(
-              fn ->
-                Export.result(terminal, evaluator, version, key, grade, duration, opts[:otel])
-              end,
-              opts[:timeout_ms]
-            )
+            export = fn ->
+              Export.result(terminal, evaluator, version, key, grade, duration, opts[:otel])
+            end
 
-            :remember
+            case Scoring.timed(fn -> deliver_result(delivery, export) end, opts[:timeout_ms]) do
+              {:ok, :ok} -> :remember
+              _ when delivery == :memory -> :remember
+              _ -> discard(terminal, evaluator, version, :delivery_unconfirmed, opts[:timeout_ms])
+            end
         end
 
       {:error, reason} ->
         discard(sample, evaluator, version, reason, opts[:timeout_ms])
     end
   end
+
+  defp deliver_result(:memory, export), do: export.()
+
+  defp deliver_result({jobs, id}, export), do: DurableJobs.export_result_once(jobs, id, export)
 
   defp discard(sample, evaluator, version, reason, timeout) do
     Scoring.timed(fn -> Export.discard(sample, evaluator, version, reason) end, timeout)
@@ -348,7 +358,7 @@ defmodule ExAgent.Eval.Online do
 
   defp score(sample, seed, evaluator, opts) do
     case opts[:delivery] do
-      :memory -> {sample, Scoring.evaluate(sample, evaluator, opts)}
+      :memory -> {sample, Scoring.evaluate(sample, evaluator, opts), :memory}
       {:durable, jobs, expires_at_ms} -> Durable.evaluate(jobs, expires_at_ms, seed, sample, opts)
     end
   end

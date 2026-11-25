@@ -19,6 +19,7 @@ defmodule ExAgent.Eval.Online.Durable do
   @compile {:no_warn_undefined, Jobs}
   @label "Eval.Online.Durable"
   @active ~w(queued starting running pending ready approved expiry_due)a
+  @settled_failures ~w(failed cancelled denied expired)a
 
   @doc """
   Bind a versioned evaluator to the namespace of the job being resolved.
@@ -118,13 +119,16 @@ defmodule ExAgent.Eval.Online.Durable do
         {:ok, {:error, {:delivery_unconfirmed, ^id}}} -> await(jobs, id, expires, true)
         {:exit, _} -> await(jobs, id, expires, true)
         {:ok, {:error, :full}} -> {:discard, :full}
-        _ -> {:error, "job_failed"}
+        _ -> {:discard, :job_failed}
       end
 
     case result do
-      {:ok, result} -> confirmed_grade(result, sample, evaluator)
-      {:error, reason} -> {sample, Scoring.error(reason, evaluator)}
-      {:discard, _} = discard -> discard
+      {:ok, result} ->
+        {terminal, grade} = confirmed_grade(result, sample, evaluator)
+        {terminal, grade, {jobs, id}}
+
+      {:discard, _} = discard ->
+        discard
     end
   end
 
@@ -132,17 +136,20 @@ defmodule ExAgent.Eval.Online.Durable do
     budget = expires - System.system_time(:millisecond)
 
     if budget <= 0 do
-      {:error, if(uncertain?, do: "delivery_unconfirmed", else: "job_failed")}
+      {:discard, if(uncertain?, do: :delivery_unconfirmed, else: :job_failed)}
     else
       case Jobs.wait(jobs, id, min(budget, 1_000)) do
         {:ok, %{status: :succeeded, result: result}} ->
           {:ok, result}
 
+        {:ok, %{status: status}} when status in @settled_failures ->
+          {:ok, nil}
+
         {:ok, %{status: status}} when status in @active ->
           wait_again(jobs, id, expires, false)
 
         {:ok, %{status: :recovery_required}} ->
-          {:error, "delivery_unconfirmed"}
+          {:discard, :delivery_unconfirmed}
 
         {:error, reason}
         when reason in [:timeout, :unavailable] or
@@ -150,7 +157,7 @@ defmodule ExAgent.Eval.Online.Durable do
           wait_again(jobs, id, expires, uncertain?)
 
         _ ->
-          {:error, "job_failed"}
+          {:discard, :job_failed}
       end
     end
   end
