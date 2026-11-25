@@ -129,6 +129,70 @@ defmodule ExAgent.MCP.ClientTest do
   end
 
   describe "generated tool outcomes" do
+    test "missing owners are unavailable for direct calls and pinned discovered tools" do
+      {client, ref} = controlled_client(name: __MODULE__.MissingOwner)
+      {listing, ^ref, id, _} = pending_request(client)
+      send_resp(ref, client, id, %{"tools" => [%{"name" => "receipt"}]})
+      {:ok, [tool]} = Task.await(listing)
+      :ok = GenServer.stop(client)
+
+      for address <- [
+            client,
+            __MODULE__.MissingOwner,
+            {:via, Registry, {__MODULE__.Absent, :mcp}}
+          ] do
+        assert {:error, :unavailable} = Client.call_tool(address, "receipt", %{})
+        assert {:error, :unavailable} = Client.tools(address)
+        assert {:error, :unavailable} = Client.reconnect(address)
+        assert {:error, :unavailable} = Client.close(address)
+      end
+
+      assert {:error, :unavailable} = tool.call.(%{})
+      {_replacement, _ref} = controlled_client(name: __MODULE__.MissingOwner)
+      assert {:error, :unavailable} = tool.call.(%{})
+      refute_received {:outbound, _, _, _}
+    end
+
+    test "client loss after dispatch never turns into a retryable absence" do
+      {client, ref} = controlled_client()
+      Process.unlink(client)
+      {listing, ^ref, id, _} = pending_request(client)
+      send_resp(ref, client, id, %{"tools" => [%{"name" => "receipt"}]})
+      {:ok, [tool]} = Task.await(listing)
+
+      {direct, ^ref, _, _} = pending_request(client, {:call, "receipt"})
+      generated = Task.async(fn -> tool.call.(%{}) end)
+      assert_receive {:outbound, ^client, ^ref, %{"method" => "tools/call"}}, 1_000
+      Process.exit(client, :kill)
+      assert {:error, :result_unconfirmed} = Task.await(direct)
+      assert {:unknown, :result_unconfirmed} = Task.await(generated)
+      refute_received {:outbound, ^client, _, _}
+    end
+
+    test "only a read becomes unavailable when a live client consumes a call then exits" do
+      for {call, expected} <- [
+            {&Client.tools/1, :unavailable},
+            {&Client.reconnect/1, :result_unconfirmed},
+            {&Client.close/1, :result_unconfirmed},
+            {&Client.call_tool(&1, "receipt", %{}), :result_unconfirmed}
+          ],
+          reason <- [:noproc, {:shutdown, :idle}] do
+        observer = self()
+
+        pid =
+          spawn(fn ->
+            receive do
+              {:"$gen_call", _, request} ->
+                send(observer, {:received, self(), request})
+                exit(reason)
+            end
+          end)
+
+        assert {:error, ^expected} = call.(pid)
+        assert_received {:received, ^pid, _}
+      end
+    end
+
     @tag :tool_images
     test "opted-in MCP ImageContent reaches the model as a typed result" do
       {client, ref} = controlled_client(image_tools: ["receipt"])
@@ -378,7 +442,10 @@ defmodule ExAgent.MCP.ClientTest do
 
             assert Task.await(list) == {:ok, []}
             assert Task.await(call) == {:ok, "receipt 42"}
-            assert Task.await(unanswered) == {:error, {:send_failed, :rejected}}
+
+            assert Task.await(unanswered) ==
+                     {:error, {:result_unconfirmed, {:send_failed, :rejected}}}
+
             assert_clean(client, [list_entry, call_entry, unanswered_entry])
             assert Client.tools(client) == {:error, :not_ready}
             assert :ok = Client.close(client)
@@ -405,7 +472,7 @@ defmodule ExAgent.MCP.ClientTest do
       }
 
       send(client, {ref, {:data, Jason.encode!(reply) <> "\n"}})
-      assert Task.await(call) == {:error, :invalid_jsonrpc}
+      assert Task.await(call) == {:error, {:result_unconfirmed, :invalid_jsonrpc}}
 
       send_resp(ref, client, other_id, result)
       assert Task.await(other) == {:ok, "receipt 42"}
@@ -429,7 +496,7 @@ defmodule ExAgent.MCP.ClientTest do
 
       duplicate_result = ~s({"jsonrpc":"2.0","id":#{id},"result":#{body},"result":{}})
       send(client, {ref, {:data, duplicate_result <> "\n"}})
-      assert Task.await(call) == {:error, :duplicate_json_key}
+      assert Task.await(call) == {:error, {:result_unconfirmed, :duplicate_json_key}}
 
       send_resp(ref, client, other_id, result)
       assert Task.await(other) == {:ok, "receipt 42"}
@@ -576,7 +643,7 @@ defmodule ExAgent.MCP.ClientTest do
       {second, ^ref, second_id, second_entry} = pending_request(client, {:call, "effect"})
       send(client, {ref, {:exit_status, 7}})
       assert {:error, {:server_exited, 7}} = Task.await(first)
-      assert {:error, {:server_exited, 7}} = Task.await(second)
+      assert {:error, {:result_unconfirmed, {:server_exited, 7}}} = Task.await(second)
       assert_clean(client, [first_entry, second_entry])
 
       send(client, {ref, {:exit_status, 7}})
@@ -683,7 +750,7 @@ defmodule ExAgent.MCP.ClientTest do
 
         assert {:ok, "committed"} = Task.await(first)
         assert {:ok, "committed"} = Task.await(second)
-        assert {:error, {:frame_too_large, 128}} = Task.await(waiting)
+        assert {:error, {:result_unconfirmed, {:frame_too_large, 128}}} = Task.await(waiting)
         assert_clean(client, [first_entry, second_entry, waiting_entry])
         assert %{ready: false, buffer: ""} = :sys.get_state(client)
       end
@@ -862,7 +929,9 @@ defmodule ExAgent.MCP.ClientTest do
       on_exit(fn -> if Process.alive?(client), do: Client.close(client) end)
 
       for {name, id} <- Enum.with_index(["error", "false", "raise", "throw", "exit"], 1) do
-        assert {:error, {:send_failed, _}} = Client.call_tool(client, name, %{})
+        assert {:error, {:result_unconfirmed, {:send_failed, _}}} =
+                 Client.call_tool(client, name, %{})
+
         assert_receive {:attempted, ^id}, 0
         assert_clean(client, [])
       end
@@ -1213,7 +1282,7 @@ defmodule ExAgent.MCP.ClientTest do
           ] do
         {task, ^ref, id, entry} = pending_request(client, {:call, "lookup"})
         send_resp(ref, client, id, Map.put(malformed, "_meta", meta))
-        assert {:error, :invalid_tool_result} = Task.await(task)
+        assert {:error, {:result_unconfirmed, :invalid_tool_result}} = Task.await(task)
         assert_clean(client, [entry])
       end
 

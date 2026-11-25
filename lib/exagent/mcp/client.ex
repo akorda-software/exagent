@@ -4,8 +4,9 @@ defmodule ExAgent.MCP.Client do
   over **stdio** or opt-in **Streamable HTTP**, exposing tools as `ExAgent.Tool`s.
 
   For HTTP use `transport: :streamable_http, url: url, finch: MyFinch` and an
-  application-owned HTTP1-only pool. See `ExAgent.MCP.StreamableHTTP` for limits
-  and configuration preconditions. HTTP uses MCP 2025-06-18.
+  application-owned HTTP1-only pool. Allow at least two connections if the peer
+  sends requests during SSE. HTTP uses MCP 2025-06-18 and never follows redirects
+  or resumes a stream. Configure transport limits on `start_link/1`.
   After a session404, `reconnect/1` explicitly starts a new handshake. No tool
   request is replayed. Direct `call_tool/3` is transport IO, not runtime approval.
   Generated tools use the normal validation and permission boundary. Persisted
@@ -41,7 +42,8 @@ defmodule ExAgent.MCP.Client do
   A client owns one transport. Requests are sent independently and can execute
   concurrently on the remote server; the GenServer does not serialize remote
   tool effects. Each pending request has a deadline and monitors its caller.
-  A timeout returns `{:error, :timeout}` and caller death drops the local request.
+  A pending tool timeout returns `{:error, {:result_unconfirmed, :timeout}}`.
+  Caller death drops the local request.
   Neither proves that a remote tool stopped or rolled back, and neither triggers
   replay. Requests beyond `:max_pending` return `{:error, :busy}` before sending.
 
@@ -65,6 +67,7 @@ defmodule ExAgent.MCP.Client do
 
   use GenServer
 
+  alias ExAgent.ServerCall
   alias ExAgent.MCP.Protocol
   alias ExAgent.MCP.StreamableHTTP, as: HTTP
   alias ExAgent.MCP.StreamableHTTP.Message, as: HTTPMessage
@@ -126,8 +129,7 @@ defmodule ExAgent.MCP.Client do
       `:inherit` starts with the whole parent environment. This policy applies
       when the client owns the stdio subprocess.
     * `:timeout` — handshake / per-request timeout in ms (default `5000`).
-      Accepts integers in `1..4_294_967_295`. Requests return
-      `{:error, :timeout}` on expiry.
+      Accepts integers in `1..4_294_967_295`. A timed-out tool call can have effects.
     * `:control_timeout` — Streamable HTTP timeout in ms for control messages and
       session deletion (default `1000`). Accepts the same range as `:timeout`.
     * `:max_pending` — maximum concurrent pending requests (default `128`).
@@ -142,8 +144,12 @@ defmodule ExAgent.MCP.Client do
       server and responses must arrive as `{ref, {:data, binary}}` messages.
       Alternatively `:streamable_http` selects the HTTP adapter and requires
       `:url` and `:finch`. `:headers` defaults to `[]`; HTTP protocol version is
-      fixed at `2025-06-18`. See `ExAgent.MCP.StreamableHTTP` and the implementation
-      guide for the positive integer HTTP byte/control/discovery limits.
+      fixed at `2025-06-18`. Positive integer limits include `:max_request_bytes`
+      and `:max_response_bytes` (1 MiB each), `:max_header_bytes` (16 KiB),
+      `:max_session_bytes` (256), `:max_line_bytes` (64 KiB), `:max_event_bytes`
+      (256 KiB), `:max_tools` (256), `:max_controls` (16), `:max_control_bytes`
+      (64 KiB) and `:max_control_workers` (4). Byte limits apply after Finch
+      delivers chunks. Keep raw headers out of application Finch telemetry.
     * `:continuation_binding` — `%{endpoint: reference, principal: reference}`
       for persisted tool identity; each reference is a non-secret
       `%{"id" => stable_id, "version" => version}` supplied by the trusted host.
@@ -188,23 +194,29 @@ defmodule ExAgent.MCP.Client do
     values!(opts)
     name = Keyword.get(opts, :name)
 
-    case GenServer.start_link(__MODULE__, opts, name: name) do
-      {:ok, client} = ok ->
-        if opts[:transport] == :streamable_http do
-          case GenServer.call(client, :http_initialize, :infinity) do
-            :ok ->
-              ok
+    with {:ok, client} <- GenServer.start_link(__MODULE__, opts, name: name) do
+      if opts[:transport] == :streamable_http, do: initialize_http(client), else: {:ok, client}
+    end
+  end
 
-            {:error, reason} ->
-              GenServer.stop(client, :normal)
-              {:error, reason}
-          end
-        else
-          ok
+  defp initialize_http(client) do
+    case reconnect(client) do
+      :ok ->
+        {:ok, client}
+
+      {:error, reason} ->
+        # The first handshake reports its startup cause. Later commands expose
+        # uncertainty with respect to an already running client.
+        try do
+          GenServer.stop(client, :normal)
+        catch
+          :exit, _ -> :ok
         end
 
-      other ->
-        other
+        case reason do
+          {:result_unconfirmed, cause} -> {:error, cause}
+          _ -> {:error, reason}
+        end
     end
   end
 
@@ -313,15 +325,22 @@ defmodule ExAgent.MCP.Client do
 
   defp expectation(_), do: "a positive integer"
 
-  @doc "Start a fresh HTTP handshake after session invalidation; never replay tools."
-  def reconnect(client), do: GenServer.call(client, :http_initialize, :infinity)
+  @doc """
+  Start a fresh HTTP handshake after session invalidation. A missing client returns
+  `{:error, :unavailable}`. A lost acknowledgement returns `{:error, :result_unconfirmed}`
+  or `{:error, {:result_unconfirmed, cause}}`. Reconnection never replays tools.
+  """
+  @spec reconnect(GenServer.server()) :: :ok | {:error, term()}
+  def reconnect(client),
+    do: ServerCall.call(client, :http_initialize, :infinity, :result_unconfirmed)
 
   @doc """
   List the server's tools as `ExAgent.Tool`s. Each tool's `call` forwards a
   `tools/call` to the server and returns text or the opted-in image result. A JSON-RPC error
   returns `{:error, {:jsonrpc_error, code}}` from the generated callback,
   except ExAgent's unconfirmed-effect code `-32004`, which returns
-  `{:unknown, :result_unconfirmed}`.
+  `{:unknown, :result_unconfirmed}`. Discovery returns `{:error, :unavailable}`
+  if its client process cannot be reached or exits without replying.
 
   Paginated catalogues are followed through `nextCursor`, up to
   32 pages; Streamable HTTP's `:max_tools` bounds the whole catalogue. A
@@ -340,7 +359,7 @@ defmodule ExAgent.MCP.Client do
   @max_tool_pages 32
 
   defp tool_pages(client, cursor, acc, names, cursors) do
-    case GenServer.call(client, {:tools, cursor}, :infinity) do
+    case ServerCall.read(client, {:tools, cursor}, :infinity) do
       {:ok, tools, next, limit} ->
         page_names = Enum.map(tools, & &1.name)
         names_after = MapSet.union(names, MapSet.new(page_names))
@@ -377,27 +396,21 @@ defmodule ExAgent.MCP.Client do
   or `{:error, reason}`. Used by the generated `ExAgent.Tool`s, which pass
   `{:tool_error, text}` to the model as a `:tool_error` result.
 
-  On Streamable HTTP, `:session_expired` means this request's own HTTP 404
-  was observed. `:session_invalidated` means a separate POST reported expiry
-  and the client abandoned this request without its own reply. The tool may
-  already have executed. Use `reconnect/1` to establish a fresh session.
-  `:http_worker_down` means the local request process stopped before returning
-  its result. The server may already have processed the call.
+  A missing client returns `{:error, :unavailable}`. If the client exits after
+  dispatch without replying, the result is `{:error, :result_unconfirmed}`.
+  If a transport or protocol cause is known, the result is
+  `{:error, {:result_unconfirmed, cause}}`. Examples include a tool timeout,
+  an incomplete response, a failed stdio send, or an HTTP worker dying while
+  awaiting the result. Generated tools return `{:unknown, cause}` (or
+  `{:unknown, :result_unconfirmed}` without a cause). Reconcile the effect
+  before another call. A caller linked to a failed client can receive its exit signal.
 
-  A local client PID already dead before the request returns
-  `{:error, :client_not_running}`. If the GenServer call exits without a reply,
-  it returns `{:error, :result_unconfirmed}`. Check the remote effect before
-  repeating an unconfirmed call. A caller linked to the client can still
-  receive an exit signal when the client stops.
-
-  On stdio, `{:send_failed, reason}` can refer to writing the request or to
-  writing a reply to a server ping while the request was pending.
-  Both transports share the protocol failures: a valid JSON-RPC error returns
-  `{:error, {:jsonrpc_error, code}}` (server messages and data are dropped
-  because they can contain credentials); an unreadable JSON-RPC reply returns
-  `{:error, :invalid_jsonrpc}`; unreadable `tools/call` content returns
-  `{:error, :invalid_tool_result}`. A generated tool treats an unreadable
-  matching result as unconfirmed because the tool may have executed.
+  The request's own HTTP 404 returns `{:error, :session_expired}`. A pending tool
+  interrupted by another request's 404 returns
+  `{:error, {:result_unconfirmed, :session_invalidated}}`.
+  Valid JSON-RPC rejections return `{:error, {:jsonrpc_error, code}}` without
+  the peer's message or data. This includes `-32004`: the peer explicitly
+  reports an uncertain effect, so a generated tool returns `{:unknown, :result_unconfirmed}`.
 
   With a name listed in `:image_tools`, an image reply returns
   `{:content, parts}` using the shapes in `ExAgent.Tool.Content`.
@@ -405,24 +418,17 @@ defmodule ExAgent.MCP.Client do
   @spec call_tool(GenServer.server(), String.t(), map()) ::
           {:ok, String.t()} | {:content, [map()]} | {:tool_error, String.t()} | {:error, term()}
   def call_tool(client, name, arguments) do
-    case call_tool_request(client, name, arguments) do
-      {:error, {:response_unconfirmed, reason}} -> {:error, reason}
-      reply -> reply
-    end
+    ServerCall.call(client, {:call_tool, name, arguments}, :infinity, :result_unconfirmed)
   end
 
-  defp call_tool_request(client, name, arguments) do
-    if is_pid(client) and node(client) == node() and not Process.alive?(client),
-      do: {:error, :client_not_running},
-      else: GenServer.call(client, {:call_tool, name, arguments}, :infinity)
-  catch
-    :exit, _ -> {:error, :result_unconfirmed}
-  end
-
-  @doc "Shut down. HTTP makes a bounded DELETE when sessionful; errors still stop the client."
+  @doc """
+  Shut down. HTTP makes a bounded DELETE when sessionful. A missing client returns
+  `{:error, :unavailable}`. An unacknowledged close has the same uncertainty
+  receipts as `call_tool/3`. A DELETE error still stops the client.
+  """
   @spec close(GenServer.server()) :: :ok | {:error, term()}
   def close(client) do
-    GenServer.call(client, :close, :infinity)
+    ServerCall.call(client, :close, :infinity, :result_unconfirmed)
   end
 
   # ---------------------------------------------------------------------------
@@ -762,7 +768,7 @@ defmodule ExAgent.MCP.Client do
 
     if reason = send_error || frame_error do
       close_transport(state)
-      {:noreply, fail_all(state, {:response_unconfirmed, reason})}
+      {:noreply, fail_all(state, reason)}
     else
       {:noreply, state}
     end
@@ -1040,13 +1046,13 @@ defmodule ExAgent.MCP.Client do
     case method do
       "tools/list" -> map_tools_reply(reply, state)
       "tools/call" -> reply |> tools_call_reply(image?) |> unconfirmed_result(state)
-      _ -> reply
+      _ -> transport_receipt(reply)
     end
   rescue
     _ ->
       case method do
         "tools/list" -> {:error, :invalid_tools}
-        "tools/call" -> {:error, {:response_unconfirmed, :invalid_tool_result}}
+        "tools/call" -> {:error, {:result_unconfirmed, :invalid_tool_result}}
         _ -> {:error, :invalid_jsonrpc}
       end
   end
@@ -1065,7 +1071,7 @@ defmodule ExAgent.MCP.Client do
 
   defp map_tools_reply({:ok, _}, _state), do: {:error, :invalid_tools}
 
-  defp map_tools_reply({:error, {:response_unconfirmed, reason}}, _state),
+  defp map_tools_reply({:error, {:result_unconfirmed, reason}}, _state),
     do: {:error, reason}
 
   defp map_tools_reply({:error, _} = e, _state), do: e
@@ -1076,12 +1082,21 @@ defmodule ExAgent.MCP.Client do
 
   defp unconfirmed_result({:error, reason}, %{http: nil})
        when reason in [:invalid_jsonrpc, :duplicate_json_key],
-       do: {:error, {:response_unconfirmed, reason}}
+       do: {:error, {:result_unconfirmed, reason}}
 
   defp unconfirmed_result({:error, :invalid_tool_result = reason}, _state),
-    do: {:error, {:response_unconfirmed, reason}}
+    do: {:error, {:result_unconfirmed, reason}}
 
-  defp unconfirmed_result(reply, _state), do: reply
+  defp unconfirmed_result({:error, {:send_failed, _} = reason}, _state),
+    do: {:error, {:result_unconfirmed, reason}}
+
+  defp unconfirmed_result(reply, _state), do: transport_receipt(reply)
+
+  defp transport_receipt({:error, reason})
+       when reason in [:timeout, :http_worker_down, :session_invalidated],
+       do: {:error, {:result_unconfirmed, reason}}
+
+  defp transport_receipt(reply), do: reply
 
   defp map_tools(tools, state) do
     client = self()
@@ -1101,37 +1116,19 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp call_discovered_tool(client, name, args) do
-    unconfirmed = Protocol.unconfirmed_effect_code()
+    uncertain_code = Protocol.unconfirmed_effect_code()
 
-    case call_tool_request(client, name, args) do
-      {:error, {:jsonrpc_error, ^unconfirmed}} ->
-        {:unknown, :result_unconfirmed}
-
-      {:error, {:response_unconfirmed, reason}} ->
-        {:unknown, reason}
-
-      {:error, reason}
-      when reason in [
-             :timeout,
-             :eof,
-             :closed,
-             :session_invalidated,
-             :http_worker_down,
-             :result_unconfirmed
-           ] ->
-        {:unknown, reason}
-
-      {:error, {kind, _} = reason} when kind in [:server_exited, :port_exited, :client_stopped] ->
-        {:unknown, reason}
-
-      reply ->
-        reply
+    case call_tool(client, name, args) do
+      {:error, {:jsonrpc_error, ^uncertain_code}} -> {:unknown, :result_unconfirmed}
+      {:error, {:result_unconfirmed, cause}} -> {:unknown, cause}
+      {:error, :result_unconfirmed} -> {:unknown, :result_unconfirmed}
+      reply -> reply
     end
   end
 
   defp fail_all(state, reason) do
     Enum.reduce(Map.keys(state.pending), %{state | ready: false, buffer: ""}, fn id, state ->
-      finish_pending(state, id, {:error, reason})
+      finish_pending(state, id, {:error, {:result_unconfirmed, reason}})
     end)
   end
 

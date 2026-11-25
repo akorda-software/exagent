@@ -153,6 +153,7 @@ defmodule ExAgent.Tool do
 
   @doc false
   def unconfirmed_error?(%ExAgent.CheckpointError{}), do: true
+  def unconfirmed_error?({:result_unconfirmed, _cause}), do: true
   def unconfirmed_error?({:delivery_unconfirmed, id}) when is_binary(id), do: true
   # A bare :delivery_unconfirmed from an application's tool or job is still
   # an uncertain effect, even though ExAgent's own calls attach the request id.

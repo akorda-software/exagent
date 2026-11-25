@@ -8,10 +8,12 @@ defmodule ExAgent.ConversationsTest do
 
   defmodule SlowStore do
     def load_agent_snapshot(owner, _id) do
+      ref = Process.monitor(owner)
       send(owner, {:restoring, self()})
 
       receive do
         :fail -> {:error, :offline}
+        {:DOWN, ^ref, :process, ^owner, _} -> {:error, :offline}
       end
     end
   end
@@ -24,6 +26,64 @@ defmodule ExAgent.ConversationsTest do
   end
 
   def options(_key, model), do: [agent: ExAgent.new(model: model), pubsub: :local, store: :ets]
+
+  test "attachment receipts distinguish an absent owner from a lost reply" do
+    for command <- [&Server.attach/2, &Server.detach/2] do
+      viewer = self()
+
+      {owner, ref} =
+        spawn_monitor(fn ->
+          receive do
+            {:"$gen_call", _, {_, ^viewer}} -> exit(:noproc)
+          end
+        end)
+
+      assert {:error, :result_unconfirmed} = command.(owner, viewer)
+      assert_receive {:DOWN, ^ref, :process, ^owner, :noproc}
+
+      for address <- [owner, __MODULE__.Absent, {:via, Registry, {__MODULE__.Absent, :server}}] do
+        assert {:error, :unavailable} = command.(address, viewer)
+      end
+    end
+  end
+
+  test "mount gets a receipt for a delayed attachment and does not resend", context do
+    key = manager(context, %Test{})
+    {:ok, owner} = Conversations.ensure(@name, key)
+    :sys.suspend(owner)
+    viewer = self()
+
+    try do
+      assert {:error, :result_unconfirmed} =
+               Conversations.call(@name, key, fn pid ->
+                 send(viewer, {:attach, pid})
+                 with :ok <- Server.attach(pid, viewer), do: {:ok, pid}
+               end)
+    after
+      :sys.resume(owner)
+    end
+
+    assert_received {:attach, ^owner}
+    refute_received {:attach, _}
+    assert {:ok, %{attachments: 1}} = Runtime.info(owner)
+  end
+
+  test "a callback exit after acting on the owner cannot reactivate and repeat", context do
+    key = manager(context, %Test{})
+    viewer = self()
+
+    assert {:error, :result_unconfirmed} =
+             Conversations.call(@name, key, fn pid ->
+               :ok = Server.attach(pid, viewer)
+               send(viewer, {:attached, pid})
+               GenServer.stop(pid)
+               exit(:noproc)
+             end)
+
+    assert_received {:attached, _}
+    refute_received {:attached, _}
+    assert Conversations.whereis(@name, key) == nil
+  end
 
   defp await_mailbox(pid, count) do
     Enum.find_value(1..400, fn _ ->
@@ -86,7 +146,7 @@ defmodule ExAgent.ConversationsTest do
     assert {:ok, next} = Conversations.ensure(@name, key)
     assert Server.history(next) == {:ok, history}
     assert :ok = Conversations.stop(@name, key)
-    assert {:error, :not_found} = Conversations.stop(@name, key)
+    assert {:error, :unavailable} = Conversations.stop(@name, key)
   end
 
   test "owned work, queued work and attachments prevent eviction", context do
@@ -160,7 +220,7 @@ defmodule ExAgent.ConversationsTest do
     send(stub, :evict)
 
     caller =
-      Task.async(fn -> ExAgent.ServerCall.call(stub, :ping, 5_000, :result_unconfirmed) end)
+      Task.async(fn -> Server.attach(stub, self()) end)
 
     :ok = await_mailbox(stub, 2)
     :ok = :sys.resume(stub)
@@ -258,14 +318,20 @@ defmodule ExAgent.ConversationsTest do
     waiter = Task.async(fn -> Conversations.ensure(@name, key) end)
     assert_receive {:restoring, pid}, 1000
     assert Conversations.whereis(@name, key) == nil
-    assert {:error, :unavailable} = Conversations.ensure(@name, key, timeout: 10)
+    assert {:error, :result_unconfirmed} = Conversations.ensure(@name, key, timeout: 10)
+
+    assert {:error, :unavailable} =
+             Conversations.call(@name, key, fn _ -> flunk() end, timeout: 10)
+
     send(pid, :fail)
     assert {:error, {:restore_failed, _}} = Task.await(waiter)
     # A queued supervisor start can finish after the caller stopped waiting.
-    receive do
-      {:restoring, next} -> send(next, :fail)
-    after
-      100 -> :ok
+    for _ <- 1..2 do
+      receive do
+        {:restoring, next} -> send(next, :fail)
+      after
+        100 -> :ok
+      end
     end
   end
 

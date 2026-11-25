@@ -361,6 +361,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   nested errors. Terminal and partial usage and `Runtime.info/2` preserve
   qualified counts and omit arbitrary model details.
 
+- **Breaking.** Server attach/detach, Conversations stop and MCP client operations
+  return `{:error, :unavailable}` for an absent owner. Replace OTP exit handlers,
+  MCP's `:client_not_running` and stop's `:not_found` with this match. An
+  unacknowledged command or a timed-out conversation activation returns
+  `{:error, :result_unconfirmed}`. Direct MCP calls with a known uncertainty cause
+  wrap it as `{:error, {:result_unconfirmed, cause}}`. Generated tools return
+  `{:unknown, cause}`. Reconcile before retry. Valid JSON-RPC errors retain their codes.
+  Configure HTTP through `MCP.Client.start_link/1`. The worker helpers are internal.
+
 - `Event.strip_content/1` now returns empty envelope metadata for every event
   type. Migrate external consumers that need trusted host fields to
   `Event.strip_content(event, metadata_keys: [:region, "release"])`. Keys match

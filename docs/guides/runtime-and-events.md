@@ -101,6 +101,10 @@ Use `Server.attach(pid, self())` to keep a viewer's conversation active and
 `Server.detach(pid, self())` when the viewer leaves. A viewer's death releases
 its attachment. Each owner admits up to 1024 distinct viewers. Runtime.info
 reports elapsed milliseconds since activity and the current attachment count.
+An absent owner returns `{:error, :unavailable}` for attach, detach and stop.
+An attachment that times out after five seconds returns `{:error, :result_unconfirmed}`.
+The owner can still process it. `Conversations.call/4` returns uncertainty to the
+caller without resending. A generated chat displays a reconnect notice.
 Reading the projection or history leaves the idle deadline intact.
 
 For a cluster, start the manager with `registry: :global` on each node. An

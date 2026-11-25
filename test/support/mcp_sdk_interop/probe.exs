@@ -104,7 +104,10 @@ defmodule ExAgent.MCPSDKInterop.Probe do
         assert before_state.max_pending == 4
         assert before_state.http.max_tools == 4
         assert is_binary(before_state.session) == String.ends_with?(name, "-session")
-        assert {:error, :response_byte_limit} = Client.call_tool(client, "large", %{})
+
+        assert {:error, {:result_unconfirmed, :response_byte_limit}} =
+                 Client.call_tool(client, "large", %{})
+
         {:ok, recovered} = Client.call_tool(client, "echo", %{"text" => "after limit"})
         assert Jason.decode!(recovered)["text"] == "after limit"
       else

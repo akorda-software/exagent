@@ -120,6 +120,26 @@ a matching event arrives from the authorized conversation and emitter. Keep
 ordinary admission errors distinct. Port the lost-reply and duplicate-job
 tests and run them against your own LiveView and worker.
 
+### Handle process and MCP acknowledgements
+
+Replace exit handlers for `Server.attach/2`, `Server.detach/2`, `MCP.Client.tools/1`,
+`reconnect/1` and `close/1` with error tuple matching. Match
+`{:error, :unavailable}` for an absent PID or name, including the old
+`:client_not_running` from `call_tool/3` and `:not_found` from
+`Conversations.stop/3`. A dispatched command without a reply returns
+`{:error, :result_unconfirmed}`. An activation timeout from `ensure/3` also
+returns this receipt because startup may finish later. `Conversations.call/4`
+returns `:unavailable` if activation never reached its callback.
+
+For a direct tool call, move matches on causes such as `{:error, :timeout}`
+or `{:error, :invalid_tool_result}` to `{:error, {:result_unconfirmed, cause}}`.
+The generated callback returns `{:unknown, cause}`. Valid JSON-RPC rejections
+keep their existing tuple. A peer that explicitly reports uncertainty with
+`-32004` yields `{:error, {:jsonrpc_error, -32004}}` directly and
+`{:unknown, :result_unconfirmed}` through a generated tool. Reconcile an unconfirmed effect before
+another call. Use `MCP.Client.start_link(transport: :streamable_http, url: url,
+finch: pool)` for HTTP. The transport worker's functions are internal.
+
 ### Configure MCP subprocesses
 
 Stdio now inherits a small OS environment. Pass required variables through

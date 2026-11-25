@@ -167,7 +167,9 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
         {:stream, partition(terminal <> String.duplicate(":", 1024), split), :hold}
       end)
 
-      expected = if delta == 0, do: {:ok, "雪"}, else: {:error, :response_byte_limit}
+      expected =
+        if delta == 0, do: {:ok, "雪"}, else: {:error, {:result_unconfirmed, :response_byte_limit}}
+
       assert_sse_call(c, expected)
     end
   end
@@ -190,7 +192,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
         {:stream, partition(prefix <> sse(body), mode), :hold}
       end)
 
-      assert_sse_call(c, {:error, error})
+      assert_sse_call(c, {:error, {:result_unconfirmed, error}})
     end
   end
 
@@ -214,7 +216,11 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
          :hold}
       end)
 
-      expected = if count == 1, do: {:ok, "ok"}, else: {:error, :control_count_limit}
+      expected =
+        if count == 1,
+          do: {:ok, "ok"},
+          else: {:error, {:result_unconfirmed, :control_count_limit}}
+
       assert_sse_call(c, expected)
       journal = Server.journal(ctx.server)
 
@@ -432,7 +438,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
           {401, :unauthorized},
           {403, :forbidden},
           {429, {:http_status, 429}},
-          {503, {:http_status, 503}}
+          {503, {:result_unconfirmed, {:http_status, 503}}}
         ] do
       intercept(ctx.server, fn _ -> {status, [{"location", ctx.url}], "synthetic-secret"} end)
       assert {:error, ^expected} = Client.call_tool(c, "echo", %{})
@@ -474,7 +480,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
          if(mode == :bad_json, do: "{synthetic-secret", else: Jason.encode!(payload))}
       end)
 
-      assert {:error, reason} = Client.call_tool(c, "echo", %{})
+      assert {:error, {:result_unconfirmed, reason}} = Client.call_tool(c, "echo", %{})
       refute inspect(reason) =~ "synthetic-secret"
     end
 
@@ -491,7 +497,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
            :eof}
         ] do
       intercept(ctx.server, fn _ -> response end)
-      assert {:error, _} = Client.call_tool(c, "echo", %{})
+      assert {:error, {:result_unconfirmed, _}} = Client.call_tool(c, "echo", %{})
     end
 
     assert length(calls(ctx.server)) == 3
@@ -519,7 +525,8 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
       Server.json(id, %{"content" => [%{"type" => "image", "mimeType" => "image/png"}]})
     end)
 
-    assert {:error, :invalid_tool_result} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :invalid_tool_result}} =
+             Client.call_tool(c, "echo", %{})
   end
 
   test "empty content returns the structured object or reports a malformed result", ctx do
@@ -527,7 +534,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
 
     for {result, expected} <- [
           {%{"content" => [], "structuredContent" => ["receipt 42"]},
-           {:error, :invalid_tool_result}},
+           {:error, {:result_unconfirmed, :invalid_tool_result}}},
           {%{"content" => []}, {:ok, ""}},
           {%{"content" => [], "structuredContent" => %{"amount" => 42}}, {:ok, ~s({"amount":42})}}
         ] do
@@ -637,7 +644,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     assert_receive {:mcp_request, _, worker, %{json: %{"method" => "tools/call", "id" => id}}},
                    2_000
 
-    assert {:error, :timeout} = Task.await(task)
+    assert {:error, {:result_unconfirmed, :timeout}} = Task.await(task)
     assert_receive {:mcp_socket_closed, _, ^worker}, 2_000
 
     assert_receive {:mcp_request, _, _,
@@ -688,7 +695,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     assert Task.await(task) == {:error, :result_unconfirmed}
     assert_receive {:DOWN, ^ref2, :process, _, _}, 2_000
     assert_receive {:mcp_socket_closed, _, ^socket_worker2}, 2_000
-    assert Client.call_tool(c, "echo", arguments) == {:error, :client_not_running}
+    assert Client.call_tool(c, "echo", arguments) == {:error, :unavailable}
     assert length(calls(ctx.server)) == 2
   end
 
@@ -698,7 +705,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     task = Task.async(fn -> Client.call_tool(c, "echo", %{}) end)
     assert_receive {:mcp_request, _, worker, %{json: %{"method" => "tools/call"}}}, 2_000
     assert :ok = Client.close(c)
-    assert {:error, :closed} = Task.await(task)
+    assert {:error, {:result_unconfirmed, :closed}} = Task.await(task)
     assert_receive {:mcp_socket_closed, _, ^worker}, 2_000
     assert_receive {:mcp_request, _, _, %{method: "DELETE"}}, 2_000
   end
@@ -714,7 +721,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     [{old_id, pending} | _] = Map.to_list(old.pending)
     Server.release(a, {404, [], ""})
     assert {:error, :session_expired} = Task.await(first)
-    assert {:error, :session_invalidated} = Task.await(second)
+    assert {:error, {:result_unconfirmed, :session_invalidated}} = Task.await(second)
     assert_receive {:mcp_socket_closed, _, ^b}, 2_000
     assert {:error, :not_ready} = Client.tools(c)
     assert :sys.get_state(c).session == nil
@@ -768,7 +775,9 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
       %{s | http: %{s.http | max_response_bytes: byte_size(body) - 1}}
     end)
 
-    assert {:error, :response_byte_limit} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :response_byte_limit}} =
+             Client.call_tool(c, "echo", %{})
+
     :sys.replace_state(c, fn s -> %{s | http: %{s.http | max_request_bytes: 1}} end)
     assert {:error, :request_byte_limit} = Client.call_tool(c, "echo", %{})
     assert length(calls(ctx.server)) == 2
@@ -791,14 +800,15 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
       %{s | http: %{s.http | max_control_bytes: byte_size(event) - 1}}
     end)
 
-    assert {:error, :control_byte_limit} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :control_byte_limit}} = Client.call_tool(c, "echo", %{})
     :sys.replace_state(c, fn s -> %{s | http: %{s.http | max_control_bytes: 65_536}} end)
 
     intercept(ctx.server, fn _ ->
       {:stream, ["data: " <> event <> "\n\ndata: " <> event <> "\n\n"], :eof}
     end)
 
-    assert {:error, :control_count_limit} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :control_count_limit}} =
+             Client.call_tool(c, "echo", %{})
   end
 
   test "deadline and socket cleanup remain effective while Client is suspended", ctx do
@@ -823,7 +833,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     )
 
     :ok = :sys.resume(c)
-    assert {:error, :timeout} = Task.await(task)
+    assert {:error, {:result_unconfirmed, :timeout}} = Task.await(task)
     assert :sys.get_state(c).pending == %{}
   end
 
@@ -865,7 +875,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
         )
 
         :ok = :sys.resume(c)
-        assert {:error, :timeout} = Task.await(task)
+        assert {:error, {:result_unconfirmed, :timeout}} = Task.await(task)
         assert :sys.get_state(c).pending == %{}
       after
         if Process.alive?(delayed), do: :erlang.resume_process(delayed)
@@ -922,6 +932,23 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     assert [%{json: %{"method" => "initialize"}}] = Server.journal(ctx.server)
   end
 
+  test "a reconnect with a lost initialization reply reports its cause once", ctx do
+    c = client(ctx)
+    intercept(ctx.server, fn _ -> {404, [], ""} end)
+    assert {:error, :session_expired} = Client.call_tool(c, "expired", %{})
+    Server.handler(ctx.server, fn _ -> :disconnect end)
+
+    assert {:error, {:result_unconfirmed, :http_transport_error}} = Client.reconnect(c)
+
+    assert Enum.count(
+             Server.journal(ctx.server),
+             &match?(%{json: %{"method" => "initialize"}}, &1)
+           ) == 2
+
+    assert length(calls(ctx.server)) == 1
+    assert {:error, :not_ready} = Client.tools(c)
+  end
+
   test "stalled DELETE is bounded, closes its socket and stops Client", ctx do
     c = client(ctx, control_timeout: 100)
 
@@ -933,7 +960,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
     ref = Process.monitor(c)
     task = Task.async(fn -> Client.close(c) end)
     assert_receive {:mcp_request, _, socket_worker, %{method: "DELETE"}}, 2_000
-    assert {:error, :timeout} = Task.await(task)
+    assert {:error, {:result_unconfirmed, :timeout}} = Task.await(task)
     assert_receive {:DOWN, ^ref, :process, ^c, :normal}, 2_000
     assert_receive {:mcp_socket_closed, _, ^socket_worker}, 2_000
   end
@@ -950,13 +977,13 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
         Server.normal(req)
     end)
 
-    assert {:error, :timeout} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :timeout}} = Client.call_tool(c, "echo", %{})
 
     assert_receive {:mcp_request, _, cancel_socket,
                     %{json: %{"method" => "notifications/cancelled"}}},
                    2_000
 
-    assert {:error, :timeout} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :timeout}} = Client.call_tool(c, "echo", %{})
     assert map_size(:sys.get_state(c).controls) == 1
 
     assert Enum.count(
@@ -990,7 +1017,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
       %{s | http: %{s.http | max_event_bytes: byte_size(body) - 1}}
     end)
 
-    assert {:error, :sse_event_limit} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :sse_event_limit}} = Client.call_tool(c, "echo", %{})
 
     :sys.replace_state(c, fn s ->
       %{
@@ -999,7 +1026,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
       }
     end)
 
-    assert {:error, :sse_line_limit} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :sse_line_limit}} = Client.call_tool(c, "echo", %{})
   end
 
   test "request byte boundary is inclusive; session/header bounds and duplicate keys are strict",
@@ -1030,17 +1057,17 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
        "{\"jsonrpc\":\"2.0\",\"id\":#{id},\"id\":#{id},\"result\":{}}"}
     end)
 
-    assert {:error, :duplicate_json_key} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :duplicate_json_key}} = Client.call_tool(c, "echo", %{})
 
     intercept(ctx.server, fn %{json: %{"id" => id}} ->
       {status, headers, body} = response(id)
       {status, [{"mcp-session-id", "changed"} | headers], body}
     end)
 
-    assert {:error, :invalid_session_id} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :invalid_session_id}} = Client.call_tool(c, "echo", %{})
     assert :sys.get_state(c).session == "fixture-session"
     :sys.replace_state(c, fn s -> %{s | http: %{s.http | max_header_bytes: 1}} end)
-    assert {:error, :header_byte_limit} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :header_byte_limit}} = Client.call_tool(c, "echo", %{})
   end
 
   test "stateless sessions still cancel; progress does not renew the total deadline", ctx do
@@ -1059,7 +1086,7 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
 
     c = client(ctx)
     :sys.replace_state(c, &%{&1 | timeout: 100})
-    assert {:error, :timeout} = Client.call_tool(c, "echo", %{})
+    assert {:error, {:result_unconfirmed, :timeout}} = Client.call_tool(c, "echo", %{})
     assert_receive {:mcp_request, _, socket_worker, %{json: %{"method" => "tools/call"}}}, 2_000
     assert_receive {:mcp_socket_closed, _, ^socket_worker}, 2_000
 
@@ -1102,7 +1129,9 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
       :sys.replace_state(c, fn s -> %{s | http: %{s.http | max_header_bytes: size}} end)
       assert {:ok, "ok"} = Client.call_tool(c, "echo", %{})
       :sys.replace_state(c, fn s -> %{s | http: %{s.http | max_header_bytes: size - 1}} end)
-      assert {:error, :header_byte_limit} = Client.call_tool(c, "echo", %{})
+
+      assert {:error, {:result_unconfirmed, :header_byte_limit}} =
+               Client.call_tool(c, "echo", %{})
     end
   end
 

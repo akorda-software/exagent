@@ -289,7 +289,7 @@ defmodule ExAgent.Server do
   def steer_run(server, run_id, text) when is_binary(text) do
     request = {:steering_handle, run_id, Retention.bytes(text)}
 
-    with {:ok, handle} <- ServerCall.call(server, request, :infinity, :result_unconfirmed),
+    with {:ok, handle} <- ServerCall.conversation(server, request, :infinity, :result_unconfirmed),
          do: ExAgent.Steering.correct(handle, text)
   end
 
@@ -316,7 +316,7 @@ defmodule ExAgent.Server do
   """
   def abort(server, opts \\ []),
     do:
-      ServerCall.call(
+      ServerCall.conversation(
         server,
         {:activity, :abort},
         control_timeout!(opts, 5_000),
@@ -331,7 +331,13 @@ defmodule ExAgent.Server do
   """
   def abort_run(server, run_id, opts \\ []) do
     timeout = control_timeout!(opts, 5_000)
-    ServerCall.call(server, {:activity, {:abort_run, run_id}}, timeout, :result_unconfirmed)
+
+    ServerCall.conversation(
+      server,
+      {:activity, {:abort_run, run_id}},
+      timeout,
+      :result_unconfirmed
+    )
   end
 
   @doc """
@@ -341,7 +347,13 @@ defmodule ExAgent.Server do
   """
   def set_model(server, model, opts \\ []) do
     timeout = control_timeout!(opts, 5_000)
-    ServerCall.call(server, {:activity, {:set_model, model}}, timeout, :result_unconfirmed)
+
+    ServerCall.conversation(
+      server,
+      {:activity, {:set_model, model}},
+      timeout,
+      :result_unconfirmed
+    )
   end
 
   @doc "Read history from the Server with an optional caller timeout."
@@ -380,10 +392,15 @@ defmodule ExAgent.Server do
   def usage(server, opts \\ []), do: read(server, :usage, opts)
 
   @doc "Keep this Server active while the attached process lives (up to 1024 distinct pids)."
-  def attach(server, pid) when is_pid(pid), do: GenServer.call(server, {:attach, pid})
+  @spec attach(GenServer.server(), pid()) ::
+          :ok | {:error, :too_many_attachments | :unavailable | :result_unconfirmed}
+  def attach(server, pid) when is_pid(pid),
+    do: ServerCall.conversation(server, {:attach, pid}, 5_000, :result_unconfirmed)
 
   @doc "Remove a process attachment. Repeated detachments are harmless."
-  def detach(server, pid) when is_pid(pid), do: GenServer.call(server, {:detach, pid})
+  @spec detach(GenServer.server(), pid()) :: :ok | {:error, :unavailable | :result_unconfirmed}
+  def detach(server, pid) when is_pid(pid),
+    do: ServerCall.conversation(server, {:detach, pid}, 5_000, :result_unconfirmed)
 
   @doc "Report the server's agent ID, namespace, emitter, queue and persistence status."
   @spec health(GenServer.server(), keyword()) :: {:ok, map()} | {:error, :unavailable}
@@ -447,7 +464,7 @@ defmodule ExAgent.Server do
   def decide(server, target, decision, opts) do
     ExAgent.Continuation.decide_options!(target, decision, opts)
 
-    ServerCall.call(
+    ServerCall.conversation(
       server,
       {:activity, {:decide, target, decision, opts}},
       :infinity,
@@ -466,7 +483,7 @@ defmodule ExAgent.Server do
   def supply_result(server, call, supplied, opts) do
     ExAgent.Continuation.supply_options!(opts)
 
-    ServerCall.call(
+    ServerCall.conversation(
       server,
       {:activity, {:supply_result, call, supplied, opts}},
       :infinity,
@@ -519,7 +536,7 @@ defmodule ExAgent.Server do
   defp approve_admission(_state, _opts), do: :ok
 
   defp call!(server, request, timeout, unconfirmed) do
-    case ServerCall.call(server, request, timeout, unconfirmed) do
+    case ServerCall.conversation(server, request, timeout, unconfirmed) do
       {:error, :approve_with_continuation} ->
         Options.invalid!(
           "run",
@@ -556,7 +573,7 @@ defmodule ExAgent.Server do
   """
   def reset(server, opts \\ []) do
     request = {:observed, :reset, Observability.capture_context()}
-    ServerCall.call(server, request, control_timeout!(opts, 5_000), :result_unconfirmed)
+    ServerCall.conversation(server, request, control_timeout!(opts, 5_000), :result_unconfirmed)
   end
 
   @doc """
@@ -568,7 +585,13 @@ defmodule ExAgent.Server do
   """
   def checkpoint(server, opts \\ []) do
     request = {:observed, :checkpoint, Observability.capture_context()}
-    ServerCall.call(server, request, control_timeout!(opts, :infinity), :result_unconfirmed)
+
+    ServerCall.conversation(
+      server,
+      request,
+      control_timeout!(opts, :infinity),
+      :result_unconfirmed
+    )
   end
 
   # Values are validated in the caller, so configuration errors raise before a

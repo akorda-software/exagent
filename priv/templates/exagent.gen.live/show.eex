@@ -16,6 +16,8 @@ defmodule <%= @web %>.ChatLive.Show do
         {:ok, pid} ->
           Process.monitor(pid)
           {:ok, socket |> assign(:server, pid) |> history(:mount) |> pending()}
+        {:error, :result_unconfirmed} ->
+          {:ok, put_flash(socket, :error, "Attachment unconfirmed. Reload to reconnect.")}
         {:error, _} -> {:ok, unavailable(socket)}
       end
     else
@@ -109,6 +111,7 @@ defmodule <%= @web %>.ChatLive.Show do
   @impl true
   def handle_event("older", _, %{assigns: %{before: nil}} = socket), do: {:noreply, socket}
   def handle_event("older", _, socket), do: {:noreply, history(socket, :older)}
+  def handle_event("send", _, %{assigns: %{emitter: nil}} = socket), do: {:noreply, socket}
   def handle_event("send", _, %{assigns: %{uncertain_id: id}} = socket) when is_binary(id), do: {:noreply, socket}
   def handle_event("send", %{"prompt" => text}, socket) do
     socket = clear_flash(socket, :error)

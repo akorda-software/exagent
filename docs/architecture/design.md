@@ -858,6 +858,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   (admisión sin acuse de send_message/steer o `Jobs.submit`; el ID se genera en el llamante) o
   `:result_unconfirmed` (el efecto pudo ocurrir: chat, resume, decide, controles, mutaciones de Session,
   `Jobs.cancel` y `shutdown/2`). Las lecturas de Jobs devuelven `:unavailable` para cualquier exit.
+  `attach/2` y `detach/2` siguen la misma regla. La pérdida de acuse tras resolver un propietario vivo
+  incluye una salida posterior `:noproc`. Solo el Server de conversación garantiza que las paradas
+  ordenadas han respondido a todas las solicitudes leídas. Una activación expirada en `ensure/3`
+  puede completarse más tarde. Con `call/4`, el callback aún sin invocar recibe `:unavailable`.
   `Tool.unconfirmed_error?/1` convierte estas formas en `:unknown` dentro de una tool.
 - *Session.* Claves `name policy participants session_id namespace shared_state shared_state_codec
   observability pubsub metadata continuations store`.
@@ -1577,10 +1581,11 @@ permisos y continuación.
   - Un valor de opción inválido (también `:continuation_binding`) lanza `ArgumentError` en el llamante con la clave, en ambos transportes. `start_link` solo devuelve errores de ejecución: `{:stdio_spawn_failed, r}`, el fallo del handshake y `:mcp_protocol_binding_mismatch`.
   - Revisión (sin opción `:protocol_version`): stdio pide `2025-06-18`, como HTTP. Sin binding acepta la respuesta en `2025-06-18`, `2025-03-26` o `2024-11-05`; HTTP exige `2025-06-18`. Los dos validan el `initialize` (`capabilities` objeto y `serverInfo` con `name` y `version` texto): si no, `:invalid_initialize`; otra revisión, `:unsupported_protocol_version`. Con binding, stdio pide y exige la revisión fijada (`protocol_version:` del binding, `2025-06-18` por defecto; un registro 2.x se restaura con `"2024-11-05"`).
 - `tools/1` sigue `nextCursor` hasta 32 páginas; en HTTP, `max_tools` (256) acota el catálogo total. Errores: `:invalid_tools`, `:discovery_limit` y `:session_invalidated`. Nunca devuelve un catálogo truncado.
-- `call_tool/3` → `{:ok, texto} | {:tool_error, texto} | {:error, r}`: es IO directo, sin aprobación. `reconnect/1` solo existe en HTTP. `close/1` envía un DELETE acotado.
+- `Client` es la interfaz pública de ambos transportes. `call_tool/3` realiza IO directo y devuelve texto, contenido multimodal o un error. `reconnect/1` abre una sesión HTTP y `close/1` envía un DELETE acotado si hay sesión.
+- Un PID o nombre ausente devuelve `:unavailable`. Un comando que pierde el acuse devuelve `:result_unconfirmed`, o `{:result_unconfirmed, causa}` con diagnóstico. La tool devuelve `{:unknown, causa}`. El código remoto confirmado `-32004` conserva la forma JSON-RPC directa y la tool lo traduce a `{:unknown, :result_unconfirmed}`. Ningún comando se reenvía automáticamente.
 - Tools generadas:
   - `{:ok, texto}`; `{:tool_error, texto}` si `isError: true` (`:tool_error`, el run sigue); `{:error, {:jsonrpc_error, code}}` ante un error JSON-RPC válido.
-- Taxonomía común stdio/HTTP: un error JSON-RPC válido es `{:jsonrpc_error, code}` en `call_tool/3`, `tools/1` y el handshake (sin mensaje ni datos del servidor); una respuesta JSON-RPC ilegible, `:invalid_jsonrpc`; un contenido de `tools/call` ilegible, `:invalid_tool_result` (no confirmado en las tools generadas); un catálogo ilegible, `:invalid_tools`.
+- Taxonomía común stdio/HTTP. Un rechazo JSON-RPC confirmado conserva `{:jsonrpc_error, code}` sin mensaje ni datos del servidor. Una respuesta JSON-RPC ilegible y un resultado de tool ilegible conservan como causas `:invalid_jsonrpc` e `:invalid_tool_result`. Un catálogo ilegible devuelve `:invalid_tools`.
   - `{:unknown, r}` si hubo timeout, cierre, EOF, caída del servidor, del puerto o del cliente, `:session_invalidated`, `:http_worker_down` o `:result_unconfirmed`.
   - También `{:unknown, r}` si el resultado correlacionado es ilegible, y en HTTP ante un 2xx sin respuesta, un 500/502/503/504/520/524 o un cuerpo enviado sin status final.
 - Resultado a texto:
@@ -1774,6 +1779,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativa.** Cambiar el retorno a bytes bajo la grafía previa rompería los escritores de baselines.
 - **Impacto y migración.** Usar Jason en la frontera de fichero y las funciones de mapa en la de informe. Se conservan las versiones v1/v2.
 - **Evidencia.** `public_values_test.exs`, `eval_fixture_test.exs` y `eval_scenario_test.exs` comprueban lecturas, versiones y round trip.
+
+### 2026-11-25 — Acuses de comandos de proceso y de herramientas MCP
+
+- **Problema.** Un PID muerto y un nombre ausente daban respuestas distintas en MCP. El attach del montaje LiveView lanzaba una salida a los cinco segundos con el propietario ocupado. Una respuesta MCP ilegible perdía su etiqueta de incertidumbre en la llamada directa.
+- **Decisión.** Reservar `:unavailable` para ausencia comprobada o lectura sin respuesta. Los comandos sin acuse devuelven `:result_unconfirmed`. Con evidencia MCP se conserva `{:result_unconfirmed, causa}`. La tool traduce el mismo acuse a `{:unknown, causa}`. Solo el Server de conversaciones certifica solicitudes sin leer al terminar ordenadamente. `Conversations.call/4` nunca repite un comando incierto. La interfaz HTTP es `MCP.Client`.
+- **Alternativas.** Capturar cualquier `:noproc` como ausencia permite reenviar después de que un propietario vivo reciba el comando y termine con ese motivo. Un catálogo de causas en cada consumidor pierde distinciones como fallo de transporte antes o después de iniciar el envío.
+- **Impacto y migración.** Sustituir manejadores de exit, `:client_not_running` y ausencia en stop por `:unavailable`. Para MCP, extraer la causa de la tupla y reconciliar antes de emitir otra llamada. Usar las opciones HTTP de `Client.start_link/1`. La firma de las tools y los registros 2.x se conservan.
+- **Evidencia.** `conversations_test.exs` suspende el propietario y cuenta invocaciones. Los tests MCP contrastan muerte antes y después del envío, códigos confirmados, stdio y HTTP por loopback, con estados durables de incertidumbre. La prueba generada verifica el aviso de montaje y el botón deshabilitado.
 
 ### 2026-11-25 — Rechazo del perfil Bedrock Converse con tools
 

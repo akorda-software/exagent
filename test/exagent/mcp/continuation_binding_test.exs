@@ -440,7 +440,8 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     refute_received :model_second
 
     if source == :malformed_json do
-      assert {:error, :invalid_jsonrpc} = Client.call_tool(client, "echo", %{"text" => "direct"})
+      assert {:error, {:result_unconfirmed, :invalid_jsonrpc}} =
+               Client.call_tool(client, "echo", %{"text" => "direct"})
     end
   end
 
@@ -480,11 +481,12 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     refute original == principal_hash
   end
 
-  test "stdio distinguishes lost or unreadable replies from rejected writes" do
+  test "stdio preserves uncertainty after a send attempt or an unreadable reply" do
     for {source, reason, outcome, record_status} <- [
           {:oversized_frame, {:frame_too_large, 256}, :unknown, :uncertain},
           {:rejected_ack, {:send_failed, :rejected}, :unknown, :uncertain},
-          {:rejected_request, {:send_failed, :rejected}, :failed, :claimed},
+          {:rejected_request, {:send_failed, :rejected}, :unknown, :uncertain},
+          {:lost_send_ack, {:send_failed, :rejected}, :unknown, :uncertain},
           {:malformed_result, :invalid_tool_result, :unknown, :uncertain},
           {:malformed_rpc_error, :invalid_jsonrpc, :unknown, :uncertain},
           {:method_with_result, {:jsonrpc_error, -32602}, :failed, :claimed},
@@ -548,6 +550,10 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
         %{"method" => "tools/list", "id" => id} ->
           stdio_result(ref, id, %{"tools" => [%{"name" => "echo"}]})
+
+        %{"method" => "tools/call"} when source == :lost_send_ack ->
+          send(owner, :effect_recorded)
+          false
 
         %{"method" => "tools/call"} when source == :rejected_request ->
           false

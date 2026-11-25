@@ -19,7 +19,7 @@ defmodule ExAgent.MCP.FragmentationSequenceTest do
       case cancellation do
         :timeout ->
           send(client, {:timeout, entry.timer, {:request_timeout, old_id}})
-          assert_receive {^tag, {:error, :timeout}}, 1_000
+          assert_receive {^tag, {:error, {:result_unconfirmed, :timeout}}}, 1_000
 
         :death ->
           # The trace is a barrier for Client's actual monitor DOWN, not merely
@@ -84,12 +84,12 @@ defmodule ExAgent.MCP.FragmentationSequenceTest do
           send(client, {ref, :eof})
           :eof
         else
-          {:response_unconfirmed, {:frame_too_large, 128}}
+          {:frame_too_large, 128}
         end
 
       assert_receive {^second_tag, {:ok, "segundo 😊"}}, 1_000
       assert_receive {^first_tag, {:ok, "primero á"}}, 1_000
-      assert_receive {^waiting_tag, {:error, ^reason}}, 1_000
+      assert_receive {^waiting_tag, {:error, {:result_unconfirmed, ^reason}}}, 1_000
       clean(client, [first_entry, second_entry, waiting_entry])
       assert %{ready: false, buffer: ""} = :sys.get_state(client)
 

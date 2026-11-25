@@ -1,19 +1,5 @@
 defmodule ExAgent.MCP.StreamableHTTP do
-  @moduledoc """
-  Bounded MCP 2025-06-18 POST transport using stock Finch's public API.
-
-  Configure `Client.start_link(transport: :streamable_http, url: url, finch: name)`.
-  The application must own a Finch pool configured with `protocols: [:http1]`.
-  This is a trusted precondition, not detected by the adapter. Use at least two
-  connections if the server sends requests requiring responses during SSE.
-  No redirects, POST retries, spontaneous GET or SSE resume/replay are performed.
-
-  Limits apply to host-retained body/line/event bytes after Finch delivers chunks,
-  not upstream socket allocation. `:headers` are per-client and must not contain
-  reserved transport headers. No session/auth value is included in adapter errors.
-  Finch instrumentation is application-owned; do not attach handlers that export
-  raw HTTP requests/headers. MCP session IDs are ephemeral, never C7 authority.
-  """
+  @moduledoc false
   alias __MODULE__.{Message, SSE}
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
@@ -87,6 +73,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
 
   # A separately monitored guardian survives an untrappable owner :kill. Both
   # owner and worker death release it; the total deadline also kills stalled IO.
+  @doc false
   def spawn_request(owner, generation, id, deadline, fun) do
     spawn_monitor(fn ->
       worker = self()
@@ -98,9 +85,9 @@ defmodule ExAgent.MCP.StreamableHTTP do
             try do
               fun.()
             rescue
-              _ -> {:error, :http_transport_error}
+              _ -> {:error, {:result_unconfirmed, :http_transport_error}}
             catch
-              _, _ -> {:error, :http_transport_error}
+              _, _ -> {:error, {:result_unconfirmed, :http_transport_error}}
             end
 
           send(owner, {:mcp_http, generation, id, self(), result})
@@ -121,8 +108,10 @@ defmodule ExAgent.MCP.StreamableHTTP do
     end
   end
 
+  @doc false
   def now, do: System.monotonic_time(:millisecond)
 
+  @doc false
   def initialize(config, id, deadline) do
     params = %{
       "protocolVersion" => "2025-06-18",
@@ -144,6 +133,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
     end
   end
 
+  @doc false
   def request(config, method, params, id, session, deadline) do
     body = %{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params}
 
@@ -158,6 +148,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
     )
   end
 
+  @doc false
   def notification(config, method, params, session, deadline),
     do:
       exchange(
@@ -170,6 +161,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
         :control
       )
 
+  @doc false
   def delete(config, session, deadline),
     do: exchange(config, :delete, nil, nil, session, deadline, :delete)
 
@@ -224,9 +216,9 @@ defmodule ExAgent.MCP.StreamableHTTP do
       error -> error
     end
   rescue
-    _ -> {:error, :http_transport_error}
+    _ -> {:error, {:result_unconfirmed, :http_transport_error}}
   catch
-    _, _ -> {:error, :http_transport_error}
+    _, _ -> {:error, {:result_unconfirmed, :http_transport_error}}
   end
 
   defp build_request(method, url, headers, body, :request) do
@@ -442,12 +434,15 @@ defmodule ExAgent.MCP.StreamableHTTP do
     end
   end
 
+  defp response_result(_acc, {:error, {:result_unconfirmed, _}} = error), do: error
+
   defp response_result(
-         %{phase: :request, status: status, body_started?: started?} = acc,
+         %{phase: phase, status: status, body_started?: started?} = acc,
          {:error, reason} = error
        )
        when status in 200..299 or status in [500, 502, 503, 504, 520, 524] or
-              (started? and (is_nil(status) or (status in 100..199 and status != 101))) do
+              ((started? or phase in [:initialize, :control, :delete]) and
+                 (is_nil(status) or (status in 100..199 and status != 101))) do
     cond do
       now() >= acc.deadline ->
         {:error, :timeout}
@@ -456,7 +451,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
         error
 
       true ->
-        {:error, {:response_unconfirmed, reason}}
+        {:error, {:result_unconfirmed, reason}}
     end
   end
 

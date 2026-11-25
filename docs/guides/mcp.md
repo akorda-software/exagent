@@ -364,81 +364,47 @@ Protocol switches (101) are rejected.
 
 ## Own failures and cleanup
 
-- A request timeout or caller loss drops local pending state. It does not prove
-  the remote tool stopped or rolled back.
-- If the MCP client process exits before replying, `Client.call_tool/3`
-  returns `{:error, :result_unconfirmed}` and a discovered tool records
-  `:unknown`. A local client PID already dead before sending returns
-  `{:error, :client_not_running}`. Use a supervised client and call it from
-  an unlinked process or trap exits to receive these results after client loss.
-- A generated tool records `:unknown` if the call times out or the client
-  closes or shuts down while waiting for the reply. A stdio server exit, port
-  exit, EOF, oversized frame or failed ping reply that closes the transport
-  while a sent call is still unanswered also leaves its outcome unknown.
-  The client delivers complete matching replies from the same stdio chunk
-  before closing.
-  Reconcile the remote effect before retrying. [Recover uncertainty explicitly](durability-and-approvals.md#recover-uncertainty-explicitly)
-- A generated Streamable HTTP tool also records `:unknown` if the local
-  request worker exits before returning its result, or if a 2xx HTTP status
-  arrives without a usable matching JSON-RPC response.
-- HTTP 500, 502, 503, 504, 520 and 524 leave generated tool outcomes `:unknown`.
-  These responses can follow tool execution, including when an intermediary
-  loses the origin's reply. A gateway outage can therefore require more
-  reconciliation. Base any retry on independent evidence or server-side
-  idempotency. Direct calls return `{:error, {:http_status, status}}`.
-- If writing the body has begun and fails or the final HTTP status is lost,
-  a generated tool records `:unknown`. A reused connection that closes at
-  checkout can produce the same outcome. Set the pool's `conn_max_idle_time`
-  below the server or load balancer's idle timeout to reduce stale checkouts.
-  An explicit connection refusal before body upload remains a failure.
-- On either transport, a matching reply with an unreadable tool result
-  returns `{:unknown, reason}` from the generated tool. A direct
-  `Client.call_tool/3` call returns `{:error, reason}` for the same format error.
-- Stdio replies containing both `result` and `error` or an error without an
-  integer `code` and string `message` yield `{:unknown, :invalid_jsonrpc}`
-  from a generated tool. Direct calls and initialization receive
-  `{:error, :invalid_jsonrpc}`. Stdio ignores messages that combine `method`
-  with a response member, including malformed notifications without an ID.
-- On both transports, a valid, matching JSON-RPC error is
-  `{:jsonrpc_error, code}` from direct calls, discovery and initialization, and
-  generated tools record it as failed except for `-32004`. A generated tool
-  maps that code to `{:unknown, :result_unconfirmed}` and the run records an
-  unknown effect. The server's message and data are not
-  returned on either transport, also from a direct `Client.call_tool/3`,
-  because they can contain credentials. The history keeps a fixed notice.
-- A result with `isError: true` is a confirmed execution error: the generated
-  tool returns `{:tool_error, text}`, the model sees the text marked as an
-  error and the run continues without spending the tool's retries.
-  `Client.call_tool/3` returns the same `{:tool_error, text}`.
+A missing client PID or name returns `{:error, :unavailable}` from `tools/1`,
+`reconnect/1`, `close/1` and `call_tool/3`. Discovery also returns that error
+if its owner dies without replying. A command that loses the client after
+dispatch returns `{:error, :result_unconfirmed}`. A caller linked to the client
+can also receive its exit signal.
 
-Both transports report the same protocol failure with the same reason:
+For `call_tool/3`, a known cause of uncertainty is part of the receipt.
+The discovered tool translates the same receipt into an unknown outcome.
+Reconcile the remote effect before another attempt. Neither transport
+automatically repeats an unconfirmed command.
 
-| Failure | Direct call, discovery or handshake | Generated tool |
+| Observation | Direct tool call | Discovered tool callback |
 |---|---|---|
-| Unconfirmed tool effect (`-32004`) | `{:error, {:jsonrpc_error, -32004}}` | `{:unknown, :result_unconfirmed}` |
-| Other valid JSON-RPC errors | `{:error, {:jsonrpc_error, code}}` | failed, `{:jsonrpc_error, code}` |
-| Unreadable JSON-RPC reply | `{:error, :invalid_jsonrpc}` | `{:unknown, :invalid_jsonrpc}` |
-| Unreadable `tools/call` content | `{:error, :invalid_tool_result}` | `{:unknown, :invalid_tool_result}` |
-| Unreadable catalogue | `{:error, :invalid_tools}` | not applicable |
-| Duplicate JSON keys | `{:error, :duplicate_json_key}` | `{:unknown, :duplicate_json_key}` |
+| Missing owner before dispatch | `{:error, :unavailable}` | `{:error, :unavailable}` |
+| Owner lost after dispatch | `{:error, :result_unconfirmed}` | `{:unknown, :result_unconfirmed}` |
+| Request timed out after dispatch | `{:error, {:result_unconfirmed, :timeout}}` | `{:unknown, :timeout}` |
+| Malformed tool content | `{:error, {:result_unconfirmed, :invalid_tool_result}}` | `{:unknown, :invalid_tool_result}` |
+| Peer reports an uncertain effect (ExAgent code `-32004`) | `{:error, {:jsonrpc_error, -32004}}` | `{:unknown, :result_unconfirmed}` |
+| Confirmed JSON-RPC rejection | `{:error, {:jsonrpc_error, code}}` | `{:error, {:jsonrpc_error, code}}` |
+| Confirmed `isError: true` | `{:tool_error, text}` | `{:tool_error, text}` |
 
-Transport-specific failures keep their own reasons: stdio `{:server_exited,
-status}`, `:eof` and `{:send_failed, reason}`; HTTP `{:http_status, status}`,
-`:session_expired`, `:session_invalidated` and `:http_worker_down`. The handshake
-can also return `:invalid_initialize` or `:unsupported_protocol_version`.
-- Stdio rejects duplicate JSON keys, including equivalent escaped names.
-  A response with one valid ID fails that request with
-  `{:error, :duplicate_json_key}`, or `{:unknown, :duplicate_json_key}` from a
-  generated tool. The client ignores malformed messages with duplicate
-  keys when they lack a single response ID. This includes server requests
-  and notifications.
+The same uncertainty tag covers an unreadable matching JSON-RPC response,
+duplicate keys, interrupted stdio writes, EOF, oversized frames, client
+closure and worker loss. Stdio processes complete matching responses in the
+same chunk before failing the remaining calls. A JSON-RPC rejection exposes
+only the integer code. Discovery and the initial handshake report protocol
+errors directly.
+
+In HTTP, losing a reply after upload starts, a 2xx without a usable result,
+and HTTP 500, 502, 503, 504, 520 or 524 can follow tool execution. An explicit
+connection refusal before the tool body starts returns `{:error, :http_transport_error}`.
+A stale pooled connection can fail after upload starts. A suitable Finch
+`conn_max_idle_time` limits stale checkouts.
+
 - `max_pending` limits admission; saturation returns `{:error, :busy}` before send.
 - Byte limits bound frames/response retention, not arbitrary upstream traffic or
   the BEAM mailbox under a push transport.
 - In Streamable HTTP, a request's own session 404 returns `:session_expired`.
   Pending requests that lose their reply when another POST reports expiry,
-  including a reply to a server ping, return `:session_invalidated`. Generated
-  tools record that outcome as `:unknown`. Reconcile the effect before
+  including a reply to a server ping, return `{:error, {:result_unconfirmed,
+  :session_invalidated}}` for tool calls. Discovered tools return `{:unknown, :session_invalidated}`. Reconcile the effect before
   retrying. `Client.reconnect/1` starts a new handshake without replaying calls.
 - `Client.close/1` closes owned transport resources. The application owns the
   external server, credentials and any external effects.
@@ -459,5 +425,4 @@ frames; configure tighter limits when your application needs them. Use the
 module reference for exact options. Verify your server's protocol and OAuth
 deployment separately from the agent's local tool validation.
 
-API: `ExAgent.MCP.Client`,
-`ExAgent.MCP.StreamableHTTP`.
+See `ExAgent.MCP.Client` for the public transport options.

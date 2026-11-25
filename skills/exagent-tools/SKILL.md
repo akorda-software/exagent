@@ -120,6 +120,11 @@ Any Model Context Protocol server's tools become plain `ExAgent.Tool`s:
 agent = ExAgent.new(model: chat_model, tools: tools)
 ```
 
+A missing client returns `{:error, :unavailable}`. Direct tool calls that lose a
+reply return `{:error, :result_unconfirmed}` or `{:error, {:result_unconfirmed,
+cause}}`. Discovered tools record the outcome as `:unknown`. Reconcile the
+remote effect before calling the tool again.
+
 ## Skills loaded on demand (2.1+)
 
 For many task-specific procedures, give the agent skills instead of putting

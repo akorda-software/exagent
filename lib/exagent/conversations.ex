@@ -116,7 +116,11 @@ defmodule ExAgent.Conversations do
   @doc false
   def registry_name(name), do: registry(name)
 
-  @doc "Return the current owner, or start one. Set create: false to require stored state."
+  @doc """
+  Return the current owner, or start one. Set `create: false` to require stored state.
+  If activation loses its reply, returns `{:error, :result_unconfirmed}`. The owner
+  may still finish starting. Look it up with `whereis/2`.
+  """
   @spec ensure(atom(), key(), keyword()) :: {:ok, pid()} | {:error, term()}
   def ensure(name, {namespace, id} = key, opts \\ []) do
     opts = Keyword.validate!(opts, create: true, timeout: 5_000)
@@ -146,7 +150,7 @@ defmodule ExAgent.Conversations do
     case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
       {:ok, {:invalid, error}} -> raise error
       {:ok, result} -> result
-      _ -> {:error, :unavailable}
+      _ -> {:error, :result_unconfirmed}
     end
   catch
     :exit, _ -> {:error, :unavailable}
@@ -204,7 +208,7 @@ defmodule ExAgent.Conversations do
       end
     end
   catch
-    :exit, _ -> {:error, :unavailable}
+    :exit, _ -> {:error, :result_unconfirmed}
   end
 
   defp configuration(name) do
@@ -224,13 +228,13 @@ defmodule ExAgent.Conversations do
   The timeout option bounds activation and waiting for a superseded owner.
   """
   def call(name, key, fun, opts \\ []) when is_function(fun, 1) do
-    with {:ok, pid} <- ensure(name, key, opts) do
+    with {:ok, pid} <- owner_for_call(name, key, opts) do
       ref = Process.monitor(pid)
 
       try do
         case invoke(fun, pid) do
           {:error, :unavailable} = unavailable ->
-            if Process.alive?(pid), do: unavailable, else: retry(name, key, fun, opts)
+            if whereis(name, key) == pid, do: unavailable, else: retry(name, key, fun, opts)
 
           {:error, reason} = error
           when reason == :superseded or
@@ -254,22 +258,25 @@ defmodule ExAgent.Conversations do
     end
   end
 
-  defp retry(name, key, fun, opts) do
-    with {:ok, pid} <- ensure(name, key, opts), do: invoke(fun, pid)
+  defp owner_for_call(name, key, opts) do
+    case ensure(name, key, opts) do
+      # Activation may finish later, but the callback has not been invoked.
+      {:error, :result_unconfirmed} -> {:error, :unavailable}
+      other -> other
+    end
   end
 
-  # Plain GenServer calls (such as attach/2) exit when the owner stopped
-  # before reading them; give them the non-delivery reply of ServerCall.
+  defp retry(name, key, fun, opts) do
+    with {:ok, pid} <- owner_for_call(name, key, opts), do: invoke(fun, pid)
+  end
+
+  # Server operations return their own receipts. A raw OTP exit from the
+  # callback cannot prove non-delivery and must never trigger reactivation.
   defp invoke(fun, pid) do
     fun.(pid)
   catch
-    :exit, {_, {GenServer, :call, [^pid | _]}} = reason ->
-      if ExAgent.ServerCall.unread_exit?(reason),
-        do: {:error, :unavailable},
-        else: :erlang.raise(:exit, reason, __STACKTRACE__)
-
-    :exit, :noproc ->
-      {:error, :unavailable}
+    :exit, {_, {GenServer, :call, [^pid | _]}} -> {:error, :result_unconfirmed}
+    :exit, :noproc -> {:error, :result_unconfirmed}
   end
 
   @doc """
@@ -278,15 +285,17 @@ defmodule ExAgent.Conversations do
   `{:error, :result_unconfirmed}`, then `:server_stopped` reports `:stopped` and
   the owner exits with `reason` (default `{:shutdown, :stopped}`). The active
   worker is terminated: a durable continuation restores as its Store left it.
-  The temporary child is recreated by the next ensure.
+  An absent owner returns `{:error, :unavailable}`. A stop dispatched without
+  confirmation returns `{:error, :result_unconfirmed}`. The next ensure can
+  recreate a stopped temporary child.
   """
   def stop(name, key, reason \\ {:shutdown, :stopped}) do
     case whereis(name, key) do
-      nil -> {:error, :not_found}
+      nil -> {:error, :unavailable}
       pid -> GenServer.stop(pid, reason)
     end
   catch
-    :exit, {:noproc, _} -> {:error, :not_found}
+    :exit, _ -> {:error, :result_unconfirmed}
   end
 
   defp registry(name), do: Module.concat(name, Registry)
