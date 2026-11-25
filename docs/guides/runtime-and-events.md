@@ -258,11 +258,13 @@ target node and its output is visible to the operator. Exceptions yield
 `:redaction_failed`. Never accept a callback from a dashboard request.
 
 The separate `exagent_dashboard` package mounts these queries as a Phoenix
-LiveDashboard page: `additional_pages: [exagent: ExAgent.Dashboard]`. It keeps
-the default `content: false`, follows events by cursor and marks lost ones,
-reads pending items only when the operator asks, and lists continuation runs
-when you give it a `:continuations` scope. It has no actions. Mount it behind
-operator authentication.
+LiveDashboard page with `additional_pages: [exagent: ExAgent.Dashboard]`.
+Mount it behind operator authentication. The read-only page follows the
+content-free event projection by cursor and fetches pending items on demand.
+Its `:content` option applies to pending arguments. Configure `:conversations`
+to page through saved headers and `:continuations` to browse continuation
+states that can require reconciliation. Each inventory takes host callbacks
+for its authorized namespaces and corresponding Store scopes.
 
 OTP status and formatted crash state summarize private values. Server, Session
 and Jobs states inspect as `#ExAgent.Server.State<...>` with identifiers and

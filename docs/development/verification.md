@@ -41,12 +41,19 @@ Rebar y `elixir`, `git`, `timeout`, `sha256sum` y `tee` (más `tar` y `nproc` al
 particionar); si no, sale 64. Carga `.exagent-local/check-env.sh` si existe
 (sólo tooling del host, ignorado por Git) y fija `MIX_ENV=test EXAGENT_OFFLINE=1`.
 
+Prepara las dependencias del núcleo y del dashboard con `mix deps.get` en la
+raíz y en `dashboard/`.
+
 Fases, en orden: `whitespace`, `staged-whitespace`, `format` (sin escribir),
-`harness` (compilación estricta, C0, snippets, R3, evals y load smoke), `suite`
+`dashboard`, `harness` (compilación estricta, C0, snippets, R3, evals y load smoke), `suite`
 (seed 37556), `docs` (ExDoc estricto), `docs-links`, `package` (`hex.build`),
 `package-match` (sólo con particiones), `package-isolation` y, si se pide,
 `package-consumers`. Un fallo detiene la rutina.
 
+- **Dashboard.** `bin/check-dashboard --no-deps-get` usa la ruta al core local y
+  comprueba formato, compilación estricta y LiveViewTest con el grafo de
+  dependencias del paquete hermano. Deja su recibo en
+  `.exagent-local/checks/dashboard-*`.
 - **Particiones:** cada copia tiene proyecto, deps, build y temporales propios
   con las mismas fuentes, incluidos los cambios sin commit. `package-reference`
   construye un TAR desde la primera copia y `package-match` lo compara byte a

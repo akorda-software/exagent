@@ -24,10 +24,40 @@ defmodule ExAgent.DashboardTest.Router do
              scope: {ExAgent.DashboardTest.Continuations, :scope, []},
              namespaces: {ExAgent.DashboardTest.Continuations, :namespaces, []},
              limit: 2
+           ]},
+        exagent_saved:
+          {ExAgent.Dashboard,
+           content: {:redact, {ExAgent.DashboardTest.Redactor, :redact, []}},
+           conversations: [
+             scope: {ExAgent.DashboardTest.HeaderStore, :scope, []},
+             namespaces: {ExAgent.DashboardTest.HeaderStore, :namespaces, []},
+             limit: 2
            ]}
       ]
     )
   end
+end
+
+defmodule ExAgent.DashboardTest.HeaderStore do
+  @moduledoc false
+  alias ExAgent.Store
+  alias ExAgent.DashboardTest.Continuations
+
+  def namespaces, do: ~w(dash other broken wrong)
+  def scope("wrong"), do: scope("other")
+  def scope(namespace), do: Store.scoped({__MODULE__, Continuations.table()}, namespace)
+
+  def list_agent_headers(_table, "broken", _after, _count),
+    do: {:error, {:exception, %RuntimeError{message: "private-store-diagnostic"}}}
+
+  def list_agent_headers(table, namespace, after_key, count),
+    do: Store.ETS.list_agent_headers(table, namespace, after_key, count)
+end
+
+defmodule ExAgent.DashboardTest.Redactor do
+  @moduledoc false
+  def redact(:args, _), do: "approved-for-display"
+  def redact(_class, value), do: value
 end
 
 defmodule ExAgent.DashboardTest.Endpoint do

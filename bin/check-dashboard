@@ -5,6 +5,11 @@ set -euo pipefail
 # compilation and its LiveViewTest suite, against the sibling core.
 # Logs: .exagent-local/checks/dashboard-<timestamp>-<pid>/
 
+if [[ $# -gt 1 || ($# -eq 1 && $1 != --no-deps-get) ]]; then
+  printf 'Usage: ./bin/check-dashboard [--no-deps-get]\n' >&2
+  exit 64
+fi
+
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 export EXAGENT_CHECK_ROOT=$root
 if [[ -f "$root/.exagent-local/check-env.sh" ]]; then
@@ -12,7 +17,8 @@ if [[ -f "$root/.exagent-local/check-env.sh" ]]; then
   source "$root/.exagent-local/check-env.sh"
 fi
 
-unset MIX_EXS MIX_PATH MIX_BUILD_PATH MIX_DEPS_PATH MIX_TEST_PARTITION
+unset MIX_EXS MIX_PATH MIX_BUILD_PATH MIX_DEPS_PATH MIX_INSTALL_RESTORE_PROJECT_DIR
+unset MIX_TEST_PARTITION EXAGENT_DASHBOARD_HEX
 export MIX_ENV=test EXAGENT_OFFLINE=1 MIX_TARGET=host
 cd -- "$root/dashboard"
 
@@ -34,7 +40,9 @@ run() {
   fi
 }
 
-run deps mix deps.get
+if (( $# == 0 )); then
+  run deps mix deps.get
+fi
 run format mix format --check-formatted
 run compile mix compile --warnings-as-errors --force
 run test mix test --warnings-as-errors

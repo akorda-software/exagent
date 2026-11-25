@@ -1,9 +1,9 @@
 defmodule ExAgent.Dashboard.Data do
   @moduledoc false
   # What the page reads and how it shows it. Every read goes through the
-  # public ExAgent.Runtime and Continuation APIs, on the process's node.
+  # public runtime queries or scoped Store inventories.
 
-  alias ExAgent.{Continuation, Runtime}
+  alias ExAgent.{Continuation, Runtime, Store}
 
   @list_limit 10_000
   @usage_limit 500
@@ -28,9 +28,14 @@ defmodule ExAgent.Dashboard.Data do
   ## Options
 
   def session!(opts) do
-    unless Keyword.keyword?(opts), do: invalid!(:options, "a keyword list", opts)
-    opts = Keyword.validate!(opts, content: false, continuations: nil)
-    %{content: content!(opts[:content]), continuations: continuations!(opts[:continuations])}
+    unless Keyword.keyword?(opts), do: invalid!(:options, "a keyword list")
+    opts = Keyword.validate!(opts, content: false, conversations: nil, continuations: nil)
+
+    %{
+      content: content!(opts[:content]),
+      conversations: listing!(opts[:conversations], :conversations),
+      continuations: listing!(opts[:continuations], :continuations)
+    }
   end
 
   defp content!(false), do: false
@@ -38,33 +43,35 @@ defmodule ExAgent.Dashboard.Data do
   defp content!({:redact, {m, f, a}} = content) when is_atom(m) and is_atom(f) and is_list(a),
     do: content
 
-  defp content!(other) do
+  defp content!(_) do
     invalid!(
       :content,
       "false or {:redact, {module, function, args}}; a function is not accepted " <>
-        "because it is not stable across nodes or code versions",
-      other
+        "because it is not stable across nodes or code versions"
     )
   end
 
-  defp continuations!(nil), do: nil
+  defp listing!(nil, _key), do: nil
 
-  defp continuations!(opts) do
-    unless Keyword.keyword?(opts), do: invalid!(:continuations, "a keyword list", opts)
+  defp listing!(opts, key) do
+    unless Keyword.keyword?(opts), do: invalid!(key, "a keyword list")
     opts = Keyword.validate!(opts, [:scope, :namespaces, limit: 50])
 
     unless opts[:limit] in 1..100,
-      do: invalid!(:continuations, "a :limit in 1..100", opts[:limit])
+      do: invalid!(key, "a :limit in 1..100")
 
-    %{scope: mfa!(opts[:scope]), namespaces: mfa!(opts[:namespaces]), limit: opts[:limit]}
+    %{
+      scope: mfa!(opts[:scope], key),
+      namespaces: mfa!(opts[:namespaces], key),
+      limit: opts[:limit]
+    }
   end
 
-  defp mfa!({m, f, a} = mfa) when is_atom(m) and is_atom(f) and is_list(a), do: mfa
-  defp mfa!(other), do: invalid!(:continuations, ":scope and :namespaces as {m, f, args}", other)
+  defp mfa!({m, f, a} = mfa, _key) when is_atom(m) and is_atom(f) and is_list(a), do: mfa
+  defp mfa!(_, key), do: invalid!(key, ":scope and :namespaces as {m, f, args}")
 
-  defp invalid!(key, expected, got) do
-    raise ArgumentError,
-          "ExAgent.Dashboard #{inspect(key)} must be #{expected}, got: #{inspect(got)}"
+  defp invalid!(key, expected) do
+    raise ArgumentError, "ExAgent.Dashboard #{inspect(key)} must be #{expected}"
   end
 
   def statuses, do: @statuses
@@ -93,7 +100,7 @@ defmodule ExAgent.Dashboard.Data do
         {page, total}
 
       {:error, :unavailable} ->
-        {[], 0}
+        {[], "unavailable"}
     end
   end
 
@@ -145,7 +152,7 @@ defmodule ExAgent.Dashboard.Data do
     %{
       status: show(info.status),
       participants: info.participants,
-      current: show(info.current),
+      current: participant(info.current),
       revision: show(info.revision),
       memory: bytes(info.process.memory),
       mailbox: info.process.message_queue_len
@@ -197,7 +204,7 @@ defmodule ExAgent.Dashboard.Data do
 
   def decode(_entry, _node), do: :error
 
-  def detail(entry, node, content) do
+  def detail(entry, node) do
     detail = %{
       entry: entry,
       pid: nil,
@@ -210,56 +217,55 @@ defmodule ExAgent.Dashboard.Data do
     }
 
     case decode(entry, node) do
-      {:ok, pid} -> read(%{detail | pid: pid}, content)
+      {:ok, pid} -> read(%{detail | pid: pid})
       :error -> %{detail | error: "Not an ExAgent process on this node."}
     end
   end
 
-  # Read the summary and every event after the kept cursor, a bounded number
-  # of pages at a time. A cursor the buffer has moved past restarts from the
-  # oldest retained event and marks the gap.
-  def read(%{pid: nil} = detail, _content), do: detail
+  def read(%{pid: nil} = detail), do: detail
+  def read(detail), do: read_events(detail, @event_reads)
 
-  def read(detail, content) do
-    case read_events(detail.pid, detail.cursor, content, detail.events, @event_reads) do
-      {:ok, info, events, cursor} ->
-        %{detail | info: info, events: events, cursor: cursor, error: nil}
+  # Runtime applies the typed, content-free projection on the owner's node.
+  # Both paging and recovery from an expired cursor share one read budget.
+  defp read_events(detail, 0), do: detail
+
+  defp read_events(detail, reads) do
+    case Runtime.info(detail.pid, events: @event_page, after: detail.cursor, content: false) do
+      {:ok, %{events: %{items: items, cursor: next}} = info} ->
+        events = Enum.take(detail.events ++ items, -@kept_events)
+
+        detail = %{
+          detail
+          | info: Map.delete(info, :events),
+            events: events,
+            cursor: next,
+            error: nil
+        }
+
+        if length(items) == @event_page, do: read_events(detail, reads - 1), else: detail
+
+      {:ok, info} ->
+        %{detail | info: info, events: [], cursor: nil, error: nil}
 
       {:error, {:cursor_expired, _head}} ->
-        read(%{detail | cursor: nil, events: [], lost: true}, content)
+        read_events(%{detail | cursor: nil, events: [], lost: true}, reads - 1)
 
       {:error, reason} ->
-        %{detail | error: error(reason)}
-    end
-  end
-
-  defp read_events(pid, cursor, content, kept, reads) do
-    with {:ok, info} <-
-           Runtime.info(pid, events: @event_page, after: cursor, content: content) do
-      case info do
-        %{events: %{items: items, cursor: next}} ->
-          kept = Enum.take(kept ++ items, -@kept_events)
-
-          if length(items) == @event_page and reads > 1,
-            do: read_events(pid, next, content, kept, reads - 1),
-            else: {:ok, info, kept, next}
-
-        info ->
-          {:ok, info, [], nil}
-      end
+        %{detail | info: nil, pending: nil, error: process_error(reason)}
     end
   end
 
   def pending(%{pid: pid}, content) when is_pid(pid) do
     case Runtime.pending(pid, content: content) do
       {:ok, items} -> {:ok, items}
-      {:error, reason} -> {:error, error(reason)}
+      {:error, reason} -> {:error, process_error(reason)}
     end
   end
 
-  defp error(:unavailable), do: "The process is gone or not an ExAgent process."
-  defp error(:timeout), do: "No reply within the timeout."
-  defp error(reason), do: show(reason)
+  defp process_error(:unavailable), do: "The process is unavailable."
+  defp process_error(:timeout), do: "No reply within the timeout."
+  defp process_error(:result_unconfirmed), do: "The result is unconfirmed."
+  defp process_error(_), do: "Could not read the process state."
 
   def fields(%{kind: :server} = info) do
     [
@@ -287,7 +293,7 @@ defmodule ExAgent.Dashboard.Data do
       {"Status", show(info.status)},
       {"Session", show(info.session_id)},
       {"Namespace", show(info.namespace)},
-      {"Current participant", show(info.current)},
+      {"Current participant", participant(info.current)},
       {"Participants", show(info.participants)},
       {"Revision", show(info.revision)},
       {"Shared state", bytes(info.shared_state.bytes)}
@@ -337,39 +343,69 @@ defmodule ExAgent.Dashboard.Data do
     }
   end
 
-  ## Continuations
+  ## Scoped Store inventories
 
   def namespaces(%{namespaces: {m, f, a}}) do
     case apply(m, f, a) do
       list when is_list(list) -> {:ok, Enum.map(list, &to_string/1)}
-      other -> {:error, "namespaces returned #{inspect(other)}"}
+      _ -> {:error, "Could not read the configured namespaces."}
     end
-  rescue
-    e -> {:error, "namespaces raised #{inspect(e.__struct__)}"}
+  catch
+    _, _ -> {:error, "Could not read the configured namespaces."}
   end
 
-  # One Store page. The cursor stays on the server, unchanged, as
-  # Continuation.list_runs/2 requires.
-  def runs(%{scope: {m, f, a}, limit: limit}, namespace, status, cursor) do
+  # Each opaque cursor stays on the LiveView and goes back to the same source.
+  def inventory(kind, %{scope: {m, f, a}, limit: limit}, namespace, status, cursor) do
+    with %Store.Scope{namespace: ^namespace} = scope <- apply(m, f, [namespace | a]),
+         {:ok, _, _} = page <- inventory_page(kind, scope, limit, status, cursor) do
+      page
+    else
+      {:error, reason} -> {:error, store_error(reason)}
+      _ -> {:error, "Could not resolve a Store scoped to this namespace."}
+    end
+  catch
+    _, _ -> {:error, "Could not read the selected Store page."}
+  end
+
+  defp inventory_page(:conversations, scope, limit, _status, cursor) do
+    with {:ok, %{items: headers, cursor: next}} <-
+           Store.list_agent_headers(scope, %{limit: limit, after: cursor}) do
+      rows =
+        for header <- headers do
+          %{id: header.agent_id, revision: header.revision, updated_at: time(header.updated_at)}
+        end
+
+      {:ok, rows, next}
+    end
+  end
+
+  defp inventory_page(:continuations, scope, limit, status, cursor) do
     opts = [limit: limit, after: cursor] ++ if(status, do: [status: status], else: [])
 
-    case Continuation.list_runs(apply(m, f, [namespace | a]), opts) do
-      {:ok, %{runs: runs, cursor: next}} -> {:ok, Enum.map(runs, &run_row/1), next}
-      {:error, reason} -> {:error, "Store error: #{show(reason)}"}
+    with {:ok, %{runs: runs, cursor: next}} <- Continuation.list_runs(scope, opts) do
+      {:ok, Enum.map(runs, &run_row/1), next}
     end
-  rescue
-    e -> {:error, "list_runs raised #{inspect(e.__struct__)}"}
   end
+
+  defp store_error(:unavailable), do: "The Store is unavailable."
+  defp store_error(:result_unconfirmed), do: "The Store result is unconfirmed."
+  defp store_error(:unsupported_store_capability), do: "The Store does not support this listing."
+  defp store_error(:invalid_scan), do: "The Store rejected the cursor. Start from the first page."
+  defp store_error(_), do: "Could not read the selected Store page."
 
   defp run_row(run) do
     %{
       id: show(run.id),
-      status: show(run.status),
+      status: run_status(run.status),
       revision: show(run.revision),
       updated_at: time(run.updated_at),
       pending: show(run.pending)
     }
   end
+
+  defp run_status(:executing), do: "executing (outcome unconfirmed)"
+  defp run_status(:uncertain), do: "uncertain (reconciliation required)"
+  defp run_status(status), do: show(status)
 
   def status(nil), do: nil
   def status(""), do: nil
@@ -380,8 +416,11 @@ defmodule ExAgent.Dashboard.Data do
   # Conversation usage on `node` by namespace. Unknown parts are never zero:
   # a sum with unknown parts is a lower bound.
   def usage(node) do
-    case Runtime.list(kind: :server, node: node, limit: @usage_limit) do
+    case Runtime.list(kind: :server, node: node, limit: @usage_limit + 1) do
       {:ok, entries} ->
+        {entries, rest} = Enum.split(entries, @usage_limit)
+        capped? = rest != []
+
         rows =
           entries
           |> summaries()
@@ -390,14 +429,14 @@ defmodule ExAgent.Dashboard.Data do
           |> Enum.sort_by(& &1.namespace)
 
         total = %{
-          namespace: "All",
+          namespace: if(capped?, do: "Sample", else: "All"),
           count: length(entries),
-          input: Enum.reduce(rows, {:exact, 0}, &add(&2, &1.input)),
-          output: Enum.reduce(rows, {:exact, 0}, &add(&2, &1.output)),
-          cost: Enum.reduce(rows, {:exact, 0}, &add(&2, &1.cost))
+          input: sum(rows, & &1.input),
+          output: sum(rows, & &1.output),
+          cost: sum(rows, & &1.cost)
         }
 
-        {:ok, rows, total, length(entries) == @usage_limit}
+        {:ok, rows, total, capped?}
 
       {:error, :unavailable} ->
         {:error, "The node did not answer."}
@@ -410,11 +449,16 @@ defmodule ExAgent.Dashboard.Data do
     %{
       namespace: namespace,
       count: length(infos),
-      input: Enum.reduce(usages, {:exact, 0}, &add(&2, dimension(&1, :input))),
-      output: Enum.reduce(usages, {:exact, 0}, &add(&2, dimension(&1, :output))),
-      cost: Enum.reduce(usages, {:exact, 0}, &add(&2, cost_measure(&1)))
+      input: sum(usages, &dimension(&1, :input)),
+      output: sum(usages, &dimension(&1, :output)),
+      cost: sum(usages, &cost_measure/1)
     }
   end
+
+  defp sum([], _measure), do: {:exact, 0}
+
+  defp sum([first | rest], measure),
+    do: Enum.reduce(rest, measure.(first), &add(&2, measure.(&1)))
 
   # A conversation that did not answer has an unknown usage, never zero.
   defp usage_of({:ok, %{usage: usage}}), do: usage
@@ -491,6 +535,11 @@ defmodule ExAgent.Dashboard.Data do
   def show(value) when is_binary(value), do: value
   def show(value) when is_atom(value) or is_integer(value), do: to_string(value)
   def show(value), do: short(value)
+
+  # A storeless Session can use opaque host terms as participant IDs.
+  defp participant(id) when is_atom(id) or is_integer(id), do: show(id)
+  defp participant(id) when is_binary(id), do: if(String.valid?(id), do: id, else: "—")
+  defp participant(_), do: "—"
 
   defp short(value) do
     text = inspect(value, limit: 12, printable_limit: 120, width: :infinity)

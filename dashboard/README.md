@@ -1,29 +1,33 @@
 # ExAgent Dashboard
 
 A read-only [Phoenix LiveDashboard](https://hexdocs.pm/phoenix_live_dashboard)
-page for [ExAgent](https://hexdocs.pm/exagent). For the selected node, it
-shows:
+page for [ExAgent](https://hexdocs.pm/exagent) 3.0.
 
-- Servers (conversations), Sessions and Jobs, with the current run, queue,
-  history size, memory and mailbox;
-- for each process, its recent events without content, read with a cursor so
-  each refresh fetches only new events and says when the buffer lost some;
-- the qualified usage and estimated cost. An unknown value is shown as `—`
-  and never counted as zero: a sum with unknown parts is a lower bound (`≥`);
-- a Server's pending approvals, read on demand with their arguments redacted;
-- optionally, continuation runs by namespace, one Store page at a time.
+- Live conversations, Sessions and Jobs on the selected node, with process
+  summaries and history counts.
+- Recent events with request IDs. The cursor follows new events and the page
+  marks gaps when the buffer advances.
+- Pending approvals and deferred calls on demand, with redacted arguments by
+  default.
+- Qualified usage and estimated cost. An entirely unknown value displays
+  as `—`. A known subtotal with missing parts displays as a lower bound (`≥`).
+- Optional pages of saved conversation headers and continuation runs scoped to
+  authorized namespaces. The Continuations tab marks outcomes that are still
+  unconfirmed or require reconciliation.
 
-It reads only through `ExAgent.Runtime` and
-`ExAgent.Continuation.list_runs/2`. Queries run on the process's node. This
-version has no actions: you cannot decide, abort or stop anything from the page.
+The page uses the content-free `ExAgent.Runtime` event projection on the
+process's node. It displays progress and terminal event types for guarded runs
+and typed job notifications. The associated request ID can be used to
+correlate a turn after an unconfirmed admission or result.
 
 ## Installation
 
+The package is under development in the ExAgent checkout. To try it from a
+sibling checkout, add this dependency:
+
 ```elixir
 def deps do
-  [
-    {:exagent_dashboard, "~> 0.1"}
-  ]
+  [{:exagent_dashboard, path: "../exagent/dashboard"}]
 end
 ```
 
@@ -32,13 +36,18 @@ Phoenix LiveView 1.x.
 
 ## Usage
 
-Add the page to your existing `live_dashboard` route:
+Add the page to your existing `live_dashboard` route. Configure each Store
+inventory your operators may browse:
 
 ```elixir
 live_dashboard "/dashboard",
   additional_pages: [
     exagent:
       {ExAgent.Dashboard,
+       conversations: [
+         scope: {MyApp.Agents, :store, []},
+         namespaces: {MyApp.Agents, :namespaces, []}
+       ],
        continuations: [
          scope: {MyApp.Agents, :store, []},
          namespaces: {MyApp.Agents, :namespaces, []}
@@ -46,8 +55,10 @@ live_dashboard "/dashboard",
   ]
 ```
 
-Without options, `additional_pages: [exagent: ExAgent.Dashboard]` shows every
-tab except Continuations.
+Use `additional_pages: [exagent: ExAgent.Dashboard]` for the four tabs backed
+by the live runtime. To show ExAgent's request and tool metrics in LiveDashboard's
+Metrics page, add `metrics: ExAgent.Telemetry` to the route with the
+`:telemetry_metrics` dependency available when ExAgent compiles.
 
 > #### Authorize operators {: .warning}
 >
@@ -57,35 +68,44 @@ tab except Continuations.
 ### Options
 
 - `:content` - `false` (the default) or `{:redact, {module, function, args}}`,
-  passed unchanged to `ExAgent.Runtime`. Only `false` guarantees that no
-  content leaves the process's node: the redactor's return value crosses the
-  network and the page shows it. A function is rejected, because it is not
-  stable across nodes or code versions.
-- `:continuations` - shows the Continuations tab:
+  applied to pending arguments. A trusted host redactor runs on the process's
+  node and its result is visible to the operator. Events always use the
+  content-free projection.
+- `:conversations` enables Saved conversations through
+  `ExAgent.Store.list_agent_headers/2`. Supervised ETS and PostgreSQL with
+  snapshot schema v2 support this read. It returns IDs, revisions and store
+  update times for saved conversations, including those with no live owner.
+- `:continuations` enables Continuations through
+  `ExAgent.Continuation.list_runs/2`.
+
+Each inventory takes these options. Its queries run on the dashboard node
+against the Store resolved by the host callback.
+
   - `:scope` - `{module, function, args}`, called as
-    `apply(module, function, [namespace | args])`. It returns the
-    `ExAgent.Store.Scope` to list.
+    `apply(module, function, [namespace | args])`. Return an
+    `ExAgent.Store.Scope` for that namespace.
   - `:namespaces` - `{module, function, args}` returning the namespaces the
     operator may list.
-  - `:limit` - runs per page, 1..100 (default 50).
+  - `:limit` - entries per page, 1..100 (default 50). The LiveView keeps the
+    cursor for the selected scope.
 
 ## Limits
 
 - A table lists up to 10,000 processes per kind and node, then sorts and
   searches by id, namespace and start time. Only the rows on screen are
   summarized, at most 500 ms each.
-- The Usage tab sums the first 500 conversations on the node and says so when
-  there are more.
+- The Usage tab labels totals as a sample when the node has more than 500
+  live conversations.
 - The page refreshes with LiveDashboard's refresher and needs no PubSub.
 
 ## Development
 
-The package lives in the `dashboard/` directory of the ExAgent repository and
-builds against the sibling core. Set `EXAGENT_DASHBOARD_HEX=1` to depend on
-the published `exagent` instead, which a Hex build requires.
+The checkout tests the dashboard against the sibling core:
 
 ```sh
-cd dashboard
-mix deps.get
-mix test
+(cd dashboard && mix deps.get)
+./bin/check-dashboard --no-deps-get
 ```
+
+`./bin/check` runs the same format, strict compilation and offline LiveView
+tests using the prepared dashboard dependencies.

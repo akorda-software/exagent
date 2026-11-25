@@ -404,7 +404,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
 | K8 Workflows | W1–W6 implementados; `unknown_tool` con una corrección en 10/11 (punto 7) |
 | K9 Runtime con estado | hecho |
-| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1), F3.1–F3.4, F4 E1–E5 y F5 implementados |
+| F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1 verificada con la candidata), F3.1–F3.4, F4 E1–E5 y F5 implementados |
 | G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). G4 pendiente de autorización. |
 
 ### Revisión final de la candidata (2026-11-24)
@@ -1175,14 +1175,14 @@ adaptador pasaron también contra PostgreSQL 17.4 local en el carril F3.2.
   listado acotado y Runtime v1 con eventos y pendientes en el nodo de origen.
   Evidencia offline en `runtime_test.exs`, `continuation_server_test.exs` y
   `store/ets_cluster_test.exs`. La página `exagent_dashboard` 0.1 (F2.3) está
-  en `dashboard/`, sin publicar: pestañas de conversaciones, sesiones, jobs,
-  continuaciones y uso, detalle con eventos por cursor y pendientes bajo
-  demanda. Evidencia: `dashboard/test/exagent/dashboard_test.exs` (6 casos
-  LiveViewTest) con `bin/check-dashboard`
-  (`.exagent-local/checks/dashboard-*`) y el job `dashboard` de CI; ocho sondas
-  (menú siempre activo, contenido o argumentos sin redactar, pestaña sin
-  configurar, página siguiente sin cursor, sin aviso de eventos perdidos,
-  refresco desde el principio y desconocido como cero) hacen fallar sus casos.
+  en `dashboard/`, pendiente de autorización para publicar. La ola 10
+  alinea eventos sin contenido, acuses inciertos y uso cualificado, y permite
+  paginar cabeceras guardadas por ámbito. Las pruebas LiveView verifican esos
+  caminos, el buffer, los pendientes y la paginación de continuaciones.
+  `bin/check` invoca `bin/check-dashboard --no-deps-get` contra el core local.
+  La etapa registra formato, compilación estricta y tests en
+  `.exagent-local/checks/dashboard-*`. El job `dashboard` de CI verifica el
+  paquete por separado.
   En main con F5, `bin/check --partitions 9` pasó con 2.391 pruebas y 36
   exclusiones; ExDoc, enlaces, identidad y aislamiento del TAR pasaron en
   `.exagent-local/checks/20261124T114507Z-1184620/`.

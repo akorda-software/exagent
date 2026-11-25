@@ -3,14 +3,14 @@ defmodule ExAgent.Dashboard do
   A read-only [Phoenix LiveDashboard](https://hexdocs.pm/phoenix_live_dashboard)
   page for the processes of ExAgent: Servers, Sessions and Jobs on the selected
   node, their current run, recent events without content, qualified usage
-  and cost, pending approvals and, when configured, continuation runs by
-  namespace.
+  and cost, pending approvals and, when configured, paged conversation
+  headers or continuation runs by namespace.
 
       live_dashboard "/dashboard",
         additional_pages: [
           exagent:
             {ExAgent.Dashboard,
-             continuations: [
+             conversations: [
                scope: {MyApp.Agents, :store, []},
                namespaces: {MyApp.Agents, :namespaces, []}
              ]}
@@ -22,26 +22,27 @@ defmodule ExAgent.Dashboard do
   ## Options
 
     * `:content` - `false` (the default) or `{:redact, {module, function, args}}`,
-      passed unchanged to `ExAgent.Runtime.info/2` and `ExAgent.Runtime.pending/2`.
-      Only `false` guarantees that no content leaves the process's node: a
-      redactor's return value crosses the network and the page shows it. A
-      function is rejected because it is not stable across nodes.
-    * `:continuations` - shows the Continuations tab when given:
+      for pending approval and deferred-call arguments. The trusted redactor
+      runs on the process's node and its result is visible to the operator.
+      Events always use the content-free Runtime projection.
+    * `:conversations` and `:continuations` - enable the Saved conversations
+      and Continuations tabs respectively. Each takes:
       * `:scope` - `{module, function, args}` called as
         `apply(module, function, [namespace | args])`; returns the
-        `ExAgent.Store.Scope` to list.
+        `ExAgent.Store.Scope` for the selected namespace.
       * `:namespaces` - `{module, function, args}` returning the namespaces the
         operator may list.
-      * `:limit` - runs per page, 1..100 (default 50).
+      * `:limit` - entries per page, 1..100 (default 50).
 
-  The page reads only through `ExAgent.Runtime` and
-  `ExAgent.Continuation.list_runs/2`. It has no actions in this version.
+  The inventories use `ExAgent.Store.list_agent_headers/2` and
+  `ExAgent.Continuation.list_runs/2`.
   """
   use Phoenix.LiveDashboard.PageBuilder
 
   alias ExAgent.Dashboard.Data
 
-  @tabs ~w(conversations sessions jobs continuations usage)
+  @runtime_tabs ~w(conversations sessions jobs usage)
+  @store_tabs %{"saved" => :conversations, "continuations" => :continuations}
 
   @impl true
   def init(opts), do: {:ok, Data.session!(opts), [module: ExAgent.Runtime]}
@@ -60,8 +61,7 @@ defmodule ExAgent.Dashboard do
        session: session,
        nav: "conversations",
        detail: nil,
-       namespaces: nil,
-       runs: nil,
+       inventory: nil,
        usage: nil
      )}
   end
@@ -80,10 +80,9 @@ defmodule ExAgent.Dashboard do
 
   @impl true
   def handle_refresh(socket) do
-    %{detail: detail, session: session} = socket.assigns
+    %{detail: detail} = socket.assigns
 
-    socket =
-      if detail, do: assign(socket, detail: Data.read(detail, session.content)), else: socket
+    socket = if detail, do: assign(socket, detail: Data.read(detail)), else: socket
 
     {:noreply, refresh_tab(socket)}
   end
@@ -100,80 +99,118 @@ defmodule ExAgent.Dashboard do
     {:noreply, push_patch(socket, to: live_dashboard_path(socket, page))}
   end
 
-  def handle_event("exagent_pending", _params, %{assigns: %{detail: %{pid: pid}}} = socket)
-      when is_pid(pid) do
+  def handle_event(
+        "exagent_pending",
+        _params,
+        %{assigns: %{detail: %{info: %{kind: :server}}}} = socket
+      ) do
     %{detail: detail, session: session} = socket.assigns
     {:noreply, assign(socket, detail: %{detail | pending: Data.pending(detail, session.content)})}
   end
 
-  def handle_event("exagent_runs_filter", params, %{assigns: %{runs: runs}} = socket)
-      when is_map(runs) do
-    namespace = if params["namespace"] in socket.assigns.namespaces, do: params["namespace"]
-    runs = %{runs | namespace: namespace, status: Data.status(params["status"])}
-    {:noreply, socket |> assign(runs: runs) |> read_runs(nil)}
+  def handle_event(
+        "exagent_inventory_filter",
+        params,
+        %{assigns: %{nav: nav, inventory: %{nav: nav} = inventory}} = socket
+      ) do
+    namespace = if params["namespace"] in inventory.namespaces, do: params["namespace"]
+    status = if nav == "continuations", do: Data.status(params["status"])
+    inventory = %{inventory | namespace: namespace, status: status}
+    {:noreply, socket |> assign(inventory: inventory) |> read_inventory(nil)}
   end
 
-  def handle_event("exagent_runs_next", _params, %{assigns: %{runs: %{next: next}}} = socket)
+  def handle_event(
+        "exagent_inventory_next",
+        _params,
+        %{assigns: %{nav: nav, inventory: %{nav: nav, next: next}}} = socket
+      )
       when is_binary(next),
-      do: {:noreply, read_runs(socket, next)}
+      do: {:noreply, read_inventory(socket, next)}
 
-  def handle_event("exagent_runs_first", _params, %{assigns: %{runs: runs}} = socket)
-      when is_map(runs),
-      do: {:noreply, read_runs(socket, nil)}
+  def handle_event(
+        "exagent_inventory_first",
+        _params,
+        %{assigns: %{nav: nav, inventory: %{nav: nav}}} = socket
+      ),
+      do: {:noreply, read_inventory(socket, nil)}
 
   def handle_event(_event, _params, socket), do: {:noreply, socket}
 
-  defp tabs(%{continuations: nil}), do: @tabs -- ["continuations"]
-  defp tabs(_session), do: @tabs
+  defp tabs(session) do
+    @runtime_tabs ++ for {nav, kind} <- @store_tabs, session[kind], do: nav
+  end
 
   defp select(socket, nil), do: assign(socket, detail: nil)
   defp select(%{assigns: %{detail: %{entry: entry}}} = socket, entry), do: socket
 
   defp select(socket, entry) do
-    %{page: page, session: session} = socket.assigns
-    assign(socket, detail: Data.detail(entry, page.node, session.content))
-  end
-
-  defp load_tab(%{assigns: %{nav: "continuations", runs: nil}} = socket) do
-    continuations = socket.assigns.session.continuations
-
-    runs = %{namespace: nil, status: nil, after: nil, rows: [], next: nil, error: nil}
-
-    case Data.namespaces(continuations) do
-      {:ok, namespaces} ->
-        socket
-        |> assign(namespaces: namespaces, runs: %{runs | namespace: List.first(namespaces)})
-        |> read_runs(nil)
-
-      {:error, message} ->
-        assign(socket, namespaces: [], runs: %{runs | error: message})
-    end
+    assign(socket, detail: Data.detail(entry, socket.assigns.page.node))
   end
 
   defp load_tab(%{assigns: %{nav: "usage"}} = socket),
     do: assign(socket, usage: Data.usage(socket.assigns.page.node))
 
+  defp load_tab(%{assigns: %{nav: nav, inventory: %{nav: nav}}} = socket), do: socket
+
+  defp load_tab(%{assigns: %{nav: nav}} = socket) when is_map_key(@store_tabs, nav),
+    do: load_inventory(socket)
+
   defp load_tab(socket), do: socket
 
-  defp refresh_tab(%{assigns: %{nav: "continuations", runs: %{} = runs}} = socket),
-    do: read_runs(socket, runs.after)
+  defp load_inventory(socket) do
+    %{nav: nav, session: session} = socket.assigns
+
+    inventory = %{
+      nav: nav,
+      namespaces: [],
+      namespace: nil,
+      status: nil,
+      after: nil,
+      rows: [],
+      next: nil,
+      error: nil
+    }
+
+    case Data.namespaces(session[@store_tabs[nav]]) do
+      {:ok, namespaces} ->
+        socket
+        |> assign(
+          inventory: %{inventory | namespaces: namespaces, namespace: List.first(namespaces)}
+        )
+        |> read_inventory(nil)
+
+      {:error, message} ->
+        assign(socket, inventory: %{inventory | error: message})
+    end
+  end
+
+  defp refresh_tab(
+         %{assigns: %{nav: nav, inventory: %{nav: nav, namespaces: [], error: error}}} = socket
+       )
+       when is_binary(error),
+       do: load_inventory(socket)
+
+  defp refresh_tab(%{assigns: %{nav: nav, inventory: %{nav: nav, after: cursor}}} = socket),
+    do: read_inventory(socket, cursor)
 
   defp refresh_tab(%{assigns: %{nav: "usage"}} = socket), do: load_tab(socket)
   defp refresh_tab(socket), do: socket
 
-  defp read_runs(%{assigns: %{runs: %{namespace: nil} = runs}} = socket, _cursor),
-    do: assign(socket, runs: %{runs | rows: [], next: nil, error: nil})
+  defp read_inventory(%{assigns: %{inventory: %{namespace: nil} = inventory}} = socket, _cursor),
+    do: assign(socket, inventory: %{inventory | after: nil, rows: [], next: nil, error: nil})
 
-  defp read_runs(socket, cursor) do
-    %{runs: runs, session: session} = socket.assigns
+  defp read_inventory(socket, cursor) do
+    %{inventory: inventory, session: session} = socket.assigns
+    %{nav: nav, namespace: namespace, status: status} = inventory
+    kind = @store_tabs[nav]
 
-    runs =
-      case Data.runs(session.continuations, runs.namespace, runs.status, cursor) do
-        {:ok, rows, next} -> %{runs | after: cursor, rows: rows, next: next, error: nil}
-        {:error, message} -> %{runs | after: cursor, rows: [], next: nil, error: message}
+    inventory =
+      case Data.inventory(kind, session[kind], namespace, status, cursor) do
+        {:ok, rows, next} -> %{inventory | after: cursor, rows: rows, next: next, error: nil}
+        {:error, message} -> %{inventory | after: cursor, rows: [], next: nil, error: message}
       end
 
-    assign(socket, runs: runs)
+    assign(socket, inventory: inventory)
   end
 
   # Tab content renders beside the nav bar, not in its slots: the nav bar is a
@@ -183,7 +220,8 @@ defmodule ExAgent.Dashboard do
   def render(assigns) do
     ~H"""
     <.live_nav_bar id="exagent-nav" page={@page}>
-      <:item name="conversations" label="Conversations"></:item>
+      <:item name="conversations" label="Live conversations"></:item>
+      <:item :if={@session.conversations} name="saved" label="Saved conversations"></:item>
       <:item name="sessions" label="Sessions"></:item>
       <:item name="jobs" label="Jobs"></:item>
       <:item :if={@session.continuations} name="continuations" label="Continuations"></:item>
@@ -194,7 +232,7 @@ defmodule ExAgent.Dashboard do
         id="exagent-servers"
         dom_id="exagent-servers"
         page={@page}
-        title="Conversations"
+        title="Live conversations"
         rows_name="conversations"
         row_fetcher={&Data.rows(:server, &1, &2)}
         row_attrs={&row_attrs/1}
@@ -256,7 +294,24 @@ defmodule ExAgent.Dashboard do
       </.live_table>
     </div>
     <div :if={@nav == "continuations"} id="exagent-tab-continuations">
-      <.continuations runs={@runs} namespaces={@namespaces} />
+      <.inventory
+        id="exagent-runs"
+        inventory={@inventory}
+        columns={[
+          id: "Id",
+          status: "Status",
+          revision: "Revision",
+          updated_at: "Updated",
+          pending: "Pending"
+        ]}
+      />
+    </div>
+    <div :if={@nav == "saved"} id="exagent-tab-saved">
+      <.inventory
+        id="exagent-saved"
+        inventory={@inventory}
+        columns={[id: "Id", revision: "Revision", updated_at: "Updated"]}
+      />
     </div>
     <div :if={@nav == "usage"} id="exagent-tab-usage">
       <.usage usage={@usage} />
@@ -284,10 +339,10 @@ defmodule ExAgent.Dashboard do
       </h5>
       <p :if={@detail.error} class="text-danger" id="exagent-detail-error">{@detail.error}</p>
       <.fields_card :if={@detail.info} fields={Data.fields(@detail.info)} />
-      <div :if={match?(%{info: %{events: _}}, @detail)} id="exagent-events">
+      <div :if={@detail.cursor || @detail.lost} id="exagent-events">
         <.card_title
           title="Recent events"
-          hint="The last 50 events the process retains, under the page's content policy."
+          hint="Up to 50 recent events with content removed."
         />
         <p :if={@detail.lost} class="text-warning" id="exagent-events-lost">
           Events were lost: the process's buffer moved past the last one shown.
@@ -367,56 +422,53 @@ defmodule ExAgent.Dashboard do
     """
   end
 
-  attr :runs, :map, required: true
-  attr :namespaces, :list, required: true
+  attr :id, :string, required: true
+  attr :inventory, :map, required: true
+  attr :columns, :list, required: true
 
-  defp continuations(%{runs: nil} = assigns), do: ~H""
-
-  defp continuations(assigns) do
+  defp inventory(assigns) do
     ~H"""
-    <div id="exagent-runs">
-      <form id="exagent-runs-filter" phx-change="exagent_runs_filter" class="form-inline mb-3">
-        <label for="exagent-runs-namespace" class="mr-2">Namespace</label>
+    <div :if={@inventory} id={@id}>
+      <form
+        id={"#{@id}-filter"}
+        phx-change="exagent_inventory_filter"
+        class="form-inline mb-3"
+      >
+        <label for={"#{@id}-namespace"} class="mr-2">Namespace</label>
         <select
           name="namespace"
-          id="exagent-runs-namespace"
+          id={"#{@id}-namespace"}
           class="custom-select custom-select-sm mr-3"
         >
-          {Phoenix.HTML.Form.options_for_select(@namespaces, @runs.namespace)}
+          {Phoenix.HTML.Form.options_for_select(@inventory.namespaces, @inventory.namespace)}
         </select>
-        <label for="exagent-runs-status" class="mr-2">Status</label>
-        <select name="status" id="exagent-runs-status" class="custom-select custom-select-sm">
-          {Phoenix.HTML.Form.options_for_select(
-            [{"Any", ""} | Enum.map(Data.statuses(), &{&1, &1})],
-            @runs.status || ""
-          )}
-        </select>
+        <%= if @inventory.nav == "continuations" do %>
+          <label for={"#{@id}-status"} class="mr-2">Status</label>
+          <select name="status" id={"#{@id}-status"} class="custom-select custom-select-sm">
+            {Phoenix.HTML.Form.options_for_select(
+              [{"Any", ""} | Enum.map(Data.statuses(), &{&1, &1})],
+              @inventory.status || ""
+            )}
+          </select>
+        <% end %>
       </form>
-      <p :if={@runs.error} class="text-danger" id="exagent-runs-error">{@runs.error}</p>
-      <.simple_table
-        rows={@runs.rows}
-        columns={[
-          id: "Id",
-          status: "Status",
-          revision: "Revision",
-          updated_at: "Updated",
-          pending: "Pending"
-        ]}
-      />
+      <p :if={@inventory.error} class="text-danger" id={"#{@id}-error"}>{@inventory.error}</p>
+      <.simple_table rows={@inventory.rows} columns={@columns} />
       <button
-        :if={@runs.after != nil}
+        :if={@inventory.after != nil}
         type="button"
         class="btn btn-link btn-sm"
-        phx-click="exagent_runs_first"
+        id={"#{@id}-first"}
+        phx-click="exagent_inventory_first"
       >
         First page
       </button>
       <button
-        :if={@runs.next}
+        :if={@inventory.next}
         type="button"
         class="btn btn-link btn-sm"
-        id="exagent-runs-next"
-        phx-click="exagent_runs_next"
+        id={"#{@id}-next"}
+        phx-click="exagent_inventory_next"
       >
         Next page
       </button>
@@ -446,7 +498,7 @@ defmodule ExAgent.Dashboard do
         title="Conversation usage"
         hint="Unknown usage is shown as — and never counted as zero; a sum with unknown parts is a lower bound (≥). Cost is an estimate."
       />
-      <p :if={@capped?}>Only the first 500 conversations on this node are counted.</p>
+      <p :if={@capped?}>This sample covers 500 live conversations on the selected node.</p>
       <.simple_table
         rows={@rows}
         columns={[

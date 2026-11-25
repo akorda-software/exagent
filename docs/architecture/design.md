@@ -834,6 +834,14 @@ los informes de caída de OTP 27+ imprimen los argumentos del stacktrace, que
 Las páginas de eventos reutilizan el buffer acotado; Session lo activa bajo demanda
 en el arranque. Las claves nuevas de los mapas v1 son aditivas.
 
+La página de LiveDashboard usa la exportación tipada sin contenido para los
+eventos y reserva el redactor del host para los argumentos de pendientes. Toma
+los IDs de petición de la envoltura y presenta los estados `:executing` y
+`:uncertain` del Store con su significado operativo. El inventario de procesos
+vivos usa `Runtime.list/1`. La pestaña opcional de conversaciones guardadas usa
+`Store.list_agent_headers/2` con el ámbito elegido por el host y retiene el
+cursor en la LiveView. Solo lee ID lógico, revisión y fecha del Store.
+
 **Responsabilidad.** Dar dueño supervisado a una conversación (`Server`) y a una
 coordinación entre participantes (`Session`), con admisión acotada, checkpoint
 opcional y avisos versionados por PubSub. La observabilidad técnica (`:telemetry` y
@@ -1791,6 +1799,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Dashboard frente a los contratos de la candidata 3.0
+
+- **Problema.** Un redactor configurado para el dashboard podía mostrar candidatos de un run a través de `Runtime.info/2`. La exploración de conversaciones solo cubría a los dueños activos y el chequeo local omitía el paquete hermano.
+- **Decisión.** Consultar eventos con `content: false` y mantener los argumentos de pendientes bajo la política opt-in del host. Mostrar acuses inciertos y estados de reconciliación, conservar la contabilidad cualificada y leer conversaciones guardadas por cabeceras paginadas en un ámbito configurado expresamente.
+- **Alternativas.** Redactar tras recibir eventos permite que el contenido cruce el nodo. Cargar snapshots para mostrar sus atributos incluye historiales y sube el coste por fila.
+- **Impacto y migración.** El ajuste de `:content` afecta a los argumentos de pendientes. Los hosts habilitan el inventario guardado con `:conversations` y preparan sus dependencias para la etapa del dashboard en `bin/check`.
+- **Evidencia.** Las pruebas LiveView cubren un candidato rechazado con redactor activo, avisos de Jobs con admisión idempotente, errores de lectura, cabeceras de ETS por cursor y un efecto cuyo acuse se pierde antes de la reconciliación.
 
 ### 2026-11-25 — Citas tipadas para respuestas de modelos
 

@@ -5,8 +5,10 @@ defmodule ExAgent.DashboardTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
-  alias ExAgent.{Dashboard, Permissions, Server, Store, Tool}
+  alias ExAgent.{Dashboard, Guardrail, Jobs, Message, Permissions, Server, Session, Store, Tool}
   alias ExAgent.Message.{Part, Request, Response, Usage}
+  alias ExAgent.Models.Test
+  alias ExAgent.Server.Snapshot
   alias ExAgent.DashboardTest.Continuations
 
   @endpoint ExAgent.DashboardTest.Endpoint
@@ -49,16 +51,18 @@ defmodule ExAgent.DashboardTest do
   end
 
   setup do
-    start_supervised!({Store.ETS, name: Continuations.table()})
+    start_supervised!({Store.ETS, name: Continuations.table()}, id: Continuations.table())
     %{conn: build_conn()}
   end
 
   defp server(id, opts, model \\ %Model{}) do
+    {call, opts} = Keyword.pop(opts, :tool_call, fn _, _ -> {:ok, "saved " <> @secret} end)
+
     tool =
       Tool.new(
         name: "effect",
         parameters_json_schema: %{"type" => "object"},
-        call: fn _, _ -> {:ok, "saved " <> @secret} end
+        call: call
       )
 
     opts =
@@ -117,9 +121,15 @@ defmodule ExAgent.DashboardTest do
   end
 
   test "usage never counts an unknown as zero", %{conn: conn} do
-    known = server("known", [])
     unknown = server("unknown", [], %Model{usage: nil})
-    for s <- [known, unknown], do: assert({:ok, _} = Server.chat(s, "hello"))
+    assert {:ok, _} = Server.chat(unknown, "hello")
+
+    {:ok, view, _} = live(conn, "/dashboard/exagent?nav=usage")
+    total = view |> element("#exagent-usage tbody tr", "All") |> render()
+    assert length(Regex.scan(~r/<td>\s*—\s*<\/td>/, total)) == 3
+
+    known = server("known", [])
+    assert {:ok, _} = Server.chat(known, "hello")
 
     {:ok, view, _} = live(conn, "/dashboard/exagent")
     row = view |> element("#exagent-servers tbody tr", "unknown") |> render()
@@ -133,10 +143,18 @@ defmodule ExAgent.DashboardTest do
 
   test "sessions and jobs have their tables and details; a stuck process shows no reply",
        %{conn: conn} do
-    session = start_supervised!({ExAgent.Session, namespace: "dash", shared_state: %{v: @secret}})
-    jobs = start_supervised!({ExAgent.Jobs, namespace: "dash"}, id: :jobs)
-    stuck = start_supervised!({ExAgent.Jobs, namespace: "stuck"}, id: :stuck)
-    {:ok, _} = ExAgent.Jobs.start(jobs, "nightly", fn -> Process.sleep(:infinity) end)
+    participant = Session.Participant.new(id: {:private, @secret})
+
+    session =
+      start_supervised!(
+        {Session, namespace: "dash", shared_state: %{v: @secret}, participants: [participant]}
+      )
+
+    assert {:ok, {:private, @secret}} = Session.start(session)
+    jobs = start_supervised!({Jobs, namespace: "dash"}, id: :jobs)
+    stuck = start_supervised!({Jobs, namespace: "stuck"}, id: :stuck)
+    assert {:ok, %{id: job_id}} = Jobs.start(jobs, "nightly", fn -> @secret end)
+    assert {:ok, %{status: :succeeded, result: @secret}} = Jobs.wait(jobs, job_id, 1_000)
 
     view = open(conn, "exagent?nav=sessions", session)
     assert view |> element("#exagent-detail") |> render() =~ "Participants"
@@ -148,6 +166,7 @@ defmodule ExAgent.DashboardTest do
       view = open(conn, "exagent?nav=jobs", jobs)
       assert view |> element("#exagent-job-list") |> render() =~ "nightly"
       assert view |> element("#exagent-jobs tbody tr", "stuck") |> render() =~ "no reply"
+      refute render(view) =~ @secret
     after
       :sys.resume(stuck)
     end
@@ -175,12 +194,187 @@ defmodule ExAgent.DashboardTest do
     assert html =~ "run_finished"
     refute html =~ @secret
 
+    assert :ok = stop_supervised("held")
+    view |> element("#exagent-pending button") |> render_click()
+    assert view |> element("#exagent-pending") |> render() =~ "The process is unavailable."
+    send(view.pid, :refresh)
+    assert has_element?(view, "#exagent-detail-error", "The process is unavailable.")
+    refute has_element?(view, "#exagent-pending")
+
     # The redaction policy is an MFA; a function is refused at init.
     assert_raise ArgumentError, ~r/not stable across nodes/, fn ->
       Dashboard.init(content: {:redact, fn _, v -> v end})
     end
 
     assert_raise ArgumentError, fn -> Dashboard.init(continuations: [scope: fn -> nil end]) end
+  end
+
+  test "an approval redactor cannot publish candidate text, metadata or typed job notices",
+       %{conn: conn} do
+    candidate = "rejected-stream-candidate"
+    guard = Guardrail.output("deny-candidate", fn _ -> {:tripwire, nil} end)
+    response = %Response{parts: [%Part.Text{content: candidate}]}
+    script = Test.stream([{:text_delta, candidate}], {:finish, response})
+
+    server =
+      start_supervised!(
+        {Server,
+         agent: ExAgent.new(model: %Test{script: [script]}, capabilities: [guard]),
+         agent_id: "guarded",
+         metadata: %{private: @secret},
+         pubsub: :local}
+      )
+
+    job_id = "job-request-id"
+    notice = %Part.JobNotice{job_id: job_id, tool_name: "private-notice-tool", status: :succeeded}
+    key = Server.new_admission_key()
+
+    assert :ok =
+             ExAgent.PubSub.subscribe(
+               {ExAgent.PubSub.Local, []},
+               ExAgent.Event.agent_topic("guarded")
+             )
+
+    assert {:ok, receipt} =
+             Server.chat(server, notice,
+               stream_text: true,
+               request_id: job_id,
+               idempotency_key: key
+             )
+
+    assert_receive {:exagent_event,
+                    %ExAgent.Event{type: :text_delta, payload: %{text: ^candidate}}}
+
+    assert_receive {:exagent_event, %ExAgent.Event{type: :run_failed, request_id: ^job_id}}
+    assert {:ok, ^receipt} = Server.receipt(server, key)
+
+    assert {:ok, ^receipt} =
+             Server.chat(server, notice,
+               stream_text: true,
+               request_id: job_id,
+               idempotency_key: key
+             )
+
+    {:ok, %{items: items, output_guarded?: true}} =
+      Server.history_page(server, projection: :visible_text)
+
+    refute candidate in items
+
+    view = open(conn, "exagent_saved", server)
+    html = view |> element("#exagent-detail") |> render()
+    assert html =~ "text_delta" and html =~ "run_failed" and html =~ job_id
+    assert length(String.split(html, "run_started")) == 2
+    refute html =~ candidate or html =~ @secret or html =~ "private-notice-tool"
+
+    store = {Store.ETS, Continuations.table()}
+    held = server("redacted-approval", store: store, continuation: continuation())
+
+    assert {:ok, %{status: :paused}} =
+             Server.chat(held, "hold", permissions: Permissions.new!(default: :ask))
+
+    view = open(conn, "exagent_saved", held)
+    view |> element("#exagent-pending button") |> render_click()
+    assert has_element?(view, "#exagent-pending td", "approved-for-display")
+    refute render(view) =~ @secret
+  end
+
+  test "the saved inventory pages scoped headers, including conversations without live owners",
+       %{conn: conn} do
+    for {namespace, id} <- [
+          {"dash", "saved-a"},
+          {"dash", "saved-b"},
+          {"dash", "saved-c"},
+          {"other", "saved-other"}
+        ] do
+      snapshot =
+        Snapshot.new(
+          agent_id: id,
+          history: [Message.new_request([%Part.User{content: @secret}])],
+          metadata: %{private: @secret},
+          revision: 7
+        )
+
+      assert :ok = Store.save_agent_snapshot(Continuations.scope(namespace), snapshot)
+    end
+
+    {:ok, view, _} = live(conn, "/dashboard/exagent?nav=saved")
+    refute has_element?(view, "#exagent-saved")
+
+    {:ok, view, _} = live(conn, "/dashboard/exagent_saved?nav=saved")
+    assert saved_ids(view) == ~w(saved-a saved-b)
+    assert has_element?(view, "#exagent-saved tbody td", "7")
+    refute render(view) =~ @secret
+    view |> element("#exagent-saved-next") |> render_click()
+    assert saved_ids(view) == ["saved-c"]
+    refute has_element?(view, "#exagent-saved-next")
+
+    send(view.pid, :refresh)
+    assert saved_ids(view) == ["saved-c"]
+    view |> element("#exagent-saved-first") |> render_click()
+    assert saved_ids(view) == ~w(saved-a saved-b)
+    view |> element("#exagent-saved-next") |> render_click()
+
+    view |> form("#exagent-saved-filter", %{namespace: "other"}) |> render_change()
+    assert saved_ids(view) == ["saved-other"]
+    refute has_element?(view, "#exagent-saved-next")
+
+    view |> form("#exagent-saved-filter", %{namespace: "wrong"}) |> render_change()
+
+    assert has_element?(
+             view,
+             "#exagent-saved-error",
+             "Could not resolve a Store scoped to this namespace."
+           )
+
+    assert saved_ids(view) == []
+
+    view |> form("#exagent-saved-filter", %{namespace: "broken"}) |> render_change()
+    assert has_element?(view, "#exagent-saved-error", "Could not read the selected Store page.")
+    refute render(view) =~ "private-store-diagnostic"
+
+    stop_supervised!(Continuations.table())
+    view |> form("#exagent-saved-filter", %{namespace: "dash"}) |> render_change()
+    assert has_element?(view, "#exagent-saved-error", "The Store is unavailable.")
+  end
+
+  test "a lost result acknowledgement and an uncertain effect stay visible for reconciliation",
+       %{conn: conn} do
+    test = self()
+
+    tool = fn _, _ ->
+      send(test, :effect_started)
+
+      receive do
+        :finish_effect -> {:ok, @secret}
+      after
+        10_000 -> {:error, :timed_out}
+      end
+    end
+
+    server =
+      server("uncertain-effect",
+        store: {Store.ETS, Continuations.table()},
+        continuation: continuation(),
+        tool_call: tool
+      )
+
+    caller = Task.async(fn -> Server.chat(server, "hold", timeout: 1_000) end)
+    assert_receive :effect_started, 2_000
+    assert {:error, :result_unconfirmed} = Task.await(caller)
+
+    {:ok, view, _} = live(conn, "/dashboard/exagent_runs?nav=continuations")
+    assert has_element?(view, "#exagent-runs tbody td", "executing (outcome unconfirmed)")
+    assert :ok = Server.abort(server)
+    assert {:ok, %{status: :uncertain}} = Server.continuation(server)
+    send(view.pid, :refresh)
+    assert has_element?(view, "#exagent-runs tbody td", "uncertain (reconciliation required)")
+    refute has_element?(view, "#exagent-runs tbody td", "executing")
+    refute_received :effect_started
+  end
+
+  defp saved_ids(view) do
+    html = view |> element("#exagent-saved tbody") |> render()
+    Regex.scan(~r/saved-[a-z]+/, html) |> List.flatten()
   end
 
   test "the Continuations tab exists only when configured and pages list_runs", %{conn: conn} do
@@ -211,6 +405,7 @@ defmodule ExAgent.DashboardTest do
     |> render_change()
 
     assert ids(view) == []
+    assert has_element?(view, "#exagent-runs-next")
 
     view
     |> form("#exagent-runs-filter", %{namespace: "dash", status: "pending"})

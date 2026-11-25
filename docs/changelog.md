@@ -555,12 +555,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `{:unknown_tool, name}` first, and `{:tool_retries_exhausted, name, _}` on a
   repeated call.
 - `Runtime.pending/2` items add `:call_id` and a per-read `:operation_id`.
-- New companion package `exagent_dashboard` 0.1.0 (in `dashboard/`, not yet
-  published): a read-only Phoenix LiveDashboard page with Conversations,
-  Sessions, Jobs, Continuations and Usage tabs over `ExAgent.Runtime` and
-  `Continuation.list_runs/2`. It shows no content by default
-  (`content: false`) and never counts unknown usage as zero. The core gains no
-  dependency.
+- The read-only `exagent_dashboard` 0.1.0 companion package in `dashboard/`
+  follows the 3.0 Runtime event projection. Existing `:content` redactors now
+  apply only to pending arguments. Set `:conversations` with scoped Store
+  callbacks to browse saved conversation headers by cursor. Continuations
+  indicate unconfirmed outcomes and records that require reconciliation.
+  Prepare dashboard dependencies for the new offline `bin/check` stage.
 
 ### Persistence and host operation
 
