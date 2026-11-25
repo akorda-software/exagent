@@ -365,6 +365,16 @@ defmodule ExAgent.Message do
       do: Citation.valid_list?(citations, text(response))
 
     @doc false
+    def discard_invalid_citations(%__MODULE__{citations: []} = response), do: response
+
+    def discard_invalid_citations(%__MODULE__{} = response) do
+      %{response | citations: Citation.discard_invalid(response.citations, text(response))}
+    rescue
+      # Optional citations cannot replace the terminal if its text is malformed.
+      _ -> %{response | citations: []}
+    end
+
+    @doc false
     def replace_parts(%__MODULE__{} = response, parts) do
       updated = %{response | parts: parts}
 

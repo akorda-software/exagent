@@ -171,7 +171,9 @@ defmodule ExAgent.Fixture do
     * `:redact_request` — `(map -> map)` applied to the canonical request before
       its fingerprint, when recording and when replaying.
     * `:redact_response` — `(ExAgent.Message.Response.t() -> ExAgent.Message.Response.t())`
-      applied when recording, before the run sees the response.
+      applied when recording, before the run sees the response. Inherited
+      citation excerpts and ranges are cleared before the callback. It may
+      return citations with redacted excerpts and ranges for the replacement.
 
   Other errors: `{:unsupported_fixture_version, v}`, `{:fixture_limit, :bytes}`
   above 32 MiB, `{:fixture_limit, :interactions}` above 1,024 entries per attempt.

@@ -37,7 +37,7 @@ defmodule ExAgent.ReqLLMCitationsTest do
       ]
 
       body = openai([text_part(@answer, annotations)])
-      payload = if @mode == :buffered, do: json(body), else: openai_stream(body, annotations)
+      payload = if @mode == :buffered, do: json(body), else: openai_stream(body)
       agent = agent(@openai, "/v1", payload)
 
       assert {:ok, %Result{output: @answer} = result} = run(agent, @mode)
@@ -48,7 +48,7 @@ defmodule ExAgent.ReqLLMCitationsTest do
                  kind: :url,
                  source: @url,
                  title: "Private title",
-                 answer_range: %Range{unit: :byte, start: @start, end: @stop},
+                 answer_range: nil,
                  quote: nil
                },
                %Citation{
@@ -61,8 +61,22 @@ defmodule ExAgent.ReqLLMCitationsTest do
              ] = citations = Response.citations(response)
 
       assert citations == Result.citations(result)
-      assert binary_part(result.output, @start, @stop - @start) == @marker
       refute Message.to_json(result.messages) =~ "raw duplicate"
+    end
+
+    test "Responses #{@mode} cannot anchor an annotation to an earlier copy of its link" do
+      first = @marker <> " is unrelated to this claim. "
+      second = @marker <> " supports the finding."
+
+      annotation = %{url_annotation() | "start_index" => 0, "end_index" => byte_size(@marker)}
+      body = openai([text_part(first, []), text_part(second, [annotation])])
+      payload = if @mode == :buffered, do: json(body), else: openai_stream(body)
+
+      assert {:ok, %Result{output: output} = result} =
+               @openai |> agent("/v1", payload) |> run(@mode)
+
+      assert output == first <> second
+      assert [%Citation{source: @url, answer_range: nil}] = Result.citations(result)
     end
 
     test "Gemini #{mode} checks the grounding segment and its original chunk index" do
@@ -264,27 +278,29 @@ defmodule ExAgent.ReqLLMCitationsTest do
     }
   end
 
-  defp openai_stream(body, annotations) do
+  defp openai_stream(%{"output" => [%{"content" => parts}]} = body) do
     events =
-      [
-        event("response.created", %{"response" => Map.put(body, "output", [])}),
-        event("response.output_text.delta", %{
-          "item_id" => "msg_fixture",
-          "output_index" => 0,
-          "content_index" => 0,
-          "delta" => @answer
-        })
-      ] ++
-        Enum.map(annotations, fn annotation ->
-          event("response.output_text.annotation.added", %{
-            "item_id" => "msg_fixture",
-            "output_index" => 0,
-            "content_index" => 0,
-            "annotation" => annotation
-          })
-        end) ++ [event("response.completed", %{"response" => body})]
+      parts
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {part, index} ->
+        location = %{"item_id" => "msg_fixture", "output_index" => 0, "content_index" => index}
+        delta = event("response.output_text.delta", Map.put(location, "delta", part["text"]))
 
-    sse_reply(events)
+        [
+          delta
+          | Enum.map(part["annotations"], fn annotation ->
+              event(
+                "response.output_text.annotation.added",
+                Map.put(location, "annotation", annotation)
+              )
+            end)
+        ]
+      end)
+
+    sse_reply([
+      event("response.created", %{"response" => Map.put(body, "output", [])})
+      | events ++ [event("response.completed", %{"response" => body})]
+    ])
   end
 
   defp gemini(other, unsafe) do

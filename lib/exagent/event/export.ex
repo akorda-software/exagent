@@ -35,7 +35,7 @@ defmodule ExAgent.Event.Export do
     session_turn_changed: [:participant_id, :via, :persistence],
     shared_state_updated: [:participant_id, :persistence]
   }
-  @result ~w(output output_kind output_text new_messages pending_response citations usage run_id status
+  @result ~w(output output_kind output_text output_mode new_messages pending_response citations usage run_id status
              usage_status run_step root_run_id parent_run_id model_request_id attempt_id
              request_count tool_calls cost_cents cost_status retention continuation)a
   @content ~w(prompt text fragment output response args content data output_text new_messages pending_response citations)a
@@ -155,6 +155,7 @@ defmodule ExAgent.Event.Export do
         action: ~w(approve edit deny cancel)a,
         stage: ~w(input output tool_input tool_output)a,
         output_kind: ~w(text structured)a,
+        output_mode: ~w(text tool native prompted)a,
         usage_status: ~w(complete partial unknown)a,
         cost_status: ~w(known unknown)a,
         measurement: [:erlang_external_term],

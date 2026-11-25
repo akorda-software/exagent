@@ -160,7 +160,7 @@ defmodule ExAgent.Fixture.Dispatch do
   end
 
   defp record(:sync, f, {req, refs}, fp, {:ok, r, m}) do
-    r = if f.redact_response, do: f.redact_response.(r), else: r
+    r = redact_response(r, f.redact_response)
 
     parts =
       for {p, i} <- Enum.with_index(r.parts) do
@@ -198,6 +198,17 @@ defmodule ExAgent.Fixture.Dispatch do
         Fixture.abort(f)
         error
       )
+
+  defp redact_response(response, nil), do: response
+
+  defp redact_response(response, redact) do
+    # A rewritten response may reuse references. The callback supplies any
+    # excerpts and ranges that are safe to record with its replacement text.
+    citations =
+      Enum.map(response.citations, &%{&1 | answer_range: nil, source_range: nil, quote: nil})
+
+    redact.(%{response | citations: citations})
+  end
 
   defp deliver(:sync, r, m), do: {:ok, r, m}
 

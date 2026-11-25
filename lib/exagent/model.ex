@@ -136,6 +136,9 @@ defmodule ExAgent.Model do
   Implementations must release resources when enumeration halts. A stream
   ending without a terminal is a protocol error. Implementations may return
   `{:error, _}` directly when streaming is unsupported.
+
+  For buffered and streaming terminals, dispatch discards invalid optional
+  citations and keeps the response's finish reason and usage.
   """
   @callback request_stream(
               model :: model(),
@@ -282,10 +285,8 @@ defmodule ExAgent.Model do
       params = %{params | fixture: nil}
 
       case mod.request(model, messages, settings, params) do
-        {:ok, %Message.Response{} = response, %_{}} = result ->
-          if Message.Response.valid_citations?(response),
-            do: result,
-            else: {:error, ExAgent.RequestError.wrap(:invalid_model_result)}
+        {:ok, %Message.Response{} = response, %_{} = updated} ->
+          {:ok, Message.Response.discard_invalid_citations(response), updated}
 
         {:error, reason} ->
           {:error, ExAgent.RequestError.wrap(reason)}
@@ -322,7 +323,7 @@ defmodule ExAgent.Model do
 
                  stream ->
                    if Enumerable.impl_for(stream),
-                     do: stream,
+                     do: Stream.map(stream, &sanitize_terminal/1),
                      else: [{:error, :invalid_model_result}]
                end
              else
@@ -335,6 +336,12 @@ defmodule ExAgent.Model do
       &stream_close/1
     )
   end
+
+  # Normalize model citations before a fixture can try to record the terminal.
+  defp sanitize_terminal({:response, %Message.Response{} = response, %_{} = model}),
+    do: {:response, Message.Response.discard_invalid_citations(response), model}
+
+  defp sanitize_terminal(event), do: event
 
   defp stream_next({:done, _} = state), do: {:halt, state}
 
@@ -360,13 +367,8 @@ defmodule ExAgent.Model do
           {:tool_call_delta, %{index: i, fragment: f}} when is_integer(i) and is_binary(f) ->
             {[event], {:next, continuation}}
 
-          {:response, %Message.Response{} = response, %_{}} ->
-            terminal =
-              if Message.Response.valid_citations?(response),
-                do: event,
-                else: stream_error(:invalid_model_result)
-
-            {[terminal], {:done, continuation}}
+          {:response, %Message.Response{}, %_{}} ->
+            {[event], {:done, continuation}}
 
           {:error, reason} ->
             {[stream_error(reason)], {:done, continuation}}

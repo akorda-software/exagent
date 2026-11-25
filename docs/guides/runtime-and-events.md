@@ -211,10 +211,11 @@ hides rejected, retried and imported candidates. This applies through
 `Conversations.call/4` and to a Session participant's Server. A Session
 that stores answers in shared state can copy `result.output` after success.
 For guarded structured output, the visible row contains the JSON
-encoding of the accepted value. Ecto schemas use their configured encoder or
-the schema's embedded dump. A final exceeding the owner's `max_history_bytes`
-is absent from its accepted-output cache. Values without a UTF-8 text or JSON
-representation are hidden too. Snapshots of Server conversations carry their
+encoding of the accepted value. It shares the terminal event's projection,
+including declared encoders on embedded structs. The encoded value must fit
+the run's `max_payload_bytes` and the owner's `max_history_bytes`. Values
+outside those limits or without a valid UTF-8 text or JSON representation are
+hidden. Snapshots of Server conversations carry their
 presentation policy. Reopening a protected conversation or a nonempty
 snapshot without the policy hides historical assistant candidates, including
 when the new definition uses plain text. Reset adopts the active policy with

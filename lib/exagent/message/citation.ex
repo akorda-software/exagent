@@ -109,14 +109,25 @@ defmodule ExAgent.Message.Citation do
   @doc false
   def valid_list?(citations, answer)
       when is_list(citations) and length(citations) <= @max_count do
-    Enum.all?(citations, fn citation ->
-      valid?(citation) and
-        (is_nil(citation.answer_range) or is_binary(answer_slice(answer, citation.answer_range)))
-    end) and
+    Enum.all?(citations, &valid_for_answer?(&1, answer)) and
       json_size(citations) <= @max_json_bytes
   end
 
   def valid_list?(_, _), do: false
+
+  @doc false
+  def discard_invalid(citations, answer)
+      when is_list(citations) and length(citations) <= @max_count do
+    valid = Enum.filter(citations, &valid_for_answer?(&1, answer))
+    if json_size(valid) <= @max_json_bytes, do: valid, else: retain(valid)
+  end
+
+  def discard_invalid(_, _), do: []
+
+  defp valid_for_answer?(citation, answer) do
+    valid?(citation) and
+      (is_nil(citation.answer_range) or is_binary(answer_slice(answer, citation.answer_range)))
+  end
 
   @doc false
   def unanchor(citations), do: Enum.map(citations, &%{&1 | answer_range: nil})

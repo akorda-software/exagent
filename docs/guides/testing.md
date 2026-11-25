@@ -243,6 +243,10 @@ unmatched requests and prunes unused entries; CI requires `--allow-ci-record`
 to record and `--live` for an explicitly live run. Requests are omitted from
 disk by default; for real data, set `redact_request:` and `redact_response:`
 under `fixtures:` in the suite's `options/0` before enabling `store_requests: true`.
+The response redactor receives citations with inherited excerpts and ranges
+cleared. Return any safe excerpts and verified ranges explicitly on the
+citations in the redacted response. Re-record any existing cassettes that
+could contain inherited private excerpts.
 `ExAgent.Fixture` covers programmatic suites, function and workflow targets,
 and the runs that inherit the fixture.
 

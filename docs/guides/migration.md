@@ -20,7 +20,13 @@ Use `ExAgent.Message.Response.citations/1` instead of provider citation keys
 in text-part metadata for the supported citation profiles. Use
 `ExAgent.Result.citations/1` or the optional `payload.citations` of
 `:run_finished` when highlighting accepted output. Source references can be
-present with a nil answer range. Histories without the optional `citations`
+present with a nil answer range, including stock Responses annotations.
+Successful runs record the effective `output_mode`. Highlight only the ranges
+returned by `Result.citations/1`, which checks for an unchanged text completion.
+A cassette response redactor receives citation references with excerpts and
+ranges cleared. Return safe replacements explicitly. Re-record pre-release
+cassettes with inherited excerpts or stock Responses answer ranges.
+Histories without the optional `citations`
 array restore with an empty list. Preserve the optional field in custom history
 consumers and use `ExAgent.Event.strip_content/1` for exports. [Citation contract](models-and-limits.md#read-citations-from-a-response)
 
@@ -377,6 +383,12 @@ Rename application and skill tools whose names start with `final_result`, the
 prefix reserved for output tools. Persisted runs with a single output schema keep
 their fingerprints. After adopting an [output union](tools-and-output.md#select-among-output-schemas),
 resume each run with the same ordered branches, names and schemas.
+
+Declare Jason encoders for structs and embeds whose public fields differ from
+the Ecto dump. Render the accepted projection from terminal events or visible
+history. Both check encoded JSON against the run's `max_payload_bytes`. Handle
+`%{serialization_error: true}` in `payload.output` and hidden history rows
+for values that exceed the budget.
 
 ### Durable workflows
 

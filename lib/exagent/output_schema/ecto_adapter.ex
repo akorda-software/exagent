@@ -5,6 +5,50 @@ if Code.ensure_loaded?(Ecto) do
 
     def dump(output), do: Ecto.embedded_dump(output, :json)
 
+    # Resolve source collisions in the same order as Ecto.embedded_dump/2.
+    # Keep raw field values here. Each value is dumped as the budget permits.
+    def projection_fields(%module{} = output) do
+      Enum.reduce(module.__schema__(:dump), %{}, fn {field, {source, type, _writable}}, fields ->
+        Map.put(fields, source, {type, Map.get(output, field)})
+      end)
+    end
+
+    def project_field({{:parameterized, {Ecto.Embedded, _}} = type, value})
+        when not is_nil(value) do
+      # Verify the related struct and cardinality before handing each embed
+      # back to JSON projection, where its own encoder takes precedence.
+      {:ok, ^value} = Ecto.Type.cast(type, value)
+      {:value, value}
+    end
+
+    def project_field({type, %_{} = value}) do
+      case Jason.Encoder.impl_for(value) do
+        Jason.Encoder.Any -> project_type(type, value)
+        _ -> {:value, value}
+      end
+    end
+
+    def project_field({type, value}), do: project_type(type, value)
+
+    defp project_type({:array, item} = type, values) when is_list(values) do
+      case Ecto.Type.embed_as(type, :json) do
+        :dump -> {:array, Stream.map(values, &{item, &1})}
+        :self -> {:value, values}
+      end
+    end
+
+    defp project_type({:map, item} = type, values) when is_non_struct_map(values) do
+      case Ecto.Type.embed_as(type, :json) do
+        :dump -> {:object, Stream.map(values, fn {key, value} -> {key, {item, value}} end)}
+        :self -> {:value, values}
+      end
+    end
+
+    defp project_type(type, value) do
+      {:ok, dumped} = Ecto.Type.embedded_dump(type, value, :json)
+      {:value, dumped}
+    end
+
     # Only fields offered to the model (`props`, the normalized JSON schema
     # properties) are cast, virtuals included; no validators run.
     def cast_partial(module, props, attrs) do

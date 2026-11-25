@@ -878,8 +878,10 @@ can trigger corrective requests within the same run budget. Deliver the value
 from the **successful final result**, not a provisional delta.
 
 `Server.chat/3` returns the accepted struct. A `:run_finished` event carries
-its JSON projection in `payload.output`. The projection uses the schema's
-Jason encoder if defined and the Ecto embedded dump by default.
+its JSON projection in `payload.output`. The terminal and visible history use
+declared Jason encoders on the value and its embeds, with the Ecto embedded
+dump as the fallback. Both use the run's `max_payload_bytes` for encoded JSON.
+The successful result records the effective completion path in `output_mode`.
 [Event content and export](runtime-and-events.md#event-envelope-content-and-replay)
 
 For an invalid embedded field, the retry includes a path such as

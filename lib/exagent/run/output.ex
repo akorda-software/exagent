@@ -158,7 +158,7 @@ defmodule ExAgent.Run.Output do
       end
 
     case validation do
-      {:ok, data} -> accept_output(data, state)
+      {:ok, data} -> accept_output(data, state.params.output_mode, state)
       {:error, errors} -> retry_or_fail(state, errors)
     end
   end
@@ -236,7 +236,8 @@ defmodule ExAgent.Run.Output do
              data
            ) do
         :ok ->
-          Run.succeed(data, Run.append_returns(%{state | output_name: call.tool_name}, parts))
+          state = Run.append_returns(%{state | output_name: call.tool_name}, parts)
+          Run.succeed(data, :tool, state)
 
         {:error, reason} ->
           Run.fail(state, reason)
@@ -361,23 +362,24 @@ defmodule ExAgent.Run.Output do
       status: :not_executed
     }
 
-  def finalize_text(text, %Run{} = state), do: accept_output(text, state)
+  def finalize_text(text, %Run{} = state), do: accept_output(text, :text, state)
 
   # Durable compositions (frame 10/11) rebuild a text or native result from the
   # response and persist no output resolution for it, so a retry or replaced
   # output could not be recorded; only the output tool path supports validators.
   defp accept_output(
          _output,
+         _mode,
          %Run{agent: %{output_validators: [_ | _]}, continuation_version: v} = state
        )
        when v in [10, 11],
        do: Run.fail(state, {:unsupported, :output_validators_without_output_tool})
 
-  defp accept_output(output, state) do
+  defp accept_output(output, mode, state) do
     case check_output(output, state) do
       {:ok, output} ->
         case guard_output(output, state) do
-          :ok -> Run.succeed(output, state)
+          :ok -> Run.succeed(output, mode, state)
           {:guard_failed, reason} -> Run.fail(state, reason)
         end
 

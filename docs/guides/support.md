@@ -77,7 +77,7 @@ explicitly instead of silently falling back.
 
 | Profile | Offline citation evidence | Qualification |
 |---|---|---|
-| `:openai_responses_v1` | Buffered and streamed `url_citation` and `file_citation`. URL ranges require a matching link or literal in the reported span. File citations retain the attachment ID. | Offline, pending live qualification |
+| `:openai_responses_v1` | Buffered and streamed `url_citation` and `file_citation` retain the URL or attachment ID. Stock annotation flattening leaves answer ranges unset. | Offline, pending live qualification |
 | `:gemini_v1` | Buffered and streamed grounding web sources. Stock's retained grounding segment can supply a checked range in the leading part. | Offline, pending live qualification |
 | `:anthropic_messages_v1` | The normalized-source fixture retains document index, page, character or block coordinates, and excerpt. The native Messages fixtures demonstrate stock 1.31's loss of document citations in both modes. | Offline, pending live qualification and upstream citation retention |
 

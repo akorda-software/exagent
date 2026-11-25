@@ -10,19 +10,14 @@ defmodule ExAgent.Models.ReqLLM.Citations do
   @metadata_keys ~w(source sources citation citations annotation annotations)a
   @all_metadata_keys @metadata_keys ++ Enum.map(@metadata_keys, &Atom.to_string/1)
 
-  def project(:openai_responses_v1, response, parts) do
-    case Response.annotations(response) do
-      [] ->
-        []
-
-      annotations ->
-        answer = matching_answer(response, parts)
-
-        annotations
-        |> Stream.take(@scan_limit)
-        |> Stream.map(&openai(&1, answer))
-        |> Citation.retain()
-    end
+  def project(:openai_responses_v1, response, _parts) do
+    # Stock flattens both text and annotations, losing the part each offset
+    # refers to. Even a matching URL may belong to a different occurrence.
+    response
+    |> Response.annotations()
+    |> Stream.take(@scan_limit)
+    |> Stream.map(&openai/1)
+    |> Citation.retain()
   end
 
   def project(:anthropic_messages_v1, response, _parts) do
@@ -47,42 +42,13 @@ defmodule ExAgent.Models.ReqLLM.Citations do
   def drop_metadata(metadata) when is_map(metadata), do: Map.drop(metadata, @all_metadata_keys)
   def drop_metadata(metadata), do: metadata
 
-  defp openai(%{"type" => "url_citation", "url" => url} = annotation, answer) do
-    with %Citation{} = citation <- Citation.from_provider(:url, url, title: annotation["title"]) do
-      %{citation | answer_range: openai_range(annotation, answer, url)}
-    end
-  end
+  defp openai(%{"type" => "url_citation", "url" => url} = annotation),
+    do: Citation.from_provider(:url, url, title: annotation["title"])
 
-  defp openai(%{"type" => "file_citation", "file_id" => id} = annotation, _answer),
+  defp openai(%{"type" => "file_citation", "file_id" => id} = annotation),
     do: Citation.from_provider(:attachment, id, title: annotation["filename"])
 
-  defp openai(_, _), do: nil
-
-  # Stock flattens annotations from multiple output items. Verify that the
-  # reported character span still contains the cited URL as a link or literal.
-  defp openai_range(%{"start_index" => start, "end_index" => stop}, answer, url)
-       when is_binary(answer) and is_integer(start) and is_integer(stop) and
-              start >= 0 and stop > start and stop <= byte_size(answer) do
-    with rest when is_binary(rest) <- skip_characters(answer, start),
-         tail when is_binary(tail) <- skip_characters(rest, stop - start),
-         first = byte_size(answer) - byte_size(rest),
-         last = byte_size(answer) - byte_size(tail),
-         span = binary_part(answer, first, last - first),
-         true <- cites_url?(span, url) do
-      Citation.range(:byte, first, last)
-    else
-      _ -> nil
-    end
-  end
-
-  defp openai_range(_, _, _), do: nil
-
-  defp cites_url?(span, url),
-    do: span == url or :binary.match(span, ["(" <> url <> ")", "<" <> url <> ">"]) != :nomatch
-
-  defp skip_characters(rest, 0), do: rest
-  defp skip_characters(<<_::utf8, rest::binary>>, count), do: skip_characters(rest, count - 1)
-  defp skip_characters(_, _), do: nil
+  defp openai(_), do: nil
 
   defp anthropic(%{"type" => type, "document_index" => index} = source)
        when type in ["page_location", "char_location", "content_block_location"] and

@@ -607,8 +607,11 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   ID de adjunto o ID/índice de documento. Cada rango de respuesta usa bytes
   UTF-8 sobre el texto concatenado. Los rangos de fuente conservan las
   coordenadas del proveedor. Segmentos de salida reescritos pierden el anclaje.
-  `Result.citations/1` comprueba la igualdad del texto aceptado y la vía de
-  salida. El códec comparte el campo opcional entre historial, snapshots y C7.
+  El despacho descarta citas inválidas de modelos sin cambiar el terminal ni
+  su uso. Responses stock conserva referencias sin rangos de respuesta porque
+  pierde la procedencia. `Result.citations/1` requiere texto idéntico y
+  `Result.output_mode == :text` para conservar rangos de respuesta. El códec
+  comparte el campo opcional entre historial, snapshots y C7.
   Las proyecciones de eventos clasifican las citas como contenido. Se conservan
   como máximo 32 citas y 16 KiB de JSON por respuesta, con topes de 2048 B por
   referencia, 256 B por título y 1024 B por extracto. Los adjuntos siguen en
@@ -781,8 +784,8 @@ se conserva la receta `job_dispatch.ex`.
 El chat generado usa `history_page/2` al montar, avanzar y pedir filas anteriores.
 Historial y replay guardan porciones de binario desacopladas del original. El
 borrador solo incorpora deltas con ID de run igual al de raíz y sin padre. El
-valor estructurado aceptado se codifica con el adaptador de salida y cuenta por
-sus bytes JSON en la caché.
+valor estructurado aceptado usa la proyección JSON de los terminales, con el
+límite de payload del run y de la caché del dueño. Si falla, la fila queda oculta.
 La revisión local cambia al reemplazar el prefijo, reiniciar, resetear o
 publicar una fila al confirmar un snapshot antes fallido. Toda salida
 estructurada, un guardrail de salida o un validador activa
@@ -973,9 +976,11 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     participant_left session_turn_changed shared_state_updated`.
 
   Los terminales llevan `Event.result_payload/1` o `error_payload/1` y `payload.persistence`.
-  Una salida Ecto aceptada usa el encoder Jason del esquema o su dump embebido.
-  El dump se proyecta con el límite de bytes del payload. Un fallo de proyección deja
-  `%{serialization_error: true}` en `output`. `result_payload/1` conserva `new_messages`.
+  La proyección estructurada respeta los encoders Jason declarados, incluidos los
+  de los embeds. Cuando falta un encoder Ecto, usa los campos y tipos del dump
+  embebido. Acota los bytes JSON de ambas vías antes de convertir la salida.
+  Un fallo deja `%{serialization_error: true}` en `output`. El terminal exitoso
+  publica la vía efectiva en `output_mode`. `result_payload/1` conserva `new_messages`.
   La historia completa se lee con `history/1`.
   - Contenido: los Events viven dentro de la frontera de confianza de la aplicación y llevan contenido
     completo (prompt, deltas, respuestas, args, resultados y outputs). `Event.strip_content/1` lo pone a
@@ -1826,6 +1831,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Aceptar también keywords en las cabeceras introduciría otro formato para la misma consulta que `Store.scan_records/2`. Un mensaje solo en la guía deja sin diagnóstico al llamante.
 - **Impacto y migración.** Usar `%{limit: n, after: cursor}` y reconocer el nuevo detalle del error si se consumía `:invalid_scan` con otro tipo. Las opciones de mapa y los cursores conservan sus errores. El DDL v2 mantiene los registros existentes.
 - **Evidencia.** El ensayo obtuvo 9/9 en 2.3 y en la candidata migrada y restauró registros publicados. La sonda ejecuta los ejemplos de autorización y métricas. Las pruebas locales ejecutan la consulta y el DDL en PostgreSQL 17.4 y el ejemplo de lanzamiento stdio.
+
+### 2026-11-25 — Privacidad de la salida proyectada y procedencia de citas
+
+- **Problema.** El dump de un embed omitía su encoder y podía publicar campos privados. Un encoder expansivo rebasaba el límite del terminal. Una cita inválida cambiaba un terminal facturado en un error recuperable. Responses podía anclar una cita a otra ocurrencia del enlace, y la reescritura de cassette heredaba rangos y extractos.
+- **Decisión.** Compartir la proyección de eventos e historial visible, respetar los encoders anidados y acotar el JSON del encoder o del dump antes de materializar el valor publicado. Descartar citas inválidas en la frontera de Model antes de grabar. Mantener las referencias de Responses sin rangos de respuesta. Registrar la vía efectiva en `Result.output_mode` y conservar rangos de respuesta solo en texto idéntico finalizado como `:text`. Dar al redactor de cassette referencias con extractos y rangos limpios, y aceptar los que suministre para la respuesta depurada.
+- **Alternativas.** Volcar todo el esquema antes de examinar sus embeds pierde el contrato de cada encoder. Buscar un enlace coincidente en el texto concatenado no identifica la parte anotada. Comparar numéricamente rangos devueltos por un redactor no prueba su procedencia.
+- **Impacto y migración.** Las vistas con un JSON demasiado grande muestran un terminal con error de serialización o una fila oculta. Declarar encoders para los campos públicos y presentar citas de Responses como referencias, sin resaltado. Los redactores pueden asignar sus propios campos seguros. Regrabar los cassettes previos si guardaron contenido heredado. El formato de historial, snapshots y C7 conserva su lector.
+- **Evidencia.** `structured_output_projection_test.exs`, `citation_test.exs` y `req_llm_citations_test.exs` cubren el delta offline. Las restauraciones publicadas y R1.2 se verifican en sus regresiones. La asignación de memoria de callbacks de host depende de su propia implementación, y la cualificación de citas con proveedores queda pendiente.
 
 ### 2026-11-25 — Citas tipadas para respuestas de modelos
 

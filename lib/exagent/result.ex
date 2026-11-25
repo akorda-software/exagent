@@ -1,14 +1,17 @@
 defmodule ExAgent.Result do
   @moduledoc """
-  Terminal result of an agent run. A structured tool output identifies its
-  selected branch in `output_name`. With `ExAgent.Plan`, `plan` contains the
-  current run's checklist. The live model can contain credentials.
+  Terminal result of an agent run. On success, `output_mode` records how the
+  result was finalized. The modes are `:text`, `:tool`, `:native` and
+  `:prompted`. A tool output identifies its selected branch in `output_name`.
+  With `ExAgent.Plan`, `plan` contains the current run's checklist. The live
+  model can contain credentials.
   """
   alias ExAgent.Message.{Citation, Response}
 
   @enforce_keys [:status, :output, :messages, :new_messages, :usage, :run_id, :root_run_id]
   defstruct @enforce_keys ++
               [
+                :output_mode,
                 :output_name,
                 :plan,
                 :parent_run_id,
@@ -31,9 +34,11 @@ defmodule ExAgent.Result do
               ]
 
   @type status :: :succeeded | :paused | :failed | :cancelled
+  @type output_mode :: :text | :tool | :native | :prompted
   @type t :: %__MODULE__{
           status: status(),
           output: term(),
+          output_mode: output_mode() | nil,
           output_name: String.t() | nil,
           plan: [map()] | nil,
           messages: [ExAgent.Message.t()],
@@ -70,9 +75,10 @@ defmodule ExAgent.Result do
   @doc """
   Citations from the last model response of a successful run.
 
-  Only unchanged text output keeps answer ranges. Transformed and structured
-  output keep the source references and source ranges. For the model's original
-  spans, read the response in `new_messages` with `Response.citations/1`.
+  Answer ranges require a `:text` completion with the original answer bytes.
+  The other output modes keep the source references and source ranges. For the
+  model's original spans, read the response in `new_messages` with
+  `Response.citations/1`.
   """
   @spec citations(t()) :: [Citation.t()]
   def citations(%{status: :succeeded, new_messages: messages, output: output} = result)
@@ -85,7 +91,8 @@ defmodule ExAgent.Result do
 
     case last_response do
       %Response{citations: [_ | _] = citations} = response ->
-        if is_binary(output) and is_nil(Map.get(result, :output_name)) and
+        if Map.get(result, :output_mode) == :text and is_binary(output) and
+             is_nil(Map.get(result, :output_name)) and
              Response.tool_calls(response) == [] and Response.text(response) === output,
            do: citations,
            else: Citation.unanchor(citations)

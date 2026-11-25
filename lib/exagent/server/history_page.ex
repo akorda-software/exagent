@@ -91,12 +91,17 @@ defmodule ExAgent.Server.HistoryPage do
 
   # Keep final output separately: a validator can transform the model's text
   # and intermediate responses were never approved. This cache is owner-local.
-  def accept(%{output_guarded?: true} = state, {:ok, %{status: :succeeded, output: output}}) do
+  def accept(
+        %{output_guarded?: true} = state,
+        {:ok, %{status: :succeeded, output: output} = result}
+      ) do
     index = state.history_index
     pos = tuple_size(index.messages) - 1
 
     text =
-      if is_binary(output), do: output, else: structured_text(output, state.max_history_bytes)
+      if is_binary(output),
+        do: output,
+        else: structured_text(output, result, state.max_history_bytes)
 
     if pos >= 0 and is_binary(text) and byte_size(text) <= state.max_history_bytes and
          String.valid?(text) do
@@ -130,15 +135,11 @@ defmodule ExAgent.Server.HistoryPage do
     end
   end
 
-  defp structured_text(output, limit) do
-    with {:ok, encoded} <- Jason.encode_to_iodata(ExAgent.OutputSchema.Adapter.dump(output)),
-         true <- IO.iodata_length(encoded) <= limit do
-      IO.iodata_to_binary(encoded)
-    else
-      _ -> nil
+  defp structured_text(output, result, limit) do
+    case ExAgent.OutputSchema.Projection.project(output, result, limit) do
+      {:ok, _, json} -> json
+      :error -> nil
     end
-  catch
-    _, _ -> nil
   end
 
   defp trim(%{accepted_bytes: bytes} = index, limit) when bytes <= limit, do: index

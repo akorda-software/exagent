@@ -464,9 +464,10 @@ defmodule ExAgent.Event do
 
   It keeps `new_messages` (the run's own messages) and drops the whole history
   and the live model: read the conversation with `ExAgent.Server.history/1`.
-  Accepted Ecto output uses its custom Jason encoder or the Ecto embedded dump.
-  The embedded dump projection uses the run's payload byte limit. If projection
-  fails, `:output` is `%{serialization_error: true}` and `:output_text` is `nil`.
+  Accepted structured output uses declared Jason encoders, including on nested
+  values, with Ecto's embedded field projection as a fallback. The encoded
+  value uses the run's payload byte limit. If projection fails, `:output` is
+  `%{serialization_error: true}` and `:output_text` is `nil`.
   Each message, pending response or usage field that fails conversion is `nil`.
   The optional `citations` array follows `ExAgent.Result.citations/1` for the
   accepted output. Its source data belongs inside the application's trust boundary.
@@ -545,6 +546,7 @@ defmodule ExAgent.Event do
         :parent_run_id,
         :model_request_id,
         :attempt_id,
+        :output_mode,
         :request_count,
         :tool_calls,
         :cost_cents,
@@ -565,6 +567,9 @@ defmodule ExAgent.Event do
 
   defp valid_result_metadata?(:root_run_id, value), do: is_binary(value)
   defp valid_result_metadata?(:attempt_id, value), do: is_binary(value)
+
+  defp valid_result_metadata?(:output_mode, value),
+    do: value in [:text, :tool, :native, :prompted]
 
   defp valid_result_metadata?(key, value)
        when key in [:parent_run_id, :model_request_id],
@@ -661,22 +666,11 @@ defmodule ExAgent.Event do
     _, _ -> nil
   end
 
-  defp result_output_value(output, %{status: :succeeded} = result) do
-    case ExAgent.OutputSchema.Adapter.dump(output) do
-      ^output ->
-        json_value(output)
-
-      dumped ->
-        limit = get_in(result, [Access.key(:retention), Access.key(:max_payload_bytes)])
-        limit = if ExAgent.Retention.limit?(limit), do: limit, else: %ExAgent{}.max_payload_bytes
-
-        case bounded_json(dumped, limit) do
-          {:ok, value} -> value
-          _ -> %{serialization_error: true}
-        end
+  defp result_output_value(output, %{status: :succeeded} = result) when not is_binary(output) do
+    case ExAgent.OutputSchema.Projection.project(output, result) do
+      {:ok, value, _} -> value
+      :error -> %{serialization_error: true}
     end
-  catch
-    _, _ -> %{serialization_error: true}
   end
 
   defp result_output_value(output, _), do: json_value(output)

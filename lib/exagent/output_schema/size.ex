@@ -5,23 +5,37 @@ defmodule ExAgent.OutputSchema.Size do
   # Count the compact JSON before copying keys, normalizing values or compiling
   # a validator. JSON.normalize/1 supplies diagnostics for non-JSON values.
   def check(schema) do
-    remaining(schema, ExAgent.Retention.control_bytes())
-    :ok
-  catch
-    :schema_too_large ->
+    if within?(schema, ExAgent.Retention.control_bytes()) do
+      :ok
+    else
       JSON.error(
         "",
         "schema",
         "Expected a JSON Schema within #{ExAgent.Retention.control_bytes()} encoded bytes"
       )
+    end
   end
 
-  defp charge(left, bytes) when bytes <= left, do: left - bytes
-  defp charge(_, _), do: throw(:schema_too_large)
+  def within?(value, limit) do
+    remaining(value, limit)
+    true
+  catch
+    :json_too_large -> false
+  end
 
-  defp remaining(value, left) when is_binary(value) do
+  def charge(left, bytes) when bytes <= left, do: left - bytes
+  def charge(_, _), do: throw(:json_too_large)
+
+  def string_budget(value, left) do
     escapes(value, charge(left, 2 + byte_size(value)))
   end
+
+  def check_integer(n, left) do
+    # One base-256 magnitude byte takes more than one decimal digit.
+    if :erlang.external_size(n) > left + 8, do: throw(:json_too_large)
+  end
+
+  defp remaining(value, left) when is_binary(value), do: string_budget(value, left)
 
   defp remaining(map, left) when is_non_struct_map(map) do
     n = map_size(map)
@@ -33,8 +47,7 @@ defmodule ExAgent.OutputSchema.Size do
   defp remaining([_ | _] = list, left), do: elements(list, charge(left, 1))
 
   defp remaining(n, left) when is_integer(n) do
-    # One base-256 magnitude byte takes more than one decimal digit.
-    if :erlang.external_size(n) > left + 8, do: throw(:schema_too_large)
+    check_integer(n, left)
     charge(left, byte_size(Integer.to_string(n)))
   end
 

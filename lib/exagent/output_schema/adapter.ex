@@ -50,32 +50,33 @@ defmodule ExAgent.OutputSchema.Adapter do
     do: ExAgent.Options.invalid!("ExAgent.new", :output, ":text or an Ecto schema module")
 
   @doc false
-  def dump(%mod{} = output) do
-    # Preserve custom encoders for MCP results and partial-output events.
-    with true <- function_exported?(mod, :__schema__, 1),
-         Jason.Encoder.Any <- Jason.Encoder.impl_for(output),
-         {:module, adapter} <- Code.ensure_loaded(EctoAdapter) do
-      adapter.dump(output)
-    else
-      _ -> output
+  def dump(output) do
+    case ecto_dump_adapter(output) do
+      nil -> output
+      adapter -> adapter.dump(output)
     end
   end
 
-  def dump(output), do: output
+  def ecto_dump_adapter(%mod{} = output) do
+    with true <- function_exported?(mod, :__schema__, 1),
+         Jason.Encoder.Any <- Jason.Encoder.impl_for(output),
+         {:module, adapter} <- Code.ensure_loaded(EctoAdapter) do
+      adapter
+    else
+      _ -> nil
+    end
+  end
+
+  def ecto_dump_adapter(_), do: nil
 
   @doc false
   # Partial-output events also publish changed virtual fields offered to the model.
-  def preview_dump(%mod{} = output) do
-    with true <- function_exported?(mod, :__schema__, 1),
-         Jason.Encoder.Any <- Jason.Encoder.impl_for(output),
-         {:module, adapter} <- Code.ensure_loaded(EctoAdapter) do
-      adapter.preview_dump(output)
-    else
-      _ -> output
+  def preview_dump(output) do
+    case ecto_dump_adapter(output) do
+      nil -> output
+      adapter -> adapter.preview_dump(output)
     end
   end
-
-  def preview_dump(output), do: output
 
   def implementation! do
     case Code.ensure_loaded(EctoAdapter) do

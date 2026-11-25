@@ -420,15 +420,16 @@ counts towards the normal response and history limits.
 `ExAgent.Message.Response.citations/1` reads citations against the response's
 own concatenated text. History, snapshots and C7 retain that response, including
 its citations. A hook that changes the response text clears its answer ranges.
-If an output validator or function produces a different result, the accepted
-projection keeps source references and clears answer ranges. Structured and
-named output-tool results also clear the ranges. Citation metadata travels
+Buffered and streaming model dispatch discard invalid citations while keeping
+the terminal and its validated usage. A successful result records the
+completion path in `output_mode`. Only an unchanged answer finalized as
+`:text` keeps answer ranges in the accepted projection. Citation metadata travels
 through history as references and excerpts, without copying file or image
 parts into responses or including citation metadata in the next model request.
 
-Stock ReqLLM Responses exposes URL and file annotations. An answer range is
-available when the indicated URL is present in the reported span in the
-normalized answer. The file citation exposes the attachment ID. Gemini
+Stock ReqLLM Responses exposes URL and file annotations without the original
+part association. Display these citations as references without an answer
+range. The file citation exposes the attachment ID. Gemini
 grounding exposes web sources, with an answer range where a leading-part
 segment matches the normalized answer exactly. Anthropic Messages document
 locations can be projected from normalized source metadata. Stock 1.31 drops

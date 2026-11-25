@@ -438,6 +438,8 @@ defmodule ExAgent.Server do
   `:output_guarded?` flag. Display only successful final output for these agents
   and suppress provisional text from both live and replayed events. The owner remembers
   these values up to `:max_history_bytes` in UTF-8 bytes, evicting oldest first.
+  Structured values use the terminal event's JSON projection and run payload
+  byte limit. The owner hides values that fail this projection.
   After restart, protected history and history from snapshots with no recorded
   policy hide assistant text without acceptance evidence, even with a plain
   agent definition. Confirming a failed snapshot save can reveal an existing

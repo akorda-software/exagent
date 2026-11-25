@@ -406,24 +406,24 @@ defmodule ExAgent.Run do
     end
   end
 
-  def succeed(output, state) do
+  def succeed(output, mode, state) do
     case Retention.check(output, state.max_payload_bytes, :output) do
       {:error, reason} -> fail(state, reason)
-      :ok -> retained_success(output, state)
+      :ok -> retained_success(output, mode, state)
     end
   end
 
-  defp retained_success(output, state) do
+  defp retained_success(output, mode, state) do
     state = Result.refresh_scope(state)
 
     case ExAgent.Continuation.Writer.finish(state.continuation, state, output) do
-      :ok -> confirmed_success(output, state)
+      :ok -> confirmed_success(output, mode, state)
       {:error, reason} -> fail(state, reason)
     end
   end
 
-  defp confirmed_success(output, state) do
-    result = Result.result(output, state, :succeeded)
+  defp confirmed_success(output, mode, state) do
+    result = %{Result.result(output, state, :succeeded) | output_mode: mode}
     Result.notify_progress(state, result)
     {:ok, result}
   end

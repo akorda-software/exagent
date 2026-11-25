@@ -1,9 +1,9 @@
 defmodule ExAgent.CitationTest do
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Event, Message, Output, Permissions, Result, SequenceApprovalFixture}
-  alias ExAgent.{Server, Store, Tool}
-  alias ExAgent.Message.{Citation, Part, Response}
+  alias ExAgent.{Event, Fixture, Message, Output, Permissions, Result, RunError}
+  alias ExAgent.{SequenceApprovalFixture, Server, Store, Tool}
+  alias ExAgent.Message.{Citation, Part, Response, Usage}
   alias ExAgent.Models.Test
   alias Citation.Range
 
@@ -19,6 +19,15 @@ defmodule ExAgent.CitationTest do
 
     def after_model_request(_, %Response{parts: [part]} = response, _, _) do
       {:ok, %{response | parts: [%{part | content: "Plain " <> part.content}]}}
+    end
+  end
+
+  defmodule Recover do
+    use ExAgent.Capability
+    defstruct []
+
+    def on_model_request_error(_, _, _, _) do
+      {:recover, Message.new_response([%Part.Text{content: "recovered"}])}
     end
   end
 
@@ -84,7 +93,7 @@ defmodule ExAgent.CitationTest do
           {fn text, _ -> {:ok, "Summary " <> text} end, nil}
         ] do
       agent = ExAgent.new(model: %Test{script: [response()]}, output_validators: [validation])
-      assert {:ok, result} = ExAgent.run(agent, "Read")
+      assert {:ok, %{output_mode: :text} = result} = ExAgent.run(agent, "Read")
       assert [%Citation{answer_range: ^expected, quote: @excerpt}] = Result.citations(result)
 
       assert [%Citation{answer_range: @range}] =
@@ -111,11 +120,135 @@ defmodule ExAgent.CitationTest do
         output: Output.function("publish", schema, fn _, _ -> {:ok, @answer} end)
       )
 
-    assert {:ok, %Result{output: @answer, output_name: "publish"} = result} =
+    assert {:ok, %{output: @answer, output_name: "publish", output_mode: :tool} = result} =
              ExAgent.run(agent, "Read")
 
     assert [%Citation{answer_range: nil, source_range: @pages}] = Result.citations(result)
     assert [%Citation{answer_range: @range}] = Response.citations(response)
+  end
+
+  test "prompted output keeps its structured mode when a validator returns the original JSON" do
+    text = ~s({"value":"cited"})
+    range = %Range{unit: :byte, start: 10, end: 15}
+    citation = Citation.new(:document, @document, answer_range: range)
+    response = Message.new_response([%Part.Text{content: text}], citations: [citation])
+    schema = %{"type" => "object", "properties" => %{"value" => %{"type" => "string"}}}
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [response]},
+        output: schema,
+        output_mode: :prompted,
+        output_validators: [fn %{"value" => "cited"}, _ -> {:ok, text} end]
+      )
+
+    assert {:ok, %{output: ^text, output_mode: :prompted} = result} =
+             ExAgent.run(agent, "Read")
+
+    assert [%Citation{answer_range: ^range}] =
+             result.new_messages |> List.last() |> Response.citations()
+
+    assert [%Citation{source: @document, answer_range: nil}] = Result.citations(result)
+
+    assert %{output_mode: :prompted, citations: [%{"answer_range" => nil}]} =
+             Event.result_payload(result)
+  end
+
+  test "a text completion from a structured output union keeps its answer range" do
+    agent =
+      ExAgent.new(
+        model: %Test{script: [response()]},
+        output: [ExAgent.Test.DefaultOutput, :text]
+      )
+
+    assert {:ok, %Result{output: @answer, output_mode: :text} = result} =
+             ExAgent.run(agent, "Read")
+
+    assert [%Citation{answer_range: @range}] = Result.citations(result)
+  end
+
+  for streamed? <- [false, true] do
+    @streamed? streamed?
+    test "discarding an invalid citation preserves an incomplete terminal and its usage (streamed: #{@streamed?})" do
+      valid = citation()
+      invalid = %{valid | answer_range: %{@range | end: 100}}
+
+      response = %Response{
+        parts: [%Part.Text{content: "truncated"}],
+        citations: [invalid, valid],
+        finish_reason: :length,
+        usage: %Usage{input_tokens: 21, output_tokens: 9}
+      }
+
+      agent = ExAgent.new(model: %Test{script: [response]}, capabilities: [%Recover{}])
+
+      assert {:error,
+              %RunError{
+                reason: {:incomplete_response, :length},
+                partial: %Result{
+                  usage: %Usage{input_tokens: 21, output_tokens: 9},
+                  pending_response: %Response{finish_reason: :length, citations: [^valid]}
+                }
+              }} = ExAgent.run(agent, "Read", stream_text: @streamed?)
+    end
+  end
+
+  @tag :tmp_dir
+  test "a cassette redactor can shorten an answer with a cited range", %{tmp_dir: dir} do
+    path = Path.join(dir, "shortened.json")
+    agent = ExAgent.new(model: %Test{script: [response()]})
+    redact = fn response -> %{response | parts: [%Part.Text{content: "safe"}]} end
+    {:ok, recorder} = Fixture.open(path, mode: :record, redact_response: redact)
+
+    assert {:ok, %Result{output: "safe"} = recorded} =
+             ExAgent.run(agent, "Read", fixture: recorder)
+
+    assert [%Citation{source: @document, answer_range: nil, source_range: nil, quote: nil}] =
+             Result.citations(recorded)
+
+    assert {:ok, %{recorded: 1}} = Fixture.close(recorder)
+    refute File.read!(path) =~ @excerpt
+    {:ok, replay} = Fixture.open(path)
+    assert {:ok, %Result{output: "safe"} = replayed} = ExAgent.run(agent, "Read", fixture: replay)
+    assert Result.citations(replayed) == Result.citations(recorded)
+    assert {:ok, %{hits: 1}} = Fixture.close(replay)
+  end
+
+  @tag :tmp_dir
+  test "a streamed cassette redactor can supply new citations alongside cleaned inherited references",
+       %{tmp_dir: dir} do
+    path = Path.join(dir, "rewritten.json")
+    agent = ExAgent.new(model: %Test{script: [response()]})
+    text = "Public information."
+    redacted = Citation.new(:document, "public-doc", quote: "Public", answer_range: @range)
+
+    redact = fn response ->
+      %{
+        response
+        | parts: [%Part.Text{content: text}],
+          citations: response.citations ++ [redacted]
+      }
+    end
+
+    {:ok, recorder} = Fixture.open(path, mode: :record, redact_response: redact)
+
+    assert {:ok, %Result{output: ^text} = recorded} =
+             ExAgent.run(agent, "Read", fixture: recorder, stream_text: true)
+
+    assert [
+             %Citation{source: @document, answer_range: nil, source_range: nil, quote: nil},
+             ^redacted
+           ] = Result.citations(recorded)
+
+    assert {:ok, %{recorded: 1}} = Fixture.close(recorder)
+    bytes = File.read!(path)
+    refute bytes =~ @excerpt
+    refute bytes =~ @answer
+
+    {:ok, replay} = Fixture.open(path)
+    assert {:ok, %Result{output: ^text} = replayed} = ExAgent.run(agent, "Read", fixture: replay)
+    assert Result.citations(replayed) == Result.citations(recorded)
+    assert {:ok, %{hits: 1}} = Fixture.close(replay)
   end
 
   test "terminal and model events retain citations in the UI payload and redact them for export" do
@@ -248,7 +381,7 @@ defmodule ExAgent.CitationTest do
     [approval] = Map.keys(record["execution"]["progress"]["approvals"])
     assert {:ok, %{record: approved}} = SequenceApprovalFixture.decide(store, record, approval)
 
-    assert {:ok, %Result{output: "confirmed", messages: history} = result} =
+    assert {:ok, %{output: "confirmed", output_mode: :text, messages: history} = result} =
              ExAgent.resume(build.(), SequenceApprovalFixture.reference(approved), opts)
 
     assert_received :confirm

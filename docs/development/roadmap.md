@@ -20,6 +20,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   esperan un mapa cuando reciben otro tipo. Evidencia en la sonda de
   documentación, `store/headers_test.exs` con PostgreSQL 17.4 privado y
   `mcp/client_e2e_test.exs` con un servidor local.
+- **Revisión de citas y salida estructurada (ola 11).** Corregidos los seis
+  hallazgos. `structured_output_projection_test.exs` comprueba encoders por embed
+  y límites de terminal e historial. `citation_test.exs` cubre redacción,
+  terminales incompletos con uso y vía de salida. Las fixtures HTTP y SSE de
+  `req_llm_citations_test.exs` cubren referencias sin rango cuando Responses
+  pierde la procedencia. Restauraciones 2.x y R1.2 verificados offline.
+  La cualificación de citas con proveedores sigue pendiente.
 - **Citas de documentos (ola 10, punto 8).** Implementadas las citas tipadas
   de la respuesta y la proyección del resultado aceptado. Las fixtures en
   `req_llm_citations_test.exs` comprueban Responses y Gemini en HTTP y SSE,

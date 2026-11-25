@@ -25,6 +25,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   citations load with an empty list. Use the typed accessors in place of
   provider citation keys in text-part metadata. [Migration](guides/migration.md#read-typed-citations)
 
+- Buffered and streaming model dispatch discard invalid optional citations
+  while preserving the terminal finish reason and validated usage. Stock
+  OpenAI Responses citations keep source references without answer ranges.
+  Successful results and terminal events expose `output_mode`. Use
+  `Result.citations/1` to highlight unchanged text from a text completion.
+  [Migration](guides/migration.md#read-typed-citations)
+
 - `Models.Test.stream/2` scripts a model request with exact deltas, tool argument
   previews, cumulative usage and a terminal response or typed error. Existing
   scripts need no migration. [Streaming failure example](guides/testing.md#script-a-streaming-failure)
@@ -394,10 +401,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
-- `:run_finished` projects an accepted Ecto value to JSON. Read the object from
-  `payload.output`. A schema's custom Jason encoder still applies. The default
-  Ecto dump observes the run's payload byte limit. `Server.chat/3` returns the
-  original value. `Event.strip_content/2` clears the projected value.
+- Terminal events and the `:visible_text` and `:chat` history projections use
+  declared Jason encoders for accepted structured values, including embedded
+  structs. The Ecto embedded dump is the fallback. Both paths use the run's
+  payload byte limit. An oversized projection yields
+  `%{serialization_error: true}` in `payload.output` and a hidden history row.
+  `Server.chat/3` returns the original value. `Event.strip_content/2` clears
+  the projected value. [Migration](guides/migration.md#results-and-output-unions)
 - When a Server's `:model_codec` map omits `:dump` or `:load`, its startup
   `ArgumentError` names the missing field. Handle the exception by class or
   update checks for the generic continuation error text.
@@ -697,6 +707,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fresh `EXAGENT_DEMO_DIR`: directories from the earlier demo are refused.
 
 ### Generated chat and evaluation
+
+- A cassette's `:redact_response` callback receives citations with inherited
+  excerpts and ranges cleared. Return citations with any safe excerpts and
+  valid ranges you want to record. Re-record existing cassettes that may
+  contain inherited private excerpts. [Testing guide](guides/testing.md)
 
 - All structured output uses the guarded transcript. A successful snapshot
   retry publishes the already validated final and expires earlier page cursors.
