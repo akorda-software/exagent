@@ -271,7 +271,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
   } do
     owner = self()
     call = %Part.ToolCall{tool_name: "write", tool_call_id: <<"bad-", 255>>, args: %{}}
-    model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}
+    model = %ExAgent.Models.Test{script: [%Response{parts: [call]}]}
 
     tool =
       Tool.new(
@@ -318,9 +318,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
       config = %{config(store) | id: id}
 
       response =
-        ExAgent.Message.new_response(parts,
-          usage: %ExAgent.Message.Usage{input_tokens: 2, output_tokens: 3}
-        )
+        %Response{parts: parts, usage: %ExAgent.Message.Usage{input_tokens: 2, output_tokens: 3}}
 
       model = %ExAgent.Models.Test{script: [response, "done"]}
       agent = ExAgent.new(model: model, tools: [tool], capabilities: caps)

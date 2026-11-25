@@ -27,26 +27,26 @@ defmodule ExAgent.Eval.ReportJSON do
                   &{&1, String.to_atom(&1)}
                 )
   @max_reason 2048
-  def to_json(report, opts \\ []) do
-    ExAgent.Options.validate!(opts, "Report.to_json", [:output_preview, :reasons, :version])
+  def to_map(report, opts \\ []) do
+    ExAgent.Options.validate!(opts, "Report.to_map", [:output_preview, :reasons, :version])
 
     version =
       Keyword.get_lazy(opts, :version, fn ->
         if Enum.any?(report.results, & &1.turn_count), do: 2, else: 1
       end)
 
-    ExAgent.Options.check!(version in [1, 2], "Report.to_json", :version, "1 or 2")
+    ExAgent.Options.check!(version in [1, 2], "Report.to_map", :version, "1 or 2")
     max = Keyword.get(opts, :output_preview, 1024)
     reasons = Keyword.get(opts, :reasons, true)
 
     ExAgent.Options.check!(
       is_integer(max) and max in 0..1024,
-      "Report.to_json",
+      "Report.to_map",
       :output_preview,
       "0 to 1024 bytes"
     )
 
-    ExAgent.Options.check!(is_boolean(reasons), "Report.to_json", :reasons, "a boolean")
+    ExAgent.Options.check!(is_boolean(reasons), "Report.to_map", :reasons, "a boolean")
 
     rows =
       for r <- report.results do
@@ -94,7 +94,18 @@ defmodule ExAgent.Eval.ReportJSON do
         )
     }
 
-    with {:ok, json} <- Jason.encode(doc), do: Jason.decode(json)
+    portable_map(doc)
+  end
+
+  defp portable_map(doc) do
+    with {:ok, json} <- Jason.encode(doc),
+         {:ok, map} <- Jason.decode(json) do
+      {:ok, map}
+    else
+      {:error, _} -> {:error, :invalid_report}
+    end
+  catch
+    _, _ -> {:error, :invalid_report}
   end
 
   defp diagnostic(nil), do: nil
@@ -112,10 +123,10 @@ defmodule ExAgent.Eval.ReportJSON do
     end
   end
 
-  def from_json(%{"format" => "exagent.eval_report", "version" => v}) when v not in [1, 2],
+  def from_map(%{"format" => "exagent.eval_report", "version" => v}) when v not in [1, 2],
     do: {:error, {:unsupported_report_version, v}}
 
-  def from_json(%{"format" => "exagent.eval_report", "version" => version} = doc) do
+  def from_map(%{"format" => "exagent.eval_report", "version" => version} = doc) do
     with true <-
            Record.exact?(doc, @top) and is_binary(doc["exagent"]) and nullable_text?(doc["suite"]) and
              nullable_text?(doc["created_at"]),
@@ -149,7 +160,7 @@ defmodule ExAgent.Eval.ReportJSON do
     end
   end
 
-  def from_json(_), do: {:error, :invalid_report}
+  def from_map(_), do: {:error, :invalid_report}
 
   defp value(_values, nil), do: nil
   defp value(values, s), do: Map.fetch!(values, s)

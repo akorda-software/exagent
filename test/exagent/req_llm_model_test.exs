@@ -516,7 +516,7 @@ defmodule ExAgent.ReqLLMModelTest do
 
     assert {:ok, [^response]} = [response] |> Message.to_json() |> Message.from_json()
     corrupt = Message.to_json([response]) |> String.replace("\"version\":1", "\"version\":999")
-    assert {:error, {:invalid_message, _}} = Message.from_json(corrupt)
+    assert {:error, :invalid_history} = Message.from_json(corrupt)
 
     assert_raise ArgumentError, fn ->
       Message.to_json([

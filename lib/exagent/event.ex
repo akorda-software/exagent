@@ -84,7 +84,7 @@ defmodule ExAgent.Event do
 
   ## Cursor
 
-  `cursor/1` is `"emitter_id:seq"`. `ExAgent.Server.events_since/2` replays the
+  `cursor/1` is `"emitter_id:seq"` when an emitter is present. `ExAgent.Server.events_since/2` replays the
   events after a cursor from the Server's bounded buffer, and `after?/2`
   discards live events already seen. A cursor of another emitter (a restart)
   or one the buffer no longer covers is expired: read the persisted state
@@ -167,16 +167,64 @@ defmodule ExAgent.Event do
       |> Keyword.put_new_lazy(:id, &generate_id/0)
       |> Keyword.put_new_lazy(:occurred_at, &DateTime.utc_now/0)
 
-    struct!(__MODULE__, opts)
+    event = struct!(__MODULE__, opts)
+    check!(event.version == 2, :version, "2")
+    check!(is_integer(event.seq) and event.seq >= 0, :seq, "a non-negative integer")
+
+    check!(
+      is_atom(event.type) and event.type not in [nil, true, false],
+      :type,
+      "an event type atom"
+    )
+
+    check!(
+      event.source in [nil, :run, :server, :session],
+      :source,
+      "nil, :run, :server or :session"
+    )
+
+    check!(is_struct(event.occurred_at, DateTime), :occurred_at, "a DateTime")
+    check!(text?(event.id) and event.id != "", :id, "a nonempty UTF-8 string")
+
+    for key <- [
+          :namespace,
+          :run_id,
+          :root_run_id,
+          :parent_run_id,
+          :agent_id,
+          :request_id,
+          :session_id
+        ] do
+      value = Map.fetch!(event, key)
+      check!(is_nil(value) or text?(value), key, "nil or a UTF-8 string")
+    end
+
+    check!(
+      is_nil(event.emitter_id) or
+        (text?(event.emitter_id) and event.emitter_id != "" and byte_size(cursor(event)) <= 600),
+      :emitter_id,
+      "nil or a nonempty emitter with a cursor up to 600 bytes"
+    )
+
+    check!(is_non_struct_map(event.payload), :payload, "a map")
+    check!(is_map(event.metadata), :metadata, "a map")
+
+    event
   end
+
+  defp text?(value), do: is_binary(value) and String.valid?(value)
+  defp check!(valid, key, expected), do: ExAgent.Options.check!(valid, "Event", key, expected)
 
   @doc """
   The event's position, `"emitter_id:seq"`.
 
   Pass it to `ExAgent.Server.events_since/2` and `after?/2`. It identifies an
   emitter incarnation, not a durable log offset.
+  An event created without an emitter has no replay position and returns `nil`.
   """
-  @spec cursor(t()) :: cursor()
+  @spec cursor(t()) :: cursor() | nil
+  def cursor(%__MODULE__{emitter_id: nil}), do: nil
+
   def cursor(%__MODULE__{emitter_id: emitter, seq: seq})
       when is_binary(emitter) and is_integer(seq) and seq >= 0,
       do: emitter <> ":" <> Integer.to_string(seq)
@@ -333,7 +381,10 @@ defmodule ExAgent.Event do
   (also the partial result of an error). Every error `reason`, including the
   nested outcome error and `persistence.error`, is replaced by its bounded
   `diagnostic`: the UI projection in `reason` can keep application strings.
-  An unknown type loses its whole payload. Envelope metadata defaults to an
+  Each event type exports only its defined fields, for atom or string payload
+  keys. Terminal and partial usage keep only qualified counters and known
+  numeric detail dimensions. An unknown type loses its whole payload.
+  Envelope metadata defaults to an
   empty map for every type. Pass `metadata_keys: [:region, "release"]` to
   export those top-level keys. Atom and string keys match exactly, and each
   selected value is exported in full.
@@ -350,127 +401,16 @@ defmodule ExAgent.Event do
       "a list of atom or string keys"
     )
 
-    event = strip(%{event | metadata: Map.take(event.metadata, keys)})
-
-    case event.payload do
-      %{persistence: %{error: %{} = error} = persistence} = payload ->
-        %{event | payload: %{payload | persistence: %{persistence | error: strip_cause(error)}}}
-
-      _ ->
-        event
-    end
+    %{
+      event
+      | payload: ExAgent.Event.Export.payload(event.type, event.payload),
+        metadata: Map.take(event.metadata, keys)
+    }
   end
 
   defp metadata_keys?([]), do: true
   defp metadata_keys?([key | rest]) when is_atom(key) or is_binary(key), do: metadata_keys?(rest)
   defp metadata_keys?(_), do: false
-
-  defp strip(%__MODULE__{type: :run_started} = event), do: clear(event, [:prompt])
-
-  defp strip(%__MODULE__{type: type} = event)
-       when type in [:text_delta, :thinking_delta],
-       do: clear(event, [:text])
-
-  defp strip(%__MODULE__{type: :approval_requested} = event),
-    do: %{event | payload: payload(:approval_requested, event.payload)}
-
-  defp strip(%__MODULE__{type: :guardrail_tripped} = event),
-    do: %{event | payload: payload(:guardrail_tripped, event.payload)}
-
-  defp strip(%__MODULE__{type: :context_compacted} = event),
-    do: %{event | payload: payload(:context_compacted, event.payload)}
-
-  defp strip(%__MODULE__{type: :steering_applied} = event),
-    do: %{event | payload: payload(:steering_applied, event.payload)}
-
-  defp strip(%__MODULE__{type: :approval_decided} = event),
-    do: %{event | payload: payload(:approval_decided, event.payload)}
-
-  defp strip(%__MODULE__{type: :deferred_result_supplied} = event),
-    do: %{event | payload: payload(:deferred_result_supplied, event.payload)}
-
-  defp strip(%__MODULE__{type: :tool_call_delta} = event), do: clear(event, [:fragment])
-  defp strip(%__MODULE__{type: :output_partial} = event), do: clear(event, [:output])
-
-  defp strip(%__MODULE__{type: :server_stopped, payload: %{reason: reason}} = event)
-       when reason in [:idle, :superseded, :stopped], do: %{event | payload: %{reason: reason}}
-
-  defp strip(%__MODULE__{type: :model_response} = event), do: clear(event, [:response])
-  defp strip(%__MODULE__{type: :tool_call_started} = event), do: clear(event, [:args])
-  defp strip(%__MODULE__{type: :tool_call_finished} = event), do: clear(event, [:content])
-  defp strip(%__MODULE__{type: :tool_data} = event), do: clear(event, [:data])
-
-  defp strip(%__MODULE__{type: type} = event)
-       when type in [:run_finished, :run_paused],
-       do: %{event | payload: strip_result(event.payload)}
-
-  defp strip(%__MODULE__{type: type} = event)
-       when type in [:run_failed, :server_request_cancelled],
-       do: %{event | payload: strip_error(event.payload)}
-
-  defp strip(%__MODULE__{type: type} = event)
-       when type in [
-              :run_step_started,
-              :run_step_finished,
-              :server_request_queued,
-              :session_started,
-              :session_paused,
-              :session_resumed,
-              :session_done,
-              :session_closed,
-              :participant_joined,
-              :participant_left,
-              :session_turn_changed,
-              :shared_state_updated
-            ],
-       do: event
-
-  defp strip(%__MODULE__{} = event), do: %{event | payload: %{}}
-
-  defp clear(event, keys), do: %{event | payload: put_nil(event.payload, keys)}
-
-  defp put_nil(map, keys) when is_map(map),
-    do: Enum.reduce(keys, map, &if(Map.has_key?(&2, &1), do: Map.put(&2, &1, nil), else: &2))
-
-  defp put_nil(other, _keys), do: other
-
-  @result_content [:output, :output_text, :new_messages, :pending_response]
-
-  defp strip_result(payload), do: put_nil(payload, @result_content)
-
-  defp strip_error(payload) when is_map(payload) do
-    case strip_cause(payload) do
-      %{partial: partial} = payload when is_map(partial) ->
-        %{payload | partial: strip_result(partial)}
-
-      %{result: %{result: result} = outcome} = payload when is_map(result) ->
-        %{payload | result: %{outcome | result: strip_result(result)}}
-
-      %{result: %{error: error} = outcome} = payload when is_map(error) ->
-        %{payload | result: %{outcome | error: strip_error(error)}}
-
-      payload ->
-        payload
-    end
-  end
-
-  defp strip_error(payload), do: payload
-
-  # A payload built without `diagnostic` keeps no cause outside the boundary.
-  defp strip_cause(%{reason: _} = error) do
-    diagnostic =
-      case Map.get(error, :diagnostic) do
-        %{type: type} = diagnostic when is_binary(type) ->
-          Map.take(diagnostic, [:type, :provider, :status])
-
-        _ ->
-          %{type: "operation_failed"}
-      end
-
-    %{error | reason: diagnostic}
-  end
-
-  defp strip_cause(error), do: error
 
   @doc "Recommended PubSub topic for an agent (`\"exagent:agent:<id>\"`)."
   @spec agent_topic(String.t() | nil) :: String.t()

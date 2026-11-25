@@ -70,9 +70,12 @@ defmodule Mix.Tasks.Exagent.Eval do
 
     baseline =
       if opts[:baseline] do
-        with {:ok, r} <- opts[:baseline] |> File.read!() |> Jason.decode!() |> Report.from_json(),
-             do: r,
-             else: (_ -> raise ArgumentError, "invalid baseline")
+        with {:ok, map} <- Jason.decode(File.read!(opts[:baseline])),
+             {:ok, report} <- Report.from_map(map) do
+          report
+        else
+          _ -> raise ArgumentError, "invalid baseline"
+        end
       end
 
     guard = Fixture.allowed()
@@ -94,7 +97,7 @@ defmodule Mix.Tasks.Exagent.Eval do
         end)
 
       report = combine(reports)
-      {:ok, json} = Report.to_json(report)
+      {:ok, json} = Report.to_map(report)
       if opts[:save], do: File.write!(opts[:save], Jason.encode!(json))
       print_report(format, report, json)
 

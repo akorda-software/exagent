@@ -169,7 +169,7 @@ defmodule ExAgent.StoreRepoContractTest do
   end
 
   test "strict serialization rejects opaque data before Repo IO and dispatcher contains the exception" do
-    bad = Snapshot.new(agent_id: "opaque", history: [], metadata: %{callback: fn -> :secret end})
+    bad = %{Snapshot.new(agent_id: "opaque") | metadata: %{callback: fn -> :secret end}}
 
     assert_raise Protocol.UndefinedError, fn ->
       Store.Postgres.save_agent_snapshot({Repo, table: "synthetic_snapshots"}, bad)

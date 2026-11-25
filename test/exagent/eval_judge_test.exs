@@ -136,9 +136,9 @@ defmodule ExAgent.EvalJudgeTest do
     assert report.summary.warnings == [{:judge_same_model, "judge"}]
     assert Report.format(report) =~ ~s(Warning: evaluator "judge" grades with the target's model)
 
-    {:ok, json} = Report.to_json(report)
+    {:ok, json} = Report.to_map(report)
     assert json["warnings"] == [%{"type" => "judge_same_model", "evaluator" => "judge"}]
-    assert {:ok, loaded} = Report.from_json(json)
+    assert {:ok, loaded} = Report.from_map(json)
     assert loaded.summary == report.summary
     assert loaded.results == report.results
 
@@ -147,7 +147,7 @@ defmodule ExAgent.EvalJudgeTest do
           Map.delete(json, "warnings"),
           update_in(json, ["results", Access.at(0), "grading"], &Map.put(&1, "extra", 1))
         ],
-        do: assert({:error, :invalid_report} = Report.from_json(bad))
+        do: assert({:error, :invalid_report} = Report.from_map(bad))
 
     assert Eval.run(target(), cases, evaluators: [judge(%Grader{})]).summary.warnings == []
 

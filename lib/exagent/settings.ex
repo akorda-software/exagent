@@ -24,19 +24,21 @@ defmodule ExAgent.ModelSettings do
 
   @type t :: %__MODULE__{
           max_tokens: pos_integer() | nil,
-          temperature: float() | nil,
-          top_p: float() | nil,
-          presence_penalty: float() | nil,
-          frequency_penalty: float() | nil,
+          temperature: number() | nil,
+          top_p: number() | nil,
+          presence_penalty: number() | nil,
+          frequency_penalty: number() | nil,
           timeout: pos_integer() | :infinity | nil,
           extra: map()
         }
 
   @doc "Merge two settings, `overrides` winning on non-nil values."
   @spec merge(t(), t() | nil) :: t()
-  def merge(%__MODULE__{} = base, nil), do: base
+  def merge(%__MODULE__{} = base, nil), do: new(base)
 
   def merge(%__MODULE__{} = base, %__MODULE__{} = overrides) do
+    base = new(base)
+    overrides = new(overrides)
     fields = [:max_tokens, :temperature, :top_p, :presence_penalty, :frequency_penalty, :timeout]
 
     merged =
@@ -53,11 +55,11 @@ defmodule ExAgent.ModelSettings do
 
   @doc """
   Build settings from a keyword list or map of fields, ignoring nils. A
-  settings struct is returned unchanged. Unknown or duplicate fields and values
+  settings struct follows the same validation. Unknown or duplicate fields and values
   of the wrong type raise `ArgumentError`.
   """
   @spec new(keyword() | map() | t()) :: t()
-  def new(%__MODULE__{} = settings), do: settings
+  def new(%__MODULE__{} = settings), do: new(Map.from_struct(settings))
 
   def new(opts) when is_map(opts) and not is_struct(opts), do: new(Map.to_list(opts))
 

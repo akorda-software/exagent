@@ -107,13 +107,15 @@ defmodule ExAgent.EventTest do
       fragment = Jason.Fragment.new(fn _ -> exit(:encoder_unavailable) end)
 
       response =
-        ExAgent.Message.new_response([
-          %ExAgent.Message.Part.ToolCall{
-            tool_name: "test",
-            tool_call_id: "call",
-            args: %{"item" => fragment}
-          }
-        ])
+        %ExAgent.Message.Response{
+          parts: [
+            %ExAgent.Message.Part.ToolCall{
+              tool_name: "test",
+              tool_call_id: "call",
+              args: %{"item" => fragment}
+            }
+          ]
+        }
 
       payload =
         Event.result_payload(%{

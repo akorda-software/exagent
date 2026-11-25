@@ -530,7 +530,12 @@ defmodule ExAgent.CoreContractTest do
           {String.duplicate("é", 256) <> "a", false}
         ],
         execute <- [&ExAgent.run/2, &ExAgent.run_stream/2] do
-      model = %TestModel{script: [{:tool_calls, [call("write", %{}, id)]}, "done"]}
+      response = %Response{
+        parts: [call("write", %{}, id)],
+        usage: %Usage{input_tokens: 1, output_tokens: 1}
+      }
+
+      model = %TestModel{script: [response, "done"]}
       agent = ExAgent.new(model: model, tools: [write])
 
       outcome =
@@ -1068,7 +1073,7 @@ defmodule ExAgent.CoreContractTest do
                [Message.new_request([part])] |> Message.to_json() |> Message.from_json()
     end
 
-    assert {:error, {:invalid_message, ~s(invalid tool return status: "bogus")}} =
+    assert {:error, :invalid_history} =
              Message.from_json(
                ~s([{"__type__":"request","parts":[{"__type__":"tool_return","content":null,"status":"bogus"}]}])
              )

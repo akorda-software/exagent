@@ -95,7 +95,8 @@ defmodule ExAgent.Eval.Report do
   the reviewer's reasoning, so pass `output_preview: 0, reasons: false` for a
   report without model content.
   """
-  defdelegate to_json(report, opts \\ []), to: ExAgent.Eval.ReportJSON
+  @spec to_map(%__MODULE__{}, keyword()) :: {:ok, map()} | {:error, :invalid_report}
+  defdelegate to_map(report, opts \\ []), to: ExAgent.Eval.ReportJSON
 
   @doc """
   Load a versioned report, recalculating its summary. Reading is strict: an
@@ -103,7 +104,15 @@ defmodule ExAgent.Eval.Report do
   `{:error, {:unsupported_report_version, v}}`. It works in a fresh VM, before
   the application starts.
   """
-  defdelegate from_json(map), to: ExAgent.Eval.ReportJSON
+  @spec from_map(term()) ::
+          {:ok, %__MODULE__{}} | {:error, :invalid_report | {:unsupported_report_version, term()}}
+  defdelegate from_map(map), to: ExAgent.Eval.ReportJSON
+
+  @doc "Compatibility spelling of `to_map/2` for existing report writers."
+  defdelegate to_json(report, opts \\ []), to: ExAgent.Eval.ReportJSON, as: :to_map
+
+  @doc "Compatibility spelling of `from_map/1` for existing report readers."
+  defdelegate from_json(map), to: ExAgent.Eval.ReportJSON, as: :from_map
 
   @doc false
   def describe(report, cases, evaluators, fixtures) do

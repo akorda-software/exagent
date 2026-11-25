@@ -45,7 +45,7 @@ defmodule ExAgent.Run.Config do
       "tool names distinct from output tools and outside the reserved final_result prefix"
     )
 
-    check!(is_struct(agent.model_settings, ModelSettings), :model_settings, "model settings")
+    agent = %{agent | model_settings: settings!(agent.model_settings)}
     check!(integer?(agent.output_retries, 0), :output_retries, "a non-negative integer")
     check!(integer?(agent.tool_timeout, 1), :tool_timeout, "a positive integer")
     check!(integer?(agent.max_steps, 1), :max_steps, "a positive integer")
@@ -89,6 +89,7 @@ defmodule ExAgent.Run.Config do
 
   @doc false
   def leaf_definition!(agent) do
+    settings!(agent.model_settings)
     output_names!(agent)
     capability_package!(agent)
   end

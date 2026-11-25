@@ -38,15 +38,28 @@ defmodule ExAgent.Server.Snapshot do
       [:agent_id]
     )
 
-    %__MODULE__{
-      agent_id: Keyword.fetch!(opts, :agent_id),
-      message_history: Message.to_json(Keyword.get(opts, :history, [])),
-      usage: SnapshotData.usage_map(Keyword.get(opts, :usage)),
-      metadata: Keyword.get(opts, :metadata, %{}),
-      provider_state: Keyword.get(opts, :provider_state),
-      revision: Keyword.get(opts, :revision, 0),
-      saved_at: DateTime.utc_now()
+    build!(opts)
+  end
+
+  defp build!(opts) do
+    map = %{
+      "version" => 4,
+      "agent_id" => opts[:agent_id],
+      "message_history" => Message.to_json(Keyword.get(opts, :history, [])),
+      "usage" => SnapshotData.usage_map(opts[:usage]),
+      "metadata" => SnapshotData.json(Keyword.get(opts, :metadata, %{})),
+      "provider_state" => SnapshotData.json(opts[:provider_state]),
+      "revision" => Keyword.get(opts, :revision, 0),
+      "saved_at" => DateTime.utc_now()
     }
+
+    case from_map(map) do
+      {:ok, snapshot} -> snapshot
+      {:error, _} -> raise ArgumentError
+    end
+  catch
+    _, _ ->
+      raise ArgumentError, "expected portable Server.Snapshot fields and valid message history"
   end
 
   def serialize(%__MODULE__{} = snapshot), do: Jason.encode!(snapshot)
@@ -99,7 +112,7 @@ defmodule ExAgent.Server.Snapshot do
       version != 4 and is_map(usage) and Map.has_key?(usage, "payload_omitted") ->
         {:error, :omission_requires_snapshot_v4}
 
-      not is_binary(map["agent_id"]) ->
+      not (is_binary(map["agent_id"]) and String.valid?(map["agent_id"])) ->
         {:error, :invalid_agent_id}
 
       not SnapshotData.usage_valid?(usage) ->

@@ -137,9 +137,9 @@ defmodule ExAgent.EvalScenarioTest do
         assert report.summary.tool_calls == 2
         assert report.summary.grading.requests == 2
         assert Enum.all?(report.results, &(&1.turn_count == 3 and &1.input_tokens == 4))
-        assert {:ok, json} = Report.to_json(report, output_preview: 0, reasons: false)
+        assert {:ok, json} = Report.to_map(report, output_preview: 0, reasons: false)
         refute Jason.encode!(json) =~ "drafted"
-        assert {:ok, read} = Report.from_json(json)
+        assert {:ok, read} = Report.from_map(json)
         assert read.summary == report.summary
         assert Enum.all?(read.results, &(&1.turn_count == 3))
         report
@@ -267,30 +267,30 @@ defmodule ExAgent.EvalScenarioTest do
     assert report.summary.request_coverage == :partial
     assert report.summary.tool_call_coverage == :partial
     assert row.cost_cents == nil
-    assert {:ok, json} = Report.to_json(report)
-    assert {:ok, imported} = Report.from_json(json)
+    assert {:ok, json} = Report.to_map(report)
+    assert {:ok, imported} = Report.from_map(json)
     assert imported.summary == report.summary
 
     assert {:ok, %{"results" => [%{"requests" => nil, "tool_calls" => nil}]}} =
-             Report.to_json(report, version: 1)
+             Report.to_map(report, version: 1)
   end
 
   test "conversation reports version the extended row and keep v1 available to strict readers" do
     report = Eval.run(ExAgent.new(model: "test"), [Case.new("script", Scenario.new(["hi"]))])
 
     assert {:ok, %{"version" => 2, "results" => [%{"turn_count" => 1}]} = extended} =
-             Report.to_json(report)
+             Report.to_map(report)
 
     assert {:ok, %{"version" => 1, "results" => [legacy]} = doc} =
-             Report.to_json(report, version: 1)
+             Report.to_map(report, version: 1)
 
     refute Map.has_key?(legacy, "turn_count")
-    assert {:ok, _} = Report.from_json(doc)
+    assert {:ok, _} = Report.from_map(doc)
 
     assert {:ok, %{results: [%{turn_count: 1, incomplete_turn: false}]}} =
-             Report.from_json(%{doc | "results" => [Map.put(legacy, "turn_count", 1)]})
+             Report.from_map(%{doc | "results" => [Map.put(legacy, "turn_count", 1)]})
 
-    assert {:error, :invalid_report} = Report.from_json(%{extended | "version" => 1})
+    assert {:error, :invalid_report} = Report.from_map(%{extended | "version" => 1})
   end
 
   test "authorization, invalid edits and duplicate resume never dispatch an extra effect", ctx do
@@ -350,14 +350,14 @@ defmodule ExAgent.EvalScenarioTest do
 
     [legacy] = Eval.run(agent, [Case.new("old", "hi")]).results
     assert legacy.turn_count == nil
-    {:ok, json} = Report.to_json(Report.new([legacy]))
+    {:ok, json} = Report.to_map(Report.new([legacy]))
     refute Map.has_key?(hd(json["results"]), "turn_count")
-    assert {:ok, _} = Report.from_json(json)
+    assert {:ok, _} = Report.from_map(json)
 
     invalid =
       Map.update!(json, "results", &Enum.map(&1, fn row -> Map.put(row, "turn_count", 0) end))
 
-    assert {:error, :invalid_report} = Report.from_json(invalid)
+    assert {:error, :invalid_report} = Report.from_map(invalid)
   end
 
   defp call(id),

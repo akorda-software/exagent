@@ -250,7 +250,7 @@ defmodule ExAgent.QualifiedAccountingTest do
 
       altered = put_in(encoded_response["usage"]["payload_omitted"], bad)
 
-      assert {:error, {:invalid_message, "invalid payload omission marker"}} =
+      assert {:error, :invalid_history} =
                Message.from_json(Jason.encode!([altered]))
     end
   end

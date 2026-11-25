@@ -25,6 +25,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   de `store/postgres_test.exs` pasaron sobre PostgreSQL 17.4 local, incluidos
   aplicación del filtro y fallo de tabla ausente. Restauración de 2.x en
   `published_continuation_restore_test.exs`.
+- **Valores públicos (ola 7).** Implementadas las invariantes de ModelSettings, Message y Server.Snapshot, las causas cerradas del lector de historial y las conversiones de mapas Eval. Event y Runtime.info proyectan el uso cualificado y descartan extensiones de payload en los campos anidados. Evidencia offline en `public_values_test.exs`, `event_stream_contract_test.exs` y `published_continuation_restore_test.exs`.
 
 - **Tools en Bedrock Converse (ola 6).** Evaluación offline cerrada con rechazo
   del perfil en ReqLLM 1.31.0. `req_llm_bedrock_test.exs` verifica SigV4, ida

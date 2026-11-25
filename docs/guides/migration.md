@@ -31,6 +31,45 @@ formats, keep those records on a compatible reader.
   with `--repeat 4` if four attempts were intended. Eval exits with code 2
   when a switch repeats, including opposite forms of the same boolean flag.
 
+### Validate public values and export events
+
+Use the same settings values in a keyword list, map or `%ExAgent.ModelSettings{}`.
+Replace zero `:max_tokens` and zero timeouts before constructing or running an
+agent. Integer sampling and penalty values remain valid.
+
+Use `Message.new_request/2` for user, system, retry and tool-return parts.
+Use `Message.new_response/2` for text, thinking and tool calls. Invalid parts
+or portable fields now raise `ArgumentError` at construction. A typed image
+tool return must be successful and pass the size and format checks even when
+supplying an existing struct in `:message_history`. Update history readers
+to handle the two public failure reasons:
+
+```elixir
+case ExAgent.Message.from_json(bytes) do
+  {:ok, messages} -> {:ok, messages}
+  {:error, :invalid_json} -> {:error, "Unreadable JSON"}
+  {:error, :invalid_history} -> {:error, "Invalid conversation history"}
+end
+```
+
+Give `Server.Snapshot.new/1` a UTF-8 string ID, a nonnegative revision, valid
+history and usage, and JSON objects for metadata and optional provider state.
+Read the returned metadata and provider state with string keys. Existing
+published snapshots keep their version-specific readers.
+
+Build events with a nonnegative sequence, valid v2 envelope fields and maps
+for payload and metadata. Use a replay cursor only when `Event.cursor/1`
+returns a string. `Event.strip_content/2` exports the fields defined for
+the type, including after JSON decoding. Keep application-specific payload
+extensions on the private event. Use the exported qualified usage counters
+for metrics. Free-form model tags in `usage.details` are omitted from
+operator summaries and exported events.
+
+Write a report with `{:ok, map} = ExAgent.Eval.Report.to_map(report)` and
+`Jason.encode!(map)`. Read the bytes with `Jason.decode/1` and pass the
+decoded map to `ExAgent.Eval.Report.from_map/1`. Existing baseline files
+use the same representation.
+
 ### Declare Ecto when using schemas
 
 3.0 makes Ecto optional. If you use Ecto schemas for agent output or rely on

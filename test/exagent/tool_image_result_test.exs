@@ -67,7 +67,7 @@ defmodule ExAgent.ToolImageResultTest do
     assert {:error, _} = Tool.validate_result(Tool.new([]), %Content{parts: @parts})
     {:ok, result} = ExAgent.run(agent({:content, @parts}), "go")
     corrupted = String.replace(Message.to_json(result.messages), @data, "***")
-    assert {:error, {:invalid_message, _}} = Message.from_json(corrupted)
+    assert {:error, :invalid_history} = Message.from_json(corrupted)
   end
 
   test "an error result cannot acquire an image through a hook" do

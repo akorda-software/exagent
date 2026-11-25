@@ -429,7 +429,7 @@ defmodule ExAgent.EventStreamContractTest do
            result: {:ok, result}
          })},
         {:server_request_queued, %{position: :back}},
-        {:shared_state_updated, %{participant_id: "p", key: "k"}},
+        {:shared_state_updated, %{participant_id: "p"}},
         {:future_type, %{anything: @canary}}
       ]
 

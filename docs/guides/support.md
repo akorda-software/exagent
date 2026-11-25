@@ -10,6 +10,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Capability | Configuration | Boundary |
 |---|---|---|
 | Offline capacity measurements | Run `test/support/load_probe.exs` in the source checkout | Server, stream, long runs, Frame3, ETS, MCP and event sinks. [Load measurements](observability.md#offline-load-measurements) |
+| Portable public values | Model settings, message and snapshot constructors, event export and Eval report maps | Constructor validation, qualified usage on export, and typed history read errors. [Migration](migration.md#validate-public-values-and-export-events) |
 | Image results from function tools | `result_mode: :multimodal`, return `{:content, parts}` | OpenAI Responses, Anthropic Messages and Gemini 3+ with image input. [Tool example](tools-and-output.md#return-an-image-to-the-model) |
 | Runtime reads and chat history | Server and Session queries with `timeout:`, `Server.history_page/2` and generated LiveView | Revision-aware bounded pages. Output-guarded live chat shows accepted finals. [Phoenix integration](recipes/framework-integrations.md#liveview-events-and-reconnect) |
 | Correct a live run | `Server.steer_run/3` or `:on_steering` and `Steering.correct/2` | FIFO at a fresh model step. Volatile roots and explicitly addressed children. [Runtime guide](runtime-and-events.md#correct-a-live-run) |

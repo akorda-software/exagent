@@ -427,7 +427,7 @@ defmodule ExAgent.StoreTest do
       id = unique_id("leak")
 
       bad =
-        Snapshot.new(agent_id: id, history: [], metadata: %{capture: fn -> :secret end})
+        %{Snapshot.new(agent_id: id) | metadata: %{capture: fn -> :secret end}}
 
       # The strict JSON path must refuse to persist non-serializable state.
       assert {:error, {:exception, _}} = Store.save_agent_snapshot(@store, bad)
@@ -450,7 +450,7 @@ defmodule ExAgent.StoreTest do
       assert :ok = Store.save_agent_snapshot(@store, good)
       assert {:ok, ^good} = Store.load_agent_snapshot(@store, id)
 
-      bad = Snapshot.new(agent_id: id, history: [], metadata: %{owner: self()})
+      bad = %{Snapshot.new(agent_id: id) | metadata: %{owner: self()}}
       assert {:error, {:exception, _}} = Store.save_agent_snapshot(@store, bad)
       assert {:ok, ^good} = Store.load_agent_snapshot(@store, id)
     end

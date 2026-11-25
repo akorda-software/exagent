@@ -729,6 +729,8 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 ## 7. Runtime con estado, eventos y observabilidad
 
+El sobre Event v2 valida tipos, correlación y posición al construir. Un evento sin emisor tiene cursor `nil`. El exportador selecciona los campos del tipo tanto en memoria como tras decodificar JSON. En diagnósticos, persistencia y resultados parciales aplica el esquema anidado. El uso exportado por Event y Runtime.info conserva las dimensiones numéricas conocidas y su disponibilidad.
+
 `Server.steer_run/3` dirige una corrección al run raíz observado. El buzón
 volátil acepta hasta ocho textos de 16 KiB, incluidos los que están en
 aplicación. El dueño toma un lote FIFO al comenzar un paso nuevo, tras cerrar
@@ -1732,6 +1734,46 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Sobrescribir cada ID en el supervisor deja sin resolver el nombre ignorado. Mantener dos opciones para el mismo nombre introduce ambigüedad.
 - **Impacto y migración.** Sustituir `table:` por `name:` al arrancar Store ETS y actualizar referencias explícitas al ID del hijo. Memory conserva sus nombres e IDs.
 - **Evidencia.** `store_test.exs` inicia dos hijos por adaptador en un supervisor y verifica el registro, el propietario de la tabla y el rechazo de opciones y nombres inválidos.
+
+### 2026-11-25 — Una validación para ModelSettings
+
+- **Problema.** `max_tokens: 0` atravesaba la definición y el run al pasar una struct.
+- **Decisión.** La definición, las opciones del run y la admisión de hojas validan por `ModelSettings.new/1`. Los cuatro ajustes de muestreo y penalización admiten `number()`.
+- **Alternativa.** Validar solo el keyword deja un segundo camino público con garantías distintas.
+- **Impacto y migración.** Corregir el valor en el host antes de definir el agente o iniciar un run.
+- **Evidencia.** `public_values_test.exs` prueba las tres representaciones y una definición alterada antes del stream.
+
+### 2026-11-25 — Mensajes portables y admisión del historial
+
+- **Problema.** Una petición con partes de respuesta se construía y su lector fallaba. Una imagen de 1.120.000 bytes entraba por historial en memoria. Un dato restaurado de 92 bytes retenía más de 2 MB del origen.
+- **Decisión.** El constructor comprueba el rol y la representación legible. La admisión común y el lector validan los resultados multimodales y su estado. El lector copia las cadenas retenidas y devuelve `:invalid_json` para bytes inválidos o `:invalid_history` para una estructura inválida.
+- **Alternativa.** Validar solo al leer deja pasar al modelo un historial inválido en memoria.
+- **Impacto y migración.** Usar partes del rol correcto y tratar las dos causas etiquetadas. Los formatos anteriores conservan su lector.
+- **Evidencia.** `public_values_test.exs` cubre construcción, run, Server y tamaño referenciado. `published_continuation_restore_test.exs` verifica la restauración publicada.
+
+### 2026-11-25 — Snapshots del host legibles al construir
+
+- **Problema.** `Snapshot.new(agent_id: 7)` construía un checkpoint ilegible.
+- **Decisión.** Usar el lector de campos de v4 al construir, incluidos historial, uso, metadata, estado de proveedor y revisión.
+- **Alternativa.** Posponer el error al Store permite circular checkpoints inválidos.
+- **Impacto y migración.** Entregar ID textual y objetos portables. Metadata y estado de proveedor se materializan con claves JSON. Un valor inválido lanza `ArgumentError`.
+- **Evidencia.** `public_values_test.exs` y `server/snapshot_test.exs` ejercitan ambas fronteras y los lectores históricos.
+
+### 2026-11-25 — Sobre, cursor y proyección de eventos
+
+- **Problema.** Un evento manual podía tener secuencia negativa o metadata ilegible. El cursor fallaba sin emisor. Tras decodificar JSON, el delta exportado conservaba el texto. Etiquetas del modelo en `usage.details` llegaban al evento y a la consulta de operador.
+- **Decisión.** Validar el sobre, devolver `nil` sin emisor y exportar una lista explícita de campos por tipo, también para claves textuales y contenedores anidados. Reutilizar las dimensiones conocidas de uso y su disponibilidad en terminales, parciales y `Runtime.info/2`.
+- **Alternativa.** Borrar solo claves sensibles deja pasar extensiones privadas y exige anticipar cada forma nueva.
+- **Impacto y migración.** Consumir los campos exportables del tipo. Reservar las extensiones privadas para el canal de aplicación. La selección de metadata sigue siendo explícita.
+- **Evidencia.** `event_stream_contract_test.exs` y `public_values_test.exs` comparan datos nativos, datos JSON y la inspección de un Server.
+
+### 2026-11-25 — Representación explícita de informes Eval
+
+- **Problema.** La grafía `to_json` designaba bytes en Message y un mapa en Report.
+- **Decisión.** `Report.to_map/2` y `from_map/1` operan sobre la representación versionada con claves de texto. Las grafías previas delegan para los consumidores 2.x y pueden retirarse en la siguiente major.
+- **Alternativa.** Cambiar el retorno a bytes bajo la grafía previa rompería los escritores de baselines.
+- **Impacto y migración.** Usar Jason en la frontera de fichero y las funciones de mapa en la de informe. Se conservan las versiones v1/v2.
+- **Evidencia.** `public_values_test.exs`, `eval_fixture_test.exs` y `eval_scenario_test.exs` comprueban lecturas, versiones y round trip.
 
 ### 2026-11-25 — Rechazo del perfil Bedrock Converse con tools
 

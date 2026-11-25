@@ -1294,7 +1294,7 @@ defmodule ExAgent.EvalTest do
          "malformed" -> Map.put(result, :new_messages, "private-fixture")
          "empty" -> Map.put(result, :new_messages, [])
          "json" -> Map.put(result, :new_messages, Jason.decode!(json))
-         "wrong-role" -> Map.put(result, :new_messages, [Message.new_request([call])])
+         "wrong-role" -> Map.put(result, :new_messages, [%Message.Request{parts: [call]}])
          "restored" -> Map.put(result, :new_messages, restored)
        end}
     end

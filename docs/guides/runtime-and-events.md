@@ -443,6 +443,11 @@ empties the payload of an unknown type. An error's `reason` (in `:run_failed`,
 projection and can keep application strings, so `strip_content/1` replaces it
 with the error's bounded `diagnostic` (`%{type: ...}`).
 
+Export selects the fields declared for the event type, including nested result,
+error and persistence fields. It recognizes atom and string payload keys. Usage
+keeps known numeric token dimensions and their accounting availability. A manual
+event without an emitter has a `nil` cursor.
+
 The export also clears the free-form envelope `metadata` on every event.
 If a consumer needs host fields, select their exact top-level keys. Each
 selected value travels in full, including nested values.

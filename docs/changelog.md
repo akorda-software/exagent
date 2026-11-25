@@ -15,6 +15,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   requests keep their priced usage per ancestor, and synchronous tool batches
   skip progress projections when there is no sink. [Offline load measurements](guides/observability.md#offline-load-measurements)
 
+- Validate model settings supplied as structs, maps and keywords at definition
+  and run admission. Replace zero token limits and invalid timeouts. Sampling
+  and penalty settings accept integers or floats.
+- Message constructors raise `ArgumentError` for the wrong part role or a
+  message the history reader cannot restore. Supply successful, valid bounded
+  image results in memory as well as on disk. Match `:invalid_json` and
+  `:invalid_history` when reading histories. Retained strings own their bytes.
+
 - Amazon Bedrock stays on buffered `:text_v1` after offline Claude 3 Haiku
   Converse qualification. Defining tools now explains the loss of envelope
   and tool identity evidence. Streaming tools and C7 tool approvals are
@@ -344,6 +352,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `tool_requires_deferral` and `deferral_unsupported` distinct series.
   Update dashboard filters that previously counted these under `other`.
 
+- `Server.Snapshot.new/1` checks the v4 reader's fields before returning.
+  Pass a binary ID, a nonnegative revision and JSON objects for metadata and
+  optional provider state. The returned objects have string keys.
+- `Event.new/1` checks the v2 envelope. Handle a `nil` cursor on events without
+  an emitter. Exporters should consume only documented fields for their event
+  type. `strip_content/2` projects atom- and string-keyed payloads, including
+  nested errors. Terminal and partial usage and `Runtime.info/2` preserve
+  qualified counts and omit arbitrary model details.
+
 - `Event.strip_content/1` now returns empty envelope metadata for every event
   type. Migrate external consumers that need trusted host fields to
   `Event.strip_content(event, metadata_keys: [:region, "release"])`. Keys match
@@ -525,6 +542,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   generator. Repeated switches to `mix exagent.eval` exit with code 2 before
   suite discovery. The generator's help shows `mix exagent.gen.live Chat`.
 
+- Use `Eval.Report.to_map/2` and `from_map/1` for versioned report maps.
+  Encode or decode JSON at the file boundary. The previous spellings remain
+  available to existing baseline readers and writers.
+
 - Use `Fixture.open(path, tool_stubs: stubs)` or
   `ExAgent.Testing.with_tool_stubs(fixture, stubs)` to require per-run substitutes
   during recording and replay. Missing admitted tools fail before dispatch.
@@ -567,7 +588,7 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fixture failure in a review fails closed. `mix exagent.eval` exits 2 on any
   guard denial (`ExAgent.Fixture.denials/0`), unreadable or unwritten cassette
   or nested replay miss. `--baseline` works in a fresh VM,
-  `Report.to_json/2` accepts `reasons: false`, and the reasoning judge
+  `Report.to_map/2` accepts `reasons: false`, and the reasoning judge
   tolerates Markdown emphasis, case and a final period.
 - `Eval.Report.compare/2` judges a change with paired Beta statistics
   (`method: "beta_paired_v1"`): `pass_rate_delta_interval`, `verdict`

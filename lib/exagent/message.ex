@@ -347,13 +347,18 @@ defmodule ExAgent.Message do
       :timestamp
     ])
 
+    for key <- [:instructions, :run_id, :conversation_id] do
+      optional_text!(opts, key, "Message.new_request")
+    end
+
     %Request{
       parts: parts,
       instructions: Keyword.get(opts, :instructions),
       run_id: Keyword.get(opts, :run_id),
       conversation_id: Keyword.get(opts, :conversation_id),
-      timestamp: Keyword.get(opts, :timestamp) || DateTime.utc_now()
+      timestamp: timestamp!(opts)
     }
+    |> portable_message!()
   end
 
   @doc "Build a response with optional usage, model name, finish reason, continuation and timestamp."
@@ -367,18 +372,54 @@ defmodule ExAgent.Message do
       :timestamp
     ])
 
+    optional_text!(opts, :model_name, "Message.new_response")
+    usage = opts[:usage]
+
+    ExAgent.Options.check!(
+      is_nil(usage) or Usage.validate(usage) == :ok,
+      "Message.new_response",
+      :usage,
+      "nil or valid usage"
+    )
+
     %Response{
       parts: parts,
-      usage:
-        case Keyword.get(opts, :usage) do
-          nil -> nil
-          %Usage{} = usage -> Usage.qualify(usage)
-        end,
+      usage: if(usage, do: Usage.qualify(usage)),
       model_name: Keyword.get(opts, :model_name),
       finish_reason: Keyword.get(opts, :finish_reason),
       continuation: Keyword.get(opts, :continuation),
-      timestamp: Keyword.get(opts, :timestamp) || DateTime.utc_now()
+      timestamp: timestamp!(opts)
     }
+    |> portable_message!()
+  end
+
+  defp optional_text!(opts, key, label) do
+    value = opts[key]
+
+    ExAgent.Options.check!(
+      is_nil(value) or (is_binary(value) and String.valid?(value)),
+      label,
+      key,
+      "nil or UTF-8 text"
+    )
+  end
+
+  defp timestamp!(opts) do
+    case opts[:timestamp] do
+      nil -> DateTime.utc_now()
+      %DateTime{} = ts -> ts
+      _ -> raise ArgumentError, "expected a DateTime timestamp"
+    end
+  end
+
+  defp portable_message!(message) do
+    if valid_message?(message) and match?({:ok, [_]}, from_json(to_json([message]))) do
+      message
+    else
+      raise ArgumentError
+    end
+  catch
+    _, _ -> raise ArgumentError, "expected a portable message with parts for its role"
   end
 
   @doc "Flatten a message history into its constituent parts (mostly for tests)."
@@ -430,24 +471,28 @@ defmodule ExAgent.Message do
   A tool return with an omission marker must include its explicit `status`.
   Older histories without a marker can omit `status`. That legacy form loads
   as `:succeeded`, and `to_json/1` writes the status explicitly.
+  Malformed bytes return `{:error, :invalid_json}`. A decoded value outside
+  the history format returns `{:error, :invalid_history}`.
   """
-  @spec from_json(String.t() | binary()) :: {:ok, [t()]} | {:error, term()}
+  @spec from_json(term()) :: {:ok, [t()]} | {:error, :invalid_json | :invalid_history}
   def from_json(binary) when is_binary(binary) do
-    case Jason.decode(binary) do
+    case Jason.decode(binary, strings: :copy) do
       {:ok, list} when is_list(list) -> decode_history(list)
-      {:ok, other} -> {:error, {:not_a_list, other}}
-      {:error, _} = e -> e
+      {:ok, _} -> {:error, :invalid_history}
+      {:error, _} -> {:error, :invalid_json}
     end
-  rescue
-    error -> {:error, {:invalid_message, Exception.message(error)}}
   end
+
+  def from_json(_), do: {:error, :invalid_json}
 
   defp decode_history(list) do
     messages = Enum.map(list, &from_encodable/1)
 
     if valid_history?(messages),
       do: {:ok, messages},
-      else: {:error, {:invalid_message, "invalid message history structure"}}
+      else: {:error, :invalid_history}
+  rescue
+    _ -> {:error, :invalid_history}
   end
 
   @doc false
@@ -471,6 +516,12 @@ defmodule ExAgent.Message do
     do: (is_nil(usage) or is_struct(usage, Usage)) and list_of?(parts, &response_part?/1)
 
   defp valid_message?(_), do: false
+
+  defp request_part?(%Part.ToolReturn{
+         content: %ExAgent.Tool.Content{} = content,
+         status: status
+       }),
+       do: status == :succeeded and match?({:ok, _}, ExAgent.Tool.Content.validate(content))
 
   defp request_part?(%mod{}) when mod in [Part.System, Part.User, Part.ToolReturn, Part.Retry],
     do: true
@@ -606,7 +657,7 @@ defmodule ExAgent.Message do
   defp from_encodable(%{"__type__" => "tool_return_content_v1"} = p) do
     content = %ExAgent.Tool.Content{parts: p["content"]}
 
-    unless p["status"] == "succeeded" and match?({:ok, _}, ExAgent.Tool.Content.validate(content)),
+    unless p["status"] == "succeeded",
       do: raise(ArgumentError, "invalid multimodal tool return")
 
     part = from_encodable(%{p | "__type__" => "tool_return"})

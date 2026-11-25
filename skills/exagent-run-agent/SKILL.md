@@ -137,7 +137,7 @@ The core owns no DB. Serialize history, store it anywhere, reload it:
 
 ```elixir
 json = ExAgent.Message.to_json(result.messages)       # persist this
-{:ok, history} = ExAgent.Message.from_json(json)      # load it back
+{:ok, history} = ExAgent.Message.from_json(json)      # handle :invalid_json or :invalid_history on import
 ExAgent.run(%{agent | model: result.model}, "follow up", message_history: history)
 ```
 

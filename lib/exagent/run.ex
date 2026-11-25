@@ -94,7 +94,7 @@ defmodule ExAgent.Run do
 
     settings =
       ModelSettings.merge(
-        agent.model_settings,
+        ModelSettings.new(agent.model_settings),
         ModelSettings.new(Keyword.get(opts, :model_settings, []))
       )
 

@@ -270,13 +270,13 @@ defmodule ExAgent.EvalFixtureTest do
     assert replay.summary.passed == 3
     refute_received :target
     refute_received :grade
-    {:ok, json} = Report.to_json(replay)
+    {:ok, json} = Report.to_map(replay)
     refute Jason.encode!(json) =~ "private input"
-    assert {:ok, loaded} = Report.from_json(json)
+    assert {:ok, loaded} = Report.from_map(json)
     assert loaded.results == replay.results
     assert loaded.summary == replay.summary
-    assert {:error, _} = Report.from_json(Map.put(json, "summary", %{}))
-    assert {:error, {:unsupported_report_version, 3}} = Report.from_json(%{json | "version" => 3})
+    assert {:error, _} = Report.from_map(Map.put(json, "summary", %{}))
+    assert {:error, {:unsupported_report_version, 3}} = Report.from_map(%{json | "version" => 3})
   end
 
   @tag :tmp_dir
@@ -330,7 +330,7 @@ defmodule ExAgent.EvalFixtureTest do
       [row | _] = doc["attempts"]
       File.write!(path, Jason.encode!(%{doc | "attempts" => [%{row | "grading" => []}]}))
       assert runner.(["--min-pass-rate", "0.0", "--save", "missing.json"]) == 2
-      assert {:ok, report} = File.read!("missing.json") |> Jason.decode!() |> Report.from_json()
+      assert {:ok, report} = File.read!("missing.json") |> Jason.decode!() |> Report.from_map()
       assert report.summary.grading_error_runs == 1
     end)
   end
@@ -827,9 +827,9 @@ defmodule ExAgent.EvalFixtureTest do
         fixtures: [dir: dir, mode: :record]
       )
 
-    {:ok, json} = Report.to_json(report)
+    {:ok, json} = Report.to_map(report)
     assert Enum.all?(hd(json["results"])["scores"], &(byte_size(&1["reason"] || "") <= 2048))
-    {:ok, private} = Report.to_json(report, reasons: false)
+    {:ok, private} = Report.to_map(report, reasons: false)
     assert Enum.all?(hd(private["results"])["scores"], &is_nil(&1["reason"]))
     path = Path.join(dir, "baseline.json")
     File.write!(path, Jason.encode!(json))
@@ -840,7 +840,7 @@ defmodule ExAgent.EvalFixtureTest do
       |> Enum.flat_map(&["-pa", &1])
 
     script = ~S"""
-    {:ok, r} = File.read!(hd(System.argv())) |> Jason.decode!() |> ExAgent.Eval.Report.from_json()
+    {:ok, r} = File.read!(hd(System.argv())) |> Jason.decode!() |> ExAgent.Eval.Report.from_map()
     IO.puts("LOADED #{r.summary.runs} #{hd(r.results).fixture}")
     """
 

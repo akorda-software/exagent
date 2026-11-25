@@ -108,7 +108,7 @@ defmodule ExAgent.MultimodalPromptTest do
 
     for invalid <- [
           Jason.decode!(json),
-          [Message.new_response(prior.parts)],
+          [%Message.Response{parts: prior.parts}],
           nil,
           [prior | :tail]
         ] do

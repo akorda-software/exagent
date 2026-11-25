@@ -106,12 +106,12 @@ defmodule ExAgent.Server.SnapshotTest do
 
   describe "serialization refuses opaque runtime values, without redacting application strings" do
     test "serialize/1 raises when metadata contains a function capture" do
-      snap = Snapshot.new(agent_id: "bad", history: [], metadata: %{leak: fn -> :ok end})
+      snap = %{Snapshot.new(agent_id: "bad") | metadata: %{leak: fn -> :ok end}}
       assert refuses_to_serialize?(snap)
     end
 
     test "serialize/1 raises when metadata contains a pid" do
-      snap = Snapshot.new(agent_id: "bad", history: [], metadata: %{pid: self()})
+      snap = %{Snapshot.new(agent_id: "bad") | metadata: %{pid: self()}}
       assert refuses_to_serialize?(snap)
     end
 
@@ -163,7 +163,7 @@ defmodule ExAgent.Server.SnapshotTest do
       ]
 
       for history <- invalid do
-        assert {:error, {:invalid_message, _}} =
+        assert {:error, :invalid_history} =
                  ExAgent.Message.from_json(Jason.encode!(history))
       end
 

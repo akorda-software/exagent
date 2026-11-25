@@ -307,7 +307,7 @@ defmodule ExAgent.Store.PostgresTest do
     test "persists only JSON-safe state (no closures)" do
       id = unique_id("pg_leak")
 
-      bad = Snapshot.new(agent_id: id, history: [], metadata: %{capture: fn -> :secret end})
+      bad = %{Snapshot.new(agent_id: id) | metadata: %{capture: fn -> :secret end}}
 
       # The adapter's strict codec raises; the Store dispatcher contains it.
       assert {:error, {:exception, %Protocol.UndefinedError{}}} =

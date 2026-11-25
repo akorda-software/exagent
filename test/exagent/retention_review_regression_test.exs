@@ -294,7 +294,7 @@ defmodule ExAgent.RetentionReviewRegressionTest do
     for part <- request["parts"] do
       missing = Jason.encode!([%{request | "parts" => [Map.delete(part, "content")]}])
 
-      assert {:error, {:invalid_message, "missing tool return content"}} =
+      assert {:error, :invalid_history} =
                Message.from_json(missing)
 
       incomplete = %{snapshot | message_history: missing}
@@ -325,7 +325,7 @@ defmodule ExAgent.RetentionReviewRegressionTest do
     for tag <- ["tool_return_omitted_v1", "tool_return"] do
       bytes = Jason.encode!([%{request | "parts" => [Map.put(missing, "__type__", tag)]}])
 
-      assert {:error, {:invalid_message, "missing tool return status for omitted payload"}} =
+      assert {:error, :invalid_history} =
                Message.from_json(bytes)
 
       incomplete = %{snapshot | message_history: bytes}

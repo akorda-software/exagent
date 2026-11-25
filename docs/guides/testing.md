@@ -201,9 +201,10 @@ under `fixtures:` in the suite's `options/0` before enabling `store_requests: tr
 and the runs that inherit the fixture.
 
 Export the versioned report with `--format json` or
-`ExAgent.Eval.Report.to_json(report, output_preview: 0)`, which omits output
-previews. `ExAgent.Eval.Report.from_json/1` reads a baseline before the
-application starts.
+`ExAgent.Eval.Report.to_map(report, output_preview: 0)`, which omits output
+previews and returns `{:ok, map}`. Encode the map with `Jason.encode!/1` to
+write a file. `ExAgent.Eval.Report.from_map/1` reads a decoded baseline before
+the application starts.
 
 ## Measure quality with evals
 
@@ -256,7 +257,7 @@ coverage reflect the missing turn. The total cost is unknown. Replay runs tools
 and authorization against fresh records.
 
 Conversation reports default to JSON v2. To exchange one with a v1 reader,
-use `ExAgent.Eval.Report.to_json(report, version: 1)`. This projection omits
+use `ExAgent.Eval.Report.to_map(report, version: 1)`. This projection omits
 turn metadata and uses null for interrupted request and tool-call counts.
 
 Run the reference case with `EXAGENT_OFFLINE=1 MIX_ENV=test mix run
