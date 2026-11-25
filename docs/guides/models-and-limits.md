@@ -683,7 +683,7 @@ A retried request is still one admitted request: `request_limit` and
 `result.request_count` count model requests, not HTTP attempts. Each retry
 decision emits `[:exagent, :model, :retry]` telemetry. Fallback checks the
 remaining deadline after the retry wait and again after the candidate's
-history validation. The event's `delay` is the scheduled wait in milliseconds.
+history validation. The event's `delay_ms` is the scheduled wait in milliseconds.
 Synchronous handlers consume part or all of that wait. If the deadline
 passes during a handler, Fallback returns the last provider error as soon
 as the handler finishes. A deadline that expires before the first dispatch

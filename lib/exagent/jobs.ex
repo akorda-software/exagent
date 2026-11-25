@@ -440,7 +440,7 @@ defmodule ExAgent.Jobs do
 
   @doc """
   Tools that let the model follow its jobs: `job_status`, `wait_job` and
-  `cancel_job`. Option `:max_wait` caps one `wait_job` call, in seconds
+  `cancel_job`. Option `:max_wait_seconds` caps one `wait_job` call, in seconds
   (default `60`); that tool's timeout is set accordingly.
   """
   @spec tools(server(), keyword()) :: [Tool.t()]
@@ -465,13 +465,13 @@ defmodule ExAgent.Jobs do
 
   @doc false
   def query_tools(status, wait, opts) do
-    validate_opts!(opts, "Jobs.tools", [:max_wait])
-    max_wait = Keyword.get(opts, :max_wait, 60)
+    validate_opts!(opts, "Jobs.tools", [:max_wait_seconds])
+    max_wait_seconds = Keyword.get(opts, :max_wait_seconds, 60)
 
     max_seconds = div(@max_wait_ms, 1_000)
 
-    unless is_integer(max_wait) and max_wait in 1..max_seconds,
-      do: raise(ArgumentError, "max_wait must be between 1 and #{max_seconds} seconds")
+    unless is_integer(max_wait_seconds) and max_wait_seconds in 1..max_seconds,
+      do: raise(ArgumentError, "max_wait_seconds must be between 1 and #{max_seconds} seconds")
 
     id_schema = id_schema()
 
@@ -490,20 +490,20 @@ defmodule ExAgent.Jobs do
         name: "wait_job",
         description:
           "Wait for a background job to finish, up to the given seconds " <>
-            "(at most #{max_wait}), then return its status and result.",
+            "(at most #{max_wait_seconds}), then return its status and result.",
         parameters_json_schema:
           object(
             %{
               "job_id" => id_schema,
-              "seconds" => %{"type" => "integer", "minimum" => 1, "maximum" => max_wait}
+              "seconds" => %{"type" => "integer", "minimum" => 1, "maximum" => max_wait_seconds}
             },
             ["job_id", "seconds"]
           ),
         takes_ctx: false,
-        timeout: max_wait * 1_000 + @wait_call_slack,
+        timeout: max_wait_seconds * 1_000 + @wait_call_slack,
         call:
           Tool.JSON.with_string_keys(fn %{"job_id" => id, "seconds" => seconds} ->
-            seconds = seconds |> trunc() |> max(1) |> min(max_wait)
+            seconds = seconds |> trunc() |> max(1) |> min(max_wait_seconds)
             wait.(id, seconds * 1_000)
           end)
       )

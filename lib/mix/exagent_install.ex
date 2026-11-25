@@ -6,8 +6,15 @@ if Code.ensure_loaded?(Igniter) do
     alias Igniter.Project.Module, as: ProjectModule
     alias Igniter.Code.Common
 
-    def install(i) do
+    defp options!(i) do
+      # Igniter has already parsed its own global flags and grouped task arguments.
+      # Each ExAgent switch retains its occurrences until this boundary.
       opts = i.args.options
+      ExAgent.Options.validate!(opts, i.task, Keyword.keys(opts))
+    end
+
+    def install(i) do
+      opts = options!(i)
       {i, repos} = Ecto.list_repos(i)
 
       if length(repos) > 1 and !opts[:repo] do
@@ -111,7 +118,7 @@ if Code.ensure_loaded?(Igniter) do
     def generate(i) do
       app = Application.app_name(i)
       host = ProjectModule.module_name_prefix(i)
-      opts = i.args.options
+      opts = options!(i)
       auth = Keyword.get(opts, :auth, true)
       scope = Module.concat([opts[:scope] || "#{inspect(host)}.Accounts.Scope"])
       {i, repos} = Ecto.list_repos(i)
@@ -119,7 +126,7 @@ if Code.ensure_loaded?(Igniter) do
       {scope_exists?, i} = ProjectModule.module_exists(i, scope)
 
       cond do
-        i.args.positional.name != "Chat" ->
+        i.args.positional[:Chat] != "Chat" ->
           Igniter.add_issue(i, "Expected mix exagent.gen.live Chat")
 
         !Igniter.exists?(i, agents) ->

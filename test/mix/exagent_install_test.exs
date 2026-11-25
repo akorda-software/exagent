@@ -72,6 +72,31 @@ defmodule ExAgent.InstallTest do
     end
   end
 
+  test "generator help and the missing positional error give the supported command" do
+    task = Mix.Tasks.Exagent.Gen.Live
+    assert Mix.Task.moduledoc(task) =~ "mix exagent.gen.live Chat"
+
+    assert_raise ArgumentError, ~r/Command: `mix exagent.gen.live Chat`/, fn ->
+      task.parse_argv([])
+    end
+
+    test_project(app_name: :chat_host, files: skeleton())
+    |> compose_task("exagent.gen.live", ["Messages"])
+    |> assert_has_issue("Expected mix exagent.gen.live Chat")
+  end
+
+  test "generating and installing reject repeated ExAgent switches" do
+    project = test_project(app_name: :chat_host, files: skeleton())
+
+    assert_raise ArgumentError, ~r/duplicate.*auth/, fn ->
+      compose_task(project, "exagent.gen.live", ~w(Chat --auth --no-auth))
+    end
+
+    assert_raise ArgumentError, ~r/duplicate.*repo/, fn ->
+      compose_task(project, "exagent.install", ~w(--repo First --repo Second))
+    end
+  end
+
   test "without Repo install is ephemeral and live generation refuses" do
     project =
       test_project(app_name: :chat_host, files: Map.delete(skeleton(), "lib/chat_host/repo.ex"))

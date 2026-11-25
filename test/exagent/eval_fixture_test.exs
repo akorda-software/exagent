@@ -306,6 +306,15 @@ defmodule ExAgent.EvalFixtureTest do
 
       assert runner.([]) == 2
       assert runner.(["--record", "--allow-ci-record", "--save", "once.json"]) == 0
+
+      for duplicate <- [
+            ~w(--repeat 2 --repeat 1),
+            ~w(--fail-on-regression --no-fail-on-regression),
+            ~w(--format json --format=text)
+          ] do
+        assert runner.(duplicate) == 2
+      end
+
       five = ["--repeat", "5"]
       assert runner.(["--record", "--allow-ci-record", "--save", "base.json"] ++ five) == 0
       assert runner.(["--baseline", "base.json", "--format", "junit"] ++ five) == 0

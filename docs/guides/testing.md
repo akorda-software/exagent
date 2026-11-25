@@ -159,7 +159,8 @@ end
 ```
 
 Configure Mix `preferred_envs: ["exagent.eval": :test]`. Create the baseline
-with `mix exagent.eval --record --save evals/baseline.json`. In CI run
+with `mix exagent.eval --record --save evals/baseline.json`. Supply each switch once.
+Repeated switches exit with code 2 before suite discovery. In CI run
 `mix exagent.eval --baseline evals/baseline.json --min-pass-rate 0.9 --format junit`.
 The task discovers `evals/**/*_eval.exs`; `--suite` and `--only` select suites
 and cases, `--repeat N` records several attempts and `--fixtures DIR` overrides

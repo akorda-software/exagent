@@ -23,7 +23,7 @@ defmodule MyApp.MeasureWorker do
         "type" => "object", "required" => ["text"],
         "properties" => %{"text" => %{"type" => "string"}}
       },
-      call: Tool.JSON.with_string_keys(fn %{"text" => text} -> String.length(text) end)
+      call: fn %{"text" => text} -> String.length(text) end
     )
 
     Durable.tool(ref, tool, %{"id" => "measure-policy", "version" => "1"})
@@ -37,7 +37,7 @@ jobs = Durable.new(MyApp.MeasureWorker, "tenant-42")
 id = Durable.new_id(3_600_000)
 ref = %{"id" => "measure", "version" => "1"}
 {:ok, ^id} = Durable.start(jobs, id, ref, Jason.encode!(%{text: "hello"}), request_limit: 2)
-{:ok, state} = Durable.wait_job(jobs, id, 10_000)
+{:ok, state} = Durable.wait(jobs, id, 10_000)
 # Once succeeded, Jason.decode!(state.result) is %{"status" => "succeeded", "content" => 5}.
 ```
 
@@ -66,7 +66,8 @@ local model steps. `:active_time_limit_ms` optionally adds a C7 active-time
 budget. An unconfirmed attempt can consume its whole reservation. Its budget
 stays spent after recovery. The default lease is 60 seconds.
 
-* `job_status/2` and `wait_job/3` read confirmed state. `tools/2` exposes
+* `Durable.status/2` reads confirmed state. `Durable.wait/3` polls for up to the
+  supplied milliseconds. `Durable.tools(jobs, max_wait_seconds: 60)` exposes
   `job_status` and `wait_job` to a model scoped to the same host namespace.
   Successful jobs retain at most 64 KiB of result text in the C7 finish
   checkpoint. For standalone tools, inspect the tool status inside the result.

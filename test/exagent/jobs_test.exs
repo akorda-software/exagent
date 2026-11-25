@@ -1122,7 +1122,8 @@ defmodule ExAgent.JobsTest do
     end
 
     assert_raise ArgumentError, fn -> Jobs.start(jobs, "x", fn -> :ok end, timeout: 0) end
-    assert_raise ArgumentError, fn -> Jobs.tools(jobs, max_wait: 0) end
+    assert_raise ArgumentError, fn -> Jobs.tools(jobs, max_wait_seconds: 0) end
+    assert_raise ArgumentError, ~r/max_wait/, fn -> Jobs.tools(jobs, max_wait: 1) end
 
     assert [%{name: "job_status"}, %{name: "wait_job", timeout: 65_000}, %{name: "cancel_job"}] =
              Jobs.tools(jobs)
@@ -1238,13 +1239,16 @@ defmodule ExAgent.JobsTest do
             )
           end,
           fn -> Jobs.wait(store, id, max_wait_ms + 1) end,
-          fn -> Jobs.tools(store, max_wait: div(max_wait_ms, 1_000) + 1) end
+          fn -> Jobs.tools(store, max_wait_seconds: div(max_wait_ms, 1_000) + 1) end
         ] do
       assert_raise ArgumentError, invalid
     end
 
     assert %Tool{} = Jobs.background(tool, jobs: store, timeout: 1_000)
-    assert [_, %Tool{timeout: timeout}, _] = Jobs.tools(store, max_wait: div(max_wait_ms, 1_000))
+
+    assert [_, %Tool{timeout: timeout}, _] =
+             Jobs.tools(store, max_wait_seconds: div(max_wait_ms, 1_000))
+
     assert timeout <= max_ms
     assert {:ok, [%Job{id: ^id, status: :running}]} = Jobs.list(store)
     refute_received :unexpected_start

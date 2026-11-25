@@ -515,7 +515,9 @@ defmodule ExAgent.FallbackModelTest do
         updated = %{
           Scripted.new("updated", [:ok])
           | preflight: fn _ ->
-              assert_received {[:exagent, :model, :retry], ^ref, %{delay: 1}, %{fallback: false}}
+              assert_received {[:exagent, :model, :retry], ^ref, %{delay_ms: 1},
+                               %{fallback: false}}
+
               send(self(), :updated_preflight)
               {:error, rejection}
             end
@@ -573,7 +575,7 @@ defmodule ExAgent.FallbackModelTest do
       assert_received {:attempt, "primary", _}
       assert_received {:attempt, "backup", timeout} when timeout > 0 and timeout <= 1_000
       refute_received {:attempt, _, _}
-      assert_received {[:exagent, :model, :retry], ^ref, %{delay: 0}, %{fallback: true}}
+      assert_received {[:exagent, :model, :retry], ^ref, %{delay_ms: 0}, %{fallback: true}}
     end
 
     test "a backup whose preflight exhausts the deadline is never called (#{mode})" do
@@ -633,8 +635,8 @@ defmodule ExAgent.FallbackModelTest do
     assert System.monotonic_time(:millisecond) - start >= 30
     assert_received :checked_unchanged
     refute_received :checked_unchanged
-    assert_receive {[:exagent, :model, :retry], ^ref, %{delay: 30}, %{fallback: false}}
-    assert_receive {[:exagent, :model, :retry], ^ref, %{delay: 0}, %{fallback: false}}
+    assert_receive {[:exagent, :model, :retry], ^ref, %{delay_ms: 30}, %{fallback: false}}
+    assert_receive {[:exagent, :model, :retry], ^ref, %{delay_ms: 0}, %{fallback: false}}
   end
 
   test "a retry still fits the deadline when its observer has already waited the provider delay" do
@@ -656,7 +658,7 @@ defmodule ExAgent.FallbackModelTest do
     refute_received {:attempt, _, _}
   end
 
-  def wait_on_retry(_event, %{delay: delay}, %{model: name}, {owner, name})
+  def wait_on_retry(_event, %{delay_ms: delay}, %{model: name}, {owner, name})
       when owner == self() do
     send(owner, {:observed_retry, delay})
     Process.sleep(delay)
@@ -674,7 +676,7 @@ defmodule ExAgent.FallbackModelTest do
       assert {:ok, _, _} = request(model, nil, %ModelRequestParameters{deadline: deadline})
       assert_receive {:attempt, "a", _}
       assert_receive {:attempt, "b", _}
-      assert_receive {[:exagent, :model, :retry], ^ref, %{delay: 0}, %{fallback: true}}
+      assert_receive {[:exagent, :model, :retry], ^ref, %{delay_ms: 0}, %{fallback: true}}
       refute_receive {[:exagent, :model, :retry], ^ref, _, _}, 0
     end
   end

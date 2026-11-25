@@ -439,7 +439,7 @@ defmodule ExAgent.Models.Fallback do
 
           ExAgent.Telemetry.execute(
             [:model, :retry],
-            %{attempt: retry + 1, delay: delay},
+            %{attempt: retry + 1, delay_ms: delay},
             %{model: Model.model_name(child), status: reason.status, fallback: next != index}
           )
 

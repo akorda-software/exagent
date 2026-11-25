@@ -9,7 +9,7 @@ defmodule Mix.Tasks.Exagent.Eval do
   `--min-pass-rate` (default 1.0) or, against `--baseline`, the comparison's
   `verdict` is `:regressed` or a shared case regressed significantly (see
   `ExAgent.Eval.Report.compare/2`; `--no-fail-on-regression` disables this
-  gate); 2 for a configuration error, a missing, unreadable or unwritten
+  gate); 2 for a configuration error (including a repeated switch), a missing, unreadable or unwritten
   cassette, a replay miss (also inside an approval, output or grading review)
   or a live model request the replay guard denied.
   """
@@ -31,6 +31,8 @@ defmodule Mix.Tasks.Exagent.Eval do
     fail_on_regression: :boolean,
     format: :string
   ]
+  @parser_switches Enum.map(@switches, fn {key, type} -> {key, [type, :keep]} end)
+
   @impl true
   def run(args) do
     case execute(args) do
@@ -42,9 +44,9 @@ defmodule Mix.Tasks.Exagent.Eval do
   @doc false
   def execute(args) do
     opts =
-      OptionParser.parse!(args, strict: @switches)
+      OptionParser.parse!(args, strict: @parser_switches)
       |> case do
-        {opts, []} -> opts
+        {opts, []} -> ExAgent.Options.validate!(opts, "exagent.eval", Keyword.keys(@switches))
         _ -> raise ArgumentError, "unexpected positional arguments"
       end
 

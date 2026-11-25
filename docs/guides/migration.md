@@ -14,6 +14,23 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. Once 3.0 writes newer bindings or decision
 formats, keep those records on a compatible reader.
 
+### Job queries, retry measurements and Mix arguments
+
+- In `Jobs.tools/2` replace `max_wait: 30` with `max_wait_seconds: 30`. For
+  applications using an earlier 3.0 candidate, apply the same change to
+  `Jobs.Durable.tools/2` and switch from `Durable.job_status/2` and
+  `Durable.wait_job/3` to `Durable.status/2` and `Durable.wait/3`. Keep the
+  millisecond timeout in direct Elixir calls and the `seconds` argument to the
+  model's `wait_job` tool.
+- Read `measurements.delay_ms` in handlers for `[:exagent, :model, :retry]`.
+  The numeric value is already milliseconds. Error counters classify public
+  run failures such as `tool_requires_deferral` under their own reason. Include
+  those series when comparing historical counts grouped under `other`.
+- Pass each ExAgent switch once to `mix exagent.eval`, `mix exagent.install`
+  and `mix exagent.gen.live Chat`. For example, replace `--repeat 2 --repeat 4`
+  with `--repeat 4` if four attempts were intended. Eval exits with code 2
+  when a switch repeats, including opposite forms of the same boolean flag.
+
 ### Declare Ecto when using schemas
 
 3.0 makes Ecto optional. If you use Ecto schemas for agent output or rely on

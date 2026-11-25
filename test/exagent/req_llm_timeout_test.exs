@@ -71,7 +71,9 @@ defmodule ExAgent.ReqLLMTimeoutTest do
     assert [{:text_delta, "hello"}, {:response, _, _}] = stream_events(model)
     assert Agent.get(first_count, & &1) == 1
     assert Agent.get(backup_count, & &1) == 1
-    assert_receive {[:exagent, :model, :retry], ^ref, %{delay: 0}, %{status: 429, fallback: true}}
+
+    assert_receive {[:exagent, :model, :retry], ^ref, %{delay_ms: 0},
+                    %{status: 429, fallback: true}}
   end
 
   test "503 without a hint retries the same stream with the configured backoff" do
@@ -90,7 +92,7 @@ defmodule ExAgent.ReqLLMTimeoutTest do
     assert [{:text_delta, "hello"}, {:response, _, _}] = stream_events(model)
     assert Agent.get(count, & &1) == 2
 
-    assert_receive {[:exagent, :model, :retry], ^ref, %{delay: delay},
+    assert_receive {[:exagent, :model, :retry], ^ref, %{delay_ms: delay},
                     %{status: 503, fallback: false}}
 
     assert delay in 10..20

@@ -105,6 +105,19 @@ defmodule ExAgent.TelemetryMetricsTest do
              reason: "request_error"
            }
 
+    for reason <- [
+          {:tool_requires_deferral, "private tool"},
+          {:deferral_unsupported, "private tool"},
+          {:tool_admission_timeout, "private tool"},
+          {:workflow_failed, %{"error" => "private"}},
+          {:accounting_unavailable, :output_tokens, :missing},
+          {:invalid_tool_result, "private tool", :invalid_image},
+          :omitted_payload_history
+        ] do
+      diagnostic = ExAgent.ErrorProjection.diagnostic(reason)
+      assert metric.tag_values.(%{reason: diagnostic}) == %{reason: diagnostic.type}
+    end
+
     assert metric.tag_values.(%{reason: %{type: "custom identity"}}) == %{reason: "other"}
   end
 end

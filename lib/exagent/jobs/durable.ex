@@ -248,8 +248,8 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc "Read the authoritative state, bounded result text and Server notice receipt."
-    @spec job_status(t(), String.t()) :: {:ok, map()} | {:error, term()}
-    def job_status(h, id) do
+    @spec status(t(), String.t()) :: {:ok, map()} | {:error, term()}
+    def status(h, id) do
       with {:ok, _} <- expiry(id),
            {:ok, row} <- Storage.read(h, id),
            {:ok, status, record} <- inspect_run(h, row) do
@@ -265,11 +265,11 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc "Poll until completion, an operator boundary or the monotonic wait deadline (milliseconds)."
-    @spec wait_job(t(), String.t(), non_neg_integer()) :: {:ok, map()} | {:error, term()}
-    def wait_job(h, id, ms) do
+    @spec wait(t(), String.t(), non_neg_integer()) :: {:ok, map()} | {:error, term()}
+    def wait(h, id, ms) do
       Options.check!(
         is_integer(ms) and ms in 0..4_294_962_295,
-        "Jobs.Durable.wait_job",
+        "Jobs.Durable.wait",
         :timeout,
         "0 to 4294962295 milliseconds"
       )
@@ -278,7 +278,7 @@ if Code.ensure_loaded?(Oban) do
     end
 
     defp poll(h, id, deadline) do
-      result = job_status(h, id)
+      result = status(h, id)
       remaining = deadline - System.monotonic_time(:millisecond)
 
       if match?(
@@ -292,10 +292,10 @@ if Code.ensure_loaded?(Oban) do
       end
     end
 
-    @doc "Build tenant-scoped job_status and wait_job tools. :max_wait is in seconds."
+    @doc "Build tenant-scoped job_status and wait_job tools. `:max_wait_seconds` caps one model wait (default 60)."
     @spec tools(t(), keyword()) :: [ExAgent.Tool.t()]
     def tools(h, opts \\ []),
-      do: Jobs.query_tools(&report(job_status(h, &1)), &report(wait_job(h, &1, &2)), opts)
+      do: Jobs.query_tools(&report(status(h, &1)), &report(wait(h, &1, &2)), opts)
 
     defp report({:ok, job}),
       do: %{

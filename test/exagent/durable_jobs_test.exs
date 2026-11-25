@@ -61,8 +61,20 @@ defmodule ExAgent.DurableJobsTest do
 
     id = Durable.new_id()
     refute id == Durable.new_id()
-    assert {:error, :invalid_record_key} = Durable.job_status(nil, "bad")
+    assert {:error, :invalid_record_key} = Durable.status(nil, "bad")
+    assert {:error, :invalid_record_key} = Durable.wait(nil, "bad", 0)
+    assert_raise ArgumentError, fn -> Durable.wait(nil, "bad", -1) end
     assert {:error, :invalid_record_key} = Durable.wake(nil, "job_bad")
+  end
+
+  test "both job tool sets express the wait cap in model-facing seconds" do
+    for module <- [ExAgent.Jobs, Durable] do
+      [status, wait | _] = module.tools(nil, max_wait_seconds: 2)
+      assert {status.name, wait.name} == {"job_status", "wait_job"}
+      assert wait.timeout == 7_000
+      assert wait.parameters_json_schema["properties"]["seconds"]["maximum"] == 2
+      assert_raise ArgumentError, fn -> module.tools(nil, max_wait: 2) end
+    end
   end
 
   describe "PostgreSQL delivery" do
@@ -131,7 +143,7 @@ defmodule ExAgent.DurableJobsTest do
       assert {:error, :conflict} =
                Durable.start(c.h, id, @ref, "private", active_time_limit_ms: 100)
 
-      assert {:ok, %{status: :queued}} = Durable.wait_job(c.h, id, 0)
+      assert {:ok, %{status: :queued}} = Durable.wait(c.h, id, 0)
 
       assert [[%{"namespace" => _, "job_id" => ^id} = args]] =
                TestRepo.query!(
@@ -143,23 +155,23 @@ defmodule ExAgent.DurableJobsTest do
 
       stop_supervised!(@oban)
       start_supervised!({Oban, c.oban_opts}, id: @oban)
-      waiter = Task.async(fn -> Durable.wait_job(c.h, id, 10_000) end)
+      waiter = Task.async(fn -> Durable.wait(c.h, id, 10_000) end)
       assert %{success: 1} = drain()
       assert {:ok, %{status: :succeeded, result: "done"}} = Task.await(waiter)
       assert_receive :effect
       assert_receive :notified
       assert_receive :resolved
-      assert {:ok, %{notification: "admitted"}} = Durable.job_status(c.h, id)
+      assert {:ok, %{notification: "admitted"}} = Durable.status(c.h, id)
       {:ok, ^id} = Durable.wake(c.h, id)
       assert %{success: 1} = drain()
       refute_received :resolved
       refute_received :effect
       refute_received :notified
-      [status, wait] = Durable.tools(c.h, max_wait: 1)
+      [status, wait] = Durable.tools(c.h, max_wait_seconds: 1)
       assert status.name == "job_status" and wait.name == "wait_job"
       assert %{"result" => "done"} = wait.call.(%{"job_id" => id, "seconds" => 1})
       other = Durable.new(Worker, "another-tenant", oban: @oban)
-      assert {:error, :not_found} = Durable.job_status(other, id)
+      assert {:error, :not_found} = Durable.status(other, id)
     end
 
     test "an unconfirmed external effect requires C7 reconciliation and never reruns", c do
@@ -168,7 +180,7 @@ defmodule ExAgent.DurableJobsTest do
       assert {:ok, ^id} = Durable.start(c.h, id, @ref, "pay")
       assert %{success: 1} = drain()
       assert_receive :effect
-      assert {:ok, %{status: :recovery_required}} = Durable.wait_job(c.h, id, 500)
+      assert {:ok, %{status: :recovery_required}} = Durable.wait(c.h, id, 500)
       assert {:ok, ^id} = Durable.wake(c.h, id)
       assert %{success: 1} = drain()
       refute_received :effect
@@ -191,7 +203,7 @@ defmodule ExAgent.DurableJobsTest do
 
       assert {:ok, ^id} = Durable.wake(c.h, id)
       assert %{success: 1} = drain()
-      assert {:ok, %{result: "done", status: :succeeded}} = Durable.job_status(c.h, id)
+      assert {:ok, %{result: "done", status: :succeeded}} = Durable.status(c.h, id)
       refute_received :effect
     end
 
@@ -213,7 +225,7 @@ defmodule ExAgent.DurableJobsTest do
       )
 
       assert :ok = Worker.perform(job)
-      assert {:ok, %{status: :recovery_required}} = Durable.job_status(c.h, id)
+      assert {:ok, %{status: :recovery_required}} = Durable.status(c.h, id)
 
       assert {:ok, %{status: :uncertain}} =
                Continuation.recover(store, id,
@@ -233,7 +245,7 @@ defmodule ExAgent.DurableJobsTest do
       id = Durable.new_id()
       assert {:ok, ^id} = Durable.start(c.h, id, @ref, "review", active_time_limit_ms: 15_000)
       drain()
-      assert {:ok, %{status: :pending}} = Durable.job_status(c.h, id)
+      assert {:ok, %{status: :pending}} = Durable.status(c.h, id)
       refute_received :effect
       store = Durable.store(c.h)
       {:ok, run} = Continuation.get(store, id)
@@ -248,7 +260,7 @@ defmodule ExAgent.DurableJobsTest do
 
       {:ok, ^id} = Durable.wake(c.h, id)
       drain()
-      assert {:ok, %{status: :succeeded, result: "done"}} = Durable.job_status(c.h, id)
+      assert {:ok, %{status: :succeeded, result: "done"}} = Durable.status(c.h, id)
       assert_receive :effect
       refute_received :effect
     end
@@ -260,7 +272,7 @@ defmodule ExAgent.DurableJobsTest do
       assert_receive :effect
       {:ok, %{effects: effects}} = Continuation.get(Durable.store(c.h), id)
       assert Enum.count(effects, &(&1.kind == :model)) == 1
-      assert {:ok, %{status: status}} = Durable.job_status(c.h, id)
+      assert {:ok, %{status: status}} = Durable.status(c.h, id)
       assert status in [:blocked, :running, :recovery_required]
       {:ok, ^id} = Durable.wake(c.h, id)
       drain()
@@ -274,7 +286,7 @@ defmodule ExAgent.DurableJobsTest do
       id = Durable.new_id()
       {:ok, ^id} = Durable.start(c.h, id, @ref, "{}")
       assert %{success: 1} = drain()
-      assert {:ok, %{status: :succeeded, result: text}} = Durable.job_status(c.h, id)
+      assert {:ok, %{status: :succeeded, result: text}} = Durable.status(c.h, id)
       assert Jason.decode!(text) == %{"status" => "succeeded", "content" => "confirmed"}
       assert_received :effect
       {:ok, ^id} = Durable.wake(c.h, id)
@@ -283,7 +295,7 @@ defmodule ExAgent.DurableJobsTest do
       invalid = Durable.new_id()
       {:ok, ^invalid} = Durable.start(c.h, invalid, @ref, "[1, 2]")
       drain()
-      assert {:ok, %{status: :failed, result: rejected}} = Durable.job_status(c.h, invalid)
+      assert {:ok, %{status: :failed, result: rejected}} = Durable.status(c.h, invalid)
       assert Jason.decode!(rejected)["status"] == "invalid_arguments"
       refute_received :effect
     end
@@ -298,7 +310,7 @@ defmodule ExAgent.DurableJobsTest do
       )
 
       assert %{success: 1} = drain()
-      assert {:ok, %{status: :recovery_required}} = Durable.job_status(c.h, id)
+      assert {:ok, %{status: :recovery_required}} = Durable.status(c.h, id)
       refute_received :effect
       assert :ok = Durable.retire_start(c.h, id)
       owner = self()
@@ -316,7 +328,7 @@ defmodule ExAgent.DurableJobsTest do
       assert_receive :notice_sent
 
       assert {:ok, %{status: :cancelled, notification: "unconfirmed"}} =
-               Durable.job_status(c.h, id)
+               Durable.status(c.h, id)
 
       {:ok, ^id} = Durable.wake(c.h, id)
       assert %{success: 1} = drain()
@@ -331,12 +343,12 @@ defmodule ExAgent.DurableJobsTest do
       Process.sleep(510)
       assert %{success: 1} = drain()
       refute_received :resolved
-      assert {:ok, %{status: :expired}} = Durable.job_status(c.h, id)
+      assert {:ok, %{status: :expired}} = Durable.status(c.h, id)
       {:ok, ^id} = Durable.wake(c.h, id)
       assert {:ok, 1} = Durable.prune(c.h, id)
       assert %{cancelled: 1} = drain()
       assert {:error, :expired} = Durable.start(c.h, id, @ref, "late")
-      assert {:error, :not_found} = Durable.job_status(c.h, id)
+      assert {:error, :not_found} = Durable.status(c.h, id)
       refute_received :effect
     end
 
@@ -355,7 +367,7 @@ defmodule ExAgent.DurableJobsTest do
                  {:error, :rollback}
                end)
 
-      assert {:error, :not_found} = Durable.job_status(c.h, id)
+      assert {:error, :not_found} = Durable.status(c.h, id)
       assert %{success: 0} = drain()
     end
   end

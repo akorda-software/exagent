@@ -2,12 +2,21 @@ if Code.ensure_loaded?(Igniter) do
   defmodule Mix.Tasks.Exagent.Gen.Live do
     use Igniter.Mix.Task
     @shortdoc "Generate a host-owned Phoenix chat"
+    @moduledoc """
+    Generate the host-owned Phoenix chat after running `mix exagent.install`.
+
+        mix exagent.gen.live Chat
+
+    The required positional argument is the literal `Chat`. Use `--model` to
+    select the agent model, `--scope` to select the host scope module, or
+    `--no-auth` to generate unauthenticated routes.
+    """
     @impl true
     def info(_, _),
       do: %Igniter.Mix.Task.Info{
         group: :exagent,
-        positional: [:name],
-        schema: [model: :string, scope: :string, auth: :boolean]
+        positional: [:Chat],
+        schema: [model: [:string, :keep], scope: [:string, :keep], auth: [:boolean, :keep]]
       }
 
     @impl true
@@ -16,6 +25,7 @@ if Code.ensure_loaded?(Igniter) do
 else
   defmodule Mix.Tasks.Exagent.Gen.Live do
     use Mix.Task
+    @moduledoc "Run `mix exagent.gen.live Chat` after adding the optional Igniter dependency."
     @impl true
     def run(_), do: Mix.raise(~s(Add {:igniter, "~> 0.8", only: [:dev]} and retry.))
   end

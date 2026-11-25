@@ -56,7 +56,7 @@ defmodule ExAgent.Telemetry do
     * `[:exagent, :output, :partial]` counts structured stream previews with
       `%{count: 1}` and metadata `%{mode: :tool | :native | :prompted}`.
     * `[:exagent, :model, :retry]` — emitted by `ExAgent.Models.Fallback` before a retry or
-      fallback; measurements: `%{attempt, delay}`, metadata: `%{model, status, fallback}`
+      fallback; measurements: `%{attempt, delay_ms}`, metadata: `%{model, status, fallback}`
     * `[:exagent, :rate_limiter, :wait | :reject | :cooldown]` — queued attempt,
       refused attempt or received provider cooldown. Measurements include `count: 1`
       and `wait_ms` when known. Metadata contains the configured quota `:key`.
@@ -166,12 +166,28 @@ defmodule ExAgent.Telemetry do
 
     # Custom models and capabilities can return application-defined atoms or
     # exception classes. Never turn them into a new time series per value.
-    @error_types ~w(request_error cancelled deadline_exceeded usage_limit_exceeded
-                    incomplete_response model_request_failed capability_failed guardrail_tripped
-                    retention_limit_exceeded output_validation_failed output_retries_exhausted
-                    max_steps_exceeded tool_execution_failed tool_approval_failed
-                    tool_retries_exhausted continuation_conflict worker_exit unsupported
-                    rate_limited rate_limiter_unavailable)
+    # Top-level diagnostics from the public run failure vocabulary. Reasons inside
+    # RequestError and tool failures belong to their enclosing category.
+    @error_types ~w(
+      invalid_prompt invalid_prompt_part cancelled deadline_exceeded max_steps_exceeded
+      usage_limit_exceeded invalid_usage_limit accounting_unavailable cost_unknown
+      cost_estimator_required estimated_accounting_requires_request_limit concurrency_limit_exceeded
+      rate_limited rate_limiter_unavailable retention_limit_exceeded omitted_payload_history
+      request_error model_request_failed incomplete_response unsupported invalid_model_profile
+      duplicate_tool_call_id invalid_tool_call_id invalid_model_usage invalid_model_response_transform
+      invalid_tool_schema duplicate_tool_name invalid_tool_callable invalid_tool_control
+      invalid_tool_definition tool_execution_failed tool_retries_exhausted tool_approval_failed
+      tool_admission_timeout invalid_tool_result tool_requires_deferral deferral_unsupported
+      invalid_output_schema invalid_output_configuration output_validation_failed
+      output_retries_exhausted output_function_failed output_not_persistable
+      capability_failed guardrail_tripped invalid_continuation_configuration
+      continuation_conflict continuation_not_ready continuation_owner_lost
+      continuation_model_binding_changed continuation_output_changed continuation_definition_changed
+      continuation_child_descriptor_required continuation_delegation_definition_missing
+      model_continuation_preflight_required invalid_model_continuation_preflight
+      invalid_delegation_definition composition_definition_changed workflow_failed
+      worker_exit execution_failed
+    )
     defp error_tags(%{reason: %{type: type}}) when type in @error_types, do: %{reason: type}
     defp error_tags(_), do: %{reason: "other"}
   end

@@ -644,7 +644,8 @@ agent = ExAgent.new(model: model, tools: [research, crawl | ExAgent.Jobs.tools(M
 
 `Jobs.background/2` wraps a tool; set `takes_ctx: true` when its callback
 receives the run context. `Jobs.tools/2` adds `job_status`, `wait_job` and
-`cancel_job` for the model. With `notify_server/2`, a finished job sends its
+`cancel_job` for the model. Set `max_wait_seconds: 15` to cap each model wait
+at 15 seconds. Host calls to `Jobs.wait/3` take milliseconds. With `notify_server/2`, a finished job sends its
 result to the Server conversation as a runtime message, which starts a new turn
 through the ordinary queue with the job ID as its `request_id`. A live
 `wait_job` caller that receives the result first suppresses the notification.

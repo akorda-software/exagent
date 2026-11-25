@@ -334,6 +334,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- Replace `max_wait: n` in `Jobs.tools/2` and `Jobs.Durable.tools/2` with
+  `max_wait_seconds: n`. The model still calls `job_status` and `wait_job`
+  with the same schemas. In earlier 3.0 candidates, rename Elixir calls to
+  `Durable.job_status/2` and `Durable.wait_job/3` to `Durable.status/2` and
+  `Durable.wait/3`. Direct waits take milliseconds.
+- Fallback retry handlers now read `delay_ms` in place of `delay` (same
+  millisecond value). Metric reporters give known run failures such as
+  `tool_requires_deferral` and `deferral_unsupported` distinct series.
+  Update dashboard filters that previously counted these under `other`.
+
 - `Event.strip_content/1` now returns empty envelope metadata for every event
   type. Migrate external consumers that need trusted host fields to
   `Event.strip_content(event, metadata_keys: [:region, "release"])`. Keys match
@@ -499,6 +509,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fresh `EXAGENT_DEMO_DIR`: directories from the earlier demo are refused.
 
 ### Generated chat and evaluation
+
+- Supply each ExAgent switch once in Eval, the installer and the chat
+  generator. Repeated switches to `mix exagent.eval` exit with code 2 before
+  suite discovery. The generator's help shows `mix exagent.gen.live Chat`.
 
 - Use `Fixture.open(path, tool_stubs: stubs)` or
   `ExAgent.Testing.with_tool_stubs(fixture, stubs)` to require per-run substitutes

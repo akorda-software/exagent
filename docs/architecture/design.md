@@ -663,7 +663,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Estado: adopta el `RequestError.model` válido de cada candidato, y el error del grupo lleva el grupo actualizado o nil. Un éxito malformado da `RequestError{provider: :fallback, reason: {:invalid_model_result, r}}`.
 - Uso: si un intento despachado anterior falló sin informar de uso, el uso de la respuesta (o del parcial) se marca `partial`.
 - `profile` es la intersección de los perfiles, y `normalized` contamina al grupo. `model_name/1` y `system/1` informan del primer candidato.
-- Emite `[:exagent, :model, :retry]` (`%{attempt, delay}`; `%{model, status, fallback}`) antes de la espera.
+- Emite `[:exagent, :model, :retry]` (`%{attempt, delay_ms}`; `%{model, status, fallback}`) antes de la espera.
 - Al agotar los candidatos devuelve el último error despachado (con status y Retry-After) o, si no hubo despacho, el primer mismatch. Si el plazo vence sin despacho: `RequestError{provider: :fallback, reason: {:timeout, :total}}`.
 
 *Models.Test.*
@@ -1354,7 +1354,8 @@ transacción en el Repo PostgreSQL. La ejecución tiene ID, caducidad y presupue
 propios. Cada entrega lee el recibo y C7. Solo una reserva SQL puede iniciar
 un registro ausente; la creación exige también la valla `:absent`. La salida
 acotada se confirma con el terminal C7. El envío al Server tiene su propia
-reserva, porque un acuse perdido puede ocultar un turno ya admitido.
+reserva, porque un acuse perdido puede ocultar un turno ya admitido. `Durable.status/2` y
+`Durable.wait/3` consultan el estado confirmado. La espera directa usa milisegundos.
 
 *Jobs.* `start_link(name:, max_running: 8, max_finished: 256, max_result_bytes: 65_536 (≥256), timeout: 900_000)`.
 `start(jobs, name, fun/0, notify: fn job -> _ end, timeout:)` devuelve `{:ok, Job}` o
@@ -1363,7 +1364,7 @@ reserva, porque un acuse perdido puede ocultar un turno ya admitido.
 `{:ok, Job}` o `{:error, :not_found | :unavailable | :result_unconfirmed}`. `list/1` y
 `list(jobs, status:, limit:)` devuelven `{:ok, [Job]}` o `{:error, :unavailable}`; una petición
 desconocida recibe `{:error, :unsupported_request}`. Tools: `background(tool, jobs:, notify: fn job, ctx -> _ end, timeout:)`,
-`agent_tool(jobs:, name:, description:, agent:, run_opts:, notify:, timeout:)` y `tools(jobs, max_wait: 60)`,
+`agent_tool(jobs:, name:, description:, agent:, run_opts:, notify:, timeout:)` y `tools(jobs, max_wait_seconds: 60)`,
 que añade `job_status`, `wait_job` y `cancel_job`. Las tools de envío devuelven
 `"running" | "not_started" | "unknown"` (los dos extremos con `job_id`). `notify_server(server, job)`
 devuelve `:ok`, `{:error, :job_running}`, un error de admisión del Server o
@@ -1440,7 +1441,7 @@ unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unkno
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
 - `Fixture.open/2` con `:tool_stubs` vincula callbacks por nombre al árbol de ejecución. Se eligen tras validar argumentos y permisos, antes del intent. Una delegación durable exige `:delegate` y ejecuta el hijo del binding de prueba. La política raíz C7 incluye la huella del inventario y de la referencia de política del host. En la reanudación se vuelve a suministrar la fixture.
-- `mix exagent.eval` sale con 2 ante cassette ausente, ilegible o no escrita, miss anidado o rechazos del guard (`Fixture.denials/0`); con 1 solo por el gate. El informe acota cada `reason` a 2 KiB (`reasons: false` lo omite) y `from_json/1` lee con tablas explícitas, sin átomos previos.
+- `mix exagent.eval` sale con 2 ante una opción repetida, cassette ausente, ilegible o no escrita, miss anidado o rechazos del guard (`Fixture.denials/0`); con 1 solo por el gate. El informe acota cada `reason` a 2 KiB (`reasons: false` lo omite) y `from_json/1` lee con tablas explícitas, sin átomos previos.
 - En `tool_called`, si se omitieron partes de la respuesta, la cuenta es una cota inferior y un resultado indecidible es un error de calificación. `:status` empareja las llamadas por ID dentro del lote y cada parte de usuario cierra el lote.
 - Una cobertura desconocida no equivale a cero. Tokens, peticiones y llamadas a herramientas llevan cobertura propia.
 - El uso del grading va en `grading`, fuera de los totales del target. Un evaluador con `:model` que no reporta uso, lanza o agota `:evaluator_timeout` deja su parte desconocida; uno sin `:model` que no reporta nada cuenta como sin uso. `judge/1` reporta cada revisión, también el recordatorio de formato y la fallida, y su agente se llama `"exagent.eval.judge"` en telemetría y trazas.
@@ -1685,6 +1686,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Cambiar el orden interno del historial exigiría materializar listas para modelos y hooks. Acumular los totales por inserción cambiaría el orden de suma de importes de coma flotante.
 - **Impacto y migración.** Cambio interno sin migración de datos ni de API.
 - **Evidencia.** `run_load_test.exs` comprueba las dos rutas al siguiente paso, los binarios del ledger y el número de proyecciones. La sonda incluye runs largos, carga concurrente, consumidores lentos y Frame3 con ETS.
+
+### 2026-11-25 — Consultas de Jobs y unidad de espera
+
+- **Problema.** Un consumidor tenía que cambiar de verbo para consultar Oban, y `max_wait: 2` producía una espera de dos segundos aunque ambas esperas Elixir reciben milisegundos.
+- **Decisión.** Ambos módulos exponen `status/2` y `wait/3`. El límite de la tool es `:max_wait_seconds` y corresponde directamente al máximo entero de su argumento JSON `seconds`.
+- **Alternativas.** Un límite en ms exigiría redondear al construir el esquema. Los alias conservarían dos grafías para la misma lectura.
+- **Impacto y migración.** Sustituir los nombres y la opción manteniendo los valores. Los nombres de tools y sus esquemas, los recibos Oban y los registros C7 conservan su representación.
+- **Evidencia.** `jobs_test.exs` y `durable_jobs_test.exs` comprueban los nombres, el timeout con margen y los límites. La receta usa las claves de texto que el modelo de la tool ya extrae del JSON.
+
+### 2026-11-25 — Unidades de reintento y categorías de error en telemetría
+
+- **Problema.** El handler de reintento recibía `delay` en ms frente a `wait_ms` del limitador. El contador asignaba a `other` causas públicas como el rechazo de deferral previo al efecto.
+- **Decisión.** Fallback emite `delay_ms`. Los contadores de excepciones admiten un conjunto explícito de categorías de run, con una serie distinta para `tool_requires_deferral` y `deferral_unsupported`.
+- **Alternativas.** Duplicar la medida mantendría la ambigüedad. Etiquetar cualquier razón permitiría crear series por identidad de aplicación.
+- **Impacto y migración.** Renombrar la clave al consumir el evento y revisar filtros históricos de `other`. El valor sigue en milisegundos y las duraciones de eventos usan unidades nativas.
+- **Evidencia.** `fallback_model_test.exs` y `req_llm_timeout_test.exs` observan el evento real. `telemetry_metrics_test.exs` verifica las etiquetas y el agrupamiento de causas ajenas.
+
+### 2026-11-25 — Opciones singulares y ayuda de las tasks Mix
+
+- **Problema.** Eval aplicaba el último `--repeat` repetido, al igual que el instalador con `--repo` y el generador con `--auth --no-auth`. La ayuda pedía un nombre libre pese a que el único chat admitido es `Chat`.
+- **Decisión.** Rechazar opciones ExAgent repetidas antes de descubrir suites o generar código, como ya hacía Doctor. La ayuda y el error de argumento ausente muestran el literal `Chat`.
+- **Alternativas.** Aceptar la última aparición permite sobrescribir por accidente el modo de evaluación o la autenticación del chat.
+- **Impacto y migración.** Pasar cada opción una vez, incluida su negación. Eval devuelve el código de configuración 2. Invocar el generador con `mix exagent.gen.live Chat`.
+- **Evidencia.** `eval_fixture_test.exs` compara con una suite reproducible y `exagent_install_test.exs` comprueba ambas tasks Igniter y la ayuda.
 
 ### 2026-11-25 — Rechazo del perfil Bedrock Converse con tools
 
