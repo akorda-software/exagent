@@ -226,6 +226,25 @@ defmodule ExAgent.Store.PostgresTest do
   end
 
   describe "Postgres — save / load / delete" do
+    test "deletes a valid snapshot with escaped NUL data without exposing it to SQL observers" do
+      id = unique_id("pg_delete")
+      on_exit(fn -> Store.delete_agent_snapshot(@store, id) end)
+      marker = "synthetic-snapshot-value"
+      snapshot = Snapshot.new(agent_id: id, metadata: %{"example" => marker <> <<0>>})
+      assert :ok = Store.save_agent_snapshot(@store, snapshot)
+      assert {:ok, ^snapshot} = Store.load_agent_snapshot(@store, id)
+
+      handler = {__MODULE__, make_ref()}
+      event = @repo.config()[:telemetry_prefix] ++ [:query]
+      :ok = :telemetry.attach(handler, event, &__MODULE__.observe_query/4, self())
+      on_exit(fn -> :telemetry.detach(handler) end)
+
+      assert :ok = Store.delete_agent_snapshot(@store, id)
+      assert :ok = Store.delete_agent_snapshot(@store, id)
+      assert {:error, :not_found} = Store.load_agent_snapshot(@store, id)
+      refute_received {:snapshot_delete_query, _}
+    end
+
     test "round-trips a snapshot keyed by agent_id" do
       id = unique_id("pg_rt")
       on_exit(fn -> Store.delete_agent_snapshot(@store, id) end)
@@ -316,6 +335,11 @@ defmodule ExAgent.Store.PostgresTest do
       assert {:error, :not_found} = Store.load_agent_snapshot(@store, id)
     end
   end
+
+  def observe_query(_event, _measurements, %{query: "DELETE FROM " <> _} = metadata, owner),
+    do: send(owner, {:snapshot_delete_query, metadata})
+
+  def observe_query(_, _, _, _), do: :ok
 
   describe "Server rehydration via Postgres" do
     test "a killed supervised agent restarts with its history intact" do

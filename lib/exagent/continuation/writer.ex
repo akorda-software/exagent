@@ -27,7 +27,8 @@ defmodule ExAgent.Continuation.Writer do
                  lease_ms deadline_at active_time_limit_ms max_checkpoint_bytes
                  rehydrate_tools)a
   # Set by ExAgent.Server for the runs it owns; its `:continuation` option rejects them.
-  @runtime_keys ~w(on_writer on_snapshot_fence snapshot_fence request_id snapshot_base_usage snapshot_metadata job_result)a
+  @runtime_keys ~w(on_writer on_snapshot_fence snapshot_fence request_id snapshot_base_usage
+                   snapshot_metadata snapshot_output_guarded job_result)a
 
   def config(nil), do: {:ok, nil}
 
@@ -95,7 +96,8 @@ defmodule ExAgent.Continuation.Writer do
       config[:job_result] in [nil, true] and
       (is_nil(config[:request_id]) or Record.text?(config[:request_id])) and
       (is_nil(config[:snapshot_base_usage]) or match?(%Usage{}, config[:snapshot_base_usage])) and
-      (is_nil(config[:snapshot_metadata]) or is_map(config[:snapshot_metadata]))
+      (is_nil(config[:snapshot_metadata]) or is_map(config[:snapshot_metadata])) and
+      config[:snapshot_output_guarded] in [nil, true, false]
   end
 
   defp valid_fence?(nil), do: true
@@ -2970,7 +2972,8 @@ defmodule ExAgent.Continuation.Writer do
       history: run.messages,
       usage: usage,
       revision: Map.get(progress, "snapshot_revision_base", 0) + run.run_step,
-      metadata: Map.get(s.config, :snapshot_metadata, %{})
+      metadata: Map.get(s.config, :snapshot_metadata, %{}),
+      output_guarded: s.config[:snapshot_output_guarded]
     )
     |> Record.snapshot_data()
   end

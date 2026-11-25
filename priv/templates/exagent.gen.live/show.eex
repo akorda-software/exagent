@@ -98,8 +98,7 @@ defmodule <%= @web %>.ChatLive.Show do
     end
   end
 
-  # The owner flags agents with output validators, functions or guardrails.
-  # Their candidate text is private even when replayed during reconnect.
+  # The history page tells us whether candidate text can appear in the draft.
   defp replay_draft(socket, %{output_guarded?: false, status: :running} = page) do
     case Server.events_since(socket.assigns.server, nil) do
       {:ok, %{items: events}} ->
@@ -107,7 +106,7 @@ defmodule <%= @web %>.ChatLive.Show do
         |> Enum.reduce(socket, fn
           event, acc when not root_event?(event) -> acc
           %Event{type: :text_delta, payload: %{text: text}}, acc when is_binary(text) -> update(acc, :draft, &(&1 <> text))
-          %Event{type: t}, acc when t in [:run_started, :run_finished, :run_failed, :run_paused] -> assign(acc, :draft, "")
+          %Event{type: t}, acc when t in [:run_started, :run_finished, :run_failed, :run_paused, :server_request_cancelled] -> assign(acc, :draft, "")
           _, acc -> acc
         end)
       _ -> socket
@@ -135,7 +134,7 @@ defmodule <%= @web %>.ChatLive.Show do
         %Event{type: :run_started} -> assign(socket, busy?: true, draft: "")
         %Event{type: :text_delta, payload: %{text: text}} when socket.assigns.guarded? == false and is_binary(text) -> update(socket, :draft, &(&1 <> text))
         %Event{type: :text_delta} -> assign(socket, :busy?, true)
-        %Event{type: t} when t in [:run_finished, :run_paused, :run_failed] -> socket |> assign(draft: "", busy?: false) |> history(:latest) |> pending()
+        %Event{type: t} when t in [:run_finished, :run_paused, :run_failed, :server_request_cancelled] -> socket |> assign(draft: "", busy?: false) |> history(:latest) |> pending()
         _ -> socket
       end
       {:noreply, socket}

@@ -704,7 +704,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - El target, el modo y el routing de la continuación deben coincidir, salvo con `:portable`, que descarta reasoning, firmas y metadatos. Sin esta comprobación se reenviarían firmas a otro destino.
 - El binding estático pre-IO de endpoint efectivo, ruta y modo cubre el primer POST incierto, que aún no tiene respuesta que lo identifique.
 - `max_retries: 0` en el backend mantiene exactos los contadores host y deja en Fallback la decisión de reintentar.
-- Ownership del IO: handshake antes del IO, worker enlazado, guardian que monitoriza al owner, `completed_at < deadline`, cierre del StreamResponse en halt, excepción, timeout o muerte del owner, y shutdown de 100 ms seguido de kill. El TimeoutBudget nolink de stock deja sockets huérfanos.
+- Ownership del IO: handshake antes del IO, worker enlazado, guardian que monitoriza al owner, `completed_at < deadline` y cierre del StreamResponse en halt, excepción, timeout o muerte del owner. Si el productor atrapa la salida de 100 ms, el guardian lo suspende, detiene su StreamServer enlazado con `:shutdown` y después fuerza el cierre del productor. El StreamServer que supera su gracia de 100 ms recibe un kill directo. El TimeoutBudget nolink de stock deja sockets huérfanos.
 - Una vista y una interacción por enumeración. Los deltas son provisionales: solo el terminal validado autoriza tools u output.
 - Límites postdecode del stream: 4096 chunks, 64 KiB por chunk y 1 MiB en total (`external_size`), con una delta sin ACK. No hay cota predecode ni backpressure de extremo a extremo.
 - Unos `provider_options` por defecto no vacíos (en la config de la app o en `extra`) rechazan con `{:unsupported_options, :provider_defaults}`: eludirían la allowlist y el binding.
@@ -744,7 +744,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - `:portable` no adopta tool calls de un historial sin codec (custom o Test).
 - El binding comprueba las URLs configuradas, no DNS, proxies ni transportes custom. El texto sin perfil no tiene binding.
 - Con `:enabled`, la compactación puede invalidar firmas. ReqLLM nunca alcanza la calidad `reported`.
-- Test no cubre native, eventos de usage, thinking ni tool_call_deltas.
+- Test simula usage, thinking y deltas de tools con eventos normalizados. Un
+  snapshot de uso totalmente desconocido conserva el error sin parcial si el
+  guion no trae otra evidencia. El transporte y la decodificación se prueban en el adaptador.
 
 ## 7. Runtime con estado, eventos y observabilidad
 
@@ -769,10 +771,12 @@ Historial y replay guardan porciones de binario desacopladas del original. El
 borrador solo incorpora deltas con ID de run igual al de raíz y sin padre. El
 valor estructurado aceptado se codifica con el adaptador de salida y cuenta por
 sus bytes JSON en la caché.
-La revisión local cambia al reemplazar el prefijo, reiniciar o resetear. Un
-guardrail de salida, un validador o una función de salida en cualquier rama
-activa `output_guarded?` para todo el agente. La vista muestra progreso hasta
-el éxito y después presenta el valor aceptado. Si pierde el ACK de admisión, conserva el request_id
+La revisión local cambia al reemplazar el prefijo, reiniciar, resetear o
+publicar una fila al confirmar un snapshot antes fallido. Toda salida
+estructurada, un guardrail de salida o un validador activa
+`output_guarded?`. La vista muestra progreso hasta el éxito y después
+presenta el valor aceptado. La cancelación del run raíz limpia el borrador,
+el progreso y refresca la vista. Si pierde el ACK de admisión, conserva el request_id
 y bloquea otro envío hasta recibir un evento de esa petición, conversación y
 emisor. Se suscribe al topic del id canónico de la fila, no al parámetro de la
 URL. Denegar sin motivo registra el mensaje por defecto. El instalador arranca
@@ -826,6 +830,10 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 **Módulos.**
 - `ExAgent.Server`: GenServer dueño de historia, modelo, uso acumulado y cola volátil. Los runs se ejecutan en tareas propias.
 - `ExAgent.Server.Snapshot`: checkpoint JSON v4 de la conversación, con lectores v1–v3.
+  `output_guarded` guarda la política de presentación. Restaurar un historial
+  protegido o sin política registrada mantiene oculta la respuesta bruta
+  incluso si cambia la definición. Reset limpia esa procedencia. Los valores
+  aceptados se conservan en la caché local del dueño.
 - `ExAgent.Session`: único escritor de `shared_state` y del roster. El orden de turnos lo delega en un `TurnPolicy`.
 - `Session.Participant`, `Session.TurnPolicy` (+ RoundRobin, Initiative, SupervisorPolicy), `Session.SharedState`
   (handle en `deps` para proponer cambios), `Session.StateCodec`, `Session.Snapshot` (v2; v3 con bindings).
@@ -1083,7 +1091,10 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `ExAgent.Store.ETS`: un GenServer propietario de una tabla `ordered_set` serializa las mutaciones. Es efímero (`durability: :ephemeral`). Un tid sin propietario solo admite snapshots mediante un CAS limitado.
 - `ExAgent.Store.Postgres`: una tabla (`key text PK, data text, updated_at`) que crea `migrate/2`. Las migraciones Ecto del host pueden ejecutar la DDL fija de `migration_sql(:up | :down, version: 1)`. Transacción con `FOR UPDATE` y el reloj de SQL. `durability: :durable`.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
-- `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén y namespace. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. Cada lectura trae como máximo el límite más una cabecera.
+- `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén y namespace. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. La página sin ámbito recorre dos rangos de ese índice a los lados del prefijo reservado. Cada lectura trae como máximo el límite más una cabecera.
+- El borrado de snapshots en PostgreSQL valida el cuerpo de texto bajo bloqueo
+  y condiciona el DELETE a ese mismo cuerpo. Las consultas que leen, comparan
+  o borran el cuerpo se ejecutan sin log ni telemetría de Ecto.
 - El inventario de snapshots devuelve `{:ok, snapshots} | {:error, motivo}`. ETS
   y PostgreSQL seleccionan el ámbito antes de leer los datos y comprueban el ID
   físico antes de devolver el lógico. Un registro de continuación válido se
@@ -1113,7 +1124,7 @@ las referencias `definition`, `policy` y `model_ref` (`%{"id", "version"}`),
 Son opcionales `deadline_at`, `active_time_limit_ms`, `max_checkpoint_bytes` (1..8 MiB, por
 defecto 8 MiB) y `rehydrate_tools` (función de aridad 1). El códec tiene exactamente `dump` y `load`.
 Cualquier otra clave o valor devuelve `:invalid_continuation_configuration`; las claves que el Server
-añade a sus propios runs (`on_writer request_id snapshot_base_usage snapshot_metadata`) quedan
+añade a sus propios runs (`on_writer request_id snapshot_base_usage snapshot_metadata snapshot_output_guarded`) quedan
 reservadas y el `:continuation` del Server rechaza además `store` e `id`. Composition/Flow añaden
 `kind: :composition`, `composition` y `on_writer`, y también rechazan claves desconocidas. `require_continuation` exige la capacidad
 `:atomic` y exactamente la durabilidad pedida. Si no, devuelve `:unsupported_store_capability`
@@ -1765,6 +1776,37 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Pedir un encoder por aplicación duplicaría la política de proyección del historial. Generalizar el error del Writer a una tupla afectaría las APIs directas y Jobs.
 - **Impacto y migración.** Leer el objeto de `payload.output` en `:run_finished`. La redacción de eventos sigue limpiando ese campo. Si se parseaba el texto del error de arranque, reconocer el nuevo mensaje o manejar la excepción por su clase. Se conserva el sobre v2 y el formato de C7.
 - **Evidencia.** `server_history_page_test.exs` contrasta el struct, la página y JSON en ambas vías de exportación. `event_test.exs` cubre el límite. `continuation_server_test.exs` verifica los dos diagnósticos. El harness ejecuta las guías y `examples/supervised_approval.exs` offline.
+
+### 2026-11-25 — Cierre del stream sin informe de la petición
+
+- **Problema.** En ReqLLM 1.31 stock, el informe OTP provocado por la muerte con `:killed` del productor enlazado contiene credenciales y mensajes. Ocurre incluso antes de tener el StreamResponse.
+- **Decisión.** Al agotar la gracia del productor, el guardian suspende su ejecución y localiza el StreamServer enlazado mediante su llamada inicial de OTP. Lo detiene con `:shutdown` y espera su salida antes de matar el productor. Si el StreamServer supera su propia gracia, el kill directo evita su callback de error y termina el transporte enlazado.
+- **Alternativas.** Un filtro de Logger dependería de la configuración del host. El cierre vía StreamResponse necesita que la apertura haya terminado. El cambio de orden cubre también la apertura con ReqLLM stock.
+- **Impacto y migración.** El cierre forzado puede consumir una gracia adicional de 100 ms. Las aplicaciones conservan su configuración de Logger. Los fallos internos del backend y el logging explícito tienen sus propias rutas.
+- **Evidencia.** `req_llm_stream_test.exs` comprueba los marcadores sintéticos, los DOWN y la liberación del socket en timeout, caída del dueño antes y durante registro y StreamServer suspendido.
+
+### 2026-11-25 — Procedencia de la vista aceptada y confirmación de snapshots
+
+- **Problema.** La validación implícita de esquema dejaba visible el candidato. El retry de un snapshot fallido confirmaba la historia sin publicar el valor validado, y una definición sin validador podía revelar candidatos de una definición anterior.
+- **Decisión.** Proteger toda salida estructurada. Registrar el booleano opcional `output_guarded` en snapshots v4, también en el Writer de Server. Restaurar con protección si la procedencia es protegida o desconocida. Si un retry confirma el snapshot, publicar el resultado ya validado del `CheckpointError` e invalidar cursores si se actualiza una fila.
+- **Alternativas.** Cambiar la historia canónica alteraría futuras peticiones. Persistir los valores validados extendería su retención. Repetir la validación al restaurar ejecutaría callbacks del host.
+- **Impacto y migración.** Los snapshots anteriores y los registros publicados se leen con el mismo codec. Las páginas ocultan el historial de respuesta sin política registrada. Los clientes recargan el último tramo con `:cursor_expired` y sus chats manejan `:server_request_cancelled` solo para la raíz.
+- **Evidencia.** Pruebas de salida prompted y tool, persistencia ETS/C7, retry del snapshot exacto y cancelación en el LiveView generado.
+
+### 2026-11-25 — Borrado privado y rangos de cabeceras en PostgreSQL
+
+- **Problema.** El DELETE de un snapshot con un NUL escapado falla al convertirlo a JSONB y el error SQL incluye contenido. Una página sin ámbito recorría claves reservadas de todas las conversaciones.
+- **Decisión.** Borrar por texto exacto validado bajo bloqueo mediante consulta privada. Usar dos rangos de índice con colación C y límite por rama en una consulta para la página sin ámbito.
+- **Alternativas.** Ocultar la consulta sin cambiar el predicado conservaría el fallo con el NUL. Filtrar después del seek conservaría el recorrido de claves reservadas.
+- **Impacto y migración.** La migración v2 existente basta. Un alta concurrente no se borra con la validación de una lectura vacía.
+- **Evidencia.** PostgreSQL 17.4 con observador SQL, prueba de registro concurrente y `EXPLAIN (ANALYZE, BUFFERS)` sobre 12.000 claves reservadas.
+
+### 2026-11-25 — Timeouts sin evidencia de uso en guiones
+
+- **Problema.** `usage: :unknown` fabricaba un parcial vacío en un timeout temprano. Fallback trataba ese error de forma distinta al timeout de transporte de ReqLLM.
+- **Decisión.** Emitir el evento de uso desconocido en streaming y conservar un terminal sin parcial cuando el error carece de evidencia. Un parcial explícito o un contador disponible se conserva.
+- **Impacto y migración.** Un guion que requiera un parcial vacío puede declararlo en `RequestError.partial_response`.
+- **Evidencia.** `test_model_stream_test.exs` verifica el error buffered, el salto a la reserva, un contador medido en cero y un parcial explícito.
 
 ### 2026-11-25 — Valor aceptado en la vista pública del Server
 

@@ -32,7 +32,8 @@ suppress further submissions during that wait.
 activating the conversation. On connected mount it attaches to the Server,
 subscribes to the scoped topic and loads the newest 40 positions with a 64 KiB
 items budget. The page carries an event cursor and history revision from that
-same owner. Terminals fetch changes since the previous head. The **Load earlier
+same owner. Root terminals, including `:server_request_cancelled`, clear the
+draft and progress and fetch changes since the previous head. The **Load earlier
 messages** button prepends older rows. A replacement reloads the latest window
 even if the message count stays the same. A Server restart remounts the view.
 
@@ -46,8 +47,8 @@ When `page.output_guarded?` is false, the chat can display and replay provisiona
 text from the root run. It requires a matching run and root ID and an absent parent ID.
 Delegated runs can publish their own candidates via `child_events: :all`.
 Connected and remounted readers skip those events when updating the draft.
-An output guardrail, any output validator, or an output function on any branch
-sets the flag for the whole root run. Both readers see progress during validation
+Structured output, an output guardrail or any output validator sets the flag
+for the whole root run. Both readers see progress during validation
 and retries, then see the accepted value on success. On reconnect, use the
 flag from the mounted page before replaying any deltas. A remount against the
 same owner can display cached finals. After an owner restart, protected

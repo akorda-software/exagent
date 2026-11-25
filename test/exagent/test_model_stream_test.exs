@@ -41,6 +41,44 @@ defmodule ExAgent.TestModelStreamTest do
     end
   end
 
+  test "a buffered timeout with unknown usage takes the same fallback as a bare timeout" do
+    timeout = %RequestError{provider: :test, reason: :timeout, transport: :timeout}
+    params = %ModelRequestParameters{}
+
+    for previews <- [[], [usage: :unknown]] do
+      primary = model(Test.stream(previews, {:error, timeout}))
+
+      assert {:error, %RequestError{reason: :timeout, transport: :timeout, partial_response: nil}} =
+               Model.request(primary, [], nil, params)
+
+      group =
+        Fallback.new(
+          models: [primary, %Test{label: "backup"}],
+          retry_transport: true,
+          max_retries: 0
+        )
+
+      assert {:ok, %{output: "backup"}} =
+               ExAgent.run(ExAgent.new(model: group), "go", stream_text: false)
+    end
+
+    measured = model(Test.stream([usage: known(0, 0)], {:error, timeout}))
+
+    assert {:error, %RequestError{partial_response: %Response{usage: %Usage{input_tokens: 0}}}} =
+             Model.request(measured, [], nil, params)
+
+    partial = Message.new_response([%Part.Text{content: "partial"}])
+
+    explicit =
+      model(Test.stream([usage: :unknown], {:error, %{timeout | partial_response: partial}}))
+
+    assert {:error, %RequestError{partial_response: %Response{} = reported}} =
+             Model.request(explicit, [], nil, params)
+
+    assert Response.text(reported) == "partial"
+    assert %Usage{input_tokens: nil, output_tokens: nil} = reported.usage
+  end
+
   test "a committed stream keeps its chunks and unknown usage on a late retryable failure" do
     script =
       Test.stream([text_delta: "ca", text_delta: "fé", usage: :unknown], {:error, unavailable()})

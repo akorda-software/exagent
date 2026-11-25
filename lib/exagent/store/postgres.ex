@@ -129,29 +129,37 @@ defmodule ExAgent.Store.Postgres do
   def list_agent_headers(config, namespace, after_key, count) when count in 1..101 do
     {repo, table} = conf(config)
     prefix = agent_key(RuntimeIdentity.namespace_prefix(namespace) || "")
-    # The physical prefix is ASCII. Its byte successor bounds the whole range
-    # under C collation, including encoded namespaces with LIKE metacharacters.
-    upper = binary_part(prefix, 0, byte_size(prefix) - 1) <> <<:binary.last(prefix) + 1>>
 
     {op, lower} =
       if is_nil(after_key) or agent_key(after_key) < prefix,
         do: {">=", prefix},
         else: {">", agent_key(after_key)}
 
-    {filter, params} =
-      if is_nil(namespace) do
-        {~s|AND left(key, length($4)) COLLATE "C" <> $4|,
-         [lower, upper, count, agent_key(RuntimeIdentity.reserved_prefix())]}
-      else
-        {"", [lower, upper, count]}
-      end
-
-    sql = """
-    SELECT key, snapshot_revision, updated_at FROM #{table}
+    range = """
+    SELECT key COLLATE "C" AS key, snapshot_revision, updated_at FROM #{table}
     WHERE snapshot_revision IS NOT NULL AND key COLLATE "C" #{op} $1
-      AND key COLLATE "C" < $2 #{filter}
-    ORDER BY key COLLATE "C" LIMIT $3
+      AND key COLLATE "C" < $2
     """
+
+    params = [lower, prefix_upper(prefix), count]
+    order = "ORDER BY key LIMIT $3"
+
+    {sql, params} =
+      if is_nil(namespace) do
+        reserved = agent_key(RuntimeIdentity.reserved_prefix())
+
+        # Each branch can stop at the index bound or its own page limit.
+        sql = """
+        (#{range} AND key COLLATE "C" < $4 #{order})
+        UNION ALL
+        (#{range} AND key COLLATE "C" >= $5 #{order})
+        #{order}
+        """
+
+        {sql, params ++ [reserved, prefix_upper(reserved)]}
+      else
+        {range <> order, params}
+      end
 
     with {:ok, %{rows: rows}} <- private_query(repo, sql, params) do
       ExAgent.Store.Inventory.collect(rows, fn
@@ -169,6 +177,11 @@ defmodule ExAgent.Store.Postgres do
       _ -> {:error, :invalid_store_return}
     end
   end
+
+  # Physical prefixes are ASCII. Their byte successors bound each range under
+  # C collation, including encoded namespaces with LIKE metacharacters.
+  defp prefix_upper(prefix),
+    do: binary_part(prefix, 0, byte_size(prefix) - 1) <> <<:binary.last(prefix) + 1>>
 
   @impl true
   def delete_agent_snapshot(config, agent_id) do
@@ -345,21 +358,21 @@ defmodule ExAgent.Store.Postgres do
       with {:ok, binary} <- locked_row(repo, table, key),
            :ok <- Storage.legacy_writable(binary),
            {:ok, %{rows: rows}} <-
-             repo.query(
-               "DELETE FROM #{table} WHERE key = $1 AND NOT (data::jsonb ? 'record_version') RETURNING key",
-               [key]
+             private_query(
+               repo,
+               ~s|DELETE FROM #{table} WHERE key = $1 AND data COLLATE "C" = $2 RETURNING key|,
+               [key, binary]
              ) do
         case rows do
           [[^key]] ->
             {:ok, :ok}
 
           [] ->
-            # An absent row cannot be locked. A record may appear between SELECT
-            # and DELETE; the write predicate protects it, then this read reports
-            # the refusal rather than claiming a successful legacy deletion.
+            # The first read cannot lock an absent row. Only the validated body
+            # qualifies for deletion, so check whether another writer filled it.
             with {:ok, current} <- locked_row(repo, table, key),
                  :ok <- Storage.legacy_writable(current),
-                 do: {:ok, :ok}
+                 do: if(is_nil(current), do: {:ok, :ok}, else: {:error, :superseded})
         end
       end
     end)

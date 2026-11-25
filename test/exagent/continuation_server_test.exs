@@ -181,6 +181,32 @@ defmodule ExAgent.ContinuationServerTest do
     %{store: {Store.ETS, __MODULE__}}
   end
 
+  test "a continuation snapshot preserves the presentation policy under a plain definition", %{
+    store: store
+  } do
+    id = "protected-presentation"
+    namespace = "server-c7"
+    model = %ExAgent.Models.Test{label: "unpublished candidate"}
+
+    protected =
+      ExAgent.new(model: model, output_validators: [fn _, _ -> {:ok, "accepted"} end])
+
+    opts = [agent_id: id, store: store, namespace: namespace, continuation: config()]
+    {:ok, server} = Server.start_link([agent: protected] ++ opts)
+    assert {:ok, %{output: "accepted"}} = Server.chat(server, "first")
+
+    assert {:ok, %{"snapshot" => %{"output_guarded" => true}}} =
+             Store.load_record(Store.scoped(store, namespace), :agent, id)
+
+    assert {:ok, %{items: ["first", "accepted"]}} = Server.history_page(server, projection: :chat)
+    assert :ok = GenServer.stop(server)
+
+    {:ok, restored} = Server.start_link([agent: ExAgent.new(model: model)] ++ opts)
+
+    assert {:ok, %{items: ["first", nil], output_guarded?: true}} =
+             Server.history_page(restored, projection: :chat)
+  end
+
   for admission <- [:after_commit, :racing_create] do
     @admission admission
     test "a superseded Server stops before dispatch (#{admission})", %{store: store} do

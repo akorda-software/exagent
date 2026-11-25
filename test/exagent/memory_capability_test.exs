@@ -1,7 +1,7 @@
 defmodule ExAgent.MemoryCapabilityTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Continuation, Memory, Message, Store}
+  alias ExAgent.{Continuation, Memory, Message, Permissions, RunError, Store, UsageLimits}
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.{Part, Request}
   alias ExAgent.Models.Test, as: TestModel
@@ -16,6 +16,56 @@ defmodule ExAgent.MemoryCapabilityTest do
 
   defp seed(memory, files),
     do: {:ok, _} = Memory.update(memory, "user:1", fn _ -> {:ok, files} end)
+
+  defmodule MemorySpy do
+    def load(owner, scope) do
+      send(owner, {:loaded_memory, scope})
+      {:ok, 1, %{"/memories/note" => "local note"}}
+    end
+
+    def store(owner, _, _, _) do
+      send(owner, :unexpected_write)
+      {:error, :unexpected_write}
+    end
+  end
+
+  test "a memory view reads its scope only after permission and tool-budget admission" do
+    call = %Part.ToolCall{
+      tool_name: "memory",
+      tool_call_id: "read-note",
+      args: %{"command" => "view", "path" => "/memories/note"}
+    }
+
+    model = %TestModel{script: [{:tool_calls, [call]}, "done"]}
+    memory = Memory.capability({MemorySpy, self()}, scope: "private", read_only: true)
+    agent = ExAgent.new(model: model, capabilities: [memory])
+
+    assert {:ok, %{messages: denied}} =
+             ExAgent.run(agent, "check", permissions: Permissions.new!(default: :deny))
+
+    assert %Part.ToolReturn{status: :denied} =
+             Enum.find(Message.parts(denied), &is_struct(&1, Part.ToolReturn))
+
+    refute_received {:loaded_memory, _}
+
+    limited = %{agent | usage_limits: %UsageLimits{tool_calls_limit: 0}}
+
+    assert {:error, %RunError{reason: {:usage_limit_exceeded, :tool_calls, _}}} =
+             ExAgent.run(limited, "check")
+
+    refute_received {:loaded_memory, _}
+
+    assert {:ok, %{messages: accepted, tool_calls: 1, request_count: 2}} =
+             ExAgent.run(agent, "check")
+
+    assert_received {:loaded_memory, "private"}
+
+    [%Part.ToolReturn{content: text}] =
+      Enum.filter(Message.parts(accepted), &is_struct(&1, Part.ToolReturn))
+
+    assert text =~ "local note"
+    refute_received :unexpected_write
+  end
 
   for mode <- [:sync, :stream, :durable, Composition, Flow] do
     @tag mode: mode

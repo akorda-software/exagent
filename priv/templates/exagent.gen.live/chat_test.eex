@@ -89,6 +89,47 @@ defmodule <%= @web %>.ChatLiveTest do
     Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
   end
 
+  for {indicator, guarded?} <- [draft: false, progress: true] do
+    @guarded_cancellation guarded?
+    test "a root cancellation clears the #{indicator} and refreshes the transcript", %{conn: conn, scope: scope} do
+      parent = self()
+      wait = fn ->
+        send(parent, :cancel_draft_ready)
+        receive do
+          :finish -> :ok
+        after
+          5000 -> raise "draft was never cancelled"
+        end
+      end
+      final = ExAgent.Message.new_response([%ExAgent.Message.Part.Text{content: "final"}])
+      request = Test.stream([text_delta: "cancelled draft", await: wait], {:finish, final})
+      validators = if @guarded_cancellation, do: [fn value, _ -> {:ok, value} end], else: []
+      use_test_agent(ExAgent.new(model: %Test{script: [request]}, output_validators: validators))
+      row = Chat.create(scope)
+      :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+      {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+      form(view, "#prompt", prompt: "Stop while streaming") |> render_submit()
+      assert_receive :cancel_draft_ready, 5000
+      assert_receive {:exagent_event, %Event{type: :text_delta, run_id: run_id}}, 5000
+      if @guarded_cancellation do
+        assert has_element?(view, "#progress")
+      else
+        assert has_element?(view, "#draft", "cancelled draft")
+      end
+      server = Conversations.whereis(Agents.Conversations, {row.owner_id, row.id})
+      assert :ok = Server.abort(server)
+      assert_receive {:exagent_event, %Event{type: :server_request_cancelled, run_id: ^run_id, root_run_id: ^run_id, parent_run_id: nil}}, 5000
+      {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}")
+      for chat <- [view, reconnected] do
+        assert has_element?(chat, "#draft:empty")
+        refute has_element?(chat, "#progress")
+        assert has_element?(chat, "#messages p", "Stop while streaming")
+        refute has_element?(chat, "#messages p", "cancelled draft")
+      end
+      Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
+    end
+  end
+
   test "an unacknowledged attachment shows a warning and leaves sending disabled", %{conn: conn, scope: scope} do
     Application.put_env(:<%= @app %>, :chat_model, %Test{})
     row = Chat.create(scope)

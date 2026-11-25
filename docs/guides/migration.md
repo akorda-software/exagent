@@ -187,20 +187,22 @@ Keep pending decisions on their original scoped Store and bindings. Standalone
 jobs can keep using `job_dispatch.ex`. See [Framework integrations](recipes/framework-integrations.md).
 
 The host owns the files the generator writes. If you generated the chat with a
-3.0 pre-release, compare your `ChatLive.Show` and its tests with fresh output
+3.0 pre-release, compare `ChatLive.Show` and its tests with fresh output from
+the same auth variant in a disposable host. Use paged `:chat` reads for mount,
+earlier messages and root terminals, including `:server_request_cancelled`.
+Clear the draft and progress on root cancellation. Render `{:job_notice, notice}`
+as activity. Use `output_guarded?` for progress-only rendering in replay and
+live delivery, including all structured output. Reload the current window
+after `:cursor_expired`, which can also follow a confirmed snapshot retry.
 
-from the same auth variant in a disposable host. Port the paged `:visible_text` reads on mount, older-page requests and terminal
-updates. Use the page's `output_guarded?` flag for progress-only rendering in replay
-and live delivery. It covers validators and output functions as well as output
-guardrails. Keep the same output policy when reopening a conversation. Hosts
-that need accepted finals across owner restarts can persist `result.output`
-on success. Assert
+When preserving snapshots in a custom Store, round-trip the optional
+`output_guarded` field as part of the snapshot. Older snapshots and
+continuations keep their existing format and restore without a rewrite.
+Assistant rows from snapshots without a recorded policy stay hidden in the
+visible projections. Hosts can persist `result.output` on success to retain
+accepted finals across restarts.
 
-from the same auth variant in a disposable host. Port the paged `:chat` reads and
-render `{:job_notice, notice}` as activity on mount, older-page requests and terminal
-updates. Keep the output guard's progress-only branch in replay and live delivery. Assert
-
-that private instructions and reasoning are absent from the DOM after a turn
+Assert that private instructions and reasoning are absent from the DOM after a turn
 and after remount. Handle `{:delivery_unconfirmed, request_id}` in the submit
 handler, keep the ID in the chat URL across reloads and owner changes, display
 it, disable the button and guard repeated submits until

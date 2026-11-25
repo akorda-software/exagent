@@ -121,6 +121,50 @@ defmodule ExAgent.ServerCheckpointContractTest do
     assert_receive {:DOWN, ^mon, _, _, {:shutdown, :idle}}, 1500
   end
 
+  test "confirming a failed save publishes the validated row and expires its old cursor" do
+    store = store({:error, :offline})
+    owner = self()
+
+    agent =
+      ExAgent.new(
+        model: %Test{label: "candidate"},
+        output_validators: [
+          fn _, _ ->
+            send(owner, :validated)
+            {:ok, "accepted"}
+          end
+        ]
+      )
+
+    server = start_supervised!({Server, [agent: agent] ++ opts(store)})
+
+    assert {:error, %CheckpointError{result: {:ok, %{output: "accepted"}}}} =
+             Server.chat(server, "ask")
+
+    assert_receive :validated
+    assert_receive {:save_attempt, :agent, ^server, snapshot}
+
+    assert {:ok, %{items: ["ask", nil], head: cursor}} =
+             Server.history_page(server, projection: :chat)
+
+    assert {:error, %CheckpointError{}} = Server.checkpoint(server)
+    assert_receive {:save_attempt, :agent, ^server, ^snapshot}
+    assert {:ok, %{items: []}} = Server.history_page(server, since: cursor, projection: :chat)
+
+    mode(store, :ok)
+    assert :ok = Server.checkpoint(server)
+    assert_receive {:save_attempt, :agent, ^server, ^snapshot}
+    refute_received :validated
+
+    for projection <- [:visible_text, :chat] do
+      assert {:error, :cursor_expired} =
+               Server.history_page(server, since: cursor, projection: projection)
+
+      assert {:ok, %{items: ["ask", "accepted"]}} =
+               Server.history_page(server, projection: projection)
+    end
+  end
+
   test "a snapshot save conflict returns the completed outcome and stops the Server" do
     store = store({:error, :superseded})
     server = server(store)

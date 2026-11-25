@@ -236,11 +236,45 @@ defmodule ExAgent.Models.ReqLLMStream do
       {:EXIT, worker, _} when worker == state.worker -> :ok
     after
       @shutdown_grace ->
+        stop_stream_servers(state.worker)
         Process.exit(state.worker, :kill)
         receive do: ({:EXIT, worker, _} when worker == state.worker -> :ok)
     end
 
     close_backend(state.stream)
+  end
+
+  defp stop_stream_servers(worker) do
+    # Stock ReqLLM starts its StreamServer linked to the producer, before it
+    # exposes a response handle. A parent exit of :killed makes that GenServer
+    # report its request state. Freeze the producer so it cannot start another
+    # server between the link check and the untrappable kill.
+    :erlang.suspend_process(worker)
+
+    case Process.info(worker, :links) do
+      {:links, links} ->
+        for pid <- links,
+            is_pid(pid),
+            :proc_lib.translate_initial_call(pid) == {ReqLLM.StreamServer, :init, 1},
+            do: stop_stream_server(pid)
+
+      nil ->
+        :ok
+    end
+  catch
+    # The original shutdown can have already reaped the producer.
+    :error, :badarg -> :ok
+  end
+
+  defp stop_stream_server(pid) do
+    GenServer.stop(pid, :shutdown, @shutdown_grace)
+  catch
+    :exit, _ ->
+      # A busy StreamServer may miss the grace period. A direct kill bypasses
+      # its GenServer error report and releases its linked transport.
+      monitor = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      receive do: ({:DOWN, ^monitor, :process, ^pid, _} -> :ok)
   end
 
   defp close(%{monitor: nil} = state), do: flush(state.ref)

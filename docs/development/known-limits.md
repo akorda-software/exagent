@@ -32,6 +32,15 @@ arreglos, WebSockex con el pin, grpcbox que admita gproc 1.3), adoptarla según
 comprobar catálogo/resolución de modelos, fronteras HTTP/SSE o el grafo
 exporter y OTLP local, según el paquete.
 
+## Informes OTP del stream de ReqLLM
+
+El cierre forzado del productor de ExAgent detiene antes el StreamServer
+enlazado para que el estado de la petición quede fuera del informe OTP.
+Se verificó ReqLLM 1.31 stock con credenciales y prompt sintéticos. Eventos
+como una caída interna del backend o sus logs explícitos siguen bajo la
+política de diagnósticos del host. Al actualizar ReqLLM, verificar el orden
+de cierre y los marcadores con `test/exagent/req_llm_stream_test.exs`.
+
 ## Exporter OTLP HTTP directo
 
 **Causa:** con `opentelemetry_exporter` 1.11.0, el shutdown HTTP no libera el

@@ -82,6 +82,8 @@ Only a terminal tool call can reach an application tool or its fixture substitut
 Pass `{:usage, %ExAgent.Message.Usage{input_tokens: 8, output_tokens: nil}}` for
 a cumulative snapshot. A terminal carrying its own usage supersedes earlier
 snapshots. In a buffered request only the terminal is delivered.
+When usage is unknown and the error carries no partial response, the terminal
+keeps the shape of a bare transport error.
 To inspect a live draft before an error or to cancel at a precise boundary,
 put `{:await, fun}` after the relevant chunk. Have the zero-argument callback
 notify the test process and wait for an explicit reply with a finite timeout.

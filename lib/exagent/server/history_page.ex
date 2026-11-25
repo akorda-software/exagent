@@ -65,6 +65,9 @@ defmodule ExAgent.Server.HistoryPage do
       accepted: :gb_trees.empty()
     }
 
+  def restored_guarded?(%{output_guarded: guarded}) when is_boolean(guarded), do: guarded
+  def restored_guarded?(%{history: history}), do: history != []
+
   def update(state, messages) do
     cond do
       messages === state.history ->
@@ -117,6 +120,15 @@ defmodule ExAgent.Server.HistoryPage do
   end
 
   def accept(state, _), do: state
+
+  def confirm(state, outcome) do
+    old_index = state.history_index
+
+    case accept(state, outcome) do
+      %{history_index: ^old_index} = state -> state
+      %{history_index: index} = state -> %{state | history_index: %{index | revision: make_ref()}}
+    end
+  end
 
   defp structured_text(output, limit) do
     with {:ok, encoded} <- Jason.encode_to_iodata(ExAgent.OutputSchema.Adapter.dump(output)),

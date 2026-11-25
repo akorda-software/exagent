@@ -124,6 +124,7 @@ defmodule ExAgent.Server do
               history: [],
               history_index: nil,
               guarded_history?: false,
+              definition_output_guarded?: false,
               output_guarded?: false,
               usage: Usage.sum([]),
               status: :idle,
@@ -428,12 +429,15 @@ defmodule ExAgent.Server do
   for an empty page becomes `:omitted` at its original position.
 
   `:projection` defaults to `:messages`. With `:visible_text` each item is
-  display text, nil (hidden) or `:omitted`. An output guardrail, any output
-  validator, or an output function on any branch sets the page's
+  display text, nil (hidden) or `:omitted`. Structured output, an output
+  guardrail or any output validator sets the page's
   `:output_guarded?` flag. Display only successful final output for these agents
   and suppress provisional text from both live and replayed events. The owner remembers
   these values up to `:max_history_bytes` in UTF-8 bytes, evicting oldest first.
-  After restart, historical assistant text without acceptance evidence is hidden.
+  After restart, protected history and history from snapshots with no recorded
+  policy hide assistant text without acceptance evidence, even with a plain
+  agent definition. Confirming a failed snapshot save can reveal an existing
+  row and expire old cursors.
   The `:chat` projection also returns `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
   for host activity. The page reports the owner, event cursor and status at the same instant.
   """
@@ -784,6 +788,11 @@ defmodule ExAgent.Server do
       :ok = ExAgent.Runtime.Index.register(:server, prepared.namespace, id)
 
       guards = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
+
+      definition_output_guarded? =
+        agent.output != :text or agent.output_validators != [] or
+          Enum.any?(guards, &(&1.stage == :output))
+
       history = Retention.detach_slices(restored.history)
 
       {:ok,
@@ -795,9 +804,8 @@ defmodule ExAgent.Server do
          history: history,
          history_index: HistoryPage.new(history),
          guarded_history?: guards != [],
-         output_guarded?:
-           agent.output_validators != [] or Enum.any?(guards, &(&1.stage == :output)) or
-             ExAgent.Run.Output.output_functions(agent) != [],
+         definition_output_guarded?: definition_output_guarded?,
+         output_guarded?: definition_output_guarded? or HistoryPage.restored_guarded?(restored),
          usage: restored.usage,
          revision: restored.revision,
          snapshot_fence: Map.get(restored, :snapshot_fence, :absent),
@@ -1109,7 +1117,9 @@ defmodule ExAgent.Server do
   end
 
   def handle_call(:checkpoint, _from, state) do
+    pending_result = state.checkpoint_error && state.checkpoint_error.result
     {result, state} = RuntimeCheckpoint.retry(state, &snapshot/1)
+    state = if result == :ok, do: HistoryPage.confirm(state, pending_result), else: state
     snapshot_reply(result, drain(state))
   end
 
@@ -1321,17 +1331,11 @@ defmodule ExAgent.Server do
         stop_superseded(state)
 
       {:error, :not_found} ->
-        {:reply, :ok,
-         %{state | history: [], history_index: HistoryPage.new([]), usage: Usage.sum([])}}
+        {:reply, :ok, clear_history(state)}
 
       {:ok, %{"execution" => %{"state" => terminal}} = record, state}
       when terminal in ~w(completed denied expired cancelled) ->
-        candidate = %{
-          state
-          | history: [],
-            usage: Usage.sum([]),
-            revision: record["snapshot"]["revision"] + 1
-        }
+        candidate = %{clear_history(state) | revision: record["snapshot"]["revision"] + 1}
 
         command = %{
           "record_id" => record["record_id"],
@@ -1380,7 +1384,7 @@ defmodule ExAgent.Server do
   end
 
   def handle_call(:reset, _from, state) do
-    state = %{state | history: [], history_index: HistoryPage.new([]), usage: Usage.sum([])}
+    state = clear_history(state)
     {result, state} = RuntimeCheckpoint.commit(state, :agent, :ok, &snapshot/1)
     snapshot_reply(result, state)
   end
@@ -1582,6 +1586,7 @@ defmodule ExAgent.Server do
           end)
           |> Map.put(:snapshot_base_usage, base_usage)
           |> Map.put(:snapshot_metadata, ExAgent.SnapshotData.snapshot_metadata(state))
+          |> Map.put(:snapshot_output_guarded, state.output_guarded?)
           |> Map.put(:request_id, id)
           |> Map.put(:on_writer, fn writer ->
             GenServer.call(parent, {:continuation_writer, run_id, owner_token, writer}, :infinity)
@@ -2051,8 +2056,19 @@ defmodule ExAgent.Server do
       history: state.history,
       usage: state.usage,
       metadata: ExAgent.SnapshotData.snapshot_metadata(state),
+      output_guarded: state.output_guarded?,
       revision: state.revision
     )
+  end
+
+  defp clear_history(state) do
+    %{
+      state
+      | history: [],
+        history_index: HistoryPage.new([]),
+        usage: Usage.sum([]),
+        output_guarded?: state.definition_output_guarded?
+    }
   end
 
   defp persistence(%{continuation_config: nil} = state),
@@ -2134,6 +2150,7 @@ defmodule ExAgent.Server do
       {:ok,
        %{
          history: messages,
+         output_guarded: snapshot.output_guarded,
          usage: Snapshot.usage_struct(snapshot),
          model: model,
          revision: snapshot.revision,
@@ -2151,7 +2168,9 @@ defmodule ExAgent.Server do
 
         %{
           state
-          | usage: restored.usage,
+          | output_guarded?:
+              state.definition_output_guarded? or HistoryPage.restored_guarded?(restored),
+            usage: restored.usage,
             model: restored.model,
             revision: restored.revision,
             snapshot_fence: restored.snapshot_fence,
@@ -2368,6 +2387,7 @@ defmodule ExAgent.Server do
           {:ok,
            %{
              history: history,
+             output_guarded: snapshot.output_guarded,
              usage: Snapshot.usage_struct(snapshot),
              revision: snapshot.revision
            }}

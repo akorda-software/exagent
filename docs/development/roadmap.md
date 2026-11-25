@@ -19,6 +19,17 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `event_test.exs`, `continuation_server_test.exs` y el harness con
   `documentation_probe.exs` y `examples/supervised_approval.exs`. El ejemplo
   reactiva el dueño con ETS y TestModel locales.
+- **Correcciones de la revisión de la ola 8 (ola 9).** El cierre del stream
+  ordena la salida de ReqLLM antes de matar al productor. La vista proyecta
+  toda salida estructurada aceptada, respeta la política del snapshot y
+  publica el valor al confirmar un guardado pendiente. El chat generado
+  refresca tras la cancelación raíz. PostgreSQL borra el cuerpo validado sin
+  publicarlo en Ecto. En PostgreSQL 17.4, `EXPLAIN (ANALYZE, BUFFERS)` sobre
+  12.000 claves reservadas redujo de 2.794 a 6 los bloques compartidos de
+  una página vacía sin ámbito. El guion con uso desconocido conserva el
+  timeout sin parcial. Evidencia en las regresiones de Server, ReqLLM, Store,
+  Models.Test y Memory, el arnés `gen-live` y las restauraciones publicadas.
+  Las caídas internas de ReqLLM tienen sus propias rutas de diagnóstico.
 
 - **Guiones de streaming (ola 8, punto 7).** Implementado `Models.Test.stream/2`.
   Evidencia en `test_model_stream_test.exs`, `steering_test.exs`, el LiveView

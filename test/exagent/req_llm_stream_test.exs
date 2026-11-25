@@ -241,10 +241,10 @@ defmodule ExAgent.ReqLLMStreamTest do
     )
   end
 
-  defp stream(model, params \\ %ModelRequestParameters{}) do
+  defp stream(model, params \\ %ModelRequestParameters{}, prompt \\ "synthetic") do
     Model.request_stream(
       model,
-      [Message.new_request([%Message.Part.User{content: "synthetic"}])],
+      [Message.new_request([%Message.Part.User{content: prompt}])],
       %ModelSettings{},
       params
     )
@@ -1682,13 +1682,46 @@ defmodule ExAgent.ReqLLMStreamTest do
     receive do: (:release -> :ok)
   end
 
+  def observe_otp_report(%{msg: {:report, report}, meta: %{domain: [:otp | _]}}, {owner, markers}) do
+    bytes = :erlang.term_to_binary(report)
+    exposed = Enum.filter(markers, fn {_, marker} -> :binary.match(bytes, marker) != :nomatch end)
+    if exposed != [], do: send(owner, {:request_data_in_report, Keyword.keys(exposed)})
+    :ignore
+  end
+
+  def observe_otp_report(_, _), do: :ignore
+
   @tag :shutdown_guard
-  test "a real producer trapping exits is forcibly reaped before and during public registration" do
-    for mode <- [:timeout, :owner_before_registration, :owner_during_registration] do
+  @tag :capture_log
+  test "a trapping producer and its stock stream are reaped without logging the request" do
+    api_key = "synthetic-stream-key-marker"
+    prompt = "synthetic-stream-prompt-marker"
+    filter = :exagent_stream_test_reports
+
+    # Observe raw OTP reports before the test Logger's SASL filtering.
+    assert :ok =
+             :logger.add_primary_filter(
+               filter,
+               {&__MODULE__.observe_otp_report/2, {self(), [api_key: api_key, prompt: prompt]}}
+             )
+
+    on_exit(fn -> :logger.remove_primary_filter(filter) end)
+
+    for mode <- [
+          :timeout,
+          :owner_before_registration,
+          :owner_during_registration,
+          :owner_with_stalled_backend
+        ] do
       id = {__MODULE__, make_ref()}
 
       :ok =
-        :telemetry.attach(id, [:req_llm, :request, :start], &__MODULE__.telemetry_trap/4, self())
+        :telemetry.attach(
+          id,
+          [:req_llm, :request, :start],
+          &__MODULE__.telemetry_trap/4,
+          self()
+        )
 
       on_exit(fn -> :telemetry.detach(id) end)
       {url, peer} = peer()
@@ -1699,21 +1732,43 @@ defmodule ExAgent.ReqLLMStreamTest do
         spawn(fn ->
           send(
             parent,
-            {:trapped_result, Enum.to_list(stream(model(url, total_timeout: timeout)))}
+            {:trapped_result,
+             Enum.to_list(
+               stream(
+                 model(url, total_timeout: timeout, api_key: api_key),
+                 %ModelRequestParameters{},
+                 prompt
+               )
+             )}
           )
         end)
 
       on_exit(fn -> Process.exit(owner, :kill) end)
       assert_receive {:trapping_producer, producer}, 5000
       guardian = guardian(owner)
-      monitors = Enum.map([producer, guardian, owner], &{&1, Process.monitor(&1)})
+      {:links, links} = Process.info(producer, :links)
+
+      backend =
+        Enum.find(links, fn pid ->
+          :proc_lib.translate_initial_call(pid) == {ReqLLM.StreamServer, :init, 1}
+        end)
+
+      assert is_pid(backend)
+      monitors = Enum.map([producer, guardian, owner, backend], &{&1, Process.monitor(&1)})
 
       on_exit(fn ->
         Process.exit(producer, :kill)
         Process.exit(guardian, :kill)
+        Process.exit(backend, :kill)
       end)
 
-      assert_receive {:request, ^peer, _}, 2000
+      assert_receive {:request, ^peer, request}, 2000
+      assert inspect(request) =~ prompt
+
+      if mode == :owner_with_stalled_backend do
+        true = :erlang.suspend_process(backend)
+        resume_on_exit(backend)
+      end
 
       if mode == :owner_during_registration do
         true = :erlang.suspend_process(guardian)
@@ -1735,7 +1790,7 @@ defmodule ExAgent.ReqLLMStreamTest do
         true = :erlang.resume_process(guardian)
         assert_receive {:DOWN, ^metadata_monitor, :process, _, _}, 2000
       else
-        if mode == :owner_before_registration, do: Process.exit(owner, :kill)
+        if mode != :timeout, do: Process.exit(owner, :kill)
       end
 
       for {pid, monitor} <- monitors,
@@ -1750,6 +1805,8 @@ defmodule ExAgent.ReqLLMStreamTest do
 
       assert {:error, :closed} = command(peer, :closed)
       :telemetry.detach(id)
+
+      refute_received {:request_data_in_report, _}
     end
   end
 end

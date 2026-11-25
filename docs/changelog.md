@@ -11,6 +11,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Forced ReqLLM stream cleanup shuts down the stock stream server before
+  killing an exit-trapping producer, avoiding OTP reports with request data
+  on that shutdown path.
+- A `Models.Test.stream/2` error with only unknown usage keeps a nil
+  `partial_response`, matching a stock transport timeout. Scripts that need
+  a partial response can supply it on the `RequestError`.
+
 - `Models.Test.stream/2` scripts a model request with exact deltas, tool argument
   previews, cumulative usage and a terminal response or typed error. Existing
   scripts need no migration. [Streaming failure example](guides/testing.md#script-a-streaming-failure)
@@ -550,6 +557,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- PostgreSQL snapshot deletion compares the exact body validated under lock
+  and suppresses Ecto query logging and telemetry. Snapshots with escaped NUL
+  data can be deleted. Unscoped header pages seek on both sides of the reserved
+  key range using the existing v2 index.
+
 - Browse scoped conversation metadata with `Store.list_agent_headers/2`.
   Supervised ETS and PostgreSQL return bounded pages of IDs, revisions and
   update times without loading histories. Existing custom stores may implement
@@ -643,6 +655,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fresh `EXAGENT_DEMO_DIR`: directories from the earlier demo are refused.
 
 ### Generated chat and evaluation
+
+- All structured output uses the guarded transcript. A successful snapshot
+  retry publishes the already validated final and expires earlier page cursors.
+  Server snapshots record optional `output_guarded` so protected history stays
+  private across changes of definition. Older snapshots restore without a
+  data migration and hide assistant rows whose presentation policy is unknown.
+  Update custom chats to handle root `:server_request_cancelled` by clearing
+  draft and progress and refreshing history. [Migration](guides/migration.md)
 
 - `Server.history_page/2` now sets `output_guarded?` for output validators
   and for any branch with an output function. The visible projection shows

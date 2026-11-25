@@ -60,6 +60,8 @@ defmodule ExAgent.Models.Test do
   @type terminal :: {:finish, Response.t()} | {:error, RequestError.t()}
   @opaque stream_script :: {:stream, [stream_event()], terminal()}
 
+  @unknown_usage %Usage{input_tokens: nil, output_tokens: nil}
+
   @doc """
   Builds one request for `%Test{script: [...]}`. The event list defines exact
   chunk boundaries. End it with a separate `{:finish, response}` or
@@ -75,6 +77,7 @@ defmodule ExAgent.Models.Test do
   when the caller requests them. Supply actual tool calls in the finish response.
   Usage events are cumulative snapshots. Use `:unknown` for unavailable counters.
   The terminal inherits the last snapshot if it has no usage of its own.
+  An unknown snapshot alone leaves an error without a partial response.
 
   An optional `{:await, fn -> ... end}` runs at that point in stream enumeration,
   for example to signal the test process and wait for its reply. Give blocking
@@ -108,7 +111,7 @@ defmodule ExAgent.Models.Test do
   defp prepare_event({:await, fun} = event, usage) when is_function(fun, 0), do: {event, usage}
 
   defp prepare_event({:usage, :unknown}, previous),
-    do: prepare_event({:usage, %Usage{input_tokens: nil, output_tokens: nil}}, previous)
+    do: prepare_event({:usage, @unknown_usage}, previous)
 
   defp prepare_event({:usage, %Usage{} = usage} = event, _) do
     if Usage.validate(usage) == :ok, do: {event, usage}, else: invalid_event!()
@@ -124,7 +127,8 @@ defmodule ExAgent.Models.Test do
     partial =
       case error.partial_response do
         %Response{} = r -> %{r | usage: r.usage || usage}
-        nil -> if usage, do: %Response{parts: [], usage: usage}
+        nil when usage in [nil, @unknown_usage] -> nil
+        nil -> %Response{parts: [], usage: usage}
         _ -> raise ArgumentError, "invalid Test.stream partial response"
       end
 

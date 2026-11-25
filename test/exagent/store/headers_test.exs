@@ -25,6 +25,16 @@ defmodule ExAgent.Store.HeadersTest do
     def list_agent_headers(reply, _, _, _), do: reply
   end
 
+  defmodule ExplainingRepo do
+    def query(sql, params, opts) do
+      %{rows: [[[plan]]]} =
+        TestRepo.query!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " <> sql, params, opts)
+
+      send(self(), {:header_plan, plan["Plan"]})
+      TestRepo.query(sql, params, opts)
+    end
+  end
+
   defp store(:ets) do
     start_supervised!({Store.ETS, name: __MODULE__.Snapshots})
     {Store.ETS, __MODULE__.Snapshots}
@@ -154,6 +164,61 @@ defmodule ExAgent.Store.HeadersTest do
 
   defp probe_store({Store.Postgres, {TestRepo, opts}}), do: {Store.Postgres, {HeaderRepo, opts}}
   defp probe_store(store), do: store
+
+  @tag :postgres
+  test "an unscoped header page skips the reserved range even when it has no rows" do
+    {Store.Postgres, {TestRepo, table: table}} = writer = store(:postgres)
+
+    {keys, bodies} =
+      for n <- 1..12_000 do
+        {:ok, key} = RuntimeIdentity.key("populated", :agent, Integer.to_string(n))
+        {"agent:" <> key, Jason.encode!(%{"agent_id" => key, "revision" => 0})}
+      end
+      |> Enum.unzip()
+
+    TestRepo.query!(
+      "INSERT INTO #{table} (key, data) SELECT * FROM unnest($1::text[], $2::text[])",
+      [keys, bodies],
+      log: false,
+      telemetry_event: nil
+    )
+
+    TestRepo.query!("ANALYZE #{table}")
+    reader = {Store.Postgres, {ExplainingRepo, table: table}}
+    scoped = Store.scoped(reader, "populated")
+    assert {:ok, %{items: [_]}} = Store.list_agent_headers(scoped, %{limit: 1})
+    assert_received {:header_plan, scoped_plan}
+    assert {:ok, %{items: [], cursor: nil}} = Store.list_agent_headers(reader, %{limit: 1})
+    assert_received {:header_plan, empty_plan}
+
+    left = "exagent.scope.v1"
+    right = "exagent.scope.v1;"
+
+    for id <- [left, right] do
+      assert :ok = Store.save_agent_snapshot(writer, Snapshot.new(agent_id: id))
+    end
+
+    assert {:ok, %{items: [%{agent_id: ^left}], cursor: cursor}} =
+             Store.list_agent_headers(reader, %{limit: 1})
+
+    assert_received {:header_plan, first_plan}
+
+    assert {:ok, %{items: [%{agent_id: ^right}], cursor: nil}} =
+             Store.list_agent_headers(reader, %{limit: 1, after: cursor})
+
+    assert_received {:header_plan, second_plan}
+
+    plans = [scoped: scoped_plan, empty: empty_plan, first: first_plan, next: second_plan]
+    buffers = fn plan -> plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] end
+
+    if System.get_env("EXAGENT_HEADER_PROBE") == "1",
+      do:
+        IO.inspect(Enum.map(plans, fn {label, plan} -> {label, buffers.(plan)} end),
+          label: "header page shared blocks"
+        )
+
+    for {_, plan} <- plans, do: assert(buffers.(plan) < 64)
+  end
 
   defp png do
     # One real 512 x 512 grayscale PNG with incompressible pixel data.

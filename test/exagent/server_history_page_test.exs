@@ -1,6 +1,16 @@
 defmodule ExAgent.ServerHistoryPageTest do
   use ExUnit.Case, async: true
-  alias ExAgent.{Event, Guardrail, Message, Models.Test, Server, Session}
+  alias ExAgent.{Event, Guardrail, Message, Models.Test, Server, Session, Store}
+  alias ExAgent.Message.Part
+  alias ExAgent.Server.Snapshot
+
+  @snapshot_store {Store.ETS, Store.ETS}
+  @count_schema %{
+    "type" => "object",
+    "properties" => %{"count" => %{"type" => "integer"}},
+    "required" => ["count"],
+    "additionalProperties" => false
+  }
 
   test "all process reads tolerate an absent or suspended owner and validate timeout" do
     {:ok, server} = Server.start_link(agent: ExAgent.new(model: %Test{}))
@@ -220,6 +230,112 @@ defmodule ExAgent.ServerHistoryPageTest do
       assert {:ok, %{items: ["test", nil]}} =
                Server.history_page(server, projection: :visible_text)
     end
+  end
+
+  test "a prompted schema retry displays only the accepted value in both public projections" do
+    rejected = ~s({"count":"candidate-only"})
+    accepted = ~s({"count":1})
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: [rejected, accepted]},
+        output: @count_schema,
+        output_mode: :prompted
+      )
+
+    server = start_supervised!({Server, agent: agent})
+    assert {:ok, %{output: %{"count" => 1}}} = Server.chat(server, "count", stream_text: true)
+    assert {:ok, history} = Server.history(server)
+
+    assert Enum.any?(
+             history,
+             &match?(%Message.Response{parts: [%Part.Text{content: ^rejected}]}, &1)
+           )
+
+    for projection <- [:visible_text, :chat] do
+      assert {:ok, %{items: items, output_guarded?: true}} =
+               Server.history_page(server, projection: projection)
+
+      assert Enum.reject(items, &is_nil/1) == ["count", accepted]
+    end
+  end
+
+  test "a schema output tool displays the accepted map and hides side text" do
+    count = %{"count" => 7}
+
+    response =
+      Message.new_response([
+        %Part.Text{content: "candidate aside"},
+        %Part.ToolCall{tool_name: "final_result", tool_call_id: "output", args: count}
+      ])
+
+    agent = ExAgent.new(model: %Test{script: [response]}, output: @count_schema)
+    server = start_supervised!({Server, agent: agent})
+    assert {:ok, %{output: ^count}} = Server.chat(server, "count")
+
+    for projection <- [:visible_text, :chat] do
+      assert {:ok, %{items: items, output_guarded?: true}} =
+               Server.history_page(server, projection: projection)
+
+      assert Enum.reject(items, &is_nil/1) == ["count", Jason.encode!(count)]
+    end
+  end
+
+  test "a restored policy protects prior candidates after the validator is removed" do
+    id = "history-page-definition-change"
+    opts = [agent_id: id, store: :ets]
+
+    guarded =
+      ExAgent.new(
+        model: %Test{label: "old candidate"},
+        output_validators: [fn _, _ -> {:ok, "accepted"} end]
+      )
+
+    {:ok, server} = Server.start_link([agent: guarded] ++ opts)
+    assert {:ok, %{output: "accepted"}} = Server.chat(server, "first")
+    assert {:ok, %{items: ["first", "accepted"]}} = Server.history_page(server, projection: :chat)
+    assert {:ok, %Snapshot{output_guarded: true}} = Store.load_agent_snapshot(@snapshot_store, id)
+    assert :ok = GenServer.stop(server)
+
+    plain = ExAgent.new(model: %Test{label: "new answer"})
+    {:ok, restored} = Server.start_link([agent: plain] ++ opts)
+
+    assert {:ok, %{items: ["first", nil], output_guarded?: true}} =
+             Server.history_page(restored, projection: :chat)
+
+    assert {:ok, %{output: "new answer"}} = Server.chat(restored, "second")
+
+    assert {:ok, %{items: ["first", nil, "second", "new answer"], output_guarded?: true}} =
+             Server.history_page(restored, projection: :chat)
+
+    assert :ok = Server.reset(restored)
+    assert {:ok, %{output: "new answer"}} = Server.chat(restored, "after reset")
+
+    assert {:ok, %Snapshot{output_guarded: false}} =
+             Store.load_agent_snapshot(@snapshot_store, id)
+
+    assert :ok = GenServer.stop(restored)
+
+    {:ok, restarted} = Server.start_link([agent: plain] ++ opts)
+
+    assert {:ok, %{items: ["after reset", "new answer"], output_guarded?: false}} =
+             Server.history_page(restarted, projection: :chat)
+  end
+
+  test "a legacy snapshot without presentation evidence restores canonical history privately" do
+    id = "history-page-legacy-policy"
+    history = [Message.new_response([%Part.Text{content: "unattested response"}])]
+
+    legacy = Snapshot.new(agent_id: id, history: history)
+    assert :ok = Store.save_agent_snapshot(@snapshot_store, legacy)
+
+    server =
+      start_supervised!({Server, agent: ExAgent.new(model: %Test{}), agent_id: id, store: :ets})
+
+    assert {:ok, ^history} = Server.history(server)
+
+    assert {:ok, %{items: [nil], output_guarded?: true}} =
+             Server.history_page(server, projection: :visible_text)
   end
 
   test "the replay buffer retains only the delta slice it charges" do

@@ -3,6 +3,8 @@ defmodule ExAgent.Server.Snapshot do
   Version 4 checkpoint of conversational data, with bounded readers for v1/v2/v3.
 
   Restores confirmed history and usage, not live models, tasks or external effects.
+  `output_guarded` records the Server's history presentation policy. A missing
+  value leaves the policy unknown. The owner keeps accepted display values in memory.
   The app supplies the live template. JSON rejects non-encodable values but does
   not redact secrets contained in messages, metadata or provider data.
   """
@@ -15,6 +17,7 @@ defmodule ExAgent.Server.Snapshot do
             message_history: nil,
             usage: Message.Usage.to_map(nil),
             metadata: %{},
+            output_guarded: nil,
             provider_state: nil,
             saved_at: nil,
             revision: 0
@@ -32,6 +35,7 @@ defmodule ExAgent.Server.Snapshot do
         :history,
         :usage,
         :metadata,
+        :output_guarded,
         :provider_state,
         :revision
       ],
@@ -48,6 +52,7 @@ defmodule ExAgent.Server.Snapshot do
       "message_history" => Message.to_json(Keyword.get(opts, :history, [])),
       "usage" => SnapshotData.usage_map(opts[:usage]),
       "metadata" => SnapshotData.json(Keyword.get(opts, :metadata, %{})),
+      "output_guarded" => opts[:output_guarded],
       "provider_state" => SnapshotData.json(opts[:provider_state]),
       "revision" => Keyword.get(opts, :revision, 0),
       "saved_at" => DateTime.utc_now()
@@ -127,6 +132,9 @@ defmodule ExAgent.Server.Snapshot do
       not is_map(Map.get(map, "metadata", %{})) ->
         {:error, :invalid_metadata}
 
+      map["output_guarded"] not in [nil, true, false] ->
+        {:error, :invalid_snapshot}
+
       not (is_nil(map["provider_state"]) or is_map(map["provider_state"])) ->
         {:error, :invalid_provider_state}
 
@@ -137,6 +145,7 @@ defmodule ExAgent.Server.Snapshot do
             message_history: map["message_history"],
             usage: usage |> SnapshotData.usage_struct() |> SnapshotData.usage_map(),
             metadata: Map.get(map, "metadata", %{}),
+            output_guarded: map["output_guarded"],
             provider_state: map["provider_state"],
             saved_at: saved_at,
             revision: revision

@@ -252,8 +252,8 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     Repo.script([
       step("SET LOCAL", []),
       step("FOR UPDATE", []),
-      {fn sql, _ ->
-         sql =~ "DELETE" and sql =~ "NOT (data::jsonb ? 'record_version')" and
+      {fn sql, [_, nil] ->
+         sql =~ "DELETE" and sql =~ ~s|data COLLATE "C" = $2| and
            sql =~ "RETURNING key"
        end, {:ok, %{rows: []}}},
       step("FOR UPDATE", [[bytes]])
