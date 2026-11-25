@@ -27,6 +27,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `req_llm_citations_test.exs` cubren referencias sin rango cuando Responses
   pierde la procedencia. Restauraciones 2.x y R1.2 verificados offline.
   La cualificación de citas con proveedores sigue pendiente.
+- **Ensayo OTP y CLI (ola 11).** Eval requiere opt-in para guardar extractos
+  y razones. El constructor de respuestas identifica el campo de uso inválido.
+  La guía aclara la retención de adjuntos, el compromiso de fallback por uso y
+  el terminal raíz. Las sondas ejecutan citas verificadas, Plan con delegación
+  multimodal, atribución de rutas y agotamiento de pasos. La prueba de CLI
+  usa Ctrl-C en un PTY real y un plazo de lote. Evidencia offline en
+  `documentation_probe.exs`, `cancellable_batch_signal_test.py`,
+  `eval_fixture_test.exs`, `custom_usage_contract_test.exs` y
+  `fallback_model_test.exs`. La suite del 2026-11-25 pasó 3.018 pruebas
+  offline con 115 exclusiones.
 - **Citas de documentos (ola 10, punto 8).** Implementadas las citas tipadas
   de la respuesta y la proyección del resultado aceptado. Las fixtures en
   `req_llm_citations_test.exs` comprueban Responses y Gemini en HTTP y SSE,
@@ -396,6 +406,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 11 · Adopción OTP y CLI | Hecho. Informes Eval privados por defecto y diagnóstico de Usage por campo. Guías ejecutadas con TestModel. La CLI conserva el archivo anterior con Ctrl-C real y al vencer el plazo. |
 | Ola 8 · Salida aceptada en el chat | Hecho. La página visible y el chat esperan el resultado de validadores, funciones y guardrails de salida. Dos lectores, reconexión, reintentos, Session y restauración C7 cubiertos en las pruebas del generador, `server_history_page_test.exs` y `output_function_test.exs`. La evidencia de presentación dura mientras la conserve el dueño. |
 | Ola 8 · Procedencia y privacidad de memoria | Hecho. Lectura por tool en sync, stream y C7, precarga explícita y restauración de una aprobación de la versión previa en `memory_capability_test.exs`. `memory_postgres_test.exs` verifica los dos canales de Ecto con PostgreSQL 17.4 local. El host fija la política de sus definiciones activas antes de actualizar. |
 | Ola 8 · Acuses de procesos y MCP | Corregidos los ocho hallazgos en parada, resolución remota, steering, stdio/HTTP, C7 y chat generado. Evidencia en `conversations_test`, `conversations_cluster_test`, `mcp/client_test`, `mcp/continuation_binding_test` y las goldens de `exagent.gen.live`. |

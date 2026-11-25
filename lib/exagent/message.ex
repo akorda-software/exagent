@@ -453,13 +453,7 @@ defmodule ExAgent.Message do
 
     optional_text!(opts, :model_name, "Message.new_response")
     usage = opts[:usage]
-
-    ExAgent.Options.check!(
-      is_nil(usage) or Usage.validate(usage) == :ok,
-      "Message.new_response",
-      :usage,
-      "nil or valid usage"
-    )
+    Usage.validate!(usage, "Message.new_response")
 
     %Response{
       parts: parts,

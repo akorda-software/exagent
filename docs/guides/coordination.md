@@ -67,6 +67,65 @@ durable delegation returns
 `:execution_uncertain`, read the continuation record and follow the
 [recovery procedure](durability-and-approvals.md#recover-uncertainty-explicitly).
 
+### Delegate an attachment and track it in Plan
+
+`delegation_tool/2` accepts a string prompt from the model. For an attachment,
+use a host tool to select approved content from `ctx.deps` and pass the parts
+to `run_child/4`. The child receives a new prompt, inherits deps by default
+and shares the parent's permissions, budget and deadline.
+
+```elixir
+alias ExAgent.{Message, Models.Test, Plan, Tool, UsageLimits}
+alias ExAgent.Message.Part
+
+png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="
+check_image = fn messages, _params ->
+  [%Part.User{content: [_, %{"type" => "image", "data" => ^png}]}] =
+    Message.parts(messages)
+  "Chart attached."
+end
+specialist = ExAgent.new(model: %Test{script: [check_image]})
+
+inspect_chart = Tool.new(name: "inspect_chart", call: fn ctx, _ ->
+  parts = [
+    %{type: "text", text: "Check Figure 1."},
+    %{type: "image", data: ctx.deps.chart, media_type: "image/png"}
+  ]
+
+  with {:ok, child} <- ExAgent.run_child(ctx, specialist, parts), do: {:ok, child.output}
+end)
+
+call = fn name, id, args ->
+  {:tool_calls, [%Part.ToolCall{tool_name: name, tool_call_id: id, args: args}]}
+end
+write_plan = fn status ->
+  item = %{"id" => "chart", "content" => "Check Figure 1", "status" => status}
+  call.("write_todos", status, %{"items" => [item]})
+end
+complete_plan = fn messages, _params ->
+  [%Part.ToolReturn{status: :succeeded}] =
+    for %Part.ToolReturn{tool_name: "inspect_chart"} = part <- Message.parts(messages), do: part
+  write_plan.("completed")
+end
+
+model = %Test{script: [
+  write_plan.("pending"), call.("inspect_chart", "chart-1", %{}),
+  complete_plan, "Figure checked."
+]}
+parent = ExAgent.new(model: model, tools: [inspect_chart], capabilities: [Plan.capability()],
+  usage_limits: %UsageLimits{request_limit: 5})
+
+events = Enum.to_list(ExAgent.run_stream(parent, "Check the document.",
+  deps: %{chart: png}, child_events: :all))
+{:result, result} = List.last(events)
+result.plan
+```
+
+The final Plan has one completed item. The root counts five admitted requests,
+including the specialist. `run_child/4` here uses volatile delegation.
+See [Plan and workspace](memory.md#give-a-run-a-plan-and-a-workspace) and
+[stream progress](runtime-and-events.md#track-a-delegation-in-the-stream).
+
 ## Consult a stronger model
 
 `ExAgent.Tool.Advisor` lets a fast model ask a more capable one for guidance

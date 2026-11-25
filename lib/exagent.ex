@@ -152,15 +152,15 @@ defmodule ExAgent do
   run's limits. A resumed run does not check an output it already accepted.
   The run's deadline, usage limits and cancellation are checked again after the
   validators. A retry on the last step allowed by `:max_steps` ends the run with
-  `:max_steps_exceeded`. In durable compositions validators require typed
+  `{:max_steps_exceeded, max_steps}`. In durable compositions validators require typed
   output (the output tool); with text or native output the run fails with
   `{:unsupported, :output_validators_without_output_tool}`.
 
   `:on_max_steps` chooses what the last allowed step does. `:error` (default)
-  keeps the previous behaviour. `:final` asks the model for its final answer in
+  allows ordinary tool calls on the last step. `:final` asks for an answer in
   step `max_steps`: function tools stay declared but cannot be called, and a
   request-only instruction says the step limit was reached. Function calls in
-  that step are not executed and the run fails with `:max_steps_exceeded`.
+  that step are not executed and the run fails with `{:max_steps_exceeded, max_steps}`.
   """
   @spec new(keyword()) :: t()
   def new(opts) do
@@ -297,7 +297,8 @@ defmodule ExAgent do
     * `:child_events`      — `:none` (default) or `:all`. With `:all`, children
       started with `run_child/4` hand their stream elements to this run's
       stream as `{:child, lineage, element}` and inherit `:stream_text`,
-      `:tool_call_deltas` and `:child_events` unless given.
+      `:tool_call_deltas` and `:child_events` unless given. The stream
+      terminal belongs to the root. `run_child/4` returns its outcome locally.
     * `:permissions`       — an `ExAgent.Permissions` policy or `nil` to add no policy.
     * `:approve`           — `(tool_call -> :approve | :deny)` callback for `:ask`
       rules. It cannot be combined with `:continuation`, which persists the

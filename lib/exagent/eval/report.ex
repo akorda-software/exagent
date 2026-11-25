@@ -435,7 +435,10 @@ defmodule ExAgent.Eval.Report do
   Invalid UTF-8 is replaced in the formatted text. Results retain the original values.
   """
   @spec format(t()) :: String.t()
-  def format(%__MODULE__{results: results, summary: s, mode: mode}) do
+  def format(%__MODULE__{} = report), do: format(report, true)
+
+  @doc false
+  def format(%__MODULE__{results: results, summary: s, mode: mode} = report, include_content) do
     coverage = s.token_coverage
     skipped = s.all_skipped_runs
     paused = s.paused_runs
@@ -471,16 +474,7 @@ defmodule ExAgent.Eval.Report do
       results
       |> Enum.reject(& &1.passed)
       |> Enum.map(fn r ->
-        why =
-          if r.error,
-            do: "error " <> inspect(r.error, limit: 5, printable_limit: 200),
-            else:
-              r.scores
-              |> Enum.filter(&(&1.passed == false))
-              |> Enum.map_join("; ", fn sc ->
-                sc.name <>
-                  if(sc.reason, do: " (" <> String.slice(sc.reason, 0, 200) <> ")", else: "")
-              end)
+        why = failure_detail(r, report.imported, include_content)
 
         "  FAIL #{r.case} ##{r.attempt}: #{why}"
       end)
@@ -497,6 +491,26 @@ defmodule ExAgent.Eval.Report do
       "\n"
     )
     |> String.replace_invalid()
+  end
+
+  defp failure_detail(%{error: error}, imported, include_content)
+       when error not in [nil, false] do
+    diagnostic =
+      if include_content or imported, do: error, else: ExAgent.ErrorProjection.diagnostic(error)
+
+    "error " <> inspect(diagnostic, limit: 5, printable_limit: 200)
+  end
+
+  defp failure_detail(result, _imported, include_content) do
+    result.scores
+    |> Enum.filter(&(&1.passed == false))
+    |> Enum.map_join("; ", fn
+      %{name: name, reason: reason} when include_content and is_binary(reason) ->
+        name <> " (" <> String.slice(reason, 0, 200) <> ")"
+
+      %{name: name} ->
+        name
+    end)
   end
 
   defp grading_lines(%{grading: nil}, _mode), do: []

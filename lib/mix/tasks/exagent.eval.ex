@@ -5,6 +5,10 @@ defmodule Mix.Tasks.Exagent.Eval do
   Discovers evals/**/*_eval.exs. Replay is the default. Use --record or
   --record-missing explicitly to write cassettes. See the testing guide.
 
+  Saved reports and JSON output omit output previews and evaluator reasons.
+  Text reports omit reasons and show portable diagnostics. Pass
+  `--include-content` to include report content. Cassette redaction is separate.
+
   Exit codes: 0 when every gate passes; 1 when the pass rate is below
   `--min-pass-rate` (default 1.0) or, against `--baseline`, the comparison's
   `verdict` is `:regressed` or a shared case regressed significantly (see
@@ -26,6 +30,7 @@ defmodule Mix.Tasks.Exagent.Eval do
     live: :boolean,
     allow_ci_record: :boolean,
     save: :string,
+    include_content: :boolean,
     baseline: :string,
     min_pass_rate: :float,
     fail_on_regression: :boolean,
@@ -97,9 +102,11 @@ defmodule Mix.Tasks.Exagent.Eval do
         end)
 
       report = combine(reports)
-      {:ok, json} = Report.to_map(report)
+      include_content = Keyword.get(opts, :include_content, false)
+      projection = if include_content, do: [], else: [output_preview: 0, reasons: false]
+      {:ok, json} = Report.to_map(report, projection)
       if opts[:save], do: File.write!(opts[:save], Jason.encode!(json))
-      print_report(format, report, json)
+      print_report(format, report, json, include_content)
 
       regression =
         baseline && Keyword.get(opts, :fail_on_regression, true) &&
@@ -218,12 +225,12 @@ defmodule Mix.Tasks.Exagent.Eval do
     }
   end
 
-  defp print_report("text", report, _json),
-    do: Mix.shell().info("#{report.mode} evaluation\n" <> Report.format(report))
+  defp print_report("text", report, _json, include_content),
+    do: Mix.shell().info("#{report.mode} evaluation\n" <> Report.format(report, include_content))
 
-  defp print_report("json", _, json), do: Mix.shell().info(Jason.encode!(json))
+  defp print_report("json", _, json, _include_content), do: Mix.shell().info(Jason.encode!(json))
 
-  defp print_report("junit", report, _) do
+  defp print_report("junit", report, _json, _include_content) do
     cases =
       Enum.map(report.results, fn r ->
         failure = if r.passed, do: "", else: "<failure/>"

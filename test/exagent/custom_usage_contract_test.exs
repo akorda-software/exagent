@@ -3,6 +3,25 @@ defmodule ExAgent.CustomUsageContractTest do
   alias ExAgent.{Message, RunError, Tool, UsageLimits}
   alias ExAgent.Message.{Part, Usage}
 
+  test "response construction pinpoints invalid usage fields without echoing their values" do
+    usage = Message.new_response([], usage: %Usage{input_tokens: 7, output_tokens: 3}).usage
+
+    for {path, invalid} <- [
+          {"input_tokens", %{usage | input_tokens: -1}},
+          {"accounting.source",
+           %{usage | accounting: %{"version" => 1, "quality" => "normalized"}}},
+          {"accounting.quality", put_in(usage.accounting["quality"], "private marker")},
+          {"accounting.availability.output", %{usage | output_tokens: nil}},
+          {"accounting.cost.subtotal_cents",
+           update_in(usage.accounting["cost"], &Map.delete(&1, "subtotal_cents"))}
+        ] do
+      error = assert_raise ArgumentError, fn -> Message.new_response([], usage: invalid) end
+      assert Exception.message(error) =~ "option :usage.#{path}:"
+      refute Exception.message(error) =~ "private marker"
+      assert {:error, :invalid_model_usage} = Usage.validate(invalid)
+    end
+  end
+
   for mode <- [:sync, :stream_text, :public_stream] do
     test "custom #{mode} preserves partial reported dimensions before budgeted effects" do
       for {input, output} <- [{7, nil}, {nil, 3}, {nil, nil}] do

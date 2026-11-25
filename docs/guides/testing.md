@@ -240,21 +240,30 @@ older cassettes whose requests included offloaded results.
 
 Recording with a real model can incur costs. `--record-missing` records
 unmatched requests and prunes unused entries; CI requires `--allow-ci-record`
-to record and `--live` for an explicitly live run. Requests are omitted from
-disk by default; for real data, set `redact_request:` and `redact_response:`
-under `fixtures:` in the suite's `options/0` before enabling `store_requests: true`.
+to record and `--live` for an explicitly live run. Cassettes omit request bodies
+by default. Under `fixtures:` in the suite's `options/0`, `redact_request:`
+filters canonical requests before hashing. `store_requests: true` also saves
+the filtered request. `redact_response:` filters recorded responses before
+the run receives them.
 The response redactor receives citations with inherited excerpts and ranges
 cleared. Return any safe excerpts and verified ranges explicitly on the
 citations in the redacted response. Re-record any existing cassettes that
 could contain inherited private excerpts.
+
 `ExAgent.Fixture` covers programmatic suites, function and workflow targets,
 and the runs that inherit the fixture.
 
-Export the versioned report with `--format json` or
-`ExAgent.Eval.Report.to_map(report, output_preview: 0)`, which omits output
-previews and returns `{:ok, map}`. Encode the map with `Jason.encode!/1` to
-write a file. `ExAgent.Eval.Report.from_map/1` reads a decoded baseline before
-the application starts.
+`--save` and `--format json` omit output previews and set evaluator reasons
+to JSON `null`. The default text report omits reasons and shows portable
+error diagnostics. Add `--include-content` when you need previews or reasons.
+Use safe case and evaluator names, which appear in reports. A detailed report
+can include whatever content remains after cassette redaction.
+
+For programmatic export, use
+`ExAgent.Eval.Report.to_map(report, output_preview: 0, reasons: false)` and
+encode the returned map with `Jason.encode!/1`.
+`ExAgent.Eval.Report.from_map/1` reads both detailed and content-free
+baselines before the application starts.
 
 ## Measure quality with evals
 

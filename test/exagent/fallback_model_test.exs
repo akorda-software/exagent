@@ -727,6 +727,40 @@ defmodule ExAgent.FallbackModelTest do
     assert [{:text_delta, "partial"}, {:error, %RequestError{status: 503}}] = Enum.to_list(events)
   end
 
+  test "a usage update commits the model stream before the caller sees any text" do
+    alias ExAgent.Models.Test
+    owner = self()
+
+    backup = %Test{
+      script: [
+        fn ->
+          send(owner, :backup)
+          "backup answer"
+        end
+      ]
+    }
+
+    run = fn model_events ->
+      primary = %Test{script: [Test.stream(model_events, {:error, status(503)})]}
+      agent = ExAgent.new(model: fallback([primary, backup], max_retries: 0))
+      Enum.to_list(ExAgent.run_stream(agent, "go"))
+    end
+
+    assert {:result, %{output: "backup answer"}} = List.last(run.([]))
+    assert_received :backup
+
+    usage = %Usage{input_tokens: 40, output_tokens: 1}
+    events = run.(usage: usage)
+    refute Enum.any?(events, &match?({:text_delta, _}, &1))
+    refute_received :backup
+
+    assert {:error,
+            %RunError{
+              reason: {:model_request_failed, %RequestError{status: 503}},
+              partial: %{usage: %Usage{input_tokens: 40, output_tokens: 1}}
+            }} = List.last(events)
+  end
+
   test "a buffered result with invalid candidate state cannot authorize tools or replace the model" do
     owner = self()
 

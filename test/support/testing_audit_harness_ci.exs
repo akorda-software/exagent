@@ -25,6 +25,7 @@ commands =
       {"c0", "mix",
        ["run", "test/support/consolidation_probe.exs", "--json", Path.join(evidence, "c0.json")]},
       {"docs", "elixir", ["-pa", beam <> "/*/ebin", "test/support/documentation_probe.exs"]},
+      {"cli_signal", "python3", ["test/support/cancellable_batch_signal_test.py"]},
       {"supervised_approval", "mix", ["run", "examples/supervised_approval.exs"]},
       {"r3", "elixir",
        [
@@ -85,7 +86,13 @@ results =
 sources =
   for path <-
         Path.wildcard("{lib,test,examples}/**/*.{ex,exs,template}") ++
-          ["mix.exs", "mix.lock", ".github/workflows/ci.yml"],
+          [
+            "examples/cancellable_batch.py",
+            "test/support/cancellable_batch_signal_test.py",
+            "mix.exs",
+            "mix.lock",
+            ".github/workflows/ci.yml"
+          ],
       do: {path, Base.encode16(:crypto.hash(:sha256, File.read!(path)), case: :lower)}
 
 beams =

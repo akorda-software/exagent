@@ -285,6 +285,117 @@ defmodule DocumentationProbe do
     clean!(diagnostics)
   end
 
+  test "model guide attaches Base64 under the history limit" do
+    snippet = block("docs/guides/models-and-limits.md", "## Send images and documents")
+    png = String.duplicate("synthetic attachment", 500)
+    pdf = "%PDF-1.4 sample"
+    agent = ExAgent.new(model: %TestModel{}, max_payload_bytes: 8_192, max_history_bytes: 65_536)
+
+    {{:ok, %{request_count: 1}}, _, diagnostics} =
+      evaluate(snippet, agent: agent, png: png, pdf: pdf)
+
+    clean!(diagnostics)
+
+    agent = %{agent | max_history_bytes: 8_192}
+    {outcome, _, diagnostics} = evaluate(snippet, agent: agent, png: png, pdf: pdf)
+
+    assert {:error,
+            %ExAgent.RunError{
+              reason: {:retention_limit_exceeded, %{boundary: :input, bytes: size, limit: 8_192}},
+              partial: %{request_count: 0}
+            }} = outcome
+
+    assert size > byte_size(png)
+    clean!(diagnostics)
+  end
+
+  test "model guide reports qualified usage and keeps a shared name unresolved" do
+    {usage, _, diagnostics} =
+      evaluate(block("docs/guides/models-and-limits.md", "### Qualify usage in an adapter"))
+
+    assert %{
+             requests: 1,
+             tokens: %{
+               quality: "normalized",
+               input: {120, "available"},
+               output: {nil, "unavailable"}
+             },
+             cost_cents: nil,
+             known_subtotal_cents: 0.25
+           } = usage
+
+    clean!(diagnostics)
+
+    model = fn provider, id -> ExAgent.Models.ReqLLM.new(model: %{provider: provider, id: id}) end
+    primary = model.(:openai, "shared-model")
+
+    reply =
+      ExAgent.Message.new_response([%Part.Text{content: "Answer."}], model_name: "shared-model")
+
+    {:ok, result} = ExAgent.run(ExAgent.new(model: %TestModel{script: [reply]}), "Read")
+    snippet = block("docs/guides/models-and-limits.md", "### Report the answering route")
+
+    for {id, expected} <- [
+          {"shared-model", %{route: :unknown, model: "shared-model"}},
+          {"backup-model", %{route: "primary", provider: "openai", model: "shared-model"}}
+        ] do
+      {report, _, diagnostics} =
+        evaluate(snippet, primary: primary, backup: model.(:anthropic, id), result: result)
+
+      assert %{answers: [^expected], total_cents: nil, known_subtotal_cents: nil} = report
+      clean!(diagnostics)
+    end
+  end
+
+  test "model guide retains the last ordinary step's tool return on exhaustion" do
+    {partial, _, diagnostics} =
+      evaluate(block("docs/guides/models-and-limits.md", "## Finish at the step limit"))
+
+    assert %{tool_calls: 1, request_count: 1} = partial
+    assert [%Part.ToolReturn{status: :succeeded, content: "Found."}] = returns(partial)
+    clean!(diagnostics)
+  end
+
+  test "output guide retries a wrong UTF-8 citation range against the original" do
+    {result, _, diagnostics} =
+      evaluate(block("docs/guides/tools-and-output.md", "### Verify a document citation"))
+
+    assert %{
+             request_count: 2,
+             output: %{"citation" => %{"start_byte" => first, "quote" => quote}}
+           } = result
+
+    assert first == byte_size("Página 2. ")
+    assert quote == "The permit expires in June."
+    assert [] = ExAgent.Result.citations(result)
+    assert Enum.any?(ExAgent.Message.parts(result.messages), &match?(%Part.Retry{}, &1))
+    clean!(diagnostics)
+  end
+
+  test "coordination and runtime guides complete a multimodal delegation and Plan" do
+    {plan, bindings, diagnostics} =
+      evaluate(
+        block("docs/guides/coordination.md", "### Delegate an attachment and track it in Plan")
+      )
+
+    assert [%{"id" => "chart", "status" => "completed"}] = plan
+    events = Keyword.fetch!(bindings, :events)
+    assert {:result, %{run_id: root, request_count: 5}} = List.last(events)
+
+    assert [%{parent_run_id: ^root, root_run_id: ^root}] =
+             for({:child, lineage, {:run_started, _}} <- events, do: lineage)
+
+    refute Enum.any?(events, &match?({:child, _, {type, _}} when type in [:result, :error], &1))
+    clean!(diagnostics)
+
+    {%{"chart-1" => :succeeded}, _, diagnostics} =
+      evaluate(block("docs/guides/runtime-and-events.md", "### Track a delegation in the stream"),
+        events: events
+      )
+
+    clean!(diagnostics)
+  end
+
   test "runtime guide subscribes before admission and consumes a terminal stream once" do
     {%{first: "a test response", second: "a test response"}, bindings, diagnostics} =
       evaluate(block("docs/guides/runtime-and-events.md", "## Start a conversation"))

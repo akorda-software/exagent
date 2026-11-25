@@ -775,6 +775,65 @@ larger requests. The default decision in that case is denial.
 A reviewer is a model and can be wrong; keep hard limits in permissions and in
 the tools themselves.
 
+### Verify a document citation
+
+Use nested JSON Schema fields for document identity, page and half-open
+UTF-8 byte offsets. The validator reads the trusted text from `ctx.deps`.
+
+```elixir
+object = fn properties ->
+  %{type: "object", properties: properties, required: Map.keys(properties),
+    additionalProperties: false}
+end
+
+schema = object.(%{
+  "claim" => %{type: "string", minLength: 1},
+  "citation" => object.(%{
+    "document_id" => %{type: "string", minLength: 1},
+    "page" => %{type: "integer", minimum: 1},
+    "start_byte" => %{type: "integer", minimum: 0},
+    "end_byte" => %{type: "integer", minimum: 1},
+    "quote" => %{type: "string", minLength: 1}
+  })
+})
+
+verify = fn %{"citation" => citation}, ctx ->
+  %{"document_id" => id, "page" => page, "start_byte" => first,
+    "end_byte" => last, "quote" => quote} = citation
+
+  with {:ok, text} <- Map.fetch(ctx.deps.pages, {id, page}),
+       true <- first < last and last <= byte_size(text),
+       ^quote <- binary_part(text, first, last - first) do
+    :ok
+  else
+    _ -> {:retry, "Use a verbatim source quote and half-open UTF-8 byte offsets."}
+  end
+end
+
+prefix = "Página 2. "
+quote = "The permit expires in June."
+first = byte_size(prefix)
+page = prefix <> quote
+cited = %{"claim" => quote, "citation" => %{
+  "document_id" => "permit", "page" => 2, "start_byte" => first,
+  "end_byte" => byte_size(page), "quote" => quote
+}}
+
+wrong = put_in(cited["citation"]["start_byte"], first - 1)
+model = %ExAgent.Models.Test{script: [Jason.encode!(wrong), Jason.encode!(cited)]}
+agent = ExAgent.new(model: model, output: schema, output_mode: :prompted,
+  output_validators: [verify])
+
+{:ok, result} = ExAgent.run(agent, "Cite permit page 2 with byte offsets. " <> page,
+  deps: %{pages: %{{"permit", 2} => page}})
+result
+```
+
+This verifies the cited excerpt's identity and bytes. Add a domain check
+if the claim must follow from the excerpt. An application citation lives in
+`result.output`. [Provider citations](models-and-limits.md#read-citations-from-a-response)
+come from the adapter and can be absent.
+
 ## Return a JSON object without Ecto
 
 Pass an object JSON Schema map directly to `:output`. JSV checks the schema at

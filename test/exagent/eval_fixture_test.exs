@@ -1,5 +1,6 @@
 defmodule ExAgent.EvalFixtureTest do
   use ExUnit.Case, async: false
+  import ExUnit.CaptureIO
   alias ExAgent.{Eval, Fixture, RequestError, Store, Tool}
   alias ExAgent.Compaction.Summary
   alias ExAgent.Coordination.Composition
@@ -340,6 +341,70 @@ defmodule ExAgent.EvalFixtureTest do
     on_exit(fn -> if old, do: System.put_env("CI", old), else: System.delete_env("CI") end)
     System.put_env("CI", "true")
     assert Mix.Tasks.Exagent.Eval.execute(["--record"]) == 2
+  end
+
+  @tag :tmp_dir
+  test "Mix reports keep excerpts and judge reasons out of CI by default", %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/private_eval.exs", """
+      defmodule PrivateReportSuite do
+        use ExAgent.Eval.Suite, name: "private"
+        alias ExAgent.{Eval, Models.Test}
+        def cases, do: [Eval.Case.new("excerpt", "PRIVATE INPUT")]
+        def target(_), do: ExAgent.new(model: %Test{label: "PRIVATE EXCERPT CASSETTE MARKER"})
+        def evaluators do
+          [Eval.judge(model: %Test{label: "PRIVATE REASON CASSETTE MARKER\nVERDICT: FAIL"}, criteria: "correct")]
+        end
+        def options, do: [fixtures: [redact_response: &redact/1]]
+        defp redact(response) do
+          parts = Enum.map(response.parts, fn part ->
+            %{part | content: String.replace(part.content, "CASSETTE MARKER", "[redacted]")}
+          end)
+          %{response | parts: parts}
+        end
+      end
+      """)
+
+      run = fn args ->
+        capture_io(fn ->
+          assert mix_eval(~w(--min-pass-rate 0.0) ++ args, PrivateReportSuite) == 0
+        end)
+      end
+
+      record = ~w(--record --allow-ci-record)
+      text = run.(record ++ ~w(--save baseline.json))
+      assert text =~ "FAIL excerpt"
+      refute text =~ "PRIVATE REASON"
+
+      [cassette] = Path.wildcard("evals/fixtures/*.json")
+      assert File.read!(cassette) =~ "[redacted]"
+      refute File.read!(cassette) =~ "CASSETTE MARKER"
+
+      saved = Jason.decode!(File.read!("baseline.json"))
+      assert [row] = saved["results"]
+      refute Map.has_key?(row, "output_preview")
+      assert [%{"reason" => nil}] = row["scores"]
+      assert {:ok, baseline} = Report.from_map(saved)
+      assert baseline.summary.pass_rate == 0.0
+
+      replay_json = Jason.decode!(run.(~w(--baseline baseline.json --format json)))
+      assert [replay] = replay_json["results"]
+      refute Map.has_key?(replay, "output_preview")
+      assert [%{"reason" => nil}] = replay["scores"]
+
+      opted_in = run.(record ++ ~w(--include-content --format json --save detailed.json))
+      assert opted_in =~ "PRIVATE EXCERPT"
+      assert opted_in =~ "PRIVATE REASON"
+      assert [detailed] = Jason.decode!(File.read!("detailed.json"))["results"]
+      assert detailed["output_preview"] == "PRIVATE EXCERPT [redacted]"
+      assert [%{"reason" => reason}] = detailed["scores"]
+      assert reason =~ "PRIVATE REASON"
+      refute File.read!(cassette) =~ "CASSETTE MARKER"
+
+      assert run.(record ++ ~w(--include-content)) =~ "PRIVATE REASON"
+    end)
   end
 
   defp mix_eval(args, suite) do

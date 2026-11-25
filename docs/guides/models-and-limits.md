@@ -372,8 +372,18 @@ empty list with `:invalid_prompt`. The model then accepts or rejects each
 modality before IO: images need `:image` in the model's input modalities, and
 PDFs need `:pdf` and a transport that sends documents: OpenRouter, Anthropic,
 Google or OpenAI on `:openai_responses_v1` (an `input_file` part). Stock OpenAI
-Chat and the OpenAI `:text_v1` profile accept only images. Base64 content counts towards
-`max_history_bytes`, so raise it for large files.
+Chat and the OpenAI `:text_v1` profile accept only images.
+
+| Boundary | What it checks |
+| --- | --- |
+| Host upload or fetch | Limit raw bytes before building the prompt. Check the declared media type against the file and bound image dimensions or decoded size. The host chooses which remote URLs it trusts. |
+| Prompt parts | ExAgent checks shape, UTF-8, Base64 and URL scheme. Valid Base64 with an `image/png` label can still encode text. |
+| `:max_history_bytes` | Caps the complete retained history as uncompressed Erlang external terms. At admission this includes the new prompt, with Base64 data and part metadata. An oversized input returns `{:retention_limit_exceeded, %{boundary: :input, bytes: bytes, limit: limit}}`. |
+| `:max_payload_bytes` | Caps individual decoded responses, outputs and tool payloads. A prompt attachment spends the history budget. An image **returned by a tool** spends its reserved return slot and the remaining history budget. |
+| Model and transport | Check supported modalities and provider size and context limits separately. |
+
+Use the host's upload limit when reading a file. Base64 adds roughly one
+third to its byte size before history encoding.
 
 ## Read citations from a response
 
@@ -718,10 +728,12 @@ timeout at the remaining time. Once the deadline expires, Fallback stops
 checking candidates, including those inside a nested group. A compatibility
 check already in progress can finish. If a previous attempt returned a
 provider error, you receive that error and its reported state. With no
-dispatched error you receive a total timeout. A stream is retried only if it fails before its
-first event. With `retry_transport: true`, that includes a closed connection
-or a timeout waiting for the first event. Once text or another event has
-reached the caller, a later timeout ends that stream.
+dispatched error you receive a total timeout. A stream can retry when its
+first **model** event is an eligible error. A cumulative `:usage` event
+commits the stream, even if the caller saw no text deltas. A subsequent
+503 ends the stream with the reported usage and avoids another potentially
+billable attempt. With `retry_transport: true`, an eligible transport
+failure before the first event can also retry.
 
 In streaming mode, the ReqLLM adapter exposes a direct HTTP error's status
 and its `Retry-After` delay when available. A 429 asking for 60 seconds
@@ -804,9 +816,6 @@ estimate = ExAgent.CostGuard.estimator(%{
 ExAgent.run(agent, "Hello!", estimate_cost: estimate)
 ```
 
-For reconciliation after the run, each response's `model_name` identifies
-the answering model when the adapter supplies it.
-
 Switching models mid-conversation sends one model's responses to another.
 `Models.ReqLLM` rejects that by default. With `foreign_history: :portable` it
 sends history it cannot replay natively (another model's responses, or its
@@ -836,6 +845,42 @@ from executing and leaves the approval ready for a compatible group.
 History selection then runs candidate preflights in order and stops at the
 first acceptance or terminal error. Ordinary fallbacks can use adapters
 without a continuation preflight callback.
+
+### Report the answering route
+
+An adapter can include a `model_name` in each accepted response. Map it to a
+configured route only when that name is unique across the candidate leaves.
+Use a host label and the pair `{Model.system(model), Model.model_name(model)}`
+in your route inventory. The pair can distinguish two providers with the
+same model ID. Multiple endpoints for one provider and model need their own
+labels.
+
+```elixir
+alias ExAgent.{Message.Response, Model}
+
+routes = [{"primary", primary}, {"backup", backup}]
+by_name = Enum.group_by(routes, fn {_, model} -> Model.model_name(model) end)
+
+answers =
+  for %Response{model_name: name} <- result.new_messages do
+    case by_name[name] do
+      [{route, model}] -> %{route: route, provider: Model.system(model), model: name}
+      _ -> %{route: :unknown, model: name}
+    end
+  end
+
+%{
+  answers: answers,
+  total_cents: result.cost_cents,
+  known_subtotal_cents: result.usage.accounting["cost"]["subtotal_cents"]
+}
+```
+
+For shared model names, record a host route label where the adapter or
+transport observes the actual attempt. Join that receipt to your report.
+Keep the route unknown when the evidence is missing. The run totals can
+include failed attempts and children, so an answering route gives no
+per-route bill.
 
 ## Share a provider quota across runs
 
@@ -1024,10 +1069,88 @@ subtotal. In-flight requests can exceed a threshold, and the provider's
 invoice can differ from the estimate. See `ExAgent.UsageLimits` and
 `ExAgent.CostGuard`.
 
+### Qualify usage in an adapter
+
+If the adapter has plain counts, leave `accounting: nil` and use `nil` for
+unreported counts. ExAgent qualifies them as `"reported"`. For normalized
+data, send the full string-keyed v1 map. `Message.new_response/2` names the
+invalid field, for example `:usage.accounting.source`.
+
+```elixir
+alias ExAgent.Message
+alias ExAgent.Message.{Part, Usage}
+
+usage = %Usage{
+  input_tokens: 120,
+  output_tokens: nil,
+  accounting: %{
+    "version" => 1,
+    "source" => "model",
+    "quality" => "normalized",
+    "provider_presence" => "unknown",
+    "input_semantics" => "unknown",
+    "reasoning_semantics" => "unknown",
+    "availability" => %{
+      "input" => "available",
+      "output" => "unavailable",
+      "cache_read" => "unavailable",
+      "cache_write" => "unavailable",
+      "reasoning" => "unavailable"
+    },
+    "cost" => %{
+      "source" => "estimator",
+      "quality" => "estimated",
+      "availability" => "partial",
+      "cents" => nil,
+      "subtotal_cents" => 0.25
+    }
+  }
+}
+
+reply = Message.new_response([%Part.Text{content: "Answer."}], usage: usage)
+agent = ExAgent.new(model: %ExAgent.Models.Test{script: [reply]})
+{:ok, result} = ExAgent.run(agent, "Read the source.")
+%{"availability" => coverage, "quality" => quality, "cost" => cost} = result.usage.accounting
+
+%{
+  requests: result.request_count,
+  tokens: %{
+    quality: quality,
+    input: {result.usage.input_tokens, coverage["input"]},
+    output: {result.usage.output_tokens, coverage["output"]}
+  },
+  cost_cents: result.cost_cents,
+  known_subtotal_cents: cost["subtotal_cents"]
+}
+```
+
+Check coverage for each dimension before treating a token count as measured.
+`request_count` counts host admissions, including a Fallback request as one.
+The subtotal covers the priced portion. The total stays `nil` when some
+cost is unknown.
+
 ## Finish at the step limit
 
-By default a run that reaches `max_steps` fails with `:max_steps_exceeded`.
-With `on_max_steps: :final`, the last allowed step asks for an answer instead:
+The default `on_max_steps: :error` gives the last step its regular tool
+authority. If the model uses a tool and needs another request, the run fails
+with `{:max_steps_exceeded, max_steps}`. The tool's return stays in the partial
+history.
+
+```elixir
+alias ExAgent.Message.Part.ToolCall
+
+lookup = ExAgent.Tool.new(name: "lookup", call: fn _, _ -> "Found." end)
+call = %ToolCall{tool_name: "lookup", tool_call_id: "lookup-1", args: %{}}
+model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}]}
+agent = ExAgent.new(model: model, tools: [lookup], max_steps: 1)
+
+{:error, %ExAgent.RunError{reason: {:max_steps_exceeded, 1}, partial: partial}} =
+  ExAgent.run(agent, "Look up the answer.")
+
+partial
+```
+
+With `on_max_steps: :final`, the last allowed step asks for an answer.
 
 ```elixir
 agent = ExAgent.new(model: model, tools: tools, max_steps: 8, on_max_steps: :final)
@@ -1037,8 +1160,8 @@ In step `max_steps` the function tools stay declared but cannot be called (the
 model gets `tool_choice: none`, or the output tool for structured output), and
 that request alone ends with a user instruction saying the limit was reached.
 The instruction is not added to the conversation history. If the model still
-calls a function tool, the call is not executed (it gets a `not_executed`
-return) and the run fails with `:max_steps_exceeded`. Each agent's `max_steps`
+calls a function tool, the call gets a `:not_executed` return and the run
+fails with `{:max_steps_exceeded, max_steps}`. Each agent's `max_steps`
 limits its own loop. The root [`request_limit`](#bound-requests-and-tool-calls)
 caps admitted model requests across the parent and its scoped children, and
 each admission can include several provider attempts with

@@ -695,15 +695,16 @@ return `{:error, :tool_data_limit}` and the call goes on. Delivery is
 synchronous, so a slow consumer spends the tool's timeout.
 
 With `child_events: :all`, children started with `ExAgent.run_child/4` (and
-the delegation tools built on it) hand their elements to the parent's stream
-as `{:child, %{run_id: id, parent_run_id: id, root_run_id: id}, element}`,
-streaming text like the parent. A grandchild arrives once, with its own
-lineage. A Server publishes a child's element as an Event of that type whose
-envelope carries the child's lineage.
+the delegation tools built on it) forward progress as
+`{:child, %{run_id: id, parent_run_id: parent_id, root_run_id: root_id}, element}`.
+A grandchild arrives once, with its own lineage. A Server publishes the same
+progress with the child's lineage in the event envelope. The stream's
+`:result` or `:error` closes the root. Each `run_child/4` returns its own
+outcome directly to the caller inside the run.
 
-Keep a catch-all clause: new element types can be added. Every started step
-finishes once before the terminal, also on failure and pause. If the worker is
-killed, the stream ends with the error terminal alone.
+Keep a catch-all clause for future element types. Every started root step
+finishes once before the terminal, also on failure and pause. If the root
+worker is killed, the stream ends with the error terminal alone.
 Deltas can span tool and corrective-output requests; they are provisional until
 the final validated result. A tool may already have performed its action
 before the first delta arrives. If you stop reading, check the outcome with
@@ -727,6 +728,60 @@ combined. Cumulative usage updates replace the previous snapshot, and tool
 argument previews are only stream elements. Both are outside that fragment count.
 Custom streaming adapters should honor the request deadline and release their
 resources when enumeration halts.
+
+### Track a delegation in the stream
+
+For a tool that calls one child, use the root tool call ID to track the
+delegation and the tool return's `status` to close it. This reducer consumes
+the events from the [Plan example](coordination.md#delegate-an-attachment-and-track-it-in-plan).
+
+```elixir
+Enum.reduce(events, %{}, fn
+  {:tool_call_started, %{call: %{tool_name: "inspect_chart", tool_call_id: id}}}, calls ->
+    Map.put(calls, id, :running)
+
+  {:tool_call_finished, %{return: %{tool_name: "inspect_chart", tool_call_id: id,
+      status: status}}}, calls ->
+    Map.put(calls, id, status)
+
+  {:error, _}, calls ->
+    Map.new(calls, fn
+      {id, :running} -> {id, :interrupted}
+      closed -> closed
+    end)
+
+  _event, calls ->
+    calls
+end)
+```
+
+A tool can call several children. If the UI needs separate receipts, emit a
+`:tool_data` update for each outcome when `run_child/4` returns.
+
+### Cancel a Mix batch with Ctrl-C
+
+Run the offline recipe from the checkout on POSIX with Python 3.
+
+```bash
+EXAGENT_OFFLINE=1 MIX_ENV=test python3 examples/cancellable_batch.py \
+  --output /tmp/research-batch.json --timeout 30000 --stall
+```
+
+Press Ctrl-C after `second waiting for model`. The launcher gives Mix its own
+session and forwards terminal SIGINT as SIGUSR2. Elixir's `System.trap_signal/2`
+handles `:sigusr2`. Its handler sends a cancellation message to the task caller.
+
+A supervised task owns stream enumeration. The caller can stop that owner
+while a request is waiting for its next element. Both the caller and every
+run use the same absolute monotonic deadline. Ctrl-C exits 130 and deadline
+expiry exits 124. Stream ownership cancels outstanding local work. External
+effects may already have happened.
+
+Each successful terminal contributes one row. The caller stages the output in
+the destination directory, checks cancellation and deadline, then commits
+with a rename. A cancellation or deadline observed before commit preserves
+the previous file. Remove `--stall` to publish both rows. The Mix script is
+`examples/cancellable_batch.exs`.
 
 ## Run work in the background
 

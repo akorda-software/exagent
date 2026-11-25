@@ -8,6 +8,11 @@ defmodule ExAgent.Message.Usage do
   `payload_omitted` marks bounded postdecode omission of oversized details or
   dimensions. Retained metric availability remains explicit; omitted values
   are not zero. The marker is versioned independently of accounting v1.
+
+  An adapter with plain counts can set `accounting: nil` and use `nil` for
+  any unreported count. `ExAgent.Message.new_response/2` qualifies those
+  counts as reported. Supply a complete version 1 map to describe normalized
+  or partial usage. See [the usage example](models-and-limits.md#qualify-usage-in-an-adapter).
   """
   @derive [Jason.Encoder]
   @enforce_keys [:input_tokens, :output_tokens]
@@ -324,18 +329,45 @@ defmodule ExAgent.Message.Usage do
 
   @doc false
   def validate(usage) do
-    if valid?(usage), do: :ok, else: {:error, :invalid_model_usage}
+    if invalid_field(usage), do: {:error, :invalid_model_usage}, else: :ok
   end
 
-  defp valid?(%__MODULE__{} = usage) do
-    Enum.all?([usage.input_tokens, usage.output_tokens], &counter?/1) and
-      valid_omission?(usage.payload_omitted) and
-      is_map(usage.details) and
-      (usage.accounting == nil or
-         (accounting_valid?(usage.accounting) and available_values?(usage)))
+  @doc false
+  def validate!(nil, _label), do: :ok
+
+  def validate!(usage, label) do
+    case invalid_field(usage) do
+      nil ->
+        :ok
+
+      {field, expected} ->
+        raise ArgumentError, "invalid #{label} option :#{field}: expected #{expected}"
+    end
   end
 
-  defp valid?(_), do: false
+  defp invalid_field(%__MODULE__{} = usage) do
+    cond do
+      not counter?(usage.input_tokens) ->
+        {"usage.input_tokens", "nil or a non-negative integer"}
+
+      not counter?(usage.output_tokens) ->
+        {"usage.output_tokens", "nil or a non-negative integer"}
+
+      not valid_omission?(usage.payload_omitted) ->
+        {"usage.payload_omitted", "a valid omission marker"}
+
+      not is_map(usage.details) ->
+        {"usage.details", "a map"}
+
+      is_nil(usage.accounting) ->
+        nil
+
+      true ->
+        invalid_accounting(usage.accounting) || invalid_measurement(usage)
+    end
+  end
+
+  defp invalid_field(_), do: {"usage", "nil or a Message.Usage struct"}
 
   defp valid_omission?(marker) do
     ExAgent.Retention.Marker.validate!(marker)
@@ -344,10 +376,10 @@ defmodule ExAgent.Message.Usage do
     _ -> false
   end
 
-  defp available_values?(usage) do
+  defp invalid_measurement(usage) do
     details = additive_details(usage.details)
 
-    Enum.all?(
+    Enum.find_value(
       [
         {"input", usage.input_tokens},
         {"output", usage.output_tokens},
@@ -356,8 +388,10 @@ defmodule ExAgent.Message.Usage do
         {"reasoning", details["reasoning_tokens"]}
       ],
       fn {key, value} ->
-        usage.accounting["availability"][key] != "available" or
-          (is_integer(value) and value >= 0)
+        if usage.accounting["availability"][key] == "available" and is_nil(value) do
+          {"usage.accounting.availability.#{key}",
+           "a non-negative count for an available dimension"}
+        end
       end
     )
   end
@@ -366,33 +400,82 @@ defmodule ExAgent.Message.Usage do
   defp counter?(n), do: is_integer(n) and n >= 0
   defp number?(nil), do: true
   defp number?(n), do: is_number(n) and n >= 0
-  defp keys?(map, keys), do: is_map(map) and Enum.sort(Map.keys(map)) == Enum.sort(keys)
 
-  defp accounting_valid?(a) do
-    keys?(
-      a,
-      ~w(version source quality provider_presence input_semantics reasoning_semantics availability cost)
-    ) and
-      a["version"] == 1 and a["source"] in ~w(model req_llm aggregate legacy_snapshot) and
-      a["quality"] in ~w(reported normalized mixed unknown) and
-      a["provider_presence"] == "unknown" and
-      a["input_semantics"] in ~w(inclusive exclusive_cache unknown) and
-      a["reasoning_semantics"] in ~w(included_in_output separate unknown) and
-      keys?(a["availability"], @dimensions) and
-      Enum.all?(Map.values(a["availability"]), &(&1 in @availability)) and
-      cost_valid?(a["cost"])
+  defp invalid_accounting(accounting) when is_map(accounting) and not is_struct(accounting) do
+    cond do
+      accounting["version"] != 1 ->
+        {"usage.accounting.version", "1"}
+
+      accounting["source"] not in ~w(model req_llm aggregate legacy_snapshot) ->
+        {"usage.accounting.source", "model, req_llm, aggregate or legacy_snapshot"}
+
+      accounting["quality"] not in ~w(reported normalized mixed unknown) ->
+        {"usage.accounting.quality", "reported, normalized, mixed or unknown"}
+
+      accounting["provider_presence"] != "unknown" ->
+        {"usage.accounting.provider_presence", "unknown"}
+
+      accounting["input_semantics"] not in ~w(inclusive exclusive_cache unknown) ->
+        {"usage.accounting.input_semantics", "inclusive, exclusive_cache or unknown"}
+
+      accounting["reasoning_semantics"] not in ~w(included_in_output separate unknown) ->
+        {"usage.accounting.reasoning_semantics", "included_in_output, separate or unknown"}
+
+      true ->
+        invalid_availability(accounting["availability"]) || invalid_cost(accounting["cost"]) ||
+          extra_fields(accounting, 8, "usage.accounting")
+    end
   end
 
-  defp cost_valid?(cost) do
-    keys?(cost, ~w(cents subtotal_cents source quality availability)) and
-      cost["source"] in ~w(req_llm estimator aggregate mixed unknown) and
-      cost["quality"] == "estimated" and
-      cost["availability"] in @availability and number?(cost["cents"]) and
-      number?(cost["subtotal_cents"]) and
-      if cost["availability"] == "available",
-        do: is_number(cost["cents"]) and cost["cents"] == cost["subtotal_cents"],
-        else: cost["cents"] == nil
+  defp invalid_accounting(_), do: {"usage.accounting", "nil or a version 1 map with string keys"}
+
+  defp invalid_availability(availability)
+       when is_map(availability) and not is_struct(availability) do
+    case Enum.find(@dimensions, &(availability[&1] not in @availability)) do
+      nil -> extra_fields(availability, length(@dimensions), "usage.accounting.availability")
+      key -> {"usage.accounting.availability.#{key}", "available, unavailable or partial"}
+    end
   end
+
+  defp invalid_availability(_),
+    do: {"usage.accounting.availability", "a map of all five dimensions"}
+
+  defp invalid_cost(cost) when is_map(cost) and not is_struct(cost) do
+    cents = cost["cents"]
+    subtotal = cost["subtotal_cents"]
+    availability = cost["availability"]
+
+    cond do
+      cost["source"] not in ~w(req_llm estimator aggregate mixed unknown) ->
+        {"usage.accounting.cost.source", "req_llm, estimator, aggregate, mixed or unknown"}
+
+      cost["quality"] != "estimated" ->
+        {"usage.accounting.cost.quality", "estimated"}
+
+      availability not in @availability ->
+        {"usage.accounting.cost.availability", "available, unavailable or partial"}
+
+      not Map.has_key?(cost, "cents") or not number?(cents) ->
+        {"usage.accounting.cost.cents", "nil or a non-negative number"}
+
+      not Map.has_key?(cost, "subtotal_cents") or not number?(subtotal) ->
+        {"usage.accounting.cost.subtotal_cents", "nil or a non-negative number"}
+
+      availability == "available" and (is_nil(cents) or cents != subtotal) ->
+        {"usage.accounting.cost.cents", "a number equal to subtotal_cents for available cost"}
+
+      availability != "available" and not is_nil(cents) ->
+        {"usage.accounting.cost.cents", "nil when the full cost is unavailable"}
+
+      true ->
+        extra_fields(cost, 5, "usage.accounting.cost")
+    end
+  end
+
+  defp invalid_cost(_), do: {"usage.accounting.cost", "a map of estimated cost and coverage"}
+
+  defp extra_fields(map, size, field),
+    do: if(map_size(map) != size, do: {field, "only the documented string keys"})
 
   @doc false
   def to_map(usage) do

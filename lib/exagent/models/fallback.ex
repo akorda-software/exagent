@@ -38,7 +38,9 @@ defmodule ExAgent.Models.Fallback do
   A gateway may still bill an upstream attempt behind a 502 or 504. Other
   errors, including configuration errors detected before IO, return
   immediately. A streaming request is retried only when its first event is a
-  retryable error; once output has been emitted the stream is committed.
+  retryable error. The first nonterminal event commits the stream, even a
+  `:usage` update that produced no public text. A later failure returns the
+  error and its usage without making another provider attempt.
   A buffered result that violates `c:ExAgent.Model.request/4` ends the request
   with a `RequestError` whose reason is `:invalid_model_result` before
   the response or candidate state is used. Fallback's own failures use
@@ -84,8 +86,8 @@ defmodule ExAgent.Models.Fallback do
   `estimate_cost` callback receives this fallback struct and the usage.
   To budget across candidates with different prices, pass the highest input
   rate and highest output rate across `models` to `ExAgent.CostGuard.estimator/1`.
-  After the run, each response's `model_name` is available for reconciliation
-  when the adapter supplies it.
+  After the run, a response's `model_name` identifies a candidate only when
+  the adapter supplies a name unique within the group.
 
   Build the group with `new/1`. Each leaf model must export `request/4`,
   `model_name/1` and `system/1`. Resolve catalogue entries and spec

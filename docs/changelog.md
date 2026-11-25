@@ -11,6 +11,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- `Message.new_response/2` names the invalid `Usage` field, for example
+  `:usage.accounting.source` for a missing source. Rescue `ArgumentError`
+  by class or update comparisons against its old generic message.
+  [Usage example](guides/models-and-limits.md#qualify-usage-in-an-adapter)
+
 - Forced ReqLLM stream cleanup shuts down the stock stream server before
   killing an exit-trapping producer, avoiding OTP reports with request data
   on that shutdown path.
@@ -408,6 +413,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `%{serialization_error: true}` in `payload.output` and a hidden history row.
   `Server.chat/3` returns the original value. `Event.strip_content/2` clears
   the projected value. [Migration](guides/migration.md#results-and-output-unions)
+
+- The runtime guide has a runnable POSIX Mix batch with a Ctrl-C bridge, a batch
+  deadline and atomic publication after the final accepted output. It also
+  shows how a tool return closes a delegation tracked from stream progress.
+  [CLI recipe](guides/runtime-and-events.md#cancel-a-mix-batch-with-ctrl-c)
+
+- `:run_finished` projects an accepted Ecto value to JSON. Read the object from
+  `payload.output`. A schema's custom Jason encoder still applies. The default
+  Ecto dump observes the run's payload byte limit. `Server.chat/3` returns the
+  original value. `Event.strip_content/2` clears the projected value.
+
 - When a Server's `:model_codec` map omits `:dump` or `:load`, its startup
   `ArgumentError` names the missing field. Handle the exception by class or
   update checks for the generic continuation error text.
@@ -712,6 +728,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   excerpts and ranges cleared. Return citations with any safe excerpts and
   valid ranges you want to record. Re-record existing cassettes that may
   contain inherited private excerpts. [Testing guide](guides/testing.md)
+
+- `mix exagent.eval --save` and `--format json` omit output previews and
+  write `null` for evaluator reasons. The default text report uses portable
+  diagnostics and omits reasons. Add `--include-content` for detailed reports.
+  Existing baselines still load. Regenerate old artifacts to omit their content.
+  [CI reports](guides/testing.md#replay-an-evaluation-suite-in-ci)
 
 - All structured output uses the guarded transcript. A successful snapshot
   retry publishes the already validated final and expires earlier page cursors.

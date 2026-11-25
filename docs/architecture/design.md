@@ -279,9 +279,12 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   (`continuation`, solo raíz) y `run_step_finished` (`step outcome`, con outcome
   `:continued|:retry|:succeeded|:paused|:failed`): todo paso iniciado termina una
   vez antes del terminal, también en fallo y pausa. Con `child_events: :all`, los
-  elementos de un hijo de `run_child/4` llegan como `{:child, %{run_id
+  elementos de progreso de un hijo de `run_child/4` llegan como `{:child, %{run_id
   parent_run_id root_run_id}, elemento}` con el linaje del hijo (un nieto, una
-  sola vez y con el suyo). Un worker matado no emite
+  sola vez y con el suyo). Solo la raíz cierra la enumeración. Cada
+  `run_child/4` entrega su resultado a su llamante y el retorno cierra la
+  llamada de tool que lo contiene. Una tool puede llamar a varios hijos.
+  Un worker matado no emite
   `run_step_finished`: el guardián sintetiza el terminal `{:error, _}`
   (`{:worker_exit, r}` tras progreso). Entrega síncrona: el guardián es un broker
   de una entrega por demanda; el worker (que arranca bloqueado) y cada tarea de
@@ -360,6 +363,8 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - `accounting: :strict` por defecto; `:estimated` exige `request_limit` finito en el ámbito o ancestro.
 - Estimador explícito tiene precedencia sobre el coste público de ReqLLM; `unknown`/error no cae a otro.
 - Retención en bytes EFT post-decode (no tokens/JSON/RAM): P por payload, H por historia, 1 B..64 MiB.
+  Los adjuntos de entrada forman parte del prompt canónico y consumen H en
+  la admisión. El host controla formato y tamaño del archivo antes de crear el prompt.
 - Stream acotado: fragmento ≤ 64 KiB, acumulado ≤ min(P, 1 MiB), ≤ 4 096 fragmentos por petición.
 - Deadline absoluto monotónico; descendientes solo lo acortan; no interrumpe callbacks del host.
 - Instrucciones se anteponen a la historia canónica solo en el primer turno; `params.instructions` es metadata.
@@ -367,7 +372,8 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
 - Pausa confirmada cierra el intento con `:stop`/`:paused`; contar runs filtrando `:succeeded`.
 
 **Límites conocidos.**
-- Con `on_max_steps: :error` las tools del último paso se ejecutan y luego el run falla.
+- Con `on_max_steps: :error` el último paso admite tools. Si el modelo necesita
+  otro paso, el run falla con `{:max_steps_exceeded, max_steps}` y conserva los retornos.
 - Con `:continuation`, `:ask` siempre pausa; pasar además `:approve` lanza `ArgumentError`.
 - Retención mide el término materializado; no protege mailbox ni buffers del adapter.
 - `{:ok, value, %Usage{}}` aporta uso fuera del ámbito (Advisor); se cuenta una vez, sin precio del modelo.
@@ -603,6 +609,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   - `validate_resume/4`: preflight sin IO, obligatorio para una continuación persistida (si falta, `:model_continuation_preflight_required`). El run lo llama al reanudar y antes de cada petición; su fallo tiene la forma de una petición, `{:model_request_failed, %RequestError{}}` (también un Fallback con todos los candidatos en mismatch o un grupo inválido). Solo la falta del callback y `:invalid_model_continuation_preflight` (lanzó o salió del contrato) son razones propias. `Continuation.reconcile_model/5` devuelve la razón del callback tal cual.
   - `continuation_binding/1`: JSON de ≤4096 B sin credenciales; si falta, `{:ok, nil}`. Sus errores se normalizan a `:invalid_model_continuation_binding` o `:model_continuation_binding_too_large`.
 - Reglas de la respuesta: los IDs de tool call son strings UTF-8 de 1..512 B, distintos entre sí (con `nil`, ExAgent genera uno). La respuesta debe ser JSON-portable si se persiste. `Model.request` rechaza un historial con payload omitido (`:omitted_payload_history`).
+- `Message.new_response/2` indica el campo inválido de `Usage` en un
+  `ArgumentError` sin copiar su valor. El ledger traduce la misma validación al
+  motivo operativo `:invalid_model_usage`.
 - `Message.Response.citations/1` devuelve citas tipadas con referencia HTTP(S),
   ID de adjunto o ID/índice de documento. Cada rango de respuesta usa bytes
   UTF-8 sobre el texto concatenado. Los rangos de fuente conservan las
@@ -688,7 +697,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Solo reintenta un `RequestError` sin `partial_response` cuyo status esté en `retry_statuses`. Con `retry_transport: true` reintenta también los fallos de transporte y `{:timeout, :total}`.
 - Espera: `max(backoff con jitter, Retry-After)`. Si supera `max_backoff_ms` o el plazo, salta al siguiente candidato.
 - Preflight: `validate_resume/4` se llama al llegar a cada candidato y tras adoptar un estado nuevo. Solo `{:continuation_mismatch, :target | :routing | :mode}` sin status, transporte ni parcial salta al candidato. Cualquier otro error es terminal, también dentro de un grupo anidado.
-- Streaming: solo reintenta si el primer evento es un error; a partir de ahí el stream queda comprometido.
+- Streaming: la selección puede reintentar si el primer evento del modelo
+  es un error elegible. Un reporte acumulado de uso compromete el intento
+  aunque el stream público todavía no tenga deltas de texto.
 - Estado: adopta el `RequestError.model` válido de cada candidato, y el error del grupo lleva el grupo actualizado o nil. Un éxito malformado da `RequestError{provider: :fallback, reason: :invalid_model_result}`.
 - Uso: si un intento despachado anterior falló sin informar de uso, el uso de la respuesta (o del parcial) se marca `partial`.
 - `profile` es la intersección de los perfiles, y `normalized` contamina al grupo. `model_name/1` y `system/1` informan del primer candidato.
@@ -1578,6 +1589,10 @@ unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unkno
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
 - `Fixture.open/2` con `:tool_stubs` vincula callbacks por nombre al árbol de ejecución. Se eligen tras validar argumentos y permisos, antes del intent. Una delegación durable exige `:delegate` y ejecuta el hijo del binding de prueba. La política raíz C7 incluye la huella del inventario y de la referencia de política del host. En la reanudación se vuelve a suministrar la fixture.
 - `mix exagent.eval` sale con 2 ante una opción repetida, cassette ausente, ilegible o no escrita, miss anidado o rechazos del guard (`Fixture.denials/0`); con 1 solo por el gate. El informe acota cada `reason` a 2 KiB (`reasons: false` lo omite) y `from_json/1` lee con tablas explícitas, sin átomos previos.
+- `--save` y `--format json` usan `output_preview: 0, reasons: false` por
+  defecto. La consola de texto muestra diagnósticos portables sin razones
+  del evaluador. `--include-content` habilita el informe detallado. La suite
+  aplica sus propios redactores al grabar la cassette.
 - En `tool_called`, si se omitieron partes de la respuesta, la cuenta es una cota inferior y un resultado indecidible es un error de calificación. `:status` empareja las llamadas por ID dentro del lote y cada parte de usuario cierra el lote.
 - Una cobertura desconocida no equivale a cero. Tokens, peticiones y llamadas a herramientas llevan cobertura propia.
 - El uso del grading va en `grading`, fuera de los totales del target. Un evaluador con `:model` que no reporta uso, lanza o agota `:evaluator_timeout` deja su parte desconocida; uno sin `:model` que no reporta nada cuenta como sin uso. `judge/1` reporta cada revisión, también el recordatorio de formato y la fallida, y su agente se llama `"exagent.eval.judge"` en telemetría y trazas.
@@ -1815,6 +1830,22 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Privacidad de informes Eval en la CLI
+
+- **Problema.** Un baseline de `mix exagent.eval --save` podía guardar citas y razones que los redactores de cassette de la suite no filtraban.
+- **Decisión.** Omitir extractos y razones al guardar o imprimir JSON. Mostrar diagnósticos portables en texto y habilitar los detalles con `--include-content`.
+- **Alternativas.** Una opción de privacidad por suite obliga a recordar la protección en cada pipeline. Los redactores de cassette operan en la respuesta grabada y el informe puede incluir motivos creados por evaluadores del host.
+- **Impacto y migración.** Añadir `--include-content` a los comandos que consumen extractos o razones. El lector admite ambos informes en v1/v2. Regenerar los archivos previos para aplicarles la política.
+- **Evidencia.** `eval_fixture_test.exs` verifica una cassette redactada, los reportes por defecto, el opt-in y la lectura del baseline en replay.
+
+### 2026-11-25 — Diagnóstico de uso calificado en la construcción de respuestas
+
+- **Problema.** Un mapa abreviado de `Usage.accounting` solo daba `expected nil or valid usage`.
+- **Decisión.** Una validación compartida identifica el primer campo inválido o ausente usando la ruta y la expectativa. Los valores de entrada quedan fuera de la excepción.
+- **Alternativas.** Una segunda validación en el constructor duplicaría las reglas del ledger. Completar el mapa con defaults ocultaría la evidencia que falta.
+- **Impacto y migración.** Los manejadores que comparaban el texto anterior pueden capturar `ArgumentError` por clase. El ledger usa `:invalid_model_usage` y el historial admite la misma representación.
+- **Evidencia.** `custom_usage_contract_test.exs` comprueba contadores, campos requeridos, disponibilidad y coste. La guía ejecuta un mapa v1 con subtotal.
 
 ### 2026-11-25 — Dashboard frente a los contratos de la candidata 3.0
 
