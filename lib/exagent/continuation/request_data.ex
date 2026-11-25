@@ -11,7 +11,7 @@ defmodule ExAgent.Continuation.RequestData do
     with :ok <- Frame.validate(root),
          true <- root["children"][frame["run_id"]]["frame"] === frame,
          {:ok, data} <- capture(run, frame, config),
-         {:ok, descriptors} <- descriptors(Map.values(run.prepared_tools)) do
+         {:ok, descriptors} <- descriptors(Map.values(run.prepared_tools), data["tools"]) do
       data = Map.merge(data, %{"request_version" => 2, "tool_descriptors" => descriptors})
       if valid10?(data), do: {:ok, data}, else: {:error, :unrepresentable_model_request}
     else
@@ -21,9 +21,9 @@ defmodule ExAgent.Continuation.RequestData do
 
   def capture(run, frame, config, _), do: capture(run, frame, config)
 
-  defp descriptors(tools) do
+  defp descriptors(tools, inventory) do
     Enum.reduce_while(tools, {:ok, %{}}, fn tool, {:ok, acc} ->
-      case Frame.fingerprint_data(tool) do
+      case Frame.fingerprint_data(tool, inventory[tool.name]) do
         {:ok, data} -> {:cont, {:ok, Map.put(acc, tool.name, data)}}
         error -> {:halt, error}
       end
@@ -56,6 +56,7 @@ defmodule ExAgent.Continuation.RequestData do
         d,
         ~w(definition kind takes_ctx max_retries) ++
           if(Map.has_key?(d, "result_mode"), do: ["result_mode"], else: []) ++
+          if(Map.has_key?(d, "result_schema"), do: ["result_schema"], else: []) ++
           if(Map.has_key?(d, "requires_approval"), do: ["requires_approval"], else: []) ++
           if(Map.has_key?(d, "requires_deferral"), do: ["requires_deferral"], else: []) ++
           if(Map.has_key?(d, "delegation"), do: ["delegation"], else: []) ++
@@ -70,6 +71,9 @@ defmodule ExAgent.Continuation.RequestData do
       d["definition"]["name"] === name and
       (is_nil(d["definition"]["description"]) or is_binary(d["definition"]["description"])) and
       (is_map(d["definition"]["parameters"]) or is_boolean(d["definition"]["parameters"])) and
+      (is_nil(d["result_schema"]) or
+         (not Map.has_key?(d, "result_mode") and
+            (is_map(d["result_schema"]) or is_boolean(d["result_schema"])))) and
       (not Map.has_key?(d, "delegation") or delegation?(d["delegation"])) and
       (not Map.has_key?(d, "execution_binding") or
          ExAgent.MCP.Binding.valid?(d["execution_binding"]))
@@ -94,7 +98,7 @@ defmodule ExAgent.Continuation.RequestData do
          # full-record restore certifies it; structural model retries stay closed.
          false <- Map.has_key?(data, "plan_projection"),
          true <- valid10?(data),
-         {:ok, current} <- descriptors(Map.values(state.prepared_tools)),
+         {:ok, current} <- descriptors(Map.values(state.prepared_tools), data["tools"]),
          true <- current === data["tool_descriptors"] do
       restore(state, data |> Map.delete("tool_descriptors") |> Map.put("request_version", 1))
     else
@@ -105,7 +109,8 @@ defmodule ExAgent.Continuation.RequestData do
   def restore(state, data, _), do: restore(state, data)
 
   def capture(run, frame, config) do
-    with {:ok, inventory} <- Frame.inventory(Map.values(run.prepared_tools)),
+    with {:ok, inventory} <-
+           Frame.inventory(Map.values(run.prepared_tools), frame["selected_tools"]),
          {:ok, fingerprint} <- Frame.output_fingerprint(run.params),
          {:ok, state_hash} <- Record.digest(frame["model_data"]),
          {:ok, settings} <-
@@ -135,7 +140,7 @@ defmodule ExAgent.Continuation.RequestData do
          {:ok, messages} <- Message.from_json(data["messages"]),
          true <- ExAgent.Retention.executable?(messages),
          {:ok, [%Message.Request{parts: instructions}]} <- Message.from_json(data["instructions"]),
-         {:ok, tools} <- Frame.inventory(Map.values(state.prepared_tools)),
+         {:ok, tools} <- Frame.inventory(Map.values(state.prepared_tools), data["tools"]),
          true <- tools === data["tools"],
          true <- Frame.output_fingerprint(state.params) == {:ok, data["output_fingerprint"]},
          true <-

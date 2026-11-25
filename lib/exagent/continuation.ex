@@ -87,9 +87,9 @@ defmodule ExAgent.Continuation do
         }
 
   @typedoc """
-  A host-supplied result for a deferred call. `:succeeded` values are checked
-  with `ExAgent.Tool.validate_result/2`; the other statuses carry any
-  JSON-portable content the model sees.
+  A host-supplied result for a deferred call. Successful values carry JSON or
+  declared `ExAgent.Tool.Content`. On resume the result hooks run before any
+  result schema is checked. The other statuses carry JSON-portable content.
   """
   @type supplied :: {:succeeded | :failed | :denied | :not_executed, term()}
 
@@ -533,9 +533,11 @@ defmodule ExAgent.Continuation do
   defp supported(_record, _approval, _decision), do: :ok
 
   defp edited_args(record, request, fields, args, tool, replay?) do
+    schema = approval_schema(record, request)
+
     with true <- tool.name == fields.tool_name,
-         {:ok, hash} <- Frame.fingerprint(tool),
-         true <- replay? or hash == approval_schema(record, request) do
+         {:ok, hash} <- Frame.fingerprint(tool, schema),
+         true <- replay? or hash == schema do
       with {:ok, _} <- Tool.validate_args(tool, args),
            {:ok, args} <- ExAgent.Tool.JSON.normalize(args),
            :ok <- payload_limit(record, fields.run_id, args),
@@ -603,9 +605,9 @@ defmodule ExAgent.Continuation do
 
   @doc """
   Record the result of a deferred call listed by `pending/2`, without resuming
-  the run. `supplied` is `{:succeeded, value}` (checked with
-  `ExAgent.Tool.validate_result/2`) or `{:failed | :denied | :not_executed,
-  content}` with JSON-portable content the model sees; anything else returns
+  the run. Supply `{:succeeded, value}` with JSON or declared multimodal
+  `ExAgent.Tool.Content`, or `{:failed | :denied | :not_executed, content}`
+  with JSON-portable content. An inadmissible representation returns
   `{:error, {:invalid_result, reason}}`.
 
   Options are `:actor`, `:authorize` and `:tool` (required: the tool that
@@ -626,10 +628,10 @@ defmodule ExAgent.Continuation do
   A run that `:cancel` or `:expire` left `:uncertain` because an external
   deferral was open still accepts its result as evidence, and then ends
   `:cancelled` or `:expired` with no `:continuation`. The result is stored with the tool's
-  `tool_return_bytes` retention. On resume `after_tool_execute` runs once on it
-  and the call is finalized like a callable's. The authorizer's target
-  describes the stored deferral. A webhook is one more actor; verifying its
-  signature belongs to the host.
+  `tool_return_bytes` retention. On the first resume, `after_tool_call` hooks
+  transform it before the result schema is checked. A mismatch finalizes the
+  confirmed result as a bounded `:tool_error`. The authorizer's target describes
+  the stored deferral. A webhook is one more actor whose signature the host verifies.
   """
   @spec supply_result(Store.scoped(), DeferredCall.t(), supplied(), keyword()) ::
           {:ok, admin_reply()} | {:error, term()}
@@ -664,17 +666,21 @@ defmodule ExAgent.Continuation do
   def supply_result(_, _, _, _), do: {:error, {:invalid_result, :unsupported_result}}
 
   defp supplied_result({status, value}, tool) when status in @supplied_statuses do
-    checked = if status == :succeeded, do: Tool.validate_result(tool, value), else: {:ok, value}
-
-    with {:ok, value} <- checked,
-         {:ok, content} <- ExAgent.Tool.JSON.normalize(value) do
-      {:ok, status, content}
-    else
+    case supplied_content(status, value, tool) do
+      {:ok, content} -> {:ok, status, content}
       {:error, reason} -> {:error, {:invalid_result, reason}}
     end
   end
 
   defp supplied_result(_, _), do: {:error, {:invalid_result, :unsupported_result}}
+
+  defp supplied_content(:succeeded, %Tool.Content{} = value, tool),
+    do: Tool.validate_result_payload(tool, value)
+
+  defp supplied_content(:succeeded, value, %Tool{result_schema: schema}) when not is_nil(schema),
+    do: Tool.JSON.result_data(value)
+
+  defp supplied_content(_, value, _tool), do: Tool.JSON.normalize(value)
 
   defp deferral_presentation(record, call) do
     effect = record["execution"]["effects"][call.deferral_id]
@@ -710,7 +716,7 @@ defmodule ExAgent.Continuation do
         "schema_hash"
       ])
 
-    if tool.name == call.tool_name and Frame.fingerprint(tool) == {:ok, schema},
+    if tool.name == call.tool_name and Frame.fingerprint_matches?(tool, schema),
       do: :ok,
       else: {:error, :tool_mismatch}
   end
@@ -788,7 +794,9 @@ defmodule ExAgent.Continuation do
   Pass exactly `%{"status" => status, "data" => value}` with a JSON-portable
   value and a status of `"succeeded"`, `"tool_error"`, `"validation_error"`,
   `"denied"`, `"failed"` or `"not_executed"`. `"tool_error"` confirms a domain
-  failure the model sees, like a tool's `{:tool_error, message}`. An effect a
+  failure the model sees, like a tool's `{:tool_error, message}`. A supplied
+  success is checked against the result schema bound to a new tool intent.
+  A mismatch is recorded as a confirmed `"tool_error"`. An effect a
   cancellation left unconfirmed, including an external deferral, is reconciled
   the same way. Returns an `t:admin_reply/0`: `:ready` once nothing is
   unconfirmed, `:pending` while a deferred call of the batch is still open,
@@ -816,6 +824,7 @@ defmodule ExAgent.Continuation do
           content: value
         }
 
+        part = reconcile_tool_result(part, intent["result_schema"])
         progress = record["execution"]["progress"]
         runtime = progress["runtime"]
         run_id = Map.get(intent, "run_id", runtime["run_id"])
@@ -837,6 +846,15 @@ defmodule ExAgent.Continuation do
       end
     end)
   end
+
+  defp reconcile_tool_result(%{status: :succeeded} = part, schema) when not is_nil(schema) do
+    case Tool.validate_result(%Tool{result_schema: schema}, part.content) do
+      {:ok, _} -> part
+      {:error, _} -> %{part | status: :tool_error, content: Tool.Result.schema_error()}
+    end
+  end
+
+  defp reconcile_tool_result(part, _schema), do: part
 
   defp administrative(store, id, operation, opts, payload, validate \\ fn _, _ -> :ok end) do
     {allowed, required} = Map.fetch!(@administrative_options, operation)

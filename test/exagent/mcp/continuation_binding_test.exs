@@ -879,7 +879,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     assert HTTPServer.journal(ctx.first) == []
   end
 
-  test "local fingerprints stay byte-identical; public URI aliases bind equally but paths differ" do
+  test "local fingerprints read legacy bytes while public URI aliases share a binding" do
     local = ExAgent.Tool.new(name: "local", takes_ctx: false, call: fn _ -> "ok" end)
 
     old = %{
@@ -890,12 +890,13 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     }
 
     assert {:ok, normalized} = ExAgent.Tool.JSON.normalize(old)
-    assert Frame.fingerprint_data(local) == {:ok, normalized}
+    legacy_hash = "1f910dea8447298d8eb6dddf89359435068ff41eee689fdd44234c4216d19214"
+    current = Map.put(normalized, "result_schema", nil)
 
-    assert Frame.fingerprint(local) ==
-             {:ok, "1f910dea8447298d8eb6dddf89359435068ff41eee689fdd44234c4216d19214"}
-
-    assert Frame.fingerprint(local) == ExAgent.Continuation.Record.digest(normalized)
+    assert Frame.fingerprint_data(local, legacy_hash) == {:ok, normalized}
+    assert Frame.fingerprint(local, legacy_hash) == {:ok, legacy_hash}
+    assert Frame.fingerprint_data(local) == {:ok, current}
+    assert Frame.fingerprint(local) == ExAgent.Continuation.Record.digest(current)
     config = [transport: :streamable_http, continuation_binding: identity()]
 
     assert {:ok, first} =
@@ -963,10 +964,10 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
     assert_receive {:stdio_requested, "2025-06-18"}
 
-    assert Frame.fingerprint(bound) ==
-             {:ok, "c9ad4ac210217244b359360edf44c3820aa05b1ea598fa117994c200528d80b0"}
-
-    assert {:ok, descriptor} = Frame.fingerprint_data(bound)
+    legacy_hash = "c9ad4ac210217244b359360edf44c3820aa05b1ea598fa117994c200528d80b0"
+    assert Frame.fingerprint(bound, legacy_hash) == {:ok, legacy_hash}
+    assert {:ok, %{"result_schema" => nil} = descriptor} = Frame.fingerprint_data(bound)
+    assert Frame.fingerprint(bound) == ExAgent.Continuation.Record.digest(descriptor)
     assert descriptor["execution_binding"]["transport"] == "stdio"
     assert descriptor["execution_binding"]["protocol_version"] == "2025-06-18"
 
@@ -991,8 +992,8 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     assert_receive {:stdio_requested, "2024-11-05"}
     assert {:ok, [pinned]} = Client.tools(legacy)
 
-    assert Frame.fingerprint(pinned) ==
-             {:ok, "b7bcb091a24e1631d42cb0c58057a6c052027325a3a534da8aeaa28b40b4b4c7"}
+    legacy_hash = "b7bcb091a24e1631d42cb0c58057a6c052027325a3a534da8aeaa28b40b4b4c7"
+    assert Frame.fingerprint(pinned, legacy_hash) == {:ok, legacy_hash}
 
     assert :ok = Client.close(legacy)
 
@@ -1081,7 +1082,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
     descriptor = data["tool_descriptors"][bound.name]
     assert descriptor["execution_binding"] == bound.execution_binding
 
-    legacy = Map.put(descriptor, "kind", "unapproved")
+    legacy = descriptor |> Map.put("kind", "unapproved") |> Map.delete("result_schema")
     {:ok, legacy_hash} = Record.digest(legacy)
 
     assert RequestData.valid10?(

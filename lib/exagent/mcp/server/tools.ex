@@ -38,11 +38,13 @@ defmodule ExAgent.MCP.Server.Tools do
 
     case tool.result_schema do
       nil ->
-        %{tool: tool, spec: spec, output: nil}
+        %{tool: tool, spec: spec}
 
       schema ->
         {output, validator} = object_schema!(schema, :output)
-        %{tool: tool, spec: Map.put(spec, "outputSchema", output), output: validator}
+
+        tool = %{tool | result_schema: output, prepared_result_validator: {output, validator}}
+        %{tool: tool, spec: Map.put(spec, "outputSchema", output)}
     end
   end
 
@@ -102,7 +104,11 @@ defmodule ExAgent.MCP.Server.Tools do
 
     limit = config.max_payload_bytes
     # Guardrails run against a run-less state: no event sink or execution scope.
-    state = %ExAgent.Run{capabilities: config.capabilities, guardrails: config.guardrails}
+    state = %ExAgent.Run{
+      capabilities: config.capabilities,
+      guardrails: config.guardrails,
+      tool_return_bytes: limit
+    }
 
     with :ok <- Retention.check(call, limit, :input),
          {:ok, call} <- Capabilities.before_tool_call(config.capabilities, ctx, call),
@@ -130,9 +136,9 @@ defmodule ExAgent.MCP.Server.Tools do
         {%{payload_omitted: nil, status: status}, _, _} = retained
         when status in [:succeeded, :tool_error, :validation_error] ->
           retained
-          |> ToolExecution.after_tool_outcome(state, ctx, call, tool)
+          |> ToolExecution.after_tool_outcome(state, ctx, call, tool, :structured)
           |> Retention.tool_outcome(limit)
-          |> result(entry.output)
+          |> result(tool.result_schema)
 
         _ ->
           {:error, "Tool did not produce a usable result. Do not replay automatically."}
@@ -224,15 +230,9 @@ defmodule ExAgent.MCP.Server.Tools do
   defp result({%{payload_omitted: nil, status: :succeeded, content: value}, _, nil}, nil),
     do: {:ok, content(as_text(value), false)}
 
-  defp result({%{payload_omitted: nil, status: :succeeded, content: value}, _, nil}, validator) do
+  defp result({%{payload_omitted: nil, status: :succeeded, content: value}, _, nil}, _schema) do
     json = Jason.encode!(value, maps: :strict)
-
-    with {:ok, obj} when is_map(obj) <- Jason.decode(json),
-         {:ok, _} <- Tool.Validator.validate(obj, validator) do
-      {:ok, Map.put(content(json, false), "structuredContent", obj)}
-    else
-      _ -> {:error, "Tool result does not match its output schema."}
-    end
+    {:ok, Map.put(content(json, false), "structuredContent", value)}
   end
 
   defp result({_, _, {:guardrail_tripped, name, :tool_output, _}}, _),

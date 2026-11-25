@@ -322,6 +322,8 @@ defmodule ExAgent.Jobs do
   The store receives a notification closure whose context already has an
   empty `:messages` field. A context-aware tool still receives its original
   context. A tool taking only arguments carries those arguments to the job.
+  The job checks the original `:result_schema` before shortening its result
+  for status queries. The submission tool returns the job receipt.
   """
   @spec background(Tool.t(), keyword()) :: Tool.t()
   def background(%Tool{concurrency: :exclusive}, _opts),
@@ -349,6 +351,8 @@ defmodule ExAgent.Jobs do
             "Jobs.background expects call/2 with takes_ctx: true or call/1 with takes_ctx: false"
     end
 
+    tool = prepare_background_result!(tool)
+
     %{
       tool
       | description: String.trim("#{tool.description} #{background_note()}"),
@@ -364,7 +368,9 @@ defmodule ExAgent.Jobs do
             timeout
           )
         end,
-        prepared_validator: nil
+        prepared_validator: nil,
+        result_schema: nil,
+        prepared_result_validator: nil
     }
   end
 
@@ -659,10 +665,35 @@ defmodule ExAgent.Jobs do
   defp submit(jobs, {:start, id, _, _, _, _} = request),
     do: ServerCall.call(jobs, request, 5_000, {:delivery_unconfirmed, id})
 
-  defp background_call(%Tool{takes_ctx: true, call: call}, ctx, args),
-    do: fn -> call.(ctx, args) end
+  defp prepare_background_result!(%Tool{result_schema: nil} = tool), do: tool
 
-  defp background_call(%Tool{call: call}, _ctx, args), do: fn -> call.(args) end
+  defp prepare_background_result!(tool) do
+    case Tool.prepare(tool) do
+      {:ok, prepared} -> prepared
+      {:error, _} -> raise ArgumentError, "Jobs.background expects valid tool schemas"
+    end
+  end
+
+  defp background_call(%Tool{takes_ctx: true, call: call} = tool, ctx, args),
+    do: fn -> validate_background_result(tool, call.(ctx, args)) end
+
+  defp background_call(%Tool{call: call} = tool, _ctx, args),
+    do: fn -> validate_background_result(tool, call.(args)) end
+
+  defp validate_background_result(%Tool{result_schema: nil}, result), do: result
+
+  defp validate_background_result(tool, result) do
+    case Tool.Result.normalize(result) do
+      {:ok, value, _usage} ->
+        case Tool.checked_result_data(tool, value) do
+          {:ok, data} -> {:ok, data}
+          {:error, _} -> {:tool_error, Tool.Result.schema_error()}
+        end
+
+      _ ->
+        result
+    end
+  end
 
   defp checked_run_options(opts) do
     ExAgent.run_options!(opts)

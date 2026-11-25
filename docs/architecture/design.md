@@ -419,12 +419,14 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 **Contrato público.**
 - *Struct `Tool`.*
   - Campos públicos: `name`, `description`, `parameters_json_schema` (mapa o booleano), `kind` (`:function`; `:output` solo para `final_result`), `takes_ctx`, `call`, `max_retries` (≥0, por defecto 1), `timeout` (ms positivos o nil) y `concurrency` (`:parallel` o `:exclusive`).
-  - Campos internos: `delegation`, `execution_binding` y `prepared_validator`. No se serializan en `definition/1`.
+  - `result_schema` acepta un mapa JSON Schema, un booleano o nil. Un resultado con imágenes tipadas declara `result_mode: :multimodal` y esquema nil.
+  - Campos internos: `delegation`, `execution_binding`, `prepared_validator` y `prepared_result_validator`. Quedan fuera de `definition/1`.
   - `new/1` acepta solo claves del struct (frontera `ExAgent.Options`) y valida el nombre (nil o cadena no vacía) y los tres controles con `ArgumentError`. `ExAgent.new/1` vuelve a validar los controles y prepara los esquemas válidos; un esquema inválido se queda sin preparar y falla en la petición, porque los hooks pueden cambiar el conjunto ofrecido.
 - *Validación.*
   - `prepare/1 :: {:ok, t} | {:error, {:invalid_tool_schema, name, errs}}`, que nombra la tool. Admite draft 2020-12 (por defecto) y draft-07, con referencias locales o embebidas. El validador se reutiliza solo para el esquema exacto del que se construyó.
   - `validate_args/2 :: {:ok, args_originales} | {:error, [%{path: pointer, keyword, message}]}`.
-  - `validate_result/2`: acepta un binario UTF-8 o un término que Jason codifique con `maps: :strict` y claves únicas.
+  - `validate_result/2` comprueba JSON portable o contenido multimodal declarado. Si hay esquema, JSV comprueba la representación JSON con claves únicas. El helper devuelve el término original.
+  - El runtime valida el retorno de negocio tras los hooks y antes de `OutputLimit`. Publica el JSON comprobado o su vista previa. Un rechazo produce `:tool_error` con un aviso fijo y con el uso declarado. El modelo recibe el aviso y el efecto queda confirmado.
 - *Retorno del callback* (`t:Tool.result/0`, cerrado; normaliza `Tool.Result`, compartido con Jobs):
   - `v`, `{:ok, v}` y `{:ok, v, %Usage{}}` dan `:succeeded`, y el usage se suma al run.
   - `{:tool_error, msg}` y `{:tool_error, msg, %Usage{}}` dan `:tool_error`: el modelo ve `msg` como error (`is_error` en ReqLLM), el run sigue, no gasta `max_retries` y reinicia la cuenta. Es un efecto confirmado y no se re-ejecuta al reanudar.
@@ -464,15 +466,16 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - `on_model_request_error(cap, reason, req, ctx) :: {:error, reason} | {:recover, response}`: corre con la petición fallida ya cerrada (span y telemetría registran su propio fallo), solo ante `{:model_request_failed, _}`; devolver otra razón es un fallo del hook. Las razones de guard (plazo, límites, contabilidad, retención, cancelación, finish incompleto) no llegan.
   - `before_tool_call(cap, call, ctx) :: {:ok, call} | {:skip, {:deny, msg}} | {:error, r}`, en la tarea de la tool, con los argumentos originales aunque no cumplan el schema; solo cambia `args`. Un deny deja la call `:denied` con `msg` (`Approval.message?`: 1–4096 bytes UTF-8), sin consultar `Permissions`, el aprobador ni la continuación y sin ejecutar nada; los frames 10/11 lo registran como `call_reject` con razón `"capability_denied"` (fuente host sin preparar, el mensaje como `error` del payload y como contenido del return). En 10/11 los hooks corren una vez, al preparar: `call_prepared` persiste los argumentos efectivos, y una call `prepared` o `approval` reanudada se ejecuta con ellos sin repetir los hooks (una decisión del diario no se recalcula). Un run de agente (frame 3) no persiste los argumentos efectivos y repite los hooks al reanudar. Para detener una call ya preparada se rechaza su aprobación.
   - Respuestas aportadas (`skip`, `recover`): cortan la cadena de su fase. Se validan como respuesta final del modelo: solo `Text` y `Thinking` (un lote de tools exige una petición admitida), `finish_reason` `nil` o `:stop`, sin `continuation` y `model_name` binario o nil; si no, `{:invalid_field, campo}` o `:invalid_return`. El uso es del runtime: el skip lleva `Usage.sum([])` (cero explícito, elemento neutro de la suma), no admite petición ni emite telemetría o span de modelo y no cuenta en `request_count`; el recover lleva `usage: nil` y la petición fallida conserva el uso registrado (`:partial`). Después siguen el camino de una respuesta del modelo: `after_model_request`, historia, salida y elemento `:model_response`, sin deltas. En un run durable dan `{:unsupported, {:capability_skip | :capability_recover, :continuation}}`.
-  - `after_tool_call(cap, return, call, ctx) :: {:ok, return} | {:error, r}`, tras confirmar el outcome; solo cambia `content` de un return `:succeeded`, `:tool_error` o `:validation_error`, revalidado como JSON.
+  - `after_tool_call(cap, return, call, ctx) :: {:ok, return} | {:error, r}`, tras confirmar el outcome. Solo cambia `content` de un return `:succeeded`, `:tool_error` o `:validation_error`. Con esquema se valida el resultado de la cadena.
   - Errores: `{:error, r}`, una excepción, un throw, un exit o un retorno inválido dan `{:capability_failed, mod, hook, r}` con `r` ∈ la razón devuelta, la excepción, `{kind, valor}`, `:invalid_return`, `{:read_only, campo}`, `{:invalid_field, campo}` o `{:unknown_tool, n}`. Antes del modelo no hay IO; antes de la tool la call queda `:not_executed` con un aviso fijo y el run falla tras el lote; después de la tool se conserva el efecto. La cancelación del stream atraviesa los hooks.
   - Guard 2.x: `use ExAgent.Capability` lanza `CompileError` si el módulo define `before_tool_execute/3`, `after_tool_execute/4` o las aridades 2 de los hooks de modelo; `new/1` y la frontera del run lanzan `ArgumentError` si un módulo las exporta.
   - Solo los campos escribibles pasan de un hook al siguiente: una clave añadida al struct se descarta.
 - *Constructores opt-in.* Todos pasan por `ExAgent.Options`: keyword list, claves conocidas, únicas y obligatorias, y valores comprobados con `ArgumentError`.
   - `OutputLimit.new(max_bytes: 32_768 ≥256, keep: :head_tail|:head|:tail, tools:, on_truncate: fn info -> hint | nil)`.
     Con `offload: {module, handle}` aporta `read_result` y `grep_result`. Tras
-    validar y reservar el retorno, lo reduce antes del ACK de una callable
-    ordinaria: historia, hooks y recibos raw/final comparten la vista previa.
+    reservar el retorno sin esquema, lo reduce antes del ACK de una callable
+    ordinaria. Historia, hooks y recibos comparten la vista previa.
+    Con esquema, valida con JSV después de los hooks y antes de proyectar.
     Los hijos y las respuestas ya suministradas tienen fuentes de evidencia
     propias. ETS aísla por run y aplica cuotas FIFO globales y TTL monotónico.
     `ResultStore.Postgres` aísla por ámbito del host, run y referencia. Serializa
@@ -495,7 +498,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - `ToolReturn` exige la clave `content`. `nil` se guarda como null, los átomos por su nombre y los booleanos como booleanos. También lleva `status` (si falta, vale succeeded, salvo que haya marcador de omisión) y `payload_omitted`.
   - `Retry{content, tool_name, tool_call_id}`.
   - Con ReqLLM, `ToolCall.metadata.arguments_codec` vale `"exagent.arguments/1"`.
-  - Huella de una tool en continuaciones: `definition/1` (nombre, descripción y esquema) más `kind`, `takes_ctx`, `max_retries` y, si existen, `delegation` y `execution_binding` (`continuation/frame.ex:2890`). `timeout` y `concurrency` quedan fuera. El esquema de salida también entra en la huella.
+  - La huella de una tool incluye `definition/1`, `kind`, `takes_ctx`, `max_retries` y `result_schema` (incluido nil). También incluye `delegation` y `execution_binding` cuando existen. Las huellas anteriores se comprueban con su definición sin ese campo. `timeout` y `concurrency` quedan fuera.
 
 **Invariantes y guards.**
 - La validación local con JSV ocurre antes de invocar, sin coerciones, sin defaults y sin casts. Motivo: publicar el schema no valida el efecto local.
@@ -1883,6 +1886,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Ampliar la lista de rechazos dejaría pasar valores nuevos. Inferir a partir de texto o tools convertiría un parcial en autorización.
 - **Impacto y migración.** Declarar el finish en modelos, guiones y evidencias nuevas de C7. Grabar de nuevo los cassettes sin terminal. Snapshots y C7 conservan el lector de `nil` histórico. Una respuesta incompleta deja el intent C7 sin confirmación.
 - **Evidencia.** Matriz offline en `model_terminal_contract_test.exs`, fixtures ReqLLM HTTP y SSE, `continuation_model_recovery_test.exs` y restauraciones publicadas 2.3. Verificación de ReqLLM mediante [fuente publicada 1.31](https://hex.pm/packages/req_llm/1.31.0/files/lib/req_llm/stream_response.ex).
+
+### 2026-11-25 — Validación del retorno de herramientas
+
+- **Problema.** El loop aceptaba retornos que el servidor MCP rechazaba con `-32603` por el mismo `result_schema`.
+- **Decisión.** JSV comprueba el valor tras los hooks. El runtime proyecta referencias después de validar. El rechazo deja un aviso fijo y un resultado `:tool_error` confirmado.
+- **Alternativas.** Validar la vista previa rechaza referencias válidas. Marcar el efecto como desconocido pierde un acuse que ya existe.
+- **Impacto y migración.** Ajustar tools y hooks a su esquema, leer `isError` en MCP y ligar las nuevas aprobaciones C7 al esquema. Las definiciones anteriores restauran con su huella original. Jobs valida el trabajo, y la tool de admisión devuelve su recibo.
+- **Evidencia.** Regresiones de run, stream, Server, delegación, Jobs, MCP, deferrals, imágenes y Frame3/10/11, con pérdida del dueño tras confirmar el efecto.
 
 ### 2026-11-25 — Privacidad de informes Eval en la CLI
 

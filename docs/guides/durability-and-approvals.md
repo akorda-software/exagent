@@ -353,9 +353,11 @@ ExAgent.Continuation.supply_result(store, call, {:succeeded, %{"url" => url}},
 )
 ```
 
-The status is `:succeeded`, `:failed`, `:denied` or `:not_executed`; a
-`:succeeded` value is validated like a tool result. Then resume with the
-reply's `:continuation`. A different result for the same call returns
+The status is `:succeeded`, `:failed`, `:denied` or `:not_executed`. For
+a declared multimodal tool, a successful value can be `%Tool.Content{}`.
+Resume with the reply's `:continuation`. A result schema is checked after
+the resume's result hooks. A mismatch gives the model a fixed `:tool_error`
+and keeps the effect confirmed. A different result for the same call returns
 `{:error, :decision_conflict}`; repeating the same item and result replays
 the original receipt, even after other items of the inbox were decided.
 A result past the run's deadline returns `{:error, :expired}`.

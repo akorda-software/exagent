@@ -19,6 +19,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   journals still read historical replies.
   [Migration](guides/migration.md#emit-explicit-model-finishes)
 
+- Enforce `Tool.result_schema` after tool result hooks and before projecting
+  previews or references. A mismatch is a confirmed `:tool_error` with a fixed
+  notice. MCP uses `isError: true`. Background jobs check the job result
+  independently of the submission receipt. New C7 bindings include the schema
+  and earlier definitions still restore. [Migration](guides/migration.md#enforce-tool-result-schemas)
+
 - `Message.new_response/2` names the invalid `Usage` field, for example
   `:usage.accounting.source` for a missing source. Rescue `ArgumentError`
   by class or update comparisons against its old generic message.

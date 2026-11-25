@@ -560,7 +560,10 @@ defmodule ExAgent.Run.ToolBatch do
             other -> {part, other}
           end
 
-        confirmed = Map.put(confirmed, part.tool_call_id, part)
+        provisional =
+          ToolExecution.withhold_unchecked(part, ToolExecution.find_tool(state, part.tool_name))
+
+        confirmed = Map.put(confirmed, part.tool_call_id, provisional)
         state = batch_progress(state, calls, confirmed)
         send(task, {ref, :confirmed, part.tool_call_id, part, persistence})
         await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)

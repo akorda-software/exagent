@@ -1262,7 +1262,8 @@ defmodule ExAgent.Continuation.Writer do
     action = ExecutionScope.decision(run.execution_scope, tool)
     approval_id = effect_id(run, "approval", call.tool_call_id)
     previous = get_in(s.record, ["execution", "progress", "approvals", approval_id])
-    {:ok, schema_hash} = Frame.fingerprint(tool)
+    frame = Frame.node(s.record["execution"]["progress"]["runtime"], run.run_id)
+    {:ok, schema_hash} = Frame.fingerprint(tool, frame["selected_tools"][tool.name])
     {:ok, args} = ExAgent.Tool.JSON.normalize(call.args)
 
     binding = %{
@@ -1339,6 +1340,16 @@ defmodule ExAgent.Continuation.Writer do
           intent
           |> put_in(["payload", "call_hash"], original_hash)
           |> put_in(["payload", "phase"], "dispatch")
+
+        # Reconciliation has no live tool definition. The intent carries the
+        # declared schema of the success value the host may later attest.
+        intent =
+          if is_nil(tool.result_schema) do
+            intent
+          else
+            {:ok, schema} = ExAgent.Tool.JSON.normalize(tool.result_schema)
+            put_in(intent, ["payload", "result_schema"], schema)
+          end
 
         id = Retry.active_id(s.record["execution"], effect_id(run, "tool", call.tool_call_id))
 
@@ -1642,8 +1653,10 @@ defmodule ExAgent.Continuation.Writer do
          },
          {:ok, frame} <- capture_new_delegate(run, config, parent.execution_scope),
          {:ok, tree} <- ExecutionScope.export_tree(s.scope),
-         {:ok, schema_hash} <-
-           Frame.fingerprint(Map.fetch!(parent.prepared_tools, call.tool_name)),
+         schema_hash =
+           Frame.node(s.record["execution"]["progress"]["runtime"], parent.run_id)[
+             "selected_tools"
+           ][call.tool_name],
          {:ok, call_hash} <- Outcome.call_hash(original_call(parent, call.tool_call_id)),
          {:ok, args} <- ExAgent.Tool.JSON.normalize(call.args) do
       child = %{
@@ -2055,7 +2068,8 @@ defmodule ExAgent.Continuation.Writer do
     previous = child["outcome"]
 
     cond do
-      child["status"] != "completed" or part.status != :succeeded ->
+      child["status"] != "completed" or
+          not Outcome.final_status?("succeeded", Atom.to_string(part.status), part) ->
         {:reply, {:error, :execution_uncertain}, s}
 
       previous && previous["data"]["phase"] == "final" ->
@@ -2550,7 +2564,8 @@ defmodule ExAgent.Continuation.Writer do
       if earlier? do
         settings = Map.from_struct(run.settings) |> Map.delete(:timeout)
 
-        with {:ok, tools} <- Frame.inventory(Map.values(run.prepared_tools)),
+        with {:ok, tools} <-
+               Frame.inventory(Map.values(run.prepared_tools), frame["selected_tools"]),
              {:ok, settings} <- ExAgent.Tool.JSON.normalize(settings) do
           if tools === frame["selected_tools"] and settings === frame["settings"],
             do: :ok,
@@ -2629,18 +2644,37 @@ defmodule ExAgent.Continuation.Writer do
       else: args
   end
 
-  # A frame outcome is the saved return. A host-supplied result of a deferred
-  # call also asks for its after-hook, once: on the first claim after the latest
-  # supply. A crash after that claim finalizes the supplied return unchanged.
+  # After a crash, check raw results without replaying effects or hooks. A
+  # host-supplied result can run its hooks on the first claim after supply.
   defp saved_outcome(record, node, id) do
     case Frame.outcome(node, id) do
       %Message.Part.ToolReturn{} = part ->
         effect = frame3_effect(record, node, id)
 
-        if is_map(effect) and Outcome.supplied?(effect["outcome"]["data"]) and
-             first_claim_after_supply?(record),
-           do: {:supplied, part, effect["intent"]["payload"]["args"]},
-           else: part
+        delegation =
+          Frame.child_for(
+            record["execution"]["progress"]["runtime"],
+            node["run_id"],
+            node["model_request_id"],
+            id
+          )
+
+        data =
+          case delegation do
+            {_, child} -> child["outcome"]["data"]
+            nil -> effect["outcome"]["data"]
+          end
+
+        cond do
+          Outcome.supplied?(data) and first_claim_after_supply?(record) ->
+            {:supplied, part, effect["intent"]["payload"]["args"]}
+
+          data["phase"] == "raw" ->
+            {:raw, part}
+
+          true ->
+            part
+        end
 
       other ->
         other
@@ -2736,16 +2770,22 @@ defmodule ExAgent.Continuation.Writer do
 
   defp frame_progress(s, run, cursor) do
     runtime = s.record["execution"]["progress"]["runtime"]
+    previous = Frame.node(runtime, run.run_id)
+
+    previous_tools =
+      if previous["model_request_id"] == run.model_request_id or run.continuation_retry,
+        do: previous["selected_tools"],
+        else: %{}
 
     with {:ok, frame} <-
            Frame.capture(
              run,
              node_config(s, run.run_id),
              cursor,
-             Map.get(runtime, "children", %{})
+             Map.get(runtime, "children", %{}),
+             previous_tools
            ),
-         :ok <- same_binding(Frame.node(runtime, run.run_id), frame) do
-      previous = Frame.node(runtime, run.run_id)
+         :ok <- same_binding(previous, frame) do
       frame = Map.put(frame, "permissions", previous["permissions"])
 
       frame =

@@ -33,10 +33,16 @@ defmodule ExAgent.DurableJobsTest do
           name: "count",
           takes_ctx: false,
           parameters_json_schema: %{"type" => "object", "properties" => %{}},
+          result_schema: if(mode == :schema_tool, do: %{"type" => "integer"}),
           call: fn _ ->
             send(owner, :effect)
             if mode == :hold, do: receive(do: (:release_tool -> :ok))
-            if mode == :unknown, do: {:unknown, :lost_ack}, else: "confirmed"
+
+            case mode do
+              :unknown -> {:unknown, :lost_ack}
+              :schema_tool -> "private durable value"
+              _ -> "confirmed"
+            end
           end
         )
 
@@ -77,7 +83,7 @@ defmodule ExAgent.DurableJobsTest do
             []
         end
 
-      if mode in [:tool, :callback],
+      if mode in [:tool, :schema_tool, :callback],
         do: Durable.tool(ref, tool, ref, opts),
         else:
           {:ok, agent, %{definition: ref, policy: ref, model_ref: ref, model_codec: codec}, opts}
@@ -410,6 +416,27 @@ defmodule ExAgent.DurableJobsTest do
       drain()
       assert {:ok, %{status: :failed, result: rejected}} = Durable.status(c.h, invalid)
       assert Jason.decode!(rejected)["status"] == "invalid_arguments"
+      refute_received :effect
+    end
+
+    test "standalone tool schema rejection is a confirmed terminal job result", c do
+      mode(c, :schema_tool)
+      id = Durable.new_id()
+      {:ok, ^id} = Durable.start(c.h, id, @ref, "{}")
+      assert %{success: 1} = drain()
+      assert {:ok, %{status: :failed, result: text}} = Durable.status(c.h, id)
+      assert %{"status" => "tool_error", "content" => notice} = Jason.decode!(text)
+      assert notice =~ "did not match its schema"
+      refute text =~ "private durable value"
+      assert_received :effect
+
+      assert {:ok, %{effects: effects}} = Continuation.get(Durable.store(c.h), id)
+
+      assert [%{state: :confirmed, status: :tool_error, phase: :final}] =
+               Enum.filter(effects, &(&1.kind == :tool))
+
+      {:ok, ^id} = Durable.wake(c.h, id)
+      drain()
       refute_received :effect
     end
 

@@ -424,7 +424,9 @@ defmodule ExAgent.Continuation.Transition do
          true <- Record.outcome?(outcome) and Outcome.valid?(outcome["data"]),
          parent = Frame.node(current, child["parent_run_id"]),
          %ExAgent.Message.Part.ToolReturn{} = part <- Frame.outcome(parent, call["call_id"]),
-         true <- part.status == :succeeded and part.tool_name == call["tool_name"],
+         true <-
+           Outcome.final_status?("succeeded", Atom.to_string(part.status), part) and
+             part.tool_name == call["tool_name"],
          true <- Outcome.hash(part) == {:ok, outcome["data"]["result_hash"]},
          true <- delegation_phase?(child, outcome, part),
          expected =
@@ -517,17 +519,19 @@ defmodule ExAgent.Continuation.Transition do
     previous = get_in(r, ["execution", "effects", p["effect_id"], "outcome"])
 
     with :ok <- worker(r, p, ~w(effect_id outcome snapshot progress), now),
-         %{"state" => "confirmed", "intent" => %{"kind" => "tool"}} <-
+         %{"state" => "confirmed", "intent" => %{"kind" => "tool"} = intent} <-
            r["execution"]["effects"][p["effect_id"]],
          true <-
            Record.outcome?(p["outcome"]) and
              (Outcome.valid?(previous["data"]) or Outcome.supplied?(previous["data"])) and
              Outcome.valid?(p["outcome"]["data"]),
          true <- previous["data"]["phase"] == "raw" and p["outcome"]["data"]["phase"] == "final",
-         true <-
-           p["outcome"]["status"] === previous["status"] and
-             p["outcome"]["data"]["raw_hash"] === previous["data"]["raw_hash"],
-         true <- is_map(p["progress"]) do
+         true <- p["outcome"]["data"]["raw_hash"] === previous["data"]["raw_hash"],
+         true <- is_map(p["progress"]),
+         runtime = p["progress"]["runtime"],
+         frame = Frame.node(runtime, intent["payload"]["run_id"] || runtime["run_id"]),
+         part = Frame.outcome(frame, intent["call_id"]),
+         true <- Outcome.final_status?(previous["status"], p["outcome"]["status"], part) do
       {:ok, save_outcome(r, p)}
     else
       {:error, _} = error -> error
@@ -2242,11 +2246,12 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp delegation_phase?(
-         %{"outcome" => %{"status" => status, "data" => %{"phase" => "raw"} = old}},
+         %{"outcome" => %{"status" => "succeeded", "data" => %{"phase" => "raw"} = old}},
          %{"status" => status, "data" => %{"phase" => "final"} = data},
-         _
+         part
        ),
-       do: old["raw_hash"] === data["raw_hash"]
+       do:
+         old["raw_hash"] === data["raw_hash"] and Outcome.final_status?("succeeded", status, part)
 
   defp delegation_phase?(_, _, _), do: false
 

@@ -125,7 +125,9 @@ defmodule ExAgent.Run.Capabilities do
       )
 
   defp same_tool?(%Tool{} = a, %Tool{} = b),
-    do: %{a | prepared_validator: nil} == %{b | prepared_validator: nil}
+    do:
+      %{a | prepared_validator: nil, prepared_result_validator: nil} ==
+        %{b | prepared_validator: nil, prepared_result_validator: nil}
 
   defp capability_tools!(cap) do
     case definition_call(cap, :tools, [cap]) do

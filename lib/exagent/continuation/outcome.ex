@@ -9,6 +9,21 @@ defmodule ExAgent.Continuation.Outcome do
 
   def hash(%Message.Part.ToolReturn{} = part), do: part |> encode() |> hash()
 
+  # A checked refusal changes the public result of a confirmed success. It
+  # cannot turn that receipt into an unknown effect or introduce new content.
+  def final_status?(status, status, _part), do: true
+
+  def final_status?(
+        "succeeded",
+        "tool_error",
+        %Message.Part.ToolReturn{status: :tool_error} = part
+      ),
+      do:
+        ExAgent.Tool.Result.rejection_notice?(part.content) or
+          (is_nil(part.content) and not is_nil(part.payload_omitted))
+
+  def final_status?(_, _, _), do: false
+
   def encode(part), do: Message.to_json([%Message.Request{parts: [part]}])
 
   def call_hash(call) do

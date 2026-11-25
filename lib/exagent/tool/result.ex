@@ -18,6 +18,13 @@ defmodule ExAgent.Tool.Result do
 
   @invalid {:invalid, :unsupported_return}
   @defer_kinds [:external, :input]
+  @schema_error "The tool completed, but its result did not match its schema. Do not repeat the operation."
+  @withheld "The tool completed, but its result was withheld. Do not repeat the operation."
+
+  def schema_error, do: @schema_error
+  def withheld, do: @withheld
+
+  def rejection_notice?(content), do: content in [@schema_error, @withheld]
 
   @spec normalize(term()) :: normalized()
   def normalize({:ok, value, %Usage{} = usage}), do: {:ok, value, usage}

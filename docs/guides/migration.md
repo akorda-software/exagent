@@ -364,6 +364,22 @@ update permission globs and capability selectors. Keep the original inventory
 for pending runs: changing a name, review flag or MCP mapping invalidates its
 fingerprint. Old descriptors remain readable.
 
+### Enforce tool result schemas
+
+Check callbacks and result hooks for each existing `result_schema`. Return
+the declared JSON shape before ExAgent projects a preview or reference. A
+mismatch now yields a confirmed `:tool_error`. MCP clients should look for
+`isError: true` in the call result. For `Jobs.background/2`, the schema
+applies to the underlying job result and the submission still returns its receipt.
+
+New continuation bindings include the result schema, including nil. Keep
+the offered definition available while approvals or deferrals remain open.
+Earlier bindings restore under the old fingerprint. New results use the live
+schema, and replays use the recorded final return. Use
+`result_mode: :multimodal` with a nil schema for typed image output.
+
+### Tool admission and inspection
+
 A tool call's timeout now counts from its dispatch, and its admission
 (preparation hooks, validation, permissions, a synchronous `:approve`) has a
 separate budget of the same length. An approval or hook that outlived the

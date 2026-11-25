@@ -122,9 +122,35 @@ permissions and approval checks in ExAgent before registering the tool.
 A failure after the body starts can follow an external effect. Check its
 outcome before retrying. [LangChain.Function](https://hexdocs.pm/langchain/0.15.8/LangChain.Function.html)
 
+## Validate a tool's result
+
+Declare `result_schema` to check a successful JSON value with JSV. Local tools
+accept JSON Schema maps and boolean schemas. JSON encoding determines the value
+checked, including the fields exposed by a struct's Jason encoder.
+
+```elixir
+ExAgent.Tool.new(
+  name: "order_total",
+  result_schema: %{
+    "type" => "object",
+    "properties" => %{"total_cents" => %{"type" => "integer"}},
+    "required" => ["total_cents"]
+  },
+  call: fn _ctx, _args -> {:ok, %{"total_cents" => 1250}} end
+)
+```
+
+Result hooks may repair or replace a portable value. The final value must
+match before `Tool.OutputLimit` can shorten it or write it to a ResultStore.
+A mismatch sends a fixed `:tool_error` with no payload or JSV diagnostic.
+The run continues and a continuation keeps the effect confirmed. The host
+can call `Tool.validate_result/2` directly to inspect validation diagnostics.
+An invalid schema definition fails before dispatch with `:invalid_tool_schema`.
+
 ## Return an image to the model
 
-Declare `result_mode: :multimodal` on a function tool that can return images.
+Declare `result_mode: :multimodal` and leave `result_schema` nil on a tool
+that returns images.
 For example, this tool supplies a one-pixel PNG together with a caption.
 
 ```elixir
@@ -474,10 +500,10 @@ stage, reason}`. Returning replacement content or approval is invalid.
 Use a static name and `nil` or a diagnostic code for tripwire info. Names and
 codes accept 1–64 ASCII letters, digits, dots, underscores and hyphens.
 
-A `tool_output` check sees what the model would see. With
-`Tool.OutputLimit.new(offload: ...)` that is the preview and reference, and each
-later `read_result` or `grep_result` page passes the same check as its own tool
-return.
+For a tool with `result_schema`, a `tool_output` check sees the checked
+business result before `Tool.OutputLimit` can project a preview. For a
+schema-free tool using offload, it sees the preview and reference. Each
+`read_result` or `grep_result` page passes the same check as its own tool return.
 
 Tool input checks receive JSON string keys recursively, including arguments
 edited by an approver or a preparation hook. Host tool callbacks keep their
@@ -632,11 +658,12 @@ guard = ExAgent.Tool.RepeatGuard.new(warn_at: 3, tools: {:except, ["job_status"]
 ExAgent.new(model: model, tools: tools, capabilities: [limit, guard])
 ```
 
-After-hooks run in reverse list order, so list `OutputLimit` **before** any
-capability whose `after_tool_call/4` must see the full result. Both capabilities
-select tools by exact name: a list, `{:except, names}` or `:all`. Later
-requests, the history and events see the shortened result; a persisted effect
-record can still hold the full one.
+For schema-free tools, after-hooks run in reverse list order. Place
+`OutputLimit` before capabilities whose hooks need the full result.
+Schema-bound successes run `OutputLimit` after the other hooks and validation.
+Both capabilities select tools by exact name with a list, `{:except, names}` or
+`:all`. Later requests, the history and events see the preview. A continuation
+can still hold the full raw result.
 
 Before dispatching a tool, ExAgent reserves history space for its return,
 roughly 4.5 KiB for a short tool name and call ID. A pre-dispatch `:tool_return`

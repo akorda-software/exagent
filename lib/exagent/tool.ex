@@ -14,6 +14,12 @@ defmodule ExAgent.Tool do
   `:max_retries` is a non-negative integer (default 1). Set it to zero to
   exhaust the tool's retry budget on the first retryable failure.
 
+  `:result_schema` validates a successful JSON result after result hooks
+  and before shortening or offloading it. A mismatch becomes a confirmed
+  `:tool_error` with a fixed notice. The rejected value and schema diagnostics
+  stay out of the model request. Use `result_mode: :multimodal` with a nil
+  result schema for typed image results.
+
   `execution_binding` is private, data-only adapter identity used by persisted
   continuation fingerprints, never by `definition/1`. Local tools retain `nil`.
   MCP creates a validated descriptor or marks missing host identity `:unbound`;
@@ -69,12 +75,13 @@ defmodule ExAgent.Tool do
   |---|---|---|---|
   | `value`, `{:ok, value}`, `{:ok, value, %Usage{}}` | `:succeeded` | the value | continues; usage is added; the tool's retry count resets |
   | `{:content, parts}`, `{:content, parts, %Usage{}}` | `:succeeded` | text and inline images | requires `result_mode: :multimodal`; see `ExAgent.Tool.Content` |
+  | a success value rejected by a declared result schema | `:tool_error` | a fixed notice | continues and preserves the confirmed effect and reported usage |
   | `{:tool_error, message}`, `{:tool_error, message, %Usage{}}` | `:tool_error` | `message`, as an error | continues; uses no `max_retries`; the retry count resets |
   | `{:retry, message}`, `raise ExAgent.ModelRetry` | `:validation_error` | `message`, as an error | continues while `max_retries` consecutive retries remain |
   | `{:error, reason}` | `:failed` | the fixed notice "The tool failed." | fails with `{:tool_execution_failed, name, reason}` |
   | `{:unknown, reason}`, an unconfirmed `{:error, reason}`, an exception, throw, exit or timeout | `:unknown` | the fixed notice "The tool did not return a confirmed result." | fails; the host reconciles the effect |
   | any other tuple, a bare `:error`, a returned `%ExAgent.ModelRetry{}` (alone or in `{:error, _}`), a non-UTF-8 or non-binary message | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, :unsupported_return}` |
-  | a value that is not JSON-portable | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, errors}` |
+  | a value that is not JSON-portable, with no declared result schema | `:unknown` | the same fixed notice | fails with `{:invalid_tool_result, name, errors}` |
   | `{:defer, meta}`, `{:defer, meta, kind: :external \\| :input}` | `:deferred` | nothing until a result is supplied | pauses with a durable `:continuation`; otherwise `:unknown` and fails with `{:deferral_unsupported, name}` |
   | no return: the admission (hooks, validation, permissions, `:approve`) outlived the timeout | `:not_executed` | the fixed notice "The tool call was stopped before it ran." | fails with `{:tool_admission_timeout, name}` |
 
@@ -127,6 +134,7 @@ defmodule ExAgent.Tool do
             delegation: nil,
             execution_binding: nil,
             prepared_validator: nil,
+            prepared_result_validator: nil,
             timeout: nil,
             concurrency: :parallel
 
@@ -134,7 +142,7 @@ defmodule ExAgent.Tool do
           name: String.t(),
           description: String.t() | nil,
           parameters_json_schema: map() | boolean(),
-          result_schema: map() | nil,
+          result_schema: map() | boolean() | nil,
           result_mode: :json | :multimodal,
           kind: kind(),
           requires_approval: boolean(),
@@ -145,6 +153,7 @@ defmodule ExAgent.Tool do
           delegation: term(),
           execution_binding: map() | :unbound | nil,
           prepared_validator: term(),
+          prepared_result_validator: term(),
           timeout: pos_integer() | nil,
           concurrency: :parallel | :exclusive
         }
@@ -164,36 +173,41 @@ defmodule ExAgent.Tool do
   def unconfirmed_error?(reason), do: reason in [:result_unconfirmed, :delivery_unconfirmed]
 
   @doc """
-  Prepare a tool's local JSON Schema validator before requesting the model.
+  Prepare a tool's input and result JSON Schema validators before requesting the model.
 
-  The opaque `prepared_validator` field is internal, is not serialized by
-  `definition/1`, and is reused only for the exact immutable schema it was built
-  from. No process-global cache is used. Draft 2020-12 (default) and draft 7 are
-  supported with embedded/local references; executable casts, module references,
-  and fetching external schemas are not supported.
+  The opaque prepared validators are internal and stay out of `definition/1`.
+  Each validator is reused only for its exact schema. Draft 2020-12 (default)
+  and draft 7 support embedded and local references.
 
   Nested schemas must use the root dialect. The reference preflight checks
   candidate targets conservatively across embedded resources. Inert defaults
   are omitted only from the private build projection; referenced defaults are
   kept verbatim and remain subject to JSV's identifier-scanning restrictions.
   An invalid schema returns `{:error, {:invalid_tool_schema, name, errors}}`,
-  naming the tool; a run reports the same reason before requesting the model.
+  naming the tool. A run reports the same reason before requesting the model.
   """
   @spec prepare(t()) ::
           {:ok, t()} | {:error, {:invalid_tool_schema, String.t() | nil, [validation_error()]}}
-  def prepare(
-        %__MODULE__{parameters_json_schema: schema, prepared_validator: {schema, _}} = tool
-      ),
-      do: {:ok, tool}
-
   def prepare(%__MODULE__{} = tool) do
-    case ExAgent.Tool.Validator.prepare(tool.parameters_json_schema) do
-      {:ok, validator} ->
-        {:ok, %{tool | prepared_validator: {tool.parameters_json_schema, validator}}}
-
+    with {:ok, args} <- prepare_validator(tool.parameters_json_schema, tool.prepared_validator),
+         {:ok, result} <- prepare_result_validator(tool) do
+      {:ok, %{tool | prepared_validator: args, prepared_result_validator: result}}
+    else
       {:error, errors} ->
         {:error, {:invalid_tool_schema, tool.name, errors}}
     end
+  end
+
+  defp prepare_result_validator(%__MODULE__{result_schema: nil}), do: {:ok, nil}
+
+  defp prepare_result_validator(%__MODULE__{} = tool),
+    do: prepare_validator(tool.result_schema, tool.prepared_result_validator)
+
+  defp prepare_validator(schema, {schema, _} = prepared), do: {:ok, prepared}
+
+  defp prepare_validator(schema, _) do
+    with {:ok, validator} <- ExAgent.Tool.Validator.prepare(schema),
+         do: {:ok, {schema, validator}}
   end
 
   @doc """
@@ -220,22 +234,43 @@ defmodule ExAgent.Tool do
     do: ExAgent.Tool.JSON.error("", "type", "Tool arguments must be a JSON object")
 
   @doc """
-  Check that a successful result payload can be encoded as JSON, preserving it.
+  Check a successful result payload, preserving the original term.
 
-  Pass the payload after unwrapping `{:ok, payload}`. Jason-encodable structs and
-  atoms are supported; duplicate JSON object keys and encoding failures reject.
-  This does not impose a result schema or retry an already executed callable.
+  Pass the business value after unwrapping `{:ok, payload}` and applying any
+  transformations. With a result schema, JSV checks the JSON emitted by Jason,
+  including encodable structs and atoms. Duplicate object keys and encoding
+  failures reject. A declared multimodal result is checked as typed content.
+  Diagnostics are for the host and can include details of the rejected value.
   """
   @spec validate_result(t(), term()) :: {:ok, term()} | {:error, [validation_error()]}
-  def validate_result(%__MODULE__{result_mode: :multimodal}, %ExAgent.Tool.Content{} = content),
-    do: ExAgent.Tool.Content.validate(content)
+  def validate_result(%__MODULE__{result_schema: nil} = tool, result),
+    do: validate_result_payload(tool, result)
 
-  def validate_result(%__MODULE__{}, %ExAgent.Tool.Content{}),
+  def validate_result(%__MODULE__{} = tool, result) do
+    with {:ok, _} <- checked_result_data(tool, result), do: {:ok, result}
+  end
+
+  @doc false
+  def checked_result_data(%__MODULE__{} = tool, %ExAgent.Tool.Content{} = content),
+    do: validate_result_payload(tool, content)
+
+  def checked_result_data(%__MODULE__{} = tool, result) do
+    with {:ok, {_, validator}} <- prepare_result_validator(tool),
+         {:ok, data} <- ExAgent.Tool.JSON.result_data(result),
+         do: ExAgent.Tool.Validator.validate(data, validator)
+  end
+
+  @doc false
+  def validate_result_payload(
+        %__MODULE__{result_mode: :multimodal, result_schema: nil},
+        %ExAgent.Tool.Content{} = content
+      ),
+      do: ExAgent.Tool.Content.validate(content)
+
+  def validate_result_payload(%__MODULE__{}, %ExAgent.Tool.Content{}),
     do: ExAgent.Tool.JSON.error("", "content", "Tool must declare result_mode: :multimodal")
 
-  def validate_result(%__MODULE__{}, result) do
-    ExAgent.Tool.JSON.encoded_result(result)
-  end
+  def validate_result_payload(%__MODULE__{}, result), do: ExAgent.Tool.JSON.encoded_result(result)
 
   @doc "Serialisable projection sent to the model: name + description + params."
   @spec definition(t()) :: map()
@@ -252,8 +287,9 @@ defmodule ExAgent.Tool do
   options, a name that is neither nil nor a non-empty string and invalid
   execution controls raise `ArgumentError`. A tool given to an agent needs a
   name and a valid parameter schema; those are checked when a request offers it.
-  Set `:result_schema` to an object schema to publish and validate structured
-  results when exporting this tool with `ExAgent.MCP.Server`.
+  Set `:result_schema` to validate successful JSON results. Use an object schema
+  with an explicit `type: "object"` when exporting this tool with
+  `ExAgent.MCP.Server`.
   """
   @spec new(keyword()) :: t()
   def new(opts) do

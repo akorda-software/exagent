@@ -103,7 +103,7 @@ defmodule ExAgent.Continuation.PlanProjection do
 
   defp tool_matches?(cap, hash) do
     [tool] = Plan.tools(cap)
-    Frame.fingerprint(tool) == {:ok, hash}
+    Frame.fingerprint_matches?(tool, hash)
   end
 
   def check_restore(run, record, id) do

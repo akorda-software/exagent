@@ -18,6 +18,10 @@ defmodule ExAgent.RunError do
   Offering an image-producing tool or replaying one of its image results on an
   unsupported model fails before dispatch with `{:unsupported, :image_tool_results}`.
 
+  An invalid result schema in a tool definition fails before the model request
+  with `{:invalid_tool_schema, name, errors}`. A returned value that violates a
+  valid result schema produces a confirmed `:tool_error` and the run continues.
+
   A durable composition, flow or delegate that offers native map output or a
   map union permitting text fails before requesting the model with
   `{:unsupported, :composition_json_output_without_tool}`. Use a map output

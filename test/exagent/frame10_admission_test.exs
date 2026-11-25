@@ -9,7 +9,7 @@ defmodule ExAgent.Frame10AdmissionTest do
     %{store: Store.scoped({Store.ETS, __MODULE__}, "admission10")}
   end
 
-  test "RequestData2 exact preimage, normalization, hashes; legacy capture bytes unchanged", %{
+  test "RequestData2 binds the result schema and reads the legacy preimage", %{
     store: store
   } do
     r = F.started(store)
@@ -48,19 +48,28 @@ defmodule ExAgent.Frame10AdmissionTest do
     assert data["tool_descriptors"]["delegate"]["delegation"]["prompt_arg"] == "task"
     refute Map.has_key?(data["tool_descriptors"]["plain"], "delegation")
 
-    for tool <- F.tools() do
-      {:ok, delegation} = ExAgent.Continuation.Delegation.descriptor_data(tool.delegation)
+    legacy_data =
+      Enum.reduce(F.tools(), data, fn tool, request ->
+        {:ok, delegation} = ExAgent.Continuation.Delegation.descriptor_data(tool.delegation)
 
-      old = %{
-        "definition" => ExAgent.Tool.definition(tool),
-        "kind" => Atom.to_string(tool.kind),
-        "takes_ctx" => tool.takes_ctx,
-        "max_retries" => tool.max_retries
-      }
+        old = %{
+          "definition" => ExAgent.Tool.definition(tool),
+          "kind" => Atom.to_string(tool.kind),
+          "takes_ctx" => tool.takes_ctx,
+          "max_retries" => tool.max_retries
+        }
 
-      old = if delegation, do: Map.put(old, "delegation", delegation), else: old
-      assert Frame.fingerprint(tool) == Record.digest(old)
-    end
+        old = if delegation, do: Map.put(old, "delegation", delegation), else: old
+        {:ok, old} = ExAgent.Tool.JSON.normalize(old)
+        {:ok, hash} = Record.digest(old)
+        assert Frame.fingerprint(tool, hash) == {:ok, hash}
+        assert Frame.fingerprint_data(tool, hash) == {:ok, old}
+        assert Frame.fingerprint(tool) == Record.digest(Map.put(old, "result_schema", nil))
+
+        request
+        |> put_in(["tools", tool.name], hash)
+        |> put_in(["tool_descriptors", tool.name], old)
+      end)
 
     for bad <- [
           put_in(data, ["tool_descriptors", "plain", "delegation"], nil),
@@ -77,6 +86,8 @@ defmodule ExAgent.Frame10AdmissionTest do
     state = Map.put(run, :continuation_frame, node["frame"])
     assert {:ok, restored} = RequestData.restore(state, data, F.root(r))
     assert restored.request_messages == messages
+    assert RequestData.valid10?(legacy_data)
+    assert {:ok, ^restored} = RequestData.restore(state, legacy_data, F.root(r))
     assert {:error, :retry_model_request_changed} = RequestData.restore(state, data)
 
     assert {:error, :retry_model_request_changed} =

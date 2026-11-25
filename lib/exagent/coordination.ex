@@ -42,7 +42,14 @@ defmodule ExAgent.Coordination do
   alias ExAgent.Tool
 
   @child_opts [:permissions, :approve, :estimate_cost, :deadline, :max_concurrent_requests]
-  @delegation_opts [:name, :description, :max_retries, :prompt_arg, :continuation | @child_opts]
+  @delegation_opts [
+    :name,
+    :description,
+    :max_retries,
+    :prompt_arg,
+    :result_schema,
+    :continuation | @child_opts
+  ]
 
   @doc """
   Build an `ExAgent.Tool` that delegates a sub-task to another agent.
@@ -59,7 +66,8 @@ defmodule ExAgent.Coordination do
       so the delegate can be constructed lazily with the parent's context (e.g.
       to forward `deps` or pick a model per call).
     * `opts` — `:name` (default `"delegate"`), `:description`,
-      `:max_retries` (default `1`), `:prompt_arg` (string, default `"prompt"`). Optional
+      `:max_retries` (default `1`), `:prompt_arg` (string, default `"prompt"`) and
+      `:result_schema` for the delegated result. Optional
       `:permissions`, `:approve`, `:deadline`, `:max_concurrent_requests` and
       `:estimate_cost` configure child restrictions/pricing; none override an
       ancestor's policy or limits. Use `:continuation` for the child's durable
@@ -137,6 +145,7 @@ defmodule ExAgent.Coordination do
         },
         "required" => [prompt_arg]
       },
+      result_schema: opts[:result_schema],
       takes_ctx: true,
       max_retries: opts[:max_retries] || 1,
       delegation: descriptor,

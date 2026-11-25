@@ -673,6 +673,12 @@ pasan a K8.
 
 ### K3. Contrato de tools y validación — hecho (2026-11-23)
 
+**Ola 12, esquema de retorno.** JSV comprueba el valor tras los hooks y antes
+de proyectar referencias. El rechazo es un `:tool_error` confirmado con un
+aviso fijo. C7 liga nuevas definiciones al esquema y restaura huellas previas.
+Evidencia en `tool_result_schema_test.exs`, `mcp/server_test.exs` y
+`durable_jobs_test.exs`. La cualificación de proveedores queda en G3.
+
 Propuesta: [specs/K3-tools.md](specs/K3-tools.md), con las decisiones P1–P5 del
 coordinador.
 

@@ -398,7 +398,13 @@ defmodule ExAgent.Run do
   defp restored_or_stub(state, call, message) do
     with %{"cursor" => "batch"} = frame <- state.continuation_frame,
          %Part.ToolReturn{} = part <- ExAgent.Continuation.Frame.outcome(frame, call.tool_call_id) do
-      part
+      case ExAgent.Continuation.Writer.saved(state.continuation, state.run_id, call.tool_call_id) do
+        %Part.ToolReturn{} = settled ->
+          settled
+
+        _ ->
+          ToolExecution.withhold_unchecked(part, ToolExecution.find_tool(state, call.tool_name))
+      end
     else
       _ -> ToolExecution.tool_return(call, :not_executed, message)
     end

@@ -35,6 +35,11 @@ defmodule ExAgent.Run.ToolExecution do
       %Part.ToolReturn{} = part ->
         {part, false, nil}
 
+      {:raw, part} ->
+        # A previous attempt may have run the hooks. Check the saved value
+        # without replaying them or the confirmed effect.
+        validate_outcome({part, false, nil}, find_tool(state, original.tool_name))
+
       # A host-supplied result of a deferred call: its after-hook runs once,
       # on the first attempt after the supply, before the call is finalized.
       {:supplied, part, args} ->
@@ -231,14 +236,14 @@ defmodule ExAgent.Run.ToolExecution do
 
               cond do
                 match?({:error, _}, persistence) ->
-                  {part, false, elem(persistence, 1)}
+                  {withhold_unchecked(part, tool), false, elem(persistence, 1)}
 
                 # A deferred call has no result yet: hooks run on the supplied one.
                 part.status == :deferred ->
                   outcome
 
                 part.payload_omitted || (part.usage && part.usage.payload_omitted) ->
-                  outcome
+                  put_elem(outcome, 0, withhold_unchecked(part, tool))
 
                 true ->
                   outcome
@@ -371,13 +376,7 @@ defmodule ExAgent.Run.ToolExecution do
         {tool_return(call, :pending, nil), false, nil}
 
       {:ok, %{status: :succeeded, output: value}} ->
-        case Tool.validate_result(tool, value) do
-          {:ok, value} ->
-            {tool_return(call, :succeeded, value), false, nil}
-
-          {:error, reason} ->
-            {interrupted_return(call), false, {:invalid_tool_result, tool.name, reason}}
-        end
+        successful_outcome(tool, call, value, nil)
 
       {:error, %ExAgent.RunError{reason: {:tool_execution_failed, _, cause} = reason}}
       when cause in [:missing_tool_stub, :invalid_delegate_stub] ->
@@ -439,6 +438,11 @@ defmodule ExAgent.Run.ToolExecution do
 
   # A delegation's source is the child's independently journaled terminal.
   # Its parent preview runs in the ordinary wrapping phase.
+  # Schema-bound results must still be available to the business hooks and JSV.
+  def offload_callable(outcome, %Tool{result_schema: schema}, _state, _ctx)
+      when not is_nil(schema),
+      do: outcome
+
   def offload_callable(outcome, %Tool{delegation: nil}, state, ctx) do
     retain =
       if state.continuation_version in [10, 11],
@@ -467,14 +471,7 @@ defmodule ExAgent.Run.ToolExecution do
   def invoke_outcome(tool, ctx, call, args) do
     case invoke(tool, ctx, args) do
       {:ok, value, usage} ->
-        case Tool.validate_result(tool, value) do
-          {:ok, value} ->
-            {%{tool_return(call, :succeeded, value) | usage: usage}, false, nil}
-
-          {:error, reason} ->
-            {%{interrupted_return(call) | usage: usage}, false,
-             {:invalid_tool_result, tool.name, reason}}
-        end
+        successful_outcome(tool, call, value, usage)
 
       {:tool_error, message, usage} ->
         {%{tool_return(call, :tool_error, message) | usage: usage}, false, nil}
@@ -518,30 +515,124 @@ defmodule ExAgent.Run.ToolExecution do
     end
   end
 
-  # The confirmed outcome stays the effect of record: a failing hook keeps it
-  # and fails the run after the batch (the tool's own cause takes precedence).
-  def after_tool_outcome({part, retry?, error}, state, ctx, call, tool) do
-    case Capabilities.after_tool_call(
-           state.capabilities,
-           ctx,
-           call,
-           part,
-           &Tool.validate_result(tool, &1)
-         ) do
-      {:ok, updated} ->
-        if is_nil(error) or retry? do
-          case Capabilities.check_guardrails(state, :tool_output, updated) do
-            :ok -> {updated, retry?, error}
-            {:error, reason} -> {updated, false, reason}
-          end
-        else
-          {updated, retry?, error}
-        end
+  defp successful_outcome(tool, call, value, usage) do
+    case Tool.validate_result_payload(tool, value) do
+      {:ok, value} ->
+        {%{tool_return(call, :succeeded, value) | usage: usage}, false, nil}
 
-      {:error, reason} ->
-        {part, false, if(retry?, do: reason, else: error || reason)}
+      {:error, reason} when is_nil(tool.result_schema) ->
+        {%{interrupted_return(call) | usage: usage}, false,
+         {:invalid_tool_result, tool.name, reason}}
+
+      {:error, _} ->
+        {%{tool_return(call, :tool_error, Tool.Result.schema_error()) | usage: usage}, false, nil}
     end
   end
+
+  # The confirmed outcome stays the effect of record: a failing hook keeps it
+  # and fails the run after the batch (the tool's own cause takes precedence).
+  def after_tool_outcome(outcome, state, ctx, call, tool, projection \\ :preview)
+
+  def after_tool_outcome(
+        {%Part.ToolReturn{status: :succeeded} = part, false, nil},
+        state,
+        ctx,
+        call,
+        %Tool{result_schema: schema} = tool,
+        projection
+      )
+      when not is_nil(schema) do
+    {limits, hooks} = Enum.split_with(state.capabilities, &is_struct(&1, Tool.OutputLimit))
+
+    # The chain can change the representation. The last value alone is checked
+    # and converted to the JSON representation that will be delivered.
+    case Capabilities.after_tool_call(hooks, ctx, call, part, &{:ok, &1}) do
+      {:ok, updated} ->
+        {updated, false, nil}
+        |> Retention.tool_outcome(state.tool_return_bytes)
+        |> validate_outcome(tool)
+        |> check_tool_output(state)
+        |> project_result(limits, ctx, call, tool, projection)
+
+      {:error, reason} ->
+        {withhold_unchecked(part, tool), false, reason}
+    end
+  end
+
+  def after_tool_outcome({part, retry?, error} = outcome, state, ctx, call, tool, _projection) do
+    if part.status == :tool_error and not is_nil(tool.result_schema) and
+         Tool.Result.rejection_notice?(part.content) do
+      outcome
+    else
+      case run_result_hooks(state.capabilities, ctx, call, part, tool) do
+        {:ok, updated} -> check_tool_output({updated, retry?, error}, state)
+        {:error, reason} -> {part, false, if(retry?, do: reason, else: error || reason)}
+      end
+    end
+  end
+
+  defp run_result_hooks(caps, ctx, call, part, tool) do
+    Capabilities.after_tool_call(caps, ctx, call, part, &Tool.validate_result_payload(tool, &1))
+  end
+
+  defp check_tool_output({part, retry?, error} = outcome, state) when is_nil(error) or retry? do
+    case Capabilities.check_guardrails(state, :tool_output, part) do
+      :ok -> outcome
+      {:error, reason} -> {part, false, reason}
+    end
+  end
+
+  defp check_tool_output(outcome, _state), do: outcome
+
+  defp project_result(
+         {%Part.ToolReturn{status: :succeeded} = part, false, nil},
+         limits,
+         ctx,
+         call,
+         tool,
+         :preview
+       ) do
+    case run_result_hooks(limits, ctx, call, part, tool) do
+      {:ok, preview} -> {preview, false, nil}
+      {:error, reason} -> {withhold_unchecked(part, tool), false, reason}
+    end
+  end
+
+  defp project_result(outcome, _limits, _ctx, _call, _tool, _format), do: outcome
+
+  defp validate_outcome(
+         {%Part.ToolReturn{status: :succeeded, payload_omitted: nil} = part, false, nil},
+         %Tool{result_schema: schema} = tool
+       )
+       when not is_nil(schema) do
+    case Tool.checked_result_data(tool, part.content) do
+      {:ok, data} ->
+        {%{part | content: data}, false, nil}
+
+      {:error, _} ->
+        {%{part | status: :tool_error, content: Tool.Result.schema_error()}, false, nil}
+    end
+  end
+
+  defp validate_outcome({part, false, error}, tool) when not is_nil(error),
+    do: {withhold_unchecked(part, tool), false, error}
+
+  defp validate_outcome(outcome, _tool), do: outcome
+
+  # The owner can attest the effect while its result hooks are still in flight.
+  # Provisional snapshots and interrupted checks withhold unchecked values.
+  def withhold_unchecked(
+        %Part.ToolReturn{status: :succeeded, payload_omitted: nil} = part,
+        %Tool{result_schema: schema}
+      )
+      when not is_nil(schema),
+      do: %{part | status: :tool_error, content: Tool.Result.withheld()}
+
+  def withhold_unchecked(%Part.ToolReturn{status: :succeeded} = part, %Tool{result_schema: schema})
+      when not is_nil(schema),
+      do: %{part | content: nil}
+
+  def withhold_unchecked(part, _tool), do: part
 
   def tool_return(call, status, content),
     do: %Part.ToolReturn{

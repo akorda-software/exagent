@@ -21,11 +21,11 @@ defmodule ExAgent.Continuation.Frame do
   @fields ~w(frame_version cursor run_id first_new_message_index run_step model_request_id tool_retries output_retries_used tool_return_bytes selected_tools model_data settings limits permissions scope outcomes output_fingerprint)
   @limits [:max_steps, :max_payload_bytes, :max_history_bytes, :tool_timeout]
 
-  def capture(state, config, cursor, children \\ %{}) do
+  def capture(state, config, cursor, children \\ %{}, previous_tools \\ %{}) do
     with {:ok, scope} <- ExecutionScope.export_node(state.execution_scope),
          {:ok, binding} <- Model.continuation_binding(state.model),
          {:ok, model_data} <- dump_model(state.model, config),
-         {:ok, selected} <- inventory(Map.values(state.prepared_tools)),
+         {:ok, selected} <- inventory(Map.values(state.prepared_tools), previous_tools),
          # The run's settings, where its next request starts. A request's own
          # settings (a hook may change them) stay in its request data.
          {:ok, settings} <- JSON.normalize(Map.from_struct(state.base_settings || state.settings)),
@@ -1489,7 +1489,7 @@ defmodule ExAgent.Continuation.Frame do
       nil ->
         if current? and is_nil(bytes), do: :ok, else: {:error, :continuation_delegation_mismatch}
 
-      %{"status" => "succeeded", "data" => data} ->
+      %{"data" => data} ->
         raw = %Message.Part.ToolReturn{
           tool_name: call["tool_name"],
           tool_call_id: call["call_id"],
@@ -1497,7 +1497,7 @@ defmodule ExAgent.Continuation.Frame do
           content: child["result"]
         }
 
-        if child["status"] == "completed" and is_binary(bytes) and
+        if child["status"] == "completed" and delegation_result?(child, bytes) and
              bytes === child["parent_result"] and Outcome.valid?(data) and
              Outcome.hash(raw) == {:ok, data["raw_hash"]} and
              Outcome.hash(bytes) == {:ok, data["result_hash"]},
@@ -1872,9 +1872,9 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
-  def inventory(tools) do
+  def inventory(tools, previous \\ %{}) do
     Enum.reduce_while(tools, {:ok, %{}}, fn tool, {:ok, acc} ->
-      case fingerprint(tool) do
+      case fingerprint(tool, previous[tool.name]) do
         {:ok, hash} -> {:cont, {:ok, Map.put(acc, tool.name, hash)}}
         error -> {:halt, error}
       end
@@ -2215,8 +2215,7 @@ defmodule ExAgent.Continuation.Frame do
     runtime = tree_runtime(record)
 
     case child_for(runtime, frame["run_id"], frame["model_request_id"], call.tool_call_id) do
-      {_,
-       %{"status" => "completed", "outcome" => %{"status" => "succeeded", "data" => data}} = child} ->
+      {_, %{"status" => "completed", "outcome" => %{"data" => data}} = child} ->
         raw = %Message.Part.ToolReturn{
           tool_name: call.tool_name,
           tool_call_id: call.tool_call_id,
@@ -2224,7 +2223,8 @@ defmodule ExAgent.Continuation.Frame do
           content: child["result"]
         }
 
-        Outcome.valid?(data) and Outcome.hash(raw) == {:ok, data["raw_hash"]} and
+        delegation_result?(child, bytes) and Outcome.valid?(data) and
+          Outcome.hash(raw) == {:ok, data["raw_hash"]} and
           Outcome.hash(bytes) == {:ok, data["result_hash"]} and
           Outcome.call_hash(call) == {:ok, child["call"]["call_hash"]}
 
@@ -2232,6 +2232,18 @@ defmodule ExAgent.Continuation.Frame do
         false
     end
   end
+
+  defp delegation_result?(child, bytes) when is_binary(bytes) do
+    with {:ok, [%Message.Request{parts: [%Message.Part.ToolReturn{} = part]}]} <-
+           Message.from_json(bytes) do
+      child["outcome"]["status"] == Atom.to_string(part.status) and
+        Outcome.final_status?("succeeded", child["outcome"]["status"], part)
+    else
+      _ -> false
+    end
+  end
+
+  defp delegation_result?(_, _), do: false
 
   @doc false
   def open_batch?(messages), do: open_calls(messages) != []
@@ -2259,11 +2271,13 @@ defmodule ExAgent.Continuation.Frame do
   defp executable(messages),
     do: if(Retention.executable?(messages), do: :ok, else: {:error, :omitted_payload_history})
 
-  def fingerprint(tool) do
-    with {:ok, data} <- fingerprint_data(tool), do: Record.digest(data)
+  def fingerprint(tool, previous \\ nil) do
+    with {:ok, data} <- fingerprint_data(tool, previous), do: Record.digest(data)
   end
 
-  def fingerprint_data(tool) do
+  def fingerprint_matches?(tool, hash), do: fingerprint(tool, hash) == {:ok, hash}
+
+  def fingerprint_data(tool, previous \\ nil) do
     with {:ok, delegation} <- ExAgent.Continuation.Delegation.descriptor_data(tool.delegation),
          {:ok, binding} <- execution_binding(tool.execution_binding) do
       data = %{
@@ -2283,7 +2297,16 @@ defmodule ExAgent.Continuation.Frame do
           do: Map.put(data, "result_mode", "multimodal"),
           else: data
 
-      JSON.normalize(data)
+      with {:ok, data} <- JSON.normalize(data) do
+        # Earlier descriptors did not encode the result schema. Keep that
+        # fingerprint only when checking a binding that already exists.
+        if is_binary(previous) and Record.digest(data) == {:ok, previous} do
+          {:ok, data}
+        else
+          with {:ok, schema} <- JSON.normalize(tool.result_schema),
+               do: {:ok, Map.put(data, "result_schema", schema)}
+        end
+      end
     end
   end
 
@@ -2405,7 +2428,7 @@ defmodule ExAgent.Continuation.Frame do
          {:ok, available} <- rehydrate_tool_inventory(tools, selected, config[:rehydrate_tools]) do
       Enum.reduce_while(selected, {:ok, %{}}, fn {name, hash}, {:ok, acc} ->
         with %Tool{} = tool <- available[name],
-             {:ok, ^hash} <- fingerprint(tool),
+             true <- fingerprint_matches?(tool, hash),
              {:ok, tool} <- Tool.prepare(tool),
              {:invocation, :ok} <- {:invocation, Tool.validate_invocation(tool)} do
           {:cont, {:ok, Map.put(acc, name, tool)}}

@@ -122,7 +122,8 @@ JSON-RPC parse error (`-32700`).
   `:max_payload_bytes` in Erlang external-term bytes. A descriptor that
   cannot fit on its own with a small integer ID raises at startup. A longer
   request ID can leave too little room for one descriptor and receive
-  `-32602`. Use a shorter ID for that page. A successful tool with `:result_schema` emits a validated JSON
+  `-32602`. Use a shorter ID for that page. An exported `:result_schema`
+  requires an explicit object type. A success emits the validated JSON
   object in `structuredContent` and its JSON encoding as text. Schema-free
   tools emit text. `before_tool_call` runs before JSV validates the effective
   arguments and `:permissions` authorizes the call. The server runs result
@@ -132,13 +133,13 @@ JSON-RPC parse error (`-32700`).
   tripwire withholds a confirmed result behind a JSON-RPC error (the effect is
   not undone). Input and output guardrails raise at start, since an endpoint has
   no model prompt or final output.
-  Configure `capabilities: [ExAgent.Tool.OutputLimit.new(max_bytes: 16_000)]`
-  for soft truncation. A preview that no longer satisfies the output schema
-  produces an error.
+  Use `Tool.OutputLimit` to shorten schema-free results. Structured results
+  use the full object within the response budget.
 - `{:tool_error, text}`, a model retry, invalid tool arguments, a hook denial
-  or a missing human approval return `isError: true`. An unknown tool or
+  or a missing human approval return `isError: true`. A result schema mismatch
+  returns the same flag with a fixed message and no structured value. An unknown tool or
   malformed `tools/call` uses JSON-RPC `-32602`. A failed result hook,
-  withheld confirmed result or result schema mismatch returns `-32603`.
+  withheld confirmed result or response over the budget returns `-32603`.
   ExAgent reserves `-32004` for an unconfirmed outcome, including deferral,
   a tool reporting uncertainty, worker loss, or a deadline after admission.
   A deadline or session expiry while waiting for elicitation ends the call

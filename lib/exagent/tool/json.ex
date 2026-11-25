@@ -58,6 +58,20 @@ defmodule ExAgent.Tool.JSON do
     _, _ -> result_error()
   end
 
+  # Validate what the encoder presents as JSON, including custom encoders.
+  def result_data(value) do
+    with {:ok, encoded} <- Jason.encode(value, maps: :strict),
+         {:ok, data} <- decode_unique(encoded) do
+      {:ok, data}
+    else
+      _ -> result_error()
+    end
+  rescue
+    _ -> result_error()
+  catch
+    _, _ -> result_error()
+  end
+
   defp unique_objects?(%Jason.OrderedObject{values: pairs}) do
     unique_keys?(pairs) and Enum.all?(pairs, fn {_, value} -> unique_objects?(value) end)
   end

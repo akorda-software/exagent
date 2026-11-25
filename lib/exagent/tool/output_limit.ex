@@ -59,12 +59,12 @@ defmodule ExAgent.Tool.OutputLimit do
   the full result. Filter sensitive data before returning it from the tool and
   keep `:on_truncate` fast.
 
-  With offload, the ordinary callable's retained return becomes a preview
-  before the runtime confirms its outcome. Later hooks see that preview and
-  raw/final durable evidence binds the same model-visible return. A delegated
-  child's terminal output and an externally supplied result have their own
-  persistence contracts: offload shortens the parent return but cannot remove
-  those independently recorded sources.
+  With offload, a schema-free callable's retained return becomes a preview
+  before the runtime confirms its outcome. Later hooks see that preview.
+  For a tool with `:result_schema`, result hooks and validation see the full
+  business value before this capability projects it. A continuation can retain
+  the raw version of that return. A delegated child's terminal output and an
+  externally supplied result also have independently recorded sources.
   """
 
   use ExAgent.Capability

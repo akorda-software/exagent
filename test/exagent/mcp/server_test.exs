@@ -21,6 +21,16 @@ defmodule ExAgent.MCP.ServerTest do
     def after_tool_call(_, _, _, _), do: {:error, :unavailable}
   end
 
+  defmodule TransformResult do
+    use ExAgent.Capability
+
+    def after_tool_call(_, part, %{tool_name: "repair"}, _),
+      do: {:ok, %{part | content: %{text: String.duplicate("ok", 150)}}}
+
+    def after_tool_call(_, part, %{tool_name: "break"}, _),
+      do: {:ok, %{part | content: %{"text" => %{"secret" => "private tool value"}}}}
+  end
+
   @schema %{
     "type" => "object",
     "properties" => %{"text" => %{"type" => "string"}},
@@ -205,7 +215,32 @@ defmodule ExAgent.MCP.ServerTest do
              call(server, sid, "echo", %{"blocked" => true})
 
     refute_received {:effect, _, _}
-    assert %{"error" => %{"code" => -32603}} = call(server, sid, "bad")
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => notice}]}} =
+             call(server, sid, "bad")
+
+    assert notice =~ "did not match its schema"
+  end
+
+  test "checks the transformed business value before publishing structured content" do
+    server =
+      server(
+        tools: [
+          tool("repair", fn _ -> %{"text" => 123} end, result_schema: @schema),
+          tool("break", fn _ -> %{"text" => "valid"} end, result_schema: @schema)
+        ],
+        capabilities: [TransformResult, Tool.OutputLimit.new(max_bytes: 256)]
+      )
+
+    sid = ready(server)
+    repaired = %{"text" => String.duplicate("ok", 150)}
+
+    assert %{"result" => %{"isError" => false, "structuredContent" => ^repaired}} =
+             call(server, sid, "repair")
+
+    assert %{"result" => %{"isError" => true} = rejected} = call(server, sid, "break")
+    refute Map.has_key?(rejected, "structuredContent")
+    refute Jason.encode!(rejected) =~ "private tool value"
   end
 
   test "a tool requiring a continuation is refused before asking the MCP operator" do
