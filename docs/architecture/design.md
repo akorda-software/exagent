@@ -760,9 +760,10 @@ Historial y replay guardan porciones de binario desacopladas del original. El
 borrador solo incorpora deltas con ID de run igual al de raíz y sin padre. El
 valor estructurado aceptado se codifica con el adaptador de salida y cuenta por
 sus bytes JSON en la caché.
-La revisión local cambia al reemplazar el prefijo, reiniciar o resetear. Con
-guardrail de salida, la vista muestra progreso y el valor final aceptado; la
-respuesta cruda puede diferir tras los validadores. Si pierde el ACK de admisión, conserva el request_id
+La revisión local cambia al reemplazar el prefijo, reiniciar o resetear. Un
+guardrail de salida, un validador o una función de salida en cualquier rama
+activa `output_guarded?` para todo el agente. La vista muestra progreso hasta
+el éxito y después presenta el valor aceptado. Si pierde el ACK de admisión, conserva el request_id
 y bloquea otro envío hasta recibir un evento de esa petición, conversación y
 emisor. Se suscribe al topic del id canónico de la fila, no al parámetro de la
 URL. Denegar sin motivo registra el mensaje por defecto. El instalador arranca
@@ -1017,7 +1018,7 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 
 **Límites conocidos.**
 - El replay de eventos se limita al buffer acotado de la encarnación del Server (`events_since/2`); Session no tiene buffer ni log durable (3.x). No hay replay de la cola ni una API para listar o cancelar una petición encolada concreta.
-- La evidencia de salida aceptada de un Server vivo es local y acotada. Tras restaurar un snapshot, la vista con guardrail oculta respuestas históricas sin esa evidencia.
+- La evidencia de salida aceptada es local y acotada. La vista protegida oculta los candidatos del historial importado, restaurado o cuya evidencia ya se ha descartado.
 - Un Store síncrono puede agotar la espera de los controles (`:timeout`, 5 s por defecto) mientras la operación termina.
 - Las cotas de bytes se miden tras materializar el término del llamante; no protegen el buzón.
 - `seq` y `emitter_id` no autentican ni ordenan entre reinicios.
@@ -1712,6 +1713,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Valor aceptado en la vista pública del Server
+
+- **Problema.** Un validador devolvía un texto distinto y el chat mostraba los deltas y la respuesta original. Una función de salida podía rechazar una respuesta que también contenía texto.
+- **Decisión.** El Server aplica la misma política de presentación a validadores, funciones y guardrails de salida. Toda rama espera al éxito. La página y el chat usan el resultado confirmado por el dueño.
+- **Alternativas.** Cambiar los mensajes alteraría el contexto del siguiente turno y los registros C7. Reejecutar un callback al restaurar podría repetir un efecto o producir otro valor.
+- **Impacto y migración.** Las vistas existentes deben respetar `output_guarded?` tanto al recibir eventos como al reconstruir el borrador. Los asistentes históricos sin evidencia de aceptación quedan ocultos en esas vistas. El host puede conservar el valor aceptado para una transcripción permanente.
+- **Evidencia.** Participante Session, reintentos y restauración en `server_history_page_test.exs` y `output_function_test.exs`. El chat generado contrasta dos lectores con los deltas brutos y con el HTML tras reconectar, con y sin autenticación.
 
 ### 2026-11-25 — Acumular uso con la misma representación publicada
 

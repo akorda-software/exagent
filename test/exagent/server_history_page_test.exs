@@ -156,6 +156,72 @@ defmodule ExAgent.ServerHistoryPageTest do
     assert :erlang.external_size(visible) <= 128
   end
 
+  test "a Session participant shows the validator's accepted turn and hides failed and imported candidates" do
+    validator = fn
+      "retry", _ -> {:retry, "Try again"}
+      "denied", _ -> {:error, :denied}
+      "candidate", _ -> {:ok, "published"}
+    end
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: ["retry", "candidate", "denied"]},
+        output_validators: [validator]
+      )
+
+    opts = [agent: agent, store: :ets, agent_id: "visible-validator"]
+    {:ok, server} = Server.start_link(opts)
+    member = Session.Participant.new(id: "bot", kind: :agent, ref: server)
+    {:ok, session} = Session.start_link(participants: [member], shared_state: %{})
+    {:ok, "bot"} = Session.start(session)
+    {:ok, [participant]} = Session.participants(session)
+    history = [Message.new_response([%Message.Part.Text{content: "legacy"}])]
+
+    assert {:ok, %{"answer" => "published"}, "bot"} =
+             Session.take_turn(session, "bot", fn _ ->
+               with {:ok, result} <-
+                      Server.chat(participant.ref, "first", message_history: history),
+                    do: {:ok, %{"answer" => result.output}}
+             end)
+
+    assert {:error, %ExAgent.RunError{reason: {:output_validation_failed, :denied}}} =
+             Server.chat(server, "second", stream_text: true)
+
+    assert {:ok, %{items: items, output_guarded?: true}} =
+             Server.history_page(server, projection: :visible_text)
+
+    assert Enum.reject(items, &is_nil/1) == ["first", "published", "second"]
+    assert {:ok, raw} = Server.history(server)
+
+    assert for(%Message.Response{} = r <- raw, do: Message.Response.text(r)) ==
+             ["legacy", "retry", "candidate", "denied"]
+
+    GenServer.stop(server)
+    {:ok, restored} = Server.start_link(opts)
+    assert {:ok, ^raw} = Server.history(restored)
+
+    assert {:ok, %{items: restored_items}} =
+             Server.history_page(restored, projection: :visible_text)
+
+    assert Enum.reject(restored_items, &is_nil/1) == ["first", "second"]
+  end
+
+  test "non-displayable validator results do not fall back to the candidate" do
+    for value <- [<<255>>, {:private, :term}] do
+      agent =
+        ExAgent.new(
+          model: %Test{label: "candidate"},
+          output_validators: [fn _, _ -> {:ok, value} end]
+        )
+
+      {:ok, server} = Server.start_link(agent: agent)
+      assert {:ok, %{output: ^value}} = Server.chat(server, "test")
+
+      assert {:ok, %{items: ["test", nil]}} =
+               Server.history_page(server, projection: :visible_text)
+    end
+  end
+
   test "the replay buffer retains only the delta slice it charges" do
     server = sliced_response_server()
     {:ok, %{items: events}} = Server.events_since(server, nil)

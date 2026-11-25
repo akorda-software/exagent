@@ -306,6 +306,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 8 · Salida aceptada en el chat | Hecho. La página visible y el chat esperan el resultado de validadores, funciones y guardrails de salida. Dos lectores, reconexión, reintentos, Session y restauración C7 cubiertos en las pruebas del generador, `server_history_page_test.exs` y `output_function_test.exs`. La evidencia de presentación dura mientras la conserve el dueño. |
 | Ola 7 · Jobs, telemetría y CLI | Implementados `Durable.status/2` y `wait/3`, `:max_wait_seconds`, `delay_ms`, categorías de error acotadas, rechazo de opciones repetidas y ayuda con `Chat`. Evidencia offline en `durable_jobs_test.exs`, `fallback_model_test.exs`, `telemetry_metrics_test.exs`, `eval_fixture_test.exs`, `exagent_install_test.exs` y restauración 2.x. |
 | Ola 6 · Replay estricto de tools | Hecho. `strict_tool_fixture_test.exs` comprueba callbacks por nombre tras validación y permisos, hijos, streams y C7 con bindings y Store de prueba. Los hooks del host se ejecutan. |
 | Ola 4 · Contabilidad, Finch y ExDoc | Hecho. El xref de Run, RunContext y Server.Snapshot apunta a `message/usage.ex`. JSON y defaults conservan desconocido y cero. Arranque y HTTP local de ReqLLM y MCP verificados sin `ExAgent.Finch`. `ExecutionScope` queda interno en ExDoc. |

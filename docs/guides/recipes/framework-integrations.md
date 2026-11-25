@@ -42,13 +42,16 @@ On a local 2,002-message idle conversation, eight concurrent readers made
 to 55/79 µs. These are process reads on one host, excluding browser rendering
 and transport. Reproduce with `mix run test/support/history_remount_probe.exs`.
 
-Without an output guard the chat can display and replay provisional text from
-the root run. It requires a matching run and root ID and an absent parent ID.
+When `page.output_guarded?` is false, the chat can display and replay provisional
+text from the root run. It requires a matching run and root ID and an absent parent ID.
 Delegated runs can publish their own candidates via `child_events: :all`.
 Connected and remounted readers skip those events when updating the draft.
-With a root output guard the chat shows progress until a successful terminal and
-renders the accepted value, including validator transformations. This also
-applies on reconnect while the event buffer contains candidate text. The
+An output guardrail, any output validator, or an output function on any branch
+sets the flag for the whole root run. Both readers see progress during validation
+and retries, then see the accepted value on success. On reconnect, use the
+flag from the mounted page before replaying any deltas. A remount against the
+same owner can display cached finals. After an owner restart, protected
+assistant rows without acceptance evidence are hidden. The
 generated durable configuration supports root input guards. For output guards
 configure a live Server with `continuation: nil` in the host's bindings.
 

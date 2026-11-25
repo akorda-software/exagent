@@ -95,7 +95,8 @@ defmodule ExAgent.Server.HistoryPage do
     text =
       if is_binary(output), do: output, else: structured_text(output, state.max_history_bytes)
 
-    if pos >= 0 and is_binary(text) and byte_size(text) <= state.max_history_bytes do
+    if pos >= 0 and is_binary(text) and byte_size(text) <= state.max_history_bytes and
+         String.valid?(text) do
       old_bytes =
         case :gb_trees.lookup(pos, index.accepted) do
           {:value, old} -> byte_size(old)

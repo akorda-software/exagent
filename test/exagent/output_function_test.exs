@@ -2,7 +2,7 @@ defmodule ExAgent.OutputFunctionTest do
   # K7.6b: output functions turn the validated struct into the run's output.
   use ExUnit.Case, async: false
 
-  alias ExAgent.{Continuation, Output, Permissions, Store, Tool}
+  alias ExAgent.{Continuation, Output, Permissions, Server, Store, Tool}
   alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.Models.Test
 
@@ -209,6 +209,65 @@ defmodule ExAgent.OutputFunctionTest do
       expected = if from == function, do: %{"booked" => 7}, else: %Total{total: 7}
       assert output == expected
     end
+  end
+
+  test "a durable Server publishes only the successful output function value and restores canonical messages",
+       %{store: store} do
+    owner = self()
+
+    function = fn %Total{total: total}, _ ->
+      send(owner, {:review, total})
+      if total < 0, do: {:retry, "Try again"}, else: {:ok, %{"accepted" => total}}
+    end
+
+    responses =
+      for {id, total} <- [{"first", -1}, {"second", 12}] do
+        %Response{
+          parts: [
+            %Part.Text{content: "private " <> id},
+            call("publish", id, total)
+          ]
+        }
+      end
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: responses},
+        output: [Output.function("publish", Total, function), :text]
+      )
+
+    opts = [
+      agent: agent,
+      agent_id: "visible-function",
+      namespace: store.namespace,
+      store: store,
+      continuation: Map.drop(config(store, "visible-function"), [:id, :store])
+    ]
+
+    {:ok, server} = Server.start_link(opts)
+
+    assert {:ok, %{output: %{"accepted" => 12}, messages: messages}} =
+             Server.chat(server, "review")
+
+    assert_receive {:review, -1}
+    assert_receive {:review, 12}
+
+    assert for(%Response{} = r <- messages, do: Response.text(r)) == [
+             "private first",
+             "private second"
+           ]
+
+    assert {:ok, %{output_guarded?: true, items: rows}} =
+             Server.history_page(server, projection: :visible_text)
+
+    assert Enum.reject(rows, &is_nil/1) == ["review", ~s({"accepted":12})]
+    GenServer.stop(server)
+
+    {:ok, restored} = Server.start_link(opts)
+    assert {:ok, ^messages} = Server.history(restored)
+    assert {:ok, %{items: rows}} = Server.history_page(restored, projection: :visible_text)
+    assert Enum.reject(rows, &is_nil/1) == ["review"]
+    refute_received {:review, _}
   end
 
   test "resume binds the map schema and representation before approving an effect", %{

@@ -104,8 +104,8 @@ defmodule ChatHostWeb.ChatLive.Show do
     end
   end
 
-  # Guarded mounts use the atomic page/status cursor, including when the
-  # replay buffer contains a rejected or still-unvalidated candidate.
+  # The owner flags agents with output validators, functions or guardrails.
+  # Their candidate text is private even when replayed during reconnect.
   defp replay_draft(socket, %{output_guarded?: false, status: :running} = page) do
     case Server.events_since(socket.assigns.server, nil) do
       {:ok, %{items: events}} ->
@@ -172,11 +172,12 @@ defmodule ChatHostWeb.ChatLive.Show do
           %Event{type: :run_started} ->
             assign(socket, busy?: true, draft: "")
 
-          %Event{type: :text_delta} when socket.assigns.guarded? ->
-            assign(socket, :busy?, true)
-
-          %Event{type: :text_delta, payload: %{text: text}} when is_binary(text) ->
+          %Event{type: :text_delta, payload: %{text: text}}
+          when socket.assigns.guarded? == false and is_binary(text) ->
             update(socket, :draft, &(&1 <> text))
+
+          %Event{type: :text_delta} ->
+            assign(socket, :busy?, true)
 
           %Event{type: t} when t in [:run_finished, :run_paused, :run_failed] ->
             socket |> assign(draft: "", busy?: false) |> history(:latest) |> pending()

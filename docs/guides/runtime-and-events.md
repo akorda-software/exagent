@@ -185,10 +185,17 @@ projection returns canonical message terms. `:visible_text` returns strings,
 `:max_bytes` budget measures uncompressed external-term bytes of the items list.
 Binary slices in history and buffered events are detached before retention, so
 local pages and replay readers can keep a slice without pinning its source
-buffer. For guarded structured output, the visible row contains the JSON
+buffer. Check `page.output_guarded?` before rendering a live or replayed delta.
+An output guardrail, any output validator, or an output function in any branch
+sets this flag. The visible page publishes the successful final value and
+hides rejected, retried and imported candidates. This applies through
+`Conversations.call/4` and to a Session participant's Server. A Session
+that stores answers in shared state can copy `result.output` after success.
+For guarded structured output, the visible row contains the JSON
 encoding of the accepted value. Ecto schemas use their configured encoder or
 the schema's embedded dump. A final exceeding the owner's `max_history_bytes`
-is absent from its accepted-output cache.
+is absent from its accepted-output cache. Values without a UTF-8 text or JSON
+representation are hidden too. Restoring the owner clears the cache.
 A stale cursor returns `{:error, :cursor_expired}`. Read the latest window and
 replace displayed rows. If an increment starts beyond your previous total,
 it covers only the newest bounded window and likewise replaces the display.

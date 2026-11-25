@@ -574,6 +574,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Generated chat and evaluation
 
+- `Server.history_page/2` now sets `output_guarded?` for output validators
+  and for any branch with an output function. The visible projection shows
+  their successful final value. Retried, rejected and restored candidates
+  without acceptance evidence stay hidden. In existing chats, use this
+  page flag for both live drafts and reconnect replay, and render the terminal
+  through `projection: :visible_text`. Hosts that need a permanent transcript
+  can store `result.output` after success. Existing C7 records need no rewrite.
+
 - Supply each ExAgent switch once in Eval, the installer and the chat
   generator. Repeated switches to `mix exagent.eval` exit with code 2 before
   suite discovery. The generator's help shows `mix exagent.gen.live Chat`.

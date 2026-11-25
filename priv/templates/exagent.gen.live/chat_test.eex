@@ -70,73 +70,101 @@ defmodule <%= @web %>.ChatLiveTest do
     end
   end
 
-  defmodule GuardedChat do
-    alias <%= @host %>.Agents.Chat
-    defdelegate namespace(scope), to: Chat
-    def continuation, do: nil
-    def agent(ns) do
-      base = Chat.agent(ns)
-      validator = fn
-        "model candidate", _ -> {:ok, "Accepted final"}
-        other, _ -> {:ok, other}
-      end
-      %{base | capabilities: [Application.fetch_env!(:<%= @app %>, :test_guard)], output_validators: [validator]}
-    end
-  end
-
-  test "rejected stream stays out of live and reconnected HTML", %{conn: conn, scope: scope} do
-    parent = self()
-    guard = ExAgent.Guardrail.output("review", fn
-      "PRIVATE_CANDIDATE" ->
-        send(parent, {:checking, self()})
-        receive do
-          :reject -> {:tripwire, "blocked"}
-        after
-          5000 -> {:error, :timeout}
-        end
-      _ -> :ok
-    end)
-    previous = Application.fetch_env!(:<%= @app %>, :exagent_chat)
-    Application.put_env(:<%= @app %>, :test_guard, guard)
-    Application.put_env(:<%= @app %>, :exagent_chat, GuardedChat)
-    on_exit(fn ->
-      Application.put_env(:<%= @app %>, :exagent_chat, previous)
-      Application.delete_env(:<%= @app %>, :test_guard)
-    end)
-    Application.put_env(:<%= @app %>, :chat_model, %Test{script: ["model candidate", "PRIVATE_CANDIDATE"]})
-    row = Chat.create(scope)
-    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
-    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
-    form(view, "#prompt", prompt: "First turn") |> render_submit()
-    assert_receive {:exagent_event, %Event{type: :run_finished}}, 5000
-    assert has_element?(view, "#messages p", "Accepted final")
-    refute render(view) =~ "model candidate"
-
-    form(view, "#prompt", prompt: "Next turn") |> render_submit()
-    assert_receive {:checking, worker}, 5000
-    assert_receive {:exagent_event, %Event{type: :text_delta, payload: %{text: "PRIVATE_CANDIDATE"}}}, 5000
-    assert has_element?(view, "#progress")
-    refute render(view) =~ "PRIVATE_CANDIDATE"
-    {:ok, remount, html} = live(conn, ~p"/chat/#{row.id}")
-    assert html =~ "Accepted final"
-    refute html =~ "PRIVATE_CANDIDATE"
-    refute html =~ "model candidate"
-    assert has_element?(remount, "#progress")
-    send(worker, :reject)
-    assert_receive {:exagent_event, %Event{type: :run_failed}}, 5000
-    for socket <- [view, remount] do
-      refute has_element?(socket, "#progress")
-      refute render(socket) =~ "PRIVATE_CANDIDATE"
-    end
-    {:ok, _, html} = live(conn, ~p"/chat/#{row.id}")
-    refute html =~ "PRIVATE_CANDIDATE"
-    Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
-  end
-
-  defmodule DelegatingChat do
+  defmodule TestChat do
     defdelegate namespace(scope), to: <%= @host %>.Agents.Chat
     def continuation, do: nil
     def agent(_), do: Application.fetch_env!(:<%= @app %>, :test_agent)
+  end
+
+  defp use_test_agent(agent) do
+    previous = Application.fetch_env!(:<%= @app %>, :exagent_chat)
+    Application.put_env(:<%= @app %>, :test_agent, agent)
+    Application.put_env(:<%= @app %>, :exagent_chat, TestChat)
+    on_exit(fn ->
+      Application.put_env(:<%= @app %>, :exagent_chat, previous)
+      Application.delete_env(:<%= @app %>, :test_agent)
+    end)
+  end
+
+  defp reviewed_agent(:validator, review) do
+    ExAgent.new(model: %Test{script: ["PRIVATE_FIRST", "PRIVATE_SECOND"]},
+      output_validators: [review])
+  end
+  defp reviewed_agent(:guardrail, review) do
+    guard = ExAgent.Guardrail.output("review", fn candidate ->
+      case review.(candidate, nil) do
+        {:ok, _} -> :ok
+        {:error, reason} -> {:tripwire, reason}
+      end
+    end)
+    replace = fn
+      "PRIVATE_FIRST", _ -> {:ok, "Accepted final"}
+      other, _ -> {:ok, other}
+    end
+    ExAgent.new(model: %Test{script: ["PRIVATE_FIRST", "PRIVATE_SECOND"]},
+      capabilities: [guard], output_validators: [replace])
+  end
+  defp reviewed_agent(:function, review) do
+    alias ExAgent.Message.Part
+    script = for text <- ["PRIVATE_FIRST", "PRIVATE_SECOND"] do
+      ExAgent.Message.new_response([%Part.Text{content: text},
+        %Part.ToolCall{tool_name: "publish", tool_call_id: text, args: %{}}])
+    end
+    ExAgent.new(model: %Test{script: script},
+      output: ExAgent.Output.function("publish", %{"type" => "object"}, review))
+  end
+
+  for policy <- [:validator, :function, :guardrail] do
+    @policy policy
+    test "#{policy} candidates stay out of live and reconnected HTML", %{conn: conn, scope: scope} do
+      parent = self()
+      review = fn _, _ ->
+        send(parent, {:checking, self()})
+        receive do
+          :replace -> {:ok, "Accepted final"}
+          :reject -> {:error, :blocked}
+        after
+          5000 -> {:error, :timeout}
+        end
+      end
+      use_test_agent(reviewed_agent(@policy, review))
+      row = Chat.create(scope)
+      :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+      {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+      for {candidate, decision, terminal} <- [{"PRIVATE_FIRST", :replace, :run_finished}, {"PRIVATE_SECOND", :reject, :run_failed}] do
+        form(view, "#prompt", prompt: "Review this") |> render_submit()
+        assert_receive {:checking, worker}, 5000
+        assert_receive {:exagent_event, %Event{type: :text_delta, payload: %{text: ^candidate}}}, 5000
+        {:ok, remount, _} = live(conn, ~p"/chat/#{row.id}")
+        for reader <- [view, remount] do
+          assert has_element?(reader, "#progress")
+          refute render(reader) =~ "PRIVATE_"
+        end
+        send(worker, decision)
+        assert_receive {:exagent_event, %Event{type: ^terminal}}, 5000
+        {:ok, reconnected, _} = live(conn, ~p"/chat/#{row.id}")
+        for reader <- [view, remount, reconnected] do
+          refute has_element?(reader, "#progress")
+          assert has_element?(reader, "#messages p", "Accepted final")
+          refute render(reader) =~ "PRIVATE_"
+        end
+      end
+      Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
+    end
+  end
+
+  defmodule WaitBeforeFinish do
+    use ExAgent.Capability
+    defstruct [:owner]
+    @impl true
+    def after_run(cap, _) do
+      send(cap.owner, {:finishing, self()})
+      receive do
+        :finish -> :ok
+      after
+        5000 -> :ok
+      end
+    end
   end
 
   test "only root deltas appear in live and remounted drafts", %{conn: conn, scope: scope} do
@@ -158,23 +186,9 @@ defmodule <%= @web %>.ChatLiveTest do
         {:ok, "Child output withheld"}
       end)
     call = %ExAgent.Message.Part.ToolCall{tool_name: "delegate", tool_call_id: "call", args: %{}}
-    validator = fn output, _ ->
-      send(parent, {:root_review, self()})
-      receive do
-        :accept -> {:ok, output}
-      after
-        5000 -> {:error, :timeout}
-      end
-    end
     agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "ROOT_ANSWER"]},
-      tools: [tool], output_validators: [validator])
-    previous = Application.fetch_env!(:<%= @app %>, :exagent_chat)
-    Application.put_env(:<%= @app %>, :test_agent, agent)
-    Application.put_env(:<%= @app %>, :exagent_chat, DelegatingChat)
-    on_exit(fn ->
-      Application.put_env(:<%= @app %>, :exagent_chat, previous)
-      Application.delete_env(:<%= @app %>, :test_agent)
-    end)
+      tools: [tool], capabilities: [%WaitBeforeFinish{owner: parent}])
+    use_test_agent(agent)
 
     row = Chat.create(scope)
     key = {row.owner_id, row.id}
@@ -191,14 +205,14 @@ defmodule <%= @web %>.ChatLiveTest do
     send(reviewer, :reject)
 
     assert_receive :child_rejected, 5000
-    assert_receive {:root_review, validator}, 5000
+    assert_receive {:finishing, worker}, 5000
     assert_receive {:exagent_event, %Event{type: :text_delta, run_id: ^root,
       payload: %{text: "ROOT_ANSWER"}}}, 5000
     for view <- [live_view, remounted] do
       assert has_element?(view, "#draft", "ROOT_ANSWER")
       refute render(view) =~ "PRIVATE_CHILD"
     end
-    send(validator, :accept)
+    send(worker, :finish)
     assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^root}}, 5000
     for view <- [live_view, remounted] do
       assert has_element?(view, "#messages p", "ROOT_ANSWER")

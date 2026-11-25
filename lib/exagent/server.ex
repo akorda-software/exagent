@@ -374,8 +374,10 @@ defmodule ExAgent.Server do
   for an empty page becomes `:omitted` at its original position.
 
   `:projection` defaults to `:messages`. With `:visible_text` each item is
-  display text, nil (hidden) or `:omitted`. For an output-guarded agent only
-  successful final output is eligible as assistant text. The owner remembers
+  display text, nil (hidden) or `:omitted`. An output guardrail, any output
+  validator, or an output function on any branch sets the page's
+  `:output_guarded?` flag. Display only successful final output for these agents
+  and suppress provisional text from both live and replayed events. The owner remembers
   these values up to `:max_history_bytes` in UTF-8 bytes, evicting oldest first.
   After restart, historical assistant text without acceptance evidence is hidden.
   The page also reports the owner, event cursor and status at the same instant.
@@ -721,7 +723,9 @@ defmodule ExAgent.Server do
          history: history,
          history_index: HistoryPage.new(history),
          guarded_history?: guards != [],
-         output_guarded?: Enum.any?(guards, &(&1.stage == :output)),
+         output_guarded?:
+           agent.output_validators != [] or Enum.any?(guards, &(&1.stage == :output)) or
+             ExAgent.Run.Output.output_functions(agent) != [],
          usage: restored.usage,
          revision: restored.revision,
          snapshot_fence: Map.get(restored, :snapshot_fence, :absent),
