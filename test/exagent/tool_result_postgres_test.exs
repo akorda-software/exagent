@@ -9,10 +9,14 @@ defmodule ExAgent.ToolResultPostgresTest do
 
     def query("WITH ranked" <> _ = sql, params, opts) do
       result =
-        ExAgent.TestRepo.query!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " <> sql, params, opts)
+        ExAgent.TestRepo.query!(
+          "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) " <> sql,
+          params,
+          opts
+        )
 
-      [[[plan]]] = result.rows
-      Process.put(:trim_plan, plan["Plan"])
+      %{rows: [[[%{"Plan" => plan}]]]} = result
+      send(self(), {:trim_plan, plan})
       {:ok, result}
     end
 
@@ -77,31 +81,40 @@ defmodule ExAgent.ToolResultPostgresTest do
   end
 
   test "quota eviction avoids a second scan of neighboring scopes", %{scope: scope} do
-    store = Postgres.new(TrimPlanRepo, scope: scope, max_entries: 64)
+    max_entries = 64
+    store = Postgres.new(@repo, scope: scope, max_entries: max_entries)
     seed_run = hash(scope <> "-seed")
     own = hash(scope)
 
     assert {:ok, :done} =
              @repo.transact(fn ->
+               create_temp_result_table()
                :ok = Postgres.put(store, "run", "oldest", "old")
 
+               # Small rows expose the full target scan of a DELETE ... USING join.
                @repo.query!(
                  """
                  INSERT INTO exagent_tool_results (scope, run, ref, body, expires_at)
-                 SELECT sha256($1::bytea || int4send(n)), $1, int4send(n),
-                        decode(repeat('aa', 768), 'hex'), now() + interval '1 hour'
+                 SELECT sha256($1::bytea || int4send(n)), $1, int4send(n), 'a'::bytea,
+                        now() + interval '1 hour'
                  FROM generate_series(1, 2048) AS s(n)
                  UNION ALL
                  SELECT $2, $1, int4send(n), 'a'::bytea, now() + interval '1 hour'
-                 FROM generate_series(1, 63) AS s(n)
+                 FROM generate_series(1, $3::integer) AS s(n)
                  """,
-                 [seed_run, own]
+                 [seed_run, own, max_entries - 1]
                )
 
                @repo.query!("ANALYZE exagent_tool_results")
-               assert :ok = Postgres.put(store, "run", "newest", "new")
-               plan = Process.delete(:trim_plan)
-               assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] <= 64
+               measured = Postgres.new(TrimPlanRepo, scope: scope, max_entries: max_entries)
+               assert :ok = Postgres.put(measured, "run", "newest", "new")
+               assert_received {:trim_plan, plan}
+
+               # The ranking sees the scope's rows, and the delete looks up one victim.
+               rows_examined = result_rows_examined(plan)
+               assert rows_examined > 0
+               assert rows_examined <= max_entries + 2
+
                assert {:error, :expired} = Postgres.fetch(store, "run", "oldest")
                assert {:ok, "new"} = Postgres.fetch(store, "run", "newest")
 
@@ -111,9 +124,23 @@ defmodule ExAgent.ToolResultPostgresTest do
                           [seed_run, own]
                         )
 
-               @repo.query!("DELETE FROM exagent_tool_results WHERE run = $1", [seed_run])
                {:ok, :done}
              end)
+  end
+
+  defp result_rows_examined(plan) do
+    rows =
+      if plan["Relation Name"] == "exagent_tool_results" and plan["Node Type"] != "ModifyTable" do
+        examined =
+          plan["Actual Rows"] + Map.get(plan, "Rows Removed by Filter", 0) +
+            Map.get(plan, "Rows Removed by Index Recheck", 0)
+
+        examined * plan["Actual Loops"]
+      else
+        0
+      end
+
+    Enum.reduce(Map.get(plan, "Plans", []), rows, &(&2 + result_rows_examined(&1)))
   end
 
   test "handling a duplicate result lets the enclosing transaction commit", %{scope: scope} do
@@ -135,14 +162,17 @@ defmodule ExAgent.ToolResultPostgresTest do
     # the suite uses a database that already contains expired results.
     assert {:ok, :done} =
              @repo.transact(fn ->
-               @repo.query!(
-                 "CREATE TEMP TABLE exagent_tool_results (LIKE exagent_tool_results INCLUDING ALL) ON COMMIT DROP",
-                 []
-               )
-
+               create_temp_result_table()
                check_expiry_and_sweep(scope)
                {:ok, :done}
              end)
+  end
+
+  defp create_temp_result_table do
+    @repo.query!(
+      "CREATE TEMP TABLE exagent_tool_results (LIKE exagent_tool_results INCLUDING ALL) ON COMMIT DROP",
+      []
+    )
   end
 
   defp check_expiry_and_sweep(scope) do
