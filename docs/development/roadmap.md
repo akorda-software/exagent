@@ -14,6 +14,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 ## Estado
 
 - **Identidad de workflow (ola 4).** Frame y StructuralSnapshot validan la identidad persistida con `Coordination.WorkflowBinding`. `workflow_binding_test.exs` contrasta las huellas y los errores con las fixtures 2.3.0 de secuencia y flujo.
+- **Revisión de guardrails y servidor MCP.** Correcciones implementadas en
+  historial reutilizable, ACK, política de argumentos, hooks, incertidumbre,
+  admisión, páginas y diagnóstico. Regresiones en `guardrail_test.exs`,
+  `mcp/server_test.exs` y `mcp/server_plug_test.exs`. Restauración publicada
+  en `published_continuation_restore_test.exs`. La cuota por actor entre
+  sesiones/instancias sigue en el host.
 
 - **Cuota local por proveedor (ola 3).** Implementada la admisión opcional
   RPM/TPM/concurrencia y el cooldown compartido, también por hoja de Fallback.

@@ -24,6 +24,11 @@ defmodule ExAgent.GuardrailTest do
     def changeset(struct, attrs), do: Ecto.Changeset.cast(struct, attrs, [:amount])
   end
 
+  defmodule FailingAfterHook do
+    use ExAgent.Capability
+    def after_tool_call(_, _, _, _), do: {:error, :unavailable}
+  end
+
   setup do
     start_supervised!({Store.ETS, table: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "guardrails")}
@@ -50,6 +55,131 @@ defmodule ExAgent.GuardrailTest do
     do: for(%Request{parts: parts} <- messages, %Part.ToolReturn{} = p <- parts, do: p)
 
   defp trip(_), do: {:tripwire, "policy_code"}
+
+  test "a refused prompt leaves the stored conversation at its last accepted turn" do
+    alias ExAgent.Server
+
+    guard =
+      Guardrail.input("prompt", fn
+        "draft" -> trip(nil)
+        _ -> :ok
+      end)
+
+    agent = ExAgent.new(model: %Test{label: "ok"}, capabilities: [guard])
+    opts = [agent: agent, agent_id: "history", store: {Store.ETS, __MODULE__}]
+    server = start_supervised!({Server, opts}, id: :chat)
+    assert {:ok, %{messages: accepted}} = Server.chat(server, "accepted")
+    assert {:error, %RunError{partial: p}} = Server.chat(server, "draft")
+    assert [%Request{parts: [%Part.User{content: "draft"}]}] = p.new_messages
+    assert Server.history(server) == accepted
+    assert :ok = stop_supervised(:chat)
+    restored = start_supervised!({Server, opts}, id: :chat)
+    assert Server.history(restored) == accepted
+    assert {:ok, %{messages: continued}} = Server.chat(restored, "continue")
+    assert Enum.take(continued, length(accepted)) == accepted
+    assert length(continued) == length(accepted) + 2
+  end
+
+  test "a queued turn gets accepted history while the caller gets the withheld effect and usage" do
+    alias ExAgent.Server
+    parent = self()
+
+    rule =
+      Guardrail.tool_output("receipt", fn _ ->
+        send(parent, {:checking, self()})
+
+        receive do
+          :finish -> trip(nil)
+        end
+      end)
+
+    agent =
+      ExAgent.new(
+        model:
+          model([
+            "ok",
+            call(),
+            fn messages, _ ->
+              send(parent, {:next_turn, messages})
+              "done"
+            end
+          ]),
+        tools: [pay(parent)],
+        capabilities: [rule]
+      )
+
+    server = start_supervised!({Server, agent: agent})
+    assert {:ok, %{messages: accepted}} = Server.chat(server, "first")
+    task = Task.async(fn -> Server.chat(server, "draft") end)
+    assert_receive {:checking, worker}, 2000
+    assert {:ok, _} = Server.send_message(server, "next")
+    send(worker, :finish)
+
+    assert {:error, %RunError{partial: p, reason: {:guardrail_tripped, _, :tool_output, _}}} =
+             Task.await(task)
+
+    assert [%{content: "raw", status: :succeeded}] = returns(p.messages)
+    assert p.usage.input_tokens == 1
+    assert_receive {:next_turn, messages}, 2000
+    assert [%Request{parts: [%Part.User{content: "next"}]}] = messages -- accepted
+    assert Enum.take(messages, length(accepted)) == accepted
+  end
+
+  test "tool input policy receives the JSON representation of nested reviewer keys" do
+    owner = self()
+
+    guard =
+      Guardrail.tool_input("amount", fn %{args: args} -> send(owner, {:checked, args}) && :ok end)
+
+    agent =
+      ExAgent.new(model: model([call(), "done"]), tools: [pay(owner)], capabilities: [guard])
+
+    edit = %{details: [%{value: 7}]}
+
+    assert {:ok, _} =
+             ExAgent.run(agent, "go",
+               permissions: Permissions.new!(default: :ask),
+               approve: fn _ -> {:approve, args: edit} end
+             )
+
+    assert_received {:checked, %{"details" => [%{"value" => 7}]}}
+    assert_received {:paid, ^edit}
+  end
+
+  test "a post-tool hook failure replaces a correctable retry as the terminal cause" do
+    tool = %{pay(self()) | call: fn _ -> {:retry, "draft"} end}
+    agent = ExAgent.new(model: model([call()]), tools: [tool], capabilities: [FailingAfterHook])
+
+    assert {:error,
+            %RunError{
+              reason: {:capability_failed, FailingAfterHook, :after_tool_call, :unavailable}
+            }} =
+             ExAgent.run(agent, "go")
+  end
+
+  test "the batch owner checks a queued grant against the current frontier" do
+    # Only the mailbox protocol is exercised. There are no callable tools.
+    alias ExAgent.Run.ToolBatch
+    ref = make_ref()
+    gate = :atomics.new(1, [])
+    state = %ExAgent.Run{tool_guardrail_stop: gate}
+    owner = self()
+
+    producer =
+      Task.async(fn ->
+        send(owner, {:exagent_tool_dispatched, ref, owner, "pending"})
+        :atomics.put(gate, 1, 1)
+        send(owner, {:exagent_batch, ref, []})
+      end)
+
+    Task.await(producer)
+    prior = MapSet.new(["granted"])
+
+    assert {[], %{}, ^prior, ^state, false} =
+             ToolBatch.await_tool_batch(ref, make_ref(), [], state, %{}, prior)
+
+    assert_received {^ref, :stopped, "pending"}
+  end
 
   test "constructor and capability package validate before IO" do
     assert_raise ArgumentError, fn -> Guardrail.input("", &trip/1) end
@@ -322,6 +452,10 @@ defmodule ExAgent.GuardrailTest do
                 {:tool_execution_failed, "delegate",
                  {:guardrail_tripped, "child", :input, "policy_code"}}
             }} = ExAgent.run(parent, "ask")
+
+    server = start_supervised!({ExAgent.Server, agent: parent})
+    assert {:error, %RunError{}} = ExAgent.Server.chat(server, "ask")
+    assert ExAgent.Server.history(server) == []
   end
 
   defp refs,

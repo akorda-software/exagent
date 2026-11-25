@@ -9,10 +9,16 @@ defmodule ExAgent.MCP.ServerTest do
     def before_tool_call(_, call, ctx) do
       case call.args do
         %{"rewrite" => value} -> {:ok, %{call | args: %{"text" => value}}}
+        %{"native" => value} -> {:ok, %{call | args: %{text: value}}}
         %{"blocked" => true} -> {:skip, {:deny, "Denied for #{ctx.deps}"}}
         _ -> {:ok, call}
       end
     end
+  end
+
+  defmodule BrokenAfter do
+    use ExAgent.Capability
+    def after_tool_call(_, _, _, _), do: {:error, :unavailable}
   end
 
   @schema %{
@@ -81,6 +87,11 @@ defmodule ExAgent.MCP.ServerTest do
              call(server, sid, "echo", %{"rewrite" => "secret"})
 
     assert blocked =~ "no_secrets"
+    refute_received {:effect, _}
+
+    assert %{"result" => %{"isError" => true, "content" => [%{"text" => ^blocked}]}} =
+             call(server, sid, "echo", %{"native" => "secret"})
+
     refute_received {:effect, _}
 
     assert %{"error" => %{"code" => -32603, "message" => withheld}} =
@@ -213,10 +224,10 @@ defmodule ExAgent.MCP.ServerTest do
              call(server, sid, "fail")
 
     assert %{"error" => %{"code" => -32602}} = call(server, sid, "absent")
-    assert %{"error" => %{"code" => -32603, "message" => msg}} = call(server, sid, "defer")
+    assert %{"error" => %{"code" => -32004, "message" => msg}} = call(server, sid, "defer")
     assert msg =~ "Deferred"
     assert_received :deferred
-    assert %{"error" => %{"code" => -32603, "message" => msg}} = call(server, sid, "unknown")
+    assert %{"error" => %{"code" => -32004, "message" => msg}} = call(server, sid, "unknown")
     refute msg =~ "private cause"
   end
 
@@ -358,7 +369,7 @@ defmodule ExAgent.MCP.ServerTest do
     next = Task.async(fn -> call(server, sid, "deadline", %{"prompt" => "test"}) end)
     assert_receive {:worker, pid}, 2000
     ref = Process.monitor(pid)
-    assert %{"error" => %{"message" => message}} = Task.await(next)
+    assert %{"id" => 9, "error" => %{"code" => -32004, "message" => message}} = Task.await(next)
     assert message =~ "deadline"
     assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2000
   end
@@ -371,9 +382,141 @@ defmodule ExAgent.MCP.ServerTest do
     assert ready(server) != sid
   end
 
+  test "discovery pages fit the full response envelope and preserve catalogue order" do
+    tools =
+      for n <- 1..9 do
+        tool("t#{n}", fn _ -> "ok" end, description: String.duplicate("é", 90))
+      end
+
+    limit = 840
+    server = server(tools: tools, max_payload_bytes: limit)
+    sid = ready(server)
+    id = String.duplicate("x", 50)
+
+    pages =
+      Stream.unfold(%{}, fn
+        nil ->
+          nil
+
+        params ->
+          {:ok, ^sid, %{"result" => result} = response} =
+            handle(server, sid, req("tools/list", params, id))
+
+          assert ExAgent.Retention.bytes(response) <= limit
+          assert result["tools"] != []
+          {result["tools"], if(cursor = result["nextCursor"], do: %{"cursor" => cursor})}
+      end)
+      |> Enum.to_list()
+
+    assert length(pages) > 1
+    assert Enum.map(List.flatten(pages), & &1["name"]) == Enum.map(tools, & &1.name)
+  end
+
+  test "an individually unpublishable descriptor fails during construction" do
+    entry = tool("one", fn _ -> "ok" end, description: String.duplicate("a", 1000))
+
+    assert_raise ArgumentError, ~r/max_payload_bytes/, fn ->
+      Server.start_link(tools: [entry], max_payload_bytes: 1000)
+    end
+  end
+
+  test "OTP diagnostics expose only counts while a request is pending" do
+    owner = self()
+
+    server =
+      server(
+        tools: [
+          tool("wait", fn _ ->
+            send(owner, :running)
+            Process.sleep(:infinity)
+          end)
+        ]
+      )
+
+    sid = ready(server)
+    task = Task.async(fn -> call(server, sid, "wait", %{}, "opaque-request") end)
+    assert_receive :running, 2000
+    rendered = inspect(:sys.get_status(server), limit: :infinity)
+    for value <- [sid, "alice", "opaque-request"], do: refute(rendered =~ value)
+    assert rendered =~ "active_calls: 1"
+
+    assert %{message: :redacted, log: [], reason: :redacted} =
+             Server.format_status(%{
+               state: %{sessions: %{}, tools: %{}, pending: %{}},
+               message: sid,
+               reason: sid,
+               log: [sid]
+             })
+
+    assert :ok = Server.close(server, sid, "alice")
+    assert Task.await(task) == nil
+  end
+
+  test "rate admission counts successive calls per session and replenishes an elapsed window" do
+    owner = self()
+
+    server =
+      server(
+        tools: [
+          tool("count", fn _ ->
+            send(owner, :count)
+            "ok"
+          end)
+        ],
+        max_calls_per_minute: 1
+      )
+
+    sid = ready(server)
+    assert %{"result" => _} = call(server, sid, "count")
+    assert_received :count
+    assert %{"error" => %{"code" => -32000}} = call(server, sid, "count")
+    refute_received :count
+    assert %{"result" => _} = call(server, ready(server), "count")
+
+    :sys.replace_state(
+      server,
+      &put_in(&1.sessions[sid].window_end, System.monotonic_time(:millisecond))
+    )
+
+    assert %{"result" => _} = call(server, sid, "count")
+    assert %{"error" => %{"code" => -32000}} = call(server, sid, "count")
+  end
+
+  for cause <- [:worker_loss, :expiry] do
+    @cause cause
+    test "#{cause} replies with the original id and an uncertain outcome" do
+      owner = self()
+
+      worker =
+        tool("work", fn _ ->
+          send(owner, {:running, self()})
+          Process.sleep(:infinity)
+        end)
+
+      server = server(tools: [worker], session_ttl: 1000)
+
+      sid = ready(server)
+      task = Task.async(fn -> call(server, sid, "work", %{}, "in-flight") end)
+      assert_receive {:running, pid}, 1500
+      if @cause == :worker_loss, do: Process.exit(pid, :kill)
+      assert %{"id" => "in-flight", "error" => %{"code" => -32004}} = Task.await(task)
+    end
+  end
+
+  test "a correctable diagnostic is withheld if its post-tool hook fails" do
+    entry = tool("check", fn _ -> {:retry, "private draft"} end)
+    server = server(tools: [entry], capabilities: [BrokenAfter])
+
+    assert %{"error" => %{"code" => -32603, "message" => msg}} =
+             call(server, ready(server), "check")
+
+    refute msg =~ "private draft"
+  end
+
   test "invalid construction fails before a process starts" do
     for opts <- [
           [tools: [], max_calls: 0],
+          [tools: [], max_calls_per_minute: 0],
           [tools: [], unknown: 1],
           [tools: [:bad]],
           [tools: [tool("bad", fn _ -> nil end, result_schema: %{type: "array"})]]

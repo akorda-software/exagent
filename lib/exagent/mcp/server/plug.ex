@@ -12,7 +12,9 @@ if Code.ensure_loaded?(Plug.Conn) do
     operations, including cancellation and deletion, authenticate independently.
 
     POST serves JSON responses. Notifications receive an empty 202. GET returns
-    405; this profile has no SSE, server-initiated requests or resumable stream.
+    405 for an active session or a request without a session ID. An unknown
+    or other-principal session receives 404. This profile has no SSE,
+    server-initiated requests or resumable stream.
     DELETE closes the current session and stops its active calls.
     """
     @behaviour Plug
@@ -170,7 +172,16 @@ if Code.ensure_loaded?(Plug.Conn) do
       end
     end
 
-    defp serve(conn, _, _, _),
+    defp serve(%{method: "GET"} = conn, config, actor, sid) when is_binary(sid) do
+      case Server.check_session(config.server, sid, actor) do
+        :ok -> method_not_allowed(conn)
+        {:error, reason} -> session_error(conn, reason)
+      end
+    end
+
+    defp serve(conn, _, _, _), do: method_not_allowed(conn)
+
+    defp method_not_allowed(conn),
       do: conn |> put_resp_header("allow", "POST, DELETE") |> send_resp(405, "")
 
     defp media(conn) do

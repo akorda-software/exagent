@@ -11,6 +11,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- A live Server with guardrails advances conversation history on successful
+  turns. Read failed-turn evidence from `RunError.partial`. Tool input guards
+  receive nested JSON string keys for hook and reviewer edits. A failed
+  post-tool hook terminates a correctable retry.
+- The MCP tools server uses JSON-RPC `-32004` for unconfirmed effects.
+  Generated tools record these as `:unknown`. Direct clients receive the code
+  and should reconcile before retrying. Sessions default to 120 admitted tool
+  calls per minute. Configure `:max_calls_per_minute` for other workloads.
+  Discovery pages honor the byte budget including the envelope. Increase
+  `:max_payload_bytes` if an individual descriptor no longer fits at startup.
+
 - Capabilities can observe each closed attempt with `after_run/2`, including
   a durable pause. Register observers in reverse of their desired call order.
   Structured streams add `{:output_partial, %{step: step, output: struct}}`

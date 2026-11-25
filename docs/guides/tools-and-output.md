@@ -411,13 +411,27 @@ A `tool_output` check sees what the model would see. With
 later `read_result` or `grep_result` page passes the same check as its own tool
 return.
 
+Tool input checks receive JSON string keys recursively, including arguments
+edited by an approver or a preparation hook. Host tool callbacks keep their
+original key representation. When a tool asks for a retry and its after-hook
+fails, the hook failure ends the run.
+
+On a live `ExAgent.Server` with guardrails, only successful turns advance
+conversation history. A failed or cancelled turn leaves the previously accepted
+messages available to queued turns and in the next snapshot. The caller can
+inspect the failed turn's messages and confirmed effects in `RunError.partial`.
+The server still accounts for its usage. Passing `:message_history` supplies
+host-selected context, so pass accepted messages there.
+
 A stream emits `{:guardrail_tripped, %{step: step, name: name, stage: stage}}`
 and ends with `{:error, %ExAgent.RunError{}}`. The corresponding Event v2
 payload and `[:exagent, :guardrail, :tripped]` telemetry omit input, output and
 the diagnostic code. Stream previews, history, and confirmed tool returns
 remain visible to trusted consumers. Publish the accepted terminal result when
 output requires screening before display. Already-dispatched parallel calls
-can complete. A trip suppresses subsequent model requests.
+can complete. A dispatch still waiting for the batch owner's grant when the
+trip closes admission receives a `:not_executed` return. A trip suppresses
+subsequent model requests.
 
 With an agent continuation (Frame3), a root input check runs before opening
 the record. A resume continues the same input. The format has no failed-run

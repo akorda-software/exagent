@@ -154,7 +154,7 @@ defmodule ExAgent.Run.ToolExecution do
         Observability.content(operation, :tool_arguments, args)
 
         {permission, call, args, source} =
-          case Capabilities.check_guardrails(state, :tool_input, call) do
+          case Capabilities.check_tool_input(state, call) do
             :ok -> admit(call, tool, state)
             error -> {error, call, args, :model}
           end
@@ -166,9 +166,14 @@ defmodule ExAgent.Run.ToolExecution do
           end
 
         permission =
-          if permission == :allow and guardrail_stopped?(state),
-            do: :guardrail_stopped,
-            else: permission
+          if permission == :allow do
+            case ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id) do
+              :ok -> :allow
+              :stopped -> :guardrail_stopped
+            end
+          else
+            permission
+          end
 
         case permission do
           :guardrail_stopped ->
@@ -195,7 +200,6 @@ defmodule ExAgent.Run.ToolExecution do
             {tool_return(call, :not_executed, reason_msg(reason)), false, reason}
 
           :allow ->
-            ExAgent.Run.ToolBatch.dispatch(owner, batch_ref, call.tool_call_id)
             Run.emit(state, :tool_call_started, %{call: call, args_source: source})
 
             outcome =
@@ -264,7 +268,7 @@ defmodule ExAgent.Run.ToolExecution do
             decision =
               if args === call.args,
                 do: :ok,
-                else: Capabilities.check_guardrails(state, :tool_input, edited)
+                else: Capabilities.check_tool_input(state, edited)
 
             {if(decision == :ok, do: :allow, else: decision), edited, args, :reviewer}
 
@@ -504,7 +508,7 @@ defmodule ExAgent.Run.ToolExecution do
         end
 
       {:error, reason} ->
-        {part, false, error || reason}
+        {part, false, if(retry?, do: reason, else: error || reason)}
     end
   end
 

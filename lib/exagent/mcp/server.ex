@@ -19,7 +19,8 @@ defmodule ExAgent.MCP.Server do
 
   Options also include OTP `:name`, `:max_sessions` (128), `:session_ttl`
   (absolute lifetime, 300_000 ms), `:max_calls` (32 concurrent calls across
-  sessions), `:timeout` (30_000 ms, shortened by a tool timeout),
+  sessions), `:max_calls_per_minute` (120 admissions per session window),
+  `:timeout` (30_000 ms, shortened by a tool timeout),
   `:page_size` (64 tools) and `:max_payload_bytes` (1 MiB post-decode).
   Saturation rejects immediately. An exclusive tool requires an idle server.
   """
@@ -37,6 +38,7 @@ defmodule ExAgent.MCP.Server do
     max_sessions: 128,
     session_ttl: 300_000,
     max_calls: 32,
+    max_calls_per_minute: 120,
     timeout: 30_000,
     page_size: 64,
     max_payload_bytes: 1_048_576
@@ -53,7 +55,16 @@ defmodule ExAgent.MCP.Server do
     opts = Options.validate!(opts, "MCP.Server", @options, [:tools])
     config = Map.new(opts)
 
-    for key <- [:max_sessions, :session_ttl, :max_calls, :timeout, :page_size] do
+    limits = [
+      :max_sessions,
+      :session_ttl,
+      :max_calls,
+      :max_calls_per_minute,
+      :timeout,
+      :page_size
+    ]
+
+    for key <- limits do
       n = Map.fetch!(config, key)
 
       Options.check!(
@@ -90,13 +101,24 @@ defmodule ExAgent.MCP.Server do
     )
 
     {tools, specs} = Tools.prepare!(config.tools)
+    size = length(specs)
+
+    Enum.with_index(specs, 1)
+    |> Enum.each(fn {spec, next} ->
+      Options.check!(
+        Retention.bytes(success(0, page([spec], next, size))) <= config.max_payload_bytes,
+        "MCP.Server",
+        :max_payload_bytes,
+        "a budget large enough for each tool descriptor in a discovery page"
+      )
+    end)
 
     state = %{
       config:
         config
         |> Map.take([:capabilities, :permissions, :max_payload_bytes])
         |> Map.put(:guardrails, guardrails),
-      limits: Map.take(config, [:max_sessions, :session_ttl, :max_calls, :timeout, :page_size]),
+      limits: Map.take(config, limits),
       tools: tools,
       specs: List.to_tuple(specs),
       sessions: %{},
@@ -119,6 +141,9 @@ defmodule ExAgent.MCP.Server do
   @spec close(GenServer.server(), binary(), term()) ::
           :ok | {:error, :unknown_session | :session_required}
   def close(server, session, actor), do: GenServer.call(server, {:close, session, actor})
+
+  @doc false
+  def check_session(server, sid, actor), do: GenServer.call(server, {:check_session, sid, actor})
 
   @doc """
   Export a one-shot agent as a function tool accepting a string `prompt`.
@@ -205,10 +230,24 @@ defmodule ExAgent.MCP.Server do
   end
 
   @impl true
+  def format_status(%{state: state} = status) do
+    ExAgent.Runtime.format_status(status, %{
+      tools: map_size(state.tools),
+      sessions: map_size(state.sessions),
+      active_calls: map_size(state.pending)
+    })
+  end
+
+  @impl true
+  def handle_call({:check_session, sid, actor}, _, state) do
+    result = with {:ok, _} <- session(state, sid, actor), do: :ok
+    {:reply, result, state}
+  end
+
   def handle_call({:close, sid, actor}, _, state) do
     case session(state, sid, actor) do
       {:ok, :new} -> {:reply, {:error, :session_required}, state}
-      {:ok, _} -> {:reply, :ok, drop_session(state, sid)}
+      {:ok, _} -> {:reply, :ok, drop_session(state, sid, :closed)}
       error -> {:reply, error, state}
     end
   end
@@ -279,7 +318,16 @@ defmodule ExAgent.MCP.Server do
         sid = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
         ttl = state.limits.session_ttl
         timer = Process.send_after(self(), {:expire, sid}, ttl)
-        session = %{actor: actor, phase: :initializing, expires: now() + ttl, timer: timer}
+        start = now()
+
+        session = %{
+          actor: actor,
+          phase: :initializing,
+          expires: start + ttl,
+          timer: timer,
+          window_end: start + 60_000,
+          calls: 0
+        }
 
         result = %{
           "protocolVersion" => Protocol.http_protocol_version(),
@@ -304,16 +352,7 @@ defmodule ExAgent.MCP.Server do
 
     case offset(Map.fetch(params, "cursor"), size) do
       {:ok, n} ->
-        count = min(state.limits.page_size, size - n)
-        tools = for i <- n..(n + count - 1)//1, do: elem(state.specs, i)
-        page = %{"tools" => tools}
-
-        page =
-          if n + count < size,
-            do: Map.put(page, "nextCursor", Integer.to_string(n + count)),
-            else: page
-
-        reply(sid, success(id, page), state)
+        reply(sid, discovery_page(state, id, n, size), state)
 
       :error ->
         reply(sid, error(id, -32602, "Invalid cursor"), state)
@@ -331,7 +370,11 @@ defmodule ExAgent.MCP.Server do
       busy?(state, entry.tool) ->
         reply(sid, error(id, -32000, "Server busy"), state)
 
+      rate_limited?(state, sid) ->
+        reply(sid, error(id, -32000, "Session call rate exceeded"), state)
+
       true ->
+        state = update_in(state.sessions[sid], &charge_call/1)
         timeout = min(entry.tool.timeout || state.limits.timeout, state.limits.timeout)
         deadline = min(now() + timeout, state.sessions[sid].expires)
         config = state.config
@@ -357,6 +400,48 @@ defmodule ExAgent.MCP.Server do
 
   defp request(_, _, _, {sid, id}, _, _, state),
     do: reply(sid, error(id, -32601, "Method not found"), state)
+
+  defp discovery_page(state, id, offset, size) do
+    limit = state.config.max_payload_bytes
+    stop = min(size, offset + state.limits.page_size)
+
+    {tools, next, _bytes} =
+      Enum.reduce_while(offset..(stop - 1)//1, {[], offset, 0}, fn i, {acc, _, bytes} = prev ->
+        spec = elem(state.specs, i)
+        single = success(id, page([spec], i + 1, size))
+
+        if Retention.bytes(single) + bytes <= limit do
+          # A nested term omits the standalone external-term version byte.
+          {:cont, {[spec | acc], i + 1, bytes + Retention.bytes(spec) - 1}}
+        else
+          {:halt, prev}
+        end
+      end)
+
+    response = success(id, page(Enum.reverse(tools), next, size))
+
+    if (next > offset or size == 0) and Retention.bytes(response) <= limit,
+      do: response,
+      else: error(id, -32602, "Request ID exceeds discovery page budget")
+  end
+
+  defp page(tools, next, size) when next < size,
+    do: %{"tools" => tools, "nextCursor" => Integer.to_string(next)}
+
+  defp page(tools, _, _), do: %{"tools" => tools}
+
+  defp rate_limited?(state, sid) do
+    session = state.sessions[sid]
+    session.calls >= state.limits.max_calls_per_minute and now() < session.window_end
+  end
+
+  defp charge_call(session) do
+    start = now()
+
+    if start >= session.window_end,
+      do: %{session | calls: 1, window_end: start + 60_000},
+      else: %{session | calls: session.calls + 1}
+  end
 
   defp offset(:error, _), do: {:ok, 0}
 
@@ -403,6 +488,7 @@ defmodule ExAgent.MCP.Server do
         response =
           case result do
             {:ok, value} -> success(p.id, value)
+            {:unknown, message} -> uncertain(p.id, message)
             {:error, message} -> error(p.id, -32603, message)
           end
 
@@ -416,27 +502,30 @@ defmodule ExAgent.MCP.Server do
      finish(
        state,
        ref,
-       error(state.pending[ref].id, -32603, "Tool worker stopped. Outcome unconfirmed.")
+       uncertain(state.pending[ref].id, "Tool worker stopped. Outcome unconfirmed.")
      )}
   end
 
   def handle_info({:timeout, ref}, state) when is_map_key(state.pending, ref),
     do: {:noreply, stop_call(state, ref, timeout_error(state.pending[ref]))}
 
-  def handle_info({:expire, sid}, state), do: {:noreply, drop_session(state, sid)}
+  def handle_info({:expire, sid}, state), do: {:noreply, drop_session(state, sid, :expired)}
   def handle_info(_, state), do: {:noreply, state}
 
   @impl true
   def terminate(_, state),
     do: Enum.each(state.pending, fn {_, p} -> Task.shutdown(p.task, :brutal_kill) end)
 
-  defp drop_session(state, sid) do
+  defp drop_session(state, sid, reason) do
     {session, sessions} = Map.pop(state.sessions, sid)
     if session, do: Process.cancel_timer(session.timer)
 
     Enum.reduce(state.pending, %{state | sessions: sessions}, fn
-      {ref, %{sid: ^sid}}, acc -> stop_call(acc, ref, nil)
-      _, acc -> acc
+      {ref, %{sid: ^sid} = p}, acc ->
+        stop_call(acc, ref, if(reason == :expired, do: timeout_error(p)))
+
+      _, acc ->
+        acc
     end)
   end
 
@@ -452,7 +541,8 @@ defmodule ExAgent.MCP.Server do
     %{state | pending: pending}
   end
 
-  defp timeout_error(p), do: error(p.id, -32603, "Tool deadline exceeded. Outcome unconfirmed.")
+  defp timeout_error(p), do: uncertain(p.id, "Tool deadline exceeded. Outcome unconfirmed.")
+  defp uncertain(id, message), do: error(id, Protocol.unconfirmed_effect_code(), message)
   defp now, do: System.monotonic_time(:millisecond)
   defp reply(sid, response, state), do: {:reply, {:ok, sid, response}, state}
   defp success(id, result), do: %{"jsonrpc" => "2.0", "id" => id, "result" => result}

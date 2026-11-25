@@ -474,6 +474,10 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   ediciones del aprobador vivo. El primer tripwire corta la cadena y produce
   un evento v2 y telemetría con nombre y etapa. El código de diagnóstico solo
   se conserva en el error. Las llamadas ya despachadas conservan su resultado.
+- Los checks de entrada de tool ven claves JSON string a toda profundidad.
+  El owner consulta el cierre atómico al conceder cada despacho. Un Server
+  vivo con guardrails solo incorpora al historial los turnos exitosos.
+  El error parcial conserva evidencia y el uso sigue acumulándose.
 - `after_tool_call` solo puede cambiar `content`, que se revalida como JSON. El outcome bruto se confirma antes del hook. Motivo: un fallo del hook no borra un efecto ya ocurrido.
 - Política fuera de la cadena: `ModelRequest.tools ⊆ inventory` (los mismos structs) o `{:unknown_tool, n}` antes del IO; límites, plazo, concurrencia y retención al admitir y antes del despacho. Motivo: un hook no puede abrir autoridad ni presupuesto.
 - No hay replay automático: una excepción, timeout o exit da `:unknown` y el run falla. `{:retry, msg}`/`ModelRetry` sirve solo para un rechazo corregible antes del efecto; `{:tool_error, msg}` es un resultado confirmado.
@@ -1593,6 +1597,15 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Mantener el hijo duplicaría recursos. Compartir el pool de ReqLLM con MCP acoplaría transportes con configuraciones independientes de HTTP y concurrencia.
 - **Impacto y migración.** Los consumidores directos supervisan su pool y pasan su nombre a MCP y a sus otros clientes. El pool del proveedor se ajusta con `:req_llm, :finch`. La retirada solo afecta al arranque y la configuración.
 - **Evidencia.** `beam_hardening_test.exs` comprueba el arranque, `req_llm_none_test.exs` ejercita peticiones locales con y sin streaming y `mcp/streamable_http_test.exs` negocia la sesión HTTP/1 con el pool del host.
+
+### 2026-11-25 — Historial aceptado y resultados MCP inciertos
+
+- **Problema.** Un turno rechazado llegaba al contexto y snapshot siguientes. Los clientes clasificaban efectos diferidos como fallos confirmados. Una edición del host podía presentar al guardrail claves distintas de las del esquema. Un retry podía ocultar el fallo de un hook.
+- **Decisión.** En un Server vivo con guardrails, todo error conserva el último historial aceptado aunque la causa dominante sea otra. Un error de guardrail propagado por un delegado también descarta el turno. El resultado parcial conserva el intento y su uso. El owner del lote decide el ACK contra el mismo estado atómico que cierra el tripwire, preservando concesiones anteriores. El check recibe una copia JSON y solo se exporta un retry tras finalizar sus hooks.
+- **MCP.** El código de servidor JSON-RPC `-32004` identifica un efecto incierto por resultado desconocido, deferral, caída del worker o vencimiento. La tool descubierta lo convierte en `{:unknown, :result_unconfirmed}`. Los listados cobran el envelope completo. La tasa por sesión usa un contador y un plazo monotónico por ventana de 60 segundos. Los diagnósticos OTP conservan solo contadores.
+- **Alternativas.** Filtrar partes aisladas rompe los pares de llamadas y retornos. Buscar solo el motivo terminal perdería tripwires en lotes con varios errores. Inferir incertidumbre a partir del texto del servidor requeriría interpretar diagnósticos no confiables. Una cuota por identidad entre nodos exige coordinación que corresponde al host.
+- **Impacto y migración.** Leer errores y efectos del parcial. Reconciliar `-32004` antes de repetir una acción. Configurar `:max_calls_per_minute` (120 por defecto) y un presupuesto que admita cada descriptor. Los registros publicados 2.x conservan su formato. Las snapshots creadas por la candidata anterior carecen de una marca que permita depurar retrospectivamente el historial.
+- **Evidencia.** `guardrail_test.exs` comprueba restauración, cola, edición, hook y ACK. `mcp/server_test.exs` y `server_plug_test.exs` comprueban paginación, sesiones, incertidumbre, cuota y diagnóstico sobre OTP y HTTP local.
 
 ### 2026-11-25 — Métricas del runtime, observación de intentos y previews estructuradas
 

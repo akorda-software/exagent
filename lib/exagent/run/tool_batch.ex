@@ -455,13 +455,15 @@ defmodule ExAgent.Run.ToolBatch do
         send(owner, {:exagent_tool_dispatched, batch_ref, self(), call_id})
 
         receive do
-          {^batch_ref, :dispatched, ^call_id} -> :ok
-        end
+          {^batch_ref, :dispatched, ^call_id} ->
+            :timer.cancel(timer)
+            {:ok, timer} = :timer.kill_after(ExecutionScope.remaining_timeout(scope, timeout))
+            Process.put(@phase, {:effect, timer, scope, timeout})
+            :ok
 
-        :timer.cancel(timer)
-        {:ok, timer} = :timer.kill_after(ExecutionScope.remaining_timeout(scope, timeout))
-        Process.put(@phase, {:effect, timer, scope, timeout})
-        :ok
+          {^batch_ref, :stopped, ^call_id} ->
+            :stopped
+        end
 
       _ ->
         :ok
@@ -478,11 +480,21 @@ defmodule ExAgent.Run.ToolBatch do
   defp exclusive_tool?(%Tool{concurrency: :exclusive}), do: true
   defp exclusive_tool?(_tool), do: false
 
-  defp await_tool_batch(ref, monitor, calls, state, confirmed, dispatched) do
+  @doc false
+  def await_tool_batch(ref, monitor, calls, state, confirmed, dispatched) do
     receive do
       {:exagent_tool_dispatched, ^ref, task, call_id} ->
-        dispatched = MapSet.put(dispatched, call_id)
-        send(task, {ref, :dispatched, call_id})
+        # The owner's atomic read is the grant point, including requests that
+        # were already waiting in its mailbox when another tool tripped.
+        dispatched =
+          if state.tool_guardrail_stop && :atomics.get(state.tool_guardrail_stop, 1) == 1 do
+            send(task, {ref, :stopped, call_id})
+            dispatched
+          else
+            send(task, {ref, :dispatched, call_id})
+            MapSet.put(dispatched, call_id)
+          end
+
         await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)
 
       {:exagent_tool_confirmed, ^ref, task, part, _effect_attempt, observed_usage} ->

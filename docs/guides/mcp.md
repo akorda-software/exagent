@@ -63,13 +63,19 @@ authentication, and a present Origin must match an allowed origin exactly.
   send the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version`
   on subsequent requests. Send `notifications/initialized` before listing or
   calling tools. POST accepts one JSON-RPC message and returns JSON or an empty
-  202 for notifications. GET returns 405. DELETE stops the session's calls.
+  202 for notifications. GET returns 405 for an active session or a request
+  without a session ID. A presented unknown or other-actor ID receives 404.
+  DELETE stops the session's calls.
 - Sessions expire after `:session_ttl` milliseconds from creation. The default
   is five minutes and `:max_sessions` is 128. Unknown, expired and other-actor
   sessions return 404. A saturated session table returns 503. Pin all requests
   for a session to the same server process.
 - The static list paginates in registration order. `:page_size` defaults to
-  64. A successful tool with `:result_schema` emits a validated JSON
+  64. Each successful discovery response, including the ID and cursor, fits
+  `:max_payload_bytes` in Erlang external-term bytes. A descriptor that
+  cannot fit on its own with a small integer ID raises at startup. A longer
+  request ID can leave too little room for one descriptor and receive
+  `-32602`. Use a shorter ID for that page. A successful tool with `:result_schema` emits a validated JSON
   object in `structuredContent` and its JSON encoding as text. Schema-free
   tools emit text. `before_tool_call` runs before JSV validates the effective
   arguments and `:permissions` authorizes the call. The server runs result
@@ -84,12 +90,18 @@ authentication, and a present Origin must match an allowed origin exactly.
   produces an error.
 - `{:tool_error, text}`, a model retry, invalid tool arguments, a hook denial
   or a required human approval return `isError: true`. An unknown tool or
-  malformed `tools/call` uses JSON-RPC `-32602`. Deferral, invalid output,
-  hard retention and unconfirmed execution use a bounded `-32603` diagnostic.
-  A deferring callable has already run. Reconcile possible external effects
-  before issuing a new request.
+  malformed `tools/call` uses JSON-RPC `-32602`. A failed result hook,
+  withheld confirmed result or result schema mismatch returns `-32603`.
+  ExAgent reserves `-32004` for an unconfirmed outcome, including deferral,
+  a tool reporting uncertainty, worker loss, or a deadline after admission.
+  Session expiry completes each in-flight request with its ID and this code.
+  Reconcile possible external effects before issuing another request.
 - `:max_calls` (32) bounds in-flight workers. An exclusive tool runs alone.
-  Saturation returns `-32000` without queueing. The shorter of the server
+  Each session also admits up to `:max_calls_per_minute` (default 120) per
+  fixed 60-second window. Only admitted workers consume this quota. A new
+  session has a fresh quota. For limits across sessions or replicas, enforce
+  the actor's quota in the host Plug. Saturation of either limit returns
+  `-32000` immediately. The shorter of the server
   timeout, tool timeout and remaining session lifetime bounds each call.
   An agent also enforces its usage limits, with a default ceiling of eight
   model requests when its definition has no finite request limit.
@@ -305,7 +317,9 @@ Protocol switches (101) are rejected.
   with a response member, including malformed notifications without an ID.
 - On both transports, a valid, matching JSON-RPC error is
   `{:jsonrpc_error, code}` from direct calls, discovery and initialization, and
-  generated tools record it as failed. The server's message and data are not
+  generated tools record it as failed except for `-32004`. A generated tool
+  maps that code to `{:unknown, :result_unconfirmed}` and the run records an
+  unknown effect. The server's message and data are not
   returned on either transport, also from a direct `Client.call_tool/3`,
   because they can contain credentials. The history keeps a fixed notice.
 - A result with `isError: true` is a confirmed execution error: the generated

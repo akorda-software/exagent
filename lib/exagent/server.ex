@@ -118,6 +118,7 @@ defmodule ExAgent.Server do
     defstruct agent: nil,
               model: nil,
               history: [],
+              guarded_history?: false,
               usage: Usage.sum([]),
               status: :idle,
               current: nil,
@@ -635,6 +636,7 @@ defmodule ExAgent.Server do
          agent_id: id,
          namespace: prepared.namespace,
          history: restored.history,
+         guarded_history?: ExAgent.Run.Capabilities.guardrails!(agent.capabilities) != [],
          usage: restored.usage,
          revision: restored.revision,
          snapshot_fence: Map.get(restored, :snapshot_fence, :absent),
@@ -1646,7 +1648,7 @@ defmodule ExAgent.Server do
         _ -> cur.progress
       end
 
-    {state, retention_error} = integrate(state, progress)
+    {state, retention_error} = integrate(state, progress, outcome)
 
     outcome =
       if retention_error,
@@ -1688,7 +1690,7 @@ defmodule ExAgent.Server do
     {outcome, state, status}
   end
 
-  defp integrate(state, progress) do
+  defp integrate(state, progress, outcome) do
     {usage, retention_error} =
       merge_usage(
         if(state.continuation_config, do: state.current.base_usage, else: state.usage),
@@ -1698,13 +1700,29 @@ defmodule ExAgent.Server do
 
     state = %{
       state
-      | history: Map.get(progress, :messages, state.history),
+      | history: reusable_history(state, progress, outcome),
         model: Map.get(progress, :model, state.model),
         usage: usage
     }
 
     {state, retention_error}
   end
+
+  # A sibling failure, cancellation or worker loss can mask a guardrail
+  # decision. Only a completed live turn can promote its candidate history.
+  defp reusable_history(%{continuation_config: nil} = state, progress, {:error, %RunError{} = e}) do
+    if state.guarded_history? or guardrail_failure?(e.reason),
+      do: state.history,
+      else: Map.get(progress, :messages, state.history)
+  end
+
+  defp reusable_history(state, progress, _), do: Map.get(progress, :messages, state.history)
+
+  defp guardrail_failure?({:guardrail_tripped, _, _, _}), do: true
+  defp guardrail_failure?({:capability_failed, ExAgent.Guardrail, _, _}), do: true
+  defp guardrail_failure?({:tool_execution_failed, _, reason}), do: guardrail_failure?(reason)
+  defp guardrail_failure?(%RunError{reason: reason}), do: guardrail_failure?(reason)
+  defp guardrail_failure?(_), do: false
 
   defp merge_usage(acc, nil), do: acc
 

@@ -74,9 +74,9 @@ defmodule ExAgent.MCP.Server.Tools do
         error
     end
   rescue
-    _ -> {:error, "Tool did not complete. Outcome unconfirmed."}
+    _ -> {:unknown, "Tool did not complete. Outcome unconfirmed."}
   catch
-    _, _ -> {:error, "Tool did not complete. Outcome unconfirmed."}
+    _, _ -> {:unknown, "Tool did not complete. Outcome unconfirmed."}
   end
 
   defp execute(entry, id, args, actor, config, deadline) do
@@ -100,7 +100,7 @@ defmodule ExAgent.MCP.Server.Tools do
          :ok <- Retention.check(call, limit, :hook),
          {:ok, effective} <- ToolExecution.decode_args(call),
          {:ok, effective} <- Tool.validate_args(tool, effective),
-         :ok <- Capabilities.check_guardrails(state, :tool_input, %{call | args: effective}),
+         :ok <- Capabilities.check_tool_input(state, %{call | args: effective}),
          :allow <- admit(tool, config.permissions),
          true <- System.monotonic_time(:millisecond) < deadline do
       call = %{call | args: effective}
@@ -111,7 +111,10 @@ defmodule ExAgent.MCP.Server.Tools do
           {:error, "Execution stopped at its usage limit."}
 
         {%{status: :deferred}, _, _} ->
-          {:error, "Deferred tool result requires a host continuation. Outcome unconfirmed."}
+          {:unknown, "Deferred tool result requires a host continuation. Outcome unconfirmed."}
+
+        {%{status: :unknown}, _, _} ->
+          {:unknown, "Tool did not complete. Outcome unconfirmed."}
 
         {%{payload_omitted: nil, status: status}, _, _} = retained
         when status in [:succeeded, :tool_error, :validation_error] ->
@@ -174,9 +177,11 @@ defmodule ExAgent.MCP.Server.Tools do
 
   # A retry carries the caller-facing diagnostic as its reason; a hook failure
   # instead carries a framework reason and must remain fatal.
-  defp result({%{payload_omitted: nil, status: status, content: value}, _, reason}, _)
-       when status in [:tool_error, :validation_error] and (is_nil(reason) or is_binary(reason)),
-       do: {:ok, content(as_text(value), true)}
+  defp result({%{payload_omitted: nil, status: :tool_error, content: value}, false, nil}, _),
+    do: {:ok, content(as_text(value), true)}
+
+  defp result({%{payload_omitted: nil, status: :validation_error, content: value}, true, _}, _),
+    do: {:ok, content(as_text(value), true)}
 
   defp result(_, _), do: {:error, "Tool result could not be retained or finalized."}
 

@@ -21,7 +21,10 @@ defmodule ExAgent.MCP.ServerPlugTest do
   }
 
   setup do
-    server = start_supervised!({Server, tools: [MCPServerEndpoint.echo()]})
+    deferred =
+      ExAgent.Tool.new(name: "deferred", takes_ctx: false, call: fn _ -> {:defer, %{}} end)
+
+    server = start_supervised!({Server, tools: [MCPServerEndpoint.echo(), deferred]})
 
     config =
       Server.Plug.init(
@@ -120,6 +123,7 @@ defmodule ExAgent.MCP.ServerPlugTest do
              Jason.decode!(response.resp_body)
 
     assert %{status: 204, resp_body: ""} = send_req(config, "DELETE", "", headers)
+    assert send_req(config, "GET", "", headers).status == 404
     assert send_req(config, "POST", msg, headers).status == 404
   end
 
@@ -141,7 +145,19 @@ defmodule ExAgent.MCP.ServerPlugTest do
       )
 
     try do
-      assert {:ok, [%ExAgent.Tool{name: "echo"}]} = Client.tools(client)
+      assert {:ok, [%ExAgent.Tool{name: "echo"}, deferred]} = Client.tools(client)
+      assert {:error, {:jsonrpc_error, -32004}} = Client.call_tool(client, "deferred", %{})
+      assert {:unknown, :result_unconfirmed} = deferred.call.(%{})
+      call = %ExAgent.Message.Part.ToolCall{tool_name: "deferred", tool_call_id: "d", args: %{}}
+
+      agent =
+        ExAgent.new(
+          model: %ExAgent.Models.Test{script: [{:tool_calls, [call]}]},
+          tools: [deferred]
+        )
+
+      assert {:error, %ExAgent.RunError{} = error} = ExAgent.run(agent, "submit")
+      assert ExAgent.RunError.unconfirmed_effect?(error)
       assert {:ok, json} = Client.call_tool(client, "echo", %{"text" => "á\n🙂"})
       assert Jason.decode!(json) == %{"text" => "á\n🙂", "actor" => "local"}
     after

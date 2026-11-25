@@ -26,6 +26,9 @@ defmodule ExAgent.MCP.Protocol do
   # The ExAgent version reported as `clientInfo.version` in `initialize`.
   def client_version, do: @version
 
+  @doc false
+  def unconfirmed_effect_code, do: -32004
+
   # Stdio requests the HTTP revision. An unbound client accepts a server's answer
   # with any revision whose tool surface it implements; a bound client pins one.
   @http_protocol_version "2025-06-18"

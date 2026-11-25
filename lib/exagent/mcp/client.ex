@@ -306,7 +306,9 @@ defmodule ExAgent.MCP.Client do
   @doc """
   List the server's tools as `ExAgent.Tool`s. Each tool's `call` forwards a
   `tools/call` to the server and returns its text result. A JSON-RPC error
-  returns `{:error, {:jsonrpc_error, code}}` from the generated callback.
+  returns `{:error, {:jsonrpc_error, code}}` from the generated callback,
+  except ExAgent's unconfirmed-effect code `-32004`, which returns
+  `{:unknown, :result_unconfirmed}`.
 
   Paginated catalogues are followed through `nextCursor`, up to
   32 pages; Streamable HTTP's `:max_tools` bounds the whole catalogue. A
@@ -1063,7 +1065,12 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp call_discovered_tool(client, name, args) do
+    unconfirmed = Protocol.unconfirmed_effect_code()
+
     case call_tool_request(client, name, args) do
+      {:error, {:jsonrpc_error, ^unconfirmed}} ->
+        {:unknown, :result_unconfirmed}
+
       {:error, {:response_unconfirmed, reason}} ->
         {:unknown, reason}
 

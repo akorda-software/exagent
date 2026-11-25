@@ -195,6 +195,17 @@ defmodule ExAgent.Run.Capabilities do
   end
 
   @doc false
+  # The tool callback retains its host argument representation. Policy observes
+  # the same JSON object that was checked by the schema validator.
+  def check_tool_input(%{guardrails: []}, _call), do: :ok
+
+  def check_tool_input(state, call) do
+    with {:ok, args} <- ExAgent.Tool.JSON.normalize(call.args) do
+      check_guardrails(state, :tool_input, %{call | args: args})
+    end
+  end
+
+  @doc false
   def check_guardrails(state, stage, value) do
     Enum.reduce_while(state.guardrails, :ok, fn
       %{stage: ^stage, name: name, check: check}, :ok ->
