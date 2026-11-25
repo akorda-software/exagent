@@ -242,7 +242,17 @@ parent. The version 3 migration rejects preexisting segment columns with
 other types. Correct an incompatible layout in a host migration before
 enabling fragmented writes.
 
-Coordinate the switch across replicas before enabling writes. The segmented
+Coordinate the switch across replicas before enabling writes. Verify the
+deployed descriptor of every replica. In a disposable scope, have each
+writer call `Store.save_agent_snapshot/2` with a probe of at least 8 KiB of
+payload. Check that its root has nonempty `segment_refs`. Read the probe through each replica using
+`Store.load_agent_snapshot/2` and compare its contents. For a C7 table, use
+a test continuation and `Store.load_record/3`. Doctor checks the schema.
+The round trip checks that readers and writers use the same layout.
+
+An inline descriptor that encounters a segmented body returns
+`{:error, {:store_option_required, :segments, true}}`. Switch the descriptor
+to `segments: true` before retrying the read or mutation. The segmented
 Store reads earlier inline rows and can convert each row on its next
 successful write. Include the complete table in backup and restore.
 Keep the segmented configuration for reads until each segmented row has
@@ -354,6 +364,9 @@ to `2025-06-18`. Mount the July profile on its own path with
 Use stable host principal references and rediscover tools before building
 agents. The selected revision participates in the C7 tool fingerprint. Resume
 pending approvals with their original endpoint, revision and principal.
+Correct invalid `x-mcp-header` declarations before restarting the server.
+A malformed declaration now raises at startup with the tool name and cause.
+Published `:result_schema` values still require an explicit object root.
 [Stateless HTTP](mcp.md#serve-stateless-http-across-replicas)
 
 ### Configure MCP subprocesses
@@ -420,9 +433,10 @@ and quotas, and supervise one Jobs process per scope to expose background
 submission. Review `sandbox_execute` and `sandbox_start` through the
 ordinary approval flow.
 
-Retain the original effect ID for reconciliation. A missing local receipt
-can follow eviction or restart. An uncertain sandbox execution needs host
-evidence before it can be closed. Deploy earlier approved definitions with
+Retain the original effect ID for reconciliation. Use fresh IDs for host
+execution. Destruction, eviction, expiry or restart can remove the local
+receipt and allow an ID to be reserved again. An uncertain sandbox execution
+needs host evidence before it can be closed. Deploy earlier approved definitions with
 their original bindings, or close them before replacing the tool.
 [Sandbox guide](tools-and-output.md#run-code-in-an-isolated-sandbox)
 
@@ -547,6 +561,11 @@ offline evaluation suites can continue to use the same evaluators.
 [Online evaluation](testing.md#sample-confirmed-terminals)
 
 ### Durable evaluation exports
+
+Update each `Eval.Online` exporter to acknowledge dispatch with `:ok`.
+Map successful HTTP statuses to `:ok` and failures to `{:error, reason}`.
+A raw `{:ok, response}` now leaves delivery unconfirmed.
+[OTLP callback](testing.md#export-evaluation-logs)
 
 For an existing `exagent_jobs` table, run
 `execute(ExAgent.Jobs.Durable.migration_sql())` in a new host migration.

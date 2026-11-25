@@ -286,7 +286,11 @@ workflow rules.
 The model-authored program, stdout, stderr and capture are untrusted. ExAgent
 checks arguments, permissions, approval, scope, result shape and retained
 bytes. A custom `ExAgent.Sandbox.Backend` runs the program in its own
-isolated environment and reserves each operation before dispatch.
+isolated environment and reserves each operation before dispatch. The
+reservation allows one execution while the backend retains the record.
+The local adapter can accept an ID again after destruction, eviction,
+expiry or restart. Use a fresh ID for each host call to `Sandbox.execute/3`.
+Generated tools already assign operation IDs.
 
 Docker runs the program under a non-root UID with dropped capabilities,
 `no-new-privileges`, `--network none`, a read-only root and explicit

@@ -18,7 +18,7 @@ defmodule ExAgent.MCP.Server.Tools do
         {tool.name,
          Map.merge(entry, %{
            permission: action,
-           routing: Routing.declarations(entry.spec["inputSchema"])
+           routing: routing!(tool.name, entry.spec["inputSchema"])
          })}
       end)
 
@@ -37,7 +37,10 @@ defmodule ExAgent.MCP.Server.Tools do
     )
 
     check!(tool.kind == :function and Tool.validate_invocation(tool) == :ok)
-    {input, validator} = object_schema!(tool.parameters_json_schema, :input)
+
+    {input, validator} =
+      object_schema!(tool.parameters_json_schema, tool.name, :parameters_json_schema)
+
     tool = %{tool | parameters_json_schema: input, prepared_validator: {input, validator}}
     spec = %{"name" => tool.name, "inputSchema" => input}
     spec = if tool.description, do: Map.put(spec, "description", tool.description), else: spec
@@ -47,7 +50,7 @@ defmodule ExAgent.MCP.Server.Tools do
         %{tool: tool, spec: spec}
 
       schema ->
-        {output, validator} = object_schema!(schema, :output)
+        {output, validator} = object_schema!(schema, tool.name, :result_schema)
 
         tool = %{tool | result_schema: output, prepared_result_validator: {output, validator}}
         %{tool: tool, spec: Map.put(spec, "outputSchema", output)}
@@ -56,16 +59,43 @@ defmodule ExAgent.MCP.Server.Tools do
 
   defp entry!(_), do: invalid_tools!()
 
-  defp object_schema!(schema, kind) do
+  defp object_schema!(schema, name, field) do
     with {:ok, normalized} when is_map(normalized) <- Tool.JSON.normalize(schema),
          # MCP requires an object root. Tool arguments already have that constraint.
          normalized =
-           if(kind == :input, do: Map.put_new(normalized, "type", "object"), else: normalized),
-         %{"type" => "object"} <- normalized,
-         {:ok, validator} <- Tool.Validator.prepare(normalized) do
-      {normalized, validator}
+           if(field == :parameters_json_schema,
+             do: Map.put_new(normalized, "type", "object"),
+             else: normalized
+           ),
+         %{"type" => "object"} <- normalized do
+      case Tool.Validator.prepare(normalized) do
+        {:ok, validator} -> {normalized, validator}
+        {:error, _} -> invalid_schema!(name, field, "a valid JSON Schema")
+      end
     else
-      _ -> invalid_tools!()
+      _ -> invalid_schema!(name, field, ~s(an MCP object schema with type "object"))
+    end
+  end
+
+  defp invalid_schema!(name, field, expected) do
+    Options.invalid!(
+      "MCP.Server",
+      :tools,
+      "tool #{inspect(name)} to declare #{field} as #{expected}"
+    )
+  end
+
+  defp routing!(name, schema) do
+    case Routing.declarations(schema) do
+      {:ok, routing} ->
+        routing
+
+      {:error, reason} ->
+        Options.invalid!(
+          "MCP.Server",
+          :tools,
+          "valid x-mcp-header in tool #{inspect(name)} (#{reason})"
+        )
     end
   end
 

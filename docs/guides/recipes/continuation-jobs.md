@@ -2,8 +2,13 @@
 
 ## Durable background agents and tools with Oban
 
-Add `{:oban, "~> 2.24"}`, `:ecto_sql` and `:postgrex` to your host. Start
-Oban on your Repo with the worker's queue enabled. Apply the Oban migrations
+Add `{:oban, "~> 2.24"}`, `:ecto_sql` and `:postgrex` to your host.
+`Jobs.Durable` is compiled when Oban is available. If ExAgent was already
+built, fetch and compile the new dependencies, then run
+`mix deps.compile exagent --force` in the same Mix environment before
+compiling workers or applying migrations.
+
+Start Oban on your Repo with the worker's queue enabled. Apply the Oban migrations
 and `execute(ExAgent.Jobs.Durable.migration_sql())` for `exagent_jobs`.
 Install Store.Postgres schema version 1 on `exagent_snapshots` for C7.
 For the optional segmented layout, install Store schema versions 2 and 3

@@ -35,7 +35,9 @@ defmodule ExAgent.Store.Postgres do
   After applying SQL migration 3, use `{MyApp.Repo, segments: true}` as the
   Store config to write large records and snapshots as immutable fragments.
   The same config reads inline rows from earlier versions. Switch all owners
-  of that table together before enabling fragmented writes.
+  of that table together before enabling fragmented writes. An inline
+  descriptor returns `{:error, {:store_option_required, :segments, true}}`
+  when it encounters a segmented document body.
 
   ## Why not own the database?
 
@@ -133,7 +135,12 @@ defmodule ExAgent.Store.Postgres do
   defp document_projection(table, true),
     do: {"#{table} AS root", [Segments.projection(table, "root"), "root.segment_digest"]}
 
-  defp decode_document([bytes]), do: {:ok, bytes}
+  defp decode_document([bytes]) do
+    if Segments.manifest?(bytes),
+      do: {:error, {:store_option_required, :segments, true}},
+      else: {:ok, bytes}
+  end
+
   defp decode_document(fields), do: Segments.decode(fields)
 
   defp inventory_filter(:all), do: {"key LIKE 'agent:%'", []}
@@ -391,25 +398,18 @@ defmodule ExAgent.Store.Postgres do
 
   defp snapshot_successor(nil, _, _, _, _), do: :ok
 
-  defp snapshot_successor(current, bytes, kind, id, revision) do
-    cond do
-      Segments.manifest?(current) ->
-        with :ok <- Storage.legacy_writable(current), do: {:error, :superseded}
+  defp snapshot_successor(bytes, bytes, _, _, _), do: :ok
 
-      current === bytes ->
-        :ok
-
-      true ->
-        with {:ok, snapshot} <- Storage.snapshot(current, kind, id) do
-          if snapshot.revision + 1 === revision, do: :ok, else: {:error, :superseded}
-        end
+  defp snapshot_successor(current, _bytes, kind, id, revision) do
+    with {:ok, snapshot} <- Storage.snapshot(current, kind, id) do
+      if snapshot.revision + 1 === revision, do: :ok, else: {:error, :superseded}
     end
   end
 
   defp delete_legacy({repo, table, segments?} = db, key) do
     transaction(repo, fn ->
       with {:ok, {binary, _}} <- lock_document(db, key),
-           :ok <- legacy_writable(binary),
+           :ok <- Storage.legacy_writable(binary),
            {:ok, %{rows: rows}} <- delete_snapshot_row(repo, table, key, binary, segments?) do
         case rows do
           [[^key]] ->
@@ -419,7 +419,7 @@ defmodule ExAgent.Store.Postgres do
             # The first read cannot lock an absent row. Only the validated body
             # qualifies for deletion, so check whether another writer filled it.
             with {:ok, {current, _}} <- lock_document(db, key),
-                 :ok <- legacy_writable(current),
+                 :ok <- Storage.legacy_writable(current),
                  do: if(is_nil(current), do: {:ok, :ok}, else: {:error, :superseded})
         end
       end
@@ -427,12 +427,6 @@ defmodule ExAgent.Store.Postgres do
     |> case do
       {:ok, :ok} -> :ok
       error -> error
-    end
-  end
-
-  defp legacy_writable(binary) do
-    with :ok <- Storage.legacy_writable(binary) do
-      if Segments.manifest?(binary), do: {:error, :invalid_snapshot}, else: :ok
     end
   end
 
@@ -472,7 +466,7 @@ defmodule ExAgent.Store.Postgres do
 
   defp load_document({repo, table, false}, key) do
     case private_query(repo, "SELECT data FROM #{table} WHERE key = $1", [key]) do
-      {:ok, %{rows: [[binary]]}} -> {:ok, binary}
+      {:ok, %{rows: [row]}} -> decode_document(row)
       {:ok, %{rows: []}} -> {:error, :not_found}
       {:error, _} = error -> error
     end
@@ -572,7 +566,9 @@ defmodule ExAgent.Store.Postgres do
   defp lock_document({repo, table, true}, key), do: Segments.lock(repo, table, key)
 
   defp lock_document({repo, table, false}, key) do
-    with {:ok, binary} <- locked_row(repo, table, key), do: {:ok, {binary, nil}}
+    with {:ok, data} <- locked_row(repo, table, key),
+         {:ok, bytes} <- decode_document([data]),
+         do: {:ok, {bytes, nil}}
   end
 
   defp transition_locked({repo, table, _} = db, physical, key, current, refs, expected, command) do

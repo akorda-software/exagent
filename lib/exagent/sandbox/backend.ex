@@ -1,11 +1,13 @@
 defmodule ExAgent.Sandbox.Backend do
   @moduledoc """
-  Host implementation of an isolated, one-execution sandbox.
+  Host implementation of an isolated execution sandbox.
 
   An operation is keyed by the trusted scope and ID together. Reserve it in
   `create/3` before running any code. `execute/3` consumes that reservation
-  at most once. A repeated reservation returns `{:error, :operation_exists}`.
-  Never execute a request whose reservation or outcome is uncertain.
+  at most once. While the backend retains the operation record, a repeated
+  reservation returns `{:error, :operation_exists}`. Dispatch requires a
+  confirmed, unused reservation. Hosts allocate a fresh ID for each operation
+  and reconcile uncertain outcomes by reading the original ID.
 
   Enforce the policy in the isolated environment. Return a confirmed receipt
   under the same operation ID only after execution has stopped. Keep bounded

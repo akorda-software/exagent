@@ -99,7 +99,7 @@ also demonstrates a C7 approval edit and resume.
 
 Composition, Flow and persisted Session chat still reject model-directed
 transfer. A root catalog cannot contain a durable delegation, use custom
-tool rehydration or give a destination an input guardrail. C7 also excludes
+tool rehydration or give a destination any guardrail. C7 also excludes
 context overflow recovery. Unconfirmed effects and result hooks can block
 the batch.
 [Recovery and limits](durability-and-approvals.md#recover-a-persisted-handoff)

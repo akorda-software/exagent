@@ -27,6 +27,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Docker reference and memory fixture retain bounded, volatile results.
   [Migration](guides/migration.md#opt-in-to-isolated-code-execution)
 
+- Clarify that sandbox reservation deduplication lasts while the backend
+  retains the record. Host calls use a fresh operation ID. Persisted
+  handoff destinations must have an empty guardrail list.
+
 - New model replies require `:stop` or `:tool_calls`. A missing finish or
   `:cancelled` yields `{:incomplete_response, finish}` before after-model hooks,
   tool execution or history writes. Available usage still counts. Qualify
@@ -222,6 +226,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   discovers a matching revision, authenticates each request and checks routing
   headers against the body. The profile pins the revision and principal in C7
   tool fingerprints. The default profile is `2025-06-18`.
+  [Migration](guides/migration.md#opt-in-to-stateless-mcp)
+
+- MCP startup names the tool and schema field for invalid publication.
+  Correct malformed `x-mcp-header` declarations before startup. The
+  corrected Plug router example compiles with Plug 1.20.
   [Migration](guides/migration.md#opt-in-to-stateless-mcp)
 
 - The default MCP tools server uses JSON-RPC `-32004` for unconfirmed effects.
@@ -671,6 +680,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- Inline PostgreSQL descriptors return
+  `{:error, {:store_option_required, :segments, true}}` for a segmented
+  body. Enable segments on all replicas and verify a segmented round trip.
+  When adding Oban to an existing build, recompile ExAgent with
+  `mix deps.compile exagent --force`.
+  [Migration](guides/migration.md#optional-postgresql-segments)
+
 - PostgreSQL can reuse immutable fragments of large C7 records and snapshots.
   Apply optional Store migration 3, then enable `segments: true` on the
   Store and on durable Job workers sharing the table. The Store reads
@@ -816,6 +832,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   fresh `EXAGENT_DEMO_DIR`: directories from the earlier demo are refused.
 
 ### Generated chat and evaluation
+
+- An Eval OTLP callback explicitly acknowledges dispatch with `:ok`.
+  A raw transport reply such as `{:ok, %Req.Response{status: 503}}` emits
+  `:delivery_unconfirmed`. A durable export keeps its reservation.
+  [Migration](guides/migration.md#durable-evaluation-exports)
+- A chat cursor gap recovers the transcript and current owner state.
+  A host can record observed root terminals by request ID for later lookup.
+  [Demand reads](guides/runtime-and-events.md#read-conversation-events-on-demand)
 
 - `ExAgent.Eval.Online` samples acknowledged run, Server, Session and C7
   terminals with existing evaluators. The scoped queue bounds admission and

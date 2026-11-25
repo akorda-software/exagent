@@ -90,7 +90,10 @@ defmodule ExAgent.EvalOnlineDurableTest do
     opts =
       Keyword.merge(options(ctx),
         store: store,
-        otel: fn body -> send(owner, {:otlp, log_id(body)}) end
+        otel: fn body ->
+          send(owner, {:otlp, log_id(body)})
+          :ok
+        end
       )
 
     agent = ExAgent.new(model: %Test{label: "private-target-output"})
@@ -242,6 +245,36 @@ defmodule ExAgent.EvalOnlineDurableTest do
                assert {:ok, ^id} = Durable.start(ctx.jobs, id, definition, "legacy prompt")
                :done
              end)
+  end
+
+  test "a raw transport reply cannot acknowledge a durable export", ctx do
+    owner = self()
+
+    opts =
+      Keyword.put(options(ctx), :otel, fn body ->
+        send(owner, {:exporting, log_id(body)})
+        {:ok, %{status: 503}}
+      end)
+
+    agent = ExAgent.new(model: %Test{label: "confirmed"})
+    terminal = {:run, ExAgent.run(agent, "task")}
+    collector = start_supervised!({Online, opts}, id: :first)
+
+    assert {:ok, :enqueued} =
+             Online.offer(Online.handle(collector), terminal, content: %{output: "ok"})
+
+    assert [[%{"job_id" => job}]] = admitted(ctx.namespace)
+    assert %{success: 1} = Oban.drain_queue(@oban, queue: :exagent_eval_test)
+    assert_receive {:result, %{id: id, score: 1.0}}, 3_000
+    assert_receive {:exporting, ^id}
+    assert_receive {:discard, %{reason: :delivery_unconfirmed}}
+    assert export_state(ctx.jobs, job) == "sending"
+
+    restarted = start_supervised!({Online, opts}, id: :restarted)
+    assert {:ok, :enqueued} = Online.offer(Online.handle(restarted), terminal)
+    await_seen(restarted)
+    refute_received {:result, _}
+    refute_received {:exporting, _}
   end
 
   defp start_oban do

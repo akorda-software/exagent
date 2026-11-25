@@ -7,6 +7,7 @@ defmodule ExAgent.EvalOnlineTest do
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test
   alias ExAgent.Session.Participant
+  alias ExAgent.Test.DocumentationSnippet
   alias ExAgent.Test.NativeOTLPReceiver, as: Receiver
 
   @result [:exagent, :eval, :online, :result]
@@ -157,7 +158,12 @@ defmodule ExAgent.EvalOnlineTest do
     owner = self()
 
     {_, other} =
-      queue("other-" <> scope, evaluator, otel: fn logs -> send(owner, {:other, logs}) end)
+      queue("other-" <> scope, evaluator,
+        otel: fn logs ->
+          send(owner, {:other, logs})
+          :ok
+        end
+      )
 
     assert {:ok, :enqueued} = Online.offer(other, {:run, outcome})
     assert_receive {:other, logs}
@@ -169,7 +175,12 @@ defmodule ExAgent.EvalOnlineTest do
     owner = self()
 
     {_, queue} =
-      queue(scope, judge("VERDICT: PASS"), otel: fn log -> send(owner, {:otel, log}) end)
+      queue(scope, judge("VERDICT: PASS"),
+        otel: fn log ->
+          send(owner, {:otel, log})
+          :ok
+        end
+      )
 
     assert {:ok, :enqueued} =
              Online.offer(queue, {:run, run()},
@@ -274,9 +285,6 @@ defmodule ExAgent.EvalOnlineTest do
     url = "http://127.0.0.1:#{Receiver.port(receiver)}/v1/logs"
     evaluator = Eval.tool_called("lookup", times: 1, status: :succeeded)
 
-    {_, queue} =
-      queue(scope, evaluator, otel: fn logs -> Req.post!(url, json: logs, retry: false) end)
-
     server = start_supervised!({Server, agent: tool_agent(self()), namespace: scope})
 
     assert {:ok, %ExAgent.Result{run_id: run_id, output: "target-private-answer"}} =
@@ -291,12 +299,20 @@ defmodule ExAgent.EvalOnlineTest do
     span = :otel_tracer.from_remote_span(257, 127, 1)
     token = :otel_ctx.attach(:otel_tracer.set_current_span(%{}, span))
 
-    try do
-      assert {:ok, :enqueued} =
-               Online.offer(queue, {:server, terminal}, tools: {:complete, evidence})
-    after
-      :otel_ctx.detach(token)
-    end
+    {export_logs, trace_context} =
+      try do
+        documented_exporter(url)
+      after
+        :otel_ctx.detach(token)
+      end
+
+    {_, queue} = queue(scope, evaluator, otel: export_logs)
+
+    assert {:ok, :enqueued} =
+             Online.offer(queue, {:server, terminal},
+               tools: {:complete, evidence},
+               trace_context: trace_context
+             )
 
     assert_receive {:result,
                     %{
@@ -323,6 +339,42 @@ defmodule ExAgent.EvalOnlineTest do
     refute body =~ "target-private"
     refute inspect(result) =~ "target-private"
     refute_receive :target_effect
+    refute_received {:discard, _}
+  end
+
+  test "the documented OTLP callback reports a 503 as unconfirmed", %{scope: scope} do
+    {:ok, receiver} = Receiver.start_link()
+    {export_logs, _} = documented_exporter("http://127.0.0.1:#{Receiver.port(receiver)}/v1/logs")
+    owner = self()
+
+    exporter = fn request ->
+      reply = export_logs.(request)
+      send(owner, {:export_reply, reply})
+      reply
+    end
+
+    {_, queue} =
+      queue(scope, Eval.evaluator("finished", &(&1.result.status == :succeeded)), otel: exporter)
+
+    terminal = {:run, run()}
+    assert {:ok, :enqueued} = Online.offer(queue, terminal)
+    assert_receive {:result, %{score: 1.0}}
+    assert_receive {:native_otlp_request, ^receiver, handler, %{method: :POST, path: "/v1/logs"}}
+    Receiver.reply(handler, 503, "{}")
+
+    assert_receive {:export_reply, {:error, {:collector_http_status, 503}}}
+    assert_receive {:discard, %{reason: :delivery_unconfirmed}}
+    assert {:ok, :duplicate} = Online.offer(queue, terminal)
+  end
+
+  defp documented_exporter(url) do
+    snippet = DocumentationSnippet.block("docs/guides/testing.md", "### Export evaluation logs")
+
+    {{trace_context, bindings}, diagnostics} =
+      Code.with_diagnostics(fn -> DocumentationSnippet.eval(snippet, url: url) end)
+
+    assert diagnostics == []
+    {Keyword.fetch!(bindings, :export_logs), trace_context}
   end
 
   test "rejects a Server checkpoint failure and accepts a confirmed stream terminal", %{

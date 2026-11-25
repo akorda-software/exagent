@@ -646,9 +646,17 @@ returns `{:error, {:cursor_expired, current}}`. Read
 `Server.history_page(server, projection: :chat, include_draft: true)` and
 continue from that page's `event_cursor`. The snapshot includes the active
 unguarded root draft up to 1 MiB, even when some deltas have expired. The
-draft is provisional and becomes `:omitted` if it exceeds the limit. A terminal can be
-recovered as visible history and owner status. Individual event envelopes are
-available only while buffered.
+draft is provisional and becomes `:omitted` if it exceeds the limit. The
+page recovers the visible transcript and current owner status. An idle owner
+can follow a failed turn with an expired terminal. Event replay can recover
+terminal envelopes and their failure reasons only while they remain buffered.
+
+If you need to look up a turn later, assign its `:request_id` at submission.
+In a host worker, save a display-safe summary of the confirmed `Server.chat/3`
+reply in your application database. For async turns, save the observed root
+terminal from a host event consumer as it arrives. Use the authenticated scope,
+conversation ID and request ID as the upsert key. A missed event or lost
+reply leaves the per-request outcome unknown until you reconcile it.
 
 Query `Server.pending/1` for current approval requests and `Server.receipt/2`
 with any unresolved admission key. For a Jobs notification, obtain the key

@@ -673,15 +673,36 @@ missed. An exact count needs sufficient evidence. The C7 journal supplies
 confirmed effects as partial evidence. Argument predicates and workflow steps
 are available in the offline evaluator.
 
+### Export evaluation logs
+
 To export the event as an OTLP log, configure the queue's `:otel` callback.
 It receives an OTLP/HTTP JSON request body containing `gen_ai.evaluation.result`.
-For example, post it to the host's Collector logs endpoint with
-`Req.post(url, json: request, retry: false, receive_timeout: 1_000)`.
-The body includes the captured trace and span IDs when available. Pass
-`trace_context: OpenTelemetry.capture_context()` from the evaluated operation
-if the consumer runs in a different process. For a provider completion ID
+Use your Collector's logs endpoint as `url`.
+
+```elixir
+alias ExAgent.Observability.OpenTelemetry
+
+export_logs = fn request ->
+  case Req.post(url, json: request, retry: false, redirect: false, receive_timeout: 1_000) do
+    {:ok, %{status: status}} when status in 200..299 -> :ok
+    {:ok, %{status: status}} -> {:error, {:collector_http_status, status}}
+    {:error, _} = error -> error
+  end
+end
+
+trace_context = OpenTelemetry.capture_context()
+```
+
+Start the queue with `otel: export_logs`. Capture the context inside the
+evaluated operation and pass `trace_context: trace_context` to `offer/3`
+when the consumer runs in a different process. The body includes trace and
+span IDs when available. For a provider completion ID
 the host has authorized for export, pass `:response_id`. The result contains
 the evaluator and version, score or error, safe tool evidence and grading usage.
+
+The callback must return `:ok` to acknowledge dispatch. Adapt the transport's
+reply inside the callback. An error or any other return emits a discard with
+reason `:delivery_unconfirmed`. The grade's telemetry can still be present.
 [GenAI event specification](https://github.com/open-telemetry/semantic-conventions-genai/blob/371eb36a5258cfef7d80328755d5ef65251c2145/docs/gen-ai/gen-ai-events.md#event-gen_aievaluationresult)
 
 ### Deliver grading with Jobs.Durable
@@ -711,10 +732,9 @@ and the OTLP attribute `exagent.evaluation.id`. A committed claim in the job
 row gives one queue permission to emit both signals. Later offers skip the
 export even across restarts or competing queues.
 
-The job records `result_export = 'dispatched'` after telemetry and the optional
-OTLP callback finish successfully. Return `{:error, reason}` from the callback
-if it cannot confirm dispatch. A failure or interruption can leave the job in
-`sending` with telemetry or OTLP incomplete. The durable claim prevents
+The job records `result_export = 'dispatched'` after telemetry and an
+optional exporter acknowledgement of `:ok`. A failure or interruption can
+leave the job in `sending` with telemetry or OTLP incomplete. The durable claim prevents
 automatic replay. The host's exporter owns Collector acceptance. Failures
 before a settled grade or during export emit an online discard with reason
 `:job_failed` or `:delivery_unconfirmed`.

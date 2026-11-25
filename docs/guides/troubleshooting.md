@@ -43,6 +43,8 @@ snapshot and header columns through the running Repo. A Store with
 reference. These checks read only the schema. Apply the DDL for
 [snapshot headers](migration.md#postgresql-snapshot-headers) and, for that
 configuration, [segments](migration.md#optional-postgresql-segments).
+When enabling segments across replicas, run the round-trip check in the
+[migration guide](migration.md#optional-postgresql-segments).
 No model requests are made. Credential checks inspect environment presence.
 
 For CI, compile the consumer first and run `mix exagent.doctor --json`.

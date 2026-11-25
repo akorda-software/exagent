@@ -191,7 +191,9 @@ defmodule ExAgent.Store.Postgres.Segments do
   end
 
   def decode([bytes, digest]) when is_binary(bytes) and is_binary(digest) do
-    if :crypto.hash(:sha256, bytes) == digest, do: {:ok, bytes}, else: {:error, :invalid_record}
+    if not manifest?(bytes) and :crypto.hash(:sha256, bytes) == digest,
+      do: {:ok, bytes},
+      else: {:error, :invalid_record}
   end
 
   def decode(_), do: {:error, :invalid_record}
@@ -200,7 +202,7 @@ defmodule ExAgent.Store.Postgres.Segments do
 
   def head({:snapshot, id, revision}) do
     # Schema v2 projects the snapshot header directly from the root row. The
-    # version deliberately fails the portable snapshot codec on inline readers.
+    # reserved marker distinguishes the root from a portable snapshot.
     encode_head(%{"agent_id" => id, "revision" => revision, "version" => 0})
   end
 

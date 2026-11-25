@@ -43,21 +43,11 @@ defmodule ExAgent.MCP.ModernHTTPTest do
         end
       )
 
-    invalid =
-      Tool.new(
-        name: "invalid",
-        parameters_json_schema: %{
-          type: "object",
-          properties: %{invalid: %{type: "number", "x-mcp-header": "Invalid"}}
-        },
-        call: fn _, _ -> send(owner, :invalid_invoked) end
-      )
-
     opts = [
       max_calls_per_minute: 1,
       page_size: 1,
       elicitation: true,
-      tools: [echo, %{echo | name: "approve", requires_approval: true}, invalid],
+      tools: [echo, %{echo | name: "approve", requires_approval: true}],
       resources: [%{name: "Note", uri: "memo:note", text: "offline"}],
       prompts: [%{name: "visión", messages: [%{role: "user", text: "Review."}]}]
     ]
@@ -68,6 +58,26 @@ defmodule ExAgent.MCP.ModernHTTPTest do
       end
 
     %{replicas: replicas, configs: Enum.map(replicas, &plug_options/1)}
+  end
+
+  test "a malformed param header declaration identifies the tool before starting a catalogue" do
+    for {property, reason} <- [
+          {%{"type" => "string", "x-mcp-header" => true}, "nonempty HTTP token suffix"},
+          {%{"type" => "number", "x-mcp-header" => "order"}, "string, integer or boolean"},
+          {%{"type" => "array", "items" => %{"type" => "integer", "x-mcp-header" => "order"}},
+           "property reached through properties"}
+        ] do
+      tool =
+        Tool.new(
+          name: "order_total",
+          parameters_json_schema: %{"type" => "object", "properties" => %{"order" => property}},
+          call: fn _, _ -> flunk("startup must not dispatch the tool") end
+        )
+
+      error = assert_raise ArgumentError, fn -> Server.start_link(tools: [tool]) end
+      assert error.message =~ ~s(x-mcp-header in tool "order_total")
+      assert error.message =~ reason
+    end
   end
 
   test "authenticates each POST across replicas without a handshake or session", context do

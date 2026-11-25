@@ -233,6 +233,18 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
              Continuation.decide(segmented, request, :approve, opts)
 
     assert length(fragments(c, key(namespace, :agent, "tree"))) > 1
+    wrong_layout = {:error, {:store_option_required, :segments, true}}
+    assert ^wrong_layout = Store.load_record(inline, :agent, "tree")
+    assert ^wrong_layout = Store.scan_records(inline)
+
+    assert ^wrong_layout =
+             Store.transition(
+               inline,
+               :agent,
+               "tree",
+               approved["revision"],
+               Fixture.command("cancel")
+             )
 
     {agent, config} = Published.tree(self(), segmented)
 
@@ -273,6 +285,14 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     assert {:ok, ^successor} = Store.load_agent_snapshot(a, "chat")
     assert {:ok, [^successor]} = Store.list_agent_snapshots(a)
     assert {:ok, %{items: [%{agent_id: "chat", revision: 1}]}} = Store.list_agent_headers(a)
+
+    inline = Store.scoped(c.inline, "a")
+    wrong_layout = {:error, {:store_option_required, :segments, true}}
+    assert {:ok, %{items: [%{agent_id: "chat", revision: 1}]}} = Store.list_agent_headers(inline)
+    assert ^wrong_layout = Store.load_agent_snapshot(inline, "chat")
+    assert ^wrong_layout = Store.list_agent_snapshots(inline)
+    assert ^wrong_layout = Store.save_agent_snapshot(inline, successor)
+    assert ^wrong_layout = Store.delete_agent_snapshot(inline, "chat")
 
     for stmt <- Store.Postgres.migration_sql(:down, version: 3, table: c.table) do
       assert {:error, %Postgrex.Error{}} = TestRepo.query(stmt, [], log: false)
@@ -374,6 +394,9 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
 
     assert :ok = Store.save_session_snapshot(c.segmented, snapshot)
     assert {:ok, ^snapshot} = Store.load_session_snapshot(c.segmented, "table")
+
+    assert {:error, {:store_option_required, :segments, true}} =
+             Store.load_session_snapshot(c.inline, "table")
 
     assert :ok =
              Store.save_session_snapshot(c.segmented, %{

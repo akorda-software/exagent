@@ -633,10 +633,18 @@ defmodule ExAgent.MCP.ServerTest do
           [tools: [], max_calls: 0],
           [tools: [], max_calls_per_minute: 0],
           [tools: [], unknown: 1],
-          [tools: [:bad]],
-          [tools: [tool("bad", fn _ -> nil end, result_schema: %{type: "array"})]]
+          [tools: [:bad]]
         ] do
       assert_raise ArgumentError, fn -> Server.start_link(opts) end
+    end
+  end
+
+  test "a non-object result schema identifies the tool and requirement before startup" do
+    scalar = tool("scalar_total", fn _ -> 42 end, result_schema: %{type: "integer"})
+    assert {:ok, 42} = Tool.validate_result(scalar, 42)
+
+    assert_raise ArgumentError, ~r/tool "scalar_total".*result_schema.*type "object"/, fn ->
+      Server.start_link(tools: [scalar])
     end
   end
 end

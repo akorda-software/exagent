@@ -1204,7 +1204,7 @@ defmodule ExAgent.MCP.Client do
 
           {name, tool, routing}
 
-        :error ->
+        {:error, _} ->
           {name, nil, :invalid}
       end
     end)

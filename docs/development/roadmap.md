@@ -13,6 +13,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Cuarto ensayo de adopción (ola 13).** El Store identifica un descriptor
+  inline ante un cuerpo segmentado. El procedimiento comprueba escritura
+  y lectura por réplica. MCP muestra el nombre y la causa al rechazar
+  esquemas y rutas inválidas. La sonda compila el montaje de la guía con
+  Plug 1.20.4. Eval exige `:ok` y la receta verifica HTTP 200 y 503 por
+  loopback. PostgreSQL 17.4 verifica el descriptor y el acuse durable sin
+  reenvío. Las guías aclaran cursores expirados, recompilación con Oban,
+  retención de IDs de Sandbox y guardas de destinos. Un Collector real
+  queda pendiente. [Migración](../guides/migration.md#upgrade-from-2x-to-30)
+
 - **Traspaso persistido (ola 13).** Frame3 confirma catálogo, destino,
   argumentos y evidencia del lote en el mismo CAS. Siguen el mismo run
   la aprobación en Server y Jobs, el ledger y las imágenes autorizadas.

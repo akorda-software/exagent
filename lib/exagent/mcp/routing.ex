@@ -107,28 +107,36 @@ defmodule ExAgent.MCP.Routing do
     Enum.reduce_while(children, {:ok, acc}, fn child, {:ok, acc} ->
       case visit.(child, acc) do
         {:ok, _} = next -> {:cont, next}
-        :error -> {:halt, :error}
+        {:error, _} = error -> {:halt, error}
       end
     end)
   end
 
-  defp declaration(%{@annotation => value, "type" => type}, [_ | _] = path, acc)
-       when is_binary(value) and type in ["integer", "string", "boolean"] do
-    if Regex.match?(~r/\A[!#$%&'*+.^_\x60|~0-9A-Za-z-]+\z/, value) do
-      name = @param <> String.downcase(value)
+  defp declaration(%{@annotation => suffix} = schema, path, acc) do
+    type = schema["type"]
 
-      if Map.has_key?(acc, name),
-        do: :error,
-        else: {:ok, Map.put(acc, name, {type, Enum.reverse(path)})}
-    else
-      :error
+    cond do
+      path in [nil, []] ->
+        {:error, "place the annotation on a property reached through properties"}
+
+      type not in ["integer", "string", "boolean"] ->
+        {:error, "the property type must be string, integer or boolean"}
+
+      not (is_binary(suffix) and Regex.match?(~r/\A[!#$%&'*+.^_\x60|~0-9A-Za-z-]+\z/, suffix)) ->
+        {:error, "the annotation value must be a nonempty HTTP token suffix"}
+
+      true ->
+        name = @param <> String.downcase(suffix)
+
+        if Map.has_key?(acc, name),
+          do: {:error, "header names must be unique regardless of case"},
+          else: {:ok, Map.put(acc, name, {type, Enum.reverse(path)})}
     end
   end
 
-  defp declaration(%{@annotation => _}, _, _), do: :error
   defp declaration(_, _, acc), do: {:ok, acc}
 
-  def check_parameters(headers, args, {:ok, declarations}) do
+  def check_parameters(headers, args, declarations) do
     with {:ok, expected} <- parameters(declarations, args),
          true <- map_size(expected) == map_size(headers),
          true <- Enum.all?(expected, &parameter_matches?(&1, headers)) do
@@ -137,8 +145,6 @@ defmodule ExAgent.MCP.Routing do
       _ -> :header_mismatch
     end
   end
-
-  def check_parameters(_, _, :error), do: :header_mismatch
 
   defp parameters(declarations, args) do
     Enum.reduce_while(declarations, {:ok, %{}}, fn {header, {type, path}}, {:ok, acc} ->

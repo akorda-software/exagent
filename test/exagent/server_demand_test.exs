@@ -235,6 +235,31 @@ defmodule ExAgent.ServerDemandTest do
            } = List.last(events)
   end
 
+  test "a gap recovers conversation state after a failed turn without its terminal" do
+    failed = Message.new_response([%Part.Text{content: "Partial answer"}], finish_reason: :length)
+    server = server(%Test{script: [failed, "Second answer"]}, event_buffer: [max_events: 3])
+    assert :ok = Server.attach(server, self(), delivery: :demand)
+    assert {:ok, %{event_cursor: cursor}} = Server.history_page(server)
+
+    assert {:error, %ExAgent.RunError{reason: {:incomplete_response, :length}}} =
+             Server.chat(server, "First request", request_id: "first")
+
+    assert {:ok, _} = Server.chat(server, "Second request", request_id: "second")
+    assert_receive {:exagent_events_ready, ^server, notice}
+    assert {:error, {:cursor_expired, head}} = Server.events_since(server, cursor, ack: notice)
+
+    assert {:ok,
+            %{
+              status: :idle,
+              draft: nil,
+              items: ["First request", "Second request", "Second answer"],
+              event_cursor: ^head
+            }} = Server.history_page(server, projection: :chat, include_draft: true)
+
+    assert {:ok, %{items: latest}} = Server.events_since(server, nil)
+    refute Enum.any?(latest, &match?(%Event{request_id: "first", type: :run_failed}, &1))
+  end
+
   test "an event too large for the requested batch is never silently consumed" do
     server = server(%Test{})
     assert :ok = Server.attach(server, self(), delivery: :demand)

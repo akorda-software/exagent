@@ -39,6 +39,10 @@ children = [{Server, name: MyApp.MCP, tools: [echo, chat]}]
 {:ok, supervisor} = Supervisor.start_link(children, strategy: :one_for_one)
 ```
 
+An exported `:result_schema` must declare `"type": "object"` at its root.
+Wrap scalar and array results in an object. A startup error names the tool
+and the invalid schema field.
+
 An exported agent can share a provider quota with local runs by setting
 `:rate_limiter` on its definition. Function tools use the endpoint's own
 admission policy. See [provider quotas](models-and-limits.md#share-a-provider-quota-across-runs).
@@ -55,22 +59,33 @@ defmodule MyApp.MCPEndpoint do
       server: MyApp.MCP,
       origins: ["https://app.example"],
       max_body_bytes: 1_048_576,
-      authorize: fn conn ->
-        case conn.assigns[:verified_principal_id] do
-          id when is_binary(id) and id != "" -> {:ok, id}
-          _ -> {:error, :unauthenticated}
-        end
-      end
+      authorize: &__MODULE__.authorize/1
     )
+  end
+
+  def authorize(conn) do
+    case conn.assigns[:verified_principal_id] do
+      id when is_binary(id) and id != "" -> {:ok, id}
+      _ -> {:error, :unauthenticated}
+    end
   end
 
   defdelegate call(conn, opts), to: ExAgent.MCP.Server.Plug
 end
+
+defmodule MyApp.MCPRouter do
+  use Plug.Router
+
+  plug :match
+  plug :dispatch
+
+  forward "/mcp", to: MyApp.MCPEndpoint
+end
 ```
 
-In a Plug router, use `forward "/mcp", to: MyApp.MCPEndpoint`. The host owns
-the listener, TLS and authentication. Missing credentials return 401. The
-default Origin allowlist is empty. An absent Origin is accepted after
+Plug can embed the public function capture when compiling `forward`. The
+host owns the listener, TLS and authentication. Missing credentials return 401.
+The default Origin allowlist is empty. An absent Origin is accepted after
 authentication, and a present Origin must match an allowed origin exactly.
 
 In Phoenix, move the endpoint's `Plug.Parsers` into the router pipelines
@@ -122,8 +137,7 @@ JSON-RPC parse error (`-32700`).
   `:max_payload_bytes` in Erlang external-term bytes. A descriptor that
   cannot fit on its own with a small integer ID raises at startup. A longer
   request ID can leave too little room for one descriptor and receive
-  `-32602`. Use a shorter ID for that page. An exported `:result_schema`
-  requires an explicit object type. A success emits the validated JSON
+  `-32602`. Use a shorter ID for that page. A structured success emits the validated JSON
   object in `structuredContent` and its JSON encoding as text. Schema-free
   tools emit text. `before_tool_call` runs before JSV validates the effective
   arguments and `:permissions` authorizes the call. The server runs result
@@ -245,10 +259,32 @@ Every POST carries its protocol version and client capabilities in `params._meta
 The Plug derives the actor from `:authorize` on every request and checks the
 Origin. The host owns token validation, OAuth discovery and any challenges.
 The Plug checks `Mcp-Method`, `Mcp-Name`, `MCP-Protocol-Version` and
-`Mcp-Param-*` against the JSON body before dispatch. A schema can declare
-parameter headers with `x-mcp-header`. Use only routing values meant to be
-visible at the HTTP layer. Discovery and catalogue reads use private cache hints
-with a TTL of zero. [July Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+`Mcp-Param-*` against the JSON body before dispatch. Discovery and catalogue
+reads use private cache hints with a TTL of zero.
+[July Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+
+Declare a routing header in the tool's `parameters_json_schema`.
+
+```elixir
+%{
+  "type" => "object",
+  "properties" => %{
+    "order" => %{"type" => "string", "x-mcp-header" => "order"}
+  },
+  "required" => ["order"]
+}
+```
+
+The value `"order"` declares `Mcp-Param-Order` for the `order` argument.
+Use a nonempty HTTP token as the suffix. Each suffix must be unique within the
+tool, ignoring case. Place the annotation on a `string`, `integer` or `boolean`
+property reached through `properties`, including nested objects. Use only
+values meant to be visible at the HTTP layer.
+
+A malformed declaration raises at server startup with the tool name and
+cause. This catches typos such as `"x-mcp-header" => true` before a replica
+serves its catalogue. The ExAgent client omits tools with invalid routing
+declarations from remote July catalogues because it cannot route those calls.
 
 The server provides JSON responses for tools, resources and prompts. The
 client can also receive request-scoped SSE from a peer. Closing such an

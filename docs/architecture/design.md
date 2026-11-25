@@ -418,6 +418,9 @@ ejecución y conserva texto o una imagen por separado. Frame 3 exige
 conciliar el mismo ID para certificar un efecto incierto. Las operaciones
 de ejecución y admisión no ofrecen un segundo intento. El adaptador local
 retiene resultados en memoria con caducidad y límite de registros.
+La reserva rechaza el mismo ID mientras el adaptador conserve su registro.
+El host genera un ID nuevo por operación. Destrucción, expulsión, caducidad
+o reinicio pueden liberar el ID local.
 [Guía de aislamiento](../guides/tools-and-output.md#run-code-in-an-isolated-sandbox)
 
 **Responsabilidad.** Definir las herramientas que el modelo puede invocar (esquema JSON, validación
@@ -1081,6 +1084,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     y el recibo de admisión si corresponde. El cursor de la página incluye
     un borrador raíz optativo en curso de hasta 1 MiB, mientras vive el dueño
     y permite texto provisional. Las partes `JobNotice` se leen en `:chat`.
+    El transcript y el estado del dueño no restituyen un terminal expulsado.
+    Para consultar cada solicitud, el host guarda el resultado observado por
+    ámbito, conversación y `request_id`.
 - *Topics.* Con namespace nil: `"exagent:agent:<id>"` y `"exagent:session:<id>"`. Con namespace:
   `"exagent:<kind>:exagent.scope.v1:" <> b64url(JSON [ns, kind, id])`. Construirlos con `Event.agent_topic/2` y `session_topic/2`.
 - *PubSub.* El behaviour exige `broadcast/3` y `subscribe/2`; `unsubscribe/2` es opcional. Un fallo del callback
@@ -1477,6 +1483,9 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
   La migración v3 comprueba los tipos de columnas preexistentes bajo
   bloqueo de tabla. Para snapshots inline y segmentados, el mismo lector
   JSON coteja la revisión bajo bloqueo de fila y admite NUL escapado.
+  El descriptor inline detecta el manifiesto antes del códec y devuelve
+  `{:store_option_required, :segments, true}`. Doctor comprueba DDL. El
+  ensayo de despliegue escribe un documento segmentado y lo lee por réplica.
 - Writer efímero enlazado a la raíz que desaparece mientras espera al humano — el callback `ask` bloqueado no sobrevive a una VM nueva.
 - `decide` solo persiste datos; reanudar es otro paso (`resume` o un job) — permite encolar en la misma transacción SQL que la decisión.
 - Bandeja `pending/2` + `decide(request)`/`supply_result(call)`, con binding por item y no por revisión — evita que cada consumidor reconstruya la identidad desde el JSON persistido y permite decidir un lote leído una vez.
@@ -1712,6 +1721,8 @@ El resultado confirmado alimenta
 `gen_ai.evaluation.result`. La correlación conserva solo IDs del span.
 La fila del job confirma una sola reserva de exportación por ID estable.
 La cola que la obtiene emite ambas señales y confirma el despacho local.
+El callback OTLP confirma su transporte con `:ok`. La cola emite
+`:delivery_unconfirmed` ante otros retornos, fallo o interrupción.
 Un fallo intermedio puede dejar una reserva sin despacho completo.
 Una nueva oferta conserva esa reserva y evita repetir el envío.
 
@@ -1874,6 +1885,10 @@ permisos y continuación.
   - Un valor de opción inválido (también `:continuation_binding`) lanza `ArgumentError` en el llamante con la clave, en ambos transportes. `start_link` solo devuelve errores de ejecución: `{:stdio_spawn_failed, r}`, el fallo del handshake y `:mcp_protocol_binding_mismatch`.
   - Revisión por defecto `2025-06-18`. Stdio sin binding acepta también `2025-03-26` y `2024-11-05`. Ambos transportes validan `initialize` en el perfil por defecto (`capabilities` objeto y `serverInfo` con `name` y `version` texto). Un resultado inválido da `:invalid_initialize` y una revisión incompatible da `:unsupported_protocol_version`. Con binding, stdio pide y exige la revisión fijada. Para restaurar un registro 2.x, usar `"2024-11-05"` en el binding.
   - En HTTP, `protocol_version: "2026-07-28"` fija la revisión tras comprobar `server/discover`. El Plug puede servirla en otra ruta. Cada POST lleva versión y capacidades en `_meta`. El actor sale del autorizador. Las cabeceras estándar y las declaradas con `x-mcp-header` se cotejan con el cuerpo antes de ejecutar. El servidor responde con JSON y el cliente también acepta SSE de petición. Los límites de concurrencia se aplican por réplica.
+  - Un `result_schema` publicado exige tipo raíz objeto. El arranque de
+    Server señala la tool y el campo de esquema inválido. También rechaza
+    rutas `x-mcp-header` inválidas en el catálogo compartido. El cliente
+    omite las tools con rutas inválidas de catálogos remotos de julio.
 - `tools/1` sigue `nextCursor` hasta 32 páginas; en HTTP, `max_tools` (256) acota el catálogo total. Errores: `:invalid_tools`, `:discovery_limit` y `:session_invalidated`. Nunca devuelve un catálogo truncado.
 - `Client` es la interfaz pública de ambos transportes. `call_tool/3` realiza IO directo y devuelve texto, contenido multimodal o un error. `reconnect/1` repite el intercambio inicial del perfil HTTP y `close/1` envía un DELETE acotado si hay sesión.
 - Un PID o nombre ausente devuelve `:unavailable`. Un comando que pierde el acuse devuelve `:result_unconfirmed`, o `{:result_unconfirmed, causa}` con diagnóstico. La tool devuelve `{:unknown, causa}`. El código remoto confirmado `-32004` conserva la forma JSON-RPC directa y la tool lo traduce a `{:unknown, :result_unconfirmed}`. Una tool del host que propaga el error directo también deja el efecto incierto. Ningún comando se reenvía automáticamente.
@@ -1986,6 +2001,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Descriptores de lectura PostgreSQL v3 (adopción ola 13)
+
+- **Problema.** Un lector inline pasaba un manifiesto v3 al códec y recibía `{:unsupported_snapshot_version, 0}`. Doctor podía confirmar el DDL con ese descriptor.
+- **Decisión.** Reconocer el manifiesto en el Store. Devolver `{:error, {:store_option_required, :segments, true}}` en lecturas de cuerpo y accesos bajo bloqueo.
+- **Alternativas.** Leer fragmentos automáticamente haría que el descriptor inline dependiera del esquema v3. La comprobación de DDL no valida los descriptores desplegados por réplica.
+- **Impacto y migración.** Activar `segments: true` en todos los lectores y escritores afectados. Verificar una escritura segmentada y la lectura de su cuerpo por réplica. Las cabeceras siguen disponibles sin leer cuerpos. Se conservan los formatos persistidos.
+- **Evidencia.** `postgres_segments_test.exs` verifica lectura, listados, mutaciones, cabeceras, C7 publicado y restauración con ambos descriptores.
+
+### 2026-11-25 — Diagnóstico de publicación MCP (adopción ola 13)
+
+- **Problema.** Publicar un resultado escalar daba un error genérico. Una ruta de cabecera inválida ocultaba la tool en el catálogo de julio.
+- **Decisión.** Identificar la tool y el esquema inválido. Rechazar las declaraciones de ruta inválidas al arrancar el catálogo compartido.
+- **Alternativas.** Validar solo en cada Plug requeriría conocer el catálogo activo durante `init/1`. Con el filtro de publicación una errata simulaba una tool ausente.
+- **Impacto y migración.** Corregir las anotaciones `x-mcp-header` de los catálogos existentes. Publicar resultados con raíz de objeto explícita. Los clientes siguen rechazando llamadas con rutas inválidas procedentes de otros servidores.
+- **Evidencia.** `server_test.exs` cubre el escalar. `modern_http_test.exs` comprueba diagnósticos de arranque, dos réplicas, cotejo de cabeceras y el catálogo remoto. La sonda de documentación compila el `forward` real.
+
+### 2026-11-25 — Acuse explícito para Eval OTLP (adopción ola 13)
+
+- **Problema.** Un `{:ok, response}` de Req con HTTP 503 marcaba la exportación como despachada.
+- **Decisión.** El callback del host devuelve `:ok` para confirmar el despacho o `{:error, reason}`. Un retorno sin acuse emite `:delivery_unconfirmed`. Una reserva durable se conserva.
+- **Alternativas.** Interpretar un mapa de estado HTTP acoplaría el callback al transporte y dejaría ambiguos otros acuses. El host conoce su criterio de confirmación.
+- **Impacto y migración.** Traducir la respuesta del transporte a un acuse explícito. El job y su reserva conservan su formato.
+- **Evidencia.** `eval_online_test.exs` ejecuta la receta con HTTP 200 y 503 por loopback. `eval_online_durable_test.exs` comprueba `sending` ante un retorno sin acuse y ausencia de reenvío.
 
 ### 2026-11-25 — Acuses y proyecciones verificadas tras el QA de la ola 12
 

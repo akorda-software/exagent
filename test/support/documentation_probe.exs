@@ -530,6 +530,26 @@ defmodule DocumentationProbe do
     clean!(diagnostics)
   end
 
+  test "MCP guide compiles the Plug forward and validates the routing schema" do
+    guide = "docs/guides/mcp.md"
+    {_, _, diagnostics} = evaluate(block(guide, "## Publish tools and agents", 2))
+    clean!(diagnostics)
+
+    router = Module.concat(MyApp, MCPRouter)
+    endpoint = Module.concat(MyApp, MCPEndpoint)
+    conn = Plug.Test.conn(:post, "/mcp")
+    assert router.call(conn, router.init([])).status == 401
+
+    assert endpoint.authorize(Plug.Conn.assign(conn, :verified_principal_id, "support")) ==
+             {:ok, "support"}
+
+    {schema, _, diagnostics} = evaluate(block(guide, "### Serve stateless HTTP across replicas"))
+    clean!(diagnostics)
+
+    assert {:ok, %{"mcp-param-order" => {"string", ["order"]}}} =
+             ExAgent.MCP.Routing.declarations(schema)
+  end
+
   test "testing guide requires a successful return for the selected order" do
     {completed, _, diagnostics} =
       evaluate(block("docs/guides/testing.md", "### Check that a tool completed"))

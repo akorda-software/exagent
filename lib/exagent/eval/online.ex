@@ -76,7 +76,8 @@ defmodule ExAgent.Eval.Online do
     to install the export marker for durable grades. See `ExAgent.Eval.Online.Durable`.
   * `:otel` optionally receives an OTLP/HTTP JSON logs request with
     the named evaluation event. The callback runs in a background task.
-    With durable delivery, return `{:error, reason}` for unconfirmed dispatch.
+    Return `:ok` after confirming dispatch and `{:error, reason}` otherwise.
+    Any other return also produces a `:delivery_unconfirmed` discard.
 
   `:name` accepts the same registrations as a GenServer. Use non-secret
   identifiers for the scope, evaluator and version.
@@ -327,9 +328,12 @@ defmodule ExAgent.Eval.Online do
             end
 
             case Scoring.timed(fn -> deliver_result(delivery, export) end, opts[:timeout_ms]) do
-              {:ok, :ok} -> :remember
-              _ when delivery == :memory -> :remember
-              _ -> discard(terminal, evaluator, version, :delivery_unconfirmed, opts[:timeout_ms])
+              {:ok, :ok} ->
+                :remember
+
+              _ ->
+                discard(terminal, evaluator, version, :delivery_unconfirmed, opts[:timeout_ms])
+                if delivery == :memory, do: :remember, else: :release
             end
         end
 

@@ -11,6 +11,10 @@ defmodule ExAgent.RunError do
   `:idempotency_expiry_out_of_range` or `:receipt_limit` directly at admission.
   The caller can query the original intent with `ExAgent.Server.receipt/2`.
 
+  A PostgreSQL Store error `{:store_option_required, :segments, true}` means
+  the operation reached a segmented record with an inline descriptor. Set
+  `segments: true` on that Store after applying migration 3.
+
   A guardrail decision has the reason `{:guardrail_tripped, name, stage, info}`.
   `name` identifies the policy and `info` is its optional bounded code.
   A malfunctioning check returns `{:capability_failed, ExAgent.Guardrail, stage, reason}`.

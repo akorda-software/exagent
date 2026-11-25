@@ -26,8 +26,9 @@ defmodule ExAgent.Eval.Online.Export do
     measurements = %{count: 1, duration: duration, system_time: System.system_time()}
     ExAgent.Telemetry.execute([:eval, :online, :result], measurements, event)
 
-    outcome = if export, do: export.(otlp(event))
-    if match?({:error, _}, outcome), do: {:error, :delivery_unconfirmed}, else: :ok
+    if is_nil(export) or export.(otlp(event)) == :ok,
+      do: :ok,
+      else: {:error, :delivery_unconfirmed}
   end
 
   def discard(sample, evaluator, version, reason) do

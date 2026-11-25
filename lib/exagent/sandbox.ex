@@ -1,12 +1,14 @@
 defmodule ExAgent.Sandbox do
   @moduledoc """
-  Opt-in tools for one execution per operation in a host-provided sandbox.
+  Opt-in tools for isolated execution in a host-provided sandbox.
 
   Bind a sandbox to an authenticated scope when constructing the agent.
   Generated tools use ordinary permissions, approval, result validation and
   retention. The model supplies code or an operation reference. The host
   chooses the backend, mounts, limits and optional background job store.
-  Isolation is the backend's responsibility.
+  Isolation is the backend's responsibility. Dispatch is single-use while
+  the backend retains the reservation or receipt. Generated tools assign
+  each new operation its own ID.
   """
 
   alias ExAgent.{Options, Tool}
@@ -118,8 +120,11 @@ defmodule ExAgent.Sandbox do
   @doc """
   Execute approved code under a single operation ID. This host entry point
   assumes the caller has already authorized both scope and code. IDs have
-  the form `tool-` followed by 64 lowercase hex digits. A continuation
-  supplies its existing effect ID. Use `read/2` to reconcile uncertainty.
+  the form `tool-` followed by 64 lowercase hex digits. Assign a fresh ID
+  to each operation. The local backend accepts a previously used ID after
+  destruction, eviction, expiry or restart removes its record. A continuation
+  supplies its existing effect ID for the first dispatch. Use `read/2`
+  with the original ID to reconcile uncertainty.
   """
   @spec execute(t(), String.t(), String.t()) ::
           {:ok, Backend.receipt()}

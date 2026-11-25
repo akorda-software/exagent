@@ -11,8 +11,9 @@ defmodule ExAgent.MCP.Server do
   deadline, payload limits and concurrency controls on its own replica.
 
   Export `ExAgent.Tool` function tools with `:tools`. Set a tool's
-  `:result_schema` to publish an object schema and return validated
-  `structuredContent` alongside JSON text. Supply `:capabilities` for before-
+  `:result_schema` with explicit `"type": "object"` to return validated
+  `structuredContent` alongside JSON text. Invalid `x-mcp-header` declarations
+  in the input schema raise at startup. Supply `:capabilities` for before-
   and after-tool hooks (including `ExAgent.Tool.OutputLimit`), `ExAgent.Guardrail`
   tool stages and `:permissions` for name-based admission. A tool-input tripwire
   returns `isError` without running the tool; a tool-output tripwire withholds a
@@ -122,7 +123,6 @@ defmodule ExAgent.MCP.Server do
     )
 
     {tools, specs} = Tools.prepare!(config.tools, config.permissions)
-    modern_specs = Enum.reject(specs, &(tools[&1["name"]].routing == :error))
 
     catalogues =
       for kind <- [:resources, :prompts], into: %{} do
@@ -153,7 +153,6 @@ defmodule ExAgent.MCP.Server do
           :tools,
           {Catalog.pages!(:tools, specs, config.max_payload_bytes), %{}}
         ),
-      modern_tools: List.to_tuple(modern_specs),
       advertised: advertised,
       sessions: %{},
       pending: %{}
@@ -381,7 +380,7 @@ defmodule ExAgent.MCP.Server do
     declarations =
       case state.tools[name] do
         %{routing: routing} -> routing
-        nil -> {:ok, %{}}
+        nil -> %{}
       end
 
     Routing.check_parameters(headers, Map.get(params, "arguments", %{}), declarations)
@@ -526,11 +525,7 @@ defmodule ExAgent.MCP.Server do
       true ->
         kind = String.to_existing_atom(kind)
 
-        {specs, values} =
-          if kind == :tools and phase == :stateless,
-            do: {state.modern_tools, %{}},
-            else: state.catalogues[kind]
-
+        {specs, values} = state.catalogues[kind]
         limit = state.config.max_payload_bytes
 
         response =
