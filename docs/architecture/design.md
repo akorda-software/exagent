@@ -867,6 +867,12 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - *PubSub.* El behaviour exige `broadcast/3` y `subscribe/2`; `unsubscribe/2` es opcional. Un fallo del callback
   devuelve `{:pubsub_broadcast_failed, mod}` o `{:pubsub_subscription_unconfirmed, op, mod}`, sin exit.
 - *Telemetry* (nunca lleva contenido; tabla en el moduledoc de `ExAgent.Telemetry`).
+  - `metrics/0` existe al compilar con `Telemetry.Metrics`: duraciones por intento,
+    petición y tool, peticiones, errores por categoría y sumas por dimensión de tokens,
+    calidad y cobertura. Los eventos `output.partial` cuentan previews por modo.
+    El Event v2 `output_partial` clasifica `output` como contenido. Se castea sin
+    validación y con límites por petición. `Capability.after_run/2` observa una vez
+    el terminal de cada intento cerrado, en orden inverso, también al pausar.
   - `[:exagent, :run, :start|:stop|:exception]` con `telemetry_span_context` opaco por intento y linaje
     `run_id root_run_id parent_run_id attempt_id`, sin `prompt`.
     `:stop` cubre `:succeeded` y `:paused`; su duración es la del intento, y el uso y los pasos son acumulados.
@@ -1576,6 +1582,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-25 — Métricas del runtime, observación de intentos y previews estructuradas
+
+- **Problema.** Los reporters repetían definiciones, la persistencia del host carecía de un callback terminal y una UI estructurada debía esperar a la validación final.
+- **Decisión.** Métricas opcionales con etiquetas acotadas y uso por petición. `after_run(cap, terminal)` recibe el resultado o error después del cierre, una vez por intento admitido, incluidas pausas y hojas delegadas. Corre en orden inverso, ignora retornos y registra fallos sin sus datos. En el stream, el consumidor observa el terminal tras el cleanup. El JSON de los deltas normalizados se muestrea con el decoder de OTP y se castea por esquema sin validadores. Cada petición tiene un máximo de 32 emisiones, 64 KiB y 4096 fragmentos.
+- **Alternativas.** Fallar por un observador descartaría un resultado ya confirmado. Sumar tokens del stop del run duplicaría el acumulado al reanudar. Emitir un struct por delta multiplicaría CPU y retención de contenido. La validación y el envelope obligatorio continúan en el camino final.
+- **Impacto y migración.** API aditiva. Los consumidores de streams mantienen su cláusula catch-all, y la exportación de Event v2 elimina el campo `output` de los parciales. Un intento rechazado antes de admisión o un stream abandonado carece de observación terminal. El host conserva la responsabilidad de la entrega durable de sus efectos. Sin cambios de formato persistido.
+- **Evidencia.** `telemetry_metrics_test.exs` contrasta los nombres con el AST de los emisores reales. `after_run_test.exs` cubre orden, fallos, terminación del worker, delegación y reanudación. `output_preview_test.exs` cubre casts parciales, límites, redacción y aislamiento de la validación. Fixtures stock offline en `req_llm_profiles_test.exs` y `req_llm_gemini_test.exs`.
 
 ### 2026-11-25 — Guardrails bloqueantes en las fronteras del run
 

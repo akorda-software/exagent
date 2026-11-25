@@ -486,6 +486,7 @@ defmodule ExAgent do
   | `:run_step_started` | `step` |
   | `:text_delta`, `:thinking_delta` | `step`, `text` (provisional, every request) |
   | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
+  | `:output_partial` | `step`, `output` (provisional schema struct with completed fields, before validation) |
   | `:model_response` | `step`, `response` (the accepted `%ExAgent.Message.Response{}`) |
   | `:tool_call_started` | `step`, `call` (the validated, authorized `%Part.ToolCall{}`), `args_source` (`:model` or `:reviewer`) |
   | `:tool_call_finished` | `step`, `return` (`%Part.ToolReturn{}`), `duration_ms`, `duration_measured` |

@@ -126,7 +126,10 @@ defmodule ExAgent.Model do
   `{:tool_call_delta, %{index: index, name: name_or_nil, fragment: binary}}`
   as tool-call arguments are generated: the first event for an index carries
   the tool name, later ones carry raw argument JSON fragments. They are a
-  preview only; the terminal response stays authoritative.
+  preview only; the terminal response stays authoritative. Structured output
+  consumers request these fragments independently of raw preview delivery.
+  The stock ReqLLM adapter marks its named delta with
+  `arguments_codec: :arguments_envelope`; other adapters emit logical JSON.
   Implementations must release resources when enumeration halts. A stream
   ending without a terminal is a protocol error. Implementations may return
   `{:error, _}` directly when streaming is unsupported.

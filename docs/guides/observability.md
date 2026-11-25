@@ -1,5 +1,29 @@
 # Optional OpenTelemetry observability
 
+## LiveDashboard and Telemetry.Metrics reporters
+
+Add `{:telemetry_metrics, "~> 1.1"}` to the application dependencies when
+compiling ExAgent to enable `ExAgent.Telemetry.metrics/0`. A Phoenix router
+can pass the module directly to LiveDashboard:
+
+```elixir
+live_dashboard "/dashboard", metrics: ExAgent.Telemetry
+```
+
+A reporter can append `ExAgent.Telemetry.metrics()` to its own definitions.
+The duration summaries use milliseconds. Tool durations distinguish measured
+worker time from batch duration. Request counts include corrective retries.
+Token sums use request stops and keep usage quality and coverage as tags.
+Missing token dimensions have no measurement. Run and request error counters
+group known diagnostics by type and collect other causes under `"other"`.
+Guardrail trips count by stage and structured previews count by output mode.
+Compaction sums `estimated_tokens_saved` by status. Rate limiter waits,
+refusals and cooldowns count and summarize `wait_ms` by the configured quota
+key, which can name a configured provider or provider/model pair. No other
+definition tags model names, and none tags content, agent names or run IDs.
+
+## OpenTelemetry spans
+
 ExAgent instruments operations with native Erlang/Elixir OpenTelemetry.
 The application owns its SDK, sampler, resource, processors, exporter and
 credentials. A tracing service is optional for the core, Server and Session.

@@ -18,7 +18,7 @@ defmodule ExAgent.RateLimiter do
   Run deadlines always use the VM monotonic clock.
   """
   use GenServer
-  alias ExAgent.{Options, Telemetry}
+  alias ExAgent.Options
 
   @type key :: String.t() | {String.t(), String.t()}
   @window 60_000
@@ -340,7 +340,14 @@ defmodule ExAgent.RateLimiter do
 
   defp event(kind, key, wait) do
     measurements = if is_integer(wait), do: %{count: 1, wait_ms: wait}, else: %{count: 1}
-    Telemetry.execute([:rate_limiter, kind], measurements, %{key: key})
+    metadata = %{key: key}
+
+    # Literal event names keep the reporter inventory checkable.
+    case kind do
+      :wait -> ExAgent.Telemetry.execute([:rate_limiter, :wait], measurements, metadata)
+      :reject -> ExAgent.Telemetry.execute([:rate_limiter, :reject], measurements, metadata)
+      :cooldown -> ExAgent.Telemetry.execute([:rate_limiter, :cooldown], measurements, metadata)
+    end
   end
 
   defp prune(bucket, now),

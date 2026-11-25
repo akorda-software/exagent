@@ -349,7 +349,8 @@ A run publishes the same elements as `ExAgent.run_stream/3`, projected to JSON
 by `ExAgent.Event.payload/2`: `:run_started` (with the prompt),
 `:run_step_started`, `:text_delta` and `:thinking_delta` (only with
 `stream_text: true`, and buffered for replay even without `:pubsub`), `:tool_call_delta` (only with `tool_call_deltas: true`),
-`:model_response`, `:tool_call_started` (`tool_name`, `tool_call_id`, `args`, `args_source`),
+`:output_partial` (a provisional structured output), `:model_response`,
+`:tool_call_started` (`tool_name`, `tool_call_id`, `args`, `args_source`),
 `:tool_call_finished` (`status`, `content`, `duration_ms`), `:tool_data`
 (transient data is published but not buffered),
 `:approval_requested` and `:run_step_finished` (`step`, `outcome`), then one
@@ -429,6 +430,7 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:run_step_started` | `step` |
 | `:text_delta`, `:thinking_delta` | `step`, `text` |
 | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
+| `:output_partial` | `step`, `output` (a provisional Ecto schema struct) |
 | `:model_response` | `step`, `response` (the accepted response) |
 | `:tool_call_started` | `step`, `call` (validated and authorized), `args_source` (`:model` or `:reviewer`) |
 | `:tool_call_finished` | `step`, `return`, `duration_ms`, `duration_measured` |
@@ -436,6 +438,23 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:approval_requested` | `continuation`, `pending` (item identifiers) |
 | `:run_step_finished` | `step`, `outcome`: `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed` |
 | `{:child, lineage, element}` | a child's element, with `child_events: :all` |
+
+Structured streams sample completed JSON fields from the first offered output
+call that starts sending arguments, or from text in native and prompted modes.
+An incomplete field waits for its value and delimiter. Missing fields keep
+their schema defaults. Previews cast the fields, including embeds, without
+running changeset validations, output functions, validators or guardrails.
+Render them as drafts. A retry starts a new step and can replace the draft.
+Only `{:result, %{status: :succeeded, output: output}}` delivers accepted output.
+
+Each request samples the first fragment, then every 16 fragments or 1 KiB of
+new JSON, and flushes pending data before the model response. It emits up to
+32 distinct updates (consecutive duplicates are suppressed). Processing stops
+at 4,096 fragments or the smaller of 64 KiB and `:max_payload_bytes`. The
+same byte limit applies to each cast struct. A provider that delivers a whole
+call can yield a single preview. An adapter without argument fragments can
+yield none. The Server event projects the struct to JSON and
+`Event.strip_content/1` clears its `:output`.
 
 A tool streams progress or UI data with `ExAgent.RunContext.emit/4`; it never
 enters the history or the result:

@@ -1,6 +1,8 @@
 defmodule ExAgent.RunStream do
   @moduledoc false
 
+  alias ExAgent.Run.{Capabilities, Config, Lifecycle}
+
   # Lazy bridge behind ExAgent.run_stream/3. The guardian is a broker with one
   # delivery per demand: any process of the run (the worker, tool tasks) hands
   # it a public element and blocks until the consumer's next demand after that
@@ -10,14 +12,34 @@ defmodule ExAgent.RunStream do
   # HTTP push buffers. Progress also waits for a correlated guardian ACK so
   # accumulated snapshots cannot queue.
   def new(agent, prompt, opts),
-    do: stream(fn run_opts -> ExAgent.run_internal(agent, prompt, run_opts) end, opts)
+    do:
+      stream(
+        fn run_opts ->
+          opts = Config.internal_run_options!(run_opts)
+          Lifecycle.run(Config.definition!(agent), prompt, opts, &defer/2)
+        end,
+        agent,
+        opts
+      )
 
   def resume(agent, reference, opts),
-    do: stream(fn run_opts -> ExAgent.resume_internal(agent, reference, run_opts) end, opts)
+    do:
+      stream(
+        fn run_opts ->
+          opts = Config.internal_run_options!(run_opts, "run", [:continuation])
+          Lifecycle.resume(Config.definition!(agent), reference, opts, &defer/2)
+        end,
+        agent,
+        opts
+      )
 
-  defp stream(execute, opts) do
+  # Only the consuming process observes a stream terminal, after worker
+  # teardown, including a terminal the guardian synthesized after a crash.
+  defp defer(_capabilities, result), do: {:closed_attempt, result}
+
+  defp stream(execute, agent, opts) do
     Stream.resource(
-      fn -> open(execute, opts) end,
+      fn -> Map.put(open(execute, opts), :capabilities, agent.capabilities) end,
       &next/1,
       &close/1
     )
@@ -112,11 +134,7 @@ defmodule ExAgent.RunStream do
       |> Keyword.put(:on_event, on_event)
       |> Keyword.put(:on_progress, on_progress)
 
-    terminal =
-      case execute.(opts) do
-        {:ok, result} -> {:result, result}
-        {:error, error} -> {:error, error}
-      end
+    terminal = execute.(opts)
 
     # Send via the guardian: its monitor cannot overtake this terminal and
     # manufacture a second outcome if the worker exits immediately afterwards.
@@ -192,7 +210,20 @@ defmodule ExAgent.RunStream do
 
       {^ref, :terminal, terminal} ->
         close(state)
-        {[terminal], %{state | done: true}}
+
+        result =
+          case terminal do
+            {:closed_attempt, outcome} -> Capabilities.after_run(state.capabilities, outcome)
+            preflight -> preflight
+          end
+
+        element =
+          case result do
+            {:ok, value} -> {:result, value}
+            {:error, _} = error -> error
+          end
+
+        {[element], %{state | done: true}}
 
       {:DOWN, ^monitor, :process, ^guardian, reason} ->
         exit(ExAgent.Retention.reason({:stream_owner_failed, reason}))
@@ -273,7 +304,12 @@ defmodule ExAgent.RunStream do
           # This monitor notification was consumed here; cancellation must not
           # wait for the same DOWN a second time.
           resume_guard(
-            dispatch(%{g | worker: nil, worker_monitor: nil, terminal: {:error, error}})
+            dispatch(%{
+              g
+              | worker: nil,
+                worker_monitor: nil,
+                terminal: {:closed_attempt, {:error, error}}
+            })
           )
         else
           exit(ExAgent.Retention.reason({:stream_worker_failed, reason}))

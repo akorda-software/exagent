@@ -11,6 +11,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- Capabilities can observe each closed attempt with `after_run/2`, including
+  a durable pause. Register observers in reverse of their desired call order.
+  Structured streams add `{:output_partial, %{step: step, output: struct}}`
+  before validation. Keep a catch-all clause when matching stream elements.
+  The corresponding Event v2 payload treats `:output` as content.
+  `ExAgent.Telemetry.metrics/0` supplies bounded reporter definitions when
+  compiled with the optional `:telemetry_metrics` dependency.
+
 - Add blocking `ExAgent.Guardrail` capabilities for user input, validated
   output, effective tool arguments and confirmed tool results. A trip returns
   `{:guardrail_tripped, name, stage, info}` and emits a content-free Event v2

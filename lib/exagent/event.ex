@@ -40,7 +40,7 @@ defmodule ExAgent.Event do
   terminals that correspond to its `{:result, _}` or `{:error, _}`:
 
       :run_started · :run_step_started · :text_delta · :thinking_delta
-      :tool_call_delta · :model_response · :tool_call_started
+      :tool_call_delta · :output_partial · :model_response · :tool_call_started
       :tool_call_finished · :tool_data · :approval_requested
       :run_step_finished · :run_finished · :run_paused · :run_failed
       :guardrail_tripped
@@ -233,6 +233,7 @@ defmodule ExAgent.Event do
   | `:guardrail_tripped` | `step name stage` | — |
   | `:text_delta`, `:thinking_delta` | `step text` | `text` |
   | `:tool_call_delta` | `step index name fragment` | `fragment` |
+  | `:output_partial` | `step output` | `output` |
   | `:model_response` | `step response` (`ExAgent.Message.to_json/1` of the effective response) | `response` |
   | `:tool_call_started` | `step tool_name tool_call_id args args_source` | `args` |
   | `:tool_call_finished` | `step tool_name tool_call_id status content duration_ms duration_measured` | `content` |
@@ -261,6 +262,10 @@ defmodule ExAgent.Event do
     do: Map.take(data, [:step, :text])
 
   def payload(:tool_call_delta, data), do: Map.take(data, [:step, :index, :name, :fragment])
+
+  def payload(:output_partial, %{step: step, output: output}) do
+    %{step: step, output: preview_value(output)}
+  end
 
   def payload(:model_response, %{response: response} = data),
     do: %{step: data[:step], response: response_value(response)}
@@ -358,6 +363,7 @@ defmodule ExAgent.Event do
     do: %{event | payload: payload(:deferred_result_supplied, event.payload)}
 
   defp strip(%__MODULE__{type: :tool_call_delta} = event), do: clear(event, [:fragment])
+  defp strip(%__MODULE__{type: :output_partial} = event), do: clear(event, [:output])
 
   defp strip(%__MODULE__{type: :server_stopped, payload: %{reason: reason}} = event)
        when reason in [:idle, :superseded, :stopped], do: %{event | payload: %{reason: reason}}
@@ -635,6 +641,17 @@ defmodule ExAgent.Event do
   catch
     _, _ -> nil
   end
+
+  defp preview_value(%module{} = output) do
+    if function_exported?(module, :__schema__, 1) and
+         Jason.Encoder.impl_for(output) == Jason.Encoder.Any,
+       do: output |> Ecto.embedded_dump(:json) |> json_value(),
+       else: json_value(output)
+  catch
+    _, _ -> %{serialization_error: true}
+  end
+
+  defp preview_value(output), do: json_value(output)
 
   defp json_value(value) do
     ExAgent.SnapshotData.json(value)

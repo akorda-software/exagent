@@ -312,10 +312,10 @@ si no 3.1. Cada corte deja la suite verde, y los tests indicados son los que lo 
     emisión 257 da `:tool_data_limit` sin alterar el outcome; (b) con `:all`, el hijo lleva el
     `parent_run_id` y el `root_run_id` correctos.
 
-**Backlog 3.x:** `{:output_partial, %{step, output}}` con JSON parcial y `cast` sin `required` (sin
-tocar el wire de ReqLLM); `skip`/`recover` en runs durables y `ask`/`defer` desde una capability
-(K6); un observador `after_run`, `tool.start` y `Telemetry.metrics/0`; el buffer de Session y el
-log durable.
+**Actualización 2026-11-25:** entran en 3.0 `{:output_partial, %{step, output}}`,
+`after_run/2` y `Telemetry.metrics/0`. Quedan para 3.x `skip`/`recover` en runs
+durables, `ask`/`defer` desde una capability (K6), `tool.start`, el buffer
+de Session y el log durable.
 
 ## 5. Riesgos y preguntas abiertas
 

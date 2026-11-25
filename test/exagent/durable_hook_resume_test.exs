@@ -14,6 +14,12 @@ defmodule ExAgent.DurableHookResumeTest do
     def before_tool_call(_cap, _call, _ctx), do: {:skip, {:deny, "Denied by capability."}}
   end
 
+  defmodule Observer do
+    use ExAgent.Capability
+    defstruct [:owner]
+    def after_run(%{owner: owner}, terminal), do: send(owner, {:closed_leaf, terminal})
+  end
+
   setup do
     start_supervised!({Store.ETS, table: __MODULE__})
     %{store: Store.scoped({Store.ETS, __MODULE__}, "hook-resume")}
@@ -85,7 +91,12 @@ defmodule ExAgent.DurableHookResumeTest do
         step_options: %{"A" => [permissions: Permissions.new!(rules: [{"echo", :ask}])]}
       ]
 
-      assert {:ok, %{status: :paused}} = module.run(definition(module, owner, []), "go", opts)
+      observer = %Observer{owner: owner}
+
+      assert {:ok, %{status: :paused}} =
+               module.run(definition(module, owner, [observer]), "go", opts)
+
+      assert_received {:closed_leaf, %ExAgent.Result{status: :paused, run_id: leaf_id}}
       refute_received :effect
 
       {:ok, record} = Store.load_record(store, :agent, "run")
@@ -95,12 +106,14 @@ defmodule ExAgent.DurableHookResumeTest do
       # A capability added after the pause does not reopen the journaled call.
       assert {:ok, %{status: :succeeded}} =
                module.resume(
-                 definition(module, owner, [%Deny{}]),
+                 definition(module, owner, [%Deny{}, observer]),
                  SequenceApprovalFixture.reference(decided),
                  opts
                )
 
       assert_received :effect
+      assert_received {:closed_leaf, %ExAgent.Result{status: :succeeded, run_id: ^leaf_id}}
+      refute_received {:closed_leaf, _}
       assert_received {:returns, [:succeeded]}
     end
   end

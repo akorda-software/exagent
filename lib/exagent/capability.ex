@@ -36,6 +36,15 @@ defmodule ExAgent.Capability do
   `before_*` hooks run in list order; `after_*` and `on_*_error` hooks run in
   reverse order, so the first capability wraps the others.
 
+    * `after_run(cap, terminal)` — observes the final `ExAgent.Result` or
+      `ExAgent.RunError` after an admitted attempt closes, in reverse order.
+      This includes a confirmed pause and each admitted resume. A delegated
+      run invokes its own capabilities. Return values are ignored. Exceptions,
+      throws and exits are logged without their payload and later observers
+      still run. The stream consumer invokes observers after worker cleanup
+      and before yielding its terminal, including a guardian-reported worker
+      failure. Abandoning a stream without consuming its terminal skips them.
+
     * `before_model_request(cap, request, ctx)` — receives an
       `ExAgent.ModelRequest` and returns `{:ok, request}`, `{:skip, response}`
       or `{:error, reason}`. Only `:messages`, `:tools`, `:settings` and
@@ -142,6 +151,7 @@ defmodule ExAgent.Capability do
   @type t :: module() | struct()
 
   @callback tools(cap :: t()) :: [Tool.t()]
+  @callback after_run(cap :: t(), ExAgent.Result.t() | ExAgent.RunError.t()) :: term()
   @callback guardrails(cap :: t()) :: [ExAgent.Guardrail.t()]
   @callback settings(cap :: t()) :: keyword()
   @callback instructions(cap :: t(), RunContext.t()) :: nil | String.t() | [String.t()]
@@ -157,6 +167,7 @@ defmodule ExAgent.Capability do
               {:ok, Part.ToolReturn.t()} | {:error, term()}
 
   @optional_callbacks tools: 1,
+                      after_run: 2,
                       guardrails: 1,
                       settings: 1,
                       instructions: 2,

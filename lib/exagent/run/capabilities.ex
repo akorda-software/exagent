@@ -8,6 +8,24 @@ defmodule ExAgent.Run.Capabilities do
 
   alias ExAgent.{ModelRequest, ModelSettings, Options, Tool}
   alias ExAgent.Message.{Part, Request, Response, Usage}
+  require Logger
+
+  def after_run(capabilities, {_status, terminal} = result) do
+    for cap <- Enum.reverse(capabilities) do
+      mod = impl(cap)
+
+      if function_exported?(mod, :after_run, 2) do
+        try do
+          mod.after_run(cap, terminal)
+        catch
+          kind, _reason ->
+            Logger.warning("ExAgent after_run observer #{inspect(mod)} failed (#{kind})")
+        end
+      end
+    end
+
+    result
+  end
 
   @definition "ExAgent.new"
   @content_statuses [:succeeded, :tool_error, :validation_error]

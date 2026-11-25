@@ -53,6 +53,8 @@ defmodule ExAgent.Telemetry do
       batch, including other calls, and `:duration_measured` is false.
     * `[:exagent, :guardrail, :tripped]` counts a policy decision with
       `%{count: 1}` and metadata `name, stage, run_id, root_run_id, attempt_id`.
+    * `[:exagent, :output, :partial]` counts structured stream previews with
+      `%{count: 1}` and metadata `%{mode: :tool | :native | :prompted}`.
     * `[:exagent, :model, :retry]` — emitted by `ExAgent.Models.Fallback` before a retry or
       fallback; measurements: `%{attempt, delay}`, metadata: `%{model, status, fallback}`
     * `[:exagent, :rate_limiter, :wait | :reject | :cooldown]` — queued attempt,
@@ -72,6 +74,108 @@ defmodule ExAgent.Telemetry do
       `:no_change` or `:error`; on `:error` the request keeps its incoming projection and
       `error` is a bounded diagnostic (no content).
   """
+  if Code.ensure_loaded?(Telemetry.Metrics) do
+    alias Telemetry.Metrics
+
+    @doc """
+    Metric definitions for LiveDashboard and Telemetry.Metrics reporters.
+
+    Available when compiled with the optional `:telemetry_metrics` dependency.
+    Durations are milliseconds. Token sums use only reported dimensions of
+    individual requests and retain the usage quality and coverage tags.
+    """
+    @spec metrics() :: [Metrics.t()]
+    def metrics do
+      durations =
+        for {event, tags} <- [
+              {[:run, :stop], [:status]},
+              {[:run, :exception], []},
+              {[:model, :request, :stop], [:stream]},
+              {[:model, :request, :exception], [:stream]},
+              {[:tool, :stop], [:status, :duration_measured]},
+              {[:compaction, :stop], [:status]},
+              {[:job, :stop], [:status]}
+            ] do
+          Metrics.summary([:exagent | event] ++ [:duration],
+            unit: {:native, :millisecond},
+            tags: tags
+          )
+        end
+
+      tokens =
+        for field <- [
+              :input_tokens,
+              :output_tokens,
+              :cache_read_tokens,
+              :cache_write_tokens,
+              :reasoning_tokens
+            ] do
+          Metrics.sum([:exagent, :model, :request, :stop, field],
+            tags: [:usage_quality, :usage_status]
+          )
+        end
+
+      errors =
+        for event <- [[:exagent, :run, :exception], [:exagent, :model, :request, :exception]] do
+          Metrics.counter(event ++ [:count],
+            measurement: :duration,
+            tags: [:reason],
+            tag_values: &error_tags/1
+          )
+        end
+
+      durations ++
+        tokens ++
+        errors ++
+        [
+          Metrics.counter("exagent.model.request.start.count",
+            measurement: :system_time,
+            tags: [:stream]
+          ),
+          Metrics.counter("exagent.model.retry.count", measurement: :attempt, tags: [:fallback]),
+          Metrics.counter("exagent.job.start.count", measurement: :system_time),
+          Metrics.counter("exagent.judge.verdict.count", tags: [:kind, :verdict]),
+          Metrics.counter("exagent.memory.command.count", tags: [:command, :status]),
+          Metrics.counter("exagent.guardrail.tripped.count", tags: [:stage]),
+          Metrics.counter("exagent.output.partial.count", tags: [:mode]),
+          Metrics.sum("exagent.compaction.stop.estimated_tokens_saved", tags: [:status])
+        ] ++ rate_limiter()
+    end
+
+    # Quota keys are host-configured providers or provider/model pairs: bounded.
+    defp rate_limiter do
+      for kind <- [:wait, :reject, :cooldown], metric <- [:counter, :summary] do
+        name = [:exagent, :rate_limiter, kind]
+
+        case metric do
+          :counter ->
+            Metrics.counter(name ++ [:count], tags: [:key], tag_values: &key_tag/1)
+
+          :summary ->
+            Metrics.summary(name ++ [:wait_ms],
+              unit: :millisecond,
+              tags: [:key],
+              tag_values: &key_tag/1
+            )
+        end
+      end
+    end
+
+    defp key_tag(%{key: key}) when is_binary(key), do: %{key: key}
+    defp key_tag(%{key: key}), do: %{key: inspect(key)}
+
+    # Custom models and capabilities can return application-defined atoms or
+    # exception classes. Never turn them into a new time series per value.
+    @error_types ~w(request_error cancelled deadline_exceeded usage_limit_exceeded
+                    incomplete_response model_request_failed capability_failed guardrail_tripped
+                    retention_limit_exceeded output_validation_failed output_retries_exhausted
+                    max_steps_exceeded tool_execution_failed tool_approval_failed
+                    tool_retries_exhausted continuation_conflict worker_exit unsupported
+                    rate_limited rate_limiter_unavailable)
+    defp error_tags(%{reason: %{type: type}}) when type in @error_types, do: %{reason: type}
+    defp error_tags(_), do: %{reason: "other"}
+  end
+
   @spec execute([atom()], map(), map()) :: :ok
   def execute(event, measurements, metadata \\ %{}) when is_list(event) do
     :telemetry.execute([:exagent | event], measurements, metadata)

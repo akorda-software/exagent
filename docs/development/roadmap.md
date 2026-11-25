@@ -203,7 +203,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K2 Vocabulario de resultados y errores | hecho (errores administrativos de Continuation: hechos en K6; MCP stdio en `2025-06-18` con `initialize` validado y servidores oficiales reales, G3) |
 | K3 Contrato de tools y validación | hecho, C4 incluido (admisión con plazo propio antes del despacho) |
 | K4 Capability v2 | hecho, cortes 1–4, 10–11 y `Memory.capability/2` |
-| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 |
+| K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 y métricas, observador terminal y previews estructuradas |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; `:gemini_v1` cualificado contra la Gemini API (G3 12/12, reenvío de firmas 4/4) |
 | K8 Workflows | W1–W6 implementados; `unknown_tool` con una corrección en 10/11 (punto 7) |
@@ -570,7 +570,8 @@ corte 10; `bin/check --partitions 9` con 2.532 pruebas y 73 exclusiones,
 
 `agent` en la metadata de
 `[:compaction, :stop]` quedó hecho en K5.
-No hay `before_run`/`after_run`: la fase de run es `instructions/2`.
+La preparación del intento usa `instructions/2`. Al cierre, el observador
+`after_run/2` de K5 recibe el terminal.
 
 **Evidencia:** `capability_v2_test.exs` (orden A→B/B→A en modelo y tool; args
 cambiados a denegados quedan `:denied` sin invocar; tool fuera del inventario
@@ -688,8 +689,11 @@ Propuesta: [specs/K4-K5-capability-events.md](specs/K4-K5-capability-events.md)
 
 **Pendiente:**
 - Cortes 10 y 11 hechos en 3.0 (ver K4).
-- 3.x: `{:output_partial, _}`, buffer y log durable de Session, `tool.start`,
-  `Telemetry.metrics/0` y un observador `after_run`.
+- En 3.0 se anticiparon `Telemetry.metrics/0`, `after_run/2` y
+  `{:output_partial, _}`. Evidencia en `telemetry_metrics_test.exs`,
+  `after_run_test.exs`, `output_preview_test.exs` y fixtures stock offline de
+  Anthropic, Responses y Gemini. Para 3.x quedan el buffer y el log durable
+  de Session y `tool.start`.
 - El cierre «Langfuse u Opik reconocen entrada y salida sin mapeo propio» solo
   tiene evidencia offline (fixture de la semconv); los arneses remotos de
   aceptación se actualizaron a las claves `gen_ai.*` pero no se ejecutaron.

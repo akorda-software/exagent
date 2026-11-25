@@ -837,6 +837,23 @@ defmodule ExAgent.ReqLLMProfilesTest do
     refute Map.has_key?(payload, "thinking")
   end
 
+  test "fragmented stock Anthropic and Responses arguments preview the logical output" do
+    for profile <- @profiles do
+      call = %{call(~s({"arguments":{"value":7,"label":"later"}})) | name: "final_result"}
+      url = serve(profile, :fragmented, [turn(calls: [call])])
+      agent = ExAgent.new(model: model(profile, url), output: Bounded)
+      elements = Enum.to_list(ExAgent.run_stream(agent, "go"))
+      assert {:result, %{output: %Bounded{value: 7, label: "later"}}} = List.last(elements)
+
+      assert Enum.any?(
+               elements,
+               &match?({:output_partial, %{step: 1, output: %Bounded{value: 7}}}, &1)
+             )
+
+      refute Enum.any?(elements, &match?({:tool_call_delta, _}, &1))
+    end
+  end
+
   test "anthropic: a thinking budget that does not fit max_tokens rejects before IO" do
     url = serve(:anthropic_messages_v1, :stream, [])
     model = model(:anthropic_messages_v1, url, reasoning_mode: :enabled, reasoning_effort: "high")

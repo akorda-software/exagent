@@ -71,7 +71,15 @@ defmodule ExAgent.Models.ReqLLMStream do
          do: Jason.encode!(args),
          else: ""
 
-    emit.({:tool_call_delta, %{index: tool_index(meta), name: name, fragment: fragment}})
+    emit.(
+      {:tool_call_delta,
+       %{
+         index: tool_index(meta),
+         name: name,
+         fragment: fragment,
+         arguments_codec: :arguments_envelope
+       }}
+    )
   end
 
   defp emit_tool_start(_chunk, _emit), do: :ok

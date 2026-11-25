@@ -9,15 +9,21 @@ defmodule ExAgent.Run.ModelStream do
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
-  alias ExAgent.Run.{ModelRequest, Result}
+  alias ExAgent.Run.{ModelRequest, OutputPreview, Result}
 
   def drive_stream(model, messages, settings, params, state) do
-    params = %{params | tool_call_deltas: state.tool_call_deltas}
+    preview = OutputPreview.new(state)
+
+    params = %{
+      params
+      | tool_call_deltas: state.tool_call_deltas or match?(%{mode: :tool}, preview)
+    }
 
     initial = %{
       text: [],
       thinking: [],
       usage: nil,
+      preview: preview,
       scope_snapshot: state.scope_snapshot,
       bytes: 0,
       chunks: 0
@@ -39,7 +45,7 @@ defmodule ExAgent.Run.ModelStream do
 
               try do
                 Run.emit(state, :text_delta, %{text: chunk})
-                {:cont, acc}
+                {:cont, %{acc | preview: OutputPreview.text(acc.preview, chunk, state)}}
               catch
                 :throw, :exagent_stream_cancelled ->
                   {:halt, Run.fail(stream_partial(state, acc), :cancelled)}
@@ -50,16 +56,16 @@ defmodule ExAgent.Run.ModelStream do
         # partial response; the terminal response carries the authoritative
         # tool calls. A malformed or oversized fragment is not previewed.
         {:tool_call_delta, %{index: index, fragment: fragment} = delta}, acc
-        when is_integer(index) and is_binary(fragment) and byte_size(fragment) <= 65_536 ->
-          if state.tool_call_deltas do
+        when is_integer(index) and is_binary(fragment) ->
+          if state.tool_call_deltas and byte_size(fragment) <= 65_536 do
             name = if is_binary(delta[:name]), do: delta.name
             Run.emit(state, :tool_call_delta, %{index: index, name: name, fragment: fragment})
           end
 
-          {:cont, acc}
+          {:cont, %{acc | preview: OutputPreview.tool(acc.preview, delta, state)}}
 
         {:tool_call_delta, _}, acc ->
-          {:cont, acc}
+          {:cont, %{acc | preview: nil}}
 
         {:usage, %Usage{} = usage}, acc ->
           {usage, error} = Retention.usage(usage)
@@ -82,6 +88,8 @@ defmodule ExAgent.Run.ModelStream do
           end
 
         {:response, %Response{} = resp, final_model}, acc ->
+          OutputPreview.flush(acc.preview, state)
+
           terminal =
             case ModelRequest.bounded_model_response(state, resp, final_model) do
               {:ok, resp, final_model} ->

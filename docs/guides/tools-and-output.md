@@ -321,6 +321,16 @@ end
   `after_tool_call/4` may change only the content of a
   `:succeeded`, `:tool_error` or `:validation_error` return, after the effect
   is confirmed.
+- **Observe a closed attempt.** Implement `after_run(cap, terminal)` to receive
+  the final `%ExAgent.Result{}` or `%ExAgent.RunError{}` once, in reverse
+  capability order. A durable pause has `status: :paused`. An admitted resume
+  invokes observers again with the new attempt's terminal. A stale reference
+  rejected before admission invokes none. Delegation and workflow steps invoke
+  the leaf agent's own observers. In a lazy stream the consumer invokes them
+  after worker cleanup, just before returning the terminal. Return values are
+  ignored. An exception, throw or exit logs the module and failure kind and
+  the remaining observers still run. The terminal already records the outcome
+  of the attempt. An observer that writes externally owns its delivery guarantees.
 - **Order.** `before_*` hooks run in list order; `after_*` and
   `on_model_request_error/4` in reverse, so the first capability wraps the
   others.
@@ -332,7 +342,7 @@ end
   `fn ctx -> ... end` in the agent's `:instructions`: it runs the same way,
   before capability instructions, and fails the run with
   `{:capability_failed, ExAgent, :instructions, reason}`.
-- **Errors.** `{:error, reason}`, an exception, an invalid return or a change
+- **Request and tool hook errors.** `{:error, reason}`, an exception, an invalid return or a change
   to a read-only field fails the run with
   `{:capability_failed, module, hook, reason}`. A failure before the model
   sends nothing; one before a tool leaves the call `:not_executed`; one after

@@ -11,7 +11,7 @@ defmodule ExAgent.Run.Lifecycle do
   alias ExAgent.Run
   alias ExAgent.Run.{Loop, Restore, Result}
 
-  def run(agent, prompt, opts) do
+  def run(agent, prompt, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2) do
     opts = ExAgent.Continuation.Writer.bind_deadline(opts)
     {prompt, prompt_check} = prompt_content(prompt)
     state = Run.init_state(agent, prompt, opts)
@@ -23,7 +23,7 @@ defmodule ExAgent.Run.Lifecycle do
            do: :ok
 
     case admission do
-      :ok -> run_retained(state, opts)
+      :ok -> run_retained(state, opts, observer)
       {:error, reason} -> rejected(state, opts, reason)
     end
   end
@@ -59,7 +59,7 @@ defmodule ExAgent.Run.Lifecycle do
   # continuation map itself is checked by its writer.
   defp continuation_config(opts), do: ExAgent.Continuation.Writer.config(opts[:continuation])
 
-  def resume(agent, reference, opts) do
+  def resume(agent, reference, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2) do
     opts = ExAgent.Continuation.Writer.bind_deadline(opts)
     state = Run.init_state(agent, nil, opts)
 
@@ -81,7 +81,7 @@ defmodule ExAgent.Run.Lifecycle do
       opts =
         opts |> Keyword.put(:continuation_record, record) |> Keyword.put(:permission_floor, floor)
 
-      run_retained(state, opts)
+      run_retained(state, opts, observer)
     else
       false -> Run.fail(state, :continuation_conflict)
       {:error, reason} -> Run.fail(state, reason)
@@ -89,26 +89,29 @@ defmodule ExAgent.Run.Lifecycle do
     end
   end
 
-  def run_retained(state, opts) do
+  def run_retained(state, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2) do
     agent = state.agent
     config = Observability.configuration(agent.observability, opts)
     state = %{state | observability: config}
 
-    case Keyword.get(opts, :observability_operation) do
-      %Observability.Operation{} = operation ->
-        Observability.within(operation, fn -> run_observed(state, opts, operation) end)
+    result =
+      case Keyword.get(opts, :observability_operation) do
+        %Observability.Operation{} = operation ->
+          Observability.within(operation, fn -> run_observed(state, opts, operation) end)
 
-      _ ->
-        Observability.around(
-          config,
-          :run,
-          Observability.ids(state),
-          opts[:trace_context],
-          fn operation ->
-            run_observed(state, opts, operation)
-          end
-        )
-    end
+        _ ->
+          Observability.around(
+            config,
+            :run,
+            Observability.ids(state),
+            opts[:trace_context],
+            fn operation ->
+              run_observed(state, opts, operation)
+            end
+          )
+      end
+
+    observer.(agent.capabilities, result)
   end
 
   defp run_observed(state, opts, operation) do

@@ -791,6 +791,19 @@ defmodule ExAgent.ReqLLMGeminiTest do
 
   # --- request shape --------------------------------------------------------------
 
+  test "stock Gemini delivers a whole enveloped call as one structured preview" do
+    output =
+      turn(calls: [call(~s({"arguments":{"value":3}}), name: "final_result", signature: "s")])
+
+    agent = ExAgent.new(model: model(serve(:fragmented, [output])), output: Answer)
+    elements = Enum.to_list(ExAgent.run_stream(agent, "go"))
+
+    assert [%{step: 1, output: %Answer{value: 3}}] =
+             for({:output_partial, data} <- elements, do: data)
+
+    assert {:result, %{output: %Answer{value: 3}}} = List.last(elements)
+  end
+
   test "gemini: a forced output tool is ANY with its name, never silently AUTO" do
     output =
       turn(calls: [call(~s({"arguments":{"value":3}}), name: "final_result", signature: "s")])

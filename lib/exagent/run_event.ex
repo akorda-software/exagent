@@ -65,6 +65,9 @@ defmodule ExAgent.RunEvent do
   def element(%__MODULE__{type: :model_response, step: step, data: %{response: response}}),
     do: {:model_response, %{step: step, response: response}}
 
+  def element(%__MODULE__{type: :output_partial, step: step, data: %{output: output}}),
+    do: {:output_partial, %{step: step, output: output}}
+
   def element(%__MODULE__{type: :tool_call_started, step: step, data: data}),
     do: {:tool_call_started, %{step: step, call: data.call, args_source: data.args_source}}
 

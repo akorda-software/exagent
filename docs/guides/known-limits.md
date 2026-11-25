@@ -17,6 +17,8 @@ configuration, results and failure handling.
 | Result references | The full callable return must fit its existing reservation. ETS releases content on eviction, expiry or restart. A durable preview can outlive the bytes. Child terminal outputs and externally supplied deferrals retain their own persistence guarantees. |
 | Context editing | Signed prefixes, pinned results and recent exchanges can exceed the estimated budget. Clearing affects the request only. Provider context overflow has no automatic retry. |
 | Streaming | Deltas are provisional. Every enumeration starts work; a suspended continuation remains caller-owned until resumed or halted. |
+| Structured previews | Up to 32 changes per request, using at most 64 KiB of JSON and 4,096 fragments. A smaller payload limit also caps previews. Adapters delivering only a terminal have no intermediate fields. |
+| Terminal observers | Abandoning a stream before its terminal skips the observer. Process loss can interrupt host observation or persistence. Durable recovery never replays an observer for a historical completed attempt. |
 | Guardrails | Output checks govern final delivery. Trusted stream previews and histories can contain rejected content. An output trip cannot undo confirmed effects. Frame3 supports root input only. Composition and Flow support tool stages, whose rejection or settlement can certify a failed step. |
 | Cancellation | Framework-owned tasks can close; arbitrary callbacks and external effects cannot be rolled back. |
 | Checkpoints | Confirmed data is durable only according to the Store. ETS is ephemeral, and failed saves block mutations until storage retry succeeds. |
