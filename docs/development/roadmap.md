@@ -32,6 +32,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   cierre concurrente, límites, guardrails, compactación, Plan y aislamiento
   del hijo. C7 rechaza el buzón efímero antes de acceder al Store.
 - **Cierre de ramas antes del IO (ola 5).** Implementado el rechazo certificado de admisión en Composition y Flow y la liberación del claim intacto en Frame3. Evidencia offline en `flow_runtime_test.exs`, `sequence_run_test.exs` y `continuation_runtime_test.exs`. Un intento abierto mantiene la recuperación explícita.
+- **Diagnóstico y Livebook de aprobación (ola 5).** Implementados `mix exagent.doctor` y `examples/durable_approval.livemd`. Evidencia offline en `exagent_doctor_test.exs` (CLI consumidora, salida CI y recursos locales) y `durable_approval_notebook_test.exs` (edición, pausa y dos entregas con un efecto). La validez de credenciales, los endpoints y PostgreSQL real requieren cualificación externa.
 
 - **Ecto opcional (ola 4).** Implementada la salida Ecto opcional con rechazo en la definición si falta la dependencia. Sonda reproducible `elixir test/support/without_ecto.exs` para texto, tools, MCP, Server, Jobs y Frame3. Los mapas JSON Schema como `:output` quedan para evaluación en 3.x.
 - **JSON Schema como salida (ola 5).** Implementados los tres modos, uniones y funciones en modo tool, previews parciales con JSV, exportación MCP e identidad durable. Evidencia en `json_schema_output_test.exs`, fixtures de perfiles, tests de preview, MCP y reanudación, y `without_ecto.exs`. La cualificación de proveedores reales sigue pendiente.

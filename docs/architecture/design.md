@@ -531,6 +531,10 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 
 ## 6. Capa de modelos
 
+`mix exagent.doctor` usa la resolución del adapter y las capacidades del catálogo
+local. El perfil describe la admisión. La observación del sobre R1.2 en un endpoint
+real pertenece a la cualificación de ese endpoint.
+
 **Responsabilidad.** Frontera de *una* interacción con el proveedor: el core entrega
 mensajes canónicos y `ModelRequestParameters` y recibe una `Message.Response`
 validada (o un stream de eventos provisionales con un único terminal) junto al
@@ -1696,6 +1700,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Clasificar cualquier `RunError` por su texto confundiría el rechazo con un fallo después del envío. Reintentar la cuota al restaurar ejecutaría una rama que el host ya vio fallar.
 - **Impacto y migración.** Frame10/11 usan el campo de error existente. `details.reason` admite `usage_limit_exceeded` (con `limit`), `deadline_exceeded`, `rate_limited` y el previo `max_steps_exceeded`. Frame3 permite devolver a `ready` un claim intacto sin intentos ni hijos, o a `expired` tras su plazo lógico. Se conserva la autoridad original y el coste temporal del claim. Los registros publicados siguen siendo legibles.
 - **Evidencia.** `flow_runtime_test.exs`, `sequence_run_test.exs`, `continuation_runtime_test.exs` y `published_continuation_restore_test.exs` cubren el cierre, la relectura, el ACK perdido, la negativa con un intento abierto y la reanudación del agente.
+
+### 2026-11-25 — Diagnóstico de instalación y aprobación ejecutable
+
+- **Problema.** Desde un consumidor era difícil distinguir incompatibilidad de perfil, configuración de transporte y ausencia de un proceso en la VM de Mix. El ejemplo de aprobación con base de datos requería infraestructura.
+- **Decisión.** La tarea consulta el catálogo y diagnósticos Finch de stock, los módulos opcionales y los propietarios locales. Expone resultados por punto con acción y salida JSON v1. La lectura de una tabla PostgreSQL es explícita. El Livebook usa la API de C7 con un Store ETS y cuenta las invocaciones de la tool en otro proceso.
+- **Alternativas.** Arrancar la aplicación del consumidor podría iniciar trabajos. Una llamada real de modelo consumiría cuota. El cuaderno ejecuta la aprobación sin esos efectos.
+- **Impacto y migración.** Aditivo. El host puede identificar sus recursos en `:exagent_doctor`. Mantiene los formatos de C7 y los requisitos de admisión de modelos.
+- **Evidencia.** `exagent_doctor_test.exs` invoca la CLI en un proyecto consumidor y comprueba diagnóstico en una VM activa. `durable_approval_notebook_test.exs` evalúa las celdas en orden y verifica el título editado y una sola publicación.
 
 ### 2026-11-25 — Ecto opcional para schemas de salida
 

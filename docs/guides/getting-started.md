@@ -31,6 +31,17 @@ config :req_llm, load_dotenv: false
 
 Stock ReqLLM otherwise loads `.env` from the host's working directory.
 
+From the consumer project, inspect the installed profile before supplying credentials:
+
+```sh
+mix exagent.doctor --model openai:gpt-4o
+mix exagent.doctor --model test --json
+```
+
+The command reads the local catalogue and reports optional integrations. A fresh
+Mix VM reports live owners as unverified. To check your own Store, Repo and
+supervisors, see [Inspect an installation](troubleshooting.md#inspect-an-installation).
+
 ## Run your first agent
 
 ```elixir

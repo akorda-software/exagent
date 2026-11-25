@@ -10,6 +10,8 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Capability | Configuration | Boundary |
 |---|---|---|
 | Correct a live run | `Server.steer_run/3` or `:on_steering` and `Steering.correct/2` | FIFO at a fresh model step. Volatile roots and explicitly addressed children. [Runtime guide](runtime-and-events.md#correct-a-live-run) |
+| Installation diagnostics | `mix exagent.doctor --model provider:model --json` | Local catalogue and current VM. Live endpoint behavior stays unverified. [Troubleshooting](troubleshooting.md#inspect-an-installation) |
+| Executable approval tutorial | Open `examples/durable_approval.livemd` from the source checkout | CI runs its scripted review, resume and duplicate delivery. The ETS record lasts for the life of its table owner. [Durability](durability-and-approvals.md) |
 | Tools and streaming in one line | `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools)` | The profile (`:anthropic_messages_v1`, `:openai_responses_v1`, `:chat_tools_v1`, `:openrouter_chat_tools_v1`, `:gemini_v1`) comes from the provider and the catalogue's wire, never the name. The key is read from the provider's environment variable on each request. |
 | Explicit credentials or endpoint | `Models.ReqLLM.new/1` or `Model.resolve/2` with `api_key:` | Never reads the environment. Other providers are buffered text (`:text_v1`) in 3.0. |
 | OpenRouter tool routing | `provider: :openrouter`, bounded `openrouter_provider:` | Provider routing, reasoning mode and effort are bound to the conversation. |

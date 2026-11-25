@@ -47,6 +47,12 @@ defmodule WithoutEctoProbe do
   def run do
     {:ok, _} = Application.ensure_all_started(:telemetry)
     {:ok, _} = ExAgent.Application.start(:normal, [])
+    doctor = ExAgent.Mix.Doctor.report(:exagent, model: "test")
+
+    assert %{required: false, status: :missing} =
+             Enum.find(doctor.checks, &(&1.id == "dependency.ecto"))
+
+    assert doctor.status == :ok
     model = %Test{script: ["hello"]}
     agent = ExAgent.new(model: model)
     assert {:ok, %{output: "hello"}} = ExAgent.run(agent, "hi")

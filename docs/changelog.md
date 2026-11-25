@@ -372,6 +372,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   same Repo and scope on every resumer, and schedule expired-row cleanup.
   Existing continuation records and references require no conversion. ETS-only
   results stay in their original instance until eviction or expiry.
+
+- Added `mix exagent.doctor` for read-only consumer installation diagnostics,
+  with a versioned JSON report and CI exit status. Host runtime targets can
+  be supplied under the consumer's `:exagent_doctor` configuration. The
+  packaged `examples/durable_approval.livemd` exercises an edited approval
+  and duplicate delivery with a scripted model and ephemeral ETS Store.
+  Existing installations require no migration.
+
 - ExAgent no longer starts `ExAgent.Finch` or reads `:exagent, :finch_pools`.
   If your application used that name, supervise its Finch pool and pass the
   name to your HTTP callers, including the MCP client's `:finch` option.

@@ -4,6 +4,47 @@ Start with the boundary that failed: construction, model admission, tool
 validation, effect execution, persistence or export. Retain the known progress
 without turning uncertainty into permission to repeat work.
 
+## Inspect an installation
+
+Run `mix exagent.doctor --model provider:model --profile auto` in your Mix
+project. Use a concrete profile such as `text_v1` to check an override.
+The report shows the adapter's protocol, tool, streaming and native-output
+support alongside stock catalogue declarations. The adapter requires a final tool
+call with an `arguments` object. Only a separate qualification of your
+endpoint can establish that it preserves the envelope.
+
+ExAgent accepts per-run Stores and application-chosen supervisor names. To
+inspect a particular installation, share its descriptors with the task in
+the consumer's configuration. For example:
+
+```elixir
+config :my_app, :exagent_doctor,
+  model: "openai:gpt-4o",
+  store: {ExAgent.Store.Postgres, {MyApp.Repo, table: "exagent_snapshots"}},
+  conversations: MyApp.Agents.Conversations,
+  mcp_finch: [name: MyApp.MCPFinch, pools: %{default: [protocols: [:http1]]}]
+```
+
+Supply only the services you use. For ETS use `store: :ets` or the same
+scoped descriptor as the run. For MCP pass the actual Finch child options.
+The task checks the declared HTTP protocols and looks for the local process.
+The model transport also gets the stock ReqLLM Finch checks when available.
+
+The CLI leaves the host stopped. In an existing `iex -S mix` session, run
+`Mix.Tasks.Exagent.Doctor.run(["--json"])` to see local Server and Jobs
+owners, the Conversations registry, the ETS table owner and registered SQL
+Repos. No conversation or job is created. For PostgreSQL, add `"--check-store"`
+to read one random snapshot key from the selected table through the running
+Repo. This checks read access. It does not run migrations or test writes.
+No model requests are made. Credential checks inspect environment presence.
+
+For CI, compile the consumer first and run `mix exagent.doctor --json`.
+The version 1 JSON contains `status` for the CI verdict and a `checks`
+array. Each row has `id`, `status`, `required`, `action` and `details`.
+Exit 0 allows `unverified` observations and missing optional packages. A
+`missing` required check or bad invocation exits nonzero. For a deployment
+that needs an optional feature, assert its specific row in CI.
+
 ## Common symptoms
 
 | Symptom | Inspect | Next action |

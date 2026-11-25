@@ -1,0 +1,385 @@
+defmodule ExAgent.Mix.Doctor do
+  @moduledoc false
+  alias ExAgent.{Model, Models, Runtime, Store}
+
+  @optional [
+    ecto: Ecto,
+    plug: Plug,
+    telemetry_metrics: Telemetry.Metrics,
+    opentelemetry_api: :opentelemetry,
+    opentelemetry: :opentelemetry_sup,
+    igniter: Igniter
+  ]
+
+  @spec report(atom(), keyword()) :: map()
+  def report(app, opts) do
+    running = Enum.any?(Application.started_applications(), fn {name, _, _} -> name == app end)
+    store = store_checks(opts[:store], opts[:check_store] == true, running)
+
+    checks =
+      model_checks(opts[:model], opts[:profile]) ++
+        stock_transport() ++
+        mcp(opts[:mcp_finch], running) ++
+        optional_checks() ++
+        store ++
+        repo_checks(Application.get_env(app, :ecto_repos, []), running, store) ++
+        [runtime(:server), conversations(opts[:conversations], running), runtime(:jobs)]
+
+    failed = Enum.any?(checks, &(&1.required and &1.status == :missing))
+    %{schema_version: 1, status: if(failed, do: :missing, else: :ok), checks: checks}
+  end
+
+  defp row(id, status, action, details \\ %{}, required \\ true),
+    do: %{id: id, status: status, required: required, action: action, details: details}
+
+  defp model_checks(nil, nil),
+    do: [row("model.profile", :unverified, "Pass --model provider:model or --model test.")]
+
+  defp model_checks(spec, profile) do
+    opts = if profile in [nil, "auto", :auto], do: [], else: [profile: profile_atom(profile)]
+
+    case Model.resolve(spec, opts) do
+      {:ok, %Models.Test{}} ->
+        [
+          row("model.profile", :ok, "Run the scripted model locally.", %{
+            provider: :test,
+            protocol: :in_process
+          })
+        ]
+
+      {:ok, %Models.ReqLLM{model: resolved} = model} ->
+        capabilities = Model.profile(model)
+        env_key = ReqLLM.Keys.env_var_name(resolved.provider)
+        present = System.get_env(env_key) not in [nil, ""]
+
+        [
+          row("model.profile", :ok, "Use these declared capabilities for admission.", %{
+            provider: resolved.provider,
+            protocol: model.profile,
+            tools: capabilities.supports_tools,
+            native_output: capabilities.supports_json_schema_output,
+            streaming: model.profile != :text_v1,
+            catalogue_tools: get_in(resolved.capabilities || %{}, [:tools, :enabled]),
+            catalogue_native_schema: get_in(resolved.capabilities || %{}, [:json, :schema]),
+            catalogue_text_streaming: get_in(resolved.capabilities || %{}, [:streaming, :text])
+          }),
+          row(
+            "model.r1_2",
+            :unverified,
+            "For tools, qualify the mandatory {\"arguments\": object} envelope on the exact endpoint.",
+            %{tools: capabilities.supports_tools}
+          ),
+          row(
+            "model.credentials",
+            if(present, do: :ok, else: :unverified),
+            "Supply the provider key through the environment or the host adapter; validity requires a separate provider check."
+          )
+        ]
+
+      _ ->
+        invalid_profile()
+    end
+  rescue
+    _ -> invalid_profile()
+  end
+
+  defp profile_atom(profile) when is_binary(profile) do
+    Code.ensure_loaded!(Models.ReqLLM)
+    String.to_existing_atom(profile)
+  end
+
+  defp profile_atom(profile) when is_atom(profile), do: profile
+
+  defp invalid_profile,
+    do: [
+      row(
+        "model.profile",
+        :missing,
+        "Choose a resolvable provider:model and a compatible --profile (default auto)."
+      )
+    ]
+
+  defp stock_transport do
+    # In 1.31, the all-provider credential scan can open OAuth files. Select a
+    # registered credential-free provider and retain only the shared Finch checks.
+    running = Process.whereis(ReqLLM.Supervisor) != nil
+
+    if Code.ensure_loaded?(ReqLLM.Doctor) and function_exported?(ReqLLM.Doctor, :run, 1) and
+         (not running or :ollama in ReqLLM.Providers.list()) do
+      %{"checks" => checks} = apply(ReqLLM.Doctor, :run, [[provider: :ollama]])
+
+      for %{"layer" => "finch", "id" => id, "status" => status} <- checks do
+        row(
+          "req_llm." <> id,
+          %{"ok" => :ok, "warning" => :unverified, "error" => :missing}[status],
+          if(id == "finch.runtime",
+            do: "Inspect the configured Finch in the running ReqLLM application.",
+            else: "Use positive pool sizes/counts and supported HTTP protocols in :req_llm."
+          )
+        )
+      end
+    else
+      [
+        row(
+          "req_llm.finch",
+          :unverified,
+          "Inspect the stock ReqLLM Finch configuration in this installation."
+        )
+      ]
+    end
+  end
+
+  defp mcp(nil, _running),
+    do: [
+      row(
+        "mcp.transport",
+        :unverified,
+        "For MCP HTTP, supply the application's :mcp_finch child options with HTTP/1-only pools.",
+        %{},
+        false
+      )
+    ]
+
+  defp mcp(opts, running) do
+    name = Keyword.fetch!(opts, :name)
+    pools = Keyword.get(opts, :pools, %{})
+
+    valid =
+      is_atom(name) and name not in [nil, Req.Finch, ReqLLM.Application.finch_name()] and
+        is_map(pools) and
+        Enum.all?(pools, fn {_origin, pool} ->
+          Keyword.get(pool, :protocols, [:http1]) == [:http1]
+        end)
+
+    if valid do
+      [
+        row("mcp.transport", :ok, "Pass this application's HTTP/1-only Finch to the MCP client."),
+        named("mcp.finch", name, running, "Supervise the configured MCP Finch child.")
+      ]
+    else
+      invalid_mcp()
+    end
+  rescue
+    _ -> invalid_mcp()
+  end
+
+  defp invalid_mcp,
+    do: [
+      row(
+        "mcp.transport",
+        :missing,
+        "Supply a dedicated Finch name and HTTP/1-only default and origin pools."
+      )
+    ]
+
+  defp optional_checks do
+    for {app, module} <- @optional do
+      row(
+        "dependency.#{app}",
+        if(Code.ensure_loaded?(module), do: :ok, else: :missing),
+        "Declare :#{app} in the host dependencies when using its integration.",
+        %{},
+        false
+      )
+    end
+  end
+
+  defp store_checks(%Store.Scope{store: store}, probe, running),
+    do: store_checks(store, probe, running)
+
+  defp store_checks(:ets, probe, running), do: store_checks(Store.normalize(:ets), probe, running)
+
+  defp store_checks({Store.ETS, table}, probe, running)
+       when is_atom(table) or is_reference(table) do
+    ready = Store.ETS.capabilities(table).continuation == :atomic
+
+    [
+      row(
+        "store.ets",
+        availability(ready, running or probe),
+        "Supervise the Store.ETS owner for this table.",
+        %{durability: :ephemeral}
+      )
+    ]
+  end
+
+  defp store_checks({Store.ETS, _}, _, _),
+    do: [row("store.ets", :missing, "Pass the local Store.ETS table name or table identifier.")]
+
+  defp store_checks({Store.Postgres, config}, probe, running) do
+    repo =
+      case config do
+        {repo, _} -> repo
+        repo -> repo
+      end
+
+    reachable = repo_row(repo, running)
+
+    store =
+      cond do
+        not valid_postgres_config?(config) ->
+          row(
+            "store.postgres",
+            :missing,
+            "Use a Repo or {Repo, table: name} with a valid Store table identifier."
+          )
+
+        not probe ->
+          row(
+            "store.postgres",
+            :unverified,
+            "Run --check-store on the running host for a single read from the configured table."
+          )
+
+        reachable.status != :ok ->
+          row(
+            "store.postgres",
+            :missing,
+            "Start the configured Repo before requesting --check-store."
+          )
+
+        true ->
+          postgres_read(config)
+      end
+
+    [reachable, store]
+  end
+
+  defp store_checks(nil, probe, _) do
+    [
+      row(
+        "store.configuration",
+        if(probe, do: :missing, else: :unverified),
+        "For persistence, set :exagent_doctor, store: to the same descriptor used by the host."
+      )
+    ]
+  end
+
+  defp store_checks({mod, _}, probe, _) when is_atom(mod) do
+    [
+      row(
+        "store.custom",
+        if(probe, do: :missing, else: :unverified),
+        "Use the custom Store's read-only health check."
+      )
+    ]
+  end
+
+  defp store_checks(_, _, _),
+    do: [row("store.configuration", :missing, "Supply a supported Store descriptor.")]
+
+  defp valid_postgres_config?(repo) when is_atom(repo), do: true
+
+  defp valid_postgres_config?({repo, opts}) when is_atom(repo) do
+    # Reuse the Store's table identifier validation without running SQL.
+    is_list(opts) and (opts == [] or Keyword.keys(opts) == [:table]) and
+      is_list(Store.Postgres.migration_sql(:up, [version: 1] ++ opts))
+  rescue
+    _ -> false
+  end
+
+  defp valid_postgres_config?(_), do: false
+
+  defp postgres_read(config) do
+    id = "exagent-doctor-" <> Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+
+    case Store.Postgres.load_agent_snapshot(config, id) do
+      {:error, :not_found} ->
+        row("store.postgres", :ok, "Retain the configured Repo and Store migration.")
+
+      _ ->
+        failed_read()
+    end
+  catch
+    _, _ -> failed_read()
+  end
+
+  defp failed_read,
+    do:
+      row(
+        "store.postgres",
+        :missing,
+        "Check Repo connectivity, permissions and the configured Store table migration."
+      )
+
+  defp repo_checks([], _, store) do
+    if Enum.any?(store, &(&1.id == "repo.process")),
+      do: [],
+      else: [
+        row(
+          "repo.configuration",
+          :unverified,
+          "For SQL persistence, declare the host's :ecto_repos and Store.Postgres descriptor.",
+          %{},
+          false
+        )
+      ]
+  end
+
+  defp repo_checks(repos, running, store) when is_list(repos) do
+    repos
+    |> Enum.uniq()
+    |> Enum.map(&repo_row(&1, running))
+    |> Enum.reject(&(&1 in store))
+    |> Enum.map(&%{&1 | required: false})
+  end
+
+  defp repo_checks(_, _, _),
+    do: [row("repo.configuration", :missing, "Set :ecto_repos to a list of Repo modules.")]
+
+  defp repo_row(repo, running) do
+    if is_atom(repo) and Code.ensure_loaded?(repo) and function_exported?(repo, :query, 2) do
+      named("repo.process", repo, running, "Supervise the configured SQL Repo.", %{
+        module: inspect(repo)
+      })
+    else
+      row("repo.process", :missing, "Compile the configured SQL Repo and its adapter.")
+    end
+  end
+
+  defp conversations(nil, _),
+    do:
+      row(
+        "runtime.conversations",
+        :unverified,
+        "Set :conversations to the host's Conversations supervisor name.",
+        %{},
+        false
+      )
+
+  defp conversations(name, running) when is_atom(name) do
+    registry = ExAgent.Conversations.registry_name(name)
+
+    ready =
+      is_pid(Process.whereis(name)) and is_pid(Process.whereis(registry)) and
+        match?({:ok, _}, Registry.meta(registry, :server))
+
+    row(
+      "runtime.conversations",
+      availability(ready, running),
+      "Supervise ExAgent.Conversations under the configured name."
+    )
+  end
+
+  defp conversations(_, _),
+    do: row("runtime.conversations", :missing, "Use the local Conversations supervisor name.")
+
+  defp runtime(kind) do
+    observed = match?({:ok, [_]}, Runtime.list(kind: kind, limit: 1))
+
+    row(
+      "runtime.#{kind}",
+      if(observed, do: :ok, else: :unverified),
+      "Inspect ExAgent.Runtime.list(kind: :#{kind}) on the running host.",
+      %{},
+      false
+    )
+  end
+
+  defp named(id, name, running, action, details \\ %{}),
+    do: row(id, availability(is_pid(Process.whereis(name)), running), action, details)
+
+  defp availability(true, _), do: :ok
+  defp availability(false, true), do: :missing
+  defp availability(false, false), do: :unverified
+end
