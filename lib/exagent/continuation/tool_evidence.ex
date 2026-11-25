@@ -12,18 +12,17 @@ defmodule ExAgent.Continuation.ToolEvidence do
 
   # A name the request did not offer gets the default tool budget, so the model
   # can correct it once per name; it is never executed. Durable compositions
-  # (Frame10/11) persist and validate a zero budget for such names in their
-  # batch bindings, which 2.x records share, so there it stays fatal.
+  # (Frame10/11) persist it in their batch bindings. A batch opened by 2.x
+  # persisted zero, and the run reads the persisted budget, so it stays fatal.
   @unknown_tool_retries %ExAgent.Tool{}.max_retries
-  def unknown_tool_retries(%{continuation_version: version}) when version in [10, 11], do: 0
-  def unknown_tool_retries(_run), do: @unknown_tool_retries
+  def unknown_tool_retries, do: @unknown_tool_retries
 
   def batch(run) do
     limits =
       Map.new(Message.Response.tool_calls(List.last(run.messages)), fn call ->
         tool = run.prepared_tools[call.tool_name]
         hash = if tool, do: elem(Frame.fingerprint(tool), 1)
-        retries = if tool, do: tool.max_retries, else: unknown_tool_retries(run)
+        retries = if tool, do: tool.max_retries, else: @unknown_tool_retries
         {call.tool_name, %{"schema_hash" => hash, "max_retries" => retries}}
       end)
 

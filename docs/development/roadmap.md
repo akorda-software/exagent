@@ -185,7 +185,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | K5 Event v2, stream tipado y telemetría | hecho, cortes 5–11 |
 | K6 Aprobación e interrupciones v2 | hecho, cortes C1–C6 |
 | K7 Modelos multiproveedor | hecho, K7.1–K7.6, K7.6b funciones de salida, native en Anthropic y salida `:prompted` (K7.5 Gemini offline: `:gemini_v1` con R1.2 en los tres modos); K7.7 real: perfiles Responses y Anthropic cualificados contra sus APIs (G3), con `prompt_cache` de Anthropic; Gemini real pendiente de `GOOGLE_API_KEY` |
-| K8 Workflows | W1–W6 implementados |
+| K8 Workflows | W1–W6 implementados; `unknown_tool` con una corrección en 10/11 (punto 7) |
 | K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1), F3.1–F3.4, F4 E1–E5 y F5 implementados |
 | G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). G4 pendiente de autorización. |
@@ -874,6 +874,12 @@ tres timeouts de transporte pasaron al repetir los casos afectados. En main,
 con F3.2 integrado, pasaron las 2.382 pruebas y hubo 36 exclusiones. Todos
 los gates de `bin/check --partitions 9` salieron con 0. Evidencia en
 `.exagent-local/checks/20261124T112047Z-978090/`.
+
+El punto 7 entró en 3.0 (2026-11-25): una tool no ofrecida da una corrección en
+Composition y Flow durables, como en un run. El lote persiste el presupuesto 1;
+un lote abierto por 2.x conserva su 0 porque el run lee los límites persistidos.
+Evidencia offline en `durable_unknown_tool_test.exs` (Composition y Flow) y cuatro
+sondas; `bin/check --partitions 9`: 2565 pruebas, 73 exclusiones, todos los pasos en verde.
 
 ### K9. Runtime con estado — hecho
 

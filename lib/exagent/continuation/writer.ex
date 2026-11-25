@@ -402,6 +402,19 @@ defmodule ExAgent.Continuation.Writer do
   def observed_outcome(pid, run, part, input),
     do: call(pid, {:observed_outcome, run, part, input})
 
+  # The retry budget per tool name of the current batch. Frame10/11 read the
+  # persisted batch: a batch opened by 2.x keeps a zero budget for an unoffered
+  # name.
+  def limits(pid, %{continuation_version: version} = state)
+      when not is_nil(pid) and version in [10, 11] do
+    case call(pid, {:limits10, state}) do
+      %{} = limits -> limits
+      _ -> ExAgent.Continuation.ToolEvidence.batch(state)["limits"]
+    end
+  end
+
+  def limits(_pid, state), do: ExAgent.Continuation.ToolEvidence.batch(state)["limits"]
+
   def tool_resolution(nil, _, _, _, _), do: :ok
 
   def tool_resolution(pid, run, parts, controls, settle_error),
@@ -2141,6 +2154,15 @@ defmodule ExAgent.Continuation.Writer do
     else
       error -> {:reply, error, s}
     end
+  end
+
+  defp handle10({:limits10, run}, _, s) do
+    batch =
+      root10(s)["tool_batches"][
+        ExAgent.Continuation.ToolEvidence.key(run.run_id, run.model_request_id)
+      ]
+
+    {:reply, batch["limits"], s}
   end
 
   defp handle10({:call10, run, id}, _, s) do

@@ -1096,12 +1096,24 @@ defmodule ExAgent.Continuation.Frame do
   defp batch_bindings10?(record, batch) do
     data = request_data10(record, batch["run_id"], batch["request_id"])
 
+    # An unoffered name has one budget per batch: zero if 2.x opened it, the
+    # default tool budget otherwise.
+    unknown =
+      for {name, limit} <- batch["limits"],
+          is_nil(data["tool_descriptors"][name]),
+          uniq: true,
+          do: limit["max_retries"]
+
     Enum.all?(batch["limits"], fn {name, limit} ->
       d = data["tool_descriptors"][name]
 
       limit["schema_hash"] === data["tools"][name] and
-        limit["max_retries"] === if(d, do: d["max_retries"], else: 0)
+        (is_nil(d) or limit["max_retries"] === d["max_retries"])
     end) and
+      Enum.any?(
+        [[], [0], [ExAgent.Continuation.ToolEvidence.unknown_tool_retries()]],
+        &(&1 === unknown)
+      ) and
       Enum.all?(batch["calls"], fn {id, c} ->
         limit =
           record["execution"]["progress"]["runtime"]["children"][batch["run_id"]]["frame"][

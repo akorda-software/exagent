@@ -1242,7 +1242,9 @@ defmodule ExAgent.Continuation.Transition do
         {call.tool_name,
          %{
            "schema_hash" => data["tools"][call.tool_name],
-           "max_retries" => get_in(data, ["tool_descriptors", call.tool_name, "max_retries"]) || 0
+           "max_retries" =>
+             get_in(data, ["tool_descriptors", call.tool_name, "max_retries"]) ||
+               ExAgent.Continuation.ToolEvidence.unknown_tool_retries()
          }}
       end)
 

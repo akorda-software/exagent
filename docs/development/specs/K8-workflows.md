@@ -244,6 +244,8 @@ subir la versión. W2d lo fija.
 6. **Mapper dentro del Writer** (`writer.ex:907,1618`), que uno lento bloquea: 3.x; documentar ya.
 7. **Fuera de alcance:** `unknown_tool` termina el run en 10/11 (`tools-and-output.md:156-158`), K3/3.1;
    `step: :all`, Flow anidado, fan-out dinámico y diferidas en workflows, aditivos 3.x.
+   *Hecho en 3.0 (2026-11-25):* `unknown_tool` da una corrección en 10/11 como en un run; el lote
+   persiste 1 y un lote abierto por 2.x conserva su 0 (design §12).
 
 **Imprescindible para congelar la 3.0: W1–W6** (W6 fija lo que se escribe en 10/11). **3.x:** el
 punto 7, el núcleo de §2.8 y sacar el mapper del Writer.

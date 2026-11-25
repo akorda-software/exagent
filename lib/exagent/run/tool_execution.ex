@@ -472,7 +472,7 @@ defmodule ExAgent.Run.ToolExecution do
   def max_retries(nil), do: 0
   def max_retries(%Tool{max_retries: m}), do: m
 
-  defp max_retries(state, nil), do: ExAgent.Continuation.ToolEvidence.unknown_tool_retries(state)
+  defp max_retries(_state, nil), do: ExAgent.Continuation.ToolEvidence.unknown_tool_retries()
   defp max_retries(_state, tool), do: max_retries(tool)
 
   def decode_args(%Part.ToolCall{} = call) do

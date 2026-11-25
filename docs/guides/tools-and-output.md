@@ -170,8 +170,9 @@ With ReqLLM, an envelope that is not valid JSON or is not exactly
 `{"arguments": {...}}` still fails the request before any hook or effect. A call
 naming a tool the request did not offer is a `:validation_error` with
 `{:unknown_tool, name}` and gets one correction, like the default tool budget.
-In durable compositions it ends the run on the first such call. Durable workflows persist an ordered prefix of the schema errors and
-a `truncated` count. The complete portable error fits in 4096 JSON bytes.
+Durable compositions and flows persist that budget with the tool batch; a batch
+opened by 2.x keeps its budget of zero when it resumes. Durable workflows
+persist an ordered prefix of the schema errors and a `truncated` count. The complete portable error fits in 4096 JSON bytes.
 A rejected argument rewrite by a host hook gets a fixed diagnostic.
 
 If a tool extracts fields from a large binary, ExAgent copies the slices it

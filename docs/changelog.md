@@ -223,6 +223,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   versions during a deploy. Usage limits before IO, a validator `{:fail}` and
   model errors still leave the step running and the record claimed. A live
   failed Flow branch returns its own reason. `step_result` adds `output_name`.
+- A call naming a tool the request did not offer gets one correction in durable
+  Composition and Flow too, as in a plain run, instead of ending the run. The
+  tool batch persists `max_retries: 1` for that name; 2.x readers reject such
+  records, so do not mix versions during a deploy. A batch that 2.x opened keeps
+  its zero budget when 3.0 resumes it. Migration: a durable workflow that relied
+  on the immediate failure now sees a `:validation_error` with
+  `{:unknown_tool, name}` first, and `{:tool_retries_exhausted, name, _}` on a
+  repeated call.
 - `Runtime.pending/2` items add `:call_id` and a per-read `:operation_id`.
 - New companion package `exagent_dashboard` 0.1.0 (in `dashboard/`, not yet
   published): a read-only Phoenix LiveDashboard page with Conversations,

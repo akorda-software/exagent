@@ -47,7 +47,7 @@ defmodule ExAgent.Run.ToolBatch do
             {part.tool_name, part.status, retry, error}
           end)
 
-        limits = ExAgent.Continuation.ToolEvidence.batch(state)["limits"]
+        limits = ExAgent.Continuation.Writer.limits(state.continuation, state)
 
         {retries, error} =
           ExAgent.Continuation.ToolEvidence.reduce(inputs, state.tool_retries, limits)
