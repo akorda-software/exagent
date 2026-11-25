@@ -41,6 +41,18 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Live recovery preserves accepted steering through later tool rounds.
   Durable admission rejects the policy before opening or claiming the workflow.
 
+- Draft 2020-12 `contains` bounds now apply in tools, partial output and final
+  validation. Map outputs require object data and enforce the 64 KiB encoded
+  schema limit on workflow leaves. Textual numeric input that loses decimal
+  precision requests correction or fails the tool envelope. Use strings for
+  arbitrary-precision decimals. Responses tools need explicitly closed objects
+  and must fit the provider's schema-wide budgets to qualify for strict mode.
+- Frame 10/11 rejects prompted map steps before opening the workflow. Use tool
+  mode for durable map results. A Plan with a tool preparation hook accepts
+  approval or denial of its prepared arguments. Inspect the review's
+  `:decisions` before presenting an edit option. A pre-release journal with
+  a different recorded Plan policy fails the definition check on resume.
+
 - Provider input-window rejections now carry `RequestError.reason == :context_overflow`.
   Applications matching the generic `:model_request_failed` atom inside
   `RequestError` should handle the new reason. Opt in to one smaller request

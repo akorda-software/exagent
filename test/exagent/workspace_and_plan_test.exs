@@ -668,7 +668,76 @@ defmodule ExAgent.WorkspaceAndPlanTest do
     engine.new(id: "work", version: "1", kind: kind, steps: [step])
   end
 
+  defmodule PrepareChecklist do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    @impl true
+    def before_tool_call(cap, %{tool_call_id: id} = call, _) do
+      send(cap.owner, {:prepared, id})
+
+      if id == "veto",
+        do: {:skip, {:deny, "Keep the existing checklist"}},
+        else:
+          {:ok,
+           update_in(call.args["items"], fn items ->
+             Enum.map(items, &Map.update!(&1, "content", fn s -> String.trim(s) end))
+           end)}
+    end
+  end
+
   for engine <- [ExAgent.Coordination.Composition, ExAgent.Coordination.Flow] do
+    @tag engine: engine
+    test "#{inspect(engine)} dispatches only the checklist accepted by its preparation hook", %{
+      engine: engine
+    } do
+      start_supervised!({Store.ETS, table: __MODULE__})
+      store = Store.scoped({Store.ETS, __MODULE__}, "prepared")
+      base = config(store, "run")
+      plan = Plan.capability()
+      owner = self()
+      clean = item("pending")
+      padded = %{clean | "content" => "  Verify receipt  "}
+
+      script = [
+        batch(todos("veto", [padded])),
+        fn messages, _ ->
+          send(owner, {:after_veto, reminders(messages)})
+          batch(todos("allowed", [padded]))
+        end,
+        fn messages, _ ->
+          send(owner, {:after_approval, reminders(messages)})
+          "done"
+        end
+      ]
+
+      definition = workflow(engine, base, [plan, %PrepareChecklist{owner: owner}], script)
+
+      opts = [
+        continuation: Map.drop(base, [:definition, :model_ref, :model_codec]),
+        step_options: %{"leaf" => [permissions: Permissions.new!(rules: [{"write_todos", :ask}])]}
+      ]
+
+      assert {:ok, %{status: :paused}} = engine.run(definition, "go", opts)
+      assert_received {:after_veto, []}
+      assert {:ok, [request]} = Continuation.pending(store, "run")
+      assert request.decisions == [:approve, :deny]
+      assert request.args == %{"items" => [clean]}
+      [tool] = Plan.tools(plan)
+      host = [actor: :owner, authorize: fn _, _, _ -> {:ok, "owner"} end, tool: tool]
+
+      assert {:error, :unsupported_decision} =
+               Continuation.decide(store, request, {:approve, args: %{"items" => [padded]}}, host)
+
+      assert {:ok, receipt} = Continuation.decide(store, request, :approve, host)
+      assert {:ok, %{status: :succeeded}} = engine.resume(definition, receipt.continuation, opts)
+      assert_received {:after_approval, [reminder]}
+      assert Jason.decode!(reminder) == [clean]
+      assert_received {:prepared, "veto"}
+      assert_received {:prepared, "allowed"}
+      refute_received {:prepared, _}
+    end
+
     @tag engine: engine
     test "#{inspect(engine)} preserves the input guard's approved arguments", %{engine: engine} do
       start_supervised!({Store.ETS, table: __MODULE__})

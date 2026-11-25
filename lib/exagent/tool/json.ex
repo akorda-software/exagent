@@ -4,7 +4,10 @@ defmodule ExAgent.Tool.JSON do
   def normalize(value), do: normalize(value, [])
 
   def decode_unique(data) do
-    with {:ok, decoded} <- decode_ordered(data), do: unique_value(decoded)
+    with {:ok, decoded} <- Jason.decode(data, objects: :ordered_objects, floats: :decimals),
+         do: unique_value(decoded)
+  catch
+    :inexact_json_number -> error("", "number", "JSON number exceeds supported precision")
   end
 
   def unique_encoded?(data) do
@@ -66,7 +69,25 @@ defmodule ExAgent.Tool.JSON do
     do: Map.new(pairs, fn {key, value} -> {key, plain(value)} end)
 
   defp plain(list) when is_list(list), do: Enum.map(list, &plain/1)
+  defp plain(%Decimal{} = decimal), do: checked_float!(decimal)
   defp plain(value), do: value
+
+  # Keep the same numeric domain for partial and final application JSON. The
+  # shortest decimal must round-trip. For integral floats JSV also compares
+  # against exact BEAM integers, so check the actual integer value as well.
+  def checked_float!(token) when is_binary(token), do: checked_float!(Decimal.new(token))
+
+  def checked_float!(decimal) do
+    with {float, ""} <- Float.parse(Decimal.to_string(decimal, :scientific)),
+         true <- Decimal.equal?(decimal, Decimal.from_float(float)),
+         true <- float != trunc(float) or Decimal.equal?(decimal, Decimal.new(trunc(float))) do
+      float
+    else
+      _ -> throw(:inexact_json_number)
+    end
+  rescue
+    _ in [ArgumentError, Decimal.Error] -> throw(:inexact_json_number)
+  end
 
   defp result_error,
     do: error("", "json", "Tool result must encode valid JSON with unique object keys")

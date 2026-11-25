@@ -149,6 +149,7 @@ defmodule ExAgent.Run.OutputPreview do
       with "{" <> _ = object <- object_input(bytes, preview) do
         decoders = %{
           null: nil,
+          float: &ExAgent.Tool.JSON.checked_float!/1,
           string: &Retention.detach_binary/1,
           object_start: fn parent -> {parent == :root, %{}} end,
           object_push: fn key, value, {root?, map} ->

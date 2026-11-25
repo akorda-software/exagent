@@ -323,10 +323,11 @@ defmodule ExAgent.Coordination.Composition do
     end)
 
     Enum.reduce_while(definition.steps, :ok, fn step, :ok ->
-      rules = ExAgent.Run.Capabilities.guardrails!(step.agent.capabilities)
-
-      case ExAgent.Run.Capabilities.durable_guardrails(rules, :composition) do
-        :ok -> {:cont, :ok}
+      with :ok <- ExAgent.Run.Output.structural_mode(step.agent),
+           rules = ExAgent.Run.Capabilities.guardrails!(step.agent.capabilities),
+           :ok <- ExAgent.Run.Capabilities.durable_guardrails(rules, :composition) do
+        {:cont, :ok}
+      else
         error -> {:halt, error}
       end
     end)
@@ -698,7 +699,7 @@ defmodule ExAgent.Coordination.Composition do
     check!(Record.exact?(step, keys), path)
     check!(Record.text?(step.id), "#{path}.id")
     check!(is_struct(step.agent, ExAgent), "#{path}.agent")
-    ExAgent.Run.Config.capability_package!(step.agent)
+    ExAgent.Run.Config.leaf_definition!(step.agent)
 
     check!(
       Record.exact?(step.model_codec, [:dump, :load]) and is_function(step.model_codec.dump, 1) and

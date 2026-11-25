@@ -69,6 +69,29 @@ defmodule ExAgent.OutputPreviewTest do
     end
   end
 
+  test "streaming previews suppress decimal tokens that would round to an integer" do
+    schema = %{type: "object", properties: %{count: %{type: "integer"}}}
+
+    for mode <- [:native, :prompted, :tool] do
+      bytes = ~s({"count":1.0000000000000001})
+
+      {delta, final} =
+        if mode == :tool,
+          do: {raw(0, "final_result", bytes), call(%{"count" => 2})},
+          else: {{:text_delta, bytes}, text(~s({"count":2}))}
+
+      model = %Source{deltas: [delta], final: final}
+
+      events =
+        ExAgent.new(model: model, output: schema, output_mode: mode)
+        |> ExAgent.run_stream("count")
+        |> Enum.to_list()
+
+      assert previews(events) == []
+      assert {:result, %{output: %{"count" => 2}}} = List.last(events)
+    end
+  end
+
   test "a retained argument fragment owns its budgeted bytes" do
     alias ExAgent.Run.OutputPreview
     slice = binary_part(:binary.copy("x", 2048), 80, 80)

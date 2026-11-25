@@ -35,15 +35,7 @@ defmodule ExAgent.Run.Config do
     check!(instructions?(agent.instructions), :instructions, @instructions)
     check!(tools?(agent.tools), :tools, "a list of %ExAgent.Tool{} structs")
     Enum.each(agent.tools, &Tool.validate_execution!/1)
-    output!(agent.output, agent.output_mode)
-
-    names =
-      Enum.map(ExAgent.Output.branches!(agent.output), fn branch ->
-        if is_map(branch.module),
-          do: ExAgent.OutputSchema.Adapter.validate_json_definition!(branch.module)
-
-        branch.name
-      end)
+    names = output_names!(agent)
 
     check!(
       Enum.all?(agent.tools, fn tool ->
@@ -94,6 +86,23 @@ defmodule ExAgent.Run.Config do
 
   def definition!(_other),
     do: raise(ArgumentError, "expected an %ExAgent{} agent definition built with ExAgent.new/1")
+
+  @doc false
+  def leaf_definition!(agent) do
+    output_names!(agent)
+    capability_package!(agent)
+  end
+
+  defp output_names!(agent) do
+    output!(agent.output, agent.output_mode)
+
+    Enum.map(ExAgent.Output.branches!(agent.output), fn branch ->
+      if is_map(branch.module),
+        do: ExAgent.OutputSchema.Adapter.validate_json_definition!(branch.module)
+
+      branch.name
+    end)
+  end
 
   @doc false
   # The capability guard of a definition: loaded capabilities without 2.x hooks

@@ -234,7 +234,49 @@ defmodule ExAgent.PromptedOutputTest do
     assert inspect(error) =~ ":composition_request_projection"
   end
 
-  defp composition(agent, store, id) do
+  defmodule CanonicalHistory do
+    use ExAgent.Capability
+    @impl true
+    def before_model_request(_, request, _), do: {:ok, %{request | messages: request.history}}
+  end
+
+  test "a prompted map leaf fails before opening the store even when a hook restores history", %{
+    store: store
+  } do
+    for engine <- [ExAgent.Coordination.Composition, ExAgent.Coordination.Flow] do
+      agent =
+        ExAgent.new(
+          model: %Test{script: [answer("{}")]},
+          output: %{type: "object"},
+          output_mode: :prompted,
+          capabilities: [CanonicalHistory]
+        )
+
+      id = Atom.to_string(engine)
+
+      assert {:error, %{reason: {:unsupported, :composition_request_projection}}} =
+               composition(agent, store, id, engine)
+
+      assert {:error, :not_found} = Store.load_record(store, :agent, id)
+      refute_received {:request, _, _}
+    end
+  end
+
+  test "a replaced output schema must fit the size limit on every workflow leaf", %{store: store} do
+    agent = ExAgent.new(model: %Test{}, output: %{type: "object"})
+    big = %{type: "object", description: String.duplicate("x", 65_536)}
+
+    for engine <- [ExAgent.Coordination.Composition, ExAgent.Coordination.Flow],
+        output <- [big, [:text, ExAgent.Output.tool(big)]] do
+      assert_raise ArgumentError, ~r/65536/, fn ->
+        composition(%{agent | output: output}, store, "big", engine)
+      end
+
+      assert {:error, :not_found} = Store.load_record(store, :agent, "big")
+    end
+  end
+
+  defp composition(agent, store, id, engine \\ ExAgent.Coordination.Composition) do
     step = %{
       id: "A",
       agent: agent,
@@ -248,13 +290,13 @@ defmodule ExAgent.PromptedOutputTest do
       }
     }
 
-    definition =
-      ExAgent.Coordination.Composition.new(id: "sequence", version: "1", steps: [step])
+    kind = if engine == ExAgent.Coordination.Flow, do: :parallel, else: :sequence
+    definition = engine.new(id: "sequence", version: "1", kind: kind, steps: [step])
 
     config =
       Map.drop(config(store, id), [:definition, :model_ref, :model_codec, :deadline_at])
 
-    ExAgent.Coordination.Composition.run(definition, "initial", continuation: config)
+    engine.run(definition, "initial", continuation: config)
   end
 
   # An effect that needs approval, then the final answer in `mode`.

@@ -267,8 +267,8 @@ previous checklist, and an approved empty list projects `[]`.
 For a paused checklist call, inspect `request.decisions`. When it includes
 `:edit`, pass `{:approve, args: %{"items" => items}}` and the offered
 `write_todos` tool to `ExAgent.Continuation.decide/4`. A workflow node with a
-`:tool_input` guardrail offers plain approval or denial, because its guard
-already checked the prepared arguments before the pause. Other hooks that
+`:tool_input` guardrail or a `before_tool_call/3` hook offers plain approval
+or denial of the arguments that passed preparation before the pause. Hooks that
 change the request messages, including active `ClearToolResults` edits, still
 return `{:unsupported, :composition_request_projection}`.
 

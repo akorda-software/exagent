@@ -66,6 +66,14 @@ defmodule ExAgent.Run.Output do
 
   def json_output_tools(_), do: []
 
+  # A Frame10/11 map result must be backed by an output-tool resolution.
+  # Check the definition before opening a workflow or preparing a loaded child.
+  def structural_mode(%ExAgent{output_mode: :prompted, output: schema})
+      when is_non_struct_map(schema),
+      do: {:error, {:unsupported, :composition_request_projection}}
+
+  def structural_mode(_), do: :ok
+
   # The typed modes prepare the same JSV validator from the advertised schema,
   # so `:tool`, `:native` and `:prompted` apply one pre-check before the Ecto
   # changeset.

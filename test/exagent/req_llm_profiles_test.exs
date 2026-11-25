@@ -1040,13 +1040,15 @@ defmodule ExAgent.ReqLLMProfilesTest do
         },
         "level" => %{"type" => ["integer", "null"], "minimum" => 0, "description" => "Level"}
       },
-      "required" => ["level", "items"]
+      "required" => ["level", "items"],
+      "additionalProperties" => false
     }
 
     tools =
       for {name, schema} <- [
             {"object", @object},
             {"closed", closed},
+            {"implicit", Map.delete(closed, "additionalProperties")},
             {"optional", optional},
             {"open", open},
             {"formatted",
@@ -1061,6 +1063,7 @@ defmodule ExAgent.ReqLLMProfilesTest do
     assert strict == %{
              "object" => true,
              "closed" => true,
+             "implicit" => false,
              "optional" => false,
              "open" => false,
              "formatted" => false
@@ -1085,6 +1088,50 @@ defmodule ExAgent.ReqLLMProfilesTest do
     assert [{_, payload}] = requests()
     assert [%{"strict" => true}] = payload["tools"]
     refute_receive {:effect, _, _}, 0
+  end
+
+  test "Responses strict limits include the envelope, sibling properties and anyOf branches" do
+    alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
+
+    object = fn props ->
+      %{
+        "type" => "object",
+        "properties" => props,
+        "required" => Map.keys(props),
+        "additionalProperties" => false
+      }
+    end
+
+    wrap = fn schema -> object.(%{"arguments" => schema}) end
+    enum = fn n -> %{"type" => "integer", "enum" => Enum.to_list(1..n)} end
+    combined = fn n -> wrap.(object.(%{"a" => enum.(500), "b" => %{"anyOf" => [enum.(n)]}})) end
+    assert Envelope.strict?(combined.(500))
+    refute Envelope.strict?(combined.(501))
+
+    agent = ExAgent.new(model: %ExAgent.Models.Test{}, output: object.(%{"code" => enum.(1001)}))
+    {_, tools, _, _} = ExAgent.Run.Output.output_config(agent)
+    refute Envelope.strict?(Envelope.prepare!(tools)["final_result"].wire)
+    refute Envelope.strict?(wrap.(%{"type" => "object", "properties" => %{}}))
+
+    text = %{"type" => "string"}
+    props = Map.new(1..4999, &{Integer.to_string(&1), text})
+    assert Envelope.strict?(wrap.(object.(props)))
+    refute Envelope.strict?(wrap.(object.(Map.put(props, "more", text))))
+    nested = Enum.reduce(1..9, text, fn _, sub -> object.(%{"v" => sub}) end)
+    assert Envelope.strict?(wrap.(nested))
+    refute Envelope.strict?(wrap.(wrap.(nested)))
+
+    # "arguments" consumes nine characters of the shared string budget.
+    name = String.duplicate("π", 119_991)
+    assert Envelope.strict?(wrap.(object.(%{name => text})))
+    refute Envelope.strict?(wrap.(object.(%{(name <> "x") => text})))
+
+    small = Enum.map(1..250, &Integer.to_string/1)
+    remaining = 15_000 - Enum.sum(Enum.map(small, &byte_size/1))
+    final = String.duplicate("π", remaining)
+    limit = fn value -> wrap.(%{"type" => "string", "enum" => [value | small]}) end
+    assert Envelope.strict?(limit.(final))
+    refute Envelope.strict?(limit.(final <> "π"))
   end
 
   test "Anthropic and Responses map schemas use each stock wire mode" do

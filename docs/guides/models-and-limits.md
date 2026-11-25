@@ -147,7 +147,13 @@ GPT-6 Luna otherwise drops on parallel calls. To opt a tool in, make each
 optional property required and nullable (`anyOf` with `null`) and keep to
 `type`, `properties`, `required`, `additionalProperties`, `items`, `anyOf`,
 `enum`, `minItems`/`maxItems`, numeric bounds, `pattern`, `description` and
-`title`.
+`title`. Set `additionalProperties: false` explicitly on every object,
+including empty ones. Qualification counts the mandatory envelope and all
+branches together. It allows 5,000 properties, 10 nesting levels, 1,000 enum
+entries and 120,000 characters of property names and enum strings. In a single
+enum of more than 250 entries, its strings may total up to 15,000 characters.
+Schemas beyond these limits use `strict: false` and retain local validation.
+[OpenAI Structured Outputs limits](https://developers.openai.com/api/docs/guides/structured-outputs#limitations-on-enum-size)
 
 What a profile can never do fails in `ExAgent.new/1` with an `ArgumentError`
 naming the model and profile, for example

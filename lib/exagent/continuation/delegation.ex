@@ -52,7 +52,7 @@ defmodule ExAgent.Continuation.Delegation do
     with {:ok, _} <- descriptor_data(descriptor),
          %ExAgent{} = agent <- agent(descriptor.delegate, context, args),
          :ok <- check_agent_overflow(agent),
-         %ExAgent{} <- ExAgent.Run.Config.capability_package!(agent),
+         %ExAgent{} <- ExAgent.Run.Config.leaf_definition!(agent),
          :ok <- guardrail_boundary(agent, :agent_continuation_delegate),
          prompt when is_binary(prompt) <- argument(args, descriptor.prompt_arg) do
       {:ok, agent, prompt, descriptor.options, descriptor.config}
@@ -99,7 +99,8 @@ defmodule ExAgent.Continuation.Delegation do
          {:ok, %ExAgent{} = agent, opts, %{model_codec: codec} = codecs} <-
            entry.load.(context, args),
          :ok <- check_loaded_projection(agent),
-         %ExAgent{} <- ExAgent.Run.Config.capability_package!(agent),
+         %ExAgent{} <- ExAgent.Run.Config.leaf_definition!(agent),
+         :ok <- ExAgent.Run.Output.structural_mode(agent),
          :ok <- guardrail_boundary(agent, :composition),
          true <- Record.exact?(codecs, [:model_codec]),
          true <-

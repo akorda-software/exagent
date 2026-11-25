@@ -8,6 +8,8 @@ defmodule ExAgent.Tool.Validator do
     atoms: false,
     warnings: :silent,
     vocabularies: %{
+      "https://json-schema.org/draft/2020-12/vocab/applicator" =>
+        ExAgent.Tool.ApplicatorVocabulary,
       "https://json-schema.org/draft/2020-12/vocab/validation" =>
         ExAgent.Tool.ValidationVocabulary,
       "https://json-schema.org/draft-07/--fallback--vocab/validation" =>
@@ -25,10 +27,16 @@ defmodule ExAgent.Tool.Validator do
   def prepare_partial_output(schema) do
     opts =
       Keyword.update!(@build_opts, :vocabularies, fn vocabs ->
-        Map.new(vocabs, fn {uri, _} -> {uri, ExAgent.OutputSchema.PartialVocabulary} end)
+        Map.new(vocabs, fn
+          {uri, ExAgent.Tool.ValidationVocabulary} ->
+            {uri, ExAgent.OutputSchema.PartialVocabulary}
+
+          other ->
+            other
+        end)
       end)
 
-    prepare(schema, opts)
+    with :ok <- ExAgent.OutputSchema.Size.check(schema), do: prepare(schema, opts)
   end
 
   defp prepare(schema, build_opts) do

@@ -78,7 +78,7 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
 
   # OpenAI strict mode constrains a call to its schema, but stock 1.31 first marks
   # every property required and closes every object. A wire schema qualifies only
-  # where that rewrite is a narrowing: every object lists all its properties as
+  # where that rewrite preserves the schema: every object lists all its properties as
   # required and allows no others, and every keyword is one whose strict meaning
   # was checked against the API. Anything else keeps `strict: false`.
   @strict_object ~w(type properties required additionalProperties description title)
@@ -86,29 +86,84 @@ defmodule ExAgent.Models.ReqLLMEnvelope do
   @strict_scalar ~w(type enum description title minimum maximum exclusiveMinimum exclusiveMaximum pattern)
   @strict_types ~w(string integer number boolean null)
 
-  def strict?(%{"type" => "object", "properties" => properties} = schema)
-      when is_map(properties) do
-    only?(schema, @strict_object) and
-      Enum.sort(Map.get(schema, "required", [])) == Enum.sort(Map.keys(properties)) and
-      Map.get(schema, "additionalProperties", false) == false and
-      Enum.all?(Map.values(properties), &strict?/1)
+  def strict?(%{"type" => "object"} = wire) do
+    strict_node(wire, 0, %{properties: 5_000, enums: 1_000, characters: 120_000})
+    true
+  catch
+    :non_strict_schema -> false
   end
 
-  def strict?(%{"type" => "array", "items" => items} = schema) when is_map(items),
-    do: only?(schema, @strict_array) and strict?(items)
+  def strict?(_), do: false
 
-  def strict?(%{"anyOf" => [_ | _] = variants} = schema),
-    do: only?(schema, ~w(anyOf description title)) and Enum.all?(variants, &strict?/1)
+  defp strict_node(%{"type" => "object", "properties" => properties} = schema, depth, budget)
+       when is_map(properties) do
+    qualify!(
+      depth < 10 and only?(schema, @strict_object) and
+        Enum.sort(Map.get(schema, "required", [])) == Enum.sort(Map.keys(properties)) and
+        schema["additionalProperties"] === false
+    )
 
-  def strict?(%{"type" => type} = schema) do
+    budget = spend(budget, :properties, map_size(properties))
+
+    Enum.reduce(properties, budget, fn {name, sub}, budget ->
+      strict_node(sub, depth + 1, spend(budget, :characters, characters(name)))
+    end)
+  end
+
+  defp strict_node(%{"type" => "array", "items" => items} = schema, depth, budget) do
+    qualify!(depth < 10 and only?(schema, @strict_array))
+    strict_node(items, depth + 1, budget)
+  end
+
+  defp strict_node(%{"anyOf" => [_ | _] = variants} = schema, depth, budget) do
+    qualify!(depth < 10 and only?(schema, ~w(anyOf description title)))
+    Enum.reduce(variants, budget, &strict_node(&1, depth + 1, &2))
+  end
+
+  defp strict_node(%{"type" => type} = schema, _depth, budget) do
     types = List.wrap(type)
 
-    only?(schema, @strict_scalar) and types != [] and
-      Enum.all?(types, &(&1 in @strict_types))
+    qualify!(
+      only?(schema, @strict_scalar) and types != [] and Enum.all?(types, &(&1 in @strict_types))
+    )
+
+    enum_budget(Map.get(schema, "enum", []), budget)
   end
 
-  def strict?(%{"enum" => [_ | _]} = schema), do: only?(schema, ~w(enum description title))
-  def strict?(_schema), do: false
+  defp strict_node(%{"enum" => [_ | _] = values} = schema, _depth, budget) do
+    qualify!(only?(schema, ~w(enum description title)))
+    enum_budget(values, budget)
+  end
+
+  defp strict_node(_, _, _), do: throw(:non_strict_schema)
+
+  defp enum_budget(values, budget) do
+    n = length(values)
+    budget = spend(budget, :enums, n)
+
+    count =
+      Enum.reduce(values, 0, fn
+        s, acc when is_binary(s) -> acc + characters(s)
+        v, acc when is_number(v) or is_boolean(v) or is_nil(v) -> acc
+        _, _ -> throw(:non_strict_schema)
+      end)
+
+    qualify!(n <= 250 or count <= 15_000)
+    spend(budget, :characters, count)
+  end
+
+  defp characters(s), do: characters(s, 0)
+  defp characters(<<_::utf8, rest::binary>>, n), do: characters(rest, n + 1)
+  defp characters(<<>>, n), do: n
+
+  defp spend(budget, key, amount) do
+    left = Map.fetch!(budget, key) - amount
+    qualify!(left >= 0)
+    Map.put(budget, key, left)
+  end
+
+  defp qualify!(true), do: :ok
+  defp qualify!(false), do: throw(:non_strict_schema)
 
   defp only?(schema, keys), do: Enum.all?(Map.keys(schema), &(&1 in keys))
 

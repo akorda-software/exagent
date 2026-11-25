@@ -19,21 +19,19 @@ defmodule ExAgent.OutputSchema.Adapter do
   end
 
   def prepare_json_schema(schema) do
-    limit = ExAgent.Retention.control_bytes()
+    with {:ok, normal} <- normalize_json_schema(schema), do: Validator.prepare(normal)
+  end
 
-    with {:ok, %{"type" => "object"} = normal} <- JSON.normalize(schema),
-         true <- IO.iodata_length(Jason.encode_to_iodata!(normal)) <= limit do
-      Validator.prepare(normal)
+  def normalize_json_schema(schema) do
+    with :ok <- ExAgent.OutputSchema.Size.check(schema),
+         {:ok, %{"type" => "object"} = normal} <- JSON.normalize(schema) do
+      {:ok, normal}
     else
       {:error, _} = error ->
         error
 
       _ ->
-        JSON.error(
-          "",
-          "schema",
-          "Expected a JSON Schema with type object within #{limit} encoded bytes"
-        )
+        JSON.error("", "schema", "Expected a JSON Schema with type object")
     end
   end
 

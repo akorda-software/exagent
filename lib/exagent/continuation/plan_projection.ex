@@ -9,7 +9,12 @@ defmodule ExAgent.Continuation.PlanProjection do
     %{
       "max_items" => cap.max_items,
       "max_bytes" => cap.max_bytes,
-      "allow_edit" => not Enum.any?(run.guardrails, &(&1.stage == :tool_input))
+      "allow_edit" =>
+        not Enum.any?(run.guardrails, &(&1.stage == :tool_input)) and
+          not Enum.any?(run.capabilities, fn cap ->
+            module = ExAgent.Run.Capabilities.impl(cap)
+            Code.ensure_loaded?(module) and function_exported?(module, :before_tool_call, 3)
+          end)
     }
   end
 

@@ -787,14 +787,23 @@ agent = ExAgent.new(model: model, output: schema, output_mode: :prompted)
 {:ok, %ExAgent.Result{output: %{"metres" => 12}}} = ExAgent.run(agent, "Distance?")
 ```
 
-The root must declare `type: "object"`. Each schema can contain up to 65,536
-encoded JSON bytes. Atom and string keys are accepted in the definition. Keys
+The root must declare `type: "object"` and the result must be an object, including
+when a draft 7 root reference resolves to another type. Each output branch can
+contain up to 65,536 compact JSON bytes, including escapes. This limit also applies
+to workflow steps and loaded delegates. Atom and string keys are accepted in the definition. Keys
 that collide when normalized raise `ArgumentError`. Local validation supports
 draft 2020-12 (default) and draft 7, including local references. External
 schema fetching and executable casts are disabled. ReqLLM tool and native
 requests use the adapter's reference-free subset. Use prompted mode when the
 schema depends on local references. Failed validations return JSON-pointer
 diagnostics to the model and spend the agent's output retry budget.
+
+Draft 2020-12 `minContains` and `maxContains` count array elements matching
+`contains` in tools, previews and final answers. For textual JSON, ExAgent
+checks decimal and exponent tokens before delivering a float. A token such as
+`1.0000000000000001` fails validation even if the machine float would satisfy
+`type: "integer"`. Use a JSON string when the application needs arbitrary
+decimal precision. Integer tokens retain integer precision.
 
 The default output tool is `final_result`. In a union the default map branch is
 `final_result_json`. Use `ExAgent.Output.tool(schema, name: "distance")` to
@@ -814,8 +823,10 @@ new definition for new runs. Resume in-flight runs with their original definitio
 Frame 3 approvals can resume in all three modes. A durable composition, flow
 or delegated leaf (Frame 10/11) requires an output tool to certify a map
 result. Native map output and map unions permitting text fail before model IO
-with `{:unsupported, :composition_json_output_without_tool}`. Prompted leaves
-retain the existing `{:unsupported, :composition_request_projection}` rejection.
+with `{:unsupported, :composition_json_output_without_tool}`. A direct prompted
+map step returns `{:unsupported, :composition_request_projection}` before the
+workflow opens or claims its record. For a dynamically loaded delegate, ExAgent
+checks the mode as soon as the loader returns the child's definition.
 
 ## Return an Ecto struct
 

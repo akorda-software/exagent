@@ -97,9 +97,9 @@ defmodule ExAgent.OutputSchema do
   @doc "Return a normalized JSON Schema map or derive a JSON Schema from an Ecto module."
   @spec json_schema(ExAgent.Output.schema()) :: map()
   def json_schema(schema) when is_non_struct_map(schema) do
-    case JSON.normalize(schema) do
+    case Adapter.normalize_json_schema(schema) do
       {:ok, normal} -> normal
-      {:error, _} -> raise ArgumentError, "expected a JSON Schema with unique JSON keys"
+      {:error, [%{message: message} | _]} -> raise ArgumentError, message
     end
   end
 
@@ -116,12 +116,15 @@ defmodule ExAgent.OutputSchema do
   diagnostics, the result contains a generic changeset error.
   """
   @spec validate(ExAgent.Output.schema(), map()) :: {:ok, map()} | {:error, [map()]}
-  def validate(schema, data) when is_non_struct_map(schema) do
+  def validate(schema, data) when is_non_struct_map(schema) and is_non_struct_map(data) do
     with {:ok, root} <- Adapter.prepare_json_schema(schema),
          {:ok, value} <- JSON.normalize(data) do
       Validator.validate(value, root)
     end
   end
+
+  def validate(schema, _) when is_non_struct_map(schema),
+    do: JSON.error("", "type", "Expected an object")
 
   def validate(mod, data), do: Adapter.implementation!().validate(mod, data)
 end

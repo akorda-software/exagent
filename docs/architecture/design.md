@@ -418,6 +418,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - *Salida* (`ExAgent.new/1`).
   - `:output` acepta texto, módulo Ecto, mapa JSON Schema o, en modo tool, una especificación de rama o unión. Los modos native y prompted requieren un solo esquema. `output_retries` vale 1 por defecto.
   - Un mapa exige raíz `type: "object"`, claves sin colisiones, hasta 65.536 bytes JSON y esquema compilable por JSV al construir. Devuelve mapas con claves de cadena en los tres modos. Las previews validan con JSV omitiendo solo el keyword `required`; la validación terminal conserva el esquema completo.
+  - El recuento se detiene antes de normalizar el árbol que rebasa el límite, también en hojas y delegados durables. En draft 2020-12 el aplicador de JSV conserva el número de coincidencias de `contains` en todos los validadores. El JSON textual admite enteros y decimales que conservan el valor en la representación pública.
   - `:text`: si la respuesta llega vacía, reintenta con "Please respond.".
   - Ecto + `:tool`: crea la tool sintética `final_result`, cuyos argumentos valida JSV contra el esquema anunciado y después `OutputSchema.validate/2`. Un fallo produce un `Part.Retry` con `tool_call_id`. Gana la primera llamada de salida; las demás y sus hermanas reciben un stub `:not_executed`.
   - Ecto + `:native`: el esquema viaja en `params.output_object`. El texto debe ser un objeto JSON estricto, con claves únicas y sin fences ni reparación. Se valida con JSV contra el esquema anunciado y después con el changeset. Exige `supports_json_schema_output: true`; en ReqLLM, los perfiles `:chat_tools_v1` y `:openai_responses_v1`, y `:anthropic_messages_v1` si el catálogo declara `json.schema`.
@@ -1733,6 +1734,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** El journal vacío tampoco acredita pureza de instrucciones, codecs, preflight del modelo u observadores. Persistir el resultado de cada callback requeriría un nuevo protocolo de preparación.
 - **Impacto y migración.** Ante `:claimed`, reconciliar la preparación del host antes de recuperar el lease. Los registros 2.x y los terminales de workflows conservan sus formatos.
 - **Evidencia.** `continuation_runtime_test.exs`, `flow_runtime_test.exs` y `context_overflow_test.exs` cubren la negativa antes de IO, identidad del propietario, uso disperso, cuota, streaming y steering. Verificación offline.
+
+### 2026-11-25 — Validación uniforme del esquema de salida y del checklist aprobado
+
+- **Problema.** Un mapa podía eludir restricciones de cardinalidad, tipo, tamaño o precisión por la vía de entrada elegida. Un hook podía retirar la instrucción prompted antes del rechazo estructural o quedar eludido al editar un checklist ya preparado.
+- **Decisión.** El aplicador 2020-12 entrega ambos límites a la misma validación de `contains` que registra los índices evaluados. El presupuesto de esquema se carga por miembro antes de JSV, también en las hojas. La salida pública exige datos objeto y la decodificación compara los decimales con el valor que devolvería el float. Responses cualifica el sobre completo, con cierre explícito y límites agregados. Frame10/11 decide el modo prompted por la definición y restringe la aprobación a los argumentos preparados si hay guardrail de entrada o hook de preparación.
+- **Alternativas.** Rechazar ambos keywords descartaría esquemas que JSV ya sabe evaluar. Serializar primero todo el esquema desplazaría el coste antes de la comprobación. Repetir un hook al despachar una edición introduciría otro efecto sin fase de confirmación.
+- **Impacto y migración.** Enviar decimales de precisión arbitraria como cadenas, cerrar los objetos para optar a strict y usar modo tool para resultados de mapa estructurales. Presentar las decisiones permitidas por la revisión persistida. Una política de Plan distinta de la registrada en la candidata previa requiere su definición original. Se conserva el formato 2.x y el sobre R1.2.
+- **Evidencia.** `json_schema_output_test.exs`, `output_preview_test.exs`, `prompted_output_test.exs`, `workspace_and_plan_test.exs` y `req_llm_profiles_test.exs` reproducen los límites en local. Las fixtures publicadas cubren restauración y el gate R1.2 cubre el sobre. La aceptación por proveedores reales sigue pendiente.
 
 ### 2026-11-25 — Progreso y aprobación en el POST de MCP
 
