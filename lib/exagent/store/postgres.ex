@@ -32,6 +32,11 @@ defmodule ExAgent.Store.Postgres do
   The snapshots table is `exagent_snapshots` by default; override it with
   `{ExAgent.Store.Postgres, {MyApp.Repo, table: "my_snapshots"}}`.
 
+  After applying SQL migration 3, use `{MyApp.Repo, segments: true}` as the
+  Store config to write large records and snapshots as immutable fragments.
+  The same config reads inline rows from earlier versions. Switch all owners
+  of that table together before enabling fragmented writes.
+
   ## Why not own the database?
 
   A library shouldn't own your connection pool, credentials or migrations. The
@@ -45,6 +50,7 @@ defmodule ExAgent.Store.Postgres do
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Continuation.{Record, Storage, Transition}
   alias ExAgent.RuntimeIdentity
+  alias ExAgent.Store.Postgres.Segments
 
   @default_table "exagent_snapshots"
 
@@ -52,15 +58,18 @@ defmodule ExAgent.Store.Postgres do
     repo.query(sql, params, log: false, telemetry_event: nil)
   end
 
-  defp conf(repo) when is_atom(repo), do: {repo, identifier!(@default_table)}
+  defp conf(repo) when is_atom(repo), do: conf({repo, []})
 
-  defp conf({repo, []}) when is_atom(repo), do: conf(repo)
+  defp conf({repo, opts}) when is_atom(repo) do
+    opts =
+      ExAgent.Options.validate!(opts, "Store.Postgres", table: @default_table, segments: false)
 
-  defp conf({repo, [table: name]}) when is_atom(repo) and is_binary(name),
-    do: {repo, identifier!(name)}
+    ExAgent.Options.check!(is_boolean(opts[:segments]), "Store.Postgres", :segments, "a boolean")
+    {repo, identifier!(opts[:table]), opts[:segments]}
+  end
 
   defp conf(_),
-    do: raise(ArgumentError, "expected Repo or {Repo, table: name} for Store.Postgres")
+    do: raise(ArgumentError, "expected Repo or {Repo, options} for Store.Postgres")
 
   defp identifier!(name) when is_binary(name) do
     if Regex.match?(~r/\A[a-zA-Z_][a-zA-Z0-9_]{0,62}\z/, name),
@@ -68,24 +77,25 @@ defmodule ExAgent.Store.Postgres do
       else: raise(ArgumentError, "invalid Store table identifier")
   end
 
+  defp identifier!(_), do: raise(ArgumentError, "invalid Store table identifier")
+
+  @doc false
+  def validate_config!(config) do
+    {_, _, segments?} = conf(config)
+    if segments?, do: :segments, else: :inline
+  end
+
   # ----- agents -------------------------------------------------------------
   @impl true
   def save_agent_snapshot(config, %Snapshot{} = snap) do
-    {repo, table} = conf(config)
-
     with {:ok, binary} <- Storage.encode_snapshot(snap),
-         do: save_legacy(repo, table, agent_key(snap.agent_id), binary)
+         do: save_snapshot(conf(config), :agent, snap.agent_id, snap.revision, binary)
   end
 
   @impl true
   def load_agent_snapshot(config, agent_id) do
-    {repo, table} = conf(config)
-
-    case private_query(repo, "SELECT data FROM #{table} WHERE key = $1", [agent_key(agent_id)]) do
-      {:ok, %{rows: [[binary | _] | _]}} -> Storage.snapshot(binary, :agent, agent_id)
-      {:ok, %{rows: []}} -> {:error, :not_found}
-      {:error, _} = e -> e
-    end
+    with {:ok, bytes} <- load_document(conf(config), agent_key(agent_id)),
+         do: Storage.snapshot(bytes, :agent, agent_id)
   end
 
   @impl true
@@ -93,16 +103,21 @@ defmodule ExAgent.Store.Postgres do
 
   @doc false
   def list_agent_snapshots(config, namespace) do
-    {repo, table} = conf(config)
+    {repo, table, segments?} = conf(config)
     {predicate, params} = inventory_filter(namespace)
-    sql = "SELECT key, data FROM #{table} WHERE " <> predicate
+    {source, cols} = document_projection(table, segments?)
+    sql = "SELECT key, #{Enum.join(cols, ", ")} FROM #{source} WHERE " <> predicate
 
     ExAgent.Store.protect(
       fn ->
         with {:ok, %{rows: rows}} <- private_query(repo, sql, params) do
           ExAgent.Store.Inventory.collect(rows, fn
-            ["agent:" <> key, bytes] -> ExAgent.Store.Inventory.decode(key, bytes, namespace)
-            _ -> {:error, :invalid_snapshot}
+            ["agent:" <> key | fields] ->
+              with {:ok, bytes} <- decode_document(fields),
+                   do: ExAgent.Store.Inventory.decode(key, bytes, namespace)
+
+            _ ->
+              {:error, :invalid_snapshot}
           end)
         else
           {:error, _} = error -> error
@@ -112,6 +127,14 @@ defmodule ExAgent.Store.Postgres do
       :load
     )
   end
+
+  defp document_projection(table, false), do: {table, ["data"]}
+
+  defp document_projection(table, true),
+    do: {"#{table} AS root", [Segments.projection(table, "root"), "root.segment_digest"]}
+
+  defp decode_document([bytes]), do: {:ok, bytes}
+  defp decode_document(fields), do: Segments.decode(fields)
 
   defp inventory_filter(:all), do: {"key LIKE 'agent:%'", []}
 
@@ -127,7 +150,7 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def list_agent_headers(config, namespace, after_key, count) when count in 1..101 do
-    {repo, table} = conf(config)
+    {repo, table, _} = conf(config)
     prefix = agent_key(RuntimeIdentity.namespace_prefix(namespace) || "")
 
     {op, lower} =
@@ -190,50 +213,36 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def delete_agent_snapshot(config, agent_id) do
-    {repo, table} = conf(config)
-
-    delete_legacy(repo, table, agent_key(agent_id))
+    delete_legacy(conf(config), agent_key(agent_id))
   end
 
   # ----- sessions -----------------------------------------------------------
   @impl true
   def save_session_snapshot(config, %SessionSnapshot{} = snap) do
-    {repo, table} = conf(config)
-
     with {:ok, binary} <- Storage.encode_snapshot(snap),
-         do: save_legacy(repo, table, session_key(snap.session_id), binary)
+         do: save_snapshot(conf(config), :session, snap.session_id, snap.revision, binary)
   end
 
   @impl true
   def load_session_snapshot(config, session_id) do
-    {repo, table} = conf(config)
-
-    case private_query(repo, "SELECT data FROM #{table} WHERE key = $1", [session_key(session_id)]) do
-      {:ok, %{rows: [[binary | _] | _]}} ->
-        Storage.snapshot(binary, :session, session_id)
-
-      {:ok, %{rows: []}} ->
-        {:error, :not_found}
-
-      {:error, _} = error ->
-        error
-    end
+    with {:ok, bytes} <- load_document(conf(config), session_key(session_id)),
+         do: Storage.snapshot(bytes, :session, session_id)
   end
 
   @impl true
   def delete_session_snapshot(config, session_id) do
-    {repo, table} = conf(config)
-
-    delete_legacy(repo, table, session_key(session_id))
+    delete_legacy(conf(config), session_key(session_id))
   end
 
   # ----- schema -------------------------------------------------------------
   @doc false
   @spec snapshot_schema_readable?(module() | {module(), keyword()}) :: boolean()
   def snapshot_schema_readable?(config) do
-    {repo, table} = conf(config)
+    {repo, table, segments?} = conf(config)
     sql = "SELECT key, data, updated_at, snapshot_revision FROM #{table} LIMIT 0"
-    match?({:ok, %{rows: []}}, private_query(repo, sql, []))
+
+    match?({:ok, %{rows: []}}, private_query(repo, sql, [])) and
+      (not segments? or Segments.schema_readable?(repo, table))
   end
 
   @doc """
@@ -262,6 +271,8 @@ defmodule ExAgent.Store.Postgres do
   Version 1 creates the snapshots table. Its rollback deletes that table and its contents.
   Version 2 adds a generated revision and a partial index. Its rollback removes
   only those derived objects and their table-specific helper.
+  Version 3 adds the optional fragmented layout. Its rollback requires a table
+  with no fragmented documents.
   """
   @spec migration_sql(:up | :down, keyword()) :: [String.t()]
   def migration_sql(direction, opts) do
@@ -280,6 +291,9 @@ defmodule ExAgent.Store.Postgres do
 
       {2, direction} when direction in [:up, :down] ->
         header_migration(direction, table)
+
+      {3, direction} when direction in [:up, :down] ->
+        Segments.migration_sql(direction, table)
 
       _ ->
         raise ArgumentError, "unsupported Store.Postgres migration"
@@ -339,11 +353,55 @@ defmodule ExAgent.Store.Postgres do
   defp agent_key(id), do: "agent:" <> to_string(id)
   defp session_key(id), do: "session:" <> to_string(id)
 
+  defp save_snapshot({repo, table, false}, kind, id, _revision, binary),
+    do: save_legacy(repo, table, Storage.physical({kind, id}), binary)
+
+  defp save_snapshot({repo, _, true} = db, kind, id, revision, binary) do
+    physical = Storage.physical({kind, id})
+
+    transaction(repo, fn ->
+      with {:ok, {current, refs}} <- lock_snapshot(db, physical, binary),
+           :ok <- snapshot_successor(current, binary, kind, id, revision),
+           :ok <- replace_document(db, physical, refs, binary, {:snapshot, id, revision}) do
+        {:ok, :ok}
+      end
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp lock_snapshot(db, key, binary) do
+    with {:ok, {nil, nil}} <- lock_document(db, key),
+         {:ok, false} <- insert_document(db, key, binary) do
+      # The absent-row INSERT raced another writer. The winner now owns the
+      # position and only an exact retry or its successor can replace it.
+      case lock_document(db, key) do
+        {:ok, {nil, _}} -> {:error, :superseded}
+        result -> result
+      end
+    else
+      {:ok, true} -> {:ok, {nil, nil}}
+      result -> result
+    end
+  end
+
+  defp snapshot_successor(nil, _, _, _, _), do: :ok
+  defp snapshot_successor(bytes, bytes, _, _, _), do: :ok
+
+  defp snapshot_successor(current, _bytes, kind, id, revision) do
+    with {:ok, snapshot} <- Storage.snapshot(current, kind, id) do
+      if snapshot.revision + 1 === revision, do: :ok, else: {:error, :superseded}
+    end
+  end
+
   defp save_legacy(repo, table, key, binary) do
     sql =
       "INSERT INTO #{table} (key, data) VALUES ($1, $2) " <>
         "ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = now() " <>
         "WHERE NOT (#{table}.data::jsonb ? 'record_version') AND " <>
+        "NOT (#{Segments.manifest_sql("#{table}.data")}) AND " <>
         "(#{table}.data = EXCLUDED.data OR " <>
         "COALESCE((#{table}.data::jsonb ->> 'revision')::numeric, 0) + 1 = " <>
         "(EXCLUDED.data::jsonb ->> 'revision')::numeric) RETURNING key"
@@ -366,16 +424,11 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp delete_legacy(repo, table, key) do
+  defp delete_legacy({repo, table, segments?} = db, key) do
     transaction(repo, fn ->
-      with {:ok, binary} <- locked_row(repo, table, key),
-           :ok <- Storage.legacy_writable(binary),
-           {:ok, %{rows: rows}} <-
-             private_query(
-               repo,
-               ~s|DELETE FROM #{table} WHERE key = $1 AND data COLLATE "C" = $2 RETURNING key|,
-               [key, binary]
-             ) do
+      with {:ok, {binary, _}} <- lock_document(db, key),
+           :ok <- legacy_writable(binary),
+           {:ok, %{rows: rows}} <- delete_snapshot_row(repo, table, key, binary, segments?) do
         case rows do
           [[^key]] ->
             {:ok, :ok}
@@ -383,8 +436,8 @@ defmodule ExAgent.Store.Postgres do
           [] ->
             # The first read cannot lock an absent row. Only the validated body
             # qualifies for deletion, so check whether another writer filled it.
-            with {:ok, current} <- locked_row(repo, table, key),
-                 :ok <- Storage.legacy_writable(current),
+            with {:ok, {current, _}} <- lock_document(db, key),
+                 :ok <- legacy_writable(current),
                  do: if(is_nil(current), do: {:ok, :ok}, else: {:error, :superseded})
         end
       end
@@ -395,29 +448,57 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
+  defp legacy_writable(binary) do
+    with :ok <- Storage.legacy_writable(binary) do
+      if Segments.manifest?(binary), do: {:error, :invalid_snapshot}, else: :ok
+    end
+  end
+
+  # The fragmented path already holds the root lock and validates the
+  # reconstructed bytes. A missing row never qualifies for deletion.
+  defp delete_snapshot_row(repo, table, key, binary, true) do
+    private_query(
+      repo,
+      "DELETE FROM #{table} WHERE key = $1 AND $2::boolean RETURNING key",
+      [key, is_binary(binary)]
+    )
+  end
+
+  defp delete_snapshot_row(repo, table, key, binary, false) do
+    private_query(
+      repo,
+      ~s|DELETE FROM #{table} WHERE key = $1 AND data COLLATE "C" = $2 RETURNING key|,
+      [key, binary]
+    )
+  end
+
   @impl true
   def capabilities(_config),
     do: %{continuation: :atomic, durability: :durable, snapshot_cas: true}
 
   @impl true
   def load_record(config, key) do
-    {repo, table} = conf(config)
+    db = conf(config)
 
     with {:ok, physical} <- Record.key(key),
-         {:ok, %{rows: rows}} <-
-           private_query(repo, "SELECT data FROM #{table} WHERE key = $1", [
-             Storage.physical(physical)
-           ]) do
-      case rows do
-        [[binary]] -> Storage.record(binary, key)
-        [] -> {:error, :not_found}
-      end
+         {:ok, binary} <- load_document(db, Storage.physical(physical)) do
+      Storage.record(binary, key)
+    end
+  end
+
+  defp load_document({repo, table, true}, key), do: Segments.load(repo, table, key)
+
+  defp load_document({repo, table, false}, key) do
+    case private_query(repo, "SELECT data FROM #{table} WHERE key = $1", [key]) do
+      {:ok, %{rows: [[binary]]}} -> {:ok, binary}
+      {:ok, %{rows: []}} -> {:error, :not_found}
+      {:error, _} = error -> error
     end
   end
 
   @impl true
   def turn_admission(config, {namespace, id}, key, action) do
-    {repo, table} = conf(config)
+    {repo, table, _} = conf(config)
 
     with {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
       admission_row(repo, table, "admission:" <> encoded, key, action)
@@ -492,21 +573,27 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def transition(config, key, expected, command) do
-    {repo, table} = conf(config)
+    {repo, _, _} = db = conf(config)
 
     with {:ok, physical} <- Record.key(key) do
       physical = Storage.physical(physical)
 
       transaction(repo, fn ->
-        with {:ok, binary} <- locked_row(repo, table, physical),
+        with {:ok, {binary, refs}} <- lock_document(db, physical),
              {:ok, current} <- Storage.record(binary, key) do
-          transition_locked(repo, table, physical, key, current, expected, command)
+          transition_locked(db, physical, key, current, refs, expected, command)
         end
       end)
     end
   end
 
-  defp transition_locked(repo, table, physical, key, current, expected, command) do
+  defp lock_document({repo, table, true}, key), do: Segments.lock(repo, table, key)
+
+  defp lock_document({repo, table, false}, key) do
+    with {:ok, binary} <- locked_row(repo, table, key), do: {:ok, {binary, nil}}
+  end
+
+  defp transition_locked({repo, table, _} = db, physical, key, current, refs, expected, command) do
     with {:ok, now} <- clock(repo),
          {:ok, result} <- Transition.apply(current, key, expected, command, now) do
       cond do
@@ -521,57 +608,71 @@ defmodule ExAgent.Store.Postgres do
           end
 
         is_nil(current) ->
-          insert_record(repo, table, physical, key, expected, command, result)
+          insert_record(db, physical, key, expected, command, result)
 
         true ->
-          with {:ok, binary} <- Record.encode(result.record, key),
-               {:ok, %{rows: [[^physical]]}} <-
-                 private_query(
-                   repo,
-                   "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key",
-                   [physical, binary]
-                 ) do
-            {:ok, result}
-          else
-            {:error, _} = error -> error
-            _ -> {:error, :conflict}
-          end
+          write_record(db, physical, key, refs, result)
       end
     end
   end
 
-  defp insert_record(repo, table, physical, key, expected, command, result) do
+  defp write_record(db, physical, key, refs, result) do
     with {:ok, binary} <- Record.encode(result.record, key),
-         {:ok, %{rows: rows}} <-
-           private_query(
-             repo,
-             "INSERT INTO #{table} (key, data) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING RETURNING key",
-             [physical, binary]
+         :ok <-
+           replace_document(
+             db,
+             physical,
+             refs,
+             binary,
+             {:record, result.record["record_version"]}
            ) do
-      case rows do
-        [[^physical]] ->
+      {:ok, result}
+    end
+  end
+
+  defp replace_document({repo, table, true}, key, refs, bin, head),
+    do: Segments.replace(repo, table, key, refs, bin, Segments.head(head))
+
+  defp replace_document({repo, table, false}, key, nil, bin, _head) do
+    sql =
+      "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key"
+
+    case private_query(repo, sql, [key, bin]) do
+      {:ok, %{rows: [[^key]]}} -> :ok
+      {:error, _} = error -> error
+      _ -> {:error, :conflict}
+    end
+  end
+
+  defp insert_document({repo, table, _}, key, bytes) do
+    sql =
+      "INSERT INTO #{table} (key, data) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING RETURNING key"
+
+    case private_query(repo, sql, [key, bytes]) do
+      {:ok, %{rows: [[^key]]}} -> {:ok, true}
+      {:ok, %{rows: []}} -> {:ok, false}
+      {:ok, _} -> {:error, :conflict}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp insert_record({repo, _, _} = db, physical, key, expected, command, result) do
+    with {:ok, binary} <- Record.encode(result.record, key),
+         {:ok, inserted?} <- insert_document(db, physical, binary) do
+      case inserted? do
+        true ->
           # INSERT can wait for a competing uncommitted key whose transaction
           # ultimately rolls back. Revalidate time after obtaining that key;
           # this provisional row is still invisible outside our transaction.
           with {:ok, now} <- clock(repo),
-               {:ok, refreshed} <- Transition.apply(nil, key, expected, command, now),
-               {:ok, bytes} <- Record.encode(refreshed.record, key),
-               {:ok, %{rows: [[^physical]]}} <-
-                 private_query(
-                   repo,
-                   "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key",
-                   [physical, bytes]
-                 ) do
-            {:ok, refreshed}
-          else
-            {:error, _} = error -> error
-            _ -> {:error, :conflict}
+               {:ok, refreshed} <- Transition.apply(nil, key, expected, command, now) do
+            write_record(db, physical, key, nil, refreshed)
           end
 
-        [] ->
+        false ->
           # A concurrent creator can win while our SELECT found no row. Re-read
           # under lock, allowing only identical receipt recovery or a conflict.
-          with {:ok, winner_bytes} <- locked_row(repo, table, physical),
+          with {:ok, {winner_bytes, _}} <- lock_document(db, physical),
                {:ok, winner} when not is_nil(winner) <- Storage.record(winner_bytes, key),
                {:ok, now} <- clock(repo) do
             Transition.apply(winner, key, expected, command, now)
@@ -585,15 +686,15 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def scan_records(config, namespace, query) do
-    {repo, table} = conf(config)
+    {repo, table, segments?} = conf(config)
+    {source, fields} = document_projection(table, segments?)
 
-    # Page all physical keys in the existing order. Only materialize bodies
-    # with a candidate scoped key. Storage.page still validates the full key.
-    sql = """
-    SELECT key, CASE WHEN left(key, length($3)) COLLATE "C" = $3
-                       OR left(key, length($4)) COLLATE "C" = $4 THEN data END
-    FROM #{table} WHERE key > $1 ORDER BY key LIMIT $2
-    """
+    # Other namespaces still advance the cursor. Only matching roots project
+    # their bodies, and the internal fragment keys stay outside the scan.
+    scope = ~s|left(key, length($3)) COLLATE "C" = $3 OR left(key, length($4)) COLLATE "C" = $4|
+    projected = Enum.map_join(fields, ", ", &"CASE WHEN #{scope} THEN #{&1} END")
+    roots = if segments?, do: " AND segment_parent IS NULL", else: ""
+    sql = "SELECT key, #{projected} FROM #{source} WHERE key > $1#{roots} ORDER BY key LIMIT $2"
 
     with {:ok, {limit, after_key}} <- Storage.scan_query(query),
          :ok <- ExAgent.RuntimeIdentity.validate(namespace, ""),
@@ -604,15 +705,19 @@ defmodule ExAgent.Store.Postgres do
              limit,
              prefix && Storage.physical({:agent, prefix}),
              prefix && Storage.physical({:session, prefix})
-           ]) do
+           ]),
+         {:ok, documents} <- ExAgent.Store.Inventory.collect(rows, &scan_document/1) do
       cursor = if length(rows) == limit, do: rows |> List.last() |> hd(), else: nil
 
-      Storage.page(
-        Enum.map(rows, fn [key, bytes] -> {key, bytes || :not_projected} end),
-        namespace,
-        cursor
-      )
+      Storage.page(documents, namespace, cursor)
     end
+  end
+
+  defp scan_document([key, nil]), do: {:ok, {key, :not_projected}}
+  defp scan_document([key, nil, nil]), do: {:ok, {key, :not_projected}}
+
+  defp scan_document([key | fields]) do
+    with {:ok, bytes} <- decode_document(fields), do: {:ok, {key, bytes}}
   end
 
   defp locked_row(repo, table, key) do

@@ -213,6 +213,36 @@ in the running Mix application with the same table configured. It checks
 column read access, including the version 2 projection. Use the host
 conversation inventory for continuation-backed chats.
 
+### Optional PostgreSQL segments
+
+The inline Store reads existing 2.x and 3.0 candidate records with the
+original schema. To enable incremental writes, apply Store schema version 3
+after version 2 using the same table and Repo search path in a locked migration.
+
+```elixir
+def up do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 3, table: @table), &execute/1)
+end
+
+def down do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 3, table: @table), &execute/1)
+end
+```
+
+Set `store: {ExAgent.Store.Postgres, {MyApp.Repo, table: @table, segments: true}}`
+on every owner and reader of the table. For durable Jobs, apply version 3
+to `exagent_snapshots` and pass `segments: true` to
+`use ExAgent.Jobs.Durable`. In the running application configure Doctor with
+the same Store descriptor and run
+`Mix.Tasks.Exagent.Doctor.run(["--json", "--check-store"])`.
+
+Coordinate the switch across replicas before enabling writes. The segmented
+Store reads earlier inline rows and can convert each row on its next
+successful write. Include the complete table in backup and restore.
+Keep the segmented configuration for reads until each segmented row has
+been retired by its usual retention policy or replaced by a small inline
+snapshot. The version 3 down migration checks that condition under a table lock.
+
 ### Runtime reads
 
 Change callers of `Store.list_agent_snapshots/1` to enumerate the snapshots

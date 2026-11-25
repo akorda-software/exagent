@@ -635,6 +635,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- PostgreSQL can reuse immutable fragments of large C7 records and snapshots.
+  Apply optional Store migration 3, then enable `segments: true` on the
+  Store and on durable Job workers sharing the table. The Store reads
+  2.x and candidate inline rows. It commits references and receipts
+  together and prunes unreferenced fragments under the root lock. Doctor
+  checks the schema for the configured layout.
+  [Migration](guides/migration.md#optional-postgresql-segments)
+
 - Doctor loads compiled consumer modules without starting the host. On a
   running host, `--check-store` checks PostgreSQL snapshot and header columns
   in one query that returns zero rows. Apply Store schema version 2 before

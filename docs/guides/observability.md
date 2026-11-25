@@ -91,6 +91,31 @@ physical relation alongside live payload bytes when sizing storage.
 | Result eviction looks up victim IDs by primary key | With 1,065 results and one victim, the delete's target access went from scanning 1,065 rows to fetching one. The statement touched 73 → 43 shared blocks and took 0.202 → 0.105 ms. Ranking the writing scope still used a sequential scan on this fixture. |
 | Memory decodes notes into owned binaries | A retained 128-byte note referenced a 98,476-byte buffer before and 128 bytes after. A read still fetches and decodes the scope's complete file tree. |
 
+### Optional segmented Store
+
+In a paired rerun with PostgreSQL 17.4, 1,000 conversations and 42,000 C7
+transitions produced these measurements. The relation size includes indexes,
+TOAST and fragment rows. WAL is the change in insertion LSN over the three
+turn waves. Both stores ended with 67.7 MB of live C7 JSON.
+
+| Layout | Physical relation by wave | WAL across waves | Checkpoint p95 by wave |
+|---|---|---|---|
+| Inline | 246, 697, 1,341 MB | 1,501 MB | 26.7, 35.4, 43.6 ms |
+| Segmented | 148, 282, 418 MB | 587 MB | 30.2, 38.0, 46.5 ms |
+
+The segmented layout reduced final relation size by 69% and WAL by 61%.
+Its p95 was higher in this pair. Other runs on the shared host measured
+third-wave p95 between 41 and 59 ms with segments and 44 to 84 ms inline.
+The benchmark uses synthetic text and includes pool checkout. Reads and
+validation still assemble the full record.
+
+A separate inline comparison on PostgreSQL 18.6 measured 1,340 MB with PGLZ
+and 543 MB with LZ4. The whole-probe WAL was 1,508 MB and 701 MB respectively.
+LZ4 requires PostgreSQL built with LZ4 support and supplies a storage option
+for hosts that keep the inline layout.
+
+### Reproduce the workload
+
 From the source checkout, pick a free high port and point `pg_bin` at your
 PostgreSQL binaries. The probe creates a fresh schema per invocation. Run the
 same probe against each revision for a before/after comparison.
@@ -114,6 +139,7 @@ same probe against each revision for a before/after comparison.
   export EXAGENT_OFFLINE=1 MIX_ENV=test EXAGENT_PG_PORT=$pg_port ERL_FLAGS="+S 4:4"
   mix run test/support/postgres_load_probe.exs --size 100 --concurrency 16 --pool 8
   mix run test/support/postgres_load_probe.exs --size 1000 --concurrency 32 --pool 16 conversations
+  mix run test/support/postgres_load_probe.exs --size 1000 --concurrency 32 --pool 16 --segments conversations
   mix run test/support/postgres_load_probe.exs --size 1000 --concurrency 32 --pool 16 results
 )
 ```

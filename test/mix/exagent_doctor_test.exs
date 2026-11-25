@@ -183,6 +183,30 @@ defmodule ExAgent.DoctorTest do
     assert check(migrated, "store.postgres").status == :ok
   end
 
+  @tag :postgres
+  test "check-store requires segment columns and the cascade only when opted in" do
+    table = "doctor_segments_#{System.unique_integer([:positive])}"
+    opts = [store: {Store.Postgres, {TestRepo, table: table, segments: true}}, check_store: true]
+    :ok = Store.Postgres.migrate(TestRepo, table)
+
+    on_exit(fn ->
+      for version <- [2, 1],
+          stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: TestRepo.query!(stmt)
+    end)
+
+    check_store = fn -> check(Doctor.report(:doctor_consumer, opts), "store.postgres") end
+    assert %{status: :missing, action: action} = check_store.()
+    assert action =~ "version 3"
+
+    for stmt <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+        do: TestRepo.query!(stmt)
+
+    assert %{status: :ok} = check_store.()
+    TestRepo.query!("ALTER TABLE #{table} DROP CONSTRAINT #{table}_segment_parent_fkey")
+    assert %{status: :missing} = check_store.()
+  end
+
   test "mixed MCP pools and incompatible profiles fail the static check" do
     config = [
       name: __MODULE__.Finch,

@@ -28,6 +28,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `examples/model_handoff.exs` ejecuta una transferencia sin proveedor real.
   C7 rechaza la configuración. Pendiente una transición persistida que
   ligue destino, argumentos aprobados y evidencia confirmada del lote.
+- **Segmentos PostgreSQL (ola 12, punto 6).** El DDL v3 y `segments: true`
+  activan escrituras incrementales para C7, Jobs y snapshots de Server y
+  Session. En 42.000 transiciones con PostgreSQL 17.4, el tamaño físico pasó
+  de 1.341 a 418 MB y el WAL de 1.501 a 587 MB. El p95 de la tercera ola fue
+  43,6 y 46,5 ms. Las pruebas con PostgreSQL verifican lectura 2.x, ledger
+  cualificado, CAS concurrente, poda por ámbito y Jobs con acuse perdido.
+  [Mediciones y límites](../guides/observability.md#optional-segmented-store).
+
 - **Entrega por demanda en el chat (ola 12, punto 2).** El Server coalesce
   avisos por lector y lee por cursor con límite de eventos y bytes. Con
   4.096 deltas y ocho eventos retenidos, el buzón detenido pasó de 4.101

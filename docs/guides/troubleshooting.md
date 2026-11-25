@@ -38,9 +38,11 @@ In an existing `iex -S mix` session, run
 `Mix.Tasks.Exagent.Doctor.run(["--json"])` to see local Server and Jobs
 owners, the Conversations registry, the ETS table owner and registered SQL
 Repos. For PostgreSQL, add `"--check-store"` to verify read access to the
-snapshot and header columns through the running Repo. The query returns zero
-rows. A v1 table fails this check until you apply
-[schema migration 2](migration.md#postgresql-snapshot-headers).
+snapshot and header columns through the running Repo. A Store with
+`segments: true` also checks the fragment columns and the cascading
+reference. These checks read only the schema. Apply the DDL for
+[snapshot headers](migration.md#postgresql-snapshot-headers) and, for that
+configuration, [segments](migration.md#optional-postgresql-segments).
 No model requests are made. Credential checks inspect environment presence.
 
 For CI, compile the consumer first and run `mix exagent.doctor --json`.

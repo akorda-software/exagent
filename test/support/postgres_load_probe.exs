@@ -4,6 +4,7 @@ defmodule ExAgent.PostgresLoadProbe do
   alias ExAgent.{Conversations, Event, Jobs.Durable, Memory, Permissions, PubSub, Server, Store}
   alias ExAgent.Message.Part
   alias ExAgent.Models.Test
+  alias ExAgent.Store.Postgres.Segments
   alias ExAgent.Tool.ResultStore.Postgres, as: Results
   alias ExAgent.{RuntimeIdentity, TestRepo}
 
@@ -18,19 +19,21 @@ defmodule ExAgent.PostgresLoadProbe do
   defmodule MeasuredStore do
     alias ExAgent.Store.Postgres
 
-    def capabilities(_), do: Postgres.capabilities(TestRepo)
-    def load_record(_, key), do: Postgres.load_record(TestRepo, key)
-    def scan_records(_, namespace, query), do: Postgres.scan_records(TestRepo, namespace, query)
+    def capabilities({_, config}), do: Postgres.capabilities(config)
+    def load_record({_, config}, key), do: Postgres.load_record(config, key)
 
-    def transition(samples, key, revision, command) do
+    def scan_records({_, config}, namespace, query),
+      do: Postgres.scan_records(config, namespace, query)
+
+    def transition({samples, config}, key, revision, command) do
       measure(samples, :checkpoint, fn ->
-        Postgres.transition(TestRepo, key, revision, command)
+        Postgres.transition(config, key, revision, command)
       end)
     end
 
-    def turn_admission(samples, scope, key, action) do
+    def turn_admission({samples, config}, scope, key, action) do
       measure(samples, :turn_admission, fn ->
-        Postgres.turn_admission(TestRepo, scope, key, action)
+        Postgres.turn_admission(config, scope, key, action)
       end)
     end
 
@@ -107,7 +110,8 @@ defmodule ExAgent.PostgresLoadProbe do
           pool: :integer,
           concurrency: :integer,
           turns: :integer,
-          headers: :integer
+          headers: :integer,
+          segments: :boolean
         ]
       )
 
@@ -118,7 +122,8 @@ defmodule ExAgent.PostgresLoadProbe do
       pool: bounded(opts, :pool, 8, 2..48),
       concurrency: bounded(opts, :concurrency, 16, 1..128),
       turns: bounded(opts, :turns, 3, 1..20),
-      headers: bounded(opts, :headers, 40_000, 1000..100_000)
+      headers: bounded(opts, :headers, 40_000, 1000..100_000),
+      segments: Keyword.get(opts, :segments, false)
     }
 
     {:ok, observer} =
@@ -163,6 +168,10 @@ defmodule ExAgent.PostgresLoadProbe do
         )
 
         :ok = Store.Postgres.migrate(TestRepo)
+
+        if cfg.segments do
+          for sql <- Store.Postgres.migration_sql(:up, version: 3), do: TestRepo.query!(sql)
+        end
 
         for {name, scenario} <- [
               {"conversations", &conversations/1},
@@ -218,7 +227,8 @@ defmodule ExAgent.PostgresLoadProbe do
     tool = ExAgent.Tool.new(name: "load", takes_ctx: false, call: fn _ -> "ok" end)
     agent = ExAgent.new(model: %Test{script: script}, tools: [tool])
     names = Enum.map(1..cfg.size, &"chat-#{&1}")
-    options = server_options(agent, {MeasuredStore, samples})
+    store_config = if cfg.segments, do: {TestRepo, segments: true}, else: TestRepo
+    options = server_options(agent, {MeasuredStore, {samples, store_config}})
     namespace = "conversation-load"
 
     {:ok, owner} =
@@ -231,6 +241,7 @@ defmodule ExAgent.PostgresLoadProbe do
 
       for wave <- 1..cfg.turns do
         body = payload(3_072)
+        wal_start = wal_position(cfg.observer)
 
         measured(cfg, "conversation_turn_#{wave}", names, fn id ->
           :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(id, namespace))
@@ -265,12 +276,14 @@ defmodule ExAgent.PostgresLoadProbe do
           true = is_binary(receipt.run_id)
         end)
 
+        row("conversation_wal_#{wave}", %{inserted_bytes: wal_bytes(cfg.observer, wal_start)})
+
         for kind <- [:checkpoint, :turn_admission] do
           times = :ets.take(samples, kind) |> Enum.map(&elem(&1, 1))
           row("#{kind}_#{wave}", timings(times))
         end
 
-        row("conversation_rows_#{wave}", snapshot_sizes())
+        row("conversation_rows_#{wave}", snapshot_sizes(cfg.segments))
       end
 
       owners = Enum.map(names, &Conversations.whereis(@conversations, {namespace, &1}))
@@ -305,12 +318,32 @@ defmodule ExAgent.PostgresLoadProbe do
     end
   end
 
-  defp snapshot_sizes do
+  defp wal_position(observer) do
+    %{rows: [[position]]} =
+      Postgrex.query!(observer, "SELECT pg_current_wal_insert_lsn()::text", [])
+
+    position
+  end
+
+  defp wal_bytes(observer, position) do
+    %{rows: [[bytes]]} =
+      Postgrex.query!(
+        observer,
+        "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), $1::text::pg_lsn)::bigint",
+        [position]
+      )
+
+    bytes
+  end
+
+  defp snapshot_sizes(segments?) do
+    data = if segments?, do: Segments.projection("exagent_snapshots", "root"), else: "root.data"
+
     rows =
       query!("""
-      SELECT split_part(key, ':', 1), count(*), sum(octet_length(data))::bigint,
-             max(octet_length(data)), sum(pg_column_size(data))::bigint
-      FROM exagent_snapshots GROUP BY 1 ORDER BY 1
+      SELECT split_part(key, ':', 1), count(*), sum(octet_length(#{data}))::bigint,
+             max(octet_length(#{data})), sum(pg_column_size(root.data))::bigint
+      FROM exagent_snapshots AS root GROUP BY 1 ORDER BY 1
       """)
 
     [[entries]] =

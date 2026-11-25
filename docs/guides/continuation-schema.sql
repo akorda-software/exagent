@@ -3,6 +3,8 @@
 -- Existing installations with this schema need no second authoritative table.
 -- For paginated snapshot headers, also apply Store.Postgres.migration_sql(:up,
 -- version: 2) to this table. That migration derives headers for existing rows.
+-- To opt into segmented writes, also apply migration_sql(:up, version: 3)
+-- and set segments: true in the Store descriptor for all owners of the table.
 -- Configure a bare SQL identifier via {Repo, table: "exagent_snapshots"}; manage
 -- schema/search_path and connection permissions in the application's Repo.
 CREATE TABLE IF NOT EXISTS "exagent_snapshots" (
@@ -11,7 +13,7 @@ CREATE TABLE IF NOT EXISTS "exagent_snapshots" (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
--- data holds either an existing snapshot or record_version=1 JSON, never both.
+-- With this schema data holds a snapshot or a C7 JSON record.
 -- Atomic command revision, record lifetime ID, execution fence and operation
 -- receipts live inside the envelope and change under SELECT ... FOR UPDATE.
 -- The application must stop old writers before an explicit format migration.

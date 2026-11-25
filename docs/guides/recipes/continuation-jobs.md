@@ -6,6 +6,9 @@ Add `{:oban, "~> 2.24"}`, `:ecto_sql` and `:postgrex` to your host. Start
 Oban on your Repo with the worker's queue enabled. Apply the Oban migrations
 and `execute(ExAgent.Jobs.Durable.migration_sql())` for `exagent_jobs`.
 Install Store.Postgres schema version 1 on `exagent_snapshots` for C7.
+For the optional segmented layout, install Store schema versions 2 and 3
+and pass `segments: true` to `use ExAgent.Jobs.Durable`. Use the same layout
+for operator reads and decisions. See the [migration guide](../migration.md#optional-postgresql-segments).
 Both tables use the Repo's default schema. If chats use `saas_snapshots`,
 migrate both `saas_snapshots` and `exagent_snapshots`. Apply version 2 to
 tables used for header pages or Doctor's `--check-store`.

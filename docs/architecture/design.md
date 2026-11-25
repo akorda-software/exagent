@@ -1179,6 +1179,8 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - Doctor carga las rutas de módulos compilados del host y deja sus aplicaciones
   paradas. Con el Repo ya activo, `--check-store` comprueba lectura de las
   columnas de snapshots y cabeceras en una consulta que devuelve cero filas.
+  Con `segments: true` comprueba también las columnas de segmentos y la
+  referencia al padre con borrado en cascada.
 - El borrado de snapshots en PostgreSQL valida el cuerpo de texto bajo bloqueo
   y condiciona el DELETE a ese mismo cuerpo. Las consultas que leen, comparan
   o borran el cuerpo se ejecutan sin log ni telemetría de Ecto.
@@ -1406,6 +1408,15 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 
 **Decisiones vigentes.**
 - Una fila CAS por ejecución con un reducer cerrado, solo datos, sin callbacks — descartados event sourcing, una tabla por frame y un motor de workflows.
+- PostgreSQL puede activar el esquema v3 y `segments: true`. La fila CAS
+  conserva un manifiesto ordenado con SHA-256 del JSON completo. Cada
+  referencia pertenece a la clave física del padre. El mismo commit escribe
+  los segmentos nuevos, la revisión con su recibo y retira los segmentos
+  sin referencias. Al podar un registro elegible, PostgreSQL borra sus
+  segmentos en cascada. Una lectura normal resuelve todo en una sentencia.
+  Un escritor resuelve los segmentos después de bloquear el padre, con la
+  revisión ganadora ya visible. El reducer recibe el mismo JSON y comprueba
+  el ledger, el coste cualificado y los recibos con los códecs vigentes.
 - Writer efímero enlazado a la raíz que desaparece mientras espera al humano — el callback `ask` bloqueado no sobrevive a una VM nueva.
 - `decide` solo persiste datos; reanudar es otro paso (`resume` o un job) — permite encolar en la misma transacción SQL que la decisión.
 - Bandeja `pending/2` + `decide(request)`/`supply_result(call)`, con binding por item y no por revisión — evita que cada consumidor reconstruya la identidad desde el JSON persistido y permite decidir un lote leído una vez.
@@ -1946,6 +1957,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** `handoff_test.exs` cubre decisiones, efectos inciertos,
   límites, imágenes, stock ReqLLM por HTTP local y superficies públicas.
   Ejemplo offline `examples/model_handoff.exs`.
+
+### 2026-11-25 — Segmentos optativos en el Store PostgreSQL
+
+- **Problema.** La sonda de 42.000 transiciones llegó a 1.341 MB físicos y 1.502 MB de WAL para unos 68 MB de JSON C7 vivo.
+- **Decisión.** Reutilizar segmentos de bytes inmutables dentro de la clave física. Confirmar referencias, recibo y revisión bajo el CAS existente. Reconstruir el JSON antes de los validadores de snapshots y C7.
+- **Alternativas.** La compresión LZ4 reduce la reescritura, con una ganancia menor en la sonda. Llevar el ledger y los recibos a otro reducer de SQL duplicaría su validación y control de replay.
+- **Impacto y migración.** Aplicar DDL v3 y activar `segments: true` por tabla, incluidos sus workers de Jobs. El lector admite registros inline de 2.x y de las candidatas. La reversión del DDL requiere retirar los documentos segmentados.
+- **Evidencia.** La [sonda PostgreSQL](../guides/observability.md#postgresql-load-measurements) mide tamaño, WAL y p95. `postgres_segments_test.exs` verifica C7 y snapshots con PostgreSQL, incluido un acuse perdido tras confirmar el Job.
 
 ### 2026-11-25 — Entrega por demanda y recuperación del chat
 

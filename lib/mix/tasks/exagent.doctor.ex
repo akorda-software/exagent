@@ -14,7 +14,9 @@ defmodule Mix.Tasks.Exagent.Doctor do
   `:store` descriptor, `:conversations` supervisor name and `:mcp_finch` child
   options as the application. Compile the host before running the CLI.
   An optional `--check-store` checks the snapshot and header columns through
-  an already running PostgreSQL Repo. The read returns zero rows.
+  an already running PostgreSQL Repo. It also checks the segment columns and
+  cascading reference for a Store configured with `segments: true`. These
+  queries inspect the schema without reading any stored documents.
   See the troubleshooting guide.
 
   A missing required check exits nonzero. Optional packages and unverified

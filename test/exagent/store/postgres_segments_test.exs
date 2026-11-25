@@ -1,0 +1,461 @@
+defmodule ExAgent.Store.PostgresSegmentsTest do
+  use ExUnit.Case, async: false
+
+  alias ExAgent.{
+    Continuation,
+    Jobs.Durable,
+    Message,
+    RuntimeIdentity,
+    Session,
+    Store,
+    TestRepo,
+    Tool
+  }
+
+  alias ExAgent.Continuation.{ScopeLedger, Storage}
+  alias ExAgent.Message.{Part, Usage}
+  alias ExAgent.PublishedContinuationFixture, as: Published
+  alias ExAgent.Server.Snapshot
+  alias ExAgent.Test.ContinuationFixtures, as: Fixture
+
+  @moduletag :postgres
+  @published Path.expand("../../fixtures/published-2.3.0", __DIR__)
+  @observer __MODULE__.Observer
+
+  defmodule LostFinishRepo do
+    use Ecto.Repo, otp_app: :exagent, adapter: Ecto.Adapters.Postgres
+
+    defoverridable transaction: 2
+
+    def transaction(fun, opts) do
+      case super(fun, opts) do
+        {:ok, %{receipt: %{"operation" => "finish", "revision" => revision}, replayed: false}} ->
+          send(
+            Process.whereis(ExAgent.Store.PostgresSegmentsTest.Observer),
+            {:lost_finish_ack, revision}
+          )
+
+          {:error, :unavailable}
+
+        {:ok,
+         %{
+           receipt: %{"operation" => "begin_effect", "revision" => revision},
+           record: %{
+             "execution" => %{
+               "definition" => %{"id" => "unconfirmed"},
+               "effects" => effects
+             }
+           },
+           replayed: false
+         }} = result ->
+          if Enum.any?(effects, fn {_, effect} ->
+               match?(%{"state" => "running", "intent" => %{"kind" => "tool"}}, effect)
+             end) do
+            send(
+              Process.whereis(ExAgent.Store.PostgresSegmentsTest.Observer),
+              {:lost_intent_ack, revision}
+            )
+
+            {:error, :unavailable}
+          else
+            result
+          end
+
+        result ->
+          result
+      end
+    end
+  end
+
+  defmodule Migration do
+    use Ecto.Migration
+    def up, do: Oban.Migration.up(prefix: prefix(), create_schema: false)
+  end
+
+  defmodule Worker do
+    use ExAgent.Jobs.Durable, queue: :pg_segments, segments: true
+
+    @impl ExAgent.Jobs.Durable
+    def resolve(_, ref) do
+      tool =
+        Tool.new(
+          name: "confirm",
+          takes_ctx: false,
+          call: fn _ ->
+            send(Process.whereis(ExAgent.Store.PostgresSegmentsTest.Observer), :job_effect_ran)
+            "confirmed"
+          end
+        )
+
+      Durable.tool(ref, tool, ref)
+    end
+  end
+
+  setup do
+    table = "pg_segments_#{System.unique_integer([:positive])}"
+    :ok = Store.Postgres.migrate(TestRepo, table)
+
+    on_exit(fn ->
+      for version <- [2, 1],
+          stmt <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: sql(stmt)
+    end)
+
+    %{
+      table: table,
+      inline: {Store.Postgres, {TestRepo, table: table}},
+      segmented: {Store.Postgres, {TestRepo, table: table, segments: true}}
+    }
+  end
+
+  test "published records keep their exact ledger and receipts on the first segmented approval",
+       c do
+    namespace = Published.namespace()
+    inline = Store.scoped(c.inline, namespace)
+    segmented = Store.scoped(c.segmented, namespace)
+
+    records =
+      for id <- Published.ids() do
+        bytes = File.read!(Path.join(@published, id <> ".json"))
+
+        sql("INSERT INTO #{c.table} (key, data) VALUES ($1, $2)", [
+          key(namespace, :agent, id),
+          bytes
+        ])
+
+        assert {:ok, record} = Store.load_record(inline, :agent, id)
+        {id, bytes, record}
+      end
+
+    migrate(c, :up)
+
+    for {id, bytes, record} <- records do
+      assert [[^bytes, nil]] =
+               sql("SELECT data, segment_refs FROM #{c.table} WHERE key = $1", [
+                 key(namespace, :agent, id)
+               ]).rows
+
+      assert {:ok, ^record} = Store.load_record(segmented, :agent, id)
+    end
+
+    {"tree", _, original} = List.keyfind(records, "tree", 0)
+    ledger = original["execution"]["progress"]["runtime"]["scope"]
+    run_id = original["execution"]["run_id"]
+    assert {:ok, usage} = ScopeLedger.usage(ledger, run_id)
+    assert usage.input_tokens > 0
+    assert Usage.to_map(usage)["accounting"]["cost"]["cents"] == nil
+
+    assert {:ok, [request]} = Continuation.pending(segmented, "tree")
+
+    opts = [
+      actor: "host",
+      authorize: fn actor, :approve, _ -> {:ok, actor} end,
+      diagnostics: true
+    ]
+
+    assert {:ok, %{continuation: ref, record: approved, receipt: receipt}} =
+             Continuation.decide(segmented, request, :approve, opts)
+
+    assert {:ok, ^approved} = Store.load_record(segmented, :agent, "tree")
+    assert approved["execution"]["progress"]["runtime"]["scope"] === ledger
+
+    assert {:ok, ^usage} =
+             ScopeLedger.usage(approved["execution"]["progress"]["runtime"]["scope"], run_id)
+
+    assert Map.delete(approved["receipts"], request.operation_id) === original["receipts"]
+    assert approved["receipts"][request.operation_id] === receipt
+
+    assert {:ok, %{replayed: true, receipt: ^receipt}} =
+             Continuation.decide(segmented, request, :approve, opts)
+
+    assert length(fragments(c, key(namespace, :agent, "tree"))) > 1
+
+    {agent, config} = Published.tree(self(), segmented)
+
+    assert {:ok, %{status: :succeeded, output: "root done"}} =
+             ExAgent.resume(agent, ref, continuation: %{config | durability: :durable})
+
+    assert_received {:effect, "child-effect"}
+    refute_received {:effect, "sibling"}
+  end
+
+  test "snapshot successors reuse image fragments and prune only their own scope", c do
+    migrate(c, :up)
+    image = :crypto.strong_rand_bytes(25_000) |> Base.encode64()
+    image_part = %{"type" => "image", "media_type" => "image/png", "data" => image}
+    prompt = Message.new_request([%Part.User{content: [image_part]}])
+    follow_up = Message.new_request([%Part.User{content: String.duplicate("ñ😀", 1500)}])
+    first = Snapshot.new(agent_id: "chat", history: [prompt], metadata: %{"null" => <<0>>})
+    successor = Snapshot.new(agent_id: "chat", history: [prompt, follow_up], revision: 1)
+    a = Store.scoped(c.segmented, "a")
+    b = Store.scoped(c.segmented, "b")
+    a_key = key("a", :agent, "chat")
+    b_key = key("b", :agent, "chat")
+
+    assert :ok = Store.save_agent_snapshot(a, first)
+    assert :ok = Store.save_agent_snapshot(b, first)
+    prefix = binary_part(image, 0, 8192)
+
+    assert [image_fragment] =
+             Enum.filter(fragments(c, a_key), fn [_, _, bytes] -> bytes == prefix end)
+
+    other_fragments = fragments(c, b_key)
+    refute image_fragment in other_fragments
+
+    assert :ok = Store.save_agent_snapshot(a, successor)
+    assert :ok = Store.save_agent_snapshot(a, successor)
+    assert image_fragment in fragments(c, a_key)
+    assert {:error, :superseded} = Store.save_agent_snapshot(a, first)
+    assert {:ok, ^successor} = Store.load_agent_snapshot(a, "chat")
+    assert {:ok, [^successor]} = Store.list_agent_snapshots(a)
+    assert {:ok, %{items: [%{agent_id: "chat", revision: 1}]}} = Store.list_agent_headers(a)
+
+    for stmt <- Store.Postgres.migration_sql(:down, version: 3, table: c.table) do
+      assert {:error, %Postgrex.Error{}} = TestRepo.query(stmt, [], log: false)
+    end
+
+    cleared = Snapshot.new(agent_id: "chat", history: [], revision: 2)
+    assert :ok = Store.save_agent_snapshot(a, cleared)
+    assert [] = fragments(c, a_key)
+    assert {:ok, ^first} = Store.load_agent_snapshot(b, "chat")
+    assert fragments(c, b_key) === other_fragments
+
+    assert :ok = Store.delete_agent_snapshot(b, "chat")
+    assert [] = fragments(c, b_key)
+    migrate(c, :down)
+    assert {:ok, ^cleared} = Store.load_agent_snapshot(Store.scoped(c.inline, "a"), "chat")
+  end
+
+  test "a session snapshot uses the same CAS and rejects a missing fragment", c do
+    migrate(c, :up)
+
+    session =
+      start_supervised!(
+        {Session,
+         session_id: "table",
+         policy: :round_robin,
+         participants: [Session.Participant.new(id: "player")],
+         shared_state: %{"scene" => String.duplicate("é", 9_000)}}
+      )
+
+    {:ok, snapshot} =
+      session
+      |> :sys.get_state()
+      |> Session.Snapshot.new()
+      |> Session.Snapshot.serialize()
+      |> Session.Snapshot.deserialize()
+
+    assert :ok = Store.save_session_snapshot(c.segmented, snapshot)
+    assert {:ok, ^snapshot} = Store.load_session_snapshot(c.segmented, "table")
+
+    assert :ok =
+             Store.save_session_snapshot(c.segmented, %{
+               snapshot
+               | revision: snapshot.revision + 1
+             })
+
+    assert {:error, :superseded} = Store.save_session_snapshot(c.segmented, snapshot)
+
+    [[missing, _, data] | _] = fragments(c, "session:table")
+    sql("DELETE FROM #{c.table} WHERE key = $1", [missing])
+    assert {:error, :invalid_record} = Store.load_session_snapshot(c.segmented, "table")
+    assert {:error, :invalid_record} = Store.delete_session_snapshot(c.segmented, "table")
+
+    sql("INSERT INTO #{c.table} (key, data, segment_parent) VALUES ($1, $2, $3)", [
+      missing,
+      data,
+      "session:table"
+    ])
+
+    assert :ok = Store.delete_session_snapshot(c.segmented, "table")
+    assert [] = fragments(c, "session:table")
+  end
+
+  test "a blocked CAS reads the winning fragments, replays its receipt and prunes by revision",
+       c do
+    migrate(c, :up)
+    {namespace, kind, id} = Fixture.key()
+    store = Store.scoped(c.segmented, namespace)
+    physical = key(namespace, kind, id)
+
+    create =
+      put_in(Fixture.create(), ["payload", "snapshot", "metadata"], %{
+        "body" => String.duplicate("α", 20_000)
+      })
+
+    assert {:ok, %{record: initial}} = Store.transition(store, kind, id, :absent, create)
+    previous = fragments(c, physical)
+    command = Fixture.claim(System.system_time(:millisecond) + 60_000)
+    caller = self()
+
+    winner =
+      Task.async(fn ->
+        TestRepo.transaction(fn ->
+          reply = Store.transition(store, kind, id, 1, command)
+          send(caller, {self(), reply})
+          receive do: (:commit -> reply)
+        end)
+      end)
+
+    winner_pid = winner.pid
+
+    assert_receive {^winner_pid, {:ok, %{record: claimed, receipt: receipt, replayed: false}}},
+                   2000
+
+    assert {:ok, ^initial} = Store.load_record(store, kind, id)
+    assert fragments(c, physical) === previous
+
+    retry =
+      Task.async(fn ->
+        TestRepo.transaction(fn ->
+          [[backend]] = sql("SELECT pg_backend_pid()").rows
+          send(caller, {self(), backend})
+          Store.transition(store, kind, id, 1, command)
+        end)
+      end)
+
+    retry_pid = retry.pid
+    assert_receive {^retry_pid, backend}
+    await_lock(backend, System.monotonic_time(:millisecond) + 2_000)
+    send(winner_pid, :commit)
+    assert {:ok, {:ok, _}} = Task.await(winner)
+
+    assert {:ok, {:ok, %{record: ^claimed, receipt: ^receipt, replayed: true}}} =
+             Task.await(retry)
+
+    cancel = Fixture.command("cancel")
+    before = fragments(c, physical)
+
+    assert {:error, :forced_rollback} =
+             TestRepo.transaction(fn ->
+               assert {:ok, _} = Store.transition(store, kind, id, 2, cancel)
+               TestRepo.rollback(:forced_rollback)
+             end)
+
+    assert {:ok, ^claimed} = Store.load_record(store, kind, id)
+    assert fragments(c, physical) === before
+
+    assert {:ok, %{results: [{_, {:error, :active_or_retained}}]}} =
+             Continuation.prune_page(store, claimed["updated_at"] + 1, "host")
+
+    assert {:ok, %{record: cancelled}} = Store.transition(store, kind, id, 2, cancel)
+
+    assert {:ok, %{records: [^cancelled], cursor: cursor}} =
+             Store.scan_records(store, %{limit: 1})
+
+    assert {:ok, %{records: [], cursor: nil}} =
+             Store.scan_records(store, %{limit: 1, after: cursor})
+
+    assert {:ok, %{results: [{_, {:ok, %{record: nil}}}]}} =
+             Continuation.prune_page(store, cancelled["updated_at"] + 1, "host")
+
+    assert [] = fragments(c, physical)
+    assert {:error, :not_found} = Store.load_record(store, kind, id)
+  end
+
+  test "a job whose final CAS committed before losing the acknowledgment runs its tool once", c do
+    Process.register(self(), @observer)
+    schema = "exagent_" <> c.table <> "_jobs"
+    sql("CREATE SCHEMA #{schema}")
+    on_exit(fn -> sql("DROP SCHEMA #{schema} CASCADE") end)
+
+    start_supervised!(
+      {LostFinishRepo,
+       hostname: "127.0.0.1",
+       port: String.to_integer(System.get_env("EXAGENT_PG_PORT", "55433")),
+       username: "postgres",
+       database: "exagent_test",
+       log: false,
+       parameters: [search_path: schema]}
+    )
+
+    assert :ok = Store.Postgres.migrate(LostFinishRepo)
+    for stmt <- Store.Postgres.migration_sql(:up, version: 3), do: LostFinishRepo.query!(stmt)
+    LostFinishRepo.query!(Durable.migration_sql())
+    assert :ok = Ecto.Migrator.up(LostFinishRepo, 1, Migration, prefix: schema, log: false)
+    oban = __MODULE__.Oban
+    start_supervised!({Oban, name: oban, repo: LostFinishRepo, prefix: schema, testing: :manual})
+    jobs = Durable.new(Worker, "tenant", oban: oban)
+    id = Durable.new_id()
+    definition = %{"id" => "tool", "version" => "1"}
+    prompt = Jason.encode!(%{"payload" => String.duplicate("receipt 😃", 800)})
+    assert {:ok, ^id} = Durable.start(jobs, id, definition, prompt)
+
+    delivery = %Oban.Job{
+      conf: Oban.config(oban),
+      args: %{"namespace" => "tenant", "job_id" => id}
+    }
+
+    assert :ok = Worker.perform(delivery)
+    assert_received :job_effect_ran
+    assert_received {:lost_finish_ack, revision}
+    store = Durable.store(jobs)
+
+    assert {:ok, %{"revision" => ^revision, "execution" => %{"state" => "completed"}} = record} =
+             Store.load_record(store, :agent, id)
+
+    assert Enum.any?(record["receipts"], fn {_, item} ->
+             item["operation"] == "finish" and item["revision"] == revision
+           end)
+
+    assert [[refs]] =
+             LostFinishRepo.query!("SELECT segment_refs FROM exagent_snapshots WHERE key = $1", [
+               key(store.namespace, :agent, id)
+             ]).rows
+
+    assert is_list(refs) and length(refs) > 1
+
+    assert :ok = Worker.perform(delivery)
+    assert {:ok, %{status: :succeeded}} = Durable.status(jobs, id)
+    refute_received :job_effect_ran
+    refute_received {:lost_finish_ack, _}
+
+    # Losing an intent ACK is a separate boundary. Even though the intent
+    # exists in PostgreSQL, the job must not use it as a permit.
+    unconfirmed = Durable.new_id()
+
+    assert {:ok, ^unconfirmed} =
+             Durable.start(jobs, unconfirmed, %{definition | "id" => "unconfirmed"}, prompt)
+
+    delivery = %{delivery | args: Map.put(delivery.args, "job_id", unconfirmed)}
+    _ = Worker.perform(delivery)
+    assert_received {:lost_intent_ack, intent_revision}
+
+    assert {:ok, %{"execution" => execution, "revision" => current_revision}} =
+             Store.load_record(store, :agent, unconfirmed)
+
+    assert current_revision >= intent_revision
+
+    assert Enum.any?(execution["effects"], fn {_, effect} ->
+             effect["state"] in ["running", "uncertain"]
+           end)
+
+    _ = Worker.perform(delivery)
+    refute_received :job_effect_ran
+  end
+
+  defp await_lock(pid, deadline) do
+    if sql("SELECT cardinality(pg_blocking_pids($1)) > 0", [pid]).rows != [[true]] do
+      assert System.monotonic_time(:millisecond) < deadline
+      Process.sleep(5)
+      await_lock(pid, deadline)
+    end
+  end
+
+  defp migrate(c, direction) do
+    for stmt <- Store.Postgres.migration_sql(direction, version: 3, table: c.table), do: sql(stmt)
+  end
+
+  defp fragments(c, physical),
+    do:
+      sql("SELECT key, ctid::text, data FROM #{c.table} WHERE segment_parent = $1 ORDER BY key", [
+        physical
+      ]).rows
+
+  defp key(namespace, kind, id) do
+    {:ok, encoded} = RuntimeIdentity.key(namespace, kind, id)
+    Storage.physical({kind, encoded})
+  end
+
+  defp sql(query, params \\ []), do: TestRepo.query!(query, params, log: false)
+end

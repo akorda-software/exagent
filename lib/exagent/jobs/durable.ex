@@ -14,7 +14,9 @@ if Code.ensure_loaded?(Oban) do
     `migration_sql/0`, the Oban migrations and the Store.Postgres migrations in
     a host release migration. Jobs use `exagent_snapshots` for C7 records.
     Install that table in the Repo's default schema even if conversations use
-    a custom table. Submit or wake inside a host transaction and run
+    a custom table. Apply the optional Store migration 3 to the default table
+    before setting `segments: true` in `use ExAgent.Jobs.Durable`.
+    Submit or wake inside a host transaction and run
     the worker after commit. Delivery inside a transaction on the worker's Repo
     returns `{:error, {:unsupported, :transactional_delivery}}` before effects.
     See the continuation jobs guide for recovery.
@@ -27,7 +29,7 @@ if Code.ensure_loaded?(Oban) do
     import Ecto.Query, only: [from: 2]
 
     @enforce_keys [:namespace, :scope, :worker, :oban, :repo, :prefix]
-    defstruct @enforce_keys
+    defstruct @enforce_keys ++ [segments: false]
     @type t :: %__MODULE__{}
     @type definition_ref :: %{required(String.t()) => String.t()}
     @callback resolve(String.t(), definition_ref()) ::
@@ -87,8 +89,12 @@ if Code.ensure_loaded?(Oban) do
     @doc "Define the host Oban worker. Options are passed to Oban.Worker."
     defmacro __using__(opts) do
       quote do
-        use Oban.Worker, unquote(opts)
+        use Oban.Worker, Keyword.delete(unquote(opts), :segments)
         @behaviour ExAgent.Jobs.Durable
+
+        @doc false
+        def __exagent_store_segments__, do: Keyword.get(unquote(opts), :segments, false)
+
         @impl Oban.Worker
         def perform(job), do: ExAgent.Jobs.Durable.perform(__MODULE__, job)
       end
@@ -128,19 +134,30 @@ if Code.ensure_loaded?(Oban) do
 
       {:ok, digest} = Record.digest([Atom.to_string(worker), namespace])
 
+      segments =
+        if function_exported?(worker, :__exagent_store_segments__, 0),
+          do: worker.__exagent_store_segments__(),
+          else: false
+
+      Options.check!(is_boolean(segments), "Jobs.Durable", :segments, "a boolean")
+
       %__MODULE__{
         worker: worker,
         namespace: namespace,
         oban: conf.name,
         repo: conf.repo,
         prefix: conf.prefix,
-        scope: "exagent-jobs-" <> digest
+        scope: "exagent-jobs-" <> digest,
+        segments: segments
       }
     end
 
     @doc "Scoped C7 Store on `exagent_snapshots` for authorized decisions and reconciliation."
     @spec store(t()) :: Store.scoped()
-    def store(h), do: Store.scoped({Store.Postgres, h.repo}, h.scope)
+    def store(h) do
+      config = if h.segments, do: {h.repo, segments: true}, else: h.repo
+      Store.scoped({Store.Postgres, config}, h.scope)
+    end
 
     @doc "Idempotent SQL for the host's admission table."
     @spec migration_sql() :: String.t()

@@ -248,14 +248,15 @@ defmodule ExAgent.Mix.Doctor do
       end
 
     reachable = repo_row(repo, running)
+    layout = postgres_layout(config)
 
     store =
       cond do
-        not valid_postgres_config?(config) ->
+        layout == :invalid ->
           row(
             "store.postgres",
             :missing,
-            "Use a Repo or {Repo, table: name} with a valid Store table identifier."
+            "Use a Repo or {Repo, table: name, segments: boolean} with a valid table identifier."
           )
 
         not probe ->
@@ -273,7 +274,7 @@ defmodule ExAgent.Mix.Doctor do
           )
 
         true ->
-          postgres_read(config)
+          postgres_read(config, layout)
       end
 
     [reachable, store]
@@ -302,35 +303,34 @@ defmodule ExAgent.Mix.Doctor do
   defp store_checks(_, _, _),
     do: [row("store.configuration", :missing, "Supply a supported Store descriptor.")]
 
-  defp valid_postgres_config?(repo) when is_atom(repo), do: true
-
-  defp valid_postgres_config?({repo, opts}) when is_atom(repo) do
-    # Reuse the Store's table identifier validation without running SQL.
-    is_list(opts) and (opts == [] or Keyword.keys(opts) == [:table]) and
-      is_list(Store.Postgres.migration_sql(:up, [version: 1] ++ opts))
+  defp postgres_layout(config) do
+    Store.Postgres.validate_config!(config)
   rescue
-    _ -> false
+    ArgumentError -> :invalid
   end
 
-  defp valid_postgres_config?(_), do: false
-
-  defp postgres_read(config) do
+  defp postgres_read(config, layout) do
     if Store.Postgres.snapshot_schema_readable?(config) do
       row("store.postgres", :ok, "Retain the configured Repo and Store migrations.")
     else
-      failed_read()
+      failed_read(layout)
     end
   catch
-    _, _ -> failed_read()
+    _, _ -> failed_read(layout)
   end
 
-  defp failed_read,
-    do:
-      row(
-        "store.postgres",
-        :missing,
-        "Check Repo connectivity and read permissions. Apply Store migrations through version 2 (snapshot headers) to the configured table."
-      )
+  defp failed_read(layout) do
+    migration =
+      if layout == :segments,
+        do: "version 3 (fragmented snapshots and cascade)",
+        else: "version 2 (snapshot headers)"
+
+    row(
+      "store.postgres",
+      :missing,
+      "Check Repo connectivity and read permissions. Apply Store migrations through #{migration} to the configured table."
+    )
+  end
 
   defp repo_checks([], _, store) do
     if Enum.any?(store, &(&1.id == "repo.process")),
