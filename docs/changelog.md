@@ -193,7 +193,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   turns. Read failed-turn evidence from `RunError.partial`. Tool input guards
   receive nested JSON string keys for hook and reviewer edits. A failed
   post-tool hook terminates a correctable retry.
-- The MCP tools server uses JSON-RPC `-32004` for unconfirmed effects.
+- Opt in to Streamable HTTP `2026-07-28` on the MCP Plug and client. It
+  discovers a matching revision, authenticates each request and checks routing
+  headers against the body. The profile pins the revision and principal in C7
+  tool fingerprints. The default profile is `2025-06-18`.
+  [Migration](guides/migration.md#opt-in-to-stateless-mcp)
+
+- The default MCP tools server uses JSON-RPC `-32004` for unconfirmed effects.
   Generated tools record these as `:unknown`. Direct clients receive the code
   and should reconcile before retrying. Sessions default to 120 admitted tool
   calls per minute. Configure `:max_calls_per_minute` for other workloads.

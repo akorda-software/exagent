@@ -17,11 +17,18 @@ if Code.ensure_loaded?(Plug.Conn) do
     405 for an active session or a request without a session ID. An unknown
     or other-principal session receives 404. Streams are ephemeral.
     DELETE closes the current session and stops its active calls.
+
+    Set `:protocol_version` to `"2026-07-28"` for a stateless POST endpoint.
+    It supports discovery and JSON responses for the static catalogue and
+    synchronous tools. Session quotas and live elicitation belong to the
+    default `"2025-06-18"` profile. Mount each protocol at its own path
+    to serve both. The host's authorizer validates credentials on every
+    request and may set authentication challenges in upstream middleware.
     """
     @behaviour Plug
     import Plug.Conn
-    alias ExAgent.{Options, Retention}
-    alias ExAgent.MCP.{Protocol, Server}
+    alias ExAgent.{Options, Retention, Tool}
+    alias ExAgent.MCP.{Modern, Protocol, Routing, Server}
     alias ExAgent.MCP.Server.Exchange
 
     @impl true
@@ -30,7 +37,13 @@ if Code.ensure_loaded?(Plug.Conn) do
         Options.validate!(
           opts,
           "MCP.Server.Plug",
-          [:server, :authorize, origins: [], max_body_bytes: 1_048_576],
+          [
+            :server,
+            :authorize,
+            origins: [],
+            max_body_bytes: 1_048_576,
+            protocol_version: Protocol.http_protocol_version()
+          ],
           [:server, :authorize]
         )
 
@@ -66,6 +79,13 @@ if Code.ensure_loaded?(Plug.Conn) do
         "an integer from 1 to 67108864"
       )
 
+      Options.check!(
+        config.protocol_version in Protocol.http_protocol_versions(),
+        "MCP.Server.Plug",
+        :protocol_version,
+        ~s("2025-06-18" or "2026-07-28")
+      )
+
       config
     end
 
@@ -86,8 +106,17 @@ if Code.ensure_loaded?(Plug.Conn) do
     @impl true
     def call(conn, config) do
       with :ok <- origin(conn, config.origins),
-           {:ok, actor} <- authorize(config.authorize, conn),
-           {:ok, sid} <- header(conn, "mcp-session-id"),
+           {:ok, actor} <- authorize(config.authorize, conn) do
+        if config.protocol_version == Modern.version(),
+          do: stateless(conn, config, actor),
+          else: legacy(conn, config, actor)
+      else
+        {:error, status} -> send_resp(conn, status, "")
+      end
+    end
+
+    defp legacy(conn, config, actor) do
+      with {:ok, sid} <- header(conn, "mcp-session-id"),
            {:ok, version} <- header(conn, "mcp-protocol-version"),
            true <- is_nil(version) or version == Protocol.http_protocol_version() do
         serve(conn, config, actor, sid)
@@ -96,6 +125,38 @@ if Code.ensure_loaded?(Plug.Conn) do
         false -> send_resp(conn, 400, "")
       end
     end
+
+    defp stateless(%{method: "POST"} = conn, config, actor) do
+      conn = put_resp_header(conn, "cache-control", "no-store")
+
+      decode(conn, config, fn conn, msg ->
+        headers = Routing.received(conn.req_headers)
+
+        with :ok <- Modern.validate(msg, headers),
+             {:ok, response} <-
+               Server.handle_stateless(
+                 config.server,
+                 msg,
+                 actor,
+                 Routing.parameter_headers(headers)
+               ) do
+          status =
+            case response do
+              %{"error" => %{"code" => -32601}} -> 404
+              %{"error" => %{"code" => code}} when code in [-32020, -32602] -> 400
+              _ -> 200
+            end
+
+          json(conn, status, response)
+        else
+          {:error, :unavailable} -> send_resp(conn, 503, "")
+          {:error, response} -> json(conn, 400, response)
+        end
+      end)
+    end
+
+    defp stateless(conn, _, _),
+      do: conn |> put_resp_header("allow", "POST") |> send_resp(405, "")
 
     defp header(conn, name) do
       case get_req_header(conn, name) do
@@ -125,29 +186,7 @@ if Code.ensure_loaded?(Plug.Conn) do
     end
 
     defp serve(%{method: "POST"} = conn, config, actor, sid) do
-      with :ok <- media(conn),
-           {:ok, body, conn} <-
-             read_body(conn, length: config.max_body_bytes, read_length: config.max_body_bytes),
-           true <- byte_size(body) <= config.max_body_bytes,
-           {:ok, ordered} <- Jason.decode(body, objects: :ordered_objects),
-           {:ok, msg} <- Protocol.unique_objects(ordered) do
-        dispatch(conn, config.server, sid, msg, actor)
-      else
-        {:error, status} when is_integer(status) ->
-          send_resp(conn, status, "")
-
-        {:more, _, conn} ->
-          send_resp(conn, 413, "")
-
-        false ->
-          send_resp(conn, 413, "")
-
-        {:error, :duplicate_json_key} ->
-          json(conn, 400, Server.error(nil, -32600, "Duplicate JSON key"))
-
-        {:error, _} ->
-          json(conn, 400, Server.error(nil, -32700, "Parse error"))
-      end
+      decode(conn, config, &dispatch(&1, config.server, sid, &2, actor))
     end
 
     defp serve(%{method: "DELETE"} = conn, config, actor, sid) do
@@ -165,6 +204,47 @@ if Code.ensure_loaded?(Plug.Conn) do
     end
 
     defp serve(conn, _, _, _), do: method_not_allowed(conn)
+
+    defp decode(conn, config, dispatch) do
+      with :ok <- media(conn),
+           {:ok, body, conn} <-
+             read_body(conn, length: config.max_body_bytes, read_length: config.max_body_bytes),
+           true <- byte_size(body) <= config.max_body_bytes,
+           {:ok, msg} <- decode_request(body, config.protocol_version) do
+        dispatch.(conn, msg)
+      else
+        {:error, status} when is_integer(status) ->
+          send_resp(conn, status, "")
+
+        {:more, _, conn} ->
+          send_resp(conn, 413, "")
+
+        false ->
+          send_resp(conn, 413, "")
+
+        {:error, :duplicate_json_key} ->
+          json(conn, 400, Server.error(nil, -32600, "Duplicate JSON key"))
+
+        {:error, :inexact_number} ->
+          json(conn, 400, Server.error(nil, -32602, "Inexact JSON number"))
+
+        {:error, _} ->
+          json(conn, 400, Server.error(nil, -32700, "Parse error"))
+      end
+    end
+
+    defp decode_request(body, version) do
+      if version == Modern.version() do
+        case Tool.JSON.decode_unique(body) do
+          {:error, [%{keyword: "uniqueKeys"}]} -> {:error, :duplicate_json_key}
+          {:error, [%{keyword: "number"}]} -> {:error, :inexact_number}
+          result -> result
+        end
+      else
+        with {:ok, ordered} <- Jason.decode(body, objects: :ordered_objects),
+             do: Protocol.unique_objects(ordered)
+      end
+    end
 
     defp dispatch(conn, server, sid, %{"method" => "tools/call", "id" => id} = msg, actor) do
       # Monitor the exact server instance. The alias drops late traffic if

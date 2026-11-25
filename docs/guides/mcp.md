@@ -101,7 +101,7 @@ The MCP Plug reads the raw body to enforce its byte limit and reject
 duplicate JSON keys. An earlier body parser can consume it and cause a
 JSON-RPC parse error (`-32700`).
 
-- The server negotiates revision `2025-06-18` through `initialize`. Clients
+- The default endpoint negotiates revision `2025-06-18` through `initialize`. Clients
   send the returned `Mcp-Session-Id` and negotiated `MCP-Protocol-Version`
   on subsequent requests. Send `notifications/initialized` before listing or
   calling tools. POST accepts one JSON-RPC message. Include both
@@ -233,6 +233,33 @@ Other transports can pass decoded JSON directly to `Server.handle/4` and
 end sessions with `Server.close/3`. JSON framing and HTTP behavior follow
 the [MCP Streamable HTTP specification](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).
 
+### Serve stateless HTTP across replicas
+
+Set `protocol_version: "2026-07-28"` in `ExAgent.MCP.Server.Plug` options
+and in `ExAgent.MCP.Client.start_link/1` with `transport: :streamable_http`.
+Mount the new endpoint on a separate path when you also serve `2025-06-18`.
+Use the same catalogue, registration order and page size across replicas.
+
+ExAgent clients check the advertised revision with `server/discover`.
+Every POST carries its protocol version and client capabilities in `params._meta`.
+The Plug derives the actor from `:authorize` on every request and checks the
+Origin. The host owns token validation, OAuth discovery and any challenges.
+The Plug checks `Mcp-Method`, `Mcp-Name`, `MCP-Protocol-Version` and
+`Mcp-Param-*` against the JSON body before dispatch. A schema can declare
+parameter headers with `x-mcp-header`. Use only routing values meant to be
+visible at the HTTP layer. Discovery and catalogue reads use private cache hints
+with a TTL of zero. [July Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+
+The server provides JSON responses for tools, resources and prompts. The
+client can also receive request-scoped SSE from a peer. Closing such an
+exchange releases the client transport. A lost tool result remains uncertain.
+`:max_calls` and exclusive execution apply per replica. Configure distributed
+quotas and coordination in the host when they govern shared effects.
+The July endpoint denies tools marked for server-side approval. Use the
+legacy endpoint for live approval or review the call in the client's C7
+workflow before invoking a tool the server permits for that principal.
+Multi-round-trip elicitation, subscriptions and Tasks are outside this profile.
+
 ## Combine servers
 
 ```elixir
@@ -281,7 +308,7 @@ end
 `chat_model` is the application's qualified model from
 [Models](models-and-limits.md). The example command may download a package;
 production applications should manage and pin their chosen server separately.
-Stdio requests MCP `2025-06-18`, like HTTP, and accepts a server that answers
+Stdio requests MCP `2025-06-18`, like default HTTP, and accepts a server that answers
 `2025-06-18`, `2025-03-26` or `2024-11-05`. Another revision fails with
 `:unsupported_protocol_version`; an `initialize` result without a
 `capabilities` object or a `serverInfo` with string `name` and `version` fails
@@ -340,7 +367,8 @@ so keep UI-only data out of the tool result or filter it at the server or bridge
 
 Nonempty `content` takes precedence over `structuredContent`. With empty
 `content`, the client renders a `structuredContent` object as JSON. A list,
-scalar or explicit null in its place yields `:invalid_tool_result`.
+scalar or explicit null also renders as JSON over `2026-07-28`. In the legacy
+profiles those shapes with empty content produce `:invalid_tool_result`.
 The server may already have performed the action when it sends a malformed reply.
 
 ## Supply an HTTP pool
@@ -373,9 +401,9 @@ Connect to your trusted endpoint. The URL below is a placeholder:
 )
 ```
 
-HTTP uses the 2025-06-18 profile. Size the pool for requests and control traffic;
-at least two free connections are needed for a server request during an SSE
-response. Discovery and tool calls require separate header and body writes.
+HTTP defaults to `2025-06-18`. For that profile, allow two free connections
+for a server request during an SSE response. Discovery and tool calls require
+separate header and body writes.
 Keep Finch's default `nodelay: true` to avoid waiting for a TCP acknowledgment
 between those writes. Pools that negotiate HTTP/2 return `:http_transport_error`
 for discovery and tool calls because Finch's request body callback requires
@@ -411,7 +439,8 @@ automatically repeats an unconfirmed command.
 | Owner lost after dispatch | `{:error, :result_unconfirmed}` | `{:unknown, :result_unconfirmed}` |
 | Request timed out after dispatch | `{:error, {:result_unconfirmed, :timeout}}` | `{:unknown, :timeout}` |
 | Malformed tool content | `{:error, {:result_unconfirmed, :invalid_tool_result}}` | `{:unknown, :invalid_tool_result}` |
-| Peer reports an uncertain effect (ExAgent code `-32004`) | `{:error, {:jsonrpc_error, -32004}}` | `{:unknown, :result_unconfirmed}` |
+| Legacy peer reports an uncertain effect (ExAgent code `-32004`) | `{:error, {:jsonrpc_error, -32004}}` | `{:unknown, :result_unconfirmed}` |
+| July peer reports an uncertain effect (ExAgent code `10001`) | `{:error, :result_unconfirmed}` | `{:unknown, :result_unconfirmed}` |
 | Confirmed JSON-RPC rejection | `{:error, {:jsonrpc_error, code}}` | `{:error, {:jsonrpc_error, code}}` |
 | Confirmed `isError: true` | `{:tool_error, text}` | `{:tool_error, text}` |
 
@@ -436,11 +465,16 @@ A stale pooled connection can fail after upload starts. A suitable Finch
 - `max_pending` limits admission; saturation returns `{:error, :busy}` before send.
 - Byte limits bound frames/response retention, not arbitrary upstream traffic or
   the BEAM mailbox under a push transport.
-- In Streamable HTTP, a request's own session 404 returns `:session_expired`.
+- In legacy Streamable HTTP, a request's own session 404 returns `:session_expired`.
   Pending requests that lose their reply when another POST reports expiry,
   including a reply to a server ping, return `{:error, {:result_unconfirmed,
   :session_invalidated}}` for tool calls. Discovered tools return `{:unknown, :session_invalidated}`. Reconcile the effect before
   retrying. `Client.reconnect/1` starts a new handshake without replaying calls.
+- In July Streamable HTTP a correlated method-not-found response is
+  `{:error, {:jsonrpc_error, -32601}}`. Direct calls read the catalogue for
+  routing declarations. A generated tool keeps the declarations from its
+  discovery. Rediscover tools after a schema change. The client does not
+  retry a tool call after a header rejection.
 - `Client.close/1` closes owned transport resources. The application owns the
   external server, credentials and any external effects.
 

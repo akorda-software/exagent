@@ -339,6 +339,16 @@ content blocks. Treat unknown HTTP 5xx responses after upload as uncertain
 and reconcile before another call. Use `MCP.Client.start_link(transport: :streamable_http, url: url,
 finch: pool)` for HTTP. The transport worker's functions are internal.
 
+### Opt in to stateless MCP
+
+Keep the existing HTTP path available for clients and pending approvals bound
+to `2025-06-18`. Mount the July profile on its own path with
+`protocol_version: "2026-07-28"` and set the same option on new HTTP clients.
+Use stable host principal references and rediscover tools before building
+agents. The selected revision participates in the C7 tool fingerprint. Resume
+pending approvals with their original endpoint, revision and principal.
+[Stateless HTTP](mcp.md#serve-stateless-http-across-replicas)
+
 ### Configure MCP subprocesses
 
 Pass the absolute executable path as `:command`, or resolve a name on the

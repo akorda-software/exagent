@@ -1,6 +1,7 @@
 defmodule ExAgent.MCP.Server.Catalog do
   @moduledoc false
   alias ExAgent.{Options, Retention}
+  alias ExAgent.MCP.Modern
 
   def new!(kind, definitions, limit) when is_list(definitions) do
     {specs, values} =
@@ -25,7 +26,7 @@ defmodule ExAgent.MCP.Server.Catalog do
     List.to_tuple(specs)
   end
 
-  def list(kind, specs, params, id, page_size, limit) do
+  def list(kind, specs, params, id, page_size, limit, phase) do
     size = tuple_size(specs)
 
     case offset(Map.fetch(params, "cursor"), size) do
@@ -36,7 +37,7 @@ defmodule ExAgent.MCP.Server.Catalog do
           Enum.reduce_while(offset..(stop - 1)//1, {[], offset, 0}, fn i,
                                                                        {acc, _, bytes} = prev ->
             spec = elem(specs, i)
-            single = success(id, page(kind, [spec], i + 1, size))
+            single = success(id, page(kind, [spec], i + 1, size), phase, true)
 
             if Retention.bytes(single) + bytes <= limit do
               {:cont, {[spec | acc], i + 1, bytes + Retention.bytes(spec) - 1}}
@@ -45,7 +46,7 @@ defmodule ExAgent.MCP.Server.Catalog do
             end
           end)
 
-        result = success(id, page(kind, Enum.reverse(items), next, size))
+        result = success(id, page(kind, Enum.reverse(items), next, size), phase, true)
 
         if (next > offset or size == 0) and Retention.bytes(result) <= limit,
           do: result,
@@ -56,17 +57,20 @@ defmodule ExAgent.MCP.Server.Catalog do
     end
   end
 
-  def fetch(kind, values, params, id, limit) do
+  def fetch(kind, values, params, id, limit, phase) do
     key = if kind == :resources, do: params["uri"], else: params["name"]
     valid = is_binary(key) and (kind == :resources or Map.get(params, "arguments", %{}) == %{})
 
     case valid && Map.fetch(values, key) do
       {:ok, result} ->
-        response = success(id, result)
+        response = success(id, result, phase, kind == :resources)
 
         if Retention.bytes(response) <= limit,
           do: response,
           else: ExAgent.MCP.Server.error(id, -32602, "Response exceeds budget")
+
+      :error when kind == :resources and phase == :stateless ->
+        ExAgent.MCP.Server.error(id, -32602, "Resource not found")
 
       :error when kind == :resources ->
         ExAgent.MCP.Server.error(id, -32002, "Resource not found")
@@ -138,7 +142,7 @@ defmodule ExAgent.MCP.Server.Catalog do
   defp fits!(result, limit),
     do:
       Options.check!(
-        Retention.bytes(success(0, result)) <= limit,
+        Retention.bytes(success(0, result, :ready, false)) <= limit,
         "MCP.Server",
         :max_payload_bytes,
         "a budget large enough for each catalogue descriptor and result"
@@ -159,5 +163,15 @@ defmodule ExAgent.MCP.Server.Catalog do
   end
 
   defp offset(_, _), do: :error
-  defp success(id, result), do: %{"jsonrpc" => "2.0", "id" => id, "result" => result}
+
+  defp success(id, result, phase, cacheable?) do
+    result =
+      case phase do
+        :stateless when cacheable? -> Modern.cacheable_result(result)
+        :stateless -> Modern.result(result)
+        :ready -> result
+      end
+
+    %{"jsonrpc" => "2.0", "id" => id, "result" => result}
+  end
 end

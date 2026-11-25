@@ -44,8 +44,11 @@ if Code.ensure_loaded?(Plug.Test) do
           ])
     end
 
-    def handler(server) do
-      config = Server.Plug.init(server: server, authorize: fn _ -> {:ok, "local"} end)
+    def handler(server, opts \\ []) do
+      config =
+        Server.Plug.init(
+          Keyword.merge([server: server, authorize: fn _ -> {:ok, "local"} end], opts)
+        )
 
       fn req ->
         {:plug,

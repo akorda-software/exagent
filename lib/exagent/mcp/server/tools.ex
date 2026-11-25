@@ -2,6 +2,7 @@ defmodule ExAgent.MCP.Server.Tools do
   @moduledoc false
   alias ExAgent.{Options, Permissions, Retention, RunContext, Tool}
   alias ExAgent.Message.Part.ToolCall
+  alias ExAgent.MCP.{Modern, Routing}
   alias ExAgent.MCP.Server.Exchange
   alias ExAgent.Run.{Capabilities, ToolExecution}
 
@@ -13,7 +14,12 @@ defmodule ExAgent.MCP.Server.Tools do
         tool = entry.tool
         action = Permissions.decide(permissions, tool.name)
         action = if action == :allow and tool.requires_approval, do: :ask, else: action
-        {tool.name, Map.put(entry, :permission, action)}
+
+        {tool.name,
+         Map.merge(entry, %{
+           permission: action,
+           routing: Routing.declarations(entry.spec["inputSchema"])
+         })}
       end)
 
     check!(map_size(by_name) == length(entries))
@@ -76,6 +82,8 @@ defmodule ExAgent.MCP.Server.Tools do
   def call(entry, id, args, actor, config, deadline) do
     case execute(entry, id, args, actor, config, deadline) do
       {:ok, result} ->
+        result = if config[:stateless?], do: Modern.result(result), else: result
+
         case Retention.check(result, config.max_payload_bytes, :output) do
           :ok -> {:ok, result}
           {:error, _} -> {:error, "MCP tool result exceeds the output limit."}

@@ -1,5 +1,31 @@
 # Official MCP SDK interoperability
 
+## July 2026 Streamable HTTP
+
+The loopback probe uses the official TypeScript SDK 2.4.0 with Node.js.
+Its client discovers and uses a round-robin pair of ExAgent replicas. It
+reads paginated tools, calls a routed tool and reads a resource and a prompt
+with authentication on every POST. ExAgent calls the official server with
+its JSON and SSE response modes. The SDK checks nested parameter headers and
+their encoding. [TypeScript SDK release](https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/v2.4.0)
+
+From the repository root with the project tooling set up, install the SDK
+in a disposable directory. Only package preparation uses a registry.
+
+```bash
+sdk_dir=$(mktemp -d)
+npm install --prefix "$sdk_dir" --cache "$sdk_dir/npm-cache" \
+  --no-save --ignore-scripts --no-audit --no-fund \
+  @modelcontextprotocol/client@2.4.0 @modelcontextprotocol/server@2.4.0 \
+  @modelcontextprotocol/node@2.1.2 zod@4.6.7
+cp test/support/mcp_sdk_interop/july_peer.mjs "$sdk_dir/"
+EXAGENT_OFFLINE=1 MIX_ENV=test MCP_TS_NODE="$(command -v node)" \
+  MCP_TS_PEER="$sdk_dir/july_peer.mjs" \
+  mix test --warnings-as-errors test/support/mcp_sdk_interop/july_probe.exs
+```
+
+## June 2025 stdio and Streamable HTTP
+
 This opt-in harness starts synthetic localhost peers with the **official Python
 `mcp==2.2.0` SDK** and exercises ExAgent's real `MCP.Client`, generated `Tool`s,
 schema validation, deterministic model and permission boundary. It replaces the

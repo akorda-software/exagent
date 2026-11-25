@@ -1,12 +1,14 @@
 defmodule ExAgent.MCP.Server do
   @moduledoc """
-  A host-owned MCP tools server for revision `2025-06-18`.
+  A host-owned MCP tools server for the Streamable HTTP Plug.
 
-  Supervise one server per static catalogue. Transports pass decoded JSON to
+  Supervise one server per static catalogue. Legacy transports pass decoded JSON to
   `handle/4`. Each successful initialization creates a principal-bound session.
   Calls execute in linked workers so another request can ping, cancel or delete
   a session while a tool runs. Losing an HTTP connection does not replay or
   cancel a call. Restarting the server discards its sessions.
+  A `2026-07-28` Plug dispatches independently of sessions and applies the tool
+  deadline, payload limits and concurrency controls on its own replica.
 
   Export `ExAgent.Tool` function tools with `:tools`. Set a tool's
   `:result_schema` to publish an object schema and return validated
@@ -31,8 +33,8 @@ defmodule ExAgent.MCP.Server do
   """
   use GenServer
 
-  alias ExAgent.{Options, Permissions, Retention, Tool, UsageLimits}
-  alias ExAgent.MCP.Protocol
+  alias ExAgent.{Options, Permissions, Retention, ServerCall, Tool, UsageLimits}
+  alias ExAgent.MCP.{Modern, Protocol, Routing}
   alias ExAgent.MCP.Server.{Catalog, Exchange, Tools}
   alias ExAgent.Run.Config
 
@@ -120,6 +122,7 @@ defmodule ExAgent.MCP.Server do
     )
 
     {tools, specs} = Tools.prepare!(config.tools, config.permissions)
+    modern_specs = Enum.reject(specs, &(tools[&1["name"]].routing == :error))
 
     catalogues =
       for kind <- [:resources, :prompts], into: %{} do
@@ -150,6 +153,7 @@ defmodule ExAgent.MCP.Server do
           :tools,
           {Catalog.pages!(:tools, specs, config.max_payload_bytes), %{}}
         ),
+      modern_tools: List.to_tuple(modern_specs),
       advertised: advertised,
       sessions: %{},
       pending: %{}
@@ -170,6 +174,25 @@ defmodule ExAgent.MCP.Server do
   @doc false
   def handle_stream(server, session, message, actor, stream),
     do: GenServer.call(server, {:message, session, actor, message, stream}, :infinity)
+
+  @doc false
+  def handle_stateless(server, %{"id" => id} = message, actor, parameter_headers) do
+    case ServerCall.call(
+           server,
+           {:stateless, actor, message, parameter_headers},
+           :infinity,
+           :result_unconfirmed
+         ) do
+      {:ok, nil, response} ->
+        {:ok, response}
+
+      {:error, :result_unconfirmed} ->
+        {:ok, uncertain(nil, id, "Server stopped. Outcome unconfirmed.")}
+
+      {:error, :unavailable} = error ->
+        error
+    end
+  end
 
   @doc "Close a principal's session, stopping any active calls."
   @spec close(GenServer.server(), binary(), term()) ::
@@ -314,6 +337,21 @@ defmodule ExAgent.MCP.Server do
     end
   end
 
+  def handle_call({:stateless, actor, msg, headers}, from, state) do
+    %{"method" => method, "params" => params, "id" => id} = msg
+
+    with :ok <- Retention.check(msg, state.config.max_payload_bytes, :input),
+         :ok <- stateless_routing(method, params, headers, state) do
+      request(method, params, :stateless, {nil, id}, actor, {from, nil}, state)
+    else
+      {:error, {:retention_limit_exceeded, _}} ->
+        reply(nil, error(id, -32602, "Request too large"), state)
+
+      :header_mismatch ->
+        reply(nil, Modern.header_mismatch(id), state)
+    end
+  end
+
   def handle_call({:message, sid, actor, msg, stream}, from, state) do
     with {:ok, phase} <- session(state, sid, actor),
          :ok <- Retention.check(msg, state.config.max_payload_bytes, :input) do
@@ -338,6 +376,19 @@ defmodule ExAgent.MCP.Server do
         {:error, :unknown_session}
     end
   end
+
+  defp stateless_routing("tools/call", %{"name" => name} = params, headers, state) do
+    declarations =
+      case state.tools[name] do
+        %{routing: routing} -> routing
+        nil -> {:ok, %{}}
+      end
+
+    Routing.check_parameters(headers, Map.get(params, "arguments", %{}), declarations)
+  end
+
+  defp stateless_routing(_, _, headers, _) when map_size(headers) == 0, do: :ok
+  defp stateless_routing(_, _, _, _), do: :header_mismatch
 
   defp dispatch(%{"jsonrpc" => "2.0", "method" => method} = msg, phase, sid, actor, from, state)
        when is_binary(method) and not is_map_key(msg, "result") and not is_map_key(msg, "error") do
@@ -415,7 +466,20 @@ defmodule ExAgent.MCP.Server do
     end
   end
 
-  defp request("ping", _, _, {sid, id}, _, _, state), do: reply(sid, success(id, %{}), state)
+  defp request("server/discover", _, :stateless, {nil, id}, _, _, state) do
+    result = %{"supportedVersions" => [Modern.version()], "capabilities" => state.advertised}
+    response = success(id, Modern.cacheable_result(result))
+
+    if Retention.bytes(response) <= state.config.max_payload_bytes,
+      do: reply(nil, response, state),
+      else: reply(nil, error(id, -32602, "Response exceeds budget"), state)
+  end
+
+  defp request("ping", _, phase, {sid, id}, _, _, state) when phase != :stateless,
+    do: reply(sid, success(id, %{}), state)
+
+  defp request("initialize", _, :stateless, {nil, id}, _, _, state),
+    do: reply(nil, error(id, -32601, "This endpoint uses MCP #{Modern.version()}"), state)
 
   defp request("initialize", _, _, {sid, id}, _, _, state),
     do: reply(sid, error(id, -32600, "Session already initialized"), state)
@@ -426,12 +490,13 @@ defmodule ExAgent.MCP.Server do
   defp request(
          "resources/templates/list",
          params,
-         :ready,
+         phase,
          {sid, id},
          _,
          _,
          %{advertised: %{"resources" => _}} = state
-       ) do
+       )
+       when phase in [:ready, :stateless] do
     response =
       Catalog.list(
         :resourceTemplates,
@@ -439,14 +504,16 @@ defmodule ExAgent.MCP.Server do
         params,
         id,
         state.limits.page_size,
-        state.config.max_payload_bytes
+        state.config.max_payload_bytes,
+        phase
       )
 
     reply(sid, response, state)
   end
 
-  defp request(method, params, :ready, {sid, id}, _, _, state)
-       when method in ~w(tools/list resources/list prompts/list resources/read prompts/get) do
+  defp request(method, params, phase, {sid, id}, _, _, state)
+       when phase in [:ready, :stateless] and
+              method in ~w(tools/list resources/list prompts/list resources/read prompts/get) do
     [kind, operation] = String.split(method, "/")
 
     cond do
@@ -458,17 +525,22 @@ defmodule ExAgent.MCP.Server do
 
       true ->
         kind = String.to_existing_atom(kind)
-        {specs, values} = state.catalogues[kind]
+
+        {specs, values} =
+          if kind == :tools and phase == :stateless,
+            do: {state.modern_tools, %{}},
+            else: state.catalogues[kind]
+
         limit = state.config.max_payload_bytes
 
         response =
           if operation == "list",
-            do: Catalog.list(kind, specs, params, id, state.limits.page_size, limit),
-            else: Catalog.fetch(kind, values, params, id, limit)
+            do: Catalog.list(kind, specs, params, id, state.limits.page_size, limit, phase),
+            else: Catalog.fetch(kind, values, params, id, limit, phase)
 
         state =
           if operation != "list" and Map.has_key?(response, "result"),
-            do: update_in(state.sessions[sid], &charge_call/1),
+            do: charge(state, sid),
             else: state
 
         reply(sid, response, state)
@@ -478,12 +550,13 @@ defmodule ExAgent.MCP.Server do
   defp request(
          "tools/call",
          %{"name" => name} = params,
-         :ready,
+         phase,
          {sid, id},
          actor,
          {from, stream},
          state
-       ) do
+       )
+       when phase in [:ready, :stateless] do
     args = Map.get(params, "arguments", %{})
     entry = state.tools[name]
     meta = Map.get(params, "_meta", %{})
@@ -502,13 +575,13 @@ defmodule ExAgent.MCP.Server do
         reply(sid, error(id, -32000, "Session call rate exceeded"), state)
 
       true ->
-        state = update_in(state.sessions[sid], &charge_call/1)
+        state = charge(state, sid)
         timeout = min(entry.tool.timeout || state.limits.timeout, state.limits.timeout)
-        deadline = min(now() + timeout, state.sessions[sid].expires)
+        deadline = tool_deadline(state.sessions[sid], now() + timeout)
         progress = if stream, do: Exchange.progress(meta["progressToken"])
 
         approval =
-          if entry.permission == :ask do
+          if entry.permission == :ask and phase == :ready do
             Exchange.approval(
               state.config.elicitation,
               state.sessions[sid].elicitation,
@@ -519,7 +592,13 @@ defmodule ExAgent.MCP.Server do
             entry.permission
           end
 
-        config = Map.merge(state.config, %{approval: approval, progress: progress})
+        config =
+          Map.merge(state.config, %{
+            approval: approval,
+            progress: progress,
+            stateless?: phase == :stateless
+          })
+
         stream = if progress || is_function(approval, 3), do: stream
         task = Task.async(fn -> Tools.call(entry, id, args, actor, config, deadline) end)
         timer = Process.send_after(self(), {:timeout, task.ref}, max(deadline - now(), 0))
@@ -547,10 +626,18 @@ defmodule ExAgent.MCP.Server do
   defp request(_, _, _, {sid, id}, _, _, state),
     do: reply(sid, error(id, -32601, "Method not found"), state)
 
+  defp tool_deadline(nil, deadline), do: deadline
+  defp tool_deadline(%{expires: expires}, deadline), do: min(deadline, expires)
+
+  defp rate_limited?(_, nil), do: false
+
   defp rate_limited?(state, sid) do
     session = state.sessions[sid]
     session.calls >= state.limits.max_calls_per_minute and now() < session.window_end
   end
+
+  defp charge(state, nil), do: state
+  defp charge(state, sid), do: update_in(state.sessions[sid], &charge_call/1)
 
   defp charge_call(session) do
     start = now()
@@ -594,7 +681,7 @@ defmodule ExAgent.MCP.Server do
         response =
           case result do
             {:ok, value} -> success(p.id, value)
-            {:unknown, message} -> uncertain(p.id, message)
+            {:unknown, message} -> uncertain(p.sid, p.id, message)
             {:error, message} -> error(p.id, -32603, message)
           end
 
@@ -608,7 +695,11 @@ defmodule ExAgent.MCP.Server do
      finish(
        state,
        ref,
-       uncertain(state.pending[ref].id, "Tool worker stopped. Outcome unconfirmed.")
+       uncertain(
+         state.pending[ref].sid,
+         state.pending[ref].id,
+         "Tool worker stopped. Outcome unconfirmed."
+       )
      )}
   end
 
@@ -654,8 +745,11 @@ defmodule ExAgent.MCP.Server do
   defp timeout_error(%{approval: {_, _}} = p),
     do: error(p.id, -32603, "Approval expired before execution.")
 
-  defp timeout_error(p), do: uncertain(p.id, "Tool deadline exceeded. Outcome unconfirmed.")
-  defp uncertain(id, message), do: error(id, Protocol.unconfirmed_effect_code(), message)
+  defp timeout_error(p),
+    do: uncertain(p.sid, p.id, "Tool deadline exceeded. Outcome unconfirmed.")
+
+  defp uncertain(nil, id, message), do: error(id, Modern.unconfirmed_effect_code(), message)
+  defp uncertain(_, id, message), do: error(id, Protocol.unconfirmed_effect_code(), message)
   defp now, do: System.monotonic_time(:millisecond)
   defp reply(sid, response, state), do: {:reply, {:ok, sid, response}, state}
   defp success(id, result), do: %{"jsonrpc" => "2.0", "id" => id, "result" => result}

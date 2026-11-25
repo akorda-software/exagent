@@ -48,6 +48,9 @@ defmodule ExAgent.MCP.Protocol do
   def http_protocol_version, do: @http_protocol_version
 
   @doc false
+  def http_protocol_versions, do: [@http_protocol_version, ExAgent.MCP.Modern.version()]
+
+  @doc false
   def initialize_params?(params), do: match?({:ok, _}, handshake(params, "clientInfo"))
 
   @doc false
@@ -245,7 +248,11 @@ defmodule ExAgent.MCP.Protocol do
   end
 
   @doc false
-  def project_tool_result(%{"content" => content} = result, image?) when is_list(content) do
+  def project_tool_result(%{"content" => [], "structuredContent" => value} = result, _, true) do
+    text_result(result, fn -> Jason.encode!(value) end)
+  end
+
+  def project_tool_result(%{"content" => content} = result, image?, _) when is_list(content) do
     if Enum.all?(content, &block?/1) do
       if image?, do: image_result(result), else: result_to_text(result)
     else
@@ -253,7 +260,7 @@ defmodule ExAgent.MCP.Protocol do
     end
   end
 
-  def project_tool_result(_, _), do: {:error, :invalid_tool_result}
+  def project_tool_result(_, _, _), do: {:error, :invalid_tool_result}
 
   defp block?(%{"type" => "text", "text" => text}), do: is_binary(text)
 
@@ -284,14 +291,18 @@ defmodule ExAgent.MCP.Protocol do
     do: {:error, :invalid_tool_result}
 
   def result_to_text(%{"content" => content} = result) when is_list(content) do
-    case Map.get(result, "isError", false) do
-      true -> {:tool_error, extract_text(result)}
-      false -> {:ok, extract_text(result)}
-      _ -> {:error, :invalid_tool_result}
-    end
+    text_result(result, fn -> extract_text(result) end)
   end
 
   def result_to_text(_), do: {:error, :invalid_tool_result}
+
+  defp text_result(result, render) do
+    case Map.get(result, "isError", false) do
+      true -> {:tool_error, render.()}
+      false -> {:ok, render.()}
+      _ -> {:error, :invalid_tool_result}
+    end
+  end
 
   @doc false
   def image_result(%{"content" => blocks} = result) when is_list(blocks) do

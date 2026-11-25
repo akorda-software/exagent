@@ -38,12 +38,14 @@ defmodule ExAgent.MCP.Binding do
   end
 
   # Stdio pins one revision per bound client: `2025-06-18` unless the host names
-  # another supported one, e.g. `2024-11-05` to restore a 2.x record. HTTP is fixed.
+  # another supported one, e.g. 2024-11-05 to restore a 2.x record. HTTP binds the
+  # profile selected in the transport options.
   defp target(opts, identity) do
     case {opts[:transport], Map.fetch(identity, :protocol_version)} do
       {:streamable_http, :error} ->
         with {:ok, url} <- public_url(opts[:url]) do
-          {:ok, "streamable_http", "2025-06-18", hash(url)}
+          protocol = Keyword.get(opts, :protocol_version, Protocol.http_protocol_version())
+          {:ok, "streamable_http", protocol, hash(url)}
         else
           _ -> invalid()
         end
@@ -92,7 +94,8 @@ defmodule ExAgent.MCP.Binding do
           data["protocol_version"] in Protocol.stdio_protocol_versions()
 
         "streamable_http" ->
-          data["protocol_version"] === "2025-06-18" and hash?(data["target_hash"])
+          data["protocol_version"] in Protocol.http_protocol_versions() and
+            hash?(data["target_hash"])
 
         _ ->
           false

@@ -1,7 +1,7 @@
 defmodule ExAgent.MCP.ContinuationBindingTest do
   use ExUnit.Case, async: false
   alias ExAgent.Continuation.Frame
-  alias ExAgent.MCP.Client
+  alias ExAgent.MCP.{Client, Modern}
   alias ExAgent.Test.MCPHTTPServer, as: HTTPServer
   alias ExAgent.{Continuation, Permissions, Store}
   alias ExAgent.Message.{Part, Request}
@@ -32,15 +32,17 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
       principal: %{"id" => principal, "version" => "1"}
     }
 
-  defp tool(remote, identity \\ identity(), credentials \\ "first-secret") do
+  defp tool(remote, identity \\ identity(), credentials \\ "first-secret", opts \\ []) do
     {:ok, client} =
       Client.start_link(
-        transport: :streamable_http,
-        url: HTTPServer.url(remote),
-        finch: __MODULE__.Pool,
-        timeout: 2_000,
-        headers: [{"authorization", "Bearer " <> credentials}],
-        continuation_binding: identity
+        [
+          transport: :streamable_http,
+          url: HTTPServer.url(remote),
+          finch: __MODULE__.Pool,
+          timeout: 2_000,
+          headers: [{"authorization", "Bearer " <> credentials}],
+          continuation_binding: identity
+        ] ++ opts
       )
 
     Process.unlink(client)
@@ -835,6 +837,66 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
     assert_receive :model_second
     refute_received :model_first
+  end
+
+  test "stateless approval binds the July revision and principal, and never replays a lost ack",
+       ctx do
+    {_, legacy} = tool(ctx.first)
+    owner = self()
+
+    HTTPServer.handler(ctx.first, fn
+      %{json: %{"method" => "server/discover", "id" => id}} ->
+        HTTPServer.json(
+          id,
+          Modern.result(%{
+            "supportedVersions" => [Modern.version()],
+            "capabilities" => %{"tools" => %{}}
+          })
+        )
+
+      %{json: %{"method" => "tools/list", "id" => id}} = request ->
+        {200, _, body} = HTTPServer.normal(request)
+        HTTPServer.json(id, Modern.result(Jason.decode!(body)["result"]))
+
+      %{json: %{"method" => "tools/call"}} ->
+        send(owner, :effect_recorded)
+        :disconnect
+    end)
+
+    modern = [protocol_version: Modern.version()]
+    {_, first} = tool(ctx.first, identity(), "first-token", modern)
+    {_, wrong} = tool(ctx.first, identity("account-two"), "wrong-token", modern)
+    {_, rotated} = tool(ctx.first, identity(), "rotated-token", modern)
+
+    assert ExAgent.Tool.definition(first) == ExAgent.Tool.definition(legacy)
+    assert first.execution_binding["protocol_version"] == "2026-07-28"
+    assert first.execution_binding["principal"] == identity().principal
+    assert first.execution_binding == rotated.execution_binding
+
+    opts = opts(ctx.store)
+    assert {:ok, %{status: :paused} = paused} = ExAgent.run(agent(first), "go", opts)
+    assert_receive :model_first
+    reference = approve(ctx.store, paused)
+    before = HTTPServer.journal(ctx.first)
+
+    for changed <- [legacy, wrong] do
+      assert {:error, %{reason: :continuation_tools_changed}} =
+               ExAgent.resume(agent(changed), reference, opts)
+    end
+
+    assert HTTPServer.journal(ctx.first) == before
+    refute_received :model_second
+
+    assert {:error,
+            %{reason: {:tool_execution_failed, "echo", :http_transport_error}, partial: partial}} =
+             ExAgent.resume(agent(rotated), reference, opts)
+
+    assert_tool_outcome(ctx.store, partial, :unknown, :uncertain)
+    assert_received :effect_recorded
+    assert {:error, _} = ExAgent.resume(agent(rotated), reference, opts)
+    assert [%{headers: %{"authorization" => "Bearer rotated-token"}}] = effects(ctx.first)
+    refute_received :model_second
+    refute_received :effect_recorded
   end
 
   test "unbound MCP is ordinary-usable but fails closed before durable model/tool IO", ctx do

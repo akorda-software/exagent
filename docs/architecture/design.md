@@ -1807,9 +1807,10 @@ permisos y continuación.
   - comunes: `:timeout` (5000, 1..2³²-1), `:max_pending` (128), `:max_frame_bytes` (8 MiB, solo stdio) y `:continuation_binding`.
   - Las claves se validan por transporte: una desconocida, repetida, del otro transporte o una obligatoria ausente (`:command`; `:url` y `:finch`) → `ArgumentError` antes de arrancar procesos.
   - Un valor de opción inválido (también `:continuation_binding`) lanza `ArgumentError` en el llamante con la clave, en ambos transportes. `start_link` solo devuelve errores de ejecución: `{:stdio_spawn_failed, r}`, el fallo del handshake y `:mcp_protocol_binding_mismatch`.
-  - Revisión (sin opción `:protocol_version`): stdio pide `2025-06-18`, como HTTP. Sin binding acepta la respuesta en `2025-06-18`, `2025-03-26` o `2024-11-05`; HTTP exige `2025-06-18`. Los dos validan el `initialize` (`capabilities` objeto y `serverInfo` con `name` y `version` texto): si no, `:invalid_initialize`; otra revisión, `:unsupported_protocol_version`. Con binding, stdio pide y exige la revisión fijada (`protocol_version:` del binding, `2025-06-18` por defecto; un registro 2.x se restaura con `"2024-11-05"`).
+  - Revisión por defecto `2025-06-18`. Stdio sin binding acepta también `2025-03-26` y `2024-11-05`. Ambos transportes validan `initialize` en el perfil por defecto (`capabilities` objeto y `serverInfo` con `name` y `version` texto). Un resultado inválido da `:invalid_initialize` y una revisión incompatible da `:unsupported_protocol_version`. Con binding, stdio pide y exige la revisión fijada. Para restaurar un registro 2.x, usar `"2024-11-05"` en el binding.
+  - En HTTP, `protocol_version: "2026-07-28"` fija la revisión tras comprobar `server/discover`. El Plug puede servirla en otra ruta. Cada POST lleva versión y capacidades en `_meta`. El actor sale del autorizador. Las cabeceras estándar y las declaradas con `x-mcp-header` se cotejan con el cuerpo antes de ejecutar. El servidor responde con JSON y el cliente también acepta SSE de petición. Los límites de concurrencia se aplican por réplica.
 - `tools/1` sigue `nextCursor` hasta 32 páginas; en HTTP, `max_tools` (256) acota el catálogo total. Errores: `:invalid_tools`, `:discovery_limit` y `:session_invalidated`. Nunca devuelve un catálogo truncado.
-- `Client` es la interfaz pública de ambos transportes. `call_tool/3` realiza IO directo y devuelve texto, contenido multimodal o un error. `reconnect/1` abre una sesión HTTP y `close/1` envía un DELETE acotado si hay sesión.
+- `Client` es la interfaz pública de ambos transportes. `call_tool/3` realiza IO directo y devuelve texto, contenido multimodal o un error. `reconnect/1` repite el intercambio inicial del perfil HTTP y `close/1` envía un DELETE acotado si hay sesión.
 - Un PID o nombre ausente devuelve `:unavailable`. Un comando que pierde el acuse devuelve `:result_unconfirmed`, o `{:result_unconfirmed, causa}` con diagnóstico. La tool devuelve `{:unknown, causa}`. El código remoto confirmado `-32004` conserva la forma JSON-RPC directa y la tool lo traduce a `{:unknown, :result_unconfirmed}`. Una tool del host que propaga el error directo también deja el efecto incierto. Ningún comando se reenvía automáticamente.
 - Tools generadas:
   - `{:ok, texto}`; `{:tool_error, texto}` si `isError: true` (`:tool_error`, el run sigue); `{:error, {:jsonrpc_error, code}}` ante un error JSON-RPC válido.
@@ -1818,7 +1819,7 @@ permisos y continuación.
   - También `{:unknown, r}` si el resultado correlacionado es ilegible, y en HTTP ante un 2xx sin respuesta, un 5xx (salvo los rechazos 501 y 522) o un cuerpo enviado sin status final.
 - Resultado a texto:
   - los bloques `text` se concatenan; los no textuales pasan a avisos `[…]` con tipo, MIME, tamaño o URI;
-  - con `content: []` se usa `structuredContent` si es un objeto;
+  - con `content: []` se usa `structuredContent` si es un objeto. En julio se admite cualquier valor JSON;
   - si no hay una lista de bloques con tipo y campos válidos en `content` o `isError` no es booleano, devuelve `:invalid_tool_result`.
 - Descriptor persistido en `Tool.execution_binding`, fuera de `definition/1`: `{"binding_version":1, "adapter":"mcp", "endpoint", "principal", "transport", "protocol_version"[, "target_hash"]}`.
   - Las referencias son `{"id","version"}` y no son secretas. En HTTP, `target_hash` es el SHA-256 de la URL pública canónica.
@@ -1858,9 +1859,10 @@ permisos y continuación.
 - En HTTP:
   - el IO va fuera del GenServer, con un guardián y un deadline absoluto;
   - solo cuenta el status final (101 se rechaza);
-  - un 404 propio da `:session_expired` y uno ajeno `:session_invalidated`.
+  - en el perfil con sesiones, un 404 propio da `:session_expired` y uno ajeno `:session_invalidated`;
+  - en julio se exige `resultType: "complete"` y el código `10001` se convierte en `:result_unconfirmed`. La detección de un resultado intermedio carece de autoridad para reintentar la operación.
 - El entorno stdio está aislado por defecto. Las credenciales, la URL literal, command/args/env, el PID y el session-id nunca entran en el descriptor ni en los errores. `format_status` oculta estado, mensaje y log del cliente en informes OTP de ambos transportes.
-- Una tool sin binding (`:unbound`) se rechaza en una ejecución persistida con `:tool_continuation_binding_required`, antes de cualquier IO. Si cambian el destino o el principal, el error es `:continuation_tools_changed`.
+- Una tool sin binding (`:unbound`) se rechaza en una ejecución persistida con `:tool_continuation_binding_required`, antes de cualquier IO. Si cambian el destino, el principal o la revisión, el error es `:continuation_tools_changed`.
 
 **Decisiones vigentes.**
 - La memoria es un árbol pequeño de texto por ámbito, con los comandos del memory tool de Anthropic, en una tool de función normal: la usan bien los modelos y funciona con cualquier proveedor.
@@ -1965,6 +1967,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** La compresión LZ4 reduce la reescritura, con una ganancia menor en la sonda. Llevar el ledger y los recibos a otro reducer de SQL duplicaría su validación y control de replay.
 - **Impacto y migración.** Aplicar DDL v3 y activar `segments: true` por tabla, incluidos sus workers de Jobs. El lector admite registros inline de 2.x y de las candidatas. La reversión del DDL requiere retirar los documentos segmentados.
 - **Evidencia.** La [sonda PostgreSQL](../guides/observability.md#postgresql-load-measurements) mide tamaño, WAL y p95. `postgres_segments_test.exs` verifica C7 y snapshots con PostgreSQL, incluido un acuse perdido tras confirmar el Job.
+
+### 2026-11-25 — Perfil HTTP sin sesión de MCP (ola 12)
+
+- **Problema.** La ruta MCP con sesión exige afinidad de réplica. Una llamada que llega a un dueño distinto recibe 404.
+- **Decisión.** Añadir la revisión de julio en una ruta explícita. El cliente comprueba la revisión con `server/discover`. Cada POST autentica al actor y verifica la revisión y las cabeceras de enrutamiento. Publicar resultados completos con TTL cero en las respuestas cacheables.
+- **Alternativas.** Compartir sesiones mantiene un protocolo con dueño y exige replicar su estado de aprobación. Un cambio automático de revisión tras discovery rompe la identidad que C7 liga al efecto.
+- **Impacto y migración.** Los consumidores activan `protocol_version: "2026-07-28"` en el cliente y el Plug. Las aprobaciones pendientes usan su perfil y principal originales. La ruta de julio admite tools síncronas. Tasks exige un identificador recuperable antes de la admisión y cancelación confirmada.
+- **Evidencia.** `modern_http_test.exs` cubre autenticación, dos réplicas, errores de protocolo y cabeceras. `continuation_binding_test.exs` verifica el rechazo al cambiar versión o principal y la pérdida de acuse. La sonda local usa TypeScript SDK 2.4.0 en ambas direcciones. [Especificación](https://modelcontextprotocol.io/specification/2026-07-28) · [SDK](https://github.com/modelcontextprotocol/typescript-sdk/releases/tag/v2.4.0)
 
 ### 2026-11-25 — Entrega por demanda y recuperación del chat
 

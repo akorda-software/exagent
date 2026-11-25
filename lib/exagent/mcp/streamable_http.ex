@@ -1,5 +1,6 @@
 defmodule ExAgent.MCP.StreamableHTTP do
   @moduledoc false
+  alias ExAgent.MCP.{Modern, Protocol, Routing}
   alias __MODULE__.{Message, SSE}
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
 
@@ -19,13 +20,14 @@ defmodule ExAgent.MCP.StreamableHTTP do
   @reserved ~w(accept content-type content-length host connection transfer-encoding mcp-session-id mcp-protocol-version last-event-id)
 
   @doc false
-  def option_keys, do: [:url, :finch, :headers | Keyword.keys(@limits)]
+  def option_keys, do: [:url, :finch, :headers, :protocol_version | Keyword.keys(@limits)]
 
   # Returns the first invalid key; Client.start_link/1 raises ArgumentError with it.
   @doc false
   def config(opts) do
     url = opts[:url]
     headers = Keyword.get(opts, :headers, [])
+    version = Keyword.get(opts, :protocol_version, Protocol.http_protocol_version())
     config = Map.new(@limits, fn {key, default} -> {key, Keyword.get(opts, key, default)} end)
 
     limit =
@@ -34,13 +36,35 @@ defmodule ExAgent.MCP.StreamableHTTP do
       end)
 
     cond do
-      not url?(url) -> invalid(:url)
-      not (is_atom(opts[:finch]) and not is_nil(opts[:finch])) -> invalid(:finch)
-      limit -> invalid(limit)
-      not is_finite_timeout(config.control_timeout) -> invalid(:control_timeout)
-      not (is_list(headers) and Enum.all?(headers, &header?/1)) -> invalid(:headers)
-      headers_size(headers) > config.max_header_bytes -> invalid(:headers)
-      true -> {:ok, Map.merge(config, %{url: url, finch: opts[:finch], headers: headers})}
+      not url?(url) ->
+        invalid(:url)
+
+      not (is_atom(opts[:finch]) and not is_nil(opts[:finch])) ->
+        invalid(:finch)
+
+      version not in Protocol.http_protocol_versions() ->
+        invalid(:protocol_version)
+
+      limit ->
+        invalid(limit)
+
+      not is_finite_timeout(config.control_timeout) ->
+        invalid(:control_timeout)
+
+      not (is_list(headers) and Enum.all?(headers, &header?(&1, version))) ->
+        invalid(:headers)
+
+      headers_size(headers) > config.max_header_bytes ->
+        invalid(:headers)
+
+      true ->
+        {:ok,
+         Map.merge(config, %{
+           url: url,
+           finch: opts[:finch],
+           headers: headers,
+           protocol_version: version
+         })}
     end
   rescue
     _ -> invalid(:headers)
@@ -60,12 +84,15 @@ defmodule ExAgent.MCP.StreamableHTTP do
 
   defp url?(_), do: false
 
-  defp header?({name, value}) when is_binary(name) and is_binary(value),
-    do:
-      name != "" and Regex.match?(~r/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/, name) and
-        String.downcase(name) not in @reserved and visible?(value)
+  defp header?({name, value}, version) when is_binary(name) and is_binary(value) do
+    key = String.downcase(name)
 
-  defp header?(_), do: false
+    Regex.match?(~r/\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\z/, name) and
+      key not in @reserved and (version != Modern.version() or not Routing.reserved?(key)) and
+      visible?(value)
+  end
+
+  defp header?(_, _), do: false
   defp visible?(value), do: Enum.all?(:binary.bin_to_list(value), &(&1 in 32..126))
 
   defp headers_size(headers),
@@ -113,6 +140,22 @@ defmodule ExAgent.MCP.StreamableHTTP do
 
   @doc false
   def initialize(config, id, deadline) do
+    if modern?(config),
+      do: discover(config, id, deadline),
+      else: initialize_legacy(config, id, deadline)
+  end
+
+  defp discover(config, id, deadline) do
+    with {:ok, result, nil} <- request(config, "server/discover", %{}, id, nil, deadline),
+         :ok <- Modern.negotiate(result) do
+      {:ok, result, nil}
+    else
+      {:error, {:jsonrpc_error, -32022}} -> {:error, :unsupported_protocol_version}
+      error -> error
+    end
+  end
+
+  defp initialize_legacy(config, id, deadline) do
     params = %{
       "protocolVersion" => "2025-06-18",
       "capabilities" => %{},
@@ -134,19 +177,39 @@ defmodule ExAgent.MCP.StreamableHTTP do
   end
 
   @doc false
-  def request(config, method, params, id, session, deadline) do
-    body = %{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params}
+  def request(config, method, params, id, session, deadline, routing \\ %{}) do
+    with {:ok, params} <- prepare_params(config, params) do
+      body = %{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params}
+      phase = if method == "initialize", do: :initialize, else: :request
+      result = exchange(config, :post, body, id, session, deadline, phase, routing)
 
-    exchange(
-      config,
-      :post,
-      body,
-      id,
-      session,
-      deadline,
-      if(method == "initialize", do: :initialize, else: :request)
-    )
+      if modern?(config), do: complete_modern(result), else: result
+    end
   end
+
+  defp prepare_params(config, params) do
+    if modern?(config) do
+      case ExAgent.Tool.JSON.normalize(params) do
+        {:ok, params} -> {:ok, Modern.request_params(params)}
+        {:error, _} -> {:error, :invalid_request}
+      end
+    else
+      {:ok, params}
+    end
+  end
+
+  defp complete_modern({:ok, result, nil}) do
+    case Modern.complete(result) do
+      {:ok, result} -> {:ok, result, nil}
+      {:error, reason} -> {:error, {:result_unconfirmed, reason}}
+    end
+  end
+
+  defp complete_modern({:error, {:jsonrpc_error, code}} = reply) do
+    if code == Modern.unconfirmed_effect_code(), do: {:error, :result_unconfirmed}, else: reply
+  end
+
+  defp complete_modern(reply), do: reply
 
   @doc false
   def notification(config, method, params, session, deadline),
@@ -165,22 +228,12 @@ defmodule ExAgent.MCP.StreamableHTTP do
   def delete(config, session, deadline),
     do: exchange(config, :delete, nil, nil, session, deadline, :delete)
 
-  defp exchange(config, method, value, id, session, deadline, phase) do
+  defp exchange(config, method, value, id, session, deadline, phase, routing \\ %{}) do
     with {:ok, body} <- encode(value),
          true <- byte_size(body) <= config.max_request_bytes,
          true <- phase != :control or byte_size(body) <= config.max_control_bytes,
+         {:ok, headers} <- request_headers(config, value, phase, session, routing),
          true <- now() < deadline do
-      headers =
-        [{"accept", "application/json, text/event-stream"}, {"content-type", "application/json"}] ++
-          config.headers
-
-      headers =
-        if phase == :initialize,
-          do: headers,
-          else: [{"mcp-protocol-version", "2025-06-18"} | headers]
-
-      headers = if session, do: [{"mcp-session-id", session} | headers], else: headers
-
       acc = %{
         config: config,
         id: id,
@@ -220,6 +273,32 @@ defmodule ExAgent.MCP.StreamableHTTP do
   catch
     _, _ -> {:error, {:result_unconfirmed, :http_transport_error}}
   end
+
+  defp request_headers(config, value, phase, session, routing) do
+    headers =
+      [{"accept", "application/json, text/event-stream"}, {"content-type", "application/json"}] ++
+        config.headers
+
+    if modern?(config) do
+      with {:ok, mirrored} <-
+             Routing.outgoing(value["method"], value["params"], config.protocol_version, routing) do
+        headers = mirrored ++ headers
+
+        if headers_size(headers) <= config.max_header_bytes,
+          do: {:ok, headers},
+          else: {:error, :header_byte_limit}
+      end
+    else
+      headers =
+        if phase == :initialize,
+          do: headers,
+          else: [{"mcp-protocol-version", config.protocol_version} | headers]
+
+      {:ok, if(session, do: [{"mcp-session-id", session} | headers], else: headers)}
+    end
+  end
+
+  defp modern?(config), do: config.protocol_version == Modern.version()
 
   defp build_request(method, url, headers, body, :request) do
     headers = [{"content-length", Integer.to_string(byte_size(body))} | headers]
@@ -269,6 +348,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
         acc.phase == :delete and status in [200, 202, 204, 405] -> nil
         acc.phase == :control and status == 202 -> nil
         acc.phase in [:initialize, :request] and status == 200 -> nil
+        rejection?(acc.config, status) -> nil
         true -> {:http_status, status}
       end
 
@@ -328,12 +408,24 @@ defmodule ExAgent.MCP.StreamableHTTP do
     types = for {k, v} <- headers, String.downcase(k) == "content-type", do: v
     sessions = for {k, v} <- headers, String.downcase(k) == "mcp-session-id", do: v
 
-    with {:ok, session} <- session(acc, sessions),
-         {:ok, type} <- content_type(acc.phase, types) do
+    session = if modern?(acc.config), do: {:ok, nil}, else: session(acc, sessions)
+
+    with {:ok, session} <- session,
+         {:ok, type} <- response_content_type(acc, types) do
       {:cont, %{acc | session: session, type: type}}
     else
       {:error, error} -> {:halt, %{acc | error: error}}
     end
+  end
+
+  defp rejection?(config, status), do: status in [400, 404] and modern?(config)
+
+  defp response_content_type(acc, types) do
+    type = content_type(acc.phase, types)
+
+    if rejection?(acc.config, acc.status) and type != {:ok, :json},
+      do: {:error, {:http_status, acc.status}},
+      else: type
   end
 
   defp receive_sse("", acc), do: {:cont, acc}
@@ -420,6 +512,9 @@ defmodule ExAgent.MCP.StreamableHTTP do
       is_nil(response) ->
         events(rest, acc)
 
+      modern?(acc.config) ->
+        {:halt, %{acc | error: :unexpected_server_request}}
+
       true ->
         deadline = min(acc.deadline, now() + acc.config.control_timeout)
 
@@ -473,9 +568,18 @@ defmodule ExAgent.MCP.StreamableHTTP do
 
       acc.type == :json ->
         case Message.decode(acc.body |> Enum.reverse() |> IO.iodata_to_binary(), acc.id) do
-          {:result, result} -> {:ok, result, acc.session}
-          {:error, error} -> {:error, error}
-          _ -> {:error, :invalid_jsonrpc}
+          {:result, result} ->
+            if rejection?(acc.config, acc.status),
+              do: {:error, {:http_status, acc.status}},
+              else: {:ok, result, acc.session}
+
+          {:error, {:jsonrpc_error, _} = error} ->
+            {:error, error}
+
+          outcome ->
+            if rejection?(acc.config, acc.status),
+              do: {:error, {:http_status, acc.status}},
+              else: invalid_response(outcome)
         end
 
       true ->
@@ -485,4 +589,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
         end
     end
   end
+
+  defp invalid_response({:error, error}), do: {:error, error}
+  defp invalid_response(_), do: {:error, :invalid_jsonrpc}
 end

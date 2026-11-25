@@ -5,8 +5,9 @@ defmodule ExAgent.MCP.Client do
 
   For HTTP use `transport: :streamable_http, url: url, finch: MyFinch` and an
   application-owned HTTP1-only pool. Allow at least two connections if the peer
-  sends requests during SSE. HTTP uses MCP 2025-06-18 and never follows redirects
-  or resumes a stream. Configure transport limits on `start_link/1`.
+  sends requests during legacy SSE. HTTP defaults to MCP 2025-06-18. Set
+  `protocol_version: "2026-07-28"` for stateless requests. HTTP never follows
+  redirects or resumes a stream. Configure transport limits on `start_link/1`.
   After a session404, `reconnect/1` explicitly starts a new handshake. No tool
   request is replayed. Direct `call_tool/3` is transport IO, not runtime approval.
   Generated tools use the normal validation and permission boundary. Persisted
@@ -67,8 +68,8 @@ defmodule ExAgent.MCP.Client do
 
   use GenServer
 
-  alias ExAgent.ServerCall
-  alias ExAgent.MCP.Protocol
+  alias ExAgent.{ServerCall, Tool}
+  alias ExAgent.MCP.{Modern, Protocol, Routing}
   alias ExAgent.MCP.StreamableHTTP, as: HTTP
   alias ExAgent.MCP.StreamableHTTP.Message, as: HTTPMessage
   import ExAgent.CallTimeout, only: [is_finite_timeout: 1]
@@ -102,7 +103,7 @@ defmodule ExAgent.MCP.Client do
             controls: %{},
             execution_binding: :unbound,
             image_tools: MapSet.new(),
-            # Negotiated MCP revision once initialize succeeds.
+            # Negotiated MCP revision once initialize or discovery succeeds.
             protocol_version: nil,
             closing: false
 
@@ -113,8 +114,8 @@ defmodule ExAgent.MCP.Client do
   # ---------------------------------------------------------------------------
 
   @doc """
-  Start the client and perform the `initialize` handshake. Stdio spawns a server;
-  HTTP connects using the supplied application-owned Finch instance.
+  Start the client and negotiate its revision. Stdio spawns a server and
+  initializes it. HTTP uses the supplied application-owned Finch instance.
 
   ## Options
 
@@ -143,8 +144,9 @@ defmodule ExAgent.MCP.Client do
       process is spawned; `send_fun.(ref, iodata)` must deliver bytes to the
       server and responses must arrive as `{ref, {:data, binary}}` messages.
       Alternatively `:streamable_http` selects the HTTP adapter and requires
-      `:url` and `:finch`. `:headers` defaults to `[]`; HTTP protocol version is
-      fixed at `2025-06-18`. Positive integer limits include `:max_request_bytes`
+      `:url` and `:finch`. `:headers` defaults to `[]` and is sent on each
+      request. HTTP accepts `:protocol_version` as described below.
+      Positive integer limits include `:max_request_bytes`
       and `:max_response_bytes` (1 MiB each), `:max_header_bytes` (16 KiB),
       `:max_session_bytes` (256), `:max_line_bytes` (64 KiB), `:max_event_bytes`
       (256 KiB), `:max_tools` (256), `:max_controls` (16), `:max_control_bytes`
@@ -165,7 +167,8 @@ defmodule ExAgent.MCP.Client do
       fails before model/tool IO; invalid explicit binding rejects startup.
       Stdio may add `protocol_version:` with one of the accepted revisions
       (default `"2025-06-18"`). Records persisted by 2.x bound `"2024-11-05"`:
-      restore them with a client that passes that value. HTTP rejects the key.
+      restore them with a client that passes that value. For HTTP set the
+      revision on the client itself, alongside `:continuation_binding`.
 
   Options are checked per transport before anything starts: an unknown option,
   an option of the other transport (for example `:url` with stdio or `:env`
@@ -179,14 +182,23 @@ defmodule ExAgent.MCP.Client do
 
   ## Protocol revision
 
-  The revision is not an option. Stdio requests MCP `2025-06-18`, like HTTP.
+  Stdio requests MCP `2025-06-18`, like default HTTP.
   An unbound stdio client accepts the server's answer in `2025-06-18`,
-  `2025-03-26` or `2024-11-05`, whose tool surface it implements; HTTP requires
+  `2025-03-26` or `2024-11-05`, whose tool surface it implements; default HTTP requires
   `2025-06-18`. Both require a `capabilities` object and a `serverInfo` with
   string `name` and `version`; otherwise `:invalid_initialize`. Another revision
   gives `:unsupported_protocol_version`. A bound stdio client requests the pinned
   revision of its `:continuation_binding` and requires the same answer, otherwise
   `:mcp_protocol_binding_mismatch`.
+
+  HTTP with `protocol_version: "2026-07-28"` checks that `server/discover`
+  advertises that revision. A malformed catalogue of versions returns
+  `:invalid_discovery`. An incompatible version returns
+  `:unsupported_protocol_version`. The client pins the revision for all subsequent
+  requests and sends the per-request metadata and routing headers. The modern
+  profile supports complete results and receives request-scoped SSE. If a peer
+  returns another result type to a tool call, the client reports an unconfirmed
+  result and sends no further request for the operation.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -314,6 +326,8 @@ defmodule ExAgent.MCP.Client do
 
   defp expectation(:finch), do: "the name of an application-owned Finch pool"
 
+  defp expectation(:protocol_version), do: ~s("2025-06-18" or "2026-07-28")
+
   defp expectation(:headers),
     do: "a list of {name, value} binaries without reserved headers, within :max_header_bytes"
 
@@ -354,14 +368,20 @@ defmodule ExAgent.MCP.Client do
   discovery can also return the session errors described in `call_tool/3`.
   """
   @spec tools(GenServer.server()) :: {:ok, [ExAgent.Tool.t()]} | {:error, term()}
-  def tools(client), do: tool_pages(client, nil, [], MapSet.new(), MapSet.new())
+  def tools(client) do
+    with {:ok, entries} <- tool_catalogue(client) do
+      {:ok, for({_, %Tool{} = tool, _} <- entries, do: tool)}
+    end
+  end
+
+  defp tool_catalogue(client), do: tool_pages(client, nil, [], MapSet.new(), MapSet.new())
 
   @max_tool_pages 32
 
   defp tool_pages(client, cursor, acc, names, cursors) do
     case ServerCall.read(client, {:tools, cursor}, :infinity) do
       {:ok, tools, next, limit} ->
-        page_names = Enum.map(tools, & &1.name)
+        page_names = Enum.map(tools, &elem(&1, 0))
         names_after = MapSet.union(names, MapSet.new(page_names))
         acc = [tools | acc]
 
@@ -415,11 +435,40 @@ defmodule ExAgent.MCP.Client do
 
   With a name listed in `:image_tools`, an image reply returns
   `{:content, parts}` using the shapes in `ExAgent.Tool.Content`.
+  With the HTTP `2026-07-28` profile, direct calls read the catalogue first
+  to obtain any declared parameter headers. Generated tools use the routing
+  declarations from their own discovery result.
   """
   @spec call_tool(GenServer.server(), String.t(), map()) ::
           {:ok, String.t()} | {:content, [map()]} | {:tool_error, String.t()} | {:error, term()}
   def call_tool(client, name, arguments) do
-    ServerCall.call(client, {:call_tool, name, arguments}, :infinity, :result_unconfirmed)
+    case ServerCall.call(client, {:call_tool, name, arguments}, :infinity, :result_unconfirmed) do
+      {:discover_routing, owner} ->
+        with {:ok, tools} <- tool_catalogue(owner),
+             {:ok, routing} <- find_routing(tools, name) do
+          call_routed_tool(owner, name, arguments, routing)
+        end
+
+      reply ->
+        reply
+    end
+  end
+
+  defp find_routing(tools, name) do
+    case List.keyfind(tools, name, 0) do
+      {^name, nil, :invalid} -> {:error, :invalid_request}
+      {^name, _, routing} -> {:ok, routing}
+      nil -> {:ok, %{}}
+    end
+  end
+
+  defp call_routed_tool(client, name, args, routing) do
+    ServerCall.call(
+      client,
+      {:call_routed_tool, name, args, routing},
+      :infinity,
+      :result_unconfirmed
+    )
   end
 
   @doc """
@@ -718,11 +767,16 @@ defmodule ExAgent.MCP.Client do
 
   def handle_call({:call_tool, name, arguments}, from, %{http: http, ready: true} = state)
       when not is_nil(http) do
-    if is_binary(name) and name != "" and is_map(arguments) and not is_struct(arguments) do
-      {:noreply,
-       http_request(state, "tools/call", %{"name" => name, "arguments" => arguments}, from)}
-    else
-      {:reply, {:error, :invalid_request}, state}
+    cond do
+      not http_tool_args?(name, arguments) ->
+        {:reply, {:error, :invalid_request}, state}
+
+      state.protocol_version == Modern.version() ->
+        {:reply, {:discover_routing, self()}, state}
+
+      true ->
+        {:noreply,
+         http_request(state, "tools/call", %{"name" => name, "arguments" => arguments}, from)}
     end
   end
 
@@ -731,8 +785,30 @@ defmodule ExAgent.MCP.Client do
     {:noreply, async_request(state, "tools/call", params, from)}
   end
 
+  def handle_call(
+        {:call_routed_tool, name, arguments, routing},
+        from,
+        %{ready: true, http: http} = state
+      )
+      when not is_nil(http) do
+    if http_tool_args?(name, arguments) do
+      {:noreply,
+       http_request(
+         state,
+         "tools/call",
+         %{"name" => name, "arguments" => arguments},
+         from,
+         routing
+       )}
+    else
+      {:reply, {:error, :invalid_request}, state}
+    end
+  end
+
   def handle_call(_call, _from, %__MODULE__{ready: false} = state),
     do: {:reply, {:error, :not_ready}, state}
+
+  defp http_tool_args?(name, args), do: is_binary(name) and name != "" and is_non_struct_map(args)
 
   # Incoming data from the transport (Port or injected ref). Buffer + split lines.
   @impl true
@@ -1045,9 +1121,16 @@ defmodule ExAgent.MCP.Client do
 
   defp map_reply(method, reply, state, image?) do
     case method do
-      "tools/list" -> map_tools_reply(reply, state)
-      "tools/call" -> reply |> tools_call_reply(image?) |> unconfirmed_result(state)
-      _ -> transport_receipt(reply)
+      "tools/list" ->
+        map_tools_reply(reply, state)
+
+      "tools/call" ->
+        reply
+        |> tools_call_reply(image?, state.protocol_version == Modern.version())
+        |> unconfirmed_result(state)
+
+      _ ->
+        transport_receipt(reply)
     end
   rescue
     _ ->
@@ -1077,8 +1160,10 @@ defmodule ExAgent.MCP.Client do
 
   defp map_tools_reply({:error, _} = e, _state), do: e
 
-  defp tools_call_reply({:ok, result}, image?), do: Protocol.project_tool_result(result, image?)
-  defp tools_call_reply({:error, _} = e, _), do: e
+  defp tools_call_reply({:ok, result}, image?, modern?),
+    do: Protocol.project_tool_result(result, image?, modern?)
+
+  defp tools_call_reply({:error, _} = e, _, _), do: e
 
   defp unconfirmed_result({:error, reason}, %{http: nil})
        when reason in [:invalid_jsonrpc, :duplicate_json_key],
@@ -1100,25 +1185,40 @@ defmodule ExAgent.MCP.Client do
 
   defp map_tools(tools, state) do
     client = self()
+    modern? = state.protocol_version == Modern.version()
 
-    Enum.map(tools, fn spec ->
-      tool =
-        Protocol.to_tool(
-          spec,
-          &call_discovered_tool(client, &1, &2),
-          state.execution_binding
-        )
+    Enum.map(tools, fn %{"name" => name} = spec ->
+      case if(modern?, do: Routing.declarations(spec["inputSchema"]), else: {:ok, nil}) do
+        {:ok, routing} ->
+          tool =
+            Protocol.to_tool(
+              spec,
+              &call_discovered_tool(client, &1, &2, routing),
+              state.execution_binding
+            )
 
-      if MapSet.member?(state.image_tools, tool.name),
-        do: %{tool | result_mode: :multimodal},
-        else: tool
+          tool =
+            if MapSet.member?(state.image_tools, name),
+              do: %{tool | result_mode: :multimodal},
+              else: tool
+
+          {name, tool, routing}
+
+        :error ->
+          {name, nil, :invalid}
+      end
     end)
   end
 
-  defp call_discovered_tool(client, name, args) do
+  defp call_discovered_tool(client, name, args, routing) do
     uncertain_code = Protocol.unconfirmed_effect_code()
 
-    case call_tool(client, name, args) do
+    reply =
+      if routing,
+        do: call_routed_tool(client, name, args, routing),
+        else: call_tool(client, name, args)
+
+    case reply do
       {:error, {:jsonrpc_error, ^uncertain_code}} -> {:unknown, :result_unconfirmed}
       {:error, {:result_unconfirmed, cause}} -> {:unknown, cause}
       {:error, :result_unconfirmed} -> {:unknown, :result_unconfirmed}
@@ -1132,7 +1232,7 @@ defmodule ExAgent.MCP.Client do
     end)
   end
 
-  defp http_request(state, method, params, from) do
+  defp http_request(state, method, params, from, routing \\ %{}) do
     if map_size(state.pending) >= state.max_pending do
       GenServer.reply(from, {:error, :busy})
       state
@@ -1147,7 +1247,7 @@ defmodule ExAgent.MCP.Client do
         case method do
           :initialize -> HTTP.initialize(config, id, deadline)
           :delete -> HTTP.delete(config, session, deadline)
-          _ -> HTTP.request(config, method, params, id, session, deadline)
+          _ -> HTTP.request(config, method, params, id, session, deadline, routing)
         end
       end
 
@@ -1186,7 +1286,7 @@ defmodule ExAgent.MCP.Client do
     case state.pending[id].method do
       :initialize ->
         finish_pending(
-          %{state | ready: true, session: session, protocol_version: "2025-06-18"},
+          %{state | ready: true, session: session, protocol_version: state.http.protocol_version},
           id,
           :ok
         )
@@ -1208,7 +1308,8 @@ defmodule ExAgent.MCP.Client do
   end
 
   defp cancel_request(state, request_id) do
-    if map_size(state.controls) < state.http.max_control_workers do
+    if state.http.protocol_version != Modern.version() and
+         map_size(state.controls) < state.http.max_control_workers do
       id = make_ref()
       deadline = HTTP.now() + state.http.control_timeout
       config = state.http
