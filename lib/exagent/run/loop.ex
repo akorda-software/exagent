@@ -143,20 +143,22 @@ defmodule ExAgent.Run.Loop do
           Run.start_step(state)
           state = Result.progress(state)
 
-          Run.protect(state, fn ->
-            with {:ok, state} <- attempt_instructions(state),
-                 {:ok, request, skipped} <- request_hooks(state),
-                 {:ok, state} <- apply_request(state, request) do
-              request_step(final_step_projection(state), skipped)
-            else
-              {:error, reason} -> Run.fail(state, reason)
-            end
-          end)
+          Run.protect(state, fn -> ExAgent.Run.Steering.prepare(state, &prepare_step/1) end)
 
         {:error, reason} ->
           Run.fail(state, reason)
       end
     end)
+  end
+
+  defp prepare_step(state) do
+    with {:ok, state} <- attempt_instructions(state),
+         {:ok, request, skipped} <- request_hooks(state),
+         {:ok, state} <- apply_request(state, request) do
+      request_step(final_step_projection(state), skipped)
+    else
+      {:error, reason} -> Run.fail(state, reason)
+    end
   end
 
   # A before-model hook may answer instead of the model ({:skip, response}).

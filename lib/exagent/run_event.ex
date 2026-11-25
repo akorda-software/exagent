@@ -46,6 +46,9 @@ defmodule ExAgent.RunEvent do
   def element(%__MODULE__{type: :run_step_started, step: step}),
     do: {:run_step_started, %{step: step}}
 
+  def element(%__MODULE__{type: :steering_applied, step: step, data: %{correction_id: id}}),
+    do: {:steering_applied, %{step: step, correction_id: id}}
+
   def element(%__MODULE__{
         type: :guardrail_tripped,
         step: step,

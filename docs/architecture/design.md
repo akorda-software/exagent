@@ -712,6 +712,16 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 
 ## 7. Runtime con estado, eventos y observabilidad
 
+`Server.steer_run/3` dirige una corrección al run raíz observado. El buzón
+volátil acepta hasta ocho textos de 16 KiB, incluidos los que están en
+aplicación. El dueño toma un lote FIFO al comenzar un paso nuevo, tras cerrar
+la tanda de tools y antes de proyectar la petición. Comprueba cada guardrail
+de entrada y el tamaño del historial antes de confirmar el lote. El request
+contiene una parte de usuario por corrección. El evento `:steering_applied`
+y el llamante reciben `step` y `correction_id`. Un run que termina libera a
+los pendientes con `:run_not_active`. Si se interrumpe la confirmación del
+lote en curso, el resultado puede ser `:result_unconfirmed`.
+
 La integración Phoenix recomendada es el chat generado, propiedad del host;
 `gen-live` verifica la app y PostgreSQL con Models.Test. Para runs sin Server
 se conserva la receta `job_dispatch.ex`.
@@ -1670,6 +1680,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Impacto y migración.** Aditivo. Los descriptores ya publicados conservan sus huellas. Reanudar con un esquema o representación diferente falla con `:continuation_output_changed`. El límite por esquema es de 65.536 bytes JSON y se mantienen los límites de retención, de previews y de proyección en flujos durables.
 - **Evidencia.** `json_schema_output_test.exs`, fixtures ReqLLM, `output_preview_test.exs`, `output_function_test.exs`, `prompted_output_test.exs`, `mcp/server_test.exs` y sonda `without_ecto.exs`. Verificación offline.
 - **Límite durable.** Frame3 admite los tres modos. Frame10/11 exige certificado de tool para salidas de mapa. El modo native y las uniones mapa/texto se rechazan antes de pedir el modelo con `{:unsupported, :composition_json_output_without_tool}`; prompted aplica el rechazo existente de proyección.
+
+### 2026-11-25 — Correcciones en el siguiente paso del run
+
+- **Problema.** Una instrucción nueva durante una tool solo podía arrancar otro turno al terminar.
+- **Decisión.** Buzón por run con acuse después de integrar las correcciones al historial y emitir sus eventos. Los hooks, Plan y compactación reciben la entrada en el paso correspondiente. Padre e hijo tienen destinos independientes.
+- **Alternativas.** Interrumpir una petición o una tanda de tools arriesga perder una respuesta o separar un efecto de su resultado. Un índice global por ID daría acceso fuera del Server o del handle entregado al host.
+- **Impacto y migración.** API aditiva. Para corregir el trabajo en marcha usar `steer_run/3`. Para un turno nuevo con prioridad usar `steer/3`. C7 rechaza la corrección volátil porque su acuse y su posición requerirían una operación journalada.
+- **Evidencia.** `test/exagent/steering_test.exs` bloquea modelo, tool y guardrail para verificar los dos lados de la frontera de aplicación, los límites y la limpieza al terminar.
 
 ### 2026-11-25 — Ecto opcional para schemas de salida
 

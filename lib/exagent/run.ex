@@ -48,6 +48,7 @@ defmodule ExAgent.Run do
             # default so one-shot callers that don't pass :on_event pay nothing.
             on_event: nil,
             on_progress: nil,
+            steering: nil,
             run_id: nil,
             execution_scope: nil,
             root_run_id: nil,

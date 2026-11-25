@@ -275,6 +275,24 @@ defmodule ExAgent.Server do
   @doc "Submit a turn at the front of the queue, with the same admission reply as `send_message/3`."
   def steer(server, prompt, opts \\ []), do: submit(server, :steer, prompt, opts)
 
+  @doc """
+  Correct the volatile root run identified by its `:run_started` event.
+  Waits until a fresh model request takes the correction or the run ends.
+  Returns the same receipt or refusal as `ExAgent.Steering.correct/2`.
+  A different or finished run returns `{:error, :run_not_active}`.
+  Continuation Servers return `{:error, {:unsupported, :continuation_steering}}`.
+  """
+  @spec steer_run(GenServer.server(), String.t(), String.t()) ::
+          {:ok, ExAgent.Steering.receipt()} | {:error, term()}
+  def steer_run(server, run_id, text) when is_binary(text) do
+    request = {:steering_handle, run_id, Retention.bytes(text)}
+
+    with {:ok, handle} <- ServerCall.call(server, request, :infinity, :result_unconfirmed),
+         do: ExAgent.Steering.correct(handle, text)
+  end
+
+  def steer_run(_, _, _), do: {:error, :invalid_prompt}
+
   defp submit(server, kind, prompt, opts) do
     opts = request_options!(opts, @submit_options)
     id = request_id(opts)
@@ -916,6 +934,29 @@ defmodule ExAgent.Server do
   def handle_call({:abort_run, _}, _from, state),
     do: {:reply, {:error, :run_not_active}, state}
 
+  def handle_call({:open_steering, handle}, {pid, _}, %{current: %{pid: pid} = cur} = state),
+    do: {:reply, :ok, %{state | current: Map.put(cur, :steering, handle)}}
+
+  def handle_call({:steering_handle, _, _}, _, %{continuation_config: config} = state)
+      when not is_nil(config),
+      do: {:reply, {:error, {:unsupported, :continuation_steering}}, state}
+
+  def handle_call(
+        {:steering_handle, id, bytes},
+        _,
+        %{current: %{run_id: id, steering: handle}} = state
+      ) do
+    reply =
+      if bytes <= state.max_input_bytes,
+        do: {:ok, handle},
+        else: {:error, {:input_too_large, %{bytes: bytes, limit: state.max_input_bytes}}}
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:steering_handle, _, _}, _, state),
+    do: {:reply, {:error, :run_not_active}, state}
+
   def handle_call(:abort, _from, %{continuation_checkpoint: token} = state)
       when not is_nil(token), do: {:reply, {:error, :checkpoint_pending}, state}
 
@@ -1349,7 +1390,9 @@ defmodule ExAgent.Server do
 
         Keyword.put(run_opts, :continuation, config)
       else
-        run_opts
+        Keyword.put(run_opts, :on_steering, fn handle ->
+          GenServer.call(parent, {:open_steering, handle}, :infinity)
+        end)
       end
 
     admission = admission(state, prompt, opts)

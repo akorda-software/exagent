@@ -25,6 +25,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Continue pending runs with their original schema and representation.
   Existing Ecto definitions require no migration for map output support.
 
+- Use `Server.steer_run/3` for live corrections and `Server.steer/3` for a
+  queued priority turn. Volatile direct runs, streams and children can publish
+  a handle with `:on_steering`. The next model step admits user parts under
+  input guardrails and history limits. Event v2 adds `:steering_applied`
+  with the step and correction ID. Continuations reject live steering.
+
 - **Breaking (3.0)** — Ecto is now optional. Applications using Ecto
   output schemas or importing Ecto through ExAgent must declare
   `{:ecto, "~> 3.14 and >= 3.14.3"}` in their own dependencies and recompile

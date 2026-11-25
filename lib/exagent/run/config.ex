@@ -14,7 +14,7 @@ defmodule ExAgent.Run.Config do
   @instructions "a string, a function of arity 1 or a list of them"
   @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
                   fixture stream_text tool_call_deltas child_events estimate_cost deadline
-                  max_concurrent_requests
+                  max_concurrent_requests on_steering
                   on_progress observability trace_context permissions approve continuation)a
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
@@ -25,7 +25,7 @@ defmodule ExAgent.Run.Config do
   # continuation, the input history, streaming and tracing.
   @leaf_options @run_options --
                   ~w(message_history stream_text tool_call_deltas child_events observability
-                     trace_context continuation fixture)a
+                     trace_context continuation fixture on_steering)a
 
   @doc false
   # Checks a whole definition. new/1 runs it after building the struct; the run
@@ -198,6 +198,7 @@ defmodule ExAgent.Run.Config do
     optional!(run, label, :deadline, &is_integer/1, "absolute monotonic milliseconds")
     optional!(run, label, :max_concurrent_requests, &integer?(&1, 1), "a positive integer")
     optional!(run, label, :on_progress, &is_function(&1, 1), "a function of arity 1")
+    optional!(run, label, :on_steering, &is_function(&1, 1), "a function of arity 1")
     optional!(run, label, :permissions, &is_struct(&1, Permissions), "an ExAgent.Permissions")
     optional!(run, label, :approve, &is_function(&1, 1), "a function of arity 1")
     optional!(run, label, :observability, &observability?/1, observability())

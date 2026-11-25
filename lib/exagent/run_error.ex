@@ -16,6 +16,10 @@ defmodule ExAgent.RunError do
   `{:unsupported, :composition_json_output_without_tool}`. Use a map output
   tool or a union of output tools for these leaves.
 
+  Live steering with a continuation returns `{:unsupported, :continuation_steering}`
+  before Store IO. A rejected correction batch at a volatile request boundary
+  retains the guardrail or retention reason and the preceding history.
+
   After a failed model request, use `partial.model` for the live model state.
   A provider input-window rejection has reason
   `{:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}}`.

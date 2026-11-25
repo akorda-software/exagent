@@ -337,6 +337,55 @@ before subscribing to the new topic. Local and Phoenix remove all of the caller'
 registrations for the old topic. Continue checking the active namespace and
 conversation ID when handling messages already in the mailbox.
 
+## Correct a live run
+
+Use the root `run_id` from `:run_started` when a user wants to change the
+work in progress. `Server.steer/3` queues a separate priority turn.
+`Server.steer_run/3` waits for the current run to apply the correction.
+For example, a UI can start this task on a user action and keep consuming events:
+
+```elixir
+correct = fn server, %ExAgent.Event{type: :run_started, parent_run_id: nil, run_id: id}, text ->
+  Task.async(fn -> ExAgent.Server.steer_run(server, id, text) end)
+end
+```
+
+The task returns `{:ok, %{step: step, correction_id: id}}` after the run
+adds the input to canonical history and emits `:steering_applied` with the
+same receipt. Each fresh model step takes one FIFO batch before its request
+hooks. Tool calls and their results stay together. A correction arriving
+after the batch was taken waits for the next step. If the run finishes first,
+the caller receives `{:error, :run_not_active}`.
+
+Each batch forms one request with a user part per correction. Input
+guardrails check each part in order. A trip or a history overflow fails the
+run and refuses the whole batch with the same reason. A successful receipt
+confirms the input to the step. Hooks can project it, answer the request or
+fail, and the provider can reject it. The original prompt stays in
+`RunContext.prompt` and the corrections are in `RunContext.messages`.
+Place compaction before Plan to keep the whole latest user request pinned
+while compacting older turns. Plan then appends its current checklist to the
+projection. The transcript keeps all applied user parts in order.
+
+The mailbox admits eight outstanding corrections, including a batch
+undergoing checks. Each must be nonempty UTF-8 text, up to 16 KiB and the
+run's payload limit. A Server also checks its external-term input limit.
+An invalid value gives `:invalid_prompt`, excess bytes give
+`{:input_too_large, %{bytes: bytes, limit: limit}}`, and saturation gives
+`:queue_full`, each in an error tuple. An interrupted application can return
+`:result_unconfirmed`. Check events and history before resubmitting.
+
+Direct runs and streams can pass `on_steering: fn handle -> send(ui, {:steering, handle}) end`.
+Call `ExAgent.Steering.correct(handle, text)` from an independent process.
+Keep enumerating the stream while awaiting the receipt. In delegation, each
+handle addresses exactly one run. The parent waits for the child tool's return
+before its next batch. Pass `:on_steering` to `run_child/4` to receive a
+separate child handle. The Server API addresses its root.
+
+Continuation runs, streams, resumes and Servers reject live steering with
+`{:unsupported, :continuation_steering}`. Composition, Flow and durable
+delegation exclude `:on_steering` from their leaf options.
+
 ## Event envelope, content and replay
 
 Events use envelope `version: 2`. Besides the correlation fields, each event
@@ -428,6 +477,7 @@ terminal, `{:result, result}` (also for a durable pause) or
 | --- | --- |
 | `:run_started` | `run_id`, `root_run_id`, `parent_run_id`, `attempt_id` |
 | `:run_step_started` | `step` |
+| `:steering_applied` | `step`, `correction_id` |
 | `:text_delta`, `:thinking_delta` | `step`, `text` |
 | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
 | `:output_partial` | `step`, `output` (a provisional string-keyed map or Ecto struct) |

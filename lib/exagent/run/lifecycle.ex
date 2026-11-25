@@ -19,6 +19,7 @@ defmodule ExAgent.Run.Lifecycle do
     admission =
       with :ok <- prompt_check,
            :ok <- Run.retention_input(state),
+           :ok <- steering_supported(opts),
            {:ok, _} <- continuation_config(opts),
            do: :ok
 
@@ -59,6 +60,12 @@ defmodule ExAgent.Run.Lifecycle do
   # continuation map itself is checked by its writer.
   defp continuation_config(opts), do: ExAgent.Continuation.Writer.config(opts[:continuation])
 
+  defp steering_supported(opts) do
+    if opts[:on_steering] && opts[:continuation],
+      do: {:error, {:unsupported, :continuation_steering}},
+      else: :ok
+  end
+
   def resume(
         agent,
         reference,
@@ -69,7 +76,8 @@ defmodule ExAgent.Run.Lifecycle do
     opts = ExAgent.Continuation.Writer.bind_deadline(opts)
     state = Run.init_state(agent, nil, opts)
 
-    with {:ok, config} when not is_nil(config) <- continuation_config(opts),
+    with :ok <- steering_supported(opts),
+         {:ok, config} when not is_nil(config) <- continuation_config(opts),
          true <- match?(%{id: _, record_id: _, revision: _}, reference),
          true <- reference.id == config.id,
          {:ok, record} <- ExAgent.Store.load_record(config.store, :agent, config.id),
@@ -281,13 +289,15 @@ defmodule ExAgent.Run.Lifecycle do
           with {:ok, state} <- Restore.restore_scope(state),
                {:ok, state} <- Restore.open_continuation(state, opts) do
             try do
-              state = Result.progress(state)
-              Run.emit(state, :run_started, %{prompt: state.prompt})
+              ExAgent.Steering.with_mailbox(state, opts[:on_steering], fn state ->
+                state = Result.progress(state)
+                Run.emit(state, :run_started, %{prompt: state.prompt})
 
-              case state.continuation_error do
-                nil -> Run.protect(state, fn -> Loop.prepare_run(state) end)
-                reason -> Run.fail(state, reason)
-              end
+                case state.continuation_error do
+                  nil -> Run.protect(state, fn -> Loop.prepare_run(state) end)
+                  reason -> Run.fail(state, reason)
+                end
+              end)
             after
               ExAgent.Continuation.Writer.close(state.continuation, opts[:continuation])
             end

@@ -287,6 +287,9 @@ defmodule ExAgent do
       callback or a compaction summarizer of a run with a fixture uses that
       fixture; pass `fixture: nil` to opt out.
     * `:stream_text`       — stream model text through the same agent loop.
+    * `:on_steering`       — optional one-argument callback receiving an
+      `ExAgent.Steering` handle for this volatile run. Forward it to the
+      process that takes user corrections. Children opt in separately.
     * `:tool_call_deltas`  — opt in to `{:tool_call_delta, _}` previews of tool
       arguments in `run_stream/3` and Server events. Previews never enter
       history; the terminal response carries the authoritative calls.
@@ -504,6 +507,7 @@ defmodule ExAgent do
   |---|---|
   | `:run_started` | `run_id`, `root_run_id`, `parent_run_id`, `attempt_id` |
   | `:run_step_started` | `step` |
+  | `:steering_applied` | `step`, `correction_id` (the caller's receipt) |
   | `:text_delta`, `:thinking_delta` | `step`, `text` (provisional, every request) |
   | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
   | `:output_partial` | `step`, `output` (provisional string-keyed map or Ecto struct with completed fields) |
