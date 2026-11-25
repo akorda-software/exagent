@@ -47,6 +47,9 @@ defmodule ExAgent.Store.Scope do
     end
   end
 
+  def headers(_store, _namespace, query) when not is_map(query),
+    do: {:error, {:invalid_scan, :expected_map}}
+
   def headers({mod, config} = store, namespace, query) do
     with {:ok, {limit, cursor}} <- ExAgent.Continuation.Storage.scan_query(query),
          {:ok, after_key} <- decode_cursor(cursor, store, namespace),

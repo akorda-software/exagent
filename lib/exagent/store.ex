@@ -363,6 +363,8 @@ defmodule ExAgent.Store do
   physical key order. Changes between pages are visible.
 
   Returns `{:ok, %{items: headers, cursor: cursor_or_nil}}` or `{:error, reason}`.
+  A query that is not a map returns `{:error, {:invalid_scan, :expected_map}}`.
+  Invalid map options or cursors return `{:error, :invalid_scan}`.
   A store without this optional read returns `:unsupported_store_capability`.
   Use `list_agent_snapshots/1` for a full integrity check.
   """

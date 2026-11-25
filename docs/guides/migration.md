@@ -142,19 +142,21 @@ referenced by pending continuations. Text agents and JSON tools can omit Ecto.
 Apply Store schema version 2 to each selected snapshots table before enabling
 `Store.list_agent_headers/2`. Rerun `mix exagent.install` and migrate, or add a
 locked migration for the same table and Repo search path used for version 1.
+Set `@table` to your snapshots table. The default is `"exagent_snapshots"`.
 
 ```elixir
+@table "my_snapshots"
+
 def up do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 2), &execute/1)
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 2, table: @table), &execute/1)
 end
 
 def down do
-  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 2), &execute/1)
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 2, table: @table), &execute/1)
 end
 ```
 
-For a custom table pass `table: "my_snapshots"` in both calls. The single-task
-`Store.Postgres.migrate/2` helper installs both versions. Version 2 builds a
+The single-task `Store.Postgres.migrate/2` helper installs both versions. Version 2 builds a
 stored generated revision column and a partial B-tree over physical keys. Allow
 time and disk space for a locked table rewrite and index build. Existing
 snapshot bytes, revision values and database timestamps stay intact. The
@@ -163,11 +165,29 @@ excludes record envelopes and reports an unreadable header as a read error.
 Applying version 2 again is safe. Rolling it back removes the derived objects
 and disables header reads. Snapshot and continuation operations use version 1.
 
+Probe the same scoped read before and after the DDL. Use the host's authorized
+workspace and pass its Repo as `repo_config` (or `{Repo, table: "my_snapshots"}`
+for a custom table).
+
+```elixir
+store = ExAgent.Store.scoped({ExAgent.Store.Postgres, repo_config}, workspace)
+ExAgent.Store.list_agent_headers(store, %{limit: 10})
+```
+
+- **Schema v1** returns `{:error, %Postgrex.Error{postgres: %{code: :undefined_column}}}`
+  for the missing `snapshot_revision` column. Snapshot and continuation
+  restores can already work at this point.
+- **Schema v2** returns `{:ok, %{items: items, cursor: cursor}}` on success.
+  Each item has `:agent_id`, `:revision` and `:updated_at`. For the next page
+  pass `%{limit: 10, after: cursor}` to the same scoped Store. A nil cursor
+  ends the scan.
+
+Pass options as a map. A keyword list such as `[limit: 10]` returns
+`{:error, {:invalid_scan, :expected_map}}` before querying the Repo.
 After migrating, run `Mix.Tasks.Exagent.Doctor.run(["--json", "--check-store"])`
 in the running Mix application with the same table configured. It checks
-column read access, including the version 2 projection. Then verify a
-scoped page with `Store.list_agent_headers(store, %{limit: 1})` before exposing
-the listing. Use the host conversation inventory for continuation-backed chats.
+column read access, including the version 2 projection. Use the host
+conversation inventory for continuation-backed chats.
 
 ### Runtime reads
 
@@ -197,8 +217,9 @@ and continuation domain errors separately. Persisted records require no rewrite.
 
 Match `ExAgent.Message.Part.JobNotice` in custom model adapters and history
 consumers. Read its `job_id`, `status` and `tool_name`. Supply `Jobs.tools/2`
-or `Jobs.Durable.tools/2` for the originating scope to retrieve retained
-results. `Jobs.notification/1` formats metadata only. Older tagged user
+or `Jobs.Durable.tools/2` for the originating scope in the agent's tools so
+the model can call `job_status` with the notice's `job_id` to retrieve the
+retained result. `Jobs.notification/1` formats metadata only. Older tagged user
 messages restore as user text because their origin cannot be inferred from
 their contents. Upgrade readers before storing the new `job_notice_v1` part.
 
@@ -257,6 +278,19 @@ and reconcile before another call. Use `MCP.Client.start_link(transport: :stream
 finch: pool)` for HTTP. The transport worker's functions are internal.
 
 ### Configure MCP subprocesses
+
+Pass the absolute executable path as `:command`, or resolve a name on the
+host's `PATH` before starting the client. For example, launch an installed
+Python MCP server with its entry point in `server_script`.
+
+```elixir
+command = System.find_executable("python3") || raise "python3 is missing from PATH"
+ExAgent.MCP.Client.start_link(command: command, args: [server_script])
+```
+
+Stdio spawns that path directly. If startup returns
+`{:error, {:stdio_spawn_failed, :enoent}}`, check the executable at `:command`
+and the working directory if you set `:cd`.
 
 Stdio now inherits a small OS environment. Pass required variables through
 `:env`; select `environment_policy: :inherit` only for trusted servers
@@ -400,7 +434,7 @@ or runs the configuration.
 | `Memory.preload/3` concatenated into `:instructions` stayed fixed at the first `Server` turn | For a host-trusted scope, `Memory.capability(memory, scope: scope, preload: true)` renders it again for each run. Remove the memory tool from `:tools` when installing the capability. |
 | `MCP.Client.start_link/1` returned `{:invalid_option, key}` for a missing `:command` or a repeated key; stdio accepted `:protocol_version` | `ArgumentError`, also for another transport's key. There is no `:protocol_version` option. |
 | Stdio requested MCP `2024-11-05` and accepted any `initialize` result | It requests `2025-06-18` and accepts `2025-06-18`, `2025-03-26` or `2024-11-05`. A result without a `capabilities` object or a `serverInfo` with string `name` and `version` gives `:invalid_initialize`; another revision gives `:unsupported_protocol_version`. |
-| A 2.x record with bound MCP stdio tools restored with `continuation_binding: %{endpoint: e, principal: p}` | Add `protocol_version: "2024-11-05"` to that binding. Without it the client binds `2025-06-18`, the tool fingerprint differs and the record does not restore. New bindings use the default. |
+| A 2.x record with bound MCP stdio tools restored with `continuation_binding: %{endpoint: e, principal: p}` | Start the client with `continuation_binding: %{endpoint: e, principal: p, protocol_version: "2024-11-05"}`, using the original endpoint and principal references. Rediscover the tools with this client and rebuild the agent before resuming. The `2025-06-18` default changes the tool fingerprint. |
 
 Messages changed to one format, for example
 `unknown or duplicate Models.Fallback options: [:models]` instead of
@@ -516,6 +550,7 @@ key, for example `ExAgent.Event.strip_content(event, metadata_keys: ["release"])
 |---|---|
 | `[:exagent, :run, :start]` metadata `prompt` | Removed; take the prompt from your application or from `:run_started` events. |
 | Run events without lineage | `run_id`, `root_run_id`, `parent_run_id` and `attempt_id` on start, stop and exception. |
+| Atom keys such as `:cached_tokens` in run-stop `metadata.usage.details` | Match string keys such as `"cached_tokens"`. The enclosing metadata and usage fields still use atoms. |
 | `[:exagent, :tool, :stop]` without run or call IDs | Adds `run_id` and `tool_call_id`. |
 | `[:exagent, :compaction, :stop]` without the agent | Adds `agent`. |
 | No per-request event | `[:exagent, :model, :request, :start \| :stop \| :exception]`; token measurements appear only when reported. |
@@ -524,6 +559,34 @@ key, for example `ExAgent.Event.strip_content(event, metadata_keys: ["release"])
 | `exagent.usage.reasoning_tokens` on requests | `gen_ai.usage.reasoning.output_tokens`. |
 | Redactor fields `:input` and `:output`, returning a binary | `:system_instructions`, `:input_messages`, `:output_messages`, `:tool_arguments`, `:tool_result`, returning data in the semconv message schema. |
 | Attributes `exagent.content.input` and `exagent.content.output` | `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. |
+
+This handler sends one sample for each reported cache count. The duration is
+in native time units. A missing key means unknown, so skip the sample. A
+reported zero still produces a sample. Attach once with your handler ID and
+metrics receiver, then detach with the same ID when the receiver stops.
+
+```elixir
+defmodule MyApp.RunMetrics do
+  def handle(
+        [:exagent, :run, :stop],
+        %{duration: duration},
+        %{root_run_id: run_id, usage: %{details: %{"cached_tokens" => count}}},
+        receiver
+      ) do
+    send(receiver, {:run_cache_tokens, run_id, duration, count})
+  end
+
+  def handle([:exagent, :run, :stop], _measurements, _metadata, _receiver), do: :ok
+end
+
+:ok =
+  :telemetry.attach(
+    handler_id,
+    [:exagent, :run, :stop],
+    &MyApp.RunMetrics.handle/4,
+    metrics_receiver
+  )
+```
 
 Rewrite dashboards and trace queries on the span and attribute names. A
 redactor now matches a field and returns the same kind of data, for example
@@ -570,7 +633,7 @@ Update administrative code:
 | 2.x | 3.0 |
 |---|---|
 | `Continuation.decide(store, id, :approve \| :deny, record_id:, revision:, approval_id:, payload_hash:, operation_id:, …)` | `{:ok, items} = Continuation.pending(store, id)`, then `Continuation.decide(store, request, decision, actor:, authorize:)`. The ID form takes only `:cancel` and `:expire`. |
-| A denial ended the run as `denied` | The call returns `:denied` with the reviewer's message and the model continues, also for pending 2.x records. Use `:cancel` to stop. |
+| A denial ended the run as `denied` | On resume the tool return has status `:denied` and the model sees the reviewer's message, including for pending 2.x records. Pass `:cancel` to `decide/4` with the approval request if the run should stop. |
 | `{:ok, %{record: record, receipt: receipt, replayed: r}}`, then `record["execution"]["state"]` | `{:ok, %{status: s, continuation: ref, pending: n, revision: rev, replayed: r}}`; pass `diagnostics: true` for `:record` and `:receipt`. |
 | `get/2` was `:approved` after `recover` or `reconcile` | `:ready`; `:approved` means the last write was a decision or a supplied result. |
 | `Server.decide(server, decision, opts)` by ID | `Server.pending(server)`, then `Server.decide(server, request, decision, opts)`, or `Server.decide(server, :run, :cancel \| :expire, opts)`. |
@@ -593,6 +656,51 @@ callback. A tool can return `{:defer, meta}` to pause a durable run until
 Records persisted by 2.0–2.3 keep restoring, pending approvals included. A
 record that 3.0 writes with an edit, a denial message or a deferral is rejected
 by 2.x readers.
+
+#### Update the persisted approval authorizer
+
+In `authorize.(actor, operation, target)`, the third argument for
+`Continuation.decide/4` is a map of fields from the stored run and call.
+3.0 removes `:payload` from this target. Update the policy reads.
+
+| 2.x policy read | 3.0 source |
+|---|---|
+| `target.payload["decision"]` | Match the second callback argument, for example `:approve` or `:deny`. A decision with changed arguments arrives as `:edit`. |
+| `target.payload["approval_id"]` and `target.payload["payload_hash"]` | `request.approval_id` and `request.payload_hash` on the `ApprovalRequest` from `Continuation.pending/2`. Pass the request back unchanged. Use `target.run_id` and `target.call_id` to identify the call in a policy. |
+| Tool or arguments read from `target.record` | Check `target.tool_name` and `target.args` for an approval or edit. An edit carries the original arguments in `target.original_args` and the validated replacement in `target.args`. For a denial, use `target.original_args` and `target.message`. |
+| Namespace read from the record | Bind the authorizer to the host's scoped Store and check the actor's grant for that workspace. `target.id`, `target.definition` and `target.policy` can further restrict a grant. |
+
+`target.record` is diagnostic data. Recovery operations that document a
+`:payload` still receive their proposal there.
+
+For a run with one pending approval, this policy checks the granted workspace,
+the review's continuation ID and the order ID. The host authenticates the actor,
+loads their permitted order IDs and authorizes access to `workspace` before
+reading the inbox.
+
+```elixir
+alias ExAgent.{Continuation, Store}
+alias ExAgent.Continuation.ApprovalRequest
+
+store = Store.scoped(base_store, workspace)
+{:ok, [%ApprovalRequest{} = request]} = Continuation.pending(store, review_id)
+
+authorize = fn
+  %{id: actor_id, workspace: ^workspace, reviewable_order_ids: order_ids},
+  :approve,
+  %{id: ^review_id, tool_name: "mark_reviewed", args: %{"order_id" => order_id} = args}
+  when map_size(args) == 1 ->
+    if order_id in order_ids, do: {:ok, actor_id}, else: :deny
+
+  _, _, _ ->
+    :deny
+end
+
+Continuation.decide(store, request, :approve, actor: actor, authorize: authorize)
+```
+
+A grant returns `{:ok, actor_id}` with a UTF-8 string of 1–512 bytes. Any other
+return denies the decision with `{:error, :unauthorized}`.
 
 ### Models: one-line form, profiles and reasoning
 

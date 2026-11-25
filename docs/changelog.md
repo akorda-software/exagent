@@ -35,9 +35,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   observed usage and ancestor prices available for snapshots and C7 export.
 
 - Run-stop telemetry retains qualified availability, cost and known numeric
-  detail counters. Composite Session participant IDs export as null and
-  only `agent` and `session` checkpoint operation labels are exported.
-  Match malformed Store, Memory and model replies by reason atom.
+  detail counters. In `[:exagent, :run, :stop]` handlers, match string keys
+  such as `"cached_tokens"` in `metadata.usage.details`. Skip a missing
+  counter and retain a reported zero. [Migration](guides/migration.md#telemetry-and-traces-without-content)
+- Composite Session participant IDs export as null and only `agent` and
+  `session` checkpoint operation labels are exported. Match malformed Store,
+  Memory and model replies by reason atom.
 - Manual histories now reject unreadable fields and colliding JSON keys
   before model dispatch. Report exports validate their advertised version.
   The installer verifies an explicit Repo and the Live generator requires
@@ -405,7 +408,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 - Job completions start a Server turn with `Message.Part.JobNotice` containing
   `job_id`, terminal `status` and `tool_name`. Bind `Jobs.tools/2` or
   `Jobs.Durable.tools/2` to the originating scope so the model can fetch
-  results and diagnostics. Replace parsing of `Jobs.notification/1` and
+  results and diagnostics with `job_status` and the notice's `job_id`.
+  Replace parsing of `Jobs.notification/1` and
   tagged user messages with typed matching. In a Server `:run_started` event,
   the notice prompt is a map with `"type" => "job_notice"`. The generated
   chat shows a job activity row through the new `:chat` history projection.
@@ -588,9 +592,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - Browse scoped conversation metadata with `Store.list_agent_headers/2`.
   Supervised ETS and PostgreSQL return bounded pages of IDs, revisions and
-  update times without loading histories. Existing custom stores may implement
-  the optional callback. Apply PostgreSQL schema migration 2 before using the
-  page API. It indexes existing rows and preserves the full integrity inventory.
+  update times without loading histories. Pass `%{limit: 10}` and match
+  `{:ok, %{items: items, cursor: cursor}}`. A keyword list or other non-map
+  query returns `{:error, {:invalid_scan, :expected_map}}` in place of
+  `{:error, :invalid_scan}`. On PostgreSQL schema v1 a valid query fails with
+  `:undefined_column` for `snapshot_revision`. Apply schema migration 2 before
+  enabling reads. It indexes existing rows and preserves the full integrity
+  inventory. Existing custom stores may implement the optional callback.
   [Migration](guides/migration.md#postgresql-snapshot-headers)
 
 - **Breaking** — `Store.list_agent_snapshots/1` and its adapter callback now
@@ -649,12 +657,21 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   argument editing and deferred results. Use held requests and the host
   authorizer. A decision and its wake-up can share a Repo transaction.
   Reconcile uncertain effects explicitly. Receipt limits apply per run.
+- **Breaking** — `Continuation.decide/4` removes `:payload` from the
+  authorizer's target. Match its operation argument (`:approve`, `:edit`,
+  `:deny` and run-level operations) and read `target.tool_name`,
+  `target.args` and `target.original_args` for call policies. Keep the
+  request from `pending/2` for approval identity and retries.
+  [Migration](guides/migration.md#update-the-persisted-approval-authorizer)
 - Published 2.0–2.3 records retain restore support subject to matching
   bindings. Drain incompatible pending targets under the original release.
   New model bindings, review decisions and deferrals can require 3.0 readers.
 - MCP stdio limits inherited environment variables. Configure required
-  variables and handle transport-specific uncertainty and JSON-RPC errors.
+  variables and pass an absolute path as `:command`, resolving names with
+  `System.find_executable/1`. For `{:error, {:stdio_spawn_failed, :enoent}}`,
+  check the executable and any configured `:cd`.
   Host post-decode retention is bounded; upstream decoding has separate limits.
+  [Migration](guides/migration.md#configure-mcp-subprocesses)
 - MCP stdio requests protocol `2025-06-18`, like HTTP, and accepts a server's
   answer in `2025-06-18`, `2025-03-26` or `2024-11-05`. Both transports validate
   `initialize`: `capabilities` must be an object and `serverInfo` needs string
@@ -662,8 +679,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `:unsupported_protocol_version`. A bound stdio client pins one revision,
   `2025-06-18` by default or `protocol_version:` in `:continuation_binding`.
   To restore a 2.x record with bound MCP stdio tools, pass
-  `protocol_version: "2024-11-05"`. Accepted against two official third-party
-  servers and the official Python SDK.
+  `protocol_version: "2024-11-05"` inside the original endpoint and principal
+  binding and rediscover tools before resuming. Accepted against two official
+  third-party servers and the official Python SDK.
 - Cancel and expire are final. Reconciling or supplying the effect they left
   uncertain ends the run `:cancelled` or `:expired`, and `retry_effect/4`
   returns `:invalid_transition`. A resolved run with an open deferred call is

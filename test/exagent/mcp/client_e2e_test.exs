@@ -4,6 +4,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
   import ExUnit.CaptureLog
 
   alias ExAgent.MCP.Client
+  alias ExAgent.Test.DocumentationSnippet
   alias ExAgent.Tool
 
   # A real end-to-end test of the stdio transport: spawns a tiny MCP server
@@ -19,8 +20,7 @@ defmodule ExAgent.MCP.ClientE2ETest do
     end
   end
 
-  test "spawns a server over stdio, lists tools, calls a tool" do
-    python = System.find_executable("python3")
+  test "migration guide resolves and spawns a server over stdio, lists tools and calls a tool" do
     script = python_mock_server()
 
     path =
@@ -29,9 +29,11 @@ defmodule ExAgent.MCP.ClientE2ETest do
     File.write!(path, script)
     on_exit(fn -> File.rm(path) end)
 
-    {:ok, client} =
-      Client.start_link(command: python, args: [path], timeout: 5_000)
+    snippet =
+      DocumentationSnippet.block("docs/guides/migration.md", "### Configure MCP subprocesses")
 
+    assert {{:ok, client}, bindings} = DocumentationSnippet.eval(snippet, server_script: path)
+    assert Path.type(Keyword.fetch!(bindings, :command)) == :absolute
     port = :sys.get_state(client).transport_ref
 
     assert {:ok, [%Tool{name: "greet"} = tool]} = Client.tools(client)

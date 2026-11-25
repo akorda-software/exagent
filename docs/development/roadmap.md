@@ -13,6 +13,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Migración 2.3 a 3.0 (ola 11).** El ensayo anterior pasó 9/9 con
+  la aplicación migrada y restauró registros publicados. La guía cubre el
+  autorizador C7, los contadores de fin de run, la lectura SQL antes y
+  después del DDL y la resolución de stdio. Las cabeceras indican que
+  esperan un mapa cuando reciben otro tipo. Evidencia en la sonda de
+  documentación, `store/headers_test.exs` con PostgreSQL 17.4 privado y
+  `mcp/client_e2e_test.exs` con un servidor local.
 - **Citas de documentos (ola 10, punto 8).** Implementadas las citas tipadas
   de la respuesta y la proyección del resultado aceptado. Las fixtures en
   `req_llm_citations_test.exs` comprueban Responses y Gemini en HTTP y SSE,

@@ -4,8 +4,9 @@
 # models, Repo, MCP process or network exporter. Source blocks are selected by
 # exact heading and ordinal; missing/ambiguous selections fail, never skip.
 # Provider strings alone become deterministic fixture variables. Application
-# callbacks are imported in a trusted prolog. Config/deps/MCP recipes are parsed,
-# not executed; their external gates remain separate. Diagnostics fail acceptance.
+# callbacks are imported in a trusted prolog. External setup recipes have
+# syntax-only gates. Migration SQL and MCP launch examples execute in the
+# adapter tests. Diagnostics fail acceptance.
 
 unless System.get_env("EXAGENT_OFFLINE") == "1", do: raise("set EXAGENT_OFFLINE=1")
 # Plain elixir does not load config/test.exs. Keep the disposable VM off .env.
@@ -35,12 +36,15 @@ ExUnit.start(seed: 0, timeout: 15_000)
 defmodule DocumentationProbe do
   use ExUnit.Case, async: false
   import ExUnit.CaptureIO
-  alias ExAgent.Message.Part
+  import ExAgent.Test.DocumentationSnippet, only: [block: 2, block: 3]
+  alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test, as: TestModel
+  alias ExAgent.Test.DocumentationSnippet
   require Record
   Record.defrecordp(:span, Record.extract(:span, from_lib: "opentelemetry/include/otel_span.hrl"))
 
   @root Path.expand("../..", __DIR__)
+  @migration_guide "docs/guides/migration.md"
   Code.require_file(Path.join(@root, "docs/markdown_formatter.exs"))
 
   defmodule Callbacks do
@@ -531,7 +535,7 @@ defmodule DocumentationProbe do
   end
 
   test "runtime recipe scopes public events and rejects cancellation after completion" do
-    recipe = block("docs/guides/migration.md", "#### Minimal runtime integration recipe")
+    recipe = block(@migration_guide, "#### Minimal runtime integration recipe")
     agent = ExAgent.new(model: %TestModel{label: "hello"})
     {handles, _, warnings} = evaluate(recipe, agent: agent)
     clean!(warnings)
@@ -567,7 +571,7 @@ defmodule DocumentationProbe do
   end
 
   test "MIGRATION handles success, approval pause and failure with trusted callback placeholders" do
-    snippet = block("docs/guides/migration.md", "### 1. Run failures retain progress")
+    snippet = block(@migration_guide, "### 1. Run failures retain progress")
 
     snippet = %{
       snippet
@@ -603,21 +607,7 @@ defmodule DocumentationProbe do
 
     store = ExAgent.Store.scoped({ExAgent.Store.ETS, __MODULE__.MigrationStore}, "docs")
 
-    continuation = %{
-      store: store,
-      id: "migration",
-      durability: :ephemeral,
-      expires_at: nil,
-      lease_ms: 30_000,
-      active_time_limit_ms: 20_000,
-      definition: %{"id" => "docs-template", "version" => "1"},
-      policy: %{"id" => "docs-policy", "version" => "1"},
-      model_ref: %{"id" => "test", "version" => "1"},
-      model_codec: %{
-        dump: fn model -> {:ok, %{"index" => model.index}} end,
-        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
-      }
-    }
+    continuation = migration_continuation(store, "migration")
 
     run_opts = [continuation: continuation, permissions: ExAgent.Permissions.new!(default: :ask)]
 
@@ -643,6 +633,159 @@ defmodule DocumentationProbe do
     assert [%Part.ToolReturn{status: :succeeded, content: "saved"}] = returns(partial)
     assert :atomics.get(effects, 1) == 1
     clean!(diagnostics)
+  end
+
+  test "migration example authorizes a stored approval for the granted workspace and order" do
+    snippet = block(@migration_guide, "#### Update the persisted approval authorizer")
+    owner = self()
+    order_args = %{"order_id" => "7"}
+
+    tool =
+      ExAgent.Tool.new(
+        name: "mark_reviewed",
+        parameters_json_schema: %{
+          "type" => "object",
+          "properties" => %{"order_id" => %{"type" => "string"}},
+          "required" => ["order_id"],
+          "additionalProperties" => false
+        },
+        requires_approval: true,
+        call: fn _ctx, args ->
+          send(owner, {:order_reviewed, args})
+          "saved"
+        end
+      )
+
+    model = %TestModel{script: [{:tool_calls, [call(tool.name, order_args)]}, "reviewed"]}
+    agent = ExAgent.new(model: model, tools: [tool])
+
+    start_supervised!({ExAgent.Store.ETS, name: __MODULE__.MigrationReview})
+    base_store = {ExAgent.Store.ETS, __MODULE__.MigrationReview}
+    workspace = "workspace-a"
+    review_id = "review-7"
+    store = ExAgent.Store.scoped(base_store, workspace)
+
+    opts = [
+      continuation: migration_continuation(store, review_id),
+      permissions: ExAgent.Permissions.new!(default: :ask)
+    ]
+
+    assert {:ok, %{status: :paused}} = ExAgent.run(agent, "Review order 7", opts)
+
+    bindings = [base_store: base_store, workspace: workspace, review_id: review_id]
+    actor = %{id: "reviewer-1", workspace: workspace, reviewable_order_ids: ["7", "8"]}
+
+    [rejected, _] =
+      for denied_actor <- [
+            %{actor | workspace: "other-workspace"},
+            %{actor | reviewable_order_ids: ["8"]}
+          ] do
+        {{:error, :unauthorized}, denied_bindings, diagnostics} =
+          evaluate(snippet, Keyword.put(bindings, :actor, denied_actor))
+
+        clean!(diagnostics)
+        assert {:ok, %{status: :pending}} = ExAgent.Continuation.get(store, review_id)
+        denied_bindings
+      end
+
+    assert {:error, :unauthorized} =
+             ExAgent.Continuation.decide(
+               store,
+               Keyword.fetch!(rejected, :request),
+               {:approve, args: %{"order_id" => "8"}},
+               tool: tool,
+               actor: actor,
+               authorize: Keyword.fetch!(rejected, :authorize)
+             )
+
+    {{:ok, %{status: :approved, continuation: reference}}, _, diagnostics} =
+      evaluate(snippet, Keyword.put(bindings, :actor, actor))
+
+    clean!(diagnostics)
+    refute_received {:order_reviewed, _}
+    assert {:ok, %{output: "reviewed"}} = ExAgent.resume(agent, reference, opts)
+    assert_received {:order_reviewed, ^order_args}
+    refute_received {:order_reviewed, _}
+  end
+
+  test "migration run-stop handler samples reported cache counts including zero" do
+    handler_id = make_ref()
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    {:ok, _, diagnostics} =
+      evaluate(block(@migration_guide, "### Telemetry and traces without content"),
+        handler_id: handler_id,
+        metrics_receiver: self()
+      )
+
+    clean!(diagnostics)
+
+    for {details, expected} <- [
+          {%{cached_tokens: 1}, 1},
+          {%{reasoning_tokens: 2}, nil},
+          {%{"cached_tokens" => 0}, 0}
+        ] do
+      usage = %Usage{input_tokens: 3, output_tokens: 2, details: details}
+      reply = ExAgent.Message.new_response([%Part.Text{content: "ready"}], usage: usage)
+      agent = ExAgent.new(model: %TestModel{script: [reply]})
+      assert {:ok, %{run_id: run_id}} = ExAgent.run(agent, "Check")
+
+      case expected do
+        nil ->
+          refute_received {:run_cache_tokens, ^run_id, _, _}
+
+        count ->
+          assert_received {:run_cache_tokens, ^run_id, duration, ^count}
+          assert is_integer(duration) and duration >= 0
+      end
+    end
+  end
+
+  test "migration examples read histories and consume typed streams" do
+    history = [ExAgent.Message.new_request([%Part.User{content: "hello"}])]
+    snippet = block(@migration_guide, "### Validate public values and export events")
+
+    for {bytes, expected} <- [
+          {ExAgent.Message.to_json(history), {:ok, history}},
+          {"[", {:error, "Unreadable JSON"}},
+          {"[42]", {:error, "Invalid conversation history"}}
+        ] do
+      {^expected, _, diagnostics} = evaluate(snippet, bytes: bytes)
+      clean!(diagnostics)
+    end
+
+    reply = ExAgent.Message.new_response([%Part.Text{content: "ready"}], finish_reason: :stop)
+    scripted = TestModel.stream([text_delta: "ready"], {:finish, reply})
+    agent = ExAgent.new(model: %TestModel{script: [scripted]})
+
+    printed =
+      capture_io(fn ->
+        {:ok, _, diagnostics} =
+          evaluate(block(@migration_guide, "### Typed streams and Event v2"),
+            agent: agent,
+            prompt: "Check"
+          )
+
+        clean!(diagnostics)
+      end)
+
+    assert printed =~ "ready:succeeded"
+  end
+
+  test "migration configuration examples evaluate without changing application configuration" do
+    heading = "### Update the dependency and environment"
+    {{:exagent, "~> 2.0"}, _, diagnostics} = evaluate(block(@migration_guide, heading))
+    clean!(diagnostics)
+
+    dotenv = block(@migration_guide, heading, 2)
+
+    assert [req_llm: [load_dotenv: false]] =
+             Config.Reader.eval!(dotenv.file, "import Config\n" <> dotenv.code)
+
+    finch = block(@migration_guide, "### Move Finch pools to their owners", 3)
+
+    assert [req_llm: [finch: [pools: %{default: [protocols: [:http1], size: 32]}]]] =
+             Config.Reader.eval!(finch.file, "import Config\n" <> finch.code)
   end
 
   test "Opik guide projection preserves native identity, scalars, privacy and finite expansion" do
@@ -830,23 +973,6 @@ defmodule DocumentationProbe do
            "#{Path.relative_to(file, @root)} cites an undefined function #{reference}"
   end
 
-  defp block(file, heading, ordinal \\ 1) do
-    source = File.read!(Path.join(@root, file))
-    [prefix, following] = String.split(source, heading <> "\n")
-    section = following |> String.split(~r/^\#{2,3} /m, parts: 2) |> hd()
-    matches = Regex.scan(~r/^```elixir\n(.*?)^```/ms, section, return: :index)
-    [_, {offset, length}] = Enum.fetch!(matches, ordinal - 1)
-    code = binary_part(section, offset, length)
-    assert String.trim(code) != ""
-
-    line =
-      length(String.split(prefix <> heading <> "\n" <> binary_part(section, 0, offset), "\n"))
-
-    hash = :crypto.hash(:sha256, code) |> Base.encode16(case: :lower)
-    IO.puts("SELECT #{file}:#{line} block=#{ordinal} sha256=#{hash}")
-    %{code: code, file: file, line: line}
-  end
-
   defp replace!(snippet, literal, fixture) do
     [_before, _after] = String.split(snippet.code, literal)
     IO.puts("FIXTURE #{snippet.file}:#{snippet.line}: #{literal} => #{fixture}")
@@ -857,11 +983,7 @@ defmodule DocumentationProbe do
     {outcome, diagnostics} =
       Code.with_diagnostics(fn ->
         try do
-          {:ok,
-           Code.eval_string(prolog <> snippet.code, bindings,
-             file: snippet.file,
-             line: snippet.line - (length(String.split(prolog, "\n")) - 1)
-           )}
+          {:ok, DocumentationSnippet.eval(snippet, bindings, prolog)}
         rescue
           error -> {:error, error, __STACKTRACE__}
         end
@@ -877,6 +999,24 @@ defmodule DocumentationProbe do
 
   defp clean!(diagnostics),
     do: assert(diagnostics == [], "documentation diagnostics: #{inspect(diagnostics)}")
+
+  defp migration_continuation(store, id) do
+    %{
+      store: store,
+      id: id,
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 30_000,
+      active_time_limit_ms: 20_000,
+      definition: %{"id" => "docs-template", "version" => "1"},
+      policy: %{"id" => "docs-policy", "version" => "1"},
+      model_ref: %{"id" => "test", "version" => "1"},
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      }
+    }
+  end
 
   defp call(name, args \\ %{}),
     do: %Part.ToolCall{tool_name: name, args: args, tool_call_id: name}

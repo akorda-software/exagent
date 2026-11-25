@@ -75,7 +75,8 @@ scan. It seeks by physical ID in ascending byte order, so deleting the boundary
 row still allows the next page. A scan across requests sees concurrent updates
 and can miss a new ID inserted before the cursor. A cursor grants no access.
 On `{:error, reason}`, report the failed read. A malformed cursor or limit
-returns `:invalid_scan`. Custom adapters may implement the optional
+returns `:invalid_scan`. Pass page options as a map to avoid
+`{:invalid_scan, :expected_map}`. Custom adapters may implement the optional
 `list_agent_headers/4` callback. Unmanaged ETS tables and adapters without it
 return `:unsupported_store_capability`.
 

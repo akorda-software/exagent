@@ -3,7 +3,7 @@ defmodule ExAgent.Store.HeadersTest do
 
   alias ExAgent.{Message, RuntimeIdentity, Store, TestRepo}
   alias ExAgent.Server.Snapshot
-  alias ExAgent.Test.ContinuationFixtures
+  alias ExAgent.Test.{ContinuationFixtures, DocumentationSnippet}
 
   defmodule HeaderRepo do
     # Count actual field payloads returned by PostgreSQL. The timestamptz binary
@@ -278,7 +278,12 @@ defmodule ExAgent.Store.HeadersTest do
   end
 
   test "invalid scans and unavailable or unsupported reads never return an empty success" do
-    for query <- [[], %{limit: 0}, %{limit: 101}, %{limit: 1.0}, %{after: false}, %{other: true}] do
+    for query <- [[], [limit: 10], nil] do
+      assert {:error, {:invalid_scan, :expected_map}} =
+               Store.list_agent_headers({__MODULE__, nil}, query)
+    end
+
+    for query <- [%{limit: 0}, %{limit: 101}, %{limit: 1.0}, %{after: false}, %{other: true}] do
       assert {:error, :invalid_scan} = Store.list_agent_headers({__MODULE__, nil}, query)
     end
 
@@ -307,6 +312,57 @@ defmodule ExAgent.Store.HeadersTest do
 
     assert {:error, :unavailable} =
              Store.list_agent_headers({HeaderAdapter, {:error, :unavailable}})
+  end
+
+  @tag :postgres
+  test "migration guide reads SQL headers before and after applying its v2 DDL" do
+    guide = "docs/guides/migration.md"
+    heading = "### PostgreSQL snapshot headers"
+    ddl = DocumentationSnippet.block(guide, heading)
+    query = DocumentationSnippet.block(guide, heading, 2)
+    table = "my_snapshots"
+    repo_config = {TestRepo, table: table}
+    workspace = "order-desk"
+    scope = Store.scoped({Store.Postgres, repo_config}, workspace)
+    bindings = [repo_config: repo_config, workspace: workspace]
+
+    [create] = Store.Postgres.migration_sql(:up, version: 1, table: table)
+    TestRepo.query!(create)
+
+    on_exit(fn ->
+      for version <- [2, 1],
+          sql <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: TestRepo.query!(sql)
+    end)
+
+    assert :ok = Store.save_agent_snapshot(scope, Snapshot.new(agent_id: "orders", revision: 7))
+    assert {:ok, %{agent_id: "orders", revision: 7}} = Store.load_agent_snapshot(scope, "orders")
+
+    assert {{:error, %Postgrex.Error{postgres: %{code: :undefined_column, message: message}}}, _} =
+             DocumentationSnippet.eval(query, bindings)
+
+    assert message =~ "snapshot_revision"
+
+    prolog = """
+    defmodule #{inspect(__MODULE__.GuideMigration)} do
+      defp execute(sql), do: ExAgent.TestRepo.query!(sql)
+    """
+
+    {{:module, migration, _, _}, _} =
+      DocumentationSnippet.eval(%{ddl | code: ddl.code <> "end\n"}, [], prolog)
+
+    assert {:ok, :ok} = TestRepo.transaction(&migration.up/0)
+
+    assert {{:ok,
+             %{items: [%{agent_id: "orders", revision: 7, updated_at: %DateTime{}}], cursor: nil}},
+            _} = DocumentationSnippet.eval(query, bindings)
+
+    assert {:ok, :ok} = TestRepo.transaction(&migration.down/0)
+
+    assert {{:error, %Postgrex.Error{postgres: %{code: :undefined_column}}}, _} =
+             DocumentationSnippet.eval(query, bindings)
+
+    assert {:ok, %{agent_id: "orders", revision: 7}} = Store.load_agent_snapshot(scope, "orders")
   end
 
   @tag :postgres

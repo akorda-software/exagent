@@ -1008,6 +1008,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `[:exagent, :run, :start|:stop|:exception]` con `telemetry_span_context` opaco por intento y linaje
     `run_id root_run_id parent_run_id attempt_id`, sin `prompt`.
     `:stop` cubre `:succeeded` y `:paused`; su duración es la del intento, y el uso y los pasos son acumulados.
+    `metadata.usage.details` exporta los contadores numéricos conocidos con claves de cadena,
+    como `"cached_tokens"`. Una clave ausente indica un valor desconocido.
     El `reason` de `:exception` es el diagnóstico acotado.
   - `[:exagent, :model, :request, :start|:stop|:exception]`, uno por petición admitida (§4); las medidas de
     tokens solo aparecen si el proveedor las informó. Un terminal incompleto del proveedor
@@ -1116,6 +1118,11 @@ códecs y autorización; el registro solo contiene datos y evidencia.
 - `Store.Scope` (interno): namespace confiable. La clave canónica de `RuntimeIdentity` es un prefijo reservado seguido de base64url(JSON `[ns, kind, id]`).
 
 - `Store.list_agent_headers/2` proyecta ID lógico, revisión y hora de actualización del Store. El cursor liga posición, almacén y namespace. ETS serializa las cabeceras con las escrituras del propietario. La migración SQL v2 deriva la revisión en la misma fila e indexa las claves candidatas. La página sin ámbito recorre dos rangos de ese índice a los lados del prefijo reservado. Cada lectura trae como máximo el límite más una cabecera.
+  La consulta usa un mapa con `:limit` y `:after` opcionales, como `Store.scan_records/2`.
+  Para una consulta de otro tipo devuelve `{:error, {:invalid_scan, :expected_map}}` antes de acceder al adaptador.
+  Un mapa o cursor inválido conserva `{:error, :invalid_scan}`. El esquema SQL v1 devuelve
+  `:undefined_column` para `snapshot_revision`. La misma consulta, tras el DDL v2,
+  devuelve `{:ok, %{items: items, cursor: cursor}}`.
   La página cubre snapshots independientes. El host mantiene el inventario de
   chats con C7 por ámbito, como hace el generador Phoenix con su tabla de chats.
 - Doctor carga las rutas de módulos compilados del host y deja sus aplicaciones
@@ -1201,6 +1208,10 @@ validan como keyword con claves conocidas, únicas y obligatorias antes de leer 
 `ArgumentError`. Un valor inválido del revisor (decisión, args, mensaje o resultado) devuelve un error.
 El target describe el registro y el item almacenado (`run_id`, `call_id`, `tool_name`, `definition`,
 `policy`, `original_args`), nunca campos copiados de la solicitud.
+En `decide/4` la operación es el segundo argumento del autorizador. El target de decisión
+elimina `:payload`. La identidad de aprobación y su hash se conservan en la solicitud de `pending/2`.
+Las operaciones administrativas de
+recuperación que documentan `:payload` también reciben la propuesta en ese campo.
 
 *Bandeja.* Las solicitudes de una misma lectura de `pending/2` se deciden en cualquier orden: cada
 una liga `record_id`, `approval_id` y `payload_hash` (o la diferida y su `deferred_hash`), no la
@@ -1682,7 +1693,7 @@ permisos y continuación.
 
 *MCP.*
 - `Client.start_link`:
-  - stdio: `:command`, `:args`, `:env` y `:environment_policy` (`:isolated` por defecto, o `:inherit`), además de `:cd`;
+  - stdio: `:command`, `:args`, `:env` y `:environment_policy` (`:isolated` por defecto, o `:inherit`), además de `:cd`. El cliente abre la ruta ejecutable directamente. El host resuelve un nombre con `System.find_executable/1` y comprueba la ruta y el directorio ante `{:stdio_spawn_failed, :enoent}`.
   - HTTP: `transport: :streamable_http`, `:url`, `:finch` (HTTP/1, de la app), `:headers`, `:control_timeout` (1000) y límites `max_*`;
   - comunes: `:timeout` (5000, 1..2³²-1), `:max_pending` (128), `:max_frame_bytes` (8 MiB, solo stdio) y `:continuation_binding`.
   - Las claves se validan por transporte: una desconocida, repetida, del otro transporte o una obligatoria ausente (`:command`; `:url` y `:finch`) → `ArgumentError` antes de arrancar procesos.
@@ -1807,6 +1818,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Redactar tras recibir eventos permite que el contenido cruce el nodo. Cargar snapshots para mostrar sus atributos incluye historiales y sube el coste por fila.
 - **Impacto y migración.** El ajuste de `:content` afecta a los argumentos de pendientes. Los hosts habilitan el inventario guardado con `:conversations` y preparan sus dependencias para la etapa del dashboard en `bin/check`.
 - **Evidencia.** Las pruebas LiveView cubren un candidato rechazado con redactor activo, avisos de Jobs con admisión idempotente, errores de lectura, cabeceras de ETS por cursor y un efecto cuyo acuse se pierde antes de la reconciliación.
+
+### 2026-11-25 — Diagnóstico de opciones para cabeceras y migración 2.3
+
+- **Problema.** El ensayo de una app 2.3 devolvió `:invalid_scan` al pasar `[limit: 10]` a `Store.list_agent_headers/2`. Con el mapa correcto, PostgreSQL v1 falló por la columna derivada. El ensayo también encontró cambios de autorización y telemetría y un ejecutable stdio sin resolver.
+- **Decisión.** Conservar el mapa de consulta que usa el Store y devolver `{:error, {:invalid_scan, :expected_map}}` para otros tipos en la lectura de cabeceras. La guía muestra el cambio de política C7, el handler de uso, la consulta antes y después del DDL y la resolución del ejecutable.
+- **Alternativas.** Aceptar también keywords en las cabeceras introduciría otro formato para la misma consulta que `Store.scan_records/2`. Un mensaje solo en la guía deja sin diagnóstico al llamante.
+- **Impacto y migración.** Usar `%{limit: n, after: cursor}` y reconocer el nuevo detalle del error si se consumía `:invalid_scan` con otro tipo. Las opciones de mapa y los cursores conservan sus errores. El DDL v2 mantiene los registros existentes.
+- **Evidencia.** El ensayo obtuvo 9/9 en 2.3 y en la candidata migrada y restauró registros publicados. La sonda ejecuta los ejemplos de autorización y métricas. Las pruebas locales ejecutan la consulta y el DDL en PostgreSQL 17.4 y el ejemplo de lanzamiento stdio.
 
 ### 2026-11-25 — Citas tipadas para respuestas de modelos
 

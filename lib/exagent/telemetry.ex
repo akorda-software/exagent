@@ -27,7 +27,8 @@ defmodule ExAgent.Telemetry do
       `%{agent, status, usage, steps}` plus lineage.
       A confirmed approval pause reports `:paused` and success reports `:succeeded`.
       Duration covers this attempt. Usage and steps include earlier attempts of the run.
-      Usage retains qualified accounting and only known numeric detail counters.
+      Usage retains qualified accounting. `usage.details` holds known numeric
+      counters under string keys such as `"cached_tokens"`. A missing key is unknown.
     * `[:exagent, :run, :exception]` — measurements: `%{duration}`, metadata:
       `%{agent, reason}` plus lineage. `reason` is the bounded diagnostic
       (`%{type: ...}`, plus `provider` and `status` for a request error), never

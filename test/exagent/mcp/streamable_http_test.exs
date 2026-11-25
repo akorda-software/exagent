@@ -50,6 +50,7 @@ end
 defmodule ExAgent.MCP.StreamableHTTPTest do
   use ExUnit.Case, async: true
   alias ExAgent.MCP.Client
+  alias ExAgent.Test.DocumentationSnippet
   alias ExAgent.Test.MCPHTTPServer, as: Server
 
   defmodule DiscoveryRegistry do
@@ -292,6 +293,24 @@ defmodule ExAgent.MCP.StreamableHTTPTest do
 
     assert delete.method == "DELETE"
     assert Enum.count(Server.journal(ctx.server), &(&1.method == "GET")) == 0
+  end
+
+  test "migration guide starts an HTTP client with its host-owned pool", ctx do
+    guide = "docs/guides/migration.md"
+    heading = "### Move Finch pools to their owners"
+    {child_spec, _} = DocumentationSnippet.eval(DocumentationSnippet.block(guide, heading))
+    start_supervised!(child_spec)
+
+    assert {{:ok, client}, _} =
+             DocumentationSnippet.eval(DocumentationSnippet.block(guide, heading, 2),
+               url: ctx.url
+             )
+
+    try do
+      assert {:ok, [_tool]} = Client.tools(client)
+    after
+      assert :ok = Client.close(client)
+    end
   end
 
   for change <- [:replacement, :reconnect] do
