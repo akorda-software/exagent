@@ -1,0 +1,129 @@
+defmodule ExAgent.Handoff do
+  @moduledoc """
+  A destination a model may ask to take over the current user turn.
+
+  List these definitions in `:handoffs` on the source agent. ExAgent exposes
+  one `transfer_to_<id>` tool per destination. The tool takes an optional
+  `note` (up to 1,000 characters). Permissions and approvals apply to the
+  tool name. The destination starts after the batch settles successfully.
+
+  The destination receives a bounded, provider-neutral history view. Set
+  `:share_images` to authorize forwarding this turn's attachments to a
+  destination whose model declares image input support. It defaults to false.
+  """
+
+  alias ExAgent.{Options, Tool}
+  alias ExAgent.Run.Config
+
+  @enforce_keys [:id, :agent, :description]
+  @derive {Inspect, only: [:id, :share_images, :max_history_bytes]}
+  defstruct @enforce_keys ++ [share_images: false, max_history_bytes: 65_536]
+
+  @type t :: %__MODULE__{
+          id: String.t(),
+          agent: ExAgent.t(),
+          description: String.t(),
+          share_images: boolean(),
+          max_history_bytes: pos_integer()
+        }
+
+  @doc """
+  Build a destination. Give it an ASCII identifier (1–48 letters, digits,
+  underscores or hyphens), a description of when to transfer, and an agent.
+  `:max_history_bytes` limits the view including attachments (256 bytes to
+  1 MiB, default 64 KiB). Invalid configuration raises `ArgumentError`.
+  """
+  @spec new(keyword()) :: t()
+  def new(opts) do
+    opts =
+      Options.validate!(
+        opts,
+        "Handoff",
+        [:id, :agent, :description, share_images: false, max_history_bytes: 65_536],
+        [:id, :agent, :description]
+      )
+
+    entry = validate!(struct!(__MODULE__, opts))
+    %{entry | agent: Config.definition!(entry.agent)}
+  end
+
+  @doc false
+  def catalog!(entries, occupied) do
+    Options.check!(
+      is_list(entries) and not List.improper?(entries) and length(entries) <= 32,
+      "ExAgent.new",
+      :handoffs,
+      "a list of up to 32 ExAgent.Handoff destinations"
+    )
+
+    names = Enum.map(entries, &tool_name(validate!(&1)))
+
+    Options.check!(
+      length(Enum.uniq(names)) == length(names) and Enum.all?(names, &(&1 not in occupied)),
+      "ExAgent.new",
+      :handoffs,
+      "distinct destinations whose tool names do not collide with other tools"
+    )
+  end
+
+  defp validate!(%__MODULE__{} = entry) do
+    Options.check!(id?(entry.id), "Handoff", :id, "1–48 ASCII identifier characters")
+    Options.check!(is_struct(entry.agent, ExAgent), "Handoff", :agent, "an ExAgent definition")
+
+    description = entry.description
+
+    Options.check!(
+      is_binary(description) and byte_size(description) in 1..512 and String.valid?(description),
+      "Handoff",
+      :description,
+      "a UTF-8 description up to 512 bytes"
+    )
+
+    Options.check!(is_boolean(entry.share_images), "Handoff", :share_images, "a boolean")
+
+    Options.check!(
+      is_integer(entry.max_history_bytes) and entry.max_history_bytes in 256..1_048_576,
+      "Handoff",
+      :max_history_bytes,
+      "an integer from 256 to 1048576"
+    )
+
+    entry
+  end
+
+  defp validate!(_),
+    do: Options.invalid!("ExAgent.new", :handoffs, "ExAgent.Handoff destinations")
+
+  @doc false
+  def id?(value) when is_binary(value) and byte_size(value) in 1..48,
+    do: Regex.match?(~r/\A[A-Za-z0-9_-]+\z/, value)
+
+  def id?(_), do: false
+
+  @doc false
+  def tool_name(%__MODULE__{id: id}), do: "transfer_to_" <> id
+
+  @doc false
+  def tools(entries) do
+    Enum.map(entries, fn entry ->
+      Tool.new(
+        name: tool_name(entry),
+        description:
+          "Hand the current turn to a specialist who answers the user. " <> entry.description,
+        takes_ctx: false,
+        call: fn _args -> %{"requested" => true} end,
+        parameters_json_schema: %{
+          "type" => "object",
+          "properties" => %{
+            "note" => %{
+              "type" => "string",
+              "description" => "Optional context for the specialist.",
+              "maxLength" => 1_000
+            }
+          },
+          "additionalProperties" => false
+        }
+      )
+    end)
+  end
+end

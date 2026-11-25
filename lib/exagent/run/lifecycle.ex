@@ -9,7 +9,7 @@ defmodule ExAgent.Run.Lifecycle do
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Loop, Restore, Result}
+  alias ExAgent.Run.{Handoff, Loop, Restore, Result}
 
   def run(agent, prompt, opts, observer \\ &ExAgent.Run.Capabilities.after_run/2, admitted \\ nil) do
     opts = ExAgent.Continuation.Writer.bind_run_options(opts)
@@ -20,7 +20,7 @@ defmodule ExAgent.Run.Lifecycle do
       with :ok <- prompt_check,
            :ok <- Run.retention_input(state),
            :ok <- steering_supported(opts),
-           :ok <- durable_overflow(agent, opts),
+           :ok <- durable_definition(agent, opts),
            {:ok, _} <- continuation_config(opts),
            do: :ok
 
@@ -61,10 +61,13 @@ defmodule ExAgent.Run.Lifecycle do
   # continuation map itself is checked by its writer.
   defp continuation_config(opts), do: ExAgent.Continuation.Writer.config(opts[:continuation])
 
-  defp durable_overflow(agent, opts) do
-    if opts[:continuation],
-      do: ExAgent.Continuation.Delegation.check_agent_overflow(agent),
-      else: :ok
+  defp durable_definition(agent, opts) do
+    if opts[:continuation] do
+      with :ok <- Handoff.check_durable(agent),
+           do: ExAgent.Continuation.Delegation.check_agent_overflow(agent)
+    else
+      :ok
+    end
   end
 
   defp steering_supported(opts) do
@@ -84,7 +87,7 @@ defmodule ExAgent.Run.Lifecycle do
     state = Run.init_state(agent, nil, opts)
 
     with :ok <- steering_supported(opts),
-         :ok <- durable_overflow(agent, opts),
+         :ok <- durable_definition(agent, opts),
          {:ok, config} when not is_nil(config) <- continuation_config(opts),
          true <- match?(%{id: _, record_id: _, revision: _}, reference),
          true <- reference.id == config.id,

@@ -34,7 +34,18 @@ defmodule ExAgent.Session do
   use GenServer
   require Logger
   import ExAgent.RuntimeIdentity, only: [generate_id: 1]
-  alias ExAgent.{Event, PubSub, RuntimeCheckpoint, ServerCall, ServerPersistence, Store}
+
+  alias ExAgent.{
+    Event,
+    Handoff,
+    PubSub,
+    RuntimeCheckpoint,
+    RuntimeTask,
+    ServerCall,
+    ServerPersistence,
+    Store
+  }
+
   alias ExAgent.Session.{Participant, TurnPolicy, Snapshot, Continuations, StateCodec}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
 
@@ -58,6 +69,7 @@ defmodule ExAgent.Session do
               policy_mod: nil,
               policy_state: nil,
               current: nil,
+              agent_turn: nil,
               status: :created,
               pubsub: {ExAgent.PubSub.None, []},
               store: nil,
@@ -178,6 +190,36 @@ defmodule ExAgent.Session do
   @spec end_turn(GenServer.server(), TurnPolicy.id(), keyword()) ::
           {:ok, TurnPolicy.id() | :done} | {:error, term()}
   def end_turn(session, id, opts \\ []), do: call(session, {:end_turn, id}, opts)
+
+  @doc """
+  Run a volatile agent turn for the scheduled participant. Set its `:ref`
+  to an `ExAgent` definition. Each handoff destination must identify a roster
+  agent with the same definition in its `:ref`. The turn policy may refuse a
+  transfer through `handoff/3`.
+
+  Returns the result of `ExAgent.run/3`, with the specialist's answer after a
+  transfer. On a transfer, the current participant changes before the specialist
+  runs. Call `end_turn/3` separately to advance the policy. Other mutations
+  during the call return `{:error, :turn_in_progress}`.
+
+  Takes the options of `ExAgent.run/3` and a `:timeout` for waiting for the
+  reply (default 5000 ms). Use `:deadline` to bound execution. After a lost
+  reply, the result is unconfirmed. Supply any conversation history as
+  `:message_history`. This operation requires a Session without a Store or
+  continuation bindings.
+  """
+  @spec chat(GenServer.server(), TurnPolicy.id(), ExAgent.prompt(), keyword()) ::
+          {:ok, ExAgent.Result.t()} | {:error, term()}
+  def chat(session, id, prompt, opts \\ []) do
+    unless Keyword.keyword?(opts),
+      do: raise(ArgumentError, "Session.chat options must be a keyword list")
+
+    {wait, run} = Keyword.split(opts, [:timeout])
+    timeout = timeout!(wait, 5_000)
+    opts = run |> ExAgent.Run.Config.run_options!("Session.chat") |> ExAgent.Fixture.inherit()
+    request = {:agent_chat, id, prompt, Observability.options(opts)}
+    ServerCall.call(session, request, timeout, :result_unconfirmed)
+  end
 
   @doc """
   Hand the turn to participant `id`, bypassing the policy's next choice while
@@ -438,8 +480,59 @@ defmodule ExAgent.Session do
     {:reply, reply, state}
   end
 
+  def handle_call(
+        {:agent_handoff, %Handoff{} = target, data},
+        {pid, _},
+        %{agent_turn: %{pid: pid}} = state
+      ) do
+    id = target.id
+
+    with %Participant{kind: :agent, ref: definition} when definition === target.agent <-
+           Map.get(state.participants, id),
+         {:ok, {:ok, ^id}, next, _events} <- transition(state, {:handoff, id}) do
+      {:ok, next} = RuntimeCheckpoint.commit(next, :session, :ok, &Snapshot.new/1)
+
+      payload = %{
+        participant_id: id,
+        via: :model_handoff,
+        call_ref: data.call_ref,
+        persistence: ServerPersistence.snapshot(next)
+      }
+
+      {:reply, :ok, broadcast(next, :session_turn_changed, payload, data.run_id)}
+    else
+      {:error, reason} -> {:reply, {:error, {:handoff_refused, reason}}, state}
+      _ -> {:reply, {:error, {:handoff_refused, :participant_definition_mismatch}}, state}
+    end
+  end
+
+  def handle_call(_, _from, %{agent_turn: turn} = state) when not is_nil(turn),
+    do: {:reply, {:error, :turn_in_progress}, state}
+
   def handle_call(_, _from, %{checkpoint_error: error} = state) when not is_nil(error),
     do: {:reply, {:error, :checkpoint_pending}, state}
+
+  def handle_call({:agent_chat, id, prompt, opts}, from, state) do
+    with :ok <- chat_scope(state, opts),
+         :ok <- can_act(state, id),
+         %Participant{kind: :agent, ref: %ExAgent{} = agent} <- Map.get(state.participants, id) do
+      owner = self()
+
+      task =
+        RuntimeTask.start(fn ->
+          on_handoff = fn target, data ->
+            GenServer.call(owner, {:agent_handoff, target, data}, :infinity)
+          end
+
+          ExAgent.run_internal(agent, prompt, Keyword.put(opts, :on_handoff, on_handoff))
+        end)
+
+      {:noreply, %{state | agent_turn: %{pid: task.pid, ref: task.ref, from: from}}}
+    else
+      {:error, _} = error -> {:reply, error, state}
+      _ -> {:reply, {:error, :participant_without_agent_definition}, state}
+    end
+  end
 
   def handle_call(command, _from, state) do
     case checked_transition(state, command) do
@@ -469,6 +562,33 @@ defmodule ExAgent.Session do
 
       {:error, _} = error ->
         {:reply, error, state}
+    end
+  end
+
+  @impl true
+  def handle_info({ref, result}, %{agent_turn: %{ref: ref, from: from}} = state) do
+    Process.demonitor(ref, [:flush])
+    GenServer.reply(from, result)
+    {:noreply, %{state | agent_turn: nil}}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{agent_turn: %{ref: ref, from: from}} = state) do
+    GenServer.reply(from, {:error, :result_unconfirmed})
+    {:noreply, %{state | agent_turn: nil}}
+  end
+
+  def handle_info(_, state), do: {:noreply, state}
+
+  defp chat_scope(state, opts) do
+    cond do
+      opts[:continuation] || map_size(state.continuation_bindings) > 0 ->
+        {:error, {:unsupported, :continuation_handoff}}
+
+      state.store ->
+        {:error, {:unsupported, :session_chat_persistence}}
+
+      true ->
+        :ok
     end
   end
 
@@ -871,7 +991,7 @@ defmodule ExAgent.Session do
     end
   end
 
-  defp broadcast(state, type, payload) do
+  defp broadcast(state, type, payload, run_id \\ nil) do
     seq = state.seq + 1
 
     event =
@@ -880,6 +1000,8 @@ defmodule ExAgent.Session do
         seq: seq,
         emitter_id: state.emitter_id,
         source: :session,
+        run_id: run_id,
+        root_run_id: run_id,
         session_id: state.session_id,
         participant_id: Map.get(payload, :participant_id),
         namespace: state.namespace,

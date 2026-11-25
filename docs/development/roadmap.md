@@ -21,6 +21,13 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `eval_online_durable_test.exs` verifica admisión y entrega sobre
   PostgreSQL 17.4 local. La cola en memoria puede perder pendientes
   al reiniciar. Pendiente la cualificación con un Collector real.
+- **Traspaso solicitado por el modelo (ola 12, punto 7).** El catálogo
+  declara destinos y el especialista responde dentro del mismo run volátil.
+  `handoff_test.exs` comprueba cierre de lote, permisos, plazo, ledger,
+  imágenes, contexto firmado por HTTP local, stream, Server y Session.
+  `examples/model_handoff.exs` ejecuta una transferencia sin proveedor real.
+  C7 rechaza la configuración. Pendiente una transición persistida que
+  ligue destino, argumentos aprobados y evidencia confirmada del lote.
 - **Entrega por demanda en el chat (ola 12, punto 2).** El Server coalesce
   avisos por lector y lee por cursor con límite de eventos y bytes. Con
   4.096 deltas y ocho eventos retenidos, el buzón detenido pasó de 4.101

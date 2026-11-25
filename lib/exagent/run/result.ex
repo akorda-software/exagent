@@ -7,6 +7,7 @@ defmodule ExAgent.Run.Result do
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
+  alias ExAgent.Run.Handoff
 
   def merge_usage(%Usage{} = acc, nil), do: acc
 
@@ -67,19 +68,21 @@ defmodule ExAgent.Run.Result do
   def refresh_scope(state), do: state
 
   def result(output, %Run{} = state, status) do
-    new = Enum.drop(state.messages, state.first_new_message_index)
+    messages = Handoff.messages(state)
+    new = Enum.drop(messages, Handoff.origin_index(state))
 
     result = %{
       output: output,
       plan: ExAgent.Plan.result(state),
       output_name: if(status == :succeeded, do: state.output_name),
-      messages: state.messages,
+      messages: messages,
       new_messages: new,
       usage: state.usage,
       run_step: state.run_step,
       # The (possibly updated) model struct, so stateful models (e.g. the
       # script-driven Test) can be threaded across runs by the runtime layer.
-      model: state.model,
+      model: Handoff.model(state),
+      handoff_target: state.handoff_target,
       run_id: state.run_id,
       root_run_id: state.root_run_id || state.run_id,
       parent_run_id: state.parent_run_id,
@@ -152,7 +155,7 @@ defmodule ExAgent.Run.Result do
       data_bytes:
         Retention.bytes(if(result.plan, do: Map.put(data, :plan, result.plan), else: data)),
       history_bytes: Retention.history_bytes(result.messages),
-      max_history_bytes: state.max_history_bytes,
+      max_history_bytes: Handoff.history_limit(state),
       max_payload_bytes: state.max_payload_bytes,
       control_reserve_bytes: Retention.control_bytes()
     }

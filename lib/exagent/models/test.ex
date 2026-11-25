@@ -194,7 +194,11 @@ defmodule ExAgent.Models.Test do
   def system(_), do: "test"
   @impl true
   def profile(_),
-    do: %ExAgent.ModelProfile{supports_tools: true, supports_image_tool_results: true}
+    do: %ExAgent.ModelProfile{
+      supports_tools: true,
+      supports_image_input: true,
+      supports_image_tool_results: true
+    }
 
   @impl true
   def validate_resume(_, _, _, _), do: :ok

@@ -9,7 +9,7 @@ defmodule ExAgent.Run.ToolExecution do
   alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Capabilities, DurableToolExecution, Lifecycle, Restore}
+  alias ExAgent.Run.{Capabilities, DurableToolExecution, Handoff, Lifecycle, Restore}
 
   @hook_notice "The tool preparation hook failed."
   @not_admitted_notice "The tool call was stopped before it ran."
@@ -207,15 +207,27 @@ defmodule ExAgent.Run.ToolExecution do
           :allow ->
             Run.emit(state, :tool_call_started, %{call: call, args_source: source})
 
+            destination = Handoff.destination(state, call.tool_name)
+
             outcome =
-              if state.continuation && tool.delegation,
-                do: delegated_outcome(tool, ctx, state, call),
-                else: invoke_outcome(tool, ctx, call, args)
+              cond do
+                destination ->
+                  {tool_return(call, :succeeded, %{"requested" => true}), false, nil}
+
+                state.continuation && tool.delegation ->
+                  delegated_outcome(tool, ctx, state, call)
+
+                true ->
+                  invoke_outcome(tool, ctx, call, args)
+              end
 
             outcome = deferral(outcome, call, state)
             observed_usage = elem(outcome, 0).usage
             outcome = retained(call, outcome, state)
-            outcome = offload_callable(outcome, tool, state, ctx)
+
+            outcome =
+              if destination, do: outcome, else: offload_callable(outcome, tool, state, ctx)
+
             {part, _, _} = outcome
 
             if part.status == :pending do
@@ -234,22 +246,25 @@ defmodule ExAgent.Run.ToolExecution do
 
               outcome = put_elem(outcome, 0, part)
 
-              cond do
-                match?({:error, _}, persistence) ->
-                  {withhold_unchecked(part, tool), false, elem(persistence, 1)}
+              outcome =
+                cond do
+                  match?({:error, _}, persistence) ->
+                    {withhold_unchecked(part, tool), false, elem(persistence, 1)}
 
-                # A deferred call has no result yet: hooks run on the supplied one.
-                part.status == :deferred ->
-                  outcome
+                  # A deferred call has no result yet: hooks run on the supplied one.
+                  part.status == :deferred ->
+                    outcome
 
-                part.payload_omitted || (part.usage && part.usage.payload_omitted) ->
-                  put_elem(outcome, 0, withhold_unchecked(part, tool))
+                  part.payload_omitted || (part.usage && part.usage.payload_omitted) ->
+                    put_elem(outcome, 0, withhold_unchecked(part, tool))
 
-                true ->
-                  outcome
-                  |> after_tool_outcome(state, ctx, call, tool)
-                  |> Retention.tool_outcome(state.tool_return_bytes)
-              end
+                  true ->
+                    outcome
+                    |> after_tool_outcome(state, ctx, call, tool)
+                    |> Retention.tool_outcome(state.tool_return_bytes)
+                end
+
+              Handoff.capture(destination, call, outcome)
             end
 
           _ ->
@@ -265,7 +280,12 @@ defmodule ExAgent.Run.ToolExecution do
   # canonical bytes with the stored decision before journaling the intent.
   defp admit(call, tool, %Run{continuation: nil} = state) do
     with {:allow, effective, args, source} <- authorize_live(call, tool, state) do
-      case ExAgent.Testing.admit(state.execution_scope.fixture, tool, false) do
+      admitted =
+        if Handoff.destination(state, tool.name),
+          do: :ok,
+          else: ExAgent.Testing.admit(state.execution_scope.fixture, tool, false)
+
+      case admitted do
         :ok -> {:allow, effective, args, source}
         error -> {error, effective, args, source}
       end

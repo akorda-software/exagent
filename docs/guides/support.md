@@ -57,6 +57,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Skills | `ExAgent.new(skills: ExAgent.Skills.from_dir!(dir))` | Agent Skills `SKILL.md` subset; trusted host content; scripts are never executed. |
 | Stateful conversations | `AgentSupervisor` and `Server` | Queue admission is volatile; the application handles backpressure. |
 | Shared-state coordination | `Session`, `Composition`, `Flow` | Trusted host definitions, explicit ownership and bounded branches. |
+| Model-directed handoff | `ExAgent.Handoff`, `Session.chat/4` | Volatile `run/3`, stream, Server and Session. A specialist answers in the same run. C7 rejects the catalog. [Handoff guide](coordination.md#let-a-model-hand-off-the-turn) |
 | Conversation checkpoints | `Store.ETS` or `Store.Postgres` | Tagged snapshot inventories report backend and decoding errors. ETS is ephemeral. PostgreSQL requires the application's Repo and database lifecycle. [Load and pool measurements](observability.md#postgresql-load-measurements) |
 | Conversation checkpoints | `Store.ETS` or `Store.Postgres` | Tagged snapshot inventories report backend and decoding errors. ETS is ephemeral. PostgreSQL requires the application's Repo and database lifecycle. |
 | Browse saved conversation snapshots | `Store.list_agent_headers/2` | Supervised ETS and PostgreSQL schema v2 page standalone snapshots. The host inventories chats with continuations. [Store guide](durability-and-approvals.md#browse-conversation-headers) |

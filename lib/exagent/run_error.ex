@@ -31,7 +31,15 @@ defmodule ExAgent.RunError do
   before Store IO. A rejected correction batch at a volatile request boundary
   retains the guardrail or retention reason and the preceding history.
 
-  After a failed model request, use `partial.model` for the live model state.
+  A handoff catalog in a persisted execution returns
+  `{:unsupported, :continuation_handoff}`. A volatile model response with
+  more than one selected transfer call fails with `:multiple_handoffs`
+  before dispatching its batch. If a successor request still carries images
+  after a hook chooses a model without image input support, it fails with
+  `{:unsupported, :handoff_image_input}` before requesting that model.
+  A volatile Session that refuses a transfer reports `{:handoff_refused, reason}`.
+
+  Use `partial.model` for the live state of the originating model.
   A provider input-window rejection has reason
   `{:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}}`.
   The `RequestError` in `reason` carries the diagnostic with its `model` field nil.

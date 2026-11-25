@@ -7,8 +7,9 @@ defmodule ExAgent.Coordination do
     * **Delegation** (level 2) — an agent calls another agent *as a tool*. The
       delegate runs its own model⇄tools loop and its output is returned to the
       parent; the shared execution scope accounts for the delegate's usage.
-    * **Hand-off** (level 3) — application code (or a supervisor agent)
-      transfers control between participants with `ExAgent.Session.handoff/3`.
+    * **Hand-off** (level 3) — a model asks a catalog destination to answer
+      directly with `ExAgent.Handoff`. Application code can change a Session's
+      current participant with `ExAgent.Session.handoff/3`.
 
   These complement — but don't replace — the BEAM-native coordination model: in
   ExAgent, multiple agents are usually separate supervised processes that

@@ -1,0 +1,354 @@
+defmodule ExAgent.Run.Handoff do
+  @moduledoc false
+
+  alias ExAgent.{ExecutionScope, Handoff, Model, ModelProfile, Retention, Run}
+  alias ExAgent.Message.{Part, Request, Response, Transcript}
+  alias ExAgent.Run.{Capabilities, Config}
+  alias ExAgent.Tool.{Content, Identity}
+
+  # The current model and its hooks see only this phase's history. Keep the
+  # confirmed prefix for the host, with no duplicate synthetic seed in Result.
+  defstruct [:prefix, :origin_index, :history_limit, :origin_model]
+
+  def check_durable(%ExAgent{handoffs: [_ | _]}),
+    do: {:error, {:unsupported, :continuation_handoff}}
+
+  def check_durable(%ExAgent{tools: tools}) do
+    Enum.reduce_while(tools, :ok, fn
+      %{delegation: %ExAgent.Continuation.Delegation{delegate: %ExAgent{} = agent}}, :ok ->
+        case check_durable(agent) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+
+      _, :ok ->
+        {:cont, :ok}
+    end)
+  end
+
+  def destination(%{prepared_tools: tools, agent: agent}, name) do
+    if is_map_key(tools, name), do: Enum.find(agent.handoffs, &(Handoff.tool_name(&1) == name))
+  end
+
+  def conflict?(%{agent: %{handoffs: []}}, _calls), do: false
+
+  def conflict?(state, calls),
+    do: Enum.count_until(calls, &destination(state, &1.tool_name), 2) == 2
+
+  def incomplete?(state, finish, calls) when finish not in [:stop, :tool_calls],
+    do: Enum.any?(calls, &destination(state, &1.tool_name))
+
+  def incomplete?(_state, _finish, _calls), do: false
+
+  def capture(
+        %Handoff{id: id},
+        call,
+        {%Part.ToolReturn{status: :succeeded, payload_omitted: nil}, false, nil} = outcome
+      ) do
+    note = Map.get(call.args, "note", Map.get(call.args, :note, ""))
+    {outcome, {id, note, call.tool_call_id}}
+  end
+
+  def capture(_destination, _call, outcome), do: outcome
+
+  def outcome({outcome, _transfer}), do: outcome
+  def outcome(outcome), do: outcome
+
+  def transfer({_outcome, transfer}), do: transfer
+  def transfer(_outcome), do: nil
+
+  def retain({outcome, transfer}, limit),
+    do: {Retention.tool_outcome(outcome, limit), transfer}
+
+  def retain(outcome, limit), do: Retention.tool_outcome(outcome, limit)
+
+  # A fresh turn starts on the configured agent. When opting into handoffs,
+  # send older turns as text so another provider's signed replies never get
+  # replayed on that agent. The original history is still returned to the host.
+  def prepare_history(
+        %{agent: %{handoffs: catalog}, on_handoff: route, first_new_message_index: count} = state
+      )
+      when count > 0 and (catalog != [] or not is_nil(route)) do
+    {prefix, current} = Enum.split(state.messages, count)
+    presentation = presentation(state, prefix)
+    limit = remaining(presentation)
+    text = transcript(prefix, min(65_536, max(0, div(limit, 2))))
+    seed = seed(state.agent, text, state.run_id)
+
+    with :ok <- Retention.check([seed | current], limit, :projection) do
+      {:ok, set_history(state, presentation, limit, [seed | current])}
+    end
+  end
+
+  def prepare_history(state), do: {:ok, state}
+
+  def continue(state, nil, _returns) do
+    Run.finish_step(state, :continued)
+    {:next_step, state}
+  end
+
+  def continue(state, {id, note, call_id}, returns) do
+    target = Enum.find(state.agent.handoffs, &(&1.id == id))
+
+    data = %{
+      from: state.handoff_target,
+      to: id,
+      call_ref: Identity.call_ref(state.run_id, call_id)
+    }
+
+    with :ok <- supported(state),
+         :ok <- available_step(state),
+         :ok <- ExAgent.RunStream.check_cancellation(),
+         :ok <- ExecutionScope.check_request(state.execution_scope),
+         {:ok, next, guards} <- successor(state, target, note, returns),
+         :ok <- ExecutionScope.restrict_usage(next.execution_scope, next.usage_limits),
+         :ok <- ExecutionScope.check_request(next.execution_scope),
+         :ok <- authorize_host(state, target, data) do
+      Run.finish_step(state, :continued)
+      Run.emit(state, :run_handoff, data)
+
+      case Capabilities.check_guardrails(%{next | guardrails: guards}, :input, next.prompt) do
+        :ok -> {:handoff, next}
+        {:error, reason} -> Run.fail(next, reason)
+      end
+    else
+      {:error, reason} -> Run.fail(state, reason)
+    end
+  end
+
+  defp supported(%{continuation: nil, execution_scope: scope}) do
+    if ExecutionScope.durable?(scope),
+      do: {:error, {:unsupported, :continuation_handoff}},
+      else: :ok
+  end
+
+  defp supported(_), do: {:error, {:unsupported, :continuation_handoff}}
+
+  defp available_step(%{run_step: step, max_steps: limit}) when step >= limit,
+    do: {:error, {:max_steps_exceeded, limit}}
+
+  defp available_step(_state), do: :ok
+
+  defp authorize_host(%{on_handoff: nil}, _target, _data), do: :ok
+
+  defp authorize_host(state, target, data),
+    do: state.on_handoff.(target, Map.put(data, :run_id, state.run_id))
+
+  defp successor(state, target, note, returns) do
+    agent = Config.definition!(target.agent)
+    guards = Capabilities.guardrails!(agent.capabilities)
+    prefix = messages(state)
+    presentation = presentation(state, prefix)
+    presentation = %{presentation | origin_model: presentation.origin_model || state.model}
+    limit = min(remaining(presentation), min(state.max_history_bytes, agent.max_history_bytes))
+    payload = min(state.max_payload_bytes, agent.max_payload_bytes)
+    view_limit = min(target.max_history_bytes, min(payload, max(0, div(limit, 2))))
+    view = view(state, target, agent.model, note, returns, view_limit)
+    seed = seed(agent, view, state.run_id)
+
+    with :ok <- Retention.check([seed], limit, :projection),
+         :ok <- Retention.check(view, view_limit, :projection) do
+      # All output validators still apply. The active agent supplies the schema
+      # and runs its own validators before the previous phases' policies.
+      max_steps = min(state.max_steps, state.run_step + agent.max_steps)
+
+      on_max_steps =
+        if max_steps == state.max_steps and state.agent.on_max_steps == :final,
+          do: :final,
+          else: agent.on_max_steps
+
+      agent = %{
+        agent
+        | output_validators: agent.output_validators ++ state.agent.output_validators,
+          on_max_steps: on_max_steps
+      }
+
+      next = %{
+        state
+        | agent: agent,
+          model: agent.model,
+          prompt: view,
+          settings: agent.model_settings,
+          base_settings: agent.model_settings,
+          usage_limits: agent.usage_limits,
+          tool_timeout: agent.tool_timeout,
+          max_steps: max_steps,
+          max_payload_bytes: payload,
+          capabilities: agent.capabilities,
+          capability_instructions: nil,
+          guardrails: state.guardrails ++ guards,
+          tool_guardrail_stop: nil,
+          model_request: nil,
+          model_request_id: nil,
+          request_messages: nil,
+          prepared_output: nil,
+          pending_response: nil,
+          output_name: nil,
+          output_retries_used: 0,
+          tool_retries: %{},
+          handoff_target: target.id
+      }
+
+      {:ok, set_history(next, presentation, limit, [seed]), guards}
+    end
+  end
+
+  defp presentation(%{handoff_history: nil} = state, prefix) do
+    %__MODULE__{
+      prefix: prefix,
+      origin_index: state.first_new_message_index,
+      history_limit: state.max_history_bytes
+    }
+  end
+
+  defp presentation(state, prefix), do: %{state.handoff_history | prefix: prefix}
+
+  defp remaining(presentation),
+    do: max(0, presentation.history_limit - Retention.history_bytes(presentation.prefix))
+
+  defp set_history(state, presentation, limit, messages) do
+    %{
+      state
+      | handoff_history: presentation,
+        max_history_bytes: limit,
+        messages: messages,
+        first_new_message_index: 1
+    }
+  end
+
+  defp seed(agent, view, run_id) do
+    %Request{
+      run_id: run_id,
+      parts: Config.static_instructions(agent.instructions) ++ [%Part.User{content: view}]
+    }
+  end
+
+  def messages(%{handoff_history: nil, messages: messages}), do: messages
+  def messages(state), do: state.handoff_history.prefix ++ tl(state.messages)
+
+  def origin_index(%{handoff_history: nil} = state), do: state.first_new_message_index
+  def origin_index(state), do: state.handoff_history.origin_index
+
+  def history_limit(%{handoff_history: nil} = state), do: state.max_history_bytes
+  def history_limit(state), do: state.handoff_history.history_limit
+
+  def model(%{handoff_history: %{origin_model: %_{} = model}}), do: model
+  def model(state), do: state.model
+
+  # Hook projections can change the destination model. Check the actual model
+  # before sending any attachments handed over to this phase.
+  def check_images(%{handoff_target: nil}, _messages, _model), do: :ok
+
+  def check_images(_state, messages, model) do
+    if supports_images?(model) or not contains_user_image?(messages),
+      do: :ok,
+      else: {:error, {:unsupported, :handoff_image_input}}
+  end
+
+  defp view(state, target, model, note, returns, limit) do
+    images =
+      if target.share_images and supports_images?(model),
+        do:
+          take_images(latest_user_images(state.messages) ++ tool_images(returns), div(limit, 2)),
+        else: []
+
+    text_bytes =
+      case images do
+        [] -> limit - Retention.bytes("")
+        _ -> limit - Retention.bytes([%{"type" => "text", "text" => ""} | images])
+      end
+
+    note =
+      if note == "",
+        do: "",
+        else: "\n\nTransfer note: " <> String.byte_slice(note, 0, max(0, div(text_bytes, 4)))
+
+    history = transcript(state.messages, max(0, text_bytes - byte_size(note)))
+    text = String.byte_slice(history <> note, 0, max(0, text_bytes))
+
+    if images == [], do: text, else: [%{"type" => "text", "text" => text} | images]
+  end
+
+  defp transcript(_messages, 0), do: ""
+
+  defp transcript(messages, limit) do
+    messages
+    |> Enum.map(fn
+      %Response{} = response ->
+        %{response | parts: Enum.reject(response.parts, &is_struct(&1, Part.ToolCall))}
+
+      %Request{parts: parts} = request ->
+        %{request | parts: Enum.map(parts, &transcript_part/1)}
+    end)
+    |> Transcript.render(max(256, limit))
+    |> String.replace_invalid()
+    |> String.byte_slice(0, limit)
+  end
+
+  defp transcript_part(%Part.ToolReturn{content: %Content{parts: parts} = value} = part) do
+    text = for %{"type" => "text", "text" => text} <- parts, do: text
+    %{part | content: Enum.join(text ++ [Content.preview(value)], "\n")}
+  end
+
+  defp transcript_part(part), do: part
+
+  defp latest_user_images(messages) do
+    user =
+      messages
+      |> Enum.reverse()
+      |> Enum.find_value(fn
+        %Request{parts: parts} -> Enum.find(Enum.reverse(parts), &Part.turn_input?/1)
+        _ -> nil
+      end)
+
+    case user do
+      %Part.User{content: items} when is_list(items) -> Enum.filter(items, &image?/1)
+      _ -> []
+    end
+  end
+
+  defp contains_user_image?(messages) do
+    Enum.any?(messages, fn
+      %Request{parts: parts} ->
+        Enum.any?(parts, fn
+          %Part.User{content: items} when is_list(items) -> Enum.any?(items, &image?/1)
+          _ -> false
+        end)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp tool_images(returns) do
+    for %Part.ToolReturn{
+          status: :succeeded,
+          payload_omitted: nil,
+          content: %Content{parts: parts}
+        } <-
+          returns,
+        image <- parts,
+        image?(image),
+        do: image
+  end
+
+  defp image?(%{"type" => type}), do: type in ["image", "image_url"]
+  defp image?(%{type: type}), do: type in [:image, :image_url, "image", "image_url"]
+  defp image?(_), do: false
+
+  defp take_images(images, budget) do
+    {selected, _remaining} =
+      Enum.reduce(images, {[], budget}, fn image, {selected, remaining} ->
+        size = Retention.bytes(image)
+
+        if size <= remaining,
+          do: {[image | selected], remaining - size},
+          else: {selected, remaining}
+      end)
+
+    Enum.reverse(selected)
+  end
+
+  defp supports_images?(model),
+    do: match?(%ModelProfile{supports_image_input: true}, Model.profile(model))
+end

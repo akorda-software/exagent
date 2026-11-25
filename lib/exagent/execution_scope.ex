@@ -104,6 +104,12 @@ defmodule ExAgent.ExecutionScope do
   def check_request(scope), do: call(scope.pid, {:request_check, scope.token})
 
   @doc false
+  def restrict_usage(_scope, nil), do: :ok
+
+  def restrict_usage(scope, %UsageLimits{} = limits),
+    do: call(scope.pid, {:restrict_usage, scope.token, limits})
+
+  @doc false
   def independent_model_options(scope, opts) do
     with :ok <- call(scope.pid, {:check_independent_model, scope.token}) do
       opts = if scope.fixture, do: Keyword.put(opts, :fixture, scope.fixture), else: opts
@@ -448,13 +454,32 @@ defmodule ExAgent.ExecutionScope do
   def handle_call({:request_check, token}, _, state),
     do: {:reply, admission_check(state, token), state}
 
+  def handle_call({:restrict_usage, token, limits}, {owner, _}, %{durable: false} = state) do
+    case active_node(state, token) do
+      {:ok, %{owner: ^owner} = node} ->
+        limits = Enum.uniq([limits | node[:handoff_limits] || []])
+        {:reply, :ok, put_in(state.nodes[token][:handoff_limits], limits)}
+
+      {:error, _} = error ->
+        {:reply, error, state}
+
+      _ ->
+        {:reply, {:error, :invalid_execution_scope}, state}
+    end
+  end
+
+  def handle_call({:restrict_usage, _, _}, _, state),
+    do: {:reply, {:error, {:unsupported, :continuation_handoff}}, state}
+
   def handle_call({:check_independent_model, token}, _, state) do
     reply =
       with {:ok, node} <- effect_node(state, token) do
-        check_ancestors(state, node, fn %{limits: limits, max_concurrent: max_concurrent} ->
-          if limits.request_limit || UsageLimits.metric_limits?(limits) || max_concurrent,
-            do: {:error, :continuation_child_descriptor_required},
-            else: :ok
+        check_ancestors(state, node, fn ancestor ->
+          if bounded_requests?(ancestor) ||
+               Enum.any?(limit_policies(ancestor), &UsageLimits.metric_limits?/1) ||
+               ancestor.max_concurrent,
+             do: {:error, :continuation_child_descriptor_required},
+             else: :ok
         end)
       end
 
@@ -473,8 +498,8 @@ defmodule ExAgent.ExecutionScope do
              estimator: ancestor.estimator,
              model_id: ancestor.estimator_model_id,
              limits: ancestor.limits,
-             bounded:
-               Enum.any?(ancestor.ancestors, &(state.nodes[&1].limits.request_limit != nil))
+             handoff_limits: ancestor[:handoff_limits],
+             bounded: Enum.any?(ancestor.ancestors, &bounded_requests?(state.nodes[&1]))
            }
          end)}
       end
@@ -540,7 +565,7 @@ defmodule ExAgent.ExecutionScope do
          :ok <- resource_check(state, node),
          :ok <-
            check_ancestors(state, node, fn ancestor ->
-             UsageLimits.check_tool_calls(ancestor.limits, ancestor.tools, count)
+             check_limits(ancestor, &UsageLimits.check_tool_calls(&1, ancestor.tools, count))
            end) do
       state =
         Enum.reduce(node.ancestors, state, fn ancestor, state ->
@@ -566,11 +591,13 @@ defmodule ExAgent.ExecutionScope do
            %{token: ^token} <- Map.get(state.operations, id),
            :ok <- resource_check(state, node) do
         check_ancestors(state, node, fn ancestor ->
-          with :ok <- UsageLimits.check_tool_calls(ancestor.limits, ancestor.tools, 0) do
-            if ancestor.limits.request_limit && ancestor.requests > ancestor.limits.request_limit,
-              do: {:error, {:usage_limit_exceeded, :requests, ancestor.requests}},
-              else: :ok
-          end
+          check_limits(ancestor, fn limits ->
+            with :ok <- UsageLimits.check_tool_calls(limits, ancestor.tools, 0) do
+              if limits.request_limit && ancestor.requests > limits.request_limit,
+                do: {:error, {:usage_limit_exceeded, :requests, ancestor.requests}},
+                else: :ok
+            end
+          end)
         end)
       else
         {:error, _} = error -> error
@@ -590,7 +617,9 @@ defmodule ExAgent.ExecutionScope do
           {:reply, :ok, state}
 
         nil ->
-          case check_ancestors(state, node, &UsageLimits.check_tool_calls(&1.limits, &1.tools, 1)) do
+          case check_ancestors(state, node, fn ancestor ->
+                 check_limits(ancestor, &UsageLimits.check_tool_calls(&1, ancestor.tools, 1))
+               end) do
             :ok ->
               state =
                 Enum.reduce(node.ancestors, state, fn ancestor, acc ->
@@ -1105,13 +1134,16 @@ defmodule ExAgent.ExecutionScope do
       check_ancestors(state, node, fn ancestor ->
         total = totals(state, ancestor.token)
 
-        with :ok <- Retention.usage_error(total.usage),
-             :ok <-
-               if(ancestor.requests == 0,
-                 do: :ok,
-                 else: UsageLimits.check_accounting(ancestor.limits, total.usage)
-               ) do
-          UsageLimits.check_ledger_request(ancestor.limits, total.usage, ancestor.requests)
+        with :ok <- Retention.usage_error(total.usage) do
+          check_limits(ancestor, fn limits ->
+            with :ok <-
+                   if(ancestor.requests == 0,
+                     do: :ok,
+                     else: UsageLimits.check_accounting(limits, total.usage)
+                   ) do
+              UsageLimits.check_ledger_request(limits, total.usage, ancestor.requests)
+            end
+          end)
         end
       end)
     end
@@ -1130,9 +1162,24 @@ defmodule ExAgent.ExecutionScope do
     check_ancestors(state, node, fn ancestor ->
       total = totals(state, ancestor.token, exclude)
 
-      with :ok <- Retention.usage_error(total.usage),
-           :ok <- UsageLimits.check_accounting(ancestor.limits, total.usage) do
-        UsageLimits.check_ledger_request(%{ancestor.limits | request_limit: nil}, total.usage, 0)
+      with :ok <- Retention.usage_error(total.usage) do
+        check_limits(ancestor, fn limits ->
+          with :ok <- UsageLimits.check_accounting(limits, total.usage) do
+            UsageLimits.check_ledger_request(%{limits | request_limit: nil}, total.usage, 0)
+          end
+        end)
+      end
+    end)
+  end
+
+  defp limit_policies(node), do: [node.limits | node[:handoff_limits] || []]
+  defp bounded_requests?(node), do: Enum.any?(limit_policies(node), &(&1.request_limit != nil))
+
+  defp check_limits(node, check) do
+    Enum.reduce_while(limit_policies(node), :ok, fn limits, :ok ->
+      case check.(limits) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
       end
     end)
   end
@@ -1329,12 +1376,12 @@ defmodule ExAgent.ExecutionScope do
 
             {:error, reason} ->
               {Usage.with_cost(usage, nil, source),
-               if(descriptor.limits.accounting == :strict, do: reason)}
+               if(Enum.any?(limit_policies(descriptor), &(&1.accounting == :strict)), do: reason)}
           end
 
         current_error =
           current_error ||
-            case UsageLimits.check_accounting(descriptor.limits, qualified) do
+            case check_limits(descriptor, &UsageLimits.check_accounting(&1, qualified)) do
               :ok -> nil
               {:error, reason} -> reason
             end
@@ -1353,36 +1400,41 @@ defmodule ExAgent.ExecutionScope do
 
   defp accounting_preflight(descriptors, model) do
     Enum.reduce_while(descriptors, :ok, fn descriptor, :ok ->
-      limits = descriptor.limits
-
-      cond do
-        not UsageLimits.metric_limits?(limits) ->
-          {:cont, :ok}
-
-        limits.accounting == :estimated and not descriptor.bounded ->
-          {:halt, {:error, :estimated_accounting_requires_request_limit}}
-
-        limits.accounting == :strict and
-            Model.profile(model).accounting_quality in [:normalized, :estimated] ->
-          only =
-            if Model.profile(model).accounting_quality == :estimated,
-              do: :estimated_only,
-              else: :normalized_only
-
-          {:halt, {:error, {:accounting_unavailable, hd(UsageLimits.dimensions(limits)), only}}}
-
-        limits.accounting == :strict and limits.max_budget_cents != nil and
-            descriptor.estimator == nil ->
-          {:halt, {:error, :cost_estimator_required}}
-
-        limits.accounting == :strict and limits.max_budget_cents != nil and
-          is_function(descriptor.estimator, 1) and descriptor.model_id != identity(model) ->
-          {:halt, {:error, :cost_estimator_required}}
-
-        true ->
-          {:cont, :ok}
+      case check_limits(descriptor, &accounting_preflight(&1, descriptor, model)) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
       end
     end)
+  end
+
+  defp accounting_preflight(limits, descriptor, model) do
+    cond do
+      not UsageLimits.metric_limits?(limits) ->
+        :ok
+
+      limits.accounting == :estimated and not descriptor.bounded ->
+        {:error, :estimated_accounting_requires_request_limit}
+
+      limits.accounting == :strict and
+          Model.profile(model).accounting_quality in [:normalized, :estimated] ->
+        only =
+          if Model.profile(model).accounting_quality == :estimated,
+            do: :estimated_only,
+            else: :normalized_only
+
+        {:error, {:accounting_unavailable, hd(UsageLimits.dimensions(limits)), only}}
+
+      limits.accounting == :strict and limits.max_budget_cents != nil and
+          descriptor.estimator == nil ->
+        {:error, :cost_estimator_required}
+
+      limits.accounting == :strict and limits.max_budget_cents != nil and
+        is_function(descriptor.estimator, 1) and descriptor.model_id != identity(model) ->
+        {:error, :cost_estimator_required}
+
+      true ->
+        :ok
+    end
   end
 
   defp priced_usage(%{restored_usage: usage}, _token), do: usage
@@ -1425,7 +1477,7 @@ defmodule ExAgent.ExecutionScope do
           complete? and cost_evidence?(descriptor, usage)
         )
 
-      case UsageLimits.check_accounting(descriptor.limits, qualified) do
+      case check_limits(descriptor, &UsageLimits.check_accounting(&1, qualified)) do
         :ok -> {:cont, :ok}
         error -> {:halt, error}
       end
@@ -1491,7 +1543,7 @@ defmodule ExAgent.ExecutionScope do
             guardian: nil
         }
 
-        state = put_in(state.nodes[token], Map.delete(closed, :working_table))
+        state = put_in(state.nodes[token], Map.drop(closed, [:working_table, :handoff_limits]))
 
         Enum.reduce(node.open, state, fn id, state ->
           operation = Map.fetch!(state.operations, id)

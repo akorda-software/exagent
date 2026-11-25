@@ -51,6 +51,7 @@ defmodule ExAgent.Continuation.Delegation do
   def resolve(%__MODULE__{} = descriptor, context, args) do
     with {:ok, _} <- descriptor_data(descriptor),
          %ExAgent{} = agent <- agent(descriptor.delegate, context, args),
+         :ok <- ExAgent.Run.Handoff.check_durable(agent),
          :ok <- check_agent_overflow(agent),
          %ExAgent{} <- ExAgent.Run.Config.leaf_definition!(agent),
          :ok <- guardrail_boundary(agent, :agent_continuation_delegate),
@@ -98,6 +99,7 @@ defmodule ExAgent.Continuation.Delegation do
          true <- catalog?([entry]),
          {:ok, %ExAgent{} = agent, opts, %{model_codec: codec} = codecs} <-
            entry.load.(context, args),
+         :ok <- ExAgent.Run.Handoff.check_durable(agent),
          :ok <- check_loaded_projection(agent),
          %ExAgent{} <- ExAgent.Run.Config.leaf_definition!(agent),
          :ok <- ExAgent.Run.Output.structural_mode(agent),

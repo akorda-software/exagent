@@ -257,6 +257,11 @@ defmodule ExAgent.Run.Restore do
   end
 
   defp continuation_model_preflight_with_outputs(state, preflight \\ &model_preflight/4) do
+    with :ok <- ExAgent.Run.Handoff.check_durable(state.agent),
+         do: preflight_outputs(state, preflight)
+  end
+
+  defp preflight_outputs(state, preflight) do
     {mode, outputs, allow_text, object} = Output.output_config(state.agent)
 
     tools =

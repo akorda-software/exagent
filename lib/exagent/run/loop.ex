@@ -8,7 +8,7 @@ defmodule ExAgent.Run.Loop do
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
-  alias ExAgent.Run.{Capabilities, ModelRequest, Output, Restore, Result, ToolBatch}
+  alias ExAgent.Run.{Capabilities, Handoff, ModelRequest, Output, Restore, Result, ToolBatch}
   require Model
 
   @final_step_instruction "The step limit has been reached and tools can no longer be called. " <>
@@ -34,6 +34,9 @@ defmodule ExAgent.Run.Loop do
   def prepare_run(state) do
     admission =
       cond do
+        state.continuation && state.agent.handoffs != [] ->
+          {:error, {:unsupported, :continuation_handoff}}
+
         state.continuation && state.agent.context_overflow ->
           reason =
             if state.continuation_version in [10, 11],
@@ -49,12 +52,12 @@ defmodule ExAgent.Run.Loop do
           :ok
       end
 
-    case admission do
-      :ok ->
-        Retention.with_history_cache(state.messages, fn ->
-          state |> prepare_inventory() |> advance()
-        end)
-
+    with :ok <- admission,
+         {:ok, state} <- Handoff.prepare_history(state) do
+      Retention.with_history_cache(state.messages, fn ->
+        state |> prepare_inventory() |> advance()
+      end)
+    else
       {:error, reason} ->
         Run.fail(state, reason)
     end
@@ -62,8 +65,9 @@ defmodule ExAgent.Run.Loop do
 
   defp prepare_inventory(state) do
     {mode, outputs, allow_text, object} = Output.output_config(state.agent)
+    declared = state.agent.tools ++ ExAgent.Handoff.tools(state.agent.handoffs)
 
-    case prepare_agent_tools(state.agent.tools, outputs) do
+    case prepare_agent_tools(declared, outputs) do
       {:ok, all} ->
         selected? = state.continuation_frame && state.run_step > 0
         tools = if selected?, do: state.prepared_tools, else: all
@@ -72,7 +76,7 @@ defmodule ExAgent.Run.Loop do
           function_tools:
             if(selected?,
               do: Map.values(tools),
-              else: Enum.map(state.agent.tools, &Map.fetch!(all, &1.name))
+              else: Enum.map(declared, &Map.fetch!(all, &1.name))
             ),
           output_tools: outputs,
           output_functions: Output.output_functions(state.agent),
@@ -87,7 +91,7 @@ defmodule ExAgent.Run.Loop do
           state
           | params: params,
             prepared_tools: tools,
-            inventory: Enum.map(state.agent.tools, &Map.fetch!(all, &1.name))
+            inventory: Enum.map(declared, &Map.fetch!(all, &1.name))
         }
 
         case {state.continuation_frame, state.continuation_retry} do
@@ -133,6 +137,7 @@ defmodule ExAgent.Run.Loop do
   # Return from the request's try/after and protection frames before the next
   # step. Otherwise each frame roots its previous model, projection and history.
   defp advance({:next_step, state}), do: state |> drive() |> advance()
+  defp advance({:handoff, state}), do: state |> prepare_inventory() |> advance()
   defp advance(terminal), do: terminal
 
   defp drive(%Run{run_step: step, max_steps: max} = state) when step >= max,
@@ -248,7 +253,8 @@ defmodule ExAgent.Run.Loop do
   defp apply_request(state, request) do
     projection = if request.messages === state.messages, do: nil, else: request.messages
 
-    with :ok <- Retention.check(projection || [], state.max_history_bytes, :projection) do
+    with :ok <- Retention.check(projection || [], state.max_history_bytes, :projection),
+         :ok <- Handoff.check_images(state, request.messages, request.model) do
       {:ok,
        %{
          state
@@ -416,6 +422,10 @@ defmodule ExAgent.Run.Loop do
     text = Response.text(response)
 
     cond do
+      # A historical nil terminal restored from a journal never starts a handoff.
+      Handoff.incomplete?(state, response.finish_reason, tool_calls) ->
+        Run.fail_before_tools(state, tool_calls, {:incomplete_response, response.finish_reason})
+
       tool_calls != [] ->
         ToolBatch.handle_tool_calls(tool_calls, state)
 

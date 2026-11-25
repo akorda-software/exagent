@@ -17,6 +17,7 @@ defmodule ExAgent do
             output: :text,
             output_mode: :tool,
             tools: [],
+            handoffs: [],
             model_settings: %ModelSettings{},
             output_retries: 1,
             tool_timeout: 30_000,
@@ -48,6 +49,7 @@ defmodule ExAgent do
           output: output_type(),
           output_mode: :tool | :native | :prompted,
           tools: [Tool.t()],
+          handoffs: [ExAgent.Handoff.t()],
           model_settings: ModelSettings.t(),
           output_retries: non_neg_integer(),
           tool_timeout: pos_integer(),
@@ -69,7 +71,7 @@ defmodule ExAgent do
   @agent_options ~w(model instructions output output_mode tools model_settings
                     output_retries tool_timeout max_steps on_max_steps max_payload_bytes
                     max_history_bytes usage_limits capabilities output_validators name
-                    observability skills rate_limiter context_overflow)a
+                    observability skills rate_limiter context_overflow handoffs)a
   # -------------------------------------------------------------------------
   # Construction
   # -------------------------------------------------------------------------
@@ -117,6 +119,10 @@ defmodule ExAgent do
 
   `:rate_limiter` names a host-supervised local `ExAgent.RateLimiter` shared
   across runs and inherited by delegated agents.
+
+  `:handoffs` is a list of `ExAgent.Handoff` destinations for volatile turns.
+  A generated transfer tool lets the current model ask a specialist to
+  finish the turn under the same execution scope.
 
   `:context_overflow` accepts `{compactor, options}` for one recovery projection
   per live run after a provider rejects its input size. The default is `nil`.
@@ -184,6 +190,7 @@ defmodule ExAgent do
       output: Keyword.get(opts, :output, defaults.output),
       output_mode: Keyword.get(opts, :output_mode, defaults.output_mode),
       tools: ExAgent.Run.Capabilities.inventory!(Keyword.get(opts, :tools, []), capabilities),
+      handoffs: Keyword.get(opts, :handoffs, []),
       model_settings:
         ModelSettings.merge(
           ExAgent.Run.Capabilities.settings!(capabilities),
@@ -213,7 +220,12 @@ defmodule ExAgent do
   defp check_model_profile!(%{model: %ExAgent.Models.ReqLLM{} = model} = agent) do
     native = if agent.output, do: agent.output_mode
 
-    ExAgent.Models.ReqLLM.check_definition!(model, agent.tools != [], native, agent.output)
+    ExAgent.Models.ReqLLM.check_definition!(
+      model,
+      agent.tools != [] or agent.handoffs != [],
+      native,
+      agent.output
+    )
   end
 
   defp check_model_profile!(
@@ -510,6 +522,7 @@ defmodule ExAgent do
   | `:run_started` | `run_id`, `root_run_id`, `parent_run_id`, `attempt_id` |
   | `:run_step_started` | `step` |
   | `:steering_applied` | `step`, `correction_id` (the caller's receipt) |
+  | `:run_handoff` | `step`, `from`, `to`, `call_ref` (destination identity and opaque call reference) |
   | `:text_delta`, `:thinking_delta` | `step`, `text` (provisional, every request) |
   | `:tool_call_delta` | `step`, `index`, `tool`, `fragment` (only with `tool_call_deltas: true`) |
   | `:output_partial` | `step`, `output` (provisional string-keyed map or Ecto struct with completed fields) |

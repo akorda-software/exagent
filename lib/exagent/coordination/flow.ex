@@ -171,7 +171,8 @@ defmodule ExAgent.Coordination.Flow do
   @spec run(t(), term(), keyword()) ::
           {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def run(definition, input, opts \\ []) do
-    with :ok <- Composition.check_overflow(definition),
+    with :ok <- Composition.check_handoffs(definition),
+         :ok <- Composition.check_overflow(definition),
          identity = binding(definition),
          :ok <- Composition.run_options(definition, opts),
          {:ok, config} <- Composition.run_config(definition, identity, opts[:continuation]),
@@ -213,7 +214,8 @@ defmodule ExAgent.Coordination.Flow do
   @spec resume(t(), ExAgent.Continuation.continuation_reference(), keyword()) ::
           {:ok, ExAgent.Coordination.result()} | {:error, RunError.t()}
   def resume(definition, reference, opts \\ []) do
-    with :ok <- Composition.check_overflow(definition),
+    with :ok <- Composition.check_handoffs(definition),
+         :ok <- Composition.check_overflow(definition),
          identity = binding(definition),
          :ok <- Composition.run_options(definition, opts),
          {:ok, config} <- Composition.run_config(definition, identity, opts[:continuation]),

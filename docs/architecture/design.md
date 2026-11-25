@@ -1443,7 +1443,9 @@ durables definidos por el host (`Composition`, `Flow`), lanzar trabajo volátil 
 del run (`Jobs`) y medir la calidad de un agente sobre casos repetibles (`Eval`).
 
 **Módulos.**
-- `ExAgent.Coordination`: `delegation_tool/2` (agente como tool). La transferencia de turno es `Session.handoff/3`.
+- `ExAgent.Coordination`: `delegation_tool/2` (agente como tool).
+- `ExAgent.Handoff`: destinos que un modelo puede pedir para terminar un turno.
+  `Session.handoff/3` cambia el actor por orden del host.
 - `ExAgent.Coordination.Composition`: secuencia durable fail-fast (`new/1`, `binding/1`, `validate_binding/2`, `run/3`, `resume/3`).
 - `ExAgent.Coordination.Flow`: router (`kind: :router`) o paralelo plano (`kind: :parallel`) durable (`new/1`, `binding/1`, `run/3`, `resume/3`).
 - `Coordination.WorkflowBinding` (interno) valida las identidades persistidas que leen `Continuation.Frame` y `Continuation.StructuralSnapshot`; el host aporta la definición ejecutable.
@@ -1452,6 +1454,21 @@ del run (`Jobs`) y medir la calidad de un agente sobre casos repetibles (`Eval`)
 - Internos relacionados: `Continuation.Delegation` (descriptor durable y catálogo), `Continuation.Writer/CompositionRestore/Worker`, `ExAgent.Judge` (veredicto del revisor), `Message.Transcript`.
 
 **Contrato público.**
+
+*Traspaso solicitado por el modelo.* `ExAgent.new(handoffs: [...])` publica
+una tool `transfer_to_<id>` por entrada de `Handoff.new/1`. Los permisos,
+la revisión de argumentos y los guardrails de tool pasan por la admisión
+normal. El sucesor empieza al cerrar el lote sin fallo fatal. Dos solicitudes
+de traspaso en el mismo lote lo rechazan antes de los efectos. El run
+conserva su identificador, plazo, políticas y ledger. Los límites del
+destino añaden restricciones al mismo ledger. El especialista recibe una
+vista acotada de texto y, por opt-in de la entrada y capacidad del modelo,
+imágenes del último input y del lote. La vista omite firmas, razonamiento
+y argumentos de tools. El host conserva el historial nativo. `run/3`,
+stream y Server producen la salida del especialista. En `Session.chat/4`,
+el destino debe coincidir con una definición del roster volátil y pasar
+la política de turnos. Los eventos específicos llevan solo identidad.
+C7 rechaza el catálogo antes de emitir una petición del agente afectado.
 
 *Delegación.* `delegation_tool(delegate, opts)`; `delegate` es `%ExAgent{}` o un builder
 `(ctx, args -> %ExAgent{})`. Opciones: `:name` (`"delegate"`), `:description`, `:max_retries`
@@ -1899,6 +1916,36 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Un hook del loop observa intentos antes del acuse de Server y Session. Un cast por terminal acumula mensajes si se detiene el dueño. Una plaza ETS y una clave atómicas limitan la admisión.
 - **Impacto y migración.** Integración optativa. El host ofrece resultados de su ruta de confirmación. La autorización de texto se da por oferta. Con Jobs, la caducidad de admisión forma parte de la configuración versionada.
 - **Evidencia.** `eval_online_test.exs` prueba los cuatro orígenes, saturación, presupuesto y exportación OTLP/HTTP por loopback. `eval_online_durable_test.exs` prueba recuperación sin otro intento de juez sobre PostgreSQL 17.4. La receta se ejecuta desde el Markdown.
+
+### 2026-11-25 — Traspaso solicitado por el modelo
+
+- **Problema.** La delegación entrega el resultado al agente padre. Un
+  traspaso de Session solo podía iniciarlo el host. El modelo de entrada
+  no podía elegir qué especialista respondería directamente.
+- **Decisión.** Declarar destinos del host y publicar tools de transferencia
+  sujetas a permisos y guardrails. Aplicar una sola transferencia al cerrar
+  el lote, con un historial portable y un único ledger, plazo e identidad
+  de run. Mantener las firmas de cada fase en la historia del host.
+- **Alternativas.** El SDK de OpenAI también publica una tool por destino.
+  Admite esquemas y callbacks propios, y por defecto entrega el historial
+  previo al especialista salvo filtrado del host. ExAgent fija el esquema y
+  proyecta el contexto en el núcleo, porque el cambio de proveedor y los
+  adjuntos requieren un límite y una autorización comunes. La tool generada
+  usa la misma admisión que las tools del host. [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/handoffs/)
+- **Alternativas.** Google ADK permite `transfer_to_agent` según la
+  jerarquía y desde las acciones de una tool. ExAgent exige una arista
+  declarada para que los permisos puedan nombrar cada destino y para que
+  el resultado del lote preceda a la transferencia. En Session se aplica
+  también la política del actor. [Google ADK](https://adk.dev/agents/custom-agents/#llm-delegation-and-agent-transfer) ·
+  [Acciones de tools](https://adk.dev/tools-custom/#controlling-agent-flow)
+- **Impacto y migración.** Opción aditiva, eventos y campo terminal
+  `handoff_target`. C7 requiere una transición persistida ligada a destino,
+  argumentos autorizados y resultados confirmados. Hasta entonces devuelve
+  `{:unsupported, :continuation_handoff}`. Se conservan los formatos
+  publicados. Detalle en la [migración](../guides/migration.md#conversation-lifecycle).
+- **Evidencia.** `handoff_test.exs` cubre decisiones, efectos inciertos,
+  límites, imágenes, stock ReqLLM por HTTP local y superficies públicas.
+  Ejemplo offline `examples/model_handoff.exs`.
 
 ### 2026-11-25 — Entrega por demanda y recuperación del chat
 

@@ -19,12 +19,66 @@ agents does not require a fixed researcher, worker and reviewer pipeline.
 | Pattern | Public entry | Use when |
 |---|---|---|
 | A helper exposed as a parent tool | `Coordination.delegation_tool/2` | The parent decides when to call a specialist. |
+| A specialist finishes the user's turn | `ExAgent.Handoff` | The current model chooses a destination from a host catalog. |
 | Several participants taking turns | `Session` and a `TurnPolicy` | Shared state needs one writer and explicit turn ownership. |
 | A resumable sequence | `Coordination.Composition` | Completed steps must survive a pause or restart. |
 | A selected branch or bounded parallel branches | `Coordination.Flow` | The host needs explicit routing or bounded fan-out. |
 
 Composition and Flow are stable host-defined APIs from 3.0 with bounded supported
 combinations. They do not provide a general distributed workflow engine.
+
+## Let a model hand off the turn
+
+Register an agent with `Handoff.new(id: "returns", description: "...", agent: specialist)`
+and pass it in `ExAgent.new(handoffs: [destination], ...)`. The model can call
+`transfer_to_returns` with an optional `note`. Give the destination a description
+that tells the model when to use it. The generated name participates in the same
+`Permissions`, approvals and tool guardrails as other function tools.
+Run the complete script with
+`EXAGENT_OFFLINE=1 MIX_ENV=test mix run examples/model_handoff.exs`.
+
+One transfer may be requested per batch. Competing transfers fail with
+`:multiple_handoffs` before any call in the batch runs. If the model also
+chooses a structured output tool, the normal output-tool precedence applies.
+A transfer starts only after the batch settles without a fatal error. The
+specialist makes the next model request and its answer becomes the run's
+output. `result.handoff_target` identifies the last destination. The root
+keeps its run ID, deadline, approvals, counters and ledger. Destination
+limits tighten the remaining budget. Destination output uses its own schema.
+Output validators from each phase and accumulated tool and output guardrails
+still apply.
+
+The specialist sees its own instructions and a text view of recent conversation
+and tool results. The view omits tool arguments, provider IDs, hidden reasoning
+and signatures. A reviewer can replace the transfer note via an approval edit.
+`:max_history_bytes` on the destination bounds the handoff payload, including any
+attachments, with a 64 KiB default. The current run's retention limits also apply.
+`share_images: true` grants the destination access to images on the latest
+user input and typed images returned by this batch, within the byte budget.
+The destination model must declare `supports_image_input: true`. Fallback
+requires that capability on every candidate. The source retains its native
+messages for host reads. New turns on a catalog-enabled agent present older
+turns to the model as a bounded text view, so a different provider's signed
+replies can remain in the stored history.
+
+`run/3`, `run_stream/3` and `Server` execute the same turn. The stream and Server
+emit `:run_handoff` with the destination ID, previous destination when present,
+step and opaque call reference. In `Server`, subsequent turns start on the
+configured source agent. Chat history displays accepted assistant output for
+catalog-enabled agents.
+
+In a volatile `Session`, set `:ref` on the source and destination participants to
+their agent definitions, and use the destination's ID as its roster ID. Call
+`Session.chat(session, source_id, prompt)` when the source may act. The Session
+checks the roster and its policy's `handoff/3` at the batch boundary. The successor
+becomes the current participant and answers as part of the same run. Read the
+`:session_turn_changed` event with `via: :model_handoff`, and call `end_turn/3`
+when the participant is ready to advance the policy.
+
+C7 rejects a handoff catalog with `{:unsupported, :continuation_handoff}`.
+A durable implementation needs a confirmed transition binding the destination,
+approved arguments and settled batch evidence before any successor request.
+Use a volatile run for model-directed transfer.
 
 ## Delegate inside the parent's scope
 

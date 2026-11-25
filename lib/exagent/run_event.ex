@@ -49,6 +49,9 @@ defmodule ExAgent.RunEvent do
   def element(%__MODULE__{type: :steering_applied, step: step, data: %{correction_id: id}}),
     do: {:steering_applied, %{step: step, correction_id: id}}
 
+  def element(%__MODULE__{type: :run_handoff, step: step, data: data}),
+    do: {:run_handoff, ExAgent.Event.payload(:run_handoff, Map.put(data, :step, step))}
+
   def element(%__MODULE__{
         type: :guardrail_tripped,
         step: step,

@@ -226,7 +226,10 @@ defmodule ExAgent.Server do
       end
 
     hibernate = ExAgent.CallTimeout.validate!(Keyword.get(opts, :hibernate_after, :infinity))
-    GenServer.start_link(__MODULE__, prepare!(opts), name: name, hibernate_after: hibernate)
+    prepared = prepare!(opts)
+
+    with :ok <- continuation_definition(prepared.agent, prepared.continuation),
+         do: GenServer.start_link(__MODULE__, prepared, name: name, hibernate_after: hibernate)
   end
 
   @doc """
@@ -856,7 +859,7 @@ defmodule ExAgent.Server do
       guards = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
 
       definition_output_guarded? =
-        agent.output != :text or agent.output_validators != [] or
+        agent.output != :text or agent.output_validators != [] or agent.handoffs != [] or
           Enum.any?(guards, &(&1.stage == :output))
 
       history = Retention.detach_slices(restored.history)
@@ -869,7 +872,7 @@ defmodule ExAgent.Server do
          namespace: prepared.namespace,
          history: history,
          history_index: HistoryPage.new(history),
-         guarded_history?: guards != [],
+         guarded_history?: guards != [] or agent.handoffs != [],
          definition_output_guarded?: definition_output_guarded?,
          output_guarded?: definition_output_guarded? or HistoryPage.restored_guarded?(restored),
          usage: restored.usage,
@@ -1693,7 +1696,7 @@ defmodule ExAgent.Server do
     }
 
     task =
-      start_owned_task(fn ->
+      ExAgent.RuntimeTask.start(fn ->
         case admission do
           {:error, reason} ->
             {:error,
@@ -2675,35 +2678,8 @@ defmodule ExAgent.Server do
     })
   end
 
-  # Guardian is established before executing user code; handles even owner :kill.
-  defp start_owned_task(fun) do
-    owner = self()
-
-    Task.Supervisor.async_nolink(
-      ExAgent.TaskSupervisor,
-      fn ->
-        worker = self()
-        ready = make_ref()
-        spawn_link(fn -> watch_run(owner, worker, ready) end)
-
-        receive do
-          {^ready, :ready} -> fun.()
-        end
-      end,
-      shutdown: :brutal_kill
-    )
-  end
-
-  defp watch_run(owner, worker, ready) do
-    owner_ref = Process.monitor(owner)
-    worker_ref = Process.monitor(worker)
-    send(worker, {ready, :ready})
-
-    receive do
-      {:DOWN, ^owner_ref, :process, ^owner, _} -> Process.exit(worker, :kill)
-      {:DOWN, ^worker_ref, :process, ^worker, _} -> :ok
-    end
-  end
+  defp continuation_definition(_agent, nil), do: :ok
+  defp continuation_definition(agent, _config), do: ExAgent.Run.Handoff.check_durable(agent)
 
   defp request_id(opts) do
     opts[:request_id] ||

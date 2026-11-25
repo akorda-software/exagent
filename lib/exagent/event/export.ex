@@ -9,6 +9,7 @@ defmodule ExAgent.Event.Export do
     run_step_started: [:step],
     run_step_finished: [:step, :outcome],
     steering_applied: [:step, :correction_id],
+    run_handoff: [:step, :from, :to, :call_ref],
     guardrail_tripped: [:step, :name, :stage],
     context_compacted: [:step, :reason, :estimated_tokens_saved],
     text_delta: [:step, :text],
@@ -31,12 +32,12 @@ defmodule ExAgent.Event.Export do
     session_closed: [:persistence],
     participant_joined: [:participant_id, :kind, :persistence],
     participant_left: [:participant_id, :persistence],
-    session_turn_changed: [:participant_id, :via, :persistence],
+    session_turn_changed: [:participant_id, :via, :call_ref, :persistence],
     shared_state_updated: [:participant_id, :persistence]
   }
   @result ~w(output output_kind output_text output_mode new_messages pending_response citations usage run_id status
              usage_status run_step root_run_id parent_run_id model_request_id attempt_id
-             request_count tool_calls cost_cents cost_status retention continuation)a
+             request_count tool_calls cost_cents cost_status retention continuation handoff_target)a
   @content ~w(prompt text fragment output response args content data output_text new_messages pending_response citations)a
   @content_keys @content ++ Enum.map(@content, &Atom.to_string/1)
 
@@ -161,7 +162,7 @@ defmodule ExAgent.Event.Export do
         usage_status: ~w(complete partial unknown)a,
         cost_status: ~w(known unknown)a,
         measurement: [:erlang_external_term],
-        via: [:handoff],
+        via: [:handoff, :model_handoff],
         kind: ~w(agent human approval deferred)a,
         status: ~w(ok error applied confirmed unconfirmed succeeded paused failed running
                    cancelled deferred tool_error validation_error denied unknown not_executed)a
@@ -171,6 +172,9 @@ defmodule ExAgent.Event.Export do
   end
 
   defp field(:call_ref, value), do: if(ExAgent.Tool.Identity.call_ref?(value), do: value)
+
+  defp field(key, value) when key in [:from, :to, :handoff_target],
+    do: if(ExAgent.Handoff.id?(value), do: value)
 
   defp field(key, value) when key in ~w(name tool id run_id root_run_id
         parent_run_id model_request_id attempt_id correction_id part_id

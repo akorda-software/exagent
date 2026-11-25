@@ -8,7 +8,7 @@ defmodule ExAgent.OutputSchemaContractTest do
   test "original schema API and default tool mode are preserved with explicit native selection" do
     assert OutputSchema.__info__(:functions) == [json_schema: 1, validate: 2]
 
-    assert %ExAgent{output: :text, observability: nil, context_overflow: nil} =
+    assert %ExAgent{output: :text, observability: nil, context_overflow: nil, handoffs: []} =
              ExAgent.new(model: "test")
 
     assert %ExAgent{output: OptionalOutput, output_mode: :tool} =
@@ -22,6 +22,7 @@ defmodule ExAgent.OutputSchemaContractTest do
              [
                :capabilities,
                :context_overflow,
+               :handoffs,
                :instructions,
                :max_history_bytes,
                :max_payload_bytes,

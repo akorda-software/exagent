@@ -4,7 +4,8 @@ defmodule ExAgent.Result do
   result was finalized. The modes are `:text`, `:tool`, `:native` and
   `:prompted`. A tool output identifies its selected branch in `output_name`.
   With `ExAgent.Plan`, `plan` contains the current run's checklist. The live
-  model can contain credentials.
+  model can contain credentials. A handoff sets `handoff_target` to the last
+  destination ID and keeps the originating model in `model` for the next turn.
   """
   alias ExAgent.Message.{Citation, Response}
 
@@ -14,6 +15,7 @@ defmodule ExAgent.Result do
                 :output_mode,
                 :output_name,
                 :plan,
+                :handoff_target,
                 :parent_run_id,
                 :attempt_id,
                 :model,
@@ -41,6 +43,7 @@ defmodule ExAgent.Result do
           output_mode: output_mode() | nil,
           output_name: String.t() | nil,
           plan: [map()] | nil,
+          handoff_target: String.t() | nil,
           messages: [ExAgent.Message.t()],
           new_messages: [ExAgent.Message.t()],
           usage: ExAgent.Message.Usage.t(),

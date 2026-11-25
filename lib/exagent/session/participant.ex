@@ -9,8 +9,8 @@ defmodule ExAgent.Session.Participant do
   keys. For example, `1` and `1.0` can identify two different participants
   in a session without a Store.
   For agents, `ref` may hold a pid / registered name / app-defined handle so the
-  host app can drive the agent when its turn comes. ExAgent itself never assumes
-  a particular `ref` shape — the Session is agnostic.
+  host app can drive the agent when its turn comes. For `ExAgent.Session.chat/4`,
+  set `ref` to the agent definition.
   """
 
   @type kind :: :agent | :human

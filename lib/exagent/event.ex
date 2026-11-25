@@ -43,7 +43,7 @@ defmodule ExAgent.Event do
       :tool_call_delta · :output_partial · :model_response · :tool_call_started
       :tool_call_finished · :tool_data · :approval_requested
       :run_step_finished · :run_finished · :run_paused · :run_failed
-      :guardrail_tripped · :context_compacted · :steering_applied
+      :guardrail_tripped · :context_compacted · :steering_applied · :run_handoff
 
   With `child_events: :all`, the elements of a child started with
   `ExAgent.run_child/4` arrive as Events of the same types whose
@@ -286,6 +286,7 @@ defmodule ExAgent.Event do
   | `:run_started` | `run_id root_run_id parent_run_id attempt_id prompt` | `prompt` |
   | `:run_step_started` | `step` | — |
   | `:steering_applied` | `step correction_id` | — |
+  | `:run_handoff` | `step from to call_ref` | — |
   | `:guardrail_tripped` | `step name stage` | — |
   | `:context_compacted` | `step reason estimated_tokens_saved` | — |
   | `:text_delta`, `:thinking_delta` | `step text` | `text` |
@@ -320,6 +321,8 @@ defmodule ExAgent.Event do
   def payload(:run_step_started, data), do: Map.take(data, [:step])
 
   def payload(:steering_applied, data), do: Map.take(data, [:step, :correction_id])
+
+  def payload(:run_handoff, data), do: ExAgent.Event.Export.payload(:run_handoff, data)
 
   def payload(:guardrail_tripped, data), do: Map.take(data, [:name, :stage, :step])
 
@@ -552,6 +555,7 @@ defmodule ExAgent.Event do
         :parent_run_id,
         :model_request_id,
         :attempt_id,
+        :handoff_target,
         :output_mode,
         :request_count,
         :tool_calls,
@@ -573,6 +577,7 @@ defmodule ExAgent.Event do
 
   defp valid_result_metadata?(:root_run_id, value), do: is_binary(value)
   defp valid_result_metadata?(:attempt_id, value), do: is_binary(value)
+  defp valid_result_metadata?(:handoff_target, value), do: ExAgent.Handoff.id?(value)
 
   defp valid_result_metadata?(:output_mode, value),
     do: value in [:text, :tool, :native, :prompted]

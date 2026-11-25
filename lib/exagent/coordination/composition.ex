@@ -66,7 +66,8 @@ defmodule ExAgent.Coordination.Composition do
   def run(definition, input, opts \\ [])
 
   def run(%__MODULE__{} = definition, input, opts) do
-    with :ok <- check_overflow(definition),
+    with :ok <- check_handoffs(definition),
+         :ok <- check_overflow(definition),
          identity = binding(definition),
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]) do
@@ -118,7 +119,8 @@ defmodule ExAgent.Coordination.Composition do
   def resume(definition, reference, opts \\ [])
 
   def resume(%__MODULE__{} = definition, reference, opts) do
-    with :ok <- check_overflow(definition),
+    with :ok <- check_handoffs(definition),
+         :ok <- check_overflow(definition),
          identity = binding(definition),
          :ok <- run_options(definition, opts),
          {:ok, config} <- run_config(definition, identity, opts[:continuation]),
@@ -342,6 +344,22 @@ defmodule ExAgent.Coordination.Composition do
   end
 
   def check_overflow(_), do: :ok
+
+  @doc false
+  def check_handoffs(%{steps: steps}) when is_list(steps) do
+    Enum.reduce_while(steps, :ok, fn
+      %{agent: %ExAgent{} = agent}, :ok ->
+        case ExAgent.Run.Handoff.check_durable(agent) do
+          :ok -> {:cont, :ok}
+          error -> {:halt, error}
+        end
+
+      _, :ok ->
+        {:cont, :ok}
+    end)
+  end
+
+  def check_handoffs(_), do: :ok
 
   defp check!(true, _path), do: :ok
   defp check!(false, path), do: raise(ArgumentError, "invalid workflow #{path}")

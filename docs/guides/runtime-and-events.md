@@ -553,6 +553,10 @@ carries `new_messages`, never the whole history: read it with
 `Server.history/1`. Publishing is synchronous: the run waits while the Server
 broadcasts each event.
 
+A model-directed transfer publishes `:run_handoff` after the source step
+closes. The specialist's events continue on the same run ID. The terminal
+can carry `handoff_target`. [Model-directed transfer](coordination.md#let-a-model-hand-off-the-turn)
+
 Tool observations use the declared name in `tool` and the fixed
 `"unknown_tool"` marker for an undeclared name. A preview fragment without
 a name has `tool: nil`. Match `call_ref` across tool events, pending items
@@ -681,6 +685,7 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:run_started` | `run_id`, `root_run_id`, `parent_run_id`, `attempt_id` |
 | `:run_step_started` | `step` |
 | `:steering_applied` | `step`, `correction_id` |
+| `:run_handoff` | `step`, `from` (previous destination or nil), `to`, `call_ref` |
 | `:text_delta`, `:thinking_delta` | `step`, `text` |
 | `:tool_call_delta` | `step`, `index`, `tool`, `fragment` (only with `tool_call_deltas: true`) |
 | `:output_partial` | `step`, `output` (a provisional string-keyed map or Ecto struct) |

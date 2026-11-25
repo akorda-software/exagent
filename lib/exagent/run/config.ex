@@ -19,7 +19,7 @@ defmodule ExAgent.Run.Config do
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
   @internal_options ~w(on_event run_id prepend_instructions parent_context
-                       observability_operation job_notice)a
+                       observability_operation job_notice on_handoff)a
   # The run/3 options of a durable leaf: a Composition or Flow step and a
   # delegated child loaded from a catalog. The workflow or the parent owns the
   # continuation, the input history, streaming and tracing.
@@ -36,6 +36,7 @@ defmodule ExAgent.Run.Config do
     check!(tools?(agent.tools), :tools, "a list of %ExAgent.Tool{} structs")
     Enum.each(agent.tools, &Tool.validate_execution!/1)
     names = output_names!(agent)
+    ExAgent.Handoff.catalog!(agent.handoffs, names ++ Enum.map(agent.tools, & &1.name))
 
     check!(
       Enum.all?(agent.tools, fn tool ->
@@ -210,6 +211,7 @@ defmodule ExAgent.Run.Config do
     optional!(run, label, :deadline, &is_integer/1, "absolute monotonic milliseconds")
     optional!(run, label, :max_concurrent_requests, &integer?(&1, 1), "a positive integer")
     optional!(run, label, :on_progress, &is_function(&1, 1), "a function of arity 1")
+    optional!(run, label, :on_handoff, &is_function(&1, 2), "a function of arity 2")
     optional!(run, label, :on_steering, &is_function(&1, 1), "a function of arity 1")
     optional!(run, label, :permissions, &is_struct(&1, Permissions), "an ExAgent.Permissions")
     optional!(run, label, :approve, &is_function(&1, 1), "a function of arity 1")

@@ -838,6 +838,14 @@ which also accepts `:timeout`. `ExAgent.Conversations.via/2` raises
 `ArgumentError` for a manager that is not running; resolve the address after
 starting it, or use `whereis/2`, which returns `nil`.
 
+To opt into model-directed transfer, add an `ExAgent.Handoff` catalog on the
+source. Authorize each generated `transfer_to_<id>` tool with your existing
+permissions. Stream and Server consumers can handle `:run_handoff` and read
+`handoff_target` from the terminal. Catalog-enabled agents send a bounded
+text view of previous turns on new requests. The original messages remain
+available to the host. Keep catalogs off agents used with C7, which returns
+`{:unsupported, :continuation_handoff}`.
+
 ## Older upgrades
 
 These steps take a 1.x application to 2.0 and describe the 2.0 contracts. Then

@@ -654,17 +654,18 @@ defmodule ExAgent.Models.ReqLLM do
 
   @impl true
   def profile(model) do
-    {tools, native, images} =
+    {tools, native, image_input, images} =
       with {:ok, resolved} <- Backend.model(model.model),
            model = settle!(model) do
         {tools_supported?(model, resolved), native_supported?(model, resolved),
-         image_results?(model, resolved)}
+         :image in ((resolved.modalities || %{})[:input] || []), image_results?(model, resolved)}
       else
-        _ -> {false, false, false}
+        _ -> {false, false, false, false}
       end
 
     %ModelProfile{
       supports_tools: tools,
+      supports_image_input: image_input,
       supports_image_tool_results: images,
       supports_json_schema_output: native,
       accounting_quality: :normalized

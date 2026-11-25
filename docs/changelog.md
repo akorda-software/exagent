@@ -25,6 +25,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   independently of the submission receipt. New C7 bindings include the schema
   and earlier definitions still restore. [Migration](guides/migration.md#enforce-tool-result-schemas)
 
+- Volatile `:handoffs` catalogs generate a transfer tool per destination.
+  The specialist takes over when the tool batch settles and supplies the
+  same run's answer. The turn retains its permissions, deadline and usage
+  ledger. The specialist receives bounded portable history and explicitly
+  authorized images on models that support image input. `Result.handoff_target`
+  and `:run_handoff` expose destination identity. `Session.chat/4` also
+  checks the roster and turn policy. C7 rejects the catalog with
+  `{:unsupported, :continuation_handoff}`. [Handoff guide](guides/coordination.md#let-a-model-hand-off-the-turn)
+
 - `Message.new_response/2` names the invalid `Usage` field, for example
   `:usage.accounting.source` for a missing source. Rescue `ArgumentError`
   by class or update comparisons against its old generic message.

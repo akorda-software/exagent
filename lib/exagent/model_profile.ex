@@ -9,6 +9,7 @@ defmodule ExAgent.ModelProfile do
   `c:ExAgent.Model.request_stream/4` callback, not a flag.
 
   - `supports_tools` — function tools and tool-based structured output.
+  - `supports_image_input` — user image attachments, used when projecting a handoff.
   - `supports_image_tool_results` — inline images inside a tool response.
   - `supports_json_schema_output` — `output_mode: :native`. It does not disable
     Ecto output through a tool.
@@ -22,6 +23,7 @@ defmodule ExAgent.ModelProfile do
   """
 
   defstruct supports_tools: false,
+            supports_image_input: false,
             supports_image_tool_results: false,
             supports_json_schema_output: false,
             accounting_quality: :unknown
@@ -30,6 +32,7 @@ defmodule ExAgent.ModelProfile do
 
   @type t :: %__MODULE__{
           supports_tools: boolean(),
+          supports_image_input: boolean(),
           supports_image_tool_results: boolean(),
           supports_json_schema_output: boolean(),
           accounting_quality: accounting_quality()

@@ -7,10 +7,9 @@ defmodule ExAgent.Run.ToolBatch do
   alias ExAgent.Tool.Identity
   alias ExAgent.Message.Request
   alias ExAgent.ExecutionScope
-  alias ExAgent.Retention
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Loop, Output, Result, ToolExecution}
+  alias ExAgent.Run.{Handoff, Loop, Output, Result, ToolExecution}
 
   def handle_tool_calls(tool_calls, %Run{} = state) do
     output_names = MapSet.new(state.params.output_tools, & &1.name)
@@ -26,10 +25,15 @@ defmodule ExAgent.Run.ToolBatch do
       # Derived from the step, not the request flag, so a response recovered
       # after a crash is guarded too.
       {[], fn_calls} ->
-        if Loop.final_step?(state) do
-          Run.fail_before_tools(state, fn_calls, {:max_steps_exceeded, state.max_steps})
-        else
-          execute_tool_calls(fn_calls, state)
+        cond do
+          Loop.final_step?(state) ->
+            Run.fail_before_tools(state, fn_calls, {:max_steps_exceeded, state.max_steps})
+
+          Handoff.conflict?(state, fn_calls) ->
+            Run.fail_before_tools(state, fn_calls, :multiple_handoffs)
+
+          true ->
+            execute_tool_calls(fn_calls, state)
         end
     end
   end
@@ -37,7 +41,7 @@ defmodule ExAgent.Run.ToolBatch do
   defp execute_tool_calls(fn_calls, state) do
     case check_tool_calls_limit(state, length(fn_calls)) do
       :ok ->
-        {parts, controls, state} = execute_function_tools(fn_calls, state)
+        {parts, controls, transfer, state} = execute_function_tools(fn_calls, state)
 
         {parts, checkpoint_error} =
           ExAgent.Continuation.Writer.settle(state.continuation, state, parts)
@@ -99,8 +103,7 @@ defmodule ExAgent.Run.ToolBatch do
             case consume_tool_batch(state) do
               :ok ->
                 state = Run.append_returns(%{state | continuation_frame: nil}, parts)
-                Run.finish_step(state, :continued)
-                {:next_step, state}
+                Run.protect(state, fn -> Handoff.continue(state, transfer, parts) end)
 
               {:error, reason} ->
                 Run.fail(state, reason)
@@ -229,7 +232,7 @@ defmodule ExAgent.Run.ToolBatch do
                                     operation
                                   )
 
-                                {part, _, _} = outcome
+                                {part, _, _} = Handoff.outcome(outcome)
 
                                 if part.status == :succeeded,
                                   do:
@@ -260,7 +263,7 @@ defmodule ExAgent.Run.ToolBatch do
                           {part, false, {:tool_execution_failed, call.tool_name, {kind, reason}}}
                       end
 
-                    {Retention.tool_outcome(outcome, state.tool_return_bytes),
+                    {Handoff.retain(outcome, state.tool_return_bytes),
                      System.monotonic_time() - start}
                   end)
                 end
@@ -313,9 +316,9 @@ defmodule ExAgent.Run.ToolBatch do
 
     batch_duration = System.monotonic_time() - batch_started
 
-    {parts, controls} =
-      Enum.reduce(results, {[], []}, fn {task_result, call}, {parts, controls} ->
-        {{part, retry?, error}, duration, duration_measured?} =
+    {parts, controls, transfer} =
+      Enum.reduce(results, {[], [], nil}, fn {task_result, call}, {parts, controls, transfer} ->
+        {outcome, duration, duration_measured?} =
           case task_result do
             {:ok, {outcome, duration}} ->
               {outcome, duration, true}
@@ -323,6 +326,8 @@ defmodule ExAgent.Run.ToolBatch do
             {:exit, reason} ->
               {stopped(call, reason, confirmed, dispatched, state), batch_duration, false}
           end
+
+        {part, retry?, error} = Handoff.outcome(outcome)
 
         # A call waiting for approval finishes in the attempt that executes it.
         tool = Identity.name(ToolExecution.find_tool(state, call.tool_name))
@@ -352,10 +357,10 @@ defmodule ExAgent.Run.ToolBatch do
           success: part.status == :succeeded
         })
 
-        {[part | parts], [{retry?, error} | controls]}
+        {[part | parts], [{retry?, error} | controls], Handoff.transfer(outcome) || transfer}
       end)
 
-    {Enum.reverse(parts), Enum.reverse(controls), state}
+    {Enum.reverse(parts), Enum.reverse(controls), transfer, state}
   end
 
   # The live worker reads request history only through the context of a tool
@@ -378,6 +383,7 @@ defmodule ExAgent.Run.ToolBatch do
     worker = %{
       state
       | messages: [],
+        handoff_history: nil,
         model_request: nil,
         request_messages: nil
     }
@@ -454,7 +460,9 @@ defmodule ExAgent.Run.ToolBatch do
         on_timeout: :kill_task
       )
       |> Map.new(fn
-        {:ok, {id, {{part, _, _}, _} = result}} ->
+        {:ok, {id, {outcome, _} = result}} ->
+          {part, _, _} = Handoff.outcome(outcome)
+
           if publish? and part.status not in [:pending, :deferred],
             do: send(owner, {:exagent_tool_settled, batch_ref, part})
 
