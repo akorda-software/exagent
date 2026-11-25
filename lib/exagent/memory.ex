@@ -343,9 +343,10 @@ defmodule ExAgent.Memory do
   end
 
   # A scope that cannot be resolved is a host error: it fails the run.
-  defp resolve_scope(scope, _ctx) when is_binary(scope), do: checked_scope(scope)
+  @doc false
+  def resolve_scope(scope, _ctx) when is_binary(scope), do: checked_scope(scope)
 
-  defp resolve_scope(fun, ctx) do
+  def resolve_scope(fun, ctx) do
     checked_scope(fun.(ctx))
   rescue
     # Resolver diagnostics may contain ctx.deps. Keep only the failure type.
@@ -390,7 +391,8 @@ defmodule ExAgent.Memory do
   defp command_name(_), do: :invalid
 
   # Load, apply and store with compare-and-swap.
-  defp transact(memory, scope, fun, attempt \\ 1) do
+  @doc false
+  def transact(memory, scope, fun, attempt \\ 1) do
     with {:ok, version, files} <- load(memory, scope) do
       case fun.(files) do
         {:read, text} ->
@@ -398,6 +400,9 @@ defmodule ExAgent.Memory do
 
         {:error, text} ->
           {:rejected, {:tool_error, "Error: " <> text}}
+
+        {:reject, reason} ->
+          {:rejected, {:error, reason}}
 
         {:write, new_files, text} ->
           case store(memory, scope, version, new_files) do

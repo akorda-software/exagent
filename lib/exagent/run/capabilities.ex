@@ -313,18 +313,7 @@ defmodule ExAgent.Run.Capabilities do
   @doc false
   # The projection a request starts from: the history with the capability
   # instructions after the leading System parts of its first request.
-  def project(history, []), do: history
-
-  def project(history, parts) do
-    case Enum.split_while(history, &(not match?(%Request{}, &1))) do
-      {before, [%Request{parts: request_parts} = first | rest]} ->
-        {system, others} = Enum.split_while(request_parts, &match?(%Part.System{}, &1))
-        before ++ [%{first | parts: system ++ parts ++ others} | rest]
-
-      _ ->
-        history
-    end
-  end
+  defdelegate project(history, parts), to: ExAgent.ModelRequest
 
   # -------------------------------------------------------------------------
   # Model request

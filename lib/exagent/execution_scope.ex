@@ -75,6 +75,13 @@ defmodule ExAgent.ExecutionScope do
   @doc false
   def check(scope), do: call(scope.pid, {:check, scope.token})
 
+  @doc false
+  def working_get(scope, key), do: call(scope.pid, {:working_get, scope.token, key})
+
+  @doc false
+  def working_put(scope, key, pos, value),
+    do: call(scope.pid, {:working_put, scope.token, key, pos, value})
+
   # Trusted runtime marker, never an option or a field of a run context: a
   # continuation Writer journals this tree's effects. Set when the Writer opens
   # and never cleared, so run_child/4 can refuse an unjournaled child even when
@@ -358,6 +365,39 @@ defmodule ExAgent.ExecutionScope do
 
   @impl true
   def handle_call(:root, _, state), do: {:reply, {:ok, handle(state, state.root)}, state}
+
+  # A private node table is allocated on the first write. The execution scope
+  # owns it so a killed task or caller cannot leak working data.
+  def handle_call({:working_get, token, key}, _, state) do
+    value =
+      case state.nodes[token] do
+        %{working_table: table} -> :ets.lookup_element(table, key, 3, nil)
+        _ -> nil
+      end
+
+    {:reply, {:ok, value}, state}
+  end
+
+  def handle_call({:working_put, token, key, position, value}, _, state) do
+    case active_node(state, token) do
+      {:ok, node} ->
+        table =
+          Map.get_lazy(node, :working_table, fn -> :ets.new(:exagent_working, [:private]) end)
+
+        reply =
+          if :ets.lookup_element(table, key, 2, nil) < position do
+            :ets.insert(table, {key, position, value})
+            :ok
+          else
+            {:error, :conflict}
+          end
+
+        {:reply, reply, put_in(state.nodes[token], Map.put(node, :working_table, table))}
+
+      error ->
+        {:reply, error, state}
+    end
+  end
 
   def handle_call(:mark_durable, _, state), do: {:reply, :ok, %{state | durable: true}}
   def handle_call(:durable?, _, state), do: {:reply, state.durable, state}
@@ -1308,6 +1348,8 @@ defmodule ExAgent.ExecutionScope do
 
       node ->
         Process.demonitor(node.monitor, [:flush])
+        if table = node[:working_table], do: :ets.delete(table)
+        state = update_in(state.nodes[token], &Map.delete(&1, :working_table))
         if node.guardian, do: send(node.guardian, :finished)
         state = put_in(state.nodes[token].active, false)
 

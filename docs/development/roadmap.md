@@ -20,6 +20,11 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   `mcp/server_test.exs` y `mcp/server_plug_test.exs`. Restauración publicada
   en `published_continuation_restore_test.exs`. La cuota por actor entre
   sesiones/instancias sigue en el host.
+- **Plan y workspace (ola 3).** Implementados el checklist por run, la proyección
+  acotada, los seis comandos, los cuatro backends y la recuperación desde C7.
+  Evidencia offline en `workspace_and_plan_test.exs`: backend nativo Elixir/OTP
+  en POSIX local, cambio de raíz, enlace intermedio y contención de escritura.
+  Composition/Flow conservan el límite de proyección del plan.
 
 - **Cuota local por proveedor (ola 3).** Implementada la admisión opcional
   RPM/TPM/concurrencia y el cooldown compartido, también por hoja de Fallback.

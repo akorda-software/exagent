@@ -1510,6 +1510,8 @@ defmodule ExAgent.Continuation.Frame do
          :ok <- validate_current_call_ids(frame, messages),
          {:ok, model} <- load_bound_model(state.agent.model, frame, config),
          {:ok, tools} <- restore_tools(state.agent.tools, frame["selected_tools"], config),
+         {:ok, working_data} <-
+           ExAgent.WorkingData.restore(state.capabilities, record, frame["run_id"], messages),
          {:ok, permission_floor} <- restore_permissions(frame["permissions"]),
          {:ok, usage_limits} <- restore_limits(state.usage_limits, frame["limits"]["usage"]) do
       state =
@@ -1543,6 +1545,7 @@ defmodule ExAgent.Continuation.Frame do
           run_id: frame["run_id"],
           root_run_id: frame["run_id"],
           first_new_message_index: frame["first_new_message_index"],
+          restored_working_data: working_data,
           run_step: frame["run_step"],
           model_request_id: frame["model_request_id"],
           tool_retries: frame["tool_retries"],

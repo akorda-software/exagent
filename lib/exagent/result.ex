@@ -1,12 +1,14 @@
 defmodule ExAgent.Result do
   @moduledoc """
   Terminal result of an agent run. A structured tool output identifies its
-  selected branch in `output_name`. The live model can contain credentials.
+  selected branch in `output_name`. With `ExAgent.Plan`, `plan` contains the
+  current run's checklist. The live model can contain credentials.
   """
   @enforce_keys [:status, :output, :messages, :new_messages, :usage, :run_id, :root_run_id]
   defstruct @enforce_keys ++
               [
                 :output_name,
+                :plan,
                 :parent_run_id,
                 :attempt_id,
                 :model,
@@ -31,6 +33,7 @@ defmodule ExAgent.Result do
           status: status(),
           output: term(),
           output_name: String.t() | nil,
+          plan: [map()] | nil,
           messages: [ExAgent.Message.t()],
           new_messages: [ExAgent.Message.t()],
           usage: ExAgent.Message.Usage.t(),

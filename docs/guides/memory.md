@@ -224,3 +224,98 @@ when a note was deleted and recreated with its original text.
   output. Keep scopes narrow and inspect or reset them with `files/2`,
   `update/3` and `clear/2`.
 - Memory edits happen outside the run: a failed run does not undo them.
+
+## Give a run a plan and a workspace
+
+Use `ExAgent.Plan.capability/1` when the model should maintain a checklist.
+The host reads the latest accepted list from `result.plan`. This offline example
+also gives the model a private scratch directory and read-only access to a
+host-selected memory scope.
+
+```elixir
+alias ExAgent.{Plan, Workspace}
+alias ExAgent.Message.Part.ToolCall
+
+item = %{"id" => "verify", "content" => "Check the receipt", "status" => "pending"}
+call = %ToolCall{tool_name: "write_todos", tool_call_id: "plan-1", args: %{"items" => [item]}}
+model = %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "Ready."]}
+
+workspace = Workspace.capability(mounts: [
+  {"/scratch", :scratch, :read_write},
+  {"/notes", Workspace.memory(:ets, fn ctx -> ctx.deps.scope end), :read_only}
+])
+agent = ExAgent.new(model: model, capabilities: [Plan.capability(), workspace])
+{:ok, result} = ExAgent.run(agent, "Make a plan.", deps: %{scope: "project:42"})
+[^item] = result.plan
+```
+
+`write_todos` replaces the entire list. Keep IDs stable and unique. An empty
+list clears it. The statuses are `pending`, `in_progress` and `completed`. The
+default limits are 32 items and 8192 JSON-encoded bytes. Set `:max_items` and
+`:max_bytes` to adjust them. A request gets one bounded reminder containing
+the current plan. The canonical history retains the model's original tool call
+and a short acknowledgement. Passing that history into a new run starts a new
+checklist. Plan works with synchronous runs, streams and agent continuations.
+Composition and Flow currently require a canonical request and reject Plan
+before the step's first model request.
+
+### Mounted text files
+
+Workspace alone defaults to a writable `/scratch`. Use `ls` on `/` to discover
+mounts. Paths start at one configured mount, for example `/notes/receipt.txt`.
+Use single slashes and omit trailing slashes, dot segments and hidden names.
+
+| Tool | Arguments and result |
+|---|---|
+| `ls` | `path` names a directory. Returns sorted direct child paths. |
+| `read_file` | `path`, optional byte `offset` and page `limit` (4–4096). Returns UTF-8 `text` and `next_offset`. Continue at that boundary until it is nil. |
+| `write_file` | `path`, `text`. Creates or overwrites the whole file. |
+| `edit_file` | `path`, `old`, `new`. Requires one exact occurrence, including overlapping matches. A concurrent change to the read text gives a conflict. |
+| `glob` | Directory `path`, basename `pattern` with at most one `*`. Returns matching descendant file paths. |
+| `grep` | Directory `path`, literal `pattern`. Returns the paths of matching files. |
+
+Listings and searches return `paths` and `truncated`. Narrow the directory
+or pattern when truncated. A scan above `:max_entries` fails explicitly.
+Defaults are 128 scanned entries, 32 results, 32 KiB per file and 128 KiB
+per mount and grep scan. Configure `:max_entries`, `:max_results`,
+`:max_file_bytes` and `:max_total_bytes` on the capability. Memory loads
+the backend's existing scope before applying workspace bounds.
+
+Each mount takes `:read_only` or `:read_write`. Use `Permissions.new!(rules:
+[{"write_file", :ask}, {"edit_file", :ask}])` as the run's `:permissions`
+to require review. Reads and writes are ordinary tools with the same
+authorization and continuation rules as host tools. An unacknowledged write
+leaves an uncertain result. Inspect the external resource and reconcile the
+effect before resuming. Keep mounted targets and scope selectors bound to
+the host's versioned durable definition and policy.
+
+Scratch files belong to one run node. Closing the execution scope releases the
+private ETS table. On durable resume ExAgent reconstructs the plan and scratch
+from confirmed effective arguments in model-call order. A pending earlier
+update returning after a later one on the same checklist or scratch mount
+gets a conflict. External writes are never invoked by reconstruction.
+
+For a real directory, mount `Workspace.directory("/srv/agent-notes")`.
+This optional backend runs directly on the BEAM. The host supplies existing
+POSIX directories. The mount records the root's device and inode and rechecks
+them on each operation. `File.lstat/2` checks every path component. Reads and
+writes accept singly linked regular files. Keep the root, its ancestors and
+its contents under host control. POSIX pathname operations have a
+time-of-check/time-of-use (TOCTOU) window when an uncooperative process can
+swap a directory or link between the check and the following operation.
+
+Writers atomically create `.exagent-write-lock` in the root. A competing writer
+gets a conflict. While holding the lock, a writer checks the expected text and
+quotas, closes a private, exclusively created temporary file in the destination
+directory and replaces the target by atomic rename. All writers sharing the
+root must honor this lock. If a writer dies abruptly, verify it has stopped,
+inspect the destination and remove any stale lock directory or temporary file
+before the next write. Directory scans cap the number of entries examined;
+the underlying directory listing materializes one directory's names before
+checking its count. Scratch and Memory create implicit directories.
+
+For offloaded tool returns, mount the same store passed to `Tool.OutputLimit` as
+`{"/results", Workspace.results(store), :read_only}`. Read a known reference
+at `/results/<ref>` within its originating run and within the file-size limit.
+The store owns expiry. Its contract provides lookup by reference only.
+Custom backends implement `ExAgent.Workspace.Backend`.

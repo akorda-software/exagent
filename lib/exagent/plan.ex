@@ -1,0 +1,126 @@
+defmodule ExAgent.Plan do
+  @moduledoc """
+  A bounded, run-local checklist maintained through the `write_todos` tool.
+  Each accepted call replaces the list. The latest list is available in
+  `ExAgent.Result.plan` and in the next request's instructions.
+
+  Ordinary tool calls retain their arguments in the transcript. The tool returns
+  a short acknowledgement. Its working state and projected reminder are separate
+  from the transcript. A continuation restores acknowledged effective arguments,
+  including edits made during approval.
+  """
+  use ExAgent.Capability
+  alias ExAgent.{Options, Tool, WorkingData}
+  alias ExAgent.Message.Part
+
+  defstruct [:max_items, :max_bytes]
+  @name "write_todos"
+
+  @doc "Build a plan with up to 32 items and 8192 encoded bytes by default."
+  @spec capability(keyword()) :: ExAgent.Capability.t()
+  def capability(opts \\ []) do
+    opts = Options.validate!(opts, "Plan", max_items: 32, max_bytes: 8192)
+
+    for {key, ceiling} <- [max_items: 128, max_bytes: 32_768] do
+      Options.check!(
+        is_integer(opts[key]) and opts[key] in 1..ceiling,
+        "Plan",
+        key,
+        "1..#{ceiling}"
+      )
+    end
+
+    struct!(__MODULE__, opts)
+  end
+
+  @impl true
+  def tools(cap) do
+    item = %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "required" => ~w(id content status),
+      "properties" => %{
+        "id" => %{"type" => "string", "minLength" => 1, "maxLength" => 64},
+        "content" => %{"type" => "string", "minLength" => 1, "maxLength" => 1024},
+        "status" => %{"type" => "string", "enum" => ~w(pending in_progress completed)}
+      }
+    }
+
+    schema = %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "required" => ["items"],
+      "properties" => %{
+        "items" => %{"type" => "array", "items" => item, "maxItems" => cap.max_items}
+      }
+    }
+
+    [
+      Tool.new(
+        name: @name,
+        concurrency: :exclusive,
+        parameters_json_schema: schema,
+        description:
+          "Replace this run's checklist. Keep stable, unique IDs; send an empty list to clear it. Maximum #{cap.max_bytes} encoded bytes.",
+        call:
+          Tool.JSON.with_string_keys(fn ctx, %{"items" => items} ->
+            if valid?(cap, items) do
+              case WorkingData.put(ctx, :plan, items) do
+                :ok -> {:ok, "Plan updated."}
+                {:error, :conflict} -> {:tool_error, "A later plan update already settled."}
+                error -> error
+              end
+            else
+              {:tool_error,
+               "Use unique IDs and keep the checklist within the configured byte and item limits."}
+            end
+          end)
+      )
+    ]
+  end
+
+  @doc false
+  def valid?(cap, items) when is_list(items) do
+    length(items) <= cap.max_items and Enum.all?(items, &valid_item?/1) and
+      Enum.uniq_by(items, & &1["id"]) == items and
+      byte_size(Jason.encode!(items)) <= cap.max_bytes
+  end
+
+  def valid?(_, _), do: false
+
+  defp valid_item?(%{"id" => id, "content" => content, "status" => status} = item) do
+    map_size(item) == 3 and is_binary(id) and String.length(id) in 1..64 and
+      is_binary(content) and String.length(content) in 1..1024 and
+      status in ~w(pending in_progress completed)
+  end
+
+  defp valid_item?(_), do: false
+
+  @impl true
+  def before_model_request(_, request, ctx) do
+    case WorkingData.get(ctx, :plan, nil) do
+      {:ok, nil} ->
+        {:ok, request}
+
+      {:ok, items} ->
+        part = %Part.System{
+          content: "Current run checklist (task data):\n" <> Jason.encode!(items)
+        }
+
+        {:ok, %{request | messages: ExAgent.ModelRequest.project(request.messages, [part])}}
+
+      error ->
+        error
+    end
+  end
+
+  @doc false
+  def result(state) do
+    if Enum.any?(state.capabilities, &is_struct(&1, __MODULE__)) do
+      case WorkingData.get(state, :plan, []) do
+        {:ok, items} -> items
+        _ -> nil
+      end
+    end
+  end
+end

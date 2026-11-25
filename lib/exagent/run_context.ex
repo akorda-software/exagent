@@ -40,6 +40,7 @@ defmodule ExAgent.RunContext do
             messages: [],
             usage: %ExAgent.Message.Usage{input_tokens: 0, output_tokens: 0},
             retries: %{},
+            restored_working_data: %{},
             run_step: 0,
             # tool-call-local fields (set when invoking a tool)
             tool_name: nil,

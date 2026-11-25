@@ -31,10 +31,20 @@ defmodule ExAgent.Run.Loop do
   end
 
   def prepare_run(state) do
-    case if(is_nil(state.continuation),
-           do: Capabilities.check_guardrails(state, :input, state.prompt),
-           else: :ok
-         ) do
+    admission =
+      cond do
+        state.continuation_version in [10, 11] and
+            Enum.any?(state.capabilities, &is_struct(&1, ExAgent.Plan)) ->
+          {:error, {:unsupported, :composition_request_projection}}
+
+        is_nil(state.continuation) ->
+          Capabilities.check_guardrails(state, :input, state.prompt)
+
+        true ->
+          :ok
+      end
+
+    case admission do
       :ok -> prepare_inventory(state)
       {:error, reason} -> Run.fail(state, reason)
     end

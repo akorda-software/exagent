@@ -30,6 +30,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `ExAgent.Telemetry.metrics/0` supplies bounded reporter definitions when
   compiled with the optional `:telemetry_metrics` dependency.
 
+- Add the opt-in `ExAgent.Plan` and `ExAgent.Workspace` capabilities.
+  `Result.plan` exposes the run's checklist. Workspace mounts provide bounded
+  file operations over run-local scratch, scoped Memory, an optional native
+  POSIX directory backend or known result references. Agent continuations restore working
+  data from confirmed tool arguments using the existing persisted format.
+  Existing definitions require no migration. [Plan and workspace](guides/memory.md#give-a-run-a-plan-and-a-workspace)
+
 - Add blocking `ExAgent.Guardrail` capabilities for user input, validated
   output, effective tool arguments and confirmed tool results. A trip returns
   `{:guardrail_tripped, name, stage, info}` and emits a content-free Event v2

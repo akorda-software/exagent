@@ -1419,6 +1419,10 @@ permisos y continuación.
 
 **Módulos.**
 - `ExAgent.Memory`: behaviour de backend, `tool/2`, `capability/2`, `preload/3`, `files/2`, `update/3` y `clear/2`. `Memory.Files` y `Memory.Capability` (privados) contienen los comandos puros y la capability.
+- `ExAgent.Plan.capability/1` aporta `write_todos` y un recordatorio por petición.
+  `ExAgent.Workspace.capability/1` monta árboles de texto en rutas de primer
+  nivel y aporta seis tools. Las escrituras son exclusivas. `Workspace.Backend`
+  define inventario, lectura y escritura condicional. [Contrato público](../guides/memory.md#mounted-text-files).
 - `Memory.ETS` (tabla por defecto, atajo `:ets`, versiones únicas por VM) y `Memory.Postgres` (Repo del host, `migrate/2`).
 - `ExAgent.Compaction`: behaviour, `capability/2` y `estimate_tokens/1`. Además `Compaction.Summary`, `Compaction.Memo` y los privados `Compaction.Capability`, `Estimate` y `Projection`.
 - `ExAgent.Skill` (+ `Frontmatter` privado), `ExAgent.Skills`, `Skills.Gate` y `Skills.Restore`.
@@ -1614,6 +1618,36 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Fallar por un observador descartaría un resultado ya confirmado. Sumar tokens del stop del run duplicaría el acumulado al reanudar. Emitir un struct por delta multiplicaría CPU y retención de contenido. La validación y el envelope obligatorio continúan en el camino final.
 - **Impacto y migración.** API aditiva. Los consumidores de streams mantienen su cláusula catch-all, y la exportación de Event v2 elimina el campo `output` de los parciales. Un intento rechazado antes de admisión o un stream abandonado carece de observación terminal. El host conserva la responsabilidad de la entrega durable de sus efectos. Sin cambios de formato persistido.
 - **Evidencia.** `telemetry_metrics_test.exs` contrasta los nombres con el AST de los emisores reales. `after_run_test.exs` cubre orden, fallos, terminación del worker, delegación y reanudación. `output_preview_test.exs` cubre casts parciales, límites, redacción y aislamiento de la validación. Fixtures stock offline en `req_llm_profiles_test.exs` y `req_llm_gemini_test.exs`.
+
+### 2026-11-25 — Plan y workspace por run
+
+- **Problema.** Las notas persistentes de Memory se comparten por ámbito. Un
+  run necesita una lista de tareas actual, ficheros temporales aislados y
+  acceso limitado a fuentes externas sin duplicar sus almacenes.
+- **Decisión.** Dos capabilities opcionales. Cada nodo usa una tabla ETS
+  privada con vida ligada al execution scope. El host recibe el plan en el
+  resultado y el modelo recibe su proyección acotada. La continuación
+  reconstruye sólo el estado local desde argumentos efectivos de efectos
+  confirmados en orden de paso y posición. Un cambio pendiente anterior a
+  uno ya aplicado al mismo estado se rechaza. Memory comparte su CAS y la
+  distinción entre conflicto y ACK incierto. ResultStore conserva ámbito y
+  caducidad. El adaptador POSIX valida los componentes con `File.lstat/2` y
+  revalida dispositivo e inodo de la raíz. Un directorio de lock creado de
+  forma exclusiva serializa comprobación, cuotas y rename del temporal.
+- **Alternativas.** Un nuevo frame duplicaría los datos del diario. Reejecutar
+  callbacks durante restore podría repetir escrituras externas. Una tabla ETS
+  global por run precisaría recolección independiente. Un prefijo de ruta
+  absoluta tras `Path.expand` tampoco confina enlaces simbólicos.
+- **Impacto y migración.** Aditivo, sin nueva versión persistida. Los errores
+  corregibles son `:tool_error`; una escritura sin ACK usa la causa existente
+  `{:tool_execution_failed, name, :result_unconfirmed}`. Las proyecciones de
+  plan mantienen la restricción `:composition_request_projection` de Frame10/11.
+  El backend opcional de directorio usa sólo Elixir/OTP. Requiere control del
+  árbol por el host frente a la ventana TOCTOU entre validación y acceso.
+- **Evidencia.** `workspace_and_plan_test.exs` comprueba aislamiento, proyección,
+  límites, edición única, permisos, resultados por referencia, enlaces del
+  sistema de ficheros, sustitución de raíz, contención del lock, aprobación,
+  restore de argumentos efectivos e incertidumbre.
 
 ### 2026-11-25 — Guardrails bloqueantes en las fronteras del run
 

@@ -26,6 +26,7 @@ defmodule ExAgent.Run do
             tool_timeout: 30_000,
             usage_limits: nil,
             capabilities: [],
+            restored_working_data: %{},
             guardrails: [],
             tool_guardrail_stop: nil,
             # transient override of messages sent to the model (set by capabilities)
@@ -248,6 +249,7 @@ defmodule ExAgent.Run do
       model_request_id: model_request_id,
       run_step: run_step,
       retries: retries,
+      restored_working_data: state.restored_working_data,
       messages: messages,
       usage: usage,
       events: %{

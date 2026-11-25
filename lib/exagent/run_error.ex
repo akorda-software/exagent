@@ -20,6 +20,10 @@ defmodule ExAgent.RunError do
   limiter that is down gives `:rate_limiter_unavailable`. Refusal before the
   first dispatch adds no model request or cost.
 
+  A workspace backend which cannot acknowledge a write returns
+  `{:tool_execution_failed, name, :result_unconfirmed}`. Its tool return has
+  status `:unknown`. Reconcile the effect before resuming a durable run.
+
   The partial model is a live runtime value and may contain credentials. Use
   the message/snapshot codecs rather than exporting this struct as JSON.
 

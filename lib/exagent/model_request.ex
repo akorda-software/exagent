@@ -78,4 +78,18 @@ defmodule ExAgent.ModelRequest do
 
   @doc false
   def read_only, do: [:history, :inventory, :output, :step, :final_step]
+
+  @doc false
+  def project(history, []), do: history
+
+  def project(history, parts) do
+    case Enum.split_while(history, &(not match?(%Message.Request{}, &1))) do
+      {before, [%Message.Request{parts: request_parts} = first | rest]} ->
+        {system, others} = Enum.split_while(request_parts, &match?(%Message.Part.System{}, &1))
+        before ++ [%{first | parts: system ++ parts ++ others} | rest]
+
+      _ ->
+        history
+    end
+  end
 end

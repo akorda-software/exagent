@@ -71,6 +71,7 @@ defmodule ExAgent.Run.Result do
 
     result = %{
       output: output,
+      plan: ExAgent.Plan.result(state),
       output_name: if(status == :succeeded, do: state.output_name),
       messages: state.messages,
       new_messages: new,
@@ -148,7 +149,8 @@ defmodule ExAgent.Run.Result do
     measurements = %{
       version: 1,
       measurement: :erlang_external_term,
-      data_bytes: Retention.bytes(data),
+      data_bytes:
+        Retention.bytes(if(result.plan, do: Map.put(data, :plan, result.plan), else: data)),
       history_bytes: Retention.bytes(result.messages),
       max_history_bytes: state.max_history_bytes,
       max_payload_bytes: state.max_payload_bytes,
