@@ -23,6 +23,7 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
 
     def request(model, _, _, _) do
       response = %Response{
+        finish_reason: :stop,
         parts: [%Part.Text{content: "raw"}],
         usage: %Usage{input_tokens: 2, output_tokens: 3}
       }
@@ -198,7 +199,12 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
 
     owner = self()
     call = %Part.ToolCall{tool_name: "write", tool_call_id: "注文-7", args: %{value: 1}}
-    response = Message.new_response([call], usage: %Usage{input_tokens: 2, output_tokens: 3})
+
+    response =
+      Message.new_response([call],
+        usage: %Usage{input_tokens: 2, output_tokens: 3},
+        finish_reason: :tool_calls
+      )
 
     first = fn ->
       send(owner, :model_request)
@@ -227,6 +233,16 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
     [effect_id] = Map.keys(record["execution"]["effects"])
     opts = admin(record, "reconcile-tool-response") ++ [agent: agent, continuation: config]
     evidence = %{response: response, model_data: %{"index" => 1}}
+
+    for finish <- [:length, :content_filter, :cancelled, :error, nil] do
+      invalid = %{evidence | response: %{response | finish_reason: finish}}
+
+      assert {:error, {:incomplete_response, ^finish}} =
+               Continuation.reconcile_model(store, config.id, effect_id, invalid, opts)
+
+      assert {:ok, %{status: :uncertain, record: ^record}} = Continuation.get(store, config.id)
+      refute_received :receipt
+    end
 
     for ids <- [[nil], ["duplicate", "duplicate"], [String.duplicate("a", 513)], [:atom]] do
       parts = Enum.map(ids, &%{call | tool_call_id: &1})
@@ -262,26 +278,34 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
     # response containing two calls carrying the same ID.
     {:ok, messages} = Message.from_json(ready["snapshot"]["message_history"])
     assert [%Part.ToolCall{args: %{"value" => 1}}] = Response.tool_calls(List.last(messages))
-    duplicate = %{List.last(messages) | parts: [call, call]}
-    history = List.replace_at(messages, -1, duplicate)
-    {:ok, hash} = duplicate |> then(&Message.to_json([&1])) |> Outcome.hash()
-
-    legacy =
-      ready
-      |> put_in(["snapshot", "message_history"], Message.to_json(history))
-      |> put_in(
-        ["execution", "effects", effect_id, "outcome", "data", "response_hash"],
-        hash
-      )
-
     {:ok, key} = Record.key({store.namespace, :agent, config.id})
-    :ets.insert(__MODULE__, {key, Jason.encode!(legacy)})
+    previous = List.last(messages)
 
-    assert {:error, %ExAgent.RunError{reason: :duplicate_tool_call_id}} =
-             ExAgent.resume(agent, reference, continuation: config)
+    for {historical, reason} <- [
+          {%{previous | parts: [call, call]}, :duplicate_tool_call_id},
+          {%{previous | finish_reason: :cancelled}, {:incomplete_response, :cancelled}}
+        ] do
+      history = List.replace_at(messages, -1, historical)
+      {:ok, hash} = Outcome.hash(Message.to_json([historical]))
 
-    assert {:ok, %{status: :ready, record: ^legacy}} = Continuation.get(store, config.id)
-    refute_received :receipt
+      legacy =
+        ready
+        |> put_in(["snapshot", "message_history"], Message.to_json(history))
+        |> put_in(
+          ["execution", "effects", effect_id, "outcome", "data", "response_hash"],
+          hash
+        )
+
+      :ets.insert(__MODULE__, {key, Jason.encode!(legacy)})
+
+      assert {:error, %ExAgent.RunError{reason: ^reason}} =
+               ExAgent.resume(agent, reference, continuation: config)
+
+      if reason == :duplicate_tool_call_id,
+        do: assert({:ok, %{status: :ready, record: ^legacy}} = Continuation.get(store, config.id))
+
+      refute_received :receipt
+    end
 
     :ets.insert(__MODULE__, {key, Jason.encode!(ready)})
 
@@ -492,7 +516,9 @@ defmodule ExAgent.ContinuationModelRecoveryTest do
 
     root =
       ExAgent.new(
-        model: %ExAgent.Models.Test{script: [%Response{parts: calls}, "done"]},
+        model: %ExAgent.Models.Test{
+          script: [%Response{finish_reason: :tool_calls, parts: calls}, "done"]
+        },
         tools: tools
       )
 

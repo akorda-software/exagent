@@ -332,7 +332,8 @@ defmodule ExAgent.ServerCheckpointContractTest do
     response =
       Message.new_response([%Part.Text{content: "complete"}],
         usage: %Usage{input_tokens: 3, output_tokens: 2, details: %{"cached_tokens" => 2}},
-        model_name: "test"
+        model_name: "test",
+        finish_reason: :stop
       )
 
     server = server(store, %Test{script: [response]})

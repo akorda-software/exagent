@@ -22,7 +22,11 @@ defmodule ExAgent.QualifiedAccountingTest do
           ],
           else: [%Message.Part.Text{content: "done"}]
 
-      {:ok, Message.new_response(parts, usage: model.usage), %{model | index: model.index + 1}}
+      {:ok,
+       Message.new_response(parts,
+         usage: model.usage,
+         finish_reason: if(model.index == 0, do: :tool_calls, else: :stop)
+       ), %{model | index: model.index + 1}}
     end
   end
 

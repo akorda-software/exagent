@@ -91,6 +91,7 @@ defmodule ExAgent.Examples.ContinuationJob.Demo do
         Agent.update(counter, &Map.update!(&1, :requests, fn count -> count + 1 end))
 
         %ExAgent.Message.Response{
+          finish_reason: :tool_calls,
           parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "one", args: %{}}]
         }
       end,

@@ -605,11 +605,28 @@ defmodule ExAgent.ReqLLMProfilesTest do
       agent = ExAgent.new(model: model(@profile, url), tools: [tool(@empty)])
 
       for finish <- finishes do
-        assert {:error, %ExAgent.RunError{}} = run(agent, @mode),
+        assert {:error, %ExAgent.RunError{reason: reason}} = run(agent, @mode),
                "terminal #{inspect(finish)} was accepted"
+
+        if finish == "cancelled", do: assert(reason == {:incomplete_response, :cancelled})
 
         refute_receive {:effect, _, _}, 0
       end
+    end
+  end
+
+  test "Responses status is authoritative for buffered text as well as tools" do
+    for {status, reason} <- [{"cancelled", :cancelled}, {:missing, :incomplete}] do
+      url = serve(:openai_responses_v1, :buffered, [turn(text: "draft", finish: status)])
+      model = model(:openai_responses_v1, url, model: "openai:gpt-4o-mini", profile: :text_v1)
+      agent = ExAgent.new(model: model)
+
+      assert {:error,
+              %ExAgent.RunError{reason: {:incomplete_response, ^reason}, partial: partial}} =
+               ExAgent.run(agent, "go")
+
+      assert %{input_tokens: 11, output_tokens: 7} = partial.usage
+      refute Enum.any?(partial.messages, &is_struct(&1, Message.Response))
     end
   end
 

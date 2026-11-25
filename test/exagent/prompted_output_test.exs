@@ -331,7 +331,10 @@ defmodule ExAgent.PromptedOutputTest do
 
     model = %Scripted{
       script: [
-        %Response{parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "e1", args: %{}}]},
+        %Response{
+          finish_reason: :tool_calls,
+          parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "e1", args: %{}}]
+        },
         final
       ]
     }

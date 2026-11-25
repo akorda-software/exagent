@@ -14,11 +14,22 @@ defmodule ExAgent.RetentionReviewRegressionTest do
       send(model.owner, {:requested, self()})
 
       case model.mode do
-        :crash -> Process.exit(self(), {:decoded_failure, String.duplicate("SOURCE-", 30_000)})
-        :small_crash -> Process.exit(self(), :small_failure)
-        :error -> {:error, :small_failure}
-        :large_error -> {:error, String.duplicate("SOURCE-", 30_000)}
-        :ok -> {:ok, %Response{parts: [%Part.Text{content: "ok"}], usage: usage()}, model}
+        :crash ->
+          Process.exit(self(), {:decoded_failure, String.duplicate("SOURCE-", 30_000)})
+
+        :small_crash ->
+          Process.exit(self(), :small_failure)
+
+        :error ->
+          {:error, :small_failure}
+
+        :large_error ->
+          {:error, String.duplicate("SOURCE-", 30_000)}
+
+        :ok ->
+          {:ok,
+           %Response{finish_reason: :stop, parts: [%Part.Text{content: "ok"}], usage: usage()},
+           model}
       end
     end
 

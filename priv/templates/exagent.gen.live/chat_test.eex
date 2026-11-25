@@ -28,7 +28,10 @@ defmodule <%= @web %>.ChatLiveTest do
 
   test "streams a message to completion", %{conn: conn, scope: scope} do
     alias ExAgent.Message.{Part, Request, Response}
-    response = %Response{parts: [%Part.Thinking{content: "private thought"}, %Part.Text{content: "Hello world"}]}
+    response = %Response{
+      parts: [%Part.Thinking{content: "private thought"}, %Part.Text{content: "Hello world"}],
+      finish_reason: :stop
+    }
     Application.put_env(:<%= @app %>, :chat_model, %Test{script: [response, response, response]})
     row = Chat.create(scope)
     :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
@@ -187,7 +190,7 @@ defmodule <%= @web %>.ChatLiveTest do
           5000 -> raise "draft was never cancelled"
         end
       end
-      final = ExAgent.Message.new_response([%ExAgent.Message.Part.Text{content: "final"}])
+      final = ExAgent.Message.new_response([%ExAgent.Message.Part.Text{content: "final"}], finish_reason: :stop)
       request = Test.stream([text_delta: "cancelled draft", await: wait], {:finish, final})
       validators = if @guarded_cancellation, do: [fn value, _ -> {:ok, value} end], else: []
       use_test_agent(ExAgent.new(model: %Test{script: [request]}, output_validators: validators))
@@ -269,8 +272,10 @@ defmodule <%= @web %>.ChatLiveTest do
   defp reviewed_agent(:function, review) do
     alias ExAgent.Message.Part
     script = for text <- ["PRIVATE_FIRST", "PRIVATE_SECOND"] do
-      ExAgent.Message.new_response([%Part.Text{content: text},
-        %Part.ToolCall{tool_name: "publish", tool_call_id: text, args: %{}}])
+      ExAgent.Message.new_response(
+        [%Part.Text{content: text}, %Part.ToolCall{tool_name: "publish", tool_call_id: text, args: %{}}],
+        finish_reason: :tool_calls
+      )
     end
     ExAgent.new(model: %Test{script: script},
       output: ExAgent.Output.function("publish", %{"type" => "object"}, review))

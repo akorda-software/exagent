@@ -27,7 +27,7 @@ defmodule ExAgent.CitationTest do
     defstruct []
 
     def on_model_request_error(_, _, _, _) do
-      {:recover, Message.new_response([%Part.Text{content: "recovered"}])}
+      {:recover, Message.new_response([%Part.Text{content: "recovered"}], finish_reason: :stop)}
     end
   end
 
@@ -131,7 +131,13 @@ defmodule ExAgent.CitationTest do
     text = ~s({"value":"cited"})
     range = %Range{unit: :byte, start: 10, end: 15}
     citation = Citation.new(:document, @document, answer_range: range)
-    response = Message.new_response([%Part.Text{content: text}], citations: [citation])
+
+    response =
+      Message.new_response([%Part.Text{content: text}],
+        citations: [citation],
+        finish_reason: :stop
+      )
+
     schema = %{"type" => "object", "properties" => %{"value" => %{"type" => "string"}}}
 
     agent =
@@ -402,7 +408,11 @@ defmodule ExAgent.CitationTest do
       )
 
   defp response(parts \\ []),
-    do: Message.new_response([%Part.Text{content: @answer} | parts], citations: [citation()])
+    do:
+      Message.new_response([%Part.Text{content: @answer} | parts],
+        citations: [citation()],
+        finish_reason: if(parts == [], do: :stop, else: :tool_calls)
+      )
 
   defp call(name), do: %Part.ToolCall{tool_name: name, tool_call_id: "#{name}_1", args: %{}}
 end

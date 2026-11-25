@@ -27,7 +27,15 @@ defmodule ExAgent.NativePreparationTest do
       send(model.owner, {:request, params, messages})
       [reply | rest] = model.replies
       parts = if is_list(reply), do: reply, else: [%Part.Text{content: reply}]
-      {:ok, ExAgent.Message.new_response(parts), %{model | replies: rest}}
+
+      {:ok,
+       ExAgent.Message.new_response(parts,
+         finish_reason:
+           if(Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.ToolCall)),
+             do: :tool_calls,
+             else: :stop
+           )
+       ), %{model | replies: rest}}
     end
 
     def request_stream(model, messages, settings, params) do

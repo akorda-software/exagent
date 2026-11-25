@@ -621,6 +621,8 @@ defmodule ExAgent.ReqLLMNoneTest do
           {valid, "length", {:incomplete_response, :length}, true},
           {truncated, "tool_calls", :invalid_tool_arguments, false},
           {truncated, "content_filter", {:incomplete_response, :content_filter}, false},
+          {truncated, nil, {:incomplete_response, nil}, false},
+          {valid, nil, {:incomplete_response, nil}, true},
           {truncated, "unknown", {:incomplete_response, :error}, false}
         ] do
       {url, peer} =
@@ -638,15 +640,22 @@ defmodule ExAgent.ReqLLMNoneTest do
       assert {:error, %ExAgent.RunError{reason: reason, partial: partial}} =
                ExAgent.run(agent, "go", stream_text: stream?)
 
-      if match?({:incomplete_response, _}, expected),
-        do: assert(reason == expected),
-        else: assert({:model_request_failed, %ExAgent.RequestError{reason: ^expected}} = reason)
+      case expected do
+        {:incomplete_response, finish_reason} ->
+          assert reason == expected
+          assert partial.pending_response.finish_reason == finish_reason
+          assert %{input_tokens: 3, output_tokens: 16} = partial.usage
+          assert partial.usage.accounting["quality"] == "normalized"
+
+        _ ->
+          assert {:model_request_failed, %ExAgent.RequestError{reason: ^expected}} = reason
+      end
 
       assert partial.request_count == 1 and partial.tool_calls == 0
       pending = partial.pending_response
 
       if projected? do
-        assert pending.finish_reason == :length
+        assert pending.finish_reason == elem(expected, 1)
         assert pending.usage.input_tokens == 3
         assert pending.usage.output_tokens == 16
 

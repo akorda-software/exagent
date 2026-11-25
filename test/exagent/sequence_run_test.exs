@@ -537,7 +537,12 @@ defmodule ExAgent.SequenceRunTest do
 
       steps =
         Enum.zip_with(c.definition.steps, usages, fn step, usage ->
-          response = Message.new_response([%Part.Text{content: step.id}], usage: usage)
+          response =
+            Message.new_response([%Part.Text{content: step.id}],
+              usage: usage,
+              finish_reason: :stop
+            )
+
           %{step | agent: ExAgent.new(model: %ExAgent.Models.Test{script: [response]})}
         end)
 
@@ -578,7 +583,8 @@ defmodule ExAgent.SequenceRunTest do
             send(owner, {:io, "A", :partial})
 
             Message.new_response([%Part.Text{content: "A output"}],
-              usage: Usage.partial(%Usage{input_tokens: 1, output_tokens: 1})
+              usage: Usage.partial(%Usage{input_tokens: 1, output_tokens: 1}),
+              finish_reason: :stop
             )
           end
         ]

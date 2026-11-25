@@ -323,14 +323,16 @@ defmodule ExAgent.CorrectnessFixesTest do
       r1 =
         fn ->
           Msg.new_response([%Part.ToolCall{tool_name: "t", args: %{}}],
-            usage: %Usage{input_tokens: 1, output_tokens: 1, details: %{"total_tokens" => 5}}
+            usage: %Usage{input_tokens: 1, output_tokens: 1, details: %{"total_tokens" => 5}},
+            finish_reason: :tool_calls
           )
         end
 
       r2 =
         fn ->
           Msg.new_response([%Part.Text{content: "done"}],
-            usage: %Usage{input_tokens: 1, output_tokens: 1, details: %{"total_tokens" => 7}}
+            usage: %Usage{input_tokens: 1, output_tokens: 1, details: %{"total_tokens" => 7}},
+            finish_reason: :stop
           )
         end
 

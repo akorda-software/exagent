@@ -407,7 +407,8 @@ citation =
 
 response =
   ExAgent.Message.new_response([%Part.Text{content: "The report states 42."}],
-    citations: [citation]
+    citations: [citation],
+    finish_reason: :stop
   )
 
 agent = ExAgent.new(model: %ExAgent.Models.Test{script: [response]})
@@ -1107,7 +1108,10 @@ usage = %Usage{
   }
 }
 
-reply = Message.new_response([%Part.Text{content: "Answer."}], usage: usage)
+reply = Message.new_response([%Part.Text{content: "Answer."}],
+  usage: usage,
+  finish_reason: :stop
+)
 agent = ExAgent.new(model: %ExAgent.Models.Test{script: [reply]})
 {:ok, result} = ExAgent.run(agent, "Read the source.")
 %{"availability" => coverage, "quality" => quality, "cost" => cost} = result.usage.accounting
@@ -1216,7 +1220,8 @@ the agent's inventory, which `ExAgent.new/1` already checked. Model adapters kee
 checks before IO, which report through `:model_request_failed` (for example
 `{:invalid_option, field}` for a struct changed after `new/1`).
 
-Every model failure is `{:model_request_failed, %ExAgent.RequestError{}}`. A
+Transport, protocol and model callback failures use
+`{:model_request_failed, %ExAgent.RequestError{}}`. A
 custom model may return its own `RequestError` or a bare reason; a bare
 reason, a result outside the callback contract (`:invalid_model_result`),
 an exception and the stream dispatch failures (`{:unsupported,
@@ -1229,15 +1234,26 @@ request had been dispatched, also when every Fallback candidate reports a
 continuation mismatch. Only the two preflight reasons of the persisted
 continuation row are reasons of their own.
 
-A terminal response whose finish is `:length`, `:content_filter`, `:unknown`,
-`:incomplete` or `:error` ends the run with `{:incomplete_response, finish}`,
-from a custom model or from an adapter's `RequestError` with that reason. The
-response is in `partial.pending_response`, not in `partial.messages`, and no
-`after_model_request` hook or tool runs for it. A response larger than
-`max_payload_bytes` keeps that reason; `pending_response` then carries only
-its finish, usage and a `payload_omitted` marker. While streaming, the text
-bound is checked before the terminal arrives, so an oversized stream ends with
-`{:retention_limit_exceeded, %{boundary: :stream}}` for every model.
+### Model terminals
+
+| Finish | Run handling |
+|---|---|
+| `:stop`, `:tool_calls` | Accept the response for normal output and tool validation. |
+| `:length`, `:content_filter`, `:cancelled`, `:error`, `:incomplete`, `:unknown`, `nil` | Fail with `{:incomplete_response, finish}`. |
+| Unrecognized finish | Fail with `{:incomplete_response, :unknown}`. |
+
+Incomplete replies are diagnostic only. They bypass response and recovery hooks,
+tool execution and history writes. Read the reply in `partial.pending_response`
+and qualified usage in `partial.usage`. An earlier stream report contributes
+a partial subtotal if the terminal lacks a report. An oversized reply keeps
+its finish and usage with a `payload_omitted` marker. The streaming text bound
+can stop consumption earlier with `{:retention_limit_exceeded, %{boundary: :stream}}`.
+
+The same handling applies to an adapter's `RequestError` with an incomplete
+finish. A provider's cancelled reply produces a failed run. Host cancellation
+of a running attempt uses reason `:cancelled` and status `:cancelled`.
+ReqLLM SSE requires finish evidence from a decoded chunk even when the
+materialized response reports success. [ReqLLM 1.31 response finishes](https://hex.pm/packages/req_llm/1.31.0/files/lib/req_llm/response.ex)
 
 `ExAgent.RunError` is an exception: `ExAgent.run!/3` raises the error that
 `run/3` returns. A paused run raises `ExAgent.RunPaused` from `run!/3`; its

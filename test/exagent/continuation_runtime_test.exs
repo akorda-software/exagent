@@ -133,7 +133,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
 
     def request(model, _, _, _) do
       send(model.owner, :unsupported_model_io)
-      {:ok, %Response{parts: [%Part.Text{content: "ordinary"}]}, model}
+      {:ok, %Response{finish_reason: :stop, parts: [%Part.Text{content: "ordinary"}]}, model}
     end
   end
 
@@ -271,7 +271,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
   } do
     owner = self()
     call = %Part.ToolCall{tool_name: "write", tool_call_id: <<"bad-", 255>>, args: %{}}
-    model = %ExAgent.Models.Test{script: [%Response{parts: [call]}]}
+    model = %ExAgent.Models.Test{script: [%Response{finish_reason: :tool_calls, parts: [call]}]}
 
     tool =
       Tool.new(
@@ -318,7 +318,11 @@ defmodule ExAgent.ContinuationRuntimeTest do
       config = %{config(store) | id: id}
 
       response =
-        %Response{parts: parts, usage: %ExAgent.Message.Usage{input_tokens: 2, output_tokens: 3}}
+        %Response{
+          finish_reason: :tool_calls,
+          parts: parts,
+          usage: %ExAgent.Message.Usage{input_tokens: 2, output_tokens: 3}
+        }
 
       model = %ExAgent.Models.Test{script: [response, "done"]}
       agent = ExAgent.new(model: model, tools: [tool], capabilities: caps)
@@ -346,7 +350,12 @@ defmodule ExAgent.ContinuationRuntimeTest do
     end
 
     model = %ExAgent.Models.Test{
-      script: [ExAgent.Message.new_response([%Part.Text{content: "注文"}, call]), "done"]
+      script: [
+        ExAgent.Message.new_response([%Part.Text{content: "注文"}, call],
+          finish_reason: :tool_calls
+        ),
+        "done"
+      ]
     }
 
     config = %{config(store) | id: "portable"}
@@ -2126,10 +2135,11 @@ defmodule ExAgent.ContinuationRuntimeTest do
     model = %ExAgent.Models.Test{
       script: [
         %Response{
+          finish_reason: :tool_calls,
           parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}],
           usage: usage
         },
-        %Response{parts: [%Part.Text{content: "done"}], usage: usage}
+        %Response{finish_reason: :stop, parts: [%Part.Text{content: "done"}], usage: usage}
       ]
     }
 
@@ -3125,7 +3135,11 @@ defmodule ExAgent.ContinuationRuntimeTest do
       script: [
         fn _, _ ->
           send(owner, :model_first)
-          %Response{parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}]}
+
+          %Response{
+            finish_reason: :tool_calls,
+            parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}]
+          }
         end,
         fn _, _ ->
           send(owner, :model_second)

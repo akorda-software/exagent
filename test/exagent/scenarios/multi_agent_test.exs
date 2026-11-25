@@ -106,7 +106,8 @@ defmodule ExAgent.Scenarios.MultiAgentTest do
             script: [
               Message.new_response([%Part.Text{content: "refund: $42"}],
                 usage: %Usage{input_tokens: 8, output_tokens: 3},
-                model_name: "test"
+                model_name: "test",
+                finish_reason: :stop
               )
             ]
           }

@@ -34,9 +34,12 @@ defmodule ExAgent.ContinuationSessionTest do
 
     model = %ExAgent.Models.Test{
       script: [
-        %Response{parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}]},
-        %Response{parts: [%Part.Text{content: "done"}]},
-        %Response{parts: [%Part.Text{content: "next"}]}
+        %Response{
+          finish_reason: :tool_calls,
+          parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}]
+        },
+        %Response{finish_reason: :stop, parts: [%Part.Text{content: "done"}]},
+        %Response{finish_reason: :stop, parts: [%Part.Text{content: "next"}]}
       ]
     }
 

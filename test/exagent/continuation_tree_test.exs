@@ -118,6 +118,7 @@ defmodule ExAgent.ContinuationTreeTest do
         model:
           model(owner, :root, [
             %Response{
+              finish_reason: :tool_calls,
               parts: [
                 call("delegate", "delegate-call", %{"prompt" => "child task"}),
                 call("sibling", "sibling-call")
@@ -649,6 +650,7 @@ defmodule ExAgent.ContinuationTreeTest do
         model:
           model(owner, :root, [
             %Response{
+              finish_reason: :tool_calls,
               parts: [
                 call("left", "left-call", %{"prompt" => "left"}),
                 call("right", "right-call", %{"prompt" => "right"}),
@@ -718,9 +720,14 @@ defmodule ExAgent.ContinuationTreeTest do
 
           response =
             case output do
-              %Part.ToolCall{} -> %Response{parts: [output]}
-              %Response{} -> output
-              text when is_binary(text) -> %Response{parts: [%Part.Text{content: text}]}
+              %Part.ToolCall{} ->
+                %Response{finish_reason: :tool_calls, parts: [output]}
+
+              %Response{} ->
+                output
+
+              text when is_binary(text) ->
+                %Response{finish_reason: :stop, parts: [%Part.Text{content: text}]}
             end
 
           %{response | usage: %ExAgent.Message.Usage{input_tokens: 1, output_tokens: 1}}

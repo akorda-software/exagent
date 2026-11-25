@@ -1,8 +1,9 @@
 defmodule ExAgent.Continuation.ModelRecovery do
   @moduledoc false
-  alias ExAgent.{Message, Retention}
+  alias ExAgent.{Message, Model, Retention}
   alias ExAgent.Continuation.{Frame, Outcome, Retry, ScopeLedger}
   alias ExAgent.Message.Usage
+  require Model
 
   def payload(record, effect_id, evidence) do
     effect = record["execution"]["effects"][effect_id]
@@ -21,6 +22,7 @@ defmodule ExAgent.Continuation.ModelRecovery do
                [:accounting, :model_data, :response]
              ],
          %Message.Response{} = response <- evidence[:response],
+         :ok <- completed(response.finish_reason),
          true <- Message.Response.validate_tool_call_ids(response) == :ok,
          true <- Retention.executable?([response]),
          {:ok, json} <- Message.checkpoint_response_json(response),
@@ -61,6 +63,9 @@ defmodule ExAgent.Continuation.ModelRecovery do
   rescue
     _ -> {:error, :invalid_model_reconciliation}
   end
+
+  defp completed(finish) when Model.complete_finish?(finish), do: :ok
+  defp completed(finish), do: {:error, {:incomplete_response, Model.normalize_finish(finish)}}
 
   def validate(record, payload, opts) do
     effect_id = payload["effect_id"]

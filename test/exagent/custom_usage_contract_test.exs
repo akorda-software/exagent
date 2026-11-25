@@ -72,14 +72,16 @@ defmodule ExAgent.CustomUsageContractTest do
 
           Message.new_response(
             [%Part.ToolCall{tool_name: "effect", tool_call_id: "effect-1", args: %{}}],
-            usage: usage
+            usage: usage,
+            finish_reason: :tool_calls
           )
         end,
         fn _, _ ->
           Agent.update(journal, &[:request | &1])
 
           Message.new_response([%Part.Text{content: "done"}],
-            usage: %Usage{input_tokens: 0, output_tokens: 0}
+            usage: %Usage{input_tokens: 0, output_tokens: 0},
+            finish_reason: :stop
           )
         end
       ]

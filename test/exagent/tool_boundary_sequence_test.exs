@@ -196,7 +196,7 @@ defmodule ExAgent.ToolBoundarySequenceTest do
         script: [
           fn _, _ ->
             Agent.update(journal, &[:model | &1])
-            %Response{parts: calls, usage: usage(1, 1)}
+            %Response{finish_reason: :tool_calls, parts: calls, usage: usage(1, 1)}
           end,
           fn _, _ ->
             Agent.update(journal, &[:unexpected_replay | &1])

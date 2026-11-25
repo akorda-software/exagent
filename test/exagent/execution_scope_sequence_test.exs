@@ -35,7 +35,17 @@ defmodule ExAgent.ExecutionScopeSequenceTest do
       end
 
       parts = if model.index == 0, do: model.parts, else: [%Part.Text{content: "done"}]
-      {:ok, %Response{parts: parts, usage: usage}, %{model | index: model.index + 1}}
+
+      {:ok,
+       %Response{
+         finish_reason:
+           if(Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.ToolCall)),
+             do: :tool_calls,
+             else: :stop
+           ),
+         parts: parts,
+         usage: usage
+       }, %{model | index: model.index + 1}}
     end
   end
 

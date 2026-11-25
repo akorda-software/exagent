@@ -223,6 +223,7 @@ defmodule ExAgent.OutputFunctionTest do
     responses =
       for {id, total} <- [{"first", -1}, {"second", 12}] do
         %Response{
+          finish_reason: :tool_calls,
           parts: [
             %Part.Text{content: "private " <> id},
             call("publish", id, total)
@@ -364,7 +365,10 @@ defmodule ExAgent.OutputFunctionTest do
 
     model = %Test{
       script: [
-        %Response{parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "e1", args: %{}}]},
+        %Response{
+          finish_reason: :tool_calls,
+          parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "e1", args: %{}}]
+        },
         {:tool_calls, [call(name, "o1", 7)]}
       ]
     }

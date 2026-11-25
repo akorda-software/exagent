@@ -11,9 +11,14 @@ defmodule PackageAcceptance.C7ExtensibleTest do
     def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
     def validate_resume(_, _, _, _), do: :ok
     def request(%{index: 0} = model, _, _, _) do
-      {:ok, %Response{parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{"n" => 2}}]}, %{model | index: 1}}
+      call = %Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{"n" => 2}}
+      {:ok, %Response{parts: [call], finish_reason: :tool_calls}, %{model | index: 1}}
     end
-    def request(model, _, _, _), do: {:ok, %Response{parts: [%Part.Text{content: "custom done"}]}, %{model | index: model.index + 1}}
+
+    def request(model, _, _, _) do
+      response = %Response{parts: [%Part.Text{content: "custom done"}], finish_reason: :stop}
+      {:ok, response, %{model | index: model.index + 1}}
+    end
   end
 
   defmodule CustomStore do

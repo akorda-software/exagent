@@ -531,6 +531,7 @@ defmodule ExAgent.CoreContractTest do
         ],
         execute <- [&ExAgent.run/2, &ExAgent.run_stream/2] do
       response = %Response{
+        finish_reason: :tool_calls,
         parts: [call("write", %{}, id)],
         usage: %Usage{input_tokens: 1, output_tokens: 1}
       }
@@ -844,7 +845,10 @@ defmodule ExAgent.CoreContractTest do
   test "a failed stream prices usage explicitly supplied in its partial response" do
     owner = self()
     usage = %Usage{input_tokens: 3, output_tokens: 2}
-    response = Message.new_response([%Part.Text{content: "later"}], usage: usage)
+
+    response =
+      Message.new_response([%Part.Text{content: "later"}], usage: usage, finish_reason: :stop)
+
     error = %RequestError{provider: :test, reason: :lost, partial_response: response}
 
     source = %Source{
@@ -1171,6 +1175,11 @@ defmodule ExAgent.CoreContractTest do
 
   defp response(parts, input \\ 1),
     do: %Response{
+      finish_reason:
+        if(Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.ToolCall)),
+          do: :tool_calls,
+          else: :stop
+        ),
       parts: parts,
       usage: %Usage{input_tokens: input, output_tokens: 1, details: %{cache: %{read: 2}}}
     }

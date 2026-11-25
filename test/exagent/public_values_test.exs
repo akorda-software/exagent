@@ -24,7 +24,8 @@ defmodule ExAgent.PublicValuesTest do
     usage = Usage.normalized(%{input_tokens: 2, cached_tokens: 1, total_cost: 0.001})
     usage = put_in(usage.details["custom"], private)
 
-    reply = Message.new_response([%Part.Text{content: "done"}], usage: usage)
+    reply =
+      Message.new_response([%Part.Text{content: "done"}], usage: usage, finish_reason: :stop)
 
     assert {:ok, %{run_id: run, usage: original}} =
              ExAgent.run(ExAgent.new(name: "usage-export", model: %Test{script: [reply]}), "go")
@@ -356,7 +357,9 @@ defmodule ExAgent.PublicValuesTest do
       details: %{"cached_tokens" => 0, "label" => "private-canary"}
     }
 
-    response = Message.new_response([%Part.Text{content: "ok"}], usage: usage)
+    response =
+      Message.new_response([%Part.Text{content: "ok"}], usage: usage, finish_reason: :stop)
+
     {:ok, server} = Server.start_link(agent: ExAgent.new(model: %Test{script: [response]}))
     assert {:ok, result} = Server.chat(server, "go")
     assert {:ok, summary} = Runtime.info(server, events: 20)

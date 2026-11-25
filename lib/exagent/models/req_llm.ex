@@ -86,7 +86,8 @@ defmodule ExAgent.Models.ReqLLM do
     output uses `text.format` with `strict: false`. `max_tokens` is sent as
     `max_completion_tokens` and must be at least 16. Stock reads every status
     but `incomplete` as a stop; here only `completed` can authorize tools or
-    output, `failed` is `:error` and any other status `:incomplete`. Responses
+    output. `failed` is `:error`, `cancelled` is `:cancelled` and other
+    non-completed statuses with a success finish become `:incomplete`. Responses
     has no sampling controls in stock, so `temperature`, `top_p` and penalties
     reject.
   - **OpenRouter.** `:enabled` replays stock `reasoning_details` unchanged and
@@ -199,8 +200,9 @@ defmodule ExAgent.Models.ReqLLM do
   """
   @behaviour ExAgent.Model
   alias Elixir.ReqLLM, as: Backend
-  alias ExAgent.{Message, ModelProfile, ModelSettings, RequestError}
+  alias ExAgent.{Message, Model, ModelProfile, ModelSettings, RequestError}
   alias Message.{Part, Continuation}
+  require Model
   alias Backend.Message, as: BackendMessage
   alias Backend.Message.ContentPart, as: Content
   alias Backend.Message.ReasoningDetails
@@ -838,10 +840,11 @@ defmodule ExAgent.Models.ReqLLM do
 
         case invoke(model, resolved, context, opts, params.deadline, mode) do
           {:ok, response} ->
-            response = %{response | finish_reason: finish_reason(model, response)}
+            finish = resolved |> catalogue_profile() |> finish_reason(response)
+            response = %{response | finish_reason: Model.normalize_finish(finish)}
             streamed? = mode != :buffered
 
-            if response.finish_reason in [:stop, :tool_calls] do
+            if Model.complete_finish?(response.finish_reason) do
               {:ok, response!(response, resolved, endpoint, model, params.output_mode, streamed?),
                model}
             else
@@ -915,11 +918,12 @@ defmodule ExAgent.Models.ReqLLM do
   # Stock reads every Responses status except "incomplete" as a stop, including
   # "failed", "cancelled", "in_progress" and a missing one. Only a completed
   # response may authorize tools or output (R1.2).
-  defp finish_reason(%{profile: :openai_responses_v1}, response) do
+  defp finish_reason(:openai_responses_v1, response) do
     case Map.get(response.provider_meta || %{}, "status") do
       "completed" -> response.finish_reason
       "failed" -> :error
-      _ when response.finish_reason in [:stop, :tool_calls] -> :incomplete
+      "cancelled" -> :cancelled
+      _ when Model.complete_finish?(response.finish_reason) -> :incomplete
       _ -> response.finish_reason
     end
   end
@@ -927,24 +931,43 @@ defmodule ExAgent.Models.ReqLLM do
   # Stock reads a Gemini candidate without `finishReason` (or a body without
   # candidates, such as a blocked prompt) as a stop. Only Gemini's own `STOP`
   # may authorize tools or output.
-  defp finish_reason(%{profile: :gemini_v1}, response) do
+  defp finish_reason(:gemini_v1, response) do
     meta = response.provider_meta || %{}
 
     case Map.get(meta, "finish_reason_raw", Map.get(meta, :finish_reason_raw)) do
-      "STOP" -> response.finish_reason
-      _ when response.finish_reason in [nil, :stop, :tool_calls] -> :incomplete
-      _ -> response.finish_reason
+      "STOP" ->
+        response.finish_reason
+
+      _ when is_nil(response.finish_reason) or Model.complete_finish?(response.finish_reason) ->
+        :incomplete
+
+      _ ->
+        response.finish_reason
     end
   end
 
-  defp finish_reason(_model, response), do: response.finish_reason
+  defp finish_reason(_profile, response), do: response.finish_reason
 
   defp partial_response(response, resolved, endpoint, model, output_mode, streamed?) do
     response!(response, resolved, endpoint, model, output_mode, streamed?)
   rescue
-    _ -> nil
+    _ -> usage_only_response(response, model, resolved)
   catch
-    _, _ -> nil
+    _, _ -> usage_only_response(response, model, resolved)
+  end
+
+  # Bad or truncated tool arguments can prevent projection without erasing a
+  # stock usage report. No unvalidated content is retained on this path.
+  defp usage_only_response(response, model, resolved) do
+    output? =
+      match?(%BackendMessage{content: [_ | _]}, response.message) or
+        match?(%BackendMessage{tool_calls: [_ | _]}, response.message)
+
+    Message.new_response([],
+      model_name: resolved.id,
+      finish_reason: response.finish_reason,
+      usage: usage(response, model, resolved, output?)
+    )
   end
 
   @impl true
@@ -1721,7 +1744,7 @@ defmodule ExAgent.Models.ReqLLM do
       "reasoning" => items
     }
 
-    usage = usage(response, model, resolved, parts ++ calls)
+    usage = usage(response, model, resolved, parts != [] or calls != [])
 
     Message.new_response(parts ++ calls,
       model_name: resolved.id,
@@ -1763,11 +1786,11 @@ defmodule ExAgent.Models.ReqLLM do
     reasoning: [:reasoning_tokens, :reasoning]
   ]
 
-  defp usage(response, model, resolved, parts) do
+  defp usage(response, model, resolved, output?) do
     public =
       response
       |> Backend.Response.usage()
-      |> honest_usage(parts)
+      |> honest_usage(output?)
       |> reported_usage(model, resolved)
 
     usage = ExAgent.Message.Usage.normalized(public, usage_currency(resolved))
@@ -1895,7 +1918,7 @@ defmodule ExAgent.Models.ReqLLM do
   # A report of zero input and zero output alongside output cannot be a real
   # count: stock fills absent metrics with zero for some providers.
   @token_keys [:input_tokens, :input, :output_tokens, :output, :total_tokens]
-  defp honest_usage(public, [_ | _]) when is_map(public) do
+  defp honest_usage(public, true) when is_map(public) do
     case ExAgent.Message.Usage.normalized(public) do
       %{input_tokens: 0, output_tokens: 0} ->
         Map.drop(public, @token_keys ++ Enum.map(@token_keys, &Atom.to_string/1))
@@ -1905,7 +1928,7 @@ defmodule ExAgent.Models.ReqLLM do
     end
   end
 
-  defp honest_usage(public, _parts), do: public
+  defp honest_usage(public, _output?), do: public
 
   # Stock reasoning details are replayed as-is only by the 2.x text profile and
   # OpenRouter with reasoning; the 3.0 profiles store typed items instead.

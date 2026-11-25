@@ -43,8 +43,10 @@ defmodule WithoutEctoProbe do
     def profile(_), do: %ExAgent.ModelProfile{supports_json_schema_output: true}
 
     def request(model, _, _, %{output_mode: :native, output_object: %{module: nil}}) do
-      {:ok, ExAgent.Message.new_response([%ExAgent.Message.Part.Text{content: ~s({"value":7})}]),
-       model}
+      {:ok,
+       ExAgent.Message.new_response([%ExAgent.Message.Part.Text{content: ~s({"value":7})}],
+         finish_reason: :stop
+       ), model}
     end
   end
 

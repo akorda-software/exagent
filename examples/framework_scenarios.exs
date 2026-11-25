@@ -82,7 +82,11 @@ defmodule ExAgent.FrameworkScenarios do
               end
 
             # Every successful request reports the same known synthetic usage.
-            %Response{parts: parts, usage: %Usage{input_tokens: 3, output_tokens: 2}}
+            %Response{
+              finish_reason: if(is_tuple(value), do: :tool_calls, else: :stop),
+              parts: parts,
+              usage: %Usage{input_tokens: 3, output_tokens: 2}
+            }
           end
         end)
     }

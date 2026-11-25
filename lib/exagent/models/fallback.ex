@@ -38,7 +38,8 @@ defmodule ExAgent.Models.Fallback do
   A gateway may still bill an upstream attempt behind a 502 or 504. Other
   errors, including configuration errors detected before IO, return
   immediately. A streaming request is retried only when its first event is a
-  retryable error. The first nonterminal event commits the stream, even a
+  retryable error. An incomplete model reply commits the attempt. The first
+  nonterminal event commits the stream, even a
   `:usage` update that produced no public text. A later failure returns the
   error and its usage without making another provider attempt.
   A buffered result that violates `c:ExAgent.Model.request/4` ends the request
@@ -521,6 +522,8 @@ defmodule ExAgent.Models.Fallback do
   end
 
   defp fits_deadline?(delay, deadline), do: is_nil(deadline) or now() + delay < deadline
+
+  defp retryable?(%RequestError{reason: {:incomplete_response, _}}, _model), do: false
 
   defp retryable?(%RequestError{partial_response: nil, status: status}, model)
        when is_integer(status),

@@ -38,6 +38,7 @@ defmodule ExAgent.RateLimiterTest do
         _ ->
           {:ok,
            %Response{
+             finish_reason: :stop,
              parts: [%Message.Part.Text{content: "ok"}],
              usage: if(is_struct(reply, Usage), do: reply)
            }, model}
@@ -295,7 +296,8 @@ defmodule ExAgent.RateLimiterTest do
           _,
           _
         ) do
-      {:recover, %Response{parts: [%Message.Part.Text{content: "local answer"}]}}
+      {:recover,
+       %Response{finish_reason: :stop, parts: [%Message.Part.Text{content: "local answer"}]}}
     end
   end
 

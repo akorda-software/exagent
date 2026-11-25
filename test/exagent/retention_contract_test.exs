@@ -92,7 +92,15 @@ defmodule ExAgent.RetentionContractTest do
   end
 
   defp response(parts),
-    do: %Response{parts: parts, usage: Usage.qualify(%Usage{input_tokens: 2, output_tokens: 3})}
+    do: %Response{
+      finish_reason:
+        if(Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.ToolCall)),
+          do: :tool_calls,
+          else: :stop
+        ),
+      parts: parts,
+      usage: Usage.qualify(%Usage{input_tokens: 2, output_tokens: 3})
+    }
 
   defp text(text), do: response([%Part.Text{content: text}])
   defp call(id), do: %Part.ToolCall{tool_name: "effect", tool_call_id: id, args: %{}}

@@ -45,7 +45,11 @@ defmodule ExAgent.OutputPreviewTest do
       do: %ExAgent.ModelProfile{supports_tools: true, supports_json_schema_output: true}
 
     def request(_, _, _, _), do: {:error, :stream_only}
-    def request_stream(m, _, _, _), do: m.deltas ++ [{:response, %Response{parts: [m.final]}, m}]
+
+    def request_stream(m, _, _, _) do
+      finish = if is_struct(m.final, Part.ToolCall), do: :tool_calls, else: :stop
+      m.deltas ++ [{:response, %Response{parts: [m.final], finish_reason: finish}, m}]
+    end
   end
 
   defmodule Draft do

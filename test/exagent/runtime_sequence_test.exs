@@ -87,7 +87,8 @@ defmodule ExAgent.RuntimeSequenceTest do
              do: %Usage{input_tokens: 5, output_tokens: 3},
              else: %Usage{input_tokens: 2, output_tokens: 1}
            ),
-         model_name: "sequence"
+         model_name: "sequence",
+         finish_reason: if(answer?, do: :stop, else: :tool_calls)
        ), model}
     end
 

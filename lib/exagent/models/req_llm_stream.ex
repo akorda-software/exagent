@@ -1,7 +1,9 @@
 defmodule ExAgent.Models.ReqLLMStream do
   @moduledoc false
+  alias ExAgent.Model
   alias ExAgent.Observability.OpenTelemetry
   alias ReqLLM.StreamResponse
+  require Model
 
   @chunk_bytes 65_536
   @response_bytes 1_048_576
@@ -21,19 +23,19 @@ defmodule ExAgent.Models.ReqLLMStream do
 
   def process(stream, emit) do
     key = make_ref()
-    Process.put(key, {0, 0})
+    Process.put(key, {0, 0, false})
 
     try do
       StreamResponse.process_stream(stream,
         on_chunk: fn chunk ->
-          {count, bytes} = Process.get(key)
+          {count, bytes, finish?} = Process.get(key)
           size = :erlang.external_size(chunk)
 
           cond do
             size > @chunk_bytes -> fail!({:stream_limit, :chunk_bytes})
             count + 1 > @chunks -> fail!({:stream_limit, :chunks})
             bytes + size > @response_bytes -> fail!({:stream_limit, :response_bytes})
-            true -> Process.put(key, {count + 1, bytes + size})
+            true -> Process.put(key, {count + 1, bytes + size, finish? or finish_chunk?(chunk)})
           end
         end,
         on_result: fn text -> emit.({:text_delta, text}) end,
@@ -41,12 +43,24 @@ defmodule ExAgent.Models.ReqLLMStream do
         on_tool_call: fn chunk -> emit_tool_start(chunk, emit) end,
         on_meta: fn chunk -> emit_tool_fragment(chunk, emit) end
       )
+      |> reject_inferred_finish(elem(Process.get(key), 2))
       |> unwrap_http_error()
     after
       Process.delete(key)
       close_backend(stream)
     end
   end
+
+  # Stock can synthesize :stop on [DONE] without a model finish. Keep success
+  # only when a public decoded chunk supplied a finish reason.
+  defp finish_chunk?(%{type: :meta, metadata: %{finish_reason: finish}}), do: not is_nil(finish)
+  defp finish_chunk?(_), do: false
+
+  defp reject_inferred_finish({:ok, %{finish_reason: finish} = response}, false)
+       when Model.complete_finish?(finish),
+       do: {:ok, %{response | finish_reason: nil}}
+
+  defp reject_inferred_finish(result, _), do: result
 
   # Only the stock wrapper carrying a direct HTTP failure has a known status.
   def unwrap_http_error(

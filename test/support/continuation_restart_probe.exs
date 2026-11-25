@@ -106,6 +106,7 @@ defmodule ContinuationRestartTree do
       model:
         model(write, "root", [
           %Response{
+            finish_reason: :tool_calls,
             parts: [
               call("left", "left", %{"prompt" => "middle task"}),
               call("right", "right", %{"prompt" => "right task"}),
@@ -141,9 +142,9 @@ defmodule ContinuationRestartTree do
 
             response =
               case value do
-                %Part.ToolCall{} -> %Response{parts: [value]}
+                %Part.ToolCall{} -> %Response{finish_reason: :tool_calls, parts: [value]}
                 %Response{} -> value
-                text -> Message.new_response([%Part.Text{content: text}])
+                text -> Message.new_response([%Part.Text{content: text}], finish_reason: :stop)
               end
 
             %{response | usage: %Usage{input_tokens: 1, output_tokens: 1}}

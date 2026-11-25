@@ -15,7 +15,9 @@ defmodule ExAgent.RuntimeCountersPersistenceTest do
 
     def request(model, _, _, _) do
       send(model.owner, :requested)
-      {:ok, ExAgent.Message.new_response([%Part.Text{content: "done"}]), model}
+
+      {:ok, ExAgent.Message.new_response([%Part.Text{content: "done"}], finish_reason: :stop),
+       model}
     end
   end
 

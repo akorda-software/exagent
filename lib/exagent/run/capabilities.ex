@@ -395,7 +395,7 @@ defmodule ExAgent.Run.Capabilities do
       not (is_list(parts) and Enum.all?(parts, &supplied_part?/1)) ->
         {:error, {:invalid_field, :parts}}
 
-      response.finish_reason not in [nil, :stop] ->
+      response.finish_reason != :stop ->
         {:error, {:invalid_field, :finish_reason}}
 
       not (is_nil(response.model_name) or is_binary(response.model_name)) ->

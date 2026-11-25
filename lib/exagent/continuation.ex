@@ -920,6 +920,8 @@ defmodule ExAgent.Continuation do
   1 to 512 bytes. Invalid IDs return `{:error, :invalid_model_reconciliation}`
   before the record is updated.
   The response must meet the same JSON portability checks as a new model checkpoint.
+  It must carry `:stop` or `:tool_calls`. An incomplete response returns
+  `{:error, {:incomplete_response, finish_reason}}` before the record is updated.
   Once an effect retry is authorized, its original effect ID returns
   `{:error, :invalid_model_reconciliation}`. Use the active attempt's effect ID
   when reconciling its response.

@@ -264,10 +264,13 @@ defmodule ExAgent.ServerHistoryPageTest do
     count = %{"count" => 7}
 
     response =
-      Message.new_response([
-        %Part.Text{content: "candidate aside"},
-        %Part.ToolCall{tool_name: "final_result", tool_call_id: "output", args: count}
-      ])
+      Message.new_response(
+        [
+          %Part.Text{content: "candidate aside"},
+          %Part.ToolCall{tool_name: "final_result", tool_call_id: "output", args: count}
+        ],
+        finish_reason: :tool_calls
+      )
 
     agent = ExAgent.new(model: %Test{script: [response]}, output: @count_schema)
     server = start_supervised!({Server, agent: agent})
@@ -355,7 +358,7 @@ defmodule ExAgent.ServerHistoryPageTest do
         fn ->
           slice = binary_part(:binary.copy("a", 16_384), 800, 96)
           assert :binary.referenced_byte_size(slice) == 16_384
-          Message.new_response([%Message.Part.Text{content: slice}])
+          Message.new_response([%Message.Part.Text{content: slice}], finish_reason: :stop)
         end
       ]
     }

@@ -109,6 +109,7 @@ defmodule ExAgent.ObservabilityExample do
                  }
                ]},
               %Response{
+                finish_reason: :stop,
                 parts: [%Part.Text{content: "complete"}],
                 usage: %Usage{input_tokens: 10, output_tokens: 2, details: %{cached_tokens: 4}}
               }

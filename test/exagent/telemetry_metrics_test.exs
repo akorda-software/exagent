@@ -68,6 +68,7 @@ defmodule ExAgent.TelemetryMetricsTest do
     on_exit(fn -> :telemetry.detach(id) end)
 
     response = %Response{
+      finish_reason: :stop,
       parts: [%Part.Text{content: "done"}],
       usage: %Usage{input_tokens: 7, output_tokens: nil}
     }

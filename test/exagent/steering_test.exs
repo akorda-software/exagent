@@ -371,7 +371,7 @@ defmodule ExAgent.SteeringTest do
     request =
       Test.stream(
         [text_delta: "draft", await: fn -> gate(owner, :model, :ok) end],
-        {:finish, Message.new_response([%Part.Text{content: "done"}])}
+        {:finish, Message.new_response([%Part.Text{content: "done"}], finish_reason: :stop)}
       )
 
     agent = ExAgent.new(model: model([request]))

@@ -72,7 +72,9 @@ events = Enum.to_list(ExAgent.run_stream(agent, "Start"))
 %{output: nil, usage_status: :partial, usage: %{output_tokens: nil}} = partial
 ```
 
-To finish, pass `{:finish, ExAgent.Message.new_response(parts, finish_reason: :stop)}`.
+To finish a text reply, pass
+`{:finish, ExAgent.Message.new_response(parts, finish_reason: :stop)}`.
+Use `finish_reason: :tool_calls` for a completed tool batch.
 The response supplies the authoritative text or tool calls. For tool arguments,
 use `{:tool_call_delta, %{index: 0, name: "lookup", fragment: "{"}}` followed
 by fragments with the same index. Request previews with `tool_call_deltas: true`.
@@ -245,7 +247,9 @@ to record and `--live` for an explicitly live run. Cassettes omit request bodies
 by default. Under `fixtures:` in the suite's `options/0`, `redact_request:`
 filters canonical requests before hashing. `store_requests: true` also saves
 the filtered request. `redact_response:` filters recorded responses before
-the run receives them.
+the run receives them. The model's finish stays attached to the response.
+An incomplete finish aborts recording. For older cassettes with missing
+finishes, record the interactions again with explicit finish evidence.
 The response redactor receives citations with inherited excerpts and ranges
 cleared. Return any safe excerpts and verified ranges explicitly on the
 citations in the redacted response. Re-record any existing cassettes that

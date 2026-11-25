@@ -12,7 +12,7 @@ defmodule ExAgent.R2BaseContractTest do
 
     def request(model, _, _, _) do
       send(model.owner, :model_called)
-      {:ok, Message.new_response([%Part.Text{content: "done"}]), model}
+      {:ok, Message.new_response([%Part.Text{content: "done"}], finish_reason: :stop), model}
     end
   end
 
@@ -52,7 +52,14 @@ defmodule ExAgent.R2BaseContractTest do
           ],
           else: [%Part.Text{content: "done"}]
 
-      {:ok, Message.new_response(parts), %{model | index: model.index + 1}}
+      {:ok,
+       Message.new_response(parts,
+         finish_reason:
+           if(Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.ToolCall)),
+             do: :tool_calls,
+             else: :stop
+           )
+       ), %{model | index: model.index + 1}}
     end
   end
 

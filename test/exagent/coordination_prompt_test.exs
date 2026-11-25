@@ -108,6 +108,7 @@ defmodule ExAgent.CoordinationPromptTest do
             # Exercise malformed adapter input directly, including argument
             # names that the public message constructor rejects.
             %Message.Response{
+              finish_reason: :tool_calls,
               usage: %Message.Usage{input_tokens: 1, output_tokens: 1},
               parts: [
                 %Part.ToolCall{tool_name: "delegate", args: args, tool_call_id: "delegate-1"}

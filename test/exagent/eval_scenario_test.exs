@@ -200,7 +200,8 @@ defmodule ExAgent.EvalScenarioTest do
   test "failed turns retain earlier accounting and unknown token dimensions", _ctx do
     reply = fn input, output ->
       Message.new_response([%Part.Text{content: "done"}],
-        usage: %Usage{input_tokens: input, output_tokens: output}
+        usage: %Usage{input_tokens: input, output_tokens: output},
+        finish_reason: :stop
       )
     end
 

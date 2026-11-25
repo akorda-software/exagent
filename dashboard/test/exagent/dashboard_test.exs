@@ -62,7 +62,12 @@ defmodule ExAgent.DashboardTest do
           ],
           else: [%Part.Text{content: "answer " <> secret()}]
 
-      {:ok, %Response{parts: parts, usage: model.usage}, model}
+      {:ok,
+       %Response{
+         finish_reason: if(match?([%Part.ToolCall{}], parts), do: :tool_calls, else: :stop),
+         parts: parts,
+         usage: model.usage
+       }, model}
     end
 
     defp secret, do: "secret-7f3a91"
@@ -321,7 +326,7 @@ defmodule ExAgent.DashboardTest do
     candidate = "rejected-stream-candidate"
     undeclared = "rejected-preview-tool-name"
     guard = Guardrail.output("deny-candidate", fn _ -> {:tripwire, nil} end)
-    response = %Response{parts: [%Part.Text{content: candidate}]}
+    response = %Response{finish_reason: :stop, parts: [%Part.Text{content: candidate}]}
 
     script =
       Test.stream(

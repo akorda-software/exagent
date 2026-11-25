@@ -25,7 +25,13 @@ defmodule ExAgent.Observability.AccountingProjectionTest do
 
     def request(model, _, _, _) do
       send(model.owner, :request)
-      {:ok, %Response{parts: [%Part.Text{content: "private-output"}], usage: model.usage}, model}
+
+      {:ok,
+       %Response{
+         finish_reason: :stop,
+         parts: [%Part.Text{content: "private-output"}],
+         usage: model.usage
+       }, model}
     end
   end
 
@@ -169,10 +175,11 @@ defmodule ExAgent.Observability.AccountingProjectionTest do
         model: %ExAgent.Models.Test{
           script: [
             %Response{
+              finish_reason: :tool_calls,
               parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}],
               usage: usage
             },
-            %Response{parts: [%Part.Text{content: "done"}], usage: nil}
+            %Response{finish_reason: :stop, parts: [%Part.Text{content: "done"}], usage: nil}
           ]
         },
         tools: [

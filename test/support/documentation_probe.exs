@@ -330,7 +330,10 @@ defmodule DocumentationProbe do
     primary = model.(:openai, "shared-model")
 
     reply =
-      ExAgent.Message.new_response([%Part.Text{content: "Answer."}], model_name: "shared-model")
+      ExAgent.Message.new_response([%Part.Text{content: "Answer."}],
+        model_name: "shared-model",
+        finish_reason: :stop
+      )
 
     {:ok, result} = ExAgent.run(ExAgent.new(model: %TestModel{script: [reply]}), "Read")
     snippet = block("docs/guides/models-and-limits.md", "### Report the answering route")
@@ -849,7 +852,13 @@ defmodule DocumentationProbe do
           {%{"cached_tokens" => 0}, 0}
         ] do
       usage = %Usage{input_tokens: 3, output_tokens: 2, details: details}
-      reply = ExAgent.Message.new_response([%Part.Text{content: "ready"}], usage: usage)
+
+      reply =
+        ExAgent.Message.new_response([%Part.Text{content: "ready"}],
+          usage: usage,
+          finish_reason: :stop
+        )
+
       agent = ExAgent.new(model: %TestModel{script: [reply]})
       assert {:ok, %{run_id: run_id}} = ExAgent.run(agent, "Check")
 

@@ -38,6 +38,7 @@ defmodule ExAgent.EvalJudgeTest do
   # One reply per review, without usage.
   defp unmetered(text),
     do: %Response{
+      finish_reason: :stop,
       parts: [%Part.Text{content: text}],
       usage: %Usage{input_tokens: nil, output_tokens: nil}
     }

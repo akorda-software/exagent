@@ -299,6 +299,29 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     refute inspect(spans) =~ @secret
   end
 
+  test "provider cancellation and a missing finish both fail the model span", %{tracing: tracing} do
+    for finish <- [:cancelled, nil], stream? <- [false, true] do
+      response = %Response{
+        parts: [%Part.Text{content: @secret}],
+        finish_reason: finish,
+        usage: %Usage{input_tokens: 7, output_tokens: nil}
+      }
+
+      agent = ExAgent.new(model: %TestModel{script: [response]}, observability: tracing)
+
+      assert {:error, %RunError{reason: {:incomplete_response, ^finish}}} =
+               ExAgent.run(agent, @secret, stream_text: stream?)
+
+      spans = collect(2)
+      [model] = kind(spans, :model)
+      assert model.attrs["exagent.status"] == "failed"
+      assert model.attrs["error.type"] == "incomplete_response"
+      assert model.attrs["exagent.usage.reported_input_tokens"] == 7
+      refute Map.has_key?(model.attrs, "gen_ai.usage.output_tokens")
+      refute inspect(spans) =~ @secret
+    end
+  end
+
   test "failed compaction reports its span outcome and zero estimated savings", %{
     tracing: tracing
   } do
@@ -652,6 +675,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       )
 
     response = %Response{
+      finish_reason: :tool_calls,
       parts: [call("fail", "fail-1")],
       usage: %Usage{input_tokens: 10, output_tokens: 2}
     }
@@ -698,7 +722,11 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
           secret: @secret
         })
 
-      response = %Response{parts: [%Part.Text{content: "done"}], usage: usage}
+      response = %Response{
+        finish_reason: :stop,
+        parts: [%Part.Text{content: "done"}],
+        usage: usage
+      }
 
       assert {:ok, result} =
                ExAgent.run(
@@ -995,6 +1023,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
       else
         [
           %Response{
+            finish_reason: :tool_calls,
             parts: [call("advance", "advance-1")],
             usage: %Usage{input_tokens: 10, output_tokens: 2}
           },
@@ -1323,6 +1352,7 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
 
   defp response(text, input, output, details \\ %{}),
     do: %Response{
+      finish_reason: :stop,
       parts: [%Part.Text{content: text}],
       usage: %Usage{input_tokens: input, output_tokens: output, details: details}
     }

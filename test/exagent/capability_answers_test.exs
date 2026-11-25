@@ -22,7 +22,13 @@ defmodule ExAgent.CapabilityAnswersTest do
 
     def on_model_request_error(cap, reason, _req, _ctx) do
       send(cap.owner, {:error_hook, reason})
-      {:recover, %Response{parts: [%Part.Text{content: "fallback"}], model_name: "fallback"}}
+
+      {:recover,
+       %Response{
+         finish_reason: :stop,
+         parts: [%Part.Text{content: "fallback"}],
+         model_name: "fallback"
+       }}
     end
   end
 
@@ -48,7 +54,7 @@ defmodule ExAgent.CapabilityAnswersTest do
     def before_model_request(_cap, req, _ctx),
       do:
         if(req.step == 1,
-          do: {:skip, %Response{parts: [%Part.Text{content: "cached"}]}},
+          do: {:skip, %Response{finish_reason: :stop, parts: [%Part.Text{content: "cached"}]}},
           else: {:ok, req}
         )
   end
@@ -84,7 +90,7 @@ defmodule ExAgent.CapabilityAnswersTest do
     %{store: Store.scoped({Store.ETS, __MODULE__}, "capability-answers")}
   end
 
-  defp answer(text), do: %Response{parts: [%Part.Text{content: text}]}
+  defp answer(text), do: %Response{finish_reason: :stop, parts: [%Part.Text{content: text}]}
 
   defp observed(name) do
     owner = self()
@@ -158,7 +164,7 @@ defmodule ExAgent.CapabilityAnswersTest do
 
       assert {:ok, result} = ExAgent.run(agent, "hi", deps: %{owner: self()})
       assert %{output: "cached", request_count: 0} = result
-      assert [%Request{}, %Response{usage: usage, finish_reason: nil}] = result.messages
+      assert [%Request{}, %Response{usage: usage, finish_reason: :stop}] = result.messages
       assert usage == Usage.sum([])
       assert {usage.input_tokens, usage.output_tokens} == {0, 0}
       assert {result.usage.input_tokens, result.usage.output_tokens} == {0, 0}
@@ -178,6 +184,8 @@ defmodule ExAgent.CapabilityAnswersTest do
          {:invalid_field, :parts}},
         {%{answer("x") | continuation: %{"items" => []}}, {:invalid_field, :continuation}},
         {%{answer("x") | finish_reason: :length}, {:invalid_field, :finish_reason}},
+        {%{answer("x") | finish_reason: :cancelled}, {:invalid_field, :finish_reason}},
+        {%{answer("x") | finish_reason: nil}, {:invalid_field, :finish_reason}},
         {:cached, :invalid_return}
       ]
 

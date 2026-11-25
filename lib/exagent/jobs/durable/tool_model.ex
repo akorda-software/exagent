@@ -33,7 +33,9 @@ if Code.ensure_loaded?(Oban) do
       with %Part.User{content: text} when is_binary(text) <- List.last(List.last(messages).parts),
            {:ok, args} when is_map(args) <- JSON.decode_unique(text) do
         call = %Part.ToolCall{tool_name: model.name, tool_call_id: "job-tool", args: args}
-        {:ok, Message.new_response([call]), %{model | stage: "result"}}
+
+        {:ok, Message.new_response([call], finish_reason: :tool_calls),
+         %{model | stage: "result"}}
       else
         _ -> result(model, "invalid_arguments", nil)
       end
@@ -68,7 +70,7 @@ if Code.ensure_loaded?(Oban) do
           text
         end
 
-      {:ok, Message.new_response([%Part.Text{content: text}]), model}
+      {:ok, Message.new_response([%Part.Text{content: text}], finish_reason: :stop), model}
     end
   end
 end

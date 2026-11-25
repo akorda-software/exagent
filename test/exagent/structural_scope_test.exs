@@ -16,6 +16,7 @@ defmodule ExAgent.StructuralScopeTest do
 
       {:ok,
        %Response{
+         finish_reason: :stop,
          parts: [%Part.Text{content: model.label}],
          usage: %Usage{input_tokens: 2, output_tokens: 3}
        }, model}

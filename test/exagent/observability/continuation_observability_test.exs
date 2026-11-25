@@ -430,6 +430,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
           send(owner, :model_first)
 
           %Response{
+            finish_reason: :tool_calls,
             parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}],
             usage: %Usage{input_tokens: 3, output_tokens: 2}
           }
@@ -438,6 +439,7 @@ defmodule ExAgent.Observability.ContinuationObservabilityTest do
           send(owner, :model_second)
 
           %Response{
+            finish_reason: :stop,
             parts: [%Part.Text{content: "private-output"}],
             usage: %Usage{input_tokens: 3, output_tokens: 2}
           }

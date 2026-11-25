@@ -11,6 +11,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- New model replies require `:stop` or `:tool_calls`. A missing finish or
+  `:cancelled` yields `{:incomplete_response, finish}` before after-model hooks,
+  tool execution or history writes. Available usage still counts. Qualify
+  explicit responses from custom adapters, Test scripts and C7 reconciliation.
+  Re-record cassettes with missing finishes. Existing snapshots and C7
+  journals still read historical replies.
+  [Migration](guides/migration.md#emit-explicit-model-finishes)
+
 - `Message.new_response/2` names the invalid `Usage` field, for example
   `:usage.accounting.source` for a missing source. Rescue `ArgumentError`
   by class or update comparisons against its old generic message.

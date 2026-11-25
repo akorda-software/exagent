@@ -118,6 +118,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   """
 
   alias ExAgent.Message.{Part, Request, Response, Usage}
+  require ExAgent.Model
 
   defstruct content: false,
             redact: nil,
@@ -846,8 +847,8 @@ defmodule ExAgent.Observability.OpenTelemetry do
   defp outcome({:ok, %{status: :paused}}), do: {"paused", nil}
 
   defp outcome({:ok, %Response{finish_reason: reason}, _})
-       when reason in [:length, :content_filter, :unknown, :incomplete, :error],
-       do: {"failed", {:incomplete_response, reason}}
+       when not ExAgent.Model.complete_finish?(reason),
+       do: {"failed", {:incomplete_response, ExAgent.Model.normalize_finish(reason)}}
 
   defp outcome({:stream_response, %Response{} = response, _, _, _}),
     do: outcome({:ok, response, nil})

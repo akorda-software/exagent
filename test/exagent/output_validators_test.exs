@@ -680,7 +680,11 @@ defmodule ExAgent.OutputValidatorsTest do
           script: [
             fn ->
               send(owner, :reviewed)
-              ExAgent.Message.new_response([%Part.Text{content: "PASS"}], usage: usage)
+
+              ExAgent.Message.new_response([%Part.Text{content: "PASS"}],
+                usage: usage,
+                finish_reason: :stop
+              )
             end
           ]
         }

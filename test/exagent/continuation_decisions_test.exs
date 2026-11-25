@@ -317,7 +317,7 @@ defmodule ExAgent.ContinuationDecisionsTest do
       script: [
         fn _, _ ->
           send(owner, {:model, 1})
-          %ExAgent.Message.Response{parts: tool_calls}
+          %ExAgent.Message.Response{finish_reason: :tool_calls, parts: tool_calls}
         end,
         fn messages, _ ->
           send(owner, {:model, 2})

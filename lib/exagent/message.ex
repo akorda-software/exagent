@@ -438,7 +438,11 @@ defmodule ExAgent.Message do
     |> portable_message!()
   end
 
-  @doc "Build a response with optional usage, model name, finish reason, continuation, timestamp and citations."
+  @doc """
+  Build a response with optional usage, model name, finish reason, continuation,
+  timestamp and citations. Model adapters must supply an explicit finish reason
+  for a successful new response.
+  """
   @spec new_response([Response.part()], keyword()) :: Response.t()
   def new_response(parts, opts \\ []) do
     opts =
@@ -549,6 +553,7 @@ defmodule ExAgent.Message do
   Older histories without a marker can omit `status`. That legacy form loads
   as `:succeeded`, and `to_json/1` writes the status explicitly.
   Responses without a `citations` field load with an empty citation list.
+  A missing, null or legacy `"nil"` finish reason loads as `nil`.
   Malformed bytes return `{:error, :invalid_json}`. A decoded value outside
   the history format or an object with duplicate keys returns `{:error, :invalid_history}`.
   """
@@ -776,7 +781,7 @@ defmodule ExAgent.Message do
       parts: decode_parts(r["parts"]),
       usage: from_encodable(r["usage"]),
       model_name: r["model_name"],
-      finish_reason: parse_atom(r["finish_reason"]),
+      finish_reason: decode_finish_reason(r["finish_reason"]),
       continuation: ExAgent.Message.Continuation.validate!(r["continuation"]),
       payload_omitted: Marker.validate!(r["payload_omitted"]),
       timestamp: parse_ts(r["timestamp"]),
@@ -923,11 +928,13 @@ defmodule ExAgent.Message do
   defp decode_tool_kind("unapproved"), do: :unapproved
   defp decode_tool_kind(kind), do: parse_atom(kind)
 
+  defp decode_finish_reason(finish) when finish in [nil, "nil"], do: nil
+  defp decode_finish_reason(finish) when is_binary(finish), do: parse_atom(finish) || :unknown
+
   defp parse_atom(nil), do: nil
 
   defp parse_atom(str) when is_binary(str) do
-    # finish_reason / kind come from a known set; avoid atom-table growth on
-    # untrusted input by preferring existing atoms, falling back to nil.
+    # Avoid atom-table growth when reading untrusted input.
     String.to_existing_atom(str)
   rescue
     ArgumentError -> nil

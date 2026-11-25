@@ -25,6 +25,7 @@ defmodule ExAgent.RetentionLoadTest do
 
           2 ->
             r = %Response{
+              finish_reason: :stop,
               parts: [%Part.Text{content: String.duplicate("x", 512)}],
               usage: %Usage{input_tokens: 1, output_tokens: 1}
             }
@@ -61,6 +62,7 @@ defmodule ExAgent.RetentionLoadTest do
             [
               {:response,
                %Response{
+                 finish_reason: :tool_calls,
                  parts: [
                    %Part.ToolCall{tool_name: "payload", tool_call_id: "s#{m.step}", args: %{}}
                  ],
@@ -72,6 +74,7 @@ defmodule ExAgent.RetentionLoadTest do
               [
                 {:response,
                  %Response{
+                   finish_reason: :stop,
                    parts: [%Part.Text{content: String.duplicate("x", 6144)}],
                    usage: usage
                  }, next}

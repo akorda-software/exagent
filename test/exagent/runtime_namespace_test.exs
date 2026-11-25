@@ -111,8 +111,10 @@ defmodule ExAgent.RuntimeNamespaceTest do
         end
       end
 
-      {:ok, Message.new_response([%Message.Part.Text{content: "#{model.label}:#{prompt}"}]),
-       model}
+      {:ok,
+       Message.new_response([%Message.Part.Text{content: "#{model.label}:#{prompt}"}],
+         finish_reason: :stop
+       ), model}
     end
 
     def request_stream(_, _, _, _), do: []

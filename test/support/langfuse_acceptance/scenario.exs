@@ -260,7 +260,15 @@ defmodule LangfuseAcceptance.Scenario do
     }
 
   defp response(parts, input, output),
-    do: %Response{parts: parts, usage: %Usage{input_tokens: input, output_tokens: output}}
+    do: %Response{
+      finish_reason:
+        if(Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.ToolCall)),
+          do: :tool_calls,
+          else: :stop
+        ),
+      parts: parts,
+      usage: %Usage{input_tokens: input, output_tokens: output}
+    }
 
   defp parts(messages), do: Enum.flat_map(messages, & &1.parts)
 end

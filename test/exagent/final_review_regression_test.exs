@@ -82,6 +82,7 @@ defmodule ExAgent.FinalReviewRegressionTest do
 
       {:ok,
        %Response{
+         finish_reason: :stop,
          parts: [%Part.Text{content: "fast done"}],
          usage: %Usage{input_tokens: 7, output_tokens: 2}
        }, model}

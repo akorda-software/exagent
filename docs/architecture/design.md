@@ -325,10 +325,12 @@ delegados; aplica límites de árbol, permisos, retención y contabilidad.
   automático — la app es dueña de la idempotencia.
 - Cada llamada de una respuesta completa recibe exactamente un `ToolReturn`
   (stubs `:not_executed`) — pareo call/result que exigen los proveedores.
-- Un terminal incompleto (`length`, `content_filter`, `unknown`, `incomplete`, `error`)
-  termina el run con `{:incomplete_response, f}` antes de los hooks after-model: no
-  ejecuta tools ni entra en historia; el `finish_reason` efectivo es siempre el del
-  proveedor y el uso informado se cuenta. Tiene prioridad sobre `:deadline_exceeded`.
+- Solo `:stop` y `:tool_calls` admiten una respuesta nueva. `:length`,
+  `:content_filter`, `:cancelled`, `:error`, `:unknown`, `:incomplete` y `nil`
+  terminan el run con `{:incomplete_response, f}`. Un valor ajeno se expresa
+  como `:unknown`. El fallo precede los hooks de respuesta y recuperación,
+  las tools y el historial. El ledger cuenta el uso disponible con su cobertura.
+  Tiene prioridad sobre `:deadline_exceeded`.
   Si supera `max_payload_bytes`, conserva la razón y `pending_response` lleva solo
   finish, uso y `payload_omitted`, como el `RequestError` de un adapter. En streaming,
   la cota del texto acumulado actúa antes del terminal: `{:retention_limit_exceeded,
@@ -600,7 +602,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 *Behaviour.*
 - `request/4 :: {:ok, Response, model} | {:error, term}`. El modelo devuelto es el estado: Test lo avanza y ReqLLM lo devuelve sin cambios.
 - El dispatch (`Model.request/4`, `request_stream/4`) y el run devuelven todo fallo como `%RequestError{}`: el del adapter tal cual; una razón suelta, un resultado fuera de contrato (`:invalid_model_result`) y los fallos propios del dispatch se envuelven con `provider: nil` (`provider: :test` en Test, `:fallback` en Fallback). El run y `request_stream/4` envuelven también una excepción o `{kind, r}` del adapter; `Model.request/4` la deja propagarse.
-- Una respuesta terminal con `finish_reason` incompleto termina el run con `{:incomplete_response, f}` (§4), igual que el `RequestError{reason: {:incomplete_response, f}}` de un adapter.
+- El run adopta la misma clasificación para una respuesta incompleta y el
+  `RequestError{reason: {:incomplete_response, f}}` de un adapter (§4).
+  La respuesta entra en replay como un nuevo terminal.
 - `request_stream/4` es opcional y devuelve `Enumerable | {:error, _}`. Eventos: `{:text_delta, bin}`, `{:thinking_delta, bin}`, `{:usage, %Usage{}}` (snapshot acumulado que sustituye al anterior, no un delta) y `{:tool_call_delta, %{index, name | nil, fragment}}`, este último solo con `params.tool_call_deltas`. Siempre hay exactamente un terminal: `{:response, resp, model}` o `{:error, r}`.
 - El dispatch del stream normaliza los casos anómalos dentro de `RequestError`: un evento ajeno da `:invalid_stream_event`, un final sin terminal da `:incomplete_stream` y la falta de callback da `{:unsupported, :streaming}`. Un halt cierra la fuente.
 - `model_name/1` y `system/1` son obligatorias, locales y rápidas. Si fallan al abrir el ámbito, el run devuelve `{:model_request_failed, %RequestError{reason: :invalid_model_identity}}` sin contar ninguna petición.
@@ -646,7 +650,7 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - Perfiles. `:auto` usa el proveedor y el wire que declara el catálogo (el que ReqLLM normaliza: stock declara `openai_responses` para los ids OpenAI que enruta a Responses), nunca el nombre. Un perfil explícito debe coincidir o ser `:text_v1`.
   - `:chat_tools_v1`: `:openai` con wire `openai_chat`, `tools.enabled` sin strict y `provider_options: []`. Native con `response_format` json_schema `strict: false`. Solo `:disabled`.
   - `:openrouter_chat_tools_v1`: `:openrouter` (wire nil u `openai_chat`), más `openrouter_provider` acotado (order/only/ignore con 1..32 ids, allow_fallbacks, require_parameters) y `app_title`/`app_referer`. Sin native. Ambos modos.
-  - `:openai_responses_v1`: `:openai` con wire `openai_responses`. Siempre `store: false`, `include: ["reasoning.encrypted_content"]` con reasoning y nunca `previous_response_id`. `max_tokens` viaja como `max_completion_tokens` (≥ 16). Un `status` distinto de `completed` es terminal incompleto (`failed` → `:error`, el resto → `:incomplete`): stock lo leería como stop. Native con `text.format` `strict: false`. Sin sampling (temperature, top_p y penalties rechazan). Ambos modos.
+  - `:openai_responses_v1`: `:openai` con wire `openai_responses`. Siempre `store: false`, `include: ["reasoning.encrypted_content"]` con reasoning y nunca `previous_response_id`. `max_tokens` viaja como `max_completion_tokens` (≥ 16). Solo `completed` autoriza éxito. Los estados `failed` y `cancelled` se traducen a `:error` y `:cancelled`. Native con `text.format` `strict: false`. Sin sampling (temperature, top_p y penalties rechazan). Ambos modos.
   - `:anthropic_messages_v1`: `:anthropic`. Native si el catálogo declara `json.schema`, con `output_config.format` (`type: "json_schema"`) por la opción stock `output_config`, donde stock suma el `effort`. El schema del cable cierra cada objeto con propiedades (`additionalProperties: false`), pasa `oneOf` a `anyOf` y quita lo que la decodificación restringida no expresa (cotas numéricas y de longitud, `pattern`, `maxItems`, `minItems` > 1, `not`, formatos fuera de su lista); JSV y el changeset siguen comprobando el schema completo. Claves dinámicas u objetos libres, `prefixItems`, `anyOf` junto a `type` y valores sin tipo → `ArgumentError` en `new/1` (o `{:unsupported, {:native_schema, palabra}}` antes del IO). Ambos modos; con thinking, todo tool_choice forzado pasa a `auto` (stock desactivaría el thinking) y un presupuesto fijo que no cabe en `max_tokens` → `{:unsupported, :thinking_budget}`.
   - `:gemini_v1`: `:google` (Gemini API, `generateContent`). Sin native: stock solo envía `responseJsonSchema` en la operación `:object`, cuya decodificación une el texto de los thoughts al JSON y lee como stop un prompt bloqueado sin candidatos, justo lo que este perfil rechaza; Gemini usa `:tool`. Ambos modos. Las firmas de pensamiento de las partes thought, texto y function call se guardan por parte en la continuación (`gemini_signature`, con `content_sha256` del texto firmado en thought y texto, nil en una llamada) y se reenvían byte a byte en su propia parte; una parte cuya firma no coincide, o una perdida, → `:invalid_history` antes del IO. Una parte de texto o thought cuyo contenido ya no da ese hash viaja sin firma (un thought sin firma no se reenvía). Los thoughts salen de los reasoning details de stock: uno por parte en buffered (vacíos incluidos) y, en stream, fragmentos consecutivos unidos hasta el fragmento firmado que los cierra; el texto que stock muestra como thinking debe coincidir. `reasoning_effort` solo admite los niveles que llegan sin remapear: los que el catálogo lista para el modelo (`extra.reasoning_options`, entre `minimal|low|medium|high`) o, sin lista, `low|medium|high`. Con `:enabled`, una respuesta cuya primera llamada no viene firmada se rechaza sin efectos (`{:unsupported, :response_part}`): Gemini exige esa firma de vuelta. Las demás llamadas paralelas y las ajenas portables llevan la firma placeholder documentada de stock; los ids de llamada no se reenvían. Solo `finishReason: STOP` autoriza (stock lee como stop una razón ausente o un prompt bloqueado sin candidatos → `:incomplete`). Un tool_choice con nombre viaja como `ANY` + `allowedFunctionNames` (stock mandaría `AUTO` con otra forma) y las penalties rechazan (stock las descarta). Stock borra `additionalProperties` del schema: el sobre local es la única defensa frente a claves extra. Stock guarda en `message_metadata` una copia cruda del turno (`google_tool_history`) que solo usa con server tools; no se persiste. Las partes thought van delante en la respuesta, como las reenvía stock.
   - `:text_v1`: cualquier otro proveedor u `:openai` sin wire, o explícito sobre cualquiera (la ruta de texto 2.x, Google incluido). Texto buffered, sin tools ni stream; su binding es nil.
@@ -749,7 +753,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
 - El output native es opt-in (`output_mode: :native`) y propiedad del perfil (Chat, Responses y Anthropic con catálogo `json.schema`), con `strict: false` y el changeset como autoridad final. No hay fallback a tool. `:prompted` no es del perfil: llega a todos como texto.
 - `reasoning_mode` siempre está resuelto y guardado: `:disabled` con evidencia de capacidad y `:enabled` con replay intacto y tool_choice `auto` en OpenRouter y en Anthropic con thinking.
 - La continuación es versionada y existe un binding estático por instancia: un codec de app no puede ocultar un cambio de destino.
-- Un terminal incompleto (`{:incomplete_response, f}`) tiene prioridad sobre un fallo de proyección, sin inventar uso.
+- Un terminal incompleto tiene prioridad sobre un fallo de proyección. Si el
+  contenido queda fuera, se conserva el uso stock disponible. Un cierre SSE
+  requiere evidencia de finish en un chunk público para aceptar éxito.
 - El uso es normalizado con cobertura y el coste es una estimación en céntimos. El modo `estimated` es opt-in y exige un `request_limit` finito.
 - Fallback es un Model y cuenta una admisión por petición. Solo reintenta fallos sin salida; los de transporte son opt-in porque el proveedor puede haberlos cobrado.
 - Cambiar de modelo a mitad de conversación exige `foreign_history: :portable` explícito.
@@ -1284,6 +1290,11 @@ con writer, incluido Server. Un rechazo produce `:not_executed` y
 `{:tool_requires_deferral, name}` antes del intent de despacho. En Frame3 hijo
 queda el recibo `pre_dispatch` y en Frame10/11 la fuente es `host`. La
 incertidumbre de una delegación Frame3 sin terminal confirmado se conserva.
+
+La restauración acepta respuestas históricas con `finish_reason: nil`,
+incluido un lote ya confirmado por el journal. El mismo registro sigue
+ligando sus efectos y outcomes. La reconciliación de una respuesta nueva
+exige `:stop` o `:tool_calls` antes de actualizar el registro.
 
 *Estados.* Almacenados: `ready`, `claimed`, `pending`, `uncertain`, `completed`, `denied`,
 `expired` y `cancelled`; `failed` solo existe en Frame10/11. La consulta deriva dos más:
@@ -1864,6 +1875,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Acotar solo el buffer deja intacto el buzón del lector. Coalescer después de recibir del bus desplaza la cola. Cambiar el behaviour PubSub afecta a consumidores por topic, Session, Jobs y datos transitorios.
 - **Impacto y migración.** El chat generado usa `attach/3` y `events_since/3`. Los hosts que ya lo generaron migran su `ChatLive.Show`. La adjunción sin demanda y las integraciones de PubSub conservan su contrato. Los formatos persistidos se leen tal cual.
 - **Evidencia.** `server_demand_test.exs` somete un lector a la misma ráfaga con un aviso pendiente. El arnés `gen-live` comprueba borrador activo, terminal, aviso de Jobs y consulta del recibo después de caducar el cursor.
+
+### 2026-11-25 — Admisión de terminales de modelo (ola 12)
+
+- **Problema.** Un terminal `:cancelled` con una tool ejecutaba el callback. Un `nil` también podía cerrar el run con éxito. ReqLLM stock puede sintetizar `:stop` al recibir `[DONE]` sin finish.
+- **Decisión.** Aplicar una lista de éxito común. Comprobar el finish de los chunks públicos en SSE y el estado público de Responses y Gemini. Contabilizar el uso disponible aun cuando la proyección del parcial falle.
+- **Alternativas.** Ampliar la lista de rechazos dejaría pasar valores nuevos. Inferir a partir de texto o tools convertiría un parcial en autorización.
+- **Impacto y migración.** Declarar el finish en modelos, guiones y evidencias nuevas de C7. Grabar de nuevo los cassettes sin terminal. Snapshots y C7 conservan el lector de `nil` histórico. Una respuesta incompleta deja el intent C7 sin confirmación.
+- **Evidencia.** Matriz offline en `model_terminal_contract_test.exs`, fixtures ReqLLM HTTP y SSE, `continuation_model_recovery_test.exs` y restauraciones publicadas 2.3. Verificación de ReqLLM mediante [fuente publicada 1.31](https://hex.pm/packages/req_llm/1.31.0/files/lib/req_llm/stream_response.ex).
 
 ### 2026-11-25 — Privacidad de informes Eval en la CLI
 

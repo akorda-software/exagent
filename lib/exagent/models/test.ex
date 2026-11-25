@@ -66,7 +66,8 @@ defmodule ExAgent.Models.Test do
   Builds one request for `%Test{script: [...]}`. The event list defines exact
   chunk boundaries. End it with a separate `{:finish, response}` or
   `{:error, %ExAgent.RequestError{}}` terminal. A dispatched terminal advances
-  the script index, including on a retryable error.
+  the script index, including on a retryable error. Supply `:stop` or
+  `:tool_calls` on a response meant to succeed.
 
       alias ExAgent.{Models.Test, RequestError}
       failure = %RequestError{provider: :test, reason: :timeout, transport: :timeout}
@@ -248,6 +249,7 @@ defmodule ExAgent.Models.Test do
 
   defp text_response(text) do
     Msg.new_response([%Part.Text{content: text}],
+      finish_reason: :stop,
       usage: %Usage{input_tokens: 1, output_tokens: 1},
       model_name: "test"
     )
@@ -255,6 +257,7 @@ defmodule ExAgent.Models.Test do
 
   defp tool_call_response(calls) do
     Msg.new_response(calls,
+      finish_reason: :tool_calls,
       usage: %Usage{input_tokens: 1, output_tokens: length(calls)},
       model_name: "test"
     )

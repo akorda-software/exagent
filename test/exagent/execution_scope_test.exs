@@ -35,6 +35,7 @@ defmodule ExAgent.ExecutionScopeTest do
       response =
         model.response ||
           %Response{
+            finish_reason: :stop,
             parts: [%Part.Text{content: model.label}],
             usage: %Usage{input_tokens: model.input, output_tokens: model.output}
           }
@@ -476,7 +477,12 @@ defmodule ExAgent.ExecutionScopeTest do
     for stream? <- [false, true],
         {dollars, limit, blocked?} <- [{0.11, 10, true}, {0.11, 12, false}, {0, 10, false}] do
       priced = Usage.normalized(%{input_tokens: 2, output_tokens: 3, total_cost: dollars})
-      first = Message.new_response([call("effect")], usage: Usage.add(priced, unpriced))
+
+      first =
+        Message.new_response([call("effect")],
+          usage: Usage.add(priced, unpriced),
+          finish_reason: :tool_calls
+        )
 
       agent =
         ExAgent.new(
@@ -764,8 +770,14 @@ defmodule ExAgent.ExecutionScopeTest do
         end
       )
 
-    first = Message.new_response([call("effect")], usage: usage(8, 2))
-    last = Message.new_response([%Part.Text{content: "done"}], usage: usage(0, 0))
+    first = Message.new_response([call("effect")], usage: usage(8, 2), finish_reason: :tool_calls)
+
+    last =
+      Message.new_response([%Part.Text{content: "done"}],
+        usage: usage(0, 0),
+        finish_reason: :stop
+      )
+
     price = CostGuard.estimator(%{input_per_1k_cents: 1_000})
 
     for {policy, cap, expected} <- [

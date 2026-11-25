@@ -3,8 +3,9 @@ defmodule ExAgent.Fixture.Dispatch do
   alias ExAgent.{Fixture, Message, Model, RequestError, Tool}
   alias ExAgent.Continuation.Record
   alias ExAgent.Fixture.ResultReferences
-  alias ExAgent.Message.Part
+  alias ExAgent.Message.{Part, Response}
   alias ExAgent.Models.Fallback
+  require Model
 
   def prepare(nil, _, _, _, _), do: nil
 
@@ -78,6 +79,7 @@ defmodule ExAgent.Fixture.Dispatch do
 
   defp apply_plan({:replay, entry}, kind, model, _) do
     {:ok, [response]} = Message.from_json(Jason.encode!([entry["response"]]))
+    response = %{response | finish_reason: Model.normalize_finish(response.finish_reason)}
     deliver(kind, response, model)
   end
 
@@ -159,6 +161,19 @@ defmodule ExAgent.Fixture.Dispatch do
     end)
   end
 
+  defp record(:sync, f, _, _, {:ok, %Response{finish_reason: finish} = response, model})
+       when not Model.complete_finish?(finish) do
+    Fixture.abort(f)
+
+    {:error,
+     %RequestError{
+       provider: :fixture,
+       reason: {:incomplete_response, finish},
+       partial_response: response,
+       model: model
+     }}
+  end
+
   defp record(:sync, f, {req, refs}, fp, {:ok, r, m}) do
     r = redact_response(r, f.redact_response)
 
@@ -207,7 +222,8 @@ defmodule ExAgent.Fixture.Dispatch do
     citations =
       Enum.map(response.citations, &%{&1 | answer_range: nil, source_range: nil, quote: nil})
 
-    redact.(%{response | citations: citations})
+    redacted = redact.(%{response | citations: citations})
+    %{redacted | finish_reason: response.finish_reason}
   end
 
   defp deliver(:sync, r, m), do: {:ok, r, m}

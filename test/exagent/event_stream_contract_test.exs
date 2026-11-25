@@ -208,6 +208,7 @@ defmodule ExAgent.EventStreamContractTest do
 
     test "tool-argument previews are opt-in stream elements" do
       final = %Response{
+        finish_reason: :stop,
         parts: [%Part.Text{content: "Hola"}],
         usage: %Usage{input_tokens: 1, output_tokens: 1}
       }

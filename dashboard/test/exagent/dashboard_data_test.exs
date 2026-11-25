@@ -8,7 +8,7 @@ defmodule ExAgent.DashboardDataTest do
 
   test "an owner detail reads at most eight event pages and retains only the latest 50" do
     chunks = List.duplicate({:text_delta, "x"}, 2_090)
-    response = %Response{parts: [%Part.Text{content: "done"}]}
+    response = %Response{finish_reason: :stop, parts: [%Part.Text{content: "done"}]}
     model = %Test{script: [Test.stream(chunks, {:finish, response})]}
 
     pid =

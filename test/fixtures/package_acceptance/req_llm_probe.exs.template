@@ -42,14 +42,17 @@ defmodule PackageAcceptance.ReqLLMProbe do
       send(model.owner, {:consumer_request, model.index})
       if model.index == 0 do
         [%ExAgent.Tool{name: "consumer_tool"}] = params.function_tools
-        response = ExAgent.Message.new_response([
-          %Part.ToolCall{tool_name: "consumer_tool", tool_call_id: "consumer-call", args: %{"value" => 7}}
-        ])
+        call = %Part.ToolCall{tool_name: "consumer_tool", tool_call_id: "consumer-call", args: %{"value" => 7}}
+        response = ExAgent.Message.new_response([call], finish_reason: :tool_calls)
         {:ok, response, %{model | index: 1}}
       else
         [%ExAgent.Message.Request{parts: [%Part.ToolReturn{tool_call_id: "consumer-call", status: :succeeded, content: 8}]}] = Enum.take(history, -1)
-        if model.fail, do: {:error, :consumer_failure},
-          else: {:ok, ExAgent.Message.new_response([%Part.Text{content: "consumer-done"}]), model}
+        if model.fail do
+          {:error, :consumer_failure}
+        else
+          response = ExAgent.Message.new_response([%Part.Text{content: "consumer-done"}], finish_reason: :stop)
+          {:ok, response, model}
+        end
       end
     end
   end

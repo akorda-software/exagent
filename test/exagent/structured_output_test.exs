@@ -109,7 +109,10 @@ defmodule ExAgent.StructuredOutputTest do
           :native -> %Part.Text{content: Jason.encode!(data)}
         end
 
-      {:ok, ExAgent.Message.new_response([part]), model}
+      {:ok,
+       ExAgent.Message.new_response([part],
+         finish_reason: if(params.output_mode == :tool, do: :tool_calls, else: :stop)
+       ), model}
     end
   end
 
@@ -129,7 +132,9 @@ defmodule ExAgent.StructuredOutputTest do
     def request(model, messages, _settings, _params) do
       index = Enum.count(messages, &match?(%ExAgent.Message.Response{}, &1))
       reply = Enum.at(model.replies, index)
-      {:ok, ExAgent.Message.new_response([%Part.Text{content: reply}]), model}
+
+      {:ok, ExAgent.Message.new_response([%Part.Text{content: reply}], finish_reason: :stop),
+       model}
     end
   end
 

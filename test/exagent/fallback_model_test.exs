@@ -25,10 +25,19 @@ defmodule ExAgent.FallbackModelTest do
     @impl true
     def request(model, _messages, settings, _params) do
       case next(model, settings) do
-        :ok -> {:ok, Message.new_response([%Message.Part.Text{content: model.name}]), model}
-        %Message.Response{} = response -> {:ok, response, model}
-        {:raw, result} -> result
-        error -> {:error, error}
+        :ok ->
+          {:ok,
+           Message.new_response([%Message.Part.Text{content: model.name}], finish_reason: :stop),
+           model}
+
+        %Message.Response{} = response ->
+          {:ok, response, model}
+
+        {:raw, result} ->
+          result
+
+        error ->
+          {:error, error}
       end
     end
 
@@ -39,7 +48,9 @@ defmodule ExAgent.FallbackModelTest do
           events
 
         :ok ->
-          response = Message.new_response([%Message.Part.Text{content: model.name}])
+          response =
+            Message.new_response([%Message.Part.Text{content: model.name}], finish_reason: :stop)
+
           [{:text_delta, model.name}, {:response, response, model}]
 
         %Message.Response{} = response ->
@@ -72,7 +83,10 @@ defmodule ExAgent.FallbackModelTest do
     @impl true
     def request(model, _, _, _) do
       send(model.owner, {:attempt, "unchecked", nil})
-      response = Message.new_response([%Message.Part.Text{content: "unchecked"}])
+
+      response =
+        Message.new_response([%Message.Part.Text{content: "unchecked"}], finish_reason: :stop)
+
       {:ok, response, model}
     end
 
@@ -84,7 +98,7 @@ defmodule ExAgent.FallbackModelTest do
 
   defmodule PlainAdapter do
     defstruct []
-    def request(model, _, _, _), do: {:ok, Message.new_response([]), model}
+    def request(model, _, _, _), do: {:ok, Message.new_response([], finish_reason: :stop), model}
     def model_name(_), do: "plain-adapter"
     def system(_), do: "fixture"
   end
@@ -99,8 +113,13 @@ defmodule ExAgent.FallbackModelTest do
       next = %{model | script: rest, step: model.step + 1}
 
       case item do
-        %RequestError{} = error -> {:error, %{error | model: next}}
-        :ok -> {:ok, Message.new_response([%Message.Part.Text{content: model.name}]), next}
+        %RequestError{} = error ->
+          {:error, %{error | model: next}}
+
+        :ok ->
+          {:ok,
+           Message.new_response([%Message.Part.Text{content: model.name}], finish_reason: :stop),
+           next}
       end
     end
 
@@ -775,7 +794,7 @@ defmodule ExAgent.FallbackModelTest do
       )
 
     call = %Message.Part.ToolCall{tool_name: "effect", tool_call_id: "call-1", args: %{}}
-    malformed = {:ok, Message.new_response([call]), %{}}
+    malformed = {:ok, Message.new_response([call], finish_reason: :tool_calls), %{}}
     primary = Scripted.new("primary", [{:raw, malformed}, :ok])
     backup = Scripted.new("backup", [:ok])
     group = fallback([primary, backup])
@@ -959,11 +978,17 @@ defmodule ExAgent.FallbackModelTest do
     owner = self()
 
     call = %Message.Part.ToolCall{tool_name: "effect", tool_call_id: "write-1", args: %{}}
-    first = Message.new_response([call], usage: %Usage{input_tokens: 3, output_tokens: 2})
+
+    first =
+      Message.new_response([call],
+        usage: %Usage{input_tokens: 3, output_tokens: 2},
+        finish_reason: :tool_calls
+      )
 
     last =
       Message.new_response([%Message.Part.Text{content: "done"}],
-        usage: %Usage{input_tokens: 0, output_tokens: 0}
+        usage: %Usage{input_tokens: 0, output_tokens: 0},
+        finish_reason: :stop
       )
 
     tool =
@@ -1080,7 +1105,7 @@ defmodule ExAgent.FallbackModelTest do
   test "an unusable model returned by a candidate cannot become executable group state" do
     raw = struct(LLMDB.Model, provider: :openai, id: "unresolved")
     params = %ModelRequestParameters{}
-    response = Message.new_response([%Message.Part.Text{content: "value"}])
+    response = Message.new_response([%Message.Part.Text{content: "value"}], finish_reason: :stop)
 
     for {mode, result, category} <- [
           {:buffered, {:ok, response, raw}, :invalid_model_result},

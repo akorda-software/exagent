@@ -107,7 +107,7 @@ defmodule ExAgent.WorkspaceAndPlanTest do
       script = [
         fn messages, _ ->
           send(owner, {:first, messages})
-          %Response{parts: [thought, todos("p", [item("pending")])]}
+          %Response{finish_reason: :tool_calls, parts: [thought, todos("p", [item("pending")])]}
         end,
         fn messages, _ ->
           send(owner, {:second, messages})

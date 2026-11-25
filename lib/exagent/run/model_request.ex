@@ -10,13 +10,7 @@ defmodule ExAgent.Run.ModelRequest do
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
   alias ExAgent.Run.{Capabilities, Loop, ModelStream, Output, RateAdmission, Result}
-
-  # Terminal responses that are not a usable answer. The run ends with
-  # {:incomplete_response, finish} before after-model hooks, history or tools.
-  @incomplete [:length, :content_filter, :unknown, :incomplete, :error]
-
-  @doc false
-  def incomplete_finish?(finish), do: finish in @incomplete
+  require Model
 
   def request_model(state) do
     case ExAgent.Continuation.Writer.check_request_projection(state) do
@@ -110,19 +104,11 @@ defmodule ExAgent.Run.ModelRequest do
       RateAdmission.discard(gate)
 
       case response do
-        {:ok, %Response{finish_reason: finish} = response, model}
-        when finish in @incomplete ->
-          incomplete_response(state, response, model)
-
         {:ok, %Response{} = response, model} ->
-          accept_response(state, response, model, accounting)
-
-        {:stream_response, %Response{finish_reason: finish} = response, model, snapshot, _}
-        when finish in @incomplete ->
-          incomplete_response(%{state | scope_snapshot: snapshot}, response, model)
+          finish_response(state, response, model, accounting)
 
         {:stream_response, %Response{} = response, model, snapshot, _complete?} ->
-          accept_response(%{state | scope_snapshot: snapshot}, response, model, accounting)
+          finish_response(%{state | scope_snapshot: snapshot}, response, model, accounting)
 
         {:request_failed, failed,
          {:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}} = reason,
@@ -474,9 +460,11 @@ defmodule ExAgent.Run.ModelRequest do
       :ok when is_nil(usage_error) ->
         {:ok, response, model}
 
-      # As for an adapter's RequestError {:incomplete_response, f}: the terminal
-      # keeps its reason and only the oversized diagnostic payload is omitted.
-      {:error, _} when is_nil(usage_error) and response.finish_reason in @incomplete ->
+      :ok when not Model.complete_finish?(response.finish_reason) ->
+        {:ok, %{response | usage: usage}, model}
+
+      # Keep the incomplete terminal and omit the oversized diagnostic payload.
+      {:error, _} when not Model.complete_finish?(response.finish_reason) ->
         {:ok, Retention.omit_response(response, state.max_payload_bytes), model}
 
       check ->
@@ -485,25 +473,6 @@ defmodule ExAgent.Run.ModelRequest do
         omitted = Retention.omit_response(response, state.max_payload_bytes)
         Run.fail(%{state | model: model, pending_response: omitted}, error)
     end
-  end
-
-  # The same terminal as an adapter's RequestError {:incomplete_response, f}:
-  # the bounded response is only diagnostic (pending_response), never history,
-  # and after-model hooks cannot replace the provider's finish reason.
-  defp incomplete_response(state, response, model) do
-    ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
-    response = snapshot_usage(state, response)
-
-    state = %{
-      state
-      | model: model,
-        request_messages: nil,
-        pending_response: response,
-        usage: Result.merge_usage(state.usage, response.usage),
-        usage_status: if(response.usage, do: state.usage_status, else: :partial)
-    }
-
-    Run.fail(Result.refresh_scope(state), {:incomplete_response, response.finish_reason})
   end
 
   defp snapshot_usage(state, response) do
@@ -520,7 +489,7 @@ defmodule ExAgent.Run.ModelRequest do
     end
   end
 
-  defp accept_response(state, response, model, accounting) do
+  defp finish_response(state, response, model, accounting) do
     # Release the model slot before hooks can delegate and before tools execute.
     ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
 
@@ -535,7 +504,15 @@ defmodule ExAgent.Run.ModelRequest do
         usage_status: if(response.usage, do: state.usage_status, else: :partial)
     }
 
-    accepted(Result.refresh_scope(state), response, accounting, :model)
+    if Model.complete_finish?(response.finish_reason) do
+      accepted(Result.refresh_scope(state), response, accounting, :model)
+    else
+      # As with an adapter's RequestError, the response is diagnostic only.
+      Run.fail(
+        %{state | pending_response: response},
+        {:incomplete_response, Model.normalize_finish(response.finish_reason)}
+      )
+    end
   end
 
   # The accepted answer of a step, from the model or a capability (:supplied,
@@ -727,14 +704,8 @@ defmodule ExAgent.Run.ModelRequest do
   defp fail_model_request(state, reason, usage \\ nil, usage_error \\ nil) do
     # A terminal report can settle individual dimensions even on an explicit
     # rejection. The ledger preserves absent dimensions and partial coverage.
-    complete? =
-      usage != nil and
-        (reason.reason == :context_overflow or
-           match?(
-             %ExAgent.RequestError{reason: {:incomplete_response, finish}}
-             when finish in @incomplete,
-             reason
-           ))
+    incomplete? = match?({:incomplete_response, _}, reason.reason)
+    complete? = incomplete? or (usage != nil and reason.reason == :context_overflow)
 
     accounting =
       ExecutionScope.record_usage(state.execution_scope, state.model_request_id, usage, complete?)
@@ -744,8 +715,16 @@ defmodule ExAgent.Run.ModelRequest do
 
     cond do
       # The provider answered: its incomplete terminal outranks the deadline.
-      match?(%ExAgent.RequestError{reason: {:incomplete_response, _}}, reason) ->
-        Run.fail(state, reason.reason)
+      incomplete? ->
+        {:incomplete_response, finish} = reason.reason
+        finish = Model.normalize_finish(finish)
+
+        pending =
+          if state.pending_response do
+            snapshot_usage(state, %{state.pending_response | finish_reason: finish})
+          end
+
+        Run.fail(%{state | pending_response: pending}, {:incomplete_response, finish})
 
       ExecutionScope.remaining_timeout(state.execution_scope, :infinity) == 0 ->
         Run.fail(state, :deadline_exceeded)

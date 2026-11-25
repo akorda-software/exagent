@@ -171,7 +171,8 @@ defmodule ExAgent.Fixture do
     * `:redact_request` — `(map -> map)` applied to the canonical request before
       its fingerprint, when recording and when replaying.
     * `:redact_response` — `(ExAgent.Message.Response.t() -> ExAgent.Message.Response.t())`
-      applied when recording, before the run sees the response. Inherited
+      applied to complete responses before the run sees them. The recorded
+      response keeps the model's finish reason. Inherited
       citation excerpts and ranges are cleared before the callback. It may
       return citations with redacted excerpts and ranges for the replacement.
 

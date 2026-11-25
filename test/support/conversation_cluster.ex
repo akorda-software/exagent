@@ -90,7 +90,16 @@ defmodule ExAgent.Test.ConversationCluster do
             [%Part.Text{content: "done"}]
         end
 
-      {:ok, %Response{parts: parts, usage: %Usage{input_tokens: 3, output_tokens: 2}}, model}
+      {:ok,
+       %Response{
+         finish_reason:
+           if(Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.ToolCall)),
+             do: :tool_calls,
+             else: :stop
+           ),
+         parts: parts,
+         usage: %Usage{input_tokens: 3, output_tokens: 2}
+       }, model}
     end
   end
 

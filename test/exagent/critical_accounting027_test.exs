@@ -17,11 +17,13 @@ defmodule ExAgent.CriticalAccounting027Test do
         if model.index == 0 do
           Message.new_response(
             [%Part.ToolCall{tool_name: "effect", tool_call_id: "effect-1", args: %{}}],
-            usage: model.terminal_usage
+            usage: model.terminal_usage,
+            finish_reason: :tool_calls
           )
         else
           Message.new_response([%Part.Text{content: "done"}],
-            usage: %Usage{input_tokens: 0, output_tokens: 0}
+            usage: %Usage{input_tokens: 0, output_tokens: 0},
+            finish_reason: :stop
           )
         end
 
@@ -194,7 +196,8 @@ defmodule ExAgent.CriticalAccounting027Test do
           [
             %Part.ToolCall{tool_name: "delegate", tool_call_id: "delegate-1", args: %{}}
           ],
-          usage: %Usage{input_tokens: 0, output_tokens: 0}
+          usage: %Usage{input_tokens: 0, output_tokens: 0},
+          finish_reason: :tool_calls
         )
       ]
     }

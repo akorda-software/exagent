@@ -44,6 +44,7 @@ defmodule ExAgent.ContinuationRetryTest do
            end)
 
       response = %Response{
+        finish_reason: :stop,
         parts: [%Part.Text{content: "retried model"}],
         usage: %Usage{input_tokens: 2, output_tokens: 3}
       }
@@ -90,6 +91,7 @@ defmodule ExAgent.ContinuationRetryTest do
     model = %ExAgent.Models.Test{
       script: [
         %Response{
+          finish_reason: :tool_calls,
           parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{"n" => 1}}]
         },
         "done"
@@ -236,7 +238,8 @@ defmodule ExAgent.ContinuationRetryTest do
              Continuation.retry_effect(store, "conversation", binding, opts)
 
     evidence = %{
-      response: ExAgent.Message.new_response([%Part.Text{content: "late original"}]),
+      response:
+        ExAgent.Message.new_response([%Part.Text{content: "late original"}], finish_reason: :stop),
       model_data: %{"index" => 1}
     }
 
@@ -590,6 +593,7 @@ defmodule ExAgent.ContinuationRetryTest do
     model = %ExAgent.Models.Test{
       script: [
         %Response{
+          finish_reason: :tool_calls,
           parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{"n" => 1}}]
         },
         "done"

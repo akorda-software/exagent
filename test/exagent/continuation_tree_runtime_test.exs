@@ -279,6 +279,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     child_model =
       model(owner, :child, [
         %Response{
+          finish_reason: :tool_calls,
           parts: [%Part.ToolCall{tool_name: "child-effect", tool_call_id: "shared", args: %{}}]
         }
         | outputs
@@ -307,6 +308,7 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
     root_model =
       model(owner, :root, [
         %Response{
+          finish_reason: :tool_calls,
           parts: [
             %Part.ToolCall{
               tool_name: "delegate",
@@ -342,7 +344,9 @@ defmodule ExAgent.ContinuationTreeRuntimeTest do
             send(owner, {:model, label, index})
 
             response =
-              if is_binary(value), do: %Response{parts: [%Part.Text{content: value}]}, else: value
+              if is_binary(value),
+                do: %Response{finish_reason: :stop, parts: [%Part.Text{content: value}]},
+                else: value
 
             %{response | usage: %Usage{input_tokens: 1, output_tokens: 1}}
           end

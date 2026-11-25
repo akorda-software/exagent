@@ -1140,6 +1140,11 @@ defmodule ExAgent.Test.NativeOTLPScenarioProbe do
 
   defp response_parts(parts, input, output, details \\ %{}),
     do: %Response{
+      finish_reason:
+        if(Enum.any?(parts, &is_struct(&1, ExAgent.Message.Part.ToolCall)),
+          do: :tool_calls,
+          else: :stop
+        ),
       parts: parts,
       usage: %Usage{input_tokens: input, output_tokens: output, details: details}
     }

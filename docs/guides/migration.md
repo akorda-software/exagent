@@ -14,6 +14,24 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. Once 3.0 writes newer bindings or decision
 formats, keep those records on a compatible reader.
 
+### Emit explicit model finishes
+
+Use `finish_reason: :stop` for a finished answer and `:tool_calls` for a
+finished tool batch when returning a new `Message.Response` from
+`ExAgent.Model.request/4` or `request_stream/4`. Supply the same evidence to
+`Continuation.reconcile_model/5`. A capability returning `{:skip, response}`
+or `{:recover, response}` supplies `:stop`.
+
+A model's `nil` or `:cancelled` finish now returns a failed run with
+`{:incomplete_response, finish}`. Read bounded diagnostics from
+`partial.pending_response` and qualified usage from `partial.usage`.
+`Models.Test` supplies complete finishes for strings and
+`{:tool_calls, calls}`. Add the finish to explicit responses in scripts.
+
+Re-record cassettes that lack finish evidence. A replay supplies a new reply.
+Old snapshots and confirmed C7 history still load with `nil` finishes.
+[Model terminal contract](models-and-limits.md#model-terminals)
+
 ### Read typed citations
 
 Use `ExAgent.Message.Response.citations/1` instead of provider citation keys

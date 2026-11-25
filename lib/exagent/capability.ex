@@ -88,8 +88,8 @@ defmodule ExAgent.Capability do
   of the same stage do not run. The response is validated as a final answer
   of the model: `ExAgent.Message.Part.Text` parts only (a tool batch needs an
   admitted request, and thinking without the provider's continuation is
-  foreign history the next provider request rejects), a `:finish_reason` of
-  `nil` or `:stop`, no `:continuation`, and a binary or `nil` `:model_name`.
+  foreign history the next provider request rejects), an explicit
+  `:finish_reason` of `:stop`, no `:continuation`, and a binary or `nil` `:model_name`.
   The usage is the runtime's: a skip reports an explicit zero and makes no
   request, so it adds no model telemetry, span or request count; a recovered
   request keeps the usage it recorded (`usage_status: :partial` without a

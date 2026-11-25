@@ -2008,17 +2008,18 @@ defmodule ExAgent.ContinuationServerTest do
         send(owner, {:model, 0})
 
         %Response{
+          finish_reason: :tool_calls,
           parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}],
           usage: usage
         }
       end,
       fn _, _ ->
         send(owner, {:model, 1})
-        %Response{parts: [%Part.Text{content: "done"}], usage: usage}
+        %Response{finish_reason: :stop, parts: [%Part.Text{content: "done"}], usage: usage}
       end,
       fn _, _ ->
         send(owner, {:model, 2})
-        %Response{parts: [%Part.Text{content: "queued"}], usage: usage}
+        %Response{finish_reason: :stop, parts: [%Part.Text{content: "queued"}], usage: usage}
       end
     ]
 

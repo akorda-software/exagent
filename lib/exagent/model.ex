@@ -83,10 +83,12 @@ defmodule ExAgent.Model do
   implementation may return its own `RequestError` or a bare reason; a bare
   reason, a result outside the callback contract (`:invalid_model_result`)
   and the dispatcher's own stream failures are wrapped with `provider: nil`.
-  A terminal response whose `finish_reason` is `:length`, `:content_filter`,
-  `:unknown`, `:incomplete` or `:error` ends the run with
-  `{:incomplete_response, finish_reason}`, the response in
-  `partial.pending_response`; it is never added to the history.
+  A new response must supply `:stop` or `:tool_calls` as its `finish_reason`
+  to enter the run history. Every other finish (including `:length`,
+  `:content_filter`, `:cancelled`, `:error`, `:incomplete`, `:unknown` and
+  `nil`) ends the run with `{:incomplete_response, finish_reason}` and a
+  diagnostic in `partial.pending_response`. Unrecognized values are reported
+  as `:unknown`. The historical reader still accepts missing finishes.
 
   This uses Elixir behaviours plus struct dispatch so providers can stay small
   and explicit.
@@ -107,7 +109,8 @@ defmodule ExAgent.Model do
 
   In a response, supplied tool call IDs must be distinct UTF-8 strings of
   1 to 512 bytes. ExAgent generates an ID when the adapter supplies `nil`.
-  The same rule applies to the terminal streaming response.
+  End a completed text response with `:stop` and a tool batch with
+  `:tool_calls`. These rules also apply to the terminal streaming response.
 
   A persisted continuation requires a JSON-portable response, including
   any changes made by after-model hooks.
@@ -138,7 +141,7 @@ defmodule ExAgent.Model do
   `{:error, _}` directly when streaming is unsupported.
 
   For buffered and streaming terminals, dispatch discards invalid optional
-  citations and keeps the response's finish reason and usage.
+  citations and keeps the response's recognized finish reason and usage.
   """
   @callback request_stream(
               model :: model(),
@@ -258,6 +261,17 @@ defmodule ExAgent.Model do
 
   # --- dispatch ------------------------------------------------------------
   @doc false
+  defguard complete_finish?(finish) when finish in [:stop, :tool_calls]
+
+  @doc false
+  def normalize_finish(reason)
+      when complete_finish?(reason) or
+             reason in [:length, :content_filter, :cancelled, :error, :incomplete, :unknown, nil],
+      do: reason
+
+  def normalize_finish(_), do: :unknown
+
+  @doc false
   def attempt_settings(_model, settings, nil), do: settings
 
   # Fallback selects a candidate first. ReqLLM resolves that candidate's HTTP
@@ -286,7 +300,7 @@ defmodule ExAgent.Model do
 
       case mod.request(model, messages, settings, params) do
         {:ok, %Message.Response{} = response, %_{} = updated} ->
-          {:ok, Message.Response.discard_invalid_citations(response), updated}
+          {:ok, normalize_response(response), updated}
 
         {:error, reason} ->
           {:error, ExAgent.RequestError.wrap(reason)}
@@ -337,11 +351,16 @@ defmodule ExAgent.Model do
     )
   end
 
-  # Normalize model citations before a fixture can try to record the terminal.
   defp sanitize_terminal({:response, %Message.Response{} = response, %_{} = model}),
-    do: {:response, Message.Response.discard_invalid_citations(response), model}
+    do: {:response, normalize_response(response), model}
 
   defp sanitize_terminal(event), do: event
+
+  # Normalize before a fixture can try to record the terminal.
+  defp normalize_response(response) do
+    response = %{response | finish_reason: normalize_finish(response.finish_reason)}
+    Message.Response.discard_invalid_citations(response)
+  end
 
   defp stream_next({:done, _} = state), do: {:halt, state}
 

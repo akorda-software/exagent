@@ -205,7 +205,7 @@ defmodule ExAgent.AgentTest do
   describe "limits" do
     test "fails when the output retry budget is exhausted" do
       # a model that always answers with nothing actionable
-      empty = fn -> ExAgent.Message.new_response([], model_name: "test") end
+      empty = fn -> ExAgent.Message.new_response([], model_name: "test", finish_reason: :stop) end
 
       # Cover each request through output retry exhaustion.
       model = %ExAgent.Models.Test{script: [empty, empty, empty, empty]}

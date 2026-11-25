@@ -9,6 +9,7 @@ defmodule ExAgent.Run.Loop do
   alias ExAgent.Retention
   alias ExAgent.Run
   alias ExAgent.Run.{Capabilities, ModelRequest, Output, Restore, Result, ToolBatch}
+  require Model
 
   @final_step_instruction "The step limit has been reached and tools can no longer be called. " <>
                             "Give your final answer now with the information you already have."
@@ -390,19 +391,31 @@ defmodule ExAgent.Run.Loop do
   defp check_usage_limits(state), do: ExecutionScope.check_request(state.execution_scope)
 
   # call_tools_node: decide what to do with the model's response.
+  # Published journals can already have accepted an unmarked response.
+  def handle_response(
+        %Response{finish_reason: nil} = response,
+        %Run{continuation_frame: %{"cursor" => cursor}} = state
+      )
+      when cursor in ["response", "batch"],
+      do: handle_complete_response(response, state)
+
+  def handle_response(%Response{finish_reason: finish} = response, %Run{} = state)
+      when not Model.complete_finish?(finish) do
+    Run.fail(
+      %{state | pending_response: response},
+      {:incomplete_response, Model.normalize_finish(finish)}
+    )
+  end
+
   def handle_response(%Response{} = response, %Run{} = state) do
+    handle_complete_response(response, state)
+  end
+
+  defp handle_complete_response(response, state) do
     tool_calls = Response.tool_calls(response)
     text = Response.text(response)
 
     cond do
-      # A new run ends an incomplete terminal before history (ModelRequest);
-      # this guard covers one restored from a persisted journal.
-      ExAgent.Run.ModelRequest.incomplete_finish?(response.finish_reason) ->
-        Run.fail(
-          %{state | pending_response: response},
-          {:incomplete_response, response.finish_reason}
-        )
-
       tool_calls != [] ->
         ToolBatch.handle_tool_calls(tool_calls, state)
 

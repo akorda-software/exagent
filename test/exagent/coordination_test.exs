@@ -13,7 +13,8 @@ defmodule ExAgent.CoordinationTest do
       delegate_response =
         Message.new_response([%Part.Text{content: "delegated answer"}],
           usage: %Usage{input_tokens: 9, output_tokens: 3},
-          model_name: "test"
+          model_name: "test",
+          finish_reason: :stop
         )
 
       delegate =

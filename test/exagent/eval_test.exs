@@ -766,6 +766,7 @@ defmodule ExAgent.EvalTest do
 
   test "the console report preserves small estimated costs and exact integer totals" do
     response = %Message.Response{
+      finish_reason: :stop,
       parts: [%Part.Text{content: "ok"}],
       usage: %Message.Usage{input_tokens: 2, output_tokens: 0}
     }
@@ -1765,7 +1766,12 @@ defmodule ExAgent.EvalTest do
     end
 
     test "missing usage and explicit zero remain distinct in the report and CI output" do
-      response = %ExAgent.Message.Response{parts: [%Part.Text{content: "ok"}], usage: nil}
+      response = %ExAgent.Message.Response{
+        finish_reason: :stop,
+        parts: [%Part.Text{content: "ok"}],
+        usage: nil
+      }
+
       agent = ExAgent.new(model: %TestModel{script: [response]})
       native = Eval.run(agent, [Case.new("no provider usage", "go")])
       assert native.summary.token_coverage == %{input: :unknown, output: :unknown}
@@ -1862,7 +1868,8 @@ defmodule ExAgent.EvalTest do
 
       last =
         Message.new_response([%Part.Text{content: "done"}],
-          usage: %Usage{input_tokens: 0, output_tokens: 2}
+          usage: %Usage{input_tokens: 0, output_tokens: 2},
+          finish_reason: :stop
         )
 
       for {first_usage, expected} <- [
@@ -1870,7 +1877,7 @@ defmodule ExAgent.EvalTest do
             {%Usage{input_tokens: nil, output_tokens: 1}, %{input: :partial, output: :complete}},
             {nil, %{input: :partial, output: :partial}}
           ] do
-        first = Message.new_response([call], usage: first_usage)
+        first = Message.new_response([call], usage: first_usage, finish_reason: :tool_calls)
         agent = ExAgent.new(model: %TestModel{script: [first, last]}, tools: [tool])
 
         report =

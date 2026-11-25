@@ -527,6 +527,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
       if ask?,
         do: [
           %Response{
+            finish_reason: :tool_calls,
             parts: [%Part.ToolCall{tool_name: "effect", tool_call_id: "call", args: %{}}]
           },
           "child done"
@@ -546,6 +547,7 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
       model:
         model(control, :root, [
           %Response{
+            finish_reason: :tool_calls,
             parts: [
               %Part.ToolCall{
                 tool_name: "delegate",
@@ -569,7 +571,9 @@ defmodule ExAgent.ContinuationTreeBoundariesTest do
             count(control, {:model, label, index})
 
             response =
-              if is_binary(value), do: %Response{parts: [%Part.Text{content: value}]}, else: value
+              if is_binary(value),
+                do: %Response{finish_reason: :stop, parts: [%Part.Text{content: value}]},
+                else: value
 
             %{response | usage: %Usage{input_tokens: 1, output_tokens: 1}}
           end
