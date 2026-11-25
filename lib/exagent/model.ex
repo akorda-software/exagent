@@ -15,6 +15,7 @@ defmodule ExAgent.ModelRequestParameters do
   defstruct function_tools: [],
             output_tools: [],
             output_functions: [],
+            json_output_tools: [],
             output_mode: :text,
             allow_text_output: true,
             output_object: nil,
@@ -40,6 +41,7 @@ defmodule ExAgent.ModelRequestParameters do
   `output_functions` names the `output_tools` whose accepted value goes through
   an `ExAgent.Output.function/4`. A model offers them like any output tool;
   the continuation's output descriptor records them.
+  `json_output_tools` names branches that produce string-keyed maps.
 
   A model never receives an agent's `output_mode: :prompted`: the request
   arrives as `:text` without `output_object`, and the schema travels as an
@@ -49,6 +51,7 @@ defmodule ExAgent.ModelRequestParameters do
           function_tools: [Tool.t()],
           output_tools: [Tool.t()],
           output_functions: [String.t()],
+          json_output_tools: [String.t()],
           output_mode: output_mode(),
           allow_text_output: boolean(),
           output_object: output_object() | nil,

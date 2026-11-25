@@ -1,6 +1,41 @@
 defmodule ExAgent.OutputSchema.Adapter do
   @moduledoc false
   alias ExAgent.OutputSchema.EctoAdapter
+  alias ExAgent.Tool.{JSON, Validator}
+
+  @doc false
+  def validate_json_definition!(schema) do
+    case prepare_json_schema(schema) do
+      {:ok, _} ->
+        :ok
+
+      {:error, [%{path: path, message: message} | _]} ->
+        ExAgent.Options.invalid!(
+          "ExAgent.new",
+          :output,
+          "a valid JSON Schema (#{path}: #{message})"
+        )
+    end
+  end
+
+  def prepare_json_schema(schema) do
+    limit = ExAgent.Retention.control_bytes()
+
+    with {:ok, %{"type" => "object"} = normal} <- JSON.normalize(schema),
+         true <- IO.iodata_length(Jason.encode_to_iodata!(normal)) <= limit do
+      Validator.prepare(normal)
+    else
+      {:error, _} = error ->
+        error
+
+      _ ->
+        JSON.error(
+          "",
+          "schema",
+          "Expected a JSON Schema with type object within #{limit} encoded bytes"
+        )
+    end
+  end
 
   @doc false
   def validate_module!(mod) when is_atom(mod) and mod not in [nil, true, false] do

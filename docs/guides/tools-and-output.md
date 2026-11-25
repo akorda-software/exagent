@@ -709,14 +709,61 @@ larger requests. The default decision in that case is denial.
 A reviewer is a model and can be wrong; keep hard limits in permissions and in
 the tools themselves.
 
+## Return a JSON object without Ecto
+
+Pass an object JSON Schema map directly to `:output`. JSV checks the schema at
+construction and validates each answer before output validators run. Map keys
+in the result are strings at every depth. Numbers and booleans retain their
+JSON types. A missing optional property stays absent.
+
+```elixir
+schema = %{
+  type: "object",
+  properties: %{metres: %{type: "integer", minimum: 0}},
+  required: ["metres"],
+  additionalProperties: false
+}
+
+model = %ExAgent.Models.Test{script: [~s({"metres":12})]}
+agent = ExAgent.new(model: model, output: schema, output_mode: :prompted)
+{:ok, %ExAgent.Result{output: %{"metres" => 12}}} = ExAgent.run(agent, "Distance?")
+```
+
+The root must declare `type: "object"`. Each schema can contain up to 65,536
+encoded JSON bytes. Atom and string keys are accepted in the definition. Keys
+that collide when normalized raise `ArgumentError`. Local validation supports
+draft 2020-12 (default) and draft 7, including local references. External
+schema fetching and executable casts are disabled. ReqLLM tool and native
+requests use the adapter's reference-free subset. Use prompted mode when the
+schema depends on local references. Failed validations return JSON-pointer
+diagnostics to the model and spend the agent's output retry budget.
+
+The default output tool is `final_result`. In a union the default map branch is
+`final_result_json`. Use `ExAgent.Output.tool(schema, name: "distance")` to
+give map branches distinct names. `ExAgent.Output.function("quote", schema, fun)`
+passes the validated map to the function after host validators. Guardrails
+and evaluators receive the final value. `MCP.Server.agent_tool/2` infers the MCP
+`outputSchema` for a single map branch without validators or an output function.
+Supply `:result_schema` explicitly for transformed or union results.
+
+During streaming, `{:output_partial, %{output: draft}}` carries completed
+members that validate against the schema with `required` disabled, including
+in nested schemas. All other constraints still apply, so a prefix can produce
+no preview. Event v2 treats the preview as content. The complete answer must
+satisfy the original schema. Durable runs bind the schema, branch kind and
+mode. Changing the schema or switching between map and Ecto results requires a
+new definition for new runs. Resume in-flight runs with their original definition.
+Frame 3 approvals can resume in all three modes. A durable composition, flow
+or delegated leaf (Frame 10/11) requires an output tool to certify a map
+result. Native map output and map unions permitting text fail before model IO
+with `{:unsupported, :composition_json_output_without_tool}`. Prompted leaves
+retain the existing `{:unsupported, :composition_request_projection}` rejection.
+
 ## Return an Ecto struct
 
 Add `{:ecto, "~> 3.14 and >= 3.14.3"}` to your application's dependencies
-before compiling ExAgent. Each structured `:output` branch takes an Ecto
-schema module. The changeset decides whether the model's final value is
-valid in tool, prompted and native modes. A plain JSON Schema map is accepted
-for tool arguments and results but cannot serve as an agent's `:output`.
-Text output and JSON tools work without Ecto.
+before compiling ExAgent. Pass the schema module as `:output`. The changeset
+decides whether the model's final value is valid in tool, prompted and native modes.
 
 ```elixir
 defmodule DocumentationDistance do
@@ -843,8 +890,8 @@ composition or delegation, the value must be exact JSON (string keys, no
 structs or other atoms), or the run fails with `{:output_not_persistable,
 "quote"}`. The continuation records which branches are functions; resuming
 with a plain output in place of a function, or the reverse, fails with
-`:continuation_output_changed`. Native and prompted modes take a schema module,
-not an output function.
+`:continuation_output_changed`. Native and prompted modes take a single
+schema map or Ecto module.
 
 ## Choose native output deliberately
 
@@ -860,10 +907,15 @@ are left out of that copy. A schema with dynamic map keys or a free-form
 `:map` field has no such form, so `ExAgent.new/1` raises; use `:tool` there.
 Gemini has no native mode: use `:tool` or `:prompted`.
 
-The local changeset remains authoritative and checks the full schema; there is
-no automatic fallback to tool mode or JSON repair. `ExAgent.new/1`
-raises `ArgumentError` for `output_mode: :native` with text output, or when
-`:output` is neither `:text` nor a loaded Ecto schema module.
+JSV checks the full schema locally. An Ecto module also applies its changeset.
+Native mode requires a single structured output. Construction rejects profiles
+without native support and keywords outside the adapter's qualified schema
+subset, including `$ref`, `$defs`, schema identifiers and dialect declarations.
+For Anthropic, enumerate object properties and array item schemas. ExAgent
+accepts scalar `enum` and `const`, and conservatively rejects multi-branch
+`allOf`. A projected schema can have up to 24 optional properties and 16
+union nodes. The service also applies its own grammar compilation limits.
+[Anthropic structured output limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits)
 
 When a JSON object violates the schema, retry feedback includes the same
 validation errors as tool arguments, with paths into the original JSON.

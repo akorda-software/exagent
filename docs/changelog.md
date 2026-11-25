@@ -18,6 +18,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   a separate usage entry and quota admission. Stream consumers can observe
   `:context_compacted`. Durable agents reject the option before dispatch.
 
+- Pass an object JSON Schema map as `:output` to receive string-keyed maps in
+  tool, native and prompted modes without Ecto. Map branches support output
+  functions, tool unions, bounded validated previews and MCP structured
+  results. Durable Frame 10/11 leaves require an output tool for map results.
+  Continue pending runs with their original schema and representation.
+  Existing Ecto definitions require no migration for map output support.
+
 - **Breaking (3.0)** — Ecto is now optional. Applications using Ecto
   output schemas or importing Ecto through ExAgent must declare
   `{:ecto, "~> 3.14 and >= 3.14.3"}` in their own dependencies and recompile

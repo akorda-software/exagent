@@ -70,6 +70,7 @@ defmodule ExAgent.Run.Loop do
             ),
           output_tools: outputs,
           output_functions: Output.output_functions(state.agent),
+          json_output_tools: Output.json_output_tools(state.agent),
           output_mode: mode,
           output_object: object,
           allow_text_output: allow_text,
@@ -345,6 +346,20 @@ defmodule ExAgent.Run.Loop do
         error
     end
   end
+
+  # Frame 10/11 verifies a structured step or delegate result against a
+  # confirmed output-tool resolution. A text response lacks that evidence.
+  def check_model_requirements(%{
+        continuation_version: v,
+        params: %{output_mode: :native, output_object: %{module: nil}}
+      })
+      when v in [10, 11], do: {:error, {:unsupported, :composition_json_output_without_tool}}
+
+  def check_model_requirements(%{
+        continuation_version: v,
+        params: %{allow_text_output: true, json_output_tools: [_ | _]}
+      })
+      when v in [10, 11], do: {:error, {:unsupported, :composition_json_output_without_tool}}
 
   def check_model_requirements(state) do
     tools? = state.params.function_tools != [] or state.params.output_tools != []

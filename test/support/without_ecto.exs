@@ -31,6 +31,19 @@ defmodule WithoutEctoProbe do
   alias ExAgent.Message.Part.{ToolCall, ToolReturn}
   alias ExAgent.Models.Test
 
+  defmodule Native do
+    @behaviour ExAgent.Model
+    defstruct []
+    def model_name(_), do: "probe"
+    def system(_), do: "probe"
+    def profile(_), do: %ExAgent.ModelProfile{supports_json_schema_output: true}
+
+    def request(model, _, _, %{output_mode: :native, output_object: %{module: nil}}) do
+      {:ok, ExAgent.Message.new_response([%ExAgent.Message.Part.Text{content: ~s({"value":7})}]),
+       model}
+    end
+  end
+
   def run do
     {:ok, _} = Application.ensure_all_started(:telemetry)
     {:ok, _} = ExAgent.Application.start(:normal, [])
@@ -46,12 +59,35 @@ defmodule WithoutEctoProbe do
     {:ok, jobs} = Jobs.start_link()
     {:ok, job} = Jobs.start(jobs, "hello", fn -> ExAgent.run!(agent, "hi") end)
     assert {:ok, %{status: :succeeded, result: "hello"}} = Jobs.wait(jobs, job.id, 5_000)
-    mcp(agent)
+    mcp(agent, %{"content" => [%{"type" => "text", "text" => "hello"}]})
+    map_output()
     continuation()
     missing_schema(agent)
   end
 
-  defp mcp(agent) do
+  defp map_output do
+    schema = %{type: "object", properties: %{value: %{type: "integer"}}, required: ["value"]}
+    expected = %{"value" => 7}
+    tool = %ToolCall{tool_name: "final_result", args: %{value: 7}, tool_call_id: "m"}
+    agent = ExAgent.new(model: %Test{script: [{:tool_calls, [tool]}]}, output: schema)
+    assert {:ok, %{output: ^expected}} = ExAgent.run(agent, "value")
+    mcp(agent, %{"structuredContent" => expected})
+    native = ExAgent.new(model: %Native{}, output: schema, output_mode: :native)
+    assert {:ok, %{output: ^expected}} = ExAgent.run(native, "value")
+
+    prompted =
+      ExAgent.new(
+        model: %Test{script: [Jason.encode!(expected)]},
+        output: schema,
+        output_mode: :prompted
+      )
+
+    events = Enum.to_list(ExAgent.run_stream(prompted, "value"))
+    assert {:result, %{output: ^expected}} = List.last(events)
+    assert Enum.any?(events, &match?({:output_partial, %{output: ^expected}}, &1))
+  end
+
+  defp mcp(agent, expected) do
     {:ok, server} = MCP.start_link(tools: [MCP.agent_tool(agent, name: "chat")])
 
     init = %{
@@ -65,8 +101,8 @@ defmodule WithoutEctoProbe do
     {:ok, ^sid, nil} = MCP.handle(server, sid, ready, :actor)
     call = request("tools/call", %{"name" => "chat", "arguments" => %{"prompt" => "hi"}})
 
-    assert {:ok, ^sid, %{"result" => %{"content" => [%{"text" => "hello"}]}}} =
-             MCP.handle(server, sid, call, :actor)
+    assert {:ok, ^sid, %{"result" => result}} = MCP.handle(server, sid, call, :actor)
+    assert Map.take(result, Map.keys(expected)) == expected
 
     :ok = MCP.close(server, sid, :actor)
   end
@@ -181,5 +217,5 @@ WithoutEctoProbe.run()
 refute Code.ensure_loaded?(Ecto)
 
 IO.puts(
-  "PASS without Ecto: text, Server, Jobs, MCP, JSON tool, Frame3 approval/resume, configuration errors"
+  "PASS without Ecto: text, map outputs and previews, Server, Jobs, MCP, JSON tool, Frame3 approval/resume, configuration errors"
 )

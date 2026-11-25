@@ -377,7 +377,7 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - `ExAgent.Tool`: struct de definición y helpers `new/1`, `prepare/1`, `validate_args/2`, `validate_result/2` y `definition/1`.
 - `ExAgent.Tools`: `use` más las macros `deftool` (con ctx como primer argumento) y `tool_plain`. Genera `tools/0`, `tool/1` y `__exagent_tool_names__/0`.
 - `ExAgent.Schema`: traduce el AST de un typespec a un fragmento JSON Schema. Solo lo usa `Tools`.
-- `ExAgent.OutputSchema`: con Ecto presente al compilar deriva el JSON Schema de un módulo (`json_schema/1`), valida con su changeset (`validate/2`), castea previews y serializa structs sin encoder propio para MCP y eventos. Sin Ecto, la definición de una rama con schema falla con `ArgumentError` antes del IO.
+- `ExAgent.OutputSchema`: acepta esquemas JSON de objeto con JSV. Con Ecto presente al compilar también deriva el JSON Schema de un módulo, valida con su changeset, castea previews y serializa structs sin encoder propio para MCP y eventos.
 - `ExAgent.Capability` (behaviour v2, todos los callbacks opcionales) y `ExAgent.ModelRequest` (struct público de la petición). El runtime de fases es `ExAgent.Run.Capabilities` (privado): inventario, settings, guard 2.x y las cadenas `before_*` en orden de lista y `after_*`/`on_*_error` en orden inverso.
 - Capabilities (structs): `Tool.OutputLimit`, `Tool.RepeatGuard` y `Tool.Search`. `Tool.Advisor` es otra cosa: una fábrica de `%Tool{}`. No dependen de `ExAgent.Run` (tampoco Skills, Memory ni Compaction; lo comprueba `capability_v2_test.exs`).
 - `ExAgent.Judge`: `output_validator/1` y `approver/1`.
@@ -411,7 +411,8 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   - Una tool desconocida usa el presupuesto por defecto de `Tool` (1), también en composiciones y flujos durables (frame 10/11), que lo persisten en los límites del lote. El run lee el presupuesto persistido, así que un lote abierto por 2.x conserva su 0 al reanudar.
 - *Errores del conjunto ofrecido en cada petición* (tras los hooks), `RunError` antes del IO del modelo: `{:invalid_tool_schema, name, errs}`, `{:duplicate_tool_name, n}`, `{:invalid_tool_callable, n}`, `{:invalid_tool_control, n, field}`, `:invalid_tool_definition`, `{:invalid_output_schema, errs}`, `:invalid_output_configuration` y `{:unsupported, :native_output | :tools}`.
 - *Salida* (`ExAgent.new/1`).
-  - Opciones: `output: :text | ModuloEcto` (sin alias), `output_mode: :tool | :native | :prompted`, `output_retries` (por defecto 1) y `output_validators: [fn output, ctx]`. `:text` con `:native` o `:prompted`, o un `output` que no es módulo Ecto cargado → `ArgumentError` en `new/1`.
+  - `:output` acepta texto, módulo Ecto, mapa JSON Schema o, en modo tool, una especificación de rama o unión. Los modos native y prompted requieren un solo esquema. `output_retries` vale 1 por defecto.
+  - Un mapa exige raíz `type: "object"`, claves sin colisiones, hasta 65.536 bytes JSON y esquema compilable por JSV al construir. Devuelve mapas con claves de cadena en los tres modos. Las previews validan con JSV omitiendo solo el keyword `required`; la validación terminal conserva el esquema completo.
   - `:text`: si la respuesta llega vacía, reintenta con "Please respond.".
   - Ecto + `:tool`: crea la tool sintética `final_result`, cuyos argumentos valida JSV contra el esquema anunciado y después `OutputSchema.validate/2`. Un fallo produce un `Part.Retry` con `tool_call_id`. Gana la primera llamada de salida; las demás y sus hermanas reciben un stub `:not_executed`.
   - Ecto + `:native`: el esquema viaja en `params.output_object`. El texto debe ser un objeto JSON estricto, con claves únicas y sin fences ni reparación. Se valida con JSV contra el esquema anunciado y después con el changeset. Exige `supports_json_schema_output: true`; en ReqLLM, los perfiles `:chat_tools_v1` y `:openai_responses_v1`, y `:anthropic_messages_v1` si el catálogo declara `json.schema`.
@@ -882,8 +883,8 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - `metrics/0` existe al compilar con `Telemetry.Metrics`: duraciones por intento,
     petición y tool, peticiones, errores por categoría y sumas por dimensión de tokens,
     calidad y cobertura. Los eventos `output.partial` cuentan previews por modo.
-    El Event v2 `output_partial` clasifica `output` como contenido. Se castea sin
-    validación y con límites por petición. `Capability.after_run/2` observa una vez
+    El Event v2 `output_partial` clasifica `output` como contenido. Ecto castea
+    los campos y JSV comprueba los mapas parciales sin `required`, con límites por petición. `Capability.after_run/2` observa una vez
     el terminal de cada intento cerrado, en orden inverso, también al pausar.
     Cada observador dispone de un proceso monitorizado y 250 ms. El guardián
     del stream recibe el parcial admitido antes de la telemetría de inicio.
@@ -1660,6 +1661,15 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Aceptar un hash de mensajes sin reconstrucción permitiría justificar contenido arbitrario. ClearToolResults depende también de las opciones del compactor, los esquemas anunciados en su punto de la cadena de hooks y el prefijo firmado. El journal de escrituras de Plan no certifica esas entradas.
 - **Impacto y migración.** Opt-in en el mismo Frame10/11 y RequestData2. Sin el campo se exige la igualdad canónica de 2.x. La comparación de política al restaurar precede a los callbacks y efectos del paso. Una petición con compactación activa conserva el rechazo antes de la admisión del modelo.
 - **Evidencia.** `workspace_and_plan_test.exs` ejerce ambos motores con aprobación editada, dos reanudaciones, huellas recalculadas sobre evidencia falsa e incertidumbre de modelo. `published_continuation_restore_test.exs` conserva las fixtures publicadas.
+
+### 2026-11-25 — Mapas JSON Schema como salida
+
+- **Problema.** Una aplicación con esquema JSON necesitaba traducirlo a Ecto para validar la salida final, aun disponiendo de JSV en el núcleo.
+- **Decisión.** Admitir un mapa de esquema en la API existente y reutilizar el validador local, el presupuesto de corrección y las funciones y uniones de salida. El descriptor v2 usa `json_tool` y `json_function` para ramas de mapa. Los modos native y prompted incluyen la representación en la huella.
+- **Alternativas.** Un constructor o tupla adicional duplicaría la configuración de `Output.tool/2` y `Output.function/4`. Un esquema reflejado idéntico puede producir estructuras y aplicar reglas Ecto diferentes, de ahí que la huella distinga la representación.
+- **Impacto y migración.** Aditivo. Los descriptores ya publicados conservan sus huellas. Reanudar con un esquema o representación diferente falla con `:continuation_output_changed`. El límite por esquema es de 65.536 bytes JSON y se mantienen los límites de retención, de previews y de proyección en flujos durables.
+- **Evidencia.** `json_schema_output_test.exs`, fixtures ReqLLM, `output_preview_test.exs`, `output_function_test.exs`, `prompted_output_test.exs`, `mcp/server_test.exs` y sonda `without_ecto.exs`. Verificación offline.
+- **Límite durable.** Frame3 admite los tres modos. Frame10/11 exige certificado de tool para salidas de mapa. El modo native y las uniones mapa/texto se rechazan antes de pedir el modelo con `{:unsupported, :composition_json_output_without_tool}`; prompted aplica el rechazo existente de proyección.
 
 ### 2026-11-25 — Ecto opcional para schemas de salida
 

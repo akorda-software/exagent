@@ -36,7 +36,14 @@ defmodule ExAgent.Run.Config do
     check!(tools?(agent.tools), :tools, "a list of %ExAgent.Tool{} structs")
     Enum.each(agent.tools, &Tool.validate_execution!/1)
     output!(agent.output, agent.output_mode)
-    names = Enum.map(ExAgent.Output.branches!(agent.output), & &1.name)
+
+    names =
+      Enum.map(ExAgent.Output.branches!(agent.output), fn branch ->
+        if is_map(branch.module),
+          do: ExAgent.OutputSchema.Adapter.validate_json_definition!(branch.module)
+
+        branch.name
+      end)
 
     check!(
       Enum.all?(agent.tools, fn tool ->
@@ -217,8 +224,11 @@ defmodule ExAgent.Run.Config do
       Options.invalid!(
         @definition,
         :output_mode,
-        ":tool for text output (#{inspect(mode)} needs an Ecto schema :output)"
+        ":tool for text output (#{inspect(mode)} needs a structured :output)"
       )
+
+  defp output!(schema, mode) when mode in [:native, :prompted] and is_non_struct_map(schema),
+    do: :ok
 
   defp output!(output, mode) when mode in [:native, :prompted],
     do: ExAgent.OutputSchema.Adapter.validate_module!(output)

@@ -211,8 +211,35 @@ defmodule ExAgent.OutputFunctionTest do
     end
   end
 
+  test "resume binds the map schema and representation before approving an effect", %{
+    store: store
+  } do
+    schema = ExAgent.OutputSchema.json_schema(Total)
+    {:ok, canonical} = ExAgent.Tool.JSON.normalize(schema)
+    id = "schema"
+    opts = [continuation: config(store, id), permissions: Permissions.new!(default: :ask)]
+    build = &paused_agent(self(), &1, "final_result")
+
+    assert {:ok, %{status: :paused, continuation: ref}} =
+             ExAgent.run(build.(schema), "book", opts)
+
+    ref = approve(store, id, ref)
+
+    for changed <- [Map.put(canonical, "description", "changed"), Total] do
+      assert {:error, %{reason: :continuation_output_changed}} =
+               ExAgent.resume(build.(changed), ref, opts)
+
+      refute_received :effect
+    end
+
+    assert {:ok, %{output: %{"total" => 7}}} = ExAgent.resume(build.(canonical), ref, opts)
+    assert_received :effect
+    refute_received :effect
+  end
+
   test "a durable composition step persists the function's value", %{store: store} do
-    for {value, expected} <- [
+    for schema <- [Total, ExAgent.OutputSchema.json_schema(Total)],
+        {value, expected} <- [
           {%{"booked" => 7}, {:ok, %{"booked" => 7}}},
           {{:booked, 7}, {:error, {:output_not_persistable, "book"}}}
         ] do
@@ -223,7 +250,7 @@ defmodule ExAgent.OutputFunctionTest do
         agent:
           ExAgent.new(
             model: script([call("book", "o1", 7)]),
-            output: Output.function("book", Total, fun)
+            output: Output.function("book", schema, fun)
           ),
         definition: %{id: "leaf", version: "1"},
         policy: %{id: "policy", version: "1"},

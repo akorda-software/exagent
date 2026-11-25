@@ -166,8 +166,10 @@ defmodule ExAgent.MCP.Server do
   Export a one-shot agent as a function tool accepting a string `prompt`.
   Its configured usage limits apply. An agent without a finite request limit
   receives a limit of eight model requests. `:timeout` bounds the entire call.
-  `:permissions` applies to the agent's own tools. Supply `:result_schema`
-  for an object output. The run receives the authenticated actor in its deps.
+  `:permissions` applies to the agent's own tools. A single JSON Schema
+  branch without output validators or a function supplies the default
+  `:result_schema`. Pass it explicitly for a transformed result or union.
+  The run receives the authenticated actor in its deps.
   """
   @spec agent_tool(ExAgent.t(), keyword()) :: Tool.t()
   def agent_tool(agent, opts) do
@@ -180,6 +182,7 @@ defmodule ExAgent.MCP.Server do
       )
 
     Config.definition!(agent)
+    opts = Keyword.put_new_lazy(opts, :result_schema, fn -> agent_result_schema(agent) end)
     limits = agent.usage_limits || %UsageLimits{}
     agent = %{agent | usage_limits: %{limits | request_limit: limits.request_limit || 8}}
     permissions = Keyword.get(opts, :permissions, %Permissions{})
@@ -206,6 +209,16 @@ defmodule ExAgent.MCP.Server do
         ]
     )
   end
+
+  defp agent_result_schema(%{output: output, output_validators: []}) do
+    case List.wrap(output) do
+      [%ExAgent.Output{module: schema, function: nil}] when is_non_struct_map(schema) -> schema
+      [schema] when is_non_struct_map(schema) -> schema
+      _ -> nil
+    end
+  end
+
+  defp agent_result_schema(_agent), do: nil
 
   # An exported tool can also appear in a local agent's inventory. In that
   # case the parent scope owns accounting, approval and durable admission.

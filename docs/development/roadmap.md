@@ -28,6 +28,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 - **Plan en Composition y Flow (ola 5).** Implementada la proyección por nodo en Frame10/11. `workspace_and_plan_test.exs` cubre dos pausas, edición y borrado, evidencia alterada y no-replay. `published_continuation_restore_test.exs` cubre lectores 2.x. La compactación activa sigue fuera del contrato estructural.
 - **Ecto opcional (ola 4).** Implementada la salida Ecto opcional con rechazo en la definición si falta la dependencia. Sonda reproducible `elixir test/support/without_ecto.exs` para texto, tools, MCP, Server, Jobs y Frame3. Los mapas JSON Schema como `:output` quedan para evaluación en 3.x.
+- **JSON Schema como salida (ola 5).** Implementados los tres modos, uniones y funciones en modo tool, previews parciales con JSV, exportación MCP e identidad durable. Evidencia en `json_schema_output_test.exs`, fixtures de perfiles, tests de preview, MCP y reanudación, y `without_ecto.exs`. La cualificación de proveedores reales sigue pendiente.
 - **Revisión de terminal, previews, plan y workspace.** Corregidos los ocho
   hallazgos en `after_run_test.exs`, `output_preview_test.exs` y
   `workspace_and_plan_test.exs`. FS insensible a mayúsculas verificado con

@@ -11,6 +11,11 @@ defmodule ExAgent.RunError do
   `name` identifies the policy and `info` is its optional bounded code.
   A malfunctioning check returns `{:capability_failed, ExAgent.Guardrail, stage, reason}`.
 
+  A durable composition, flow or delegate that offers native map output or a
+  map union permitting text fails before requesting the model with
+  `{:unsupported, :composition_json_output_without_tool}`. Use a map output
+  tool or a union of output tools for these leaves.
+
   After a failed model request, use `partial.model` for the live model state.
   A provider input-window rejection has reason
   `{:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}}`.

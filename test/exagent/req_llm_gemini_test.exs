@@ -887,6 +887,35 @@ defmodule ExAgent.ReqLLMGeminiTest do
     assert response.continuation["reasoning"] == []
   end
 
+  test "Gemini accepts map schemas by tool or prompt and rejects native at construction" do
+    output = %{"value" => 7}
+
+    for {mode, options} <- [{:tool, []}, {:prompted, []}, {:prompted, [profile: :text_v1]}] do
+      reply =
+        if mode == :tool,
+          do:
+            turn(
+              calls: [
+                call(Jason.encode!(%{"arguments" => output}),
+                  name: "final_result",
+                  signature: "s"
+                )
+              ]
+            ),
+          else: final(Jason.encode!(output))
+
+      url = serve(:buffered, [reply])
+      adapter = model(url, options)
+
+      assert_raise ArgumentError, ~r/native/, fn ->
+        ExAgent.new(model: adapter, output: @object, output_mode: :native)
+      end
+
+      agent = ExAgent.new(model: adapter, output: @object, output_mode: mode)
+      assert {:ok, %{output: ^output}} = run(agent, :buffered)
+    end
+  end
+
   # Gemini has no native output; prompted output keeps the thoughts out of the JSON.
   test "gemini: prompted output asks for the schema in text, also on :text_v1" do
     cases = [{[], :buffered}, {[], :stream}, {[], :fragmented}, {[profile: :text_v1], :buffered}]

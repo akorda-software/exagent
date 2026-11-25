@@ -78,6 +78,34 @@ defmodule ExAgent.ReqLLMOutputTest do
     end
   end
 
+  test "Chat validates and retries string-keyed map outputs in each mode" do
+    schema = %{
+      "type" => "object",
+      "properties" => %{"value" => %{"type" => "integer"}},
+      "required" => ["value"]
+    }
+
+    for mode <- [:tool, :native, :prompted], path <- [:sync, :stream] do
+      wire = if mode == :tool, do: :tool, else: :native
+      {url, journal} = peer([reply(wire, %{"value" => "wrong"}), reply(wire, %{"value" => 7})])
+      agent = ExAgent.new(model: model(url), output: schema, output_mode: mode)
+      assert {:ok, %{output: %{"value" => 7}, request_count: 2}} = execute(agent, path, [])
+      [first, second] = Agent.get(journal, & &1)
+      assert Jason.encode!(second["messages"]) =~ "/value"
+
+      case mode do
+        :native ->
+          assert first["response_format"]["json_schema"]["schema"] == schema
+
+        :tool ->
+          assert hd(first["tools"])["function"]["parameters"]["properties"]["arguments"] == schema
+
+        :prompted ->
+          assert inspect(first["messages"]) =~ "matches this JSON Schema"
+      end
+    end
+  end
+
   defp native?(:native), do: true
   defp native?(_), do: false
 

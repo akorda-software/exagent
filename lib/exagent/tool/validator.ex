@@ -20,11 +20,22 @@ defmodule ExAgent.Tool.Validator do
     "http://json-schema.org/draft-07/schema"
   ]
 
-  def prepare(schema) do
+  def prepare(schema), do: prepare(schema, @build_opts)
+
+  def prepare_partial_output(schema) do
+    opts =
+      Keyword.update!(@build_opts, :vocabularies, fn vocabs ->
+        Map.new(vocabs, fn {uri, _} -> {uri, ExAgent.OutputSchema.PartialVocabulary} end)
+      end)
+
+    prepare(schema, opts)
+  end
+
+  defp prepare(schema, build_opts) do
     with {:ok, normal} <- JSON.normalize(schema),
          {:ok, build_schema} <- SchemaBoundary.prepare(normal),
          :ok <- validate_schema(normal),
-         {:ok, root} <- JSV.build(build_schema, @build_opts) do
+         {:ok, root} <- JSV.build(build_schema, build_opts) do
       {:ok, root}
     else
       {:error, errors} when is_list(errors) -> {:error, errors}

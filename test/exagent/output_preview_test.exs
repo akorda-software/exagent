@@ -95,6 +95,52 @@ defmodule ExAgent.OutputPreviewTest do
     assert :binary.referenced_byte_size(hd(p.chunks)) == 80
   end
 
+  test "map previews relax required in referenced schemas and preserve literal data and Event v2 redaction" do
+    schema = %{
+      "type" => "object",
+      "required" => ["child", "tail"],
+      "properties" => %{"child" => %{"$ref" => "#/$defs/child"}, "tail" => %{"type" => "integer"}},
+      "$defs" => %{
+        "child" => %{
+          "type" => "object",
+          "required" => ["complete"],
+          "properties" => %{"literal" => %{"const" => %{"required" => ["data"]}}}
+        }
+      }
+    }
+
+    attrs = %{"child" => %{"literal" => %{"required" => ["data"]}}}
+    final = put_in(Map.put(attrs, "tail", 9), ["child", "complete"], true)
+
+    for mode <- [:native, :prompted, :tool], valid? <- [true, false] do
+      bytes = if valid?, do: Jason.encode!(attrs), else: ~s({"child":{"literal":{}}})
+
+      {delta, part} =
+        if mode == :tool,
+          do: {raw(0, "final_result", bytes), call(final)},
+          else: {{:text_delta, bytes}, text(Jason.encode!(final))}
+
+      agent =
+        ExAgent.new(
+          model: %Source{deltas: [delta], final: part},
+          output: schema,
+          output_mode: mode
+        )
+
+      events = Enum.to_list(ExAgent.run_stream(agent, "go"))
+      assert previews(events) == if(valid?, do: [attrs], else: [])
+      assert {:result, %{output: ^final}} = List.last(events)
+
+      if valid? do
+        payload = Event.payload(:output_partial, %{step: 1, output: attrs})
+        assert payload.output == attrs
+
+        assert Event.strip_content(Event.new(type: :output_partial, seq: 1, payload: payload)).payload.output ==
+                 nil
+      end
+    end
+  end
+
   test "an advertised virtual field can produce the only change in a draft" do
     bytes = ~s({"note":"hello","private":"unadvertised"})
     model = %Source{deltas: [{:text_delta, bytes}], final: text(bytes)}

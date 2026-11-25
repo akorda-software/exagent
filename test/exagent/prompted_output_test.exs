@@ -134,7 +134,7 @@ defmodule ExAgent.PromptedOutputTest do
              ExAgent.run(%{agent | output_retries: 2}, "weather?")
   end
 
-  test "construction needs a single Ecto schema" do
+  test "prompted construction needs a single unwrapped schema" do
     for output <- [:text, [Weather, :text], ExAgent.Output.tool(Weather)] do
       assert_raise ArgumentError, fn ->
         ExAgent.new(model: %Test{}, output: output, output_mode: :prompted)
@@ -170,15 +170,74 @@ defmodule ExAgent.PromptedOutputTest do
     end
   end
 
+  test "native and prompted resume bind the map schema and output representation", %{store: store} do
+    schema = ExAgent.OutputSchema.json_schema(Weather)
+    {:ok, canonical} = ExAgent.Tool.JSON.normalize(schema)
+
+    for mode <- [:native, :prompted] do
+      id = "map-#{mode}"
+      opts = [continuation: config(store, id), permissions: Permissions.new!(default: :ask)]
+      agent = %{paused_agent(mode) | output: schema}
+      assert {:ok, %{status: :paused, continuation: ref}} = ExAgent.run(agent, "weather?", opts)
+      ref = approve(store, id, ref)
+
+      for other <- [Map.put(canonical, "description", "new"), Weather] do
+        assert {:error, %{reason: :continuation_output_changed}} =
+                 ExAgent.resume(%{agent | output: other}, ref, opts)
+      end
+
+      assert {:ok, %{status: :succeeded, output: %{"city" => "Rome"}}} =
+               ExAgent.resume(%{agent | output: canonical}, ref, opts)
+    end
+  end
+
+  test "durable steps admit map output tools and reject uncertifiable outputs before model IO", %{
+    store: store
+  } do
+    schema = ExAgent.OutputSchema.json_schema(Weather)
+
+    for {mode, output, answer, expected} <- [
+          {:native, schema, ~s({"city":"Rome"}), :composition_json_output_without_tool},
+          {:tool, [schema, :text], "text", :composition_json_output_without_tool},
+          {:prompted, schema, ~s({"city":"Rome"}), :composition_request_projection},
+          {:tool, schema,
+           {:tool_calls,
+            [
+              %Part.ToolCall{
+                tool_name: "final_result",
+                tool_call_id: "answer",
+                args: %{"city" => "Rome"}
+              }
+            ]}, :ok}
+        ] do
+      agent = ExAgent.new(model: %Scripted{script: [answer]}, output: output, output_mode: mode)
+      result = composition(agent, store, "#{mode}-#{expected}")
+
+      if expected == :ok do
+        assert {:ok, %{output: %{"city" => "Rome"}, request_count: 1}} = result
+      else
+        assert {:error, %{reason: {:unsupported, ^expected}, partial: %{request_count: 0}}} =
+                 result
+      end
+    end
+  end
+
   test "a durable composition step refuses the request-only instruction", %{store: store} do
+    agent =
+      ExAgent.new(
+        model: %Test{script: [~s({"city":"Rome"})]},
+        output: Weather,
+        output_mode: :prompted
+      )
+
+    assert {:error, error} = composition(agent, store, "composition")
+    assert inspect(error) =~ ":composition_request_projection"
+  end
+
+  defp composition(agent, store, id) do
     step = %{
       id: "A",
-      agent:
-        ExAgent.new(
-          model: %Test{script: [~s({"city":"Rome"})]},
-          output: Weather,
-          output_mode: :prompted
-        ),
+      agent: agent,
       definition: %{id: "leaf", version: "1"},
       policy: %{id: "policy", version: "1"},
       model_ref: %{id: "model", version: "1"},
@@ -193,12 +252,9 @@ defmodule ExAgent.PromptedOutputTest do
       ExAgent.Coordination.Composition.new(id: "sequence", version: "1", steps: [step])
 
     config =
-      Map.drop(config(store, "composition"), [:definition, :model_ref, :model_codec, :deadline_at])
+      Map.drop(config(store, id), [:definition, :model_ref, :model_codec, :deadline_at])
 
-    assert {:error, error} =
-             ExAgent.Coordination.Composition.run(definition, "initial", continuation: config)
-
-    assert inspect(error) =~ ":composition_request_projection"
+    ExAgent.Coordination.Composition.run(definition, "initial", continuation: config)
   end
 
   # An effect that needs approval, then the final answer in `mode`.

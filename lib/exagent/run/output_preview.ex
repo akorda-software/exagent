@@ -4,12 +4,12 @@ defmodule ExAgent.Run.OutputPreview do
   # the model response, validators, tool execution, history or journal.
   alias ExAgent.{Output, Retention, Run}
   alias ExAgent.OutputSchema.Adapter
+  alias ExAgent.Tool.Validator
 
   @max_bytes 65_536
   defstruct [
     :mode,
-    :schema,
-    :properties,
+    :caster,
     :index,
     :name,
     :codec,
@@ -37,16 +37,12 @@ defmodule ExAgent.Run.OutputPreview do
           for b <- Output.branches!(agent.output),
               is_map_key(offered, b.name),
               into: %{},
-              do: {b.name, {b.module, properties(offered[b.name])}}
+              do: {b.name, caster(b.module, offered[b.name])}
 
         if map_size(branches) > 0, do: %{preview | branches: branches}
 
       mode when mode in [:native, :prompted] ->
-        %{
-          preview
-          | schema: agent.output,
-            properties: properties(params.output_object.json_schema)
-        }
+        %{preview | caster: caster(agent.output, params.output_object.json_schema)}
     end
   end
 
@@ -59,12 +55,9 @@ defmodule ExAgent.Run.OutputPreview do
   # branch and index. Interleaved function calls must never supply fields.
   def tool(%{mode: :tool, index: nil} = p, %{index: i, name: name} = delta, state)
       when is_integer(i) and i >= 0 and is_map_key(p.branches, name) do
-    {module, props} = p.branches[name]
-
     p = %{
       p
-      | schema: module,
-        properties: props,
+      | caster: p.branches[name],
         index: i,
         name: Retention.detach_binary(name),
         codec: delta[:arguments_codec]
@@ -109,7 +102,7 @@ defmodule ExAgent.Run.OutputPreview do
     p = %{p | sampled: p.bytes, chunks: [bytes]}
 
     with {:ok, attrs} <- members(bytes, p),
-         {:ok, output} <- Adapter.implementation!().cast_partial(p.schema, p.properties, attrs),
+         {:ok, output} <- p.caster.(attrs),
          true <- output !== p.last and Retention.bytes(output) <= p.limit,
          {:ok, payload} <- ExAgent.Event.preview_payload(state.run_step, output, p.limit) do
       Run.emit(state, :output_partial, %{output: output, payload: payload})
@@ -120,9 +113,16 @@ defmodule ExAgent.Run.OutputPreview do
     end
   end
 
-  defp properties(schema) do
+  defp caster(schema, offered) when is_map(schema) do
+    {:ok, validator} = Validator.prepare_partial_output(offered)
+    fn attrs -> Validator.validate(attrs, validator) end
+  end
+
+  defp caster(module, schema) do
     {:ok, json} = ExAgent.Tool.JSON.normalize(schema)
-    Map.fetch!(json, "properties")
+    props = Map.fetch!(json, "properties")
+    adapter = Adapter.implementation!()
+    fn attrs -> adapter.cast_partial(module, props, attrs) end
   end
 
   defp object_input(bytes, %{codec: :arguments_envelope}) do

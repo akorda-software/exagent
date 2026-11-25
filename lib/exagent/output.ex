@@ -4,7 +4,7 @@ defmodule ExAgent.Output do
 
   `tool/2` names a schema's output tool. `function/4` adds an output function:
   the model calls the tool with the schema's arguments, and the run's output
-  is the value the function returns for the validated struct.
+  is the value the function returns for the validated map or Ecto struct.
   """
   alias ExAgent.Options
   @enforce_keys [:module]
@@ -18,15 +18,16 @@ defmodule ExAgent.Output do
   """
   @type function_result :: {:ok, term()} | {:retry, String.t()} | {:error, term()}
 
+  @type schema :: module() | map()
   @type spec :: %__MODULE__{
-          module: module(),
+          module: schema(),
           name: String.t() | nil,
           description: String.t() | nil,
-          function: (struct(), ExAgent.RunContext.t() -> function_result()) | nil
+          function: (map(), ExAgent.RunContext.t() -> function_result()) | nil
         }
 
   @doc "Configures a schema's tool description and optional branch name in a union."
-  @spec tool(module(), keyword()) :: spec()
+  @spec tool(schema(), keyword()) :: spec()
   def tool(module, opts \\ []) do
     opts = Options.validate!(opts, "Output.tool", [:name, :description], [])
     %__MODULE__{module: module, name: opts[:name], description: opts[:description]}
@@ -35,9 +36,9 @@ defmodule ExAgent.Output do
   @doc """
   An output function under the output tool `name`.
 
-  The model calls `name` with the arguments of `schema_module`. Once they pass
+  The model calls `name` with the arguments of the JSON Schema or Ecto module. Once they pass
   the schema and the agent's `:output_validators`, the run calls
-  `fun.(struct, ctx)` once and its `{:ok, value}` becomes `Result.output`, with
+  `fun.(output, ctx)` once and its `{:ok, value}` becomes `Result.output`, with
   `Result.output_name` set to `name`. The name is any valid tool name, also for
   a single output, and must differ from the agent's tools.
 
@@ -61,8 +62,8 @@ defmodule ExAgent.Output do
   """
   @spec function(
           String.t(),
-          module(),
-          (struct(), ExAgent.RunContext.t() -> function_result()),
+          schema(),
+          (map(), ExAgent.RunContext.t() -> function_result()),
           keyword()
         ) :: spec()
   def function(name, schema_module, fun, opts \\ []) do
@@ -98,7 +99,8 @@ defmodule ExAgent.Output do
             mod -> %__MODULE__{module: mod}
           end
 
-        ExAgent.OutputSchema.Adapter.validate_module!(spec.module)
+        unless is_map(spec.module) and not is_struct(spec.module),
+          do: ExAgent.OutputSchema.Adapter.validate_module!(spec.module)
 
         unless is_nil(spec.description) or is_binary(spec.description),
           do: invalid!("a string tool description")
@@ -115,6 +117,9 @@ defmodule ExAgent.Output do
           cond do
             spec.name != nil ->
               spec.name
+
+            union? and is_map(spec.module) ->
+              "final_result_json"
 
             union? ->
               "final_result_" <>

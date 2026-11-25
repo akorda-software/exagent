@@ -8,6 +8,7 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
          usage_for_request \\ fn _ -> %{"prompt_tokens" => 1, "completion_tokens" => 1} end
        ) do
     owner = self()
+    {text_reply, opts} = Keyword.pop(opts, :fixture_text)
     counter = start_supervised!({Agent, fn -> 0 end}, id: make_ref())
 
     transport = fn request ->
@@ -15,7 +16,7 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
       send(owner, {:http, n, Jason.decode!(IO.iodata_to_binary(request.body))})
 
       message =
-        if n == 0,
+        if n == 0 and is_nil(text_reply),
           do: %{
             "role" => "assistant",
             "tool_calls" => [
@@ -29,7 +30,7 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
               }
             ]
           },
-          else: %{"role" => "assistant", "content" => "done"}
+          else: %{"role" => "assistant", "content" => text_reply || "done"}
 
       body = %{
         "id" => "fixture",
@@ -38,7 +39,7 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
           %{
             "index" => 0,
             "message" => message,
-            "finish_reason" => if(n == 0, do: "tool_calls", else: "stop")
+            "finish_reason" => if(message["tool_calls"], do: "tool_calls", else: "stop")
           }
         ],
         "usage" => usage_for_request.(n)
@@ -145,6 +146,33 @@ defmodule ExAgent.ReqLLMOpenRouterRoutingTest do
         "receipt"
       end
     )
+  end
+
+  test "OpenRouter resolves a named map branch through the stock envelope" do
+    schema = tool().parameters_json_schema
+    adapter = model()
+
+    assert_raise ArgumentError, ~r/native/, fn ->
+      ExAgent.new(model: adapter, output: schema, output_mode: :native)
+    end
+
+    agent =
+      ExAgent.new(model: adapter, output: [ExAgent.Output.tool(schema, name: "effect"), :text])
+
+    assert {:ok, %{output: %{"value" => 7}, output_name: "effect"}} = ExAgent.run(agent, "go")
+    assert_receive {:http, 0, %{"tools" => [_]}}
+
+    prompted =
+      ExAgent.new(
+        model: model(fixture_text: ~s({"value":7})),
+        output: schema,
+        output_mode: :prompted
+      )
+
+    assert {:ok, %{output: %{"value" => 7}}} = ExAgent.run(prompted, "go")
+    assert_receive {:http, 0, body}
+    refute body["tools"]
+    assert inspect(body["messages"]) =~ "matches this JSON Schema"
   end
 
   test "explicit stock OpenRouter routing survives the full envelope loop and tool history" do

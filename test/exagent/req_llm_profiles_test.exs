@@ -1038,6 +1038,107 @@ defmodule ExAgent.ReqLLMProfilesTest do
     refute_receive {:effect, _, _}, 0
   end
 
+  test "Anthropic and Responses map schemas use each stock wire mode" do
+    schema = put_in(@object, ["properties", "value", "minimum"], 2)
+
+    for profile <- @profiles, mode <- [:tool, :native, :prompted] do
+      turns =
+        for n <- [1, 7] do
+          if mode == :tool do
+            c = call(Jason.encode!(%{arguments: %{value: n}}), "call_#{n}")
+            turn(calls: [%{c | name: "final_result"}])
+          else
+            final(Jason.encode!(%{value: n}))
+          end
+        end
+
+      url = serve(profile, :stream, turns)
+      opts = if profile == :openai_responses_v1, do: [model: "openai:gpt-4o-mini"], else: []
+      agent = ExAgent.new(model: model(profile, url, opts), output: schema, output_mode: mode)
+      assert {:ok, %{output: %{"value" => 7}, request_count: 2}} = run(agent, :stream)
+      assert [{_, first}, {_, _}] = requests()
+
+      if mode == :native do
+        if profile == :openai_responses_v1 do
+          assert first["text"]["format"]["schema"] == schema
+        else
+          assert first["output_config"]["format"]["schema"] == @object
+        end
+      end
+    end
+  end
+
+  test "native map schemas outside the qualified profile fail at construction" do
+    for profile <- @profiles do
+      adapter = model(profile, "http://127.0.0.1:1")
+      schema = Map.put(@object, "$defs", %{"child" => %{"type" => "string"}})
+
+      assert_raise ArgumentError, ~r/cannot express/, fn ->
+        ExAgent.new(model: adapter, output: schema, output_mode: :native)
+      end
+    end
+
+    assert_raise ArgumentError, ~r/additionalProperties/, fn ->
+      ExAgent.new(
+        model: model(:anthropic_messages_v1, "http://127.0.0.1:1"),
+        output: %{"type" => "object"},
+        output_mode: :native
+      )
+    end
+
+    fallback =
+      ExAgent.Models.Fallback.new(models: Enum.map(@profiles, &model(&1, "http://127.0.0.1:1")))
+
+    assert_raise ArgumentError, ~r/additionalProperties/, fn ->
+      ExAgent.new(model: fallback, output: %{"type" => "object"}, output_mode: :native)
+    end
+
+    collision = %{
+      type: "object",
+      properties: %{x: %{oneOf: [%{type: "integer"}], anyOf: [%{type: "integer"}]}}
+    }
+
+    assert_raise ArgumentError, ~r/oneOf/, fn ->
+      ExAgent.new(
+        model: model(:anthropic_messages_v1, "http://127.0.0.1:1"),
+        output: collision,
+        output_mode: :native
+      )
+    end
+  end
+
+  test "Anthropic native map checks scalar choices and projected complexity before IO" do
+    adapter = model(:anthropic_messages_v1, "http://127.0.0.1:1")
+    field = %{"type" => ["integer", "null"]}
+    many = fn n, type -> Map.new(1..n, &{Integer.to_string(&1), type}) end
+
+    for {properties, keyword} <- [
+          {%{"x" => %{"enum" => [%{"a" => 1}]}}, "enum"},
+          {%{"x" => %{"const" => ["literal"]}}, "const"},
+          {%{"x" => %{"allOf" => [%{"type" => "string"}, %{"type" => "integer"}]}}, "allOf"},
+          {many.(25, %{"type" => "integer"}), "optional properties"},
+          {many.(17, field), "union types"}
+        ] do
+      schema = %{"type" => "object", "properties" => properties}
+
+      error =
+        assert_raise ArgumentError, fn ->
+          ExAgent.new(model: adapter, output: schema, output_mode: :native)
+        end
+
+      assert error.message =~ keyword
+    end
+
+    fields = Map.merge(many.(24, %{"type" => "integer"}), many.(16, field))
+
+    assert %ExAgent{} =
+             ExAgent.new(
+               model: adapter,
+               output: %{"type" => "object", "properties" => fields},
+               output_mode: :native
+             )
+  end
+
   test "responses: native output round-trips through text.format and history" do
     url = serve(:openai_responses_v1, :buffered, [final(~s({"value":5})), final(~s({"value":6}))])
     model = model(:openai_responses_v1, url, model: "openai:gpt-4o-mini")

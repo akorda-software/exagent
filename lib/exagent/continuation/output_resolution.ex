@@ -64,7 +64,8 @@ defmodule ExAgent.Continuation.OutputResolution do
   def output_config(_), do: {:error, :invalid_output_descriptor}
 
   defp valid_branch?(%{"kind" => kind, "name" => name, "fingerprint" => hash} = branch)
-       when kind in ["tool", "function"] and is_binary(name) and is_binary(hash) do
+       when kind in ["tool", "function", "json_tool", "json_function"] and is_binary(name) and
+              is_binary(hash) do
     Record.exact?(branch, ~w(kind name fingerprint)) and
       Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, name) and
       Regex.match?(~r/\A[0-9a-f]{64}\z/, hash)

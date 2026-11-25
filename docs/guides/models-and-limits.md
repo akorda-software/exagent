@@ -12,8 +12,8 @@ qualified for your endpoint.
 | Test a tool, a pause or a restart locally | `ExAgent.new(model: "test")` or a scripted `ExAgent.Models.Test` | Deterministic runtime execution. Use a real endpoint to evaluate prompt quality. |
 | Call tools, stream and return an Ecto struct | `ExAgent.new(model: "anthropic:claude-sonnet-5-5", tools: tools, output: YourSchema)` with the provider key in its environment variable | The profile comes from the catalogue. Verify a tool call, a streamed completion and an extraction against your model before production. |
 | Own credentials or the endpoint (multitenant, gateway) | `ExAgent.Models.ReqLLM.new/1` with `api_key:` and, when needed, `base_url:` and an explicit model map | The instance never reads the environment. |
-| Extract native structured output | An OpenAI Chat or Responses model, or an Anthropic model whose catalogue declares `json.schema`, with `output_mode: :native` | The Ecto changeset checks the response locally. OpenRouter and Gemini use `output_mode: :tool` or `:prompted`. |
-| Extract an Ecto struct without tools or native support | `output_mode: :prompted` on any model | The schema travels as a request instruction and the model answers in text; the changeset checks it and asks for corrections. |
+| Extract native structured output | An OpenAI Chat or Responses model, or an Anthropic model whose catalogue declares `json.schema`, with `output_mode: :native` | JSV checks the response locally. Ecto modules also apply their changeset. OpenRouter and Gemini use tool or prompted output. |
+| Extract a JSON map or Ecto struct on a text model | `output_mode: :prompted` | The schema travels as a request instruction. Local validation checks the JSON answer and asks for corrections. |
 
 ### Copy a tested gateway configuration
 

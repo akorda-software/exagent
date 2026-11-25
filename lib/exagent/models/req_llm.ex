@@ -605,7 +605,7 @@ defmodule ExAgent.Models.ReqLLM do
           "#{name} does not support output_mode :native; use :tool or :prompted"
         )
 
-    if output_mode == :native and is_atom(output) and output != nil,
+    if output_mode == :native and output != nil,
       do: native_schema!(model, ExAgent.OutputSchema.json_schema(output), name)
 
     :ok
@@ -619,8 +619,9 @@ defmodule ExAgent.Models.ReqLLM do
       raise ArgumentError,
             "#{name} cannot express the output schema in native output (#{keyword}); use :tool or :prompted"
 
-    {:req_llm_adapter, _} ->
-      :ok
+    {:req_llm_adapter, reason} ->
+      raise ArgumentError,
+            "#{name} cannot express the output schema in native output (#{inspect(reason)}); use :prompted"
   end
 
   @impl true
@@ -1489,8 +1490,13 @@ defmodule ExAgent.Models.ReqLLM do
   # Anthropic takes the schema as `output_config.format` (stock merges the
   # reasoning effort into the same map); OpenAI as a non-strict
   # `response_format`.
-  defp native_format(:anthropic_messages_v1, schema),
-    do: [output_config: %{format: %{type: "json_schema", schema: anthropic_schema!(schema)}}]
+  defp native_format(:anthropic_messages_v1, schema) do
+    wire = anthropic_schema!(schema)
+    {optional, unions} = anthropic_complexity(wire, {0, 0})
+    if optional > 24, do: fail!({:unsupported, {:native_schema, "optional properties"}})
+    if unions > 16, do: fail!({:unsupported, {:native_schema, "union types"}})
+    [output_config: %{format: %{type: "json_schema", schema: wire}}]
+  end
 
   defp native_format(_profile, schema),
     do: [
@@ -1512,6 +1518,9 @@ defmodule ExAgent.Models.ReqLLM do
   @anthropic_formats ~w(date-time time date duration email hostname uri ipv4 ipv6 uuid)
 
   defp anthropic_schema!(schema) when is_map(schema) do
+    if Map.has_key?(schema, "oneOf") and Map.has_key?(schema, "anyOf"),
+      do: fail!({:unsupported, {:native_schema, "oneOf"}})
+
     for key <- ~w(prefixItems patternProperties),
         Map.has_key?(schema, key),
         do: fail!({:unsupported, {:native_schema, key}})
@@ -1541,18 +1550,33 @@ defmodule ExAgent.Models.ReqLLM do
     type = List.wrap(schema["type"])
 
     cond do
-      Map.has_key?(schema, "oneOf") and Map.has_key?(schema, "anyOf") ->
-        fail!({:unsupported, {:native_schema, "oneOf"}})
+      Enum.any?(List.wrap(schema["enum"]), &(is_map(&1) or is_list(&1))) ->
+        fail!({:unsupported, {:native_schema, "enum"}})
+
+      is_map(schema["const"]) or is_list(schema["const"]) ->
+        fail!({:unsupported, {:native_schema, "const"}})
+
+      match?([_, _ | _], schema["allOf"]) ->
+        fail!({:unsupported, {:native_schema, "allOf"}})
 
       Map.has_key?(schema, "anyOf") and
-          (Map.has_key?(schema, "type") or Map.has_key?(schema, "properties")) ->
+          map_size(Map.drop(schema, ~w(anyOf title description default))) > 0 ->
         fail!({:unsupported, {:native_schema, "anyOf"}})
+
+      "array" in type and not is_map(schema["items"]) ->
+        fail!({:unsupported, {:native_schema, "items"}})
 
       "object" in type and
           (not is_map(schema["properties"]) or schema["additionalProperties"] not in [nil, false]) ->
         fail!({:unsupported, {:native_schema, "additionalProperties"}})
 
       "object" in type ->
+        unless Enum.all?(
+                 Map.get(schema, "required", []),
+                 &Map.has_key?(schema["properties"], &1)
+               ),
+               do: fail!({:unsupported, {:native_schema, "required"}})
+
         Map.put(schema, "additionalProperties", false)
 
       type == [] and not Enum.any?(~w(anyOf allOf enum const), &Map.has_key?(schema, &1)) ->
@@ -1564,6 +1588,18 @@ defmodule ExAgent.Models.ReqLLM do
   end
 
   defp anthropic_schema!(_schema), do: fail!({:unsupported, {:native_schema, "type"}})
+
+  # Count schema nodes on the actual wire projection. Property names and
+  # user data in defaults or annotations cannot introduce extra branches.
+  defp anthropic_complexity(schema, {optional, unions}) do
+    properties = Map.get(schema, "properties", %{})
+    required = Map.get(schema, "required", [])
+    optional = optional + length(Map.keys(properties) -- required)
+    unions = if schema["anyOf"] || is_list(schema["type"]), do: unions + 1, else: unions
+    children = Map.values(properties) ++ List.wrap(schema["anyOf"]) ++ List.wrap(schema["allOf"])
+    children = if is_map(schema["items"]), do: [schema["items"] | children], else: children
+    Enum.reduce(children, {optional, unions}, &anthropic_complexity/2)
+  end
 
   defp retry_http_options!(model, resolved, params) do
     http = model.http_options |> Keyword.delete(:receive_timeout) |> Keyword.put(:redirect, false)

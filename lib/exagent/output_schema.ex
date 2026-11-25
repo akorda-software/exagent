@@ -1,9 +1,12 @@
 defmodule ExAgent.OutputSchema do
   @moduledoc """
-  Structured output via Ecto schemas and changesets.
+  Structured output via object JSON Schemas or Ecto schemas and changesets.
+
+  For a map with `type: "object"`, JSV validates the schema and its data.
+  Valid results have string keys throughout, with no coercion or inserted defaults.
 
   Declare `{:ecto, "~> 3.14 and >= 3.14.3"}` in the application's dependencies
-  to compile schema output support.
+  to compile Ecto output support.
 
   Given a module defining an `embedded_schema` and an optional `changeset/2`, this
   module:
@@ -89,14 +92,22 @@ defmodule ExAgent.OutputSchema do
   """
 
   alias ExAgent.OutputSchema.Adapter
+  alias ExAgent.Tool.{JSON, Validator}
 
-  @doc "Derive a JSON Schema from an Ecto schema module."
-  @spec json_schema(module()) :: map()
+  @doc "Return a normalized JSON Schema map or derive a JSON Schema from an Ecto module."
+  @spec json_schema(ExAgent.Output.schema()) :: map()
+  def json_schema(schema) when is_non_struct_map(schema) do
+    case JSON.normalize(schema) do
+      {:ok, normal} -> normal
+      {:error, _} -> raise ArgumentError, "expected a JSON Schema with unique JSON keys"
+    end
+  end
+
   def json_schema(mod), do: Adapter.implementation!().json_schema(mod)
 
   @doc """
-  Validate `data` (a map, typically decoded from the model's JSON) against an
-  Ecto schema, returning `{:ok, struct}` or `{:error, [error_map]}`.
+  Validate an object against a JSON Schema or an Ecto schema module.
+  Returns a string-keyed map or Ecto struct on success.
   Errors in embedded records include a `:path` from the root, with string
   field names and zero-based indices for lists.
 
@@ -104,6 +115,13 @@ defmodule ExAgent.OutputSchema do
   `cast/1` for invalid input. If casting raises even while gathering
   diagnostics, the result contains a generic changeset error.
   """
-  @spec validate(module(), map()) :: {:ok, struct()} | {:error, [map()]}
+  @spec validate(ExAgent.Output.schema(), map()) :: {:ok, map()} | {:error, [map()]}
+  def validate(schema, data) when is_non_struct_map(schema) do
+    with {:ok, root} <- Adapter.prepare_json_schema(schema),
+         {:ok, value} <- JSON.normalize(data) do
+      Validator.validate(value, root)
+    end
+  end
+
   def validate(mod, data), do: Adapter.implementation!().validate(mod, data)
 end

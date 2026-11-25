@@ -36,7 +36,10 @@ defmodule ExAgent do
           (term(), RunContext.t() ->
              :ok | {:ok, term()} | {:retry, String.t()} | {:error, term()})
   @type output_type ::
-          :text | module() | ExAgent.Output.spec() | [module() | ExAgent.Output.spec() | :text]
+          ExAgent.Output.schema()
+          | ExAgent.Output.spec()
+          | [ExAgent.Output.schema() | ExAgent.Output.spec() | :text]
+          | :text
   @type instruction :: (RunContext.t() -> String.t() | [String.t()] | nil)
   @type prompt :: String.t() | [ExAgent.Message.Part.User.content_part()]
   @type t :: %__MODULE__{
@@ -75,19 +78,19 @@ defmodule ExAgent do
   Options must be a keyword list with known, unique keys. Pass `:permissions`
   in the options for each run.
 
-  `:output` is `:text`, an Ecto schema module, an `ExAgent.Output` spec
+  `:output` is `:text`, an object JSON Schema map, an Ecto schema module, an `ExAgent.Output` spec
   (`ExAgent.Output.tool/2` or the output function `ExAgent.Output.function/4`)
   or a list of them with at most one `:text`.
 
-  Schema output requires the optional Ecto dependency when compiling ExAgent.
-  Ecto output defaults to `output_mode: :tool`. Explicit `:native` sends a
-  separate JSON schema to a model declaring native support; the actual changeset
-  still validates the final object. Explicit `:prompted` needs neither tools
-  nor native support: each request carries an instruction with the schema, the
-  model answers in text, and that text (or one Markdown fence around it) must
-  be the JSON object, which the schema and changeset validate. The instruction
+  JSON Schema output returns a string-keyed map after local JSV validation.
+  Ecto modules require the optional Ecto dependency when compiling ExAgent.
+  Structured output defaults to `output_mode: :tool`. Explicit `:native` sends a
+  separate JSON Schema to a model declaring native support. Explicit `:prompted`
+  includes the schema in a request instruction. The model answers in text, and
+  that text (or one Markdown fence around it) must contain just the JSON object.
+  Both modes apply JSV locally and Ecto modules also apply their changeset. The instruction
   enters only the request, never the history. `:native` and `:prompted` take a
-  single Ecto schema module. There is no automatic fallback between modes.
+  single object JSON Schema or Ecto schema module.
 
   Valid tool schemas are prepared once on the reusable definition. Invalid
   schemas still fail as operational `RunError`s when running the agent; each
@@ -211,6 +214,14 @@ defmodule ExAgent do
     native = if agent.output, do: agent.output_mode
 
     ExAgent.Models.ReqLLM.check_definition!(model, agent.tools != [], native, agent.output)
+  end
+
+  defp check_model_profile!(
+         %{model: %ExAgent.Models.Fallback{models: models}, output_mode: :native, output: schema} =
+           agent
+       )
+       when is_non_struct_map(schema) do
+    Enum.each(models, &check_model_profile!(%{agent | model: &1}))
   end
 
   defp check_model_profile!(_agent), do: :ok
@@ -495,7 +506,7 @@ defmodule ExAgent do
   | `:run_step_started` | `step` |
   | `:text_delta`, `:thinking_delta` | `step`, `text` (provisional, every request) |
   | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
-  | `:output_partial` | `step`, `output` (provisional schema struct with completed fields, before validation) |
+  | `:output_partial` | `step`, `output` (provisional string-keyed map or Ecto struct with completed fields) |
   | `:model_response` | `step`, `response` (the accepted `%ExAgent.Message.Response{}`) |
   | `:tool_call_started` | `step`, `call` (the validated, authorized `%Part.ToolCall{}`), `args_source` (`:model` or `:reviewer`) |
   | `:tool_call_finished` | `step`, `return` (`%Part.ToolReturn{}`), `duration_ms`, `duration_measured` |

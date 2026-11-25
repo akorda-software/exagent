@@ -297,6 +297,30 @@ defmodule ExAgent.MCP.ServerTest do
     refute_received :model
   end
 
+  test "exports a JSON map agent's outputSchema and validated structuredContent" do
+    agent =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{script: [~s({"text":"answer"})]},
+        output: @schema,
+        output_mode: :prompted
+      )
+
+    tool = Server.agent_tool(agent, name: "answer")
+    assert tool.result_schema == @schema
+    server = server(tools: [tool])
+    sid = ready(server)
+
+    assert {:ok, ^sid, %{"result" => %{"tools" => [%{"outputSchema" => @schema}]}}} =
+             handle(server, sid, req("tools/list"))
+
+    assert %{"result" => %{"structuredContent" => %{"text" => "answer"}}} =
+             call(server, sid, "answer", %{"prompt" => "go"})
+
+    refute Server.agent_tool(%{agent | output_validators: [fn _, _ -> {:ok, 7} end]},
+             name: "number"
+           ).result_schema
+  end
+
   test "exports a structured agent's embedded schema without a Jason encoder" do
     alias ExAgent.Test.WeatherReport
     args = %{"city" => "Madrid", "temp_c" => 22}

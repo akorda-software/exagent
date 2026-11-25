@@ -24,9 +24,14 @@ defmodule ExAgent.Run.Output do
 
   # `:native` and `:prompted` carry the schema as the output object; the
   # continuation's output descriptor records the mode and the schema.
-  def output_config(%ExAgent{output: mod, output_mode: mode})
-      when mode in [:native, :prompted] and is_atom(mod) and mod not in [:text, nil] do
-    {mode, [], true, %{json_schema: ExAgent.OutputSchema.json_schema(mod), module: mod}}
+  def output_config(%ExAgent{output: output, output_mode: mode})
+      when mode in [:native, :prompted] do
+    object = %{
+      json_schema: ExAgent.OutputSchema.json_schema(output),
+      module: if(is_atom(output), do: output)
+    }
+
+    {mode, [], true, object}
   end
 
   def output_config(%ExAgent{output: output, output_mode: :tool}) do
@@ -54,6 +59,12 @@ defmodule ExAgent.Run.Output do
     do: ExAgent.Output.functions!(output)
 
   def output_functions(_), do: []
+
+  def json_output_tools(%ExAgent{output_mode: :tool, output: output}) do
+    for branch <- ExAgent.Output.branches!(output), is_map(branch.module), do: branch.name
+  end
+
+  def json_output_tools(_), do: []
 
   # The typed modes prepare the same JSV validator from the advertised schema,
   # so `:tool`, `:native` and `:prompted` apply one pre-check before the Ecto
@@ -132,7 +143,7 @@ defmodule ExAgent.Run.Output do
     validation =
       with {:ok, data} when is_map(data) <- Tool.JSON.decode_unique(text),
            {:ok, ^data} <- Tool.validate_args(state.prepared_output, data) do
-        ExAgent.OutputSchema.validate(state.agent.output, data)
+        cast_validated(state.agent.output, data)
       else
         {:error, [_ | _] = errors} -> {:error, errors}
         _ -> {:error, invalid}
@@ -195,7 +206,7 @@ defmodule ExAgent.Run.Output do
             validator = Map.fetch!(state.prepared_output, call.tool_name)
 
             with {:ok, ^args} <- Tool.validate_args(validator, args),
-                 do: ExAgent.OutputSchema.validate(branch.module, args)
+                 do: cast_validated(branch.module, args)
           end
         end
       )
@@ -256,6 +267,10 @@ defmodule ExAgent.Run.Output do
         Run.fail(state, reason)
     end
   end
+
+  # JSV has already validated the advertised schema in every mode.
+  defp cast_validated(schema, data) when is_non_struct_map(schema), do: Tool.JSON.normalize(data)
+  defp cast_validated(module, data), do: ExAgent.OutputSchema.validate(module, data)
 
   # Resolve the output call (and its siblings) as rejected rather than leaving
   # fail/2 to describe it as never executed.

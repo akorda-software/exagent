@@ -1893,8 +1893,9 @@ defmodule ExAgent.Continuation.Frame do
         %{output_mode: :tool, output_tools: [_ | _] = tools, allow_text_output: text} = params
       ) do
     functions = Map.get(params, :output_functions, [])
+    maps = Map.get(params, :json_output_tools, [])
 
-    if length(tools) > 1 or text == true or functions != [] do
+    if length(tools) > 1 or text == true or functions != [] or maps != [] do
       with {:ok, hashes} <- inventory(tools) do
         {:ok,
          %{
@@ -1904,7 +1905,7 @@ defmodule ExAgent.Continuation.Frame do
            "outputs" =>
              Enum.map(tools, fn tool ->
                %{
-                 "kind" => if(tool.name in functions, do: "function", else: "tool"),
+                 "kind" => output_kind(tool.name in maps, tool.name in functions),
                  "name" => tool.name,
                  "fingerprint" => Map.fetch!(hashes, tool.name)
                }
@@ -1916,7 +1917,17 @@ defmodule ExAgent.Continuation.Frame do
     end
   end
 
+  def output_descriptor(%{output_object: %{module: nil}} = params) do
+    with {:ok, descriptor} <- legacy_output_descriptor(params),
+         do: {:ok, Map.put(descriptor, "representation", "json_schema")}
+  end
+
   def output_descriptor(params), do: legacy_output_descriptor(params)
+
+  defp output_kind(true, true), do: "json_function"
+  defp output_kind(true, false), do: "json_tool"
+  defp output_kind(false, true), do: "function"
+  defp output_kind(false, false), do: "tool"
 
   defp legacy_output_descriptor(params),
     do:

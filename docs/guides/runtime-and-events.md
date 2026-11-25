@@ -430,7 +430,7 @@ terminal, `{:result, result}` (also for a durable pause) or
 | `:run_step_started` | `step` |
 | `:text_delta`, `:thinking_delta` | `step`, `text` |
 | `:tool_call_delta` | `step`, `index`, `name`, `fragment` (only with `tool_call_deltas: true`) |
-| `:output_partial` | `step`, `output` (a provisional Ecto schema struct) |
+| `:output_partial` | `step`, `output` (a provisional string-keyed map or Ecto struct) |
 | `:model_response` | `step`, `response` (the accepted response) |
 | `:tool_call_started` | `step`, `call` (validated and authorized), `args_source` (`:model` or `:reviewer`) |
 | `:tool_call_finished` | `step`, `return`, `duration_ms`, `duration_measured` |
@@ -441,9 +441,11 @@ terminal, `{:result, result}` (also for a durable pause) or
 
 Structured streams sample completed JSON fields from the first offered output
 call that starts sending arguments, or from text in native and prompted modes.
-An incomplete field waits for its value and delimiter. Missing fields keep
-their schema defaults. Previews cast the fields, including embeds, without
-running changeset validations, output functions, validators or guardrails.
+An incomplete field waits for its value and delimiter. JSON Schema drafts
+contain only completed members and pass local validation with `required`
+disabled. In Ecto drafts, missing fields keep their struct defaults and
+present fields, including embeds, are cast. Output functions, changeset
+validations, host validators and guardrails run on the complete candidate.
 Render them as drafts. A retry starts a new step and can replace the draft.
 Only `{:result, %{status: :succeeded, output: output}}` delivers accepted output.
 
@@ -451,13 +453,13 @@ Each request samples the first fragment, then every 16 fragments or 1 KiB of
 new JSON, and flushes pending data before the model response. It emits up to
 32 distinct updates (consecutive duplicates are suppressed). Processing stops
 at 4,096 fragments or the smaller of 64 KiB and `:max_payload_bytes`. The
-same byte limit applies to each cast struct and to the complete JSON event
+same byte limit applies to each draft and to the complete JSON event
 payload, including its step. An oversized projection suppresses that sample.
 Required virtual fields advertised by the output schema participate in the
 partial cast. For plain Ecto structs the JSON projection includes changed
 virtual values. A provider that delivers a whole
 call can yield a single preview. An adapter without argument fragments can
-yield none. The Server event projects the struct to JSON and
+yield none. The Server event projects the draft to JSON and
 `Event.strip_content/1` clears its `:output`.
 
 A tool streams progress or UI data with `ExAgent.RunContext.emit/4`; it never
