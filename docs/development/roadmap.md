@@ -25,6 +25,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   Evidencia offline en `workspace_and_plan_test.exs`: backend nativo Elixir/OTP
   en POSIX local, cambio de raíz, enlace intermedio y contención de escritura.
   Composition/Flow conservan el límite de proyección del plan.
+- **Revisión de cuota, referencias y edición de contexto (ola 3).** Corregidos los nueve hallazgos con regresiones offline sobre pérdida y demora del ACK, cooldown desbordado, preflight, Frame3/10/11, progreso acotado, cassette y razonamiento. La cuota sigue siendo local al nodo y la estimación sigue siendo aproximada.
 
 - **Cuota local por proveedor (ola 3).** Implementada la admisión opcional
   RPM/TPM/concurrencia y el cooldown compartido, también por hoja de Fallback.

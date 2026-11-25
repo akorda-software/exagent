@@ -416,8 +416,16 @@ defmodule ExAgent.Run.ToolExecution do
 
   # A delegation's source is the child's independently journaled terminal.
   # Its parent preview runs in the ordinary wrapping phase.
-  def offload_callable(outcome, %Tool{delegation: nil}, state, ctx),
-    do: Tool.OutputLimit.offload_retained(outcome, state.capabilities, ctx)
+  def offload_callable(outcome, %Tool{delegation: nil}, state, ctx) do
+    retain =
+      if state.continuation_version in [10, 11],
+        do: &Retention.durable_tool_outcome/2,
+        else: &Retention.tool_outcome/2
+
+    Tool.OutputLimit.offload_retained(outcome, state.capabilities, ctx, fn preview ->
+      retain.(preview, state.tool_return_bytes)
+    end)
+  end
 
   def offload_callable(outcome, _tool, _state, _ctx), do: outcome
 

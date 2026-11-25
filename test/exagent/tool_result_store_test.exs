@@ -50,6 +50,37 @@ defmodule ExAgent.ToolResultStoreTest do
     assert {:error, :expired} = ETS.fetch(store, "other", ref)
   end
 
+  test "a preview of a compact integer list fits its slot in every progress notification" do
+    cache = start_supervised!(ETS)
+    value = List.duplicate(100, 3000)
+    source = Tool.new(name: "rows", call: fn _, _ -> value end)
+    call = %Part.ToolCall{tool_name: "rows", tool_call_id: "r", args: %{}}
+    cap = OutputLimit.new(max_bytes: 9000, offload: {ETS, cache})
+
+    agent =
+      ExAgent.new(
+        model: %ExAgent.Models.Test{script: [{:tool_calls, [call]}, "done"]},
+        tools: [source],
+        capabilities: [cap]
+      )
+
+    owner = self()
+
+    progress = fn result ->
+      for %Part.ToolReturn{status: :succeeded} = part <- ExAgent.Message.parts(result.messages) do
+        send(owner, {:preview_fits, ExAgent.Retention.bytes(part) <= 8192})
+      end
+    end
+
+    assert {:ok, result} =
+             ExAgent.run(agent, "go", max_payload_bytes: 8192, on_progress: progress)
+
+    [part] = for %Part.ToolReturn{} = p <- ExAgent.Message.parts(result.messages), do: p
+    assert is_binary(OutputLimit.reference(part.content))
+    assert_received {:preview_fits, true}
+    refute_received {:preview_fits, false}
+  end
+
   test "read ranges and bounded literal grep use resumable byte offsets" do
     store = start_supervised!(ETS)
     text = "abc😀" <> String.duplicate("x", 65_534 - 7) <> "[a]*" <> String.duplicate("[a]*", 100)

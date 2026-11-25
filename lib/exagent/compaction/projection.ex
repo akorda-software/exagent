@@ -96,6 +96,24 @@ defmodule ExAgent.Compaction.Projection do
   defp protected_response?(_), do: false
   defp protected_continuation?(nil), do: false
 
+  # Stateless Responses drops the response ID when reconstructing the request.
+  defp protected_continuation?(
+         %{
+           "version" => 5,
+           "profile" => "openai_responses_v1",
+           "reasoning_mode" => "disabled",
+           "reasoning" => [],
+           "reasoning_details" => [],
+           "message_metadata" => %{"response_id" => id} = meta
+         } = continuation
+       )
+       when is_binary(id) and map_size(meta) == 1 do
+    ExAgent.Message.Continuation.validate!(continuation)
+    false
+  rescue
+    ArgumentError -> true
+  end
+
   defp protected_continuation?(%{
          "version" => 5,
          "reasoning_mode" => "disabled",

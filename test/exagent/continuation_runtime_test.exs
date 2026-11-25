@@ -772,6 +772,43 @@ defmodule ExAgent.ContinuationRuntimeTest do
     assert {:ok, %{status: :completed}} = Continuation.get(store, "conversation")
   end
 
+  test "losing the first quota ACK leaves no model intent or counted request", %{store: store} do
+    owner = self()
+    # The clock runs in the quota server. Hold the dispatch reply after it
+    # consumes the reservation, then kill that exact server incarnation.
+    clock = fn ->
+      if Process.get(:reserved) do
+        send(owner, {:awaiting_quota_ack, self()})
+
+        receive do
+          :release -> :ok
+        end
+      end
+
+      Process.put(:reserved, true)
+      0
+    end
+
+    name = __MODULE__.InterruptedQuota
+
+    pid =
+      start_supervised!(
+        {ExAgent.RateLimiter, name: name, limits: %{"test" => [rpm: 1]}, clock: clock}
+      )
+
+    agent = %{agent(owner) | rate_limiter: name}
+    task = Task.async(fn -> ExAgent.run(agent, "go", continuation: config(store)) end)
+    assert_receive {:awaiting_quota_ack, ^pid}, 5_000
+    Process.exit(pid, :kill)
+
+    assert {:error, %{reason: :rate_limiter_unavailable, partial: %{request_count: 0}}} =
+             Task.await(task)
+
+    refute_received :model_first
+    assert {:ok, record} = Store.load_record(store, :agent, "conversation")
+    assert record["execution"]["effects"] == %{}
+  end
+
   test "a resumed run waits before journaling the next model intent", %{store: store} do
     owner = self()
     clock = :atomics.new(1, [])

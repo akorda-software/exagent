@@ -22,6 +22,7 @@ defmodule ExAgent.RateLimiter do
 
   @type key :: String.t() | {String.t(), String.t()}
   @window 60_000
+  @max_timer_ms 4_294_967_295
 
   @doc "Builds a supervisor child specification and validates its configuration."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
@@ -113,9 +114,24 @@ defmodule ExAgent.RateLimiter do
   def dispatch(nil), do: :ok
   def dispatch({pid, ref}), do: call(pid, {:dispatch, ref})
 
+  # Starting an acknowledged permit cannot fail after a durable intent. Keep
+  # the reservation pending through the writer ACK, then start the window
+  # from the actual attempt. The sender's terminal call follows this cast.
+  @doc false
+  def started(nil), do: :ok
+  def started({pid, ref}), do: GenServer.cast(pid, {:started, ref})
+
   @doc false
   def finish(nil, _), do: :ok
   def finish({pid, ref}, outcome), do: call(pid, {:finish, ref, outcome})
+
+  @doc """
+  Clears a configured key's provider cooldown and wakes its queue. RPM, TPM
+  and concurrency reservations remain in effect. Use after the provider has
+  confirmed that traffic can resume.
+  """
+  @spec reset_cooldown(atom(), key()) :: :ok | {:error, :unknown_key | :rate_limiter_unavailable}
+  def reset_cooldown(name, key), do: call(name, {:reset_cooldown, key})
 
   defp call(server, message) do
     GenServer.call(server, message, :infinity)
@@ -165,24 +181,48 @@ defmodule ExAgent.RateLimiter do
   def handle_call({:finish, ref, outcome}, _, state),
     do: {:reply, :ok, finish_lease(state, ref, outcome)}
 
+  def handle_call({:reset_cooldown, key}, _, state) do
+    case Map.fetch(state.buckets, key) do
+      {:ok, bucket} -> {:reply, :ok, drain(state, key, %{bucket | cooldown: nil}, state.clock.())}
+      :error -> {:reply, {:error, :unknown_key}, state}
+    end
+  end
+
   def handle_call({:dispatch, ref}, _, state) do
     case state.leases[ref] do
-      {key, {:reserved, tokens}} ->
-        now = state.clock.()
-        expiry = now + @window + Integer.mod(-now, 1000)
-
-        bucket =
-          state.buckets[key]
-          |> prune(now)
-          |> unreserve(tokens)
-          |> change_window(expiry, 1, tokens)
-
-        state = put_in(state.leases[ref], {key, {expiry, tokens}})
-        {:reply, :ok, drain(state, key, bucket, now)}
+      {key, {:reserved, tokens, deadline}} ->
+        if remaining(deadline) == 0 do
+          {:reply, {:error, :deadline_exceeded}, finish_lease(state, ref, :unused)}
+        else
+          state = put_in(state.leases[ref], {key, {:authorized, tokens}})
+          {:reply, :ok, drain(state, key, state.buckets[key], state.clock.())}
+        end
 
       _ ->
         {:reply, {:error, :rate_limiter_unavailable}, state}
     end
+  end
+
+  @impl true
+  def handle_cast({:started, ref}, state) do
+    case state.leases[ref] do
+      {key, {:authorized, tokens}} -> {:noreply, start_window(state, key, ref, tokens)}
+      _ -> {:noreply, state}
+    end
+  end
+
+  defp start_window(state, key, ref, tokens) do
+    now = state.clock.()
+    expiry = now + @window + Integer.mod(-now, 1000)
+
+    bucket =
+      state.buckets[key]
+      |> prune(now)
+      |> unreserve(tokens)
+      |> change_window(expiry, 1, tokens)
+
+    state = put_in(state.leases[ref], {key, {expiry, tokens}})
+    drain(state, key, bucket, now)
   end
 
   @impl true
@@ -221,7 +261,10 @@ defmodule ExAgent.RateLimiter do
             :waiting ->
               %{bucket | queue: :queue.filter(&(&1.ref != ref), bucket.queue)}
 
-            {:reserved, tokens} ->
+            {:reserved, tokens, _deadline} ->
+              %{unreserve(bucket, tokens) | active: bucket.active - 1}
+
+            {:authorized, tokens} ->
               %{unreserve(bucket, tokens) | active: bucket.active - 1}
 
             {expiry, tokens} ->
@@ -237,7 +280,8 @@ defmodule ExAgent.RateLimiter do
     bucket =
       if is_integer(hint) and hint > 0 do
         event(:cooldown, key, hint)
-        %{bucket | cooldown: max(bucket.cooldown || now, now + hint)}
+        until = if hint > @max_timer_ms, do: :infinity, else: now + hint
+        %{bucket | cooldown: max(bucket.cooldown || now, until)}
       else
         bucket
       end
@@ -281,7 +325,7 @@ defmodule ExAgent.RateLimiter do
                 pending_requests: bucket.pending_requests + 1
             }
 
-            state = put_in(state.leases[item.ref], {key, {:reserved, item.tokens}})
+            state = put_in(state.leases[item.ref], {key, {:reserved, item.tokens, item.deadline}})
             GenServer.reply(item.from, {:ok, {self(), item.ref}})
             advance(state, key, %{bucket | queue: rest, active: bucket.active + 1}, now)
 
@@ -297,7 +341,7 @@ defmodule ExAgent.RateLimiter do
                 {Process.send_after(
                    self(),
                    {:wake, key, tag},
-                   min(max(timeout, 1), 4_294_967_295)
+                   min(max(timeout, 1), @max_timer_ms)
                  ), tag}
               end
 
@@ -368,6 +412,8 @@ defmodule ExAgent.RateLimiter do
       | pending_tokens: bucket.pending_tokens - tokens,
         pending_requests: bucket.pending_requests - 1
     }
+
+  defp delay(%{cooldown: :infinity}, _, _), do: :infinity
 
   defp delay(bucket, estimate, now) do
     %{limits: limits, window: window} = bucket

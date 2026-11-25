@@ -550,6 +550,9 @@ pertenecen a ExAgent. Fallback compone candidatos y Test ejecuta runs offline.
   Cada intento posterior del Fallback reserva por su propia clave. La ventana
   móvil cuenta RPM y TPM por despacho, la concurrencia se libera al terminal,
   halt o caída y el uso desconocido conserva la reserva de tokens.
+  La primera hoja recibe el ACK de cuota antes de la admisión del scope y del
+  intent. La reserva cubre la espera del escritor y la ventana empieza en el
+  despacho. Un permiso concedido sigue siendo válido si cae el limitador.
 - `ExAgent.Models.Test`: modelo guionizado sin red.
 - `ExAgent.Observability.ReqLLM` (+ `.Metrics` y `.Maintenance`): el bridge OTel integrado.
 
@@ -1458,6 +1461,8 @@ permisos y continuación.
   el prefijo hasta el último grupo firmado u opaco. `Summary` puede compartir
   esa frontera con `preserve_signed_prefix: true`. El evento y el span añaden
   el ahorro estimado en tokens (`estimated_tokens_saved`).
+  El ID de una respuesta Responses sin razonamiento es local a la historia.
+  Los bloques de razonamiento reenviados por el perfil entran en la estimación.
 - `compact(messages, opts, ctx) :: {:ok, msgs} | {:no_change} | {:error, t}`, con `ctx = %{deadline, params, run_id, step}`; `validate(opts) :: :ok | {:error, t}` opcional.
 - `Compaction.capability(compactor, opts)` exige un módulo cargado con `compact/3` y una keyword list, llama a `validate/1` si existe (Summary: `:summarize` obligatoria y opciones conocidas) y lanza `ArgumentError`. Actúa en `before_model_request` y solo escribe `req.messages`, partiendo de la proyección entrante (la de una capability anterior o la historia).
   - Un error, `{:no_change}` o una proyección inválida dejan la proyección entrante intacta; el run sigue.
@@ -1610,6 +1615,15 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Filtrar partes aisladas rompe los pares de llamadas y retornos. Buscar solo el motivo terminal perdería tripwires en lotes con varios errores. Inferir incertidumbre a partir del texto del servidor requeriría interpretar diagnósticos no confiables. Una cuota por identidad entre nodos exige coordinación que corresponde al host.
 - **Impacto y migración.** Leer errores y efectos del parcial. Reconciliar `-32004` antes de repetir una acción. Configurar `:max_calls_per_minute` (120 por defecto) y un presupuesto que admita cada descriptor. Los registros publicados 2.x conservan su formato. Las snapshots creadas por la candidata anterior carecen de una marca que permita depurar retrospectivamente el historial.
 - **Evidencia.** `guardrail_test.exs` comprueba restauración, cola, edición, hook y ACK. `mcp/server_test.exs` y `server_plug_test.exs` comprueban paginación, sesiones, incertidumbre, cuota y diagnóstico sobre OTP y HTTP local.
+
+### 2026-11-25 — Admisión previa al intent, vistas acotadas y referencias de cassette
+
+- **Problema.** La espera del ACK de cuota podía vencer el plazo o perder la reserva después del intent. Una vista previa podía crecer al escapar JSON. El cassette identificaba una proyección determinista por referencias aleatorias.
+- **Decisión.** Completar la admisión de cuota de la primera hoja antes de contar la petición y escribir su intent. Comprobar el plazo al conceder, tras el ACK y antes del adaptador. El proveedor sigue esperando el ACK durable. Frame10/11 comprueban la proyección antes de la cola y vuelven a certificarla en el escritor. Los errores de selección pasan al hook de fallo. Un cooldown mayor que el máximo de un temporizador rechaza hasta un reset explícito de la clave.
+- **Decisión de contenido.** Comprobar la representación final de la vista antes de publicar o certificar. Si solo cabe la cabecera, esta permite recuperar el contenido. El cassette asigna índices locales al primer encabezado de cada referencia y resuelve los lectores en el run actual. La estimación incluye los bloques reenviados y el ID de Responses por sí solo permite editar el prefijo sin firmas.
+- **Alternativas.** Un CAS compensatorio tras perder el limitador requería distinguir un fallo anterior al IO de la pérdida de un ACK de efecto. Truncar un plazo desbordado permitiría despachar antes de lo solicitado por el proveedor. Reutilizar referencias del cassette en el almacén rompería el aislamiento por run.
+- **Impacto y migración.** `RateLimiter.reset_cooldown/2` conserva los contadores y las reservas. Regrabar cassettes antiguos con referencias. Sin migración de registros durables ni cambios del sobre de argumentos.
+- **Evidencia.** Pruebas de pérdida sincronizada del ACK, plazo y cooldown en `continuation_runtime_test.exs` y `rate_limiter_test.exs`. `tool_result_store_test.exs` y `tool_result_restore_test.exs` comprueban progreso y evidencia raw en los slots. `eval_fixture_test.exs` ejecuta los dos lectores durante replay. `compaction_test.exs` distingue contenido opaco, firmado y reenviado.
 
 ### 2026-11-25 — Métricas del runtime, observación de intentos y previews estructuradas
 

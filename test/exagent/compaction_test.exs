@@ -12,6 +12,36 @@ defmodule ExAgent.CompactionTest do
   end
 
   describe "estimate_tokens/1" do
+    test "charges replayable provider reasoning once, independently of visible thinking" do
+      data = String.duplicate("x", 4096)
+      visible = %Part.Thinking{content: data, signature: data}
+
+      for {profile, item} <- [
+            {"openai_responses_v1",
+             %{
+               "kind" => "responses_reasoning",
+               "id" => "r",
+               "summary" => [],
+               "encrypted_content" => data
+             }},
+            {"anthropic_messages_v1",
+             %{"kind" => "anthropic_thinking", "text" => data, "signature" => "signed"}},
+            {"anthropic_messages_v1", %{"kind" => "anthropic_redacted", "data" => data}}
+          ] do
+        c = %{"profile" => profile, "reasoning" => [item]}
+        response = %Response{parts: [], continuation: c}
+        tokens = Compaction.estimate_tokens([response])
+        assert tokens >= 1024
+        assert Compaction.estimate_tokens([%{response | parts: [visible]}]) == tokens
+      end
+
+      item = %{"kind" => "responses_reasoning", "encrypted_content" => nil, "summary" => [data]}
+      c = %{"profile" => "openai_responses_v1", "reasoning" => [item]}
+
+      assert Compaction.estimate_tokens([%Response{parts: [visible], continuation: c}]) ==
+               Compaction.estimate_tokens([%Response{parts: []}])
+    end
+
     test "counts encoded bytes of structured receipts across rounding boundaries" do
       for padding <- 0..3 do
         receipt = [%{"text" => "día\n" <> String.duplicate("x", padding)}]
@@ -802,6 +832,41 @@ defmodule ExAgent.CompactionTest do
   describe "ClearToolResults" do
     alias ExAgent.Compaction.ClearToolResults
     alias ExAgent.Tool.OutputLimit
+
+    test "stateless Responses permits clearing through an unsigned response ID but pins opaque metadata" do
+      [call, result] = exchange("old", String.duplicate("x", 500))
+
+      c = %{
+        "version" => 5,
+        "profile" => "openai_responses_v1",
+        "provider" => "openai",
+        "model" => "test",
+        "endpoint" => nil,
+        "routing" => nil,
+        "arguments_codec" => "exagent.arguments/1",
+        "reasoning_effort" => nil,
+        "reasoning_mode" => "disabled",
+        "reasoning" => [],
+        "reasoning_details" => [],
+        "message_metadata" => %{"response_id" => "resp_1"}
+      }
+
+      opts = [threshold_tokens: 0, keep_recent: 0]
+
+      assert {:ok, [_, cleared]} =
+               ClearToolResults.compact([%{call | continuation: c}, result], opts, %{})
+
+      assert hd(cleared.parts).content == "[Earlier tool result cleared]"
+      opaque = put_in(c, ["message_metadata", "unknown"], "opaque")
+
+      assert {:no_change} =
+               ClearToolResults.compact([%{call | continuation: opaque}, result], opts, %{})
+
+      unknown = Map.put(c, "future", %{"signature" => "opaque"})
+
+      assert {:no_change} =
+               ClearToolResults.compact([%{call | continuation: unknown}, result], opts, %{})
+    end
 
     test "clears only older unpinned results, preserving recoverable references and history" do
       ref = String.duplicate("c", 32)

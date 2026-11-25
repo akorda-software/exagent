@@ -286,6 +286,101 @@ defmodule ExAgent.RateLimiterTest do
     Task.shutdown(owner, :brutal_kill)
   end
 
+  defmodule RecoverSelection do
+    use ExAgent.Capability
+
+    def on_model_request_error(
+          _,
+          {:model_request_failed, %RequestError{reason: {:continuation_mismatch, :target}}},
+          _,
+          _
+        ) do
+      {:recover, %Response{parts: [%Message.Part.Text{content: "local answer"}]}}
+    end
+  end
+
+  test "a fallback selection failure reaches error hooks without charging quota", %{clock: clock} do
+    start(clock, %{"other" => [rpm: 1]})
+
+    a =
+      ExAgent.new(
+        model: Fallback.new(models: [model("incompatible", :ok)]),
+        capabilities: [RecoverSelection],
+        rate_limiter: __MODULE__
+      )
+
+    for stream <- [false, true] do
+      assert {:ok, %{output: "local answer", request_count: 0}} = run(a, stream_text: stream)
+    end
+
+    refute_received {:io, _, _}
+  end
+
+  test "expiry while the quota ACK is held releases the quota before scope admission" do
+    owner = self()
+
+    clock = fn ->
+      if Process.get(:clock_calls, 0) == 1 do
+        send(owner, {:quota_ack, self()})
+
+        receive do
+          :release -> :ok
+        end
+      end
+
+      Process.put(:clock_calls, Process.get(:clock_calls, 0) + 1)
+      0
+    end
+
+    pid =
+      start_supervised!(
+        {RateLimiter, name: __MODULE__, limits: %{"provider" => [rpm: 1]}, clock: clock}
+      )
+
+    a = agent(model("a", :ok))
+    limit = System.monotonic_time(:millisecond) + 500
+    task = Task.async(fn -> run(a, deadline: limit) end)
+    assert_receive {:quota_ack, ^pid}, 2_000
+    Process.sleep(max(0, limit - System.monotonic_time(:millisecond)) + 1)
+    send(pid, :release)
+
+    assert {:error, %{reason: :deadline_exceeded, partial: %{request_count: 0}}} =
+             Task.await(task)
+
+    refute_received {:io, _, _}
+    assert {:ok, _} = run(a, deadline: deadline())
+  end
+
+  test "an expired reservation cannot start its rolling window", %{clock: clock} do
+    start(clock, %{"provider" => [rpm: 1]})
+    limit = System.monotonic_time(:millisecond) + 200
+    assert {:ok, permit} = RateLimiter.reserve(__MODULE__, {"provider", "a"}, 1, 1, limit)
+    Process.sleep(max(0, limit - System.monotonic_time(:millisecond)) + 1)
+    assert {:error, :deadline_exceeded} = RateLimiter.dispatch(permit)
+    assert {:ok, _} = run(agent(model("new", :ok)), deadline: deadline())
+  end
+
+  test "an unschedulable provider cooldown fails immediately until its key is reset", %{
+    clock: clock
+  } do
+    start(clock, %{"provider" => [rpm: 1], "other" => [rpm: 1]})
+    hint = ExAgent.Models.RetryAfter.from_headers(%{"retry-after" => String.duplicate("9", 30)})
+    busy = %RequestError{provider: :provider, reason: :busy, status: 429, retry_after_ms: hint}
+    assert {:error, %{reason: {:model_request_failed, ^busy}}} = run(agent(model("a", busy)))
+    a = agent(model("a", :ok))
+    task = Task.async(fn -> run(a) end)
+    assert {:error, %{reason: {:rate_limited, "provider", :infinity}}} = Task.await(task, 1_000)
+    assert :ok = RateLimiter.reset_cooldown(__MODULE__, "other")
+
+    assert {:error, %{reason: {:rate_limited, "provider", :infinity}}} =
+             run(a, deadline: deadline())
+
+    assert :ok = RateLimiter.reset_cooldown(__MODULE__, "provider")
+    assert {:error, %{reason: {:rate_limited, "provider", 60_000}}} = run(a, deadline: deadline())
+    advance(clock, 60_000)
+    assert {:ok, _} = run(a)
+  end
+
   test "RetryInfo parsing bounds bytes and details, requires a typed Google quota error and respects both hints" do
     alias ExAgent.Models.RetryAfter
 

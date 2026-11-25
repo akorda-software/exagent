@@ -481,7 +481,10 @@ exceeds the store's budget, the preview says the full result is unavailable.
 Both tools use ordinary model-tool permissions and enforce their own page limits.
 For ordinary callables the reservation applies to the original result first.
 Offload then produces the raw return used by progress, after-hooks and
-continuation evidence. Independently journaled delegated outputs and
+continuation evidence. If the preview grows beyond the slot during conversion
+to text or durable JSON, the runtime keeps just the reference header. If even
+the header exceeds the slot, the ordinary retention failure applies.
+Independently journaled delegated outputs and
 host-supplied deferrals keep their source records. Filter sensitive data
 inside the producing callable before storage. A host may implement
 `ExAgent.Tool.ResultStore` to choose a different storage lifetime.

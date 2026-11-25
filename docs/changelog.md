@@ -22,6 +22,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   Discovery pages honor the byte budget including the envelope. Increase
   `:max_payload_bytes` if an individual descriptor no longer fits at startup.
 
+- The first provider quota grant now precedes the durable intent. Expiry while
+  awaiting the grant leaves the request count unchanged. An unschedulable
+  cooldown returns `{:rate_limited, key, :infinity}` until the host clears it
+  with `ExAgent.RateLimiter.reset_cooldown/2`. Fallback selection errors reach
+  model error hooks. Durable workflow steps reject edited projections before
+  waiting for quota.
+- Offloaded previews fit the retained return and the durable outcome slot.
+  Re-record cassettes with offloaded results to use request-local references
+  for matching and replayed reader calls. Context estimates include native
+  reasoning payloads. An unsigned stateless Responses ID permits context editing.
+
 - Capabilities can observe each closed attempt with `after_run/2`, including
   a durable pause. Register observers in reverse of their desired call order.
   Structured streams add `{:output_partial, %{step: step, output: struct}}`

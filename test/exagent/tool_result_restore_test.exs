@@ -52,7 +52,7 @@ defmodule ExAgent.ToolResultRestoreTest do
     end
   end
 
-  defp definition(engine, cache, store) do
+  defp definition(engine, cache, store, opts \\ []) do
     owner = self()
 
     source =
@@ -62,7 +62,7 @@ defmodule ExAgent.ToolResultRestoreTest do
         call: fn _, _ ->
           send(owner, :source_call)
           pad = String.duplicate("1234", 200)
-          pad <> "ONLY_IN_THE_STORE" <> pad
+          Keyword.get(opts, :value, pad <> "ONLY_IN_THE_STORE" <> pad)
         end
       )
 
@@ -89,7 +89,11 @@ defmodule ExAgent.ToolResultRestoreTest do
       ExAgent.new(
         model: model,
         tools: [source],
-        capabilities: [OutputLimit.new(max_bytes: 256, offload: {ETS, cache})]
+        rate_limiter: opts[:rate_limiter],
+        capabilities:
+          Keyword.get(opts, :capabilities, [
+            OutputLimit.new(max_bytes: 256, offload: {ETS, cache})
+          ])
       )
 
     permissions = Permissions.new!(rules: [{"read_result", :ask}])
@@ -132,6 +136,58 @@ defmodule ExAgent.ToolResultRestoreTest do
 
       {engine.new(kind: kind, id: "workflow", version: "1", steps: [step]),
        [continuation: config, step_options: %{"A" => [permissions: permissions]}]}
+    end
+  end
+
+  for engine <- [Composition, Flow] do
+    @tag engine: engine
+    test "#{inspect(engine)} certifies the escaped preview inside the raw outcome slot", %{
+      engine: engine,
+      store: store
+    } do
+      cache = start_supervised!(ETS)
+      value = %{"text" => String.duplicate("\"", 3000)}
+      cap = OutputLimit.new(max_bytes: 5900, offload: {ETS, cache})
+      {definition, opts} = definition(engine, cache, store, value: value, capabilities: [cap])
+      opts = put_in(opts, [:step_options, "A", :max_payload_bytes], 8192)
+      assert {:ok, %{status: :paused}} = engine.run(definition, "go", opts)
+      assert_received {:reference, ref, part}
+      assert is_binary(ref)
+      assert byte_size(ExAgent.Continuation.Outcome.encode(part)) <= 8192
+      assert {:ok, record} = Store.load_record(store, :agent, "run")
+      {:ok, hash} = ExAgent.Continuation.Outcome.hash(part)
+
+      assert Enum.any?(record["execution"]["effects"], fn {_, effect} ->
+               get_in(effect, ["outcome", "data", "raw_hash"]) == hash
+             end)
+    end
+
+    @tag engine: engine
+    test "#{inspect(engine)} rejects an edited request before waiting for its second RPM slot", %{
+      engine: engine,
+      store: store
+    } do
+      cache = start_supervised!(ETS)
+      name = __MODULE__.Quota
+      start_supervised!({ExAgent.RateLimiter, name: name, limits: %{"test" => [rpm: 1]}})
+
+      edit =
+        ExAgent.Compaction.capability(ExAgent.Compaction.ClearToolResults,
+          threshold_tokens: 0,
+          keep_recent: 0
+        )
+
+      {definition, opts} =
+        definition(engine, cache, store, rate_limiter: name, capabilities: [edit])
+
+      opts =
+        put_in(opts, [:step_options, "A", :deadline], System.monotonic_time(:millisecond) + 5_000)
+
+      assert {:error,
+              %{
+                reason: {:unsupported, :composition_request_projection},
+                partial: %{request_count: 1}
+              }} = engine.run(definition, "go", opts)
     end
   end
 end

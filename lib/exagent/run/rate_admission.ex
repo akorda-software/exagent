@@ -25,22 +25,15 @@ defmodule ExAgent.Run.RateAdmission do
     }
 
     with {:ok, leaf, path} <- first(state.model, messages, state.settings, params, scope.deadline),
-         {:ok, permit} <- reserve(gate, leaf) do
-      case ExAgent.RunStream.check_cancellation() do
-        :ok ->
-          {:ok, %{gate | path: path, permit: permit}}
-
-        error ->
-          RateLimiter.finish(permit, :unused)
-          error
-      end
+         {:ok, permit} <- authorize(gate, leaf) do
+      {:ok, %{gate | path: path, permit: permit}}
     end
   end
 
   defp first(%Fallback{} = model, messages, settings, params, deadline) do
     case Fallback.first_candidate(model, messages, settings, params, deadline) do
       :expired -> {:error, :deadline_exceeded}
-      {:error, reason} -> {:error, {:model_request_failed, RequestError.wrap(reason)}}
+      {:error, reason} -> {:selection_error, RequestError.wrap(reason)}
       selected -> selected
     end
   end
@@ -57,23 +50,45 @@ defmodule ExAgent.Run.RateAdmission do
   def discard(nil), do: :ok
   def discard(gate), do: RateLimiter.finish(gate.permit, :unused)
 
-  defp start_attempt(model, gate) do
-    reservation = if gate.path == [], do: {:ok, gate.permit}, else: reserve(gate, model)
-
-    with {:ok, permit} <- reservation do
-      check =
-        with :ok <- ExAgent.RunStream.check_cancellation(),
-             do: ExecutionScope.check_reserved_request(gate.scope, gate.id)
-
-      case check do
-        :ok ->
-          with :ok <- RateLimiter.dispatch(permit), do: {:ok, permit}
-
+  # The quota ACK can block or the limiter can restart. Finish this handshake
+  # before the first durable intent; a granted first permit survives a restart.
+  defp authorize(gate, model) do
+    with {:ok, permit} <- reserve(gate, model) do
+      with :ok <- ExAgent.RunStream.check_cancellation(),
+           :ok <- RateLimiter.dispatch(permit),
+           :ok <- check_deadline(gate.scope.deadline) do
+        {:ok, permit}
+      else
         error ->
           RateLimiter.finish(permit, :unused)
           error
       end
     end
+  end
+
+  defp start_attempt(model, gate) do
+    reservation = if gate.path == [], do: {:ok, gate.permit}, else: authorize(gate, model)
+
+    with {:ok, permit} <- reservation do
+      with :ok <- ExAgent.RunStream.check_cancellation(),
+           :ok <- ExecutionScope.check_reserved_request(gate.scope, gate.id),
+           :ok <- check_deadline(gate.scope.deadline) do
+        :ok = RateLimiter.started(permit)
+        {:ok, permit}
+      else
+        error ->
+          RateLimiter.finish(permit, :unused)
+          error
+      end
+    end
+  end
+
+  defp check_deadline(nil), do: :ok
+
+  defp check_deadline(deadline) do
+    if System.monotonic_time(:millisecond) >= deadline,
+      do: {:error, :deadline_exceeded},
+      else: :ok
   end
 
   def sync(model, settings, gate, dispatch) do

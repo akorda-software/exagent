@@ -8,10 +8,61 @@ defmodule ExAgent.Compaction.Estimate do
       %Request{parts: parts, instructions: instructions}, total ->
         total + 8 + value(instructions) + Enum.reduce(parts, 0, &(part(&1) + &2))
 
-      %Response{parts: parts}, total ->
-        total + 8 + Enum.reduce(parts, 0, &(part(&1) + &2))
+      %Response{} = response, total ->
+        total + 8 + response_size(response.parts, response.continuation)
     end)
   end
+
+  # Native Anthropic and Responses reconstruct thoughts from the portable
+  # continuation. The visible Thinking parts are for the application only.
+  defp response_size(parts, %{"profile" => profile, "reasoning" => items})
+       when profile in ["anthropic_messages_v1", "openai_responses_v1"] and is_list(items) do
+    visible = for part <- parts, not is_struct(part, Part.Thinking), do: part(part)
+    Enum.sum(visible) + Enum.reduce(items, 0, &(reasoning_item(&1) + &2))
+  end
+
+  defp response_size(parts, %{"profile" => "gemini_v1"}) do
+    Enum.reduce(parts, 0, fn
+      %Part.Thinking{signature: nil}, total ->
+        total
+
+      %Part.Thinking{} = thought, total ->
+        total + part(thought)
+
+      other, total ->
+        total + part(other) + value((Map.get(other, :metadata) || %{})["thought_signature"])
+    end)
+  end
+
+  defp response_size(parts, continuation) do
+    Enum.reduce(parts, 0, &(part(&1) + &2)) + details_size(continuation)
+  end
+
+  defp details_size(%{"reasoning_details" => details}) when is_list(details),
+    do: Enum.reduce(details, 0, &(detail_size(&1) + &2))
+
+  defp details_size(nil), do: 0
+  defp details_size(opaque), do: value(opaque)
+
+  # OpenRouter's normalized fields can mirror data in the provider map. The
+  # stock encoder merges those fields into one object for the wire.
+  defp detail_size(%{"provider" => "openrouter"} = d) do
+    detail = %ReqLLM.Message.ReasoningDetails{
+      text: d["text"],
+      signature: d["signature"],
+      encrypted?: d["encrypted"],
+      provider_data: d["provider_data"],
+      index: d["index"],
+      format: d["format"]
+    }
+
+    value(ReqLLM.Message.ReasoningDetails.to_openai_compatible(detail))
+  end
+
+  defp detail_size(other), do: value(other)
+
+  defp reasoning_item(%{"kind" => "responses_reasoning", "encrypted_content" => nil}), do: 0
+  defp reasoning_item(item), do: value(item)
 
   def request_parameters(params) do
     advertised = Map.get(params, :function_tools, []) ++ Map.get(params, :output_tools, [])

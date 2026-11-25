@@ -355,6 +355,19 @@ defmodule ExAgent.Continuation.Writer do
 
   def model_begin(nil, _), do: :ok
   def model_begin(pid, state), do: call(pid, {:model_begin, state})
+
+  @doc false
+  def check_request_projection(%{continuation_version: version} = run) when version in [10, 11],
+    do: canonical_request_projection(run)
+
+  def check_request_projection(_), do: :ok
+
+  defp canonical_request_projection(%{request_messages: projected, messages: history})
+       when is_nil(projected) or projected === history, do: :ok
+
+  defp canonical_request_projection(_),
+    do: {:error, {:unsupported, :composition_request_projection}}
+
   def model_done(nil, _), do: :ok
 
   def model_done(pid, run) do
@@ -2439,14 +2452,8 @@ defmodule ExAgent.Continuation.Writer do
         e["intent"]["kind"] == "model" and e["intent"]["payload"]["run_id"] == run.run_id
       end)
 
-    cond do
-      not (is_nil(run.request_messages) or run.request_messages === run.messages) ->
-        {:error, {:unsupported, :composition_request_projection}}
-
-      not earlier? ->
-        :ok
-
-      true ->
+    with :ok <- canonical_request_projection(run) do
+      if earlier? do
         settings = Map.from_struct(run.settings) |> Map.delete(:timeout)
 
         with {:ok, tools} <- Frame.inventory(Map.values(run.prepared_tools)),
@@ -2455,6 +2462,9 @@ defmodule ExAgent.Continuation.Writer do
             do: :ok,
             else: {:error, {:unsupported, :composition_request_change}}
         end
+      else
+        :ok
+      end
     end
   end
 

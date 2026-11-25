@@ -103,7 +103,8 @@ defmodule ExAgent.Tool.OutputLimit do
   def offload_retained(
         {%Part.ToolReturn{payload_omitted: nil} = part, false, nil} = outcome,
         caps,
-        ctx
+        ctx,
+        retain
       )
       when part.status in [:succeeded, :tool_error] do
     selected =
@@ -117,12 +118,31 @@ defmodule ExAgent.Tool.OutputLimit do
       end)
 
     case selected do
-      nil -> outcome
-      limit -> {transform(limit, part, part.tool_name, ctx), false, nil}
+      nil ->
+        outcome
+
+      limit ->
+        preview = transform(limit, part, part.tool_name, ctx)
+
+        if preview === part do
+          outcome
+        else
+          case retain.({preview, false, nil}) do
+            {_, false, {:retention_limit_exceeded, _}} ->
+              # Escaping JSON into a string can expand even a shortened result.
+              # Keep a usable reference when the full preview does not fit.
+              header = reference_header(preview.content)
+              minimal = if header == "", do: "Full result unavailable.", else: header
+              retain.({%{part | content: minimal}, false, nil})
+
+            retained ->
+              retained
+          end
+        end
     end
   end
 
-  def offload_retained(outcome, _, _), do: outcome
+  def offload_retained(outcome, _, _, _), do: outcome
 
   defp transform(limit, part, name, ctx) do
     with true <-

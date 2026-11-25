@@ -19,6 +19,13 @@ defmodule ExAgent.Run.ModelRequest do
   def incomplete_finish?(finish), do: finish in @incomplete
 
   def request_model(state) do
+    case ExAgent.Continuation.Writer.check_request_projection(state) do
+      :ok -> prepare_request(state)
+      {:error, reason} -> Run.fail(state, reason)
+    end
+  end
+
+  defp prepare_request(state) do
     id =
       if state.continuation_retry,
         do: state.continuation_retry["plan"]["new_request_id"],
@@ -43,6 +50,12 @@ defmodule ExAgent.Run.ModelRequest do
         after
           RateAdmission.discard(gate)
         end
+
+      {:selection_error, reason} ->
+        if fixture && fixture.mode in [:record, :record_missing],
+          do: ExAgent.Fixture.abort(fixture)
+
+        request_error(%{state | model_request_id: nil}, {:model_request_failed, reason}, :ok)
 
       {:error, reason} ->
         if fixture && fixture.mode in [:record, :record_missing],

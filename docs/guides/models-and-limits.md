@@ -701,6 +701,10 @@ terminal input/output report replaces that reservation in either direction.
 Missing or partial usage leaves it charged until expiry. Quota estimates are
 independent of the run's usage and cost ledger.
 
+The input estimate includes native replay of reasoning, including encrypted
+Responses items and Anthropic redacted blocks. Visible copies of those blocks
+do not add to the estimate. Foreign portable history can send less content.
+
 Attempts queue FIFO per key. A 429 or 503 carrying a delay postpones new
 admissions for the key. On Google, the adapter also reads a typed
 `google.rpc.RetryInfo.retryDelay` from the bounded error details and uses the
@@ -718,9 +722,17 @@ budget gives `:infinity`. A full queue gives `:queue_full`; the
 configured limiter that is down gives `:rate_limiter_unavailable`. Refusing
 the first attempt leaves the admitted request count and cost unchanged.
 
+A delay above 4,294,967,295 ms cannot fit a VM timer. The limiter rejects
+new and queued callers immediately with `{:rate_limited, key, :infinity}`.
+After the provider confirms that calls can resume, clear that key's cooldown
+with `ExAgent.RateLimiter.reset_cooldown(MyApp.ModelQuota, "test")`. Other
+keys, rolling usage and concurrency reservations keep their current values.
+
 The limiter monitors waiting callers and active leases so cancellation frees
-capacity. A durable run writes its model intent after the initial quota
-reservation. Resume uses the host's current limiter. A limiter restart resets
+capacity. A durable run writes its model intent after the initial quota ACK.
+Loss of this ACK leaves no model intent or counted request. A granted permit
+survives a limiter restart. Dispatch still requires the durable ACK and time
+remaining on the run deadline. Resume uses the host's current limiter. A limiter restart resets
 quota history and cooldowns. Other nodes, direct SDK calls and other processes
 that bypass this limiter consume upstream quota independently.
 

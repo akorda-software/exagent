@@ -118,6 +118,15 @@ and evaluators actually run, so keep them deterministic. A case is recorded
 when every model request succeeded, even if it fails deterministically; the
 pass-rate gate then decides on replay.
 
+For offloaded tool results, the cassette numbers distinct references in order
+of first appearance in each request's tool-return headers. The fingerprint
+keeps each preview, byte count and reader argument, replacing only the
+opaque reference with its index. Recorded `read_result` and `grep_result`
+calls resolve that index to the live preview's reference during replay.
+Tools still read the current run's store. Arbitrary prose, custom tools and
+references absent from the request keep their literal values. Re-record
+older cassettes whose requests included offloaded results.
+
 Recording with a real model can incur costs. `--record-missing` records
 unmatched requests and prunes unused entries; CI requires `--allow-ci-record`
 to record and `--live` for an explicitly live run. Requests are omitted from

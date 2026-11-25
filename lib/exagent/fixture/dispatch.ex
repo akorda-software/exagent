@@ -2,19 +2,27 @@ defmodule ExAgent.Fixture.Dispatch do
   @moduledoc false
   alias ExAgent.{Fixture, Message, Model, RequestError, Tool}
   alias ExAgent.Continuation.Record
+  alias ExAgent.Fixture.ResultReferences
   alias ExAgent.Message.Part
 
   def prepare(nil, _, _, _, _), do: nil
 
   def prepare(f, model, messages, settings, params) do
     req = request(model, messages, settings, params)
+    {messages, refs} = ResultReferences.request(req["messages"])
+    req = %{req | "messages" => messages}
     req = if f.redact_request, do: f.redact_request.(req), else: req
     {:ok, fp} = Record.digest(req)
 
     case Fixture.lookup(f, req, fp) do
-      :record -> {:record, f, req, fp}
-      {:ok, entry} -> {:replay, entry}
-      {:error, reason} -> {:miss, reason}
+      :record ->
+        {:record, f, {req, refs}, fp}
+
+      {:ok, entry} ->
+        {:replay, Map.update!(entry, "response", &ResultReferences.replay(&1, refs))}
+
+      {:error, reason} ->
+        {:miss, reason}
     end
   rescue
     _ ->
@@ -27,13 +35,22 @@ defmodule ExAgent.Fixture.Dispatch do
   def mode(_), do: :replay
 
   def run(kind, model, messages, settings, params, live) do
+    dispatch = fn ->
+      # Fallback owns its group timeout and preserves earlier provider errors.
+      # Each actual leaf passes through this same boundary before its adapter.
+      if not is_struct(model, ExAgent.Models.Fallback) and
+           ExAgent.ExecutionScope.remaining_timeout(params.deadline, :infinity) == 0,
+         do: failure(kind, :deadline_exceeded, nil),
+         else: live.()
+    end
+
     if ExAgent.Retention.executable?(messages) do
       case params.fixture do
         %Fixture{} = f ->
-          apply_plan(prepare(f, model, messages, settings, params), kind, model, live)
+          apply_plan(prepare(f, model, messages, settings, params), kind, model, dispatch)
 
         plan ->
-          apply_plan(plan, kind, model, live)
+          apply_plan(plan, kind, model, dispatch)
       end
     else
       failure(kind, :omitted_payload_history, nil)
@@ -126,7 +143,7 @@ defmodule ExAgent.Fixture.Dispatch do
     end)
   end
 
-  defp record(:sync, f, req, fp, {:ok, r, m}) do
+  defp record(:sync, f, {req, refs}, fp, {:ok, r, m}) do
     r = if f.redact_response, do: f.redact_response.(r), else: r
 
     parts =
@@ -145,7 +162,10 @@ defmodule ExAgent.Fixture.Dispatch do
 
     with {:ok, json} <- Message.checkpoint_response_json(%{r | parts: parts}),
          {:ok, [normalized]} <- Message.from_json(json),
-         e = %{"fingerprint" => fp, "response" => hd(Jason.decode!(json))},
+         e = %{
+           "fingerprint" => fp,
+           "response" => ResultReferences.record(hd(Jason.decode!(json)), refs)
+         },
          :ok <-
            Fixture.save_entry(f, if(f.store_requests, do: Map.put(e, "request", req), else: e)) do
       {:ok, normalized, m}

@@ -29,6 +29,10 @@ children = [{Server, name: MyApp.MCP, tools: [echo, chat]}]
 {:ok, supervisor} = Supervisor.start_link(children, strategy: :one_for_one)
 ```
 
+An exported agent can share a provider quota with local runs by setting
+`:rate_limiter` on its definition. Function tools use the endpoint's own
+admission policy. See [provider quotas](models-and-limits.md#share-a-provider-quota-across-runs).
+
 Mount the optional Plug at a dedicated path before any body parser. In this
 example an upstream authentication plug assigns a verified principal ID.
 Return the same stable ID for each request from that principal. The tool and

@@ -8,6 +8,63 @@ defmodule ExAgent.EvalFixtureTest do
   alias ExAgent.Models.Test
 
   @tag :tmp_dir
+  test "cassette readers use the current run's reference and preserve the page and grep results",
+       %{tmp_dir: dir} do
+    alias ExAgent.Tool.OutputLimit
+    alias ExAgent.Tool.ResultStore.ETS
+    cache = start_supervised!(ETS)
+    tool = Tool.new(name: "report", call: fn _, _ -> String.duplicate("row!", 400) end)
+    call = fn name, args -> %Part.ToolCall{tool_name: name, tool_call_id: name, args: args} end
+
+    reader = fn messages, _ ->
+      ref =
+        messages
+        |> ExAgent.Message.parts()
+        |> List.last()
+        |> Map.fetch!(:content)
+        |> OutputLimit.reference()
+
+      {:tool_calls,
+       [
+         call.("read_result", %{"ref" => ref, "limit" => 4}),
+         call.("grep_result", %{"ref" => ref, "pattern" => "!", "limit" => 1})
+       ]}
+    end
+
+    model = %Test{script: [{:tool_calls, [call.("report", %{})]}, reader, "done"]}
+
+    agent =
+      ExAgent.new(
+        model: model,
+        tools: [tool],
+        capabilities: [OutputLimit.new(max_bytes: 256, offload: {ETS, cache})]
+      )
+
+    path = Path.join(dir, "references.json")
+
+    refs =
+      for mode <- [:record, :replay, :record_missing] do
+        {:ok, fixture} = Fixture.open(path, mode: mode, store_requests: true)
+        result = run(agent, "go", fixture, mode == :replay)
+
+        [preview, page, matches] =
+          for %Part.ToolReturn{content: content} <- ExAgent.Message.parts(result.messages),
+              do: content
+
+        assert page == %{"text" => "row!", "next_offset" => 4}
+        assert matches == %{"offsets" => [3], "next_offset" => 4}
+        assert {:ok, stats} = Fixture.close(fixture)
+        assert stats.hits == if(mode == :record, do: 0, else: 3)
+        ref = OutputLimit.reference(preview)
+        assert is_binary(ref)
+        refute File.read!(path) =~ ref
+        ref
+      end
+
+    assert length(Enum.uniq(refs)) == 3
+  end
+
+  @tag :tmp_dir
   test "buffered and streaming runs share redacted cassettes and strict request matching", %{
     tmp_dir: dir
   } do
