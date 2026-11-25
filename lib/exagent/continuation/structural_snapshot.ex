@@ -1,7 +1,7 @@
 defmodule ExAgent.Continuation.StructuralSnapshot do
   @moduledoc false
   alias ExAgent.Continuation.{Frame, Record}
-  alias ExAgent.Coordination.Composition
+  alias ExAgent.Coordination.WorkflowBinding
 
   # Root identity only, never an agent snapshot. Execution progress belongs to
   # the explicitly versioned frame; this snapshot cannot authorize a leaf.
@@ -24,7 +24,7 @@ defmodule ExAgent.Continuation.StructuralSnapshot do
          true <- data["composition_snapshot_version"] === 1,
          true <- data["composition_id"] === id and Record.text?(id),
          true <- Record.text?(data["run_id"]) and data["revision"] === 0,
-         :ok <- Composition.validate_stored(data["binding"]) do
+         :ok <- WorkflowBinding.validate_stored(data["binding"]) do
       {:ok, data}
     else
       _ -> {:error, :invalid_structural_snapshot}

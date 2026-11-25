@@ -13,6 +13,7 @@ defmodule ExAgent.Continuation.Frame do
     Retry
   }
 
+  alias ExAgent.Coordination.WorkflowBinding
   alias ExAgent.Server.Snapshot
   alias ExAgent.Tool.JSON
 
@@ -137,7 +138,7 @@ defmodule ExAgent.Continuation.Frame do
              ~w(frame_version kind cursor run_id binding input scope children output_resolutions tool_batches authority frontier flow)
            ),
          true <- frame["kind"] == "flow" and Record.text?(frame["run_id"]),
-         :ok <- ExAgent.Coordination.Flow.validate_stored(frame["binding"]),
+         :ok <- WorkflowBinding.validate_flow(frame["binding"]),
          :ok <- durable_tree11(frame),
          true <- flow11?(frame),
          true <- frontier11?(frame),
@@ -159,7 +160,7 @@ defmodule ExAgent.Continuation.Frame do
              ~w(frame_version kind cursor run_id binding input scope children output_resolutions tool_batches authority frontier)
            ),
          true <- frame["kind"] == "sequence" and Record.text?(frame["run_id"]),
-         :ok <- ExAgent.Coordination.Composition.validate_stored(frame["binding"]),
+         :ok <- WorkflowBinding.validate_stored(frame["binding"]),
          true <- is_map(frame["children"]) and map_size(frame["children"]) <= 255,
          true <- not Map.has_key?(frame["children"], frame["run_id"]),
          true <- Enum.all?(Map.keys(frame["children"]), &path10?(&1, frame, MapSet.new(), 0)),

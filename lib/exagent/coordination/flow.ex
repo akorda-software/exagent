@@ -36,7 +36,7 @@ defmodule ExAgent.Coordination.Flow do
   """
 
   alias ExAgent.Continuation.{Authority, CompositionRestore, Record, ToolEvidence, Worker, Writer}
-  alias ExAgent.Coordination.Composition
+  alias ExAgent.Coordination.{Composition, WorkflowBinding}
   alias ExAgent.{ExecutionScope, Retention, RunError}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Tool.JSON
@@ -54,8 +54,6 @@ defmodule ExAgent.Coordination.Flow do
   ]
   @fields @enforce_keys ++ [:select, :select_version, :merge, :merge_version]
   defstruct @fields
-
-  @keys ~w(flow_definition_version kind id version steps max_concurrency failure_policy max_result_bytes max_branch_result_bytes select_version merge_version fingerprint)
 
   @opaque t :: %__MODULE__{}
 
@@ -159,7 +157,7 @@ defmodule ExAgent.Coordination.Flow do
 
     {:ok, hash} = Record.digest(data)
     data = Map.put(data, "fingerprint", hash)
-    check!(byte_size(Jason.encode!(data)) <= 65_536, "binding exceeds 65536 bytes")
+    check!(WorkflowBinding.within_size_limit?(data), "binding exceeds 65536 bytes")
     {steps, data}
   end
 
@@ -167,38 +165,7 @@ defmodule ExAgent.Coordination.Flow do
   defp check!(false, path), do: raise(ArgumentError, "invalid Flow #{path}")
 
   @doc false
-  def validate_stored(b) do
-    with true <- Record.exact?(b, @keys),
-         true <- b["flow_definition_version"] === 1 and b["kind"] in ~w(router parallel),
-         true <- Record.text?(b["id"]) and Record.text?(b["version"]),
-         true <- is_integer(b["max_concurrency"]) and b["max_concurrency"] in 1..32,
-         true <- b["failure_policy"] in ~w(fail_fast collect),
-         true <- is_integer(b["max_result_bytes"]) and b["max_result_bytes"] in 1..65_536,
-         true <-
-           is_integer(b["max_branch_result_bytes"]) and b["max_branch_result_bytes"] in 1..65_536,
-         true <-
-           (b["kind"] == "router" and Record.text?(b["select_version"])) or
-             (b["kind"] == "parallel" and is_nil(b["select_version"])),
-         true <- is_nil(b["merge_version"]) or Record.text?(b["merge_version"]),
-         steps when is_list(steps) and length(steps) in 1..32 <- b["steps"],
-         true <- Enum.all?(steps, &stored_branch?/1),
-         true <- length(steps) == MapSet.size(MapSet.new(steps, & &1["id"])),
-         hash = b["fingerprint"],
-         true <- is_binary(hash) and byte_size(hash) == 64,
-         {:ok, ^hash} <- Record.digest(Map.delete(b, "fingerprint")),
-         true <- byte_size(Jason.encode!(b)) <= 65_536 do
-      :ok
-    else
-      _ -> {:error, :invalid_composition_binding}
-    end
-  end
-
-  defp stored_branch?(b) do
-    Record.exact?(b, ~w(id definition policy model_ref output_ref input_kind input_version)) and
-      Record.text?(b["id"]) and
-      Enum.all?(~w(definition policy model_ref output_ref), &Record.reference?(b[&1])) and
-      b["input_kind"] == "initial" and is_nil(b["input_version"])
-  end
+  defdelegate validate_stored(binding), to: WorkflowBinding, as: :validate_flow
 
   @doc "Execute a flow using the supplied continuation configuration."
   @spec run(t(), term(), keyword()) ::

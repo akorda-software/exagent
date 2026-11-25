@@ -19,7 +19,7 @@ defmodule ExAgent.Coordination.Composition do
   alias ExAgent.Continuation.Record
   alias ExAgent.Continuation.{Authority, CompositionRestore, Writer}
   alias ExAgent.{ExecutionScope, Retention, RunError}
-  alias ExAgent.Coordination.Result
+  alias ExAgent.Coordination.{Result, WorkflowBinding}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Tool.JSON
 
@@ -35,10 +35,7 @@ defmodule ExAgent.Coordination.Composition do
 
   @references [:definition, :policy, :model_ref, :output_ref]
   @step_keys [:id, :agent, :model_codec | @references]
-  @binding_keys ~w(composition_definition_version kind id version steps fingerprint)
-  @step_binding_keys ~w(id definition policy model_ref output_ref input_kind input_version)
   @max_steps 255
-  @max_binding_bytes 65_536
 
   @root_options ~w(usage_limits permissions approve estimate_cost deadline max_concurrent_requests permission_floor permission_floors fixture)a
 
@@ -670,7 +667,7 @@ defmodule ExAgent.Coordination.Composition do
 
     {:ok, hash} = Record.digest(data)
     binding = Map.put(data, "fingerprint", hash)
-    check!(within_limit(binding) == :ok, "binding exceeds 65536 bytes")
+    check!(WorkflowBinding.within_size_limit?(binding), "binding exceeds 65536 bytes")
     {normalized, binding}
   end
 
@@ -732,45 +729,5 @@ defmodule ExAgent.Coordination.Composition do
   end
 
   @doc false
-  def validate_stored(%{"flow_definition_version" => _} = stored),
-    do: ExAgent.Coordination.Flow.validate_stored(stored)
-
-  def validate_stored(stored) do
-    with true <- Record.exact?(stored, @binding_keys),
-         true <- stored["composition_definition_version"] === 1 and stored["kind"] === "sequence",
-         true <- Record.text?(stored["id"]) and Record.text?(stored["version"]),
-         true <- bounded_steps?(stored["steps"]),
-         true <-
-           Enum.with_index(stored["steps"])
-           |> Enum.all?(fn {step, i} -> stored_step?(step, i) end),
-         ids = Enum.map(stored["steps"], & &1["id"]),
-         true <- MapSet.size(MapSet.new(ids)) == length(ids),
-         hash = stored["fingerprint"],
-         true <- is_binary(hash) and byte_size(hash) == 64,
-         :ok <- within_limit(stored),
-         {:ok, ^hash} <- Record.digest(Map.delete(stored, "fingerprint")) do
-      :ok
-    else
-      _ -> {:error, :invalid_composition_binding}
-    end
-  end
-
-  defp stored_step?(step, index) do
-    Record.exact?(step, @step_binding_keys) and Record.text?(step["id"]) and
-      Enum.all?(@references, &Record.reference?(step[Atom.to_string(&1)])) and
-      case step["input_kind"] do
-        "host" ->
-          Record.text?(step["input_version"])
-
-        kind ->
-          kind == if(index == 0, do: "initial", else: "previous_output") and
-            is_nil(step["input_version"])
-      end
-  end
-
-  defp within_limit(binding) do
-    if byte_size(Jason.encode!(binding)) <= @max_binding_bytes,
-      do: :ok,
-      else: {:error, :composition_definition_too_large}
-  end
+  defdelegate validate_stored(binding), to: WorkflowBinding
 end

@@ -13,6 +13,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Identidad de workflow (ola 4).** Frame y StructuralSnapshot validan la identidad persistida con `Coordination.WorkflowBinding`. `workflow_binding_test.exs` contrasta las huellas y los errores con las fixtures 2.3.0 de secuencia y flujo.
+
 - **Cuota local por proveedor (ola 3).** Implementada la admisión opcional
   RPM/TPM/concurrencia y el cooldown compartido, también por hoja de Fallback.
   Evidencia offline en `rate_limiter_test.exs`, `req_llm_gemini_test.exs` y

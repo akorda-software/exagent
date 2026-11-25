@@ -1220,6 +1220,7 @@ del run (`Jobs`) y medir la calidad de un agente sobre casos repetibles (`Eval`)
 - `ExAgent.Coordination`: `delegation_tool/2` (agente como tool). La transferencia de turno es `Session.handoff/3`.
 - `ExAgent.Coordination.Composition`: secuencia durable fail-fast (`new/1`, `binding/1`, `validate_binding/2`, `run/3`, `resume/3`).
 - `ExAgent.Coordination.Flow`: router (`kind: :router`) o paralelo plano (`kind: :parallel`) durable (`new/1`, `binding/1`, `run/3`, `resume/3`).
+- `Coordination.WorkflowBinding` (interno) valida las identidades persistidas que leen `Continuation.Frame` y `Continuation.StructuralSnapshot`; el host aporta la definición ejecutable.
 - `ExAgent.Jobs` (+ `Jobs.Job`): almacén GenServer volátil con su propio `Task.Supervisor`.
 - `ExAgent.Eval` con `Eval.Case`, `Eval.Evaluator`, `Eval.Result` y `Eval.Report`.
 - Internos relacionados: `Continuation.Delegation` (descriptor durable y catálogo), `Continuation.Writer/CompositionRestore/Worker`, `ExAgent.Judge` (veredicto del revisor), `Message.Transcript`.
