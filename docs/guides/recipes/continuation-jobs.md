@@ -1,5 +1,102 @@
 # Jobs with persisted approvals
 
+## Durable background agents and tools with Oban
+
+Add `{:oban, "~> 2.24"}` and the PostgreSQL driver to your host. Start Oban
+on your Repo with the worker's queue enabled. In a release migration, apply
+the normal Oban migrations, `ExAgent.Store.Postgres.migrate(MyApp.Repo)` and
+`execute(ExAgent.Jobs.Durable.migration_sql())`. The admission table and C7
+Store use the Repo's default schema. Use a fixed PostgreSQL Repo on every node,
+with Oban's normal persisted engine in production and `testing: :manual` in tests.
+
+```elixir
+defmodule MyApp.MeasureWorker do
+  use ExAgent.Jobs.Durable, queue: :exagent, max_attempts: 20
+  alias ExAgent.{Jobs.Durable, Tool}
+
+  @impl ExAgent.Jobs.Durable
+  def resolve(_tenant, %{"id" => "measure", "version" => "1"} = ref) do
+    tool = Tool.new(
+      name: "length",
+      takes_ctx: false,
+      parameters_json_schema: %{
+        "type" => "object", "required" => ["text"],
+        "properties" => %{"text" => %{"type" => "string"}}
+      },
+      call: Tool.JSON.with_string_keys(fn %{"text" => text} -> String.length(text) end)
+    )
+
+    Durable.tool(ref, tool, %{"id" => "measure-policy", "version" => "1"})
+  end
+
+  def resolve(_, _), do: {:error, :not_found}
+end
+
+alias ExAgent.Jobs.Durable
+jobs = Durable.new(MyApp.MeasureWorker, "tenant-42")
+id = Durable.new_id(3_600_000)
+ref = %{"id" => "measure", "version" => "1"}
+{:ok, ^id} = Durable.start(jobs, id, ref, Jason.encode!(%{text: "hello"}), request_limit: 2)
+{:ok, state} = Durable.wait_job(jobs, id, 10_000)
+# Once succeeded, Jason.decode!(state.result) is %{"status" => "succeeded", "content" => 5}.
+```
+
+For an ordinary agent, the resolver returns
+`{:ok, agent, %{definition: ref, policy: policy_ref, model_ref: model_ref, model_codec: codec}, run_opts}`.
+These are the same trusted policy/model references and codec used by Frame3.
+The optional binding keys are `:rehydrate_tools` and `:max_checkpoint_bytes`.
+Run options are durable leaf options, including dependencies and permissions.
+The queue runs buffered agents. Live streams, workflow definitions, anonymous
+background functions and caller-owned execution scopes are outside this API.
+The resolver and optional `server(namespace, job_id)` lookup must be pure:
+deliveries can resolve more than once. Keep the old version available until
+its last job settles. Workers derive a dedicated C7 namespace from the worker
+module name and authenticated host namespace. Keep both stable across deploys.
+
+Persist the ID with the triggering host operation. The same ID and inputs
+deduplicate concurrent submissions and retries, including after an ambiguous
+database reply. A changed prompt, version or budget conflicts. `start/5`
+also participates in an enclosing Repo transaction. It persists prompt text
+in the admission table; the Oban payload contains only the namespace and ID.
+Apply the same access, logging and backup policies as for C7 history.
+
+Each job owns its request budget (50 by default), tightened by the agent's
+limits, and a fixed UTC expiry embedded in its ID. Standalone tools use two
+local model steps. `:active_time_limit_ms` optionally adds a C7 active-time
+budget. An unconfirmed attempt can consume its whole reservation. Its budget
+stays spent after recovery. The default lease is 60 seconds.
+
+* `job_status/2` and `wait_job/3` read confirmed state. `tools/2` exposes
+  `job_status` and `wait_job` to a model scoped to the same host namespace.
+  Successful jobs retain at most 64 KiB of result text in the C7 finish
+  checkpoint. For standalone tools, inspect the tool status inside the result.
+* For `:pending`, use `Continuation.pending(Durable.store(jobs), id)` and the
+  usual authorized decision or deferred-result API. Enqueue `Durable.wake(jobs, id)`
+  in the same host transaction as the decision. Each wake reads C7 before
+  work. A pending wake otherwise snoozes for up to a day or until expiry.
+* For `:blocked`, inspect the deployed resolver, run configuration and budget,
+  correct the cause, then wake the same ID. A fresh wake clears the hold and
+  C7 rechecks its limits. For `:recovery_required`, inspect C7. Recover an
+  expired claim and reconcile unconfirmed model/tool outcomes against
+  external evidence using the [administrative API](../durability-and-approvals.md).
+  Then wake the same ID. A lost first-start reservation with no C7 record
+  also requires inspection. Stop the original worker and verify the outcome,
+  then use `retire_start/2` after its lease. This closes the original admission.
+* Implement `server/2` to return a stable Server address for the host
+  conversation, or nil to disable notification. A successful notice admits a
+  volatile Server turn with the job ID as request ID. A definitively unavailable
+  or full Server can be retried. A lost ACK or interrupted sender leaves
+  notification `"unconfirmed"` or `"sending"`. Inspect Server history and
+  stop the sender before `reconcile_notice/3` with `:admitted` or `:abandon`.
+  Neither operation dispatches another turn.
+* Use `prune/2` after the ID expires and the terminal notice settles, then
+  apply normal C7 terminal pruning. Keep both receipts while recovery is open.
+  An already queued delivery whose admission was pruned cannot recreate it.
+  Schedule cleanup for your retained IDs and wake jobs after operational
+  failures such as exhausting Oban attempts.
+
+## Queue-independent example
+
 [continuation_job.exs](https://github.com/akorda-software/exagent/blob/main/examples/continuation_job.exs) is a runnable,
 deterministic recipe using public continuation APIs. A queue attempt loads the
 record first: a pending approval waits, an approved/ready record resumes its exact
@@ -55,8 +152,8 @@ tool result. To end a claimed run with a confirmed failure, use an authorized
 Do not convert every RunError into a fresh `ExAgent.run/3`. Oban uniqueness is
 useful queue admission and does not replace the continuation's CAS boundary.
 
-The library owns neither Oban nor the app's tables, authentication, jobs or
-database lifecycle. Replace the demo ETS store with the app-owned PostgreSQL Repo
+The example leaves queue admission, authentication and the database lifecycle
+to the application. Replace the demo ETS store with the app-owned PostgreSQL Repo
 and `durability: :durable` after configuring and verifying durable storage. A changed template
 must change its version/reference, and resumes still validate current tool,
 authority, Model and output bindings. The recipe does not provide transactional

@@ -1420,6 +1420,10 @@ defmodule ExAgent.JobsTest do
       Jobs.background(Tool.new(base ++ [concurrency: :exclusive]), jobs: jobs)
     end
 
+    assert_raise ArgumentError, ~r/requires_deferral/, fn ->
+      Jobs.background(Tool.new(base ++ [requires_deferral: true]), jobs: jobs)
+    end
+
     background = Jobs.background(Tool.new(base ++ [timeout: 30]), jobs: jobs)
     assert background.timeout == nil
 

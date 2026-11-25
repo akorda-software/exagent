@@ -8,10 +8,12 @@ Mix.start()
 Mix.Project.in_project(:exagent, ".", fn _ ->
   assert {:ecto, _, opts} = List.keyfind(Mix.Project.config()[:deps], :ecto, 0)
   assert opts[:optional]
+  assert {:oban, _, oban_opts} = List.keyfind(Mix.Project.config()[:deps], :oban, 0)
+  assert oban_opts[:optional]
 end)
 
 for ebin <- Path.wildcard("_build/test/lib/*/ebin"),
-    Path.basename(Path.dirname(ebin)) not in ~w(exagent ecto ecto_sql postgrex) do
+    Path.basename(Path.dirname(ebin)) not in ~w(exagent ecto ecto_sql postgrex oban) do
   Code.prepend_path(Path.expand(ebin))
 end
 
@@ -23,6 +25,8 @@ assert {:ok, _, %{compile_warnings: [], runtime_warnings: []}} =
 
 refute Code.ensure_loaded?(ExAgent.OutputSchema.EctoAdapter)
 refute Code.ensure_loaded?(ExAgent.Tool.ResultStore.Postgres)
+refute Code.ensure_loaded?(Oban)
+refute Code.ensure_loaded?(ExAgent.Jobs.Durable)
 
 defmodule WithoutEctoProbe do
   import ExUnit.Assertions

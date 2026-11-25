@@ -1,0 +1,136 @@
+if Code.ensure_loaded?(Oban) do
+  defmodule ExAgent.Jobs.Durable.Storage do
+    @moduledoc false
+
+    # A queue row may be pruned independently of the C7 record. This small
+    # admission receipt outlives both Oban retries and a Server process.
+    def migration_sql do
+      """
+      CREATE TABLE IF NOT EXISTS exagent_jobs (
+        scope text NOT NULL,
+        id text NOT NULL,
+        token text NOT NULL,
+        spec bytea NOT NULL,
+        expires_at bigint NOT NULL,
+        phase text NOT NULL DEFAULT 'queued',
+        starting_until bigint,
+        held_revision bigint,
+        notice text NOT NULL DEFAULT 'pending',
+        PRIMARY KEY (scope, id)
+      )
+      """
+    end
+
+    @now "floor(extract(epoch from clock_timestamp()) * 1000)::bigint"
+
+    def insert(h, id, spec, expires) do
+      sql = """
+      INSERT INTO exagent_jobs (scope, id, token, spec, expires_at)
+      SELECT $1, $2, $3, $4, $5 WHERE $5::bigint > #{@now}
+      ON CONFLICT (scope, id) DO NOTHING
+      """
+
+      token = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+
+      with {:ok, result} <- query(h, sql, [h.scope, id, token, Jason.encode!(spec), expires]) do
+        case result.num_rows do
+          1 ->
+            {:ok, :new}
+
+          0 ->
+            case read(h, id) do
+              {:ok, %{spec: ^spec}} -> {:ok, :existing}
+              {:ok, _} -> {:error, :conflict}
+              {:error, :not_found} -> {:error, :expired}
+              error -> error
+            end
+        end
+      end
+    end
+
+    def read(h, id) do
+      sql = """
+      SELECT token, spec, phase, notice, expires_at, #{@now}, starting_until, held_revision
+      FROM exagent_jobs WHERE scope = $1 AND id = $2
+      """
+
+      case query(h, sql, [h.scope, id]) do
+        {:ok, %{rows: [[token, spec, phase, notice, expires, now, until, revision]]}} ->
+          {:ok,
+           %{
+             id: id,
+             token: token,
+             spec: Jason.decode!(spec),
+             phase: phase,
+             notice: notice,
+             expires: expires,
+             now: now,
+             starting_until: until,
+             held_revision: revision
+           }}
+
+        {:ok, %{rows: []}} ->
+          {:error, :not_found}
+
+        error ->
+          error
+      end
+    end
+
+    def start(h, row, lease_ms) do
+      update(
+        h,
+        row,
+        "phase = 'started', starting_until = #{@now} + $4::bigint",
+        "phase = 'queued' AND expires_at > #{@now}",
+        [lease_ms]
+      )
+    end
+
+    def block(h, row), do: update(h, row, "phase = 'blocked'", "phase = 'started'", [])
+
+    def hold(h, row, revision),
+      do: update(h, row, "held_revision = $4", "held_revision IS NULL", [revision])
+
+    def clear_hold(h, row),
+      do: update(h, row, "held_revision = NULL", "held_revision IS NOT NULL", [])
+
+    def retire_start(h, row) do
+      update(
+        h,
+        row,
+        "phase = 'retired'",
+        "phase IN ('started', 'blocked') AND starting_until <= #{@now}",
+        []
+      )
+    end
+
+    def notice(h, row, before, after_state) do
+      update(h, row, "notice = $4", "notice = $5", [after_state, before])
+    end
+
+    def delete_expired(h, row) do
+      sql =
+        "DELETE FROM exagent_jobs WHERE scope = $1 AND id = $2 AND token = $3 AND expires_at <= #{@now}"
+
+      with {:ok, %{num_rows: n}} <- query(h, sql, [h.scope, row.id, row.token]), do: {:ok, n}
+    end
+
+    defp update(h, row, assignment, condition, args) do
+      sql =
+        "UPDATE exagent_jobs SET #{assignment} WHERE scope = $1 AND id = $2 AND token = $3 AND #{condition}"
+
+      with {:ok, %{num_rows: n}} <- query(h, sql, [h.scope, row.id, row.token | args]),
+           do: {:ok, n}
+    end
+
+    defp query(h, sql, args) do
+      case h.repo.query(sql, args, log: false) do
+        {:ok, _} = ok -> ok
+        {:error, _} -> {:error, :unavailable}
+      end
+    rescue
+      DBConnection.ConnectionError -> {:error, :unavailable}
+    end
+  end
+end

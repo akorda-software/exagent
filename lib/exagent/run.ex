@@ -63,6 +63,7 @@ defmodule ExAgent.Run do
             pending_response: nil,
             continuation: nil,
             continuation_version: nil,
+            job_result: false,
             continuation_frame: nil,
             continuation_nodes: %{},
             continuation_retry: nil,

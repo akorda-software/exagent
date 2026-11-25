@@ -1338,6 +1338,14 @@ llevan un `fingerprint` SHA-256 canónico y no pueden superar 65 536 bytes JSON.
 Record2 con `execution.kind = composition` (sin `request_id` ni `model_ref`). El productor de
 secuencias es Frame10 y el de Flow es Frame11. Las hojas conservan Frame3. El journal admite como máximo 8 MiB.
 
+*Jobs durables.* El host resuelve por ámbito y definición versionada un agente
+Frame3 o una tool ordinaria. La admisión y el primer aviso Oban comparten una
+transacción en el Repo PostgreSQL. La ejecución tiene ID, caducidad y presupuesto
+propios. Cada entrega lee el recibo y C7. Solo una reserva SQL puede iniciar
+un registro ausente; la creación exige también la valla `:absent`. La salida
+acotada se confirma con el terminal C7. El envío al Server tiene su propia
+reserva, porque un acuse perdido puede ocultar un turno ya admitido.
+
 *Jobs.* `start_link(name:, max_running: 8, max_finished: 256, max_result_bytes: 65_536 (≥256), timeout: 900_000)`.
 `start(jobs, name, fun/0, notify: fn job -> _ end, timeout:)` devuelve `{:ok, Job}` o
 `{:error, :busy | :unavailable | {:delivery_unconfirmed, id}}`. `status/2` y `wait/3` devuelven
@@ -1688,6 +1696,14 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Inferir imágenes de mapas JSON cambiaría datos de aplicaciones. Añadir un turno de usuario perdería la asociación con la llamada y alteraría su procedencia.
 - **Impacto y migración.** El historial añade `tool_return_content_v1` y solo la tool multimodal añade `result_mode` a su huella C7. Al desplegar, actualizar lectores antes de activar productores. Los formatos de 2.x y sus huellas ordinarias siguen siendo legibles. Un futuro perfil de Bedrock requiere su propia cualificación antes de activar la capacidad.
 - **Evidencia.** Fixtures HTTP de dos turnos para OpenAI Responses, Anthropic Messages y Gemini, JSON y SSE, límite de retención, eventos, guardrails, MCP y restauración Frame3/10/11 con un solo efecto. Pendiente aceptación en servicios reales.
+
+### 2026-11-25 — Trabajos durables con Oban opcional
+
+- **Problema.** Reiniciar el proceso Jobs pierde closures y resultados. Una entrega duplicada después del efecto o del aviso puede repetir trabajo externo.
+- **Decisión.** `Jobs.Durable` reserva el ID con caducidad inmutable y la primera entrega en la misma transacción. El worker resuelve la definición del host y consulta Frame3 antes de actuar. La reserva de arranque se consume una sola vez, el ID de petición liga C7 a ese recibo y solo el registro fresco autoriza reanudar. Un campo optativo de progreso conserva hasta 64 KiB de salida con el commit final. El protocolo de notificación conserva la incertidumbre de su propio envío.
+- **Alternativas.** La unicidad de Oban desaparece al podar su tabla. Frame10 conserva resultados, pero la reconciliación individual de herramientas y modelos corresponde a Frame3. Serializar callbacks fijaría código y credenciales dentro del mensaje.
+- **Impacto y migración.** Integración aditiva. El host instala Oban, aplica las migraciones y conserva worker, versiones y namespace. El instalador general sigue siendo optativo respecto de la cola. Se mantienen los lectores de registros previos.
+- **Evidencia.** `durable_jobs_test.exs` usa PostgreSQL y Oban manual para concurrencia, reinicio, muerte durante una tool, reconciliación, presupuesto, resultado, acuse del Server, aislamiento y poda. `without_ecto.exs` compila sin Oban ni Ecto.
 
 ### 2026-11-25 — Progreso y aprobación en el POST de MCP
 

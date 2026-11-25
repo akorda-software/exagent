@@ -27,7 +27,7 @@ defmodule ExAgent.Continuation.Writer do
                  lease_ms deadline_at active_time_limit_ms max_checkpoint_bytes
                  rehydrate_tools)a
   # Set by ExAgent.Server for the runs it owns; its `:continuation` option rejects them.
-  @runtime_keys ~w(on_writer on_snapshot_fence snapshot_fence request_id snapshot_base_usage snapshot_metadata)a
+  @runtime_keys ~w(on_writer on_snapshot_fence snapshot_fence request_id snapshot_base_usage snapshot_metadata job_result)a
 
   def config(nil), do: {:ok, nil}
 
@@ -92,6 +92,7 @@ defmodule ExAgent.Continuation.Writer do
     (is_nil(config[:on_writer]) or is_function(config[:on_writer], 1)) and
       (is_nil(config[:on_snapshot_fence]) or is_function(config[:on_snapshot_fence], 1)) and
       valid_fence?(config[:snapshot_fence]) and
+      config[:job_result] in [nil, true] and
       (is_nil(config[:request_id]) or Record.text?(config[:request_id])) and
       (is_nil(config[:snapshot_base_usage]) or match?(%Usage{}, config[:snapshot_base_usage])) and
       (is_nil(config[:snapshot_metadata]) or is_map(config[:snapshot_metadata]))
@@ -389,6 +390,10 @@ defmodule ExAgent.Continuation.Writer do
   def outcome(pid, state, part), do: call(pid, {:outcome, state, part})
   def pause(pid, state, parts), do: call(pid, {:pause, state, parts})
   def finish(nil, _, _), do: :ok
+  # Encoding may invoke application protocols. Keep it in the run process.
+  def finish(pid, %{job_result: true, parent_run_id: nil} = state, output),
+    do: call(pid, {:finish, state, ExAgent.Jobs.result_text(output, 65_536)})
+
   def finish(pid, state, output), do: call(pid, {:finish, state, output})
   def failed(pid), do: call(pid, :failed)
 
@@ -1560,6 +1565,11 @@ defmodule ExAgent.Continuation.Writer do
         finish_child(s, run, progress, output)
       else
         progress = Budget.refund(progress, elapsed(s))
+
+        progress =
+          if s.config[:job_result],
+            do: Map.put(progress, "job_result", output),
+            else: progress
 
         {reply, s} =
           write_node(

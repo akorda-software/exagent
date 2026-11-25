@@ -7,7 +7,7 @@ publicación anteriores están en el
 
 ## Conjunto actual
 
-Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 48
+Elixir `~> 1.18` (llm_db, obligatorio vía ReqLLM, exige 1.18). El lock tiene 57
 paquetes Hex, sin dependencias Git o de path ni overrides.
 
 | Paquete | Requisito | Lock | Alcance | Motivo del mínimo publicado |
@@ -28,7 +28,8 @@ paquetes Hex, sin dependencias Git o de path ni overrides.
 | opentelemetry_api_experimental | `~> 0.6.0`, opcional, `runtime: false` | 0.6.0 | host | Adapter de métricas con las aridades públicas 0.6. |
 | opentelemetry_experimental | `~> 0.6.0` | 0.6.0 | test | SDK de métricas para las pruebas. |
 | opentelemetry_exporter | `~> 1.11.0` | 1.11.0 | test | OTLP nativo local; 1.11 corrige booleanos de spans/resources. |
-| ecto_sql / postgrex | `~> 3.12` / `~> 0.23.0` | 3.14.0 / 0.23.0 | test | Sólo tests PostgreSQL; el host aporta los de su Repo. |
+| oban | `~> 2.24`, opcional | 2.24.2 | host | Cola PostgreSQL para `Jobs.Durable`. |
+| ecto_sql / postgrex | `~> 3.12` opcional / `~> 0.23.0` | 3.14.0 / 0.23.0 | host / test | Oban depende de Ecto SQL. El host aporta el Repo y su driver. |
 | ex_doc | `~> 0.40.4` | 0.40.5 | dev | Tooling de documentación. |
 
 Transitivas relevantes: llm_db 2026.11.4 (catálogo empaquetado, exigido por
@@ -38,7 +39,7 @@ y tls_certificate_check 1.36.0.
 
 Con las dependencias de test ya compiladas, ejecuta desde la raíz
 `elixir test/support/without_ecto.exs`. En una VM nueva, la sonda compila
-`lib/` sin los BEAM de ExAgent, Ecto, Ecto SQL ni Postgrex en el code path.
+`lib/` sin los BEAM de ExAgent, Ecto, Ecto SQL, Postgrex ni Oban en el code path.
 Ejercita texto, Server, Jobs, una tool JSON, el servidor MCP y una aprobación
 Frame3 con Models.Test, y comprueba el rechazo de salidas Ecto antes del IO.
 La suite Mix ordinaria conserva Ecto para probar los changesets.

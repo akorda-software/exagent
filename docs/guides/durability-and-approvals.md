@@ -142,6 +142,9 @@ ExAgent checks the names and schemas of the agent's declared tools before
 opening a continuation. If this check fails, correct the definition and retry
 with the same ID.
 
+For versioned agents and standalone tools that survive a restart, use the
+[durable Oban job API](recipes/continuation-jobs.md#durable-background-agents-and-tools-with-oban).
+
 For a local browser walkthrough with LiveView, Oban and PostgreSQL, run
 `bash examples/approval_demo/run.sh` from the checkout. It edits one call,
 denies another with a message and supplies a deferred result after a restart.

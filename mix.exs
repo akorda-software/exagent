@@ -68,6 +68,7 @@ defmodule ExAgent.MixProject do
       # while IDNA is present in the dependency graph (CVE-2026-117678).
       {:idna, "~> 8.0", optional: true},
       {:ecto, "~> 3.14 and >= 3.14.3", optional: true},
+      {:oban, "~> 2.24", optional: true},
       {:telemetry, "~> 1.0"},
       # Optional host integrations: the MCP server Plug and Telemetry.Metrics
       # definitions compile only when the application brings these packages.
@@ -81,9 +82,9 @@ defmodule ExAgent.MixProject do
       {:opentelemetry_experimental, "~> 0.6.0", only: :test, runtime: false},
       # Exercise native OTLP locally without adding an exporter to consumers.
       {:opentelemetry_exporter, "~> 1.11.0", only: :test, runtime: false},
-      # Only for ExAgent.Store.Postgres tests (the TestRepo needs the adapter).
-      # The host provides its Repo with ecto_sql and postgrex.
-      {:ecto_sql, "~> 3.12", only: :test},
+      # Oban uses ecto_sql in every environment where the host includes it.
+      # The host provides its PostgreSQL Repo and driver.
+      {:ecto_sql, "~> 3.12", optional: true},
       {:postgrex, "~> 0.23.0", only: :test},
       {:ex_doc, "~> 0.40.4", only: :dev, runtime: false}
     ]

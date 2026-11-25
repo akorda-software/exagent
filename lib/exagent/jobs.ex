@@ -314,6 +314,8 @@ defmodule ExAgent.Jobs do
   run context of the call that started it, minus its message history. Use
   `notify_server/2` there to continue a Server conversation. Exclusive tools are
   rejected: jobs run concurrently, so their effects could not be serialized.
+  Tools declared with `requires_deferral: true` are rejected too: a job runs
+  outside any continuation, so it has no inbox to receive the deferred result.
 
   The store receives a notification closure whose context already has an
   empty `:messages` field. A context-aware tool still receives its original
@@ -325,6 +327,13 @@ defmodule ExAgent.Jobs do
 
   def background(%Tool{result_mode: :multimodal}, _opts),
     do: raise(ArgumentError, "background tools require result_mode: :json")
+
+  def background(%Tool{requires_deferral: true}, _opts),
+    do:
+      raise(
+        ArgumentError,
+        "tools with requires_deferral: true cannot run in the background: the job has no continuation inbox"
+      )
 
   def background(%Tool{kind: :function, delegation: nil} = tool, opts) do
     validate_opts!(opts, "Jobs.background", [:jobs, :notify, :timeout])
@@ -436,6 +445,26 @@ defmodule ExAgent.Jobs do
   """
   @spec tools(server(), keyword()) :: [Tool.t()]
   def tools(jobs, opts \\ []) do
+    query_tools(&report(status(jobs, &1), &1), &report(wait(jobs, &1, &2), &1), opts) ++
+      [
+        Tool.new(
+          name: "cancel_job",
+          description: "Stop a running background job.",
+          parameters_json_schema: object(%{"job_id" => id_schema()}, ["job_id"]),
+          takes_ctx: false,
+          call:
+            Tool.JSON.with_string_keys(fn %{"job_id" => id} ->
+              report(cancel(jobs, id), id)
+            end)
+        )
+      ]
+  end
+
+  defp id_schema,
+    do: %{"type" => "string", "description" => "Job id returned by the submission tool."}
+
+  @doc false
+  def query_tools(status, wait, opts) do
     validate_opts!(opts, "Jobs.tools", [:max_wait])
     max_wait = Keyword.get(opts, :max_wait, 60)
 
@@ -444,7 +473,7 @@ defmodule ExAgent.Jobs do
     unless is_integer(max_wait) and max_wait in 1..max_seconds,
       do: raise(ArgumentError, "max_wait must be between 1 and #{max_seconds} seconds")
 
-    id_schema = %{"type" => "string", "description" => "Job id returned by the submission tool."}
+    id_schema = id_schema()
 
     [
       Tool.new(
@@ -454,7 +483,7 @@ defmodule ExAgent.Jobs do
         takes_ctx: false,
         call:
           Tool.JSON.with_string_keys(fn %{"job_id" => id} ->
-            report(status(jobs, id), id)
+            status.(id)
           end)
       ),
       Tool.new(
@@ -475,17 +504,7 @@ defmodule ExAgent.Jobs do
         call:
           Tool.JSON.with_string_keys(fn %{"job_id" => id, "seconds" => seconds} ->
             seconds = seconds |> trunc() |> max(1) |> min(max_wait)
-            report(wait(jobs, id, seconds * 1_000), id)
-          end)
-      ),
-      Tool.new(
-        name: "cancel_job",
-        description: "Stop a running background job.",
-        parameters_json_schema: object(%{"job_id" => id_schema}, ["job_id"]),
-        takes_ctx: false,
-        call:
-          Tool.JSON.with_string_keys(fn %{"job_id" => id} ->
-            report(cancel(jobs, id), id)
+            wait.(id, seconds * 1_000)
           end)
       )
     ]
@@ -1139,7 +1158,8 @@ defmodule ExAgent.Jobs do
 
   defp detach(value), do: value
 
-  defp result_text(value, max) do
+  @doc false
+  def result_text(value, max) do
     text =
       cond do
         is_binary(value) and String.valid?(value) ->

@@ -24,6 +24,8 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   with `{:tool_requires_deferral, name}` before dispatch. The flag defaults
   to `false`. It binds the tool in new continuations, so finish pending
   runs with their original definition before enabling it.
+  `Jobs.background/2` raises `ArgumentError` for such a tool, because a job
+  runs outside any continuation inbox.
 
 - Function tools can declare `result_mode: :multimodal` and return
   `{:content, parts}` to send inline images to OpenAI Responses, Anthropic
@@ -397,6 +399,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   dependency.
 
 ### Persistence and host operation
+
+- Added optional Oban-backed `ExAgent.Jobs.Durable` for versioned agents and
+  standalone tools. PostgreSQL commits admission and the wake together. Each
+  delivery reads the same Frame3 run. A confirmed finish retains bounded output,
+  and ambiguous effects or Server notices require explicit reconciliation.
+  To opt in, configure a worker, apply the admission/Oban/C7 migrations and
+  retain job IDs until expiry. Existing volatile Jobs need no migration.
 
 - `ExAgent.Tool.ResultStore.Postgres` keeps offloaded tool text readable after
   an application restart. To opt in, add the version 1 result table migration

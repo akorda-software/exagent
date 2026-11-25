@@ -231,6 +231,7 @@ defmodule ExAgent.Run.Restore do
              state
              | agent: %{state.agent | tools: tools},
                continuation: pid,
+               job_result: config[:job_result] == true,
                continuation_error: error,
                attempt_id: attempt
            }}

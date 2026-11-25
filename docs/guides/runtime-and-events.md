@@ -581,6 +581,10 @@ resources when enumeration halts.
 
 ## Run work in the background
 
+For a job that survives a deployment or node restart, use
+[durable Oban jobs](recipes/continuation-jobs.md#durable-background-agents-and-tools-with-oban).
+The process-backed API below is for volatile jobs.
+
 A long tool call blocks the run and is killed by its timeout. `ExAgent.Jobs`
 runs it as a supervised background job. Once the store acknowledges the
 start, the model receives a job ID and can keep working or answer the user.
