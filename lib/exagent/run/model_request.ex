@@ -9,6 +9,7 @@ defmodule ExAgent.Run.ModelRequest do
   alias ExAgent.Continuation.Capabilities, as: DurableCapabilities
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.ExecutionScope
+  alias ExAgent.Models.ReqLLM.ReasoningPrefix
   alias ExAgent.Retention
   alias ExAgent.UsageCoverage
   alias ExAgent.Observability.OpenTelemetry, as: Observability
@@ -264,6 +265,9 @@ defmodule ExAgent.Run.ModelRequest do
                ) do
             :ok ->
               deadline = state.execution_scope.deadline
+
+              if fixture_mode != :replay,
+                do: ReasoningPrefix.report_projection(state.messages, messages, metadata)
 
               state = %{
                 state

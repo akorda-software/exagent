@@ -71,6 +71,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   recovery rules apply.
   [Migration](guides/migration.md#close-before-a-run-limit)
 
+- `ModelProfile.reasoning_binding` declares prefix-bound reasoning on
+  supported Claude Messages and GPT-6.2+ Responses models. ReqLLM keeps proven
+  append-only reasoning and reports a reset when edits, missing evidence or a
+  portable model switch require it to retire blocks. `Compaction.Summary`
+  preserves the protected prefix by default on these routes.
+  [Migration](guides/migration.md#preserve-prefix-bound-reasoning)
+
 - `Guardrail.stream/3` reviews provisional answer and commentary in byte- and
   time-bounded windows. A veto stops model consumption and withholds the
   rejected window from events, partial responses, OTel content and cassettes.

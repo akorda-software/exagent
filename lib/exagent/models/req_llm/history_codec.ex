@@ -7,6 +7,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
   alias Backend.Message.ReasoningDetails
   alias ExAgent.Message
   alias ExAgent.Message.{Continuation, FileReference, Part}
+  alias ExAgent.Models.ReqLLM.ReasoningPrefix
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
 
   @envelope_instruction "All function calls must use one outer JSON object with an \"arguments\" object containing the declared parameters. For a function with no parameters, use {\"arguments\": {}}. Do not send declared parameters at the top level."
@@ -15,6 +16,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
   @type target :: %{
           optional(:responses?) => boolean(),
+          optional(:reasoning_binding) => ExAgent.ModelProfile.reasoning_binding(),
           provider: atom(),
           model: String.t(),
           endpoint: String.t() | nil,
@@ -30,19 +32,28 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
   @spec context!([Message.t()], target(), :portable | :reject, map()) :: Backend.Context.t()
   def context!(messages, target, foreign_history, definitions) do
+    {context, _prefix, _resets} =
+      request_context!(messages, target, foreign_history, definitions, [])
+
+    context
+  end
+
+  def request_context!(messages, target, foreign_history, definitions, options) do
     unless ExAgent.Retention.executable?(messages), do: fail!(:omitted_payload_history)
-    msgs = Enum.flat_map(messages, &message!(&1, target, foreign_history))
+    entries = Enum.map(messages, &message!(&1, target, foreign_history))
 
     # Wire guidance belongs to this qualified transport profile. Keep the
     # caller's canonical history and logical tool arguments unchanged; the
     # mandatory envelope and local validators remain authoritative.
-    msgs =
+    entries =
       if map_size(definitions) > 0,
-        do: [Backend.Context.system(@envelope_instruction) | msgs],
-        else: msgs
+        do: [{[Backend.Context.system(@envelope_instruction)], nil} | entries],
+        else: entries
 
-    case Backend.Context.normalize(msgs) do
-      {:ok, context} -> context
+    {projected, prefix, resets} = ReasoningPrefix.project(entries, target, options)
+
+    case Backend.Context.normalize(projected) do
+      {:ok, context} -> {context, prefix, resets}
       {:error, _} -> fail!(:invalid_history)
     end
   end
@@ -53,7 +64,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
         do: [%BackendMessage{role: :system, content: [Content.text(request.instructions)]}],
         else: []
 
-    prefix ++
+    parts =
       Enum.map(request.parts, fn
         %Part.System{content: text} ->
           %BackendMessage{role: :system, content: text_content!(text)}
@@ -92,6 +103,8 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
         _ ->
           fail!({:unsupported, :request_part})
       end)
+
+    {prefix ++ parts, nil}
   end
 
   # One rule for every profile: a response is native when its continuation is
@@ -103,13 +116,13 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
 
     case classify(continuation, response, target) do
       :native ->
-        native_message!(response, continuation, target)
+        {native_message!(response, continuation, target), {:native, continuation}}
 
       :lossless ->
-        portable_message!(response, nil, target)
+        {portable_message!(response, nil, target), nil}
 
-      _ when foreign_history == :portable ->
-        portable_message!(response, continuation, target)
+      class when foreign_history == :portable ->
+        {portable_message!(response, continuation, target), {{:foreign, class}, continuation}}
 
       class ->
         fail!({:continuation_mismatch, class})
@@ -240,6 +253,7 @@ defmodule ExAgent.Models.ReqLLM.HistoryCodec do
     # Stateless Responses: no response id may become `previous_response_id`.
     metadata =
       continuation["message_metadata"]
+      |> ReasoningPrefix.drop_witness()
       |> metadata!()
       |> Map.delete(:response_id)
 

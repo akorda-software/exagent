@@ -457,10 +457,19 @@ defmodule ExAgent.Model do
   defp adapter_dispatch(%ExAgent.Models.Fallback{}, params),
     do: {nil, nil, %{params | stream_guard: nil}}
 
-  defp adapter_dispatch(_, params),
-    do:
-      {params.attempt_observation, params.dispatch_scope,
-       %{params | attempt_observation: nil, dispatch_scope: nil, stream_guard: nil}}
+  defp adapter_dispatch(model, params) do
+    observation = params.attempt_observation
+
+    # ReqLLM reports reasoning resets at its final projection boundary. Let
+    # it correlate them without handing the adapter the logical span or scope.
+    correlation =
+      if is_struct(model, ExAgent.Models.ReqLLM) and observation do
+        %{metadata: Map.take(observation.metadata, [:run_id, :model_request_id])}
+      end
+
+    {observation, params.dispatch_scope,
+     %{params | attempt_observation: correlation, dispatch_scope: nil, stream_guard: nil}}
+  end
 
   defp check_adapter_dispatch(nil, nil, _), do: :ok
 

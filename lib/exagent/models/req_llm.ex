@@ -142,6 +142,12 @@ defmodule ExAgent.Models.ReqLLM do
   `:portable` it is sent as text and tool calls without reasoning or signatures.
   Continuations written by 2.x (v1-v4) are still read.
 
+  On models with `reasoning_binding: :prefix`, the adapter replays native
+  reasoning only after checking the earlier input and consecutive reasoning
+  blocks. If a projected request changes that input, it retires the invalid
+  blocks and their predecessors. The canonical history retains the provider
+  response. A reset emits `[:exagent, :model, :reasoning_prefix, :reset]`.
+
   ## Time, streaming and limits
 
   `total_timeout` bounds one operation, buffered or streamed: 120,000 ms by
@@ -209,7 +215,7 @@ defmodule ExAgent.Models.ReqLLM do
   alias Backend.Message, as: BackendMessage
   alias Backend.Message.ContentPart, as: Content
   alias Backend.Message.ReasoningDetails
-  alias ExAgent.Models.ReqLLM.{Citations, HistoryCodec, ResponsesPhase}
+  alias ExAgent.Models.ReqLLM.{Citations, HistoryCodec, ReasoningPrefix, ResponsesPhase}
   alias ExAgent.Models.ReqLLMEnvelope, as: Envelope
   alias ExAgent.Models.ReqLLMPromptCache, as: PromptCache
 
@@ -671,7 +677,8 @@ defmodule ExAgent.Models.ReqLLM do
             HistoryCodec.supports_audio_input?(resolved.provider, model.profile, input),
           file_references: HistoryCodec.file_references(resolved.provider, model.profile, input),
           supports_image_tool_results: image_results?(model, resolved),
-          supports_json_schema_output: native_supported?(model, resolved)
+          supports_json_schema_output: native_supported?(model, resolved),
+          reasoning_binding: reasoning_binding(model, resolved)
       }
     else
       _ -> default
@@ -828,14 +835,17 @@ defmodule ExAgent.Models.ReqLLM do
         |> options!(resolved, settings, params, request_endpoint, definitions, credential)
         |> PromptCache.put_options(cache)
 
-      context =
-        messages
-        |> HistoryCodec.context!(
+      {context, prefix, resets} =
+        HistoryCodec.request_context!(
+          messages,
           history_target(model, resolved, endpoint),
           model.foreign_history,
-          definitions
+          definitions,
+          opts
         )
-        |> PromptCache.put_breakpoints(cache)
+
+      unless ReasoningPrefix.retry_safe?(resets, params.idempotency_key),
+        do: fail!(:retry_model_request_changed)
 
       if mode == :preflight do
         :ok
@@ -845,15 +855,28 @@ defmodule ExAgent.Models.ReqLLM do
           {:error, reason} -> fail!(reason)
         end
 
+        context = PromptCache.put_breakpoints(context, cache)
+        ReasoningPrefix.report(resets, resolved, params.attempt_observation)
+
         case invoke(model, resolved, context, opts, params.deadline, mode) do
           {:ok, response} ->
+            prefix =
+              ReasoningPrefix.provider_result(
+                response,
+                prefix,
+                resolved,
+                params.attempt_observation
+              )
+
             finish = resolved |> catalogue_profile() |> finish_reason(response)
             response = %{response | finish_reason: Model.normalize_finish(finish)}
             streamed? = mode != :buffered
 
             if Model.complete_finish?(response.finish_reason) do
-              {:ok, response!(response, resolved, endpoint, model, params.output_mode, streamed?),
-               model}
+              accepted =
+                response!(response, resolved, endpoint, model, params.output_mode, streamed?)
+
+              {:ok, ReasoningPrefix.bind_response(accepted, prefix), model}
             else
               {:error,
                %RequestError{
@@ -899,6 +922,7 @@ defmodule ExAgent.Models.ReqLLM do
       routing: routing_identity(model),
       reasoning_mode: model.reasoning_mode,
       reasoning_effort: model.reasoning_effort,
+      reasoning_binding: reasoning_binding(model, resolved),
       catalogue_reasoning?: reasoning?(resolved),
       responses?: catalogue_profile(resolved) == :openai_responses_v1,
       tool_profile?: model.profile in @tool_profiles,
@@ -906,6 +930,9 @@ defmodule ExAgent.Models.ReqLLM do
       input_modalities: (resolved.modalities || %{})[:input] || []
     }
   end
+
+  defp reasoning_binding(model, resolved),
+    do: ReasoningPrefix.binding(model.profile, resolved.provider_model_id || resolved.id)
 
   # The Chat and text profiles keep the 2.x history endpoint (`base_url` or the
   # catalogue's); the 3.0 profiles bind the effective endpoint they call.

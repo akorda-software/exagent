@@ -13,6 +13,10 @@ defmodule ExAgent.Skills.Gate do
   gated tool from the offered tools until one of its skills has been loaded
   successfully in the conversation.
 
+  Unlocking a tool changes the prefix of a ReqLLM model with
+  `reasoning_binding: :prefix`. The adapter retires affected reasoning and
+  emits `[:exagent, :model, :reasoning_prefix, :reset]`.
+
   Its `c:ExAgent.Capability.instructions/2` adds one constant line pointing at
   `load_skill`. The catalog stays in the tool description, but an agent
   instruction that restrains tool use can otherwise outweigh it (GPT-6 Luna

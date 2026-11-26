@@ -231,9 +231,38 @@ model = ExAgent.Models.ReqLLM.new(model: "openai:gpt-5.5", api_key: key,
 Returned reasoning becomes `ExAgent.Message.Part.Thinking` parts; streamed
 reasoning arrives as provisional `{:thinking_delta, text}` events. Output
 budgets usually include reasoning tokens, and streaming keeps its `max_tokens`
-limit of 4096, which can be too small for high effort. Reasoning-signing
-providers may check that earlier messages did not change, so compaction can be
-rejected on those routes; keep its thresholds high or start a new conversation.
+limit of 4096, which can be too small for high effort.
+
+## Preserve prefix-bound reasoning
+
+`ExAgent.Model.profile(model).reasoning_binding` is `:prefix` for Claude
+Fable and Mythos 5.1–5.2, Claude Opus, Sonnet and Haiku 5.5 on Messages, and
+GPT-6.2 and newer GPT families on Responses. Fallback declares the constraint
+when any leaf declares it. The selected ReqLLM leaf checks its own request.
+
+Keep the instructions and advertised tools stable. Append messages in order.
+Claude checks `system`, `tools` and earlier messages. Fable and Mythos 5.2
+reject a mismatch with HTTP 400. Haiku, Sonnet and Opus 5.5 can also accept
+stale thinking. Responses discards affected reasoning on GPT-6.2+. Stock
+ReqLLM encodes Claude system messages in the top-level `system` field.
+It sends Responses system messages in input order. [Claude prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks) · [OpenAI prefix checks](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged)
+
+If a request changes the prefix, ReqLLM retires affected reasoning through
+the newest invalid block, keeping a later compatible chain when possible.
+The conversation retains its original messages, including tool calls and
+results. Legacy responses without a local fingerprint also require a reset.
+An explicit `foreign_history: :portable` switch reports retired reasoning.
+
+`Tool.Search` and `Skills.Gate` change the advertised tools when they unlock
+one. `Compaction.Summary` defaults to preserving the signed prefix on these
+models. A request-local projection can still trigger a reset when a later
+request no longer reproduces it. Keep tool declarations stable if your
+application needs reasoning to carry across every tool step.
+
+The check covers the context ExAgent hands to stock ReqLLM. Reuse the same
+provider account and stable attachment content. Proxies and mutable URLs
+can change the content the provider sees.
+See the [reasoning reset event](observability.md#reasoning-prefix-resets).
 
 ## Configure an explicit endpoint
 

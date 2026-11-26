@@ -26,8 +26,10 @@ defmodule ExAgent.Tool.Search do
   restore without extra state. Loaded tools follow the regular tools in load
   order, in this and later runs, so the tool list only changes when a search
   finds a new tool; provider prompt caches are invalidated then, not on every
-  step or turn. Providers that reject any change of
-  tools within a reasoning conversation are not a good fit.
+  step or turn. On ReqLLM models with `reasoning_binding: :prefix`, opening
+  the catalogue changes the prefix. The adapter retires affected reasoning
+  and emits `[:exagent, :model, :reasoning_prefix, :reset]`. Offer a stable
+  tool list from the first request if you need to retain reasoning.
 
   Searching ranks by keyword overlap with tool names (weighted) and
   descriptions, using Unicode NFC for keywords and folding simple plurals.

@@ -333,6 +333,11 @@ defmodule ExAgent.Models.Fallback do
       file_references: common_file_references(profiles),
       supports_image_tool_results: all?.(:supports_image_tool_results),
       supports_json_schema_output: all?.(:supports_json_schema_output),
+      reasoning_binding:
+        if(Enum.any?(profiles, &match?(%{reasoning_binding: :prefix}, &1)),
+          do: :prefix,
+          else: :none
+        ),
       accounting_quality: accounting_quality(qualities)
     }
   end

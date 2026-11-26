@@ -597,6 +597,29 @@ or one span per token. Model spans end before after-request hooks and tool IO.
 The default tracer resolves the live provider for each span. If you pass a
 `tracer:` handle explicitly, replace it when recreating its provider.
 
+### Reasoning prefix resets
+
+`[:exagent, :model, :reasoning_prefix, :reset]` measures `dropped_blocks`.
+Metadata includes the model, provider and the reason atoms below. In a run,
+`run_id` and `model_request_id` identify the logical request. A request can
+report both a loss caused by a capability and a loss at a Fallback leaf.
+
+| Reason | What changed |
+|---|---|
+| `:system_changed` | Top-level Claude instructions. Earlier Responses instructions are checked as input history. |
+| `:tools_changed` | Ordered tool declarations, including the tool schemas. |
+| `:output_format_changed` | Native output format. |
+| `:history_changed` | Earlier model-facing messages. |
+| `:reasoning_chain_changed` | The reasoning no longer forms the original consecutive chain. |
+| `:unverified_history` | ExAgent lacks the saved fingerprint for that reasoning. |
+| `:unreplayable_reasoning` | The required opaque signature or ciphertext is missing. |
+| `:projection_removed` | A capability removed reasoning from the model projection. |
+| `:foreign_history` | The selected ReqLLM model projects the turn as portable history. |
+| `:provider_prefix_mismatch` | Responses reported a prefix drop in its terminal metadata. |
+
+Fingerprints, item IDs and signed content stay out of the event. Preflight
+and cassette replay do not emit adapter reset events.
+
 ### Fallback requests and provider attempts
 
 An admitted Fallback request has an internal `exagent.model_request` span

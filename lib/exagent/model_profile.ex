@@ -21,6 +21,10 @@ defmodule ExAgent.ModelProfile do
   - `supports_image_tool_results` — inline images inside a tool response.
   - `supports_json_schema_output` — `output_mode: :native`. It does not disable
     Ecto output through a tool.
+  - `reasoning_binding` — `:prefix` when replayable reasoning depends on the
+    earlier model input, `:none` by default. Adapters declaring `:prefix` must
+    enforce it when admitting reasoning to their requests. A Fallback declares
+    `:prefix` when any candidate needs this protection.
   - `accounting_quality` — the usage contract for preflight. `:exact` is an
     exact host counter, `:normalized` and `:estimated` are qualified provider
     reports that cannot satisfy strict metric limits, and the default
@@ -36,9 +40,11 @@ defmodule ExAgent.ModelProfile do
             file_references: [],
             supports_image_tool_results: false,
             supports_json_schema_output: false,
+            reasoning_binding: :none,
             accounting_quality: :unknown
 
   @type accounting_quality :: :exact | :normalized | :estimated | :unknown
+  @type reasoning_binding :: :none | :prefix
   @type file_reference :: {provider :: String.t(), media_type :: String.t()}
 
   @type t :: %__MODULE__{
@@ -48,6 +54,7 @@ defmodule ExAgent.ModelProfile do
           file_references: [file_reference()],
           supports_image_tool_results: boolean(),
           supports_json_schema_output: boolean(),
+          reasoning_binding: reasoning_binding(),
           accounting_quality: accounting_quality()
         }
 

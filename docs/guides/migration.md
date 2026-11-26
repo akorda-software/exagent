@@ -2220,6 +2220,27 @@ Versions 1–4 and binding version 1 written by 2.x are still read: a run paused
 in 2.x resumes in 3.0 when its configuration is unchanged. 2.x cannot read what
 3.0 writes, so there is no downgrade.
 
+#### Preserve prefix-bound reasoning
+
+For signed Claude thinking or GPT-6.2+ Responses reasoning, keep the same
+instructions, tool declarations and earlier messages on each request. Append
+new turns. Check `ExAgent.Model.profile(model).reasoning_binding` for
+`:prefix`. A Fallback exposes the constraint when any leaf declares it.
+
+Keep the complete response continuation when saving history. The adapter
+records its request fingerprint in v5 message metadata. Existing snapshots
+and C7 records still load. A signed block written without this fingerprint
+is retired on replay. No data migration is required.
+If an in-flight model effect needs an idempotent retry and its signed history
+lacks the fingerprint, preflight reports `:retry_model_request_changed`.
+Reconcile the effect before proceeding with that conversation.
+
+`Compaction.Summary` now defaults to preserving protected exchanges on
+these models. Set `preserve_signed_prefix: false` if you intend to compact
+that history. Loading tools with `Tool.Search` or `Skills.Gate` also
+changes the prefix. Subscribe to the reset event if the application needs to
+track reasoning loss. [Model behavior](models-and-limits.md#preserve-prefix-bound-reasoning)
+
 OpenAI IDs that stock ReqLLM routes to Responses (o-series, `gpt-4o`, `gpt-4.1`,
 `gpt-5`) now select `:openai_responses_v1`. Such a model built from the
 catalogue in 2.x had no tool profile; with tools it now sends Responses

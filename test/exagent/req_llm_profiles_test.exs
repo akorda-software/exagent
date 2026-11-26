@@ -8,8 +8,10 @@ defmodule ExAgent.ReqLLMProfilesTest do
   alias ExAgent.{Message, Model, ModelRequestParameters, ModelSettings, RequestError, Tool}
   alias ExAgent.Message.Part
   alias ExAgent.Models.ReqLLM, as: Adapter
+  alias ExAgent.Models.ReqLLM.HistoryCodec
   alias ExAgent.Test.MCPHTTPServer
 
+  @prefix_event [:exagent, :model, :reasoning_prefix, :reset]
   @modes [:buffered, :stream, :fragmented]
   @profiles [:anthropic_messages_v1, :openai_responses_v1]
   @empty %{"type" => "object", "properties" => %{}, "additionalProperties" => false}
@@ -114,7 +116,11 @@ defmodule ExAgent.ReqLLMProfilesTest do
     handler = fn request ->
       send(owner, {:wire, request.path, request.json})
       turn = Agent.get_and_update(queue, fn [next | rest] -> {next, rest} end)
-      render(profile, mode, turn)
+
+      case if(is_function(turn, 1), do: turn.(request.json), else: turn) do
+        {status, headers, body} -> {status, headers, body}
+        turn -> render(profile, mode, turn)
+      end
     end
 
     server = start_supervised!({MCPHTTPServer, owner: owner, handler: handler}, id: make_ref())
@@ -331,6 +337,12 @@ defmodule ExAgent.ReqLLMProfilesTest do
     base =
       with_usage(base, turn, %{"input_tokens" => 11, "output_tokens" => 7, "total_tokens" => 18})
 
+    base =
+      case turn[:input_transformations] do
+        nil -> base
+        changes -> Map.put(base, "input_transformations", changes)
+      end
+
     case turn.finish do
       :ok -> Map.put(base, "status", "completed")
       :length -> incomplete(base, "max_output_tokens")
@@ -466,6 +478,597 @@ defmodule ExAgent.ReqLLMProfilesTest do
     after
       0 -> []
     end
+  end
+
+  defp observe_prefix_resets do
+    handler = make_ref()
+    :ok = :telemetry.attach(handler, @prefix_event, &__MODULE__.capture_reset/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  def capture_reset(_name, measurements, metadata, owner),
+    do: send(owner, {:prefix_reset, measurements, metadata})
+
+  defp prefix_model(profile, url, opts \\ [])
+
+  defp prefix_model(:anthropic_messages_v1, url, opts),
+    do:
+      model(
+        :anthropic_messages_v1,
+        url,
+        [model: "anthropic:claude-haiku-5-5", reasoning_mode: :enabled, reasoning_effort: "low"] ++
+          opts
+      )
+
+  defp prefix_model(:openai_responses_v1, url, opts),
+    do:
+      model(
+        :openai_responses_v1,
+        url,
+        [model: "openai:gpt-6.2-sol", reasoning_effort: "low"] ++ opts
+      )
+
+  defp signed_turn(:anthropic_messages_v1, key, fields),
+    do: turn([thinking: [{"", key}]] ++ fields)
+
+  defp signed_turn(:openai_responses_v1, key, fields),
+    do: turn([reasoning: [{"rs_" <> key, key, ""}]] ++ fields)
+
+  defp replayed(%{"messages" => messages}) do
+    for message <- messages,
+        block <- List.wrap(message["content"]),
+        is_map(block),
+        block["type"] in ["thinking", "redacted_thinking"],
+        do: block["signature"] || block["data"]
+  end
+
+  defp replayed(%{"input" => items}),
+    do: for(%{"type" => "reasoning", "encrypted_content" => key} <- items, do: key)
+
+  defp input(text, instructions \\ nil),
+    do: Message.new_request([%Part.User{content: text}], instructions: instructions)
+
+  defp direct(model, history, params \\ %ModelRequestParameters{}),
+    do: Model.request(model, history, %ModelSettings{max_tokens: 512}, params)
+
+  defp legacy_context(model, history, provider) do
+    # Exercise the pre-change replay with the stock codec. The target is the
+    # same, with no prefix admission metadata in its request profile.
+    HistoryCodec.context!(
+      history,
+      %{
+        profile: model.profile,
+        provider: provider,
+        model: Model.model_name(model),
+        endpoint: model.base_url,
+        routing: nil,
+        reasoning_mode: model.reasoning_mode,
+        reasoning_effort: model.reasoning_effort,
+        catalogue_reasoning?: true,
+        tool_profile?: true,
+        image_tool_results?: false,
+        input_modalities: [:text]
+      },
+      :reject,
+      %{}
+    )
+  end
+
+  defp discarded_prefix do
+    [
+      %{
+        "id" => "rs_old",
+        "type" => "reasoning",
+        "action" => "removed",
+        "reason" => "prefix_mismatch"
+      }
+    ]
+  end
+
+  defp changed_prefix(_provider, []), do: final("safe")
+
+  defp changed_prefix(:openai, ["old"]),
+    do: turn(text: "provider dropped the item", input_transformations: discarded_prefix())
+
+  defp changed_prefix(:anthropic, ["old"]) do
+    bad = %{
+      "error" => %{
+        "type" => "invalid_request_error",
+        "message" => "thinking block is bound to a different conversation"
+      }
+    }
+
+    {400, [{"content-type", "application/json"}], Jason.encode!(bad)}
+  end
+
+  defp legacy_request(model, context, provider) do
+    ReqLLM.generate_text(model.model, context,
+      api_key: "synthetic",
+      base_url: model.base_url,
+      max_tokens: 512,
+      max_retries: 0,
+      reasoning_effort: :low,
+      provider_options: if(provider == :openai, do: [store: false], else: [])
+    )
+  end
+
+  defp assert_legacy_loss(:anthropic, reply),
+    do: assert({:error, %{status: 400}} = reply)
+
+  defp assert_legacy_loss(:openai, reply) do
+    assert {:ok, %{provider_meta: %{"input_transformations" => changes}}} = reply
+    assert changes == discarded_prefix()
+  end
+
+  defp system_change_reason(:anthropic), do: [:system_changed]
+  defp system_change_reason(:openai), do: [:history_changed]
+
+  for {profile, provider} <- [
+        {:anthropic_messages_v1, :anthropic},
+        {:openai_responses_v1, :openai}
+      ] do
+    @bound_profile profile
+    @bound_provider provider
+
+    @tag :reasoning_prefix
+    test "#{profile}: an edited system prompt breaks legacy replay and emits an observable reset" do
+      observe_prefix_resets()
+
+      provider = @bound_provider
+
+      on_changed_prefix = fn body ->
+        assert Jason.encode!(body) =~ "changed instructions"
+        changed_prefix(provider, replayed(body))
+      end
+
+      url =
+        serve(@bound_profile, :buffered, [
+          signed_turn(@bound_profile, "old", text: "previous answer"),
+          final("append worked"),
+          on_changed_prefix,
+          on_changed_prefix
+        ])
+
+      model = prefix_model(@bound_profile, url)
+      assert Model.profile(model).reasoning_binding == :prefix
+
+      initial = input("previous question", "original instructions")
+      assert {:ok, response, _} = direct(model, [initial])
+      assert {:ok, [initial, response]} = Message.from_json(Message.to_json([initial, response]))
+
+      followup = input("next question")
+
+      assert {:ok, %Message.Response{} = appended, _} =
+               direct(model, [initial, response, followup])
+
+      assert Message.Response.text(appended) == "append worked"
+      refute_received {:prefix_reset, _, _}
+
+      changed = %{initial | instructions: "changed instructions"}
+      history = [changed, response, followup]
+      context = legacy_context(model, history, provider)
+      assert_legacy_loss(provider, legacy_request(model, context, provider))
+
+      assert :ok =
+               Model.validate_resume(
+                 model,
+                 history,
+                 %ModelSettings{max_tokens: 512},
+                 %ModelRequestParameters{}
+               )
+
+      refute_received {:prefix_reset, _, _}
+      assert {:ok, %Message.Response{} = fixed, _} = direct(model, history)
+      assert Message.Response.text(fixed) == "safe"
+
+      causes = system_change_reason(provider)
+      assert_received {:prefix_reset, %{dropped_blocks: 1}, %{reasons: ^causes} = meta}
+      assert Enum.sort(Map.keys(meta)) == [:model, :provider, :reasons]
+      assert [{_, _}, {_, unchanged}, {_, legacy}, {_, adjusted}] = requests()
+      assert replayed(unchanged) == ["old"]
+      assert replayed(legacy) == ["old"]
+      assert replayed(adjusted) == []
+
+      refute Jason.encode!(adjusted) =~ "exagent_reasoning_prefix"
+    end
+  end
+
+  @tag :reasoning_prefix
+  test "prefix protection keeps the newest valid chain after a history rewrite" do
+    observe_prefix_resets()
+    profile = :openai_responses_v1
+
+    url =
+      serve(profile, :buffered, [
+        signed_turn(profile, "a", text: "first"),
+        signed_turn(profile, "b", text: "second"),
+        signed_turn(profile, "c", text: "third"),
+        final(),
+        signed_turn(profile, "fresh", text: "reset"),
+        final(),
+        final()
+      ])
+
+    model = prefix_model(profile, url)
+    first = input("first question")
+    second = input("second question", "Use two sentences for this turn.")
+    third = input("third question")
+    final = input("final question")
+
+    assert {:ok, a, _} = direct(model, [first])
+    assert {:ok, b, _} = direct(model, [first, a, second])
+    assert {:ok, c, _} = direct(model, [first, a, second, b, third])
+
+    hole = put_in(b.continuation["reasoning"], [])
+    assert {:ok, _, _} = direct(model, [first, a, second, hole, third, c, final])
+    assert_received {:prefix_reset, %{dropped_blocks: 2}, %{reasons: [:reasoning_chain_changed]}}
+
+    modified = %{second | parts: [%Part.User{content: "rewritten question"}]}
+    changed = [first, a, modified, b, third]
+    assert {:ok, fresh, _} = direct(model, changed)
+    assert_received {:prefix_reset, %{dropped_blocks: 2}, %{reasons: [:history_changed]}}
+
+    assert {:ok, _, _} = direct(model, changed ++ [fresh, final])
+    # Losing the old prefix from a projection cannot make the newer block look
+    # as if it were generated from it.
+    assert {:ok, _, _} = direct(model, [first, a, third, fresh, final])
+
+    assert [
+             {_, _},
+             {_, second_body},
+             {_, third_body},
+             {_, interrupted},
+             {_, broken},
+             {_, renewed},
+             {_, cut}
+           ] = requests()
+
+    assert replayed(second_body) == ["a"]
+    assert replayed(third_body) == ["a", "b"]
+    assert replayed(interrupted) == []
+    assert replayed(broken) == []
+    assert replayed(renewed) == ["fresh"]
+    assert replayed(cut) == []
+  end
+
+  @tag :reasoning_prefix
+  test "a GPT-6.2 SSE terminal reports a provider prefix drop and retires the chain" do
+    observe_prefix_resets()
+    profile = :openai_responses_v1
+
+    url =
+      serve(profile, :stream, [
+        signed_turn(profile, "old", text: "original answer"),
+        turn(text: "provider adjusted", input_transformations: discarded_prefix()),
+        final()
+      ])
+
+    agent = ExAgent.new(model: prefix_model(profile, url))
+    assert {:ok, %{messages: original}} = run(agent, :stream)
+
+    assert {:ok, %{output: "provider adjusted", messages: changed}} =
+             ExAgent.run(agent, "continue", message_history: original, stream_text: true)
+
+    assert_received {:prefix_reset, %{dropped_blocks: 1}, %{reasons: [:provider_prefix_mismatch]}}
+
+    assert {:ok, %{output: "done"}} =
+             ExAgent.run(agent, "more", message_history: changed, stream_text: true)
+
+    assert [{_, _}, {_, sent}, {_, next}] = requests()
+    assert replayed(sent) == ["old"]
+    assert replayed(next) == []
+  end
+
+  @tag :reasoning_prefix
+  test "same-name tool schema changes retire reasoning without changing the R1.2 envelope" do
+    observe_prefix_resets()
+    profile = :openai_responses_v1
+
+    url =
+      serve(profile, :buffered, [signed_turn(profile, "old", text: "context"), final(), final()])
+
+    model = prefix_model(profile, url)
+    first = input("first")
+    followup = input("next")
+    params = %ModelRequestParameters{function_tools: [tool(@object)]}
+    assert {:ok, response, _} = direct(model, [first], params)
+
+    equivalent = %{params | function_tools: [tool(@object)]}
+    assert {:ok, _, _} = direct(model, [first, response, followup], equivalent)
+    refute_received {:prefix_reset, _, _}
+
+    updated = %{params | function_tools: [tool(@empty)]}
+    assert {:ok, _, _} = direct(model, [first, response, followup], updated)
+    assert_received {:prefix_reset, %{dropped_blocks: 1}, %{reasons: [:tools_changed]}}
+
+    assert [{_, _}, {_, same}, {_, changed}] = requests()
+    assert replayed(same) == ["old"]
+    assert replayed(changed) == []
+
+    assert [%{"name" => "effect", "parameters" => %{"required" => ["arguments"]}}] =
+             changed["tools"]
+  end
+
+  @tag :reasoning_prefix
+  test "Fallback declares the restriction and reports a portable switch away from a bound model" do
+    observe_prefix_resets()
+    profile = :anthropic_messages_v1
+    url = serve(profile, :buffered, [signed_turn(profile, "old", text: "original answer")])
+    first = input("first")
+    assert {:ok, response, _} = direct(prefix_model(profile, url), [first])
+
+    denied =
+      model(profile, url,
+        model: "anthropic:claude-sonnet-5-5",
+        reasoning_mode: :enabled,
+        reasoning_effort: "low"
+      )
+
+    responses = :openai_responses_v1
+
+    portable =
+      model(responses, serve(responses, :buffered, [final()]),
+        model: "openai:gpt-6-luna",
+        foreign_history: :portable
+      )
+
+    fallback = ExAgent.Models.Fallback.new(models: [denied, portable])
+    assert Model.profile(portable).reasoning_binding == :none
+    assert Model.profile(fallback).reasoning_binding == :prefix
+
+    assert {:ok, %Message.Response{} = switched, _} =
+             direct(fallback, [first, response, input("continue")])
+
+    assert Message.Response.text(switched) == "done"
+
+    assert_received {:prefix_reset, %{dropped_blocks: 1},
+                     %{reasons: [:foreign_history], provider: "openai"}}
+
+    assert [{_, _}, {_, replay}] = requests()
+    assert replayed(replay) == []
+    assert Jason.encode!(replay) =~ "original answer"
+  end
+
+  for store <- [:ets, :postgres] do
+    @prefix_store store
+    @tag :reasoning_prefix
+    if store == :postgres, do: @tag(:postgres)
+
+    test "#{store}: C7 restores the signed prefix across approval and executes the tool once" do
+      observe_prefix_resets()
+      alias ExAgent.{Continuation, Store}
+      store = prefix_store(@prefix_store)
+      profile = :anthropic_messages_v1
+
+      url =
+        serve(profile, :buffered, [
+          signed_turn(profile, "approved-thinking", calls: [call(~s({"arguments":{"value":7}}))]),
+          final("approved")
+        ])
+
+      %Tool{} = effect = tool()
+      model = prefix_model(profile, url)
+      agent = ExAgent.new(model: model, tools: [%{effect | requires_approval: true}])
+      reference = %{"id" => "prefix-fixture", "version" => "1"}
+
+      config = %{
+        store: store,
+        id: "request",
+        durability: Store.capabilities(store).durability,
+        expires_at: nil,
+        lease_ms: 60_000,
+        definition: reference,
+        policy: reference,
+        model_ref: reference,
+        model_codec: Adapter.codec()
+      }
+
+      assert {:ok, %{status: :paused}} = run(agent, :buffered, continuation: config)
+      refute_received {:effect, _, _}
+      assert {:ok, [approval]} = Continuation.pending(store, config.id)
+
+      assert {:ok, %{continuation: ready}} =
+               Continuation.decide(store, approval, :approve,
+                 actor: "operator",
+                 authorize: fn actor, :approve, _ -> {:ok, actor} end
+               )
+
+      assert {:ok, %{output: "approved", tool_calls: 1}} =
+               ExAgent.resume(agent, ready, continuation: config)
+
+      assert_received {:effect, "call_1", %{"value" => 7}}
+      refute_received {:effect, _, _}
+      refute_received {:prefix_reset, _, _}
+      assert [{_, _}, {_, resumed}] = requests()
+      assert replayed(resumed) == ["approved-thinking"]
+    end
+  end
+
+  defp prefix_store(:ets) do
+    start_supervised!({ExAgent.Store.ETS, name: __MODULE__})
+    ExAgent.Store.scoped({ExAgent.Store.ETS, __MODULE__}, "reasoning-prefix")
+  end
+
+  defp prefix_store(:postgres),
+    do: ExAgent.Store.scoped({ExAgent.Store.Postgres, ExAgent.TestRepo}, "reasoning-prefix")
+
+  @tag :reasoning_prefix
+  test "legacy signed history resets even when the next assistant emits no reasoning" do
+    observe_prefix_resets()
+    profile = :anthropic_messages_v1
+
+    url =
+      serve(profile, :buffered, [
+        signed_turn(profile, "old", text: "first"),
+        final(),
+        final(),
+        final()
+      ])
+
+    model = prefix_model(profile, url)
+    first = input("question", "original")
+    second = input("follow-up")
+
+    assert {:ok, oldest, _} = direct(model, [first])
+
+    legacy =
+      update_in(
+        oldest.continuation["message_metadata"],
+        &Map.delete(&1, "exagent_reasoning_prefix")
+      )
+
+    retry = %ModelRequestParameters{idempotency_key: "existing-request"}
+
+    assert {:error, %RequestError{reason: :retry_model_request_changed}} =
+             direct(model, [first, legacy, second], retry)
+
+    assert {:ok, _, _} = direct(model, [first, legacy, second])
+    assert_received {:prefix_reset, %{dropped_blocks: 1}, %{reasons: [:unverified_history]}}
+
+    changed = %{first | instructions: "update"}
+    assert {:ok, reset, _} = direct(model, [changed, oldest, second])
+    assert_received {:prefix_reset, %{dropped_blocks: 1}, %{reasons: [:system_changed]}}
+
+    assert {:ok, _, _} = direct(model, [first, oldest, second, reset, input("again")])
+    assert_received {:prefix_reset, %{dropped_blocks: 1}, %{reasons: [:reasoning_chain_changed]}}
+    assert [{_, _}, {_, bare}, {_, edited}, {_, after_reset}] = requests()
+    assert Enum.all?([bare, edited, after_reset], &(replayed(&1) == []))
+  end
+
+  for {capability, mode} <- [{:search, :stream}, {:skill, :buffered}] do
+    @gating capability
+    @gating_mode mode
+
+    @tag :reasoning_prefix
+    test "#{capability} unlocks tools and retires signed thinking without dropping the tool result" do
+      observe_prefix_resets()
+      profile = :anthropic_messages_v1
+      %Tool{} = sample = tool()
+      advertised = %{sample | name: "find_receipt"}
+
+      {agent_opts, name, args} =
+        case @gating do
+          :search ->
+            {[capabilities: [ExAgent.Tool.Search.new(deferred: [advertised])]], "search_tools",
+             %{"query" => "find_receipt"}}
+
+          :skill ->
+            skill =
+              ExAgent.Skill.new(
+                name: "receipts",
+                description: "Receipts",
+                content: "Look up receipts.",
+                tools: [advertised]
+              )
+
+            {[skills: [skill]], "load_skill", %{"name" => "receipts"}}
+        end
+
+      discovery = %{call(Jason.encode!(%{"arguments" => args}), "discover") | name: name}
+
+      url =
+        serve(profile, @gating_mode, [
+          signed_turn(profile, "discovery-thinking", calls: [discovery]),
+          fn body ->
+            if replayed(body) == [] do
+              final("unlocked")
+            else
+              {400, [{"content-type", "application/json"}],
+               ~s({"error":{"message":"prefix mismatch"}})}
+            end
+          end
+        ])
+
+      agent = ExAgent.new([model: prefix_model(profile, url)] ++ agent_opts)
+      assert {:ok, %{output: "unlocked", messages: history}} = run(agent, @gating_mode)
+
+      assert_received {:prefix_reset, %{dropped_blocks: 1},
+                       %{reasons: [:tools_changed], model_request_id: id}}
+
+      assert is_binary(id)
+      assert [{_, first}, {_, second}] = requests()
+      assert Enum.map(first["tools"], & &1["name"]) == [name]
+      assert Enum.map(second["tools"], & &1["name"]) == [name, "find_receipt"]
+
+      assert [%{"type" => "tool_result", "tool_use_id" => "discover"}] =
+               Enum.flat_map(second["messages"], &List.wrap(&1["content"]))
+               |> Enum.filter(&match?(%{"type" => "tool_result"}, &1))
+
+      assert Enum.any?(
+               history,
+               &match?(%Message.Response{continuation: %{"reasoning" => [_]}}, &1)
+             )
+    end
+  end
+
+  @tag :reasoning_prefix
+  test "Summary pins the signed prefix by default and reports forced compaction" do
+    observe_prefix_resets()
+    profile = :anthropic_messages_v1
+
+    url =
+      serve(profile, :buffered, [
+        signed_turn(profile, "old", text: "first"),
+        final(),
+        final(),
+        final()
+      ])
+
+    model = prefix_model(profile, url)
+
+    old = [
+      input(String.duplicate("old data ", 80)),
+      Message.new_response([%Part.Text{content: "earlier answer"}])
+    ]
+
+    origin = old ++ [input("another question")]
+    assert {:ok, response, _} = direct(model, origin)
+    history = origin ++ [response]
+    owner = self()
+
+    for {options, expected} <- [
+          {[], :kept},
+          {[preserve_signed_prefix: false, keep_recent: 2], :rewritten},
+          {[preserve_signed_prefix: false, keep_recent: 0], :removed}
+        ] do
+      opts =
+        Keyword.merge(
+          [
+            threshold_tokens: 0,
+            keep_recent: 0,
+            summarize: fn messages ->
+              send(owner, {:summarized, length(messages)})
+              "short context"
+            end
+          ],
+          options
+        )
+
+      capability = ExAgent.Compaction.capability(ExAgent.Compaction.Summary, opts)
+      agent = ExAgent.new(model: model, capabilities: [capability])
+      assert {:ok, %{output: "done"}} = run(agent, :buffered, message_history: history)
+
+      case expected do
+        :kept ->
+          refute_received {:summarized, _}
+          refute_received {:prefix_reset, _, _}
+
+        :rewritten ->
+          assert_received {:summarized, n} when n > 0
+          assert_received {:prefix_reset, %{dropped_blocks: 1}, %{reasons: [:history_changed]}}
+
+        :removed ->
+          assert_received {:summarized, n} when n > 0
+          assert_received {:prefix_reset, %{dropped_blocks: 1}, %{reasons: [:projection_removed]}}
+      end
+    end
+
+    assert [{_, _}, {_, preserved}, {_, rewritten}, {_, removed}] = requests()
+    assert replayed(preserved) == ["old"]
+    assert replayed(rewritten) == []
+    assert replayed(removed) == []
+    assert Jason.encode!(rewritten) =~ "short context"
+    assert Jason.encode!(removed) =~ "short context"
   end
 
   for {profile, list_key} <- [

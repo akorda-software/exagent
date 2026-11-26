@@ -164,7 +164,9 @@ defmodule ExAgent.Compaction.Summary do
       Recommended for long conversations; see "Reusing summaries".
     * `:preserve_signed_prefix` — when true, summarize only groups after the
       last provider-protected exchange, using the same boundary as
-      `ExAgent.Compaction.ClearToolResults`. Defaults to false.
+      `ExAgent.Compaction.ClearToolResults`. Defaults to true when the model
+      profile declares `reasoning_binding: :prefix` and false otherwise.
+      Setting it to false can cause the adapter to retire signed reasoning.
 
   `:summarize` may perform external IO. The callback's model requests, tokens and
   costs are not automatically observable or charged to this run by this API.
@@ -301,7 +303,7 @@ defmodule ExAgent.Compaction.Summary do
                Projection.summary_window(
                  messages,
                  keep,
-                 opts[:preserve_signed_prefix],
+                 Keyword.get_lazy(opts, :preserve_signed_prefix, fn -> prefix_bound?(ctx) end),
                  Map.get(ctx, :pin_user_run)
                ) do
           estimate = counter.(messages)
@@ -339,6 +341,11 @@ defmodule ExAgent.Compaction.Summary do
     :throw, :exagent_stream_cancelled -> throw(:exagent_stream_cancelled)
     kind, reason -> {:error, {:compaction_failed, {kind, reason}}}
   end
+
+  defp prefix_bound?(%{model: %_{} = model}),
+    do: match?(%{reasoning_binding: :prefix}, ExAgent.Model.profile(model))
+
+  defp prefix_bound?(_), do: false
 
   defp valid_keep_recent?({:turns, n}), do: is_integer(n) and n > 0
   defp valid_keep_recent?(n), do: is_integer(n) and n >= 0
@@ -524,7 +531,7 @@ defmodule ExAgent.Compaction.Capability do
     # turn still holds the active input and any attempt-local memory data.
     context =
       if mod == ExAgent.Compaction.Summary,
-        do: Map.put(context, :pin_user_run, ctx.run_id),
+        do: Map.merge(context, %{pin_user_run: ctx.run_id, model: req.model}),
         else: context
 
     observed =

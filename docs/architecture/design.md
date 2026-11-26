@@ -1127,6 +1127,14 @@ puede superar esa cifra. [Guía](../guides/models-and-limits.md#reserve-a-shared
 - Límites postdecode del stream: 4096 chunks, 64 KiB por chunk y 1 MiB en total (`external_size`), con una delta sin ACK. No hay cota predecode ni backpressure de extremo a extremo.
 - Unos `provider_options` por defecto no vacíos (en la config de la app o en `extra`) rechazan con `{:unsupported_options, :provider_defaults}`: eludirían la allowlist y el binding.
 - Anthropic reenvía `thinking` con su `signature` y `redacted_thinking` con su `data` byte a byte desde la continuación, con el mismo `tool_use.input`. `:text_v1` explícito sobre Anthropic conserva el guard 2.x (sin thinking ni historial con Response).
+- Los perfiles ReqLLM con `reasoning_binding: :prefix` verifican la proyección
+  final de cada intento. La respuesta almacena huellas de instrucciones,
+  tools, formato, mensajes y cadena de bloques en `message_metadata` v5. Un
+  cambio retira bloques hasta el último incompatible. Se conserva la historia
+  autorizada y se publica el recuento y las causas en
+  `[:exagent, :model, :reasoning_prefix, :reset]`. Fallback anuncia la
+  restricción si alguna hoja la requiere. Summary protege el prefijo por
+  defecto para esos perfiles.
 - Responses: solo un `status: "completed"` autoriza tools u output; stock lee cualquier otro status como stop.
 - Responses conserva las fases visibles por las partes o los chunks
   públicos de ReqLLM. El mismo destino las reenvía desde las partes
@@ -3353,6 +3361,33 @@ Reabrir uno exige una entrada en el registro de decisiones.
   directo bajó de 405 a 218 ms. Un pool de cuatro conexiones acotó a cuatro
   los esperadores muestreados. El p95 de C7 con ese pool fue 2,65 s, con
   256/256 acuses. La factura real queda pendiente.
+
+### 2026-11-26 — Prefijo del razonamiento preservado (ola 27)
+
+- **Problema.** Cambiar instrucciones, tools o historial invalida thinking
+  firmado. Haiku 5.5 devolvió 400 al editar el sistema. En GPT-6.2+, Responses
+  puede retirar ítems con `prefix_mismatch`. Search, Gate, Summary y otros
+  hooks pueden hacer esos cambios antes de llamar al modelo.
+- **Decisión.** Declarar `ModelProfile.reasoning_binding: :prefix` y
+  verificar en la frontera de ReqLLM. Comparar el contexto serializable de
+  stock, las declaraciones en orden y la cadena de bloques. Omitir hasta el
+  último bloque incompatible y conservar la cadena posterior si tiene un
+  origen verificado. Informar las omisiones sin contenido. Summary fija el
+  prefijo firmado por defecto.
+- **Alternativas.** Congelar las tools impediría desbloquear el inventario.
+  Las extensiones de proveedor para tools en línea no forman parte de los
+  perfiles probados. Reintentar después de un 400 no detecta el caso Responses.
+- **Impacto.** La huella vive en metadatos v5, sin cambiar los frames de
+  C7. Una historia vieja sin huella conserva texto, llamadas y resultados.
+  Su razonamiento ligado al prefijo se retira al reenviar. Un retry idempotente
+  de modelo con bloques sin huella devuelve `:retry_model_request_changed`
+  antes de reutilizar la clave.
+  [Migración](../guides/migration.md#preserve-prefix-bound-reasoning)
+- **Evidencia.** Loopback con ReqLLM 1.31.0 reproduce 400 y descarte.
+  G3 en Haiku 5.5 obtuvo 400 antes, 200 y un reset después, y 200 al
+  reenviar un prefijo intacto. Luna aceptó el cambio como control anterior
+  a GPT-6.2. GPT-6.2 queda cualificado por loopback para este recorrido.
+  [Anthropic](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks) · [OpenAI](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged)
 
 ### 2026-11-26 — Cualificación G3 de multimedia (ola 26)
 

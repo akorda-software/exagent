@@ -55,6 +55,12 @@ defmodule ExAgent.Telemetry do
       **only** for the dimensions the provider reported: an unreported dimension
       is absent, never zero. `ExAgent.Models.ReqLLM` counts a dimension only with
       evidence (see its "Usage" section).
+    * `[:exagent, :model, :reasoning_prefix, :reset]` — input reasoning retired
+      when projecting a request, selecting a portable ReqLLM leaf or processing
+      a reported Responses prefix mismatch. Measurements: `%{dropped_blocks}`.
+      Metadata: `%{model, provider, reasons}` and, in a run, `run_id` and
+      `model_request_id`. The reasons are bounded atoms. The event carries
+      no history, fingerprints, signature bytes, or provider item IDs.
     * `[:exagent, :model, :attempt, :start | :stop]` emits one pair per model
       adapter dispatch in a run, including Fallback leaves and their retries.
       Start measures `system_time`. Both events carry `agent, run_id,
