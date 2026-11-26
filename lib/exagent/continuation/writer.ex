@@ -1494,16 +1494,33 @@ defmodule ExAgent.Continuation.Writer do
         end
 
       true ->
+        controls =
+          ToolEvidence.dispatch_controls(
+            ToolEvidence.controls(tool),
+            run.run_id,
+            run.model_request_id,
+            call.tool_call_id
+          )
+
+        controls =
+          if tool.effect == :read or tool.reconcile do
+            {:ok, descriptor} = Frame.fingerprint_data(tool, schema_hash)
+            Map.put(controls, "effect_descriptor", descriptor)
+          else
+            controls
+          end
+
         intent = %{
           "kind" => "tool",
           "call_id" => call.tool_call_id,
-          "payload" => %{
-            "tool_name" => call.tool_name,
-            "args" => effective_args(previous, args),
-            "schema_hash" => schema_hash,
-            "run_id" => run.run_id,
-            "model_request_id" => run.model_request_id
-          }
+          "payload" =>
+            Map.merge(controls, %{
+              "tool_name" => call.tool_name,
+              "args" => effective_args(previous, args),
+              "schema_hash" => schema_hash,
+              "run_id" => run.run_id,
+              "model_request_id" => run.model_request_id
+            })
         }
 
         {:ok, original_hash} = Outcome.call_hash(original_call(run, call.tool_call_id))
@@ -2257,7 +2274,9 @@ defmodule ExAgent.Continuation.Writer do
                 "tool_name" => part.tool_name,
                 "call_hash" => call_hash,
                 "schema_hash" => Frame.node(frame, run.run_id)["selected_tools"][part.tool_name],
-                "phase" => "pre_dispatch"
+                "phase" => "pre_dispatch",
+                "effect" =>
+                  Atom.to_string((run.prepared_tools[part.tool_name] || %ExAgent.Tool{}).effect)
               }
             }
 
@@ -2395,7 +2414,7 @@ defmodule ExAgent.Continuation.Writer do
         end
 
       plan ->
-        with :ok <- tool_retry_allowed(tool),
+        with :ok <- tool_retry_allowed(tool, plan),
              {:ok, intent} <- retry_intent(s, id, intent, plan["idempotency_key"]),
              original_usage_id =
                if(Retry.incoming(s.record["execution"], plan["original_effect_id"]),
@@ -2419,11 +2438,16 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp tool_retry_allowed(%{takes_ctx: true, execution_binding: binding}) do
+  defp tool_retry_allowed(%{effect: :read}, %{"accept_duplicate_risk" => false}), do: :ok
+
+  defp tool_retry_allowed(_, %{"accept_duplicate_risk" => false}),
+    do: {:error, :retry_payload_changed}
+
+  defp tool_retry_allowed(%{takes_ctx: true, execution_binding: binding}, _) do
     if ExAgent.Sandbox.Binding.effect?(binding), do: {:error, :invalid_effect_retry}, else: :ok
   end
 
-  defp tool_retry_allowed(_), do: {:error, :retry_tool_context_required}
+  defp tool_retry_allowed(_, _), do: {:error, :retry_tool_context_required}
 
   defp delegation_outcome(s, run, part, id, phase) do
     runtime = s.record["execution"]["progress"]["runtime"]
@@ -2678,7 +2702,7 @@ defmodule ExAgent.Continuation.Writer do
               {error, next}
 
             is_nil(tool.delegation) ->
-              write10(next, "begin_effect", target10(run, call.tool_call_id))
+              admit_effect10(next, run, call, tool)
 
             true ->
               {:ok, next}
@@ -2885,6 +2909,41 @@ defmodule ExAgent.Continuation.Writer do
   end
 
   defp handle10(_, _, s), do: {:reply, {:error, :unsupported_operation}, s}
+
+  defp admit_effect10(s, run, call, tool) do
+    call_id = call.tool_call_id
+    execution = s.record["execution"]
+    canonical = ToolEvidence.effect_id(run.run_id, run.model_request_id, call_id)
+    id = Retry.active_id(execution, canonical)
+    target = target10(run, call_id)
+
+    case Retry.incoming(execution, id) do
+      nil ->
+        write10(s, "begin_effect", target)
+
+      plan ->
+        original =
+          ToolEvidence.usage_id(
+            run.run_id,
+            run.model_request_id,
+            call_id,
+            plan["original_effect_id"]
+          )
+
+        attempt = ToolEvidence.usage_id(run.run_id, run.model_request_id, call_id, id)
+
+        with :ok <- tool_retry_allowed(tool, plan),
+             :ok <- ExecutionScope.admit_retry_tool(run.execution_scope, id, run.model_request_id),
+             :ok <- ExecutionScope.retain_uncertain_tool_usage(run.execution_scope, original) do
+          case write10(s, "begin_effect", target) do
+            {:ok, next} -> {{:allow, attempt}, next}
+            other -> other
+          end
+        else
+          error -> {error, s}
+        end
+    end
+  end
 
   defp failed10({owner, _}, %{owner: owner, workers: workers} = s)
        when map_size(workers) == 0 do
@@ -3109,10 +3168,31 @@ defmodule ExAgent.Continuation.Writer do
             part
         end
 
+      nil ->
+        read_retry_args(record, node, id)
+
       other ->
         other
     end
   end
+
+  defp read_retry_args(record, %{"run_id" => run, "model_request_id" => request}, call) do
+    execution = record["execution"]
+    id = Retry.active_id(execution, ToolEvidence.effect_id(run, request, call))
+
+    with %{"accept_duplicate_risk" => false, "original_effect_id" => original} <-
+           Retry.incoming(execution, id),
+         nil <- execution["effects"][id] do
+      approval = "approval-" <> elem(Record.digest([run, request, "approval", call]), 1)
+      reviewed = execution["progress"]["approvals"][approval]
+      args = reviewed["args"] || execution["effects"][original]["intent"]["payload"]["args"]
+      {:read_retry, args}
+    else
+      _ -> nil
+    end
+  end
+
+  defp read_retry_args(_, _, _), do: nil
 
   defp frame3_effect(%{"record_version" => 1} = record, %{"frame_version" => 3} = node, id) do
     {:ok, digest} = Record.digest([node["run_id"], node["model_request_id"], "tool", id])
@@ -3410,9 +3490,7 @@ defmodule ExAgent.Continuation.Writer do
         match? =
           if intent["kind"] == "model",
             do: intent["payload"]["request_data"] === original["payload"]["request_data"],
-            else:
-              Map.take(intent["payload"], ~w(tool_name args schema_hash call_hash)) ===
-                Map.take(original["payload"], ~w(tool_name args schema_hash call_hash))
+            else: ToolEvidence.same_tool_intent?(intent["payload"], original["payload"])
 
         if match? and supplied_key === plan["idempotency_key"] do
           {:ok,

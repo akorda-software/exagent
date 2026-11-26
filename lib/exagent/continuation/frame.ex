@@ -735,7 +735,6 @@ defmodule ExAgent.Continuation.Frame do
          true <- root["cursor"] == "failed" == (e["state"] == "failed"),
          true <- if(version == 11, do: failed_closure11?(record), else: failed_closure10?(record)),
          true <- successful_closure10?(record),
-         true <- root["scope"]["retry_batches"] == [],
          true <- OutputResolution.coverage?(record),
          true <-
            root["frontier"]["state"] != "quiescent" or
@@ -2467,16 +2466,15 @@ defmodule ExAgent.Continuation.Frame do
     # its descriptor, including the host identity, remote name and arguments.
     with true <- is_binary(previous),
          %Tool{} = legacy <- ExAgent.MCP.Protocol.legacy_result_tool(tool),
-         {:ok, data} <- tool_data(legacy, previous),
+         {:ok, legacy, data} <- tool_contract(legacy, previous),
          {:ok, ^previous} <- Record.digest(data) do
       {:ok, legacy, data}
     else
-      _ ->
-        with {:ok, data} <- tool_data(tool, previous), do: {:ok, tool, data}
+      _ -> tool_contract(tool, previous)
     end
   end
 
-  defp tool_data(tool, previous) do
+  defp tool_contract(tool, previous) do
     with {:ok, delegation} <- ExAgent.Continuation.Delegation.descriptor_data(tool.delegation),
          {:ok, binding} <- execution_binding(tool.execution_binding) do
       data = %{
@@ -2496,14 +2494,21 @@ defmodule ExAgent.Continuation.Frame do
           do: Map.put(data, "result_mode", "multimodal"),
           else: data
 
-      with {:ok, data} <- JSON.normalize(data) do
-        # Earlier descriptors did not encode the result schema. Keep that
-        # fingerprint only when checking a binding that already exists.
-        if is_binary(previous) and Record.digest(data) == {:ok, previous} do
-          {:ok, data}
-        else
-          with {:ok, schema} <- JSON.normalize(tool.result_schema),
-               do: {:ok, Map.put(data, "result_schema", schema)}
+      with {:ok, base} <- JSON.normalize(data),
+           {:ok, schema} <- JSON.normalize(tool.result_schema) do
+        data = Map.put(base, "result_schema", schema)
+
+        # A saved descriptor without effect controls retains write semantics,
+        # even if the live inventory now classifies that tool as a read.
+        cond do
+          is_binary(previous) and Record.digest(base) == {:ok, previous} ->
+            {:ok, %{tool | effect: :write, reconcile: nil}, base}
+
+          is_binary(previous) and Record.digest(data) == {:ok, previous} ->
+            {:ok, %{tool | effect: :write, reconcile: nil}, data}
+
+          true ->
+            {:ok, tool, Map.merge(data, ToolEvidence.controls(tool))}
         end
       end
     end

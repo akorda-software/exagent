@@ -49,6 +49,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   and resumes just as it does for Server turns.
   [Migration](guides/migration.md#read-qualified-usage-and-tighten-run-limits)
 
+- Tools declare `effect: :read | :write` and default to `:write`. Context-aware
+  tools receive the call reference and idempotency key on the first attempt.
+  An authorized C7 operator can retry a read or use `reconcile_tool/4` to
+  look up a write by its original key. Frames 3, 10 and 11 retain the effect
+  class. Earlier bindings restore as writes. MCP imports a literal
+  `readOnlyHint: true` as a read classification.
+  [Migration](guides/migration.md#declare-tool-effects-and-recover-by-key)
+
 - MCP stdio answers recognizable server requests with invalid `params`
   or an invalid ID with `-32600`. The response preserves a usable ID or uses null.
   [Migration](guides/migration.md#handle-malformed-mcp-stdio-requests)

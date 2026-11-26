@@ -119,7 +119,7 @@ defmodule ExAgent.Continuation.Record do
       when status in ["cancelled", "uncertain"] do
     operations =
       if status == "cancelled",
-        do: ~w(cancel create_cancelled reconcile supply_result reconcile_model),
+        do: ~w(cancel create_cancelled reconcile reconcile_tool supply_result reconcile_model),
         else: ~w(cancel)
 
     revisions =
@@ -830,7 +830,7 @@ defmodule ExAgent.Continuation.Record do
       nullable_timestamp?(e["deadline_at"]) and nullable_timestamp?(e["expires_at"]) and
       exact?(
         e["progress"],
-        ~w(runtime active_budget) ++ structural_progress_keys(e["progress"], durable_version)
+        ~w(runtime active_budget) ++ structural_progress_keys(e["progress"])
       ) and
       is_map(e["progress"]["active_budget"]) and Budget.valid?(e["progress"]["active_budget"]) and
       approvals?(e) and effects?(e["effects"]) and no_deferrals?(e["effects"]) and
@@ -862,18 +862,15 @@ defmodule ExAgent.Continuation.Record do
       nullable_timestamp?(e["deadline_at"]) and nullable_timestamp?(e["expires_at"]) and
       is_map(e["progress"]) and Budget.valid?(e["progress"]["active_budget"]) and
       approvals?(e) and effects?(e["effects"]) and ExAgent.Continuation.Retry.valid?(e) and
+      ExAgent.Continuation.ToolEvidence.bound_effect_controls3?(e["effects"]) and
       GuardrailEvidence.valid_execution?(e) and tree_slots?(e) and owner_fields?(e) and
       state_consistent?(e)
   end
 
   def execution?(_), do: false
 
-  defp structural_progress_keys(progress, version) do
-    optional =
-      if version == 11,
-        do: ~w(approvals effect_retries historical_retention_ack),
-        else: ["approvals"]
-
+  defp structural_progress_keys(progress) do
+    optional = ~w(approvals effect_retries historical_retention_ack)
     Enum.filter(optional, &Map.has_key?(progress, &1))
   end
 
@@ -915,7 +912,8 @@ defmodule ExAgent.Continuation.Record do
   def intent?(intent) when is_map(intent),
     do:
       exact?(intent, ~w(kind call_id payload)) and intent["kind"] in ~w(model tool) and
-        text?(intent["call_id"]) and is_map(intent["payload"])
+        text?(intent["call_id"]) and is_map(intent["payload"]) and
+        ExAgent.Continuation.ToolEvidence.valid_effect_intent?(intent)
 
   def intent?(_), do: false
 
@@ -938,8 +936,12 @@ defmodule ExAgent.Continuation.Record do
   defp receipts?(receipts, revision)
        when is_map(receipts) and map_size(receipts) <= @max_run_receipts + @retained_runs do
     Enum.all?(receipts, fn {id, r} ->
+      fields = ~w(digest revision operation actor_id attempt_id continuation_id run_id state)
+      lookup? = is_map(r) and r["operation"] == "reconcile_tool"
+
       text?(id) and is_map(r) and
-        exact?(r, ~w(digest revision operation actor_id attempt_id continuation_id run_id state)) and
+        exact?(r, if(lookup?, do: ["recovery_target" | fields], else: fields)) and
+        (not lookup? or Outcome.hash?(r["recovery_target"])) and
         is_binary(r["digest"]) and byte_size(r["digest"]) == 64 and
         positive?(r["revision"]) and r["revision"] <= revision and
         text?(r["operation"]) and text?(r["actor_id"]) and

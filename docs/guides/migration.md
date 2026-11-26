@@ -224,6 +224,28 @@ shared by calls in separate requests. Previously exported references retain
 their original values. Provider IDs, effect IDs and decision receipts keep
 their formats and roles.
 
+### Declare tool effects and recover by key
+
+Use `effect: :read` for a tool that only queries data. Existing declarations
+default to `:write`. A context-aware write can provide `reconcile: fn key -> … end`
+to look up the external receipt. In agent runs, the tool receives
+`ctx.call_ref` and `ctx.idempotency_key` on its first dispatch. Applications
+that used a nil key to detect a first dispatch should remove that check.
+Use the stable key for both dispatch and lookup.
+
+After recovering an expired claim, use `Continuation.retry_effect/4` with the
+read binding from `get/2`, or `Continuation.reconcile_tool/4` with the
+write's ID and bound tool. Both require host authorization. A manual write
+retry still requires `accept_duplicate_risk: true`. Omit the key to reuse the
+recorded key. Supply one when a historical attempt lacks it. If you pass a key
+explicitly, it must match the recorded key.
+
+Earlier descriptors and intents restore as writes. Keep historical
+definitions available to complete existing approvals. Update readers and
+writers that share the journal together. The Store schema stays the same.
+For tools imported from MCP, review the server's read classification before
+granting a retry. [Recovery guide](durability-and-approvals.md#recover-a-declared-tool-effect)
+
 ### Read typed citations
 
 Use `ExAgent.Message.Response.citations/1` instead of provider citation keys

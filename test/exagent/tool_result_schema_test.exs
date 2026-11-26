@@ -624,7 +624,7 @@ defmodule ExAgent.ToolResultSchemaTest do
 
   defp restore_legacy_binding!(store, id, tool) do
     {:ok, data} = Frame.fingerprint_data(tool)
-    {:ok, hash} = Record.digest(Map.delete(data, "result_schema"))
+    {:ok, hash} = Record.digest(Map.drop(data, ~w(result_schema effect)))
     {:ok, record} = Store.load_record(store, :agent, id)
 
     record =

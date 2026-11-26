@@ -29,6 +29,13 @@ defmodule ExAgent.Tool do
 
   ## Execution controls
 
+  `:effect` defaults to `:write`. Declare `:read` for a tool that only
+  queries data. An authorized continuation recovery can repeat an uncertain
+  read. A write can declare `reconcile: fn key -> ... end` to look up its
+  original result through `ExAgent.Continuation.reconcile_tool/4`. The
+  lookup must be read-only and receives the original `RunContext.idempotency_key`.
+  Effect controls are part of the continuation fingerprint and private to the host.
+
   Set `:requires_deferral` to `true` for a callable that needs to return
   `{:defer, meta}`. Only a root agent with a compatible continuation can
   execute it. Other runs reject the call before recording a tool intent or
@@ -121,6 +128,17 @@ defmodule ExAgent.Tool do
 
   @type callback :: (ExAgent.RunContext.t(), map() -> result()) | (map() -> result())
 
+  @type effect :: :read | :write
+
+  @typedoc """
+  A read-only lookup of a context-aware write's recorded result by its key.
+  A confirmed outcome uses the status and JSON data of
+  `ExAgent.Continuation.reconcile/5`. Use `:not_executed` only when the
+  service certifies that the write did not run. Use `:unknown` when the
+  service cannot establish its outcome.
+  """
+  @type reconciler :: (String.t() -> {:confirmed, map()} | :not_executed | :unknown)
+
   defstruct name: nil,
             description: nil,
             parameters_json_schema: %{},
@@ -131,6 +149,8 @@ defmodule ExAgent.Tool do
             requires_deferral: false,
             takes_ctx: true,
             call: nil,
+            effect: :write,
+            reconcile: nil,
             max_retries: 1,
             delegation: nil,
             execution_binding: nil,
@@ -151,6 +171,8 @@ defmodule ExAgent.Tool do
           requires_deferral: boolean(),
           takes_ctx: boolean(),
           call: callback() | nil,
+          effect: effect(),
+          reconcile: reconciler() | nil,
           max_retries: non_neg_integer(),
           timeout: pos_integer() | nil,
           concurrency: :parallel | :exclusive
@@ -288,7 +310,7 @@ defmodule ExAgent.Tool do
   def new(opts) do
     fields =
       ~w(name description parameters_json_schema result_schema result_mode kind
-         requires_approval requires_deferral takes_ctx call max_retries timeout concurrency)a
+         requires_approval requires_deferral takes_ctx call effect reconcile max_retries timeout concurrency)a
 
     tool = struct(__MODULE__, ExAgent.Options.validate!(opts, "Tool", fields))
     name? = is_nil(tool.name) or (is_binary(tool.name) and tool.name != "")
@@ -332,6 +354,14 @@ defmodule ExAgent.Tool do
   def validate_execution(%__MODULE__{requires_deferral: flag}) when not is_boolean(flag),
     do: {:error, :requires_deferral}
 
+  def validate_execution(%__MODULE__{effect: effect}) when effect not in [:read, :write],
+    do: {:error, :effect}
+
+  def validate_execution(%__MODULE__{effect: effect, reconcile: reconcile, takes_ctx: takes_ctx})
+      when not is_nil(reconcile) and
+             (effect != :write or not is_function(reconcile, 1) or takes_ctx !== true),
+      do: {:error, :reconcile}
+
   def validate_execution(%__MODULE__{timeout: timeout})
       when not is_nil(timeout) and not (is_integer(timeout) and timeout > 0),
       do: {:error, :timeout}
@@ -373,6 +403,16 @@ defmodule ExAgent.Tool do
 
       {:error, :requires_deferral} ->
         ExAgent.Options.invalid!("Tool", :requires_deferral, "a boolean")
+
+      {:error, :effect} ->
+        ExAgent.Options.invalid!("Tool", :effect, ":read or :write")
+
+      {:error, :reconcile} ->
+        ExAgent.Options.invalid!(
+          "Tool",
+          :reconcile,
+          "nil or an arity-one lookup for a write that takes context"
+        )
 
       {:error, :concurrency} ->
         ExAgent.Options.invalid!("Tool", :concurrency, ":parallel or :exclusive")

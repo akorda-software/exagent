@@ -464,6 +464,13 @@ If this change alters the environment a persisted stdio endpoint depends on,
 advance the version of its endpoint reference. Use `:inherit` to retain the
 previous launch behavior when resuming existing records that rely on it.
 
+`tools/1` imports a literal `annotations.readOnlyHint: true` as
+`effect: :read`. Missing or malformed hints leave the default `:write`.
+`idempotentHint` and `destructiveHint` describe writes and grant no recovery
+authority. Treat annotations as untrusted hints. Verify the remote tool
+before approving a read retry or set its imported effect to `:write` in
+the host inventory. [MCP tool annotations](https://modelcontextprotocol.io/specification/2025-06-18/schema#toolannotations)
+
 `tools/1` follows paginated catalogues (`nextCursor`) on both transports, up to
 32 pages. A name repeated across pages, a repeated cursor or a catalogue past
 the limits returns an error rather than a partial list. For catalogues too large

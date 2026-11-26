@@ -51,6 +51,7 @@ defmodule ExAgent.Sandbox.Tools do
         description: "Get a confirmed execution's bounded text and exit status in this scope.",
         parameters_json_schema: ref,
         result_schema: object(Map.put(@receipt, "text", %{"type" => "string"})),
+        effect: :read,
         call: fn _, %{"operation_id" => id} -> query(sandbox, :read, id) end
       )
     ]
@@ -65,6 +66,7 @@ defmodule ExAgent.Sandbox.Tools do
           description: "Read the optional image from a confirmed execution in this scope.",
           parameters_json_schema: ref,
           result_mode: :multimodal,
+          effect: :read,
           call: fn ctx, %{"operation_id" => id} -> capture(sandbox, ctx.model, id) end
         )
       ]

@@ -302,6 +302,8 @@ defmodule ExAgent.Run do
 
   # A call keeps one emission counter across its hooks and its tool function.
   def put_tool_info(%RunContext{} = ctx, tool_name, tool_call_id, retry, max_retries, tool) do
+    ref = Identity.call_ref(ctx.run_id, ctx.model_request_id, tool_call_id)
+
     events =
       case ctx.events do
         %{call: ^tool_call_id} = events ->
@@ -311,7 +313,7 @@ defmodule ExAgent.Run do
           Map.merge(events, %{
             call: tool_call_id,
             tool: Identity.name(tool),
-            call_ref: Identity.call_ref(ctx.run_id, ctx.model_request_id, tool_call_id),
+            call_ref: ref,
             emitted: :atomics.new(1, [])
           })
 
@@ -323,6 +325,8 @@ defmodule ExAgent.Run do
       ctx
       | tool_name: tool_name,
         tool_call_id: tool_call_id,
+        call_ref: ref,
+        idempotency_key: if(ref == ctx.call_ref, do: ctx.idempotency_key || ref, else: ref),
         retry: retry,
         max_retries: max_retries,
         events: events

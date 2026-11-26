@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.Retry do
   @moduledoc false
-  alias ExAgent.Continuation.{Frame, Record, Transition}
+  alias ExAgent.Continuation.{Deferral, Frame, Record, ToolEvidence, Transition}
 
   @fields ~w(retry_version original_effect_id new_effect_id node_id kind request_id new_request_id idempotency_key intent_hash actor_id at operation_id authorized_revision)
   @binding ~w(version record_id revision run_id node_id effect_id intent_hash)
@@ -67,11 +67,21 @@ defmodule ExAgent.Continuation.Retry do
 
   defp retryable?(execution, id, effect) do
     execution["state"] == "uncertain" and active_uncertain?(execution, id, effect) and
-      not reconcile_only?(effect) and retry_position?(execution, effect) and
+      not reconcile_only?(effect) and retry_position?(execution, id, effect) and
       (effect["intent"]["kind"] != "model" or request_available?(execution, effect))
   end
 
   defp supported(%{"record_version" => 1}, _), do: :ok
+
+  defp supported(
+         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => version}}}},
+         %{
+           "state" => "running",
+           "intent" => %{"kind" => "tool", "payload" => %{"effect" => "read"}}
+         }
+       )
+       when version in [10, 11],
+       do: :ok
 
   defp supported(
          %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 11}}}},
@@ -82,7 +92,37 @@ defmodule ExAgent.Continuation.Retry do
   defp supported(_, _), do: {:error, :unsupported_operation}
 
   defp retry_position?(
+         execution,
+         id,
+         %{
+           "intent" => %{
+             "call_id" => call,
+             "payload" =>
+               %{"effect" => "read", "run_id" => run, "model_request_id" => request} = payload
+           }
+         } = effect
+       ) do
+    root = execution["progress"]["runtime"]
+    frame = Frame.node(root, run)
+
+    read_dispatch?(effect) and frame["cursor"] == "batch" and
+      frame["model_request_id"] == request and
+      frame["selected_tools"][payload["tool_name"]] === payload["schema_hash"] and
+      if root["frame_version"] in [10, 11] do
+        batch = root["tool_batches"][ToolEvidence.key(run, request)]
+
+        root["children"][run]["status"] == "running" and
+          root["frontier"]["reason"] != "fatal" and
+          not Map.has_key?(root["flow"]["failures"] || %{}, Frame.branch_id11(root, run)) and
+          match?(%{"state" => "dispatching", "source" => %{"id" => ^id}}, batch["calls"][call])
+      else
+        true
+      end
+  end
+
+  defp retry_position?(
          %{"progress" => %{"runtime" => %{"frame_version" => 11} = root}},
+         _id,
          %{"intent" => %{"call_id" => request, "payload" => %{"run_id" => run}}}
        ) do
     root["flow"]["phase"] == "running" and
@@ -97,26 +137,53 @@ defmodule ExAgent.Continuation.Retry do
       )
   end
 
-  defp retry_position?(_, _), do: true
+  defp retry_position?(_, _, _), do: true
 
-  defp reconcile_only?(effect), do: effect["intent"]["payload"]["reconcile_only"] === true
+  defp reconcile_only?(effect) do
+    payload = effect["intent"]["payload"]
+    payload["reconcile_only"] === true or payload["reconcile"] === true
+  end
+
+  defp read_dispatch?(effect) do
+    intent = effect["intent"]
+
+    intent["kind"] == "tool" and intent["payload"]["phase"] == "dispatch" and
+      ToolEvidence.effect_class(intent["payload"]) == :read and not Deferral.deferred?(effect)
+  end
+
+  defp retry_mode(effect, accepted?) when accepted? in [nil, false, true] do
+    cond do
+      read_dispatch?(effect) -> {:ok, false}
+      accepted? === true -> {:ok, true}
+      true -> {:error, :invalid_effect_retry}
+    end
+  end
+
+  defp retry_mode(_, _), do: {:error, :invalid_effect_retry}
+
+  defp retry_mode_valid?(effect, false), do: read_dispatch?(effect)
+  defp retry_mode_valid?(effect, true), do: not read_dispatch?(effect)
+  defp retry_mode_valid?(_, _), do: false
 
   def command_payload(record, binding, key, operation_id, accepted?) do
     with {:ok, binding} <- ExAgent.Tool.JSON.normalize(binding),
          true <- Record.exact?(binding, @binding) and binding["version"] == 1,
-         true <- accepted? === true and key?(key),
          true <-
            binding["record_id"] == record["record_id"] and
              binding["run_id"] == record["execution"]["run_id"],
          effect when is_map(effect) <- record["execution"]["effects"][binding["effect_id"]],
          :ok <- supported(record, effect),
+         {:ok, accepts_risk} <- retry_mode(effect, accepted?),
          {:ok, node, request} <- location(record["execution"], binding["effect_id"]),
          true <- node == binding["node_id"],
          false <- reconcile_only?(effect),
          true <- Record.digest(effect["intent"]) == {:ok, binding["intent_hash"]},
+         original_key = effect["intent"]["payload"]["idempotency_key"],
+         key = if(is_nil(key), do: original_key, else: key),
+         true <- key?(key),
          true <-
-           is_nil(effect["intent"]["payload"]["idempotency_key"]) or
-             effect["intent"]["payload"]["idempotency_key"] === key,
+           is_nil(original_key) or original_key === key or
+             Map.has_key?(record["receipts"], operation_id),
          {:ok, digest} <- Record.digest([record["record_id"], binding["effect_id"], operation_id]),
          kind = effect["intent"]["kind"],
          new_request = if(kind == "model", do: "model-retry-" <> digest),
@@ -124,7 +191,7 @@ defmodule ExAgent.Continuation.Retry do
       {:ok,
        %{
          "binding" => binding,
-         "accept_duplicate_risk" => true,
+         "accept_duplicate_risk" => accepts_risk,
          "idempotency_key" => key,
          "request_id" => request,
          "new_request_id" => new_request,
@@ -187,7 +254,9 @@ defmodule ExAgent.Continuation.Retry do
              binding["run_id"] == record["execution"]["run_id"],
          :ok <- supported(record, effect),
          true <- retryable?(record["execution"], binding["effect_id"], effect),
-         true <- payload["accept_duplicate_risk"] === true and key?(payload["idempotency_key"]),
+         true <-
+           retry_mode_valid?(effect, payload["accept_duplicate_risk"]) and
+             key?(payload["idempotency_key"]),
          {:ok, node, request} <- location(record["execution"], binding["effect_id"]),
          true <- node == binding["node_id"] and request == payload["request_id"],
          true <- Record.digest(effect["intent"]) == {:ok, binding["intent_hash"]},
@@ -207,6 +276,11 @@ defmodule ExAgent.Continuation.Retry do
         "operation_id" => operation_id,
         "authorized_revision" => record["revision"]
       }
+
+      plan =
+        if payload["accept_duplicate_risk"],
+          do: plan,
+          else: Map.put(plan, "accept_duplicate_risk", false)
 
       execution =
         put_in(
@@ -232,7 +306,10 @@ defmodule ExAgent.Continuation.Retry do
       Enum.all?(links, fn {id, plan} ->
         effect = execution["effects"][id]
 
-        Record.exact?(plan, @fields) and plan["retry_version"] == 1 and
+        accepted_risk = Map.get(plan, "accept_duplicate_risk", true)
+        fields = if accepted_risk, do: @fields, else: ["accept_duplicate_risk" | @fields]
+
+        Record.exact?(plan, fields) and plan["retry_version"] == 1 and
           plan["original_effect_id"] == id and
           Record.text?(plan["new_effect_id"]) and Record.text?(plan["actor_id"]) and
           Record.text?(plan["operation_id"]) and Record.positive?(plan["authorized_revision"]) and
@@ -240,9 +317,11 @@ defmodule ExAgent.Continuation.Retry do
           key?(plan["idempotency_key"]) and
           location(execution, id) == {:ok, plan["node_id"], plan["request_id"]} and
           not reconcile_only?(effect) and
+          retry_mode_valid?(effect, accepted_risk) and
           effect["intent"]["kind"] == plan["kind"] and
           (execution["execution_version"] != 2 or
-             (plan["kind"] == "model" and effect["state"] == "running")) and
+             (effect["state"] == "running" and
+                (plan["kind"] == "model" or accepted_risk === false))) and
           Record.digest(effect["intent"]) == {:ok, plan["intent_hash"]} and
           (is_nil(effect["intent"]["payload"]["idempotency_key"]) or
              effect["intent"]["payload"]["idempotency_key"] === plan["idempotency_key"]) and
@@ -273,8 +352,7 @@ defmodule ExAgent.Continuation.Retry do
       if plan["kind"] == "tool" do
         intent["call_id"] == original["intent"]["call_id"] and
           payload["phase"] == "dispatch" and payload["model_request_id"] == plan["request_id"] and
-          Map.take(payload, ~w(tool_name args schema_hash call_hash)) ===
-            Map.take(original["intent"]["payload"], ~w(tool_name args schema_hash call_hash))
+          ToolEvidence.same_tool_intent?(payload, original["intent"]["payload"])
       else
         intent["call_id"] == plan["new_request_id"] and
           payload["phase"] == "model_dispatch" and
@@ -428,7 +506,7 @@ defmodule ExAgent.Continuation.Retry do
 
       payload = %{
         "binding" => binding,
-        "accept_duplicate_risk" => true,
+        "accept_duplicate_risk" => Map.get(plan, "accept_duplicate_risk", true),
         "idempotency_key" => plan["idempotency_key"],
         "request_id" => plan["request_id"],
         "new_request_id" => plan["new_request_id"],

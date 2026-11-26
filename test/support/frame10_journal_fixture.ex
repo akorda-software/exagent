@@ -1,6 +1,6 @@
 defmodule ExAgent.Frame10JournalFixture do
   @moduledoc false
-  alias ExAgent.Continuation.{Authority, Outcome, Record, ScopeLedger, ToolEvidence}
+  alias ExAgent.Continuation.{Authority, Frame, Outcome, Record, ScopeLedger, ToolEvidence}
   alias ExAgent.Coordination.Composition
   alias ExAgent.Message
   alias ExAgent.Message.{Part, Usage}
@@ -23,7 +23,9 @@ defmodule ExAgent.Frame10JournalFixture do
 
     definition = Composition.new(id: "journal", version: "1", steps: [step])
     binding = Composition.binding(definition)
-    schema = String.duplicate("a", 64)
+    tool = ExAgent.Tool.new(name: "tool", max_retries: 1)
+    {:ok, descriptor} = Frame.fingerprint_data(tool)
+    {:ok, schema} = Record.digest(descriptor)
 
     calls =
       for id <- ["z-first", "a-second"],
@@ -180,11 +182,15 @@ defmodule ExAgent.Frame10JournalFixture do
              "kind" => "tool",
              "call_id" => call.tool_call_id,
              "payload" =>
-               Map.merge(c["binding"], %{
+               c["binding"]
+               |> Map.merge(%{
                  "run_id" => "A",
                  "model_request_id" => "request",
                  "phase" => "dispatch"
                })
+               |> Map.merge(
+                 ToolEvidence.dispatch_controls(descriptor, "A", "request", call.tool_call_id)
+               )
            },
            "outcome" => outcome
          }}
@@ -195,7 +201,15 @@ defmodule ExAgent.Frame10JournalFixture do
       "intent" => %{
         "kind" => "model",
         "call_id" => "request",
-        "payload" => %{"run_id" => "A", "step" => 1, "history_index" => 1}
+        "payload" => %{
+          "run_id" => "A",
+          "step" => 1,
+          "history_index" => 1,
+          "request_data" => %{
+            "tools" => %{"tool" => schema},
+            "tool_descriptors" => %{"tool" => descriptor}
+          }
+        }
       },
       "outcome" => Outcome.model(response, nil)
     }
@@ -372,8 +386,14 @@ defmodule ExAgent.Frame10JournalFixture do
            |> put_in(["intent", "payload", "history_index"], 3)}
 
         {_id, e} ->
-          {ToolEvidence.effect_id("A", "request-2", e["intent"]["call_id"]),
-           put_in(e, ["intent", "payload", "model_request_id"], "request-2")}
+          call_id = e["intent"]["call_id"]
+
+          {ToolEvidence.effect_id("A", "request-2", call_id),
+           update_in(e, ["intent", "payload"], fn payload ->
+             payload
+             |> Map.put("model_request_id", "request-2")
+             |> Map.merge(ToolEvidence.dispatch_controls(payload, "A", "request-2", call_id))
+           end)}
       end)
 
     record

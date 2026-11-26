@@ -6,11 +6,11 @@ defmodule ExAgent.Continuation do
   **Stability — Stable.**
 
   Runtime pause/resume integration is separate. The host authorizes commands and
-  owns templates, policies, credentials and effect dispatch. A Store receipt says
-  a data transition committed, not that an external effect ran exactly once.
+  owns templates, policies, credentials and effect dispatch. A Store receipt
+  confirms a data transition.
 
   Every mutation (`decide/4`, `supply_result/4`, `recover/3`, `reconcile/5`,
-  `reconcile_model/5`, `retry_effect/4` and `acknowledge_history/3`) returns the
+  `reconcile_tool/4`, `reconcile_model/5`, `retry_effect/4` and `acknowledge_history/3`) returns the
   same `t:admin_reply/0`. Options are keyword lists with known, unique keys; an
   unknown, duplicate or missing required key raises `ArgumentError` before the
   record is read or the authorizer runs. An invalid reviewer value (decision,
@@ -19,7 +19,7 @@ defmodule ExAgent.Continuation do
   The trusted `authorize.(actor, operation, target)` must return
   `{:ok, actor_id}`; every other return and every exception denies with
   `{:error, :unauthorized}`. `operation` is `:approve`, `:edit`, `:deny`,
-  `:cancel`, `:expire`, `:supply_result`, `:recover`, `:reconcile`,
+  `:cancel`, `:expire`, `:supply_result`, `:recover`, `:reconcile`, `:reconcile_tool`,
   `:reconcile_model`, `:retry_effect` or `:acknowledge_history`, so a policy can
   approve without authorizing edits. `target` is a map with `:id`, `:record_id`,
   `:revision`, `:operation_id`, `:run_id`, `:call_id`, `:tool_name`,
@@ -34,6 +34,7 @@ defmodule ExAgent.Continuation do
   alias ExAgent.{Options, Retention, Store, Tool}
   alias ExAgent.Continuation.{ApprovalRequest, Approval, DeferredCall, Deferral, Frame}
   alias ExAgent.Continuation.{HandoffJournal, ModelRecovery, Outcome, Record, Retry, ToolEvidence}
+  alias ExAgent.Continuation.ToolRecovery
   alias ExAgent.Continuation.RunHeader
   alias ExAgent.Store.Cursor
 
@@ -103,7 +104,9 @@ defmodule ExAgent.Continuation do
           leaf: effect_leaf() | nil,
           call_id: String.t() | nil,
           call_ref: String.t() | nil,
+          idempotency_key: String.t() | nil,
           tool_name: String.t() | nil,
+          effect: Tool.effect() | nil,
           phase: :intent | :raw | :deferred | :final,
           state: :running | :uncertain | :confirmed | :retired,
           status:
@@ -948,27 +951,9 @@ defmodule ExAgent.Continuation do
   """
   def reconcile(store, id, effect_id, outcome, opts) do
     administrative(store, id, :reconcile, opts, fn record ->
-      effect = record["execution"]["effects"][effect_id]
-
-      with %{"intent" => %{"kind" => "tool", "call_id" => call_id, "payload" => intent}} <- effect,
-           false <- Retry.retired?(record["execution"], effect_id),
-           true <- Record.outcome?(outcome) and outcome["status"] != "unknown",
-           {:ok, value} <- ExAgent.Tool.JSON.normalize(outcome["data"]),
-           true <- matches_effect_receipt?(intent, effect_id, outcome["status"], value),
-           {:ok, proposal_hash} <- Record.digest(%{outcome | "data" => value}),
-           status when not is_nil(status) <-
-             Enum.find(
-               [:succeeded, :tool_error, :validation_error, :denied, :failed, :not_executed],
-               &(Atom.to_string(&1) == outcome["status"])
-             ) do
-        part = %ExAgent.Message.Part.ToolReturn{
-          tool_name: intent["tool_name"],
-          tool_call_id: call_id,
-          status: status,
-          content: value
-        }
-
-        part = reconcile_tool_result(part, intent["result_schema"])
+      with false <- Retry.retired?(record["execution"], effect_id),
+           {:ok, part, proposal} <- ToolRecovery.part(record, effect_id, outcome),
+           {:ok, proposal_hash} <- Record.digest(proposal) do
         phase = ExAgent.Continuation.GuardrailEvidence.reconciled_phase(record["execution"])
         {:ok, stored_outcome} = Outcome.new(part, phase)
 
@@ -985,19 +970,78 @@ defmodule ExAgent.Continuation do
     end)
   end
 
-  defp matches_effect_receipt?(%{"reconcile_only" => true}, id, "succeeded", value),
-    do: match?(%{"operation_id" => ^id}, value)
+  @doc """
+  Look up an uncertain write's outcome through its tool's declared reconciler.
 
-  defp matches_effect_receipt?(_, _, _, _), do: true
+  Supply the options of `recover/3` and the bound `:tool` from the host's
+  current definition. Recover an expired claim first. The authorizer receives
+  the effect and key under `:reconcile_tool` before the lookup starts. The
+  lookup must be read-only and runs for at most the tool's timeout or five
+  seconds by default. A confirmed outcome or certified non-execution is
+  recorded under the same revision. An unknown result, a timeout or a crashed
+  lookup returns `{:error, :execution_uncertain}` and leaves the journal
+  unchanged. An invalid return yields `{:error, :invalid_reconciliation}`.
 
-  defp reconcile_tool_result(%{status: :succeeded} = part, schema) when not is_nil(schema) do
-    case Tool.validate_result(%Tool{result_schema: schema}, part.content) do
-      {:ok, _} -> part
-      {:error, _} -> %{part | status: :tool_error, content: Tool.Result.schema_error()}
-    end
+  A committed operation can be replayed with the same binding, operation ID and
+  actor without repeating the lookup while the effect and receipt are retained.
+  Concurrent authorized lookups can run before one wins the CAS. Resume applies
+  the normal tool-result checks. A new write requires its own dispatch.
+  """
+  @spec reconcile_tool(Store.scoped(), String.t(), String.t(), keyword()) ::
+          {:ok, admin_reply()} | {:error, term()}
+  def reconcile_tool(store, id, effect_id, opts) do
+    label = "Continuation.reconcile_tool"
+    opts = Options.validate!(opts, label, [:tool | @id_options], [:tool | @binding_required])
+    diagnostics!(opts, label)
+    tool = tool!(opts, label, true)
+    reconcile_tool_bound(store, id, effect_id, tool, opts)
   end
 
-  defp reconcile_tool_result(part, _schema), do: part
+  defp reconcile_tool_bound(store, id, effect_id, tool, opts) do
+    with true <- binding?(opts) or {:error, :invalid_reconciliation},
+         {:ok, record} <- Store.load_record(store, :agent, id),
+         true <- record["record_id"] === opts[:record_id] or {:error, :record_mismatch},
+         {:ok, binding} <- ToolRecovery.binding(record, effect_id),
+         {:ok, actor_id} <-
+           authorize(
+             opts,
+             :reconcile_tool,
+             record
+             |> target(id, opts[:revision], opts[:operation_id], effect_fields(record, binding))
+             |> Map.put(:payload, binding)
+           ) do
+      revision = record["revision"]
+      expected = opts[:revision]
+
+      case record["receipts"][opts[:operation_id]] do
+        nil when revision !== expected ->
+          {:error, :conflict}
+
+        nil ->
+          with {:ok, bytes} <- ToolRecovery.lookup(record, effect_id, tool) do
+            payload = %{"binding" => binding, "result" => bytes}
+
+            command(opts[:record_id], opts[:operation_id], "reconcile_tool", actor_id, payload)
+            |> then(&Store.transition(store, :agent, id, opts[:revision], &1))
+            |> reply(id, opts)
+          end
+
+        receipt ->
+          with {:ok, digest} <- Record.digest(binding),
+               true <-
+                 receipt["operation"] == "reconcile_tool" and
+                   receipt["actor_id"] === actor_id and
+                   receipt["revision"] === opts[:revision] + 1 and
+                   receipt["recovery_target"] === digest do
+            reply({:ok, %{record: record, receipt: receipt, replayed: true}}, id, opts)
+          else
+            _ -> {:error, :operation_conflict}
+          end
+      end
+    end
+  rescue
+    _ -> {:error, :invalid_reconciliation}
+  end
 
   defp administrative(store, id, operation, opts, payload) do
     {allowed, required} = Map.fetch!(@administrative_options, operation)
@@ -1050,10 +1094,10 @@ defmodule ExAgent.Continuation do
     do: {:error, :unsupported_operation}
 
   defp administrative_kind(
-         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 10}}}},
+         %{"execution" => %{"progress" => %{"runtime" => %{"frame_version" => 10}}} = execution},
          :acknowledge_history
        ),
-       do: {:error, :unsupported_operation}
+       do: if(Retry.summary(execution), do: :ok, else: {:error, :unsupported_operation})
 
   defp administrative_kind(_, _), do: :ok
 
@@ -1067,14 +1111,18 @@ defmodule ExAgent.Continuation do
 
     case execution["effects"][effect_id] do
       %{"intent" => intent} ->
-        {leaf_run_id, _} = effect_identity(execution, effect_id, intent)
+        {leaf_run_id, call_ref} = effect_identity(execution, effect_id, intent)
+        tool? = intent["kind"] == "tool"
 
         %{
           run_id: intent["payload"]["run_id"] || execution["run_id"],
           leaf: effect_leaf(execution, leaf_run_id),
           call_id: intent["call_id"],
+          call_ref: call_ref,
           tool_name: intent["payload"]["tool_name"],
-          result: if(intent["kind"] == "tool", do: payload["outcome"])
+          effect: if(tool?, do: ToolEvidence.effect_class(intent["payload"])),
+          idempotency_key: intent["payload"]["idempotency_key"],
+          result: if(tool?, do: payload["outcome"])
         }
 
       _ ->
@@ -1144,13 +1192,18 @@ defmodule ExAgent.Continuation do
   end
 
   @doc """
-  Explicitly accept the risk of duplicating one uncertain effect and authorize a
-  new linked attempt. Pass a binding returned in `get/2`'s `:retryable_effects` and
-  the options `:operation_id`, `:actor`, `:authorize` (required),
-  `accept_duplicate_risk: true` and a nonsecret visible-ASCII `:idempotency_key`
-  (at most 512 bytes). The binding supplies the record ID and revision even if
-  both keys are present in a shared option list. A malformed binding, key or
-  acceptance returns `{:error, :invalid_effect_retry}`.
+  Authorize a new linked attempt using a binding from `get/2`'s
+  `:retryable_effects`. Supply `:operation_id`, `:actor` and `:authorize`.
+  The binding supplies the record ID and revision. A persisted read reuses
+  the original key without duplicate-risk acceptance. Verify a remote tool's
+  read classification before authorizing it.
+
+  A model effect or an agent write with manual recovery still requires
+  `accept_duplicate_risk: true`. The key defaults to the one recorded on the
+  original attempt. If it has no key, supply a nonsecret visible-ASCII
+  `:idempotency_key` of at most 512 bytes. A supplied key must match any key
+  already recorded. A malformed binding, key or acceptance returns
+  `{:error, :invalid_effect_retry}`.
 
   For a new model retry, pass `:agent` and its `:continuation` binding as
   for `reconcile_model/5`. Use the trusted definition, policy, model reference
@@ -1161,15 +1214,13 @@ defmodule ExAgent.Continuation do
 
   Resume needs a new claim and intent acknowledgement before dispatch.
   The original intent/outcome stays literally uncertain in historical evidence.
-  A key's delivery to the tool context or Model callback/provider is not a claim
-  that the external service deduplicates it, especially if the first call had no
-  key. Context-free tools reject retry before dispatch.
+  External deduplication depends on the service. A manual write retry requires
+  a context-aware tool. A write with a declared lookup uses `reconcile_tool/4`.
 
   Flow also supports this operation for recovered branch model intents. Pass
   the ready reply's reference to `ExAgent.Coordination.Flow.resume/3`. It sends
   the saved request through a new intent, with prior confirmed work restored.
-  Composition and Flow tool intent retries return `{:error, :unsupported_operation}`
-  for a valid effect binding.
+  Composition and Flow support read tool retries in active leaf batches.
   """
   @spec retry_effect(Store.scoped(), String.t(), retry_binding(), keyword()) ::
           {:ok, admin_reply()} | {:error, term()}
@@ -1392,6 +1443,8 @@ defmodule ExAgent.Continuation do
         call_id: intent["call_id"],
         call_ref: call_ref,
         tool_name: if(tool?, do: payload["tool_name"]),
+        effect: if(tool?, do: ToolEvidence.effect_class(payload)),
+        idempotency_key: if(tool?, do: payload["idempotency_key"]),
         phase: effect_phase(effect),
         state: effect_state(e, id, effect),
         status:

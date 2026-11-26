@@ -56,6 +56,26 @@ send either a string or JSON `null`. To let the caller omit it, define the
 tool with `ExAgent.Tool.new/1`, leave `"cursor"` out of `required`, and use
 `Map.get(args, "cursor", default)` for arguments decoded from JSON.
 
+## Declare a tool's effect
+
+Declare `effect: :read` for a query. An authorized C7 operator can repeat it
+if the original outcome was lost. All other tools default to `:write`.
+
+```elixir
+ExAgent.Tool.new(
+  name: "order_status",
+  effect: :read,
+  parameters_json_schema: %{type: "object"},
+  call: fn ctx, args -> Map.fetch!(ctx.deps.orders, args["id"]) end
+)
+```
+
+A context-aware write can declare `reconcile: fn key -> … end`. The callback
+queries the service for the result recorded under `ctx.idempotency_key`. The
+same key is available before the first dispatch. The framework preserves the
+key across attempts. The service controls whether it deduplicates requests.
+[Recovery guide](durability-and-approvals.md#recover-a-declared-tool-effect)
+
 ## Exercise the whole tool loop
 
 ```elixir

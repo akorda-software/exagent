@@ -720,7 +720,8 @@ admission acknowledgement. An expired lease can appear as `:claimed` or
 
 While a run is `:executing`, inspect its intents in the `:effects` of
 `get/2`. After recovering the claim, read `get/2` again.
-An `:uncertain` agent run or Flow can now offer retry bindings for the new revision.
+An `:uncertain` agent run, Composition or Flow can offer retry bindings for the
+new revision.
 A model intent needs its saved request data to appear in `:retryable_effects`.
 The retry decision checks authorization, the captured request, expiry and capacity.
 
@@ -771,10 +772,12 @@ Composition and Flow can also close with `:expire` after their deadline.
 Recover any claim first. Closed workflows keep the uncertain intents and
 confirmed steps until pruning. Uncertain tools and admitted host callbacks
 keep a run blocked. For an agent, supply external deferrals or reconcile
-tools with verified outcomes. Workflows require external receipts in the
-host application before admitting work that could repeat an effect.
+tools with verified outcomes. Workflows can use a declared write lookup or
+retry a declared read in the active leaf. Unconfirmed host callbacks still
+require host recovery.
 
 `reconcile/5` returns `{:error, :unsupported_operation}` for either workflow.
+
 `retry_effect/4` accepts recovered agent and Flow branch model bindings and
 requires `accept_duplicate_risk: true`. For a new model retry, pass the trusted
 leaf agent as `:agent` and its versioned configuration and codec as
@@ -784,6 +787,11 @@ retry leaves the original intent available for reconciliation.
 Composition and Flow tool retries return
 `{:error, :unsupported_operation}` for a valid effect binding. Malformed
 bindings or missing acceptance on a supported effect return
+
+`retry_effect/4` accepts recovered Flow branch model bindings and requires
+`accept_duplicate_risk: true` for those requests. Malformed bindings or
+missing acceptance on an effect that requires it return
+
 `{:error, :invalid_effect_retry}`.
 
 For a model intent in an agent run or a recovered workflow, use
@@ -851,6 +859,31 @@ does not prove the old boundary still authorizes it.
 Checkpoint retry tokens authorize the exact data transition only. A storage ACK
 does not authorize new model/tool IO. Resume validates current authority and
 bindings, and completed steps are data rather than replay instructions.
+
+### Recover a declared tool effect
+
+Use `get/2` after recovering the claim. Its `:effects` list gives each tool's
+`:effect` and first dispatch key. A declared read has a `:retryable_effects`
+binding. Pass it to `Continuation.retry_effect/4` with a new operation ID,
+the actor and the authorizer. Then resume using the returned reference once
+the record is ready. The resumed read uses the same arguments and key,
+subject to current permissions and budgets. The journal keeps the original
+attempt and its unknown usage. A newly admitted retry counts as a tool call.
+
+For a write with `reconcile:`, resolve the tool from the host definition
+identified by the effect's leaf. Call `Continuation.reconcile_tool/4` with
+the effect ID and the options of `recover/3` plus `tool: bound_tool`.
+The authorizer receives `:reconcile_tool` and the exact tool and key before
+the lookup starts. The callback takes that key and returns
+`{:confirmed, %{"status" => "succeeded", "data" => value}}`,
+`:not_executed`, or `:unknown`. A service-certified non-execution becomes a
+tool result. A missing receipt remains uncertain unless the service can
+prove that no write occurred.
+
+Resume consumes the confirmed result under the ordinary result schema and
+guardrails. An unknown result or a failed lookup leaves the record unchanged.
+Reuse the same operation ID, revision and actor to replay a confirmed receipt
+without another lookup. See `ExAgent.Continuation.reconcile_tool/4`.
 
 PostgreSQL persists confirmed records across VM restarts. Applications own database
 availability, backup/restore, effect reconciliation and deployment coordination;

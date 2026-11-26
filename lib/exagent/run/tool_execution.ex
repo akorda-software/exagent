@@ -53,6 +53,21 @@ defmodule ExAgent.Run.ToolExecution do
       {:supplied, part, args} ->
         supplied_outcome(part, state, ctx, %{original | args: args}, owner, batch_ref)
 
+      {:read_retry, args} ->
+        if guardrail_stopped?(state) do
+          {not_admitted_return(original), false, nil}
+        else
+          execute_effective_call(
+            %{original | args: args},
+            ctx,
+            state,
+            owner,
+            batch_ref,
+            operation,
+            true
+          )
+        end
+
       nil ->
         run_unsaved_tool(original, ctx, state, owner, batch_ref, operation)
 

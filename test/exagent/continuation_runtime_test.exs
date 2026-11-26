@@ -1772,7 +1772,9 @@ defmodule ExAgent.ContinuationRuntimeTest do
     store: store
   } do
     owner = self()
-    private = "SYNTHETIC_PRIVATE_TOOL_CONTEXT"
+    # Short marker: the synthetic BadArityError carries the whole RunContext
+    # (including call_ref and idempotency_key) and must fit the 4 KiB error budget.
+    private = "PRIV_CTX_Q7"
     diagnostic = "external receipt pending"
     interrupted = "The tool did not return a confirmed result."
 

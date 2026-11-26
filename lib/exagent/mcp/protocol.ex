@@ -247,6 +247,7 @@ defmodule ExAgent.MCP.Protocol do
         description: spec["description"] || "MCP tool #{name}",
         parameters_json_schema: schema,
         result_schema: result_schema,
+        effect: tool_effect(spec),
         takes_ctx: false,
         call: fn args -> call_fun.(name, args) end
       )
@@ -256,6 +257,11 @@ defmodule ExAgent.MCP.Protocol do
       | execution_binding: if(is_nil(execution_binding), do: :unbound, else: execution_binding)
     }
   end
+
+  # The other risk hints describe writes. They cannot certify a read or
+  # authorize another write, and the host must vet the server's claims.
+  defp tool_effect(%{"annotations" => %{"readOnlyHint" => true}}), do: :read
+  defp tool_effect(_), do: :write
 
   @doc false
   def legacy_result_tool(

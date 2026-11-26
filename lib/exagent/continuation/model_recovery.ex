@@ -155,7 +155,7 @@ defmodule ExAgent.Continuation.ModelRecovery do
       else: {record["snapshot"], put_in(runtime, ["children", id, "snapshot"], snapshot)}
   end
 
-  defp refresh_usage(snapshot, runtime, progress) do
+  def refresh_usage(snapshot, runtime, progress) do
     with {:ok, usage} <- ScopeLedger.usage(runtime["scope"], runtime["run_id"]) do
       usage =
         if progress["conversation_usage"],

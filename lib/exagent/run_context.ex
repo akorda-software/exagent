@@ -16,6 +16,10 @@ defmodule ExAgent.RunContext do
   limits and accounting.
   Run/parent/root identities and `model_request_id` correlate work without
   treating model request counts as local loop steps. Never serialize the handle.
+  Within a tool call, `call_ref` identifies the logical call across attempts.
+  `idempotency_key` is available from the first dispatch and equals that
+  reference by default. A previously authorized retry can carry a historical
+  key. Pass the key to services that accept it and use it for reconciliation.
   `agent_name` is the running agent's `:name` (`nil` when unnamed).
   `deadline` is the run's absolute deadline in monotonic milliseconds
   (`System.monotonic_time(:millisecond)`), or `nil` without one.
@@ -48,6 +52,7 @@ defmodule ExAgent.RunContext do
             # tool-call-local fields (set when invoking a tool)
             tool_name: nil,
             tool_call_id: nil,
+            call_ref: nil,
             idempotency_key: nil,
             retry: 0,
             max_retries: 1,
@@ -76,6 +81,7 @@ defmodule ExAgent.RunContext do
           run_step: non_neg_integer(),
           tool_name: String.t() | nil,
           tool_call_id: String.t() | nil,
+          call_ref: String.t() | nil,
           idempotency_key: String.t() | nil,
           retry: non_neg_integer(),
           max_retries: non_neg_integer(),

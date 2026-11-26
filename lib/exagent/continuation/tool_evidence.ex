@@ -1,6 +1,6 @@
 defmodule ExAgent.Continuation.ToolEvidence do
   @moduledoc false
-  alias ExAgent.{Message, Retention}
+  alias ExAgent.{Message, Retention, Tool}
   alias ExAgent.Message.Usage
   alias ExAgent.Continuation.{Frame, Outcome, Record, Retry}
   alias ExAgent.Tool.{Identity, JSON}
@@ -8,6 +8,88 @@ defmodule ExAgent.Continuation.ToolEvidence do
   def key(run, request), do: elem(Record.digest([run, request]), 1)
 
   def effect_id(run, request, call), do: journal_id(run, request, "tool", call)
+
+  def effect_class(%{"effect" => "read"}), do: :read
+  def effect_class(_), do: :write
+
+  def controls(%Tool{effect: effect, reconcile: reconcile}) do
+    data = %{"effect" => Atom.to_string(effect)}
+    if is_nil(reconcile), do: data, else: Map.put(data, "reconcile", true)
+  end
+
+  def valid_controls?(data) do
+    (not Map.has_key?(data, "effect") or data["effect"] in ~w(read write)) and
+      (not Map.has_key?(data, "reconcile") or
+         (data["reconcile"] === true and data["effect"] == "write"))
+  end
+
+  def dispatch_controls(data, run, request, call) do
+    data
+    |> Map.take(~w(effect reconcile))
+    |> Map.put_new("effect", "write")
+    |> Map.put("idempotency_key", Identity.call_ref(run, request, call))
+  end
+
+  def valid_effect_intent?(%{"kind" => "tool", "call_id" => call, "payload" => payload}) do
+    valid_controls?(payload) and
+      case payload do
+        %{"effect" => _, "phase" => "pre_dispatch"} ->
+          not Map.has_key?(payload, "idempotency_key") and not Map.has_key?(payload, "retry_of")
+
+        %{"effect" => _, "phase" => "dispatch", "run_id" => run, "model_request_id" => request} ->
+          key = payload["idempotency_key"]
+
+          Retry.key?(key) and
+            (Record.text?(payload["retry_of"]) or key === Identity.call_ref(run, request, call))
+
+        %{"effect" => _} ->
+          false
+
+        _ ->
+          true
+      end
+  end
+
+  def valid_effect_intent?(%{"payload" => payload}),
+    do: not Map.has_key?(payload, "effect") and not Map.has_key?(payload, "reconcile")
+
+  def same_tool_intent?(left, right) do
+    Map.take(left, ~w(tool_name args schema_hash call_hash reconcile)) ===
+      Map.take(right, ~w(tool_name args schema_hash call_hash reconcile)) and
+      effect_class(left) == effect_class(right)
+  end
+
+  def bound_effect_controls3?(effects) do
+    Enum.all?(effects, fn {_, effect} ->
+      payload = effect["intent"]["payload"]
+
+      if payload["phase"] == "dispatch" and
+           (payload["effect"] == "read" or payload["reconcile"] === true) do
+        case payload["effect_descriptor"] do
+          %{"definition" => %{"name" => name}} = descriptor ->
+            name === payload["tool_name"] and
+              descriptor["result_schema"] === payload["result_schema"] and
+              Map.take(descriptor, ~w(effect reconcile)) ===
+                Map.take(payload, ~w(effect reconcile)) and
+              Record.digest(descriptor) === {:ok, payload["schema_hash"]}
+
+          _ ->
+            false
+        end
+      else
+        not Map.has_key?(payload, "effect_descriptor")
+      end
+    end)
+  end
+
+  def usage_id(run, request, call, effect) do
+    if is_nil(effect) or effect == effect_id(run, request, call),
+      do: {request, call},
+      else: {request, call, effect}
+  end
+
+  def scope_usage_id(run, request, call, effect),
+    do: ["tool" | Tuple.to_list(usage_id(run, request, call, effect))]
 
   def approval_call_ref(execution, %{"id" => id, "run_id" => run, "call_id" => call}) do
     case journal_location(execution, id, "approval", run, call) do
@@ -558,6 +640,8 @@ defmodule ExAgent.Continuation.ToolEvidence do
     root = record["execution"]["progress"]["runtime"]
     c = batch["calls"][id]
     effect = effect_id(batch["run_id"], batch["request_id"], id)
+    active = Retry.active_id(record["execution"], effect)
+    usage_id = scope_usage_id(batch["run_id"], batch["request_id"], id, active)
     call = Enum.find(model_calls10(record, batch), &(&1.tool_call_id == id))
     source = c["source"]
     reason = source["reason"]
@@ -591,9 +675,9 @@ defmodule ExAgent.Continuation.ToolEvidence do
       c["result"] === c["raw"]["result"] and c["control"] === c["raw"]["control"] and
       c["state"] == "settled" and is_nil(c["blocked_by"]) and
       batch["observations"][effect] === pre_dispatch() and
-      not Map.has_key?(record["execution"]["effects"], effect) and
+      not Map.has_key?(record["execution"]["effects"], active) and
       not Enum.any?(root["scope"]["operations"], fn op ->
-        op["run_id"] == batch["run_id"] and op["id"] == ["tool", batch["request_id"], id]
+        op["run_id"] == batch["run_id"] and op["id"] == usage_id
       end)
   rescue
     _ -> false
@@ -864,9 +948,19 @@ defmodule ExAgent.Continuation.ToolEvidence do
       binding["schema_hash"] === batch["limits"][binding["tool_name"]]["schema_hash"]
   end
 
-  defp source10?(%{"kind" => "effect"} = source, id, c, batch, _root) do
+  defp source10?(%{"kind" => "effect"} = source, id, c, batch, root) do
     Record.exact?(source, ~w(kind id)) and not is_nil(c["binding"]) and
-      source["id"] === effect_id(batch["run_id"], batch["request_id"], id)
+      case source["id"] do
+        "tool-retry-" <> digest = attempt ->
+          hash?(digest) and
+            Enum.any?(root["scope"]["retry_batches"], fn retry ->
+              retry["id"] === attempt and retry["run_id"] === batch["run_id"] and
+                retry["request_id"] === batch["request_id"]
+            end)
+
+        effect ->
+          effect === effect_id(batch["run_id"], batch["request_id"], id)
+      end
   end
 
   defp source10?(%{"kind" => "child"} = source, id, c, batch, root) do
@@ -1410,32 +1504,39 @@ defmodule ExAgent.Continuation.ToolEvidence do
   # Partition the ORIGINAL journal, including calls which have not settled yet.
   # A local batch view must not conceal orphan effects, accounting or leaf returns.
   defp tool_partition10?(record) do
-    root = record["execution"]["progress"]["runtime"]
+    execution = record["execution"]
+    root = execution["progress"]["runtime"]
     batches = Map.values(root["tool_batches"])
 
     sources =
       for b <- batches,
           {id, c} <- b["calls"],
           c["source"]["kind"] == "effect",
-          do: {effect_id(b["run_id"], b["request_id"], id), b, id, c}
+          do: {c["source"]["id"], b, id, c}
 
     effects =
-      for {id, e} <- record["execution"]["effects"], e["intent"]["kind"] == "tool", do: id
+      for {id, e} <- execution["effects"], e["intent"]["kind"] == "tool" do
+        true = bound_effect_controls10?(record, e["intent"]["payload"])
+        id
+      end
 
     expected_ops =
       for b <- batches,
-          {id, _c} <- b["calls"],
+          {id, c} <- b["calls"],
+          c["source"]["kind"] == "effect",
           b["observations"][effect_id(b["run_id"], b["request_id"], id)]["application"]["status"] ==
             "contributed",
-          do: {b["run_id"], ["tool", b["request_id"], id]}
+          do: {b["run_id"], scope_usage_id(b["run_id"], b["request_id"], id, c["source"]["id"])}
 
     ops =
       for op <- root["scope"]["operations"],
           match?(["tool" | _], op["id"]),
           do: {op["run_id"], op["id"]}
 
-    Enum.sort(effects) === Enum.sort(Enum.map(sources, &elem(&1, 0))) and
-      Enum.sort(ops) === Enum.sort(expected_ops) and
+    active_effects = Enum.reject(effects, &Retry.retired?(execution, &1))
+
+    Enum.sort(active_effects) === Enum.sort(Enum.map(sources, &elem(&1, 0))) and
+      Enum.sort(ops) === Enum.sort(expected_ops ++ retired_usage10(execution, root["scope"])) and
       Enum.all?(sources, fn {_, b, id, c} -> effect_call10?(record, b, id, c) end) and
       Enum.all?(batches, fn b ->
         Enum.all?(b["calls"], fn {id, c} ->
@@ -1470,6 +1571,37 @@ defmodule ExAgent.Continuation.ToolEvidence do
     _ -> false
   end
 
+  defp bound_effect_controls10?(record, payload) do
+    request = Frame.request_data10(record, payload["run_id"], payload["model_request_id"])
+    descriptor = request["tool_descriptors"][payload["tool_name"]]
+
+    is_map(descriptor) and
+      if Map.has_key?(descriptor, "effect") do
+        Map.take(payload, ~w(effect reconcile)) === Map.take(descriptor, ~w(effect reconcile))
+      else
+        effect_class(payload) == :write and is_nil(payload["reconcile"])
+      end
+  end
+
+  defp retired_usage10(execution, scope) do
+    unknown = Usage.to_map(Usage.qualify(nil))
+
+    for {id, %{"kind" => "tool"} = plan} <- Retry.plans(execution),
+        Map.has_key?(execution["effects"], plan["new_effect_id"]) do
+      run = plan["node_id"]
+      call = execution["effects"][id]["intent"]["call_id"]
+      identity = scope_usage_id(run, plan["request_id"], call, id)
+      op = Enum.find(scope["operations"], &(&1["run_id"] == run and &1["id"] == identity))
+
+      true =
+        op["usage"] === unknown and op["terminal_usage"] === unknown and
+          op["complete"] === false and
+          Enum.all?(op["ancestors"], fn {_, usage} -> usage === unknown end)
+
+      {run, identity}
+    end
+  end
+
   # The narrow call_settle transition owns final-wrapper attestation. A generic
   # receipt never proves a target call; source/raw and final are separate fields.
   defp settled_effect10?(record, batch, call, c) do
@@ -1496,16 +1628,18 @@ defmodule ExAgent.Continuation.ToolEvidence do
   defp effect_call10?(record, batch, call_id, c) do
     run = batch["run_id"]
     request = batch["request_id"]
-    id = effect_id(run, request, call_id)
+    canonical = effect_id(run, request, call_id)
+    id = Retry.active_id(record["execution"], canonical)
     effect = record["execution"]["effects"][id]
     payload = effect["intent"]["payload"]
     data = effect["outcome"]["data"]
     root = record["execution"]["progress"]["runtime"]
-    obs = batch["observations"][id]
+    obs = batch["observations"][canonical]
+    usage_id = scope_usage_id(run, request, call_id, id)
 
     ops =
       Enum.filter(root["scope"]["operations"], fn op ->
-        op["run_id"] == run and op["id"] == ["tool", request, call_id]
+        op["run_id"] == run and op["id"] == usage_id
       end)
 
     c["source"] === %{"kind" => "effect", "id" => id} and
@@ -1528,7 +1662,7 @@ defmodule ExAgent.Continuation.ToolEvidence do
           effect["outcome"]["status"] == Atom.to_string(part.status) and
           observation?(obs) and obs["origin"] == "tool_return" and
           obs["application"]["status"] in ~w(none contributed rejected) and length(ops) <= 1 and
-          accounting10?(obs, List.first(ops), run, request, call_id)
+          accounting10?(obs, List.first(ops), run, usage_id)
       end
   rescue
     _ -> false
@@ -1576,15 +1710,14 @@ defmodule ExAgent.Continuation.ToolEvidence do
          %{"application" => %{"status" => "contributed"} = a, "usage" => usage} = obs,
          op,
          run,
-         request,
-         call
+         usage_id
        ) do
     a["complete"] === Usage.complete?(Usage.from_map!(usage)) and
       Enum.all?(a["ancestors"], fn {_, value} -> value === usage end) and
-      accounting_operation?(obs, op, run, request, call)
+      accounting_operation?(obs, op, run, usage_id)
   end
 
-  defp accounting10?(obs, op, _, _, _),
+  defp accounting10?(obs, op, _, _),
     do:
       is_nil(op) and
         ((obs["presence"] == "nil" and obs["application"] === %{"status" => "none"}) or
@@ -1594,11 +1727,10 @@ defmodule ExAgent.Continuation.ToolEvidence do
          %{"application" => %{"status" => "contributed"} = a, "usage" => usage},
          op,
          run,
-         request,
-         call
+         usage_id
        ) do
     op === %{
-      "id" => ["tool", request, call],
+      "id" => usage_id,
       "run_id" => run,
       "usage" => usage,
       "terminal_usage" => usage,

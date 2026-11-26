@@ -1,7 +1,7 @@
 defmodule ExAgent.Continuation.RequestData do
   @moduledoc false
   alias ExAgent.{Message, Tool}
-  alias ExAgent.Continuation.{Frame, Record}
+  alias ExAgent.Continuation.{Frame, Record, ToolEvidence}
 
   @fields ~w(request_version messages instructions settings tools output_fingerprint model_state_hash model_ref)
 
@@ -55,6 +55,7 @@ defmodule ExAgent.Continuation.RequestData do
       Record.exact?(
         d,
         ~w(definition kind takes_ctx max_retries) ++
+          Enum.filter(~w(effect reconcile), &Map.has_key?(d, &1)) ++
           if(Map.has_key?(d, "result_mode"), do: ["result_mode"], else: []) ++
           if(Map.has_key?(d, "result_schema"), do: ["result_schema"], else: []) ++
           if(Map.has_key?(d, "requires_approval"), do: ["requires_approval"], else: []) ++
@@ -67,6 +68,8 @@ defmodule ExAgent.Continuation.RequestData do
       Map.get(d, "result_mode", "multimodal") === "multimodal" and
       Map.get(d, "requires_approval", true) === true and
       Map.get(d, "requires_deferral", true) === true and
+      ToolEvidence.valid_controls?(d) and
+      (d["reconcile"] != true or d["takes_ctx"] === true) and
       Record.exact?(d["definition"], ~w(name description parameters)) and
       d["definition"]["name"] === name and
       (is_nil(d["definition"]["description"]) or is_binary(d["definition"]["description"])) and

@@ -14,6 +14,18 @@ defmodule ExAgent.Run.DurableToolExecution do
   def run_tool10(original, ctx, state, operation) do
     alias ExAgent.Continuation.Writer
 
+    tool = ToolExecution.find_tool(state, original.tool_name)
+
+    ctx =
+      Run.put_tool_info(
+        ctx,
+        original.tool_name,
+        original.tool_call_id,
+        Map.get(state.tool_retries, original.tool_name, 0),
+        ToolExecution.max_retries(tool),
+        tool
+      )
+
     with {:ok, phase} <- Writer.call10(state.continuation, state, original.tool_call_id) do
       cond do
         phase["state"] == "settled" ->
@@ -52,6 +64,10 @@ defmodule ExAgent.Run.DurableToolExecution do
               {ToolExecution.tool_return(original, :unknown, ToolExecution.reason_msg(reason)),
                false, reason}
           end
+
+        true ->
+          {ToolExecution.tool_return(original, :unknown, "Unconfirmed tool dispatch"), false,
+           :execution_uncertain}
       end
     else
       {:error, reason} ->
@@ -194,7 +210,11 @@ defmodule ExAgent.Run.DurableToolExecution do
         tool
       )
 
-    permission = Writer.admit(state.continuation, state, call, tool)
+    {permission, usage_id} =
+      case Writer.admit(state.continuation, state, call, tool) do
+        {:allow, attempt} -> {:allow, attempt}
+        permission -> {permission, {state.model_request_id, call.tool_call_id}}
+      end
 
     cond do
       permission == :pending ->
@@ -241,7 +261,7 @@ defmodule ExAgent.Run.DurableToolExecution do
                 with {:ok, observation, accounting} <-
                        ExecutionScope.observe_tool(
                          state.execution_scope,
-                         {state.model_request_id, call.tool_call_id},
+                         usage_id,
                          elem(outcome, 0).usage
                        ) do
                   control_error =

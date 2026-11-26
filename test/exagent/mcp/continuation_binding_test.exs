@@ -436,7 +436,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
   defp omit_schema_from_record(store, tool) do
     id = "conversation"
     {:ok, descriptor} = Frame.fingerprint_data(tool)
-    {:ok, hash} = Record.digest(Map.delete(descriptor, "result_schema"))
+    {:ok, hash} = Record.digest(Map.drop(descriptor, ~w(result_schema effect)))
     {:ok, record} = Store.load_record(store, :agent, id)
 
     record =
@@ -1524,7 +1524,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
     assert {:ok, normalized} = ExAgent.Tool.JSON.normalize(old)
     legacy_hash = "1f910dea8447298d8eb6dddf89359435068ff41eee689fdd44234c4216d19214"
-    current = Map.put(normalized, "result_schema", nil)
+    current = Map.merge(normalized, %{"result_schema" => nil, "effect" => "write"})
 
     assert Frame.fingerprint_data(local, legacy_hash) == {:ok, normalized}
     assert Frame.fingerprint(local, legacy_hash) == {:ok, legacy_hash}
@@ -1563,7 +1563,15 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
             })
 
           "tools/list" ->
-            %{"tools" => [%{"name" => "echo", "inputSchema" => %{"type" => "object"}}]}
+            %{
+              "tools" => [
+                %{
+                  "name" => "echo",
+                  "inputSchema" => %{"type" => "object"},
+                  "annotations" => %{"readOnlyHint" => true}
+                }
+              ]
+            }
 
           "tools/call" ->
             %{"content" => [%{"type" => "text", "text" => "done"}]}
@@ -1594,6 +1602,7 @@ defmodule ExAgent.MCP.ContinuationBindingTest do
 
     on_exit(fn -> if Process.alive?(client), do: Client.close(client) end)
     assert {:ok, [bound]} = Client.tools(client)
+    assert bound.effect == :read
 
     assert_receive {:stdio_requested, "2025-06-18"}
 

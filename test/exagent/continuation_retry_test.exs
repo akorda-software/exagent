@@ -191,6 +191,7 @@ defmodule ExAgent.ContinuationRetryTest do
   test "explicit tool retry delivers key, counts a new reservation, retains unknown cost and requires retention acknowledgement",
        %{store: store} do
     owner = self()
+    journal = start_supervised!({Agent, fn -> 0 end})
 
     tool =
       Tool.new(
@@ -200,9 +201,10 @@ defmodule ExAgent.ContinuationRetryTest do
           "properties" => %{"n" => %{"type" => "number"}}
         },
         call: fn ctx, args ->
+          attempt = Agent.get_and_update(journal, &{&1 + 1, &1 + 1})
           send(owner, {:tool_attempt, self(), ctx.idempotency_key, args})
 
-          if is_nil(ctx.idempotency_key),
+          if attempt == 1,
             do:
               (receive do
                  :release -> :ok
@@ -225,7 +227,7 @@ defmodule ExAgent.ContinuationRetryTest do
     agent = ExAgent.new(model: model, tools: [tool])
     config = config(store)
     {:ok, runner} = Task.start(fn -> ExAgent.run(agent, "input", continuation: config) end)
-    assert_receive {:tool_attempt, _, nil, %{"n" => 1}}, 2_000
+    assert_receive {:tool_attempt, _, key, %{"n" => 1}} when is_binary(key), 2_000
     kill(runner)
     record = recover(store)
     {:ok, %{retryable_effects: [binding]}} = Continuation.get(store, "conversation")
@@ -235,7 +237,7 @@ defmodule ExAgent.ContinuationRetryTest do
       operation_id: "retry-tool",
       actor: :host,
       authorize: &authorize/3,
-      idempotency_key: "tool-key",
+      idempotency_key: key,
       diagnostics: true
     ]
 
@@ -274,7 +276,7 @@ defmodule ExAgent.ContinuationRetryTest do
     assert result.effect_attempts["tool"] == 2
     assert result.historical_uncertainty.count == 1
     assert result.usage_status == :partial
-    assert_receive {:tool_attempt, _, "tool-key", %{"n" => 1}}
+    assert_receive {:tool_attempt, _, ^key, %{"n" => 1}}
     assert_receive {:event, :run_finished, %{historical_uncertainty: %{count: 1}}}
     refute_receive {:tool_attempt, _, _, _}
 
@@ -435,8 +437,8 @@ defmodule ExAgent.ContinuationRetryTest do
 
   test "retry authorization is fenced across two callers and cannot reuse a receipt with another key",
        %{store: store} do
-    {agent, config, record, binding, journal} = uncertain_tool(store, self())
-    opts = retry_options("race-a", "same-key")
+    {agent, config, record, binding, journal, key} = uncertain_tool(store, self())
+    opts = retry_options("race-a", key)
 
     assert {:error, :unauthorized} =
              Continuation.retry_effect(
@@ -470,7 +472,7 @@ defmodule ExAgent.ContinuationRetryTest do
                 store,
                 "conversation",
                 binding,
-                retry_options(operation, "same-key")
+                retry_options(operation, key)
               )
             end)
 
@@ -497,12 +499,12 @@ defmodule ExAgent.ContinuationRetryTest do
                store,
                "conversation",
                binding,
-               retry_options(operation, "same-key")
+               retry_options(operation, key)
              )
 
-    key = {store.namespace, :agent, "conversation"}
-    {:ok, physical} = ExAgent.Continuation.Record.key(key)
-    {:ok, original_bytes} = ExAgent.Continuation.Record.encode(authorized, key)
+    store_key = {store.namespace, :agent, "conversation"}
+    {:ok, physical} = ExAgent.Continuation.Record.key(store_key)
+    {:ok, original_bytes} = ExAgent.Continuation.Record.encode(authorized, store_key)
 
     for {field, value} <- [
           {"idempotency_key", "tampered-key"},
@@ -529,20 +531,20 @@ defmodule ExAgent.ContinuationRetryTest do
     assert {:ok, %{tool_calls: 2}} =
              ExAgent.resume(agent, reference(authorized), continuation: config)
 
-    assert_receive {:counted_tool, _, 2, "same-key", %{"n" => 1}}
+    assert_receive {:counted_tool, _, 2, ^key, %{"n" => 1}}
     assert Agent.get(journal, & &1) == 2
   end
 
   test "current effective arguments and ancestor tool budget reject retry before IO without spending its reservation twice",
        %{store: store} do
-    {agent, config, _, binding, journal} = uncertain_tool(store, self())
+    {agent, config, _, binding, journal, key} = uncertain_tool(store, self())
 
     {:ok, %{record: authorized}} =
       Continuation.retry_effect(
         store,
         "conversation",
         binding,
-        retry_options("authorize", "same-key")
+        retry_options("authorize", key)
       )
 
     changed = %{agent | capabilities: [%FloatArgs{}]}
@@ -565,26 +567,26 @@ defmodule ExAgent.ContinuationRetryTest do
            ]["tools"] == 1
 
     assert {:ok, %{tool_calls: 2}} = ExAgent.resume(agent, reference(ready), continuation: config)
-    assert_receive {:counted_tool, _, 2, "same-key", %{"n" => 1}}
+    assert_receive {:counted_tool, _, 2, ^key, %{"n" => 1}}
     assert Agent.get(journal, & &1) == 2
   end
 
   test "death after the new intent requires another explicit linked decision and keeps both uncertain originals",
        %{store: store} do
-    {agent, config, record, binding, journal} = uncertain_tool(store, self(), [1, 2])
+    {agent, config, record, binding, journal, key} = uncertain_tool(store, self(), [1, 2])
 
     {:ok, %{record: authorized}} =
       Continuation.retry_effect(
         store,
         "conversation",
         binding,
-        retry_options("first-retry", "stable-key")
+        retry_options("first-retry", key)
       )
 
     {:ok, runner} =
       Task.start(fn -> ExAgent.resume(agent, reference(authorized), continuation: config) end)
 
-    assert_receive {:counted_tool, _, 2, "stable-key", %{"n" => 1}}, 2_000
+    assert_receive {:counted_tool, _, 2, ^key, %{"n" => 1}}, 2_000
     kill(runner)
     uncertain = recover(store)
     assert uncertain["execution"]["state"] == "uncertain"
@@ -640,13 +642,13 @@ defmodule ExAgent.ContinuationRetryTest do
         store,
         "conversation",
         second,
-        retry_options("second-retry", "stable-key")
+        retry_options("second-retry", key)
       )
 
     assert {:ok, result} = ExAgent.resume(agent, reference(authorized), continuation: config)
     assert result.tool_calls == 3 and result.effect_attempts["tool"] == 3
     assert result.historical_uncertainty.count == 2 and result.usage_status == :partial
-    assert_receive {:counted_tool, _, 3, "stable-key", %{"n" => 1}}
+    assert_receive {:counted_tool, _, 3, ^key, %{"n" => 1}}
     assert Agent.get(journal, & &1) == 3
     {:ok, %{record: completed}} = Continuation.get(store, "conversation", diagnostics: true)
 
@@ -658,7 +660,7 @@ defmodule ExAgent.ContinuationRetryTest do
 
   test "retry does not replenish an abandoned active budget even when current configuration is looser",
        %{store: store} do
-    {agent, config, _, binding, journal} =
+    {agent, config, _, binding, journal, key} =
       uncertain_tool(store, self(), [1], %{active_time_limit_ms: 1_000})
 
     {:ok, %{record: authorized}} =
@@ -666,7 +668,7 @@ defmodule ExAgent.ContinuationRetryTest do
         store,
         "conversation",
         binding,
-        retry_options("bounded-retry", "key")
+        retry_options("bounded-retry", key)
       )
 
     for limit <- [nil, 10_000] do
@@ -685,7 +687,7 @@ defmodule ExAgent.ContinuationRetryTest do
   test "UTC expiry after explicit authorization still prevents the new attempt", %{store: store} do
     expiry = System.system_time(:millisecond) + 1_000
 
-    {agent, config, _, binding, journal} =
+    {agent, config, _, binding, journal, key} =
       uncertain_tool(store, self(), [1], %{expires_at: expiry})
 
     {:ok, %{record: authorized}} =
@@ -693,7 +695,7 @@ defmodule ExAgent.ContinuationRetryTest do
         store,
         "conversation",
         binding,
-        retry_options("expiring-retry", "key")
+        retry_options("expiring-retry", key)
       )
 
     Process.sleep(max(expiry - System.system_time(:millisecond) + 1, 0))
@@ -747,11 +749,11 @@ defmodule ExAgent.ContinuationRetryTest do
     agent = ExAgent.new(model: model, tools: [tool])
     config = Map.merge(config(store), overrides)
     {:ok, runner} = Task.start(fn -> ExAgent.run(agent, "input", continuation: config) end)
-    assert_receive {:counted_tool, _, 1, nil, %{"n" => 1}}, 2_000
+    assert_receive {:counted_tool, _, 1, key, %{"n" => 1}} when is_binary(key), 2_000
     kill(runner)
     record = recover(store)
     {:ok, %{retryable_effects: [binding]}} = Continuation.get(store, "conversation")
-    {agent, config, record, binding, journal}
+    {agent, config, record, binding, journal, key}
   end
 
   defp retry_options(operation, key),

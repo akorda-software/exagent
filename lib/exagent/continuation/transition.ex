@@ -15,13 +15,14 @@ defmodule ExAgent.Continuation.Transition do
     Lease,
     ModelRecovery,
     Retry,
-    ToolEvidence
+    ToolEvidence,
+    ToolRecovery
   }
 
   alias ExAgent.Tool.JSON
   alias ExAgent.Observability.OpenTelemetry
 
-  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
+  @operations ~w(create create_cancelled start claim renew_lease release_claim job_refuse_request job_hold_request checkpoint node_checkpoint step_input step_output output_resolution output_consume tool_resolution delegation_outcome begin_effect outcome resolve_call finalize_call recover reconcile reconcile_tool reconcile_model retry_effect acknowledge_history finish expire cancel delete pause decide supply_result reset_snapshot fence_admission batch_begin call_prepare call_prepared call_wait call_wrap call_settle call_reject node_attach node_suspend node_complete node_fail frontier_open batch_consume flow_select_begin flow_select flow_merge_begin flow_merge flow_branch_done flow_host_failed handoff commentary_consume)
   @command_fields ~w(record_id operation operation_id actor_id payload)
 
   # The adapter invokes this while holding its write boundary and supplies UTC ms.
@@ -230,10 +231,13 @@ defmodule ExAgent.Continuation.Transition do
       "reconcile_model" ->
         reconcile_workflow_model(r, command["payload"], now)
 
+      "reconcile_tool" ->
+        reconcile_tool(r, command["payload"], now)
+
       "retry_effect" ->
         retry_effect(r, command["payload"], command["actor_id"], now, command["operation_id"])
 
-      "acknowledge_history" when version == 11 ->
+      "acknowledge_history" ->
         acknowledge_history(r, command["payload"], command["actor_id"], now)
 
       operation
@@ -257,6 +261,9 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce_command(r, %{"operation" => "acknowledge_history"} = command, now),
     do: acknowledge_history(r, command["payload"], command["actor_id"], now)
+
+  defp reduce_command(r, %{"operation" => "reconcile_tool", "payload" => payload}, now),
+    do: reconcile_tool(r, payload, now)
 
   defp reduce_command(r, command, now),
     do: reduce(r, command["operation"], command["payload"], now)
@@ -343,6 +350,14 @@ defmodule ExAgent.Continuation.Transition do
       "run_id" => record["execution"]["run_id"],
       "state" => record["execution"]["state"]
     }
+
+    receipt =
+      if command["operation"] == "reconcile_tool" do
+        {:ok, target} = Record.digest(command["payload"]["binding"])
+        Map.put(receipt, "recovery_target", target)
+      else
+        receipt
+      end
 
     record = %{
       record
@@ -984,6 +999,89 @@ defmodule ExAgent.Continuation.Transition do
   defp reduce(r, "cancel", p, _now), do: cancel(r, p, nil)
   defp reduce(_, _, _, _), do: {:error, :invalid_transition}
 
+  defp reconcile_tool(r, p, now) do
+    with true <- Record.exact?(p, ~w(binding result)),
+         id = p["binding"]["effect_id"],
+         {:ok, intent, part} <- ToolRecovery.checked_part(r, p["binding"], p["result"]) do
+      target = %{
+        "run_id" => intent["payload"]["run_id"],
+        "request_id" => intent["payload"]["model_request_id"],
+        "call_id" => intent["call_id"]
+      }
+
+      if root10(r)["frame_version"] in [10, 11] do
+        payload =
+          Map.merge(target, %{
+            "result" => p["result"],
+            "control" => %{"retry" => false, "error" => nil}
+          })
+
+        payload =
+          if part.status == :not_executed,
+            do: payload,
+            else:
+              Map.put(
+                payload,
+                "usage",
+                ExAgent.Message.Usage.to_map(ExAgent.Message.Usage.qualify(nil))
+              )
+
+        with {:ok, next} <- mutate10(r, "outcome", payload, now) do
+          {:ok, put_in(next, ["execution", "state"], settled(next, now))}
+        end
+      else
+        with {:ok, r} <- reconcile_tool_usage3(r, target, id, part.status) do
+          phase = GuardrailEvidence.reconciled_phase(r["execution"])
+          {:ok, outcome} = Outcome.new(part, phase)
+          {:ok, hash} = Outcome.hash(p["result"])
+
+          reduce(
+            r,
+            "reconcile",
+            %{
+              "effect_id" => id,
+              "outcome" => outcome,
+              "result" => p["result"],
+              "proposal_hash" => hash
+            },
+            now
+          )
+        end
+      end
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_reconciliation}
+    end
+  rescue
+    _ -> {:error, :invalid_reconciliation}
+  end
+
+  defp reconcile_tool_usage3(r, _, _, :not_executed), do: {:ok, r}
+
+  defp reconcile_tool_usage3(r, target, id, _) do
+    root = root10(r)
+    run = target["run_id"]
+    operation = tool_contribution10(root, target, id, ExAgent.Message.Usage.qualify(nil))
+
+    if Enum.any?(
+         root["scope"]["operations"],
+         &(&1["run_id"] == run and &1["id"] == operation["id"])
+       ) do
+      {:ok, r}
+    else
+      scope = update_in(root["scope"], ["operations"], &(&1 ++ [operation]))
+      root = Frame.with_scope(root, scope)
+      progress = r["execution"]["progress"]
+
+      with {:ok, snapshot, runtime} <- ModelRecovery.refresh_usage(r["snapshot"], root, progress) do
+        {:ok,
+         r
+         |> Map.put("snapshot", snapshot)
+         |> put_in(["execution", "progress", "runtime"], runtime)}
+      end
+    end
+  end
+
   defp cancel(r, p, history) do
     if cancellable?(r, r["execution"], p) do
       r = discard_provisional_turn(r, history)
@@ -1351,7 +1449,6 @@ defmodule ExAgent.Continuation.Transition do
     root = root10(r)
     call = call10(root, p)
     true = call["state"] == "prepared" and root["frontier"]["state"] in ~w(open draining)
-    :ok = resources10(root, p["run_id"], :reserved)
 
     descriptor =
       Frame.request_data10(r, p["run_id"], p["request_id"])["tool_descriptors"][
@@ -1359,28 +1456,26 @@ defmodule ExAgent.Continuation.Transition do
       ]
 
     false = Map.has_key?(descriptor, "delegation")
-    id = ExAgent.Continuation.ToolEvidence.effect_id(p["run_id"], p["request_id"], p["call_id"])
+    canonical = ToolEvidence.effect_id(p["run_id"], p["request_id"], p["call_id"])
+    id = Retry.active_id(r["execution"], canonical)
     false = Map.has_key?(r["execution"]["effects"], id)
+    retry = Retry.incoming(r["execution"], id)
+    :ok = resources10(root, p["run_id"], if(retry, do: {:batch, 1}, else: :reserved))
 
-    intent = %{
-      "kind" => "tool",
-      "call_id" => p["call_id"],
-      "payload" =>
-        Map.merge(
-          Frame.dispatch_binding10(
-            r,
-            p["run_id"],
-            p["request_id"],
-            p["call_id"],
-            call["binding"]
-          ),
-          %{
-            "run_id" => p["run_id"],
-            "model_request_id" => p["request_id"],
-            "phase" => "dispatch"
-          }
-        )
-    }
+    payload =
+      r
+      |> Frame.dispatch_binding10(p["run_id"], p["request_id"], p["call_id"], call["binding"])
+      |> Map.merge(
+        ToolEvidence.dispatch_controls(descriptor, p["run_id"], p["request_id"], p["call_id"])
+      )
+      |> Map.merge(%{
+        "run_id" => p["run_id"],
+        "model_request_id" => p["request_id"],
+        "phase" => "dispatch"
+      })
+
+    {root, payload} = retry_dispatch10(root, payload, p, id, retry)
+    intent = %{"kind" => "tool", "call_id" => p["call_id"], "payload" => payload}
 
     root =
       put_call10(root, p, %{
@@ -2435,6 +2530,28 @@ defmodule ExAgent.Continuation.Transition do
     put_in(r, ["execution", "progress", "runtime"], root)
   end
 
+  defp retry_dispatch10(root, payload, _, _, nil), do: {root, payload}
+
+  defp retry_dispatch10(root, payload, p, id, %{"accept_duplicate_risk" => false} = plan) do
+    run = p["run_id"]
+    request = p["request_id"]
+    original = plan["original_effect_id"]
+    true = payload["effect"] == "read" and payload["idempotency_key"] === plan["idempotency_key"]
+    usage = ExAgent.Message.Usage.qualify(nil)
+    operation = tool_contribution10(root, p, original, usage)
+
+    scope =
+      root["scope"]
+      |> update_in(["operations"], &(&1 ++ [operation]))
+      |> update_in(
+        ["retry_batches"],
+        &(&1 ++ [%{"id" => id, "run_id" => run, "request_id" => request}])
+      )
+      |> count10(ancestors10(root["scope"], run), "tools", 1)
+
+    {Map.put(root, "scope", scope), Map.put(payload, "retry_of", original)}
+  end
+
   defp batch_key10(p), do: ExAgent.Continuation.ToolEvidence.key(p["run_id"], p["request_id"])
   defp call10(root, p), do: root["tool_batches"][batch_key10(p)]["calls"][p["call_id"]]
 
@@ -2473,19 +2590,9 @@ defmodule ExAgent.Continuation.Transition do
       if is_nil(usage) do
         {root, observation}
       else
-        operation =
-          contribution10(
-            %{
-              "id" => ["tool", p["request_id"], p["call_id"]],
-              "run_id" => p["run_id"],
-              "usage" => nil,
-              "terminal_usage" => nil,
-              "complete" => false,
-              "ancestors" => Map.new(ancestors10(root["scope"], p["run_id"]), &{&1, nil})
-            },
-            usage,
-            false
-          )
+        source = call10(root, p)["source"]
+        effect = if source["kind"] == "effect", do: source["id"]
+        operation = tool_contribution10(root, p, effect, usage)
 
         root = update_in(root, ["scope", "operations"], &(&1 ++ [operation]))
 
@@ -2504,6 +2611,23 @@ defmodule ExAgent.Continuation.Transition do
       observation
     )
     |> put_in(["children", p["run_id"], "frame", "outcomes", p["call_id"]], bytes)
+  end
+
+  defp tool_contribution10(root, p, effect, usage) do
+    run = p["run_id"]
+
+    contribution10(
+      %{
+        "id" => ToolEvidence.scope_usage_id(run, p["request_id"], p["call_id"], effect),
+        "run_id" => run,
+        "usage" => nil,
+        "terminal_usage" => nil,
+        "complete" => false,
+        "ancestors" => Map.new(ancestors10(root["scope"], run), &{&1, nil})
+      },
+      usage,
+      false
+    )
   end
 
   defp contribution10(operation, usage, confirmed_nil) do
@@ -2578,11 +2702,31 @@ defmodule ExAgent.Continuation.Transition do
          nil <- Record.closing(r),
          {:ok, execution} <- Retry.authorize(r, payload, actor, now, operation_id) do
       next = %{r | "execution" => execution}
+
+      next =
+        if payload["accept_duplicate_risk"], do: next, else: prepare_read_retry(next, payload)
+
       {:ok, put_in(next, ["execution", "state"], settled(next, now))}
     else
       true -> {:error, :expired}
       state when is_binary(state) -> {:error, :invalid_transition}
       {:error, _} = error -> error
+    end
+  end
+
+  defp prepare_read_retry(r, %{"binding" => binding, "request_id" => request}) do
+    run = binding["node_id"]
+    root = root10(r)
+    call = r["execution"]["effects"][binding["effect_id"]]["intent"]["call_id"]
+
+    if root["frame_version"] in [10, 11] do
+      target = %{"run_id" => run, "request_id" => request, "call_id" => call}
+      current = call10(root, target)
+      put_root10(r, put_call10(root, target, %{current | "state" => "prepared", "source" => nil}))
+    else
+      node = Frame.node(root, run)
+      node = update_in(node["outcomes"], &Map.delete(&1, call))
+      put_in(r, ["execution", "progress", "runtime"], Frame.put_node(root, run, node))
     end
   end
 

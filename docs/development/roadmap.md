@@ -52,6 +52,15 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   y límites guardados. La carrera con finish y la restauración se cubren
   con ETS y PostgreSQL inline y segmentado.
   [Migración](../guides/migration.md#read-qualified-usage-and-tighten-run-limits)
+- **Contrato de efecto de tools (ola 25, punto 1).**
+  Frames 3, 10 y 11 guardan clase y clave desde el primer despacho.
+  Un operador autoriza otro intento de lectura o la conciliación de una
+  escritura por su clave. Los bindings históricos conservan semántica de
+  escritura. MCP importa la pista de lectura y Sandbox clasifica sus consultas.
+  La matriz focal pasa 184 pruebas con ETS y PostgreSQL 17.4 privado,
+  inline y segmentado. Cubre la interrupción del dueño y el acuse repetido.
+  [Migración](../guides/migration.md#declare-tool-effects-and-recover-by-key)
+
 - **Suite de contrato para Stores propios (ola 24, punto 8).**
   `ExAgent.Store.ContractCase` verifica snapshots, namespaces, borrado,
   colisiones CAS y cabeceras con cursor según el descriptor.

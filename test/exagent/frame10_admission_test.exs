@@ -64,7 +64,9 @@ defmodule ExAgent.Frame10AdmissionTest do
         {:ok, hash} = Record.digest(old)
         assert Frame.fingerprint(tool, hash) == {:ok, hash}
         assert Frame.fingerprint_data(tool, hash) == {:ok, old}
-        assert Frame.fingerprint(tool) == Record.digest(Map.put(old, "result_schema", nil))
+
+        assert Frame.fingerprint(tool) ==
+                 Record.digest(Map.merge(old, %{"result_schema" => nil, "effect" => "write"}))
 
         request
         |> put_in(["tools", tool.name], hash)

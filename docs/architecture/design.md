@@ -472,6 +472,14 @@ El inventario se compone con `ExAgent.Toolset` al construir el agente. Las regla
 casan con los nombres finales. `requires_approval: true` exige al menos una revisión
 positiva, incluso sin política o con un glob allow. Un deny sigue vetando el efecto.
 
+`Tool.effect` clasifica la llamada como `:read` o `:write`. El valor por
+defecto es `:write`. Una escritura con contexto puede declarar una consulta
+`reconcile` por clave. La clase y la presencia de esa consulta entran en la
+huella de continuación. En un run, `ctx.call_ref` identifica la llamada
+lógica y `ctx.idempotency_key` lleva la misma clave desde el primer despacho.
+El protocolo MCP usa `readOnlyHint: true` para clasificar las lecturas. Sus
+anotaciones son pistas que requieren la confianza del host. [Especificación MCP](https://modelcontextprotocol.io/specification/2025-06-18/schema#toolannotations)
+
 `ExAgent.Sandbox` genera tools ordinarias de ejecución y consulta para un
 ámbito autenticado. El host fija los montajes de solo lectura, la red
 cerrada y las cuotas. `Sandbox.Backend` reserva, ejecuta, lee, captura y
@@ -495,6 +503,8 @@ informan un backend indisponible o una ejecución incierta con un
 `:tool_error` de texto fijo. C7 confirma ese resultado de la consulta.
 La tarea de consulta tiene hasta 5 s o la mitad del tiempo restante de la
 tool si es menor. Al vencer, confirma la consulta como indisponible.
+`sandbox_read` y `sandbox_capture` declaran `:read` para el caso en que
+el proceso se pierde antes de confirmar ese resultado.
 La ejecución consultada queda pendiente de conciliación. Destrucción,
 expulsión, caducidad o reinicio pueden liberar el ID local.
 
@@ -1856,8 +1866,13 @@ del Server conserva la valla `:superseded`.
 | `retry_checkpoint(store, token)` | Reaplica exactamente la transición de datos fallida | igual que `Store.transition` |
 | `recover(store, id, opts)` | Revoca un claim con el lease vencido. Exige `record_id` y `revision` de `get/2`, `operation_id` de la escritura, `actor` y `authorize`. Vencido el plazo cierra las diferidas como `expire` | intents sin resolver → `uncertain`; si no → `expired`, `pending` (diferida abierta) o `ready` |
 | `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `tool_error`, `validation_error`, `denied`, `failed`, `not_executed`) | `admin_reply` |
+| `reconcile_tool(store, id, effect_id, opts + tool:)` | Autoriza la consulta de una escritura por la clave original. Confirma el resultado bajo CAS en Frame3/10/11 | `admin_reply` o `{:error, :execution_uncertain}` |
 | `reconcile_model(store, id, effect_id, %{response, model_data}, opts + agent/continuation)` | Confirma la respuesta efectiva y el estado portable de la hoja en Frame3/10/11. Exige una terminal completa | ídem |
+
 | `retry_effect(store, id, binding, opts + accept_duplicate_risk: true, idempotency_key)` | Autoriza un intento nuevo enlazado. Un intento de modelo requiere `agent` y `continuation` de la hoja | ídem |
+
+| `retry_effect(store, id, binding, opts)` | Autoriza un intento nuevo enlazado. Las lecturas usan la clave original. El retry manual de una escritura de agente o de un modelo exige `accept_duplicate_risk: true` | ídem |
+
 | `acknowledge_history(store, id, opts + evidence_hash, allow_evidence_deletion: true)` | Permite borrar más tarde la incertidumbre histórica; no la resuelve | ídem |
 | `prune_page(store, before_ms, actor_id, limit:, after:)` | Borra los terminales elegibles de una página. Usa opciones keyword como `list_runs` | `{:ok, %{items: [%{id, outcome}], cursor}}` |
 
@@ -1868,8 +1883,15 @@ puede variar. El adaptador recibe la posición física en su mapa interno.
 `get/2` proyecta `:leaf` con la ruta declarada, las referencias de
 definición, política y modelo y la referencia de salida cuando existe.
 El autorizador recibe la misma proyección al decidir sobre un efecto.
+
 Los detalles incluyen `:lease_until` en ms UTC. El Store arbitra la
 caducidad del claim con su propio reloj.
+
+`:effects` incluye la clase y la clave del primer despacho de una tool.
+Los registros sin clase se leen como `:write`. Los intentos históricos
+pueden carecer de clave. La conciliación por callback requiere que el
+despacho ya llevara esa clave y el binding coincida con la tool actual.
+
 Los terminales de Composition y Flow ofrecen la referencia pública
 `:continuation` para leer el resultado con `resume/3`.
 
@@ -2072,7 +2094,11 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 **Invariantes y guards.**
 - **El acuse prueba el commit, no da permiso.** Un recibo repetido nunca sustituye un claim ni un `begin_effect` frescos. Motivo: un ACK perdido no puede abrir una vía de replay.
 - **`begin_effect` se confirma antes de cada IO de modelo o tool, y el outcome después.** Tras el ACK, el loop revalida Scope y deadline justo antes del despacho. Motivo: la espera de persistencia no amplía el permiso de IO.
-- **Sin replay.** Un lease vencido solo permite `recover` → `uncertain`. Un intent sin outcome no se repite jamás de forma automática; solo `retry_effect` con riesgo aceptado y una clave de idempotencia. Motivo: no existe garantía exactly-once frente a APIs externas.
+- **Recuperación autorizada.** `recover` revoca el lease vencido. Un retry de
+  lectura necesita autorización, una época nueva y otro intent confirmado.
+  El intento anterior conserva uso desconocido. Una escritura con consulta
+  se confirma por su clave. El retry manual de una escritura ordinaria
+  conserva la aceptación expresa del riesgo de duplicado.
 - **La incertidumbre se conserva.** El intento original queda literalmente incierto incluso si el reintento tiene éxito. `start` y la poda se bloquean hasta `acknowledge_history`. Motivo: no se borra evidencia por accidente.
 - **CAS por revisión, lifetime (`record_id`) y fence.** Los claims cambian owner, attempt y fence sin reiniciar el progreso. Motivo: dos owners nunca confirman la misma revisión.
 - **Validación del acuse en el Store** (`store.ex:215-245`): el digest y la revisión del recibo deben ser `expected+1`, y en un commit nuevo también la del registro. Motivo: un adaptador que relee tras el commit podría mezclar revisiones.
@@ -2174,7 +2200,11 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 **Límites conocidos.**
 - No hay exactly-once ni rollback de efectos externos. Entre el ACK de `begin_effect` y la API externa puede perderse el fence: ese caso queda incierto.
 - Un run admite 1024 recibos. Entre runs solo se conserva el último recibo de los 64 anteriores más recientes: reutilizar IDs de un run más antiguo no se detecta, y el ACK perdido de una escritura de un run anterior compactado da `:conflict` (se resuelve con `get/2`).
-- Composition y Flow admiten ediciones del checklist según la política de Plan del nodo. La reconciliación de modelo se dirige a la hoja. Las llamadas diferidas, `reconcile` y `retry_effect` quedan fuera de su contrato. La poda admite `completed`, `failed`, `cancelled` y `expired`.
+- Composition y Flow admiten ediciones del checklist según la política de Plan
+  del nodo. La conciliación de modelo y de escrituras con callback se dirige
+  a la hoja. El retry de tools en una hoja activa se limita a lecturas. Las
+  llamadas diferidas y `reconcile/5` siguen fuera de su contrato. La poda
+  admite `completed`, `failed`, `cancelled` y `expired`.
 - Tras borrar un registro ya no se garantiza la deduplicación: un job que encuentra `:not_found` arranca un run nuevo.
 - Las páginas observan los cambios entre lecturas. Un filtro de estado o
   snapshots clásicos en el ámbito pueden dejar una página vacía con cursor.
@@ -3160,6 +3190,28 @@ Reabrir uno exige una entrada en el registro de decisiones.
   ausente, subtotal, total y precio. El dueño original y el restaurado
   cancelan por el mismo ID de su respectivo turno en ETS y los dos
   layouts PostgreSQL. Se ejecutan las barreras de cancel y finish.
+
+### 2026-11-26 — Contrato de efecto de las tools (ola 25, punto 1)
+
+- **Problema.** Una consulta con un intent sin desenlace exigía la misma
+  aceptación de duplicados que una escritura. La clave de idempotencia
+  llegaba después del primer intento, cuando ya era tarde para registrar
+  esa identidad en el servicio.
+- **Decisión.** Ligar la clase de efecto y la clave al despacho. Una lectura
+  incierta admite otro intento autorizado. Una escritura puede aportar una
+  consulta de conciliación por clave. El Store conserva la evidencia y
+  arbitra la revisión. La autoridad del host se mantiene.
+- **Alternativas.** La deduplicación depende del servicio. Las pistas MCP
+  describen el catálogo y requieren la confianza del host para decidir
+  una recuperación. Una lista de excepciones por adaptador repetiría
+  el caso de Sandbox.
+- **Impacto y migración.** Las tools y los intents históricos se restauran
+  como escrituras. La clave ya está disponible en el primer despacho.
+  [Migración](../guides/migration.md#declare-tool-effects-and-recover-by-key)
+- **Evidencia.** La base falla al leer la clave inicial, la clase o la
+  anotación MCP. Las regresiones cubren intents interrumpidos, autorización
+  y uso desconocido en agente, Composition y Flow. Las falsaciones
+  comprueban también la huella de la clase y la conciliación incierta.
 
 ### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
 
