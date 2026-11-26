@@ -999,14 +999,20 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   - Al desencolar se revalidan entrada e historia: un fallo produce un terminal `:run_failed` sin request al modelo.
   - `idempotency_key: {caducidad_utc_ms, id_cliente}` conserva la admisión
     asíncrona para `Server.receipt/2` y los reintentos de la misma entrada y modo.
-    El host guarda el `request_id` con la clave y la entrada. Tras un acuse
-    perdido correlaciona el turno con los IDs del recibo.
+    El host guarda la clave y la entrada. Conserva el `request_id` si lo aporta.
+    Tras un acuse perdido correlaciona el turno con los IDs del recibo.
     C7 reclama el recibo en el Store del ámbito. Solo el ganador del alta
     puede encolar o iniciar el run. Los eventos de cola y cancelación
     incluyen el ID reservado en `run_id` y `root_run_id`.
+  - Un Store de snapshots restaura la historia. El dueño anterior conserva
+    sus propios recibos hasta que termina. Una consulta sin recibo local
+    devuelve `:receipt_not_durable`. Conciliar la entrega antes de reenviar
+    tras la pérdida del dueño. C7 con el Store atómico conservado sí ofrece
+    deduplicación tras el reinicio y devuelve `:not_found` si falta la clave.
   - La conversación comparte hasta 256 recibos vigentes entre chat y avisos
     de Jobs. El host puede reducir `:max_admission_receipts`. Las claves nuevas
-    de chat duran 15 minutos por defecto. Jobs conserva sus vencimientos.
+    de chat duran 15 minutos por defecto. `Server.new_admission_key/1` recibe un
+    TTL entero en milisegundos. Jobs conserva sus vencimientos.
     `:receipt_limit` rechaza altas nuevas. El reenvío comprueba `:max_input_bytes`
     antes de consultar el recibo. Las opciones y el ID cuentan en ese límite.
     `Server.receipt/2` lee el acuse sin reenviar la entrada.
@@ -2098,6 +2104,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Reconstruir desde la respuesta bruta revela candidatos. Reejecutar la validación puede repetir efectos. Otro almacén separaría las dos confirmaciones.
 - **Impacto y migración.** Los lectores conservan los cursores existentes. Los snaps sin evidencia siguen la política registrada o la regla conservadora si se desconoce. Un Store propio debe conservar el campo opcional. PostgreSQL v3 usa su manifiesto actual.
 - **Evidencia.** Pruebas de checkpoint exacto, retención, candidatos, traspaso, snapshot 2.3.0, SQL segmentado y recuperación por demanda en `gen-live`.
+
+### 2026-11-26 — Recibos tras reemplazar el dueño de Server (ola 16)
+
+- **Problema.** El segundo ensayo restauró la historia de un snapshot SQL.
+  La consulta devolvió `:not_found` y el reenvío con la misma clave duplicó el
+  turno. El constructor de claves describía el TTL como una opción.
+- **Decisión.** `receipt/2` identifica una ausencia local con
+  `:receipt_not_durable`. `new_admission_key/1` indica que espera un TTL entero.
+- **Alternativas.** Bloquear toda admisión con clave impediría deduplicar
+  solicitudes en el mismo proceso. Persistir un índice con CAS en el modo
+  snapshot cambiaría ese contrato y duplicaría el registro C7.
+- **Impacto y migración.** Ante una ausencia local, conciliar el primer turno
+  antes de reenviar. Para deduplicar tras reinicios, configurar C7 con el
+  mismo Store atómico retenido.
+- **Evidencia.** `server_admission_test.exs` cubre ausencia local, restauración
+  y deduplicación C7. La sonda de la guía ejecuta el envío y la reanudación
+  desde la vista pública de `Continuation.get/2`.
 
 ### 2026-11-26 — Informes de texto Eval sin contenido por defecto (ola 15)
 

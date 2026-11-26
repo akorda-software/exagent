@@ -368,11 +368,12 @@ a distinct ID for each submission you need to track separately.
 
 ### Recover a turn admission after losing the reply
 
-Mint one key and one request ID per logical turn. Save both with the input
-before sending. The key pairs an immutable UTC expiry in milliseconds with
-a client ID of 1–512 UTF-8 bytes. `Server.new_admission_key/1` supplies a random
-client ID and defaults to 15 minutes. Use an application-generated
-`request_id`, for example a UUID.
+Mint one key per logical turn. Save it with the input before sending. The key
+pairs an immutable UTC expiry in milliseconds with a client ID of 1–512
+UTF-8 bytes. `Server.new_admission_key()` uses 15 minutes. Pass an integer
+TTL to `Server.new_admission_key/1` to set a different window. The Server
+derives the request ID from the key when omitted. If your host supplies an
+ID for correlation, save it too. This example uses a host-generated ID.
 
 ```elixir
 turn = %{
@@ -418,9 +419,10 @@ can lose its acknowledgement even when the Server replies. Loss of a
 synchronous `chat/3` result returns `{:error, :result_unconfirmed}`.
 
 Within the same namespace and agent ID, a changed fingerprint returns
-`{:error, :idempotency_conflict}`. A fresh key with no admission returns
-`{:error, :not_found}` from `receipt/2`. A lookup and a still-pending submission
-can race. Resubmit with the original key, request ID, input and run options.
+`{:error, :idempotency_conflict}`. A lookup with no live receipt in the C7
+Store returns `{:error, :not_found}`. A lookup and a still-pending submission
+can race. Retry against the same retained Store with the original key, input,
+mode and run options. Reuse a host-supplied request ID.
 Once the expiry passes, even a first submission returns
 `{:error, :idempotency_expired}`.
 Reconcile with the application's evidence before issuing a new key.
@@ -440,9 +442,12 @@ atomically advance the clock watermark and reclaim expired entries. The
 watermark also applies if the clock moves backwards.
 
 Without a continuation, receipts live in the Server process, including when a
-snapshot Store saves history. A replacement process has a fresh window. With
-C7, ETS or PostgreSQL claims the scoped intent before queueing or starting the
-worker. Only the fresh claimant may dispatch that run ID. Loss of the owner
+snapshot Store saves history. A missing process-local receipt returns
+`{:error, :receipt_not_durable}`. Reusing the key after owner replacement can
+execute the turn again. Reconcile any unconfirmed turn before resubmitting.
+
+With C7, ETS or PostgreSQL claims the scoped intent before queueing or starting
+the worker. Only the fresh claimant may dispatch that run ID. Loss of the owner
 after this commit can leave an admitted turn with no C7 execution, including
 queued turns. Restart and receipt lookup never execute that intent. Check
 the C7 run, events or external evidence to reconcile execution. ETS requires

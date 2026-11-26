@@ -11,6 +11,8 @@ defmodule ExAgent.RunError do
   `:idempotency_expiry_out_of_range` or `:receipt_limit` directly at admission.
   An indeterminate submission returns `{:error, {:delivery_unconfirmed, request_id}}`.
   The caller can query the original intent with `ExAgent.Server.receipt/2`.
+  A missing receipt on a Server without continuations returns
+  `{:error, :receipt_not_durable}`. Reconcile after owner loss before resubmitting.
 
   A PostgreSQL Store error `{:store_option_required, :segments, true}` means
   the operation reached a segmented record with an inline descriptor. Set

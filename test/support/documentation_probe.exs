@@ -767,6 +767,27 @@ defmodule DocumentationProbe do
       ExAgent.Store.delete_agent_snapshot(ExAgent.Store.scoped(:ets, namespace), "conversation-1")
   end
 
+  test "migration uses one key to recover both IDs from a keyed submission" do
+    alias ExAgent.Server
+    agent = ExAgent.new(model: %TestModel{label: "hello"})
+    server = start_supervised!({Server, agent: agent})
+    prompt = "Keep one admission"
+
+    {receipt, bindings, diagnostics} =
+      evaluate(block(@migration_guide, "### Recover a turn admission"),
+        server: server,
+        prompt: prompt
+      )
+
+    clean!(diagnostics)
+    assert {:ok, %{status: :admitted, request_id: request_id, run_id: run_id}} = receipt
+    assert is_binary(request_id)
+    assert is_binary(run_id)
+    key = Keyword.fetch!(bindings, :key)
+    assert Server.receipt(server, key) == receipt
+    assert Server.send_message(server, prompt, idempotency_key: key, queue: false) == receipt
+  end
+
   test "MIGRATION handles success, approval pause and failure with trusted callback placeholders" do
     snippet = block(@migration_guide, "### 1. Run failures retain progress")
 
@@ -895,12 +916,24 @@ defmodule DocumentationProbe do
                authorize: Keyword.fetch!(rejected, :authorize)
              )
 
-    {{:ok, %{status: :approved, continuation: reference}}, _, diagnostics} =
+    {{:ok, %{status: :approved}}, _, diagnostics} =
       evaluate(snippet, Keyword.put(bindings, :actor, actor))
 
     clean!(diagnostics)
     refute_received {:order_reviewed, _}
-    assert {:ok, %{output: "reviewed"}} = ExAgent.resume(agent, reference, opts)
+    assert {:ok, %{run_id: run_id}} = ExAgent.Continuation.get(store, review_id)
+
+    {{:ok, %{output: "reviewed", run_id: ^run_id}}, _, diagnostics} =
+      evaluate(block(@migration_guide, "### Resume jobs queued by 2.3"),
+        agent: agent,
+        config: opts[:continuation],
+        run_opts: Keyword.delete(opts, :continuation),
+        dispatch_other: fn unexpected ->
+          flunk("unexpected dispatch state: #{inspect(unexpected)}")
+        end
+      )
+
+    clean!(diagnostics)
     assert_received {:order_reviewed, ^order_args}
     refute_received {:order_reviewed, _}
   end

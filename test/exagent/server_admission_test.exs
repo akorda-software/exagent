@@ -86,7 +86,7 @@ defmodule ExAgent.ServerAdmissionTest do
     assert {:error, :busy} =
              Server.send_message(server, "fresh", queue: false, idempotency_key: next)
 
-    assert {:error, :not_found} = Server.receipt(server, next)
+    assert {:error, :receipt_not_durable} = Server.receipt(server, next)
 
     send(worker, :release)
     assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^run}}, 2_000
@@ -169,7 +169,7 @@ defmodule ExAgent.ServerAdmissionTest do
     assert {:ok, _} = Server.send_message(server, "first", idempotency_key: expire)
     assert_receive {:effect, _}, 2_000
     assert {:error, :receipt_limit} = Server.send_message(server, "next", idempotency_key: fresh)
-    assert {:error, :not_found} = Server.receipt(server, fresh)
+    assert {:error, :receipt_not_durable} = Server.receipt(server, fresh)
     Process.sleep(max(elem(expire, 0) - System.system_time(:millisecond) + 1, 0))
     assert {:error, :idempotency_expired} = Server.receipt(server, expire)
     assert {:ok, _} = Server.send_message(server, "next", idempotency_key: fresh)
@@ -559,14 +559,39 @@ defmodule ExAgent.ServerAdmissionTest do
     assert Map.keys(entries) == [live]
   end
 
-  test "a fresh memory-only Server has its own window and invalid keys fail before IO" do
+  test "snapshot history restores but a missing process receipt cannot establish non-delivery" do
+    opts = opts(self()) ++ [store: :ets]
+
+    :ok =
+      PubSub.subscribe({PubSub.Local, []}, Event.agent_topic(opts[:agent_id], opts[:namespace]))
+
+    {:ok, first} = Server.start_link(opts)
+    key = Server.new_admission_key()
+    submit = fn -> Server.send_message(first, "once", idempotency_key: key, queue: false) end
+
+    assert {:ok, %{run_id: run_id}} = receipt = submit.()
+    assert_receive {:effect, worker}, 2_000
+    assert Server.receipt(first, key) == receipt
+    assert submit.() == receipt
+    send(worker, :release)
+    assert_receive {:exagent_event, %Event{type: :run_finished, run_id: ^run_id}}, 2_000
+    assert {:ok, [_, _] = history} = Server.history(first)
+    :ok = GenServer.stop(first)
+
+    restored = start_supervised!({Server, opts})
+    assert {:ok, ^history} = Server.history(restored)
+    assert {:error, :receipt_not_durable} = Server.receipt(restored, key)
+    refute_received {:effect, _}
+  end
+
+  test "a fresh memory-only Server reports a missing volatile receipt and invalid keys fail before IO" do
     opts = opts(self())
     {:ok, first} = Server.start_link(opts)
     key = Server.new_admission_key()
     assert {:ok, _} = Server.send_message(first, "once", idempotency_key: key)
     GenServer.stop(first)
     {:ok, second} = Server.start_link(opts)
-    assert {:error, :not_found} = Server.receipt(second, key)
+    assert {:error, :receipt_not_durable} = Server.receipt(second, key)
 
     assert_raise ArgumentError, ~r/idempotency_key/, fn ->
       Server.send_message(:absent, "once", idempotency_key: "bad")
@@ -581,5 +606,15 @@ defmodule ExAgent.ServerAdmissionTest do
     end
 
     GenServer.stop(second)
+  end
+
+  test "new_admission_key reports its positional integer TTL for invalid arguments" do
+    for ttl <- [[], 0, 1.5, 4_294_967_296] do
+      assert_raise ArgumentError,
+                   ~r/Server\.new_admission_key\/1 expects an integer TTL.*milliseconds/,
+                   fn ->
+                     Server.new_admission_key(ttl)
+                   end
+    end
   end
 end

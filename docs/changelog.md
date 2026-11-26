@@ -504,6 +504,12 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Stateful runtime, events and workflows
 
+- `Server.receipt/2` returns `{:error, :receipt_not_durable}` for a missing
+  process-local receipt, including with a snapshot Store. Reconcile after
+  owner loss before resending. Recovery across restarts requires C7 and
+  the same retained atomic Store. `Server.new_admission_key/1` now names its
+  positional integer TTL in the error for invalid input.
+  [Migration](guides/migration.md#recover-a-turn-admission)
 - The keyed resend still checks `:max_input_bytes` before receipt lookup.
   Request options and the request ID count toward the limit. Query
   `Server.receipt/2` with the key alone to recover the admission.
@@ -1069,6 +1075,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Adoption guides
 
+- The 2.x cutover checklist covers model finishes, Events, Jobs, MCP, Eval
+  and restored chat views. Configure the host Store and use `--model test`
+  for the offline Doctor probe. Keep the Oban worker name and argument shape.
+  Construct the resume reference from `Continuation.get/2`.
+  [Migration](guides/migration.md#rehearse-before-cutover)
 - Track tool invocations by `call_ref` and recover turn identity from the
   admission receipt. Correlate confirmed Server evaluations with the run span.
   The guides exercise explicit model finishes, Job wait arguments, Docker

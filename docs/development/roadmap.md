@@ -20,6 +20,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   traspaso, restauración 2.3.0, PostgreSQL segmentado y LiveView generado.
   [Migración](../guides/migration.md#phoenix-chat-and-job-integrations)
 
+- **Segundo ensayo de migración 2.3 a 3.0 (ola 16).** La guía ordena
+  las comprobaciones antes del corte y muestra los patrones de adopción.
+  `Server.receipt/2` distingue la ausencia de un recibo local. PostgreSQL
+  17.4 privado verifica el reinicio con snapshot y con C7, Doctor con ambos
+  descriptores y el job de 2.3 restaurado. El job conserva su worker, sus
+  argumentos y su run. La entrega duplicada conserva la revisión y el
+  conteo de efectos. La sonda ejecuta los bloques de admisión y reanudación.
+  [Migración](../guides/migration.md#rehearse-before-cutover)
 - **Correcciones de QA (ola 15).** El texto de Eval pide opt-in de
   contenido. El chat guarda y recupera la clave en la pestaña antes de
   admitir otro turno. El reenvío con clave respeta el presupuesto de

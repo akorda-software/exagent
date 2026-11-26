@@ -279,7 +279,7 @@ defmodule ExAgent.Server do
   caller correlate its events after a timeout.
 
   Use `send_message/3` with `queue: false` for a recoverable admission that
-  also requires an idle Server.
+  also requires an idle Server. See `receipt/2` for the retention boundary.
   """
   @spec chat(GenServer.server(), term(), keyword()) ::
           {:ok, ExAgent.Result.t()} | {:error, term()}
@@ -295,8 +295,10 @@ defmodule ExAgent.Server do
   @type admission_receipt :: %{run_id: String.t(), request_id: String.t(), status: :admitted}
 
   @doc """
-  Mint a key before sending a logical turn. The default retry window is 15 minutes.
-  The TTL is in `1..4_294_967_295` milliseconds. A new receipt requires an expiry
+  Mint a key before sending a logical turn. Call `new_admission_key()` for the
+  default 15-minute window or pass an integer TTL in `1..4_294_967_295`
+  milliseconds directly, for example `new_admission_key(60_000)`.
+  A new receipt requires an expiry
   at most `4_381_367_295` milliseconds ahead of the admission clock (the Store
   clock for C7). A later expiry returns `{:error, :idempotency_expiry_out_of_range}`.
   """
@@ -309,8 +311,15 @@ defmodule ExAgent.Server do
   Before returning `{:error, :idempotency_expired}`, admission records the clock
   watermark and prunes expired receipts. Reconcile the original turn before
   submitting it with a new key.
-  C7 Servers retain receipts in the scoped atomic Store. Other Servers retain them
-  for the lifetime of the process, including when snapshot persistence is enabled.
+
+  C7 Servers retain receipts in the scoped atomic Store. A lookup with no
+  matching live receipt there returns `{:error, :not_found}`. Recovery across
+  owner replacement requires that the same Store and its data survive.
+
+  Without C7, receipts last for the lifetime of the Server process, including
+  when snapshot persistence is enabled. A missing receipt in this mode returns
+  `{:error, :receipt_not_durable}`. Reconcile an unconfirmed turn after owner
+  replacement before resubmitting, even with the same key.
   """
   @spec receipt(GenServer.server(), admission_key()) ::
           {:ok, admission_receipt()} | {:error, term()}
@@ -326,8 +335,9 @@ defmodule ExAgent.Server do
   `:queue` (default `true`). The receipt always includes the reserved run ID
   and request ID. A continuation Server claims a keyed receipt in the scoped
   Store before dispatch. A retry with the same key, admission mode and input
-  returns that receipt. With `queue: false`, a fresh submission follows the
-  idle-only admission rules of `chat/3`.
+  returns the retained receipt. Without a continuation, the key only
+  deduplicates within the same Server process. With `queue: false`, a fresh
+  submission follows the idle-only admission rules of `chat/3`.
 
   With an infinite `:idle_timeout`, a paused, blocked or reset-required
   continuation Server reads its fence before admitting a queued turn.
@@ -1077,8 +1087,14 @@ defmodule ExAgent.Server do
 
   def handle_call({:receipt, key}, _from, state) do
     case Admission.lookup(state, key) do
-      {{:ok, {:existing, row}}, state} -> {:reply, {:ok, Admission.receipt(row)}, state}
-      {error, state} -> {:reply, error, state}
+      {{:ok, {:existing, row}}, state} ->
+        {:reply, {:ok, Admission.receipt(row)}, state}
+
+      {{:error, :not_found}, %{continuation_config: nil} = state} ->
+        {:reply, {:error, :receipt_not_durable}, state}
+
+      {error, state} ->
+        {:reply, error, state}
     end
   end
 

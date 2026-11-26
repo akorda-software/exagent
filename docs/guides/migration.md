@@ -14,6 +14,30 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. Once 3.0 writes newer bindings or decision
 formats, keep those records on a compatible reader.
 
+### Rehearse before cutover
+
+Use scripted models and fixture tools. Work through the same boundaries the
+application will use after the switch.
+
+1. Update explicit [model finishes](#emit-explicit-model-finishes). Run the host
+   tests with the new [admission receipt](#recover-a-turn-admission),
+   [Event v2](#typed-streams-and-event-v2) and
+   [telemetry](#telemetry-and-traces-without-content) patterns.
+2. Check [Job waits, notices and listings](#job-queries-retry-measurements-and-mix-arguments).
+   Exercise [structured MCP results](#consume-mcp-structured-results) and
+   [Eval report consumers](#evaluation-reviewers) in CI.
+3. Restore a copy of the Store. Compare `Server.history_page(server, projection: :chat)`
+   with the authorized `Server.history/1` before the switch. The chat page can
+   hide assistant rows from older snapshots even when private history restores.
+   Preserve accepted finals the application must display.
+4. Apply [PostgreSQL headers](#postgresql-snapshot-headers) and
+   [segments](#optional-postgresql-segments) if used. Run Doctor against the
+   descriptors each replica will use.
+5. Simulate a lost reply and restart the Server. Check
+   [receipt recovery](#recover-a-turn-admission) against the actual Store.
+6. Drain an [Oban job queued by 2.3](#resume-jobs-queued-by-2-3) against a
+   restored approval. Redeliver it and verify the effect count stays the same.
+
 ### Emit explicit model finishes
 
 Supply `finish_reason: :stop` or `:tool_calls` when returning a complete
@@ -28,7 +52,12 @@ A model's `nil` or `:cancelled` finish now returns a failed run with
 `{:incomplete_response, finish}`. Read bounded diagnostics from
 `partial.pending_response` and qualified usage from `partial.usage`.
 `Models.Test` supplies complete finishes for strings and
-`{:tool_calls, calls}`. Add the finish to explicit responses in scripts.
+`{:tool_calls, calls}`. Change explicit tool-call responses in scripts.
+
+| 2.x script | 3.0 script |
+|---|---|
+| `Message.new_response([call])` | `Message.new_response([call], finish_reason: :tool_calls)` |
+
 [Buffered and streaming example](testing.md#script-explicit-model-finishes)
 
 Re-record cassettes that lack finish evidence. A replay supplies a new reply.
@@ -71,38 +100,56 @@ consumers and use `ExAgent.Event.strip_content/1` for exports. [Citation contrac
 
 Use `Server.chat/3` to await the result. For a recoverable idle-only admission,
 replace candidate uses of `Server.chat/3` with `idempotency_key:` by
-`Server.send_message/3` with `idempotency_key:` and `queue: false`. Drop the
-`:timeout` option from that submission. This mode preserves the earlier
+`Server.send_message/3` with `idempotency_key:` and `queue: false`. Remove
+`:timeout` from that submission. This mode preserves the earlier `chat`
+fingerprint.
 
-`chat` fingerprint. Retry with the original key, prompt and run options.
-The resend is subject to `:max_input_bytes`, including request options
-and any request ID. Use `Server.receipt/2` for a key-only lookup.
+Mint one key per logical turn. Call `Server.new_admission_key()` for 15 minutes
+or `Server.new_admission_key(60_000)` for one minute. The argument of `/1` is
+an integer TTL in milliseconds in `1..4_294_967_295`. Save the original
+`{expiry, nonce}` pair, input and run options before dispatch. If the host
+supplies a `:request_id`, save and reuse it too. When the option is omitted,
+the Server derives the request ID from the key.
 
-`chat` fingerprint. Retry with the original key, request ID, prompt and run
-options.
+```elixir
+alias ExAgent.Server
+
+key = Server.new_admission_key()
+# Save the key with the input before submitting.
+Server.send_message(server, prompt, idempotency_key: key, queue: false)
+```
 
 For every `send_message/3` and `steer/3` success, match
 `{:ok, %{request_id: request_id, run_id: run_id, status: :admitted}}`.
-Persist the key and request ID with the input for recoverable submissions. Handle
-`{:error, {:delivery_unconfirmed, request_id}}` for both a lost process reply
-and indeterminate Store admission. Look up the original key and follow the
-receipt's IDs. Existing snapshots and C7 records are
-readable. Include the new `admission:` rows of the existing table
-in PostgreSQL backup and restore. A custom atomic Store without turn admission
-support returns `{:error, {:unsupported, :turn_admission}}`. Jobs callers can
-query the destination receipt before reconciling an uncertain notice. Hand-built
-Jobs snapshots with no finish timestamp retain their previous unkeyed delivery.
+On `{:error, {:delivery_unconfirmed, request_id}}`, use `Server.receipt/2`
+with the original key. Follow both IDs from a found receipt. The receipt
+confirms admission, and the run may still need reconciliation. A resend uses
+the original key, input, mode and options and is subject to `:max_input_bytes`.
 
-Generate new client keys with `Server.new_admission_key/1`. The default retry
-window is 15 minutes and the default conversation capacity is 256 live keys.
-Count live Jobs notice keys alongside recent user keys. Jobs key expiries
-continue to use the original timestamps. Hand-built keys
-more than 4,381,367,295 milliseconds ahead of the admission clock return
-`{:error, :idempotency_expiry_out_of_range}` when creating a receipt. Use a
-shorter expiry for new submissions and keep the original key for retries.
-C7 uses the Store clock. A custom Store that implements turn admission must
-commit the watermark and pruning before confirming expiry. Existing receipt
-journals restore with their recorded expiries.
+- **Snapshot-only or no Store.** Receipts live in the current Server. A
+  snapshot can restore history even when `Server.receipt/2` now returns
+  `{:error, :receipt_not_durable}`. After owner loss, the same key can
+  produce the same request ID with a new run ID and execute the turn again.
+  Keep admission blocked until host or external evidence resolves the first
+  attempt. Apply the same rule to an earlier candidate's `:not_found` reply.
+- **Persisted continuations (C7).** Configure `:continuation` and keep the
+  same scoped atomic Store across owner replacement. Back up and restore its
+  `admission:` rows in PostgreSQL. An ETS Store must keep its table owner.
+  Only a retained Store can return an authoritative `:not_found` for a
+  live key. A prior submission can still be in flight. When you retry against
+  that Store, its atomic claim resolves the race. A custom atomic Store
+  without turn admission returns `{:error, {:unsupported, :turn_admission}}`.
+  Enabling C7 selects the continuation record as the restore source. Plan
+  the history transition separately for existing standalone snapshots.
+
+Count live Jobs notice keys alongside user keys within the default
+256-receipt capacity. Jobs keys retain their original expiries. Query the
+destination receipt before reconciling an uncertain notice. Hand-built Jobs
+snapshots with no finish timestamp retain unkeyed delivery. New receipts
+reject manual expiries over 4,381,367,295 milliseconds ahead of the admission
+clock with `{:error, :idempotency_expiry_out_of_range}`. C7 uses the Store
+clock. A custom Store must commit the watermark and pruning before confirming
+expiry. Existing journals restore with their recorded expiries.
 
 Follow `run_id` on the queued and cancellation events of all async turns, using
 the run ID from the admission receipt.
@@ -110,17 +157,20 @@ the run ID from the admission receipt.
 
 ### Job queries, retry measurements and Mix arguments
 
+| 2.x behavior or pattern | 3.0 adoption |
+|---|---|
+| A live `Jobs.wait/3` suppressed the configured notice. | The waiter receives the result and the notice still fires. Omit `:notify` or pass `notify: nil` for query-only delivery. For durable jobs, omit `server/2` or return `nil` for that job. |
+| `jobs = Jobs.list(jobs_server)` | Match `{:ok, jobs}` and handle `{:error, :unavailable}`. |
+
+A configured notice can start a chat turn even after another consumer has
+read the result with `wait/3` or `wait_job`.
+
 - In `Jobs.tools/2` replace `max_wait: 30` with `max_wait_seconds: 30`. For
   applications using an earlier 3.0 candidate, apply the same change to
   `Jobs.Durable.tools/2` and switch from `Durable.job_status/2` and
   `Durable.wait_job/3` to `Durable.status/2` and `Durable.wait/3`. Keep the
   millisecond timeout in direct Elixir calls and the `seconds` argument to the
   model's `wait_job` tool.
-- Waiting and notice delivery are independent. To collect results only by
-  querying, omit `:notify` or pass `notify: nil` to the volatile submitter.
-  For durable jobs, omit `server/2` or have it return `nil` for that job.
-  A configured notice can start a chat turn even after another consumer has
-  read the result with `wait/3` or `wait_job`.
 - Both backends return `{:ok, %ExAgent.Jobs.Job{}}` from `status/2` and
   `wait/3`. Existing map patterns and dot access still work. Replace
   `job[:status]` with `job.status`. Match
@@ -260,10 +310,24 @@ ExAgent.Store.list_agent_headers(store, limit: 10)
 Use keyword options. An option map from an earlier 3.0 candidate raises
 `ArgumentError` before querying the Repo. An invalid cursor returns
 `{:error, :invalid_scan}`.
-After migrating, run `Mix.Tasks.Exagent.Doctor.run(["--json", "--check-store"])`
-in the running Mix application with the same table configured. It checks
-column read access, including the version 2 projection. Use the host
-conversation inventory for continuation-backed chats.
+Set `:exagent_doctor` in the host application config. Pass the Store
+descriptor used by the host, including its Repo and table.
+
+```elixir
+config :my_app, :exagent_doctor,
+  store: {ExAgent.Store.Postgres, {MyApp.Repo, table: "my_snapshots"}}
+```
+
+Run this from the host project with the Repo started by the application.
+Use `--model test` for the offline schema probe.
+
+```bash
+mix run -e 'Mix.Tasks.Exagent.Doctor.run(["--json", "--check-store", "--model", "test"])'
+```
+
+Check for `store.postgres` with status `ok`. Doctor checks column read access,
+including the version 2 projection. Use the host conversation inventory for
+continuation-backed chats.
 
 ### Optional PostgreSQL segments
 
@@ -284,9 +348,9 @@ end
 Set `store: {ExAgent.Store.Postgres, {MyApp.Repo, table: @table, segments: true}}`
 on every owner and reader of the table. For durable Jobs, apply version 3
 to `exagent_snapshots` and pass `segments: true` to
-`use ExAgent.Jobs.Durable`. In the running application configure Doctor with
-the same Store descriptor and run
-`Mix.Tasks.Exagent.Doctor.run(["--json", "--check-store"])`.
+`use ExAgent.Jobs.Durable`. Put the segmented descriptor in the host's
+`:exagent_doctor` configuration and repeat the
+[Doctor probe](#postgresql-snapshot-headers).
 
 Doctor checks `segment_parent text`, `segment_refs bigint[]`,
 `segment_digest bytea` and the validated cascading foreign key to the
@@ -350,8 +414,9 @@ their contents. Upgrade readers before storing the new `job_notice_v1` part.
 
 Hosts that copied the earlier LiveView or Oban macros can migrate their
 authorization and presentation logic to the generated chat and resume worker.
-Keep pending decisions on their original scoped Store and bindings. Standalone
-jobs can keep using `job_dispatch.ex`. See [Framework integrations](recipes/framework-integrations.md).
+Keep pending decisions on their original scoped Store and bindings. For
+standalone jobs, [port the copied dispatcher](#resume-jobs-queued-by-2-3).
+[Framework integrations](recipes/framework-integrations.md)
 
 The host owns the files the generator writes. If you generated the chat with a
 3.0 pre-release, compare `ChatLive.Show` and its tests with fresh output from
@@ -393,6 +458,43 @@ emitter, conversation and request ID. Keep the form blocked while the outcome
 is unconfirmed. For a Jobs notice use its notification key to recover the same
 receipt. Port the lost-reply, expired-receipt and duplicate-job tests.
 
+### Resume jobs queued by 2.3
+
+Keep the copied Oban worker's module name and argument shape. A job stored
+with `%{"reference" => id}` still calls that worker with the same ID.
+Resolve the trusted agent, scoped Store, continuation config and run options
+from the ID through the existing host authorization.
+
+The 2.3 dispatcher read `record["record_id"]` and `record["revision"]`.
+In 3.0, replace that branch in your copy of `job_dispatch.ex` with the fields
+from `Continuation.get/2`. The old `:record` pattern misses an approved
+view. A worker with a recovery fallback can report `:host_recovery_required`.
+
+```elixir
+alias ExAgent.Continuation
+
+case Continuation.get(config.store, config.id) do
+  {:ok, %{status: status, id: id, record_id: record_id, revision: revision}}
+  when status in [:approved, :ready] ->
+    reference = %{id: id, record_id: record_id, revision: revision}
+    ExAgent.resume(agent, reference, Keyword.put(run_opts, :continuation, config))
+
+  other ->
+    dispatch_other.(other)
+end
+```
+
+`dispatch_other` handles the remaining statuses and read errors. For copied
+pending and terminal branches, also read top-level `:record_id` and
+`:revision` when returning that metadata. Leave pending approvals waiting.
+Acknowledge redelivery after a terminal state. Keep the worker's attempt
+and reconciliation logic for claimed, executing or uncertain records.
+
+Use the original definition and policy bindings on resume. Rehearse with a
+copy of the original Oban row and continuation record. Verify the job
+completes with the same record and run IDs. Redeliver it and check that the
+effect count stays the same.
+
 ### Handle process and MCP acknowledgements
 
 Replace exit handlers for `Server.attach/2`, `Server.detach/2`, `MCP.Client.tools/1`,
@@ -422,11 +524,19 @@ finch: pool)` for HTTP. The transport worker's functions are internal.
 Discover MCP tools with `MCP.Client.tools/1`. An advertised object
 `outputSchema` is imported as `Tool.result_schema`. A successful call
 returns `{:ok, map}`. Update callers that decoded the accompanying text
-as JSON. For direct calls on stdio or sessionful HTTP, read the catalogue
-first. Stateless HTTP resolves tool metadata before the direct call.
+as JSON or parsed a text label.
+
+| 2.x result pattern | 3.0 result pattern for a tool with an object schema |
+|---|---|
+| `{:ok, stock_text}`, with text like `"stock: 17"`. | `{:ok, %{"stock" => available}}` |
+
+For direct calls on stdio or sessionful HTTP, read the catalogue first.
+Stateless HTTP resolves tool metadata before the direct call. Echo and
+other text-only tools still return text.
 
 Handle `{:tool_error, notice}` for a complete, correlated success with
-missing or invalid structured data. The notice omits the rejected data.
+missing or invalid structured data. The notice confirms execution and
+omits the rejected data. Route it as a tool error.
 Missing acknowledgements still require reconciliation. New C7 bindings
 include the imported schema. Older MCP approvals use their original text
 or image projection when the endpoint identity and tool definition match.
@@ -642,9 +752,14 @@ direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
 
 ### Evaluation reviewers
 
-`Eval.Report.format/1` now omits evaluator reasons and uses portable
-error diagnostics. Use `Eval.Report.format(report, include_content: true)`
-to restore the detailed text when the output can contain review content.
+By default, text and map reports retain case labels and omit evaluator
+reasons. Update CI readers that depended on that detail. Opt in only for an
+output that can contain review content.
+
+| Previous CI use | 3.0 adoption |
+|---|---|
+| Read evaluator reasons from `Eval.Report.format(report)`. | Use `Eval.Report.format(report, include_content: true)` for detailed text. |
+| Export evaluator reasons with CI results. | Match `{:ok, map}` from `Eval.Report.to_map(report, include_content: true)`. Use `Eval.Report.from_map(Jason.decode!(json))` when reading the exported JSON. |
 
 Update scripted Eval reviewers to put their reasoning first and finish with
 `VERDICT: PASS` or `VERDICT: FAIL` on its own line. Existing label-first
@@ -805,6 +920,7 @@ end)
 
 | 2.x | 3.0 |
 |---|---|
+| `{:ok, request_id} = Server.send_message(server, prompt)` | Match `{:ok, %{request_id: request_id, run_id: run_id}}`. Match both IDs on the root Event v2 terminal in the same namespace and conversation. |
 | `{:delta, text}` | `{:text_delta, %{step: step, text: text}}`; thinking is `{:thinking_delta, _}`. |
 | The terminal followed the deltas | Lifecycle elements come before it: `:run_started`, `:run_step_started`, `:model_response`, `:tool_call_started`, `:tool_call_finished`, `:approval_requested` and `:run_step_finished` (`outcome`). Find the terminal by its type. |
 | `Server.stream(server, prompt, opts)` | `Server.send_message(server, prompt, [stream_text: true] ++ opts)` and the `:text_delta` events. It queues behind an active run or a pending continuation instead of returning `:busy` or `:continuation_pending`. |

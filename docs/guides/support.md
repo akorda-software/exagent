@@ -9,7 +9,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 
 | Capability | Configuration | Boundary |
 |---|---|---|
-| Retry a conversation turn | `idempotency_key:` on `Server.send_message/3` or `Server.steer/3` and `Server.receipt/2` | Chat submissions and Jobs notices share the receipt window. C7 persists intent before dispatch and confirms expiry before responding. [Receipt example](runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply) |
+| Retry a conversation turn | `idempotency_key:` on `Server.send_message/3` or `Server.steer/3` and `Server.receipt/2` | Chat and Jobs notices share the receipt window. Recovery after a Server restart requires C7 and a retained atomic Store. [Receipt example](runtime-and-events.md#recover-a-turn-admission-after-losing-the-reply) |
 | Offline capacity measurements | Run `test/support/load_probe.exs` in the source checkout | Server, stream, long runs, Frame3, ETS, MCP and event sinks. [Load measurements](observability.md#offline-load-measurements) |
 | Portable public values | Model settings, messages, snapshots, event export and Eval reports | Run admission and the history reader validate message fields and unique JSON keys. Text and map reports omit evaluator reasons by default. [Migration](migration.md#evaluation-reviewers) |
 | Online evaluation | `Eval.Online.offer/3` and an acknowledged terminal | Versioned result and OTLP delivery signals share an evaluation ID. Durable collectors claim export once per job. [Evaluation guide](testing.md#sample-confirmed-terminals) |

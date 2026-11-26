@@ -11,17 +11,17 @@ defmodule ExAgent.Server.Admission do
   def blank, do: %{"version" => 1, "floor" => 0, "entries" => %{}}
   def default_limit, do: @max_entries
 
-  def new_key(ttl) do
-    Options.check!(
-      is_integer(ttl) and ttl in 1..@max_key_ttl,
-      "Server",
-      :ttl_ms,
-      "1..4294967295 milliseconds"
-    )
-
-    {System.system_time(:millisecond) + ttl,
+  def new_key(ttl_ms) when is_integer(ttl_ms) and ttl_ms in 1..@max_key_ttl do
+    {System.system_time(:millisecond) + ttl_ms,
      Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)}
   end
+
+  def new_key(_),
+    do:
+      raise(
+        ArgumentError,
+        "Server.new_admission_key/1 expects an integer TTL in 1..#{@max_key_ttl} milliseconds"
+      )
 
   def job_key(identity, timestamp) do
     {:ok, digest} = Record.digest(identity)
