@@ -125,8 +125,10 @@ and root lineage. `include_draft: true` provides both channels at the history
 page's cursor, including deltas evicted from the event buffer. Each channel has
 its own 1 MiB limit during live delivery and recovery.
 Structured output, an output guardrail or any output validator sets the flag
-for the whole root run. Both readers see progress during validation
-and retries, then see the accepted value on success. A remount restores
+for the whole root run. Use `Guardrail.stream/3` to show reviewed answer and
+narration while the final guard still controls delivery. Both readers see
+progress until a reviewed draft appears or the accepted value arrives.
+A remount restores
 retained accepted rows from the conversation snapshot. Protected assistant
 rows without acceptance evidence stay hidden.
 

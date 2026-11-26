@@ -858,8 +858,9 @@ defmodule ExAgent.Continuation.Transition do
 
   defp reduce(r, "finish", p, now) do
     with :ok <- worker(r, p, ~w(snapshot progress), now),
-         :ok <- no_running(r),
          true <- is_map(p["progress"]),
+         {:ok, r} <- GuardrailEvidence.settle_stream(r, p["progress"]),
+         :ok <- no_running(r),
          {:ok, state} <- GuardrailEvidence.finish_state(r, p["progress"], p["snapshot"]) do
       r =
         r

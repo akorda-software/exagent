@@ -654,6 +654,13 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   un evento v2 y telemetría con nombre y etapa. El código de diagnóstico solo
   se conserva en el error y, en C7, en el veredicto acotado del diario.
   Las llamadas ya despachadas conservan el acuse de su efecto.
+- `Guardrail.stream/3` retiene ventanas de respuesta y narración. Ambas
+  comparten la cota de bytes y el plazo desde el primer delta. El run
+  comprueba al alcanzar un límite o recibir el terminal. Puede revisar la
+  ventana mientras la siguiente lectura espera datos. Corta el enumerable
+  y cancela la petición si hay un veto. Los cassettes reciben texto ya
+  revisado. La captura de contenido de intentos de modelo queda suprimida
+  bajo este guard y se mantienen las métricas y el estado del intento.
 - Una sola proyección del retorno guardado oculta el valor antes del veredicto
   de tool y tras un veto o un veredicto sin confirmar. Mantiene identidad, estado
   y uso disponible en parciales, eventos y trazas. `content_withheld` distingue
@@ -1143,8 +1150,9 @@ límite de payload del run y de la caché del dueño. Si falla, la fila queda oc
 La revisión local cambia al reemplazar el prefijo, reiniciar, resetear o
 publicar una fila al confirmar un snapshot antes fallido. Toda salida
 estructurada, un guardrail de salida o un validador activa
-`output_guarded?`. La vista muestra progreso hasta el éxito y después
-presenta el valor aceptado. La cancelación del run raíz limpia el borrador,
+`output_guarded?`. La vista permite deltas marcados `stream_checked?` y
+restaura el borrador revisado desde la página del dueño. Presenta progreso
+hasta que hay texto revisado o un valor final aceptado. La cancelación del run raíz limpia el borrador,
 el progreso y refresca la vista. El chat consulta `turns/2` y cancela cada
 turno por su ID reservado. El hook guarda una referencia cifrada del último
 intento de cancelación en la pestaña. Al remontar lee el recibo, los eventos
@@ -1816,7 +1824,7 @@ reglas de cada destino a su referencia `:policy`. Por defecto usa la
 referencia de la continuación raíz incluso en destinos anidados.
 El host versiona el código y los datos de
 los checks. La ruta del destino identifica su política en el catálogo.
-El binding de una fase combina sus reglas con las de tool y salida de
+El binding de una fase combina sus reglas con las de stream, tool y salida de
 las fases previas. Cada certificado se valida contra la fase de su
 petición. Los destinos sin reglas conservan el binding anterior.
 El catálogo activo con una política distinta devuelve
@@ -1837,6 +1845,13 @@ retiene sus filas. La aceptación puede añadir la fila del resultado en el
 mismo CAS. El lector mantiene los Frame3 existentes sin los campos nuevos.
 Un Server que abre un registro terminal usa el modelo guardado del
 origen. Las políticas de los destinos se sellan en el siguiente run.
+
+La regla de stream liga también los dos límites a la política. Si la
+ventana veta, el CAS `finish` confirma la parada del intent de modelo y
+guarda un certificado con digest, el uso cualificado y el prefijo
+aceptado. Valida el dueño, cursor, petición y política. La falta de un
+terminal del proveedor deja el coste desconocido. La pérdida del dueño
+antes del CAS sigue el camino de incertidumbre y conciliación de modelo.
 
 *Precarga de memoria.* Los nuevos Frame3 de agente guardan `memory_preload`
 con versión y huella, incluso con la política vacía. La huella liga el origen y
@@ -3035,6 +3050,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
   ráfagas y toma la hora de llegada al Store. Las pruebas fuerzan
   un lock en disputa y el vencimiento tras adquirirlo.
   [Mediciones](../guides/observability.md#continuation-lease-renewals)
+
+### 2026-11-26 — Ventanas de retención para el guardrail de stream (ola 25, propuesta 4)
+
+- **Problema.** La revisión final permitía que los deltas llegaran a
+  consumidores de eventos antes del veredicto. El chat con guard de salida
+  ocultaba todo el borrador.
+- **Decisión.** Añadir `:stream` con una ventana acotada de texto y
+  narración. Publicar tras el check y marcar los deltas que la vista puede
+  mostrar. Una divergencia del terminal se vuelve a revisar antes de
+  cassettes, OTel e historial. El veto corta la petición y cierra su intent
+  con uso cualificado. El guard de salida gobierna la entrega final.
+- **Alternativas.** La revisión por delta deja el contexto sujeto a la
+  fragmentación del proveedor. Esperar la respuesta completa impide mostrar
+  progreso y alarga la retención. Las ventanas disjuntas acotan ambos costes.
+- **Impacto y migración.** Opt-in. Frame3 añade límites a las reglas de
+  stream y una variante de cierre. Los lectores nuevos aceptan inventarios
+  anteriores. Actualizar los lectores antes de habilitar la etapa.
+  [Migración](../guides/migration.md#enable-reviewed-stream-drafts)
+- **Evidencia.** Tests con fragmentos UTF-8, narración, corte en un socket
+  local, cassettes, OTel opt-in, reanudación en ETS y PostgreSQL privado,
+  goldens del generador y remount en LiveView.
 
 ### 2026-11-26 — Niveles de estabilidad de la API (ola 25, punto 2)
 

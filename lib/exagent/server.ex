@@ -587,8 +587,8 @@ defmodule ExAgent.Server do
   `:projection` defaults to `:messages`. With `:visible_text` each item is
   display text, nil (hidden) or `:omitted`. Structured output, an output
   guardrail, an output validator or a handoff catalog sets the page's
-  `:output_guarded?` flag. Display only successful final output for these agents
-  and suppress provisional text from both live and replayed events. The owner retains
+  `:output_guarded?` flag. Display successful final output and provisional
+  deltas marked `:stream_checked?` for these agents. The owner retains
   these values up to `:max_history_bytes` in UTF-8 bytes, evicting oldest first,
   and includes them in the same checkpoint as the conversation when a Store is set.
   The continuation writer can omit these values to fit its checkpoint limits.
@@ -601,10 +601,12 @@ defmodule ExAgent.Server do
   The `:chat` projection also returns `{:job_notice, %ExAgent.Message.Part.JobNotice{}}`
   for host activity. The page reports the owner, event cursor and status at the same instant.
   With `include_draft: true`, it also returns `:active_run_id`, `:draft`,
-  `:commentary` and `:draft_limit` for rebuilding a streaming view at that cursor.
+  `:commentary`, `:stream_checked?` and `:draft_limit` for rebuilding a streaming view.
   The drafts contain the active root run's answer and narration respectively,
-  including deltas evicted from the event buffer. Both are `nil` outside an active
-  run, with guarded output or with replay disabled. Each channel has a 1 MiB
+  including deltas evicted from the event buffer. For guarded output the draft
+  includes only deltas passed by a stream guard. The flag identifies a
+  reviewed draft. Both channels are `nil` outside an active run or with
+  replay disabled. Each channel has a 1 MiB
   byte limit and becomes `:omitted` on overflow. The page also reports
   `:checkpoint_pending?` when a mutation must wait for a confirmed save.
   """
@@ -2081,6 +2083,7 @@ defmodule ExAgent.Server do
           progress: partial,
           draft: %Draft{},
           commentary: %Draft{},
+          stream_checked?: false,
           base_usage: base_usage,
           observation: operation,
           observability: config
@@ -3519,18 +3522,24 @@ defmodule ExAgent.Server do
   defp draft_policy(_state, _type, payload), do: payload
 
   defp remember_draft(
-         %{output_guarded?: false, event_buffer: buffer, current: %{run_id: id} = current} = state,
+         %{event_buffer: buffer, current: %{run_id: id} = current} = state,
          %Event{
            type: type,
            run_id: id,
            root_run_id: id,
            parent_run_id: nil,
-           payload: %{text: text}
+           payload: %{text: text} = payload
          }
        )
        when type in [:text_delta, :commentary_delta] and not is_nil(buffer) and is_binary(text) do
-    field = if type == :text_delta, do: :draft, else: :commentary
-    %{state | current: Map.update!(current, field, &Draft.append(&1, text))}
+    if Draft.visible?(state.output_guarded?, payload) do
+      field = if type == :text_delta, do: :draft, else: :commentary
+      current = Map.update!(current, field, &Draft.append(&1, text))
+      checked? = current.stream_checked? or payload[:stream_checked?] === true
+      %{state | current: %{current | stream_checked?: checked?}}
+    else
+      state
+    end
   end
 
   defp remember_draft(state, _event), do: state

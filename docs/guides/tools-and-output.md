@@ -711,6 +711,7 @@ agent = ExAgent.new(model: model, tools: [pay], capabilities: [limit])
 | Constructor | Value passed to the check | When it runs |
 |---|---|---|
 | `Guardrail.input/2` | New user's normalized text or multipart content | Once per logical run, before the first model request. An input trip spends zero model requests. |
+| `Guardrail.stream/3` | A window with `text` and `commentary` strings | During each model request, before publishing either channel. Buffered and terminal-only text uses the same byte limit. |
 | `Guardrail.output/2` | Final text, struct or output-function value | After schema checks, output validators and the output function have accepted the candidate. A trip fails delivery without a retry. |
 | `Guardrail.tool_input/2` | Function `ToolCall` with decoded arguments | After preparation and schema checks. Live runs check before approval and again after an edit. Root C7 runs check the approved arguments, including any edit, before the dispatch intent. |
 | `Guardrail.tool_output/2` | Confirmed `ToolReturn` | After the tool and its after-hooks, before another model request. The effect stays confirmed. |
@@ -753,22 +754,60 @@ can complete. A dispatch still waiting for the batch owner's grant when the
 trip closes admission receives a `:not_executed` return. A trip suppresses
 subsequent model requests.
 
-Root agent continuations support all four stages. The input check runs before
+Root agent continuations support all five stages. The input check runs before
 the record opens, once per logical run. The binding uses the configured
-`:policy` reference and the ordered stage and name of each rule.
+`:policy` reference, the ordered stages and names, and each stream rule's limits.
 The host versions the policy when its code or settings change.
 Tool output refusals retain the effect receipt and deliver only a fixed notice.
 A rejected final value has no accepted chat row.
 [C7 policy binding](durability-and-approvals.md#bind-guardrails-to-a-continuation)
 
 Persisted handoffs certify the destination's input decision and continue
-applying the earlier tool and output checks. Frame3 delegated agents refuse
-all four stages with boundary `:agent_continuation_delegate`. Tool guardrails
+applying the earlier stream, tool and output checks. Frame3 delegated agents refuse
+guardrails with boundary `:agent_continuation_delegate`. Tool guardrails
 with durable delegation or custom rehydration use the boundaries
 `:agent_continuation_delegation` and `:agent_continuation_rehydrate_tools`.
 Composition and Flow certify both tool stages through the call journal.
-Their input and final output policies return the same tuple with boundary
+Their input, stream and final output policies return the same tuple with boundary
 `:composition`.
+
+### Review stream windows before publication
+
+```elixir
+alias ExAgent.Guardrail
+
+review = Guardrail.stream("preview", fn %{text: text, commentary: commentary} ->
+  if String.contains?(text, "[internal]") or String.contains?(commentary, "[internal]") do
+    {:tripwire, "internal_marker"}
+  else
+    :ok
+  end
+end, max_bytes: 1024, max_ms: 50)
+
+agent = ExAgent.new(model: %ExAgent.Models.Test{label: "Ready"}, capabilities: [review])
+{:result, %{output: "Ready"}} =
+  agent |> ExAgent.run_stream("Continue") |> Enum.at(-1)
+```
+
+The window holds both UTF-8 channels in their original phases. Limits default
+to 1024 bytes combined and 50 milliseconds from the first retained text.
+Set `:max_bytes` within 4–65,536 or `:max_ms` within 1–1000.
+The smallest configured limits apply to all stream checks in declaration
+order. The runtime also reviews the final short window. It splits oversized
+deltas at codepoint boundaries and checks different terminal text before
+publishing it. Buffered requests apply byte windows to the response in
+memory. Reasoning and tool arguments use their own channels and controls.
+
+Keep callbacks prompt and side-effect free. Time covers accumulation before
+review. Check execution, scheduling and consumer demand affect delivery
+time. Windows are disjoint, so a match rule sees only text within its
+window. Use `Guardrail.output/2` for policy on the whole delivered value.
+
+A tripwire stops the model stream and discards the current window.
+Previously released text remains provisional. Error and progress responses
+can retain that reviewed prefix. A missing provider terminal leaves cost
+unknown and preserves any observed usage as partial. Stream check failures
+use the fixed `:guardrail_check_failed` diagnostic.
 
 ## Keep tool results and loops in check
 

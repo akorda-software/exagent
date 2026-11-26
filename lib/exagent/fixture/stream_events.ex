@@ -3,6 +3,7 @@ defmodule ExAgent.Fixture.StreamEvents do
 
   alias ExAgent.{Model, Retention}
   alias ExAgent.Message.{Response, Usage}
+  alias ExAgent.Run.StreamGuard
   alias ExAgent.Tool.JSON
   require Model
 
@@ -21,12 +22,21 @@ defmodule ExAgent.Fixture.StreamEvents do
 
   def validate_terminal(_), do: {:error, :invalid_fixture}
 
-  def capture(state, event, policy) do
+  def capture(state, event, policy, guard \\ nil) do
     with :ok <- check_count(state.count + 1),
          {:ok, row, event} <- normalize(event) do
-      retain(%{state | count: state.count + 1}, redact(policy, row, event))
+      redacted = redact(policy, row, event)
+
+      with :ok <- review(guard, event, redacted) do
+        retain(%{state | count: state.count + 1}, redacted)
+      end
     end
   end
+
+  defp review(guard, event, {:ok, _row, replacement}),
+    do: StreamGuard.rewritten_event(guard, event, replacement)
+
+  defp review(_, _, _), do: :ok
 
   defp redact(:verbatim, row, event), do: {:ok, row, event}
   defp redact(:drop, _, _), do: :drop

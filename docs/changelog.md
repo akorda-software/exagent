@@ -28,6 +28,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- `Guardrail.stream/3` reviews provisional answer and commentary in byte- and
+  time-bounded windows. A veto stops model consumption and withholds the
+  rejected window from events, partial responses, OTel content and cassettes.
+  Root C7 records the guard policy and closes a confirmed veto with qualified
+  usage. The generated chat shows reviewed drafts while the final guard
+  continues to control delivery.
+  [Migration](guides/migration.md#enable-reviewed-stream-drafts)
+
 - **Bounded logical model labels.** The `model` metadata on logical request
   events uses the same 256-byte bound and `"other"` fallback as model attempts.
   [Migration](guides/migration.md#measure-model-attempts)

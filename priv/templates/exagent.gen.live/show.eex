@@ -345,6 +345,8 @@ defmodule <%= @web %>.ChatLive.Show do
 
   @impl true
   def render(assigns) do
+    assigns = assign(assigns, draft: ChatView.draft(assigns.view), commentary: ChatView.draft(assigns.view, :commentary))
+
     ~H"""
     <main>
       <h1>Chat</h1>
@@ -352,9 +354,9 @@ defmodule <%= @web %>.ChatLive.Show do
       <p :if={Phoenix.Flash.get(@flash, :info)} id="admission-status" role="status">{Phoenix.Flash.get(@flash, :info)}</p>
       <button :if={@view.before} id="older" phx-click="older">Load earlier messages</button>
       <div id="messages" phx-update="stream"><p :for={{id, row} <- @streams.messages} id={id} data-kind={row.kind}><strong :if={row.kind == :activity}>Activity · </strong>{row.text}</p></div>
-      <p :if={@view.guarded? and @view.status == :running} id="progress" role="status">Working…</p>
-      <p :if={ChatView.draft(@view, :commentary) != ""} id="commentary" role="status">{draft_text(ChatView.draft(@view, :commentary))}</p>
-      <p id="draft">{draft_text(ChatView.draft(@view))}</p>
+      <p :if={@view.guarded? and @view.status == :running and @draft == "" and @commentary == ""} id="progress" role="status">Working…</p>
+      <p :if={@commentary != ""} id="commentary" role="status">{draft_text(@commentary)}</p>
+      <p id="draft">{draft_text(@draft)}</p>
       <p :if={@view.blocked} id="conversation-blocked" role="status">Conversation blocked. {blocked_message(@view.blocked)}</p>
       <button :if={@view.blocked} type="button" phx-click="check-recovery">Check recovery</button>
       <ul :if={@view.turns != []} id="turns" aria-label="Current and queued turns">

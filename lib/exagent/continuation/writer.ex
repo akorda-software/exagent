@@ -1840,6 +1840,20 @@ defmodule ExAgent.Continuation.Writer do
   # Agent Frame3 keeps no batch resolution; Frame10/11 resolve batches in handle10.
   def handle_call({:tool_resolution, _, _, _, _}, _, s), do: {:reply, :ok, s}
 
+  def handle_call({:guardrail_failed, run, {:stream, cert}}, {owner, _}, %{owner: owner} = s) do
+    progress = s.record["execution"]["progress"]
+    frame = progress["runtime"]
+    terminal = %{"stream" => cert, "request_id" => run.model_request_id}
+
+    with {:ok, scope} <- ExecutionScope.export_tree(s.scope) do
+      frame = frame |> Map.put("cursor", "finish") |> Frame.with_scope(scope)
+      {reply, s} = close_guardrail(s, run, %{progress | "runtime" => frame}, terminal)
+      {:reply, reply, s}
+    else
+      {:error, reason} -> {:reply, {:error, reason}, s}
+    end
+  end
+
   def handle_call({:guardrail_failed, run, verdict}, {owner, _}, %{owner: owner} = s) do
     execution = s.record["execution"]
 
@@ -1860,20 +1874,8 @@ defmodule ExAgent.Continuation.Writer do
     if terminal && not Record.unresolved?(execution) &&
          ExAgent.Continuation.Deferral.count(execution) == 0 do
       with {:ok, progress} <- frame_progress(s, run, "finish") do
-        progress =
-          progress
-          |> Map.put("guardrail_terminal", terminal)
-          |> Budget.refund(elapsed(s))
-
-        history =
-          Enum.take(ExAgent.Run.Handoff.messages(run), ExAgent.Run.Handoff.origin_index(run))
-
-        snapshot = capture_snapshot(%{run | messages: history, handoff_history: nil}, s)
-
-        {reply, s} =
-          write(s, "finish", worker(s, %{"snapshot" => snapshot, "progress" => progress}))
-
-        {:reply, ok(reply), s}
+        {reply, s} = close_guardrail(s, run, progress, terminal)
+        {:reply, reply, s}
       else
         {:error, reason} -> {:reply, {:error, reason}, s}
       end
@@ -3408,6 +3410,18 @@ defmodule ExAgent.Continuation.Writer do
     else
       {:error, reason} -> {:error, reason, s}
     end
+  end
+
+  defp close_guardrail(s, run, progress, terminal) do
+    progress =
+      progress
+      |> Map.put("guardrail_terminal", terminal)
+      |> Budget.refund(elapsed(s))
+
+    history = Enum.take(ExAgent.Run.Handoff.messages(run), ExAgent.Run.Handoff.origin_index(run))
+    snapshot = capture_snapshot(%{run | messages: history, handoff_history: nil}, s)
+    {reply, s} = write(s, "finish", worker(s, %{"snapshot" => snapshot, "progress" => progress}))
+    {ok(reply), s}
   end
 
   defp frame_progress(s, run, cursor) do

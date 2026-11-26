@@ -242,7 +242,7 @@ defmodule ExAgent.Run.Capabilities do
   end
 
   @doc false
-  def check_guardrails(state, stage, value) do
+  def check_guardrails(state, stage, value, notify? \\ true) do
     Enum.reduce_while(state.guardrails, :ok, fn
       %{stage: ^stage, name: name, check: check}, :ok ->
         case call(check, value) do
@@ -257,17 +257,7 @@ defmodule ExAgent.Run.Capabilities do
 
           {:ok, {:tripwire, info}} when is_binary(info) or is_nil(info) ->
             if is_nil(info) or ExAgent.Guardrail.identifier?(info) do
-              data = %{name: name, stage: stage}
-
-              if state.tool_guardrail_stop, do: :atomics.put(state.tool_guardrail_stop, 1, 1)
-
-              ExAgent.Telemetry.execute(
-                [:guardrail, :tripped],
-                %{count: 1},
-                Map.merge(data, Map.take(state, [:run_id, :root_run_id, :attempt_id]))
-              )
-
-              ExAgent.Run.emit(state, :guardrail_tripped, data)
+              if notify?, do: report_tripwire(state, name, stage)
               {:halt, {:error, {:guardrail_tripped, name, stage, info}}}
             else
               {:halt, failed(ExAgent.Guardrail, stage, :invalid_return)}
@@ -280,6 +270,21 @@ defmodule ExAgent.Run.Capabilities do
       _, :ok ->
         {:cont, :ok}
     end)
+  end
+
+  @doc false
+  def report_tripwire(state, name, stage) do
+    data = %{name: name, stage: stage}
+
+    if state.tool_guardrail_stop, do: :atomics.put(state.tool_guardrail_stop, 1, 1)
+
+    ExAgent.Telemetry.execute(
+      [:guardrail, :tripped],
+      %{count: 1},
+      Map.merge(data, Map.take(state, [:run_id, :root_run_id, :attempt_id]))
+    )
+
+    ExAgent.Run.emit(state, :guardrail_tripped, data)
   end
 
   # -------------------------------------------------------------------------

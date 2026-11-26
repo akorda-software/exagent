@@ -321,9 +321,10 @@ defmodule ExAgent.Event do
   of the run it starts. For job activity this is a map with type
   `"job_notice"`, job ID, terminal status and tool name. A value that cannot be projected to JSON becomes
   `%{serialization_error: true}`.
-  Server `:text_delta` and `:commentary_delta` events also carry a boolean
-  `payload.output_guarded?` sampled at publication. A browser-facing replay
-  uses this flag to keep earlier guarded drafts private after a policy change.
+  Server `:text_delta` and `:commentary_delta` events carry
+  `payload.output_guarded?` sampled at publication. A delta released by a
+  stream guard also carries `payload.stream_checked?: true`. A browser-facing
+  replay can show those reviewed drafts while final delivery is gated.
   """
   @spec payload(atom(), map()) :: map()
   def payload(:run_started, %{prompt: %ExAgent.Message.Part.JobNotice{} = notice} = data) do
@@ -348,8 +349,15 @@ defmodule ExAgent.Event do
   def payload(:context_compacted, data),
     do: Map.take(data, [:reason, :estimated_tokens_saved, :step])
 
-  def payload(type, data) when type in [:text_delta, :commentary_delta, :thinking_delta],
-    do: Map.take(data, [:step, :text])
+  def payload(type, data) when type in [:text_delta, :commentary_delta] do
+    payload = Map.take(data, [:step, :text])
+
+    if data[:stream_checked?] === true,
+      do: Map.put(payload, :stream_checked?, true),
+      else: payload
+  end
+
+  def payload(:thinking_delta, data), do: Map.take(data, [:step, :text])
 
   def payload(:tool_call_delta, data), do: Map.take(data, [:step, :index, :tool, :fragment])
 

@@ -761,9 +761,9 @@ defmodule ExAgent.Observability.OpenTelemetry do
   def model_result(_, _, _), do: :ok
 
   @doc false
-  def attempt_result(nil, _model, _response, _usage), do: :ok
+  def attempt_result(nil, _model, _response, _usage, _content?), do: :ok
 
-  def attempt_result(operation, model, response, usage) do
+  def attempt_result(operation, model, response, usage, content?) do
     safely(:attempt_result, :ok, fn ->
       accounting = UsageCoverage.project(usage)
 
@@ -775,7 +775,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
         |> Map.merge(accounting_attributes(accounting, :confirmed))
       )
 
-      if response, do: attempt_response(operation, response)
+      if response, do: attempt_response(operation, response, content?)
     end)
   end
 
@@ -993,10 +993,10 @@ defmodule ExAgent.Observability.OpenTelemetry do
     content(operation, :output_messages, response_messages(response))
   end
 
-  defp attempt_response(%Operation{context: %{config: config}} = operation, response) do
+  defp attempt_response(%Operation{context: %{config: config}} = operation, response, content?) do
     attributes(operation, response_attributes(response))
 
-    if config.content do
+    if content? and config.content do
       # Provider replies enter this span before the run's retention boundary.
       case Retention.check(response.parts, config.max_content_input_bytes, :response) do
         :ok -> content(operation, :output_messages, response_messages(response))

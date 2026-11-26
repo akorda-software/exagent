@@ -788,8 +788,10 @@ A cursor from another owner, ahead of the head or behind the retention floor
 returns `{:error, {:cursor_expired, current}}`. Read
 `Server.history_page(server, projection: :chat, include_draft: true)`.
 Apply it and acknowledge the outstanding notice with the page's
-`event_cursor`. The snapshot includes the active root's unguarded answer and
-narration, even when some deltas have expired. Each provisional channel
+`event_cursor`. The snapshot includes the active root's visible answer and
+narration, even when some deltas have expired. For guarded output, only
+deltas marked `stream_checked?: true` are visible in the draft. The final
+guard controls the accepted transcript. Each provisional channel
 becomes `:omitted` after 1 MiB. The
 page recovers the visible transcript and current owner status. An idle owner
 can follow a failed turn with an expired terminal. Event replay can recover

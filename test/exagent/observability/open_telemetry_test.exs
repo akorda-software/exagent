@@ -1959,6 +1959,35 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert_received {:dropped, :input_messages}
   end
 
+  test "opt-in content does not expose a withheld terminal on a Fallback attempt", %{
+    tracer: tracer
+  } do
+    tracing =
+      OpenTelemetry.new(tracer: tracer, content: true, redact: fn _, value -> {:ok, value} end)
+
+    rule =
+      ExAgent.Guardrail.stream("secret", fn
+        %{text: @secret} -> {:tripwire, nil}
+        _ -> :ok
+      end)
+
+    script = fn _, _ ->
+      TestModel.stream([text_delta: "reviewed"], {:finish, response(@secret, 4, 2)})
+    end
+
+    model = %Fallback{models: [%TestModel{script: [script]}]}
+    agent = ExAgent.new(model: model, capabilities: [rule], observability: tracing)
+    events = agent |> ExAgent.run_stream("safe prompt") |> Enum.to_list()
+
+    assert {:error, %RunError{reason: {:guardrail_tripped, "secret", :stream, nil}}} =
+             List.last(events)
+
+    refute inspect(events) =~ @secret
+    spans = collect(3)
+    assert [_] = kind(spans, :model)
+    refute inspect(spans) =~ @secret
+  end
+
   test "content capture receives only accepted tool returns", %{tracing: tracing} do
     owner = self()
     private = "synthetic_guarded_tool_return"

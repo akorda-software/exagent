@@ -192,12 +192,19 @@ defmodule ExAgent.Models.ReqLLMStream do
 
   defp next(state) do
     %{ref: ref, guardian: guardian, monitor: monitor} = state
+    cancel_ref = ExAgent.Run.StreamGuard.pull_ref()
 
     if state.first,
       do: send(guardian, {ref, :start}),
       else: send(state.worker, {ref, :demand})
 
     receive do
+      {^cancel_ref, :close} when is_reference(cancel_ref) ->
+        # The guard's pull is waiting on the stock bridge. Return control to
+        # the enumerable so its usual cleanup can close the HTTP request.
+        send(self(), {cancel_ref, :close})
+        {[error(:cancelled)], %{state | done: true}}
+
       {^ref, :delta, event} ->
         {[event], %{state | first: false}}
 

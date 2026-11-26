@@ -304,9 +304,9 @@ Writer also checks the step cursor, earlier effects and worker drain.
 ### Bind guardrails to a continuation
 
 Put pure decision functions in each agent's `:capabilities`. C7 binds the
-origin's tool and output guards to the continuation's `:policy` ID and
-version and the ordered guardrail stages and names. A destination's rules
-use its `Handoff.new/1` policy reference when supplied. Tool and output
+origin's stream, tool and output guards to the continuation's `:policy` ID and
+version, ordered guardrail stages and names, and stream limits. A destination's rules
+use its `Handoff.new/1` policy reference when supplied. Stream, tool and output
 checks from earlier phases still apply in order. Give changed callback
 code or captured settings a new policy version. Resume a pending run
 with the definitions and policies that created it. A mismatch returns
@@ -366,6 +366,14 @@ The snapshot retains the previously accepted history and the journal
 retains the confirmed effects. If another effect is uncertain or deferred,
 resolve it before the failed run can close. A lost `finish` acknowledgement
 can be recovered by retrying that exact checkpoint.
+
+A stream veto closes its owned model intent in the same `finish` CAS that
+saves the failed state and qualified usage. The record stores a certificate
+and preserves earlier confirmed tool effects. It keeps the prior accepted
+conversation history. The certificate contains a window hash and policy
+evidence. An interrupted run before that CAS follows the usual model
+reconciliation path. The application can still see reviewed text in live
+events up to the point of the veto.
 
 ### Recover a persisted handoff
 

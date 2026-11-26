@@ -7,6 +7,10 @@ defmodule ExAgent.Server.Draft do
 
   def max_bytes, do: @max_bytes
 
+  def visible?(_guarded?, %{stream_checked?: true}), do: true
+  def visible?(false, %{output_guarded?: false}), do: true
+  def visible?(_, _), do: false
+
   def append(:omitted, _text), do: :omitted
   def append(draft, <<>>), do: draft
 

@@ -83,6 +83,18 @@ defmodule ExAgent.ContinuationGuardrailTest do
     %{config: config(Store.scoped({Store.ETS, __MODULE__}, "c7-guardrails"))}
   end
 
+  test "stream policy survives approval and a veto settles only its own model intent", %{
+    config: c
+  } do
+    assert_stream_veto_after_resume(c)
+  end
+
+  @tag :postgres
+  test "PostgreSQL retains qualified usage and restores a stream veto", %{config: c} do
+    store = Store.scoped({Store.Postgres, ExAgent.TestRepo}, Run.new_id("stream-veto"))
+    assert_stream_veto_after_resume(%{c | store: store, durability: :durable})
+  end
+
   test "only the schema-valid edited arguments are checked and bound to the intent", %{config: c} do
     parent = self()
     tool = pay(parent)
@@ -1024,6 +1036,98 @@ defmodule ExAgent.ContinuationGuardrailTest do
 
     assert {:ok, %{output: "new answer"}} = Server.chat(server, "next")
     refute_received {:paid, _}
+  end
+
+  defp assert_stream_veto_after_resume(c) do
+    parent = self()
+    tool = pay(parent)
+    usage = %Message.Usage{input_tokens: 13, output_tokens: 5}
+    terminal = Message.new_response([%Part.Text{content: "never"}], finish_reason: :stop)
+
+    blocked =
+      TestModel.stream(
+        [
+          commentary_delta: "reviewed!",
+          usage: usage,
+          text_delta: "PRI",
+          text_delta: "VATE!!",
+          await: fn -> send(parent, :past_veto) end
+        ],
+        {:finish, terminal}
+      )
+
+    rule =
+      Guardrail.stream(
+        "windows",
+        fn
+          %{text: "PRIVATE!!"} -> {:tripwire, "private"}
+          _ -> :ok
+        end,
+        max_bytes: 9,
+        max_ms: 100
+      )
+
+    definition = agent(["published", call(4), blocked], [tool], [rule])
+    opts = server_options(c, definition)
+    server = start_supervised!({Server, opts}, id: :stream_chat)
+    assert {:ok, %{output: "published"}} = Server.chat(server, "first")
+    assert {:ok, %{status: :paused}} = Server.chat(server, "approve", permissions: @ask)
+    reference = review(c, :approve, tool)
+
+    change = %{rule | window: %{rule.window | max_bytes: 10}}
+
+    assert {:error, %RunError{reason: :continuation_guardrail_policy_changed}} =
+             ExAgent.resume(%{definition | capabilities: [change]}, reference,
+               continuation: c,
+               permissions: @ask,
+               stream_text: true
+             )
+
+    refute_received {:paid, _}
+
+    assert {:error,
+            %RunError{
+              reason: {:guardrail_tripped, "windows", :stream, "private"},
+              partial: partial
+            }} =
+             Server.resume(server, reference, stream_text: true)
+
+    assert_received {:paid, _}
+    refute_received {:paid, _}
+    refute_received :past_veto
+    refute inspect(partial) =~ "PRIVATE!!"
+    assert partial.usage_status == :partial
+    assert partial.cost_status == :unknown
+    assert %{input_tokens: 13, output_tokens: 5} = Message.Usage.known_measurements(partial.usage)
+
+    record = load(c)
+    assert record["execution"]["state"] == "failed"
+    assert [["stream", "windows", 9, 100]] = frame(record)["guardrail_policy"]["rules"]
+
+    assert %{"stream" => %{"stage" => "stream", "decision" => "tripwire"}, "request_id" => id} =
+             terminal(record)
+
+    assert {_, %{"state" => "confirmed", "outcome" => %{"status" => "failed"}}} =
+             Enum.find(record["execution"]["effects"], fn {_, effect} ->
+               effect["intent"]["kind"] == "model" and effect["intent"]["call_id"] == id
+             end)
+
+    assert {:error, :invalid_record} =
+             record
+             |> put_in(
+               ~w(execution progress guardrail_terminal stream policy_hash),
+               String.duplicate("f", 64)
+             )
+             |> Record.validate(key(c))
+
+    refute Jason.encode!(record) =~ "PRIVATE!!"
+    stop_supervised!(:stream_chat)
+    server = start_supervised!({Server, opts}, id: :stream_chat)
+
+    assert {:ok, %{items: ["first", "published"]}} =
+             Server.history_page(server, projection: :chat)
+
+    assert {:ok, %{status: :failed}} = Server.continuation(server)
   end
 
   defp agent(script, tools, capabilities),

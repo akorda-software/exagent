@@ -61,6 +61,16 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   inline y segmentado. Cubre la interrupción del dueño y el acuse repetido.
   [Migración](../guides/migration.md#declare-tool-effects-and-recover-by-key)
 
+- **Guardrail de stream (ola 25, propuesta 4).** `:stream` revisa ventanas
+  de respuesta y narración acotadas por bytes y plazo. Un veto cancela la
+  petición y C7 confirma el fallo con uso cualificado. El borrador revisado
+  se conserva en el owner para lectores activos y remounts. Pruebas con
+  ReqLLM sobre loopback, cassettes, OTel, reanudación en ETS y PostgreSQL
+  privado e integración LiveView. Con 50 muestras de TestModel por grupo,
+  la mediana hasta el primer delta pasó de 38 a 55 µs al llenar la ventana
+  por bytes y a 50,47 ms con plazo de 50 ms y proveedor detenido.
+  [Migración](../guides/migration.md#enable-reviewed-stream-drafts)
+
 - **Suite de contrato para Stores propios (ola 24, punto 8).**
   `ExAgent.Store.ContractCase` verifica snapshots, namespaces, borrado,
   colisiones CAS y cabeceras con cursor según el descriptor.

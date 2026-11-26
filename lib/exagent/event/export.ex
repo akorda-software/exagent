@@ -12,8 +12,8 @@ defmodule ExAgent.Event.Export do
     run_handoff: [:step, :from, :to, :call_ref],
     guardrail_tripped: [:step, :name, :stage],
     context_compacted: [:step, :reason, :estimated_tokens_saved],
-    text_delta: [:step, :text],
-    commentary_delta: [:step, :text],
+    text_delta: [:step, :text, :stream_checked?],
+    commentary_delta: [:step, :text, :stream_checked?],
     thinking_delta: [:step, :text],
     tool_call_delta: [:step, :index, :tool, :fragment],
     output_partial: [:step, :output],
@@ -146,7 +146,8 @@ defmodule ExAgent.Event.Export do
   defp field(:cost_cents, value) when is_number(value) and value >= 0, do: value
 
   defp field(key, value)
-       when key in [:duration_measured, :transient, :content_withheld] and is_boolean(value),
+       when key in [:duration_measured, :transient, :content_withheld, :stream_checked?] and
+              is_boolean(value),
        do: value
 
   defp field(key, value) when key in [:first, :participant_id], do: participant_id(value)
@@ -160,7 +161,7 @@ defmodule ExAgent.Event.Export do
         args_source: ~w(model reviewer)a,
         outcome: ~w(continued retry paused succeeded failed)a,
         action: ~w(approve edit deny cancel)a,
-        stage: ~w(input output tool_input tool_output)a,
+        stage: ~w(input stream output tool_input tool_output)a,
         output_kind: ~w(text structured)a,
         output_mode: ~w(text tool native prompted)a,
         usage_status: ~w(complete partial unknown)a,

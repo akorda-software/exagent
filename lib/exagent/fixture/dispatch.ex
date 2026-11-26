@@ -5,6 +5,8 @@ defmodule ExAgent.Fixture.Dispatch do
   alias ExAgent.Fixture.{ResultReferences, StreamEvents}
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Models.Fallback
+  alias ExAgent.Run.StreamGuard
+  alias ExAgent.Run.StreamGuard.Rejection
   require Model
 
   def prepare(nil, _, _, _, _), do: nil
@@ -53,10 +55,13 @@ defmodule ExAgent.Fixture.Dispatch do
     dispatch = fn ->
       # Fallback owns its group timeout and preserves earlier provider errors.
       # Each actual leaf passes through this same boundary before its adapter.
-      if not is_struct(model, ExAgent.Models.Fallback) and
-           ExAgent.ExecutionScope.remaining_timeout(params.deadline, :infinity) == 0,
-         do: failure(kind, :deadline_exceeded, nil),
-         else: live.()
+      result =
+        if not is_struct(model, ExAgent.Models.Fallback) and
+             ExAgent.ExecutionScope.remaining_timeout(params.deadline, :infinity) == 0,
+           do: failure(kind, :deadline_exceeded, nil),
+           else: live.()
+
+      StreamGuard.filter(params.stream_guard, kind, result)
     end
 
     if ExAgent.Retention.executable?(messages) do
@@ -66,7 +71,7 @@ defmodule ExAgent.Fixture.Dispatch do
           plan -> plan
         end
 
-      apply_plan(plan, kind, model, dispatch, params.tool_call_deltas)
+      apply_plan(plan, kind, model, dispatch, params)
     else
       failure(kind, :omitted_payload_history, nil)
     end
@@ -77,22 +82,25 @@ defmodule ExAgent.Fixture.Dispatch do
   defp apply_plan({:invalid_request, error}, :stream, _, _, _), do: [{:error, error}]
   defp apply_plan({:miss, reason}, kind, _, _, _), do: failure(kind, reason, :fixture)
 
-  defp apply_plan({:replay, entry}, kind, model, _, tool_deltas?) do
+  defp apply_plan({:replay, entry}, kind, model, _, params) do
     {:ok, [response]} = Message.from_json(Jason.encode!([entry["response"]]))
     response = %{response | finish_reason: Model.normalize_finish(response.finish_reason)}
 
-    case {kind, entry} do
-      {:stream, %{"events" => rows}} ->
-        events = rows |> StreamEvents.replay() |> select_tool_deltas(tool_deltas?)
-        Stream.concat(events, [{:response, response, model}])
+    result =
+      case {kind, entry} do
+        {:stream, %{"events" => rows}} ->
+          events = rows |> StreamEvents.replay() |> select_tool_deltas(params.tool_call_deltas)
+          Stream.concat(events, [{:response, response, model}])
 
-      _ ->
-        deliver(kind, response, model)
-    end
+        _ ->
+          deliver(kind, response, model)
+      end
+
+    StreamGuard.filter(params.stream_guard, kind, result)
   end
 
-  defp apply_plan({:record, f, req, identity}, kind, model, live, tool_deltas?) do
-    record(kind, f, req, identity, guarded(kind, model, live), tool_deltas?)
+  defp apply_plan({:record, f, req, identity}, kind, model, live, params) do
+    record(kind, f, req, identity, guarded(kind, model, live), params)
   rescue
     error ->
       Fixture.abort(f)
@@ -148,11 +156,19 @@ defmodule ExAgent.Fixture.Dispatch do
     |> Jason.decode!()
   end
 
-  defp record(:stream, %Fixture{stream_events: policy} = f, req, identity, stream, tool_deltas?)
+  defp record(:stream, %Fixture{stream_events: policy} = f, req, identity, stream, params)
        when not is_nil(policy) do
     Stream.transform(stream, StreamEvents.new(), fn
       {:response, %Response{} = r, %_{} = m}, captured ->
-        case record_response(f, req, identity, r, m, StreamEvents.finish(captured)) do
+        case record_response(
+               f,
+               req,
+               identity,
+               r,
+               m,
+               StreamEvents.finish(captured),
+               params.stream_guard
+             ) do
           {:ok, r, m} -> {[{:response, r, m}], captured}
           error -> {[error], captured}
         end
@@ -163,9 +179,11 @@ defmodule ExAgent.Fixture.Dispatch do
 
       event, captured ->
         event_policy =
-          if not tool_deltas? and match?({:tool_call_delta, _}, event), do: :drop, else: policy
+          if not params.tool_call_deltas and match?({:tool_call_delta, _}, event),
+            do: :drop,
+            else: policy
 
-        case StreamEvents.capture(captured, event, event_policy) do
+        case StreamEvents.capture(captured, event, event_policy, params.stream_guard) do
           {:ok, events, captured} ->
             {events, captured}
 
@@ -176,10 +194,10 @@ defmodule ExAgent.Fixture.Dispatch do
     end)
   end
 
-  defp record(:stream, f, req, identity, stream, _) do
+  defp record(:stream, f, req, identity, stream, params) do
     Stream.flat_map(stream, fn
       {:response, r, m} ->
-        case record_response(f, req, identity, r, m, nil) do
+        case record_response(f, req, identity, r, m, nil, params.stream_guard) do
           {:ok, r, m} when is_function(f.redact_response) -> deliver(:stream, r, m)
           {:ok, r, m} -> [{:response, r, m}]
           error -> [error]
@@ -197,15 +215,15 @@ defmodule ExAgent.Fixture.Dispatch do
     end)
   end
 
-  defp record(:sync, f, req, identity, {:ok, r, m}, _),
-    do: record_response(f, req, identity, r, m, nil)
+  defp record(:sync, f, req, identity, {:ok, r, m}, params),
+    do: record_response(f, req, identity, r, m, nil, params.stream_guard)
 
   defp record(:sync, f, _, _, error, _) do
     Fixture.abort(f)
     error
   end
 
-  defp record_response(f, _, _, %Response{finish_reason: finish} = response, model, _)
+  defp record_response(f, _, _, %Response{finish_reason: finish} = response, model, _, _guard)
        when not Model.complete_finish?(finish) do
     Fixture.abort(f)
 
@@ -218,8 +236,8 @@ defmodule ExAgent.Fixture.Dispatch do
      }}
   end
 
-  defp record_response(f, {req, refs}, identity, r, m, rows) do
-    r = redact_response(r, f.redact_response)
+  defp record_response(f, {req, refs}, identity, original, m, rows, guard) do
+    r = redact_response(original, f.redact_response)
 
     parts =
       for {p, i} <- Enum.with_index(r.parts) do
@@ -235,7 +253,8 @@ defmodule ExAgent.Fixture.Dispatch do
         end
       end
 
-    with {:ok, json} <- Message.checkpoint_response_json(%{r | parts: parts}),
+    with :ok <- StreamGuard.rewritten_response(guard, original, r),
+         {:ok, json} <- Message.checkpoint_response_json(%{r | parts: parts}),
          {:ok, [normalized]} <- Message.from_json(json),
          :ok <- validate_stream_terminal(rows, normalized),
          entry =
@@ -245,6 +264,10 @@ defmodule ExAgent.Fixture.Dispatch do
          :ok <- Fixture.save_entry(f, entry) do
       {:ok, normalized, m}
     else
+      {:error, %Rejection{} = rejection} ->
+        Fixture.abort(f)
+        StreamGuard.rejected(rejection, original, true)
+
       {:error, reason} ->
         Fixture.abort(f)
         failure(:sync, reason, :fixture)

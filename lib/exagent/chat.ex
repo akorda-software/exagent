@@ -223,12 +223,15 @@ defmodule ExAgent.Chat do
   def root_event?(_chat, _event), do: false
 
   @doc false
-  def delta(%__MODULE__{guarded?: false}, %Event{
+  def delta(%__MODULE__{} = chat, %Event{
         type: type,
-        payload: %{text: text, output_guarded?: false}
+        payload: %{text: text} = payload
       })
-      when type in [:text_delta, :commentary_delta] and is_binary(text),
-      do: if(type == :text_delta, do: {:answer, text}, else: {:commentary, text})
+      when type in [:text_delta, :commentary_delta] and is_binary(text) do
+    if Draft.visible?(chat.guarded?, payload) do
+      if type == :text_delta, do: {:answer, text}, else: {:commentary, text}
+    end
+  end
 
   def delta(_chat, _event), do: nil
 
@@ -385,15 +388,19 @@ defmodule ExAgent.Chat do
 
   defp clear_drafts(chat), do: %{chat | answer_draft: %Draft{}, commentary_draft: %Draft{}}
 
-  defp restore_draft(%{status: :running, output_guarded?: false} = page, key) do
-    case Map.fetch!(page, key) do
+  defp restore_draft(%{status: :running, output_guarded?: guarded?} = page, key) do
+    if Draft.visible?(guarded?, page), do: page_draft(page[key]), else: %Draft{}
+  end
+
+  defp restore_draft(_page, _key), do: %Draft{}
+
+  defp page_draft(value) do
+    case value do
       :omitted -> :omitted
       text when is_binary(text) -> Draft.append(%Draft{}, text)
       nil -> %Draft{}
     end
   end
-
-  defp restore_draft(_page, _key), do: %Draft{}
 
   defp blockage(_chat, %{checkpoint_pending?: true}), do: :checkpoint
   defp blockage(%{blocked: :lease}, %{status: :blocked}), do: :lease

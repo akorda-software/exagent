@@ -4,13 +4,16 @@ defmodule ExAgent.Run.ModelRequest do
   # after-model hooks and request failure accounting.
 
   alias ExAgent.Model
+  alias ExAgent.RequestError
+  alias ExAgent.Continuation.GuardrailEvidence
   alias ExAgent.Message.{Part, Response, Usage}
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.UsageCoverage
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Capabilities, Loop, ModelStream, Output, RateAdmission, Result}
+  alias ExAgent.Run.{Capabilities, Loop, ModelStream, Output, RateAdmission, Result, StreamGuard}
+  alias ExAgent.Run.StreamGuard.Rejection
   require Model
 
   def request_model(state) do
@@ -118,6 +121,9 @@ defmodule ExAgent.Run.ModelRequest do
 
         {:stream_response, %Response{} = response, model, snapshot, _complete?} ->
           finish_response(%{state | scope_snapshot: snapshot}, response, model, accounting)
+
+        {:stream_guard_rejected, failed, error} ->
+          stream_rejected(failed, error.reason)
 
         {:request_failed, failed,
          {:model_request_failed, %ExAgent.RequestError{reason: :context_overflow}} = reason,
@@ -255,7 +261,14 @@ defmodule ExAgent.Run.ModelRequest do
       end
 
     {metadata, _} = telemetry = request_telemetry_start(state, fixture_mode)
-    attempts = %{trace: trace, metadata: metadata, compacted?: state.request_compacted?}
+    stream_guard = StreamGuard.new(state)
+
+    attempts = %{
+      trace: trace,
+      metadata: metadata,
+      compacted?: state.request_compacted?,
+      stream_guard?: stream_guard != nil
+    }
 
     Observability.within(operation, fn ->
       try do
@@ -281,6 +294,7 @@ defmodule ExAgent.Run.ModelRequest do
                     | deadline: deadline,
                       fixture: plan,
                       rate_admission: gate,
+                      stream_guard: stream_guard,
                       attempt_observation: attempts,
                       dispatch_scope: if(state.continuation, do: state.execution_scope)
                   }
@@ -323,6 +337,18 @@ defmodule ExAgent.Run.ModelRequest do
                 complete?
               )
 
+            {:stream_guard_rejected, _, error} ->
+              usage = error.partial_response && error.partial_response.usage
+
+              ExecutionScope.record_usage(
+                state.execution_scope,
+                state.model_request_id,
+                usage,
+                error.reason.terminal?
+              )
+
+              ExecutionScope.finish_request(state.execution_scope, state.model_request_id)
+
             _ ->
               :ok
           end
@@ -334,8 +360,11 @@ defmodule ExAgent.Run.ModelRequest do
         end
 
         observed =
-          with {:request_failed, _state, reason, _accounting} <- response,
-               do: {:error, reason}
+          case response do
+            {:request_failed, _, reason, _} -> {:error, reason}
+            {:stream_guard_rejected, _, error} -> {:error, error.reason.reason}
+            _ -> response
+          end
 
         Observability.finish(operation, observed)
         request_telemetry_end(telemetry, observed, snapshot)
@@ -458,6 +487,9 @@ defmodule ExAgent.Run.ModelRequest do
       {:ok, %Response{} = response, %_{} = model} ->
         bounded_model_response(state, response, model)
 
+      {:error, %RequestError{reason: %Rejection{}} = error} ->
+        {:stream_guard_rejected, state, error}
+
       {:error, reason} ->
         request_failed(state, reason)
 
@@ -538,7 +570,8 @@ defmodule ExAgent.Run.ModelRequest do
   defp accepted(state, response, accounting, source) do
     prefix = state
 
-    with {:ok, response} <- identify_calls(response),
+    with :ok <- review_supplied(state, response, source),
+         {:ok, response} <- identify_calls(response),
          :ok <- Retention.check(response, state.max_payload_bytes, :response),
          size = Retention.appended_history_bytes(state.messages, response),
          {:ok, slot} <- response_slots(state, response, size) do
@@ -571,8 +604,15 @@ defmodule ExAgent.Run.ModelRequest do
                            ) do
                         :ok ->
                           if not transformed.stream_text and transformed.on_event do
+                            checked? = Enum.any?(transformed.guardrails, &(&1.stage == :stream))
+
                             for %Part.Text{phase: :commentary, content: text} <- effective.parts do
-                              Run.emit(transformed, :commentary_delta, %{text: text})
+                              data =
+                                if checked?,
+                                  do: %{text: text, stream_checked?: true},
+                                  else: %{text: text}
+
+                              Run.emit(transformed, :commentary_delta, data)
                             end
                           end
 
@@ -605,6 +645,9 @@ defmodule ExAgent.Run.ModelRequest do
                   end
                 end)
 
+              {:error, %Rejection{} = reason} ->
+                stream_rejected(state, reason)
+
               {:error, reason} ->
                 Run.fail(state, reason)
             end
@@ -614,6 +657,9 @@ defmodule ExAgent.Run.ModelRequest do
           Run.fail(state, reason)
       end
     else
+      {:error, %Rejection{} = reason} ->
+        stream_rejected(state, reason)
+
       {:error, reason} ->
         # Invalid identity cannot be repaired by executing or inventing a
         # successful history. Keep the raw response separately for diagnosis.
@@ -629,7 +675,8 @@ defmodule ExAgent.Run.ModelRequest do
   defp effective_response(original, original, confirmed, _prefix), do: {:ok, original, confirmed}
 
   defp effective_response(%Response{} = response, original, confirmed, prefix) do
-    with {:ok, response} <- identify_calls(response),
+    with :ok <- StreamGuard.rewritten_response(StreamGuard.new(confirmed), original, response),
+         {:ok, response} <- identify_calls(response),
          response = %{response | usage: original.usage, finish_reason: original.finish_reason},
          size = Retention.appended_history_bytes(prefix.messages, response),
          :ok <- Retention.check_bytes(size, confirmed.max_history_bytes, :hook),
@@ -638,9 +685,43 @@ defmodule ExAgent.Run.ModelRequest do
       updated = %{confirmed | messages: Run.append(prefix.messages, response)}
       {:ok, response, Result.progress(%{updated | tool_return_bytes: slot})}
     else
+      {:error, %Rejection{}} = error -> error
       {:error, {:retention_limit_exceeded, _}} = error -> error
       _ -> {:error, :invalid_model_response_transform}
     end
+  end
+
+  defp review_supplied(state, response, :supplied),
+    do: StreamGuard.response(StreamGuard.new(state), response)
+
+  defp review_supplied(_, _, :model), do: :ok
+
+  defp stream_rejected(state, %Rejection{reason: reason, hash: hash}) do
+    if fixture = state.execution_scope.fixture do
+      if fixture.mode in [:record, :record_missing], do: ExAgent.Fixture.abort(fixture)
+    end
+
+    verdict =
+      if GuardrailEvidence.active?(state, :stream) do
+        cert =
+          GuardrailEvidence.certificate(
+            state.continuation_guardrail_policy,
+            :stream,
+            hash,
+            {:error, reason}
+          )
+
+        {:stream, cert}
+      end
+
+    failure = Run.fail_guardrail(state, reason, verdict)
+
+    case reason do
+      {:guardrail_tripped, name, :stream, _} -> Capabilities.report_tripwire(state, name, :stream)
+      _ -> :ok
+    end
+
+    failure
   end
 
   defp response_slots(state, response, size) do

@@ -28,6 +28,7 @@ defmodule ExAgent.ModelRequestParameters do
             rate_admission: nil,
             attempt_observation: nil,
             dispatch_scope: nil,
+            stream_guard: nil,
             tool_call_deltas: false,
             final_step: false,
             deadline: nil
@@ -453,12 +454,13 @@ defmodule ExAgent.Model do
     )
   end
 
-  defp adapter_dispatch(%ExAgent.Models.Fallback{}, params), do: {nil, nil, params}
+  defp adapter_dispatch(%ExAgent.Models.Fallback{}, params),
+    do: {nil, nil, %{params | stream_guard: nil}}
 
   defp adapter_dispatch(_, params),
     do:
       {params.attempt_observation, params.dispatch_scope,
-       %{params | attempt_observation: nil, dispatch_scope: nil}}
+       %{params | attempt_observation: nil, dispatch_scope: nil, stream_guard: nil}}
 
   defp check_adapter_dispatch(nil, nil, _), do: :ok
 

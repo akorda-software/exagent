@@ -179,19 +179,19 @@ defmodule ExAgent.Server.HistoryPage do
   end
 
   defp include_draft(page, state) do
-    {draft, commentary} =
+    {draft, commentary, stream_checked?} =
       case state do
         %{
-          output_guarded?: false,
+          output_guarded?: guarded?,
           status: :running,
           event_buffer: buffer,
-          current: %{draft: draft, commentary: commentary}
+          current: %{draft: draft, commentary: commentary, stream_checked?: stream_checked?}
         }
-        when not is_nil(buffer) ->
-          {Draft.read(draft), Draft.read(commentary)}
+        when not is_nil(buffer) and (not guarded? or stream_checked?) ->
+          {Draft.read(draft), Draft.read(commentary), stream_checked?}
 
         _ ->
-          {nil, nil}
+          {nil, nil, false}
       end
 
     Map.merge(page, %{
@@ -200,6 +200,7 @@ defmodule ExAgent.Server.HistoryPage do
         not is_nil(state.checkpoint_error) or not is_nil(state.continuation_checkpoint),
       draft: draft,
       commentary: commentary,
+      stream_checked?: stream_checked?,
       draft_limit: Draft.max_bytes()
     })
   end

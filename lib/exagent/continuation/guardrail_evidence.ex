@@ -6,7 +6,8 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   alias ExAgent.Message.Part.ToolReturn
   alias ExAgent.Run.Capabilities
 
-  @late_stages [:tool_input, :tool_output, :output]
+  @late_stages [:stream, :tool_input, :tool_output, :output]
+  @stream_veto %{"status" => "failed", "data" => %{"local_guardrail" => "stream"}}
   @tool_stages [:tool_input, :tool_output]
   @changed {:error, :continuation_guardrail_policy_changed}
   @invalid {:error, :invalid_continuation_guardrail_evidence}
@@ -61,14 +62,22 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   def destination([], _policy), do: nil
   def destination(rules, policy), do: %{"policy" => policy, "rules" => inventory(rules)}
 
-  defp inventory(rules), do: Enum.map(rules, &[Atom.to_string(&1.stage), &1.name])
+  defp inventory(rules) do
+    Enum.map(rules, fn
+      %{stage: :stream, name: name, window: %{max_bytes: bytes, max_ms: ms}} ->
+        ["stream", name, bytes, ms]
+
+      rule ->
+        [Atom.to_string(rule.stage), rule.name]
+    end)
+  end
 
   def destination?(descriptor) do
     Record.exact?(descriptor, ~w(policy rules)) and Record.reference?(descriptor["policy"]) and
       descriptor["rules"] != [] and rules?(descriptor["rules"])
   end
 
-  # Previous tool and output checks remain in order. Input is checked only
+  # Previous stream, tool and output checks remain in order. Input is checked only
   # when entering the phase that declared it.
   def bind_destination(%{"guardrail_policy" => descriptor} = transfer, previous) do
     inherited = Enum.reject(previous["rules"] || [], &(hd(&1) == "input"))
@@ -116,6 +125,9 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   defp rules?(rules) do
     is_list(rules) and
       Enum.all?(rules, fn
+        ["stream", name, bytes, ms] ->
+          Guardrail.identifier?(name) and Guardrail.stream_limits?(bytes, ms)
+
         [stage, name] ->
           stage in ~w(input tool_input tool_output output) and Guardrail.identifier?(name)
 
@@ -195,6 +207,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   end
 
   defp stage_atom("input"), do: :input
+  defp stage_atom("stream"), do: :stream
   defp stage_atom("tool_input"), do: :tool_input
   defp stage_atom("tool_output"), do: :tool_output
   defp stage_atom("output"), do: :output
@@ -207,7 +220,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
       case cert["decision"] do
         "tripwire" ->
           Record.exact?(cert, fields ++ ~w(name info)) and
-            [cert["stage"], cert["name"]] in binding["rules"] and
+            named_rule?(binding["rules"], cert["stage"], cert["name"]) and
             (is_nil(cert["info"]) or Guardrail.identifier?(cert["info"]))
 
         decision ->
@@ -216,6 +229,9 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
                (stage == :tool_output and decision in ~w(unconfirmed omitted)))
       end
   end
+
+  defp named_rule?(rules, stage, name),
+    do: Enum.any?(rules, &match?([^stage, ^name | _], &1))
 
   def argument_certificate?(cert, binding, args) do
     certificate?(cert, binding, :tool_input) and Record.digest(args) == {:ok, cert["value_hash"]}
@@ -319,6 +335,15 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
       end
 
     Enum.all?(execution["effects"], fn
+      {id, %{"outcome" => @stream_veto}} ->
+        request = frame["model_request_id"]
+
+        is_binary(request) and id == model_effect_id(frame) and
+          match?(
+            %{"stream" => _, "request_id" => ^request},
+            execution["progress"]["guardrail_terminal"]
+          )
+
       {_, %{"intent" => %{"kind" => "tool", "payload" => payload}} = effect} when phases != [] ->
         step = steps[{payload["run_id"], payload["model_request_id"]}]
 
@@ -338,6 +363,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
   defp unbound_effect?(effect) do
     not Map.has_key?(effect["intent"]["payload"], "guardrail_input") and
+      effect["outcome"] != @stream_veto and
       not match?(%{"guardrail" => _}, effect["outcome"]["data"])
   end
 
@@ -495,6 +521,29 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
     end
   end
 
+  # A tripwire stops a locally owned request. Settle only that open model
+  # intent in the same CAS that records the failure and refunds the budget.
+  def settle_stream(record, %{
+        "guardrail_terminal" => %{"stream" => _, "request_id" => request},
+        "runtime" => frame
+      })
+      when is_map(frame) do
+    before = record["execution"]["progress"]["runtime"]
+    id = model_effect_id(before)
+    effect = record["execution"]["effects"][id]
+
+    if before["cursor"] == "request" and before["model_request_id"] === request and
+         frame === %{before | "cursor" => "finish", "scope" => frame["scope"]} and
+         effect["state"] == "running" do
+      settled = %{effect | "state" => "confirmed", "outcome" => @stream_veto}
+      {:ok, put_in(record, ["execution", "effects", id], settled)}
+    else
+      @invalid
+    end
+  end
+
+  def settle_stream(record, _progress), do: {:ok, record}
+
   def finish_state(record, progress, snapshot) do
     execution = record["execution"]
     binding = active_binding(progress["runtime"])
@@ -502,9 +551,14 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
     state =
       case terminal do
-        %{"output" => %{"decision" => "allow"}} -> "completed"
-        nil -> "completed"
-        _ -> "failed"
+        %{"output" => %{"decision" => "allow"}} ->
+          "completed"
+
+        nil ->
+          "completed"
+
+        _ ->
+          "failed"
       end
 
     if terminal?(%{execution | "state" => state, "progress" => progress}, terminal, binding) and
@@ -529,6 +583,17 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
     frame["cursor"] == "finish" and not is_nil(binding) and
       execution["state"] in ~w(completed failed) and Deferral.count(execution) == 0 and
       case terminal do
+        %{"stream" => cert, "request_id" => request} ->
+          effect = execution["effects"][model_effect_id(frame)]
+          payload = effect["intent"]["payload"]
+
+          Record.exact?(terminal, ~w(stream request_id)) and execution["state"] == "failed" and
+            certificate?(cert, binding, :stream) and not is_nil(failure(cert)) and
+            request === frame["model_request_id"] and effect["intent"]["call_id"] === request and
+            effect["intent"]["kind"] == "model" and payload["run_id"] === frame["run_id"] and
+            payload["step"] === frame["run_step"] and effect["state"] == "confirmed" and
+            effect["outcome"] === @stream_veto
+
         %{"output" => cert, "request_id" => id, "response_hash" => hash} ->
           data = model_outcome(execution, frame)
 
@@ -556,10 +621,14 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
   end
 
   defp model_outcome(execution, frame) do
+    execution["effects"][model_effect_id(frame)]["outcome"]["data"]
+  end
+
+  defp model_effect_id(frame) do
     run = frame["run_id"]
     request = frame["model_request_id"]
     {:ok, hash} = Record.digest([run, request, "model", request])
-    execution["effects"]["model-" <> hash]["outcome"]["data"]
+    "model-" <> hash
   end
 
   defp rejected_snapshot?(previous, current, frame) do

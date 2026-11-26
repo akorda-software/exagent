@@ -837,6 +837,89 @@ defmodule ChatHostWeb.ChatLiveTest do
     end
   end
 
+  test "a reviewed draft is visible on mount while the final guard controls delivery", %{
+    conn: conn,
+    scope: scope
+  } do
+    alias ExAgent.{Guardrail, Message}
+    alias ExAgent.Message.Part
+
+    parent = self()
+
+    response =
+      Message.new_response(
+        [
+          %Part.Text{phase: :commentary, content: "Checking"},
+          %Part.Text{content: "Reviewed draft"}
+        ],
+        finish_reason: :stop
+      )
+
+    script =
+      Test.stream(
+        [commentary_delta: "Checking", text_delta: "Reviewed draft"],
+        {:finish, response}
+      )
+
+    stream = Guardrail.stream("live", fn _ -> :ok end)
+
+    final =
+      Guardrail.output("delivery", fn _ ->
+        send(parent, {:checking_final, self()})
+
+        receive do
+          :veto -> {:tripwire, "delivery"}
+        after
+          5000 -> {:error, :test_timeout}
+        end
+      end)
+
+    use_test_agent(ExAgent.new(model: %Test{script: [script]}, capabilities: [stream, final]))
+    row = Chat.create(scope)
+    key = {row.owner_id, row.id}
+    path = ~p"/chat/#{row.id}"
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, path)
+
+    try do
+      submit_prompt(view, "Review this")
+      assert_receive {:checking_final, worker}, 5000
+
+      try do
+        assert_receive {:exagent_event,
+                        %Event{
+                          type: :commentary_delta,
+                          payload: %{stream_checked?: true, text: "Checking"}
+                        }},
+                       5000
+
+        assert_receive {:exagent_event,
+                        %Event{
+                          type: :text_delta,
+                          payload: %{stream_checked?: true, text: "Reviewed draft"}
+                        }},
+                       5000
+
+        {:ok, remount, _} = live(conn, path)
+
+        for reader <- [view, remount] do
+          assert eventually(fn -> has_element?(reader, "#draft", "Reviewed draft") end)
+          assert has_element?(reader, "#commentary", "Checking")
+          refute has_element?(reader, "#progress")
+          refute has_element?(reader, "#messages p", "Reviewed draft")
+        end
+      after
+        send(worker, :veto)
+      end
+
+      assert_receive {:exagent_event, %Event{type: :run_failed}}, 5000
+      assert eventually(fn -> has_element?(view, "#draft:empty") end)
+      refute has_element?(view, "#messages p", "Reviewed draft")
+    after
+      Conversations.stop(Agents.Conversations, key)
+    end
+  end
+
   test "only root deltas appear in live and remounted drafts", %{conn: conn, scope: scope} do
     parent = self()
 

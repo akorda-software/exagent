@@ -681,6 +681,32 @@ defmodule ExAgent.ReqLLMStreamTest do
     assert {:error, :closed} = command(peer, :closed)
   end
 
+  test "a timer-triggered stream veto closes a stalled stock HTTP stream" do
+    {url, peer} = peer()
+
+    rule =
+      ExAgent.Guardrail.stream(
+        "transport",
+        fn %{text: "withheld"} ->
+          {:tripwire, nil}
+        end,
+        max_ms: 50
+      )
+
+    definition = ExAgent.new(model: model(url), capabilities: [rule])
+    task = Task.async(fn -> definition |> ExAgent.run_stream("stream test") |> Enum.to_list() end)
+    assert_receive {:request, ^peer, _}, 5000
+    assert :ok = command(peer, {:send, frame(%{"content" => "withheld"})})
+
+    events = Task.await(task, 2000)
+
+    assert {:error, %ExAgent.RunError{reason: {:guardrail_tripped, "transport", :stream, nil}}} =
+             List.last(events)
+
+    refute Enum.any?(events, &match?({:text_delta, _}, &1))
+    assert {:error, :closed} = command(peer, :closed)
+  end
+
   test "owner killed before public handle registration closes stock transport" do
     parent = self()
     id = {__MODULE__, make_ref()}

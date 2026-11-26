@@ -1978,6 +1978,22 @@ Tool guards with durable delegation or custom tool rehydration still
 return their typed admission errors.
 [Durability guide](durability-and-approvals.md#bind-guardrails-to-a-continuation)
 
+### Enable reviewed stream drafts
+
+Add `Guardrail.stream/3` to the agent's existing capabilities. Keep final
+delivery policy in `Guardrail.output/2`. To display drafts under that policy,
+use `ExAgent.Chat` or check `payload.stream_checked? === true` on root
+`:text_delta` and `:commentary_delta` events from the conversation owner.
+On remount, use its history page with `include_draft: true`. Regenerate the
+chat view to show reviewed drafts while the final guard runs.
+
+Upgrade C7 readers before enabling stream guards. New policy inventories
+include the window limits and can persist a stream veto in Frame 3.
+Resume active records with their original policy and window settings.
+Enable the stage on the next fresh turn and version changes to its check.
+Older inventories and records retain their existing representation.
+[Stream window guide](tools-and-output.md#review-stream-windows-before-publication)
+
 ### Approvals and continuation administration
 
 Persisted approvals have one review inbox, one reply and per-call decisions.

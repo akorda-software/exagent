@@ -59,6 +59,10 @@ defmodule ExAgent.RunEvent do
       }),
       do: {:guardrail_tripped, %{name: name, stage: stage, step: step}}
 
+  def element(%__MODULE__{type: type, step: step, data: %{text: text, stream_checked?: true}})
+      when type in [:text_delta, :commentary_delta],
+      do: {type, %{step: step, text: text, stream_checked?: true}}
+
   def element(%__MODULE__{type: type, step: step, data: %{text: text}})
       when type in [:text_delta, :commentary_delta, :thinking_delta],
       do: {type, %{step: step, text: text}}

@@ -90,6 +90,7 @@ defmodule ExAgent.Observability.ModelAttempt do
       owned_span: owned_span,
       model: model,
       metadata: metadata,
+      capture_response?: not Map.get(observation, :stream_guard?, false),
       started_at: nil,
       pull: nil,
       usage: nil
@@ -190,9 +191,15 @@ defmodule ExAgent.Observability.ModelAttempt do
 
     emit_stop(state, result, response, usage)
 
-    OTel.attempt_result(state.owned_span, state.model, response, available_report(usage))
-    OTel.finish(state.owned_span, trace_result(result))
+    OTel.attempt_result(
+      state.owned_span,
+      state.model,
+      response,
+      available_report(usage),
+      state.capture_response?
+    )
 
+    OTel.finish(state.owned_span, trace_result(result))
     :done
   end
 

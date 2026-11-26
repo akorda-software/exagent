@@ -65,6 +65,33 @@ defmodule ExAgent.ChatTest do
     assert Chat.draft(revised, :commentary) == "narration"
   end
 
+  test "guarded pages and events expose reviewed drafts across a remount" do
+    guarded =
+      view(
+        status: :running,
+        active_run_id: "turn",
+        output_guarded?: true,
+        stream_checked?: true,
+        draft: "reviewed ",
+        commentary: "checked"
+      )
+
+    events = [
+      event(1, :text_delta, payload: %{text: "hidden", output_guarded?: true}),
+      event(2, :text_delta,
+        payload: %{text: "tail", output_guarded?: true, stream_checked?: true}
+      )
+    ]
+
+    guarded = reduce(guarded, events, 2)
+    assert Chat.draft(guarded) == "reviewed tail"
+    assert Chat.draft(guarded, :commentary) == "checked"
+
+    terminal = reduce(guarded, [event(3, :run_failed)], 3)
+    assert Chat.draft(terminal) == ""
+    assert Chat.draft(terminal, :commentary) == ""
+  end
+
   test "overflow is sticky for its channel until the next root turn" do
     text = String.duplicate("x", Draft.max_bytes())
     chat = view(status: :running, active_run_id: "turn", commentary: text)

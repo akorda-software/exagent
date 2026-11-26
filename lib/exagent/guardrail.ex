@@ -20,14 +20,15 @@ defmodule ExAgent.Guardrail do
   An exception, throw, exit or invalid return is a capability failure.
 
   Checks are trusted host functions. Keep them side-effect free. The final
-  output guard gates delivery. Stream previews can already contain the final
-  output candidate. The tool-output guard runs after a confirmed effect.
+  output guard gates delivery. A stream guard can release reviewed provisional
+  text and commentary before the final output check. The tool-output guard
+  runs after a confirmed effect.
   Progress can show its receipt while the guard checks the return. A veto
   leaves the effect status and usage with `content_withheld: true`.
 
-  In a root agent continuation, checks for tool arguments, tool returns and
-  final output are bound to the continuation's versioned `:policy` and to
-  the ordered rule names and stages. Bump that version when changing a
+  In a root agent continuation, checks for stream windows, tool arguments,
+  tool returns and final output are bound to the continuation's versioned
+  `:policy` and to the ordered rule names and stages. Bump that version when changing a
   check's code or captured configuration. A resumed run requires its original
   policy. An argument guard checks the effective approved arguments before
   dispatch, including any review edit.
@@ -41,15 +42,57 @@ defmodule ExAgent.Guardrail do
   alias ExAgent.Options
 
   @enforce_keys [:stage, :name, :check]
-  defstruct [:stage, :name, :check]
+  defstruct [:stage, :name, :check, :window]
 
-  @type stage :: :input | :output | :tool_input | :tool_output
+  @stream_options [max_bytes: 1024, max_ms: 50]
+  @stream_bytes 4..65_536
+  @stream_ms 1..1000
+
+  @type stage :: :input | :stream | :output | :tool_input | :tool_output
   @type decision :: :ok | {:tripwire, String.t() | nil} | {:error, term()}
-  @type t :: %__MODULE__{stage: stage(), name: String.t(), check: (term() -> decision())}
+  @type stream_window :: %{text: String.t(), commentary: String.t()}
+  @type t :: %__MODULE__{
+          stage: stage(),
+          name: String.t(),
+          check: (term() -> decision()),
+          window: %{max_bytes: pos_integer(), max_ms: pos_integer()} | nil
+        }
 
   @doc "Check the new user's normalized prompt before the first model request."
   @spec input(String.t(), (term() -> decision())) :: t()
   def input(name, check), do: new(:input, name, check)
+
+  @doc """
+  Review provisional model text and commentary before publication.
+
+  The check receives both channels for the current window, with an empty
+  string for a channel absent from that window. A window closes at
+  `:max_bytes` (default 1024, range 4–65,536), at `:max_ms` from its first
+  text (default 50, range 1–1000), or at the end of the response. With several
+  stream guards, their smallest limits apply to every check in order.
+  Oversized deltas are split at UTF-8 boundaries. Separate windows do not
+  overlap. Buffered model responses use the same byte windows.
+  """
+  @spec stream(String.t(), (stream_window() -> decision()), keyword()) :: t()
+  def stream(name, check, opts \\ []) do
+    opts = Options.validate!(opts, "ExAgent.Guardrail.stream", @stream_options)
+
+    Options.check!(
+      opts[:max_bytes] in @stream_bytes,
+      "ExAgent.Guardrail.stream",
+      :max_bytes,
+      "an integer in 4..65536"
+    )
+
+    Options.check!(
+      opts[:max_ms] in @stream_ms,
+      "ExAgent.Guardrail.stream",
+      :max_ms,
+      "an integer in 1..1000"
+    )
+
+    %{new(:stream, name, check) | window: Map.new(opts)}
+  end
 
   @doc "Check the final value after output validation and any output function."
   @spec output(String.t(), (term() -> decision())) :: t()
@@ -74,12 +117,19 @@ defmodule ExAgent.Guardrail do
   def guardrails(guardrail), do: [guardrail]
 
   @doc false
-  def valid?(%__MODULE__{stage: stage, name: name, check: check}),
-    do:
-      stage in [:input, :output, :tool_input, :tool_output] and identifier?(name) and
-        is_function(check, 1)
+  def valid?(%__MODULE__{stage: stage, name: name, check: check, window: window}),
+    do: identifier?(name) and is_function(check, 1) and valid_window?(stage, window)
 
   def valid?(_), do: false
+
+  @doc false
+  def stream_limits?(bytes, ms), do: bytes in @stream_bytes and ms in @stream_ms
+
+  defp valid_window?(:stream, %{max_bytes: bytes, max_ms: ms} = window),
+    do: map_size(window) == 2 and stream_limits?(bytes, ms)
+
+  defp valid_window?(stage, nil), do: stage in [:input, :output, :tool_input, :tool_output]
+  defp valid_window?(_, _), do: false
 
   @doc false
   def identifier?(s),

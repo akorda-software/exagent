@@ -10,6 +10,7 @@ defmodule ExAgent.Run.ModelStream do
   alias ExAgent.Retention
   alias ExAgent.Run
   alias ExAgent.Run.{ModelRequest, OutputPreview, Result}
+  alias ExAgent.Run.StreamGuard.Rejection
   alias ExAgent.Tool.Identity
 
   def drive_stream(model, messages, settings, params, state) do
@@ -48,7 +49,14 @@ defmodule ExAgent.Run.ModelStream do
               acc = stream_progress(state, acc)
 
               try do
-                Run.emit(state, type, %{text: chunk})
+                data = %{text: chunk}
+
+                data =
+                  if params.stream_guard != nil and type != :thinking_delta,
+                    do: Map.put(data, :stream_checked?, true),
+                    else: data
+
+                Run.emit(state, type, data)
 
                 preview =
                   if type == :text_delta,
@@ -98,6 +106,9 @@ defmodule ExAgent.Run.ModelStream do
             end
 
           {:halt, terminal}
+
+        {:error, %ExAgent.RequestError{reason: %Rejection{}} = error}, acc ->
+          {:halt, {:stream_guard_rejected, stream_partial(state, acc), error}}
 
         {:error, reason}, acc ->
           failure = ModelRequest.request_failed(stream_partial(state, acc), reason)
