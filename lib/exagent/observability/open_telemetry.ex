@@ -27,6 +27,8 @@ defmodule ExAgent.Observability.OpenTelemetry do
   | `invoke_agent {gen_ai.agent.name}` | internal | `operation.name`, `agent.name`, `conversation.id` (the Server `agent_id` or the Session `session_id`) |
   | `invoke_workflow {gen_ai.agent.name}` | internal | `operation.name`, `agent.name` (the Flow or Composition definition ID) |
   | `chat {gen_ai.request.model}` | client | `operation.name`, `provider.name`, `request.model`, `request.stream`, `response.model`, `response.finish_reasons`, `conversation.compacted`, `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read.input_tokens`, `usage.cache_write.input_tokens`, `usage.reasoning.output_tokens` |
+  | `embeddings {gen_ai.request.model}` | client | `operation.name`, `provider.name`, `request.model`, `request.encoding_formats`, `embeddings.dimension.count`, `usage.input_tokens` |
+  | `exagent.rerank {gen_ai.request.model}` | client | `provider.name`, `request.model` |
   | `execute_tool {gen_ai.tool.name}` | internal | `operation.name`, `tool.name`, `tool.type` (`function`), `agent.name` |
   | `plan {gen_ai.agent.name}` | internal | `operation.name`, `agent.name` |
   | `search_memory`, `create_memory`, `upsert_memory`, `update_memory`, `delete_memory` | client | `operation.name`, `memory.record.count` when known |
@@ -161,6 +163,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
   @type t :: %__MODULE__{}
   @key {__MODULE__, :configuration}
   @model_key {__MODULE__, :model_span}
+  @model_kinds [:model, :embeddings, :rerank]
   @logger_keys [:otel_trace_id, :otel_span_id, :otel_trace_flags]
   @profile "exagent.gen_ai.v3"
   # open-telemetry/semantic-conventions-genai v0.1.0
@@ -389,7 +392,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
         attributes = compact(Map.merge(base_attributes(kind, attributes), attributes))
 
         start_operation(config, kind, native, span_name(kind, attributes), %{
-          kind: if(kind in [:model, :memory], do: :client, else: :internal),
+          kind: if(kind in [:memory | @model_kinds], do: :client, else: :internal),
           attributes: attributes,
           links: continuation_links(config, kind, pause_trace)
         })
@@ -435,7 +438,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
     context = %Context{
       native: :otel_tracer.set_current_span(%{}, span),
       config: config,
-      model_span: if(kind == :model, do: span),
+      model_span: if(kind in @model_kinds, do: span),
       # The API-only tracer may return its parent instead of starting a span.
       capture_pause_trace?:
         kind == :run and match?(%__MODULE__{link_continuations: true}, config) and
@@ -482,6 +485,18 @@ defmodule ExAgent.Observability.OpenTelemetry do
        "gen_ai.tool.name" => allowed_name(attrs["gen_ai.tool.name"], tools),
        "gen_ai.tool.type" => attrs["gen_ai.tool.type"]
      }}
+  end
+
+  defp duration_metric(%__MODULE__{metrics: %{models: models}}, :embeddings, attrs) do
+    dimensions =
+      Metrics.model_dimensions(
+        "embeddings",
+        attrs["gen_ai.provider.name"],
+        attrs["gen_ai.request.model"],
+        models
+      )
+
+    {:"gen_ai.client.embeddings.duration", dimensions}
   end
 
   defp duration_metric(_, _, _), do: nil
@@ -596,6 +611,13 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   defp span_name(:model, attrs), do: semconv_name("chat", attrs["gen_ai.request.model"])
+
+  defp span_name(:embeddings, attrs),
+    do: semconv_name("embeddings", attrs["gen_ai.request.model"])
+
+  defp span_name(:rerank, attrs),
+    do: semconv_name("exagent.rerank", attrs["gen_ai.request.model"])
+
   defp span_name(:tool, attrs), do: semconv_name("execute_tool", attrs["gen_ai.tool.name"])
   defp span_name(:plan, attrs), do: semconv_name("plan", attrs["gen_ai.agent.name"])
   defp span_name(:memory, attrs), do: attrs["gen_ai.operation.name"]
@@ -822,6 +844,50 @@ defmodule ExAgent.Observability.OpenTelemetry do
   end
 
   def attempt_metrics(_, _, _, _, _, _), do: :ok
+
+  @doc false
+  def buffered_result(nil, _coverage), do: :ok
+
+  def buffered_result(%Operation{} = operation, %{usage: usage} = coverage) do
+    counts = Usage.available_measurements(usage)
+
+    attrs =
+      usage
+      |> quality_attributes()
+      |> Map.merge(accounting_attributes(coverage, :confirmed))
+
+    case operation.kind do
+      :embeddings ->
+        input = if is_map_key(counts, :input_tokens), do: input_tokens(usage, nil)
+
+        attributes(operation, Map.put(attrs, "gen_ai.usage.input_tokens", input))
+
+        if operation.duration_metric do
+          {_, dimensions} = operation.duration_metric
+
+          dimensions =
+            Map.put(dimensions, "exagent.accounting.quality", usage.accounting["quality"])
+
+          Metrics.record(
+            :exagent,
+            :"gen_ai.client.embeddings.operation.input_tokens",
+            input,
+            dimensions
+          )
+        end
+
+      :rerank ->
+        attributes(
+          operation,
+          Map.merge(attrs, %{
+            "exagent.usage.input_tokens" => counts[:input_tokens],
+            "exagent.usage.output_tokens" => counts[:output_tokens],
+            "exagent.usage.rerank_search_units" =>
+              get_in(usage.units, ["rerank_search_units", "value"])
+          })
+        )
+    end
+  end
 
   defp model_usage_attributes(usage, model) do
     details = if match?(%Usage{}, usage), do: usage.details, else: %{}
@@ -1236,6 +1302,7 @@ defmodule ExAgent.Observability.OpenTelemetry do
       case kind do
         :run -> "invoke_agent"
         :model -> "chat"
+        :embeddings -> "embeddings"
         :tool -> "execute_tool"
         :plan -> "plan"
         _ -> nil

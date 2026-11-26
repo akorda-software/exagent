@@ -29,11 +29,12 @@ defmodule ExAgent.Media do
   uses the run's existing permission, deadline, and continuation boundaries.
   """
 
-  alias ExAgent.{CallTimeout, ExecutionScope, Model, Options, RateLimiter, Run, RunStream, Tool}
+  alias ExAgent.{CallTimeout, Model, Options, Run, Tool}
   alias ExAgent.Media.{Config, Error, Images, OCR, Result, Speech, Transcription}
   alias ExAgent.Message.{Part.User, Usage}
+  alias ExAgent.Run.BufferedRequest
   alias ExAgent.Tool.ResultStore
-  alias ExAgent.UsageLimits.{Budget, Money}
+  alias ExAgent.UsageLimits.Money
 
   @operations [:transcribe, :speak, :generate_image, :ocr]
   @names Enum.map(@operations, &Atom.to_string/1)
@@ -202,21 +203,10 @@ defmodule ExAgent.Media do
   defp execute(config, input, deadline, scope, request_id \\ nil) do
     operation = config.operation
 
-    with {:ok, input} <- input(config, input),
-         :ok <- ready(scope, deadline),
-         {:ok, quota} <- reserve_quota(config, deadline) do
-      try do
-        deadline = RateLimiter.attempt_deadline(quota, deadline)
-        budget = ExecutionScope.spend_budget(scope, config.spend_budget)
-
-        with :ok <- RateLimiter.dispatch(quota),
-             :ok <- ready(scope, deadline),
-             {:ok, hold} <- reserve_spend(budget, request_id, deadline) do
-          dispatch_reserved(config, input, scope, deadline, quota, hold)
-        end
-      after
-        RateLimiter.release(quota)
-      end
+    with {:ok, input} <- input(config, input) do
+      BufferedRequest.execute(config, deadline, scope, request_id || Run.new_id("media"), fn
+        _deadline, timeout -> dispatch(config, input, timeout)
+      end)
     end
     |> case do
       {:error, %Error{}} = failure -> failure
@@ -224,45 +214,6 @@ defmodule ExAgent.Media do
       outcome -> outcome
     end
   end
-
-  defp dispatch_reserved(config, input, scope, deadline, quota, hold) do
-    with :ok <- ready(scope, deadline),
-         :ok <- RateLimiter.started(quota),
-         timeout when timeout > 0 <- CallTimeout.remaining(deadline),
-         :ok <- Budget.started(hold) do
-      {_, %{usage: usage}} = outcome = dispatch(config, input, timeout)
-      Budget.finish(hold, usage, true, nil)
-      RateLimiter.finish(quota, {nil, nil})
-      outcome
-    else
-      0 -> {:error, :deadline_exceeded}
-      {:error, _} = error -> error
-    end
-  after
-    Budget.release(hold)
-  end
-
-  defp ready(scope, deadline) do
-    with :ok <- RunStream.check_cancellation(),
-         :ok <- ExecutionScope.check_lease(scope) do
-      if CallTimeout.remaining(deadline) > 0, do: :ok, else: {:error, :deadline_exceeded}
-    else
-      _ -> {:error, :cancelled}
-    end
-  end
-
-  defp reserve_quota(%{rate_limiter: nil}, _deadline), do: {:ok, nil}
-
-  defp reserve_quota(config, deadline) do
-    model = config.model
-    identity = {Atom.to_string(model.provider), model.id}
-    RateLimiter.reserve(config.rate_limiter, identity, config.estimated_tokens, 0, deadline)
-  end
-
-  defp reserve_spend(nil, _, _), do: {:ok, nil}
-
-  defp reserve_spend(budget, request_id, deadline),
-    do: Budget.reserve(budget, request_id || Run.new_id("media"), deadline)
 
   defp dispatch(config, input, timeout) do
     operation = config.operation
@@ -494,7 +445,7 @@ defmodule ExAgent.Media do
       min(ctx.deadline || :infinity, CallTimeout.deadline(config.timeout))
       |> min(CallTimeout.deadline(Run.ToolBatch.remaining_tool_time()))
 
-    with :ok <- ready(ctx.execution_scope, deadline),
+    with :ok <- BufferedRequest.ready(ctx.execution_scope, deadline),
          true <- is_binary(ctx.run_id) and ctx.run_id != "",
          {:ok, input} <- resolve(config.operation, ctx, value, resolver),
          {:ok, result} <- execute(config, input, deadline, ctx.execution_scope, ctx.call_ref) do

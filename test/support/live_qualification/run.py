@@ -6,6 +6,7 @@ Suites:
   citations                only the document citation cases for --providers
   media                    bounded OpenAI media and Anthropic Files API cases
   wave28                   bounded opt-in ExUnit provider cases for one --model
+  embeddings               bounded OpenAI, Gemini and reranker cases
 
 Only the keys of the selected providers reach the child, and they are redacted
 from everything it prints. Without --live or --offline-check nothing runs.
@@ -32,6 +33,11 @@ MEDIA_PROVIDERS = {
     "tts": "openai",
     "gpt_image": "openai",
     "anthropic_files": "anthropic",
+}
+EMBEDDING_KEYS = {
+    "openai_embed": ("OPENAI_API_KEY",),
+    "google_embed": ("GOOGLE_API_KEY",),
+    "rerank": ("COHERE_API_KEY", "SIE_API_KEY", "SUPERLINKED_API_KEY", "ALBERT_API_KEY"),
 }
 ALLOWED = [
     "EXAGENT_LIVE_OPENROUTER_MODELS",
@@ -100,7 +106,14 @@ def main():
     parser.add_argument("--dotenv")
     parser.add_argument(
         "--suite",
-        choices=["qualification", "integration", "citations", "media", "wave28"],
+        choices=[
+            "qualification",
+            "integration",
+            "citations",
+            "media",
+            "wave28",
+            "embeddings",
+        ],
         default="qualification",
     )
     parser.add_argument("--providers", default="openai")
@@ -125,17 +138,20 @@ def main():
         providers = [p.strip() for p in opts.providers.split(",") if p.strip()]
         assert providers and all(p in supported for p in providers), f"--providers from {sorted(supported)}"
         assert args in (["--live"], ["--offline-check"]), f"{opts.suite} takes no other arguments"
-    elif opts.suite == "media":
+    elif opts.suite in ("media", "embeddings"):
+        supported = MEDIA_PROVIDERS if opts.suite == "media" else EMBEDDING_KEYS
         cases = (
             args[args.index("--cases") + 1].split(",")
             if "--cases" in args
-            else list(MEDIA_PROVIDERS)
+            else list(supported)
         )
-        assert cases and all(case in MEDIA_PROVIDERS for case in cases), (
-            f"--cases from {', '.join(MEDIA_PROVIDERS)}"
+        assert cases and len(cases) == len(set(cases))
+        assert all(case in supported for case in cases), (
+            f"--cases from {', '.join(supported)}"
         )
-        assert live is False or opts.dotenv, "live media requires --dotenv"
-        providers = sorted({MEDIA_PROVIDERS[case] for case in cases})
+        assert live is False or opts.dotenv, f"live {opts.suite} requires --dotenv"
+        if opts.suite == "media":
+            providers = sorted({MEDIA_PROVIDERS[case] for case in cases})
     else:
         assert "--model" in args, "--model is required"
         providers = [provider_of(args[args.index("--model") + 1])]
@@ -144,7 +160,17 @@ def main():
     env = {k: os.environ[k] for k in ALLOWED if k in os.environ}
     env.update({"MIX_ENV": "test", "EXAGENT_OFFLINE": "1"})
     secrets = []
-    if live:
+    if live and opts.suite == "embeddings":
+        available = read_dotenv(opts.dotenv, {key for case in cases for key in EMBEDDING_KEYS[case]})
+        for case in cases:
+            key = next((key for key in EMBEDDING_KEYS[case] if available.get(key)), None)
+            if key is None:
+                print(f"{case} requires one of {', '.join(EMBEDDING_KEYS[case])} in --dotenv.",
+                      file=sys.stderr)
+                return 64
+            env[key] = available[key]
+            secrets.append(available[key])
+    elif live:
         names = [KEYS[p] for p in providers]
         values = {} if opts.suite in ("media", "wave28") else {
             n: os.environ[n] for n in names if os.environ.get(n)
@@ -180,7 +206,7 @@ def main():
             "test/exagent/scenarios/real_providers_test.exs",
         ]
     else:
-        entry = "media.exs" if opts.suite == "media" else "entry.exs"
+        entry = {"media": "media.exs", "embeddings": "embeddings.exs"}.get(opts.suite, "entry.exs")
         command = ["mix", "run", str(ROOT / entry), *args]
 
     result = subprocess.run(

@@ -19,7 +19,8 @@ defmodule ExAgent.Message.Usage do
 
   `units` optionally describes non-token measurements. It accepts only
   `"audio_input_milliseconds"`, `"audio_output_milliseconds"`,
-  `"input_characters"`, `"output_images"` and `"output_pages"`. Each entry
+  `"input_characters"`, `"output_images"`, `"output_pages"` and
+  `"rerank_search_units"`. Each entry
   has the string keys `"value"` (a non-negative integer or nil),
   `"availability"` and `"quality"`. Values with coverage `"available"`
   or `"partial"` carry a count with quality `"measured"`, `"reported"`,
@@ -52,7 +53,8 @@ defmodule ExAgent.Message.Usage do
 
   @dimensions ~w(input output cache_read cache_write reasoning)
   @availability ~w(available unavailable partial)
-  @units ~w(audio_input_milliseconds audio_output_milliseconds input_characters output_images output_pages)
+  @units ~w(audio_input_milliseconds audio_output_milliseconds input_characters output_images
+            output_pages rerank_search_units)
   @unit_qualities ~w(measured reported normalized mixed)
   @additive_details [
     {"total_tokens", ["total_tokens"]},

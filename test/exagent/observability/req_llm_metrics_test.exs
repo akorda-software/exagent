@@ -179,6 +179,44 @@ defmodule ExAgent.Observability.ReqLLMMetricsTest do
     end
   end
 
+  test "embedding histograms keep an evidenced zero and avoid duplicating stock bridges", %{
+    reader: reader
+  } do
+    owner = self()
+    model = "text-embedding-3-small"
+
+    server =
+      start_supervised!(
+        {ExAgent.Test.MCPHTTPServer,
+         owner: owner,
+         handler: fn %{json: %{"input" => input}} ->
+           usage = if input == "missing", do: %{}, else: %{prompt_tokens: 0}
+           body = %{data: [%{index: 0, embedding: [0.25]}], usage: usage}
+           {200, [{"content-type", "application/json"}], Jason.encode!(body)}
+         end}
+      )
+
+    base_url = String.replace_suffix(ExAgent.Test.MCPHTTPServer.url(server), "/mcp", "")
+    :ok = Integration.attach(metrics: [models: [model]])
+    tracing = ExAgent.Observability.OpenTelemetry.new(metrics: [models: [model]])
+    opts = [observability: tracing, req_llm: [api_key: "synthetic", base_url: base_url]]
+
+    assert {:ok, %{usage: %{input_tokens: 0}}} =
+             ExAgent.Embeddings.embed("openai:" <> model, "zero", opts)
+
+    assert {:ok, %{usage: %{input_tokens: nil}}} =
+             ExAgent.Embeddings.embed("openai:" <> model, "missing", opts)
+
+    metrics = collect(reader)
+    assert [duration] = points(metrics, :"gen_ai.client.embeddings.duration")
+    assert point(duration, :count) == 2
+    assert [tokens] = points(metrics, :"gen_ai.client.embeddings.operation.input_tokens")
+    assert point(tokens, :count) == 1
+    assert point(tokens, :sum) == 0
+    assert point(tokens, :attributes)["gen_ai.operation.name"] == "embeddings"
+    assert points(metrics, :"gen_ai.client.inference.operation.output_tokens") == []
+  end
+
   test "untrusted attributes collapse to two finite model labels and a fixed error label",
        %{reader: reader} do
     for index <- 1..100 do

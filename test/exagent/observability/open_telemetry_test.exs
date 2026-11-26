@@ -159,6 +159,114 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     }
   end
 
+  test "stock embeddings and rerank emit one content-free client span per dispatch", %{
+    tracing: tracing,
+    tracer: tracer
+  } do
+    owner = self()
+    model = "text-embedding-3-small"
+
+    fixture = %{
+      data: [%{index: 0, embedding: [0.125, 0.25]}],
+      usage: %{prompt_tokens: 200},
+      model: model
+    }
+
+    server =
+      start_supervised!(
+        {ExAgent.Test.MCPHTTPServer,
+         owner: owner,
+         handler: fn
+           %{path: "/embeddings"} ->
+             {200, [{"content-type", "application/json"}], Jason.encode!(fixture)}
+
+           %{path: "/v2/rerank"} ->
+             {503, [{"content-type", "application/json"}], Jason.encode!(%{error: @secret})}
+         end}
+      )
+
+    url = String.replace_suffix(ExAgent.Test.MCPHTTPServer.url(server), "/mcp", "")
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach_many(
+        handler,
+        [[:exagent, :embeddings, :request, :start], [:exagent, :embeddings, :request, :stop]],
+        &__MODULE__.embedding_event/4,
+        owner
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    :ok = ExAgent.Observability.ReqLLM.attach()
+    on_exit(fn -> ExAgent.Observability.ReqLLM.detach() end)
+    rd = [api_key: "offline-key", base_url: url]
+
+    {{:error, %{status: 503}}, parent} =
+      in_app_span(tracer, fn _ ->
+        assert {:ok, _} =
+                 ExAgent.Embeddings.embed("openai:" <> model, @secret,
+                   observability: tracing,
+                   req_llm: [dimensions: 2, encoding_format: "float"] ++ rd
+                 )
+
+        ExAgent.Embeddings.rerank("cohere:rerank-v3.5", @secret, [@secret],
+          observability: tracing,
+          req_llm: rd
+        )
+      end)
+
+    assert_received {:embedding_event, :start, %{system_time: _},
+                     %{operation: "embeddings", telemetry_span_context: first}}
+
+    assert_received {:embedding_event, :stop, %{input_tokens: 200, duration: _} = measurements,
+                     %{
+                       telemetry_span_context: ^first,
+                       usage_status: :partial,
+                       cost_status: :known
+                     }}
+
+    refute Map.has_key?(measurements, :output_tokens)
+
+    assert_received {:embedding_event, :start, _,
+                     %{operation: "rerank", telemetry_span_context: second}}
+
+    assert_received {:embedding_event, :stop, stopped,
+                     %{
+                       telemetry_span_context: ^second,
+                       outcome: :failed,
+                       http_status: 503,
+                       usage_status: :unknown
+                     } = failure}
+
+    assert Map.keys(stopped) == [:duration]
+    refute :erlang.term_to_binary(failure) =~ @secret
+
+    spans = collect(3)
+    assert [embed] = kind(spans, :embeddings)
+    assert [rerank] = kind(spans, :rerank)
+    assert embed.name == "embeddings " <> model
+    assert rerank.name == "exagent.rerank rerank-v3.5"
+    assert embed.kind == :client and rerank.kind == :client
+    assert embed.parent_id == :otel_span.span_id(parent)
+    assert rerank.parent_id == embed.parent_id
+    assert embed.attrs["exagent.request_id"] == first
+    assert rerank.attrs["exagent.request_id"] == second
+    assert embed.attrs["gen_ai.embeddings.dimension.count"] == 2
+    assert embed.attrs["gen_ai.request.encoding_formats"] == ["float"]
+    assert embed.attrs["gen_ai.usage.input_tokens"] == 200
+    assert embed.attrs["gen_ai.provider.name"] == "openai"
+    assert embed.attrs["server.address"] == "127.0.0.1"
+    refute Map.has_key?(embed.attrs, "gen_ai.usage.output_tokens")
+    refute Map.has_key?(rerank.attrs, "gen_ai.retrieval.documents")
+    assert rerank.attrs["error.type"] == "result_unconfirmed"
+    refute :erlang.term_to_binary(spans) =~ @secret
+    refute_receive {:otel_batch, _, _}, 50
+  end
+
+  def embedding_event([:exagent, :embeddings, :request, stage], measurements, metadata, owner),
+    do: send(owner, {:embedding_event, stage, measurements, metadata})
+
   test "a C7 resume links to the paused span under the new worker's parent", %{tracer: tracer} do
     assert_linked_resume(trace_config(), tracer)
   end

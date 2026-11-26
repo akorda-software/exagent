@@ -2650,6 +2650,26 @@ MIME. Keep the file available to the credentials for the original run
 and its resumes.
 [Media and file references](models-and-limits.md#run-bounded-media-operations)
 
+### Adopt accounted embeddings and rerank
+
+Replace direct calls that need the tenant's shared quota or budget with
+`Embeddings.embed/3` and `Embeddings.rerank/4`. Put provider options under
+`:req_llm` and pass the limiter and spend account as call options. Embed
+returns a list of vectors for either input form. Use rerank's zero-based
+result indices to look up the original documents. Split a larger input
+into separately admitted calls in the host.
+
+Add `rerank_search_units` to readers that validate a closed list of
+`Usage.units` keys. The existing usage v1 format and Store schema cover
+both old and new records. Read cost independently from counts and
+retain pending holds when the provider evidence is incomplete.
+
+Add the two tools through `Embeddings.tools/1` and fetch their results using
+the originating run ID. Use `[:exagent, :embeddings, :request, :start | :stop]`
+for per-request accounting in dashboards. Its span context corresponds
+to `exagent.request_id` on the client span.
+[Embeddings and rerank](models-and-limits.md#embed-text-and-rerank-documents)
+
 ### Use Gemini provider file references
 
 For a hosted PDF use `Message.Part.User.file_reference/4` with `:google`,

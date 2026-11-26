@@ -1,5 +1,30 @@
 # Live qualification gate (per profile)
 
+## Embeddings and rerank
+
+Each selected case performs one bounded request. The receipt records quota
+and spend admission, vector dimensions or rank order, qualified usage and
+estimated price. It contains no vectors, inputs or keys.
+
+```bash
+python3 test/support/live_qualification/run.py --suite embeddings --offline-check \
+  --artifacts /tmp/exagent-embeddings-offline
+
+python3 test/support/live_qualification/run.py --suite embeddings --live \
+  --dotenv /path/to/.env --budget-usd 0.20 \
+  --cases openai_embed,google_embed,rerank --artifacts /tmp/exagent-embeddings-live
+```
+
+Select cases according to the keys available in the mode-0600 dotenv.
+`openai_embed` uses `OPENAI_API_KEY` and `google_embed` uses `GOOGLE_API_KEY`.
+`rerank` uses the first available key for Cohere, Superlinked or Albert,
+in that order. OpenRouter's catalogue lists rerank models as catalogue-only
+in ReqLLM 1.31.0. Each selected case reserves US$0.02, with a combined cap of
+US$0.20. A passing receipt can retain a pending hold and an unknown cost
+when the provider's public result lacks pricing evidence.
+
+## Text and tool profiles
+
 `test/support/live_qualification/` qualifies the K7 model profiles against real
 APIs (gate G3, roadmap K7.7). The runner uses Python 3, Elixir and the
 project's stock ReqLLM 1.31 graph. The entry checks the

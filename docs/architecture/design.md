@@ -156,6 +156,7 @@ changelog. Los contratos públicos nuevos parten como candidatos.
 | Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Judge.Approval`, `Tool.Advisor`, `Tool.CodeMode`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore`, `Tool.ResultStore.ETS`, `Tool.ResultStore.Postgres` |
 | Clasificación | — | `Verdict`, `Classifier`, `Classifier.Error`, `Classifier.NxServing`, `Classifier.ReqLLM`, `Classifier.Result` |
 | Media | — | `Media`, `Media.Error`, `Media.Image`, `Media.Images`, `Media.OCR`, `Media.Speech`, `Media.Transcription` |
+| Embeddings y rerank | — | `Embeddings`, `Embeddings.Embedding`, `Embeddings.Reranking`, `Embeddings.Error` |
 | Runtime y eventos | `Server`, `Server.Snapshot`, `AgentSupervisor`, `Conversations`, `Conversations.Registry`, `Runtime`, `PubSub`, `PubSub.Local`, `PubSub.None`, `PubSub.Phoenix`, `Event`, `Telemetry` | `Steering` |
 | Chat y transportes | — | `Chat`, `Chat.Reader`, `Chat.SSE`, `Chat.AISDK` |
 | Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy`, `Session.TurnPolicy.Initiative`, `Session.TurnPolicy.RoundRobin`, `Session.TurnPolicy.SupervisorPolicy`, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
@@ -1231,7 +1232,7 @@ Voz finaliza longitudes abiertas de un WAV RIFF reconocible antes de
 entregar los bytes o guardarlos por referencia. Una duración de cero del
 resultado público de stock se conserva como medida normalizada.
 
-`Usage.units` contiene hasta cinco claves fijas. Los tiempos se guardan
+`Usage.units` contiene hasta seis claves fijas. Los tiempos se guardan
 como milisegundos enteros. Cada entrada lleva valor, cobertura y
 calificación. Una unidad aplicable sin evidencia lleva valor nulo. Una
 clave ausente es neutra en la agregación. Una ausencia explícita convierte
@@ -1255,6 +1256,31 @@ Anthropic en la ola 26. TTS conserva los bytes del proveedor. En WAV
 con longitudes RIFF abiertas, el host completa las longitudes si su
 decodificador las exige. Vertex Mistral OCR tiene evidencia de loopback.
 [Cualificación](../guides/models-and-limits.md#qualify-media-providers)
+
+### Embeddings y rerank
+
+`ExAgent.Embeddings` llama a `ReqLLM.embed/3` o `ReqLLM.rerank/2` de stock.
+Una llamada admite una sola petición con plazo, cuota y presupuesto.
+Rerank envía todos los documentos de la llamada en un lote. Los límites
+de bytes y elementos acotan la entrada y la retención tras el decodificador.
+El host conserva sus documentos y puede identificar los resultados por índice.
+
+Los tokens se proyectan desde los campos públicos de stock. Una ausencia
+queda sin valor. La unidad `rerank_search_units` registra la cantidad
+normalizada cuando aparece en los metadatos públicos. El host puede dar
+una tarifa para esta unidad. Un coste stock de embeddings redondeado a
+cero conserva el hold salvo que haya un cargo cero explícito. Un coste
+parcial sigue siendo un subtotal. La reserva TPM conserva la estimación
+del host en su propia ventana.
+
+Las tools heredan cuota y presupuesto del run y retornan referencias de
+`Tool.ResultStore`. La ejecución sigue el contrato de una tool de escritura
+por su posible cargo. C7 conserva el resultado confirmado y su uso. Un
+desenlace ambiguo requiere conciliación. La cuenta de peticiones del run
+sigue la semántica de inferencia del agente. El despacho interno tiene
+su propia pareja Telemetry y un span OTel cliente. Embeddings usa GenAI
+v0.1.0. Rerank usa el nombre `exagent.rerank` y atributos sin contenido.
+[Guía](../guides/models-and-limits.md#embed-text-and-rerank-documents)
 
 ## 7. Runtime con estado, eventos y observabilidad
 
@@ -3443,6 +3469,28 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Regresiones con shell, SQL y HTTP usan tools sintéticas.
   Cubren run, stream y MCP, edición revisada y eventos. La matriz de
   restauración incluye ETS, PostgreSQL inline y segmentado y dos nodos.
+
+### 2026-11-26 — Contabilidad de embeddings y rerank (ola 28, propuesta 7)
+
+- **Problema.** Llamar a stock directamente deja fuera la admisión compartida
+  y la contabilidad del run. Stock puede dividir rerank en varias peticiones
+  y exponer ceros redondeados o normalizados sin evidencia de un cargo cero.
+- **Decisión.** Usar un lote por admisión, desactivar retries, compartir el
+  ciclo de reserva con Media y proyectar los retornos públicos de stock.
+  Registrar `rerank_search_units` y mantener su precio separado de los tokens.
+  Exponer referencias acotadas desde tools ordinarias y trazar cada despacho.
+- **Alternativas.** Exponer el batching automático pierde el vínculo entre
+  una reserva y una petición. El host ya controla cómo agrupar entradas,
+  ordenar otros resultados y almacenarlos.
+- **Impacto y migración.** Añadir la API candidata y una clave opcional
+  al códec de uso v1. Los registros históricos restauran con el mismo lector.
+  [Migración](../guides/migration.md#adopt-accounted-embeddings-and-rerank)
+- **Evidencia.** Loopback sobre peticiones de OpenAI, Google y Cohere,
+  herramientas con TestModel, restauración C7 con ETS y PostgreSQL y métricas
+  GenAI con el SDK local. G3 confirmó embeddings en OpenAI y Google.
+  Rerank real queda pendiente de una credencial compatible.
+  [Cualificación](../guides/models-and-limits.md#qualify-embeddings-and-rerank)
+  [OTel GenAI v0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/blob/v0.1.0/docs/gen-ai/client-embeddings.md)
 
 ### 2026-11-26 — Fricciones de adopción de la ola 26
 

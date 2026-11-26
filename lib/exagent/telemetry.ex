@@ -80,6 +80,14 @@ defmodule ExAgent.Telemetry do
       `finish_reason`, `http_status` and the same coverage and price fields
       as logical requests. The price is the adapter's estimate when supplied.
       The finish, HTTP status and usage quality are `nil` when unavailable.
+    * `[:exagent, :embeddings, :request, :start | :stop]` — one pair per
+      admitted embeddings or rerank dispatch. Metadata includes `operation`
+      (`"embeddings"` or `"rerank"`), `provider`, `model`, `input_items`,
+      `run_id`, `call_ref` and `telemetry_span_context`. The latter matches the
+      span's `exagent.request_id`. Start measures `system_time`. Stop carries
+      `outcome`, `reason`, `http_status` and qualified usage and cost metadata.
+      Stop measures `duration`, available token counts and any observed
+      `rerank_search_units`. Unavailable measurements are omitted.
     * `[:exagent, :tool, :stop]` — `:duration` is in native time units.
       Metadata includes `:agent`, `:run_id`, the declared `:tool_name` (or
       `"unknown_tool"`), the invocation's opaque `:call_ref`, the

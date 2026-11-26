@@ -780,12 +780,26 @@ known partial subtotals. IDs, endpoints, response model names and content
 stay out of metric labels.
 
 The `:exagent_req_llm` meter measures ReqLLM requests outside the native
-metrics path. Embeddings use `gen_ai.client.embeddings.duration` and
-`gen_ai.client.embeddings.operation.input_tokens`. The bridge adds
+metrics path. The bridge adds
 `gen_ai.client.inference.time_to_first_chunk` for streamed requests with
 a chunk. ReqLLM 1.31 estimates average time per output token, recorded as
 `exagent.req_llm.stream.estimated_seconds_per_output_token`. The tagged
 per-chunk histogram requires individual chunk intervals.
+
+### Embedding and rerank requests
+
+`Embeddings` emits `[:exagent, :embeddings, :request, :start | :stop]`
+for each admitted dispatch. Stop includes duration, outcome, usage and cost
+coverage, and available token or rerank search unit measurements. Join the
+event's `telemetry_span_context` to the span's `exagent.request_id`.
+
+Embedding client spans use `embeddings {gen_ai.request.model}`. Native
+metrics use `gen_ai.client.embeddings.duration` and
+`gen_ai.client.embeddings.operation.input_tokens`. A missing input count
+leaves the token histogram untouched. The bridge uses the same series for
+stock-only calls. Rerank has a client span named
+`exagent.rerank {gen_ai.request.model}`. The spans carry bounded metadata
+without the text, vectors, documents or scores. [GenAI v0.1.0 embeddings](https://github.com/open-telemetry/semantic-conventions-genai/blob/v0.1.0/docs/gen-ai/client-embeddings.md)
 
 The application owns views, aggregation, reader/exporter and their lifecycle.
 Choose a metric-capable destination separately from Langfuse/Opik trace ingestion.

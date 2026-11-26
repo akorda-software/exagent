@@ -93,6 +93,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Agent, models and tools
 
+- `ExAgent.Embeddings` adds bounded embedding and rerank requests over stock
+  ReqLLM with quota, spend admission, qualified usage and request telemetry.
+  The tools retain results by run-scoped reference. Rerank can report
+  `rerank_search_units` in `Usage.units`. Embeddings use the GenAI v0.1.0 span
+  and histogram names.
+  [Migration](guides/migration.md#adopt-accounted-embeddings-and-rerank)
+
 - C7 run workers receive the confirmed attempt ID from their writer when
   opening a claim. Scope checks reuse the empty usage aggregate. Stream
   guardrails hash accepted windows by phase and reuse intact deltas.

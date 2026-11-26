@@ -637,6 +637,79 @@ From a source checkout, `test/support/live_qualification/run.py --suite media`
 accepts `--live`, `--dotenv` and an explicit budget. The four live cases
 reserve US$0.19 for eleven model and media requests.
 
+## Embed text and rerank documents
+
+`ExAgent.Embeddings` is a candidate API. Embedding accepts a UTF-8 string
+or a list of strings and returns one vector per input in order. Rerank
+returns zero-based indices and relevance scores ordered by descending score.
+
+```elixir
+alias ExAgent.Embeddings
+
+{:ok, %{vectors: [vector], usage: usage}} =
+  Embeddings.embed("openai:text-embedding-3-small", "a green lantern",
+    rate_limiter: quota,
+    spend_budget: budget,
+    estimated_tokens: 32,
+    req_llm: [dimensions: 128]
+  )
+
+{:ok, %{results: ranks}} =
+  Embeddings.rerank("cohere:rerank-v3.5", query, documents,
+    rate_limiter: quota,
+    spend_budget: budget,
+    estimated_tokens: 512,
+    req_llm: [top_n: 3]
+  )
+```
+
+Each call sends at most one provider request. The input byte limit includes
+the query and all documents. The item limit defaults to 64 and can be
+raised to 1,000. Byte limits apply to decoded results and serialized tool
+artifacts. Providers can allocate response bytes during decoding. Provide
+`:estimated_tokens` when the selected rate limiter bucket uses TPM.
+
+Usage preserves observable tokens and rerank search units. Missing values
+stay nil. Rerank can take a host quote in `:price_per_search_unit_cents` to
+price reported search units. The budget keeps a hold when a complete
+estimate is unavailable. Stock embedding estimates are rounded and can
+reach zero for short paid requests. A rounded zero leaves the cost unknown.
+Pass `:observability` for traces on direct calls.
+
+```elixir
+tools =
+  Embeddings.tools(
+    result_store: {ExAgent.Tool.ResultStore.ETS, MyApp.SearchResults},
+    embed: [model: "openai:text-embedding-3-small", estimated_tokens: 32],
+    rerank: [model: "cohere:rerank-v3.5", estimated_tokens: 512, req_llm: [top_n: 3]],
+    requires_approval: true
+  )
+```
+
+The tools inherit the run's quota, spend account and tracing when configured.
+Their dispatch contributes usage through the usual tool outcome. Each tool
+returns a reference and a byte count. Read the version 1 envelope with
+`Embeddings.fetch(store, run_id, ref)`. A durable run uses the ordinary
+approval and write reconciliation rules. Keep the model and store bindings
+available across resumes.
+
+Use the returned indices or vectors with the host's retrieval system.
+[Request traces](observability.md#embedding-and-rerank-requests)
+
+### Qualify embeddings and rerank
+
+On 2026-11-26, G3 exercised one request each to OpenAI
+`text-embedding-3-small` and Google `gemini-embedding-001` on ReqLLM 1.31.0.
+OpenAI returned 16 dimensions and 40 input tokens. The budget settled the
+stock estimate of US$0.000001. Google returned 128 dimensions with no
+public token or cost report, so the hold stayed pending. The selected
+cases reserved US$0.04 of the US$0.20 cap.
+
+Cohere rerank has loopback evidence. The live selector requires a key
+for Cohere, Superlinked or Albert. Those credentials were unavailable
+for this qualification. Use `test/support/live_qualification/run.py
+--suite embeddings` from the source checkout to select cases.
+
 ## Classify with a decision model
 
 Use `ExAgent.Classifier` when a decision fits a closed set of labels.
