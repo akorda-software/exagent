@@ -67,7 +67,9 @@ defmodule ExAgent.Event do
 
   `:run_finished` and `:run_paused` carry `result_payload/1`, which keeps
   `new_messages` but neither the whole history (`messages`) nor `steps`: read
-  the conversation with `ExAgent.Server.history/1`. `:run_failed` and
+  the conversation with `ExAgent.Server.history/1`. A tool output's
+  `:run_finished` payload includes the selected branch in `:output_name`,
+  which also survives `strip_content/1`. `:run_failed` and
   `:server_request_cancelled` carry `error_payload/1`. All terminals carry
   `payload.persistence`.
 
@@ -402,7 +404,8 @@ defmodule ExAgent.Event do
   `diagnostic`: the UI projection in `reason` can keep application strings.
   Each event type exports only its defined fields, for atom or string payload
   keys. Tool fields from older events lacking the projected `:tool` and
-  `:call_ref` are omitted. Terminal and partial usage keep only qualified counters and known
+  `:call_ref` are omitted. A finished terminal keeps its validated output
+  branch name. Terminal and partial usage keep only qualified counters and known
   numeric detail dimensions. An unknown type loses its whole payload.
   Participant IDs export as numbers or UTF-8 strings. Other values become
   `nil`. The timestamp exports in UTC. Envelope metadata defaults to an
@@ -479,6 +482,7 @@ defmodule ExAgent.Event do
   value uses the run's payload byte limit. If projection fails, `:output` is
   `%{serialization_error: true}` and `:output_text` is `nil`.
   Each message, pending response or usage field that fails conversion is `nil`.
+  Tool outputs carry the optional `:output_name` of the selected branch.
   The optional `citations` array follows `ExAgent.Result.citations/1` for the
   accepted output. Its source data belongs inside the application's trust boundary.
   The original result remains available to the caller.
@@ -558,6 +562,7 @@ defmodule ExAgent.Event do
         :attempt_id,
         :handoff_target,
         :output_mode,
+        :output_name,
         :request_count,
         :tool_calls,
         :cost_cents,
@@ -582,6 +587,8 @@ defmodule ExAgent.Event do
 
   defp valid_result_metadata?(:output_mode, value),
     do: value in [:text, :tool, :native, :prompted]
+
+  defp valid_result_metadata?(:output_name, value), do: ExAgent.Output.tool_name?(value)
 
   defp valid_result_metadata?(key, value)
        when key in [:parent_run_id, :model_request_id],

@@ -1033,9 +1033,10 @@ incomplete comparison provenance. Export with
 All three readers recompute passes and grading coverage from the scores.
 Remove duplicate `{case, attempt}` rows from legacy reports or regenerate
 them. `Report.from_map/1` returns `{:error, {:duplicate_attempt, {case, attempt}}}`.
-Attempts without a target error and without numeric grades have
-`passed: false`. Read `summary.grading_coverage` for scored and total
-attempts without target errors. JUnit marks ungraded attempts as skipped.
+Read `summary.grading_coverage` for total attempts without a target error
+and how many received at least one emitted grade. The synthetic zero
+marked with `"error": true` adds no coverage. JUnit reports grading
+errors as failures and attempts with only abstentions or no evaluators as skipped.
 
 Use `version: "rubric-1"` on each custom `Eval.evaluator/3` used by a baseline
 gate. Advance it whenever scoring behavior changes. Use the same option on
@@ -1044,14 +1045,26 @@ configuration, and `Eval.Case.new/3` for opaque case setup. `Eval.Online`
 can use the evaluator's version when the queue's `:version` is omitted.
 
 Re-run your baseline target with the versioned suite and save the v3 report.
-The paired comparison excludes changed and unverified cases and uses
-only numeric grades and target errors as evidence. An enabled
+The paired comparison excludes changed and unverified cases. It uses
+emitted grades and keeps target failures. A grading error excludes the
+whole attempt, even if another evaluator issued a grade. An enabled
 `mix exagent.eval --baseline` gate exits 2 if no comparable pairs are
 available. Use `--no-fail-on-regression` to run the absolute pass-rate gate
-on its own. It also exits 2 if the suite contains no grades or target errors.
+on its own. It also exits 2 if the suite contains no emitted grades or target errors.
 Programmatic callers should handle `:no_comparable_cases` and
 `ungraded_cases`.
 [Testing guide](testing.md#compare-runs-when-the-suite-changes)
+
+### Replay misses in evaluation reports
+
+An unmatched cassette request exits 2. Read `error.type` with value
+`"fixture_miss"` in the attempt row for a target request. In v3, accept
+the optional `scores[].diagnostic` carrying the same type for a grading
+request. The case and attempt are already in the row. Legacy v1 and v2
+exports carry the score's error flag. JUnit puts the type in `<failure>`.
+The text report and stderr identify the case and attempt and suggest
+`mix exagent.eval --record-missing` to refresh the recording.
+[Replay in CI](testing.md#replay-an-evaluation-suite-in-ci)
 
 ### Evaluation reviewers
 
@@ -1248,6 +1261,7 @@ end)
 | Tool Event `tool_call_id` or approval `call_id` | Correlate events and `Runtime.pending/2` with the invocation's `call_ref`. Fetch the original request with `Server.pending/2` or `Continuation.pending/2` for decisions. |
 | `:approval_requested` `payload.attempt_id` | `payload.continuation.attempt_id`. |
 | `:run_finished` `payload.messages` and `payload.steps` | `payload.new_messages` and `payload.run_step`; read the conversation with `Server.history/1`. |
+| Event consumers that select an output schema | Accept the optional `payload.output_name` on Event v2 `:run_finished`. It is the declared branch and survives `Event.strip_content/1`. |
 | `:run_step_finished` only on success | Once per step, with `outcome` `:continued`, `:retry`, `:succeeded`, `:paused` or `:failed`. |
 | Queue and run events had no replay | `Server.events_since(server, cursor)` from a bounded `event_buffer`; `{:error, {:cursor_expired, current}}` means reload state. |
 
@@ -1280,6 +1294,11 @@ Reference it with `{ExAgent.Dashboard, config: :operations}` in the router.
 | `exagent.usage.reasoning_tokens` on requests | `gen_ai.usage.reasoning.output_tokens`. |
 | Redactor fields `:input` and `:output`, returning a binary | `:system_instructions`, `:input_messages`, `:output_messages`, `:tool_arguments`, `:tool_result`, returning data in the semconv message schema. |
 | Attributes `exagent.content.input` and `exagent.content.output` | `gen_ai.system_instructions`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`. |
+
+Update dashboard filters on `reason` to include the typed Store, quota and
+handoff failures that now have their own series. For application events,
+use `:telemetry.execute/3` with the application's prefix. ExAgent's emitter
+is internal. [Metric definitions](observability.md#livedashboard-and-telemetry-metrics-reporters)
 
 This handler sends one sample for each reported cache count. The duration is
 in native time units. A missing key means unknown, so skip the sample. A

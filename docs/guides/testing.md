@@ -309,12 +309,13 @@ and cases, `--repeat N` records several attempts and `--fixtures DIR` overrides
 |---|---|
 | 0 | Every enabled gate passed. |
 | 1 | The candidate pass rate fell below `--min-pass-rate` (default 1.0), or the baseline gate found a regressed verdict or a significant regression on comparable cases. |
-| 2 | The suite had no grades or target errors, an enabled baseline gate had no comparable pairs, the configuration was invalid, a cassette was missing, unreadable or unwritten, a replay missed, or the guard denied a live request. |
+| 2 | The suite had no emitted grades or target errors, an enabled baseline gate had no comparable pairs with evidence, the configuration was invalid, a cassette was missing, unreadable or unwritten, a replay missed, or the guard denied a live request. |
 
 `--no-fail-on-regression` disables the baseline gate. The absolute pass-rate
 threshold still applies to the entire candidate suite. It measures the
-fraction of attempts with a documented pass. JUnit marks ungraded attempts
-as skipped. The baseline gate can run on a comparable subset. Record
+fraction of attempts with a documented pass. JUnit marks attempts with only
+abstentions or without evaluators as skipped. It reports grading errors as
+failures. The baseline gate can run on a comparable subset. Record
 `--repeat 3` or more for a gate that can detect a regression on a single case.
 
 JUnit describes individual attempts. The XML can report `failures="0"`
@@ -337,6 +338,12 @@ run their application callbacks by default. Put `tool_stubs: stubs` under
 substitutes and evaluators deterministic. A case is recorded
 when every model request succeeded, even if it fails deterministically; the
 pass-rate gate then decides on replay.
+
+An unmatched model request reports `fixture_miss` with its case and attempt
+in text, JUnit and stderr. JSON puts the type in the attempt's `error` for
+a target request, or in the score's `diagnostic` in v3 for a grader request.
+The text and JUnit messages suggest `mix exagent.eval --record-missing`.
+This mode records unmatched requests and prunes unused entries.
 
 For offloaded tool results, the cassette numbers distinct references in order
 of first appearance in each request's tool-return headers. The fingerprint
@@ -513,7 +520,8 @@ For a CI gate, combine the pass-rate threshold with these summary checks:
 - `report.summary.errors == 0`: every target run succeeded.
 - `report.summary.grading_error_runs == 0`: every grader finished.
 - `report.summary.grading_coverage.scored == report.summary.grading_coverage.total`
-  checks whether every attempt without a target error received a numeric score.
+  checks whether every attempt without a target error received at least one
+  emitted grade. A grading error's synthetic zero adds no coverage.
 - `report.summary.paused_runs == 0`: no workflow stopped for approval.
 
 For one required criterion, check that it produced a grade for every attempt:
@@ -523,13 +531,14 @@ assert %{scored: scored, errors: 0} = report.summary.evaluators["capital"]
 assert scored == report.summary.runs
 ```
 
-A wrong answer counts as scored; an unavailable grader counts as a scored zero
-and increments `errors`. `ExAgent.Eval` documents each built-in, including
+A wrong answer counts as scored. An unavailable grader contributes a
+synthetic zero to its per-evaluator summary and increments `errors`.
+`ExAgent.Eval` documents each built-in, including
 Unicode case folding in `equals/1` and `contains/1`, and the `{:error, reason}`
 and `{:skip, reason}` returns of custom evaluators.
 
-An attempt passes when at least one criterion supplies a score and every
-scored criterion passes. If all criteria abstain or none is configured, the
+An attempt passes when at least one criterion emits a grade and every
+criterion passes or abstains. If all criteria abstain or none is configured, the
 attempt has `passed: false` and no numeric scores. `all_skipped_runs` counts
 abstentions when the attempt had evaluators.
 
@@ -687,9 +696,11 @@ assert comparison.verdict in [:improved, :inconclusive]
 assert comparison.significant_regressions == []
 ```
 
-A target error or a grading error counts as a failed attempt. An attempt
-with only abstentions or without evaluators contributes no paired evidence.
-The interval treats cases as independent and applies to this fixed suite.
+Target errors count as failures in the pair. Any grading error excludes
+the entire attempt from the pair, even when another evaluator emitted
+a grade. Attempts that only abstain or run without evaluators supply no
+paired evidence. The interval treats cases as independent and applies to
+this fixed suite.
 
 With `repeat: n`, `report.summary.reliability[k]` holds the mean over cases of
 `pass_at_k` (at least one of `k` attempts passes) and `pass_hat_k` (all `k`

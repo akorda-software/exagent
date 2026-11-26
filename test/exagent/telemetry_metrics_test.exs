@@ -57,6 +57,47 @@ defmodule ExAgent.TelemetryMetricsTest do
     assert length(Enum.uniq_by(metrics, & &1.name)) == length(metrics)
   end
 
+  test "both error counters tag typed Store, quota and handoff diagnostics" do
+    reasons = [
+      {{:continuation_checkpoint_failed, {:store_migration_required, 4}},
+       "store_migration_required"},
+      {{:continuation_checkpoint_failed, :private_backend_error},
+       "continuation_checkpoint_failed"},
+      {{:store_option_required, :segments, true}, "store_option_required"},
+      {:run_header_missing, "run_header_missing"},
+      {{:rate_limiter_migration_required, 1}, "rate_limiter_migration_required"},
+      {:continuation_abort_conflict, "continuation_abort_conflict"},
+      {:continuation_handoff_catalog_changed, "continuation_handoff_catalog_changed"},
+      {:invalid_continuation_handoff, "invalid_continuation_handoff"},
+      {:continuation_handoff_batch_failed, "continuation_handoff_batch_failed"},
+      {:continuation_handoff_control_unconfirmed, "continuation_handoff_control_unconfirmed"},
+      {:multiple_handoffs, "multiple_handoffs"},
+      {{:handoff_refused, "private reason"}, "handoff_refused"},
+      {{:unsupported, :handoff_audio_input}, "unsupported"},
+      {:custom_error, "other"},
+      {%RuntimeError{message: "private reason"}, "other"}
+    ]
+
+    for name <- [
+          [:exagent, :run, :exception, :count],
+          [:exagent, :model, :request, :exception, :count]
+        ] do
+      assert %Telemetry.Metrics.Counter{tag_values: tags} =
+               Enum.find(Events.metrics(), &(&1.name == name))
+
+      for {reason, type} <- reasons do
+        assert tags.(%{reason: ExAgent.ErrorProjection.diagnostic(reason)}) == %{reason: type}
+      end
+    end
+  end
+
+  test "the internal telemetry emitter is hidden from the documentation" do
+    assert {:docs_v1, _, :elixir, _, _, _, docs} = Code.fetch_docs(Events)
+
+    assert {{:function, :execute, 3}, _, _, :hidden, _} =
+             List.keyfind(docs, {:function, :execute, 3}, 0)
+  end
+
   test "request measurements preserve missing token dimensions and cap error categories" do
     sums =
       for %Telemetry.Metrics.Sum{event_name: [:exagent, :model, :request, :stop]} = m <-

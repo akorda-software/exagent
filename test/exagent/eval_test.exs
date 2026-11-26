@@ -2160,7 +2160,7 @@ defmodule ExAgent.EvalTest do
                errors: 2,
                passed: 2,
                grading_error_runs: 2,
-               grading_coverage: %{scored: 6, total: 8}
+               grading_coverage: %{scored: 4, total: 8}
              } = report.summary
 
       assert Report.format(report) =~ "target errors: 2, runs with grading errors: 2"

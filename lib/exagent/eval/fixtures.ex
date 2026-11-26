@@ -1,7 +1,25 @@
 defmodule ExAgent.Eval.Fixtures do
   @moduledoc false
   alias ExAgent.{Fixture, Options, RequestError}
-  alias ExAgent.Eval.Report
+  alias ExAgent.Eval.{Report, Result}
+
+  @miss_diagnostic %{type: "fixture_miss", provider: "fixture"}
+  @wire_miss %{"type" => "fixture_miss", "provider" => "fixture"}
+
+  def miss_diagnostic, do: @miss_diagnostic
+
+  def miss_message,
+    do: "fixture_miss (no recorded model request matched). Run mix exagent.eval --record-missing."
+
+  def miss?(%Result{error: error, scores: scores}),
+    do: miss?(error) or Enum.any?(scores, &miss?(&1[:diagnostic]))
+
+  def miss?({:model_request_failed, %RequestError{provider: :fixture, reason: reason}}),
+    do: miss?(reason)
+
+  def miss?({:fixture_miss, _}), do: true
+  def miss?(diagnostic) when diagnostic in [@miss_diagnostic, @wire_miss], do: true
+  def miss?(_), do: false
 
   def path(dir, name) do
     slug = name |> String.replace(~r/[^A-Za-z0-9_-]+/, "-") |> String.slice(0, 80)

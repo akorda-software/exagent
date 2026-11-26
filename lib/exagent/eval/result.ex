@@ -4,9 +4,11 @@ defmodule ExAgent.Eval.Result do
   evaluator (`score` and `passed` are `nil` when it skipped). A grading
   error adds the optional key `error: true` and records zero and a failed
   check. Use `Map.get(score, :error) == true` to identify these scores.
-  The attempt's `passed` is true when there is no target error, at least one
-  evaluator scored it and every numeric score passed. An ungraded attempt
-  has `passed: false` and no numeric scores or target error.
+  The attempt's `passed` is true when at least one evaluator issued a
+  grade, every grade passed and neither the target nor any grader failed.
+  Abstentions and grading errors supply no grade.
+  A missing grading recording adds `:diagnostic` with type `"fixture_miss"`
+  to the failing score.
   A failed run keeps
   the usage its partial result reports; usage fields are `nil` when there is
   none (a timeout, a raise or a target without a result).
@@ -71,15 +73,26 @@ defmodule ExAgent.Eval.Result do
 
   @doc false
   def passed?(nil, scores) do
-    scored?(scores) and Enum.all?(scores, &(is_nil(&1.score) or &1.passed == true))
+    scored?(scores) and not grading_error?(scores) and
+      Enum.all?(scores, &(is_nil(&1.score) or &1.passed == true))
   end
 
   def passed?(_error, _scores), do: false
 
   @doc false
-  def scored?(scores), do: Enum.any?(scores, &is_number(&1.score))
+  def scored?(scores),
+    do: Enum.any?(scores, &(is_number(&1.score) and &1[:error] != true))
 
   @doc false
-  def evidence?(%__MODULE__{error: error, scores: scores}),
-    do: not is_nil(error) or scored?(scores)
+  def grading_error?(scores), do: Enum.any?(scores, &match?(%{error: true}, &1))
+
+  @doc false
+  def evidence?(%__MODULE__{error: nil, scores: scores}),
+    do: scored?(scores) and not grading_error?(scores)
+
+  def evidence?(%__MODULE__{}), do: true
+
+  @doc false
+  def failed?(%__MODULE__{passed: passed, error: error, scores: scores}),
+    do: not passed and (not is_nil(error) or scored?(scores) or grading_error?(scores))
 end

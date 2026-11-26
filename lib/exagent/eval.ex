@@ -48,10 +48,10 @@ defmodule ExAgent.Eval do
   evaluator's threshold (default `1.0`, so a boolean must be `true`). Build one
   with `evaluator/3` or use the built-ins: `equals/1`, `contains/1`,
   `matches/2`, `tool_called/2` and `judge/1`. A case whose run fails, raises or
-  times out gets no scores and does not pass. An evaluator that raises scores
-  `0`. A successful attempt passes when it has at least one numeric score
-  and every numeric score passes. Coverage is available in
-  `report.summary.grading_coverage`.
+  times out gets no scores and does not pass. An evaluator that raises
+  records a grading error. An attempt passes when it has at least one
+  emitted grade and every check passes or skips. Coverage of emitted
+  grades is available in `report.summary.grading_coverage`.
 
   ## Grading usage
 
@@ -66,8 +66,8 @@ defmodule ExAgent.Eval do
   `calibration/3` measures an evaluator against human labels.
   """
 
-  alias ExAgent.Eval.{Accounting, Case, Evaluator, Provenance, Report, Result, Scenario}
-  alias ExAgent.Message
+  alias ExAgent.Eval.{Accounting, Case, Evaluator, Fixtures, Provenance, Report, Result, Scenario}
+  alias ExAgent.{Fixture, Message}
   alias ExAgent.Message.{Part, Response}
   alias ExAgent.Tool.OutputLimit
 
@@ -259,7 +259,7 @@ defmodule ExAgent.Eval do
     checkpoints = :ets.new(:scenario_counts, [:set, :public])
 
     try do
-      ExAgent.Eval.Fixtures.with_cases(cases, opts[:fixtures], fn fixtures ->
+      Fixtures.with_cases(cases, opts[:fixtures], fn fixtures ->
         runs =
           for {c, i} <- runs, do: {c, i, ExAgent.Eval.Fixtures.for_attempt(fixtures, c.name, i)}
 
@@ -647,10 +647,35 @@ defmodule ExAgent.Eval do
         do: Map.put(view, :fixture, %{outcome.fixture | section: "grading"}),
         else: view
 
-    Enum.map(evaluators, &score(&1, view))
+    score_evaluators(evaluators, view)
   end
 
   defp score_all(_failed, _evaluators), do: []
+
+  defp score_evaluators(evaluators, %{fixture: %Fixture{mode: :replay} = fixture} = view) do
+    {scores, _} =
+      Enum.map_reduce(evaluators, false, fn evaluator, found_miss? ->
+        {scored, usage} = score(evaluator, view)
+
+        # The cassette records the first miss in this grading section, even
+        # when an evaluator handled the error and returned a grade.
+        if not found_miss? and
+             Fixtures.miss?(Fixture.status(fixture, fixture.attempt, fixture.section).failure) do
+          failed =
+            evaluator
+            |> grading_error(Fixtures.miss_message())
+            |> Map.put(:diagnostic, Fixtures.miss_diagnostic())
+
+          {{failed, usage || unreported(evaluator, failed)}, true}
+        else
+          {{scored, usage}, found_miss?}
+        end
+      end)
+
+    scores
+  end
+
+  defp score_evaluators(evaluators, view), do: Enum.map(evaluators, &score(&1, view))
 
   defp timed_out(_evaluators, %{error: error}, _reason) when not is_nil(error), do: []
 

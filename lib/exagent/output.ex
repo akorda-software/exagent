@@ -129,8 +129,7 @@ defmodule ExAgent.Output do
               "final_result"
           end
 
-        unless is_binary(name) and Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, name),
-          do: invalid!("a valid output tool name")
+        unless tool_name?(name), do: invalid!("a valid output tool name")
 
         %{spec | name: name}
       end
@@ -148,6 +147,9 @@ defmodule ExAgent.Output do
 
   @doc false
   def reserved?(name), do: is_binary(name) and String.starts_with?(name, "final_result")
+
+  @doc false
+  def tool_name?(name), do: is_binary(name) and Regex.match?(~r/\A[a-zA-Z0-9_-]{1,64}\z/, name)
 
   defp invalid!(expected), do: Options.invalid!("ExAgent.new", :output, expected)
 end

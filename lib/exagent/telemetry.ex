@@ -108,6 +108,7 @@ defmodule ExAgent.Telemetry do
     Available when compiled with the optional `:telemetry_metrics` dependency.
     Durations are milliseconds. Token sums use only reported dimensions of
     individual requests and retain the usage quality and coverage tags.
+    Error counters tag known diagnostic types. Custom types share `"other"`.
     """
     @spec metrics() :: [Metrics.t()]
     def metrics do
@@ -203,8 +204,8 @@ defmodule ExAgent.Telemetry do
       invalid_prompt invalid_prompt_part cancelled deadline_exceeded max_steps_exceeded
       usage_limit_exceeded invalid_usage_limit accounting_unavailable cost_unknown
       cost_estimator_required estimated_accounting_requires_request_limit concurrency_limit_exceeded
-      rate_limited rate_limiter_unavailable retention_limit_exceeded omitted_payload_history
-      rate_limiter_migration_required
+      rate_limited rate_limiter_unavailable rate_limiter_migration_required
+      retention_limit_exceeded omitted_payload_history
       request_error model_request_failed incomplete_response unsupported invalid_model_profile
       duplicate_tool_call_id invalid_tool_call_id invalid_model_usage invalid_model_response_transform
       invalid_tool_schema duplicate_tool_name invalid_tool_callable invalid_tool_control
@@ -214,7 +215,12 @@ defmodule ExAgent.Telemetry do
       output_retries_exhausted output_function_failed output_not_persistable
       capability_failed guardrail_tripped invalid_continuation_configuration
       continuation_conflict continuation_not_ready continuation_owner_lost
+      continuation_checkpoint_failed continuation_abort_conflict
+      store_option_required store_migration_required run_header_missing
       continuation_model_binding_changed continuation_output_changed continuation_definition_changed
+      continuation_handoff_catalog_changed invalid_continuation_handoff
+      continuation_handoff_batch_failed continuation_handoff_control_unconfirmed
+      multiple_handoffs handoff_refused
       continuation_guardrail_policy_changed continuation_guardrail_control_unconfirmed
       invalid_continuation_guardrail_evidence
       continuation_child_descriptor_required continuation_delegation_definition_missing
@@ -226,6 +232,7 @@ defmodule ExAgent.Telemetry do
     defp error_tags(_), do: %{reason: "other"}
   end
 
+  @doc false
   @spec execute([atom()], map(), map()) :: :ok
   def execute(event, measurements, metadata \\ %{}) when is_list(event) do
     :telemetry.execute([:exagent | event], measurements, metadata)

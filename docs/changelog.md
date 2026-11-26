@@ -617,6 +617,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   validates its required start options in the caller with `ArgumentError`.
   [Migration](guides/migration.md#handle-process-and-mcp-acknowledgements)
 
+- Event v2 adds optional `payload.output_name` to successful tool-output
+  terminals. It is the selected branch and survives content stripping.
+  [Migration](guides/migration.md#typed-streams-and-event-v2)
+
+- Error counters tag typed Store, quota and handoff diagnostics by reason.
+  The internal emitter `Telemetry.execute/3` is hidden from HexDocs.
+  [Migration](guides/migration.md#telemetry-and-traces-without-content)
+
 - `Server.abort_run/3` accepts the run ID from an admission receipt.
   Cancelling a queued turn frees its bytes and emits
   `:server_request_cancelled` with status `:cancelled_before_start`.
@@ -1117,6 +1125,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   name raises `ArgumentError` before file or process IO.
   [Migration](guides/migration.md#validate-constructor-options)
 
+- Eval coverage counts attempts with at least one emitted grade. The paired
+  comparison drops attempts with any grading error and keeps target failures.
+  The baseline gate exits 2 without evidence on both sides of a pair.
+  The absolute gate also exits 2 when the suite has only grading errors or
+  abstentions. [Migration](guides/migration.md#evaluation-baselines)
+
+- Replay misses identify the case and attempt in text, JSON, JUnit and
+  stderr. The typed `fixture_miss` is in the attempt error for target
+  requests and in the v3 score diagnostic for grader requests.
+  [Migration](guides/migration.md#replay-misses-in-evaluation-reports)
+
 - `Fixture.open/2` and Eval accept `:stream_events` for v2 cassettes.
   Captured requests replay bounded text, thinking, argument fragments and
   usage snapshots in order before the validated terminal. Existing v1
@@ -1139,9 +1158,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - Eval counts an attempt as passing only with a numeric grade and no
   failed criterion or target error. Read `summary.grading_coverage` for
-  scored and total attempts without target errors. JUnit marks ungraded
-  attempts as skipped. Paired comparisons exclude them, and the CLI exits 2
-  when the active gate lacks evidence. JSON v1–v3 derive passes from scores
+  scored and total attempts without target errors. JUnit skips attempts with
+  only abstentions or no evaluators. Paired comparisons exclude them, and
+  the CLI exits 2 when the active gate lacks evidence. JSON v1–v3 derive passes from scores
   and reject duplicate `{case, attempt}` rows. Regenerate reports with
   duplicate rows. [Migration](guides/migration.md#evaluation-baselines)
 

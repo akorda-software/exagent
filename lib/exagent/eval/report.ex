@@ -28,6 +28,10 @@ defmodule ExAgent.Eval.Report do
   `summary.grading_error_runs` counts each target attempt with one or more
   grading errors once. `summary.errors` counts failed target runs.
 
+  In `summary.grading_coverage`, `total` counts attempts without a target
+  error and `scored` counts how many received at least one emitted grade.
+  The zero recorded for a grading error does not contribute to coverage.
+
   `summary.all_skipped_runs` counts successful target runs in which at least
   one evaluator was configured and every evaluator skipped. These runs neither
   pass nor count toward `grading_coverage.scored`.
@@ -66,7 +70,7 @@ defmodule ExAgent.Eval.Report do
   individual coverage was unknown.
   """
 
-  alias ExAgent.Eval.{Accounting, Provenance, Result, Statistics}
+  alias ExAgent.Eval.{Accounting, Fixtures, Provenance, Result, Statistics}
 
   defstruct results: [],
             summary: %{},
@@ -82,6 +86,7 @@ defmodule ExAgent.Eval.Report do
   (`"format": "exagent.eval_report"`).
 
   Version 3 stores case digests, provenance flags and evaluator versions.
+  A missing grading recording can add a portable `"diagnostic"` to its score.
   It omits the underlying inputs and reviewer configuration. Errors keep
   only their portable diagnostic. Pass `version: 1` or `version: 2` to export
   to a legacy reader with incomplete comparison provenance. Version 1
@@ -177,7 +182,8 @@ defmodule ExAgent.Eval.Report do
 
   defp all_skipped_runs(results) do
     Enum.count(results, fn r ->
-      is_nil(r.error) and r.scores != [] and Enum.all?(r.scores, &is_nil(&1.score))
+      is_nil(r.error) and r.scores != [] and not Result.grading_error?(r.scores) and
+        Enum.all?(r.scores, &is_nil(&1.score))
     end)
   end
 
@@ -235,7 +241,7 @@ defmodule ExAgent.Eval.Report do
 
   defp grading_error_runs(results) do
     Enum.count(results, fn result ->
-      is_nil(result.error) and Enum.any?(result.scores, &match?(%{error: true}, &1))
+      is_nil(result.error) and Result.grading_error?(result.scores)
     end)
   end
 
@@ -277,7 +283,9 @@ defmodule ExAgent.Eval.Report do
   These suite and shared-name deltas are descriptive.
 
   Comparable cases have scoring evidence and matching, verified digests in
-  both reports. An attempt contributes a numeric grade or a target error.
+  both reports. A target error is evidence of failure. An attempt that
+  completed the target contributes evidence if at least one grade was
+  emitted and no grader reported an error.
   The digest binds the input, expectations, case metadata, run
   options, execution and grading timeouts, and versioned evaluators. A
   scenario also binds its review configuration. The target may change. See
@@ -488,9 +496,12 @@ defmodule ExAgent.Eval.Report do
 
     failures =
       results
-      |> Enum.filter(&(Result.evidence?(&1) and not &1.passed))
+      |> Enum.filter(&Result.failed?/1)
       |> Enum.map(fn r ->
-        why = failure_detail(r, report.imported, include_content)
+        why =
+          if Fixtures.miss?(r),
+            do: Fixtures.miss_message(),
+            else: failure_detail(r, report.imported, include_content)
 
         "  FAIL #{r.case} ##{r.attempt}: #{why}"
       end)
@@ -570,7 +581,8 @@ defmodule ExAgent.Eval.Report do
   defp skipped_evaluation_lines(results) do
     counts =
       for result <- results,
-          %{name: name, score: nil, passed: nil} <- result.scores,
+          %{name: name, score: nil, passed: nil} = score <- result.scores,
+          score[:error] != true,
           reduce: %{} do
         counts -> Map.update(counts, name, 1, &(&1 + 1))
       end

@@ -266,10 +266,12 @@ The duration summaries use milliseconds. Tool durations distinguish measured
 worker time from batch duration. Request counts include corrective retries.
 Token sums use request stops and keep usage quality and coverage as tags.
 Missing token dimensions have no measurement. Run and request error counters
-group known diagnostics by type, including `"tool_requires_deferral"` for refusals
-before dispatch and `"deferral_unsupported"` for a callback that already ran.
-Custom types are grouped under `"other"`. The Fallback retry event reports
-the scheduled wait in `delay_ms`.
+group known diagnostics by type. These include `"store_migration_required"`,
+`"rate_limiter_migration_required"` and `"continuation_handoff_catalog_changed"`.
+Nested causes retain their enclosing type. A tool call refused before
+dispatch because it requires deferral reports `"tool_requires_deferral"`.
+Custom types share `"other"`.
+The Fallback retry event reports the scheduled wait in `delay_ms`.
 Guardrail trips count by stage and structured previews count by output mode.
 Compaction sums `estimated_tokens_saved` by status. Rate limiter waits,
 refusals and cooldowns count and summarize `wait_ms` by the configured quota

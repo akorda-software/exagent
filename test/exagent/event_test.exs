@@ -142,6 +142,44 @@ defmodule ExAgent.EventTest do
   end
 
   describe "serialization" do
+    test "terminal output names are optional and checked for both payload key types" do
+      for name <- ["quote-1", "9" <> String.duplicate("_", 63)] do
+        assert %{output_name: ^name} =
+                 Event.result_payload(%{
+                   status: :succeeded,
+                   output_mode: :tool,
+                   output_name: name
+                 })
+
+        for key <- [:output_name, "output_name"] do
+          event =
+            Event.new(type: :run_finished, seq: 0, payload: %{key => name, output: "private"})
+
+          stripped = Event.strip_content(event)
+          assert stripped.payload == %{key => name, output: nil}
+          assert Event.strip_content(stripped) == stripped
+        end
+      end
+
+      for name <- [nil, :quote, "", "private output", String.duplicate("x", 65), <<255>>, %{}] do
+        result = %{status: :succeeded, output_mode: :tool, output_name: name}
+        refute Map.has_key?(Event.result_payload(result), :output_name)
+
+        for key <- [:output_name, "output_name"] do
+          event = Event.new(type: :run_finished, seq: 0, payload: %{key => name})
+          assert is_nil(Event.strip_content(event).payload[key])
+        end
+      end
+
+      refute Map.has_key?(
+               Event.result_payload(%{status: :succeeded, output_mode: :text, output: "answer"}),
+               :output_name
+             )
+
+      paused = Event.new(type: :run_paused, seq: 0, payload: %{output_name: "quote"})
+      assert Event.strip_content(paused).payload == %{}
+    end
+
     test "an expanded Ecto projection fits the run's JSON payload limit" do
       output = %ExAgent.Test.DefaultOutput{name: String.duplicate("\n", 300), count: 1}
       limit = 512

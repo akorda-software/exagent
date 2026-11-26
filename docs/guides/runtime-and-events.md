@@ -629,6 +629,10 @@ carries `new_messages`, never the whole history: read it with
 `Server.history/1`. Publishing is synchronous: the run waits while the Server
 broadcasts each event.
 
+A `:run_finished` event for a tool output includes the selected branch in
+`payload.output_name`. It uses the name declared by the output tool.
+`Event.strip_content/1` keeps this field even when it clears `payload.output`.
+
 A model-directed transfer publishes `:run_handoff` after the source step
 closes. The specialist's events continue on the same run ID. The terminal
 can carry `handoff_target`. [Model-directed transfer](coordination.md#let-a-model-hand-off-the-turn)

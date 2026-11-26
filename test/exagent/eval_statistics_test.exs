@@ -220,6 +220,96 @@ defmodule ExAgent.EvalStatisticsTest do
     end
   end
 
+  test "a grading error leaves no evidence, including after a JSON round-trip" do
+    entry = Case.new("answer", "task")
+
+    evaluator =
+      Eval.evaluator("rubric", fn _ -> {:error, "grader unavailable"} end, version: "rubric-1")
+
+    target = fn _, _ -> {:ok, %{output: "answer"}} end
+    report = Eval.run(target, [entry], evaluators: [evaluator])
+
+    assert [%{passed: false, scores: [%{score: +0.0, error: true}]}] = report.results
+
+    reloaded = for version <- 1..3, do: {version, round_trip(report, version)}
+
+    for {version, restored} <- [{3, report} | reloaded] do
+      assert %{grading_error_runs: 1, grading_coverage: %{scored: 0, total: 1}} =
+               restored.summary
+
+      assert %{
+               comparable_case_count: 0,
+               verdict: :no_comparable_cases,
+               pass_rate_delta_interval: nil
+             } =
+               comparison = Report.compare(report, restored)
+
+      if version == 3 do
+        assert comparison.ungraded_cases == ["answer"]
+      else
+        assert comparison.unverified_cases == ["answer"]
+      end
+    end
+  end
+
+  test "a mixed grading error excludes the attempt and keeps emitted zeros and target errors" do
+    entry = Case.new("answer", "task")
+    criterion = Eval.evaluator("correct", &(&1.output != :wrong), version: "correct-1")
+
+    grader =
+      Eval.evaluator(
+        "second",
+        fn
+          %{output: :grader_unavailable} -> {:error, "grader unavailable"}
+          _ -> true
+        end,
+        version: "rubric-1"
+      )
+
+    eval = fn outputs ->
+      attempts = :atomics.new(1, [])
+
+      target = fn _, _ ->
+        case Enum.at(outputs, :atomics.add_get(attempts, 1, 1) - 1) do
+          :target_failure -> {:error, :target_unavailable}
+          value -> {:ok, %{output: value}}
+        end
+      end
+
+      Eval.run(target, [entry], evaluators: [criterion, grader], repeat: length(outputs))
+    end
+
+    baseline = eval.([:right, :wrong, :target_failure])
+    candidate = round_trip(eval.([:right, :wrong, :target_failure, :grader_unavailable]), 3)
+    passing = eval.([:right])
+
+    assert %{errors: 1, grading_error_runs: 1, grading_coverage: %{scored: 3, total: 3}} =
+             candidate.summary
+
+    assert [%{passed: false, scores: [%{score: 1.0}, %{error: true, score: +0.0}]}] =
+             Enum.filter(candidate.results, &(&1.attempt == 4))
+
+    assert %{regressed: [{"answer", 1.0, candidate_rate}]} = Report.compare(passing, candidate)
+    assert candidate_rate == 1 / 3
+
+    assert %{
+             comparable_case_count: 1,
+             common_case_pass_rate_delta: delta,
+             pass_rate_delta_interval: interval,
+             regressed: [],
+             improved: []
+           } = Report.compare(baseline, candidate)
+
+    assert delta == -1 / 12
+    assert interval == Report.compare(baseline, baseline).pass_rate_delta_interval
+  end
+
+  defp round_trip(report, version) do
+    assert {:ok, doc} = Report.to_map(report, version: version)
+    assert {:ok, restored} = doc |> Jason.encode!() |> Jason.decode!() |> Report.from_map()
+    restored
+  end
+
   test "a partly graded case uses only eligible attempts for paired point changes" do
     entry = Case.new("answer", "task")
     criterion = Eval.evaluator("criterion", & &1.output, version: "rubric-1")

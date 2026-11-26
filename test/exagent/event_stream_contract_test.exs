@@ -782,6 +782,60 @@ defmodule ExAgent.EventStreamContractTest do
   end
 
   describe "cut 9: one persistence shape" do
+    test "ETS projects the accepted output branch into its terminal event" do
+      name = ExAgent.EventStreamContractTest.OutputStore
+      start_supervised!({ExAgent.Store.ETS, name: name})
+      assert_output_terminal({ExAgent.Store.ETS, name}, :ephemeral)
+    end
+
+    @tag :postgres
+    test "PostgreSQL projects the accepted output branch into its terminal event" do
+      assert_output_terminal({ExAgent.Store.Postgres, ExAgent.TestRepo}, :durable)
+    end
+
+    defp assert_output_terminal(store, durability) do
+      id = "quote-" <> Base.url_encode64(:crypto.strong_rand_bytes(8), padding: false)
+      reply = {:tool_calls, [call("quote", "chosen", %{"value" => 9})]}
+
+      agent =
+        ExAgent.new(
+          model: %TestModel{script: [reply]},
+          output: [ExAgent.Output.tool(Answer, name: "quote"), :text]
+        )
+
+      config = ExAgent.Test.ContinuationTraceFixture.config(store, durability)
+
+      server =
+        start_server(agent,
+          agent_id: id,
+          namespace: id,
+          store: store,
+          continuation: Map.drop(config, [:id, :store]),
+          event_buffer: [max_events: 32, max_bytes: 131_072]
+        )
+
+      assert {:ok, %{output: %Answer{value: 9}, output_name: "quote", run_id: run_id}} =
+               Server.chat(server, "request a quote")
+
+      [terminal] = for %Event{type: :run_finished} = e <- live_events(), do: e
+      assert {:ok, %{items: items}} = Server.events_since(server, nil)
+      assert terminal in items
+
+      assert %Event{
+               version: 2,
+               run_id: ^run_id,
+               payload: %{
+                 output_name: "quote",
+                 output_mode: :tool,
+                 output: %{"value" => 9},
+                 persistence: %{mode: :atomic, status: :confirmed}
+               }
+             } = terminal
+
+      assert %{"version" => 2, "payload" => %{"output_name" => "quote", "output" => nil}} =
+               terminal |> Event.strip_content() |> Jason.encode!() |> Jason.decode!()
+    end
+
     test "health and terminal payloads share the persistence keys in every mode" do
       start_supervised!({ExAgent.Store.ETS, name: __MODULE__})
       store = {ExAgent.Store.ETS, __MODULE__}

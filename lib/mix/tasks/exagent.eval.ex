@@ -8,6 +8,8 @@ defmodule Mix.Tasks.Exagent.Eval do
   Saved reports and JSON output omit output previews and evaluator reasons.
   Text reports omit reasons and show portable diagnostics. Pass
   `--include-content` to include report content. Cassette redaction is separate.
+  Replay misses identify the case and attempt as `fixture_miss`.
+  The terminal prints the `--record-missing` command on stderr.
 
   Exit codes:
 
@@ -15,10 +17,10 @@ defmodule Mix.Tasks.Exagent.Eval do
   * 1 when the pass rate is below `--min-pass-rate` (default 1.0) or
     `--baseline` finds a regressed verdict or a significant regression on
     comparable cases. `--no-fail-on-regression` disables the baseline gate.
-  * 2 when the suite has no eligible attempts, an enabled baseline gate has
-    no comparable case pairs, the configuration is invalid, a cassette is
-    missing, unreadable or unwritten, a replay misses (including nested
-    reviews), or the replay guard denies a live model request.
+  * 2 when the suite has no emitted grades or target errors, an enabled
+    baseline gate has no comparable case pairs with evidence, the configuration
+    is invalid, a cassette is missing, unreadable or unwritten, a replay misses
+    (including nested reviews), or the replay guard denies a live model request.
   """
   alias ExAgent.{Eval, Fixture}
   alias ExAgent.Eval.{Fixtures, Report, Result}
@@ -120,7 +122,13 @@ defmodule Mix.Tasks.Exagent.Eval do
         do:
           Mix.shell().error("Replay denied #{denied} live model request(s) outside the fixtures")
 
-      if denied > 0 or Enum.any?(report.results, &fixture_error?/1) do
+      misses = Enum.filter(report.results, &Fixtures.miss?/1)
+
+      Enum.each(misses, fn result ->
+        Mix.shell().error("#{inspect(result.case)} ##{result.attempt} #{Fixtures.miss_message()}")
+      end)
+
+      if denied > 0 or misses != [] or Enum.any?(report.results, &fixture_error?/1) do
         2
       else
         gate = if opts[:fail_on_regression] != false, do: baseline_gate(baseline, report), else: 0
@@ -238,16 +246,24 @@ defmodule Mix.Tasks.Exagent.Eval do
 
   defp print_report("junit", report, _json, _include_content) do
     summary = report.summary
-    skipped = summary.grading_coverage.total - summary.grading_coverage.scored
-    failures = summary.runs - summary.passed - skipped
+    failures = Enum.count(report.results, &Result.failed?/1)
+    skipped = summary.runs - summary.passed - failures
 
     cases =
       Enum.map(report.results, fn r ->
         status =
           cond do
-            r.passed -> ""
-            Result.evidence?(r) -> "<failure/>"
-            true -> "<skipped/>"
+            r.passed ->
+              ""
+
+            Fixtures.miss?(r) ->
+              ~s|<failure type="fixture_miss" message="#{Fixtures.miss_message()}"/>|
+
+            Result.failed?(r) ->
+              "<failure/>"
+
+            true ->
+              "<skipped/>"
           end
 
         name =

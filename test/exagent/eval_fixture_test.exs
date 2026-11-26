@@ -457,6 +457,167 @@ defmodule ExAgent.EvalFixtureTest do
   end
 
   @tag :tmp_dir
+  test "the CLI exits 2 for a baseline with grading errors and keeps JUnit failures", %{
+    tmp_dir: dir
+  } do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/outage_eval.exs", """
+      defmodule GraderOutageSuite do
+        use ExAgent.Eval.Suite, name: "grader-outage"
+        alias ExAgent.{Eval, Models.Test}
+        def cases, do: [Eval.Case.new("answer", "task")]
+        def target(_), do: ExAgent.new(model: %Test{label: "answer"})
+        def evaluators do
+          outage? = Process.get(:grader_outage, true)
+
+          [
+            Eval.evaluator("rubric", fn _ ->
+              if outage?, do: {:error, "grader unavailable"}, else: true
+            end, version: "rubric-1")
+          ]
+        end
+      end
+      """)
+
+      runner = &mix_eval(&1, GraderOutageSuite)
+      threshold = ~w(--min-pass-rate 0.0)
+      baseline = threshold ++ ~w(--baseline outage.json)
+
+      {record_exit, junit} =
+        with_io(fn ->
+          runner.(threshold ++ ~w(--record --allow-ci-record --save outage.json --format junit))
+        end)
+
+      assert capture_io(:stderr, fn ->
+               assert runner.(baseline) == 2
+             end) =~
+               "Baseline gate has no comparable case pairs (0 changed, 0 unverified, 1 ungraded)"
+
+      assert record_exit == 2
+      assert junit =~ ~s(tests="1" failures="1" skipped="0")
+      assert junit =~ "<failure/>"
+
+      Process.put(:grader_outage, false)
+
+      assert capture_io(:stderr, fn ->
+               assert runner.(baseline) == 2
+             end) =~ "1 ungraded"
+
+      assert runner.(baseline ++ ~w(--no-fail-on-regression)) == 0
+    end)
+  end
+
+  @tag :tmp_dir
+  test "the CLI locates a missing target or grading recording in every format", %{tmp_dir: dir} do
+    File.cd!(dir, fn ->
+      File.mkdir_p!("evals")
+
+      File.write!("evals/replay_miss_eval.exs", """
+      defmodule ReplayMissSuite do
+        use ExAgent.Eval.Suite, name: "replay-miss"
+        alias ExAgent.{Eval, Models.Test}
+
+        def cases, do: [Eval.Case.new("quote & review", "task")]
+
+        def target(_) do
+          ExAgent.new(model: %Test{label: "answer"}, instructions: Process.get(:target_prompt, "v1"))
+        end
+
+        def evaluators do
+          grader = ExAgent.new(
+            model: %Test{label: "pass"}, instructions: Process.get(:grader_prompt, "v1")
+          )
+
+          [Eval.evaluator("rubric", fn outcome ->
+            # The status belongs to the replay even if the evaluator handles the error.
+            _ = ExAgent.run(grader, "review", fixture: outcome.fixture)
+            true
+          end, version: "rubric-1")]
+        end
+      end
+      """)
+
+      runner = &mix_eval(&1, ReplayMissSuite)
+      assert runner.(~w(--record --allow-ci-record)) == 0
+
+      for changed <- [:target_prompt, :grader_prompt] do
+        Process.put(changed, "private-replay-input")
+
+        for format <- ~w(text json junit) do
+          {{exit, stdout}, stderr} =
+            with_io(:stderr, fn ->
+              with_io(fn -> runner.(["--format", format]) end)
+            end)
+
+          assert exit == 2
+          assert stderr =~ "quote & review"
+          assert stderr =~ "#1"
+          assert stderr =~ "fixture_miss"
+          assert stderr =~ "--record-missing"
+          refute stdout =~ "private-replay-input"
+          refute stderr =~ "private-replay-input"
+
+          case format do
+            "text" ->
+              assert stdout =~ "FAIL quote & review #1"
+              assert stdout =~ "fixture_miss"
+              assert stdout =~ "--record-missing"
+
+            "json" ->
+              assert %{"results" => [%{"case" => "quote & review", "attempt" => 1} = row]} =
+                       doc = Jason.decode!(stdout)
+
+              diagnostic = %{"type" => "fixture_miss", "provider" => "fixture"}
+
+              case changed do
+                :target_prompt ->
+                  assert row["error"] == diagnostic
+
+                :grader_prompt ->
+                  assert is_nil(row["error"])
+
+                  assert [%{"error" => true, "reason" => nil, "diagnostic" => ^diagnostic}] =
+                           row["scores"]
+
+                  tampered =
+                    update_in(
+                      doc,
+                      ["results", Access.at(0), "scores", Access.at(0), "diagnostic"],
+                      &Map.put(&1, "request", "private")
+                    )
+
+                  assert {:error, :invalid_report} = Report.from_map(tampered)
+              end
+
+              assert {:ok, report} = Report.from_map(doc)
+              assert Report.format(report) =~ "fixture_miss"
+              assert Report.to_map(report) == {:ok, doc}
+
+              for version <- 1..2 do
+                assert {:ok, legacy} = Report.to_map(report, version: version)
+                assert {:ok, restored} = Report.from_map(legacy)
+                assert restored.summary == report.summary
+              end
+
+            "junit" ->
+              assert stdout =~ ~s(name="quote &amp; review #1")
+              assert stdout =~ ~s(<failure type="fixture_miss")
+              assert stdout =~ "--record-missing"
+          end
+        end
+
+        assert runner.(~w(--record-missing --allow-ci-record)) == 0
+        assert runner.([]) == 0
+        Process.delete(changed)
+        # Restore the baseline before independently changing the other section.
+        assert runner.(~w(--record --allow-ci-record)) == 0
+      end
+    end)
+  end
+
+  @tag :tmp_dir
   test "Mix reports keep excerpts and judge reasons out of CI by default", %{tmp_dir: dir} do
     File.cd!(dir, fn ->
       File.mkdir_p!("evals")
@@ -590,7 +751,7 @@ defmodule ExAgent.EvalFixtureTest do
       assert mix_eval(~w(--min-pass-rate 0.3), FailingCasesSuite) == 0
       assert mix_eval([], FailingCasesSuite) == 1
       assert mix_eval(~w(--only bad), FailingCasesSuite) == 1
-      assert mix_eval(~w(--only ungraded), FailingCasesSuite) == 1
+      assert mix_eval(~w(--only ungraded), FailingCasesSuite) == 2
 
       # record_missing cannot read a cassette: a fixture error, not a gate failure.
       [path | _] = Path.wildcard("evals/fixtures/*.json")

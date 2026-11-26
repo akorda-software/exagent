@@ -1251,6 +1251,10 @@ output: %MyApp.Refund{}}` to consume a refund. Text has a binary output and a ni
 branch name. Omit `:text` to require a structured branch. A single schema still
 uses `final_result`. Use tool mode for unions.
 
+Event v2 delivers the selected tool name as `payload.output_name` on
+`:run_finished`. Use this optional field to select the output renderer.
+[Terminal events](runtime-and-events.md#event-envelope-content-and-replay)
+
 ## Turn the output into a value
 
 `ExAgent.Output.function(name, schema, fun)` keeps the schema the model fills

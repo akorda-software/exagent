@@ -43,8 +43,8 @@ defmodule ExAgent.Event.Export do
 
   def content_field?(key), do: key in @content_keys
 
-  def payload(type, map) when type in [:run_finished, :run_paused],
-    do: project(map, [:persistence | @result])
+  def payload(:run_finished, map), do: project(map, [:persistence, :output_name | @result])
+  def payload(:run_paused, map), do: project(map, [:persistence | @result])
 
   def payload(:run_failed, map), do: error(map, [:persistence])
 
@@ -174,6 +174,8 @@ defmodule ExAgent.Event.Export do
   end
 
   defp field(:call_ref, value), do: if(ExAgent.Tool.Identity.call_ref?(value), do: value)
+
+  defp field(:output_name, value), do: if(ExAgent.Output.tool_name?(value), do: value)
 
   defp field(key, value) when key in [:from, :to, :handoff_target],
     do: if(ExAgent.Handoff.id?(value), do: value)

@@ -1193,7 +1193,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   de los embeds. Cuando falta un encoder Ecto, usa los campos y tipos del dump
   embebido. Acota los bytes JSON de ambas vías antes de convertir la salida.
   Un fallo deja `%{serialization_error: true}` en `output`. El terminal exitoso
-  publica la vía efectiva en `output_mode`. `result_payload/1` conserva `new_messages`.
+  publica la vía efectiva en `output_mode`. Si eligió una tool de salida,
+  `output_name` lleva el nombre validado de la rama, también en
+  `strip_content/1`. `result_payload/1` conserva `new_messages`.
   La historia completa se lee con `history/1`.
   - Contenido: los Events viven dentro de la frontera de confianza de la aplicación y llevan contenido
     completo (prompt, deltas, respuestas, args, resultados y outputs). `Event.strip_content/1` lo pone a
@@ -1244,6 +1246,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
     `metadata.usage.details` exporta los contadores numéricos conocidos con claves de cadena,
     como `"cached_tokens"`. Una clave ausente indica un valor desconocido.
     El `reason` de `:exception` es el diagnóstico acotado.
+    Los contadores etiquetan tipos públicos de Store, cuota y traspaso por
+    separado. Motivos propios del host comparten `"other"`.
+    `Telemetry.execute/3` es interno.
   - `[:exagent, :model, :request, :start|:stop|:exception]`, uno por petición admitida (§4); las medidas de
     tokens solo aparecen si el proveedor las informó. Un terminal incompleto del proveedor
     (`{:incomplete_response, f}`) es `:stop` con `finish_reason` y sus tokens, con cualquier modelo.
@@ -1967,7 +1972,8 @@ recibe `outcome = %{case, output, result, error}` (con `:fixtures`, también `fi
 `known_cost_cents` y `grading` (uso de los modelos de calificación del intento: `input_tokens`,
 `output_tokens`, `token_coverage`, `requests`, `request_coverage`, `cost_cents` y
 `known_cost_cents`, o `nil`). `Report.summary` incluye `runs`, `passed`, `pass_rate`, `errors`,
-`grading_coverage` (`%{scored, total}` entre runs sin error de target),
+`grading_coverage` (`%{scored, total}` entre runs sin error de target.
+`scored` exige al menos una nota emitida),
 `grading_error_runs`, `all_skipped_runs`, `paused_runs`, `evaluators` (`scored`, `errors`,
 `mean`, `pass_rate`), `cases`, `duration_ms` (p50/p95/max), los tokens y su cobertura,
 `requests`/`request_coverage`, `tool_calls`/`tool_call_coverage`, `cost_cents`,
@@ -1985,11 +1991,18 @@ Un dato opaco sin versión deja la procedencia incompleta.
 `comparable_case_count` mide los pares usados. `changed_cases` y
 `unverified_cases` indican cambios verificados y falta de procedencia.
 `ungraded_cases` indica huellas verificadas e iguales sin intentos
-elegibles en alguno de los lados. Si hay nombres en común pero ningún par, el veredicto es
+elegibles en alguno de los lados. Un fallo del target es evidencia. Una
+abstención no aporta una nota. Si falla algún evaluador, el intento queda
+fuera del pareado aunque otro haya emitido una nota.
+Si hay nombres en común pero ningún par, el veredicto es
 `:no_comparable_cases`. Sin nombres comunes es `:no_common_cases`.
 `Report.format/1` produce el texto
 de consola o CI sin razones del evaluador ni errores detallados.
 `Report.format/2` los incluye con `include_content: true`.
+El replay identifica `fixture_miss` por caso e intento. Los informes JSON
+lo guardan en el error del intento para peticiones del target. En v3 el
+diagnóstico de la nota identifica peticiones del grader. La salida de
+texto, JUnit y stderr sugiere `--record-missing`.
 `mix exagent.eval --baseline` sale 1 por un veredicto de regresión o una
 regresión significativa y sale 2 si faltan pares comprobados. El gate
 absoluto sale 2 cuando la suite carece de notas y errores de target.
@@ -2432,6 +2445,47 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Regresiones de lookup y entrega, fallo en el llamante,
   cassettes v1/v2 y C7 antes del intent. PostgreSQL privado prueba tablas
   y columnas ausentes, fallos en triggers y políticas SQL, y Doctor tras migrar.
+
+### 2026-11-26 — Evidencia de Eval, ramas terminales y categorías de métricas (ola 20)
+
+- **Problema.** El cero de un fallo de calificación contaba en cobertura y
+  producía un par inconcluso. Server perdía la rama que conocía el resultado.
+  Los contadores agrupaban diagnósticos tipados de Store y traspaso.
+- **Decisión.** Contar notas emitidas. Excluir del pareado intentos con error
+  de calificación y mantener los fallos del target. Proyectar la rama con
+  la validación del nombre de tool de salida. Mantener una lista fija de
+  categorías de métricas y documentar el emisor como interno.
+- **Alternativas.** El cero sintético sigue describiendo un fallo en JUnit
+  y en el resumen por evaluador. Usarlo como evidencia sesgaría el pareado.
+  Derivar la rama del contenido obligaría al reductor a leer el resultado.
+  Etiquetar cada error del host abriría la cardinalidad.
+- **Impacto y migración.** El gate sale 2 si carece de pares con evidencia.
+  JSON v1–v3 derivan la cobertura de los flags. Event v2 añade un campo
+  opcional. Los paneles pueden filtrar las categorías nuevas.
+  [Eval](../guides/migration.md#evaluation-baselines) ·
+  [Event v2](../guides/migration.md#typed-streams-and-event-v2) ·
+  [Métricas](../guides/migration.md#telemetry-and-traces-without-content)
+- **Evidencia.** Regresiones de cobertura, pareado mixto, CLI y JSON v1–v3.
+  Server entrega el mismo nombre a PubSub y al búfer con ETS y PostgreSQL
+  privado. Las pruebas ejercen el filtro de nombres y los contadores.
+
+### 2026-11-26 — Grabaciones ausentes en Eval (adopción ola 20)
+
+- **Problema.** Un replay sin coincidencia salía 2 con un error genérico
+  de proveedor. Un grader que absorbía el fallo podía dar un pase.
+- **Decisión.** Los informes proyectan `fixture_miss` a partir del primer
+  fallo confirmado de replay. Si ocurrió en calificación, su nota registra
+  un fallo de grader. Los mensajes guían al operador a `--record-missing`.
+- **Alternativas.** Exportar la razón interna puede divulgar rutas del
+  contenido. Reutilizar el error del target para un grader mezclaría los
+  recuentos. Se usa el diagnóstico fijo en el campo propio de cada origen.
+- **Impacto y migración.** JSON v3 admite `scores[].diagnostic` como campo
+  opcional. Los exports v1 y v2 conservan el flag de calificación. Los
+  lectores y escritores de cassettes usan sus formatos vigentes.
+  [Migración](../guides/migration.md#replay-misses-in-evaluation-reports)
+- **Evidencia.** Una cassette TestModel con entrada incompatible falla en
+  interacción y en calificación. CLI en los tres formatos, stderr y
+  round-trip verificados. `--record-missing` recupera el replay.
 
 ### 2026-11-26 — Verificación particionada estable (ola 19)
 

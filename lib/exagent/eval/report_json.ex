@@ -1,6 +1,6 @@
 defmodule ExAgent.Eval.ReportJSON do
   @moduledoc false
-  alias ExAgent.Eval.{Report, Result}
+  alias ExAgent.Eval.{Fixtures, Report, Result}
   alias ExAgent.Continuation.Record
   @top ~w(format version exagent created_at suite mode evaluators cases results warnings)
   @versions [1, 2, 3]
@@ -11,7 +11,8 @@ defmodule ExAgent.Eval.ReportJSON do
   # not necessarily loaded the modules that define these atoms
   # (String.to_existing_atom/1 would reject a valid report).
   @result_keys Map.new(["incomplete_turn", "turn_count" | @fields], &{&1, String.to_atom(&1)})
-  @score_keys Map.new(~w(name score passed reason error), &{&1, String.to_atom(&1)})
+  @score_fields ~w(name score passed reason error)
+  @score_keys Map.new(["diagnostic" | @score_fields], &{&1, String.to_atom(&1)})
   @case_keys %{"name" => :name, "digest" => :digest, "verified" => :verified}
   @evaluator_keys %{"name" => :name, "threshold" => :threshold, "version" => :version}
   @coverage_keys %{"input" => :input, "output" => :output}
@@ -79,13 +80,7 @@ defmodule ExAgent.Eval.ReportJSON do
         row = %{
           row
           | error: if(report.imported, do: r.error, else: diagnostic(r.error)),
-            scores:
-              Enum.map(r.scores, fn score ->
-                score
-                |> Map.delete(:fixture_error)
-                |> Map.put_new(:error, false)
-                |> Map.update!(:reason, &if(reasons, do: preview(&1, @max_reason)))
-              end)
+            scores: Enum.map(r.scores, &encode_score(&1, reasons, version))
         }
 
         if max == 0, do: row, else: Map.put(row, :output_preview, preview(r.output, max))
@@ -119,6 +114,15 @@ defmodule ExAgent.Eval.ReportJSON do
   defp encode_cases(cases, 3), do: cases
   defp encode_cases(cases, _version), do: Enum.map(cases, &Map.delete(&1, :verified))
 
+  defp encode_score(score, reasons, version) do
+    score = if version == 3, do: score, else: Map.delete(score, :diagnostic)
+
+    score
+    |> Map.delete(:fixture_error)
+    |> Map.put_new(:error, false)
+    |> Map.update!(:reason, &if(reasons, do: preview(&1, @max_reason)))
+  end
+
   defp portable_map(doc) do
     with {:ok, json} <- Jason.encode(doc, maps: :strict),
          {:ok, map} <- Jason.decode(json),
@@ -134,7 +138,12 @@ defmodule ExAgent.Eval.ReportJSON do
 
   defp diagnostic(nil), do: nil
 
-  defp diagnostic(error), do: ExAgent.ErrorProjection.diagnostic(error)
+  defp diagnostic(error) do
+    if Fixtures.miss?(error),
+      do: Fixtures.miss_diagnostic(),
+      else: ExAgent.ErrorProjection.diagnostic(error)
+  end
+
   defp preview(nil, _), do: nil
 
   defp preview(term, max) do
@@ -200,12 +209,13 @@ defmodule ExAgent.Eval.ReportJSON do
     coverage = decode_coverage(row["token_coverage"])
 
     scores =
-      for s <- row["scores"],
-          do:
-            if(s["error"],
-              do: keys(s, @score_keys),
-              else: keys(Map.delete(s, "error"), @score_keys)
-            )
+      for s <- row["scores"] do
+        score = keys(if(s["error"], do: s, else: Map.delete(s, "error")), @score_keys)
+
+        if Map.has_key?(score, :diagnostic),
+          do: %{score | diagnostic: Fixtures.miss_diagnostic()},
+          else: score
+      end
 
     attrs = row |> Map.delete("output_preview") |> keys(@result_keys)
 
@@ -298,7 +308,7 @@ defmodule ExAgent.Eval.ReportJSON do
         &(is_nil(r[&1]) or (is_number(r[&1]) and r[&1] >= 0))
       ) and
       coverage?(r["token_coverage"]) and (is_nil(r["grading"]) or grading?(r["grading"])) and
-      is_list(r["scores"]) and Enum.all?(r["scores"], &score?/1)
+      is_list(r["scores"]) and Enum.all?(r["scores"], &score?(&1, version))
   end
 
   defp row_fields?(%{"turn_count" => turns, "incomplete_turn" => incomplete} = row, version)
@@ -341,9 +351,14 @@ defmodule ExAgent.Eval.ReportJSON do
 
   defp diagnostic?(_), do: false
 
-  defp score?(s),
+  defp score?(s, 3) when is_map_key(s, "diagnostic") do
+    s["error"] == true and s["score"] == 0 and s["passed"] == false and
+      Fixtures.miss?(s["diagnostic"]) and score?(Map.delete(s, "diagnostic"), 3)
+  end
+
+  defp score?(s, _version),
     do:
-      Record.exact?(s, ~w(name score passed reason error)) and is_binary(s["name"]) and
+      Record.exact?(s, @score_fields) and is_binary(s["name"]) and
         (is_nil(s["score"]) or rate?(s["score"])) and s["passed"] in [true, false, nil] and
         is_boolean(s["error"]) and nullable_text?(s["reason"])
 end
