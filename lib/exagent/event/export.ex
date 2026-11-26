@@ -166,7 +166,7 @@ defmodule ExAgent.Event.Export do
         via: [:handoff, :model_handoff],
         kind: ~w(agent human approval deferred)a,
         status: ~w(ok error applied confirmed unconfirmed succeeded paused failed running
-                   cancelled cancelled_before_start deferred tool_error validation_error
+                   cancelled cancelled_before_start uncertain deferred tool_error validation_error
                    denied unknown not_executed)a
       ] do
     values = labels ++ Enum.map(labels, &Atom.to_string/1)

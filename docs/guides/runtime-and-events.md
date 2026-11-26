@@ -333,9 +333,9 @@ answers `{:error, :superseded}` instead of admitting a turn that cannot start.
 | --- | --- | --- |
 | `:idle` | No run is active; queued turns start in order. | a submission |
 | `:running` | One owned worker runs. `chat/3`, `set_model/3` and `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue. | the run's terminal |
-| `:paused` | A durable continuation waits for a decision or a deferred result. | `decide/4` or `supply_result/4`, then `resume/2`, or `abort_run/3` or `abort/2` |
-| `:blocked` | The durable continuation needs recovery: its record is claimed or uncertain, its save is unconfirmed or a continuation run failed. | `checkpoint/2`, `resume/2` on a ready record, or `abort/2` |
-| `:reset_required` | The restored history ends in an unanswered tool batch. | `reset/2` or `abort/2` |
+| `:paused` | A durable continuation waits for a decision or a deferred result. | Decide or supply the result, then resume. A confirmed cancellation releases the turn or blocks for reconciliation. |
+| `:blocked` | The durable continuation needs recovery. Its record is claimed or uncertain, its save is unconfirmed or a continuation run failed. | Confirm the pending checkpoint, reconcile an outstanding effect or resume a ready record. |
+| `:reset_required` | A terminal record has an unanswered tool batch in its stored history. | `reset/2` clears the history. |
 
 In `:paused`, `:blocked` and `:reset_required`, `chat/3` and
 `set_model/3` return `{:error, :continuation_pending}` and queued turns wait;
@@ -1056,9 +1056,21 @@ journal revision observed by the Server. A competing write returns
 `{:error, :continuation_abort_conflict}`. Inspect the current journal before
 issuing another command. A resumed continuation keeps its run ID.
 
+Once the Store confirms the paused cancellation, PubSub and demand readers
+receive the same root `:server_request_cancelled` event with the original
+run ID, request ID and confirmed atomic revision. The same CAS retires the
+unfinished turn from history and preserves earlier accepted messages. With
+`payload.status: :cancelled`, the Server can accept and drain turns without
+a reset, even after restart. Render `:uncertain` as pending reconciliation
+and inspect the effect through `Server.continuation/2`. For an external
+deferral, use `Server.supply_result/4` with the confirmed result to unblock
+the owning process.
+[Recover uncertainty](durability-and-approvals.md#recover-uncertainty-explicitly)
+
 `Server.abort/2` acts on the Server's current work, so repeating it can cancel
-the next queued turn once it starts. Tool effects already performed remain in
-effect. The Server forcibly stops its direct run task and waits for it to
+the next queued turn once it starts. It uses the observed revision when the
+current turn is a C7 pause. Tool effects already performed remain in effect.
+The Server forcibly stops its direct run task and waits for it to
 exit. Owned descendants are cleaned up by their own monitors. A remote
 operation may still complete, and a native call that cannot be interrupted
 can delay local task termination.
@@ -1069,6 +1081,9 @@ memory and blocks further persistent mutations with
 `{:error, :checkpoint_pending}`. Retry the exact save with
 `Server.checkpoint/2`. It returns `:ok` once nothing is pending, or another
 `CheckpointError` if the save is still unconfirmed.
+When the retry confirms a paused cancellation, the live owner emits the
+event for that cancellation's original revision. After an owner restart,
+query the persisted continuation for the outcome.
 
 `abort/2`, `abort_run/3`, `reset/2`, `checkpoint/2` and `set_model/3` return
 `{:error, :unavailable}` when no Server process exists and

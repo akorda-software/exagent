@@ -34,12 +34,17 @@ that match the installed version.
   `deps/exagent/docs/guides/tools-and-output.md`.
 - Offer confirmed terminals to `Eval.Online`. Set `:grading_backend`
   for durable Jobs and bind the effective version in `Eval.Online.Durable`.
-  For C7, configure the authorized source Store. See
+  For C7 receipt offers, configure the authorized source Store. See
   `deps/exagent/docs/guides/testing.md`.
+- Match `:server_request_cancelled` to the original run and request IDs.
+  For a paused C7 turn, `payload.status: :uncertain` requires effect
+  reconciliation. A confirmed `:cancelled` event is ready for Eval Online.
 - Apply the PostgreSQL v3 migration before enabling `segments: true` on the
   Store descriptor. Use that descriptor on every reader of segmented records.
   See `deps/exagent/docs/guides/migration.md`.
 - Apply PostgreSQL Store migration 4 before C7 writes or run listings. Use
   `ExAgent.Store.Postgres.rebuild_run_headers/1` for existing journals.
-  Inspect an authorized run with `ExAgent.Continuation.get/3` and
-  `diagnostics: true` when you need its stored body.
+  Read an authorized run with `ExAgent.Continuation.get/2` or
+  `ExAgent.Server.continuation/2`. Pass the returned `:continuation` to resume
+  a `:ready` or `:approved` run with its saved configuration. Use
+  `diagnostics: true` when you need the stored body.

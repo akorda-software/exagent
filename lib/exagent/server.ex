@@ -23,12 +23,13 @@ defmodule ExAgent.Server do
       `reset/2` return `{:error, :busy}`. `send_message/3` and `steer/3` queue
       by default. Pass `queue: false` to `send_message/3` to require an idle Server.
     * `:paused`: a durable continuation waits for `decide/4` or
-      `supply_result/4`, then `resume/2`.
+      `supply_result/4`, then `resume/2`. Use `abort_run/3` to cancel it.
     * `:blocked`: the durable continuation needs recovery because its record is
       claimed or uncertain, its last save is unconfirmed, or a continuation run
-      failed. `checkpoint/2`, `resume/2` on a ready record and `abort/2` leave it.
+      failed. Confirm the pending checkpoint, reconcile an outstanding effect
+      or resume a ready record.
     * `:reset_required`: the restored history ends in an unanswered tool batch.
-      `reset/2` or `abort/2` leaves it.
+      `reset/2` clears the history and leaves this state.
 
   In `:paused`, `:blocked` and `:reset_required`, `chat/3` and `set_model/3`
   return `{:error, :continuation_pending}` and queued turns wait.
@@ -46,9 +47,10 @@ defmodule ExAgent.Server do
 
   `health/1` and terminal event payloads carry the same `:persistence` map:
   `%{mode: :disabled | :snapshot | :atomic, status: :confirmed | :unconfirmed,
-  revision: non_neg_integer() | nil, error: map() | nil}`. `revision` belongs to
-  the state held in memory; while `status` is `:unconfirmed`, the Store may hold
-  an earlier one and `error` describes the failed save.
+  revision: non_neg_integer() | nil, error: map() | nil}`.
+  Health reports the owner's revision. A terminal event reports the revision
+  it acknowledges. While `status` is `:unconfirmed`, the Store may hold an
+  earlier revision and `error` describes the failed save.
   A C7 SQL 4 error appears as `{:store_migration_required, 4}` in
   `ExAgent.CheckpointError` and as a bounded `"store_migration_required"`
   diagnostic with `version: 4` in health and terminal events. Apply the
@@ -100,7 +102,7 @@ defmodule ExAgent.Server do
     Store
   }
 
-  alias ExAgent.Continuation.{Checkpoint, ToolEvidence}
+  alias ExAgent.Continuation.{Checkpoint, Record, ToolEvidence}
   alias ExAgent.Message.Usage
   alias ExAgent.Message.Part.JobNotice
   alias ExAgent.Options
@@ -164,6 +166,7 @@ defmodule ExAgent.Server do
               checkpoint_error: nil,
               continuation_config: nil,
               continuation_reference: nil,
+              paused_request_id: nil,
               continuation_checkpoint: nil,
               continuation_checkpoint_error: nil,
               continuation_abort_run_id: nil,
@@ -424,6 +427,7 @@ defmodule ExAgent.Server do
   `:timeout` (5000 ms) bounds the caller's wait, including Store IO.
   A call that exits without a reply returns `{:error, :result_unconfirmed}`.
   Repeating this call can cancel the next queued run once it starts.
+  An observed C7 pause uses the same cancellation as `abort_run/3`.
   Use `abort_run/3` to target a specific turn.
   """
   def abort(server, opts \\ []),
@@ -445,9 +449,16 @@ defmodule ExAgent.Server do
 
   A paused C7 turn uses the Server's observed record lifetime and revision.
   A competing transition returns `{:error, :continuation_abort_conflict}`.
-  If its checkpoint is unconfirmed, recover it with `checkpoint/2`.
-  Existing effects remain in the journal. A resumed continuation uses the
-  same run ID.
+  After the Store confirms the cancellation, the Server emits
+  `:server_request_cancelled` with the original run and request IDs. Its
+  `payload.status` is `:cancelled` or `:uncertain` when an effect still needs
+  reconciliation. Both confirmed writes return `:ok`. If the save is
+  unconfirmed, retry it with `checkpoint/2`.
+  That retry emits the event once it confirms the original transition.
+  The snapshot keeps the preceding history and drops the unfinished turn.
+  Existing effects remain in the journal. The next queued turn can start
+  once the cancellation and any required reconciliation are confirmed.
+  A resumed continuation uses the same run ID.
 
   Returns `{:error, :run_not_active}` when the ID has no cancellable turn.
   Accepts `:timeout` and the same delivery receipts as `abort/2`.
@@ -670,6 +681,8 @@ defmodule ExAgent.Server do
 
   @doc """
   Query the persisted continuation independently of PubSub delivery.
+  For a `:ready` or `:approved` run, `:continuation` is the exact revision's
+  resume reference. In other states it is `nil`.
   Pass `diagnostics: true` to include the stored body as in
   `ExAgent.Continuation.get/3`. The `:timeout` option bounds the read.
   Returns `{:error, :unavailable}` if the Server does not reply.
@@ -996,6 +1009,7 @@ defmodule ExAgent.Server do
          status: Map.get(restored, :status, :idle),
          continuation_config: prepared.continuation,
          continuation_reference: Map.get(restored, :continuation),
+         paused_request_id: Map.get(restored, :paused_request_id),
          topic: Event.agent_topic(id, prepared.namespace),
          pubsub: prepared.pubsub,
          store: store,
@@ -1274,7 +1288,7 @@ defmodule ExAgent.Server do
   def handle_call({:resume, opts}, from, state) do
     with :ok <- approve_admission(state, opts),
          {:ok, %{"execution" => %{"state" => "ready"}} = record, state} <- fenced_record(state) do
-      ref = record_reference(record, state.agent_id)
+      ref = Record.runtime_reference(record, state.agent_id)
 
       base =
         case record["execution"]["progress"]["conversation_usage"] do
@@ -1309,7 +1323,9 @@ defmodule ExAgent.Server do
 
       token ->
         case ExAgent.Continuation.retry_checkpoint(state.store, token) do
-          {:ok, %{record: record}} ->
+          {:ok, %{record: record, receipt: receipt}} ->
+            state = publish_paused_cancellation(state, token, receipt)
+
             state =
               state_from_record(
                 %{
@@ -1387,6 +1403,13 @@ defmodule ExAgent.Server do
 
   def handle_call(:abort, _from, %{continuation_checkpoint: token} = state)
       when not is_nil(token), do: {:reply, {:error, :checkpoint_pending}, state}
+
+  def handle_call(
+        :abort,
+        _from,
+        %{status: :paused, continuation_reference: %{run_id: id}} = state
+      ),
+      do: abort_paused(state, id)
 
   def handle_call(:abort, _from, %{continuation_config: config} = state)
       when not is_nil(config) do
@@ -2221,6 +2244,7 @@ defmodule ExAgent.Server do
          %{
            state
            | continuation_reference: Map.get(progress, :continuation),
+             paused_request_id: if(progress[:status] == :paused, do: cur.request_id),
              continuation_checkpoint: token,
              continuation_checkpoint_error: token && run_checkpoint_error(token, outcome)
          }}
@@ -2452,7 +2476,8 @@ defmodule ExAgent.Server do
          revision: snapshot.revision,
          snapshot_fence: ExAgent.Continuation.Writer.snapshot_fence(record),
          status: status,
-         continuation: record_reference(record, config.id)
+         continuation: Record.runtime_reference(record, config.id),
+         paused_request_id: if(status == :paused, do: record["execution"]["request_id"])
        }}
     end
   end
@@ -2479,6 +2504,7 @@ defmodule ExAgent.Server do
             revision: restored.revision,
             snapshot_fence: restored.snapshot_fence,
             continuation_reference: restored.continuation,
+            paused_request_id: restored.paused_request_id,
             status: if(state.current, do: :running, else: restored.status)
         }
 
@@ -2514,6 +2540,7 @@ defmodule ExAgent.Server do
       state
       | status: :idle,
         continuation_reference: nil,
+        paused_request_id: nil,
         continuation_abort_run_id: nil,
         snapshot_fence: :absent,
         continuation_abort_request_id: nil
@@ -2682,8 +2709,8 @@ defmodule ExAgent.Server do
 
     with :ok <- ExAgent.Retention.check(token, limit, :checkpoint) do
       case ExAgent.Continuation.retry_checkpoint(state.store, token) do
-        {:ok, %{record: record}} ->
-          {{:ok, record}, state}
+        {:ok, %{record: record, receipt: receipt}} ->
+          {{:ok, record}, publish_paused_cancellation(state, token, receipt)}
 
         {:error, reason}
         when attempts == :paused and reason in [:conflict, :record_mismatch, :not_found] ->
@@ -2703,15 +2730,25 @@ defmodule ExAgent.Server do
     end
   end
 
-  defp record_reference(record, id),
-    do: %{
-      version: 1,
-      id: id,
-      record_id: record["record_id"],
-      revision: record["revision"],
-      run_id: record["execution"]["run_id"],
-      attempt_id: record["execution"]["attempt_id"]
-    }
+  # A retry may return a newer record. The receipt proves the status and
+  # revision of the original cancellation, and the pause held its request ID.
+  defp publish_paused_cancellation(
+         state,
+         %{"command" => %{"operation" => "cancel", "payload" => %{"run_id" => run_id}}},
+         %{"run_id" => run_id, "revision" => revision, "state" => status}
+       )
+       when status in ["cancelled", "uncertain"] do
+    payload =
+      Map.merge(Event.error_payload(:cancelled), %{
+        status: ExAgent.Continuation.stored_status(status),
+        persistence: ExAgent.ServerPersistence.atomic(revision, nil)
+      })
+
+    request = %{run_id: run_id, request_id: state.paused_request_id}
+    broadcast(state, :server_request_cancelled, request, payload)
+  end
+
+  defp publish_paused_cancellation(state, _token, _receipt), do: state
 
   defp load_state(nil, _),
     do: {:ok, %{history: [], usage: Usage.sum([]), revision: 0, absent: true}}

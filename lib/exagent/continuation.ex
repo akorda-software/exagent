@@ -131,6 +131,7 @@ defmodule ExAgent.Continuation do
           required(:kind) => :agent | :composition | :flow,
           required(:record_id) => String.t(),
           required(:run_id) => String.t(),
+          required(:continuation) => continuation_reference() | nil,
           required(:definition) => versioned_reference(),
           required(:policy) => versioned_reference(),
           required(:handoff_policies) => %{String.t() => versioned_reference()},
@@ -344,6 +345,10 @@ defmodule ExAgent.Continuation do
   each guarded destination's slash-delimited path to its saved policy
   reference, including destinations the run has yet to visit.
 
+  `:continuation` is the exact reference to pass to resume when the record
+  is `:ready` or `:approved`. It is `nil` in every other state. Resume still
+  checks the saved revision and the host's runtime bindings.
+
   Effects summarize the journal without tool arguments or results. Each
   carries the opaque `:call_ref` of its call. To inspect the stored body,
   pass `diagnostics: true` and read `:record`. The body uses the internal
@@ -361,12 +366,14 @@ defmodule ExAgent.Continuation do
 
     with {:ok, record} <- Store.load_record(store, :agent, id) do
       e = record["execution"]
+      summary = RunHeader.summary(record)
 
       details =
-        Map.merge(RunHeader.summary(record), %{
+        Map.merge(summary, %{
           kind: kind(record),
           record_id: record["record_id"],
           run_id: e["run_id"],
+          continuation: resumable_reference(record, id, summary.status),
           definition: e["definition"],
           policy: e["policy"],
           handoff_policies: HandoffJournal.policy_references(e["progress"]["runtime"]),
@@ -1129,8 +1136,8 @@ defmodule ExAgent.Continuation do
     state = status(record)
 
     reference =
-      if receipt["revision"] == record["revision"] and state in [:ready, :approved],
-        do: Record.runtime_reference(record, id)
+      if receipt["revision"] == record["revision"],
+        do: resumable_reference(record, id, state)
 
     reply = %{
       status: state,
@@ -1148,6 +1155,11 @@ defmodule ExAgent.Continuation do
   end
 
   defp reply({:error, _} = error, _, _), do: error
+
+  defp resumable_reference(record, id, state) when state in [:ready, :approved],
+    do: Record.runtime_reference(record, id)
+
+  defp resumable_reference(_, _, _), do: nil
 
   defp binding?(opts),
     do:

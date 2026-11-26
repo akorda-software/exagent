@@ -6,9 +6,9 @@ defmodule ExAgent.ServerPersistence do
   #   %{mode: :disabled | :snapshot | :atomic, status: :confirmed | :unconfirmed,
   #     revision: non_neg_integer() | nil, error: map() | nil}
   #
-  # `revision` belongs to the state held in memory. While `status` is
-  # `:unconfirmed`, the Store may hold an earlier revision and `error` projects
-  # the CheckpointError of the failed save.
+  # `revision` refers to the state observed by health or reported by the event.
+  # While `status` is `:unconfirmed`, the Store may hold an earlier revision and
+  # `error` projects the CheckpointError of the failed save.
   alias ExAgent.{CheckpointError, Event, RuntimeCheckpoint}
 
   def snapshot(state) do

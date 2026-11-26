@@ -153,6 +153,7 @@ defmodule ExAgent.ContinuationApprovalTest do
     assert summary.definition === record["execution"]["definition"]
     assert summary.policy === record["execution"]["policy"]
     assert summary.handoff_policies == %{}
+    assert %{continuation: nil} = summary
     refute Map.has_key?(summary, :record)
     assert {:ok, ^summary} = Continuation.get(store, id, diagnostics: false)
     assert {:ok, %{record: ^record} = diagnostic} = Continuation.get(store, id, diagnostics: true)
@@ -252,6 +253,7 @@ defmodule ExAgent.ContinuationApprovalTest do
              Continuation.decide(store, request, :approve, opts)
 
     assert ref.record_id == request.record_id and ref.revision == request.revision + 1
+    assert {:ok, %{status: :approved, continuation: ^ref}} = Continuation.get(store, id)
 
     assert {:ok, %{replayed: true, continuation: ^ref}} =
              Continuation.decide(store, request, :approve, opts)

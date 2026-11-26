@@ -644,17 +644,16 @@ Resolve the trusted agent, scoped Store, continuation config and run options
 from the ID through the existing host authorization.
 
 The 2.3 dispatcher read `record["record_id"]` and `record["revision"]`.
-In 3.0, replace that branch in your copy of `job_dispatch.ex` with the fields
-from `Continuation.get/2`. The old `:record` pattern misses an approved
-view. A worker with a recovery fallback can report `:host_recovery_required`.
+In 3.0, take the `:continuation` reference from `Continuation.get/2`
+in your copy of `job_dispatch.ex`. The read returns the same reference as
+the current administrative acknowledgement for a ready or approved run.
+`Server.continuation/2` provides it when reading through a live Server.
 
 ```elixir
 alias ExAgent.Continuation
 
 case Continuation.get(config.store, config.id) do
-  {:ok, %{status: status, id: id, record_id: record_id, revision: revision}}
-  when status in [:approved, :ready] ->
-    reference = %{id: id, record_id: record_id, revision: revision}
+  {:ok, %{continuation: %{} = reference}} ->
     ExAgent.resume(agent, reference, Keyword.put(run_opts, :continuation, config))
 
   other ->
@@ -1569,9 +1568,19 @@ now covers queued and paused C7 turns as well as active turns. Handle
 `:server_request_cancelled` with status `:cancelled_before_start` for a queued
 discard. The admission key still identifies its original receipt, so issuing
 another turn requires a fresh key. After `:continuation_abort_conflict`,
-inspect the current C7 revision. For an unconfirmed checkpoint, retry
-`Server.checkpoint/2` with the live owner. Existing Stores use the same
-schemas and record formats.
+inspect the current C7 revision.
+
+Handle `:server_request_cancelled` for paused C7 turns too. Match the
+original run and request IDs and read `payload.status`. Use `:cancelled`
+for a closed turn and `:uncertain` for a turn that still needs effect
+reconciliation. Offer only the settled event to Eval Online. For an
+unconfirmed checkpoint, retry `Server.checkpoint/2` with the live owner.
+The event follows confirmation and carries the original atomic revision.
+The CAS keeps the earlier accepted history and removes the unfinished turn
+from the snapshot. The effects remain in the journal. The next turn can
+start as soon as cancellation and any required reconciliation are confirmed.
+Remove automatic `reset/2` calls after cancelling a pause to preserve
+earlier history. Existing Stores use the same schemas and record formats.
 
 `Conversations` now admits at most 16 distinct cold keys per manager and
 node by default. To change this, set `max_activations:` in its supervisor

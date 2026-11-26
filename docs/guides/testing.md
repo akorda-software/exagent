@@ -827,9 +827,12 @@ authorized source partition. A namespace supplied on the receipt and any
 tool Events must match the Store's namespace. The host binds native replies
 and unscoped telemetry to the authorized origin.
 A confirmed queued cancellation with a reserved run ID has status
-`:cancelled_before_start`. A confirmed cancellation of an active run has
-status `:cancelled` and requires the matching partial or a settled C7 record.
-An unconfirmed write, a pause or a lost reply does not authorize grading.
+`:cancelled_before_start`. For a paused C7 turn, offer its
+`:server_request_cancelled` event with `payload.status: :cancelled` and a
+confirmed atomic revision. For an active run, offer the matching
+cancelled partial with confirmed persistence or a settled C7 record.
+A pause, an `:uncertain` cancellation or an unconfirmed write needs a
+confirmed terminal before grading.
 After a successful snapshot checkpoint retry, the host can offer the original
 terminal held in `CheckpointError.result`. The C7 worker never invokes resume.
 It emits `[:exagent, :eval, :online, :discard]` if it cannot confirm a receipt.

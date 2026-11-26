@@ -4,7 +4,7 @@ defmodule ExAgent.ConversationsClusterTest do
   use ExUnit.Case, async: false
   import ExAgent.TestSupport.Read, only: [read_ok!: 1]
 
-  alias ExAgent.{Conversations, Event, Server, Store}
+  alias ExAgent.{Conversations, Event, Permissions, Server, Store}
   alias ExAgent.Test.ConversationCluster, as: Cluster
 
   @moduletag timeout: 120_000
@@ -150,6 +150,53 @@ defmodule ExAgent.ConversationsClusterTest do
 
     assert {:ok, %{status: :idle}} =
              call(b, Conversations, :call, [@name, @key, &Server.health/1])
+  end
+
+  @tag :distributed
+  test "a remote caller cancels a restored pause without losing accepted history" do
+    {a, a_node} = peer("cancel_owner")
+    {b, b_node} = peer("cancel_caller")
+    connect(a, b, b_node)
+    store = {Cluster.RemoteStore, {a_node, Store.ETS}}
+
+    for p <- [a, b] do
+      {:ok, _} = call(p, Application, :ensure_all_started, [:exagent])
+      :ok = call(p, Cluster, :setup_node, [])
+      {:ok, _} = call(p, Cluster, :start_conversations, [@name, store, [registry: :global]])
+    end
+
+    {:ok, owner} = call(a, Conversations, :ensure, [@name, @key])
+    assert {:ok, %{output: "done"}} = call(a, Server, :chat, [owner, "previous"])
+    options = [request_id: "pause-from-a", permissions: Permissions.new!(default: :ask)]
+
+    assert {:ok, %{status: :paused, run_id: run}} =
+             call(a, Server, :chat, [owner, "cancel this", options])
+
+    assert :ok = call(a, Conversations, :stop, [@name, @key])
+    assert {:ok, restored} = call(a, Conversations, :ensure, [@name, @key, [create: false]])
+    refute restored == owner
+    assert :ok = call(a, :global, :sync, [])
+    assert {:ok, ^restored} = call(b, Conversations, :ensure, [@name, @key])
+
+    assert :ok = call(b, Server, :abort_run, [restored, run])
+    assert {:ok, %{status: :idle}} = call(b, Server, :health, [restored])
+
+    assert {:ok,
+            %{
+              items: [
+                %Event{
+                  type: :server_request_cancelled,
+                  run_id: ^run,
+                  request_id: "pause-from-a",
+                  payload: %{status: :cancelled, persistence: %{status: :confirmed}}
+                }
+              ]
+            }} = call(b, Server, :events_since, [restored, nil])
+
+    assert {:ok, %{output: "done"}} = call(b, Cluster, :chat, [@name, @key, "next"])
+    assert call(b, Cluster, :prompts, [restored]) == ["previous", "next"]
+    assert counts(a) == {5, 2}
+    assert counts(b) == {0, 0}
   end
 
   @tag :distributed

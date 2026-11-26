@@ -230,26 +230,27 @@ with the definitions and policies that created it. A mismatch returns
 
 Use `Continuation.get/2` to choose what to load in a resume worker. The
 details contain the saved `:definition`, `:policy` and `:handoff_policies`
-from one revision. Each reference has string keys `"id"` and `"version"`.
+from one revision. Each configuration reference has string keys `"id"`
+and `"version"`.
 `:handoff_policies` maps guarded destination paths such as `"returns"` or
 `"returns/refunds"` to their references. It is empty for runs without
-bound destination rules. These fields carry references only.
+bound destination rules. For `:ready` and `:approved` the same read supplies
+the exact resume reference as `:continuation`. Other states return `nil`
+in that field. `Server.continuation/2` exposes the same details.
 
 Keep a trusted host catalog keyed by those three fields. Each entry holds
 the configured agent, its destination catalog and the matching continuation
-options. After approval, use the returned resume reference to check that
-the details still describe the same run and revision.
+options. When a worker receives a reference from approval, compare it with
+the one in the current details before loading the configuration.
 
 ```elixir
 def resume_approved(store, ref, catalog) do
-  expected = Map.take(ref, [:record_id, :revision, :run_id])
-
   with {:ok, saved} <- ExAgent.Continuation.get(store, ref.id),
-       true <- Map.take(saved, Map.keys(expected)) == expected,
+       true <- saved.continuation == ref,
        key = {saved.definition, saved.policy, saved.handoff_policies},
        {:ok, {agent, config}} <- Map.fetch(catalog, key) do
     config = Map.merge(config, %{store: store, id: ref.id})
-    ExAgent.resume(agent, ref, continuation: config)
+    ExAgent.resume(agent, saved.continuation, continuation: config)
   else
     :error -> {:error, :saved_configuration_unavailable}
     false -> {:error, :continuation_conflict}

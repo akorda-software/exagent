@@ -508,8 +508,8 @@ phase is also available when reading those records.
 If an earlier version already claimed the ID after this mistake, inspect
 the record with `ExAgent.Continuation.get/2`. For an idle Flow with an
 expired claim, use `ExAgent.Continuation.recover/3` with the current revision.
-Once it is ready, pass the recovered revision and original Flow definition
-to `Flow.resume/3`.
+Once it is ready, pass the `:continuation` from the recovery reply or a fresh
+`Continuation.get/2` read to `Flow.resume/3` with the original Flow definition.
 
 `:step_options` maps a step ID to `ExAgent.run/3` options for that step,
 checked with the rules of `run/3`: `:deps`, `:model_settings`,

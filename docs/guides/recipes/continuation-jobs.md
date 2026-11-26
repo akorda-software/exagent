@@ -215,10 +215,10 @@ rerunning completed work.
 
 [continuation_job.exs](https://github.com/akorda-software/exagent/blob/main/examples/continuation_job.exs) is a runnable,
 deterministic recipe using public continuation APIs. A queue attempt loads the
-record first: a pending approval waits, an approved/ready record resumes its exact
-cursor, and a terminal record returns data without starting another run. A live
-claim is busy. When the worker's clock shows the lease has expired, or the
-record is uncertain, the delivery returns `:host_recovery_required`.
+record first. A pending approval waits. A ready or approved record resumes
+with the `:continuation` reference from `Continuation.get/2`. A terminal
+record returns data without starting another run. A live claim is busy.
+An expired claim or uncertain record returns `:host_recovery_required`.
 The demo uses ephemeral ETS and synthetic effects; PostgreSQL durability and an
 actual Oban worker require application configuration.
 

@@ -1137,8 +1137,9 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - *Server: estados.* `:idle → :running → :idle | :paused | :blocked`; `:reset_required` solo tras restaurar
   un batch abierto. Con `:paused`, `:blocked` o `:reset_required`, `chat` y `set_model` devuelven
   `{:error, :continuation_pending}` y la cola no avanza; `reset` también en `:paused` y `:blocked`.
-  `:blocked` sale con `checkpoint/2`, `resume/2` sobre un registro listo o `abort/2`; `:reset_required`, con
-  `reset/2` o `abort/2`. La tabla está en el moduledoc y en la guía de runtime.
+  Una pausa cancelada pasa a `:idle` si sus efectos están resueltos o
+  a `:blocked` mientras necesitan conciliación. `:reset_required` exige
+  `reset/2`. La tabla está en el moduledoc y en la guía de runtime.
 - *Persistencia.* `health.persistence` y `payload.persistence` tienen una sola forma en Server y Session:
   `%{mode: :disabled | :snapshot | :atomic, status: :confirmed | :unconfirmed, revision, error}`. La operación
   cuyo guardado falla devuelve `{:error, %CheckpointError{}}`. `:checkpoint_pending`
@@ -1297,6 +1298,11 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
   Si está en cola, libera su cargo en bytes y emite `:server_request_cancelled` con
   `:cancelled_before_start`. El recibo sigue confirmando la admisión. Si el
   arranque ya ganó, el comando sigue apuntando al mismo run.
+- Al confirmar el abort de un C7 pausado, Server publica el evento raíz
+  `:server_request_cancelled` con los IDs del run y de la petición original.
+  Comparte el evento con PubSub y el búfer por demanda antes de drenar la
+  cola. El estado `:uncertain` requiere conciliación antes de arrancar otro
+  turno. Eval Online admite `:cancelled` cuando confirma la revisión atómica.
 - El abort con continuación espera a que el writer esté quieto antes de tocar el Store y usa la barrera `create_cancelled`/`fence_admission` sobre la misma fila. Matar al writer no cancela un commit ya enviado.
 - Las tareas de Server usan `brutal_kill` y un guardián que mata al worker si muere el dueño, incluso por `:kill`. Así una tarea que atrapa `:shutdown` no bloquea el supervisor compartido.
 - La identidad lógica viene de la especificación y la autoridad del namespace la aporta el host; nunca se toma de metadata, del LLM ni del snapshot. Los IDs con el prefijo `exagent.scope.v1:` quedan reservados cuando no hay namespace.
@@ -1738,16 +1744,26 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
 - `list_runs/2` filtra el estado después de leer candidatos del ámbito.
   PostgreSQL acota el rango de claves por namespace antes del límite.
 - `:executing` y `:claimed` comparten el predicado con `recover` — un solo cálculo de estado para la consulta y el listado.
+- `Continuation.get/2` y `Server.continuation/2` devuelven
+  `:continuation` desde la misma revisión que las referencias de catálogo.
+  Es la referencia del acuse administrativo en `:ready` y `:approved`.
+  En otros estados vale `nil`. El claim comprueba el CAS y los bindings.
 - Las raíces Composition/Flow exponen `retryable_effects: []` — sus transiciones no admiten retry ni reconcile, y se evita ofrecer una acción inviable.
 - La clave de idempotencia se entrega en `RunContext.idempotency_key`/`ModelRequestParameters.idempotency_key` (cabecera `Idempotency-Key` en el perfil Chat de ReqLLM) — la deduplicación depende del proveedor.
 - `prune_page` busca el primer `delete-N` libre a partir de la revisión leída — un recibo del host podía ocupar `delete-<rev>`.
-- `reset_snapshot` mantiene la ejecución y los recibos; un terminal con historia abierta exige reset (`:reset_required`) — no se cierra un batch inventando outcomes.
+- `reset_snapshot` mantiene la ejecución y los recibos. Un terminal
+  con historia abierta exige `reset/2` (`:reset_required`).
 - `create_cancelled` y `fence_admission` actúan como barrera del abort de Server — matar al writer no cancela un create que ya se envió.
 - En un C7 pausado, `abort_run/3` usa un `cancel` con el ID de run.
   El reductor acepta el objetivo solo en `pending` o `ready`. La comparación
   de lifetime y revisión usa la referencia observada por Server.
+  El mismo CAS corta el snapshot en el inicio del turno y conserva la
+  historia y las filas aceptadas anteriores. Mantiene el frame y los
+  efectos del turno cancelado como evidencia de conciliación.
   Un conflicto devuelve `:continuation_abort_conflict`. Si el ACK se pierde,
-  `checkpoint/2` reintenta el mismo comando y revisión.
+  `checkpoint/2` reintenta el mismo comando y revisión. El diario devuelto
+  puede ser posterior. La revisión y el estado del evento proceden del
+  recibo del cancel.
 - La reconciliación de modelo autoriza la propuesta portable y después ejecuta el códec y el preflight — una política que deniega no ejecuta código del host.
 - `max_checkpoint_bytes` (J) mide el token completo; la cota pública es 2H+P+J+64 KiB — el comando del checkpoint contiene historia y frame.
 - El fallo de un códec (`raise`/`throw`/`exit`) se captura en `Frame` y se informa como `:model_state_not_persistable`/`:model_state_not_restorable` — el writer no cae y el registro sigue íntegro.
@@ -2486,6 +2502,32 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** Una cassette TestModel con entrada incompatible falla en
   interacción y en calificación. CLI en los tres formatos, stderr y
   round-trip verificados. `--record-missing` recupera el replay.
+
+### 2026-11-26 — Cancelación observable y referencia de reanudación C7 (ola 20)
+
+- **Problema.** Una pausa cancelada conservaba `:run_paused` como última
+  señal y dejaba un lote abierto que bloqueaba el siguiente turno.
+  La lectura de una aprobación obligaba a reconstruir la referencia con
+  campos del diario.
+- **Decisión.** Publicar `:server_request_cancelled` al confirmar el CAS
+  de pausa, incluso por `checkpoint/2`. Usar la revisión y el estado del
+  recibo. Cerrar el turno en el diario y retirar su historia provisional
+  del snapshot en el mismo CAS. Compartir el constructor de `:continuation`
+  entre la lectura y el acuse administrativo.
+- **Alternativas.** Consultar el diario tras cada abort deja fuera a
+  consumidores de eventos. Completar la historia con retornos sintéticos
+  puede atribuir desenlaces a efectos pendientes o exceder la cota de
+  historial. Derivar la referencia duplica el contrato en los workers.
+- **Impacto y migración.** Los consumidores renderizan `:uncertain` como
+  pendiente de conciliación. Eliminar el reset posterior para conservar
+  la historia aceptada. Los workers pasan `:continuation` a resume con la
+  configuración correspondiente. Se conservan Event v2 y los formatos
+  de Store. [Cancelación](../guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation) ·
+  [Reanudación](../guides/migration.md#resume-jobs-queued-by-23)
+- **Evidencia.** Regresiones de PubSub, demanda, Eval Online, cola y ACK perdido.
+  La lectura coincide con los acuses en `:ready` y `:approved`.
+  El CAS y la conciliación se prueban en ETS y PostgreSQL privado,
+  con registros inline y segmentados.
 
 ### 2026-11-26 — Verificación particionada estable (ola 19)
 

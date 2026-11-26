@@ -1502,7 +1502,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
               record["execution"]["effects"],
             do: effect
 
-      assert {:ok, %{record: ready}} =
+      assert {:ok, %{status: :ready, record: ready, continuation: ref}} =
                Continuation.reconcile(
                  store,
                  id,
@@ -1511,7 +1511,7 @@ defmodule ExAgent.ContinuationRuntimeTest do
                  administrative(record, "reconcile")
                )
 
-      ref = %{id: id, record_id: ready["record_id"], revision: ready["revision"]}
+      assert {:ok, %{status: :ready, continuation: ^ref}} = Continuation.get(store, id)
 
       assert {:error, %ExAgent.RunError{reason: ^stop_reason, partial: partial}} =
                ExAgent.resume(resume_agent, ref, [max_history_bytes: history_limit] ++ opts)

@@ -6,26 +6,25 @@ defmodule ExAgent.Examples.ContinuationJob do
       {:error, :not_found} ->
         ExAgent.run(agent, prompt, Keyword.put(options, :continuation, config))
 
-      {:ok, %{status: status, record: record}} when status in [:ready, :approved] ->
-        reference = %{id: config.id, record_id: record["record_id"], revision: record["revision"]}
+      {:ok, %{continuation: %{} = reference}} ->
         ExAgent.resume(agent, reference, Keyword.put(options, :continuation, config))
 
-      {:ok, %{status: :pending, record: record}} ->
+      {:ok, %{status: :pending, record_id: record_id, revision: revision}} ->
         {:ok,
          %{
            job_action: :await_approval,
-           record_id: record["record_id"],
-           revision: record["revision"]
+           record_id: record_id,
+           revision: revision
          }}
 
-      {:ok, %{status: status, record: record}}
+      {:ok, %{status: status, record_id: record_id, revision: revision}}
       when status in [:completed, :failed, :denied, :expired, :cancelled] ->
         {:ok,
          %{
            job_action: :terminal,
            status: status,
-           record_id: record["record_id"],
-           revision: record["revision"]
+           record_id: record_id,
+           revision: revision
          }}
 
       {:ok, %{status: status, record: record}} when status in [:claimed, :executing] ->

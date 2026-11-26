@@ -730,6 +730,46 @@ defmodule ExAgent.EvalOnlineTest do
     refute_received {:exagent_event, %Event{type: :run_started, run_id: ^queued}}
   end
 
+  test "grades a confirmed paused cancellation from the Server event", %{scope: scope} do
+    server =
+      start_supervised!(
+        {Server,
+         agent: tool_agent(self()),
+         agent_id: "conversation",
+         namespace: scope,
+         pubsub: :local,
+         store: {Store.ETS, Store.ETS},
+         continuation: continuation()}
+      )
+
+    :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic("conversation", scope))
+
+    {_, queue} = queue(scope, Eval.evaluator("paused_cancel", &(&1.result.status == :cancelled)))
+
+    assert {:ok, %{status: :paused, run_id: run}} =
+             Server.chat(server, "target-private-task",
+               permissions: Permissions.new!(default: :ask)
+             )
+
+    assert :ok = Server.abort_run(server, run)
+
+    assert_received {:exagent_event,
+                     %Event{type: :server_request_cancelled, run_id: ^run} = event}
+
+    for invalid <- [
+          put_in(event.payload.persistence.status, :unconfirmed),
+          put_in(event.payload.persistence.mode, :snapshot),
+          put_in(event.payload.persistence.revision, nil),
+          put_in(event.payload.status, :uncertain)
+        ] do
+      assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, invalid})
+    end
+
+    assert {:ok, :enqueued} = Online.offer(queue, {:server, Event.strip_content(event)})
+    await_message({:result, %{run_id: ^run, run_status: "cancelled", label: "pass"}})
+    refute_received :target_effect
+  end
+
   test "waits for exact C7 evidence and an acknowledged Session turn without replay", %{
     scope: scope
   } do

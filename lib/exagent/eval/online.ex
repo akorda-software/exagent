@@ -18,7 +18,9 @@ defmodule ExAgent.Eval.Online do
   view contains `:run_id` and `:status`, with scope and source in the case's
   metadata. It can receive failed or cancelled runs, including a
   `:cancelled_before_start` terminal for a queued turn with a reserved run
-  ID. Graded text is optional.
+  ID and a confirmed `:cancelled` event for a paused C7 turn. A cancellation
+  with status `:uncertain` needs reconciliation before grading. Graded
+  text is optional.
   """
   use GenServer
 

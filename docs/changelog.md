@@ -625,6 +625,16 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   The internal emitter `Telemetry.execute/3` is hidden from HexDocs.
   [Migration](guides/migration.md#telemetry-and-traces-without-content)
 
+- A confirmed `Server.abort_run/3` for a paused C7 turn emits
+  `:server_request_cancelled` with the original run and request IDs.
+  The event carries the cancellation revision, including after a
+  `Server.checkpoint/2` retry. Its status is `:cancelled` or `:uncertain`
+  when an effect still needs reconciliation. Eval Online accepts the
+  confirmed `:cancelled` event. The CAS retires the unfinished turn
+  and preserves earlier accepted history. Queued turns can start
+  once the cancellation and any outstanding effects are settled.
+  [Migration](guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
+
 - `Server.abort_run/3` accepts the run ID from an admission receipt.
   Cancelling a queued turn frees its bytes and emits
   `:server_request_cancelled` with status `:cancelled_before_start`.
@@ -918,6 +928,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   requires an ExUnit completion receipt.
 
 ### Persistence and host operation
+
+- `Continuation.get/2` and `Server.continuation/2` expose
+  `:continuation` for ready or approved runs. Use that revision's
+  reference with the saved configuration when resuming.
+  [Migration](guides/migration.md#resume-jobs-queued-by-23)
 
 - Partitioned `bin/check` accepts Hex packages with reordered TAR entries
   and file inventories. It still checks member contents and headers,

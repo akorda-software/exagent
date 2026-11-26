@@ -58,6 +58,9 @@ defmodule ExAgent.Event do
   reserved ID from the admission receipt in both `run_id` and `root_run_id`,
   even if they never start. A queued cancellation carries
   `payload.status: :cancelled_before_start`.
+  A targeted cancellation of a paused C7 turn carries its original IDs and
+  confirmed atomic revision. The status is `:cancelled` or `:uncertain`
+  while an effect needs reconciliation.
 
   `:session`
 

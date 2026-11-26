@@ -1,5 +1,6 @@
 defmodule ExAgent.Continuation.Transition do
   @moduledoc false
+  alias ExAgent.Message
   alias ExAgent.Continuation.Record
 
   alias ExAgent.Continuation.{
@@ -841,21 +842,63 @@ defmodule ExAgent.Continuation.Transition do
 
     if (p == %{} and status in ~w(ready claimed pending)) or
          (p == %{"run_id" => run} and status in ~w(ready pending)) do
-      r = put_execution(r, close_deferrals(r["execution"]))
-      state = if unresolved?(r["execution"]), do: "uncertain", else: "cancelled"
-
-      e =
-        put_in(r["execution"]["progress"], Budget.abandon(r["execution"]["progress"]))[
-          "execution"
-        ]
-
-      {:ok, put_execution(r, release(e, state))}
+      with {:ok, r} <- discard_paused_turn(r, p) do
+        e = close_deferrals(r["execution"])
+        state = if unresolved?(e), do: "uncertain", else: "cancelled"
+        e = put_in(e["progress"], Budget.abandon(e["progress"]))
+        {:ok, put_execution(r, release(e, state))}
+      end
     else
       {:error, :invalid_transition}
     end
   end
 
   defp reduce(_, _, _, _), do: {:error, :invalid_transition}
+
+  # Server's targeted pause cancel retires the unfinished turn from the
+  # conversation. Its frame and effect receipts remain the recovery evidence.
+  defp discard_paused_turn(
+         %{
+           "snapshot" => %{"message_history" => encoded} = snapshot,
+           "execution" => %{
+             "progress" => %{
+               "runtime" => %{"frame_version" => 3, "first_new_message_index" => index}
+             }
+           }
+         } = record,
+         %{"run_id" => _}
+       )
+       when is_binary(encoded) and is_integer(index) and index >= 0 do
+    with {:ok, messages} <- Message.from_json(encoded) do
+      case Enum.split(messages, index) do
+        {_, []} ->
+          {:ok, record}
+
+        {accepted, _} ->
+          snapshot =
+            snapshot
+            |> Map.put("message_history", Message.to_json(accepted))
+            |> Map.update("revision", 1, &(&1 + 1))
+
+          snapshot =
+            case snapshot["accepted_rows"] do
+              [_ | _] = rows ->
+                Map.put(
+                  snapshot,
+                  "accepted_rows",
+                  Enum.take_while(rows, fn [pos, _] -> pos < index end)
+                )
+
+              _ ->
+                snapshot
+            end
+
+          {:ok, %{record | "snapshot" => snapshot}}
+      end
+    end
+  end
+
+  defp discard_paused_turn(record, _), do: {:ok, record}
 
   # An open external deferral may still take effect: closing its run leaves the
   # effect unconfirmed. An input deferral only waited for a datum.

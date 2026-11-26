@@ -70,12 +70,16 @@ defmodule ExAgent.Eval.Online.Sample do
       {:run_failed, %{status: :confirmed, mode: mode}} when mode in [:disabled, :snapshot] ->
         known(id, "failed", "server")
 
-      {:server_request_cancelled, %{status: :confirmed, mode: mode}} ->
-        case {value(payload, :status), value(payload, :partial)} do
-          {:cancelled_before_start, nil} when mode in [:disabled, :snapshot, :atomic] ->
+      {:server_request_cancelled, %{status: :confirmed, mode: mode} = persistence} ->
+        case {value(payload, :status), value(payload, :partial), persistence[:revision]} do
+          {:cancelled_before_start, nil, _} when mode in [:disabled, :snapshot, :atomic] ->
             known(id, "cancelled_before_start", "server")
 
-          {nil, %{status: :cancelled, run_id: ^id}} when mode in [:disabled, :snapshot] ->
+          {:cancelled, nil, revision}
+          when mode == :atomic and is_integer(revision) and revision > 0 ->
+            known(id, "cancelled", "server")
+
+          {nil, %{status: :cancelled, run_id: ^id}, _} when mode in [:disabled, :snapshot] ->
             known(id, "cancelled", "server")
 
           _ ->
