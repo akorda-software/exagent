@@ -24,6 +24,7 @@ defmodule ExAgent.OutputSchemaContractTest do
                :context_overflow,
                :handoffs,
                :instructions,
+               :max_concurrent_tools,
                :max_history_bytes,
                :max_payload_bytes,
                :max_steps,

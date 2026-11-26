@@ -5,6 +5,7 @@ defmodule ExAgent.Run.ToolBatch do
 
   alias ExAgent.Tool
   alias ExAgent.Tool.Identity
+  alias ExAgent.Message.Part.ToolReturn
   alias ExAgent.Message.Request
   alias ExAgent.ExecutionScope
   alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Writer}
@@ -130,7 +131,9 @@ defmodule ExAgent.Run.ToolBatch do
 
   defp withhold_unconfirmed(parts) do
     Enum.map(parts, fn part ->
-      if part.status in [:pending, :deferred], do: part, else: GuardrailEvidence.withhold(part)
+      if part.status in [:pending, :deferred],
+        do: part,
+        else: ToolReturn.withhold(part)
     end)
   end
 
@@ -282,14 +285,23 @@ defmodule ExAgent.Run.ToolBatch do
 
                                 {part, _, _} = Handoff.outcome(outcome)
 
-                                if part.status == :succeeded and
-                                     not GuardrailEvidence.active?(state, :tool_output),
-                                   do:
-                                     Observability.content(
-                                       operation,
-                                       :tool_result,
-                                       ExAgent.Tool.Content.preview(part.content)
-                                     )
+                                cond do
+                                  part.content_withheld ->
+                                    Observability.attributes(operation, %{
+                                      "exagent.tool.content_withheld" => true
+                                    })
+
+                                  part.status == :succeeded and
+                                      not GuardrailEvidence.active?(state, :tool_output) ->
+                                    Observability.content(
+                                      operation,
+                                      :tool_result,
+                                      ExAgent.Tool.Content.preview(part.content)
+                                    )
+
+                                  true ->
+                                    :ok
+                                end
 
                                 outcome
                               end
@@ -457,7 +469,7 @@ defmodule ExAgent.Run.ToolBatch do
   # persisted phase and keep `:unknown`. The exit reason stays in the RunError.
   defp stopped(call, reason, confirmed, dispatched, state) do
     cond do
-      part = Map.get(confirmed, call.tool_call_id) ->
+      part = Map.get(confirmed, call.tool_call_id) || Run.restored_tool_return(state, call) ->
         {part, false, {:tool_execution_failed, call.tool_name, {:exit, reason}}}
 
       state.continuation_version in [10, 11] or MapSet.member?(dispatched, call.tool_call_id) ->
@@ -501,6 +513,10 @@ defmodule ExAgent.Run.ToolBatch do
   # order after the group finishes.
   defp run_tool_group(entries, execute_call, state, owner, batch_ref) do
     scope = state.execution_scope
+
+    concurrency =
+      state.max_concurrent_tools || state.agent.max_concurrent_tools || System.schedulers_online()
+
     max_timeout = entries |> Enum.map(&elem(&1, 1)) |> Enum.max()
     # Admission and effect each have the tool's timeout; each task arms its
     # own timers, and this bound only backs them up.
@@ -513,12 +529,16 @@ defmodule ExAgent.Run.ToolBatch do
         fn {call, timeout} ->
           {call.tool_call_id, execute_timed_tool(call, execute_call, scope, timeout)}
         end,
+        max_concurrency: concurrency,
         ordered: false,
         zip_input_on_exit: true,
         timeout: backstop,
         on_timeout: :kill_task
       )
       |> Map.new(fn
+        {:ok, {id, :slot_expired}} ->
+          {id, {:exit, :timeout}}
+
         {:ok, {id, {outcome, _} = result}} ->
           {part, _, _} = Handoff.outcome(outcome)
 
@@ -547,20 +567,25 @@ defmodule ExAgent.Run.ToolBatch do
   # A kill stops the task even when it traps exits. A later wave may have spent
   # part of its deadline waiting for a slot.
   defp execute_timed_tool(call, execute_call, scope, timeout) do
-    arm_timer(:admission, scope, timeout)
+    case ExecutionScope.remaining_timeout(scope, timeout) do
+      0 ->
+        :slot_expired
 
-    try do
-      execute_call.(call)
-    after
-      case Process.delete(@phase) do
-        {_, timer, _, _, _} -> :timer.cancel(timer)
-        nil -> :ok
-      end
+      remaining ->
+        arm_timer(:admission, scope, timeout, remaining)
+
+        try do
+          execute_call.(call)
+        after
+          case Process.delete(@phase) do
+            {_, timer, _, _, _} -> :timer.cancel(timer)
+            nil -> :ok
+          end
+        end
     end
   end
 
-  defp arm_timer(phase, scope, timeout) do
-    remaining = ExecutionScope.remaining_timeout(scope, timeout)
+  defp arm_timer(phase, scope, timeout, remaining) do
     deadline = System.monotonic_time(:millisecond) + remaining
     {:ok, timer} = :timer.kill_after(remaining)
     Process.put(@phase, {phase, timer, scope, timeout, deadline})
@@ -586,7 +611,7 @@ defmodule ExAgent.Run.ToolBatch do
         receive do
           {^batch_ref, :dispatched, ^call_id} ->
             :timer.cancel(timer)
-            arm_timer(:effect, scope, timeout)
+            arm_timer(:effect, scope, timeout, ExecutionScope.remaining_timeout(scope, timeout))
             :ok
 
           {^batch_ref, :stopped, ^call_id} ->

@@ -117,7 +117,7 @@ defmodule ExAgent.Server do
                     event_buffer idle_timeout hibernate_after missing max_admission_receipts)a
   # Usage limits belong to the agent definition; a run cannot replace them.
   @forwarded_request_options ~w(deps model_settings stream_text tool_call_deltas child_events
-                                estimate_cost deadline max_concurrent_requests permissions
+                                estimate_cost deadline max_concurrent_requests max_concurrent_tools permissions
                                 approve)a
   @request_base @forwarded_request_options ++ ~w(observability trace_context)a
   @chat_options @request_base ++ ~w(message_history timeout request_id)a
@@ -269,7 +269,8 @@ defmodule ExAgent.Server do
 
   @doc """
   Execute a run and wait for its outcome. Options are `:deps`, `:model_settings`, `:stream_text`,
-  `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:permissions`,
+  `:tool_call_deltas`, `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`,
+  `:max_concurrent_tools`, `:permissions`,
   `:approve`, `:observability`, `:trace_context`, `:message_history`, `:timeout`,
   and `:request_id`. Usage limits come from the agent definition.
   Explicit `:message_history` overrides accumulated context. The Server owns
@@ -833,7 +834,7 @@ defmodule ExAgent.Server do
   @doc """
   Resume the pending logical run with fresh host deps/options in a new owned worker.
   Options are `:deps`, `:model_settings`, `:stream_text`, `:tool_call_deltas`,
-  `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`,
+  `:child_events`, `:estimate_cost`, `:deadline`, `:max_concurrent_requests`, `:max_concurrent_tools`,
   `:permissions`, `:observability`, `:trace_context` and `:timeout` (`:infinity`
   by default). Use `decide/4` for approval. The run keeps its persisted
   history and request ID. New admissions use `:idempotency_key`.

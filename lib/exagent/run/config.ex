@@ -14,7 +14,7 @@ defmodule ExAgent.Run.Config do
   @instructions "a string, a function of arity 1 or a list of them"
   @run_options ~w(deps message_history max_payload_bytes max_history_bytes model_settings
                   fixture stream_text tool_call_deltas child_events estimate_cost deadline
-                  max_concurrent_requests on_steering
+                  max_concurrent_requests max_concurrent_tools on_steering
                   on_progress observability trace_context permissions approve continuation)a
   # Internal plumbing of Server, run_child/4 and streams, outside the
   # documented options.
@@ -49,6 +49,7 @@ defmodule ExAgent.Run.Config do
     agent = %{agent | model_settings: settings!(agent.model_settings)}
     check!(integer?(agent.output_retries, 0), :output_retries, "a non-negative integer")
     check!(integer?(agent.tool_timeout, 1), :tool_timeout, "a positive integer")
+    tool_concurrency!(agent)
     check!(integer?(agent.max_steps, 1), :max_steps, "a positive integer")
     check!(agent.on_max_steps in [:error, :final], :on_max_steps, ":error or :final")
     check!(Retention.limit?(agent.max_payload_bytes), :max_payload_bytes, @retention)
@@ -94,9 +95,20 @@ defmodule ExAgent.Run.Config do
 
   @doc false
   def leaf_definition!(agent) do
+    tool_concurrency!(agent)
     settings!(agent.model_settings)
     output_names!(agent)
     capability_package!(agent)
+  end
+
+  defp tool_concurrency!(agent) do
+    limit = agent.max_concurrent_tools
+
+    check!(
+      is_nil(limit) or integer?(limit, 1),
+      :max_concurrent_tools,
+      "a positive integer or nil"
+    )
   end
 
   defp output_names!(agent) do
@@ -214,6 +226,7 @@ defmodule ExAgent.Run.Config do
     optional!(run, label, :estimate_cost, estimate, "a function of arity 1 or 2")
     optional!(run, label, :deadline, &is_integer/1, "absolute monotonic milliseconds")
     optional!(run, label, :max_concurrent_requests, &integer?(&1, 1), "a positive integer")
+    optional!(run, label, :max_concurrent_tools, &integer?(&1, 1), "a positive integer")
     optional!(run, label, :on_progress, &is_function(&1, 1), "a function of arity 1")
     optional!(run, label, :on_handoff, &is_function(&1, 2), "a function of arity 2")
     optional!(run, label, :on_steering, &is_function(&1, 1), "a function of arity 1")

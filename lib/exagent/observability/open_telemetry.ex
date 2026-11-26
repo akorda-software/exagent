@@ -86,7 +86,11 @@ defmodule ExAgent.Observability.OpenTelemetry do
   | `:input_messages` | `gen_ai.input.messages` | `chat` (the projection sent), `invoke_agent` (the prompt) |
   | `:output_messages` | `gen_ai.output.messages` | `chat` (the response), `invoke_agent` (the final output) |
   | `:tool_arguments` | `gen_ai.tool.call.arguments` | `execute_tool` |
-  | `:tool_result` | `gen_ai.tool.call.result` | `execute_tool`, successful calls only |
+  | `:tool_result` | `gen_ai.tool.call.result` | `execute_tool`, successful calls with visible content |
+
+  A withheld result carries `exagent.tool.content_withheld=true` on a completed
+  tool span. Its status describes the effect. For Frame3 tool-output guards,
+  tool spans end before final settlement and record receipt metadata only.
 
   The callback receives plain data in the pinned semconv message schema:
   messages are `%{"role" => role, "parts" => parts}` with roles `"system"`,

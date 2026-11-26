@@ -583,6 +583,12 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   un evento v2 y telemetría con nombre y etapa. El código de diagnóstico solo
   se conserva en el error y, en C7, en el veredicto acotado del diario.
   Las llamadas ya despachadas conservan el acuse de su efecto.
+- Una sola proyección del retorno guardado oculta el valor antes del veredicto
+  de tool y tras un veto o un veredicto sin confirmar. Mantiene identidad, estado
+  y uso disponible en parciales, eventos y trazas. `content_withheld` distingue
+  el acuse del valor entregable. El dashboard lee la proyección de Event y la
+  siguiente petición del modelo solo lleva valores aprobados. C7 conserva su
+  evidencia privada para conciliar.
 - Los checks de entrada de tool ven claves JSON string a toda profundidad.
   El owner consulta el cierre atómico al conceder cada despacho. Un Server
   vivo con guardrails solo incorpora al historial los turnos exitosos.
@@ -611,6 +617,11 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
 - Un único presupuesto `output_retries` por run, sin reinicio, compartido por esquema, validadores, respuesta vacía o sin `final_result` y JSON native o prompted inválido. `max_retries` es por tool.
 - `{:error, r}` de una tool es fatal para el run. Vuelven al modelo `{:retry, msg}`/`ModelRetry` (reintento corregible) y `{:tool_error, msg}` (resultado final). MCP `isError`, Memory, Skills, Advisor y Jobs usan `:tool_error`.
 - `timeout` y `concurrency` por tool: las calls paralelas consecutivas forman grupo, una exclusiva corre sola y cada tarea se acota por el deadline del run. El timeout cuenta desde el despacho del efecto; la admisión previa (hook before, validación, permisos, `:approve` y reserva) tiene un presupuesto propio del mismo valor. La tarea avisa al owner antes del efecto y espera su acuse; sin acuse no hay efecto. Una tarea parada antes del despacho da `:not_executed` con `{:tool_admission_timeout, name}` (u otra causa en `{:tool_execution_failed, name, {:exit, r}}`); después, `:unknown`. Un resultado aportado de una diferida cuenta como despachado. Frames 10/11 clasifican por su fase persistida y siguen en `:unknown`.
+- `:max_concurrent_tools` limita las tareas activas por grupo. El run toma
+  precedencia sobre el agente. El valor ausente usa los schedulers activos.
+  La espera consume el plazo del run y una plaza tardía no inicia admisión.
+  El límite no altera el orden observable de retornos ni el CAS de intent.
+  C7 retiene el override del run y permite actualizarlo al reanudar.
 - `deftool`/`tool_plain` derivan el esquema del typespec: todos los parámetros son requeridos, los rangos literales dan `minimum`/`maximum`, `byte()`=0..255, `nonempty_list` da `minItems: 1` y un mapa literal con átomos da propiedades requeridas y `additionalProperties` abiertas. Se conservan las guardas `when`, sin reflejarlas, y el `@doc` se captura al compilar.
 - OutputLimit, RepeatGuard y Search son capabilities opt-in: el núcleo no trunca ni bloquea.
 - `tools: {:except, names}` evita que una tool añadida después escape a un filtro por lista.
@@ -2876,6 +2887,38 @@ Reabrir uno exige una entrada en el registro de decisiones.
   de cassette v4, restauración C7 en ETS y PostgreSQL 17.4 privado inline
   y segmentado, y remontaje del LiveView generado. El caso G3 de fases con
   `openai:gpt-6-luna` queda pendiente de pago.
+
+### 2026-11-26 — Acuses de tool con contenido vetado (ola 24)
+
+- **Problema.** Una tool volátil ejecutaba el efecto y mostraba su retorno
+  en progreso antes del veredicto. El retorno vetado seguía en el parcial,
+  el evento de cierre y la traza con contenido.
+- **Decisión.** Proyectar el acuse con `content_withheld: true` hasta confirmar
+  el veredicto. Se conserva el estado del efecto y el uso disponible.
+  Frame3 mantiene la evidencia privada y el valor pendiente de conciliación.
+- **Alternativas.** Ocultarlo solo en el evento dejaba abiertas las lecturas
+  del parcial. Cambiar el estado a `:tool_error` perdía el estado original.
+- **Impacto y migración.** Event v2 añade `content_withheld` y `usage` al cierre.
+  Los consumidores muestran el aviso como acuse. Los registros anteriores
+  conservan su estado persistido. No se requiere migrar el Store.
+- **Evidencia.** TestModel con veredicto bloqueado, fichero de cassette,
+  exportación de eventos, Runtime y capturador OTel activado. ETS y SQL
+  cubren el cierre con evidencia durable.
+
+### 2026-11-26 — Límite de tools paralelas por grupo (ola 24)
+
+- **Problema.** La cantidad de efectos simultáneos dependía del scheduler
+  del BEAM y el host carecía de una opción por run.
+- **Decisión.** Configurar `:max_concurrent_tools` antes de abrir las plazas
+  del grupo. El run gana al agente. La espera usa el plazo existente.
+  Las exclusivas siguen siendo barreras y cada intent precede al efecto.
+- **Alternativas.** Cambiar `+S` afectaba al resto del nodo. Un tope global
+  mezclaría lotes independientes.
+- **Impacto y migración.** Opción positiva y aditiva. C7 guarda el override
+  en los límites opcionales del frame. Un registro histórico usa el
+  agente o las opciones actuales.
+- **Evidencia.** Pruebas de plazas con `+S 2:2` y `+S 8:8`, orden,
+  deadline y revisión del intent antes y después de liberar una plaza.
 
 ### 2026-11-26 — Correcciones de QA de la ola 22
 

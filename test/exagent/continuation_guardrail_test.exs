@@ -14,7 +14,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
     Tool
   }
 
-  alias ExAgent.Continuation.{Outcome, Record}
+  alias ExAgent.Continuation.{GuardrailEvidence, Outcome, Record}
   alias ExAgent.Message.{Part, Request}
   alias ExAgent.Models.Test, as: TestModel
 
@@ -216,23 +216,33 @@ defmodule ExAgent.ContinuationGuardrailTest do
     assert_received :wrapped
     assert_received {:checked, "wrapped-private"}
     refute_received :next_model
-    assert [%{status: :tool_error, content: content}] = returns(partial.messages)
+
+    assert [%{status: :succeeded, content_withheld: true, content: content}] =
+             returns(partial.messages)
+
     assert content == Tool.Result.withheld()
 
     assert_received %ExAgent.RunEvent{
       type: :tool_call_finished,
-      data: %{return: %{content: ^content}}
+      data: %{return: %{status: :succeeded, content_withheld: true, content: ^content}}
     }
 
     record = load(c)
     {id, effect} = tool_effect(record)
     assert effect["state"] == "confirmed"
-    assert effect["outcome"]["status"] == "tool_error"
+    assert effect["outcome"]["status"] == "succeeded"
     assert effect["outcome"]["data"]["raw_hash"] != effect["outcome"]["data"]["result_hash"]
     assert effect["outcome"]["data"]["guardrail"]["decision"] == "tripwire"
     assert %{"effect_id" => ^id} = terminal(record)
     assert {:ok, %{status: :failed}} = Continuation.get(c.store, c.id)
     refute_received {:paid, _}
+
+    [part] = returns(partial.messages)
+    legacy = %{part | status: :tool_error, content_withheld: false}
+    data = effect["outcome"]["data"]
+    assert {:ok, legacy_outcome} = Outcome.new(legacy, "final", data["raw_hash"])
+    legacy_outcome = Outcome.with_guardrail(legacy_outcome, data["guardrail"])
+    assert GuardrailEvidence.finalize?(%{"data" => data}, legacy_outcome, legacy)
   end
 
   test "an owner lost after a raw receipt rechecks the pure policy, with no tool replay", %{
@@ -262,6 +272,9 @@ defmodule ExAgent.ContinuationGuardrailTest do
     {_, raw_effect} = tool_effect(raw)
     assert %{"state" => "confirmed", "outcome" => %{"data" => %{"phase" => "raw"}}} = raw_effect
 
+    assert %{status: :succeeded, content: "raw-private", content_withheld: false} =
+             ExAgent.Continuation.Frame.outcome(frame(raw), "payment")
+
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
     ref = recover(c, raw)
@@ -269,6 +282,42 @@ defmodule ExAgent.ContinuationGuardrailTest do
     assert_received {:rechecked, "raw-private"}
     refute_received {:paid, _}
     assert load(c)["execution"]["state"] == "failed"
+  end
+
+  test "a timed-out guard on restore keeps the confirmed receipt without replay", %{config: c} do
+    parent = self()
+    c = %{c | lease_ms: 1_500}
+
+    guard =
+      Guardrail.tool_output("receipt", fn %{content: "raw-private"} ->
+        send(parent, :checking)
+        receive do: (:finish -> :ok)
+      end)
+
+    agent = agent([call(2), "done"], [pay(parent)], [guard])
+    opts = [continuation: c]
+    {pid, monitor} = spawn_monitor(fn -> ExAgent.run(agent, "pay", opts) end)
+    assert_receive :checking, 3_000
+    assert_received {:paid, _}
+    raw = load(c)
+
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+    ref = recover(c, raw)
+
+    assert {:error, %RunError{partial: partial}} =
+             ExAgent.resume(%{agent | tool_timeout: 250}, ref, opts)
+
+    assert_received :checking
+    refute_received {:paid, _}
+
+    assert [%{status: :succeeded, content_withheld: true, content: notice}] =
+             returns(partial.messages)
+
+    assert notice == Tool.Result.withheld()
+
+    assert {_, %{"state" => "confirmed", "outcome" => %{"status" => "succeeded"}}} =
+             tool_effect(load(c))
   end
 
   test "a lost finalize acknowledgement preserves the rejection and skips both callbacks", %{
@@ -325,7 +374,9 @@ defmodule ExAgent.ContinuationGuardrailTest do
             %RunError{reason: :continuation_guardrail_control_unconfirmed, partial: partial}} =
              ExAgent.resume(agent, ref, opts)
 
-    assert [%{status: :tool_error, content: withheld}] = returns(partial.messages)
+    assert [%{status: :succeeded, content_withheld: true, content: withheld}] =
+             returns(partial.messages)
+
     assert withheld == Tool.Result.withheld()
     refute_received :wrapping
     refute_received :checked
@@ -695,7 +746,7 @@ defmodule ExAgent.ContinuationGuardrailTest do
     assert_received {:rechecked, "raw-private"}
     refute_received {:paid, _}
 
-    assert [%{status: :tool_error, content: content}] =
+    assert [%{status: :succeeded, content_withheld: true, content: content}] =
              Enum.filter(returns(partial.messages), &(&1.tool_call_id == "payment"))
 
     assert content == Tool.Result.withheld()
@@ -711,6 +762,54 @@ defmodule ExAgent.ContinuationGuardrailTest do
 
     assert cert["decision"] == "tripwire"
     assert record["execution"]["state"] == "failed"
+  end
+
+  test "a resumed batch keeps its run cap and journals only calls with an active slot", %{
+    config: c
+  } do
+    owner = self()
+
+    tool = %{
+      pay(owner)
+      | call: fn %{"amount" => n} ->
+          send(owner, {:paying, n, self()})
+          receive do: (:paid -> n)
+        end
+    }
+
+    gate = %{pay(owner) | name: "gate", call: fn _ -> "ready" end, requires_approval: true}
+    {:tool_calls, [call]} = call(0)
+    first = %{call | tool_name: "gate", tool_call_id: "gate"}
+    rest = for n <- 1..2, do: %{call | tool_call_id: "payment-#{n}", args: %{"amount" => n}}
+
+    agent = %{
+      agent([{:tool_calls, [first]}, {:tool_calls, rest}, "done"], [gate, tool], [])
+      | max_concurrent_tools: 2
+    }
+
+    assert {:ok, %{status: :paused}} =
+             ExAgent.run(agent, "pay", continuation: c, max_concurrent_tools: 1)
+
+    ref = review(c, :approve, gate)
+    run = Task.async(fn -> ExAgent.resume(agent, ref, continuation: c) end)
+
+    assert_receive {:paying, 1, first_worker}, 2_000
+    refute_receive {:paying, 2, _}, 50
+    record = load(c)
+
+    assert {_, %{"state" => "running", "intent" => %{"payload" => %{"phase" => "dispatch"}}}} =
+             effect_for(record, "payment-1")
+
+    assert effect_for(record, "payment-2") == nil
+    send(first_worker, :paid)
+    assert_receive {:paying, 2, second_worker}, 2_000
+    send(second_worker, :paid)
+
+    assert {:ok, %{output: "done"}} = Task.await(run)
+
+    for n <- 1..2 do
+      assert {_, %{"state" => "confirmed"}} = effect_for(load(c), "payment-#{n}")
+    end
   end
 
   test "a guardless handoff inherits the originating output policy in a streamed run", %{
@@ -893,13 +992,23 @@ defmodule ExAgent.ContinuationGuardrailTest do
     opts = server_options(c, agent)
     server = start_supervised!({Server, opts}, id: :chat)
     assert {:ok, %{output: "published"}} = Server.chat(server, "first")
-    assert {:ok, %{status: :paused}} = Server.chat(server, "approve", permissions: @ask)
+
+    assert {:ok, %{status: :paused}} =
+             Server.chat(server, "approve", permissions: @ask, max_concurrent_tools: 1)
+
     review(c, :approve, pay(parent))
-    assert {:error, %RunError{reason: @tool_rejection}} = Server.resume(server)
+    assert {:error, %RunError{reason: @tool_rejection, partial: partial}} = Server.resume(server)
     assert_received {:paid, _}
     record = load(c)
 
-    assert {_, %{"state" => "confirmed", "outcome" => %{"data" => %{"guardrail" => %{}}}}} =
+    assert [%{status: :succeeded, content_withheld: true}] = returns(partial.new_messages)
+    assert frame(record)["limits"]["max_concurrent_tools"] == 1
+
+    assert {_,
+            %{
+              "state" => "confirmed",
+              "outcome" => %{"status" => "succeeded", "data" => %{"guardrail" => %{}}}
+            }} =
              tool_effect(record)
 
     assert record["execution"]["state"] == "failed"

@@ -83,6 +83,78 @@ defmodule ExAgent.ToolExecutionControlsTest do
     end
   end
 
+  test "tool concurrency accepts positive integers before any run dispatch" do
+    model = %ExAgent.Models.Test{}
+    agent = ExAgent.new(model: model, max_concurrent_tools: 2)
+
+    for value <- [0, -1, 1.0, :infinity, "2"] do
+      assert_raise ArgumentError, ~r/:max_concurrent_tools.*positive integer/, fn ->
+        ExAgent.new(model: model, max_concurrent_tools: value)
+      end
+
+      assert_raise ArgumentError, ~r/:max_concurrent_tools.*positive integer/, fn ->
+        ExAgent.run(agent, "go", max_concurrent_tools: value)
+      end
+    end
+  end
+
+  test "configured tool slots are independent of schedulers and respect exclusive barriers" do
+    owner = self()
+
+    tool =
+      Tool.new(
+        name: "work",
+        takes_ctx: false,
+        call: fn %{"n" => n} ->
+          send(owner, {:working, n, self()})
+          receive do: (:finish -> n)
+        end
+      )
+
+    exclusive = %{tool | name: "exclusive", concurrency: :exclusive}
+    calls = Enum.map(1..7, &call(if(&1 == 5, do: "exclusive", else: "work"), &1))
+    model = %ExAgent.Models.Test{script: [{:tool_calls, calls}, "done"]}
+    agent = ExAgent.new(model: model, tools: [tool, exclusive], max_concurrent_tools: 3)
+
+    for {limit, opts} <- [{3, []}, {2, [max_concurrent_tools: 2]}] do
+      run = Task.async(fn -> agent |> ExAgent.run_stream("go", opts) |> Enum.to_list() end)
+
+      first =
+        for _ <- 1..limit, into: %{} do
+          assert_receive {:working, n, pid}, 2_000
+          {n, pid}
+        end
+
+      assert Enum.sort(Map.keys(first)) == Enum.to_list(1..limit)
+      refute_receive {:working, _, _}, 30
+
+      send(first[limit], :finish)
+
+      for n <- (limit + 1)..4 do
+        assert_receive {:working, ^n, pid}, 2_000
+        send(pid, :finish)
+      end
+
+      refute_receive {:working, _, _}, 30
+      for n <- 1..(limit - 1), do: send(first[n], :finish)
+      assert_receive {:working, 5, pid}, 2_000
+      refute_receive {:working, _, _}, 30
+      send(pid, :finish)
+
+      for _ <- 1..2 do
+        assert_receive {:working, n, pid}, 2_000
+        assert n in [6, 7]
+        send(pid, :finish)
+      end
+
+      events = Task.await(run)
+      assert {:result, %{output: "done"}} = List.last(events)
+
+      assert for({:tool_call_finished, %{return: part}} <- events, do: part.tool_call_id) ==
+               Enum.map(calls, & &1.tool_call_id)
+    end
+  end
+
   test "an exclusive call runs alone while parallel calls around it overlap" do
     active = :atomics.new(1, [])
     read = tool("read", active: active)
@@ -177,6 +249,47 @@ defmodule ExAgent.ToolExecutionControlsTest do
 
     statuses = Enum.map(returns(partial.messages), &elem(&1, 1))
     assert statuses == List.duplicate(:succeeded, last - 1) ++ [:unknown]
+  end
+
+  defmodule ObserveAdmission do
+    use ExAgent.Capability
+    defstruct [:owner]
+
+    @impl true
+    def before_tool_call(cap, call, _) do
+      send(cap.owner, {:preparing, call.tool_call_id})
+      {:ok, call}
+    end
+  end
+
+  test "a call queued until the run deadline expires starts neither admission nor its effect" do
+    owner = self()
+
+    tool =
+      Tool.new(
+        name: "wait",
+        takes_ctx: false,
+        call: fn %{"n" => n} ->
+          send(owner, {:dispatched, n})
+          receive do: (:finish -> "done")
+        end
+      )
+
+    model = %ExAgent.Models.Test{script: [{:tool_calls, [call("wait", 1), call("wait", 2)]}]}
+
+    agent =
+      ExAgent.new(model: model, tools: [tool], capabilities: [%ObserveAdmission{owner: owner}])
+
+    deadline = System.monotonic_time(:millisecond) + 600
+
+    assert {:error, %ExAgent.RunError{partial: partial}} =
+             ExAgent.run(agent, "go", deadline: deadline, max_concurrent_tools: 1)
+
+    assert_received {:preparing, "wait1"}
+    assert_received {:dispatched, 1}
+    refute_received {:preparing, "wait2"}
+    refute_received {:dispatched, 2}
+    assert [{"wait1", :unknown, _}, {"wait2", :not_executed, _}] = returns(partial.messages)
   end
 
   test "a per-tool timeout may extend the agent default" do

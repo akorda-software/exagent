@@ -37,6 +37,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   fases tardías tienen límites documentados. Falta la cualificación
   G3 con fases observadas en `openai:gpt-6-luna`.
   [Migración](../guides/migration.md#consume-assistant-narration-separately)
+- **Acuses de tools y plazas por lote (ola 24, puntos 2 y 5).** Un veto
+  de tool conserva estado y uso con `content_withheld`. La sonda cubre
+  progreso, Event, Runtime, cassette y OTel con contenido. ETS y PostgreSQL
+  17.4 privado conservan la evidencia C7. `:max_concurrent_tools` acota
+  cada grupo con un pico igual en dos y ocho schedulers. El deadline
+  frena la admisión tardía y C7 registra el intent al abrir la plaza.
+  [Acuses](../guides/migration.md#read-withheld-tool-returns) ·
+  [Plazas](../guides/migration.md#limit-parallel-tool-calls)
 
 - **Cancelación de modelo y reintento de Flow (ola 23, adopción 1 y 3).**
   Server cierra turnos con incertidumbre solo de modelo y conserva la

@@ -1,9 +1,20 @@
 defmodule ExAgent.GuardrailTest do
   use ExUnit.Case, async: true
 
-  alias ExAgent.{Coordination, Event, Guardrail, Output, Permissions, RunError, Store, Tool}
+  alias ExAgent.{
+    Coordination,
+    Event,
+    Fixture,
+    Guardrail,
+    Output,
+    Permissions,
+    RunError,
+    Store,
+    Tool
+  }
+
   alias ExAgent.Coordination.{Composition, Flow}
-  alias ExAgent.Message.{Part, Request}
+  alias ExAgent.Message.{Part, Request, Usage}
   alias ExAgent.Models.Test
 
   defmodule Hooks do
@@ -55,6 +66,8 @@ defmodule ExAgent.GuardrailTest do
     do: for(%Request{parts: parts} <- messages, %Part.ToolReturn{} = p <- parts, do: p)
 
   defp trip(_), do: {:tripwire, "policy_code"}
+
+  def show_content(_field, value), do: value
 
   test "a refused prompt leaves the stored conversation at its last accepted turn" do
     alias ExAgent.Server
@@ -118,8 +131,20 @@ defmodule ExAgent.GuardrailTest do
     assert {:error, %RunError{partial: p, reason: {:guardrail_tripped, _, :tool_output, _}}} =
              Task.await(task)
 
-    assert [%{content: "raw", status: :succeeded}] = returns(p.messages)
+    assert [%{content_withheld: true, status: :succeeded}] = returns(p.messages)
     assert p.usage.input_tokens == 1
+
+    assert {:ok, %{events: %{items: events}}} =
+             ExAgent.Runtime.info(server,
+               events: 50,
+               content: {:redact, {__MODULE__, :show_content, []}}
+             )
+
+    assert [%{content_withheld: true, status: :succeeded, content: notice}] =
+             for(%Event{type: :tool_call_finished, payload: payload} <- events, do: payload)
+
+    assert notice == Tool.Result.withheld()
+    refute Jason.encode!(events) =~ ~s("raw")
     assert_receive {:next_turn, messages}, 2000
     assert [%Request{parts: [%Part.User{content: "next"}]}] = messages -- accepted
     assert Enum.take(messages, length(accepted)) == accepted
@@ -324,26 +349,92 @@ defmodule ExAgent.GuardrailTest do
     refute_received {:paid, _}
   end
 
-  test "tool output trips after the confirmed effect and all after hooks" do
+  @tag :tmp_dir
+  test "a tool return is withheld in progress, finish events and the failed result", %{
+    tmp_dir: dir
+  } do
+    parent = self()
+    usage = %Usage{input_tokens: 7, output_tokens: 3}
+
+    tool = %{
+      pay(parent)
+      | call: fn args -> send(parent, {:paid, args}) && {:ok, "raw-private", usage} end
+    }
+
     rule =
       Guardrail.tool_output("receipt", fn %{content: "wrapped", status: :succeeded} ->
-        {:tripwire, nil}
+        send(parent, {:checking, self()})
+        receive do: (:veto -> {:tripwire, nil})
       end)
 
     agent =
       ExAgent.new(
         model: model([call(), "again"]),
-        tools: [pay(self())],
+        tools: [tool],
         capabilities: [%Hooks{rules: []}, rule]
       )
 
+    path = Path.join(dir, "veto.json")
+    assert {:ok, fixture} = Fixture.open(path, mode: :record, store_requests: true)
+
+    run =
+      Task.async(fn ->
+        agent
+        |> ExAgent.run_stream("pay",
+          fixture: fixture,
+          on_progress: fn result ->
+            if result.status == :running and returns(result.new_messages) != [],
+              do: send(parent, {:progress, returns(result.new_messages)})
+          end
+        )
+        |> Enum.to_list()
+      end)
+
+    notice = Tool.Result.withheld()
+    assert_receive {:checking, worker}, 2_000
+    assert_received {:paid, %{"amount" => 99}}
+
+    assert_received {:progress,
+                     [
+                       %{
+                         status: :succeeded,
+                         content: ^notice,
+                         content_withheld: true,
+                         usage: ^usage
+                       }
+                     ]}
+
+    send(worker, :veto)
+    events = Task.await(run)
+
     assert {:error,
             %RunError{reason: {:guardrail_tripped, "receipt", :tool_output, nil}, partial: p}} =
-             ExAgent.run(agent, "pay")
+             List.last(events)
 
     assert p.request_count == 1
-    assert [%{status: :succeeded, content: "wrapped"}] = returns(p.messages)
-    assert_received {:paid, %{"amount" => 99}}
+    assert p.usage.input_tokens == 8
+
+    assert [%{status: :succeeded, content: ^notice, content_withheld: true, usage: ^usage}] =
+             returns(p.messages)
+
+    assert [{:guardrail_tripped, _}, {:tool_call_finished, finished}] =
+             Enum.filter(events, &(elem(&1, 0) in [:guardrail_tripped, :tool_call_finished]))
+
+    assert [%{tool_call_id: "c"} = receipt] = returns(p.messages)
+    assert finished.return == receipt
+    payload = Event.payload(:tool_call_finished, finished)
+    assert %{status: :succeeded, content: ^notice, content_withheld: true} = payload
+
+    event =
+      Event.new(type: :tool_call_finished, seq: 1, payload: payload) |> Event.strip_content()
+
+    assert %{status: :succeeded, content: nil, content_withheld: true} = event.payload
+    assert event.payload.usage["input_tokens"] == 7
+    refute :erlang.term_to_binary(events) =~ "raw-private"
+    refute :erlang.term_to_binary(events) =~ "wrapped"
+    assert {:ok, %{recorded: 1}} = Fixture.close(fixture)
+    refute File.read!(path) =~ "raw-private"
+    refute File.read!(path) =~ "wrapped"
     refute_received {:paid, _}
   end
 
@@ -406,10 +497,29 @@ defmodule ExAgent.GuardrailTest do
         assert [%{status: :not_executed}] = returns(p.messages)
         refute_received {:paid, _}
       else
-        assert [%{status: :succeeded}] = returns(p.messages)
+        assert [%{status: :succeeded, content_withheld: true}] = returns(p.messages)
         assert_received {:paid, _}
       end
     end
+  end
+
+  test "an interrupted result hook never reveals a receipt awaiting its tool output guardrail" do
+    rule = Guardrail.tool_output("receipt", fn _ -> flunk("guard must follow the hooks") end)
+
+    agent =
+      ExAgent.new(
+        model: model([call()]),
+        tools: [pay(self())],
+        capabilities: [FailingAfterHook, rule]
+      )
+
+    assert {:error, %RunError{reason: {:capability_failed, FailingAfterHook, _, _}, partial: p}} =
+             ExAgent.run(agent, "pay")
+
+    assert_received {:paid, _}
+
+    assert [%{status: :succeeded, content_withheld: true, content: content}] = returns(p.messages)
+    assert content == Tool.Result.withheld()
   end
 
   test "durable certificates bind a tool-input trip to its stage and exact bounded error" do

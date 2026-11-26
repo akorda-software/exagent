@@ -1838,6 +1838,55 @@ defmodule ExAgent.Observability.OpenTelemetryTest do
     assert_received {:dropped, :input_messages}
   end
 
+  test "content capture receives only accepted tool returns", %{tracing: tracing} do
+    owner = self()
+    private = "synthetic_guarded_tool_return"
+
+    redact = fn field, data ->
+      if field == :tool_result, do: send(owner, {:tool_capture, data})
+      {:ok, data}
+    end
+
+    tracing = %{tracing | content: true, redact: redact}
+
+    tool =
+      Tool.new(name: "lookup", takes_ctx: false, call: fn _ -> private end)
+
+    call = %Part.ToolCall{tool_name: "lookup", tool_call_id: "receipt", args: %{}}
+
+    for decision <- [:ok, {:tripwire, nil}] do
+      guard = ExAgent.Guardrail.tool_output("receipt", fn _ -> decision end)
+
+      agent =
+        ExAgent.new(
+          model: %TestModel{script: [{:tool_calls, [call]}, "done"]},
+          tools: [tool],
+          capabilities: [guard],
+          observability: tracing
+        )
+
+      case decision do
+        :ok ->
+          assert {:ok, _} = ExAgent.run(agent, "lookup")
+          assert_received {:tool_capture, ^private}
+          [span] = collect(4) |> kind(:tool)
+          assert Jason.decode!(span.attrs["gen_ai.tool.call.result"]) == private
+
+        {:tripwire, nil} ->
+          assert {:error, %RunError{reason: {:guardrail_tripped, _, :tool_output, _}}} =
+                   ExAgent.run(agent, "lookup")
+
+          refute_received {:tool_capture, _}
+          spans = collect(3)
+          [span] = kind(spans, :tool)
+          assert span.attrs["exagent.status"] == "succeeded"
+          assert span.attrs["exagent.tool.content_withheld"] == true
+          refute Map.has_key?(span.attrs, "gen_ai.tool.call.result")
+          refute :erlang.term_to_binary(spans) =~ private
+      end
+    end
+  end
+
   defp interpolate(template, attrs) do
     Regex.replace(~r/\{([a-z_.]+)\}/, template, fn _, key -> to_string(attrs[key]) end)
   end

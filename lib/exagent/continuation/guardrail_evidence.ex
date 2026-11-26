@@ -238,18 +238,13 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
     certificate(state.continuation_guardrail_policy, :tool_output, raw_hash, decision)
   end
 
-  def withhold(%ToolReturn{status: status} = part)
-      when status in [:succeeded, :tool_error, :validation_error] do
-    %{
-      part
-      | content: if(is_nil(part.payload_omitted), do: ExAgent.Tool.Result.withheld()),
-        status: if(status == :succeeded, do: :tool_error, else: status)
-    }
+  # Earlier Frame3 records used a fixed notice without the flag and mapped a
+  # withheld success to tool_error. Keep accepting their original evidence.
+  defp withheld?(%ToolReturn{content_withheld: false, status: status} = part) do
+    status != :succeeded and %{ToolReturn.withhold(part) | content_withheld: false} === part
   end
 
-  def withhold(part), do: %{part | content: nil}
-
-  defp withheld?(%ToolReturn{} = part), do: withhold(part) === part
+  defp withheld?(%ToolReturn{} = part), do: ToolReturn.withhold(part) === part
 
   def reconciled_phase(execution),
     do:

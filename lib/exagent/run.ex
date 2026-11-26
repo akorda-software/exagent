@@ -25,6 +25,7 @@ defmodule ExAgent.Run do
             # per-tool-name failure counters (drives the per-tool retry budget)
             tool_retries: %{},
             tool_timeout: 30_000,
+            max_concurrent_tools: nil,
             usage_limits: nil,
             capabilities: [],
             restored_working_data: %{},
@@ -139,6 +140,7 @@ defmodule ExAgent.Run do
       params: %ModelRequestParameters{},
       prompt: prompt,
       tool_timeout: agent.tool_timeout,
+      max_concurrent_tools: opts[:max_concurrent_tools],
       max_steps: agent.max_steps,
       max_payload_bytes: Keyword.get(opts, :max_payload_bytes, agent.max_payload_bytes),
       max_history_bytes: Keyword.get(opts, :max_history_bytes, agent.max_history_bytes),
@@ -410,6 +412,10 @@ defmodule ExAgent.Run do
   end
 
   defp restored_or_stub(state, call, message) do
+    restored_tool_return(state, call) || ToolExecution.tool_return(call, :not_executed, message)
+  end
+
+  def restored_tool_return(state, call) do
     with %{"cursor" => "batch"} = frame <- state.continuation_frame,
          %Part.ToolReturn{} = part <- ExAgent.Continuation.Frame.outcome(frame, call.tool_call_id) do
       case ExAgent.Continuation.Writer.saved(state.continuation, state.run_id, call.tool_call_id) do
@@ -427,7 +433,7 @@ defmodule ExAgent.Run do
           )
       end
     else
-      _ -> ToolExecution.tool_return(call, :not_executed, message)
+      _ -> nil
     end
   end
 

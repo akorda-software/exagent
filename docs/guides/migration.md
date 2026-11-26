@@ -1683,6 +1683,29 @@ A deadline can follow dispatch. Read the reported usage and any diagnostic
 reply from `error.partial`. Reconcile an open C7 intent before resuming.
 [Provider quotas](models-and-limits.md#share-a-provider-quota-across-runs)
 
+### Read withheld tool returns
+
+Tool-output guards withhold the return until the verdict. A veto or a failure
+to confirm the verdict leaves a fixed notice in the receipt. The receipt keeps
+its effect status and available usage. Update partial-result and stream
+consumers to check `return.content_withheld` before showing a result. A tool
+may report `:succeeded` even though the guardrail stopped delivery and the
+run failed. Use the invocation reference to correlate the effect.
+
+Event v2 publishes `content_withheld` and `usage` in `:tool_call_finished`.
+Keep the flag when consuming content-free events. A tool span records the
+flag as `exagent.tool.content_withheld` and omits the result attribute.
+Frame3 keeps the raw outcome and verdict evidence needed for reconciliation.
+Older guarded records retain their saved status and fixed notice. The change
+requires no database migration.
+
+### Limit parallel tool calls
+
+Set `max_concurrent_tools:` to a positive integer on `ExAgent.new/1`.
+The same option on a run, stream, Server turn or workflow step overrides the
+agent default. A continuation retains the run override. Pass a new value on
+resume to update it. The default still uses the online BEAM scheduler count.
+
 ### Version guardrail policies for C7
 
 Root agent continuations now support `Guardrail.tool_input/2`,

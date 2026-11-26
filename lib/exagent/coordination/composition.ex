@@ -47,8 +47,8 @@ defmodule ExAgent.Coordination.Composition do
   never persisted; pass it again to `resume/3`). `:step_options` maps step IDs
   to `ExAgent.run/3` options for that step, checked with the same rules:
   `:deps`, `:model_settings`, `:max_payload_bytes`, `:max_history_bytes`,
-  `:on_progress`, `:permissions`, `:approve`, `:estimate_cost`, `:deadline` and
-  `:max_concurrent_requests`. The workflow owns `:continuation`,
+  `:on_progress`, `:permissions`, `:approve`, `:estimate_cost`, `:deadline`,
+  `:max_concurrent_requests` and `:max_concurrent_tools`. The workflow owns `:continuation`,
   `:message_history`, `:stream_text`, `:observability` and `:trace_context`.
   Invalid workflow options raise `ArgumentError` before opening or claiming the continuation. For every
   direct step, both retention limits must be integers from 1 byte through 64 MiB.

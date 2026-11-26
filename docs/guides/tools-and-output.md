@@ -478,9 +478,11 @@ process loss or wait for a human.
 
 ## Control how tool calls run
 
-When one model response requests several parallel tool calls, up to
-`System.schedulers_online()` run at a time. The remaining calls start as
-earlier ones finish. Each call is bounded by the agent's `:tool_timeout`
+When one model response requests several parallel tool calls, the number of
+active calls per group defaults to `System.schedulers_online()`. Set
+`max_concurrent_tools: 4` on the agent for a fixed limit. A positive value
+provided to the run overrides the agent default. Waiting calls start when a
+slot opens within the run deadline. Each call is bounded by the agent's `:tool_timeout`
 (30 seconds by default). Two optional
 `ExAgent.Tool` fields refine that per tool:
 
@@ -512,6 +514,8 @@ Ordering applies to the calls executed in one attempt: a call that pauses for
 same response. Neither field is sent to the model or included in persisted
 continuation fingerprints, so a resumed run uses the current definition, even
 when its timeout exceeds the persisted `:tool_timeout`.
+A continuation stores an explicit run-level `:max_concurrent_tools` override.
+The resume attempt can supply a fresh value.
 
 ### Confirm a background submission
 
@@ -719,9 +723,12 @@ host-selected context, so pass accepted messages there.
 A stream emits `{:guardrail_tripped, %{step: step, name: name, stage: stage}}`
 and ends with `{:error, %ExAgent.RunError{}}`. The corresponding Event v2
 payload and `[:exagent, :guardrail, :tripped]` telemetry omit input, output and
-the diagnostic code. Stream previews, history, and confirmed tool returns
-remain visible to trusted consumers. Publish the accepted terminal result when
-output requires screening before display. Already-dispatched parallel calls
+the diagnostic code. Tool-output checks withhold the return in progress
+snapshots until a verdict. A veto or unconfirmed verdict leaves the receipt
+with `content_withheld: true` in the partial and finish event. The receipt
+keeps the call's status and any usage it reported. Publish the accepted
+terminal result when final output requires screening before display.
+Already-dispatched parallel calls
 can complete. A dispatch still waiting for the batch owner's grant when the
 trip closes admission receives a `:not_executed` return. A trip suppresses
 subsequent model requests.

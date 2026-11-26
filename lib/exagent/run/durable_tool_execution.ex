@@ -277,10 +277,10 @@ defmodule ExAgent.Run.DurableToolExecution do
                  {:ok, phase} <- Writer.call10(state.continuation, state, call.tool_call_id) do
               if is_map(phase["raw"]),
                 do: wrap_tool10(call, ctx, state, phase),
-                else: fail_unwrapped(part, tool, error || :execution_uncertain)
+                else: fail_unwrapped(part, tool, state, error || :execution_uncertain)
             else
-              {:error, reason} -> fail_unwrapped(part, tool, reason)
-              other -> fail_unwrapped(part, tool, other)
+              {:error, reason} -> fail_unwrapped(part, tool, state, reason)
+              other -> fail_unwrapped(part, tool, state, other)
             end
           end
         else
@@ -295,7 +295,7 @@ defmodule ExAgent.Run.DurableToolExecution do
     tool = ToolExecution.find_tool(state, call.tool_name)
 
     case decode_outcome10(phase["raw"]["result"], phase["raw"]["control"]) do
-      {part, false, error} when not is_nil(error) -> fail_unwrapped(part, tool, error)
+      {part, false, error} when not is_nil(error) -> fail_unwrapped(part, tool, state, error)
       raw -> wrap_result10(call, ctx, state, tool, raw)
     end
   end
@@ -308,7 +308,7 @@ defmodule ExAgent.Run.DurableToolExecution do
       {part, retry, error} =
         case Retention.durable_tool_outcome(raw, state.tool_return_bytes) do
           {part, _, {:retention_limit_exceeded, _} = reason} ->
-            fail_unwrapped(part, tool, reason)
+            fail_unwrapped(part, tool, state, reason)
 
           _ ->
             raw
@@ -326,12 +326,12 @@ defmodule ExAgent.Run.DurableToolExecution do
         {:error, reason} -> {part, false, reason}
       end
     else
-      {:error, reason} -> fail_unwrapped(elem(raw, 0), tool, reason)
+      {:error, reason} -> fail_unwrapped(elem(raw, 0), tool, state, reason)
     end
   end
 
-  defp fail_unwrapped(part, tool, reason),
-    do: {ToolExecution.withhold_unchecked(part, tool), false, reason}
+  defp fail_unwrapped(part, tool, state, reason),
+    do: {ToolExecution.provisional_return(part, tool, state), false, reason}
 
   defp decode_outcome10(bytes, control) do
     {:ok, [%Request{parts: [part]}]} = ExAgent.Message.from_json(bytes)

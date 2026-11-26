@@ -230,6 +230,9 @@ defmodule ExAgent.Message do
       Booleans retain their JSON type. Other atom results are stored as their name.
       Status describes the effect even when its payload was omitted. Such history
       is diagnostic and cannot be executed as ordinary model context.
+
+      `content_withheld` marks a receipt whose content was withheld pending
+      tool-output approval or after a veto. The status still describes the effect.
       """
       @derive [Jason.Encoder]
       @enforce_keys [:tool_name, :content, :tool_call_id]
@@ -239,6 +242,7 @@ defmodule ExAgent.Message do
         :tool_call_id,
         :usage,
         :payload_omitted,
+        content_withheld: false,
         status: :succeeded
       ]
 
@@ -257,8 +261,19 @@ defmodule ExAgent.Message do
               content: term(),
               tool_call_id: String.t(),
               usage: Usage.t() | nil,
+              content_withheld: boolean(),
               status: status()
             }
+
+      @doc false
+      def withhold(%__MODULE__{} = part) do
+        content =
+          if is_nil(part.payload_omitted) and
+               part.status in [:succeeded, :tool_error, :validation_error],
+             do: ExAgent.Tool.Result.withheld()
+
+        %{part | content: content, content_withheld: true}
+      end
     end
 
     defmodule Retry do
@@ -813,6 +828,9 @@ defmodule ExAgent.Message do
       "status" => Atom.to_string(status)
     }
     |> put_omission(part.payload_omitted)
+    |> then(fn data ->
+      if part.content_withheld, do: Map.put(data, "content_withheld", true), else: data
+    end)
   end
 
   defp to_encodable(%Part.Retry{content: c, tool_name: n, tool_call_id: id}),
@@ -922,13 +940,26 @@ defmodule ExAgent.Message do
     if not is_nil(marker) and not Map.has_key?(p, "status"),
       do: raise(ArgumentError, "missing tool return status for omitted payload")
 
-    %Part.ToolReturn{
+    part = %Part.ToolReturn{
       tool_name: p["tool_name"],
       content: p["content"],
       tool_call_id: p["tool_call_id"],
       status: tool_return_status(Map.get(p, "status", "succeeded")),
       payload_omitted: marker
     }
+
+    case Map.get(p, "content_withheld", false) do
+      false ->
+        part
+
+      true ->
+        if part.content == Part.ToolReturn.withhold(part).content,
+          do: %{part | content_withheld: true},
+          else: raise(ArgumentError, "invalid withheld tool return content")
+
+      _ ->
+        raise ArgumentError, "invalid tool return content_withheld flag"
+    end
   end
 
   defp from_encodable(%{"__type__" => "retry"} = p),

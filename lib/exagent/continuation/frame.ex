@@ -246,6 +246,9 @@ defmodule ExAgent.Continuation.Frame do
              Record.text?(name) and Record.counter?(count)
            end),
          true <- Record.counter?(frame["limits"]["output_retries"]),
+         true <-
+           is_nil(frame["limits"]["max_concurrent_tools"]) or
+             Record.positive?(frame["limits"]["max_concurrent_tools"]),
          {:ok, normalized} <- JSON.normalize(frame),
          true <- normalized === frame,
          true <- byte_size(Jason.encode!(Map.get(frame, "model_binding"))) <= 4096,
@@ -1734,6 +1737,12 @@ defmodule ExAgent.Continuation.Frame do
           Map.put(acc, key, minimum(Map.fetch!(state, key), frame["limits"][Atom.to_string(key)]))
         end)
 
+      state = %{
+        state
+        | max_concurrent_tools:
+            state.max_concurrent_tools || frame["limits"]["max_concurrent_tools"]
+      }
+
       settings =
         Map.new(Map.keys(Map.from_struct(state.settings)), fn key ->
           value =
@@ -2675,6 +2684,11 @@ defmodule ExAgent.Continuation.Frame do
     usage = state.usage_limits || %UsageLimits{}
     data = Map.new(@limits, &{Atom.to_string(&1), Map.fetch!(state, &1)})
     usage = Map.from_struct(usage) |> Map.update!(:accounting, &Atom.to_string/1)
+
+    data =
+      if state.max_concurrent_tools,
+        do: Map.put(data, "max_concurrent_tools", state.max_concurrent_tools),
+        else: data
 
     JSON.normalize(
       data

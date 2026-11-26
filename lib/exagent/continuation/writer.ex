@@ -23,7 +23,7 @@ defmodule ExAgent.Continuation.Writer do
     RequestData
   }
 
-  alias ExAgent.Message.Usage
+  alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Coordination.Flow
   alias ExAgent.Observability.OpenTelemetry
   alias ExAgent.Server.{AcceptedRows, Snapshot}
@@ -2372,7 +2372,7 @@ defmodule ExAgent.Continuation.Writer do
       data["phase"] == "raw" and GuardrailEvidence.active?(run, :tool_output) ->
         cert = GuardrailEvidence.unchecked_return(run, part, data["raw_hash"])
         reason = GuardrailEvidence.failure(cert)
-        {GuardrailEvidence.withhold(part), {false, reason || elem(control, 1)}, cert, reason}
+        {Part.ToolReturn.withhold(part), {false, reason || elem(control, 1)}, cert, reason}
 
       true ->
         {part, if(run.handoff_journal, do: control), nil, nil}

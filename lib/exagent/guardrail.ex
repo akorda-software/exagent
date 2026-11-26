@@ -16,9 +16,11 @@ defmodule ExAgent.Guardrail do
   underscores and hyphens. Tripwire events and telemetry omit `info`.
   An exception, throw, exit or invalid return is a capability failure.
 
-  Checks are trusted host functions. Keep them side-effect free. The output
-  guard gates final delivery. Stream previews and partial histories can
-  already contain the candidate. Tool output runs after a confirmed effect.
+  Checks are trusted host functions. Keep them side-effect free. The final
+  output guard gates delivery. Stream previews can already contain the final
+  output candidate. The tool-output guard runs after a confirmed effect.
+  Progress can show its receipt while the guard checks the return. A veto
+  leaves the effect status and usage with `content_withheld: true`.
 
   In a root agent continuation, checks for tool arguments, tool returns and
   final output are bound to the continuation's versioned `:policy` and to

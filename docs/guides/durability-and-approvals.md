@@ -328,8 +328,9 @@ end
 An approved tool edit goes through schema validation and the tool-input
 guard before the dispatch intent. A veto creates a `:not_executed` return.
 For output guards on tools, C7 records the raw effect before the result hooks.
-It certifies the checked return in the finalization CAS. The final return
-contains only a fixed notice if the guard trips. Reconciliation and deferral
+It certifies the checked return in the finalization CAS. If the guard trips,
+the public receipt keeps the effect status and shows a fixed notice with
+`content_withheld: true`. Reconciliation and deferral
 supply confirm the effect and leave its returned data subject to the guard.
 For a supplied result, the first claim after its own receipt can run the
 result hooks before the guard.

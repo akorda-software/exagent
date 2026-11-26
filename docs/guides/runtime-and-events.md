@@ -405,7 +405,9 @@ the saved execution. Load its pending approvals from the authorized store.
 Resuming can emit further events with the same request ID. If the receive
 times out, check the Server or stored state before deciding whether to retry.
 
-On `:tool_call_finished`, `payload.status` is the tool return's status.
+On `:tool_call_finished`, `payload.status` is the tool return's effect status.
+`payload.content_withheld` identifies a receipt whose return is withheld by
+tool-output policy. `payload.usage` carries the reported usage when available.
 With `:unknown`, the effect may have happened. Check the external receipt
 before retrying. [Reconcile a persisted effect](durability-and-approvals.md#reconcile-an-effect)
 
@@ -658,7 +660,8 @@ by `ExAgent.Event.payload/2`: `:run_started` (with the prompt),
 `:commentary_delta` (assistant narration), `:output_partial`
 (a provisional structured output), `:model_response`,
 `:tool_call_started` (`tool`, `call_ref`, `args`, `args_source`),
-`:tool_call_finished` (`tool`, `call_ref`, `status`, `content`, `duration_ms`), `:tool_data`
+`:tool_call_finished` (`tool`, `call_ref`, `status`, `content`, `content_withheld`,
+`usage`, `duration_ms`), `:tool_data`
 (transient data is published but not buffered),
 `:approval_requested` and `:run_step_finished` (`step`, `outcome`), then one
 terminal: `:run_finished`, `:run_paused` or `:run_failed`. A terminal result

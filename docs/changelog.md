@@ -31,6 +31,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   omitted when the response contains narration.
   [Migration](guides/migration.md#consume-assistant-narration-separately)
 
+- `max_concurrent_tools:` sets a positive limit per parallel tool group. A run
+  override takes precedence over the agent default and is retained on resume.
+  Queued calls use the remaining run deadline. Exclusive calls still run alone.
+  [Migration](guides/migration.md#limit-parallel-tool-calls)
+
 - File reference construction names the invalid field. Pre-dispatch provider
   and capability errors identify the rejecting Fallback leaf and provider in
   `RequestError.details`.
@@ -696,6 +701,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   for each item in a bounded JSON manifest. The create CAS confirms the
   ordered inputs. Results, cassette paths and recovery use the item IDs.
   [Migration](guides/migration.md#map-a-flow-over-a-list)
+
+- A tool-output veto or a missing verdict withholds the tool return from
+  progress, partial results, finish events and traces. The receipt keeps its
+  effect status and available usage. Event v2 adds `content_withheld` and
+  `usage` to `:tool_call_finished`. Frame3 retains private evidence for
+  reconciliation and reads earlier records. Use `content_withheld` to detect
+  a withheld receipt, including one with `status: :succeeded`.
+  [Migration](guides/migration.md#read-withheld-tool-returns)
 
 - C7 closes an agent turn when cancellation leaves only unconfirmed model
   requests. The journal keeps their unknown cost. The Server removes the

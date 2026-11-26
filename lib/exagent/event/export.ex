@@ -19,7 +19,8 @@ defmodule ExAgent.Event.Export do
     output_partial: [:step, :output],
     model_response: [:step, :response],
     tool_call_started: ~w(step tool call_ref args args_source)a,
-    tool_call_finished: ~w(step tool call_ref status content duration_ms duration_measured)a,
+    tool_call_finished:
+      ~w(step tool call_ref status content content_withheld usage duration_ms duration_measured)a,
     tool_data: ~w(step call_ref tool part_id name data transient)a,
     approval_requested: [:continuation, :pending],
     approval_decided: ~w(action approval_id call_ref tool continuation)a,
@@ -144,8 +145,9 @@ defmodule ExAgent.Event.Export do
 
   defp field(:cost_cents, value) when is_number(value) and value >= 0, do: value
 
-  defp field(key, value) when key in [:duration_measured, :transient] and is_boolean(value),
-    do: value
+  defp field(key, value)
+       when key in [:duration_measured, :transient, :content_withheld] and is_boolean(value),
+       do: value
 
   defp field(key, value) when key in [:first, :participant_id], do: participant_id(value)
 

@@ -306,7 +306,7 @@ defmodule ExAgent.Event do
   | `:output_partial` | `step output` | `output` |
   | `:model_response` | `step response` (`ExAgent.Message.to_json/1` of the effective response) | `response` |
   | `:tool_call_started` | `step tool call_ref args args_source` | `args` |
-  | `:tool_call_finished` | `step tool call_ref status content duration_ms duration_measured` | `content` |
+  | `:tool_call_finished` | `step tool call_ref status content content_withheld usage duration_ms duration_measured` | `content` |
   | `:tool_data` | `step call_ref tool part_id name data transient` | `data` |
   | `:approval_requested` | `continuation pending` (item identifiers) | — |
   | `:approval_decided` | `action approval_id call_ref tool continuation` | — |
@@ -370,6 +370,8 @@ defmodule ExAgent.Event do
       step: data[:step],
       status: part.status,
       content: json_value(ExAgent.Tool.Content.preview(part.content)),
+      content_withheld: Map.get(part, :content_withheld, false),
+      usage: usage_value(Map.get(part, :usage)),
       duration_ms: data[:duration_ms],
       duration_measured: data[:duration_measured]
     })

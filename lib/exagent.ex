@@ -21,6 +21,7 @@ defmodule ExAgent do
             model_settings: %ModelSettings{},
             output_retries: 1,
             tool_timeout: 30_000,
+            max_concurrent_tools: nil,
             max_steps: 50,
             on_max_steps: :error,
             max_payload_bytes: 1_048_576,
@@ -54,6 +55,7 @@ defmodule ExAgent do
           model_settings: ModelSettings.t(),
           output_retries: non_neg_integer(),
           tool_timeout: pos_integer(),
+          max_concurrent_tools: pos_integer() | nil,
           max_steps: pos_integer(),
           on_max_steps: :error | :final,
           max_payload_bytes: pos_integer(),
@@ -70,7 +72,7 @@ defmodule ExAgent do
   @type result :: ExAgent.Result.t()
 
   @agent_options ~w(model instructions output output_mode tools model_settings
-                    output_retries tool_timeout max_steps on_max_steps max_payload_bytes
+                    output_retries tool_timeout max_concurrent_tools max_steps on_max_steps max_payload_bytes
                     max_history_bytes usage_limits capabilities output_validators name
                     observability skills rate_limiter context_overflow handoffs)a
   # -------------------------------------------------------------------------
@@ -115,6 +117,9 @@ defmodule ExAgent do
   validation, permissions, `:approve`) has a separate budget of the same
   length (see `ExAgent.Tool`). It must be a positive integer and defaults to
   30_000.
+  `:max_concurrent_tools` limits the number of active calls in each parallel
+  function-tool group. Use a positive integer. Without a limit, groups use
+  `System.schedulers_online()`. A run can override the agent's limit.
   `:max_steps` must be a positive integer (default 50). `:output_retries`
   must be a non-negative integer (default 1). Use zero to disable output retries.
 
@@ -206,6 +211,7 @@ defmodule ExAgent do
         ),
       output_retries: Keyword.get(opts, :output_retries, defaults.output_retries),
       tool_timeout: Keyword.get(opts, :tool_timeout, defaults.tool_timeout),
+      max_concurrent_tools: opts[:max_concurrent_tools],
       max_steps: Keyword.get(opts, :max_steps, defaults.max_steps),
       on_max_steps: Keyword.get(opts, :on_max_steps, defaults.on_max_steps),
       max_payload_bytes: Keyword.get(opts, :max_payload_bytes, defaults.max_payload_bytes),
@@ -336,10 +342,14 @@ defmodule ExAgent do
       but arbitrary application callbacks are not preempted.
     * `:max_concurrent_requests` — optional positive cap, shared with descendants;
       saturated admission fails explicitly without adding a waiting queue.
+    * `:max_concurrent_tools` — optional positive cap per parallel function-tool
+      group. This value overrides the agent's setting. Waiting for a slot uses
+      the run deadline. A continuation retains the override across attempts.
     * `:on_progress`       — optional runtime callback receiving full result-shaped
       snapshots; these contain a live model and must not be exported as JSON.
-      In-flight batches include `:unknown` for unresolved calls and the
-      confirmed result before any after-tool hooks. In runs without a continuation,
+      In-flight batches include `:unknown` for unresolved calls and can show
+      the effect receipt before after-tool hooks finish. A tool-output guardrail
+      withholds the result until approval. In runs without a continuation,
       progress incorporates each observed task completion, including content
       transformed by its hooks and calls denied before execution. Continuation
       progress uses the writer's confirmed evidence until the batch is collected.

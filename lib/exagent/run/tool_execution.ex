@@ -69,7 +69,7 @@ defmodule ExAgent.Run.ToolExecution do
 
     cond do
       guarded and result_hooks?(state.capabilities) ->
-        {GuardrailEvidence.withhold(part), false, :continuation_guardrail_control_unconfirmed}
+        {Part.ToolReturn.withhold(part), false, :continuation_guardrail_control_unconfirmed}
 
       HandoffJournal.transfer_batch?(state) and result_hooks?(state.capabilities) ->
         {withhold_unchecked(part, tool), false, :continuation_handoff_control_unconfirmed}
@@ -653,20 +653,20 @@ defmodule ExAgent.Run.ToolExecution do
         |> project_result(limits, ctx, call, tool, projection)
 
       {:error, reason} ->
-        {withhold_unchecked(part, tool), false, reason}
+        {provisional_return(part, tool, state), false, reason}
     end
   end
 
   def after_tool_outcome(
         {%Part.ToolReturn{status: :succeeded} = part, false, error},
-        _state,
+        state,
         _ctx,
         _call,
         %Tool{result_schema: schema} = tool,
         _projection
       )
       when not is_nil(schema) and not is_nil(error),
-      do: {withhold_unchecked(part, tool), false, error}
+      do: {provisional_return(part, tool, state), false, error}
 
   def after_tool_outcome(
         {part, retry?, error},
@@ -683,8 +683,12 @@ defmodule ExAgent.Run.ToolExecution do
 
   def after_tool_outcome({part, retry?, error}, state, ctx, call, tool, _projection) do
     case run_result_hooks(state.capabilities, ctx, call, part, tool) do
-      {:ok, updated} -> check_tool_output({updated, retry?, error}, state)
-      {:error, reason} -> {part, false, if(retry?, do: reason, else: error || reason)}
+      {:ok, updated} ->
+        check_tool_output({updated, retry?, error}, state)
+
+      {:error, reason} ->
+        {provisional_return(part, tool, state), false,
+         if(retry?, do: reason, else: error || reason)}
     end
   end
 
@@ -704,12 +708,14 @@ defmodule ExAgent.Run.ToolExecution do
     else
       case Capabilities.check_guardrails(state, :tool_output, part) do
         :ok -> outcome
-        {:error, reason} -> {part, false, reason}
+        {:error, reason} -> {Part.ToolReturn.withhold(part), false, reason}
       end
     end
   end
 
-  defp check_tool_output(outcome, _state), do: outcome
+  defp check_tool_output({part, retry?, error} = outcome, state) do
+    if output_guarded?(state), do: {Part.ToolReturn.withhold(part), retry?, error}, else: outcome
+  end
 
   defp certify_tool_output(outcome, state, part) do
     decision = Capabilities.check_guardrails(state, :tool_output, part)
@@ -719,8 +725,8 @@ defmodule ExAgent.Run.ToolExecution do
          :ok <- decision do
       outcome
     else
-      {:error, reason} -> {GuardrailEvidence.withhold(part), false, reason}
-      nil -> {GuardrailEvidence.withhold(part), false, elem(decision, 1)}
+      {:error, reason} -> {Part.ToolReturn.withhold(part), false, reason}
+      nil -> {Part.ToolReturn.withhold(part), false, elem(decision, 1)}
     end
   end
 
@@ -787,10 +793,15 @@ defmodule ExAgent.Run.ToolExecution do
   def withhold_unchecked(part, _tool), do: part
 
   def provisional_return(part, tool, state) do
-    if GuardrailEvidence.active?(state, :tool_output) and part.status != :deferred,
-      do: GuardrailEvidence.withhold(part),
+    if part.status != :deferred and output_guarded?(state),
+      do: Part.ToolReturn.withhold(part),
       else: withhold_unchecked(part, tool)
   end
+
+  defp output_guarded?(state),
+    do:
+      GuardrailEvidence.active?(state, :tool_output) or
+        Enum.any?(state.guardrails, &(&1.stage == :tool_output))
 
   def tool_return(call, status, content),
     do: %Part.ToolReturn{

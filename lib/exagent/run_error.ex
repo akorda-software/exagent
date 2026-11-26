@@ -31,6 +31,8 @@ defmodule ExAgent.RunError do
 
   A guardrail decision has the reason `{:guardrail_tripped, name, stage, info}`.
   `name` identifies the policy and `info` is its optional bounded code.
+  A tool-output veto leaves the effect receipt in `partial` with
+  `content_withheld: true`. The receipt retains its status and available usage.
   A malfunctioning check returns `{:capability_failed, ExAgent.Guardrail, stage, reason}`.
   On recovery a persisted malfunction uses the bounded reason `:guardrail_check_failed`.
   A Frame3 run reports `:continuation_guardrail_policy_changed` if its bound
