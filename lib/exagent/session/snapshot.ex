@@ -1,7 +1,10 @@
 defmodule ExAgent.Session.Snapshot do
+  @moduledoc stability: :stable
   @moduledoc """
   JSON checkpoint of coordination data. Version 3 adds bounded continuation
   references; unbound sessions still write v2, and valid v1/v2 data remains readable.
+
+  **Stability — Stable.**
 
   Custom Stores use `serialize/1`, `deserialize/1` and `validate/2` for the
   snapshots supplied by the Session. Decoding is data-only. The Session

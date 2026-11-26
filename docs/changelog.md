@@ -17,6 +17,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   round-trip the optional `accepted_rows` snapshot field.
   [Migration](guides/migration.md#phoenix-chat-and-job-integrations)
 
+### API stability
+
+- Public module docs and ExDoc identify stable and candidate APIs. Stable
+  contracts follow strict SemVer. Candidate contracts can break in a minor
+  release with migration instructions. Composition, Flow, Sandbox and durable
+  online Eval are candidate APIs. Internal modules and hidden functions carry
+  no compatibility guarantee. [Support policy](guides/support.md#api-stability)
+  · [Migration](guides/migration.md#check-the-api-stability-tier)
+
 ### Agent, models and tools
 
 - MCP stdio answers recognizable server requests with invalid `params`

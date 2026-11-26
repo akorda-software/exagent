@@ -1,8 +1,11 @@
 defmodule ExAgent.Coordination.Result do
+  @moduledoc stability: :candidate
   @moduledoc """
   Confirmed workflow result. Per-agent messages and errors belong to the
   workflow's steps. A step's `output_name` is its selected output tool, as in
   `ExAgent.Result`.
+
+  **Stability — Candidate.**
   """
   alias ExAgent.Continuation.{Retry, ScopeLedger, ToolEvidence}
   alias ExAgent.Message.Usage

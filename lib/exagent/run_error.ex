@@ -1,6 +1,9 @@
 defmodule ExAgent.RunError do
+  @moduledoc stability: :stable
   @moduledoc """
   An operational run failure with the last confirmed execution state.
+
+  **Stability — Stable.**
 
   `reason` retains the underlying error category; `partial` has the same fields
   as a successful run result, with `output: nil` and a failed/cancelled status.

@@ -1,6 +1,9 @@
 defmodule ExAgent.Eval.Report do
+  @moduledoc stability: :candidate
   @moduledoc """
   The results of `ExAgent.Eval.run/3` and their summary.
+
+  **Stability — Candidate.**
 
   `summary` holds `runs`, `passed`, `pass_rate`, `errors`, per-evaluator
   `evaluators` (mean, pass rate and number of scores per name), per-case

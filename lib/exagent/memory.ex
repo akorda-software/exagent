@@ -1,6 +1,9 @@
 defmodule ExAgent.Memory do
+  @moduledoc stability: :stable
   @moduledoc """
   Long-term memory that an agent curates across runs and sessions.
+
+  **Stability — Stable.**
 
   Memory is a small tree of text files under `/memories`, one tree per
   **scope** (for example one per user, team or project). The agent reads and edits

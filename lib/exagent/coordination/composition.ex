@@ -1,8 +1,11 @@
 defmodule ExAgent.Coordination.Composition do
   import Kernel, except: [binding: 1]
 
+  @moduledoc stability: :candidate
   @moduledoc """
-  Stable trusted-host definition of a bounded agent sequence.
+  Trusted-host definition of a bounded agent sequence.
+
+  **Stability — Candidate.**
 
   `run/3` executes a durable, fail-fast sequence in one attempt. `resume/3` restores
   admitted ready boundaries without replaying completed steps. No agent, mapping, model codec or other callback runs

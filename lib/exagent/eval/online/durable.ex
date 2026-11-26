@@ -1,6 +1,9 @@
 defmodule ExAgent.Eval.Online.Durable do
+  @moduledoc stability: :candidate
   @moduledoc """
   Resolve online evaluators for a host's `ExAgent.Jobs.Durable` worker.
+
+  **Stability — Candidate.**
 
   In the worker's `resolve/2`, match the evaluator name and exact version, then
   return `resolve/5` for that evaluator. Use a dedicated worker and queue.

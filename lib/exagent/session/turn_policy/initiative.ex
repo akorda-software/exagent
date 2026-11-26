@@ -1,8 +1,11 @@
 defmodule ExAgent.Session.TurnPolicy.Initiative do
+  @moduledoc stability: :stable
   @moduledoc """
   Cycles participants in an **explicitly given order**, forever. Use it when
   participants act in a fixed, possibly uneven sequence — D&D initiative order,
   priority-based triage, etc.
+
+  **Stability — Stable.**
 
   Pass `:order` (a list of participant ids); participants not in `:order` are
   appended after it. If `:order` is omitted, it degrades to insertion order.

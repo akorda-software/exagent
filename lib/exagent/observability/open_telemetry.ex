@@ -1,6 +1,9 @@
 defmodule ExAgent.Observability.OpenTelemetry do
+  @moduledoc stability: :candidate
   @moduledoc """
   Optional native OpenTelemetry instrumentation, using the application's tracer.
+
+  **Stability — Candidate.**
 
       tracing = ExAgent.Observability.OpenTelemetry.new()
       agent = ExAgent.new(model: model, observability: tracing)

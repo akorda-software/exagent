@@ -1,6 +1,9 @@
 defmodule ExAgent.Session.TurnPolicy do
+  @moduledoc stability: :stable
   @moduledoc """
   Decides the order in which session participants take turns.
+
+  **Stability — Stable.**
 
   A turn policy is a small, stateful module that sequences participants. The
   `ExAgent.Session` owns no scheduling logic of its own — it delegates "who acts

@@ -1,6 +1,9 @@
 defmodule ExAgent.CheckpointError do
+  @moduledoc stability: :stable
   @moduledoc """
   A state transition whose checkpoint was not confirmed by the configured Store.
+
+  **Stability — Stable.**
 
   `result` preserves the execution outcome, including completed output or partial
   progress. The new state remains in memory. Retry `Server.checkpoint/1` or

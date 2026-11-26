@@ -1,6 +1,9 @@
 defmodule ExAgent.Tool do
+  @moduledoc stability: :stable
   @moduledoc """
   A tool the model may call.
+
+  **Stability — Stable.**
 
   `ExAgent.Tool` bundles everything: the serialisable `ToolDefinition`
   (name, description, JSON-Schema parameters) **and** the actual callable that

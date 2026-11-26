@@ -1,6 +1,9 @@
 defmodule ExAgent.Continuation do
+  @moduledoc stability: :stable
   @moduledoc """
   Administrative queries and host-authorized decisions for atomic records.
+
+  **Stability — Stable.**
 
   Runtime pause/resume integration is separate. The host authorizes commands and
   owns templates, policies, credentials and effect dispatch. A Store receipt says

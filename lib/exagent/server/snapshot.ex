@@ -1,6 +1,9 @@
 defmodule ExAgent.Server.Snapshot do
+  @moduledoc stability: :stable
   @moduledoc """
   Version 4 checkpoint of conversational data, with bounded readers for v1/v2/v3.
+
+  **Stability — Stable.**
 
   Restores confirmed history and usage, not live models, tasks or external effects.
   `output_guarded` records the Server's history presentation policy. A missing

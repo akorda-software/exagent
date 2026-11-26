@@ -1,7 +1,10 @@
 defmodule ExAgent.Guardrail do
+  @moduledoc stability: :candidate
   @moduledoc """
   A blocking, decision-only capability. Put guards directly in the agent's
   `:capabilities` list. Within each stage the first tripwire or error wins.
+
+  **Stability — Candidate.**
 
       policy = ExAgent.Guardrail.input("size", fn
         text when is_binary(text) and byte_size(text) > 512 -> {:tripwire, "too_long"}

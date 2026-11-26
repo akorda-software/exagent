@@ -1,7 +1,10 @@
 defmodule ExAgent.Session.TurnPolicy.SupervisorPolicy do
+  @moduledoc stability: :stable
   @moduledoc """
   A coordinator-driven turn order: a **supervisor** participant alternates with
   each worker in turn, forever.
+
+  **Stability — Stable.**
 
   The sequence is `supervisor, worker[0], supervisor, worker[1], …,
   supervisor, worker[0], …`. This models a "DM" or triage coordinator that

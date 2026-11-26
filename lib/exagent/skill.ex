@@ -1,6 +1,9 @@
 defmodule ExAgent.Skill do
+  @moduledoc stability: :stable
   @moduledoc """
   A skill: instructions for one kind of task, loaded by the model when needed.
+
+  **Stability — Stable.**
 
   Skills follow the [Agent Skills](https://agentskills.io) layout used by other
   agent harnesses: a directory named after the skill containing a `SKILL.md`

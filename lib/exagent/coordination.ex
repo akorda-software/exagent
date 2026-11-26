@@ -1,6 +1,9 @@
 defmodule ExAgent.Coordination do
+  @moduledoc stability: :stable
   @moduledoc """
   Orchestration patterns on top of `ExAgent.Session` and the core loop.
+
+  **Stability — Stable.**
 
   These cover pydanticAI's complexity levels 2 and 3:
 

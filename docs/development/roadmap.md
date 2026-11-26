@@ -13,6 +13,15 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 ## Estado
 
+- **Estabilidad de la API (ola 25, punto 2).** §3, la guía de soporte y
+  los moduledocs distinguen estable, candidata e interna. ExDoc agrupa las
+  dos superficies públicas mediante los metadatos del módulo. Una prueba
+  recorre los módulos compilados y verifica su etiqueta. El mapa usa los
+  ensayos de adopción, la evidencia de backends y G3. La promoción exige
+  ambos recibos para el mismo contrato. Composition, Flow, Sandbox y
+  Eval.Online.Durable quedan en nivel candidato con evidencia parcial.
+  [Política](../guides/support.md#api-stability)
+
 - **Suite de contrato para Stores propios (ola 24, punto 8).**
   `ExAgent.Store.ContractCase` verifica snapshots, namespaces, borrado,
   colisiones CAS y cabeceras con cursor según el descriptor.

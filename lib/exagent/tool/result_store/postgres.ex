@@ -1,7 +1,10 @@
 if Code.ensure_loaded?(Ecto) do
   defmodule ExAgent.Tool.ResultStore.Postgres do
+    @moduledoc stability: :candidate
     @moduledoc """
     PostgreSQL storage for offloaded tool results, using the host's Ecto Repo.
+
+    **Stability — Candidate.**
 
         alias ExAgent.Tool.{OutputLimit, ResultStore.Postgres}
         handle = Postgres.new(MyApp.Repo, scope: "tenant-42")

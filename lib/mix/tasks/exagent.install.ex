@@ -2,6 +2,12 @@ if Code.ensure_loaded?(Igniter) do
   defmodule Mix.Tasks.Exagent.Install do
     use Igniter.Mix.Task
     @shortdoc "Install ExAgent conversation infrastructure"
+    @moduledoc stability: :stable
+    @moduledoc """
+    Install ExAgent conversation infrastructure in a Phoenix application.
+
+    **Stability — Stable.**
+    """
 
     @impl Mix.Task
     def run(argv), do: ExAgent.Install.check_task_result(super(argv))
@@ -25,6 +31,14 @@ if Code.ensure_loaded?(Igniter) do
 else
   defmodule Mix.Tasks.Exagent.Install do
     use Mix.Task
+
+    @moduledoc stability: :stable
+    @moduledoc """
+    Add the optional Igniter dependency to run `mix exagent.install`.
+
+    **Stability — Stable.**
+    """
+
     @impl true
     def run(_), do: Mix.raise(~s(Add {:igniter, "~> 0.8", only: [:dev]} and retry.))
   end

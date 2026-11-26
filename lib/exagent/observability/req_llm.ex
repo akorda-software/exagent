@@ -1,6 +1,9 @@
 defmodule ExAgent.Observability.ReqLLM do
+  @moduledoc stability: :candidate
   @moduledoc """
   Application-owned ReqLLM tracing with one generation span per provider request.
+
+  **Stability — Candidate.**
 
   Attach once during application startup, after configuring the host SDK:
 

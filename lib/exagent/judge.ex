@@ -1,7 +1,10 @@
 defmodule ExAgent.Judge do
+  @moduledoc stability: :candidate
   @moduledoc """
   A second model that reviews the agent's work: final answers before they are
   accepted, and tool calls before they run.
+
+  **Stability — Candidate.**
 
   ## Review final answers
 

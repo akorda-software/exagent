@@ -1,10 +1,12 @@
 defmodule ExAgent do
   @external_resource "README.md"
 
+  @moduledoc stability: :stable
   @moduledoc "README.md"
              |> File.read!()
              |> String.split("<!-- MDOC -->")
              |> Enum.at(1)
+             |> Kernel.<>("\n**Stability — Stable.**\n")
 
   alias ExAgent.{Model, ModelSettings, RunContext, Tool}
   alias ExAgent.Message.Part

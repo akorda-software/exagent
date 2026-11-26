@@ -1,6 +1,9 @@
 defmodule ExAgent.Sandbox.Backend do
+  @moduledoc stability: :candidate
   @moduledoc """
   Host implementation of an isolated execution sandbox.
+
+  **Stability — Candidate.**
 
   An operation is keyed by the trusted scope and ID together. Reserve it in
   `create/3` before running any code. `execute/3` consumes that reservation

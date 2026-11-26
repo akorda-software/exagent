@@ -1,7 +1,10 @@
 defmodule ExAgent.Session.Participant do
+  @moduledoc stability: :stable
   @moduledoc """
   A member of an `ExAgent.Session`: either an `:agent` (typically backed by an
   `ExAgent.Server`) or a `:human` (a real person driving via LiveView/a channel).
+
+  **Stability — Stable.**
 
   Participants are identified by their `id`. A session with a Store accepts
   integers and valid UTF-8 strings. A session without a Store accepts any

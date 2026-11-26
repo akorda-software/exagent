@@ -1,6 +1,9 @@
 defmodule ExAgent.AgentSupervisor do
+  @moduledoc stability: :stable
   @moduledoc """
   A `DynamicSupervisor` that owns `ExAgent.Server` processes.
+
+  **Stability — Stable.**
 
   After an abnormal exit the supervisor restarts the Server with a new PID,
   subject to its restart limit. Calling `stop_agent/1` removes the child.

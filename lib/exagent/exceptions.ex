@@ -1,6 +1,9 @@
 defmodule ExAgent.RequestError do
+  @moduledoc stability: :stable
   @moduledoc """
   Structured error returned by providers for transport/API failures.
+
+  **Stability — Stable.**
 
   A provider model can return `{:error, %ExAgent.RequestError{}}`.
   Match a provider failure from `ExAgent.run/3` as
@@ -88,8 +91,11 @@ defmodule ExAgent.RequestError do
 end
 
 defmodule ExAgent.RunPaused do
+  @moduledoc stability: :stable
   @moduledoc """
   Raised by `ExAgent.run!/3` when the run paused for a persisted approval.
+
+  **Stability — Stable.**
 
   A pause is not a failure: `ExAgent.run/3` returns it as
   `{:ok, %{status: :paused}}`. `run!/3` promises the output and there is none
@@ -107,6 +113,7 @@ defmodule ExAgent.RunPaused do
 end
 
 defmodule ExAgent.ModelRetry do
+  @moduledoc stability: :stable
   @moduledoc """
   A tool or output validator can ask the model to correct its input with
   `raise ExAgent.ModelRetry, message: "Use the current code"`. A string
@@ -114,6 +121,8 @@ defmodule ExAgent.ModelRetry do
   operation is safe. Raise it; returning the struct, alone or in
   `{:error, _}`, is an invalid result. A tool can also return
   `{:retry, message}`.
+
+  **Stability — Stable.**
   """
   defexception [:message]
 

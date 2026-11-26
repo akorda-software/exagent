@@ -1,7 +1,10 @@
 defmodule ExAgent.RunContext do
+  @moduledoc stability: :stable
   @moduledoc """
   The context object threaded through dynamic instructions, tool calls and
   output validators during a single run.
+
+  **Stability — Stable.**
 
   It carries the user-supplied `deps`, the model, the full message history, the
   accumulated token `usage`, per-tool retry counters and the current

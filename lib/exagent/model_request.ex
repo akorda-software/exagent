@@ -1,6 +1,9 @@
 defmodule ExAgent.ModelRequest do
+  @moduledoc stability: :stable
   @moduledoc """
   The model request that capability hooks see and transform.
+
+  **Stability — Stable.**
 
   `c:ExAgent.Capability.before_model_request/3` receives one for every request
   the run is about to send and returns it, possibly changed. Four fields are

@@ -1,8 +1,11 @@
 defmodule ExAgent.Plan do
+  @moduledoc stability: :candidate
   @moduledoc """
   A bounded, run-local checklist maintained through the `write_todos` tool.
   Each accepted call replaces the list. The latest list is available in
   `ExAgent.Result.plan` and as user data at the end of the next model request.
+
+  **Stability — Candidate.**
 
   Ordinary tool calls retain their arguments in the transcript. The tool returns
   a short acknowledgement. Its working state and projected reminder are separate

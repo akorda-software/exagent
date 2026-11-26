@@ -1,6 +1,9 @@
 defmodule ExAgent.Store.ETS do
+  @moduledoc stability: :stable
   @moduledoc """
   In-process, ETS-backed `ExAgent.Store` implementation (dev/test default).
+
+  **Stability — Stable.**
 
   A supervised `ExAgent.Store.ETS` GenServer owns a public, named ETS table
   (default name `ExAgent.Store.ETS`, started by the application supervisor), so

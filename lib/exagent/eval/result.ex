@@ -1,4 +1,5 @@
 defmodule ExAgent.Eval.Result do
+  @moduledoc stability: :candidate
   @moduledoc """
   One run of one case. `scores` holds `%{name, score, passed, reason}` per
   evaluator (`score` and `passed` are `nil` when it skipped). A grading
@@ -23,6 +24,8 @@ defmodule ExAgent.Eval.Result do
   `:failed`, `:cancelled` or `:running` status. Runs, Composition and Flow
   report success as `:succeeded`. Absent or unrecognized statuses give `nil`.
   An evaluator can pass a run whose status is `:paused`.
+
+  **Stability — Candidate.**
 
   A scripted conversation adds `turn_count`, the number of user turns
   attempted. Its counts cover the entire conversation. Resuming a turn

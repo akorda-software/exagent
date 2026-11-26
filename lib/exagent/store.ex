@@ -1,6 +1,9 @@
 defmodule ExAgent.Store do
+  @moduledoc stability: :stable
   @moduledoc """
   Behaviour for persisting agent/session snapshots and optional atomic records.
+
+  **Stability — Stable.**
 
   ExAgent delegates persistence to the configured Store. `ExAgent.Store.ETS`
   keeps snapshots in ETS for development and tests. `ExAgent.Store.Postgres`

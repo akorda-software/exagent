@@ -1,6 +1,9 @@
 defmodule ExAgent.Testing do
+  @moduledoc stability: :candidate
   @moduledoc """
   Per-run tool substitutes for integration tests using an `ExAgent.Fixture`.
+
+  **Stability — Candidate.**
   """
   alias ExAgent.{Fixture, Options, Tool}
   alias ExAgent.Continuation.Record

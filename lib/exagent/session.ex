@@ -1,6 +1,9 @@
 defmodule ExAgent.Session do
+  @moduledoc stability: :stable
   @moduledoc """
   Single-writer coordination of application state and a participant roster.
+
+  **Stability — Stable.**
 
   TurnPolicy uses struct state and controls scheduling/admission. Session enforces
   membership and lifecycle. A turn computes one complete coordination transition,

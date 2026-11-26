@@ -74,8 +74,9 @@ mejoras preferirán extensiones aditivas y deprecaciones planificadas.
 - **Todos los contratos observables cuentan:** firmas, defaults, retornos y
   errores, esquemas JSON, eventos y su orden, historial, snapshots, registros
   persistidos y la semántica de cancelación, reintentos y uso.
-- **Comunicar y versionar.** SemVer estricto para lo publicado. Impacto y
-  migración documentados en el changelog antes de publicar.
+- **Comunicar y versionar.** Aplica el [nivel de estabilidad](#3-mapa-de-módulos-y-estabilidad)
+  de cada contrato. Documenta su impacto y migración en el changelog antes de
+  publicar.
 
 ### 2.2. Qué justifica un cambio de contrato
 
@@ -121,24 +122,72 @@ Criterios para congelar la 3.0.0:
 
 ## 3. Mapa de módulos y estabilidad
 
-| Superficie | Estabilidad 3.0 |
+Los niveles se aplican desde la publicación de 3.0.0. Cada módulo público
+declara su nivel en su documentación. ExDoc agrupa las APIs estables y
+candidatas. Los módulos internos usan `@moduledoc false` y quedan fuera del
+índice de ExDoc.
+
+| Nivel | Compromiso |
 |---|---|
-| `ExAgent.new/run/run!/run_stream/resume/run_child`, resultado, `RunError` | Pública estable. |
-| `Message`, `Part.*`, `Usage` y su codec JSON | Pública estable: historial portable y versionado. |
-| `Model` (behaviour), `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `ModelSettings` | Pública estable. Solo los perfiles cualificados de ReqLLM tienen soporte. |
-| `Tool`, `Tools`/`deftool`, `RunContext`, `Permissions`, `UsageLimits` | Pública estable. |
-| `Capability` (v2, K4), `ModelRequest` y las piezas incluidas (`Tool.Search`, `OutputLimit`, `RepeatGuard`, `Judge`, `Advisor`) | Pública estable. |
-| `Server`, `Session`, `PubSub`, `Event`, `Session.TurnPolicy` | Pública estable. La entrega por demanda se apoya en `Server.attach/3`, lectura por cursor y recuperación de historia. [Guía](../guides/runtime-and-events.md#read-conversation-events-on-demand) |
-| `Store`, `Store.ETS`, `Store.Postgres` | Pública estable para snapshots y operaciones de administración documentadas. La migración v3 y `segments: true` activan el layout segmentado. SQL 4 habilita escrituras C7 y páginas de runs. SQL 5 habilita los recibos indexados. [Migración](../guides/migration.md#postgresql-turn-admission-receipts) |
-| `Continuation`, `Continuation.ApprovalRequest`, `Continuation.DeferredCall` | Pública estable. Bandeja, decisiones y reconciliación. |
-| `Jobs`, `Jobs.Durable`, `Memory`, `Compaction`, `Skills` | Pública estable. Jobs durables requieren la integración Oban y PostgreSQL. |
-| `MCP.Client`, `MCP.Server`, `MCP.Server.Plug`, códec de `MCP.Protocol` | Pública estable en los perfiles descritos por la [guía MCP](../guides/mcp.md). |
-| `Handoff`, `Coordination.Composition`, `Coordination.Flow` | Pública estable para los límites de la [guía de coordinación](../guides/coordination.md). |
-| `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` | Pública estable. El host elige identidad, ámbito y política. [Guía](../guides/tools-and-output.md#run-code-in-an-isolated-sandbox) |
-| `Eval`, `Eval.Online`, `Eval.Online.Durable` | Pública estable. Eval.Online consume terminales confirmados. [Guía](../guides/testing.md#sample-confirmed-terminals) |
-| `Observability.OpenTelemetry` y `BoundedProcessor` | Pública estable; contenido desactivado por defecto. |
-| `ExAgent.Run` y `ExAgent.Run.*` (loop), `ExecutionScope`, `RunEvent`, `Options`, `SnapshotData`, `ReqLLMEnvelope`/`Buffered`/`Stream`, `Continuation.Frame`/`Writer`/`Transition` | Internos aunque sean accesibles: sin compatibilidad de campos ni de funciones. |
-| `MCP.StreamableHTTP`, `MCP.Protocol.to_tool/3`, `Tool.prepare/1`, `Store.Postgres.Segments` | Primitivas internas de transporte, binding, validadores y almacenamiento. |
+| Estable | SemVer estricto. Una ruptura del contrato público requiere una versión mayor. |
+| Candidata (experimental) | API pública para adopción. Puede tener rupturas en una versión menor con una migración en el changelog y la guía de actualización. |
+| Interna | Implementación sin compromiso de compatibilidad, incluidos los módulos exportados con `@moduledoc false` y las funciones ocultas con `@doc false`. |
+
+El nivel abarca las firmas, opciones, resultados, errores, eventos, tipos y
+datos documentados del módulo. Una integración candidata conserva su nivel si
+se usa a través de un módulo estable. Las migraciones de APIs candidatas deben
+respetar las reglas de restauración de [§8](#8-persistencia-y-continuaciones-c7-aprobación-y-continuación-persistidas).
+
+Para promover un contrato a estable, registra un ensayo de adopción en una
+aplicación y una cualificación del mismo recorrido con el proveedor o backend
+real correspondiente. Para una API de tooling, se cualifica el flujo del
+consumidor con las herramientas y dependencias que usa. Un fixture de modelo
+acredita los checks del host y los backends reales que se ejercitaron. La
+cualificación de un proveedor requiere peticiones a ese proveedor. Fija el
+perfil, la versión y la evidencia en el roadmap y anuncia la promoción en el
+changelog. Los contratos públicos nuevos parten como candidatos.
+
+| Superficie | Estable | Candidata |
+|---|---|---|
+| Núcleo | `ExAgent`, `Result`, `RunContext`, `RunError`, `RunPaused`, `RequestError`, `ModelRetry`, `UsageLimits`, `CostGuard` | — |
+| Mensajes | `Message`, `Message.Request`, `Message.Response`, `Message.Usage`, `Message.Part` y sus partes. El historial y su códec JSON son portables y versionados. | `Message.Citation` y `Message.Citation.Range` |
+| Modelos y cuotas | `Model`, `ModelProfile`, `ModelSettings`, `ModelRequestParameters`, `Models.ReqLLM`, `Models.Fallback`, `Models.Test`, `RateLimiter`, `RateLimiter.Adapter`, `RateLimiter.Postgres`. Los perfiles ReqLLM tienen la cobertura indicada en la [guía de modelos](../guides/models-and-limits.md). | — |
+| Tools y extensiones | `Tool`, `Tools`, `Toolset`, `Schema`, `Output`, `OutputSchema`, `Permissions`, `Capability`, `ModelRequest` | `Guardrail`, `Judge`, `Tool.Advisor`, `Tool.Content`, `Tool.OutputLimit`, `Tool.RepeatGuard`, `Tool.Search`, `Tool.ResultStore` y sus adaptadores |
+| Runtime y eventos | `Server` y `Server.Snapshot`, `AgentSupervisor`, `Conversations` y `Conversations.Registry`, `Runtime`, `PubSub` y sus adaptadores, `Event`, `Telemetry` | `Steering` |
+| Sesiones y workflows | `Session`, `Session.Snapshot`, `Session.StateCodec`, `Session.Participant`, `Session.SharedState`, `Session.TurnPolicy` y sus políticas, delegación de `Coordination` | `Handoff`, `Coordination.Composition`, `Coordination.Flow`, `Coordination.Result` |
+| Persistencia y Jobs | `Store`, `Store.ETS`, `Store.Postgres`, `Continuation`, `Continuation.ApprovalRequest`, `CheckpointError`, `Jobs`, `Jobs.Job`, `Jobs.Durable`. Los requisitos de SQL y Oban están en las guías de [persistencia](../guides/durability-and-approvals.md) y [Jobs](../guides/recipes/continuation-jobs.md). | `Store.ContractCase`, `Continuation.DeferredCall` |
+| Contexto | `Memory`, `Memory.ETS`, `Memory.Postgres`, `Skill`, `Skills`, `Skills.Gate`, `Skills.Restore` | `Compaction`, `Compaction.Summary`, `Compaction.Memo`, `Compaction.ClearToolResults`, `Plan`, `Workspace` y sus backends |
+| MCP y Sandbox | `MCP.Client`, `MCP.Protocol`, `MCP.Server`, `MCP.Server.Plug` para los perfiles de la [guía MCP](../guides/mcp.md) | `Sandbox`, `Sandbox.Backend`, `Sandbox.Docker`, `Sandbox.Memory` |
+| Pruebas, evaluación y observabilidad | `Eval.Online` con su cola local, `Observability.BoundedProcessor` | `Eval` y sus demás submódulos, `Fixture`, `Testing`, `Observability.OpenTelemetry`, `Observability.ReqLLM`, `Observability.ReqLLM.Maintenance`, `Observability.ReqLLM.Metrics` |
+| Tareas de Mix | `mix exagent.doctor`, `mix exagent.install`, `mix exagent.gen.live` | `mix exagent.eval` |
+
+Son internos, entre otros, `ExAgent.Run` y `ExAgent.Run.*`,
+`ExecutionScope`, `RunEvent`, `Options`, `SnapshotData`, el transporte
+ReqLLM, `Continuation.Frame`, `Continuation.Writer`,
+`Continuation.Transition`, `MCP.StreamableHTTP`, `MCP.Protocol.to_tool/3`,
+`Tool.prepare/1` y `Store.Postgres.Segments`.
+
+**Evidencia de 3.0.** Los ensayos de adopción de las olas 9–11, 18, 22 y 24
+ejercitan el núcleo, eventos, recibos y chat en hosts consumidores. G3
+cualifica los perfiles de modelo y el consumidor ChatApp, incluidas
+aprobaciones, memoria, sesiones, delegación y skills. PostgreSQL y Oban
+cubren Jobs, Stores y cuotas en los ensayos de las olas 10, 20 y 22 y en sus
+gates de backend. El ensayo de la ola 13 y G3 usan el SDK y servidores MCP
+oficiales. El ensayo de la ola 15 y el Collector real de G3 respaldan el
+procesador acotado de spans y la evaluación muestreada local. La máquina de
+estados del modelo de pruebas y los generadores se verifican en el consumidor
+Phoenix generado. Véanse la
+[fila G3 del roadmap](../development/roadmap.md#fase-g--puertas-de-publicación-30)
+y [la aceptación de ChatApp](../development/real-consumer-e2e.md#alcance).
+
+Composition tiene secuencias aceptadas en G3. Las variantes de recuperación
+de workflows y Flow con manifiesto requieren aceptación del flujo completo
+en un consumidor con modelo real. Sandbox tiene aislamiento cualificado
+con Docker local y un ensayo C7 con TestModel. Falta el recorrido conjunto
+con un proveedor real. El ensayo de evaluación durable usa Oban, PostgreSQL y
+un receptor de prueba. Falta cualificar la entrega desde el worker durable al
+Collector real. El resto de las APIs candidatas espera
+evidencia de adopción o cualificación del contrato etiquetado.
 
 ```text
 %ExAgent{}  (definición reutilizable)
@@ -2470,7 +2519,9 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - La calibración es post hoc sobre un informe (`beta_uniform_v1`): un pase es la clase positiva y cada tasa lleva el intervalo de colas iguales del 95 % de `Beta(1 + aciertos, 1 + fallos)`, por bisección sobre su CDF exacta. Las etiquetas valen por salida: con runs vivos, por intento; con fixtures, la salida reproducida es la etiquetada.
 
 **Límites conocidos.**
-- Composition y Flow son experimentales y solo aceptan combinaciones acotadas: 32 ramas, un único nivel, 255 nodos, profundidad 16 y 256 efectos. Las cotas por rama no garantizan que todo quepa en el journal de 8 MiB.
+- Composition y Flow tienen nivel [candidato](#3-mapa-de-módulos-y-estabilidad).
+  Admiten hasta 32 ramas, un único nivel, 255 nodos, profundidad 16 y 256
+  efectos. Las cotas por rama no garantizan que todo quepa en el journal de 8 MiB.
 - Un mapper cuyo input no se confirmó puede volver a ejecutarse. No hay exactly-once para callbacks arbitrarios del host.
 - Jobs pierde todo al reiniciarse, y un registro ausente no dice si el trabajo llegó a ejecutarse. Los IDs no sirven como clave de idempotencia. Entre nodos, la entrega y las consultas pueden competir.
 - Un `:tool_timeout` del agente más corto puede cortar la tool antes de que devuelva el ID, aunque el job se ejecute después.
@@ -2803,6 +2854,26 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Niveles de estabilidad de la API (ola 25, punto 2)
+
+- **Problema.** El mapa declaraba estables todas las APIs públicas aunque
+  la cualificación solo cubre parte de la superficie. El contrato de
+  coordinación llamaba experimentales a Composition y Flow.
+- **Decisión.** Estable aplica SemVer estricto. Candidata admite rupturas
+  en una versión menor con migración. Interna identifica la implementación
+  oculta. Un ensayo de adopción y una cualificación real del contrato
+  sustentan la promoción.
+- **Alternativas.** Una sola categoría pública exigiría congelar
+  integraciones que aún tienen evidencia parcial. Ocultar esas APIs
+  impediría documentar y ensayar su adopción.
+- **Impacto y migración.** Los consumidores pueden fijar el minor cuando
+  usan una API candidata y revisar su migración al subirlo. El cambio se
+  limita a la política de compatibilidad y la referencia de API.
+  [Migración](../guides/migration.md#check-the-api-stability-tier)
+- **Evidencia.** `ADOPTION-w*.md`, `EVIDENCE-w*.txt` y G3 sustentan el mapa
+  de §3. El test comprueba las etiquetas públicas a partir de los módulos
+  compilados y ExDoc forma los grupos con esos metadatos.
 
 ### 2026-11-26 — Referencia de decisión para reanudaciones del Server (ola 24, punto 1)
 

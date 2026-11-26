@@ -1,6 +1,9 @@
 defmodule ExAgent.Skills.Restore do
+  @moduledoc stability: :stable
   @moduledoc """
   Capability that restores loaded skills removed from the request projection.
+
+  **Stability — Stable.**
 
   `ExAgent.new/1` appends it after the agent's own capabilities when `:skills` is
   set (see `ExAgent.Skills`), so it runs after compaction. When an earlier

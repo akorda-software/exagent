@@ -2,9 +2,12 @@ if Code.ensure_loaded?(Igniter) do
   defmodule Mix.Tasks.Exagent.Gen.Live do
     use Igniter.Mix.Task
     @shortdoc "Generate a host-owned Phoenix chat"
+    @moduledoc stability: :stable
     @moduledoc """
     Generate the host-owned Phoenix chat after running `mix exagent.install`.
     The LiveView reads conversation events in bounded batches from its Server.
+
+    **Stability — Stable.**
 
         mix exagent.gen.live Chat
 
@@ -45,7 +48,12 @@ if Code.ensure_loaded?(Igniter) do
 else
   defmodule Mix.Tasks.Exagent.Gen.Live do
     use Mix.Task
-    @moduledoc "Run `mix exagent.gen.live Chat` after adding the optional Igniter dependency."
+    @moduledoc stability: :stable
+    @moduledoc """
+    Run `mix exagent.gen.live Chat` after adding the optional Igniter dependency.
+
+    **Stability — Stable.**
+    """
     @impl true
     def run(_), do: Mix.raise(~s(Add {:igniter, "~> 0.8", only: [:dev]} and retry.))
   end

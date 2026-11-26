@@ -1,6 +1,9 @@
 defmodule ExAgent.Store.ContractCase do
+  @moduledoc stability: :candidate
   @moduledoc """
   ExUnit snapshot contract tests for an `ExAgent.Store` adapter.
+
+  **Stability — Candidate.**
 
   Use this module in a dedicated `ExUnit.Case` after any module tags.
   Return `{:ok, store: {MyStore, config}}` from a module-level `setup` with

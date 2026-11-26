@@ -1,6 +1,9 @@
 defmodule ExAgent.Event do
+  @moduledoc stability: :stable
   @moduledoc """
   Versioned, serializable event envelope — ExAgent's UI/runtime contract.
+
+  **Stability — Stable.**
 
   `ExAgent.Event` is what LiveView, CLI frontends, channels, product logs and
   flow tests subscribe to. It is deliberately distinct from `:telemetry`, which

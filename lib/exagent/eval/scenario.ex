@@ -1,6 +1,9 @@
 defmodule ExAgent.Eval.Scenario do
+  @moduledoc stability: :candidate
   @moduledoc """
   A bounded script for one conversation attempt in `ExAgent.Eval`.
+
+  **Stability — Candidate.**
 
   Wrap a scenario in `ExAgent.Eval.Case.new/3` and evaluate an agent target.
   Each turn is a text prompt or `{prompt, actions}`. The next turn gets the

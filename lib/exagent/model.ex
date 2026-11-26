@@ -1,8 +1,11 @@
 defmodule ExAgent.ModelRequestParameters do
+  @moduledoc stability: :stable
   @moduledoc """
   The per-request contract handed to a model. It bundles the tools the agent
   has prepared (function tools + output tools), the negotiated output mode, and
   the structured-output schema (if any).
+
+  **Stability — Stable.**
 
   The struct is deliberately minimal for now and grows as we add tool/output
   features.
@@ -66,8 +69,11 @@ defmodule ExAgent.ModelRequestParameters do
 end
 
 defmodule ExAgent.Model do
+  @moduledoc stability: :stable
   @moduledoc """
   Behaviour that every provider model implements.
+
+  **Stability — Stable.**
 
   A "model" is any struct whose module `@behaviour`s `ExAgent.Model`. The
   struct carries the model's own state (base URL, API key, configured

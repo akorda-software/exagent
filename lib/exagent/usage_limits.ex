@@ -1,4 +1,5 @@
 defmodule ExAgent.UsageLimits do
+  @moduledoc stability: :stable
   @moduledoc """
   Execution-tree safety net: each run's limits also constrain its framework
   descendants. The runtime serializes admission across the tree and uses
@@ -6,6 +7,8 @@ defmodule ExAgent.UsageLimits do
   again just before dispatch. A request that stops at this check still counts
   as admitted. The thresholds are retrospective, so already dispatched
   requests can exceed them.
+
+  **Stability — Stable.**
 
   Any `nil` threshold is unchecked. When a limit is exceeded the run terminates with
     a `RunError` with reason `{:usage_limit_exceeded, which, value}`.
@@ -294,9 +297,12 @@ defmodule ExAgent.UsageLimits do
 end
 
 defmodule ExAgent.CostGuard do
+  @moduledoc stability: :stable
   @moduledoc """
   Helpers for turning token usage into an estimated cost, used together with
   the `max_budget_cents` field of `ExAgent.UsageLimits`.
+
+  **Stability — Stable.**
 
   ExAgent does **not** ship a pricing table (model prices change constantly and
   vary by vendor). You bring the prices that matter to you as a map and

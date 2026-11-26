@@ -1,6 +1,9 @@
 defmodule ExAgent.RateLimiter do
+  @moduledoc stability: :stable
   @moduledoc """
   Supervised provider quota admission shared by agent definitions.
+
+  **Stability — Stable.**
 
       {ExAgent.RateLimiter,
        name: MyApp.ModelQuota,

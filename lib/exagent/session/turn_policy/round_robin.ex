@@ -1,8 +1,11 @@
 defmodule ExAgent.Session.TurnPolicy.RoundRobin do
+  @moduledoc stability: :stable
   @moduledoc """
   Cycles participants in **insertion order**, forever (each full pass is a
   "round"). The simplest fair policy — good for chat, brainstorming, or any
   turn-taking where everyone gets equal time.
+
+  **Stability — Stable.**
 
       ExAgent.Session.start_link(
         shared_state: %{},

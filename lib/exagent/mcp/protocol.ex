@@ -1,7 +1,10 @@
 defmodule ExAgent.MCP.Protocol do
+  @moduledoc stability: :stable
   @moduledoc """
   Pure JSON-RPC 2.0 encoding and decoding for the Model Context Protocol.
   Use `ExAgent.MCP.Client` to discover and call tools.
+
+  **Stability — Stable.**
   """
 
   alias ExAgent.Tool

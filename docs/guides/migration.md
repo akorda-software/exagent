@@ -14,6 +14,16 @@ external system before allowing another attempt. Restoring a backup alone
 cannot undo an external write. Once 3.0 writes newer bindings or decision
 formats, keep those records on a compatible reader.
 
+### Check the API stability tier
+
+Check the stability label in ExDoc for each module your application uses.
+Stable APIs follow strict SemVer. Candidate APIs can break in a minor release
+with migration instructions. Keep a patch-only dependency constraint such as
+`~> 3.0.0` while you adopt a candidate API. Read the migration and rehearse
+the integration before upgrading to a new minor. Replace calls to internal
+modules or hidden functions with a documented public API.
+[Support policy](support.md#api-stability)
+
 ### Rehearse before cutover
 
 Use scripted models and fixture tools. Work through the same boundaries the

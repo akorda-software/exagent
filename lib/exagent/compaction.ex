@@ -1,6 +1,9 @@
 defmodule ExAgent.Compaction do
+  @moduledoc stability: :candidate
   @moduledoc """
   Behaviour for reducing the conversation context sent to a model.
+
+  **Stability — Candidate.**
 
   A compactor takes the current request projection `[Message.t()]` and returns a
   compacted list, `{:no_change}` (leave it alone), or an error. The built-in
@@ -113,8 +116,11 @@ defmodule ExAgent.Compaction do
 end
 
 defmodule ExAgent.Compaction.Summary do
+  @moduledoc stability: :candidate
   @moduledoc """
   A compactor that summarizes older messages and keeps a recent window verbatim.
+
+  **Stability — Candidate.**
 
   When the history exceeds `:threshold_tokens` (estimated via
   `ExAgent.Compaction.estimate_tokens/1` by default), the caller's `:summarize`

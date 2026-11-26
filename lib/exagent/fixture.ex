@@ -1,7 +1,10 @@
 defmodule ExAgent.Fixture do
+  @moduledoc stability: :candidate
   @moduledoc """
   A per-case model cassette, recorded and replayed at the `ExAgent.Model`
   dispatch, never on the wire.
+
+  **Stability — Candidate.**
 
   Pass an open fixture to `ExAgent.run/3` or `ExAgent.run_stream/3` as
   `fixture:`. It belongs to the run's execution scope, so every descendant uses

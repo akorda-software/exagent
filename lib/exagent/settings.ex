@@ -1,9 +1,12 @@
 defmodule ExAgent.ModelSettings do
+  @moduledoc stability: :stable
   @moduledoc """
   Per-request model settings. Non-nil fields override agent defaults.
   Custom models can read `:extra`, which merges by top-level key with request
   values taking precedence. `ExAgent.Models.ReqLLM` rejects nonempty `:extra`
   and documents the provider options supported by each profile.
+
+  **Stability — Stable.**
 
   For ReqLLM, `timeout` is receive inactivity: non-nil request
   settings override the instance HTTP default, then 60 seconds. This struct does

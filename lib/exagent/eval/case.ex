@@ -1,5 +1,10 @@
 defmodule ExAgent.Eval.Case do
-  @moduledoc "One evaluation case: a name, the input and what to expect."
+  @moduledoc stability: :candidate
+  @moduledoc """
+  One evaluation case: a name, the input and what to expect.
+
+  **Stability — Candidate.**
+  """
 
   defstruct [:name, :input, :expected, :version, metadata: %{}, run_opts: []]
 

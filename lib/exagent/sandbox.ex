@@ -1,6 +1,9 @@
 defmodule ExAgent.Sandbox do
+  @moduledoc stability: :candidate
   @moduledoc """
   Opt-in tools for isolated execution in a host-provided sandbox.
+
+  **Stability — Candidate.**
 
   Bind a sandbox to an authenticated scope when constructing the agent.
   Generated tools use ordinary permissions, approval, result validation and

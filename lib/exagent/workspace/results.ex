@@ -1,7 +1,10 @@
 defmodule ExAgent.Workspace.Results do
+  @moduledoc stability: :candidate
   @moduledoc """
   Read-only mount for `ExAgent.Tool.ResultStore`. Open a known reference by
   its name. The ResultStore contract grants no enumeration authority.
+
+  **Stability — Candidate.**
   """
   @behaviour ExAgent.Workspace.Backend
   @impl true

@@ -1,6 +1,9 @@
 defmodule ExAgent.Message.Citation do
+  @moduledoc stability: :candidate
   @moduledoc """
   A source cited by a model response.
+
+  **Stability — Candidate.**
 
   The source is an HTTP(S) URL, an attachment ID, or a document ID or zero-based
   document index. It carries no attachment bytes. `quote` is an optional
@@ -14,9 +17,12 @@ defmodule ExAgent.Message.Citation do
   """
 
   defmodule Range do
+    @moduledoc stability: :candidate
     @moduledoc """
     A half-open range. Answer ranges use bytes. Source ranges use the
     provider's coordinates and unit. Page numbers start at one.
+
+    **Stability — Candidate.**
     """
     @derive Jason.Encoder
     @enforce_keys [:unit, :start, :end]

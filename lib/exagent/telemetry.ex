@@ -1,6 +1,9 @@
 defmodule ExAgent.Telemetry do
+  @moduledoc stability: :stable
   @moduledoc """
   Telemetry event helpers.
+
+  **Stability — Stable.**
 
   The framework emits the standard Elixir `:telemetry` events so any host app
   can observe agent runs through the usual OTel / `Telemetry.Metrics` /

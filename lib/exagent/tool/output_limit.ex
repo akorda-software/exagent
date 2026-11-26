@@ -1,6 +1,9 @@
 defmodule ExAgent.Tool.OutputLimit do
+  @moduledoc stability: :candidate
   @moduledoc """
   Capability that shortens large successful and `:tool_error` results before the model sees them.
+
+  **Stability — Candidate.**
 
   A tool result stays in the conversation and is sent again on every later step,
   so one large file read or command log can dominate the context window and the

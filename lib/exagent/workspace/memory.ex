@@ -1,7 +1,10 @@
 defmodule ExAgent.Workspace.Memory do
+  @moduledoc stability: :candidate
   @moduledoc """
   Mount an existing `ExAgent.Memory` scope. Both interfaces see the same files.
   Configure it with `ExAgent.Workspace.memory/2`.
+
+  **Stability — Candidate.**
   """
   @behaviour ExAgent.Workspace.Backend
   alias ExAgent.{Memory, Workspace.Tree}

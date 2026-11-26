@@ -1,6 +1,9 @@
 defmodule ExAgent.Message do
+  @moduledoc stability: :stable
   @moduledoc """
   Message and part types exchanged between the agent and a model.
+
+  **Stability — Stable.**
 
   It leans into Elixir's native discriminated unions: every part/message is a
   struct, and the `__struct__` field is the discriminator you pattern-match on
@@ -23,14 +26,24 @@ defmodule ExAgent.Message do
   # Request parts
   # ---------------------------------------------------------------------------
   defmodule Part do
-    @moduledoc "Request & response part structs."
+    @moduledoc stability: :stable
+    @moduledoc """
+    Request & response part structs.
+
+    **Stability — Stable.**
+    """
 
     @doc false
     def turn_input?(part),
       do: is_struct(part, __MODULE__.User) or is_struct(part, __MODULE__.JobNotice)
 
     defmodule System do
-      @moduledoc "A system / instruction prompt part."
+      @moduledoc stability: :stable
+      @moduledoc """
+      A system / instruction prompt part.
+
+      **Stability — Stable.**
+      """
       @derive [Jason.Encoder]
       @enforce_keys [:content]
       defstruct [:content, :dynamic_ref]
@@ -42,8 +55,11 @@ defmodule ExAgent.Message do
     end
 
     defmodule User do
+      @moduledoc stability: :stable
       @moduledoc """
       A user prompt part: a string or a non-empty list of content parts.
+
+      **Stability — Stable.**
 
       Content parts are JSON-portable maps (atom or string keys):
 
@@ -179,10 +195,13 @@ defmodule ExAgent.Message do
     end
 
     defmodule JobNotice do
+      @moduledoc stability: :stable
       @moduledoc """
       Host notification of a terminal background job. The tool name is the
       registered name (the definition ID for durable jobs). Read the result
       with the query tools bound to the job's store or durable namespace.
+
+      **Stability — Stable.**
       """
       @derive Jason.Encoder
       @enforce_keys [:job_id, :status, :tool_name]
@@ -216,8 +235,11 @@ defmodule ExAgent.Message do
     end
 
     defmodule ToolReturn do
+      @moduledoc stability: :stable
       @moduledoc """
       The return value of a tool call, fed back to the model.
+
+      **Stability — Stable.**
 
       `usage` is an optional contributed token usage (e.g. from a delegated
       sub-agent run) that the agent loop merges into the run's accumulated
@@ -277,9 +299,12 @@ defmodule ExAgent.Message do
     end
 
     defmodule Retry do
+      @moduledoc stability: :stable
       @moduledoc """
       A retry prompt: validation errors (list of maps) or a plain message,
       sent back to the model so it can correct itself.
+
+      **Stability — Stable.**
       """
       @derive [Jason.Encoder]
       @enforce_keys [:content]
@@ -296,9 +321,12 @@ defmodule ExAgent.Message do
     # Response parts
     # -------------------------------------------------------------------------
     defmodule Text do
+      @moduledoc stability: :stable
       @moduledoc """
       Assistant text with an optional provider phase. Narration has
       phase `:commentary`. Answer text has phase `:final_answer` or `nil`.
+
+      **Stability — Stable.**
       """
       @derive [Jason.Encoder]
       @enforce_keys [:content]
@@ -325,7 +353,12 @@ defmodule ExAgent.Message do
     end
 
     defmodule Thinking do
-      @moduledoc "A reasoning / chain-of-thought part (provider-dependent)."
+      @moduledoc stability: :stable
+      @moduledoc """
+      A reasoning / chain-of-thought part (provider-dependent).
+
+      **Stability — Stable.**
+      """
       @derive [Jason.Encoder]
       @enforce_keys [:content]
       defstruct [:content, :signature, :id, metadata: %{}]
@@ -339,8 +372,11 @@ defmodule ExAgent.Message do
     end
 
     defmodule ToolCall do
+      @moduledoc stability: :stable
       @moduledoc """
       The model asking the agent to run a tool.
+
+      **Stability — Stable.**
 
       `args` may be `nil`, a decoded `map()`, or raw JSON `binary()` (the latter
       when the provider streams partial JSON). Use `args_as_map/1` to normalise.
@@ -388,7 +424,12 @@ defmodule ExAgent.Message do
   # Top-level messages
   # ---------------------------------------------------------------------------
   defmodule Request do
-    @moduledoc "A message sent *to* the model."
+    @moduledoc stability: :stable
+    @moduledoc """
+    A message sent *to* the model.
+
+    **Stability — Stable.**
+    """
     @derive [Jason.Encoder]
     @enforce_keys [:parts]
     defstruct [:parts, :instructions, :run_id, :conversation_id, :timestamp]
@@ -409,7 +450,12 @@ defmodule ExAgent.Message do
   end
 
   defmodule Response do
-    @moduledoc "A message returned *by* the model."
+    @moduledoc stability: :stable
+    @moduledoc """
+    A message returned *by* the model.
+
+    **Stability — Stable.**
+    """
     @derive [Jason.Encoder]
     @enforce_keys [:parts]
     defstruct [

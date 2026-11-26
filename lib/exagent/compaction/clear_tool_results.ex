@@ -1,8 +1,11 @@
 defmodule ExAgent.Compaction.ClearToolResults do
+  @moduledoc stability: :candidate
   @moduledoc """
   Replaces older tool return content with short markers in the model request.
   Run history and checkpoints retain the original returns. A marker retains
   the reference issued by `ExAgent.Tool.OutputLimit`, when present.
+
+  **Stability — Candidate.**
 
   Set `:threshold_tokens` (default 4000) to trigger above an estimated request
   size, including advertised schemas. `:keep_recent` (default 3) counts the

@@ -1,6 +1,9 @@
 defmodule ExAgent.Tool.Search do
+  @moduledoc stability: :candidate
   @moduledoc """
   Capability that hides a large tool catalogue behind a `search_tools` tool.
+
+  **Stability — Candidate.**
 
   Every advertised tool schema is sent with every model request. With dozens of
   MCP tools that costs many tokens per step and makes the model pick worse. With

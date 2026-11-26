@@ -1,7 +1,10 @@
 defmodule ExAgent.Workspace.Backend do
+  @moduledoc stability: :candidate
   @moduledoc """
   Backend of an `ExAgent.Workspace` mount. Paths are validated relative paths
   with no leading slash. The mount root is the empty string. Text is UTF-8.
+
+  **Stability — Candidate.**
 
   `entries/4` returns a bounded recursive inventory under the requested
   directory, including directories. Reject an incomplete scan with

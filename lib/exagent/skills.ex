@@ -1,6 +1,9 @@
 defmodule ExAgent.Skills do
+  @moduledoc stability: :stable
   @moduledoc """
   Skills that the model loads on demand (progressive disclosure).
+
+  **Stability — Stable.**
 
   An agent with many specialised procedures should not send all of them on every
   request. With skills, the model sees a short catalog (name + description) and

@@ -1,6 +1,9 @@
 defmodule ExAgent.Sandbox.Docker do
+  @moduledoc stability: :candidate
   @moduledoc """
   Reference Sandbox backend for a trusted local Linux Docker Engine.
+
+  **Stability — Candidate.**
 
   Resolves a host-selected, locally installed Python 3 image to its image ID
   on startup. The image must provide `/usr/local/bin/python3` and declare no

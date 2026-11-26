@@ -1,7 +1,10 @@
 defmodule ExAgent.Eval do
+  @moduledoc stability: :candidate
   @moduledoc """
   Measure an agent on a set of cases: run each case, score the result with
   evaluators and summarize pass rate, latency, usage and cost.
+
+  **Stability — Candidate.**
 
       cases = [
         ExAgent.Eval.Case.new("refund", "Refund order 7", expected: "refunded"),

@@ -1,7 +1,10 @@
 defmodule ExAgent.Skills.Gate do
+  @moduledoc stability: :stable
   @moduledoc """
   Capability that contributes the skills' tools and offers a skill's own tools
   only after the skill is loaded.
+
+  **Stability — Stable.**
 
   `ExAgent.new/1` places it before the agent's own capabilities when `:skills`
   is set (see `ExAgent.Skills`). Its `c:ExAgent.Capability.tools/1` adds

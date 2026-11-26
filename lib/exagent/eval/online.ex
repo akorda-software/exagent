@@ -1,6 +1,9 @@
 defmodule ExAgent.Eval.Online do
+  @moduledoc stability: :stable
   @moduledoc """
   Sample already confirmed terminals with an existing `ExAgent.Eval` evaluator.
+
+  **Stability — Stable.**
 
   Start a supervised queue for one trusted scope and evaluator version. Obtain
   its local handle once, then use `offer/3` after the runtime acknowledgement.

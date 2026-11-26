@@ -1,6 +1,9 @@
 defmodule ExAgent.Memory.ETS do
+  @moduledoc stability: :stable
   @moduledoc """
   An in-memory `ExAgent.Memory` backend, per node.
+
+  **Stability — Stable.**
 
   A GenServer owns a protected named ETS table: reads go straight to the table
   and writes are serialized through the owner, which checks the expected

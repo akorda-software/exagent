@@ -1,7 +1,10 @@
 defmodule ExAgent.Continuation.DeferredCall do
+  @moduledoc stability: :candidate
   @moduledoc """
   An open deferred tool call read from a trusted scoped Store by
   `ExAgent.Continuation.pending/2`.
+
+  **Stability — Candidate.**
 
   A tool returned `{:defer, meta}` or `{:defer, meta, kind: kind}`: its work
   continues outside the run (`:external`) or it waits for a datum (`:input`).

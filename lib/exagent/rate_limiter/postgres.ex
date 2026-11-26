@@ -1,7 +1,10 @@
 if Code.ensure_loaded?(Ecto) do
   defmodule ExAgent.RateLimiter.Postgres do
+    @moduledoc stability: :stable
     @moduledoc """
     Shared provider admission on the host's PostgreSQL Ecto Repo.
+
+    **Stability — Stable.**
 
         handle = ExAgent.RateLimiter.Postgres.new(MyApp.Repo, scope: "provider-account-1")
 

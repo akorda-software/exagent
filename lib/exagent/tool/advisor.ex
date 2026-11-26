@@ -1,6 +1,9 @@
 defmodule ExAgent.Tool.Advisor do
+  @moduledoc stability: :candidate
   @moduledoc """
   A tool that lets the agent consult a stronger (or different) model mid-task.
+
+  **Stability — Candidate.**
 
   A fast, cheap model can run the loop and ask for advice only when it is stuck,
   planning or about to take a risky step. The advisor receives a bounded text

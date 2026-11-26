@@ -1,6 +1,9 @@
 defmodule ExAgent.Handoff do
+  @moduledoc stability: :candidate
   @moduledoc """
   A destination a model may ask to take over the current user turn.
+
+  **Stability — Candidate.**
 
   List these definitions in `:handoffs` on the source agent. ExAgent exposes
   one `transfer_to_<id>` tool per destination. The tool takes an optional

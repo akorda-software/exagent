@@ -1,6 +1,9 @@
 defmodule ExAgent.Models.Fallback do
+  @moduledoc stability: :stable
   @moduledoc """
   Retries transient provider failures and falls back to other models.
+
+  **Stability — Stable.**
 
       primary = ExAgent.Models.ReqLLM.new(model: ..., foreign_history: :portable)
       backup = ExAgent.Models.ReqLLM.new(model: ..., foreign_history: :portable)

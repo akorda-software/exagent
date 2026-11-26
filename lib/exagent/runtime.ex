@@ -1,7 +1,10 @@
 defmodule ExAgent.Runtime do
+  @moduledoc stability: :stable
   @moduledoc """
   Read-only inspection for trusted operators. Authorize callers in the host
   application before exposing these queries. Namespace filters select rows.
+
+  **Stability — Stable.**
 
   Queries run on the process's node. By default events omit classified content
   and metadata, and approval arguments are redacted. A trusted host may supply

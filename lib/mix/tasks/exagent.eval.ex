@@ -1,9 +1,12 @@
 defmodule Mix.Tasks.Exagent.Eval do
   use Mix.Task
   @shortdoc "Replay evaluation suites and apply a baseline or pass-rate gate"
+  @moduledoc stability: :candidate
   @moduledoc """
   Discovers evals/**/*_eval.exs. Replay is the default. Use --record or
   --record-missing explicitly to write cassettes. See the testing guide.
+
+  **Stability — Candidate.**
 
   Saved reports and JSON output omit output previews and evaluator reasons.
   Text reports omit reasons and show portable diagnostics. Pass

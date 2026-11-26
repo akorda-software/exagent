@@ -5,6 +5,22 @@ Its runtime targets are Elixir 1.18 / OTP 28 and Elixir 1.20 / OTP 29.
 The general model backend uses official ReqLLM 1.31. Applications can implement
 `ExAgent.Model` for a different adapter.
 
+## API stability
+
+ExDoc groups modules under **Stable API** and **Candidate API**. Each public
+module has a stability label.
+
+| Tier | Compatibility |
+|---|---|
+| Stable | Strict SemVer. A breaking change requires a major release. This tier includes `ExAgent`, `ExAgent.Server`, `ExAgent.Store` and `ExAgent.MCP.Client`. |
+| Candidate (experimental) | Public APIs can break in a minor release with a documented migration. This tier includes `ExAgent.Coordination.Composition`, `ExAgent.Coordination.Flow`, `ExAgent.Sandbox` and `ExAgent.Eval.Online.Durable`. |
+| Internal | Implementation modules and hidden functions carry no compatibility guarantee. ExDoc omits them. |
+
+A candidate graduates after an application adoption trial and qualification of
+the same contract on its real backend. A candidate integration retains its
+tier when called through a stable module. Provider coverage follows the named
+profiles and the capability limits below. See the [upgrade guide](migration.md#check-the-api-stability-tier).
+
 ## Select the capability you need
 
 | Capability | Configuration | Boundary |
@@ -15,7 +31,6 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Stop a conversation owner | `Conversations.stop/3` | The acknowledgement covers the owner exit and cancellation of queued work with live keys. An unconfirmed stop can leave an admitted receipt. Check the key after reopening. [Lifecycle](runtime-and-events.md#start-a-conversation) |
 | Offline capacity measurements | Run `test/support/load_probe.exs` in the source checkout | Server, stream, long runs, Frame3, ETS, MCP and event sinks. [Load measurements](observability.md#offline-load-measurements) |
 | Portable public values | Model settings, messages, snapshots, event export and Eval reports | Run admission and the history reader validate message fields and unique JSON keys. Text and map reports omit evaluator reasons by default. [Migration](migration.md#evaluation-reviewers) |
-| Online evaluation | `Eval.Online.offer/3` and an acknowledged terminal | Versioned result and OTLP delivery signals share an evaluation ID. Durable collectors reuse the committed reservation across deadline changes. [Evaluation guide](testing.md#sample-confirmed-terminals) |
 | Image results from function tools | `result_mode: :multimodal`, return `{:content, parts}` | OpenAI Responses, Anthropic Messages and Gemini 3+ with image input. [Tool example](tools-and-output.md#return-an-image-to-the-model) |
 | Isolated code execution | `Sandbox.tools/2` with a host-selected backend and scope | Approval, bounded text and optional image results. Docker provides local isolation. Queries can use the Job ID and report unavailable or timed-out lookups as tool errors. [Sandbox guide](tools-and-output.md#run-code-in-an-isolated-sandbox) |
 | Runtime reads and chat history | Server and Session queries with `timeout:`, `Server.history_page/2` and generated LiveView | Bounded pages restore retained accepted finals from guarded Server snapshots. Plain conversations can stream provisional drafts. The chat recovers pending admission keys stored in the current tab. [Phoenix integration](recipes/framework-integrations.md#liveview-events-and-reconnect) |
@@ -31,7 +46,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | OpenRouter tool routing | `provider: :openrouter`, bounded `openrouter_provider:` | Provider routing, reasoning mode and effort are bound to the conversation. |
 | Amazon Bedrock Converse | `:amazon_bedrock` resolves to buffered `:text_v1`. | The offline Claude 3 Haiku fixtures ruled out tools, streaming tools and C7 tool approvals on stock ReqLLM 1.31.0. Live qualification is pending. [Converse evidence](models-and-limits.md#amazon-bedrock-converse) |
 | Reasoning with tools | `reasoning_mode: :enabled` on Anthropic, OpenAI Responses, OpenRouter or Gemini | Signed or encrypted reasoning is replayed unchanged; with Anthropic or OpenRouter thinking, tool choice is `auto`. `:disabled` does not promise zero thinking. |
-| Assistant narration | OpenAI Responses, `Part.Text.phase` and `:commentary_delta` | JSON and SSE loopback with stock ReqLLM 1.31.0. Native history retains the phase. Phase-aware G3 qualification is pending. [Narration](models-and-limits.md#read-assistant-narration) |
+| Assistant narration | OpenAI Responses, `Part.Text.phase` and `:commentary_delta` | Native history retains the phase. G3 qualified commentary with tool calls and replay in buffered and streamed runs. A commentary-only terminal is covered by loopback and still needs live evidence. [Narration](models-and-limits.md#read-assistant-narration) |
 | Tool timeouts and exclusive tools | `ExAgent.Tool` fields `timeout` and `concurrency` | Exclusive calls run alone; results keep call order. |
 | Tool scheduling | `max_concurrent_tools:` on the agent or run, and `ExAgent.Tool` fields `timeout` and `concurrency` | The run option caps active calls per parallel group. Exclusive calls run alone. Results keep call order. |
 | Tool result schemas | `Tool.new(result_schema: ...)` | JSV checks the effective JSON value before previews or offload, including recovery of a raw confirmation. Mismatches become confirmed tool errors. [Result contract](tools-and-output.md#validate-a-tool-s-result) |
@@ -47,7 +62,7 @@ The general model backend uses official ReqLLM 1.31. Applications can implement
 | Blocking guardrails | `ExAgent.Guardrail` via `:capabilities` | Live runs and root agent continuations support input, validated output and both function-tool stages. Withheld tool returns keep effect receipts. Root C7 certifies tool and final delivery. Composition and Flow support both tool stages. [Guardrails](tools-and-output.md#stop-a-run-with-a-guardrail) |
 | Consulting a stronger model | `ExAgent.Tool.Advisor` | Text transcript only; the advisor has no tools. |
 | Measuring agent quality | `ExAgent.Eval` with `Eval.Report.compare/2` and `Eval.calibration/3` | Baseline gates require comparable case pairs with evidence and exclude attempts with grading errors. `grading_coverage` counts attempts with emitted grades. [Testing guide](testing.md#compare-runs-when-the-suite-changes) |
-| Sampled production evaluation | `ExAgent.Eval.Online` with an optional `Jobs.Durable` grading backend | Offers confirmed run, Server, Session and C7 terminals to a bounded local queue. Content is off by default. C7 uses an authorized source Store. Durable grading binds the evaluator version and reserves export by evaluation ID. The OTLP callback acknowledges dispatch with `:ok`. [Online evaluation](testing.md#sample-confirmed-terminals) |
+| Sampled production evaluation | `Eval.Online.offer/3` with an optional `Jobs.Durable` grading backend | Offers confirmed run, Server, Session and C7 terminals to a bounded queue. Content is off by default. C7 uses an authorized source Store. Durable grading binds the evaluator version and reuses its export reservation across deadline changes. Versioned results and OTLP dispatch share the evaluation ID. The callback acknowledges dispatch with `:ok`. [Online evaluation](testing.md#sample-confirmed-terminals) |
 | Testing application tools | `ExAgent.Fixture` with `:tool_stubs`, `ExAgent.Testing.with_tool_stubs/2` | Strict per-run substitutes for tools and named output functions, including delegated children, streams and durable workflows. [Testing guide](testing.md#replay-with-tool-substitutes) |
 | Exact stream replay | `ExAgent.Fixture` or Eval `:fixtures` with `:stream_events` | V3 matches by path, fingerprint and local ordinal. Opt in to bounded normalized events before the validated terminal. Readers also accept v1 and v2. [Testing guide](testing.md#record-and-replay-a-stream) |
 | Multi-turn conversation evals | `ExAgent.Eval.Scenario` with scripted prompts, authorized C7 decisions and resume | Repeats score the whole trajectory. Interrupted turns retain prior subtotals. JSON v3 carries turn metadata. [Script a conversation](testing.md#script-a-conversation) |

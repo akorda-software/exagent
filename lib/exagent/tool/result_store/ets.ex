@@ -1,8 +1,11 @@
 defmodule ExAgent.Tool.ResultStore.ETS do
+  @moduledoc stability: :candidate
   @moduledoc """
   A host-supervised, private ETS result store. Limits apply across all runs
   using this instance. Oldest writes are evicted first. Reads do not extend
   the TTL. An entry larger than the byte budget is rejected without eviction.
+
+  **Stability — Candidate.**
 
       children = [{ExAgent.Tool.ResultStore.ETS, name: MyApp.ToolResults}]
 

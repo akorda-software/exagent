@@ -1,8 +1,11 @@
 defmodule ExAgent.Conversations do
+  @moduledoc stability: :stable
   @moduledoc """
   Supervise temporary, lazily restored conversation Servers.
   Keys are `{namespace, agent_id}` using the same identity rules as Server.
   The `:server` factory receives the key as its first argument.
+
+  **Stability — Stable.**
 
   `:registry` names the owners: `:local` (default) on this node, `:global`
   across the connected cluster, or a `{module, opts}` adapter of

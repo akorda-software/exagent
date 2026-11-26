@@ -1,6 +1,9 @@
 defmodule ExAgent.Steering do
+  @moduledoc stability: :candidate
   @moduledoc """
   A handle for live user corrections to one volatile run.
+
+  **Stability — Candidate.**
 
   Pass `on_steering: fn handle -> send(ui, {:steering, handle}) end` to
   `ExAgent.run/3`, `ExAgent.run_stream/3` or `ExAgent.run_child/4`.

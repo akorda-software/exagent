@@ -1,8 +1,11 @@
 if Code.ensure_loaded?(Plug.Conn) do
   defmodule ExAgent.MCP.Server.Plug do
+    @moduledoc stability: :stable
     @moduledoc """
     Streamable HTTP endpoint for a supervised `ExAgent.MCP.Server`. Mount at a
     dedicated path before a body parser. The host supplies the HTTP listener.
+
+    **Stability — Stable.**
 
     Options are `:server` (registered server or pid), `:authorize` (required
     function of the connection returning `{:ok, actor}` or `{:error, reason}`),

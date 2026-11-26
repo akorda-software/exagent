@@ -1,7 +1,10 @@
 if Code.ensure_loaded?(Oban) do
   defmodule ExAgent.Jobs.Durable do
+    @moduledoc stability: :stable
     @moduledoc """
     PostgreSQL-backed background agents delivered by a host Oban worker.
+
+    **Stability — Stable.**
 
     Implement `resolve/2` on a module using this module. Return the exact
     versioned agent, its C7 policy/model references and codec, and fresh run

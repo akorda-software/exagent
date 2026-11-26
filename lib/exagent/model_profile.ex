@@ -1,6 +1,9 @@
 defmodule ExAgent.ModelProfile do
+  @moduledoc stability: :stable
   @moduledoc """
   The capabilities a model declares for request admission and host discovery.
+
+  **Stability — Stable.**
 
   Every model returns one through the optional `c:ExAgent.Model.profile/1`
   callback; a model without it gets the conservative defaults below. Basic text

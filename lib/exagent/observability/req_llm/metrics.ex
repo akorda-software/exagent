@@ -1,6 +1,9 @@
 defmodule ExAgent.Observability.ReqLLM.Metrics do
+  @moduledoc stability: :candidate
   @moduledoc """
   Optional histogram adapter for the published OTel experimental API 0.6.
+
+  **Stability — Candidate.**
 
   Enable through `ExAgent.Observability.ReqLLM.attach(metrics: [models: ["my-model"]])`.
   The application supplies and starts its metric SDK, reader and exporter. This

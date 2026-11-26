@@ -1,5 +1,10 @@
 defmodule ExAgent.Eval.Suite do
-  @moduledoc "Callbacks for a named suite discovered by mix exagent.eval."
+  @moduledoc stability: :candidate
+  @moduledoc """
+  Callbacks for a named suite discovered by mix exagent.eval.
+
+  **Stability — Candidate.**
+  """
   @callback target(keyword()) :: ExAgent.t() | function()
   @callback cases() :: [ExAgent.Eval.Case.t()]
   @callback evaluators() :: [ExAgent.Eval.Evaluator.t()]

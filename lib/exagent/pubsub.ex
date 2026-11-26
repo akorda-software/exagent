@@ -1,6 +1,9 @@
 defmodule ExAgent.PubSub do
+  @moduledoc stability: :stable
   @moduledoc """
   Behaviour for broadcasting `ExAgent.Event`s.
+
+  **Stability — Stable.**
 
   ExAgent never depends on a concrete PubSub implementation. The default is
   `ExAgent.PubSub.None` (no side-effects, for one-shot use and tests that don't
@@ -113,10 +116,13 @@ defmodule ExAgent.PubSub do
 end
 
 defmodule ExAgent.PubSub.None do
+  @moduledoc stability: :stable
   @moduledoc """
   No-op PubSub (default). Broadcasts are discarded; `subscribe/2` is
   unsupported. Use when you don't need to observe events (e.g. pure one-shot
   `ExAgent.run/3`).
+
+  **Stability — Stable.**
   """
   @behaviour ExAgent.PubSub
 
@@ -128,9 +134,12 @@ defmodule ExAgent.PubSub.None do
 end
 
 defmodule ExAgent.PubSub.Local do
+  @moduledoc stability: :stable
   @moduledoc """
   In-process PubSub backed by a duplicate-key `Registry`
   (`ExAgent.PubSub.Registry`, started by the application supervisor).
+
+  **Stability — Stable.**
 
   Subscribers receive `{:exagent_event, %ExAgent.Event{}}`. Works without any
   external dependency — ideal for tests, CLIs and single-node apps.
@@ -163,8 +172,11 @@ defmodule ExAgent.PubSub.Local do
 end
 
 defmodule ExAgent.PubSub.Phoenix do
+  @moduledoc stability: :stable
   @moduledoc """
   Delegates to `Phoenix.PubSub` when available, with **no hard dependency**.
+
+  **Stability — Stable.**
 
   If `Phoenix.PubSub` is not available, `broadcast/3`, `subscribe/2` and `unsubscribe/2`
   return `{:error, {:phoenix_pubsub_not_available, Phoenix.PubSub}}` rather than

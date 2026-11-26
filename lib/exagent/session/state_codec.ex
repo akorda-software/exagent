@@ -1,6 +1,9 @@
 defmodule ExAgent.Session.StateCodec do
+  @moduledoc stability: :stable
   @moduledoc """
   Optional codec for application state at the Session checkpoint boundary.
+
+  **Stability — Stable.**
 
   Configure `shared_state_codec: MyCodec` on `Session.start_link/1`. The module
   is supplied by the host, never by stored data. `encode/1` must return

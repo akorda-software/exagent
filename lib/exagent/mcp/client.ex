@@ -1,7 +1,10 @@
 defmodule ExAgent.MCP.Client do
+  @moduledoc stability: :stable
   @moduledoc """
   A client for [Model Context Protocol](https://modelcontextprotocol.io) servers
   over **stdio** or opt-in **Streamable HTTP**, exposing tools as `ExAgent.Tool`s.
+
+  **Stability — Stable.**
 
   For HTTP use `transport: :streamable_http, url: url` with either
   `:headers_provider` or an application-owned HTTP1-only `:finch` pool. Allow

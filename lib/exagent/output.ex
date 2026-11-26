@@ -1,6 +1,9 @@
 defmodule ExAgent.Output do
+  @moduledoc stability: :stable
   @moduledoc """
   Describes a structured output in an agent's output contract.
+
+  **Stability — Stable.**
 
   `tool/2` names a schema's output tool. `function/4` adds an output function:
   the model calls the tool with the schema's arguments, and the run's output

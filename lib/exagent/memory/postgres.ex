@@ -1,8 +1,11 @@
 defmodule ExAgent.Memory.Postgres do
+  @moduledoc stability: :stable
   @moduledoc """
   A durable `ExAgent.Memory` backend on PostgreSQL, through the host's
   `Ecto.Repo` (add `ecto_sql` and `postgrex` to your app, as for
   `ExAgent.Store.Postgres`).
+
+  **Stability — Stable.**
 
       # In a locked Ecto migration or a single release task before replicas start:
       :ok = ExAgent.Memory.Postgres.migrate(MyApp.Repo)

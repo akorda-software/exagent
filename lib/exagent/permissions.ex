@@ -1,7 +1,10 @@
 defmodule ExAgent.Permissions do
+  @moduledoc stability: :stable
   @moduledoc """
   Per-tool admission control: `:allow`, `:ask` or `:deny`, matched against tool
   names with glob patterns — the same model opencode uses for tool safety.
+
+  **Stability — Stable.**
 
   Rules are evaluated in order and the **last matching rule wins** (so put a
   catch-all `*` first, then more specific rules after it). Anything that matches

@@ -1,7 +1,10 @@
 defmodule ExAgent.Capability do
+  @moduledoc stability: :stable
   @moduledoc """
   The single extension point of an agent: a package of tools, settings and
   instructions plus optional hooks around each model request and tool call.
+
+  **Stability — Stable.**
 
   A capability is a module or a configured struct. That value is passed as the
   first argument to its callbacks, so configuration stays explicit without

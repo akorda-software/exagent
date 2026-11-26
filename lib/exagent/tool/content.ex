@@ -1,6 +1,9 @@
 defmodule ExAgent.Tool.Content do
+  @moduledoc stability: :candidate
   @moduledoc """
   Model-visible image output from a tool declared with `result_mode: :multimodal`.
+
+  **Stability — Candidate.**
 
   Return `{:content, parts}`. Each part is a string-keyed map with either
   `"type" => "text"` and UTF-8 `"text"`, or `"type" => "image"`,

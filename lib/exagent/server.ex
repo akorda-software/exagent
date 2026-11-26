@@ -1,6 +1,9 @@
 defmodule ExAgent.Server do
+  @moduledoc stability: :stable
   @moduledoc """
   Supervised owner of conversational history, model state and accumulated usage.
+
+  **Stability — Stable.**
 
   Runs execute in owned supervised tasks. Stopping or killing the Server kills
   its active worker; external effects and detached user processes cannot be undone.

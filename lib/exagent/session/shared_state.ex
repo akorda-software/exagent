@@ -1,8 +1,11 @@
 defmodule ExAgent.Session.SharedState do
+  @moduledoc stability: :stable
   @moduledoc """
   A handle placed in `RunContext.deps` so tools running inside an agent run can
   read the session's shared state and **propose** changes — without ever holding
   a mutable reference to it.
+
+  **Stability — Stable.**
 
   This enforces the Session's single-writer rule: a tool never mutates the world
   directly. It reads through `SharedState.read/1` and proposes a change through

@@ -2,8 +2,11 @@ defmodule Mix.Tasks.Exagent.Doctor do
   use Mix.Task
 
   @shortdoc "Inspect a consumer's ExAgent installation without starting it"
+  @moduledoc stability: :stable
   @moduledoc """
   Inspect the local model catalogue, transport, optional dependencies and host runtime.
+
+  **Stability — Stable.**
 
       mix exagent.doctor --model openai:gpt-4o --profile auto
       mix exagent.doctor --model test --json

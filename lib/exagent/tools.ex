@@ -1,7 +1,10 @@
 defmodule ExAgent.Tools do
+  @moduledoc stability: :stable
   @moduledoc ~S"""
   Define tools as plain Elixir functions, with their JSON Schema derived from
   `::` type annotations and `@doc` strings — no hand-written schemas.
+
+  **Stability — Stable.**
 
   Define a module of tools with derived schemas:
 

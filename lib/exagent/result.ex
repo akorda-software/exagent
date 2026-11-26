@@ -1,4 +1,5 @@
 defmodule ExAgent.Result do
+  @moduledoc stability: :stable
   @moduledoc """
   Terminal result of an agent run. On success, `output_mode` records how the
   result was finalized. The modes are `:text`, `:tool`, `:native` and
@@ -6,6 +7,8 @@ defmodule ExAgent.Result do
   With `ExAgent.Plan`, `plan` contains the current run's checklist. The live
   model can contain credentials. A handoff sets `handoff_target` to the last
   destination ID and keeps the originating model in `model` for the next turn.
+
+  **Stability — Stable.**
   """
   alias ExAgent.Message.{Citation, Response}
 

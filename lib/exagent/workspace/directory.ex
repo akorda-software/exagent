@@ -1,9 +1,12 @@
 defmodule ExAgent.Workspace.Directory do
+  @moduledoc stability: :candidate
   @moduledoc """
   A text workspace rooted in an existing POSIX directory. Configure it with
   `ExAgent.Workspace.directory/1`. The backend pins the root's device and inode,
   checks path components with `File.lstat/2`, and reads singly linked regular
   files. The host controls the directory tree and its parent directories.
+
+  **Stability — Candidate.**
 
   Writers acquire the root's `.exagent-write-lock` directory by atomic creation.
   Under that lock a write checks the old text and quotas, closes a private

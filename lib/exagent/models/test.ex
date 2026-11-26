@@ -1,6 +1,9 @@
 defmodule ExAgent.Models.Test do
+  @moduledoc stability: :stable
   @moduledoc """
   A deterministic, in-process model for development and tests.
+
+  **Stability — Stable.**
 
   Drop-in replacement for a real provider: it never hits the network and returns
   scripted (or default) `Message.Response`s. This is the workhorse that lets the

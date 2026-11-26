@@ -1,6 +1,9 @@
 defmodule ExAgent.OutputSchema do
+  @moduledoc stability: :stable
   @moduledoc """
   Structured output via object JSON Schemas or Ecto schemas and changesets.
+
+  **Stability — Stable.**
 
   For a map with `type: "object"`, JSV validates the schema and its data.
   Valid results have string keys throughout, with no coercion or inserted defaults.

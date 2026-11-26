@@ -1,6 +1,9 @@
 defmodule ExAgent.Observability.BoundedProcessor do
+  @moduledoc stability: :stable
   @moduledoc """
   An application-owned, bounded native OpenTelemetry span processor.
+
+  **Stability — Stable.**
 
       config :opentelemetry,
         processors: [

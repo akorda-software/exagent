@@ -1,6 +1,9 @@
 defmodule ExAgent.Toolset do
+  @moduledoc stability: :stable
   @moduledoc """
   Compose ordered tool inventories at agent construction time.
+
+  **Stability — Stable.**
 
   Selections and mappings use the current names at that point in the pipeline. Permission
   globs apply to the final names. Use `require_approval/2` for a requirement

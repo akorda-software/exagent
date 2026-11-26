@@ -1,6 +1,9 @@
 defmodule ExAgent.MCP.Server do
+  @moduledoc stability: :stable
   @moduledoc """
   A host-owned MCP tools server for the Streamable HTTP Plug.
+
+  **Stability — Stable.**
 
   Supervise one server per static catalogue. Legacy transports pass decoded JSON to
   `handle/4`. Each successful initialization creates a principal-bound session.

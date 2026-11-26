@@ -1,8 +1,11 @@
 defmodule ExAgent.Schema do
+  @moduledoc stability: :stable
   @moduledoc """
   Convert Elixir type expressions (as written in `::` annotations / typespecs)
   into JSON Schema fragments — the foundation for `deftool` and structured
   output.
+
+  **Stability — Stable.**
 
   This is deliberately a *subset*: it covers the common scalar/collection types
   a tool signature or output schema uses. Anything it can't resolve collapses to

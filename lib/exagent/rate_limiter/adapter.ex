@@ -1,6 +1,9 @@
 defmodule ExAgent.RateLimiter.Adapter do
+  @moduledoc stability: :stable
   @moduledoc """
   Shared admission and settlement for physical model attempts.
+
+  **Stability — Stable.**
 
   One backend coordinates all limiters for the same provider account. Use the
   configured key within the scope represented by the adapter handle. Each key

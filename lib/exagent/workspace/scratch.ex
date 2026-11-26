@@ -1,8 +1,11 @@
 defmodule ExAgent.Workspace.Scratch do
+  @moduledoc stability: :candidate
   @moduledoc """
   Per-node scratch files for runs and streams. The execution scope owns its
   ETS table and deletes it when the node closes. A durable attempt reconstructs
   the files from confirmed tool data when the node resumes.
+
+  **Stability — Candidate.**
   """
   @behaviour ExAgent.Workspace.Backend
   alias ExAgent.{WorkingData, Workspace.Tree}

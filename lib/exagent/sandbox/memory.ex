@@ -1,7 +1,10 @@
 defmodule ExAgent.Sandbox.Memory do
+  @moduledoc stability: :candidate
   @moduledoc """
   In-memory Sandbox backend for deterministic tests. It calls a trusted host
   function with the operation, code and policy. It never evaluates code.
+
+  **Stability — Candidate.**
 
   Provide `:run`, a function of arity three. It returns
   `{:ok, %{status: "exited", exit_code: 0, text: "output", truncated: false}}`

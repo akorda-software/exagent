@@ -1,7 +1,10 @@
 defmodule ExAgent.Compaction.Memo do
+  @moduledoc stability: :candidate
   @moduledoc """
   A bounded, host-supervised store that lets `ExAgent.Compaction.Summary` reuse
   its last summary instead of summarizing on every request.
+
+  **Stability — Candidate.**
 
       children = [{ExAgent.Compaction.Memo, name: MyApp.CompactionMemo, max_entries: 2_000}]
 

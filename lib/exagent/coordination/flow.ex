@@ -1,8 +1,11 @@
 defmodule ExAgent.Coordination.Flow do
   import Kernel, except: [binding: 1]
 
+  @moduledoc stability: :candidate
   @moduledoc """
   A bounded, trusted host router or fan-out/fan-in.
+
+  **Stability — Candidate.**
 
   A router's versioned `:select` callback returns `{:ok, id}` for one declared branch or `{:error, reason}`. A
   parallel flow admits every declared branch, with at most `:max_concurrency`

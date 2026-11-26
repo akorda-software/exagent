@@ -1,7 +1,10 @@
 defmodule ExAgent.Store.Postgres do
+  @moduledoc stability: :stable
   @moduledoc """
   A durable `ExAgent.Store` backed by PostgreSQL, for resume across crashes and
   multiple nodes.
+
+  **Stability — Stable.**
 
   Snapshots are stored as **JSON** (the same strict serialization `ExAgent.Store.ETS`
   uses), never raw Erlang terms — so nothing non-serializable (pids,

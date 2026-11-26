@@ -1,6 +1,9 @@
 defmodule ExAgent.Jobs do
+  @moduledoc stability: :stable
   @moduledoc """
   Background jobs: tools and sub-agents that keep working while the agent goes on.
+
+  **Stability — Stable.**
 
   A long tool call normally blocks the run until it returns, and is killed by the
   tool timeout. With `ExAgent.Jobs`, the tool returns a job ID as soon as the
@@ -100,10 +103,13 @@ defmodule ExAgent.Jobs do
   alias ExAgent.Message.Usage
 
   defmodule Job do
+    @moduledoc stability: :stable
     @moduledoc """
     A job snapshot returned by either Jobs backend. Both report `id`, `name`,
     `status`, bounded `result` text and an optional `error` diagnostic.
     `:backend` identifies where the snapshot came from.
+
+    **Stability — Stable.**
 
     Volatile Jobs include `started_at` and, on completion, `finished_at`.
     Durable Jobs include the persisted `notification` state (`"pending"`,

@@ -1,10 +1,13 @@
 defmodule ExAgent.Workspace do
+  @moduledoc stability: :candidate
   @moduledoc """
   Mount bounded text storage as ordinary, permission-controlled agent tools.
   By default only `/scratch` is mounted, with run-local ETS storage. Supply
   `:mounts` to choose the exposed top-level paths. Each entry is
   `{"/name", backend, :read_only | :read_write}`. A custom backend is
   `{module, handle}` implementing `ExAgent.Workspace.Backend`.
+
+  **Stability — Candidate.**
 
   `ls` lists direct children. `glob` matches basenames recursively using a
   literal or a single `*` wildcard. `grep` finds files containing a literal.

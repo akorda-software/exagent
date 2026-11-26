@@ -1,7 +1,10 @@
 defmodule ExAgent.Conversations.Registry do
+  @moduledoc stability: :stable
   @moduledoc """
   The registry behind `ExAgent.Conversations`: where a conversation's owner is
   named and found.
+
+  **Stability — Stable.**
 
   `registry: :local` (the default, `scope/0` `:node`) names owners in a
   partitioned `Registry` on this node. `registry: :global` names them with

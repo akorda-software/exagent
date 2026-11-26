@@ -1,6 +1,9 @@
 defmodule ExAgent.Tool.ResultStore do
+  @moduledoc stability: :candidate
   @moduledoc """
   Storage for the UTF-8 representation of a large tool return.
+
+  **Stability — Candidate.**
 
   Configure `ExAgent.Tool.OutputLimit` with `offload: {module, handle}`.
   The runtime supplies the run ID and a fresh random reference on each write.

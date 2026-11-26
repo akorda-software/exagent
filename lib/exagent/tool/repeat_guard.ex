@@ -1,6 +1,9 @@
 defmodule ExAgent.Tool.RepeatGuard do
+  @moduledoc stability: :candidate
   @moduledoc """
   Capability that tells the model when it keeps repeating an identical tool call.
+
+  **Stability — Candidate.**
 
   Models sometimes call the same tool with the same arguments until the step
   budget runs out. Before each model request this capability counts the calls

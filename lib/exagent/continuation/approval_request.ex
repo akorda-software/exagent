@@ -1,7 +1,10 @@
 defmodule ExAgent.Continuation.ApprovalRequest do
+  @moduledoc stability: :stable
   @moduledoc """
   A pending tool decision read from a trusted scoped Store by
   `ExAgent.Continuation.pending/2`.
+
+  **Stability — Stable.**
 
   Present `:tool_name` and `:args` only to an authorized reviewer. Keep the
   request server-side and pass that same value to `ExAgent.Continuation.decide/4`

@@ -1,7 +1,10 @@
 defmodule ExAgent.Models.ReqLLM do
+  @moduledoc stability: :stable
   @moduledoc """
   Model adapter over ReqLLM's public one-interaction APIs (`generate_text/3`,
   `stream_text/3` and `StreamResponse.process_stream/2`), used as published.
+
+  **Stability — Stable.**
 
   ## Construction
 

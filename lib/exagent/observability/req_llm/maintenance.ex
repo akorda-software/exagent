@@ -1,6 +1,9 @@
 defmodule ExAgent.Observability.ReqLLM.Maintenance do
+  @moduledoc stability: :candidate
   @moduledoc """
   Optional application-supervised cleanup of the integrated ReqLLM bridge.
+
+  **Stability — Candidate.**
 
   Attach `ExAgent.Observability.ReqLLM` once after the host SDK is configured,
   then include this child in the application's supervision tree:
