@@ -971,7 +971,9 @@ defmodule ExAgent.Continuation do
   end
 
   @doc """
-  Look up an uncertain write's outcome through its tool's declared reconciler.
+  Look up a write's outcome through its tool's declared reconciler. An arity-two
+  reconciler can read the result of a stored external deferral, including one
+  left uncertain by cancellation or expiry.
 
   Supply the options of `recover/3` and the bound `:tool` from the host's
   current definition. Recover an expired claim first. The authorizer receives
@@ -1018,8 +1020,8 @@ defmodule ExAgent.Continuation do
           {:error, :conflict}
 
         nil ->
-          with {:ok, bytes} <- ToolRecovery.lookup(record, effect_id, tool) do
-            payload = %{"binding" => binding, "result" => bytes}
+          with {:ok, evidence} <- ToolRecovery.lookup(record, effect_id, tool) do
+            payload = Map.put(evidence, "binding", binding)
 
             command(opts[:record_id], opts[:operation_id], "reconcile_tool", actor_id, payload)
             |> then(&Store.transition(store, :agent, id, opts[:revision], &1))

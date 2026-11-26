@@ -23,7 +23,14 @@ defmodule ExAgent.MCP.StreamableHTTP do
 
   @doc false
   def option_keys,
-    do: [:url, :finch, :headers, :headers_provider, :protocol_version | Keyword.keys(@limits)]
+    do: [
+      :url,
+      :finch,
+      :headers,
+      :headers_provider,
+      :protocol_version,
+      :tasks | Keyword.keys(@limits)
+    ]
 
   # Returns the first invalid key; Client.start_link/1 raises ArgumentError with it.
   @doc false
@@ -32,6 +39,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
     headers = Keyword.get(opts, :headers, [])
     provider = opts[:headers_provider]
     version = Keyword.get(opts, :protocol_version, Protocol.http_protocol_version())
+    tasks = Keyword.get(opts, :tasks, false)
     config = Map.new(@limits, fn {key, default} -> {key, Keyword.get(opts, key, default)} end)
 
     limit =
@@ -58,6 +66,9 @@ defmodule ExAgent.MCP.StreamableHTTP do
       version not in Protocol.http_protocol_versions() ->
         invalid(:protocol_version)
 
+      not is_boolean(tasks) ->
+        invalid(:tasks)
+
       limit ->
         invalid(limit)
 
@@ -77,7 +88,8 @@ defmodule ExAgent.MCP.StreamableHTTP do
            finch: opts[:finch],
            headers: headers,
            headers_provider: provider,
-           protocol_version: version
+           protocol_version: version,
+           tasks: tasks
          })}
     end
   rescue
@@ -275,7 +287,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
       Trace.client(config[:trace], method, params, id, config.protocol_version, fn params ->
         body = %{"jsonrpc" => "2.0", "id" => id, "method" => method, "params" => params}
         result = exchange(config, :post, body, id, session, deadline, phase, routing)
-        if modern?(config), do: complete_modern(result), else: result
+        if modern?(config), do: complete_modern(result, method, config[:tasks?]), else: result
       end)
     end
   end
@@ -283,7 +295,7 @@ defmodule ExAgent.MCP.StreamableHTTP do
   defp prepare_params(config, params) do
     if modern?(config) do
       case ExAgent.Tool.JSON.normalize(params) do
-        {:ok, params} -> {:ok, Modern.request_params(params)}
+        {:ok, params} -> {:ok, Modern.request_params(params, config[:tasks?])}
         {:error, _} -> {:error, :invalid_request}
       end
     else
@@ -291,18 +303,22 @@ defmodule ExAgent.MCP.StreamableHTTP do
     end
   end
 
-  defp complete_modern({:ok, result, nil}) do
+  defp complete_modern({:ok, %{"resultType" => "task"} = result, nil}, "tools/call", true) do
+    {:ok, result, nil}
+  end
+
+  defp complete_modern({:ok, result, nil}, _method, _tasks?) do
     case Modern.complete(result) do
       {:ok, result} -> {:ok, result, nil}
       {:error, reason} -> {:error, {:result_unconfirmed, reason}}
     end
   end
 
-  defp complete_modern({:error, {:jsonrpc_error, code}} = reply) do
+  defp complete_modern({:error, {:jsonrpc_error, code}} = reply, _method, _tasks?) do
     if code == Modern.unconfirmed_effect_code(), do: {:error, :result_unconfirmed}, else: reply
   end
 
-  defp complete_modern(reply), do: reply
+  defp complete_modern(reply, _method, _tasks?), do: reply
 
   @doc false
   def notification(config, method, params, session, deadline) do

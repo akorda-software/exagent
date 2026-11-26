@@ -35,6 +35,10 @@ defmodule ExAgent.ToolEffectTest do
   test "tools default to write and validate effect and query options" do
     assert %{effect: :write, reconcile: nil} = Tool.new(name: "ordinary")
     assert %{effect: :read} = Tool.new(name: "query", effect: :read)
+    deferred_lookup = fn _key, _meta -> :unknown end
+
+    assert %{effect: :write, reconcile: ^deferred_lookup} =
+             Tool.new(name: "deferred_write", reconcile: deferred_lookup)
 
     assert_raise ArgumentError, ~r/effect/, fn ->
       Tool.new(name: "invalid", effect: :idempotent)
@@ -42,8 +46,9 @@ defmodule ExAgent.ToolEffectTest do
 
     for opts <- [
           [reconcile: :query],
-          [reconcile: fn _, _ -> :unknown end],
+          [reconcile: fn _, _, _ -> :unknown end],
           [effect: :read, reconcile: fn _ -> :unknown end],
+          [effect: :read, reconcile: deferred_lookup],
           [takes_ctx: false, reconcile: fn _ -> :unknown end]
         ] do
       assert_raise ArgumentError, ~r/reconcile/, fn -> Tool.new([name: "invalid"] ++ opts) end

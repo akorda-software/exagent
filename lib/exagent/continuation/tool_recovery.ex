@@ -2,10 +2,11 @@ defmodule ExAgent.Continuation.ToolRecovery do
   @moduledoc false
 
   alias ExAgent.{Retention, Tool}
-  alias ExAgent.Continuation.{Frame, Outcome, Record, Retry, ToolEvidence}
+  alias ExAgent.Continuation.{Deferral, Frame, Outcome, Record, Retry, ToolEvidence}
   alias ExAgent.Message.Part.ToolReturn
 
   @statuses ~w(succeeded tool_error validation_error denied failed not_executed)a
+  @deferred_statuses @statuses -- [:validation_error]
 
   def binding(record, id) do
     with %{
@@ -30,6 +31,21 @@ defmodule ExAgent.Continuation.ToolRecovery do
     effect = execution["effects"][id]
 
     execution["state"] == "uncertain" and Retry.active_uncertain?(execution, id, effect) and
+      current_call?(execution["progress"]["runtime"], id, effect["intent"])
+  end
+
+  defp current_deferral?(record, id, hash) do
+    execution = record["execution"]
+    effect = execution["effects"][id]
+    deferred = effect["outcome"]["data"]
+
+    record["record_version"] == 1 and
+      {execution["state"], effect["outcome"]["status"]} in [
+        {"pending", "deferred"},
+        {"uncertain", "unknown"}
+      ] and
+      Deferral.deferred?(effect) and deferred["kind"] == "external" and
+      not Retry.retired?(execution, id) and Deferral.hash(effect) == {:ok, hash} and
       current_call?(execution["progress"]["runtime"], id, effect["intent"])
   end
 
@@ -58,29 +74,52 @@ defmodule ExAgent.Continuation.ToolRecovery do
   def lookup(record, id, %Tool{} = tool) do
     payload = record["execution"]["effects"][id]["intent"]["payload"]
 
-    with true <- current?(record, id) or {:error, :invalid_transition},
+    with {:ok, args, deferred_hash} <- lookup_args(record, id, tool.reconcile),
          true <- matching_lookup?(tool, payload) or {:error, :tool_mismatch},
-         {:ok, outcome} <- query(tool, payload["idempotency_key"]),
-         {:ok, part, _} <- part(record, id, outcome),
+         {:ok, outcome} <- query(tool, args),
+         {:ok, part} <- lookup_part(record, id, tool, outcome, deferred_hash),
          bytes = Outcome.encode(part),
          node = Frame.node(record["execution"]["progress"]["runtime"], payload["run_id"]),
          :ok <- Retention.check(bytes, node["tool_return_bytes"], :tool_return) do
-      {:ok, bytes}
+      evidence = %{"result" => bytes}
+
+      {:ok,
+       if(deferred_hash, do: Map.put(evidence, "deferred_hash", deferred_hash), else: evidence)}
     end
   end
 
   defp matching_lookup?(tool, payload) do
-    tool.name === payload["tool_name"] and is_function(tool.reconcile, 1) and
+    tool.name === payload["tool_name"] and is_function(tool.reconcile) and
       Tool.validate_execution(tool) == :ok and
       Frame.fingerprint_matches?(tool, payload["schema_hash"])
   end
 
-  defp query(tool, key) do
+  defp lookup_args(record, id, reconcile) do
+    effect = record["execution"]["effects"][id]
+    key = effect["intent"]["payload"]["idempotency_key"]
+
+    if is_function(reconcile, 2) do
+      with true <- Deferral.deferred?(effect),
+           {:ok, hash} <- Deferral.hash(effect),
+           true <- current_deferral?(record, id, hash) do
+        {:ok, [key, effect["outcome"]["data"]["meta"]], hash}
+      else
+        _ ->
+          if current?(record, id),
+            do: {:error, :execution_uncertain},
+            else: {:error, :invalid_transition}
+      end
+    else
+      if current?(record, id), do: {:ok, [key], nil}, else: {:error, :invalid_transition}
+    end
+  end
+
+  defp query(tool, args) do
     result =
       Task.Supervisor.async_stream_nolink(
         ExAgent.TaskSupervisor,
-        [key],
-        tool.reconcile,
+        [args],
+        &apply(tool.reconcile, &1),
         max_concurrency: 1,
         timeout: tool.timeout || 5_000,
         on_timeout: :kill_task
@@ -106,6 +145,40 @@ defmodule ExAgent.Continuation.ToolRecovery do
   catch
     _, _ -> {:error, :execution_uncertain}
   end
+
+  defp lookup_part(record, id, _tool, outcome, nil) do
+    with {:ok, part, _} <- part(record, id, outcome), do: {:ok, part}
+  end
+
+  defp lookup_part(record, id, tool, outcome, _deferred_hash) do
+    intent = record["execution"]["effects"][id]["intent"]
+
+    with true <- Record.exact?(outcome, ~w(status data)),
+         status when not is_nil(status) <-
+           Enum.find(@deferred_statuses, &(Atom.to_string(&1) == outcome["status"])),
+         {:ok, value} <- deferred_content(tool, status, outcome["data"]) do
+      {:ok,
+       %ToolReturn{
+         tool_name: tool.name,
+         tool_call_id: intent["call_id"],
+         status: status,
+         content: value
+       }}
+    else
+      _ -> {:error, :invalid_reconciliation}
+    end
+  end
+
+  defp deferred_content(tool, :succeeded, %Tool.Content{} = value),
+    do: Tool.validate_result_payload(tool, value)
+
+  defp deferred_content(%Tool{result_schema: schema}, :succeeded, value) when not is_nil(schema),
+    do: Tool.JSON.result_data(value)
+
+  defp deferred_content(_, :tool_error, value) when not is_binary(value),
+    do: {:error, :invalid_reconciliation}
+
+  defp deferred_content(_, _, value), do: Tool.JSON.normalize(value)
 
   def part(record, id, outcome) do
     intent = record["execution"]["effects"][id]["intent"]
@@ -151,20 +224,20 @@ defmodule ExAgent.Continuation.ToolRecovery do
 
   defp check_schema(part, _), do: part
 
-  def checked_part(record, binding, bytes) do
+  def checked_part(record, binding, bytes, deferred_hash) do
     id = binding["effect_id"]
     intent = record["execution"]["effects"][id]["intent"]
     payload = intent["payload"]
 
     with {:ok, ^binding} <- binding(record, id),
-         true <- current?(record, id) or {:error, :invalid_transition},
+         true <- active_lookup?(record, id, deferred_hash) or {:error, :invalid_transition},
          {:ok, [%ExAgent.Message.Request{parts: [%ToolReturn{} = part]}]} <-
            ExAgent.Message.from_json(bytes),
          true <-
            part.status in @statuses and part.tool_name === payload["tool_name"] and
              part.tool_call_id === intent["call_id"] and part.usage == nil and
              Outcome.encode(part) === bytes,
-         ^part <- check_schema(part, schema(record, payload)),
+         true <- checked_result?(record, payload, part, deferred_hash),
          node = Frame.node(record["execution"]["progress"]["runtime"], payload["run_id"]),
          :ok <- Retention.check(bytes, node["tool_return_bytes"], :tool_return) do
       {:ok, intent, part}
@@ -173,4 +246,12 @@ defmodule ExAgent.Continuation.ToolRecovery do
       _ -> {:error, :invalid_reconciliation}
     end
   end
+
+  defp active_lookup?(record, id, nil), do: current?(record, id)
+  defp active_lookup?(record, id, hash), do: current_deferral?(record, id, hash)
+
+  defp checked_result?(record, payload, part, nil),
+    do: check_schema(part, schema(record, payload)) === part
+
+  defp checked_result?(_, _, part, _deferred_hash), do: part.status in @deferred_statuses
 end

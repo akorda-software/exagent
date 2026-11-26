@@ -13,11 +13,14 @@ defmodule ExAgent.MCP.Modern do
   def unsupported_version_code, do: -32022
   def unconfirmed_effect_code, do: 10_001
 
-  def request_params(params) do
+  def request_params(params, tasks? \\ false) do
+    capabilities =
+      if tasks?, do: %{"extensions" => %{Protocol.tasks_extension() => %{}}}, else: %{}
+
     Map.put(params, "_meta", %{
       @protocol_key => @version,
       @client_info => %{"name" => "exagent", "version" => Protocol.client_version()},
-      @client_capabilities => %{}
+      @client_capabilities => capabilities
     })
   end
 

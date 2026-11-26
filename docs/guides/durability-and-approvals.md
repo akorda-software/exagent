@@ -976,6 +976,12 @@ the lookup starts. The callback takes that key and returns
 tool result. A missing receipt remains uncertain unless the service can
 prove that no write occurred.
 
+A write can declare an arity-two reconciler for a stored external deferral.
+Pass its effect ID to the same operation. After authorization, the callback
+receives the original key and the metadata read from that deferral. The
+Store compares its hash with the pending deferral before accepting the result.
+[MCP task recovery](mcp.md#reconcile-an-mcp-task-in-c7)
+
 Resume consumes the confirmed result under the ordinary result schema and
 guardrails. An unknown result or a failed lookup leaves the record unchanged.
 Reuse the same operation ID, revision and actor to replay a confirmed receipt

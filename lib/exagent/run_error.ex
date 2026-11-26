@@ -152,6 +152,12 @@ defmodule ExAgent.RunError do
   the third position. Loss of an acknowledgement after dispatch remains an
   unknown effect and requires reconciliation.
 
+  A negotiated MCP task leaves its tool outcome unknown if polling times out,
+  returns an invalid receipt or requires input. The third position can be
+  `:timeout`, `:invalid_task_result` or `:mcp_task_input_required`. A remote
+  cancellation observed by a live caller gives `:mcp_task_cancelled`. A
+  cancellation acknowledgement by itself does not settle the tool outcome.
+
   Sandbox execution or job submission can report
   `{:tool_execution_failed, name, {tag, operation_id}}` with
   `:operation_exists` or `:result_unconfirmed`. These returns have status

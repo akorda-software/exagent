@@ -3117,6 +3117,17 @@ permisos y continuación.
 - `call_tool/3` realiza IO directo por nombre y proyecta texto o imágenes optativas.
   Julio descubre las cabeceras de parámetros en el catálogo. `reconnect/1`
   repite el intercambio inicial HTTP y `close/1` envía un DELETE acotado si hay sesión.
+- `tasks: true` habilita en julio la extensión candidata de Tasks si el
+  servidor la anuncia en discovery. `tools/call` es el único despacho.
+  El servidor decide si devuelve un resultado ordinario o un ID. El cliente
+  recoge el resultado en `tasks/get`. El acuse de `tasks/cancel` es cooperativo.
+  El ID queda en el host y en las cabeceras de routing de cada consulta.
+- La tool importada con Tasks declara escritura. Un C7 raíz persiste el ID en
+  `DeferredCall` antes de cualquier sondeo. El callback `reconcile:` de aridad
+  dos usa los metadatos guardados. `Continuation.reconcile_tool/4` autoriza
+  la consulta, verifica la huella y confirma el resultado por CAS. Un recibo
+  repetido preserva el acuse de conciliación. Composición, Flow y los hijos
+  durables usan la llamada MCP síncrona.
 - Un dueño ausente antes del despacho devuelve `:unavailable`. Un comando
   despachado que pierde el acuse devuelve `:result_unconfirmed`, con una causa
   si hay diagnóstico. `Server.handle/4` y `Server.close/3` resuelven el dueño
@@ -3187,8 +3198,10 @@ permisos y continuación.
   - el IO va fuera del GenServer, con un guardián y un deadline absoluto;
   - solo cuenta el status final (101 se rechaza);
   - en el perfil con sesiones, un 404 propio da `:session_expired` y uno ajeno `:session_invalidated`;
-  - en julio se exige `resultType: "complete"`. La detección de un resultado
-    intermedio carece de autoridad para reintentar la operación.
+  - en julio, `resultType: "task"` solo se admite para `tools/call` con Tasks
+    negociadas para esa petición. El resto de las respuestas debe ser
+    `resultType: "complete"`. Un resultado intermedio desconocido deja el
+    efecto sin confirmar.
 - El entorno stdio está aislado por defecto. Las credenciales, la URL literal, command/args/env, el PID y el session-id nunca entran en el descriptor ni en los errores. `format_status` oculta estado, mensaje y log del cliente en informes OTP de ambos transportes.
 - Una tool sin binding (`:unbound`) se rechaza en una ejecución persistida con `:tool_continuation_binding_required`, antes de cualquier IO. Si cambian el destino, el principal o la revisión, el error es `:continuation_tools_changed`.
 
@@ -3388,6 +3401,38 @@ Reabrir uno exige una entrada en el registro de decisiones.
   reenviar un prefijo intacto. Luna aceptó el cambio como control anterior
   a GPT-6.2. GPT-6.2 queda cualificado por loopback para este recorrido.
   [Anthropic](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks) · [OpenAI](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged)
+
+### 2026-11-26 — MCP Tasks sobre el efecto C7 (ola 27)
+
+- **Problema.** Las llamadas MCP largas excedían el plazo de un POST. Un corte
+  después del despacho dejaba el efecto incierto. El perfil de julio ya
+  define creación por decisión del servidor, sondeo con resultado integrado
+  y cancelación cooperativa. [SEP-2663](https://modelcontextprotocol.io/seps/2663-tasks-extension)
+- **Decisión.** Cliente opt-in sobre la extensión vigente `2026-07-28`.
+  Negocia la capacidad por petición y conserva el resultado síncrono cuando
+  el peer lo entrega. C7 raíz persiste el ID remoto como deferral. El
+  reconciliador recibe sus metadatos almacenados y consulta exclusivamente
+  por ID con la misma identidad. El CAS liga el resultado y el hash de la
+  deferral. Un corte antes del acuse persistido conserva incertidumbre.
+- **Alternativas.** La revisión experimental de noviembre de 2025 usaba
+  `tasks/result`; el perfil vigente integra la salida en `tasks/get`. La
+  extensión asigna el ID en el servidor y no define una búsqueda por clave
+  de cliente. La promoción al núcleo sigue en el roadmap. El borrador
+  conserva el mismo ciclo y marzo tiene fecha objetivo de publicación.
+  [Tasks de noviembre](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks) ·
+  [Borrador de la extensión](https://tasks.extensions.modelcontextprotocol.io/specification/draft/tasks) ·
+  [Roadmap MCP](https://modelcontextprotocol.io/development/roadmap) ·
+  [Calendario 2027-03-30](https://voting.modelcontextprotocol.io/p/releases/2027-03-30)
+- **Impacto y migración.** La capacidad es candidata y se habilita para runs
+  nuevos. El modo contextual y el reconciliador participan en la huella.
+  Se reutiliza el formato de deferral de Frame3. Las continuaciones previas
+  usan su perfil de discovery original. Publicar Tasks requiere un backend
+  de trabajos que confirme creación, custodia del ID y acceso por principal.
+  [Migración](../guides/migration.md#opt-in-to-mcp-tasks)
+- **Evidencia.** Loopback HTTP cubre fallback, negociación, cancelación y cortes
+  en creación y sondeo. ETS y PostgreSQL privados comprueban la recuperación
+  por ID tras reconstruir el cliente. La cualificación con un peer externo
+  queda pendiente.
 
 ### 2026-11-26 — Cualificación G3 de multimedia (ola 26)
 

@@ -1209,6 +1209,17 @@ A malformed declaration now raises at startup with the tool name and cause.
 Published `:result_schema` values still require an explicit object root.
 [Stateless HTTP](mcp.md#serve-stateless-http-across-replicas)
 
+### Opt in to MCP Tasks
+
+Set `tasks: true` on a `2026-07-28` HTTP client for new runs. Rediscover
+the tools before building the agent. When the peer offers Tasks, imported
+tools become context-aware writes with a read-only reconciler. Restore
+existing runs with the discovery profile used to write their tool fingerprint.
+For a new root C7 run, use `Continuation.pending/2` and
+`Continuation.reconcile_tool/4` to resolve a stored task before resuming.
+For direct calls that need a handle, use `MCP.Client.start_tool/3`.
+[MCP Tasks](mcp.md#call-long-running-mcp-tools)
+
 ### Handle malformed MCP stdio requests
 
 Custom stdio transports consuming `MCP.Protocol.decode/1` can receive

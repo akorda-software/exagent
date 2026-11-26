@@ -236,10 +236,95 @@ defmodule ExAgent.MCP.Protocol do
   def unique_objects(value), do: {:ok, value}
 
   @doc false
-  def to_tool(spec, call_fun, execution_binding \\ :unbound) when is_function(call_fun, 2) do
+  def tasks_extension, do: "io.modelcontextprotocol/tasks"
+
+  @doc false
+  def tasks_advertised?(%{"capabilities" => %{"extensions" => extensions}})
+      when is_map(extensions),
+      do: is_map(extensions[tasks_extension()])
+
+  def tasks_advertised?(_), do: false
+
+  @doc false
+  def task_id?(id) when is_binary(id) and byte_size(id) in 1..512, do: String.valid?(id)
+  def task_id?(_), do: false
+
+  @task_statuses ~w(working input_required completed cancelled failed)
+  @task_fields ~w(taskId status createdAt lastUpdatedAt ttlMs pollIntervalMs)
+
+  @doc false
+  def created_task(%{"resultType" => "task"} = result), do: task_header(result)
+  def created_task(_), do: {:error, :invalid_task_result}
+
+  @doc false
+  def task_state(%{"resultType" => "complete", "taskId" => id} = result, id) do
+    with {:ok, task} <- task_header(result),
+         {:ok, detail} <- task_detail(result) do
+      {:ok, Map.merge(task, ExAgent.Retention.detach_slices(detail))}
+    end
+  end
+
+  def task_state(_, _), do: {:error, :invalid_task_result}
+
+  defp task_header(
+         %{
+           "taskId" => id,
+           "status" => status,
+           "createdAt" => created,
+           "lastUpdatedAt" => updated,
+           "ttlMs" => ttl
+         } = result
+       )
+       when status in @task_statuses and is_binary(created) and is_binary(updated) and
+              (is_nil(ttl) or (is_integer(ttl) and ttl >= 0)) do
+    interval = Map.get(result, "pollIntervalMs", 0)
+
+    if task_id?(id) and is_integer(interval) and interval >= 0 do
+      {:ok, result |> Map.take(@task_fields) |> ExAgent.Retention.detach_slices()}
+    else
+      {:error, :invalid_task_result}
+    end
+  end
+
+  defp task_header(_), do: {:error, :invalid_task_result}
+
+  defp task_detail(%{"status" => "completed", "result" => result}) when is_map(result) do
+    if Map.get(result, "resultType", "complete") == "complete",
+      do: {:ok, %{"result" => result}},
+      else: {:error, :invalid_task_result}
+  end
+
+  defp task_detail(%{"status" => "failed", "error" => %{"code" => code, "message" => message}})
+       when is_integer(code) and is_binary(message),
+       do: {:ok, %{"error" => %{"code" => code}}}
+
+  defp task_detail(%{"status" => "input_required", "inputRequests" => input}) when is_map(input),
+    do: {:ok, %{"inputRequests" => input}}
+
+  defp task_detail(%{"status" => status}) when status in ["working", "cancelled"], do: {:ok, %{}}
+  defp task_detail(_), do: {:error, :invalid_task_result}
+
+  @doc false
+  def task_cancel_ack(%{"resultType" => "complete"} = result) do
+    if is_map(Map.get(result, "_meta", %{})) and Map.drop(result, ["resultType", "_meta"]) == %{},
+      do: :ok,
+      else: {:error, {:result_unconfirmed, :invalid_task_result}}
+  end
+
+  def task_cancel_ack(_), do: {:error, {:result_unconfirmed, :invalid_task_result}}
+
+  @doc false
+  def to_tool(spec, call_fun, execution_binding \\ :unbound, reconcile \\ nil)
+      when is_function(call_fun, 2) or is_function(call_fun, 3) do
     name = spec["name"]
     schema = Map.get(spec, "inputSchema", %{type: "object", properties: %{}})
     result_schema = spec["outputSchema"]
+    takes_ctx = is_function(call_fun, 3)
+
+    call =
+      if takes_ctx,
+        do: fn ctx, args -> call_fun.(name, ctx, args) end,
+        else: fn args -> call_fun.(name, args) end
 
     tool =
       Tool.new(
@@ -247,9 +332,10 @@ defmodule ExAgent.MCP.Protocol do
         description: spec["description"] || "MCP tool #{name}",
         parameters_json_schema: schema,
         result_schema: result_schema,
-        effect: tool_effect(spec),
-        takes_ctx: false,
-        call: fn args -> call_fun.(name, args) end
+        effect: if(takes_ctx, do: :write, else: tool_effect(spec)),
+        reconcile: reconcile,
+        takes_ctx: takes_ctx,
+        call: call
       )
 
     %{

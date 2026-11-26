@@ -658,6 +658,84 @@ The response header budget includes the names and values from each
 informational block plus three bytes for its status code, even without headers.
 Protocol switches (101) are rejected.
 
+## Call long-running MCP tools
+
+Enable `tasks: true` on the `2026-07-28` Streamable HTTP client to use
+the candidate [MCP Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).
+The client advertises Tasks on an eligible call if `server/discover` advertised
+support. The server chooses how to execute each `tools/call`. A server without
+the capability receives a synchronous call. A completed task returns its
+original tool result inside the `tasks/get` response.
+
+Direct `Client.call_tool/3` and imported tools in live runs poll within the
+original call deadline. Polling follows a suggested interval of at least 10 ms
+or defaults to 500 ms when the peer omits it. For work that can outlive that
+deadline, use `Client.start_tool/3` and retain the task handle in trusted host
+storage. This example assumes `client` is connected and the server offers
+the `render` tool.
+
+```elixir
+alias ExAgent.MCP.Client
+
+case Client.start_tool(client, "render", %{"asset" => "intro"}) do
+  {:task, %{"taskId" => task_id} = task} ->
+    {:pending, task_id, Map.get(task, "pollIntervalMs", 500)}
+
+  result ->
+    result
+end
+```
+
+After the suggested interval, use `Client.get_task(client, task_id)`. The
+host can use `Client.cancel_task(client, task_id)` to signal cancellation.
+Its `:ok` acknowledges that request. Observe a terminal status with a
+separate read when cancellation is part of recovering an effect.
+
+### Reconcile an MCP task in C7
+
+Give the client a trusted endpoint and principal
+[`continuation_binding`](recipes/mcp-continuation-binding.md). An imported
+Tasks tool is a write. A root C7 run stores the task ID in an external
+`DeferredCall` and pauses after the creation acknowledgement. The host can
+rediscover the tool on a replacement client for the same endpoint and
+principal. Read the deferral through `Continuation.pending/2` on the trusted
+Store. Use the call's identity and the discovered tool to perform one
+authorized status lookup. In this example, `actor` and `authorize` are the
+host's existing administrative identity and authorization callback.
+
+```elixir
+alias ExAgent.Continuation
+
+{:ok, items} = Continuation.pending(store, run_id)
+call = Enum.find(items, &match?(%Continuation.DeferredCall{tool_name: "render"}, &1))
+
+Continuation.reconcile_tool(store, call.id, call.deferral_id,
+  record_id: call.record_id,
+  revision: call.revision,
+  operation_id: call.operation_id,
+  actor: actor,
+  authorize: authorize,
+  tool: tool
+)
+```
+
+Use the returned `:continuation` with `ExAgent.resume/3` when the run is
+ready. When the status lookup returns `:execution_uncertain`, the deferral
+remains open. Consult the polling hint in `call.meta["poll_interval_ms"]`.
+Replay an acknowledged administrative operation with its original options
+to recover the CAS receipt. Polling and replay leave the original dispatch
+count at one. If the creation acknowledgement never reaches the journal,
+the effect stays uncertain. The extension assigns IDs at the remote server
+and provides no lookup by a client-selected idempotency key.
+
+Persisted workflow leaves and nested durable agents issue synchronous calls.
+Task subscriptions and task input exchange are outside the adapter. A task
+waiting for input, gone from the peer, or cut off during polling remains
+unconfirmed. Keep task IDs private. They appear in the trusted inbox and the
+`Mcp-Name` routing header on `tasks/get` and `tasks/cancel`. ExAgent spans
+omit this header. The host owns any HTTP telemetry. The built-in MCP server
+serves its existing synchronous tools.
+
 ## Rotate HTTP credentials
 
 Give the client a host-owned `:headers_provider` to read the current credential

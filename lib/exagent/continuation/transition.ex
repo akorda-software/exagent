@@ -924,6 +924,49 @@ defmodule ExAgent.Continuation.Transition do
   # deferral a cancellation or expiry left unconfirmed resolves its uncertainty
   # and the run keeps that close.
   defp reduce(r, "supply_result", p, now) do
+    supply_result(r, p, now, ~w(succeeded failed denied not_executed))
+  end
+
+  defp reduce(r, "fence_admission", p, _now) do
+    if Record.exact?(p, ~w(run_id)) and Record.text?(p["run_id"]) and
+         r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
+         Record.closed_effects?(r["execution"]) and p["run_id"] != r["execution"]["run_id"] do
+      {:ok,
+       put_in(r, ["execution", "progress", "admission_fence"], %{
+         "version" => 1,
+         "run_id" => p["run_id"]
+       })}
+    else
+      {:error, :invalid_transition}
+    end
+  end
+
+  defp reduce(r, "reset_snapshot", p, _now) do
+    if Record.exact?(p, ~w(snapshot)) and
+         r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
+         Record.closed_effects?(r["execution"]) and is_map(p["snapshot"]) and
+         p["snapshot"]["message_history"] == "[]" and
+         p["snapshot"]["revision"] === r["snapshot"]["revision"] + 1 do
+      {:ok, Map.put(r, "snapshot", p["snapshot"])}
+    else
+      {:error, :invalid_transition}
+    end
+  end
+
+  defp reduce(r, "delete", p, _now) do
+    if Record.exact?(p, ~w(before)) and Record.timestamp?(p["before"]) and
+         r["updated_at"] < p["before"] and
+         r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
+         Record.closed_effects?(r["execution"]) and
+         not Retry.retention_blocked?(r["execution"]),
+       do: {:ok, :delete},
+       else: {:error, :active_or_retained}
+  end
+
+  defp reduce(r, "cancel", p, _now), do: cancel(r, p, nil)
+  defp reduce(_, _, _, _), do: {:error, :invalid_transition}
+
+  defp supply_result(r, p, now, statuses) do
     e = r["execution"]
     effect = e["effects"][p["effect_id"]]
 
@@ -940,7 +983,7 @@ defmodule ExAgent.Continuation.Transition do
            Record.outcome?(p["outcome"]) and Outcome.supplied?(p["outcome"]["data"]) and
              not Map.has_key?(p["outcome"]["data"], "supplied_revision") and
              p["outcome"]["data"]["deferred_hash"] === p["deferred_hash"] and
-             p["outcome"]["status"] in ~w(succeeded failed denied not_executed),
+             p["outcome"]["status"] in statuses,
          true <-
            is_binary(p["result"]) and
              Outcome.hash(p["result"]) == {:ok, p["outcome"]["data"]["result_hash"]},
@@ -986,49 +1029,28 @@ defmodule ExAgent.Continuation.Transition do
     end
   end
 
-  defp reduce(r, "fence_admission", p, _now) do
-    if Record.exact?(p, ~w(run_id)) and Record.text?(p["run_id"]) and
-         r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
-         Record.closed_effects?(r["execution"]) and p["run_id"] != r["execution"]["run_id"] do
-      {:ok,
-       put_in(r, ["execution", "progress", "admission_fence"], %{
-         "version" => 1,
-         "run_id" => p["run_id"]
-       })}
+  defp reconcile_tool(r, %{"deferred_hash" => hash} = p, now) do
+    with true <- Record.exact?(p, ~w(binding result deferred_hash)) and Outcome.hash?(hash),
+         {:ok, _intent, part} <- ToolRecovery.checked_part(r, p["binding"], p["result"], hash),
+         {:ok, outcome} <- Outcome.supplied(part, hash) do
+      supplied = %{
+        "effect_id" => p["binding"]["effect_id"],
+        "deferred_hash" => hash,
+        "outcome" => outcome,
+        "result" => p["result"]
+      }
+
+      supply_result(r, supplied, now, ~w(succeeded tool_error failed denied not_executed))
     else
-      {:error, :invalid_transition}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_reconciliation}
     end
   end
-
-  defp reduce(r, "reset_snapshot", p, _now) do
-    if Record.exact?(p, ~w(snapshot)) and
-         r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
-         Record.closed_effects?(r["execution"]) and is_map(p["snapshot"]) and
-         p["snapshot"]["message_history"] == "[]" and
-         p["snapshot"]["revision"] === r["snapshot"]["revision"] + 1 do
-      {:ok, Map.put(r, "snapshot", p["snapshot"])}
-    else
-      {:error, :invalid_transition}
-    end
-  end
-
-  defp reduce(r, "delete", p, _now) do
-    if Record.exact?(p, ~w(before)) and Record.timestamp?(p["before"]) and
-         r["updated_at"] < p["before"] and
-         r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
-         Record.closed_effects?(r["execution"]) and
-         not Retry.retention_blocked?(r["execution"]),
-       do: {:ok, :delete},
-       else: {:error, :active_or_retained}
-  end
-
-  defp reduce(r, "cancel", p, _now), do: cancel(r, p, nil)
-  defp reduce(_, _, _, _), do: {:error, :invalid_transition}
 
   defp reconcile_tool(r, p, now) do
     with true <- Record.exact?(p, ~w(binding result)),
          id = p["binding"]["effect_id"],
-         {:ok, intent, part} <- ToolRecovery.checked_part(r, p["binding"], p["result"]) do
+         {:ok, intent, part} <- ToolRecovery.checked_part(r, p["binding"], p["result"], nil) do
       target = %{
         "run_id" => intent["payload"]["run_id"],
         "request_id" => intent["payload"]["model_request_id"],

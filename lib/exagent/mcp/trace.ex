@@ -9,7 +9,7 @@ defmodule ExAgent.MCP.Trace do
             [:otel_tracer, :otel_span, :otel_propagator_trace_context, :opentelemetry]}
   @methods ~w(initialize server/discover ping tools/list tools/call resources/list
               resources/templates/list resources/read prompts/list prompts/get
-              notifications/initialized notifications/cancelled)
+              tasks/get tasks/cancel notifications/initialized notifications/cancelled)
   @invalid_requests [-32700, -32600, -32601, -32602, -32002]
 
   def capture, do: OTel.capture_context()

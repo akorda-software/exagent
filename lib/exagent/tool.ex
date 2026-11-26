@@ -150,8 +150,15 @@ defmodule ExAgent.Tool do
   `ExAgent.Continuation.reconcile/5`. Use `:not_executed` only when the
   service certifies that the write did not run. Use `:unknown` when the
   service cannot establish its outcome.
+
+  An arity-two lookup receives the key and the stored metadata of an external
+  deferral. For a successful multimodal result, its data can be
+  `ExAgent.Tool.Content`. The runtime only calls this form after the deferral
+  has been recorded.
   """
-  @type reconciler :: (String.t() -> {:confirmed, map()} | :not_executed | :unknown)
+  @type reconciler ::
+          (String.t() -> {:confirmed, map()} | :not_executed | :unknown)
+          | (String.t(), map() -> {:confirmed, map()} | :not_executed | :unknown)
 
   defstruct name: nil,
             description: nil,
@@ -379,7 +386,8 @@ defmodule ExAgent.Tool do
 
   def validate_execution(%__MODULE__{effect: effect, reconcile: reconcile, takes_ctx: takes_ctx})
       when not is_nil(reconcile) and
-             (effect != :write or not is_function(reconcile, 1) or takes_ctx !== true),
+             (effect != :write or takes_ctx !== true or
+                (not is_function(reconcile, 1) and not is_function(reconcile, 2))),
       do: {:error, :reconcile}
 
   def validate_execution(%__MODULE__{timeout: timeout})
@@ -455,7 +463,7 @@ defmodule ExAgent.Tool do
         ExAgent.Options.invalid!(
           "Tool",
           :reconcile,
-          "nil or an arity-one lookup for a write that takes context"
+          "nil or an arity-one or arity-two lookup for a write that takes context"
         )
 
       {:error, :reservation_cents} ->

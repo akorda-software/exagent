@@ -81,6 +81,8 @@ defmodule ExAgent.MCP.Client do
   @default_timeout 5_000
   @default_max_pending 128
   @default_max_frame_bytes 8_388_608
+  @default_task_poll_interval 500
+  @task_methods ~w(tasks/get tasks/cancel)
   @stdio_unix_env ~w(HOME LANG LC_ALL LC_CTYPE LOGNAME PATH SHELL TERM TMPDIR USER)c
   @stdio_windows_env ~w(
     APPDATA COMSPEC HOMEDRIVE HOMEPATH LOCALAPPDATA PATH PATHEXT PROCESSOR_ARCHITECTURE
@@ -113,6 +115,7 @@ defmodule ExAgent.MCP.Client do
             trace?: false,
             # Negotiated MCP revision once initialize or discovery succeeds.
             protocol_version: nil,
+            tasks?: false,
             closing: false
 
   @type t :: GenServer.server()
@@ -141,6 +144,9 @@ defmodule ExAgent.MCP.Client do
       Accepts integers in `1..4_294_967_295`. A timed-out tool call can have effects.
     * `:control_timeout` — Streamable HTTP timeout in ms for control messages and
       session deletion (default `1000`). Accepts the same range as `:timeout`.
+    * `:tasks` — opt in to the candidate MCP Tasks extension (default `false`).
+      With the `2026-07-28` HTTP profile, the client checks server discovery before
+      advertising Tasks on a tool call. Other peers receive the ordinary call.
     * `:max_pending` — maximum concurrent pending requests (default `128`).
     * `:image_tools` — names of tools whose successful MCP ImageContent should
       reach the model. Discovery declares them multimodal. Defaults to `[]`.
@@ -226,9 +232,9 @@ defmodule ExAgent.MCP.Client do
   requests and sends the per-request metadata and routing headers. The modern
   profile supports complete results and receives request-scoped SSE. RPC
   requests originate with the client. A server request on SSE ends the
-  exchange with `:unexpected_server_request`. If a peer returns another result
-  type to a tool call, the client reports an unconfirmed result and sends no
-  further request for the operation.
+  exchange with `:unexpected_server_request`. A negotiated Tasks response is
+  followed by task-ID lookups. Other intermediate result types leave the tool
+  outcome unconfirmed.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -368,6 +374,7 @@ defmodule ExAgent.MCP.Client do
     do: "the name of an application-owned Finch pool, without :headers_provider"
 
   defp expectation(:protocol_version), do: ~s("2025-06-18" or "2026-07-28")
+  defp expectation(:tasks), do: "a boolean"
 
   defp expectation(:headers),
     do:
@@ -520,6 +527,10 @@ defmodule ExAgent.MCP.Client do
   `{:tool_error, text}`. Use a callback from `tools/1` for a map validated
   against the discovered tool's object result schema.
 
+  With negotiated Tasks, this call polls by ID until the result is ready or
+  the original request deadline elapses. Use `start_tool/3` to obtain the
+  handle for work that can outlive that deadline.
+
   A missing client returns `{:error, :unavailable}`. If the client exits after
   dispatch without replying, the result is `{:error, :result_unconfirmed}`.
   If a transport or protocol cause is known, the result is
@@ -561,23 +572,84 @@ defmodule ExAgent.MCP.Client do
           | {:tool_error, String.t()}
           | {:error, term()}
   def call_tool(client, name, arguments) do
+    client |> dispatch_tool(name, arguments) |> await_tool() |> tool_receipt()
+  end
+
+  @doc """
+  Dispatch a tool and return its ordinary result or `{:task, task}`.
+
+  **Stability — Candidate.** When both peers opt into Tasks, the server may
+  return a task with a server-generated `"taskId"` and a suggested
+  `"pollIntervalMs"`. Keep the handle in trusted host storage to follow it
+  with `get_task/2` or signal cancellation with `cancel_task/2`.
+  """
+  @spec start_tool(GenServer.server(), String.t(), map()) ::
+          {:task, map()}
+          | {:ok, String.t()}
+          | {:content, [map()]}
+          | {:tool_error, String.t()}
+          | {:error, term()}
+  def start_tool(client, name, arguments) do
+    case dispatch_tool(client, name, arguments) do
+      {:remote_task, _, task, _, _} -> {:task, task}
+      reply -> tool_receipt(reply)
+    end
+  end
+
+  @doc """
+  Read an existing task by ID through the negotiated Tasks extension.
+
+  **Stability — Candidate.** The returned map has `"status"` and includes
+  `"result"` for a completed task or the JSON-RPC error code for a failed one.
+  It is for the trusted host. A lookup error leaves the original tool outcome
+  unconfirmed. Honor the server's `"pollIntervalMs"` between reads.
+  """
+  @spec get_task(GenServer.server(), String.t()) :: {:ok, map()} | {:error, term()}
+  def get_task(client, id), do: get_task(client, id, nil)
+
+  @doc """
+  Signal cancellation of an existing task by ID.
+
+  **Stability — Candidate.** `:ok` acknowledges the request. The remote task
+  may still be working or may complete. Use `get_task/2` to observe its state.
+  """
+  @spec cancel_task(GenServer.server(), String.t()) :: :ok | {:error, term()}
+  def cancel_task(client, id) do
+    with {:ok, result} <- task_request(client, "tasks/cancel", id, nil),
+         do: Protocol.task_cancel_ack(result)
+  end
+
+  defp get_task(client, id, deadline) do
+    with {:ok, result} <- task_request(client, "tasks/get", id, deadline),
+         do: Protocol.task_state(result, id)
+  end
+
+  defp task_request(client, method, id, deadline) do
+    if Protocol.task_id?(id) do
+      request = {:task_request, method, id, deadline, Trace.capture()}
+      ServerCall.call(client, request, :infinity, :result_unconfirmed)
+    else
+      {:error, :invalid_request}
+    end
+  end
+
+  defp dispatch_tool(client, name, arguments) do
     case request_tool(client, {:call_tool, name, arguments}) do
       {:discover_routing, owner} ->
         case call_routed_tool(owner, name, arguments, :route) do
           :catalogue_stale -> call_routed_tool(owner, name, arguments, :refresh_route)
           reply -> reply
         end
-        |> tool_receipt()
 
       reply ->
-        tool_receipt(reply)
+        reply
     end
   end
 
   defp call_routed_tool(client, name, arguments, mode) do
     with {:ok, schemas, revision} <- tool_catalogue(client, &routing_schema/2, mode),
          {:ok, routing} <- call_routing(schemas, name) do
-      request_tool(client, {:call_known_tool, name, arguments, routing, nil, revision})
+      request_tool(client, {:call_known_tool, name, arguments, routing, nil, revision, true})
     end
   end
 
@@ -980,24 +1052,42 @@ defmodule ExAgent.MCP.Client do
   end
 
   def handle_call(
-        {{:call_known_tool, name, arguments, routing, validator, scope}, trace},
+        {{:call_known_tool, name, arguments, routing, validator, scope, tasks?}, trace},
         from,
         %{ready: true, http: http} = state
       )
       when not is_nil(http) do
     if http_tool_args?(name, arguments) do
-      call_http(state, from, trace, name, arguments, routing, validator, scope)
+      call_http(state, from, trace, name, arguments, routing, validator, scope, tasks?)
     else
       {:reply, {:error, :invalid_request}, state}
     end
   end
 
   def handle_call(
-        {{:call_known_tool, name, arguments, _routing, validator, nil}, trace},
+        {{:call_known_tool, name, arguments, _routing, validator, nil, _tasks?}, trace},
         from,
         %{ready: true, http: nil} = state
       ) do
     call_stdio(state, from, trace, name, arguments, validator)
+  end
+
+  def handle_call({:task_request, method, id, deadline, trace}, from, %{ready: true} = state)
+      when method in @task_methods do
+    cond do
+      not state.tasks? ->
+        {:reply, {:error, :mcp_tasks_unavailable}, state}
+
+      deadline && deadline <= HTTP.now() ->
+        {:reply, {:error, :timeout}, state}
+
+      true ->
+        {:noreply,
+         http_request(state, method, %{"taskId" => id}, from, trace,
+           tasks: true,
+           deadline: deadline
+         )}
+    end
   end
 
   def handle_call(_call, _from, %__MODULE__{ready: false} = state),
@@ -1128,14 +1218,15 @@ defmodule ExAgent.MCP.Client do
     {:noreply, stdio_request(state, "tools/call", params, from, trace, validator: validator)}
   end
 
-  defp call_http(state, from, trace, name, arguments, routing, validator, scope) do
+  defp call_http(state, from, trace, name, arguments, routing, validator, scope, tasks? \\ false) do
     params = %{"name" => name, "arguments" => arguments}
 
     {:noreply,
      http_request(state, "tools/call", params, from, trace,
        routing: routing,
        validator: validator,
-       route_scope: scope
+       route_scope: scope,
+       tasks: tasks?
      )}
   end
 
@@ -1584,6 +1675,7 @@ defmodule ExAgent.MCP.Client do
       binding: state.execution_binding,
       image_tools: state.image_tools,
       modern?: state.protocol_version == Modern.version(),
+      tasks?: state.tasks?,
       trace:
         if(state.trace?, do: {state.protocol_version, if(state.http, do: :http, else: :stdio)})
     }
@@ -1617,6 +1709,17 @@ defmodule ExAgent.MCP.Client do
 
   defp map_tools_reply(reply, _state, _request), do: reply
 
+  defp tools_call_reply(
+         {:ok, %{"resultType" => "task"} = result},
+         %{tasks?: true} = request,
+         true
+       ) do
+    with {:ok, task} <- Protocol.created_task(result) do
+      projection = {request.image?, request.result_validator}
+      {:remote_task, self(), task, request.deadline, projection}
+    end
+  end
+
   defp tools_call_reply({:ok, result}, request, modern?),
     do: Protocol.project_tool_result(result, request.image?, modern?, request.result_validator)
 
@@ -1626,8 +1729,9 @@ defmodule ExAgent.MCP.Client do
        when reason in [:invalid_jsonrpc, :duplicate_json_key],
        do: {:error, {:result_unconfirmed, reason}}
 
-  defp unconfirmed_result({:error, :invalid_tool_result = reason}, _state),
-    do: {:error, {:result_unconfirmed, reason}}
+  defp unconfirmed_result({:error, reason}, _state)
+       when reason in [:invalid_tool_result, :invalid_task_result],
+       do: {:error, {:result_unconfirmed, reason}}
 
   defp unconfirmed_result({:error, {:send_failed, _} = reason}, _state),
     do: {:error, {:result_unconfirmed, reason}}
@@ -1681,6 +1785,38 @@ defmodule ExAgent.MCP.Client do
   defp result_validator(%{"outputSchema" => _}, _), do: {:error, :invalid_tools}
   defp result_validator(_, _), do: {:ok, nil}
 
+  defp build_tool(spec, %{tasks?: true} = discovery, routing, validator, image?) do
+    %{client: client, trace: trace, binding: binding} = discovery
+    spec = if validator, do: spec, else: Map.delete(spec, "outputSchema")
+
+    call = fn name, ctx, args ->
+      call_discovered_tool(client, name, args, routing, validator, trace, task_mode(ctx))
+    end
+
+    reconcile = fn _key, %{"task_id" => id} ->
+      reconcile_task_result(client, id, {image?, validator})
+    end
+
+    tool = Protocol.to_tool(spec, call, binding, reconcile)
+
+    cond do
+      validator ->
+        schema = tool.result_schema
+
+        %{
+          tool
+          | execution_binding: Binding.with_output_schema(binding, schema),
+            prepared_result_validator: {schema, validator}
+        }
+
+      image? ->
+        %{tool | result_mode: :multimodal}
+
+      true ->
+        tool
+    end
+  end
+
   defp build_tool(spec, discovery, routing, validator, image?) do
     %{client: client, trace: trace} = discovery
     legacy_spec = Map.delete(spec, "outputSchema")
@@ -1705,9 +1841,21 @@ defmodule ExAgent.MCP.Client do
     end
   end
 
-  defp call_discovered_tool(client, name, args, routing, validator, trace) do
+  defp task_mode(%{continuation: nil}), do: :wait
+
+  # Workflow leaves and delegated runs have a parent. Only the durable
+  # agent root can pause on an external deferral.
+  defp task_mode(%{parent_run_id: nil}), do: :defer
+  defp task_mode(_), do: :sync
+
+  defp call_discovered_tool(client, name, args, routing, validator, trace, mode \\ :sync) do
     Trace.tool_call(trace, name, fn span ->
-      request_tool(client, {:call_known_tool, name, args, routing, validator, nil}, span)
+      client
+      |> request_tool(
+        {:call_known_tool, name, args, routing, validator, nil, mode != :sync},
+        span
+      )
+      |> complete_tool(mode)
     end)
     |> tool_receipt()
     |> case do
@@ -1717,6 +1865,96 @@ defmodule ExAgent.MCP.Client do
       reply -> reply
     end
   end
+
+  defp complete_tool({:remote_task, _, task, _, _}, :defer) do
+    {:defer, %{"task_id" => task["taskId"], "poll_interval_ms" => poll_interval(task)}}
+  end
+
+  defp complete_tool(reply, _mode), do: await_tool(reply)
+
+  defp await_tool({:remote_task, client, task, deadline, projection}),
+    do: poll_task(client, task, deadline, projection)
+
+  defp await_tool(reply), do: reply
+
+  defp poll_task(client, task, deadline, projection) do
+    delay = if task["status"] == "working", do: poll_interval(task), else: 0
+
+    if delay >= deadline - HTTP.now() do
+      {:error, {:result_unconfirmed, :timeout}}
+    else
+      if delay > 0, do: Process.sleep(delay)
+
+      case get_task(client, task["taskId"], deadline) do
+        {:ok, %{"status" => "working"} = next} ->
+          poll_task(client, next, deadline, projection)
+
+        {:ok, %{"status" => "input_required"}} ->
+          {:error, {:result_unconfirmed, :mcp_task_input_required}}
+
+        {:ok, terminal} ->
+          task_result(terminal, projection)
+
+        {:error, {:result_unconfirmed, _}} = error ->
+          error
+
+        {:error, reason} ->
+          {:error, {:result_unconfirmed, reason}}
+      end
+    end
+  end
+
+  defp poll_interval(task),
+    do: max(Map.get(task, "pollIntervalMs", @default_task_poll_interval), 10)
+
+  defp task_result(%{"status" => "completed", "result" => result}, {image?, validator}) do
+    case result
+         |> Protocol.project_tool_result(image?, true, validator)
+         |> Protocol.validate_tool_result() do
+      {:error, reason} -> {:error, {:result_unconfirmed, reason}}
+      reply -> reply
+    end
+  end
+
+  defp task_result(%{"status" => "failed", "error" => %{"code" => code}}, _) do
+    if code in [Modern.unconfirmed_effect_code(), Protocol.unconfirmed_effect_code()],
+      do: {:error, :result_unconfirmed},
+      else: {:error, {:jsonrpc_error, code}}
+  end
+
+  defp task_result(%{"status" => "cancelled"}, _), do: {:error, :mcp_task_cancelled}
+
+  defp reconcile_task_result(client, id, projection) do
+    with {:ok, %{"status" => status} = task} when status in ["completed", "failed", "cancelled"] <-
+           get_task(client, id) do
+      case task_result(task, projection) do
+        {:ok, value} ->
+          confirmed_task("succeeded", value)
+
+        {:content, parts} ->
+          confirmed_task("succeeded", %Tool.Content{parts: parts})
+
+        {:tool_error, text} ->
+          confirmed_task("tool_error", text)
+
+        {:tool_result_schema_error, _} ->
+          confirmed_task("tool_error", Tool.Result.schema_error())
+
+        {:error, {:jsonrpc_error, _}} ->
+          confirmed_task("failed", "The remote MCP task failed.")
+
+        {:error, :mcp_task_cancelled} ->
+          confirmed_task("failed", "The remote MCP task was cancelled.")
+
+        _ ->
+          :unknown
+      end
+    else
+      _ -> :unknown
+    end
+  end
+
+  defp confirmed_task(status, data), do: {:confirmed, %{"status" => status, "data" => data}}
 
   defp fail_all(state, reason) do
     state = %{state | ready: false, buffer: "", catalogue_cache: %CatalogueCache{}}
@@ -1734,11 +1972,15 @@ defmodule ExAgent.MCP.Client do
     else
       id = state.id
       timeout = if method == :delete, do: state.http.control_timeout, else: state.timeout
-      deadline = HTTP.now() + timeout
+      now = HTTP.now()
+      deadline = min(now + timeout, contract[:deadline] || now + timeout)
+      tasks? = state.tasks? and contract[:tasks] == true
       trace = if state.trace?, do: trace
 
       config =
-        state.http |> HTTP.request_config(state.execution_binding) |> Map.put(:trace, trace)
+        state.http
+        |> HTTP.request_config(state.execution_binding)
+        |> Map.merge(%{trace: trace, tasks?: tasks?})
 
       config =
         if method in ["tools/list", "tools/call"] do
@@ -1764,7 +2006,7 @@ defmodule ExAgent.MCP.Client do
 
       {worker, worker_monitor} = HTTP.spawn_request(self(), state.generation, id, deadline, fun)
       monitor = Process.monitor(elem(from, 0))
-      timer = :erlang.start_timer(timeout, self(), {:request_timeout, id})
+      timer = :erlang.start_timer(max(1, deadline - now), self(), {:request_timeout, id})
 
       pending = %{
         from: from,
@@ -1774,6 +2016,7 @@ defmodule ExAgent.MCP.Client do
         catalogue_mode: contract[:catalogue],
         catalogue_revision: nil,
         route_scope: contract[:route_scope],
+        tasks?: tasks?,
         timer: timer,
         monitor: monitor,
         worker: worker,
@@ -1817,8 +2060,16 @@ defmodule ExAgent.MCP.Client do
   defp http_result(state, id, {:ok, result, session}) do
     case state.pending[id].method do
       :initialize ->
+        tasks? = state.http.tasks and Protocol.tasks_advertised?(result)
+
         finish_pending(
-          %{state | ready: true, session: session, protocol_version: state.http.protocol_version},
+          %{
+            state
+            | ready: true,
+              session: session,
+              protocol_version: state.http.protocol_version,
+              tasks?: state.http.protocol_version == Modern.version() and tasks?
+          },
           id,
           :ok
         )
@@ -1829,7 +2080,7 @@ defmodule ExAgent.MCP.Client do
       "tools/list" ->
         finish_pending(state, id, HTTPMessage.tools(result, state.http.max_tools))
 
-      "tools/call" ->
+      _method ->
         finish_pending(state, id, {:ok, result})
     end
   end

@@ -23,7 +23,7 @@ defmodule ExAgent.MCP.Routing do
   def outgoing(method, params, version, declarations) do
     with {:ok, mirrored} <- parameters(declarations, Map.get(params, "arguments", %{})) do
       name =
-        case name_key(method) do
+        case outgoing_name_key(method) do
           nil -> []
           key -> [{@name, encode(Map.fetch!(params, key))}]
         end
@@ -66,6 +66,9 @@ defmodule ExAgent.MCP.Routing do
          do: true,
          else: (_ -> false)
   end
+
+  defp outgoing_name_key(method) when method in ["tasks/get", "tasks/cancel"], do: "taskId"
+  defp outgoing_name_key(method), do: name_key(method)
 
   defp name_key(method) when method in ["tools/call", "prompts/get"], do: "name"
   defp name_key("resources/read"), do: "uri"

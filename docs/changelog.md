@@ -278,6 +278,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   authenticating the peer. Propagation excludes baggage.
   [Migration](guides/migration.md#rotate-mcp-credentials-and-propagate-trace-context)
 
+- MCP clients can opt into the candidate Tasks extension with `tasks: true`
+  on HTTP `2026-07-28`. The peer can complete the original call or return a
+  task handle. A live agent polls within the call deadline. A root C7 run
+  stores the acknowledged ID in its deferral and reconciles it through the
+  tool's read-only lookup before resuming. `Client.start_tool/3`,
+  `get_task/2` and `cancel_task/2` expose the handle to the host.
+  An arity-two `Tool.reconcile` receives the stored external deferral metadata.
+  A lost creation acknowledgement remains uncertain. Enable Tasks for new runs
+  and restore existing runs with their original tool discovery profile.
+  [Migration](guides/migration.md#opt-in-to-mcp-tasks)
+
 - MCP clients cache bounded tool catalogues when every page advertises a
   positive TTL and matching cache scope. Direct July HTTP calls reuse
   routing declarations in the same session and credential context. Credential
