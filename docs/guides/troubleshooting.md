@@ -46,6 +46,9 @@ descriptor. Apply the DDL for
 configuration, [segments](migration.md#optional-postgresql-segments).
 When enabling segments across replicas, run the round-trip check in the
 [migration guide](migration.md#optional-postgresql-segments).
+For C7, add `"--check-run-headers"` after the header backfill. This read-only
+check compares run headers with their journals across the configured table.
+[Run header migration](migration.md#postgresql-continuation-run-headers)
 No model requests are made. Credential checks inspect environment presence.
 
 For CI, compile the consumer first and run `mix exagent.doctor --json`.

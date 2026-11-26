@@ -438,14 +438,20 @@ defmodule ExAgent.Store.HeadersTest do
 
                TestRepo.query!(insert, ["agent:" <> key, old])
 
-               assert {:ok, _} =
-                        Store.transition(
-                          scope,
-                          :agent,
-                          "record",
-                          :absent,
-                          ContinuationFixtures.create("record")
-                        )
+               record_key = {"older", :agent, "record"}
+
+               {:ok, %{record: record}} =
+                 ExAgent.Continuation.Transition.apply(
+                   nil,
+                   record_key,
+                   :absent,
+                   ContinuationFixtures.create("record"),
+                   1_000
+                 )
+
+               {:ok, {:agent, physical_id}} = ExAgent.Continuation.Record.key(record_key)
+               {:ok, bytes} = ExAgent.Continuation.Record.encode(record, record_key)
+               TestRepo.query!(insert, ["agent:" <> physical_id, bytes])
 
                assert :ok = Store.Postgres.migrate(TestRepo, table)
                assert :ok = Store.Postgres.migrate(TestRepo, table)

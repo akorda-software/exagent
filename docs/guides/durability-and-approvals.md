@@ -490,12 +490,33 @@ mismatched cursor returns `{:error, :invalid_scan}`.
 
 PostgreSQL applies the limit within the namespace in physical key order.
 Standalone snapshots and status filtering can produce an empty page with
-a next cursor. Matching records go through identity and record validation.
+a next cursor. ETS and PostgreSQL read the versioned header committed at
+each C7 revision. The LiveDashboard run list uses the same page. On
+PostgreSQL apply Store migration 4 and rebuild existing headers before
+listing runs. A page reports `:run_header_missing` if one of its records
+still needs its header. [Run header migration](migration.md#postgresql-continuation-run-headers)
+
+In private PostgreSQL 17.4, a page of 16 from 48 runs with 128 KiB of
+snapshot payload per run returned the following. Both paths used the same
+key range and one lookahead row. Latency is end-to-end p95 over 40 warm
+pages per path. Bytes count the selected result fields.
+
+| Layout | Bytes per page, journal → header | p95 ms, journal → header | Shared buffer hits, journal → header |
+|---|---:|---:|---:|
+| Inline | 2,254,608 → 2,618 | 67.269 → 1.642 | 338 → 2 |
+| Segmented v3 | 2,255,152 → 2,601 | 95.618 → 1.939 | 1,190 → 40 |
+
+The buffer counts come from a warm `EXPLAIN (ANALYZE, BUFFERS, SERIALIZE BINARY)`
+page and include result serialization. From a source checkout, reproduce
+against a disposable PostgreSQL 17+ on loopback with
+`EXAGENT_OFFLINE=1 MIX_ENV=test EXAGENT_PG_PORT=<port> mix run test/support/continuation_header_probe.exs`.
 
 Multiple operators can discover the same work. After selecting an ID, load
 fresh requests with `pending/2` or inspect `get/2` for the current
 recovery evidence. Use `get(store, id, diagnostics: true)` to include the
 raw stored body under `:record`. `Server.continuation/2` has the same option.
+Point reads, decisions and restoration validate the journal. Use Doctor's
+explicit `--check-run-headers` to verify the projection against stored journals.
 Use `:executing` to find claimed records with an unresolved
 intent or an admitted host callback whose outcome is unconfirmed. This includes
 Flow selection and merge and durable tool preparation and wrapping. The status

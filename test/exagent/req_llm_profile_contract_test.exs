@@ -498,7 +498,7 @@ defmodule ExAgent.ReqLLMProfileContractTest do
     # Rewrite the stored binding to the bytes 2.3.0 wrote for this configuration.
     key = {"contract", :agent, "conversation"}
     {:ok, physical} = Continuation.Record.key(key)
-    [{^physical, bytes}] = :ets.lookup(table, physical)
+    bytes = :ets.lookup_element(table, physical, 2)
     {:ok, record} = Continuation.Record.decode(bytes, key)
     path = ["execution", "progress", "runtime", "model_binding"]
 

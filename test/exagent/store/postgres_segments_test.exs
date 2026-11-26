@@ -193,6 +193,13 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
       end
 
     migrate(c, :up)
+    {Store.Postgres, config} = c.segmented
+    assert {:error, :run_header_missing} = Continuation.list_runs(segmented)
+    assert {:error, :run_header_missing} = Store.Postgres.verify_run_headers(config)
+    assert :ok = Store.Postgres.rebuild_run_headers(config)
+    assert :ok = Store.Postgres.verify_run_headers(config)
+    assert {:ok, %{items: items, cursor: nil}} = Continuation.list_runs(segmented)
+    assert Enum.sort(Enum.map(items, & &1.id)) == Enum.sort(Published.ids())
 
     for {id, bytes, record} <- records do
       assert [[^bytes, nil]] =
@@ -201,6 +208,9 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
                ]).rows
 
       assert {:ok, ^record} = Store.load_record(segmented, :agent, id)
+      assert {:ok, detail} = Continuation.get(segmented, id)
+      summary = Enum.find(items, &(&1.id == id))
+      assert Map.take(detail, Map.keys(summary)) == summary
     end
 
     {"tree", _, original} = List.keyfind(records, "tree", 0)
@@ -250,11 +260,74 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
 
     {agent, config} = Published.tree(self(), segmented)
 
+    # Simulate the approved v3 candidate with only its original journal.
+    sql("UPDATE #{c.table} SET continuation_header = NULL WHERE key = $1", [
+      key(namespace, :agent, "tree")
+    ])
+
+    assert {:error, :run_header_missing} = Continuation.list_runs(segmented)
+
     assert {:ok, %{status: :succeeded, output: "root done"}} =
              ExAgent.resume(agent, ref, continuation: %{config | durability: :durable})
 
     assert_received {:effect, "child-effect"}
     refute_received {:effect, "sibling"}
+    assert {:ok, %{items: items}} = Continuation.list_runs(segmented, status: :completed)
+    assert Enum.any?(items, &(&1.id == "tree"))
+  end
+
+  test "a v3 manifest regains a verifiable header without rewriting the journal", c do
+    migrate(c, :up)
+    {Store.Postgres, config} = c.segmented
+    {namespace, kind, id} = Fixture.key()
+    physical = key(namespace, kind, id)
+    store = Store.scoped(c.segmented, namespace)
+
+    create =
+      put_in(Fixture.create(), ["payload", "snapshot", "metadata"], %{
+        "body" => String.duplicate("contained ☃ ", 2_000)
+      })
+
+    assert {:ok, %{record: record}} = Store.transition(store, kind, id, :absent, create)
+    body_fields = "data, segment_refs, segment_digest, updated_at"
+    root = fn -> sql("SELECT #{body_fields} FROM #{c.table} WHERE key = $1", [physical]).rows end
+    before = root.()
+    fragments = fragments(c, physical)
+    assert length(fragments) > 1
+
+    for statement <- Store.Postgres.migration_sql(:down, version: 4, table: c.table),
+        do: sql(statement)
+
+    assert {:ok, ^record} = Store.load_record(store, kind, id)
+
+    assert {:error, %Postgrex.Error{postgres: %{code: :undefined_column}}} =
+             Continuation.list_runs(store)
+
+    for statement <- Store.Postgres.migration_sql(:up, version: 4, table: c.table),
+        do: sql(statement)
+
+    assert {:error, :run_header_missing} = Continuation.list_runs(store)
+    assert {:error, :run_header_missing} = Store.Postgres.verify_run_headers(config)
+    assert :ok = Store.Postgres.rebuild_run_headers(config)
+    assert :ok = Store.Postgres.verify_run_headers(config)
+    assert :ok = Store.Postgres.rebuild_run_headers(config)
+    assert root.() == before
+    assert fragments(c, physical) === fragments
+
+    assert {:ok, %{items: [%{id: ^id, status: :ready, revision: 1}] = headers}} =
+             Continuation.list_runs(store)
+
+    # A direct fragment edit is outside Store CAS. The list still reads only
+    # the header. Journal reads and verification check the fragment digest.
+    [[fragment, _, body] | _] = fragments
+    sql("UPDATE #{c.table} SET data = $2 WHERE key = $1", [fragment, body <> " "])
+    assert {:ok, %{items: ^headers}} = Continuation.list_runs(store)
+    assert {:error, :invalid_record} = Continuation.get(store, id)
+    assert {:error, :invalid_record} = Store.Postgres.verify_run_headers(config)
+    assert {:error, :invalid_record} = Store.Postgres.rebuild_run_headers(config)
+    sql("UPDATE #{c.table} SET data = $2 WHERE key = $1", [fragment, body])
+    assert :ok = Store.Postgres.verify_run_headers(config)
+    assert {:ok, ^record} = Store.load_record(store, kind, id)
   end
 
   test "snapshot successors reuse image fragments and prune only their own scope", c do
@@ -551,6 +624,9 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     assert {:ok, ^claimed} = Store.load_record(store, kind, id)
     assert fragments(c, physical) === before
 
+    assert {:ok, %{items: [%{id: ^id, status: :claimed, revision: 2}]}} =
+             Continuation.list_runs(store)
+
     assert {:ok, %{items: [%{id: ^id, outcome: {:error, :active_or_retained}}]}} =
              Continuation.prune_page(store, claimed["updated_at"] + 1, "host")
 
@@ -564,6 +640,7 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
 
     assert [] = fragments(c, physical)
     assert {:error, :not_found} = Store.load_record(store, kind, id)
+    assert {:ok, %{items: [], cursor: nil}} = Continuation.list_runs(store)
   end
 
   test "a job whose final CAS committed before losing the acknowledgment runs its tool once", c do

@@ -63,24 +63,22 @@ if Code.ensure_loaded?(Igniter) do
 
       i =
         if repo do
-          i =
-            Ecto.gen_migration(i, repo, "add_exagent",
+          migrations = [
+            {1, "add_exagent"},
+            {2, "add_exagent_snapshot_headers"},
+            {4, "add_exagent_run_headers"}
+          ]
+
+          Enum.reduce(migrations, i, fn {version, name}, acc ->
+            Ecto.gen_migration(acc, repo, name,
               on_exists: :skip,
-              timestamp: migration_timestamp(i, repo),
+              timestamp: migration_timestamp(acc, repo),
               body: """
-              def up, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 1, table: #{inspect(table)}), &execute/1)
-              def down, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 1, table: #{inspect(table)}), &execute/1)
+              def up, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: #{version}, table: #{inspect(table)}), &execute/1)
+              def down, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: #{version}, table: #{inspect(table)}), &execute/1)
               """
             )
-
-          Ecto.gen_migration(i, repo, "add_exagent_snapshot_headers",
-            on_exists: :skip,
-            timestamp: migration_timestamp(i, repo),
-            body: """
-            def up, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 2, table: #{inspect(table)}), &execute/1)
-            def down, do: Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 2, table: #{inspect(table)}), &execute/1)
-            """
-          )
+          end)
         else
           Igniter.add_warning(
             i,

@@ -38,6 +38,11 @@ application will use after the switch.
 6. Drain an [Oban job queued by 2.3](#resume-jobs-queued-by-2-3) against a
    restored approval. Redeliver it and verify the effect count stays the same.
 
+For PostgreSQL continuations, apply Store schema version 4 and rebuild the
+run headers before enabling the new operator pages. Apply the schema to
+every C7 writer's table before switching writers.
+[Run header migration](#postgresql-continuation-run-headers)
+
 ### Emit explicit model finishes
 
 Supply `finish_reason: :stop` or `:tool_calls` when returning a complete
@@ -280,14 +285,15 @@ def down do
 end
 ```
 
-The single-task `Store.Postgres.migrate/2` helper installs both versions. Version 2 builds a
+The single-task `Store.Postgres.migrate/2` helper installs versions 1, 2 and 4. Version 2 builds a
 stored generated revision column and a partial B-tree over physical keys. Allow
 time and disk space for a locked table rewrite and index build. Existing
 snapshot bytes, revision values and database timestamps stay intact. The
 projection uses revision zero for an old snapshot with no revision field,
 excludes record envelopes and reports an unreadable header as a read error.
 Applying version 2 again is safe. Rolling it back removes the derived objects
-and disables header reads. Snapshot and continuation operations use version 1.
+and disables snapshot header reads. Standalone snapshot writes can use version 1.
+For C7 writes and run pages, apply [version 4](#postgresql-continuation-run-headers).
 
 Probe the same scoped read before and after the DDL. Use the host's authorized
 workspace and pass its Repo as `repo_config` (or `{Repo, table: "my_snapshots"}`
@@ -376,6 +382,57 @@ successful write. Include the complete table in backup and restore.
 Keep the segmented configuration for reads until each segmented row has
 been retired by its usual retention policy or replaced by a small inline
 snapshot. The version 3 down migration checks that condition under a table lock.
+
+### PostgreSQL continuation run headers
+
+Apply Store schema version 4 to every table used for C7 writes or
+`Continuation.list_runs/2`, including the durable Jobs table's companion
+`exagent_snapshots`. Apply version 2 first. For segmented tables, use the same
+`segments: true` descriptor as the writers and apply version 3 as usual.
+Use the same table and Repo search path in a locked migration.
+If you used `mix exagent.install`, rerun it with the same Repo and table
+options to generate the version 4 migration.
+
+```elixir
+def up do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:up, version: 4, table: @table), &execute/1)
+end
+
+def down do
+  Enum.each(ExAgent.Store.Postgres.migration_sql(:down, version: 4, table: @table), &execute/1)
+end
+```
+
+Drain old writers for the upgrade. After the DDL commits, run the backfill
+with the upgraded package and the Repo running. Pass the same Repo or
+`{Repo, options}` used in the Store descriptor.
+
+```elixir
+:ok = ExAgent.Store.Postgres.rebuild_run_headers(repo_config)
+:ok = ExAgent.Store.Postgres.verify_run_headers(repo_config)
+```
+
+The backfill locks one journal root at a time and verifies the existing
+record before writing the derived header. You can rerun it after an
+interruption. Journal bytes, revisions, fragments and timestamps stay
+intact. A malformed journal stops the backfill. Use the host's normal
+journal recovery procedure for that record. Stage enough time for one
+full read of the eligible C7 journals for each pass.
+
+To verify with Doctor, configure the running host with the same descriptor
+and run `Mix.Tasks.Exagent.Doctor.run(["--json", "--check-run-headers"])`.
+It checks the configured schema and compares the current headers with
+their validated journals across the table in a read-only pass. Run it before
+resuming the writers for a complete migration check. A missing header
+returns `{:error, :run_header_missing}` from the run page until it is
+rebuilt. Missing SQL columns return the Repo's error. Rolling back
+version 4 drops the derived column and index. Apply version 4 again and
+rebuild before resuming writers that maintain the projection.
+
+ETS commits the header in the owned table. If you import older ETS rows,
+run `ExAgent.Store.ETS.rebuild_run_headers(table)` on the owner and use
+`verify_run_headers/1` or Doctor to check them. Point reads and recovery
+continue to use the journal formats from 2.x and earlier 3.0 candidates.
 
 ### Runtime reads
 

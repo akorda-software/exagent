@@ -18,8 +18,9 @@ defmodule ExAgent.Store.PostgresTest do
       send(self(), :scan_query)
 
       with {:ok, result} <- ExAgent.TestRepo.query(sql, params, opts) do
-        for [key, data] <- result.rows do
-          send(self(), {:scan_row, key, if(is_binary(data), do: byte_size(data), else: 0)})
+        for [key | fields] <- result.rows do
+          bytes = fields |> Enum.filter(&is_binary/1) |> Enum.sum_by(&byte_size/1)
+          send(self(), {:scan_row, key, bytes})
         end
 
         {:ok, result}
@@ -173,8 +174,9 @@ defmodule ExAgent.Store.PostgresTest do
 
                assert is_binary(cursor) and cursor != first_key
                assert_received :scan_query
-               assert_received {:scan_row, ^first_key, _}
-               assert_received {:scan_row, ^second_key, _}
+               assert_received {:scan_row, ^first_key, first_bytes}
+               assert_received {:scan_row, ^second_key, second_bytes}
+               assert first_bytes in 1..256 and second_bytes in 1..256
                refute_received {:scan_row, _, _}
 
                wrong_store = Store.scoped({Store.Postgres, {ScanRepo, table: table}}, other)
@@ -195,6 +197,10 @@ defmodule ExAgent.Store.PostgresTest do
                ])
 
                assert {:error, :invalid_record} = Continuation.list_runs(reader)
+
+               assert {:error, :invalid_record} =
+                        Store.Postgres.verify_run_headers({@repo, table: table})
+
                :done
              end)
   end

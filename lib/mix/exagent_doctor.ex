@@ -14,7 +14,8 @@ defmodule ExAgent.Mix.Doctor do
   @spec report(atom(), keyword()) :: map()
   def report(app, opts) do
     running = Enum.any?(Application.started_applications(), fn {name, _, _} -> name == app end)
-    store = store_checks(opts[:store], opts[:check_store] == true, running)
+    check_run_headers? = opts[:check_run_headers] == true
+    store = store_checks(opts[:store], opts[:check_store] == true or check_run_headers?, running)
 
     checks =
       model_checks(opts[:model], opts[:profile]) ++
@@ -22,6 +23,7 @@ defmodule ExAgent.Mix.Doctor do
         mcp(opts[:mcp_finch], running) ++
         optional_checks() ++
         store ++
+        run_header_checks(opts[:store], store, check_run_headers?) ++
         repo_checks(Application.get_env(app, :ecto_repos, []), running, store) ++
         [runtime(:server), conversations(opts[:conversations], running), runtime(:jobs)]
 
@@ -331,6 +333,34 @@ defmodule ExAgent.Mix.Doctor do
       "Check Repo connectivity and read permissions. Apply Store migrations through #{migration} to the configured table."
     )
   end
+
+  defp run_header_checks(_, _, false), do: []
+
+  defp run_header_checks(%Store.Scope{store: store}, checks, true),
+    do: run_header_checks(store, checks, true)
+
+  defp run_header_checks(:ets, checks, true),
+    do: run_header_checks(Store.normalize(:ets), checks, true)
+
+  defp run_header_checks({mod, config}, checks, true) when mod in [Store.ETS, Store.Postgres] do
+    ready? = Enum.any?(checks, &(&1.id in ["store.ets", "store.postgres"] and &1.status == :ok))
+
+    if ready? and Store.protect(fn -> mod.verify_run_headers(config) end, :save) == :ok do
+      [row("store.run_headers", :ok, "Keep writing continuations through the Store.")]
+    else
+      action =
+        if mod == Store.Postgres,
+          do:
+            "Apply Store migration 4 and run Store.Postgres.rebuild_run_headers/1. Check journal readability and the Repo layout.",
+          else:
+            "Check journal readability and run Store.ETS.rebuild_run_headers/1 on the owned table."
+
+      [row("store.run_headers", :missing, action)]
+    end
+  end
+
+  defp run_header_checks(_, _, true),
+    do: [row("store.run_headers", :missing, "Configure the continuation Store used by the host.")]
 
   defp repo_checks([], _, store) do
     if Enum.any?(store, &(&1.id == "repo.process")),

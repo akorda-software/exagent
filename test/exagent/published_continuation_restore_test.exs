@@ -19,6 +19,27 @@ defmodule ExAgent.PublishedContinuationRestoreTest do
     %{store: store}
   end
 
+  test "published journals can be listed after a verified, byte-preserving header rebuild", %{
+    store: store
+  } do
+    assert {:error, :run_header_missing} = Continuation.list_runs(store)
+    assert {:error, :run_header_missing} = Store.ETS.verify_run_headers(__MODULE__)
+    assert :ok = Store.ETS.rebuild_run_headers(__MODULE__)
+    assert :ok = Store.ETS.verify_run_headers(__MODULE__)
+    assert :ok = Store.ETS.rebuild_run_headers(__MODULE__)
+    assert {:ok, %{items: items, cursor: nil}} = Continuation.list_runs(store)
+    assert Enum.sort(Enum.map(items, & &1.id)) == Enum.sort(Fixture.ids())
+
+    for summary <- items do
+      assert {:ok, details} = Continuation.get(store, summary.id)
+      assert Map.take(details, Map.keys(summary)) == summary
+      {:ok, physical} = ExAgent.Continuation.Record.key({Fixture.namespace(), :agent, summary.id})
+
+      assert :ets.lookup_element(__MODULE__, physical, 2) ==
+               File.read!(Path.join(@fixtures, summary.id <> ".json"))
+    end
+  end
+
   test "the 2.x single output descriptor still binds final_result to the host schema" do
     alias ExAgent.Continuation.{Frame, OutputResolution, Record}
     schema = %{"type" => "object"}

@@ -17,6 +17,8 @@ defmodule ExAgent.RunError do
   A PostgreSQL Store error `{:store_option_required, :segments, true}` means
   the operation reached a segmented record with an inline descriptor. Set
   `segments: true` on that Store after applying migration 3.
+  An operator run page can report `:run_header_missing` for a journal that
+  needs the Store's header rebuild.
 
   A guardrail decision has the reason `{:guardrail_tripped, name, stage, info}`.
   `name` identifies the policy and `info` is its optional bounded code.

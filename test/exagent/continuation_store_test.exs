@@ -404,17 +404,49 @@ defmodule ExAgent.ContinuationStoreTest do
     assert {:ok, _} = Store.load_record(store, :agent, "active")
     assert {:error, :not_found} = Store.load_record(store, :agent, "terminal")
     assert {:ok, _} = Store.load_record(other, :agent, "terminal")
+    assert {:ok, %{items: [%{id: "active"}]}} = Continuation.list_runs(store)
 
     assert {:ok, %{items: [%{id: "active", outcome: {:error, :active_or_retained}}]}} =
              Continuation.prune_page(store, System.system_time(:millisecond) + 1, "admin")
 
-    {:ok, encoded} = RuntimeIdentity.key("tenant-a", :agent, "active")
-    :ets.insert(__MODULE__, {{:agent, encoded}, "{broken"})
-    assert {:error, :invalid_record} = Continuation.list_runs(store)
+    {:ok, physical} = Record.key({"tenant-a", :agent, "active"})
+    true = :ets.update_element(__MODULE__, physical, {2, "{broken"})
+    assert {:ok, %{items: [%{id: "active", status: :ready}]}} = Continuation.list_runs(store)
+    assert {:error, :invalid_record} = Store.ETS.verify_run_headers(__MODULE__)
+    assert {:error, :invalid_record} = Continuation.prune_page(store, 1, "admin")
     assert {:error, :invalid_record} = Store.transition(store, :agent, "active", 1, claim())
 
-    :ets.insert(__MODULE__, {{:agent, encoded}, "{}", :unexpected_field})
+    :ets.insert(__MODULE__, {physical, "{}", :unexpected_field})
     assert {:error, :invalid_record} = Continuation.list_runs(store)
+  end
+
+  test "headers bind scope and current revision across replay and repair", %{store: store} do
+    other = Store.scoped({Store.ETS, __MODULE__}, "other")
+    cancel = command("cancel")
+    id = "conversation"
+
+    assert {:ok, _} = Store.transition(store, :agent, id, :absent, create())
+    assert {:ok, _} = Store.transition(other, :agent, id, :absent, create())
+    assert {:ok, %{record: cancelled}} = Store.transition(store, :agent, id, 1, cancel)
+    assert {:ok, %{replayed: true}} = Store.transition(store, :agent, id, :absent, create())
+
+    assert {:ok, %{items: [%{revision: 2, status: :cancelled} = header]}} =
+             Continuation.list_runs(store)
+
+    {:ok, physical} = Record.key(key())
+    {:ok, foreign} = Record.key({"other", :agent, id})
+    bytes = :ets.lookup_element(__MODULE__, physical, 2)
+
+    true =
+      :ets.update_element(__MODULE__, physical, {3, :ets.lookup_element(__MODULE__, foreign, 3)})
+
+    assert {:error, :invalid_record} = Continuation.list_runs(store)
+    assert {:error, :invalid_record} = Store.ETS.verify_run_headers(__MODULE__)
+    assert :ok = Store.ETS.rebuild_run_headers(__MODULE__)
+    assert :ok = Store.ETS.verify_run_headers(__MODULE__)
+    assert :ets.lookup_element(__MODULE__, physical, 2) == bytes
+    assert {:ok, ^cancelled} = Store.load_record(store, :agent, id)
+    assert {:ok, %{items: [^header]}} = Continuation.list_runs(store)
   end
 
   test "a page can resume after a long legacy key even when that snapshot has been deleted", %{

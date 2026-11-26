@@ -403,7 +403,7 @@ defmodule ExAgent.ContinuationDecisionsTest do
 
   defp raw do
     {:ok, physical} = Record.key(key())
-    [{^physical, bytes}] = :ets.lookup(__MODULE__, physical)
+    bytes = :ets.lookup_element(__MODULE__, physical, 2)
     bytes
   end
 

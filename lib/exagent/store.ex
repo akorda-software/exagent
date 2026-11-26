@@ -56,7 +56,7 @@ defmodule ExAgent.Store do
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
   alias ExAgent.Store.{Cursor, Postgres, Scope}
   alias ExAgent.RuntimeIdentity
-  alias ExAgent.Continuation.{Record, Storage, Transition}
+  alias ExAgent.Continuation.{Record, RunHeader, Storage, Transition}
 
   @type agent_snapshot :: Snapshot.t()
   @type session_snapshot :: SessionSnapshot.t()
@@ -153,6 +153,8 @@ defmodule ExAgent.Store do
               {:ok, map()} | {:error, term()}
 
   @doc false
+  # The query defaults to full records. With projection: :headers it returns
+  # the committed summaries under :headers for the same physical page.
   @callback scan_records(term(), String.t(), map()) :: {:ok, map()} | {:error, term()}
 
   @doc "Optional atomic capability; unknown or malformed declarations fail closed."
@@ -222,25 +224,32 @@ defmodule ExAgent.Store do
   end
 
   @doc false
-  def scan_records(
-        %Scope{store: {mod, config} = store, namespace: namespace} = scope,
-        opts,
-        query
-      ) do
+  def scan_records(scope, opts, query), do: scan(scope, opts, query, :records)
+
+  @doc false
+  def scan_run_headers(scope, opts, query), do: scan(scope, opts, query, :headers)
+
+  defp scan(
+         %Scope{store: {mod, config} = store, namespace: namespace} = scope,
+         opts,
+         query,
+         projection
+       ) do
     limit = opts[:limit]
 
     with {:ok, after_key} <- scan_position(opts[:after], store, namespace, query),
          %{continuation: :atomic} <- capabilities(scope),
-         {:ok, %{records: records, cursor: position}} <-
+         params = scan_params(limit, after_key, projection),
+         {:ok, %{^projection => items, :cursor => position}} <-
            protect(
-             fn -> mod.scan_records(config, namespace, %{limit: limit, after: after_key}) end,
+             fn -> mod.scan_records(config, namespace, params) end,
              :load
            ),
-         true <- is_list(records) and length(records) <= limit,
+         true <- is_list(items) and length(items) <= limit,
          true <- Storage.scan_position?(position, namespace),
          true <- is_nil(position) or is_nil(after_key) or position > after_key,
-         true <- Enum.all?(records, &valid_scanned?(&1, namespace)) do
-      {:ok, %{items: records, cursor: Cursor.encode(position, store, namespace, query)}}
+         true <- Enum.all?(items, &valid_scanned?(&1, namespace, projection)) do
+      {:ok, %{items: items, cursor: Cursor.encode(position, store, namespace, query)}}
     else
       {:error, _} = error -> error
       %{continuation: :none} -> {:error, :unsupported_store_capability}
@@ -248,7 +257,12 @@ defmodule ExAgent.Store do
     end
   end
 
-  def scan_records(_, _, _), do: {:error, :invalid_scan}
+  defp scan(_, _, _, _), do: {:error, :invalid_scan}
+
+  defp scan_params(limit, after_key, :records), do: %{limit: limit, after: after_key}
+
+  defp scan_params(limit, after_key, :headers),
+    do: %{limit: limit, after: after_key, projection: :headers}
 
   defp scan_position(cursor, store, namespace, query) do
     with {:ok, position} <- Cursor.decode(cursor, store, namespace, query),
@@ -259,10 +273,11 @@ defmodule ExAgent.Store do
     end
   end
 
-  defp valid_scanned?(%{"key" => [namespace, "agent", id]} = r, namespace),
+  defp valid_scanned?(%{"key" => [namespace, "agent", id]} = r, namespace, :records),
     do: Record.validate(r, {namespace, :agent, id}) == :ok
 
-  defp valid_scanned?(_, _), do: false
+  defp valid_scanned?(header, _, :headers), do: RunHeader.valid_summary?(header)
+  defp valid_scanned?(_, _, _), do: false
 
   defp record_target(%Scope{store: {mod, config}, namespace: namespace} = store, kind, id) do
     with %{continuation: :atomic} <- capabilities(store),

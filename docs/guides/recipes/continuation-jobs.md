@@ -10,10 +10,11 @@ compiling workers or applying migrations.
 
 Start Oban on your Repo with the worker's queue enabled. Apply the Oban migrations
 and `execute(ExAgent.Jobs.Durable.migration_sql())` for `exagent_jobs`.
-Install Store.Postgres schema version 1 on `exagent_snapshots` for C7.
-For the optional segmented layout, install Store schema versions 2 and 3
-and pass `segments: true` to `use ExAgent.Jobs.Durable`. Use the same layout
-for operator reads and decisions. See the [migration guide](../migration.md#optional-postgresql-segments).
+Install Store.Postgres schema versions 1, 2 and 4 on `exagent_snapshots` for C7.
+Backfill headers on an existing table. For the optional segmented layout,
+also install version 3 and pass `segments: true` to `use ExAgent.Jobs.Durable`.
+Use the same layout for operator reads and decisions.
+[Run header migration](../migration.md#postgresql-continuation-run-headers)
 `Durable.status/2` and `Durable.wait/3` report
 `{:error, {:store_option_required, :segments, true}}` on a segmented body
 with an inline descriptor. The corresponding tool reply carries

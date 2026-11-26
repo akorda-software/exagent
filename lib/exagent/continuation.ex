@@ -29,10 +29,10 @@ defmodule ExAgent.Continuation do
   alias ExAgent.{Options, Retention, Store, Tool}
   alias ExAgent.Continuation.{ApprovalRequest, Approval, DeferredCall, Deferral, Frame}
   alias ExAgent.Continuation.{ModelRecovery, Outcome, Record, Retry, ToolEvidence}
+  alias ExAgent.Continuation.RunHeader
   alias ExAgent.Store.Cursor
 
-  @stored_statuses [:pending, :uncertain, :completed, :failed, :denied, :expired, :cancelled]
-  @run_statuses @stored_statuses ++ [:claimed, :executing, :ready, :approved]
+  import RunHeader, only: [open_approvals: 1, open_deferrals: 1, pending_count: 1, status: 1]
 
   @typedoc "Exact public continuation reference, optionally including its confirmed attempt."
   @type continuation_reference :: %{
@@ -45,8 +45,7 @@ defmodule ExAgent.Continuation do
         }
 
   @doc false
-  def stored_status(state),
-    do: Enum.find([:claimed, :ready | @stored_statuses], &(Atom.to_string(&1) == state))
+  defdelegate stored_status(state), to: RunHeader
 
   @typedoc """
   Status of a run as `get/2` and `list_runs/2` report it. `:executing` is a
@@ -196,6 +195,11 @@ defmodule ExAgent.Continuation do
   malformed cursor returns `{:error, :invalid_scan}`. Writes between pages
   are visible.
 
+  Pages use the header committed with each journal revision. A candidate with
+  a missing header returns `{:error, :run_header_missing}`. Run the Store's
+  header rebuild after applying the PostgreSQL migration or importing older
+  rows. Use `get/2` to read the journal for one run.
+
   Authorize the operator for the namespace before listing. Use `pending/2`
   for fresh review items on the selected run.
   """
@@ -206,33 +210,17 @@ defmodule ExAgent.Continuation do
     wanted = opts[:status]
 
     Options.check!(
-      is_nil(wanted) or wanted in @run_statuses,
+      is_nil(wanted) or wanted in RunHeader.statuses(),
       "Continuation.list_runs",
       :status,
       "a run status"
     )
 
-    with {:ok, %{items: records, cursor: cursor}} <-
-           Store.scan_records(store, opts, {:continuation_runs_v1, wanted}) do
-      items =
-        for record <- records,
-            state = status(record),
-            is_nil(wanted) or state == wanted do
-          run_summary(record, state)
-        end
-
+    with {:ok, %{items: headers, cursor: cursor}} <-
+           Store.scan_run_headers(store, opts, {:continuation_runs_v1, wanted}) do
+      items = if is_nil(wanted), do: headers, else: Enum.filter(headers, &(&1.status == wanted))
       {:ok, %{items: items, cursor: cursor}}
     end
-  end
-
-  defp run_summary(%{"key" => [_, "agent", id]} = record, status) do
-    %{
-      id: id,
-      status: status,
-      revision: record["revision"],
-      updated_at: record["updated_at"],
-      pending: pending_count(record)
-    }
   end
 
   @doc """
@@ -362,7 +350,7 @@ defmodule ExAgent.Continuation do
       e = record["execution"]
 
       details =
-        Map.merge(run_summary(record, status(record)), %{
+        Map.merge(RunHeader.summary(record), %{
           kind: kind(record),
           record_id: record["record_id"],
           run_id: e["run_id"],
@@ -1244,41 +1232,6 @@ defmodule ExAgent.Continuation do
   end
 
   defp decisions(_, _), do: [:approve, :edit, :deny]
-
-  defp open_approvals(%{"execution" => %{"state" => "pending"} = e}),
-    do:
-      e["progress"]
-      |> Map.get("approvals", %{})
-      |> Enum.sort()
-      |> Enum.reject(&Approval.decided?(elem(&1, 1)))
-
-  defp open_approvals(_), do: []
-
-  defp open_deferrals(%{"record_version" => 1, "execution" => %{"state" => "pending"} = e}),
-    do: Deferral.open(e)
-
-  defp open_deferrals(%{"record_version" => 1, "execution" => %{"state" => "uncertain"} = e}),
-    do: Deferral.unconfirmed(e)
-
-  defp open_deferrals(_), do: []
-
-  defp pending_count(record), do: length(open_approvals(record)) + length(open_deferrals(record))
-
-  defp status(%{"execution" => %{"state" => "claimed"} = execution}) do
-    if Record.unresolved?(execution), do: :executing, else: :claimed
-  end
-
-  defp status(%{"execution" => %{"state" => "ready"}} = record) do
-    if Enum.any?(record["receipts"], fn {_, receipt} ->
-         receipt["revision"] == record["revision"] and
-           receipt["operation"] in ~w(decide supply_result)
-       end),
-       do: :approved,
-       else: :ready
-  end
-
-  defp status(%{"execution" => %{"state" => state}}),
-    do: stored_status(state)
 
   @outcome_statuses ~w(succeeded tool_error validation_error denied failed not_executed unknown deferred)a
 

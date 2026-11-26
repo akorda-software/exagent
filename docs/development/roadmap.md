@@ -28,6 +28,15 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   argumentos y su run. La entrega duplicada conserva la revisión y el
   conteo de efectos. La sonda ejecuta los bloques de admisión y reanudación.
   [Migración](../guides/migration.md#rehearse-before-cutover)
+- **Cabeceras C7 (ola 16, punto 3).** ETS y PostgreSQL confirman la cabecera
+  con la revisión del diario. El listado y el dashboard conservan el
+  cursor y acotan la lectura de datos a las cabeceras de la página.
+  SQL 4, backfill y Doctor cubren los registros inline y segmentados.
+  Las pruebas verifican restauración 2.3.0, revisión, replay y rollback.
+  La página de 16 baja de 2,25 MB a 2,6 kB en PostgreSQL privado.
+  [Medición de bytes y p95](../guides/durability-and-approvals.md#find-work-across-runs)
+  [Migración](../guides/migration.md#postgresql-continuation-run-headers)
+
 - **Correcciones de QA (ola 15).** El texto de Eval pide opt-in de
   contenido. El chat guarda y recupera la clave en la pestaña antes de
   admitir otro turno. El reenvío con clave respeta el presupuesto de

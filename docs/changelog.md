@@ -757,6 +757,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 ### Persistence and host operation
 
+- **Breaking** — C7 writes and operator run pages use Store SQL migration 4.
+  Apply it after version 2 and rebuild the derived headers on existing
+  inline or segmented tables. `mix exagent.install` generates the migration.
+  Doctor's `--check-run-headers` verifies them
+  against their journals. A missing projection returns `:run_header_missing`.
+  ETS and PostgreSQL commit each run header with its source revision.
+  `Continuation.list_runs/2` and LiveDashboard fetch only the projection.
+  Decisions, pruning and restoration still read the journal, including
+  2.x and earlier candidate records.
+  [Migration](guides/migration.md#postgresql-continuation-run-headers)
+
 - `Continuation.get/2` and `Server.continuation/1` return typed operator
   metadata. Pass `diagnostics: true` to include `:record`. Both C7 page APIs
   return `%{items: items, cursor: cursor}`. Pruning reports a logical ID and

@@ -184,6 +184,48 @@ defmodule ExAgent.DoctorTest do
   end
 
   @tag :postgres
+  test "Doctor explicitly verifies run headers without repairing a missing projection" do
+    table = "doctor_run_headers_#{System.unique_integer([:positive])}"
+    config = {TestRepo, table: table}
+    store = {Store.Postgres, config}
+    opts = [store: store, check_run_headers: true]
+    :ok = Store.Postgres.migrate(TestRepo, table)
+    on_exit(fn -> TestRepo.query!("DROP TABLE #{table}") end)
+
+    alias ExAgent.Continuation.Record
+    alias ExAgent.Test.ContinuationFixtures, as: Fixture
+    {:ok, {:agent, encoded}} = Record.key(Fixture.key())
+    {:ok, bytes} = Record.encode(Fixture.ready(), Fixture.key())
+
+    TestRepo.query!("INSERT INTO #{table} (key, data) VALUES ($1, $2)", [
+      "agent:" <> encoded,
+      bytes
+    ])
+
+    normal = Doctor.report(:exagent, store: store, check_store: true)
+    assert check(normal, "store.run_headers") == nil
+    assert check(normal, "store.postgres").status == :ok
+
+    before = Doctor.report(:exagent, opts)
+    assert %{status: :missing, action: hint} = check(before, "store.run_headers")
+    assert hint =~ "migration 4"
+    assert [[nil]] = TestRepo.query!("SELECT continuation_header FROM #{table}").rows
+
+    assert :ok = Store.Postgres.rebuild_run_headers(config)
+    assert check(Doctor.report(:exagent, opts), "store.run_headers").status == :ok
+
+    # A valid-looking stale header must fail verification as well.
+    TestRepo.query!(
+      "UPDATE #{table} SET continuation_header = replace(continuation_header, 'ready', 'pending')"
+    )
+
+    assert check(Doctor.report(:exagent, opts), "store.run_headers").status == :missing
+
+    assert [["pending"]] =
+             TestRepo.query!("SELECT continuation_header::json ->> 5 FROM #{table}").rows
+  end
+
+  @tag :postgres
   test "check-store requires segment columns and the cascade only when opted in" do
     table = "doctor_segments_#{System.unique_integer([:positive])}"
     opts = [store: {Store.Postgres, {TestRepo, table: table, segments: true}}, check_store: true]

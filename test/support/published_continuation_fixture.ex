@@ -200,7 +200,7 @@ defmodule ExAgent.PublishedContinuationFixture do
 
     for id <- @ids do
       {:ok, physical} = ExAgent.Continuation.Record.key({@namespace, :agent, id})
-      [{^physical, bytes}] = :ets.lookup(table, physical)
+      bytes = :ets.lookup_element(table, physical, 2)
       File.write!(Path.join(dir, id <> ".json"), bytes)
     end
   end
@@ -238,10 +238,7 @@ defmodule ExAgent.PublishedContinuationFixture do
   defp stored(table, id) do
     {:ok, physical} = ExAgent.Continuation.Record.key({@namespace, :agent, id})
 
-    case :ets.lookup(table, physical) do
-      [{^physical, bytes}] -> bytes
-      [] -> nil
-    end
+    :ets.lookup_element(table, physical, 2, nil)
   end
 
   defp composition_options(store, id),

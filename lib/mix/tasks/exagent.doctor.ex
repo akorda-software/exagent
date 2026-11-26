@@ -20,6 +20,9 @@ defmodule Mix.Tasks.Exagent.Doctor do
   stored bodies. A successful check covers that descriptor on the connected
   Repo. Verify that every Server, Session and durable Jobs worker with access
   to a table that holds segmented bodies enables `segments: true`.
+  After migration or import, `--check-run-headers` also reads the
+  continuation journals across namespaces in the configured table.
+  This check is read-only and its cost depends on the journal sizes.
   See the troubleshooting guide.
 
   A missing required check exits nonzero. Optional packages and unverified
@@ -30,7 +33,8 @@ defmodule Mix.Tasks.Exagent.Doctor do
     model: [:string, :keep],
     profile: [:string, :keep],
     json: [:boolean, :keep],
-    check_store: [:boolean, :keep]
+    check_store: [:boolean, :keep],
+    check_run_headers: [:boolean, :keep]
   ]
 
   @impl true
@@ -38,7 +42,10 @@ defmodule Mix.Tasks.Exagent.Doctor do
     {cli, rest, invalid} = OptionParser.parse(args, strict: @switches)
 
     unless rest == [] and invalid == [] and Keyword.keys(cli) == Enum.uniq(Keyword.keys(cli)),
-      do: Mix.raise("Use --model MODEL, --profile PROFILE, --json or --check-store.")
+      do:
+        Mix.raise(
+          "Use --model MODEL, --profile PROFILE, --json, --check-store or --check-run-headers."
+        )
 
     app = Mix.Project.config()[:app] || Mix.raise("Run mix exagent.doctor in a consumer project.")
     Mix.Task.run("loadpaths", ["--no-deps-check", "--no-archives-check"])

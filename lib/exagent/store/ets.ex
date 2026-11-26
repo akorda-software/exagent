@@ -32,7 +32,8 @@ defmodule ExAgent.Store.ETS do
 
   alias ExAgent.Server.{Admission, Snapshot}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Continuation.{Record, Storage, Transition}
+  alias ExAgent.Continuation.{Record, RunHeader, Storage, Transition}
+  alias ExAgent.RuntimeIdentity
 
   # ---------------------------------------------------------------------------
   # GenServer (owns the table)
@@ -75,15 +76,15 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def load_agent_snapshot(table, agent_id) do
-    case :ets.lookup(table, {:agent, agent_id}) do
-      [{_, binary}] ->
-        case Storage.snapshot(binary, :agent, agent_id) do
+    case :ets.lookup_element(table, {:agent, agent_id}, 2, :missing) do
+      :missing ->
+        {:error, :not_found}
+
+      bytes ->
+        case Storage.snapshot(bytes, :agent, agent_id) do
           {:ok, %Snapshot{} = snap} -> {:ok, snap}
           {:error, _} = e -> e
         end
-
-      [] ->
-        {:error, :not_found}
     end
   end
 
@@ -101,8 +102,14 @@ defmodule ExAgent.Store.ETS do
     rows = :ets.select(table, [{:_, guards ++ inventory_guards(namespace, key), [:"$_"]}])
 
     ExAgent.Store.Inventory.collect(rows, fn
-      {{:agent, key}, bytes} -> ExAgent.Store.Inventory.decode(key, bytes, namespace)
-      _ -> {:error, :invalid_snapshot}
+      {{:agent, key}, bytes} ->
+        ExAgent.Store.Inventory.decode(key, bytes, namespace)
+
+      {{:agent, key}, bytes, header} when header == :snapshot or is_binary(header) ->
+        ExAgent.Store.Inventory.decode(key, bytes, namespace)
+
+      _ ->
+        {:error, :invalid_snapshot}
     end)
   rescue
     ArgumentError -> {:error, :unavailable}
@@ -111,7 +118,7 @@ defmodule ExAgent.Store.ETS do
   defp inventory_guards(:all, _key), do: []
 
   defp inventory_guards(nil, key) do
-    prefix = ExAgent.RuntimeIdentity.reserved_prefix()
+    prefix = RuntimeIdentity.reserved_prefix()
     size = byte_size(prefix)
 
     unreserved =
@@ -121,7 +128,7 @@ defmodule ExAgent.Store.ETS do
   end
 
   defp inventory_guards(namespace, key) do
-    prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace)
+    prefix = RuntimeIdentity.namespace_prefix(namespace)
     [{:"=:=", {:binary_part, key, 0, byte_size(prefix)}, prefix}]
   end
 
@@ -202,7 +209,7 @@ defmodule ExAgent.Store.ETS do
         {:error, :unsupported_store_capability}
 
       owner ->
-        with {:ok, encoded} <- ExAgent.RuntimeIdentity.key(namespace, :agent, id) do
+        with {:ok, encoded} <- RuntimeIdentity.key(namespace, :agent, id) do
           GenServer.call(owner, {:turn_admission, {:admission, encoded}, key, action})
         end
     end
@@ -283,11 +290,67 @@ defmodule ExAgent.Store.ETS do
 
   @impl true
   def scan_records(table, namespace, query) do
-    with {:ok, {limit, cursor}} <- Storage.scan_query(namespace, query),
-         prefix = ExAgent.RuntimeIdentity.namespace_prefix(namespace),
-         "agent:" <> id = cursor || "agent:" <> prefix,
-         {:ok, rows, next} <- scan(table, {:agent, id}, limit, [], prefix) do
-      Storage.page(rows, namespace, next)
+    with {:ok, {limit, cursor, projection}} <- Storage.scan_query(namespace, query) do
+      prefix = RuntimeIdentity.namespace_prefix(namespace)
+      "agent:" <> id = cursor || "agent:" <> prefix
+      scan_page(table, namespace, {:agent, id}, limit, prefix, projection)
+    end
+  end
+
+  defp scan_page(table, namespace, after_key, limit, prefix, :records) do
+    with {:ok, rows, next} <- scan(table, after_key, limit, [], prefix, :records),
+         do: Storage.page(rows, namespace, next)
+  end
+
+  defp scan_page(table, namespace, after_key, limit, prefix, :headers) do
+    case record_owner(table) do
+      nil -> {:error, :unsupported_store_capability}
+      owner -> GenServer.call(owner, {:run_headers, namespace, after_key, limit, prefix})
+    end
+  end
+
+  @doc """
+  Rebuild continuation run headers from validated journals in the owned table.
+  Run after importing legacy rows. Each row is processed by the table owner.
+  The operation can be retried. It leaves journal bytes unchanged.
+  """
+  @spec rebuild_run_headers(atom() | :ets.tid()) :: :ok | {:error, term()}
+  def rebuild_run_headers(table), do: maintain_run_headers(table, :rebuild)
+
+  @doc """
+  Verify continuation run headers against the journals without writing.
+  Inspect one scoped agent row at a time and stop at the first failure.
+  """
+  @spec verify_run_headers(atom() | :ets.tid()) :: :ok | {:error, term()}
+  def verify_run_headers(table), do: maintain_run_headers(table, :verify)
+
+  defp maintain_run_headers(table, mode) do
+    ExAgent.Store.protect(
+      fn ->
+        case record_owner(table) do
+          nil ->
+            {:error, :unsupported_store_capability}
+
+          owner ->
+            maintain_run_headers(table, owner, {:agent, RuntimeIdentity.reserved_prefix()}, mode)
+        end
+      end,
+      :save
+    )
+  end
+
+  defp maintain_run_headers(table, owner, previous, mode) do
+    case :ets.next(table, previous) do
+      {:agent, id} = physical when is_binary(id) ->
+        if RuntimeIdentity.reserved?(id) do
+          with :ok <- GenServer.call(owner, {:maintain_run_header, physical, mode}),
+               do: maintain_run_headers(table, owner, physical, mode)
+        else
+          :ok
+        end
+
+      _ ->
+        :ok
     end
   end
 
@@ -323,12 +386,54 @@ defmodule ExAgent.Store.ETS do
     {:reply, {:ok, rows}, state}
   end
 
+  def handle_call({:run_headers, namespace, after_key, count, prefix}, _from, {table, _} = state) do
+    reply =
+      with {:ok, rows, next} <-
+             scan(table, after_key, count, [], prefix, :headers),
+           do: Storage.header_page(rows, namespace, next, false)
+
+    {:reply, reply, state}
+  end
+
+  def handle_call(
+        {:maintain_run_header, {:agent, id} = physical, mode},
+        _from,
+        {table, _} = state
+      ) do
+    reply =
+      ExAgent.Store.protect(
+        fn ->
+          case RuntimeIdentity.decode(id) do
+            {:ok, {_, :agent, _} = key} ->
+              bytes = lookup(table, physical)
+
+              with {:ok, expected} <- Storage.project_run_header(bytes, key, id, false) do
+                stored = run_header(table, physical)
+
+                if mode == :rebuild and stored != expected do
+                  true = write(table, physical, bytes, expected)
+                  :ok
+                else
+                  RunHeader.verify(stored, expected)
+                end
+              end
+
+            _ ->
+              :ok
+          end
+        end,
+        :save
+      )
+
+    {:reply, reply, state}
+  end
+
   def handle_call({:legacy, key, binary, revision}, _from, {table, headers} = state) do
     reply =
       ExAgent.Store.protect(
         fn ->
           with :ok <- snapshot_writable(lookup(table, key), binary) do
-            write(table, key, binary)
+            write(table, key, binary, if(match?({:agent, _}, key), do: :snapshot))
             update_header(headers, key, revision)
             :ok
           end
@@ -354,7 +459,11 @@ defmodule ExAgent.Store.ETS do
                    System.system_time(:millisecond)
                  ),
                {:ok, binary} <- encode_result(result, key) do
-            unless result.replayed, do: write(table, physical, binary)
+            unless result.replayed do
+              header = if result.record, do: RunHeader.encode(result.record, false)
+              write(table, physical, binary, header)
+            end
+
             {:ok, result}
           end
         end,
@@ -365,12 +474,12 @@ defmodule ExAgent.Store.ETS do
   end
 
   defp update_header(headers, {:agent, key}, revision) do
-    case ExAgent.RuntimeIdentity.decode(key) do
+    case RuntimeIdentity.decode(key) do
       {:ok, {namespace, :agent, _}} ->
         put_header(headers, {namespace, key}, revision)
 
       _ ->
-        unless ExAgent.RuntimeIdentity.reserved?(key),
+        unless RuntimeIdentity.reserved?(key),
           do: put_header(headers, {nil, key}, revision)
     end
   end
@@ -400,18 +509,36 @@ defmodule ExAgent.Store.ETS do
   defp encode_result(%{record: nil}, _), do: {:ok, nil}
   defp encode_result(%{record: record}, key), do: Record.encode(record, key)
 
-  defp lookup(table, key) do
-    case :ets.lookup(table, key) do
-      [{_, binary}] -> binary
+  defp lookup(table, key), do: :ets.lookup_element(table, key, 2, nil)
+
+  defp write(table, key, binary, header \\ nil)
+  defp write(table, key, nil, _), do: :ets.delete(table, key)
+  defp write(table, key, binary, nil), do: :ets.insert(table, {key, binary})
+  defp write(table, key, binary, header), do: :ets.insert(table, {key, binary, header})
+
+  defp run_header(table, key) do
+    # A key-bound match only copies the header, including for pre-header
+    # two-tuples. Taking a full object would also fetch the journal.
+    case :ets.select(table, [{{key, :_, :"$1"}, [], [:"$1"]}]) do
+      [header] -> header
       [] -> nil
     end
   end
 
-  defp write(table, key, nil), do: :ets.delete(table, key)
-  defp write(table, key, binary), do: :ets.insert(table, {key, binary})
+  defp next_candidate(table, previous, :records), do: :ets.next_lookup(table, previous)
+  defp next_candidate(table, previous, :headers), do: {:ets.next(table, previous), nil}
 
-  defp scan(table, previous, left, acc, prefix) do
-    case :ets.next_lookup(table, previous) do
+  defp scan_field(table, key, _, :headers), do: {:ok, run_header(table, key)}
+  defp scan_field(_, key, [{key, bytes}], :records), do: {:ok, bytes}
+
+  defp scan_field(_, key, [{key, bytes, header}], :records)
+       when header == :snapshot or is_binary(header),
+       do: {:ok, bytes}
+
+  defp scan_field(_, _, _, :records), do: {:error, :invalid_record}
+
+  defp scan(table, previous, left, acc, prefix, projection) do
+    case next_candidate(table, previous, projection) do
       {{:agent, id} = key, rows} when is_binary(id) ->
         cond do
           not String.starts_with?(id, prefix) ->
@@ -421,12 +548,15 @@ defmodule ExAgent.Store.ETS do
             {:ok, Enum.reverse(acc), Storage.physical(previous)}
 
           true ->
-            case rows do
-              [{_, bytes}] ->
-                scan(table, key, left - 1, [{Storage.physical(key), bytes} | acc], prefix)
-
-              _ ->
-                {:error, :invalid_record}
+            with {:ok, field} <- scan_field(table, key, rows, projection) do
+              scan(
+                table,
+                key,
+                left - 1,
+                [{Storage.physical(key), field} | acc],
+                prefix,
+                projection
+              )
             end
         end
 

@@ -1364,6 +1364,16 @@ Los cursores públicos ligan Store, namespace y consulta. La lista mantiene
 el filtro de estado. La poda mantiene el corte y actor. El tamaño de página
 puede variar. El adaptador recibe la posición física en su mapa interno.
 
+El listado y el dashboard leen cabeceras C7 v1. Cada cabecera liga la clave
+por ámbito, la vida del registro y la revisión. Proyecta estado, pendientes
+y hora del diario. ETS escribe ambas partes en una tupla bajo el dueño.
+PostgreSQL escribe la cabecera en la fila raíz junto al cuerpo inline o las
+referencias v3. La página usa el rango de claves y el cursor de la ola 14.
+La migración SQL 4 añade la columna y el índice del rango. La reconstrucción
+valida el diario y repara la cabecera con la raíz bloqueada. Doctor puede
+compararlos en una pasada de solo lectura. `get`, las decisiones, la poda y
+la restauración leen el diario.
+
 Cada mutación devuelve el mismo `admin_reply`: `%{status, revision, replayed, continuation, pending}`,
 con `record` y `receipt` solo si `diagnostics: true`. `continuation` es la referencia para reanudar
 solo cuando esta transición dejó la revisión vigente `ready` o `approved`; un replay nunca apunta a
@@ -1444,7 +1454,7 @@ con otro digest), `:record_mismatch` (otro lifetime), `:not_found`, `:invalid_co
 `:invalid_store_return`, `:unsupported_store_capability`, `:invalid_decision`,
 `:invalid_transition` (operación no válida en el estado vigente), `:expired` (fecha límite
 vencida), `:invalid_reconciliation`, `:invalid_model_reconciliation`, `:invalid_effect_retry`,
-`:invalid_checkpoint_token`, `:invalid_scan`, `:invalid_retention`,
+`:invalid_checkpoint_token`, `:invalid_scan`, `:run_header_missing`, `:invalid_retention`,
 `:model_state_not_persistable`, `:model_state_not_restorable`, `:invalid_start` (IDs de un run
 reciente) y, en la bandeja, `:stale_request`, `:decision_conflict`, `:unsupported_decision`,
 `:tool_mismatch`, `{:invalid_args, _}` e `{:invalid_result, _}`. En registros estructurales,
@@ -2184,6 +2194,22 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Evidencia.** `eval_statistics_test.exs` cubre cambios de expectativa,
   evaluador y contexto, pares mixtos y procedencia heredada. Las pruebas de
   fixture distinguen errores de comparabilidad, replay y regresiones reales.
+
+### 2026-11-26 — Cabeceras para páginas C7 (ola 16)
+
+- **Problema.** Una página de 100 con vistazo puede transferir hasta
+  808 MiB de JSON de registros C7 y ensamblar segmentos antes de resumir.
+- **Decisión.** Derivar la cabecera C7 v1 al confirmar la revisión. Usar la
+  tupla del dueño en ETS y la misma fila raíz en SQL. Reutilizar consulta
+  y cursores. La autoridad de ejecución sigue en el diario.
+- **Alternativas.** Limitar filas conserva el coste por cuerpo. Una tabla
+  auxiliar exige otra escritura y coordinación al borrar.
+- **Impacto y migración.** SQL 4 tras 2 para escrituras C7 y páginas. Backfill
+  verificado para las filas existentes. El error `:run_header_missing`
+  identifica una cabecera pendiente. El formato del diario se conserva.
+- **Evidencia.** Las pruebas comparan las cabeceras con `get/2`, restauran
+  2.3.0 y una candidata v3, y comprueban CAS, replay, rollback y poda.
+  [Medición](../guides/durability-and-approvals.md#find-work-across-runs)
 
 ### 2026-11-26 — Informes de texto Eval sin contenido por defecto (ola 15)
 

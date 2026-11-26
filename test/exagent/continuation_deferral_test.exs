@@ -558,7 +558,7 @@ defmodule ExAgent.ContinuationDeferralTest do
 
   defp copy!(from, to) do
     {:ok, physical} = Record.key({@namespace, :agent, "run"})
-    [{^physical, bytes}] = :ets.lookup(from, physical)
+    bytes = :ets.lookup_element(from, physical, 2)
     true = :ets.insert(to, {physical, bytes})
   end
 end

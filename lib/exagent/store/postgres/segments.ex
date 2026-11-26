@@ -14,6 +14,8 @@ defmodule ExAgent.Store.Postgres.Segments do
   def manifest?(bytes) when is_binary(bytes), do: String.starts_with?(bytes, @manifest_prefix)
   def manifest?(_), do: false
 
+  def fragmented?(bytes), do: byte_size(bytes) >= @inline_bytes
+
   def migration_sql(:up, table) do
     suffix = :crypto.hash(:sha256, table) |> Base.encode16(case: :lower) |> binary_part(0, 32)
     types = segment_types_sql("'#{table}'::regclass")
@@ -211,10 +213,14 @@ defmodule ExAgent.Store.Postgres.Segments do
     @manifest_prefix <> rest
   end
 
-  def replace(repo, table, key, previous, bytes, head) do
+  def replace(repo, table, key, previous, bytes, head, header) do
     prior_ids = MapSet.new(previous || [], &elem(&1, 1))
     {data, refs, digest, added, bodies} = pack(bytes, head, previous || [], prior_ids)
     removed = prior_ids |> MapSet.difference(MapSet.new(refs || [])) |> MapSet.to_list()
+    params = [key, data, refs, digest, added, bodies, removed]
+
+    {assignment, params} =
+      if header, do: {", continuation_header = $8", params ++ [header]}, else: {"", params}
 
     # The root already exists and is locked by the caller. The sets are
     # disjoint, including when an identical fragment occurs more than once.
@@ -229,14 +235,14 @@ defmodule ExAgent.Store.Postgres.Segments do
       WHERE part.key = #{segment_key("$1", "fragment.id")} AND part.segment_parent = $1
       RETURNING part.key
     )
-    UPDATE #{table} SET data = $2, segment_refs = $3, segment_digest = $4, updated_at = clock_timestamp()
+    UPDATE #{table} SET data = $2, segment_refs = $3, segment_digest = $4, updated_at = clock_timestamp()#{assignment}
     WHERE key = $1 AND segment_parent IS NULL
       AND (SELECT count(*) FROM added) = cardinality($5)
       AND (SELECT count(*) FROM removed) = cardinality($7)
     RETURNING key
     """
 
-    case query(repo, sql, [key, data, refs, digest, added, bodies, removed]) do
+    case query(repo, sql, params) do
       {:ok, %{rows: [[^key]]}} -> :ok
       {:ok, _} -> {:error, :conflict}
       {:error, _} = error -> error

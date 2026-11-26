@@ -40,6 +40,9 @@ defmodule ExAgent.Store.Postgres do
   when it encounters a segmented document body.
   Server and Session validate descriptor options before starting.
 
+  Continuation transitions and run pages require SQL migration 4. Rebuild
+  the derived headers on existing tables with `rebuild_run_headers/1`.
+
   ## Why not own the database?
 
   A library shouldn't own your connection pool, credentials or migrations. The
@@ -51,7 +54,7 @@ defmodule ExAgent.Store.Postgres do
 
   alias ExAgent.Server.{Admission, Snapshot}
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
-  alias ExAgent.Continuation.{Record, Storage, Transition}
+  alias ExAgent.Continuation.{Record, RunHeader, Storage, Transition}
   alias ExAgent.RuntimeIdentity
   alias ExAgent.Store.Postgres.Segments
 
@@ -255,8 +258,9 @@ defmodule ExAgent.Store.Postgres do
   end
 
   @doc """
-  Install the snapshot table and its derived header projection. Version 2
-  computes headers for existing rows and builds an index under a table lock.
+  Install the snapshot table and the schema for snapshot and continuation
+  headers (versions 1, 2 and 4). Use `rebuild_run_headers/1` for preexisting
+  continuation rows. Version 2 computes snapshot headers under a table lock.
 
   Call this from a versioned Ecto migration with migration locking enabled, or
   from a single release task before starting the replicas. If several nodes
@@ -265,7 +269,7 @@ defmodule ExAgent.Store.Postgres do
   """
   @spec migrate(module(), String.t()) :: :ok | {:error, term()}
   def migrate(repo, table \\ @default_table) do
-    statements = for v <- [1, 2], sql <- migration_sql(:up, version: v, table: table), do: sql
+    statements = for v <- [1, 2, 4], sql <- migration_sql(:up, version: v, table: table), do: sql
 
     Enum.reduce_while(statements, :ok, fn sql, :ok ->
       case repo.query(sql, []) do
@@ -283,6 +287,9 @@ defmodule ExAgent.Store.Postgres do
   Version 3 adds the optional fragmented layout and rejects existing segment
   columns with incompatible types. Its rollback requires a table with no
   fragmented documents.
+
+  Version 4 adds a continuation header column and a scoped key index. Apply
+  it after version 2. Its rollback removes only the derived objects.
   """
   @spec migration_sql(:up | :down, keyword()) :: [String.t()]
   def migration_sql(direction, opts) do
@@ -305,8 +312,30 @@ defmodule ExAgent.Store.Postgres do
       {3, direction} when direction in [:up, :down] ->
         Segments.migration_sql(direction, table)
 
+      {4, direction} when direction in [:up, :down] ->
+        run_header_migration(direction, table)
+
       _ ->
         raise ArgumentError, "unsupported Store.Postgres migration"
+    end
+  end
+
+  defp run_header_migration(direction, table) do
+    suffix = :crypto.hash(:sha256, table) |> Base.encode16(case: :lower) |> binary_part(0, 32)
+    index = "exagent_run_headers_v4_" <> suffix
+
+    case direction do
+      :up ->
+        [
+          "ALTER TABLE #{table} ADD COLUMN IF NOT EXISTS continuation_header text",
+          ~s|CREATE INDEX IF NOT EXISTS #{index} ON #{table} (key COLLATE "C") WHERE #{run_scope_filter()}|
+        ]
+
+      :down ->
+        [
+          "DROP INDEX IF EXISTS #{index}",
+          "ALTER TABLE #{table} DROP COLUMN IF EXISTS continuation_header"
+        ]
     end
   end
 
@@ -596,28 +625,37 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp write_record(db, physical, key, refs, result) do
+  defp write_record({_, _, segments?} = db, physical, key, refs, result) do
     with {:ok, binary} <- Record.encode(result.record, key),
+         header = RunHeader.encode(result.record, segments? and Segments.fragmented?(binary)),
          :ok <-
            replace_document(
              db,
              physical,
              refs,
              binary,
-             {:record, result.record["record_version"]}
+             {:record, result.record["record_version"]},
+             header
            ) do
       {:ok, result}
     end
   end
 
-  defp replace_document({repo, table, true}, key, refs, bin, head),
-    do: Segments.replace(repo, table, key, refs, bin, Segments.head(head))
+  defp replace_document(db, key, refs, bin, head, header \\ nil)
 
-  defp replace_document({repo, table, false}, key, nil, bin, _head) do
-    sql =
-      "UPDATE #{table} SET data = $2, updated_at = clock_timestamp() WHERE key = $1 RETURNING key"
+  defp replace_document({repo, table, true}, key, refs, bin, head, header),
+    do: Segments.replace(repo, table, key, refs, bin, Segments.head(head), header)
 
-    case private_query(repo, sql, [key, bin]) do
+  defp replace_document({repo, table, false}, key, nil, bin, _head, header) do
+    {assignment, params} =
+      if header, do: {", continuation_header = $3", [key, bin, header]}, else: {"", [key, bin]}
+
+    sql = """
+    UPDATE #{table} SET data = $2, updated_at = clock_timestamp()#{assignment}
+    WHERE key = $1 RETURNING key
+    """
+
+    case private_query(repo, sql, params) do
       {:ok, %{rows: [[^key]]}} -> :ok
       {:error, _} = error -> error
       _ -> {:error, :conflict}
@@ -666,29 +704,62 @@ defmodule ExAgent.Store.Postgres do
 
   @impl true
   def scan_records(config, namespace, query) do
-    with {:ok, {limit, after_key}} <- Storage.scan_query(namespace, query) do
+    with {:ok, {limit, after_key, projection}} <- Storage.scan_query(namespace, query) do
       {repo, table, segments?} = conf(config)
-      {source, fields} = document_projection(table, segments?)
+      {source, fields} = scan_projection(table, segments?, projection)
       prefix = agent_key(RuntimeIdentity.namespace_prefix(namespace))
       {op, lower} = keyset_start(prefix, after_key)
-      roots = if segments?, do: " AND segment_parent IS NULL", else: ""
 
       # Seek only agent roots in this namespace before applying the limit.
       sql = """
       SELECT key, #{Enum.join(fields, ", ")} FROM #{source}
-      WHERE key COLLATE "C" #{op} $1 AND key COLLATE "C" < $2#{roots}
+      WHERE key COLLATE "C" #{op} $1 AND key COLLATE "C" < $2#{root_filter(segments?)}
+        AND #{run_scope_filter()}
       ORDER BY key COLLATE "C" LIMIT $3
       """
 
       with {:ok, %{rows: rows}} <-
-             private_query(repo, sql, [lower, prefix_upper(prefix), limit + 1]),
-           {page, lookahead} <- Enum.split(rows, limit),
-           {:ok, documents} <- ExAgent.Store.Inventory.collect(page, &scan_document/1) do
-        cursor = if lookahead != [], do: documents |> List.last() |> elem(0)
-        Storage.page(documents, namespace, cursor)
+             private_query(repo, sql, [lower, prefix_upper(prefix), limit + 1]) do
+        scan_page(rows, namespace, limit, segments?, projection)
       end
     end
   end
+
+  defp scan_projection(table, _segments?, :headers),
+    do: {table, ["continuation_header", "snapshot_revision <> '-1'"]}
+
+  defp scan_projection(table, segments?, :records), do: document_projection(table, segments?)
+
+  defp root_filter(true), do: " AND segment_parent IS NULL"
+  defp root_filter(false), do: ""
+
+  defp run_scope_filter,
+    do: ~s|key COLLATE "C" LIKE '#{agent_key(RuntimeIdentity.reserved_prefix())}%'|
+
+  defp scan_page(rows, namespace, limit, segments?, projection) do
+    {page, lookahead} = Enum.split(rows, limit)
+    decode = if projection == :headers, do: &scan_header/1, else: &scan_document/1
+
+    with {:ok, fields} <- ExAgent.Store.Inventory.collect(page, decode) do
+      cursor = if lookahead != [], do: fields |> List.last() |> elem(0)
+
+      case projection do
+        :headers -> Storage.header_page(fields, namespace, cursor, segments?)
+        :records -> Storage.page(fields, namespace, cursor)
+      end
+    end
+  end
+
+  defp scan_header([key, header, snapshot?]) when is_binary(key) do
+    # The v2 projection is NULL for record envelopes and -1 for bad snapshots.
+    case {header, snapshot?} do
+      {value, nil} -> {:ok, {key, value}}
+      {nil, true} -> {:ok, {key, :snapshot}}
+      _ -> {:error, :invalid_record}
+    end
+  end
+
+  defp scan_header(_), do: {:error, :invalid_store_return}
 
   defp scan_document([_, nil]), do: {:error, :invalid_record}
 
@@ -697,6 +768,118 @@ defmodule ExAgent.Store.Postgres do
   end
 
   defp scan_document(_), do: {:error, :invalid_store_return}
+
+  @doc """
+  Backfill continuation headers after applying version 4 to an existing table.
+  Reads one journal at a time through the configured layout and locks its
+  root while repairing the header. It leaves the journal bytes, its revision,
+  fragments and update time intact. If interrupted, rerun the operation.
+
+  Run with the same Repo and table as the writers. Use the segmented
+  descriptor when the table contains fragments.
+  """
+  @spec rebuild_run_headers(module() | {module(), keyword()}) :: :ok | {:error, term()}
+  def rebuild_run_headers(config), do: maintain_run_headers(conf(config), :rebuild, "")
+
+  @doc """
+  Read each eligible journal and compare its projected header to the current
+  stored header. This is a read-only table scan with bounded journal reads.
+  Run after backfill and before starting the writers, or as an explicit
+  integrity check. Stops at the first unreadable journal or mismatched header.
+  """
+  @spec verify_run_headers(module() | {module(), keyword()}) :: :ok | {:error, term()}
+  def verify_run_headers(config), do: maintain_run_headers(conf(config), :verify, "")
+
+  defp maintain_run_headers({repo, table, segments?} = db, mode, after_key) do
+    sql = """
+    SELECT key FROM #{table}
+    WHERE key COLLATE "C" > $1#{root_filter(segments?)} AND #{run_scope_filter()}
+      AND (snapshot_revision IS NULL OR snapshot_revision = '-1' OR continuation_header IS NOT NULL)
+    ORDER BY key COLLATE "C" LIMIT 100
+    """
+
+    with {:ok, %{rows: rows}} <- private_query(repo, sql, [after_key]),
+         :ok <- maintain_header_rows(db, mode, rows) do
+      case List.last(rows) do
+        [key] when length(rows) == 100 -> maintain_run_headers(db, mode, key)
+        _ -> :ok
+      end
+    end
+  end
+
+  defp maintain_header_rows(db, mode, rows) do
+    Enum.reduce_while(rows, :ok, fn ["agent:" <> id = physical], :ok ->
+      result =
+        case RuntimeIdentity.decode(id) do
+          {:ok, {_, :agent, _} = key} -> maintain_header(db, mode, physical, id, key)
+          _ -> :ok
+        end
+
+      case result do
+        :ok -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp maintain_header({repo, table, _} = db, :rebuild, physical, id, key) do
+    sql = """
+    UPDATE #{table} SET continuation_header = $2
+    WHERE key = $1 AND continuation_header COLLATE "C" IS DISTINCT FROM $2
+    RETURNING continuation_header
+    """
+
+    case transaction(repo, fn ->
+           with {:ok, {bytes, refs}} when not is_nil(bytes) <- lock_document(db, physical),
+                {:ok, expected} <- journal_header(bytes, key, id, not is_nil(refs)) do
+             case private_query(repo, sql, [physical, expected]) do
+               {:ok, %{rows: rows}} when rows in [[], [[expected]]] -> {:ok, :ok}
+               {:error, _} = error -> error
+               _ -> {:error, :invalid_store_return}
+             end
+           else
+             # A root that disappeared after the key scan is unlocked. A
+             # new lifetime can occupy the key before our next statement.
+             {:ok, {nil, _}} -> {:ok, :ok}
+             {:error, _} = error -> error
+           end
+         end) do
+      {:ok, :ok} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  defp maintain_header({repo, table, segments?}, :verify, physical, id, key) do
+    {source, fields} = document_projection(table, segments?)
+
+    sql = """
+    SELECT #{Enum.join(fields, ", ")}, continuation_header FROM #{source}
+    WHERE key = $1#{root_filter(segments?)}
+    """
+
+    case private_query(repo, sql, [physical]) do
+      {:ok, %{rows: [row]}} ->
+        {document, [stored]} = Enum.split(row, -1)
+        segmented? = segments? and not is_nil(List.last(document))
+
+        with {:ok, bytes} <- decode_document(document),
+             {:ok, expected} <- journal_header(bytes, key, id, segmented?),
+             do: RunHeader.verify(stored, expected)
+
+      {:ok, %{rows: []}} ->
+        :ok
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp journal_header(bytes, key, id, segmented?) do
+    case Storage.project_run_header(bytes, key, id, segmented?) do
+      {:ok, :snapshot} -> {:ok, nil}
+      result -> result
+    end
+  end
 
   defp locked_row(repo, table, key) do
     case private_query(repo, "SELECT data FROM #{table} WHERE key = $1 FOR UPDATE", [key]) do

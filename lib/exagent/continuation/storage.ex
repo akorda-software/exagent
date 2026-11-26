@@ -1,12 +1,33 @@
 defmodule ExAgent.Continuation.Storage do
   @moduledoc false
-  alias ExAgent.Continuation.Record
+  alias ExAgent.Continuation.{Record, RunHeader}
   alias ExAgent.{RuntimeIdentity, SnapshotData}
   alias ExAgent.Server.Snapshot
   alias ExAgent.Session.Snapshot, as: SessionSnapshot
 
   def record(nil, _), do: {:ok, nil}
   def record(binary, key), do: Record.decode_stored(binary, key)
+
+  # Maintenance projects through the journal reader. SQL callers assemble and
+  # validate fragments before passing the journal to it.
+  def project_run_header(bytes, key, physical_id, segmented?) do
+    case record(bytes, key) do
+      {:ok, nil} ->
+        {:ok, nil}
+
+      {:ok, journal} ->
+        {:ok, RunHeader.encode(journal, segmented?)}
+
+      {:error, :legacy_snapshot} ->
+        case snapshot(bytes, :agent, physical_id) do
+          {:ok, _} -> {:ok, :snapshot}
+          {:error, _} -> {:error, :invalid_record}
+        end
+
+      {:error, _} = error ->
+        error
+    end
+  end
 
   # Used within the SAME write lock/transaction as the legacy mutation.
   def legacy_writable(nil), do: :ok
@@ -62,11 +83,12 @@ defmodule ExAgent.Continuation.Storage do
   def scan_query(namespace, query) when is_binary(namespace) and is_map(query) do
     limit = Map.get(query, :limit, 50)
     after_key = Map.get(query, :after)
+    projection = Map.get(query, :projection, :records)
 
-    if Enum.all?(Map.keys(query), &(&1 in [:limit, :after])) and
-         is_integer(limit) and limit in 1..100 and
+    if Enum.all?(Map.keys(query), &(&1 in [:limit, :after, :projection])) and
+         is_integer(limit) and limit in 1..100 and projection in [:records, :headers] and
          RuntimeIdentity.validate(namespace, "") == :ok and scan_position?(after_key, namespace),
-       do: {:ok, {limit, after_key}},
+       do: {:ok, {limit, after_key, projection}},
        else: {:error, :invalid_scan}
   end
 
@@ -93,6 +115,22 @@ defmodule ExAgent.Continuation.Storage do
                {:error, :invalid_store_return}
            end) do
       {:ok, %{records: records, cursor: cursor}}
+    end
+  end
+
+  def header_page(rows, namespace, cursor, segments?) do
+    with {:ok, headers} <-
+           ExAgent.Store.Inventory.collect(rows, fn
+             {"agent:" <> id, header} ->
+               case RuntimeIdentity.decode(id) do
+                 {:ok, {^namespace, :agent, _} = key} -> RunHeader.read(header, key, segments?)
+                 _ -> :skip
+               end
+
+             _ ->
+               {:error, :invalid_store_return}
+           end) do
+      {:ok, %{headers: headers, cursor: cursor}}
     end
   end
 end

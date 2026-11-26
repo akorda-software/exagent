@@ -1,7 +1,7 @@
 defmodule ExAgent.ContinuationPostgresContractTest do
   use ExUnit.Case, async: true
   alias ExAgent.{Continuation, Server, Session, Store, RuntimeIdentity}
-  alias ExAgent.Continuation.Record
+  alias ExAgent.Continuation.{Record, RunHeader}
   import ExAgent.Test.ContinuationFixtures
 
   # Scripted Repo protocol fixture ONLY. No SQL engine, durable storage, concurrent
@@ -76,11 +76,13 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     assert Repo.remaining() == []
     assert_receive {:transaction, [timeout: 5_000]}
     assert_receive :commit
-    assert_receive {:sql, update, [key, written]}
-    # The first two setup queries do not have two parameters; receive selects UPDATE.
+    assert_receive {:sql, update, [key, written, header]}
     assert update =~ "UPDATE"
+    assert update =~ "data = $2"
+    assert update =~ "continuation_header = $3"
     assert key == physical()
     assert {:ok, ^claimed} = Record.decode(written, key())
+    assert {:ok, %{status: :claimed, revision: 2}} = RunHeader.read(header, key(), false)
   end
 
   defp cancelled_bytes do
@@ -271,19 +273,23 @@ defmodule ExAgent.ContinuationPostgresContractTest do
 
     Repo.script([
       {fn sql, [^prefix, ^range_end, 3] ->
-         sql =~ order and sql =~ ~s|key COLLATE "C" >= $1 AND key COLLATE "C" < $2|
+         sql =~ order and sql =~ ~s|key COLLATE "C" >= $1 AND key COLLATE "C" < $2| and
+           String.starts_with?(sql, "SELECT key, continuation_header, snapshot_revision <>")
        end, {:error, :synthetic_db_failure}}
     ])
 
     assert {:error, :synthetic_db_failure} = Continuation.list_runs(store(), limit: 2)
-    {:ok, bytes} = Record.encode(ready(), key())
-    Repo.script([step(order, [[physical(), bytes]])])
+    header = RunHeader.encode(ready(), false)
+    Repo.script([step(order, [[physical(), header, nil]])])
 
     assert {:ok, %{items: [%{id: "conversation", status: :ready}], cursor: nil}} =
              Continuation.list_runs(store(), limit: 2)
 
-    Repo.script([step(order, [[physical(), nil]])])
+    Repo.script([step(order, [[physical(), "{}", nil]])])
     assert {:error, :invalid_record} = Continuation.list_runs(store(), limit: 2)
+
+    Repo.script([step(order, [[physical(), nil, nil]])])
+    assert {:error, :run_header_missing} = Continuation.list_runs(store(), limit: 2)
     assert Repo.remaining() == []
   end
 
@@ -293,7 +299,7 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     order = ~s|ORDER BY key COLLATE "C" LIMIT $3|
 
     Repo.script([
-      step(order, [[long_key, "{}"], [physical(), "{}"]]),
+      step(order, [[long_key, nil, true], [physical(), nil, true]]),
       {fn sql, [^long_key, _, 2] -> sql =~ ~s|key COLLATE "C" > $1| end, {:ok, %{rows: []}}}
     ])
 
@@ -305,6 +311,20 @@ defmodule ExAgent.ContinuationPostgresContractTest do
              Continuation.list_runs(store(), limit: 1, after: cursor)
 
     assert Repo.remaining() == []
+  end
+
+  test "backfill skips a root that disappeared before it could lock it" do
+    config = {Repo, table: "r4_fixture"}
+
+    Repo.script([
+      step("SELECT key FROM", [[physical()]]),
+      step("SET LOCAL", []),
+      step("FOR UPDATE", [])
+    ])
+
+    assert :ok = Store.Postgres.rebuild_run_headers(config)
+    assert Repo.remaining() == []
+    refute_received {:sql, "UPDATE" <> _, _}
   end
 
   test "PostgreSQL descriptor options are validated before runtime startup" do
