@@ -13,6 +13,8 @@ defmodule ExAgent.Test.ConversationCluster do
     @ets ExAgent.Store.ETS
 
     @impl true
+    def capabilities({node, table, _gate}), do: capabilities({node, table})
+
     def capabilities({node, table}),
       do: %{remote(node, :capabilities, [table]) | durability: :durable}
 
@@ -21,6 +23,8 @@ defmodule ExAgent.Test.ConversationCluster do
       do: remote(node, :save_agent_snapshot, [table, snapshot])
 
     @impl true
+    def load_agent_snapshot({node, table, _gate}, id), do: load_agent_snapshot({node, table}, id)
+
     def load_agent_snapshot({node, table}, id),
       do: remote(node, :load_agent_snapshot, [table, id])
 
@@ -44,6 +48,14 @@ defmodule ExAgent.Test.ConversationCluster do
       do: remote(node, :delete_session_snapshot, [table, id])
 
     @impl true
+    def load_record({node, table, gate}, key) do
+      send(gate, {:restoring, self()})
+
+      receive do
+        :restore -> load_record({node, table}, key)
+      end
+    end
+
     def load_record({node, table}, key), do: remote(node, :load_record, [table, key])
 
     @impl true
@@ -165,9 +177,9 @@ defmodule ExAgent.Test.ConversationCluster do
     holder =
       spawn(fn ->
         result =
-          Conversations.start_link(
-            [name: name, server: {__MODULE__, :server_options, [store]}, partitions: 1] ++ opts
-          )
+          [name: name, server: {__MODULE__, :server_options, [store]}, partitions: 1]
+          |> Keyword.merge(opts)
+          |> Conversations.start_link()
 
         send(parent, {:started, self(), result})
         receive do: (:stop -> :ok)
@@ -179,6 +191,34 @@ defmodule ExAgent.Test.ConversationCluster do
       10_000 -> {:error, :timeout}
     end
   end
+
+  def restoration_gate do
+    spawn(fn ->
+      receive do
+        {:restoring, owner} ->
+          receive do
+            {:await, pid} -> send(pid, {:restoring, owner})
+          end
+      end
+    end)
+  end
+
+  def await_restoring(gate) do
+    send(gate, {:await, self()})
+
+    receive do
+      {:restoring, pid} -> pid
+    after
+      5_000 -> :timeout
+    end
+  end
+
+  def unexpected_factory(_key) do
+    :persistent_term.put({__MODULE__, :unexpected_factory}, true)
+    raise "a registered owner already exists"
+  end
+
+  def unexpected_factory?, do: :persistent_term.get({__MODULE__, :unexpected_factory}, false)
 
   @doc "The distinct replies of `count` concurrent ensure/3 calls."
   def ensure_many(name, key, count) do

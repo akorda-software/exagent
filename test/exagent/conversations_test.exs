@@ -5,6 +5,7 @@ defmodule ExAgent.ConversationsTest do
   alias ExAgent.Models.Test
   @name __MODULE__.Chats
   @key {"lifecycle", "chat"}
+  @activation_event [:exagent, :conversations, :activation]
 
   defmodule SlowStore do
     def load_agent_snapshot(owner, _id) do
@@ -69,10 +70,17 @@ defmodule ExAgent.ConversationsTest do
     for {key, opts} <- [
           {:name, [name: self(), server: factory]},
           {:server, [name: @name, server: fn -> :invalid end]},
-          {:partitions, [name: @name, server: factory, partitions: 0]}
+          {:partitions, [name: @name, server: factory, partitions: 0]},
+          {:max_activations, [name: @name, server: factory, max_activations: 1025]},
+          {:max_activation_waiters, [name: @name, server: factory, max_activation_waiters: 0]},
+          {:factory_timeout, [name: @name, server: factory, factory_timeout: :infinity]}
         ] do
       assert_raise ArgumentError, ~r/invalid Conversations option #{inspect(key)}/, fn ->
         Conversations.start_link(opts)
+      end
+
+      assert_raise ArgumentError, ~r/invalid Conversations option #{inspect(key)}/, fn ->
+        Conversations.child_spec(opts)
       end
     end
 
@@ -270,6 +278,7 @@ defmodule ExAgent.ConversationsTest do
         end
       )
 
+    gate = observe_activation()
     long = Task.async(fn -> Conversations.ensure(@name, key, timeout: 5_000) end)
     assert_receive {:factory, ^key, factory}, 2_000
 
@@ -289,17 +298,10 @@ defmodule ExAgent.ConversationsTest do
     assert Process.alive?(factory)
 
     # The activation drops timed-out callers while they are still alive.
-    assert Enum.any?(1..100, fn _ ->
-             %{flights: %{^key => %{waiters: waiters}}, refs: refs} =
-               :sys.get_state(Module.concat(@name, Activations))
-
-             if map_size(waiters) == 1 and map_size(refs) == 2 do
-               true
-             else
-               Process.sleep(5)
-               false
-             end
-           end)
+    for _ <- short, do: assert_receive({:activation, %{count: 1}, %{status: :wait_timeout}})
+    assert %{flights: %{^key => %{waiters: waiters}}, refs: refs} = :sys.get_state(gate)
+    assert map_size(waiters) == 1
+    assert map_size(refs) == 2
 
     for %{pid: pid} = task <- short do
       send(pid, :finish)
@@ -348,6 +350,221 @@ defmodule ExAgent.ConversationsTest do
     refute_received {:factory, ^blocked, _}
   end
 
+  test "a full activation queue rejects excess callers before monitoring them", context do
+    parent = self()
+
+    key =
+      manager(context, %Test{},
+        max_activations: 1,
+        max_activation_waiters: 1,
+        server: fn key ->
+          send(parent, {:factory, key, self()})
+
+          receive do
+            :release -> options(key, %Test{})
+          end
+        end
+      )
+
+    gate = observe_activation()
+    first = Task.async(fn -> Conversations.ensure(@name, key, timeout: :infinity) end)
+    assert_receive {:factory, ^key, worker}, 2_000
+    assert_receive {:activation, %{count: 1}, %{status: :waiting}}
+
+    1..32
+    |> Task.async_stream(fn _ -> Conversations.ensure(@name, key, timeout: :infinity) end,
+      max_concurrency: 32
+    )
+    |> Enum.each(fn reply ->
+      assert reply == {:ok, {:error, {:start_failed, :activation_queue_full}}}
+    end)
+
+    assert {:error, {:start_failed, :activation_queue_full}} =
+             Conversations.call(@name, key, fn _ -> flunk("callback was dispatched") end)
+
+    for _ <- 1..33 do
+      assert_receive {:activation, %{count: 1} = measures, %{status: :queue_full} = metadata}
+      assert measures == %{count: 1}
+      assert metadata == %{status: :queue_full}
+    end
+
+    assert %{flights: %{^key => %{waiters: waiters}}, refs: refs} = :sys.get_state(gate)
+    assert map_size(waiters) == 1
+    assert map_size(refs) == 2
+    refute_received {:factory, ^key, _}
+
+    send(worker, :release)
+    assert {:ok, owner} = Task.await(first)
+    assert {:ok, ^owner} = Conversations.ensure(@name, key)
+  end
+
+  test "the factory expires independently of callers and releases the cold key", context do
+    parent = self()
+    attempts = :atomics.new(1, [])
+
+    key =
+      manager(context, %Test{},
+        max_activations: 1,
+        factory_timeout: 250,
+        server: fn key ->
+          if :atomics.add_get(attempts, 1, 1) == 1 do
+            send(parent, {:factory, key, self()})
+
+            receive do
+              :release -> :ok
+            end
+          end
+
+          options(key, %Test{})
+        end
+      )
+
+    gate = observe_activation()
+    caller = Task.async(fn -> Conversations.ensure(@name, key, timeout: :infinity) end)
+    assert_receive {:factory, ^key, worker}, 2_000
+    ref = Process.monitor(worker)
+    assert Task.await(caller) == {:error, {:start_failed, :factory_timeout}}
+    assert_receive {:DOWN, ^ref, :process, ^worker, :killed}
+    assert_received {:activation, %{count: 1}, %{status: :factory_timeout}}
+    assert :sys.get_state(gate).refs == %{}
+    assert GenServer.whereis(Conversations.via(@name, key)) == nil
+
+    assert {:ok, _} = Conversations.ensure(@name, {"lifecycle", "next"})
+    assert {:ok, _} = Conversations.ensure(@name, key)
+    assert :atomics.get(attempts, 1) == 3
+  end
+
+  test "a timed out caller frees its monitor while the factory continues", context do
+    parent = self()
+
+    key =
+      manager(context, %Test{},
+        max_activation_waiters: 1,
+        server: fn key ->
+          send(parent, {:factory, key, self()})
+
+          receive do
+            :release -> options(key, %Test{})
+          end
+        end
+      )
+
+    gate = observe_activation()
+
+    short =
+      Task.async(fn ->
+        send(parent, {:short_result, Conversations.ensure(@name, key, timeout: 300)})
+
+        receive do
+          :finish -> :ok
+        end
+      end)
+
+    assert_receive {:factory, ^key, worker}, 2_000
+    assert_receive {:activation, %{count: 1}, %{status: :waiting}}
+    assert_receive {:activation, %{count: 1}, %{status: :wait_timeout}}, 2_000
+    assert_receive {:short_result, {:error, :result_unconfirmed}}
+    assert Process.alive?(short.pid)
+    assert %{flights: %{^key => %{waiters: waiters}}, refs: refs} = :sys.get_state(gate)
+    assert waiters == %{}
+    assert map_size(refs) == 1
+    assert {:monitors, [{:process, ^worker}]} = Process.info(gate, :monitors)
+
+    next = Task.async(fn -> Conversations.ensure(@name, key, timeout: :infinity) end)
+    assert_receive {:activation, %{count: 1}, %{status: :waiting}}
+    refute_received {:factory, ^key, _}
+    send(worker, :release)
+    assert {:ok, _} = Task.await(next)
+    send(short.pid, :finish)
+    assert :ok = Task.await(short)
+  end
+
+  test "losing the launch worker leaves a dispatched start reserved until it settles",
+       context do
+    parent = self()
+
+    key =
+      manager(context, %Test{},
+        max_activations: 1,
+        server: fn key ->
+          send(parent, {:factory, key})
+          [agent: ExAgent.new(model: %Test{}), store: {SlowStore, parent}]
+        end
+      )
+
+    gate = observe_activation()
+    first = Task.async(fn -> Conversations.ensure(@name, key, timeout: :infinity) end)
+    assert_receive {:factory, ^key}, 2_000
+    assert_receive {:restoring, owner}, 2_000
+    assert %{flights: %{^key => %{task: %{pid: launcher}}}} = :sys.get_state(gate)
+    Process.exit(launcher, :kill)
+
+    assert Task.await(first) == {:error, :result_unconfirmed}
+    assert {:error, :result_unconfirmed} = Conversations.ensure(@name, key)
+    assert {:error, :unavailable} = Conversations.ensure(@name, {"lifecycle", "next"})
+    refute_received {:factory, ^key}
+    refute_received {:restoring, _}
+
+    send(owner, :missing)
+    assert_receive {:activation, %{count: 1}, %{status: :reconciled}}, 2_000
+    assert {:ok, ^owner} = Conversations.ensure(@name, key)
+    assert :sys.get_state(gate).refs == %{}
+    refute_received {:factory, ^key}
+  end
+
+  test "a queued OTP start is disarmed if its launch worker dies before initialization",
+       context do
+    key = manager(context, %Test{}, partitions: 1)
+    partitions = Module.concat(@name, Partitions)
+    partition = GenServer.whereis({:via, PartitionSupervisor, {partitions, key}})
+
+    session = :trace.session_create(:conversation_launch, self(), [])
+    tasks = Process.whereis(ExAgent.TaskSupervisor)
+    assert 1 = :trace.process(session, tasks, true, [:send, :set_on_spawn])
+    :ok = :sys.suspend(partition)
+
+    try do
+      first = Task.async(fn -> Conversations.ensure(@name, key, timeout: :infinity) end)
+
+      assert_receive {:trace, launcher, :send, {:"$gen_call", _, {:start_child, _}} = request,
+                      ^partition},
+                     2_000
+
+      assert {:messages, messages} = Process.info(partition, :messages)
+      assert request in messages
+      Process.exit(launcher, :kill)
+      assert Task.await(first) == {:error, :result_unconfirmed}
+    after
+      :ok = :sys.resume(partition)
+      :trace.session_destroy(session)
+    end
+
+    assert %{active: 0} = DynamicSupervisor.count_children(partition)
+    assert GenServer.whereis(Conversations.via(@name, key)) == nil
+    assert {:ok, _} = Conversations.ensure(@name, key)
+    assert %{active: 1} = DynamicSupervisor.count_children(partition)
+  end
+
+  defp observe_activation do
+    gate = Process.whereis(Module.concat(@name, Activations))
+    handler = {__MODULE__, make_ref()}
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        @activation_event,
+        &__MODULE__.record_activation/4,
+        {gate, self()}
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    gate
+  end
+
+  def record_activation(_event, measurements, metadata, {gate, parent}) do
+    if self() == gate, do: send(parent, {:activation, measurements, metadata})
+  end
+
   test "a creation waiter can continue a restore-only miss without a second factory", context do
     parent = self()
 
@@ -359,19 +576,13 @@ defmodule ExAgent.ConversationsTest do
         end
       )
 
+    observe_activation()
     strict = Task.async(fn -> Conversations.ensure(@name, key, create: false) end)
     assert_receive {:factory, ^key}, 2_000
     assert_receive {:restoring, restoring}, 2_000
-
-    gate = Process.whereis(Module.concat(@name, Activations))
-    :sys.suspend(gate)
+    assert_receive {:activation, %{count: 1}, %{status: :waiting}}
     creator = Task.async(fn -> Conversations.ensure(@name, key) end)
-
-    try do
-      assert await_mailbox(gate, 1)
-    after
-      :sys.resume(gate)
-    end
+    assert_receive {:activation, %{count: 1}, %{status: :waiting}}
 
     send(restoring, :missing)
     assert Task.await(strict) == {:error, :not_found}
@@ -651,6 +862,25 @@ defmodule ExAgent.ConversationsTest do
     assert_receive {:model, worker}
     assert Conversations.whereis(@name, key) not in [nil, pid]
     send(worker, :release)
+  end
+
+  test "a local non-delivery retries when death is known without a pending DOWN", context do
+    key = manager(context, %Test{})
+    assert {:ok, old_owner} = Conversations.ensure(@name, key)
+
+    result =
+      Conversations.call(@name, key, fn pid ->
+        if pid == old_owner do
+          :ok = GenServer.stop(pid)
+          assert_receive {:DOWN, _, :process, ^pid, :normal}
+        end
+
+        Server.send_message(pid, "only once", request_id: "one")
+      end)
+
+    assert {:ok, %{request_id: "one"}} = result
+    assert {:ok, new_owner} = Conversations.ensure(@name, key)
+    refute new_owner == old_owner
   end
 
   test "invalid scope and missing persistence fail before activation", context do

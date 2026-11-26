@@ -77,14 +77,27 @@ ExAgent.Conversations.call(MyApp.Chats, key, &ExAgent.Server.chat(&1, "Hello!"))
 The manager looks up an initialized owner first. Cold callers for the same
 key share one activation on the node. `max_activations:` sets the number of
 distinct cold keys it can activate at once (16 by default, in `1..1024`).
-A new key at capacity returns `{:error, :unavailable}`. Callers can still
-use existing owners and join keys already activating.
+A new key at capacity returns `{:error, :unavailable}`.
+`max_activation_waiters:` caps the waiting callers for one key, including
+the first caller (128 by default, in `1..1024`). At that limit, the
+manager immediately returns `{:error, {:start_failed, :activation_queue_full}}`.
+An initialized owner remains available at either limit.
 
-Each caller has its own `timeout:` (5,000 ms by default). After
-`{:error, :result_unconfirmed}` from `ensure/3`, use `whereis/2` to check if
-the owner finished starting. A timeout leaves the shared attempt running.
-`call/4` reports `{:error, :unavailable}` if activation timed out before it
-could invoke the callback.
+Each caller has its own `timeout:` (5,000 ms by default). An expired
+caller releases its wait slot and receives `{:error, :result_unconfirmed}`.
+A cold request that reaches the manager after its deadline skips activation.
+Use `whereis/2` to check if the owner finished starting. After a lost
+startup acknowledgement, the manager keeps the activation reserved while the
+supervisor may still initialize it. New activations consult the registry,
+including owners still restoring on a connected node.
+
+`factory_timeout:` gives the manager its own deadline to prepare Server
+options (5,000 ms by default, in `1..4294967295`). It stops that worker and
+releases the cold slot. Callers still waiting receive
+`{:error, {:start_failed, :factory_timeout}}`. The deadline ends before
+Server initialization and Store restore. `call/4` reports
+`{:error, :unavailable}` for unconfirmed activation because it has yet to
+invoke the callback. It propagates both typed `:start_failed` receipts.
 
 A crashed or evicted owner is restored on the next activation. Pass
 `create: false` to use an existing owner or restore from the Store.

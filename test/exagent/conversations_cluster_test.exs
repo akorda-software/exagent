@@ -122,6 +122,46 @@ defmodule ExAgent.ConversationsClusterTest do
   end
 
   @tag :distributed
+  test "a connected replica consults the registered owner while it is still restoring" do
+    {a, a_node} = peer("restoring_owner")
+    {b, b_node} = peer("activation_caller")
+    connect(a, b, b_node)
+    store = {Cluster.RemoteStore, {a_node, Store.ETS}}
+
+    for p <- [a, b], do: assert({:ok, _} = call(p, Application, :ensure_all_started, [:exagent]))
+
+    gate = call(a, Cluster, :restoration_gate, [])
+    gated_store = {Cluster.RemoteStore, {a_node, Store.ETS, gate}}
+
+    assert {:ok, _} =
+             call(a, Cluster, :start_conversations, [@name, gated_store, [registry: :global]])
+
+    assert {:ok, _} =
+             call(b, Cluster, :start_conversations, [
+               @name,
+               store,
+               [registry: :global, server: {Cluster, :unexpected_factory, []}]
+             ])
+
+    first =
+      Task.async(fn -> call(a, Conversations, :ensure, [@name, @key, [timeout: :infinity]]) end)
+
+    owner = call(a, Cluster, :await_restoring, [gate])
+    assert is_pid(owner)
+    assert :ok = call(b, :global, :sync, [])
+    assert call(b, :global, :whereis_name, [{Conversations, @name, @key}]) == owner
+    assert call(b, Conversations, :whereis, [@name, @key]) == nil
+
+    assert {:error, :result_unconfirmed} =
+             call(b, Conversations, :ensure, [@name, @key, [timeout: 250]])
+
+    assert :restore = call(a, Kernel, :send, [owner, :restore])
+    assert {:ok, ^owner} = Task.await(first)
+    assert {:ok, ^owner} = call(b, Conversations, :ensure, [@name, @key])
+    refute call(b, Cluster, :unexpected_factory?, [])
+  end
+
+  @tag :distributed
   test "a timed out read of a remote owner returns unavailable" do
     {a, a_node} = peer("read_owner")
     {b, b_node} = peer("reader")

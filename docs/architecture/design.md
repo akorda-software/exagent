@@ -981,12 +981,24 @@ conversación, el `call_ref` estable y un `operation_id` nuevo por lectura.
 El constructor de Conversations valida el nombre registrado local y la
 factoría `:server` en el llamante mediante `ArgumentError`.
 Conversations busca primero un dueño inicializado. Cada gestor del nodo
-comparte una sola activación en frío por clave. `:max_activations` limita
-las claves activándose a la vez (16 por defecto, en `1..1024`).
-Una clave nueva al llegar al cupo recibe `:unavailable`.
-Cada llamante tiene su propio plazo y su salida libera su espera.
-El intento sigue hasta concluir. Si una restauración no encuentra estado,
-solo los llamantes con `create: true` pasan a crear con las mismas opciones.
+comparte una activación en frío por clave. `:max_activations` limita las
+claves activándose a la vez (16 por defecto, en `1..1024`). Una clave
+nueva al llegar al cupo recibe `:unavailable`. `:max_activation_waiters`
+limita los llamantes retenidos por clave contando el primero (128 por
+defecto, en `1..1024`). El exceso recibe
+`{:error, {:start_failed, :activation_queue_full}}`. El vencimiento o la
+muerte del llamante libera su monitor. Tras un miss de restauración, solo
+los llamantes vigentes con `create: true` pasan a crear con las mismas opciones.
+
+`:factory_timeout` (5.000 ms por defecto, en `1..4294967295`) acota la
+preparación de las opciones del Server. Al vencer termina el worker y
+responde `{:error, {:start_failed, :factory_timeout}}` a las esperas vigentes.
+El arranque OTP queda ligado al PID de la partición. Tras perder el acuse se
+invalida atómicamente una solicitud aún sin ejecutar. Si el supervisor ya
+está inicializando el Server, conserva la plaza hasta que el arranque termine
+o esa partición muera. La siguiente admisión consulta el registro y puede
+adoptar un dueño registrado que siga restaurando. La telemetría agrega
+estados fijos sin claves de conversación.
 
 Conversations activa un Server temporal por clave local. Por defecto hiberna
 tras 15 segundos y para tras 15 minutos de inactividad confirmada en idle o
@@ -2468,6 +2480,23 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Esperas de activación acotadas (ola 21)
+
+- **Problema.** Con una sola plaza y una factoría bloqueada, una clave
+  retuvo 257 llamantes y 258 monitores. Un worker podía morir después de
+  enviar el arranque OTP y liberar la plaza antes del resultado.
+- **Decisión.** Limitar esperas por clave y separar el plazo de preparación
+  del arranque supervisado. Acotar la incertidumbre al PID de partición y
+  cotejar el dueño registrado antes de admitir un nuevo arranque.
+- **Alternativas.** Un cupo de claves solo deja crecer las esperas de la
+  misma clave. Matar al llamante de OTP deja su solicitud en el supervisor.
+- **Impacto y migración.** Manejar dos motivos tipados de `:start_failed`
+  y ajustar los cupos y el plazo en el child spec cuando corresponda.
+  [Migración](../guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
+- **Evidencia.** Barreras de factoría y restore, expiración de llamantes,
+  pérdida de acuse en cola y en ejecución, y recuperación del dueño
+  registrado entre peers conectados.
 
 ### 2026-11-26 — Diagnóstico de cuota y controles OTP (ola 20)
 

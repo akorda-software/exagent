@@ -1627,11 +1627,14 @@ start as soon as cancellation and any required reconciliation are confirmed.
 Remove automatic `reset/2` calls after cancelling a pause to preserve
 earlier history. Existing Stores use the same schemas and record formats.
 
-`Conversations` now admits at most 16 distinct cold keys per manager and
-node by default. To change this, set `max_activations:` in its supervisor
-child options. A new key at capacity receives `{:error, :unavailable}` before
-factory dispatch. Handle that receipt as pre-callback backpressure. Concurrent
-callers for one key share a factory and each keeps its own timeout.
+`Conversations` defaults to 16 distinct cold keys per manager and node
+(`max_activations:`) and 128 waiting callers per key
+(`max_activation_waiters:`, including the first). Treat `:unavailable` for
+a new key and `{:start_failed, :activation_queue_full}` for a full key as
+pre-callback backpressure. The `factory_timeout:` supervisor child option
+defaults to 5,000 ms for option preparation. A caller still waiting then
+receives `{:start_failed, :factory_timeout}`. Tune each limit in the manager's
+child options. Use `Conversations.whereis/2` to check an unconfirmed startup.
 [Runtime guide](runtime-and-events.md#start-a-conversation)
 
 ### Conversation lifecycle

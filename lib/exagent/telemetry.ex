@@ -67,6 +67,11 @@ defmodule ExAgent.Telemetry do
       permit's terminal report. Measurements are `%{count: 1, delay_ms: delay}`
       and metadata contains the configured quota `:key`. A single late report
       uses a delay of zero.
+    * `[:exagent, :conversations, :activation]` counts cold activation activity
+      with `%{count: 1}`. Metadata contains only `:status`, one of `:waiting`,
+      `:queue_full`, `:capacity`, `:wait_timeout`, `:factory_timeout`,
+      `:start_unconfirmed` or `:reconciled`. Reconciliation releases a
+      reservation when its start settles or its supervising partition exits.
     * `[:exagent, :job, :start]` and `[:exagent, :job, :stop]` — `ExAgent.Jobs`;
       measurements: `%{system_time}` / `%{duration}`, metadata: `%{job_id, name}` (and
       `status` on stop)
@@ -162,6 +167,7 @@ defmodule ExAgent.Telemetry do
           Metrics.counter("exagent.job.start.count", measurement: :system_time),
           Metrics.counter("exagent.judge.verdict.count", tags: [:kind, :verdict]),
           Metrics.counter("exagent.memory.command.count", tags: [:command, :status]),
+          Metrics.counter("exagent.conversations.activation.count", tags: [:status]),
           Metrics.counter("exagent.guardrail.tripped.count", tags: [:stage]),
           Metrics.counter("exagent.output.partial.count", tags: [:mode]),
           Metrics.sum("exagent.compaction.stop.estimated_tokens_saved", tags: [:status])

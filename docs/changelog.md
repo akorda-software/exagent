@@ -653,10 +653,15 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   A paused C7 turn cancels against the observed journal revision and run ID.
   [Migration](guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
 
-- `Conversations` shares one cold activation per key and node. Each caller
-  has its own wait deadline. `max_activations:` limits concurrent cold keys
-  per manager (default 16). Initialized owners bypass the limit, and a new
-  key at capacity returns `{:error, :unavailable}`.
+- `Conversations` shares one cold activation per key and node.
+  `max_activations:` caps cold keys (default 16). The per-key
+  `max_activation_waiters:` limit (default 128) returns
+  `{:error, {:start_failed, :activation_queue_full}}` at capacity.
+  Caller expiry releases its wait slot. The independent `factory_timeout:`
+  (default 5,000 ms) stops option preparation with
+  `{:error, {:start_failed, :factory_timeout}}`. If OTP may still complete
+  a dispatched start, the key stays reserved and later admission checks
+  the registered owner. Activation metrics tag only a fixed status.
   [Migration](guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
 
 - A durable Flow branch can certify a pure validator's veto of a confirmed
