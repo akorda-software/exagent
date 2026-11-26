@@ -635,6 +635,13 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   once the cancellation and any outstanding effects are settled.
   [Migration](guides/migration.md#cancel-turns-by-receipt-and-bound-cold-activation)
 
+- After a Composition or Flow owner dies during a model request,
+  `Continuation.reconcile_model/5` accepts a verified response and portable
+  model state for that leaf. Cancel and overdue expiry can close a workflow
+  with only model intents unconfirmed. A terminal read preserves confirmed
+  steps, and the journal keeps uncertain intents until explicit pruning.
+  [Migration](guides/migration.md#recover-or-close-a-lost-workflow-model-request)
+
 - `Server.abort_run/3` accepts the run ID from an admission receipt.
   Cancelling a queued turn frees its bytes and emits
   `:server_request_cancelled` with status `:cancelled_before_start`.

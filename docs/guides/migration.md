@@ -1000,6 +1000,26 @@ Flow's default output remains the stored list of JSON outcomes.
 Reading a failed sequence or Flow returns `{:workflow_failed, portable_error}`. Pass a
 direct step ID as `:step` to Eval's `judge` and `tool_called` evaluators.
 
+#### Recover or close a lost workflow model request
+
+Use `Continuation.reconcile_model/5` after recovering a Flow or Composition
+claim if the host has the complete response and portable model state. Pass
+the affected leaf's agent and continuation binding. When the reply is ready,
+use its `:continuation` as the reference to `Flow.resume/3` or
+`Composition.resume/3`.
+
+If only model requests remain uncertain, `decide/4` can return `:cancelled`
+or `:expired` with no resume reference. Build the current reference from
+`get/2` using `:id`, `:record_id`, `:revision`, `:run_id` and `version: 1`.
+A terminal read returns `RunError.partial`
+with the confirmed steps and marks unfinished started steps `:cancelled`.
+Archive any needed evidence before explicitly pruning the terminal.
+
+Existing Frame 10 and Frame 11 records keep their schemas and restore
+without SQL or data conversion. Upgrade all readers before closing a
+workflow with a retained uncertain model intent. Older readers reject
+that terminal journal. [Recovery example](coordination.md#recover-a-workflow-after-an-owner-crash)
+
 #### Certify Flow output vetoes
 
 Declare each validator on a direct Flow branch as `{:pure, fn output -> ... end}`
@@ -1441,7 +1461,7 @@ Update administrative code:
 | `:runs` from `list_runs/2` and `:results` from `prune_page/4` | Both return `%{items: items, cursor: cursor}`. Pruning items contain `:id` and `:outcome` (`:deleted` or `{:error, reason}`). |
 | `Store.scan_records/2` with a physical map and cursor | Use `Continuation.list_runs/2` for operator pages. Start from the first page after upgrading. Keep subsequent cursors with the Store, namespace and filter or retention query that issued them. |
 | After a cancel or expire left an external effect uncertain, reconciling it made the run `:ready` again, also past its deadline | The run ends `:cancelled` or `:expired` (`:expired` past its deadline) with no continuation, and `retry_effect/4` returns `:invalid_transition` after a cancel or expire. |
-| In durable compositions, deny, cancel and expire returned `:unsupported_structural_operation` or `:invalid_frame10_transition` | Supported per call and per run; `reconcile`, `reconcile_model` and `retry_effect` return `:unsupported_operation`. |
+| In durable compositions, deny, cancel and expire returned `:unsupported_structural_operation` or `:invalid_frame10_transition` | Deny is per call and cancel and expire are per run. `reconcile_model/5` accepts model evidence after recovery. `reconcile/5` and `retry_effect/4` return `:unsupported_operation`. |
 | A durable Server conversation ended in `:receipt_limit` after 1024 lifetime receipts | Receipts are bounded per run; the next turn of a 2.3 record at the limit starts. |
 
 Decisions also accept `{:approve, args: map}` (an edit, with the offered tool as

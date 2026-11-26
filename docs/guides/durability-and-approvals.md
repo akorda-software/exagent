@@ -645,6 +645,10 @@ The retry decision still checks authorization, expiry and capacity.
 ### Reconcile an effect
 
 After owner loss, recover an expired claim with `ExAgent.Continuation.recover/3`.
+Pass `:record_id` and `:revision` from `get/2`, along with `:operation_id`,
+`:actor` and `:authorize`. Choose a stable operation ID for each write and
+reuse it with the original revision if the reply is lost. Set
+`diagnostics: true` to include the record and receipt.
 It reports `:uncertain` while an effect is unconfirmed, otherwise `:expired`
 past the run's deadline, `:pending` while a deferred call is open, or `:ready`.
 When `ExAgent.Continuation.get/2` reports `:uncertain`, inspect the unresolved
@@ -672,20 +676,32 @@ with `ExAgent.Continuation.get/2` if the limit leaves the batch out of the parti
 
 For `Composition` and `Flow` executions, `recover/3` revokes an expired claim
 and `get/2` exposes the stored evidence. Their approvals take `:approve` or
-`:deny` per call, and the run takes `:cancel` and `:expire`; cancelled and
-expired roots can be pruned. `reconcile/5`, `reconcile_model/5` and
-`retry_effect/4` return `{:error, :unsupported_operation}`. When recovery leaves
-the record `:uncertain`, keep it and use external receipts to resolve the
-effect in the host application before admitting new work that could repeat it.
+`:deny` per call. When the only unconfirmed work is model requests, an
+authorized operator can close the workflow with `:cancel` or, after its
+deadline, `:expire`. Cancel can also fence a claimed workflow before
+recovery. Expire requires recovery first if the workflow still holds a
+claim. The closed workflow keeps the uncertain model intents and confirmed
+steps until an operator prunes it. `reconcile/5` and `retry_effect/4` return
+`{:error, :unsupported_operation}` for these workflows. Uncertain tools and
+admitted host callbacks block closure and pruning. Use external receipts in
+the host application before admitting new work that could repeat an effect.
 
-For a `"model"` intent in an agent run, use `ExAgent.Continuation.reconcile_model/5` with the
-effect ID, the revision just read, and the trusted agent and continuation
-configuration. Supply the complete effective response after model hooks and the
-portable model state from the codec for that request. The response must meet
-the same JSON portability checks as a new checkpoint. Each tool call in the
-response must have a distinct UTF-8 ID of 1 to 512 bytes. If only streamed
-deltas are available, leave the request uncertain. Once the record is `"ready"`,
-resuming uses the saved outcomes of previously confirmed tools.
+For a model intent in an agent run or a recovered workflow, use
+`ExAgent.Continuation.reconcile_model/5` with the effect ID and current
+record binding. Supply the complete effective response after model hooks
+and the portable model state from the codec for that request. Pass the
+trusted agent and continuation configuration for the affected leaf. In
+Composition or Flow, use that leaf's `:definition`, `:policy`, `:model_ref`
+and `:model_codec`. Provide workflow usage on the response itself. The
+response needs a `:stop` or `:tool_calls` finish and distinct UTF-8 IDs of
+1 to 512 bytes for its tool calls. If only streamed deltas are available,
+leave the request uncertain.
+
+Reconciliation of a workflow confirms that request on its existing ledger
+entry. Resume uses the saved response and previously confirmed effects.
+Other open intents keep the workflow `:uncertain`. A new reconciliation
+against a cancelled or expired workflow returns `:invalid_transition`.
+[Recovery example](coordination.md#recover-a-workflow-after-an-owner-crash)
 
 The host model codec's `dump` callback returns `{:ok, json_data}` or
 `{:error, reason}`. The caller receives explicit dump errors and JSON

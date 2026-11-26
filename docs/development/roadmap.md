@@ -20,6 +20,12 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   abrir recursos. Evidencia de no despacho, pérdida de acuse y C7 sin
   intent en ETS y PostgreSQL 17.4 privado.
   [Migración](../guides/migration.md#handle-process-and-mcp-acknowledgements)
+- **Recuperación de modelos en workflows (ola 20, puntos 1 y 6).** Flow y
+  Composition pueden reconciliar la respuesta de una hoja tras recuperar
+  el claim. El cierre con incertidumbre solo de modelo conserva los pasos
+  confirmados hasta la poda. Las pruebas matan al dueño durante la petición
+  y comprueban ETS y PostgreSQL privado inline y segmentado.
+  [Migración](../guides/migration.md#recover-or-close-a-lost-workflow-model-request)
 
 - **Veto de salida en Flow (ola 19, punto 1).** Una cadena pura versionada
   puede vetar la salida estructurada de una petición confirmada. El CAS
@@ -655,6 +661,8 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 | Terminales de modelo (ola 12, punto 1) | Implementada la admisión común. Evidencia offline de run, stream, Server, Session, delegación, C7, cassettes y ReqLLM en `model_terminal_contract_test.exs`, `continuation_model_recovery_test.exs`, `req_llm_none_test.exs` y `req_llm_profiles_test.exs`. Restauración 2.3 cubierta. |
 | K8 Workflows | W1–W6 implementados; `unknown_tool` con una corrección en 10/11 (punto 7) |
 | K9 Runtime con estado | hecho, incluida la cancelación observable y la lectura de reanudación C7 |
+| K8 Workflows | W1–W6 implementados. `unknown_tool` con una corrección en 10/11 (punto 7). Recuperación y cierre de peticiones de modelo perdidas (ola 20). |
+| K9 Runtime con estado | hecho |
 | F1–F5 Funciones de adopción | F1.1–F1.4 implementados; F1.4 medido con Luna y Haiku reales (G3). F2 (Runtime v1 y página `exagent_dashboard` 0.1 verificada con la candidata), F3.1–F3.4, F4 E1–E5 y F5 implementados |
 | G1–G4 Puertas de publicación | G1/F1.4 cerrado. G2 funcional: 8/8 en cada grafo; diagnóstico estricto con avisos upstream. G3 de proveedores hecho: perfiles de K7 y ChatApp (35 escenarios con Luna, 33 con Haiku y 2 no aplicables) contra OpenAI y Anthropic directos; chat generado con modelo real (F1.4); MCP stdio con dos servidores oficiales en sandbox y SDK oficial 5/5 (K2); OpenRouter con `:chat_tools_v1` (3/3) y `:openrouter_chat_tools_v1` (5/5). Repetido el 2026-11-26 sobre `68c65ab`: Luna 14/14, Haiku 12/12, Gemini 12/12, audio Gemini 1/1 y Collector OTLP real. G4 pendiente de autorización. |
 

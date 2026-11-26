@@ -127,17 +127,7 @@ defmodule ExAgent.FlowOutputVetoTest do
     config = config(ets())
     owner = self()
 
-    gate = fn id ->
-      fn ->
-        send(owner, {:branch_waiting, id, self()})
-
-        receive do
-          :release_model -> :ok
-        end
-      end
-    end
-
-    flow = flow(owner, max_concurrency: 2, before_a: gate.("A"), before_b: gate.("B"))
+    flow = flow(owner, max_concurrency: 2, before_a: gate(owner, "A"), before_b: gate(owner, "B"))
     wrapped = %{config | store: gated(config.store, "flow_branch_done")}
     task = Task.async(fn -> Flow.run(flow, "input", continuation: wrapped) end)
 
@@ -157,6 +147,75 @@ defmodule ExAgent.FlowOutputVetoTest do
     assert Record.unresolved?(closed["execution"])
     send(b, :release_model)
     assert {:ok, %{request_count: 2}} = Task.await(task, 5_000)
+  end
+
+  test "expiry preserves a certified fail-fast drain when the owner dies during a sibling model" do
+    config = %{config(ets(), 1_500) | expires_at: System.system_time(:millisecond) + 2_000}
+    owner = self()
+
+    flow =
+      flow(owner,
+        failure_policy: :fail_fast,
+        max_concurrency: 2,
+        before_a: gate(owner, "A"),
+        before_b: gate(owner, "B")
+      )
+
+    wrapped = %{config | store: gated(config.store, "flow_branch_done")}
+    {attempt, monitor} = spawn_monitor(fn -> Flow.run(flow, "input", continuation: wrapped) end)
+    on_exit(fn -> if Process.alive?(attempt), do: Process.exit(attempt, :kill) end)
+
+    assert_receive {:branch_waiting, "A", a}, 5_000
+    assert_receive {:branch_waiting, "B", b}, 5_000
+    send(a, :release_model)
+    assert_receive {:before_checkpoint, writer, _, _}, 5_000
+
+    stopped = load(config)
+    assert %{"reason" => "fatal", "state" => "draining"} = runtime(stopped)["frontier"]
+    assert Record.model_only_uncertainty?(stopped["execution"])
+    writer_monitor = Process.monitor(writer)
+    b_monitor = Process.monitor(b)
+    Process.exit(attempt, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^attempt, :killed}, 5_000
+    assert_receive {:DOWN, ^writer_monitor, :process, ^writer, :killed}, 5_000
+    assert_receive {:DOWN, ^b_monitor, :process, ^b, _}, 5_000
+
+    Process.sleep(max(config.expires_at - System.system_time(:millisecond) + 15, 0))
+
+    admin = [
+      record_id: stopped["record_id"],
+      revision: stopped["revision"],
+      operation_id: "recover-fatal-drain",
+      actor: "host",
+      authorize: fn actor, _, _ -> {:ok, actor} end
+    ]
+
+    assert {:ok, %{status: :uncertain, revision: recovered_rev}} =
+             Continuation.recover(config.store, config.id, admin)
+
+    close_opts = Keyword.merge(admin, revision: recovered_rev, operation_id: "expire-fatal-drain")
+
+    assert {:ok, %{status: :expired}} =
+             Continuation.decide(config.store, config.id, :expire, close_opts)
+
+    expired = load(config)
+    assert runtime(expired) === runtime(stopped)
+
+    assert {:error,
+            %RunError{reason: :expired, partial: %{request_count: 2, usage_status: :partial}}} =
+             Flow.resume(flow, Record.runtime_reference(expired, config.id), continuation: config)
+
+    refute_received {:merge, _}
+  end
+
+  defp gate(owner, id) do
+    fn ->
+      send(owner, {:branch_waiting, id, self()})
+
+      receive do
+        :release_model -> :ok
+      end
+    end
   end
 
   test "a closure drain includes live descendants and excludes sibling workers" do

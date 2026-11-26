@@ -356,8 +356,8 @@ defmodule ExAgent.Continuation do
 
   A claimed record with an admitted intent or callback whose outcome is
   unconfirmed reports `:executing`, even after the worker exits and until
-  recovery. This query never authorizes execution or resolves executable
-  configuration.
+  recovery. A closed workflow can still show a model intent as `:uncertain`
+  in `:effects`. The run itself reports `:cancelled` or `:expired`.
   """
   @spec get(Store.scoped(), String.t(), keyword()) :: {:ok, run_details()} | {:error, term()}
   def get(store, id, opts \\ []) do
@@ -417,6 +417,12 @@ defmodule ExAgent.Continuation do
   unconfirmed); expire closes a ready or pending run whose deadline passed.
   A run that cancel or expire left `:uncertain` ends `:cancelled` or `:expired`
   once its uncertainty is resolved: it is never offered for resume again.
+
+  A Composition or Flow can also close when its only unconfirmed work is
+  model requests. Cancel accepts an executing or recovered run. Expire
+  requires a passed deadline and, for an executing run, prior recovery.
+  The journal retains the uncertain intents and the confirmed steps. The
+  workflow's `resume/3` reads the terminal and its partial result.
 
   Requests read by one `pending/2` call can be decided in any order: each binds
   its record ID, approval ID and payload hash rather than the whole revision,
@@ -854,13 +860,27 @@ defmodule ExAgent.Continuation do
   end
 
   @doc """
-  Revoke an expired claim; unresolved effect intents become uncertain, never
-  automatic retries. Options are `:record_id`, `:revision`, `:operation_id`,
-  `:actor`, `:authorize` (required) and `:diagnostics`. Returns an
-  `t:admin_reply/0`; a recovered ready run reports `:ready`, one with an open
-  deferred call `:pending` (supply it through `pending/2`) and one past its
-  deadline `:expired` (`:uncertain` while an external deferral is open).
+  Revoke an expired claim. Unconfirmed effects remain uncertain.
+
+  Supply these required options.
+
+    * `:record_id` and `:revision` bind the operation to the lifetime and
+      revision returned by `get/2`.
+    * `:operation_id` is a caller-chosen UTF-8 string of 1 to 512 bytes that
+      identifies this write within the record. Reuse it with the original
+      options to recover the receipt if the reply is lost. Use a fresh ID for
+      each distinct operation.
+    * `:actor` is the caller identity passed to `:authorize`.
+    * `:authorize` is an arity-three callback that receives the actor,
+      `:recover`, and the stored target. Return `{:ok, actor_id}` to authorize.
+
+  Set `diagnostics: true` to include the record and receipt. The reply reports
+  `:uncertain` while an intent or callback is unconfirmed, `:expired` once
+  a deadline has passed with nothing unconfirmed, `:pending` for an open
+  deferred call before the deadline, and otherwise `:ready` with a continuation
+  reference.
   """
+  @spec recover(Store.scoped(), String.t(), keyword()) :: {:ok, admin_reply()} | {:error, term()}
   def recover(store, id, opts),
     do: administrative(store, id, :recover, opts, fn _ -> {:ok, %{}} end)
 
@@ -983,9 +1003,10 @@ defmodule ExAgent.Continuation do
     _ -> {:error, invalid(operation)}
   end
 
-  # Structural roots have no administrative reconciliation or effect retry.
+  # Workflows accept terminal model evidence. Tool and callback recovery use
+  # different journal boundaries and cannot be submitted as model evidence.
   defp administrative_kind(%{"record_version" => 2}, operation)
-       when operation in [:reconcile, :reconcile_model, :retry_effect, :acknowledge_history],
+       when operation in [:reconcile, :retry_effect, :acknowledge_history],
        do: {:error, :unsupported_operation}
 
   defp administrative_kind(_, _), do: :ok
@@ -1018,8 +1039,10 @@ defmodule ExAgent.Continuation do
   @doc """
   Reconcile an uncertain Model request with host-confirmed effective (post-hook)
   response and portable model data. Evidence is `%{response: response,
-  model_data: data}`; optional `:accounting` supplies already-qualified Usage maps
-  for the exact ancestor IDs. Existing confirmed accounting is never repriced.
+  model_data: data}`. In an agent run, optional `:accounting` supplies
+  already-qualified Usage maps for the exact ancestor IDs. Existing confirmed
+  accounting is never repriced. A Composition or Flow records usage from the
+  response on the request and its ancestors.
 
   Every tool call in the response must already have a distinct UTF-8 ID of
   1 to 512 bytes. Invalid IDs return `{:error, :invalid_model_reconciliation}`
@@ -1033,12 +1056,17 @@ defmodule ExAgent.Continuation do
 
   In addition to the options of `recover/3`, pass the trusted target `:agent`
   and its `:continuation` references/model codec (both required). For a child
-  this is that child's host definition, not code selected from stored data.
+  or workflow step use that leaf's agent and its `:definition`, `:policy`,
+  `:model_ref` and `:model_codec`. For a workflow, first recover the expired
+  claim. The reply stays `:uncertain` while any other effect is unconfirmed.
+  A closed workflow rejects new reconciliation with `:invalid_transition`.
   The authorizer receives a portable proposal after its data checks and before
   the codec, Model's no-IO resume preflight, and output profile checks. An
   authorized proposal can still fail validation. The Store receipt confirms
   the write. No Model request or after-model hook is executed by this operation.
   """
+  @spec reconcile_model(Store.scoped(), String.t(), String.t(), map(), keyword()) ::
+          {:ok, admin_reply()} | {:error, term()}
   def reconcile_model(store, id, effect_id, evidence, opts) do
     {allowed, required} = @administrative_options.reconcile_model
     opts = Options.validate!(opts, "Continuation.reconcile_model", allowed, required)
@@ -1330,8 +1358,9 @@ defmodule ExAgent.Continuation do
   @doc """
   Delete eligible terminal records from one bounded page in the trusted namespace.
   Returns one `t:prune_result/0` per considered record and the next cursor.
-  Active/uncertain records are never deleted. Stop admissions and writers before
-  using this for namespace removal; this is not a namespace-wide atomic operation.
+  Active and `:uncertain` runs are retained. A cancelled or expired workflow
+  with only unconfirmed model intents is eligible. Stop admissions and writers
+  before using this to remove a namespace, since writes are per record.
   `before` is an exclusive UTC-millisecond retention cutoff. Actor is host supplied.
   Each delete uses an operation ID that is free in the scanned revision. Options
   are `:limit` (1–100, default 50) and `:after` (the previous page's cursor), as

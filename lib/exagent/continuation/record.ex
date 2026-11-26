@@ -756,9 +756,9 @@ defmodule ExAgent.Continuation.Record do
       owner_fields?(e) and state_consistent?(e) and tree_slots?(e) and
       e["run_id"] === e["progress"]["runtime"]["run_id"] and
       e["definition"] === Map.take(e["progress"]["runtime"]["binding"], ~w(id version)) and
-      (e["state"] in ~w(claimed completed cancelled) or
+      (e["state"] in ~w(claimed completed cancelled expired) or
          Frame.recovered_flow_drain11?(e) or
-         (e["state"] in ~w(ready uncertain expired) and
+         (e["state"] in ~w(ready uncertain) and
             e["progress"]["runtime"]["frontier"]["state"] == "open") or
          e["progress"]["runtime"]["cursor"] == "empty" or
          e["progress"]["runtime"]["frontier"]["state"] == "quiescent") and
@@ -891,6 +891,20 @@ defmodule ExAgent.Continuation.Record do
         Enum.any?(e["effects"], fn {id, effect} ->
           ExAgent.Continuation.Retry.active_uncertain?(e, id, effect)
         end)
+
+  # Closing a workflow may retain model intents as evidence. An unconfirmed
+  # tool, selector, merge or tool callback still blocks closure and deletion.
+  def model_only_uncertainty?(%{"execution_version" => 2} = e) do
+    not callback_uncertain?(e) and
+      case Enum.filter(e["effects"], fn {id, effect} ->
+             ExAgent.Continuation.Retry.active_uncertain?(e, id, effect)
+           end) do
+        [] -> false
+        effects -> Enum.all?(effects, fn {_, effect} -> effect["intent"]["kind"] == "model" end)
+      end
+  end
+
+  def model_only_uncertainty?(_), do: false
 
   defp callback_uncertain?(%{
          "progress" => %{"runtime" => %{"frame_version" => durable_version} = root}
@@ -1075,6 +1089,9 @@ defmodule ExAgent.Continuation.Record do
         effect["outcome"]["status"] == "unknown" and
           not ExAgent.Continuation.Retry.retired?(e, id)
       end)
+
+  defp state_consistent?(%{"state" => state} = e) when state in ~w(cancelled expired),
+    do: not unresolved?(e) or model_only_uncertainty?(e)
 
   defp state_consistent?(e), do: not unresolved?(e)
 

@@ -106,7 +106,7 @@ defmodule ExAgent.Coordination.Result do
               child["status"] == "completed" -> :succeeded
               child["status"] == "failed" -> :failed
               step.id == rejected_step -> :failed
-              child["status"] == "cancelled" -> :cancelled
+              child["status"] == "cancelled" or state in ~w(cancelled expired) -> :cancelled
               child["status"] == "suspended" and state == "pending" -> :paused
               true -> :running
             end,

@@ -1,9 +1,22 @@
 defmodule ExAgent.Continuation.ModelRecovery do
   @moduledoc false
   alias ExAgent.{Message, Model, Retention}
-  alias ExAgent.Continuation.{Frame, Outcome, Retry, ScopeLedger}
+  alias ExAgent.Continuation.{Frame, Outcome, Retry, ScopeLedger, Transition}
   alias ExAgent.Message.Usage
   require Model
+
+  def payload(%{"record_version" => 2} = record, effect_id, evidence) do
+    with %{"intent" => %{"kind" => "model"}} <- record["execution"]["effects"][effect_id],
+         %{} <- evidence,
+         true <- Enum.sort(Map.keys(evidence)) == [:model_data, :response],
+         {:ok, json} <- response_json(evidence[:response]),
+         {:ok, model_data} <- ExAgent.Tool.JSON.normalize(evidence[:model_data]) do
+      {:ok, %{"effect_id" => effect_id, "response" => json, "model_data" => model_data}}
+    else
+      {:error, {:incomplete_response, _}} = error -> error
+      _ -> {:error, :invalid_model_reconciliation}
+    end
+  end
 
   def payload(record, effect_id, evidence) do
     effect = record["execution"]["effects"][effect_id]
@@ -21,11 +34,7 @@ defmodule ExAgent.Continuation.ModelRecovery do
                [:model_data, :response],
                [:accounting, :model_data, :response]
              ],
-         %Message.Response{} = response <- evidence[:response],
-         :ok <- completed(response.finish_reason),
-         true <- Message.Response.validate_tool_call_ids(response) == :ok,
-         true <- Retention.executable?([response]),
-         {:ok, json} <- Message.checkpoint_response_json(response),
+         {:ok, json} <- response_json(evidence[:response]),
          {:ok, [%Message.Response{} = response]} <- Message.from_json(json),
          {:ok, model_data} <- ExAgent.Tool.JSON.normalize(evidence[:model_data]),
          {:ok, scope} <-
@@ -56,7 +65,6 @@ defmodule ExAgent.Continuation.ModelRecovery do
          "progress" => progress
        }}
     else
-      {:error, :invalid_checkpoint_response} -> {:error, :invalid_model_reconciliation}
       {:error, _} = error -> error
       _ -> {:error, :invalid_model_reconciliation}
     end
@@ -64,8 +72,54 @@ defmodule ExAgent.Continuation.ModelRecovery do
     _ -> {:error, :invalid_model_reconciliation}
   end
 
+  def response_json(%Message.Response{} = response) do
+    with :ok <- completed(response.finish_reason),
+         :ok <- Message.Response.validate_tool_call_ids(response),
+         true <- Retention.executable?([response]),
+         {:ok, json} <- Message.checkpoint_response_json(response) do
+      {:ok, json}
+    else
+      {:error, {:incomplete_response, _}} = error -> error
+      _ -> {:error, :invalid_model_reconciliation}
+    end
+  end
+
+  def response_json(_), do: {:error, :invalid_model_reconciliation}
+
   defp completed(finish) when Model.complete_finish?(finish), do: :ok
   defp completed(finish), do: {:error, {:incomplete_response, Model.normalize_finish(finish)}}
+
+  def validate(%{"record_version" => 2} = record, payload, opts) do
+    cond do
+      record["record_id"] !== opts[:record_id] ->
+        {:error, :record_mismatch}
+
+      # The Store verifies the entire command digest and returns the receipt
+      # before checking the current revision. A replay needs no model codec.
+      Map.has_key?(record["receipts"], opts[:operation_id]) ->
+        :ok
+
+      record["revision"] !== opts[:revision] ->
+        {:error, :conflict}
+
+      true ->
+        run = record["execution"]["effects"][payload["effect_id"]]["intent"]["payload"]["run_id"]
+
+        with {:ok, candidate} <-
+               Transition.reconcile_workflow_model(
+                 record,
+                 payload,
+                 System.system_time(:millisecond)
+               ) do
+          ExAgent.Run.Restore.validate_workflow_model_reconciliation(
+            opts[:agent],
+            candidate,
+            opts[:continuation],
+            run
+          )
+        end
+    end
+  end
 
   def validate(record, payload, opts) do
     effect_id = payload["effect_id"]

@@ -4,16 +4,26 @@ defmodule ExAgent.Run.Restore do
   # rejoining, model/output preflight, writer opening and model reconciliation.
 
   alias ExAgent.{Model, ModelRequestParameters, Tool}
+  alias ExAgent.Continuation.Frame
   alias ExAgent.ExecutionScope
   alias ExAgent.Retention
   alias ExAgent.Run
   alias ExAgent.Run.{Handoff, Loop, Output}
 
-  def validate_model_reconciliation(%ExAgent{} = agent, record, config) when is_map(config) do
-    initial = Run.init_state(agent, nil, [])
+  def validate_model_reconciliation(agent, record, config),
+    do: validate_reconciled_model(agent, config, &Frame.restore(&1, record, config))
 
-    with {:ok, state, frame, _} <- ExAgent.Continuation.Frame.restore(initial, record, config),
-         {:ok, data} <- ExAgent.Continuation.Frame.dump_model(state.model, config),
+  def validate_workflow_model_reconciliation(agent, record, config, run),
+    do:
+      validate_reconciled_model(
+        agent,
+        config,
+        &Frame.restore_composition_node(&1, record, config, run)
+      )
+
+  defp validate_reconciled_model(%ExAgent{} = agent, config, restore) when is_map(config) do
+    with {:ok, state, frame, _} <- restore.(Run.init_state(agent, nil, [])),
+         {:ok, data} <- Frame.dump_model(state.model, config),
          true <- data === frame["model_data"],
          state = %{state | continuation_frame: frame},
          # Administrative validation, not a run: the callback's reason is returned as is.
@@ -42,7 +52,7 @@ defmodule ExAgent.Run.Restore do
     _ -> {:error, :invalid_model_reconciliation}
   end
 
-  def validate_model_reconciliation(_, _, _), do: {:error, :invalid_model_reconciliation}
+  defp validate_reconciled_model(_, _, _), do: {:error, :invalid_model_reconciliation}
 
   def restore_scope(%{continuation_frame: nil} = state), do: {:ok, state}
 

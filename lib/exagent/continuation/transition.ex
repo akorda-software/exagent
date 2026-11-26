@@ -11,6 +11,7 @@ defmodule ExAgent.Continuation.Transition do
     Frame,
     GuardrailEvidence,
     HandoffJournal,
+    ModelRecovery,
     Retry,
     ToolEvidence
   }
@@ -185,8 +186,10 @@ defmodule ExAgent.Continuation.Transition do
           do: reduce(r, "delete", command["payload"], now),
           else: {:error, :active_or_retained}
 
-      # Effect recovery does not exist on structural roots.
-      operation when operation in ~w(reset_snapshot reconcile reconcile_model retry_effect) ->
+      "reconcile_model" ->
+        reconcile_workflow_model(r, command["payload"], now)
+
+      operation when operation in ~w(reset_snapshot reconcile retry_effect) ->
         {:error, :unsupported_operation}
 
       operation ->
@@ -720,16 +723,19 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp reduce(r, "expire", p, now) do
+    e = r["execution"]
+
     cond do
       p != %{} ->
         {:error, :invalid_command}
 
-      r["execution"]["state"] not in ~w(ready pending) or not expired?(r["execution"], now) ->
+      not expired?(e, now) or
+          (e["state"] not in ~w(ready pending) and not closable_workflow_uncertainty?(e)) ->
         {:error, :invalid_transition}
 
       true ->
-        e = close_deferrals(r["execution"])
-        {:ok, put_execution(r, release(e, if(unresolved?(e), do: "uncertain", else: "expired")))}
+        e = close_deferrals(e)
+        {:ok, put_execution(r, release(e, close_state(e, "expired")))}
     end
   end
 
@@ -832,21 +838,23 @@ defmodule ExAgent.Continuation.Transition do
     if Record.exact?(p, ~w(before)) and Record.timestamp?(p["before"]) and
          r["updated_at"] < p["before"] and
          r["execution"]["state"] in ~w(completed failed denied expired cancelled) and
-         not unresolved?(r["execution"]) and not Retry.retention_blocked?(r["execution"]),
+         (not unresolved?(r["execution"]) or
+            (r["execution"]["state"] in ~w(cancelled expired) and
+               Record.model_only_uncertainty?(r["execution"]))) and
+         not Retry.retention_blocked?(r["execution"]),
        do: {:ok, :delete},
        else: {:error, :active_or_retained}
   end
 
   defp reduce(r, "cancel", p, _now) do
-    %{"run_id" => run, "state" => status} = r["execution"]
+    %{"run_id" => run, "state" => status} = e = r["execution"]
 
-    if (p == %{} and status in ~w(ready claimed pending)) or
+    if (p == %{} and (status in ~w(ready claimed pending) or closable_workflow_uncertainty?(e))) or
          (p == %{"run_id" => run} and status in ~w(ready pending)) do
       with {:ok, r} <- discard_paused_turn(r, p) do
         e = close_deferrals(r["execution"])
-        state = if unresolved?(e), do: "uncertain", else: "cancelled"
         e = put_in(e["progress"], Budget.abandon(e["progress"]))
-        {:ok, put_execution(r, release(e, state))}
+        {:ok, put_execution(r, release(e, close_state(e, "cancelled")))}
       end
     else
       {:error, :invalid_transition}
@@ -1326,63 +1334,14 @@ defmodule ExAgent.Continuation.Transition do
   end
 
   defp mutate10(r, "outcome", p, _now) do
-    root = root10(r)
-    node = root["children"][p["run_id"]]
-
-    {id, effect} =
+    {id, _effect} =
       Enum.find(r["execution"]["effects"], fn {_, e} ->
         e["intent"]["kind"] == "model" and e["intent"]["call_id"] == p["request_id"] and
           e["intent"]["payload"]["run_id"] == p["run_id"]
       end)
 
-    true = effect["state"] == "running" and node["status"] == "running"
     {:ok, [%ExAgent.Message.Response{} = response]} = ExAgent.Message.from_json(p["response"])
-    {:ok, messages} = ExAgent.Message.from_json(node["snapshot"]["message_history"])
-
-    slot =
-      case node["frame"]["limits"] do
-        %{"max_history_bytes" => history_limit, "max_payload_bytes" => payload_limit} ->
-          {:ok, slot} =
-            ExAgent.Retention.durable_slots(
-              messages,
-              response,
-              p["run_id"],
-              history_limit,
-              payload_limit
-            )
-
-          slot
-
-        _ ->
-          node["frame"]["tool_return_bytes"]
-      end
-
-    node =
-      node
-      |> put_in(["snapshot", "message_history"], ExAgent.Message.to_json(messages ++ [response]))
-      |> put_in(["frame", "model_data"], p["model_data"])
-      |> put_in(["frame", "cursor"], "response")
-      |> put_in(["frame", "tool_return_bytes"], slot)
-
-    scope =
-      update_in(root["scope"], ["operations"], fn ops ->
-        Enum.map(ops, fn op ->
-          if op["id"] == ["model", p["request_id"]] and op["run_id"] == p["run_id"],
-            do: contribution10(op, response.usage, true),
-            else: op
-        end)
-      end)
-
-    root = root |> put_in(["children", p["run_id"]], node) |> Frame.with_scope(scope)
-
-    {:ok,
-     r
-     |> put_root10(root)
-     |> put_in(["execution", "effects", id], %{
-       effect
-       | "state" => "confirmed",
-         "outcome" => Outcome.model(response, p["model_data"])
-     })}
+    {:ok, confirm_workflow_model(r, id, response, p["model_data"])}
   end
 
   defp mutate10(r, "batch_begin", p, _now) do
@@ -2144,6 +2103,77 @@ defmodule ExAgent.Continuation.Transition do
 
   defp mutate10(_, _, _, _), do: {:error, :unsupported_operation}
 
+  # The Store and the authorized model preflight derive the same candidate
+  # from the saved intent. The command carries no host-computed tree or usage.
+  @doc false
+  def reconcile_workflow_model(r, p, now) do
+    e = r["execution"]
+
+    with true <- Record.exact?(p, ~w(effect_id response model_data)),
+         true <- e["state"] == "uncertain" or {:error, :invalid_transition},
+         %{"state" => "running", "intent" => %{"kind" => "model"}} <-
+           e["effects"][p["effect_id"]],
+         {:ok, [%ExAgent.Message.Response{} = response]} <-
+           ExAgent.Message.from_json(p["response"]),
+         {:ok, _} <- ModelRecovery.response_json(response) do
+      next = confirm_workflow_model(r, p["effect_id"], response, p["model_data"])
+      {:ok, put_in(next, ["execution", "state"], settled(next, now))}
+    else
+      {:error, :invalid_transition} = error -> error
+      _ -> {:error, :invalid_model_reconciliation}
+    end
+  rescue
+    _ -> {:error, :invalid_model_reconciliation}
+  end
+
+  defp confirm_workflow_model(r, id, response, model_data) do
+    root = root10(r)
+    effect = r["execution"]["effects"][id]
+    %{"kind" => "model", "call_id" => request, "payload" => %{"run_id" => run}} = effect["intent"]
+    node = root["children"][run]
+
+    true = effect["state"] == "running" and node["status"] == "running"
+    true = node["frame"]["cursor"] == "request" and node["frame"]["model_request_id"] == request
+    {:ok, messages} = ExAgent.Message.from_json(node["snapshot"]["message_history"])
+    true = length(messages) == effect["intent"]["payload"]["history_index"]
+
+    slot =
+      case node["frame"]["limits"] do
+        %{"max_history_bytes" => history_limit, "max_payload_bytes" => payload_limit} ->
+          {:ok, slot} =
+            ExAgent.Retention.durable_slots(messages, response, run, history_limit, payload_limit)
+
+          slot
+
+        _ ->
+          node["frame"]["tool_return_bytes"]
+      end
+
+    node =
+      node
+      |> put_in(["snapshot", "message_history"], ExAgent.Message.to_json(messages ++ [response]))
+      |> put_in(["frame", "model_data"], model_data)
+      |> put_in(["frame", "cursor"], "response")
+      |> put_in(["frame", "tool_return_bytes"], slot)
+
+    scope =
+      update_in(root["scope"], ["operations"], fn ops ->
+        Enum.map(ops, fn op ->
+          if op["id"] == ["model", request] and op["run_id"] == run,
+            do: contribution10(op, response.usage, true),
+            else: op
+        end)
+      end)
+
+    r
+    |> put_root10(root |> put_in(["children", run], node) |> Map.put("scope", scope))
+    |> put_in(["execution", "effects", id], %{
+      effect
+      | "state" => "confirmed",
+        "outcome" => Outcome.model(response, model_data)
+    })
+  end
+
   defp append_veto_returns11(node, root, id, %{"kind" => "output", "run_id" => id} = fatal) do
     {:ok, messages} = ExAgent.Message.from_json(node["snapshot"]["message_history"])
 
@@ -2546,6 +2576,13 @@ defmodule ExAgent.Continuation.Transition do
 
   defp expired?(e, now),
     do: Enum.any?(~w(deadline_at expires_at), &(is_integer(e[&1]) and e[&1] <= now))
+
+  defp closable_workflow_uncertainty?(e),
+    do: e["state"] == "uncertain" and Record.model_only_uncertainty?(e)
+
+  defp close_state(e, terminal) do
+    if unresolved?(e) and not Record.model_only_uncertainty?(e), do: "uncertain", else: terminal
+  end
 
   defp earlier(nil, b), do: b
   defp earlier(a, nil), do: a

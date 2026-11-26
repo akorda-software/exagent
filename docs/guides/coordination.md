@@ -511,6 +511,62 @@ expired claim, use `ExAgent.Continuation.recover/3` with the current revision.
 Once it is ready, pass the `:continuation` from the recovery reply or a fresh
 `Continuation.get/2` read to `Flow.resume/3` with the original Flow definition.
 
+### Recover a workflow after an owner crash
+
+Read the current record and recover it after the claim's lease expires.
+Use the original workflow definition and continuation configuration. Here
+`recovery_id` is the host's stable operation ID for this recovery attempt.
+
+```elixir
+alias ExAgent.Continuation
+alias ExAgent.Coordination.Flow
+
+{:ok, info} = Continuation.get(store, id)
+
+{:ok, recovered} =
+  Continuation.recover(store, id,
+    record_id: info.record_id,
+    revision: info.revision,
+    operation_id: recovery_id,
+    actor: actor,
+    authorize: authorize
+  )
+
+case recovered do
+  %{status: :ready, continuation: reference} ->
+    Flow.resume(flow, reference, continuation: config)
+
+  other ->
+    other
+end
+```
+
+The same reference works with `Composition.resume/3` for a sequence.
+Completed steps are read from the journal. If the workflow is `:uncertain`,
+inspect `Continuation.get/2` for its effects. For a model request with a
+verified terminal response and portable model state, use
+`Continuation.reconcile_model/5` with the agent and codec of the affected
+branch, step or delegate. Resume with the reference returned when
+reconciliation makes the run ready. [Reconciliation](durability-and-approvals.md#reconcile-an-effect)
+
+If only model intents remain unconfirmed, `:cancel` or `:expire` can close
+the workflow while retaining its confirmed steps. Expiry requires a passed
+deadline. To read the partial result after closure, get the current record
+and construct the full reference.
+
+```elixir
+{:ok, info} = Continuation.get(store, id)
+reference = %{version: 1, id: info.id, record_id: info.record_id,
+              revision: info.revision, run_id: info.run_id}
+{:error, %ExAgent.RunError{partial: result}} =
+  Flow.resume(flow, reference, continuation: config)
+```
+
+Read `result.steps` for the confirmed outcomes. Started, unfinished steps
+report `:cancelled`. The record remains available until explicit pruning.
+
+### Bind the workflow to host configuration
+
 `:step_options` maps a step ID to `ExAgent.run/3` options for that step,
 checked with the rules of `run/3`: `:deps`, `:model_settings`,
 `:max_payload_bytes`, `:max_history_bytes`, `:on_progress`, `:permissions`,
@@ -562,11 +618,12 @@ unchanged, work as usual. In a durable step, put instructions in the agent's
 `:instructions` and every tool in its `:tools`.
 
 After administrative recovery, `Composition.resume/3` can start a ready
-sequence before the first step or continue between completed steps. It uses
-the retained outputs and usage of the completed prefix, including completed
-delegations. Every retained node must be completed with its result available.
-If a step's input was still unconfirmed, its mapper may run again. Keep input
-mappers free of side effects and perform effects in tools.
+sequence before the first step, continue between completed steps or restore a
+ready step from its journal. It uses the retained outputs and usage of the
+completed prefix, including completed delegations. At a between-step boundary
+those results must be available. If a step's input was still unconfirmed, its
+mapper may run again. Keep input mappers free of side effects and perform
+effects in tools.
 
 For a completed workflow, read `cost_status` and `cost_cents` for the total
 price. All requests can have known prices even when a model reports only

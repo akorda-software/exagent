@@ -1,0 +1,571 @@
+defmodule ExAgent.WorkflowModelRecoveryTest do
+  use ExUnit.Case, async: false
+
+  alias ExAgent.{Continuation, Message, RunError, Store, TestRepo, Tool}
+  alias ExAgent.Continuation.{Record, Retry}
+  alias ExAgent.Coordination.{Composition, Flow}
+  alias ExAgent.Message.{Response, Usage}
+  alias ExAgent.Message.Part.{Text, ToolCall, ToolReturn}
+
+  defmodule JournalModel do
+    @behaviour ExAgent.Model
+    defstruct [:owner, :id, :binding, :script, index: 0]
+
+    def model_name(_), do: "workflow-model-recovery"
+    def system(_), do: "fixture"
+    def profile(_), do: %ExAgent.ModelProfile{supports_tools: true}
+    def continuation_binding(model), do: {:ok, %{"id" => model.binding}}
+
+    def validate_resume(model, messages, _, _) do
+      send(model.owner, {:model_preflight, model.id})
+
+      if match?(%Response{}, List.last(messages)) and
+           Response.text(List.last(messages)) == "rejected by profile",
+         do: {:error, :fixture_profile_rejected},
+         else: :ok
+    end
+
+    def request(model, _, _, _) do
+      send(model.owner, {:request, model.id, model.index})
+
+      response =
+        case Enum.fetch!(model.script, model.index) do
+          {:block, response} ->
+            send(model.owner, {:inside_model, model.id, self(), response})
+
+            receive do
+              :release -> response
+            end
+
+          response ->
+            response
+        end
+
+      {:ok, response, %{model | index: model.index + 1}}
+    end
+  end
+
+  setup %{backend: backend} do
+    store =
+      if backend == :ets do
+        start_supervised!({Store.ETS, name: __MODULE__})
+        {Store.ETS, __MODULE__}
+      else
+        postgres(backend)
+      end
+
+    %{store: Store.scoped(store, "workflow-recovery")}
+  end
+
+  defp postgres(backend) do
+    table = "workflow_recovery_" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+    :ok = Store.Postgres.migrate(TestRepo, table)
+
+    if backend == :segmented do
+      for sql <- Store.Postgres.migration_sql(:up, version: 3, table: table),
+          do: TestRepo.query!(sql)
+    end
+
+    on_exit(fn ->
+      for version <- [2, 1],
+          sql <- Store.Postgres.migration_sql(:down, version: version, table: table),
+          do: TestRepo.query!(sql)
+    end)
+
+    {Store.Postgres, {TestRepo, table: table, segments: backend == :segmented}}
+  end
+
+  for backend <- [:ets, :inline, :segmented], module <- [Flow, Composition] do
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{inspect(module)} on #{backend} reconciles a killed request and keeps confirmed work",
+         %{store: store} do
+      assert_reconciled(unquote(module), store, unquote(backend == :ets))
+    end
+
+    @tag backend: backend
+    if backend != :ets, do: @tag(:postgres)
+
+    test "#{inspect(module)} on #{backend} closes and prunes only-model uncertainty", %{
+      store: store
+    } do
+      assert_closed(unquote(module), store, :cancel)
+      assert_closed(unquote(module), store, :expire)
+    end
+  end
+
+  @tag backend: :ets
+  test "cancel also fences the claimed workflow before recover", %{store: store} do
+    cfg = config(store, "claim", nil)
+    {definition, _step} = workflow(Flow)
+    {stopped, effect, _} = stop_in_model(Flow, definition, cfg)
+
+    assert {:ok, %{status: :cancelled, continuation: nil}} =
+             Continuation.decide(store, cfg.id, :cancel, admin(stopped, "cancel-executing"))
+
+    assert {:ok, %{status: :cancelled, effects: effects}} = Continuation.get(store, cfg.id)
+    assert %{effect | state: :uncertain} in effects
+    refute_received {:request, _, _}
+  end
+
+  @tag backend: :ets
+  test "a tool intent still blocks closure when a sibling model request was lost", %{store: store} do
+    owner = self()
+    tool = write_tool(owner, :block)
+    a = step("A", [tool_response()], [tool])
+    b = step("B", [{:block, text("known response")}])
+    definition = flow([a, b], 2)
+    cfg = config(store, "mixed-effects", now() + 2_000)
+    run = start(Flow, definition, cfg)
+    assert_receive {:tool, ^owner, tool_worker}, 5_000
+    assert_receive {:inside_model, "B", model_worker, response}, 5_000
+    kill(run, [tool_worker, model_worker])
+    stopped = info(cfg)
+    {recovered, model_effect} = recover(cfg, stopped)
+    wait_until(cfg.expires_at)
+
+    for decision <- [:cancel, :expire] do
+      assert {:error, :invalid_transition} =
+               Continuation.decide(
+                 store,
+                 cfg.id,
+                 decision,
+                 admin(recovered, Atom.to_string(decision))
+               )
+    end
+
+    assert {:ok, %{status: :uncertain, continuation: nil}} =
+             Continuation.reconcile_model(
+               store,
+               cfg.id,
+               model_effect.effect_id,
+               %{response: response, model_data: %{"index" => 1}},
+               model_admin(recovered, b, "reconcile-while-tool-uncertain")
+             )
+
+    assert %{status: :uncertain, effects: effects, updated_at: updated_at} = info(cfg)
+    assert Enum.any?(effects, &match?(%{kind: :tool, state: :uncertain}, &1))
+
+    assert Enum.any?(
+             effects,
+             &(&1.effect_id == model_effect.effect_id and &1.state == :confirmed)
+           )
+
+    assert {:ok, %{items: [%{outcome: {:error, :active_or_retained}}]}} =
+             Continuation.prune_page(store, updated_at + 1, "operator")
+
+    assert_received {:request, "A", 0}
+    assert_received {:request, "B", 0}
+    refute_received {:request, _, _}
+    refute_received {:tool, _, _}
+  end
+
+  defp assert_reconciled(module, store, falsify_inputs?) do
+    cfg = config(store, "resume", nil)
+    {definition, step} = workflow(module)
+    {stopped, opening, response} = stop_in_model(module, definition, cfg)
+    {recovered, effect} = recover(cfg, stopped)
+    assert opening.effect_id == effect.effect_id
+    assert stopped.record["execution"]["effects"] == recovered.record["execution"]["effects"]
+
+    assert {:error, %RunError{reason: {:continuation_not_ready, :uncertain}}} =
+             module.resume(definition, reference(recovered), continuation: cfg)
+
+    evidence = %{response: response, model_data: %{"index" => 2}}
+    options = model_admin(recovered, step, "confirm-response")
+    if falsify_inputs?, do: assert_rejected(cfg, recovered, effect, evidence, options)
+
+    assert {:ok, %{status: :ready, continuation: resume_ref, replayed: false}} =
+             Continuation.reconcile_model(store, cfg.id, effect.effect_id, evidence, options)
+
+    ready = info(cfg)
+    assert resume_ref == Record.runtime_reference(ready.record, cfg.id)
+    assert step_node(ready, "A") === step_node(stopped, "A")
+    assert root(ready)["scope"]["nodes"] === root(stopped)["scope"]["nodes"]
+
+    assert Map.delete(ready.record["execution"]["effects"], effect.effect_id) ===
+             Map.delete(stopped.record["execution"]["effects"], effect.effect_id)
+
+    assert_received {:codec_load, "B", 2}
+    assert_received {:model_preflight, "B"}
+
+    assert {:ok, %{replayed: true, continuation: ^resume_ref}} =
+             Continuation.reconcile_model(store, cfg.id, effect.effect_id, evidence, options)
+
+    refute_received {:codec_load, _, _}
+    refute_received {:model_preflight, _}
+
+    assert {:error, :operation_conflict} =
+             Continuation.reconcile_model(
+               store,
+               cfg.id,
+               effect.effect_id,
+               %{evidence | model_data: %{"index" => 3}},
+               options
+             )
+
+    assert {:ok, result} = module.resume(definition, resume_ref, continuation: cfg)
+    assert result.request_count == 3 and result.tool_calls == 1
+    assert result.usage.input_tokens == 6 and result.usage.output_tokens == 9
+
+    assert [%{id: "A", status: :succeeded, output: "A done"}, b] = result.steps
+    assert %{id: "B", status: :succeeded, output: "B done"} = b
+
+    assert [%ToolReturn{content: "written", status: :succeeded}] =
+             Enum.filter(Message.parts(b.messages), &match?(%ToolReturn{}, &1))
+
+    assert {:ok, %{status: :completed, continuation: nil, replayed: true}} =
+             Continuation.reconcile_model(store, cfg.id, effect.effect_id, evidence, options)
+
+    refute_received {:request, _, _}
+    refute_received {:tool, _, _}
+    if module == Composition, do: refute_received(:map_b)
+  end
+
+  defp assert_rejected(cfg, recovered, effect, evidence, options) do
+    id = effect.effect_id
+
+    denied =
+      Keyword.put(options, :authorize, fn _, :reconcile_model, target ->
+        send(self(), {:proposal, target.run_id, target.payload})
+        {:error, :forbidden}
+      end)
+
+    assert {:error, :unauthorized} =
+             Continuation.reconcile_model(cfg.store, cfg.id, id, evidence, denied)
+
+    run = effect.run_id
+    assert_received {:proposal, ^run, %{"effect_id" => ^id}}
+    refute_received {:codec_load, _, _}
+    refute_received {:model_preflight, _}
+
+    assert {:error, {:incomplete_response, :length}} =
+             Continuation.reconcile_model(
+               cfg.store,
+               cfg.id,
+               id,
+               put_in(evidence.response.finish_reason, :length),
+               options
+             )
+
+    duplicate_calls = %{tool_response() | parts: tool_response().parts ++ tool_response().parts}
+
+    assert {:error, :invalid_model_reconciliation} =
+             Continuation.reconcile_model(
+               cfg.store,
+               cfg.id,
+               id,
+               %{evidence | response: duplicate_calls},
+               options
+             )
+
+    assert {:error, :conflict} =
+             Continuation.reconcile_model(
+               cfg.store,
+               cfg.id,
+               id,
+               evidence,
+               Keyword.update!(options, :revision, &(&1 - 1))
+             )
+
+    invalid_binding = update_in(options[:agent].model.binding, fn _ -> "other model" end)
+
+    assert {:error, :continuation_model_binding_changed} =
+             Continuation.reconcile_model(cfg.store, cfg.id, id, evidence, invalid_binding)
+
+    refute_received {:codec_load, _, _}
+
+    rejected = %{evidence | response: text("rejected by profile")}
+
+    assert {:error, :fixture_profile_rejected} =
+             Continuation.reconcile_model(cfg.store, cfg.id, id, rejected, options)
+
+    assert_received {:codec_load, "B", 2}
+    assert_received {:model_preflight, "B"}
+
+    assert {:ok, binding} = Retry.binding(recovered.record, id)
+
+    retry = [
+      operation_id: "retry-model",
+      idempotency_key: "example",
+      accept_duplicate_risk: true,
+      actor: "operator",
+      authorize: &authorize/3
+    ]
+
+    assert {:error, :unsupported_operation} =
+             Continuation.retry_effect(cfg.store, cfg.id, binding, retry)
+
+    assert recovered === info(cfg)
+    refute_received {:request, _, _}
+    refute_received {:tool, _, _}
+  end
+
+  defp assert_closed(module, store, decision) do
+    deadline = if decision == :expire, do: now() + 2_000
+    cfg = config(store, Atom.to_string(decision), deadline)
+    {definition, step} = workflow(module)
+    {stopped, _, response} = stop_in_model(module, definition, cfg)
+    {recovered, effect} = recover(cfg, stopped)
+    if deadline, do: wait_until(deadline)
+    outcome = if decision == :cancel, do: :cancelled, else: :expired
+    options = admin(recovered, "close-workflow")
+
+    assert {:ok, %{status: ^outcome, replayed: false, continuation: nil}} =
+             Continuation.decide(store, cfg.id, decision, options)
+
+    assert {:ok, %{status: ^outcome, replayed: true, continuation: nil}} =
+             Continuation.decide(store, cfg.id, decision, options)
+
+    assert %{status: ^outcome, effects: effects, retryable_effects: []} = closed = info(cfg)
+    assert effect in effects
+    assert closed.record["execution"]["effects"] === stopped.record["execution"]["effects"]
+    assert root(closed) === root(stopped)
+
+    assert {:error, :invalid_transition} =
+             Continuation.reconcile_model(
+               store,
+               cfg.id,
+               effect.effect_id,
+               %{response: response, model_data: %{"index" => 2}},
+               model_admin(closed, step, "closed-model")
+             )
+
+    assert {:error, %RunError{reason: ^outcome, partial: partial}} =
+             module.resume(definition, reference(closed), continuation: cfg)
+
+    assert partial.request_count == 3 and partial.tool_calls == 1
+    assert partial.usage_status == :partial and partial.cost_status == :unknown
+
+    assert [
+             %{id: "A", status: :succeeded, output: "A done"},
+             %{id: "B", status: :cancelled, output: nil}
+           ] = partial.steps
+
+    assert {:ok, %{items: [%{id: id, status: ^outcome}]}} =
+             Continuation.list_runs(store, status: outcome)
+
+    assert id == cfg.id
+
+    assert {:ok, %{items: [%{id: ^id, outcome: :deleted}]}} =
+             Continuation.prune_page(store, closed.updated_at + 1, "operator")
+
+    assert {:error, :not_found} = Continuation.get(store, cfg.id)
+    refute_received {:codec_load, _, _}
+    refute_received {:model_preflight, _}
+    refute_received {:request, _, _}
+    refute_received {:tool, _, _}
+    if module == Composition, do: refute_received(:map_b)
+  end
+
+  defp stop_in_model(module, definition, cfg) do
+    owner = self()
+    run = start(module, definition, cfg)
+    assert_receive {:inside_model, "B", worker, response}, 5_000
+    assert_received {:request, "A", 0}
+    assert_received {:request, "B", 0}
+    assert_received {:tool, ^owner, _}
+    assert_received {:request, "B", 1}
+    if module == Composition, do: assert_received(:map_b)
+
+    assert %{status: :executing, effects: effects} = before = info(cfg)
+
+    assert [%{kind: :model, state: :running} = opening] =
+             Enum.filter(effects, &(&1.state == :running))
+
+    assert %{run_id: run_id} = opening
+    assert step_node(before, "A")["status"] == "completed"
+    assert step_node(before, "B")["frame"]["run_id"] == run_id
+    kill(run, [worker])
+    assert before === info(cfg)
+
+    flush_model_preflight()
+    {before, opening, response}
+  end
+
+  defp flush_model_preflight do
+    receive do
+      {:model_preflight, _} -> flush_model_preflight()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp start(module, definition, cfg) do
+    owner = self()
+
+    run =
+      {pid, _} =
+      spawn_monitor(fn ->
+        send(owner, {:returned, module.run(definition, "input", continuation: cfg)})
+      end)
+
+    on_exit(fn -> if Process.alive?(pid), do: Process.exit(pid, :kill) end)
+    run
+  end
+
+  defp kill({pid, monitor}, workers) do
+    worker_monitors = Enum.map(workers, &{&1, Process.monitor(&1)})
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 5_000
+
+    for {worker, ref} <- worker_monitors do
+      assert_receive {:DOWN, ^ref, :process, ^worker, _}, 5_000
+    end
+
+    refute_received {:returned, _}
+  end
+
+  defp recover(cfg, stopped) do
+    wait_until(stopped.record["execution"]["lease_until"])
+
+    assert {:ok, %{status: :uncertain, continuation: nil}} =
+             Continuation.recover(cfg.store, cfg.id, admin(stopped, "recover"))
+
+    assert %{status: :uncertain, retryable_effects: [], effects: effects} = recovered = info(cfg)
+
+    assert [%{state: :uncertain} = effect] =
+             Enum.filter(effects, &(&1.kind == :model and &1.state == :uncertain))
+
+    {recovered, effect}
+  end
+
+  defp workflow(module) do
+    owner = self()
+    a = step("A", [text("A done")])
+    b = step("B", [tool_response(), {:block, text("B done")}], [write_tool(owner, :return)])
+
+    definition =
+      case module do
+        Flow ->
+          flow([a, b], 1)
+
+        Composition ->
+          b =
+            Map.merge(b, %{
+              input_version: "1",
+              input: fn _, %{"A" => out} ->
+                send(owner, :map_b)
+                {:ok, out}
+              end
+            })
+
+          Composition.new(id: "recovery", version: "1", steps: [a, b])
+      end
+
+    {definition, b}
+  end
+
+  defp flow(steps, concurrency) do
+    Flow.new(
+      id: "recovery",
+      version: "1",
+      kind: :parallel,
+      steps: steps,
+      failure_policy: :collect,
+      max_concurrency: concurrency
+    )
+  end
+
+  defp step(id, script, tools \\ []) do
+    owner = self()
+    model = %JournalModel{owner: owner, id: id, binding: id, script: script}
+
+    %{
+      id: id,
+      agent: ExAgent.new(model: model, tools: tools),
+      definition: ref(id),
+      policy: ref("leaf-policy"),
+      model_ref: ref("model"),
+      output_ref: ref("output"),
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} ->
+          send(owner, {:codec_load, id, index})
+          {:ok, %{model | index: index}}
+        end
+      }
+    }
+  end
+
+  defp write_tool(owner, mode) do
+    Tool.new(
+      name: "write",
+      parameters_json_schema: %{"type" => "object"},
+      takes_ctx: false,
+      call: fn _ ->
+        send(owner, {:tool, owner, self()})
+
+        if mode == :block do
+          receive do
+            :release -> "written"
+          end
+        else
+          "written"
+        end
+      end
+    )
+  end
+
+  defp text(value), do: response(:stop, [%Text{content: value}])
+
+  defp tool_response,
+    do: response(:tool_calls, [%ToolCall{tool_name: "write", tool_call_id: "write-1", args: %{}}])
+
+  defp response(finish_reason, parts) do
+    %Response{
+      finish_reason: finish_reason,
+      parts: parts,
+      usage: Usage.qualify(%Usage{input_tokens: 2, output_tokens: 3})
+    }
+  end
+
+  defp ref(id), do: %{"id" => id, "version" => "1"}
+  defp now, do: System.system_time(:millisecond)
+  defp wait_until(time), do: Process.sleep(max(time - now() + 15, 0))
+
+  defp config(store, id, deadline) do
+    %{
+      store: store,
+      id: id,
+      durability: Store.capabilities(store).durability,
+      policy: ref("root-policy"),
+      expires_at: deadline,
+      lease_ms: 1_500
+    }
+  end
+
+  defp info(cfg) do
+    {:ok, info} = Continuation.get(cfg.store, cfg.id, diagnostics: true)
+    info
+  end
+
+  defp root(info), do: info.record["execution"]["progress"]["runtime"]
+
+  defp step_node(info, id),
+    do: Enum.find(Map.values(root(info)["children"]), &(&1["link"]["step_id"] == id))
+
+  defp reference(info),
+    do: Map.put(Map.take(info, [:id, :record_id, :revision, :run_id]), :version, 1)
+
+  defp admin(info, operation) do
+    [
+      record_id: info.record_id,
+      revision: info.revision,
+      operation_id: operation,
+      actor: "operator",
+      authorize: &authorize/3
+    ]
+  end
+
+  defp authorize(actor, _, _), do: {:ok, actor}
+
+  defp model_admin(info, step, operation) do
+    admin(info, operation) ++
+      [
+        agent: step.agent,
+        continuation: Map.take(step, [:definition, :policy, :model_ref, :model_codec])
+      ]
+  end
+end

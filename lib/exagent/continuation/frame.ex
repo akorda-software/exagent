@@ -671,9 +671,9 @@ defmodule ExAgent.Continuation.Frame do
                   end)
                 end)),
          true <-
-           e["state"] in ~w(claimed completed cancelled) or
+           e["state"] in ~w(claimed completed cancelled expired) or
              recovered_flow_drain11?(e) or
-             (e["state"] in ~w(ready uncertain expired) and root["frontier"]["state"] == "open") or
+             (e["state"] in ~w(ready uncertain) and root["frontier"]["state"] == "open") or
              (e["state"] == "ready" and root["cursor"] == "empty") or
              root["frontier"]["state"] == "quiescent",
          :ok <- graph_evidence(record),
@@ -801,6 +801,8 @@ defmodule ExAgent.Continuation.Frame do
         root["frontier"]["fatal"] === fatal and root["frontier"]["reason"] == "fatal" and
           ({root["frontier"]["state"], record["execution"]["state"]} in [
              {"draining", "claimed"},
+             {"draining", "cancelled"},
+             {"draining", "expired"},
              {"quiescent", "failed"}
            ] or recovered_flow_drain11?(record["execution"])) and
           Enum.all?(root["tool_batches"], fn {_, batch} ->

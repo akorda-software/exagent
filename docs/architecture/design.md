@@ -1498,9 +1498,9 @@ referencia completa; si falta algún campo devuelve `:continuation_conflict` ant
 | `decide(store, id, :cancel \| :expire, opts)` | Forma por ID: `record_id`, `revision`, `operation_id`, `actor`, `authorize` | `admin_reply` |
 | `supply_result(store, %DeferredCall{}, {estado, contenido}, actor:, authorize:, tool:)` | Resultado de una diferida (`succeeded`, `failed`, `denied`, `not_executed`); no ejecuta el callable; tras la fecha límite, `:expired` | `admin_reply` |
 | `retry_checkpoint(store, token)` | Reaplica exactamente la transición de datos fallida | igual que `Store.transition` |
-| `recover(store, id, opts)` | Revoca un claim con el lease vencido; vencido el plazo cierra las diferidas como `expire` | intents sin resolver → `uncertain`; si no → `expired`, `pending` (diferida abierta) o `ready` |
+| `recover(store, id, opts)` | Revoca un claim con el lease vencido. Exige `record_id` y `revision` de `get/2`, `operation_id` de la escritura, `actor` y `authorize`. Vencido el plazo cierra las diferidas como `expire` | intents sin resolver → `uncertain`; si no → `expired`, `pending` (diferida abierta) o `ready` |
 | `reconcile(store, id, effect_id, %{"status","data"}, opts)` | Resultado de tool confirmado por el host (`succeeded`, `tool_error`, `validation_error`, `denied`, `failed`, `not_executed`) | `admin_reply` |
-| `reconcile_model(store, id, effect_id, %{response, model_data}, opts + agent/continuation)` | Respuesta efectiva tras los hooks y estado portable; sin IO de modelo | ídem |
+| `reconcile_model(store, id, effect_id, %{response, model_data}, opts + agent/continuation)` | Confirma la respuesta efectiva y el estado portable de la hoja en Frame3/10/11. Exige una terminal completa | ídem |
 | `retry_effect(store, id, binding, opts + accept_duplicate_risk: true, idempotency_key)` | Autoriza un intento nuevo enlazado; no ejecuta | ídem |
 | `acknowledge_history(store, id, opts + evidence_hash, allow_evidence_deletion: true)` | Permite borrar más tarde la incertidumbre histórica; no la resuelve | ídem |
 | `prune_page(store, before_ms, actor_id, limit:, after:)` | Borra los terminales elegibles de una página. Usa opciones keyword como `list_runs` | `{:ok, %{items: [%{id, outcome}], cursor}}` |
@@ -1599,9 +1599,13 @@ exige `:stop` o `:tool_calls` antes de actualizar el registro.
 `reconcile` es `:ready`). El claim solo parte de `ready`. Una decisión parcial mantiene `pending`
 y la última pasa a `ready`. Un deny es por llamada y no termina el run, tampoco en registros 2.x
 pendientes: la llamada reanudada devuelve `:denied` con el mensaje y el modelo continúa; `denied`
-solo se lee de registros 2.x. `cancel`/`expire` cierran `ready`, `claimed` o `pending` en los
-tres frames; si hay un intent, un callback o una diferida `:external` sin confirmar, el resultado
-es `uncertain`. Una diferida `:external` cancelada o caducada aún admite `supply_result`, que la
+solo se lee de registros 2.x. `cancel` puede cerrar `ready`, `claimed` o
+`pending`. `expire` requiere una fecha límite vencida y parte de `ready`
+o `pending`. Una tool, un callback o una diferida `:external` sin confirmar
+deja el registro incierto. Frame10/11 permite terminar además un registro
+recuperado con incertidumbre solo de modelo. Conserva los intents abiertos,
+el uso desconocido y los pasos confirmados. En Frame3, una diferida
+`:external` cancelada o caducada aún admite `supply_result`, que la
 confirma. Ese cierre es definitivo para el run: el último recibo `cancel`/`expire` del run vigente
 sin un `claim` posterior (`Record.closing/1`) hace que `reconcile`, `reconcile_model` y
 `supply_result` resuelvan la incertidumbre en `cancelled` o `expired`, nunca en `ready`, y que
@@ -2089,6 +2093,16 @@ vuelta de la cola sin trabajo pendiente antes de verificar la plaza libre.
 - La raíz estructural no tiene Model ni intents o requests ficticios. Las hojas usan el loop ordinario. Motivo: el journal no contiene datos inventados.
 - La salida de A se confirma antes de mapear B, y el input mapeado antes de la primera petición de B. Al reanudar, los pasos y ramas terminados son solo datos: no se repite ningún Model, tool, mapper, selector ni merge ya confirmados.
 - Si se pierde un ACK, solo se puede reintentar el mismo comando (`retry_checkpoint`), sin ejecutar callbacks. La recuperación de un claim vencido es explícita (`Continuation.recover/3`). La IO incierta bloquea la continuación con cualquier política, sin refund ni replay.
+- Tras recuperar, `reconcile_model/5` confirma una respuesta efectiva en la
+  petición original. El reducer liga el efecto a la posición de su hoja y usa
+  la misma retención y contabilidad que el resultado vivo. El host valida el
+  codec y el perfil de esa hoja después de autorizar la propuesta. Retomar exige
+  que todos los efectos estén confirmados y conserva los plazos.
+- Si solo quedan peticiones de modelo sin respuesta, `cancel` o `expire`
+  cierran el workflow. El CAS conserva el árbol y los intents y revoca el
+  claim si lo había. La lectura terminal proyecta pasos confirmados y marca
+  los iniciados aún abiertos como cancelados. La poda explícita puede borrar
+  ese terminal. Las tools y callbacks inciertos conservan el bloqueo.
 - El selector y el merge tienen un ACK de admisión previo al callback y otro de resultado. Una caída entre ambos deja el estado incierto y nunca vuelve a ejecutar el callback.
 - Al reanudar, la autoridad es la intersección de la original y la actual. Los plazos y presupuestos no se amplían, y un presupuesto finito abandonado sigue agotado.
 - La pausa solo se publica tras el ACK y el DOWN de todos los workers. Una aprobación abre un drenaje común: no arranca ramas en cola y termina las ya admitidas.
@@ -2528,6 +2542,27 @@ Reabrir uno exige una entrada en el registro de decisiones.
   La lectura coincide con los acuses en `:ready` y `:approved`.
   El CAS y la conciliación se prueban en ETS y PostgreSQL privado,
   con registros inline y segmentados.
+
+### 2026-11-26 — Recuperar o cerrar una petición de modelo de un workflow (ola 20)
+
+- **Problema.** En el ensayo de adopción, una caída durante una petición de
+  Flow dejó el ID en `:uncertain`. El operador carecía de transición para
+  reconciliar la respuesta o cerrar y leer las ramas confirmadas.
+- **Decisión.** Frame10/11 acepta `reconcile_model/5` sobre la intención
+  de la hoja después de recuperar el lease. El CAS confirma la respuesta y el
+  uso en el intento existente. El cierre administrativo admite incertidumbre
+  solo de modelo. El diario conserva los intents y las ramas confirmadas.
+- **Alternativas.** Un reintento haría otra petición y podría repetir el
+  coste. Marcar la petición como fallida inventaría un resultado ausente.
+  Un cierre genérico ocultaría tools o callbacks aún inciertos.
+- **Impacto y migración.** El formato y el esquema SQL se mantienen. Los
+  lectores nuevos aceptan las versiones publicadas. Actualizar los lectores
+  antes de escribir terminales con intents de modelo abiertos.
+  [Migración](../guides/migration.md#recover-or-close-a-lost-workflow-model-request)
+- **Evidencia.** `workflow_model_recovery_test.exs` mata el proceso dueño
+  durante la petición y prueba ambos workflows en ETS y PostgreSQL inline
+  y segmentado. Comprueba autoridad, recibo, uso, falta de replay, cierre
+  y poda. Los intents de tool siguen bloqueando el cierre.
 
 ### 2026-11-26 — Verificación particionada estable (ola 19)
 
