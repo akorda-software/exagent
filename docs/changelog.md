@@ -578,9 +578,9 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   recover the same receipt.
   [Migration](guides/migration.md#set-otp-control-timeouts)
 
-- Seek event pages by sequence in Server and Session. Retained pages,
-  byte limits, cursor expiry and demand acknowledgements follow the
-  existing event contract.
+- Server and Session use a compact buffer for short event histories. They
+  build the sequence index after 32 retained events to seek deep pages.
+  [Load measurements](guides/observability.md#offline-load-measurements)
 
 - `Server.receipt/2` returns `{:error, :receipt_not_durable}` for a missing
   process-local receipt, including with a snapshot Store. Reconcile after
@@ -886,6 +886,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   together and prunes unreferenced fragments under the root lock. Doctor
   checks the schema for the configured layout.
   [Migration](guides/migration.md#optional-postgresql-segments)
+
+- PostgreSQL reuses the JSON encoded during C7 transition validation.
+  Encoded histories start at a stable fragment boundary, so a guarded
+  `finish` can reuse the first message after adding accepted chat rows.
+  [Load measurements](guides/observability.md#optional-segmented-store)
 
 - Doctor checks the exact types of the three v3 segment columns and their
   validated cascading foreign key. Migration 3 rejects wrong preexisting

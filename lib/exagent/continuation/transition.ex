@@ -23,6 +23,13 @@ defmodule ExAgent.Continuation.Transition do
   # A receipt precedes CAS checks: the result is evidence of a past commit, never
   # a new permission for external IO. The returned record is the current record.
   def apply(current, key, expected, command, now) do
+    with {:ok, {result, _bytes}} <- apply_encoded(current, key, expected, command, now),
+         do: {:ok, result}
+  end
+
+  # Store writers can persist the bytes produced by the commit validation.
+  # A receipt replay or deletion has no document bytes to write.
+  def apply_encoded(current, key, expected, command, now) do
     with {:ok, _} <- Record.key(key),
          {:ok, command} <- command(command),
          true <- Record.timestamp?(now),
@@ -30,7 +37,7 @@ defmodule ExAgent.Continuation.Transition do
          :ok <- current_valid(current, key),
          :ok <- lifetime(current, command) do
       case receipt(current, command, digest) do
-        {:ok, receipt} -> {:ok, %{record: current, receipt: receipt, replayed: true}}
+        {:ok, receipt} -> {:ok, {%{record: current, receipt: receipt, replayed: true}, nil}}
         {:error, _} = error -> error
         :new -> change(current, key, expected, command, digest, now)
       end
@@ -140,7 +147,7 @@ defmodule ExAgent.Continuation.Transition do
              :ok <- GuardrailEvidence.preserve(current, changed, c["operation"]),
              :ok <- snapshot_not_regressed(current, changed) do
           if changed == :delete,
-            do: {:ok, %{record: nil, receipt: nil, replayed: false}},
+            do: {:ok, {%{record: nil, receipt: nil, replayed: false}, nil}},
             else: commit(changed, key, c, digest, now)
         end
     end
@@ -283,8 +290,8 @@ defmodule ExAgent.Continuation.Transition do
     if not Record.receipt_capacity?(record) do
       {:error, :receipt_limit}
     else
-      with {:ok, _} <- Record.encode(record, key),
-           do: {:ok, %{record: record, receipt: receipt, replayed: false}}
+      with {:ok, bytes} <- Record.encode(record, key),
+           do: {:ok, {%{record: record, receipt: receipt, replayed: false}, bytes}}
     end
   end
 

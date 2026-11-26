@@ -227,6 +227,26 @@ defmodule ExAgent.ContinuationPostgresContractTest do
     assert Repo.remaining() == []
   end
 
+  test "create persists the validated record from the post-insert clock sample" do
+    Repo.script(
+      transaction_prefix([], 1_000) ++
+        [
+          step("DO NOTHING RETURNING", [[physical()]]),
+          step("clock_timestamp()) * 1000", [[1_001]]),
+          step("UPDATE", [[physical()]])
+        ]
+    )
+
+    assert {:ok, %{record: %{"created_at" => 1_001} = record}} =
+             Store.transition(store(), :agent, "conversation", :absent, create())
+
+    assert_received {:sql, "INSERT INTO " <> _, [_, provisional]}
+    assert {:ok, %{"created_at" => 1_000}} = Record.decode(provisional, key())
+    assert_received {:sql, "UPDATE " <> _, [_, committed, _header]}
+    assert {:ok, ^record} = Record.decode(committed, key())
+    assert Repo.remaining() == []
+  end
+
   test "conflict and failed persistence roll back; no compensating success or fallback" do
     {:ok, bytes} = Record.encode(ready(), key())
     Repo.script(transaction_prefix([[bytes]], 1_001))

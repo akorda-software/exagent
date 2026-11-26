@@ -1254,6 +1254,11 @@ OpenTelemetry opt-in) va en paralelo a los eventos y no los sustituye.
 - `emitter_id` cambia en cada encarnación y `seq` es local a él; el cursor de `events_since/2` solo cubre el buffer de esa encarnación, no es un log durable.
 - El stream one-shot y la publicación del Server son síncronos (K5). La
   entrega por demanda del Server deja un aviso por lector y comparte el mismo buffer.
+- Server y Session guardan los primeros 32 eventos retenidos en una lista
+  por secuencia descendente. Conservan el tamaño ETF y un binario propio
+  por evento. Al superar el umbral tras la expulsión, construyen el árbol
+  ordenado. La búsqueda salta al primer evento posterior al cursor aunque
+  haya huecos.
 - Session persiste un checkpoint por transición completa; un cambio de turno nombra a quien recibe el turno y `shared_state_updated` a quien escribe.
 - En Session, las políticas integradas comparan IDs con igualdad exacta (como claves de mapa) y validan los roles al iniciarse con la misma regla que al restaurar.
 - La metadata se proyecta a JSON una sola vez al arrancar con Store: así no se confirman snapshots que el reinicio rechazaría.
@@ -1632,6 +1637,12 @@ o 1 desde `:absent`), un replay el recibo original con el registro actual y un d
   Un escritor resuelve los segmentos después de bloquear el padre, con la
   revisión ganadora ya visible. El reducer recibe el mismo JSON y comprueba
   el ledger, el coste cualificado y los recibos con los códecs vigentes.
+  PostgreSQL escribe el JSON que validó el reducer dentro del CAS. Al crear
+  una fila, el escritor obtiene esos bytes de la validación posterior al
+  `INSERT` y a su nueva muestra de reloj. Los cortes reinician en el primer
+  objeto de un array JSON serializado. Así se reutiliza su primer segmento
+  cuando cambia el objeto contenedor. Los manifiestos v3 existentes se
+  comprueban con sus referencias y digest almacenados.
   La migración v3 comprueba los tipos de columnas preexistentes bajo
   bloqueo de tabla. Para snapshots inline y segmentados, el mismo lector
   JSON coteja la revisión bajo bloqueo de fila y admite NUL escapado.
@@ -2259,6 +2270,35 @@ Reabrir uno exige una entrada en el registro de decisiones.
   nodo ni Jobs distribuidos.
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Reutilización de bytes en C7 protegido (ola 18)
+
+- **Problema.** Añadir las filas aceptadas desplazaba el corte anterior al
+  primer mensaje del snapshot. Esa escritura repetía más de 4 KiB de
+  historial intacto. El CAS volvía a codificar el documento validado.
+- **Decisión.** Reiniciar los cortes en el primer objeto de arrays JSON
+  serializados y reutilizar el binario que devuelve la validación del CAS.
+- **Alternativas.** Cortar cada certificado por separado ahorró unos 50 B
+  en la muestra y añadió referencias. Separar cada texto largo duplicó
+  casi todas las referencias de la página de fragmentos.
+- **Impacto.** Se verifica el documento completo. Los dos esquemas de
+  cortes comparten manifiesto v3, digest y cabecera SQL 4.
+- **Evidencia.** Tres pares en PostgreSQL 17.4, reutilización del fragmento
+  por `ctid`, reloj posterior al alta, lectura de v3 en ambos sentidos y
+  verificación y rebuild con Doctor. [Medición](../guides/observability.md#optional-segmented-store)
+
+### 2026-11-26 — Índice de páginas tras 32 eventos (ola 18)
+
+- **Problema.** El árbol por conversación elevó el tamaño del heap en la
+  barrera con siete eventos retenidos.
+- **Decisión.** Guardar una lista compacta por secuencia descendente. Promover
+  al árbol después de expulsar y superar los 32 eventos. Tomar el tamaño del
+  binario cuando coincide con el presupuesto ETF calculado.
+- **Alternativas.** La compactación del árbol por sí sola y la lista que
+  guardaba un entero de tamaño por evento mantuvieron el salto de heap.
+- **Evidencia.** Tres pares con 1.000 conversaciones. La VM en la barrera pasó
+  de 206,4 a 186,0 kB por conversación. La página profunda de ocho pasó de
+  106,7 a 105,0 reducciones. [Medición](../guides/observability.md#offline-load-measurements)
 
 ### 2026-11-26 — Admisión saturada y publicación de Eval (ola 18)
 

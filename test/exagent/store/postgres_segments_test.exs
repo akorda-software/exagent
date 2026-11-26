@@ -3,6 +3,7 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
 
   alias ExAgent.{
     Continuation,
+    Guardrail,
     Handoff,
     Jobs.Durable,
     Message,
@@ -510,6 +511,82 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
     end
   end
 
+  test "a guarded finish keeps the first fragment of the unchanged snapshot history", c do
+    migrate(c, :up)
+    store = Store.scoped(c.segmented, "load18-c7")
+    id = "load-c7-1"
+    physical = key(store.namespace, :agent, id)
+    {Store.Postgres, descriptor} = c.segmented
+    owner = self()
+    reference = %{"id" => "load18", "version" => "1"}
+
+    history =
+      for i <- 1..16 do
+        text = String.duplicate("history-#{i}-ñ", 400)
+
+        if rem(i, 2) == 1,
+          do: Message.new_request([%Part.User{content: text}]),
+          else: Message.new_response([%Part.Text{content: text}], finish_reason: :stop)
+      end
+
+    tool = Tool.new(name: "local", takes_ctx: false, call: fn _ -> "ok" end)
+    call = %Part.ToolCall{tool_name: "local", tool_call_id: "effect", args: %{}}
+
+    output_guard =
+      Guardrail.output("allow-output", fn _ ->
+        send(owner, {:guarded_finish, self()})
+
+        receive do
+          :finish -> :ok
+        after
+          5_000 -> raise "guarded finish was not released"
+        end
+      end)
+
+    agent =
+      ExAgent.new(
+        model: %TestModel{script: [{:tool_calls, [call]}, "confirmed"]},
+        tools: [tool],
+        capabilities: [
+          Guardrail.tool_input("allow-arguments", fn _ -> :ok end),
+          Guardrail.tool_output("allow-return", fn _ -> :ok end),
+          output_guard
+        ]
+      )
+
+    continuation = %{
+      store: store,
+      id: id,
+      durability: :durable,
+      lease_ms: 60_000,
+      expires_at: nil,
+      definition: reference,
+      policy: reference,
+      model_ref: reference,
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      }
+    }
+
+    run =
+      Task.async(fn ->
+        ExAgent.run(agent, "load", message_history: history, continuation: continuation)
+      end)
+
+    assert_receive {:guarded_finish, worker}, 5_000
+    fragment = snapshot_history_fragment(c, physical, "history-1-ñ")
+    assert [[_key, _ctid]] = fragment
+    send(worker, :finish)
+    assert {:ok, %{status: :succeeded, output: "confirmed"}} = Task.await(run)
+
+    assert snapshot_history_fragment(c, physical, "history-1-ñ") == fragment
+    assert {:ok, record} = Store.load_record(store, :agent, id)
+    assert [[_, "confirmed"]] = record["snapshot"]["accepted_rows"]
+    assert record["execution"]["progress"]["guardrail_terminal"]["output"]["decision"] == "allow"
+    assert :ok = Store.Postgres.verify_run_headers(descriptor)
+  end
+
   test "an inline snapshot CAS sees the winner after waiting for the row lock", c do
     old = Snapshot.new(agent_id: "chat", metadata: %{"escaped" => <<0>>})
     newest = %{old | revision: 1, metadata: %{"value" => "winner"}}
@@ -848,6 +925,22 @@ defmodule ExAgent.Store.PostgresSegmentsTest do
       sql("SELECT key, ctid::text, data FROM #{c.table} WHERE segment_parent = $1 ORDER BY key", [
         physical
       ]).rows
+
+  defp snapshot_history_fragment(c, physical, text) do
+    # The final copy of the first historical message belongs to the snapshot
+    # after the execution frame. Its ctid also detects a delete and reinsertion.
+    query = """
+    SELECT part.key, part.ctid::text
+    FROM #{c.table} AS root
+    CROSS JOIN LATERAL unnest(root.segment_refs) WITH ORDINALITY AS ref(id, position)
+    JOIN #{c.table} AS part ON part.key = 'segment:' || root.key || ':' || ref.id::text
+                           AND part.segment_parent = root.key
+    WHERE root.key = $1 AND strpos(part.data, $2) > 0
+    ORDER BY ref.position DESC LIMIT 1
+    """
+
+    sql(query, [physical, text]).rows
+  end
 
   defp key(namespace, kind, id) do
     {:ok, encoded} = RuntimeIdentity.key(namespace, kind, id)

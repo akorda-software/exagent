@@ -621,7 +621,7 @@ defmodule ExAgent.Store.Postgres do
 
   defp transition_locked({repo, table, _} = db, physical, key, current, refs, expected, command) do
     with {:ok, now} <- run_header_clock(repo, table),
-         {:ok, result} <- Transition.apply(current, key, expected, command, now) do
+         {:ok, {result, binary}} <- Transition.apply_encoded(current, key, expected, command, now) do
       cond do
         result.replayed ->
           {:ok, result}
@@ -634,18 +634,18 @@ defmodule ExAgent.Store.Postgres do
           end
 
         is_nil(current) ->
-          insert_record(db, physical, key, expected, command, result)
+          insert_record(db, physical, key, expected, command, binary)
 
         true ->
-          write_record(db, physical, key, refs, result)
+          write_record(db, physical, refs, result, binary)
       end
     end
   end
 
-  defp write_record({_, _, segments?} = db, physical, key, refs, result) do
-    with {:ok, binary} <- Record.encode(result.record, key),
-         header = RunHeader.encode(result.record, segments? and Segments.fragmented?(binary)),
-         :ok <-
+  defp write_record({_, _, segments?} = db, physical, refs, result, binary) do
+    header = RunHeader.encode(result.record, segments? and Segments.fragmented?(binary))
+
+    with :ok <-
            replace_document(
              db,
              physical,
@@ -691,17 +691,17 @@ defmodule ExAgent.Store.Postgres do
     end
   end
 
-  defp insert_record({repo, _, _} = db, physical, key, expected, command, result) do
-    with {:ok, binary} <- Record.encode(result.record, key),
-         {:ok, inserted?} <- insert_document(db, physical, binary) do
+  defp insert_record({repo, _, _} = db, physical, key, expected, command, binary) do
+    with {:ok, inserted?} <- insert_document(db, physical, binary) do
       case inserted? do
         true ->
           # INSERT can wait for a competing uncommitted key whose transaction
           # ultimately rolls back. Revalidate time after obtaining that key;
           # this provisional row is still invisible outside our transaction.
           with {:ok, now} <- clock(repo),
-               {:ok, refreshed} <- Transition.apply(nil, key, expected, command, now) do
-            write_record(db, physical, key, nil, refreshed)
+               {:ok, {refreshed, bytes}} <-
+                 Transition.apply_encoded(nil, key, expected, command, now) do
+            write_record(db, physical, nil, refreshed, bytes)
           end
 
         false ->

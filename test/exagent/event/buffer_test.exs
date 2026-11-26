@@ -19,6 +19,7 @@ defmodule ExAgent.Event.BufferTest do
         transient(6)
       ])
 
+    assert is_list(state.events)
     assert {:ok, %{items: [^first], cursor: "source:3"}} = Buffer.page(state, nil, 1)
     assert {:ok, %{items: [^first, ^last], cursor: "source:5"}} = page(state, 1)
     assert {:ok, %{items: [^first, ^last], cursor: "source:5"}} = page(state, 2)
@@ -60,6 +61,25 @@ defmodule ExAgent.Event.BufferTest do
     assert {:ok, %{items: [^last], cursor: "source:5"}} = page(state, 4)
   end
 
+  test "indexed pages preserve the gap and byte rules after promotion and eviction" do
+    retained =
+      for seq <- 1..34 do
+        Event.new(emitter_id: "source", seq: 2 * seq, type: :text_delta)
+      end
+
+    events = Enum.flat_map(retained, fn event -> [transient(event.seq - 1), event] end)
+    state = state(%{max_events: 33, max_bytes: 524_288}, events)
+    assert :gb_trees.size(state.events) == 33
+    assert {:error, {:cursor_expired, "source:68"}} = page(state, 1)
+
+    [penultimate, last] = Enum.take(retained, -2)
+    exact = :erlang.external_size([penultimate, last])
+    assert {:ok, %{items: [^penultimate, ^last], cursor: "source:68"}} = page(state, 65, exact)
+    assert {:ok, %{items: [^penultimate], cursor: "source:66"}} = page(state, 65, exact - 1)
+    assert {:ok, %{items: [^last], cursor: "source:68"}} = page(state, 66)
+    assert {:ok, %{items: [], cursor: "source:68"}} = page(state, 68)
+  end
+
   defp transient(seq) do
     Event.new(emitter_id: "source", seq: seq, type: :tool_data, payload: %{transient: true})
   end
@@ -69,7 +89,7 @@ defmodule ExAgent.Event.BufferTest do
   defp state(limits, events) do
     initial = %{
       event_buffer: limits,
-      events: :gb_trees.empty(),
+      events: Buffer.empty(),
       event_count: 0,
       event_bytes: 0,
       event_floor: 0,

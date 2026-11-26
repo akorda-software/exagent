@@ -1,6 +1,11 @@
 defmodule ExAgent.Event.Buffer do
   @moduledoc false
 
+  @linear_limit 32
+  @compile {:inline, next: 1, unpack: 1}
+
+  def empty, do: []
+
   def options!(false, _label), do: nil
 
   def options!(opts, label) do
@@ -29,25 +34,41 @@ defmodule ExAgent.Event.Buffer do
     bytes = :erlang.external_size(event)
 
     if bytes > limits.max_bytes do
-      %{state | events: :gb_trees.empty(), event_count: 0, event_bytes: 0, event_floor: event.seq}
+      %{state | events: empty(), event_count: 0, event_bytes: 0, event_floor: event.seq}
     else
       # Store one owned binary per event. Projected JSON fields may be slices
       # of another encoding, even when canonical history already owns its text.
       encoded = :erlang.term_to_binary(event)
+      entry = if byte_size(encoded) == bytes, do: encoded, else: {encoded, bytes}
 
       %{
         state
-        | events: :gb_trees.insert(event.seq, {encoded, bytes}, state.events),
+        | events: insert(state.events, event.seq, entry),
           event_count: state.event_count + 1,
           event_bytes: state.event_bytes + bytes
       }
       |> trim_events(limits)
+      |> index_events()
     end
   end
 
+  # The newest-first list only scans entries after the cursor. Check the
+  # threshold after eviction so promotion includes only retained events.
+  defp insert(events, seq, entry) when is_list(events), do: [{seq, entry} | events]
+
+  defp insert(events, seq, entry), do: :gb_trees.insert(seq, entry, events)
+
+  defp index_events(%{events: events, event_count: count} = state)
+       when is_list(events) and count > @linear_limit do
+    %{state | events: :gb_trees.from_orddict(Enum.reverse(events))}
+  end
+
+  defp index_events(state), do: state
+
   defp trim_events(state, %{max_events: max_events, max_bytes: max_bytes} = limits) do
     if state.event_count > max_events or state.event_bytes > max_bytes do
-      {seq, {_, bytes}, events} = :gb_trees.take_smallest(state.events)
+      {seq, entry, events} = take_oldest(state.events)
+      {_encoded, bytes} = unpack(entry)
 
       trim_events(
         %{
@@ -63,6 +84,13 @@ defmodule ExAgent.Event.Buffer do
       state
     end
   end
+
+  defp take_oldest(events) when is_list(events) do
+    {{seq, entry}, rest} = List.pop_at(events, -1)
+    {seq, entry, rest}
+  end
+
+  defp take_oldest(events), do: :gb_trees.take_smallest(events)
 
   def head(state), do: state.emitter_id <> ":" <> Integer.to_string(state.seq)
 
@@ -85,9 +113,7 @@ defmodule ExAgent.Event.Buffer do
   end
 
   defp read(state, seq, limit, remaining, head) do
-    events = :gb_trees.iterator_from(seq + 1, state.events)
-
-    case collect(events, limit, remaining, []) do
+    case collect(iterator(state.events, seq), limit, remaining, []) do
       {:ok, []} ->
         {:ok, %{items: [], cursor: head}}
 
@@ -99,18 +125,43 @@ defmodule ExAgent.Event.Buffer do
     end
   end
 
+  defp iterator(events, seq) when is_list(events), do: {:linear, after_cursor(events, seq, [])}
+  defp iterator(events, seq), do: :gb_trees.iterator_from(seq + 1, events)
+
+  defp after_cursor([{seq, _} = entry | rest], cursor, acc) when seq > cursor,
+    do: after_cursor(rest, cursor, [entry | acc])
+
+  defp after_cursor(_events, _cursor, acc), do: acc
+
+  defp next({:linear, [{seq, entry} | rest]}), do: {seq, entry, {:linear, rest}}
+  defp next({:linear, []}), do: :none
+  defp next(events), do: :gb_trees.next(events)
+
+  # Preserve the external_size/1 budget even if its upper bound differs
+  # from the encoded length.
+  defp unpack(encoded) when is_binary(encoded), do: {encoded, byte_size(encoded)}
+  defp unpack(entry), do: entry
+
   defp collect(_events, 0, _remaining, acc), do: {:ok, acc}
 
   defp collect(events, limit, remaining, acc) do
-    case :gb_trees.next(events) do
-      {_, {encoded, bytes}, rest} when bytes - 1 <= remaining ->
-        event = :erlang.binary_to_term(encoded)
-        collect(rest, limit - 1, remaining - (bytes - 1), [event | acc])
+    case next(events) do
+      {_, entry, rest} ->
+        {encoded, bytes} = unpack(entry)
 
-      {_, {_, bytes}, _rest} when acc == [] ->
-        {:error, {:event_too_large, bytes + 6}}
+        cond do
+          bytes - 1 <= remaining ->
+            event = :erlang.binary_to_term(encoded)
+            collect(rest, limit - 1, remaining - (bytes - 1), [event | acc])
 
-      _ ->
+          acc == [] ->
+            {:error, {:event_too_large, bytes + 6}}
+
+          true ->
+            {:ok, acc}
+        end
+
+      :none ->
         {:ok, acc}
     end
   end

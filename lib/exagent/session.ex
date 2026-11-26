@@ -58,7 +58,7 @@ defmodule ExAgent.Session do
     @derive {Inspect, only: [:session_id, :namespace, :status, :revision]}
     defstruct session_id: nil,
               event_buffer: nil,
-              events: :gb_trees.empty(),
+              events: ExAgent.Event.Buffer.empty(),
               event_bytes: 0,
               event_count: 0,
               event_floor: 0,

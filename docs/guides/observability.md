@@ -48,6 +48,24 @@ one waiting messages, respectively. The Server process memory sample at the
 stall rose from 34.7 to 55.4 kB per owner after GC. Turn p95 without snapshots
 ranged from 705 to 868 ms before the index and 680 to 1,068 ms with the index.
 
+A second set of three interleaved pairs used the integrated wave 18 build.
+The buffer starts as a compact list and builds the ordered index when it
+first retains more than 32 events. The deep-page probe reads the final eight
+of 16,384 retained events from a gap between sequence numbers.
+
+| Measurement | Eager index | Index after 32 events |
+|---|---:|---:|
+| VM per conversation, idle / stalled | 112.1 / 206.4 kB | 112.0 / 186.0 kB |
+| VM per conversation, stalled with ETS snapshots | 277.3 kB | 256.5 kB |
+| Server process memory per owner at stall, after GC | 55.4 kB | 34.7 kB |
+| Turn p50 / p95 | 475 / 502 ms | 481 / 498 ms |
+| Page read p95 | 8.37 ms | 8.47 ms |
+| Turn p50 / p95 with ETS snapshots | 900 / 1,050 ms | 892 / 1,037 ms |
+| Deep page, reductions and mean time per read | 106.7 and 18.83 µs | 105.0 and 18.92 µs |
+
+The largest mailboxes at the stall held zero messages for Server and one
+for the reader. The median ETS snapshot was 74,913 B in each build.
+
 The `long` scenario starts with 128 × 8 KiB messages, rotates a private
 64 KiB model cursor on each request and returns 4 KiB from a tool on every
 step except the last. These are medians of three warmed runs per version on
@@ -165,6 +183,33 @@ relation size varies with space reuse across the waves.
 |---|---:|---:|---:|---:|
 | Inline | 1,344 MB | 1,516 MB and 36.09 kB | 24.2, 30.9, 38.9 ms | 4.95 ms |
 | Segmented | 303 MB | 598 MB and 14.23 kB | 26.4, 33.3, 42.0 ms | 5.59 ms |
+
+An isolated PostgreSQL 17.4 probe used three interleaved before/after pairs.
+Each case ran 64 independent C7 journals with eight concurrent callers,
+64 KiB of synthetic history, one local tool and two Test model requests.
+The guarded case enabled tool input, tool output and output checks. Logical
+write bytes include the new fragments, root data, references at 8 B each,
+digest and run header. WAL includes every write in the timed case.
+
+| Segmented journal | Before | After |
+|---|---:|---:|
+| Plain `finish`, median logical bytes | 4,684 B | 4,692 B |
+| Guarded `finish`, median logical bytes | 9,575 B | 5,297 B |
+| Plain WAL per committed CAS | 28.69 kB | 28.24 kB |
+| Guarded WAL per committed CAS | 29.51 kB | 28.58 kB |
+| Guarded mean logical bytes per committed CAS | 18.95 kB | 18.15 kB |
+| Guarded CAS p50 / p95 | 14.20 / 20.74 ms | 12.61 / 18.76 ms |
+
+A separate pass attributed the guarded `finish` writes by fragment. The
+median full journal was 222,667 B. Both builds wrote 34 B of accepted
+rows and 401 B of certificate values, with 202 B of certificates reused.
+Other JSON in newly written fragments fell from 8,196 B to about 3,911 B.
+The manifest, references and digest used 837 and 845 B, respectively.
+The run header used 105 B. Starting a new fragment at the first object
+of an encoded history keeps the unchanged first message reusable when
+`finish` adds accepted rows to the snapshot. The writer persists the JSON
+already encoded by the transition validator. Journal reads still assemble
+and validate the complete document.
 
 A separate inline comparison on PostgreSQL 18.6 measured 1,340 MB with PGLZ
 and 543 MB with LZ4. The whole-probe WAL was 1,508 MB and 701 MB respectively.

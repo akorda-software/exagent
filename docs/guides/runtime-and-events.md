@@ -663,6 +663,11 @@ read. A `nil` cursor starts at the oldest retained event. When combining replay
 with direct PubSub, subscribe before reading and use `Event.after?/2` to
 discard duplicates. The topic bus has no mailbox bound for its listeners.
 
+Server and Session start with a compact event list and build a sequence
+index when the buffer first exceeds 32 retained events. Deep pages then
+seek from the cursor across gaps in the retained sequences.
+[Load measurements](observability.md#offline-load-measurements)
+
 ### Read conversation events on demand
 
 After authorizing the conversation, attach to its Server before taking the

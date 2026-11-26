@@ -173,7 +173,7 @@ defmodule ExAgent.Server do
               observability: nil,
               # bounded replay buffer of published events (nil when disabled)
               event_buffer: nil,
-              events: :gb_trees.empty(),
+              events: Buffer.empty(),
               event_count: 0,
               event_bytes: 0,
               # seq of the newest event no longer buffered

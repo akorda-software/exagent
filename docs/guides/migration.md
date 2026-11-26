@@ -408,6 +408,8 @@ An inline descriptor that encounters a segmented body returns
 to `segments: true` before retrying the read or mutation. The segmented
 Store reads earlier inline rows and can convert each row on its next
 successful write. Include the complete table in backup and restore.
+Readers can assemble v3 journals written before or after the history
+fragment boundary change with the same descriptor.
 Keep the segmented configuration for reads until each segmented row has
 been retired by its usual retention policy or replaced by a small inline
 snapshot. The version 3 down migration checks that condition under a table lock.

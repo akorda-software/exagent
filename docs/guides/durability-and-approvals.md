@@ -48,8 +48,10 @@ safe. Configure the server with `store: {ExAgent.Store.Postgres, MyApp.Repo}`. S
 For PostgreSQL write-heavy workloads, you can opt into immutable storage
 segments for C7 and standalone snapshots. Apply schema version 3 and enable
 `segments: true` on the Store. Each saved revision can reuse history, image,
-ledger, and receipt bytes already held by that document. See the
-[segmented Store migration](migration.md#optional-postgresql-segments).
+ledger, and receipt bytes already held by that document. An encoded
+history has a stable first fragment, so adding accepted public rows in
+`finish` can reuse the first stored message.
+[Migration](migration.md#optional-postgresql-segments) · [Load measurements](observability.md#optional-segmented-store)
 
 To supervise a separate ETS inventory, add `{ExAgent.Store.ETS, name: MyApp.Snapshots}`
 to your children and use `{ExAgent.Store.ETS, MyApp.Snapshots}` as the Store.

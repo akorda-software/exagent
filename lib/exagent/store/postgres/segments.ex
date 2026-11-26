@@ -5,6 +5,7 @@ defmodule ExAgent.Store.Postgres.Segments do
   # A root row owns immutable fragments of that JSON. The ordered references
   # and checksum belong to the same MVCC version as the root and its receipt.
   @object_starts [~S({"), ~S({\")]
+  @encoded_array_start ~S("[{\")
   @data_fields [~S("data":"), ~S(\"data\":\")]
   @target_bytes 128
   @max_fragment_bytes 8192
@@ -285,7 +286,7 @@ defmodule ExAgent.Store.Postgres.Segments do
     minimum = max(@target_bytes, div(byte_size(bytes), 1024))
     objects = :binary.compile_pattern(@object_starts)
     data = :binary.compile_pattern(@data_fields)
-    cuts = object_cuts(bytes, objects, minimum, minimum, [0])
+    cuts = array_cuts(bytes, objects, minimum, 0, [0])
     cuts = data_cuts(bytes, data, minimum, 0, cuts)
     cuts = Enum.sort(Enum.uniq([byte_size(bytes) | cuts]))
 
@@ -294,12 +295,31 @@ defmodule ExAgent.Store.Postgres.Segments do
     |> Enum.flat_map(fn [start, stop] -> split(bytes, start, stop, []) end)
   end
 
-  defp object_cuts(bytes, pattern, minimum, from, cuts) do
-    case next_match(bytes, pattern, from) do
-      {pos, _} -> object_cuts(bytes, pattern, minimum, pos + minimum, [pos | cuts])
+  # Start a fresh run of object cuts inside JSON-encoded arrays, such as
+  # message histories. Changes to the surrounding object can then reuse the
+  # first message along with the rest of an unchanged history.
+  defp array_cuts(bytes, pattern, minimum, start, cuts) do
+    from = start + minimum
+
+    case next_match(bytes, @encoded_array_start, from - 2) do
+      {pos, _} ->
+        anchor = pos + 2
+        cuts = object_cuts(bytes, pattern, minimum, from, anchor, [anchor | cuts])
+        array_cuts(bytes, pattern, minimum, anchor, cuts)
+
+      :nomatch ->
+        object_cuts(bytes, pattern, minimum, from, byte_size(bytes), cuts)
+    end
+  end
+
+  defp object_cuts(bytes, pattern, minimum, from, stop, cuts) when from < stop do
+    case :binary.match(bytes, pattern, scope: {from, stop - from}) do
+      {pos, _} -> object_cuts(bytes, pattern, minimum, pos + minimum, stop, [pos | cuts])
       :nomatch -> cuts
     end
   end
+
+  defp object_cuts(_bytes, _pattern, _minimum, _from, _stop, cuts), do: cuts
 
   defp data_cuts(bytes, pattern, minimum, from, cuts) do
     case next_match(bytes, pattern, from) do
