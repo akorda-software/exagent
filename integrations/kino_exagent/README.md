@@ -34,6 +34,35 @@ It submits one turn at a time and surfaces a lost admission reply by request
 ID. Use the Server or continuation API to make approval decisions. After the
 owner exits, open the authorized owner and re-evaluate the widget cell.
 
+### Connect to a conversation in a cluster
+
+Run the notebook with an ExAgent build matching the release. Its
+distributed Erlang node needs compatible node names and access to a
+trusted member of the cluster. Provide the distribution cookie through
+a Livebook secret available only to authorized operators. For a standalone
+runtime with the setup cell above, connect before resolving the owner.
+
+```elixir
+entry_node = :"chat-a@chat.internal"
+cookie = System.fetch_env!("LB_CHAT_CLUSTER_COOKIE") |> String.to_atom()
+true = Node.set_cookie(entry_node, cookie)
+true = Node.connect(entry_node)
+
+{:ok, owner} =
+  :erpc.call(entry_node, MyApp.InternalChat, :authorized_owner, [conversation_id])
+
+KinoExAgent.chat(owner)
+```
+
+`MyApp.InternalChat.authorized_owner/1` is a host function. It checks the
+operator's access to the conversation, derives its namespace and resolves
+the current Server through the cluster's Conversations manager. The PID
+may live on another member. The notebook runtime needs a distribution
+connection to that member as well. Pass trusted `:deps` when the tools
+require them. After a deploy or owner change, resolve the PID again and
+re-evaluate the cell. Update the notebook's ExAgent build if the release
+changed its version. [Livebook runtimes](https://livebook.hexdocs.pm/runtime.html)
+
 The widget uses [Kino controls](https://kino.hexdocs.pm/Kino.Control.html)
 and a [cell-owned process](https://kino.hexdocs.pm/Kino.html#start_child/1).
 Run the tests from this directory with the checkout's supported Mix tooling.

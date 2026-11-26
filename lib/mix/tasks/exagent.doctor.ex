@@ -15,6 +15,7 @@ defmodule Mix.Tasks.Exagent.Doctor do
   call `Mix.Tasks.Exagent.Doctor.run(["--json"])` in an already running Mix application.
   For the selected model, an optional `model.lifecycle` warning reports retirement
   or a scheduled retirement date from the installed LLMDB catalogue.
+  The required `json.jason_decimal` check exercises Jason's installed Decimal decoder.
   Declare per-host targets under `config :my_app, :exagent_doctor`, using the same
   `:store` descriptor, `:conversations` supervisor name and `:mcp_finch` child
   options as the application. Compile the host before running the CLI.

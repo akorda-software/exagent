@@ -74,6 +74,10 @@ defmodule ExAgent.RunError do
 
   An agent definition with `ExAgent.Tool.CodeMode` returns
   `{:unsupported, {:code_mode, :continuation}}` when admitted to a persisted run.
+  A failure in a live tool batch can include `confirmed_program_steps` with
+  the nested outcomes observed before the failure. Each entry includes the
+  one-based step, the program and nested call references, the declared effect
+  and the observed status. Arguments and results stay out of this evidence.
   A capped tool task terminated by the VM reports
   `{:tool_execution_failed, name, {:exit, :killed}}`. The ordinary admission
   and receipt rules still determine the tool status.
@@ -123,6 +127,8 @@ defmodule ExAgent.RunError do
   ceiling, or `:unknown` when pending charges preclude a retry estimate.
   A backend that cannot confirm the reservation gives
   `{:accounting_unavailable, "cost", :budget_unavailable}`.
+  A handle whose limits differ from the shared account gives
+  `:spend_budget_policy_mismatch`.
   These errors prevent dispatch. Before the first attempt they leave the
   request count and C7 effects unchanged.
 
@@ -190,11 +196,20 @@ defmodule ExAgent.RunError do
   alias ExAgent.Message.{Part, Request}
 
   @enforce_keys [:reason, :partial]
-  defexception [:reason, :partial, :hint, :output_failure]
+  defexception [:reason, :partial, :hint, :output_failure, confirmed_program_steps: []]
 
   @type t :: %__MODULE__{
           reason: term(),
           partial: ExAgent.Result.t() | ExAgent.Coordination.result(),
+          confirmed_program_steps: [
+            %{
+              program_call_ref: String.t(),
+              call_ref: String.t(),
+              step: pos_integer(),
+              effect: ExAgent.Tool.effect(),
+              status: :succeeded | :tool_error | :failed
+            }
+          ],
           output_failure:
             %{schema: String.t(), attempts: pos_integer(), paths: [String.t()]} | nil,
           hint:

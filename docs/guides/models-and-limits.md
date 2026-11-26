@@ -1667,6 +1667,16 @@ exceeds the ceiling. If the backend's receipt is missing, the run returns
 adds no model effect or request count. A Job with a certified effect-free
 preparation and finite delay records `Job.retry_at`.
 
+Change an existing account's ceiling with
+`{:ok, account} = Postgres.update_limits(account, limit_cents: 400)`.
+The host authorizes the change. The active window, settled charges and
+pending holds carry over. A reduced ceiling can refuse new reservations
+until charges or holds clear. Rebuild the budget handles on each replica
+with the active limits. Stale handles receive
+`{:error, :spend_budget_policy_mismatch}` on reservation and can settle
+their earlier holds. The update compares the previous policy in the handle
+and accepts a repeat that requests the already active ceiling.
+
 A full estimate may differ from the invoice, and an attempt can cost more
 than its quote. Set the quote for the amount you intend to reserve.
 Use `usage_limits:` for retrospective execution-tree thresholds.

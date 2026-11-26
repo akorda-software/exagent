@@ -19,6 +19,10 @@ For a retired model or a model with a scheduled retirement, the optional
 `model.lifecycle` warning includes the canonical catalogue ID, the retirement
 date and a suggested replacement where available.
 
+The required `json.jason_decimal` check exercises the installed Jason
+decoder. If it reports `missing`, compile Decimal and then run
+`mix deps.compile jason --force` in the affected Mix environment.
+
 ExAgent accepts per-run Stores and application-chosen supervisor names. To
 inspect a particular installation, share its descriptors with the task in
 the consumer's configuration. For example:

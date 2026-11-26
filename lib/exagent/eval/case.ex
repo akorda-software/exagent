@@ -9,7 +9,7 @@ defmodule ExAgent.Eval.Case do
   alias ExAgent.{Continuation, Message, Options, Result, RunError}
   alias ExAgent.Continuation.Record
   alias ExAgent.Eval.Online
-  alias ExAgent.Message.{Part, Request}
+  alias ExAgent.Message.{Part, Request, Response}
   alias ExAgent.Tool.JSON
 
   defstruct [:name, :input, :expected, :version, metadata: %{}, run_opts: []]
@@ -37,6 +37,9 @@ defmodule ExAgent.Eval.Case do
   @run_statuses [:succeeded, :failed, :cancelled]
   @c7_statuses [:completed, :failed, :cancelled, :denied, :expired]
   @online_statuses @run_statuses ++ [:cancelled_before_start, :denied, :expired]
+  @sources [:run, :continuation, :online]
+  @format "exagent.eval_case"
+  @map_fields ~w(format version name input expected case_version metadata captured)
 
   @doc """
   Build a case. Options: `:expected` (what evaluators compare against),
@@ -67,6 +70,96 @@ defmodule ExAgent.Eval.Case do
   end
 
   @doc """
+  Encode a case as a versioned JSON map. The input, expected value and
+  metadata must be JSON data. Object keys are normalized to strings.
+  Captured cases preserve their observation metadata on a round trip.
+  The case must have empty run options. Supply host dependencies and
+  executable configuration separately when running it.
+  """
+  @spec to_map(t()) :: {:ok, map()} | {:error, :invalid_case}
+  def to_map(%__MODULE__{run_opts: [], metadata: metadata} = entry)
+      when is_map(metadata) and not is_struct(metadata) do
+    {metadata, captured?} = encode_metadata(metadata)
+
+    encode_case(%{
+      "format" => @format,
+      "version" => 1,
+      "name" => entry.name,
+      "input" => entry.input,
+      "expected" => entry.expected,
+      "case_version" => entry.version,
+      "metadata" => metadata,
+      "captured" => captured?
+    })
+  end
+
+  def to_map(_), do: {:error, :invalid_case}
+
+  @doc "Decode the versioned document produced by `to_map/1`."
+  @spec from_map(map()) :: {:ok, t()} | {:error, :invalid_case | :unsupported_case_version}
+  def from_map(%{"format" => @format, "version" => version}) when version !== 1,
+    do: {:error, :unsupported_case_version}
+
+  def from_map(%{"format" => @format, "version" => 1} = doc) do
+    with true <- Record.exact?(doc, @map_fields),
+         {:ok, doc} <- encode_case(doc),
+         {:ok, metadata} <- decode_metadata(doc["metadata"], doc["captured"]) do
+      {:ok,
+       new(doc["name"], doc["input"],
+         expected: doc["expected"],
+         version: doc["case_version"],
+         metadata: metadata
+       )}
+    else
+      _ -> {:error, :invalid_case}
+    end
+  end
+
+  def from_map(_), do: {:error, :invalid_case}
+
+  defp encode_case(%{"name" => name, "case_version" => version} = doc) do
+    with true <- is_binary(name) and (is_nil(version) or Record.text?(version)),
+         {:ok, data} <- JSON.normalize(doc) do
+      {:ok, data}
+    else
+      _ -> {:error, :invalid_case}
+    end
+  end
+
+  defp encode_metadata(%{source: source, status: status} = metadata)
+       when source in @sources and status in @online_statuses do
+    if Map.keys(metadata) -- [:source, :status, :observed_output] == [] do
+      {Map.merge(metadata, %{source: Atom.to_string(source), status: Atom.to_string(status)}),
+       true}
+    else
+      {metadata, false}
+    end
+  end
+
+  defp encode_metadata(metadata), do: {metadata, false}
+
+  defp decode_metadata(metadata, false) when is_map(metadata), do: {:ok, metadata}
+
+  defp decode_metadata(%{"source" => source, "status" => status} = metadata, true) do
+    with true <- Map.keys(metadata) -- ~w(source status observed_output) == [],
+         kind when not is_nil(kind) <- Enum.find(@sources, &(Atom.to_string(&1) == source)),
+         state when not is_nil(state) <-
+           Enum.find(@online_statuses, &(Atom.to_string(&1) == status)) do
+      observation = %{source: kind, status: state}
+
+      {:ok,
+       case Map.fetch(metadata, "observed_output") do
+         {:ok, output} -> Map.put(observation, :observed_output, output)
+         :error -> observation
+       end}
+    else
+      _ -> {:error, :invalid_case}
+    end
+  end
+
+  defp decode_metadata(_, _), do: {:error, :invalid_case}
+
+  @doc """
   Build a regression case from a settled agent terminal without running the agent.
 
   The source can be a run result, a run error with a settled partial result,
@@ -83,7 +176,10 @@ defmodule ExAgent.Eval.Case do
 
   Pass `:input` to supply a prompt separately. A C7 summary needs this option.
   With diagnostics enabled on the trusted C7 read, the retained prompt of
-  that run can supply it. A run needs an explicit prompt if its starting user
+  that run can supply it. A successful diagnostic record also provides its
+  retained accepted answer, when available. Guarded answers use the accepted
+  display text, which can contain JSON text for structured output. A run
+  needs an explicit prompt if its starting user
   request is absent from the retained history. For an Online sample, an empty
   input can also mean content was absent. Supply `input: ""` to use an empty prompt.
   A missing or dropped input returns `{:error, :missing_input}`.
@@ -172,9 +268,12 @@ defmodule ExAgent.Eval.Case do
 
   defp observe(%{kind: :agent, status: status, effects: effects, pending: 0} = details)
        when status in @c7_statuses and is_list(effects) do
-    if not List.improper?(effects) and Enum.all?(effects, &settled_effect?/1),
-      do: {:ok, :continuation, if(status == :completed, do: :succeeded, else: status), details},
-      else: {:error, :unconfirmed_terminal}
+    if not List.improper?(effects) and Enum.all?(effects, &settled_effect?/1) do
+      status = if status == :completed, do: :succeeded, else: status
+      {:ok, :continuation, status, %{c7: continuation_content(details)}}
+    else
+      {:error, :unconfirmed_terminal}
+    end
   end
 
   defp observe(
@@ -202,8 +301,15 @@ defmodule ExAgent.Eval.Case do
   defp content(:input, %Result{new_messages: [request | _], run_id: id}),
     do: prompt(request, id)
 
-  defp content(:input, %{
-         kind: :agent,
+  defp content(field, %{c7: data}), do: Map.get(data, field)
+  defp content(:input, %{case: %{input: input}}) when input != "", do: input
+  defp content(:expected, %{case: %{expected: expected}}), do: expected
+  defp content(:output, %Result{status: :succeeded, output: output}), do: output
+  defp content(:output, %{online: _, output: output}), do: output
+  defp content(_, _), do: nil
+
+  defp continuation_content(%{
+         status: status,
          run_id: run,
          record_id: record_id,
          revision: revision,
@@ -212,23 +318,47 @@ defmodule ExAgent.Eval.Case do
            "revision" => revision,
            "execution" => %{
              "run_id" => run,
+             "state" => state,
              "progress" => %{"runtime" => %{"first_new_message_index" => index}}
            },
-           "snapshot" => %{"message_history" => history}
+           "snapshot" => %{"message_history" => history} = snapshot
          }
        })
        when is_integer(index) and index >= 0 do
-    case Message.from_json(history) do
-      {:ok, messages} -> prompt(Enum.at(messages, index), run)
-      _ -> nil
+    with {:ok, messages} <- Message.from_json(history) do
+      input = prompt(Enum.at(messages, index), run)
+
+      output =
+        if status == :completed and state == "completed" and not is_nil(input) do
+          accepted_output(snapshot, messages, index)
+        end
+
+      %{input: input, output: output}
+    else
+      _ -> %{}
     end
   end
 
-  defp content(:input, %{case: %{input: input}}) when input != "", do: input
-  defp content(:expected, %{case: %{expected: expected}}), do: expected
-  defp content(:output, %Result{status: :succeeded, output: output}), do: output
-  defp content(:output, %{online: _, output: output}), do: output
-  defp content(_, _), do: nil
+  defp continuation_content(_), do: %{}
+
+  defp accepted_output(%{"output_guarded" => false}, messages, _index) do
+    case List.last(messages) do
+      %Response{payload_omitted: nil} = response ->
+        if Enum.any?(response.parts, &Part.Text.answer?/1), do: Response.text(response)
+
+      _ ->
+        nil
+    end
+  end
+
+  defp accepted_output(snapshot, messages, index) do
+    last = length(messages) - 1
+
+    case List.last(snapshot["accepted_rows"] || []) do
+      [^last, text] when last > index -> text
+      _ -> nil
+    end
+  end
 
   defp prompt(%Request{run_id: run_id, parts: parts}, run_id) do
     case Enum.reject(parts, &is_struct(&1, Part.System)) do

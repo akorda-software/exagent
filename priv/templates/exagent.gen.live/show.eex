@@ -307,8 +307,22 @@ defmodule <%= @web %>.ChatLive.Show do
 
   defp send_prompt(socket, key, id, text) do
     socket = socket |> clear_flash(:error) |> clear_flash(:info)
-    case Conversations.call(Agents.Conversations, socket.assigns.key, &Server.send_message(&1, text, stream_text: true, request_id: id, idempotency_key: key)) do
+    conversation = {ns, _} = socket.assigns.key
+
+    result =
+      case Agents.admit_prompt(socket.assigns.scope, conversation, text) do
+        :ok ->
+          opts = Keyword.merge(Agents.run_options(ns, :turn), stream_text: true, request_id: id, idempotency_key: key)
+          Conversations.call(Agents.Conversations, conversation, &Server.send_message(&1, text, opts))
+
+        _ ->
+          {:error, :admission_policy}
+      end
+
+    case result do
       {:ok, %{status: status}} -> socket |> settle_admission(key) |> show_admission(status)
+      {:error, :admission_policy} ->
+        socket |> settle_admission(key) |> put_flash(:error, "The admission policy declined this message.")
       {:error, reason} when reason in [{:delivery_unconfirmed, id}, :result_unconfirmed] -> track_delivery(socket, key)
       {:error, :idempotency_expired} -> socket |> track_delivery(key) |> put_flash(:error, "Admission key expired. Review the conversation before sending another message.")
       {:error, reason} when reason in [:continuation_pending, :checkpoint_pending] ->

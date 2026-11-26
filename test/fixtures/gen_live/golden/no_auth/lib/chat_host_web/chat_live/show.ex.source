@@ -450,14 +450,36 @@ defmodule ChatHostWeb.ChatLive.Show do
 
   defp send_prompt(socket, key, id, text) do
     socket = socket |> clear_flash(:error) |> clear_flash(:info)
+    conversation = {ns, _} = socket.assigns.key
 
-    case Conversations.call(
-           Agents.Conversations,
-           socket.assigns.key,
-           &Server.send_message(&1, text, stream_text: true, request_id: id, idempotency_key: key)
-         ) do
+    result =
+      case Agents.admit_prompt(socket.assigns.scope, conversation, text) do
+        :ok ->
+          opts =
+            Keyword.merge(Agents.run_options(ns, :turn),
+              stream_text: true,
+              request_id: id,
+              idempotency_key: key
+            )
+
+          Conversations.call(
+            Agents.Conversations,
+            conversation,
+            &Server.send_message(&1, text, opts)
+          )
+
+        _ ->
+          {:error, :admission_policy}
+      end
+
+    case result do
       {:ok, %{status: status}} ->
         socket |> settle_admission(key) |> show_admission(status)
+
+      {:error, :admission_policy} ->
+        socket
+        |> settle_admission(key)
+        |> put_flash(:error, "The admission policy declined this message.")
 
       {:error, reason} when reason in [{:delivery_unconfirmed, id}, :result_unconfirmed] ->
         track_delivery(socket, key)

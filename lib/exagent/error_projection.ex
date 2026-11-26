@@ -17,6 +17,9 @@ defmodule ExAgent.ErrorProjection do
   def message({:rate_limiter_migration_required, 1}),
     do: "Apply PostgreSQL quota migration 1 on the limiter Repo's search path."
 
+  def message(:spend_budget_policy_mismatch),
+    do: "Reload the spend budget handle with the account's active limits."
+
   def message({:flow_manifest_limit, limit}) when is_integer(limit),
     do: "Flow manifest exceeds the limit of #{limit} items."
 

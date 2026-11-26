@@ -5,6 +5,28 @@ defmodule ExAgent.CaseTest do
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test, as: TestModel
 
+  test "a redacted regression case survives a JSON round trip" do
+    terminal = ExAgent.run(ExAgent.new(model: test_model(["Answer"])), "Question")
+
+    assert {:ok, captured} =
+             ExAgent.Eval.Case.from_run(terminal,
+               name: "support",
+               redact: fn _, item -> {:ok, item} end,
+               expected: %{"decision" => "approved"},
+               version: "1"
+             )
+
+    assert {:ok, data} = ExAgent.Case.to_map(captured)
+
+    assert {:ok, ^captured} =
+             data |> Jason.encode!() |> Jason.decode!() |> ExAgent.Case.from_map()
+
+    assert {:error, :invalid_case} = ExAgent.Case.from_map(Map.put(data, "run_opts", []))
+
+    assert {:error, :invalid_case} =
+             ExAgent.Case.to_map(%{captured | run_opts: [deps: %{secret: "private"}]})
+  end
+
   test "scripts calls and checks arguments, return status and events" do
     tool =
       ExAgent.Tool.new(

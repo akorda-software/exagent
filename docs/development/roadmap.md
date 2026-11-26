@@ -829,6 +829,7 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
 
 | Unidad | Estado |
 |---|---|
+| Ola 27 · Correcciones de adopción de la ola 26 (1–3, 5–8 y 10–12) y QA-w26b (P3-2 y P3-4) | Implementadas. Regresiones de Jason sin Decimal, conciliación Ash, techo del plan con PostgreSQL privado, cierre CAS del Server, dependencias y admisión del chat generado, proyectores de Classifier, efectos confirmados de CodeMode y captura C7. Las recetas cubren tres réplicas, AI SDK y Livebook. [Migración](../guides/migration.md#apply-the-wave-26-adoption-fixes) |
 | Ola 27 · Retirada de modelos en Doctor (propuesta 11) | Implementado. La fila opcional `model.lifecycle` usa el estado efectivo y las fechas de LLMDB. Regresiones de retirada ya efectiva, fecha futura desde la config del host, alias, modelo activo y privacidad. [Diagnóstico](../guides/troubleshooting.md#inspect-an-installation) |
 | Ola 27 · Canario de ReqLLM main (propuesta 12) | Implementado. El 2026-11-26, `285f467` pasó la compilación estricta, R1.2 (9/9) y la suite offline (3788 pases, 355 exclusiones). Se verificaron los hashes del pin y lock del checkout. [Verificación](verification.md#canario-de-reqllm-main) |
 | Ola 27 · Respuestas de modelo diferidas (propuesta 5) | future. Diseño C7 de envío con acuse, consulta por ID y espera de Jobs con `retry_at`. Pendiente de una versión oficial de ReqLLM con ambas APIs y de su cualificación. [Diseño](../architecture/design.md#respuestas-de-modelo-diferidas-future) |

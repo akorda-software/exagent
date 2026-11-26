@@ -772,6 +772,65 @@ defmodule ExAgent.ContinuationServerTest do
     assert finished.persistence == read_ok!(Server.health(server)).persistence
   end
 
+  for backend <- [:ets, :postgres] do
+    @tag backend: backend
+    if backend == :postgres, do: @tag(:postgres)
+
+    test "a resumed turn with a confirmed fatal tool return releases its C7 claim on #{backend}",
+         %{store: ets, backend: backend} do
+      store = if backend == :postgres, do: {Store.Postgres, ExAgent.TestRepo}, else: ets
+      owner = self()
+
+      tool =
+        Tool.new(
+          name: "write",
+          requires_approval: true,
+          call: fn _, _ ->
+            send(owner, :invoked)
+            {:error, :ash_context_missing}
+          end
+        )
+
+      call = %Part.ToolCall{tool_name: "write", tool_call_id: "write-1", args: %{}}
+      script = [{:tool_calls, [call]}, "next"]
+      agent = ExAgent.new(model: %ExAgent.Models.Test{script: script}, tools: [tool])
+
+      id = Run.new_id("settled-error")
+
+      opts = [
+        agent: agent,
+        agent_id: id,
+        namespace: "server-c7",
+        store: store,
+        continuation: %{config() | durability: Store.capabilities(store).durability}
+      ]
+
+      server = start_supervised!({Server, opts})
+      assert {:ok, %{status: :paused}} = Server.chat(server, "first")
+      assert {:ok, %{record: pending}} = Server.continuation(server, diagnostics: true)
+
+      assert {:ok, %{continuation: ready}} =
+               ExAgent.Test.Review.server_decide(server, :approve, decision(pending))
+
+      assert {:error, %{reason: {:tool_execution_failed, "write", :ash_context_missing}}} =
+               Server.resume(server, ready)
+
+      assert_received :invoked
+
+      assert {:ok, %{status: :failed, lease_until: nil, effects: effects}} =
+               Server.continuation(server)
+
+      assert Enum.any?(effects, &match?(%{kind: :tool, status: :failed, state: :confirmed}, &1))
+      assert {:ok, %{status: :idle}} = Server.health(server)
+      assert {:ok, []} = Server.history(server)
+
+      :ok = stop_supervised({:exagent_server, id})
+      server = start_supervised!({Server, opts})
+      assert {:ok, %{output: "next"}} = Server.chat(server, "new turn")
+      refute_received :invoked
+    end
+  end
+
   test "a continuation Server rejects an approve callback in the caller", %{store: store} do
     reference = %{
       version: 1,

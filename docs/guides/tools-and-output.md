@@ -233,7 +233,7 @@ lookup = ExAgent.Tool.new(
 describe = ExAgent.Tool.new(
   name: "describe",
   effect: :read,
-  call: fn _ctx, %{"id" => id} -> "Record #{id}" end
+  call: fn _ctx, %{"input" => %{"id" => id}} -> "Record #{id}" end
 )
 
 program = %ExAgent.Message.Part.ToolCall{
@@ -241,7 +241,7 @@ program = %ExAgent.Message.Part.ToolCall{
   tool_call_id: "example-program",
   args: %{"calls" => [
     %{"tool" => "lookup", "args" => %{}},
-    %{"tool" => "describe", "args" => %{}, "bindings" => %{"id" => [0, "id"]}}
+    %{"tool" => "describe", "args" => %{}, "bindings" => %{"input" => %{"id" => [0, "id"]}}}
   ]}
 }
 
@@ -254,17 +254,29 @@ agent = ExAgent.new(
 {:ok, %{tool_calls: 3}} = ExAgent.run(agent, "Describe the matching record")
 ```
 
-A binding adds an argument to `args`. The first number selects an earlier
+A binding fills an unset argument in `args`. Use a nested object to fill
+fields under a parent such as `"input"`. Supplied literals take precedence
+and a conflicting binding invalidates the program before its first call.
+The first number selects an earlier
 call by its zero-based index. Add string keys and zero-based array indices
 to select a value within that result. The program returns the last accepted
 value. A missing path, denial or retryable nested rejection stops the
-program with a tool error. Earlier calls may have completed.
+program with a tool error that names the step and tool. Earlier calls may
+have completed. If Jason was built before Decimal, compile Decimal and
+run `mix deps.compile jason --force` in the affected Mix environment.
+`mix exagent.doctor` checks this installation requirement.
 
 Each step passes through the regular schema checks, hooks, permissions,
 approval and guardrails. The program and each admitted nested call count
 toward the run's tool budget. Nested receipts reach the stream under their
-own call references. The conversation history carries the program call
-and its return.
+own call references. On a failed batch, inspect the run error's
+`confirmed_program_steps` list. Each entry gives the one-based step,
+`program_call_ref`, `call_ref`, declared `effect` and observed `status`.
+For example, `%{step: 1, effect: :write, status: :succeeded}` in that
+list records a successful write before the stop. A result veto or
+retention limit can withhold its payload while that evidence survives.
+Unconfirmed outcomes do not enter this list. The conversation history
+carries the program call and its return.
 
 The program runs in an exclusive tool task with a step limit, a timeout
 and a heap threshold. Each nested task still uses its own execution controls,
@@ -889,7 +901,9 @@ use the fixed `:guardrail_check_failed` diagnostic.
 
 Use `Classifier.guardrail/4` with a classifier whose labels express your
 policy. The `:input` option projects the value sent to that classifier.
-Keep the projection limited to content the classifier can receive.
+The `:tool_input` and `:tool_output` stages require a projector. It receives
+the tool call or return respectively. Return text or JSON data selected
+for the classifier. Keep the projection limited to content it can receive.
 
 ```elixir
 guard = ExAgent.Classifier.guardrail(classifier, :input, "intake", allow: ["support"])
@@ -903,6 +917,23 @@ quota and deadline. Final output requires the normal guardrail delivery
 checks. For C7, use a classifier tool to record the external call or
 classify before admitting the run with an application-controlled decision.
 [Decision models and usage](models-and-limits.md#classify-with-a-decision-model)
+
+A live `:stream` classifier guard receives the same reviewed windows as
+`Guardrail.stream/3`. Provide an `:input` projector and choose `:max_bytes`
+and `:max_ms` with the same defaults and ranges. Every nonempty window can
+consume a classifier request. The main streaming request can still be in
+flight. An admission or classifier failure withholds the window.
+
+```elixir
+guard =
+  ExAgent.Classifier.guardrail(classifier, :stream, "preview",
+    allow: ["support"],
+    input: fn %{text: text, commentary: commentary} -> text <> commentary end
+  )
+```
+
+Use the generated chat's admission hook for C7.
+[Phoenix chat integration](recipes/framework-integrations.md#generate-a-phoenix-chat)
 
 ## Keep tool results and loops in check
 

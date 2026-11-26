@@ -496,13 +496,18 @@ anotaciones son pistas que requieren la confianza del host. [Especificación MCP
 `Tool.CodeMode` encadena llamadas con un programa JSON acotado. Cada
 paso selecciona una función JSON ordinaria del inventario ofrecido y de
 la lista explícita del host. Un binding toma parte o todo el resultado
-aceptado de una llamada anterior. La tarea exclusiva del programa usa
+aceptado de una llamada anterior y lo coloca en un campo libre, incluido
+un campo de un objeto anidado. El aviso de parada identifica el paso y la
+tool sin incluir el resultado rechazado. La tarea exclusiva del programa usa
 su propio plazo y heap. Los pasos usan las tareas, permisos, revisores,
 guardrails, reservas y contabilidad de una llamada ordinaria. Sus eventos
-llevan referencias propias. El historial del modelo contiene la llamada
-del programa y su resultado final. C7 rechaza esta capacidad antes de
-admitir la definición. Un diario de pasos daría evidencia para incorporar
-lecturas durables. [Guía del programa](../guides/tools-and-output.md#chain-tools-in-a-program)
+llevan referencias propias. Ante un fallo, el host recibe en el error
+las confirmaciones de esa tanda con referencia, paso, efecto y estado.
+El ámbito retiene esos campos desde el acuse crudo del paso. El historial
+del modelo contiene la llamada del programa y su resultado final. C7
+rechaza esta capacidad antes de admitir la definición, incluso al arrancar
+un Server. Un diario de pasos daría evidencia para incorporar lecturas
+durables. [Guía del programa](../guides/tools-and-output.md#chain-tools-in-a-program)
 
 `Tool.max_heap_bytes` instala un umbral local en la tarea antes de la
 admisión. El BEAM lo evalúa durante el GC e incluye binarios compartidos.
@@ -708,11 +713,14 @@ piezas opt-in: recorte de resultados, aviso de repetición, catálogo diferido, 
   o un Nx Serving del host. El guard clasificador de un run vivo ocupa una
   admisión y su uso entra en el árbol. El guard y la tool del clasificador
   reservan y liquidan el presupuesto monetario heredado por inferencia.
+  La etapa `:stream` usa las mismas ventanas que `Guardrail.stream/3`.
+  Los guards de ventanas y de tools requieren un proyector al construirse.
   Eval lleva el uso al informe del
   evaluador. Flow consume una etiqueta confirmada por el host.
   En C7, `Classifier.tool/2` registra el intento y el resultado como efecto
   de tool. La admisión rechaza guards clasificadores inline. Un efecto
-  incierto requiere conciliación.
+  incierto requiere conciliación. El chat generado permite clasificar una
+  petición en el host antes de admitirla.
 
 - `Verdict` usa `:allow`, `:deny` y `:ask`. Las etiquetas del clasificador
   se interpretan según la política del consumidor. El guard conserva su
@@ -903,6 +911,10 @@ pueden elevar una reserva comparten el lock de cuenta. Un Repo separado
 acota las conexiones ocupadas por el saldo y preserva el pool de C7.
 Los cargos confirmados corresponden a su
 ventana original. Las reservas pendientes cuentan en todas las ventanas.
+`Budget.Postgres.update_limits/2` cambia el techo bajo el lock de la
+cuenta, conservando las reservas, los cargos y la duración de la ventana.
+Un descriptor con otra política falla con `:spend_budget_policy_mismatch`
+durante la reserva y puede liquidar recibos anteriores.
 Un Job C7 sin efectos puede confirmar `retry_at` si la preparación es
 repetible y la renovación tiene demora conocida. Una demora desconocida
 o un acuse perdido conserva el claim para recuperación. El ledger
@@ -2725,6 +2737,8 @@ El host proporciona un nombre sin datos privados y un redactor explícito
 para la entrada, la expectativa y la salida observada. El resumen C7
 necesita una entrada autorizada por separado. Con diagnósticos, el
 conversor puede recuperar la petición inicial retenida de ese mismo run.
+En un terminal exitoso también recupera el texto aceptado que retuvo el
+snapshot. Prioriza la proyección aceptada en conversaciones protegidas.
 La proyección sólo lleva contenido devuelto por el redactor. La salida
 observada queda en metadatos. El oráculo procede de la expectativa
 declarada por el host o autorizada en la muestra.
@@ -2733,6 +2747,8 @@ declarada por el host o autorizada en la muestra.
 para llamadas, salida, eventos y contabilidad cualificada. Los conteos de
 tools reutilizan `Eval.tool_called/2`. El uso y coste usan la disponibilidad
 del run y distinguen los subtotales, estimaciones y valores desconocidos.
+El formato `exagent.eval_case` v1 guarda los casos JSON y la evidencia
+redactada. Los parámetros ejecutables se aportan en el test.
 El harness de prueba graba las peticiones completas en cassette v4 con
 sustitutos explícitos de tools. La reproducción usa el lector existente.
 [Guía](../guides/testing.md#turn-a-production-failure-into-a-ci-case)
@@ -3294,6 +3310,39 @@ Reabrir uno exige una entrada en el registro de decisiones.
   [Roadmap](../development/roadmap.md)
 
 ## 12. Registro de decisiones
+
+### 2026-11-26 — Fricciones de adopción de la ola 26
+
+- **Problema.** El ensayo reprodujo un decodificador Jason sin soporte
+  Decimal, escrituras Ash sin clave accesible, planes inmutables,
+  reanudaciones sin dependencias y fallos confirmados que retenían el claim.
+  Tampoco obtuvo ventanas de clasificación, bindings anidados ni la
+  respuesta aceptada de un registro de evaluación. QA reprodujo también
+  guards de tool que fallaban al convertir su valor y errores de programas
+  que perdían la evidencia de una escritura previa.
+- **Decisión.** Conservar la decodificación exacta y diagnosticar el build
+  en Doctor y CodeMode. Propagar la clave a Ash y reutilizar el reconciliador
+  de Tool. Cambiar el techo del plan con la política esperada y el lock de
+  cuenta. Los generadores consultan al host en ambos caminos y antes de
+  admitir prompts. El escritor del Server cierra por CAS un fallo con
+  efectos asentados y conserva sólo el prefijo reutilizable. Classifier usa
+  las ventanas existentes y exige proyectores para ventanas y tools.
+  CodeMode conserva los acuses y expone los efectos confirmados en el error.
+  Eval usa la proyección aceptada y un mapa JSON v1.
+- **Alternativas.** Usar floats de Jason eliminaría la decisión explícita de
+  precisión. Un lookup Ash sin ámbito fiable perdería el control del tenant.
+  Abrir otra cuenta borraría el saldo vigente del plan. Reabrir un fallo como
+  `:ready` permitiría repetir preparación. La decisión de admisión del chat
+  se toma antes de abrir C7.
+- **Impacto y migración.** Las aplicaciones regeneran o adaptan sus hooks.
+  Los lectores comparten la nueva marca de cierre antes de cambiar escritores.
+  El esquema SQL conserva su versión. Los nuevos motivos distinguen una
+  política de gasto incompatible y una tool sin reconciliador.
+  [Migración](../guides/migration.md#apply-the-wave-26-adoption-fixes)
+- **Evidencia.** Regresiones con el decodificador Jason compilado en otra VM,
+  Ash real sobre ETS, el chat generado y dos pools del presupuesto en
+  PostgreSQL privado. El registro redactado conserva únicamente la salida
+  aceptada. Las guías incluyen el replay HTTP, el drenaje y Livebook.
 
 ### 2026-11-26 — Retirada de modelos en Doctor y canario de ReqLLM (ola 27)
 

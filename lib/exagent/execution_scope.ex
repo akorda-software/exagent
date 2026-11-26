@@ -87,6 +87,9 @@ defmodule ExAgent.ExecutionScope do
   def working_put(scope, key, pos, value),
     do: call(scope.pid, {:working_put, scope.token, key, pos, value})
 
+  @doc false
+  def working_take(scope, key), do: call(scope.pid, {:working_take, scope.token, key})
+
   # Trusted runtime marker, never an option or a field of a run context: a
   # continuation Writer journals this tree's effects. Set when the Writer opens
   # and never cleared, so run_child/4 can refuse an unjournaled child even when
@@ -438,6 +441,15 @@ defmodule ExAgent.ExecutionScope do
 
       error ->
         {:reply, error, state}
+    end
+  end
+
+  def handle_call({:working_take, token, key}, _, state) do
+    with %{working_table: table} <- state.nodes[token],
+         [{^key, _, value}] <- :ets.take(table, key) do
+      {:reply, value, state}
+    else
+      _ -> {:reply, nil, state}
     end
   end
 

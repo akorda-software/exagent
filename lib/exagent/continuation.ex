@@ -983,6 +983,7 @@ defmodule ExAgent.Continuation do
   recorded under the same revision. An unknown result, a timeout or a crashed
   lookup returns `{:error, :execution_uncertain}` and leaves the journal
   unchanged. An invalid return yields `{:error, :invalid_reconciliation}`.
+  Missing declared lookup support yields `{:error, :no_reconciler}`.
 
   A committed operation can be replayed with the same binding, operation ID and
   actor without repeating the lookup while the effect and receipt are retained.
@@ -996,7 +997,10 @@ defmodule ExAgent.Continuation do
     opts = Options.validate!(opts, label, [:tool | @id_options], [:tool | @binding_required])
     diagnostics!(opts, label)
     tool = tool!(opts, label, true)
-    reconcile_tool_bound(store, id, effect_id, tool, opts)
+
+    if tool.reconcile == nil,
+      do: {:error, :no_reconciler},
+      else: reconcile_tool_bound(store, id, effect_id, tool, opts)
   end
 
   defp reconcile_tool_bound(store, id, effect_id, tool, opts) do

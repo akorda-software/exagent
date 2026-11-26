@@ -16,6 +16,8 @@ defmodule ChatHost.Agents do
 
   defp chat, do: Application.fetch_env!(:chat_host, :exagent_chat)
   def namespace(scope), do: chat().namespace(scope)
+  def run_options(ns, phase), do: chat_hook(:run_options, [ns, phase], [])
+  def admit_prompt(scope, key, prompt), do: chat_hook(:admit_prompt, [scope, key, prompt], :ok)
 
   def server_options({ns, _id}),
     do: [
@@ -27,4 +29,9 @@ defmodule ChatHost.Agents do
 
   def decide(scope, key, request, decision), do: chat().decide(scope, key, request, decision)
   def authorize(scope, operation, target), do: chat().authorize(scope, operation, target)
+
+  defp chat_hook(fun, args, default) do
+    module = Code.ensure_loaded!(chat())
+    if function_exported?(module, fun, length(args)), do: apply(module, fun, args), else: default
+  end
 end

@@ -24,6 +24,42 @@ the integration before upgrading to a new minor. Replace calls to internal
 modules or hidden functions with a documented public API.
 [Support policy](support.md#api-stability)
 
+### Apply the wave 26 adoption fixes
+
+- Refresh generated chat integrations. Forward the chat module's optional
+  `run_options/2` and `admit_prompt/3` hooks through `Agents`.
+  The defaults are `[]` and `:ok`. Pass the host options
+  to `Server.send_message/3` and `Server.resume/3` as the new templates do.
+  Resolve dependencies from trusted host state on both paths.
+- A durable Server whose worker reports failure can now close the turn as
+  `:failed` when its active effects are settled. The failed turn stays out
+  of reusable history and the owner can admit again. Upgrade all readers
+  before writing these newer terminal records. Older records still restore.
+- Remove CodeMode from durable Server definitions before startup. Live
+  programs can bind nested arguments. Tool error notices name the step,
+  and a failed batch can carry `RunError.confirmed_program_steps`.
+  Doctor now fails the required `json.jason_decimal` check if Jason lacks
+  Decimal support. Recompile Jason in the affected environment.
+- Use an authorized Ash lookup in `reconcile:` and persist the C7
+  idempotency key from the action context with the outcome. Handle
+  `:no_reconciler` when a write has no declared lookup.
+- Match `:spend_budget_policy_mismatch` for accounts accessed with an old
+  ceiling or different window. Use `Budget.Postgres.update_limits/2` to
+  change an existing ceiling. Reads and settlements of earlier holds
+  remain available with the old handle. The existing SQL schema applies.
+- Pass an explicit `:input` projector for `:tool_input` and `:tool_output`
+  classifier guards. Construction rejects these guards without it.
+  Use the `:stream` classifier guard with a projector in live agents.
+  For a durable chat, run the classifier in the host's admission hook or
+  as a declared tool. C7 still rejects inline classifier guards.
+- Accept redacted observed output in cases captured from trusted C7
+  diagnostics. The accepted display text is used for guarded output.
+  Use `ExAgent.Case.to_map/1` and `from_map/1` for portable case JSON
+  and provide host run options separately.
+- Pass `--yes` for non-interactive installation. The chat guide describes
+  a rolling drain and stream reconnect with stable admission keys.
+  [Phoenix chat integration](recipes/framework-integrations.md)
+
 ### Apply the wave 25 QA fixes
 
 - When resuming a guarded root continuation, handle `:stream` and

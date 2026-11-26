@@ -622,10 +622,10 @@ defmodule ExAgent.Run.ToolExecution do
         invoke_outcome(tool, ctx, call, args)
 
       _ ->
-        case ExAgent.Run.CodeMode.run(config, args, ctx, state) do
-          {:stop, status, reason} ->
+        case ExAgent.Run.CodeMode.run(config, args, ctx, state, call) do
+          {:stop, status, reason, notice} ->
             status = if status == :unknown, do: :unknown, else: :failed
-            {fatal_return(call, status), false, reason}
+            {tool_return(call, status, notice), false, reason}
 
           result ->
             outcome(Tool.Result.normalize(result), tool, ctx, call)

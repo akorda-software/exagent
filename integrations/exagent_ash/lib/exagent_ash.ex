@@ -9,8 +9,9 @@ defmodule ExAgentAsh do
   """
 
   alias Ash.Resource.Info
-  alias ExAgent.{RunContext, Tool}
+  alias ExAgent.{Options, RunContext, Tool}
   alias ExAgentAsh.Schema
+  @label "ExAgentAsh.from_action"
 
   @doc """
   Build a tool for a public action. Raises `ArgumentError` for unsupported
@@ -21,31 +22,57 @@ defmodule ExAgentAsh do
   `"primary_key"` object. The lookup uses the primary read action unless a
   different one is selected with `:read_action`.
 
-  Options include `:name`, `:description` and `:requires_approval`.
+  Options include `:name`, `:description`, `:requires_approval` and
+  `:reconcile`. For a write, `:reconcile` accepts the read-only
+  arity-one `ExAgent.Tool.reconciler/0` callback. Bind its actor and tenant from
+  host-authorized scope. A dispatched C7 key is available in the action's
+  context under `[:exagent, :idempotency_key]`.
   Read actions have `effect: :read`. All other actions have `effect: :write`.
   """
   @spec from_action(module(), atom(), keyword()) :: Tool.t()
   def from_action(resource, action_name, opts \\ []) do
-    opts = Keyword.validate!(opts, [:name, :description, :read_action, requires_approval: false])
+    opts =
+      Options.validate!(opts, @label, [
+        :name,
+        :description,
+        :read_action,
+        :reconcile,
+        requires_approval: false
+      ])
 
-    with true <- Info.resource?(resource),
-         true <- is_atom(action_name),
-         %{public?: true} = action <- Info.action(resource, action_name) do
-      {keys, read_action} = record_lookup!(resource, action, opts[:read_action])
-      name = Keyword.get_lazy(opts, :name, fn -> default_name(resource, action_name) end)
-      description = Keyword.get(opts, :description, action.description || "Run #{name}")
+    Options.check!(
+      is_atom(resource) and Info.resource?(resource),
+      @label,
+      :resource,
+      "an Ash resource"
+    )
 
-      Tool.new(
-        name: name,
-        description: description,
-        requires_approval: opts[:requires_approval],
-        parameters_json_schema: Schema.for_action(resource, action, keys),
-        effect: if(action.type == :read, do: :read, else: :write),
-        call: fn ctx, args -> execute(ctx, args, resource, action, keys, read_action) end
-      )
-    else
-      _ -> raise ArgumentError, "expected a public Ash action on #{inspect(resource)}"
-    end
+    action = if is_atom(action_name), do: Info.action(resource, action_name)
+    Options.check!(match?(%{public?: true}, action), @label, :action, "a public Ash action")
+    Options.check!(is_atom(opts[:read_action]), @label, :read_action, "an Ash action name or nil")
+
+    reconcile = opts[:reconcile]
+
+    Options.check!(
+      is_nil(reconcile) or (action.type != :read and is_function(reconcile, 1)),
+      @label,
+      :reconcile,
+      "a one-argument outcome lookup for a write action"
+    )
+
+    {keys, read_action} = record_lookup!(resource, action, opts[:read_action])
+    name = Keyword.get_lazy(opts, :name, fn -> default_name(resource, action_name) end)
+    description = Keyword.get(opts, :description, action.description || "Run #{name}")
+
+    Tool.new(
+      name: name,
+      description: description,
+      requires_approval: opts[:requires_approval],
+      parameters_json_schema: Schema.for_action(resource, action, keys),
+      effect: if(action.type == :read, do: :read, else: :write),
+      reconcile: reconcile,
+      call: fn ctx, args -> execute(ctx, args, resource, action, keys, read_action) end
+    )
   end
 
   defp default_name(resource, action) do
@@ -79,7 +106,7 @@ defmodule ExAgentAsh do
     do: raise(ArgumentError, ":read_action applies to update and destroy tools")
 
   defp execute(
-         %RunContext{deps: %{actor: actor, tenant: tenant}},
+         %RunContext{deps: %{actor: actor, tenant: tenant}, idempotency_key: dispatch_key},
          args,
          resource,
          action,
@@ -87,12 +114,18 @@ defmodule ExAgentAsh do
          read
        ) do
     opts = [actor: actor, tenant: tenant, authorize?: true]
+
+    action_opts =
+      if is_binary(dispatch_key),
+        do: Keyword.put(opts, :context, %{exagent: %{idempotency_key: dispatch_key}}),
+        else: opts
+
     input = input(args, :input, %{})
 
     case keys do
       [] ->
         resource
-        |> dispatch(action, input, opts)
+        |> dispatch(action, input, action_opts)
         |> result(action.type)
 
       [_ | _] ->
@@ -101,7 +134,7 @@ defmodule ExAgentAsh do
 
         case Ash.get(resource, identity, [action: read] ++ opts) do
           {:ok, %^resource{} = record} ->
-            record |> dispatch(action, input, opts) |> result(action.type)
+            record |> dispatch(action, input, action_opts) |> result(action.type)
 
           _ ->
             {:tool_error, "Ash could not find an authorized record for that primary key."}

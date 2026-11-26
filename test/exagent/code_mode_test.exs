@@ -126,6 +126,60 @@ defmodule ExAgent.Tool.CodeModeTest do
     assert returns(result) == [{"run_tool_program", :succeeded, "accepted"}]
   end
 
+  test "bindings fill nested object arguments without replacing literals" do
+    source = tool("lookup", fn _ -> %{"id" => 7, "title" => "Record 7"} end)
+    target = tool("write", fn %{"input" => input} -> input end)
+
+    step =
+      step("write", %{"input" => %{"status" => "closed"}})
+      |> Map.put("bindings", %{"input" => %{"id" => [0, "id"], "title" => [0, "title"]}})
+
+    assert {:ok, result} = ExAgent.run(agent([source, target], [step("lookup"), step]), "go")
+
+    assert returns(result) == [
+             {"run_tool_program", :succeeded,
+              %{"id" => 7, "status" => "closed", "title" => "Record 7"}}
+           ]
+  end
+
+  test "a nested binding conflict fails preflight and identifies the step" do
+    owner = self()
+
+    read =
+      tool("read", fn _ ->
+        send(owner, :read)
+        %{"id" => 7}
+      end)
+
+    for input <- [%{"id" => 1}, "literal", nil] do
+      step =
+        step("read", %{"input" => input})
+        |> Map.put("bindings", %{"input" => %{"id" => [0, "id"]}})
+
+      assert {:ok, result} = ExAgent.run(agent([read], [step("read"), step]), "go")
+      assert [{"run_tool_program", :tool_error, notice}] = returns(result)
+      assert notice =~ ~s|Step 2 ("read")|
+      assert notice =~ "binding"
+      assert result.tool_calls == 1
+      refute_received :read
+    end
+  end
+
+  test "a nested tool error identifies the step and does not reveal its returned data" do
+    owner = self()
+    source = tool("lookup", fn _ -> %{"id" => 7} end)
+    target = tool("write", fn _ -> {:tool_error, "private-service-error"} end)
+    later = tool("later", fn _ -> send(owner, :later) end)
+    steps = [step("lookup"), step("write"), step("later")]
+
+    assert {:ok, result} = ExAgent.run(agent([source, target, later], steps), "go")
+    assert [{"run_tool_program", :tool_error, notice}] = returns(result)
+    assert notice =~ ~s|Step 2 ("write")|
+    assert notice =~ "tool_error"
+    refute notice =~ "private-service-error"
+    refute_received :later
+  end
+
   test "uses the active permission policy before each call" do
     test = self()
     read = tool("read", fn _ -> send(test, :ran_read) end)
@@ -171,7 +225,9 @@ defmodule ExAgent.Tool.CodeModeTest do
       agent([read, hidden], [step("read"), step("hidden")], capabilities: [HideTool])
 
     assert {:ok, result} = ExAgent.run(definition, "go")
-    assert [{"run_tool_program", :tool_error, "A tool in the program" <> _}] = returns(result)
+    assert [{"run_tool_program", :tool_error, notice}] = returns(result)
+    assert notice =~ ~s|Step 2 ("hidden")|
+    assert notice =~ "unavailable for nested calls"
     assert result.tool_calls == 1
     refute_received :ran_read
     refute_received :ran_hidden
@@ -194,7 +250,8 @@ defmodule ExAgent.Tool.CodeModeTest do
       definition = agent([read], [step("read"), binding])
       assert {:ok, result} = ExAgent.run(definition, "go")
       assert [{"run_tool_program", :tool_error, message}] = returns(result)
-      assert String.starts_with?(message, notice)
+      assert message =~ ~s|Step 2 ("read")|
+      assert message =~ notice
       assert result.tool_calls == calls
 
       if calls == 2, do: assert_received({:read, %{}})
@@ -286,6 +343,69 @@ defmodule ExAgent.Tool.CodeModeTest do
     refute_received :ran_later
   end
 
+  test "a failed program reports the write confirmed before a later input veto" do
+    owner = self()
+
+    write =
+      tool("write", fn args ->
+        send(owner, {:wrote, args})
+        "private-write-result"
+      end)
+
+    guard =
+      Guardrail.tool_input("no-second-write", fn
+        %Part.ToolCall{tool_name: "write", args: %{"n" => 2}} -> {:tripwire, nil}
+        _ -> :ok
+      end)
+
+    steps = for n <- 1..3, do: step("write", %{"n" => n})
+    definition = agent([write], steps, capabilities: [guard])
+    events = definition |> ExAgent.run_stream("go") |> Enum.to_list()
+
+    assert {:error, error} = List.last(events)
+    assert error.reason == {:guardrail_tripped, "no-second-write", :tool_input, nil}
+
+    assert [{:tool_call_started, %{call_ref: program}}, {:tool_call_started, %{call_ref: first}}] =
+             Enum.filter(events, &match?({:tool_call_started, _}, &1))
+
+    assert %{
+             confirmed_program_steps: [
+               %{
+                 program_call_ref: ^program,
+                 step: 1,
+                 call_ref: ^first,
+                 effect: :write,
+                 status: :succeeded
+               }
+             ]
+           } = error
+
+    assert [{"run_tool_program", :failed, notice}] = returns(error.partial)
+    assert notice =~ ~s|Step 2 ("write")|
+    refute inspect(error.confirmed_program_steps) =~ "private-write-result"
+    assert_received {:wrote, %{"n" => 1}}
+    refute_received {:wrote, _}
+  end
+
+  test "an omitted nested return keeps the confirmed steps of the failed program" do
+    written = tool("write", fn _ -> "written" end)
+    read = tool("read", fn _ -> String.duplicate("x", 32_768) end, effect: :read)
+    definition = agent([written, read], [step("write"), step("read")], max_payload_bytes: 8_192)
+
+    assert {:error,
+            %RunError{reason: {:retention_limit_exceeded, %{boundary: :tool_return}}} = error} =
+             ExAgent.run(definition, "go")
+
+    assert %{
+             confirmed_program_steps: [
+               %{step: 1, effect: :write, status: :succeeded},
+               %{step: 2, effect: :read, status: :succeeded}
+             ]
+           } = error
+
+    refute RunError.unconfirmed_effect?(error)
+  end
+
   test "a heap cap kills the tool task after dispatch and is distinct from its timeout" do
     test = self()
 
@@ -361,6 +481,7 @@ defmodule ExAgent.Tool.CodeModeTest do
 
   test "the program deadline bounds its active step even if the step has a longer timeout" do
     test = self()
+    write = tool("write", fn _ -> "confirmed" end)
 
     wait =
       tool(
@@ -373,10 +494,13 @@ defmodule ExAgent.Tool.CodeModeTest do
         timeout: 30_000
       )
 
-    definition = agent([wait], [step("wait")], mode: [timeout: 500])
+    definition = agent([write, wait], [step("write"), step("wait")], mode: [timeout: 500])
 
-    assert {:error, %RunError{reason: {:tool_execution_failed, name, {:exit, :timeout}}}} =
-             ExAgent.run(definition, "go")
+    assert {:error,
+            %RunError{
+              reason: {:tool_execution_failed, name, {:exit, :timeout}},
+              confirmed_program_steps: [%{step: 1, effect: :write, status: :succeeded}]
+            }} = ExAgent.run(definition, "go")
 
     assert name in ["wait", "run_tool_program"]
     assert_received {:dispatched, pid}

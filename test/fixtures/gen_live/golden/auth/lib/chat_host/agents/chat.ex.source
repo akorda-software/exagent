@@ -9,6 +9,12 @@ defmodule ChatHost.Agents.Chat do
     ExAgent.new(model: model(), tools: [tool()])
   end
 
+  # Resolve trusted runtime dependencies here for both the LiveView and Oban.
+  def run_options(_namespace, phase) when phase in [:turn, :resume], do: []
+
+  # Return :ok to admit a fresh prompt. Run any remote classification here.
+  def admit_prompt(_scope, _key, _prompt), do: :ok
+
   defp model, do: Application.get_env(:chat_host, :chat_model, "anthropic:claude-sonnet-5-5")
 
   defp tool do

@@ -9,6 +9,25 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 [Upgrade from 2.x to 3.0](guides/migration.md#upgrade-from-2x-to-30).
 
+- CodeMode binds nested arguments and reports the affected step when a
+  program stops. A failed batch exposes confirmed step effects in the host
+  run error. Durable Servers reject CodeMode at startup. Doctor's
+  required `json.jason_decimal` check reports a Jason build lacking Decimal.
+- Ash writes pass the runtime idempotency key in action context and accept
+  a declared reconciler. Missing lookup support returns `:no_reconciler`.
+  Existing PostgreSQL spend accounts can change their ceiling with
+  `Budget.Postgres.update_limits/2`. Stale policies have a distinct error.
+- The generated chat resolves host dependencies for new turns and resumes
+  and offers a pre-admission prompt hook. Settled durable Server failures
+  close the turn and release the claim. Live classifier guards support
+  reviewed stream windows. Tool-stage classifier guards require a
+  projector at construction.
+- Eval case capture reads accepted output from trusted C7 diagnostics.
+  Portable cases can round-trip through a versioned JSON map. The framework
+  guide covers rolling deploys and AI SDK reconnects, and installer help
+  lists the non-interactive flag and install switches.
+  [Migration](guides/migration.md#apply-the-wave-26-adoption-fixes)
+
 - Resuming a reconciled model response applies buffered stream checks and
   the final output guard. A veto closes the run with the provider outcome
   and usage preserved. PostgreSQL and ETS report `:stale_owner` for a

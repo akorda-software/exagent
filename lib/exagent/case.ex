@@ -32,6 +32,15 @@ defmodule ExAgent.Case do
     end
   end
 
+  @doc "Encode a portable evaluation case. See `ExAgent.Eval.Case.to_map/1`."
+  @spec to_map(Eval.Case.t()) :: {:ok, map()} | {:error, :invalid_case}
+  defdelegate to_map(entry), to: Eval.Case
+
+  @doc "Decode a portable evaluation case. See `ExAgent.Eval.Case.from_map/1`."
+  @spec from_map(map()) ::
+          {:ok, Eval.Case.t()} | {:error, :invalid_case | :unsupported_case_version}
+  defdelegate from_map(doc), to: Eval.Case
+
   @doc """
   Build a deterministic TestModel with a nonempty script of requests.
   Use strings, tool-call batches, `ExAgent.Message.Response` structs or

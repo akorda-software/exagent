@@ -199,6 +199,116 @@ defmodule ExAgent.ClassifierTest do
     assert MCPHTTPServer.journal(server) == []
   end
 
+  test "classifier stream windows block provisional channels and share request accounting" do
+    owner = self()
+
+    classifier =
+      custom(fn input, _ ->
+        send(owner, {:window, input})
+        choice(if input =~ "deny", do: "block", else: "allow")
+      end)
+
+    guard =
+      Classifier.guardrail(classifier, :stream, "window",
+        input: fn %{text: text, commentary: commentary} -> text <> commentary end,
+        allow: ["allow"],
+        max_bytes: 64,
+        max_ms: 1_000
+      )
+
+    response =
+      ExAgent.Message.new_response([%ExAgent.Message.Part.Text{content: "deny"}],
+        finish_reason: :stop
+      )
+
+    model = %Test{script: [Test.stream([text_delta: "deny"], {:finish, response})]}
+    agent = ExAgent.new(model: model, capabilities: [guard])
+
+    assert {:error, %{reason: {:guardrail_tripped, "window", :stream, nil}}} =
+             ExAgent.run(agent, "start")
+
+    assert_received {:window, "deny"}
+
+    events = ExAgent.run_stream(agent, "start", stream_text: true) |> Enum.to_list()
+
+    assert {:error, %{partial: %{request_count: 2, usage: %{input_tokens: 7}}}} =
+             List.last(events)
+
+    assert_received {:window, "deny"}
+    refute Enum.any?(events, &match?({:text_delta, _}, &1))
+
+    config = continuation()
+
+    assert {:error, {:unsupported, {:guardrail, :stream, :classifier_continuation}}} =
+             ExAgent.Server.start_link(
+               agent: agent,
+               store: config.store,
+               namespace: config.store.namespace,
+               agent_id: config.id,
+               continuation: Map.drop(config, [:id, :store])
+             )
+
+    assert {:error, :not_found} = Continuation.get(config.store, config.id)
+  end
+
+  test "invalid classifier guard stages list the accepted stages" do
+    classifier = custom(fn _, _ -> choice("allow") end)
+
+    assert_raise ArgumentError, ~r/:input, :stream, :output, :tool_input or :tool_output/, fn ->
+      Classifier.guardrail(classifier, :unknown, "check", allow: ["allow"])
+    end
+  end
+
+  test "tool classifier guards require a projector before they can dispatch a tool" do
+    owner = self()
+
+    classifier =
+      custom(fn value, _ ->
+        send(owner, {:classified, value})
+        choice("block")
+      end)
+
+    write =
+      Tool.new(
+        name: "write",
+        call: fn _, _ ->
+          send(owner, :wrote)
+          "private"
+        end
+      )
+
+    for {stage, projector, projected} <- [
+          {:tool_input, & &1.args, %{}},
+          {:tool_output, & &1.content, "private"}
+        ] do
+      assert_raise ArgumentError, ~r/:input/, fn ->
+        Classifier.guardrail(classifier, stage, "review", allow: ["allow"])
+      end
+
+      guard =
+        Classifier.guardrail(classifier, stage, "review", allow: ["allow"], input: projector)
+
+      agent =
+        ExAgent.new(
+          model: %Test{script: [call("write", %{})]},
+          tools: [write],
+          capabilities: [guard]
+        )
+
+      assert {:error, %{reason: {:guardrail_tripped, "review", ^stage, nil}, partial: partial}} =
+               ExAgent.run(agent, "go")
+
+      assert_received {:classified, ^projected}
+
+      if stage == :tool_output do
+        assert_received :wrote
+        assert [%ToolReturn{status: :succeeded, content_withheld: true}] = tool_returns(partial)
+      else
+        refute_received :wrote
+      end
+    end
+  end
+
   test "a final output guard fails closed on classification failure and retains known usage" do
     classifier =
       custom(fn "candidate", _ ->

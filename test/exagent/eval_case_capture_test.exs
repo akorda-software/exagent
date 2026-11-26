@@ -243,6 +243,37 @@ defmodule ExAgent.EvalCaseCaptureTest do
     capture_continuation(store, :ephemeral)
   end
 
+  test "a guarded C7 record sends only its accepted answer to the redactor" do
+    store = Store.scoped(:ets, ExAgent.Run.new_id("eval-guarded"))
+    config = continuation_config(store, :ephemeral)
+
+    agent =
+      ExAgent.new(
+        model: %Test{script: ["never include this draft"]},
+        output_validators: [fn _, _ -> {:ok, "Accepted answer"} end]
+      )
+
+    assert {:ok, %{output: "Accepted answer"}} =
+             ExAgent.run(agent, "original", continuation: config)
+
+    assert {:ok, diagnostics} = Continuation.get(store, config.id, diagnostics: true)
+
+    opts = [
+      name: "guarded",
+      redact: fn
+        :input, "original" -> {:ok, "prompt"}
+        :output, "Accepted answer" -> {:ok, "reply"}
+      end
+    ]
+
+    assert {:ok, %Case{metadata: %{observed_output: "reply"}}} = Case.from_run(diagnostics, opts)
+
+    # A protected record can omit this optional projection to meet retention.
+    omitted = update_in(diagnostics.record["snapshot"], &Map.delete(&1, "accepted_rows"))
+    assert {:ok, %Case{metadata: metadata}} = Case.from_run(omitted, opts)
+    refute Map.has_key?(metadata, :observed_output)
+  end
+
   @tag :postgres
   test "reads the same terminal projection from PostgreSQL inline and segmented Stores" do
     repo = ExAgent.TestRepo
@@ -265,8 +296,8 @@ defmodule ExAgent.EvalCaseCaptureTest do
     )
   end
 
-  defp capture_continuation(store, durability) do
-    config = %{
+  defp continuation_config(store, durability) do
+    %{
       store: store,
       id: "fixture-record",
       durability: durability,
@@ -280,13 +311,22 @@ defmodule ExAgent.EvalCaseCaptureTest do
         load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
       }
     }
+  end
+
+  defp capture_continuation(store, durability) do
+    config = continuation_config(store, durability)
 
     tool = ExAgent.Tool.new(name: "confirm", takes_ctx: false, call: fn _ -> "private result" end)
     call = %Part.ToolCall{tool_name: "confirm", tool_call_id: "confirm-1", args: %{}}
     model = %Test{script: [{:tool_calls, [call]}, "private output"]}
     agent = ExAgent.new(model: model, tools: [tool])
     previous = Message.new_request([%Part.User{content: "prior prompt"}])
-    redact = fn :input, "private prompt" -> {:ok, "test prompt"} end
+
+    redact = fn
+      :input, "private prompt" -> {:ok, "test prompt"}
+      :output, "private output" -> {:ok, "test output"}
+    end
+
     opts = [name: "c7-regression", redact: redact]
 
     assert {:ok, %Result{status: :paused, continuation: ref}} =
@@ -323,11 +363,24 @@ defmodule ExAgent.EvalCaseCaptureTest do
     assert {:ok, %Case{input: "test prompt", metadata: metadata}} =
              Case.from_run(diagnostics, opts)
 
-    assert metadata == %{source: :continuation, status: :succeeded}
+    assert metadata == %{
+             source: :continuation,
+             status: :succeeded,
+             observed_output: "test output"
+           }
+
     assert {:ok, ^summary} = Continuation.get(store, config.id)
 
     assert {:error, :missing_input} =
              Case.from_run(%{diagnostics | revision: diagnostics.revision + 1}, opts)
+
+    assert {:ok, %Case{metadata: %{source: :continuation, status: :succeeded} = stale}} =
+             Case.from_run(
+               %{diagnostics | revision: diagnostics.revision + 1},
+               Keyword.put(opts, :input, "private prompt")
+             )
+
+    refute Map.has_key?(stale, :observed_output)
 
     uncertain = %{summary | effects: [%{state: :uncertain, kind: :tool}]}
 

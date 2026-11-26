@@ -169,7 +169,8 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
     if before["runtime"]["guardrail_policy"] === after_progress["runtime"]["guardrail_policy"] and
          (operation == "finish" or
-            before["guardrail_terminal"] === after_progress["guardrail_terminal"]),
+            (before["guardrail_terminal"] === after_progress["guardrail_terminal"] and
+               before["turn_failure"] === after_progress["turn_failure"])),
        do: :ok,
        else: @invalid
   end
@@ -309,7 +310,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
 
       true ->
         not (is_map(frame) and Map.has_key?(frame, "guardrail_policy")) and
-          execution["state"] != "failed" and not Map.has_key?(progress, "guardrail_terminal") and
+          terminal?(execution, nil, nil) and not Map.has_key?(progress, "guardrail_terminal") and
           Enum.all?(execution["effects"], fn {_, effect} -> unbound_effect?(effect) end)
     end
   end
@@ -582,11 +583,11 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
     terminal = progress["guardrail_terminal"]
 
     state =
-      case terminal do
-        %{"output" => %{"decision" => "allow"}} ->
+      case {terminal, progress["turn_failure"]} do
+        {%{"output" => %{"decision" => "allow"}}, nil} ->
           "completed"
 
-        nil ->
+        {nil, nil} ->
           "completed"
 
         _ ->
@@ -603,8 +604,14 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
     end
   end
 
+  defp terminal?(%{"progress" => %{"turn_failure" => "settled", "runtime" => frame}} = e, nil, _) do
+    e["state"] == "failed" and frame["frame_version"] == 3 and frame["cursor"] == "finish" and
+      map_size(e["effects"]) > 0 and not Record.unresolved?(e) and Deferral.count(e) == 0
+  end
+
   defp terminal?(execution, nil, binding) do
     execution["state"] != "failed" and
+      not Map.has_key?(execution["progress"], "turn_failure") and
       (execution["state"] != "completed" or
          (not stage?(binding, :output) and is_nil(handoff_input_terminal(execution))))
   end
@@ -613,6 +620,7 @@ defmodule ExAgent.Continuation.GuardrailEvidence do
     frame = execution["progress"]["runtime"]
 
     frame["cursor"] == "finish" and not is_nil(binding) and
+      not Map.has_key?(execution["progress"], "turn_failure") and
       execution["state"] in ~w(completed failed) and Deferral.count(execution) == 0 and
       case terminal do
         %{"stream" => cert, "request_id" => request} ->

@@ -50,6 +50,7 @@ defmodule ExAgent.UsageLimits.Budget do
           {:usage_limit_exceeded, :budget_cents,
            {:retry_after_ms, pos_integer() | :infinity | :unknown}}
           | unavailable()
+          | :spend_budget_policy_mismatch
           | :deadline_exceeded
 
   @doc "Builds a budget with a backend, a positive reservation and a timeout (5,000 ms by default)."
@@ -179,6 +180,7 @@ defmodule ExAgent.UsageLimits.Budget do
   defp admission({:deny, delay}) when delay in [:infinity, :unknown] or delay in 1..@max_amount,
     do: {:error, {:usage_limit_exceeded, :budget_cents, {:retry_after_ms, delay}}}
 
+  defp admission({:error, :spend_budget_policy_mismatch} = denial), do: denial
   defp admission(_), do: @unavailable
 
   @doc false

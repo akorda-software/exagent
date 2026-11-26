@@ -68,10 +68,12 @@ defmodule ChatHost.Agents.ResumeWorker do
   defp matches_scope?(_row, _args), do: true
 
   defp resume(row, reference) do
+    opts = Agents.run_options(row.owner_id, :resume)
+
     ExAgent.Conversations.call(
       Agents.Conversations,
       {row.owner_id, row.id},
-      &ExAgent.Server.resume(&1, reference),
+      &ExAgent.Server.resume(&1, reference, opts),
       create: false
     )
   end

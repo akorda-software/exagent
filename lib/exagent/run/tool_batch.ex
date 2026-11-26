@@ -12,7 +12,7 @@ defmodule ExAgent.Run.ToolBatch do
   alias ExAgent.Continuation.{GuardrailEvidence, HandoffJournal, Writer}
   alias ExAgent.Observability.OpenTelemetry, as: Observability
   alias ExAgent.Run
-  alias ExAgent.Run.{Handoff, Loop, Output, Result, ToolExecution}
+  alias ExAgent.Run.{CodeMode, Handoff, Loop, Output, Result, ToolExecution}
 
   @phase :exagent_tool_phase
 
@@ -97,10 +97,15 @@ defmodule ExAgent.Run.ToolBatch do
             tool_retries: retries
         }
 
+        program_steps = CodeMode.take_steps(state, parts)
+
         cond do
           error ->
             state =
-              Run.append_returns(state, Enum.reject(parts, &(&1.status in [:pending, :deferred])))
+              Run.append_returns(
+                %{state | confirmed_program_steps: program_steps},
+                Enum.reject(parts, &(&1.status in [:pending, :deferred]))
+              )
 
             verdict =
               if state.continuation_guardrail_policy &&
@@ -206,7 +211,7 @@ defmodule ExAgent.Run.ToolBatch do
   # All admitted outcomes are collected before deciding whether to continue.
   # A task publishes its successful effect before running fallible after-hooks,
   # so even a timeout in that hook cannot erase the completed operation.
-  defp execute_function_tools(calls, %Run{} = state, base_ctx \\ nil) do
+  defp execute_function_tools(calls, %Run{} = state, base_ctx \\ nil, observe \\ nil) do
     # A live tool batch can contain queued calls or several exclusive groups.
     # Fence new work on a trip while already dispatched calls settle. Durable
     # compositions have their own persisted fatal frontier at admission.
@@ -355,7 +360,7 @@ defmodule ExAgent.Run.ToolBatch do
     {results, {confirmed, dispatched}, state} =
       try do
         {results, confirmed, dispatched, state, down?} =
-          await_tool_batch(batch_ref, monitor, calls, state, %{}, MapSet.new())
+          await_tool_batch(batch_ref, monitor, calls, state, %{}, MapSet.new(), observe)
 
         if state.continuation_version in [10, 11] do
           unless down? do
@@ -405,7 +410,7 @@ defmodule ExAgent.Run.ToolBatch do
     {parts, Enum.reverse(controls), transfer, timing, state}
   end
 
-  def run_nested(call, ctx, %Run{continuation: nil} = state) do
+  def run_nested(call, ctx, %Run{continuation: nil} = state, observe) do
     {:effect, _, scope, _, deadline, _} = Process.get(@phase)
     scope = ExecutionScope.limit_deadline(scope, deadline)
     request = state.model_request_id
@@ -425,7 +430,7 @@ defmodule ExAgent.Run.ToolBatch do
       ctx = %{ctx | execution_scope: scope, deadline: scope.deadline}
 
       {[part], [{retry?, reason}], nil, _timing, _state} =
-        execute_function_tools([call], state, ctx)
+        execute_function_tools([call], state, ctx, observe)
 
       if part.status == :unknown do
         ExecutionScope.retain_uncertain_tool_usage(scope, {request, call.tool_call_id})
@@ -729,7 +734,7 @@ defmodule ExAgent.Run.ToolBatch do
   defp exclusive_tool?(_tool), do: false
 
   @doc false
-  def await_tool_batch(ref, monitor, calls, state, confirmed, dispatched) do
+  def await_tool_batch(ref, monitor, calls, state, confirmed, dispatched, observe \\ nil) do
     receive do
       {:exagent_tool_dispatched, ^ref, task, call_id} ->
         # The owner's atomic read is the grant point, including requests that
@@ -743,7 +748,7 @@ defmodule ExAgent.Run.ToolBatch do
             MapSet.put(dispatched, call_id)
           end
 
-        await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)
+        await_tool_batch(ref, monitor, calls, state, confirmed, dispatched, observe)
 
       {:exagent_tool_confirmed, ^ref, task, part, _effect_attempt, observed_usage} ->
         persistence =
@@ -767,20 +772,22 @@ defmodule ExAgent.Run.ToolBatch do
             state
           )
 
+        if observe, do: observe.(part)
+
         confirmed = Map.put(confirmed, part.tool_call_id, provisional)
         state = batch_progress(state, calls, confirmed)
         send(task, {ref, :confirmed, part.tool_call_id, part, persistence})
-        await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)
+        await_tool_batch(ref, monitor, calls, state, confirmed, dispatched, observe)
 
       {:exagent_tool_settled, ^ref, part} ->
         case Map.get(confirmed, part.tool_call_id) do
           ^part ->
-            await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)
+            await_tool_batch(ref, monitor, calls, state, confirmed, dispatched, observe)
 
           _ ->
             confirmed = Map.put(confirmed, part.tool_call_id, part)
             state = batch_progress(state, calls, confirmed)
-            await_tool_batch(ref, monitor, calls, state, confirmed, dispatched)
+            await_tool_batch(ref, monitor, calls, state, confirmed, dispatched, observe)
         end
 
       {:exagent_batch, ^ref, results} ->

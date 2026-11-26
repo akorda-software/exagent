@@ -259,10 +259,17 @@ stable, non-secret name.
 Use the returned terminal from `ExAgent.run/3` or the last element of an agent
 stream. With `Continuation.get/2`, pass a separately authorized prompt as
 `input:`. A trusted read with `diagnostics: true` can recover the starting
-prompt if the current run's history retained it. With `Eval.Online`, call
+prompt and accepted answer if the current run's history retained them.
+Structured output from a guarded C7 record uses its accepted display
+text. With `Eval.Online`, call
 from the custom evaluator and use only the input, expected answer and output
 that the host authorized in its offer. Supply a separate prompt when one is
 absent.
+
+Save a redacted case with `ExAgent.Case.to_map/1` and load it with
+`ExAgent.Case.from_map/1` after JSON decoding. Both functions also live
+on `ExAgent.Eval.Case`. The case document stores JSON data and capture
+metadata. Supply executable run options at the test site.
 
 Run the redacted case against a local harness. A v4 cassette matches full model
 requests, so make a fresh recording with the test configuration and substitute

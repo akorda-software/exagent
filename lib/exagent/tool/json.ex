@@ -32,8 +32,22 @@ defmodule ExAgent.Tool.JSON do
   def decode_unique(data) do
     with {:ok, decoded} <- Jason.decode(data, objects: :ordered_objects, floats: :decimals),
          do: unique_value(decoded)
+  rescue
+    error in ArgumentError ->
+      if error.message == "decimal library not found, :decimals option not available" do
+        error("", "jason_decimal", decimal_decoder_repair())
+      else
+        reraise error, __STACKTRACE__
+      end
   catch
     :inexact_json_number -> error("", "number", "JSON number exceeds supported precision")
+  end
+
+  def decimal_decoder?, do: decode_unique("0.5") == {:ok, 0.5}
+
+  def decimal_decoder_repair do
+    "Jason was compiled without Decimal support. Run `mix deps.compile jason --force` " <>
+      "after compiling Decimal in the affected build environment."
   end
 
   def unique_encoded?(data) do
@@ -90,6 +104,7 @@ defmodule ExAgent.Tool.JSON do
          {:ok, data} <- decode_unique(encoded) do
       {:ok, data}
     else
+      {:error, [%{keyword: "jason_decimal"}]} = error -> error
       _ -> result_error()
     end
   rescue

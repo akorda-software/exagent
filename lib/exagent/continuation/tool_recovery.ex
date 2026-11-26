@@ -22,7 +22,14 @@ defmodule ExAgent.Continuation.ToolRecovery do
          {:ok, hash} <- Record.digest(intent) do
       {:ok, %{"effect_id" => id, "intent_hash" => hash}}
     else
-      _ -> {:error, :invalid_reconciliation}
+      %{
+        "kind" => "tool",
+        "payload" => %{"phase" => "dispatch", "effect" => "write", "reconcile" => false}
+      } ->
+        {:error, :no_reconciler}
+
+      _ ->
+        {:error, :invalid_reconciliation}
     end
   end
 

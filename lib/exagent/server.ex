@@ -210,6 +210,8 @@ defmodule ExAgent.Server do
   the key, never its value. With a Store, `:metadata` must encode as a JSON
   object. `:continuation` follows the agent configuration in the durability
   guide; the Server supplies its `:store` and `:id`.
+  A continuation definition with CodeMode returns
+  `{:error, {:unsupported, {:code_mode, :continuation}}}` at startup.
 
   Only Store `:not_found` starts a new conversation. A Store load failure or an
   invalid or incompatible snapshot returns `{:error, {:restore_failed, reason}}`.
@@ -2624,7 +2626,7 @@ defmodule ExAgent.Server do
         match?({:error, %CheckpointError{reason: :superseded}}, outcome) -> :superseded
         state.continuation_checkpoint -> :blocked
         progress[:status] == :paused -> :paused
-        match?({:guardrail_failed, _, _}, projection) -> :idle
+        match?({:failed_turn, _, _}, projection) -> :idle
         state.continuation_config && match?({:error, _}, outcome) -> :blocked
         true -> :idle
       end
@@ -2632,7 +2634,7 @@ defmodule ExAgent.Server do
     {outcome, state, status}
   end
 
-  defp confirmed_history(progress, {:guardrail_failed, history, _rows}) do
+  defp confirmed_history(progress, {:failed_turn, history, _rows}) do
     {:ok, messages} = ExAgent.Message.from_json(history)
     Map.put(progress, :messages, messages)
   end
@@ -2641,7 +2643,7 @@ defmodule ExAgent.Server do
 
   defp publish_confirmed_rows(state, nil, _), do: state
 
-  defp publish_confirmed_rows(state, {:guardrail_failed, history, rows}, previous_count),
+  defp publish_confirmed_rows(state, {:failed_turn, history, rows}, previous_count),
     do: publish_confirmed_rows(state, {history, rows}, previous_count)
 
   defp publish_confirmed_rows(state, {history, rows}, previous_count) do
@@ -3712,7 +3714,8 @@ defmodule ExAgent.Server do
   defp continuation_definition(agent, config) do
     rules = ExAgent.Run.Capabilities.guardrails!(agent.capabilities)
 
-    with :ok <- ExAgent.Continuation.GuardrailEvidence.support(agent, rules, config),
+    with :ok <- ExAgent.Tool.CodeMode.check_durable(agent, :agent),
+         :ok <- ExAgent.Continuation.GuardrailEvidence.support(agent, rules, config),
          {:ok, _} <- ExAgent.Continuation.HandoffCatalog.bind(agent, config),
          do: :ok
   end

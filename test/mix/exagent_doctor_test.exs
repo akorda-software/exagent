@@ -88,6 +88,7 @@ defmodule ExAgent.DoctorTest do
     refute rows["model.lifecycle"]
     assert rows["req_llm.finch.configuration"]["status"] == "ok"
     assert rows["req_llm.finch.runtime"]["status"] == "unverified"
+    assert rows["json.jason_decimal"]["status"] == "ok"
 
     assert %{"status" => "unverified", "details" => %{"module" => "DoctorConsumer.Repo"}} =
              rows["repo.process"]
@@ -159,6 +160,54 @@ defmodule ExAgent.DoctorTest do
         {"ERL_FLAGS", "+S 2:2"}
       ]
     )
+  end
+
+  test "detects an installed Jason compiled before Decimal and names the affected CodeMode step" do
+    jason = Application.app_dir(:jason, "ebin")
+    decoder = Mix.Project.deps_paths()[:jason] |> Path.join("lib/decoder.ex")
+    paths = Path.wildcard(Path.join(Mix.Project.build_path(), "lib/*/ebin"))
+
+    script = """
+    [jason, decoder | paths] = System.argv()
+    false = Code.ensure_loaded?(Decimal)
+    Code.prepend_path(jason)
+    Code.compile_file(decoder)
+    Enum.each(paths, &Code.prepend_path/1)
+    true = Code.ensure_loaded?(Decimal)
+    {:ok, _} = Application.ensure_all_started(:exagent)
+
+    source = ExAgent.Tool.new(name: "lookup", takes_ctx: false, call: fn _ -> %{"id" => 7} end)
+    call = struct!(ExAgent.Message.Part.ToolCall,
+      tool_name: "run_tool_program", tool_call_id: "program",
+      args: %{"calls" => [%{"tool" => "lookup", "args" => %{}}]}
+    )
+    model = struct!(ExAgent.Models.Test, script: [{:tool_calls, [call]}, "done"])
+    mode = ExAgent.Tool.CodeMode.new(tools: ["lookup"])
+    agent = ExAgent.new(model: model, tools: [source], capabilities: [mode])
+    {:ok, result} = ExAgent.run(agent, "look up")
+    [notice] = for message <- result.new_messages,
+      %{__struct__: ExAgent.Message.Part.ToolReturn, content: content} <- message.parts, do: content
+
+    IO.puts(Jason.encode!(%{notice: notice, report: ExAgent.Mix.Doctor.report(:exagent, [])}))
+    """
+
+    assert {out, 0} =
+             System.cmd("elixir", ["-e", script, "--", jason, decoder | paths],
+               env: [{"ERL_LIBS", nil}, {"ERL_FLAGS", "+S 2:2"}],
+               stderr_to_stdout: true
+             )
+
+    %{"notice" => notice, "report" => report} =
+      out |> String.split("\n", trim: true) |> List.last() |> Jason.decode!()
+
+    assert notice =~ ~s|Step 1 ("lookup")|
+    assert notice =~ "mix deps.compile jason --force"
+    assert report["status"] == "missing"
+
+    assert %{"status" => "missing", "action" => action} =
+             Enum.find(report["checks"], &(&1["id"] == "json.jason_decimal"))
+
+    assert action =~ "mix deps.compile jason --force"
   end
 
   test "the current node reports only observed runtime owners and an owned ETS table" do

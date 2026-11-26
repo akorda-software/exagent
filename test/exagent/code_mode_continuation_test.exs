@@ -9,6 +9,25 @@ defmodule ExAgent.Tool.CodeModeContinuationTest do
 
   @unsupported {:unsupported, {:code_mode, :continuation}}
 
+  test "a durable Server refuses the definition before any turn can be admitted" do
+    store = store(:ets)
+    tool = Tool.new(name: "read", takes_ctx: false, call: fn _ -> "found" end)
+    capabilities = [CodeMode.new(tools: ["read"])]
+    agent = ExAgent.new(model: "test", tools: [tool], capabilities: capabilities)
+    config = config(store, ExAgent)
+
+    assert {:error, @unsupported} =
+             ExAgent.Server.start_link(
+               agent: agent,
+               store: store,
+               agent_id: config.id,
+               namespace: store.namespace,
+               continuation: Map.drop(config, [:id, :store])
+             )
+
+    assert {:error, :not_found} = Continuation.get(store, config.id)
+  end
+
   for runtime <- [ExAgent, Composition, Flow] do
     test "#{inspect(runtime)} rejects a read-only program at persisted admission" do
       test = self()

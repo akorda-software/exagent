@@ -73,6 +73,40 @@ defmodule ExAgent.SpendBudgetPostgresTest do
     assert {:ok, [%{id: "fits", held_cents: 0.000001}]} = Postgres.pending(ledger)
   end
 
+  test "an authorized plan change preserves charges and holds, and fences stale handles" do
+    start_supervised!({ReplicaRepo, TestRepo.config()})
+    tenant = Run.new_id("policy")
+    old = account(tenant)
+    replica = account(tenant, ReplicaRepo)
+
+    assert {:error, :budget_account_not_found} =
+             Postgres.update_limits(old, limit_cents: 0.00015)
+
+    assert :ok = Postgres.reserve(old, request("billed", 40), @timeout)
+    assert :ok = Postgres.settle(old, "billed", {:priced, 40}, @timeout)
+    assert :ok = Postgres.reserve(old, request("held", 10), @timeout)
+
+    assert {:ok, upgraded} =
+             Postgres.update_limits(old, limit_cents: 0.00015)
+
+    assert {:ok, ^upgraded} =
+             Postgres.update_limits(old, limit_cents: 0.00015)
+
+    assert {:error, :spend_budget_policy_mismatch} =
+             Postgres.update_limits(replica, limit_cents: 0.0002)
+
+    agent = ExAgent.new(model: "test", spend_budget: budget(replica))
+
+    assert {:error,
+            %RunError{reason: :spend_budget_policy_mismatch, partial: %{request_count: 0}}} =
+             ExAgent.run(agent, "prompt")
+
+    assert {:ok, [%{id: "held"}]} = Postgres.pending(upgraded)
+    assert {:deny, _} = Postgres.reserve(upgraded, request("too-much", 101), @timeout)
+    assert :ok = Postgres.reserve(upgraded, request("fits", 100), @timeout)
+    assert :ok = Postgres.settle(replica, "held", {:priced, 10}, @timeout)
+  end
+
   test "a confirmed charge within its hold does not wait for the account lock" do
     tenant = Run.new_id("settlement")
     ledger = account(tenant)
@@ -265,7 +299,7 @@ defmodule ExAgent.SpendBudgetPostgresTest do
 
     changed = Postgres.new(TestRepo, scope: tenant, limit_cents: 0.001, window_ms: @window)
 
-    assert {:error, {:accounting_unavailable, "cost", :budget_unavailable}} =
+    assert {:error, :spend_budget_policy_mismatch} =
              Postgres.reserve(changed, request("changed", 1), @timeout)
 
     assert :ok = Postgres.settle(ledger, id, {:partial, 5}, @timeout)

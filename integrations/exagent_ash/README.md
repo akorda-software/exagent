@@ -53,6 +53,39 @@ messages. An Ash error from a dispatched write is uncertain because custom
 actions and hooks can fail after an effect. Reconcile its outcome through
 the normal ExAgent continuation API before taking another action.
 
+### Look up the outcome of a durable write
+
+For a durable dispatch, the Ash changeset or action input carries
+`context.exagent.idempotency_key`. Persist the key together with the
+write's outcome so a public Ash read can find that exact outcome in its
+tenant. The key is supplied by the runtime.
+
+Pass a read-only lookup with `reconcile:`. Capture the authorized actor
+and tenant when building the tool for reconciliation. Return `:unknown`
+when a missing row or a rejected read leaves the outcome uncertain.
+
+```elixir
+lookup = fn key ->
+  opts = [actor: actor, tenant: tenant, authorize?: true]
+  query = Ash.Query.for_read(MyApp.Tickets.Ticket, :by_dispatch_key, %{key: key}, opts)
+
+  case Ash.read_one(query, opts) do
+    {:ok, %MyApp.Tickets.Ticket{id: id}} ->
+      {:confirmed, %{"status" => "succeeded", "data" => %{"id" => id}}}
+
+    _ ->
+      :unknown
+  end
+end
+
+tool = ExAgentAsh.from_action(MyApp.Tickets.Ticket, :close, reconcile: lookup)
+```
+
+Pass the configured tool to `Continuation.reconcile_tool/4` with the
+authorized operator, record ID, revision and operation ID. A confirmed
+receipt permits the normal resume path. Use `Agents.Chat.run_options/2`
+for fresh dependencies in the generated LiveView and Oban worker.
+
 The adapter uses [Ash 3's public action APIs](https://ash.hexdocs.pm/Ash.html).
 Ash AI documents its own [tool schema](https://ash-ai.hexdocs.pm/AshAi.Tool.Schema.html)
 and [tool execution](https://ash-ai.hexdocs.pm/AshAi.Tool.Execution.html).

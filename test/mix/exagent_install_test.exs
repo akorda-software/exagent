@@ -306,6 +306,14 @@ defmodule ExAgent.InstallTest do
              )
   end
 
+  test "mix help lists the install options and the explicit non-interactive flag" do
+    help = Mix.Task.moduledoc(Mix.Tasks.Exagent.Install)
+
+    for flag <- ~w(--yes --repo --pubsub --table --result-store) do
+      assert help =~ flag
+    end
+  end
+
   defp verify_calls!(ast) do
     aliases =
       for {:alias, _, [{{:., _, [{:__aliases__, _, [:ExAgent]}, :{}]}, _, names}]} <-

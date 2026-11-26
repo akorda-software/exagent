@@ -75,23 +75,29 @@ defmodule ExAgent.Guardrail do
   """
   @spec stream(String.t(), (stream_window() -> decision()), keyword()) :: t()
   def stream(name, check, opts \\ []) do
-    opts = Options.validate!(opts, "ExAgent.Guardrail.stream", @stream_options)
+    window = stream_window!(opts, "ExAgent.Guardrail.stream")
+    %{new(:stream, name, check) | window: window}
+  end
+
+  @doc false
+  def stream_window!(opts, label) do
+    opts = Options.validate!(opts, label, @stream_options)
 
     Options.check!(
       opts[:max_bytes] in @stream_bytes,
-      "ExAgent.Guardrail.stream",
+      label,
       :max_bytes,
       "an integer in 4..65536"
     )
 
     Options.check!(
       opts[:max_ms] in @stream_ms,
-      "ExAgent.Guardrail.stream",
+      label,
       :max_ms,
       "an integer in 1..1000"
     )
 
-    %{new(:stream, name, check) | window: Map.new(opts)}
+    Map.new(opts)
   end
 
   @doc "Check the final value after output validation and any output function."
@@ -125,11 +131,12 @@ defmodule ExAgent.Guardrail do
   @doc false
   def stream_limits?(bytes, ms), do: bytes in @stream_bytes and ms in @stream_ms
 
-  defp valid_window?(:stream, %{max_bytes: bytes, max_ms: ms} = window),
+  @doc false
+  def valid_window?(:stream, %{max_bytes: bytes, max_ms: ms} = window),
     do: map_size(window) == 2 and stream_limits?(bytes, ms)
 
-  defp valid_window?(stage, nil), do: stage in [:input, :output, :tool_input, :tool_output]
-  defp valid_window?(_, _), do: false
+  def valid_window?(stage, nil), do: stage in [:input, :output, :tool_input, :tool_output]
+  def valid_window?(_, _), do: false
 
   @doc false
   def identifier?(s),

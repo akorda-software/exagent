@@ -7,7 +7,7 @@ defmodule ExAgent.Classifier.Guard do
   alias ExAgent.Guardrail
 
   @enforce_keys [:classifier, :stage, :name, :input, :allow]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [:window]
 
   @type t :: %__MODULE__{}
 
@@ -15,7 +15,7 @@ defmodule ExAgent.Classifier.Guard do
   def guardrails(guard), do: [guard]
 
   def valid?(%__MODULE__{classifier: %Classifier{} = classifier} = guard) do
-    guard.stage in [:input, :output, :tool_input, :tool_output] and
+    Guardrail.valid_window?(guard.stage, guard.window) and
       Guardrail.identifier?(guard.name) and is_function(guard.input, 1) and
       is_list(guard.allow) and guard.allow != [] and not List.improper?(guard.allow) and
       Enum.all?(guard.allow, &Map.has_key?(classifier.labels, &1))

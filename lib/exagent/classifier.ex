@@ -44,7 +44,7 @@ defmodule ExAgent.Classifier do
         }
   @type outcome :: {:ok, Result.t()} | {:error, Error.t()}
   @opaque guardrail :: Guard.t()
-  @type guard_stage :: :input | :output | :tool_input | :tool_output
+  @type guard_stage :: Guardrail.stage()
 
   @derive {Inspect, only: [:identity]}
   @enforce_keys [:adapter, :identity, :labels, :instructions, :timeout, :max_input_bytes]
@@ -120,12 +120,17 @@ defmodule ExAgent.Classifier do
   def classify(%__MODULE__{} = classifier, input), do: execute(classifier, input, nil, :direct)
 
   @doc """
-  Build a blocking input, output, tool-input or tool-output guard. Set
-  `:allow` to a nonempty list of declared labels. An optional one-argument
-  `:input` function projects the value sent to the classifier and defaults
-  to the identity function. Any other label trips the guard. Backend errors
-  fail the check. The guard contributes an admitted request and qualified
-  usage to the run tree, including for streams.
+  Build a blocking input, stream, output, tool-input or tool-output guard. Set
+  `:allow` to a nonempty list of declared labels. Any other label trips the
+  guard. Backend errors fail the check. The guard contributes an admitted
+  request and qualified usage to the run tree.
+
+  A `:stream` guard takes the window options of `ExAgent.Guardrail.stream/3`.
+  Each reviewed window can admit its own request. Supply a one-argument
+  `:input` projector for `:stream`, `:tool_input` and `:tool_output`.
+  These stages receive a window, a tool call and a tool return respectively.
+  Choose the text or JSON data suitable for the classifier. The projector
+  defaults to the identity function at the `:input` and `:output` stages.
 
   Use this guard in non-durable runs with an execution scope. C7 rejects it
   at admission. Use `tool/2` for a classifier call inside a durable run.
@@ -134,19 +139,37 @@ defmodule ExAgent.Classifier do
   @spec guardrail(t(), guard_stage(), String.t(), keyword()) :: guardrail()
   def guardrail(%__MODULE__{} = classifier, stage, name, opts) do
     label = "Classifier.guardrail"
-    opts = Options.validate!(opts, label, [:allow, input: &Function.identity/1], [:allow])
 
     Options.check!(
-      stage in [:input, :output, :tool_input, :tool_output],
+      stage in [:input, :stream, :output, :tool_input, :tool_output],
       label,
       :stage,
-      "a guard stage"
+      ":input, :stream, :output, :tool_input or :tool_output"
     )
+
+    window_keys = if stage == :stream, do: [:max_bytes, :max_ms], else: []
+    allowed = window_keys ++ [:allow, input: &Function.identity/1]
+
+    required =
+      if stage in [:stream, :tool_input, :tool_output], do: [:allow, :input], else: [:allow]
+
+    opts = Options.validate!(opts, label, allowed, required)
+
+    window =
+      if stage == :stream, do: Guardrail.stream_window!(Keyword.take(opts, window_keys), label)
 
     Options.check!(Guardrail.identifier?(name), label, :name, "a guard identifier")
     Options.check!(is_function(opts[:input], 1), label, :input, "a one-argument projector")
     allow = declared_labels!(classifier, opts[:allow], label, :allow)
-    %Guard{classifier: classifier, stage: stage, name: name, allow: allow, input: opts[:input]}
+
+    %Guard{
+      classifier: classifier,
+      stage: stage,
+      name: name,
+      allow: allow,
+      input: opts[:input],
+      window: window
+    }
   end
 
   @doc """

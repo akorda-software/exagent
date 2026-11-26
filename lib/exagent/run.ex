@@ -33,6 +33,7 @@ defmodule ExAgent.Run do
             continuation_guardrail_policy: nil,
             output_guardrail_verdict: nil,
             tool_guardrail_stop: nil,
+            confirmed_program_steps: [],
             # transient override of messages sent to the model (set by capabilities)
             request_messages: nil,
             request_compacted?: false,
@@ -71,6 +72,7 @@ defmodule ExAgent.Run do
             continuation: nil,
             continuation_version: nil,
             job_result: false,
+            settle_failed_turn?: false,
             continuation_frame: nil,
             reconciled_response_index: nil,
             continuation_nodes: %{},
@@ -410,10 +412,15 @@ defmodule ExAgent.Run do
 
   def fail(state, reason, missing) do
     reason = ExAgent.Continuation.Writer.failure_reason(state.continuation, reason)
-    reason = Retention.reason(reason)
 
     if state.continuation_version in [10, 11],
       do: ExAgent.Continuation.Writer.failed(state.continuation)
+
+    reason =
+      case ExAgent.Continuation.Writer.fail_turn(state, reason) do
+        :ok -> Retention.reason(reason)
+        {:error, checkpoint_error} -> Retention.reason(checkpoint_error)
+      end
 
     # Keep the failure and the bounded history if the diagnostic will not fit.
     state =
@@ -427,7 +434,12 @@ defmodule ExAgent.Run do
     Result.notify_progress(state, partial)
 
     {:error,
-     %ExAgent.RunError{reason: reason, partial: partial, hint: ExAgent.RunError.hint_for(reason)}}
+     %ExAgent.RunError{
+       reason: reason,
+       partial: partial,
+       hint: ExAgent.RunError.hint_for(reason),
+       confirmed_program_steps: state.confirmed_program_steps
+     }}
   end
 
   defp restored_or_stub(state, call, message) do

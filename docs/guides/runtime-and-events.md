@@ -391,7 +391,7 @@ answers `{:error, :superseded}` instead of admitting a turn that cannot start.
 | `:idle` | No run is active; queued turns start in order. | a submission |
 | `:running` | One owned worker runs. `chat/3`, `set_model/3` and `reset/2` return `{:error, :busy}`; `send_message/3` and `steer/3` queue. | the run's terminal |
 | `:paused` | A durable continuation waits for a decision or a deferred result. | Decide or supply the result, then resume. A confirmed cancellation releases the turn or blocks for reconciliation. |
-| `:blocked` | The durable continuation needs recovery. Its record is claimed or uncertain, its save is unconfirmed or a continuation run failed. | Confirm the pending checkpoint, reconcile an outstanding effect or resume a ready record. |
+| `:blocked` | The durable continuation needs recovery. Its record is claimed or uncertain or its save is unconfirmed. | Confirm the pending checkpoint, reconcile an outstanding effect or resume a ready record. |
 | `:reset_required` | A terminal record has an unanswered tool batch in its stored history. | `reset/2` clears the history. |
 
 In `:paused`, `:blocked` and `:reset_required`, `chat/3` and

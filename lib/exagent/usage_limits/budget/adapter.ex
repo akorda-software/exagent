@@ -11,6 +11,8 @@ defmodule ExAgent.UsageLimits.Budget.Adapter do
   authorize a repeated dispatch. A denial's finite delay comes from the
   backend's clock. Use `:infinity` for a quote that can never fit and
   `:unknown` when renewal alone cannot be shown to free enough balance.
+  Return `{:error, :spend_budget_policy_mismatch}` when the handle's policy
+  differs from the account's active policy.
 
   The reservation stays charged when the attempt has no known terminal price.
   A partial price raises the hold to at least the known subtotal. A full price
@@ -32,7 +34,7 @@ defmodule ExAgent.UsageLimits.Budget.Adapter do
   @callback reserve(handle :: term(), request(), timeout_ms :: pos_integer()) ::
               :ok
               | {:deny, pos_integer() | :infinity | :unknown}
-              | {:error, ExAgent.UsageLimits.Budget.unavailable()}
+              | {:error, ExAgent.UsageLimits.Budget.unavailable() | :spend_budget_policy_mismatch}
 
   @doc "Applies the evidence to an existing reservation within the relative IO budget."
   @callback settle(handle :: term(), String.t(), settlement(), timeout_ms :: pos_integer()) ::

@@ -335,6 +335,7 @@ defmodule ExAgent.Run.Restore do
                execution_scope: scope,
                continuation: pid,
                job_result: config[:job_result] == true,
+               settle_failed_turn?: is_function(config[:on_snapshot_fence], 2),
                continuation_error: error,
                attempt_id: attempt
            }}

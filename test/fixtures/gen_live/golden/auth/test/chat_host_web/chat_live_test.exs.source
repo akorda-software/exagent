@@ -4,6 +4,67 @@ defmodule ChatHostWeb.ChatLiveTest do
   alias ChatHost.{Agents, Chat}
   alias ExAgent.{Conversations, Event, Models.Test, Server}
 
+  defmodule HostChat do
+    alias ChatHost.Agents.Chat, as: Generated
+    alias ExAgent.{Classifier, RunContext, Tool}
+
+    defdelegate namespace(scope), to: Generated
+    defdelegate continuation(), to: Generated
+    defdelegate decide(scope, key, request, decision), to: Generated
+    defdelegate authorize(scope, operation, target), to: Generated
+
+    defmodule ClassifierAdapter do
+      @behaviour Classifier
+      defstruct []
+      def identity(_), do: {"test", "chat-admission"}
+
+      def classify(_, input, _) do
+        label = if input == "Decline", do: "denied", else: "allowed"
+        usage = %ExAgent.Message.Usage{input_tokens: nil, output_tokens: nil}
+        {:ok, %Classifier.Result{label: label, usage: usage}}
+      end
+    end
+
+    def admit_prompt(_scope, _key, prompt) do
+      classifier =
+        Classifier.new(
+          adapter: %ClassifierAdapter{},
+          labels: %{"allowed" => "Accept", "denied" => "Decline"}
+        )
+
+      case Classifier.classify(classifier, prompt) do
+        {:ok, %{label: "allowed"}} -> :ok
+        _ -> {:error, :prompt_denied}
+      end
+    end
+
+    def run_options(ns, phase), do: [deps: %{tenant: ns, phase: phase}]
+
+    def agent(ns) do
+      definition = Generated.agent(ns)
+      [review] = definition.tools
+
+      turn =
+        Tool.new(
+          name: "check_context",
+          call: fn
+            %RunContext{deps: %{tenant: ^ns, phase: :turn}}, _ -> {:ok, "turn context"}
+            _, _ -> {:error, :context_missing}
+          end
+        )
+
+      review = %{
+        review
+        | call: fn
+            %RunContext{deps: %{tenant: ^ns, phase: :resume}}, _ -> {:ok, "resume context"}
+            _, _ -> {:error, :context_missing}
+          end
+      }
+
+      %{definition | tools: [turn, review]}
+    end
+  end
+
   setup :register_and_log_in_user
 
   setup do
@@ -1428,6 +1489,60 @@ defmodule ChatHostWeb.ChatLiveTest do
       refute_receive {:resumed, _}
       :ok = Conversations.stop(Agents.Conversations, key)
     end
+  end
+
+  test "the host can classify a prompt before C7 admission", %{conn: conn, scope: scope} do
+    use_host_chat()
+    row = Chat.create(scope)
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+
+    submit_prompt(view, "Decline")
+
+    assert has_element?(view, "#admission-error", "The admission policy declined this message.")
+    assert {:error, :not_found} = ExAgent.Continuation.get(Agents.store(row.owner_id), row.id)
+    refute has_element?(view, "#messages p", "Decline")
+    :ok = Conversations.stop(Agents.Conversations, {row.owner_id, row.id})
+  end
+
+  test "turn and approval job reconstruct dependencies in the host", %{conn: conn, scope: scope} do
+    use_host_chat()
+    alias ExAgent.Message.Part.{ToolCall, ToolReturn}
+    turn = %ToolCall{tool_name: "check_context", tool_call_id: "check", args: %{}}
+
+    review = %ToolCall{
+      tool_name: "review_note",
+      tool_call_id: "review",
+      args: %{"note" => "example"}
+    }
+
+    Application.put_env(:chat_host, :chat_model, %Test{
+      script: [{:tool_calls, [turn]}, {:tool_calls, [review]}, "Finished"]
+    })
+
+    row = Chat.create(scope)
+    :ok = ExAgent.PubSub.subscribe(Agents.pubsub(), Event.agent_topic(row.id, row.owner_id))
+    {:ok, view, _} = live(conn, ~p"/chat/#{row.id}")
+
+    submit_prompt(view, "Review with context")
+    assert_receive {:exagent_event, %Event{type: :run_paused}}, 5000
+    assert eventually(fn -> has_element?(view, "h2", "Review review_note") end)
+    form(view, "form[id^=review-]") |> render_submit(%{"action" => "approve"})
+    [job] = Oban.Testing.all_enqueued(repo: ChatHost.Repo, worker: Agents.ResumeWorker)
+    assert :ok = Oban.Testing.perform_job(Agents.ResumeWorker, job.args, repo: ChatHost.Repo)
+
+    key = {row.owner_id, row.id}
+    assert {:ok, history} = Conversations.call(Agents.Conversations, key, &Server.history/1)
+
+    assert for(message <- history, %ToolReturn{content: content} <- message.parts, do: content) ==
+             ["turn context", "resume context"]
+
+    :ok = Conversations.stop(Agents.Conversations, key)
+  end
+
+  defp use_host_chat do
+    previous = Application.fetch_env!(:chat_host, :exagent_chat)
+    Application.put_env(:chat_host, :exagent_chat, HostChat)
+    on_exit(fn -> Application.put_env(:chat_host, :exagent_chat, previous) end)
   end
 
   test "a late approval job cannot resume another approved turn", %{scope: scope} do

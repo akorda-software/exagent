@@ -29,6 +29,7 @@ defmodule ExAgent.Mix.Doctor do
       model_checks(opts[:model], opts[:profile]) ++
         stock_transport() ++
         mcp(opts[:mcp_finch], running) ++
+        [json_decimal()] ++
         optional_checks() ++
         store ++
         run_header_checks(opts[:store], store, check_run_headers?) ++
@@ -44,6 +45,16 @@ defmodule ExAgent.Mix.Doctor do
 
   defp row(id, status, action, details \\ %{}, required \\ true),
     do: %{id: id, status: status, required: required, action: action, details: details}
+
+  defp json_decimal do
+    json = ExAgent.Tool.JSON
+
+    if json.decimal_decoder?() do
+      row("json.jason_decimal", :ok, "Keep Jason compiled with Decimal available.")
+    else
+      row("json.jason_decimal", :missing, json.decimal_decoder_repair())
+    end
+  end
 
   defp model_checks(nil, nil),
     do: [row("model.profile", :unverified, "Pass --model provider:model or --model test.")]

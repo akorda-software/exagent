@@ -30,6 +30,7 @@ defmodule ExAgentAshTest do
       attribute(:internal, :string, default: "internal-value")
       attribute(:secret, :string, public?: true, sensitive?: true, default: "secret-value")
       attribute(:account, :string, allow_nil?: false)
+      attribute(:dispatch_key, :string)
     end
 
     multitenancy do
@@ -56,8 +57,18 @@ defmodule ExAgentAshTest do
         pagination(keyset?: true, required?: true, default_limit: 1)
       end
 
+      read :by_dispatch do
+        get?(true)
+        argument(:key, :string, allow_nil?: false)
+        filter(expr(dispatch_key == ^arg(:key)))
+      end
+
       create :create do
         accept([:title])
+      end
+
+      create :record_write do
+        accept([:title, :dispatch_key])
       end
 
       update :rename do
@@ -90,6 +101,25 @@ defmodule ExAgentAshTest do
         run(fn _input, context ->
           if observer = context.actor[:observer], do: send(observer, :ash_write)
           {:error, "sensitive service diagnostic"}
+        end)
+      end
+
+      action :lose_ack do
+        run(fn input, context ->
+          dispatch_key = get_in(input.context, [:exagent, :idempotency_key])
+
+          if observer = context.actor[:observer],
+            do: send(observer, {:ash_dispatch, dispatch_key})
+
+          with key when is_binary(key) <- dispatch_key do
+            opts = [actor: context.actor, tenant: context.tenant, authorize?: true]
+
+            __MODULE__
+            |> Ash.Changeset.for_create(:record_write, %{title: "Saved", dispatch_key: key}, opts)
+            |> Ash.create!(opts)
+          end
+
+          {:error, "lost receipt"}
         end)
       end
 
@@ -209,28 +239,88 @@ defmodule ExAgentAshTest do
     assert {:unknown, :ash_action_failed} = tool.call.(ctx("room"), %{})
   end
 
+  test "invalid configuration identifies the option without disclosing its value" do
+    error =
+      assert_raise ArgumentError, fn ->
+        ExAgentAsh.from_action(Note, :create, reconcile: "private-option-value")
+      end
+
+    assert Exception.message(error) =~ ":reconcile"
+    refute Exception.message(error) =~ "private-option-value"
+  end
+
+  test "a C7 write can reconcile a lost Ash receipt by its original key in the same tenant" do
+    tenant = "reconcile-#{System.unique_integer([:positive])}"
+    actor = %{role: :editor, observer: self()}
+
+    reconciler = fn tenant ->
+      fn key ->
+        opts = [actor: actor, tenant: tenant, authorize?: true]
+        query = Ash.Query.for_read(Note, :by_dispatch, %{key: key}, opts)
+
+        case Ash.read_one(query, opts) do
+          {:ok, %Note{title: title}} -> {:confirmed, %{"status" => "succeeded", "data" => title}}
+          _ -> :unknown
+        end
+      end
+    end
+
+    tool = ExAgentAsh.from_action(Note, :lose_ack, reconcile: reconciler.(tenant))
+    call = %ToolCall{tool_name: tool.name, tool_call_id: "write", args: %{}}
+    agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Done"]}, tools: [tool])
+    store = Store.scoped(:ets, tenant)
+    id = "reconcile"
+    config = config(store, id)
+    deps = %{actor: actor, tenant: tenant}
+
+    assert {:error, _} = ExAgent.run(agent, "Write", deps: deps, continuation: config)
+    assert_received {:ash_dispatch, key}
+    assert is_binary(key)
+
+    assert {:ok, %{status: :uncertain, record_id: record, revision: revision, effects: effects}} =
+             Continuation.get(store, id)
+
+    assert %{effect_id: effect, idempotency_key: ^key} =
+             Enum.find(effects, &(&1.effect == :write))
+
+    opts = [
+      actor: "operator",
+      authorize: fn "operator", :reconcile_tool, _ -> {:ok, "operator"} end,
+      record_id: record,
+      revision: revision,
+      operation_id: "read-receipt"
+    ]
+
+    assert {:error, :no_reconciler} =
+             Continuation.reconcile_tool(
+               store,
+               id,
+               effect,
+               [tool: ExAgentAsh.from_action(Note, :lose_ack)] ++ opts
+             )
+
+    other_tool =
+      ExAgentAsh.from_action(Note, :lose_ack, reconcile: reconciler.("other-#{tenant}"))
+
+    assert {:error, :execution_uncertain} =
+             Continuation.reconcile_tool(store, id, effect, [tool: other_tool] ++ opts)
+
+    assert {:ok, %{status: :ready, continuation: ready}} =
+             Continuation.reconcile_tool(store, id, effect, [tool: tool] ++ opts)
+
+    assert {:ok, %{output: "Done"}} =
+             ExAgent.resume(agent, ready, continuation: config, deps: deps)
+
+    refute_received {:ash_dispatch, _}
+  end
+
   test "a durable run records an uncertain Ash write and refuses a read-only retry" do
     tool = ExAgentAsh.from_action(Note, :uncertain)
     call = %ToolCall{tool_name: tool.name, tool_call_id: "write", args: %{}}
     agent = ExAgent.new(model: %Test{script: [{:tool_calls, [call]}, "Done"]}, tools: [tool])
     store = Store.scoped(:ets, "ash-integration")
     id = "write-#{System.unique_integer([:positive, :monotonic])}"
-    ref = %{"id" => "ash-integration", "version" => "1"}
-
-    config = %{
-      store: store,
-      id: id,
-      definition: ref,
-      policy: ref,
-      model_ref: ref,
-      model_codec: %{
-        dump: fn model -> {:ok, %{"index" => model.index}} end,
-        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
-      },
-      durability: :ephemeral,
-      expires_at: nil,
-      lease_ms: 30_000
-    }
+    config = config(store, id)
 
     deps = %{actor: %{role: :editor, observer: self()}, tenant: "room"}
     assert {:error, _} = ExAgent.run(agent, "Write", deps: deps, continuation: config)
@@ -250,6 +340,25 @@ defmodule ExAgentAshTest do
              )
 
     refute_received :ash_write
+  end
+
+  defp config(store, id) do
+    ref = %{"id" => "ash-integration", "version" => "1"}
+
+    %{
+      store: store,
+      id: id,
+      definition: ref,
+      policy: ref,
+      model_ref: ref,
+      model_codec: %{
+        dump: fn model -> {:ok, %{"index" => model.index}} end,
+        load: fn model, %{"index" => index} -> {:ok, %{model | index: index}} end
+      },
+      durability: :ephemeral,
+      expires_at: nil,
+      lease_ms: 30_000
+    }
   end
 
   defp ctx(tenant), do: %RunContext{deps: %{actor: %{role: :editor}, tenant: tenant}}

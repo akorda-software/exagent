@@ -9,9 +9,10 @@ if Code.ensure_loaded?(Ecto) do
     Apply `migration_sql/1` on the Repo's search path. Construct a handle per
     tenant with the same initial ceiling in cents and window length across
     replicas. The ceiling rounds down to a whole microcent.
-    The first reservation binds the policy for that account. A handle with
-    different limits cannot reserve. PostgreSQL's clock determines fixed
-    windows aligned to the Unix epoch.
+    The first reservation binds the policy for that account. Use
+    `update_limits/2` to change the ceiling. A handle with a different policy
+    receives `:spend_budget_policy_mismatch` during admission. PostgreSQL's
+    clock determines fixed windows aligned to the Unix epoch.
 
     A settled charge counts in the window in which it was reserved. Pending
     holds count in every window until evidence closes them. An empty window
@@ -40,6 +41,8 @@ if Code.ensure_loaded?(Ecto) do
     @unconfirmed {:error, :result_unconfirmed}
     @missing {:error, :budget_reservation_not_found}
     @conflict {:error, :budget_settlement_conflict}
+    @policy_mismatch {:error, :spend_budget_policy_mismatch}
+    @missing_account {:error, :budget_account_not_found}
 
     @enforce_keys [:repo, :scope, :limit, :window]
     defstruct @enforce_keys
@@ -68,16 +71,9 @@ if Code.ensure_loaded?(Ecto) do
       )
 
       scope = opts[:scope]
-      limit = Money.to_microcents(opts[:limit_cents], :floor)
+      limit = limit!(opts[:limit_cents], @label)
       window = opts[:window_ms]
       Options.check!(is_binary(scope) and scope != "", @label, :scope, "a nonempty binary")
-
-      Options.check!(
-        Money.adapter_amount?(limit) and limit > 0,
-        @label,
-        :limit_cents,
-        "a positive amount in cents within the adapter's signed 64-bit range"
-      )
 
       Options.check!(
         Money.adapter_amount?(window) and window > 0,
@@ -92,6 +88,84 @@ if Code.ensure_loaded?(Ecto) do
         limit: limit,
         window: window
       }
+    end
+
+    defp limit!(cents, label) do
+      limit = Money.to_microcents(cents, :floor)
+
+      Options.check!(
+        Money.adapter_amount?(limit) and limit > 0,
+        label,
+        :limit_cents,
+        "a positive amount in cents within the adapter's signed 64-bit range"
+      )
+
+      limit
+    end
+
+    @doc """
+    Update the ceiling of an existing account. The host authorizes the plan
+    change and passes `:limit_cents` and optionally `:timeout` (5,000 ms by
+    default). Returns a handle with the new policy. Use it for new admissions.
+
+    The account lock serializes this operation with reservations. Charges and
+    open holds continue to count in the existing billing window. Older handles
+    can settle existing holds. The update compares the old policy in the
+    handle with the active policy. If the desired policy is already active,
+    the update succeeds, including after a lost acknowledgement.
+    """
+    @spec update_limits(t(), keyword()) ::
+            {:ok, t()}
+            | {:error,
+               :budget_account_not_found | :spend_budget_policy_mismatch | :result_unconfirmed}
+    def update_limits(%__MODULE__{} = ledger, opts) do
+      label = "#{@label}.update_limits"
+
+      opts =
+        Options.validate!(opts, label, [:limit_cents, timeout: CallTimeout.default()], [
+          :limit_cents
+        ])
+
+      limit = limit!(opts[:limit_cents], label)
+      timeout = opts[:timeout]
+
+      Options.check!(
+        is_finite_timeout(timeout) and timeout > 0,
+        label,
+        :timeout,
+        "a positive timer interval"
+      )
+
+      query_opts = query_opts(timeout)
+
+      transaction(ledger, query_opts, @unconfirmed, fn ->
+        update_ceiling(ledger, limit, query_opts)
+      end)
+    end
+
+    defp update_ceiling(ledger, limit, opts) do
+      sql = """
+      WITH account AS MATERIALIZED (
+        SELECT limit_microcents, window_ms FROM exagent_spend_budget_accounts WHERE scope = $1
+      ), updated AS (
+        UPDATE exagent_spend_budget_accounts
+        SET limit_microcents = $3
+        WHERE scope = $1 AND limit_microcents = $2 AND window_ms = $4 AND limit_microcents <> $3
+        RETURNING scope
+      )
+      SELECT CASE
+        WHEN EXISTS (SELECT 1 FROM updated) OR (limit_microcents = $3 AND window_ms = $4)
+          THEN 'active'
+        ELSE 'policy_mismatch'
+      END FROM account
+      """
+
+      case ledger.repo.query(sql, [ledger.scope, ledger.limit, limit, ledger.window], opts) do
+        {:ok, %{rows: [["active"]]}} -> {:ok, {:ok, %{ledger | limit: limit}}}
+        {:ok, %{rows: [["policy_mismatch"]]}} -> {:ok, @policy_mismatch}
+        {:ok, %{rows: []}} -> {:ok, @missing_account}
+        _ -> @unconfirmed
+      end
     end
 
     @doc "Statements for the version 1 host migration. Down deletes every spend receipt."
@@ -202,7 +276,7 @@ if Code.ensure_loaded?(Ecto) do
     @spec reserve(t(), Adapter.request(), pos_integer()) ::
             :ok
             | {:deny, pos_integer() | :infinity | :unknown}
-            | {:error, Budget.unavailable()}
+            | {:error, Budget.unavailable() | :spend_budget_policy_mismatch}
     def reserve(
           %__MODULE__{} = ledger,
           %{id: id, request_id: request_id, amount: amount},
@@ -270,6 +344,9 @@ if Code.ensure_loaded?(Ecto) do
         END,
         $4 - (now_ms - start_ms)
       FROM totals
+      UNION ALL
+      SELECT 'policy_mismatch', NULL::bigint
+      FROM policy WHERE limit_microcents <> $6 OR window_ms <> $4
       """
 
       case ledger.repo.query(
@@ -281,6 +358,7 @@ if Code.ensure_loaded?(Ecto) do
         {:ok, %{rows: [["impossible", _]]}} -> {:ok, {:deny, :infinity}}
         {:ok, %{rows: [["unknown", _]]}} -> {:ok, {:deny, :unknown}}
         {:ok, %{rows: [["renewal", delay]]}} -> {:ok, {:deny, delay}}
+        {:ok, %{rows: [["policy_mismatch", nil]]}} -> {:ok, @policy_mismatch}
         _ -> @unavailable
       end
     end

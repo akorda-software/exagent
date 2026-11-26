@@ -11,20 +11,25 @@ defmodule ExAgent.Tool.CodeMode do
   and guardrails. Each admitted step uses one call from the run's tool budget.
 
   The model supplies a JSON object with a `calls` array. A call has a `tool`
-  name, an `args` object and optional `bindings`. A binding names an argument
-  absent from `args`. Its array starts with a zero-based earlier call index
+  name, an `args` object and optional `bindings`. A binding supplies an unset
+  field in `args`. Nest objects in `bindings` to fill fields under arguments
+  such as `"input"`. A binding cannot replace a supplied value. Its array
+  starts with a zero-based earlier call index
   followed by object keys or zero-based array indices. An index on its own
   takes the entire result. This program binds the second call's `id` to the
-  first result.
+  first result under `"input"`.
 
       %{"calls" => [
         %{"tool" => "lookup", "args" => %{"query" => "spring"}},
-        %{"tool" => "describe", "args" => %{}, "bindings" => %{"id" => [0, "id"]}}
+        %{"tool" => "describe", "args" => %{}, "bindings" => %{"input" => %{"id" => [0, "id"]}}}
       ]}
 
   The program returns the last accepted result. A failed step stops the
-  remaining calls. Earlier effects can still have completed. The program's
-  call and return are the only entries added to the model history.
+  remaining calls. Notices identify the step and tool when the runtime
+  observes the stop. A failed batch reports confirmed nested outcomes in
+  `ExAgent.RunError.confirmed_program_steps`. This host evidence includes
+  references and effect types. The program's call and return are the only
+  entries added to the model history.
 
   Code mode runs in sync and streaming agents. A definition using it is
   rejected in persisted continuations with
@@ -71,7 +76,8 @@ defmodule ExAgent.Tool.CodeMode do
         name: config.name,
         description:
           "Run a sequence of tools and return its last result. Each call has a tool name, args, " <>
-            "and optional bindings. A binding supplies an argument from a prior result via " <>
+            "and optional bindings. Bindings can nest objects to fill unset fields. " <>
+            "Each leaf takes a prior result via " <>
             "[zero-based call index, optional object keys or zero-based array indices].",
         parameters_json_schema: %{
           type: "object",
@@ -91,7 +97,9 @@ defmodule ExAgent.Tool.CodeMode do
                   args: %{type: "object"},
                   bindings: %{
                     type: "object",
-                    additionalProperties: %{type: "array", minItems: 1}
+                    additionalProperties: %{
+                      anyOf: [%{type: "array", minItems: 1}, %{type: "object"}]
+                    }
                   }
                 }
               }

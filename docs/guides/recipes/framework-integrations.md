@@ -9,13 +9,14 @@ authentication with `mix phx.gen.auth Accounts User users --live` if the app nee
 The authenticated routes live under `/chat`. Run the generated tests with
 `mix test` and configure the selected provider before starting a real chat.
 
-In a shell without a TTY, Igniter applies `--yes` automatically. Pass
-`--dry-run` to preview the changes. New chat modules follow the directories
+Pass `--yes` to apply changes in a shell without a TTY. Pass `--dry-run`
+to preview the changes. Run `mix help exagent.install` for the list of
+switches. New chat modules follow the directories
 of the installed `Agents` module and the Phoenix router. The generated tests
 mirror those directories under `test/`. Rerunning the generator keeps existing
 modules in their current paths.
 
-The installer accepts `--repo`, `--pubsub` and `--table`. Without `--pubsub`,
+The installer accepts `--repo`, `--pubsub`, `--table` and `--result-store`. Without `--pubsub`,
 the generated `Agents.pubsub/0` reads the Endpoint's `:pubsub_server` from the
 application environment at runtime. The installer starts `ExAgent.Conversations`
 right after the Repo, so it is running before Oban executes resume jobs and
@@ -36,19 +37,31 @@ continuation bindings when changing the model or its policy. A lost admission
 reply carries the request ID. Keep the original admission key and suppress
 further submissions until its receipt is confirmed.
 
+Implement `MyApp.Agents.Chat.run_options(namespace, phase)` for tools that
+need host dependencies. The LiveView passes the options from `:turn`.
+`ResumeWorker` loads the conversation from the host database and passes
+the options from `:resume`. Return `[deps: %{actor: actor, tenant: tenant}]`
+for Ash. Resolve both values from trusted host data under the current policy.
+
+Implement `MyApp.Agents.Chat.admit_prompt(scope, key, prompt)` to classify a
+fresh message before durable admission. Return `:ok` to admit it. The
+generated LiveView reports a decline for every other reply. Use
+`Classifier.classify/2` with a classifier and labels approved for this scope.
+Account for the pre-admission inference separately from the turn.
+
 For the chat list, `MyApp.Chat.list(scope)` reads the host's conversation rows
 for the authenticated owner. These include chats with continuations and
 newly created chats. `MyApp.Chat.get!(scope, id)` checks ownership again on open.
 [Snapshot headers](../durability-and-approvals.md#browse-conversation-headers)
 cover chats persisted in snapshot mode.
 
-### Deploy two replicas
+### Deploy three replicas
 
-Point both replicas at the same PostgreSQL database and ExAgent tables.
+Point all three replicas at the same PostgreSQL database and ExAgent tables.
 Use the same conversation namespace, Oban configuration and durable bindings.
 Connect the BEAM nodes with your release's node discovery and a shared
 distribution cookie. Use the same Phoenix session and LiveView signing
-settings on both replicas. In the application supervisor on each node,
+settings on all replicas. In the application supervisor on each node,
 add `registry: :global` to the installed child:
 
 ```elixir
@@ -60,19 +73,59 @@ add `registry: :global` to the installed child:
 
 Rehearse with TestModel against disposable data:
 
-1. Check that `Node.list()` on each node contains the peer. Open a chat on
+1. Check that `Node.list()` on each node contains the other two. Open a chat on
    replica B and complete a turn. Open the same authorized chat on replica A.
    Check that the first turn is visible and that `Conversations.whereis/2`
    for the conversation key on A returns a PID on B.
 2. Send a second turn through B while A's view is still mounted. Verify that
    A receives the turn live. Reload the page on A and check that both
    confirmed turns appear once.
-3. After both turns confirm, stop B. Reopen the chat on A and check that the
-   replacement owner restores both turns from PostgreSQL.
+3. While B owns an active turn, queue a second turn and keep its admission key.
+   Remove B from ingress and drain it while its Repo and Conversations
+   supervisor still run. Add the drain to the `prep_stop/1` callback in
+   your release application module. Allow enough shutdown grace for both
+   the drain and supervisor shutdown.
+
+   ```elixir
+   require Logger
+
+   @impl Application
+   def prep_stop(state) do
+     case ExAgent.Conversations.drain(MyApp.Agents.Conversations, timeout: 20_000) do
+       :ok -> :ok
+       {:error, reason} -> Logger.warning("Conversation drain #{inspect(reason)}")
+     end
+
+     state
+   end
+   ```
+
+   After draining, `Conversations.call/4` and `ensure/3` through that manager
+   return `{:error, :unavailable}` until it restarts. This includes reads.
+4. Reopen the chat on C. Verify the confirmed active turn from PostgreSQL.
+   Read the queued turn's receipt using its original key. A successful drain
+   cancels the local queue with reason `:stopped` and a
+   `:cancelled_before_start` receipt. To submit that message again, start a
+   fresh turn with a fresh key.
+5. Rehearse losing B during a C7 claim. The surviving nodes' authorized
+   Recovery workers wait for the Store's lease horizon. When Recovery leaves
+   a record `:ready`, read its current continuation reference. An authorized
+   host dispatcher can enqueue the generated `ResumeWorker` with that
+   reference. The worker locates or activates the current owner and the
+   revision protects against stale delivery.
+
+   ```elixir
+   with {:ok, %{status: :ready, continuation: reference}} when is_map(reference) <-
+          ExAgent.Continuation.get(MyApp.Agents.store(namespace), id) do
+     args = %{"conversation" => id, "continuation" => reference}
+     Oban.insert(MyApp.Agents.ResumeWorker.new(args))
+   end
+   ```
 
 The registry locates the owner across connected nodes. C7 uses the Store
 to arbitrate turn admission during a partition.
-[Cluster behavior](../runtime-and-events.md#start-a-conversation)
+[Cluster behavior](../runtime-and-events.md#start-a-conversation) ·
+[Application.prep_stop/1](https://elixir.hexdocs.pm/Application.html#c:prep_stop/1)
 
 Before stopping a replica, close its local admissions and drain its
 conversation manager while the Repo is available. Follow the Jobs runbook
@@ -264,6 +317,61 @@ the selected turn. The conversation stream's `Last-Event-ID` is used
 with the native SSE feed.
 [AI SDK 7 stream protocol](https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol)
 
+#### Admit and resume with useChat
+
+Use the SDK's user message ID as the stable client ID for a turn. Send the
+newest user message to the controller and keep its ID across network retries.
+
+```typescript
+import { useChat } from '@ai-sdk/react'
+import { DefaultChatTransport } from 'ai'
+
+const { sendMessage, resumeStream } = useChat({
+  id: conversationId,
+  transport: new DefaultChatTransport({
+    prepareSendMessagesRequest: ({ id, messages }) => ({
+      api: `/api/chats/${encodeURIComponent(id)}/turns`,
+      body: { message: messages.at(-1) },
+    }),
+    prepareReconnectToStreamRequest: ({ id }) => ({
+      api: `/api/chats/${encodeURIComponent(id)}/stream`,
+    }),
+  }),
+})
+```
+
+For `POST /api/chats/:id/turns`, authorize access and validate the message
+ID, role and supported parts. Atomically get or insert a row keyed by
+`{namespace, conversation_id, message_id}` in shared PostgreSQL. On insert,
+mint and encode a `Server.new_admission_key/0`. Store that encoded key and
+a digest of the validated prompt. A unique constraint arbitrates
+simultaneous inserts. Read the winning row and reject a changed prompt
+for the same message ID. Decode the saved key and pass it to
+`Server.send_message/3` as `:idempotency_key`, along with `stream_text: true`
+and host `:deps`.
+Use `Server.receipt/3` with the same key to resolve an uncertain POST.
+Preserve the key's expiry across retries. Reconcile an expired submission
+before offering a new logical turn. Use the confirmed receipt's run ID
+to open the SDK stream.
+
+For `GET /api/chats/:id/stream`, authorize again and resolve the current
+owner. Read `Server.turns/2`. Return `204 No Content` when no turn is
+running. For a running turn, load an authorized chat page to initialize
+`Chat.AISDK.new/2` with its run ID. Attach to demand delivery, then read
+the buffer from `nil` using `Server.events_since/3`. Check that the selected
+turn's `:run_started` is retained before sending SSE headers. Follow the
+ordered events, applying `Chat.AISDK.push/2` and acknowledging each written
+batch until the stream finishes or the client disconnects.
+
+If the beginning aged out of the buffer or the replay cursor expires, tell
+the client to refresh its chat snapshot. Before sending SSE headers, return
+`409 Conflict` with an application code such as `replay_expired`. If headers
+have been sent, end the stream and refresh the client on an interrupted
+response. Reload confirmed rows and any eligible draft via
+`Server.history_page/2` with `projection: :chat, include_draft: true`.
+Replace the client's provisional message with that snapshot.
+[AI SDK resumable streams](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams)
+
 ## Queue delivery
 
 The browser submits an operation ID. The server finds the corresponding held
@@ -331,7 +439,9 @@ Two candidate Mix projects are available from the checkout as path dependencies.
 KinoExAgent renders results, responses and events in Livebook. Its widget
 displays a conversation from an already authorized Server PID using the
 shared chat reducer. Every collaborator in that notebook shares the Server's
-scope. [Kino package](https://github.com/akorda-software/exagent/tree/main/integrations/kino_exagent)
+scope. For a cluster, connect the notebook runtime and match the release's
+ExAgent build before passing it the authorized PID.
+[Cluster setup in KinoExAgent](https://github.com/akorda-software/exagent/tree/main/integrations/kino_exagent#connect-to-a-conversation-in-a-cluster)
 
 ExAgentAsh builds tools for selected public Ash actions. It derives the input schema from
 arguments and accepted attributes. Supply the authenticated actor and tenant

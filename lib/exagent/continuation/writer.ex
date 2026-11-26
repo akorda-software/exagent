@@ -452,6 +452,22 @@ defmodule ExAgent.Continuation.Writer do
   def finish(pid, state, output), do: call(pid, {:finish, state, output})
 
   def guardrail_failed(pid, run, verdict), do: call(pid, {:guardrail_failed, run, verdict})
+
+  def fail_turn(_, reason) when reason in [:cancelled, :superseded], do: :ok
+  def fail_turn(_, {:continuation_checkpoint_failed, _}), do: :ok
+
+  def fail_turn(
+        %{
+          continuation: pid,
+          settle_failed_turn?: true,
+          parent_run_id: nil
+        } = run,
+        reason
+      )
+      when is_pid(pid),
+      do: if(Lease.failure?(reason), do: :ok, else: call(pid, {:fail_turn, run}))
+
+  def fail_turn(_, _), do: :ok
   def failed(pid), do: call(pid, :failed)
 
   # Only call from a request gate that refused before begin_effect.
@@ -934,7 +950,7 @@ defmodule ExAgent.Continuation.Writer do
           "execution" => %{"state" => "failed"},
           "snapshot" => %{"message_history" => history} = snapshot
         } ->
-          {:guardrail_failed, history, snapshot["accepted_rows"] || []}
+          {:failed_turn, history, snapshot["accepted_rows"] || []}
 
         %{"snapshot" => %{"accepted_rows" => [_ | _] = rows, "message_history" => history}} ->
           {history, rows}
@@ -1306,6 +1322,29 @@ defmodule ExAgent.Continuation.Writer do
   def handle_call({:saved, run_id, id}, _, s) do
     node = Frame.node(s.record["execution"]["progress"]["runtime"], run_id)
     {:reply, saved_outcome(s.record, node, id), s}
+  end
+
+  def handle_call({:fail_turn, run}, {owner, _}, %{owner: owner} = s) do
+    case s.record do
+      %{"execution" => %{"state" => "claimed", "effects" => effects} = execution}
+      when map_size(effects) > 0 ->
+        if Record.unresolved?(execution) or ExAgent.Continuation.Deferral.count(execution) != 0 or
+             s.checkpoint.pending do
+          {:reply, :ok, s}
+        else
+          with {:ok, progress} <- frame_progress(s, run, "finish") do
+            {reply, next} =
+              close_failed_turn(s, run, Map.put(progress, "turn_failure", "settled"))
+
+            {:reply, reply, next}
+          else
+            {:error, _} -> {:reply, :ok, s}
+          end
+        end
+
+      _ ->
+        {:reply, :ok, s}
+    end
   end
 
   def handle_call(_, _, %{checkpoint: %{pending: pending}} = s) when not is_nil(pending),
@@ -1884,7 +1923,8 @@ defmodule ExAgent.Continuation.Writer do
 
     with {:ok, scope} <- ExecutionScope.export_tree(s.scope) do
       frame = frame |> Map.put("cursor", "finish") |> Frame.with_scope(scope)
-      {reply, s} = close_guardrail(s, run, %{progress | "runtime" => frame}, terminal)
+      progress = Map.put(%{progress | "runtime" => frame}, "guardrail_terminal", terminal)
+      {reply, s} = close_failed_turn(s, run, progress)
       {:reply, reply, s}
     else
       {:error, reason} -> {:reply, {:error, reason}, s}
@@ -1911,7 +1951,7 @@ defmodule ExAgent.Continuation.Writer do
     if terminal && not Record.unresolved?(execution) &&
          ExAgent.Continuation.Deferral.count(execution) == 0 do
       with {:ok, progress} <- frame_progress(s, run, "finish") do
-        {reply, s} = close_guardrail(s, run, progress, terminal)
+        {reply, s} = close_failed_turn(s, run, Map.put(progress, "guardrail_terminal", terminal))
         {:reply, reply, s}
       else
         {:error, reason} -> {:reply, {:error, reason}, s}
@@ -3456,12 +3496,8 @@ defmodule ExAgent.Continuation.Writer do
     end
   end
 
-  defp close_guardrail(s, run, progress, terminal) do
-    progress =
-      progress
-      |> Map.put("guardrail_terminal", terminal)
-      |> Budget.refund(elapsed(s))
-
+  defp close_failed_turn(s, run, progress) do
+    progress = Budget.refund(progress, elapsed(s))
     history = Enum.take(ExAgent.Run.Handoff.messages(run), ExAgent.Run.Handoff.origin_index(run))
     snapshot = capture_snapshot(%{run | messages: history, handoff_history: nil}, s)
     {reply, s} = write(s, "finish", worker(s, %{"snapshot" => snapshot, "progress" => progress}))
@@ -3846,7 +3882,7 @@ defmodule ExAgent.Continuation.Writer do
               AcceptedRows.guarded_definition?(ExAgent.Run.Handoff.agent(run))) do
         true
       else
-        s.config[:snapshot_output_guarded]
+        s.config[:snapshot_output_guarded] || false
       end
 
     rows = accepted_rows(saved, history, run, s.config, terminal, guarded)

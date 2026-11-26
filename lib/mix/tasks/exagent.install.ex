@@ -7,6 +7,16 @@ if Code.ensure_loaded?(Igniter) do
     Install ExAgent conversation infrastructure in a Phoenix application.
 
     **Stability — Stable.**
+
+        mix exagent.install --yes
+
+    Pass `--yes` when applying changes from a shell without a TTY.
+    Pass `--dry-run` to preview the changes.
+
+    - `--repo MODULE` selects the PostgreSQL Ecto Repo.
+    - `--pubsub MODULE` selects the Phoenix PubSub server.
+    - `--table NAME` sets the snapshot table. The default is `exagent_snapshots`.
+    - `--result-store` generates the PostgreSQL tool-result migration.
     """
 
     @impl Mix.Task
@@ -37,6 +47,9 @@ else
     Add the optional Igniter dependency to run `mix exagent.install`.
 
     **Stability — Stable.**
+
+    The installer accepts `--yes`, `--dry-run`, `--repo MODULE`,
+    `--pubsub MODULE`, `--table NAME` and `--result-store`.
     """
 
     @impl true

@@ -47,7 +47,7 @@ defmodule ExAgent.ContinuationToolEffectTest do
     assert {:error, :invalid_effect_retry} =
              Continuation.retry_effect(store, config.id, binding, admin(recovered, "no-risk"))
 
-    assert {:error, :invalid_reconciliation} =
+    assert {:error, :no_reconciler} =
              Continuation.reconcile_tool(
                store,
                config.id,
