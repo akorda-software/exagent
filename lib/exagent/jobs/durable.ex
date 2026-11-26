@@ -354,27 +354,25 @@ if Code.ensure_loaded?(Oban) do
     end
 
     @doc false
-    def export_result_once(h, id, export) do
+    def claim_result_export(h, id) do
       if h.repo.in_transaction?() do
         {:error, {:unsupported, :transactional_delivery}}
       else
-        # Only the collector that receives the committed claim may emit either
-        # signal. Keep it if the callback dies or confirmation is lost.
+        # Only the collector that receives the committed claim may export.
+        # Keep the claim if the callback dies or confirmation is lost.
         case Storage.mark_result_export(h, id, nil, "sending") do
-          {:ok, 1} ->
-            with :ok <- export.(),
-                 {:ok, 1} <- Storage.mark_result_export(h, id, "sending", "dispatched") do
-              :ok
-            else
-              _ -> {:error, :delivery_unconfirmed}
-            end
-
-          {:ok, 0} ->
-            :ok
-
-          {:error, _} = error ->
-            error
+          {:ok, 1} -> {:ok, :claimed}
+          {:ok, 0} -> {:ok, :already_claimed}
+          {:error, _} = error -> error
         end
+      end
+    end
+
+    @doc false
+    def confirm_result_export(h, id) do
+      case Storage.mark_result_export(h, id, "sending", "dispatched") do
+        {:ok, 1} -> :ok
+        _ -> {:error, :delivery_unconfirmed}
       end
     end
 

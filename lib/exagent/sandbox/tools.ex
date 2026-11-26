@@ -49,7 +49,7 @@ defmodule ExAgent.Sandbox.Tools do
         description: "Get a confirmed execution's bounded text and exit status in this scope.",
         parameters_json_schema: ref,
         result_schema: object(Map.put(@receipt, "text", %{"type" => "string"})),
-        call: fn _, %{"operation_id" => id} -> query_result(Sandbox.read(sandbox, id)) end
+        call: fn _, %{"operation_id" => id} -> tool_result(Sandbox.read(sandbox, id)) end
       )
     ]
 
@@ -120,7 +120,7 @@ defmodule ExAgent.Sandbox.Tools do
        when is_binary(run) and is_binary(request) and is_binary(call),
        do: ToolEvidence.effect_id(run, request, call)
 
-  defp operation_id(_), do: "tool-" <> Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
+  defp operation_id(_), do: Sandbox.new_id()
 
   defp execute(sandbox, id, source), do: tool_result(Sandbox.execute(sandbox, id, source))
 
@@ -141,23 +141,20 @@ defmodule ExAgent.Sandbox.Tools do
 
   defp capture(sandbox, model, id) do
     if images?(model),
-      do: query_result(Sandbox.capture(sandbox, id)),
+      do: tool_result(Sandbox.capture(sandbox, id)),
       else: {:tool_error, "The model profile does not accept image tool results."}
   end
 
   defp images?(%_{} = model), do: Model.profile(model).supports_image_tool_results == true
   defp images?(_), do: false
 
-  defp query_result({:unknown, _}),
-    do:
-      {:tool_error,
-       "The execution result is unconfirmed. Ask the host to reconcile this operation."}
-
-  defp query_result(result), do: tool_result(result)
-
   defp tool_result({:ok, %Tool.Content{parts: parts}}), do: {:content, parts}
   defp tool_result({:ok, _} = receipt), do: receipt
-  defp tool_result({:unknown, _} = unknown), do: unknown
+
+  defp tool_result({:error, {tag, _} = reason})
+       when tag in [:operation_exists, :unavailable, :result_unconfirmed],
+       do: {:unknown, reason}
+
   defp tool_result({:error, reason}), do: {:tool_error, error_message(reason)}
 
   defp error_message(:invalid_code), do: "Code must be UTF-8 and fit in 65,536 bytes."

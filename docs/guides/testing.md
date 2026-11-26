@@ -264,9 +264,10 @@ error diagnostics. Add `--include-content` when you need previews or reasons.
 Use safe case and evaluator names, which appear in reports. A detailed report
 can include whatever content remains after cassette redaction.
 
-For programmatic export, use
-`ExAgent.Eval.Report.to_map(report, output_preview: 0, reasons: false)` and
-encode the returned map with `Jason.encode!/1`.
+For programmatic export, use `ExAgent.Eval.Report.to_map(report)` and encode
+the map with `Jason.encode!/1`. Pass `include_content: true` to opt in to
+previews and reasons. Use `:output_preview` and `:reasons` to restrict those
+fields further.
 `ExAgent.Eval.Report.from_map/1` reads both detailed and content-free
 baselines before the application starts.
 
@@ -629,7 +630,8 @@ try do
   {:ok, :duplicate} = Online.offer(queue, {:run, terminal})
 
   receive do
-    {^handler, %{run_id: id, label: label, score: score}} when id == result.run_id ->
+    {^handler, %{run_id: id, projection_version: 1, label: label, score: score}}
+    when id == result.run_id ->
       {label, score}
   after
     2_000 -> raise "evaluation did not finish"
@@ -647,9 +649,15 @@ Use the acknowledgement from the layer that owns the outcome.
 |---|---|
 | Run | `{:run, terminal}` after `ExAgent.run/3`. Convert a stream's `{:result, result}` to `{:ok, result}`. |
 | Server | `{:server, terminal}` after a confirmed chat reply, or `{:server, event}` from a scoped terminal event with confirmed persistence. |
-| Session | `{:session, reply, terminal}` after `take_turn/4` confirms the host's turn. For `complete_turn/5`, pass `{:continuation, reference}` in place of the terminal. |
+| Session | `{:session, reply}` with the native result of `Session.chat/4`. Use `{:session, reply, terminal}` when `Session.take_turn/4` separately confirms the host's turn. For `Session.complete_turn/5`, use `{:continuation, reference}` as the terminal. |
 | C7 | Set `store: scoped_store` on the queue and pass `{:continuation, reference}`. The worker reads the exact ID, run and revision and requires a terminal with settled effects. |
 
+Use the same value for the queue's `:scope` and the runtime's `:namespace`
+when passing events or reading the runtime's scoped Store. For a native
+Session or Server result, the host binds the reply to the originating scope.
+A confirmed queued cancellation with a reserved run ID has status
+`:cancelled_before_start`. A confirmed cancellation of an active run has
+status `:cancelled` and requires the matching partial or a settled C7 record.
 An unconfirmed write, a pause or a lost reply does not authorize grading.
 After a successful snapshot checkpoint retry, the host can offer the original
 terminal held in `CheckpointError.result`. The C7 worker never invokes resume.
@@ -701,9 +709,18 @@ span IDs when available. For a provider completion ID
 the host has authorized for export, pass `:response_id`. The result contains
 the evaluator and version, score or error, safe tool evidence and grading usage.
 
-The callback must return `:ok` to acknowledge dispatch. Adapt the transport's
-reply inside the callback. An error or any other return emits a discard with
-reason `:delivery_unconfirmed`. The grade's telemetry can still be present.
+Adapt the transport's reply to `:ok` when dispatch is confirmed. The queue
+emits `[:exagent, :eval, :online, :delivery]` with the same evaluation `:id`
+as the result. Its status is `:dispatched` after acknowledgement, or
+`:delivery_unconfirmed` on an error, timeout or other callback return.
+`:discard` describes a sample shed before evaluation. Queues without an
+OTLP callback produce no delivery event.
+
+Telemetry uses `projection_version: 1` and the LogRecord uses the integer
+attribute `exagent.evaluation.projection_version`. The separate
+`evaluator_version` identifies the host's evaluator. Delivery and discard
+have a `count: 1` measurement. Results also include grading duration and
+system time in native units. See `ExAgent.Telemetry` for metadata fields.
 [GenAI event specification](https://github.com/open-telemetry/semantic-conventions-genai/blob/371eb36a5258cfef7d80328755d5ef65251c2145/docs/gen-ai/gen-ai-events.md#event-gen_aievaluationresult)
 
 ### Deliver grading with Jobs.Durable
@@ -736,9 +753,9 @@ export even across restarts or competing queues.
 The job records `result_export = 'dispatched'` after telemetry and an
 optional exporter acknowledgement of `:ok`. A failure or interruption can
 leave the job in `sending` with telemetry or OTLP incomplete. The durable claim prevents
-automatic replay. The host's exporter owns Collector acceptance. Failures
-before a settled grade or during export emit an online discard with reason
-`:job_failed` or `:delivery_unconfirmed`.
+automatic replay. The host's exporter owns Collector acceptance. A job that
+cannot confirm a grade can emit a discard. An unconfirmed dispatch after
+grading emits a delivery event and keeps its reservation.
 
 See [Supported features and limits](support.md) for the supported configurations.
 

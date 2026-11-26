@@ -419,8 +419,15 @@ conciliar el mismo ID para certificar un efecto incierto. Las operaciones
 de ejecución y admisión no ofrecen un segundo intento. El adaptador local
 retiene resultados en memoria con caducidad y límite de registros.
 La reserva rechaza el mismo ID mientras el adaptador conserve su registro.
-El host genera un ID nuevo por operación. Destrucción, expulsión, caducidad
-o reinicio pueden liberar el ID local.
+El host obtiene un ID nuevo por operación con `Sandbox.new_id/0`.
+La fachada distingue `{:operation_exists, id}`, `{:unavailable, id}` en
+lecturas y `{:result_unconfirmed, id}`. Las tools convierten esos errores
+en `{:unknown, reason}`. Destrucción, expulsión, caducidad o reinicio
+pueden liberar el ID local.
+
+El backend recibe la cuota `:cpu_millicores`. La huella v1 de la política
+conserva la clave original en su JSON canónico. Los bindings anteriores
+validan la misma configuración y el mismo ID de efecto.
 [Guía de aislamiento](../guides/tools-and-output.md#run-code-in-an-isolated-sandbox)
 
 **Responsabilidad.** Definir las herramientas que el modelo puede invocar (esquema JSON, validación
@@ -1715,9 +1722,13 @@ tn, fn, tpr, tnr, balanced_accuracy, tpr_interval, tnr_interval, abstained, grad
 unscored, disagreements, method}}` o `{:error, {:unknown_evaluator, _} | {:unknown_labels, _}}`.
 
 *Evaluación muestreada.* `Eval.Online` recibe un terminal confirmado del host.
-Run y Server ofrecen el resultado. Session añade el acuse de su turno. Para
-C7, el worker coteja ID, run y revisión con el Store del ámbito y exige
-un cierre sin efectos abiertos. La evaluación solo lee ese registro.
+Run, Server y `Session.chat/4` ofrecen el resultado nativo. El host de un
+turno gestionado por separado aporta su acuse. Server marca una cancelación
+de cola con `:cancelled_before_start`. Eval requiere su ID reservado y la
+persistencia confirmada. Un run activo requiere el parcial cancelado o
+el registro C7 confirmado. El worker coteja las referencias C7 por ID, run
+y revisión y exige un cierre sin efectos abiertos. Usa el namespace del
+runtime como scope de la cola cuando coteja ambos.
 La admisión local reserva una plaza y la clave de deduplicación en una
 operación ETS. La capacidad incluye la tarea activa. Los recibos recientes
 forman una ventana acotada. La identidad reúne ámbito, run, evaluador y versión.
@@ -1732,11 +1743,13 @@ se resuelve en el worker del host. Una transacción limita la entrega a un
 job abierto por worker y ámbito, también tras reiniciar la cola.
 El resultado confirmado alimenta
 `[:exagent, :eval, :online, :result]` y el LogRecord OTLP
-`gen_ai.evaluation.result`. La correlación conserva solo IDs del span.
+`gen_ai.evaluation.result`. Ambos usan una versión de proyección de ExAgent.
+La correlación conserva solo IDs del span.
 La fila del job confirma una sola reserva de exportación por ID estable.
 La cola que la obtiene emite ambas señales y confirma el despacho local.
-El callback OTLP confirma su transporte con `:ok`. La cola emite
-`:delivery_unconfirmed` ante otros retornos, fallo o interrupción.
+El callback OTLP confirma su transporte con `:ok`. El evento `:delivery`
+comparte el ID del resultado e informa `:dispatched` o
+`:delivery_unconfirmed`. `:discard` describe un descarte previo a evaluar.
 Un fallo intermedio puede dejar una reserva sin despacho completo.
 Una nueva oferta conserva esa reserva y evita repetir el envío.
 
@@ -1769,11 +1782,12 @@ Una nueva oferta conserva esa reserva y evita repetir el envío.
 - La fixture cubre el árbol del run: `run_child`, los pasos de un workflow con `root_options: [fixture: f]` y las runs que `:approve` o el `summarize` de Compaction arrancan con `ExAgent.run/3` (fixture ambiente del proceso, `fixture: nil` la desactiva). Un miss o un `:live_model_denied` en una revisión falla cerrado: el approver no escala y `output_validator` no acepta. El primer miss de un intento es su error aunque un tool lo absorba. Motivo: replay no puede aprobar ni pasar nada que no se grabó.
 - La huella v1 incluye `Model.continuation_binding/1` (estático, sin secretos) y excluye `timeout`. Un fallo determinista con todos los requests correctos se graba y lo decide el gate; no se escribe un request fallido, un intento abortado ni un run con más requests admitidos que los que pasaron por la fixture (`:fixture_bypassed`).
 - `Fixture.open/2` con `:tool_stubs` vincula callbacks por nombre al árbol de ejecución. Se eligen tras validar argumentos y permisos, antes del intent. Una delegación durable exige `:delegate` y ejecuta el hijo del binding de prueba. La política raíz C7 incluye la huella del inventario y de la referencia de política del host. En la reanudación se vuelve a suministrar la fixture.
-- `mix exagent.eval` sale con 2 ante una opción repetida, cassette ausente, ilegible o no escrita, miss anidado o rechazos del guard (`Fixture.denials/0`); con 1 solo por el gate. El informe acota cada `reason` a 2 KiB (`reasons: false` lo omite) y `from_json/1` lee con tablas explícitas, sin átomos previos.
-- `--save` y `--format json` usan `output_preview: 0, reasons: false` por
-  defecto. La consola de texto muestra diagnósticos portables sin razones
-  del evaluador. `--include-content` habilita el informe detallado. La suite
-  aplica sus propios redactores al grabar la cassette.
+- `mix exagent.eval` sale con 2 ante una opción repetida, cassette ausente, ilegible o no escrita, miss anidado o rechazos del guard (`Fixture.denials/0`); con 1 solo por el gate. `Report.from_map/1` lee v1/v2 con tablas explícitas, sin átomos previos.
+- `Report.to_map/2` omite extractos y escribe razones nulas por defecto.
+  `include_content: true` habilita esos campos. El informe acota cada
+  extracto a 1 KiB y cada razón a 2 KiB. La CLI comparte la proyección y
+  la habilita con `--include-content`. La consola sin contenido muestra
+  diagnósticos portables. La suite aplica sus redactores al grabar la cassette.
 - En `tool_called`, si se omitieron partes de la respuesta, la cuenta es una cota inferior y un resultado indecidible es un error de calificación. `:status` empareja las llamadas por ID dentro del lote y cada parte de usuario cierra el lote.
 - Una cobertura desconocida no equivale a cero. Tokens, peticiones y llamadas a herramientas llevan cobertura propia.
 - El uso del grading va en `grading`, fuera de los totales del target. Un evaluador con `:model` que no reporta uso, lanza o agota `:evaluator_timeout` deja su parte desconocida; uno sin `:model` que no reporta nada cuenta como sin uso. `judge/1` reporta cada revisión, también el recordatorio de formato y la fallida, y su agente se llama `"exagent.eval.judge"` en telemetría y trazas.
@@ -2045,6 +2059,30 @@ Reabrir uno exige una entrada en el registro de decisiones.
 - **Alternativas.** Un selector de supresión en la espera mantendría la entrega bajo control de un lector. Las interfaces separadas obligarían a los hosts a adaptar campos comunes.
 - **Impacto y migración.** Configurar `notify: nil` o un destino durable `nil` para recibir el resultado solo por consulta. Los patrones de mapa siguen leyendo los mismos campos. Cambia la vista pública durable. Se conservan la definición de `wait_job`, los registros persistidos y la reserva del aviso.
 - **Evidencia.** `jobs_test.exs` cruza esperas del host y de la tool con un aviso único. `durable_jobs_test.exs` cubre lectura de recibos y reintento de la entrega con PostgreSQL 17.4. El arnés `gen-live` cubre la actividad del aviso en el chat.
+
+### 2026-11-26 — Terminales y entrega de Eval Online (ola 14)
+
+- **Problema.** Session ya devuelve un terminal confirmado que Eval rechazaba. La cola cancelada tiene ID reservado y carece de parcial. HTTP 503 contaba un resultado y un descarte para la misma evaluación.
+- **Decisión.** Admitir el acuse nativo de Session. Server certifica la cancelación previa al arranque en el evento. Emitir `:delivery` con el ID del resultado y estado de despacho. Telemetría y LogRecord llevan la versión de proyección 1.
+- **Alternativas.** Emparejar siempre dos acuses de Session duplicaría trabajo del host. Deducir la fase por ausencia de parcial admitiría una parada incierta. Reutilizar el descarte contabilizaría mal las evaluaciones.
+- **Impacto y migración.** Usar namespace y scope iguales en lecturas que los cotejan. Leer el nuevo estado `:cancelled_before_start` y observar `:delivery` para fallos OTLP. Los registros y la reserva de exportación conservan su formato. Eval sigue cotejando las referencias C7 exactas.
+- **Evidencia.** `eval_online_test.exs` cubre Session, cola, HTTP 200/503, plazo y versión. `eval_online_durable_test.exs` verifica el marcador y una sola entrega ante reinicio o pérdida de acuse.
+
+### 2026-11-26 — Contenido explícito en informes Eval (ola 14)
+
+- **Problema.** El códec incluía extractos y razones que la CLI ocultaba. Los alias de candidata hablaban de JSON y recibían mapas.
+- **Decisión.** Aplicar `include_content: true` en `Report.to_map/2` y compartirlo con `--include-content`. Retirar los alias.
+- **Alternativa.** Mantener defaults distintos deja el contenido expuesto en exportadores programáticos. Los alias duplican el contrato de mapa.
+- **Impacto y migración.** Los escritores que necesitan contenido lo habilitan. Usar `to_map/2` y `from_map/1` con Jason en la frontera de archivo. Los formatos v1 y v2 siguen siendo legibles.
+- **Evidencia.** Las pruebas de codec y CLI verifican contenido por defecto y opt-in, lectura en una VM limpia y baselines v1/v2.
+
+### 2026-11-26 — Cuota y acuses públicos de Sandbox (ola 14)
+
+- **Problema.** `:cpu_millis` nombraba tiempo donde se medía capacidad. El host debía fabricar IDs. La reserva existente se confundía con un resultado incierto.
+- **Decisión.** Usar `:cpu_millicores` y generar IDs con `Sandbox.new_id/0`. La fachada devuelve errores etiquetados para reserva existente, lectura indisponible y resultado incierto. La tool conserva la razón en `{:unknown, reason}`.
+- **Alternativas.** Aceptar ambas grafías deja dos claves para una cuota. Confirmar una reserva duplicada como fallo definitivo impediría conciliar un efecto previo.
+- **Impacto y migración.** Renombrar la clave en configuración y backends. Cotejar los nuevos tags al consultar el ID original. La huella de política C7 conserva su clave canónica y el ID de efecto sigue compartido.
+- **Evidencia.** `sandbox_test.exs` cubre los acuses, el ID, una huella fija de candidata y la conciliación sin replay. La suite Docker coteja la cuota de milinúcleos en cgroup v2.
 
 ### 2026-11-25 — Descriptores de lectura PostgreSQL v3 (adopción ola 13)
 

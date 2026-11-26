@@ -2,10 +2,12 @@ defmodule ExAgent.Eval.Online.Export do
   @moduledoc false
 
   @event_name "gen_ai.evaluation.result"
+  @projection_version 1
 
-  def result(sample, evaluator, version, id, grade, duration, export) do
-    event = %{
+  def project(sample, evaluator, version, id, grade) do
+    %{
       event_name: @event_name,
+      projection_version: @projection_version,
       id: id,
       evaluator: evaluator.name,
       evaluator_version: version,
@@ -22,17 +24,41 @@ defmodule ExAgent.Eval.Online.Export do
       error: grade["error"],
       grading: grade["grading"]
     }
+  end
 
+  def result(event, duration) do
     measurements = %{count: 1, duration: duration, system_time: System.system_time()}
     ExAgent.Telemetry.execute([:eval, :online, :result], measurements, event)
+  end
 
-    if is_nil(export) or export.(otlp(event)) == :ok,
-      do: :ok,
-      else: {:error, :delivery_unconfirmed}
+  def dispatch(_event, nil), do: :ok
+
+  def dispatch(event, export) do
+    export.(otlp(event))
+  catch
+    _, _ -> {:error, :delivery_unconfirmed}
+  end
+
+  def delivery(event, status) do
+    metadata =
+      event
+      |> Map.take([
+        :projection_version,
+        :id,
+        :evaluator,
+        :evaluator_version,
+        :scope,
+        :run_id,
+        :source
+      ])
+      |> Map.put(:status, status)
+
+    ExAgent.Telemetry.execute([:eval, :online, :delivery], %{count: 1}, metadata)
   end
 
   def discard(sample, evaluator, version, reason) do
     ExAgent.Telemetry.execute([:eval, :online, :discard], %{count: 1}, %{
+      projection_version: @projection_version,
       scope: sample["scope"],
       run_id: sample["run_id"],
       source: sample["source"],
@@ -53,6 +79,7 @@ defmodule ExAgent.Eval.Online.Export do
       "error.type" => event.error,
       "exagent.evaluation.id" => event.id,
       "exagent.evaluation.version" => event.evaluator_version,
+      "exagent.evaluation.projection_version" => event.projection_version,
       "exagent.evaluation.source" => event.source,
       "exagent.run_id" => event.run_id,
       "exagent.run_status" => event.run_status,

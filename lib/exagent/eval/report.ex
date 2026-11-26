@@ -89,11 +89,13 @@ defmodule ExAgent.Eval.Report do
   turn metadata and clears interrupted request and tool-call subtotals,
   whose partial coverage v1 cannot express. Reviewer credentials and turn
   transcripts stay outside this representation.
-  Options: `:output_preview`, the bytes of each output kept (0 to 1024, default
-  1024; `0` omits the field), and `:reasons` (default `true`), which keeps each
-  score's reason up to 2,048 bytes; `false` writes `null`. Judge reasons quote
-  the reviewer's reasoning, so pass `output_preview: 0, reasons: false` for a
-  report without model content.
+
+  By default, the map omits output previews and writes score reasons as
+  `null`. Pass `include_content: true` to include both, as with the Eval
+  CLI's `--include-content`. With content enabled, `:output_preview` sets
+  the byte limit per output (0 to 1,024, default 1,024). A limit of zero
+  omits the field. `reasons: false` writes `null` in place of score reasons,
+  which otherwise keep up to 2,048 bytes and can quote a reviewer's reasoning.
   """
   @spec to_map(%__MODULE__{}, keyword()) :: {:ok, map()} | {:error, :invalid_report}
   defdelegate to_map(report, opts \\ []), to: ExAgent.Eval.ReportJSON
@@ -107,12 +109,6 @@ defmodule ExAgent.Eval.Report do
   @spec from_map(term()) ::
           {:ok, %__MODULE__{}} | {:error, :invalid_report | {:unsupported_report_version, term()}}
   defdelegate from_map(map), to: ExAgent.Eval.ReportJSON
-
-  @doc "Compatibility spelling of `to_map/2` for existing report writers."
-  defdelegate to_json(report, opts \\ []), to: ExAgent.Eval.ReportJSON, as: :to_map
-
-  @doc "Compatibility spelling of `from_map/1` for existing report readers."
-  defdelegate from_json(map), to: ExAgent.Eval.ReportJSON, as: :from_map
 
   @doc false
   def describe(report, cases, evaluators, fixtures) do

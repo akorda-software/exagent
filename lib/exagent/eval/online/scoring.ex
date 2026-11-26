@@ -10,6 +10,7 @@ defmodule ExAgent.Eval.Online.Scoring do
     "succeeded" => :succeeded,
     "failed" => :failed,
     "cancelled" => :cancelled,
+    "cancelled_before_start" => :cancelled_before_start,
     "denied" => :denied,
     "expired" => :expired
   }

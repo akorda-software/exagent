@@ -6,8 +6,9 @@ defmodule ExAgent.Sandbox.Backend do
   `create/3` before running any code. `execute/3` consumes that reservation
   at most once. While the backend retains the operation record, a repeated
   reservation returns `{:error, :operation_exists}`. Dispatch requires a
-  confirmed, unused reservation. Hosts allocate a fresh ID for each operation
-  and reconcile uncertain outcomes by reading the original ID.
+  confirmed, unused reservation. Hosts allocate a fresh ID with
+  `ExAgent.Sandbox.new_id/0` and reconcile uncertain outcomes by reading
+  the original ID.
 
   Enforce the policy in the isolated environment. Return a confirmed receipt
   under the same operation ID only after execution has stopped. Keep bounded
@@ -18,13 +19,16 @@ defmodule ExAgent.Sandbox.Backend do
   A mutating callback that loses its acknowledgement returns
   `{:unknown, :result_unconfirmed}`. Use `{:error, reason}` on execution only
   for a confirmed refusal before dispatch. Timeout and output exhaustion with
-  confirmed termination are receipts.
+  confirmed termination are receipts. Read and capture callbacks return
+  `{:error, :unavailable}` for an unavailable read. Return
+  `{:unknown, :result_unconfirmed}` when a retained operation has an
+  uncertain outcome.
   """
 
   @type operation :: %{scope: String.t(), id: String.t()}
   @type mount :: {source :: String.t(), destination :: String.t()}
   @type limits :: %{
-          cpu_millis: pos_integer(),
+          cpu_millicores: pos_integer(),
           memory_bytes: pos_integer(),
           time_ms: pos_integer(),
           processes: pos_integer(),

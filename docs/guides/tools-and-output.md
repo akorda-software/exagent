@@ -269,6 +269,12 @@ and limits. Advance the identity version if the adapter's image, target or
 trusted configuration changes.
 
 An uncertain operation is unavailable to `Continuation.retry_effect/4`.
+An existing reservation returns `{:error, {:operation_exists, id}}`.
+A read without a usable response returns `{:error, {:unavailable, id}}`.
+An unconfirmed mutation or retained uncertain result returns
+`{:error, {:result_unconfirmed, id}}`. Generated tools translate these
+tagged errors to `{:unknown, reason}`.
+
 For an uncertain `sandbox_execute` in a Frame 3 run, obtain its
 `effect_id` from `Continuation.get/2` and look up
 `Sandbox.read(sandbox, effect_id)` in the original scope. Remove the
@@ -289,13 +295,14 @@ bytes. A custom `ExAgent.Sandbox.Backend` runs the program in its own
 isolated environment and reserves each operation before dispatch. The
 reservation allows one execution while the backend retains the record.
 The local adapter can accept an ID again after destruction, eviction,
-expiry or restart. Use a fresh ID for each host call to `Sandbox.execute/3`.
-Generated tools already assign operation IDs.
+expiry or restart. Use `Sandbox.new_id/0` to allocate a fresh ID for each
+host call to `Sandbox.execute/3`. Generated tools assign operation IDs.
 
 Docker runs the program under a non-root UID with dropped capabilities,
 `no-new-privileges`, `--network none`, a read-only root and explicit
-read-only binds. Docker cgroups limit CPU rate, combined memory and swap,
-and processes. Scratch space is a sized tmpfs. The guest runner limits wall
+read-only binds. Docker cgroups limit CPU rate (`:cpu_millicores`),
+combined memory and swap, and processes. Scratch space is a sized tmpfs.
+The guest runner limits wall
 time and output. A separate host byte cap and deadline cover the Docker CLI
 including diagnostics. Container logs are disabled. The runner uses a
 fixed regular-file capture path and checks its byte length. The tool checks

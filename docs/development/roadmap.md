@@ -20,6 +20,14 @@ El roadmap v2 (R0–R9, con sus recibos) está archivado en
   Las pruebas cubren ID de proveedor repetido, revisión, traspasos, Eval y
   restauración 2.3.0.
   [Migración](../guides/migration.md#correlate-tool-invocations)
+- **Contratos de Eval y Sandbox (ola 14, puntos 7, 9–11).** Eval admite el
+  terminal nativo de Session y la cancelación de cola con ID reservado.
+  La entrega OTLP y el resultado comparten ID y versión de proyección.
+  Los informes de mapa y la CLI requieren opt-in de contenido. Sandbox
+  usa milinúcleos y errores etiquetados con huella C7 estable.
+  Regresiones en `eval_online_test.exs`, `eval_online_durable_test.exs`,
+  `eval_fixture_test.exs` y `sandbox_test.exs`. Sigue pendiente un
+  Collector real.
 
 - **Cuarto ensayo de adopción (ola 13).** El Store identifica un descriptor
   inline ante un cuerpo segmentado. El procedimiento comprueba escritura

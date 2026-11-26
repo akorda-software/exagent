@@ -7,7 +7,7 @@ defmodule ExAgent.Eval.Online.Sample do
   alias ExAgent.Tool.Identity
 
   @sources ~w(run server session continuation)
-  @statuses ~w(succeeded failed cancelled denied expired)
+  @statuses ~w(succeeded failed cancelled cancelled_before_start denied expired)
   @tool_statuses ~w(succeeded tool_error validation_error denied failed not_executed unknown deferred)
   @tool_limit 64
   @fields ~w(input output expected transcript)
@@ -16,6 +16,8 @@ defmodule ExAgent.Eval.Online.Sample do
 
   def terminal({:server, %Event{} = event}, scope), do: from_event(event, scope)
   def terminal({:server, outcome}, _scope), do: from_result(outcome, "server")
+
+  def terminal({:session, outcome}, _scope), do: from_result(outcome, "session")
 
   def terminal({:session, {:ok, _shared, _next}, {:continuation, ref}}, scope),
     do: pending(ref, scope, "session")
@@ -66,12 +68,16 @@ defmodule ExAgent.Eval.Online.Sample do
       {:run_failed, %{status: :confirmed, mode: mode}} when mode in [:disabled, :snapshot] ->
         known(id, "failed", "server")
 
-      # Queued requests can be cancelled without ever having started.
-      {:server_request_cancelled, %{status: :confirmed, mode: mode}}
-      when mode in [:disabled, :snapshot] ->
-        case value(payload, :partial) do
-          %{status: :cancelled, run_id: ^id} -> known(id, "cancelled", "server")
-          _ -> {:error, :unconfirmed_terminal}
+      {:server_request_cancelled, %{status: :confirmed, mode: mode}} ->
+        case {value(payload, :status), value(payload, :partial)} do
+          {:cancelled_before_start, nil} when mode in [:disabled, :snapshot, :atomic] ->
+            known(id, "cancelled_before_start", "server")
+
+          {nil, %{status: :cancelled, run_id: ^id}} when mode in [:disabled, :snapshot] ->
+            known(id, "cancelled", "server")
+
+          _ ->
+            {:error, :unconfirmed_terminal}
         end
 
       _ ->

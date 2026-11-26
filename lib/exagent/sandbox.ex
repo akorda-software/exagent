@@ -27,9 +27,20 @@ defmodule ExAgent.Sandbox do
             target_hash: String.t()
           }
 
+  @type operation_id :: String.t()
+  @type operation_error ::
+          :invalid_operation_id
+          | :invalid_code
+          | :invalid_mount
+          | :unavailable
+          | :busy
+          | :not_found
+          | :capture_unavailable
+          | {:operation_exists | :unavailable | :result_unconfirmed, operation_id()}
+
   @max_code_bytes 65_536
   @limits [
-    cpu_millis: {500, 10..4_000},
+    cpu_millicores: {500, 10..4_000},
     memory_bytes: {134_217_728, 16_777_216..4_294_967_296},
     time_ms: {10_000, 10..900_000},
     processes: {32, 2..256},
@@ -50,7 +61,7 @@ defmodule ExAgent.Sandbox do
 
   `:limits` is a keyword list. Defaults are 500 CPU millicores, 128 MiB of
   memory, 10,000 ms, 32 processes, 16 KiB of text, 256 KiB per capture and
-  16 MiB of scratch space. The keys are `:cpu_millis`, `:memory_bytes`,
+  16 MiB of scratch space. The keys are `:cpu_millicores`, `:memory_bytes`,
   `:time_ms`, `:processes`, `:output_bytes`, `:capture_bytes` and
   `:scratch_bytes`.
   """
@@ -85,7 +96,11 @@ defmodule ExAgent.Sandbox do
       )
     end
 
-    policy = %{mounts: mounts, network: :none, limits: Map.new(limits)}
+    limits = Map.new(limits)
+    policy = %{mounts: mounts, network: :none, limits: limits}
+
+    # Persisted Sandbox bindings use the original JSON key in their policy hash.
+    {cpu, canonical_limits} = Map.pop!(limits, :cpu_millicores)
 
     {:ok, hash} =
       Record.digest([
@@ -93,7 +108,7 @@ defmodule ExAgent.Sandbox do
         scope,
         Atom.to_string(module),
         Enum.map(mounts, &Tuple.to_list/1),
-        policy.limits,
+        Map.put(canonical_limits, :cpu_millis, cpu),
         "none"
       ])
 
@@ -117,19 +132,22 @@ defmodule ExAgent.Sandbox do
   @spec tools(t(), keyword()) :: [Tool.t()]
   def tools(%__MODULE__{} = sandbox, opts \\ []), do: Tools.build(sandbox, opts)
 
+  @doc "Generate a fresh operation ID for a host call to `execute/3`."
+  @spec new_id() :: operation_id()
+  def new_id, do: "tool-" <> Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
+
   @doc """
   Execute approved code under a single operation ID. This host entry point
-  assumes the caller has already authorized both scope and code. IDs have
-  the form `tool-` followed by 64 lowercase hex digits. Assign a fresh ID
-  to each operation. The local backend accepts a previously used ID after
-  destruction, eviction, expiry or restart removes its record. A continuation
-  supplies its existing effect ID for the first dispatch. Use `read/2`
-  with the original ID to reconcile uncertainty.
+  assumes the caller has authorized both scope and code. Use `new_id/0` for
+  each operation. A continuation supplies its effect ID for the first dispatch.
+
+  `{:error, {:operation_exists, id}}` reports an existing reservation.
+  `{:error, {:result_unconfirmed, id}}` means the backend could not confirm
+  a mutation or its receipt. Reconcile both by reading the original ID.
+  Local records can disappear on destruction, eviction, expiry or restart.
   """
-  @spec execute(t(), String.t(), String.t()) ::
-          {:ok, Backend.receipt()}
-          | {:error, atom()}
-          | {:unknown, {:result_unconfirmed, String.t()}}
+  @spec execute(t(), operation_id(), String.t()) ::
+          {:ok, Backend.receipt()} | {:error, operation_error()}
   def execute(%__MODULE__{} = sandbox, id, code) do
     with {:ok, operation} <- operation(sandbox, id),
          :ok <- check_code(code),
@@ -146,12 +164,13 @@ defmodule ExAgent.Sandbox do
 
   @doc """
   Read a confirmed execution receipt and its bounded transcript in this scope.
-  The JSON receipt is the returned map with `"text"` removed. Reads do not
-  start execution. `{:unknown, {:result_unconfirmed, id}}` and missing records
-  leave reconciliation open.
+  The JSON receipt is the returned map with `"text"` removed.
+  `{:error, {:unavailable, id}}` means the read could not obtain a valid
+  response. `{:error, {:result_unconfirmed, id}}` reports a retained operation
+  with an uncertain outcome. Either error or a missing record leaves
+  reconciliation open.
   """
-  @spec read(t(), String.t()) ::
-          {:ok, map()} | {:error, atom()} | {:unknown, {:result_unconfirmed, String.t()}}
+  @spec read(t(), operation_id()) :: {:ok, map()} | {:error, operation_error()}
   def read(%__MODULE__{} = sandbox, id) do
     with {:ok, operation} <- operation(sandbox, id) do
       case access(sandbox, :read, [operation]) do
@@ -159,7 +178,7 @@ defmodule ExAgent.Sandbox do
           if valid_receipt?(receipt, id) and bounded_text?(text, sandbox) do
             {:ok, Map.put(receipt, "text", :binary.copy(text))}
           else
-            unconfirmed(id)
+            {:error, {:unavailable, id}}
           end
 
         other ->
@@ -168,9 +187,11 @@ defmodule ExAgent.Sandbox do
     end
   end
 
-  @doc "Read one bounded, typed PNG, JPEG or WebP capture in this scope."
-  @spec capture(t(), String.t()) ::
-          {:ok, Content.t()} | {:error, atom()} | {:unknown, {:result_unconfirmed, String.t()}}
+  @doc """
+  Read one bounded, typed PNG, JPEG or WebP capture in this scope.
+  Uses the same read acknowledgements as `read/2`.
+  """
+  @spec capture(t(), operation_id()) :: {:ok, Content.t()} | {:error, operation_error()}
   def capture(%__MODULE__{} = sandbox, id) do
     with {:ok, operation} <- operation(sandbox, id) do
       case access(sandbox, :capture, [operation]) do
@@ -183,9 +204,11 @@ defmodule ExAgent.Sandbox do
     end
   end
 
-  @doc "Release an operation and its retained data as the authorized host."
-  @spec destroy(t(), String.t()) ::
-          :ok | {:error, atom()} | {:unknown, {:result_unconfirmed, String.t()}}
+  @doc """
+  Release an operation and its retained data as the authorized host.
+  A lost acknowledgement returns `{:error, {:result_unconfirmed, id}}`.
+  """
+  @spec destroy(t(), operation_id()) :: :ok | {:error, operation_error()}
   def destroy(%__MODULE__{} = sandbox, id) do
     with {:ok, operation} <- operation(sandbox, id),
          do: mutate(sandbox, :destroy, operation)
@@ -280,6 +303,9 @@ defmodule ExAgent.Sandbox do
       {:ok, _} = receipt when verb == :execute ->
         receipt
 
+      {:error, :operation_exists} when verb == :create ->
+        {:error, {:operation_exists, operation.id}}
+
       {:error, reason} when reason in [:busy, :unavailable, :not_found, :invalid_mount] ->
         {:error, reason}
 
@@ -288,17 +314,19 @@ defmodule ExAgent.Sandbox do
     end
   end
 
+  defp read_error({:unknown, :result_unconfirmed}, id), do: unconfirmed(id)
+
   defp read_error({:error, reason}, _id)
-       when reason in [:busy, :unavailable, :not_found, :invalid_mount, :capture_unavailable],
+       when reason in [:busy, :not_found, :invalid_mount, :capture_unavailable],
        do: {:error, reason}
 
-  defp read_error(_, id), do: unconfirmed(id)
+  defp read_error(_, id), do: {:error, {:unavailable, id}}
 
-  defp unconfirmed(id), do: {:unknown, {:result_unconfirmed, id}}
+  defp unconfirmed(id), do: {:error, {:result_unconfirmed, id}}
 
   defp access(%{backend: {module, config}}, verb, args) do
     apply(module, verb, [config | args])
   catch
-    _, _ -> {:unknown, :result_unconfirmed}
+    _, _ -> :backend_call_failed
   end
 end

@@ -1901,7 +1901,11 @@ defmodule ExAgent.Server do
   defp cancel_superseded(state), do: cancel_queue(state, :superseded) |> stopped(:superseded)
 
   defp cancel_queue(state, reason) do
-    payload = Map.put(Event.error_payload(reason), :persistence, persistence(state))
+    payload =
+      Map.merge(Event.error_payload(reason), %{
+        status: :cancelled_before_start,
+        persistence: persistence(state)
+      })
 
     Enum.reduce(
       :queue.to_list(state.pending),

@@ -2,6 +2,7 @@ defmodule ExAgent.SandboxTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.{Continuation, Event, Jobs, Message, Permissions, Sandbox, Store, Tool}
+  alias ExAgent.Continuation.ToolEvidence
   alias ExAgent.Coordination.{Composition, Flow}
   alias ExAgent.Message.Part
   alias ExAgent.Models.Test, as: TestModel
@@ -124,6 +125,7 @@ defmodule ExAgent.SandboxTest do
           [mounts: [{"/x", "/tmp"}]],
           [mounts: mounts ++ mounts],
           [mounts: [{"/private,path", "/inputs/data"}]],
+          [limits: [cpu_millis: 500]],
           [limits: [output_bytes: 0]],
           [limits: [time_ms: 100, time_ms: 200]]
         ] do
@@ -134,6 +136,31 @@ defmodule ExAgent.SandboxTest do
              Sandbox.execute(sandbox, id("a"), String.duplicate("é", 32_769))
 
     refute_received {:execution, _, _, _}
+  end
+
+  test "host operation IDs and millicore limits keep the original C7 policy hash" do
+    backend = fake(self())
+
+    sandbox =
+      sandbox(backend,
+        mounts: [{"/private/dataset", "/inputs/data"}],
+        limits: [cpu_millicores: 750]
+      )
+
+    [execute | _] = Sandbox.tools(sandbox)
+
+    assert execute.execution_binding["target_hash"] ==
+             "7812d744997516565ad4d34cda43790b142ebd80b4ba42944003eae6677821d8"
+
+    id = Sandbox.new_id()
+    assert id =~ ~r/\Atool-[0-9a-f]{64}\z/
+    refute Sandbox.new_id() == id
+    assert {:ok, %{"operation_id" => ^id}} = Sandbox.execute(sandbox, id, "host code")
+
+    assert_receive {:execution, %{id: ^id}, "host code",
+                    %{limits: %{cpu_millicores: 750} = limits}}
+
+    refute Map.has_key?(limits, :cpu_millis)
   end
 
   test "denial precedes execution and a streamed approval edit is the only code sent" do
@@ -169,7 +196,7 @@ defmodule ExAgent.SandboxTest do
     refute inspect(exported) =~ "reviewed-code"
 
     assert {:ok, %{"text" => "code", "operation_id" => ^id}} = Sandbox.read(sandbox, id)
-    assert {:unknown, {:result_unconfirmed, ^id}} = Sandbox.execute(sandbox, id, "duplicate")
+    assert {:error, {:operation_exists, ^id}} = Sandbox.execute(sandbox, id, "duplicate")
     refute_received {:execution, _, _, _}
   end
 
@@ -241,7 +268,7 @@ defmodule ExAgent.SandboxTest do
     id = id("a")
     {:ok, caller} = Task.start(fn -> Sandbox.execute(sandbox, id, "work") end)
     assert_receive {:running, worker, ^id}
-    assert {:unknown, {:result_unconfirmed, ^id}} = Sandbox.execute(sandbox, id, "again")
+    assert {:error, {:operation_exists, ^id}} = Sandbox.execute(sandbox, id, "again")
     assert {:error, :busy} = Sandbox.execute(sandbox, id("b"), "other")
     assert {:error, :busy} = Sandbox.destroy(sandbox, id)
     Process.exit(caller, :kill)
@@ -268,8 +295,38 @@ defmodule ExAgent.SandboxTest do
   test "an ack with another operation ID is uncertain even if the sandbox ran" do
     sandbox = sandbox(nil, backend: {WrongReceipt, fake(self())})
     id = id("a")
-    assert {:unknown, {:result_unconfirmed, ^id}} = Sandbox.execute(sandbox, id, "once")
+    assert {:error, {:result_unconfirmed, ^id}} = Sandbox.execute(sandbox, id, "once")
     assert {:ok, %{"operation_id" => ^id}} = Sandbox.read(sandbox, id)
+  end
+
+  test "tools preserve uncertainty tags for existing reservations and unavailable reads" do
+    sandbox = sandbox(fake(self()))
+    [execute, _read] = Sandbox.tools(sandbox)
+    ctx = %{run_id: "run", model_request_id: "request", tool_call_id: "call"}
+    id = ToolEvidence.effect_id("run", "request", "call")
+    assert {:ok, %{"operation_id" => ^id}} = Sandbox.execute(sandbox, id, "once")
+    assert_receive {:execution, %{id: ^id}, "once", _}
+    assert {:unknown, {:operation_exists, ^id}} = execute.call.(ctx, %{"code" => "again"})
+    refute_received {:execution, _, _, _}
+
+    offline = sandbox(:missing_test_sandbox)
+    assert {:error, :unavailable} = Sandbox.execute(offline, id, "never dispatched")
+    assert {:error, {:unavailable, ^id}} = Sandbox.read(offline, id)
+    assert {:error, {:unavailable, ^id}} = Sandbox.capture(offline, id)
+
+    [_, read] = Sandbox.tools(offline)
+    assert {:unknown, {:unavailable, ^id}} = read.call.(ctx, %{"operation_id" => id})
+  end
+
+  test "reads distinguish retained uncertainty from an unavailable backend" do
+    backend = start_supervised!({Memory, run: fn _, _, _ -> {:unknown, :result_unconfirmed} end})
+    sandbox = sandbox(backend)
+    id = Sandbox.new_id()
+
+    assert {:error, {:result_unconfirmed, ^id}} = Sandbox.execute(sandbox, id, "uncertain")
+    assert {:error, {:result_unconfirmed, ^id}} = Sandbox.read(sandbox, id)
+    assert {:error, {:result_unconfirmed, ^id}} = Sandbox.capture(sandbox, id)
+    assert {:error, {:result_unconfirmed, ^id}} = Sandbox.destroy(sandbox, id)
   end
 
   test "formatted OTP status redacts code and results" do
@@ -301,7 +358,7 @@ defmodule ExAgent.SandboxTest do
     assert {:ok, %{continuation: approved}} =
              Continuation.decide(store, request, :approve, host())
 
-    changed = sandbox(backend, backend: {LostReceipt, backend}, limits: [cpu_millis: 750])
+    changed = sandbox(backend, backend: {LostReceipt, backend}, limits: [cpu_millicores: 750])
     different = agent(changed, [call("sandbox_execute", %{"code" => "once"})])
     assert {:error, _} = ExAgent.resume(different, approved, continuation: config)
     refute_received {:execution, _, _, _}

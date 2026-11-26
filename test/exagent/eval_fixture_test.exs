@@ -271,7 +271,7 @@ defmodule ExAgent.EvalFixtureTest do
     assert replay.summary.passed == 3
     refute_received :target
     refute_received :grade
-    {:ok, json} = Report.to_map(replay)
+    {:ok, json} = Report.to_map(replay, include_content: true)
     refute Jason.encode!(json) =~ "private input"
     assert {:ok, loaded} = Report.from_map(json)
     assert loaded.results == replay.results
@@ -881,7 +881,7 @@ defmodule ExAgent.EvalFixtureTest do
   end
 
   @tag :tmp_dir
-  test "a saved report omits reasons on request and loads in a fresh VM", %{tmp_dir: dir} do
+  test "saved report content is opt-in and reports load in a fresh VM", %{tmp_dir: dir} do
     note = Eval.evaluator("note", fn _ -> {false, String.duplicate("é", 3000)} end)
     judge = Eval.judge(model: %Test{label: "fine\nVERDICT: PASS"}, criteria: "correct")
     target = ExAgent.new(model: %Test{label: "x"})
@@ -892,10 +892,23 @@ defmodule ExAgent.EvalFixtureTest do
         fixtures: [dir: dir, mode: :record]
       )
 
-    {:ok, json} = Report.to_map(report)
-    assert Enum.all?(hd(json["results"])["scores"], &(byte_size(&1["reason"] || "") <= 2048))
-    {:ok, private} = Report.to_map(report, reasons: false)
-    assert Enum.all?(hd(private["results"])["scores"], &is_nil(&1["reason"]))
+    assert {:ok, %{"results" => [private]}} = Report.to_map(report)
+    refute Map.has_key?(private, "output_preview")
+    assert Enum.all?(private["scores"], &is_nil(&1["reason"]))
+
+    assert {:ok, %{"results" => [^private]}} =
+             Report.to_map(report, output_preview: 8, reasons: true)
+
+    assert {:ok, %{"results" => [%{"output_preview" => "x", "scores" => scores}]} = json} =
+             Report.to_map(report, include_content: true)
+
+    assert %{"reason" => reason} = Enum.find(scores, &(&1["name"] == "note"))
+    assert byte_size(reason) == 2048
+    assert String.valid?(reason)
+
+    assert {:ok, %{"results" => [^private]}} =
+             Report.to_map(report, include_content: true, output_preview: 0, reasons: false)
+
     path = Path.join(dir, "baseline.json")
     File.write!(path, Jason.encode!(json))
 

@@ -247,9 +247,9 @@ defmodule ExAgent.PublicValuesTest do
 
   test "the report map is a versioned representation" do
     assert {:ok, %{"format" => "exagent.eval_report"} = doc} = Report.to_map(Report.new([]))
-    assert {:ok, %Report{imported: true} = read} = Report.from_map(doc)
-    assert Report.to_json(Report.new([])) == {:ok, doc}
-    assert Report.from_json(doc) == {:ok, read}
+    assert {:ok, %Report{imported: true}} = Report.from_map(doc)
+    refute function_exported?(Report, :to_json, 2)
+    refute function_exported?(Report, :from_json, 1)
     assert {:error, :invalid_report} = Report.from_map(Jason.encode!(doc))
     assert {:error, :invalid_report} = Report.to_map(%{Report.new([]) | suite: self()})
   end

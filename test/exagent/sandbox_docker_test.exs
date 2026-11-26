@@ -25,8 +25,6 @@ defmodule ExAgent.SandboxDockerTest do
     )
   end
 
-  defp id, do: "tool-" <> Base.encode16(:crypto.strong_rand_bytes(32), case: :lower)
-
   defp containers(socket, id) do
     filter = "label=io.exagent.sandbox.operation=" <> id
 
@@ -46,8 +44,8 @@ defmodule ExAgent.SandboxDockerTest do
     File.write!(input, "approved-input")
     File.chmod!(input, 0o444)
 
-    sandbox = sandbox(backend, mounts: [{input, "/inputs/data"}])
-    id = id()
+    sandbox = sandbox(backend, mounts: [{input, "/inputs/data"}], limits: [cpu_millicores: 750])
+    id = Sandbox.new_id()
 
     code = """
     import json, os, socket
@@ -99,7 +97,7 @@ defmodule ExAgent.SandboxDockerTest do
 
     # Read effective cgroup settings from the real guest on cgroup v2 hosts.
     if limits do
-      assert ["50000 100000", "134217728", "0", "32"] = limits
+      assert ["75000 100000", "134217728", "0", "32"] = limits
     end
 
     assert File.read!(input) == "approved-input"
@@ -111,7 +109,7 @@ defmodule ExAgent.SandboxDockerTest do
     socket: socket
   } do
     sandbox = sandbox(backend, limits: [output_bytes: 64])
-    id = id()
+    id = Sandbox.new_id()
     code = "import sys\nprint('stdout', flush=True)\nprint('x' * 50_000, file=sys.stderr)"
 
     assert {:ok, %{"status" => "output_limit", "exit_code" => nil, "truncated" => true}} =
@@ -127,7 +125,7 @@ defmodule ExAgent.SandboxDockerTest do
     socket: socket
   } do
     sandbox = sandbox(backend, limits: [time_ms: 350])
-    id = id()
+    id = Sandbox.new_id()
     code = "import time\nprint('started', flush=True)\ntime.sleep(90)"
 
     assert {:ok, %{"status" => "timed_out", "exit_code" => nil, "truncated" => false}} =
@@ -140,7 +138,7 @@ defmodule ExAgent.SandboxDockerTest do
   test "captures a regular PNG and declines symlinks and over-limit files", %{backend: backend} do
     sandbox = sandbox(backend, limits: [capture_bytes: 128])
     image = ExAgent.Test.Image.png_base64()
-    id = id()
+    id = Sandbox.new_id()
 
     code = """
     import base64, pathlib
@@ -158,7 +156,7 @@ defmodule ExAgent.SandboxDockerTest do
           ~s|import pathlib; pathlib.Path("/tmp/capture.png").write_bytes(b"x" * 129)|,
           ~s|import os; os.mkfifo("/tmp/capture.png")|
         ] do
-      id = id()
+      id = Sandbox.new_id()
       assert {:ok, %{"status" => "exited", "exit_code" => 0}} = Sandbox.execute(sandbox, id, code)
       assert {:error, :capture_unavailable} = Sandbox.capture(sandbox, id)
     end

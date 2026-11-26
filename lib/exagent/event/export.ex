@@ -46,8 +46,9 @@ defmodule ExAgent.Event.Export do
   def payload(type, map) when type in [:run_finished, :run_paused],
     do: project(map, [:persistence | @result])
 
-  def payload(type, map) when type in [:run_failed, :server_request_cancelled],
-    do: error(map, [:persistence])
+  def payload(:run_failed, map), do: error(map, [:persistence])
+
+  def payload(:server_request_cancelled, map), do: error(map, [:persistence, :status])
 
   def payload(:server_stopped, map) do
     if get(map, :reason) in [:idle, :superseded, :stopped, "idle", "superseded", "stopped"],
@@ -165,7 +166,8 @@ defmodule ExAgent.Event.Export do
         via: [:handoff, :model_handoff],
         kind: ~w(agent human approval deferred)a,
         status: ~w(ok error applied confirmed unconfirmed succeeded paused failed running
-                   cancelled deferred tool_error validation_error denied unknown not_executed)a
+                   cancelled cancelled_before_start deferred tool_error validation_error
+                   denied unknown not_executed)a
       ] do
     values = labels ++ Enum.map(labels, &Atom.to_string/1)
     defp field(unquote(key), value) when value in unquote(values), do: value

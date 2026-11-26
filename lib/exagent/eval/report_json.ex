@@ -28,7 +28,13 @@ defmodule ExAgent.Eval.ReportJSON do
                 )
   @max_reason 2048
   def to_map(report, opts \\ []) do
-    ExAgent.Options.validate!(opts, "Report.to_map", [:output_preview, :reasons, :version])
+    opts =
+      ExAgent.Options.validate!(opts, "Report.to_map", [
+        :version,
+        include_content: false,
+        output_preview: 1024,
+        reasons: true
+      ])
 
     version =
       Keyword.get_lazy(opts, :version, fn ->
@@ -36,17 +42,28 @@ defmodule ExAgent.Eval.ReportJSON do
       end)
 
     ExAgent.Options.check!(version in [1, 2], "Report.to_map", :version, "1 or 2")
-    max = Keyword.get(opts, :output_preview, 1024)
-    reasons = Keyword.get(opts, :reasons, true)
+    include_content = opts[:include_content]
+    preview_limit = opts[:output_preview]
+    reasons = opts[:reasons]
 
     ExAgent.Options.check!(
-      is_integer(max) and max in 0..1024,
+      is_boolean(include_content),
+      "Report.to_map",
+      :include_content,
+      "a boolean"
+    )
+
+    ExAgent.Options.check!(
+      is_integer(preview_limit) and preview_limit in 0..1024,
       "Report.to_map",
       :output_preview,
       "0 to 1024 bytes"
     )
 
     ExAgent.Options.check!(is_boolean(reasons), "Report.to_map", :reasons, "a boolean")
+
+    max = if include_content, do: preview_limit, else: 0
+    reasons = include_content and reasons
 
     rows =
       for r <- report.results do

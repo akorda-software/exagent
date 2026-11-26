@@ -161,7 +161,10 @@ operator summaries and exported events.
 Write a report with `{:ok, map} = ExAgent.Eval.Report.to_map(report)` and
 `Jason.encode!(map)`. Read the bytes with `Jason.decode/1` and pass the
 decoded map to `ExAgent.Eval.Report.from_map/1`. Existing baseline files
-use the same representation.
+use the same v1 or v2 representation. Replace the candidate's
+`Report.to_json/2` and `Report.from_json/1` aliases with these map functions.
+If your programmatic export needs previews or reasons, pass
+`include_content: true` to `to_map/2`. The CLI uses `--include-content`.
 
 Use UTF-8 binaries for text and thinking parts and a confirmed tool-return
 status in manual histories. Each object key must have one JSON spelling.
@@ -462,8 +465,16 @@ and quotas, and supervise one Jobs process per scope to expose background
 submission. Review `sandbox_execute` and `sandbox_start` through the
 ordinary approval flow.
 
-Retain the original effect ID for reconciliation. Use fresh IDs for host
-execution. Destruction, eviction, expiry or restart can remove the local
+Retain the original effect ID for reconciliation. Use `Sandbox.new_id/0`
+for each new host execution. In candidate configurations and custom
+`Sandbox.Backend` implementations, rename `:cpu_millis` to
+`:cpu_millicores`. The CPU unit and C7 policy fingerprint are unchanged.
+
+Match `{:error, {:operation_exists, id}}` for an existing reservation,
+`{:error, {:unavailable, id}}` for an unavailable read, and
+`{:error, {:result_unconfirmed, id}}` for an uncertain outcome. Forward
+these tags as `{:unknown, reason}` from a custom tool. Use the original
+ID when reconciling. Destruction, eviction, expiry or restart can remove the local
 receipt and allow an ID to be reserved again. An uncertain sandbox execution
 needs host evidence before it can be closed. Deploy earlier approved definitions with
 their original bindings, or close them before replacing the tool.
@@ -587,13 +598,23 @@ terminal to `ExAgent.Eval.Online` with a trusted scope and evaluator version.
 Move evaluation off the terminal path if a callback currently grades inline.
 For text grading, explicitly authorize each text field you pass. Existing
 offline evaluation suites can continue to use the same evaluators.
+Offer the native `Session.chat/4` reply as `{:session, reply}`. Use the
+runtime namespace for the queue scope when the integration compares them.
+Include `"cancelled_before_start"` in result telemetry consumers that
+enumerate terminal statuses.
 [Online evaluation](testing.md#sample-confirmed-terminals)
 
 ### Durable evaluation exports
 
 Update each `Eval.Online` exporter to acknowledge dispatch with `:ok`.
 Map successful HTTP statuses to `:ok` and failures to `{:error, reason}`.
-A raw `{:ok, response}` now leaves delivery unconfirmed.
+A raw `{:ok, response}` leaves delivery unconfirmed. Listen to
+`[:exagent, :eval, :online, :delivery]` for `:dispatched` and
+`:delivery_unconfirmed`, correlated to the grade by `:id`. Use
+`:discard` to count samples dropped before evaluation. Consume
+`:projection_version` in telemetry and
+`exagent.evaluation.projection_version` in the LogRecord as the ExAgent
+projection version, independently of the evaluator version.
 [OTLP callback](testing.md#export-evaluation-logs)
 
 For an existing `exagent_jobs` table, run

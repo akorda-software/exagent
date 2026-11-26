@@ -68,14 +68,24 @@ defmodule ExAgent.Telemetry do
       `status` on stop)
     * `[:exagent, :judge, :verdict]` — `ExAgent.Judge`; measurements: `%{count: 1}`,
       metadata: `%{kind, verdict}`
-    * `[:exagent, :eval, :online, :result]` — measurements: `%{count, duration, system_time}`.
-      Metadata contains the scoped evaluation ID, run, evaluator and version,
-      a score and label or a bounded error, qualified grading usage and safe
-      tool identities. The optional trace contains only IDs and sampling flags.
+    * `[:exagent, :eval, :online, :result]` — measurements: `%{count: 1, duration, system_time}`.
+      `duration` covers grading, including the wait for a durable grade.
+      Both times use native units. Metadata includes `projection_version: 1`,
+      `event_name`, `id`, `scope`, `run_id`, `run_status`, `source`, `evaluator`,
+      `evaluator_version`, `response_id`, `trace`, `tools`, `tools_complete`,
+      `score`, `label`, `error` and `grading`. The optional trace contains IDs
+      and sampling flags. Grading usage is qualified and tools use safe identities.
+    * `[:exagent, :eval, :online, :delivery]` — measurements: `%{count: 1}`.
+      Metadata shares the result's `projection_version`, `id`, `scope`, `run_id`,
+      `source`, `evaluator` and `evaluator_version`. `status` is `:dispatched`
+      when the OTLP callback returned `:ok` and any durable marker was confirmed,
+      or `:delivery_unconfirmed` otherwise. Queues without an OTLP callback
+      emit only the result.
     * `[:exagent, :eval, :online, :discard]` — measurements: `%{count: 1}`.
-      Metadata identifies the scope, run, source, evaluator and version.
-      `:unconfirmed_terminal` means a C7 receipt could not be verified.
-      `:full` means the background job queue still holds an earlier evaluation.
+      Metadata includes `projection_version: 1`, `scope`, `run_id`, `source`,
+      `evaluator`, `evaluator_version` and `reason`. It describes a sample dropped
+      before evaluation, for example when a C7 receipt could not be verified or
+      the durable job queue was full.
     * `[:exagent, :memory, :command]` — `ExAgent.Memory.tool/2` and the preload of
       `ExAgent.Memory.capability/2` (`command: :preload`); measurements:
       `%{count: 1}`, metadata: `%{command, status}` (no scope or content)

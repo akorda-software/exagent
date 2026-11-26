@@ -70,6 +70,11 @@ defmodule ExAgent.RunError do
   `{:tool_execution_failed, name, :result_unconfirmed}`. Its tool return has
   status `:unknown`. Reconcile the effect before resuming a durable run.
 
+  Generated Sandbox tools report unconfirmed results with
+  `{:tool_execution_failed, name, {tag, operation_id}}`. The tags are
+  `:operation_exists`, `:unavailable` for a read, and `:result_unconfirmed`.
+  The tool return has status `:unknown`.
+
   A call to a tool with `requires_deferral: true` outside a compatible root
   continuation fails with `{:tool_requires_deferral, name}` and a
   `:not_executed` return. An undeclared tool that dynamically defers there

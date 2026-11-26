@@ -16,7 +16,9 @@ defmodule ExAgent.Eval.Online do
 
   A custom evaluator receives the usual case and output fields. Its result
   view contains `:run_id` and `:status`, with scope and source in the case's
-  metadata. It can receive failed or cancelled runs and graded text is optional.
+  metadata. It can receive failed or cancelled runs, including a
+  `:cancelled_before_start` terminal for a queued turn with a reserved run
+  ID. Graded text is optional.
   """
   use GenServer
 
@@ -55,6 +57,7 @@ defmodule ExAgent.Eval.Online do
   @type terminal ::
           {:run, outcome()}
           | {:server, outcome() | Event.t()}
+          | {:session, outcome()}
           | {:session, {:ok, term(), term()}, outcome() | {:continuation, map()}}
           | {:continuation, map()}
 
@@ -77,7 +80,8 @@ defmodule ExAgent.Eval.Online do
   * `:otel` optionally receives an OTLP/HTTP JSON logs request with
     the named evaluation event. The callback runs in a background task.
     Return `:ok` after confirming dispatch and `{:error, reason}` otherwise.
-    Any other return also produces a `:delivery_unconfirmed` discard.
+    The `[:exagent, :eval, :online, :delivery]` event reports
+    `:dispatched` or `:delivery_unconfirmed` using the result's ID.
 
   `:name` accepts the same registrations as a GenServer. Use non-secret
   identifiers for the scope, evaluator and version.
@@ -115,8 +119,10 @@ defmodule ExAgent.Eval.Online do
   @doc """
   Offer a confirmed result to this queue. Do this after the target returns,
   from a Server terminal event consumer, or after receiving a Session turn
-  acknowledgement. For Session, the host pairs its run result with the
-  acknowledgement of that turn. An exact C7 reference is checked in the worker.
+  acknowledgement. Pass `{:session, reply}` with the result of
+  `ExAgent.Session.chat/4`. For a turn the host commits separately, use
+  `{:session, reply, outcome}` with the turn acknowledgement and run outcome
+  or `{:continuation, reference}`. The worker checks exact C7 references.
 
   Returns `{:ok, :enqueued | :not_sampled | :duplicate}` or `{:error, reason}`.
   `:full` means this sample was shed. `:unconfirmed_terminal` means the input
@@ -134,8 +140,9 @@ defmodule ExAgent.Eval.Online do
     captured in the evaluated operation when enqueueing across a process boundary.
     `:response_id` can carry an explicitly authorized provider completion ID.
 
-  Call from the trusted host. For typed results without an intrinsic scope, the
-  host must bind the receipt and optional tool telemetry to the queue's scope.
+  Call from the trusted host. Use the runtime `:namespace` as the queue
+  `:scope` when the integration checks both. For typed results without an
+  intrinsic scope, bind the receipt and tool telemetry to this scope.
   """
   @spec offer(handle(), terminal(), keyword()) ::
           {:ok, :enqueued | :not_sampled | :duplicate} | {:error, atom()}
@@ -322,19 +329,8 @@ defmodule ExAgent.Eval.Online do
 
           {terminal, grade, delivery} ->
             duration = System.monotonic_time() - start
-
-            export = fn ->
-              Export.result(terminal, evaluator, version, key, grade, duration, opts[:otel])
-            end
-
-            case Scoring.timed(fn -> deliver_result(delivery, export) end, opts[:timeout_ms]) do
-              {:ok, :ok} ->
-                :remember
-
-              _ ->
-                discard(terminal, evaluator, version, :delivery_unconfirmed, opts[:timeout_ms])
-                if delivery == :memory, do: :remember, else: :release
-            end
+            event = Export.project(terminal, evaluator, version, key, grade)
+            export_result(event, duration, delivery, opts[:otel], opts[:timeout_ms])
         end
 
       {:error, reason} ->
@@ -342,9 +338,54 @@ defmodule ExAgent.Eval.Online do
     end
   end
 
-  defp deliver_result(:memory, export), do: export.()
+  defp export_result(event, duration, delivery, exporter, timeout) do
+    deadline = System.monotonic_time(:millisecond) + timeout
 
-  defp deliver_result({jobs, id}, export), do: DurableJobs.export_result_once(jobs, id, export)
+    case claim_export(delivery, deadline) do
+      {:ok, :claimed} ->
+        dispatch = fn ->
+          Export.result(event, duration)
+          Export.dispatch(event, exporter)
+        end
+
+        status =
+          with {:ok, :ok} <- before_export_deadline(dispatch, deadline),
+               {:ok, :ok} <- confirm_export(delivery, deadline) do
+            :dispatched
+          else
+            _ -> :delivery_unconfirmed
+          end
+
+        if exporter, do: Scoring.timed(fn -> Export.delivery(event, status) end, timeout)
+        :remember
+
+      {:ok, :already_claimed} ->
+        :remember
+
+      _ ->
+        :release
+    end
+  end
+
+  defp claim_export(:memory, _deadline), do: {:ok, :claimed}
+
+  defp claim_export({jobs, id}, deadline) do
+    case before_export_deadline(fn -> DurableJobs.claim_result_export(jobs, id) end, deadline) do
+      {:ok, result} -> result
+      {:exit, _} -> {:error, :delivery_unconfirmed}
+    end
+  end
+
+  defp confirm_export(:memory, _deadline), do: {:ok, :ok}
+
+  defp confirm_export({jobs, id}, deadline) do
+    before_export_deadline(fn -> DurableJobs.confirm_result_export(jobs, id) end, deadline)
+  end
+
+  defp before_export_deadline(fun, deadline) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+    if remaining > 0, do: Scoring.timed(fun, remaining), else: {:exit, :timeout}
+  end
 
   defp discard(sample, evaluator, version, reason, timeout) do
     Scoring.timed(fn -> Export.discard(sample, evaluator, version, reason) end, timeout)

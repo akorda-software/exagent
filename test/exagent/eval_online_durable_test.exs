@@ -11,6 +11,7 @@ defmodule ExAgent.EvalOnlineDurableTest do
   @prefix "exagent_eval_oban"
   @result [:exagent, :eval, :online, :result]
   @discard [:exagent, :eval, :online, :discard]
+  @delivery [:exagent, :eval, :online, :delivery]
 
   defmodule Migration do
     use Ecto.Migration
@@ -61,7 +62,7 @@ defmodule ExAgent.EvalOnlineDurableTest do
     :ok =
       :telemetry.attach_many(
         handler,
-        [@result, @discard],
+        [@result, @discard, @delivery],
         &__MODULE__.deliver/4,
         {namespace, self()}
       )
@@ -157,6 +158,7 @@ defmodule ExAgent.EvalOnlineDurableTest do
                    3_000
 
     assert_receive {:otlp, ^evaluation_id}
+    assert_receive {:delivery, %{id: ^evaluation_id, status: :dispatched}}
     assert {:ok, %{status: :succeeded}} = Durable.status(ctx.jobs, job)
     assert [[^args]] = admitted(ctx.namespace)
 
@@ -170,6 +172,7 @@ defmodule ExAgent.EvalOnlineDurableTest do
 
     refute_received {:result, _}
     refute_received {:otlp, _}
+    refute_received {:delivery, _}
     assert [[^args]] = admitted(ctx.namespace)
     assert export_state(ctx.jobs, job) == "dispatched"
 
@@ -206,9 +209,11 @@ defmodule ExAgent.EvalOnlineDurableTest do
     await_seen(concurrent)
     refute_received {:result, _}
     refute_received {:exporting, _, _}
+    refute_received {:delivery, _}
 
     Process.exit(exporter, :kill)
-    assert_receive {:discard, %{reason: :delivery_unconfirmed}}, 2_000
+    assert_receive {:delivery, %{id: ^id, status: :delivery_unconfirmed}}, 2_000
+    refute_received {:discard, _}
     assert export_state(ctx.jobs, job) == "sending"
     stop_supervised!(:first)
     stop_supervised!(:concurrent)
@@ -220,6 +225,7 @@ defmodule ExAgent.EvalOnlineDurableTest do
     refute_received {:reviewed, _}
     refute_received {:result, _}
     refute_received {:exporting, _, _}
+    refute_received {:delivery, _}
   end
 
   test "the jobs migration installs the export marker on an existing admission", ctx do
@@ -267,7 +273,8 @@ defmodule ExAgent.EvalOnlineDurableTest do
     assert %{success: 1} = Oban.drain_queue(@oban, queue: :exagent_eval_test)
     assert_receive {:result, %{id: id, score: 1.0}}, 3_000
     assert_receive {:exporting, ^id}
-    assert_receive {:discard, %{reason: :delivery_unconfirmed}}
+    assert_receive {:delivery, %{id: ^id, status: :delivery_unconfirmed}}
+    refute_received {:discard, _}
     assert export_state(ctx.jobs, job) == "sending"
 
     restarted = start_supervised!({Online, opts}, id: :restarted)
@@ -275,6 +282,7 @@ defmodule ExAgent.EvalOnlineDurableTest do
     await_seen(restarted)
     refute_received {:result, _}
     refute_received {:exporting, _}
+    refute_received {:delivery, _}
   end
 
   defp start_oban do

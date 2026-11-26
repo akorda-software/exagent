@@ -2,7 +2,7 @@ defmodule ExAgent.EvalOnlineTest do
   use ExUnit.Case, async: true
 
   alias ExAgent.{CheckpointError, Eval, Event, Message, Permissions, RequestError, Server}
-  alias ExAgent.{Session, Store, Tool}
+  alias ExAgent.{PubSub, Session, Store, Tool}
   alias ExAgent.Eval.Online
   alias ExAgent.Message.{Part, Usage}
   alias ExAgent.Models.Test
@@ -12,6 +12,7 @@ defmodule ExAgent.EvalOnlineTest do
 
   @result [:exagent, :eval, :online, :result]
   @discard [:exagent, :eval, :online, :discard]
+  @delivery [:exagent, :eval, :online, :delivery]
 
   defmodule Reviewer do
     @behaviour ExAgent.Model
@@ -60,7 +61,10 @@ defmodule ExAgent.EvalOnlineTest do
     handler = {__MODULE__, scope}
 
     :ok =
-      :telemetry.attach_many(handler, [@result, @discard], &__MODULE__.deliver/4, {scope, owner})
+      :telemetry.attach_many(handler, [@result, @discard, @delivery], &__MODULE__.deliver/4, {
+        scope,
+        owner
+      })
 
     on_exit(fn -> :telemetry.detach(handler) end)
     %{scope: scope}
@@ -316,6 +320,8 @@ defmodule ExAgent.EvalOnlineTest do
 
     assert_receive {:result,
                     %{
+                      projection_version: 1,
+                      id: evaluation_id,
                       run_id: ^run_id,
                       score: 1.0,
                       tools: [%{"tool" => "lookup", "call_ref" => ^call_ref}]
@@ -327,6 +333,9 @@ defmodule ExAgent.EvalOnlineTest do
 
     Receiver.reply(handler, 200, "{}")
 
+    assert_receive {:delivery, %{id: ^evaluation_id, projection_version: 1, status: :dispatched}},
+                   2_000
+
     log = body |> Jason.decode!() |> record()
     assert log["eventName"] == "gen_ai.evaluation.result"
     assert log["traceId"] == Base.encode16(<<257::128>>, case: :lower)
@@ -334,6 +343,9 @@ defmodule ExAgent.EvalOnlineTest do
     assert log["flags"] == 1
     assert attributes(log)["gen_ai.evaluation.score.value"] == %{"doubleValue" => 1.0}
     assert attributes(log)["gen_ai.evaluation.name"] == %{"stringValue" => "tool_called:lookup"}
+    assert attributes(log)["exagent.evaluation.id"] == %{"stringValue" => evaluation_id}
+    assert attributes(log)["exagent.evaluation.projection_version"] == %{"intValue" => "1"}
+    assert attributes(log)["exagent.evaluation.version"] == %{"stringValue" => "1"}
     assert body =~ call_ref
     refute body =~ "provider-private-id"
     refute body =~ "target-private"
@@ -420,13 +432,45 @@ defmodule ExAgent.EvalOnlineTest do
 
     terminal = {:run, run()}
     assert {:ok, :enqueued} = Online.offer(queue, terminal)
-    assert_receive {:result, %{score: 1.0}}
-    assert_receive {:native_otlp_request, ^receiver, handler, %{method: :POST, path: "/v1/logs"}}
+    assert_receive {:result, %{id: id, score: 1.0}}, 2_000
+
+    assert_receive {:native_otlp_request, ^receiver, handler, %{method: :POST, path: "/v1/logs"}},
+                   2_000
+
     Receiver.reply(handler, 503, "{}")
 
-    assert_receive {:export_reply, {:error, {:collector_http_status, 503}}}
-    assert_receive {:discard, %{reason: :delivery_unconfirmed}}
+    assert_receive {:export_reply, {:error, {:collector_http_status, 503}}}, 2_000
+
+    assert_receive {:delivery, %{id: ^id, status: :delivery_unconfirmed, projection_version: 1}},
+                   2_000
+
+    refute_received {:discard, _}
     assert {:ok, :duplicate} = Online.offer(queue, terminal)
+  end
+
+  test "an exporter timeout leaves the grade and reports unconfirmed delivery once", %{
+    scope: scope
+  } do
+    owner = self()
+
+    {_, queue} =
+      queue(scope, Eval.evaluator("finished", fn _ -> true end),
+        otel: fn _ ->
+          send(owner, {:exporting, self()})
+          Process.sleep(:infinity)
+        end,
+        timeout_ms: 200
+      )
+
+    terminal = {:run, run()}
+    assert {:ok, :enqueued} = Online.offer(queue, terminal)
+    assert_receive {:result, %{id: id, score: 1.0}}
+    assert_receive {:exporting, exporter}
+    monitor = Process.monitor(exporter)
+    assert_receive {:delivery, %{id: ^id, status: :delivery_unconfirmed}}, 2_000
+    assert_receive {:DOWN, ^monitor, :process, ^exporter, _}
+    assert {:ok, :duplicate} = Online.offer(queue, terminal)
+    refute_received {:discard, _}
   end
 
   defp documented_exporter(url) do
@@ -462,6 +506,93 @@ defmodule ExAgent.EvalOnlineTest do
     assert {:result, result} = target() |> ExAgent.run_stream("private") |> Enum.at(-1)
     assert {:ok, :enqueued} = Online.offer(queue, {:run, {:ok, result}})
     assert_receive {:result, %{run_id: id, label: "pass"}} when id == result.run_id
+    refute_received {:delivery, _}
+  end
+
+  test "accepts the native acknowledgement from Session.chat", %{scope: scope} do
+    {_, queue} = queue(scope, Eval.evaluator("finished", &(&1.result.status == :succeeded)))
+
+    session =
+      start_supervised!(
+        {Session,
+         namespace: scope,
+         participants: [Participant.new(id: "worker", kind: :agent, ref: target())]}
+      )
+
+    assert {:ok, "worker"} = Session.start(session)
+    assert {:ok, %{run_id: id}} = reply = Session.chat(session, "worker", "private", [])
+    assert {:ok, :enqueued} = Online.offer(queue, {:session, reply})
+
+    assert_receive {:result,
+                    %{run_id: ^id, source: "session", run_status: "succeeded", label: "pass"}}
+
+    assert {:error, :unconfirmed_terminal} =
+             Online.offer(queue, {:session, {:error, :result_unconfirmed}})
+  end
+
+  test "grades a confirmed queued cancellation with a reserved run ID", %{scope: scope} do
+    owner = self()
+
+    gate = fn ->
+      send(owner, :started)
+      Process.sleep(:infinity)
+    end
+
+    agent = ExAgent.new(model: %Test{script: [gate]})
+
+    server =
+      start_supervised!(
+        {Server, agent: agent, namespace: scope, agent_id: "queue", pubsub: :local}
+      )
+
+    :ok = PubSub.subscribe({PubSub.Local, []}, Event.agent_topic("queue", scope))
+
+    {_, queue} =
+      queue(
+        scope,
+        Eval.evaluator("queued_cancel", &(&1.result.status == :cancelled_before_start))
+      )
+
+    assert {:ok, %{run_id: active}} =
+             Server.send_message(server, "active", idempotency_key: Server.new_admission_key())
+
+    assert_receive :started
+
+    assert {:ok, %{run_id: queued}} =
+             Server.send_message(server, "queued", idempotency_key: Server.new_admission_key())
+
+    assert {:ok, _} = Server.send_message(server, "unkeyed")
+    :ok = GenServer.stop(server)
+
+    assert_receive {:exagent_event,
+                    %Event{type: :server_request_cancelled, run_id: ^active} = stopped}
+
+    assert_receive {:exagent_event,
+                    %Event{
+                      type: :server_request_cancelled,
+                      run_id: ^queued,
+                      payload: %{
+                        status: :cancelled_before_start,
+                        persistence: %{status: :confirmed}
+                      }
+                    } = cancelled}
+
+    assert_receive {:exagent_event,
+                    %Event{type: :server_request_cancelled, run_id: nil} = unkeyed}
+
+    for event <- [stopped, unkeyed, put_in(cancelled.payload.persistence.status, :unconfirmed)] do
+      assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, event})
+    end
+
+    assert {:error, :scope_mismatch} =
+             Online.offer(queue, {:server, %{cancelled | namespace: "other"}})
+
+    assert {:ok, :enqueued} = Online.offer(queue, {:server, Event.strip_content(cancelled)})
+
+    assert_receive {:result,
+                    %{run_id: ^queued, run_status: "cancelled_before_start", label: "pass"}}
+
+    refute_received {:exagent_event, %Event{type: :run_started, run_id: ^queued}}
   end
 
   test "waits for exact C7 evidence and an acknowledged Session turn without replay", %{
@@ -498,7 +629,7 @@ defmodule ExAgent.EvalOnlineTest do
 
     assert {:error, :unconfirmed_terminal} = Online.offer(queue, {:server, pause})
     assert {:ok, :enqueued} = Online.offer(queue, {:continuation, ref})
-    assert_receive {:discard, %{reason: :unconfirmed_terminal}}
+    assert_receive {:discard, %{reason: :unconfirmed_terminal, projection_version: 1}}
     refute_receive :target_effect, 20
 
     {:ok, %{record: record}} = Server.continuation(server)

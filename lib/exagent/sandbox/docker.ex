@@ -168,7 +168,7 @@ defmodule ExAgent.Sandbox.Docker do
       "--memory-swap",
       to_string(limits.memory_bytes),
       "--cpus",
-      cpu_quota(limits.cpu_millis),
+      cpu_quota(limits.cpu_millicores),
       "--tmpfs",
       "/tmp:rw,noexec,nosuid,nodev,size=#{limits.scratch_bytes},mode=1777",
       "--workdir",

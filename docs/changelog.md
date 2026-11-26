@@ -31,6 +31,14 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   retains the record. Host calls use a fresh operation ID. Persisted
   handoff destinations must have an empty guardrail list.
 
+- Use `Sandbox.new_id/0` for new host operations. Rename the CPU limit
+  to `:cpu_millicores` in configuration and custom adapters. Sandbox
+  distinguishes an existing reservation, an unavailable read and an
+  unconfirmed outcome with tagged errors carrying the original ID.
+  Generated tools carry those reasons in `{:unknown, reason}`. Existing
+  C7 bindings retain their policy fingerprint.
+  [Migration](guides/migration.md#opt-in-to-isolated-code-execution)
+
 - New model replies require `:stop` or `:tool_calls`. A missing finish or
   `:cancelled` yields `{:incomplete_response, finish}` before after-model hooks,
   tool execution or history writes. Available usage still counts. Qualify
@@ -851,7 +859,10 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
 
 - An Eval OTLP callback explicitly acknowledges dispatch with `:ok`.
   A raw transport reply such as `{:ok, %Req.Response{status: 503}}` emits
-  `:delivery_unconfirmed`. A durable export keeps its reservation.
+  a `:delivery` event with status `:delivery_unconfirmed` and the grade's
+  ID. Acknowledged dispatch reports `:dispatched`. Telemetry and the
+  LogRecord identify projection version 1 independently of evaluator
+  version. A durable export keeps its reservation.
   [Migration](guides/migration.md#durable-evaluation-exports)
 - A chat cursor gap recovers the transcript and current owner state.
   A host can record observed root terminals by request ID for later lookup.
@@ -865,11 +876,17 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   `gen_ai.evaluation.result` OTLP logs. `Jobs.Durable` can run grading from
   the captured sample. [Online evaluation recipe](guides/testing.md#sample-confirmed-terminals)
 
+- Offer the native `Session.chat/4` reply as `{:session, reply}`. Server
+  queued cancellations carry `payload.status: :cancelled_before_start`.
+  Eval samples that terminal when it has a reserved run ID and confirmed
+  persistence. Use the runtime namespace as the evaluation scope when
+  correlating events and C7 references. [Migration](guides/migration.md#evaluation-reviewers)
+
 - Durable `Eval.Online` reserves telemetry and OTLP dispatch once per job,
   including after restart. Reapply `Jobs.Durable.migration_sql/0` in a host
   migration to add the dispatch marker. An interrupted dispatch leaves its
-  reservation in place. An unsettled job or unconfirmed dispatch reports a
-  discard. [Migration](guides/migration.md#durable-evaluation-exports)
+  reservation in place. `:discard` reports samples shed before evaluation.
+  [Migration](guides/migration.md#durable-evaluation-exports)
 
 - A cassette's `:redact_response` callback receives citations with inherited
   excerpts and ranges cleared. Return citations with any safe excerpts and
@@ -903,8 +920,11 @@ Target: **3.0.0**. For substitutions, defaults and upgrade sequencing, see
   suite discovery. The generator's help shows `mix exagent.gen.live Chat`.
 
 - Use `Eval.Report.to_map/2` and `from_map/1` for versioned report maps.
-  Encode or decode JSON at the file boundary. The previous spellings remain
-  available to existing baseline readers and writers.
+  Encode or decode JSON at the file boundary. Replace the candidate
+  `to_json` and `from_json` aliases with the map functions. Report maps
+  omit previews and reasons by default. Pass `include_content: true` to
+  match `--include-content`. Existing v1 and v2 baselines remain readable.
+  [Migration](guides/migration.md#validate-public-values-and-export-events)
 
 - The generated chat accepts draft updates only from the root run, including
   on reconnect. Apply the lineage filter in `ChatLive.Show` to existing

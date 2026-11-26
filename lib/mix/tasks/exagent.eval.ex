@@ -103,8 +103,7 @@ defmodule Mix.Tasks.Exagent.Eval do
 
       report = combine(reports)
       include_content = Keyword.get(opts, :include_content, false)
-      projection = if include_content, do: [], else: [output_preview: 0, reasons: false]
-      {:ok, json} = Report.to_map(report, projection)
+      {:ok, json} = Report.to_map(report, include_content: include_content)
       if opts[:save], do: File.write!(opts[:save], Jason.encode!(json))
       print_report(format, report, json, include_content)
 
